@@ -97,6 +97,11 @@ import type {
 } from "../base";
 import { SqlMigrationDriver } from "../sql";
 import { getPostgresType, PG_TYPE_DEFAULTS } from "../type-mapping";
+
+/** PostgreSQL key types with a B-tree opclass (so GROUP BY succeeds) but no hash opclass. */
+const UNHASHABLE_PG_KEY =
+  /^(?:bit(?:\s+varying)?|varbit|money|tsvector|tsquery)\b/i;
+
 import type { MigrationCapabilities } from "../types";
 import {
   type BatchExecutor,
@@ -534,6 +539,12 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     const key = (ref: string) =>
       storage.sourceKey.map((column) => `${ref}.${quote(column)}`).join(", ");
     const hash = (ref: string) => `pg_catalog.hash_record(ROW(${key(ref)}))`;
+    // PostgreSQL types that have a B-tree opclass (so GROUP BY succeeds) but
+    // no hash opclass (`pg_catalog.hash_record` fails at write time): serialize
+    // writes on a view-wide lock instead of a per-group hash lock.
+    const unhashable = types.some((type) =>
+      UNHASHABLE_PG_KEY.test(type.trim())
+    );
     const isNot = (op: string) => `TG_OP OPERATOR(pg_catalog.<>) '${op}'`;
     // The view's own lock space: two int4 keys, apart from the one bigint
     // key a migration command locks by.
@@ -564,12 +575,14 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         "  n integer;",
         `BEGIN -- ${marker}`,
         ...(storage.grouped
-          ? [
-              `  IF ${isNot("INSERT")} THEN o := ${hash("OLD")}; END IF;`,
-              `  IF ${isNot("DELETE")} THEN n := ${hash("NEW")}; END IF;`,
-              `  PERFORM pg_catalog.pg_advisory_xact_lock(${space}, LEAST(o, n));`,
-              `  IF GREATEST(o, n) OPERATOR(pg_catalog.<>) LEAST(o, n) THEN PERFORM pg_catalog.pg_advisory_xact_lock(${space}, GREATEST(o, n)); END IF;`,
-            ]
+          ? unhashable
+            ? [`  PERFORM pg_catalog.pg_advisory_xact_lock(${space}, 0);`]
+            : [
+                `  IF ${isNot("INSERT")} THEN o := ${hash("OLD")}; END IF;`,
+                `  IF ${isNot("DELETE")} THEN n := ${hash("NEW")}; END IF;`,
+                `  PERFORM pg_catalog.pg_advisory_xact_lock(${space}, LEAST(o, n));`,
+                `  IF GREATEST(o, n) OPERATOR(pg_catalog.<>) LEAST(o, n) THEN PERFORM pg_catalog.pg_advisory_xact_lock(${space}, GREATEST(o, n)); END IF;`,
+              ]
           : []),
         `  PERFORM ${recompute}(${key("OLD")}, ${key("NEW")}, ${isNot("INSERT")}, ${isNot("DELETE")});`,
         "  RETURN NULL;",

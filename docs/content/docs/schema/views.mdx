@@ -504,7 +504,11 @@ query: use it after a write the triggers did not see (a `TRUNCATE`, a bulk
 load that disables them). It runs atomically inside the active transaction
 or its own transaction (a single batch on D1), and on PostgreSQL takes
 `LOCK TABLE <source> IN SHARE MODE` so concurrent writers wait cleanly
-while readers stay unblocked. `concurrently` changes nothing.
+while readers stay unblocked (PostgreSQL requires `UPDATE`, `DELETE`, or
+`TRUNCATE` on the source to take a `SHARE` lock, plus `DELETE` and `INSERT`
+on the view's table and `SELECT` on `<view>_viborm_body`, so run `$refresh()`
+as the owner or a maintenance role with those privileges). `concurrently`
+changes nothing.
 
 A name the view's body takes, `<view>_viborm_body`, that a relation
 VibORM did not create already holds is refused before any change. What a

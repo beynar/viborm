@@ -8,7 +8,7 @@
  * names of the keepers.
  */
 
-import { s } from "@schema";
+import { PG, s } from "@schema";
 import type { AnyModel, Model } from "@schema/model";
 import { validateSchema } from "@schema/validation/validator";
 import { autoViewObjectName } from "@schema/view/auto-names";
@@ -282,13 +282,43 @@ describe("review of the first round (Devin, 2026-11-25)", () => {
     expect(statements.at(-1)).toBe(
       `ALTER TABLE \`paid\` COMMENT='viborm_view_${def!.hash}'`
     );
-    // Insert trigger upserts directly from the body view without a leading DELETE.
+    // Insert trigger upserts directly from the body view without a leading DELETE,
+    // and is installed AFTER delete and update triggers so no row enters the
+    // view before the triggers that maintain it exist.
+    const triggerNames = statements
+      .filter((stmt) => stmt.startsWith("CREATE TRIGGER "))
+      .map((stmt) => stmt.split("`")[1]);
+    expect(triggerNames).toEqual([
+      "paid_viborm_d",
+      "paid_viborm_u",
+      "paid_viborm_i",
+    ]);
     const insertTrigger = statements.find((stmt) =>
       stmt.includes("AFTER INSERT")
     )!;
     expect(insertTrigger).not.toContain("DELETE FROM");
     expect(insertTrigger).toContain("FROM `paid_viborm_body`");
     expect(insertTrigger).toContain("ON DUPLICATE KEY UPDATE");
+  });
+
+  it("uses a view-wide advisory lock on PostgreSQL for B-tree-only keys without a hash opclass (tsvector)", () => {
+    const doc = model({
+      id: s.string().id(),
+      tsv: s.string(PG.STRING.TSVECTOR),
+    }).map("docs");
+    const byTsv = view(() => doc, { by: ["tsv"], _count: true })
+      .materialized({ refresh: "auto" })
+      .map("by_tsv");
+    const [def] = serializeModels(
+      { doc, byTsv },
+      { migrationDriver: postgresMigrationDriver }
+    ).views!;
+    const ddl = postgresMigrationDriver
+      .compileStatements({ type: "createView", view: def! }, ddlContext("live"))
+      .join("\n");
+    expect(ddl).toContain("pg_catalog.pg_advisory_xact_lock(");
+    expect(ddl).toContain(", 0);");
+    expect(ddl).not.toContain("hash_record");
   });
 
   it("computes a PostgreSQL group in a function parsed at its creation that only its owner calls, using hash_record for the group lock", () => {

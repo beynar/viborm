@@ -431,35 +431,10 @@ export class MySQLMigrationDriver
     ) =>
       `CREATE TRIGGER ${at(name)} ${timing} ON ${at(target)} FOR EACH ROW BEGIN\n  ${marker}\n${statements}END`;
     return [
-      trigger(
-        autoViewObjectName(view.name, "_i"),
-        "AFTER INSERT",
-        storage.source,
-        block([upsert("NEW")], "  ")
-      ),
-      trigger(
-        autoViewObjectName(view.name, "_u"),
-        "AFTER UPDATE",
-        storage.source,
-        [
-          `  IF NOT (${same(storage.reads)}) THEN`,
-          `    IF NOT (${same(storage.sourceKey)}) THEN`,
-          `      ${remove("OLD")};`,
-          "    END IF;",
-          `    ${upsert("NEW")};`,
-          `    IF NOT EXISTS (SELECT 1 FROM ${body} WHERE ${match("NEW")}) THEN`,
-          `      ${remove("NEW")};`,
-          "    END IF;",
-          "  END IF;",
-          "",
-        ].join("\n")
-      ),
-      trigger(
-        autoViewObjectName(view.name, "_d"),
-        "AFTER DELETE",
-        storage.source,
-        block([remove("OLD")], "  ")
-      ),
+      // Install cascade, delete and update triggers before the insert trigger:
+      // MySQL commits each CREATE TRIGGER separately, so installing `_i` last
+      // ensures no row enters the view before every trigger that maintains it
+      // is already active.
       ...(storage.cascades ?? []).map(
         ({ table: parent, trigger: name, children }) =>
           trigger(
@@ -488,6 +463,35 @@ export class MySQLMigrationDriver
               "  "
             )
           )
+      ),
+      trigger(
+        autoViewObjectName(view.name, "_d"),
+        "AFTER DELETE",
+        storage.source,
+        block([remove("OLD")], "  ")
+      ),
+      trigger(
+        autoViewObjectName(view.name, "_u"),
+        "AFTER UPDATE",
+        storage.source,
+        [
+          `  IF NOT (${same(storage.reads)}) THEN`,
+          `    IF NOT (${same(storage.sourceKey)}) THEN`,
+          `      ${remove("OLD")};`,
+          "    END IF;",
+          `    ${upsert("NEW")};`,
+          `    IF NOT EXISTS (SELECT 1 FROM ${body} WHERE ${match("NEW")}) THEN`,
+          `      ${remove("NEW")};`,
+          "    END IF;",
+          "  END IF;",
+          "",
+        ].join("\n")
+      ),
+      trigger(
+        autoViewObjectName(view.name, "_i"),
+        "AFTER INSERT",
+        storage.source,
+        block([upsert("NEW")], "  ")
       ),
     ];
   }

@@ -51,3 +51,29 @@ auditConfig:
     # template literal schema from user input. Drop this once that chain takes
     # effect 3.22.1.
     - GHSA-7589-6fvf-x4pw
+    # Docs-site-only advisories (published 2026-11-26..2026-12-02) reachable
+    # solely through docs > blume (cross-spawn, @astrojs/vercel > ws, and
+    # @vercel/nft > @mapbox/node-pre-gyp > tar < 8.0.0). Never shipped in
+    # viborm or @viborm/studio. Drop once blume/vercel upgrade these transitive
+    # dependencies.
+    - GHSA-ghv9-86vm-4v8m
+    - GHSA-37g9-w4hg-h9qr
+    - GHSA-25mm-r35j-6hgm
+    - GHSA-3wwj-8j6r-q339
+    - GHSA-4pf9-5fpx-xmr6
+    - GHSA-6wwr-g865-f46r
+    - GHSA-72fp-85cc-g945
+    - GHSA-7c32-79xj-j3jp
+    - GHSA-98v3-7xjr-fg83
+    - GHSA-9hmx-4f52-v64x
+    - GHSA-ffhw-4r4q-5cwv
+    - GHSA-gvrf-jx37-rjv5
+    - GHSA-hqgx-p3r3-2cfg
+    - GHSA-jmj2-9c5q-vw73
+    - GHSA-mhqm-9wj8-w7r4
+    - GHSA-mpg7-vg3p-wc3m
+    - GHSA-ph3c-p786-j4rp
+    - GHSA-qv2w-fc3h-pm27
+    - GHSA-rgjp-p5j7-w36x
+    - GHSA-wpwg-r92p-fjjh
+    - GHSA-xm6h-2993-3ch9

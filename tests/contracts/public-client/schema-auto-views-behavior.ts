@@ -542,10 +542,64 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
               );
             })
           ).rejects.toThrow();
+          // $refresh takes LOCK TABLE <source> IN SHARE MODE, which requires
+          // UPDATE/DELETE/TRUNCATE on the source: a role with SELECT-only on
+          // the source (even with DELETE/INSERT on the view) is refused, and
+          // granting UPDATE on the source admits it.
+          await client.$executeRawUnsafe(
+            `GRANT SELECT, DELETE, INSERT ON "av_by_shop" TO ${role}`
+          );
+          await client.$executeRawUnsafe(
+            `GRANT SELECT ON "av_by_shop_viborm_body" TO ${role}`
+          );
+          await expect(
+            client.$transaction(async (tx) => {
+              await tx.$executeRawUnsafe(`SET LOCAL ROLE ${role}`);
+              await tx.byShop.$refresh();
+            })
+          ).rejects.toThrow();
+          await client.$executeRawUnsafe(
+            `GRANT UPDATE ON "av_sales" TO ${role}`
+          );
+          await client.$transaction(async (tx) => {
+            await tx.$executeRawUnsafe(`SET LOCAL ROLE ${role}`);
+            await tx.byShop.$refresh();
+          });
+          await expectCurrent(client);
         } finally {
           await client.$executeRawUnsafe(`DROP OWNED BY ${role}`);
           await client.$executeRawUnsafe(`DROP ROLE ${role}`);
         }
+      }
+    );
+
+    test.runIf(dialect === "postgresql")(
+      "an unhashable B-tree grouping key (tsvector) writes and groups without hash_record failure",
+      async () => {
+        const driver = await database();
+        await cleared(driver);
+        const doc = s
+          .model({
+            id: s.string().id(),
+            tsv: s.string(PG.STRING.TSVECTOR),
+          })
+          .map("av_tsv_docs");
+        const byTsv = s
+          .view(() => doc, { by: ["tsv"], _count: true })
+          .materialized({ refresh: "auto" })
+          .map("av_by_tsv");
+        const client = createClient({ driver, schema: { doc, byTsv } });
+        await syncLiveSchema(client as never);
+        await client.doc.create({ data: { id: "d1", tsv: "cat dog" } });
+        await client.doc.create({ data: { id: "d2", tsv: "dog cat" } });
+        expect(await client.byTsv.findMany()).toEqual([
+          { tsv: "'cat' 'dog'", count: 2 },
+        ]);
+        await client.doc.delete({ where: { id: "d1" } });
+        expect(await client.byTsv.findMany()).toEqual([
+          { tsv: "'cat' 'dog'", count: 1 },
+        ]);
+        await cleared(driver);
       }
     );
 
