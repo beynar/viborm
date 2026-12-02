@@ -325,6 +325,15 @@ export class PostgresAdapter implements DatabaseAdapter {
     return sql`REFRESH MATERIALIZED VIEW ${sql.raw(concurrently ? "CONCURRENTLY " : "")}${this.identifiers.table(table)}`;
   }
 
+  refreshAuto(table: string, body: string, source: string): Sql[] {
+    const stored = this.identifiers.table(table);
+    return [
+      sql`LOCK TABLE ${this.identifiers.table(source)} IN SHARE MODE`,
+      sql`DELETE FROM ${stored}`,
+      sql`INSERT INTO ${stored} SELECT * FROM ${this.identifiers.table(body)}`,
+    ];
+  }
+
   literals = {
     ...createStandardLiterals(),
 

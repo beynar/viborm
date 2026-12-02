@@ -13,7 +13,11 @@ import type { IdDomain } from "@validation/primitives/id-codec";
 import type { Scalar, ScalarState } from "@schema/scalars";
 import { type Sql, sql } from "@sql";
 import type { AnyDriver } from "../../../drivers/driver";
-import { MigrationError, VibORMErrorCode } from "../../../errors";
+import {
+  MigrationError,
+  UnsupportedOperationError,
+  VibORMErrorCode,
+} from "../../../errors";
 import { renderQualifiedIdentifier } from "../../../sql/identifiers";
 import {
   decimalConversionConstraintName,
@@ -26,11 +30,15 @@ import {
   mysqlDecimalStorageKind,
 } from "../../decimal";
 import type {
+  AutoViewCascade,
+  AutoViewObject,
+  AutoViewStorage,
   ColumnDef,
   DiffOperation,
   ForeignKeyDef,
   SchemaSnapshot,
   TableDef,
+  ViewDef,
 } from "../../types";
 
 // Regex patterns for spatial type detection
@@ -63,6 +71,10 @@ function classifyDecimalListDescriptorChange(
 
 import { mysqlStringLiteral } from "../../../adapters/databases/mysql/string-literal";
 import {
+  autoViewBodyName,
+  autoViewObjectName,
+} from "../../../schema/view/auto-names";
+import {
   RAW_INDEX_MARKER_PREFIX,
   rawIndexMarker,
   refuseRawIndexStatement,
@@ -70,7 +82,15 @@ import {
 } from "../../raw-index";
 import { readExecutableStatements } from "../../statement-safety";
 import type { CatalogRead, CommandNamespaceResolver } from "../../target";
-import { type LiveRelation, refuseRelationCollision } from "../../view";
+import {
+  AUTO_VIEW_PENDING_HASH,
+  autoViewObjects,
+  declaredViewSql,
+  type LiveRelation,
+  refuseRelationCollision,
+  viewMarker,
+  viewRelationNames,
+} from "../../view";
 import type {
   AddColumnOperation,
   AddForeignKeyOperation,
@@ -214,6 +234,7 @@ function isMySQLExactIntegerType(type: string): boolean {
   const base = type.trim().toUpperCase().split(BASE_TYPE_PATTERN, 1)[0];
   return base === "INT" || base === "INTEGER" || base === "BIGINT";
 }
+
 export class MySQLMigrationDriver
   extends SqlMigrationDriver
   implements CommandNamespaceResolver
@@ -229,6 +250,283 @@ export class MySQLMigrationDriver
     };
   }
   readonly driverName = "mysql";
+
+  /** Its triggers, and a trigger on each parent whose cascade reaches its source. */
+  override autoViewObjects(
+    view: string,
+    storage: AutoViewStorage
+  ): AutoViewObject[] {
+    return autoViewObjects(
+      view,
+      storage,
+      (storage.cascades ?? []).map(({ table, trigger }) => ({
+        kind: "trigger",
+        name: trigger,
+        table,
+      }))
+    );
+  }
+
+  /**
+   * A cascade fires no trigger on MySQL (measured on 8.4: a view kept current
+   * by triggers kept the rows of a deleted parent's children). So each
+   * foreign key whose deletion reaches the source does its action itself, in
+   * a trigger before each delete of its parent: a cascade deletes the
+   * children and a `setNull` of the source's column the view reads sets it,
+   * which fires their triggers, and the native key then finds nothing to
+   * do (measured: a cascade, a `setNull`, two levels). The parent of a
+   * cascade is reached in turn. A cascade that comes back to a table it left
+   * (a self-reference) is refused: MySQL refuses a trigger that changes a
+   * table its statement is changing (error 1442). So is an `onUpdate` that
+   * changes a column of the source the view reads: it fires no trigger
+   * either, and is rare (the default is `noAction`).
+   */
+  override autoViewCascades(
+    view: string,
+    storage: AutoViewStorage,
+    tables: readonly TableDef[]
+  ): AutoViewCascade[] {
+    const refuse = (reason: string): never => {
+      throw new UnsupportedOperationError(
+        `View '${view}' cannot be kept current by triggers on MySQL: ${reason}.`,
+        { meta: { model: view, feature: "auto view", dialect: "mysql" } }
+      );
+    };
+    if (storage.grouped)
+      refuse(
+        "aggregated views kept by triggers deadlock under concurrent writes to one group on MySQL; use an ordinary view, or PostgreSQL, SQLite or SurrealDB"
+      );
+    const reads = new Set(storage.reads);
+    const keys = (table: string) =>
+      tables.find(({ name }) => name === table)?.foreignKeys ?? [];
+    for (const key of keys(storage.source)) {
+      const read = key.columns.find((column) => reads.has(column));
+      if (
+        read !== undefined &&
+        (key.onUpdate === "cascade" || key.onUpdate === "setNull")
+      )
+        refuse(
+          `the foreign key '${key.name}' of '${storage.source}' changes its column '${read}', which the view reads, on an update of '${key.referencedTable}' (onUpdate "${key.onUpdate}"), and that fires no trigger there; declare onUpdate "noAction" or "restrict"`
+        );
+    }
+    const parents = new Map<string, AutoViewCascade>();
+    const reached = new Set([storage.source]);
+    for (const child of reached)
+      for (const key of keys(child)) {
+        const action = key.onDelete;
+        const emulated =
+          action === "cascade" ||
+          (action === "setNull" &&
+            child === storage.source &&
+            key.columns.some((column) => reads.has(column)));
+        if (!emulated) continue;
+        const parent = key.referencedTable;
+        let cascade = parents.get(parent);
+        if (cascade === undefined) {
+          cascade = {
+            table: parent,
+            trigger: autoViewObjectName(view, `_on_${parent}`),
+            children: [],
+          };
+          parents.set(parent, cascade);
+        }
+        cascade.children.push({
+          table: child,
+          columns: key.columns,
+          referencedColumns: key.referencedColumns,
+          action: action === "cascade" ? "cascade" : "setNull",
+        });
+        reached.add(parent);
+      }
+    // A trigger that changes a table its own chain is changing: a cycle of
+    // the parents' triggers, a self-reference the shortest.
+    const visit = (table: string, path: readonly string[]): void => {
+      for (const { table: child } of parents.get(table)?.children ?? []) {
+        if (path.includes(child))
+          refuse(
+            `deleting a row of '${table}' cascades to '${child}', which the same delete reaches first, and MySQL refuses a trigger that changes a table its statement changes (error 1442)`
+          );
+        visit(child, [...path, child]);
+      }
+    };
+    for (const parent of parents.keys()) visit(parent, [parent]);
+    return [...parents.values()].sort((a, b) =>
+      a.table < b.table ? -1 : Number(a.table > b.table)
+    );
+  }
+
+  /**
+   * The table opens with the pending sentinel marker; {@link autoViewFill}
+   * switches its comment to the view's hash only after the initial fill
+   * finishes, so an interrupted fill is repaired on the next push.
+   */
+  protected override autoViewTable(
+    table: TableDef,
+    _marker: string,
+    context: DDLContext
+  ): string[] {
+    const [create, ...rest] = this.generateCreateTable(
+      { type: "createTable", table },
+      context
+    );
+    return [
+      `${create} COMMENT=${this.escapeValue(viewMarker(AUTO_VIEW_PENDING_HASH))}`,
+      ...rest,
+    ];
+  }
+
+  /**
+   * Three triggers on the source, each `BEGIN`, the marker in a comment,
+   * then its statements; then a trigger on each parent of a cascade
+   * (`autoViewCascades`). Row-level views read `<view>_viborm_body` directly
+   * and upsert without a leading `DELETE` on insert, avoiding REPEATABLE READ
+   * gap-lock deadlocks on concurrent inserts into the view's primary key
+   * (measured on 8.4: 0 deadlocks across concurrent inserts, mixed writes and
+   * hot-row updates). An update runs only when a column the view reads
+   * changed (`<=>`), deletes the old key if the primary key moved, upserts
+   * `NEW`, and deletes `NEW` only if the body no longer keeps it.
+   */
+  protected override autoViewKeepers(
+    view: ViewDef,
+    storage: AutoViewStorage,
+    context: DDLContext
+  ): string[] {
+    const quote = (name: string) => this.escapeIdentifier(name);
+    const at = (name: string) => this.tableRef(name, context.destination);
+    const table = at(view.name);
+    const body = at(autoViewBodyName(view.name));
+    const columns = this.autoViewColumns(storage);
+    const marker = `/* ${viewMarker(view.hash)} */`;
+    const same = (cols: readonly string[]) =>
+      cols
+        .map((column) => `NEW.${quote(column)} <=> OLD.${quote(column)}`)
+        .join(" AND ");
+    const match = (ref: "OLD" | "NEW") =>
+      storage.key
+        .map(
+          (column, index) =>
+            `${quote(column)} = ${ref}.${quote(storage.sourceKey[index]!)}`
+        )
+        .join(" AND ");
+    const nonKey = storage.columns.filter(
+      (column) => !storage.key.includes(column.name)
+    );
+    const updated =
+      nonKey.length > 0
+        ? nonKey
+            .map(({ name }) => `${quote(name)} = VALUES(${quote(name)})`)
+            .join(", ")
+        : `${table}.${quote(storage.key[0]!)} = ${table}.${quote(storage.key[0]!)}`;
+    const upsert = (ref: "OLD" | "NEW") =>
+      `INSERT INTO ${table} (${columns}) SELECT ${columns} FROM ${body} WHERE ${match(ref)} ON DUPLICATE KEY UPDATE ${updated}`;
+    const remove = (ref: "OLD" | "NEW") =>
+      `DELETE FROM ${table} WHERE ${match(ref)}`;
+    const block = (statements: readonly string[], indent: string) =>
+      statements.map((statement) => `${indent}${statement};\n`).join("");
+    const trigger = (
+      name: string,
+      timing: string,
+      target: string,
+      statements: string
+    ) =>
+      `CREATE TRIGGER ${at(name)} ${timing} ON ${at(target)} FOR EACH ROW BEGIN\n  ${marker}\n${statements}END`;
+    return [
+      // Install cascade, delete and update triggers before the insert trigger:
+      // MySQL commits each CREATE TRIGGER separately, so installing `_i` last
+      // ensures no row enters the view before every trigger that maintains it
+      // is already active.
+      ...(storage.cascades ?? []).map(
+        ({ table: parent, trigger: name, children }) =>
+          trigger(
+            name,
+            "BEFORE DELETE",
+            parent,
+            block(
+              children.map(
+                ({
+                  table: child,
+                  columns: cols,
+                  referencedColumns,
+                  action,
+                }) => {
+                  const join = cols
+                    .map(
+                      (column, index) =>
+                        `${quote(column)} = OLD.${quote(referencedColumns[index]!)}`
+                    )
+                    .join(" AND ");
+                  return action === "cascade"
+                    ? `DELETE FROM ${at(child)} WHERE ${join}`
+                    : `UPDATE ${at(child)} SET ${cols.map((column) => `${quote(column)} = NULL`).join(", ")} WHERE ${join}`;
+                }
+              ),
+              "  "
+            )
+          )
+      ),
+      trigger(
+        autoViewObjectName(view.name, "_d"),
+        "AFTER DELETE",
+        storage.source,
+        block([remove("OLD")], "  ")
+      ),
+      trigger(
+        autoViewObjectName(view.name, "_u"),
+        "AFTER UPDATE",
+        storage.source,
+        [
+          `  IF NOT (${same(storage.reads)}) THEN`,
+          `    IF NOT (${same(storage.sourceKey)}) THEN`,
+          `      ${remove("OLD")};`,
+          "    END IF;",
+          `    ${upsert("NEW")};`,
+          `    IF NOT EXISTS (SELECT 1 FROM ${body} WHERE ${match("NEW")}) THEN`,
+          `      ${remove("NEW")};`,
+          "    END IF;",
+          "  END IF;",
+          "",
+        ].join("\n")
+      ),
+      trigger(
+        autoViewObjectName(view.name, "_i"),
+        "AFTER INSERT",
+        storage.source,
+        block([upsert("NEW")], "  ")
+      ),
+    ];
+  }
+
+  /**
+   * Computed after the triggers, since each DDL statement commits on its own
+   * here. `FOR SHARE` holds existing rows while filling, and the duplicate
+   * branch is a no-op so a fresher row a concurrent trigger wrote is never
+   * overwritten under READ COMMITTED. Only after the fill finishes does
+   * `ALTER TABLE … COMMENT=` stamp the view's hash.
+   */
+  protected override autoViewFill(
+    view: ViewDef,
+    storage: AutoViewStorage,
+    context: DDLContext
+  ): string[] {
+    const quote = (name: string) => this.escapeIdentifier(name);
+    const table = this.tableRef(view.name, context.destination);
+    const pk = quote(storage.key[0]!);
+    const columns = this.autoViewColumns(storage);
+    return [
+      `INSERT INTO ${table} (${columns}) SELECT ${columns} FROM (${declaredViewSql(view)} FOR SHARE) AS ${quote("b")} ON DUPLICATE KEY UPDATE ${table}.${pk} = ${table}.${pk}`,
+      `ALTER TABLE ${table} COMMENT=${this.escapeValue(viewMarker(view.hash))}`,
+    ];
+  }
+
+  /** A trigger is named in its database. */
+  protected override dropAutoViewObject(
+    object: AutoViewObject,
+    context: DDLContext
+  ): string {
+    return object.kind === "trigger"
+      ? `DROP TRIGGER IF EXISTS ${this.tableRef(object.name, context.destination)}`
+      : super.dropAutoViewObject(object, context);
+  }
 
   readonly capabilities: MigrationCapabilities = {
     supportsNativeEnums: true, // MySQL has inline ENUM type
@@ -281,7 +579,7 @@ export class MySQLMigrationDriver
     const names = new Set(
       snapshots.flatMap((snapshot) => [
         ...snapshot.tables.map((table) => table.name),
-        ...(snapshot.views ?? []).map((view) => view.name),
+        ...(snapshot.views ?? []).flatMap(viewRelationNames),
       ])
     );
     if (names.size === 0) return false;
@@ -290,8 +588,9 @@ export class MySQLMigrationDriver
       TABLE_NAME: string;
       TABLE_TYPE: string;
       VIEW_DEFINITION: string | null;
+      TABLE_COMMENT: string | null;
     }>(
-      "SELECT t.TABLE_NAME, t.TABLE_TYPE, v.VIEW_DEFINITION FROM information_schema.TABLES t LEFT JOIN information_schema.VIEWS v ON v.TABLE_SCHEMA = t.TABLE_SCHEMA AND v.TABLE_NAME = t.TABLE_NAME WHERE t.TABLE_SCHEMA = ?",
+      "SELECT t.TABLE_NAME, t.TABLE_TYPE, v.VIEW_DEFINITION, t.TABLE_COMMENT FROM information_schema.TABLES t LEFT JOIN information_schema.VIEWS v ON v.TABLE_SCHEMA = t.TABLE_SCHEMA AND v.TABLE_NAME = t.TABLE_NAME WHERE t.TABLE_SCHEMA = ?",
       [namespace]
     );
     refuseRelationCollision(
@@ -304,6 +603,7 @@ export class MySQLMigrationDriver
                 name: row.TABLE_NAME,
                 kind: row.TABLE_TYPE === "VIEW" ? "view" : "table",
                 definition: row.VIEW_DEFINITION,
+                comment: row.TABLE_COMMENT ?? undefined,
               },
             ]
           : []

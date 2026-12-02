@@ -30,7 +30,15 @@ import type {
   UniqueConstraintDef,
   ViewDef,
 } from "../../types";
-import { readViewMarker } from "../../view";
+import {
+  holdsAutoViewBody,
+  type LiveAutoKeeper,
+  type LiveAutoTable,
+  readAutoViews,
+  readKeeperMarker,
+  readViewMarker,
+  viewMarker,
+} from "../../view";
 import { mapReferentialAction } from "../utils";
 import type {
   SqliteColumn,
@@ -265,12 +273,12 @@ export async function introspect(
   // PRAGMAs. Filter that exact prefix only where the driver's capability
   // reserves it; GLOB treats `_` literally, and an ordinary SQLite
   // application's similarly named tables stay visible.
-  // The views ride along too: one carrying VibORM's marker is the schema's.
+  // The views and triggers ride along too: any carrying VibORM's marker belong to this schema.
   const relationsResult = await executeRaw<SqliteTable>(
     `
-    SELECT name, sql, type
+    SELECT name, sql, type, tbl_name
     FROM sqlite_master
-    WHERE (type = 'table' OR type = 'view')
+    WHERE (type = 'table' OR type = 'view' OR type = 'trigger')
       AND name NOT LIKE 'sqlite_%'
       AND name <> ?
       ${reservedTablePrefixes === "_cf_" ? "AND name NOT GLOB '_cf_*'" : ""}
@@ -283,8 +291,20 @@ export async function introspect(
   // SQLite does not check what a view reads when one is dropped, so its
   // reads are not read here: push takes a declared view's from its declaration.
   const views: ViewDef[] = [];
+  const keepers: LiveAutoKeeper[] = [];
 
   for (const tableRow of relationsResult.rows) {
+    if (tableRow.type === "trigger") {
+      const hash = readKeeperMarker(tableRow.sql);
+      if (hash !== undefined)
+        keepers.push({
+          kind: "trigger",
+          name: tableRow.name,
+          table: tableRow.tbl_name ?? undefined,
+          hash,
+        });
+      continue;
+    }
     if (tableRow.type === "view") {
       const hash = readViewMarker(tableRow.sql);
       if (hash !== undefined)
@@ -530,6 +550,45 @@ export async function introspect(
     });
   }
 
+  // A table whose statement opens with a view's marker holds a view kept by
+  // triggers, which is the view and not a table; its keepers are the
+  // triggers whose statement carries the same marker.
+  const autoTables: LiveAutoTable[] = [];
+  const sqlByTable = new Map(
+    relationsResult.rows.map((row) => [row.name, row.sql])
+  );
+  for (let at = tables.length - 1; at >= 0; at--) {
+    const table = tables[at]!;
+    const hash = readAutoTableMarker(sqlByTable.get(table.name));
+    if (hash === undefined) continue;
+    autoTables.unshift({ name: table.name, hash, indexes: table.indexes });
+    tables.splice(at, 1);
+  }
+  if (autoTables.length > 0 || keepers.length > 0 || holdsAutoViewBody(views)) {
+    views.push(...readAutoViews(autoTables, keepers, views));
+    views.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  }
+
   // SQLite doesn't have native enum types
   return { tables, enums: [], ...(views.length > 0 ? { views } : {}) };
 }
+
+/**
+ * The hash a table's statement names in the marker it opens its column list
+ * with (`CREATE TABLE "v" (/* viborm_view_<hash> *\/ …`), where a view kept by
+ * triggers carries it.
+ */
+function readAutoTableMarker(
+  text: string | null | undefined
+): string | undefined {
+  return text?.match(AUTO_TABLE_MARKER)?.[1];
+}
+
+/** A table's marker as the comment it is, where it holds a view kept by triggers. */
+export function autoTableComment(
+  text: string | null | undefined
+): string | undefined {
+  const hash = readAutoTableMarker(text);
+  return hash === undefined ? undefined : viewMarker(hash);
+}
+const AUTO_TABLE_MARKER = /^[^(]*\(\/\* viborm_view_([0-9a-f]{40}) \*\//;

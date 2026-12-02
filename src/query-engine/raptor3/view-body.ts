@@ -18,10 +18,13 @@ import type { DatabaseAdapter } from "@adapters/database-adapter";
 import { FeatureNotSupportedError, UnsupportedOperationError } from "@errors";
 import type { Schema } from "@schema/hydration";
 import type { AnyModel } from "@schema/model";
+import { getModelKeyCatalog } from "@schema/model/keys";
 import type { Scalar } from "@schema/scalars/base";
+import { AUTO_VIEW_NAME_BYTES } from "@schema/view/auto-names";
 import { type ViewAggregate, viewFacts } from "@schema/view/facts";
 import type { Sql } from "@sql";
 import { isRecord } from "@validation/value-guards";
+import { type KeptViewReasons, refuseUnkept } from "./kept-view";
 import { aggregatedIdentifier, isCompact } from "./shared/identifier";
 import {
   type OrderTerm,
@@ -297,13 +300,85 @@ class ViewBodyQueries extends SqlQueries {
   }
 
   /** Every caller's SQL operand is settled here before it is lowered. */
-  override settleRows(): Sql {
+  override settleRows(_fragment: Sql): Sql {
     return refuse(
       this.#view,
       "filters with an SQL fragment",
       "a view's query holds plain values, which its migration writes as literals"
     );
   }
+}
+
+/** Why a view its triggers keep current cannot hold what a kept view cannot. */
+const AUTO: KeptViewReasons = {
+  stale:
+    "its triggers keep it current for the writes to its source table only, so what it reads of another table would go stale",
+  unordered:
+    "its triggers compute again the row or the group a write touched, and a view holds every row its filter keeps, in no order",
+  distinct:
+    "its triggers compute again the row a write touched, and a view holds one row per row of its source",
+  unfiltered:
+    "its triggers compute again the group a write touched, and keep no filter of the groups; filter them where the view is read",
+  noStep:
+    "its triggers find a group by the values of its fields, and a time step's period is computed from one",
+};
+
+/**
+ * Refuses what a view declared `.materialized({ refresh: "auto" })` cannot
+ * hold (`kept-view.ts`), and what its triggers need beside: a table as its
+ * source, and a key to find what a write touched by, the source's primary
+ * key in a view of rows, grouped fields that hold no NULL in a view of
+ * groups.
+ */
+function refuseAuto(
+  view: AnyModel,
+  source: AnyModel,
+  admitted: Arguments,
+  queries: SqlQueries
+): void {
+  const name = nameOf(view);
+  const at = (clause: string, reason: string): never =>
+    refuse(name, clause, reason);
+  const table = tableOf(view);
+  if (table.length > AUTO_VIEW_NAME_BYTES)
+    at(
+      `is named '${table}', longer than ${AUTO_VIEW_NAME_BYTES} characters`,
+      "the view that holds its body takes its name and '_viborm_body', within the 63 bytes of a name"
+    );
+  if (viewFacts(source) !== undefined)
+    at(
+      `reads the view '${nameOf(source)}'`,
+      "triggers keep a view current from the writes to a table, and a view takes none"
+    );
+  refuseUnkept(
+    view,
+    admitted,
+    admitted.where === undefined
+      ? undefined
+      : queries.prepareSelector(source, admitted.where).predicate,
+    AUTO,
+    at
+  );
+  const { columns, aggregated } = viewFacts(view)!;
+  if (aggregated === undefined) {
+    const primary = getModelKeyCatalog(source).addressableKeys.find(
+      (key) => key.kind === "primary"
+    );
+    if (!primary?.fields.every((field) => columns.includes(field)))
+      at(
+        `does not select the key of '${nameOf(source)}'`,
+        "its triggers find the row a write touched by that key"
+      );
+    return;
+  }
+  const nullable = aggregated.by.find(
+    (field) => aggregated.scalars[field]?.["~"].state.nullable
+  );
+  if (nullable !== undefined)
+    at(
+      `groups by the nullable '${nullable}'`,
+      "a group of NULL has no key its triggers can find it by"
+    );
 }
 
 /**
@@ -358,6 +433,8 @@ export function viewBody(context: ViewBodyContext, view: AnyModel): ViewBody {
     );
   }
   refuseRoot(name, admitted);
+  if (viewFacts(view)!.refresh === "auto")
+    refuseAuto(view, source, admitted, queries);
   queries.unordered = aggregated !== undefined && admitted.take === undefined;
   let statement: Sql;
   try {

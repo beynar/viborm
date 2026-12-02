@@ -6,8 +6,10 @@
 
 export interface SqliteTable {
   name: string;
-  /** `table`, or `view`: one read of `sqlite_master` lists both. */
+  /** `table`, `view`, or `trigger`: one read of `sqlite_master` lists all three. */
   type: string;
+  /** The table a trigger fires on (present for `type === "trigger"`). */
+  tbl_name?: string | null;
   /**
    * The `CREATE TABLE` statement SQLite stored, verbatim.
    *

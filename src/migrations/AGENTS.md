@@ -1451,6 +1451,45 @@ created materialized view is computed by its `CREATE`, the view missing until
 it ends (`formatOperation`). `$refresh` is the client's (the adapter's
 `refresh`), never a migration.
 
+A view declared `.materialized({ refresh: "auto" })` is a table kept by
+triggers where the bound driver `keepsViewsByTriggers()` (every
+`SqlMigrationDriver`; SurrealDB keeps every view itself, so there it is the
+ordinary view of the same hash). Its identity adds `auto` (the triggers'
+revision, `AUTO_REVISION`) and its keys. `ViewDef.auto` holds `objects`
+(every keeper, sorted by kind then name: the three source triggers
+`<view>_viborm_i/_u/_d`, PostgreSQL's trigger function `<view>_viborm` and its
+`BEGIN ATOMIC` recompute function `<view>_viborm_k` (marked by its comment;
+preflight checks PostgreSQL 14+, group locks use `pg_catalog.hash_record`),
+MySQL's `<view>_viborm_on_<parent>` triggers, the body view
+`<view>_viborm_body`; names from `schema/view/auto-names.ts`, which the
+client's `$refresh` reads too) and, from the declaration only, `storage`
+(source, columns, key, the source columns it reads, MySQL's `cascades`).
+MySQL supports row-level auto views only (aggregated auto views deadlock
+under InnoDB locking and are refused in W005), upserts directly from
+`<view>_viborm_body` without a leading `DELETE` on insert (avoiding
+REPEATABLE READ gap-lock deadlocks), opens its table with
+`AUTO_VIEW_PENDING_HASH` and stamps the final hash via `ALTER TABLE COMMENT=`
+only after the initial `FOR SHARE` fill (`ON DUPLICATE KEY UPDATE pk = pk`),
+and refuses any column narrowed relative to its source. The table's marker
+is its comment (PostgreSQL, MySQL) or a comment opening its column list
+(SQLite); a keeper's marker is in its body. Introspection reads a marked
+table as the view (`readAutoViews`), folds its body view in, lists the
+keepers it finds (PostgreSQL marks disabled triggers `tgenabled = 'D'` as
+drift while retaining them in `objects` for clean drops), and recovers
+tableless leftovers including orphan triggers/functions without table or
+body. The differ keeps such a view only when its hash AND its objects match
+(`sameAutoViewObjects`), so a trigger dropped or disabled by hand replaces
+it. `withViewReplacements` replaces it around any table operation but an
+index's on a table its triggers fire on or change (`watchedTables`). Its
+creation is one operation: table, body view, keepers, then the filling (and
+MySQL's final marker comment). Its drop drops the keepers (`IF EXISTS`), then
+the table; a reset does the same (`keepers` of a `PlannedTableDrop`, probed
+as a table). The probes read the table, the body view and each trigger by
+its statement (`autoViewProbes`). The PostgreSQL catalog digest abstains on
+a namespace holding a marked table or marked auto-view function. The
+statement classifier reads a `BEGIN ATOMIC` body as part of its `CREATE
+FUNCTION`.
+
 Preflight (`refuseRelationCollision`, from each SQL driver's
 `preflightSchemaRequirements`) refuses before effects, V11009, a declared
 table whose name is a view, materialized or not, without the marker, and a

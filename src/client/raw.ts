@@ -56,8 +56,10 @@ import {
 } from "@query-engine/transaction-operation";
 import { type AnyModel, getTableName } from "@schema/model";
 import { getModelKeyCatalog } from "@schema/model/keys";
+import { autoViewBodyName } from "@schema/view/auto-names";
 import { viewFacts } from "@schema/view/facts";
 import { isSql, Sql } from "@sql";
+import { executeArrayTransaction } from "./array-transaction";
 
 /** The four raw methods, spelled exactly as a caller types them. */
 export type RawMethodName =
@@ -129,7 +131,8 @@ async function sendRefresh(
   options: unknown
 ): Promise<void> {
   const name = model["~"].names.ts;
-  if (!viewFacts(model)?.materialized)
+  const facts = viewFacts(model);
+  if (!facts?.materialized)
     throw new UnsupportedOperationError(
       `'${name}' is not a materialized view ($refresh).`
     );
@@ -140,10 +143,39 @@ async function sendRefresh(
     throw new UnsupportedOperationError(
       `'${name}' has no key to be refreshed concurrently by ($refresh).`
     );
-  const statement = (
-    engine.driver.adapter as Pick<DatabaseAdapter, "refresh">
-  ).refresh?.(getTableName(model), concurrently);
-  if (statement) await createRawSurface({ engine }).$executeRaw(statement);
+  const adapter = engine.driver.adapter as unknown as DatabaseAdapter;
+  const table = getTableName(model);
+  const raw = createRawSurface({ engine });
+  // A view kept by triggers is computed whole again from the view that holds
+  // its body, atomically inside the active transaction or one of its own.
+  if (facts.refresh === "auto") {
+    const key = getModelKeyCatalog(model).addressableKeys[0]?.fields[0];
+    const statements = adapter.refreshAuto?.(
+      table,
+      autoViewBodyName(table),
+      getTableName(facts.source),
+      key ? model["~"].getFieldName(key).sql : ""
+    );
+    if (!statements) return;
+    const ops = statements.map((statement) => raw.$executeRaw(statement));
+    if (engine.transaction) {
+      for (const op of ops) await op;
+    } else {
+      await executeArrayTransaction(
+        ops,
+        engine,
+        undefined,
+        createOperationExecutionContext(
+          "$transaction",
+          "$transaction([...])",
+          engine.extensionChain
+        )
+      );
+    }
+    return;
+  }
+  const statement = adapter.refresh?.(table, concurrently);
+  if (statement) await raw.$executeRaw(statement);
 }
 
 /**

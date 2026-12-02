@@ -1073,5 +1073,17 @@ export interface DatabaseAdapter {
    */
   readonly refresh?: (table: string, concurrently: boolean) => Sql;
 
+  /**
+   * The statements that recompute a view kept by triggers (`refresh: "auto"`)
+   * from its body view, run atomically by `$refresh()`. Absence means the
+   * database keeps the view itself (SurrealDB) and `$refresh()` sends nothing.
+   */
+  readonly refreshAuto?: (
+    table: string,
+    body: string,
+    source: string,
+    keyColumn: string
+  ) => Sql[];
+
   result: AdapterResultParser;
 }

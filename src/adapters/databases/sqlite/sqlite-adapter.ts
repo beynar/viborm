@@ -1062,5 +1062,13 @@ export class SQLiteAdapter implements DatabaseAdapter {
     };
   })();
 
+  refreshAuto(table: string, body: string): Sql[] {
+    const stored = this.identifiers.table(table);
+    return [
+      sql`DELETE FROM ${stored}`,
+      sql`INSERT INTO ${stored} SELECT * FROM ${this.identifiers.table(body)}`,
+    ];
+  }
+
   result: AdapterResultParser = { ...SQLITE_RESULT };
 }

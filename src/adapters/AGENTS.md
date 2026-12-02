@@ -211,7 +211,7 @@ date style or driver changes. Only PostgreSQL has it.
 Absence means the dialect groups by no time step, and the engine refuses the
 call before any statement; do not add a capability boolean beside it.
 
-### Rule 8c: A View Refresh Is One Optional Member
+### Rule 8c: A View Refresh Is Optional Adapter Protocol
 
 `DatabaseAdapter.refresh(table, concurrently)` is the statement that
 recomputes a materialized view (`<view>.$refresh()`), its table written by
@@ -220,6 +220,13 @@ it. Absence means the database stores no view's rows (a materialized view is
 an ordinary one there, or the database keeps it current) and `$refresh()`
 sends nothing; its refusals (not a materialized view, `concurrently` without
 a key) are the client's, on every dialect.
+
+`DatabaseAdapter.refreshAuto(table, body, source, keyColumn)` is the
+statement list that atomically recomputes a view kept by triggers
+(`refresh: "auto"`) from its body view inside `$refresh()`: PostgreSQL locks
+`source` in `SHARE` mode before `DELETE` and `INSERT`, MySQL uses a no-op
+`ON DUPLICATE KEY UPDATE`, SQLite runs `DELETE` and `INSERT`, and SurrealDB
+omits it because the database keeps the view current itself.
 
 ### Rule 9: List Updates Receive One Complete Container
 
