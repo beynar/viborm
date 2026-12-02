@@ -270,24 +270,38 @@ function autoViewStorage(
 }
 
 /**
- * Refuses a view kept by triggers whose key is stored narrower than its
- * source stores it: MySQL keys a string column in a `VARCHAR(191)`, where an
- * unindexed one is `TEXT`, and a longer value the source holds would be
- * refused by the view's table, failing the write that brought it.
+ * Refuses a view kept by triggers whose stored column (key or indexed) is
+ * narrowed relative to its source: MySQL keys or indexes a string column as
+ * `VARCHAR(191)` where an unindexed source column is `TEXT`, so a longer
+ * value written to the source would fail inside the trigger or initial fill.
  */
-function refuseNarrowedKey(
+function refuseNarrowedColumns(
   view: string,
+  model: AnyModel,
   storage: AutoViewStorage,
   tables: readonly TableDef[]
 ): void {
+  const facts = viewFacts(model)!;
   const source = tables.find(({ name }) => name === storage.source);
-  for (const [at, column] of storage.key.entries()) {
-    const stored = storage.columns.find(({ name }) => name === column)?.type;
-    const held = storage.sourceKey[at]!;
-    const read = source?.columns.find(({ name }) => name === held)?.type;
-    if (read === undefined || stored === read) continue;
+  if (source === undefined) return;
+  for (const field of facts.columns) {
+    const held = heldField(facts, field);
+    if (held === undefined) continue;
+    const column = model["~"].getFieldName(field).sql;
+    const sourceColumn = facts.source["~"].getFieldName(held).sql;
+    const target = storage.columns.find(({ name }) => name === column);
+    const read = source.columns.find(({ name }) => name === sourceColumn)?.type;
+    if (read === undefined || target === undefined || target.type === read)
+      continue;
+    // Match a narrower source column (e.g. an indexed VARCHAR(191) FK) so a
+    // later `.index()` on the view never hits a bare CREATE INDEX on TEXT.
+    if (target.type.toUpperCase() === "TEXT") {
+      target.type = read;
+      continue;
+    }
+    if (!read.toUpperCase().includes("TEXT")) continue;
     throw new UnsupportedOperationError(
-      `View '${view}' cannot be kept current by triggers: its key '${column}' would be stored as ${stored}, narrower than its source's ${read}, and a longer value written to '${storage.source}' would be refused. Index '${held}' on its source, which keys it there the same way.`,
+      `View '${view}' cannot be kept current by triggers: its column '${column}' would be stored as ${target.type}, narrower than its source's ${read}, and a longer value written to '${storage.source}' would be refused. Index '${sourceColumn}' on its source, which stores it there the same way.`,
       { meta: { model: view, feature: "auto view" } }
     );
   }
@@ -333,7 +347,7 @@ export function serializeResolvedModels(
   // materialized view its indexes.
   const views: ViewDef[] = [];
   // Each view kept by triggers, whose keepers are known once every table is.
-  const autoViews: [ViewDef, AutoViewStorage][] = [];
+  const autoViews: [ViewDef, AutoViewStorage, AnyModel][] = [];
 
   /**
    * The column of `model`'s scalar `fieldName` in its table `tableName`: a
@@ -458,10 +472,7 @@ export function serializeResolvedModels(
       // A view kept by triggers is a table keyed by the view's key: its
       // primary key is that key, and its other keys are unique indexes.
       const storage = definition.auto
-        ? {
-            ...autoViewStorage(model, tableName, columnOf),
-            ...(definition.keyed ? { keyed: { ...definition.keyed } } : {}),
-          }
+        ? autoViewStorage(model, tableName, columnOf)
         : undefined;
       // Through the driver's own pass over a table's indexes, so a view's
       // index is named and typed as a table's would be.
@@ -492,7 +503,7 @@ export function serializeResolvedModels(
         ...(indexes.length > 0 ? { indexes } : {}),
       };
       views.push(def);
-      if (storage) autoViews.push([def, storage]);
+      if (storage) autoViews.push([def, storage, model]);
       continue;
     }
 
@@ -1072,11 +1083,11 @@ export function serializeResolvedModels(
   }
 
   const finalized = tables.map((table) => migrationDriver.finalizeTable(table));
-  for (const [view, storage] of autoViews) {
-    // MySQL keys a string column in a narrower type than it stores one in;
-    // elsewhere a key column is its source's (SQLite's enum names its own).
+  for (const [view, storage, model] of autoViews) {
+    // MySQL keys or indexes a string column in a narrower type than it stores
+    // an unindexed one in; elsewhere a column keeps its source's type.
     if (migrationDriver.dialect === "mysql")
-      refuseNarrowedKey(view.name, storage, finalized);
+      refuseNarrowedColumns(view.name, model, storage, finalized);
     const cascades = migrationDriver.autoViewCascades(
       view.name,
       storage,

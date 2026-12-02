@@ -450,39 +450,46 @@ is the view's key: its source's id, or its `by` fields):
 - three triggers on the source, `<view>_viborm_i`, `_u` and `_d`, after each
   insert, update and delete; an update fires them only where a column the
   view reads changed;
-- on PostgreSQL (14 or later), the function they call, `<view>_viborm()`,
-  and the one that computes a row or a group again, `<view>_viborm_k`, a
-  SQL function parsed when it is created (`BEGIN ATOMIC`): its comparisons
-  are resolved as the migration resolves them, so a key of an extension's
-  type (`citext`) compares as the view groups it. It runs as its owner, the
-  role that ran the migration (`SECURITY DEFINER`), as a MySQL trigger runs
-  as its definer: a role that writes the source needs no right on the
-  view's table. Two writes to one group wait for each other on a lock of
-  that group for the transaction (`pg_advisory_xact_lock`): without it, the
-  second write would be refused. Dropping the view's table by hand takes
-  `CASCADE` there, which that function depends on;
-- on MySQL, a trigger before each delete of a parent whose `onDelete`
-  cascade (or `setNull` of a column the view reads) reaches the source,
-  `<view>_viborm_on_<parent>`: MySQL runs no trigger for the rows a cascade
-  changes, so this trigger deletes them itself first. A cascade that comes
+- on PostgreSQL (14 or later, checked before migration effects), the function
+  they call, `<view>_viborm()`, and the one that computes a row or a group
+  again, `<view>_viborm_k`, a SQL function parsed when it is created
+  (`BEGIN ATOMIC`): its comparisons are resolved as the migration resolves
+  them, so a key of an extension's type (`citext`) compares as the view
+  groups it. It runs as its owner, the role that ran the migration
+  (`SECURITY DEFINER`), as a MySQL trigger runs as its definer: a role that
+  writes the source needs no right on the view's table. Two writes to one
+  group wait for each other on a lock of that group for the transaction
+  (`pg_advisory_xact_lock` keyed by `pg_catalog.hash_record`, which agrees
+  with the group's equality regardless of session settings or `citext` case):
+  without it, the second write would be refused. Under `REPEATABLE READ` or
+  `SERIALIZABLE`, concurrent writes to the same group can still fail (with
+  `23505` or `40001`) and must be retried; two transactions writing multiple
+  groups in opposite order can deadlock. Dropping the view's table by hand
+  takes `CASCADE` there, which that function depends on;
+- on MySQL, row-level views only: aggregated auto views (`by`) are refused
+  (`W005`), because concurrent writes to one group deadlock under InnoDB
+  locking (use an ordinary view on MySQL, or PostgreSQL, SQLite or SurrealDB).
+  A trigger before each delete of a parent whose `onDelete` cascade (or
+  `setNull` of a column the view reads) reaches the source,
+  `<view>_viborm_on_<parent>`, deletes or clears the children itself first,
+  because MySQL runs no trigger for native FK cascades. A cascade that comes
   back to a table it left (a self-reference) is refused, as is an
   `onUpdate: "cascade"` or `"setNull"` that changes a column the view reads.
-  Each trigger reads its group's rows with `FOR SHARE`: under READ COMMITTED
-  a trigger otherwise reads with the snapshot of the statement that fired
-  it, and two writes to one group left the view a row short (measured).
-  A parent's trigger deletes the children itself, so a `deleteMany` of
-  parents filtered on those children (`where: { sales: { some: … } }`) is
-  refused by MySQL (error 1442: a trigger cannot change a table its
-  statement reads). Read the parents' keys first, then delete by key.
-  A `by` field of text no index of the source takes is refused: MySQL
-  keys the view's table on it in a `VARCHAR(191)`, narrower than the
-  source's `TEXT`. Index it on the source.
+  A `deleteMany` of parents filtered on those children
+  (`where: { sales: { some: … } }`) is refused by MySQL (error 1442: a
+  trigger cannot change a table its statement reads): read the parents' keys
+  first, then delete by key. A key or indexed text column that no index of
+  the source covers is refused: MySQL stores an indexed text column as
+  `VARCHAR(191)`, narrower than the source's `TEXT`. Index it on the source.
 
 The names past 63 characters are cut and end with a hash. A migration
 creates all of it, and computes the rows, in one operation. **While it
 computes them, writes to the source wait**: on PostgreSQL and the SQLite
 family until the migration's transaction ends, on MySQL until the filling
 statement ends. On a large table, run that migration when writes can wait.
+On MySQL the table opens with a pending marker and receives the view's hash
+only after the initial fill completes, so an interrupted fill is repaired on
+the next `push`.
 
 The cost is on the writes: each write to the source reads the rows of its
 group (a view of groups) or its row, and rewrites the view's row. A write
@@ -494,21 +501,24 @@ every migration.
 
 `$refresh()` deletes the view's rows and computes them again from its
 query: use it after a write the triggers did not see (a `TRUNCATE`, a bulk
-load that disables them). It is two statements; inside `$transaction` they
-are one. `concurrently` changes nothing.
+load that disables them). It runs atomically inside the active transaction
+or its own transaction (a single batch on D1), and on PostgreSQL takes
+`LOCK TABLE <source> IN SHARE MODE` so concurrent writers wait cleanly
+while readers stay unblocked. `concurrently` changes nothing.
 
 A name the view's body takes, `<view>_viborm_body`, that a relation
 VibORM did not create already holds is refused before any change. What a
-hand left of such a view (its table dropped, its triggers and body kept) is
-dropped by the next `push`, which then creates the view again.
+hand left of such a view (its table dropped, or both its table and body view
+dropped, leaving triggers or functions behind) is dropped by the next `push`,
+which then creates the view again.
 
 A replacement drops the triggers with the table. A migration replaces such
 a view when its query changes, and when it changes in any way, but an
 index's creation or drop, a table its triggers fire on or change (its
 source, and on MySQL a parent of a cascade and its children): a trigger
-names their columns. A trigger dropped by hand is seen by the next `push`,
-which replaces the view. On SurrealDB, `refresh: "auto"` is the view it
-already is: the database keeps every view current.
+names their columns. A trigger dropped or disabled by hand is seen by the
+next `push`, which replaces the view. On SurrealDB, `refresh: "auto"` is
+the view it already is: the database keeps every view current.
 
 The user that runs migrations needs the right to create triggers (MySQL's
 `TRIGGER` privilege; with binary logging on, some hosts also ask for
@@ -602,9 +612,8 @@ on each call of a client. So the only extension facts inside a view are schema
 facts.
 
 - **A schema `.omit()` field is not a column of a view.** It cannot be
-  selected, in the view's root or in a relation it selects. An aggregate can
-  still read it, as in any read: `_aggregate: { sessions: { _max: { token: true } } }`
-  puts the largest `token` in the view.
+  selected, grouped by or aggregated, in the view's root or in a relation it
+  selects: `_count`, `where` and `orderBy` still accept it, as in any read.
 - **Soft delete is not applied inside the view's query.** A view over a model
   with [soft delete](/docs/extensions/soft-delete) shows deleted rows, unless
   its query filters them: `where: { deletedAt: null }`. When the view selects
@@ -622,9 +631,9 @@ facts.
 | Database | Views | Materialized | Kept by triggers |
 | --- | --- | --- | --- |
 | PostgreSQL | ✅ JSON columns are `json` | ✅ | ✅ |
-| MySQL | ✅ JSON columns are `JSON` | an ordinary view | ✅ cascades done by triggers on the parents |
+| MySQL | ✅ JSON columns are `JSON` | an ordinary view | ✅ row-level views (cascades done by parent triggers; aggregated views refused) |
 | SQLite | ✅ JSON columns are text | an ordinary view | ✅ |
-| libSQL, D1, Durable Objects | The SQL is SQLite's. Not run with views in VibORM's test suite yet; D1 takes them through `migrate`, since it refuses a live `push` | an ordinary view | ✅ (D1 through `migrate`) |
+| libSQL, D1, Durable Objects | ✅ (SQLite SQL; D1 takes them through `migrate`, since it refuses a live `push`) | an ordinary view | ✅ (D1 through `migrate`) |
 | SurrealDB | ✅ the source's own fields and its totals, see [below](#surrealdb) | every view is kept current by the database | the same view |
 | Snowflake | A schema holding a view is refused | | |
 

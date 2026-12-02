@@ -76,15 +76,6 @@ export interface ViewBodyContext {
   readonly columns: ViewColumnSql;
 }
 
-/**
- * The key a body is written for: each field of it tested equal to the SQL
- * `value` gives it (a trigger's `NEW."shopId"`).
- */
-export interface ViewBodyKey {
-  readonly fields: readonly string[];
-  readonly value: (field: string) => Sql;
-}
-
 export interface ViewBody {
   /** The view's SELECT, bound values still in it. */
   readonly statement: Sql;
@@ -308,15 +299,8 @@ class ViewBodyQueries extends SqlQueries {
     return this.unordered ? [] : super.groupOrderTerms(...order);
   }
 
-  /**
-   * Set where the body is written for one key (`keyed`): its filter then
-   * holds the key's tests, each an SQL operand naming the trigger's row.
-   */
-  keyed = false;
-
   /** Every caller's SQL operand is settled here before it is lowered. */
-  override settleRows(fragment: Sql): Sql {
-    if (this.keyed) return super.settleRows(fragment);
+  override settleRows(_fragment: Sql): Sql {
     return refuse(
       this.#view,
       "filters with an SQL fragment",
@@ -413,25 +397,8 @@ function asData(this: unknown, key: string, value: unknown): unknown {
  * compiler without extension, row domain or call, refused where a view cannot
  * hold what it says (plan §2.2).
  */
-export function viewBody(
-  context: ViewBodyContext,
-  view: AnyModel,
-  keyed?: ViewBodyKey
-): ViewBody {
-  const { source, aggregated } = viewFacts(view)!;
-  let { query } = viewFacts(view)!;
-  // The body of one row or group: the view's filter and, for each field of
-  // its key, the test that it holds the trigger row's value.
-  if (keyed)
-    query = {
-      ...query,
-      where: {
-        AND: [
-          ...(query.where === undefined ? [] : [query.where]),
-          ...keyed.fields.map((field) => ({ [field]: keyed.value(field) })),
-        ],
-      },
-    };
+export function viewBody(context: ViewBodyContext, view: AnyModel): ViewBody {
+  const { source, query, aggregated } = viewFacts(view)!;
   const schema = new EngineSchema(context.schema, context.resolved);
   const { adapter, columns } = context;
   // Every persistent table a lowering names goes through this one renderer.
@@ -452,7 +419,6 @@ export function viewBody(
     });
   const name = nameOf(view);
   const queries = new ViewBodyQueries(schema, adapter, view, columns);
-  queries.keyed = keyed !== undefined;
   const operation = aggregated ? "groupBy" : "findMany";
   // The refusal of a query its source does not take names the view, not
   // only the read of the source that would have taken it.
@@ -467,7 +433,7 @@ export function viewBody(
     );
   }
   refuseRoot(name, admitted);
-  if (viewFacts(view)!.refresh === "auto" && keyed === undefined)
+  if (viewFacts(view)!.refresh === "auto")
     refuseAuto(view, source, admitted, queries);
   queries.unordered = aggregated !== undefined && admitted.take === undefined;
   let statement: Sql;

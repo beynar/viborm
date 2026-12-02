@@ -329,18 +329,6 @@ export abstract class MigrationDriver {
   }
 
   /**
-   * Whether a `refresh: "auto"` view's triggers read a key's rows with the
-   * key's tests in the body's own filter, under a lock (MySQL), rather than
-   * from the view that holds its body: a trigger there reads with the
-   * snapshot of the statement that fired it, which under READ COMMITTED
-   * misses a row another writer committed meanwhile, and a lock reaches a
-   * view's grouped rows only through its table (measured on 8.4).
-   */
-  keyedAutoViewBodies(): boolean {
-    return false;
-  }
-
-  /**
    * The objects beside its table that keep a `refresh: "auto"` view named
    * `view` current here, sorted by kind then name: what a snapshot records
    * and introspection finds of it.

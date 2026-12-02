@@ -551,7 +551,7 @@ export abstract class SqlMigrationDriver
         this.autoViewColumns(storage)
       )}`,
       ...this.autoViewKeepers(view, storage, context),
-      this.autoViewFill(view, storage, context),
+      ...[this.autoViewFill(view, storage, context)].flat(),
     ];
   }
 
@@ -589,7 +589,7 @@ export abstract class SqlMigrationDriver
     view: ViewDef,
     storage: AutoViewStorage,
     context: DDLContext
-  ): string {
+  ): string | string[] {
     const columns = this.autoViewColumns(storage);
     return `INSERT INTO ${this.tableRef(view.name, context.destination)} (${columns}) SELECT ${columns} FROM ${this.tableRef(autoViewBodyName(view.name), context.destination)}`;
   }

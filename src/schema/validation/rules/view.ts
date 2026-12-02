@@ -1,9 +1,10 @@
 // View rules (W001-W004): a view is its read of its source, and nothing else.
 
 import { MAX_SCHEMA_IDENTIFIER_BYTES } from "../../identifier";
-import type { Model } from "../../model";
+import { getTableName, type Model } from "../../model";
 import type { AnyRelation } from "../../relation";
 import type { Scalar } from "../../scalars/base";
+import { autoViewBodyName } from "../../view/auto-names";
 import { viewFacts } from "../../view/facts";
 import type {
   Schema,
@@ -139,6 +140,18 @@ export function viewIsItsRead(
       `names the ${origin?.aggregate} of '${origin?.field}' '${unnamed}': a column's name takes at most ${MAX_SCHEMA_IDENTIFIER_BYTES} bytes`,
     ]);
   }
+  if (facts.refresh === "auto") {
+    const body = autoViewBodyName(getTableName(view, model));
+    for (const [other, otherName] of ctx.modelToName) {
+      if (other !== view && getTableName(other, otherName) === body) {
+        refused.push([
+          "W004",
+          `needs the body view '${body}', which '${otherName}' already names`,
+        ]);
+        break;
+      }
+    }
+  }
   return refused.map(([code, what]) => ({
     code,
     message: `View '${model}' ${what}`,
@@ -188,10 +201,13 @@ export function autoViewIndexed(
       by.every((field) => fields.slice(0, by.length).includes(field))
   );
   if (covered) return [];
+  const partial = leading.some(
+    (fields) => fields.length > 0 && by.includes(fields[0]!)
+  );
   return [
     {
       code: "W006",
-      message: `View '${model}' is kept by triggers and groups its source by ${by.map((field) => `'${field}'`).join(", ")}, which no index of its source begins with: each write to the source reads all its rows`,
+      message: `View '${model}' is kept by triggers and groups its source by ${by.map((field) => `'${field}'`).join(", ")}, which no index of its source begins with: each write to the source ${partial ? "scans every row matching the indexed prefix" : "reads all its rows"}`,
       repair: `Index them on the source: .index(${JSON.stringify(by)})`,
       severity: "warning",
       model,

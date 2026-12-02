@@ -30,7 +30,7 @@ import {
   withViewReplacements,
 } from "@src/migrations/view";
 import { describe, expect, it } from "vitest";
-import { ddlContext } from "./_estate";
+import { ddlContext, pgEstateDriver } from "./_estate";
 
 const LONG_NAME =
   /that is named 'b{52}', longer than 51 characters: the view that holds its body takes its name and '_viborm_body'/;
@@ -46,19 +46,23 @@ const NULLABLE_BY =
   /that groups by the nullable 'region': a group of NULL has no key its triggers can find it by/;
 const OVER_A_VIEW = /that reads the view 'paid'/;
 const SELF_CASCADE =
-  /View 'by_shop' cannot be kept current by triggers on MySQL: deleting a row of 'sales' cascades to 'sales', which the same delete reaches first, and MySQL refuses a trigger that changes a table its statement changes \(error 1442\)/;
+  /View 'paid' cannot be kept current by triggers on MySQL: deleting a row of 'sales' cascades to 'sales', which the same delete reaches first, and MySQL refuses a trigger that changes a table its statement changes \(error 1442\)/;
 const READ_ON_UPDATE =
   /changes its column 'shopId', which the view reads, on an update of 'shops' \(onUpdate "cascade"\)/;
+const MYSQL_GROUPED =
+  /View 'by_shop' cannot be kept current by triggers on MySQL: aggregated views kept by triggers deadlock under concurrent writes to one group on MySQL/;
 const BOTH_KINDS = /materialized or kept by triggers, not both/;
 const UNSORTED_OBJECTS = /objects must be sorted by kind, then name/;
 const H = "a".repeat(40);
-const NARROWED_KEY =
-  /View 'by_url' cannot be kept current by triggers: its key 'url' would be stored as VARCHAR\(191\), narrower than its source's TEXT/;
+const NARROWED_COLUMN =
+  /View 'by_url' cannot be kept current by triggers: its column 'url' would be stored as VARCHAR\(191\), narrower than its source's TEXT/;
 const LOCKED_FILL =
-  /^INSERT INTO `by_shop` \(`shopId`, `count`, `sumAmount`\) SELECT `shopId`, `count`, `sumAmount` FROM \(SELECT .* FOR SHARE\) AS `b` ON DUPLICATE KEY UPDATE/;
+  /^INSERT INTO `paid` \(`id`, `shopId`, `amount`\) SELECT `id`, `shopId`, `amount` FROM \(SELECT .* FOR SHARE\) AS `b` ON DUPLICATE KEY UPDATE `paid`\.`id` = `paid`\.`id`$/;
 const FOREIGN_BODY =
   /relation "by_shop_viborm_body" is a view VibORM did not create, but this schema declares a view of that name/;
 const CUT_NAME = /^by_shop_viborm_on_p+_[0-9a-f]{8}$/;
+const PG_VERSION_14 = /140000/;
+const REFRESH_OPTION = /refresh/;
 
 type Fields = Record<string, unknown>;
 const model = s.model as unknown as (shape: Fields) => Model<any>;
@@ -117,10 +121,18 @@ const BY_SHOP = {
   _sum: { amount: true },
 };
 
+const PAID = {
+  where: { status: "paid" },
+  select: { id: true, shopId: true, amount: true },
+};
+
 function snapshotOf(
   query: object,
   migrationDriver: MigrationDriver,
-  options: Options & { readonly kind?: "auto" | "materialized" | "plain" } = {}
+  options: Options & {
+    readonly kind?: "auto" | "materialized" | "plain";
+    readonly name?: string;
+  } = {}
 ): SchemaSnapshot {
   const { shop, sale } = shopSchema(options);
   let declared = view(() => sale, query);
@@ -129,8 +141,9 @@ function snapshotOf(
       options.kind === "materialized"
         ? declared.materialized()
         : declared.materialized({ refresh: "auto" });
+  const viewName = options.name ?? "by_shop";
   return serializeModels(
-    { shop, sale, byShop: declared.map("by_shop") },
+    { shop, sale, byShop: declared.map(viewName) },
     { migrationDriver }
   );
 }
@@ -226,7 +239,7 @@ describe("review of the first round (Devin, 2026-11-25)", () => {
     expect(statements).not.toContain('NEW."shopId"');
   });
 
-  it("refuses on MySQL a key stored narrower than its source stores it, and takes one its source indexes", () => {
+  it("refuses on MySQL an indexed or key text column stored narrower than its source, and takes one its source indexes", () => {
     const narrowed = (indexed: boolean) => () => {
       let doc: Model<any> = model({
         id: s.string().id(),
@@ -237,26 +250,48 @@ describe("review of the first round (Devin, 2026-11-25)", () => {
       return serializeModels(
         {
           doc,
-          byUrl: view(() => doc, { by: ["url"], _count: true })
+          byUrl: view(() => doc, { select: { id: true, url: true } })
             .materialized({ refresh: "auto" })
+            .index(["url"])
             .map("by_url"),
         },
         { migrationDriver: mysqlMigrationDriver }
       );
     };
-    expect(narrowed(false)).toThrow(NARROWED_KEY);
+    expect(narrowed(false)).toThrow(NARROWED_COLUMN);
     expect(narrowed(true)).not.toThrow();
   });
 
-  it("fills on MySQL with a locking read of the source, past which a write still open is read as it commits", () => {
-    const [def] = snapshotOf(BY_SHOP, mysqlMigrationDriver).views!;
-    const fill = mysqlMigrationDriver
-      .compileStatements({ type: "createView", view: def! }, ddlContext("live"))
-      .at(-1)!;
-    expect(fill).toMatch(LOCKED_FILL);
+  it("refuses aggregated auto views on MySQL", () => {
+    expect(() => snapshotOf(BY_SHOP, mysqlMigrationDriver)).toThrow(
+      MYSQL_GROUPED
+    );
   });
 
-  it("computes a PostgreSQL group in a function parsed at its creation that only its owner calls, from a trigger function run as its owner, at every update", () => {
+  it("fills on MySQL with a locking read, no-op duplicate branch, and post-fill marker comment", () => {
+    const [def] = snapshotOf(PAID, mysqlMigrationDriver, {
+      name: "paid",
+    }).views!;
+    const statements = mysqlMigrationDriver.compileStatements(
+      { type: "createView", view: def! },
+      ddlContext("live")
+    );
+    // Table opens with the pending sentinel marker until the fill finishes.
+    expect(statements[0]).toContain(`COMMENT='viborm_view_${"0".repeat(40)}'`);
+    expect(statements.at(-2)).toMatch(LOCKED_FILL);
+    expect(statements.at(-1)).toBe(
+      `ALTER TABLE \`paid\` COMMENT='viborm_view_${def!.hash}'`
+    );
+    // Insert trigger upserts directly from the body view without a leading DELETE.
+    const insertTrigger = statements.find((stmt) =>
+      stmt.includes("AFTER INSERT")
+    )!;
+    expect(insertTrigger).not.toContain("DELETE FROM");
+    expect(insertTrigger).toContain("FROM `paid_viborm_body`");
+    expect(insertTrigger).toContain("ON DUPLICATE KEY UPDATE");
+  });
+
+  it("computes a PostgreSQL group in a function parsed at its creation that only its owner calls, using hash_record for the group lock", () => {
     const [def] = snapshotOf(BY_SHOP, postgresMigrationDriver).views!;
     const ddl = postgresMigrationDriver
       .compileStatements({ type: "createView", view: def! }, ddlContext("live"))
@@ -274,6 +309,8 @@ describe("review of the first round (Devin, 2026-11-25)", () => {
       'REVOKE ALL ON FUNCTION "by_shop_viborm_k"(text, text, boolean, boolean) FROM PUBLIC'
     );
     expect(ddl).toContain("LANGUAGE plpgsql SECURITY DEFINER AS $viborm$");
+    expect(ddl).toContain('pg_catalog.hash_record(ROW(OLD."shopId"))');
+    expect(ddl).toContain('pg_catalog.hash_record(ROW(NEW."shopId"))');
     expect(ddl).toContain(
       `PERFORM "by_shop_viborm_k"(OLD."shopId", NEW."shopId", TG_OP OPERATOR(pg_catalog.<>) 'INSERT', TG_OP OPERATOR(pg_catalog.<>) 'DELETE');`
     );
@@ -356,17 +393,96 @@ describe("review of the first round (Devin, 2026-11-25)", () => {
       'DROP VIEW IF EXISTS "by_shop_viborm_body"',
     ]);
   });
+
+  it("reads orphan triggers without table or body view as a tableless leftover, and marks a disabled trigger as drift while keeping it for drop", () => {
+    const [orphan] = readAutoViews(
+      [],
+      [
+        { kind: "function", name: "by_shop_viborm", hash: H },
+        { kind: "trigger", name: "by_shop_viborm_i", table: "sales", hash: H },
+      ],
+      []
+    );
+    expect(orphan).toMatchObject({
+      name: "by_shop",
+      hash: "0".repeat(40),
+      auto: {
+        tableless: true,
+        objects: [
+          { kind: "function", name: "by_shop_viborm" },
+          { kind: "trigger", name: "by_shop_viborm_i", table: "sales" },
+        ],
+      },
+    });
+    const [disabled] = readAutoViews(
+      [{ name: "by_shop", hash: H, indexes: [] }],
+      [
+        { kind: "function", name: "by_shop_viborm", hash: H },
+        {
+          kind: "trigger",
+          name: "by_shop_viborm_i",
+          table: "sales",
+          hash: H,
+          disabled: true,
+        },
+      ],
+      [{ name: "by_shop_viborm_body", hash: H, dependsOn: ["sales"] }]
+    );
+    expect(disabled).toMatchObject({
+      name: "by_shop",
+      hash: "0".repeat(40),
+      auto: {
+        objects: [
+          { kind: "function", name: "by_shop_viborm" },
+          { kind: "trigger", name: "by_shop_viborm_i", table: "sales" },
+          { kind: "view", name: "by_shop_viborm_body" },
+        ],
+      },
+    });
+    expect(disabled!.auto!.tableless).toBeUndefined();
+  });
+
+  it("refuses PostgreSQL < 14 in preflight when the schema declares an auto view", async () => {
+    const { getMigrationDriver } = await import("@src/migrations/drivers");
+    const desired = snapshotOf(BY_SHOP, postgresMigrationDriver);
+    const bound = getMigrationDriver(pgEstateDriver("public"));
+    await expect(
+      bound.preflightSchemaRequirements(
+        [desired],
+        async <T>(query: string) => ({
+          rows: (query.includes("server_version_num")
+            ? [{ version: "130012" }]
+            : []) as T[],
+        }),
+        []
+      )
+    ).rejects.toThrow(PG_VERSION_14);
+  });
+
+  it("refuses unknown options in .materialized() and clears refresh when chained without it", () => {
+    const { sale } = shopSchema();
+    const base = view(() => sale, PAID);
+    expect(() => base.materialized({ refresh: "manual" } as never)).toThrow(
+      REFRESH_OPTION
+    );
+    expect(() =>
+      base.materialized({ refresh: "auto", extra: true } as never)
+    ).toThrow(REFRESH_OPTION);
+    const reset = base.materialized({ refresh: "auto" }).materialized();
+    expect(reset["~"].state.view.refresh).toBeUndefined();
+  });
 });
 
 describe("MySQL's cascades", () => {
   it("records a trigger on each parent whose cascade reaches the source", () => {
-    const auto = snapshotOf(BY_SHOP, mysqlMigrationDriver, {
+    const auto = snapshotOf(PAID, mysqlMigrationDriver, {
       onDelete: "cascade",
+      name: "paid",
     }).views![0]!.auto!;
     expect(auto.storage?.cascades).toEqual([
       {
         table: "shops",
-        trigger: "by_shop_viborm_on_shops",
+        trigger: "paid_viborm_on_shops",
         children: [
           {
             table: "sales",
@@ -379,7 +495,7 @@ describe("MySQL's cascades", () => {
     ]);
     expect(auto.objects).toContainEqual({
       kind: "trigger",
-      name: "by_shop_viborm_on_shops",
+      name: "paid_viborm_on_shops",
       table: "shops",
     });
     // A cascade fires the triggers of the rows it deletes elsewhere.
@@ -391,10 +507,13 @@ describe("MySQL's cascades", () => {
 
   it("refuses a self-reference that cascades, and an onUpdate that changes a column the view reads", () => {
     expect(() =>
-      snapshotOf(BY_SHOP, mysqlMigrationDriver, { replies: true })
+      snapshotOf(PAID, mysqlMigrationDriver, { replies: true, name: "paid" })
     ).toThrow(SELF_CASCADE);
     expect(() =>
-      snapshotOf(BY_SHOP, mysqlMigrationDriver, { onUpdate: "cascade" })
+      snapshotOf(PAID, mysqlMigrationDriver, {
+        onUpdate: "cascade",
+        name: "paid",
+      })
     ).toThrow(READ_ON_UPDATE);
     // The column read nowhere by the view: its update fires nothing it needs.
     expect(() =>
@@ -440,11 +559,6 @@ describe("the snapshot", () => {
       "count",
       "sumAmount",
     ]);
-    // MySQL's triggers read each key's rows themselves.
-    expect(
-      snapshotOf(BY_SHOP, mysqlMigrationDriver).views![0]!.auto!.storage!.keyed
-        ?.NEW
-    ).toContain("NEW.`shopId`");
   });
 
   it("has an identity apart from the ordinary and the materialized view's", () => {
@@ -456,8 +570,9 @@ describe("the snapshot", () => {
   });
 
   it("round-trips through a stored snapshot, which admits it only whole", () => {
-    const snapshot = snapshotOf(BY_SHOP, mysqlMigrationDriver, {
+    const snapshot = snapshotOf(PAID, mysqlMigrationDriver, {
       onDelete: "cascade",
+      name: "paid",
     });
     const parse = (value: SchemaSnapshot) => {
       const { bytes, snapshotHash } = encodeSnapshot(value);
@@ -550,8 +665,9 @@ describe("the differ and the program rule", () => {
   });
 
   it("replaces it around a change to a parent its MySQL triggers fire on", () => {
-    const current = snapshotOf(BY_SHOP, mysqlMigrationDriver, {
+    const current = snapshotOf(PAID, mysqlMigrationDriver, {
       onDelete: "cascade",
+      name: "paid",
     });
     const renamed: DiffOperation = {
       type: "addColumn",
@@ -560,11 +676,7 @@ describe("the differ and the program rule", () => {
     };
     expect(
       ops(withViewReplacements([renamed], current, current, false))
-    ).toEqual([
-      "dropView by_shop auto",
-      "addColumn shops",
-      "createView by_shop",
-    ]);
+    ).toEqual(["dropView paid auto", "addColumn shops", "createView paid"]);
   });
 });
 
@@ -635,10 +747,37 @@ describe("advice", () => {
       expect.objectContaining({
         model: "byShop",
         message: expect.stringContaining(
-          "'status', which no index of its source begins with"
+          "'status', which no index of its source begins with: each write to the source reads all its rows"
         ),
       }),
     ]);
+    expect(warned(["shopId", "status"])).toEqual([
+      expect.objectContaining({
+        model: "byShop",
+        message: expect.stringContaining(
+          "scans every row matching the indexed prefix"
+        ),
+      }),
+    ]);
+  });
+
+  it("refuses a model whose SQL name collides with an auto view's _viborm_body (W004)", () => {
+    const { shop, sale } = shopSchema();
+    const bodyModel = model({ id: s.string().id() }).map("by_shop_viborm_body");
+    const result = validateSchema({
+      shop,
+      sale,
+      bodyModel,
+      byShop: view(() => sale, BY_SHOP)
+        .materialized({ refresh: "auto" })
+        .map("by_shop"),
+    });
+    expect(result.errors).toContainEqual(
+      expect.objectContaining({
+        code: "W004",
+        model: "byShop",
+      })
+    );
   });
 });
 

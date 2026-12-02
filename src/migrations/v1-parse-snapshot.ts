@@ -122,12 +122,10 @@ const AUTO_STORAGE_KEYS = [
   "columns",
   "grouped",
   "key",
-  "keyed",
   "reads",
   "source",
   "sourceKey",
 ] as const;
-const AUTO_KEYED_KEYS = ["NEW", "OLD"] as const;
 const AUTO_CASCADE_KEYS = ["children", "table", "trigger"] as const;
 const AUTO_CHILD_KEYS = [
   "action",
@@ -532,18 +530,6 @@ function parseAutoView(value: unknown, label: string): AutoViewDef {
     grouped: storage.grouped,
     reads,
   };
-  if ("keyed" in storage) {
-    const keyed = exactObject(
-      storage.keyed,
-      AUTO_KEYED_KEYS,
-      AUTO_KEYED_KEYS,
-      `${label}.storage.keyed`
-    );
-    parsed.keyed = {
-      OLD: parseRequiredString(keyed.OLD, `${label}.storage.keyed.OLD`),
-      NEW: parseRequiredString(keyed.NEW, `${label}.storage.keyed.NEW`),
-    };
-  }
   if ("cascades" in storage) {
     if (!Array.isArray(storage.cascades) || storage.cascades.length === 0)
       refuse(

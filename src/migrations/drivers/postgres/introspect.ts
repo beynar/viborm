@@ -427,6 +427,14 @@ FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind = 'r'
   AND pg_catalog.obj_description(c.oid, 'pg_class') LIKE 'viborm_view_%'
+UNION ALL
+SELECT ''::text, false, NULL, true, '[]'
+WHERE EXISTS (
+  SELECT 1 FROM pg_catalog.pg_proc p
+  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = $1
+    AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid, 'pg_proc') LIKE 'viborm_view_%')
+)
 ORDER BY 1;
 `;
 
@@ -434,7 +442,7 @@ ORDER BY 1;
  * The namespace's functions whose body carries a view's marker, each with
  * every trigger that calls it: what keeps a view kept by triggers current.
  */
-const AUTO_KEEPERS_QUERY = `SELECT p.proname::text AS function_name, p.prosrc || coalesce(' ' || pg_catalog.obj_description(p.oid, 'pg_proc'), '') AS source, t.tgname::text AS trigger_name, c.relname::text AS table_name
+const AUTO_KEEPERS_QUERY = `SELECT p.proname::text AS function_name, p.prosrc || coalesce(' ' || pg_catalog.obj_description(p.oid, 'pg_proc'), '') AS source, t.tgname::text AS trigger_name, c.relname::text AS table_name, t.tgenabled::text AS trigger_enabled
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 LEFT JOIN pg_catalog.pg_trigger t ON t.tgfoid = p.oid AND NOT t.tgisinternal
@@ -859,12 +867,14 @@ export async function introspectPostgresSchema(
     const hash = row.stored ? readViewComment(row.definition) : undefined;
     if (hash !== undefined) autoTables.set(row.view_name, hash);
   }
-  // What is left of one whose table a hand dropped: its body's marked view.
+  // What is left of one whose table a hand dropped: its body's marked view,
+  // or orphan marked functions/triggers signaled by the empty-name row.
   const leftBehind = viewsResult.rows.some(
     (row) =>
-      !row.stored &&
-      row.view_name.endsWith("_viborm_body") &&
-      readViewMarker(row.definition) !== undefined
+      (row.stored && row.view_name === "") ||
+      (!row.stored &&
+        row.view_name.endsWith("_viborm_body") &&
+        readViewMarker(row.definition) !== undefined)
   );
   const autoKeepersResult =
     autoTables.size === 0 && !leftBehind
@@ -874,6 +884,7 @@ export async function introspectPostgresSchema(
           source: string | null;
           trigger_name: string | null;
           table_name: string | null;
+          trigger_enabled: string | null;
         }>("triggers of views", AUTO_KEEPERS_QUERY);
 
   assertNoCrossSchemaForeignKeys(crossSchemaForeignKeysResult.rows, scope);
@@ -1072,6 +1083,7 @@ export async function introspectPostgresSchema(
         name: row.trigger_name,
         table: row.table_name,
         hash,
+        ...(row.trigger_enabled === "D" ? { disabled: true as const } : {}),
       });
   }
   views.push(

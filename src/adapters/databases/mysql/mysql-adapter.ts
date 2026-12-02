@@ -974,6 +974,20 @@ export class MySQLAdapter implements DatabaseAdapter {
   // (Arnaud's D-40, measured live).
   // Relation carriers decode at the query-engine boundary that knows their
   // value is JSON, so the adapter never sniffs ordinary strings.
+  refreshAuto(
+    table: string,
+    body: string,
+    _source: string,
+    keyColumn: string
+  ): Sql[] {
+    const stored = this.identifiers.table(table);
+    const pk = this.identifiers.escape(keyColumn);
+    return [
+      sql`DELETE FROM ${stored}`,
+      sql`INSERT INTO ${stored} SELECT * FROM ${this.identifiers.table(body)} ON DUPLICATE KEY UPDATE ${stored}.${pk} = ${stored}.${pk}`,
+    ];
+  }
+
   result: AdapterResultParser = {
     // A MySQL SCALAR decimal is `DECIMAL(p,s)` and answers with exact text, so
     // `decimalRepresentation` stays at its default. A decimal LIST is JSON,

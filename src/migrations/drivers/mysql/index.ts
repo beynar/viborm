@@ -70,7 +70,10 @@ function classifyDecimalListDescriptorChange(
 }
 
 import { mysqlStringLiteral } from "../../../adapters/databases/mysql/string-literal";
-import { autoViewObjectName } from "../../../schema/view/auto-names";
+import {
+  autoViewBodyName,
+  autoViewObjectName,
+} from "../../../schema/view/auto-names";
 import {
   RAW_INDEX_MARKER_PREFIX,
   rawIndexMarker,
@@ -80,6 +83,7 @@ import {
 import { readExecutableStatements } from "../../statement-safety";
 import type { CatalogRead, CommandNamespaceResolver } from "../../target";
 import {
+  AUTO_VIEW_PENDING_HASH,
   autoViewObjects,
   declaredViewSql,
   type LiveRelation,
@@ -230,9 +234,6 @@ function isMySQLExactIntegerType(type: string): boolean {
   const base = type.trim().toUpperCase().split(BASE_TYPE_PATTERN, 1)[0];
   return base === "INT" || base === "INTEGER" || base === "BIGINT";
 }
-/** A keyed body's exact test of a string key against the trigger row. */
-const KEYED_TEXT_TEST =
-  /BINARY (`(?:[^`]|``)+`\.`(?:[^`]|``)+`) = \((?:OLD|NEW)\.(`(?:[^`]|``)+`)\)/g;
 
 export class MySQLMigrationDriver
   extends SqlMigrationDriver
@@ -291,6 +292,10 @@ export class MySQLMigrationDriver
         { meta: { model: view, feature: "auto view", dialect: "mysql" } }
       );
     };
+    if (storage.grouped)
+      refuse(
+        "aggregated views kept by triggers deadlock under concurrent writes to one group on MySQL; use an ordinary view, or PostgreSQL, SQLite or SurrealDB"
+      );
     const reads = new Set(storage.reads);
     const keys = (table: string) =>
       tables.find(({ name }) => name === table)?.foreignKeys ?? [];
@@ -350,73 +355,36 @@ export class MySQLMigrationDriver
     );
   }
 
-  override keyedAutoViewBodies(): boolean {
-    return true;
-  }
-
   /**
-   * The row or group of the trigger row `ref`, computed again from the
-   * source itself (`keyedAutoViewBodies`): its body written for that key,
-   * read with `FOR SHARE`. A trigger reads with the snapshot of the
-   * statement that fired it, which under READ COMMITTED misses a row another
-   * writer to the group committed while this one waited for its lock; a
-   * locking read reads the rows as committed (measured on 8.4: without it,
-   * two writers to one group left the view a row short).
+   * The table opens with the pending sentinel marker; {@link autoViewFill}
+   * switches its comment to the view's hash only after the initial fill
+   * finishes, so an interrupted fill is repaired on the next push.
    */
-  protected override autoViewRecompute(
-    view: ViewDef,
-    storage: AutoViewStorage,
-    ref: "OLD" | "NEW",
-    context: DDLContext,
-    guard = ""
-  ): string[] {
-    const [remove, insert] = super.autoViewRecompute(
-      view,
-      storage,
-      ref,
-      context,
-      guard
-    );
-    const keyed = storage.keyed?.[ref];
-    if (keyed === undefined) return [remove!, insert!];
-    // A string key's test is `BINARY col = (NEW.col)`, which no index
-    // serves (each write read the whole source: measured on 8.4); beside it
-    // the same test under the column's collation, which the key's index
-    // answers and the byte test implies, as `exactTextEq` pairs them.
-    const body = keyed.replaceAll(
-      KEYED_TEXT_TEST,
-      (_test, column: string, field: string) =>
-        `(${column} = ${ref}.${field} AND BINARY ${column} = ${ref}.${field})`
-    );
-    const table = this.tableRef(view.name, context.destination);
-    return [
-      remove!,
-      `INSERT INTO ${table} (${this.autoViewColumns(storage)}) ${body} FOR SHARE`,
-    ];
-  }
-
-  /** The marker is the table's comment (`COMMENT=`). */
   protected override autoViewTable(
     table: TableDef,
-    marker: string,
+    _marker: string,
     context: DDLContext
   ): string[] {
     const [create, ...rest] = this.generateCreateTable(
       { type: "createTable", table },
       context
     );
-    return [`${create} COMMENT=${this.escapeValue(marker)}`, ...rest];
+    return [
+      `${create} COMMENT=${this.escapeValue(viewMarker(AUTO_VIEW_PENDING_HASH))}`,
+      ...rest,
+    ];
   }
 
   /**
    * Three triggers on the source, each `BEGIN`, the marker in a comment,
-   * then its statements; an update computes the view again only where a
-   * column it reads changed (`<=>`, which holds NULL equal to NULL), and the
-   * row or group of `NEW` only where the key moved. Then a trigger on each
-   * parent of a cascade (`autoViewCascades`). `DELETE` then `INSERT … SELECT`
-   * is right under REPEATABLE READ and READ COMMITTED alike: InnoDB reads the
-   * source of an `INSERT … SELECT` with locks, and the `DELETE` waits for the
-   * other writer's (measured on 8.4).
+   * then its statements; then a trigger on each parent of a cascade
+   * (`autoViewCascades`). Row-level views read `<view>_viborm_body` directly
+   * and upsert without a leading `DELETE` on insert, avoiding REPEATABLE READ
+   * gap-lock deadlocks on concurrent inserts into the view's primary key
+   * (measured on 8.4: 0 deadlocks across concurrent inserts, mixed writes and
+   * hot-row updates). An update runs only when a column the view reads
+   * changed (`<=>`), deletes the old key if the primary key moved, upserts
+   * `NEW`, and deletes `NEW` only if the body no longer keeps it.
    */
   protected override autoViewKeepers(
     view: ViewDef,
@@ -425,95 +393,125 @@ export class MySQLMigrationDriver
   ): string[] {
     const quote = (name: string) => this.escapeIdentifier(name);
     const at = (name: string) => this.tableRef(name, context.destination);
+    const table = at(view.name);
+    const body = at(autoViewBodyName(view.name));
+    const columns = this.autoViewColumns(storage);
     const marker = `/* ${viewMarker(view.hash)} */`;
-    const same = (columns: readonly string[]) =>
-      columns
+    const same = (cols: readonly string[]) =>
+      cols
         .map((column) => `NEW.${quote(column)} <=> OLD.${quote(column)}`)
         .join(" AND ");
+    const match = (ref: "OLD" | "NEW") =>
+      storage.key
+        .map(
+          (column, index) =>
+            `${quote(column)} = ${ref}.${quote(storage.sourceKey[index]!)}`
+        )
+        .join(" AND ");
+    const nonKey = storage.columns.filter(
+      (column) => !storage.key.includes(column.name)
+    );
+    const updated =
+      nonKey.length > 0
+        ? nonKey
+            .map(({ name }) => `${quote(name)} = VALUES(${quote(name)})`)
+            .join(", ")
+        : `${table}.${quote(storage.key[0]!)} = ${table}.${quote(storage.key[0]!)}`;
+    const upsert = (ref: "OLD" | "NEW") =>
+      `INSERT INTO ${table} (${columns}) SELECT ${columns} FROM ${body} WHERE ${match(ref)} ON DUPLICATE KEY UPDATE ${updated}`;
+    const remove = (ref: "OLD" | "NEW") =>
+      `DELETE FROM ${table} WHERE ${match(ref)}`;
     const block = (statements: readonly string[], indent: string) =>
       statements.map((statement) => `${indent}${statement};\n`).join("");
     const trigger = (
       name: string,
       timing: string,
-      table: string,
+      target: string,
       statements: string
     ) =>
-      `CREATE TRIGGER ${at(name)} ${timing} ON ${at(table)} FOR EACH ROW BEGIN\n  ${marker}\n${statements}END`;
-    const recompute = (ref: "OLD" | "NEW") =>
-      this.autoViewRecompute(view, storage, ref, context);
+      `CREATE TRIGGER ${at(name)} ${timing} ON ${at(target)} FOR EACH ROW BEGIN\n  ${marker}\n${statements}END`;
     return [
       trigger(
         autoViewObjectName(view.name, "_i"),
         "AFTER INSERT",
         storage.source,
-        block(recompute("NEW"), "  ")
+        block([upsert("NEW")], "  ")
       ),
       trigger(
         autoViewObjectName(view.name, "_u"),
         "AFTER UPDATE",
         storage.source,
-        `  IF NOT (${same(storage.reads)}) THEN\n${block(recompute("OLD"), "    ")}    IF NOT (${same(storage.sourceKey)}) THEN\n${block(recompute("NEW"), "      ")}    END IF;\n  END IF;\n`
+        [
+          `  IF NOT (${same(storage.reads)}) THEN`,
+          `    IF NOT (${same(storage.sourceKey)}) THEN`,
+          `      ${remove("OLD")};`,
+          "    END IF;",
+          `    ${upsert("NEW")};`,
+          `    IF NOT EXISTS (SELECT 1 FROM ${body} WHERE ${match("NEW")}) THEN`,
+          `      ${remove("NEW")};`,
+          "    END IF;",
+          "  END IF;",
+          "",
+        ].join("\n")
       ),
       trigger(
         autoViewObjectName(view.name, "_d"),
         "AFTER DELETE",
         storage.source,
-        block(recompute("OLD"), "  ")
+        block([remove("OLD")], "  ")
       ),
-      ...(storage.cascades ?? []).map(({ table, trigger: name, children }) =>
-        trigger(
-          name,
-          "BEFORE DELETE",
-          table,
-          block(
-            children.map(
-              ({ table: child, columns, referencedColumns, action }) => {
-                const match = columns
-                  .map(
-                    (column, index) =>
-                      `${quote(column)} = OLD.${quote(referencedColumns[index]!)}`
-                  )
-                  .join(" AND ");
-                return action === "cascade"
-                  ? `DELETE FROM ${at(child)} WHERE ${match}`
-                  : `UPDATE ${at(child)} SET ${columns.map((column) => `${quote(column)} = NULL`).join(", ")} WHERE ${match}`;
-              }
-            ),
-            "  "
+      ...(storage.cascades ?? []).map(
+        ({ table: parent, trigger: name, children }) =>
+          trigger(
+            name,
+            "BEFORE DELETE",
+            parent,
+            block(
+              children.map(
+                ({
+                  table: child,
+                  columns: cols,
+                  referencedColumns,
+                  action,
+                }) => {
+                  const join = cols
+                    .map(
+                      (column, index) =>
+                        `${quote(column)} = OLD.${quote(referencedColumns[index]!)}`
+                    )
+                    .join(" AND ");
+                  return action === "cascade"
+                    ? `DELETE FROM ${at(child)} WHERE ${join}`
+                    : `UPDATE ${at(child)} SET ${cols.map((column) => `${quote(column)} = NULL`).join(", ")} WHERE ${join}`;
+                }
+              ),
+              "  "
+            )
           )
-        )
       ),
     ];
   }
 
   /**
    * Computed after the triggers, since each DDL statement commits on its own
-   * here: a row a trigger wrote between the two is written again
-   * (`ON DUPLICATE KEY UPDATE`). The body reads its source with `FOR SHARE`,
-   * so a write still open when the filling starts is waited for and read as
-   * it commits: without it, under READ COMMITTED, the filling read the value
-   * before that write and wrote it over the row the write's trigger had
-   * computed (measured on 8.4). The lock reaches the source through the
-   * derived table, where it does not through a view.
+   * here. `FOR SHARE` holds existing rows while filling, and the duplicate
+   * branch is a no-op so a fresher row a concurrent trigger wrote is never
+   * overwritten under READ COMMITTED. Only after the fill finishes does
+   * `ALTER TABLE … COMMENT=` stamp the view's hash.
    */
   protected override autoViewFill(
     view: ViewDef,
     storage: AutoViewStorage,
     context: DDLContext
-  ): string {
+  ): string[] {
     const quote = (name: string) => this.escapeIdentifier(name);
-    const values = storage.columns.filter(
-      (column) => !storage.key.includes(column.name)
-    );
-    const updated = (
-      values.length > 0
-        ? values.map(({ name }) => name)
-        : storage.key.slice(0, 1)
-    )
-      .map((name) => `${quote(name)} = ${quote("b")}.${quote(name)}`)
-      .join(", ");
+    const table = this.tableRef(view.name, context.destination);
+    const pk = quote(storage.key[0]!);
     const columns = this.autoViewColumns(storage);
-    return `INSERT INTO ${this.tableRef(view.name, context.destination)} (${columns}) SELECT ${columns} FROM (${declaredViewSql(view)} FOR SHARE) AS ${quote("b")} ON DUPLICATE KEY UPDATE ${updated}`;
+    return [
+      `INSERT INTO ${table} (${columns}) SELECT ${columns} FROM (${declaredViewSql(view)} FOR SHARE) AS ${quote("b")} ON DUPLICATE KEY UPDATE ${table}.${pk} = ${table}.${pk}`,
+      `ALTER TABLE ${table} COMMENT=${this.escapeValue(viewMarker(view.hash))}`,
+    ];
   }
 
   /** A trigger is named in its database. */

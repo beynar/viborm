@@ -125,7 +125,7 @@ function withViewQueries(
     } catch (cause) {
       const meta = (cause as { meta?: { feature?: string; model?: string } })
         .meta;
-      if (meta?.feature !== "auto view") throw cause;
+      if (meta?.model === undefined) throw cause;
       errors.push({
         code: "W005",
         message: (cause as Error).message,

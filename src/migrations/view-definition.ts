@@ -23,10 +23,9 @@
  * unique index, which only fresh rows are known to satisfy.
  */
 
-import { sql } from "@sql";
 import { inlineLiterals } from "../adapters/inline-literals";
 import { MigrationError, VibORMErrorCode } from "../errors";
-import { type ViewBodyKey, viewBody } from "../query-engine/raptor3/view-body";
+import { viewBody } from "../query-engine/raptor3/view-body";
 import { fieldRefPayload, isFieldRef } from "../schema/field-ref";
 import { jsonNullKindOf } from "../schema/json-null";
 import { type AnyModel, Model } from "../schema/model";
@@ -41,7 +40,6 @@ import { createResolvedSchemaRegistry } from "../validation/builder";
 import { isRecord } from "../validation/value-guards";
 import type {
   MigrationDriver,
-  SqlViewWriter,
   ViewWriteContext,
   ViewWriter,
   WrittenView,
@@ -68,12 +66,6 @@ export interface ViewDefinition {
    * current. Part of the identity only then; never with {@link materialized}.
    */
   readonly auto: boolean;
-  /**
-   * Where the driver's triggers read a key's rows themselves
-   * (`keyedAutoViewBodies`, MySQL): the body of the row or group of the
-   * trigger row `OLD` and of `NEW`, the key's tests in its own filter.
-   */
-  readonly keyed?: { readonly OLD: string; readonly NEW: string };
 }
 
 /** What the serializer holds when it asks for a view's definition. */
@@ -238,14 +230,12 @@ function crossedRelations(
 export function writeView(
   writer: ViewWriter,
   context: ViewWriteContext,
-  view: AnyModel,
-  keyed?: (adapter: SqlViewWriter["adapter"]) => ViewBodyKey
+  view: AnyModel
 ): WrittenView {
   if ("write" in writer) return writer.write(context, view);
   const body = viewBody(
     { ...context, adapter: writer.adapter, columns: writer.columns },
-    view,
-    keyed?.(writer.adapter)
+    view
   );
   return {
     sql: inlineLiterals(writer.dialect, body.statement),
@@ -351,37 +341,12 @@ export function viewDefinition(
     },
     relationValue
   );
-  // The key's own body, per trigger row, where the triggers read it so.
-  const keyedBody = (ref: "OLD" | "NEW") => {
-    const { source, aggregated } = facts;
-    const fields = aggregated
-      ? aggregated.by
-      : (getModelKeyCatalog(source).addressableKeys.find(
-          (key) => key.kind === "primary"
-        )?.fields ?? []);
-    return writeView(
-      migrationDriver.viewWriter()!,
-      {
-        schema: models,
-        resolved: { index: relations, registry: schema.registry },
-      },
-      view,
-      (adapter) => ({
-        fields,
-        value: (field) =>
-          sql`${sql.raw(ref)}.${adapter.identifiers.escape(source["~"].getFieldName(field).sql!)}`,
-      })
-    ).sql;
-  };
   return {
     sql: body.sql,
     hash: domainHash(HASH_DOMAIN.view, utf8Bytes(identity)).slice(0, 40),
     dependsOn,
     materialized,
     auto,
-    ...(auto && migrationDriver.keyedAutoViewBodies()
-      ? { keyed: { OLD: keyedBody("OLD"), NEW: keyedBody("NEW") } }
-      : {}),
   };
 }
 

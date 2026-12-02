@@ -58,7 +58,8 @@ import { type AnyModel, getTableName } from "@schema/model";
 import { getModelKeyCatalog } from "@schema/model/keys";
 import { autoViewBodyName } from "@schema/view/auto-names";
 import { viewFacts } from "@schema/view/facts";
-import { isSql, Sql, sql } from "@sql";
+import { isSql, Sql } from "@sql";
+import { executeArrayTransaction } from "./array-transaction";
 
 /** The four raw methods, spelled exactly as a caller types them. */
 export type RawMethodName =
@@ -142,21 +143,35 @@ async function sendRefresh(
     throw new UnsupportedOperationError(
       `'${name}' has no key to be refreshed concurrently by ($refresh).`
     );
-  const { dialect } = engine.driver;
   const adapter = engine.driver.adapter as unknown as DatabaseAdapter;
   const table = getTableName(model);
   const raw = createRawSurface({ engine });
-  // A view kept by triggers (not on SurrealDB, which keeps every view) is
-  // computed whole again from the view that holds its body, whose columns
-  // are its table's in order: after a write its triggers did not see (a
-  // TRUNCATE, a load that skips them).
-  if (facts.refresh === "auto" && dialect !== "surrealql") {
-    const { identifiers } = adapter;
-    const stored = identifiers.table(table);
-    await raw.$executeRaw(sql`DELETE FROM ${stored}`);
-    await raw.$executeRaw(
-      sql`INSERT INTO ${stored} SELECT * FROM ${identifiers.table(autoViewBodyName(table))}`
+  // A view kept by triggers is computed whole again from the view that holds
+  // its body, atomically inside the active transaction or one of its own.
+  if (facts.refresh === "auto") {
+    const key = getModelKeyCatalog(model).addressableKeys[0]?.fields[0];
+    const statements = adapter.refreshAuto?.(
+      table,
+      autoViewBodyName(table),
+      getTableName(facts.source),
+      key ? model["~"].getFieldName(key).sql : ""
     );
+    if (!statements) return;
+    const ops = statements.map((statement) => raw.$executeRaw(statement));
+    if (engine.transaction) {
+      for (const op of ops) await op;
+    } else {
+      await executeArrayTransaction(
+        ops,
+        engine,
+        undefined,
+        createOperationExecutionContext(
+          "$transaction",
+          "$transaction([...])",
+          engine.extensionChain
+        )
+      );
+    }
     return;
   }
   const statement = adapter.refresh?.(table, concurrently);

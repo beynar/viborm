@@ -1231,6 +1231,20 @@ export const _listsInAQuery = () => {
   // @ts-expect-error - an aggregated view has its grouped fields and its aggregates
   const notGrouped: GroupedColumn = "title";
 
+  // Materialized options reject unknown keys both fresh and held in a variable.
+  const freshAuto = s
+    .view(() => entry, { select: { id: true, title: true } })
+    .materialized({
+      refresh: "auto",
+      // @ts-expect-error - unknown option beside a real key
+      extra: true,
+    });
+  const heldOptions = { refresh: "auto" as const, extra: true };
+  const heldAuto = s
+    .view(() => entry, { select: { id: true, title: true } })
+    // @ts-expect-error - unknown option in a non-fresh bag
+    .materialized(heldOptions);
+
   return [
     listedColumns,
     notListed,
@@ -1238,5 +1252,7 @@ export const _listsInAQuery = () => {
     notEither,
     groupedColumns,
     notGrouped,
+    freshAuto,
+    heldAuto,
   ];
 };

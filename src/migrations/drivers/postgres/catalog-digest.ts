@@ -352,6 +352,7 @@ SELECT CASE WHEN
   AND NOT EXISTS (SELECT 1 FROM columns c WHERE NOT c.selected AND c.kept AND ${elementType("c.type")} IN (SELECT name FROM enums))
   AND NOT EXISTS (SELECT 1 FROM xfk WHERE $4::text[] IS NULL OR (owning_schema::text = $1::text AND owning_table::text = ANY ($4::text[])) OR (referenced_schema::text = $1::text AND referenced_table::text = ANY ($4::text[])))
   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1::text AND c.relkind = 'r' AND pg_catalog.obj_description(c.oid, 'pg_class') LIKE 'viborm_view_%')
+  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1::text AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid, 'pg_proc') LIKE 'viborm_view_%'))
   AND NOT projection.json ~ ${re(BEYOND_ORDER)}
 THEN encode(sha256(convert_to('${HASH_DOMAIN.snapshot}', 'UTF8') || decode('00', 'hex') || convert_to(projection.json, 'UTF8')), 'hex') END AS digest
 FROM projection`;

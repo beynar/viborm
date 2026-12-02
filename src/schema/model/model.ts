@@ -3,6 +3,7 @@
 
 import type { ObjectSchema, VibSchema } from "@validation";
 import v from "@validation/primitives/v";
+import { isRecord } from "@validation/value-guards";
 import { emptyRecord, put } from "../record";
 import type { AnyRelation } from "../relation";
 import type { Scalar } from "../scalars/base";
@@ -544,18 +545,28 @@ export class Model<State extends ModelState> {
    * are, and a mapped return type cost a schema without a view 4,300
    * instantiations (+0.8 %) on the packed 50-model extended fixture.
    */
-  materialized<S extends State & DeclaredViewState>(
+  materialized<
+    S extends State & DeclaredViewState,
+    const O extends MaterializedOptions = Record<never, never>,
+  >(
     this: Model<S>,
-    options?: MaterializedOptions
+    options?: ExactOptions<O, MaterializedOptions>
   ): Model<S & MaterializedViewState> {
     const view = viewFacts(this);
     if (view === undefined) throw new Error("Only a view is materialized");
+    if (
+      options !== undefined &&
+      (!isRecord(options) ||
+        Object.keys(options).some((key) => key !== "refresh") ||
+        (options.refresh !== undefined && options.refresh !== "auto"))
+    )
+      throw new Error('materialized() accepts only { refresh?: "auto" }');
     return new Model({
       ...this.#state,
       view: {
         ...view,
         materialized: true,
-        ...(options?.refresh === "auto" ? { refresh: "auto" } : {}),
+        refresh: options?.refresh,
       },
     }) as never;
   }

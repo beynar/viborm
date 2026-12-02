@@ -112,6 +112,8 @@ export interface LiveAutoKeeper extends AutoViewObject {
   readonly kind: "function" | "trigger";
   /** The hash its marker names. */
   readonly hash: string;
+  /** Disabled in the catalog (PostgreSQL `tgenabled = 'D'`): counts as drift while kept in `objects` so its drop removes it cleanly. */
+  readonly disabled?: true;
 }
 
 /** The hash a keeper's text names in its marker, wherever it stands in it. */
@@ -125,6 +127,9 @@ const KEEPER_MARKER = new RegExp(`${MARKER_PREFIX}([0-9a-f]{40})`);
 /** The name a view kept by triggers gives the view of its body ends so. */
 const BODY_SUFFIX = "_viborm_body";
 
+/** A keeper name whose view prefix is never truncated (view names <= 51 bytes). */
+const KEEPER_VIEW_NAME = /^(.+)_viborm(?:_[iudk])?$/;
+
 /**
  * Whether a namespace whose marked views are `views` may hold what is left
  * of a view kept by triggers whose table a hand dropped: the view of its
@@ -134,10 +139,12 @@ export const holdsAutoViewBody = (views: readonly ViewDef[]): boolean =>
   views.some(({ name }) => name.endsWith(BODY_SUFFIX));
 
 /**
- * The hash of what is left of a view kept by triggers without its table: no
- * declaration's, so the differ drops it whatever is declared.
+ * A sentinel marker hash no declaration can produce: written on a MySQL
+ * table before its initial fill completes, and reported for tableless
+ * leftovers or views with a disabled trigger so the differ replaces or
+ * drops them cleanly.
  */
-const LEFT_BEHIND = "0".repeat(40);
+export const AUTO_VIEW_PENDING_HASH = "0".repeat(40);
 
 /**
  * The views kept by triggers of a live namespace, each a marked table with
@@ -145,9 +152,10 @@ const LEFT_BEHIND = "0".repeat(40);
  * (two views of one declaration share a hash, never a name), its body's
  * view taken out of `views`. One missing is missing from its objects, which
  * the declared view then does not match. What is left of one whose table a
- * hand dropped (a marked view of its body, the triggers of the same marker)
- * is read as a view with no table, of no declaration's hash: the next
- * program drops its objects, and leaves alone whatever now holds its name.
+ * hand dropped (a marked view of its body with its triggers, or orphan
+ * marked triggers/functions without table or body) is read as a view with
+ * no table, of no declaration's hash: the next program drops its objects,
+ * and leaves alone whatever now holds its name.
  */
 export function readAutoViews(
   tables: readonly LiveAutoTable[],
@@ -155,9 +163,11 @@ export function readAutoViews(
   views: ViewDef[]
 ): ViewDef[] {
   const kept = new Set(tables.map(({ name }) => name));
+  const seen = new Set(kept);
   // A view of that name is what is left only beside a trigger of its marker
   // and of its view's name: an ordinary view may end so too.
-  const left: LiveAutoTable[] = views.flatMap((view) => {
+  const left: LiveAutoTable[] = [];
+  for (const view of views) {
     const name = view.name.slice(0, -BODY_SUFFIX.length);
     const trigger = (keeper: LiveAutoKeeper) =>
       keeper.kind === "trigger" &&
@@ -165,41 +175,56 @@ export function readAutoViews(
       ["_i", "_u", "_d"].some(
         (suffix) => keeper.name === autoViewObjectName(name, suffix)
       );
-    return view.name.endsWith(BODY_SUFFIX) &&
-      !kept.has(name) &&
+    if (
+      view.name.endsWith(BODY_SUFFIX) &&
+      !seen.has(name) &&
       autoViewBodyName(name) === view.name &&
       keepers.some(trigger)
-      ? [{ name, hash: view.hash, indexes: [] }]
-      : [];
-  });
+    ) {
+      seen.add(name);
+      left.push({ name, hash: view.hash, indexes: [] });
+    }
+  }
+  // Orphan triggers or functions left after both table and body view were dropped.
+  for (const keeper of keepers) {
+    const name = KEEPER_VIEW_NAME.exec(keeper.name)?.[1];
+    if (name === undefined || seen.has(name)) continue;
+    seen.add(name);
+    left.push({ name, hash: keeper.hash, indexes: [] });
+  }
   return [...tables, ...left].map(({ name, hash, indexes }) => {
+    const pending = hash === AUTO_VIEW_PENDING_HASH;
     const objects: AutoViewObject[] = [];
     const names = new Set(
       ["", "_i", "_u", "_d", "_k"].map((suffix) =>
         autoViewObjectName(name, suffix)
       )
     );
+    let hasDisabled = false;
     for (const keeper of keepers)
       if (
-        keeper.hash === hash &&
+        (pending || keeper.hash === hash) &&
         (names.has(keeper.name) ||
           (keeper.table !== undefined &&
             keeper.name === autoViewObjectName(name, `_on_${keeper.table}`)))
-      )
+      ) {
+        if (keeper.disabled) hasDisabled = true;
         objects.push({
           kind: keeper.kind,
           name: keeper.name,
           ...(keeper.table === undefined ? {} : { table: keeper.table }),
         });
+      }
     const at = views.findIndex(
-      (view) => view.name === autoViewBodyName(name) && view.hash === hash
+      (view) =>
+        view.name === autoViewBodyName(name) && (pending || view.hash === hash)
     );
     const [body] = at < 0 ? [] : views.splice(at, 1);
     if (body) objects.push({ kind: "view", name: body.name });
     const tableless = !kept.has(name);
     return {
       name,
-      hash: tableless ? LEFT_BEHIND : hash,
+      hash: tableless || hasDisabled ? AUTO_VIEW_PENDING_HASH : hash,
       dependsOn: body?.dependsOn ?? [],
       ...(indexes.length > 0 ? { indexes: [...indexes] } : {}),
       auto: {

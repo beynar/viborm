@@ -36,10 +36,15 @@ const paidQuery = {
 
 /**
  * One version of the schema, its models made anew (a model binds one schema
- * for good): the tables, the views or not, and a source with one more column
- * or not (a change its views do not survive).
+ * for good): the tables, the views or not (MySQL takes row-level auto views
+ * only), and a source with one more column or not (a change its views do not
+ * survive).
  */
-function schema<const Views extends boolean>(views: Views, note = false) {
+function schema<const Views extends boolean>(
+  views: Views,
+  note = false,
+  withGroups = true
+) {
   const region = s
     .model({
       id: s.string().id(),
@@ -103,7 +108,9 @@ function schema<const Views extends boolean>(views: Views, note = false) {
     .map("av_paid");
   return (
     views
-      ? { region, shop, customer, sale, byShop, paid }
+      ? withGroups
+        ? { region, shop, customer, sale, byShop, paid }
+        : { region, shop, customer, sale, paid }
       : { region, shop, customer, sale }
   ) as Views extends true
     ? {
@@ -219,11 +226,14 @@ export interface AutoViewsProvider {
 }
 
 type Client = ReturnType<typeof viewsClient>;
-const viewsClient = (driver: AnyDriver) =>
-  createClient({ driver, schema: schema(true) });
+const viewsClient = (driver: AnyDriver, withGroups = true) =>
+  createClient({ driver, schema: schema(true, false, withGroups) });
 
 export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
   const { dialect } = provider;
+  const hasGroups = dialect !== "mysql";
+  const clientFor = (driver: AnyDriver, note = false) =>
+    createClient({ driver, schema: schema(true, note, hasGroups) });
   // One database for the file: PGlite holds one in memory per driver.
   let shared: Promise<AnyDriver> | undefined;
   const database = () => {
@@ -283,22 +293,24 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
     client.paid.findMany({ orderBy: { id: "asc" } });
   /** What the views must hold: their query, read on the source now. */
   async function expectCurrent(client: Client): Promise<void> {
-    const truth = await client.sale.groupBy({
-      by: ["shopId"],
-      where: { status: "paid" },
-      _count: true,
-      _sum: { amount: true },
-      _max: { amount: true },
-      orderBy: { shopId: "asc" },
-    });
-    expect(await groups(client)).toEqual(
-      truth.map((group) => ({
-        shopId: group.shopId,
-        count: group._count,
-        sumAmount: group._sum.amount,
-        maxAmount: group._max.amount,
-      }))
-    );
+    if (hasGroups) {
+      const truth = await client.sale.groupBy({
+        by: ["shopId"],
+        where: { status: "paid" },
+        _count: true,
+        _sum: { amount: true },
+        _max: { amount: true },
+        orderBy: { shopId: "asc" },
+      });
+      expect(await groups(client)).toEqual(
+        truth.map((group) => ({
+          shopId: group.shopId,
+          count: group._count,
+          sumAmount: group._sum.amount,
+          maxAmount: group._max.amount,
+        }))
+      );
+    }
     expect(await rows(client)).toEqual(
       await client.sale.findMany({
         ...paidQuery,
@@ -316,13 +328,14 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
   describe(`${provider.name}: views kept by triggers`, () => {
     test("a push creates them with their rows, and each write moves them", async () => {
       const driver = await seeded();
-      const client = viewsClient(driver);
+      const client = clientFor(driver);
       const created = await syncLiveSchema(client as never);
       expect(created.applied).toBe(true);
-      expect(await groups(client)).toEqual([
-        { shopId: "a", count: 1, sumAmount: 5, maxAmount: 5 },
-        { shopId: "b", count: 2, sumAmount: 13, maxAmount: 10 },
-      ]);
+      if (hasGroups)
+        expect(await groups(client)).toEqual([
+          { shopId: "a", count: 1, sumAmount: 5, maxAmount: 5 },
+          { shopId: "b", count: 2, sumAmount: 13, maxAmount: 10 },
+        ]);
       await expectCurrent(client);
 
       // A row in, a NULL to sum, the filter, the group and the key moved.
@@ -336,19 +349,21 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
       await client.sale.update({ where: { id: "2" }, data: { shopId: "a" } });
       await client.sale.update({ where: { id: "1" }, data: { id: "1b" } });
       await expectCurrent(client);
-      expect(await groups(client)).toEqual([
-        { shopId: "a", count: 3, sumAmount: 8, maxAmount: 5 },
-        { shopId: "b", count: 2, sumAmount: 17, maxAmount: 10 },
-      ]);
+      if (hasGroups)
+        expect(await groups(client)).toEqual([
+          { shopId: "a", count: 3, sumAmount: 8, maxAmount: 5 },
+          { shopId: "b", count: 2, sumAmount: 17, maxAmount: 10 },
+        ]);
 
       // The many forms, a group that empties and one that comes back.
       await client.sale.updateMany({
         where: { shopId: "b" },
         data: { status: "open" },
       });
-      expect(await groups(client)).toEqual([
-        { shopId: "a", count: 3, sumAmount: 8, maxAmount: 5 },
-      ]);
+      if (hasGroups)
+        expect(await groups(client)).toEqual([
+          { shopId: "a", count: 3, sumAmount: 8, maxAmount: 5 },
+        ]);
       await client.sale.createMany({
         data: [
           { id: "6", shopId: "b", status: "paid", amount: 1 },
@@ -357,14 +372,16 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
       });
       await client.sale.deleteMany({ where: { shopId: "a" } });
       await expectCurrent(client);
-      expect(await groups(client)).toEqual([
-        { shopId: "b", count: 2, sumAmount: 1, maxAmount: 1 },
-      ]);
+      if (hasGroups)
+        expect(await groups(client)).toEqual([
+          { shopId: "b", count: 2, sumAmount: 1, maxAmount: 1 },
+        ]);
       // A group of NULL amounts only: no sum, no greatest.
       await client.sale.update({ where: { id: "6" }, data: { amount: null } });
-      expect(await groups(client)).toEqual([
-        { shopId: "b", count: 2, sumAmount: null, maxAmount: null },
-      ]);
+      if (hasGroups)
+        expect(await groups(client)).toEqual([
+          { shopId: "b", count: 2, sumAmount: null, maxAmount: null },
+        ]);
 
       if (provider.transactions !== false) {
         await expect(
@@ -376,9 +393,10 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
             throw new Error("rolled back");
           })
         ).rejects.toThrow("rolled back");
-        expect(await groups(client)).toEqual([
-          { shopId: "b", count: 2, sumAmount: null, maxAmount: null },
-        ]);
+        if (hasGroups)
+          expect(await groups(client)).toEqual([
+            { shopId: "b", count: 2, sumAmount: null, maxAmount: null },
+          ]);
       }
       await expectCurrent(client);
     });
@@ -447,10 +465,38 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
         expect(await client.byLabel.findMany()).toEqual([
           { label: "Acme", count: 2 },
         ]);
+        // Concurrent writers using different citext case share one hash_record lock.
+        if (provider.concurrent) {
+          const pause = (ms: number) =>
+            new Promise((done) => setTimeout(done, ms));
+          const raced = await Promise.allSettled([
+            client.$transaction(async (tx) => {
+              await tx.tag.create({ data: { id: "3", label: "Beta" } });
+              await pause(200);
+            }),
+            (async () => {
+              await pause(50);
+              await client.$transaction(async (tx) => {
+                await tx.tag.create({ data: { id: "4", label: "beta" } });
+              });
+            })(),
+          ]);
+          expect(raced.map(({ status }) => status)).toEqual([
+            "fulfilled",
+            "fulfilled",
+          ]);
+          expect(
+            (await client.byLabel.findMany({ orderBy: { label: "asc" } })).map(
+              ({ count }) => count
+            )
+          ).toEqual([2, 2]);
+        }
         await client.tag.delete({ where: { id: "1" } });
         expect(
-          (await client.byLabel.findMany()).map(({ count }) => count)
-        ).toEqual([1]);
+          (await client.byLabel.findMany({ orderBy: { label: "asc" } })).map(
+            ({ count }) => count
+          )
+        ).toEqual(provider.concurrent ? [1, 2] : [1]);
         await cleared(driver);
       }
     );
@@ -537,11 +583,11 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
       }
     );
 
-    test.runIf(provider.concurrent)(
+    test.runIf(provider.concurrent && hasGroups)(
       "two writers of a column no view reads never wait on a group's lock",
       async () => {
         const driver = await seeded();
-        const client = viewsClient(driver);
+        const client = clientFor(driver);
         await syncLiveSchema(client as never);
         const pause = (ms: number) =>
           new Promise((done) => setTimeout(done, ms));
@@ -570,11 +616,11 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
       }
     );
 
-    test.runIf(provider.concurrent)(
+    test.runIf(provider.concurrent && hasGroups)(
       "two writers to one group at once both land, at each isolation level",
       async () => {
         const driver = await seeded();
-        const client = viewsClient(driver);
+        const client = clientFor(driver);
         await syncLiveSchema(client as never);
         const pause = (ms: number) =>
           new Promise((done) => setTimeout(done, ms));
@@ -633,9 +679,45 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
       }
     );
 
+    test.runIf(provider.concurrent && dialect === "mysql")(
+      "concurrent row writes never deadlock on MySQL under REPEATABLE READ or READ COMMITTED",
+      async () => {
+        const driver = await seeded();
+        const client = clientFor(driver);
+        await syncLiveSchema(client as never);
+        for (const level of ["RepeatableRead", "ReadCommitted"] as const) {
+          const prefix = level === "RepeatableRead" ? "rr" : "rc";
+          const outcomes = await Promise.all(
+            Array.from({ length: 4 }, (_, worker) =>
+              (async () => {
+                for (let step = 0; step < 25; step++) {
+                  const id = `${prefix}_${String(step * 4 + worker).padStart(4, "0")}`;
+                  await client.$transaction(
+                    async (tx) => {
+                      await tx.sale.create({
+                        data: {
+                          id,
+                          shopId: "a",
+                          status: step % 3 === 0 ? "open" : "paid",
+                          amount: step,
+                        },
+                      });
+                    },
+                    { isolationLevel: level }
+                  );
+                }
+              })()
+            )
+          );
+          expect(outcomes).toHaveLength(4);
+          await expectCurrent(client);
+        }
+      }
+    );
+
     test("a cascade from a parent or a grandparent moves them, and so does a setNull", async () => {
       const driver = await seeded();
-      const client = viewsClient(driver);
+      const client = clientFor(driver);
       await syncLiveSchema(client as never);
       await client.customer.delete({ where: { id: "c2" } });
       await expectCurrent(client);
@@ -647,42 +729,65 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
       // Two levels: the region's shops go, and their sales with them.
       await client.region.delete({ where: { id: "south" } });
       await expectCurrent(client);
-      expect(await groups(client)).toEqual([
-        { shopId: "a", count: 1, sumAmount: 5, maxAmount: 5 },
-      ]);
+      if (hasGroups)
+        expect(await groups(client)).toEqual([
+          { shopId: "a", count: 1, sumAmount: 5, maxAmount: 5 },
+        ]);
       await client.shop.delete({ where: { id: "a" } });
-      expect(await groups(client)).toEqual([]);
+      if (hasGroups) expect(await groups(client)).toEqual([]);
       expect(await rows(client)).toEqual([]);
     });
 
     test("$refresh computes them whole again after a write their triggers did not see", async () => {
       const driver = await seeded();
-      const client = viewsClient(driver);
+      const client = clientFor(driver);
       await syncLiveSchema(client as never);
-      await client.$executeRawUnsafe(
-        dialect === "mysql"
-          ? "DELETE FROM `av_by_shop`"
-          : 'DELETE FROM "av_by_shop"'
-      );
+      if (hasGroups) {
+        await client.$executeRawUnsafe('DELETE FROM "av_by_shop"');
+        expect(await groups(client)).toEqual([]);
+      }
       await client.$executeRawUnsafe(
         dialect === "mysql"
           ? "UPDATE `av_paid` SET `amount` = 99"
           : 'UPDATE "av_paid" SET "amount" = 99'
       );
-      expect(await groups(client)).toEqual([]);
-      await client.byShop.$refresh();
+      if (hasGroups) await client.byShop.$refresh();
       await client.paid.$refresh();
       await expectCurrent(client);
+      // On PostgreSQL, $refresh locks the source in SHARE mode so a concurrent
+      // write waits cleanly instead of failing with a duplicate key.
+      if (provider.concurrent && dialect === "postgresql") {
+        const pause = (ms: number) =>
+          new Promise((done) => setTimeout(done, ms));
+        const raced = await Promise.allSettled([
+          client.$transaction(async (tx) => {
+            await tx.byShop.$refresh();
+            await pause(200);
+          }),
+          (async () => {
+            await pause(50);
+            await client.sale.create({
+              data: { id: "rf1", shopId: "a", status: "paid", amount: 11 },
+            });
+          })(),
+        ]);
+        expect(raced.map(({ status }) => status)).toEqual([
+          "fulfilled",
+          "fulfilled",
+        ]);
+        await expectCurrent(client);
+      }
     });
 
-    test("a second push plans nothing; a trigger dropped by hand is drift the next push repairs", async () => {
+    test("a second push plans nothing; dropped, disabled or orphan triggers and incomplete fills are repaired", async () => {
       const driver = await seeded();
-      const client = viewsClient(driver);
+      const client = clientFor(driver);
       await syncLiveSchema(client as never);
       expect((await syncLiveSchema(client as never)).operations).toEqual([]);
-      await client.$executeRawUnsafe(
-        dropTrigger("av_by_shop_viborm_i", "av_sales")
-      );
+      const triggerName = hasGroups
+        ? "av_by_shop_viborm_i"
+        : "av_paid_viborm_i";
+      await client.$executeRawUnsafe(dropTrigger(triggerName, "av_sales"));
       const repaired = await syncLiveSchema(client as never);
       expect(repaired.operations.map(({ type }) => type)).toEqual([
         "dropView",
@@ -693,9 +798,36 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
       });
       await expectCurrent(client);
       expect((await syncLiveSchema(client as never)).operations).toEqual([]);
+      if (dialect === "postgresql") {
+        // A trigger disabled by hand is detected as drift and replaced cleanly.
+        await client.$executeRawUnsafe(
+          'ALTER TABLE "av_sales" DISABLE TRIGGER "av_by_shop_viborm_i"'
+        );
+        const reenabled = await syncLiveSchema(client as never);
+        expect(reenabled.operations.map(({ type }) => type)).toEqual([
+          "dropView",
+          "createView",
+        ]);
+        await client.sale.create({
+          data: { id: "9b", shopId: "a", status: "paid", amount: 2 },
+        });
+        await expectCurrent(client);
+      }
+      if (dialect === "mysql") {
+        // A table left with the pending marker (an interrupted fill) is repaired.
+        await client.$executeRawUnsafe(
+          `ALTER TABLE \`av_paid\` COMMENT='viborm_view_${"0".repeat(40)}'`
+        );
+        await client.$executeRawUnsafe("DELETE FROM `av_paid`");
+        const refilled = await syncLiveSchema(client as never);
+        expect(refilled.operations.map(({ type }) => type)).toEqual([
+          "dropView",
+          "createView",
+        ]);
+        await expectCurrent(client);
+      }
       // Its table dropped by hand: its triggers are left, and the next push
       // creates it again over them.
-      // PostgreSQL holds its recompute function to it: CASCADE drops that.
       await client.$executeRawUnsafe(
         dialect === "mysql"
           ? "DROP TABLE `av_paid`"
@@ -703,7 +835,6 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
             ? 'DROP TABLE "av_paid" CASCADE'
             : 'DROP TABLE "av_paid"'
       );
-      // Its body's view, left too, reads as an ordinary view it drops.
       const created = await syncLiveSchema(client as never);
       expect(created.operations.map(({ type }) => type)).toContain(
         "createView"
@@ -712,17 +843,39 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
         data: { id: "10", shopId: "b", status: "paid", amount: 6 },
       });
       await expectCurrent(client);
+      // Both table and body view dropped by hand on PG/SQLite: orphan triggers
+      // (and PG trigger function) are recovered and dropped cleanly.
+      if (dialect !== "mysql") {
+        await client.$executeRawUnsafe(
+          dialect === "postgresql"
+            ? 'DROP TABLE "av_paid" CASCADE'
+            : 'DROP TABLE "av_paid"'
+        );
+        await client.$executeRawUnsafe('DROP VIEW "av_paid_viborm_body"');
+        const recovered = await syncLiveSchema(client as never);
+        expect(recovered.operations.map(({ type }) => type)).toContain(
+          "dropView"
+        );
+        expect(recovered.operations.map(({ type }) => type)).toContain(
+          "createView"
+        );
+        await client.sale.create({
+          data: { id: "10b", shopId: "b", status: "paid", amount: 3 },
+        });
+        await expectCurrent(client);
+      }
     });
 
     test("a change to their source replaces them, rows computed again", async () => {
       const driver = await seeded();
-      const client = viewsClient(driver);
+      const client = clientFor(driver);
       await syncLiveSchema(client as never);
-      const changed = createClient({ driver, schema: schema(true, true) });
+      const changed = clientFor(driver, true);
       const push = await syncLiveSchema(changed as never);
       const types = push.operations.map(({ type }) => type);
-      expect(types.filter((type) => type === "dropView")).toHaveLength(2);
-      expect(types.filter((type) => type === "createView")).toHaveLength(2);
+      const count = hasGroups ? 2 : 1;
+      expect(types.filter((type) => type === "dropView")).toHaveLength(count);
+      expect(types.filter((type) => type === "createView")).toHaveLength(count);
       await (changed.sale.create as (args: object) => Promise<unknown>)({
         data: { id: "9", shopId: "a", status: "paid", amount: 4, note: "n" },
       });
@@ -737,7 +890,10 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
       const storage = new MemoryEstateStorage();
       const step = async (name: string, views: boolean) => {
         const migrations = createMigrationClient(
-          createClient({ driver, schema: schema(views) }) as never,
+          createClient({
+            driver,
+            schema: schema(views, false, hasGroups),
+          }) as never,
           { storage }
         );
         await migrations.generate({ name });
@@ -747,7 +903,7 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
         await expect(migrations.verify()).resolves.toEqual({ ok: true });
         return migrations;
       };
-      const client = viewsClient(driver);
+      const client = clientFor(driver);
       await step("tables", false);
       await client.region.create({ data: { id: "north" } });
       await client.shop.create({ data: { id: "a", regionId: "north" } });
@@ -782,9 +938,10 @@ export function runAutoViewsBehavior(provider: AutoViewsProvider): void {
         data: { id: "11", shopId: "e", status: "paid", amount: 2 },
       });
       await expectCurrent(client);
-      expect(await groups(client)).toEqual([
-        { shopId: "e", count: 1, sumAmount: 2, maxAmount: 2 },
-      ]);
+      if (hasGroups)
+        expect(await groups(client)).toEqual([
+          { shopId: "e", count: 1, sumAmount: 2, maxAmount: 2 },
+        ]);
     });
   });
 }

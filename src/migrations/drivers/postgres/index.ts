@@ -533,8 +533,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     const moved = `(NOT ${hasOld} OR ROW(${positions(width)}) IS DISTINCT FROM ROW(${positions(0)}))`;
     const key = (ref: string) =>
       storage.sourceKey.map((column) => `${ref}.${quote(column)}`).join(", ");
-    const hash = (ref: string) =>
-      `pg_catalog.hashtext(CAST(ROW(${key(ref)}) AS pg_catalog.text))`;
+    const hash = (ref: string) => `pg_catalog.hash_record(ROW(${key(ref)}))`;
     const isNot = (op: string) => `TG_OP OPERATOR(pg_catalog.<>) '${op}'`;
     // The view's own lock space: two int4 keys, apart from the one bigint
     // key a migration command locks by.
@@ -953,12 +952,23 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
             { meta: { dialect: this.dialect, feature: "vector" } }
           );
       }
-      if (snapshots.some((snapshot) => (snapshot.enums?.length ?? 0) > 0)) {
+      const needsAuto = snapshots.some((snapshot) =>
+        (snapshot.views ?? []).some((view) => view.auto !== undefined)
+      );
+      const needsEnum = snapshots.some(
+        (snapshot) => (snapshot.enums?.length ?? 0) > 0
+      );
+      if (needsAuto || needsEnum) {
         const version = await executeRaw<{ version: string }>(
           "SELECT current_setting('server_version_num') AS version"
         );
         const number = Number(version.rows[0]?.version);
-        if (!Number.isInteger(number) || number < 120_000)
+        if (needsAuto && (!Number.isInteger(number) || number < 140_000))
+          throw new MigrationError(
+            "PostgreSQL views kept by triggers require server_version_num >= 140000 (PostgreSQL 14 or later)",
+            VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
+          );
+        if (needsEnum && (!Number.isInteger(number) || number < 120_000))
           throw new MigrationError(
             "PostgreSQL enum migrations require server_version_num >= 120000 for transactional enum safety",
             VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER

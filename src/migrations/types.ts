@@ -112,11 +112,6 @@ export interface AutoViewStorage {
    * trigger before each delete of a parent does what each foreign key would.
    */
   cascades?: AutoViewCascade[] | undefined;
-  /**
-   * Where its triggers read a key's rows themselves (MySQL): the body of the
-   * row or group of `OLD`, and of `NEW`, the key's tests in its filter.
-   */
-  keyed?: { OLD: string; NEW: string } | undefined;
 }
 
 /** One parent's trigger, on MySQL, for the foreign keys of `refresh: "auto"` views' cascades. */
