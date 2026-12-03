@@ -34,6 +34,7 @@ const LAYERS = new Set([
   "instrumentation",
   "migrations",
   "permissions",
+  "better-auth",
   "studio",
 ]);
 

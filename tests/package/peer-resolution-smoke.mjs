@@ -41,6 +41,9 @@ const expectations = [
   // refuses it rather than admitting an install that cannot run a query.
   ["@planetscale/database", "1.19.0", true],
   ["@planetscale/database", "2.0.0", false],
+  ["better-auth", "1.5.0", true],
+  ["better-auth", "1.7.29", true],
+  ["better-auth", "2.0.0", false],
 ];
 for (const [peer, version, admitted] of expectations) {
   if (semver.satisfies(version, peers[peer]) !== admitted) {
@@ -53,6 +56,8 @@ if (
   manifest.peerDependenciesMeta["@cloudflare/workers-types"]?.optional !== true
 )
   throw new Error("@cloudflare/workers-types must stay an optional peer");
+if (manifest.peerDependenciesMeta["better-auth"]?.optional !== true)
+  throw new Error("better-auth must stay an optional peer");
 console.log(
   `npm semver ${semver.SEMVER_SPEC_VERSION}: ${expectations.length} peer resolutions as declared`
 );

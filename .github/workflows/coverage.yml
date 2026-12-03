@@ -44,7 +44,7 @@ jobs:
           - group: engine
             subsystems: query-engine-core,validation,cli,studio
           - group: surface
-            subsystems: public,schema,sql,instrumentation,extensions,errors,adapters,client,cache
+            subsystems: public,schema,sql,instrumentation,extensions,errors,adapters,client,cache,better-auth
     steps:
       - name: Check out the exact revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

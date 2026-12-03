@@ -224,6 +224,11 @@
       "import": "./dist/ordering/keys.mjs",
       "default": "./dist/ordering/keys.mjs"
     },
+    "./better-auth": {
+      "types": "./dist/better-auth.d.mts",
+      "import": "./dist/better-auth.mjs",
+      "default": "./dist/better-auth.mjs"
+    },
     "./adapters": {
       "types": "./dist/adapters.d.mts",
       "import": "./dist/adapters.mjs",
@@ -283,6 +288,7 @@
     "test:coverage:client": "node --max-old-space-size=768 scripts/run-coverage.mjs client",
     "test:coverage:cache": "node --max-old-space-size=768 scripts/run-coverage.mjs cache",
     "test:coverage:migrations": "node --max-old-space-size=768 scripts/run-coverage.mjs migrations",
+    "test:coverage:better-auth": "node --max-old-space-size=768 scripts/run-coverage.mjs better-auth",
     "test:coverage:policy": "node scripts/run-node-safe.mjs 512 60000 scripts/coverage-policy.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/bounded-process.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/test-run-lock.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/raptor3-refusal-census.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/release-studio.test.mjs",
     "test:package": "pnpm package:build && VIBORM_PACKAGE_PART=runtime node scripts/run-vitest-safe.mjs run --config vitest.workspace.ts --project=package && VIBORM_PACKAGE_PART=types node scripts/run-vitest-safe.mjs run --config vitest.workspace.ts --project=package",
     "test:providers": "node scripts/run-vitest-safe.mjs run --config vitest.workspace.ts --project=provider-pg --project=provider-postgres --project=provider-mysql2 --project=provider-transaction-options --project=provider-pgbouncer --project=provider-neon-http --project=provider-planetscale --project=provider-neki",
@@ -301,6 +307,7 @@
     "test:layer:instrumentation": "node scripts/run-layer-core.mjs instrumentation",
     "test:layer:migrations": "node scripts/run-layer-core.mjs migrations",
     "test:layer:permissions": "node scripts/run-layer-core.mjs permissions",
+    "test:layer:better-auth": "node scripts/run-layer-core.mjs better-auth",
     "test:layer:studio": "node scripts/run-layer-core.mjs studio",
     "bench": "node scripts/run-vitest-safe.mjs --heap-limit-mb=768 --rss-limit-mb=1536 --wall-limit-ms=1200000 bench --run",
     "bench:baseline": "node scripts/run-vitest-safe.mjs --heap-limit-mb=768 --rss-limit-mb=1536 --wall-limit-ms=1200000 bench --run --outputJson benchmarks/baseline.json",
@@ -333,6 +340,7 @@
   "packageManager": "pnpm@10.11.0",
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
+    "@better-auth/test-utils": "^1.7.29",
     "@biomejs/biome": "2.3.11",
     "@cloudflare/vitest-plugin": "1.6.0",
     "@cloudflare/workers-types": "^4.20260103.0",
@@ -360,6 +368,7 @@
     "@vitest/coverage-v8": "4.1.12",
     "@vitest/ui": "4.1.12",
     "arktype": "^2.2.3",
+    "better-auth": "^1.7.29",
     "better-sqlite3": "^12.11.1",
     "drizzle-orm": "^0.45.3",
     "mysql2": "^3.14.1",
@@ -397,6 +406,7 @@
     "@neondatabase/serverless": "^1.2.0",
     "@opentelemetry/api": "^1.9.0",
     "@planetscale/database": "^1.19.0",
+    "better-auth": "^1.5.0",
     "better-sqlite3": "^12.11.1 || ^13.0.3",
     "mysql2": "^3.14.1",
     "pg": "^8.16.0",
@@ -423,6 +433,9 @@
       "optional": true
     },
     "@planetscale/database": {
+      "optional": true
+    },
+    "better-auth": {
       "optional": true
     },
     "better-sqlite3": {

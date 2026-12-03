@@ -1,0 +1,193 @@
+---
+title: Better Auth
+description: Official Better Auth database adapter for VibORM with schema generation, native joins, atomic primitives, and hot-path named statements
+icon: shield-check
+---
+
+`viborm/better-auth` is the official [Better Auth](https://www.better-auth.com)
+database adapter for VibORM. It lives in its own entry point with `better-auth`
+as an optional peer dependency, loads no Node built-ins (so it runs on
+Cloudflare Workers, Node.js, and Bun), and adds zero bytes to applications that
+do not import it.
+
+## Installation
+
+Install `better-auth` alongside `viborm`:
+
+```bash
+pnpm add better-auth viborm
+```
+
+## Quick start
+
+Pass your VibORM client to `vibormAdapter()` in your Better Auth configuration:
+
+```ts
+import { betterAuth } from "better-auth";
+import { vibormAdapter } from "viborm/better-auth";
+import { db } from "./db";
+
+export const auth = betterAuth({
+  database: vibormAdapter(db),
+  emailAndPassword: { enabled: true },
+});
+```
+
+Any VibORM SQL client works out of the box across PostgreSQL (`pg`, `postgres`,
+`pglite`, `neon-http`, `bun-sql`), MySQL (`mysql2`, `planetscale`), and SQLite
+(`sqlite3`, `libsql`, `d1`, `durable-object`, `bun-sqlite`), including clients
+extended with `$extends()`.
+
+## Generating the VibORM schema
+
+The adapter implements Better Auth's `createSchema` hook so `@better-auth/cli`
+generates a native VibORM schema module directly from your Better Auth options
+and plugins:
+
+```bash
+npx @better-auth/cli generate
+```
+
+By default, `createSchema` writes `./auth-schema.ts` exporting each model and
+an `authSchema` object you spread into your VibORM client schema:
+
+```ts
+import { createClient } from "viborm/pg";
+import { authSchema } from "./auth-schema";
+import { post } from "./schema/post";
+
+export const db = createClient({
+  schema: { ...authSchema, post },
+  databaseUrl: process.env.DATABASE_URL,
+});
+```
+
+You can also invoke `renderVibormSchema` directly from scripts or custom build
+steps:
+
+```ts
+import { getAuthTables } from "better-auth/db";
+import { renderVibormSchema } from "viborm/better-auth";
+
+const source = renderVibormSchema(getAuthTables(authOptions), {
+  exportName: "authSchema",
+  inverses: [
+    { model: "user", key: "posts", target: "post", from: "./post" },
+  ],
+});
+```
+
+### Preserving application inverse relations
+
+VibORM declares relations on both ends: if your `post` model holds an `author`
+foreign key to `user`, `user` needs a matching `posts: s.toMany(() => post)`.
+Declare those inverses in `schema.inverses` so regenerating the auth schema
+never overwrites them:
+
+```ts
+vibormAdapter(db, {
+  schema: {
+    path: "./src/db/auth-schema.ts",
+    inverses: [
+      { model: "user", key: "posts", target: "post", from: "./post" },
+      { model: "user", key: "profile", target: "profile", from: "./profile", one: true },
+      { model: "organization", key: "projects", target: "project", from: "./project" },
+    ],
+  },
+});
+```
+
+Inverses targeting a Better Auth model that is absent from your current options
+(for example, `organization` when the organization plugin is disabled) are
+omitted automatically along with their imports.
+
+## Optimizing hot paths with named statements
+
+On PostgreSQL drivers that support server-side prepared statements (`viborm/pg`
+and `viborm/postgres`), VibORM lets you bound and name prepared statements with
+`namedStatements`. Pairing that with `vibormAdapter(db, { namedStatements: true })`
+prepares recurrent Better Auth hot paths on their first execution while
+protecting the prepared-statement cache from unbounded query shapes:
+
+```ts
+import { betterAuth } from "better-auth";
+import { vibormAdapter } from "viborm/better-auth";
+import { createClient } from "viborm/pg";
+import { authSchema } from "./auth-schema";
+
+const db = createClient({
+  schema: authSchema,
+  databaseUrl: process.env.DATABASE_URL,
+  namedStatements: "explicit", // or true
+});
+
+export const auth = betterAuth({
+  database: vibormAdapter(db, { namedStatements: true }),
+  advanced: { database: { joins: true } },
+});
+```
+
+### How the hot-path policy protects `namedStatements.max`
+
+Each PostgreSQL connection holds at most `namedStatements.max` prepared
+statements (default `100`). Dynamic-arity `IN ($1, $2, ...)` lists generate a
+distinct SQL template per array length and would exhaust that limit if named.
+
+When `namedStatements` is set on `vibormAdapter`:
+
+| Adapter option | Behavior |
+| --- | --- |
+| omitted (`undefined`) | Omits `named` on VibORM calls; the driver's own `namedStatements` mode decides. |
+| `false` | Passes `named: false` on every call so Better Auth never consumes slots in an automatic driver cache. |
+| `true` | Passes `named: true` on bounded recurrent hot-path calls (`findOne`, `findMany`, `consumeOne`, `incrementOne`, `delete`) and `named: false` on unbounded shapes. |
+| `{ models?, operations? }` | Applies the same bounded-shape guard scoped to the listed models (canonical keys or physical model names) and operations. |
+
+A call is treated as bounded only when it has:
+- 1 to 4 `AND`-only conditions (no `OR`),
+- no `in` or `not_in` list operators (variable bind-list arity),
+- no custom `select` subset,
+- no `offset` or multi-row `findMany` join (single-row `findOne` joins such as `session` + `user` **are** eligible),
+- for `update` / `updateMany` (when opted in via `operations`), 1 to 4 assigned columns.
+
+Every non-eligible call receives `named: false`, so dynamic `IN` queries and
+paginated admin scans never occupy prepared-statement slots even when the
+driver runs in automatic mode (`namedStatements: true`). On drivers without
+named statement support (SQLite, MySQL, D1, PGlite), VibORM ignores `named`
+with zero overhead.
+
+```ts
+// Scope named statements to the hottest models and include sliding session updates
+vibormAdapter(db, {
+  namedStatements: {
+    models: ["session", "user", "account", "verification"],
+    operations: ["findOne", "findMany", "update", "consumeOne", "incrementOne", "delete"],
+  },
+});
+```
+
+## Configuration reference
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `debugLogs` | `DBAdapterDebugLogOption` | `false` | Better Auth adapter debug log setting. |
+| `usePlural` | `boolean` | `false` | Use plural model names (matching `createSchema`). |
+| `transaction` | `boolean` | `client.$driver?.supportsTransactions ?? true` | Enable or disable interactive `$transaction` support. Drivers without interactive transactions (such as Cloudflare D1 and Neon HTTP) are auto-detected and fall back cleanly. |
+| `namedStatements` | `boolean \| { models?, operations? }` | `undefined` | Opt into VibORM's `named: true` prepared statements for bounded hot paths. |
+| `schema` | `VibormSchemaOptions` | `undefined` | Defaults forwarded to `createSchema` (`path`, `exportName`, `usePlural`, `numericIds`, `inverses`, `header`). |
+
+## Capabilities and behavior
+
+- **Native joins (`advanced.database.joins: true`)**: joins are resolved
+  directly from `client.$schema` (matching exact foreign-key columns,
+  referenced columns, and relation names), so generated schemas, `usePlural`,
+  multi-FK pairs, and hand-authored schemas with custom relation names execute
+  joins in a single query. Any join without a matching declared relation falls
+  back cleanly to Better Auth's separate query path.
+- **Atomic single-row primitives**: `consumeOne`, `incrementOne`, and `update`
+  execute directly without a subquery when `where` pins a unique key, and bound
+  non-unique predicates atomically with `limit: 1` so at most one row is ever
+  mutated or consumed.
+- **Cross-dialect types**: JSON (including `DbNull`, `JsonNull`, and literal
+  `{ set }` documents), arrays, booleans, dates, case-insensitive filtering,
+  UUIDs, and serial numeric IDs (`generateId: "serial"`) work across
+  PostgreSQL, MySQL, and SQLite.

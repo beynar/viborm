@@ -138,6 +138,7 @@ export const projects: TestProjectConfiguration[] = [
   ]),
   layerProject("migrations", ["tests/unit/migrations/**/*.core.test.ts"]),
   layerProject("permissions", ["tests/unit/permissions/**/*.core.test.ts"]),
+  layerProject("better-auth", ["tests/unit/better-auth/**/*.core.test.ts"]),
   // @viborm/studio's own tests; its package lives outside tests/.
   layerProject("studio", ["packages/studio/test/**/*.core.test.ts"]),
   {

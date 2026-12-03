@@ -98,6 +98,9 @@ const runtime = {
     // Rank-key helpers alone (viborm/ordering/keys): no client, for browsers.
     "ordering/keys": "./src/ordering/keys.ts",
 
+    // Better Auth adapter (viborm/better-auth): optional better-auth peer.
+    "better-auth": "./src/better-auth/index.ts",
+
     // Adapters (internal, but exposed for advanced usage)
     adapters: "./src/adapters/index.ts",
 
@@ -138,6 +141,9 @@ const runtime = {
     "@libsql/client",
     "mysql2",
     "surrealdb",
+    "better-auth",
+    "better-auth/adapters",
+    "better-auth/db",
     "better-sqlite3",
     "postgres",
     // Bun built-ins (only available in Bun runtime). "bun" itself must be

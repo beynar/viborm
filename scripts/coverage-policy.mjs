@@ -145,6 +145,13 @@ const definitions = [
     projects: ["coverage-studio"],
   },
   {
+    id: "better-auth",
+    label: "better-auth",
+    target: 100,
+    root: "src/better-auth/",
+    projects: ["layer-better-auth"],
+  },
+  {
     id: "cli",
     label: "CLI",
     target: 100,
