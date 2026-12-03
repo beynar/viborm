@@ -5,7 +5,28 @@ Versioning.
 
 ## Unreleased
 
+## 1.16.0 — 2026-12-03
+
+Database views can be declared in the schema with `s.view()`: ordinary views,
+inherited relations, materialized views with `$refresh()`, aggregated views
+over `groupBy`, and trigger-maintained views via `.materialized({ refresh: "auto" })`.
+
+To-many relations now support `_aggregate` in `select`/`include` and ordering
+by `_sum`, `_avg`, `_min` or `_max`. An official Better Auth adapter ships at
+`viborm/better-auth`, and model-omitted fields are excluded from `aggregate`,
+`groupBy` and relation `_aggregate` projections.
+
 ### Added
+
+- **Official Better Auth adapter (`viborm/better-auth`).** `vibormAdapter(db)`
+  connects any VibORM SQL client (PostgreSQL, MySQL, SQLite, D1, libSQL,
+  Durable Objects, Neon HTTP, PlanetScale, `$extends()` clients) to Better
+  Auth with native joins, atomic `consumeOne`/`incrementOne` primitives,
+  hot-path `named` statement support, and `@better-auth/cli generate` schema
+  generation (`createSchema`). Ships in its own entry point with `better-auth`
+  as an optional peer dependency and zero Node built-in imports, so it runs on
+  Cloudflare Workers, Node.js and Bun and adds zero bytes to applications that
+  do not import it. See [Better Auth](https://viborm.dev/docs/better-auth).
 
 - **Views kept current by triggers: `.materialized({ refresh: "auto" })`.**
   The view's rows are stored in a table, and triggers on its source compute
@@ -141,6 +162,14 @@ Versioning.
   - **Bundle.** The pg application grows 880 B gzip (173.72 → 174.60 kB) and
     the D1 Worker 840 B (170.97 → 171.81 kB); fourteen size limits are raised
     under OD-17.
+
+### Fixed
+
+- **Aggregates exclude model-omitted fields.** A field declared in a model's
+  `.omit()` is no longer admitted in `_min`, `_max`, `_sum`, `_avg` or `by` of
+  `aggregate`, `groupBy` and relation `_aggregate`, at type level and at
+  runtime. `_count`, `where`, `having` and `orderBy` keep the field, since
+  none of them returns its value.
 
 ## 1.15.0 — 2026-11-17
 
