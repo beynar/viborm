@@ -489,4 +489,16 @@ export const authSchema = {
       )
     ).toThrow("non-empty 'from' module specifier");
   });
+
+  it("escapes HTML-unsafe and line-separator characters in emitted string literals", () => {
+    const code = renderVibormSchema({
+      user: {
+        modelName: "user",
+        fields: {
+          tag: { type: "string", defaultValue: "</script>\u2028" },
+        },
+      },
+    });
+    expect(code).toContain('.default("\\u003c/script\\u003e\\u2028")');
+  });
 });

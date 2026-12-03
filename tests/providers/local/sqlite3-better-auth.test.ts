@@ -11,6 +11,7 @@ import {
 import type { Schema } from "@client/types";
 import { createClient } from "@drivers/sqlite3";
 import { createMigrationClient } from "@migrations/dialects/sqlite";
+import { s } from "@schema";
 import { vibormAdapter } from "@src/better-auth";
 import type { BetterAuthOptions, Where } from "better-auth";
 import Database from "better-sqlite3";
@@ -331,6 +332,83 @@ describe("SQLite3 vibormAdapter targeted contracts", () => {
     } finally {
       await pluralDb.$disconnect();
       pluralSqlite.close();
+    }
+  });
+
+  test("single-row mutations respect partial unique indexes when duplicate excluded rows exist", async () => {
+    const partialSqlite = new Database(":memory:");
+    const token = s
+      .model({
+        id: s.string().id(),
+        identifier: s.string(),
+        revoked: s.boolean(),
+        attempts: s.int(),
+      })
+      .index(["identifier"], { unique: true, where: "revoked = 0" });
+    const partialDb = createClient({
+      schema: { token },
+      client: partialSqlite,
+    });
+    try {
+      await createMigrationClient(partialDb).push();
+      const partialAdapter = vibormAdapter(partialDb)({
+        plugins: [
+          {
+            id: "partial-tokens",
+            schema: {
+              token: {
+                fields: {
+                  identifier: { type: "string" },
+                  revoked: { type: "boolean" },
+                  attempts: { type: "number" },
+                },
+              },
+            },
+          },
+        ],
+      });
+      await partialDb.token.createMany({
+        data: [
+          { id: "r1", identifier: "reset:ada", revoked: true, attempts: 0 },
+          { id: "r2", identifier: "reset:ada", revoked: true, attempts: 0 },
+        ],
+      });
+
+      // update mutates at most one row
+      await partialAdapter.update({
+        model: "token",
+        where: [{ field: "identifier", value: "reset:ada" }],
+        update: { attempts: 10 },
+      });
+      const afterUpdate = await partialDb.token.findMany({
+        orderBy: { id: "asc" },
+      });
+      expect(afterUpdate.map((r) => r.attempts).sort((a, b) => a - b)).toEqual([
+        0, 10,
+      ]);
+
+      // incrementOne increments at most one row
+      await partialAdapter.incrementOne?.({
+        model: "token",
+        where: [{ field: "identifier", value: "reset:ada" }],
+        increment: { attempts: 1 },
+      });
+      const afterInc = await partialDb.token.findMany({
+        orderBy: { id: "asc" },
+      });
+      expect(afterInc.reduce((sum, r) => sum + r.attempts, 0)).toBe(11);
+
+      // consumeOne deletes at most one row
+      const consumed = await partialAdapter.consumeOne?.({
+        model: "token",
+        where: [{ field: "identifier", value: "reset:ada" }],
+      });
+      expect(consumed).not.toBeNull();
+      const remaining = await partialDb.token.findMany();
+      expect(remaining).toHaveLength(1);
+    } finally {
+      await partialDb.$disconnect();
+      partialSqlite.close();
     }
   });
 });

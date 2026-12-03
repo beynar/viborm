@@ -1301,4 +1301,83 @@ describe("vibormAdapter namedStatements option", () => {
     });
     expect(polyDriver.sent[0]!.sql).not.toContain('"public"."note"');
   });
+
+  it("treats partial unique indexes as non-unique for single-row mutation limits", async () => {
+    const token = s
+      .model({
+        id: s.string().id(),
+        identifier: s.string(),
+        code: s.string(),
+        revoked: s.boolean(),
+        attempts: s.int(),
+      })
+      .index(["identifier"], { unique: true, where: "revoked = false" })
+      .index(["code"], { unique: true })
+      .unique(["identifier", "code"]);
+    const driver = new RecordingDriver("postgresql");
+    const client = createClient({ schema: { token }, driver });
+    clients.push(client);
+    const adapter = vibormAdapter(client)({
+      plugins: [
+        {
+          id: "tokens",
+          schema: {
+            token: {
+              fields: {
+                identifier: { type: "string" },
+                code: { type: "string" },
+                revoked: { type: "boolean" },
+                attempts: { type: "number" },
+              },
+            },
+          },
+        },
+      ],
+    });
+
+    const row = {
+      id: "t1",
+      identifier: "reset:ada",
+      code: "c1",
+      revoked: true,
+      attempts: 1,
+    };
+
+    // Partial unique index: update, consumeOne, and incrementOne MUST retain LIMIT 1.
+    driver.rowsToReturn = [row];
+    driver.sent.length = 0;
+    await adapter.update({
+      model: "token",
+      where: [{ field: "identifier", value: "reset:ada" }],
+      update: { attempts: 2 },
+    });
+    expect(driver.sent[0]!.sql).toContain("LIMIT");
+
+    driver.rowsToReturn = [row];
+    driver.sent.length = 0;
+    await adapter.consumeOne?.({
+      model: "token",
+      where: [{ field: "identifier", value: "reset:ada" }],
+    });
+    expect(driver.sent[0]!.sql).toContain("LIMIT");
+
+    driver.rowsToReturn = [row];
+    driver.sent.length = 0;
+    await adapter.incrementOne?.({
+      model: "token",
+      where: [{ field: "identifier", value: "reset:ada" }],
+      increment: { attempts: 1 },
+    });
+    expect(driver.sent[0]!.sql).toContain("LIMIT");
+
+    // Total unique index: unconditional uniqueness allows omitting LIMIT.
+    driver.rowsToReturn = [row];
+    driver.sent.length = 0;
+    await adapter.update({
+      model: "token",
+      where: [{ field: "code", value: "c1" }],
+      update: { attempts: 3 },
+    });
+    expect(driver.sent[0]!.sql).not.toContain("LIMIT");
+  });
 });

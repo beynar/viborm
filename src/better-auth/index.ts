@@ -1,6 +1,7 @@
 import type { Schema } from "@client/types";
 import { DbNull, JsonNull } from "@schema/json-null";
 import type { AnyModel } from "@schema/model";
+import { getModelKeyCatalog } from "@schema/model/keys";
 import type { AnyRelation } from "@schema/relation";
 import type { Scalar } from "@schema/scalars/base";
 import { idDomainOfState } from "@schema/scalars/string/id-domain";
@@ -167,25 +168,29 @@ function collectModelKeySets(model: AnyModel): {
   readonly addressableUnique: ReadonlySet<string>;
   readonly textFoldable: ReadonlySet<string>;
 } {
+  const catalog = getModelKeyCatalog(model);
   const uniqueColumns = new Set<string>();
   const addressableUnique = new Set<string>();
   const textFoldable = new Set<string>();
-  const state = model["~"].state;
-  for (const [field, scalar] of Object.entries(
-    state.scalars as Record<string, Scalar>
-  )) {
-    const scalarState = scalar["~"].state;
-    if (scalarState.isId || scalarState.isUnique) {
-      uniqueColumns.add(field);
-      addressableUnique.add(field);
-    }
-    if (isTextFoldableScalar(scalar)) {
-      textFoldable.add(field);
+  // Unconditional single-column unique keys: addressable keys plus total unique
+  // indexes only (partial unique indexes are excluded by the key catalog).
+  for (const fields of catalog.referenceableKeys) {
+    if (fields.length === 1) {
+      uniqueColumns.add(fields[0]!);
     }
   }
-  for (const index of state.indexes) {
-    if (index.options?.unique && index.fields.length === 1) {
-      uniqueColumns.add(index.fields[0]!);
+  // Bare single-scalar selectors safe for `findUnique({ where: { [field]: v } })`.
+  // In the key catalog, `name === undefined` holds exclusively for bare scalar keys.
+  for (const key of catalog.addressableKeys) {
+    if (key.name === undefined) {
+      addressableUnique.add(key.fields[0]!);
+    }
+  }
+  for (const [field, scalar] of Object.entries(
+    model["~"].state.scalars as Record<string, Scalar>
+  )) {
+    if (isTextFoldableScalar(scalar)) {
+      textFoldable.add(field);
     }
   }
   return { uniqueColumns, addressableUnique, textFoldable };

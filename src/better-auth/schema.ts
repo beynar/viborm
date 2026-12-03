@@ -73,8 +73,16 @@ const RESERVED_BINDINGS = new Set(
   )
 );
 
+/** Characters escaped in emitted JS/TS string literals beyond `JSON.stringify`. */
+const UNSAFE_CODE_CHARS = /[<>&\u2028\u2029]/g;
+
 function literal(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "string") {
+    return JSON.stringify(value).replace(
+      UNSAFE_CODE_CHARS,
+      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`
+    );
+  }
   if (Array.isArray(value)) return `[${value.map(literal).join(", ")}]`;
   if (typeof value === "object" && value !== null) {
     const entries = Object.entries(value).map(
