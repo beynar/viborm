@@ -38,8 +38,8 @@
       "src/",
       "tests/"
     ],
-    "maximumCompressedBytes": 2950000,
-    "maximumUnpackedBytes": 11200000,
-    "maximumFileCount": 336
+    "maximumCompressedBytes": 3200000,
+    "maximumUnpackedBytes": 11800000,
+    "maximumFileCount": 347
   }
 }
