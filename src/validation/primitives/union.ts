@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noBitwiseOperators: JS-domain bitmask dispatch.
 import { discardAsyncValidationResult } from "../parse-failure";
 import type {
   InferInput,
@@ -65,18 +66,46 @@ function isLiteral(
   return isRecord(entry) && entry.type === "literal";
 }
 
+// 1=string 2=number 4=boolean 8=array 16=object 32=other (null/undefined/bigint/fn/sym)
+const D_ANY = 63;
+const KIND: Record<string, number> = Object.assign(Object.create(null), {
+  string: 1,
+  enum: 1,
+  number: 2,
+  boolean: 4,
+  array: 8,
+  object: 16,
+});
+
+const valueDomain = (v: unknown): number =>
+  typeof v === "object"
+    ? v === null
+      ? 32
+      : Array.isArray(v)
+        ? 8
+        : 16
+    : (KIND[typeof v] ?? 32);
+
 /**
- * Does `option` refuse every value but a boolean, reading nothing of it? A
- * `v.boolean()` without options (`validateBoolean`), or a `v.coerce` of one,
- * whose transform never runs on a refusal (`transform.ts`).
+ * Sound JS-type bitmask of inputs `option` can accept. Unrecognized or
+ * wrapper-opaque schemas return `D_ANY` so they always run.
  */
-function takesBooleansAlone(option: object): boolean {
-  const type = Reflect.get(option, "type");
-  if (type === "transform") {
-    const wrapped: unknown = Reflect.get(option, "wrapped");
-    return isRecord(wrapped) && takesBooleansAlone(wrapped);
-  }
-  return type === "boolean" && Reflect.get(option, "options") === undefined;
+function optionDomain(option: {
+  type?: string;
+  value?: unknown;
+  wrapped?: object;
+  options?: Record<string, unknown>;
+}): number {
+  const { type } = option;
+  if (type === "transform") return optionDomain(option.wrapped!);
+  const base =
+    type === "literal" ? valueDomain(option.value) : (type && KIND[type]) || 0;
+  if (!base) return D_ANY;
+  const o = option.options;
+  return o
+    ? (o.array ? 8 : base) |
+        (o.nullable || o.optional || o.default !== undefined ? 32 : 0)
+    : base;
 }
 
 type MemberResult = ReturnType<VibSchema["~standard"]["validate"]>;
@@ -116,9 +145,9 @@ export function union<const TOptions extends readonly VibSchema<any, any>[]>(
   // members. Members whose entries are still unresolved thunks then read as
   // untagged for good, and the depth rule alone names the member.
   let tags: Tags | undefined | null = null;
-  // Which members take booleans alone, read on first use like `tags`;
-  // `undefined` when none does.
-  let booleansOnly: readonly boolean[] | undefined | null = null;
+  // JS-domain bitmask per member, read on first use like `tags`;
+  // `undefined` when every member accepts any domain.
+  let masks: readonly number[] | undefined | null = null;
   const schema = createSchema<
     InferInput<TOptions[number]>,
     InferOutput<TOptions[number]>
@@ -126,20 +155,20 @@ export function union<const TOptions extends readonly VibSchema<any, any>[]>(
     if (tags === null) tags = tagsOf(options);
     const tagged = tags && isRecord(value) && tags.members.get(value[tags.key]);
     if (tagged) return settled<InferOutput<TOptions[number]>>(tagged(value));
-    // A member that takes booleans alone refuses any other value without
-    // reading it, so it is asked last, and only if no member matches: a
-    // relation node written as an object skipped its `true` arm's refusal,
-    // 9 % of a three-level include's validation (2026-11-16). Its refusal is
-    // then weighed in its own place, so the union refuses as before.
-    if (booleansOnly === null) {
-      const marks = options.map(takesBooleansAlone);
-      booleansOnly = marks.includes(true) ? marks : undefined;
+    // Skip members whose accepted JS input domain cannot match `value` on the
+    // fast path (e.g. scalar shorthand vs operator object, object vs array,
+    // boolean vs relation node). If every compatible member refuses, the
+    // refusal loop below still weighs every member in place so error reporting
+    // stays identical.
+    if (masks === null) {
+      const computed = options.map(optionDomain);
+      masks = computed.some((mask) => mask !== D_ANY) ? computed : undefined;
     }
-    const skipped = typeof value === "boolean" ? undefined : booleansOnly;
+    const kind = masks ? valueDomain(value) : 0;
     let refused: (readonly ValidationIssue[] | undefined)[] | undefined;
-    if (skipped) {
+    if (masks) {
       for (let at = 0; at < validators.length; at++) {
-        if (skipped[at]) continue;
+        if ((masks[at]! & kind) === 0) continue;
         const result = settled<InferOutput<TOptions[number]>>(
           validators[at]!(value)
         );
@@ -156,7 +185,7 @@ export function union<const TOptions extends readonly VibSchema<any, any>[]>(
 
     for (let at = 0; at < validators.length; at++) {
       const result =
-        skipped && !skipped[at]
+        masks && (masks[at]! & kind) !== 0
           ? { issues: refused![at]! }
           : settled<InferOutput<TOptions[number]>>(validators[at]!(value));
       if (!result.issues) return result;

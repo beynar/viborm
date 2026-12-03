@@ -1,6 +1,6 @@
 import type { AnyModel } from "@schema/model";
 import type { DecimalListScalarKeys } from "@schema/model/helper";
-import { entriesFromObject } from "@validation/primitives/from-object";
+import { lazyEntriesFromObject } from "@validation/primitives/from-object";
 import { scopeOperands } from "@validation/primitives/operand";
 import { conditionNodeOr } from "@validation/primitives/parameter";
 import v, { type V } from "../../primitives/v";
@@ -48,17 +48,16 @@ export const getWhereSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
   model: M,
   fieldSchemas: F
 ): WhereSchema<M, F> => {
-  // Build scalar and relation filter entries
-
-  const scalarFilter = entriesFromObject<F["scalars"], "filter">(
+  // Defer each field/relation filter until that key is actually validated
+  const scalarFilter = lazyEntriesFromObject<F["scalars"], "filter">(
     fieldSchemas.scalars,
     "filter"
   );
-  const relationFilter = entriesFromObject<F["relations"], "filter">(
+  const relationFilter = lazyEntriesFromObject<F["relations"], "filter">(
     fieldSchemas.relations,
     "filter"
   );
-  const polymorphicFilter = entriesFromObject<F["polymorphic"], "filter">(
+  const polymorphicFilter = lazyEntriesFromObject<F["polymorphic"], "filter">(
     fieldSchemas.polymorphic,
     "filter"
   );

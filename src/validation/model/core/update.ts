@@ -1,6 +1,7 @@
 // Update schema factories
 
 import type { AnyModel } from "@schema/model";
+import { lazyEntriesFromObject } from "../../primitives/from-object";
 import v, { type V } from "../../primitives/v";
 import type { ScalarSchemas } from "../index";
 
@@ -69,15 +70,15 @@ export type UpdateSchema<
 export const getUpdateSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
   fieldSchemas: F
 ): UpdateSchema<M, F> => {
-  const relationUpdate = v.fromObject<F["relations"], "update">(
+  const relationUpdate = lazyEntriesFromObject<F["relations"], "update">(
     fieldSchemas.relations,
     "update"
   );
-  const polymorphicUpdate = v.fromObject<F["polymorphic"], "update">(
+  const polymorphicUpdate = lazyEntriesFromObject<F["polymorphic"], "update">(
     fieldSchemas.polymorphic,
     "update"
   );
   return getScalarUpdate<M, F>(fieldSchemas)
-    .extend(relationUpdate.entries)
-    .extend(polymorphicUpdate.entries);
+    .extend(relationUpdate)
+    .extend(polymorphicUpdate);
 };

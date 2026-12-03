@@ -476,13 +476,11 @@ interface Registration {
  * later one, after the names it protects were already written.
  */
 function registerModels(schema: Schema): Registration {
-  const models = new Map<string, Model<any>>();
   const byIdentity = new Map<unknown, RegisteredModel>();
   for (const [name, model] of schema) {
-    models.set(name, model);
     byIdentity.set(model, { model, name });
   }
-  return { models, byIdentity };
+  return { models: schema, byIdentity };
 }
 
 // =============================================================================

@@ -35,10 +35,9 @@ function buildContext(schema: Schema): ValidationContext {
   for (const [name, model] of schema) {
     modelToName.set(model, name);
     const tableName = model["~"].state.tableName ?? name;
-    if (!tableToModels.has(tableName)) {
-      tableToModels.set(tableName, []);
-    }
-    tableToModels.get(tableName)!.push(name);
+    const existing = tableToModels.get(tableName);
+    if (existing) existing.push(name);
+    else tableToModels.set(tableName, [name]);
   }
 
   return { modelToName, tableToModels };

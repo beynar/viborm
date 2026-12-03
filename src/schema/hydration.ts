@@ -37,13 +37,13 @@ export type Schema = Record<string, Model<any>>;
  * @param schema - The schema object mapping model names to Model instances
  */
 export function hydrateSchemaNames(schema: Schema, checked = false): void {
-  const registrations = Object.entries(schema);
   // A schema `viborm check` validated binds its names without re-proving them.
   if (checked) {
-    for (const [modelKey, model] of registrations)
-      bindModelNames(modelKey, model);
+    for (const modelKey of Object.keys(schema))
+      bindModelNames(modelKey, schema[modelKey]!);
     return;
   }
+  const registrations = Object.entries(schema);
   // TWO ordered phases. The preflight proves every model's identity and name
   // stability BEFORE a single registry write, so a schema that fails validation
   // never leaves models 0..N-1 bound while model N is refused.
@@ -99,20 +99,19 @@ function preflightModelIdentifiers(modelKey: string, model: Model<any>): void {
  */
 function bindModelNames(modelKey: string, model: Model<any>): void {
   const names = model["~"].names as SchemaNames;
+  if (names.ts === modelKey) return;
   const state = model["~"].state;
   const registry = model["~"].nameRegistry as NameRegistry;
 
   names.ts = modelKey;
   names.sql = state.tableName ?? modelKey;
 
-  for (const [fieldKey, scalar] of Object.entries(
-    state.scalars as Record<string, Scalar>
-  )) {
-    const fieldNames: SchemaNames = {
+  const scalars = state.scalars as Record<string, Scalar>;
+  for (const fieldKey in scalars) {
+    registry.fields.set(fieldKey, {
       ts: fieldKey,
-      sql: scalar["~"].state.columnName ?? fieldKey,
-    };
-    registry.fields.set(fieldKey, fieldNames);
+      sql: scalars[fieldKey]!["~"].state.columnName ?? fieldKey,
+    });
   }
 
   // Operation schemas are built by SchemaRegistry, not during name hydration.

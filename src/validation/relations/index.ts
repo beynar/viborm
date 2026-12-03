@@ -92,16 +92,16 @@ const toOneSchemas = <
 ) => {
   const state = relation["~"].state as S;
   return {
-    filter: v.lazy(() =>
+    filter: v.lazyRef(() =>
       toOneFilterFactory<Source, Key, S, T>(resolved, reader, targetSchemas)
     ),
-    create: v.lazy(() =>
+    create: v.lazyRef(() =>
       toOneCreateFactory<Source, Key, S, T>(resolved, targetSchemas)
     ),
-    update: v.lazy(() =>
+    update: v.lazyRef(() =>
       toOneUpdateFactory<Source, Key, S, T>(state, resolved, targetSchemas)
     ),
-    select: v.lazy(() =>
+    select: v.lazyRef(() =>
       toOneSelectFactory<Source, Key, S, T>(
         relation,
         resolved,
@@ -109,7 +109,7 @@ const toOneSchemas = <
         targetSchemas
       )
     ),
-    include: v.lazy(() =>
+    include: v.lazyRef(() =>
       toOneIncludeFactory<Source, Key, S, T>(
         relation,
         resolved,
@@ -118,8 +118,8 @@ const toOneSchemas = <
       )
     ),
     orderBy: toOneOrderByFactory<S, T>(relation, targetSchemas),
-    countFilter: v.lazy(() => countFilterFactory(state, targetSchemas)),
-    aggregate: v.lazy(toOneAggregateRefusal),
+    countFilter: v.lazyRef(() => countFilterFactory(state, targetSchemas)),
+    aggregate: v.lazyRef(toOneAggregateRefusal),
   };
 };
 
@@ -137,7 +137,7 @@ const toManySchemas = <
 ) => {
   const state = relation["~"].state as S;
   return {
-    filter: v.lazy(() =>
+    filter: v.lazyRef(() =>
       toManyFilterFactory<Source, Key, S, T>(
         resolved,
         reader,
@@ -145,21 +145,21 @@ const toManySchemas = <
         junctionSchemas
       )
     ),
-    create: v.lazy(() =>
+    create: v.lazyRef(() =>
       toManyCreateFactory<Source, Key, S, T>(
         resolved,
         targetSchemas,
         junctionSchemas
       )
     ),
-    update: v.lazy(() =>
+    update: v.lazyRef(() =>
       toManyUpdateFactory<Source, Key, S, T>(
         resolved,
         targetSchemas,
         junctionSchemas
       )
     ),
-    select: v.lazy(() =>
+    select: v.lazyRef(() =>
       toManySelectFactory<Source, Key, S, T>(
         relation,
         resolved,
@@ -168,7 +168,7 @@ const toManySchemas = <
         junctionSchemas
       )
     ),
-    include: v.lazy(() =>
+    include: v.lazyRef(() =>
       toManyIncludeFactory<Source, Key, S, T>(
         relation,
         resolved,
@@ -177,9 +177,9 @@ const toManySchemas = <
         junctionSchemas
       )
     ),
-    orderBy: v.lazy(() => toManyOrderByFactory(relation)),
-    countFilter: v.lazy(() => countFilterFactory(state, targetSchemas)),
-    aggregate: v.lazy(() => relationAggregateFactory<S, T>(targetSchemas)),
+    orderBy: v.lazyRef(() => toManyOrderByFactory(relation)),
+    countFilter: v.lazyRef(() => countFilterFactory(state, targetSchemas)),
+    aggregate: v.lazyRef(() => relationAggregateFactory<S, T>(targetSchemas)),
   };
 };
 

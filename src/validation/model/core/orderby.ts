@@ -1,7 +1,7 @@
 import type { AnyModel } from "@schema/model";
 import type { DecimalListScalarKeys, StringKeyOf } from "@schema/model/helper";
 import type { ScalarState } from "@schema/scalars";
-import { entriesFromObject } from "../../primitives/from-object";
+import { lazyEntriesFromObject } from "../../primitives/from-object";
 import { entriesFromKeys } from "../../primitives/record";
 import v, { type V } from "../../primitives/v";
 import type { VibSchema } from "../../types";
@@ -197,11 +197,11 @@ export const getOrderBySchema = <
     DecimalListOrderByRefusalSchema
   >(decimalListScalarKeys, decimalListOrderByRefusalSchema);
 
-  const relationEntries = entriesFromObject<F["relations"], "orderBy">(
+  const relationEntries = lazyEntriesFromObject<F["relations"], "orderBy">(
     fieldSchemas.relations,
     "orderBy"
   );
-  const polymorphicEntries = entriesFromObject<F["polymorphic"], "orderBy">(
+  const polymorphicEntries = lazyEntriesFromObject<F["polymorphic"], "orderBy">(
     fieldSchemas.polymorphic,
     "orderBy"
   );

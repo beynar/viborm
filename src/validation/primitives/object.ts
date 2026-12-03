@@ -464,27 +464,6 @@ const EMPTY_METADATA_ARRAY: readonly never[] = Object.freeze([]);
 const EMPTY_KEY_INDEX: ReadonlyMap<string, number> = Object.freeze(new Map());
 const INPUT_VALUE_UNREAD = Symbol("inputValueUnread");
 
-function readObjectInputValue(
-  input: Record<string, unknown>,
-  key: string,
-  inputValueScratch: unknown[] | undefined,
-  inputValueScratchIndexByName: ReadonlyMap<string, number> | undefined
-): unknown {
-  if (
-    inputValueScratch === undefined ||
-    inputValueScratchIndexByName === undefined
-  ) {
-    return input[key];
-  }
-  const scratchIndex = inputValueScratchIndexByName.get(key);
-  if (scratchIndex === undefined) return input[key];
-  const settledInputValue = inputValueScratch[scratchIndex];
-  if (settledInputValue !== INPUT_VALUE_UNREAD) return settledInputValue;
-  const inputValue = input[key];
-  inputValueScratch[scratchIndex] = inputValue;
-  return inputValue;
-}
-
 /**
  * Create an optimized validator for an object schema.
  * Minimal overhead, Valibot-style simplicity.
@@ -582,8 +561,8 @@ function createObjectValidator(
       if (mutableRunOnMissingIdx) {
         if (doesAcceptUndefined && !absentStaysAbsent(schema))
           mutableRunOnMissingIdx.push(i);
-      } else if (mutableAcceptsUndefined) {
-        mutableAcceptsUndefined[i] = doesAcceptUndefined;
+      } else {
+        mutableAcceptsUndefined![i] = doesAcceptUndefined;
       }
     }
 
@@ -618,6 +597,20 @@ function createObjectValidator(
 
   type Result = ValidationResult<Record<string, unknown>>;
 
+  const readInput = (
+    input: Record<string, unknown>,
+    key: string,
+    scratch: unknown[]
+  ): unknown => {
+    const scratchIndex = inputValueScratchIndexByName!.get(key);
+    if (scratchIndex === undefined) return input[key];
+    const settled = scratch[scratchIndex];
+    if (settled !== INPUT_VALUE_UNREAD) return settled;
+    const value = input[key];
+    scratch[scratchIndex] = value;
+    return value;
+  };
+
   // `nonEmpty` and the one-of requirements, apart: most objects declare none,
   // and a validator whose shape has none never compiles them.
   const checkRequirements =
@@ -639,13 +632,7 @@ function createObjectValidator(
           if (activeRequiresOneOf) {
             for (const group of activeRequiresOneOf) {
               const hasOne = group.some(
-                (key) =>
-                  readObjectInputValue(
-                    input,
-                    key,
-                    inputValueScratch,
-                    inputValueScratchIndexByName
-                  ) !== undefined
+                (key) => readInput(input, key, inputValueScratch!) !== undefined
               );
               if (!hasOne) {
                 return [
@@ -662,12 +649,8 @@ function createObjectValidator(
               const hasAlternative = group.some((keySet) =>
                 keySet.every(
                   (key) =>
-                    readObjectInputValue(
-                      input,
-                      key,
-                      inputValueScratch,
-                      inputValueScratchIndexByName
-                    ) !== undefined || isProvided(provides, key)
+                    readInput(input, key, inputValueScratch!) !== undefined ||
+                    isProvided(provides, key)
                 )
               );
               if (!hasAlternative) {
@@ -715,9 +698,19 @@ function createObjectValidator(
     };
   };
 
+  /** First-issue refusal in parsePartial, keeping strict unknown-key precedence. */
+  const failFirst = (
+    input: Record<string, unknown>,
+    found: ValidationIssue[]
+  ): Result => ({
+    issues:
+      (strict ? unknownKeyIssues(input, keyIndex, provides) : undefined) ??
+      found,
+  });
+
   // Fast path for fully-partial objects (where/select/orderBy args):
-  // iterate input keys instead of all schema keys, and don't materialize
-  // undefined entries for absent keys — output stays input-sized.
+  // single-pass over input keys (no pre-scan for unknown keys on the happy
+  // path), and don't materialize undefined entries for absent keys.
   const parsePartial = (value: unknown): Result => {
     if (!isRecord(value)) {
       return OBJECT_TYPE_ERROR as Result;
@@ -725,34 +718,38 @@ function createObjectValidator(
     const input = value as Record<string, unknown>;
     if (resolve) resolve();
     const inputValueScratch = inputValueScratchTemplate?.slice();
-    let issues = precheck(input, inputValueScratch);
-    if (issues && !collectingAllIssues()) return { issues };
+    const collectAll = collectingAllIssues();
+    let issues = collectAll
+      ? precheck(input, inputValueScratch)
+      : checkRequirements?.(input, inputValueScratch);
+    if (issues && !collectAll) return failFirst(input, issues);
     const output: Record<string, unknown> = {};
     for (const key in input) {
       const i = keyIndex.get(key);
       // An unknown key is dropped (strict: false), unless the parse adds it.
       const validate = i === undefined ? added(provides, key) : validates[i];
-      if (validate === undefined) continue;
+      if (validate === undefined) {
+        if (strict && !collectAll) return { issues: [unknownKey(key)] };
+        continue;
+      }
 
       // Explicit undefined is treated as absent (Prisma parity): it is
       // neither validated nor materialized. Downstream consumers use key
       // presence ("where" in config, hasRecordKeys) as meaningful, so
       // { f: undefined } must behave exactly like {}. Defaults for such
       // keys still fire via the absent-keys loop below.
-      const inputValue = readObjectInputValue(
-        input,
-        key,
-        inputValueScratch,
-        inputValueScratchIndexByName
-      );
+      const inputValue = inputValueScratch
+        ? readInput(input, key, inputValueScratch)
+        : input[key];
       if (inputValue === undefined) {
         continue;
       }
 
       const result = validate(inputValue);
       if (result.issues) {
+        if (!collectAll)
+          return failFirst(input, issuesUnder(key, result.issues));
         issues = gathered(issues, issuesUnder(key, result.issues));
-        if (!collectingAllIssues()) return { issues };
         continue;
       }
       if (result.value !== undefined) {
@@ -764,20 +761,13 @@ function createObjectValidator(
     // schema can apply a default
     for (const i of runOnMissingIdx) {
       const key = keys[i]!;
-      if (
-        readObjectInputValue(
-          input,
-          key,
-          inputValueScratch,
-          inputValueScratchIndexByName
-        ) !== undefined
-      ) {
+      if (readInput(input, key, inputValueScratch!) !== undefined) {
         continue;
       }
       const result = validates[i]!(undefined);
       if (result.issues) {
         issues = gathered(issues, issuesUnder(key, result.issues));
-        if (!collectingAllIssues()) return { issues };
+        if (!collectAll) return { issues };
         continue;
       }
       if (result.value !== undefined) {
@@ -818,12 +808,9 @@ function createObjectValidator(
       // `createMany({ data, select: undefined })` failed with "Expected object"
       // while the identical `deleteMany` call (fully partial, fast path)
       // returned `{ count }`.
-      const inputValue = readObjectInputValue(
-        input,
-        key,
-        inputValueScratch,
-        inputValueScratchIndexByName
-      );
+      const inputValue = inputValueScratch
+        ? readInput(input, key, inputValueScratch)
+        : input[key];
       if (inputValue === undefined) {
         // A field the call's stamps write is theirs: neither its default nor
         // its validator runs for a value the stamp replaces.
@@ -902,6 +889,11 @@ function gathered(
   return issues;
 }
 
+const unknownKey = (key: string): ValidationIssue => ({
+  message: `Unknown key: ${key}`,
+  path: [key],
+});
+
 /** The unknown keys of a strict object: the first, or every one when collecting. */
 function unknownKeyIssues(
   input: Record<string, unknown>,
@@ -911,7 +903,7 @@ function unknownKeyIssues(
   let issues: ValidationIssue[] | undefined;
   for (const key in input) {
     if (keyIndex.has(key) || added(provides, key)) continue;
-    (issues ??= []).push({ message: `Unknown key: ${key}`, path: [key] });
+    (issues ??= []).push(unknownKey(key));
     if (!collectingAllIssues()) break;
   }
   return issues;

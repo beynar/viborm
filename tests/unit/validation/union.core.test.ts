@@ -102,5 +102,25 @@ describe("union schema", () => {
         "Async schemas are not supported"
       );
     });
+
+    test("domain dispatch handles object, array, literal, nullable, default, and transform members", () => {
+      const schema = v.union([
+        v.shorthandFilter(v.string({ nullable: true })),
+        v.array(v.number()),
+        v.object({ eq: v.string() }),
+        v.literal(false),
+        v.number({ array: true }),
+      ]);
+
+      expect(parse(schema, "hi")).toEqual({ value: { equals: "hi" } });
+      expect(parse(schema, null)).toEqual({ value: { equals: null } });
+      expect(parse(schema, [1, 2])).toEqual({ value: [1, 2] });
+      expect(parse(schema, { eq: "x" })).toEqual({ value: { eq: "x" } });
+      expect(parse(schema, false)).toEqual({ value: false });
+      expect(parse(schema, Symbol("x")).issues).toBeDefined();
+      expect(parse(schema, { eq: 1 }).issues).toEqual([
+        { message: "Expected string", path: ["eq"] },
+      ]);
+    });
   });
 });

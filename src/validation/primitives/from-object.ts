@@ -1,6 +1,7 @@
 import { ValidationError } from "@errors";
 import type { Cast, ThunkCast, VibSchema } from "../types";
-import { isRecord } from "../value-guards";
+import { isFunction, isRecord } from "../value-guards";
+import { lazyRef } from "./lazy";
 import { type ObjectOptions, type ObjectSchema, object } from "./object";
 
 // =============================================================================
@@ -150,6 +151,27 @@ export function entriesFromObject<
   if (Object.keys(sourceObject).length > 0 && Object.keys(result).length === 0)
     refuseUnmatchedPath(sourceObject, path);
   // The runtime path projection is the boundary that establishes this mapping.
+  return result as ComputeEntries<TObject, TPath>;
+}
+
+/**
+ * Deferred key-by-key projection over a lazy record of schema bundles whose
+ * member at `key` is guaranteed present and default-free (e.g. scalar filters
+ * and relation families). Reading `Object.keys(sourceObject)` triggers no
+ * bundle getter; each member is materialized only when that key is validated
+ * or converted to JSON Schema.
+ */
+export function lazyEntriesFromObject<
+  TObject extends Record<string, any>,
+  TPath extends string,
+>(sourceObject: TObject, path: TPath): ComputeEntries<TObject, TPath> {
+  const result: Record<string, VibSchema<any, any>> = {};
+  for (const key of Object.keys(sourceObject)) {
+    result[key] = lazyRef(() => {
+      const value = sourceObject[key][path];
+      return isFunction(value) ? value() : value;
+    });
+  }
   return result as ComputeEntries<TObject, TPath>;
 }
 

@@ -6,6 +6,8 @@ import type { AnyRelation } from "@schema/relation";
 import type { ScalarState } from "@schema/scalars";
 import { viewFacts } from "@schema/view/facts";
 import { polymorphicAggregateRefusal } from "@validation/relations/aggregate";
+import { lazyEntriesFromObject } from "../../primitives/from-object";
+import { entriesFromKeys } from "../../primitives/record";
 import v, { type V } from "../../primitives/v";
 import type { VibSchema } from "../../types";
 import { isRecord } from "../../value-guards";
@@ -327,24 +329,24 @@ const getScalarSelectEntries = <M extends AnyModel>(model: M) => {
     plainScalarKeys.push(fieldName as PlainScalarKeys<M>);
   }
 
-  const scalarEntries = v.fromKeys<
+  const scalarEntries = entriesFromKeys<
     PlainScalarKeys<M>[],
     typeof scalarSelectSchema
   >(plainScalarKeys, scalarSelectSchema);
-  const vectorEntries = v.fromKeys<
+  const vectorEntries = entriesFromKeys<
     VectorScalarKeys<M>[],
     typeof vectorScalarSelectSchema
   >(vectorScalarKeys, vectorScalarSelectSchema);
 
-  const pointEntries = v.fromKeys<
+  const pointEntries = entriesFromKeys<
     PointScalarKeys<M>[],
     typeof pointScalarSelectSchema
   >(pointScalarKeys, pointScalarSelectSchema);
 
   return {
-    ...scalarEntries.entries,
-    ...vectorEntries.entries,
-    ...pointEntries.entries,
+    ...scalarEntries,
+    ...vectorEntries,
+    ...pointEntries,
   };
 };
 
@@ -446,6 +448,15 @@ export const getScalarSelectSchema = <M extends AnyModel>(
 ): ScalarSelectSchema<M> =>
   v.object(getScalarSelectEntries(model), selectOptions(model));
 
+const projectionStats = <M extends AnyModel, F extends RelationSchemaBundle>(
+  model: M,
+  schemas: F,
+  slots: ReadonlyMap<string, unknown>
+) => ({
+  _count: v.lazyRef(() => getCountSchema(model, schemas, slots)),
+  _aggregate: v.lazyRef(() => getRelationAggregatesSchema(schemas)),
+});
+
 export const getSelectSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
   model: M,
   fieldSchemas: F,
@@ -454,11 +465,11 @@ export const getSelectSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
   const scalarEntries = getScalarSelectEntries(model);
 
   // Relations: use relation's select schema (supports boolean or nested)
-  const relationEntries = v.fromObject<F["relations"], "select">(
+  const relationEntries = lazyEntriesFromObject<F["relations"], "select">(
     fieldSchemas.relations,
     "select"
   );
-  const polymorphicEntries = v.fromObject<F["polymorphic"], "select">(
+  const polymorphicEntries = lazyEntriesFromObject<F["polymorphic"], "select">(
     fieldSchemas.polymorphic,
     "select"
   );
@@ -466,18 +477,17 @@ export const getSelectSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
   return v.object(
     {
       ...scalarEntries,
-      ...relationEntries.entries,
-      ...polymorphicEntries.entries,
+      ...relationEntries,
+      ...polymorphicEntries,
       // Accepts `true` (count every to-many relation) or the explicit
       // { select: { <relation>: true | { where } } } object.
-      _count: getCountSchema(model, fieldSchemas, slots),
-      _aggregate: getRelationAggregatesSchema(fieldSchemas),
+      ...projectionStats(model, fieldSchemas, slots),
       // A view's JSON columns, each whole, by a boolean: frozen documents
       // take no nested arguments. Last, so a column named `_count` is one.
-      ...v.fromKeys<ViewDocumentKeys<M>[], typeof scalarSelectSchema>(
+      ...entriesFromKeys<ViewDocumentKeys<M>[], typeof scalarSelectSchema>(
         (viewFacts(model)?.documents ?? []) as ViewDocumentKeys<M>[],
         scalarSelectSchema
-      ).entries,
+      ),
     },
     selectOptions(model)
   );
@@ -519,39 +529,32 @@ export const getIncludeSchema = <
   slots: ReadonlyMap<string, unknown>
 ): IncludeSchema<M, F> => {
   // Relations: use relation's include schema (supports boolean or nested with where/orderBy/etc.)
-  const relationEntries = v.fromObject<
-    F["relations"],
-    "include",
-    { optional: true }
-  >(schemas.relations, "include", {
-    optional: true,
-  });
-  const polymorphicEntries = v.fromObject<
-    F["polymorphic"],
-    "include",
-    { optional: true }
-  >(schemas.polymorphic, "include", {
-    optional: true,
-  });
+  const relationEntries = lazyEntriesFromObject<F["relations"], "include">(
+    schemas.relations,
+    "include"
+  );
+  const polymorphicEntries = lazyEntriesFromObject<F["polymorphic"], "include">(
+    schemas.polymorphic,
+    "include"
+  );
 
   const options = { provides: projection(model) };
   return v.object(
     {
-      ...relationEntries.entries,
-      ...polymorphicEntries.entries,
+      ...relationEntries,
+      ...polymorphicEntries,
       // Prisma supports `_count` under include as well as select — both the
       // `true` shorthand and the explicit object; mirror the select-schema
       // entry (the query engine already builds _count in include position).
-      _count: getCountSchema(model, schemas, slots),
-      _aggregate: getRelationAggregatesSchema(schemas),
+      ...projectionStats(model, schemas, slots),
       // A view's stored `_count` or `_aggregate` is a column, which counts
       // nothing at read time: read whole by a boolean, as `select` reads it.
-      ...v.fromKeys(
+      ...entriesFromKeys(
         (viewFacts(model)?.documents ?? []).filter((name) =>
           STORED_COUNTS.includes(name)
         ) as Extract<ViewDocumentKeys<M>, StoredCounts>[],
         scalarSelectSchema
-      ).entries,
+      ),
     },
     options
   );
