@@ -933,6 +933,18 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
     [],
     []
   ),
+  "./better-auth": surface(
+    ["renderVibormSchema", "vibormAdapter"],
+    [
+      "VibormAdapterClient",
+      "VibormAdapterConfig",
+      "VibormAdapterOperation",
+      "VibormNamedStatementsOption",
+      "VibormSchemaInverse",
+      "VibormSchemaOptions",
+    ],
+    []
+  ),
   "./adapters": surface(
     [
       "MySQLAdapter",

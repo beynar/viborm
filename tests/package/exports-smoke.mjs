@@ -110,6 +110,7 @@ assertWorkerSafeBuiltGraph([
   "./permissions",
   "./on",
   "./ordering",
+  "./better-auth",
 ]);
 
 function requireRuntimeFunction(exportName, member) {
@@ -362,6 +363,8 @@ if (
   );
 }
 requireRuntimeFunction("./on", "on");
+requireRuntimeFunction("./better-auth", "vibormAdapter");
+requireRuntimeFunction("./better-auth", "renderVibormSchema");
 requireRuntimeFunction("./ordering/keys", "keyBetween");
 // `viborm/ordering/keys` is the key grammar alone, safe in a browser bundle:
 // its whole built graph is a few kilobytes, so it reaches no client module.
@@ -437,12 +440,17 @@ const clientRuntimeFile = resolve(
   repositoryRoot,
   packageJson.exports["./client"].import
 );
+const betterAuthRuntimeFile = resolve(
+  repositoryRoot,
+  packageJson.exports["./better-auth"].import
+);
 typeConsumerImports.push(
   `import type { DatabaseAdapter as PackagedDatabaseAdapter } from ${JSON.stringify(adaptersRuntimeFile)};`,
   `import { Decimal as PackagedDecimal } from ${JSON.stringify(rootRuntimeFile)};`,
   `import type { GeoPoint as SchemaGeoPoint } from ${JSON.stringify(schemaRuntimeFile)};`,
   `import { extension as rootExtension, methods as rootMethods, statement as rootStatement, unit as rootUnit, type AnyFacts as RootAnyFacts, type AnyTarget as RootAnyTarget, type Extension as RootExtension, type ExtendedClient as RootExtendedClient, type UnitContext as RootUnitContext, type UnitOutcome as RootUnitOutcome, type VibORMClient as RootVibORMClient } from ${JSON.stringify(rootRuntimeFile)};`,
   `import type { ExtendedClient as ClientSubpathExtendedClient, OperationPayloadSchema as ClientOperationPayloadSchema, ValidatedOperationPayload as ClientValidatedOperationPayload } from ${JSON.stringify(clientRuntimeFile)};`,
+  `import { renderVibormSchema as packagedRenderVibormSchema, vibormAdapter as packagedVibormAdapter, type VibormAdapterConfig as PackagedVibormAdapterConfig } from ${JSON.stringify(betterAuthRuntimeFile)};`,
   'const packagedDecimalValue: PackagedDecimal = new PackagedDecimal("1.2").plus("1");',
   "const packagedGeoPoint: SchemaGeoPoint = { longitude: 2, latitude: 48 };",
   "type ExtensionSmokeConfig = { schema: Record<never, never>; driver: never };",
@@ -472,7 +480,10 @@ typeConsumerImports.push(
   "const packagedNamespace: string | undefined = packagedAdapter.namespace;",
   "const packagedTable: (tableName: string, alias?: string) => unknown = packagedAdapter.identifiers.table;",
   "void packagedNamespace;",
-  "void packagedTable;"
+  "void packagedTable;",
+  "const packagedBetterAuthConfig: PackagedVibormAdapterConfig = { namedStatements: true };",
+  "void packagedVibormAdapter(extensionSmokeBase, packagedBetterAuthConfig);",
+  "void packagedRenderVibormSchema;"
 );
 
 for (const binTarget of Object.values(packageJson.bin ?? {})) {

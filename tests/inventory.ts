@@ -33,6 +33,7 @@ const unitOwners: ReadonlyArray<{ prefix: string; layer: TestLayer }> = [
   { prefix: "tests/unit/instrumentation/", layer: "instrumentation" },
   { prefix: "tests/unit/migrations/", layer: "migrations" },
   { prefix: "tests/unit/permissions/", layer: "permissions" },
+  { prefix: "tests/unit/better-auth/", layer: "better-auth" },
 ];
 
 const contractOwners: ReadonlyArray<{ prefix: string; layer: TestLayer }> = [
@@ -60,6 +61,7 @@ function typeLayer(file: string): TestLayer | undefined {
     case "instrumentation":
     case "migrations":
     case "permissions":
+    case "better-auth":
       return layerName;
     default:
       return undefined;

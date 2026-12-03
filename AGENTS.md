@@ -945,7 +945,7 @@ pnpm test:all --ci-local # CI partition: extended-local and local providers; sib
 pnpm test:coverage       # Sequential subsystem shards, merged global report, and working-tree metadata
 # CI splits the same work: run-coverage.mjs shard <id,...> per runner, then run-coverage.mjs merge
 
-# Eight subsystems hold 100% statements, branches, functions and lines.
+# Nine subsystems hold 100% statements, branches, functions and lines.
 pnpm test:coverage:public # Public root surface; 100% in all four metrics
 pnpm test:coverage:schema # Whole schema subsystem; 100% in all four metrics
 pnpm test:coverage:validation # Validation subsystem; 100% in all four metrics
@@ -954,6 +954,7 @@ pnpm test:coverage:instrumentation # Instrumentation subsystem; 100% in all four
 pnpm test:coverage:extensions # Extension subsystem; 100% in all four metrics
 pnpm test:coverage:adapters # Adapter subsystem; 100% in all four metrics
 pnpm test:coverage:cli   # CLI subsystem; 100% in all four metrics
+pnpm test:coverage:better-auth # Better Auth adapter (`viborm/better-auth`); 100% in all four metrics
 
 # The other six are APPROVED EXCEPTIONS below 100 and do NOT share one number.
 # The floors below are statements / branches / functions / lines exactly as
@@ -1001,6 +1002,7 @@ pnpm test:layer:cache
 pnpm test:layer:instrumentation
 pnpm test:layer:migrations
 pnpm test:layer:permissions
+pnpm test:layer:better-auth
 
 # Operation-pipeline performance evidence
 pnpm bench:operation-pipeline

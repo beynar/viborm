@@ -13,6 +13,7 @@ export default defineMeta({
     "migration",
     "cli",
     "studio",
+    "better-auth",
     "extensions",
     "internals",
   ],
