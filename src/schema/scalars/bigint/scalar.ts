@@ -9,7 +9,9 @@ import type { ComputeInput, ComputeOutput } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  INCREMENT_STATE,
   keyedScalarChain,
+  rebaseOpts,
   type ScalarState,
   type UpdateState,
   updateState,
@@ -22,7 +24,7 @@ import type {
   NativeTypeDeclaration,
 } from "../native-types";
 
-const bigIntBase = v.bigint();
+const bigIntBase = /*#__PURE__*/ v.bigint();
 
 export class BigIntScalar<
   State extends ScalarState<"bigint">,
@@ -157,22 +159,12 @@ export class BigIntScalar<
   };
 
   protected rebase(state: State) {
-    return v.bigint({
-      nullable: state.nullable,
-      array: state.array,
-      schema: state.schema,
-    });
+    return v.bigint(rebaseOpts(state));
   }
 
   increment() {
     return new BigIntScalar(
-      updateState(this, {
-        hasDefault: true,
-        autoGenerate: { kind: "increment" },
-        default: undefined,
-        disallowZero: true,
-        optional: true,
-      }),
+      updateState(this, INCREMENT_STATE),
       this._nativeType
     );
   }

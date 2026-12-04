@@ -198,7 +198,9 @@ describe("SQLite rebuilds descale or refuse a fixed-decimal column", () => {
     expect(isMigrationError(error)).toBe(true);
     expect(error).toMatchObject({
       code: VibORMErrorCode.FEATURE_NOT_SUPPORTED,
-      message: expect.stringContaining("descaled exactly"),
+      message: expect.stringContaining(
+        "only scalar->INTEGER descales automatically"
+      ),
     });
     expect(stored(setup.db, "row-0")).toEqual({ amount: 123 });
   }, 60_000);

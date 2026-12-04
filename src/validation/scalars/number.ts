@@ -1,5 +1,6 @@
 import type { ScalarState } from "@schema/scalars/common";
-import v, { type V } from "../primitives/v";
+import { number } from "../primitives/number";
+import type { V } from "../primitives/v";
 import {
   type ArithmeticUpdateSchema,
   type ComparisonFilterSchema,
@@ -32,4 +33,4 @@ export const buildNumberSchema: <
   C extends V.Operand<any> = V.Operand<any>,
 >(
   state: F
-) => NumberSchemas<F, C> = comparableScalar("number", v.number, true);
+) => NumberSchemas<F, C> = comparableScalar("number", number, true);

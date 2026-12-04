@@ -137,13 +137,13 @@ describe("every kind owns its intern caches", () => {
       }
       expect(parse(column.update, zero).issues, kind).toBeUndefined();
       expect(parse(auto.create, zero).issues?.[0]?.message, kind).toContain(
-        "Explicit zero"
+        "0 disallowed on auto-increment"
       );
       // The refusal judges the value create WRITES, so a `.schema()` that
       // turns a non-zero input into zero is refused too.
       const written = of(refined()["~"].state).create;
       expect(parse(written, one).issues?.[0]?.message, kind).toContain(
-        "Explicit zero"
+        "0 disallowed on auto-increment"
       );
     }
   });

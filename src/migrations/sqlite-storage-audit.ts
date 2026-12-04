@@ -278,7 +278,7 @@ export async function canonicalizeSqliteStorage(
         // A malformed value aborts the rewrite; so does a constraint the
         // rewrite meets, such as two spellings of one instant in a unique column.
         throw new MigrationError(
-          `The manual SQL left "${target.table}"."${target.column}" holding a ${target.type}${target.list ? " list" : ""} value that cannot be rewritten into canonical storage (${error instanceof Error ? error.message : String(error)}); the marker did not move`,
+          `Manual SQL left "${target.table}"."${target.column}" with non-canonical ${target.type}${target.list ? " list" : ""} (${error instanceof Error ? error.message : String(error)}); marker unchanged.`,
           VibORMErrorCode.MIGRATION_DRIFT,
           { cause: errorCause(error) }
         );

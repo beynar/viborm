@@ -384,8 +384,7 @@ describe("the DDL default", () => {
  * text through `USING col::bytea`, SQLite's rebuild copied it verbatim into a
  * `BLOB`, MySQL truncated or padded to the declared width.
  */
-const BINARY_REENCODING_REFUSAL =
-  /no dialect can re-read the stored values as bytes/;
+const BINARY_REENCODING_REFUSAL = /cast would re-encode bytes/;
 
 describe("a column becoming binary", () => {
   const column = (name: string, type: string): ColumnDef => ({
@@ -443,8 +442,8 @@ describe("a column becoming binary", () => {
       throw new Error("expected a refusal");
     } catch (error) {
       const message = (error as Error).message;
-      expect(message).toContain("Convert the rows yourself");
-      expect(message).toContain("text-family native type");
+      expect(message).toContain('"ids_things"."id" from text to bytea');
+      expect(message).toContain("cast would re-encode bytes");
     }
   });
 
@@ -477,12 +476,8 @@ describe("a column becoming binary", () => {
 
     expect(statements).toHaveLength(2);
     expect(statements[0]).toContain("DO $viborm$");
-    expect(statements[0]).toContain(
-      "are not canonical uuid text, so this conversion would abort on them"
-    );
-    expect(statements[0]).toContain(
-      "A prefixed identifier is one of the shapes"
-    );
+    expect(statements[0]).toContain("are not canonical uuid text");
+    expect(statements[0]).toContain("prefixed IDs unsupported");
     expect(statements[1]).toBe(
       'ALTER TABLE "ids_things" ALTER COLUMN "id" TYPE uuid USING "id"::uuid'
     );

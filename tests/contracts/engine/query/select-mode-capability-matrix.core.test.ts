@@ -83,7 +83,7 @@ describe("operation executor atomic-capability refusal", () => {
       // spelled the same capability with `'` quotes; the wording that survives
       // is the one the estate still raises everywhere else.
       expect(thrown.message).toBe(
-        `Driver "${driver.driverName}" supports neither transactions nor atomic batch execution.`
+        `Driver "${driver.driverName}" lacks transactions and atomic batches.`
       );
       expect(thrown.meta.driver).toBe(driver.driverName);
       expect(thrown.meta.operation).toBe(operationName);

@@ -85,7 +85,8 @@ hydrateSchemaNames(schema);
 const ADVERSARIAL = { set: { z: 1 }, increment: 4 };
 
 /** The registered relation-key refusal, named once. */
-const RELATION_KEY_REFUSAL = /Cannot update relation key field 'ownerId'/;
+const RELATION_KEY_REFUSAL =
+  /Non-literal key 'ownerId' update during 'owner'\./;
 
 function world(dialect: Dialect = "sqlite") {
   const driver = new CapturingDriver(

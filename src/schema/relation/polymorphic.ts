@@ -180,124 +180,62 @@ export function normalizeVariantEntries(
   variants: unknown,
   options: unknown
 ): Readonly<Record<string, VariantEntry>> {
-  if (!isPlainRecord(variants)) {
-    refuseRelationInput(
-      builder,
-      "target",
-      "A relation target is either `() => model` or a plain map of named `() => model` getters"
-    );
+  function fail(path: string, msg: string): never {
+    refuseRelationInput(builder, path, msg);
   }
+  if (!isPlainRecord(variants)) fail("target", "Invalid target");
   const variantKeys = declaredKeys(variants);
-  if (variantKeys.length === 0) {
-    refuseRelationInput(
-      builder,
-      "target",
-      "A variant map needs at least one variant"
-    );
-  }
+  if (variantKeys.length === 0) fail("target", "Empty variant map");
   const storedValues = readStoredValues(builder, variantKeys, options);
   const entries: Record<string, VariantEntry> = {};
-  for (const variantKey of variantKeys) {
-    if (!isValidSchemaIdentifier(variantKey)) {
-      refuseRelationInput(
-        builder,
-        `target.${variantKey}`,
-        `Variant key '${variantKey}' is not a valid schema identifier`
-      );
-    }
-    const getter = readCallerProperty(
-      builder,
-      variants,
-      variantKey,
-      `target.${variantKey}`
-    );
-    if (typeof getter !== "function") {
-      refuseRelationInput(
-        builder,
-        `target.${variantKey}`,
-        `Variant '${variantKey}' must be a lazy getter; write \`() => model\` rather than the model itself`
-      );
-    }
-    entries[variantKey] = Object.freeze({
+  for (const k of variantKeys) {
+    if (!isValidSchemaIdentifier(k))
+      fail(`target.${k}`, `Invalid variant '${k}'`);
+    const getter = readCallerProperty(builder, variants, k, `target.${k}`);
+    if (typeof getter !== "function")
+      fail(`target.${k}`, `Variant '${k}' must be a getter`);
+    entries[k] = Object.freeze({
       getter,
-      storedValue: storedValues[variantKey] ?? variantKey,
+      storedValue: storedValues[k] ?? k,
     });
   }
   return Object.freeze(entries);
 }
 
-/**
- * The stored discriminator per variant: each public key by default, or the
- * exact `values` bag when one is supplied. An explicit `undefined` is
- * equivalent to omission; `{}` is not, because it declares an options bag
- * without the one option it may carry.
- */
+const exactRecord = (
+  v: unknown,
+  keys: readonly string[]
+): v is Record<string, unknown> =>
+  isPlainRecord(v) && hasExactKeys(declaredKeys(v), keys);
+
 function readStoredValues(
   builder: RelationBuilder,
   variantKeys: readonly string[],
   options: unknown
 ): Record<string, string> {
   if (options === undefined) return {};
-  if (!isPlainRecord(options)) {
-    refuseRelationInput(
-      builder,
-      "options",
-      "Relation options must be a plain `{ values }` record; omit the argument to use each variant key as its stored value"
-    );
+  function fail(path: string, msg: string): never {
+    refuseRelationInput(builder, path, msg);
   }
-  if (!hasExactKeys(declaredKeys(options), ["values"])) {
-    refuseRelationInput(
-      builder,
-      "options",
-      "Relation options carry exactly one key, `values`; omit the argument to use each variant key as its stored value"
-    );
-  }
+  if (!exactRecord(options, ["values"])) fail("options", "Expected { values }");
   const values = readCallerProperty(
     builder,
     options,
     "values",
     "options.values"
   );
-  if (!isPlainRecord(values)) {
-    refuseRelationInput(
-      builder,
-      "options.values",
-      "`values` must be a plain record keyed by every variant"
-    );
-  }
-  const valueKeys = declaredKeys(values);
-  if (!hasExactKeys(valueKeys, variantKeys)) {
-    refuseRelationInput(
-      builder,
-      "options.values",
-      `\`values\` must be exact over the variant keys ${renderKeys(variantKeys)}; it declares ${renderKeys(valueKeys)}`
-    );
-  }
+  if (!isPlainRecord(values)) fail("options.values", "Expected plain record");
+  if (!hasExactKeys(declaredKeys(values), variantKeys))
+    fail("options.values", `Must match ${renderKeys(variantKeys)}`);
   const storedValues: Record<string, string> = {};
   const claimed = new Set<string>();
-  for (const variantKey of variantKeys) {
-    const storedValue = readCallerProperty(
-      builder,
-      values,
-      variantKey,
-      `options.values.${variantKey}`
-    );
-    if (typeof storedValue !== "string" || !STORED_VALUE.test(storedValue)) {
-      refuseRelationInput(
-        builder,
-        `options.values.${variantKey}`,
-        `Stored value for variant '${variantKey}' must match the stored-discriminator grammar`
-      );
-    }
-    if (claimed.has(storedValue)) {
-      refuseRelationInput(
-        builder,
-        `options.values.${variantKey}`,
-        `Stored value '${storedValue}' is declared for more than one variant`
-      );
-    }
-    claimed.add(storedValue);
-    storedValues[variantKey] = storedValue;
+  for (const k of variantKeys) {
+    const v = readCallerProperty(builder, values, k, `options.values.${k}`);
+    if (typeof v !== "string" || !STORED_VALUE.test(v))
+      fail(`options.values.${k}`, `Invalid value for '${k}'`);
+    if (claimed.has(v)) fail(`options.values.${k}`, `Duplicate value '${v}'`);
+    claimed.add(v);
+    storedValues[k] = v;
   }
   return storedValues;
 }
@@ -306,42 +244,25 @@ function renderKeys(keys: readonly string[]): string {
   return `[${keys.map((key) => `'${key}'`).join(", ")}]`;
 }
 
-/**
- * Fold one member-junction override into each normalized entry. The outer map
- * is exact over the variants and every inner value is exact — the runtime
- * mirror of the `.through()` type contract, and the reason there is no second
- * `through` map to keep in sync with the entries.
- */
 function foldMemberJunctions(
   entries: Readonly<Record<string, VariantEntry>>,
   through: unknown
 ): Readonly<Record<string, VariantManyEntry>> {
   const variantKeys = Object.keys(entries);
-  if (!isPlainRecord(through)) {
+  if (!isPlainRecord(through))
+    refuseRelationInput("s.toMany", "through", "Expected plain map");
+  if (!hasExactKeys(declaredKeys(through), variantKeys))
     refuseRelationInput(
       "s.toMany",
       "through",
-      "`.through()` takes a plain map keyed by every variant"
+      `Must match ${renderKeys(variantKeys)}`
     );
-  }
-  if (!hasExactKeys(declaredKeys(through), variantKeys)) {
-    refuseRelationInput(
-      "s.toMany",
-      "through",
-      `\`.through()\` must be exact over the variant keys ${renderKeys(variantKeys)}`
-    );
-  }
   const folded: Record<string, VariantManyEntry> = {};
-  for (const [variantKey, entry] of Object.entries(entries)) {
-    const override = readCallerProperty(
-      "s.toMany",
-      through,
-      variantKey,
-      `through.${variantKey}`
-    );
-    folded[variantKey] = Object.freeze({
+  for (const [k, entry] of Object.entries(entries)) {
+    const override = readCallerProperty("s.toMany", through, k, `through.${k}`);
+    folded[k] = Object.freeze({
       ...entry,
-      junction: readJunctionOverride(variantKey, override),
+      junction: readJunctionOverride(k, override),
     });
   }
   return Object.freeze(folded);
@@ -352,43 +273,23 @@ function readJunctionOverride(
   override: unknown
 ): VariantJunctionOverride {
   const path = `through.${variantKey}`;
-  if (!isPlainRecord(override)) {
-    refuseRelationInput(
-      "s.toMany",
-      path,
-      `Member junction '${variantKey}' must be a plain \`{ table, source, target }\` record`
-    );
+  function fail(msg: string): never {
+    refuseRelationInput("s.toMany", path, msg);
   }
-  const table = readCallerProperty(
-    "s.toMany",
-    override,
-    "table",
-    `${path}.table`
-  );
-  const source = readCallerProperty(
-    "s.toMany",
-    override,
-    "source",
-    `${path}.source`
-  );
-  const target = readCallerProperty(
-    "s.toMany",
-    override,
-    "target",
-    `${path}.target`
-  );
+  if (!isPlainRecord(override))
+    fail(`Junction '${variantKey}' requires { table, source, target }`);
+  const read = (k: string) =>
+    readCallerProperty("s.toMany", override, k, `${path}.${k}`);
+  const table = read("table");
+  const source = read("source");
+  const target = read("target");
   if (
     !hasExactKeys(declaredKeys(override), THROUGH_ENTRY_KEYS) ||
     typeof table !== "string" ||
     typeof source !== "string" ||
     typeof target !== "string"
-  ) {
-    refuseRelationInput(
-      "s.toMany",
-      path,
-      `Member junction '${variantKey}' declares exactly \`table\`, \`source\` and \`target\`, all strings`
-    );
-  }
+  )
+    fail(`Invalid junction '${variantKey}'`);
   return Object.freeze({ table, source, target });
 }
 
@@ -396,75 +297,54 @@ function readJunctionOverride(
 // TERMINALS
 // =============================================================================
 
-/**
- * Private terminal machinery. None of the four terminal classes is exported
- * from its module, let alone from the package: callers see only the
- * capabilities the two factories return. The two constructor helpers below are
- * the whole cross-module surface.
- */
-class VariantToOne {
-  readonly #state: VariantToOneState;
-  readonly #internal: RelationInternal<VariantToOneState>;
+class VariantTerminal<S extends VariantToOneState | VariantToManyState> {
+  protected readonly state: S;
+  readonly #internal: RelationInternal<S>;
 
-  constructor(state: VariantToOneState) {
-    this.#state = Object.freeze(state);
+  constructor(state: S) {
+    this.state = Object.freeze(state);
     this.#internal = Object.freeze({
-      state: this.#state,
-      settleTarget: createTargetSettlement((variantKey) =>
-        readVariantGetter(this.#state, variantKey)
+      state: this.state,
+      settleTarget: createTargetSettlement((k) =>
+        k === undefined ? undefined : this.state.target.entries[k]?.getter
       ),
     });
   }
 
+  get "~"(): RelationInternal<S> {
+    return this.#internal;
+  }
+}
+
+class VariantToOne extends VariantTerminal<VariantToOneState> {
   name(name: string): VariantToOne {
     return new VariantToOne({
-      ...this.#state,
+      ...this.state,
       name: normalizeRelationName("s.toOne", name),
     });
   }
 
   optional(): VariantToOne {
-    return new VariantToOne({ ...this.#state, optional: true });
-  }
-
-  get "~"(): RelationInternal<VariantToOneState> {
-    return this.#internal;
+    return new VariantToOne({ ...this.state, optional: true });
   }
 }
 
-class VariantToMany {
-  readonly #state: VariantToManyState;
-  readonly #internal: RelationInternal<VariantToManyState>;
-
-  constructor(state: VariantToManyState) {
-    this.#state = Object.freeze(state);
-    this.#internal = Object.freeze({
-      state: this.#state,
-      settleTarget: createTargetSettlement((variantKey) =>
-        readVariantGetter(this.#state, variantKey)
-      ),
-    });
-  }
-
+class VariantToMany extends VariantTerminal<VariantToManyState> {
   name(name: string): VariantToMany {
     return new VariantToMany({
-      ...this.#state,
+      ...this.state,
       name: normalizeRelationName("s.toMany", name),
     });
   }
 
   through(map: unknown): VariantToMany {
     return new VariantToMany({
-      ...this.#state,
+      ...this.state,
       target: {
         kind: "variants",
-        entries: foldMemberJunctions(this.#state.target.entries, map),
+        entries: foldMemberJunctions(this.state.target.entries, map),
       },
     });
-  }
-
-  get "~"(): RelationInternal<VariantToManyState> {
-    return this.#internal;
   }
 }
 
@@ -476,15 +356,6 @@ export function variantToOneTerminal(state: VariantToOneState): AnyRelation {
 /** Construct the member-junction variant terminal for `s.toMany`. */
 export function variantToManyTerminal(state: VariantToManyState): AnyRelation {
   return new VariantToMany(state);
-}
-
-function readVariantGetter(
-  state: VariantToOneState | VariantToManyState,
-  variantKey: string | undefined
-): unknown {
-  if (variantKey === undefined) return undefined;
-  const entry = state.target.entries[variantKey];
-  return entry === undefined ? undefined : entry.getter;
 }
 
 // =============================================================================

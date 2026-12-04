@@ -45,7 +45,7 @@ function operationSql(
 }
 
 const MYSQL_LIST_NARROWING_REFUSAL =
-  /narrows its JSON list.*refused before any statement runs/s;
+  /narrows JSON list.*MySQL implicit DDL commits/s;
 
 describe("MySQL: same-scale decimal-list transitions", () => {
   const transition = (
@@ -123,7 +123,7 @@ describe("MySQL: same-scale decimal-list transitions", () => {
       expect(transition.rollback).toEqual({
         kind: "irreversible",
         reason: expect.stringContaining(
-          "MySQL cannot automatically roll back the decimal-list widening"
+          "MySQL cannot automatically roll back decimal-list widening"
         ),
       });
     }

@@ -6,13 +6,14 @@ import v from "@validation/primitives/v";
 import {
   createDefaultState,
   type DefaultValueInput,
+  refuseBuilder,
   type ScalarState,
   scalarChain,
   type UpdateState,
   updateState,
 } from "../common";
 
-const pointBase = v.point();
+const pointBase = /*#__PURE__*/ v.point();
 
 export class PointScalar<
   State extends ScalarState<"point">,
@@ -40,6 +41,7 @@ export class PointScalar<
       }
     >
   >;
+  declare readonly ["~"]: { state: State; nativeType?: undefined };
 
   protected rebase(state: State) {
     return v.point({
@@ -61,10 +63,6 @@ export class PointScalar<
       })
     );
   }
-
-  get ["~"](): { state: State; nativeType?: undefined } {
-    return { state: this.state };
-  }
 }
 
 function normalizePointDefault(value: unknown, schema: StateSchema): unknown {
@@ -84,16 +82,7 @@ type StateSchema = ScalarState<"point">["base"];
 
 /** The one public GeoPoint scalar factory; EPSG:4326 is not configurable. */
 export function point(...args: []) {
-  if (args.length !== 0) {
-    throw new ValidationError(
-      { kind: "schema-builder", builder: "s.point", path: "arguments" },
-      [
-        {
-          path: "arguments",
-          message: "s.point() takes no native type or options",
-        },
-      ]
-    );
-  }
+  if (args.length !== 0)
+    refuseBuilder("s.point", "arguments", "s.point() takes no arguments");
   return new PointScalar(createDefaultState("point", pointBase));
 }

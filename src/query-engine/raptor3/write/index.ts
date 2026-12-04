@@ -42,11 +42,7 @@ const call = (
   let made: Verbs | undefined;
   return () => {
     made ??= new Verbs(store);
-    return made[store.operation.operation as "create"](
-      model,
-      args,
-      raw as Input
-    );
+    return made[store.op.operation as "create"](model, args, raw as Input);
   };
 };
 
@@ -129,11 +125,11 @@ async function sent(
         break;
       } catch (error) {
         // A row created because none was there, refused because another writer made it meanwhile; a row read without holding it, gone since: where the unit that failed can be undone whole, the call is made again, once.
-        const failure = error instanceof Lost ? error.failure : error;
+        const failure = error instanceof Lost ? error.f : error;
         if (
           again ||
-          !(failure !== error || store.raced(error)) ||
-          store.segments > 0 ||
+          !(failure !== error || store.rc(error)) ||
+          store.sg > 0 ||
           (binding?.kind === "borrowed-transaction" && !lent)
         )
           throw failure;
@@ -147,7 +143,7 @@ async function sent(
     const loose = unproven.has(error as object);
     let failure = operation.failure(error);
     // What stands of a call that failed after a part of it was made is said with its failure; and so that its one unit may have been made.
-    const made = store.segments > 0;
+    const made = store.sg > 0;
     if (
       (made ||
         (unsaid.has(error as object) &&
@@ -156,22 +152,22 @@ async function sent(
     )
       failure = attachRecordSeriesProgress(failure, {
         atomicity: "segment",
-        phase: store.said ? "result" : "member",
-        committedSegments: store.segments,
+        phase: store.sd ? "result" : "member",
+        committedSegments: store.sg,
         // Of a unit that may have been made, nothing is known to be.
-        completedMembers: made ? store.members(true) : 0,
-        committedWriteMembers: made ? store.members() : 0,
+        completedMembers: made ? store.mbs(true) : 0,
+        committedWriteMembers: made ? store.mbs() : 0,
         ...(loose && { mayHaveCommittedSegment: true as const }),
       });
     // What the call sent outside a transaction of its own and cannot prove undone may be there: a key already taken proves it.
     if (binding?.kind !== "borrowed-transaction")
-      if (store.segments > 0)
+      if (store.sg > 0)
         await operation.stateWriteOutcome(seam?.committedSegment, failure);
       else if (loose && !(error instanceof UniqueConstraintError))
         await operation.stateWriteOutcome(seam?.mayBeVisible, failure);
     throw failure;
   }
-  store.watch?.done();
+  store.wt?.done();
   try {
     // No tick is spent on a unit that was never opened.
     const ended = transport.end();
@@ -224,7 +220,7 @@ export async function prepareCall(
     end: () => undefined,
   });
   try {
-    const { statements, answer } = await store.prepare(
+    const { statements, answer } = await store.pr(
       call(store, model, args, raw)
     );
     const guards = statements.flatMap((statement, queryIndex) =>
@@ -255,7 +251,7 @@ export async function prepareCall(
         for (let at = 0; at < statements.length; at++)
           if (!results[at])
             throw new TransactionError(
-              `Driver '${driver.driverName}' omitted the prepared result for operation '${operation.operation}'.`,
+              `Driver '${driver.driverName}' omitted result for '${operation.operation}'.`,
               {
                 meta: {
                   model: operation.modelName,
@@ -265,7 +261,7 @@ export async function prepareCall(
             );
         try {
           const value = answer(results as never);
-          store.watch?.done();
+          store.wt?.done();
           return value;
         } catch (error) {
           throw operation.failure(error);

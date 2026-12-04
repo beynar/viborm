@@ -3,12 +3,18 @@
 import type { AnyModel } from "@schema/model";
 import type { RelationState } from "@schema/relation/types";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
-import { refuseDefaultOnlySkipDuplicates } from "@validation/model/args/mutation";
-import { type V, v } from "../primitives/v";
+import { object } from "../primitives/object";
+import { singleOrArray } from "../primitives/single-or-array";
+import type { V } from "../primitives/v";
 import {
+  connectOrCreateSchema,
   type GetTargetSchemas,
   type JunctionSchemas,
+  linkedMany,
+  nestedCreateManySchema,
   type SchemaGetter,
+  toOneSupplyEntries,
+  upsertObject,
   type WithLinkWrite,
   withLinkWrite,
 } from "./helpers";
@@ -82,24 +88,12 @@ export const toOneCreateFactory = <
   resolved: ResolvedSlot,
   targetSchemas: T
 ): ToOneCreateSchema<Source, Key, S> => {
-  const projection = nestedRelationDataProjection<S, T>(
+  const { getCreateSchema } = nestedRelationDataProjection<S, T>(
     resolved,
     targetSchemas
   );
-  const getCreateSchema = projection.getCreateSchema;
-
   return toOneMutationSchema(
-    {
-      create: getCreateSchema,
-      connect: () => targetSchemas().core.whereUnique,
-      connectOrCreate: v.object(
-        {
-          where: () => targetSchemas().core.whereUnique,
-          create: getCreateSchema,
-        },
-        { partial: false }
-      ),
-    },
+    toOneSupplyEntries(getCreateSchema, () => targetSchemas().core.whereUnique),
     { optional: true }
   ) as unknown as ToOneCreateSchema<Source, Key, S>;
 };
@@ -180,47 +174,23 @@ export const toManyCreateFactory = <
     targetSchemas
   );
   const getCreateSchema = projection.getCreateSchema;
-  const linked = withLinkWrite(resolved, junctionSchemas);
+  const getWhereUnique = () => targetSchemas().core.whereUnique;
+  const many = linkedMany(withLinkWrite(resolved, junctionSchemas));
 
-  const createManySchema = v.object(
+  return object(
     {
-      data: () => v.array(getCreateSchema()),
-      skipDuplicates: v.boolean({ optional: true }),
-    },
-    { atLeast: ["data"], refuse: refuseDefaultOnlySkipDuplicates }
-  );
-
-  return v.object(
-    {
-      create: () => v.singleOrArray(linked(getCreateSchema())),
-      createMany: createManySchema,
-      connect: () => v.singleOrArray(linked(targetSchemas().core.whereUnique)),
-      connectOrCreate: () =>
-        v.singleOrArray(
-          linked(
-            v.object(
-              {
-                where: () => targetSchemas().core.whereUnique,
-                create: getCreateSchema,
-              },
-              { partial: false }
-            )
-          )
-        ),
-      // Deliberate Prisma superset (see the type above): global-lookup,
-      // adopt-and-update. The engine (query-engine-v2 CreateOperation) owns the
-      // adopt semantics; this schema only pins the accepted input surface.
+      create: many(getCreateSchema),
+      createMany: nestedCreateManySchema(getCreateSchema),
+      connect: many(getWhereUnique),
+      connectOrCreate: many(() =>
+        connectOrCreateSchema(getWhereUnique, getCreateSchema)
+      ),
       upsert: () =>
-        v.singleOrArray(
-          v.object(
-            {
-              where: () => targetSchemas().core.whereUnique,
-              create: getCreateSchema,
-              // The agreeing-owned-FK asymmetry, carried as projection data rather than
-              // decided here: see {@link ProjectedCreateUpsertUpdate}.
-              update: projection.getCreateUpsertUpdateSchema,
-            },
-            { partial: false }
+        singleOrArray(
+          upsertObject(
+            getWhereUnique,
+            getCreateSchema,
+            projection.getCreateUpsertUpdateSchema
           )
         ),
     },

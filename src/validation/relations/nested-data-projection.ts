@@ -24,7 +24,8 @@ import type {
 } from "@schema/relation/static-membership";
 import type { RelationState } from "@schema/relation/types";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
-import { type V, v } from "../primitives/v";
+import { omit } from "../primitives/omit";
+import type { V } from "../primitives/v";
 import type { GetTargetSchemas, SchemaGetter } from "./helpers";
 
 // =============================================================================
@@ -279,12 +280,12 @@ export const nestedRelationDataProjection = <
   const bareUpdate = () =>
     targetSchemas().core.update as unknown as AnyObjectSchema;
   const getCreateSchema = () =>
-    v.omit(
+    omit(
       targetSchemas().core.create as unknown as AnyObjectSchema,
       owned.keys
     ) as unknown as AnyObjectSchema;
   const getUpdateSchema = () =>
-    v.omit(bareUpdate(), owned.keys) as unknown as AnyObjectSchema;
+    omit(bareUpdate(), owned.keys) as unknown as AnyObjectSchema;
   return {
     getCreateSchema,
     getUpdateSchema,

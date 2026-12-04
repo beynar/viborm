@@ -691,7 +691,7 @@ describe("stepwise progress a crashed command left", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("contiguous dispatch prefix"),
+      message: expect.stringContaining("non-contiguous"),
     });
     expect(driver.statements.some((sql) => sql.includes("-forward"))).toBe(
       false
@@ -723,7 +723,7 @@ describe("stepwise progress a crashed command left", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("clear prefix"),
+      message: expect.stringContaining("before clear complete"),
     });
     expect(driver.statements).not.toContain("SELECT 'root-forward'");
   });
@@ -915,7 +915,7 @@ describe("reset refuses a MySQL clear it cannot prove", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
-      message: expect.stringContaining("driver-owned pre/post proof"),
+      message: expect.stringContaining("unproven clear dispatches"),
     });
     expect(mutationsIn(driver)).toEqual([]);
   });

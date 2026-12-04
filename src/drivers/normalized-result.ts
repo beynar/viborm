@@ -21,6 +21,24 @@ export function createNormalizedResultMeta(
 
 const NON_NEGATIVE_DECIMAL_REGEX = /^(?:0|[1-9]\d*)$/;
 
+const isNonNegSafeInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+
+function malformedQueryResult(
+  context: NormalizedResultContext,
+  detail: string,
+  extraMeta?: Record<string, unknown>
+): QueryError {
+  return new QueryError(
+    `Driver "${context.provider}" ${detail} for "${context.operation}".`,
+    {
+      meta: extraMeta
+        ? { ...createNormalizedResultMeta(context), ...extraMeta }
+        : createNormalizedResultMeta(context),
+    }
+  );
+}
+
 export function normalizeProviderRowCount(
   value: unknown,
   context: NormalizedResultContext,
@@ -34,18 +52,8 @@ export function normalizeProviderRowCount(
   ) {
     normalized = Number(normalized);
   }
-  if (
-    typeof normalized !== "number" ||
-    !Number.isSafeInteger(normalized) ||
-    normalized < 0
-  ) {
-    throw new QueryError(
-      `Driver "${context.provider}" returned a malformed row count for operation "${context.operation}".`,
-      {
-        meta: createNormalizedResultMeta(context),
-      }
-    );
-  }
+  if (!isNonNegSafeInt(normalized))
+    throw malformedQueryResult(context, "returned malformed rowCount");
   return normalized;
 }
 
@@ -55,43 +63,24 @@ export function normalizeProviderInsertId(
   options?: { allowNumber?: boolean }
 ): number | bigint | undefined {
   if (typeof value === "string") {
-    if (!NON_NEGATIVE_DECIMAL_REGEX.test(value)) {
-      throw malformedInsertId(context);
-    }
+    if (!NON_NEGATIVE_DECIMAL_REGEX.test(value))
+      throw malformedQueryResult(context, "returned malformed insertId");
     return value === "0" ? undefined : BigInt(value);
   }
-  if (options?.allowNumber === true && typeof value === "number") {
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw malformedInsertId(context);
-    }
+  if (options?.allowNumber === true && isNonNegSafeInt(value)) {
     return value === 0 ? undefined : value;
   }
-  throw malformedInsertId(context);
-}
-
-function malformedInsertId(context: NormalizedResultContext): QueryError {
-  return new QueryError(
-    `Driver "${context.provider}" returned a malformed insert id for operation "${context.operation}".`,
-    {
-      meta: createNormalizedResultMeta(context),
-    }
-  );
+  throw malformedQueryResult(context, "returned malformed insertId");
 }
 
 function malformedNormalizedResult(
   context: NormalizedResultContext,
   resultIndex?: number
 ): QueryError {
-  const position =
-    resultIndex === undefined ? "" : ` at batch result index ${resultIndex}`;
-  return new QueryError(
-    `Driver "${context.provider}" returned a malformed normalized result for operation "${context.operation}"${position}; expected { rows: object[], rowCount: safe non-negative integer }.`,
-    {
-      meta: {
-        ...createNormalizedResultMeta(context),
-        ...(resultIndex === undefined ? {} : { resultIndex }),
-      },
-    }
+  return malformedQueryResult(
+    context,
+    `returned malformed result${resultIndex === undefined ? "" : ` at index ${resultIndex}`}`,
+    resultIndex === undefined ? undefined : { resultIndex }
   );
 }
 
@@ -125,20 +114,18 @@ export function assertNormalizedQueryResult(
   context: NormalizedResultContext,
   resultIndex?: number
 ): void {
+  const id = result?.insertId;
   const hasValidInsertId =
-    result?.insertId === undefined ||
-    (typeof result.insertId === "bigint" && result.insertId >= 0n) ||
-    (typeof result.insertId === "number" &&
-      Number.isFinite(result.insertId) &&
-      Number.isSafeInteger(result.insertId) &&
-      result.insertId >= 0);
+    id === undefined ||
+    (typeof id === "bigint" && id >= 0n) ||
+    isNonNegSafeInt(id);
   if (
-    !(isNormalizedResultRow(result) && hasNormalizedRows(result.rows)) ||
-    typeof result.rowCount !== "number" ||
-    !Number.isFinite(result.rowCount) ||
-    !Number.isSafeInteger(result.rowCount) ||
-    result.rowCount < 0 ||
-    !hasValidInsertId
+    !(
+      isNormalizedResultRow(result) &&
+      hasNormalizedRows(result.rows) &&
+      isNonNegSafeInt(result.rowCount) &&
+      hasValidInsertId
+    )
   ) {
     throw malformedNormalizedResult(context, resultIndex);
   }
@@ -155,15 +142,10 @@ export function assertNormalizedBatchResults(
 ): void {
   if (!Array.isArray(results) || results.length !== expectedStatementCount) {
     const actualResultCount = Array.isArray(results) ? results.length : 0;
-    throw new QueryError(
-      `Driver "${context.provider}" returned ${actualResultCount} results for operation "${context.operation}"; expected ${expectedStatementCount}, one per statement.`,
-      {
-        meta: {
-          ...createNormalizedResultMeta(context),
-          expectedStatementCount,
-          actualResultCount,
-        },
-      }
+    throw malformedQueryResult(
+      context,
+      `returned ${actualResultCount} results (expected ${expectedStatementCount})`,
+      { expectedStatementCount, actualResultCount }
     );
   }
 

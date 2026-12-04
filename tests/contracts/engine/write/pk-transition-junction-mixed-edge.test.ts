@@ -111,7 +111,7 @@ hydrateSchemaNames(mixedEdgeSchema);
 const getFamily = usePGliteSchemaFamily(mixedEdgeSchema);
 
 /** V1's verbatim occupied-slot rejection for a non-cascade referenced-key transition. */
-const OCCUPIED_AT_DEPTH = /while the current relation is occupied/;
+const OCCUPIED_AT_DEPTH = /while occupied/;
 
 function makeClient(driver: PGliteDriver) {
   return createClient({ schema: mixedEdgeSchema, driver });

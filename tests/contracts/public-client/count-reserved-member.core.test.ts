@@ -69,7 +69,7 @@ const RESERVED_FOR = {
 
 const reservedIssue = (model: string, reserved: keyof typeof RESERVED_FOR) => ({
   code: "F010",
-  message: `Model '${model}' declares a member named '${reserved}'; '${reserved}' is reserved for ${RESERVED_FOR[reserved]}. Rename it, and use .map("${reserved}") on a renamed scalar to keep its column name.`,
+  message: `'${model}.${reserved}' is reserved (${RESERVED_FOR[reserved]}); rename and use .map("${reserved}")`,
   severity: "error",
   model,
   field: reserved,

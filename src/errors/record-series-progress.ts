@@ -27,7 +27,7 @@ export function attachRecordSeriesProgress(
   const ownedError = isVibORMError(error)
     ? error
     : new QueryEngineError(
-        "Record-series execution failed at a committed-segment boundary.",
+        "Record-series failed at committed segment.",
         error instanceof Error ? { cause: error } : undefined
       );
   // One failure crosses one terminal series boundary. If a wrapper encounters

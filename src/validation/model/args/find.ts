@@ -1,33 +1,22 @@
 import type { AnyModel } from "@schema/model";
 import type { NonPointScalarKeys } from "@schema/model/helper";
-import v, { type V } from "../../primitives/v";
+import { enum_ } from "../../primitives/enum";
+import { lazyRef } from "../../primitives/lazy";
+import { object } from "../../primitives/object";
+import { singleOrArray, termOrList } from "../../primitives/single-or-array";
+import type { V } from "../../primitives/v";
 import type { CoreSchemas } from "../core";
 import type { ScalarSchemas } from "../index";
-import { type OmitSchema, withOmitProjection } from "./omit";
+import { type OmitSchema, projectionRefs, withProjection } from "./omit";
 import {
   type PaginationSkipSchema,
   type PaginationTakeSchema,
   paginationSkip,
   paginationTake,
 } from "./pagination";
-import { rejectSelectInclude } from "./select-include-exclusivity";
-
-/**
- * FindUnique args: { where: whereUniqueExtended, select?, include? }
- *
- * `where` is the EXTENDED unique selector (Prisma >= 4.5): at least one unique
- * discriminator, plus any non-unique scalar filters / AND / OR / NOT. `cursor`
- * below keeps the STRICT `whereUnique` — a cursor is an exact row address, not a
- * filtered lookup.
- */
 
 type ModelStateOf<M extends AnyModel> = M["~"]["state"];
 
-/**
- * `distinct` accepts a single scalar name or an array of them; the bare string
- * is coerced to a one-element array so the engine only ever sees `string[]`.
- * Prisma allows the shorthand on both `findMany` and `findFirst`.
- */
 type DistinctSchema<M extends AnyModel> = V.SingleOrArray<
   V.Enum<NonPointScalarKeys<ModelStateOf<M>["scalars"]>[]>
 >;
@@ -36,7 +25,7 @@ const getDistinctSchema = <M extends AnyModel>(model: M): DistinctSchema<M> => {
   const fieldNames = Object.keys(model["~"].state.scalars).filter(
     (field) => model["~"].state.scalars[field]!["~"].state.type !== "point"
   ) as NonPointScalarKeys<ModelStateOf<M>["scalars"]>[];
-  return v.singleOrArray(v.enum(fieldNames)) as DistinctSchema<M>;
+  return singleOrArray(enum_(fieldNames)) as DistinctSchema<M>;
 };
 
 export type FindUniqueArgs<
@@ -58,30 +47,19 @@ export const getFindUniqueArgs = <
 >(
   model: M,
   core: CoreSchemas<M, F>
-): FindUniqueArgs<M, F> => {
-  return withOmitProjection(
-    rejectSelectInclude(
-      v.object(
-        {
-          where: v.lazyRef(() => core.whereUniqueExtended),
-          select: v.lazyRef(() => core.select),
-          include: v.lazyRef(() => core.include),
-          omit: v.lazyRef(() => core.omit),
-        },
-        { atLeast: ["where"] }
-      )
+): FindUniqueArgs<M, F> =>
+  withProjection(
+    object(
+      {
+        where: lazyRef(() => core.whereUniqueExtended),
+        ...projectionRefs(core),
+      },
+      { atLeast: ["where"] }
     ),
     model,
     "findUnique"
   );
-};
 
-/**
- * FindFirst and FindMany args: { where?, orderBy?, take?, skip?, cursor?,
- * select?, include?, distinct? }. Prisma has distinct on findFirst too; it
- * compiles through the same findMany-with-limit path (ReadOperation), so the two
- * operations take one schema and differ only in the name a refusal carries.
- */
 export type FindManyArgs<
   M extends AnyModel,
   F extends ScalarSchemas<M>,
@@ -116,24 +94,18 @@ const getFindArgs =
     model: M,
     core: CoreSchemas<M, F>
   ): FindManyArgs<M, F> =>
-    withOmitProjection(
-      rejectSelectInclude(
-        v.object(
-          {
-            where: v.lazyRef(() => core.where),
-            orderBy: v.lazyRef(() =>
-              v.union([core.orderBy, v.array(core.orderBy)])
-            ),
-            take: paginationTake(),
-            skip: paginationSkip(),
-            cursor: v.lazyRef(() => core.whereUnique),
-            select: v.lazyRef(() => core.select),
-            include: v.lazyRef(() => core.include),
-            omit: v.lazyRef(() => core.omit),
-            distinct: v.lazyRef(() => getDistinctSchema(model)),
-          },
-          { optional: true }
-        )
+    withProjection(
+      object(
+        {
+          where: lazyRef(() => core.where),
+          orderBy: lazyRef(() => termOrList(core.orderBy)),
+          take: paginationTake(),
+          skip: paginationSkip(),
+          cursor: lazyRef(() => core.whereUnique),
+          ...projectionRefs(core),
+          distinct: lazyRef(() => getDistinctSchema(model)),
+        },
+        { optional: true }
       ),
       model,
       operation

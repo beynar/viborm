@@ -90,7 +90,7 @@ const tenancy = parts<typeof schema>().extension(
 );
 
 type Row = Record<string, unknown>;
-const ANOTHER_VIEW = /received a \$rows\(\) fragment of another client or view/;
+const ANOTHER_VIEW = /received \$rows\(\) from another client or view/;
 const ids = (rows: unknown) => (rows as Row[]).map((row) => row.id).sort();
 
 let base: ReturnType<typeof open>;
@@ -333,24 +333,24 @@ describe("$rows", () => {
     const rows = base.page.$rows("p");
     await expect(
       base.$executeRaw`DELETE FROM page WHERE id IN (SELECT p.id FROM ${rows})`
-    ).rejects.toThrow("$executeRaw received a $rows() fragment: only");
+    ).rejects.toThrow("$executeRaw $rows() requires tagged $queryRaw");
     await expect(
       base.$queryRawUnsafe("SELECT * FROM page WHERE id = ?", rows)
-    ).rejects.toThrow("$queryRawUnsafe received a $rows() fragment: only");
+    ).rejects.toThrow("$queryRawUnsafe $rows() requires tagged $queryRaw");
     await expect(
       base.$executeRawUnsafe("DELETE FROM page WHERE id = ?", rows)
-    ).rejects.toThrow("$executeRawUnsafe received a $rows() fragment: only");
+    ).rejects.toThrow("$executeRawUnsafe $rows() requires tagged $queryRaw");
     // A prebuilt fragment keeps the text it first flattens to: refused.
     await expect(base.$queryRaw(sql`SELECT p.id FROM ${rows}`)).rejects.toThrow(
-      "$queryRaw received a $rows() fragment: only"
+      "$queryRaw $rows() requires tagged $queryRaw"
     );
     await expect(
       base.$queryRaw`SELECT p.id FROM ${sql`${rows}`}`
-    ).rejects.toThrow("$queryRaw received a $rows() fragment: only");
+    ).rejects.toThrow("$queryRaw $rows() requires tagged $queryRaw");
     // An ORM statement taking a caller's fragment refuses it too.
     await expect(
       base.page.findMany({ where: { title: { equals: () => rows } } })
-    ).rejects.toThrow("page.$rows() is for a tagged $queryRaw only");
+    ).rejects.toThrow("page.$rows() requires $queryRaw.");
     expect(await base.page.count()).toBe(3);
     // Every other interpolation of a $rows-free call is unchanged.
     expect(
@@ -379,7 +379,7 @@ describe("$rows", () => {
       await expect(
         base.$queryRaw`SELECT p.id FROM ${other.page.$rows("p")}`
       ).rejects.toThrow(
-        "$queryRaw received a $rows() fragment of another client or view"
+        "$queryRaw received $rows() from another client or view"
       );
     } finally {
       await other.$disconnect();
@@ -405,7 +405,7 @@ describe("$rows", () => {
       const alice = db.$as({ userId: "alice" });
       await expect(
         alice.$queryRaw`SELECT p.id FROM ${alice.page.$rows("p")}`
-      ).rejects.toThrow("needs 3 bound values, above the verified limit of 2");
+      ).rejects.toThrow("statement needs 3 bind params (limit 2)");
     } finally {
       await small.$disconnect();
     }

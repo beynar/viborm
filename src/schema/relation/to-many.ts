@@ -156,31 +156,27 @@ class ModelToMany {
   }
 
   source(token: string): ModelToMany {
-    return this.#withJunction({
-      ...this.#state.junction,
-      source: normalizeJunctionToken("source", token),
-    });
+    return this.#patch({ source: normalizeJunctionToken("source", token) });
   }
 
   target(token: string): ModelToMany {
-    return this.#withJunction({
-      ...this.#state.junction,
-      target: normalizeJunctionToken("target", token),
-    });
+    return this.#patch({ target: normalizeJunctionToken("target", token) });
   }
 
   onDelete(action: JunctionActionDeclaration): ModelToMany {
-    return this.#withJunction({
-      ...this.#state.junction,
+    return this.#patch({
       onDelete: normalizeJunctionActions("onDelete", action),
     });
   }
 
   onUpdate(action: JunctionActionDeclaration): ModelToMany {
-    return this.#withJunction({
-      ...this.#state.junction,
+    return this.#patch({
       onUpdate: normalizeJunctionActions("onUpdate", action),
     });
+  }
+
+  #patch(patch: OrdinaryJunctionOverrides): ModelToMany {
+    return this.#withJunction({ ...this.#state.junction, ...patch });
   }
 
   #withJunction(junction: OrdinaryJunctionOverrides): ModelToMany {
@@ -234,7 +230,7 @@ export function toMany(target: unknown, options?: unknown): AnyRelation {
       refuseRelationInput(
         "s.toMany",
         "options",
-        "A model-target relation takes exactly one argument"
+        "Model-target relation takes one argument"
       );
     }
     return new ModelToMany({

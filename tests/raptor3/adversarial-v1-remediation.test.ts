@@ -20,9 +20,9 @@ import Database from "better-sqlite3";
 import { describe, it } from "vitest";
 
 const IN_PATTERN = / IN /;
-const REQUIRED_AGGREGATE_RESULT_ROW_PATTERN = /required aggregate result row/;
+const REQUIRED_AGGREGATE_RESULT_ROW_PATTERN = /Missing row\./;
 const EXISTS_PATTERN = /EXISTS/i;
-const REQUIRED_EXISTENCE_RESULT_ROW_PATTERN = /required existence result row/;
+const REQUIRED_EXISTENCE_RESULT_ROW_PATTERN = /Missing row\./;
 
 const parent = s
   .model({ id: s.int().id(), children: s.toMany(() => child) })

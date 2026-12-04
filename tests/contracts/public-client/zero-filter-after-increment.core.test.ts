@@ -8,7 +8,7 @@
 
 import { expect, onTestFinished, test, vi } from "vitest";
 
-const ZERO_REFUSAL = /Explicit zero is not portable/;
+const ZERO_REFUSAL = /0 disallowed on auto-increment/;
 
 test.each([
   true,

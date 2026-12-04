@@ -43,17 +43,13 @@ const LEADING_SIGN_REGEX = /^[+-]/;
  * `"1.10"` and `"1.1"` are the same value on every dialect.
  */
 function canonicalizeLiteral(literal: string): string {
-  const negative = literal.startsWith("-");
-  const unsigned = literal.replace(LEADING_SIGN_REGEX, "");
-  const [rawInteger = "", rawFraction = ""] = unsigned.split(".");
-  const integer = rawInteger.replace(LEADING_ZEROS_REGEX, "");
+  const [rawInteger = "", rawFraction = ""] = literal
+    .replace(LEADING_SIGN_REGEX, "")
+    .split(".");
+  const whole = rawInteger.replace(LEADING_ZEROS_REGEX, "") || "0";
   const fraction = rawFraction.replace(TRAILING_ZEROS_REGEX, "");
-  const whole = integer === "" ? "0" : integer;
-  // Zero has no sign: '-0.000' and '0' are the same number, so they get the
-  // same spelling — otherwise text equality would split them apart.
   if (whole === "0" && fraction === "") return "0";
-  const sign = negative ? "-" : "";
-  return fraction === "" ? `${sign}${whole}` : `${sign}${whole}.${fraction}`;
+  return `${literal.startsWith("-") ? "-" : ""}${whole}${fraction === "" ? "" : `.${fraction}`}`;
 }
 
 /**
@@ -118,21 +114,20 @@ function roundQuotient(
 }
 
 /** The accepted spelling, named once for both refusal sentences below. */
-const DECIMAL_SPELLING =
-  "a string like '-12.345' (sign, digits, at most one dot, no exponent); a JavaScript number is a double and is not accepted";
+const DECIMAL_SPELLING = "decimal string (no exponent/number)";
 
 /**
  * The FIELD boundary's refusal: `v.decimal()` returns it as its issue message
  * wherever `admitDecimal` answers `undefined`.
  */
-export const DECIMAL_INPUT_REFUSAL = `Expected an exact decimal: a Decimal or ${DECIMAL_SPELLING}`;
+export const DECIMAL_INPUT_REFUSAL = `Expected Decimal or ${DECIMAL_SPELLING}`;
 
 /**
  * The constructor's refusal. It names one more member than the field's,
  * because the value type also takes a whole `bigint` coefficient, and it shares
  * the grammar and the spelling clause with it.
  */
-export const DECIMAL_CONSTRUCTOR_REFUSAL = `Expected an exact decimal: a Decimal, a bigint, or ${DECIMAL_SPELLING}`;
+export const DECIMAL_CONSTRUCTOR_REFUSAL = `Expected Decimal, bigint, or ${DECIMAL_SPELLING}`;
 
 /**
  * Write one normalized coefficient and scale as canonical text: the integer
@@ -316,6 +311,7 @@ class ExactDecimal implements Decimal {
     // A `bigint` is a coefficient: a public one is a whole number (scale 0),
     // and the internal seam passes its scale. Normalized here so every result
     // in this file is normalized in one place.
+    let text: string;
     if (typeof value === "bigint") {
       let coefficient = value;
       let places = scale ?? 0;
@@ -325,12 +321,14 @@ class ExactDecimal implements Decimal {
       }
       this.#c = coefficient;
       this.#scale = coefficient === 0n ? 0 : places;
+      text = renderParts(this.#c, this.#scale);
     } else if (owns(value)) {
       // The BRAND, not `instanceof`: a prototype is forgeable and a private field
       // is not, so a value that only wears the prototype falls through to the
       // refusal below instead of failing on a field it does not have.
       this.#c = value.#c;
       this.#scale = value.#scale;
+      text = value.value;
     } else {
       const canonical = admitDecimal(value);
       if (canonical === undefined) {
@@ -339,8 +337,9 @@ class ExactDecimal implements Decimal {
       const [coefficient, places] = partsOfCanonical(canonical);
       this.#c = coefficient;
       this.#scale = places;
+      text = canonical;
     }
-    this.value = renderParts(this.#c, this.#scale);
+    this.value = text;
     Object.defineProperty(this, "value", {
       writable: false,
       configurable: false,
@@ -350,7 +349,7 @@ class ExactDecimal implements Decimal {
   static {
     owns = (value: unknown): value is ExactDecimal =>
       typeof value === "object" && value !== null && #c in value;
-    textOf = (value) => renderParts(value.#c, value.#scale);
+    textOf = (value) => value.value;
   }
 
   /** The coefficient this value would carry at `scale`, which is never less. */
@@ -358,16 +357,20 @@ class ExactDecimal implements Decimal {
     return this.#c * shift(scale - this.#scale);
   }
 
+  #align(other: Decimal | DecimalPrimitive): [bigint, bigint, number] {
+    const rhs = new ExactDecimal(other);
+    const scale = Math.max(this.#scale, rhs.#scale);
+    return [this.#at(scale), rhs.#at(scale), scale];
+  }
+
   plus(other: Decimal | DecimalPrimitive): Decimal {
-    const addend = new ExactDecimal(other);
-    const scale = Math.max(this.#scale, addend.#scale);
-    return new ExactDecimal(this.#at(scale) + addend.#at(scale), scale);
+    const [left, right, scale] = this.#align(other);
+    return new ExactDecimal(left + right, scale);
   }
 
   minus(other: Decimal | DecimalPrimitive): Decimal {
-    const subtrahend = new ExactDecimal(other);
-    const scale = Math.max(this.#scale, subtrahend.#scale);
-    return new ExactDecimal(this.#at(scale) - subtrahend.#at(scale), scale);
+    const [left, right, scale] = this.#align(other);
+    return new ExactDecimal(left - right, scale);
   }
 
   times(other: Decimal | DecimalPrimitive): Decimal {
@@ -394,12 +397,8 @@ class ExactDecimal implements Decimal {
   }
 
   cmp(other: Decimal | DecimalPrimitive): -1 | 0 | 1 {
-    const against = new ExactDecimal(other);
-    const scale = Math.max(this.#scale, against.#scale);
-    const left = this.#at(scale);
-    const right = against.#at(scale);
-    if (left < right) return -1;
-    return left > right ? 1 : 0;
+    const [left, right] = this.#align(other);
+    return left < right ? -1 : left > right ? 1 : 0;
   }
 
   eq(other: Decimal | DecimalPrimitive): boolean {
@@ -548,7 +547,7 @@ export function domainRefusal(
   const point = canonical.indexOf(".");
   const fractionDigits = point === -1 ? 0 : canonical.length - point - 1;
   if (fractionDigits > scale) {
-    return `Expected at most ${scale} fractional digit${scale === 1 ? "" : "s"}, but '${canonical}' has ${fractionDigits}`;
+    return `'${canonical}' exceeds scale ${scale} (${fractionDigits} fractional digits)`;
   }
   const start = canonical.startsWith("-") ? 1 : 0;
   let digits: number;
@@ -563,7 +562,7 @@ export function domainRefusal(
     digits = point === -1 ? 0 : scale - (first - point - 1);
   }
   if (digits > precision) {
-    return `Expected an unscaled coefficient of at most ${precision} digits, but '${canonical}' needs ${digits}`;
+    return `'${canonical}' exceeds precision ${precision} (${digits} digits)`;
   }
   return undefined;
 }

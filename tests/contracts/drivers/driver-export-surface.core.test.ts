@@ -102,7 +102,7 @@ describe("driver runtime export surface", () => {
     const view = new TransactionBoundDriver(new SQLite3Driver({}), null);
     expect(() =>
       Reflect.apply(Reflect.get(view, "initClient"), view, [])
-    ).toThrow("TransactionBoundDriver does not initialize clients");
+    ).toThrow("Cannot initialize TransactionBoundDriver");
     await expect(
       Reflect.apply(Reflect.get(view, "closeClient"), view, [])
     ).resolves.toBeUndefined();

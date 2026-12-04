@@ -83,8 +83,6 @@ describe("Create Args - Simple Model Runtime", () => {
       },
     };
     const result = parse(schema, input);
-    const age = schema.entries.data.entries.age;
-    const resultAge = parse(age, undefined);
     expect(result.issues).toBeUndefined();
     if (!result.issues) {
       // Schema injects defaults for optional fields with defaults
@@ -152,7 +150,7 @@ describe("Mutation Args - Top-level Select/Include Exclusivity Runtime", () => {
       include: { posts: true },
     });
     expect(result.issues?.[0]?.message).toBe(
-      "Mutually exclusive fields cannot be used together: select, include"
+      "Cannot use both select and include"
     );
   });
 
@@ -164,7 +162,7 @@ describe("Mutation Args - Top-level Select/Include Exclusivity Runtime", () => {
       include: { posts: true },
     });
     expect(result.issues?.[0]?.message).toBe(
-      "Mutually exclusive fields cannot be used together: select, include"
+      "Cannot use both select and include"
     );
   });
 
@@ -175,7 +173,7 @@ describe("Mutation Args - Top-level Select/Include Exclusivity Runtime", () => {
       include: { posts: true },
     });
     expect(result.issues?.[0]?.message).toBe(
-      "Mutually exclusive fields cannot be used together: select, include"
+      "Cannot use both select and include"
     );
   });
 
@@ -191,7 +189,7 @@ describe("Mutation Args - Top-level Select/Include Exclusivity Runtime", () => {
       include: { posts: true },
     });
     expect(result.issues?.[0]?.message).toBe(
-      "Mutually exclusive fields cannot be used together: select, include"
+      "Cannot use both select and include"
     );
   });
 
@@ -345,7 +343,7 @@ describe("CreateMany Args - default-only rows", () => {
   test("runtime: skipDuplicates beside a default-only row is refused", () => {
     const result = parse(schema, { data: [{}], skipDuplicates: true });
     expect(result.issues?.[0]?.message).toBe(
-      "createMany with skipDuplicates cannot include a row with no explicit scalar values; no portable duplicate-only DEFAULT VALUES primitive exists."
+      "skipDuplicates requires an explicit scalar per row."
     );
   });
 
@@ -481,7 +479,7 @@ describe("UpdateMany Args - Simple Model Runtime", () => {
     ).toBeUndefined();
     expect(
       parse(schema, { data: { active: true }, limit: -1 }).issues?.[0]?.message
-    ).toBe("limit must be greater than or equal to 0");
+    ).toBe("limit must be >= 0");
     expect(
       parse(schema, { data: { active: true }, limit: 1.5 }).issues
     ).toBeDefined();
@@ -582,7 +580,7 @@ describe("DeleteMany Args - Simple Model Runtime", () => {
   test("runtime: accepts zero limit and rejects invalid limits", () => {
     expect(parse(schema, { limit: 0 }).issues).toBeUndefined();
     expect(parse(schema, { limit: -1 }).issues?.[0]?.message).toBe(
-      "limit must be greater than or equal to 0"
+      "limit must be >= 0"
     );
     expect(parse(schema, { limit: 1.5 }).issues).toBeDefined();
   });

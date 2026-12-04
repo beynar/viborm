@@ -423,7 +423,7 @@ export function postgresControlCatalogAnswer(
     readonly attached?: boolean;
   }
 ): unknown[] | undefined {
-  if (!sql.includes("AS control(position, name)")) return;
+  if (!sql.includes("AS control(position,name)")) return;
   const column = (name: string, type: string) => [
     name,
     type,

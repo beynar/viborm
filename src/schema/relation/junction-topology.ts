@@ -224,14 +224,12 @@ export function resolveVariantMemberNames(input: {
       targetToken: input.junction.target,
     };
   }
+  const tok = (name: string, compound: boolean) =>
+    compound ? name.toLowerCase() : generateJunctionFieldName(name);
   return {
     table: `${input.ownerTableName}_${input.relationField}_${input.publicType}`,
-    sourceToken: input.ownerRowKeyIsCompound
-      ? input.ownerModelName.toLowerCase()
-      : generateJunctionFieldName(input.ownerModelName),
-    targetToken: input.targetRowKeyIsCompound
-      ? input.publicType.toLowerCase()
-      : generateJunctionFieldName(input.publicType),
+    sourceToken: tok(input.ownerModelName, input.ownerRowKeyIsCompound),
+    targetToken: tok(input.publicType, input.targetRowKeyIsCompound),
   };
 }
 
@@ -296,23 +294,30 @@ function deriveJunctionTopology(
       if (source.token === target.token) {
         throw new JunctionPhysicalNameError(
           "collision",
-          `Junction sides of '${table}' share naming token '${source.token}' and would derive the same foreign-key constraint name.`
+          `Junction '${table}' sides share token '${source.token}'`
         );
       }
-      if (side === "source") {
-        sourceForeignKey ??= getJunctionConstraintName(table, source, "fkey");
-        return sourceForeignKey;
-      }
-      targetForeignKey ??= getJunctionConstraintName(table, target, "fkey");
-      return targetForeignKey;
+      return side === "source"
+        ? (sourceForeignKey ??= getJunctionConstraintName(
+            table,
+            source,
+            "fkey"
+          ))
+        : (targetForeignKey ??= getJunctionConstraintName(
+            table,
+            target,
+            "fkey"
+          ));
     },
     reverseIndexName(): string {
-      reverseIndex ??= getJunctionConstraintName(table, canonicalSecond, "idx");
-      return reverseIndex;
+      return (reverseIndex ??= getJunctionConstraintName(
+        table,
+        canonicalSecond,
+        "idx"
+      ));
     },
     uniqueTargetName(): string {
-      uniqueTarget ??= getJunctionConstraintName(table, target, "key");
-      return uniqueTarget;
+      return (uniqueTarget ??= getJunctionConstraintName(table, target, "key"));
     },
   };
 }

@@ -95,7 +95,7 @@ describe("default omit public configuration boundary", () => {
       name: "field",
       config: { record: { missing: true } },
       code: VibORMErrorCode.INVALID_INPUT,
-      message: "Client 'omit' names field 'missing' on model 'record'",
+      message: "Client 'omit' field 'record.missing' is not a readable scalar.",
       meta: { model: "record", field: "missing" },
     },
   ])("refuses an unknown schema $name when the extension binds", (entry) => {

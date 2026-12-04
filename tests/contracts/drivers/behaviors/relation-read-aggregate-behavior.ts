@@ -775,7 +775,7 @@ export function runRelationReadAggregateBehavior({
           expect(client.shop.findMany(args as never)).rejects.toThrow(message);
         await refused(
           { select: { id: true, _aggregate: {} } },
-          "'_aggregate' names at least one relation."
+          "'_aggregate' requires a relation."
         );
         await refused(
           {
@@ -784,11 +784,11 @@ export function runRelationReadAggregateBehavior({
               _aggregate: { orders: { where: { status: "paid" } } },
             },
           },
-          "selects at least one field"
+          "Relation aggregate requires _count, _sum, _avg, _min, or _max."
         );
         await refused(
           { select: { id: true, _aggregate: { orders: { _sum: {} } } } },
-          "selects at least one field"
+          "Relation aggregate requires _count, _sum, _avg, _min, or _max."
         );
         await refused(
           {
@@ -803,13 +803,13 @@ export function runRelationReadAggregateBehavior({
           {
             orderBy: { orders: { _sum: { quantity: "desc" }, _count: "asc" } },
           },
-          "orders by one aggregate"
+          "To-many orderBy takes one aggregate; use array."
         );
         await refused(
           {
             orderBy: { orders: { _max: { quantity: "desc", weight: "asc" } } },
           },
-          "orders by one aggregate"
+          "To-many orderBy takes one aggregate; use array."
         );
         await expect(
           client.order.findMany({
@@ -818,7 +818,7 @@ export function runRelationReadAggregateBehavior({
               _aggregate: { shop: { _count: true } },
             } as never,
           })
-        ).rejects.toThrow("A to-one relation has no rows to aggregate");
+        ).rejects.toThrow("Cannot aggregate to-one relation.");
       });
     });
 

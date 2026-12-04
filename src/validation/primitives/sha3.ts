@@ -48,112 +48,63 @@ const FINAL_PAD = 0x80;
  * order, which is not what the read at the iota step asks for: the two would
  * agree on a little-endian machine and disagree on every other one.
  */
-const ROUND_CONSTANTS = new DataView(new ArrayBuffer(ROUNDS * 8));
-for (const [half, constant] of [
-  0x00_00_00_01, 0x00_00_00_00, 0x00_00_80_82, 0x00_00_00_00, 0x00_00_80_8a,
-  0x80_00_00_00, 0x80_00_80_00, 0x80_00_00_00, 0x00_00_80_8b, 0x00_00_00_00,
-  0x80_00_00_01, 0x00_00_00_00, 0x80_00_80_81, 0x80_00_00_00, 0x00_00_80_09,
-  0x80_00_00_00, 0x00_00_00_8a, 0x00_00_00_00, 0x00_00_00_88, 0x00_00_00_00,
-  0x80_00_80_09, 0x00_00_00_00, 0x80_00_00_0a, 0x00_00_00_00, 0x80_00_80_8b,
-  0x00_00_00_00, 0x00_00_00_8b, 0x80_00_00_00, 0x00_00_80_89, 0x80_00_00_00,
-  0x00_00_80_03, 0x80_00_00_00, 0x00_00_80_02, 0x80_00_00_00, 0x00_00_00_80,
-  0x80_00_00_00, 0x00_00_80_0a, 0x00_00_00_00, 0x80_00_00_0a, 0x80_00_00_00,
-  0x80_00_80_81, 0x80_00_00_00, 0x00_00_80_80, 0x80_00_00_00, 0x80_00_00_01,
-  0x00_00_00_00, 0x80_00_80_08, 0x80_00_00_00,
-].entries()) {
-  ROUND_CONSTANTS.setInt32(half * 4, constant, true);
-}
-
-/** Rho: the rotation each lane receives, indexed by `x + 5y`. */
-const ROTATIONS = new DataView(
-  new Uint8Array([
-    0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8,
-    18, 2, 61, 56, 14,
-  ]).buffer
-);
-
-/** Pi: where lane `x + 5y` lands, which is `y + 5*((2x + 3y) mod 5)`. */
-const DESTINATIONS = new DataView(
-  new Uint8Array([
-    0, 10, 20, 5, 15, 16, 1, 11, 21, 6, 7, 17, 2, 12, 22, 23, 8, 18, 3, 13, 14,
-    24, 9, 19, 4,
-  ]).buffer
-);
-
-/**
- * The permutation state and its two scratch planes, allocated once.
- *
- * `sha3_512` is synchronous from entry to return and this module has no other
- * caller, so one set of buffers is reused rather than allocating a hundred
- * slots per identifier. Every entry begins by zeroing the state.
- */
 const stateBytes = new Uint8Array(STATE_BYTES);
 const state = new DataView(stateBytes.buffer);
 const plane = new DataView(new ArrayBuffer(STATE_BYTES));
 const column = new DataView(new ArrayBuffer(5 * 8));
 
-/**
- * Keccak-f[1600]: 24 rounds of theta, rho + pi, chi and iota.
- *
- * A rotation by `n < 32` takes its missing bits from the other half at
- * `32 - n`; a rotation by `n > 32` is the same shape with the halves swapped
- * and `n - 32`. Neither case is reachable with `n = 0` or `n = 32`, which would
- * need a 32-bit shift JavaScript does not have: rho's only zero is lane 0,
- * which is skipped, and 32 is not one of its offsets.
- */
+const get32 = (view: DataView, offset: number): number =>
+  view.getInt32(offset, true);
+const set32 = (view: DataView, offset: number, value: number): void =>
+  view.setInt32(offset, value, true);
+
+/** Keccak-f[1600]: 24 rounds of theta, rho + pi, chi and iota. */
 function permute(): void {
-  for (let round = 0; round < ROUNDS; round++) {
+  for (let round = 0, lfsr = 1; round < ROUNDS; round++) {
     // Theta: each column's parity, folded back into every lane of the column.
     for (let x = 0; x < 5; x++) {
       let low = 0;
       let high = 0;
       for (let y = 0; y < LANES; y += 5) {
-        low ^= state.getInt32((x + y) * 8, true);
-        high ^= state.getInt32((x + y) * 8 + 4, true);
+        low ^= get32(state, (x + y) * 8);
+        high ^= get32(state, (x + y) * 8 + 4);
       }
-      column.setInt32(x * 8, low, true);
-      column.setInt32(x * 8 + 4, high, true);
+      set32(column, x * 8, low);
+      set32(column, x * 8 + 4, high);
     }
     for (let x = 0; x < 5; x++) {
-      const nextLow = column.getInt32(((x + 1) % 5) * 8, true);
-      const nextHigh = column.getInt32(((x + 1) % 5) * 8 + 4, true);
+      const nextLow = get32(column, ((x + 1) % 5) * 8);
+      const nextHigh = get32(column, ((x + 1) % 5) * 8 + 4);
       const deltaLow =
-        column.getInt32(((x + 4) % 5) * 8, true) ^
-        ((nextLow << 1) | (nextHigh >>> 31));
+        get32(column, ((x + 4) % 5) * 8) ^ ((nextLow << 1) | (nextHigh >>> 31));
       const deltaHigh =
-        column.getInt32(((x + 4) % 5) * 8 + 4, true) ^
+        get32(column, ((x + 4) % 5) * 8 + 4) ^
         ((nextHigh << 1) | (nextLow >>> 31));
       for (let y = 0; y < LANES; y += 5) {
         const at = (x + y) * 8;
-        state.setInt32(at, state.getInt32(at, true) ^ deltaLow, true);
-        state.setInt32(at + 4, state.getInt32(at + 4, true) ^ deltaHigh, true);
+        set32(state, at, get32(state, at) ^ deltaLow);
+        set32(state, at + 4, get32(state, at + 4) ^ deltaHigh);
       }
     }
 
-    // Rho and pi: rotate every lane, then move it to its permuted position.
-    plane.setInt32(0, state.getInt32(0, true), true);
-    plane.setInt32(4, state.getInt32(4, true), true);
-    for (let lane = 1; lane < LANES; lane++) {
-      const shift = ROTATIONS.getUint8(lane);
-      const low = state.getInt32(lane * 8, true);
-      const high = state.getInt32(lane * 8 + 4, true);
-      const target = DESTINATIONS.getUint8(lane) * 8;
-      if (shift < 32) {
-        plane.setInt32(target, (low << shift) | (high >>> (32 - shift)), true);
-        plane.setInt32(
-          target + 4,
-          (high << shift) | (low >>> (32 - shift)),
-          true
-        );
-      } else {
-        const rest = shift - 32;
-        plane.setInt32(target, (high << rest) | (low >>> (32 - rest)), true);
-        plane.setInt32(
-          target + 4,
-          (low << rest) | (high >>> (32 - rest)),
-          true
-        );
-      }
+    // Rho and pi: rotate every lane and move it to its permuted position.
+    set32(plane, 0, get32(state, 0));
+    set32(plane, 4, get32(state, 4));
+    for (let t = 0, x = 1, y = 0; t < ROUNDS; t++) {
+      const lane = (x + 5 * y) * 8;
+      const shift = (((t + 1) * (t + 2)) / 2) % 64;
+      const nextX = y;
+      const nextY = (2 * x + 3 * y) % 5;
+      const target = (nextX + 5 * nextY) * 8;
+      const low = get32(state, lane);
+      const high = get32(state, lane + 4);
+      const a = shift < 32 ? low : high;
+      const b = shift < 32 ? high : low;
+      const s = shift & 31;
+      set32(plane, target, (a << s) | (b >>> (32 - s)));
+      set32(plane, target + 4, (b << s) | (a >>> (32 - s)));
+      x = nextX;
+      y = nextY;
     }
 
     // Chi: each lane against the next two in its row.
@@ -162,43 +113,36 @@ function permute(): void {
         const at = (y + x) * 8;
         const next = (y + ((x + 1) % 5)) * 8;
         const after = (y + ((x + 2) % 5)) * 8;
-        state.setInt32(
+        set32(
+          state,
           at,
-          plane.getInt32(at, true) ^
-            (~plane.getInt32(next, true) & plane.getInt32(after, true)),
-          true
+          get32(plane, at) ^ (~get32(plane, next) & get32(plane, after))
         );
-        state.setInt32(
+        set32(
+          state,
           at + 4,
-          plane.getInt32(at + 4, true) ^
-            (~plane.getInt32(next + 4, true) & plane.getInt32(after + 4, true)),
-          true
+          get32(plane, at + 4) ^
+            (~get32(plane, next + 4) & get32(plane, after + 4))
         );
       }
     }
 
-    // Iota: the round constant, on the first lane only.
-    state.setInt32(
-      0,
-      state.getInt32(0, true) ^ ROUND_CONSTANTS.getInt32(round * 8, true),
-      true
-    );
-    state.setInt32(
-      4,
-      state.getInt32(4, true) ^ ROUND_CONSTANTS.getInt32(round * 8 + 4, true),
-      true
-    );
+    // Iota: round constant LFSR on lane 0.
+    for (let bitIndex = 0; bitIndex < 7; bitIndex++) {
+      const bit = (1 << bitIndex) - 1;
+      if (lfsr & 1) {
+        const offset = bit < 32 ? 0 : 4;
+        set32(state, offset, get32(state, offset) ^ (1 << (bit & 31)));
+      }
+      lfsr = ((lfsr << 1) ^ (lfsr & 0x80 ? 0x71 : 0)) & 0xff;
+    }
   }
 }
 
 /** Absorb one complete rate-sized block and run the permutation. */
 function absorb(block: DataView, offset: number): void {
   for (let at = 0; at < RATE_BYTES; at += 4) {
-    state.setInt32(
-      at,
-      state.getInt32(at, true) ^ block.getInt32(offset + at, true),
-      true
-    );
+    set32(state, at, get32(state, at) ^ get32(block, offset + at));
   }
   permute();
 }

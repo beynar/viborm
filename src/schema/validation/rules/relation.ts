@@ -8,6 +8,8 @@
 // the hand-rolled `*_type` + `*_id` pattern a variant carrier replaces.
 
 import type { Model } from "../../model";
+import { stateOf } from "../../record";
+import { warn } from "../error";
 import type { Schema, SchemaValidationIssue } from "../types";
 import { getCompoundIdFields, getCompoundUniques } from "./model";
 import { getRelationValues, getScalars } from "./model-members";
@@ -21,43 +23,32 @@ export function noOrphanFkFields(
   const errors: SchemaValidationIssue[] = [];
   const fkFields = new Set<string>();
   for (const rel of getRelationValues(model)) {
-    for (const field of rel["~"].state.foreignKey?.fields ?? []) {
+    for (const field of stateOf(rel).foreignKey?.fields ?? []) {
       fkFields.add(field);
     }
   }
-  // Compound key members (e.g. orgId in .id(["orgId", "memberId"])) are
-  // legitimate non-relation fields
   const compoundFields = new Set(getCompoundIdFields(model));
   for (const cu of getCompoundUniques(model)) {
     for (const f of cu.fields) compoundFields.add(f);
   }
   for (const [fname, scalar] of getScalars(model)) {
-    // Heuristic: scalar key ending in "Id" might be FK
     if (
       fname.endsWith("Id") &&
       !fkFields.has(fname) &&
       !compoundFields.has(fname) &&
-      !scalar["~"].state.isId
+      !stateOf(scalar).isId
     ) {
-      errors.push({
-        code: "CM001",
-        message: `'${fname}' in '${name}' looks like FK but no relation uses it`,
-        severity: "warning",
-        model: name,
-        field: fname,
-      });
+      errors.push(
+        warn("CM001", `'${name}.${fname}' looks like an unused FK`, {
+          model: name,
+          field: fname,
+        })
+      );
     }
   }
   return errors;
 }
 
-/**
- * CM004: the hand-rolled polymorphic pattern.
- *
- * A `*_type` + `*_id` scalar pair with no relation using the id column is the
- * shape `s.toOne({ ... })` owns natively, with a real discriminator, exact
- * result types and validated targets.
- */
 const POLYMORPHIC_TYPE_REGEX = /_type$|Type$/;
 export function polymorphicRelationWarning(
   _s: Schema,
@@ -65,12 +56,11 @@ export function polymorphicRelationWarning(
   model: Model<any>
 ): SchemaValidationIssue[] {
   const errors: SchemaValidationIssue[] = [];
-  const fieldNames = Object.keys(model["~"].state.scalars);
+  const fieldNames = Object.keys(stateOf(model).scalars);
 
   for (const fname of fieldNames) {
     if (!(fname.endsWith("_type") || fname.endsWith("Type"))) continue;
 
-    // Extract base name: "commentable_type" -> "commentable"
     const base = fname.replace(POLYMORPHIC_TYPE_REGEX, "");
     const idField = fieldNames.find(
       (f) => f === `${base}_id` || f === `${base}Id`
@@ -78,16 +68,16 @@ export function polymorphicRelationWarning(
 
     if (!idField) continue;
     const hasRelation = getRelationValues(model).some((relation) =>
-      relation["~"].state.foreignKey?.fields.includes(idField)
+      stateOf(relation).foreignKey?.fields.includes(idField)
     );
     if (hasRelation) continue;
-    errors.push({
-      code: "CM004",
-      message: `'${fname}' + '${idField}' in '${name}' looks like polymorphic pattern (not type-safe)`,
-      severity: "warning",
-      model: name,
-      field: fname,
-    });
+    errors.push(
+      warn(
+        "CM004",
+        `'${fname}' + '${idField}' in '${name}' looks like hand-rolled polymorphic fields`,
+        { model: name, field: fname }
+      )
+    );
   }
   return errors;
 }

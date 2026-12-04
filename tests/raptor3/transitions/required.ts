@@ -157,7 +157,7 @@ function requiredMembership(
             observation.outcome.failure.message,
             disconnect
               ? "Validation failed for box.update: data.crate.disconnect: Unknown key: disconnect"
-              : "Cannot set relation 'boxes' because foreign key field(s) crateId are required: rows removed from the set cannot be disconnected. Delete them instead."
+              : "Cannot set 'boxes': required FK crateId cannot be cleared."
           );
           if (disconnect) assert.equal(completedStatements, 0);
         },

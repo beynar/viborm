@@ -27,7 +27,7 @@ import {
   sqliteEstateDriver,
 } from "./_estate";
 
-const PROVIDER_REFUSAL_PATTERN = /ledger\.amount.*maximum precision of 18/;
+const PROVIDER_REFUSAL_PATTERN = /ledger\.amount.*exceeds max precision 18/;
 
 const wideSchema = () => ({
   ledger: s.model({

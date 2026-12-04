@@ -119,7 +119,7 @@ describe("normalized provider result boundary", () => {
         2,
         normalizedContext
       )
-    ).toThrowError("batch result index 1");
+    ).toThrowError("result at index 1");
   });
 
   test.each([
@@ -153,7 +153,7 @@ describe("transaction lifecycle error boundary", () => {
     expect(toTransactionOperationError(error)).toBe(error);
     expect(toTransactionOperationError("failure")).toMatchObject({
       name: "TransactionError",
-      message: "Transaction operation failed",
+      message: "Transaction failed",
     });
   });
 

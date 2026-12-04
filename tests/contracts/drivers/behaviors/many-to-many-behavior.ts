@@ -21,7 +21,7 @@ type ManyToManyClient = VibORMClient<ManyToManyClientConfig>;
  * push. The repair it prescribes is unchanged — one distinct `.name(...)` on
  * both endpoints of each intended pair.
  */
-const NAME_DISAMBIGUATION = /competing inverse candidates/;
+const NAME_DISAMBIGUATION = /\[R009\].*has 2 inverses/;
 
 export interface ManyToManyBehaviorOptions {
   driverName: string;

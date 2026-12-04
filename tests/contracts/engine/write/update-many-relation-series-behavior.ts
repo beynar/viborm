@@ -354,7 +354,7 @@ export function registerUpdateManySeriesBehavior(
             },
           },
         })
-      ).rejects.toThrow("updateMany matched 2 rows");
+      ).rejects.toThrow("updateMany (2) cannot '");
       await expect(
         client.shelf.findUnique({ where: { id: 1 } })
       ).resolves.toMatchObject({ room: "north" });
@@ -428,7 +428,7 @@ export function registerUpdateManySeriesBehavior(
           where: { id: { in: [1, 2] } },
           data: { label: "claimed", gadgets: { connect: [{ id: 1 }] } },
         })
-      ).rejects.toThrow("updateMany matched 2 rows");
+      ).rejects.toThrow("updateMany (2) cannot '");
 
       // NOTHING ran: not the scalar half of the first root's update, not the link.
       await expect(
@@ -502,7 +502,7 @@ export function registerUpdateManySeriesBehavior(
           where: { id: { in: [1, 2] } },
           data: { gadgets: { set: [{ id: 1 }] } },
         })
-      ).rejects.toThrow("updateMany matched 2 rows");
+      ).rejects.toThrow("updateMany (2) cannot '");
     });
 
     test("a composed connect+update pair is refused at N>1 just like a bare connect", async () => {
@@ -523,7 +523,7 @@ export function registerUpdateManySeriesBehavior(
             },
           },
         })
-      ).rejects.toThrow("updateMany matched 2 rows");
+      ).rejects.toThrow("updateMany (2) cannot '");
       await expect(
         client.gadget.findUnique({ where: { id: 1 } })
       ).resolves.toMatchObject({ name: "widget", binId: null });
@@ -620,7 +620,7 @@ export function registerUpdateManySeriesBehavior(
           select: { id: true, label: true },
         })
       ).rejects.toThrow(
-        "updateMany with 'select' could not read back one of the updated rows"
+        "updateMany with 'select' could not read back a row at its primary key."
       );
 
       // Everything rolled back, including the member that had succeeded.

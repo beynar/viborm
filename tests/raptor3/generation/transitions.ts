@@ -750,9 +750,9 @@ export function generatedTransitions(
             recipe.mode === "key-rollback"
               ? "Unique constraint violation"
               : recipe.mode === "required-depart"
-                ? "Cannot set relation 'members' because foreign key field(s) ownerId are required: rows removed from the set cannot be disconnected. Delete them instead."
+                ? "Cannot set 'members': required FK ownerId cannot be cleared."
                 : recipe.mode === "coc-set-same"
-                  ? "Cannot set relation 'members': target record was not found."
+                  ? "Cannot set 'members': target not found."
                   : // N1 (D-51): this world pinned DESIGN §6.2's veto ("Nested
                     // operation 'update' on relation 'members' depends on an
                     // earlier 'delete' target write in the same nested write.
@@ -761,7 +761,7 @@ export function generatedTransitions(
                     // order, and the update's lookup is an ordered observation
                     // of what it left: the correlated not-found the relation
                     // body registers, with nothing of the operation committed.
-                    "Cannot update relation 'members': target record was not found for this parent."
+                    "Cannot update 'members': target not found for parent."
           );
         },
       };

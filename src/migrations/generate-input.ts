@@ -8,6 +8,7 @@ import { MigrationError, VibORMErrorCode } from "../errors";
 import { errorCause } from "../errors/diagnostic-safety";
 import { snapshotExactArray, snapshotExactRecord } from "./input-boundary";
 import type { ResolveCallback } from "./types";
+import { ks } from "./v1-parse-shared";
 import type {
   GenerateV1Options,
   ManualMigrationInput,
@@ -15,50 +16,32 @@ import type {
   MigrationCheckInput,
 } from "./v1-types";
 
+const GEN_KEYS = ks(
+  "name from dryRun resolve skipValidation manualMigration lowLock adopt"
+);
+
 export function normalizeGenerateOptions(options: unknown): GenerateV1Options {
   const record = snapshotExactRecord(
     options,
-    [
-      "name",
-      "from",
-      "dryRun",
-      "resolve",
-      "skipValidation",
-      "manualMigration",
-      "lowLock",
-      "adopt",
-    ],
+    GEN_KEYS,
     "generate options",
     refuseGenerateOptions
   );
-  const {
-    name,
-    from,
-    dryRun,
-    resolve,
-    skipValidation,
-    manualMigration,
-    lowLock,
-    adopt,
-  } = record;
-  if (name !== undefined && typeof name !== "string") {
-    return refuseGenerateOptions("generate name must be a string");
-  }
-  if (from !== undefined && from !== null && typeof from !== "string") {
-    return refuseGenerateOptions("generate from must be a state id or null");
-  }
-  if (dryRun !== undefined && typeof dryRun !== "boolean") {
-    return refuseGenerateOptions("generate dryRun must be a boolean");
-  }
-  if (skipValidation !== undefined && typeof skipValidation !== "boolean") {
-    return refuseGenerateOptions("generate skipValidation must be a boolean");
-  }
-  if (lowLock !== undefined && typeof lowLock !== "boolean") {
-    return refuseGenerateOptions("generate lowLock must be a boolean");
-  }
-  if (resolve !== undefined && !isResolveCallback(resolve)) {
-    return refuseGenerateOptions("generate resolve must be a function");
-  }
+  const { name, from, resolve, manualMigration, adopt } = record;
+  if (name !== undefined && typeof name !== "string")
+    refuseGenerateOptions("generate name must be string");
+  if (from !== undefined && from !== null && typeof from !== "string")
+    refuseGenerateOptions("generate from must be string or null");
+  const optBool = (key: string): boolean | undefined => {
+    const v = record[key];
+    if (v === undefined || typeof v === "boolean") return v;
+    refuseGenerateOptions(`generate ${key} must be boolean`);
+  };
+  const dryRun = optBool("dryRun");
+  const skipValidation = optBool("skipValidation");
+  const lowLock = optBool("lowLock");
+  if (resolve !== undefined && !isResolveCallback(resolve))
+    refuseGenerateOptions("generate resolve must be function");
   return Object.freeze({
     ...(adopt === undefined ? {} : { adopt: snapshotAdopt(adopt) }),
     ...(name === undefined ? {} : { name }),

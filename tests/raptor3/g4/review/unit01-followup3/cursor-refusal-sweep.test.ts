@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
 import { both, bothOutcomes } from "../unit01-followup/world";
@@ -17,8 +18,7 @@ const ROWS = `
     (4,NULL,'d',4,4,'z',1);
 `;
 
-const SENTENCE =
-  "Cursor pagination supports direct scalar sort directions only; relation and vector-distance orderBy are not supported.";
+const SENTENCE = "Cursor requires scalar orderBy.";
 
 const agrees = (
   label: string,

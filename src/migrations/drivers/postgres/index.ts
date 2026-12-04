@@ -139,43 +139,7 @@ const PLAN_ROWS = /\brows=(\d+)/;
 const NAMESPACE_EXISTS_QUERY =
   "SELECT 1 AS present FROM pg_catalog.pg_namespace WHERE nspname = $1";
 
-const POSTGIS_PREFLIGHT_QUERY = `
-WITH postgis AS (
-  SELECT oid
-  FROM pg_catalog.pg_extension
-  WHERE extname = 'postgis'
-), required_objects(classid, objid) AS (
-  VALUES
-    ('pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid, pg_catalog.to_regtype('geometry')::pg_catalog.oid),
-    ('pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid, pg_catalog.to_regtype('geography')::pg_catalog.oid),
-    ('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, pg_catalog.to_regprocedure('st_makepoint(double precision,double precision)')::pg_catalog.oid),
-    ('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, pg_catalog.to_regprocedure('st_setsrid(geometry,integer)')::pg_catalog.oid),
-    ('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, pg_catalog.to_regprocedure('st_x(geometry)')::pg_catalog.oid),
-    ('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, pg_catalog.to_regprocedure('st_y(geometry)')::pg_catalog.oid),
-    ('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, pg_catalog.to_regprocedure('st_geomfromgeojson(text)')::pg_catalog.oid),
-    ('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, pg_catalog.to_regprocedure('st_intersects(geography,geography)')::pg_catalog.oid),
-    ('pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid, pg_catalog.to_regoperator('&&(geography,geography)')::pg_catalog.oid)
-)
-SELECT (
-  EXISTS (SELECT 1 FROM postgis)
-  AND NOT EXISTS (
-    SELECT 1
-    FROM required_objects required
-    WHERE required.objid IS NULL
-      OR NOT EXISTS (
-        SELECT 1
-        FROM pg_catalog.pg_depend dependency
-        CROSS JOIN postgis
-        WHERE dependency.classid = required.classid
-          AND dependency.objid = required.objid
-          AND dependency.objsubid = 0
-          AND dependency.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
-          AND dependency.refobjid = postgis.oid
-          AND dependency.deptype = 'e'
-      )
-  )
-) AS ready
-`;
+const POSTGIS_PREFLIGHT_QUERY = `WITH postgis AS (SELECT oid FROM pg_catalog.pg_extension WHERE extname = 'postgis'),required_objects(classid,objid) AS (VALUES ('pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regtype('geometry')::pg_catalog.oid),('pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regtype('geography')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_makepoint(double precision,double precision)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_setsrid(geometry,integer)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_x(geometry)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_y(geometry)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_geomfromgeojson(text)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_intersects(geography,geography)')::pg_catalog.oid),('pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regoperator('&&(geography,geography)')::pg_catalog.oid)) SELECT (EXISTS (SELECT 1 FROM postgis) AND NOT EXISTS (SELECT 1 FROM required_objects required WHERE required.objid IS NULL OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend dependency CROSS JOIN postgis WHERE dependency.classid = required.classid AND dependency.objid = required.objid AND dependency.objsubid = 0 AND dependency.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass AND dependency.refobjid = postgis.oid AND dependency.deptype = 'e'))) AS ready`;
 
 /** The Neki fact a bound migration driver's lock protocol already read. */
 const NEKI = new WeakMap<object, boolean>();
@@ -214,13 +178,13 @@ function nekiRefusal(
 ): MigrationError {
   const reason =
     kind === "rows"
-      ? "a statement does not see a schema change made earlier in its own transaction"
-      : "a statement cannot retype, rename or drop a column of a table created or renamed earlier in its own transaction (NK316)";
+      ? "cannot read earlier DDL in same tx"
+      : "cannot alter/drop new/renamed table columns in same tx (NK316)";
   const where = inside
-    ? `statement ${statement.position + 1} of this migration runs ${statement.words} after ${change.words} in one dispatch, which no commit can divide. Nothing ran. Put them in separate statements of the migration (one sql fragment each), or in states of their own.`
-    : `this migration runs statement ${statement.position + 1} (${statement.words}) after statement ${change.position + 1} (${change.words}). Nothing ran. apply() commits between them; this command runs them in one transaction. Put the later statement in a state of its own after the earlier one, and apply up to the earlier one first (apply({ to })).`;
+    ? `stmt ${statement.position + 1} (${statement.words}) after ${change.words} in one dispatch`
+    : `stmt ${statement.position + 1} (${statement.words}) after stmt ${change.position + 1} (${change.words})`;
   return new MigrationError(
-    `On PlanetScale's Neki, ${reason}, and ${where}`,
+    `Neki: ${reason}: ${where}.`,
     VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
     {
       meta: {
@@ -228,8 +192,8 @@ function nekiRefusal(
         feature: inside
           ? "dependent statements in one dispatch"
           : kind === "rows"
-            ? "data after schema change in one transaction"
-            : "column change of a new relation in one transaction",
+            ? "data after DDL in one tx"
+            : "column change on new relation in one tx",
       },
     }
   );
@@ -353,32 +317,9 @@ function readsAddedValue(
   return false;
 }
 
-/** Per named table of the estate's schema, what `adoptionHazards` reports. */
-const ADOPTION_HAZARDS_QUERY = `SELECT c.relname AS "table", c.relpersistence = 'u' AS unlogged,
-  c.relrowsecurity OR c.relforcerowsecurity AS "rowSecurity",
-  EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal) AS triggers,
-  EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid AND w.rulename <> '_RETURN') AS rules,
-  EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'c') AS checks,
-  EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.condeferrable) AS deferrable,
-  (SELECT string_agg('column "' || a.attname || '"', ', ' ORDER BY a.attnum) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attcollation <> 0 AND a.attcollation <> t.typcollation) AS collated
-FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = $1 AND c.relname = ANY($2::text[]) AND c.relkind IN ('r', 'p')
-ORDER BY c.relname`;
+const ADOPTION_HAZARDS_QUERY = `SELECT c.relname AS "table",c.relpersistence = 'u' AS unlogged,c.relrowsecurity OR c.relforcerowsecurity AS "rowSecurity",EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal) AS triggers,EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid AND w.rulename <> '_RETURN') AS rules,EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'c') AS checks,EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.condeferrable) AS deferrable,(SELECT string_agg('column "' || a.attname || '"',', ' ORDER BY a.attnum) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attcollation <> 0 AND a.attcollation <> t.typcollation) AS collated FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = ANY($2::text[]) AND c.relkind IN ('r','p') ORDER BY c.relname`;
 
-/**
- * The CHECK constraints of the estate's tables on a column of each named enum
- * or of its array, one row per enum and constraint. `type` is the enum as this
- * session's deparse spells it, read beside the definition so the two agree.
- */
-const ENUM_DEPENDENT_CHECKS_QUERY = `SELECT t.typname AS "enumName", c.relname AS "tableName", con.conname AS name, pg_catalog.pg_get_constraintdef(con.oid) AS definition, pg_catalog.format_type(t.oid, NULL) AS type
-FROM pg_catalog.pg_type t
-JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
-JOIN pg_catalog.pg_constraint con ON con.conrelid = c.oid AND con.contype = 'c'
-WHERE n.nspname = $1 AND t.typtype = 'e' AND t.typname = ANY($2::text[])
-  AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey) AND a.atttypid IN (t.oid, t.typarray))
-ORDER BY t.typname, c.relname, con.conname`;
+const ENUM_DEPENDENT_CHECKS_QUERY = `SELECT t.typname AS "enumName",c.relname AS "tableName",con.conname AS name,pg_catalog.pg_get_constraintdef(con.oid) AS definition,pg_catalog.format_type(t.oid,NULL) AS type FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid JOIN pg_catalog.pg_constraint con ON con.conrelid = c.oid AND con.contype = 'c' WHERE n.nspname = $1 AND t.typtype = 'e' AND t.typname = ANY($2::text[]) AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey) AND a.atttypid IN (t.oid,t.typarray)) ORDER BY t.typname,c.relname,con.conname`;
 
 /**
  * The values of an enum a deparsed definition names as constants: PostgreSQL
@@ -414,6 +355,146 @@ function enumValuesNamed(definition: string, type: string): string[] {
     cursor = end;
   }
   return [...values];
+}
+
+const pgEstateNamespace = (
+  driver: PostgresMigrationDriver
+): string | undefined =>
+  driver.target?.dialect === "postgresql" ? driver.target.namespace : undefined;
+
+function pgRequireNamespace(driver: PostgresMigrationDriver): string {
+  const namespace = pgEstateNamespace(driver);
+  if (namespace !== undefined) return namespace;
+  throw new MigrationError(
+    "PostgreSQL migration driver not bound; use getMigrationDriver(driver).",
+    VibORMErrorCode.MIGRATION_INVALID_STATE,
+    { meta: { dialect: driver.dialect } }
+  );
+}
+
+const pgQualify = (
+  driver: PostgresMigrationDriver,
+  objectName: string
+): string =>
+  renderQualifiedIdentifier(
+    (name) => driver.escapeIdentifier(name),
+    pgEstateNamespace(driver),
+    objectName
+  );
+
+function pgManagedEnumNames(context: DDLContext): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const enumDef of context.currentSchema?.enums ?? []) {
+    names.add(enumDef.name);
+  }
+  for (const operation of context.precedingOperations ?? []) {
+    if (operation.type === "createEnum") names.add(operation.enumDef.name);
+  }
+  return names;
+}
+
+function pgRenderTypeToken(
+  driver: PostgresMigrationDriver,
+  type: string,
+  context: DDLContext
+): string {
+  const isArray = type.endsWith("[]");
+  const baseType = isArray ? type.slice(0, -2) : type;
+  if (!pgManagedEnumNames(context).has(baseType)) return type;
+  const qualified = pgQualify(driver, baseType);
+  return isArray ? `${qualified}[]` : qualified;
+}
+
+const pgColList = (
+  driver: PostgresMigrationDriver,
+  columns: readonly string[]
+): string => columns.map((c) => driver.escapeIdentifier(c)).join(", ");
+
+const pgDropConstraint = (
+  driver: PostgresMigrationDriver,
+  tableName: string,
+  constraintName: string
+): string =>
+  `ALTER TABLE ${pgQualify(driver, tableName)} DROP CONSTRAINT ${driver.escapeIdentifier(constraintName)}`;
+
+const pgRawIndexComment = (
+  driver: PostgresMigrationDriver,
+  index: IndexDef
+): string =>
+  `COMMENT ON INDEX ${pgQualify(driver, index.name)} IS ${driver.escapeValue(RAW_INDEX_MARKER_PREFIX + rawIndexMarker(index))}`;
+
+function pgRawIndexStatements(
+  driver: PostgresMigrationDriver,
+  tableName: string,
+  index: IndexDef
+): string[] {
+  const rendered = renderRawIndex(index, {
+    name: driver.escapeIdentifier(index.name),
+    table: pgQualify(driver, tableName),
+    column: (column) => driver.escapeIdentifier(column),
+  });
+  refuseRawIndexStatement(
+    index,
+    rendered,
+    (text) => readExecutableStatements(text, "postgresql"),
+    ["CONCURRENTLY"]
+  );
+  return [rendered, pgRawIndexComment(driver, index)];
+}
+
+function pgProvesLockFlag(rows: readonly unknown[], key: string): boolean {
+  const row = rows[0];
+  return (
+    rows.length === 1 &&
+    typeof row === "object" &&
+    row !== null &&
+    Reflect.get(row, key) === true
+  );
+}
+
+function pgRecreatedEnumChecks(
+  op: AlterEnumOperation,
+  context: DDLContext
+): readonly EnumDependentCheck[] {
+  const checks = op.dependentChecks ?? [];
+  for (const check of checks) {
+    const removed = check.values.find((value) =>
+      op.removeValues?.includes(value)
+    );
+    if (removed !== undefined)
+      throw new MigrationError(
+        `CHECK "${check.name}" on "${check.tableName}" references removed enum "${op.enumName}" value '${removed}'; update it first.`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE,
+        {
+          meta: {
+            table: check.tableName,
+            constraint: check.name,
+            enum: op.enumName,
+            value: removed,
+          },
+        }
+      );
+    const renamed = context.precedingOperations?.some(
+      (preceding) =>
+        (preceding.type === "renameTable" &&
+          preceding.from === check.tableName) ||
+        (preceding.type === "renameColumn" &&
+          preceding.tableName === check.tableName)
+    );
+    if (renamed)
+      throw new MigrationError(
+        `CHECK "${check.name}" on "${check.tableName}" conflicts with enum "${op.enumName}" recreation after rename; push rename first.`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE,
+        {
+          meta: {
+            table: check.tableName,
+            constraint: check.name,
+            enum: op.enumName,
+          },
+        }
+      );
+  }
+  return checks;
 }
 
 export class PostgresMigrationDriver extends SqlMigrationDriver {
@@ -467,7 +548,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   ): string[] {
     return [
       ...this.generateCreateTable({ type: "createTable", table }, context),
-      `COMMENT ON TABLE ${this.qualify(table.name)} IS ${this.escapeValue(marker)}`,
+      `COMMENT ON TABLE ${pgQualify(this, table.name)} IS ${this.escapeValue(marker)}`,
     ];
   }
 
@@ -511,11 +592,11 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     context: DDLContext
   ): string[] {
     const quote = (name: string) => this.escapeIdentifier(name);
-    const fn = this.qualify(autoViewObjectName(view.name, ""));
-    const recompute = this.qualify(autoViewObjectName(view.name, "_k"));
-    const source = this.qualify(storage.source);
-    const table = this.qualify(view.name);
-    const body = this.qualify(autoViewBodyName(view.name));
+    const fn = pgQualify(this, autoViewObjectName(view.name, ""));
+    const recompute = pgQualify(this, autoViewObjectName(view.name, "_k"));
+    const source = pgQualify(this, storage.source);
+    const table = pgQualify(this, view.name);
+    const body = pgQualify(this, autoViewBodyName(view.name));
     const columns = this.autoViewColumns(storage);
     const width = storage.key.length;
     const types = storage.key.map((column) =>
@@ -599,15 +680,14 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     ];
   }
 
-  /** A trigger is named on its table; a function by its name alone, which is its view's. */
   protected override dropAutoViewObject(
     object: AutoViewObject,
     context: DDLContext
   ): string {
     if (object.kind === "trigger")
-      return `DROP TRIGGER IF EXISTS ${this.escapeIdentifier(object.name)} ON ${this.qualify(object.table!)}`;
+      return `DROP TRIGGER IF EXISTS ${this.escapeIdentifier(object.name)} ON ${pgQualify(this, object.table!)}`;
     if (object.kind === "function")
-      return `DROP FUNCTION IF EXISTS ${this.qualify(object.name)}`;
+      return `DROP FUNCTION IF EXISTS ${pgQualify(this, object.name)}`;
     return super.dropAutoViewObject(object, context);
   }
   readonly driverName = "postgresql";
@@ -622,145 +702,15 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     introspectionReadsConstraintNames: true,
   };
 
-  // ===========================================================================
-  // ESTATE QUALIFICATION
-  // ===========================================================================
-
-  /**
-   * The schema this estate's persistent objects are named with, or undefined
-   * on the REGISTERED singleton, which is bound to no estate.
-   *
-   * ONE source: the estate target. `this.namespace` holds the same string for
-   * a PostgreSQL estate — `getMigrationDriver` reads both from the same
-   * adapter, and the estate gate refuses a schema that is not this
-   * one — so reading exactly one of them is what keeps the two from ever being
-   * asked to disagree.
-   *
-   * `DDLContext.destination` does not enter: §3.4 binds GENERATED PostgreSQL
-   * SQL to the configured schema for the same reason live SQL is bound, so an
-   * artifact and a live statement in one estate name one schema. That is the
-   * dialect difference from MySQL, whose artifacts stay database-relative.
-   *
-   * The dialect comparison is the union narrowing `MigrationTarget` requires
-   * before `namespace` is readable at all, not a second check on top of the
-   * registry's: a PostgreSQL implementation is only ever bound to a PostgreSQL
-   * target.
-   */
-  private estateNamespace(): string | undefined {
-    const target = this.target;
-    return target?.dialect === "postgresql" ? target.namespace : undefined;
-  }
-
-  /**
-   * The estate schema where a statement cannot be written without one.
-   *
-   * A catalog predicate and a schema-scoped inventory have no unqualified
-   * reading: with no schema operand they answer for every schema in the
-   * database, and any default answers for a schema nothing proved. DDL text is
-   * the opposite case and renders unqualified off an unbound singleton (see
-   * {@link qualify}).
-   */
-  private requireEstateNamespace(): string {
-    const namespace = this.estateNamespace();
-    if (namespace === undefined) {
-      throw new MigrationError(
-        "This PostgreSQL migration driver is not bound to an estate, so it has no schema to read the catalog for. " +
-          "Reach the driver through `getMigrationDriver(driver)`, which binds the adapter's namespace, instead of the registered singleton.",
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { dialect: this.dialect } }
-      );
-    }
-    return namespace;
-  }
-
-  /**
-   * `"schema"."object"` — the one qualified spelling, through the one shared
-   * primitive, with this driver's own quoter (§2.2, N11).
-   *
-   * An unbound singleton renders `"object"`: it is the dialect's renderer with
-   * no estate behind it, and every shipped path reaches a bound view because
-   * `getMigrationDriver` refuses a PostgreSQL adapter that declares no
-   * namespace. Qualification is never composed by hand anywhere in this file.
-   */
-  private qualify(objectName: string): string {
-    return renderQualifiedIdentifier(
-      (name) => this.escapeIdentifier(name),
-      this.estateNamespace(),
-      objectName
-    );
-  }
-
   /** A table position is qualified like any object, whatever the destination. */
   protected override tableRef(tableName: string): string {
-    return this.qualify(tableName);
+    return pgQualify(this, tableName);
   }
 
-  /**
-   * The enum types this DDL batch may name as a column type.
-   *
-   * Membership is the ONLY thing that qualifies a column's type token, which is
-   * what replaced the `_enum` suffix guess: an explicitly named enum such as
-   * `state` is no less managed, and an arbitrary type token cannot prove enum
-   * ownership. The set is the introspected schema's enums plus the enums the
-   * operations already emitted in this batch have created — a table created
-   * beside its own new enum must qualify that enum's name.
-   *
-   * A `dropEnum` earlier in the batch is deliberately not subtracted: a column
-   * type naming a type this batch already dropped is a broken batch either way,
-   * and the subtraction would silently UNqualify the very statements that run
-   * before the drop.
-   *
-   * A createEnum introduces a name; alterEnum keeps an existing name from the
-   * snapshot. Enum replacement runs before dependent columns, so its full
-   * ordered value set and defaults are ready for those subsequent changes.
-   */
-  private managedEnumNames(context: DDLContext): ReadonlySet<string> {
-    const names = new Set<string>();
-    for (const enumDef of context.currentSchema?.enums ?? []) {
-      names.add(enumDef.name);
-    }
-    for (const operation of context.precedingOperations ?? []) {
-      if (operation.type === "createEnum") {
-        names.add(operation.enumDef.name);
-      }
-    }
-    return names;
-  }
-
-  /**
-   * A column type token, qualified when it names a managed enum.
-   *
-   * Built-in types and the adapter-supported extension spellings (`vector(3)`,
-   * `geometry(Point,4326)`) pass through untouched: they are provider objects
-   * resolved through `search_path`, not estate objects, and prefixing every
-   * type token would break them.
-   */
-  private renderTypeToken(type: string, context: DDLContext): string {
-    const isArray = type.endsWith("[]");
-    const baseType = isArray ? type.slice(0, -2) : type;
-    if (!this.managedEnumNames(context).has(baseType)) {
-      return type;
-    }
-    const qualified = this.qualify(baseType);
-    return isArray ? `${qualified}[]` : qualified;
-  }
-
-  // ===========================================================================
-  // INTROSPECTION
-  // ===========================================================================
-
-  /**
-   * Reads the estate's schema, and nothing else's.
-   *
-   * The namespace proof runs FIRST and here rather than at every caller: this
-   * is the one inventory every catalog-driven path goes through (public
-   * `introspect`, push including dry-run, and force-reset), and a configured
-   * but absent schema must not be published as an empty database.
-   */
   async introspect(executeRaw: RawExecutor): Promise<SchemaSnapshot> {
     await this.proveNamespaceExists(executeRaw);
     return await introspectPostgresSchema(executeRaw, {
-      namespace: this.requireEstateNamespace(),
+      namespace: pgRequireNamespace(this),
       tables: this.target?.tables,
       admittedExtensionTypes: admittedExtensionTypes(this.executionDriver),
     });
@@ -802,7 +752,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       deferrable: boolean;
       collated: string | null;
     }>(ADOPTION_HAZARDS_QUERY, [
-      this.requireEstateNamespace(),
+      pgRequireNamespace(this),
       arrayLiteralText(tables),
     ]);
     return rows.flatMap((row) =>
@@ -874,14 +824,14 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         const operation = operations.join(" and ");
         // T5b: a validation alone has a step form that blocks no write.
         const steps = operations.every((name) => name.endsWith(" validation"))
-          ? " Or add the constraint NOT VALID and validate it (VALIDATE CONSTRAINT) in a later migration: neither step blocks writes. generate({ lowLock: true }) does this for foreign keys."
+          ? " Or use generate({ lowLock: true })."
           : "";
         const size =
           estimate === undefined
-            ? `whose row estimate ${explain} did not report (${JSON.stringify(line)}), so limits.largeTableRows (${largeTableRows}) cannot admit it`
-            : `which the planner estimates at ${estimate} rows, above limits.largeTableRows (${largeTableRows})`;
+            ? `unestimated (${JSON.stringify(line)})`
+            : `~${estimate} rows`;
         throw new MigrationError(
-          `This migration runs a ${operation} on ${table}, ${size}. It rewrites or scans the whole table while holding a lock that blocks it, longer than a request should wait. Nothing ran: the schema and data are unchanged. Run it outside the request with a client whose largeTableRows is higher, or 0 for no limit.${steps}`,
+          `Blocked ${operation} on ${table} (${size} > largeTableRows ${largeTableRows}); nothing ran.${steps}`,
           VibORMErrorCode.MIGRATION_INVALID_STATE,
           {
             meta: { table, operation, feature: "large table rewrite" },
@@ -903,20 +853,19 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         !this.executionDriver?.adapter.capabilities.supportsVector
       )
         throw new MigrationError(
-          "This migration requires pgvector support. Construct the PostgreSQL driver with pgvector: true and install the vector extension before applying it. VibORM never installs it.",
+          "pgvector required: enable pgvector: true.",
           VibORMErrorCode.DRIVER_NOT_SUPPORTED,
           { meta: { dialect: this.dialect, feature: "vector" } }
         );
       if (
         snapshots.some(snapshotUsesGeoPoint) &&
         !this.executionDriver?.adapter.geoPoint
-      ) {
+      )
         throw new MigrationError(
-          "This migration requires PostGIS GeoPoint support, but the bound PostgreSQL adapter has no GeoPoint protocol. Construct the driver with `postgis: true` and ensure PostGIS is installed before applying it.",
+          "PostGIS required: enable postgis: true.",
           VibORMErrorCode.DRIVER_NOT_SUPPORTED,
           { meta: { dialect: this.dialect, feature: "GeoPoint" } }
         );
-      }
       const declaredNames = [
         ...new Set(
           snapshots.flatMap((snapshot) => [
@@ -933,7 +882,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
           comment: string | null;
         }>(
           `SELECT relation.relname AS name, relation.relkind AS kind, CASE WHEN relation.relkind IN ('v','m') THEN pg_catalog.pg_get_viewdef(relation.oid) END AS definition, pg_catalog.obj_description(relation.oid, 'pg_class') AS comment FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace WHERE namespace.nspname=$1 AND relation.relkind IN ('r','p','f','v','m') AND relation.relname=ANY($2::text[])`,
-          [this.requireEstateNamespace(), arrayLiteralText(declaredNames)]
+          [pgRequireNamespace(this), arrayLiteralText(declaredNames)]
         );
         refuseRelationCollision(
           "PostgreSQL",
@@ -960,7 +909,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         );
         if (proof.rows.length !== 1 || proof.rows[0]?.ready !== true)
           throw new MigrationError(
-            "pgvector preflight did not prove every required visible extension-owned vector type. Install the vector extension before migration effects; VibORM never installs it.",
+            "pgvector preflight failed: install the vector extension.",
             VibORMErrorCode.MIGRATION_INVALID_STATE,
             { meta: { dialect: this.dialect, feature: "vector" } }
           );
@@ -978,12 +927,12 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         const number = Number(version.rows[0]?.version);
         if (needsAuto && (!Number.isInteger(number) || number < 140_000))
           throw new MigrationError(
-            "PostgreSQL views kept by triggers require server_version_num >= 140000 (PostgreSQL 14 or later)",
+            "PostgreSQL auto views require PG 14+ (server_version_num >= 140000).",
             VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
           );
         if (needsEnum && (!Number.isInteger(number) || number < 120_000))
           throw new MigrationError(
-            "PostgreSQL enum migrations require server_version_num >= 120000 for transactional enum safety",
+            "PostgreSQL enum migrations require PG 12+ (server_version_num >= 120000).",
             VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
           );
       }
@@ -994,7 +943,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
           .rows;
       } catch (failure) {
         throw new MigrationError(
-          "PostGIS GeoPoint preflight could not prove the required extension, types, and functions before migration effects.",
+          "PostGIS preflight query failed.",
           VibORMErrorCode.MIGRATION_INVALID_STATE,
           {
             cause: errorCause(failure),
@@ -1008,7 +957,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       }
       if (rows.length !== 1 || rows[0]?.ready !== true) {
         throw new MigrationError(
-          "PostGIS GeoPoint preflight did not prove the required extension, visible types, and exact function signatures. VibORM never installs PostGIS.",
+          "PostGIS preflight failed: install PostGIS.",
           VibORMErrorCode.MIGRATION_INVALID_STATE,
           { meta: { dialect: this.dialect, feature: "GeoPoint" } }
         );
@@ -1017,7 +966,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     } catch (failure) {
       if (failure instanceof MigrationError) throw failure;
       throw new MigrationError(
-        "PostgreSQL schema preflight could not prove the required catalog facts before migration effects.",
+        "PostgreSQL schema preflight failed.",
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         {
           cause: errorCause(failure),
@@ -1040,27 +989,20 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
    * relation alike as `42P01`.
    */
   override async proveNamespaceExists(executeRaw: RawExecutor): Promise<void> {
-    const namespace = this.requireEstateNamespace();
+    const namespace = pgRequireNamespace(this);
     const { rows } = await executeRaw<{ present: number }>(
       NAMESPACE_EXISTS_QUERY,
       [namespace]
     );
     if (rows.length === 0) {
-      // The schema is named in the message AND on the allowlist's `namespace`
-      // key (`src/errors/diagnostics.ts`), so a caller can read which estate
-      // was missing without parsing prose.
       throw new MigrationError(
-        `The configured PostgreSQL schema "${namespace}" does not exist. ` +
-          "VibORM never creates or drops a schema: create it (or fix the configured `namespace`) before running migrations.",
+        `PostgreSQL schema "${namespace}" does not exist; create it or fix namespace.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         { meta: { dialect: this.dialect, driver: this.driverName, namespace } }
       );
     }
   }
 
-  // PostgreSQL deparses an index predicate rather than storing the statement,
-  // so the declared spelling and the introspected one never match on their own
-  // (Decision 7.4). The other dialects have no such gap and leave this unset.
   override canonicalizeIndexPredicates(
     tableName: string,
     predicates: readonly string[],
@@ -1068,8 +1010,8 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     executeBatch?: BatchExecutor
   ): Promise<ReadonlyArray<string | undefined>> {
     return canonicalizeIndexPredicates(
-      this.requireEstateNamespace(),
-      this.qualify(tableName),
+      pgRequireNamespace(this),
+      pgQualify(this, tableName),
       predicates,
       executeRaw,
       executeBatch
@@ -1302,8 +1244,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
 
       if (!serialType) {
         throw new MigrationError(
-          "PostgreSQL auto-increment (SERIAL) requires an integer type (INTEGER, BIGINT, SMALLINT). " +
-            `Column "${column.name}" has type "${column.type}" which is not compatible with auto-increment.`,
+          `PostgreSQL SERIAL requires INTEGER/BIGINT/SMALLINT; column "${column.name}" has type "${column.type}".`,
           VibORMErrorCode.INVALID_INPUT,
           {
             meta: {
@@ -1322,12 +1263,8 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     // exactly like a table; its array form takes the same prefix. Everything
     // else — built-ins and the adapter-supported extension spellings — is a
     // provider object and passes through.
-    return this.renderTypeToken(column.type, context);
+    return pgRenderTypeToken(this, column.type, context);
   }
-
-  // ===========================================================================
-  // DDL GENERATION - Table Operations
-  // ===========================================================================
 
   generateCreateTable(
     op: CreateTableOperation,
@@ -1339,47 +1276,35 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     );
 
     if (table.primaryKey) {
-      const pkCols = table.primaryKey.columns
-        .map((c) => this.escapeIdentifier(c))
-        .join(", ");
       const pkName = `CONSTRAINT ${this.escapeIdentifier(this.generatedPrimaryKeyName(table.name, table.primaryKey.name))} `;
-      columnDefs.push(`${pkName}PRIMARY KEY (${pkCols})`);
+      columnDefs.push(
+        `${pkName}PRIMARY KEY (${pgColList(this, table.primaryKey.columns)})`
+      );
     }
 
     for (const uq of table.uniqueConstraints) {
-      const uqCols = uq.columns.map((c) => this.escapeIdentifier(c)).join(", ");
       columnDefs.push(
-        `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${uqCols})`
+        `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${pgColList(this, uq.columns)})`
       );
     }
 
-    const sql = `CREATE TABLE ${this.qualify(table.name)} (\n  ${columnDefs.join(",\n  ")}\n)`;
-
-    const statements = [sql];
+    const statements = [
+      `CREATE TABLE ${pgQualify(this, table.name)} (\n  ${columnDefs.join(",\n  ")}\n)`,
+    ];
 
     for (const idx of table.indexes) {
-      statements.push(
-        ...[
-          this.generateCreateIndex(
-            {
-              type: "createIndex",
-              tableName: table.name,
-              index: idx,
-            },
-            context
-          ),
-        ].flat()
+      const created = this.generateCreateIndex(
+        { type: "createIndex", tableName: table.name, index: idx },
+        context
       );
+      if (typeof created === "string") statements.push(created);
+      else statements.push(...created);
     }
 
     for (const fk of table.foreignKeys) {
       statements.push(
         this.generateAddForeignKey(
-          {
-            type: "addForeignKey",
-            tableName: table.name,
-            fk,
-          },
+          { type: "addForeignKey", tableName: table.name, fk },
           context
         )
       );
@@ -1388,25 +1313,12 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     return statements;
   }
 
-  /**
-   * No `CASCADE` (§6.1). It dropped views, foreign keys and dependants in OTHER
-   * schemas even though the enumeration behind this operation only ever
-   * selected one, which made the namespace a filter instead of a boundary. The
-   * foreign keys inside the program are materialized as explicit
-   * `dropForeignKey` operations that sort ahead of every table drop
-   * (`materializeDroppedTableForeignKeys`), and anything left is a dependency
-   * this estate does not own: PostgreSQL's default `RESTRICT` then aborts the
-   * transaction instead of deleting it.
-   */
   generateDropTable(op: DropTableOperation, _context: DDLContext): string {
-    return `DROP TABLE ${this.qualify(op.tableName)}`;
+    return `DROP TABLE ${pgQualify(this, op.tableName)}`;
   }
 
-  // `RENAME TO` takes ONE unqualified identifier: PostgreSQL renames the table
-  // inside its own schema, and a qualified new name is a syntax error, not a
-  // move (§4.1).
   generateRenameTable(op: RenameTableOperation, _context: DDLContext): string {
-    return `ALTER TABLE ${this.qualify(op.from)} RENAME TO ${this.escapeIdentifier(op.to)}`;
+    return `ALTER TABLE ${pgQualify(this, op.from)} RENAME TO ${this.escapeIdentifier(op.to)}`;
   }
 
   protected override renameDerivedNames(
@@ -1415,8 +1327,8 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   ): string[] {
     return [...renames].map(([from, { kind, to }]) =>
       kind === "constraint"
-        ? `ALTER TABLE ${this.qualify(owner)} RENAME CONSTRAINT ${this.escapeIdentifier(from)} TO ${this.escapeIdentifier(to)}`
-        : `ALTER ${kind === "type" ? "TYPE" : "INDEX"} ${this.qualify(from)} RENAME TO ${this.escapeIdentifier(to)}`
+        ? `ALTER TABLE ${pgQualify(this, owner)} RENAME CONSTRAINT ${this.escapeIdentifier(from)} TO ${this.escapeIdentifier(to)}`
+        : `ALTER ${kind === "type" ? "TYPE" : "INDEX"} ${pgQualify(this, from)} RENAME TO ${this.escapeIdentifier(to)}`
     );
   }
 
@@ -1425,17 +1337,13 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     return name || derivedMigrationName(`${tableName}_pkey`);
   }
 
-  // ===========================================================================
-  // DDL GENERATION - Column Operations
-  // ===========================================================================
-
   generateAddColumn(op: AddColumnOperation, context: DDLContext): string {
     const colDef = this.generateColumnDef(op.column, context);
-    return `ALTER TABLE ${this.qualify(op.tableName)} ADD COLUMN ${colDef}`;
+    return `ALTER TABLE ${pgQualify(this, op.tableName)} ADD COLUMN ${colDef}`;
   }
 
   generateDropColumn(op: DropColumnOperation, _context: DDLContext): string {
-    return `ALTER TABLE ${this.qualify(op.tableName)} DROP COLUMN ${this.escapeIdentifier(op.columnName)}`;
+    return `ALTER TABLE ${pgQualify(this, op.tableName)} DROP COLUMN ${this.escapeIdentifier(op.columnName)}`;
   }
 
   generateRenameColumn(
@@ -1443,10 +1351,9 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     context: DDLContext
   ): string[] {
     return [
-      `ALTER TABLE ${this.qualify(op.tableName)} RENAME COLUMN ${this.escapeIdentifier(op.from)} TO ${this.escapeIdentifier(op.to)}`,
-      // The index follows the column; its marker is written again.
+      `ALTER TABLE ${pgQualify(this, op.tableName)} RENAME COLUMN ${this.escapeIdentifier(op.from)} TO ${this.escapeIdentifier(op.to)}`,
       ...this.rawIndexesRenamedBy(op, context).map((index) =>
-        this.rawIndexComment(index)
+        pgRawIndexComment(this, index)
       ),
     ];
   }
@@ -1457,269 +1364,153 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   ): readonly string[] {
     const { tableName, columnName, from, to } = op;
     const statements: string[] = [];
-    const table = this.qualify(tableName);
+    const table = pgQualify(this, tableName);
     const col = this.escapeIdentifier(columnName);
+    const alter = `ALTER TABLE ${table} ALTER COLUMN ${col}`;
 
-    // A decimal descriptor change is VALIDATED BEFORE the type moves, and the
-    // proof stays live across it. `ALTER TYPE numeric(p,s) USING c::numeric(p,s)`
-    // on its own ROUNDS a value with too many fractional digits — silently
-    // rewriting stored data, which §7.3 forbids outright ("No descriptor change
-    // rounds existing data"). The constraint refuses those rows instead, before
-    // any DDL runs, and because it is only dropped afterwards no concurrent
-    // write can land an unrepresentable value while the conversion is in
-    // flight. The whole sequence is one transaction on PostgreSQL, so a
-    // refusal takes the validation, the DDL and the metadata back together.
-    //
-    // The TARGET domain alone is the whole predicate — `c = c::numeric(p,s)`
-    // says "this value survives the conversion unchanged" without consulting
-    // where it came from. So an unconstrained `numeric` adopted by a declared
-    // descriptor is validated exactly like a descriptor-to-descriptor change;
-    // skipping it there was the one path on which the `USING` cast still
-    // rounded.
     const conversion = decimalConversionRequired(from, to);
+    let decimalConstraint: string | undefined;
     if (conversion && to.decimal) {
-      const targetType = this.renderTypeToken(to.type, context);
-      const constraint = this.escapeIdentifier(
+      const targetType = pgRenderTypeToken(this, to.type, context);
+      decimalConstraint = this.escapeIdentifier(
         decimalConversionConstraintName(
           targetType.endsWith("[]") ? "list" : "scalar",
           to.decimal
         )
       );
-      // The migration owner's table lock, taken inside the transaction the
-      // executor already opened (§7.4): it makes the validation and the type
-      // change one lock acquisition rather than two, so nothing interleaves
-      // between the row the constraint proved and the row the cast reads.
-      statements.push(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
       statements.push(
-        `ALTER TABLE ${table} ADD CONSTRAINT ${constraint} CHECK (${postgresDecimalFitsCheck(col, targetType)})`
+        `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`,
+        `ALTER TABLE ${table} ADD CONSTRAINT ${decimalConstraint} CHECK (${postgresDecimalFitsCheck(col, targetType)})`
       );
     }
 
     if (from.type !== to.type) {
-      if (from.default !== undefined) {
-        statements.push(
-          `ALTER TABLE ${table} ALTER COLUMN ${col} DROP DEFAULT`
-        );
-      }
-      // The new type is a column type token like any other, so a managed enum
-      // is qualified here too — in BOTH positions, since the `USING` cast names
-      // the same type the column is being changed to.
-      const newType = this.renderTypeToken(to.type, context);
-      // text → uuid is the ONE identifier conversion a dialect performs on its
-      // own, and the only one whose failure is per-row rather than structural.
-      // The guard changes no outcome — the cast below refuses the same estate —
-      // it replaces "invalid input syntax for type uuid" with the count and the
-      // two routes, before the transaction is spent.
+      if (from.default !== undefined) statements.push(`${alter} DROP DEFAULT`);
+      const newType = pgRenderTypeToken(this, to.type, context);
       if (isPostgresTextToUuid(from.type, newType)) {
         statements.push(postgresTextToUuidGuard(table, col));
       }
       const fromBase = from.type.endsWith("[]")
         ? from.type.slice(0, -2)
         : from.type;
-      const throughText = this.managedEnumNames(context).has(fromBase)
+      const throughText = pgManagedEnumNames(context).has(fromBase)
         ? `::text${from.type.endsWith("[]") ? "[]" : ""}`
         : "";
       statements.push(
-        `ALTER TABLE ${table} ALTER COLUMN ${col} TYPE ${newType} USING ${col}${throughText}::${newType}`
+        `${alter} TYPE ${newType} USING ${col}${throughText}::${newType}`
       );
     }
 
     if (from.nullable !== to.nullable) {
-      if (to.nullable) {
-        statements.push(
-          `ALTER TABLE ${table} ALTER COLUMN ${col} DROP NOT NULL`
-        );
-      } else {
-        statements.push(
-          `ALTER TABLE ${table} ALTER COLUMN ${col} SET NOT NULL`
-        );
-      }
+      statements.push(`${alter} ${to.nullable ? "DROP" : "SET"} NOT NULL`);
     }
 
     if (
       from.default !== to.default ||
       (from.type !== to.type && from.default !== undefined)
     ) {
-      if (to.default === undefined) {
-        statements.push(
-          `ALTER TABLE ${table} ALTER COLUMN ${col} DROP DEFAULT`
-        );
-      } else {
-        statements.push(
-          `ALTER TABLE ${table} ALTER COLUMN ${col} SET DEFAULT ${to.default}`
-        );
-      }
+      statements.push(
+        to.default === undefined
+          ? `${alter} DROP DEFAULT`
+          : `${alter} SET DEFAULT ${to.default}`
+      );
     }
 
-    if (conversion && to.decimal) {
-      const targetType = this.renderTypeToken(to.type, context);
+    if (decimalConstraint) {
       statements.push(
-        `ALTER TABLE ${table} DROP CONSTRAINT ${this.escapeIdentifier(decimalConversionConstraintName(targetType.endsWith("[]") ? "list" : "scalar", to.decimal))}`
+        `ALTER TABLE ${table} DROP CONSTRAINT ${decimalConstraint}`
       );
     }
 
     return statements;
   }
 
-  // ===========================================================================
-  // DDL GENERATION - Index Operations
-  // ===========================================================================
-
-  // A low-lock build (T5b) runs CONCURRENTLY: writes keep flowing while it
-  // reads the table, and an interrupted one leaves the index INVALID for
-  // `resolve` to repair.
   generateCreateIndex(
     op: CreateIndexOperation,
     context: LowLockContext
   ): string | string[] {
     const { tableName, index } = op;
-    if (index.raw) return this.rawIndexStatements(tableName, index);
+    if (index.raw) return pgRawIndexStatements(this, tableName, index);
     const physicalType = index.type === "spatial" ? "gist" : index.type;
-
-    // Validate index type against capabilities
     this.validateIndexType(physicalType, index.name);
 
     const unique = index.unique ? "UNIQUE " : "";
     const indexType = physicalType ? `USING ${physicalType} ` : "";
-    const cols = index.columns.map((c) => this.escapeIdentifier(c)).join(", ");
     const where = index.where ? ` WHERE ${index.where}` : "";
-    // PostgreSQL does not allow a schema on the index name in CREATE INDEX —
-    // the index is created in the target table's schema, which is why the
-    // TABLE carries the qualification and the index name is one identifier.
     const concurrently = context.lowLock === "add" ? " CONCURRENTLY" : "";
-    return `CREATE ${unique}INDEX${concurrently} ${this.escapeIdentifier(index.name)} ON ${this.qualify(tableName)} ${indexType}(${cols})${where}`;
+    return `CREATE ${unique}INDEX${concurrently} ${this.escapeIdentifier(index.name)} ON ${pgQualify(this, tableName)} ${indexType}(${pgColList(this, index.columns)})${where}`;
   }
 
-  /**
-   * A raw index's text, then its marker as the index's comment, in a statement
-   * of its own: `rawIndexMarkerProbe` proves it on a stepwise run.
-   */
-  private rawIndexStatements(tableName: string, index: IndexDef): string[] {
-    const rendered = renderRawIndex(index, {
-      name: this.escapeIdentifier(index.name),
-      table: this.qualify(tableName),
-      column: (column) => this.escapeIdentifier(column),
-    });
-    refuseRawIndexStatement(
-      index,
-      rendered,
-      (text) => readExecutableStatements(text, "postgresql"),
-      ["CONCURRENTLY"]
-    );
-    return [rendered, this.rawIndexComment(index)];
-  }
-
-  /** The statement that writes a raw index's marker as its comment. */
-  private rawIndexComment(index: IndexDef): string {
-    return `COMMENT ON INDEX ${this.qualify(index.name)} IS ${this.escapeValue(RAW_INDEX_MARKER_PREFIX + rawIndexMarker(index))}`;
-  }
-
-  // DROP INDEX names the index itself, which lives in a schema and takes one
-  // (§4.1) — the mirror of CREATE INDEX above.
   generateDropIndex(op: DropIndexOperation, _context: DDLContext): string {
-    return `DROP INDEX ${this.qualify(op.indexName)}`;
+    return `DROP INDEX ${pgQualify(this, op.indexName)}`;
   }
 
-  // ===========================================================================
-  // DDL GENERATION - Foreign Key Operations
-  // ===========================================================================
-
-  // A low-lock key (T5b) is added NOT VALID, which checks new rows only and
-  // scans nothing, and validated by a later commit, whose scan blocks no write.
   generateAddForeignKey(
     op: AddForeignKeyOperation,
     context: LowLockContext
   ): string {
     const { tableName, fk } = op;
     if (context.lowLock === "validate") {
-      return `ALTER TABLE ${this.qualify(tableName)} VALIDATE CONSTRAINT ${this.escapeIdentifier(fk.name)}`;
+      return `ALTER TABLE ${pgQualify(this, tableName)} VALIDATE CONSTRAINT ${this.escapeIdentifier(fk.name)}`;
     }
-    const cols = fk.columns.map((c) => this.escapeIdentifier(c)).join(", ");
-    const refCols = fk.referencedColumns
-      .map((c) => this.escapeIdentifier(c))
-      .join(", ");
     const onDelete = fk.onDelete
       ? ` ON DELETE ${this.formatReferentialAction(fk.onDelete)}`
       : "";
     const onUpdate = fk.onUpdate
       ? ` ON UPDATE ${this.formatReferentialAction(fk.onUpdate)}`
       : "";
-    // Both TABLE positions are qualified — the owner and the reference target.
-    // A bare `REFERENCES` target resolves through `search_path` and would let
-    // one estate's constraint point at another schema's table.
     const notValid = context.lowLock === "add" ? " NOT VALID" : "";
-    return `ALTER TABLE ${this.qualify(tableName)} ADD CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${cols}) REFERENCES ${this.qualify(fk.referencedTable)} (${refCols})${onDelete}${onUpdate}${notValid}`;
+    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${pgColList(this, fk.columns)}) REFERENCES ${pgQualify(this, fk.referencedTable)} (${pgColList(this, fk.referencedColumns)})${onDelete}${onUpdate}${notValid}`;
   }
 
   generateDropForeignKey(
     op: DropForeignKeyOperation,
     _context: DDLContext
   ): string {
-    return `ALTER TABLE ${this.qualify(op.tableName)} DROP CONSTRAINT ${this.escapeIdentifier(op.fkName)}`;
+    return pgDropConstraint(this, op.tableName, op.fkName);
   }
-
-  // ===========================================================================
-  // DDL GENERATION - Unique Constraint Operations
-  // ===========================================================================
 
   generateAddUniqueConstraint(
     op: AddUniqueConstraintOperation,
     _context: DDLContext
   ): string {
     const { tableName, constraint } = op;
-    const cols = constraint.columns
-      .map((c) => this.escapeIdentifier(c))
-      .join(", ");
-    return `ALTER TABLE ${this.qualify(tableName)} ADD CONSTRAINT ${this.escapeIdentifier(constraint.name)} UNIQUE (${cols})`;
+    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${this.escapeIdentifier(constraint.name)} UNIQUE (${pgColList(this, constraint.columns)})`;
   }
 
   generateDropUniqueConstraint(
     op: DropUniqueConstraintOperation,
     _context: DDLContext
   ): string {
-    return `ALTER TABLE ${this.qualify(op.tableName)} DROP CONSTRAINT ${this.escapeIdentifier(op.constraintName)}`;
+    return pgDropConstraint(this, op.tableName, op.constraintName);
   }
-
-  // ===========================================================================
-  // DDL GENERATION - Primary Key Operations
-  // ===========================================================================
 
   generateAddPrimaryKey(
     op: AddPrimaryKeyOperation,
     _context: DDLContext
   ): string {
     const { tableName, primaryKey } = op;
-    const cols = primaryKey.columns
-      .map((c) => this.escapeIdentifier(c))
-      .join(", ");
     const name = this.escapeIdentifier(
       this.generatedPrimaryKeyName(tableName, primaryKey.name)
     );
-    return `ALTER TABLE ${this.qualify(tableName)} ADD CONSTRAINT ${name} PRIMARY KEY (${cols})`;
+    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${name} PRIMARY KEY (${pgColList(this, primaryKey.columns)})`;
   }
 
   generateDropPrimaryKey(
     op: DropPrimaryKeyOperation,
     _context: DDLContext
   ): string {
-    return `ALTER TABLE ${this.qualify(op.tableName)} DROP CONSTRAINT ${this.escapeIdentifier(op.constraintName)}`;
+    return pgDropConstraint(this, op.tableName, op.constraintName);
   }
 
-  // ===========================================================================
-  // DDL GENERATION - Enum Operations
-  // ===========================================================================
-
-  // An enum OPERATION names an ORM-managed enum by construction, so its type
-  // name is qualified unconditionally — the managed-enum SET exists only to
-  // decide whether a COLUMN's type token happens to name one.
   generateCreateEnum(op: CreateEnumOperation, _context: DDLContext): string {
     const { enumDef } = op;
     const values = enumDef.values.map((v) => this.escapeValue(v)).join(", ");
-    return `CREATE TYPE ${this.qualify(enumDef.name)} AS ENUM (${values})`;
+    return `CREATE TYPE ${pgQualify(this, enumDef.name)} AS ENUM (${values})`;
   }
 
   generateDropEnum(op: DropEnumOperation, _context: DDLContext): string {
-    return `DROP TYPE ${this.qualify(op.enumName)}`;
+    return `DROP TYPE ${pgQualify(this, op.enumName)}`;
   }
 
   // ===========================================================================
@@ -1795,55 +1586,25 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     return `pg_try_advisory_xact_lock(${lockId})`;
   }
 
-  /** A lock try, or the batch's loop: only boolean true proves ownership. */
   override provesLockAcquired(rows: readonly unknown[]): boolean {
-    const row = rows[0];
-    return (
-      rows.length === 1 &&
-      typeof row === "object" &&
-      row !== null &&
-      Reflect.get(row, "acquired") === true
-    );
+    return pgProvesLockFlag(rows, "acquired");
   }
 
-  /**
-   * `pg_advisory_unlock` returns a real boolean: `true` when this session held
-   * the lock and released it, `false` when it never held it. Only one boolean
-   * `true` proves the release; `false`, a missing row, extra rows, or anything
-   * that is not a boolean leaves the session holding a lock nobody will free.
-   */
   override provesLockReleased(rows: readonly unknown[]): boolean {
-    if (rows.length !== 1) {
-      return false;
-    }
-    const row = rows[0];
-    if (typeof row !== "object" || row === null) {
-      return false;
-    }
-    return Reflect.get(row, "released") === true;
+    return pgProvesLockFlag(rows, "released");
   }
 
-  // ===========================================================================
-  // SCHEMA INTROSPECTION HELPERS
-  // ===========================================================================
-
-  // Both inventories BIND the schema: they are the reads that decide what a
-  // reset drops, and §4.2 admits no interpolated catalog operand.
   generateInventoryTables(): { sql: string; params: unknown[] } {
     return {
       sql: POSTGRES_MANAGED_TABLE_NAMES_QUERY,
-      params: [this.requireEstateNamespace()],
+      params: [pgRequireNamespace(this)],
     };
   }
 
   generateInventoryEnums(): { sql: string; params: unknown[] } | null {
     return {
-      sql: `SELECT t.typname AS name
-      FROM pg_type t
-      JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-      WHERE t.typtype = 'e' AND n.nspname = $1
-      ORDER BY t.typname`,
-      params: [this.requireEstateNamespace()],
+      sql: "SELECT t.typname AS name FROM pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace WHERE t.typtype = 'e' AND n.nspname = $1 ORDER BY t.typname",
+      params: [pgRequireNamespace(this)],
     };
   }
 
@@ -1860,7 +1621,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       definition: string;
       type: string;
     }>(ENUM_DEPENDENT_CHECKS_QUERY, [
-      this.requireEstateNamespace(),
+      pgRequireNamespace(this),
       arrayLiteralText(enumNames),
     ]);
     return result.rows.map(({ type, ...check }) => ({
@@ -1869,16 +1630,9 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     }));
   }
 
-  // No CASCADE here or on the inherited table drop (§6.1). PostgreSQL's
-  // default RESTRICT is the containment boundary: a dependant this estate does
-  // not own aborts the operation instead of being deleted with it.
   override generateDropEnumSQL(enumName: string): string | null {
-    return `DROP TYPE IF EXISTS ${this.qualify(enumName)}`;
+    return `DROP TYPE IF EXISTS ${pgQualify(this, enumName)}`;
   }
-
-  // ===========================================================================
-  // DDL GENERATION - Enum Operations
-  // ===========================================================================
 
   generateAlterEnum(
     op: AlterEnumOperation,
@@ -1896,7 +1650,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       dependentColumns,
     } = op;
     const statements: string[] = [];
-    const enumType = this.qualify(enumName);
+    const enumType = pgQualify(this, enumName);
     const before =
       physicalContext.currentSchema?.enums?.find(
         (item) => item.name === enumName
@@ -1905,8 +1659,6 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       newValues !== undefined &&
       before.filter((value) => newValues.includes(value)).join("\0") !==
         newValues.filter((value) => before.includes(value)).join("\0");
-    // ADD VALUE only touches the catalog; a recreated type admits a later
-    // read of an added value in the same transaction.
     const usesAddedValue = readsAddedValue(
       enumName,
       addValues,
@@ -1931,113 +1683,47 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         `Cannot alter enum "${enumName}" without its full destination values`,
         VibORMErrorCode.MIGRATION_INVALID_STATE
       );
-    // `TYPE text` re-parses every CHECK on the column, and one comparing it to
-    // a label then has no operator (42883): each is dropped first and added
-    // back, same name and definition, once the columns are the enum again.
-    const checks = this.recreatedEnumChecks(op, context);
+    const checks = pgRecreatedEnumChecks(op, context);
     for (const { tableName, name } of checks)
-      statements.push(
-        `ALTER TABLE ${this.qualify(tableName)} DROP CONSTRAINT ${this.escapeIdentifier(name)}`
-      );
-    for (const { tableName, columnName } of dependentColumns ?? []) {
-      const column = physicalContext.currentSchema?.tables
-        .find((table) => table.name === tableName)
-        ?.columns.find((item) => item.name === columnName);
-      const reference = `${this.qualify(tableName)} ALTER COLUMN ${this.escapeIdentifier(columnName)}`;
+      statements.push(pgDropConstraint(this, tableName, name));
+    const depCols = (dependentColumns ?? []).map(
+      ({ tableName, columnName }) => ({
+        column: physicalContext.currentSchema?.tables
+          .find((table) => table.name === tableName)
+          ?.columns.find((item) => item.name === columnName),
+        col: this.escapeIdentifier(columnName),
+        reference: `ALTER TABLE ${pgQualify(this, tableName)} ALTER COLUMN ${this.escapeIdentifier(columnName)}`,
+      })
+    );
+    for (const { column, col, reference } of depCols) {
       if (column?.default !== undefined)
-        statements.push(`ALTER TABLE ${reference} DROP DEFAULT`);
+        statements.push(`${reference} DROP DEFAULT`);
       const carrier = column?.type.endsWith("[]") ? "text[]" : "text";
-      statements.push(
-        `ALTER TABLE ${reference} TYPE ${carrier} USING ${this.escapeIdentifier(columnName)}::${carrier}`
-      );
+      statements.push(`${reference} TYPE ${carrier} USING ${col}::${carrier}`);
     }
     statements.push(...this.buildEnumReplacementUpdates(op, physicalContext));
     statements.push(`DROP TYPE ${enumType}`);
     statements.push(
       `CREATE TYPE ${enumType} AS ENUM (${newValues.map((value) => this.escapeValue(value)).join(", ")})`
     );
-    for (const { tableName, columnName } of dependentColumns ?? []) {
-      const column = physicalContext.currentSchema?.tables
-        .find((table) => table.name === tableName)
-        ?.columns.find((item) => item.name === columnName);
-      const reference = `${this.qualify(tableName)} ALTER COLUMN ${this.escapeIdentifier(columnName)}`;
+    for (const { column, col, reference } of depCols) {
       const target = column?.type.endsWith("[]") ? `${enumType}[]` : enumType;
-      statements.push(
-        `ALTER TABLE ${reference} TYPE ${target} USING ${this.escapeIdentifier(columnName)}::${target}`
-      );
+      statements.push(`${reference} TYPE ${target} USING ${col}::${target}`);
       if (
         column?.default !== undefined &&
         !enumDefaultLabels(column, enumName).some(
           (label) => label !== null && removeValues?.includes(label)
         )
       )
-        statements.push(
-          `ALTER TABLE ${reference} SET DEFAULT ${column.default}`
-        );
+        statements.push(`${reference} SET DEFAULT ${column.default}`);
     }
     for (const { tableName, name, definition } of checks)
       statements.push(
-        `ALTER TABLE ${this.qualify(tableName)} ADD CONSTRAINT ${this.escapeIdentifier(name)} ${definition}`
+        `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${this.escapeIdentifier(name)} ${definition}`
       );
     return statements;
   }
 
-  /**
-   * The live CHECKs a recreation drops and adds back, refused before any
-   * effect where the addition cannot be the constraint that was dropped: its
-   * definition names a value the new type no longer has, or an earlier rename
-   * in this batch moved the table or a column its definition, read before the
-   * rename, still names.
-   */
-  private recreatedEnumChecks(
-    op: AlterEnumOperation,
-    context: DDLContext
-  ): readonly EnumDependentCheck[] {
-    const checks = op.dependentChecks ?? [];
-    for (const check of checks) {
-      const removed = check.values.find((value) =>
-        op.removeValues?.includes(value)
-      );
-      if (removed !== undefined)
-        throw new MigrationError(
-          `CHECK constraint "${check.name}" on "${check.tableName}" names the value '${removed}', which this change removes from enum "${op.enumName}", so it cannot be added back once the type is recreated. Drop the constraint or rewrite it without '${removed}', then push again. No migration effects were executed.`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE,
-          {
-            meta: {
-              table: check.tableName,
-              constraint: check.name,
-              enum: op.enumName,
-              value: removed,
-            },
-          }
-        );
-      const renamed = context.precedingOperations?.some(
-        (preceding) =>
-          (preceding.type === "renameTable" &&
-            preceding.from === check.tableName) ||
-          (preceding.type === "renameColumn" &&
-            preceding.tableName === check.tableName)
-      );
-      if (renamed)
-        throw new MigrationError(
-          `CHECK constraint "${check.name}" on "${check.tableName}" must be dropped and added back around the recreation of enum "${op.enumName}", but this push renames "${check.tableName}" or one of its columns first, and the definition was read before that rename. Push the rename on its own, then the enum change. No migration effects were executed.`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE,
-          {
-            meta: {
-              table: check.tableName,
-              constraint: check.name,
-              enum: op.enumName,
-            },
-          }
-        );
-    }
-    return checks;
-  }
-
-  /**
-   * An array column's members move in one UPDATE that keeps their order; a
-   * scalar column takes the shared per-value UPDATEs.
-   */
   protected override enumColumnReplacementUpdates(
     op: AlterEnumOperation,
     tableName: string,
@@ -2059,7 +1745,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     if (cases.length === 0) return [];
     const column = this.escapeIdentifier(columnName);
     return [
-      `UPDATE ${this.qualify(tableName)} SET ${column} = ARRAY(SELECT CASE value ${cases.join(" ")} ELSE value END FROM unnest(${column}) WITH ORDINALITY AS member(value, position) ORDER BY position) WHERE ${column} IS NOT NULL`,
+      `UPDATE ${pgQualify(this, tableName)} SET ${column} = ARRAY(SELECT CASE value ${cases.join(" ")} ELSE value END FROM unnest(${column}) WITH ORDINALITY AS member(value, position) ORDER BY position) WHERE ${column} IS NOT NULL`,
     ];
   }
 }

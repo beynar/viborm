@@ -151,13 +151,13 @@ export function batchFindUnique(
   const shape = signatureOf(projection);
   if (shape === undefined) return undefined;
 
-  let decide!: (decision: Decision) => void;
-  const decision = new Promise<Decision>((resolve) => {
-    decide = resolve;
+  let decide!: (value: Decision) => void;
+  const decision = new Promise<Decision>((r) => {
+    decide = r;
   });
-  let lead!: (batch: Batch) => void;
-  const leading = new Promise<Batch>((resolve) => {
-    lead = resolve;
+  let lead!: (value: Batch) => void;
+  const leading = new Promise<Batch>((r) => {
+    lead = r;
   });
   const member: Member = {
     values: key.values,
@@ -474,57 +474,40 @@ function dispatch(
  * none, and the call does not batch.
  */
 function signatureOf(value: unknown): string | undefined {
-  switch (typeof value) {
-    case "undefined":
-      return "u";
-    case "boolean":
-    case "number":
-      return String(value);
-    case "string":
-      return JSON.stringify(value);
-    case "bigint":
-      return `${value}n`;
-    case "object":
-      break;
-    default:
-      return undefined;
-  }
+  const t = typeof value;
+  if (t === "undefined") return "u";
+  if (t === "boolean" || t === "number") return String(value);
+  if (t === "string") return JSON.stringify(value);
+  if (t === "bigint") return `${value}n`;
+  if (typeof value !== "object") return undefined;
   if (value === null) return "null";
   if (Array.isArray(value)) {
     const items: string[] = [];
     for (const item of value) {
-      const signature = signatureOf(item);
-      if (signature === undefined) return undefined;
-      items.push(signature);
+      const s = signatureOf(item);
+      if (s === undefined) return undefined;
+      items.push(s);
     }
     return `[${items.join(",")}]`;
   }
   if (value instanceof Date) return `D${value.getTime()}`;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return undefined;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return undefined;
   const entries: string[] = [];
   for (const [name, entry] of Object.entries(value)) {
-    const signature = signatureOf(entry);
-    if (signature === undefined) return undefined;
-    entries.push(`${JSON.stringify(name)}:${signature}`);
+    const s = signatureOf(entry);
+    if (s === undefined) return undefined;
+    entries.push(`${JSON.stringify(name)}:${s}`);
   }
   return `{${entries.join(",")}}`;
 }
 
-/**
- * A second caller of the same key gets its own result, as it would have
- * unbatched: plain objects, arrays, dates and byte arrays are copied, keeping
- * the shape of what is shared inside the result (a node reached twice is one
- * copy); an immutable value (a Decimal) is shared. Members are defined, never
- * assigned, so a JSON key named `__proto__` stays an own member.
- */
 function copyResult(
   value: unknown,
   copies = new Map<object, unknown>()
 ): unknown {
   if (typeof value !== "object" || value === null) return value;
-  const known = copies.get(value);
-  if (known !== undefined) return known;
+  if (copies.has(value)) return copies.get(value);
   if (value instanceof Date) return new Date(value.getTime());
   if (value instanceof Uint8Array)
     return Uint8Array.prototype.slice.call(value);
@@ -534,9 +517,9 @@ function copyResult(
     for (const item of value) copy.push(copyResult(item, copies));
     return copy;
   }
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return value;
-  const copy = Object.create(prototype) as object;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const copy = Object.create(proto) as object;
   copies.set(value, copy);
   for (const [name, entry] of Object.entries(value))
     Object.defineProperty(copy, name, {

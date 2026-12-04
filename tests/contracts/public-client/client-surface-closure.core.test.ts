@@ -89,7 +89,7 @@ describe("client construction refusals", () => {
 
     expect(caught).toBeInstanceOf(ClientInitializationError);
     if (!(caught instanceof VibORMError)) throw new Error("expected VibORM");
-    expect(caught.message).toContain("must supply an adapter with a namespace");
+    expect(caught.message).toContain("PostgreSQL requires a namespace.");
   });
 
   test("re-types a construction fault that threw no Error at all", () => {

@@ -1,5 +1,5 @@
 import type { InferInput, InferOutput, VibSchema } from "../types";
-import { createSchema, fail, ok, validateSchema } from "./helpers";
+import { createSchema, ok, transformFail, validateSchema } from "./helpers";
 
 // =============================================================================
 // Pipe Schema
@@ -99,9 +99,7 @@ export function pipe<
         try {
           current = action.transform(current);
         } catch (e) {
-          return fail(
-            `Transform failed: ${e instanceof Error ? e.message : String(e)}`
-          );
+          return transformFail(e);
         }
       }
     }

@@ -743,7 +743,7 @@ describe("GeoPoint query lowering", () => {
       name: "a repeated vertex",
       polygon: { outer: [g(0, 0), g(1, 0), g(1, 1), g(1, 0)] },
       issue: {
-        message: "A GeoPolygon ring cannot self-intersect",
+        message: "GeoPolygon self-intersects",
         path: ["outer"],
       },
     },
@@ -751,7 +751,7 @@ describe("GeoPoint query lowering", () => {
       name: "a bowtie",
       polygon: { outer: [g(0, 0), g(1, 1), g(0, 1), g(1, 0)] },
       issue: {
-        message: "A GeoPolygon ring cannot self-intersect",
+        message: "GeoPolygon self-intersects",
         path: ["outer"],
       },
     },
@@ -759,7 +759,7 @@ describe("GeoPoint query lowering", () => {
       name: "a zero-area ring",
       polygon: { outer: [g(0, 0), g(1, 0), g(2, 0)] },
       issue: {
-        message: "A GeoPolygon ring must have non-zero area",
+        message: "GeoPolygon zero area ring",
         path: ["outer"],
       },
     },
@@ -767,8 +767,7 @@ describe("GeoPoint query lowering", () => {
       name: "a 180-degree edge between antipodal vertices",
       polygon: { outer: [g(0, 0), g(180, 0), g(1, 1)] },
       issue: {
-        message:
-          "A GeoPolygon edge cannot join vertices within 0.01 degrees of antipodal",
+        message: "GeoPolygon antipodal edge",
         path: ["outer", 1],
       },
     },
@@ -776,7 +775,7 @@ describe("GeoPoint query lowering", () => {
       name: "a north pole vertex",
       polygon: { outer: [g(10, 80), g(0, 90), g(-10, 80)] },
       issue: {
-        message: "A GeoPolygon ring cannot contain a pole",
+        message: "GeoPolygon contains pole",
         path: ["outer", 1],
       },
     },
@@ -784,7 +783,7 @@ describe("GeoPoint query lowering", () => {
       name: "a south pole vertex",
       polygon: { outer: [g(-10, -80), g(0, -90), g(10, -80)] },
       issue: {
-        message: "A GeoPolygon ring cannot contain a pole",
+        message: "GeoPolygon contains pole",
         path: ["outer", 1],
       },
     },
@@ -792,21 +791,20 @@ describe("GeoPoint query lowering", () => {
       name: "a vertex within 1e-9 degrees of a pole",
       polygon: { outer: [g(10, 80), g(0, 89.999_999_999_5), g(-10, 80)] },
       issue: {
-        message: "A GeoPolygon ring cannot contain a pole",
+        message: "GeoPolygon contains pole",
         path: ["outer", 1],
       },
     },
     {
       name: "a ring winding around a pole",
       polygon: { outer: [g(-120, 80), g(0, 80), g(120, 80)] },
-      issue: { message: "A GeoPolygon cannot contain a pole", path: ["outer"] },
+      issue: { message: "GeoPolygon contains pole", path: ["outer"] },
     },
     {
       name: "a nearly antipodal edge",
       polygon: { outer: [g(0, 10), g(179.999_999, -10), g(90, 40)] },
       issue: {
-        message:
-          "A GeoPolygon edge cannot join vertices within 0.01 degrees of antipodal",
+        message: "GeoPolygon antipodal edge",
         path: ["outer", 1],
       },
     },
@@ -821,7 +819,7 @@ describe("GeoPoint query lowering", () => {
         ],
       },
       issue: {
-        message: "A GeoPolygon ring must have non-zero area",
+        message: "GeoPolygon zero area ring",
         path: ["outer"],
       },
     },
@@ -829,7 +827,7 @@ describe("GeoPoint query lowering", () => {
       name: "a hole outside",
       polygon: { outer: square, holes: [[g(5, 5), g(6, 6), g(6, 5)]] },
       issue: {
-        message: "A GeoPolygon hole must be strictly inside its outer ring",
+        message: "GeoPolygon hole outside ring",
         path: ["holes", 0],
       },
     },
@@ -843,7 +841,7 @@ describe("GeoPoint query lowering", () => {
         ],
       },
       issue: {
-        message: "GeoPolygon holes cannot touch or overlap",
+        message: "GeoPolygon holes overlap",
         path: ["holes", 1],
       },
     },
@@ -857,7 +855,7 @@ describe("GeoPoint query lowering", () => {
         ],
       },
       issue: {
-        message: "GeoPolygon holes cannot touch or overlap",
+        message: "GeoPolygon holes overlap",
         path: ["holes", 1],
       },
     },
@@ -871,7 +869,7 @@ describe("GeoPoint query lowering", () => {
         ],
       },
       issue: {
-        message: "GeoPolygon holes cannot touch or overlap",
+        message: "GeoPolygon holes overlap",
         path: ["holes", 1],
       },
     },
@@ -894,7 +892,7 @@ describe("GeoPoint query lowering", () => {
         ],
       },
       issue: {
-        message: "A GeoPolygon ring cannot self-intersect",
+        message: "GeoPolygon self-intersects",
         path: ["outer"],
       },
     },
@@ -902,7 +900,7 @@ describe("GeoPoint query lowering", () => {
       name: "a hole touching",
       polygon: { outer: square, holes: [[g(0, 1), g(1, 2), g(1, 1)]] },
       issue: {
-        message: "A GeoPolygon hole must be strictly inside its outer ring",
+        message: "GeoPolygon hole outside ring",
         path: ["holes", 0],
       },
     },
@@ -913,7 +911,7 @@ describe("GeoPoint query lowering", () => {
         holes: [[g(0, 1), g(0, 2), g(1, 2), g(1, 1)]],
       },
       issue: {
-        message: "A GeoPolygon hole must be strictly inside its outer ring",
+        message: "GeoPolygon hole outside ring",
         path: ["holes", 0],
       },
     },
@@ -921,7 +919,7 @@ describe("GeoPoint query lowering", () => {
       name: "a hole touching a parallel edge in the plane",
       polygon: { outer: box, holes: [[g(5, 40), g(4, 45), g(6, 45)]] },
       issue: {
-        message: "A GeoPolygon hole must be strictly inside its outer ring",
+        message: "GeoPolygon hole outside ring",
         path: ["holes", 0],
       },
     },
@@ -929,7 +927,7 @@ describe("GeoPoint query lowering", () => {
       name: "a hole inside the plane's edge but outside the great-circle arc",
       polygon: { outer: box, holes: [[g(5, 40.05), g(4, 45), g(6, 45)]] },
       issue: {
-        message: "A GeoPolygon hole must be strictly inside its outer ring",
+        message: "GeoPolygon hole outside ring",
         path: ["holes", 0],
       },
     },
@@ -943,7 +941,7 @@ describe("GeoPoint query lowering", () => {
         ],
       },
       issue: {
-        message: "GeoPolygon holes cannot touch or overlap",
+        message: "GeoPolygon holes overlap",
         path: ["holes", 1],
       },
     },
@@ -957,7 +955,7 @@ describe("GeoPoint query lowering", () => {
         ],
       },
       issue: {
-        message: "GeoPolygon holes cannot touch or overlap",
+        message: "GeoPolygon holes overlap",
         path: ["holes", 1],
       },
     },
@@ -1164,10 +1162,10 @@ describe("GeoPoint query lowering", () => {
       [{ outer: square, holes: [[g(1, 1), g(2, 1)]] }, ["holes", 0]],
     ] as const) {
       expect(() => withinPolygon(engine, polygon)).toThrow(
-        "A GeoPolygon ring needs at least 3 vertices"
+        "GeoPolygon ring needs >= 3 vertices"
       );
       expect(validateGeoPolygon(polygon).issues).toEqual([
-        { message: "A GeoPolygon ring needs at least 3 vertices", path },
+        { message: "GeoPolygon ring needs >= 3 vertices", path },
       ]);
     }
   });

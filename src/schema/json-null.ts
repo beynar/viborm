@@ -90,19 +90,16 @@ export class JsonNullSentinel<TKind extends JsonNullKind = JsonNullKind> {
 export type AnyJsonNullSentinel = JsonNullSentinel<JsonNullKind>;
 
 /** The database NULL: the column holds no JSON document. */
-export const DbNull: JsonNullSentinel<"DbNull"> = new JsonNullSentinel(
-  "DbNull"
-);
+export const DbNull: JsonNullSentinel<"DbNull"> =
+  /*#__PURE__*/ new JsonNullSentinel("DbNull");
 
 /** The JSON null: the column holds the JSON document `null`. */
-export const JsonNull: JsonNullSentinel<"JsonNull"> = new JsonNullSentinel(
-  "JsonNull"
-);
+export const JsonNull: JsonNullSentinel<"JsonNull"> =
+  /*#__PURE__*/ new JsonNullSentinel("JsonNull");
 
 /** Either null. Filter positions only — see the module header. */
-export const AnyNull: JsonNullSentinel<"AnyNull"> = new JsonNullSentinel(
-  "AnyNull"
-);
+export const AnyNull: JsonNullSentinel<"AnyNull"> =
+  /*#__PURE__*/ new JsonNullSentinel("AnyNull");
 
 const KINDS: ReadonlySet<string> = new Set<JsonNullKind>([
   "DbNull",

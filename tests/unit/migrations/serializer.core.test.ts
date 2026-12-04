@@ -18,7 +18,7 @@ import { hydrateSchemaNames } from "@src/schema/hydration";
 import { PlanningDriver } from "@tests/fixtures/drivers/planning";
 import { describe, expect, it } from "vitest";
 
-const NULLABLE_KEY_MEMBER = /"m\.b" is nullable and a member of the ID/;
+const NULLABLE_KEY_MEMBER = /"m\.b" PK column must be NOT NULL/;
 
 // =============================================================================
 // JUNCTION TABLE TESTS

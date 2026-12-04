@@ -67,11 +67,11 @@ describe("generate input edge contracts", () => {
   });
 
   test.each([
-    [{ name: 1 }, "generate name must be a string"],
-    [{ from: 1 }, "generate from must be a state id or null"],
-    [{ dryRun: 1 }, "generate dryRun must be a boolean"],
-    [{ skipValidation: "yes" }, "generate skipValidation must be a boolean"],
-    [{ resolve: "later" }, "generate resolve must be a function"],
+    [{ name: 1 }, "generate name must be string"],
+    [{ from: 1 }, "generate from must be string or null"],
+    [{ dryRun: 1 }, "generate dryRun must be boolean"],
+    [{ skipValidation: "yes" }, "generate skipValidation must be boolean"],
+    [{ resolve: "later" }, "generate resolve must be function"],
   ])("refuses invalid public options %#", (options, message) => {
     expect(() => normalizeGenerateOptions(options)).toThrow(message);
   });

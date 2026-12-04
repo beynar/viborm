@@ -1319,4 +1319,42 @@ describe("object wrapper combinations", () => {
       expect(parse(nested, {}).issues).toBeDefined();
     });
   });
+
+  describe("single-pass partial object precedence", () => {
+    test("strict partial still prefers a later unknown key over an earlier field refusal", () => {
+      const schema = v.object({ name: v.string(), age: v.number() });
+      expect(parse(schema, { name: 123, extra: true }).issues).toEqual([
+        { message: "Unknown key: extra", path: ["extra"] },
+      ]);
+      expect(parse(schema, { name: 123 }).issues).toEqual([
+        { message: "Expected string", path: ["name"] },
+      ]);
+    });
+
+    test("strict partial with requiresOneOf reports unknown keys before missing requirements", () => {
+      const schema = v.object(
+        { id: v.string(), email: v.string() },
+        { nonEmpty: true, requiresOneOf: [["id", "email"]] }
+      );
+      expect(parse(schema, { bogus: 1 }).issues).toEqual([
+        { message: "Unknown key: bogus", path: ["bogus"] },
+      ]);
+    });
+
+    test("non-strict partial ignores unknown keys and reports field errors directly", () => {
+      const schema = v.object(
+        { name: v.string() },
+        { strict: false, nonEmpty: true }
+      );
+      expect(parse(schema, { bogus: 1, name: "ok" })).toEqual({
+        value: { name: "ok" },
+      });
+      expect(parse(schema, { name: 123, bogus: 1 }).issues).toEqual([
+        { message: "Expected string", path: ["name"] },
+      ]);
+      expect(parse(schema, {}).issues).toEqual([
+        { message: "Object cannot be empty" },
+      ]);
+    });
+  });
 });

@@ -35,6 +35,7 @@ import {
 } from "@errors";
 import { OPERATIONS, type Operation } from "@query-engine/types";
 import {
+  defineSafe,
   isArrayValue,
   isError,
   isRecord,
@@ -87,15 +88,8 @@ export interface DriverErrorContext {
   forceContext?: boolean;
 }
 
-const EXECUTION_META_KEYS = [
-  "driver",
-  "model",
-  "operation",
-  "correlationId",
-  "callsite",
-  "query",
-  "params",
-] as const;
+const EXECUTION_META_KEYS =
+  "driver model operation correlationId callsite query params".split(" ");
 const MYSQL_SQLSTATE_IN_MESSAGE_PATTERN = /\(sqlstate ([^)]+)\)/i;
 const MYSQL_KEY_IN_MESSAGE_PATTERN = /for key '([^']+)'/;
 
@@ -107,14 +101,27 @@ export function readProperty(value: object, key: string): unknown {
   }
 }
 
+function readErrorSnapshot(
+  error: VibORMError,
+  diagnostics: DiagnosticDisclosure | undefined
+): { snapshot: Record<string, unknown>; meta: VibORMErrorMeta } {
+  const snapshot = VibORMError.prototype.toJSON.call(error);
+  const snapshotMeta = readProperty(snapshot, "meta");
+  return {
+    snapshot,
+    meta: sanitizeErrorMetadata(
+      isRecord(snapshotMeta) ? snapshotMeta : {},
+      diagnostics
+    ),
+  };
+}
+
 export function attachExecutionContext(
   error: VibORMError,
   context: DriverErrorContext
 ): VibORMError {
-  const snapshot = VibORMError.prototype.toJSON.call(error);
-  const snapshotMeta = readProperty(snapshot, "meta");
-  const mergedMeta = sanitizeErrorMetadata(
-    isRecord(snapshotMeta) ? snapshotMeta : {},
+  const { snapshot, meta: mergedMeta } = readErrorSnapshot(
+    error,
     context.diagnostics
   );
   const forceContext = context.forceContext !== false;
@@ -133,16 +140,21 @@ export function attachExecutionContext(
   for (const key of EXECUTION_META_KEYS) {
     Reflect.deleteProperty(mergedMeta, key);
   }
-  for (const key of Reflect.ownKeys(additions)) {
-    if (typeof key !== "string") continue;
-    Object.defineProperty(mergedMeta, key, {
-      configurable: true,
-      enumerable: true,
-      value: additions[key],
-      writable: true,
-    });
+  for (const key of Object.keys(additions)) {
+    defineSafe(mergedMeta, key, additions[key]);
   }
   return cloneVibORMError(error, mergedMeta, snapshot, context.diagnostics);
+}
+
+function withErrorMeta(
+  error: VibORMError,
+  update: (meta: VibORMErrorMeta) => boolean
+): VibORMError {
+  const diagnostics = getTrustedErrorDisclosure(error);
+  const { snapshot, meta } = readErrorSnapshot(error, diagnostics);
+  return update(meta)
+    ? cloneVibORMError(error, meta, snapshot, diagnostics)
+    : error;
 }
 
 /**
@@ -153,20 +165,15 @@ export function attachMissingMeta(
   error: VibORMError,
   additions: VibORMErrorMeta
 ): VibORMError {
-  const snapshot = VibORMError.prototype.toJSON.call(error);
-  const snapshotMeta = readProperty(snapshot, "meta");
-  const diagnostics = getTrustedErrorDisclosure(error);
-  const meta = sanitizeErrorMetadata(
-    isRecord(snapshotMeta) ? snapshotMeta : {},
-    diagnostics
-  );
-  let added = false;
-  for (const [key, value] of Object.entries(additions)) {
-    if (value === undefined || meta[key] !== undefined) continue;
-    meta[key] = value;
-    added = true;
-  }
-  return added ? cloneVibORMError(error, meta, snapshot, diagnostics) : error;
+  return withErrorMeta(error, (meta) => {
+    let added = false;
+    for (const [key, value] of Object.entries(additions)) {
+      if (value === undefined || meta[key] !== undefined) continue;
+      meta[key] = value;
+      added = true;
+    }
+    return added;
+  });
 }
 
 /** Clone one trusted failure with the exact durable write state now known. */
@@ -174,15 +181,10 @@ export function attachCommitCertainty(
   error: VibORMError,
   commitCertainty: NonNullable<VibORMErrorMeta["commitCertainty"]>
 ): VibORMError {
-  const snapshot = VibORMError.prototype.toJSON.call(error);
-  const snapshotMeta = readProperty(snapshot, "meta");
-  const diagnostics = getTrustedErrorDisclosure(error);
-  const meta = sanitizeErrorMetadata(
-    isRecord(snapshotMeta) ? snapshotMeta : {},
-    diagnostics
-  );
-  meta.commitCertainty = commitCertainty;
-  return cloneVibORMError(error, meta, snapshot, diagnostics);
+  return withErrorMeta(error, (meta) => {
+    meta.commitCertainty = commitCertainty;
+    return true;
+  });
 }
 
 function cloneVibORMError(
@@ -197,7 +199,12 @@ function cloneVibORMError(
   // when it is one VibORM defines without such state.
   let cloneConstructor: unknown = VibORMError;
   if (error instanceof ValidationError) {
-    const validationClone = cloneValidationError(error, meta, diagnostics);
+    const validationClone = cloneValidationError(
+      error,
+      snapshot,
+      meta,
+      diagnostics
+    );
     if (validationClone) {
       recordErrorSuccessor(error, validationClone);
       return transferSuppressedFailureEvidence(error, validationClone);
@@ -254,10 +261,10 @@ export function transferSuppressedFailureEvidence(
 
 function cloneValidationError(
   error: ValidationError,
+  serialized: Record<string, unknown>,
   meta: VibORMErrorMeta,
   diagnostics: DiagnosticDisclosure | undefined
 ): ValidationError | undefined {
-  const serialized = VibORMError.prototype.toJSON.call(error);
   const source = snapshotValidationSource(readProperty(serialized, "source"));
   const issues = readProperty(serialized, "issues");
   if (!(source && isArrayValue(issues))) return undefined;
@@ -274,43 +281,31 @@ function snapshotValidationSource(
   value: unknown
 ): ValidationErrorSource | undefined {
   if (!isRecord(value)) return undefined;
+  const str = (key: string) => {
+    const member = readProperty(value, key);
+    return typeof member === "string" ? member : undefined;
+  };
+  const opt = (key: string) => {
+    const s = str(key);
+    return s !== undefined ? { [key]: s } : undefined;
+  };
   const kind = readProperty(value, "kind");
   if (kind === "operation") {
     const operation = readProperty(value, "operation");
-    const model = readProperty(value, "model");
-    if (!isOperation(operation)) return undefined;
-    return {
-      kind,
-      operation,
-      ...(typeof model === "string" ? { model } : {}),
-    };
+    return isOperation(operation)
+      ? { kind, operation, ...opt("model") }
+      : undefined;
   }
-  if (kind === "registry") {
-    const model = readProperty(value, "model");
-    const property = readProperty(value, "property");
-    return {
-      kind,
-      ...(typeof model === "string" ? { model } : {}),
-      ...(typeof property === "string" ? { property } : {}),
-    };
-  }
+  if (kind === "registry") return { kind, ...opt("model"), ...opt("property") };
   if (kind === "schema-builder") {
-    const builder = readProperty(value, "builder");
-    const path = readProperty(value, "path");
-    if (!(typeof builder === "string" && typeof path === "string")) {
-      return undefined;
-    }
-    return { kind, builder, path };
+    const builder = str("builder");
+    const path = str("path");
+    return builder !== undefined && path !== undefined
+      ? { kind, builder, path }
+      : undefined;
   }
-  if (kind === "json-schema") {
-    const target = readProperty(value, "target");
-    const schemaType = readProperty(value, "schemaType");
-    return {
-      kind,
-      ...(typeof target === "string" ? { target } : {}),
-      ...(typeof schemaType === "string" ? { schemaType } : {}),
-    };
-  }
+  if (kind === "json-schema")
+    return { kind, ...opt("target"), ...opt("schemaType") };
   return undefined;
 }
 
@@ -400,26 +395,27 @@ export function buildMeta(
 ): VibORMErrorMeta {
   const meta: VibORMErrorMeta = { driver: context.driverName };
   const disclosure = resolveDiagnosticDisclosure(context.diagnostics);
+  const setIf = (key: string, value: unknown) => {
+    if (value) meta[key] = value;
+  };
 
-  if (disclosure.includeCallsite && context.callsite)
-    meta.callsite = context.callsite;
-  if (context.model) meta.model = context.model;
-  if (context.operation) meta.operation = context.operation;
-  if (context.correlationId) meta.correlationId = context.correlationId;
-  if (context.statementIndex !== undefined) {
+  if (disclosure.includeCallsite) setIf("callsite", context.callsite);
+  setIf("model", context.model);
+  setIf("operation", context.operation);
+  setIf("correlationId", context.correlationId);
+  if (context.statementIndex !== undefined)
     meta.statementIndex = context.statementIndex;
-  }
-  if (disclosure.includeSql && context.query !== undefined) {
+  if (disclosure.includeSql && context.query !== undefined)
     meta.query = context.query;
-  }
-  if (disclosure.includeParams && context.params !== undefined) {
+  if (disclosure.includeParams && context.params !== undefined)
     meta.params = context.params;
-  }
 
+  const setSN = (key: string, value: unknown) => {
+    if (typeof value === "string" || typeof value === "number")
+      meta[key] = value;
+  };
   const providerCode = error.code ?? error.bodyCode;
-  if (typeof providerCode === "string" || typeof providerCode === "number") {
-    meta.providerCode = providerCode;
-  }
+  setSN("providerCode", providerCode);
   if (typeof error.errno === "number") meta.providerErrno = error.errno;
   const sqlState =
     error.sqlState ??
@@ -427,28 +423,19 @@ export function buildMeta(
     sanitizeSqlState(providerCode) ??
     MYSQL_SQLSTATE_IN_MESSAGE_PATTERN.exec(message)?.[1];
   if (typeof sqlState === "string") meta.providerSqlState = sqlState;
-  const status = error.status ?? error.statusCode;
-  if (typeof status === "string" || typeof status === "number") {
-    meta.providerStatus = status;
-  }
+  setSN("providerStatus", error.status ?? error.statusCode);
 
-  const constraint = error.constraint ?? error.constraint_name;
-  const table = error.table ?? error.table_name;
+  setIf("constraint", error.constraint ?? error.constraint_name);
+  setIf("table", error.table ?? error.table_name);
   const column = error.column ?? error.column_name;
-  if (constraint) meta.constraint = constraint;
-  if (table) meta.table = table;
   if (column) meta.columns = [column];
 
   if (!meta.constraint) {
     const key = MYSQL_KEY_IN_MESSAGE_PATTERN.exec(message)?.[1];
     if (key) {
-      const dotIndex = key.indexOf(".");
-      if (dotIndex === -1) {
-        meta.constraint = key;
-      } else {
-        meta.constraint = key.slice(dotIndex + 1);
-        if (!meta.table) meta.table = key.slice(0, dotIndex);
-      }
+      const dot = key.indexOf(".");
+      meta.constraint = dot === -1 ? key : key.slice(dot + 1);
+      if (dot !== -1 && !meta.table) meta.table = key.slice(0, dot);
     }
   }
   return meta;

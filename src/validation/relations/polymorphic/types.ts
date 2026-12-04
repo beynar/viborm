@@ -1,6 +1,8 @@
 import type { VariantRelationState } from "@schema/relation";
 import type { VariantEntries } from "@schema/relation/static-membership";
-import v from "@validation/primitives/v";
+import { literal } from "@validation/primitives/literal";
+import { object } from "@validation/primitives/object";
+import { union } from "@validation/primitives/union";
 import type { InferInput, InferOutput, VibSchema } from "@validation/types";
 
 /**
@@ -160,12 +162,9 @@ export const taggedVerbs = <
     ) => Record<string, unknown>,
     options: TaggedOptions = { partial: false }
   ): VibSchema =>
-    v.union(
+    union(
       publicTypes.map((publicType) =>
-        v.object(
-          { type: v.literal(publicType), ...fields(publicType) },
-          options
-        )
+        object({ type: literal(publicType), ...fields(publicType) }, options)
       )
     ) as unknown as VibSchema;
   const core = <

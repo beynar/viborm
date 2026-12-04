@@ -5,11 +5,20 @@ import { TransactionError } from "@errors";
 import type { Sql } from "@sql";
 import { ASYNC_DISPOSE, type AsyncDisposeMember } from "./async-dispose";
 import { transferSuppressedFailureEvidence } from "./driver-error-context";
-import type {
-  DriverResultParser,
-  NestedTransactionObservation,
+import {
+  connectionClosedError,
+  type DriverResultParser,
+  driverErrorContext,
+  inUnit,
+  type NestedTransactionObservation,
+  resolveExecutionContext,
 } from "./driver-instrumentation";
-import { DriverTransactionBase } from "./driver-transaction-base";
+import {
+  assertBaseOperationAllowedDuringTransaction,
+  DriverTransactionBase,
+  resolveTransactionOptions,
+  runProviderTransactionCore,
+} from "./driver-transaction-base";
 import { normalizeDriverConnectionError } from "./error-mapping";
 import { observePromiseRejection } from "./rejection-observed-promise";
 import { SavepointQueue } from "./savepoint-queue";
@@ -151,76 +160,55 @@ export abstract class Driver<
   ): TransactionBoundDriver<TClient, TTransaction> {
     return new TransactionBoundDriver(this, tx, context);
   }
-  /**
-   * Connect to the database with instrumentation.
-   */
   _connect(context?: QueryExecutionContext): Promise<void> {
-    return this.runConnectionLifecycle("connect", context, (ctx) =>
-      this.inUnit("connection", ctx, async () => {
+    return runConnectionLifecycle(this, "connect", context, (ctx) =>
+      inUnit(this, "connection", ctx, async () => {
         await this.getClient(ctx);
       })
     );
   }
 
-  /**
-   * Disconnect from the database with instrumentation.
-   */
   _disconnect(context?: QueryExecutionContext): Promise<void> {
-    return this.runConnectionLifecycle(
+    return runConnectionLifecycle(
+      this,
       "disconnect",
       context,
       async (executionContext) => {
         if (this.isDisconnecting) {
-          throw this.connectionClosedError(
+          throw connectionClosedError(
+            this,
             "Database connection is closing",
             executionContext
           );
         }
         this.isDisconnecting = true;
-        const doDisconnect = async () => {
-          if (this.initPromise) {
-            try {
-              await this.initPromise;
-            } catch {
-              // Ignore init errors during disconnect
-            }
-          }
-
-          const closingClient = this.closeRetryClient ?? this.client;
-          if (!closingClient) {
-            this.transactionPoisonError = undefined;
-            return;
-          }
-          try {
-            await this.closeClient(closingClient);
-          } catch (error) {
-            // A provider may make the transport unusable before its close
-            // promise rejects. Keep the exact handle for cleanup retry, but
-            // remove it from every path that can query it or call it connected.
-            this.closeRetryClient = closingClient;
-            if (this.client === closingClient) this.client = null;
-            this.initPromise = null;
-            throw normalizeDriverConnectionError(
-              error,
-              {
-                driverName: this.driverName,
-                model: executionContext.model,
-                operation: executionContext.operation,
-                correlationId: executionContext.correlationId,
-                diagnostics: this.getErrorDisclosure(executionContext),
-              },
-              "Database disconnection failed"
-            );
-          }
-        };
-
-        const disconnectPromise = this.inUnit(
-          "connection",
-          executionContext,
-          doDisconnect
-        );
         try {
-          await disconnectPromise;
+          await inUnit(this, "connection", executionContext, async () => {
+            if (this.initPromise) {
+              try {
+                await this.initPromise;
+              } catch {
+                // Ignore init errors during disconnect
+              }
+            }
+            const closingClient = this.closeRetryClient ?? this.client;
+            if (!closingClient) {
+              this.transactionPoisonError = undefined;
+              return;
+            }
+            try {
+              await this.closeClient(closingClient);
+            } catch (error) {
+              this.closeRetryClient = closingClient;
+              if (this.client === closingClient) this.client = null;
+              this.initPromise = null;
+              throw normalizeDriverConnectionError(
+                error,
+                driverErrorContext(this, executionContext),
+                "Database disconnection failed"
+              );
+            }
+          });
           this.client = null;
           this.initPromise = null;
           this.closeRetryClient = null;
@@ -230,24 +218,6 @@ export abstract class Driver<
         }
       }
     );
-  }
-
-  /**
-   * The one connect/disconnect dispatch, queued on a single-connection
-   * driver. Its `connection` unit starts in `body`, past the queue.
-   */
-  private async runConnectionLifecycle(
-    boundary: "connect" | "disconnect",
-    context: QueryExecutionContext | undefined,
-    body: (context: QueryExecutionContext) => Promise<void>
-  ): Promise<void> {
-    const executionContext = this.resolveExecutionContext(context, boundary);
-    const run = () => body(executionContext);
-    const queued = this.serializeTransactions && !this.inTransaction;
-    if (queued) {
-      this.assertBaseOperationAllowedDuringTransaction(executionContext);
-    }
-    return queued ? this.connectionQueue.enqueue(run) : run();
   }
 
   // ===========================================================================
@@ -366,25 +336,168 @@ if (ASYNC_DISPOSE !== undefined) {
   });
 }
 
+interface TxScopeState<TClient, TTransaction> {
+  readonly b: Driver<TClient, TTransaction>;
+  readonly p: TransactionBoundDriver<TClient, TTransaction> | undefined;
+  readonly tx: TTransaction;
+  readonly q: SavepointQueue;
+  readonly a: Set<Promise<unknown>>;
+  readonly o: Set<NestedTransactionObservation>;
+  c: boolean;
+  readonly sc: (error: unknown) => void;
+  readonly sp: Promise<unknown>;
+  sv: boolean;
+  ad: boolean;
+  rb: Error | undefined;
+}
+
+async function runConnectionLifecycle(
+  driver: Driver<any, any>,
+  boundary: "connect" | "disconnect",
+  context: QueryExecutionContext | undefined,
+  body: (context: QueryExecutionContext) => Promise<void>
+): Promise<void> {
+  const executionContext = resolveExecutionContext(driver, context, boundary);
+  const run = () => body(executionContext);
+  const queued = driver["serializeTransactions"] && !driver["inTransaction"];
+  if (queued) {
+    assertBaseOperationAllowedDuringTransaction(driver, executionContext);
+  }
+  return queued ? driver["connectionQueue"].enqueue(run) : run();
+}
+
+function markRootRollbackOnly(
+  tx: TransactionBoundDriver<any, any>,
+  error: Error
+): void {
+  const s = tx._t;
+  if (s.p) {
+    markRootRollbackOnly(s.p, error);
+    return;
+  }
+  s.rb ??= error;
+}
+
+function txError(
+  tx: TransactionBoundDriver<any, any>,
+  reason: string,
+  method = "$transaction",
+  cause?: Error
+): TransactionError {
+  return new TransactionError(`Driver "${tx.driverName}" ${reason}.`, {
+    ...(cause ? { cause } : {}),
+    meta: { driver: tx.driverName, method },
+  });
+}
+
+function assertRollbackOnlyUsable(tx: TransactionBoundDriver<any, any>): void {
+  const cause = tx.getTransactionFailure();
+  if (!cause) return;
+  throw withSuppressedFailure(
+    transferSuppressedFailureEvidence(
+      cause,
+      txError(tx, "transaction is rollback-only", "$transaction", cause)
+    ),
+    cause
+  );
+}
+
+function assertTxOpen(tx: TransactionBoundDriver<any, any>): void {
+  if (tx._t.p) assertTxOpen(tx._t.p);
+  assertRollbackOnlyUsable(tx);
+  if (tx._t.c) throw txError(tx, "transaction is closed");
+}
+
+function activeSavepointError(
+  tx: TransactionBoundDriver<any, any>,
+  method: string
+): TransactionError | undefined {
+  return tx._t.sv
+    ? txError(tx, "outer tx blocked by active nested tx", method)
+    : undefined;
+}
+
+function trackTxOp<T>(
+  tx: TransactionBoundDriver<any, any>,
+  operation: () => Promise<T>,
+  poisonOnFailure: boolean
+): Promise<T> {
+  const s = tx._t;
+  const observation: NestedTransactionObservation | undefined = poisonOnFailure
+    ? undefined
+    : { r: false };
+  if (observation) s.o.add(observation);
+  const operationPromise = Promise.resolve().then(() => {
+    assertTxOpen(tx);
+    return operation();
+  });
+
+  s.a.add(operationPromise);
+  operationPromise
+    .then(
+      () => {
+        s.a.delete(operationPromise);
+      },
+      (error: unknown) => {
+        s.a.delete(operationPromise);
+        const operationError = toTransactionOperationError(error);
+        if (observation) {
+          observation.f = operationError;
+          if (s.c && !observation.r) {
+            s.rb ??= operationError;
+          }
+          return;
+        }
+        s.rb ??= operationError;
+      }
+    )
+    .catch(() => undefined);
+  if (!observation) return operationPromise;
+  return observePromiseRejection(operationPromise, () => {
+    observation.r = true;
+  });
+}
+
+function scopedTx<T>(
+  tx: TransactionBoundDriver<any, any>,
+  method: string,
+  operation: () => Promise<T>
+): Promise<T> {
+  const err = activeSavepointError(tx, method);
+  if (err) return Promise.reject(err);
+  return trackTxOp(
+    tx,
+    () =>
+      tx._t.q.enqueue(async () => {
+        assertRollbackOnlyUsable(tx);
+        try {
+          return await operation();
+        } catch (error) {
+          tx._t.rb ??= toTransactionOperationError(error);
+          throw error;
+        }
+      }),
+    true
+  );
+}
+
+function resolveNestedTxOptions(
+  tx: TransactionBoundDriver<any, any>,
+  options: unknown,
+  form: TransactionForm
+): TransactionPlan | undefined | Error {
+  try {
+    return resolveTransactionOptions(tx, options, form);
+  } catch (error) {
+    return toTransactionOperationError(error);
+  }
+}
+
 export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
   TClient,
   TTransaction
 > {
-  private readonly baseDriver: Driver<TClient, TTransaction>;
-  private readonly parentTransactionDriver:
-    | TransactionBoundDriver<TClient, TTransaction>
-    | undefined;
-  private readonly tx: TTransaction;
-  private readonly scopeQueue = new SavepointQueue();
-  private readonly activeOperations = new Set<Promise<unknown>>();
-  private readonly nestedTransactionObservations =
-    new Set<NestedTransactionObservation>();
-  private transactionClosed = false;
-  private readonly signalScopeClosed: (error: unknown) => void;
-  private readonly scopeClosed: Promise<unknown>;
-  private isSavepointActive = false;
-  private hasAdmittedWithTransactionDispatch = false;
-  private rollbackOnlyError: Error | undefined;
+  readonly _t: TxScopeState<TClient, TTransaction>;
   declare readonly adapter: EngineFacts;
   override readonly result?: DriverResultParser;
   protected override readonly inTransaction = true;
@@ -398,8 +511,6 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
     tx: TTransaction,
     context?: QueryExecutionContext
   ) {
-    // The exact base value, for this view and every view nested under it: a
-    // transaction never derives, upgrades, or drops the transport assertion.
     super(
       baseDriver.dialect,
       baseDriver.driverName,
@@ -407,17 +518,23 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
       baseDriver.migrationNamespaceAttestation
     );
     let resolveClosed: (error: unknown) => void = () => undefined;
-    this.scopeClosed = new Promise<unknown>((resolve) => {
+    const sp = new Promise<unknown>((resolve) => {
       resolveClosed = resolve;
     });
-    this.signalScopeClosed = resolveClosed;
-    this.baseDriver = baseDriver;
-    this.parentTransactionDriver =
-      baseDriver instanceof TransactionBoundDriver ? baseDriver : undefined;
-    this.tx = tx;
-    // The same adapter object the root driver renders with, pinned here too:
-    // this view is what the engine re-reads for every statement inside the
-    // transaction.
+    this._t = {
+      b: baseDriver,
+      p: baseDriver instanceof TransactionBoundDriver ? baseDriver : undefined,
+      tx,
+      q: new SavepointQueue(),
+      a: new Set(),
+      o: new Set(),
+      c: false,
+      sc: resolveClosed,
+      sp,
+      sv: false,
+      ad: false,
+      rb: undefined,
+    };
     defineImmutableDriverFact(this, "adapter", baseDriver.adapter);
     this.result = baseDriver.result;
     this.supportsTransactions = baseDriver.supportsTransactions;
@@ -428,178 +545,52 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
       baseDriver.maxBindParametersPerStatement;
   }
 
-  // Always return the bound transaction
   protected override async getClient(
     _context?: QueryExecutionContext
   ): Promise<TClient | TTransaction> {
-    return this.tx;
+    return this._t.tx;
   }
 
   closeTransactionScope(...failure: [] | [unknown]): void {
-    this.transactionClosed = true;
-    if (failure.length > 0) this.signalScopeClosed(failure[0]);
-    for (const observation of this.nestedTransactionObservations) {
-      if (observation.failure && !observation.isRejectionObserved) {
-        this.markCurrentScopeRollbackOnly(observation.failure);
+    const s = this._t;
+    s.c = true;
+    if (failure.length > 0) s.sc(failure[0]);
+    for (const observation of s.o) {
+      if (observation.f && !observation.r) {
+        s.rb ??= observation.f;
       }
     }
   }
 
   protected override runTransactionBody<T>(body: () => Promise<T>): Promise<T> {
-    // A parent timeout closes this scope. Stop waiting for a nested user body
-    // so its own cleanup drains provider statements and releases the savepoint.
     return Promise.race([
       body(),
-      this.scopeClosed.then((error) => {
+      this._t.sp.then((error) => {
         throw error;
       }),
     ]);
   }
 
   async waitForActiveOperations(): Promise<void> {
-    while (this.activeOperations.size > 0) {
-      await Promise.allSettled([...this.activeOperations]);
+    while (this._t.a.size > 0) {
+      await Promise.allSettled([...this._t.a]);
     }
   }
 
   getTransactionFailure(): Error | undefined {
-    return (
-      this.parentTransactionDriver?.getTransactionFailure() ??
-      this.rollbackOnlyError
-    );
+    return this._t.p?.getTransactionFailure() ?? this._t.rb;
   }
 
   assertTransactionCommittable(): void {
-    this.parentTransactionDriver?.assertTransactionCommittable();
-    if (this.rollbackOnlyError) throw this.rollbackOnlyError;
-  }
-
-  private markCurrentScopeRollbackOnly(error: Error): void {
-    this.rollbackOnlyError ??= error;
-  }
-
-  private markRootTransactionRollbackOnly(error: Error): void {
-    if (this.parentTransactionDriver) {
-      this.parentTransactionDriver.markRootTransactionRollbackOnly(error);
-      return;
-    }
-    this.rollbackOnlyError ??= error;
-  }
-
-  private assertRollbackOnlyUsable(): void {
-    const cause = this.getTransactionFailure();
-    if (!cause) return;
-    const refusal = new TransactionError(
-      `Transaction for driver "${this.driverName}" is rollback-only after an earlier failure; no further statements can execute.`,
-      { cause, meta: { driver: this.driverName, method: "$transaction" } }
-    );
-    throw withSuppressedFailure(
-      transferSuppressedFailureEvidence(cause, refusal),
-      cause
-    );
-  }
-
-  private assertTransactionOpen(): void {
-    this.parentTransactionDriver?.assertTransactionOpen();
-    this.assertRollbackOnlyUsable();
-
-    if (this.transactionClosed) {
-      throw new TransactionError(
-        `Transaction for driver "${this.driverName}" is no longer active.`,
-        {
-          meta: {
-            driver: this.driverName,
-            method: "$transaction",
-          },
-        }
-      );
-    }
-  }
-
-  private getActiveSavepointUseError(
-    method: string
-  ): TransactionError | undefined {
-    if (!this.isSavepointActive) return undefined;
-    return new TransactionError(
-      `Transaction scope for driver "${this.driverName}" cannot be used while its nested transaction is active. At every nesting level, use the transaction client supplied to that callback.`,
-      {
-        meta: {
-          driver: this.driverName,
-          method,
-        },
-      }
-    );
-  }
-
-  private enqueueScopeOperation<T>(operation: () => Promise<T>): Promise<T> {
-    return this.scopeQueue.enqueue(async () => {
-      this.assertRollbackOnlyUsable();
-      try {
-        return await operation();
-      } catch (error) {
-        this.markCurrentScopeRollbackOnly(toTransactionOperationError(error));
-        throw error;
-      }
-    });
-  }
-
-  private trackTransactionOperation<T>(
-    operation: () => Promise<T>,
-    poisonOnFailure: boolean
-  ): Promise<T> {
-    const observation: NestedTransactionObservation | undefined =
-      poisonOnFailure ? undefined : { isRejectionObserved: false };
-    if (observation) this.nestedTransactionObservations.add(observation);
-    const operationPromise = Promise.resolve().then(() => {
-      this.assertTransactionOpen();
-      return operation();
-    });
-
-    this.activeOperations.add(operationPromise);
-    operationPromise
-      .then(
-        () => {
-          this.activeOperations.delete(operationPromise);
-        },
-        (error: unknown) => {
-          this.activeOperations.delete(operationPromise);
-          const operationError = toTransactionOperationError(error);
-          if (observation) {
-            observation.failure = operationError;
-            if (this.transactionClosed && !observation.isRejectionObserved) {
-              this.markCurrentScopeRollbackOnly(operationError);
-            }
-            return;
-          }
-          this.markCurrentScopeRollbackOnly(operationError);
-        }
-      )
-      .catch(() => undefined);
-    if (!observation) return operationPromise;
-    return observePromiseRejection(operationPromise, () => {
-      observation.isRejectionObserved = true;
-    });
-  }
-
-  /**
-   * One statement-level operation of this scope: refused while a nested
-   * savepoint owns the scope, tracked so the scope can drain it, and run in
-   * the scope's order.
-   */
-  private scoped<T>(method: string, operation: () => Promise<T>): Promise<T> {
-    const activeSavepointError = this.getActiveSavepointUseError(method);
-    if (activeSavepointError) return Promise.reject(activeSavepointError);
-    return this.trackTransactionOperation(
-      () => this.enqueueScopeOperation(operation),
-      true
-    );
+    this._t.p?.assertTransactionCommittable();
+    if (this._t.rb) throw this._t.rb;
   }
 
   override _execute<T = Record<string, unknown>>(
     query: Sql,
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    return this.scoped("execute", () => super._execute<T>(query, context));
+    return scopedTx(this, "execute", () => super._execute<T>(query, context));
   }
 
   override _executeRaw<T = Record<string, unknown>>(
@@ -607,44 +598,19 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
     params?: unknown[],
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    return this.scoped("executeRaw", () =>
+    return scopedTx(this, "executeRaw", () =>
       super._executeRaw<T>(sql, params, context)
     );
   }
 
-  /**
-   * A nested `$transaction` runs inside an already-open transaction (as a
-   * SAVEPOINT, or a platform's own nested transaction), which changes what
-   * each option can honestly mean here.
-   */
   protected override transactionOptionSupport(): TransactionOptionSupport {
     return {
       isolationLevel: "unsupported",
-      isolationLevelReason:
-        "a nested transaction runs inside the outer transaction, whose isolation level is already fixed and cannot be changed mid-transaction — set it on the outermost $transaction",
-      // The nested body is a real interactive callback: racing it out rolls
-      // it back, exactly as any other nested failure would.
+      isolationLevelReason: "nested tx inherits outer isolation level",
       timeout: true,
       maxWait: "unsupported",
-      maxWaitReason:
-        "a nested transaction reuses the outer transaction's connection, so there is no transaction slot to wait for",
+      maxWaitReason: "nested tx reuses outer connection",
     };
-  }
-
-  /**
-   * Resolve the options, or answer the refusal for a malformed or unhonorable
-   * one, before touching savepoint state — preserving the rule that a refusal
-   * happens before any provider work.
-   */
-  private resolveNestedOptions(
-    options: unknown,
-    form: TransactionForm
-  ): TransactionPlan | undefined | Error {
-    try {
-      return this.resolveTransactionOptions(options, form);
-    } catch (error) {
-      return toTransactionOperationError(error);
-    }
   }
 
   override _executeBatch<T>(
@@ -653,10 +619,10 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
     context?: QueryExecutionContext,
     committed?: CommittedBatchNotification
   ): Promise<QueryResult<T>[]> {
-    const plan = this.resolveNestedOptions(options, "batch");
+    const plan = resolveNestedTxOptions(this, options, "batch");
     if (plan instanceof Error) return Promise.reject(plan);
     if (queries.length === 0) return Promise.resolve([]);
-    return this.scoped("$transaction([...])", () =>
+    return scopedTx(this, "$transaction([...])", () =>
       super._executeBatch<T>(queries, options, context, committed)
     );
   }
@@ -666,42 +632,43 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
     options?: TransactionOptions,
     context?: QueryExecutionContext
   ): Promise<T> {
-    const plan = this.resolveNestedOptions(options, "callback");
+    const plan = resolveNestedTxOptions(this, options, "callback");
     if (plan instanceof Error) return Promise.reject(plan);
-    const isAdmittedWithTransactionDispatch =
-      this.hasAdmittedWithTransactionDispatch;
-    if (!isAdmittedWithTransactionDispatch) {
-      const activeSavepointError = this.getActiveSavepointUseError(
-        "$transaction(callback)"
-      );
-      if (activeSavepointError) return Promise.reject(activeSavepointError);
+    const s = this._t;
+    const admitted = s.ad;
+    if (!admitted) {
+      const err = activeSavepointError(this, "$transaction(callback)");
+      if (err) return Promise.reject(err);
       try {
-        this.assertTransactionOpen();
+        assertTxOpen(this);
       } catch (error) {
         return Promise.reject(error);
       }
     }
-    const executionContext = this.resolveExecutionContext(
+    const executionContext = resolveExecutionContext(
+      this,
       context,
       "transaction"
     );
     const executeTransaction = () =>
-      this.scopeQueue.enqueue(async () => {
-        this.assertRollbackOnlyUsable();
-        this.isSavepointActive = true;
+      s.q.enqueue(async () => {
+        assertRollbackOnlyUsable(this);
+        s.sv = true;
         try {
-          return await this.runProviderTransactionCore(
+          return await runProviderTransactionCore(
+            this,
             fn,
             plan,
             executionContext,
             "savepoint"
           );
         } finally {
-          this.isSavepointActive = false;
+          s.sv = false;
         }
       });
-    if (isAdmittedWithTransactionDispatch) return executeTransaction();
-    return this.trackTransactionOperation(executeTransaction, false);
+    return admitted
+      ? executeTransaction()
+      : trackTxOp(this, executeTransaction, false);
   }
 
   override withTransaction<T>(
@@ -709,29 +676,30 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
     options?: TransactionOptions,
     context?: QueryExecutionContext
   ): Promise<T> {
-    const plan = this.resolveNestedOptions(options, "callback");
+    const plan = resolveNestedTxOptions(this, options, "callback");
     if (plan instanceof Error) return Promise.reject(plan);
-    const activeSavepointError = this.getActiveSavepointUseError(
-      "$transaction(callback)"
+    const err = activeSavepointError(this, "$transaction(callback)");
+    if (err) return Promise.reject(err);
+    return trackTxOp(
+      this,
+      () => {
+        this._t.ad = true;
+        try {
+          return super.withTransaction(fn, options, context);
+        } finally {
+          this._t.ad = false;
+        }
+      },
+      false
     );
-    if (activeSavepointError) return Promise.reject(activeSavepointError);
-    return this.trackTransactionOperation(() => {
-      this.hasAdmittedWithTransactionDispatch = true;
-      try {
-        return super.withTransaction(fn, options, context);
-      } finally {
-        this.hasAdmittedWithTransactionDispatch = false;
-      }
-    }, false);
   }
 
-  // Delegate abstract methods to base driver
   protected override initClient(): Promise<TClient> {
-    throw new Error("TransactionBoundDriver does not initialize clients");
+    throw new Error("Cannot initialize TransactionBoundDriver");
   }
 
   protected override closeClient(): Promise<void> {
-    return Promise.resolve(); // No-op
+    return Promise.resolve();
   }
 
   protected override execute<T>(
@@ -740,7 +708,7 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
     params: unknown[],
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    return this.baseDriver["execute"](client, sql, params, context);
+    return this._t.b["execute"](client, sql, params, context);
   }
 
   protected override executeRaw<T>(
@@ -749,7 +717,7 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
     params: unknown[] | undefined,
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    return this.baseDriver["executeRaw"](client, sql, params, context);
+    return this._t.b["executeRaw"](client, sql, params, context);
   }
 
   protected override async transaction<T>(
@@ -760,18 +728,18 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
     this.assertTransactionCommittable();
     return runSavepoint(
       (statement) =>
-        this.baseDriver["executeRaw"](
-          this.tx,
+        this._t.b["executeRaw"](
+          this._t.tx,
           statement,
           undefined,
           context ?? {}
         ),
-      () => fn(this.tx)
+      () => fn(this._t.tx)
     );
   }
 
   protected override transactionCleanupFailed(error: Error): void {
-    this.markRootTransactionRollbackOnly(error);
+    markRootRollbackOnly(this, error);
   }
 
   override async disconnect(): Promise<void> {

@@ -200,8 +200,8 @@ function collectionOwnWriteScenario(
           assert.equal(
             observation.outcome.failure.message,
             setSame
-              ? "Cannot set relation 'notes': target record was not found."
-              : "Cannot update relation 'notes': target record was not found for this parent."
+              ? "Cannot set 'notes': target not found."
+              : "Cannot update 'notes': target not found for parent."
           );
         },
       };

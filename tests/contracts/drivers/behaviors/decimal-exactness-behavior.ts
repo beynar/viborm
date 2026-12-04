@@ -64,7 +64,7 @@ type DecimalOperation =
   | { divide: string };
 
 /** The pre-I/O refusal for a zero divisor, and for an over-fine operand. */
-const DIVIDE_BY_ZERO_REFUSAL = /divide decimal field 'amount' by zero/;
+const DIVIDE_BY_ZERO_REFUSAL = /divide decimal (?:field )?'amount' by zero/;
 const EXCESS_SCALE_REFUSAL = /fractional digit/;
 
 /** The logical value of an unscaled coefficient, spelled canonically. */

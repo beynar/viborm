@@ -19,6 +19,8 @@ import {
 
 const COSINE_INDEX = "vector_behavior_neighbours_cosine";
 const L2_INDEX = "vector_behavior_neighbours_l2";
+const VECTOR_DIM_MISMATCH =
+  /Vector (?:distance orderBy dimension mismatch for )?'embedding':? expected 3(?: values, received|, got) 2\./;
 const schema = (() => {
   const collection = s
     .model({
@@ -303,9 +305,7 @@ export function runVectorBehavior({
             },
           },
         })
-      ).rejects.toThrow(
-        "Vector distance orderBy dimension mismatch for 'embedding': expected 3 values, received 2."
-      );
+      ).rejects.toThrow(VECTOR_DIM_MISMATCH);
     });
 
     test.each([

@@ -101,7 +101,7 @@ describe.each(dialectCases)("$name empty projections", (dialectCase) => {
     expect(() =>
       build(dialectCase, author, "findMany", { select: {} })
     ).toThrow(
-      "Validation failed for author.findMany: select: select needs at least one truthy value"
+      "Validation failed for author.findMany: select: select requires at least one truthy field."
     );
   });
 
@@ -110,7 +110,7 @@ describe.each(dialectCases)("$name empty projections", (dialectCase) => {
       build(dialectCase, author, "findMany", {
         select: { id: false, name: false },
       })
-    ).toThrow("needs at least one truthy value");
+    ).toThrow("requires at least one truthy field.");
   });
 
   test("an empty DEFAULT projection takes the sentinel column", () => {
@@ -146,7 +146,7 @@ describe.each(dialectCases)("$name empty projections", (dialectCase) => {
     expect(() =>
       build(dialectCase, post, "findMany", { select: { _count: true } })
     ).toThrow(
-      "Validation failed for post.findMany: select: select needs at least one truthy value"
+      "Validation failed for post.findMany: select: select requires at least one truthy field."
     );
   });
 });
@@ -159,7 +159,7 @@ describe.each(dialectCases)("$name grouped reads", (dialectCase) => {
         having: { title: "A1" },
       })
     ).toThrow(
-      "Validation failed for post.groupBy: having.title: Scalar 'title' used in 'having' must be included in 'by'."
+      "Validation failed for post.groupBy: having.title: 'having' 'title' must be in 'by'."
     );
   });
 
@@ -169,7 +169,7 @@ describe.each(dialectCases)("$name grouped reads", (dialectCase) => {
         by: ["authorId"],
         having: { OR: [{ title: "A1" }] },
       })
-    ).toThrow("must be included in 'by'");
+    ).toThrow("must be in 'by'");
   });
 
   test("an aggregate condition on a non-grouped field stays legitimate", () => {
@@ -187,7 +187,7 @@ describe.each(dialectCases)("$name grouped reads", (dialectCase) => {
         by: ["authorId"],
         orderBy: { title: "asc" },
       })
-    ).toThrow("GroupBy orderBy field 'title' must be included in 'by'");
+    ).toThrow("orderBy 'title' must be in 'by' or aggregate.");
   });
 
   test("a grouped orderBy column and an aggregate order both compile", () => {

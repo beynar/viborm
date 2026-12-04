@@ -8,8 +8,13 @@ import type {
 import type { RelationState } from "@schema/relation/types";
 import type { Scalar } from "@schema/scalars";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
-import type { ObjectSchema } from "../../primitives/object";
-import v, { type V } from "../../primitives/v";
+import {
+  entriesFromObject,
+  fromObject,
+  lazyEntriesFromObject,
+} from "../../primitives/from-object";
+import { type ObjectSchema, object } from "../../primitives/object";
+import type { V } from "../../primitives/v";
 import type { ScalarSchemas } from "../index";
 
 // =============================================================================
@@ -130,7 +135,7 @@ export const getScalarCreate = <M extends AnyModel, F extends ScalarSchemas<M>>(
   }) as ModelRequiredScalarKeys<ModelStateOf<M>["shape"]>[];
   // `provides` shapes no input type, so it stays out of the options type below.
   const options = { atLeast: requiredScalars, provides: model["~"].names.ts };
-  return v.fromObject<
+  return fromObject<
     F["scalars"],
     "create",
     {
@@ -197,23 +202,23 @@ export function getBulkCreate<M extends AnyModel, F extends ScalarSchemas<M>>(
   const fkFields = getFkFields(state);
   const fkRequirementKeySets = getFkRequirementKeySets(state, slots);
   const requiredScalars = getRequiredCreateScalars(state, fkFields);
-  const scalarCreate = v.fromObject<F["scalars"], "create">(
+  const scalarCreate = entriesFromObject<F["scalars"], "create">(
     fieldSchemas.scalars,
     "create"
   );
-  const relationCreate = v.fromObject<F["relations"], "create">(
+  const relationCreate = lazyEntriesFromObject<F["relations"], "create">(
     fieldSchemas.relations,
     "create"
   );
-  const polymorphicCreateMany = v.fromObject<F["polymorphic"], "createMany">(
-    fieldSchemas.polymorphic,
+  const polymorphicCreateMany = lazyEntriesFromObject<
+    F["polymorphic"],
     "createMany"
-  );
-  return v.object(
+  >(fieldSchemas.polymorphic, "createMany");
+  return object(
     {
-      ...scalarCreate.entries,
-      ...relationCreate.entries,
-      ...polymorphicCreateMany.entries,
+      ...scalarCreate,
+      ...relationCreate,
+      ...polymorphicCreateMany,
     },
     {
       atLeast: requiredScalars,
@@ -223,9 +228,6 @@ export function getBulkCreate<M extends AnyModel, F extends ScalarSchemas<M>>(
   ) as unknown as BulkCreateSchema<M, F>;
 }
 
-/**
- * Build relation create schema - combines all relation create inputs
- */
 export type RelationCreateSchema<
   M extends AnyModel,
   F extends ScalarSchemas<M>,
@@ -236,10 +238,7 @@ export const getRelationCreate = <
 >(
   fieldSchemas: F
 ): RelationCreateSchema<M, F> => {
-  return v.fromObject<F["relations"], "create">(
-    fieldSchemas.relations,
-    "create"
-  );
+  return fromObject<F["relations"], "create">(fieldSchemas.relations, "create");
 };
 
 /**
@@ -382,19 +381,14 @@ export const getNestedScalarCreateWithOmittedRequiredKeys = <
     OmittedRequiredKeyUnion<OmittedRequiredKeys>
   >[];
 
-  const scalarCreate = v.fromObject<F["scalars"], "create">(
+  const scalarCreate = entriesFromObject<F["scalars"], "create">(
     fieldSchemas.scalars,
     "create"
   );
 
-  return v.object(
-    {
-      ...scalarCreate.entries,
-    },
-    {
-      atLeast: requiredScalars,
-    }
-  ) as unknown as NestedScalarCreateWithOmittedRequiredKeys<
+  return object(scalarCreate, {
+    atLeast: requiredScalars,
+  }) as unknown as NestedScalarCreateWithOmittedRequiredKeys<
     M,
     F,
     OmittedRequiredKeys
@@ -436,26 +430,26 @@ export const getCreateSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
   ) as ModelRequiredScalarKeys<ModelStateOf<M>["shape"]>[];
 
   // Build scalar schema with FK fields as optional
-  const scalarCreate = v.fromObject<F["scalars"], "create">(
+  const scalarCreate = entriesFromObject<F["scalars"], "create">(
     fieldSchemas.scalars,
     "create"
   );
 
   // Relation create is optional (you don't have to use connect/create)
-  const relationCreate = v.fromObject<F["relations"], "create">(
+  const relationCreate = lazyEntriesFromObject<F["relations"], "create">(
     fieldSchemas.relations,
     "create"
   );
-  const polymorphicCreate = v.fromObject<F["polymorphic"], "create">(
+  const polymorphicCreate = lazyEntriesFromObject<F["polymorphic"], "create">(
     fieldSchemas.polymorphic,
     "create"
   );
 
-  return v.object(
+  return object(
     {
-      ...scalarCreate.entries,
-      ...relationCreate.entries,
-      ...polymorphicCreate.entries,
+      ...scalarCreate,
+      ...relationCreate,
+      ...polymorphicCreate,
     },
     {
       atLeast: requiredScalars as NestedRequiredScalarKeys<M, F>[],

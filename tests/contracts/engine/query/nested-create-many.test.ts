@@ -531,9 +531,7 @@ describe("Nested CreateMany", () => {
             },
           },
         })
-      ).rejects.toThrow(
-        "Cannot update relation 'posts': target record was not found for this parent."
-      );
+      ).rejects.toThrow("Cannot update 'posts': target not found for parent.");
 
       const [user, posts] = await Promise.all([
         client.user.findUnique({

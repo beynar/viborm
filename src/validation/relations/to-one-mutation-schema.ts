@@ -1,6 +1,10 @@
 import type { StandardSchemaV1 } from "@standard-schema/spec";
-import type { ObjectOptions, ObjectSchema } from "../primitives/object";
-import v from "../primitives/v";
+import { fail, wrapObjectSchema } from "../primitives/helpers";
+import {
+  type ObjectOptions,
+  type ObjectSchema,
+  object,
+} from "../primitives/object";
 import type { InferInput, InferOutput } from "../types";
 import { isRecord } from "../value-guards";
 
@@ -225,13 +229,8 @@ function isAcceptedComposition(
   return childHeld || (vacate === undefined && supply === "connect");
 }
 
-const unsupportedCombination = (active: readonly string[]) => ({
-  issues: [
-    {
-      message: `Unsupported to-one operation combination: ${active.join(", ")}`,
-    },
-  ],
-});
+const unsupportedCombination = (active: readonly string[]) =>
+  fail(`Invalid to-one ops: ${active.join(", ")}`);
 
 function enforceCompositionLattice<Output>(
   result: StandardSchemaV1.Result<Output>,
@@ -249,45 +248,17 @@ function enforceCompositionLattice<Output>(
     if (value !== undefined && value !== false) active.push(key);
   }
   if (exactlyOne) {
-    if (active.length === 1) return result;
-    // Two intents is the SAME fact the lattice already has a sentence for, so it
-    // keeps that sentence. Zero is the fact only this mode can state.
-    return active.length === 0
-      ? {
-          issues: [
-            {
-              message: `Missing to-one operation: expected exactly one of ${operationKeys.join(", ")}`,
-            },
-          ],
-        }
-      : unsupportedCombination(active);
+    return active.length === 1
+      ? result
+      : active.length === 0
+        ? fail(`Missing to-one op: ${operationKeys.join(", ")}`)
+        : unsupportedCombination(active);
   }
-  if (isAcceptedComposition(active, childHeld)) return result;
-  return unsupportedCombination(active);
+  return isAcceptedComposition(active, childHeld)
+    ? result
+    : unsupportedCombination(active);
 }
 
-/**
- * Validate the underlying object once, then enforce to-one operation compatibility on
- * its canonical output. `false` remains a no-op for boolean mutation verbs.
- *
- * `childHeld` names the relation DIRECTION, because the two directions accept
- * different compositions (see the two `…CompositionMutation` types). The create root
- * passes no value for it: that surface owns no vacate and no `update`, so no
- * composition is spellable there and the flag has nothing to decide.
- *
- * `composition` names the RULE. `exactlyOne` narrows this owner for the direct
- * polymorphic edge, whose payload writes one atomic `(type, id)` pair and carries the
- * discriminator inside each verb: an empty payload names no target for a membership
- * the model may require, and two intents name two. Both were refused before this mode
- * existed — the first by a union that had no empty member, the second by hand-spelled
- * exclusivity — and both are refused here now, in this owner's voice.
- *
- * The counting validator is built HERE, before the schema object exists, and no
- * property of a constructed schema is ever redefined (validation Rule 4). That is not
- * a style preference: `v.union` and the lazy records capture a member's
- * `~standard.validate` at construction, so a validator patched onto a schema after the
- * fact is a validator some readers hold the un-patched version of.
- */
 export function toOneMutationSchema<
   Entries extends object,
   const Options extends ObjectOptions | undefined = undefined,
@@ -299,42 +270,17 @@ export function toOneMutationSchema<
   childHeld?: ChildHeld,
   composition?: Composition
 ): ToOneMutationSchema<Entries, Options, ChildHeld, Composition> {
-  const base = v.object(entries, options);
+  const base = object(entries, options);
   const operationKeys = Object.keys(entries);
   const baseValidate = base["~standard"].validate;
   const isChildHeld = childHeld === true;
   const isExactlyOne = composition === "exactlyOne";
-  const validate: typeof baseValidate = (value, validationOptions) =>
+  return wrapObjectSchema(base, (value, validationOptions) =>
     enforceCompositionLattice(
       baseValidate(value, validationOptions),
       operationKeys,
       isChildHeld,
       isExactlyOne
-    );
-
-  const schema = {
-    ...base,
-    "~standard": {
-      version: 1 as const,
-      vendor: "viborm" as const,
-      validate,
-      // The lattice is not expressible in JSON Schema and never was, so the converter
-      // is the base object's — reached through it rather than rebuilt, which keeps it
-      // lazy for a self-referential relation.
-      get jsonSchema() {
-        return base["~standard"].jsonSchema;
-      },
-    },
-  };
-  Object.defineProperty(schema, " vibInferred", {
-    value: undefined,
-    enumerable: false,
-  });
-
-  return schema as ToOneMutationSchema<
-    Entries,
-    Options,
-    ChildHeld,
-    Composition
-  >;
+    )
+  ) as ToOneMutationSchema<Entries, Options, ChildHeld, Composition>;
 }

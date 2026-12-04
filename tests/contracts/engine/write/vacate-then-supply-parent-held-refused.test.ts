@@ -33,7 +33,7 @@ describe("Package H — the parent-held direction composes the replacement", () 
         data: { depot: { delete: true, connect: { id: "d-alt" } } },
       })
     ).rejects.toThrow(
-      "Nested operation 'connect' on relation 'depot' depends on an earlier 'delete' target write in the same nested write. Split these operations into separate queries."
+      "Nested 'connect' on 'depot' depends on 'delete' (target)."
     );
     expect(
       await client.station.findUnique({ where: { id: "s1" } })
@@ -58,9 +58,7 @@ describe("Package H — the parent-held direction composes the replacement", () 
           },
         },
       })
-    ).rejects.toThrow(
-      "Unsupported to-one operation combination: create, update"
-    );
+    ).rejects.toThrow("Invalid to-one ops: create, update");
     expect(await depots(client)).toEqual([
       ["d-alt", "decoy"],
       ["d1", "incumbent"],

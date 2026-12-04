@@ -218,9 +218,9 @@ const churnRespelledSchema = { churnPost: churnRespelledPost };
 const churnChangedSchema = { churnPost: churnChangedPost };
 const churnUnparseableSchema = { churnPost: churnUnparseablePost };
 
-/** The refusal names the index and quotes the predicate it cannot express. */
+/** The refusal names the index it cannot express. */
 const REFUSAL_MESSAGE =
-  /Index "idx_refused_posts_published_title" declares a partial index predicate \(where: "published = 1"\)\. MySQL does not support partial indexes\./;
+  /Index "idx_refused_posts_published_title" partial predicate unsupported on MySQL\./;
 
 type AnySchema =
   | typeof mappedIndexSchema

@@ -174,7 +174,7 @@ describe("the public client answers through the one decoder", () => {
       const failure = await rejection(client.post.findMany());
       expect(failure).toBeInstanceOf(QueryError);
       expect(failure.message).toBe(
-        'The "findMany" result is incompatible with the int scalar domain: the value is not a canonical integer.'
+        '"findMany" invalid int result: not an integer.'
       );
       expect(failure.meta).toMatchObject({
         driver: "sqlite3",
@@ -388,14 +388,14 @@ describe("a parser's failure keeps its identity", () => {
       const scalar = await read();
       expect(scalar).toBeInstanceOf(QueryError);
       expect(scalar.message).toBe(
-        'The "findMany" result is incompatible with the custom scalar domain: the parser\'s own reason.'
+        '"findMany" invalid custom result: the parser\'s own reason.'
       );
 
       failWith = "foreign";
       const foreign = await read();
       expect(foreign).toBeInstanceOf(QueryError);
       expect(foreign.message).toBe(
-        'The "findMany" result is incompatible with the string scalar domain: provider scalar decoding failed.'
+        '"findMany" invalid string result: provider decode failed.'
       );
       expect(foreign.meta).toMatchObject({ scalarType: "string" });
     } finally {
@@ -548,9 +548,7 @@ describe("SQL NULL, absence and own keys are row facts, answered before the chai
       absent.item.findMany({ select: { id: true, title: true } })
     );
     expect(missing).toBeInstanceOf(QueryError);
-    expect(missing.message).toBe(
-      'The "findMany" result is incompatible with the string scalar domain: the value is absent.'
-    );
+    expect(missing.message).toBe('"findMany" invalid string result: absent.');
     expect(asked).toEqual(["int"]);
     await absent.$disconnect();
 
@@ -560,7 +558,7 @@ describe("SQL NULL, absence and own keys are row facts, answered before the chai
       required.item.findMany({ select: { id: true, title: true } })
     );
     expect(nullTitle.message).toBe(
-      'The "findMany" result is incompatible with the string scalar domain: a required scalar is null.'
+      '"findMany" invalid string result: required scalar is null.'
     );
     expect(asked).toEqual(["int"]);
     await required.$disconnect();
@@ -585,9 +583,7 @@ describe("SQL NULL, absence and own keys are row facts, answered before the chai
     const atRoot = await rejection(
       root.item.findMany({ select: { id: true, title: true } })
     );
-    expect(atRoot.message).toBe(
-      'The "findMany" result is incompatible with the string scalar domain: the value is absent.'
-    );
+    expect(atRoot.message).toBe('"findMany" invalid string result: absent.');
     await root.$disconnect();
 
     const nested = async (member: unknown) => {
@@ -614,12 +610,12 @@ describe("SQL NULL, absence and own keys are row facts, answered before the chai
       Object.create(Array.prototype, { 1: { value: "inherited" } })
     );
     expect((await rejection(nested(holed))).message).toBe(
-      'The "findMany" result is incompatible with the string scalar domain: the value is absent.'
+      '"findMany" invalid string result: absent.'
     );
     const keyed = Object.create({ id: 2, title: "inherited" });
     for (const member of [[2], [2, "t", "u"], { id: 2, title: "t" }, keyed])
       expect((await rejection(nested(member))).message).toBe(
-        'The "findMany" result is incompatible with the row scalar domain: a requested document is not a provider row.'
+        '"findMany" invalid row result: not a row.'
       );
   });
 });
@@ -786,7 +782,7 @@ describe("one continuation per physical value, bound to the execution", () => {
       expect(translated).toBeInstanceOf(InvalidScalarResult);
       expect(translated).toMatchObject({
         scalarType: "string",
-        reason: "provider scalar decoding failed",
+        reason: "provider decode failed",
       });
     }
   });
@@ -807,11 +803,11 @@ describe("one document rule at every object placement", () => {
     expect(await read("[2]")).toEqual([{ id: 1, _count: { tags: 2 } }]);
     expect(await read([2])).toEqual([{ id: 1, _count: { tags: 2 } }]);
     expect((await rejection(read(null))).message).toBe(
-      'The "findMany" result is incompatible with the row scalar domain: a document the statement always builds is null.'
+      '"findMany" invalid row result: null document.'
     );
     for (const malformed of [[], [2, 3], 5, { tags: 2 }, '{"tags":2}'])
       expect((await rejection(read(malformed))).message).toBe(
-        'The "findMany" result is incompatible with the row scalar domain: a requested document is not a provider row.'
+        '"findMany" invalid row result: not a row.'
       );
   });
 
@@ -828,19 +824,17 @@ describe("one document rule at every object placement", () => {
     expect(await read("[[0,3]]")).toEqual({ _sum: { rank: 3 } });
     for (const malformed of [5, [], { rank: [0, 3] }])
       expect((await rejection(read(malformed))).message).toBe(
-        'The "aggregate" result is incompatible with the row scalar domain: a requested document is not a provider row.'
+        '"aggregate" invalid row result: not a row.'
       );
     expect((await rejection(read([[3]]))).message).toBe(
-      'The "aggregate" result is incompatible with the int scalar domain: the sum is not its two parts.'
+      '"aggregate" invalid int result: invalid.'
     );
 
     const counted = scripted([{ _count: {} }]);
     expect(
       (await rejection(counted.item.aggregate({ _count: { id: true } })))
         .message
-    ).toBe(
-      'The "aggregate" result is incompatible with the row scalar domain: a requested document is not a provider row.'
-    );
+    ).toBe('"aggregate" invalid row result: not a row.');
     await counted.$disconnect();
   });
 
@@ -860,7 +854,7 @@ describe("one document rule at every object placement", () => {
     // below is the driver's own, read by key.
     for (const row of [[], { id: 5 }, Object.create({ id: 5 })])
       expect((await rejection(read([row]))).message).toBe(
-        'The "findMany" result is incompatible with the row scalar domain: a requested document is not a provider row.'
+        '"findMany" invalid row result: not a row.'
       );
 
     const arrayRow = scripted([{ id: 1 }], {
@@ -869,9 +863,7 @@ describe("one document rule at every object placement", () => {
     expect(
       (await rejection(arrayRow.item.findMany({ select: { id: true } })))
         .message
-    ).toBe(
-      'The "findMany" result is incompatible with the row scalar domain: a requested document is not a provider row.'
-    );
+    ).toBe('"findMany" invalid row result: not a row.');
     await arrayRow.$disconnect();
   });
 });
@@ -923,7 +915,7 @@ describe("one document rule for the recursive carrier and its entries", () => {
       expect(() => decode(value)).toThrowError(
         expect.objectContaining({
           scalarType: "recursive carrier",
-          reason: "the carrier is not an object",
+          reason: "not an object",
         })
       );
   });
@@ -933,14 +925,14 @@ describe("one document rule for the recursive carrier and its entries", () => {
       expect(() => decode(carrier([entry], [hop]))).toThrowError(
         expect.objectContaining({
           scalarType: "recursive node",
-          reason: "a node entry is not an object",
+          reason: "not an object",
         })
       );
     for (const entry of [null, [], JSON.stringify(hop)])
       expect(() => decode(carrier([child], [entry]))).toThrowError(
         expect.objectContaining({
           scalarType: "recursive edge",
-          reason: "an edge entry is not an object",
+          reason: "not an object",
         })
       );
   });
@@ -1058,7 +1050,7 @@ describe("compatibility choices, as ruled on 2026-09-25", () => {
       );
       expect(failure).toBeInstanceOf(QueryError);
       expect(failure.message).toBe(
-        'The "findMany" result is incompatible with the polymorphic slot scalar domain: the slot is not an object.'
+        '"findMany" invalid polymorphic slot result: not an object.'
       );
       await client.$disconnect();
     }
@@ -1086,7 +1078,7 @@ describe("compatibility choices, as ruled on 2026-09-25", () => {
       );
       expect(failure).toBeInstanceOf(QueryError);
       expect(failure.message).toBe(
-        'The "findMany" result is incompatible with the polymorphic slot scalar domain: the integrity entry is not an object.'
+        '"findMany" invalid polymorphic slot result: invalid.'
       );
       await client.$disconnect();
     }
@@ -1115,7 +1107,7 @@ describe("compatibility choices, as ruled on 2026-09-25", () => {
       orphaned.shelf.findMany({ select: { id: true, subject: true } })
     );
     expect(failure.message).toBe(
-      "Polymorphic relation 'subject' references a missing 'clip' record."
+      "Polymorphic 'subject' missing 'clip' record."
     );
     await orphaned.$disconnect();
   });
@@ -1205,7 +1197,7 @@ describe("internal positional projection transport", () => {
       try {
         await expect(
           missing.post.findMany({ select: { id: true, title: true } })
-        ).rejects.toThrow("the value is absent");
+        ).rejects.toThrow("absent");
       } finally {
         if (inherited) Object.defineProperty(Array.prototype, "-1", inherited);
         else Reflect.deleteProperty(Array.prototype, "-1");
@@ -1220,14 +1212,12 @@ describe("internal positional projection transport", () => {
     try {
       await driver._executeRaw('UPDATE "posts" SET "views" = 9007199254740993');
       await expect(client.post.findMany()).rejects.toThrow(
-        "the integer is outside the safe range"
+        "outside safe integer range"
       );
       await driver._executeRaw(
         'UPDATE "posts" SET "views" = 7, "published" = 2'
       );
-      await expect(client.post.findMany()).rejects.toThrow(
-        "the value is not true, false, zero, or one"
-      );
+      await expect(client.post.findMany()).rejects.toThrow("not a boolean");
     } finally {
       await driver.disconnect();
     }

@@ -92,9 +92,9 @@ const page = s
 const schema = { book, page, shelf, video, warehouse };
 
 const junctionHeld = (verb: string, relation: string) =>
-  `UnsupportedOperationError: updateMany matched 2 rows, so it cannot apply '${verb}' to relation '${relation}': that target's member-junction slot can belong to only one of them — the last row updated would take it from the others. Narrow the filter (or add 'limit: 1') so exactly one row matches, or write this relation in a separate call.`;
+  `UnsupportedOperationError: updateMany (2) cannot '${verb}' '${relation}': single parent only.`;
 const targetRowHeld = (verb: string, relation: string) =>
-  `UnsupportedOperationError: updateMany matched 2 rows, so it cannot apply '${verb}' to relation '${relation}': that membership is stored on the target row, which can belong to only one of them — the last row updated would take it from the others. Narrow the filter (or add 'limit: 1') so exactly one row matches, or write this relation in a separate call.`;
+  `UnsupportedOperationError: updateMany (2) cannot '${verb}' '${relation}': single parent only.`;
 
 const labels = async (client: any) =>
   (await client.shelf.findMany({ orderBy: { id: "asc" } })).map(

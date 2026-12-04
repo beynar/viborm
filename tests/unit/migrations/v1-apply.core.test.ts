@@ -205,7 +205,7 @@ describe("migration v1 apply", () => {
 
     await expect(migrations.apply()).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining("empty managed target"),
+      message: expect.stringContaining("empty target"),
     });
     await client.$disconnect();
   });
@@ -535,7 +535,7 @@ describe("migration v1 apply control-plane refusals", () => {
 
     await expect(applyV1(clientFor(driver), storage)).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining("live MySQL database"),
+      message: expect.stringContaining("MySQL namespace or database"),
     });
     expect(driver.statements).toEqual([]);
   });

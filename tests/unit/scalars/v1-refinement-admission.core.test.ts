@@ -84,7 +84,7 @@ describe("V1 refinement admission boundaries", () => {
       ]) {
         expect(
           parse(update, { [operation]: 2 }).issues?.[0]?.message
-        ).toContain("resulting stored value");
+        ).toContain("Arithmetic unsupported with .schema().");
       }
     }
   });
@@ -263,7 +263,7 @@ describe("V1 refinement admission boundaries", () => {
     const schemas = getScalarSchemas(scalar["~"].state);
     expect(
       parse(schemas.update, { increment: "1.00" }).issues?.[0]?.message
-    ).toContain("resulting stored value");
+    ).toContain("Arithmetic unsupported with .schema().");
     expect(parse(schemas.filter, { equals: "-1.00" }).issues).toBeUndefined();
     expect(calls).toBe(0);
     const update = getScalarSchemas(scalar.array()["~"].state).update;

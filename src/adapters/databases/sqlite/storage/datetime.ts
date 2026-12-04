@@ -16,24 +16,16 @@ export const SQLITE_ABORT = "abs(-9223372036854775808)";
 const ISO_DATE = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]";
 const ISO_TIME = "[0-9][0-9]:[0-9][0-9]:[0-9][0-9]";
 const ISO_OFFSET = "[+-][0-9][0-9]:[0-9][0-9]";
+const ISO_FRACTIONS = ["", ".[0-9]", ".[0-9][0-9]", ".[0-9][0-9][0-9]"];
 /**
  * The stored-text grammar: the client's ISO input grammar plus SQLite's own
  * zone-less spelling (`datetime('now')`, `CURRENT_TIMESTAMP`), which SQLite
  * defines as UTC.
  */
 const ISO_TIMESTAMP_SHAPES = [
-  `${ISO_DATE} ${ISO_TIME}`,
-  `${ISO_DATE} ${ISO_TIME}.[0-9]`,
-  `${ISO_DATE} ${ISO_TIME}.[0-9][0-9]`,
-  `${ISO_DATE} ${ISO_TIME}.[0-9][0-9][0-9]`,
-  `${ISO_DATE}T${ISO_TIME}Z`,
-  `${ISO_DATE}T${ISO_TIME}.[0-9]Z`,
-  `${ISO_DATE}T${ISO_TIME}.[0-9][0-9]Z`,
-  `${ISO_DATE}T${ISO_TIME}.[0-9][0-9][0-9]Z`,
-  `${ISO_DATE}T${ISO_TIME}${ISO_OFFSET}`,
-  `${ISO_DATE}T${ISO_TIME}.[0-9]${ISO_OFFSET}`,
-  `${ISO_DATE}T${ISO_TIME}.[0-9][0-9]${ISO_OFFSET}`,
-  `${ISO_DATE}T${ISO_TIME}.[0-9][0-9][0-9]${ISO_OFFSET}`,
+  ...ISO_FRACTIONS.map((f) => `${ISO_DATE} ${ISO_TIME}${f}`),
+  ...ISO_FRACTIONS.map((f) => `${ISO_DATE}T${ISO_TIME}${f}Z`),
+  ...ISO_FRACTIONS.map((f) => `${ISO_DATE}T${ISO_TIME}${f}${ISO_OFFSET}`),
 ];
 
 export function sqliteDateTimeTargetRequiresRecreation(
@@ -246,12 +238,7 @@ export function sqliteCanonicalDateTimeExpression(columnName: string): string {
 
 /** The Time writer, the `viborm check --db` audit and the repair share one physical grammar. */
 function timeSource(source: string): { valid: string; value: string } {
-  const shapes = [
-    ISO_TIME,
-    `${ISO_TIME}.[0-9]`,
-    `${ISO_TIME}.[0-9][0-9]`,
-    `${ISO_TIME}.[0-9][0-9][0-9]`,
-  ];
+  const shapes = ISO_FRACTIONS.map((f) => `${ISO_TIME}${f}`);
   const valid = `typeof(${source}) = 'text' AND (${shapes.map((shape) => `${source} GLOB '${shape}'`).join(" OR ")}) AND CAST(substr(${source},1,2) AS INTEGER) BETWEEN 0 AND 23 AND CAST(substr(${source},4,2) AS INTEGER) BETWEEN 0 AND 59 AND CAST(substr(${source},7,2) AS INTEGER) BETWEEN 0 AND 59`;
   const value = `substr(${source},1,8) || '.' || substr(CASE WHEN length(${source}) = 8 THEN '000' ELSE substr(${source},10) || '000' END,1,3)`;
   return { valid, value };

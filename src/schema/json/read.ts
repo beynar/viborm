@@ -343,12 +343,74 @@ function asStringArray(
  * and reads its own way — `validate?: boolean` admits `undefined` by the TS
  * optional-property idiom, which refusing would fight.
  */
+function optBool(
+  node: Record<string, unknown>,
+  key: string,
+  path: string,
+  issues: DocumentIssues
+): boolean | undefined {
+  const raw = member(node, key, path, issues);
+  return raw === undefined
+    ? undefined
+    : asBoolean(raw, pointer(path, key), issues, `\`${key}\``);
+}
+
+function readArrayNode<T>(
+  node: Record<string, unknown>,
+  key: string,
+  parentPath: string,
+  issues: DocumentIssues,
+  readItem: (entry: unknown, entryPath: string) => T | undefined
+): T[] | undefined {
+  const path = pointer(parentPath, key);
+  const raw = member(node, key, parentPath, issues);
+  if (raw === undefined) return;
+  if (!Array.isArray(raw)) {
+    addIssue(issues, path, "J004", `\`${key}\` must be an array`);
+    return;
+  }
+  const out: T[] = [];
+  for (const [position, entry] of elements(raw, path, issues).entries()) {
+    const item = readItem(entry, pointer(path, String(position)));
+    if (item !== undefined) out.push(item);
+  }
+  return out;
+}
+
+function optString(
+  node: Record<string, unknown>,
+  key: string,
+  path: string,
+  issues: DocumentIssues
+): string | undefined {
+  const raw = member(node, key, path, issues);
+  return raw === undefined
+    ? undefined
+    : asString(raw, pointer(path, key), issues, `\`${key}\``);
+}
+
+function readRecordMap<T>(
+  record: Record<string, unknown>,
+  path: string,
+  issues: DocumentIssues,
+  keyWhat: string,
+  readEntry: (value: unknown, entryPath: string) => T | undefined
+): Record<string, T> {
+  const map: Record<string, T> = {};
+  for (const key of inspectKeys(record, path, issues, "J004")) {
+    const entryPath = pointer(path, key);
+    if (!refuseInvalidKey(key, entryPath, issues, keyWhat)) continue;
+    const entry = readEntry(member(record, key, path, issues), entryPath);
+    if (entry !== undefined) map[key] = entry;
+  }
+  return map;
+}
+
 function refuseUnknownKeys(
   record: Record<string, unknown>,
   allowed: readonly string[],
   path: string,
-  issues: DocumentIssues,
-  declarer = "this node"
+  issues: DocumentIssues
 ): void {
   for (const key of inspectKeys(record, path, issues, "J004")) {
     if (!allowed.includes(key)) {
@@ -356,7 +418,7 @@ function refuseUnknownKeys(
         issues,
         pointer(path, key),
         "J003",
-        `Unknown key '${key}'; ${declarer} declares ${renderKeys(allowed)}`
+        `Unknown key '${key}'; expected ${renderKeys(allowed)}`
       );
       continue;
     }
@@ -365,21 +427,12 @@ function refuseUnknownKeys(
         issues,
         pointer(path, key),
         "J004",
-        `'${key}' is \`undefined\`; a document omits an absent key rather than setting it to \`undefined\``
+        `'${key}' cannot be \`undefined\`; omit absent keys`
       );
     }
   }
 }
 
-/**
- * A key that names a model, a field, a variant or an enum definition.
- *
- * It runs BEFORE anything is constructed. `isValidSchemaIdentifier` already
- * owns the rule at hydration, but a `__proto__` model key assigned into the
- * registry first would set a prototype and create no own key at all, so
- * hydration's own enumeration would never see it — the rule has to be applied
- * at the first boundary that reads the key.
- */
 function refuseInvalidKey(
   key: string,
   path: string,
@@ -387,12 +440,7 @@ function refuseInvalidKey(
   what: string
 ): boolean {
   if (isValidSchemaIdentifier(key)) return true;
-  addIssue(
-    issues,
-    path,
-    "J005",
-    `${what} '${key}' is not a valid schema identifier`
-  );
+  addIssue(issues, path, "J005", `${what} '${key}' is not a valid identifier`);
   return false;
 }
 
@@ -404,13 +452,6 @@ function renderKeys(keys: readonly string[]): string {
 // DOCUMENT
 // =============================================================================
 
-/**
- * Read a document from JSON text or a caller-built object.
- *
- * Every shape issue in the whole artifact is collected, then thrown once. What
- * comes back is the document the author wrote — not yet a schema: `interpret`
- * turns it into models.
- */
 export function readDocument(input: string | object): SchemaDocument {
   const issues: DocumentIssues = [];
   const value = intake(input, issues);
@@ -425,7 +466,7 @@ export function readDocument(input: string | object): SchemaDocument {
       issues,
       pointer(documentRoot, "version"),
       "J002",
-      `Unsupported document version ${renderValue(version)}; this parser reads version ${SCHEMA_DOCUMENT_VERSION}`
+      `Unsupported version ${renderValue(version)}; expected version ${SCHEMA_DOCUMENT_VERSION}`
     );
     throw refuseDocument(issues);
   }
@@ -434,12 +475,7 @@ export function readDocument(input: string | object): SchemaDocument {
     version: SCHEMA_DOCUMENT_VERSION,
     models: readModels(node, issues),
   };
-  const light = member(node, "light", documentRoot, issues);
-  if (
-    light !== undefined &&
-    asBoolean(light, pointer(documentRoot, "light"), issues, "`light`")
-  )
-    document.light = true;
+  if (optBool(node, "light", documentRoot, issues)) document.light = true;
   const enums = readEnums(node, issues);
   if (enums !== undefined) document.enums = enums;
   const views = readViews(node, issues);
@@ -454,13 +490,7 @@ function intake(input: string | object, issues: DocumentIssues): unknown {
   try {
     return JSON.parse(input);
   } catch (thrown) {
-    // `JSON.parse` answers a `SyntaxError` naming the offset it stopped at.
-    addIssue(
-      issues,
-      documentRoot,
-      "J001",
-      `The document is not valid JSON: ${String(thrown)}`
-    );
+    addIssue(issues, documentRoot, "J001", `Invalid JSON: ${String(thrown)}`);
     return;
   }
 }
@@ -473,19 +503,12 @@ function readEnums(
   const raw = member(node, "enums", documentRoot, issues);
   if (raw === undefined) return;
   const record = asRecord(raw, path, issues, "`enums`");
-  if (record === undefined) return;
-  const enums: Record<string, EnumDocument> = {};
-  for (const key of inspectKeys(record, path, issues, "J004")) {
-    const entryPath = pointer(path, key);
-    if (!refuseInvalidKey(key, entryPath, issues, "Enum reference")) continue;
-    const definition = readEnumNode(
-      member(record, key, path, issues),
-      entryPath,
-      issues
-    );
-    if (definition !== undefined) enums[key] = definition;
-  }
-  return enums;
+  return (
+    record &&
+    readRecordMap(record, path, issues, "Enum reference", (v, p) =>
+      readEnumNode(v, p, issues)
+    )
+  );
 }
 
 function readEnumNode(
@@ -493,7 +516,7 @@ function readEnumNode(
   path: string,
   issues: DocumentIssues
 ): EnumDocument | undefined {
-  const node = asRecord(value, path, issues, "An enum definition");
+  const node = asRecord(value, path, issues, "Enum definition");
   if (node === undefined) return;
   refuseUnknownKeys(node, ENUM_KEYS, path, issues);
   const values = asStringArray(
@@ -504,11 +527,8 @@ function readEnumNode(
   );
   if (values === undefined) return;
   const definition: EnumDocument = { values };
-  const name = member(node, "name", path, issues);
-  if (name !== undefined) {
-    const text = asString(name, pointer(path, "name"), issues, "`name`");
-    if (text !== undefined) definition.name = text;
-  }
+  const name = optString(node, "name", path, issues);
+  if (name !== undefined) definition.name = name;
   return definition;
 }
 
@@ -517,25 +537,17 @@ function readModels(
   issues: DocumentIssues
 ): Record<string, ModelDocument> {
   const path = pointer(documentRoot, "models");
-  const models: Record<string, ModelDocument> = {};
   const record = asRecord(
     member(node, "models", documentRoot, issues),
     path,
     issues,
     "`models`"
   );
-  if (record === undefined) return models;
-  for (const key of inspectKeys(record, path, issues, "J004")) {
-    const modelPath = pointer(path, key);
-    if (!refuseInvalidKey(key, modelPath, issues, "Model key")) continue;
-    const model = readModelNode(
-      member(record, key, path, issues),
-      modelPath,
-      issues
-    );
-    if (model !== undefined) models[key] = model;
-  }
-  return models;
+  return record === undefined
+    ? {}
+    : readRecordMap(record, path, issues, "Model key", (v, p) =>
+        readModelNode(v, p, issues)
+      );
 }
 
 function readViews(
@@ -546,19 +558,12 @@ function readViews(
   const raw = member(node, "views", documentRoot, issues);
   if (raw === undefined) return;
   const record = asRecord(raw, path, issues, "`views`");
-  if (record === undefined) return;
-  const views: Record<string, ViewDocument> = {};
-  for (const key of inspectKeys(record, path, issues, "J004")) {
-    const viewPath = pointer(path, key);
-    if (!refuseInvalidKey(key, viewPath, issues, "View key")) continue;
-    const view = readViewNode(
-      member(record, key, path, issues),
-      viewPath,
-      issues
-    );
-    if (view !== undefined) views[key] = view;
-  }
-  return views;
+  return (
+    record &&
+    readRecordMap(record, path, issues, "View key", (v, p) =>
+      readViewNode(v, p, issues)
+    )
+  );
 }
 
 function readViewNode(
@@ -566,7 +571,7 @@ function readViewNode(
   path: string,
   issues: DocumentIssues
 ): ViewDocument | undefined {
-  const node = asRecord(value, path, issues, "A view");
+  const node = asRecord(value, path, issues, "View");
   if (node === undefined) return;
   refuseUnknownKeys(node, VIEW_KEYS, path, issues);
   const source = asString(
@@ -578,12 +583,9 @@ function readViewNode(
   const query = readViewQuery(node, path, issues);
   if (source === undefined || query === undefined) return;
   const view: ViewDocument = { source, query };
-  const table = member(node, "table", path, issues);
-  if (table !== undefined) {
-    const text = asString(table, pointer(path, "table"), issues, "`table`");
-    if (text !== undefined) view.table = text;
-  }
-  if (readTrue(node, "materialized", path, issues)) view.materialized = true;
+  const table = optString(node, "table", path, issues);
+  if (table !== undefined) view.table = table;
+  if (optBool(node, "materialized", path, issues)) view.materialized = true;
   const refresh = member(node, "refresh", path, issues);
   if (refresh === "auto" && view.materialized) view.refresh = "auto";
   else if (refresh !== undefined)
@@ -591,21 +593,13 @@ function readViewNode(
       issues,
       pointer(path, "refresh"),
       "J004",
-      '`refresh` must be "auto", beside `materialized: true`'
+      '`refresh` must be "auto" with `materialized: true`'
     );
   const indexes = readIndexes(node, path, issues);
   if (indexes !== undefined) view.indexes = indexes;
   return view;
 }
 
-/**
- * A view's query: an object of `findMany` arguments whose values are JSON,
- * tagged as a default's are.
- *
- * The object itself is never a tag. Decoded, a tag at the top would hand
- * `s.view` a `Date` or a `bigint`, whose spread is an empty query: a view of
- * every column, which nobody wrote.
- */
 function readViewQuery(
   node: Record<string, unknown>,
   viewPath: string,
@@ -620,12 +614,7 @@ function readViewQuery(
   );
   if (record === undefined) return;
   if (reservedKey(inspectKeys(record, path, issues, "J004")) !== undefined) {
-    addIssue(
-      issues,
-      path,
-      "J004",
-      "`query` is an object of findMany arguments, not a tagged value"
-    );
+    addIssue(issues, path, "J004", "`query` cannot be a tagged value");
     return;
   }
   return readValueRecord(record, path, issues, "query");
@@ -640,16 +629,13 @@ function readModelNode(
   path: string,
   issues: DocumentIssues
 ): ModelDocument | undefined {
-  const node = asRecord(value, path, issues, "A model");
+  const node = asRecord(value, path, issues, "Model");
   if (node === undefined) return;
   refuseUnknownKeys(node, MODEL_KEYS, path, issues);
   const model: ModelDocument = { fields: readFields(node, path, issues) };
 
-  const table = member(node, "table", path, issues);
-  if (table !== undefined) {
-    const text = asString(table, pointer(path, "table"), issues, "`table`");
-    if (text !== undefined) model.table = text;
-  }
+  const table = optString(node, "table", path, issues);
+  if (table !== undefined) model.table = table;
   const indexes = readIndexes(node, path, issues);
   if (indexes !== undefined) model.indexes = indexes;
   const ids = readCompoundKeys(node, "ids", path, issues);
@@ -658,22 +644,8 @@ function readModelNode(
   if (uniques !== undefined) model.uniques = uniques;
   const omit = readOmit(node, path, issues);
   if (omit !== undefined) model.omit = omit;
-  if (readTrue(node, "withoutRowid", path, issues)) model.withoutRowid = true;
+  if (optBool(node, "withoutRowid", path, issues)) model.withoutRowid = true;
   return model;
-}
-
-/** A flag written only when it is set: a boolean, of which `false` says nothing. */
-function readTrue(
-  node: Record<string, unknown>,
-  key: "withoutRowid" | "materialized",
-  path: string,
-  issues: DocumentIssues
-): boolean {
-  const value = member(node, key, path, issues);
-  return (
-    value !== undefined &&
-    asBoolean(value, pointer(path, key), issues, `\`${key}\``) === true
-  );
 }
 
 function readFields(
@@ -682,25 +654,17 @@ function readFields(
   issues: DocumentIssues
 ): Record<string, FieldDocument> {
   const path = pointer(modelPath, "fields");
-  const fields: Record<string, FieldDocument> = {};
   const record = asRecord(
     member(node, "fields", modelPath, issues),
     path,
     issues,
     "`fields`"
   );
-  if (record === undefined) return fields;
-  for (const key of inspectKeys(record, path, issues, "J004")) {
-    const fieldPath = pointer(path, key);
-    if (!refuseInvalidKey(key, fieldPath, issues, "Field key")) continue;
-    const field = readFieldNode(
-      member(record, key, path, issues),
-      fieldPath,
-      issues
-    );
-    if (field !== undefined) fields[key] = field;
-  }
-  return fields;
+  return record === undefined
+    ? {}
+    : readRecordMap(record, path, issues, "Field key", (v, p) =>
+        readFieldNode(v, p, issues)
+      );
 }
 
 function readIndexes(
@@ -708,19 +672,9 @@ function readIndexes(
   modelPath: string,
   issues: DocumentIssues
 ): IndexDocument[] | undefined {
-  const path = pointer(modelPath, "indexes");
-  const raw = member(node, "indexes", modelPath, issues);
-  if (raw === undefined) return;
-  if (!Array.isArray(raw)) {
-    addIssue(issues, path, "J004", "`indexes` must be an array");
-    return;
-  }
-  const indexes: IndexDocument[] = [];
-  for (const [position, entry] of elements(raw, path, issues).entries()) {
-    const index = readIndexNode(entry, pointer(path, String(position)), issues);
-    if (index !== undefined) indexes.push(index);
-  }
-  return indexes;
+  return readArrayNode(node, "indexes", modelPath, issues, (entry, entryPath) =>
+    readIndexNode(entry, entryPath, issues)
+  );
 }
 
 function readIndexNode(
@@ -728,17 +682,14 @@ function readIndexNode(
   path: string,
   issues: DocumentIssues
 ): IndexDocument | undefined {
-  const node = asRecord(value, path, issues, "An index");
+  const node = asRecord(value, path, issues, "Index");
   if (node === undefined) return;
-  // `where` is a KNOWN key with its own refusal, not an unknown one: it exists
-  // in the builder, and an author who spells it is told why v1 has no slot for
-  // it rather than that the key does not exist.
   if (inspectKeys(node, path, issues, "J004").includes("where")) {
     addIssue(
       issues,
       pointer(path, "where"),
       "J009",
-      "`where` is refused in v1: it is raw SQL interpolated unescaped into DDL, and a machine-written document must not carry an execution channel. It returns when a structured predicate form exists"
+      "`where` is refused in v1 (raw SQL)"
     );
   }
   refuseUnknownKeys(node, INDEX_KEYS, path, issues);
@@ -750,16 +701,10 @@ function readIndexNode(
   );
   if (fields === undefined) return;
   const index: IndexDocument = { fields };
-  const name = member(node, "name", path, issues);
-  if (name !== undefined) {
-    const text = asString(name, pointer(path, "name"), issues, "`name`");
-    if (text !== undefined) index.name = text;
-  }
-  const unique = member(node, "unique", path, issues);
-  if (unique !== undefined) {
-    const flag = asBoolean(unique, pointer(path, "unique"), issues, "`unique`");
-    if (flag !== undefined) index.unique = flag;
-  }
+  const name = optString(node, "name", path, issues);
+  if (name !== undefined) index.name = name;
+  const unique = optBool(node, "unique", path, issues);
+  if (unique !== undefined) index.unique = unique;
   const type = member(node, "type", path, issues);
   if (type !== undefined) {
     if (isIndexType(type)) {
@@ -769,7 +714,7 @@ function readIndexNode(
         issues,
         pointer(path, "type"),
         "J004",
-        `\`type\` must be one of ${renderKeys(Object.keys(INDEX_TYPES))}`
+        `\`type\` must be ${renderKeys(Object.keys(INDEX_TYPES))}`
       );
     }
   }
@@ -782,23 +727,9 @@ function readCompoundKeys(
   modelPath: string,
   issues: DocumentIssues
 ): CompoundKeyDocument[] | undefined {
-  const path = pointer(modelPath, key);
-  const raw = member(node, key, modelPath, issues);
-  if (raw === undefined) return;
-  if (!Array.isArray(raw)) {
-    addIssue(issues, path, "J004", `\`${key}\` must be an array`);
-    return;
-  }
-  const constraints: CompoundKeyDocument[] = [];
-  for (const [position, entry] of elements(raw, path, issues).entries()) {
-    const constraint = readCompoundKeyNode(
-      entry,
-      pointer(path, String(position)),
-      issues
-    );
-    if (constraint !== undefined) constraints.push(constraint);
-  }
-  return constraints;
+  return readArrayNode(node, key, modelPath, issues, (entry, entryPath) =>
+    readCompoundKeyNode(entry, entryPath, issues)
+  );
 }
 
 function readCompoundKeyNode(
@@ -806,7 +737,7 @@ function readCompoundKeyNode(
   path: string,
   issues: DocumentIssues
 ): CompoundKeyDocument | undefined {
-  const node = asRecord(value, path, issues, "A compound key");
+  const node = asRecord(value, path, issues, "Compound key");
   if (node === undefined) return;
   refuseUnknownKeys(node, COMPOUND_KEYS, path, issues);
   const fields = asStringArray(
@@ -817,11 +748,8 @@ function readCompoundKeyNode(
   );
   if (fields === undefined) return;
   const constraint: CompoundKeyDocument = { fields };
-  const name = member(node, "name", path, issues);
-  if (name !== undefined) {
-    const text = asString(name, pointer(path, "name"), issues, "`name`");
-    if (text !== undefined) constraint.name = text;
-  }
+  const name = optString(node, "name", path, issues);
+  if (name !== undefined) constraint.name = name;
   return constraint;
 }
 
@@ -844,7 +772,7 @@ function readFieldNode(
   path: string,
   issues: DocumentIssues
 ): FieldDocument | undefined {
-  const node = asRecord(value, path, issues, "A field");
+  const node = asRecord(value, path, issues, "Field");
   if (node === undefined) return;
   const type = member(node, "type", path, issues);
   if (type === "toOne" || type === "toMany") {
@@ -857,11 +785,9 @@ function readFieldNode(
     issues,
     pointer(path, "type"),
     "J004",
-    `\`type\` must be 'toOne', 'toMany', or one of ${renderKeys([...SCALAR_TYPE_NAMES])}`
+    `\`type\` must be 'toOne', 'toMany', or ${renderKeys([...SCALAR_TYPE_NAMES])}`
   );
-  // The node is still read for the keys no arm declares: an author who
-  // misspelled `type` AND a modifier deserves both, in one pass.
-  refuseUnknownKeys(node, ANY_FIELD_KEYS, path, issues, "a field node");
+  refuseUnknownKeys(node, ANY_FIELD_KEYS, path, issues);
   return;
 }
 
@@ -881,11 +807,8 @@ function readScalarField(
   readFlag(node, "unique", path, issues, field);
   readFlag(node, "withoutTimezone", path, issues, field);
 
-  const column = member(node, "column", path, issues);
-  if (column !== undefined) {
-    const text = asString(column, pointer(path, "column"), issues, "`column`");
-    if (text !== undefined) field.column = text;
-  }
+  const column = optString(node, "column", path, issues);
+  if (column !== undefined) field.column = column;
   const dimension = member(node, "dimension", path, issues);
   if (dimension !== undefined) {
     if (type === "point") {
@@ -913,7 +836,7 @@ function readScalarField(
         issues,
         pointer(path, "native"),
         "J003",
-        "`native` does not belong to a decimal field; its physical type is derived from `precision` and `scale`"
+        "`native` is not allowed on decimal fields"
       );
     } else {
       const nativeType = readNativeNode(
@@ -934,8 +857,8 @@ function readScalarField(
         pointer(path, "nativeByDialect"),
         "J003",
         field.type === "decimal"
-          ? "`nativeByDialect` does not belong to a decimal field; its physical type is derived from `precision` and `scale`"
-          : "`native` and `nativeByDialect` are two spellings of one declaration; a field carries at most one"
+          ? "`nativeByDialect` is not allowed on decimal fields"
+          : "Use either `native` or `nativeByDialect`, not both"
       );
     } else {
       const map = readNativeByDialectNode(
@@ -972,12 +895,6 @@ function readScalarField(
   return field;
 }
 
-/**
- * One half of a decimal's declared domain. The document carries the two numbers
- * verbatim. This reader owns their required presence and number representation;
- * `s.decimal` still owns whether the pair names a domain — integrality, range,
- * and `scale <= precision` — through the interpreter's construction boundary.
- */
 function readRequiredDomainBound(
   node: Record<string, unknown>,
   key: "precision" | "scale",
@@ -990,15 +907,13 @@ function readRequiredDomainBound(
       issues,
       pointer(path, key),
       "J004",
-      `A decimal field must declare \`${key}\``
+      `Decimal field requires \`${key}\``
     );
     return;
   }
-  const bound = asNumber(value, pointer(path, key), issues, `\`${key}\``);
-  return bound;
+  return asNumber(value, pointer(path, key), issues, `\`${key}\``);
 }
 
-/** A fixed-decimal domain has no meaning on any other scalar arm. */
 function refuseDecimalDomainBound(
   node: Record<string, unknown>,
   key: "precision" | "scale",
@@ -1010,7 +925,7 @@ function refuseDecimalDomainBound(
     issues,
     pointer(path, key),
     "J003",
-    `\`${key}\` belongs only to a field of type 'decimal'`
+    `\`${key}\` is only valid on 'decimal'`
   );
 }
 
@@ -1024,12 +939,7 @@ function readScalarArm(
   const enumPath = pointer(path, "enum");
   if (type !== "enum") {
     if (raw !== undefined) {
-      addIssue(
-        issues,
-        enumPath,
-        "J003",
-        "`enum` belongs to a field of type 'enum'"
-      );
+      addIssue(issues, enumPath, "J003", "`enum` is only valid on 'enum'");
     }
     if (type === "decimal") {
       const precision = readRequiredDomainBound(
@@ -1045,18 +955,12 @@ function readScalarArm(
     return { type };
   }
   if (raw === undefined) {
-    addIssue(
-      issues,
-      enumPath,
-      "J004",
-      "An enum field declares `enum` as an `enums` reference or an inline array of values"
-    );
+    addIssue(issues, enumPath, "J004", "Enum field requires `enum`");
     return;
   }
   if (typeof raw === "string") return { type, enum: raw };
   const values = asStringArray(raw, enumPath, issues, "`enum`");
-  if (values === undefined) return;
-  return { type, enum: values };
+  return values && { type, enum: values };
 }
 
 type ScalarFlagKey = "nullable" | "array" | "id" | "unique" | "withoutTimezone";
@@ -1092,7 +996,7 @@ function refusePointModifier(
     issues,
     pointer(path, key),
     "J007",
-    `A 'point' field has no '${key}' modifier`
+    `'point' has no '${key}' modifier`
   );
 }
 
@@ -1116,13 +1020,11 @@ function readNativeNode(
       issues,
       pointer(path, "db"),
       "J004",
-      `\`native.db\` must be one of ${renderKeys(NATIVE_DIALECTS)}`
+      `\`native.db\` must be ${renderKeys(NATIVE_DIALECTS)}`
     );
     return;
   }
   if (type === undefined) return;
-  // The catalog is closed PER DIALECT: a value belongs only to the catalog of
-  // its own `db`. `text` is a pg type, `TEXT` a mysql/sqlite one.
   if (!isNativeTypeInCatalog(db, type)) {
     addIssue(issues, pointer(path, "type"), "J011", nativeTypeRefusal(db));
     return;
@@ -1130,11 +1032,6 @@ function readNativeNode(
   return { db, type };
 }
 
-/**
- * A map by dialect. Its keys are the three dialects and each entry is a
- * `native` node of its own key's dialect; whether the map names any dialect at
- * all is the scalar factory's refusal, which `interpret.ts` locates here.
- */
 function readNativeByDialectNode(
   value: unknown,
   path: string,
@@ -1173,7 +1070,7 @@ function readDialectEntry<Dialect extends NativeDialect>(
       issues,
       pointer(entryPath, "db"),
       "J004",
-      `The '${dialect}' entry's \`db\` must be '${dialect}'`
+      `'${dialect}' entry \`db\` must be '${dialect}'`
     );
     return;
   }
@@ -1195,7 +1092,7 @@ function readGenerateNode(
       issues,
       pointer(path, "kind"),
       "J004",
-      `\`generate.kind\` must be one of ${renderKeys(Object.keys(GENERATE_KINDS))}`
+      `\`generate.kind\` must be ${renderKeys(Object.keys(GENERATE_KINDS))}`
     );
     return;
   }
@@ -1213,54 +1110,34 @@ function readGenerateNode(
         issues,
         pointer(path, "generate"),
         "J004",
-        "An explicit generation choice belongs only to string identifier formats"
+        "`generate` boolean is only for string ID formats"
       );
     } else if (flag !== undefined) declaration.generate = flag;
   }
-  const prefix = member(node, "prefix", path, issues);
-  if (prefix !== undefined) {
-    const text = asString(prefix, pointer(path, "prefix"), issues, "`prefix`");
-    if (text !== undefined) declaration.prefix = text;
-  }
+  const prefix = optString(node, "prefix", path, issues);
+  if (prefix !== undefined) declaration.prefix = prefix;
   const length = member(node, "length", path, issues);
   if (length !== undefined) {
     const size = asNumber(length, pointer(path, "length"), issues, "`length`");
     if (size !== undefined) declaration.length = size;
   }
-  const implicit = member(node, "implicit", path, issues);
-  if (implicit !== undefined) {
-    const flag = asBoolean(
-      implicit,
-      pointer(path, "implicit"),
-      issues,
-      "`implicit`"
-    );
-    if (flag === true) {
-      // `implicit` says "this is the ULID `.id()` installs". It describes ONE
-      // declaration — that kind, on that flag — and either half missing makes
-      // it a claim about a generator nothing installed. On another kind it
-      // would silently drop that format's domain, its admission and its
-      // compact column; without `id` the interpreter installs NOTHING at all
-      // (its `.id()` arm needs the flag and its `applyGenerate` arm stands
-      // down for an implicit node), so the declared generator vanishes and the
-      // field round-trips back as a bare `{"type":"string"}`.
-      if (kind !== "ulid") {
-        addIssue(
-          issues,
-          pointer(path, "implicit"),
-          "J004",
-          '`generate.implicit` describes the ULID `.id()` installs, so it belongs only to `kind: "ulid"`'
-        );
-      } else if (isKey) {
-        declaration.implicit = true;
-      } else {
-        addIssue(
-          issues,
-          pointer(path, "implicit"),
-          "J004",
-          "`generate.implicit` describes the ULID `.id()` installs, so it belongs only beside `id: true`"
-        );
-      }
+  if (optBool(node, "implicit", path, issues)) {
+    if (kind !== "ulid") {
+      addIssue(
+        issues,
+        pointer(path, "implicit"),
+        "J004",
+        '`generate.implicit` requires `kind: "ulid"`'
+      );
+    } else if (isKey) {
+      declaration.implicit = true;
+    } else {
+      addIssue(
+        issues,
+        pointer(path, "implicit"),
+        "J004",
+        "`generate.implicit` requires `id: true`"
+      );
     }
   }
   return declaration;
@@ -1283,7 +1160,7 @@ function readRelationField(
       issues,
       path,
       "J004",
-      "A relation names exactly one target domain: `target` for one model, or `variants` for named variants"
+      "Relation requires either `target` or `variants`"
     );
     return;
   }
@@ -1294,7 +1171,7 @@ function readRelationField(
     path,
     issues
   );
-  const name = readName(node, path, issues);
+  const name = optString(node, "name", path, issues);
   if (target === undefined) {
     return readVariantTargetArm(
       node,
@@ -1315,16 +1192,6 @@ function readRelationField(
     path,
     issues
   );
-}
-
-function readName(
-  node: Record<string, unknown>,
-  path: string,
-  issues: DocumentIssues
-): string | undefined {
-  const name = member(node, "name", path, issues);
-  if (name === undefined) return;
-  return asString(name, pointer(path, "name"), issues, "`name`");
 }
 
 function readModelTargetArm(
@@ -1365,7 +1232,7 @@ function readModelTargetArm(
       issues,
       pointer(path, key),
       "J004",
-      `\`${key}\` must be one of ${renderKeys(Object.keys(REFERENTIAL_ACTIONS))}`
+      `\`${key}\` must be ${renderKeys(Object.keys(REFERENTIAL_ACTIONS))}`
     );
   }
   return relation;
@@ -1379,10 +1246,11 @@ function readVariantTargetArm(
   path: string,
   issues: DocumentIssues
 ): VariantTargetDocument | undefined {
-  const map = readVariantMap(
+  const map = readStringMap(
     relation.variants,
     pointer(path, "variants"),
-    issues
+    issues,
+    "`variants`"
   );
   if (map === undefined) return;
   const declaration: VariantTargetDocument = {
@@ -1401,16 +1269,8 @@ function readVariantTargetArm(
     if (bag !== undefined) declaration.values = bag;
   }
   if (cardinality === "one") {
-    const optional = member(node, "optional", path, issues);
-    if (optional !== undefined) {
-      const flag = asBoolean(
-        optional,
-        pointer(path, "optional"),
-        issues,
-        "`optional`"
-      );
-      if (flag !== undefined) declaration.optional = flag;
-    }
+    const optional = optBool(node, "optional", path, issues);
+    if (optional !== undefined) declaration.optional = optional;
     return declaration;
   }
   const through = member(node, "through", path, issues);
@@ -1421,35 +1281,6 @@ function readVariantTargetArm(
   return declaration;
 }
 
-function readVariantMap(
-  value: unknown,
-  path: string,
-  issues: DocumentIssues
-): Record<string, string> | undefined {
-  const record = asRecord(value, path, issues, "`variants`");
-  if (record === undefined) return;
-  const variants: Record<string, string> = {};
-  for (const key of inspectKeys(record, path, issues, "J004")) {
-    const entryPath = pointer(path, key);
-    if (!refuseInvalidKey(key, entryPath, issues, "Variant key")) continue;
-    const target = asString(
-      member(record, key, path, issues),
-      entryPath,
-      issues,
-      "A variant target"
-    );
-    if (target !== undefined) variants[key] = target;
-  }
-  return variants;
-}
-
-/**
- * A map keyed by variant, read into a fresh record.
- *
- * The identifier check is what stops a `__proto__` key from setting that
- * record's prototype instead of becoming an entry — the one thing the factory's
- * own exactness rule could then only report as a MISSING key.
- */
 function readStringMap(
   value: unknown,
   path: string,
@@ -1457,20 +1288,12 @@ function readStringMap(
   what: string
 ): Record<string, string> | undefined {
   const record = asRecord(value, path, issues, what);
-  if (record === undefined) return;
-  const map: Record<string, string> = {};
-  for (const key of inspectKeys(record, path, issues, "J004")) {
-    const entryPath = pointer(path, key);
-    if (!refuseInvalidKey(key, entryPath, issues, "Variant key")) continue;
-    const text = asString(
-      member(record, key, path, issues),
-      entryPath,
-      issues,
-      what
-    );
-    if (text !== undefined) map[key] = text;
-  }
-  return map;
+  return (
+    record &&
+    readRecordMap(record, path, issues, "Variant key", (v, p) =>
+      asString(v, p, issues, what)
+    )
+  );
 }
 
 function readThroughMap(
@@ -1479,19 +1302,12 @@ function readThroughMap(
   issues: DocumentIssues
 ): Record<string, VariantJunctionDocument> | undefined {
   const record = asRecord(value, path, issues, "`through`");
-  if (record === undefined) return;
-  const map: Record<string, VariantJunctionDocument> = {};
-  for (const key of inspectKeys(record, path, issues, "J004")) {
-    const entryPath = pointer(path, key);
-    if (!refuseInvalidKey(key, entryPath, issues, "Variant key")) continue;
-    const override = readVariantJunctionNode(
-      member(record, key, path, issues),
-      entryPath,
-      issues
-    );
-    if (override !== undefined) map[key] = override;
-  }
-  return map;
+  return (
+    record &&
+    readRecordMap(record, path, issues, "Variant key", (v, p) =>
+      readVariantJunctionNode(v, p, issues)
+    )
+  );
 }
 
 function readVariantJunctionNode(
@@ -1499,27 +1315,19 @@ function readVariantJunctionNode(
   path: string,
   issues: DocumentIssues
 ): VariantJunctionDocument | undefined {
-  const node = asRecord(value, path, issues, "A member junction");
+  const node = asRecord(value, path, issues, "Member junction");
   if (node === undefined) return;
   refuseUnknownKeys(node, VARIANT_JUNCTION_KEYS, path, issues);
-  const table = asString(
-    member(node, "table", path, issues),
-    pointer(path, "table"),
-    issues,
-    "`table`"
-  );
-  const source = asString(
-    member(node, "source", path, issues),
-    pointer(path, "source"),
-    issues,
-    "`source`"
-  );
-  const target = asString(
-    member(node, "target", path, issues),
-    pointer(path, "target"),
-    issues,
-    "`target`"
-  );
+  const req = (k: string) =>
+    asString(
+      member(node, k, path, issues),
+      pointer(path, k),
+      issues,
+      `\`${k}\``
+    );
+  const table = req("table");
+  const source = req("source");
+  const target = req("target");
   if (table === undefined || source === undefined || target === undefined) {
     return;
   }
@@ -1534,24 +1342,18 @@ function readJunctionNode(
   const node = asRecord(value, path, issues, "`junction`");
   if (node === undefined) return;
   refuseUnknownKeys(node, JUNCTION_KEYS, path, issues);
-  // Trusted junction state is `AtLeastOne`: it stores an override only when one
-  // was declared, so `{}` becomes no builder call at all and nothing downstream
-  // could refuse it. The DECLARED keys decide, not the ones that survived
-  // reading — a rejected value is a different failure, already reported.
   if (inspectKeys(node, path, issues, "J004").length === 0) {
     addIssue(
       issues,
       path,
       "J004",
-      "`junction` declares at least one of 'table', 'model', 'source', 'target', 'onDelete', 'onUpdate', 'onDeleteSides', 'onUpdateSides'; omit it to keep the derived defaults"
+      "`junction` must declare at least one option"
     );
     return;
   }
   const names: JunctionNamesDocument = {};
   for (const key of ["table", "model", "source", "target"] as const) {
-    const raw = member(node, key, path, issues);
-    if (raw === undefined) continue;
-    const text = asString(raw, pointer(path, key), issues, `\`${key}\``);
+    const text = optString(node, key, path, issues);
     if (text !== undefined) names[key] = text;
   }
   if (names.table !== undefined && names.model !== undefined)
@@ -1559,7 +1361,7 @@ function readJunctionNode(
       issues,
       path,
       "J004",
-      "`junction` names its table through 'table' or through a declared 'model', never both"
+      "`junction` takes 'table' or 'model', never both"
     );
   const onDelete = readJunctionActionSpelling(node, "onDelete", path, issues);
   const onUpdate = readJunctionActionSpelling(node, "onUpdate", path, issues);
@@ -1574,10 +1376,6 @@ function readJunctionNode(
   };
 }
 
-/**
- * One action's spelling: one action for both foreign keys (`onDelete`), or
- * one per side (`onDeleteSides`), never both.
- */
 function readJunctionActionSpelling(
   node: Record<string, unknown>,
   key: "onDelete" | "onUpdate",
@@ -1592,7 +1390,7 @@ function readJunctionActionSpelling(
       issues,
       pointer(path, sidesKey),
       "J004",
-      `\`${key}\` and \`${sidesKey}\` are exclusive: one action for both foreign keys, or one per side`
+      `Use \`${key}\` or \`${sidesKey}\`, not both`
     );
     return;
   }
@@ -1608,7 +1406,6 @@ function readJunctionActionSpelling(
   return readJunctionAction(raw, pointer(path, key), issues, key);
 }
 
-/** `{ source, target }`, both sides stated: an omitted side is not a default. */
 function readJunctionSides(
   value: unknown,
   path: string,
@@ -1632,7 +1429,7 @@ function readJunctionSides(
       issues,
       pointer(path, side),
       "J004",
-      `\`${key}\` states both 'source' and 'target'; '${side}' is missing`
+      `\`${key}\` requires '${side}'`
     );
     return;
   };
@@ -1653,7 +1450,7 @@ function readJunctionAction(
     issues,
     path,
     "J004",
-    `A junction \`${key}\` must be one of ${renderKeys(Object.keys(JUNCTION_ACTIONS))}; 'setNull' cannot null a membership-key member`
+    `\`${key}\` must be ${renderKeys(Object.keys(JUNCTION_ACTIONS))}; 'setNull' cannot null a membership-key member`
   );
   return;
 }
@@ -1662,17 +1459,6 @@ function readJunctionAction(
 // DOCUMENT-LOCAL REFERENCES
 // =============================================================================
 
-/**
- * The references a document alone can resolve: a relation's target model key,
- * an `omit` entry, and a view's source.
- *
- * A missing model key would otherwise reach the resolution gate as
- * `R006`/`P001` over a getter that answered `undefined`, with no document
- * location; an `omit` typo is refused only at the TYPE level in code, and a
- * machine-written document has no types — a silently ignored entry is a leaked
- * column. An `enums` reference belongs to the interpreter instead: that is the
- * first place that needs the definition, so nothing checks it twice.
- */
 function resolveReferences(
   document: SchemaDocument,
   issues: DocumentIssues
@@ -1694,12 +1480,6 @@ function resolveReferences(
   resolveViewReferences(document, issues);
 }
 
-/**
- * A view's source names a model or a view of this document, and views do not
- * read each other in a cycle: `s.view` derives a view from its source, so a
- * cycle has no first view to derive. A view key is not also a model key,
- * since both name one member of the schema record.
- */
 function resolveViewReferences(
   document: SchemaDocument,
   issues: DocumentIssues
@@ -1713,7 +1493,7 @@ function resolveViewReferences(
         issues,
         viewPath,
         "J013",
-        `'${viewKey}' is declared in \`models\` and in \`views\`; a schema key names one model or one view`
+        `'${viewKey}' is in both \`models\` and \`views\``
       );
     }
     const sourcePath = pointer(viewPath, "source");
@@ -1727,7 +1507,7 @@ function resolveViewReferences(
         issues,
         sourcePath,
         "J006",
-        `\`source\` names '${view.source}', which neither \`models\` nor \`views\` declares`
+        `\`source\` '${view.source}' not in \`models\` or \`views\``
       );
       continue;
     }
@@ -1736,13 +1516,12 @@ function resolveViewReferences(
         issues,
         sourcePath,
         "J012",
-        `View '${viewKey}' reads itself through its sources; a view reads a model, or a view that does not read it`
+        `View '${viewKey}' reads itself in a cycle`
       );
     }
   }
 }
 
-/** Whether following `viewKey`'s sources through `views` comes back to it. */
 function readsItself(
   views: Readonly<Record<string, ViewDocument>>,
   viewKey: string
@@ -1793,12 +1572,7 @@ function refuseUnknownModel(
   issues: DocumentIssues
 ): void {
   if (Object.hasOwn(document.models, target)) return;
-  addIssue(
-    issues,
-    path,
-    "J006",
-    `Model '${target}' is not declared in \`models\``
-  );
+  addIssue(issues, path, "J006", `Model '${target}' not in \`models\``);
 }
 
 function resolveOmitReferences(
@@ -1813,7 +1587,7 @@ function resolveOmitReferences(
       issues,
       pointer(modelPath, "omit", String(position)),
       "J006",
-      `\`omit\` names '${name}', which is not a scalar field of this model`
+      `\`omit\` '${name}' is not a scalar field`
     );
   }
 }

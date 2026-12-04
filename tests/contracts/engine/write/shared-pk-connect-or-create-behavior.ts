@@ -144,7 +144,7 @@ export function registerSharedPkConnectOrCreateBehavior(
           (error: unknown) => error
         );
       expect(rejection).toBeInstanceOf(UnsupportedOperationError);
-      expect((rejection as Error).message).toContain("conflicting values");
+      expect((rejection as Error).message).toContain("conflicts on");
       expect(await client.profile.count()).toBe(1);
     });
 
@@ -165,7 +165,7 @@ export function registerSharedPkConnectOrCreateBehavior(
           (error: unknown) => error
         );
       expect(rejection).toBeInstanceOf(UnsupportedOperationError);
-      expect((rejection as Error).message).toContain("conflicting values");
+      expect((rejection as Error).message).toContain("conflicts on");
       expect(await client.profile.count()).toBe(1);
     });
 

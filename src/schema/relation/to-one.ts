@@ -172,7 +172,7 @@ class ModelToOne {
       refuseRelationInput(
         "s.toOne",
         action,
-        `'${action}' is available only after \`.fields(...).references(...)\` declares a foreign key`
+        `'${action}' requires \`.fields().references()\` first`
       );
     }
     return new ModelToOne({
@@ -280,7 +280,7 @@ export function toOne(target: unknown, options?: unknown): AnyRelation {
       refuseRelationInput(
         "s.toOne",
         "options",
-        "A model-target relation takes exactly one argument"
+        "Model-target relation takes one argument"
       );
     }
     return new ModelToOne({
@@ -303,6 +303,6 @@ function refuseReferenceArity(referenced: number, local: number): never {
   return refuseRelationInput(
     "s.toOne",
     "references",
-    `\`.references(...)\` declares ${referenced} field(s) against ${local} local field(s); a foreign key pairs them positionally`
+    `\`.references()\` has ${referenced} field(s), expected ${local}`
   );
 }

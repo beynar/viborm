@@ -43,7 +43,7 @@ export class InvalidTransactionInputError extends VibORMError {
 
   constructor(options?: { meta?: VibORMErrorMeta }) {
     super(
-      "$transaction array must contain only pending operations from client methods",
+      "$transaction array requires pending operations",
       VibORMErrorCode.INVALID_TRANSACTION_INPUT,
       options
     );

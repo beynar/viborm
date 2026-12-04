@@ -71,6 +71,11 @@ export function invertOperations(
 const foreignKeyIdentity = (tableName: string, fkName: string) =>
   `${tableName}\u0000${fkName}`;
 
+function missingPrevious(warnings: string[], target: string): null {
+  warnings.push(`Cannot invert ${target}: missing from previous snapshot.`);
+  return null;
+}
+
 function invertOperation(
   op: DiffOperation,
   previousSnapshot: SchemaSnapshot,
@@ -82,20 +87,16 @@ function invertOperation(
   switch (op.type) {
     case "createTable":
       warnings.push(
-        `createTable "${op.table.name}" inverts to dropTable: rolling back drops the table and every row created after this migration. No data is preserved.`
+        `createTable "${op.table.name}" inverts to dropTable. No data is preserved.`
       );
       return [{ type: "dropTable", tableName: op.table.name }];
 
     case "dropTable": {
       const table = findPrevTable(op.tableName);
-      if (!table) {
-        warnings.push(
-          `Cannot invert dropTable "${op.tableName}": table not found in previous snapshot.`
-        );
-        return null;
-      }
+      if (!table)
+        return missingPrevious(warnings, `dropTable "${op.tableName}"`);
       warnings.push(
-        `dropTable "${op.tableName}" was lossy: rolling back recreates the table structure but not its data.`
+        `dropTable "${op.tableName}" rollback restores schema only.`
       );
       const foreignKeys = table.foreignKeys.filter(
         (fk) =>
@@ -121,14 +122,13 @@ function invertOperation(
     case "dropColumn": {
       const table = findPrevTable(op.tableName);
       const column = table?.columns.find((c) => c.name === op.columnName);
-      if (!column) {
-        warnings.push(
-          `Cannot invert dropColumn "${op.tableName}.${op.columnName}": column not found in previous snapshot.`
+      if (!column)
+        return missingPrevious(
+          warnings,
+          `dropColumn "${op.tableName}.${op.columnName}"`
         );
-        return null;
-      }
       warnings.push(
-        `dropColumn "${op.tableName}.${op.columnName}" was lossy: rolling back restores the column but not its data.`
+        `dropColumn "${op.tableName}.${op.columnName}" rollback restores column only.`
       );
       return [{ type: "addColumn", tableName: op.tableName, column }];
     }
@@ -170,12 +170,11 @@ function invertOperation(
         findPrevTable(op.tableName) ??
         previousSnapshot.views?.find((view) => view.name === op.tableName)
       )?.indexes?.find((i) => i.name === op.indexName);
-      if (!index) {
-        warnings.push(
-          `Cannot invert dropIndex "${op.indexName}" on "${op.tableName}": index not found in previous snapshot.`
+      if (!index)
+        return missingPrevious(
+          warnings,
+          `dropIndex "${op.indexName}" on "${op.tableName}"`
         );
-        return null;
-      }
       return [{ type: "createIndex", tableName: op.tableName, index }];
     }
 
@@ -187,12 +186,11 @@ function invertOperation(
     case "dropForeignKey": {
       const table = findPrevTable(op.tableName);
       const fk = table?.foreignKeys.find((f) => f.name === op.fkName);
-      if (!fk) {
-        warnings.push(
-          `Cannot invert dropForeignKey "${op.fkName}" on "${op.tableName}": foreign key not found in previous snapshot.`
+      if (!fk)
+        return missingPrevious(
+          warnings,
+          `dropForeignKey "${op.fkName}" on "${op.tableName}"`
         );
-        return null;
-      }
       return [{ type: "addForeignKey", tableName: op.tableName, fk }];
     }
 
@@ -210,12 +208,11 @@ function invertOperation(
       const constraint = table?.uniqueConstraints.find(
         (u) => u.name === op.constraintName
       );
-      if (!constraint) {
-        warnings.push(
-          `Cannot invert dropUniqueConstraint "${op.constraintName}" on "${op.tableName}": constraint not found in previous snapshot.`
+      if (!constraint)
+        return missingPrevious(
+          warnings,
+          `dropUniqueConstraint "${op.constraintName}" on "${op.tableName}"`
         );
-        return null;
-      }
       return [
         { type: "addUniqueConstraint", tableName: op.tableName, constraint },
       ];
@@ -232,12 +229,8 @@ function invertOperation(
 
     case "dropPrimaryKey": {
       const table = findPrevTable(op.tableName);
-      if (!table?.primaryKey) {
-        warnings.push(
-          `Cannot invert dropPrimaryKey on "${op.tableName}": primary key not found in previous snapshot.`
-        );
-        return null;
-      }
+      if (!table?.primaryKey)
+        return missingPrevious(warnings, `dropPrimaryKey on "${op.tableName}"`);
       return [
         {
           type: "addPrimaryKey",
@@ -258,18 +251,10 @@ function invertOperation(
       ];
 
     case "dropView": {
-      // A view holds no rows of its own (a materialized one holds what its
-      // creation computes again, with its indexes): dropping one loses
-      // nothing its creation does not give back, so this is no warning.
       const view = previousSnapshot.views?.find(
         (item) => item.name === op.viewName
       );
-      if (!view) {
-        warnings.push(
-          `Cannot invert dropView "${op.viewName}": view not found in previous snapshot.`
-        );
-        return null;
-      }
+      if (!view) return missingPrevious(warnings, `dropView "${op.viewName}"`);
       return [{ type: "createView", view }];
     }
 
@@ -280,12 +265,8 @@ function invertOperation(
       const enumDef = previousSnapshot.enums?.find(
         (e) => e.name === op.enumName
       );
-      if (!enumDef) {
-        warnings.push(
-          `Cannot invert dropEnum "${op.enumName}": enum not found in previous snapshot.`
-        );
-        return null;
-      }
+      if (!enumDef)
+        return missingPrevious(warnings, `dropEnum "${op.enumName}"`);
       return [{ type: "createEnum", enumDef }];
     }
 
@@ -293,20 +274,16 @@ function invertOperation(
       const prevEnum = previousSnapshot.enums?.find(
         (e) => e.name === op.enumName
       );
-      if (!prevEnum) {
-        warnings.push(
-          `Cannot invert alterEnum "${op.enumName}": enum not found in previous snapshot.`
-        );
-        return null;
-      }
+      if (!prevEnum)
+        return missingPrevious(warnings, `alterEnum "${op.enumName}"`);
       if (op.removeValues?.length) {
         warnings.push(
-          `alterEnum "${op.enumName}" removed values [${op.removeValues.join(", ")}]: rolling back restores the values but not replaced row data.`
+          `alterEnum "${op.enumName}" removed [${op.removeValues.join(", ")}]: rollback restores values only.`
         );
       }
       if (op.addValues?.length) {
         warnings.push(
-          `alterEnum "${op.enumName}" rollback removes values [${op.addValues.join(", ")}]: rows using them will fail unless remapped manually.`
+          `alterEnum "${op.enumName}" rollback removes [${op.addValues.join(", ")}]: remap rows manually.`
         );
       }
       return [

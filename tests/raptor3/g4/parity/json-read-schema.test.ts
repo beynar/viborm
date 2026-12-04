@@ -281,7 +281,7 @@ describe("custom JSON schema admission and physical read parity", () => {
       assert.equal(failed.meta?.model, "document");
       assert.equal(failed.meta?.operation, "findMany");
       assert.equal(failed.meta?.scalarType, "int");
-      assert.equal(failed.meta?.reason, "the value is not a canonical integer");
+      assert.equal(failed.meta?.reason, "not an integer");
       assert.equal(failed.isRetryable(), false);
     }
   });

@@ -339,7 +339,7 @@ describe("transaction option contract: refusals are typed and pre-dispatch", () 
       code: "V5005",
     });
     await expect(callBatch(stub, { timeout: 50 })).rejects.toThrow(
-      "$transaction([...])"
+      '"timeout" invalid on batch'
     );
     expect(stub.dispatchCounts()).toEqual(NO_DISPATCH);
   });

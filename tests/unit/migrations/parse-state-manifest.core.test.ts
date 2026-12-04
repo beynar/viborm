@@ -142,12 +142,12 @@ const parentRefusals: readonly ParentRefusal[] = [
   {
     name: "a check kind outside the closed set",
     transition: parent({ originChecks: [check({ kind: "sidecar" })] }),
-    message: "kind must be driver or trusted-read",
+    message: "originChecks[0].kind invalid",
   },
   {
     name: "an unnamed check",
     transition: parent({ originChecks: [check({ id: "" })] }),
-    message: "originChecks[0].id must be a non-empty string",
+    message: "originChecks[0].id must be non-empty string",
   },
   {
     name: "a non-boolean expected check answer",
@@ -159,7 +159,7 @@ const parentRefusals: readonly ParentRefusal[] = [
     transition: parent({
       operations: [operation({ steps: [{ execute, retry: "eventually" }] })],
     }),
-    message: "steps[0].retry must be proven or opaque",
+    message: "steps[0].retry invalid",
   },
   {
     name: "a dispatch whose byte offset is not a safe integer",
@@ -175,37 +175,37 @@ const parentRefusals: readonly ParentRefusal[] = [
   {
     name: "an unidentified operation",
     transition: parent({ operations: [operation({ id: "" })] }),
-    message: "operations[0].id is required",
+    message: "operations[0].id must be non-empty string",
   },
   {
     name: "an unlabelled operation",
     transition: parent({ operations: [operation({ label: "" })] }),
-    message: "operations[0].label is required",
+    message: "operations[0].label must be non-empty string",
   },
   {
     name: "an operation origin outside the closed set",
     transition: parent({ operations: [operation({ origin: "imported" })] }),
-    message: "origin must be generated or manual",
+    message: "origin invalid",
   },
   {
     name: "a risk class V1 does not define",
     transition: parent({ operations: [operation({ risk: "mild" })] }),
-    message: "risk is not a V1 risk class",
+    message: "risk invalid",
   },
   {
     name: "an operation with no steps",
     transition: parent({ operations: [operation({ steps: [] })] }),
-    message: "steps must be a non-empty array",
+    message: "steps must be non-empty array",
   },
   {
     name: "an untagged rollback",
     transition: parent({ rollback: "none" }),
-    message: "state.parents[0].rollback must be a tagged rollback",
+    message: "state.parents[0].rollback invalid rollback",
   },
   {
     name: "a rollback kind V1 does not define",
     transition: parent({ rollback: { kind: "compensating" } }),
-    message: "rollback.kind is not a V1 rollback",
+    message: "rollback.kind invalid",
   },
   {
     name: "schema rollback operations that are not an array",
@@ -221,7 +221,7 @@ const parentRefusals: readonly ParentRefusal[] = [
         requestedBoundary: "eventually",
       },
     }),
-    message: "requestedBoundary must be transactional or stepwise",
+    message: "requestedBoundary invalid",
   },
   {
     name: "manual rollback operations that are not an array",
@@ -237,7 +237,7 @@ const parentRefusals: readonly ParentRefusal[] = [
   {
     name: "a forward boundary outside the closed set",
     transition: parent({ requestedForwardBoundary: "eventually" }),
-    message: "requestedForwardBoundary is invalid",
+    message: "requestedForwardBoundary invalid",
   },
   {
     name: "origin checks that are not an array",
@@ -266,7 +266,7 @@ const manifestRefusals: readonly ManifestRefusal[] = [
   {
     name: "an unnamed state",
     overrides: { name: "" },
-    message: "name must be a non-empty string",
+    message: "name must be non-empty string",
   },
 ];
 
@@ -295,9 +295,7 @@ describe("state manifest parent admission", () => {
     expect(admit([parent()])).toThrowError(
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_CORRUPTION,
-        message: expect.stringContaining(
-          "transitionHash does not match its transition"
-        ),
+        message: expect.stringContaining("transitionHash mismatch"),
       })
     );
   });
@@ -325,9 +323,7 @@ describe("state manifest field admission", () => {
     ).toThrowError(
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_CORRUPTION,
-        message: expect.stringContaining(
-          "stateId does not match the canonical manifest or filename"
-        ),
+        message: expect.stringContaining("stateId mismatch"),
       })
     );
   });
@@ -354,9 +350,7 @@ describe("state manifest parent ordering", () => {
     expect(admit([first, second])).toThrowError(
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-        message: expect.stringContaining(
-          "parents must be sorted by fromState with null first"
-        ),
+        message: expect.stringContaining("state.parents not sorted"),
       })
     );
   });
@@ -369,9 +363,7 @@ describe("state manifest parent ordering", () => {
     expect(admit([twice, twice])).toThrowError(
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-        message: expect.stringContaining(
-          "parents must be sorted by fromState with null first"
-        ),
+        message: expect.stringContaining("state.parents not sorted"),
       })
     );
   });

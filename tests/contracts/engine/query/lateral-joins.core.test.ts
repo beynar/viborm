@@ -230,7 +230,7 @@ describe("PostgreSQL to-one relations", () => {
     expect(statement.values).toEqual([1, 2]);
   });
 
-  test("a bounded related page keeps its to-one relations as subqueries", () => {
+  test("a bounded related page isolates its paged base before joining to-one relations laterally", () => {
     const statement = engine.build(Author, "findMany", {
       include: {
         posts: {
@@ -241,9 +241,22 @@ describe("PostgreSQL to-one relations", () => {
       },
     });
     expect(statement.toStatement("$n")).toBe(
-      'SELECT "q0"."id", "q0"."name", "q0"."email", (SELECT COALESCE(json_agg(json_build_array("q4"."id", "q4"."title", "q4"."content", "q4"."authorId", "q4"."author")), \'[]\'::json) FROM (SELECT "q1"."id", "q1"."title", "q1"."content", "q1"."authorId", (SELECT json_build_array("q3"."id", "q3"."name", "q3"."email") FROM (SELECT "q2"."id", "q2"."name", "q2"."email" FROM "public"."Author" AS "q2" WHERE "q1"."authorId" = "q2"."id" LIMIT $1) AS "q3") AS "author" FROM "public"."posts" AS "q1" WHERE "q0"."id" = "q1"."authorId" ORDER BY "q1"."title" ASC, "q1"."id" ASC LIMIT $2) AS "q4") AS "posts" FROM "public"."Author" AS "q0" ORDER BY "q0"."id" ASC'
+      'SELECT "q0"."id", "q0"."name", "q0"."email", (SELECT COALESCE(json_agg(json_build_array("q5"."id", "q5"."title", "q5"."content", "q5"."authorId", "q5"."author")), \'[]\'::json) FROM (SELECT "q1"."id", "q1"."title", "q1"."content", "q1"."authorId", "q4"."r" AS "author" FROM (SELECT "q1"."id", "q1"."title", "q1"."content", "q1"."authorId" FROM "public"."posts" AS "q1" WHERE "q0"."id" = "q1"."authorId" ORDER BY "q1"."title" ASC, "q1"."id" ASC LIMIT $1) AS "q1" LEFT JOIN LATERAL (SELECT json_build_array("q3"."id", "q3"."name", "q3"."email") AS "r" FROM (SELECT "q2"."id", "q2"."name", "q2"."email" FROM "public"."Author" AS "q2" WHERE "q1"."authorId" = "q2"."id" LIMIT $2) AS "q3") AS "q4" ON TRUE ORDER BY "q1"."title" ASC, "q1"."id" ASC) AS "q5") AS "posts" FROM "public"."Author" AS "q0" ORDER BY "q0"."id" ASC'
     );
-    expect(statement.values).toEqual([1, 2]);
+    expect(statement.values).toEqual([2, 1]);
+  });
+
+  test("a bounded root read with offset isolates its paged base before target-list relation subqueries", () => {
+    const statement = engine.build(Author, "findMany", {
+      orderBy: { id: "asc" },
+      skip: 10,
+      take: 5,
+      include: { posts: { take: 2 } },
+    });
+    expect(statement.toStatement("$n")).toContain(
+      'FROM (SELECT "q0"."id", "q0"."name", "q0"."email" FROM "public"."Author" AS "q0" ORDER BY "q0"."id" ASC LIMIT $2 OFFSET $3) AS "q0" ORDER BY "q0"."id" ASC'
+    );
+    expect(statement.values).toEqual([2, 5, 10]);
   });
 
   test("an unbounded related page joins its to-one relations laterally inside itself", () => {

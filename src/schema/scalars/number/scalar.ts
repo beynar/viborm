@@ -6,6 +6,7 @@ import {
   createDefaultState,
   type DefaultValueInput,
   keyedScalarChain,
+  rebaseOpts,
   type ScalarState,
   type UpdateState,
 } from "../common";
@@ -17,7 +18,7 @@ import type {
   NativeTypeDeclaration,
 } from "../native-types";
 
-const numberBase = v.number();
+const numberBase = /*#__PURE__*/ v.number();
 
 export class NumberScalar<
   State extends ScalarState<"number">,
@@ -151,11 +152,7 @@ export class NumberScalar<
   };
 
   protected rebase(state: State) {
-    return v.number({
-      nullable: state.nullable,
-      array: state.array,
-      schema: state.schema,
-    });
+    return v.number(rebaseOpts(state));
   }
 }
 

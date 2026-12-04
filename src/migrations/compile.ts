@@ -284,7 +284,7 @@ export function compileGeneratedTransition(
   );
   const irreversibleReason =
     missingBackfill && missingBackfill.type === "addColumn"
-      ? `Rollback cannot restore required column "${missingBackfill.tableName}.${missingBackfill.column.name}" without its lost data or an explicit backfill. Author a manual rollback.`
+      ? `Rollback cannot restore required "${missingBackfill.tableName}.${missingBackfill.column.name}" without backfill; author manual rollback.`
       : inverse.operations
           .map((operation) => driver.getIrreversibleRollbackReason(operation))
           .find((reason) => reason !== undefined);
@@ -405,6 +405,15 @@ function operationLabel(operation: DiffOperation): string {
     : operation.type;
 }
 
+const invalidEstate = (message: string) =>
+  new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_ESTATE);
+const unsupportedProvider = (message: string, meta?: Record<string, unknown>) =>
+  new MigrationError(
+    message,
+    VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
+    meta ? { meta } : undefined
+  );
+
 export function compileManualTransition(
   up: readonly Sql[],
   rollback:
@@ -426,12 +435,8 @@ export function compileManualTransition(
     "forward",
     requested
   );
-  if (rollback.kind === "irreversible" && rollback.reason.trim().length === 0) {
-    throw new MigrationError(
-      "Irreversible rollback requires a non-empty reason",
-      VibORMErrorCode.MIGRATION_INVALID_ESTATE
-    );
-  }
+  if (rollback.kind === "irreversible" && rollback.reason.trim().length === 0)
+    throw invalidEstate("Irreversible rollback needs non-empty reason");
   const compiledRollback: MigrationRollbackV1 =
     rollback.kind === "irreversible"
       ? rollback
@@ -466,12 +471,10 @@ export function assertManualStepwiseProof(
     compiled.rollback.kind === "manual" &&
     compiled.rollback.requestedBoundary === "stepwise";
   if (!(forwardStepwise || rollbackStepwise)) return;
-  if (compiled.originChecks.length === 0 || destinationChecks.length === 0) {
-    throw new MigrationError(
-      "Stepwise data-only manual work without complete origin and destination checks is refused before dispatch",
-      VibORMErrorCode.MIGRATION_INVALID_ESTATE
+  if (compiled.originChecks.length === 0 || destinationChecks.length === 0)
+    throw invalidEstate(
+      "Stepwise manual requires origin and destination checks"
     );
-  }
 }
 
 function compileManualOperations(
@@ -481,41 +484,25 @@ function compileManualOperations(
   prefix: string,
   execution: AtomicityClass
 ): MigrationOperationV1[] {
-  if (fragments.length === 0) {
-    throw new MigrationError(
-      `Manual ${prefix} program must contain at least one SQL dispatch`,
-      VibORMErrorCode.MIGRATION_INVALID_ESTATE
+  if (fragments.length === 0)
+    throw invalidEstate(`Manual ${prefix} requires >= 1 dispatch`);
+  if (execution === "stepwise" && dialect === "sqlite")
+    throw unsupportedProvider(
+      `SQLite does not support stepwise manual ${prefix}; use "transactional".`,
+      { dialect, feature: "stepwise execution" }
     );
-  }
-  // Plan S5, refused before the state is published: apply refuses it, so no
-  // SQLite database could ever reach the state.
-  if (execution === "stepwise" && dialect === "sqlite") {
-    throw new MigrationError(
-      `SQLite runs no stepwise manual ${prefix} program: only a transaction holds the write lock under which a migration runs exactly once, and every SQLite statement can run in one. Declare execution: "transactional" for it.`,
-      VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
-      { meta: { dialect, feature: "stepwise execution" } }
-    );
-  }
   return fragments.map((fragment, index) => {
     const text = fragment.toStatement(dialect === "postgresql" ? "$n" : "?");
-    if (text.trim().length === 0) {
-      throw new MigrationError(
-        `Manual ${prefix} SQL dispatch ${index} must contain non-whitespace text`,
-        VibORMErrorCode.MIGRATION_INVALID_ESTATE
-      );
-    }
-    // Refused before the state is published: sent after BEGIN, PostgreSQL
-    // rejects it (25001), so the transition could never apply.
+    if (text.trim().length === 0)
+      throw invalidEstate(`Manual ${prefix} dispatch ${index} is empty`);
     if (
       execution === "transactional" &&
       dialect === "postgresql" &&
       runsConcurrently(text)
-    ) {
-      throw new MigrationError(
-        `Manual ${prefix} SQL dispatch ${index} runs CONCURRENTLY, which PostgreSQL refuses inside a transaction. Declare execution: "stepwise" for it.`,
-        VibORMErrorCode.MIGRATION_INVALID_ESTATE
+    )
+      throw invalidEstate(
+        `Manual ${prefix} dispatch ${index} uses CONCURRENTLY; requires "stepwise".`
       );
-    }
     const parameters = fragment.values.map((value) => encodeParameter(value));
     return {
       id: `manual:${prefix}:${index}`,
@@ -794,31 +781,19 @@ export function assertTransactionalBoundaryHonored(
   requested: "transactional" | "stepwise" | null
 ): void {
   if (requested === "transactional" && !supportsTransactions) {
-    throw new MigrationError(
-      "This producer cannot honor a transactional manual boundary",
-      VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
-    );
+    throw unsupportedProvider("Producer cannot honor transactional boundary");
   }
 }
 
-/**
- * Plan S5, refused while a stored path is prepared, before any of it runs:
- * only a transaction holds SQLite's write lock, under which a migration runs
- * exactly once, and every SQLite statement can run in one. Generate refuses
- * such a program since 1.2.0; this refuses one 1.1.0 published, whichever
- * command would run it. Resolve's retry does not ask: it finishes an attempt
- * 1.1.0 left open.
- */
 export function refuseSqliteStepwise(
   driver: MigrationDriver,
   requested: "transactional" | "stepwise" | null,
   toState: string
 ): void {
   if (requested !== "stepwise" || driver.dialect !== "sqlite") return;
-  throw new MigrationError(
-    'SQLite runs no stepwise program: only a transaction holds the write lock under which a migration runs exactly once, and every SQLite statement can run in one. Nothing ran. Run it with VibORM 1.1.0, or, if no database applied it, remove its state from migration storage and generate it again with `execution: "transactional"`.',
-    VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
-    { meta: { dialect: "sqlite", toState, feature: "stepwise execution" } }
+  throw unsupportedProvider(
+    'SQLite does not support stepwise; use "transactional".',
+    { dialect: "sqlite", toState, feature: "stepwise execution" }
   );
 }
 
@@ -829,10 +804,7 @@ export function classifyStoredAtomicity(
   blob?: Uint8Array
 ): AtomicityClass {
   if (requested === "transactional" && driver.dialect === "mysql") {
-    throw new MigrationError(
-      "This provider cannot honor a transactional manual boundary",
-      VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
-    );
+    throw unsupportedProvider("Provider cannot honor transactional boundary");
   }
   // Neki refuses any statement after a schema change in its transaction, a
   // control write included: there every step commits alone, as before an
@@ -858,10 +830,7 @@ export function encodeParameter(value: unknown): MigrationParameterV1 {
   if (typeof value === "string") return { kind: "string", value };
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      throw new MigrationError(
-        "SQL parameters refuse NaN and Infinity",
-        VibORMErrorCode.MIGRATION_INVALID_ESTATE
-      );
+      throw invalidEstate("SQL parameters refuse NaN and Infinity");
     }
     return { kind: "number", value };
   }
@@ -875,10 +844,7 @@ export function encodeParameter(value: unknown): MigrationParameterV1 {
   const decimal = canonicalDecimalText(value);
   if (decimal !== undefined) return { kind: "decimal", value: decimal };
   if (typeof value === "function" || typeof value === "symbol") {
-    throw new MigrationError(
-      "SQL parameters refuse functions and symbols",
-      VibORMErrorCode.MIGRATION_INVALID_ESTATE
-    );
+    throw invalidEstate("SQL parameters refuse functions and symbols");
   }
   return { kind: "json", value };
 }
@@ -893,7 +859,7 @@ export function decodeParameter(
     case "target-namespace":
       if (targetNamespace === undefined) {
         throw new MigrationError(
-          "A stored target-namespace parameter requires a resolved migration namespace",
+          "Stored target-namespace parameter requires resolved namespace",
           VibORMErrorCode.MIGRATION_INVALID_STATE
         );
       }
@@ -908,10 +874,7 @@ export function decodeParameter(
     case "bytes": {
       const bytes = decodeCanonicalBase64(parameter.value);
       if (bytes === undefined) {
-        throw new MigrationError(
-          "Stored bytes parameter is not canonical Base64",
-          VibORMErrorCode.MIGRATION_INVALID_ESTATE
-        );
+        throw invalidEstate("Stored bytes parameter is not canonical Base64");
       }
       return bytes;
     }
@@ -921,9 +884,8 @@ export function decodeParameter(
       return parameter.value;
     default: {
       const kind: never = parameter;
-      throw new MigrationError(
-        `Unknown SQL parameter kind: ${JSON.stringify(kind)}`,
-        VibORMErrorCode.MIGRATION_INVALID_ESTATE
+      throw invalidEstate(
+        `Unknown SQL parameter kind: ${JSON.stringify(kind)}`
       );
     }
   }

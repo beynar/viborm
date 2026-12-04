@@ -27,7 +27,11 @@ import type {
 import { installAdapterInternals } from "../../adapter-internals";
 import { installAdapterNamespace } from "../../adapter-namespace";
 import type { QueryParts } from "../../adapter-query-parts";
-import { passThroughParseResult } from "../../adapter-result-parser";
+import {
+  passThroughParseField,
+  passThroughParseRelation,
+  passThroughParseResult,
+} from "../../adapter-result-parser";
 import { createNamedConstraintIdentities } from "../../constraint-identity";
 import {
   type DatabaseAdapter,
@@ -55,6 +59,7 @@ import {
   assembleSelectQuery,
 } from "../../shared/select-assembly";
 import {
+  bytesToHex,
   createAggregateFunctions,
   createCastExpression,
   createCommonExpressions,
@@ -70,6 +75,7 @@ import {
   createLateralJoins,
   createLogicalOperators,
   createMutationCommands,
+  createNativeNullsOrderBy,
   createNullOperators,
   createNumericSetOperations,
   createOnConflictBuilders,
@@ -81,6 +87,8 @@ import {
   createStandardLiterals,
   createSubqueries,
   escapeLikeLiteral,
+  identitySql,
+  pipeConcat,
 } from "../../shared/standard-sql";
 import { arrayLiteralText } from "./array-literal";
 
@@ -102,32 +110,35 @@ function postgresLikePattern(kind: TextMatch, value: Sql): Sql {
     return sql`${head + escapeLikeLiteral(literal) + tail}`;
   return sql`(${sql.raw(head && "'%' || ")}REPLACE(REPLACE(REPLACE(CAST(${value} AS TEXT), CHR(92), CHR(92) || CHR(92)), '%', CHR(92) || '%'), '_', CHR(92) || '_')${sql.raw(tail && " || '%'")})`;
 }
+const postgresLike =
+  (kind: TextMatch) =>
+  (column: Sql, value: Sql): Sql =>
+    sql`${column} LIKE ${postgresLikePattern(kind, value)} ESCAPE '\\'`;
+
+const jsonCallStrings = (fn: string, count: number): string[] => {
+  const strings = [`${fn}(`];
+  for (let at = 1; at < count; at++) strings.push(", ");
+  strings.push(")");
+  return strings;
+};
+
 /** The strings of `json_build_array` over `count` members, made once per count. */
 const ARRAY_STRINGS: string[][] = [];
 function postgresJsonArray(items: Sql[]): Sql {
   if (items.length === 0) return sql.raw`'[]'::json`;
-  // One call: its strings are a fact of the member count alone, and the
-  // caller's own list holds its values, so a related row's document is one
-  // fragment and nothing else.
   if (items.length <= 100) {
-    let strings = ARRAY_STRINGS[items.length];
-    if (strings === undefined) {
-      strings = ["json_build_array("];
-      for (let at = 1; at < items.length; at++) strings.push(", ");
-      strings.push(")");
-      ARRAY_STRINGS[items.length] = strings;
-    }
+    const strings = (ARRAY_STRINGS[items.length] ??= jsonCallStrings(
+      "json_build_array",
+      items.length
+    ));
     return new Sql(strings, items);
   }
   const chunks: Sql[] = [];
-  // PostgreSQL limits a function call to 100 arguments, and one fragment
-  // per call is what {@link postgresJsonObject} measured.
   for (let start = 0; start < items.length; start += 100) {
-    const end = Math.min(items.length, start + 100);
-    const strings = ["jsonb_build_array("];
-    for (let at = start + 1; at < end; at++) strings.push(", ");
-    strings.push(")");
-    chunks.push(new Sql(strings, items.slice(start, end)));
+    const slice = items.slice(start, start + 100);
+    chunks.push(
+      new Sql(jsonCallStrings("jsonb_build_array", slice.length), slice)
+    );
   }
   return sql`(${sql.join(chunks, " || ")})::json`;
 }
@@ -193,10 +204,7 @@ function arrayParameter(members: readonly Sql[]): ArrayParameter | undefined {
     )
       return;
     const value = member.values[0];
-    if (value instanceof Uint8Array)
-      elements.push(
-        `\\x${Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("")}`
-      );
+    if (value instanceof Uint8Array) elements.push(`\\x${bytesToHex(value)}`);
     else if (
       typeof value === "string" ||
       typeof value === "number" ||
@@ -258,6 +266,11 @@ const storesInstant = ({ withTimezone, nativeType }: PeriodSource): boolean => {
 
 const NON_TEXT_STRING_TYPE =
   /^(?:inet|cidr|macaddr8?|uuid|xml|tsvector|tsquery|bit|varbit)(?:\(|$)/i;
+
+const pgAssert =
+  (not: string) =>
+  (query: Sql): Sql =>
+    sql`SELECT 1 / CASE WHEN ${sql.raw(not)}EXISTS (${query}) THEN 1 ELSE 0 END AS "__viborm_assert__"`;
 
 export class PostgresAdapter implements DatabaseAdapter {
   /**
@@ -381,12 +394,9 @@ export class PostgresAdapter implements DatabaseAdapter {
   operators = {
     ...createComparisonOperators(),
 
-    containsText: (column: Sql, value: Sql): Sql =>
-      sql`${column} LIKE ${postgresLikePattern("contains", value)} ESCAPE '\\'`,
-    startsWithText: (column: Sql, value: Sql): Sql =>
-      sql`${column} LIKE ${postgresLikePattern("startsWith", value)} ESCAPE '\\'`,
-    endsWithText: (column: Sql, value: Sql): Sql =>
-      sql`${column} LIKE ${postgresLikePattern("endsWith", value)} ESCAPE '\\'`,
+    containsText: postgresLike("contains"),
+    startsWithText: postgresLike("startsWith"),
+    endsWithText: postgresLike("endsWith"),
     // `ILIKE` folds case as the column's collation does: every letter on a
     // libc or ICU locale, ASCII only on a `C` one. On the bare column, so a
     // trigram index on it serves the filter.
@@ -477,7 +487,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       const type = nativeTypeFor(nativeType, "pg")?.type;
       if (!textOperation && type?.toLowerCase() === "xml")
         throw new UnsupportedOperationError(
-          "PostgreSQL XML has no equality or ordering operator; use a text pattern filter or raw SQL.",
+          "PostgreSQL XML has no equality/order operator.",
           { meta: { dialect: "pg", scalarType: "string" } }
         );
       return textOperation && type && NON_TEXT_STRING_TYPE.test(type)
@@ -487,11 +497,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     caseFold: (expr: Sql, nativeType?: NativeTypeDeclaration): Sql =>
       sql`LOWER(${this.expressions.caseSensitiveText(expr, nativeType, true)})`,
 
-    concat: (...parts: Sql[]): Sql => {
-      if (parts.length === 0) return sql.raw`''`;
-      if (parts.length === 1) return parts[0]!;
-      return sql`(${sql.join(parts, " || ")})`;
-    },
+    concat: pipeConcat,
 
     greatest: (...exprs: Sql[]): Sql => sql`GREATEST(${sql.join(exprs, ", ")})`,
     least: (...exprs: Sql[]): Sql => sql`LEAST(${sql.join(exprs, ", ")})`,
@@ -542,9 +548,9 @@ export class PostgresAdapter implements DatabaseAdapter {
   json = {
     equals: (left: Sql, right: Sql): Sql =>
       sql`(${left})::jsonb = (${right})::jsonb`,
-    boolean: (condition: Sql): Sql => condition,
-    document: (expression: Sql): Sql => expression,
-    number: (expression: Sql): Sql => expression,
+    boolean: identitySql,
+    document: identitySql,
+    number: identitySql,
 
     object: postgresJsonObject,
 
@@ -569,7 +575,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     // jsonb_typeof is NULL) short-circuits to NULL instead of raising
     // "invalid input syntax for type double precision"
     numberAtPath: (column: Sql, path: string[]): Sql =>
-      sql`(CASE WHEN jsonb_typeof((${column})::jsonb#>${path}::text[]) = 'number' THEN ((${column})::jsonb#>>${path}::text[])::double precision END)`,
+      sql`(CASE WHEN jsonb_typeof(${this.json.extract(column, path)}) = 'number' THEN (${this.json.extractText(column, path)})::double precision END)`,
 
     // COLLATE "C" pins byte (= code point) ordering; the database's default
     // collation (en_US.UTF-8 and friends) orders 'a' before 'B', which would
@@ -577,7 +583,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     stringAtPath: (column: Sql, path: string[]): Sql =>
       sql`(${this.json.foldableStringAtPath(column, path)} COLLATE "C")`,
     foldableStringAtPath: (column: Sql, path: string[]): Sql =>
-      sql`(CASE WHEN jsonb_typeof((${column})::jsonb#>${path}::text[]) = 'string' THEN (${column})::jsonb#>>${path}::text[] END)`,
+      sql`(CASE WHEN jsonb_typeof(${this.json.extract(column, path)}) = 'string' THEN ${this.json.extractText(column, path)} END)`,
 
     contains: (target: Sql, value: Sql): Sql =>
       sql`(${target})::jsonb @> ${value}`,
@@ -636,14 +642,7 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   orderBy = {
     ...createDirectionOrderBy(),
-    nullsFirst: (column: Sql, direction: "asc" | "desc"): Sql =>
-      direction === "desc"
-        ? sql`${column} DESC NULLS FIRST`
-        : sql`${column} ASC NULLS FIRST`,
-    nullsLast: (column: Sql, direction: "asc" | "desc"): Sql =>
-      direction === "desc"
-        ? sql`${column} DESC NULLS LAST`
-        : sql`${column} ASC NULLS LAST`,
+    ...createNativeNullsOrderBy(),
   };
 
   clauses = createStandardClauses();
@@ -722,10 +721,8 @@ export class PostgresAdapter implements DatabaseAdapter {
   };
 
   assertions = {
-    exists: (query: Sql): Sql =>
-      sql`SELECT 1 / CASE WHEN EXISTS (${query}) THEN 1 ELSE 0 END AS "__viborm_assert__"`,
-    notExists: (query: Sql): Sql =>
-      sql`SELECT 1 / CASE WHEN NOT EXISTS (${query}) THEN 1 ELSE 0 END AS "__viborm_assert__"`,
+    exists: pgAssert(""),
+    notExists: pgAssert("NOT "),
   };
 
   joins = {
@@ -807,10 +804,9 @@ export class PostgresAdapter implements DatabaseAdapter {
   vector = {
     literal: (values: number[]): Sql => {
       if (values.some((value) => !Number.isFinite(Math.fround(value))))
-        throw new QueryError(
-          "PostgreSQL vector components must fit a finite float32 value.",
-          { code: VibORMErrorCode.INVALID_INPUT }
-        );
+        throw new QueryError("PG vector requires finite float32.", {
+          code: VibORMErrorCode.INVALID_INPUT,
+        });
       return sql`${`[${values.join(",")}]`}::vector`;
     },
 
@@ -832,6 +828,9 @@ export class PostgresAdapter implements DatabaseAdapter {
   #createGeoPointSql(): GeoPointSql {
     const longitude = (point: Sql): Sql => sql`ST_X(${point}::geometry)`;
     const latitude = (point: Sql): Sql => sql`ST_Y(${point}::geometry)`;
+    const geojson = (json: string): Sql =>
+      sql`ST_SetSRID(ST_GeomFromGeoJSON(${json}), 4326)::geography`;
+    const rad = (coord: Sql): Sql => sql`RADIANS(${coord})`;
     return {
       value: (pointLongitude, pointLatitude) =>
         sql`ST_SetSRID(ST_MakePoint(${pointLongitude}, ${pointLatitude}), 4326)::geography`,
@@ -845,27 +844,18 @@ export class PostgresAdapter implements DatabaseAdapter {
           const polygons = geoBoundsIndexPolygons(bounds);
           if (polygons.length === 0) return;
           return this.operators.or(
-            ...polygons.map(
-              (polygon) =>
-                sql`${point} && ST_SetSRID(ST_GeomFromGeoJSON(${polygon}), 4326)::geography`
-            )
+            ...polygons.map((polygon) => sql`${point} && ${geojson(polygon)}`)
           );
         }
       ),
-      withinPolygon: (point, polygon) => {
-        const geography = sql`ST_SetSRID(ST_GeomFromGeoJSON(${geoPolygonJson(
-          polygon
-        )}), 4326)::geography`;
-        return sql`ST_Intersects(${geography}, ${point})`;
-      },
+      withinPolygon: (point, polygon) =>
+        sql`ST_Intersects(${geojson(geoPolygonJson(polygon))}, ${point})`,
       distance: (left, right) => {
-        const leftLongitude = sql`RADIANS(ST_X(${left}::geometry))`;
-        const leftLatitude = sql`RADIANS(ST_Y(${left}::geometry))`;
-        const rightLongitude = sql`RADIANS(ST_X(${right}::geometry))`;
-        const rightLatitude = sql`RADIANS(ST_Y(${right}::geometry))`;
-        const haversine = sql`POWER(SIN((${rightLatitude} - ${leftLatitude}) / 2), 2) + COS(${leftLatitude}) * COS(${rightLatitude}) * POWER(SIN((${rightLongitude} - ${leftLongitude}) / 2), 2)`;
-        // PostgreSQL's LEAST/GREATEST ignore NULL operands. The explicit arm is
-        // what keeps a nullable source point's distance NULL rather than zero.
+        const lLon = rad(longitude(left));
+        const lLat = rad(latitude(left));
+        const rLon = rad(longitude(right));
+        const rLat = rad(latitude(right));
+        const haversine = sql`POWER(SIN((${rLat} - ${lLat}) / 2), 2) + COS(${lLat}) * COS(${rLat}) * POWER(SIN((${rLon} - ${lLon}) / 2), 2)`;
         return sql`CASE WHEN ${left} IS NULL OR ${right} IS NULL THEN NULL ELSE CAST(${GEO_POINT_EARTH_RADIUS_METERS} AS double precision) * 2 * ASIN(SQRT(LEAST(1, GREATEST(0, ${haversine})))) END`;
       },
     };
@@ -898,22 +888,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     // and `leg-probe-postgresjs-2.log`), with `COUNT(*)` arriving as the text
     // `"2"` on both transports.
     parseResult: passThroughParseResult,
-
-    parseRelation: (
-      _value: unknown,
-      next: (value?: unknown) => unknown
-    ): unknown => {
-      // PostgreSQL returns native JSON objects - passthrough
-      return next();
-    },
-
-    parseField: (
-      _value: unknown,
-      _scalarType: string,
-      next: (value?: unknown) => unknown
-    ): unknown => {
-      // PostgreSQL has native types - passthrough
-      return next();
-    },
+    parseRelation: passThroughParseRelation,
+    parseField: passThroughParseField,
   };
 }

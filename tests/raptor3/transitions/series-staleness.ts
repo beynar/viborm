@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { createClient } from "@client/client";
@@ -389,7 +390,7 @@ function seriesStalenessScenario(
             observation.outcome.failure.message,
             parentReused
               ? "Cannot update relation 'spokes': parent record changed across a committed segment."
-              : "Cannot update relation 'spokes': target record was not found for this parent."
+              : "Cannot update 'spokes': target not found for parent."
           );
           if (memberMissing) {
             const meta = observation.outcome.failure.meta;

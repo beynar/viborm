@@ -41,7 +41,7 @@ const schema = { Doc };
 
 beforeAll(() => hydrateSchemaNames(schema));
 
-const PATH_WITH_SENTINEL = /cannot combine 'path' with the DbNull sentinel/;
+const PATH_WITH_SENTINEL = /cannot combine 'path' with DbNull/;
 
 type DialectCase = {
   name: string;

@@ -106,7 +106,7 @@ describe("GeoPoint retained negative operation keys", () => {
       });
 
       expect(firstMessage(result.issues)).toContain(
-        `A GeoPoint cannot be projected by '${aggregate}'; use a distance projection or '_count'.`
+        `GeoPoint cannot use '${aggregate}'; use '_distance' or '_count'.`
       );
     });
 
@@ -119,7 +119,7 @@ describe("GeoPoint retained negative operation keys", () => {
       });
 
       expect(firstMessage(result.issues)).toContain(
-        `A GeoPoint cannot be ordered by '${aggregate}'; use '_distance' or '_count'.`
+        `GeoPoint cannot be ordered by '${aggregate}'; use '_distance' or '_count'.`
       );
     });
   }
@@ -134,7 +134,7 @@ describe("GeoPoint retained negative operation keys", () => {
     });
 
     expect(firstMessage(result.issues)).toBe(
-      "A GeoPoint cannot be used in 'having'."
+      "GeoPoint unsupported in 'having'."
     );
   });
 

@@ -15,15 +15,22 @@ import type {
 } from "@schema/relation/types";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
 import { refusingUndefinedOnlyWhere } from "@validation/model/args/bulk-write-where";
-import { refuseDefaultOnlySkipDuplicates } from "@validation/model/args/mutation";
+import { boolean } from "../primitives/boolean";
 import { createSchema, fail, ok, validateSchema } from "../primitives/helpers";
-import v, { type V } from "../primitives/v";
-import type { VibSchema } from "../types";
+import { lazy } from "../primitives/lazy";
+import { object } from "../primitives/object";
+import { singleOrArray } from "../primitives/single-or-array";
+import type { V } from "../primitives/v";
 import type { NestedCreateManySchema } from "./create";
 import {
+  connectOrCreateSchema,
   type GetTargetSchemas,
   type JunctionSchemas,
+  linkedMany,
+  nestedCreateManySchema,
   type SchemaGetter,
+  toOneSupplyEntries,
+  upsertObject,
   type WithLinkWrite,
   withLinkWrite,
 } from "./helpers";
@@ -106,44 +113,23 @@ export function toOneUpdateTargetFactory<
   getUpdateSchema: () => UpdateSchema
 ): ToOneUpdateTargetWithDataSchema<S, UpdateSchema> {
   const updateSchema = getUpdateSchema;
-  const wrapper = v.object(
+  const wrapper = object(
     {
       where: () => targetSchemas().core.where,
       data: updateSchema,
     },
     { atLeast: ["data"] }
   );
-  // The bare arm is reached through a thunk: building it here would resolve the
-  // target model's schemas while this one is still under construction, which never
-  // terminates for a self-referential relation.
-  const bare = v.lazy(updateSchema);
-  const members: readonly VibSchema<unknown, unknown>[] = [
-    wrapper as unknown as VibSchema<unknown, unknown>,
-    bare as unknown as VibSchema<unknown, unknown>,
-  ];
-  // Does the TARGET own an update key named `data`? Answered from the target's own
-  // update schema (its entries are one key per updatable field and relation), and
-  // only ONCE — but not before the first parse, because resolving the target's
-  // schemas here would not terminate for a self-referential relation. An update
-  // schema whose entries cannot be read is treated as owning the key: the
-  // ambiguous spelling is then REFUSED rather than guessed.
+  const bare = lazy(updateSchema);
   let ownsDataKey: boolean | undefined;
-  const targetOwnsDataField = (): boolean => {
-    if (ownsDataKey === undefined) {
-      ownsDataKey = Object.hasOwn(updateSchema().entries, "data");
-    }
-    return ownsDataKey;
-  };
   const schema = createSchema<unknown, unknown>("union", (value) => {
-    const ownsData = targetOwnsDataField();
+    const ownsData = (ownsDataKey ??= Object.hasOwn(
+      updateSchema().entries,
+      "data"
+    ));
     const form = readToOneUpdateForm(value, ownsData);
     if (form === "ambiguous") return fail(AMBIGUOUS_TO_ONE_UPDATE);
     if (form === "envelope") return validateSchema(wrapper, value);
-    // The bare arm is CANONICALIZED into the same envelope the wrapper arm emits.
-    // Without it, `core.update`'s scalar-shorthand rewrite makes the bare output of
-    // a model owning a `data` field indistinguishable from a wrapper, and every
-    // reader downstream of this parse would resolve the form differently than the
-    // user wrote it.
     const parsed = validateSchema(bare, value);
     return parsed.issues
       ? parsed
@@ -151,10 +137,9 @@ export function toOneUpdateTargetFactory<
           toOneUpdateEnvelope(parsed.value as Record<string, unknown>, ownsData)
         );
   });
-  // Mirror `v.union`'s introspection surface so JSON-schema conversion sees the
-  // alternatives it expects (the same shape `toOneFilterFactory` publishes).
-  (schema as { options?: unknown }).options = members;
-  return schema as unknown as ToOneUpdateTargetWithDataSchema<S, UpdateSchema>;
+  return Object.assign(schema, {
+    options: [wrapper, bare],
+  }) as unknown as ToOneUpdateTargetWithDataSchema<S, UpdateSchema>;
 }
 
 /**
@@ -270,68 +255,30 @@ export const toOneUpdateFactory = <
   // edge, so the divergent payload refuses here, as `Unknown key`, like every
   // other schema's.
   const getUpdateSchema = projection.getUpdateSchema;
+  const getWhereUnique = () => targetSchemas().core.whereUnique;
 
-  const connectOrCreateSchema = v.object(
-    {
-      where: () => targetSchemas().core.whereUnique,
-      create: getCreateSchema,
-    },
-    { partial: false }
-  );
-
-  const upsertSchema = v.object(
-    {
-      create: getCreateSchema,
-      update: getUpdateSchema,
-    },
-    { partial: false }
-  );
-
-  const baseEntries = {
-    create: getCreateSchema,
-    connect: () => targetSchemas().core.whereUnique,
-    connectOrCreate: connectOrCreateSchema,
-    // Bare data OR `{ where?, data }` — the wrapper's `where` filters the
-    // currently connected record (see `toOneUpdateTargetFactory`).
+  const entries: Record<string, unknown> = {
+    ...toOneSupplyEntries(getCreateSchema, getWhereUnique),
     update: () =>
       toOneUpdateTargetFactory<S, T, ReturnType<typeof getUpdateSchema>>(
         targetSchemas,
         getUpdateSchema
       ),
-    upsert: upsertSchema,
+    upsert: object(
+      { create: getCreateSchema, update: getUpdateSchema },
+      { partial: false }
+    ),
   };
-  // The DIRECTION, read from the declaration: a slot that completed
-  // `.fields(...).references(...)` carries the membership on its own row.
-  const isChildHeld = state.foreignKey === undefined;
-
-  // The SLOT fact: a relation that must hold a record owns neither removal verb.
-  if (!slotMayBeEmpty(resolved)) {
-    return toOneMutationSchema(
-      baseEntries,
-      undefined,
-      isChildHeld
-    ) as unknown as ToOneUpdateSchema<Source, Key, S>;
+  if (slotMayBeEmpty(resolved)) {
+    if (membershipCanBeCleared(resolved)) entries.disconnect = boolean();
+    entries.delete = boolean();
   }
 
-  // The MEMBERSHIP fact, asked from the same resolved edge: an empty slot does not
-  // imply a clearable membership. An inverse whose stored reference has no nullable
-  // member can lose its record but cannot cut the connection, so it publishes
-  // `delete` without `disconnect`.
-  return (membershipCanBeCleared(resolved)
-    ? toOneMutationSchema(
-        {
-          ...baseEntries,
-          disconnect: v.boolean(),
-          delete: v.boolean(),
-        },
-        undefined,
-        isChildHeld
-      )
-    : toOneMutationSchema(
-        { ...baseEntries, delete: v.boolean() },
-        undefined,
-        isChildHeld
-      )) as unknown as ToOneUpdateSchema<Source, Key, S>;
+  return toOneMutationSchema(
+    entries,
+    undefined,
+    state.foreignKey === undefined
+  ) as unknown as ToOneUpdateSchema<Source, Key, S>;
 };
 
 /**
@@ -438,85 +385,52 @@ export const toManyUpdateFactory = <
     resolved,
     targetSchemas
   );
-  const getCreateSchema = projection.getCreateSchema;
-  // N1 — see the to-one factory above and {@link ProjectedNestedUpdate}.
-  const getUpdateSchema = projection.getUpdateSchema;
-  const getSelectedUpsertUpdateSchema =
-    projection.getSelectedUpsertUpdateSchema;
-
-  const createManySchema = v.object(
-    {
-      data: () => v.array(getCreateSchema()),
-      skipDuplicates: v.boolean({ optional: true }),
-    },
-    { atLeast: ["data"], refuse: refuseDefaultOnlySkipDuplicates }
-  );
-
-  const connectOrCreateSchema = v.object(
-    {
-      where: () => targetSchemas().core.whereUnique,
-      create: getCreateSchema,
-    },
-    { partial: false }
-  );
-
-  const updateSchema = v.object(
-    {
-      where: () => targetSchemas().core.whereUniqueExtended,
-      data: getUpdateSchema,
-    },
-    { atLeast: ["where", "data"] }
-  );
-
-  const updateManySchema = refusingUndefinedOnlyWhere(
-    v.object(
-      {
-        where: () => targetSchemas().core.where,
-        data: getUpdateSchema,
-      },
-      { atLeast: ["data"] }
-    ),
-    "updateMany",
-    true,
-    "where"
-  );
-
-  const upsertSchema = v.object(
-    {
-      where: () => targetSchemas().core.whereUniqueExtended,
-      create: getCreateSchema,
-      update: getSelectedUpsertUpdateSchema,
-    },
-    { partial: false }
-  );
-
-  // ONE expression, one owner. A junction membership always clears — the junction
-  // row goes and no column on either row is nulled — and that is the answer the
-  // clearability owner gives for an ordinary junction, for a member junction, and
-  // for a PLURAL variant collection inverse alike (§9.5). A to-many slot whose
-  // partner holds a stored reference clears exactly when that reference has a
-  // nullable member. There is no second cardinality test here any more.
-  const disconnectEntry = membershipCanBeCleared(resolved)
-    ? {
-        disconnect: () => v.singleOrArray(targetSchemas().core.whereUnique),
-      }
-    : {};
-
+  const { getCreateSchema, getUpdateSchema, getSelectedUpsertUpdateSchema } =
+    projection;
+  const getWhereUnique = () => targetSchemas().core.whereUnique;
+  const getWhereUniqueExtended = () => targetSchemas().core.whereUniqueExtended;
   const linked = withLinkWrite(resolved, junctionSchemas);
-  return v.object({
-    create: () => v.singleOrArray(linked(getCreateSchema())),
-    createMany: createManySchema,
-    connect: () => v.singleOrArray(linked(targetSchemas().core.whereUnique)),
-    ...disconnectEntry,
-    delete: () => v.singleOrArray(targetSchemas().core.whereUniqueExtended),
-    connectOrCreate: v.singleOrArray(linked(connectOrCreateSchema)),
-    set: () => v.singleOrArray(linked(targetSchemas().core.whereUnique)),
-    update: v.singleOrArray(updateSchema),
-    updateMany: v.singleOrArray(updateManySchema),
-    upsert: v.singleOrArray(upsertSchema),
+  const many = linkedMany(linked);
+
+  return object({
+    create: many(getCreateSchema),
+    createMany: nestedCreateManySchema(getCreateSchema),
+    connect: many(getWhereUnique),
+    ...(membershipCanBeCleared(resolved)
+      ? { disconnect: () => singleOrArray(getWhereUnique()) }
+      : {}),
+    delete: () => singleOrArray(getWhereUniqueExtended()),
+    connectOrCreate: singleOrArray(
+      linked(connectOrCreateSchema(getWhereUnique, getCreateSchema))
+    ),
+    set: many(getWhereUnique),
+    update: singleOrArray(
+      object(
+        { where: getWhereUniqueExtended, data: getUpdateSchema },
+        { atLeast: ["where", "data"] }
+      )
+    ),
+    updateMany: singleOrArray(
+      refusingUndefinedOnlyWhere(
+        object(
+          { where: () => targetSchemas().core.where, data: getUpdateSchema },
+          { atLeast: ["data"] }
+        ),
+        "updateMany",
+        true,
+        "where"
+      )
+    ),
+    upsert: singleOrArray(
+      upsertObject(
+        getWhereUniqueExtended,
+        getCreateSchema,
+        getSelectedUpsertUpdateSchema
+      )
+    ),
     deleteMany: () =>
       refusingUndefinedOnlyWhere(
-        v.singleOrArray(targetSchemas().core.where),
+        singleOrArray(targetSchemas().core.where),
         "deleteMany",
         true
       ),

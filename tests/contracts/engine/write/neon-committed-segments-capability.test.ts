@@ -410,7 +410,7 @@ describe("H2 — Neon HTTP committed-segment boundaries", () => {
       expect(rejection).toBeInstanceOf(QueryEngineError);
       expect(rejection).toHaveProperty(
         "message",
-        "Record-series execution failed at a committed-segment boundary."
+        "Record-series failed at committed segment."
       );
       expect(rejection).toMatchObject({
         meta: {
@@ -478,7 +478,7 @@ describe("H2 — Neon HTTP committed-segment boundaries", () => {
     expect(rejection).toBeInstanceOf(QueryError);
     expect(rejection).toHaveProperty(
       "message",
-      'Driver "neon-http" returned a malformed result payload for operation "malformed-cardinality": expected 1 statement results but received 0.'
+      'Driver "neon-http" malformed result for "malformed-cardinality": expected 1 statement results but received 0.'
     );
     expect(fakeNeonState.events).toEqual([
       "transaction-start",
@@ -511,7 +511,7 @@ describe("H2 — Neon HTTP committed-segment boundaries", () => {
     expect(rejection).toBeInstanceOf(QueryError);
     expect(rejection).toHaveProperty(
       "message",
-      'Driver "neon-http" returned a malformed result payload for operation "malformed-statement": expected fullResults object with object rows and explicit rowCount.'
+      'Driver "neon-http" malformed result for "malformed-statement": expected fullResults with object rows and rowCount.'
     );
     expect(fakeNeonState.events).toEqual([
       "transaction-start",

@@ -133,8 +133,7 @@ export function liftForeignKeyPragmas(
   }
   if (foreignKeyPragmasCannotBeLifted(driver)) {
     throw new MigrationError(
-      `The driver "${driver.driverName}" runs migrations without a transaction, so a SQLite table recreation cannot be proven to keep the rows that reference it: if \`PRAGMA foreign_keys=OFF\` did not take, \`DROP TABLE\` would delete or null every child row and nothing could roll it back. ` +
-        "The change is refused before any statement runs. Run it through a driver with transactions.",
+      `Driver "${driver.driverName}" has no transactions for SQLite table recreation.`,
       VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
       {
         meta: { driver: driver.driverName, feature: "SQLite table recreation" },
@@ -217,8 +216,8 @@ async function assertEnforcement(
   if (Number(read) === expected) return;
   throw new MigrationError(
     expected === 0
-      ? `PRAGMA foreign_keys reads ${String(read)} after PRAGMA foreign_keys=OFF on the driver "${driver.driverName}", so a SQLite table recreation would delete or null the rows that reference it. The change is refused before any statement runs; foreign keys were re-enabled.`
-      : `The change committed, but PRAGMA foreign_keys reads ${String(read)} after PRAGMA foreign_keys=ON on the driver "${driver.driverName}": foreign keys may not be enforced on this connection. Disconnect the client before running other queries on it.`,
+      ? `PRAGMA foreign_keys=${String(read)} after OFF on "${driver.driverName}".`
+      : `Committed, but PRAGMA foreign_keys=${String(read)} after ON on "${driver.driverName}".`,
     VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
     { meta: { driver: driver.driverName, pragma: "foreign_keys", expected } }
   );
@@ -254,8 +253,7 @@ function keepingChildren(transaction: AnyDriver): AnyDriver {
       );
       if (changed.length > 0) {
         throw new MigrationError(
-          `Rows referencing "${parent}" changed when it was dropped with foreign keys lifted (${changed.join(", ")}), so the batch was rolled back. ` +
-            "The driver did not really disable foreign keys, and DROP TABLE fired the referential actions.",
+          `Rows referencing "${parent}" changed during DROP TABLE (${changed.join(", ")}); rolled back.`,
           VibORMErrorCode.MIGRATION_FAILED,
           { meta: { driver: transaction.driverName, table: parent } }
         );
@@ -278,8 +276,7 @@ function droppedTable(sql: string): string | undefined {
   const name = match?.[1]?.replaceAll('""', '"') ?? match?.[2];
   if (name !== undefined) return name;
   throw new MigrationError(
-    "A SQLite migration that recreates a table also runs a DROP TABLE whose table name cannot be read, so the rows referencing that table cannot be counted around the drop. " +
-      'The batch was rolled back. Spell the drop as DROP TABLE "name" (or a plain identifier) in its own statement.',
+    'Unparseable DROP TABLE during SQLite recreation; rolled back. Use DROP TABLE "name".',
     VibORMErrorCode.MIGRATION_FAILED
   );
 }
@@ -358,8 +355,7 @@ export async function assertForeignKeysIntact(
     ),
   ];
   throw new MigrationError(
-    `Migration left ${result.rows.length} row(s) violating a foreign key (${offenders.join(", ")}). ` +
-      "A SQLite table recreation runs with foreign keys disabled, so the batch was rolled back rather than committed against a broken reference.",
+    `Migration left ${result.rows.length} row(s) violating a foreign key (${offenders.join(", ")}); rolled back.`,
     VibORMErrorCode.MIGRATION_FAILED
   );
 }

@@ -471,10 +471,26 @@ function refuseConstraintNameMismatch(
   desired: string
 ): never {
   throw new MigrationError(
-    `Constraint "${table}.${actual}" already enforces the desired definition under a different physical name ("${desired}"). This declaration cannot faithfully adopt that name. Synchronization refuses before effects instead of dropping and recreating an equivalent constraint. Public key names select fields; they do not declare physical constraint names.`,
+    `Constraint "${table}.${actual}" enforces "${desired}" under different name; rename or drop first.`,
     VibORMErrorCode.FEATURE_NOT_SUPPORTED,
     { meta: { table, constraint: actual } }
   );
+}
+
+function checkConstraintNameChurn<T extends { readonly name: string }>(
+  tableName: string,
+  currentList: readonly T[],
+  desiredList: readonly T[],
+  shapeOf: (item: T) => string
+): void {
+  for (const constraint of desiredList) {
+    if (currentList.some((actual) => actual.name === constraint.name)) continue;
+    const actual = currentList.find(
+      (candidate) => shapeOf(candidate) === shapeOf(constraint)
+    );
+    if (actual)
+      refuseConstraintNameMismatch(tableName, actual.name, constraint.name);
+  }
 }
 
 function diffTable(
@@ -491,29 +507,18 @@ function diffTable(
   const ambiguousChanges: AmbiguousChange[] = [];
 
   if (!matchConstraintsByShape && refuseConstraintNameChurn) {
-    for (const constraint of desired.foreignKeys) {
-      if (current.foreignKeys.some((actual) => actual.name === constraint.name))
-        continue;
-      const actual = current.foreignKeys.find(
-        (actual) => foreignKeyShape(actual) === foreignKeyShape(constraint)
-      );
-      if (actual)
-        refuseConstraintNameMismatch(tableName, actual.name, constraint.name);
-    }
-    for (const constraint of desired.uniqueConstraints) {
-      if (
-        current.uniqueConstraints.some(
-          (actual) => actual.name === constraint.name
-        )
-      )
-        continue;
-      const actual = current.uniqueConstraints.find(
-        (actual) =>
-          uniqueConstraintShape(actual) === uniqueConstraintShape(constraint)
-      );
-      if (actual)
-        refuseConstraintNameMismatch(tableName, actual.name, constraint.name);
-    }
+    checkConstraintNameChurn(
+      tableName,
+      current.foreignKeys,
+      desired.foreignKeys,
+      foreignKeyShape
+    );
+    checkConstraintNameChurn(
+      tableName,
+      current.uniqueConstraints,
+      desired.uniqueConstraints,
+      uniqueConstraintShape
+    );
     const currentPk = current.primaryKey,
       desiredPk = desired.primaryKey;
     if (
@@ -758,7 +763,7 @@ export async function diff(
           destination.targetTable !== member.targetTable)
       ) {
         throw new MigrationError(
-          `Polymorphic storage "${previous.ownerTable}.${previous.relation}" changes stored meaning for "${member.publicType}"; author an explicit manual data transition`,
+          `Polymorphic "${previous.ownerTable}.${previous.relation}" changes "${member.publicType}" mapping; author manual transition.`,
           VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED
         );
       }
@@ -898,30 +903,24 @@ export async function diff(
   if (current.enums || desired.enums) {
     const currentEnums = new Map((current.enums || []).map((e) => [e.name, e]));
     const desiredEnums = new Map((desired.enums || []).map((e) => [e.name, e]));
+    const dependentColumnsOf = (enumName: string) => {
+      const cols = current.tables.flatMap((table) =>
+        table.columns.flatMap((column) =>
+          column.type === enumName || column.type === `${enumName}[]`
+            ? [{ tableName: table.name, columnName: column.name }]
+            : []
+        )
+      );
+      return cols.length > 0 ? cols : undefined;
+    };
 
     // Dropped enums
     for (const [name] of currentEnums) {
       if (!desiredEnums.has(name)) {
-        // Find all columns that depend on this enum
-        const dependentColumns: Array<{
-          tableName: string;
-          columnName: string;
-        }> = [];
-        for (const table of current.tables) {
-          for (const column of table.columns) {
-            if (column.type === name || column.type === `${name}[]`) {
-              dependentColumns.push({
-                tableName: table.name,
-                columnName: column.name,
-              });
-            }
-          }
-        }
         operations.push({
           type: "dropEnum",
           enumName: name,
-          dependentColumns:
-            dependentColumns.length > 0 ? dependentColumns : undefined,
+          dependentColumns: dependentColumnsOf(name),
         });
       }
     }
@@ -949,34 +948,13 @@ export async function diff(
           removeValues.length > 0 ||
           !arraysEqual(currentEnum.values, desiredEnum.values)
         ) {
-          // When removing values, we need to find all columns that use this enum
-          // so we can temporarily convert them to text during the recreation
-          let dependentColumns:
-            | Array<{ tableName: string; columnName: string }>
-            | undefined;
-          dependentColumns = [];
-          // Search through all tables (current schema) for columns using this enum
-          for (const table of current.tables) {
-            for (const column of table.columns) {
-              if (column.type === name || column.type === `${name}[]`) {
-                dependentColumns.push({
-                  tableName: table.name,
-                  columnName: column.name,
-                });
-              }
-            }
-          }
-
           operations.push({
             type: "alterEnum",
             enumName: name,
             addValues: addValues.length > 0 ? addValues : undefined,
             removeValues: removeValues.length > 0 ? removeValues : undefined,
             newValues: desiredEnum.values,
-            dependentColumns:
-              dependentColumns && dependentColumns.length > 0
-                ? dependentColumns
-                : undefined,
+            dependentColumns: dependentColumnsOf(name),
           });
         }
       }
@@ -1075,28 +1053,21 @@ export function getDestructiveOperationDescriptions(
 
   for (const op of operations) {
     if (op.type === "alterColumn") {
-      if (normalizeType(op.from.type) !== normalizeType(op.to.type)) {
+      const col = `"${op.tableName}"."${op.columnName}"`;
+      if (normalizeType(op.from.type) !== normalizeType(op.to.type))
         descriptions.push(
-          `Change type of "${op.tableName}"."${op.columnName}" from ${op.from.type} to ${op.to.type} (may cause data loss)`
+          `Change type of ${col} from ${op.from.type} to ${op.to.type} (may lose data)`
         );
-      }
-      if (op.from.nullable && !op.to.nullable) {
-        descriptions.push(
-          `Make "${op.tableName}"."${op.columnName}" NOT NULL (may fail if column contains NULL values)`
-        );
-      }
+      if (op.from.nullable && !op.to.nullable)
+        descriptions.push(`Make ${col} NOT NULL (fails if NULLs exist)`);
       if (
         op.from.decimal &&
         op.to.decimal &&
         decimalChangeNarrows(op.from, op.to)
-      ) {
-        // The numbers go in the SENTENCE: `precision` and `scale` are not
-        // error-metadata keys, so a refusal that put them in `meta` would drop
-        // them silently.
+      )
         descriptions.push(
-          `Narrow the decimal domain of "${op.tableName}"."${op.columnName}" from ${describeDecimalDomain(op.from.decimal)} to ${describeDecimalDomain(op.to.decimal)} (the conversion refuses every value that no longer fits, rather than rounding it)`
+          `Narrow ${col} from ${describeDecimalDomain(op.from.decimal)} to ${describeDecimalDomain(op.to.decimal)}`
         );
-      }
     }
   }
 

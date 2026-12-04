@@ -238,7 +238,7 @@ function parsed<T>(
   if (facts !== undefined) return facts as T;
   if (managed)
     throw new MigrationError(
-      `SurrealDB ${owner} carries a comment VibORM did not write, where VibORM keeps what its definition cannot say. Synchronization refuses before effects; restore or remove the comment, or manage the table outside this synchronization scope.`,
+      `SurrealDB ${owner} has a non-JSON comment; restore/remove it or exclude table from migrations.tables.`,
       VibORMErrorCode.MIGRATION_INVALID_STATE,
       { meta: { feature: "comment" } }
     );
@@ -2183,7 +2183,7 @@ export class SurrealMigrationDriver extends MigrationDriver {
       if (await tryLock(driver, token)) break;
       if (Date.now() >= deadline)
         throw new MigrationError(
-          `Another migration command holds the lock on this database. It expires ${LOCK_LEASE} after that command began, if it died.`,
+          `Migration lock held (expires ${LOCK_LEASE} after acquisition).`,
           VibORMErrorCode.MIGRATION_LOCK_FAILED
         );
       await new Promise((resolve) =>
@@ -2401,7 +2401,7 @@ function tableFrom(
     if (!(OWN_INDEX_KINDS.has(index.index) && ownIndexFacts(comment))) {
       if (!managed) continue;
       throw new MigrationError(
-        `SurrealDB index "${name}.${index.name}" is not one this index declaration can represent. Synchronization refuses before effects and preserves it. Declare it with .rawIndex() (drop this hand-made copy first: only an index VibORM created carries the marker it recognizes), or manage its table outside this synchronization scope.`,
+        `Unsupported SurrealDB index "${name}.${index.name}"; use .rawIndex() or exclude table.`,
         VibORMErrorCode.FEATURE_NOT_SUPPORTED,
         { meta: { table: name, indexName: index.name } }
       );

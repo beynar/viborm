@@ -7,11 +7,12 @@
 import { MigrationError, VibORMErrorCode } from "../../errors";
 import { bytesEqual } from "../canonical-json";
 import { isSha256, type Sha256 } from "../identity";
+import { corrupt, refuse } from "../v1-parse-shared";
 import type { MigrationStorageWriter, PublishResult } from "./contract";
 
 export function refuseWorkersKvWritable(): never {
   throw new MigrationError(
-    "Workers KV cannot be a V1 estate writer: listing is eventually consistent and puts are not conditional",
+    "Workers KV cannot be a V1 estate writer: non-conditional puts and eventual listing.",
     VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
   );
 }
@@ -77,12 +78,7 @@ export class ObjectStoreEstateStorage implements MigrationStorageWriter {
   }
 
   async publishState(id: Sha256, bytes: Uint8Array): Promise<PublishResult> {
-    if (!isSha256(id)) {
-      throw new MigrationError(
-        "State id is not a SHA-256 digest",
-        VibORMErrorCode.MIGRATION_INVALID_ESTATE
-      );
-    }
+    if (!isSha256(id)) refuse("State id is not SHA-256");
     return this.publish(`states/${id}.json`, bytes);
   }
 
@@ -93,12 +89,8 @@ export class ObjectStoreEstateStorage implements MigrationStorageWriter {
     const result = await this.store.putIfAbsent(key, bytes);
     if (result === "created") return { outcome: "created" };
     const existing = await this.store.get(key);
-    if (!(existing && bytesEqual(existing, bytes))) {
-      throw new MigrationError(
-        `Object-store key ${key} already holds different bytes`,
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
+    if (!(existing && bytesEqual(existing, bytes)))
+      corrupt(`Object-store key ${key} byte mismatch`);
     return { outcome: "identical" };
   }
 

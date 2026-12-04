@@ -53,6 +53,41 @@ export function isSchemaValidationError(
   return error instanceof SchemaValidationError;
 }
 
+export function err(
+  code: string,
+  message: string,
+  extra?: Omit<SchemaValidationIssue, "code" | "message" | "severity">
+): SchemaValidationIssue {
+  return { code, message, severity: "error", ...extra };
+}
+
+export function warn(
+  code: string,
+  message: string,
+  extra?: Omit<SchemaValidationIssue, "code" | "message" | "severity">
+): SchemaValidationIssue {
+  return { code, message, severity: "warning", ...extra };
+}
+
+export function relErr(
+  code: string,
+  model: string,
+  relation: string,
+  message: string,
+  repair: string,
+  extra?: Pick<SchemaValidationIssue, "field" | "candidates">
+): SchemaValidationIssue {
+  return {
+    code,
+    message,
+    severity: "error",
+    model,
+    relation,
+    repair,
+    ...extra,
+  };
+}
+
 /**
  * ONE reading of a value pulled out of a `catch`, shared by every gate boundary
  * that turns a throw into a diagnostic.

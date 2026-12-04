@@ -90,12 +90,12 @@ describe("the adopts field of a transition", () => {
   });
 
   test.each([
-    [[], "must be a non-empty array"],
-    ["dependency", "must be a non-empty array"],
-    [[""], "must be a non-empty physical table name"],
-    [[7], "must be a non-empty physical table name"],
-    [["b", "a"], "must be sorted and free of repeats"],
-    [["a", "a"], "must be sorted and free of repeats"],
+    [[], "must be non-empty array"],
+    ["dependency", "must be non-empty array"],
+    [[""], "invalid table name"],
+    [[7], "invalid table name"],
+    [["b", "a"], "not sorted/unique"],
+    [["a", "a"], "not sorted/unique"],
   ])("the parser refuses adopts %j", (adopts, message) => {
     const encoded = manifest(body);
     const parsed = JSON.parse(new TextDecoder().decode(encoded.bytes));

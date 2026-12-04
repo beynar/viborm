@@ -275,15 +275,7 @@ export async function introspect(
   // application's similarly named tables stay visible.
   // The views and triggers ride along too: any carrying VibORM's marker belong to this schema.
   const relationsResult = await executeRaw<SqliteTable>(
-    `
-    SELECT name, sql, type, tbl_name
-    FROM sqlite_master
-    WHERE (type = 'table' OR type = 'view' OR type = 'trigger')
-      AND name NOT LIKE 'sqlite_%'
-      AND name <> ?
-      ${reservedTablePrefixes === "_cf_" ? "AND name NOT GLOB '_cf_*'" : ""}
-    ORDER BY name
-  `,
+    `SELECT name, sql, type, tbl_name FROM sqlite_master WHERE (type = 'table' OR type = 'view' OR type = 'trigger') AND name NOT LIKE 'sqlite_%' AND name <> ?${reservedTablePrefixes === "_cf_" ? " AND name NOT GLOB '_cf_*'" : ""} ORDER BY name`,
     [BATCH_REFS_TABLE]
   );
 
@@ -323,7 +315,7 @@ export async function introspect(
       )
     )
       throw new MigrationError(
-        `SQLite table "${tableName}" has generated columns that this schema cannot represent. Synchronization refuses before effects and preserves them.`,
+        `SQLite table "${tableName}" has unsupported generated columns.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         { meta: { table: tableName, feature: "generated columns" } }
       );
@@ -334,7 +326,7 @@ export async function introspect(
       )
     )
       throw new MigrationError(
-        `SQLite virtual table "${tableName}" cannot be faithfully reconstructed. Synchronization refuses before effects.`,
+        `SQLite virtual table "${tableName}" is unsupported.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         { meta: { table: tableName, feature: "virtual table" } }
       );
@@ -435,7 +427,7 @@ export async function introspect(
         !isSqliteStateControlDefinition(tableName, tableSql)
       )
         throw new MigrationError(
-          `SQLite table "${tableName}" has CHECK constraints that this schema cannot faithfully represent. Synchronization refuses before effects and preserves them.`,
+          `SQLite table "${tableName}" has unrepresented CHECK constraints.`,
           VibORMErrorCode.MIGRATION_INVALID_STATE,
           { meta: { table: tableName, feature: "CHECK constraints" } }
         );
@@ -485,7 +477,7 @@ export async function introspect(
       if (unsupported) {
         if (managedTables === undefined || managedTables.includes(tableName)) {
           throw new MigrationError(
-            `SQLite index "${tableName}.${idx.name}" has expression/order/collation semantics that this index declaration cannot represent. Synchronization refuses before effects and preserves it. Declare it with .rawIndex() (drop this hand-made copy first: only an index VibORM created carries the marker it recognizes), or manage its table outside this synchronization scope.`,
+            `Unsupported SQLite index "${tableName}.${idx.name}"; use .rawIndex() or exclude table.`,
             VibORMErrorCode.FEATURE_NOT_SUPPORTED,
             { meta: { table: tableName, indexName: idx.name } }
           );

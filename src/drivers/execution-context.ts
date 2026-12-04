@@ -2,19 +2,15 @@ import type { ResolvedExtensionChain } from "@extensions/chain";
 import type { QueryExecutionContext } from "./types";
 
 interface TrustedExecutionContext {
-  readonly callsite?: string;
-  readonly correlationId?: string;
-  readonly correlationIdGetter?: () => string;
-  readonly extensionChain?: ResolvedExtensionChain;
-  readonly model?: string;
-  readonly named?: boolean;
-  readonly operation?: string;
-  readonly transactionPhases?: TransactionPhaseNotifications;
-  /**
-   * A failure of this execution is recovered by its owner, so it is not the
-   * operation's error: the statement it ran logs and traces no failure.
-   */
-  readonly recoverable?: true;
+  readonly cs?: string;
+  readonly id?: string;
+  readonly ig?: () => string;
+  readonly ec?: ResolvedExtensionChain;
+  readonly m?: string;
+  readonly n?: boolean;
+  readonly o?: string;
+  readonly tp?: TransactionPhaseNotifications;
+  readonly rc?: true;
 }
 
 /** Private exact transaction lifecycle facts attached only to trusted contexts. */
@@ -23,44 +19,31 @@ export interface TransactionPhaseNotifications {
   readonly committed: () => void;
 }
 
-/**
- * A context this owner created. The private field is the trust mark: nothing
- * outside this class can set or read it, so a caller cannot forge one, and
- * checking it is cheaper than the per-query WeakMap entry it replaces.
- */
 class TrustedSnapshot {
   readonly #values: TrustedExecutionContext;
   readonly model?: string;
   readonly operation: string | undefined;
-  // Declared only: a field first made as a value, then made again as an accessor, costs each context a shape of its own.
   declare readonly correlationId?: string;
-  // Declared only: a context of a call that did not pass `named` has no such key.
   declare readonly named?: boolean;
-  /**
-   * The id made where it is first read. One accessor for every context: a
-   * getter of its own would also give each context a shape of its own, four
-   * times slower to make and to freeze.
-   */
   static readonly #lazyCorrelationId: PropertyDescriptor = {
     configurable: false,
     enumerable: true,
     get(this: object) {
-      return TrustedSnapshot.values(this)?.correlationIdGetter?.();
+      return TrustedSnapshot.values(this)?.ig?.();
     },
   };
   constructor(values: TrustedExecutionContext) {
     this.#values = values;
-    if (values.model) this.model = values.model;
-    this.operation = values.operation;
-    if (values.correlationIdGetter)
+    if (values.m) this.model = values.m;
+    this.operation = values.o;
+    if (values.ig)
       Object.defineProperty(
         this,
         "correlationId",
         TrustedSnapshot.#lazyCorrelationId
       );
-    // Always a property of its own, as a field is: set where there is no id too.
-    else this.correlationId = values.correlationId || undefined;
-    if (values.named !== undefined) this.named = values.named;
+    else this.correlationId = values.id || undefined;
+    if (values.n !== undefined) this.named = values.n;
     Object.freeze(this);
   }
   static values(context: object): TrustedExecutionContext | undefined {
@@ -70,6 +53,13 @@ class TrustedSnapshot {
   }
 }
 const trusted = (context: object) => TrustedSnapshot.values(context);
+const valuesOf = (context: QueryExecutionContext): TrustedExecutionContext =>
+  trusted(context) ?? snapshotExternalExecutionContext(context);
+const deriveContext = (
+  context: QueryExecutionContext,
+  patch: Partial<TrustedExecutionContext>
+): QueryExecutionContext =>
+  createTrustedExecutionContext({ ...valuesOf(context), ...patch });
 
 export function createExecutionContext(
   values: QueryExecutionContext,
@@ -87,17 +77,13 @@ export function createExecutionContext(
   }
 
   let correlationId: string | undefined;
-  const correlationIdGetter = () => {
-    correlationId ??= correlationIdFactory();
-    return correlationId;
-  };
   return createTrustedExecutionContext({
-    callsite,
-    correlationIdGetter,
-    extensionChain,
-    model: readString(values, "model"),
-    named: readBoolean(values),
-    operation: readString(values, "operation"),
+    cs: callsite,
+    ig: () => (correlationId ??= correlationIdFactory()),
+    ec: extensionChain,
+    m: readString(values, "model"),
+    n: readBoolean(values),
+    o: readString(values, "operation"),
   });
 }
 
@@ -107,116 +93,49 @@ export function snapshotExecutionContext(
   fallbackOperation?: string,
   extensionChainOverride?: ResolvedExtensionChain
 ): QueryExecutionContext {
-  const trustedContext = context ? trusted(context) : undefined;
-  const contextValues =
-    trustedContext ?? snapshotExternalExecutionContext(context);
-  const trustedBoundContext = boundContext ? trusted(boundContext) : undefined;
-  const boundValues =
+  const tc = context ? trusted(context) : undefined;
+  const cv = tc ?? snapshotExternalExecutionContext(context);
+  const tb = boundContext ? trusted(boundContext) : undefined;
+  const bv =
     context === boundContext
-      ? contextValues
-      : (trustedBoundContext ?? snapshotExternalExecutionContext(boundContext));
-  const model = contextValues.model ?? boundValues.model;
-  const operation =
-    contextValues.operation ?? boundValues.operation ?? fallbackOperation;
-  const correlationIdGetter =
-    contextValues.correlationIdGetter ??
-    (contextValues.correlationId === undefined
-      ? boundValues.correlationIdGetter
-      : undefined);
-  const correlationId = correlationIdGetter
-    ? undefined
-    : (contextValues.correlationId ?? boundValues.correlationId);
-  const extensionChain =
-    contextValues.extensionChain ??
-    boundValues.extensionChain ??
-    extensionChainOverride;
-  const callsite = contextValues.callsite ?? boundValues.callsite;
-  const transactionPhases =
-    contextValues.transactionPhases ?? boundValues.transactionPhases;
-  const recoverable = contextValues.recoverable ?? boundValues.recoverable;
-  const named = contextValues.named ?? boundValues.named;
+      ? cv
+      : (tb ?? snapshotExternalExecutionContext(boundContext));
+  const ig = cv.ig ?? (cv.id === undefined ? bv.ig : undefined);
+  const next: TrustedExecutionContext = {
+    cs: cv.cs ?? bv.cs,
+    id: ig ? undefined : (cv.id ?? bv.id),
+    ig,
+    ec: cv.ec ?? bv.ec ?? extensionChainOverride,
+    m: cv.m ?? bv.m,
+    n: cv.n ?? bv.n,
+    o: cv.o ?? bv.o ?? fallbackOperation,
+    tp: cv.tp ?? bv.tp,
+    ...((cv.rc ?? bv.rc) && { rc: true as const }),
+  };
 
-  if (
-    context &&
-    trustedContext &&
-    representsExecutionContext(
-      trustedContext,
-      model,
-      operation,
-      correlationId,
-      correlationIdGetter,
-      extensionChain,
-      transactionPhases,
-      callsite,
-      recoverable,
-      named
-    )
-  ) {
-    return context;
-  }
-  if (
-    boundContext &&
-    trustedBoundContext &&
-    representsExecutionContext(
-      trustedBoundContext,
-      model,
-      operation,
-      correlationId,
-      correlationIdGetter,
-      extensionChain,
-      transactionPhases,
-      callsite,
-      recoverable,
-      named
-    )
-  ) {
-    return boundContext;
-  }
-
-  return createTrustedExecutionContext({
-    callsite,
-    correlationId,
-    correlationIdGetter,
-    extensionChain,
-    model,
-    named,
-    operation,
-    transactionPhases,
-    ...(recoverable && { recoverable }),
-  });
+  if (context && tc && sameContext(tc, next)) return context;
+  if (boundContext && tb && sameContext(tb, next)) return boundContext;
+  return createTrustedExecutionContext(next);
 }
 
-/**
- * This context, for an execution whose failure its owner recovers: a
- * `findUnique` batch's shared read, whose callers each run alone when it
- * fails. Its statement then logs and traces no failure of its own.
- */
 export function deriveRecoverableExecutionContext(
   context: QueryExecutionContext
 ): QueryExecutionContext {
-  const values = trusted(context) ?? snapshotExternalExecutionContext(context);
-  return createTrustedExecutionContext({ ...values, recoverable: true });
+  return deriveContext(context, { rc: true });
 }
 
 /** Whether this trusted context's failure is recovered by its owner. */
 export function isRecoverableExecution(
   context: QueryExecutionContext | undefined
 ): boolean {
-  return context !== undefined && trusted(context)?.recoverable === true;
+  return context !== undefined && trusted(context)?.rc === true;
 }
 
-/**
- * Re-attribute a trusted context to the model one statement addresses, keeping
- * the correlation id and extension provenance of the operation
- * it belongs to. Only the snapshot owner can do this without losing the private
- * values, which is why the query engine asks for it rather than rebuilding one.
- */
 export function deriveStatementExecutionContext(
   context: QueryExecutionContext,
   model: string
 ): QueryExecutionContext {
-  const values = trusted(context) ?? snapshotExternalExecutionContext(context);
-  return createTrustedExecutionContext({ ...values, model });
+  return deriveContext(context, { m: model });
 }
 
 /**
@@ -229,8 +148,7 @@ export const CLIENT_DIAGNOSTICS = Symbol("viborm.client.diagnostics");
 export function getExecutionExtensionChain(
   context: QueryExecutionContext | undefined
 ): ResolvedExtensionChain | undefined {
-  if (!context) return undefined;
-  return trusted(context)?.extensionChain;
+  return context ? trusted(context)?.ec : undefined;
 }
 
 /** `value` as a trusted execution context, if it is one. */
@@ -244,7 +162,7 @@ export function trustedExecutionContext(
 export function getExecutionCallsite(
   context: QueryExecutionContext | undefined
 ): string | undefined {
-  return context ? trusted(context)?.callsite : undefined;
+  return context ? trusted(context)?.cs : undefined;
 }
 
 /** Attach private lifecycle notifications without accepting caller-spoofed state. */
@@ -252,8 +170,7 @@ export function bindExecutionTransactionPhases(
   context: QueryExecutionContext,
   transactionPhases: TransactionPhaseNotifications
 ): QueryExecutionContext {
-  const values = trusted(context) ?? snapshotExternalExecutionContext(context);
-  return createTrustedExecutionContext({ ...values, transactionPhases });
+  return deriveContext(context, { tp: transactionPhases });
 }
 
 /** Add one private lifecycle reader without replacing an existing consumer. */
@@ -261,26 +178,23 @@ export function appendExecutionTransactionPhases(
   context: QueryExecutionContext,
   appendedPhases: TransactionPhaseNotifications
 ): QueryExecutionContext {
-  const values = trusted(context) ?? snapshotExternalExecutionContext(context);
-  const existingPhases = values.transactionPhases;
-  if (existingPhases === undefined) {
-    return createTrustedExecutionContext({
-      ...values,
-      transactionPhases: appendedPhases,
-    });
-  }
+  const values = valuesOf(context);
+  const existing = values.tp;
   return createTrustedExecutionContext({
     ...values,
-    transactionPhases: {
-      readyToCommit: () => {
-        appendedPhases.readyToCommit();
-        existingPhases.readyToCommit();
-      },
-      committed: () => {
-        appendedPhases.committed();
-        existingPhases.committed();
-      },
-    },
+    tp:
+      existing === undefined
+        ? appendedPhases
+        : {
+            readyToCommit: () => {
+              appendedPhases.readyToCommit();
+              existing.readyToCommit();
+            },
+            committed: () => {
+              appendedPhases.committed();
+              existing.committed();
+            },
+          },
   });
 }
 
@@ -288,8 +202,7 @@ export function appendExecutionTransactionPhases(
 export function getExecutionTransactionPhases(
   context: QueryExecutionContext | undefined
 ): TransactionPhaseNotifications | undefined {
-  if (!context) return undefined;
-  return trusted(context)?.transactionPhases;
+  return context ? trusted(context)?.tp : undefined;
 }
 
 function createTrustedExecutionContext(
@@ -302,35 +215,27 @@ function snapshotExternalExecutionContext(
   value: QueryExecutionContext | undefined
 ): TrustedExecutionContext {
   return {
-    correlationId: readString(value, "correlationId"),
-    model: readString(value, "model"),
-    named: readBoolean(value),
-    operation: readString(value, "operation"),
+    id: readString(value, "correlationId"),
+    m: readString(value, "model"),
+    n: readBoolean(value),
+    o: readString(value, "operation"),
   };
 }
 
-function representsExecutionContext(
-  values: TrustedExecutionContext,
-  model: string | undefined,
-  operation: string | undefined,
-  correlationId: string | undefined,
-  correlationIdGetter: (() => string) | undefined,
-  extensionChain: ResolvedExtensionChain | undefined,
-  transactionPhases: TransactionPhaseNotifications | undefined,
-  callsite: string | undefined,
-  recoverable: true | undefined,
-  named: boolean | undefined
+function sameContext(
+  a: TrustedExecutionContext,
+  b: TrustedExecutionContext
 ): boolean {
   return (
-    values.recoverable === recoverable &&
-    values.named === named &&
-    values.callsite === callsite &&
-    values.model === model &&
-    values.operation === operation &&
-    values.correlationId === correlationId &&
-    values.correlationIdGetter === correlationIdGetter &&
-    values.extensionChain === extensionChain &&
-    values.transactionPhases === transactionPhases
+    a.rc === b.rc &&
+    a.n === b.n &&
+    a.cs === b.cs &&
+    a.m === b.m &&
+    a.o === b.o &&
+    a.id === b.id &&
+    a.ig === b.ig &&
+    a.ec === b.ec &&
+    a.tp === b.tp
   );
 }
 

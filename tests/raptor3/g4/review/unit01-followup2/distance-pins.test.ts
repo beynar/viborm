@@ -134,8 +134,7 @@ describe("G4-01 repair 2 review — absolute distance pins", () => {
   });
 
   it("pins the no-point-tier sentence for every usage that reaches it", () => {
-    const sentence =
-      "GeoPoint requires a provider with its physical point tier enabled.";
+    const sentence = "GeoPoint unsupported.";
     const cases: [string, Record<string, unknown>][] = [
       [
         "orderBy",
@@ -187,9 +186,7 @@ describe("G4-01 repair 2 review — absolute distance pins", () => {
       },
     });
     assert.ok(
-      order.shipped.includes(
-        "vector ordering requires a pgvector-enabled PostgreSQL driver"
-      ),
+      order.shipped.includes("vector orderBy requires pgvector"),
       order.shipped
     );
     assert.equal(order.candidate, order.shipped);
@@ -201,9 +198,7 @@ describe("G4-01 repair 2 review — absolute distance pins", () => {
       },
     });
     assert.ok(
-      select.shipped.includes(
-        "vector distance select requires a pgvector-enabled PostgreSQL driver"
-      ),
+      select.shipped.includes("vector distance requires pgvector"),
       select.shipped
     );
     assert.equal(select.candidate, select.shipped);

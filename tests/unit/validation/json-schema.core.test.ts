@@ -50,8 +50,7 @@ describe("JSON Schema conversion", () => {
       const converter = schema["~standard"].jsonSchema;
       const input = converter.input({ target: "draft-07" });
       const output = converter.output({ target: "draft-07" });
-      const description =
-        "Exact decimal with at most 10 total digits and at most 2 fractional digits";
+      const description = "Exact decimal (10,2)";
       const inputStringValue = {
         type: "string",
         pattern:
@@ -142,15 +141,13 @@ describe("JSON Schema conversion", () => {
       const input = converter.input({ target: "draft-07" }) as JsonSchema;
       const output = converter.output({ target: "draft-07" }) as JsonSchema;
       const inputDecimal = {
-        description:
-          "Exact decimal with at most 10 total digits and at most 2 fractional digits",
+        description: "Exact decimal (10,2)",
         type: "string",
         pattern:
           "^[+-]?(?:(?:0+|0*[1-9]\\d{0,7})(?:\\.\\d{0,2}0*)?|\\.\\d{1,2}0*)$",
       };
       const outputDecimal = {
-        description:
-          "Exact decimal with at most 10 total digits and at most 2 fractional digits",
+        description: "Exact decimal (10,2)",
         type: "string",
         pattern: "^(?:0|-?(?:[1-9]\\d*(?:\\.\\d*[1-9])?|0\\.\\d*[1-9]))$",
       };
@@ -688,7 +685,7 @@ describe("JSON Schema conversion", () => {
         schema["~standard"].jsonSchema.output({
           target: "unsupported-version",
         })
-      ).toThrow("Unsupported JSON Schema target");
+      ).toThrow("Unsupported target: unsupported-version");
     });
   });
 
@@ -1110,13 +1107,11 @@ describe("JSON Schema conversion", () => {
         "^[+-]?(?:(?:0+|0*[1-9]\\d{0,7})(?:\\.\\d{0,2}0*)?|\\.\\d{1,2}0*)$"
       );
       expect(operand).not.toHaveProperty("anyOf");
-      expect(operand.description).toBe(
-        "Exact decimal with at most 10 total digits and at most 2 fractional digits"
-      );
+      expect(operand.description).toBe("Exact decimal (10,2)");
       const listDocument = toJsonSchema(filterOf("decList"));
       const listOperand = listDocument.anyOf?.[0] as JsonSchema;
       expect((listOperand.items as JsonSchema).description).toBe(
-        "Exact decimal with at most 10 total digits and at most 2 fractional digits"
+        "Exact decimal (10,2)"
       );
 
       // The primitive is also the unconstrained value grammar the codec is

@@ -17,9 +17,8 @@ const DISTANCE_PATTERN_2 = /^error:/;
 const DISTANCE_PATTERN_3 = /(?:ASC|DESC)(?:\s+NULLS\s+(?:FIRST|LAST))?/g;
 const DISTANCE_PATTERN_4 = /\s+/g;
 const DISTANCE_PATTERN_5 =
-  /vector distance select requires a pgvector-enabled PostgreSQL driver/;
-const DISTANCE_PATTERN_6 =
-  /Vector distance orderBy dimension mismatch for 'embedding': expected 3 values, received 1\./;
+  /vector\.select is not supported\. vector distance requires pgvector/;
+const DISTANCE_PATTERN_6 = /Vector 'embedding' expected 3, got 1\./;
 
 /**
  * Repair-2 review (findings C and D). No provider in this environment has a
@@ -285,10 +284,7 @@ describe("G4-01 repair 2 review — the registered distance refusals (finding D)
       true
     );
     assert.equal(seen.candidate, seen.shipped);
-    assert.equal(
-      seen.candidate,
-      "Vector distance select dimension mismatch for 'maybeEmbedding': expected 3 values, received 2."
-    );
+    assert.equal(seen.candidate, "Vector 'maybeEmbedding' expected 3, got 2.");
   });
 
   it("does NOT refuse a nullable vector in orderBy, on either engine", () => {

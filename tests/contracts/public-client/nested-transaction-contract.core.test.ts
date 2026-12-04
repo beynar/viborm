@@ -94,7 +94,9 @@ describe("nested public transaction contract", () => {
     await runTransaction(client, async (tx: object) => {
       await expect(runTransaction(tx, [rootOperation])).rejects.toMatchObject({
         code: VibORMErrorCode.OPERATION_SCOPE_MISMATCH,
-        message: expect.stringContaining("outside this transaction scope"),
+        message: expect.stringContaining(
+          "belongs to another transaction scope"
+        ),
       });
     });
   });
@@ -114,7 +116,7 @@ describe("nested public transaction contract", () => {
       runTransaction(client, [callbackOperation])
     ).rejects.toMatchObject({
       code: VibORMErrorCode.OPERATION_SCOPE_MISMATCH,
-      message: expect.stringContaining("outside this transaction scope"),
+      message: expect.stringContaining("belongs to another transaction scope"),
     });
   });
 
@@ -143,7 +145,7 @@ describe("nested public transaction contract", () => {
       runTransaction(client, [foreignOperation])
     ).rejects.toMatchObject({
       code: VibORMErrorCode.OPERATION_CLIENT_MISMATCH,
-      message: expect.stringContaining("different client instance"),
+      message: expect.stringContaining("belongs to a different client"),
     });
   });
 

@@ -3,9 +3,13 @@ import {
   idDomainOfState,
   idMemberDomainOfState,
 } from "@schema/scalars/string/id-domain";
+import { enum_ } from "../primitives/enum";
 import { type IdDomain, isCompactIdFormat } from "../primitives/id-codec";
+import { object } from "../primitives/object";
+import { comparisonOperand, fieldRefOr } from "../primitives/operand";
 import { valueNodeOr } from "../primitives/parameter";
-import v, { type V } from "../primitives/v";
+import { string } from "../primitives/string";
+import type { V } from "../primitives/v";
 import {
   buildSetUpdate,
   createScalarInterners,
@@ -25,38 +29,27 @@ import {
 } from "./negatable-filter";
 
 // Base schemas
-const stringBase = once(() => v.string());
-const stringList = once(() => v.string({ array: true }));
+const stringBase = once(() => string());
+const stringList = once(() => string({ array: true }));
 
 // Internal filter base
-const stringFilterBase = once(() =>
-  v.object({
-    in: stringList(),
-    notIn: stringList(),
-    contains: v.fieldRefOr("string", stringBase()),
-    startsWith: v.fieldRefOr("string", stringBase()),
-    endsWith: v.fieldRefOr("string", stringBase()),
-    mode: v.enum(["default", "insensitive"]),
-  })
-);
+const stringFilterBase = once(() => {
+  const list = stringList();
+  const text = fieldRefOr("string", stringBase());
+  return object({
+    in: list,
+    notIn: list,
+    contains: text,
+    startsWith: text,
+    endsWith: text,
+    mode: enum_(["default", "insensitive"]),
+  });
+});
 
-/**
- * The filter base of a COMPACTLY STORED identifier: equality, set membership
- * and ordering, and nothing that reads the value as text.
- *
- * `contains`, `startsWith`, `endsWith` and `mode` are gone because the column
- * does not hold the text they would search. A `uuid` column holds sixteen
- * bytes and a PostgreSQL `uuid`; `startsWith: "a0ee"` against it is a question
- * about a spelling the database never stored, and answering it would mean
- * rendering every row back to text at query time. Ordering survives: the byte
- * order of all four compact formats IS their canonical text order.
- */
-const compactIdFilterBase = once(() =>
-  v.object({
-    in: stringList(),
-    notIn: stringList(),
-  })
-);
+const compactIdFilterBase = once(() => {
+  const list = stringList();
+  return object({ in: list, notIn: list });
+});
 
 /**
  * Comparison operand: a literal, a field reference to another string column, an
@@ -144,47 +137,25 @@ type DeclaresCompactId<F extends ScalarState<"string">> = [
       ? true
       : false;
 
-const buildStringFilterSchema = <S extends V.Schema, C extends V.Operand<any>>(
+const buildStringFilter = <S extends V.Schema, B extends V.Object<any>>(
+  base: B,
   schema: S,
   members: V.String<{ array: true }>
-): StringFilterSchema<S, C> => {
-  const operand = v.comparisonOperand("string", schema);
-  const filter = stringFilterBase().extend({
-    equals: operand,
-    lt: operand,
-    lte: operand,
-    gt: operand,
-    gte: operand,
-    in: valueNodeOr(members),
-    notIn: valueNodeOr(members),
-  });
-  return buildNegatableFilterSchema<
-    StringOperand<S, C>,
-    StringFilterBase<S, C>
-  >(filter, operand);
-};
-
-const buildCompactIdFilterSchema = <
-  S extends V.Schema,
-  C extends V.Operand<any>,
->(
-  schema: S,
-  members: V.String<{ array: true }>
-): CompactIdFilterSchema<S, C> => {
-  const operand = v.comparisonOperand("string", schema);
-  const filter = compactIdFilterBase().extend({
-    equals: operand,
-    lt: operand,
-    lte: operand,
-    gt: operand,
-    gte: operand,
-    in: valueNodeOr(members),
-    notIn: valueNodeOr(members),
-  });
-  return buildNegatableFilterSchema<
-    StringOperand<S, C>,
-    CompactIdFilterBase<S, C>
-  >(filter, operand);
+) => {
+  const operand = comparisonOperand("string", schema);
+  const set = valueNodeOr(members);
+  return buildNegatableFilterSchema(
+    base.extend({
+      equals: operand,
+      lt: operand,
+      lte: operand,
+      gt: operand,
+      gte: operand,
+      in: set,
+      notIn: set,
+    }),
+    operand
+  );
 };
 
 /**
@@ -228,48 +199,24 @@ const domainBaseOf = <F extends ScalarState<"string">>(
   idDomain: IdDomain | undefined
 ): F["base"] => {
   if (idDomain === undefined) return state.base;
-  const options = {
+  return string({
     nullable: state.nullable,
     array: state.array,
     schema: state.schema,
     idDomain,
-  };
-  return v.string(options);
+  });
 };
 
-/**
- * The SET-MEMBERSHIP operand — `in` / `notIn`, and the negated arm with them.
- *
- * A member of `in` is an identifier exactly as `equals`'s operand is, so it
- * crosses the same admission and the same alias folding. The module-level
- * `stringList` cannot carry a field's domain, and a set built from it admitted
- * a value outside the domain (refused later, at the wrong boundary, as a
- * `QueryEngineError`) and left an alias unfolded — which hashed ONE identifier
- * to two cache keys, the exact failure normalizing at the args boundary exists
- * to prevent.
- */
 const domainMembersOf = (
   idDomain: IdDomain | undefined
 ): V.String<{ array: true }> =>
-  idDomain === undefined ? stringList() : v.string({ array: true, idDomain });
+  idDomain === undefined ? stringList() : string({ array: true, idDomain });
 
-/** The create options, which differ from the state only by the domain. */
 const domainStateOf = <F extends ScalarState<"string">>(
   state: F,
   idDomain: IdDomain | undefined
 ): F => (idDomain === undefined ? state : { ...state, idDomain });
 
-/**
- * The schemas of one string field.
- *
- * `derived` is the domain a FOREIGN-KEY member inherits from the key it
- * references — resolved once in L5 and threaded here by the registry, because
- * an FK carries no generator of its own and its state is deliberately left
- * untouched. A field that declares its own domain reads it from that
- * declaration; nothing merges the two, because a declared domain that
- * disagrees with its target is a schema error, refused before any schema is
- * built.
- */
 export const buildStringSchema = <
   F extends ScalarState<"string">,
   C extends V.Operand<any> = V.Operand<any>,
@@ -282,41 +229,31 @@ export const buildStringSchema = <
       ? idMemberDomainOfState(state)
       : (idDomainOfState(state) ?? derived);
   const filterBase = () =>
-    v.string({ nullable: state.nullable, array: state.array, idDomain });
-  const declaredBase = domainBaseOf(state, idDomain);
-  const base =
+    string({ nullable: state.nullable, array: state.array, idDomain });
+  const guardOutput = <S extends V.Schema>(schema: S): S =>
     state.schema === undefined || idDomain !== undefined
-      ? declaredBase
-      : withScalarOutputDomain(declaredBase, filterBase());
-  const refinedListUpdate = () =>
-    listUpdateFamily(
-      () =>
-        idDomain === undefined
-          ? withScalarOutputDomain(
-              v.string({ schema: state.schema }),
-              stringBase()
-            )
-          : v.string({ schema: state.schema, idDomain }),
-      () =>
-        idDomain === undefined
-          ? withScalarOutputDomain(
-              v.string({ array: true, schema: state.schema }),
-              stringList()
-            )
-          : v.string({ array: true, schema: state.schema, idDomain })
+      ? schema
+      : withScalarOutputDomain(schema, filterBase());
+  const base = guardOutput(domainBaseOf(state, idDomain));
+  const refinedListUpdate = () => {
+    const arm = (array: boolean, fallback: () => V.Schema) =>
+      idDomain === undefined
+        ? withScalarOutputDomain(
+            string({ array, schema: state.schema }),
+            fallback()
+          )
+        : string({ array, schema: state.schema, idDomain });
+    return listUpdateFamily(
+      () => arm(false, stringBase),
+      () => arm(true, stringList)
     )(base);
+  };
   return internedScalarSchemas<StringSchemas<F, C>>(
     interners,
     scalarInternKey(state, idDomain),
     {
       base,
-      create: () =>
-        state.schema === undefined || idDomain !== undefined
-          ? v.string(domainStateOf(state, idDomain))
-          : withScalarOutputDomain(
-              v.string(domainStateOf(state, idDomain)),
-              filterBase()
-            ),
+      create: () => guardOutput(string(domainStateOf(state, idDomain))),
       update: () =>
         state.array
           ? state.schema === undefined && idDomain === undefined
@@ -328,15 +265,16 @@ export const buildStringSchema = <
           ? idDomain === undefined
             ? buildStringListFilterSchema(filterBase())
             : listFilterFamily(
-                () => v.string({ idDomain }),
+                () => string({ idDomain }),
                 () => domainMembersOf(idDomain)
               )(filterBase())
-          : idDomain !== undefined && isCompactIdFormat(idDomain.format)
-            ? buildCompactIdFilterSchema(
-                filterBase(),
-                domainMembersOf(idDomain)
-              )
-            : buildStringFilterSchema(filterBase(), domainMembersOf(idDomain)),
+          : buildStringFilter(
+              idDomain !== undefined && isCompactIdFormat(idDomain.format)
+                ? compactIdFilterBase()
+                : stringFilterBase(),
+              filterBase(),
+              domainMembersOf(idDomain)
+            ),
     }
   );
 };

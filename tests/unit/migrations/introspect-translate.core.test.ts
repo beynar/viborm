@@ -549,8 +549,8 @@ describe("relations", () => {
   });
 
   it.each([
-    [fk("post", ["author_id"], "missing"), "does not declare"],
-    [fk("post", ["author_id"], "account", ["code"]), "as a key"],
+    [fk("post", ["author_id"], "missing"), "references undeclared"],
+    [fk("post", ["author_id"], "account", ["code"]), "references non-key"],
     [
       fk("post", ["author_id"], "account", ["id"], { onDelete: "setDefault" }),
       "SET DEFAULT",

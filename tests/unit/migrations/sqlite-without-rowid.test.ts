@@ -25,8 +25,8 @@ const textValue = () =>
 const ENDS_WITHOUT_ROWID = /\)\s*WITHOUT ROWID$/;
 const NOTE_NOT_NULL = /"note" TEXT NOT NULL/;
 const ONLY_TRUE = /withoutRowid must be true/;
-const NEEDS_ROWID = /AUTOINCREMENT needs a rowid/;
-const NEEDS_KEY = /WITHOUT ROWID needs a primary key/;
+const NEEDS_ROWID = /withoutRowid incompatible with \.increment\(\)/;
+const NEEDS_KEY = /withoutRowid requires a primary key/;
 
 const tableSql = async (
   driver: ReturnType<typeof createInMemorySQLite3Driver>

@@ -1,13 +1,13 @@
 import type { VariantRelationState } from "@schema/relation";
-import v from "@validation/primitives/v";
-import type {
-  CoreInputAt,
-  CoreOutputAt,
-  ExactPolymorphicTargetSchemaGetters,
-  PolymorphicSchema,
-  PolymorphicTargetSchemaGetters,
+import { object } from "@validation/primitives/object";
+import {
+  type CoreInputAt,
+  type CoreOutputAt,
+  type ExactPolymorphicTargetSchemaGetters,
+  type PolymorphicSchema,
+  type PolymorphicTargetSchemaGetters,
+  taggedVerbs,
 } from "./types";
-import { polymorphicPublicTypes } from "./types";
 
 type ConnectInput<Getters> = {
   [PublicType in Extract<keyof Getters, string>]: {
@@ -39,21 +39,12 @@ export function polymorphicCreateManyFactory<
   state: State,
   targetSchemas: ExactPolymorphicTargetSchemaGetters<State, Getters>
 ): PolymorphicCreateManySchema<Getters> {
-  const schemas: PolymorphicTargetSchemaGetters<State> = targetSchemas;
-  return v.union(
-    polymorphicPublicTypes(state).map((publicType) =>
-      v.object(
-        {
-          connect: v.object(
-            {
-              type: v.literal(publicType),
-              where: () => schemas[publicType]().core.whereUnique,
-            },
-            { partial: false }
-          ),
-        },
-        { partial: false }
-      )
-    )
+  return object(
+    {
+      connect: taggedVerbs<State, Getters>(state, targetSchemas).core({
+        where: "whereUnique",
+      }),
+    },
+    { partial: false }
   ) as unknown as PolymorphicCreateManySchema<Getters>;
 }

@@ -59,108 +59,26 @@ import type {
 // default, which the ORM never configured — appears nowhere.
 // A table's comment rides along: one that is a view's marker holds a view
 // kept by triggers (`.materialized({ refresh: "auto" })`).
-const TABLES_QUERY = `
-SELECT TABLE_NAME, TABLE_COMMENT
-FROM information_schema.TABLES
-WHERE TABLE_SCHEMA = ?
-  AND TABLE_TYPE = 'BASE TABLE'
-ORDER BY TABLE_NAME
-`;
+const TABLES_QUERY =
+  "SELECT TABLE_NAME, TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME";
 
-const VIEWS_QUERY = `
-SELECT TABLE_NAME, VIEW_DEFINITION
-FROM information_schema.VIEWS
-WHERE TABLE_SCHEMA = ?
-ORDER BY TABLE_NAME
-`;
+const VIEWS_QUERY =
+  "SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME";
 
-/** The triggers whose body carries a view's marker: what keeps such a view current. */
-const AUTO_KEEPERS_QUERY = `
-SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_STATEMENT
-FROM information_schema.TRIGGERS
-WHERE TRIGGER_SCHEMA = ?
-  AND ACTION_STATEMENT LIKE '%viborm_view_%'
-ORDER BY TRIGGER_NAME
-`;
+const AUTO_KEEPERS_QUERY =
+  "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND ACTION_STATEMENT LIKE '%viborm_view_%' ORDER BY TRIGGER_NAME";
 
-const COLUMNS_QUERY = `
-SELECT
-  TABLE_NAME,
-  COLUMN_NAME,
-  DATA_TYPE,
-  COLUMN_TYPE,
-  IS_NULLABLE,
-  COLUMN_DEFAULT,
-  CHARACTER_MAXIMUM_LENGTH,
-  NUMERIC_PRECISION,
-  NUMERIC_SCALE,
-  SRS_ID,
-  EXTRA,
-  COLUMN_COMMENT
-FROM information_schema.COLUMNS
-WHERE TABLE_SCHEMA = ?
-ORDER BY TABLE_NAME, ORDINAL_POSITION
-`;
+const COLUMNS_QUERY =
+  "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, SRS_ID, EXTRA, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION";
 
-const PRIMARY_KEYS_QUERY = `
-SELECT
-  tc.TABLE_NAME,
-  tc.CONSTRAINT_NAME,
-  kcu.COLUMN_NAME,
-  kcu.ORDINAL_POSITION
-FROM information_schema.TABLE_CONSTRAINTS tc
-JOIN information_schema.KEY_COLUMN_USAGE kcu
-  ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
-  AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA
-  AND tc.TABLE_NAME = kcu.TABLE_NAME
-WHERE tc.TABLE_SCHEMA = ?
-  AND tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
-ORDER BY tc.TABLE_NAME, kcu.ORDINAL_POSITION
-`;
+const PRIMARY_KEYS_QUERY =
+  "SELECT tc.TABLE_NAME, tc.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.ORDINAL_POSITION FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA AND tc.TABLE_NAME = kcu.TABLE_NAME WHERE tc.TABLE_SCHEMA = ? AND tc.CONSTRAINT_TYPE = 'PRIMARY KEY' ORDER BY tc.TABLE_NAME, kcu.ORDINAL_POSITION";
 
-const INDEXES_QUERY = `
-SELECT
-  TABLE_NAME,
-  INDEX_NAME,
-  COLUMN_NAME,
-  NON_UNIQUE,
-  INDEX_TYPE,
-  INDEX_COMMENT,
-  SEQ_IN_INDEX
-FROM information_schema.STATISTICS
-WHERE TABLE_SCHEMA = ?
-  AND INDEX_NAME != 'PRIMARY'
-ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX
-`;
+const INDEXES_QUERY =
+  "SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE, INDEX_COMMENT, SEQ_IN_INDEX FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND INDEX_NAME != 'PRIMARY' ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX";
 
-// Both endpoints are projected and BOTH are admitted as filter candidates
-// (§5.2): a constraint that leaves the estate in either direction has to be
-// visible here before it can be refused, and an inbound one is not reachable
-// through the referencing side's schema at all.
-const FOREIGN_KEYS_QUERY = `
-SELECT
-  tc.TABLE_SCHEMA,
-  tc.TABLE_NAME,
-  tc.CONSTRAINT_NAME,
-  kcu.COLUMN_NAME,
-  kcu.REFERENCED_TABLE_SCHEMA,
-  kcu.REFERENCED_TABLE_NAME,
-  kcu.REFERENCED_COLUMN_NAME,
-  rc.DELETE_RULE,
-  rc.UPDATE_RULE,
-  kcu.ORDINAL_POSITION
-FROM information_schema.TABLE_CONSTRAINTS tc
-JOIN information_schema.KEY_COLUMN_USAGE kcu
-  ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
-  AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA
-  AND tc.TABLE_NAME = kcu.TABLE_NAME
-JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
-  ON rc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
-  AND rc.CONSTRAINT_SCHEMA = tc.TABLE_SCHEMA
-WHERE tc.CONSTRAINT_TYPE = 'FOREIGN KEY'
-  AND (tc.TABLE_SCHEMA = ? OR kcu.REFERENCED_TABLE_SCHEMA = ?)
-ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
-`;
+const FOREIGN_KEYS_QUERY =
+  "SELECT tc.TABLE_SCHEMA, tc.TABLE_NAME, tc.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, rc.DELETE_RULE, rc.UPDATE_RULE, kcu.ORDINAL_POSITION FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA AND tc.TABLE_NAME = kcu.TABLE_NAME JOIN information_schema.REFERENTIAL_CONSTRAINTS rc ON rc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME AND rc.CONSTRAINT_SCHEMA = tc.TABLE_SCHEMA WHERE tc.CONSTRAINT_TYPE = 'FOREIGN KEY' AND (tc.TABLE_SCHEMA = ? OR kcu.REFERENCED_TABLE_SCHEMA = ?) ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION";
 
 // =============================================================================
 // CONSTANTS
@@ -245,7 +163,7 @@ function readSrid(col: MySQLColumn): number | undefined {
     return value;
   }
   throw new MigrationError(
-    `MySQL reported an invalid SRID for column "${col.TABLE_NAME}"."${col.COLUMN_NAME}". Migration introspection is refused rather than publishing an unprovable spatial type.`,
+    `Invalid MySQL SRID on "${col.TABLE_NAME}"."${col.COLUMN_NAME}".`,
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     {
       meta: {
@@ -281,7 +199,7 @@ function readDecimalDomain(col: MySQLColumn): DecimalDescriptor | undefined {
     );
     if (descriptor !== undefined) return descriptor;
     throw new MigrationError(
-      `MySQL reported column "${col.TABLE_NAME}"."${col.COLUMN_NAME}" as DECIMAL(${String(col.NUMERIC_PRECISION)},${String(col.NUMERIC_SCALE ?? 0)}), outside VibORM's complete exact-decimal domain for this provider. Migration introspection is refused rather than publishing an invalid descriptor.`,
+      `MySQL "${col.TABLE_NAME}"."${col.COLUMN_NAME}" DECIMAL(${String(col.NUMERIC_PRECISION)},${String(col.NUMERIC_SCALE ?? 0)}) is outside VibORM's fixed-decimal domain.`,
       VibORMErrorCode.MIGRATION_INVALID_STATE,
       {
         meta: {
@@ -515,8 +433,7 @@ function admitContainedForeignKeys(
       continue;
     }
     throw new MigrationError(
-      `Foreign key "${row.CONSTRAINT_NAME}" crosses a database boundary: \`${row.TABLE_SCHEMA}\`.\`${row.TABLE_NAME}\` references \`${row.REFERENCED_TABLE_SCHEMA}\`.\`${row.REFERENCED_TABLE_NAME}\`, and this client manages only "${namespace}". ` +
-        "Migration work is refused before any snapshot, plan or DDL: VibORM cannot recreate or drop a constraint whose other half lives in a database it does not own.",
+      `Cross-database FK "${row.CONSTRAINT_NAME}": \`${row.TABLE_SCHEMA}\`.\`${row.TABLE_NAME}\` references \`${row.REFERENCED_TABLE_SCHEMA}\`.\`${row.REFERENCED_TABLE_NAME}\` outside "${namespace}".`,
       VibORMErrorCode.MIGRATION_INVALID_STATE,
       {
         // BOTH endpoints are reported (§5.2), each on its own allowlisted
@@ -606,7 +523,7 @@ export async function introspect(
           col.EXTRA.toUpperCase().includes("STORED GENERATED"))
       )
         throw new MigrationError(
-          `MySQL column "${tableName}.${col.COLUMN_NAME}" is generated. Synchronization refuses before effects because its expression cannot be represented.`,
+          `Unsupported generated MySQL column "${tableName}.${col.COLUMN_NAME}".`,
           VibORMErrorCode.MIGRATION_INVALID_STATE,
           {
             meta: {

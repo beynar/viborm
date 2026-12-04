@@ -66,5 +66,5 @@ export const timeStepUnsupported = (): FeatureNotSupportedError =>
   new FeatureNotSupportedError(
     "groupBy",
     "timeStep",
-    "Grouping by a time step is supported on PostgreSQL only."
+    "Time-step groupBy is PostgreSQL-only."
   );

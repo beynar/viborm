@@ -5,7 +5,7 @@ import type {
   VibSchema,
 } from "../types";
 import { isBigInt } from "../value-guards";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema, frozenFail, ok } from "./helpers";
 
 // =============================================================================
 // BigInt Schema
@@ -21,11 +21,9 @@ export interface BigIntSchema<TInput = bigint, TOutput = bigint>
 }
 
 // Pre-computed error for fast path
-const BIGINT_ERROR = Object.freeze({
-  issues: Object.freeze([
-    Object.freeze({ message: "Expected bigint or an integer string" }),
-  ]),
-});
+const BIGINT_ERROR = /* @__PURE__ */ frozenFail(
+  "Expected bigint or an integer string"
+);
 
 /**
  * The integer TEXT a bigint is also admitted as: what a JSON boundary carries,

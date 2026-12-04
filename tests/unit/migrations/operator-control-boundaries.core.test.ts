@@ -296,7 +296,7 @@ describe("migration operator command boundaries", () => {
       })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining("unmarked database"),
+      message: expect.stringContaining("unmarked DB"),
     });
   });
 
@@ -425,7 +425,7 @@ describe("migration control command boundaries", () => {
       inspectControlPresence(driver, getMigrationDriver(driver))
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining("exactly one row"),
+      message: expect.stringContaining("must return 1 row"),
     });
   });
 

@@ -354,8 +354,7 @@ const sleep = (ms: number) =>
   });
 
 /** The registered sentence for a captured set the effect did not match. */
-const CHANGED = (verb: string) =>
-  `${verb} selected-row cardinality changed during its locked mutation.`;
+const CHANGED = (verb: string) => `${verb} row count changed.`;
 
 interface Settled<T> {
   readonly value?: T;
@@ -394,7 +393,7 @@ const LISTENER_FAILED =
   'Extension "failing-outcome" settled() failed (committed).';
 /** The one composition of a primary with a retained listener failure
  *  (`retainWriteOutcomeFailure`, `@errors`). */
-const COMPOSED = "Query execution and write-outcome publication both failed.";
+const COMPOSED = "Query and write-outcome publication failed.";
 
 /**
  * A listener on the write-outcome rail that fails exactly where the batch

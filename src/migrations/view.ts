@@ -268,7 +268,7 @@ function watchedTables(view: ViewDef | undefined): string[] {
 export function declaredViewSql(view: ViewDef): string {
   if (view.sql === undefined)
     throw new MigrationError(
-      `The view "${view.name}" was read from the database, and this schema does not declare it, so nothing says how to create it again.`,
+      `View "${view.name}" was read from DB and is not declared in schema.`,
       VibORMErrorCode.MIGRATION_INVALID_STATE,
       { meta: { relation: view.name, feature: "view" } }
     );
@@ -573,11 +573,10 @@ export function refuseRelationCollision(
         readViewComment(relation.comment)) === undefined;
     if (tables.has(relation.name) && foreignView)
       throw new MigrationError(
-        `${database} relation "${relation.name}" is a ${relation.kind} VibORM did not create, but this schema declares a table. Synchronization refuses before effects and preserves the view.`,
+        `${database} "${relation.name}" unmanaged ${relation.kind} conflicts with table.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         { meta: { table: relation.name, feature: "view" } }
       );
-    // A table whose comment is a marker holds a view kept by triggers.
     const foreignTable =
       relation.kind === "table" &&
       readViewComment(relation.comment) === undefined;
@@ -587,7 +586,7 @@ export function refuseRelationCollision(
       (foreignTable || foreignView)
     )
       throw new MigrationError(
-        `${database} relation "${relation.name}" is a ${relation.kind === "table" ? "table" : `${relation.kind} ${relation.definition ? "VibORM did not create" : "whose definition this user cannot read, so nothing says VibORM created it (MySQL shows a view's definition to its definer and to a user granted SHOW VIEW)"}`}, but this schema declares a view of that name. Synchronization refuses before effects and preserves it: drop or rename it yourself, or give the view another name.`,
+        `${database} "${relation.name}" unmanaged ${relation.kind === "table" ? "table" : `${relation.kind} (${relation.definition ? "not VibORM" : "unreadable; grant SHOW VIEW"})`} conflicts with view.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         { meta: { relation: relation.name, feature: "view" } }
       );

@@ -326,7 +326,6 @@ export class VibORMError extends Error {
   }
 }
 
-/** The class `coded` answers: the statics of every package error, and a constructor that fixes the code. */
 export type CodedError<
   Code extends VibORMErrorCode,
   Options extends VibORMErrorOptions,
@@ -336,11 +335,6 @@ export type CodedError<
     options?: Options
   ) => VibORMError & { readonly code: Code });
 
-/**
- * An error class that states only its name and its code: one code, or with
- * `open` a default among several the caller may name. The class a module
- * exports extends the answer, so `instanceof` and the name hold.
- */
 export const coded = <
   Code extends VibORMErrorCode,
   Options extends VibORMErrorOptions = VibORMErrorOptions,
@@ -352,31 +346,20 @@ export const coded = <
   class extends VibORMError {
     static override readonly diagnosticName = diagnosticName;
     constructor(message: string, options?: Options & { code?: Code }) {
-      // An open class takes one of its codes from the caller; `code` is its default.
       super(message, (open && options?.code) || code, options);
     }
   } as unknown as CodedError<Code, Options>;
 
 function readDiagnosticName(errorConstructor: typeof VibORMError): string {
-  let candidate: unknown = errorConstructor;
-  for (
-    let depth = 0;
-    depth < 16 && typeof candidate === "function";
-    depth += 1
-  ) {
-    const descriptor = safeOwnPropertyDescriptor(candidate, "diagnosticName");
-    if (
-      descriptor &&
-      "value" in descriptor &&
-      typeof descriptor.value === "string" &&
-      descriptor.value.length > 0
-    ) {
-      return descriptor.value;
-    }
+  let c: unknown = errorConstructor;
+  for (let d = 0; d < 16 && typeof c === "function"; d++) {
+    const desc = safeOwnPropertyDescriptor(c, "diagnosticName");
+    if (desc && "value" in desc && typeof desc.value === "string" && desc.value)
+      return desc.value;
     try {
-      candidate = Object.getPrototypeOf(candidate);
+      c = Object.getPrototypeOf(c);
     } catch {
-      return "VibORMError";
+      break;
     }
   }
   return "VibORMError";
@@ -591,51 +574,33 @@ function verdictFor(code: keyof CodeDisposition): CodeVerdict {
  *   `QueryEngineError` (V9001) classifies as a defect even though it is the same class family.
  */
 export function classifyFailure(error: unknown): QueryFailure | EngineDefect {
-  if (!isVibORMError(error)) {
-    return { kind: "defect", error };
-  }
+  if (!isVibORMError(error)) return { kind: "defect", error };
   const verdict = verdictFor(error.code);
-  if (!verdict.expected) {
-    return { kind: "defect", error };
-  }
-  return { kind: "failure", error, retryable: verdict.retryable };
+  return verdict.expected
+    ? { kind: "failure", error, retryable: verdict.retryable }
+    : { kind: "defect", error };
 }
 
-/**
- * Check if error is retryable
- */
 export function isRetryableError(error: unknown): boolean {
-  if (isVibORMError(error)) {
-    return error.isRetryable();
-  }
-
-  // Also check for database-specific error codes
+  if (isVibORMError(error)) return error.isRetryable();
   if (error instanceof Error && "code" in error) {
-    const retryableCodes = ["40001", "40P01", "SQLITE_BUSY"];
-    const code = error.code;
-    return typeof code === "string" && retryableCodes.includes(code);
+    const c = error.code;
+    return c === "40001" || c === "40P01" || c === "SQLITE_BUSY";
   }
-
   return false;
 }
 
-/**
- * Wrap unknown error in VibORMError
- */
 export function wrapError(
   error: unknown,
   code: VibORMErrorCode = VibORMErrorCode.INTERNAL_ERROR,
   meta?: VibORMErrorMeta,
   diagnostics?: DiagnosticDisclosure
 ): VibORMError {
-  if (isVibORMError(error)) {
-    return error;
-  }
-
-  const cause = error instanceof Error ? error : new Error(String(error));
-  return new VibORMError("VibORM operation failed", code, {
-    cause,
-    meta,
-    diagnostics,
-  });
+  return isVibORMError(error)
+    ? error
+    : new VibORMError("VibORM operation failed", code, {
+        cause: error instanceof Error ? error : new Error(String(error)),
+        meta,
+        diagnostics,
+      });
 }

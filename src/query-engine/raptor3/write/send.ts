@@ -256,7 +256,7 @@ export function batches(
   ): Promise<Sent[]> => {
     const [alone] = statements;
     // What is more than one statement is one unit, or is not sent.
-    if (statements.length > 1 || !last) operation.requireAtomicUnit();
+    if (statements.length > 1 || !last) operation.reqAtom();
     try {
       return statements.length === 1
         ? [

@@ -228,7 +228,7 @@ export const supplierContinuationScenarios: ScenarioDefinition[] = cases.map(
             failure.message,
             uniqueFailure
               ? "Unique constraint violation"
-              : "Cannot update relation 'badge': target record was not found for this parent."
+              : "Cannot update 'badge': target not found for parent."
           );
           assert(failure.meta !== null && typeof failure.meta === "object");
           if (uniqueFailure) {

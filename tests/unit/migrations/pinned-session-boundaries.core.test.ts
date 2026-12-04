@@ -80,7 +80,7 @@ describe("MySQL exact-value session proof", () => {
       })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.DRIVER_NOT_SUPPORTED,
-      message: expect.stringContaining('reports version "<unreported>"'),
+      message: expect.stringContaining("MySQL <unreported> unsupported"),
       meta: {
         type: "unenforced-check-constraints",
         target: 'database "alpha"',
@@ -142,7 +142,9 @@ describe("coverage low value", () => {
       )
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_LOCK_FAILED,
-      message: expect.stringContaining("the lock statement itself failed"),
+      message: expect.stringContaining(
+        'Migration lock failed for schema "public"'
+      ),
       // The driver contract normalizes a non-`Error` rejection into a typed
       // QUERY_FAILED before the lock path sees it, so the chain is preserved.
       originalCause: expect.objectContaining({
@@ -171,7 +173,7 @@ describe("coverage low value", () => {
       )
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_LOCK_FAILED,
-      message: expect.stringContaining("discarded rather than returned"),
+      message: expect.stringContaining("session discarded"),
       originalCause: expect.objectContaining({
         code: VibORMErrorCode.QUERY_FAILED,
       }),

@@ -9,7 +9,8 @@ import { defineContract } from "@tests/contracts/contract";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
-const MUTUALLY_EXCLUSIVE = /mutually exclusive/i;
+const MUTUALLY_EXCLUSIVE =
+  /Cannot use both select and include|mutually exclusive/i;
 
 const user = s.model({
   id: s.string().id(),

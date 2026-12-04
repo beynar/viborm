@@ -175,8 +175,7 @@ class BatchOnlyRecordingPGliteDriver extends RecordingPGliteDriver {
 
 /** V1's verbatim uncorrelated-target rejection, raised at compile once the per-field
  *  membership test says the located row is not this parent's. */
-const NOT_THIS_PARENT =
-  "Cannot upsert relation 'members': target record was not found for this parent.";
+const NOT_THIS_PARENT = "Cannot upsert 'members': target not found for parent.";
 
 /** The upsert item wrapping `inner` — an `org.update` whose `teams` upsert is located by
  *  its own primary key "t1", so the update arm's parent value is the literal "t1". */

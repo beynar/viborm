@@ -183,13 +183,12 @@ export const MAX_RANDOM_BYTES = 65_536;
  */
 export function randomBytes(length: number, format: string): Uint8Array {
   const source = globalThis.crypto;
-  if (typeof source?.getRandomValues !== "function") {
+  if (typeof source?.getRandomValues !== "function")
     refuseId(
       `s.string().${format}`,
       "generate",
-      `Cannot generate a ${format} value: this runtime exposes no \`crypto.getRandomValues\`. VibORM never falls back to \`Math.random()\` for an identifier`
+      `Cannot generate ${format}: crypto.getRandomValues unavailable`
     );
-  }
   return source.getRandomValues(new Uint8Array(length));
 }
 
@@ -231,87 +230,92 @@ export function applyIdPrefix(
  * the 32 bits JavaScript's bitwise operators work in.
  */
 function writeUintBE(
-  view: DataView,
-  offset: number,
+  bytes: Uint8Array,
   byteLength: number,
   value: number
 ): void {
   let remaining = value;
   for (let index = byteLength - 1; index >= 0; index--) {
-    view.setUint8(offset + index, remaining % 256);
+    bytes[index] = remaining % 256;
     remaining = Math.floor(remaining / 256);
   }
 }
 
-/** Refuse an instant no 48-bit millisecond timestamp can name. */
-function assertMillisecondTimestamp(format: string, timeMillis: number): void {
-  if (
-    !Number.isInteger(timeMillis) ||
-    timeMillis < 0 ||
-    timeMillis > MAX_MILLISECOND_TIMESTAMP
-  ) {
+function assembleTimestampedId(
+  format: string,
+  label: string,
+  time: number,
+  min: number,
+  max: number,
+  tsBytes: number,
+  totalBytes: number,
+  tail: Uint8Array
+): Uint8Array {
+  if (!Number.isInteger(time) || time < min || time > max) {
     refuseId(
       `s.string().${format}`,
       "generate",
-      `A ${format} timestamp must be a whole number of milliseconds between 0 and ${MAX_MILLISECOND_TIMESTAMP}; received ${timeMillis}`
+      `${label} timestamp must be integer in ${min}..${max}; got ${time}`
     );
   }
+  const bytes = new Uint8Array(totalBytes);
+  bytes.set(tail, tsBytes);
+  writeUintBE(bytes, tsBytes, time - min);
+  return bytes;
 }
 
-// =============================================================================
-// UUID
-// =============================================================================
-
-/**
- * Tag 16 random bytes as a UUIDv4 (RFC 9562 §5.4): version `0100` in the high
- * nibble of byte 6, variant `10` in the top two bits of byte 8. The 122 other
- * bits stay exactly as drawn.
- *
- * The argument is consumed: it is the generator's own fresh entropy, and
- * copying it would only make a second array to forget to clear.
- */
-export function uuidV4Bytes(random: Uint8Array): Uint8Array {
-  const view = new DataView(
-    random.buffer,
-    random.byteOffset,
-    random.byteLength
+function timestampedBytes(
+  format: string,
+  timeMillis: number,
+  random: Uint8Array
+): Uint8Array {
+  return assembleTimestampedId(
+    format,
+    format,
+    timeMillis,
+    0,
+    MAX_MILLISECOND_TIMESTAMP,
+    6,
+    UUID_BYTE_LENGTH,
+    random
   );
-  view.setUint8(6, (view.getUint8(6) & 0x0f) | 0x40);
-  view.setUint8(8, (view.getUint8(8) & 0x3f) | 0x80);
-  return random;
 }
 
-/**
- * Assemble a UUIDv7 (RFC 9562 §5.7): a 48-bit big-endian Unix millisecond
- * timestamp, version `0111`, 12 random bits, variant `10`, 62 random bits.
- *
- * Time-sortable by construction. There is deliberately no same-millisecond
- * monotonic promise: RFC 9562 makes that optional, and the counter it would
- * take is ULID's job here.
- */
+function tagUuid(bytes: Uint8Array, version: number): Uint8Array {
+  bytes[6] = (bytes[6]! & 0x0f) | version;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  return bytes;
+}
+
+export function uuidV4Bytes(random: Uint8Array): Uint8Array {
+  return tagUuid(random, 0x40);
+}
+
 export function uuidV7Bytes(
   timeMillis: number,
   random: Uint8Array
 ): Uint8Array {
-  assertMillisecondTimestamp("uuidv7", timeMillis);
-  const bytes = new Uint8Array(UUID_BYTE_LENGTH);
-  bytes.set(random, UUID_BYTE_LENGTH - UUIDV7_RANDOM_LENGTH);
-  const view = new DataView(bytes.buffer);
-  writeUintBE(view, 0, 6, timeMillis);
-  view.setUint8(6, (view.getUint8(6) & 0x0f) | 0x70);
-  view.setUint8(8, (view.getUint8(8) & 0x3f) | 0x80);
-  return bytes;
+  return tagUuid(timestampedBytes("uuidv7", timeMillis, random), 0x70);
+}
+
+function assertByteLength(
+  bytes: Uint8Array,
+  expected: number,
+  format: string,
+  label: string
+): void {
+  if (bytes.length !== expected) {
+    refuseId(
+      `s.string().${format}`,
+      "generate",
+      `${label} must be ${expected} bytes; got ${bytes.length}`
+    );
+  }
 }
 
 /** The canonical text of 16 UUID bytes: lowercase hex, hyphenated 8-4-4-4-12. */
 export function bytesToUuid(bytes: Uint8Array): string {
-  if (bytes.length !== UUID_BYTE_LENGTH) {
-    refuseId(
-      "s.string().uuid",
-      "generate",
-      `A UUID is exactly ${UUID_BYTE_LENGTH} bytes; received ${bytes.length}`
-    );
-  }
+  assertByteLength(bytes, UUID_BYTE_LENGTH, "uuid", "UUID");
   let hex = "";
   for (const byte of bytes) hex += byte.toString(HEX_RADIX).padStart(2, "0");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
@@ -346,11 +350,7 @@ export function uuidToBytes(text: string): Uint8Array | undefined {
  * bits of randomness.
  */
 export function ulidBytes(timeMillis: number, random: Uint8Array): Uint8Array {
-  assertMillisecondTimestamp("ulid", timeMillis);
-  const bytes = new Uint8Array(ULID_BYTE_LENGTH);
-  bytes.set(random, ULID_BYTE_LENGTH - ULID_RANDOM_LENGTH);
-  writeUintBE(new DataView(bytes.buffer), 0, 6, timeMillis);
-  return bytes;
+  return timestampedBytes("ulid", timeMillis, random);
 }
 
 /**
@@ -361,13 +361,7 @@ export function ulidBytes(timeMillis: number, random: Uint8Array): Uint8Array {
  * character is always `0` through `7`.
  */
 export function bytesToUlid(bytes: Uint8Array): string {
-  if (bytes.length !== ULID_BYTE_LENGTH) {
-    refuseId(
-      "s.string().ulid",
-      "generate",
-      `A ULID is exactly ${ULID_BYTE_LENGTH} bytes; received ${bytes.length}`
-    );
-  }
+  assertByteLength(bytes, ULID_BYTE_LENGTH, "ulid", "ULID");
   let text = "";
   let accumulator = 0;
   let bits = 2;
@@ -432,26 +426,16 @@ export function ksuidBytes(
   unixSeconds: number,
   payload: Uint8Array
 ): Uint8Array {
-  if (
-    !Number.isInteger(unixSeconds) ||
-    unixSeconds < KSUID_EPOCH_SECONDS ||
-    unixSeconds > MAX_KSUID_UNIX_SECONDS
-  ) {
-    refuseId(
-      "s.string().ksuid",
-      "generate",
-      `A KSUID timestamp must be a whole Unix second between ${KSUID_EPOCH_SECONDS} and ${MAX_KSUID_UNIX_SECONDS}; received ${unixSeconds}`
-    );
-  }
-  const bytes = new Uint8Array(KSUID_BYTE_LENGTH);
-  bytes.set(payload, KSUID_BYTE_LENGTH - KSUID_PAYLOAD_LENGTH);
-  writeUintBE(
-    new DataView(bytes.buffer),
-    0,
+  return assembleTimestampedId(
+    "ksuid",
+    "KSUID",
+    unixSeconds,
+    KSUID_EPOCH_SECONDS,
+    MAX_KSUID_UNIX_SECONDS,
     4,
-    unixSeconds - KSUID_EPOCH_SECONDS
+    KSUID_BYTE_LENGTH,
+    payload
   );
-  return bytes;
 }
 
 /**
@@ -460,13 +444,7 @@ export function ksuidBytes(
  * that shortened itself for a small timestamp would stop sorting.
  */
 export function bytesToKsuid(bytes: Uint8Array): string {
-  if (bytes.length !== KSUID_BYTE_LENGTH) {
-    refuseId(
-      "s.string().ksuid",
-      "generate",
-      `A KSUID is exactly ${KSUID_BYTE_LENGTH} bytes; received ${bytes.length}`
-    );
-  }
+  assertByteLength(bytes, KSUID_BYTE_LENGTH, "ksuid", "KSUID");
   let value = 0n;
   for (const byte of bytes) value = value * BYTE_RADIX + BigInt(byte);
   return ksuidText(value);
@@ -492,7 +470,7 @@ function ksuidText(value: bigint): string {
  * {@link ksuidToBytes}, such as SQL over a legacy text column, asks it. Under a
  * collation that folds case it is not: `a` sorts before `V` there.
  */
-export const KSUID_MAX_TEXT = ksuidText(KSUID_EXCLUSIVE_MAX - 1n);
+export const KSUID_MAX_TEXT = "aWgEPTl1tmebfsQzFP4bxwgy80V";
 
 /**
  * The 20 bytes a canonical KSUID text names, or `undefined`.

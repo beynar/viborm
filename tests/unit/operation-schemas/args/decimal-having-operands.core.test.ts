@@ -59,7 +59,7 @@ describe("decimal having operands", () => {
         amount: { [aggregate]: { lte: "123456789.01" } },
       });
       expect(issues).toBeDefined();
-      expect(JSON.stringify(issues)).toContain("unscaled coefficient");
+      expect(JSON.stringify(issues)).toContain("exceeds precision 10");
     });
   }
 

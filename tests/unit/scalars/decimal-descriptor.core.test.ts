@@ -159,8 +159,8 @@ describe("decimal descriptor", () => {
         path,
         message:
           path === "descriptor.precision"
-            ? "'precision' must be an integer between 1 and the maximum safe integer"
-            : "'scale' must be an integer between 0 and precision",
+            ? "'precision' must be positive int"
+            : "'scale' must be 0..precision",
       },
     ]);
   });
@@ -370,7 +370,7 @@ describe("decimal descriptor", () => {
         expect(error.issues).toEqual([
           {
             path: "default",
-            message: "The decimal default did not satisfy its field schema",
+            message: "Decimal default fails field schema",
           },
         ]);
       }
@@ -456,7 +456,7 @@ describe("decimal descriptor", () => {
       ).toEqual([
         {
           path: "default",
-          message: "The decimal default did not satisfy its field schema",
+          message: "Decimal default fails field schema",
         },
       ]);
     });
@@ -616,7 +616,7 @@ describe("decimal descriptor", () => {
       expect(error.issues).toEqual([
         {
           path: "default",
-          message: "The decimal default did not satisfy its field schema",
+          message: "Decimal default fails field schema",
         },
       ]);
     });

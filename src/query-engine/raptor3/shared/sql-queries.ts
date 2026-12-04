@@ -33,7 +33,6 @@ import { slotMayBeEmpty } from "@schema/relation/clearability";
 import type { ResolvedJunctionSide } from "@schema/relation/junction-topology";
 import type { Scalar } from "@schema/scalars/base";
 import type { ScalarState } from "@schema/scalars/common";
-import type { NativeTypeDeclaration } from "@schema/scalars/native-types";
 import { viewFacts } from "@schema/view/facts";
 import { Sql, sql } from "@sql";
 import {
@@ -84,22 +83,15 @@ import {
   callerText,
   conjunction,
   distanceUpperBound,
-  type Enclosing,
-  type FlagChoice,
-  type FlagMember,
-  type FlagPlan,
   firstRow,
   isAggregate,
   isParameterOperand,
   type KnownRow,
   type Leaf,
-  type LoweringFrame,
   memberRead,
   NO_GATES,
   type OperationPredicate,
-  type OrderJoins,
   type OrderTerm,
-  type PlacedBody,
   type PreparedAggregates,
   type PreparedDomain,
   type PreparedOperand,
@@ -112,7 +104,6 @@ import {
   type PreparedSelector,
   type PreparedTarget,
   type PreparedUpdate,
-  type Quantified,
   Queries,
   type Query,
   RECURSIVE_CARRIER,
@@ -128,14 +119,10 @@ import {
   type ScalarStateOf,
   type SelectControls,
   type Shape,
-  type SharedBodies,
-  type SharedBody,
   type SplitSumSql,
   sharedKey,
   states,
-  type TestedColumns,
   throughDerived,
-  type UnstatedBody,
 } from "./query";
 import { type CallScope, Parameter, type RowPurpose } from "./row-scope";
 import { RawRows, RowsOf } from "./rows-of";
@@ -151,103 +138,263 @@ import {
   linkMembers,
   type Membership,
 } from "./storage";
-import { engineFault, listed, nameOf, tableOf, unsupported } from "./terms";
+import {
+  engineFault,
+  fromEntries,
+  hasOwn,
+  isArr,
+  listed,
+  nameOf,
+  objEntries,
+  objKeys,
+  pushTo,
+  tableOf,
+  unsupported,
+} from "./terms";
 
 /** A select's controls, and a condition spelled for the alias this language gives it. */
 export interface SqlSelectControls extends SelectControls {
-  /** More of the root row's filter (a function: of its alias). */
   condition?: Sql | ((alias: string) => Sql);
-  /** The first order term is a distance an index may serve: {@link approximateOrder}. */
   approximate?: boolean;
-  /**
-   * The selector names at most one row (`findUnique`): no order is stated,
-   * since one row has none, and planning one cost PostgreSQL 15 % of the read.
-   */
   unique?: boolean;
 }
 
-/** What {@link SqlQueries.page} states of one read's window. */
-interface Page {
-  readonly orderBy?: Sql;
-  /** The to-one order joins the page's FROM takes after its own. */
-  readonly joins?: Sql[];
-  readonly limit?: Sql;
-  readonly offset?: Sql;
-  readonly cursor?: Sql;
-  readonly distinct?: Sql;
-  readonly distinctOrderBy?: Sql;
-  readonly distinctOrder?: QueryParts["distinctOrder"];
-}
-/**
- * The page of a read that has none. A unique read's: `findUnique` admits no
- * order, window, cursor or `distinct` (`validation/model/args/find.ts`), and
- * one row has no order. And a related page's that asked for none of them:
- * its rows are read unordered, so the order a page completes by the model's
- * key was lowered for nothing at every call, about 2 kB per such relation.
- */
-const UNIQUE_PAGE: Page = {};
+const PLAIN_INSERT_SCALARS = new Set(
+  "string int number boolean bigint blob enum".split(" ")
+);
 
-/** The adapter's arithmetic for each update operator that names one; a division is chosen by the column. */
+interface Page {
+  readonly o?: Sql;
+  readonly j?: Sql[];
+  readonly l?: Sql;
+  readonly f?: Sql;
+  readonly c?: Sql;
+  readonly d?: Sql;
+  readonly do?: Sql;
+  readonly dr?: QueryParts["distinctOrder"];
+  /** Every ORDER BY term reads a plain column of the base row (no subquery/aggregate). */
+  readonly s?: boolean;
+}
+type OrderJoins = [aliases: Map<string, string>, joins: Sql[]];
+interface LoweringFrame {
+  readonly a: string | undefined;
+  e: boolean;
+  j?: Sql[] | undefined;
+}
+interface SetTest {
+  readonly a: string;
+  readonly c: readonly string[];
+  readonly h: boolean;
+}
+interface Enclosing {
+  b?: SharedBody;
+}
+interface PlacedBody {
+  readonly s: SqlSlot;
+  readonly i: Sql;
+  readonly u: Sql;
+  readonly t: SetTest;
+  readonly w?: Enclosing;
+}
+interface SharedBody {
+  readonly n: string;
+  readonly q: Sql;
+  readonly c: boolean;
+  readonly r?: true;
+  sv?: true;
+  readonly sl: PlacedBody[];
+}
+interface UnstatedBody {
+  readonly n: string;
+  readonly sl: readonly [Pick<PlacedBody, "s" | "i">];
+  readonly st: () => void;
+}
+interface SharedBodies {
+  k?: Map<string, SharedBody>;
+  readonly o: (SharedBody | UnstatedBody)[];
+  l?: Map<string, UnstatedBody>;
+  readonly a?: Map<string, SqlSlot[]>;
+  r?: readonly [string, Sql];
+}
+interface TestedColumns {
+  readonly t: SetTest;
+  readonly b: SharedBody[];
+  readonly p: [SharedBody, PlacedBody][];
+}
+interface FlagPlan {
+  readonly s: readonly SharedBody[];
+  readonly g: readonly TestedColumns[];
+  readonly v: number;
+}
+type FlagChoice = (plans: readonly FlagPlan[]) => readonly FlagPlan[];
+interface FlagMember {
+  readonly name: string;
+  readonly query: Sql;
+  readonly inlined: boolean;
+}
+type Quantified = readonly [of: (query: Sql) => Sql, holds: boolean];
+
+const UNIQUE_PAGE: Page = { s: true };
+
+const isSubqueryProjectionField = (field: PreparedProjectionField): boolean =>
+  field.kind !== "scalar" &&
+  field.kind !== "document" &&
+  field.kind !== "sentinel";
+
 const ARITHMETIC: Partial<Record<string, "add" | "subtract" | "multiply">> = {
   increment: "add",
   decrement: "subtract",
   multiply: "multiply",
 };
 
-/** The column a lateral join of a to-one relation answers its object in. */
 const LATERAL_VALUE = "r";
 
-/**
- * The joins of each list in order; none where every list is empty. The one
- * list that holds any is answered as it is: copying it for every SELECT was
- * 2 % of a three-level read's client CPU.
- */
-const joined = (
-  first: Sql[] | undefined,
-  second: Sql[] | undefined,
-  third?: Sql[]
-): Sql[] | undefined => {
-  const one = first?.length ? first : undefined;
-  const two = second?.length ? second : undefined;
-  const three = third?.length ? third : undefined;
-  if (!(two || three)) return one;
-  if (!(one || three)) return two;
-  if (!(one || two)) return three;
-  return [...(one ?? []), ...(two ?? []), ...(three ?? [])];
-};
+const joined = (a?: Sql[], b?: Sql[], c?: Sql[]): Sql[] | undefined =>
+  a?.length || b?.length || c?.length
+    ? [...(a ?? []), ...(b ?? []), ...(c ?? [])]
+    : undefined;
 
-/** The body each slot of a statement was settled from. */
 const bySlot = (bodies: readonly SharedBody[]): Map<Sql, SharedBody> => {
   const of = new Map<Sql, SharedBody>();
   for (const body of bodies)
-    for (const placed of body.slots) of.set(placed.slot, body);
+    for (const placed of body.sl) of.set(placed.s, body);
   return of;
 };
 
+const rankedWalks = (
+  query: Sql,
+  walks: readonly SharedBody[]
+): [SharedBody, number][] => {
+  const of = bySlot(walks);
+  const read = new Map<SharedBody, Sql[]>();
+  relations(query, (fragment) => {
+    const body = of.get(fragment);
+    if (body !== undefined) pushTo(read, body, fragment);
+  });
+  return [...read]
+    .map(([body, places]): [SharedBody, number] => [
+      body,
+      places.reduce((sum, place) => sum + relations(place), 0) -
+        relations(body.q) -
+        places.length,
+    ])
+    .sort((left, right) => right[1] - left[1]);
+};
+
+const covers = (fields: readonly string[], keys: readonly string[]): boolean =>
+  fields.length === keys.length &&
+  keys.every((field) => fields.includes(field));
+
+const joinsOnce = (edge: Membership): boolean => {
+  const resolved = edge.scope.edge;
+  return (
+    edge.kind === "reference" &&
+    resolved.kind === "foreignKey" &&
+    (edge.owner === "source" || resolved.unique)
+  );
+};
+
+const sortKey = (
+  e: Sql,
+  d: boolean,
+  n: "first" | "last" | undefined,
+  b: boolean,
+  f?: string,
+  x?: true
+): OrderTerm => ({ e, d, n: n ?? (d ? "first" : "last"), x, b, f });
+
+const reverseOrder = (terms: readonly OrderTerm[]): OrderTerm[] =>
+  terms.map((term) => ({
+    ...term,
+    d: !term.d,
+    n: term.x ? term.n : term.n === "first" ? "last" : "first",
+  }));
+
+const identityEntries = (model: AnyModel, input: Input): Input => {
+  const identity: Input = {};
+  for (const [name, value] of objEntries(input)) {
+    const key = findAddressableKey(model, name);
+    if (key?.name)
+      for (const field of key.fields) identity[field] = (value as Input)[field];
+    else identity[name] = value;
+  }
+  return identity;
+};
+
+const candidatesFor = (
+  operation: ReadOperation,
+  args: Arguments
+): SqlSelectControls =>
+  approximateOrder(operation, args)
+    ? { ...ROOT_CANDIDATES, approximate: true }
+    : ROOT_CANDIDATES;
+
+const isExactNum = (t: string) =>
+  t === "bigint" || t === "number" || t === "decimal";
+const isWideText = (t: string) => t === "bigint" || t === "decimal";
+const oneRow = (): Query["expectedRows"] => ({
+  count: 1,
+  missing: new QueryEngineError("Missing row."),
+});
+
+const distinctParts = (
+  page: Page,
+  distinctColumnAliases: string[]
+): Partial<QueryParts> =>
+  page.d
+    ? {
+        distinct: page.d,
+        distinctOrderBy: page.do,
+        distinctOrder: page.dr,
+        distinctColumnAliases,
+      }
+    : {};
+
 export class SqlQueries extends Queries {
   declare readonly adapter: DatabaseAdapter;
-  // What the statements say most: the adapter's own, read where it is said.
-  // Not held: a `SqlQueries` is made per call (`SqlOperationContext`), and
-  // seventeen fields filled for each one were 2 % of a `findUnique`'s client
-  // CPU (half of what making the call's context costs).
   get #a(): DatabaseAdapter {
     return this.adapter;
   }
+  get #cap() {
+    return this.#a.capabilities;
+  }
+  get #op() {
+    return this.#a.operators;
+  }
+  get #ex() {
+    return this.#a.expressions;
+  }
+  get #js() {
+    return this.#a.json;
+  }
+  get #sq() {
+    return this.#a.subqueries;
+  }
+  get #ag() {
+    return this.#a.aggregates;
+  }
+  get #ob() {
+    return this.#a.orderBy;
+  }
+  get #fl() {
+    return this.#a.filters;
+  }
+  get #ar() {
+    return this.#a.arrays;
+  }
+  get #jn() {
+    return this.#a.joins;
+  }
   get #and() {
-    return this.#a.operators.and;
+    return this.#op.and;
   }
   get #eq() {
-    return this.#a.operators.eq;
+    return this.#op.eq;
   }
-  /**
-   * `alias`'s column `field`; noted where the statement lowering here reads
-   * the columns of that alias for its page ({@link windowFirst}).
-   */
   #at(alias: string, field: string): Sql {
     if (alias === this.#readAlias) this.#readColumns?.add(field);
     return this.#a.identifiers.column(alias, field);
   }
-  /** The root alias whose columns are noted, and where ({@link at}). */
   #readAlias: string | undefined;
   #readColumns: Set<string> | undefined;
   get #named() {
@@ -257,78 +404,127 @@ export class SqlQueries extends Queries {
     return this.#a.identifiers.escape;
   }
   get #cast() {
-    return this.#a.expressions.cast;
+    return this.#ex.cast;
   }
   get #inner() {
-    return this.#a.joins.inner;
+    return this.#jn.inner;
+  }
+  get #lit() {
+    return this.#a.literals;
   }
   get #true() {
-    return this.#a.literals.true;
+    return this.#lit.true();
   }
   get #false() {
-    return this.#a.literals.false;
+    return this.#lit.false();
   }
   get #null() {
-    return this.#a.literals.null;
+    return this.#lit.null();
   }
   get #literal() {
-    return this.#a.literals.value;
+    return this.#lit.value;
   }
   get #document() {
-    return this.#a.json.document;
+    return this.#js.document;
   }
   get #object() {
-    return this.#a.json.object;
+    return this.#js.object;
   }
-  /**
-   * A document carried INSIDE another value, for a prepared object shape:
-   * `members` in that shape's own order — its fields, then its gates — which
-   * is the order the decoder reads the members of an array in. An array of
-   * their values where the adapter carries documents so
-   * (`capabilities.carriesDocumentsAsArrays`), a keyed object elsewhere.
-   */
-  carriedDocument(members: [string, Sql][]): Sql {
-    if (this.#a.capabilities.carriesDocumentsAsArrays !== true)
-      return this.#a.json.object(members);
+  get #arrDocs(): boolean {
+    return this.#cap.carriesDocumentsAsArrays === true;
+  }
+  #cd(members: [string, Sql][]): Sql {
+    if (!this.#arrDocs) return this.#object(members);
     const values: Sql[] = [];
     for (const member of members) values.push(member[1]);
-    return this.#a.json.array(values);
+    return this.#jArr(values);
   }
-  /**
-   * What stands where a carried document is owed and none can be read: the
-   * container a document is NOT carried as, which no row projects and the
-   * decoder refuses by name.
-   */
+  carriedDocument(members: [string, Sql][]): Sql {
+    return this.#cd(members);
+  }
   get #noDocument(): Sql {
-    return this.#a.capabilities.carriesDocumentsAsArrays === true
-      ? this.#a.json.object([])
-      : this.#a.json.emptyArray();
+    return this.#arrDocs ? this.#object([]) : this.#js.emptyArray();
   }
-  /** A query read aside, under an alias. */
   get #aside() {
-    return this.#a.subqueries.correlate;
+    return this.#sq.correlate;
   }
   get #or() {
-    return this.#a.operators.or;
+    return this.#op.or;
   }
   get #isNull() {
-    return this.#a.operators.isNull;
+    return this.#op.isNull;
   }
   get #isNotNull() {
-    return this.#a.operators.isNotNull;
+    return this.#op.isNotNull;
   }
-
-  /**
-   * A raw `Sql` operand is PARENTHESIZED. A caller's fragment is an
-   * expression, not a token: `views: { gte: ctx => ctx.sql\`SELECT MAX(...)\` }`
-   * composed as `"views" >= SELECT MAX(…)` is a syntax error on every dialect,
-   * and a fragment with its own operator would re-associate. The shipped
-   * engine wrapped at this same seam (`where-builder.ts:472`, applied `:492`).
-   */
-  value(value: unknown): Sql {
+  #not(x: Sql): Sql {
+    return this.#op.not(x);
+  }
+  #existsCheck(from: Sql, where: Sql): Sql {
+    return this.#sq.existsCheck(from, where);
+  }
+  #aggCount(x?: Sql): Sql {
+    return this.#ag.count(x);
+  }
+  #selClause(x: Sql): Sql {
+    return this.#a.clauses.select(x);
+  }
+  #jArr(x: Sql[]): Sql {
+    return this.#js.array(x);
+  }
+  #colRef(name: string, alias?: string): Sql {
+    return alias ? this.#at(alias, name) : this.#escaped(name);
+  }
+  #al(): string {
+    return `q${this.#nextAlias++}`;
+  }
+  #val(value: unknown): Sql {
     return value instanceof Sql
-      ? callerText(this.settleRows(value))
+      ? callerText(this.settle(value))
       : this.#literal(value);
+  }
+  value(value: unknown): Sql {
+    return this.#val(value);
+  }
+  #ks(model: AnyModel): readonly string[] {
+    return this.schema.keys(model);
+  }
+  #cn(model: AnyModel, field: string): string {
+    return this.columnName(model, field);
+  }
+  #ph(model: AnyModel, field: string) {
+    return this.physical(model, field);
+  }
+  #lf(model: AnyModel, field: string): Leaf {
+    return this.leaf(model, field);
+  }
+  #dm(model: AnyModel, purpose: RowPurpose) {
+    return this.domainOf(model, purpose);
+  }
+  #sv(scalar: PreparedScalar, value: unknown, id?: IdentifierColumn): Sql {
+    return this.#scalarValue(scalar.physical.scalar, value, scalar.field, id);
+  }
+  #sc(model: AnyModel, field: string): PreparedScalar {
+    return this.scalar(model, field);
+  }
+  #ps(model: AnyModel, where: Input, unique = false) {
+    return this.prepareSelector(model, where, unique, false);
+  }
+  #noFeat(feature: string, usage: string, message: string): never {
+    throw new FeatureNotSupportedError(feature, usage, message);
+  }
+  #co(alias: string, cols: readonly string[]): Sql[] {
+    return cols.map((c) => this.#at(alias, c));
+  }
+  #baseColumns(alias: string, cols: readonly string[]): Sql {
+    return listed(
+      this.#cap.namesQualifiedColumns
+        ? this.#co(alias, cols)
+        : cols.map((c) => this.#named(this.#at(alias, c), c))
+    );
+  }
+  #both(a: Sql, b?: Sql): Sql {
+    return b ? this.#and(a, b) : a;
   }
 
   #nextAlias = 0;
@@ -394,12 +590,9 @@ export class SqlQueries extends Queries {
   #lateralScope<T>(open: boolean, lower: () => T): [T, Sql[]] {
     const outer = this.#laterals;
     const joins: Sql[] = [];
-    const { joinsToOneLaterally, relationsPerStatement } =
-      this.adapter.capabilities;
+    const { joinsToOneLaterally, relationsPerStatement } = this.#cap;
     this.#laterals =
-      open &&
-      joinsToOneLaterally === true &&
-      relationsPerStatement === undefined
+      open && joinsToOneLaterally && relationsPerStatement === undefined
         ? joins
         : undefined;
     try {
@@ -409,17 +602,11 @@ export class SqlQueries extends Queries {
     }
   }
   #sharingBodies(build: () => Sql): Sql {
-    if (this.#shared !== undefined) return build();
-    // Read once per statement: a driver may answer it from its server's
-    // startup (`boundByServer`).
-    const budget = this.adapter.capabilities.relationsPerStatement;
-    // No bound, no flag ({@link flagging}), so no slot for one after each
-    // `FROM` item and no root scope: a fragment, a slot and a map entry per
-    // item of every statement, never read, were 2 % to 4 % of a read's
-    // client CPU.
+    if (this.#shared) return build();
+    const budget = this.#cap.relationsPerStatement;
     const shared: SharedBodies = {
-      order: [],
-      attach: budget === undefined ? undefined : new Map(),
+      o: [],
+      a: budget === undefined ? undefined : new Map(),
     };
     this.#shared = shared;
     let statement: Sql;
@@ -429,16 +616,11 @@ export class SqlQueries extends Queries {
       this.#shared = undefined;
     }
     const repeated: SharedBody[] = [];
-    for (const body of shared.order)
-      if (!("state" in body) && body.slots.length > 1) repeated.push(body);
-      else body.slots[0]!.slot.settle(body.slots[0]!.inline);
-    // A statement that repeats no body is the one it was built as: none is
-    // stated and no row joins a flag (an attach slot is placed empty), so it
-    // is not read again to find which — a whole pass over its text, 12 % to
-    // 19 % of a read's client CPU on PostgreSQL, where every statement shares
-    // its bodies.
+    for (const body of shared.o)
+      if (!("st" in body) && body.sl.length > 1) repeated.push(body);
+      else body.sl[0]!.s.settle(body.sl[0]!.i);
     if (repeated.length === 0) return statement;
-    const walks = repeated.filter((body) => body.recursive === true);
+    const walks = repeated.filter((body) => body.r);
     const settle = (
       reaching: ReadonlySet<SharedBody>,
       flagged: FlagChoice = () => [],
@@ -456,35 +638,18 @@ export class SqlQueries extends Queries {
       );
     const materialized = new Set<SharedBody>();
     let query = settle(new Set(), undefined, materialized);
-    // A walk its author states selective (the teams a member belongs to,
-    // through their subteams), read only inside bodies computed over their
-    // whole tables, walks once per row of each in place: it is computed
-    // once as a set instead, from the few rows it reaches back from. Read in
-    // a body kept inlined (a body reading no other, or one read at a single
-    // place, which PostgreSQL inlines), it stays: lifted, it would make that
-    // body read a set, so computed over its whole table, and a keyed read
-    // would lose its index (SQLite and D1 materialize it), or it would find
-    // its seeds over their whole table where one row's walk reads a few.
-    // Lifting one changes no body's form, so it needs no bound: a statement
-    // past one starts from it.
     const lifted = new Set(
       walks.filter(
         (walk) =>
-          walk.selective === true &&
-          walk.slots.every(
-            ({ within }) =>
-              within?.body !== undefined && materialized.has(within.body)
-          )
+          walk.sv && walk.sl.every(({ w }) => w?.b && materialized.has(w.b))
       )
     );
-    if (lifted.size > 0) query = settle(lifted);
+    if (lifted.size) query = settle(lifted);
     if (budget === undefined) return query;
     let count = relations(query);
     if (count <= budget) return query;
-    // Walks first, those saving the most relations, until the estimate fits;
-    // then key sets joined, the largest saving first, until it does.
     const reaching = new Set<SharedBody>(lifted);
-    for (const { body, saves } of this.#rankedWalks(query, walks)) {
+    for (const [body, saves] of rankedWalks(query, walks)) {
       if (count <= budget) break;
       reaching.add(body);
       count -= saves;
@@ -492,32 +657,23 @@ export class SqlQueries extends Queries {
     query = settle(reaching);
     count = relations(query);
     if (count <= budget) return query;
-    const largest: FlagChoice = (plans) =>
+    query = settle(reaching, (plans) =>
       [...plans]
-        .sort((left, right) => right.saves - left.saves)
+        .sort((left, right) => right.v - left.v)
         .filter((plan) => {
           if (count <= budget) return false;
-          count -= plan.saves;
+          count -= plan.v;
           return true;
-        });
-    query = settle(reaching, largest);
+        })
+    );
     if (relations(query) <= budget) return query;
-    // An estimate counts each walk or member where the others are not: one
-    // nested in another saves less. Short, the most compact form.
-    query = settle(new Set(walks), (plans) => plans);
-    // Still over: one row, computed once, holds what the whole root read
-    // tests, and `$exists` answers join it too (Neki only refuses here).
-    return relations(query) <= budget || !this.adapter.arrays.ofRows
+    const all: FlagChoice = (plans) => plans;
+    const allWalks = new Set(walks);
+    query = settle(allWalks, all);
+    return relations(query) <= budget || !this.#ar.ofRows
       ? query
-      : settle(new Set(walks), (plans) => plans, undefined, true);
+      : settle(allWalks, all, undefined, true);
   }
-  /**
-   * `statement` with each repeated body stated once but walks outside
-   * `reaching`, which stay in place, and the flag members `flagged` picks
-   * ({@link flagging}) joined; `materialized` collects the relation bodies
-   * it states computed over their whole tables: each reads another stated
-   * body, so is not inlined, and is read at more than one place.
-   */
   #settled(
     statement: Sql,
     shared: SharedBodies,
@@ -528,45 +684,35 @@ export class SqlQueries extends Queries {
     whole?: boolean
   ): Sql {
     const stated: SharedBody[] = [];
-    for (const body of repeated)
-      if (body.recursive !== true || reaching.has(body)) {
-        stated.push(body);
-        for (const placed of body.slots) placed.slot.settle(placed.use);
-      } else for (const placed of body.slots) placed.slot.settle(placed.inline);
-    for (const slots of shared.attach?.values() ?? [])
+    for (const body of repeated) {
+      const keep = !body.r || reaching.has(body);
+      if (keep) stated.push(body);
+      for (const placed of body.sl) placed.s.settle(keep ? placed.u : placed.i);
+    }
+    for (const slots of shared.a?.values() ?? [])
       for (const slot of slots) slot.settle(sql.empty);
-    // A relation body is inlined where it reads no other shared body: a
-    // nested one, inlined into every use of every body that reads it,
-    // multiplies the plan (one row domain over 40 models: 9.8 s materialized,
-    // 113 s inlined, 11 s inlining the leaves only).
-    // By the slots a stated body settled to, not by text: a table may be
-    // named like a body. The same pass finds the aliases each body joins
-    // flags after ({@link flagging}).
     const uses = bySlot(stated);
-    // How many places the statement reads each stated body at.
     const readers = new Map<SharedBody, number>();
     const attached = new Map<Sql, string>();
-    for (const [alias, slots] of shared.attach ?? [])
+    for (const [alias, slots] of shared.a ?? [])
       for (const slot of slots) attached.set(slot, alias);
     const reads = new Set<SharedBody>();
-    // The aliases the statement states (a body lowered more than once states
-    // its first text only), by the first stated body holding each.
     const within = new Map<string, number>();
     const scan = (query: Sql, index: number, body?: SharedBody) => {
       Sql.peekRuns(query, (node) => {
         const used = uses.get(node);
-        if (used !== undefined) {
+        if (used) {
           readers.set(used, (readers.get(used) ?? 0) + 1);
-          if (body !== undefined) reads.add(body);
+          if (body) reads.add(body);
         }
         const alias = attached.get(node);
-        if (alias !== undefined && !within.has(alias)) within.set(alias, index);
+        if (alias && !within.has(alias)) within.set(alias, index);
         return false;
       });
     };
-    for (const [index, body] of stated.entries()) scan(body.query, index, body);
+    for (const [index, body] of stated.entries()) scan(body.q, index, body);
     scan(statement, stated.length);
-    const flags = this.#flagging(
+    const [atoms, after, held] = this.#flagging(
       shared,
       stated,
       within,
@@ -574,313 +720,211 @@ export class SqlQueries extends Queries {
       whole ? readers : undefined
     );
     for (const body of stated)
-      for (const placed of body.slots)
-        placed.slot.settle(flags.atoms.get(placed) ?? placed.use);
-    // Not inlined and read at two places or more: PostgreSQL materializes
-    // such a member (it inlines one read once), SQLite is told to.
-    if (materialized !== undefined)
+      for (const placed of body.sl)
+        placed.s.settle(atoms.get(placed) ?? placed.u);
+    if (materialized)
       for (const body of reads)
-        if (body.correlated && (readers.get(body) ?? 0) > 1)
-          materialized.add(body);
+        if (body.c && (readers.get(body) ?? 0) > 1) materialized.add(body);
     const definitions = stated.flatMap((body) => [
-      ...(flags.held.has(body)
+      ...(held.has(body)
         ? []
-        : body.recursive
-          ? [{ name: body.name, query: body.query, recursive: true }]
-          : [
-              {
-                name: body.name,
-                query: body.query,
-                inlined: body.correlated && !reads.has(body),
-              },
-            ]),
-      ...(flags.after.get(body) ?? []),
+        : [
+            {
+              name: body.n,
+              query: body.q,
+              ...(body.r
+                ? { recursive: true }
+                : { inlined: body.c && !reads.has(body) }),
+            },
+          ]),
+      ...(after.get(body) ?? []),
     ]);
-    return definitions.length === 0
-      ? statement
-      : sql`${this.adapter.cte.with(definitions)} ${statement}`;
+    return definitions.length
+      ? sql`${this.#a.cte.with(definitions)} ${statement}`
+      : statement;
   }
-  /**
-   * `walks`, placed in `query`, by how many relations stating each as a
-   * reaching set saves where the others stay: the relations of each place
-   * `query` reads it, less its set's and one per place. A walk `query` does
-   * not read (lowered in a body stated elsewhere) saves nothing.
-   */
-  #rankedWalks(
-    query: Sql,
-    walks: readonly SharedBody[]
-  ): { readonly body: SharedBody; readonly saves: number }[] {
-    const of = bySlot(walks);
-    const read = new Map<SharedBody, Sql[]>();
-    relations(query, (fragment) => {
-      const body = of.get(fragment);
-      if (body === undefined) return;
-      const places = read.get(body);
-      if (places === undefined) read.set(body, [fragment]);
-      else places.push(fragment);
-    });
-    return [...read]
-      .map(([body, places]) => ({
-        body,
-        saves:
-          places.reduce((sum, place) => sum + relations(place), 0) -
-          relations(body.query) -
-          places.length,
-      }))
-      .sort((left, right) => right.saves - left.saves);
-  }
-  /**
-   * Where aliases test repeated bodies' key sets on the same columns more
-   * often than joining them costs, and their `FROM` items can join them
-   * ({@link attached}), each joins them ONCE: one `WITH` member holds each
-   * key any set of a group holds, with one flag per set, `LEFT JOIN`ed after
-   * the item on those columns, and each test reads its set's flag, `IS NOT
-   * NULL` for an `EXISTS`, `IS NULL` for a `NOT EXISTS`: two-valued as they
-   * are, a NULL key holding no flag. PlanetScale's Neki bounds one statement
-   * to 256 relations and counts each test's `FROM` item; a member costs one
-   * per set it reads (and its union one more), and each alias joining it
-   * one. Aliases testing overlapping groups share one member of all their
-   * sets where that costs less and every body joining it (`within`, the
-   * first repeated body whose text holds the alias) follows its last set;
-   * else each distinct group has its own, which always does: each set an
-   * alias tests is lowered inside that alias's body. A member is stated
-   * after the last set it reads. Where the dialect holds a value list
-   * (`arrays.ofRows`, PostgreSQL), a group of one-column keys is instead one
-   * row of arrays, one per set (each one relation, no union), `CROSS JOIN`ed,
-   * each test `COALESCE(key = ANY(array), FALSE)` or its negation: a joined
-   * flag member is read again for each row of a correlated subquery (a
-   * nested include's 10x page read: 1.3 s in place, 5.1 s with flags, 1.4 s
-   * with arrays), an array once per statement.
-   */
   #flagging(
     shared: SharedBodies,
     repeated: readonly SharedBody[],
     within: ReadonlyMap<string, number>,
     flagged: FlagChoice,
     whole?: ReadonlyMap<SharedBody, number>
-  ): {
-    readonly atoms: Map<PlacedBody, Sql>;
-    readonly after: Map<SharedBody, FlagMember[]>;
-    readonly held: ReadonlySet<SharedBody>;
-  } {
-    const a = this.adapter;
+  ): [
+    Map<PlacedBody, Sql>,
+    Map<SharedBody, FlagMember[]>,
+    ReadonlySet<SharedBody>,
+  ] {
     const atoms = new Map<PlacedBody, Sql>();
     const after = new Map<SharedBody, FlagMember[]>();
     const inRow = new Set<SharedBody>();
     const order = new Map(repeated.map((body, index) => [body, index]));
     const tested = new Map<string, TestedColumns>();
-    // What `whole` joins once: each place of the root read, whatever it tests
-    // of one column or none, reads the root's row.
-    const { root } = shared;
+    const root = shared.r;
     const rooted = new Set<Sql>();
-    if (whole && root && within.has(root.alias))
-      Sql.peekRuns(root.scope, (node) => {
+    if (whole && root && within.has(root[0]))
+      Sql.peekRuns(root[1], (node) => {
         rooted.add(node);
         return false;
       });
     for (const body of repeated)
-      for (const placed of body.slots) {
-        const { test } = placed;
-        const width = test.columns.length;
-        const held = width < 2 && rooted.has(placed.slot);
-        if (!(held || within.has(test.alias)) || (width === 0 && !whole))
-          continue;
-        const key = held ? "\0" : `${test.alias}\0${test.columns.join("\0")}`;
+      for (const placed of body.sl) {
+        const test = placed.t;
+        const width = test.c.length;
+        const held = width < 2 && rooted.has(placed.s);
+        if (!(held || within.has(test.a)) || (width === 0 && !whole)) continue;
+        const key = held ? "\0" : `${test.a}\0${test.c.join("\0")}`;
         let group = tested.get(key);
-        if (group === undefined) {
-          group = {
-            test: held ? { ...test, alias: root!.alias, columns: [] } : test,
-            bodies: [],
-            placed: [],
-          };
-          tested.set(key, group);
-        }
-        group.placed.push([body, placed]);
-        if (!group.bodies.includes(body)) group.bodies.push(body);
+        if (!group)
+          tested.set(
+            key,
+            (group = {
+              t: held ? { ...test, a: root![0], c: [] } : test,
+              b: [],
+              p: [],
+            })
+          );
+        group.p.push([body, placed]);
+        if (!group.b.includes(body)) group.b.push(body);
       }
-    const byOrder = (left: SharedBody, right: SharedBody) =>
-      order.get(left)! - order.get(right)!;
-    // A one-column key set is held as an array where the dialect has one
-    // (`arrays.ofRows`): one read per set, no union.
-    const arrays = (width: number) =>
-      width < 2 && a.arrays.ofRows !== undefined;
-    const member = (sets: number, width: number) =>
-      sets === 1 || arrays(width) ? sets : sets + 1;
-    const tests = (groups: readonly TestedColumns[]) =>
-      groups.reduce((sum, group) => sum + group.placed.length, 0);
-    // Each distinct group's own member, where it costs less than its tests.
+    const arrays = (width: number) => width < 2 && Boolean(this.#ar.ofRows);
+    const saves = (
+      groups: readonly TestedColumns[],
+      sets: readonly SharedBody[]
+    ) =>
+      groups.reduce((sum, group) => sum + group.p.length, 0) -
+      (sets.length === 1 || arrays(groups[0]!.t.c.length)
+        ? sets.length
+        : sets.length + 1) -
+      groups.length;
     const own = (groups: readonly TestedColumns[]) => {
       const combinations = new Map<string, TestedColumns[]>();
-      for (const group of groups) {
-        const combination = [...group.bodies]
-          .sort(byOrder)
-          .map((body) => body.name)
-          .join(",");
-        const same = combinations.get(combination);
-        if (same === undefined) combinations.set(combination, [group]);
-        else same.push(group);
-      }
+      for (const group of groups)
+        pushTo(combinations, group.b.map((body) => body.n).join(","), group);
       return [...combinations.values()].map((same) => {
-        const sets = [...same[0]!.bodies].sort(byOrder);
-        return {
-          sets,
-          groups: same,
-          saves:
-            tests(same) -
-            member(sets.length, same[0]!.test.columns.length) -
-            same.length,
-        };
+        const s = same[0]!.b;
+        return { s, g: same, v: saves(same, s) };
       });
     };
-    // Groups of one key width that share a set, joined transitively: a
-    // group testing once gains nothing by a join.
-    const components: TestedColumns[][] = [];
+    let components: TestedColumns[][] = [];
     for (const group of tested.values()) {
-      if (group.placed.length < 2) continue;
-      const joined = components.filter((component) =>
-        component.some(
-          (other) =>
-            Math.max(other.test.columns.length, 1) ===
-              Math.max(group.test.columns.length, 1) &&
-            other.bodies.some((body) => group.bodies.includes(body))
+      if (group.p.length < 2) continue;
+      const keep: TestedColumns[][] = [];
+      const merged = [group];
+      const gw = group.t.c.length || 1;
+      for (const component of components)
+        if (
+          component.some(
+            (other) =>
+              (other.t.c.length || 1) === gw &&
+              other.b.some((body) => group.b.includes(body))
+          )
         )
-      );
-      const merged = [group, ...joined.flat()];
-      for (const component of joined)
-        components.splice(components.indexOf(component), 1);
-      components.push(merged);
+          merged.push(...component);
+        else keep.push(component);
+      keep.push(merged);
+      components = keep;
     }
     const plans: FlagPlan[] = components.flatMap((component) => {
-      const separate = own(component).filter((plan) => plan.saves > 0);
-      const sets = [
-        ...new Set(component.flatMap((group) => group.bodies)),
-      ].sort(byOrder);
-      const last = order.get(sets.at(-1)!)!;
-      const together = {
-        sets,
-        groups: component,
-        saves:
-          tests(component) -
-          member(sets.length, component[0]!.test.columns.length) -
-          component.length,
-      };
-      const ordered = component.every(
-        (group) => within.get(group.test.alias)! > last
+      const separate = own(component).filter((plan) => plan.v > 0);
+      const s = [...new Set(component.flatMap((group) => group.b))].sort(
+        (l, r) => order.get(l)! - order.get(r)!
       );
-      return ordered &&
-        together.saves > separate.reduce((sum, plan) => sum + plan.saves, 0)
+      const last = order.get(s.at(-1)!)!;
+      const together = { s, g: component, v: saves(component, s) };
+      return component.every((group) => within.get(group.t.a)! > last) &&
+        together.v > separate.reduce((sum, plan) => sum + plan.v, 0)
         ? [together]
         : separate;
     });
     const joins = new Map<string, Sql[]>();
-    let named = shared.order.length;
+    let named = shared.o.length;
     const chosen = new Set(flagged(plans));
-    for (const { sets, groups } of plans.filter((plan) => chosen.has(plan))) {
-      const keys = groups[0]!.test.columns.map((_, index) => `k${index}`);
+    for (const plan of plans) {
+      if (!chosen.has(plan)) continue;
+      const { s: sets, g: groups } = plan;
+      const keys = groups[0]!.t.c.map((_, index) => `k${index}`);
       const name = `__shared_${named++}`;
-      const last = sets.at(-1)!;
       const held = arrays(keys.length);
-      // A set only this row reads is written in it, with no member to read.
-      const own = new Set(
-        whole && held
-          ? sets.filter(
-              (body) =>
-                !body.recursive &&
-                groups
-                  .flatMap((group) => group.placed)
-                  .filter(([placedBody]) => placedBody === body).length ===
-                  whole.get(body)
-            )
-          : []
-      );
-      for (const body of own) inRow.add(body);
-      after.set(last, [
-        ...(after.get(last) ?? []),
-        {
-          name,
-          query: held ? this.#keyArrays(sets, own) : this.#flagSet(sets, keys),
-          inlined: false,
-        },
-      ]);
-      for (const { test, placed } of groups) {
-        const flag = this.alias();
-        const member = this.#named(this.#escaped(name), flag);
-        const joined = joins.get(test.alias) ?? [];
-        joined.push(
+      const ownSets = new Set<SharedBody>();
+      if (whole && held) {
+        const allPlaced = groups.flatMap((group) => group.p);
+        for (const body of sets)
+          if (
+            !body.r &&
+            allPlaced.filter(([placedBody]) => placedBody === body).length ===
+              whole.get(body)
+          ) {
+            ownSets.add(body);
+            inRow.add(body);
+          }
+      }
+      pushTo(after, sets.at(-1)!, {
+        name,
+        query: held
+          ? this.#keyArrays(sets, ownSets)
+          : this.#flagSet(sets, keys),
+        inlined: false,
+      });
+      for (const { t: test, p: placed } of groups) {
+        const flag = this.#al();
+        const member = this.#aliasedIdent(name, flag);
+        pushTo(
+          joins,
+          test.a,
           held
-            ? a.joins.cross(member)
-            : a.joins.left(
+            ? this.#jn.cross(member)
+            : this.#jn.left(
                 member,
                 this.#and(
-                  ...test.columns.map((column, index) =>
+                  ...test.c.map((column, index) =>
                     this.#eq(
                       this.#at(flag, keys[index]!),
-                      this.#at(test.alias, column)
+                      this.#at(test.a, column)
                     )
                   )
                 )
               )
         );
-        joins.set(test.alias, joined);
         for (const [body, slot] of placed) {
-          const index = sets.indexOf(body);
-          if (held) {
-            const column = this.#at(flag, `f${index}`);
-            // Two-valued as the EXISTS it replaces: a NULL key, or a key an
-            // array holding a NULL does not hold, is not held.
-            const holds =
-              slot.test.columns.length === 0
-                ? column
-                : a.expressions.coalesce(
-                    a.arrays.has(
-                      column,
-                      this.#at(slot.test.alias, slot.test.columns[0]!)
-                    ),
-                    this.#false()
-                  );
-            atoms.set(slot, slot.test.holds ? holds : a.operators.not(holds));
-            continue;
-          }
-          const flagged = this.#at(
+          const col = this.#at(
             flag,
-            sets.length === 1 ? keys[0]! : `f${index}`
+            !held && sets.length === 1 ? keys[0]! : `f${sets.indexOf(body)}`
           );
-          atoms.set(
-            slot,
-            slot.test.holds ? this.#isNotNull(flagged) : this.#isNull(flagged)
-          );
+          if (held) {
+            const holds = slot.t.c.length
+              ? this.#ex.coalesce(
+                  this.#ar.has(col, this.#at(slot.t.a, slot.t.c[0]!)),
+                  this.#false
+                )
+              : col;
+            atoms.set(slot, slot.t.h ? holds : this.#not(holds));
+          } else
+            atoms.set(slot, (slot.t.h ? this.#isNotNull : this.#isNull)(col));
         }
       }
     }
-    for (const [alias, slots] of shared.attach ?? []) {
+    for (const [alias, slots] of shared.a ?? []) {
       const joined = joins.get(alias);
-      if (joined === undefined) continue;
-      for (const slot of slots) slot.settle(sql` ${sql.join(joined, " ")}`);
+      if (joined)
+        for (const slot of slots) slot.settle(sql` ${sql.join(joined, " ")}`);
     }
-    return { atoms, after, held: inRow };
+    return [atoms, after, inRow];
   }
-  /**
-   * One row holding each of `bodies`' one-column key sets as an array, `f<n>`
-   * for the n-th ({@link DatabaseAdapter.arrays.ofRows}), and an `$exists`
-   * body's answer as itself: computed once per statement, each row joining it
-   * tests membership without reading a set again.
-   */
   #keyArrays(bodies: readonly SharedBody[], own: ReadonlySet<SharedBody>): Sql {
-    const a = this.adapter;
-    return a.clauses.select(
+    return this.#selClause(
       listed(
         bodies.map((body, index) =>
           this.#named(
-            body.slots[0]!.test.columns.length === 0
+            body.sl[0]!.t.c.length === 0
               ? own.has(body)
-                ? a.filters.some(body.query)
-                : body.slots[0]!.use
-              : a.arrays.ofRows!(
+                ? this.#fl.some(body.q)
+                : body.sl[0]!.u
+              : this.#ar.ofRows!(
                   own.has(body)
-                    ? body.query
-                    : assembleAdapterSelect(a, {
-                        columns: this.#at(body.name, "k0"),
-                        from: memberRead(a, body.name),
+                    ? body.q
+                    : this.#selectSql({
+                        columns: this.#at(body.n, "k0"),
+                        from: memberRead(this.#a, body.n),
                       })
                 ),
             `f${index}`
@@ -889,64 +933,52 @@ export class SqlQueries extends Queries {
       )
     );
   }
-  /**
-   * The keys `bodies`' sets hold, once each: with one set, its keys; with
-   * more, each key and per set `f<n>`, 1 where that set holds the key and
-   * NULL where it does not.
-   */
   #flagSet(bodies: readonly SharedBody[], keys: readonly string[]): Sql {
-    const a = this.adapter;
+    const a = this.#a;
     if (bodies.length === 1) {
-      const columns = keys.map((key) => this.#at(bodies[0]!.name, key));
-      return assembleAdapterSelect(a, {
+      const columns = keys.map((key) => this.#at(bodies[0]!.n, key));
+      return this.#selectSql({
         columns: listed(columns),
-        from: memberRead(a, bodies[0]!.name),
+        from: memberRead(a, bodies[0]!.n),
         groupBy: listed(columns),
       });
     }
     const flags = bodies.map((_, index) => `f${index}`);
-    // Typed: PostgreSQL types a bare NULL arm by arm, as text.
-    const absent = this.#cast(this.#null(), "integer");
-    const arms = bodies.map((body, member) =>
-      assembleAdapterSelect(a, {
+    const absent = this.#cast(this.#null, "integer");
+    let terms = bodies.map((body, member) =>
+      this.#selectSql({
         columns: listed([
-          ...keys.map((key) => this.#named(this.#at(body.name, key), key)),
+          ...keys.map((key) => this.#named(this.#at(body.n, key), key)),
           ...flags.map((flag, index) =>
             this.#named(index === member ? sql`1` : absent, flag)
           ),
         ]),
-        from: memberRead(a, body.name),
+        from: memberRead(a, body.n),
       })
     );
-    // A transport bounding a compound's terms (D1: 5) reads a longer union
-    // through derived tables of at most that many.
-    const bound = a.capabilities.compoundSelectTerms ?? arms.length;
-    const union = (terms: readonly Sql[]): Sql =>
-      terms.length <= bound
-        ? a.setOperations.unionAll(...terms)
-        : union(
-            Array.from({ length: Math.ceil(terms.length / bound) }, (_, at) =>
-              terms.slice(at * bound, (at + 1) * bound)
-            ).map((chunk) =>
-              chunk.length === 1
-                ? chunk[0]!
-                : throughDerived(
-                    a,
-                    a.setOperations.unionAll(...chunk),
-                    this.alias()
-                  )
-            )
-          );
-    const held = this.alias();
+    const bound = this.#cap.compoundSelectTerms ?? terms.length;
+    while (terms.length > bound) {
+      const next: Sql[] = [];
+      for (let i = 0; i < terms.length; i += bound) {
+        const chunk = terms.slice(i, i + bound);
+        next.push(
+          chunk.length === 1
+            ? chunk[0]!
+            : throughDerived(a, a.setOperations.unionAll(...chunk), this.#al())
+        );
+      }
+      terms = next;
+    }
+    const held = this.#al();
     const columns = keys.map((key) => this.#at(held, key));
-    return assembleAdapterSelect(a, {
+    return this.#selectSql({
       columns: listed([
         ...columns,
         ...flags.map((flag) =>
-          this.#named(a.aggregates.max(this.#at(held, flag)), flag)
+          this.#named(this.#ag.max(this.#at(held, flag)), flag)
         ),
       ]),
-      from: this.#aside(union(arms), held),
+      from: this.#aside(a.setOperations.unionAll(...terms), held),
       groupBy: listed(columns),
     });
   }
@@ -973,7 +1005,7 @@ export class SqlQueries extends Queries {
     of: (made: T) => Sql | undefined,
     into: (made: T, statement: Sql) => T
   ): T {
-    if (!this.sharesBodies) return build();
+    if (!this.shBodies) return build();
     let made!: T;
     const statement = this.#sharingBodies(() => {
       made = build();
@@ -993,28 +1025,13 @@ export class SqlQueries extends Queries {
   }
   /** This view's `Queries` reading under `domain`, for `call`'s values. */
   override under(domain: PreparedDomain, call?: CallScope): Queries {
-    return new SqlQueries(this.schema, this.adapter, this.result, domain, call);
+    return new SqlQueries(this.schema, this.#a, this.result, domain, call);
   }
-  /**
-   * The rows a set computed over `model`'s whole table may hold while a
-   * layer's predicates lower here: what its own `where` of related rows
-   * states ({@link PreparedDomain.bound}), at `alias`. Rows reached through
-   * a relation from a row it admits need none: they are such rows already.
-   */
   #setBound(model: AnyModel, alias: string): readonly Sql[] {
     const bound = this.#boundOf(model);
-    const lowered = bound && this.lowerSelector(bound, alias);
+    const lowered = bound && this.#ls(bound, alias);
     return lowered ? [lowered] : [];
   }
-  /**
-   * What a declared junction's link rows may hold while a layer's predicates
-   * lower here, where a positive test reads them ({@link setBound}), so a walk
-   * reads its bound's links rather than filtering the whole table's. Only a
-   * bound over columns both of a link's keys hold: their foreign keys make them
-   * the joined rows' own, so it changes no answer. Over any other column a link
-   * may disagree with the rows it joins, and a bound would drop it. A generated
-   * junction has no field to bound.
-   */
   #linkBound(
     edge: Extract<Membership, { kind: "junction" }>,
     link: string
@@ -1029,24 +1046,14 @@ export class SqlQueries extends Queries {
         return [];
     return this.#setBound(model, link);
   }
-  /** {@link setBound}'s selector, where one applies here. */
   #boundOf(model: AnyModel): PreparedSelector | undefined {
     const excluded = this.excluded;
-    return excluded === undefined ||
-      excluded.length === 0 ||
-      this.#negative ||
-      this.unbounded > 0
+    return !excluded?.length || this.#negative || this.unbounded > 0
       ? undefined
       : this.domain?.bound(model, excluded);
   }
-  /**
-   * How many read gates are lowering here: none of their sets is bounded,
-   * since what masks a value tests nothing.
-   */
   unbounded = 0;
-  /** The relation bodies lowering here, innermost last ({@link Enclosing}). */
   readonly #enclosing: Enclosing[] = [];
-  /** `lower`, read inside `enclosing`'s body ({@link Enclosing}). */
   #inside<T>(enclosing: Enclosing, lower: () => T): T {
     this.#enclosing.push(enclosing);
     try {
@@ -1055,13 +1062,7 @@ export class SqlQueries extends Queries {
       this.#enclosing.pop();
     }
   }
-  /**
-   * Whether what lowers here stands negated (under a `NOT`, a `none`, an
-   * `isNot`, an `unless`): a set bounded there would hold fewer rows, and
-   * its negation more, so none is ({@link setBound}).
-   */
   #negative = false;
-  /** `lower` with the polarity of what it lowers turned over. */
   #opposite<T>(lower: () => T): T {
     this.#negative = !this.#negative;
     try {
@@ -1070,93 +1071,60 @@ export class SqlQueries extends Queries {
       this.#negative = !this.#negative;
     }
   }
-  /** Whether a layer's predicates are lowering here. */
   get #lowersLayer(): boolean {
     return (this.excluded?.length ?? 0) > 0;
   }
   alias(): string {
-    return `q${this.#nextAlias++}`;
+    return this.#al();
   }
-  /**
-   * The FIRST alias of one statement, which opens that statement's alias scope.
-   *
-   * An alias is a fact of the statement it names, not of this owner's history,
-   * so a statement whose first alias is minted by one of the owners named
-   * below starts at `q0`, and the same logical query always emits the same
-   * text. Without it the engine-lifetime read owner
-   * (`commands/index.ts`) minted `q0, q1, … q10000` for the SAME
-   * `findUnique`, so its statement text was unique per call — measured as an
-   * obstacle by the cutover protocol (`g4/cutover/protocol.md` §7.2) and a
-   * guaranteed miss for any transport that keeps statements by their text
-   * (PostgreSQL named statements, `mysql2`'s prepared ones, D1/PlanetScale).
-   *
-   * The statement owners are {@link select}, {@link aggregated},
-   * {@link grouped}, {@link selectSeries} and {@link junction} — every method
-   * here that assembles a complete statement —
-   * and each calls this before any other alias of that statement. Nothing else
-   * may: a `lower…` fragment continues the statement it is part of, because a
-   * mutation statement is assembled from several of them by the physical owner
-   * (`OperationContext`'s `lowerMutationLimit` + `lowerProjection` pair) and
-   * two fragments of ONE statement must not both start at `q0`. For the same
-   * reason no statement owner may be entered while another statement is being
-   * built: a nested complete statement is a subquery of its parent and shares
-   * the parent's scope, which is why the nested relation projection, the
-   * correlated count and the cursor window mint plain {@link alias}es.
-   */
   rootAlias(): string {
     this.#nextAlias = 0;
     this.#rows.clear();
-    return this.alias();
+    return this.#al();
   }
-  /**
-   * `model`'s table read as `alias`, followed, inside a statement sharing its
-   * bodies, by the slot where `alias` joins the key sets it is tested
-   * against ({@link sharingBodies}). Only where nothing after the item but
-   * other joins and the clauses of its own query read `alias`.
-   */
   #attached(model: AnyModel, alias: string): Sql {
-    const table = this.table(model, alias);
+    const table = this.#tbl(model, alias);
     const point = this.#attachPoint(alias);
     return point === sql.empty ? table : sql`${table}${point}`;
   }
-  /** The slot after `alias`'s `FROM` item ({@link attached}); none where no row joins a key set. */
   #attachPoint(alias: string): Sql {
-    const attach = this.#shared?.attach;
-    if (attach === undefined) return sql.empty;
+    const attach = this.#shared?.a;
+    if (!attach) return sql.empty;
     const slot = new SqlSlot(sql.empty);
-    const slots = attach.get(alias);
-    if (slots === undefined) attach.set(alias, [slot]);
-    else slots.push(slot);
+    pushTo(attach, alias, slot);
     return slot;
   }
-  /** A fresh alias for a stored row of `model`, known before its `FROM` is. */
   #rowAlias(model: AnyModel): string {
-    const alias = this.alias();
+    const alias = this.#al();
     this.#rows.set(alias, model);
     return alias;
   }
-  table(model: AnyModel, alias?: string): Sql {
+  #tbl(model: AnyModel, alias?: string): Sql {
     if (alias !== undefined) this.#rows.set(alias, model);
     return this.#tableNamed(tableOf(model), alias);
   }
-  /** Every persistent table this lowering names: pinned under {@link rowsOf}. */
+  table(model: AnyModel, alias?: string): Sql {
+    return this.#tbl(model, alias);
+  }
   #tableNamed(name: string, alias?: string): Sql {
-    return (this.#pinned ?? this.adapter.identifiers.table)(name, alias);
+    return (this.#pinned ?? this.#a.identifiers.table)(name, alias);
   }
   #pinned: ((name: string, alias?: string) => Sql) | undefined;
+  #col(model: AnyModel, field: string, alias?: string): Sql {
+    return this.#colRef(this.#cn(model, field), alias);
+  }
   column(model: AnyModel, field: string, alias?: string): Sql {
-    const name = this.columnName(model, field);
-    return alias ? this.#at(alias, name) : this.#escaped(name);
+    return this.#col(model, field, alias);
   }
   spelling(model: AnyModel, dialect: Dialect): ModelSql {
     return {
       dialect,
-      table: (alias) => this.table(model, alias),
-      column: (field, alias) => this.column(model, field, alias),
-      value: (field, value) => this.fieldValue(model, field, value),
+      table: (alias) => this.#tbl(model, alias),
+      column: (field, alias) => this.#col(model, field, alias),
+      value: (field, value) => this.#fv(model, field, value),
       name: (...path) =>
         sql.join(
-          path.map((part) => this.adapter.identifiers.escape(part)),
+          path.map((part) => this.#escaped(part)),
           "."
         ),
       visible: (alias, options) =>
@@ -1168,167 +1136,137 @@ export class SqlQueries extends Queries {
         ),
     };
   }
-  /**
-   * A caller's fragment with every {@link RowsOf} in it settled to this
-   * call's root domain at its alias (under its judgement, and its `where`,
-   * where it states them): a read an extension writes takes the rows the
-   * call may see, or write, as every read here does.
-   */
-  settleRows(fragment: Sql): Sql {
+  settle(fragment: Sql): Sql {
     Sql.each(fragment, (node) => {
       if (!(node instanceof RowsOf)) return;
       const { model } = node;
-      // Settled here, it would take this call's domain, not its own client's.
       if (node instanceof RawRows)
-        unsupported(`${nameOf(model)}.$rows() is for a tagged $queryRaw only`);
-      const domain = this.domainOf(model, "root", node.judgement);
-      // A `where` the extension passes on is admitted as a `findMany`'s.
+        unsupported(`${nameOf(model)}.$rows() requires $queryRaw.`);
+      const domain = this.#dm(model, "root");
+      const judged = node.judgement
+        ? this.domainOf(model, "root", node.judgement)
+        : domain;
       const named =
         node.where === undefined
-          ? domain
+          ? judged
           : this.andSelectors(model, [
-              ...(domain ? [domain] : []),
+              ...(judged ? [judged] : []),
               this.prepareSelector(
                 model,
                 this.schema.admit(model, "findMany", { where: node.where })
                   .where
               ),
             ]);
-      node.settle(
-        (named && this.lowerSelector(named, node.alias)) ?? sql.raw("1 = 1")
-      );
+      node.settle((named && this.#ls(named, node.alias)) ?? sql.raw("1 = 1"));
     });
     return fragment;
   }
-  /**
-   * The rows of `model` this view's call may read, as a `FROM` item named
-   * `alias` (`$rows`): the domain a root `findMany` takes, in a derived
-   * table, so the text around it cannot place it under an `OR` or an outer
-   * join's `ON`. Inside, its own statement scope reads the row under a minted
-   * alias, so no name the caller chooses meets one the lowering writes.
-   */
   rowsOf(model: AnyModel, alias: string): Sql {
     const row = this.rootAlias();
-    const domain = this.domainOf(model, "root");
-    // Every table pinned: the caller's text around it may define a CTE named
-    // like a table the domain reads, which would otherwise stand for it.
-    this.#pinned = adapterPinnedTable(this.adapter);
+    const domain = this.#dm(model, "root");
+    this.#pinned = adapterPinnedTable(this.#a);
     try {
-      return this.adapter.subqueries.rows(
-        this.table(model, row),
+      return this.#sq.rows(
+        this.#tbl(model, row),
         row,
-        domain && this.lowerSelector(domain, row),
+        domain && this.#ls(domain, row),
         alias,
-        // A view keeps no rowid of its own.
         !model["~"].withoutRowid && viewFacts(model) === undefined
       );
     } finally {
       this.#pinned = undefined;
     }
   }
-  /**
-   * The one destination-aware operand owner: filters, cursors, order operands,
-   * assignments and reference values all bind a value through this function,
-   * so a column is never written in one vocabulary and read in another.
-   */
-  fieldValue(model: AnyModel, field: string, value: unknown): Sql {
+  #fv(model: AnyModel, field: string, value: unknown): Sql {
     return this.#scalarValue(
-      this.physical(model, field).scalar,
+      this.#ph(model, field).scalar,
       value,
       field,
-      this.scalarShape(model, field).id
+      this.#lf(model, field).id
     );
   }
-  /**
-   * `id` is the destination column's identifier storage, which the scalar
-   * alone cannot answer: a foreign key DERIVES its domain and a private
-   * carrier column names the key it stands in for. Only a COLUMN operand
-   * carries native storage; min/max operands additionally pass through the
-   * same transport expression their aggregate reads.
-   */
+  fieldValue(model: AnyModel, field: string, value: unknown): Sql {
+    return this.#fv(model, field, value);
+  }
+  /** Hoist per-column scalar metadata once across all rows of a bulk insert. */
+  fieldValueEncoder(model: AnyModel, field: string): (value: unknown) => Sql {
+    const scalar = this.#ph(model, field).scalar;
+    const id = this.#lf(model, field).id;
+    const state = scalar["~"].state;
+    if (
+      state.array !== true &&
+      !isCompact(id) &&
+      PLAIN_INSERT_SCALARS.has(state.type)
+    ) {
+      const lit = this.#literal;
+      const nil = this.#null;
+      return (value: unknown): Sql =>
+        value == null
+          ? nil
+          : value instanceof Sql
+            ? callerText(this.settle(value))
+            : lit(value);
+    }
+    return (value: unknown): Sql => this.#scalarValue(scalar, value, field, id);
+  }
   #scalarValue(
     scalar: Scalar,
     value: unknown,
     field: string,
     id?: IdentifierColumn
   ): Sql {
-    const a = this.adapter;
+    const a = this.#a;
     const state = scalar["~"].state;
     if (value instanceof Sql) {
-      const fragment = callerText(this.settleRows(value));
-      return state.type === "decimal" && state.array !== true
-        ? a.expressions.decimalCast(fragment, state.decimal)
+      const fragment = callerText(this.settle(value));
+      return state.type === "decimal" && !state.array
+        ? this.#ex.decimalCast(fragment, state.decimal)
         : fragment;
     }
     const sentinel = jsonNullKindOf(value);
     if (sentinel)
-      return sentinel === "DbNull" ? this.#null() : a.json.value(null);
-    if (value === null || value === undefined) return this.#null();
-    if (state.array === true && Array.isArray(value))
-      return this.#listValue(state, value, field);
-    // A COMPACT identifier binds its physical form — the payload's bytes, or
-    // a PostgreSQL `uuid`'s canonical text — through the adapter's one
-    // identifier literal. A text-stored domain holds the public string itself
-    // and takes the ordinary arm below, byte for byte what it took before.
+      return sentinel === "DbNull" ? this.#null : this.#js.value(null);
+    if (value === null || value === undefined) return this.#null;
+    const member = state.array === true;
+    if (member && isArr(value)) return this.#listValue(state, value, field);
+    const lit = this.#lit;
     if (isCompact(id))
-      return a.literals.id(encodeIdentifier(id, value), id.representation);
+      return lit.id(encodeIdentifier(id, value), id.representation);
     switch (state.type) {
       case "bigint":
-        return this.#literal(state.array === true ? String(value) : value);
-      case "decimal":
-      case "json":
-      case "point":
-      case "vector":
-      case "datetime":
-      case "date":
-      case "time":
-        return this.#typedScalarValue(scalar, value, field);
-      default:
-        return this.#literal(value);
-    }
-  }
-  /** The scalars whose operand spelling depends on their type, out of line. */
-  #typedScalarValue(scalar: Scalar, value: unknown, field: string): Sql {
-    const a = this.adapter;
-    const state = scalar["~"].state;
-    // A single value bound against a LIST field is one MEMBER of that field's
-    // container (`has` is the operator that asks for one), and a container
-    // carries what it was WRITTEN with — the same fact {@link nativeType}
-    // already states for the decode leaf, which refuses to hand a list's
-    // native type to a literal. The two scalars whose column spelling is
-    // PHYSICAL have to consume it: a decimal's exact `DECIMAL(p,s)` operand
-    // cast, and a datetime's dialect rendering of the instant (MySQL's naive
-    // `DATETIME`, which a JSON container has no column to hold). Every other
-    // scalar crosses a container exactly as it crosses its column.
-    const member = state.array === true;
-    switch (state.type) {
+        return this.#literal(member ? String(value) : value);
       case "decimal":
         return member
-          ? this.#literal(
-              decimalMembers(state, [value], field, this.adapter.result)[0]!
-            )
-          : a.literals.decimal(
+          ? this.#literal(decimalMembers(state, [value], field, a.result)[0]!)
+          : lit.decimal(
               canonicalDecimal(value, field),
               requireDecimal(state, field)
             );
       case "json":
-        return a.literals.json(value);
-      case "point":
+        return lit.json(value);
+      case "point": {
+        const p = value as GeoPoint;
         return this.#geoPoint("value").value(
-          this.value((value as GeoPoint).longitude),
-          this.value((value as GeoPoint).latitude)
+          this.#val(p.longitude),
+          this.#val(p.latitude)
         );
+      }
       case "vector":
-        // Providers without a native vector tier store the admitted JSON array.
-        return a.capabilities.supportsVector
+        return this.#cap.supportsVector
           ? a.vector.literal(value as number[])
-          : a.literals.json(value);
-      case "datetime": {
-        const wire = admittedTemporal(value, validateIsoTimestamp);
+          : lit.json(value);
+      case "datetime":
+      case "date": {
+        const wire = admittedTemporal(
+          value,
+          state.type === "date" ? validateIsoDate : validateIsoTimestamp
+        );
         return typeof wire === "string"
-          ? a.literals.dateTime(
+          ? lit.dateTime(
               wire,
-              member ? undefined : this.nativeType(scalar),
+              member || state.type === "date"
+                ? undefined
+                : this.natType(scalar),
               member
             )
           : this.#literal(wire);
@@ -1337,167 +1275,103 @@ export class SqlQueries extends Queries {
         const admitted = validateIsoTime(value);
         return this.#literal("value" in admitted ? admitted.value : value);
       }
-      case "date": {
-        const wire = admittedTemporal(value, validateIsoDate);
-        return typeof wire === "string"
-          ? a.literals.dateTime(wire, undefined, member)
-          : this.#literal(wire);
-      }
       default:
         return this.#literal(value);
     }
   }
-  /** A whole list, bound as the container the destination column stores. */
   #listValue(
     state: ScalarState,
     values: readonly unknown[],
     field: string
   ): Sql {
     if (state.type === "decimal")
-      return this.adapter.arrays.value(
-        decimalMembers(state, values, field, this.adapter.result)
+      return this.#ar.value(
+        decimalMembers(state, values, field, this.#a.result)
       );
     return state.type === "enum"
-      ? this.adapter.arrays.enumValue([...values])
-      : this.adapter.arrays.value(
+      ? this.#ar.enumValue([...values])
+      : this.#ar.value(
           [...values],
           state.type === "datetime" || state.type === "date"
             ? state.type
             : undefined
         );
   }
-  /** The provider's settled point protocol, or its named capability refusal. */
   #geoPoint(usage: string): GeoPointSql {
-    const geoPoint = this.adapter.geoPoint;
-    if (!geoPoint)
-      throw new FeatureNotSupportedError(
-        "point",
-        usage,
-        "GeoPoint requires a provider with its physical point tier enabled."
-      );
-    return geoPoint;
-  }
-  projectedColumn(model: AnyModel, field: string, alias?: string): Sql {
-    const physical = this.physical(model, field);
-    return this.#spelled(
-      physical.state,
-      this.scalarShape(model, field),
-      alias ? this.#at(alias, physical.name) : this.#escaped(physical.name)
+    return (
+      this.#a.geoPoint ?? this.#noFeat("point", usage, "GeoPoint unsupported.")
     );
   }
-  /**
-   * `model`'s `field` as a result column named by the field. Where the
-   * dialect names an unaliased qualified column by its own name
-   * (`capabilities.namesQualifiedColumns`, `own`), a column projected as it
-   * is stored, under the name it is stored by, is the column: known here as
-   * it is built, where `identifiers.aliased` read the text back to find the
-   * same answer, once per projected column of every statement (2 % to 4 %
-   * of a read's client CPU).
-   */
+  pC(model: AnyModel, field: string, alias?: string): Sql {
+    const physical = this.#ph(model, field);
+    return this.#spelled(
+      physical.state,
+      this.#lf(model, field),
+      this.#colRef(physical.name, alias)
+    );
+  }
   #projectedAs(
     model: AnyModel,
     field: string,
     alias: string | undefined,
     own: boolean
   ): Sql {
-    const physical = this.physical(model, field);
-    const column = alias
-      ? this.#at(alias, physical.name)
-      : this.#escaped(physical.name);
+    const physical = this.#ph(model, field);
+    const column = this.#colRef(physical.name, alias);
     const expression = this.#spelled(
       physical.state,
-      this.scalarShape(model, field),
+      this.#lf(model, field),
       column
     );
     return own && expression === column && physical.name === field
       ? column
       : this.#named(expression, field);
   }
-  /** A stored `column` in the spelling its projection carries its value in. */
   #spelled(state: ScalarStateOf, leaf: Leaf, column: Sql): Sql {
-    if (state.type === "bigint" && state.array !== true)
-      return this.#cast(column, "text");
-    if (
-      state.array === true &&
-      (state.type === "bigint" || state.type === "number")
-    )
-      return this.adapter.arrays.exactNumericProjection(column);
-    if (
-      state.type === "decimal" ||
-      (state.type === "point" && state.array !== true)
-    )
-      return this.#projectedTypedColumn(state, column);
-    return transportedIdentifier(this.adapter, leaf.id, column, leaf.nullable);
+    if (state.array)
+      return isExactNum(state.type)
+        ? this.#ar.exactNumericProjection(column)
+        : transportedIdentifier(this.#a, leaf.id, column, leaf.nullable);
+    if (isWideText(state.type)) return this.#cast(column, "text");
+    if (state.type === "point") {
+      const g = this.#geoPoint("projection");
+      const proj = this.#js.objectFromColumns([
+        ["longitude", this.#document(this.#js.number(g.longitude(column)))],
+        ["latitude", this.#document(this.#js.number(g.latitude(column)))],
+      ]);
+      return state.nullable
+        ? this.#when(this.#isNull(column), this.#null, proj)
+        : proj;
+    }
+    return transportedIdentifier(this.#a, leaf.id, column, leaf.nullable);
   }
-  /** A decimal or point column's projection spelling, out of line. */
-  #projectedTypedColumn(state: ScalarStateOf, column: Sql): Sql {
-    if (state.type === "decimal")
-      return state.array === true
-        ? this.adapter.arrays.exactNumericProjection(column)
-        : this.#cast(column, "text");
-    // A scalar point: a JSON document of its two coordinates.
-    const geoPoint = this.#geoPoint("projection");
-    const projected = this.adapter.json.objectFromColumns([
-      [
-        "longitude",
-        this.#document(this.adapter.json.number(geoPoint.longitude(column))),
-      ],
-      [
-        "latitude",
-        this.#document(this.adapter.json.number(geoPoint.latitude(column))),
-      ],
-    ]);
-    return state.nullable
-      ? this.#when(this.#isNull(column), this.#null(), projected)
-      : projected;
-  }
-  /**
-   * A projected value carried INSIDE a JSON document. A value that is already
-   * JSON stays a document; a value the container would round stays exact text.
-   */
-  #carriedValue(leaf: Shape | Leaf, expression: Sql): Sql {
-    if (leaf.kind !== "scalar") return this.#document(expression);
-    // A decimal crossed the projection in the spelling {@link projectedColumn}
-    // states — a text cast for a scalar, the adapter's decimal array
-    // projection for a list — and its codec reads an exact value only from
-    // that spelling: carried as a JSON number it is rounded by the container,
-    // and carried as a JSON array its members are. This is the same physical
-    // fact the projection stated, consumed rather than re-derived from the leaf.
-    if (
-      leaf.type === "decimal" ||
-      ((leaf.type === "bigint" || leaf.type === "number") && leaf.list)
-    )
-      return leaf.list
-        ? this.adapter.arrays.exactNumericProjection(expression)
-        : this.#cast(expression, "text");
-    if (
-      leaf.list ||
-      leaf.type === "json" ||
-      leaf.type === "point" ||
-      leaf.type === "vector"
-    )
-      return this.#document(expression);
-    if (leaf.type === "bigint") return this.#cast(expression, "text");
-    if (leaf.type === "number") return this.adapter.json.number(expression);
-    if (leaf.type === "blob")
+  #carriedValue(leaf: Shape | Leaf, expr: Sql): Sql {
+    if (leaf.kind !== "scalar") return this.#document(expr);
+    const { type, list } = leaf;
+    if (list)
+      return isExactNum(type)
+        ? this.#ar.exactNumericProjection(expr)
+        : this.#document(expr);
+    if (isWideText(type)) return this.#cast(expr, "text");
+    if (type === "json" || type === "point" || type === "vector")
+      return this.#document(expr);
+    if (type === "number") return this.#js.number(expr);
+    if (type === "blob")
       return this.#when(
-        this.#isNull(expression),
-        this.#null(),
-        this.adapter.expressions.blobToHex(expression)
+        this.#isNull(expr),
+        this.#null,
+        this.#ex.blobToHex(expr)
       );
-    return expression;
+    return expr;
   }
-  junctionWhere(
-    edge: Extract<Membership, { kind: "junction" }>,
-    values: Input
-  ): Sql {
+  jW(edge: Extract<Membership, { kind: "junction" }>, values: Input): Sql {
     return this.#and(
       ...linkMembers(edge)
-        .filter(({ pair }) => Object.hasOwn(values, pair.junctionField))
+        .filter(({ pair }) => hasOwn(values, pair.junctionField))
         .map(({ side, pair }) =>
           this.#eq(
             this.#escaped(pair.junctionField),
-            this.fieldValue(
+            this.#fv(
               side.model,
               pair.referencedField,
               values[pair.junctionField]
@@ -1513,14 +1387,12 @@ export class SqlQueries extends Queries {
   ): Sql[] {
     return side.members.map((pair) =>
       this.#eq(
-        junctionAlias
-          ? this.#at(junctionAlias, pair.junctionField)
-          : this.#escaped(pair.junctionField),
+        this.#colRef(pair.junctionField, junctionAlias),
         typeof endpoint === "string"
-          ? this.column(side.model, pair.referencedField, endpoint)
+          ? this.#col(side.model, pair.referencedField, endpoint)
           : typeof endpoint === "function"
             ? endpoint(pair.referencedField)
-            : this.fieldValue(
+            : this.#fv(
                 side.model,
                 pair.referencedField,
                 endpoint[pair.referencedField]
@@ -1528,192 +1400,117 @@ export class SqlQueries extends Queries {
       )
     );
   }
-  /** The payload {@link readUpdate} reads, refused where it cannot run. */
   #prepareUpdate(
     model: AnyModel,
     field: string,
     value: unknown
   ): PreparedUpdate {
     const update = readUpdate(value);
-    // An exact decimal divided by zero fails HERE, before any statement is
-    // issued: the operand's value is knowable and every dialect answers it
-    // differently otherwise (SQLite NULL, MySQL NULL or an error,
-    // PostgreSQL raises). The shipped refusal, verbatim.
     if (
       update.kind === "arithmetic" &&
       update.operator === "divide" &&
-      exactDecimalDomain(this.physical(model, field).state) &&
+      exactDecimalDomain(this.#ph(model, field).state) &&
       dividesByZero(update.by)
     )
-      engineFault(`Cannot divide decimal field '${field}' by zero.`);
+      engineFault(`Cannot divide decimal '${field}' by zero.`);
     return update;
   }
-  /**
-   * The target domain an arithmetic assignment lands back inside: an integer
-   * column divides as an integer, an exact decimal is quantized to its scale.
-   * The adapter owns both spellings; this only names the destination.
-   */
   #arithmeticTarget(model: AnyModel, field: string): ArithmeticTarget {
-    const state = this.physical(model, field).state;
+    const state = this.#ph(model, field).state;
     return {
       integer: state.type === "int" || state.type === "bigint",
       decimal: exactDecimalDomain(state),
     };
   }
-  /**
-   * One admitted update payload as the provider's own `SET` assignment. Every
-   * operator crosses through the adapter's `set` vocabulary, so the dialect owns
-   * integer truncation, decimal quantization and list concatenation, and the
-   * query owner spells no arithmetic of its own.
-   */
   override updateAssignment(
     model: AnyModel,
     field: string,
     value: unknown
   ): Sql {
-    const a = this.adapter;
-    const column = this.column(model, field);
+    const { set } = this.#a;
+    const column = this.#col(model, field);
     const update = this.#prepareUpdate(model, field, value);
     if (update.kind === "value")
-      return a.set.assign(column, this.fieldValue(model, field, update.value));
+      return set.assign(column, this.#fv(model, field, update.value));
     if (update.kind === "list")
-      return a.set[update.operator](
+      return set[update.operator](
         column,
-        this.fieldValue(model, field, update.members)
+        this.#fv(model, field, update.members)
       );
-    return a.set[update.operator](
+    return set[update.operator](
       column,
-      this.fieldValue(model, field, update.by),
+      this.#fv(model, field, update.by),
       this.#arithmeticTarget(model, field)
     );
   }
-  /**
-   * The same admitted update payload named over an ALREADY-KNOWN value: the
-   * key a row will carry after the mutation, which a non-returning readback and
-   * a relation-key transition both have to state in SQL.
-   *
-   * Every operator is named through the SAME adapter vocabulary its assignment
-   * uses, so the expression and the `SET` clause cannot disagree: `+`, `-` and
-   * `*` are the dialect's own native arithmetic in every non-decimal domain,
-   * and an integer `divide` asks `expressions.integerDivide` for the dialect's
-   * truncation — the same provider fact `set.divide`'s `target.integer` flag
-   * carries, in expression form.
-   *
-   * The one shape with no expression form is an EXACT DECIMAL under `multiply`
-   * or `divide`: there the provider's assignment is a guarded coefficient
-   * rewrite that rounds half-even back to the field's scale and refuses an
-   * intermediate the dialect cannot represent, and restating it here would be a
-   * second arithmetic owner. The refusal is registered and recorded as a
-   * decision for Arnaud (note §R2.1).
-   *
-   * WHICH PAYLOAD REACHES IT, measured for the N4 census (the earlier reading
-   * of this paragraph named the wrong shape). A decimal RELATION key does NOT
-   * reach it: a relation key written beside a mutation of that relation must be
-   * a literal (`Assignments.requireLiteral`, `commands/relation-body.ts:127`),
-   * so no operator survives to be named, and a key transition is the only thing
-   * that would ask. The reachable shape is a decimal PRIMARY key on an UPSERT's
-   * FOUND arm whose update payload names NO relation: `EngineSchema.admit`
-   * states `keyPortabilityRefusal` for `update` / `updateMany`, and the found
-   * arm carries it only when the update payload names relations
-   * (`commands/commands.ts:1743`, the shipped gate) — so
-   * `upsert({ update: { decimalKey: { multiply: n } } })` arrives here through
-   * `OperationContext.updatedIdentity`, which has to ADDRESS the row it just
-   * wrote. It is a TRANSPORT boundary, not an invariant: the same payload
-   * succeeds on a provider with RETURNING, where the post-update key is read
-   * back instead of named. Executing it therefore belongs to that read-back's
-   * owner (D-50's scratch at the column's declared type), not here; an ordered
-   * observation cannot answer it, because what is missing is the row's address,
-   * not a value a dependent consumes.
-   */
   updateValue(
     model: AnyModel,
     field: string,
     value: unknown,
     before: Sql
   ): Sql {
-    const a = this.adapter;
     const update = this.#prepareUpdate(model, field, value);
     if (!this.named(model, field, update))
       engineFault(
-        `Cannot determine the updated value of '${nameOf(model) ?? "unknown"}.${field}' before '${update.operator}' executes: the database determines the stored result.`
+        `Cannot precompute '${nameOf(model) ?? "unknown"}.${field}' for '${update.operator}'.`
       );
-    if (update.kind === "value")
-      return this.fieldValue(model, field, update.value);
-    const state = this.physical(model, field).state;
+    if (update.kind === "value") return this.#fv(model, field, update.value);
+    const state = this.#ph(model, field).state;
     const base = state.type === "int" ? this.#cast(before, "integer") : before;
-    const operand = this.fieldValue(model, field, update.by);
-    // A division of integers is the dialect's integer division.
-    return a.expressions[
+    const operand = this.#fv(model, field, update.by);
+    return this.#ex[
       ARITHMETIC[update.operator] ??
         (state.type === "int" || state.type === "bigint"
           ? "integerDivide"
           : "divide")
     ](base, operand);
   }
-  /**
-   * A read's own candidates: `selector` (absent: every row) under `purpose`.
-   * Reads consume only the predicate, so the conjunction carries no facts:
-   * the key-preserving form, {@link candidates}, is the write lookups'.
-   */
   #within(
     model: AnyModel,
     selector: Pick<PreparedSelector, "model" | "predicate"> | undefined,
     purpose: RowPurpose
   ): Pick<PreparedSelector, "model" | "predicate"> | undefined {
     const scope = this.scope(model, purpose);
-    if (scope?.predicate === undefined) return selector;
-    if (selector?.predicate === undefined) return scope;
+    if (!scope?.predicate) return selector;
+    if (!selector?.predicate) return scope;
     return {
       model,
       predicate: conjunction([selector.predicate, scope.predicate]),
     };
   }
-  /** `undefined` where it states nothing, or the call drops all it states. */
-  override lowerSelector(
+  #ls(
     selector: Pick<PreparedSelector, "model" | "predicate">,
     alias?: string
   ): Sql | undefined {
     if (!selector.predicate) return undefined;
     const frames = this.#frames;
-    this.#frames = [{ alias, escaped: false }];
+    this.#frames = [{ a: alias, e: false }];
     try {
       return this.#lowerStated(selector.predicate, alias);
     } finally {
       this.#frames = frames;
     }
   }
-  /**
-   * The aliases of the rows a predicate being lowered reads, from its root
-   * to the relation body it is in, each marked once a `{ $row, up }` inside
-   * it names a row above it: such a body is correlated past its parent, so
-   * it is never shared. A semijoin body's `joins` are the relations joined
-   * into its `FROM` ({@link lowerRelationPredicate}); `undefined` where the
-   * body takes none, and while what is lowered is not one of its conjuncts.
-   */
+  override lowerSelector(
+    selector: Pick<PreparedSelector, "model" | "predicate">,
+    alias?: string
+  ): Sql | undefined {
+    return this.#ls(selector, alias);
+  }
   #frames: LoweringFrame[] = [];
-  /** The alias of the row `up` bodies above the current one. */
   #outerAlias(up: number | undefined, alias: string | undefined): string {
     const frames = this.#frames;
     const at = frames.length - 1 - (up ?? 0);
-    const owner = up === undefined || up === 0 ? alias : frames[at]?.alias;
-    if (owner === undefined)
-      unsupported(
-        "An enclosing row's column ({ $row, up }) has no row to read here."
-      );
+    const owner = up ? frames[at]?.a : alias;
+    if (owner === undefined) unsupported("{ $row, up } has no outer row.");
     for (let index = at + 1; index < frames.length; index++)
-      frames[index]!.escaped = true;
+      frames[index]!.e = true;
     return owner;
   }
-  /**
-   * `predicate` lowered; `undefined` where it is made of layers the call
-   * drops (R6), so a statement without them is the one without the domain.
-   */
   #lowerStated(predicate: PreparedPredicate, alias?: string): Sql | undefined {
     if (predicate.kind === "layer") {
       const resolved = predicate.resolve(this, alias);
-      if (resolved === undefined) return undefined;
-      // A stack, made at the first layer this `Queries` lowers: what reads
-      // it reads it while it lowers (the selectors' memo keys its content).
+      if (!resolved) return undefined;
       const excluded = (this.excluded ??= []);
       excluded.push(predicate.layer);
       try {
@@ -1723,7 +1520,6 @@ export class SqlQueries extends Queries {
       }
     }
     if (predicate.kind !== "and") return this.#lowerPredicate(predicate, alias);
-    // No closure here: this runs at every filter node of every statement.
     const { predicates } = predicate;
     if (predicates.length === 1) {
       const only = this.#lowerStated(predicates[0]!, alias);
@@ -1739,7 +1535,6 @@ export class SqlQueries extends Queries {
       ? undefined
       : this.#and(...members);
   }
-  /** An aggregate read's root filter: its `where` under the root domain. */
   lowerWhere(
     model: AnyModel,
     where: Input | undefined,
@@ -1747,154 +1542,88 @@ export class SqlQueries extends Queries {
   ): Sql | undefined {
     const selector = this.#within(
       model,
-      where === undefined
-        ? undefined
-        : this.prepareSelector(model, where, false, false),
+      where === undefined ? undefined : this.#ps(model, where),
       "root"
     );
-    return selector && this.lowerSelector(selector, alias);
+    return selector && this.#ls(selector, alias);
   }
-  /**
-   * The value a LOCATED row holds for one field, read where it is SPENT:
-   * `(SELECT <column> FROM <target> WHERE <this arm's selector> LIMIT 1)`,
-   * inside the statement that writes it.
-   *
-   * A parent-held `connect` folds its target's referenced value into the
-   * parent's own SET. Its planning probe answers EXISTENCE and the branch; the
-   * bytes that land in the column are the target's own, read at the write — so
-   * no second, re-derived provenance stands between the row the selector named
-   * and the key written, and a collation that makes the selector's literal
-   * differ from the stored value cannot change the answer (E1 U1, and the
-   * create root's `toOneFkAssign` before it).
-   *
-   * Never asked where the provider refuses to read the table its own
-   * statement mutates (MySQL ERROR 1093): there the row is read first
-   * (`Store.#presume`).
-   */
   override locatedValue(
     model: AnyModel,
     field: string,
     selector: PreparedSelector
   ): Sql {
-    const alias = this.alias();
+    const alias = this.#al();
     return this.#scalar({
-      columns: this.column(model, field, alias),
-      from: this.table(model, alias),
-      where: this.lowerSelector(selector, alias),
-      limit: this.value(1),
+      columns: this.#col(model, field, alias),
+      from: this.#tbl(model, alias),
+      where: this.#ls(selector, alias),
+      limit: this.#val(1),
     });
   }
-  lowerMutationLimit(
+  mL(
     model: AnyModel,
     selector: PreparedSelector,
     limit: number | undefined
   ): { readonly where?: Sql; readonly suffix?: Sql } {
-    const adapter = this.adapter;
-    // The UPDATE/DELETE target carries no alias, so it is addressable only by
-    // its NAME. Without that qualifier a correlated `EXISTS` emits the parent
-    // column bare and it rebinds to the CHILD table wherever both carry the
-    // name — `some` matches nothing, `none`/`every` match everything, and a
-    // `deleteMany` removes the complement of the intended set. The shipped
-    // engine passed the table name for exactly this reason
-    // (`operations/update.ts:79-90`, `delete.ts:85-92`).
-    const mutated = tableOf(model);
-    // MySQL answers an UPDATE/DELETE's subquery row by row while the statement
-    // and the referential actions it fires change the rows that subquery
-    // reads, which is also why it refuses to read the mutated table there
-    // (ERROR 1093). A selector that reads other rows is therefore its keys,
-    // read into a derived table before any write: the statement snapshot
-    // PostgreSQL and SQLite answer from.
     const where =
-      !adapter.capabilities.supportsMutationTargetInSubquery &&
-      selector.predicate !== undefined &&
+      !this.#cap.supportsMutationTargetInSubquery &&
+      selector.predicate &&
       readsRelation(selector.predicate)
         ? this.#capped(selector)
-        : this.lowerSelector(selector, mutated);
+        : this.#ls(selector, tableOf(model));
     if (limit === undefined) return { where };
-    // A limited write takes the first `limit` rows in key order, the order a
-    // read's `take` completes with: every path picks the same rows. MySQL,
-    // which refuses a `LIMIT` inside `IN`, states it on the statement itself.
-    if (!adapter.capabilities.supportsMutationRowLimit)
-      return {
-        where: adapter.operators.and(
-          ...[where, this.#capped(selector, limit)].filter(
-            (condition): condition is Sql => condition !== undefined
-          )
-        ),
-      };
+    if (!this.#cap.supportsMutationRowLimit)
+      return { where: this.#all([where, this.#capped(selector, limit)]) };
     return {
       where,
-      suffix: sql`${adapter.clauses.orderBy(this.ascendingKeys(model))} ${adapter.clauses.limit(this.value(limit))}`,
+      suffix: sql`${this.#a.clauses.orderBy(this.ascendingKeys(model))} ${this.#a.clauses.limit(this.#val(limit))}`,
     };
   }
-  /**
-   * `<keys> IN (SELECT * FROM (SELECT <keys> FROM <model> WHERE <selector>
-   * ORDER BY <keys> LIMIT <limit>) AS <alias>)`, the keys outside addressed
-   * through `alias`: the first `limit` rows in key order, a mutation's limit
-   * where the provider has no `UPDATE … LIMIT`, and a {@link window}; without
-   * a `limit`, every row, a MySQL mutation's keyed snapshot
-   * ({@link lowerMutationLimit}). Where the provider cannot read a mutation's
-   * own table in a subquery (MySQL, ERROR 1093), the read sits in a derived
-   * table, materialized before the write: MySQL also refuses a `LIMIT` directly
-   * inside `IN (…)`, and the derived table answers both, in the premise's
-   * SELECT and in the effect.
-   */
   #capped(selector: PreparedSelector, limit?: number, alias?: string): Sql {
-    const adapter = this.adapter;
-    const model = selector.model;
-    const inner = this.alias();
+    const { model } = selector;
+    const inner = this.#al();
     const keys = this.keyOrder(model);
-    const capped = assembleAdapterSelect(adapter, {
-      columns: listed(keys.map((field) => this.column(model, field, inner))),
-      from: this.table(model, inner),
-      where: this.lowerSelector(selector, inner),
-      ...(limit === undefined
-        ? {}
-        : {
-            orderBy: this.ascendingKeys(model, inner),
-            limit: this.value(limit),
-          }),
+    const capped = this.#selectSql({
+      columns: listed(keys.map((field) => this.#col(model, field, inner))),
+      from: this.#tbl(model, inner),
+      where: this.#ls(selector, inner),
+      ...(limit !== undefined && {
+        orderBy: this.ascendingKeys(model, inner),
+        limit: this.#val(limit),
+      }),
     });
-    return adapter.operators.in(
-      rowValue(keys.map((field) => this.column(model, field, alias))),
-      adapter.subqueries.scalar(
-        adapter.capabilities.supportsMutationTargetInSubquery
+    return this.#op.in(
+      rowValue(keys.map((field) => this.#col(model, field, alias))),
+      this.#sq.scalar(
+        this.#cap.supportsMutationTargetInSubquery
           ? capped
-          : throughDerived(adapter, capped, this.alias())
+          : throughDerived(this.#a, capped, this.#al())
       )
     );
   }
-  /** `<key> ASC, …` in {@link keyOrder}, the keys addressed through `alias`. */
   ascendingKeys(model: AnyModel, alias?: string): Sql {
     return listed(
       this.keyOrder(model).map((field) =>
-        this.adapter.orderBy.asc(this.column(model, field, alias))
+        this.#ob.asc(this.#col(model, field, alias))
       )
     );
   }
-  lowerIdentity(model: AnyModel, identity: Input, alias?: string): Sql {
+  #lowerIdentity(model: AnyModel, identity: Input, alias?: string): Sql {
     return this.#and(
-      ...Object.entries(identity).map(([field, value]) =>
-        this.#eq(
-          this.column(model, field, alias),
-          this.fieldValue(model, field, value)
-        )
+      ...objEntries(identity).map(([field, value]) =>
+        this.#eq(this.#col(model, field, alias), this.#fv(model, field, value))
       )
     );
   }
-  /**
-   * `predicate` lowered under an `OR` or a `NOT`: not a conjunct of the body
-   * it is in, so no relation in it joins that body.
-   */
   #apart(predicate: PreparedPredicate, alias?: string): Sql {
     const frame = this.#frames.at(-1);
-    const joins = frame?.joins;
-    if (joins === undefined) return this.#lowerPredicate(predicate, alias);
-    frame!.joins = undefined;
+    const joins = frame?.j;
+    if (!joins) return this.#lowerPredicate(predicate, alias);
+    frame!.j = undefined;
     try {
       return this.#lowerPredicate(predicate, alias);
     } finally {
-      frame!.joins = joins;
+      frame!.j = joins;
     }
   }
   #lowerPredicate(predicate: PreparedPredicate, alias?: string): Sql {
@@ -1902,26 +1631,24 @@ export class SqlQueries extends Queries {
     switch (predicate.kind) {
       case "and":
       case "layer":
-        return this.#lowerStated(predicate, alias) ?? this.#true();
+        return this.#lowerStated(predicate, alias) ?? this.#true;
       case "or":
-        // A balanced tree, not a chain: SQLite parses `a OR b OR …` one
-        // expression level deep per arm and refuses depth 1000 (platform-15).
         return balancedOr(
           predicate.predicates.map((member) => this.#apart(member, alias)),
           (arms) => this.#or(...arms)
         );
       case "not":
-        return this.adapter.operators.not(
+        return this.#not(
           this.#opposite(() => this.#apart(predicate.predicate, alias))
         );
       case "always":
-        return predicate.value ? this.#true() : this.#false();
+        return predicate.value ? this.#true : this.#false;
       case "condition":
         return predicate.condition.holds(this.values, this.instant)
-          ? this.#true()
-          : this.#false();
+          ? this.#true
+          : this.#false;
       case "operation":
-        return this.lowerOperation(this.#bound(predicate), alias);
+        return this.#lowerOperation(this.#bound(predicate), alias);
       case "relation":
         return this.#lowerRelationPredicate(predicate, alias);
       case "exists":
@@ -1967,9 +1694,7 @@ export class SqlQueries extends Queries {
     return this.#guarded(
       scalar.model,
       scalar.field,
-      alias
-        ? this.#at(alias, scalar.physical.name)
-        : this.#escaped(scalar.physical.name),
+      this.#colRef(scalar.physical.name, alias),
       alias
     );
   }
@@ -1987,7 +1712,7 @@ export class SqlQueries extends Queries {
   }
   /** `model`'s `field` at `alias` as an operand the caller wrote ({@link guarded}). */
   #operand(model: AnyModel, field: string, alias?: string): Sql {
-    return this.#guarded(model, field, this.column(model, field, alias), alias);
+    return this.#guarded(model, field, this.#col(model, field, alias), alias);
   }
   /** `model`'s read-gated fields, where the call's domain gates some (K5). */
   #gates(model: AnyModel) {
@@ -2011,37 +1736,26 @@ export class SqlQueries extends Queries {
       ? this.#preparedColumn(target.scalar, alias)
       : this.#aggregateExpression(target.aggregate, target.scalar, alias);
   }
-  private lowerOperation(predicate: BoundOperation, alias?: string): Sql {
-    const a = this.adapter;
+  #lowerOperation(predicate: BoundOperation, alias?: string): Sql {
+    const op = this.#op;
+    const ex = this.#ex;
+    const arr = this.#ar;
     const { operator, target, operand } = predicate;
     const scalar = target.scalar;
-    // A `_count` compares with `COUNT(col)`, a row count on every storage, and
-    // admission types its operand as a number (`numericFilterOps`). It has no
-    // column domain: no JSON document class, no text collation, no identifier
-    // or decimal binding — every domain dispatch below reads `state`, so the
-    // fact is stated once, here.
-    const counted =
-      target.kind === "aggregate" && target.aggregate === "_count";
+    const isCol = target.kind === "column";
+    const counted = !isCol && target.aggregate === "_count";
     const state = counted ? undefined : scalar?.physical.state;
+    const isList = Boolean(state?.array);
     const column = this.#lowerTarget(target, alias);
-    if (state?.type === "json" && state.array !== true)
+    if (state?.type === "json" && !isList)
       return this.#lowerJsonOperation(predicate, column);
-    const insensitive = predicate.insensitive === true;
-    // A discriminator member is compared by the constraint that answers it; the
-    // engine's case-sensitivity contract governs every other comparison. An
-    // `insensitive` mode is a filter spelling and never reaches a discriminator,
-    // so it keeps the folded pair rather than silently folding one side.
-    // A COLUMN target's identifier storage: its value operands bind the
-    // physical form, and a compact column is compared as the bytes (or the
-    // `uuid`) it holds — never collated or ASCII-folded as text.
+    const insensitive = Boolean(predicate.insensitive);
     const id =
-      target.kind === "column" && scalar
-        ? this.scalarShape(scalar.model, scalar.field).id
-        : undefined;
+      isCol && scalar ? this.#lf(scalar.model, scalar.field).id : undefined;
     const text =
-      !(target.kind === "column" && target.key === true && !insensitive) &&
+      !(isCol && target.key && !insensitive) &&
       state !== undefined &&
-      state.array !== true &&
+      !isList &&
       (state.type === "string" || state.type === "enum") &&
       !isCompact(id);
     const pattern =
@@ -2050,40 +1764,20 @@ export class SqlQueries extends Queries {
       operator === "endsWith";
     const exact = (expression: Sql, field = scalar) =>
       text
-        ? a.expressions.caseSensitiveText(
+        ? ex.caseSensitiveText(
             expression,
             field?.physical.nativeType,
             pattern || insensitive
           )
         : expression;
     const nativeType = scalar?.physical.nativeType;
-    // The database's own case fold, compared exactly: case is the one
-    // difference `mode: "insensitive"` ignores, and which letters have a case
-    // is the database's answer.
     const folded =
       text && insensitive
-        ? a.expressions.caseSensitiveText(
-            a.expressions.caseFold(column, nativeType)
-          )
+        ? ex.caseSensitiveText(ex.caseFold(column, nativeType))
         : column;
-    /**
-     * An enum compared against ANOTHER COLUMN compares its SPELLING — on BOTH
-     * sides, on every dialect. PostgreSQL gives each enum field its own type,
-     * so `status = review_status` has no operator there (42883) while MySQL and
-     * SQLite, which store the value as text, answer it; casting the operand
-     * alone left the filtered column typed as its own enum and produced
-     * `post_status = text`. A LITERAL operand still binds an enum-typed
-     * parameter against the bare column, so ordinary enum equality keeps its
-     * index. Ordered comparison has no portable answer and is refused at
-     * admission (`validation/scalars/enum.ts`), so equality — and the `not`
-     * that negates it — is the whole reach of this fact.
-     */
     const spelledAsText = (member: BoundOperand): boolean =>
       member.kind === "field" &&
       (state?.type === "enum" || member.scalar.physical.state.type === "enum");
-    const comparableColumn = (member: BoundOperand): Sql =>
-      exact(spelledAsText(member) ? this.#cast(column, "text") : column);
-    /** An operand as it stands: neither folded nor compared exactly. */
     const raw = (member: BoundOperand): Sql => {
       if (member.kind === "field") {
         const reference = this.#preparedColumn(
@@ -2095,7 +1789,7 @@ export class SqlQueries extends Queries {
           : reference;
       }
       if (member.kind === "sql")
-        return this.value(
+        return this.#val(
           new Sql(
             member.strings,
             member.operands.map((slot) =>
@@ -2107,377 +1801,236 @@ export class SqlQueries extends Queries {
         );
       return scalar && !counted
         ? this.#targetValue(target, scalar, member.value, id)
-        : this.value(member.value);
+        : this.#val(member.value);
     };
     const bind = (member: BoundOperand, fold = false): Sql => {
-      const operand = raw(member);
-      if (member.kind !== "field")
-        return fold ? a.expressions.caseFold(operand) : operand;
+      const value = raw(member);
+      if (member.kind !== "field") return fold ? ex.caseFold(value) : value;
       return fold
-        ? a.expressions.caseSensitiveText(
-            a.expressions.caseFold(operand, member.scalar.physical.nativeType)
+        ? ex.caseSensitiveText(
+            ex.caseFold(value, member.scalar.physical.nativeType)
           )
-        : exact(operand, member.scalar);
+        : exact(value, member.scalar);
     };
     switch (operator) {
       case "equals": {
         const single = operand!;
-        const literal = single.kind === "value" ? single.value : undefined;
-        if (single.kind === "value" && literal === null)
-          return this.#isNull(column);
-        if (state?.type === "point" && state.array !== true)
+        const isVal = single.kind === "value";
+        const literal = isVal ? single.value : undefined;
+        if (isVal && literal === null) return this.#isNull(column);
+        if (state?.type === "point" && !isList)
           return this.#geoPoint("equals").equals(column, literal as GeoPoint);
-        if (state?.array === true && Array.isArray(literal))
-          return this.#eq(column, bind(single));
+        if (isList && isArr(literal)) return this.#eq(column, bind(single));
         if (
           insensitive &&
-          (single.kind !== "value" ||
-            typeof literal === "string" ||
-            literal instanceof Sql)
+          (!isVal || typeof literal === "string" || literal instanceof Sql)
         )
           return this.#eq(folded, bind(single, true));
-        if (text && single.kind === "value" && !(literal instanceof Sql))
-          return a.operators.exactTextEq(column, bind(single), nativeType);
-        return this.#eq(comparableColumn(single), bind(single));
+        if (text && isVal && !(literal instanceof Sql))
+          return op.exactTextEq(column, bind(single), nativeType);
+        return this.#eq(
+          exact(spelledAsText(single) ? this.#cast(column, "text") : column),
+          bind(single)
+        );
       }
       case "lt":
       case "lte":
       case "gt":
       case "gte":
-        return a.operators[operator](
+        return op[operator](
           text && insensitive ? folded : exact(column),
           bind(operand!, text && insensitive)
         );
-      default:
-        return this.#lowerOtherOperation(predicate, {
-          column:
-            pattern &&
-            !(
-              operator === "startsWith" &&
-              operand?.kind === "value" &&
-              typeof operand.value === "string"
-            )
-              ? exact(column)
-              : column,
-          source: column,
-          folded,
-          insensitive,
-          text,
-          exact,
-          bind,
-          raw,
-          nativeType,
-          state,
-        });
-    }
-  }
-  /**
-   * The less common filter operators, kept out of {@link lowerOperation} so a
-   * first query that compares by equality never compiles them.
-   */
-  #lowerOtherOperation(
-    predicate: BoundOperation,
-    {
-      column,
-      source,
-      folded,
-      insensitive,
-      text,
-      exact,
-      bind,
-      raw,
-      nativeType,
-      state,
-    }: {
-      column: Sql;
-      /** The target before any case-sensitivity wrapping. */
-      source: Sql;
-      folded: Sql;
-      insensitive: boolean;
-      text: boolean;
-      exact: (expression: Sql) => Sql;
-      bind: (member: BoundOperand, fold?: boolean) => Sql;
-      raw: (member: BoundOperand) => Sql;
-      nativeType: NativeTypeDeclaration | undefined;
-      state: ScalarStateOf | undefined;
-    }
-  ): Sql {
-    const a = this.adapter;
-    const { operator, operand } = predicate;
-    const scalar = predicate.target.scalar;
-    const members = () => predicate.operands ?? [];
-    switch (operator) {
       case "in":
       case "notIn": {
         const negated = operator === "notIn";
-        const operands = members();
-        if (operands.length === 0)
-          return negated ? this.#true() : this.#false();
-        if (insensitive) {
-          const comparisons = operands.map((member) =>
-            negated
-              ? a.operators.neq(folded, bind(member, true))
-              : this.#eq(folded, bind(member, true))
+        const operands = predicate.operands ?? [];
+        if (operands.length === 0) return negated ? this.#true : this.#false;
+        if (insensitive)
+          return balancedOr(
+            operands.map((member) =>
+              (negated ? op.neq : this.#eq)(folded, bind(member, true))
+            ),
+            (arms) => (negated ? this.#and(...arms) : this.#or(...arms))
           );
-          // One comparison per member: balanced, as an `OR` is (platform-15).
-          return balancedOr(comparisons, (arms) =>
-            negated ? this.#and(...arms) : this.#or(...arms)
-          );
-        }
-        const list = a.literals.list(operands.map((member) => bind(member)));
-        if (negated) return a.operators.notIn(exact(column), list);
-        return text
-          ? a.operators.exactTextIn(column, list, nativeType)
-          : a.operators.in(column, list);
+        const list = this.#a.literals.list(
+          operands.map((member) => bind(member))
+        );
+        return negated
+          ? op.notIn(exact(column), list)
+          : text
+            ? op.exactTextIn(column, list, nativeType)
+            : op.in(column, list);
       }
       case "contains":
       case "startsWith":
       case "endsWith":
-        if (insensitive)
-          return a.operators.insensitiveText(
-            operator,
-            source,
-            raw(operand!),
-            nativeType
-          );
-        return operator === "startsWith" &&
-          operand!.kind === "value" &&
-          typeof operand!.value === "string"
-          ? a.operators.startsWithPrefix(column, operand!.value, nativeType)
-          : a.operators[`${operator}Text`](column, bind(operand!));
+        return insensitive
+          ? op.insensitiveText(operator, column, raw(operand!), nativeType)
+          : operator === "startsWith" &&
+              operand!.kind === "value" &&
+              typeof operand!.value === "string"
+            ? op.startsWithPrefix(column, operand!.value, nativeType)
+            : op[`${operator}Text`](exact(column), bind(operand!));
       case "has":
         return predicate.value === null
-          ? this.#false()
-          : a.arrays.has(
-              column,
-              this.#scalarValue(
-                scalar!.physical.scalar,
-                predicate.value,
-                scalar!.field
-              )
-            );
+          ? this.#false
+          : arr.has(column, this.#sv(scalar!, predicate.value));
       case "hasEvery":
       case "hasSome": {
         const values = predicate.value as unknown[];
-        // Every member of none holds of any list there is; some member of none, of no list.
-        if (values.length === 0)
-          return operator === "hasEvery"
+        return values.length === 0
+          ? operator === "hasEvery"
             ? this.#isNotNull(column)
-            : this.#false();
-        return a.arrays[operator](
-          column,
-          this.#scalarValue(scalar!.physical.scalar, values, scalar!.field)
-        );
+            : this.#false
+          : arr[operator](column, this.#sv(scalar!, values));
       }
-      case "isEmpty":
-        return predicate.value
-          ? a.arrays.isEmpty(column)
-          : a.operators.not(a.arrays.isEmpty(column));
+      case "isEmpty": {
+        const empty = arr.isEmpty(column);
+        return predicate.value ? empty : this.#not(empty);
+      }
       case "within": {
         const area = predicate.value as GeoArea;
         const geoPoint = this.#geoPoint("within");
         if ("bounds" in area) return geoPoint.withinBounds(column, area.bounds);
-        if (geoPoint.withinPolygon)
-          return geoPoint.withinPolygon(column, area.polygon);
-        throw new FeatureNotSupportedError(
-          "point",
-          "within polygon",
-          "GeoPoint polygon filtering is not supported by this provider."
+        return (
+          geoPoint.withinPolygon?.(column, area.polygon) ??
+          this.#noFeat(
+            "point",
+            "within polygon",
+            "GeoPoint polygon unsupported."
+          )
         );
       }
       default: {
-        // `distance`, the one operator left. Admission enumerates this
-        // operator set once, per scalar type (`validation/scalars/**`), and
-        // `prepareOperation` carries the key it admitted; there is no second
-        // operator list here to disagree with it (AGENTS.md: "Do not add a
-        // second operator switch").
-        const specification = predicate.value as Input;
-        const expression = this.#distanceExpression(
+        const spec = predicate.value as Input;
+        const expr = this.#distanceExpression(
           column,
-          state!,
+          scalar!.physical.state,
           scalar!.field,
-          specification,
+          spec,
           "filter"
         );
-        // The index probe. `distance <= X` implies `withinBounds(box(X))`, so
-        // the box is a redundant conjunct the provider can answer from the
-        // spatial index before it evaluates one great-circle distance. It is
-        // added only where preparation saw POSITIVE polarity
-        // ({@link PreparedPredicate.probe}); the adapter spells both arms.
-        const upper = predicate.probe
-          ? distanceUpperBound(specification)
-          : undefined;
-        const probe =
+        const upper = predicate.probe ? distanceUpperBound(spec) : undefined;
+        const bounds: Sql[] =
           upper === undefined
             ? []
             : [
                 this.#geoPoint("distance filter").withinBounds(
                   column,
-                  geoBoundsForDistance(specification.to as GeoPoint, upper)
+                  geoBoundsForDistance(spec.to as GeoPoint, upper)
                 ),
               ];
-        return this.#and(
-          ...probe,
-          ...(["lt", "lte", "gt", "gte"] as const)
-            .filter((bound) => specification[bound] !== undefined)
-            .map((bound) =>
-              a.operators[bound](expression, this.value(specification[bound]))
-            )
-        );
+        for (const k of ["lt", "lte", "gt", "gte"] as const)
+          if (spec[k] !== undefined)
+            bounds.push(op[k](expr, this.#val(spec[k])));
+        return this.#and(...bounds);
       }
     }
   }
-  /**
-   * One operand, bound in the domain of the expression it is COMPARED WITH.
-   * A `_count` never reaches here: `lowerOperation` binds its row-count
-   * operand as a plain value.
-   *
-   * Everything compares inside the field's own domain except a `_sum` over an
-   * exact decimal: the compared expression is the column's sum, whose value is
-   * wider than one column can hold, so the operand's cast widens the PRECISION
-   * while keeping the field's SCALE — every summed row carries that scale, and an
-   * operand at another one would be a different number on SQLite. The adapter
-   * states how wide its exact HAVING cast can be; the refusal below is the
-   * shipped sentence, verbatim.
-   */
   #targetValue(
     target: PreparedTarget,
     scalar: PreparedScalar,
     value: unknown,
     id: IdentifierColumn | undefined
   ): Sql {
-    if (
-      target.kind === "aggregate" &&
-      (target.aggregate === "_min" || target.aggregate === "_max")
-    ) {
-      const aggregateId = this.scalarShape(scalar.model, scalar.field).id;
-      if (isCompact(aggregateId))
-        return aggregatedIdentifier(
-          this.adapter,
-          aggregateId,
-          this.#scalarValue(
-            scalar.physical.scalar,
-            value,
-            scalar.field,
-            aggregateId
-          )
-        );
+    if (target.kind === "aggregate") {
+      if (target.aggregate === "_min" || target.aggregate === "_max") {
+        const aggregateId = this.#lf(scalar.model, scalar.field).id;
+        if (isCompact(aggregateId))
+          return aggregatedIdentifier(
+            this.#a,
+            aggregateId,
+            this.#sv(scalar, value, aggregateId)
+          );
+      }
+      if (target.aggregate === "_sum")
+        return this.#sumTargetValue(scalar, value, id);
     }
-    if (target.kind === "aggregate" && target.aggregate === "_sum")
-      return this.#sumTargetValue(scalar, value, id);
-    return this.#scalarValue(scalar.physical.scalar, value, scalar.field, id);
+    return this.#sv(scalar, value, id);
   }
-  /** A `_sum` operand, out of line: only a decimal HAVING widens its cast. */
   #sumTargetValue(
     scalar: PreparedScalar,
     value: unknown,
     id: IdentifierColumn | undefined
   ): Sql {
-    const state = scalar.physical.state;
-    const domain = exactDecimalDomain(state);
+    const domain = exactDecimalDomain(scalar.physical.state);
     const operand = domain ? decimalSumOperand(value, domain) : undefined;
-    // A value that is not an exact decimal is the ordinary binder's refusal.
-    if (!domain || operand === undefined)
-      return this.#scalarValue(scalar.physical.scalar, value, scalar.field, id);
+    if (!domain || operand === undefined) return this.#sv(scalar, value, id);
     const { canonical, coefficient } = operand;
-    const precision =
-      this.adapter.aggregates.decimalSumOperandPrecision(coefficient);
+    const precision = this.#ag.decimalSumOperandPrecision(coefficient);
     if (precision === undefined) {
-      const digits = coefficient.startsWith("-")
-        ? coefficient.length - 1
-        : coefficient.length;
-      engineFault(
-        `The 'having' _sum operand for decimal field '${scalar.field}' needs ${digits} coefficient digits, but its value is outside this provider's exact HAVING operand cast domain. ` +
-          "The provider may compute a wider sum, but VibORM cannot express this operand through its exact decimal cast without changing or refusing the value written."
-      );
+      const digits = coefficient.length - Number(coefficient.startsWith("-"));
+      engineFault(`Decimal '${scalar.field}' (${digits}) exceeds cast domain.`);
     }
-    return this.adapter.literals.decimal(canonical, {
+    return this.#a.literals.decimal(canonical, {
       precision: Math.max(domain.precision, precision),
       scale: domain.scale,
     });
   }
-  /**
-   * THE JSON NULL TRUTH TABLE and the document operator set. A JSON column's
-   * operands are documents rather than scalars, which is a storage difference,
-   * not a second semantic interpretation of the same operator.
-   *
-   * The target always names a scalar here: `lowerOperation` reaches this only
-   * when that scalar's own state is a JSON document — never for a `_count`,
-   * which has no column domain. A path with a null sentinel is refused at
-   * admission (`pathSentinelRefusal`, validation/scalars/json.ts).
-   */
   #lowerJsonOperation(predicate: BoundOperation, column: Sql): Sql {
-    const a = this.adapter;
-    const path = [
-      ...(predicate.target.kind === "column"
-        ? (predicate.target.path ?? [])
-        : []),
-    ];
-    const value = predicate.value;
-    const target = a.json.extract(column, path);
-    const text = (kind: TextMatch, member: unknown): Sql => {
-      const operand = this.#literal(member);
+    const j = this.#js;
+    const op = this.#op;
+    const path =
+      predicate.target.kind === "column" && predicate.target.path
+        ? [...predicate.target.path]
+        : [];
+    const { value, operator } = predicate;
+    const target = j.extract(column, path);
+    const eq = (left: Sql, right: unknown) => j.equals(left, j.value(right));
+    const text = (kind: TextMatch): Sql => {
+      const operand = this.#literal(value);
       return predicate.insensitive
-        ? a.operators.insensitiveText(
+        ? op.insensitiveText(
             kind,
-            a.json.foldableStringAtPath(column, path),
+            j.foldableStringAtPath(column, path),
             operand
           )
-        : a.operators[`${kind}Text`](
-            a.json.stringAtPath(column, path),
-            operand
-          );
+        : op[`${kind}Text`](j.stringAtPath(column, path), operand);
     };
-    switch (predicate.operator) {
+    switch (operator) {
       case "equals": {
         const sentinel = jsonNullKindOf(value);
         if (sentinel) {
-          const isDatabaseNull = this.#isNull(column);
-          const isJsonNull = a.json.equals(target, a.json.value(null));
-          if (sentinel === "DbNull") return isDatabaseNull;
-          if (sentinel === "JsonNull") return isJsonNull;
-          return this.#or(isDatabaseNull, isJsonNull);
+          const isDbNull = this.#isNull(column);
+          const isJNull = eq(target, null);
+          return sentinel === "DbNull"
+            ? isDbNull
+            : sentinel === "JsonNull"
+              ? isJNull
+              : this.#or(isDbNull, isJNull);
         }
-        if (value === null && path.length === 0) return this.#isNull(column);
-        return a.json.equals(target, a.json.value(value));
+        return value === null && path.length === 0
+          ? this.#isNull(column)
+          : eq(target, value);
       }
       case "lt":
       case "lte":
       case "gt":
-      case "gte": {
-        const compare = a.operators[predicate.operator];
-        if (typeof value === "number")
-          return compare(a.json.numberAtPath(column, path), this.value(value));
-        if (typeof value === "string")
-          return compare(a.json.stringAtPath(column, path), this.value(value));
-        return engineFault(
-          `JSON filter '${predicate.operator}' requires a number or string operand.`
-        );
-      }
+      case "gte":
+        if (typeof value === "number" || typeof value === "string")
+          return op[operator](
+            j[typeof value === "number" ? "numberAtPath" : "stringAtPath"](
+              column,
+              path
+            ),
+            this.#val(value)
+          );
+        return engineFault(`JSON '${operator}' needs number/string.`);
       case "string_contains":
-        return text("contains", value);
+        return text("contains");
       case "string_starts_with":
-        return text("startsWith", value);
+        return text("startsWith");
       case "string_ends_with":
-        return text("endsWith", value);
+        return text("endsWith");
       case "array_contains":
-        return a.json.contains(
-          target,
-          a.json.value(Array.isArray(value) ? value : [value])
-        );
+        return j.contains(target, j.value(isArr(value) ? value : [value]));
       case "array_starts_with":
-        return a.json.equals(
-          a.json.extract(column, [...path, "0"]),
-          a.json.value(value)
-        );
+        return eq(j.extract(column, [...path, "0"]), value);
       default:
-        // `array_ends_with`, the one operator left: the same upstream owner as
-        // the scalar operator switch above enumerates the JSON document
-        // operators once, at admission.
-        return a.json.equals(a.json.lastElement(target), a.json.value(value));
+        return eq(j.lastElement(target), value);
     }
   }
-  /** One distance expression, for filters, ordering and projection alike. */
   #distanceExpression(
     column: Sql,
     state: ScalarState,
@@ -2487,94 +2040,78 @@ export class SqlQueries extends Queries {
     servable = false
   ): Sql {
     if (state.type === "vector") {
-      if (!this.adapter.capabilities.supportsVector)
-        throw new FeatureNotSupportedError(
+      if (!this.#cap.supportsVector)
+        this.#noFeat(
           "vector",
           usage,
-          usage === "orderBy"
-            ? "vector ordering requires a pgvector-enabled PostgreSQL driver"
-            : "vector distance select requires a pgvector-enabled PostgreSQL driver"
+          `vector ${usage === "orderBy" ? "orderBy" : "distance"} requires pgvector`
         );
       const to = specification.to as number[];
       const { dimension } = state;
       if (dimension !== undefined && to.length !== dimension)
         unsupported(
-          `Vector distance ${usage} dimension mismatch for '${field}': expected ${dimension} values, received ${to.length}.`
+          `Vector '${field}' expected ${dimension}, got ${to.length}.`
         );
-      const metric = specification.metric === "cosine" ? "cosine" : "l2";
-      return this.adapter.vector[metric](
+      const vec = this.#a.vector;
+      return vec[specification.metric === "cosine" ? "cosine" : "l2"](
         column,
-        this.adapter.vector.literal(to),
+        vec.literal(to),
         usage === "orderBy" ? (servable ? "servable" : "exact") : undefined
       );
     }
     const geoPoint = this.#geoPoint(`distance ${usage}`);
     if (!geoPoint.distance)
-      throw new FeatureNotSupportedError(
+      this.#noFeat(
         "point",
         `distance ${usage}`,
-        "GeoPoint distance is not supported by this provider."
+        "GeoPoint distance unsupported."
       );
     const target = specification.to as GeoPoint;
     return geoPoint.distance(
       column,
-      geoPoint.value(this.value(target.longitude), this.value(target.latitude))
+      geoPoint.value(this.#val(target.longitude), this.#val(target.latitude))
     );
   }
   #lowerRelationPredicate(
     predicate: Extract<PreparedPredicate, { kind: "relation" }>,
     parentAlias?: string
   ): Sql {
-    if (
-      predicate.quantifier === "every" &&
-      predicate.link === undefined &&
-      !(predicate.predicate && states(predicate.predicate))
-    )
-      return this.#true();
-    const { edge, closure } = predicate;
+    const { edge, closure, quantifier: quant, predicate: body } = predicate;
+    if (quant === "every" && !predicate.link && !(body && states(body)))
+      return this.#true;
+    const pa = parentAlias ?? "";
     const childAlias = this.#rowAlias(edge.target);
-    const linkAlias = predicate.link ? this.alias() : undefined;
-    // A semijoin over a plain reference: `some`/`is` with a body, neither a
-    // walk nor a variant arm. Its `FROM` takes the semijoins among its
-    // conjuncts that read a row above it (`joins`), and it is one of those
-    // where it is a conjunct of a semijoin body and reads above that body.
+    const linkAlias = predicate.link ? this.#al() : undefined;
     const semijoin =
-      closure === undefined &&
-      predicate.predicate !== undefined &&
-      (predicate.quantifier === "some" || predicate.quantifier === "is") &&
+      !closure &&
+      body !== undefined &&
+      (quant === "some" || quant === "is") &&
       edge.kind === "reference" &&
-      edge.discriminator === undefined;
+      !edge.discriminator;
     const frame: LoweringFrame = {
-      alias: childAlias,
-      escaped: false,
-      ...(semijoin && { joins: [] }),
+      a: childAlias,
+      e: false,
+      ...(semijoin && { j: [] }),
     };
     const parent = semijoin ? this.#frames.at(-1) : undefined;
-    const joinable = parent?.joins !== undefined;
-    // The body reads above its parent where lowering it marks the parent, so
-    // the parent's own mark waits aside meanwhile.
-    const marked = parent?.escaped === true;
-    if (joinable) parent!.escaped = false;
+    const joinable = parent?.j !== undefined;
+    const marked = parent?.e === true;
+    if (joinable) parent!.e = false;
     this.#frames.push(frame);
     let nested: Sql | undefined;
-    const body = predicate.predicate;
     const enclosing: Enclosing = {};
     try {
       nested =
-        body === undefined
-          ? undefined
-          : this.#inside(enclosing, () =>
-              predicate.quantifier === "none" ||
-              predicate.quantifier === "isNot"
-                ? this.#opposite(() => this.#lowerPredicate(body, childAlias))
-                : this.#lowerPredicate(body, childAlias)
-            );
+        body &&
+        this.#inside(enclosing, () =>
+          quant === "none" || quant === "isNot"
+            ? this.#opposite(() => this.#lowerPredicate(body, childAlias))
+            : this.#lowerPredicate(body, childAlias)
+        );
     } finally {
       this.#frames.pop();
     }
     if (predicate.link) {
-      // A layer's own rule reads what it states; a caller's filter is a test
-      // of a column a direct read of it could hide.
       if (!this.#lowersLayer)
         this.domain?.refuseHiddenLinkRow(
           this,
@@ -2585,102 +2122,69 @@ export class SqlQueries extends Queries {
       const held = this.#lowerPredicate(predicate.link, linkAlias);
       nested = nested ? this.#and(nested, held) : held;
     }
+    const deeper = Boolean(body && readsRelation(body));
     if (joinable) {
-      const above = parent!.escaped;
-      parent!.escaped ||= marked;
+      const above = parent!.e;
+      parent!.e ||= marked;
       if (above) {
-        // `EXISTS (… WHERE p AND EXISTS (… WHERE q))` is `EXISTS (… JOIN …
-        // WHERE p AND q)`: the inner EXISTS is two-valued, so a conjunct
-        // that holds for one joined row holds for the outer row. Correlated
-        // past its parent, the nested EXISTS is a subplan PostgreSQL runs per
-        // outer row and parent row; joined, the outer one is one semijoin
-        // (PGlite, 200k rows: a count 864 ms to 87 ms).
-        parent!.joins!.push(
+        parent!.j!.push(
           this.#inner(
-            this.table(edge.target, childAlias),
-            this.#correlated(
-              edge,
-              parentAlias ?? "",
-              childAlias,
-              predicate.unscoped === undefined,
-              readsRelation(predicate.predicate!)
+            this.#tbl(edge.target, childAlias),
+            this.#both(
+              this.#membershipWhere(edge, childAlias, pa),
+              this.#relatedWhere(edge, childAlias, !predicate.unscoped, deeper)
             )
           ),
-          ...frame.joins!
+          ...frame.j!
         );
         return nested!;
       }
     }
     const stated = nested
-      ? [
-          predicate.quantifier === "every"
-            ? this.adapter.operators.not(nested)
-            : nested,
-        ]
+      ? [quant === "every" ? this.#not(nested) : nested]
       : [];
     const quantified = this.#quantified(predicate);
-    // What the quantifier ranges over (membership, the related domain, a
-    // walk's hops) stands negated where it does not hold (`none`, `every`,
-    // `isNot`): fewer rows there make the test hold more often.
     const range = (): Sql => {
       if (closure) {
-        // The walk is this EXISTS's OWN `WITH`, never wrapped in a derived table
-        // or a LATERAL: MySQL answers every outer row from one evaluation of a
-        // wrapped correlated recursive CTE wherever the EXISTS is not flattened.
-        // The walk owns membership and visibility; the reader joins by key.
         const { cte, cteName, walk, childColumns } = this.walk(
           edge,
-          parentAlias ?? "",
+          pa,
           closure
         );
-        const query = sql`${cte} ${this.adapter.subqueries.existsCheck(
-          sql`${this.#named(this.#escaped(cteName), walk)} ${this.#inner(
-            this.table(edge.target, childAlias),
-            this.sameRow(
-              edge.target,
-              childAlias,
-              childColumns.map((name) => this.#at(walk, name))
-            )
+        const query = sql`${cte} ${this.#existsCheck(
+          sql`${this.#aliasedIdent(cteName, walk)} ${this.#inner(
+            this.#tbl(edge.target, childAlias),
+            this.#sr(edge.target, childAlias, this.#co(walk, childColumns))
           )}${this.#attachPoint(childAlias)}`,
           this.#and(...stated)
         )}`;
-        // Admission refuses a `$row` across a recursive relation: what the
-        // walk states reads no row above the one it reaches.
         return this.#sharedWalk(
           edge,
-          parentAlias ?? "",
+          pa,
           childAlias,
           closure,
           stated,
           query,
           quantified,
-          // A walk `every` judges reaches back from the rows its predicate
-          // does not hold of: never the few its author stated.
-          closure.selective === true && predicate.quantifier !== "every"
+          closure.selective === true && quant !== "every"
         );
       }
       return this.#relationExists(
         edge,
-        parentAlias ?? "",
+        pa,
         childAlias,
-        predicate.unscoped === undefined,
+        !predicate.unscoped,
         stated,
         quantified,
         enclosing,
-        predicate.predicate !== undefined && readsRelation(predicate.predicate),
-        frame.escaped,
-        frame.joins,
+        deeper,
+        frame.e,
+        frame.j,
         linkAlias
       );
     };
-    return quantified.holds ? range() : this.#opposite(range);
+    return quantified[1] ? range() : this.#opposite(range);
   }
-  /**
-   * How `predicate`'s quantifier tests its relation's subquery: a row exists
-   * (`some`, an `is` with a body, an `isNot` without one) or none does. Of no
-   * row, `is` and `isNot` read as each other; `every` tests that no row
-   * fails its body.
-   */
   #quantified(
     predicate: Extract<PreparedPredicate, { kind: "relation" }>
   ): Quantified {
@@ -2688,51 +2192,25 @@ export class SqlQueries extends Queries {
     const holds =
       quantifier === "some" ||
       quantifier === (predicate.predicate ? "is" : "isNot");
-    return { of: this.adapter.filters[holds ? "some" : "none"], holds };
+    return [this.#fl[holds ? "some" : "none"], holds];
   }
-  /**
-   * The related domain of a relation's rows, where `scoped`. Where the filter
-   * goes on below (`deeper`), a dialect that sums nested heights adds this
-   * level's `WHERE` height to every level under it: the domain, isolated,
-   * pays its own height once, at the end of its branch
-   * (`subqueries.isolated`; ENG-6, review 2).
-   */
   #relatedWhere(
     edge: Membership,
     child: string,
     scoped: boolean,
     deeper: boolean
   ): Sql | undefined {
-    const domain = scoped ? this.domainOf(edge.target, "related") : undefined;
-    const lowered = domain && this.lowerSelector(domain, child)!;
-    return lowered && deeper
-      ? this.adapter.subqueries.isolated(lowered)
-      : lowered;
+    return scoped ? this.#relatedDomain(edge.target, child, deeper) : undefined;
   }
-  /** A joined relation's `ON`: its membership, then its related domain. */
-  #correlated(
-    edge: Membership,
-    parent: string,
+  #relatedDomain(
+    model: AnyModel,
     child: string,
-    scoped: boolean,
     deeper: boolean
-  ): Sql {
-    const member = this.#membershipWhere(edge, child, parent);
-    const related = this.#relatedWhere(edge, child, scoped, deeper);
-    return related ? this.#and(member, related) : member;
+  ): Sql | undefined {
+    const domain = this.#dm(model, "related");
+    const lowered = domain && this.#ls(domain, child);
+    return lowered && deeper ? this.#sq.isolated(lowered) : lowered;
   }
-  /**
-   * `EXISTS (SELECT 1 FROM target WHERE correlation AND stated)`: inside a
-   * statement sharing its bodies ({@link sharingBodies}), a slot the
-   * statement settles to that where the body is lowered once, and else to a
-   * test of the body's key set, `EXISTS (SELECT 1 FROM <set> WHERE set.k =
-   * parent.fk)`: a semijoin on the correlated columns, read under the same
-   * layers and values, so it takes exactly the rows the EXISTS takes. A
-   * reference edge only (a junction's and a variant's membership stay
-   * where they are), and a body that states something. A junction's
-   * membership is its join where the dialect plans that better, on
-   * PostgreSQL outside a bounded read ({@link junctionJoin}).
-   */
   #relationExists(
     edge: Membership,
     parent: string,
@@ -2746,42 +2224,34 @@ export class SqlQueries extends Queries {
     joins: readonly Sql[] = [],
     link?: string
   ): Sql {
-    const a = this.adapter;
-    const junctions = a.capabilities.joinsJunctionFilters;
-    // A `$through` condition reads the link row, so that row is joined whatever
-    // the dialect prefers: the membership's `IN` keeps it out of the body.
+    const junctions = this.#cap.joinsJunctionFilters;
     const joined =
       edge.kind === "junction" &&
       (link !== undefined ||
         junctions === true ||
-        (junctions === "unbounded" && !this.#bounded))
+        (junctions === "unbounded" &&
+          (!this.#bounded || this.#frames.length > 1)))
         ? this.#junctionJoin(edge, child, parent, link)
         : undefined;
-    const member =
-      joined?.correlation ?? this.#membershipWhere(edge, child, parent);
-    // The related domain is read in this body: a walk it holds lives where
-    // its text does.
+    const member = joined?.[1] ?? this.#membershipWhere(edge, child, parent);
     const related = this.#inside(enclosing, () =>
       this.#relatedWhere(edge, child, scoped, deeper)
     );
-    // A flag join keeps SQLite from flattening the derived table each level
-    // of a nested filter reads from on D1, adding the level's height to every
-    // level above it (a three-arm rule at 15 levels passes depth 100).
     const table =
-      joined?.from ??
-      (a.capabilities.boundsExpressionDepth === true
-        ? this.table(edge.target, child)
+      joined?.[0] ??
+      (this.#cap.boundsExpressionDepth
+        ? this.#tbl(edge.target, child)
         : this.#attached(edge.target, child));
-    const inline = quantified.of(
-      a.subqueries.existsCheck(
+    const inline = quantified[0](
+      this.#existsCheck(
         joins.length === 0 ? table : sql`${table} ${sql.join(joins, " ")}`,
-        this.#and(related ? this.#and(member, related) : member, ...stated)
+        this.#and(this.#both(member, related), ...stated)
       )
     );
     const shared = this.#shared;
     const conditions = related ? [related, ...stated] : stated;
     if (
-      shared === undefined ||
+      !shared ||
       correlatedAbove ||
       joins.length > 0 ||
       edge.kind !== "reference" ||
@@ -2789,30 +2259,23 @@ export class SqlQueries extends Queries {
       conditions.length === 0
     )
       return inline;
-    // What the key set reads of where it is lowered is read here; the rest of
-    // it is a function of these values, built when the body is stated. Where
-    // no row joins a key set, its `FROM` item has no slot: it is the table
-    // the test in place reads.
     const from =
-      shared.attach === undefined ? table : this.#attached(edge.target, child);
-    const bound = quantified.holds ? this.#setBound(edge.target, child) : [];
+      shared.a === undefined ? table : this.#attached(edge.target, child);
+    const bound = quantified[1] ? this.#setBound(edge.target, child) : [];
     const place = (held?: UnstatedBody): Sql => {
-      const query = assembleAdapterSelect(a, {
+      const query = this.#selectSql({
         columns: listed(
           edge.pairs.map((pair, index) =>
-            this.#named(
-              this.column(edge.target, pair.target, child),
-              `k${index}`
-            )
+            this.#named(this.#col(edge.target, pair.target, child), `k${index}`)
           )
         ),
         from,
         where: this.#and(...conditions, ...bound),
       });
-      const placed = this.#placed(
+      const [body, slot] = this.#placed(
         shared,
         () => sharedKey(query),
-        () => ({ query, correlated: true }),
+        () => ({ q: query, c: true }),
         inline,
         quantified,
         parent,
@@ -2821,131 +2284,88 @@ export class SqlQueries extends Queries {
         undefined,
         held
       );
-      enclosing.body = placed.body;
-      return placed.slot;
+      enclosing.b = body;
+      return slot;
     };
-    // The first body of each key set's table and key columns is not stated
-    // while it is alone: nearly every statement lowers each relation filter
-    // once and settles it in place, and its key set, its key (a read of the
-    // key set's whole text) and the test of that set were built for nothing,
-    // 2 µs of a read's 11 on PostgreSQL (2026-11-16). Only while the statement
-    // has stated no body, joins no key set and pins no table: any other body
-    // states these first ({@link placed}), in the order they were lowered, so
-    // every body has the name and the place it had.
-    if (
-      shared.byKey === undefined &&
-      shared.attach === undefined &&
-      this.#pinned === undefined
-    ) {
-      const alone = (shared.alone ??= new Map());
+    if (!(shared.k || shared.a || this.#pinned)) {
+      const alone = (shared.l ??= new Map());
       const shape = `${tableOf(edge.target)}\0${edge.pairs
-        .map((pair) => this.columnName(edge.target, pair.target))
+        .map((pair) => this.#cn(edge.target, pair.target))
         .join("\0")}`;
       if (!alone.has(shape)) {
         const slot = new SqlSlot(inline);
         const held: UnstatedBody = {
-          name: `__shared_${shared.order.length}`,
-          slots: [{ slot, inline }],
-          state: () => {
+          n: `__shared_${shared.o.length}`,
+          sl: [{ s: slot, i: inline }],
+          st: () => {
             place(held);
           },
         };
         alone.set(shape, held);
-        shared.order.push(held);
+        shared.o.push(held);
         return slot;
       }
     }
     return place();
   }
-  /**
-   * A place the statement reads a shared body at: the body `keyed` names,
-   * stated once (`state`, where it is new), and the slot the statement
-   * settles to `inline`, or to a test of the body as `quantified` reads it:
-   * of the keys `fields` of `model` name on `alias`, where it has keys.
-   * `held`: the place is that of a relation body lowered earlier and not
-   * stated then ({@link UnstatedBody}), whose name, slot and order it takes.
-   * Any other place first states every such body, in order: the one placed
-   * may be one of them again, and its key reads the slots it holds, each
-   * holding its test of a set once its body is stated.
-   */
   #placed(
     shared: SharedBodies,
     keyed: () => string,
-    state: (name: string) => Omit<SharedBody, "name" | "slots">,
+    state: (name: string) => Omit<SharedBody, "n" | "sl">,
     inline: Sql,
     quantified: Quantified,
     alias: string,
     model?: AnyModel,
     fields: readonly string[] = [],
-    within?: PlacedBody["within"],
+    within?: PlacedBody["w"],
     held?: UnstatedBody
-  ): { readonly body: SharedBody; readonly slot: Sql } {
-    const alone = shared.alone;
+  ): [SharedBody, Sql] {
+    const alone = shared.l;
     if (held === undefined && alone !== undefined) {
-      shared.alone = undefined;
-      for (const unstated of alone.values()) unstated.state();
+      shared.l = undefined;
+      for (const unstated of alone.values()) unstated.st();
     }
-    const byKey = (shared.byKey ??= new Map());
+    const byKey = (shared.k ??= new Map());
     const key = keyed();
     let body = byKey.get(key);
     if (body === undefined) {
-      const name = held?.name ?? `__shared_${shared.order.length}`;
-      body = { name, slots: [], ...state(name) };
+      const n = held?.n ?? `__shared_${shared.o.length}`;
+      body = { n, sl: [], ...state(n) };
       byKey.set(key, body);
-      if (held === undefined) shared.order.push(body);
-      else shared.order[shared.order.indexOf(held)] = body;
+      if (held === undefined) shared.o.push(body);
+      else shared.o[shared.o.indexOf(held)] = body;
     }
-    const { name } = body;
-    const use = quantified.of(
-      this.adapter.subqueries.existsCheck(
-        memberRead(this.adapter, name),
+    const name = body.n;
+    const use = quantified[0](
+      this.#existsCheck(
+        memberRead(this.#a, name),
         model
           ? this.#and(
               ...fields.map((field, index) =>
                 this.#eq(
-                  this.column(model, field, alias),
+                  this.#col(model, field, alias),
                   this.#at(name, `k${index}`)
                 )
               )
             )
-          : this.#true()
+          : this.#true
       )
     );
-    // A body's key reads the slots it holds as they stand: a stated body's
-    // slot holds its test of the set until the statement settles it.
-    const slot = held?.slots[0].slot ?? new SqlSlot(use);
+    const slot = held?.sl[0].s ?? new SqlSlot(use);
     if (held !== undefined) slot.settle(use);
-    body.slots.push({
-      slot,
-      inline,
-      use,
-      test: {
-        alias,
-        columns: model
-          ? fields.map((field) => this.columnName(model, field))
-          : [],
-        holds: quantified.holds,
+    body.sl.push({
+      s: slot,
+      i: inline,
+      u: use,
+      t: {
+        a: alias,
+        c: model ? fields.map((field) => this.#cn(model, field)) : [],
+        h: quantified[1],
       },
-      within,
+      w: within,
     });
-    return { body, slot };
+    return [body, slot];
   }
-  /**
-   * A recursive filter's walk from `parent`, `inline`, inside a statement
-   * sharing its bodies: a slot the statement settles to `inline` where the
-   * walk is lowered once, and else to a test of its REACHING SET, `EXISTS
-   * (SELECT 1 FROM <set> WHERE set.k = parent.key)`. Equal walks (the same
-   * text once aliases are renumbered, and the same values: the same edge,
-   * range, related domain and `stated`) share one set ({@link sharedKey}).
-   * The set holds the key of every stored row from which the walk reaches a
-   * row `stated` holds of ({@link reachingSet}), so it answers for `parent`
-   * where `parent` reads the stored row ({@link rows}) or the walk's first
-   * hop reads only its key: elsewhere (a produced row's new value, a masked
-   * window) the walk keeps its place, as it does on a dialect bounding
-   * recursion iterations, whose walks stay as they were. `selective`: its
-   * author stated the rows it reaches back from few, which may lift it from
-   * the start ({@link sharingBodies}).
-   */
   #sharedWalk(
     edge: Membership,
     parent: string,
@@ -2958,31 +2378,29 @@ export class SqlQueries extends Queries {
   ): Sql {
     const shared = this.#shared;
     const model = edge.source;
-    const keys = this.schema.keys(model);
-    const inline = quantified.of(walk);
+    const keys = this.#ks(model);
+    const inline = quantified[0](walk);
     if (
       shared === undefined ||
-      this.adapter.capabilities.boundsRecursionIterations === true ||
+      this.#cap.boundsRecursionIterations === true ||
       !(
         this.#rows.get(parent) === model ||
         hopFieldsOf(edge).every((field) => keys.includes(field))
       )
     )
       return inline;
-    // A set a positive test reads may be bounded, one a negative test reads
-    // never is ({@link setBound}): the two, and two bounds, are not one set.
-    const bound = quantified.holds ? this.#setBound(model, child) : [];
+    const bound = quantified[1] ? this.#setBound(model, child) : [];
     const bounded = bound.length > 0;
-    const { body, slot } = this.#placed(
+    const [body, slot] = this.#placed(
       shared,
       () =>
         bounded
           ? `${sharedKey(walk)} bounded ${sharedKey(bound[0]!)}`
           : sharedKey(walk),
       (name) => ({
-        query: this.#reachingSet(name, edge, child, closure, stated, bounded),
-        correlated: false,
-        recursive: true,
+        q: this.#reachingSet(name, edge, child, closure, stated, bounded),
+        c: false,
+        r: true,
       }),
       inline,
       quantified,
@@ -2991,22 +2409,9 @@ export class SqlQueries extends Queries {
       keys,
       this.#enclosing.at(-1)
     );
-    if (selective) body.selective = true;
+    if (selective) body.sv = true;
     return slot;
   }
-  /**
-   * The two terms of a walk's reaching set `name`: the key of every stored
-   * row from which 1..`depth` hops of `edge` (every hop when `depth` is
-   * false), each into a row of the related domain, reach a row `stated`
-   * (lowered on `child`) holds of, and, where `self` holds, of every row it
-   * holds of. Read backwards from those rows: the anchor states them (at
-   * depth 0 where `self` holds; their predecessors at depth 1, each through a
-   * row of the domain, where it does not), and the recursive member adds the
-   * predecessors of each row of the set the domain takes, one depth further,
-   * below `depth`. A hidden row stops the walk below it, as forwards: it
-   * passes nothing on. `UNION` on the key (and depth, when bounded) ends
-   * every cycle and states a diamond's row once per depth.
-   */
   #reachingSet(
     name: string,
     edge: Membership,
@@ -3015,102 +2420,88 @@ export class SqlQueries extends Queries {
     stated: readonly Sql[],
     bounded: boolean
   ): Sql {
-    const a = this.adapter;
     const model = edge.source;
     const { depth, self } = closure;
-    const keys = this.schema.keys(model);
+    const keys = this.#ks(model);
     const keyColumns = keys.map((_, index) => `k${index}`);
     const depthColumn = "depth";
     const at = (value: Sql) =>
       depth === false ? [] : [this.#named(value, depthColumn)];
-    const domain = this.domainOf(edge.target, "related");
+    const domain = this.#dm(edge.target, "related");
     const related = (alias: string) =>
-      domain ? [this.lowerSelector(domain, alias)!] : [];
+      domain ? [this.#ls(domain, alias)!] : [];
     const bound = bounded
       ? (alias: string) => this.#setBound(model, alias)
       : undefined;
-    let anchor: Sql;
-    if (self)
-      anchor = assembleAdapterSelect(a, {
-        columns: listed([
-          ...this.#aliased(keyColumns, this.#rowKey(model, child)),
-          ...at(this.#cast(this.value(0), "integer")),
-        ]),
-        from: this.#attached(model, child),
-        where: this.#all([...stated, ...(bound?.(child) ?? [])]),
-      });
-    else {
-      const first = this.#predecessor(
-        edge,
-        (field) => this.column(model, field, child),
-        bound
-      );
-      anchor = assembleAdapterSelect(a, {
-        columns: listed([
-          ...this.#aliased(keyColumns, first.key),
-          ...at(this.#cast(this.value(1), "integer")),
-        ]),
-        from: sql.join([this.#attached(model, child), ...first.joins], " "),
-        where: this.#all([...related(child), ...stated]),
-      });
-    }
-    const set = this.alias();
+    const [anchorKey, anchorJoins] = self
+      ? [this.#rowKey(model, child), []]
+      : this.#predecessor(
+          edge,
+          (field) => this.#col(model, field, child),
+          bound
+        );
+    const anchor = this.#selectSql({
+      columns: listed([
+        ...this.#aliased(keyColumns, anchorKey),
+        ...at(this.#int(self ? 0 : 1)),
+      ]),
+      from: anchorJoins.length
+        ? sql.join([this.#attached(model, child), ...anchorJoins], " ")
+        : this.#attached(model, child),
+      where: this.#all(
+        self
+          ? [...stated, ...(bound?.(child) ?? [])]
+          : [...related(child), ...stated]
+      ),
+    });
+    const set = this.#al();
     const carried = (column: string) => this.#at(set, column);
-    // Every key the set states is a stored row's where its predecessors are
-    // joined rows: with no domain to read, the row is not joined again.
     const reached =
-      domain !== undefined || !this.#joinsPredecessor(edge)
-        ? this.alias()
-        : undefined;
-    const before = this.#predecessor(
+      domain || !this.#joinsPredecessor(edge) ? this.#al() : undefined;
+    const [prevKey, prevJoins] = this.#predecessor(
       edge,
       (field) =>
         reached === undefined
           ? carried(keyColumns[keys.indexOf(field)]!)
-          : this.column(model, field, reached),
+          : this.#col(model, field, reached),
       bound
     );
-    const recursive = assembleAdapterSelect(a, {
+    const recursive = this.#selectSql({
       columns: listed([
-        ...this.#aliased(keyColumns, before.key),
-        ...at(a.expressions.add(carried(depthColumn), this.value(1))),
+        ...this.#aliased(keyColumns, prevKey),
+        ...at(this.#ex.add(carried(depthColumn), this.#val(1))),
       ]),
       from: sql.join(
         [
-          this.#named(this.#escaped(name), set),
+          this.#aliasedIdent(name, set),
           ...(reached === undefined
             ? []
             : [
                 this.#inner(
-                  this.table(model, reached),
+                  this.#tbl(model, reached),
                   this.#and(
-                    this.sameRow(model, reached, keyColumns.map(carried)),
+                    this.#sr(model, reached, keyColumns.map(carried)),
                     ...related(reached)
                   )
                 ),
               ]),
-          ...before.joins,
+          ...prevJoins,
         ],
         " "
       ),
       where: this.#all(
         depth === false
           ? []
-          : [a.operators.lt(carried(depthColumn), this.value(depth))]
+          : [this.#op.lt(carried(depthColumn), this.#val(depth))]
       ),
     });
-    return a.setOperations.union(anchor, recursive);
+    return this.#a.setOperations.union(anchor, recursive);
   }
-  /**
-   * Whether the rows one hop of `edge` leads from are joined to be named
-   * ({@link predecessor}), reading nothing of the row they lead into but its
-   * key: then each names a stored row.
-   */
   #joinsPredecessor(edge: Membership): boolean {
-    const keys = this.schema.keys(edge.source);
+    const keys = this.#ks(edge.source);
     if (edge.kind !== "reference")
       return (
-        !this.#covers(
+        !covers(
           edge.sourceSide.members.map((member) => member.referencedField),
           keys
         ) &&
@@ -3120,160 +2511,115 @@ export class SqlQueries extends Queries {
       );
     return (
       edge.discriminator === undefined &&
-      !this.#covers(
+      !covers(
         edge.pairs.map((pair) => pair.source),
         keys
       ) &&
       edge.pairs.every((pair) => keys.includes(pair.target))
     );
   }
-  /** Whether `fields` are exactly `keys`, in any order. */
-  #covers(fields: readonly string[], keys: readonly string[]): boolean {
-    return (
-      fields.length === keys.length &&
-      keys.every((field) => fields.includes(field))
-    );
-  }
-  /**
-   * The rows one hop of `edge` leads into `into` from, as their keys and the
-   * joins that read them: the hop's own columns where they are the key (a
-   * reference's target columns, a junction's source columns), and else the
-   * row joined by its membership. A key read from a column names a row that
-   * may not exist; it then passes nothing on and matches no row.
-   */
   #predecessor(
     edge: Membership,
     into: CarriedRow,
     bound?: (row: string) => readonly Sql[]
-  ): { readonly key: readonly Sql[]; readonly joins: readonly Sql[] } {
+  ): [readonly Sql[], readonly Sql[]] {
     const model = edge.source;
-    const keys = this.schema.keys(model);
+    const keys = this.#ks(model);
     if (edge.kind === "reference") {
       const sources = edge.pairs.map((pair) => pair.source);
-      // A bounded walk joins the row its bound reads.
-      if (
-        bound === undefined &&
-        edge.discriminator === undefined &&
-        this.#covers(sources, keys)
-      )
-        return {
-          key: keys.map((field) =>
-            into(edge.pairs[sources.indexOf(field)]!.target)
-          ),
-          joins: [],
-        };
-      const row = this.alias();
+      if (!(bound || edge.discriminator) && covers(sources, keys))
+        return [
+          keys.map((field) => into(edge.pairs[sources.indexOf(field)]!.target)),
+          [],
+        ];
+      const row = this.#al();
       const arm = edge.discriminator;
-      return {
-        key: this.#rowKey(model, row),
-        joins: [
+      return [
+        this.#rowKey(model, row),
+        [
           this.#inner(
-            this.table(model, row),
+            this.#tbl(model, row),
             this.#and(
-              ...(arm === undefined
-                ? []
-                : [
+              ...(arm
+                ? [
                     this.#eq(
                       arm.side === "source"
-                        ? this.column(model, arm.field, row)
+                        ? this.#col(model, arm.field, row)
                         : into(arm.field),
-                      this.value(arm.value)
+                      this.#val(arm.value)
                     ),
-                  ]),
+                  ]
+                : []),
               ...edge.pairs.map((pair) =>
-                this.#eq(
-                  this.column(model, pair.source, row),
-                  into(pair.target)
-                )
+                this.#eq(this.#col(model, pair.source, row), into(pair.target))
               ),
               ...(bound?.(row) ?? [])
             )
           ),
         ],
-      };
+      ];
     }
-    const link = this.alias();
+    const link = this.#al();
     const linked = this.#inner(
       this.#tableNamed(edge.table, link),
-      this.#side(edge, "targetSide", link, into, true)
+      this.#side(edge, edge.targetSide, link, into, true)
     );
     const referenced = edge.sourceSide.members.map(
       (member) => member.referencedField
     );
-    if (bound === undefined && this.#covers(referenced, keys))
-      return {
-        key: keys.map((field) =>
+    if (!bound && covers(referenced, keys))
+      return [
+        keys.map((field) =>
           this.#at(
             link,
             edge.sourceSide.members[referenced.indexOf(field)]!.junctionField
           )
         ),
-        joins: [linked],
-      };
-    const row = this.alias();
-    return {
-      key: this.#rowKey(model, row),
-      joins: [
+        [linked],
+      ];
+    const row = this.#al();
+    return [
+      this.#rowKey(model, row),
+      [
         linked,
         this.#inner(
-          this.table(model, row),
+          this.#tbl(model, row),
           this.#and(
             ...this.junctionSideConditions(edge.sourceSide, link, row),
             ...(bound?.(row) ?? [])
           )
         ),
       ],
-    };
+    ];
   }
-  /**
-   * A relation filter's junction joined to its target, `junction INNER JOIN
-   * target ON target.key = junction.target`, and the junction's correlation to
-   * the parent row, `junction.source = parent.key`, for the EXISTS's own
-   * `WHERE`: the same rows as the target's membership in a correlated junction
-   * subquery ({@link membershipWhere}), a pair joined on equal keys being a
-   * pair the membership's `IN` admits (a NULL key matches in neither). SQLite
-   * walks it from the junction's key per parent row instead of rebuilding the
-   * membership's set for every target row (200k posts, 300k links: a
-   * tagged-post count 1,240 → 61 ms, an `every` count 2,910 → 65 ms).
-   * PostgreSQL hashes it into a semijoin: the same count on PostgreSQL 18,
-   * 479 → 7 ms, but 0.2 ms more planning, so a bounded read keeps the
-   * membership.
-   */
   #junctionJoin(
     edge: Extract<Membership, { kind: "junction" }>,
     child: string,
     parent: string,
-    link = this.alias()
-  ): { readonly from: Sql; readonly correlation: Sql } {
-    return {
-      from: sql`${this.#tableNamed(edge.table, link)} ${this.#inner(
-        this.table(edge.target, child),
+    link = this.#al()
+  ): [Sql, Sql] {
+    return [
+      sql`${this.#tableNamed(edge.table, link)} ${this.#inner(
+        this.#tbl(edge.target, child),
         this.#and(
           ...edge.targetSide.members.map((field) =>
             this.#eq(
-              this.column(edge.target, field.referencedField, child),
+              this.#col(edge.target, field.referencedField, child),
               this.#at(link, field.junctionField)
             )
           )
         )
       )}`,
-      correlation: this.#side(edge, "sourceSide", link, parent, true),
-    };
+      this.#side(edge, edge.sourceSide, link, parent, true),
+    ];
   }
-  /**
-   * `EXISTS (SELECT 1 FROM target WHERE related AND stated)`, correlated to
-   * nothing: inside a statement sharing its bodies, every occurrence with the
-   * same text and values settles to one `WITH` member holding at most one row,
-   * and each reads it as `EXISTS (SELECT 1 FROM <member>)`.
-   */
   #lowerExists(
     predicate: Extract<PreparedPredicate, { kind: "exists" }>,
     alias: string
   ): Sql {
-    const a = this.adapter;
     const { model } = predicate;
     const child = this.#rowAlias(model);
-    const frame = { alias: child, escaped: false };
+    const frame: LoweringFrame = { a: child, e: false };
     this.#frames.push(frame);
     let stated: Sql[];
     try {
@@ -3283,49 +2629,32 @@ export class SqlQueries extends Queries {
     } finally {
       this.#frames.pop();
     }
-    const domain = this.domainOf(model, "related");
-    const lowered = domain && this.lowerSelector(domain, child);
-    const related =
-      lowered && predicate.predicate && readsRelation(predicate.predicate)
-        ? a.subqueries.isolated(lowered)
-        : lowered;
-    const conditions = related ? [related, ...stated] : stated;
-    const where =
-      conditions.length === 0 ? this.#true() : this.#and(...conditions);
-    const inline = a.subqueries.existsCheck(
-      this.#attached(model, child),
-      where
+    const related = this.#relatedDomain(
+      model,
+      child,
+      Boolean(predicate.predicate && readsRelation(predicate.predicate))
     );
+    const where =
+      this.#all(related ? [related, ...stated] : stated) ?? this.#true;
+    const inline = this.#existsCheck(this.#attached(model, child), where);
     const shared = this.#shared;
-    // Correlated to a row above it: written where it is.
-    if (shared === undefined || frame.escaped) return a.filters.some(inline);
-    const query = assembleAdapterSelect(a, {
+    const some = this.#fl.some;
+    if (shared === undefined || frame.e) return some(inline);
+    const query = this.#selectSql({
       columns: sql`1`,
       from: this.#attached(model, child),
       where,
-      limit: this.value(1),
+      limit: this.#val(1),
     });
     return this.#placed(
       shared,
       () => sharedKey(query),
-      () => ({ query, correlated: false }),
-      a.filters.some(inline),
-      { of: (read) => a.filters.some(read), holds: true },
+      () => ({ q: query, c: false }),
+      some(inline),
+      [some, true],
       alias
-    ).slot;
+    )[1];
   }
-  /**
-   * Does the PARENT row claim a membership in this arm?
-   *
-   * A variant ROW carrier stores the claim on the parent itself — a
-   * discriminator naming the arm and a reference to the row — so "linked" is
-   * answerable without reading the target at all. That is what separates an
-   * EMPTY slot (no claim) from an ORPHANED one (a claim whose row is gone),
-   * which the target subquery alone reports identically as `null`.
-   *
-   * `undefined` where the claim is not the parent's to make: the membership is
-   * then the child's or a junction's, and this owner says nothing about it.
-   */
   #parentClaimsArm(edge: Membership, parentAlias: string): Sql | undefined {
     if (
       edge.kind !== "reference" ||
@@ -3335,16 +2664,15 @@ export class SqlQueries extends Queries {
       return undefined;
     return this.#and(
       this.#eq(
-        this.column(edge.source, edge.discriminator.field, parentAlias),
-        this.value(edge.discriminator.value)
+        this.#col(edge.source, edge.discriminator.field, parentAlias),
+        this.#val(edge.discriminator.value)
       ),
       ...edge.pairs.map((pair) =>
-        this.#isNotNull(this.column(edge.source, pair.source, parentAlias))
+        this.#isNotNull(this.#col(edge.source, pair.source, parentAlias))
       )
     );
   }
-  /** The one join of a relation to its parent, under the {@link related} domain. */
-  correlation(
+  #correlation(
     edge: Membership,
     parent: string | CarriedRow,
     target: string,
@@ -3353,25 +2681,11 @@ export class SqlQueries extends Queries {
     const member = this.#membershipWhere(edge, target, parent);
     return scoped ? this.#related(edge, target, member) : member;
   }
-  /**
-   * The one place the related domain enters a relation read, conjoined to the
-   * `member` condition that reached `target`: outside any quantifier's
-   * negation, so `every`, `none` and a negated count read "every VISIBLE
-   * member", and on every edge, so a to-one projection, `is`/`isNot`, a to-one
-   * order term and an upward recursion read a hidden target as an absent one.
-   */
   #related(edge: Membership, target: string, member: Sql): Sql {
-    const domain = this.domainOf(edge.target, "related");
-    if (domain === undefined) return member;
-    return this.#and(member, this.lowerSelector(domain, target)!);
+    const domain = this.#dm(edge.target, "related");
+    return this.#both(member, domain && this.#ls(domain, target));
   }
-  /** `held` locks the links a junction's membership is read from, where the provider can. */
-  memberWhere(
-    edge: Membership,
-    parent: Input,
-    alias: string,
-    held = false
-  ): Sql {
+  memWhere(edge: Membership, parent: Input, alias: string, held = false): Sql {
     return this.#membershipWhere(edge, alias, parent, held);
   }
   #membershipWhere(
@@ -3381,11 +2695,10 @@ export class SqlQueries extends Queries {
     held = false
   ): Sql {
     if (edge.kind === "reference") {
-      // The source row's own column, where the source is a row and not values.
       const given = typeof source === "object" ? source : undefined;
       const read =
         typeof source === "string"
-          ? (field: string) => this.column(edge.source, field, source)
+          ? (field: string) => this.#col(edge.source, field, source)
           : typeof source === "function"
             ? source
             : undefined;
@@ -3396,9 +2709,9 @@ export class SqlQueries extends Queries {
                 edge.discriminator.side === "source"
                   ? read
                     ? read(edge.discriminator.field)
-                    : this.value(given![edge.discriminator.field])
-                  : this.column(edge.target, edge.discriminator.field, target),
-                this.value(edge.discriminator.value)
+                    : this.#val(given![edge.discriminator.field])
+                  : this.#col(edge.target, edge.discriminator.field, target),
+                this.#val(edge.discriminator.value)
               ),
             ]
           : []),
@@ -3406,22 +2719,20 @@ export class SqlQueries extends Queries {
           read
             ? this.#eq(
                 read(pair.source),
-                this.column(edge.target, pair.target, target)
+                this.#col(edge.target, pair.target, target)
               )
             : this.#eq(
-                this.column(edge.target, pair.target, target),
-                this.fieldValue(edge.target, pair.target, given![pair.source])
+                this.#col(edge.target, pair.target, target),
+                this.#fv(edge.target, pair.target, given![pair.source])
               )
         )
       );
     }
-    const junction = this.alias();
-    // Membership first: the index on the source side finds the small target
-    // worklist before the provider visits those target identities.
-    return this.adapter.operators.in(
+    const junction = this.#al();
+    return this.#op.in(
       rowValue(
         edge.targetSide.members.map((field) =>
-          this.column(edge.target, field.referencedField, target)
+          this.#col(edge.target, field.referencedField, target)
         )
       ),
       this.#scalar({
@@ -3431,30 +2742,26 @@ export class SqlQueries extends Queries {
           )
         ),
         from: this.#tableNamed(edge.table, junction),
-        where: this.#side(edge, "sourceSide", junction, source, true),
+        where: this.#side(edge, edge.sourceSide, junction, source, true),
         forUpdate: held,
       })
     );
   }
   #lowerOrder(terms: readonly OrderTerm[]): Sql | undefined {
     if (terms.length === 0) return undefined;
-    const a = this.adapter;
+    const ob = this.#ob;
     return listed(
       terms.map((term) => {
-        const direction = term.descending ? "desc" : "asc";
-        if (!term.nullable || term.nulls === undefined)
-          return a.orderBy[direction](term.expression);
-        return term.nulls === "first"
-          ? a.orderBy.nullsFirst(term.expression, direction)
-          : a.orderBy.nullsLast(term.expression, direction);
+        const direction = term.d ? "desc" : "asc";
+        return term.b
+          ? ob[term.n === "first" ? "nullsFirst" : "nullsLast"](
+              term.e,
+              direction
+            )
+          : ob[direction](term.e);
       })
     );
   }
-  /**
-   * One order owner. A scalar key, a to-one relation path, a collection
-   * `_count`, a distance and a grouped aggregate are all sort keys; only a
-   * direct scalar key can also serve as a cursor's total order.
-   */
   #orderTerms(
     model: AnyModel,
     input: Arguments["orderBy"],
@@ -3466,7 +2773,7 @@ export class SqlQueries extends Queries {
     if (!input) return [];
     const terms: OrderTerm[] = [];
     for (const order of entries(input)) {
-      for (const field of Object.keys(order)) {
+      for (const field of objKeys(order)) {
         const direction = order[field];
         if (direction === undefined) continue;
         if (
@@ -3489,13 +2796,6 @@ export class SqlQueries extends Queries {
     }
     return terms;
   }
-  /**
-   * A collection orders by how many rows it reaches — the projection's own
-   * count owner, a variant carrier's summed arms included — or by ONE
-   * aggregate of one field of those rows, as `groupBy` orders by one of its
-   * own: a correlated scalar subquery per sort key, which a widened `_sum`
-   * needs two of where the adapter states its exact order so (`splitSum`).
-   */
   #collectionOrder(
     model: AnyModel,
     field: string,
@@ -3504,11 +2804,10 @@ export class SqlQueries extends Queries {
     terms: OrderTerm[]
   ): void {
     const { edges } = this.countedMemberships(model, field);
-    // Admission names one key: `_count`, or one aggregate of one field.
-    const [aggregate, members] = Object.entries(specification)[0] ?? [];
+    const [aggregate, members] = objEntries(specification)[0] ?? [];
     if (aggregate === undefined || aggregate === "_count") {
       terms.push(
-        this.#sortKey(
+        sortKey(
           this.#correlatedCount(edges, undefined, alias),
           members === "desc",
           undefined,
@@ -3517,32 +2816,30 @@ export class SqlQueries extends Queries {
       );
       return;
     }
-    // Only an ordinary relation admits a value aggregate: one membership.
     const edge = edges[0]!;
-    const [name, direction] = Object.entries(members as Input)[0]!;
+    const [name, direction] = objEntries(members as Input)[0]!;
     const { sort, nulls } =
       typeof direction === "string"
         ? { sort: direction, nulls: undefined }
         : (direction as Input);
-    const childAlias = this.alias();
-    const scalar = this.scalar(edge.target, name);
+    const childAlias = this.#al();
+    const scalar = this.#sc(edge.target, name);
     const keys = (aggregate === "_sum" &&
       this.#splitSumSql(scalar, this.#preparedColumn(scalar, childAlias))
         ?.order) || [
       this.#aggregateExpression(aggregate as Aggregate, scalar, childAlias),
     ];
-    const where = this.correlation(edge, alias, childAlias);
+    const where = this.#correlation(edge, alias, childAlias);
     for (const key of keys)
       terms.push(
-        this.#sortKey(
+        sortKey(
           this.#scalar({
             columns: key,
-            from: this.table(edge.target, childAlias),
+            from: this.#tbl(edge.target, childAlias),
             where,
           }),
           sort === "desc",
           nulls as "first" | "last" | undefined,
-          // An aggregate over no row is NULL.
           true
         )
       );
@@ -3564,62 +2861,42 @@ export class SqlQueries extends Queries {
         alias,
         joins
       );
-    const physical = this.physical(model, field);
+    const physical = this.#ph(model, field);
     const state = physical.state;
     const column = this.#operand(model, field, alias);
     const nullable = physical.nullable || this.#gatedHere(model, field);
-    if (direction !== "asc" && direction !== "desc") {
-      const specification = direction as Input;
-      if (specification._distance !== undefined) {
-        // A cursor's eligibility is a fact about the REQUEST; a provider's
-        // vector support is a fact about the PROVIDER. Classifying the order
-        // first is what keeps `page`'s sentence the answer on a driver that
-        // happens not to support vectors — `distanceExpression` consults the
-        // capability while it BUILDS, so it would otherwise pre-empt it.
-        if (cursored) unsupported(CURSOR_ORDER_REFUSAL);
-        const distance = specification._distance as Input;
-        const point = state.type === "point";
-        return this.#sortKey(
-          this.#distanceExpression(
-            column,
-            state,
-            field,
-            distance,
-            "orderBy",
-            servable
-          ),
-          distance.sort === "desc",
-          point ? "last" : undefined,
-          point,
-          undefined,
-          point ? true : undefined
-        );
-      }
-      return this.#sortKey(
-        column,
-        specification.sort === "desc",
-        specification.nulls as "first" | "last" | undefined,
-        nullable,
-        field
+    const spec =
+      direction === "asc" || direction === "desc"
+        ? undefined
+        : (direction as Input);
+    if (spec?._distance !== undefined) {
+      if (cursored) unsupported(CURSOR_ORDER_REFUSAL);
+      const distance = spec._distance as Input;
+      const point = state.type === "point";
+      return sortKey(
+        this.#distanceExpression(
+          column,
+          state,
+          field,
+          distance,
+          "orderBy",
+          servable
+        ),
+        distance.sort === "desc",
+        point ? "last" : undefined,
+        point,
+        undefined,
+        point ? true : undefined
       );
     }
-    return this.#sortKey(
+    return sortKey(
       column,
-      direction === "desc",
-      undefined,
+      (spec ? spec.sort : direction) === "desc",
+      spec?.nulls as "first" | "last" | undefined,
       nullable,
       field
     );
   }
-  /**
-   * A to-one path is one value of the related row; a collection orders in
-   * {@link #collectionOrder}, which no to-one path reaches (admission refuses a
-   * to-many hop). Where the page takes joins and the edge reaches at most one row
-   * by a key ({@link #joinsOnce}), the row is LEFT JOINed once per path, its
-   * related domain in the ON clause so a parent whose row is hidden or absent
-   * stays with NULL, and a deeper hop chains off the joined alias. Otherwise
-   * it is a correlated scalar subquery, whose inner hops stay inside it.
-   */
   #relationOrderTerm(
     model: AnyModel,
     field: string,
@@ -3627,19 +2904,18 @@ export class SqlQueries extends Queries {
     alias: string,
     joins?: OrderJoins
   ): OrderTerm {
-    const a = this.adapter;
     const edge = bindMembership(this.schema, model, field);
-    const [nested] = Object.entries(specification);
-    if (joins && this.#joinsOnce(edge)) {
+    const [nested] = objEntries(specification);
+    if (joins && joinsOnce(edge)) {
       const path = `${alias}.${field}`;
-      let joined = joins.aliases.get(path);
+      let joined = joins[0].get(path);
       if (joined === undefined) {
-        joined = this.alias();
-        joins.aliases.set(path, joined);
-        joins.joins.push(
-          a.joins.left(
-            this.table(edge.target, joined),
-            this.correlation(edge, alias, joined)
+        joined = this.#al();
+        joins[0].set(path, joined);
+        joins[1].push(
+          this.#jn.left(
+            this.#tbl(edge.target, joined),
+            this.#correlation(edge, alias, joined)
           )
         );
       }
@@ -3651,76 +2927,28 @@ export class SqlQueries extends Queries {
         false,
         joins
       );
-      return this.#sortKey(term.expression, term.descending, term.nulls, true);
+      return sortKey(term.e, term.d, term.n, true);
     }
-    const childAlias = this.alias();
-    const correlation = this.correlation(edge, alias, childAlias);
+    const childAlias = this.#al();
+    const correlation = this.#correlation(edge, alias, childAlias);
     const inner = this.#orderTerm(
       edge.target,
       nested![0],
       nested![1],
       childAlias
     );
-    const value = assembleAdapterSelect(a, {
-      columns: inner.expression,
-      from: this.table(edge.target, childAlias),
-      where: correlation,
-      limit: this.value(1),
-    });
-    return this.#sortKey(
-      a.subqueries.scalar(value),
-      inner.descending,
-      inner.nulls,
+    return sortKey(
+      this.#scalar({
+        columns: inner.e,
+        from: this.#tbl(edge.target, childAlias),
+        where: correlation,
+        limit: this.#val(1),
+      }),
+      inner.d,
+      inner.n,
       true
     );
   }
-  /**
-   * A join keeps one row per parent only where the resolver proves the
-   * correlated key unique on the target: the parent holds the key, which
-   * references a target key, or the target holds it under a unique key. A
-   * junction or a variant carrier has no such proof.
-   */
-  #joinsOnce(edge: Membership): boolean {
-    const resolved = edge.scope.edge;
-    return (
-      edge.kind === "reference" &&
-      resolved.kind === "foreignKey" &&
-      (edge.owner === "source" || resolved.unique)
-    );
-  }
-  #sortKey(
-    expression: Sql,
-    descending: boolean,
-    nulls: "first" | "last" | undefined,
-    nullable: boolean,
-    field?: string,
-    expressionNulls?: true
-  ): OrderTerm {
-    return {
-      expression,
-      descending,
-      nulls: nulls ?? (descending ? "first" : "last"),
-      expressionNulls,
-      nullable,
-      field,
-    };
-  }
-  #reverseOrder(terms: readonly OrderTerm[]): OrderTerm[] {
-    return terms.map((term) => ({
-      ...term,
-      descending: !term.descending,
-      nulls:
-        term.nulls === undefined || term.expressionNulls
-          ? term.nulls
-          : term.nulls === "first"
-            ? ("last" as const)
-            : ("first" as const),
-    }));
-  }
-  /**
-   * One page owner: the root read and every nested node use it, so a nested
-   * window is the ordinary page operator inside its parent's correlation.
-   */
   #page(
     model: AnyModel,
     args: Pick<
@@ -3734,9 +2962,7 @@ export class SqlQueries extends Queries {
   ): Page {
     const backward = args.take !== undefined && args.take < 0;
     const cursored = args.cursor !== undefined;
-    const joins: OrderJoins | undefined = joined
-      ? { aliases: new Map(), joins: [] }
-      : undefined;
+    const joins: OrderJoins | undefined = joined ? [new Map(), []] : undefined;
     const requested = this.#orderTerms(
       model,
       args.orderBy,
@@ -3745,103 +2971,57 @@ export class SqlQueries extends Queries {
       joins,
       approximate
     );
-    const total = this.#totalOrder(model, requested, args.cursor, alias);
-    // The single raise point for every other non-scalar key: a relation term
-    // builds with `field: undefined` and is classified here.
-    if (cursored && requested.some((term) => term.field === undefined))
+    const terms =
+      getModelKeyCatalog(model).rowKey === undefined && !args.cursor
+        ? [...requested]
+        : this.#completeOrder(
+            model,
+            requested,
+            alias,
+            args.cursor ? objKeys(identityEntries(model, args.cursor)) : []
+          );
+    if (cursored && requested.some((term) => term.f === undefined))
       unsupported(CURSOR_ORDER_REFUSAL);
-    const terms = total ?? requested;
-    const presented = backward ? this.#reverseOrder(terms) : terms;
+    const presented = backward ? reverseOrder(terms) : terms;
     const distinct = (args.distinct?.length ?? 0) > 0;
     return {
-      orderBy: this.#lowerOrder(presented),
-      joins: joins?.joins.length ? joins.joins : undefined,
-      distinctOrderBy:
-        backward && distinct ? this.#lowerOrder(terms) : undefined,
-      distinctOrder:
+      o: this.#lowerOrder(presented),
+      j: joins?.[1].length ? joins[1] : undefined,
+      do: backward && distinct ? this.#lowerOrder(terms) : undefined,
+      dr:
         distinct && terms.length > 0
           ? this.#distinctOrder(terms, presented)
           : undefined,
-      limit:
-        args.take === undefined ? undefined : this.value(Math.abs(args.take)),
-      offset: args.skip === undefined ? undefined : this.value(args.skip),
-      cursor:
+      l: args.take === undefined ? undefined : this.#val(Math.abs(args.take)),
+      f: args.skip === undefined ? undefined : this.#val(args.skip),
+      c:
         args.cursor === undefined
           ? undefined
-          : this.#cursorCondition(
-              model,
-              backward ? this.#reverseOrder(total!) : total!,
-              args.cursor,
-              purpose
-            ),
-      distinct: args.distinct?.length
+          : this.#cursorCondition(model, presented, args.cursor, purpose),
+      d: args.distinct?.length
         ? listed(
             args.distinct.map((field) => this.#operand(model, field, alias))
           )
         : undefined,
+      s: requested.every((term) => term.f !== undefined),
     };
   }
-  /**
-   * A distinct page's order read from its own rows: each term projected once
-   * as `_ordN` beside the window that picks each group's representative, and
-   * the presented order over those columns. The emulation's outer `ORDER BY`
-   * reads them, so one window (`_rn`) does the work a second one ranking every
-   * row (`_ord`) did: one sort fewer (200k rows: PGlite 273 → 127 ms, SQLite
-   * 253 → 121 ms). `presented` is `terms`, reversed where the page is.
-   */
   #distinctOrder(
     terms: readonly OrderTerm[],
     presented: readonly OrderTerm[]
   ): QueryParts["distinctOrder"] {
     return {
       keys: listed(
-        terms.map((term, index) => this.#named(term.expression, `_ord${index}`))
+        terms.map((term, index) => this.#named(term.e, `_ord${index}`))
       ),
       orderBy: this.#lowerOrder(
         presented.map((term, index) => ({
           ...term,
-          expression: this.#escaped(`_ord${index}`),
+          e: this.#escaped(`_ord${index}`),
         }))
       )!,
     };
   }
-  /** A windowed read needs a deterministic total order, not just the caller's. */
-  #totalOrder(
-    model: AnyModel,
-    requested: readonly OrderTerm[],
-    cursor: Input | undefined,
-    alias: string
-  ): OrderTerm[] {
-    if (getModelKeyCatalog(model).rowKey === undefined && cursor === undefined)
-      return [...requested];
-    const terms = this.#completeOrder(
-      model,
-      requested,
-      alias,
-      cursor ? Object.keys(this.#identityEntries(model, cursor)) : []
-    );
-    // Fill the owned completed array directly. Nullable keys need an explicit
-    // placement, and cursor comparisons consume the complete term descriptors;
-    // ordinary non-nullable ordering does not use a null placement.
-    for (let index = 0; index < terms.length; index++) {
-      const term = terms[index]!;
-      if (term.nulls === undefined && (term.nullable || cursor !== undefined)) {
-        terms[index] = {
-          ...term,
-          nulls: term.descending ? "first" : "last",
-        };
-      }
-    }
-    return terms;
-  }
-  /**
-   * The caller's terms completed by the model's identity: the ONE complete-key
-   * tie-break. A windowed page and a recursive sibling order both need a
-   * deterministic order and both read it here, so equal sort keys break the
-   * same way wherever one parent's rows are ordered — a second spelling (the
-   * row key in constraint order) ordered the same tied siblings differently
-   * under recursion than under the ordinary window.
-   */
   #completeOrder(
     model: AnyModel,
     requested: readonly OrderTerm[],
@@ -3850,18 +3030,16 @@ export class SqlQueries extends Queries {
   ): OrderTerm[] {
     const terms = [...requested];
     const ordered = new Set<string>();
-    for (const term of terms) {
-      if (term.field !== undefined) ordered.add(term.field);
-    }
+    for (const term of terms) if (term.f !== undefined) ordered.add(term.f);
     const identity = this.keyOrder(model);
     const completion =
       cursorFields.length === 0 ? identity : [...identity, ...cursorFields];
     for (const field of completion) {
       if (ordered.has(field)) continue;
       ordered.add(field);
-      const physical = this.physical(model, field);
+      const physical = this.#ph(model, field);
       terms.push(
-        this.#sortKey(
+        sortKey(
           this.#operand(model, field, alias),
           false,
           "last",
@@ -3872,127 +3050,86 @@ export class SqlQueries extends Queries {
     }
     return terms;
   }
-  /** A strict unique selector's exact field values, compound keys expanded. */
-  #identityEntries(model: AnyModel, input: Input): Input {
-    const identity: Input = {};
-    for (const [name, value] of Object.entries(input)) {
-      const key = findAddressableKey(model, name);
-      if (key?.name)
-        for (const field of key.fields)
-          identity[field] = (value as Input)[field];
-      else identity[name] = value;
-    }
-    return identity;
-  }
-  /**
-   * One null-aware lexicographic window against the cursor row. Where every
-   * key is NOT NULL and shares a direction the same meaning is spelled as a
-   * row-value comparison, which a planner can turn into a range seek; any
-   * other window with a NOT NULL leading key states that key's bound beside
-   * it, so the seek survives mixed directions and nullable later keys.
-   */
   #cursorCondition(
     model: AnyModel,
     order: readonly OrderTerm[],
     cursor: Input,
     purpose: RowPurpose | undefined
   ): Sql {
-    const a = this.adapter;
-    const identity = this.#identityEntries(model, cursor);
-    const sourceAlias = this.alias();
-    // The anchor is a candidate like any other: a hidden one is a missing one.
-    const scope = purpose && this.domainOf(model, purpose);
+    const op = this.#op;
+    const identity = identityEntries(model, cursor);
+    const sourceAlias = this.#al();
+    const scope = purpose && this.#dm(model, purpose);
     const where = this.#and(
-      ...(scope ? [this.lowerSelector(scope, sourceAlias)!] : []),
-      ...Object.entries(identity).map(([field, value]) => {
+      ...(scope ? [this.#ls(scope, sourceAlias)!] : []),
+      ...objEntries(identity).map(([field, value]) => {
         if (value === null)
-          engineFault(
-            `Cursor field '${field}' cannot be null. Cursor must point to a specific record.`
-          );
+          engineFault(`Cursor field '${field}' cannot be null.`);
         return this.#eq(
           this.#operand(model, field, sourceAlias),
-          this.fieldValue(model, field, value)
+          this.#fv(model, field, value)
         );
       })
     );
-    const descending = order[0]!.descending;
-    const sargable = order.every(
-      (term) => !term.nullable && term.descending === descending
-    );
+    const descending = order[0]!.d;
     const cursorRow = (columns: Sql[]) =>
-      assembleAdapterSelect(a, {
+      this.#selectSql({
         columns: listed(columns),
-        from: this.table(model, sourceAlias),
+        from: this.#tbl(model, sourceAlias),
         where,
-        limit: this.value(1),
+        limit: this.#val(1),
       });
     const keyColumns = order.map((term) =>
-      this.#operand(model, term.field!, sourceAlias)
+      this.#operand(model, term.f!, sourceAlias)
     );
-    if (sargable)
-      return (descending ? a.operators.lte : a.operators.gte)(
-        rowValue(order.map((term) => term.expression)),
-        a.subqueries.scalar(cursorRow(keyColumns))
+    const cmp = (desc: boolean, l: Sql, r: Sql) =>
+      op[desc ? "lte" : "gte"](l, this.#sq.scalar(r));
+    if (order.every((term) => !term.b && term.d === descending))
+      return cmp(
+        descending,
+        rowValue(order.map((term) => term.e)),
+        cursorRow(keyColumns)
       );
-    const cursorAlias = this.alias();
+    const cursorAlias = this.#al();
     const carrier = (index: number) => `${CURSOR_CARRIER_PREFIX}${index}`;
     const derived = cursorRow(
       keyColumns.map((column, index) => this.#named(column, carrier(index)))
     );
-    const comparisons = order.map((term, index) => ({
-      row: term.expression,
-      cursor: this.#at(cursorAlias, carrier(index)),
-      term,
-    }));
     const equalities: Sql[] = [];
     const afterTerms: Sql[] = [];
-    for (const { row, cursor: key, term } of comparisons) {
-      const compare = term.descending ? a.operators.lt : a.operators.gt;
-      const strict = this.#and(this.#isNotNull(row), compare(row, key));
+    for (let index = 0; index < order.length; index++) {
+      const term = order[index]!;
+      const row = term.e;
+      const key = this.#at(cursorAlias, carrier(index));
+      const rn = this.#isNull(row);
+      const rnn = this.#isNotNull(row);
+      const kn = this.#isNull(key);
+      const knn = this.#isNotNull(key);
+      const strict = this.#and(rnn, op[term.d ? "lt" : "gt"](row, key));
       afterTerms.push(
         this.#and(
           ...equalities,
-          term.nulls === "first"
-            ? this.#or(
-                this.#and(this.#isNull(key), this.#isNotNull(row)),
-                this.#and(this.#isNotNull(key), strict)
-              )
-            : this.#and(
-                this.#isNotNull(key),
-                this.#or(this.#isNull(row), strict)
-              )
+          term.n === "first"
+            ? this.#or(this.#and(kn, rnn), this.#and(knn, strict))
+            : this.#and(knn, this.#or(rn, strict))
         )
       );
       equalities.push(
-        this.#or(
-          this.#and(this.#isNull(row), this.#isNull(key)),
-          this.#and(
-            this.#isNotNull(row),
-            this.#isNotNull(key),
-            this.#eq(row, key)
-          )
-        )
+        this.#or(this.#and(rn, kn), this.#and(rnn, knn, this.#eq(row, key)))
       );
     }
     afterTerms.push(this.#and(...equalities));
-    const window = a.operators.exists(
-      assembleAdapterSelect(a, {
-        columns: this.#true(),
+    const window = op.exists(
+      this.#selectSql({
+        columns: this.#true,
         from: this.#aside(derived, cursorAlias),
         where: this.#or(...afterTerms),
       })
     );
-    // Every row after the anchor sorts at or past its NOT NULL leading key:
-    // that bound, implied by the window, is the range a planner can seek.
     const [lead] = order;
-    if (lead!.nullable) return window;
-    return this.#and(
-      (lead!.descending ? a.operators.lte : a.operators.gte)(
-        lead!.expression,
-        a.subqueries.scalar(cursorRow([keyColumns[0]!]))
-      ),
-      window
-    );
+    return lead!.b
+      ? window
+      : this.#and(cmp(lead!.d, lead!.e, cursorRow([keyColumns[0]!])), window);
   }
   /**
    * One `SELECT`, its statement sharing its relation bodies where the adapter
@@ -4026,24 +3163,8 @@ export class SqlQueries extends Queries {
     controls: SqlSelectControls
   ): Query {
     const alias = this.rootAlias();
-    if (controls.source === undefined) this.#rows.set(alias, model);
-    // The shipped owner sequence, and the reason it is stated here: when one
-    // call violates two contracts at once, the refusal the caller sees is the
-    // one whose owner runs first. `buildFind` (`operations/find-common.ts`)
-    // pages before it selects and selects before it builds the `where`, so the
-    // cursor refusal outranks a projection refusal and both outrank a `where`
-    // refusal. Nothing below reads the projection or the selector, so this is
-    // an ORDER, not a dependency (`g4/unit01-review-followup-3.md` finding K).
-    // A locking read keeps its order terms correlated: PostgreSQL refuses
-    // FOR UPDATE on the nullable side of an outer join.
-    // A unique read asks the page owner nothing: the key's total order was
-    // completed and lowered here for every `findUnique`, then left out of its
-    // statement (`unique`): 6 % of its client CPU.
-    // A bounded read may be paged first ({@link windowFirst}): the columns of
-    // its row that its order and its projection read are noted as they are
-    // lowered, the projection's first as its page lists them. Every fragment
-    // that names one is made here, whichever form a shared body's slot is
-    // settled to later; the filter's stay inside the page and are not noted.
+    const src = controls.source;
+    if (src === undefined) this.#rows.set(alias, model);
     const windowed = args.take !== undefined || args.skip !== undefined;
     const ordered = windowed ? new Set<string>() : undefined;
     const projected = windowed ? new Set<string>() : undefined;
@@ -4054,6 +3175,7 @@ export class SqlQueries extends Queries {
     let page: Page;
     let prepared: PreparedProjection;
     let bounded: boolean;
+    let canWrap: boolean;
     let projection: Sql[];
     let laterals: Sql[];
     try {
@@ -4068,19 +3190,15 @@ export class SqlQueries extends Queries {
             controls.approximate
           );
       prepared = controls.projection ?? this.prepareProjection(model, args);
-      // A locked row refuses an outer join's nullable side, a produced row is
-      // no table's, and a `distinct` emulation reads columns, not joins. A
-      // bounded page is read first and joined after ({@link windowFirst}),
-      // which a page ordered through its own joins cannot be.
-      bounded = page.limit !== undefined || page.offset !== undefined;
+      bounded = page.l !== undefined || page.f !== undefined;
+      canWrap =
+        src === undefined &&
+        !controls.forUpdate &&
+        !page.d &&
+        !(bounded && page.j);
       this.#readColumns = projected;
-      [projection, laterals] = this.#lateralScope(
-        controls.source === undefined &&
-          !controls.forUpdate &&
-          !page.distinct &&
-          !(bounded && page.joins),
-        () =>
-          this.lowerProjection(prepared, alias, controls.purpose !== undefined)
+      [projection, laterals] = this.#lateralScope(canWrap, () =>
+        this.lowerProjection(prepared, alias, controls.purpose !== undefined)
       );
     } finally {
       this.#readAlias = outerAlias;
@@ -4088,154 +3206,87 @@ export class SqlQueries extends Queries {
     }
     const given =
       controls.selector ??
-      (args.where === undefined
-        ? undefined
-        : this.prepareSelector(model, args.where, false, false));
+      (args.where === undefined ? undefined : this.#ps(model, args.where));
     const selector =
       controls.purpose === undefined
         ? given
         : this.#within(model, given, controls.purpose);
-    const filter = selector ? this.lowerSelector(selector, alias) : undefined;
+    const filter = selector ? this.#ls(selector, alias) : undefined;
     const unless =
       controls.unless &&
-      this.adapter.operators.not(
-        this.adapter.expressions.coalesce(
-          this.#opposite(() => this.lowerSelector(controls.unless!, alias)) ??
-            this.#true(),
-          this.#false()
+      this.#not(
+        this.#ex.coalesce(
+          this.#opposite(() => this.#ls(controls.unless!, alias)) ?? this.#true,
+          this.#false
         )
       );
     const columns = listed(projection);
-    const where = this.#selectWhere(
-      model,
-      alias,
-      membership,
+    const where = this.#all([
+      membership &&
+        this.#membershipWhere(membership.edge, alias, membership.parent),
       filter,
       unless,
-      page.cursor,
-      controls
-    );
+      page.c,
+      controls.identity && this.#lowerIdentity(model, controls.identity, alias),
+      typeof controls.condition === "function"
+        ? controls.condition(alias)
+        : controls.condition,
+    ]);
     const shared = this.#shared;
-    if (shared?.attach && controls.source === undefined && !controls.forUpdate)
-      shared.root ??= {
+    if (shared?.a && src === undefined && !controls.forUpdate)
+      shared.r ??= [
         alias,
-        scope:
-          laterals.length === 0
-            ? sql`${columns} ${where ?? sql.empty}`
-            : sql`${columns} ${sql.join(laterals, " ")} ${where ?? sql.empty}`,
-      };
+        sql`${columns}${sql.join(laterals, "")}${where ?? sql.empty}`,
+      ];
     const from =
-      controls.source === undefined
-        ? // FOR UPDATE refuses the nullable side of an outer join.
-          controls.forUpdate
-          ? this.table(model, alias)
+      src === undefined
+        ? controls.forUpdate
+          ? this.#tbl(model, alias)
           : this.#attached(model, alias)
-        : this.#named(this.#escaped(controls.source), alias);
-    if (bounded && laterals.length > 0)
-      return {
-        sql: this.#windowFirst(
-          alias,
-          from,
-          where,
-          page,
+        : this.#aliasedIdent(src, alias);
+    const baseCols =
+      bounded && canWrap ? [...new Set([...projected!, ...ordered!])] : [];
+    const wrapBase =
+      bounded &&
+      canWrap &&
+      baseCols.length > 0 &&
+      (laterals.length > 0 ||
+        (this.#cap.joinsToOneLaterally === true &&
+          page.s === true &&
+          prepared.fields.some(isSubqueryProjectionField)));
+    const querySql = wrapBase
+      ? this.#selectSql({
           columns,
-          laterals,
-          new Set([...projected!, ...ordered!])
-        ),
-        shape: prepared.shape,
-      };
-    return {
-      sql: assembleAdapterSelect(this.adapter, {
-        columns,
-        from,
-        joins: joined(page.joins, laterals),
-        where,
-        orderBy: page.orderBy,
-        limit: page.limit,
-        offset: page.offset,
-        forUpdate: controls.forUpdate,
-        ...(page.distinct
-          ? {
-              distinct: page.distinct,
-              distinctOrderBy: page.distinctOrderBy,
-              distinctOrder: page.distinctOrder,
-              distinctColumnAliases: prepared.fields.map((field) => field.name),
-            }
-          : {}),
-      }),
-      shape: prepared.shape,
-    };
+          from: this.#aside(
+            this.#selectSql({
+              columns: this.#baseColumns(alias, baseCols),
+              from,
+              where,
+              orderBy: page.o,
+              limit: page.l,
+              offset: page.f,
+            }),
+            alias
+          ),
+          joins: laterals,
+          orderBy: page.o,
+        })
+      : this.#selectSql({
+          columns,
+          from,
+          joins: joined(page.j, laterals),
+          where,
+          orderBy: page.o,
+          limit: page.l,
+          offset: page.f,
+          forUpdate: controls.forUpdate,
+          ...distinctParts(
+            page,
+            prepared.fields.map((field) => field.name)
+          ),
+        });
+    return { sql: querySql, shape: prepared.shape };
   }
-  /**
-   * A bounded page read first, its rows then joined to their to-one
-   * relations and ordered again: a lateral join between the sort and its
-   * bound turns PostgreSQL's top-N sort into a whole one — 300,000 posts
-   * ordered by an unindexed column, 20 with their author: 63–92 ms as
-   * subqueries, 298–332 ms joined after the sort, 27 ms joined after the page.
-   */
-  #windowFirst(
-    alias: string,
-    from: Sql,
-    where: Sql | undefined,
-    page: {
-      readonly orderBy?: Sql;
-      readonly limit?: Sql;
-      readonly offset?: Sql;
-    },
-    columns: Sql,
-    laterals: Sql[],
-    read: ReadonlySet<string>
-  ): Sql {
-    const a = this.adapter;
-    // The page lists the columns of `alias` the rest of the statement reads
-    // ({@link at}), and no other: `alias.*` would need the privilege on every
-    // column of the table, where the subqueries needed only those (a
-    // column-level grant).
-    const rows = assembleAdapterSelect(a, {
-      columns: listed([...read].map((column) => this.#at(alias, column))),
-      from,
-      where,
-      orderBy: page.orderBy,
-      limit: page.limit,
-      offset: page.offset,
-    });
-    return assembleAdapterSelect(a, {
-      columns,
-      from: this.#aside(rows, alias),
-      joins: laterals,
-      orderBy: page.orderBy,
-    });
-  }
-  /** {@link select}'s conjunction, in its order; `undefined` for none. */
-  #selectWhere(
-    model: AnyModel,
-    alias: string,
-    membership: { edge: Membership; parent: Input } | undefined,
-    filter: Sql | undefined,
-    unless: Sql | undefined,
-    cursor: Sql | undefined,
-    controls: Pick<SqlSelectControls, "condition" | "identity">
-  ): Sql | undefined {
-    const where: Sql[] = [];
-    if (membership)
-      where.push(this.memberWhere(membership.edge, membership.parent, alias));
-    if (filter) where.push(filter);
-    if (unless) where.push(unless);
-    if (cursor) where.push(cursor);
-    if (controls.identity)
-      where.push(this.lowerIdentity(model, controls.identity, alias));
-    const { condition } = controls;
-    if (condition)
-      where.push(
-        typeof condition === "function" ? condition(alias) : condition
-      );
-    return where.length === 0 ? undefined : this.#and(...where);
-  }
-  /**
-   * Every read verb is one cardinality and shape decision over the same
-   * select, projection and decoder owners, its statement sharing its
-   * relation bodies where the adapter does ({@link sharingBodies}).
-   */
   override read(
     model: AnyModel,
     operation: ReadOperation,
@@ -4256,70 +3307,45 @@ export class SqlQueries extends Queries {
     );
   }
   #read(model: AnyModel, operation: ReadOperation, args: Arguments): Read {
-    switch (operation) {
-      case "findUnique": {
-        // The one read verb whose `where` is a unique selector: its addressable
-        // entries name the row through the constraint, exactly as the shipped
-        // `buildWhereUnique` compiles them, while `findFirst`/`findMany` read
-        // the same object as a filter.
-        const query = this.select(model, args, undefined, {
-          selector:
-            args.where === undefined
-              ? undefined
-              : this.prepareSelector(model, args.where, true, false),
-          purpose: "root",
-          unique: true,
-        });
-        return {
-          query,
-          single: true,
-          value: query.shape,
-          result: firstRow,
-        };
-      }
-      case "findFirst": {
-        // A negative take selects from the end of the window: the signed unit
-        // limit flips the total order and still returns one row.
-        const take = args.take === undefined ? 1 : Math.sign(args.take);
-        const query = this.select(
-          model,
-          { ...this.#ordered(model, args), take },
-          undefined,
-          this.#candidates(operation, args)
-        );
-        return {
-          query,
-          single: true,
-          value: query.shape,
-          result: firstRow,
-        };
-      }
-      case "findMany": {
-        const backward = args.take !== undefined && args.take < 0;
-        const query = this.select(
-          model,
-          this.#ordered(model, args),
-          undefined,
-          this.#candidates(operation, args)
-        );
-        return {
-          query,
-          single: false,
-          value: rowSet(query),
-          result: backward ? reversedRows : rowIdentity,
-        };
-      }
-      default:
-        return this.#readAggregate(model, operation, args);
+    if (operation === "findUnique" || operation === "findFirst") {
+      const query =
+        operation === "findUnique"
+          ? this.#select(model, args, undefined, {
+              selector:
+                args.where === undefined
+                  ? undefined
+                  : this.#ps(model, args.where, true),
+              purpose: "root",
+              unique: true,
+            })
+          : this.#select(
+              model,
+              {
+                ...this.#ordered(model, args),
+                take: args.take === undefined ? 1 : Math.sign(args.take),
+              },
+              undefined,
+              candidatesFor(operation, args)
+            );
+      return { query, single: true, value: query.shape, result: firstRow };
     }
+    if (operation === "findMany") {
+      const backward = args.take !== undefined && args.take < 0;
+      const query = this.#select(
+        model,
+        this.#ordered(model, args),
+        undefined,
+        candidatesFor(operation, args)
+      );
+      return {
+        query,
+        single: false,
+        value: rowSet(query),
+        result: backward ? reversedRows : rowIdentity,
+      };
+    }
+    return this.#readAggregate(model, operation, args);
   }
-  /** A row read's root candidates, its order servable where it may be. */
-  #candidates(operation: ReadOperation, args: Arguments): SqlSelectControls {
-    return approximateOrder(operation, args)
-      ? { ...ROOT_CANDIDATES, approximate: true }
-      : ROOT_CANDIDATES;
-  }
-  /** Counting and aggregate reads, out of line from the row reads above. */
   #readAggregate(
     model: AnyModel,
     operation: Exclude<ReadOperation, "findUnique" | "findFirst" | "findMany">,
@@ -4327,26 +3353,16 @@ export class SqlQueries extends Queries {
   ): Read {
     switch (operation) {
       case "exist": {
-        // Existence is order-blind and `exist` admits only `where`: the
-        // filtered table itself, with no total order to sort or scan by.
-        const a = this.adapter;
         const alias = this.rootAlias();
-        const rows = assembleAdapterSelect(a, {
-          columns: a.literals.true(),
-          from: this.table(model, alias),
+        const rows = this.#selectSql({
+          columns: this.#true,
+          from: this.#tbl(model, alias),
           where: this.lowerWhere(model, args.where, alias),
         });
         const query: Query = {
-          sql: a.clauses.select(
-            a.identifiers.aliased(a.operators.exists(rows), "_count")
-          ),
+          sql: this.#selClause(this.#named(this.#op.exists(rows), "_count")),
           shape: { kind: "object", fields: { _count: BOOLEAN_LEAF } },
-          expectedRows: {
-            count: 1,
-            missing: new QueryEngineError(
-              "Provider omitted the required existence result row."
-            ),
-          },
+          expectedRows: oneRow(),
         };
         return {
           query,
@@ -4356,48 +3372,36 @@ export class SqlQueries extends Queries {
         };
       }
       case "count": {
-        const selected = args.select ? (args.select as Input) : undefined;
-        const outputs: { name: string; field?: string }[] = selected
+        const selected = args.select as Input | undefined;
+        const outputs: [string, string?][] = selected
           ? [
-              ...(selected._all ? [{ name: "_all" }] : []),
-              ...Object.keys(selected)
+              ...(selected._all ? [["_all"] as [string]] : []),
+              ...objKeys(selected)
                 .filter((field) => field !== "_all" && selected[field])
-                .map((field) => ({ name: field, field })),
+                .map((field): [string, string] => [field, field]),
             ]
-          : [{ name: "_count" }];
-        const fields = outputs.flatMap(({ field }) =>
+          : [["_count"]];
+        const fields = outputs.flatMap(([, field]) =>
           field === undefined ? [] : [field]
         );
-        const query = this.aggregated(
+        const query = this.#aggregated(
           model,
           args,
           fields,
           (alias) =>
-            outputs.map(({ name, field }): [string, Sql] => [
+            outputs.map(([name, field]): [string, Sql] => [
               name,
-              this.adapter.aggregates.count(
+              this.#aggCount(
                 field === undefined
                   ? undefined
                   : this.#operand(model, field, alias)
               ),
             ]),
-          () => ({
-            kind: "object",
-            fields: Object.fromEntries(
-              outputs.map(({ name }) => [name, COUNT_LEAF])
-            ),
-          })
+          fromEntries(outputs.map(([name]) => [name, COUNT_LEAF]))
         );
-        query.expectedRows = {
-          count: 1,
-          missing: new QueryEngineError(
-            "Provider omitted the required aggregate result row."
-          ),
-        };
+        query.expectedRows = oneRow();
         return {
           query,
-          // `count` publishes a number and `exist` a boolean: one VALUE, not one
-          // row, so neither is `single` — the row they decode is scaffolding.
           single: selected !== undefined,
           value: selected ? query.shape : COUNT_LEAF,
           result: (rows) =>
@@ -4405,14 +3409,8 @@ export class SqlQueries extends Queries {
         };
       }
       case "aggregate": {
-        const prepared = this.#prepareAggregates(model, args);
-        const query = this.aggregated(
-          model,
-          args,
-          prepared.fields,
-          (alias) => prepared.columns(alias),
-          () => ({ kind: "object", fields: prepared.fields_ })
-        );
+        const [fields, shape, columns] = this.#prepareAggregates(model, args);
+        const query = this.#aggregated(model, args, fields, columns, shape);
         return {
           query,
           single: true,
@@ -4433,26 +3431,18 @@ export class SqlQueries extends Queries {
         return unreachable(operation, "read operation");
     }
   }
-  /**
-   * One aggregate statement. Aggregates are order-blind, so only a page
-   * (`take`, `skip`, `cursor`) needs a window: the same filter, total order,
-   * cursor and page, aggregated outside it. An unpaged aggregate reads the
-   * filtered table itself, which leaves the provider its count fast path and
-   * covering indexes instead of a key-ordered scan or a sort.
-   */
-  private aggregated(
+  #aggregated(
     model: AnyModel,
     args: Arguments,
     fields: readonly string[],
     columns: (alias: string) => [string, Sql][],
-    shape: (alias: string) => Extract<Shape, { kind: "object" }>
+    shapeFields: Record<string, Shape | Leaf>
   ): Query {
     const inner = this.rootAlias();
-    // The default order only decides which rows a page holds.
     const page = this.#page(model, this.#ordered(model, args), inner, "root");
     const filter = this.lowerWhere(model, args.where, inner);
     const aggregate = (alias: string, from: Sql, where?: Sql): Query => ({
-      sql: assembleAdapterSelect(this.adapter, {
+      sql: this.#selectSql({
         columns: listed(
           columns(alias).map(([name, expression]) =>
             this.#named(expression, name)
@@ -4461,111 +3451,86 @@ export class SqlQueries extends Queries {
         from,
         where,
       }),
-      shape: shape(alias),
+      shape: { kind: "object", fields: shapeFields },
     });
-    // A read-gated model aggregates a masked window (K5): its gate lowered
-    // once per row, not once per aggregate over the field.
-    if (
-      !((page.limit ?? page.offset ?? page.cursor) || this.#gates(model)?.size)
-    )
-      return aggregate(inner, this.table(model, inner), filter);
-    const window = assembleAdapterSelect(this.adapter, {
+    if (!((page.l ?? page.f ?? page.c) || this.#gates(model)?.size))
+      return aggregate(inner, this.#tbl(model, inner), filter);
+    const window = this.#selectSql({
       columns: fields.length
         ? listed(
             [...new Set(fields)].map((field) =>
               this.#named(
                 this.#operand(model, field, inner),
-                this.columnName(model, field)
+                this.#cn(model, field)
               )
             )
           )
-        : this.#named(this.value(1), "0viborm_row"),
-      from: this.table(model, inner),
-      joins: page.joins,
-      where: this.#and(
-        ...(filter ? [filter] : []),
-        ...(page.cursor ? [page.cursor] : [])
-      ),
-      orderBy: page.orderBy,
-      limit: page.limit,
-      offset: page.offset,
+        : this.#named(this.#val(1), "0viborm_row"),
+      from: this.#tbl(model, inner),
+      joins: page.j,
+      where: this.#all([filter, page.c]),
+      orderBy: page.o,
+      limit: page.l,
+      offset: page.f,
     });
-    const outer = this.alias();
-    // The window masks its read-gated columns: the aggregate reads them as
-    // they are.
+    const outer = this.#al();
     return this.#overMasked(() => aggregate(outer, this.#aside(window, outer)));
   }
-  /** The admitted aggregate selections, as columns and as decoder leaves. */
   #prepareAggregates(
     model: AnyModel,
     args: Arguments
-  ): {
-    readonly fields: string[];
-    readonly fields_: Record<string, Shape | Leaf>;
-    columns(alias: string): [string, Sql][];
-  } {
-    const selection = this.aggregateSelection(model, args as Input);
+  ): [
+    string[],
+    Record<string, Shape | Leaf>,
+    (alias: string) => [string, Sql][],
+  ] {
+    const selection = this.aggSel(model, args as Input);
     const fields: string[] = [];
     for (const member of selection.members)
       for (const field of member.fields ?? [])
         if (field !== "_all") fields.push(field);
-    return {
+    return [
       fields,
-      fields_: selection.shape,
-      columns: (alias) => this.aggregateColumns(model, selection, alias),
-    };
+      selection.shape,
+      (alias) => this.aggCols(model, selection, alias),
+    ];
   }
-  /**
-   * Each selected aggregate as its column: `_count: true`'s row count, or the
-   * carrier of the fields it selects, members in the order its shape lists them.
-   * A view's body holds a grouped root's aggregates as flat columns instead
-   * (`raptor3/view-body.ts`).
-   */
-  protected aggregateColumns(
+  protected aggCols(
     model: AnyModel,
     { shape, members }: PreparedAggregates,
     alias: string
   ): [string, Sql][] {
-    const a = this.adapter;
     return members.map(({ name, fields }): [string, Sql] => {
-      if (fields === undefined) return [name, a.aggregates.count()];
+      if (fields === undefined) return [name, this.#aggCount()];
       const leaves = (shape[name] as Extract<Shape, { kind: "object" }>).fields;
       return [
         name,
-        this.carriedDocument(
+        this.#cd(
           fields.map((field): [string, Sql] => {
             const leaf = leaves[field] as Leaf;
             const scalar =
-              field === "_all" ? undefined : this.scalar(model, field);
-            const split = this.splitSum(leaf);
-            if (split)
-              return [
-                field,
-                a.json.array(
-                  split
-                    .sql(this.#preparedColumn(scalar!, alias))
-                    .parts.map((part) => this.#carriedValue(leaf, part))
-                ),
-              ];
+              field === "_all" ? undefined : this.#sc(model, field);
+            const split = this.spSum(leaf);
             return [
               field,
-              this.#carriedValue(
-                leaf,
-                this.#aggregateExpression(name, scalar, alias)
-              ),
+              split
+                ? this.#jArr(
+                    split
+                      .sql(this.#preparedColumn(scalar!, alias))
+                      .parts.map((part) => this.#carriedValue(leaf, part))
+                  )
+                : this.#carriedValue(
+                    leaf,
+                    this.#aggregateExpression(name, scalar, alias)
+                  ),
             ];
           })
         ),
       ];
     });
   }
-  /**
-   * A split `_sum` as `having` compares it and a grouped `orderBy` sorts it:
-   * the sum the projection publishes, not the provider's own `SUM`, which
-   * can raise or answer another number (engine-10).
-   */
   #splitSumSql(scalar: PreparedScalar, column: Sql): SplitSumSql | undefined {
-    return this.splitSum(
+    return this.spSum(
       this.aggregateLeaf(scalar.model, "_sum", scalar.field)
     )?.sql(column);
   }
@@ -4574,37 +3539,29 @@ export class SqlQueries extends Queries {
     scalar: PreparedScalar | undefined,
     alias?: string
   ): Sql {
-    const a = this.adapter;
+    const ag = this.#ag;
     const column = scalar ? this.#preparedColumn(scalar, alias) : undefined;
     const state = scalar?.physical.state;
     // biome-ignore lint/style/useDefaultSwitchClause: the Aggregate union is exhaustive; a default would be dead code.
     switch (aggregate) {
       case "_count":
-        return a.aggregates.count(column);
+        return this.#aggCount(column);
       case "_sum":
-        return (
-          this.#splitSumSql(scalar!, column!)?.value ??
-          a.aggregates.sum(column!)
-        );
+        return this.#splitSumSql(scalar!, column!)?.value ?? ag.sum(column!);
       case "_min":
-      case "_max": {
-        // Admission admits `_all` under `_count` alone, so these name a
-        // column. A compact identifier is aggregated in the spelling it
-        // TRAVELS in (`identifier.ts`); every other column is aggregated as
-        // stored.
-        const operand = aggregatedIdentifier(
-          a,
-          this.scalarShape(scalar!.model, scalar!.field).id,
-          column!
+      case "_max":
+        return ag[aggregate === "_min" ? "min" : "max"](
+          aggregatedIdentifier(
+            this.#a,
+            this.#lf(scalar!.model, scalar!.field).id,
+            column!
+          ),
+          state?.type === "boolean"
         );
-        return aggregate === "_min"
-          ? a.aggregates.min(operand, state?.type === "boolean")
-          : a.aggregates.max(operand, state?.type === "boolean");
-      }
       case "_avg":
         return state?.type === "decimal" && state.decimal
-          ? a.aggregates.decimalAvg(column!, state.decimal)
-          : a.aggregates.avg(column!);
+          ? ag.decimalAvg(column!, state.decimal)
+          : ag.avg(column!);
     }
   }
   override selectSeries(
@@ -4625,15 +3582,14 @@ export class SqlQueries extends Queries {
     const alias = this.rootAlias();
     const projection = this.lowerProjection(prepared, alias);
     const predicates = identities.map((identity) =>
-      this.lowerIdentity(model, identity, alias)
+      this.#lowerIdentity(model, identity, alias)
     );
     return {
-      sql: assembleAdapterSelect(this.adapter, {
+      sql: this.#selectSql({
         columns: listed(projection),
-        from: this.table(model, alias),
+        from: this.#tbl(model, alias),
         where: balancedOr(predicates, (arms) => this.#or(...arms)),
-        // The place of each row is a number the statement states: one it binds is text to a provider that is told no type, and ten sorts before two.
-        orderBy: this.adapter.expressions.caseWhen(
+        orderBy: this.#ex.caseWhen(
           predicates.map((when, index) => ({
             when,
             then: sql.raw(String(index)),
@@ -4645,21 +3601,14 @@ export class SqlQueries extends Queries {
       expectedRows: this.seriesExpectation(model, identities.length, operation),
     };
   }
-  /**
-   * `visible`: every row this projection reads is one the domain takes, so
-   * each layer's `read` holds there and its evidence tests the rest alone; a
-   * row captured by identity (a write's) is not (K5).
-   */
   lowerProjection(
     projection: PreparedProjection,
     alias?: string,
     visible = false
   ): Sql[] {
     const columns: Sql[] = [];
-    const own = alias
-      ? this.adapter.capabilities.namesQualifiedColumns === true
-      : false;
-    for (const field of projection.fields) {
+    const own = alias ? this.#cap.namesQualifiedColumns === true : false;
+    for (const field of projection.fields)
       columns.push(
         field.kind === "scalar"
           ? this.#projectedAs(projection.model, field.name, alias, own)
@@ -4668,10 +3617,8 @@ export class SqlQueries extends Queries {
               field.name
             )
       );
-    }
     return columns;
   }
-  /** Count, aggregate, distance and polymorphic members, out of line from plain columns. */
   #lowerSpecialProjectionField(
     projection: PreparedProjection,
     field: Exclude<
@@ -4688,122 +3635,90 @@ export class SqlQueries extends Queries {
     >,
     alias?: string
   ): Sql {
-    const a = this.adapter;
-    let expression: Sql;
-    if (field.kind === "counts") {
-      expression = this.carriedDocument(
+    const pa = alias ?? "";
+    if (field.kind === "counts")
+      return this.#cd(
         field.counts.map((count): [string, Sql] => [
           count.relation,
-          this.#correlatedCount(
-            count.edges,
-            count.selector,
-            alias ?? "",
-            count.negated
-          ),
+          this.#correlatedCount(count.edges, count.selector, pa, count.negated),
         ])
       );
-    } else if (field.kind === "aggregates") {
-      expression = this.carriedDocument(
+    if (field.kind === "aggregates")
+      return this.#cd(
         field.aggregates.map((entry): [string, Sql] => [
           entry.relation,
-          this.#document(this.#correlatedAggregates(entry, alias ?? "")),
+          this.#document(this.#correlatedAggregates(entry, pa)),
         ])
       );
-    } else if (field.kind === "distance") {
-      expression = this.#distanceExpression(
-        this.column(projection.model, field.field, alias),
-        this.physical(projection.model, field.field).scalar["~"].state,
+    if (field.kind === "distance")
+      return this.#distanceExpression(
+        this.#col(projection.model, field.field, alias),
+        this.#ph(projection.model, field.field).state,
         field.field,
         field.specification,
         "select"
       );
-    } else {
-      // The slot's own document: one entry per SELECTED arm, and — for a
-      // junction-carried slot — one integrity entry naming every CONFIGURED
-      // member (D-26). The integrity entry is a sibling of the arms, so it is
-      // answered whatever `only` selected, including nothing at all.
-      const integrity: [string, Sql][] =
-        field.memberships.length === 0
-          ? []
-          : [
-              [
-                POLYMORPHIC_COLLECTION_ORPHANS_KEY,
-                this.#document(
-                  a.json.objectFromColumns(
-                    field.memberships.map((member) => [
-                      member.variant,
-                      this.#orphanedMemberships(member.edge, alias ?? ""),
-                    ])
-                  )
-                ),
-              ],
-            ];
-      const resolved = this.schema.index
-        .get(projection.model)!
-        .get(field.name)!;
-      if (resolved.edge.kind === "variantRowCarrier") {
-        const edge = resolved.edge;
-        const type = this.column(
-          projection.model,
-          edge.storage.typeColumn.name,
-          alias
-        );
-        const id = this.column(
-          projection.model,
-          edge.storage.idColumn.name,
-          alias
-        );
-        const empty = slotMayBeEmpty(resolved)
-          ? this.#and(this.#isNull(type), this.#isNull(id))
-          : this.#false();
-        const valid = this.#and(
-          this.#isNotNull(id),
-          this.#or(
-            ...edge.members.map((member) =>
-              this.#eq(type, this.value(member.entry.storedValue))
-            )
-          )
-        );
-        const invalid = this.#when(
-          this.#or(empty, valid),
-          this.value(0),
-          this.value(1)
-        );
-        integrity.push([
-          POLYMORPHIC_COLLECTION_ORPHANS_KEY,
-          this.#document(a.json.objectFromColumns([["$storage", invalid]])),
-        ]);
-      }
-      expression = this.#object([
-        ...field.arms.map((arm) => {
-          const row = this.#lowerRelationProjection(arm, alias ?? "");
-          const claim = field.many
-            ? undefined
-            : this.#parentClaimsArm(arm.edge, alias ?? "");
-          // A claimed arm always carries a DOCUMENT: the empty one says
-          // "linked, and the row is gone", which the decoder refuses from
-          // the arm's own selected keys (Arnaud's D-19 — no private carrier
-          // column). An unclaimed arm stays null, which is an empty slot.
-          return [
-            arm.variant,
-            this.#document(
-              claim
-                ? this.#when(
-                    claim,
-                    a.expressions.coalesce(
-                      row,
-                      this.#missingArm(arm.edge, alias ?? "")
-                    ),
-                    this.#null()
-                  )
-                : row
-            ),
-          ] as [string, Sql];
-        }),
-        ...integrity,
+    const resolved = this.schema.index.get(projection.model)!.get(field.name)!;
+    let integrity: [string, Sql][] | undefined;
+    if (field.memberships.length > 0)
+      integrity = field.memberships.map((member) => [
+        member.variant,
+        this.#orphanedMemberships(member.edge, pa),
       ]);
+    else if (resolved.edge.kind === "variantRowCarrier") {
+      const edge = resolved.edge;
+      const type = this.#col(
+        projection.model,
+        edge.storage.typeColumn.name,
+        alias
+      );
+      const id = this.#col(projection.model, edge.storage.idColumn.name, alias);
+      const empty = slotMayBeEmpty(resolved)
+        ? this.#and(this.#isNull(type), this.#isNull(id))
+        : this.#false;
+      const valid = this.#and(
+        this.#isNotNull(id),
+        this.#or(
+          ...edge.members.map((member) =>
+            this.#eq(type, this.#val(member.entry.storedValue))
+          )
+        )
+      );
+      integrity = [
+        [
+          "$storage",
+          this.#when(this.#or(empty, valid), this.#val(0), this.#val(1)),
+        ],
+      ];
     }
-    return expression;
+    return this.#object([
+      ...field.arms.map((arm): [string, Sql] => {
+        const row = this.#lowerRelationProjection(arm, pa);
+        const claim = field.many
+          ? undefined
+          : this.#parentClaimsArm(arm.edge, pa);
+        return [
+          arm.variant,
+          this.#document(
+            claim
+              ? this.#when(
+                  claim,
+                  this.#ex.coalesce(row, this.#missingArm(arm.edge, pa)),
+                  this.#null
+                )
+              : row
+          ),
+        ];
+      }),
+      ...(integrity
+        ? [
+            [
+              POLYMORPHIC_COLLECTION_ORPHANS_KEY,
+              this.#document(this.#js.objectFromColumns(integrity)),
+            ] as [string, Sql],
+          ]
+        : []),
+    ]);
   }
   #lowerProjectionField(
     projection: PreparedProjection,
@@ -4811,109 +3726,57 @@ export class SqlQueries extends Queries {
     alias?: string,
     visible = false
   ): Sql {
-    let expression: Sql;
-    if (field.kind === "scalar") {
-      expression = this.projectedColumn(projection.model, field.name, alias);
-    } else if (field.kind === "document") {
-      // Stored as the document a read carries: read as it is.
-      expression = alias
-        ? this.#at(alias, field.name)
-        : this.#escaped(field.name);
-    } else if (field.kind === "sentinel") {
-      expression = this.#cast(this.#literal(1), "integer");
-    } else if (field.kind === "evidence" || field.kind === "gate") {
-      expression = this.domain!.project!.lower(
+    if (field.kind === "scalar")
+      return this.pC(projection.model, field.name, alias);
+    if (field.kind === "document") return this.#colRef(field.name, alias);
+    if (field.kind === "sentinel")
+      return this.#cast(this.#literal(1), "integer");
+    if (field.kind === "evidence" || field.kind === "gate")
+      return this.domain!.project!.lower(
         this,
         projection.model,
         field,
         alias,
         visible
       );
-    } else if (field.kind === "relation") {
-      expression = this.#duplicateMembershipGuard(
+    const pa = alias ?? "";
+    if (field.kind === "relation")
+      return this.#duplicateMembershipGuard(
         field.edge,
-        alias ?? "",
+        pa,
         field.recurrence
           ? this.#lateralScope(false, () =>
               this.#lowerRecursiveRelationProjection(
                 field,
                 field.recurrence!,
-                alias ?? ""
+                pa
               )
             )[0]
-          : this.#lowerRelationProjection(field, alias ?? "", true)
+          : this.#lowerRelationProjection(field, pa, true)
       );
-    } else {
-      expression = this.#lateralScope(false, () =>
-        this.#lowerSpecialProjectionField(projection, field, alias)
-      )[0];
-    }
-    return expression;
+    return this.#lateralScope(false, () =>
+      this.#lowerSpecialProjectionField(projection, field, alias)
+    )[0];
   }
-  /** A condition as a value: true or false, never NULL; `undefined` holds. */
   truth(condition: Sql | undefined): Sql {
     return condition === undefined
-      ? this.#true()
-      : this.#when(condition, this.#true(), this.#false());
+      ? this.#true
+      : this.#when(condition, this.#true, this.#false);
   }
-  /**
-   * What a claimed arm whose row did not come back carries: the empty
-   * document, "the row is gone", which the decoder refuses. Under a related
-   * domain the row may exist and be hidden, which reads as an empty slot, so
-   * the empty document then also needs the row to be physically absent: a
-   * membership test with no domain, evaluated only for a claim that read no
-   * row. Without a domain, the bytes are the ones a plain client emits.
-   */
   #missingArm(edge: Membership, parentAlias: string): Sql {
-    if (this.domainOf(edge.target, "related") === undefined)
-      return this.carriedDocument([]);
-    const target = this.alias();
+    if (this.#dm(edge.target, "related") === undefined) return this.#cd([]);
+    const target = this.#al();
     return this.#when(
-      this.adapter.operators.exists(
-        this.adapter.subqueries.existsCheck(
-          this.table(edge.target, target),
-          this.correlation(edge, parentAlias, target, false)
+      this.#op.exists(
+        this.#existsCheck(
+          this.#tbl(edge.target, target),
+          this.#correlation(edge, parentAlias, target, false)
         )
       ),
-      this.#null(),
-      this.carriedDocument([])
+      this.#null,
+      this.#cd([])
     );
   }
-  /**
-   * How many of this member's memberships name a row that is gone.
-   *
-   * A polymorphic member table carries no real foreign key to its target on
-   * every provider, so a disabled constraint or a raw write can leave the
-   * membership behind; reading the slot must then FAIL, not report the row as
-   * absent — existence and membership are execution semantics (rule 4), and a
-   * silent absence is a wrong answer.
-   *
-   * The probe is a SIBLING scalar subquery of the arm's row window: it carries
-   * no user filter, no cursor and no window, so it is evaluated outside — and
-   * therefore ahead of — the arm's own `WHERE` and `LIMIT`, exactly as the
-   * shipped `guardJunctionIntegrity` did
-   * (`builders/include-many-to-many.ts` at `ff5e77ca`). It is emitted for every
-   * configured member, so `only` cannot hide one (Arnaud's D-26).
-   */
-  /**
-   * A SINGULAR polymorphic inverse holding more than one membership is
-   * malformed provider state, even where a missing unique constraint allowed
-   * it — and the row window cannot say so: a target filter that leaves one
-   * visible row, or the `LIMIT 1` itself, hides the second member.
-   *
-   * So the count is a SIBLING scalar subquery over the member table, ahead of
-   * the row subquery's `WHERE` and its `LIMIT`, and the refusal is carried in
-   * the VALUE, not raised in SQL — no provider has a portable `RAISE`. The
-   * branch emits the container a row document is NOT carried as
-   * ({@link #noDocument}: a JSON array where the leaf owes a row object, an
-   * object where it owes an array of members), which is the
-   * shape the decoder already refuses by name and which no projection of a
-   * model row can produce (the shipped `guardJunctionIntegrity`,
-   * `builders/include-many-to-many.ts` at `ff5e77ca`).
-   *
-   * Only a polymorphic member table: an ordinary pair table's inverse is
-   * enforced by its own unique constraint and its bytes are unchanged.
-   */
   #duplicateMembershipGuard(
     edge: Membership,
     parentAlias: string,
@@ -4925,9 +3788,8 @@ export class SqlQueries extends Queries {
       edge.scope.edge.kind !== "variantJunctionCarrier"
     )
       return projected;
-    const members = this.#links(edge, this.alias(), parentAlias);
     return this.#when(
-      this.adapter.operators.gt(members, this.value(1)),
+      this.#op.gt(this.#links(edge, this.#al(), parentAlias), this.#val(1)),
       this.#noDocument,
       projected
     );
@@ -4936,34 +3798,32 @@ export class SqlQueries extends Queries {
     edge: Extract<Membership, { kind: "junction" }>,
     parentAlias: string
   ): Sql {
-    const junction = this.alias();
-    const target = this.alias();
+    const junction = this.#al();
+    const target = this.#al();
     return this.#links(
       edge,
       junction,
       parentAlias,
-      this.adapter.filters.none(
-        this.adapter.subqueries.existsCheck(
-          this.table(edge.target, target),
-          this.#side(edge, "targetSide", junction, target)
+      this.#fl.none(
+        this.#existsCheck(
+          this.#tbl(edge.target, target),
+          this.#side(edge, edge.targetSide, junction, target)
         )
       )
     );
   }
-  /** What a link of `edge`, read as `link`, holds where its `side` reaches the row `endpoint` names: among the links a row scope lets be read, where `bound`. */
   #side(
     edge: Extract<Membership, { kind: "junction" }>,
-    side: "sourceSide" | "targetSide",
+    side: Extract<Membership, { kind: "junction" }>["sourceSide"],
     link: string,
     endpoint: string | Input | CarriedRow,
     bound = false
   ): Sql {
     return this.#and(
-      ...this.junctionSideConditions(edge[side], link, endpoint),
+      ...this.junctionSideConditions(side, link, endpoint),
       ...(bound ? this.#linkBound(edge, link) : [])
     );
   }
-  /** How many links of `edge`, read as `junction`, the row `parentAlias` reads holds, among those `more` holds of. */
   #links(
     edge: Extract<Membership, { kind: "junction" }>,
     junction: string,
@@ -4971,7 +3831,7 @@ export class SqlQueries extends Queries {
     ...more: Sql[]
   ): Sql {
     return this.#scalar({
-      columns: this.adapter.aggregates.count(),
+      columns: this.#aggCount(),
       from: this.#tableNamed(edge.table, junction),
       where: this.#and(
         ...this.junctionSideConditions(edge.sourceSide, junction, parentAlias),
@@ -4979,60 +3839,43 @@ export class SqlQueries extends Queries {
       ),
     });
   }
-  /**
-   * One slot's correlated count, shared by the `_count` projection and `_count`
-   * ordering. A variant carrier's arms are summed, because the slot's population
-   * is their union ({@link countedMemberships}).
-   */
   #correlatedCount(
     edges: readonly Membership[],
     selector: Pick<PreparedSelector, "model" | "predicate"> | undefined,
     parentAlias: string,
     negated = false
   ): Sql {
-    const a = this.adapter;
-    // An ungrouped, unlimited COUNT(*) answers exactly one row, so the
-    // scalar subquery is never NULL and needs no COALESCE.
-    const counted = edges.map((edge) => {
-      const childAlias = this.alias();
-      const filter = selector
-        ? negated
-          ? this.#opposite(() => this.lowerSelector(selector, childAlias)!)
-          : this.lowerSelector(selector, childAlias)!
-        : undefined;
-      return this.#scalar({
-        columns: a.aggregates.count(),
-        from: this.table(edge.target, childAlias),
-        where: this.#and(
-          this.correlation(edge, parentAlias, childAlias),
-          ...(filter ? [negated ? a.operators.not(filter) : filter] : [])
-        ),
-      });
-    });
-    return counted.reduce((total, arm) => a.expressions.add(total, arm));
+    return edges
+      .map((edge) => {
+        const childAlias = this.#al();
+        const filter = selector
+          ? negated
+            ? this.#opposite(() => this.#ls(selector, childAlias)!)
+            : this.#ls(selector, childAlias)!
+          : undefined;
+        return this.#scalar({
+          columns: this.#aggCount(),
+          from: this.#tbl(edge.target, childAlias),
+          where: this.#both(
+            this.#correlation(edge, parentAlias, childAlias),
+            filter && (negated ? this.#not(filter) : filter)
+          ),
+        });
+      })
+      .reduce((total, arm) => this.#ex.add(total, arm));
   }
-  /**
-   * One `_aggregate` entry: every aggregate it selects over the rows its
-   * relation reaches, in ONE correlated subquery. An ungrouped aggregate
-   * answers exactly one row, so the carrier is built even where the relation
-   * reaches none (`_count` 0, every other aggregate NULL), as at the root.
-   */
   #correlatedAggregates(
     entry: PreparedRelationAggregate,
     parentAlias: string
   ): Sql {
     const target = entry.edge.target;
-    const childAlias = this.alias();
-    const filter =
-      entry.selector && this.lowerSelector(entry.selector, childAlias);
+    const childAlias = this.#al();
     return this.#scalar({
-      columns: this.carriedDocument(
-        this.aggregateColumns(target, entry.selection, childAlias)
-      ),
-      from: this.table(target, childAlias),
-      where: this.#and(
-        this.correlation(entry.edge, parentAlias, childAlias),
-        ...(filter ? [filter] : [])
+      columns: this.#cd(this.aggCols(target, entry.selection, childAlias)),
+      from: this.#tbl(target, childAlias),
+      where: this.#both(
+        this.#correlation(entry.edge, parentAlias, childAlias),
+        entry.selector && this.#ls(entry.selector, childAlias)
       ),
     });
   }
@@ -5041,7 +3884,6 @@ export class SqlQueries extends Queries {
     alias: string,
     lateral = false
   ): Sql {
-    const a = this.adapter;
     const {
       edge,
       arguments: nested,
@@ -5050,97 +3892,117 @@ export class SqlQueries extends Queries {
       linkWhere,
     } = relation;
     const childAlias = this.#rowAlias(edge.target);
-    // The page's own to-one relations join it laterally where they may: a
-    // `distinct` page's emulation reads its columns, not its joins, and a
-    // page bounded by `take` or `skip` sorts before its bound, a sort the
-    // join between them would make whole ({@link select}).
-    const [child, laterals] = this.#lateralScope(
-      !nested.distinct?.length &&
-        nested.take === undefined &&
-        nested.skip === undefined,
-      () => this.lowerProjection(projection, childAlias, true)
-    );
-    // Related rows with no order, page, cursor or `distinct` of their own
-    // (Arnaud, 2026-11-16): the caller asked for the rows, not their order,
-    // so none is paid for — 10 % of a nested read's server time on
-    // PostgreSQL. An extension's order (`ordering`) arrives as `orderBy`.
-    const unordered =
-      nested.orderBy === undefined &&
+    const unpaged =
       nested.take === undefined &&
       nested.skip === undefined &&
-      nested.cursor === undefined &&
       !nested.distinct?.length;
-    // A nested node is the ordinary page operator inside the parent's
-    // correlation scope; `take: -n` reverses the window exactly as at the
-    // root. A node that asked for none of it has no page to lower.
-    const window = unordered
-      ? UNIQUE_PAGE
-      : this.#page(edge.target, nested, childAlias, "related");
-    const source = this.#memberSource(edge, alias, childAlias);
-    const lowered = linkWhere && this.lowerSelector(linkWhere, source.link);
-    // The link row is the one this page's own join reads the target through,
-    // flat here and an object below: a JSON column in a page would have no
-    // equality for `DISTINCT`, and a key holds at most one row per target. No
-    // member's name holds a `$` (F001), so none of the page's columns is this.
+    const unordered =
+      unpaged && nested.orderBy === undefined && nested.cursor === undefined;
+    const childOrdered = unpaged ? undefined : new Set<string>();
+    const childProjected = unpaged ? undefined : new Set<string>();
+    const outerAlias = this.#readAlias;
+    const outerColumns = this.#readColumns;
+    let window: Page;
+    let bounded: boolean;
+    let canWrap: boolean;
+    let child: Sql[];
+    let laterals: Sql[];
+    try {
+      if (!unpaged) {
+        this.#readAlias = childAlias;
+        this.#readColumns = childOrdered;
+      }
+      window = unordered
+        ? UNIQUE_PAGE
+        : this.#page(edge.target, nested, childAlias, "related");
+      bounded = window.l !== undefined || window.f !== undefined;
+      canWrap =
+        this.#cap.joinsToOneLaterally === true &&
+        !window.d &&
+        !linkRow &&
+        !(bounded && window.j);
+      if (!unpaged) this.#readColumns = childProjected;
+      [child, laterals] = this.#lateralScope(
+        unpaged || (canWrap && bounded),
+        () => this.lowerProjection(projection, childAlias, true)
+      );
+    } finally {
+      this.#readAlias = outerAlias;
+      this.#readColumns = outerColumns;
+    }
+    const [srcFrom, srcWhere, srcJoins, srcLink] = this.#memberSource(
+      edge,
+      alias,
+      childAlias
+    );
+    const lowered = linkWhere && this.#ls(linkWhere, srcLink);
     const linkColumn = (index: number) => `$through_${index}`;
     if (linkRow)
       for (const [index, field] of linkRow.fields.entries())
         child.push(
-          this.#named(
-            this.projectedColumn(linkRow.model, field, source.link),
-            linkColumn(index)
-          )
+          this.#named(this.pC(linkRow.model, field, srcLink), linkColumn(index))
         );
-    const conditions = [source.where];
-    if (nested.selector)
-      conditions.push(this.lowerSelector(nested.selector, childAlias)!);
-    if (lowered) conditions.push(lowered);
-    if (window.cursor) conditions.push(window.cursor);
-    const page = assembleAdapterSelect(a, {
-      columns: listed(child),
-      from: source.from,
-      joins: joined(source.joins, window.joins, laterals),
-      where: this.#and(...conditions),
-      orderBy: window.orderBy,
-      // The aggregate below reads this page IN ORDER, so an ordered page
-      // states its bound. MySQL merges an UNLIMITED derived table into the
-      // query that reads it and the merge takes the ORDER BY with it, and the
-      // rows then arrive in storage order — measured, both answers from the
-      // same aggregate over the same page. What the bound buys is the MERGE
-      // RULE, which is the documented fact: MySQL does not merge a derived
-      // table that states a LIMIT. That the same page then answered in the
-      // requested order is the measurement beside it, not a documented
-      // property of materialising. The caller's window is that bound wherever
-      // it asked for one — including the offset-only window, whose bare
-      // OFFSET already needs the same spelling — and where it asked for none,
-      // the dialect's own "no limit" value is. A dialect that needs no bound
-      // to keep a derived order declares none (PostgreSQL) and emits nothing.
-      limit: edge.many
-        ? (window.limit ?? (window.orderBy ? a.noLimitValue : undefined))
-        : this.value(1),
-      offset: window.offset,
-      ...(window.distinct
-        ? {
-            distinct: window.distinct,
-            distinctOrderBy: window.distinctOrderBy,
-            distinctOrder: window.distinctOrder,
-            distinctColumnAliases: [
-              ...projection.fields.map((field) => field.name),
-              ...(linkRow ? linkRow.fields.map((_, i) => linkColumn(i)) : []),
-            ],
-          }
-        : {}),
-    });
-    const pageAlias = this.alias();
+    const childWhere = this.#all([
+      srcWhere,
+      nested.selector && this.#ls(nested.selector, childAlias),
+      lowered,
+      window.c,
+    ]);
+    const childLimit = edge.many
+      ? (window.l ?? (window.o ? this.#a.noLimitValue : undefined))
+      : this.#val(1);
+    const childBaseCols =
+      canWrap && bounded
+        ? [...new Set([...childProjected!, ...childOrdered!])]
+        : [];
+    const wrapChild =
+      canWrap &&
+      bounded &&
+      childBaseCols.length > 0 &&
+      (laterals.length > 0 ||
+        (window.s === true &&
+          projection.fields.some(isSubqueryProjectionField)));
+    const page = wrapChild
+      ? this.#selectSql({
+          columns: listed(child),
+          from: this.#aside(
+            this.#selectSql({
+              columns: this.#baseColumns(childAlias, childBaseCols),
+              from: srcFrom,
+              joins: srcJoins,
+              where: childWhere,
+              orderBy: window.o,
+              limit: childLimit,
+              offset: window.f,
+            }),
+            childAlias
+          ),
+          joins: laterals,
+          orderBy: window.o,
+        })
+      : this.#selectSql({
+          columns: listed(child),
+          from: srcFrom,
+          joins: joined(srcJoins, window.j, laterals),
+          where: childWhere,
+          orderBy: window.o,
+          limit: childLimit,
+          offset: window.f,
+          ...distinctParts(window, [
+            ...projection.fields.map((field) => field.name),
+            ...(linkRow ? linkRow.fields.map((_, i) => linkColumn(i)) : []),
+          ]),
+        });
+    const pageAlias = this.#al();
     const object = this.#pageObject(projection, pageAlias, linkRow, linkColumn);
     const from = this.#aside(page, pageAlias);
-    if (edge.many) return this.#scalar({ columns: a.json.agg(object), from });
+    if (edge.many) return this.#scalar({ columns: this.#js.agg(object), from });
     const joins = lateral ? this.#laterals : undefined;
     if (joins === undefined) return this.#scalar({ columns: object, from });
-    const row = this.alias();
+    const row = this.#al();
     joins.push(
-      a.joins.lateralLeft(
-        assembleAdapterSelect(a, {
+      this.#jn.lateralLeft(
+        this.#selectSql({
           columns: this.#named(object, LATERAL_VALUE),
           from,
         }),
@@ -5149,28 +4011,23 @@ export class SqlQueries extends Queries {
     );
     return this.#at(row, LATERAL_VALUE);
   }
-  /** The document of one page row: its members, in its shape's order. */
   #pageObject(
     projection: PreparedProjection,
     pageAlias: string,
     linkRow: PreparedRelationProjection["linkRow"],
     linkColumn: (index: number) => string
   ): Sql {
-    // Names beside values, not pairs: where the document is an array of its
-    // values the names are never read, and a pair per member of every related
-    // row of every read was made only to be taken apart.
     const fields = projection.shape.fields;
-    const names = Object.keys(fields);
+    const names = objKeys(fields);
     const values: Sql[] = [];
     for (const field of names)
       values.push(
         this.#carriedValue(fields[field]!, this.#at(pageAlias, field))
       );
-    // The decoded row lists `$through` among its fields, ahead of its gates.
     if (linkRow) {
       names.push("$through");
       values.push(
-        this.carriedDocument(
+        this.#cd(
           linkRow.fields.map((field, index): [string, Sql] => [
             field,
             this.#carriedValue(
@@ -5185,60 +4042,39 @@ export class SqlQueries extends Queries {
       names.push(gate);
       values.push(this.#at(pageAlias, gate));
     }
-    return this.#a.capabilities.carriesDocumentsAsArrays === true
-      ? this.#a.json.array(values)
-      : this.#a.json.object(
+    return this.#arrDocs
+      ? this.#jArr(values)
+      : this.#object(
           names.map((name, index): [string, Sql] => [name, values[index]!])
         );
   }
 
-  /**
-   * One physical row identity, encoded through the existing JSON carrier rule:
-   * the one encoder of the carrier's root, node keys and edge endpoints, whose
-   * texts the decoder matches.
-   */
   #recursiveIdentity(model: AnyModel, key: readonly Sql[]): Sql {
-    return this.adapter.json.array(
-      this.schema.keys(model).map((field, index) => {
-        // The carried key is the RAW column, so a byte identifier takes its
-        // transport spelling here, as every projected column already has.
-        const leaf = this.scalarShape(model, field);
+    return this.#jArr(
+      this.#ks(model).map((field, index) => {
+        const leaf = this.#lf(model, field);
         return this.#carriedValue(
           leaf,
-          transportedIdentifier(
-            this.adapter,
-            leaf.id,
-            key[index]!,
-            leaf.nullable
-          )
+          transportedIdentifier(this.#a, leaf.id, key[index]!, leaf.nullable)
         );
       })
     );
   }
 
-  /** One row's complete key, addressed through `alias`. */
   #rowKey(model: AnyModel, alias: string): Sql[] {
-    return this.schema
-      .keys(model)
-      .map((field) => this.column(model, field, alias));
+    return this.#ks(model).map((field) => this.#col(model, field, alias));
   }
-  /** The complete-key join of one model alias to carried key columns. */
-  sameRow(model: AnyModel, alias: string, carried: readonly Sql[]): Sql {
+  #sr(model: AnyModel, alias: string, carried: readonly Sql[]): Sql {
     return this.#and(
       ...this.#rowKey(model, alias).map((column, index) =>
         this.#eq(column, carried[index]!)
       )
     );
   }
+  sameRow(model: AnyModel, alias: string, carried: readonly Sql[]): Sql {
+    return this.#sr(model, alias, carried);
+  }
 
-  /**
-   * One hop of a walk, from `current` into `next`, under the {@link related}
-   * domain. A reference hop is the ordinary {@link correlation}; a junction
-   * hop joins the junction table, and its target as a relation page does
-   * ({@link memberSource}): the membership's `IN (SELECT … WHERE link.source =
-   * current.key)` correlates to `next`'s sibling, which PostgreSQL cannot turn
-   * into a semi-join, so it would run once per target row at every hop.
-   */
   #step(
     edge: Membership,
     current: string | CarriedRow,
@@ -5247,86 +4083,44 @@ export class SqlQueries extends Queries {
   ): Sql {
     if (edge.kind !== "junction")
       return this.#inner(
-        this.table(edge.target, next),
-        this.correlation(edge, current, next, scoped)
+        this.#tbl(edge.target, next),
+        this.#correlation(edge, current, next, scoped)
       );
-    const link = this.alias();
+    const link = this.#al();
     return sql`${this.#inner(
       this.#tableNamed(edge.table, link),
-      this.#side(edge, "sourceSide", link, current, true)
+      this.#side(edge, edge.sourceSide, link, current, true)
     )} ${this.#junctionTarget(edge, link, next)}`;
   }
-  /**
-   * Where one parent's relation page reads its rows. A junction membership
-   * reads FROM the junction, joined to its target by key, so the junction's
-   * source-side index drives the page whatever the target's statistics say:
-   * behind {@link correlation}'s `IN (SELECT …)` SQLite, once ANALYZE has
-   * run, scans a target smaller than its fixed guess of the list's length,
-   * once per parent (parity-04). PostgreSQL and MySQL already plan that
-   * membership as this join. The junction's primary key spans both sides
-   * and each side references a complete row key, so every member is read
-   * once, as the membership reads it.
-   */
   #memberSource(
     edge: Membership,
     parent: string,
     child: string
-  ): { from: Sql; joins?: Sql[]; where: Sql; link?: string } {
+  ): [from: Sql, where: Sql, joins?: Sql[], link?: string] {
     if (edge.kind !== "junction")
-      return {
-        from: this.#attached(edge.target, child),
-        where: this.correlation(edge, parent, child),
-      };
-    const link = this.alias();
-    return {
+      return [
+        this.#attached(edge.target, child),
+        this.#correlation(edge, parent, child),
+      ];
+    const link = this.#al();
+    return [
+      this.#tableNamed(edge.table, link),
+      this.#side(edge, edge.sourceSide, link, parent),
+      [this.#junctionTarget(edge, link, child)],
       link,
-      from: this.#tableNamed(edge.table, link),
-      joins: [this.#junctionTarget(edge, link, child)],
-      where: this.#side(edge, "sourceSide", link, parent),
-    };
+    ];
   }
-  /** A junction's target joined from `link`, under the {@link related} domain. */
   #junctionTarget(
     edge: Extract<Membership, { kind: "junction" }>,
     link: string,
     next: string
   ): Sql {
     return this.#inner(
-      this.table(edge.target, next),
-      this.#related(edge, next, this.#side(edge, "targetSide", link, next))
+      this.#tbl(edge.target, next),
+      this.#related(edge, next, this.#side(edge, edge.targetSide, link, next))
     );
   }
 
-  /**
-   * The ONE walk of a recursive membership: a recursive CTE of the rows
-   * reached from `parentAlias` by 1..`depth` hops of `edge` (every hop when
-   * `depth` is false). Each hop reads the related domain (the anchor's
-   * {@link correlation}, then {@link step}), so a hidden row stops the walk
-   * below it, and `UNION` on
-   * the carried key (and depth, when bounded) ends every cycle and visits a
-   * diamond's row once per depth. Two readers:
-   * - the recursive projection asks for `edges`: each reached row carries the
-   *   row it was reached from, and the per-hop `selector` narrows every hop;
-   * - a recursive filter reads the reached SET, plus the start row itself at
-   *   depth 0 when `self` holds. The start row joins the FIRST hop in the
-   *   anchor, so the recursive member stays the projection's and needs no
-   *   depth guard: a start-only anchor would spend one of MySQL's
-   *   `cte_max_recursion_depth` iterations and fail `{ depth: 1000 }`.
-   *   The two are ONE derived-table term, so the CTE keeps exactly two
-   *   top-level terms: PlanetScale's Neki cannot resolve the CTE from the
-   *   recursive member of a third (42P01).
-   * Where the driver bounds a statement's relations (`sharesRelationBodies`),
-   * each reached row carries the columns its next hop reads ({@link hopFields}), so the
-   * recursive member joins no row again to leave it; the start row carries
-   * them as the statement reads it, so where the hop reads more than its key
-   * and it is not the stored row ({@link rows}: a produced row's new value, a
-   * masked window), the walk joins every row again, and so also leaves the
-   * start row by its stored columns, as it always has. The first hop stays in
-   * the anchor even where the start row alone would do: PostgreSQL plans the
-   * recursive member as a hash join over a scan of the table, and an anchor
-   * hop is an index probe (10× the acceptance fixture: an `accessGrant` read
-   * 124 → 785 ms with the start row alone).
-   */
   walk(
     edge: Membership,
     parentAlias: string,
@@ -5339,71 +4133,68 @@ export class SqlQueries extends Queries {
         },
     scoped = true
   ) {
-    const a = this.adapter;
     const model = edge.target;
-    const keys = this.schema.keys(model);
-    const scope = this.alias();
-    const cteName = `__${scope}_recursive`;
+    const keys = this.#ks(model);
+    const scope = this.#al();
+    const pfx = `__${scope}_`;
+    const cteName = `${pfx}recursive`;
     const { depth } = start;
     const edges = "edges" in start;
-    const parentColumns = edges
-      ? keys.map((_, index) => `__${scope}_parent_${index}`)
-      : [];
-    const childColumns = keys.map((_, index) => `__${scope}_child_${index}`);
-    const depthColumn = `__${scope}_depth`;
+    const cols = (tag: string, n = keys.length) =>
+      Array.from({ length: n }, (_, i) => `${pfx}${tag}_${i}`);
+    const parentColumns = edges ? cols("parent") : [];
+    const childColumns = cols("child");
+    const depthColumn = `${pfx}depth`;
     const selector = edges ? start.selector : undefined;
     const hop = (value: Sql) =>
       depth === false ? [] : [this.#named(value, depthColumn)];
     const reached = (alias: string) =>
-      selector ? [this.lowerSelector(selector, alias)!] : [];
+      selector ? [this.#ls(selector, alias)!] : [];
 
     const self = !edges && start.self;
     const carries =
-      this.sharesBodies &&
+      this.shBodies &&
       (!self ||
         this.#rows.get(parentAlias) === model ||
         hopFieldsOf(edge).every((field) => keys.includes(field)));
     const hopFields = carries
       ? hopFieldsOf(edge).filter((field) => !keys.includes(field))
       : [];
-    const hopColumns = hopFields.map((_, index) => `__${scope}_hop_${index}`);
+    const hopColumns = cols("hop", hopFields.length);
     const row = (alias: string) => [
       ...this.#aliased(childColumns, this.#rowKey(model, alias)),
       ...this.#aliased(
         hopColumns,
-        hopFields.map((field) => this.column(model, field, alias))
+        hopFields.map((field) => this.#col(model, field, alias))
       ),
     ];
-    const anchorChild = this.alias();
-    const firstHop = assembleAdapterSelect(a, {
+    const anchorChild = this.#al();
+    const firstHop = this.#selectSql({
       columns: listed([
         ...this.#aliased(parentColumns, this.#rowKey(model, parentAlias)),
         ...row(anchorChild),
-        ...hop(this.#cast(this.value(1), "integer")),
+        ...hop(this.#int(1)),
       ]),
-      from: this.table(model, anchorChild),
+      from: this.#tbl(model, anchorChild),
       where: this.#and(
-        this.correlation(edge, parentAlias, anchorChild, scoped),
+        this.#correlation(edge, parentAlias, anchorChild, scoped),
         ...reached(anchorChild)
       ),
     });
-    const seed = self ? this.alias() : undefined;
+    const seed = self ? this.#al() : undefined;
     const anchor = seed
-      ? assembleAdapterSelect(a, {
+      ? this.#selectSql({
           columns: listed(
-            [
+            this.#co(seed, [
               ...childColumns,
               ...hopColumns,
               ...(depth === false ? [] : [depthColumn]),
-            ].map((column) => this.#at(seed, column))
+            ])
           ),
           from: this.#aside(
-            a.setOperations.union(
-              a.clauses.select(
-                listed([
-                  ...row(parentAlias),
-                  ...hop(this.#cast(this.value(0), "integer")),
-                ])
+            this.#a.setOperations.union(
+              this.#selClause(
+                listed([...row(parentAlias), ...hop(this.#int(0))])
               ),
               firstHop
             ),
@@ -5412,7 +4203,7 @@ export class SqlQueries extends Queries {
         })
       : firstHop;
 
-    const walk = this.alias();
+    const walk = this.#al();
     const carried = (column: string) => this.#at(walk, column);
     let current: string | CarriedRow;
     let reread: Sql | undefined;
@@ -5424,22 +4215,22 @@ export class SqlQueries extends Queries {
             : hopColumns[hopFields.indexOf(field)]!
         );
     else {
-      current = this.alias();
+      current = this.#al();
       reread = this.#inner(
-        this.table(model, current),
-        this.sameRow(model, current, childColumns.map(carried))
+        this.#tbl(model, current),
+        this.#sr(model, current, childColumns.map(carried))
       );
     }
-    const next = this.alias();
-    const recursive = assembleAdapterSelect(a, {
+    const next = this.#al();
+    const recursive = this.#selectSql({
       columns: listed([
         ...this.#aliased(parentColumns, childColumns.map(carried)),
         ...row(next),
-        ...hop(a.expressions.add(carried(depthColumn), this.value(1))),
+        ...hop(this.#ex.add(carried(depthColumn), this.#val(1))),
       ]),
       from: sql.join(
         [
-          this.#named(this.#escaped(cteName), walk),
+          this.#aliasedIdent(cteName, walk),
           ...(reread ? [reread] : []),
           this.#step(edge, current, next, scoped),
         ],
@@ -5448,55 +4239,48 @@ export class SqlQueries extends Queries {
       where: this.#all([
         ...(depth === false
           ? []
-          : [a.operators.lt(carried(depthColumn), this.value(depth))]),
+          : [this.#op.lt(carried(depthColumn), this.#val(depth))]),
         ...reached(next),
       ]),
     });
     return {
-      cte: a.cte.recursive(cteName, anchor, recursive, "distinct"),
+      cte: this.#a.cte.recursive(cteName, anchor, recursive, "distinct"),
       cteName,
       scope,
-      /** The walk's own alias, free again for a reader outside the CTE. */
       walk,
       parentColumns,
       childColumns,
       depthColumn,
     };
   }
-  /** `then` where `when` holds, `otherwise` where it does not. */
   #when(when: Sql, then: Sql, otherwise: Sql): Sql {
-    return this.adapter.expressions.caseWhen([{ when, then }], otherwise);
+    return this.#ex.caseWhen([{ when, then }], otherwise);
   }
-  /** One value, read by a subquery. */
-  #scalar(parts: Parameters<typeof assembleAdapterSelect>[1]): Sql {
-    return this.adapter.subqueries.scalar(
-      assembleAdapterSelect(this.adapter, parts)
-    );
+  #selectSql(parts: QueryParts): Sql {
+    return assembleAdapterSelect(this.#a, parts);
   }
-  /** Every one of `conditions`: none states no WHERE rather than `WHERE TRUE`. */
-  #all(conditions: readonly Sql[]): Sql | undefined {
-    return conditions.length === 0 ? undefined : this.#and(...conditions);
+  #aliasedIdent(name: string, alias: string): Sql {
+    return this.#named(this.#escaped(name), alias);
   }
-  /** Each expression aliased as the column of the same index. */
+  #int(value: number): Sql {
+    return this.#cast(this.#val(value), "integer");
+  }
+  #scalar(parts: QueryParts): Sql {
+    return this.#sq.scalar(this.#selectSql(parts));
+  }
+  #all(conditions: readonly (Sql | false | undefined)[]): Sql | undefined {
+    const out = conditions.filter((x): x is Sql => Boolean(x));
+    return out.length === 0 ? undefined : this.#and(...out);
+  }
   #aliased(names: readonly string[], expressions: readonly Sql[]): Sql[] {
     return names.map((name, index) => this.#named(expressions[index]!, name));
   }
 
-  /**
-   * A recursive relation remains one ordinary projected field. The recursive
-   * CTE carries only edge facts; one node table supplies each projected row,
-   * and the decoder owns path occurrences and cutoff omission. The recursive
-   * member expands every reached row below the bound with the same
-   * correlation and filter and prunes nothing (the cycle policy belongs to the
-   * decoder), because `decodeRecursiveCarrier` refuses a carrier in which a
-   * parent lacks its children at any level it is reached below the cutoff.
-   */
   #lowerRecursiveRelationProjection(
     relation: PreparedRelationProjection,
     recurrence: NormalizedRecurrence,
     parentAlias: string
   ): Sql {
-    const a = this.adapter;
     const model = relation.edge.target;
     const {
       cte,
@@ -5511,105 +4295,80 @@ export class SqlQueries extends Queries {
       edges: true,
       selector: relation.arguments.selector,
     });
-    const walkColumn = (name: string) => this.#at(walk, name);
-
-    const ids = this.alias();
-    const idColumns = childColumns.map((_, index) => `__${scope}_id_${index}`);
-    const distinctIds = assembleAdapterSelect(a, {
-      distinct: listed(childColumns.map(walkColumn)),
+    const wChild = this.#co(walk, childColumns);
+    const C = RECURSIVE_CARRIER;
+    const idOf = (k: readonly Sql[]) => this.#recursiveIdentity(model, k);
+    const ids = this.#al();
+    const idColumns = childColumns.map((_, i) => `__${scope}_id_${i}`);
+    const tag = (s: string) => `__${scope}_${s}`;
+    const distinctIds = this.#selectSql({
+      distinct: listed(wChild),
       distinctColumnAliases: idColumns,
-      columns: listed(this.#aliased(idColumns, childColumns.map(walkColumn))),
-      from: this.#named(this.#escaped(cteName), walk),
+      columns: listed(this.#aliased(idColumns, wChild)),
+      from: this.#aliasedIdent(cteName, walk),
     });
     const node = this.#rowAlias(model);
-    // The node's document in its shape's order, its fields then its gates:
-    // the order a document carried as an array is read in.
     const nodeShape = relation.projection.shape;
     const lowered = new Map(
       relation.projection.fields.map((field) => [field.name, field])
     );
-    const nodeDocument = this.carriedDocument(
-      [...Object.keys(nodeShape.fields), ...(nodeShape.gates ?? NO_GATES)].map(
-        (name): [string, Sql] => [
-          name,
-          this.#carriedValue(
-            // A gate is the one member the decoded shape does not list.
-            nodeShape.fields[name] ?? BOOLEAN_LEAF,
-            this.#lowerProjectionField(
-              relation.projection,
-              lowered.get(name)!,
-              node,
-              true
-            )
-          ),
-        ]
-      )
-    );
     const nodeCarrier = this.#object([
+      [C.k, idOf(this.#rowKey(model, node))],
       [
-        RECURSIVE_CARRIER.key,
-        this.#recursiveIdentity(model, this.#rowKey(model, node)),
+        C.w,
+        this.#cd(
+          [...objKeys(nodeShape.fields), ...(nodeShape.gates ?? NO_GATES)].map(
+            (name): [string, Sql] => [
+              name,
+              this.#carriedValue(
+                nodeShape.fields[name] ?? BOOLEAN_LEAF,
+                this.#lowerProjectionField(
+                  relation.projection,
+                  lowered.get(name)!,
+                  node,
+                  true
+                )
+              ),
+            ]
+          )
+        ),
       ],
-      [RECURSIVE_CARRIER.row, nodeDocument],
     ]);
     const idTable = this.#aside(distinctIds, ids);
-    const table = this.table(model, node);
-    const sameNode = this.sameRow(
-      model,
-      node,
-      idColumns.map((name) => this.#at(ids, name))
-    );
-    // Where the caller states each walk reaches few rows (`fewRows`), each is
-    // read by its key (`capabilities.readsNodesByKey`): joined, PostgreSQL,
-    // guessing ten rows a level, hashed the whole table once per outer row.
+    const table = this.#tbl(model, node);
+    const sameNode = this.#sr(model, node, this.#co(ids, idColumns));
     const byKey =
       recurrence.fewRows &&
-      a.capabilities.readsNodesByKey &&
+      this.#cap.readsNodesByKey &&
       this.#document(
-        this.#scalar({
-          columns: nodeCarrier,
-          from: table,
-          where: sameNode,
-        })
+        this.#scalar({ columns: nodeCarrier, from: table, where: sameNode })
       );
     const nodes = this.#scalar({
-      columns: a.json.agg(byKey || nodeCarrier),
+      columns: this.#js.agg(byKey || nodeCarrier),
       from: byKey ? idTable : sql`${idTable} ${this.#inner(table, sameNode)}`,
     });
 
-    const edgeWalk = this.alias();
-    const edgeChild = this.alias();
-    const edgeColumn = (name: string) => this.#at(edgeWalk, name);
-    const edgeCarrierName = `__${scope}_edge`;
+    const edgeWalk = this.#al();
+    const edgeChild = this.#al();
+    const eParent = this.#co(edgeWalk, parentColumns);
+    const eChild = this.#co(edgeWalk, childColumns);
+    const edgeCarrierName = tag("edge");
     const edgePairs: [string, Sql][] = [
-      [
-        RECURSIVE_CARRIER.parent,
-        this.#recursiveIdentity(model, parentColumns.map(edgeColumn)),
-      ],
-      [
-        RECURSIVE_CARRIER.child,
-        this.#recursiveIdentity(model, childColumns.map(edgeColumn)),
-      ],
+      [C.p, idOf(eParent)],
+      [C.c, idOf(eChild)],
     ];
     if (recurrence.depth !== false)
-      edgePairs.push([RECURSIVE_CARRIER.depth, edgeColumn(depthColumn)]);
-    const edgeCarrier = this.#object(edgePairs);
-    // Each parent's siblings in the caller's order, ties broken by the order
-    // owner's one complete key — the ordinary window's tie-break, not another.
-    // An order of key columns alone is read from the walk's own: joined
-    // only to be ordered, PostgreSQL, guessing ten rows a level, hashed the
-    // whole table once per outer row. Any other term is read from the joined
-    // child, after the walk's `UNION`, never carried through it.
-    const keys = this.schema.keys(model);
+      edgePairs.push([C.d, this.#at(edgeWalk, depthColumn)]);
+    const keys = this.#ks(model);
     const order = this.#completeOrder(
       model,
       this.#orderTerms(model, relation.arguments.orderBy, edgeChild),
       edgeChild
     );
     const keyed = order.map((term) =>
-      term.field === undefined || this.#gatedHere(model, term.field)
+      term.f === undefined || this.#gatedHere(model, term.f)
         ? -1
-        : keys.indexOf(term.field)
+        : keys.indexOf(term.f)
     );
     const joins = keyed.includes(-1);
     const siblingOrder = this.#lowerOrder(
@@ -5617,29 +4376,27 @@ export class SqlQueries extends Queries {
         ? order
         : order.map((term, index) => ({
             ...term,
-            expression: edgeColumn(childColumns[keyed[index]!]!),
+            e: eChild[keyed[index]!]!,
           }))
     );
-    const walked = this.#named(this.#escaped(cteName), edgeWalk);
-    const edgePage = assembleAdapterSelect(a, {
-      columns: this.#named(edgeCarrier, edgeCarrierName),
+    const walked = this.#aliasedIdent(cteName, edgeWalk);
+    const edgePage = this.#selectSql({
+      columns: this.#named(this.#object(edgePairs), edgeCarrierName),
       from: joins
         ? sql`${walked} ${this.#inner(
-            this.table(model, edgeChild),
-            this.sameRow(model, edgeChild, childColumns.map(edgeColumn))
+            this.#tbl(model, edgeChild),
+            this.#sr(model, edgeChild, eChild)
           )}`
         : walked,
       orderBy: listed([
-        ...parentColumns.map((name) => a.orderBy.asc(edgeColumn(name))),
+        ...eParent.map((c) => this.#ob.asc(c)),
         ...(siblingOrder ? [siblingOrder] : []),
       ]),
-      // MySQL otherwise merges the derived page into the aggregate reader and
-      // drops its ORDER BY. The adapter's unbounded LIMIT prevents that merge.
-      limit: a.noLimitValue,
+      limit: this.#a.noLimitValue,
     });
-    const edgePageAlias = this.alias();
+    const edgePageAlias = this.#al();
     const edges = this.#scalar({
-      columns: a.json.agg(
+      columns: this.#js.agg(
         this.#document(this.#at(edgePageAlias, edgeCarrierName))
       ),
       from: this.#aside(edgePage, edgePageAlias),
@@ -5647,38 +4404,23 @@ export class SqlQueries extends Queries {
 
     const carrier = (nodeFacts: Sql, edgeFacts: Sql) =>
       this.#object([
-        [
-          RECURSIVE_CARRIER.root,
-          this.#recursiveIdentity(model, this.#rowKey(model, parentAlias)),
-        ],
-        [RECURSIVE_CARRIER.nodes, this.#document(nodeFacts)],
-        [RECURSIVE_CARRIER.edges, this.#document(edgeFacts)],
+        [C.r, idOf(this.#rowKey(model, parentAlias))],
+        [C.n, this.#document(nodeFacts)],
+        [C.e, this.#document(edgeFacts)],
       ]);
-    if (!a.capabilities.supportsLateralJoins)
-      return a.subqueries.scalar(
-        sql`${cte} ${a.clauses.select(carrier(nodes, edges))}`
-      );
-    // MySQL materializes a correlated recursive CTE that is read twice (the
-    // nodes and the edges) once for the whole statement and hands every outer
-    // row the first row's facts. A lateral derived table is re-evaluated per
-    // outer row by definition, so the CTE and both readers live inside one
-    // wherever the provider spells LATERAL (PostgreSQL, MySQL); SQLite, which
-    // has no LATERAL, evaluates the correlated CTE per row as written above.
-    const one = this.alias();
-    const facts = this.alias();
-    const nodeFacts = `__${scope}_nodes`;
-    const edgeFacts = `__${scope}_edges`;
+    const cteSel = (body: Sql) => sql`${cte} ${this.#selClause(body)}`;
+    if (!this.#cap.supportsLateralJoins)
+      return this.#sq.scalar(cteSel(carrier(nodes, edges)));
+    const one = this.#al();
+    const facts = this.#al();
+    const nf = tag("nodes");
+    const ef = tag("edges");
     return this.#scalar({
-      columns: carrier(this.#at(facts, nodeFacts), this.#at(facts, edgeFacts)),
-      from: this.#aside(a.clauses.select(sql`1`), one),
+      columns: carrier(this.#at(facts, nf), this.#at(facts, ef)),
+      from: this.#aside(this.#selClause(sql`1`), one),
       joins: [
-        a.joins.lateral(
-          sql`${cte} ${a.clauses.select(
-            listed([
-              this.#named(nodes, nodeFacts),
-              this.#named(edges, edgeFacts),
-            ])
-          )}`,
+        this.#jn.lateral(
+          cteSel(listed([this.#named(nodes, nf), this.#named(edges, ef)])),
           facts
         ),
       ],
@@ -5686,51 +4428,36 @@ export class SqlQueries extends Queries {
   }
   grouped(model: AnyModel, args: Arguments): Query {
     const alias = this.rootAlias();
-    // The ONE `by` authority. Admission normalises `by` to an array and
-    // refuses its duplicates; the grouped read reads each member once and
-    // hands the grouped column SET to the two owners that have to know it —
-    // `having` and the grouped `orderBy` — instead of each re-reading `args`.
     const by = args.by!.map(groupedColumn);
     const grouped: ReadonlySet<string> = new Set(by.map(({ field }) => field));
     const stepped = by.some(({ step }) => step !== undefined);
-    // A dialect with no period vocabulary refuses before any statement.
-    if (stepped && !this.adapter.period) throw timeStepUnsupported();
-    // A read-gated model groups a masked window of its filtered rows (K5): a
-    // gate lowered once per row, where a gate repeated in the grouping, the
-    // projection and the order would be three expressions to the provider.
+    if (stepped && !this.#a.period) throw timeStepUnsupported();
     const masked = this.domain?.project?.window(this, model, args.where);
     let window = masked;
     let periods: Map<string, string> | undefined;
     if (stepped) {
-      // A period is computed once, in a window that exposes it as a column:
-      // written twice, with its zone bound twice, PostgreSQL no longer sees
-      // one grouped expression. Over a masked window a gated column is
-      // already NULL, and the window has applied `where`.
-      const inner = this.alias();
+      const inner = this.#al();
       periods = new Map();
       const columns = this.schema
         .storedFields(model)
         .map((field) =>
-          this.#named(
-            this.column(model, field, inner),
-            this.columnName(model, field)
-          )
+          this.#named(this.#col(model, field, inner), this.#cn(model, field))
         );
       for (const { field, step } of by) {
         if (step === undefined) continue;
         const name = periodColumnKey(periods.size);
         periods.set(field, name);
-        const { scalar } = this.physical(model, field);
+        const { scalar } = this.#ph(model, field);
         const state = scalar["~"].state;
         columns.push(
           this.#named(
-            this.adapter.period!.of(
-              this.column(model, field, inner),
+            this.#a.period!.of(
+              this.#col(model, field, inner),
               step,
               {
                 date: state.type === "date",
                 withTimezone: state.withTimezone === true,
-                nativeType: this.nativeType(scalar),
+                nativeType: this.natType(scalar),
               },
               args.timeZone ?? "UTC"
             ),
@@ -5738,22 +4465,18 @@ export class SqlQueries extends Queries {
           )
         );
       }
-      window = assembleAdapterSelect(this.adapter, {
+      window = this.#selectSql({
         columns: listed(columns),
-        from: masked ? this.#aside(masked, inner) : this.table(model, inner),
+        from: masked ? this.#aside(masked, inner) : this.#tbl(model, inner),
         where: masked ? undefined : this.lowerWhere(model, args.where, inner),
       });
     }
-    if (window) {
-      const from = this.#aside(window, alias);
-      const lower = () =>
-        this.#grouped(model, args, alias, by, grouped, periods, { from });
-      return masked ? this.#overMasked(lower) : lower();
-    }
-    return this.#grouped(model, args, alias, by, grouped, undefined, {
-      from: this.table(model, alias),
-      where: this.lowerWhere(model, args.where, alias),
-    });
+    const lower = () =>
+      this.#grouped(model, args, alias, by, grouped, periods, {
+        from: window ? this.#aside(window, alias) : this.#tbl(model, alias),
+        where: window ? undefined : this.lowerWhere(model, args.where, alias),
+      });
+    return masked ? this.#overMasked(lower) : lower();
   }
   #grouped(
     model: AnyModel,
@@ -5764,18 +4487,16 @@ export class SqlQueries extends Queries {
     periods: ReadonlyMap<string, string> | undefined,
     rows: { readonly from: Sql; readonly where?: Sql }
   ): Query {
-    const aggregates = this.#prepareAggregates(model, args);
+    const [, aggShape, aggCols] = this.#prepareAggregates(model, args);
     const fields: Record<string, Shape | Leaf> = {};
-    // A grouped key: the column, or the window's period column.
     const key = (field: string): Sql => {
       const period = periods?.get(field);
       return period === undefined
-        ? this.column(model, field, alias)
+        ? this.#col(model, field, alias)
         : this.#at(alias, period);
     };
     const columns: Sql[] = by.map(({ field, step }) => {
-      const declared = this.scalarShape(model, field);
-      // A period travels as the adapter's text, published as an ISO day.
+      const declared = this.#lf(model, field);
       const leaf: Leaf =
         step === undefined
           ? declared
@@ -5785,23 +4506,22 @@ export class SqlQueries extends Queries {
               nullable: declared.nullable,
               period: true,
             };
-      // A masked group reads a gated key as absent: the NULL group.
       fields[field] = this.#gatedHere(model, field)
         ? { ...leaf, nullable: true }
         : leaf;
       return this.#named(
         step === undefined
-          ? this.projectedColumn(model, field, alias)
-          : this.adapter.period!.text(key(field)),
+          ? this.pC(model, field, alias)
+          : this.#a.period!.text(key(field)),
         field
       );
     });
-    for (const [name, expression] of aggregates.columns(alias)) {
-      fields[name] = aggregates.fields_[name]!;
+    for (const [name, expression] of aggCols(alias)) {
+      fields[name] = aggShape[name]!;
       columns.push(this.#named(expression, name));
     }
     return {
-      sql: assembleAdapterSelect(this.adapter, {
+      sql: this.#selectSql({
         columns: listed(columns),
         from: rows.from,
         where: rows.where,
@@ -5813,21 +4533,19 @@ export class SqlQueries extends Queries {
             )
           : undefined,
         orderBy: this.#lowerOrder(
-          this.groupOrderTerms(model, args.orderBy, alias, grouped, periods)
+          this.grpOrd(model, args.orderBy, alias, grouped, periods)
         ),
-        limit: args.take === undefined ? undefined : this.value(args.take),
-        offset: args.skip === undefined ? undefined : this.value(args.skip),
+        limit: args.take === undefined ? undefined : this.#val(args.take),
+        offset: args.skip === undefined ? undefined : this.#val(args.skip),
       }),
       shape: { kind: "object", fields },
     };
   }
-  /** `having` is the same predicate vocabulary over aggregate targets. */
   #prepareHaving(model: AnyModel, having: Input): PreparedPredicate {
     return conjunction(
-      Object.entries(having).flatMap(([key, value]) => {
+      objEntries(having).flatMap(([key, value]) => {
         if (value === undefined) return [];
-        // Prisma negates each NOT arm and conjoins the negations.
-        if (this.combinator(model, key))
+        if (this.comb(model, key))
           return [
             this.combine(
               key,
@@ -5836,53 +4554,42 @@ export class SqlQueries extends Queries {
               )
             ),
           ];
-        const scalar = this.scalar(model, key);
+        const scalar = this.#sc(model, key);
         const filter = value as Input;
         const aggregated = AGGREGATES.filter(
           (name) => filter[name] !== undefined
         );
-        // A field-keyed condition names a grouped column: admission refuses
-        // one outside `by` at its path (`args/aggregate.ts`).
-        if (aggregated.length === 0)
-          return [this.prepareOperations({ kind: "column", scalar }, value)];
-        return aggregated.map((aggregate) =>
-          this.prepareOperations(
-            { kind: "aggregate", aggregate, scalar },
-            filter[aggregate]
-          )
-        );
+        return aggregated.length === 0
+          ? [this.prepOps({ kind: "column", scalar }, value)]
+          : aggregated.map((aggregate) =>
+              this.prepOps(
+                { kind: "aggregate", aggregate, scalar },
+                filter[aggregate]
+              )
+            );
       })
     );
   }
-  /**
-   * A grouped read orders by a grouped field or by an aggregate; admission
-   * refuses any other field at its `orderBy` path (`args/aggregate.ts`).
-   * A view's body states no order for a grouped root that takes no window
-   * (`raptor3/view-body.ts`).
-   */
-  protected groupOrderTerms(
+  protected grpOrd(
     model: AnyModel,
     input: Arguments["orderBy"],
     alias: string,
     grouped: ReadonlySet<string>,
     periods: ReadonlyMap<string, string> | undefined
   ): OrderTerm[] {
-    // A field grouped by a time step sorts by its period: the column's own
-    // order term (direction, placement, nullability) over the period column.
     const term = (name: string, direction: unknown): OrderTerm => {
       const ordered = this.#orderTerm(model, name, direction, alias);
       const period = periods?.get(name);
       return period === undefined
         ? ordered
-        : { ...ordered, expression: this.#at(alias, period) };
+        : { ...ordered, e: this.#at(alias, period) };
     };
     const terms = entries(input ?? {}).flatMap((order) =>
-      Object.entries(order).flatMap(([name, direction]) => {
+      objEntries(order).flatMap(([name, direction]) => {
         if (direction === undefined) return [];
         if (!isAggregate(name)) return [term(name, direction)];
-        return Object.entries(direction as Input).flatMap(([field, sort]) => {
-          const scalar =
-            field === "_all" ? undefined : this.scalar(model, field);
+        return objEntries(direction as Input).flatMap(([field, sort]) => {
+          const scalar = field === "_all" ? undefined : this.#sc(model, field);
           const split =
             name === "_sum" &&
             this.#splitSumSql(scalar!, this.#preparedColumn(scalar!, alias));
@@ -5890,11 +4597,11 @@ export class SqlQueries extends Queries {
             split
               ? split.order
               : [this.#aggregateExpression(name, scalar, alias)]
-          ).map((key) => this.#sortKey(key, sort === "desc", undefined, false));
+          ).map((key) => sortKey(key, sort === "desc", undefined, false));
         });
       })
     );
-    const ordered = new Set(terms.map((term) => term.field));
+    const ordered = new Set(terms.map((term) => term.f));
     for (const field of grouped)
       if (!ordered.has(field)) terms.push(term(field, "asc"));
     return terms;

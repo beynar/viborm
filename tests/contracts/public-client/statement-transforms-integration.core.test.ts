@@ -131,9 +131,7 @@ describe("deterministic statement-transform integration", () => {
 
     await expect(client.author.findMany()).rejects.toMatchObject({
       name: UnsupportedOperationError.name,
-      message: expect.stringContaining(
-        "2 bound values, above the verified limit of 1"
-      ),
+      message: expect.stringContaining("2 bind params (limit 1)"),
     });
   });
 

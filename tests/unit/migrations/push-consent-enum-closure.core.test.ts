@@ -239,10 +239,10 @@ describe("push enum consent closure", () => {
 
 describe("coverage low value", () => {
   test.each([
-    ["map:{", "malformed enum resolution"],
+    ["map:{", "Malformed enum resolution"],
     [
       'map:{"retired":"active", "unused":null}',
-      "non-canonical enum resolution",
+      "Non-canonical enum resolution",
     ],
     ['map:{"retired":1}', "only strings or null"],
   ])("refuses a replayed %s decision", async (decision, message) => {

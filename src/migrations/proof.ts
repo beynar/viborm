@@ -21,6 +21,7 @@ import { lockedSinceDecision } from "./pinned-session";
 import { fingerprintLive } from "./push-fingerprint";
 import { introspectManaged } from "./push-plan";
 import { managedTables, withManagedTables } from "./target";
+import { corrupt } from "./v1-parse-shared";
 import type { MarkerIndexPredicateV1, MigrationMarkerV1 } from "./v1-types";
 
 /**
@@ -122,10 +123,17 @@ export async function assertLockedSinceDecision(
     return;
   }
   throw new MigrationError(
-    "Another migration command moved the marker between two of this command's transactions. Nothing of the remaining path ran; running the command again re-reads the marker.",
+    "Marker moved concurrently; retry.",
     VibORMErrorCode.MIGRATION_MARKER_CONFLICT
   );
 }
+
+const drift = (message: string, meta?: Record<string, unknown>) =>
+  new MigrationError(
+    message,
+    VibORMErrorCode.MIGRATION_DRIFT,
+    meta ? { meta } : undefined
+  );
 
 export async function assertNoDrift(
   producer: Parameters<typeof introspectManaged>[0],
@@ -136,44 +144,25 @@ export async function assertNoDrift(
   await proveLive(producer, command, graph, markedSnapshotHash(graph, marker));
 }
 
-/** The authenticated snapshot a marker names, once its identity is proven. */
 export function markedSnapshotHash(
   graph: MigrationGraph,
   marker: MigrationMarkerV1
 ): Sha256 {
   if (marker.estateHash !== graph.estateHash) {
-    throw new MigrationError(
-      "Live marker estate does not match storage",
-      VibORMErrorCode.MIGRATION_DRIFT,
-      { meta: { estateHash: marker.estateHash } }
-    );
+    throw drift("Marker estate mismatch", {
+      estateHash: marker.estateHash,
+    });
   }
   if (marker.stateId) {
     const state = graph.states.get(marker.stateId);
-    if (!state) {
-      throw new MigrationError(
-        "Marker state is missing from the estate",
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
-    if (state.snapshotHash !== marker.snapshotHash) {
-      throw new MigrationError(
-        "Marker snapshot does not match the authenticated state",
-        VibORMErrorCode.MIGRATION_DRIFT
-      );
-    }
+    if (!state) corrupt("Marker state missing from estate");
+    if (state.snapshotHash !== marker.snapshotHash)
+      throw drift("Marker snapshot mismatch");
   } else if (marker.snapshotHash !== graph.emptySnapshotHash) {
-    throw new MigrationError(
-      "An empty-path marker must name the empty managed snapshot",
-      VibORMErrorCode.MIGRATION_DRIFT
-    );
+    throw drift("Empty-path marker snapshot mismatch");
   }
-  if ((marker.path.at(-1)?.stateId ?? null) !== marker.stateId) {
-    throw new MigrationError(
-      "Marker path does not end at the marked state",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if ((marker.path.at(-1)?.stateId ?? null) !== marker.stateId)
+    corrupt("Marker path end mismatch");
   let from: Sha256 | null = null;
   for (const edge of marker.path) {
     const state = graph.states.get(edge.stateId);
@@ -181,28 +170,12 @@ export function markedSnapshotHash(
       (item) =>
         item.transitionHash === edge.transitionHash && item.fromState === from
     );
-    if (!(state && parent)) {
-      throw new MigrationError(
-        "Marker path is not an authenticated arrival route",
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
+    if (!(state && parent)) corrupt("Marker path invalid");
     from = edge.stateId;
   }
-  // Proven above to be the marked state's, which the graph holds.
   return marker.snapshotHash;
 }
 
-/**
- * Proves the live managed schema is the snapshot: on PostgreSQL in one
- * statement (plan D5, the driver's `catalogDigest`), else, and where that digest
- * abstains, through an introspection, read once. On PostgreSQL it returns each
- * partial-index predicate that introspection read, the server's own deparse
- * (`pg_get_expr`), which a forward apply records beside the marker
- * (`casMarker`) for the no-op; the digest abstains on any partial index, so
- * a proof without introspection has none to record. `refusal` words the
- * drift; `differences` describes it on demand.
- */
 export async function proveLive(
   producer: Parameters<typeof introspectManaged>[0],
   command: BoundMigrationDriver,
@@ -211,28 +184,25 @@ export async function proveLive(
   refusal: (
     differences: () => Promise<string>
   ) => Promise<string> | string = async (differences) =>
-    `Live managed schema drifted from the authenticated snapshot. Differences: ${await differences()}`
+    `Live schema drifted from snapshot: ${await differences()}`
 ): Promise<readonly MarkerIndexPredicateV1[]> {
-  // `loadMigrationGraph` loads every state's snapshot and seeds the empty one.
   const expected = graph.snapshots.get(snapshotHash)!;
   const fingerprint = await fingerprintLive(expected, command, producer);
   const digest = await command.catalogDigest?.(producer, CONTROL_TABLES);
   if (digest !== undefined && digest === fingerprint) return [];
   const live = await introspectManaged(producer, command);
   if ((await fingerprintLive(live, command, producer)) !== fingerprint) {
-    throw new MigrationError(
-      await refusal(async () => JSON.stringify(await diff(live, expected))),
-      VibORMErrorCode.MIGRATION_DRIFT
+    throw drift(
+      await refusal(async () => JSON.stringify(await diff(live, expected)))
     );
   }
   if (digest !== undefined) {
     throw new MigrationError(
-      "The PostgreSQL catalog digest disagrees with the introspected schema, which matches the authenticated snapshot. This is a VibORM defect in the digest (drivers/postgres/catalog-digest.ts), not drift: nothing ran. Please report it with the snapshot.",
+      "PostgreSQL catalog digest disagrees with introspected schema.",
       VibORMErrorCode.INTERNAL_ERROR
     );
   }
   if (command.target.dialect !== "postgresql") return [];
-  // A materialized view's partial index under the view's name.
   return [...live.tables, ...(live.views ?? [])].flatMap((relation) =>
     (relation.indexes ?? []).flatMap((index) =>
       index.where
@@ -242,14 +212,6 @@ export async function proveLive(
   );
 }
 
-/**
- * Refuses, before any effect, a path that adopts a live table carrying what
- * changes how it behaves and no snapshot describes (`adoptionHazards`, each
- * dialect's own reading): the destination proof compares the snapshot's
- * vocabulary only, so it would call that table equal to the declaration. It
- * reads only the tables the path adopts; every other command and table is
- * left as it was.
- */
 export async function assertAdoptable(
   producer: Parameters<typeof introspectManaged>[0],
   command: BoundMigrationDriver,
@@ -269,10 +231,9 @@ export async function assertAdoptable(
   const features = hazards
     .filter(({ table }) => table === first.table)
     .map(({ feature }) => feature);
-  throw new MigrationError(
-    `Cannot adopt "${first.table}": it has ${features.join(", ")}, which its declaration does not state and the adoption proof cannot compare, so the table would not behave as declared. Remove them, or keep the table outside the estate. Nothing ran.`,
-    VibORMErrorCode.MIGRATION_DRIFT,
-    { meta: { table: first.table } }
+  throw drift(
+    `Cannot adopt "${first.table}": unrepresented features (${features.join(", ")}).`,
+    { table: first.table }
   );
 }
 
@@ -287,7 +248,7 @@ export async function assertEmptyManaged(
     (live.views?.length ?? 0) > 0
   ) {
     throw new MigrationError(
-      "Ordinary apply requires an empty managed target; use baseline to adopt an existing schema",
+      "apply requires empty target; use baseline to adopt.",
       VibORMErrorCode.MIGRATION_INVALID_STATE
     );
   }

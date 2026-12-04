@@ -1,9 +1,15 @@
 import type { AnyModel } from "@schema/model";
 import type { DecimalListScalarKeys } from "@schema/model/helper";
-import { entriesFromObject } from "@validation/primitives/from-object";
+import { lazyEntriesFromObject } from "@validation/primitives/from-object";
 import { scopeOperands } from "@validation/primitives/operand";
 import { conditionNodeOr } from "@validation/primitives/parameter";
-import v, { type V } from "../../primitives/v";
+import { array } from "../../primitives/array";
+import { object } from "../../primitives/object";
+import { optional } from "../../primitives/optional";
+import { fromKeys } from "../../primitives/record";
+import { refused } from "../../primitives/refused";
+import { union } from "../../primitives/union";
+import type { V } from "../../primitives/v";
 import type { ScalarSchemas } from "../index";
 import {
   type CompoundConstraintFilterSchema,
@@ -48,27 +54,26 @@ export const getWhereSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
   model: M,
   fieldSchemas: F
 ): WhereSchema<M, F> => {
-  // Build scalar and relation filter entries
-
-  const scalarFilter = entriesFromObject<F["scalars"], "filter">(
+  // Defer each field/relation filter until that key is actually validated
+  const scalarFilter = lazyEntriesFromObject<F["scalars"], "filter">(
     fieldSchemas.scalars,
     "filter"
   );
-  const relationFilter = entriesFromObject<F["relations"], "filter">(
+  const relationFilter = lazyEntriesFromObject<F["relations"], "filter">(
     fieldSchemas.relations,
     "filter"
   );
-  const polymorphicFilter = entriesFromObject<F["polymorphic"], "filter">(
+  const polymorphicFilter = lazyEntriesFromObject<F["polymorphic"], "filter">(
     fieldSchemas.polymorphic,
     "filter"
   );
 
   // Create the recursive where schema with AND/OR/NOT using thunks
-  const whereSchema: WhereSchema<M, F> = v.object({
+  const whereSchema: WhereSchema<M, F> = object({
     // Recursive AND/OR/NOT using thunks
-    AND: () => v.optional(v.union([whereSchema, v.array(whereSchema)])),
-    OR: () => v.optional(v.array(whereSchema)),
-    NOT: () => v.optional(v.union([whereSchema, v.array(whereSchema)])),
+    AND: () => optional(union([whereSchema, array(whereSchema)])),
+    OR: () => optional(array(whereSchema)),
+    NOT: () => optional(union([whereSchema, array(whereSchema)])),
     ...scalarFilter,
     ...relationFilter,
     ...polymorphicFilter,
@@ -95,7 +100,7 @@ type WhereUniqueIdentityEntries<
 > = UniqueFilterSchema<M, F>["entries"] &
   CompoundConstraintFilterSchema<M>["entries"];
 
-type DecimalListUniqueRefusalSchema = ReturnType<typeof v.refused>;
+type DecimalListUniqueRefusalSchema = ReturnType<typeof refused>;
 
 type DecimalListWhereUniqueEntries<M extends AnyModel> = V.FromKeys<
   DecimalListScalarKeys<M["~"]["state"]["scalars"]>[],
@@ -135,10 +140,7 @@ function getDecimalListWhereUniqueEntries(model: AnyModel) {
     const state = scalar["~"].state;
     if (state.type === "decimal" && state.array === true) keys.push(name);
   }
-  return v.fromKeys(
-    keys,
-    v.refused("A decimal list cannot be used as a unique selector or cursor.")
-  );
+  return fromKeys(keys, refused("Decimal list invalid as unique/cursor."));
 }
 
 export const getWhereUniqueSchema = <
@@ -148,10 +150,7 @@ export const getWhereUniqueSchema = <
   model: M,
   fieldSchemas: F
 ): WhereUniqueSchema<M, F> => {
-  // Single-field unique constraints
   const uniqueFilter = getUniqueFilter(model, fieldSchemas);
-
-  // Add compound constraints (ID + uniques) using the compound filter helpers
   const compoundConstraintFilter = getCompoundConstraintFilter(
     model,
     fieldSchemas
@@ -168,7 +167,7 @@ export const getWhereUniqueSchema = <
     ...decimalListRefusals.entries,
   };
 
-  return v.object(entries, {
+  return object(entries, {
     nonEmpty: true,
     requiresOneOf: [keys],
   });
@@ -276,7 +275,7 @@ export const getWhereUniqueExtendedSchema = <
   // it opens the same operand callbacks and needs the same scope. (The
   // discriminator entries are BARE values — no operand position there.)
   return scopeOperands(
-    v.object(entries, {
+    object(entries, {
       nonEmpty: true,
       requiresOneOf: [keys],
     }),

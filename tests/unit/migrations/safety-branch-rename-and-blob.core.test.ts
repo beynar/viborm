@@ -106,7 +106,7 @@ describe("SQL blob admission reads the first bytes before anything else", () => 
     expect(() => validateSqlRanges(withBom, sealed.dispatches)).toThrowError(
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-        message: "SQL blobs must be UTF-8 without a BOM",
+        message: "SQL refuses BOM",
       })
     );
   });

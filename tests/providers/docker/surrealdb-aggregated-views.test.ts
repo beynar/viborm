@@ -105,23 +105,23 @@ const TOTALS_BODY = [
 const BY_REGION_BODY =
   'DEFINE TABLE sa_by_region AS SELECT region, count() AS count FROM sa_sales GROUP BY region COMMENT "viborm_view_…";';
 const MARKER = /viborm_view_[0-9a-f]{40}/;
-const NO_KEY = /view that projects no key/;
+const NO_KEY = /has no key for findUnique/;
 const HAVING =
-  /View 'bad' cannot be created from a query that keeps the groups a having holds: SurrealDB keeps a view's groups current from its source's rows and has no filter of the groups themselves/;
+  /View 'bad' cannot be created from a query that keeps the groups a having holds: SurrealDB views do not support HAVING/;
 const WINDOW = /View 'bad' cannot be created from a query that takes a window/;
 const SKIPS = /View 'bad' cannot be created from a query that skips rows/;
 const ORDER = /View 'bad' cannot be created from a query that orders its rows/;
 const STEP =
-  /View 'bad' cannot be created from a query that groups by a time step: groupBy reads no time step on SurrealDB/;
+  /View 'bad' cannot be created from a query that groups by a time step: SurrealDB groupBy does not support time steps/;
 const DOUBLE_SUM =
-  /View 'bad' cannot be created from a query that sums the double 'ratio': SurrealDB keeps a view's sum by adding and subtracting each write/;
+  /View 'bad' cannot be created from a query that sums the double 'ratio': SurrealDB incremental double sums drift from groupBy/;
 const DOUBLE_AVG = /that averages the double 'ratio'/;
 const STRING_MIN =
-  /View 'bad' cannot be created from a query that takes the least 'label', which is no number and no dateTime: SurrealDB keeps a view's least and greatest values current for numbers/;
+  /View 'bad' cannot be created from a query that takes the least 'label', which is no number and no dateTime: SurrealDB view min\/max support numbers and dateTimes only/;
 const ENUM_MAX =
   /that takes the greatest 'currency', which is no number and no dateTime/;
 const KEY_MIN =
-  /View 'bad' cannot be created from a query that takes the least 'id', which holds a record: a key or a link is a record there/;
+  /View 'bad' cannot be created from a query that takes the least 'id', which holds a record: record keys\/links are not numeric in view aggregates/;
 const LINK_SUM = /that sums 'storeId', which holds a record/;
 const RELATION_FILTER =
   /View 'bad' cannot be created from a query that filters through a relation/;
@@ -734,7 +734,7 @@ describe.skipIf(!surrealUrl)("aggregated views on SurrealDB", () => {
       await expect(
         client.shopCounts.findMany({ include: { visits: true } } as never)
       ).rejects.toThrow(
-        "The view 'shopCounts' does not read 'visits': an aggregated view reads only a to-one of its source whose fields are all in its `by`"
+        "View 'shopCounts' omits 'visits': aggregated view needs `by` key"
       );
       expect(
         await client.shopCountsOver.findMany({ orderBy: { id: "asc" } })

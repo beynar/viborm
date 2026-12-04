@@ -171,9 +171,9 @@ const keys = (rows: unknown[]): unknown[] =>
   rows.map((row) => (row as { id: unknown }).id);
 
 const ARITY_SET_INCREMENT =
-  "UnsupportedOperationError: Primary key field 'id' accepts exactly one update operation; received set, increment.";
+  "UnsupportedOperationError: PK 'id' requires one update op; got set, increment.";
 const ARITY_NONE =
-  "UnsupportedOperationError: Primary key field 'id' accepts exactly one update operation; received none.";
+  "UnsupportedOperationError: PK 'id' requires one update op; got none.";
 
 describe("G4-02 — R-D2 (c) at the nested sites (decisions round 2)", () => {
   it("refuses a nested child update whose key names set beside an operator", async () => {
@@ -321,7 +321,7 @@ describe("G4-02 — R-D2 (c) at the nested sites (decisions round 2)", () => {
         create: { id: 1, label: "o" },
         update: { id: {} },
       },
-      "QueryEngineError: Unknown update operation: "
+      "QueryEngineError: Unknown update op: "
     );
   });
 });

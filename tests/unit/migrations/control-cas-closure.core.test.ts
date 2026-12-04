@@ -65,7 +65,7 @@ describe("migration marker compare-and-swap", () => {
       casMarker(failed, getMigrationDriver(failed), null, marker())
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_MARKER_CONFLICT,
-      message: expect.stringContaining("compare-and-swap failed"),
+      message: expect.stringContaining("Marker CAS failed"),
       originalCause: expect.any(Error),
     });
   });

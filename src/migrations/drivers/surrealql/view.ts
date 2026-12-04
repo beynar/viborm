@@ -64,33 +64,19 @@ import { Sql, sql } from "@sql";
 import { isRecord } from "@validation/value-guards";
 import type { ViewBodyWriter } from "../base";
 
-/** Why a view here reads its source's own fields and nothing else. */
-const STALE =
-  "SurrealDB keeps a view current for writes to its source table only, so what it reads of another table would go stale";
-/** Why a view here holds every row of its query, in no order. */
-const UNORDERED =
-  "SurrealDB keeps no order and no window in a view (ORDER BY, LIMIT and START do not parse in DEFINE TABLE … AS)";
-
-/** Why a view here holds no filter of its groups. */
-const UNFILTERED =
-  "SurrealDB keeps a view's groups current from its source's rows and has no filter of the groups themselves (no HAVING); filter them in a view over this one";
-/** Why a view here groups by fields and not by periods. */
-const NO_STEP = "groupBy reads no time step on SurrealDB, so no view holds one";
-/** Why a view here holds no sum or average of doubles. */
-const DRIFT =
-  "SurrealDB keeps a view's sum by adding and subtracting each write, which on doubles drifts from the sum groupBy reads (0.1 + 0.2 + 0.3 - 0.2 is not 0.1 + 0.3)";
-/** Why a view here holds no aggregate of a record. */
-const RECORD =
-  "a key or a link is a record there, which a view's math reads as no number";
-/** Why a view here holds a least or greatest value of numbers and dateTimes only. */
-const EXTREMES =
-  "SurrealDB keeps a view's least and greatest values current for numbers (math::min, math::max) and dateTimes (time::min, time::max) only";
+const STALE = "SurrealDB views track writes to the source table only";
+const UNORDERED = "SurrealDB views do not support ORDER BY, LIMIT, or START";
+const UNFILTERED = "SurrealDB views do not support HAVING";
+const NO_STEP = "SurrealDB groupBy does not support time steps";
+const DRIFT = "SurrealDB incremental double sums drift from groupBy";
+const RECORD = "record keys/links are not numeric in view aggregates";
+const EXTREMES = "SurrealDB view min/max support numbers and dateTimes only";
 
 /** Why a view here cannot hold what a view kept by its source's writes cannot. */
 const REASONS: KeptViewReasons = {
   stale: STALE,
   unordered: UNORDERED,
-  distinct: "a view on SurrealDB holds one row per row of its source",
+  distinct: "SurrealDB views keep one row per source row",
   unfiltered: UNFILTERED,
   noStep: NO_STEP,
 };

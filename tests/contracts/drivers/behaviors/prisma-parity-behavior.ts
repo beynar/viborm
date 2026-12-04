@@ -23,8 +23,8 @@ const roleAccount = s
 const schema = { ...windowUserPostSchema, roleAccount };
 
 /** Refusal messages these checks match on, hoisted so no test rebuilds them. */
-const EMPTY_SELECT_REFUSAL = /needs at least one truthy value/;
-const UNGROUPED_COLUMN_REFUSAL = /must be included in 'by'/;
+const EMPTY_SELECT_REFUSAL = /select requires at least one truthy field/;
+const UNGROUPED_COLUMN_REFUSAL = /must be in 'by'/;
 
 type ParityClientConfig = VibORMConfig<typeof schema>;
 

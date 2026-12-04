@@ -18,7 +18,7 @@ const post = s.model({
     .fields("id")
     .references("id"),
 });
-const UNKNOWN_FIELD_REFUSAL = /Unknown scalar field "unknown" on model 'post'/;
+const UNKNOWN_FIELD_REFUSAL = /Unknown scalar 'unknown' on 'post'/;
 
 describe("a model's field-reference table", () => {
   test("creates frozen, branded, identity-stable scalar references", () => {

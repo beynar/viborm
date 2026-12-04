@@ -6,6 +6,7 @@ import type { VibSchema } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  rebaseOpts,
   type ScalarState,
   type UpdateState,
   untypedKeyedScalarChain,
@@ -62,13 +63,15 @@ export class DecimalScalar<
   out State extends ScalarState<"decimal">,
 > extends untypedKeyedScalarChain<DecimalScalarState<State>> {
   private declare readonly state: DecimalScalarState<State>;
+  declare readonly ["~"]: {
+    state: DecimalScalarState<State>;
+    nativeType?: undefined;
+  };
 
   protected rebase(state: DecimalScalarState<State>): VibSchema {
     return v.decimal({
-      nullable: state.nullable,
-      array: state.array,
+      ...rebaseOpts(state),
       decimal: state.decimal,
-      schema: state.schema,
     });
   }
 
@@ -193,13 +196,6 @@ export class DecimalScalar<
     return super.map(columnName) as DecimalScalar<
       UpdateState<this["~"]["state"], { readonly columnName: string }>
     >;
-  }
-
-  get ["~"](): {
-    state: DecimalScalarState<State>;
-    nativeType?: undefined;
-  } {
-    return { state: this.state };
   }
 }
 

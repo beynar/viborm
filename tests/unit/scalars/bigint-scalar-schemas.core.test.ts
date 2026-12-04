@@ -590,7 +590,7 @@ describe("Increment BigInt Scalar", () => {
 
   test("runtime: rejects non-portable explicit zero", () => {
     expect(parse(schemas.create, 0n).issues?.[0]?.message).toContain(
-      "Explicit zero"
+      "0 disallowed on auto-increment"
     );
   });
 });

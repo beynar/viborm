@@ -49,8 +49,7 @@ const WRITE = /^(?:UPDATE|DELETE)\b[^;]*"pgcap_notes"/;
 /** n1 stops matching `active: true` after the premises, before the write. */
 const DRIFT = `UPDATE "pgcap_notes" SET "active" = false WHERE "id" = 'n1'`;
 
-const CHANGED = (verb: string) =>
-  `${verb} selected-row cardinality changed during its locked mutation.`;
+const CHANGED = (verb: string) => `${verb} row count changed.`;
 
 interface Drifting {
   readonly statements: string[];

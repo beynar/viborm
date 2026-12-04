@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import type { QueryExecutionContext, QueryResult } from "@drivers";
@@ -186,7 +187,7 @@ function assertAbsentTargetRefusal(failure: unknown): void {
   assert.equal(failure.code, VibORMErrorCode.NESTED_WRITE_FAILED);
   assert.equal(
     failure.message,
-    "Cannot update relation 'accounts': target record was not found for this parent."
+    "Cannot update 'accounts': target not found for parent."
   );
   assert.equal(failure.meta.relation, "accounts");
 }

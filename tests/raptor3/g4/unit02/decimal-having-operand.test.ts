@@ -86,7 +86,7 @@ describe("G4-02 decimal having _sum operand (§10.10)", () => {
     );
     assert.match(
       candidateOutcome,
-      /outside this provider's exact HAVING operand cast domain/
+      /Decimal 'amount' \(30\) exceeds cast domain\./
     );
   });
 });

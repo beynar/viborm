@@ -309,7 +309,7 @@ describe("decimal update — exactly one operation", () => {
     const result = parse(update, { set: "1", increment: "1" });
     if (!result.issues) throw new Error("Expected a refusal");
     expect(result.issues[0]?.message).toContain(
-      "exactly one operation: set, increment, decrement, multiply, divide"
+      "Decimal update requires one operation: set, increment, decrement, multiply, divide"
     );
   });
 

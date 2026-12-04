@@ -242,7 +242,7 @@ const TERMINAL_READS = /^\s*SELECT[\s\S]*"d28_widgets"/i;
  * (`shared/query.ts`), as opposed to the engine's internal row-count invariant.
  */
 const SHORT_WINDOW_REFUSAL =
-  /createMany with 'select' could not read back one of the created rows/;
+  /createMany with 'select' could not read back a row/;
 
 describe("D-28 — the driver parseResult middleware is a result consumer", () => {
   it("sees each operation's raw result exactly once on the live route", async () => {

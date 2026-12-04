@@ -33,33 +33,35 @@ import { describe, expect, it } from "vitest";
 import { ddlContext, pgEstateDriver } from "./_estate";
 
 const LONG_NAME =
-  /that is named 'b{52}', longer than 51 characters: the view that holds its body takes its name and '_viborm_body'/;
+  /View 'byShop' cannot use name 'b{52}' \(> 51 chars\): exceeds 63-byte limit/;
 const STALE_DOCUMENT =
-  /View 'byShop' cannot be created from a query that selects 'shop' through a relation: its triggers keep it current for the writes to its source table only/;
-const RELATION_FILTER = /that filters through a relation/;
-const WINDOW = /that takes a window/;
-const DISTINCT = /that keeps one row per distinct value/;
-const HAVING = /that keeps the groups a having holds/;
+  /View 'byShop' cannot selects 'shop' through a relation: triggers only track source table writes/;
+const RELATION_FILTER =
+  /filters through a relation: triggers only track source table writes/;
+const WINDOW = /takes a window: triggers recompute on unordered rows/;
+const DISTINCT =
+  /keeps one row per distinct value: triggers require one row per source row/;
+const HAVING = /keeps the groups a having holds: triggers do not filter groups/;
 const NO_KEY =
-  /View 'byShop' cannot be created from a query that does not select the key of 'sale': its triggers find the row a write touched by that key/;
+  /View 'byShop' cannot omit primary key of 'sale': triggers locate rows by primary key/;
 const NULLABLE_BY =
-  /that groups by the nullable 'region': a group of NULL has no key its triggers can find it by/;
-const OVER_A_VIEW = /that reads the view 'paid'/;
+  /View 'byShop' cannot group by nullable 'region': triggers cannot key NULL groups/;
+const OVER_A_VIEW =
+  /View 'over' cannot read view 'paid': triggers require a base table/;
 const SELF_CASCADE =
-  /View 'paid' cannot be kept current by triggers on MySQL: deleting a row of 'sales' cascades to 'sales', which the same delete reaches first, and MySQL refuses a trigger that changes a table its statement changes \(error 1442\)/;
-const READ_ON_UPDATE =
-  /changes its column 'shopId', which the view reads, on an update of 'shops' \(onUpdate "cascade"\)/;
+  /View 'paid' cannot be kept current by triggers on MySQL: cascade cycle 'sales' -> 'sales' hits MySQL error 1442 in triggers/;
+const READ_ON_UPDATE = /on 'sales\.shopId' onUpdate "cascade" fires no trigger/;
 const MYSQL_GROUPED =
-  /View 'by_shop' cannot be kept current by triggers on MySQL: aggregated views kept by triggers deadlock under concurrent writes to one group on MySQL/;
-const BOTH_KINDS = /materialized or kept by triggers, not both/;
-const UNSORTED_OBJECTS = /objects must be sorted by kind, then name/;
+  /View 'by_shop' cannot be kept current by triggers on MySQL: aggregated auto views unsupported on MySQL/;
+const BOTH_KINDS = /cannot be both materialized and auto/;
+const UNSORTED_OBJECTS = /\.objects not sorted/;
 const H = "a".repeat(40);
 const NARROWED_COLUMN =
-  /View 'by_url' cannot be kept current by triggers: its column 'url' would be stored as VARCHAR\(191\), narrower than its source's TEXT/;
+  /Auto view 'by_url' column 'url' \(VARCHAR\(191\)\) narrower than source 'docs\.url' \(TEXT\)/;
 const LOCKED_FILL =
   /^INSERT INTO `paid` \(`id`, `shopId`, `amount`\) SELECT `id`, `shopId`, `amount` FROM \(SELECT .* FOR SHARE\) AS `b` ON DUPLICATE KEY UPDATE `paid`\.`id` = `paid`\.`id`$/;
 const FOREIGN_BODY =
-  /relation "by_shop_viborm_body" is a view VibORM did not create, but this schema declares a view of that name/;
+  /PostgreSQL "by_shop_viborm_body" unmanaged view \(not VibORM\) conflicts with view/;
 const CUT_NAME = /^by_shop_viborm_on_p+_[0-9a-f]{8}$/;
 const PG_VERSION_14 = /140000/;
 const REFRESH_OPTION = /refresh/;
@@ -776,16 +778,14 @@ describe("advice", () => {
     expect(warned(["status"])).toEqual([
       expect.objectContaining({
         model: "byShop",
-        message: expect.stringContaining(
-          "'status', which no index of its source begins with: each write to the source reads all its rows"
-        ),
+        message: expect.stringContaining("[status] unindexed (full scan)"),
       }),
     ]);
     expect(warned(["shopId", "status"])).toEqual([
       expect.objectContaining({
         model: "byShop",
         message: expect.stringContaining(
-          "scans every row matching the indexed prefix"
+          "[shopId, status] unindexed (prefix scan)"
         ),
       }),
     ]);

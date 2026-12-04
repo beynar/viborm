@@ -76,7 +76,7 @@ export abstract class InsertValue {
  */
 export class Stored extends InsertValue {
   compute(): never {
-    throw new Error("Stored is no value: the update leaves its field out");
+    throw new Error("Stored has no value");
   }
 }
 

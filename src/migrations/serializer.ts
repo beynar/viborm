@@ -301,7 +301,7 @@ function refuseNarrowedColumns(
     }
     if (!read.toUpperCase().includes("TEXT")) continue;
     throw new UnsupportedOperationError(
-      `View '${view}' cannot be kept current by triggers: its column '${column}' would be stored as ${target.type}, narrower than its source's ${read}, and a longer value written to '${storage.source}' would be refused. Index '${sourceColumn}' on its source, which stores it there the same way.`,
+      `Auto view '${view}' column '${column}' (${target.type}) narrower than source '${storage.source}.${sourceColumn}' (${read}).`,
       { meta: { model: view, feature: "auto view" } }
     );
   }
@@ -457,7 +457,7 @@ export function serializeResolvedModels(
     // Every migration path states its schema here, so this is the one refusal.
     if (lightModels.has(model))
       throw new MigrationError(
-        `Model "${modelName}" comes from a light schema document, which leaves out the indexes a migration keeps: a push or a migration of it would drop them. Introspect the database without \`light\` to migrate.`,
+        `Model "${modelName}" is from a light schema; introspect without light to migrate.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE
       );
     const modelState = model["~"].state;
@@ -564,27 +564,22 @@ export function serializeResolvedModels(
     const incremented = columns.find((column) => column.autoIncrement);
     if (withoutRowid && incremented)
       throw new MigrationError(
-        `"${modelName}" is declared withoutRowid, and its ID "${incremented.name}" uses .increment(): SQLite's AUTOINCREMENT needs a rowid`,
+        `"${modelName}" withoutRowid incompatible with .increment() on "${incremented.name}".`,
         VibORMErrorCode.INVALID_INPUT,
         { meta: { model: modelName, field: incremented.name } }
       );
-    // A model without an ID (M001, refused by validation unless the caller
-    // skipped it) has no key to cluster on: the option would be dropped.
     if (withoutRowid && pkColumns.length === 0)
       throw new MigrationError(
-        `"${modelName}" is declared withoutRowid and has no ID: SQLite's WITHOUT ROWID needs a primary key`,
+        `"${modelName}" withoutRowid requires a primary key.`,
         VibORMErrorCode.INVALID_INPUT,
         { meta: { model: modelName } }
       );
-    // F006 refuses a nullable key member on the validated path; this is the
-    // one for `skipValidation`, which would publish a column every dialect
-    // builds NOT NULL, so every later proof of the state would refuse it.
     const nullableKey = columns.find(
       (column) => column.nullable && pkColumns.includes(column.name)
     );
     if (nullableKey)
       throw new MigrationError(
-        `"${modelName}.${nullableKey.name}" is nullable and a member of the ID: every database builds a primary-key column NOT NULL`,
+        `"${modelName}.${nullableKey.name}" PK column must be NOT NULL.`,
         VibORMErrorCode.INVALID_INPUT,
         { meta: { model: modelName, field: nullableKey.name } }
       );
@@ -636,7 +631,7 @@ export function serializeResolvedModels(
       // name here, and two indexes under one name fail the second CREATE.
       if (indexes.some(({ name }) => name === rawIndex.name))
         throw new MigrationError(
-          `The raw index "${modelName}.${rawIndex.name}" has the name of another index of "${modelName}": give one of them another name.`,
+          `Raw index "${modelName}.${rawIndex.name}" has the name of another index.`,
           VibORMErrorCode.INVALID_INPUT,
           { meta: { model: modelName, indexName: rawIndex.name } }
         );
@@ -681,10 +676,7 @@ export function serializeResolvedModels(
             (existing.pairKey !== pairKey ||
               JSON.stringify(existing.def) !== JSON.stringify(memberDef))
           ) {
-            throw new Error(
-              `Junction table "${memberDef.name}" is shared by multiple distinct relation pairs. ` +
-                "Give each pair a distinct .name() or its own .through() table name."
-            );
+            throw junctionCollisionError(memberDef.name);
           }
           if (!existing) {
             junctionTables.set(memberDef.name, { def: memberDef, pairKey });
@@ -954,123 +946,40 @@ export function serializeResolvedModels(
       );
     }
 
-    const sourcePkFields = getPrimaryKeyFieldDefs(
-      model,
-      migrationDriver,
-      index
-    );
-    const targetPkFields = getPrimaryKeyFieldDefs(
-      targetModel,
-      migrationDriver,
-      index
-    );
     const topology = edge.topology;
-    // Decorate the owner's members with the driver-typed key defs by index:
-    // the members were zipped from these same row-key lists, so both sides
-    // carry exactly one member per key def and the lookup cannot miss.
-    const sourceMembers = topology.source.members.map((member, index) => ({
-      column: member.junctionField,
-      pk: sourcePkFields[index]!,
-    }));
-    const targetMembers = topology.target.members.map((member, index) => ({
-      column: member.junctionField,
-      pk: targetPkFields[index]!,
-    }));
-
-    // Canonical column order: sorted model names decide (as the generated
-    // table name does), so both sides serialize the identical table. Each
-    // side carries its own foreign key's actions, so the reorder below moves
-    // an action with the table and columns it constrains. Prisma parity: an
-    // action the owner left unstated is CASCADE, so deleting an endpoint row
-    // removes its associations.
-    const sourceSide = {
-      members: sourceMembers,
-      table: sourceTableName,
-      sortKey: modelName.toLowerCase(),
-      onDelete: junctionOnDelete(topology.source),
-      onUpdate: topology.source.onUpdate ?? "cascade",
-    };
-    const targetSide = {
-      members: targetMembers,
-      table: targetTableName,
-      sortKey: targetModelName.toLowerCase(),
-      onDelete: junctionOnDelete(topology.target),
-      onUpdate: topology.target.onUpdate ?? "cascade",
-    };
-    let [first, second] = [sourceSide, targetSide];
-    if (!topology.sourceIsFirst) {
-      [first, second] = [second, first];
-    }
-
-    const firstColumns = first.members.map((member) => member.column);
-    const secondColumns = second.members.map((member) => member.column);
-
-    const junctionDef: TableDef = {
-      name: topology.table,
-      columns: [
-        ...first.members.map((member) => ({
-          name: member.column,
-          type: member.pk.type,
-          nullable: false,
-        })),
-        ...second.members.map((member) => ({
-          name: member.column,
-          type: member.pk.type,
-          nullable: false,
-        })),
-      ],
-      primaryKey: { columns: [...firstColumns, ...secondColumns] },
-      // The PK covers first-side lookups; reverse traversal needs one
-      // index over the complete second-side stored reference.
-      indexes: [
-        {
-          name: topology.reverseIndexName(),
-          columns: secondColumns,
-          unique: false,
-        },
-      ],
-      foreignKeys: [
-        {
-          name: topology.foreignKeyName(
-            topology.sourceIsFirst ? "source" : "target"
-          ),
-          columns: firstColumns,
-          referencedTable: first.table,
-          referencedColumns: first.members.map((member) => member.pk.column),
-          onDelete: first.onDelete,
-          onUpdate: first.onUpdate,
-        },
-        {
-          name: topology.foreignKeyName(
-            topology.sourceIsFirst ? "target" : "source"
-          ),
-          columns: secondColumns,
-          referencedTable: second.table,
-          referencedColumns: second.members.map((member) => member.pk.column),
-          onDelete: second.onDelete,
-          onUpdate: second.onUpdate,
-        },
-      ],
-      uniqueConstraints: [],
-    };
+    const [firstKey, secondKey] = topology.sourceIsFirst
+      ? [modelName.toLowerCase(), targetModelName.toLowerCase()]
+      : [targetModelName.toLowerCase(), modelName.toLowerCase()];
+    const junctionDef = buildJunctionTable({
+      sourceModel: model,
+      sourceTable: sourceTableName,
+      targetModel,
+      targetTable: targetTableName,
+      topology,
+      sourceActions: {
+        onDelete: junctionOnDelete(topology.source),
+        onUpdate: topology.source.onUpdate ?? "cascade",
+      },
+      targetActions: {
+        onDelete: junctionOnDelete(topology.target),
+        onUpdate: topology.target.onUpdate ?? "cascade",
+      },
+      migrationDriver,
+      relations: index,
+    });
 
     // Both sides of a pair serialize identically after canonicalization, so
     // a mismatch means two different relation pairs collide on one table.
     // Pair identity (models + relation name) catches collisions even when
     // the column defs happen to be byte-identical.
-    const pairKey = `${[first.sortKey, second.sortKey].join("::")}::${
-      topology.pairName ?? ""
-    }`;
+    const pairKey = `${firstKey}::${secondKey}::${topology.pairName ?? ""}`;
     const existing = junctionTables.get(topology.table);
     if (existing) {
       if (
         existing.pairKey !== pairKey ||
         JSON.stringify(existing.def) !== JSON.stringify(junctionDef)
       ) {
-        throw new Error(
-          `Junction table "${topology.table}" is shared by multiple distinct many-to-many relation pairs. ` +
-            "Give each pair a distinct .name() or its own .through() table name."
-        );
+        throw junctionCollisionError(topology.table);
       }
       continue;
     }
@@ -1121,17 +1030,122 @@ export function serializeResolvedModels(
 // HELPER FUNCTIONS
 // =============================================================================
 
-/**
- * Serialize ONE polymorphic collection member's junction table, byte-reusing
- * the ordinary junction template: canonical orientation, driver types zipped
- * BY INDEX against the stored topology's sides, PK without a name, one
- * reverse index when uniqueness does not cover it, and two FIXED-cascade foreign keys —
- * `resolveJunctionPairActions` is NEVER called on this path (member actions
- * are cascade by design; a hostile referential-action spelling never reaches
- * this DDL). Consumes ONLY the stored `ResolvedJunctionTopology`: every
- * physical name comes from the topology's own methods, never reconstructed
- * from naming conventions.
- */
+const junctionCollisionError = (tableName: string) =>
+  new Error(
+    `Junction table "${tableName}" is shared by distinct relation pairs; use distinct .name() or .through().`
+  );
+
+type JunctionActions = {
+  readonly onDelete: ForeignKeyDef["onDelete"];
+  readonly onUpdate: ForeignKeyDef["onUpdate"];
+};
+
+const CASCADE_ACTIONS: JunctionActions = {
+  onDelete: "cascade",
+  onUpdate: "cascade",
+};
+
+function buildJunctionTable({
+  sourceModel,
+  sourceTable,
+  targetModel,
+  targetTable,
+  topology,
+  sourceActions,
+  targetActions,
+  uniqueTargetName,
+  migrationDriver,
+  relations,
+}: {
+  sourceModel: AnyModel;
+  sourceTable: string;
+  targetModel: AnyModel;
+  targetTable: string;
+  topology:
+    | ResolvedJunctionEdge["topology"]
+    | ResolvedVariantJunctionMember["topology"];
+  sourceActions: JunctionActions;
+  targetActions: JunctionActions;
+  uniqueTargetName?: () => string;
+  migrationDriver: MigrationDriver;
+  relations: ResolvedRelationIndex;
+}): TableDef {
+  const zip = (
+    model: AnyModel,
+    members: readonly { readonly junctionField: string }[]
+  ) => {
+    const pks = getPrimaryKeyFieldDefs(model, migrationDriver, relations);
+    return members.map((member, index) => ({
+      column: member.junctionField,
+      pk: pks[index]!,
+    }));
+  };
+  const sourceMembers = zip(sourceModel, topology.source.members);
+  const targetMembers = zip(targetModel, topology.target.members);
+  const sourceSide = {
+    members: sourceMembers,
+    table: sourceTable,
+    actions: sourceActions,
+  };
+  const targetSide = {
+    members: targetMembers,
+    table: targetTable,
+    actions: targetActions,
+  };
+  const [first, second] = topology.sourceIsFirst
+    ? [sourceSide, targetSide]
+    : [targetSide, sourceSide];
+  const firstColumns = first.members.map((member) => member.column);
+  const secondColumns = second.members.map((member) => member.column);
+  const makeFk = (
+    side: typeof first,
+    columns: string[],
+    role: "source" | "target"
+  ): ForeignKeyDef => ({
+    name: topology.foreignKeyName(role),
+    columns,
+    referencedTable: side.table,
+    referencedColumns: side.members.map((member) => member.pk.column),
+    onDelete: side.actions.onDelete,
+    onUpdate: side.actions.onUpdate,
+  });
+  return {
+    name: topology.table,
+    columns: [...first.members, ...second.members].map((member) => ({
+      name: member.column,
+      type: member.pk.type,
+      nullable: false,
+    })),
+    primaryKey: { columns: [...firstColumns, ...secondColumns] },
+    indexes:
+      uniqueTargetName && topology.sourceIsFirst
+        ? []
+        : [
+            {
+              name: topology.reverseIndexName(),
+              columns: secondColumns,
+              unique: false,
+            },
+          ],
+    foreignKeys: [
+      makeFk(first, firstColumns, topology.sourceIsFirst ? "source" : "target"),
+      makeFk(
+        second,
+        secondColumns,
+        topology.sourceIsFirst ? "target" : "source"
+      ),
+    ],
+    uniqueConstraints: uniqueTargetName
+      ? [
+          {
+            name: uniqueTargetName(),
+            columns: targetMembers.map((member) => member.column),
+          },
+        ]
+      : [],
+  };
+}
+
 function serializeMemberJunction(
   ownerModel: AnyModel,
   ownerTableName: string,
@@ -1141,120 +1155,23 @@ function serializeMemberJunction(
 ): TableDef {
   const junction = member.topology;
   const targetModel = junction.target.model;
-  const targetModelName = targetModel["~"].names.ts;
-  const targetTableName = getModelTableName(
+  return buildJunctionTable({
+    sourceModel: ownerModel,
+    sourceTable: ownerTableName,
     targetModel,
-    targetModelName?.toLowerCase() ?? "unknown"
-  );
-  const sourcePkFields = getPrimaryKeyFieldDefs(
-    ownerModel,
+    targetTable: getModelTableName(
+      targetModel,
+      targetModel["~"].names.ts?.toLowerCase() ?? "unknown"
+    ),
+    topology: junction,
+    sourceActions: CASCADE_ACTIONS,
+    targetActions: CASCADE_ACTIONS,
+    uniqueTargetName: member.uniqueTarget
+      ? () => junction.uniqueTargetName()
+      : undefined,
     migrationDriver,
-    relations
-  );
-  const targetPkFields = getPrimaryKeyFieldDefs(
-    targetModel,
-    migrationDriver,
-    relations
-  );
-  // Decorate the sides with the driver-typed key defs by index: the stored
-  // topology zipped its members from the same model-key-catalog row keys these
-  // defs come from, so both lists carry exactly one entry per key def.
-  const sourceMembers = junction.source.members.map(
-    (junctionMember, index) => ({
-      column: junctionMember.junctionField,
-      pk: sourcePkFields[index]!,
-    })
-  );
-  const targetMembers = junction.target.members.map(
-    (junctionMember, index) => ({
-      column: junctionMember.junctionField,
-      pk: targetPkFields[index]!,
-    })
-  );
-
-  const sourceSide = { members: sourceMembers, table: ownerTableName };
-  const targetSide = { members: targetMembers, table: targetTableName };
-  let [first, second] = [sourceSide, targetSide];
-  if (!junction.sourceIsFirst) {
-    [first, second] = [second, first];
-  }
-
-  const firstColumns = first.members.map(
-    (junctionMember) => junctionMember.column
-  );
-  const secondColumns = second.members.map(
-    (junctionMember) => junctionMember.column
-  );
-
-  return {
-    name: junction.table,
-    columns: [
-      ...first.members.map((junctionMember) => ({
-        name: junctionMember.column,
-        type: junctionMember.pk.type,
-        nullable: false,
-      })),
-      ...second.members.map((junctionMember) => ({
-        name: junctionMember.column,
-        type: junctionMember.pk.type,
-        nullable: false,
-      })),
-    ],
-    primaryKey: { columns: [...firstColumns, ...secondColumns] },
-    // The PK covers the first side. A singular target on the second side has
-    // its unique constraint already; otherwise reverse lookup needs an index.
-    indexes:
-      member.uniqueTarget && junction.sourceIsFirst
-        ? []
-        : [
-            {
-              name: junction.reverseIndexName(),
-              columns: secondColumns,
-              unique: false,
-            },
-          ],
-    foreignKeys: [
-      {
-        name: junction.foreignKeyName(
-          junction.sourceIsFirst ? "source" : "target"
-        ),
-        columns: firstColumns,
-        referencedTable: first.table,
-        referencedColumns: first.members.map(
-          (junctionMember) => junctionMember.pk.column
-        ),
-        onDelete: "cascade",
-        onUpdate: "cascade",
-      },
-      {
-        name: junction.foreignKeyName(
-          junction.sourceIsFirst ? "target" : "source"
-        ),
-        columns: secondColumns,
-        referencedTable: second.table,
-        referencedColumns: second.members.map(
-          (junctionMember) => junctionMember.pk.column
-        ),
-        onDelete: "cascade",
-        onUpdate: "cascade",
-      },
-    ],
-    // The unique side is the complete ordered TARGET side, NOT the reverse
-    // index flipped: when the target sorts canonical-first the reverse index
-    // covers the OWNER side, and the PK prefix does not make target columns
-    // unique. The name is asked LAST (idx → first fkey → second fkey → key)
-    // so the other three refusal positions stay where they are.
-    uniqueConstraints: member.uniqueTarget
-      ? [
-          {
-            name: junction.uniqueTargetName(),
-            columns: targetMembers.map(
-              (junctionMember) => junctionMember.column
-            ),
-          },
-        ]
-      : [],
-  };
+    relations,
+  });
 }
 
 /**

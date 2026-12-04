@@ -13,8 +13,7 @@ import { s } from "@schema";
 import { sql } from "@sql";
 import { describe, expect, test } from "vitest";
 
-const REFUSED_BOUND =
-  /"relationsPerStatement" option must be a positive integer/;
+const REFUSED_BOUND = /"relationsPerStatement" must be positive int/;
 
 const scratchDdl = (adapter: DatabaseAdapter): string[] =>
   getAdapterInternals(adapter)

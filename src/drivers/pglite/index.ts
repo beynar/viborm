@@ -20,9 +20,20 @@ import {
   type PGliteOptions,
   type Transaction,
 } from "@electric-sql/pglite";
-import { Driver, type QueryExecutionContext } from "../driver";
+import { QueryError } from "@errors";
+import type { Sql } from "@sql";
+import { type AnyDriver, Driver, type QueryExecutionContext } from "../driver";
 import { getExecutionTransactionPhases } from "../execution-context";
-import { normalizeProviderRowCount } from "../normalized-result";
+import {
+  assertNormalizedQueryResult,
+  createNormalizedResultMeta,
+  normalizeProviderRowCount,
+} from "../normalized-result";
+import {
+  assertPositionalRows,
+  type ProjectionExecutionResult,
+  registerPositionalResultDriver,
+} from "../positional-result";
 import {
   nestedTransactionDispatchError,
   resolveNamespaceOption,
@@ -38,11 +49,13 @@ import {
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import type { QueryResult } from "../types";
 
-const temporalParsers = Object.fromEntries(
-  [1082, 1114, 1184, 1115, 1182, 1185].map((oid) => [
-    oid,
-    (value: string) => value,
-  ])
+const temporalParsers = Object.freeze(
+  Object.fromEntries(
+    [1082, 1114, 1184, 1115, 1182, 1185].map((oid) => [
+      oid,
+      (value: string) => value,
+    ])
+  )
 );
 
 // ============================================================
@@ -94,11 +107,17 @@ function isPGliteDatabase(client: PGlite | Transaction): client is PGlite {
 // ============================================================
 
 export class PGliteDriver extends Driver<PGlite, Transaction> {
+  static readonly #executeEntry = PGliteDriver.prototype._execute;
+  static readonly #execute = PGliteDriver.prototype.execute;
+  static readonly #typedStatement =
+    PGliteDriver.prototype.executeTypedStatement;
   declare readonly adapter: DatabaseAdapter;
   readonly maxBindParametersPerStatement: number | undefined = 32_767;
   protected override readonly serializeTransactions = true;
 
   private readonly driverOptions: PGliteDriverOptions;
+  /** The adapter and its parsers as installed, which positional rows require. */
+  readonly #installed: readonly unknown[];
   /**
    * The EXACT database the caller supplied, or absent when this driver makes
    * its own. Identity, settled here from ONE read, is the whole ownership
@@ -122,6 +141,12 @@ export class PGliteDriver extends Driver<PGlite, Transaction> {
     }
 
     installPostgresAdapter(this, namespace, options);
+    this.#installed = PGliteDriver.#surface(this);
+    registerPositionalResultDriver(
+      this,
+      (query, context) => this.#executePositional(query, context),
+      PGliteDriver.isPositionalCandidate
+    );
   }
 
   /**
@@ -209,6 +234,103 @@ export class PGliteDriver extends Driver<PGlite, Transaction> {
       rows: result.rows,
       rowCount: result.rows.length > 0 ? result.rows.length : affectedRows,
     };
+  }
+
+  /**
+   * A collection read as positional rows: PGlite's `rowMode: "array"` hands
+   * each row over as an array and the column list once, instead of building an
+   * object keyed by every column name for every row.
+   */
+  #executePositional(
+    query: Sql,
+    context: QueryExecutionContext
+  ): Promise<ProjectionExecutionResult> {
+    return this.executeTypedStatement(
+      query,
+      context,
+      async (
+        client,
+        sql,
+        params,
+        executionContext
+      ): Promise<ProjectionExecutionResult> => {
+        const resultContext = {
+          provider: this.driverName,
+          operation: executionContext.operation ?? "execute",
+        };
+        if (!PGliteDriver.isPositionalCandidate(this)) {
+          const result = await this.execute<unknown>(
+            client,
+            sql,
+            params,
+            executionContext
+          );
+          assertNormalizedQueryResult(result, resultContext);
+          return { kind: "borrowed", result };
+        }
+        const result = await client.query<unknown[]>(sql, params, {
+          parsers: temporalParsers,
+          rowMode: "array",
+        });
+        const affectedRows = normalizeProviderRowCount(
+          result.affectedRows,
+          resultContext
+        );
+        const rows: unknown[] = result.rows;
+        if (rows.length > 0 && !Array.isArray(rows[0])) {
+          const borrowed = { rows, rowCount: rows.length };
+          assertNormalizedQueryResult(borrowed, resultContext);
+          return { kind: "borrowed", result: borrowed };
+        }
+        if (!Array.isArray(result.fields)) {
+          if (rows.length === 0) {
+            return {
+              kind: "borrowed",
+              result: { rows, rowCount: affectedRows },
+            };
+          }
+          throw new QueryError(
+            `Driver "${resultContext.provider}" malformed positional rows for "${resultContext.operation}".`,
+            { meta: createNormalizedResultMeta(resultContext) }
+          );
+        }
+        const columns = result.fields.map((field) => field.name);
+        assertPositionalRows(rows, columns, resultContext);
+        return { kind: "positional", rows, columns };
+      }
+    );
+  }
+
+  private static isPositionalCandidate(driver: AnyDriver): boolean {
+    if (!(driver instanceof PGliteDriver)) return false;
+    const installed = driver.#installed;
+    const { adapter } = driver;
+    const { result } = adapter;
+    return (
+      Object.getPrototypeOf(driver) === PGliteDriver.prototype &&
+      driver._execute === PGliteDriver.#executeEntry &&
+      driver.execute === PGliteDriver.#execute &&
+      driver.executeTypedStatement === PGliteDriver.#typedStatement &&
+      driver.result === undefined &&
+      installed[0] === adapter &&
+      installed[1] === result &&
+      installed[2] === result.parseField &&
+      installed[3] === result.parseRelation &&
+      installed[4] === result.parseResult
+    );
+  }
+
+  /** The adapter and the parsers positional rows are decoded by. */
+  static #surface(driver: PGliteDriver): readonly unknown[] {
+    const { adapter } = driver;
+    const { result } = adapter;
+    return [
+      adapter,
+      result,
+      result.parseField,
+      result.parseRelation,
+      result.parseResult,
+    ];
   }
 
   /**

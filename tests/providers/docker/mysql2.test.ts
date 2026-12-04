@@ -498,9 +498,7 @@ describeIf("MySQL2 Driver", () => {
           create: { id: "entry", email: "entry@test.com" },
           update: { email: "entry@test.com" },
         })
-      ).rejects.toThrow(
-        "cannot execute non-returning upsert writes atomically because public result parsing cannot be rolled back after an atomic batch commits"
-      );
+      ).rejects.toThrow("Non-returning upsert requires rollback.");
     } finally {
       await client.$disconnect();
     }

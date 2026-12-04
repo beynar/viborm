@@ -903,7 +903,7 @@ export function runRowScopeBehavior(provider: RowScopeProvider): void {
       );
       expect(refused).toBeInstanceOf(NestedWriteError);
       expect((refused as NestedWriteError).message).toContain(
-        "target record was not found"
+        "target not found"
       );
       expect(
         await base.post.findUniqueOrThrow({
@@ -1144,7 +1144,7 @@ export function runRowScopeBehavior(provider: RowScopeProvider): void {
       const refused = await failure(db.stamp.findMany(read));
       expect(refused).toBeInstanceOf(QueryEngineError);
       expect((refused as Error).message).toBe(
-        "Polymorphic relation 'subject' references a missing 'post' record."
+        "Polymorphic 'subject' missing 'post' record."
       );
     });
 
@@ -1160,8 +1160,7 @@ export function runRowScopeBehavior(provider: RowScopeProvider): void {
       await client.$executeRaw(
         sql`UPDATE ${table("pin")} SET ${ident("subject_id")} = ${999} WHERE ${ident("id")} = ${2}`
       );
-      const missing =
-        "Polymorphic relation 'subject' references a missing 'post' record.";
+      const missing = "Polymorphic 'subject' missing 'post' record.";
       for (const read of [
         db.pin.findMany({ include: { subject: true } }),
         db.pin.findMany({ include: { subject: true }, deleted: "with" }),
@@ -1200,7 +1199,7 @@ export function runRowScopeBehavior(provider: RowScopeProvider): void {
       );
       expect(orphan).toBeInstanceOf(QueryEngineError);
       expect((orphan as Error).message).toBe(
-        "Polymorphic relation 'items' references a missing 'tag' record."
+        "Polymorphic 'items' missing 'tag' record."
       );
       // Photo 2 in both albums: the singular inverse is malformed although
       // the second album is hidden and only one row is visible.
@@ -1456,7 +1455,7 @@ export function runRowScopeBehavior(provider: RowScopeProvider): void {
       );
       expect(deleted).toBeInstanceOf(NestedWriteError);
       expect((deleted as NestedWriteError).message).toContain(
-        "target record was not found"
+        "target not found"
       );
       // The call rolled back as one unit: neither write landed.
       expect(
@@ -1476,7 +1475,7 @@ export function runRowScopeBehavior(provider: RowScopeProvider): void {
       );
       expect(parent).toBeInstanceOf(NestedWriteError);
       expect((parent as NestedWriteError).message).toContain(
-        "depends on an earlier 'update' target write"
+        "depends on 'update' (target)"
       );
       // A lookup that reads a to-many relation reads its domain's fields too:
       // once comment 100 is hidden, post 10 has no visible comment.
@@ -1496,7 +1495,7 @@ export function runRowScopeBehavior(provider: RowScopeProvider): void {
       );
       expect(related).toBeInstanceOf(NestedWriteError);
       expect((related as NestedWriteError).message).toContain(
-        "target record was not found"
+        "target not found"
       );
       expect(
         await base.node.findUniqueOrThrow({

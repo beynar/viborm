@@ -43,8 +43,8 @@ const FORWARD_SQL = "SELECT 'standing-forward'";
 /** A state newer code applied after the root: no estate here holds it. */
 const NEWER_STATE = "a".repeat(64) as Sha256;
 const NEWER_TRANSITION = "b".repeat(64) as Sha256;
-const AHEAD = /ahead of this migration history/;
-const UNKNOWN = /unknown to this migration estate/;
+const AHEAD = /ahead of history/;
+const UNKNOWN = /Marker names unknown state/;
 const LEDGER_READ = /^SELECT payload FROM "_viborm_migration_log"/;
 
 async function publishRoot() {

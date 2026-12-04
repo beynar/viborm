@@ -529,7 +529,7 @@ export function enumEvolutionTests(open: OpenEnumEvolutionNamespace): void {
     const refusal = {
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringContaining(
-        `CHECK constraint "never_b" on "items" names the value 'b'`
+        `CHECK "never_b" on "items" references removed enum "kind" value 'b'`
       ),
     };
     await expect(

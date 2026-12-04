@@ -5,7 +5,7 @@ import type {
   VibSchema,
 } from "../types";
 import { isString } from "../value-guards";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema, frozenFail, ok } from "./helpers";
 
 // =============================================================================
 // String Schema
@@ -16,9 +16,7 @@ export interface StringSchema<TInput = string, TOutput = string>
 }
 
 // Pre-computed error for fast path (avoid allocation on error)
-const STRING_ERROR = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Expected string" })]),
-});
+const STRING_ERROR = /* @__PURE__ */ frozenFail("Expected string");
 
 /**
  * Validate that a value is a string.

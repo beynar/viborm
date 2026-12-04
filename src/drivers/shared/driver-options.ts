@@ -47,40 +47,20 @@ function readOptionOnce(source: object, key: string): unknown {
     if (!Object.hasOwn(source, key)) return undefined;
     return Reflect.get(source, key);
   } catch (thrown) {
-    throw new ClientInitializationError(
-      `The "${key}" option could not be read.`,
-      { cause: errorCause(thrown) }
-    );
+    throw new ClientInitializationError(`Cannot read "${key}" option.`, {
+      cause: errorCause(thrown),
+    });
   }
 }
 
-/**
- * The namespace this configuration asks for, or `undefined` when it asks for
- * none. An explicit `undefined` and an absent property are the same request.
- *
- * The value is narrowed here, not validated: the name's grammar, length limit,
- * and system names have one owner — `installAdapterNamespace` — which every
- * value returned here reaches through its adapter constructor. What the
- * `typeof` test uniquely buys is this function's declared `string | undefined`
- * return, which is what lets seven driver constructors hand the value to an
- * adapter without a cast; a value that cannot be narrowed also cannot be
- * dropped, because dropping it would silently turn `namespace: 5` into
- * PostgreSQL's `public` default.
- */
 export function resolveNamespaceOption(source: object): string | undefined {
   const value = readOptionOnce(source, "namespace");
   if (value === undefined || typeof value === "string") return value;
   throw new ClientInitializationError(
-    `The "namespace" option must be a string; received type "${typeof value}".`
+    `"namespace" must be a string (got ${typeof value}).`
   );
 }
 
-/**
- * The attestation this configuration makes under `key`, or `undefined` when it
- * makes none. Only the exact literal is admitted: a truthy value, a near-miss
- * spelling, or any other literal is a refusal, because this is a safety claim
- * and a mistyped claim must not read as an approximate one.
- */
 function resolveAttestationOption<T extends string>(
   source: object,
   key: string,
@@ -89,9 +69,7 @@ function resolveAttestationOption<T extends string>(
   const value = readOptionOnce(source, key);
   if (value === undefined) return undefined;
   if (value === literal) return literal;
-  throw new ClientInitializationError(
-    `The "${key}" option admits only "${literal}".`
-  );
+  throw new ClientInitializationError(`"${key}" must be "${literal}".`);
 }
 
 /** MySQL2's `migrationNamespaceAttestation`, read once. */
@@ -139,7 +117,7 @@ export function refuseEmptyDatabaseUrl(
   )
     return;
   throw new ClientInitializationError(
-    `Driver "${driver}" was given an empty databaseUrl and no host; set the URL or name the host in options.`,
+    `Driver "${driver}": empty databaseUrl.`,
     { meta: { driver, operation: "configuration" } }
   );
 }

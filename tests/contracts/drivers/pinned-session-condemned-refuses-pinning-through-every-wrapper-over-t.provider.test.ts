@@ -19,7 +19,7 @@ describe("PGlite condemns the one client it cannot hand back", () => {
         withPinnedSession(alpha, discardingBody())
       );
       expect(condemning instanceof Error ? condemning.message : "").toContain(
-        "advisory-lock state"
+        "lock state unknown"
       );
       let entered = false;
       const refused = await rejection(
@@ -30,7 +30,7 @@ describe("PGlite condemns the one client it cannot hand back", () => {
       );
       expect(entered).toBe(false);
       expect(refused instanceof Error ? refused.message : "").toContain(
-        "advisory-lock state"
+        "condemned after failed"
       );
     } finally {
       await shared.close();

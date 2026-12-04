@@ -30,7 +30,7 @@ const whitespace = /\s+/;
 const lookupWhere = /WHERE[\s\S]*"lookup"(?: COLLATE (?:BINARY|"C"))?\s*=/;
 const parentIdWhere = /WHERE[\s\S]*"parentId"\s*=/;
 const parentTenantWhere = /WHERE[\s\S]*"parentTenant"\s*=/;
-const terminalRowFailure = /could not read back one of the updated rows/;
+const terminalRowFailure = /could not read back a row at its primary key/;
 
 function assertCutBefore(
   cuts: readonly string[],

@@ -464,7 +464,7 @@ for (const subject of suppliedClientDrivers) {
       );
 
       expect(thrown instanceof Error ? thrown.message : "").toContain(
-        subject.brokenTransaction ?? "without invoking the transaction callback"
+        subject.brokenTransaction ?? "without invoking callback"
       );
       expect(supplied.state.closed).toBe(0);
     });

@@ -217,8 +217,7 @@ export const adoptOwnedFkSchema = (() => {
 
 hydrateSchemaNames(adoptOwnedFkSchema);
 
-const OWNED =
-  "Relation 'things' owns 'ownerId'; omit it from nested create and update data.";
+const OWNED = "Relation 'things' owns 'ownerId'; omit from nested data.";
 
 async function reset(client: any): Promise<void> {
   await client.note.deleteMany({});
@@ -460,9 +459,7 @@ export function registerAdoptOwnedFkBehavior(
             },
           },
         })
-      ).rejects.toThrow(
-        "Relation 'rows' owns 'oid'; omit it from nested create and update data."
-      );
+      ).rejects.toThrow("Relation 'rows' owns 'oid'; omit from nested data.");
     }, 120_000);
 
     test("a COMPOUND edge accepts agreeing partial and complete spellings", async () => {

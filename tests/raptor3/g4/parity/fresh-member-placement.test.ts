@@ -321,7 +321,7 @@ for (const [route, make] of [
         (error: unknown) =>
           error instanceof NestedWriteError &&
           error.message ===
-            "Nested operation 'connect' on relation 'author' depends on an earlier 'delete' target write in the same nested write. Split these operations into separate queries."
+            "Nested 'connect' on 'author' depends on 'delete' (target)."
       );
       assert.deepEqual(await posts(client), [
         ["p1", "a"],

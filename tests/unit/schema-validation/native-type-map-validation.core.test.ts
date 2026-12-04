@@ -22,8 +22,8 @@ import { validateSchema } from "@schema/validation";
 import { resolveSchemaRelations } from "@schema/validation/relation-resolution";
 import { describe, expect, test } from "vitest";
 
-const DIALECT_NAMED = /the (\w+) column/;
-const SAME_SQLITE_DATETIME_FORM = /same SQLite DateTime physical form/i;
+const DIALECT_NAMED = /invalid for (\w+)/;
+const SAME_SQLITE_DATETIME_FORM = /^Match 'parent\.at'$/;
 
 /** The issues the relation-resolution gate refuses a schema with. */
 const refusal = (schema: Record<string, Model<any>>) => {
@@ -45,7 +45,7 @@ describe("F013 — an entry the identifier domain cannot live in", () => {
     });
     const issues = refusal({ user }).filter((issue) => issue.code === "F013");
     expect(issues).toHaveLength(1);
-    expect(issues[0]?.message).toContain("the mysql column 'INT'");
+    expect(issues[0]?.message).toContain("invalid for mysql 'INT'");
     expect(issues[0]?.repair).toContain("BINARY(16), VARBINARY(16), BLOB");
   });
 

@@ -328,8 +328,7 @@ function assertNoInboundTrackingReference(
         continue;
       }
       throw new MigrationError(
-        `Table "${table.name}" holds a foreign key "${foreignKey.name}" referencing the migration tracking table "${trackingTableName}", so this reset has no safe order and is refused before any statement runs. ` +
-          "MySQL commits DDL implicitly, so the tracking rows cannot be cleared and the schema torn down as one operation; drop the constraint yourself and re-run.",
+        `Table "${table.name}" FK "${foreignKey.name}" references tracking table "${trackingTableName}"; drop it first.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         {
           meta: {
@@ -343,30 +342,8 @@ function assertNoInboundTrackingReference(
   }
 }
 
-/**
- * Why an inventory this read cannot trust refuses the WHOLE clear.
- *
- * One sentence for both refusals below, because they have one reason: the
- * alternative to refusing is a reset that clears part of a namespace and
- * reports success.
- */
-const UNTRUSTED_INVENTORY =
-  "A reset drops exactly what its inventory names and leaves everything else, so an inventory this read cannot trust would clear part of the namespace and report that it cleared all of it. The whole clear is refused before any statement runs.";
+const UNTRUSTED_INVENTORY = "Untrusted reset inventory.";
 
-/**
- * Reads the `name` column off provider-shaped inventory rows, or REFUSES.
- *
- * The inventory is not a report; it is the DROP LIST. Everything it names is
- * destroyed and everything it does not name survives, so a row this read
- * SKIPPED took a real object off the list — the clear then reported success
- * over a namespace it had half cleared, and the rebuild that followed collided
- * with what was left. A repeated name is the same defect written differently:
- * one object planned twice while another was never planned at all.
- *
- * So the read fails closed, and it fails HERE — among
- * {@link planLiveNamespaceReset}'s catalog reads, before a destructive
- * statement exists to have run.
- */
 function readNames(rows: readonly unknown[], inventory: string): string[] {
   const names: string[] = [];
   const seen = new Set<string>();
@@ -374,7 +351,7 @@ function readNames(rows: readonly unknown[], inventory: string): string[] {
     const name = readName(row, index, inventory);
     if (seen.has(name)) {
       throw new MigrationError(
-        `The ${inventory} inventory for this reset named "${name}" twice, at position ${index}. ${UNTRUSTED_INVENTORY}`,
+        `Reset ${inventory} inventory repeated "${name}" at ${index}. ${UNTRUSTED_INVENTORY}`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         {
           meta: { type: "duplicate-reset-inventory-name", resultIndex: index },
@@ -389,14 +366,9 @@ function readNames(rows: readonly unknown[], inventory: string): string[] {
 
 /** The one object an inventory row names, or the refusal it earns. */
 function readName(row: unknown, index: number, inventory: string): string {
-  // The cause is already an `Error` here: the one caller that has a thrown value
-  // normalizes it through {@link errorCause} first. Deciding it here instead
-  // meant a bare `thrown instanceof Error`, which BOTH dropped every non-`Error`
-  // a provider row threw and, against a Proxy whose `getPrototypeOf` trap
-  // throws, replaced this typed refusal with the trap's own error.
   const refuse = (reason: string, cause?: Error): MigrationError =>
     new MigrationError(
-      `The ${inventory} inventory for this reset returned a row at position ${index} that does not name one object: ${reason}. ${UNTRUSTED_INVENTORY}`,
+      `Reset ${inventory} row ${index} invalid: ${reason}. ${UNTRUSTED_INVENTORY}`,
       VibORMErrorCode.MIGRATION_INVALID_STATE,
       {
         cause,

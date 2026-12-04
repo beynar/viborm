@@ -278,7 +278,7 @@ describe("deep migration operator orchestration", () => {
       downV1(clientFor(missingDriver), program.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("edge identity"),
+      message: expect.stringContaining("missing edge"),
     });
 
     const wrongEstate = startedEvent(program, "rollback", {
@@ -290,7 +290,7 @@ describe("deep migration operator orchestration", () => {
       downV1(clientFor(mismatchDriver), program.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("authenticated estate edge"),
+      message: expect.stringContaining("edge mismatch"),
     });
   });
 

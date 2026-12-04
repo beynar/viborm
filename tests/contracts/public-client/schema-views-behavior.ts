@@ -927,9 +927,7 @@ export function runSchemaViewsBehavior({
           // @ts-expect-error - nor in a batch beside a table's write
           client.authorDigest.deleteMany({}),
         ])
-      ).rejects.toThrow(
-        "'authorDigest' is a view: it is read, never written (deleteMany)."
-      );
+      ).rejects.toThrow("View 'authorDigest' is read-only (deleteMany).");
       expect(await client.post.count()).toBe(before);
     });
 
@@ -966,7 +964,7 @@ export function runSchemaViewsBehavior({
       await expect(
         // @ts-expect-error - its delete is a write, refused
         hidden.publishedPost.delete({ where: { id: 1 } })
-      ).rejects.toThrow("never written (delete)");
+      ).rejects.toThrow("View 'publishedPost' is read-only (delete).");
     });
 
     test("permissions over a view", async () => {
@@ -1088,14 +1086,10 @@ export function runSchemaViewsBehavior({
     test("a relation whose key columns the view does not keep is refused, its missing column named", async () => {
       await expect(
         client.kinds.findMany({ include: { comments: true } } as never)
-      ).rejects.toThrow(
-        "The view 'kinds' does not read 'comments': it does not keep 'id', which the relation joins on"
-      );
+      ).rejects.toThrow("View 'kinds' omits 'comments': missing key 'id'");
       await expect(
         client.latest.findMany({ where: { author: { name: "Ann" } } } as never)
-      ).rejects.toThrow(
-        "The view 'latest' does not read 'author': it does not keep 'authorId', which the relation joins on"
-      );
+      ).rejects.toThrow("View 'latest' omits 'author': missing key 'authorId'");
     });
 
     test("a view over a view reads what its query reads on its source view", async () => {
@@ -1625,7 +1619,7 @@ function runAggregatedViewsBehavior({
       await expect(
         client.aggStoreCounts.findMany({ include: { sales: true } } as never)
       ).rejects.toThrow(
-        "The view 'aggStoreCounts' does not read 'sales': an aggregated view reads only a to-one of its source whose fields are all in its `by`"
+        "View 'aggStoreCounts' omits 'sales': aggregated view needs `by` key"
       );
       // So a `_count: true` over it counts nothing, as a read of it does.
       expect(unordered(await client.aggStoreCountsOver.findMany())).toEqual(
@@ -1704,9 +1698,7 @@ function runAggregatedViewsBehavior({
           tables: [...AGG_TABLES, "va_daily"],
           dryRun: true,
         })
-      ).rejects.toThrow(
-        "View 'aggDaily' cannot be created from a query that this database cannot read"
-      );
+      ).rejects.toThrow("View 'aggDaily' cannot this database cannot read");
     });
 
     test("is replaced when its query changes, and when a table it reads changes under it", async () => {

@@ -133,7 +133,9 @@ describe("viborm check", () => {
   it("refuses a view whose query a view cannot hold, or its source does not take (W005)", async () => {
     const unordered = await check(withView('{ orderBy: { name: "asc" } }'));
     expect(unordered).toContain("[W005] View 'activeUser'");
-    expect(unordered).toContain("orders its rows without a take");
+    expect(unordered).toContain(
+      "cannot order without take: views are unordered"
+    );
     expect(unordered).toContain("Schema invalid: 1 error(s).");
     expect(process.exitCode).toBe(1);
     const unknown = await check(withView("{ where: { nope: 1 } }"));

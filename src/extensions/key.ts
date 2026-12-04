@@ -115,10 +115,7 @@ function brandToken(namespace: string, body: string): string {
  * refactor from being wrong again, so the rule here is structural instead:
  * what is not a JSON value does not serialize like one.
  */
-export function stableStringify(
-  value: unknown,
-  seen = new WeakSet<object>()
-): string {
+export function stableStringify(value: unknown, seen?: object[]): string {
   if (value === null) return "null";
   if (value === undefined) return "";
 
@@ -178,26 +175,37 @@ export function stableStringify(
 
   if (value instanceof Uint8Array) return brandToken("bytes", base64(value));
 
-  // `seen` holds the objects on the current PATH only: one object reached
+  // `path` holds the objects on the current PATH only: one object reached
   // twice through different keys (`{ a: ids, b: ids }`) is data, not a cycle.
   // `value` is a non-null object here: every other type returned or threw.
-  if (seen.has(value as object))
+  const path = seen ?? [];
+  if (path.includes(value as object))
     throw new CacheInvalidKeyError("Circular reference in cache key args");
-  // The same object, as above.
-  seen.add(value as object);
+  path.push(value as object);
   let serialized: string;
   if (Array.isArray(value)) {
-    serialized = `[${value.map((v) => stableStringify(v, seen)).join(",")}]`;
+    serialized = "[";
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) serialized += ",";
+      serialized += stableStringify(value[i], path);
+    }
+    serialized += "]";
   } else {
     // Neither null nor an array: an object, whose own keys are read.
     const obj = value as Record<string, unknown>;
-    const pairs = Object.keys(obj)
-      .sort()
-      .filter((k) => obj[k] !== undefined)
-      .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k], seen)}`);
-    serialized = `{${pairs.join(",")}}`;
+    const keys = Object.keys(obj);
+    if (keys.length > 1) keys.sort();
+    serialized = "{";
+    let first = true;
+    for (const k of keys) {
+      const v = obj[k];
+      if (v === undefined) continue;
+      if (!first) serialized += ",";
+      first = false;
+      serialized += `${JSON.stringify(k)}:${stableStringify(v, path)}`;
+    }
+    serialized += "}";
   }
-  // The same object, as above.
-  seen.delete(value as object);
+  path.pop();
   return serialized;
 }

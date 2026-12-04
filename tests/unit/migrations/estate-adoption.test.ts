@@ -260,7 +260,7 @@ describe("a widened `tables` list", () => {
         const refused = await rejection(run());
         expect(refused.code, feature).toBe("V11014");
         expect(refused.message, feature).toContain(
-          `Cannot adopt "dependency": it has ${feature}`
+          `Cannot adopt "dependency": unrepresented features (${feature})`
         );
       }
       expect((await next.status()).marker?.stateId, feature).toBe(baseState);
@@ -301,7 +301,7 @@ describe("a widened `tables` list", () => {
       const error = await rejection(running);
       expect(error.code, label).toBe("V11014");
       expect(error.message, label).toContain(
-        `Cannot adopt "dependency": it has trigger "no_inserts"`
+        `Cannot adopt "dependency": unrepresented features (trigger "no_inserts")`
       );
     };
     const both = { a, dependency };
@@ -464,7 +464,7 @@ describe("a widened `tables` list", () => {
     const refusals: [string, () => Promise<unknown>][] = [
       // A name of the estate's own list is managed: a raw one is drift.
       [
-        "estate already manages",
+        "already managed",
         () =>
           migrationsOf(driver, storage, { a, dependency }, [
             "a",
@@ -472,7 +472,7 @@ describe("a widened `tables` list", () => {
           ]).generate({ adopt: ["a"] }),
       ],
       [
-        "does not declare",
+        "not in schema",
         () =>
           migrationsOf(driver, storage, { a }, ["a", "dependency"]).generate({
             adopt: ["dependency"],
@@ -480,7 +480,7 @@ describe("a widened `tables` list", () => {
       ],
       // The schema cannot declare a table its client does not list.
       [
-        "outside the authenticated managed-table list",
+        "outside managed tables",
         () =>
           migrationsOf(driver, storage, { a, dependency }, ["a"]).generate({
             adopt: ["dependency"],
@@ -502,7 +502,7 @@ describe("a widened `tables` list", () => {
     );
     expect(
       (await rejection(unlisted.generate({ adopt: ["dependency"] }))).message
-    ).toContain("needs an estate with a `tables` list");
+    ).toContain("adopt requires tables list");
     // A parent that already has the table.
     const next = migrationsOf(driver, storage, { a, dependency }, [
       "a",
@@ -524,7 +524,7 @@ describe("a widened `tables` list", () => {
         ["a", "dependency"]
       ).generate({ adopt: ["dependency"] })
     );
-    expect(already.message).toContain("already has");
+    expect(already.message).toContain("already in parent");
     expect(await states()).toBe(after);
     expect(after).toBe(published + 1);
   });
@@ -630,7 +630,7 @@ describe("a widened `tables` list", () => {
     });
     // The first state manages only `a`, so the live database matches it too.
     const ambiguous = await rejection(history.reanchor());
-    expect(ambiguous.message).toContain("Several states");
+    expect(ambiguous.message).toContain("Multiple states match live");
     expect(await history.reanchor({ to: { id: readopted.stateId! } })).toEqual({
       stateId: readopted.stateId,
     });
@@ -688,7 +688,7 @@ describe("a widened `tables` list", () => {
       ]).verify()
     );
     expect(refused.code).toBe("V11012");
-    expect(refused.message).toContain('adopts "a"');
+    expect(refused.message).toContain('invalid adoption "a"');
   });
 });
 

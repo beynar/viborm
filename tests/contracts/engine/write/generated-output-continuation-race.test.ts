@@ -131,7 +131,7 @@ describe("generated-output continuation premise", () => {
 
     if (!(failure instanceof TransactionError)) throw failure;
     expect(failure.message).toBe(
-      "Created record 'account' changed across a generated-output segment boundary."
+      "Created 'account' changed across segment boundary."
     );
     await expect(
       client.account.findMany({ select: { id: true, code: true } })

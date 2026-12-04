@@ -31,7 +31,7 @@ function makeDriver(): PlanningDriver {
 }
 
 const DRIVER_REQUIRED_PATTERN = /Driver is required/;
-const INVALID_IDENTIFIER_PATTERN = /invalid identifier/i;
+const INVALID_IDENTIFIER_PATTERN = /not a valid ASCII identifier/i;
 
 describe("client construction errors", () => {
   test("a missing driver fails at construction, not at first query", () => {

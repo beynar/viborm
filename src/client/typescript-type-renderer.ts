@@ -25,115 +25,85 @@ import { type ViewFacts, viewFacts } from "@schema/view/facts";
 import type { Operations, Schema } from "./types";
 
 type TypeNode =
-  | { readonly kind: "atom"; readonly value: string }
-  | {
-      readonly kind: "array";
-      readonly element: TypeNode;
-      readonly immutable: boolean;
-    }
-  | { readonly kind: "object"; readonly fields: readonly TypeField[] }
-  | { readonly kind: "union"; readonly members: readonly TypeNode[] };
+  | { readonly k: "a"; readonly v: string }
+  | { readonly k: "r"; readonly e: TypeNode; readonly ro: boolean }
+  | { readonly k: "o"; readonly f: readonly TypeField[] }
+  | { readonly k: "u"; readonly m: readonly TypeNode[] };
 
 interface TypeField {
-  readonly name: string;
-  readonly type: TypeNode;
-  readonly immutable?: true;
-  readonly optional?: true;
+  readonly n: string;
+  readonly t: TypeNode;
+  readonly ro?: true;
+  readonly op?: true;
 }
 
-/**
- * One named alias a rendered result declares. A recursive relation is the
- * only type TypeScript cannot spell as one anonymous expression, so each
- * recursive slot is rendered once as a named alias whose repeated key refers
- * to the alias itself.
- */
-type AliasDeclaration = { readonly name: string; type: TypeNode };
+type AliasDeclaration = { readonly n: string; t: TypeNode };
 
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-const NULL_TYPE: TypeNode = { kind: "atom", value: "null" };
+const atom = (v: string): TypeNode => ({ k: "a", v });
+const NULL_TYPE = atom("null");
+const NUM_TYPE = atom("number");
+const arrayOf = (e: TypeNode, ro = false): TypeNode => ({ k: "r", e, ro });
+const objectOf = (f: readonly TypeField[]): TypeNode => ({ k: "o", f });
 
-function atom(value: string): TypeNode {
-  return { kind: "atom", value };
-}
-
-function arrayOf(element: TypeNode, immutable = false): TypeNode {
-  return { kind: "array", element, immutable };
-}
-
-function objectOf(fields: readonly TypeField[]): TypeNode {
-  return { kind: "object", fields };
-}
+const need = <T>(v: T | undefined, what: string): T => {
+  if (v) return v;
+  throw new QueryEngineError(`Missing ${what}.`);
+};
 
 function unionOf(...nodes: readonly TypeNode[]): TypeNode {
   const members: TypeNode[] = [];
   const seen = new Set<string>();
   for (const node of nodes) {
-    const candidates = node.kind === "union" ? node.members : [node];
-    for (const candidate of candidates) {
-      const identity = renderType(candidate, 0);
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-      members.push(candidate);
+    for (const c of node.k === "u" ? node.m : [node]) {
+      const id = renderType(c, 0);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      members.push(c);
     }
   }
-  const [onlyMember] = members;
-  if (!onlyMember) return atom("never");
-  return members.length === 1 ? onlyMember : { kind: "union", members };
+  return members.length === 0
+    ? atom("never")
+    : members.length === 1
+      ? members[0]!
+      : { k: "u", m: members };
 }
 
 function renderPropertyName(name: string): string {
   return IDENTIFIER.test(name) ? name : JSON.stringify(name);
 }
 
-function indentation(depth: number): string {
-  return "  ".repeat(depth);
-}
+const indent = (depth: number): string => "  ".repeat(depth);
 
 function renderType(node: TypeNode, depth: number): string {
-  switch (node.kind) {
-    case "atom":
-      return node.value;
-    case "array": {
-      const typeConstructor = node.immutable ? "ReadonlyArray" : "Array";
-      return `${typeConstructor}<${renderType(node.element, depth)}>`;
-    }
-    case "union":
-      return node.members
-        .map((member) => renderType(member, depth))
-        .join(" | ");
-    case "object": {
-      if (node.fields.length === 0) return "{}";
-      const fieldIndentation = indentation(depth + 1);
-      const fields = node.fields.map((field) => {
-        const modifier = field.immutable ? "readonly " : "";
-        const optional = field.optional ? "?" : "";
-        return `${fieldIndentation}${modifier}${renderPropertyName(field.name)}${optional}: ${renderType(field.type, depth + 1)};`;
-      });
-      return `{
-${fields.join("\n")}
-${indentation(depth)}}`;
+  switch (node.k) {
+    case "a":
+      return node.v;
+    case "r":
+      return `${node.ro ? "ReadonlyArray" : "Array"}<${renderType(node.e, depth)}>`;
+    case "u":
+      return node.m.map((m) => renderType(m, depth)).join(" | ");
+    case "o": {
+      if (node.f.length === 0) return "{}";
+      const pad = indent(depth + 1);
+      const fields = node.f.map(
+        (f) =>
+          `${pad}${f.ro ? "readonly " : ""}${renderPropertyName(f.n)}${f.op ? "?" : ""}: ${renderType(f.t, depth + 1)};`
+      );
+      return `{\n${fields.join("\n")}\n${indent(depth)}}`;
     }
     default:
-      throw new QueryEngineError(
-        "The TypeScript renderer received an unknown node."
-      );
+      throw new QueryEngineError("Unknown renderer node.");
   }
 }
 
 function enumType(scalar: Scalar): TypeNode {
   const values = Reflect.get(scalar["~"].state.base, "values");
-  if (
-    !(
-      Array.isArray(values) &&
-      values.every((value) => typeof value === "string")
-    )
-  ) {
-    throw new QueryEngineError("An enum scalar has no readable string values.");
-  }
-  return unionOf(...values.map((value) => atom(JSON.stringify(value))));
+  if (!(Array.isArray(values) && values.every((v) => typeof v === "string")))
+    throw new QueryEngineError("Invalid enum values.");
+  return unionOf(...values.map((v) => atom(JSON.stringify(v))));
 }
 
-/** Scalar kinds whose TypeScript type is one fixed atom. */
 const SCALAR_ATOMS: Readonly<
   Record<Exclude<ScalarType, "vector" | "point" | "enum">, string>
 > = Object.freeze({
@@ -146,7 +116,6 @@ const SCALAR_ATOMS: Readonly<
   datetime: "Date",
   date: "Date",
   bigint: "bigint",
-  // A custom Standard Schema carries its output only in an erased generic.
   json: "unknown",
   blob: "Uint8Array",
 });
@@ -157,68 +126,38 @@ function scalarType(scalar: Scalar): TypeNode {
   if (Object.hasOwn(SCALAR_ATOMS, state.type)) {
     value = atom(SCALAR_ATOMS[state.type as keyof typeof SCALAR_ATOMS]);
   } else if (state.type === "vector") {
-    value = arrayOf(atom("number"));
+    value = arrayOf(NUM_TYPE);
   } else if (state.type === "point") {
     value = objectOf([
-      { name: "longitude", type: atom("number") },
-      { name: "latitude", type: atom("number") },
+      { n: "longitude", t: NUM_TYPE },
+      { n: "latitude", t: NUM_TYPE },
     ]);
   } else if (state.type === "enum") {
     value = enumType(scalar);
   } else {
-    throw new QueryEngineError(
-      "The TypeScript renderer does not support this scalar type."
-    );
+    throw new QueryEngineError("Unsupported renderer scalar.");
   }
   if (state.array) value = arrayOf(value);
   return state.nullable ? unionOf(value, NULL_TYPE) : value;
 }
 
-/** A period's first day, `YYYY-MM-DD`; `null` too where the column is nullable. */
-function periodType(scalar: Scalar): TypeNode {
-  return scalar["~"].state.nullable
+const periodType = (scalar: Scalar): TypeNode =>
+  scalar["~"].state.nullable
     ? unionOf(atom("string"), NULL_TYPE)
     : atom("string");
-}
-
-function requiredRelationShape(
-  relationName: string,
-  expected: ExpectedRelationResultShape | undefined
-): ExpectedRelationResultShape {
-  if (expected) return expected;
-  throw new QueryEngineError(
-    `The result shape for relation '${relationName}' is absent.`
-  );
-}
-
-function requiredPolymorphicShape(
-  relationName: string,
-  expected: ExpectedPolymorphicResultShape | undefined
-): ExpectedPolymorphicResultShape {
-  if (expected) return expected;
-  throw new QueryEngineError(
-    `The result shape for polymorphic relation '${relationName}' is absent.`
-  );
-}
 
 function aggregateLeafType(leaf: AggregateLeaf): TypeNode {
   switch (leaf.kind) {
     case "count":
     case "number":
-      return leaf.nullable
-        ? unionOf(atom("number"), NULL_TYPE)
-        : atom("number");
+      return leaf.nullable ? unionOf(NUM_TYPE, NULL_TYPE) : NUM_TYPE;
     case "scalar":
     case "widenedSum":
       return unionOf(scalarType(leaf.scalar), NULL_TYPE);
     case "unknown":
-      throw new QueryEngineError(
-        "The aggregate result contains an unknown field."
-      );
+      throw new QueryEngineError("Unknown aggregate field.");
     default:
-      throw new QueryEngineError(
-        "The TypeScript renderer received an unknown aggregate leaf."
-      );
+      throw new QueryEngineError("Unknown aggregate leaf.");
   }
 }
 
@@ -227,63 +166,61 @@ function aggregateType(
   name: "_count" | "_avg" | "_sum" | "_min" | "_max",
   expected: ExpectedAggregateResultShape | undefined
 ): TypeNode {
-  if (name === "_count" && expected?.fields === undefined) {
-    return atom("number");
-  }
-  if (!expected?.fields) {
-    throw new QueryEngineError(
-      `The result shape for aggregate '${name}' is absent.`
-    );
-  }
-  const fields = [...expected.fields].map((fieldName) => ({
-    name: fieldName,
-    type: aggregateLeafType(
-      classifyAggregateLeaf(name, fieldName, model["~"].state.scalars)
-    ),
-  }));
-  return objectOf(fields);
+  if (name === "_count" && expected?.fields === undefined) return NUM_TYPE;
+  const fields = need(expected?.fields, `aggregate '${name}' shape`);
+  return objectOf(
+    [...fields].map((n) => ({
+      n,
+      t: aggregateLeafType(
+        classifyAggregateLeaf(name, n, model["~"].state.scalars)
+      ),
+    }))
+  );
+}
+
+function variantEnvelope(
+  variants: readonly (readonly [string, TypeNode])[],
+  many: boolean,
+  optional: boolean
+): TypeNode {
+  const arms = variants.map(([tag, data]) =>
+    objectOf([
+      { n: "type", t: atom(JSON.stringify(tag)), ro: true },
+      { n: "data", t: data, ro: true },
+    ])
+  );
+  const member = arms.length === 0 ? atom("never") : unionOf(...arms);
+  return many
+    ? arrayOf(member, true)
+    : optional
+      ? unionOf(member, NULL_TYPE)
+      : member;
 }
 
 function polymorphicType(
   expected: ExpectedPolymorphicResultShape,
   declarations: AliasDeclaration[]
 ): TypeNode {
-  const variants: TypeNode[] = [];
-  for (const [publicType, variant] of expected.variants) {
-    variants.push(
-      objectOf([
-        {
-          name: "type",
-          type: atom(JSON.stringify(publicType)),
-          immutable: true,
-        },
-        {
-          name: "data",
-          type: rowType(variant.model, variant.shape, declarations),
-          immutable: true,
-        },
-      ])
-    );
-  }
-  const member = variants.length === 0 ? atom("never") : unionOf(...variants);
-  if (expected.cardinality === "many") return arrayOf(member, true);
-  return expected.optional ? unionOf(member, NULL_TYPE) : member;
+  return variantEnvelope(
+    [...expected.variants].map(([tag, v]) => [
+      tag,
+      rowType(v.model, v.shape, declarations),
+    ]),
+    expected.cardinality === "many",
+    expected.optional
+  );
 }
 
-/** A relation slot's cardinality and emptiness around one row type. */
-function relationValue(
+const relationValue = (
   expected: ExpectedRelationResultShape,
   row: TypeNode
-): TypeNode {
-  if (expected.cardinality === "many") return arrayOf(row);
-  return expected.optional ? unionOf(row, NULL_TYPE) : row;
-}
+): TypeNode =>
+  expected.cardinality === "many"
+    ? arrayOf(row)
+    : expected.optional
+      ? unionOf(row, NULL_TYPE)
+      : row;
 
-/**
- * One recursive slot: the ordinary node row once, as a named alias whose own
- * key repeats the slot. A numeric cutoff may leave that key absent, so it is
- * optional; an exhaustive traversal publishes it on every occurrence.
- */
 function recursiveRowType(
   key: string,
   expected: ExpectedRelationResultShape,
@@ -291,29 +228,27 @@ function recursiveRowType(
   declarations: AliasDeclaration[]
 ): TypeNode {
   const declaration: AliasDeclaration = {
-    name: `VibORMRecursiveNode${declarations.length + 1}`,
-    type: atom("never"),
+    n: `VibORMRecursiveNode${declarations.length + 1}`,
+    t: atom("never"),
   };
   declarations.push(declaration);
-  const self = atom(declaration.name);
-  declaration.type = objectOf([
+  const self = atom(declaration.n);
+  declaration.t = objectOf([
     ...rowFields(expected.model, expected.shape, declarations),
     {
-      name: key,
-      type: relationValue(expected, self),
-      ...(depth === false ? {} : { optional: true as const }),
+      n: key,
+      t: relationValue(expected, self),
+      ...(depth !== false && { op: true as const }),
     },
   ]);
   return self;
 }
 
-function rowType(
+const rowType = (
   model: AnyModel,
   shape: ExpectedResultShape,
   declarations: AliasDeclaration[]
-): TypeNode {
-  return objectOf(rowFields(model, shape, declarations));
-}
+): TypeNode => objectOf(rowFields(model, shape, declarations));
 
 function rowFields(
   model: AnyModel,
@@ -328,24 +263,27 @@ function rowFields(
         break;
       case "distance":
         fields.push({
-          name: "_distance",
-          type:
+          n: "_distance",
+          t:
             column.scalar?.["~"].state.type === "point" &&
             column.scalar["~"].state.nullable
-              ? unionOf(atom("number"), NULL_TYPE)
-              : atom("number"),
+              ? unionOf(NUM_TYPE, NULL_TYPE)
+              : NUM_TYPE,
         });
         break;
       case "scalar":
         fields.push({
-          name: column.key,
-          type: shape.periods?.has(column.key)
+          n: column.key,
+          t: shape.periods?.has(column.key)
             ? periodType(column.scalar)
             : scalarType(column.scalar),
         });
         break;
       case "relation": {
-        const expected = requiredRelationShape(column.key, column.expected);
+        const expected = need(
+          column.expected,
+          `relation '${column.key}' shape`
+        );
         const relatedRow = expected.recurrence
           ? recursiveRowType(
               column.key,
@@ -354,89 +292,65 @@ function rowFields(
               declarations
             )
           : rowType(expected.model, expected.shape, declarations);
-        fields.push({
-          name: column.key,
-          type: relationValue(expected, relatedRow),
-        });
+        fields.push({ n: column.key, t: relationValue(expected, relatedRow) });
         break;
       }
       case "polymorphic":
         fields.push({
-          name: column.key,
-          type: polymorphicType(
-            requiredPolymorphicShape(column.key, column.expected),
+          n: column.key,
+          t: polymorphicType(
+            need(column.expected, `polymorphic '${column.key}' shape`),
             declarations
           ),
         });
         break;
-      case "relationCounts": {
-        if (!column.relations) {
-          throw new QueryEngineError(
-            "The relation-count result shape is absent."
-          );
-        }
+      case "relationCounts":
         fields.push({
-          name: "_count",
-          type: objectOf(
-            [...column.relations].map((relationName) => ({
-              name: relationName,
-              type: atom("number"),
+          n: "_count",
+          t: objectOf(
+            [...need(column.relations, "relation-count shape")].map((n) => ({
+              n,
+              t: NUM_TYPE,
             }))
           ),
         });
         break;
-      }
       case "relationAggregates":
         fields.push({
-          name: "_aggregate",
-          type: objectOf(
-            [...column.relations].map(([relationName, expected]) => ({
-              name: relationName,
-              type: rowType(expected.model, expected.shape, declarations),
+          n: "_aggregate",
+          t: objectOf(
+            [...column.relations].map(([n, expected]) => ({
+              n,
+              t: rowType(expected.model, expected.shape, declarations),
             }))
           ),
         });
         break;
       case "aggregate":
         fields.push({
-          name: column.name,
-          type: aggregateType(model, column.name, column.expected),
+          n: column.name,
+          t: aggregateType(model, column.name, column.expected),
         });
         break;
       case "unknown":
-        throw new QueryEngineError(
-          `The result shape contains unknown column '${column.key}'.`
-        );
+        throw new QueryEngineError(`Unknown result column '${column.key}'.`);
       default:
-        throw new QueryEngineError(
-          "The TypeScript renderer received an unknown result column."
-        );
+        throw new QueryEngineError("Unknown result column.");
     }
   }
   return fields;
 }
 
-function countType(shape: ExpectedResultShape): TypeNode {
-  if (shape.rawKeys.length === 1 && shape.rawKeys[0] === COUNT_RESULT_KEY) {
-    return atom("number");
-  }
-  return objectOf(
-    shape.rawKeys.map((fieldName) => ({
-      name: fieldName,
-      type: atom("number"),
-    }))
-  );
-}
+const countType = (shape: ExpectedResultShape): TypeNode =>
+  shape.rawKeys.length === 1 && shape.rawKeys[0] === COUNT_RESULT_KEY
+    ? NUM_TYPE
+    : objectOf(shape.rawKeys.map((n) => ({ n, t: NUM_TYPE })));
 
-/**
- * The schema-only result type of one admitted payload, from its expected
- * shape alone: no driver, no SQL, no client default-omit or extension.
- *
- * Almost every result renders as ONE type expression. A recursive relation
- * slot cannot: its node refers to itself, and TypeScript names recursion only
- * through a declaration (format: `renderOperationResultType`). The text names
- * no exported helper.
- */
+const renderDeclarations = (
+  declarations: readonly AliasDeclaration[]
+): string =>
+  declarations.map(({ n, t }) => `type ${n} = ${renderType(t, 0)};`).join("\n");
+
 export function operationResultType(
   model: AnyModel,
   publicOperation: Operations,
@@ -450,15 +364,13 @@ export function operationResultType(
       publicOperation === "deleteMany") &&
     engineOperation === publicOperation
   ) {
-    return renderType(objectOf([{ name: "count", type: atom("number") }]), 0);
+    return renderType(objectOf([{ n: "count", t: NUM_TYPE }]), 0);
   }
 
-  const shape = buildExpectedResultShape(model, engineOperation, args, index);
-  if (!shape) {
-    throw new QueryEngineError(
-      `Operation '${publicOperation}' has no renderable result shape.`
-    );
-  }
+  const shape = need(
+    buildExpectedResultShape(model, engineOperation, args, index),
+    `result shape for '${publicOperation}'`
+  );
 
   const declarations: AliasDeclaration[] = [];
   let value =
@@ -482,25 +394,22 @@ export function operationResultType(
   ) {
     value = unionOf(value, NULL_TYPE);
   }
-  if (declarations.length === 0) return renderType(value, 0);
-  return [{ name: "VibORMOperationResult", type: value }, ...declarations]
-    .map(({ name, type }) => `type ${name} = ${renderType(type, 0)};`)
-    .join("\n");
+  return declarations.length === 0
+    ? renderType(value, 0)
+    : renderDeclarations([
+        { n: "VibORMOperationResult", t: value },
+        ...declarations,
+      ]);
 }
 
 function settledModel(relation: AnyRelation, variant?: string): AnyModel {
   const target = relation["~"].settleTarget(variant);
   if (target instanceof Model) return target;
-  throw new QueryEngineError("A relation target is not a model.");
+  throw new QueryEngineError("Relation target is not a model.");
 }
 
 function schemaModelReference(model: AnyModel): TypeNode {
-  const modelName = model["~"].names.ts;
-  if (!modelName) {
-    throw new QueryEngineError(
-      "A schema model has no hydrated TypeScript name."
-    );
-  }
+  const modelName = need(model["~"].names.ts, "hydrated model name");
   return atom(`VibORMSchema[${JSON.stringify(modelName)}]`);
 }
 
@@ -510,36 +419,29 @@ function schemaRelationType(
   relation: AnyRelation,
   index: ResolvedRelationIndex
 ): TypeNode {
-  const resolved = index.get(model)?.get(fieldName);
-  if (!resolved) {
-    throw new QueryEngineError(
-      `The resolved schema has no relation slot for '${fieldName}'.`
-    );
-  }
+  const resolved = need(
+    index.get(model)?.get(fieldName),
+    `relation slot '${fieldName}'`
+  );
   const state = relation["~"].state;
+  const many = state.cardinality === "many";
+  const optional = slotMayBeEmpty(resolved);
   if (isVariantRelationState(state)) {
-    const variants = Object.keys(state.target.entries).map((publicType) =>
-      objectOf([
-        {
-          name: "type",
-          type: atom(JSON.stringify(publicType)),
-          immutable: true,
-        },
-        {
-          name: "data",
-          type: schemaModelReference(settledModel(relation, publicType)),
-          immutable: true,
-        },
-      ])
+    return variantEnvelope(
+      Object.keys(state.target.entries).map((tag) => [
+        tag,
+        schemaModelReference(settledModel(relation, tag)),
+      ]),
+      many,
+      optional
     );
-    const member = variants.length === 0 ? atom("never") : unionOf(...variants);
-    if (state.cardinality === "many") return arrayOf(member, true);
-    return slotMayBeEmpty(resolved) ? unionOf(member, NULL_TYPE) : member;
   }
-
   const target = schemaModelReference(settledModel(relation));
-  if (state.cardinality === "many") return arrayOf(target);
-  return slotMayBeEmpty(resolved) ? unionOf(target, NULL_TYPE) : target;
+  return many
+    ? arrayOf(target)
+    : optional
+      ? unionOf(target, NULL_TYPE)
+      : target;
 }
 
 /** A `findMany` payload on `model`, admitted as the client admits it. */
@@ -548,12 +450,6 @@ export type AdmitRead = (
   args: Readonly<Record<string, unknown>>
 ) => Record<string, unknown>;
 
-/**
- * A view's JSON columns, each typed as the row its query reads on its source
- * types that key. A view over a view reads its source's JSON columns as they
- * are, so it types them as its source does; a relation it reads of its
- * source (an inherited one) is typed as that read answers it.
- */
 function documentFields(
   facts: ViewFacts,
   admit: AdmitRead,
@@ -568,27 +464,19 @@ function documentFields(
     read.push(
       ...rowFields(
         facts.source,
-        requiredShape(
+        need(
           buildExpectedResultShape(
             facts.source,
             "findMany",
             admit(facts.source, facts.query),
             index
-          )
+          ),
+          "view result shape"
         ),
         declarations
       )
     );
-  return facts.documents.map(
-    (name) => read.find((field) => field.name === name)!
-  );
-}
-
-function requiredShape(
-  shape: ExpectedResultShape | undefined
-): ExpectedResultShape {
-  if (shape) return shape;
-  throw new QueryEngineError("A view's query has no renderable result shape.");
+  return facts.documents.map((name) => read.find((f) => f.n === name)!);
 }
 
 function schemaModelType(
@@ -605,49 +493,41 @@ function schemaModelType(
       ? state.scalars[fieldName]
       : undefined;
     if (scalar) {
-      fields.push({ name: fieldName, type: scalarType(scalar) });
+      fields.push({ n: fieldName, t: scalarType(scalar) });
       continue;
     }
     const relation = Object.hasOwn(state.relations, fieldName)
       ? state.relations[fieldName]
       : undefined;
     if (relation) {
-      // A view holds the relations of its source it inherits: those whose
-      // key columns it keeps, the index's.
       if (facts && !index.get(model)?.has(fieldName)) continue;
       fields.push({
-        name: fieldName,
-        type: schemaRelationType(model, fieldName, relation, index),
+        n: fieldName,
+        t: schemaRelationType(model, fieldName, relation, index),
       });
       continue;
     }
-    const modelName = model["~"].names.ts ?? "model";
     throw new QueryEngineError(
-      `Model '${modelName}' has unknown field '${fieldName}'.`
+      `Model '${model["~"].names.ts ?? "model"}' has unknown field '${fieldName}'.`
     );
   }
-  // Only a view with JSON columns reads its query again: an aggregated
-  // view's query is no `findMany`, and its columns are its scalars.
   if (facts?.documents.length)
     fields.push(...documentFields(facts, admit, index, declarations));
   return objectOf(fields);
 }
 
-/**
- * The schema graph as one `VibORMSchema` declaration, followed by one alias per
- * recursive slot a view's JSON column reads (format: `operationResultType`).
- */
 export function schemaType(
   schema: Schema,
   index: ResolvedRelationIndex,
   admit: AdmitRead
 ): string {
   const declarations: AliasDeclaration[] = [];
-  const models = Object.entries(schema).map(([modelName, model]) => ({
-    name: modelName,
-    type: schemaModelType(model, index, admit, declarations),
+  const models = Object.entries(schema).map(([n, model]) => ({
+    n,
+    t: schemaModelType(model, index, admit, declarations),
   }));
-  return [{ name: "VibORMSchema", type: objectOf(models) }, ...declarations]
-    .map(({ name, type }) => `type ${name} = ${renderType(type, 0)};`)
-    .join("\n");
+  return renderDeclarations([
+    { n: "VibORMSchema", t: objectOf(models) },
+    ...declarations,
+  ]);
 }

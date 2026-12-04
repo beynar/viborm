@@ -132,7 +132,7 @@ describe.each(providers)("$name push and table renames", (provider) => {
       await expect(
         unscoped.push({ dryRun: true, resolve: lenientResolver })
       ).rejects.toThrow(
-        'If "customers" is not this schema\'s table, set migrations.tables so push does not manage it; otherwise name the pair with change.rename() or change.addAndDrop().'
+        'Exclude "customers" via migrations.tables or return change.rename() / change.addAndDrop().'
       );
 
       expect(await contents(driver, "customers")).toEqual(foreign);

@@ -98,7 +98,7 @@ const DIALECTS: Array<{
 const BOUND_LABEL_COMPARISON = /label = (\$1|\?)/;
 
 /** The refusal names the position, so the caller knows which value was wrong. */
-const SECOND_BOUND_PARAMETER = /bound parameter 1\b/;
+const SECOND_BOUND_PARAMETER = /at parameter 1\b/;
 
 type Probe = ReturnType<typeof captureLogs>;
 

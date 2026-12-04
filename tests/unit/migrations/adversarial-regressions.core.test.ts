@@ -161,7 +161,7 @@ describe("adversarial migration regressions", () => {
             { ...history, members: [{ ...member, ...change }] },
           ],
         })
-      ).rejects.toThrow("explicit manual data transition");
+      ).rejects.toThrow("author manual transition");
     await expect(
       diff(before, {
         tables: [],
@@ -304,7 +304,7 @@ describe("adversarial migration regressions", () => {
     };
     await expect(
       diff(snapshot(source), snapshot(desired), options)
-    ).rejects.toThrow("physical name");
+    ).rejects.toThrow("under different name");
     expect(
       (await diff(snapshot(source), snapshot(source), options)).operations
     ).toEqual([]);
@@ -429,7 +429,7 @@ describe("adversarial migration regressions", () => {
         { tables: [sameShape, table("parent")] },
         { refuseConstraintNameChurn: true }
       )
-    ).rejects.toThrow("different physical name");
+    ).rejects.toThrow("under different name");
     const changedShape = {
       ...source,
       foreignKeys: [
@@ -767,7 +767,7 @@ describe("adversarial migration regressions", () => {
           });
       await expect(
         diff(current, wanted, { refuseConstraintNameChurn: true })
-      ).rejects.toThrow("different physical name");
+      ).rejects.toThrow("under different name");
     }
   });
 
@@ -847,7 +847,7 @@ describe("adversarial migration regressions", () => {
         (query, params) => driver._executeRaw(query, params),
         []
       )
-    ).rejects.toThrow("extension-owned vector type");
+    ).rejects.toThrow("install the vector extension");
     driver.respond = () => [{ ready: true }];
     await expect(
       migrations.preflightSchemaRequirements(
@@ -1049,7 +1049,7 @@ describe("adversarial migration regressions", () => {
     );
     expect(result.rollback).toMatchObject({
       kind: "irreversible",
-      reason: expect.stringContaining("explicit backfill"),
+      reason: expect.stringContaining("without backfill"),
     });
   });
   test("derived names retain uniqueness within PostgreSQL byte limit", () => {

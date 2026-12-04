@@ -16,6 +16,7 @@
 // exists, because emptiness follows from the stored tuple's nullability.
 
 import type { AnyModel } from "@schema/model";
+import { stateOf } from "@schema/record";
 import type {
   ResolvedRelationEdge,
   ResolvedSlot,
@@ -32,25 +33,16 @@ export type ClearableMembership =
       readonly fields: readonly [string, ...string[]];
     };
 
-// =============================================================================
-// FACT 1 — the public slot
-// =============================================================================
+const isJunction = (
+  edge: ResolvedRelationEdge
+): edge is Extract<
+  ResolvedRelationEdge,
+  { kind: "junction" | "variantJunctionCarrier" }
+> => edge.kind === "junction" || edge.kind === "variantJunctionCarrier";
 
-/**
- * May this relation's slot be EMPTY?
- *
- * A to-many slot is empty when its collection is; a foreign-key owner when any
- * local member accepts NULL, because one absent member makes the whole
- * membership absent; a non-owner always, because the membership lives on the
- * other row and may simply be missing; a row-held variant carrier exactly when
- * it was declared `.optional()`, which IS the nullability of its private
- * `(type, id)` pair.
- */
 export const slotMayBeEmpty = (resolved: ResolvedSlot): boolean => {
   const edge = resolved.edge;
-  if (edge.kind === "junction" || edge.kind === "variantJunctionCarrier") {
-    return true;
-  }
+  if (isJunction(edge)) return true;
   if (edge.kind === "variantRowCarrier") {
     return isSlot(edge.carrier, resolved.slot)
       ? edge.storage.typeColumn.nullable
@@ -61,17 +53,11 @@ export const slotMayBeEmpty = (resolved: ResolvedSlot): boolean => {
     : true;
 };
 
-// =============================================================================
-// FACT 2 — the physical membership
-// =============================================================================
-
 export const clearableMembership = (
   resolved: ResolvedSlot
 ): ClearableMembership => {
   const edge = resolved.edge;
-  if (edge.kind === "junction" || edge.kind === "variantJunctionCarrier") {
-    return { kind: "junctionRow" };
-  }
+  if (isJunction(edge)) return { kind: "junctionRow" };
   if (edge.kind === "variantRowCarrier") {
     return edge.storage.typeColumn.nullable
       ? {
@@ -80,33 +66,26 @@ export const clearableMembership = (
         }
       : { kind: "none" };
   }
-  // ONE answer per edge, asked from either end: the columns that record the
-  // membership live on the owner's row, and clearing them is what "disconnect"
-  // means from the owner slot AND from its inverse (§8.4).
   const [head, ...rest] = nullableForeignFields(edge);
   return head ? { kind: "columns", fields: [head, ...rest] } : { kind: "none" };
 };
 
-/**
- * Can the membership be cleared at all? The boolean projection of
- * {@link clearableMembership}, for callers that only decide whether to expose
- * `disconnect`.
- */
 export const membershipCanBeCleared = (resolved: ResolvedSlot): boolean =>
   clearableMembership(resolved).kind !== "none";
 
-/** `(model, field)` is the whole contextual identity of a slot. */
 function isSlot(one: RelationSlot, other: RelationSlot): boolean {
   return one.source === other.source && one.field === other.field;
 }
 
-/** The ordered subset of the stored tuple whose scalars accept NULL. */
 function nullableForeignFields(
   edge: Extract<ResolvedRelationEdge, { kind: "foreignKey" }>
 ): readonly string[] {
   const scalars: Record<string, AnyModel["~"]["state"]["scalars"][string]> =
-    edge.owner.source["~"].state.scalars;
+    stateOf(edge.owner.source).scalars;
   return edge.reference.members
     .map((member) => member.foreignField)
-    .filter((field) => scalars[field]?.["~"].state.nullable === true);
+    .filter((field) => {
+      const s = scalars[field];
+      return s !== undefined && stateOf(s).nullable === true;
+    });
 }

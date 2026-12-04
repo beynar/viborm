@@ -73,6 +73,7 @@ export function lazy<T extends VibSchema>(factory: () => T): T {
 export function lazyRef<T extends VibSchema>(factory: () => T): T {
   let build: (() => T) | undefined = factory;
   let value: T;
+  let fn: ((value: unknown) => any) | undefined;
   const resolve = (): T => {
     if (build) {
       value = build();
@@ -102,7 +103,8 @@ export function lazyRef<T extends VibSchema>(factory: () => T): T {
     "~standard": {
       version: 1,
       vendor: "viborm",
-      validate: (value: unknown) => resolve()["~standard"].validate(value),
+      validate: (input: unknown) =>
+        (fn ??= resolve()["~standard"].validate)(input),
       get jsonSchema() {
         return resolve()["~standard"].jsonSchema;
       },

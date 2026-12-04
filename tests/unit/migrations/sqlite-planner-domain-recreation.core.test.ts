@@ -92,13 +92,13 @@ describe("SQLite recreation domain conversions", () => {
         nullable: true,
         decimal: DECIMAL_2,
       },
-      reason: "unmarked TEXT storage as a fixed-decimal scalar",
+      reason: 'Cannot adopt TEXT on "ledger"."amount" as fixed-decimal scalar',
     },
     {
       name: "TEXT storage into a list domain",
       from: { name: "amount", type: "TEXT", nullable: true },
       to: { name: "amount", type: "TEXT", nullable: true, decimal: DECIMAL_2 },
-      reason: "unmarked TEXT storage as a fixed-decimal list",
+      reason: 'Cannot adopt TEXT on "ledger"."amount" as fixed-decimal list',
     },
   ])("refuses to adopt $name", ({ from, to, reason }) => {
     expect(refusalFrom(() => recreate(from, to))).toMatchObject({

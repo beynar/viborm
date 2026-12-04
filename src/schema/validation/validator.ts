@@ -7,8 +7,9 @@
 // the gate: no query or migration is allowed to guess an edge.
 
 import type { Model } from "../model";
+import { pushMap, stateOf } from "../record";
 import { preflightModelRegistrationIdentity } from "../registration-preflight";
-import { SchemaValidationError } from "./error";
+import { err, SchemaValidationError } from "./error";
 import {
   type RelationResolution,
   type ResolvedRelationIndex,
@@ -34,11 +35,7 @@ function buildContext(schema: Schema): ValidationContext {
 
   for (const [name, model] of schema) {
     modelToName.set(model, name);
-    const tableName = model["~"].state.tableName ?? name;
-    if (!tableToModels.has(tableName)) {
-      tableToModels.set(tableName, []);
-    }
-    tableToModels.get(tableName)!.push(name);
+    pushMap(tableToModels, stateOf(model).tableName ?? name, name);
   }
 
   return { modelToName, tableToModels };
@@ -63,12 +60,7 @@ export class SchemaValidator {
         return this;
       }
       throw validationError([
-        {
-          code: "M003",
-          message: `Model name '${name}' is duplicated`,
-          severity: "error",
-          model: name,
-        },
+        err("M003", `Duplicate model '${name}'`, { model: name }),
       ]);
     }
     this.#schema.set(name, model);
@@ -157,7 +149,10 @@ function schemaIssues(
 ): SchemaValidationIssue[] {
   const issues: SchemaValidationIssue[] = [];
   for (const [tableName, models] of ctx.tableToModels) {
-    if (models.length > 1) issues.push(sharedTableIssue(tableName, models));
+    if (models.length > 1)
+      issues.push(
+        err("M004", `Table '${tableName}' shared by: ${models.join(", ")}`)
+      );
   }
   for (const issue of resolution.issues) issues.push(issue);
   for (const [modelName, model] of schema) {
@@ -216,19 +211,6 @@ const SELECTOR_RULES: ValidationRule[] = [
  * client construction, standalone registry construction, and migration
  * serialization/generation/push — including `push({ skipValidation: true })`,
  * which may skip advice but never this.
- *
- * It validates the definition contracts every query client relies on: the
- * relation gate plus the schema-wide model-identity checks a client needs to
- * address a model at all (one schema key per model object, no shared table)
- * and the selector rules, resolved exactly once. Advisory rules about how a
- * schema is spelled — a missing id, a reserved model name, an index shape —
- * remain at the boundary that writes DDL. Public selector ambiguity is
- * structural: every client operation relies on one stable meaning for each
- * admitted selector. Only errors are collected: no caller of this gate reads
- * an advisory.
- *
- * Returns the one trusted index. The caller owns it for its own lifecycle and
- * passes it on by identity rather than copying it.
  */
 export function resolveSchemaOrThrow(
   models: Record<string, Model<any>>
@@ -269,18 +251,6 @@ function validationError(
   return new SchemaValidationError(issues, cause ? { cause } : undefined);
 }
 
-/** M004, built only when two models share a table. */
-function sharedTableIssue(
-  tableName: string,
-  models: readonly string[]
-): SchemaValidationIssue {
-  return {
-    code: "M004",
-    message: `Table name '${tableName}' used by multiple models: ${models.join(", ")}`,
-    severity: "error",
-  };
-}
-
 /** A rule that threw, reported as the schema error it is. */
 function ruleFailure(
   rule: ValidationRule,
@@ -290,12 +260,11 @@ function ruleFailure(
   const message = cause instanceof Error ? cause.message : String(cause);
   return new SchemaValidationError(
     [
-      {
-        code: "S001",
-        message: `Schema rule '${rule.name || "anonymous"}' failed for '${modelName}': ${message}`,
-        severity: "error",
-        model: modelName,
-      },
+      err(
+        "S001",
+        `Rule '${rule.name || "anonymous"}' failed on '${modelName}': ${message}`,
+        { model: modelName }
+      ),
     ],
     cause instanceof Error ? { cause } : undefined
   );

@@ -48,9 +48,7 @@ export function getAdapterInternals(
   adapter: DatabaseAdapter
 ): AdapterInternals {
   if (!hasAdapterInternals(adapter)) {
-    throw new TypeError(
-      "The database adapter must extend a VibORM dialect adapter."
-    );
+    throw new TypeError("Adapter must extend VibORM dialect adapter.");
   }
   return adapter[ADAPTER_INTERNALS];
 }

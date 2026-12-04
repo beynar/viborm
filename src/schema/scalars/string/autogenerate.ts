@@ -55,18 +55,19 @@ const MILLISECONDS_PER_SECOND = 1000;
  * the same entropy source, for runtimes that expose `getRandomValues` without
  * `randomUUID`.
  */
+const prefixed = (prefix: string | undefined, make: () => string) => () =>
+  applyIdPrefix(prefix, make());
+
 function uuidV4(): string {
   const source = globalThis.crypto;
   if (typeof source?.randomUUID === "function") return source.randomUUID();
   return bytesToUuid(uuidV4Bytes(randomBytes(UUID_BYTE_LENGTH, "uuid")));
 }
 
-export const defaultUuid = (prefix?: string) => () =>
-  applyIdPrefix(prefix, uuidV4());
+export const defaultUuid = (prefix?: string) => prefixed(prefix, uuidV4);
 
-export const defaultUuidV7 = (prefix?: string) => () =>
-  applyIdPrefix(
-    prefix,
+export const defaultUuidV7 = (prefix?: string) =>
+  prefixed(prefix, () =>
     bytesToUuid(
       uuidV7Bytes(Date.now(), randomBytes(UUIDV7_RANDOM_LENGTH, "uuidv7"))
     )
@@ -76,71 +77,49 @@ export const defaultUuidV7 = (prefix?: string) => () =>
 // ULID
 // =============================================================================
 
-/** The next 80-bit random block, or a refusal when the block is exhausted. */
 function incrementUlidRandom(random: Uint8Array): Uint8Array {
   const next = Uint8Array.from(random);
-  const view = new DataView(next.buffer);
-  for (let index = next.length - 1; index >= 0; index--) {
-    const incremented = view.getUint8(index) + 1;
-    view.setUint8(index, incremented & 255);
-    if (incremented <= 255) return next;
+  for (let i = next.length - 1; i >= 0; i--) {
+    const inc = next[i]! + 1;
+    next[i] = inc;
+    if (inc <= 255) return next;
   }
   return refuseId(
     "s.string().ulid",
     "generate",
-    "This process issued every ULID one millisecond can hold (2^80). Monotonicity cannot be preserved without emitting a smaller identifier"
+    "ULID millisecond sequence exhausted (2^80)"
   );
 }
 
-/**
- * One monotonic ULID sequence.
- *
- * Within a millisecond the timestamp repeats, so the 80-bit random block is
- * INCREMENTED instead of redrawn: two ULIDs minted in the same millisecond
- * still sort in the order they were issued. A clock that moves backwards keeps
- * emitting the last timestamp for the same reason — a smaller identifier would
- * break the ordering the format promises, and the ORM cannot fix the clock.
- *
- * The whole block is drawn at once from secure bytes, so every bit is uniform.
- *
- * `now` and `random` are injectable because monotonicity, rollback and
- * exhaustion are statements about a SEQUENCE, and a sequence cannot be observed
- * through a real clock. The process-wide generator below takes the defaults.
- */
 export function createUlidGenerator(
   options: { now?: () => number; random?: (length: number) => Uint8Array } = {}
 ): () => string {
   const now = options.now ?? Date.now;
   const draw = options.random ?? ((length) => randomBytes(length, "ulid"));
-  let last: { time: number; random: Uint8Array } | undefined;
+  let lastTime: number | undefined;
+  let lastRandom: Uint8Array;
   return () => {
     const time = now();
-    last =
-      last !== undefined && time <= last.time
-        ? { time: last.time, random: incrementUlidRandom(last.random) }
-        : { time, random: draw(ULID_RANDOM_LENGTH) };
-    return bytesToUlid(ulidBytes(last.time, last.random));
+    if (lastTime !== undefined && time <= lastTime) {
+      lastRandom = incrementUlidRandom(lastRandom);
+    } else {
+      lastTime = time;
+      lastRandom = draw(ULID_RANDOM_LENGTH);
+    }
+    return bytesToUlid(ulidBytes(lastTime, lastRandom));
   };
 }
 
-/**
- * ONE monotonic sequence per process, shared by every `.ulid()` and `.id()`
- * field. Monotonicity is a property of the issuing process, not of a field: two
- * models minting ULIDs in the same millisecond must not collide, and a
- * per-field sequence would let them.
- */
-const nextUlid = createUlidGenerator();
+const nextUlid = /*#__PURE__*/ createUlidGenerator();
 
-export const defaultUlid = (prefix?: string) => () =>
-  applyIdPrefix(prefix, nextUlid());
+export const defaultUlid = (prefix?: string) => prefixed(prefix, nextUlid);
 
 // =============================================================================
 // KSUID
 // =============================================================================
 
-export const defaultKsuid = (prefix?: string) => () =>
-  applyIdPrefix(
-    prefix,
+export const defaultKsuid = (prefix?: string) =>
+  prefixed(prefix, () =>
     bytesToKsuid(
       ksuidBytes(
         Math.floor(Date.now() / MILLISECONDS_PER_SECOND),
@@ -167,7 +146,7 @@ export const defaultNanoid = (length?: number, prefix?: string) => {
     refuseId(
       "s.string().nanoid",
       "length",
-      `A nanoid length must be a whole number of characters between 1 and ${MAX_RANDOM_BYTES}; received ${size}`
+      `nanoid length must be an integer 1..${MAX_RANDOM_BYTES}; got ${size}`
     );
   }
   return () => {
@@ -222,7 +201,7 @@ const BASE36 = 36;
 /** ~22k hosts before a 50% chance of an initial counter collision (upstream). */
 const CUID_INITIAL_COUNT_MAX = 476_782_367;
 
-const TEXT_ENCODER = new TextEncoder();
+let textEncoder: TextEncoder | undefined;
 const LOWERCASE_LETTERS = "abcdefghijklmnopqrstuvwxyz";
 
 /** A float in `[0, 1)` from four secure bytes, read as one 32-bit word. */
@@ -240,14 +219,11 @@ function createEntropy(length: number, random: () => number): string {
   return entropy;
 }
 
-/**
- * SHA3-512 of `input`, rendered in base36 with the first digit dropped — that
- * digit is biased toward the low end of the alphabet because the digest is not
- * a whole number of base36 digits.
- */
 function hashBase36(input: string): string {
   let value = 0n;
-  for (const byte of sha3_512(TEXT_ENCODER.encode(input))) {
+  for (const byte of sha3_512(
+    (textEncoder ??= new TextEncoder()).encode(input)
+  )) {
     value = (value << 8n) | BigInt(byte);
   }
   return value.toString(BASE36).slice(1);
@@ -294,7 +270,10 @@ export function createCuid2(
   const random = options.random ?? secureFloat;
   const counter =
     options.counter ??
-    createCounter(Math.floor(random() * CUID_INITIAL_COUNT_MAX));
+    (() => {
+      let count = Math.floor(random() * CUID_INITIAL_COUNT_MAX);
+      return () => count++;
+    })();
   const length = options.length ?? CUID_DEFAULT_LENGTH;
   const fingerprint = options.fingerprint ?? createFingerprint(random);
   return () => {
@@ -302,32 +281,17 @@ export function createCuid2(
       Math.floor(random() * CUID_ALPHABET_SIZE)
     );
     const time = Date.now().toString(BASE36);
-    const count = counter().toString(BASE36);
     const salt = createEntropy(length, random);
     return (
       firstLetter +
-      hashBase36(time + salt + count + fingerprint).substring(1, length)
+      hashBase36(
+        time + salt + counter().toString(BASE36) + fingerprint
+      ).substring(1, length)
     );
   };
 }
 
-function createCounter(start: number): () => number {
-  let count = start;
-  return () => {
-    const current = count;
-    count++;
-    return current;
-  };
-}
-
-/**
- * The process-wide CUID2 sequence, built on first use.
- *
- * Lazily, because the fingerprint hashes 32 characters of entropy: building it
- * at import would draw randomness from every process that merely loads VibORM,
- * including ones that never mint an id.
- */
 let processCuid: (() => string) | undefined;
 
-export const defaultCuid = (prefix?: string) => () =>
-  applyIdPrefix(prefix, (processCuid ??= createCuid2())());
+export const defaultCuid = (prefix?: string) =>
+  prefixed(prefix, () => (processCuid ??= createCuid2())());

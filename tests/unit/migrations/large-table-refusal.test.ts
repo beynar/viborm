@@ -166,7 +166,7 @@ describe("a change that rewrites or scans a 10,000-row PostgreSQL table", () => 
       expect(refusal, name).toMatchObject({
         code: VibORMErrorCode.MIGRATION_INVALID_STATE,
         message: expect.stringContaining(
-          `${operation} on ${TABLE}, which the planner estimates at ${ROWS} rows, above limits.largeTableRows (${LIMIT})`
+          `Blocked ${operation} on ${TABLE} (~${ROWS} rows > largeTableRows ${LIMIT})`
         ),
         meta: { table: TABLE, operation },
       });
@@ -191,7 +191,7 @@ describe("a change that rewrites or scans a 10,000-row PostgreSQL table", () => 
     expect(refusal).toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringContaining(
-        "estimates at 20000000 rows, above limits.largeTableRows (1000000)"
+        "(~20000000 rows > largeTableRows 1000000)"
       ),
       meta: { table: TABLE, operation: 'column type change of "age"' },
     });
@@ -232,7 +232,7 @@ describe("a change that rewrites or scans a 10,000-row PostgreSQL table", () => 
     const before = await liveShape(driver);
     await expect(back.down({ steps: 1 })).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining(`estimates at ${ROWS} rows`),
+      message: expect.stringContaining(`~${ROWS} rows`),
       meta: { table: TABLE, operation: 'column type change of "age"' },
     });
     expect((await back.log()).length).toBe(ledger);
@@ -278,7 +278,7 @@ describe("a rewrite of a big table the same program renames first", () => {
       await expect(renamed.apply()).rejects.toMatchObject({
         code: VibORMErrorCode.MIGRATION_INVALID_STATE,
         message: expect.stringContaining(
-          `which the planner estimates at ${ROWS} rows, above limits.largeTableRows (${LIMIT})`
+          `(~${ROWS} rows > largeTableRows ${LIMIT})`
         ),
         meta: { operation: 'column type change of "age"' },
       });
@@ -305,7 +305,7 @@ describe("push of a change that rewrites a big table", () => {
       const widened = { age: s.bigInt().nullable() };
       const refusal = {
         code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-        message: expect.stringContaining(`estimates at ${ROWS} rows`),
+        message: expect.stringContaining(`~${ROWS} rows`),
         meta: { table: TABLE, operation: 'column type change of "age"' },
       };
       // Planning reads the same estimate, so the preview is refused as well.
@@ -350,7 +350,7 @@ describe("push's preview on a table the planner estimates at 20,000,000 rows", (
     await expect(preview(changes, linked)).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringContaining(
-        `${operation} on ${TABLE}, which the planner estimates at 20000000 rows, above limits.largeTableRows (1000000)`
+        `Blocked ${operation} on ${TABLE} (~20000000 rows > largeTableRows 1000000)`
       ),
     });
   });
@@ -427,7 +427,7 @@ describe("CONCURRENTLY in a manual transition", () => {
         text
       ).rejects.toMatchObject({
         code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-        message: expect.stringContaining("forward SQL dispatch 0"),
+        message: expect.stringContaining("Manual forward dispatch 0"),
       });
     }
     // The rollback program is held to its own declared boundary.
@@ -453,7 +453,7 @@ describe("CONCURRENTLY in a manual transition", () => {
       })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-      message: expect.stringContaining("rollback SQL dispatch 0"),
+      message: expect.stringContaining("Manual rollback dispatch 0"),
     });
   });
 

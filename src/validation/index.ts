@@ -84,7 +84,7 @@ const asyncValidationFailure: ValidationFailure = {
 };
 
 const malformedValidationFailure: ValidationFailure = {
-  issues: [{ message: "Schema returned a malformed validation result" }],
+  issues: [{ message: "Malformed validation result" }],
 };
 
 /**

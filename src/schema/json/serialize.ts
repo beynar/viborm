@@ -24,7 +24,7 @@ import type { Schema } from "@schema/hydration";
 import { isValidSchemaIdentifier } from "@schema/identifier";
 import type { AnyModel } from "@schema/model";
 import type { IndexDefinition } from "@schema/model/model";
-import { emptyRecord, own, put } from "@schema/record";
+import { emptyRecord, own, put, stateOf } from "@schema/record";
 import type {
   AnyRelation,
   Getter,
@@ -177,23 +177,11 @@ function readViewFacts(model: AnyModel, path: string): ViewFacts | undefined {
     return viewFacts(model);
   } catch (thrown) {
     const issue: DocumentIssues = [];
-    addIssue(
-      issue,
-      path,
-      "J006",
-      "This view's source could not be read; the schema cannot be serialized"
-    );
+    addIssue(issue, path, "J006", "View source could not be read");
     throw refuseDocument(issue, toError(thrown));
   }
 }
 
-/**
- * A view as `s.view` declared it: its source's schema key, its query, its
- * name, whether it is materialized and its indexes. Its columns, keys and
- * relations are derived from the first two, so they are not written. A raw
- * index, `.withoutRowid()` or `.omit()` chained on a view has no spelling in
- * a view document, so it is named rather than dropped.
- */
 function serializeView(
   model: AnyModel,
   facts: ViewFacts,
@@ -201,10 +189,9 @@ function serializeView(
   path: string,
   issues: DocumentIssues
 ): ViewDocument {
-  const state = model["~"].state;
+  const state = stateOf(model);
   const document: ViewDocument = {
     source: schemaKeyOf(facts.source, schema, pointer(path, "source"), issues),
-    // A refused value leaves the issue that names it; nothing is returned then.
     query:
       encodeValueRecord(facts.query, pointer(path, "query"), issues, "query") ??
       {},
@@ -215,16 +202,16 @@ function serializeView(
   const indexes = serializeIndexes(state.indexes, path, issues);
   if (indexes.length > 0) document.indexes = indexes;
   const chained = [
-    model["~"].rawIndexes.length > 0 && "a raw index",
-    model["~"].withoutRowid && "`.withoutRowid()`",
-    state.omit !== undefined && "`.omit()`",
+    model["~"].rawIndexes.length > 0 && "raw index",
+    model["~"].withoutRowid && "withoutRowid",
+    state.omit !== undefined && "omit",
   ].filter((declared) => declared !== false);
   if (chained.length > 0) {
     addIssue(
       issues,
       path,
       "J009",
-      `This view declares ${chained.join(", ")} beside its query; a view document states its source, its query and its name`
+      `View cannot serialize ${chained.join(", ")}`
     );
   }
   return document;
@@ -237,7 +224,7 @@ function serializeModel(
   path: string,
   issues: DocumentIssues
 ): ModelDocument {
-  const state = model["~"].state;
+  const state = stateOf(model);
   const relations: Record<string, AnyRelation> = state.relations;
   const scalars: Record<string, Scalar> = state.scalars;
   const fields = emptyRecord<FieldDocument>();
@@ -272,7 +259,7 @@ function serializeModel(
       issues,
       pointer(path, "rawIndexes"),
       "J009",
-      "This model declares a raw index — SQL the v1 document refuses to carry, for the reason it refuses a `where` predicate. Keep this schema in code"
+      "Raw index cannot be serialized (raw SQL)"
     );
   }
   const ids = serializeCompound(state.compoundId);
@@ -280,7 +267,6 @@ function serializeModel(
   const uniques = serializeCompound(state.compoundUniques);
   if (uniques.length > 0) document.uniques = uniques;
   if (state.omit !== undefined) {
-    // Canonical order: `omit` is a set spelled as an array.
     document.omit = Object.keys(state.omit).sort();
   }
   if (model["~"].withoutRowid) document.withoutRowid = true;
@@ -300,7 +286,7 @@ function serializeIndexes(
         issues,
         indexPath,
         "J009",
-        "This index carries a `where` predicate — raw SQL the v1 document refuses to carry. Drop the partial index or keep this schema in code"
+        "Partial index `where` cannot be serialized (raw SQL)"
       );
       continue;
     }
@@ -344,7 +330,7 @@ function serializeScalar(
   path: string,
   issues: DocumentIssues
 ): ScalarFieldDocument {
-  const state = scalar["~"].state;
+  const state = stateOf(scalar);
   const document: ScalarFieldDocument =
     state.type === "enum"
       ? {
@@ -374,7 +360,7 @@ function serializeScalar(
         issues,
         pointer(path, "native"),
         "J009",
-        "A fixed decimal cannot carry a native-type override"
+        "Decimal cannot carry native type"
       );
     } else if (!isTaggedNativeType(native)) {
       document.nativeByDialect = nativeTypeMapDocument(native);
@@ -439,7 +425,7 @@ function serializeScalar(
       issues,
       path,
       "J009",
-      "This field carries a custom `.schema()` validator — arbitrary code the document cannot hold. Re-attach it with `attachFieldSchemas`"
+      "Custom `.schema()` cannot be serialized, use `attachFieldSchemas`"
     );
   }
   const literal = serializeDefault(state, path, issues);
@@ -447,7 +433,6 @@ function serializeScalar(
   return document;
 }
 
-/** A native-type map restated as document data, every entry copied. */
 function nativeTypeMapDocument(map: NativeTypeMap): NativeTypeMap {
   const document: {
     pg?: DialectNativeType<"pg">;
@@ -473,7 +458,7 @@ function refusePointState(
     issues,
     pointer(path, key),
     "J009",
-    `A GeoPoint cannot carry a '${key}' declaration`
+    `GeoPoint cannot carry '${key}'`
   );
 }
 
@@ -510,7 +495,7 @@ function serializeEnum(
         issues,
         path,
         "J009",
-        `Enum type '${name}' is declared with two different value sets; one database enum type holds one set`
+        `Enum '${name}' has conflicting value sets`
       );
     }
     return existing;
@@ -608,7 +593,7 @@ function serializeFunctionDefault(
     issues,
     pointer(path, "default"),
     "J009",
-    "This field carries a function default, which the document cannot hold. Use one of the nine `generate` kinds, a literal default, or a database default through `native`"
+    "Function default cannot be serialized; use `generate`, a literal, or `native`"
   );
   return;
 }
@@ -623,7 +608,7 @@ function serializeRelation(
   path: string,
   issues: DocumentIssues
 ): RelationFieldDocument {
-  const state = relation["~"].state;
+  const state = stateOf(relation);
   const type = state.cardinality === "one" ? "toOne" : "toMany";
   const document = isVariantRelationState(state)
     ? withVariantTargetFacts(type, state, schema, path, issues)
@@ -771,32 +756,16 @@ function schemaKeyOf(
   for (const [modelKey, model] of Object.entries(schema)) {
     if (model === member) return modelKey;
   }
-  addIssue(
-    issues,
-    path,
-    "J006",
-    "This names a model that is not a member of the schema record being serialized"
-  );
+  addIssue(issues, path, "J006", "Referenced model not in schema");
   return "";
 }
 
-/**
- * Invoke one target getter. The factories admit only a function here, so the
- * one thing that can go wrong is the getter itself throwing — which a document
- * cannot describe, and which the caller is told about rather than handed as a
- * half-written model.
- */
 function readTarget(getter: Getter, path: string): unknown {
   try {
     return getter();
   } catch (thrown) {
     const issue: DocumentIssues = [];
-    addIssue(
-      issue,
-      path,
-      "J006",
-      "This relation's target getter threw; the schema cannot be serialized"
-    );
+    addIssue(issue, path, "J006", "Relation target getter threw");
     throw refuseDocument(issue, toError(thrown));
   }
 }

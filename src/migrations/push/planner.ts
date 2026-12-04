@@ -451,8 +451,8 @@ async function resolveWithCallback(
         }
         const advice =
           change.type === "ambiguousTable"
-            ? `If "${change.droppedTable}" is not this schema's table, set migrations.tables so push does not manage it; otherwise name the pair with change.rename() or change.addAndDrop().`
-            : "Return change.rename() or change.addAndDrop() from the resolver.";
+            ? `Exclude "${change.droppedTable}" via migrations.tables or return change.rename() / change.addAndDrop().`
+            : "Return change.rename() or change.addAndDrop().";
         throw new MigrationError(
           `Unresolved ambiguous change: ${resolveChange.description}\n${advice}`,
           VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED
@@ -572,8 +572,7 @@ function rejectUnresolvedChanges(
   }
 
   throw new MigrationError(
-    `Changes requiring resolution detected:\n${descriptions.join("\n")}\n\n` +
-      "Provide a resolve callback to choose each change explicitly.",
+    `Changes require resolution:\n${descriptions.join("\n")}\n\nProvide a resolve callback.`,
     VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED
   );
 }

@@ -235,7 +235,7 @@ async function runMissingFinalRow(batch: boolean): Promise<string[]> {
     assert(failure instanceof TransactionError);
     assert.match(
       failure.message,
-      /updateMany with 'select' could not read back one of the updated rows/
+      /updateMany with 'select' could not read back a row at its primary key/
     );
     if (batch) {
       // U6.2 (parity, `raptor3-parity-plan.md`): a nested `deleteMany` whose
@@ -339,7 +339,7 @@ it("CS-01 A preserves the createMany terminal underflow error contract", async (
     assert.equal(failure instanceof TransactionError, false);
     assert.match(
       failure.message,
-      /createMany with 'select' could not read back one of the created rows/
+      /createMany with 'select' could not read back a row at its primary key/
     );
   } finally {
     await client.$disconnect();

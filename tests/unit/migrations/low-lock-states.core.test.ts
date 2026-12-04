@@ -248,7 +248,7 @@ describe("a generated PostgreSQL change on tables that hold rows", () => {
 
   it("refuses a lowLock that is not a boolean", () => {
     expect(() => normalizeGenerateOptions({ lowLock: "yes" })).toThrow(
-      "generate lowLock must be a boolean"
+      "generate lowLock must be boolean"
     );
   });
 
@@ -333,7 +333,7 @@ describe("a generate({ lowLock: true }) that cannot or did not finish", () => {
         change.type === "destructive" ? change.proceed() : undefined,
     });
     expect(result.warnings).toContainEqual(
-      expect.stringContaining("lowLock: this change keeps its blocking")
+      expect.stringContaining("lowLock kept blocking")
     );
     expect(result.sql).not.toMatch(LOW_LOCK);
     expect(await client({}).list()).toHaveLength(2);

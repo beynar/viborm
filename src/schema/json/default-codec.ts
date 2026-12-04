@@ -64,24 +64,13 @@ const KNOWN_TAGS = new Set([
 const RESERVED_PREFIX = "$";
 const DECIMAL_INTEGER = /^-?\d+$/;
 
-const TAGS = `'${BIGINT_TAG}' (a decimal integer string), '${DATE_TAG}' (an ISO timestamp), '${BYTES_TAG}' (base64), '${RAW_TAG}' (the literal it wraps), '${JSON_NULL_TAG}' ('JsonNull' or 'DbNull')`;
+const TAGS = `'${BIGINT_TAG}', '${DATE_TAG}', '${BYTES_TAG}', '${RAW_TAG}', '${JSON_NULL_TAG}'`;
 
-/**
- * The tag a record spells, if it spells one.
- *
- * Exactly one own key, beginning with `$`. Two keys is an ordinary object that
- * merely mentions a tag name, and is left alone in both directions.
- */
 export function reservedKey(keys: readonly string[]): string | undefined {
   const only = keys.length === 1 ? keys[0] : undefined;
   return only?.startsWith(RESERVED_PREFIX) === true ? only : undefined;
 }
 
-/**
- * Whose value a walk reads or writes: a field's default, or a view's query.
- * The tags and the rules are the same; only what the messages call it, and
- * what they offer instead of a function, differ.
- */
 export type ValueRole = "default" | "query";
 
 const ROLE_WORDS: Readonly<
@@ -96,20 +85,17 @@ const ROLE_WORDS: Readonly<
   >
 > = {
   default: {
-    value: "A default",
-    whole: "This default",
+    value: "Default",
+    whole: "Default",
     function:
-      "A function default has no document spelling — use `generate`, a literal, or a database default through `native`",
-    admitted:
-      "a JSON value, a bigint, a Date or a byte string is what a default may be",
+      "Function default not allowed; use `generate`, a literal, or `native`",
+    admitted: "JSON, bigint, Date, or Uint8Array",
   },
   query: {
-    value: "A view query value",
-    whole: "This view query",
-    function:
-      "A function has no document spelling; a view query holds plain values",
-    admitted:
-      "a JSON value, a bigint, a Date, a byte string or a JSON null sentinel is what a view query may hold, never a caller `Sql` operand or a function",
+    value: "View query value",
+    whole: "View query",
+    function: "Functions not allowed in view query",
+    admitted: "JSON, bigint, Date, Uint8Array, or JSON null sentinel",
   },
 };
 
@@ -178,7 +164,7 @@ function readValue(
     "J004",
     isFunction(value)
       ? ROLE_WORDS[walk.role].function
-      : `${ROLE_WORDS[walk.role].value} must be a JSON value; a value outside JSON takes a tag — ${TAGS}`
+      : `${ROLE_WORDS[walk.role].value} must be JSON or tagged (${TAGS})`
   );
   return;
 }
@@ -216,16 +202,7 @@ function readRecord(
   const keys = inspectKeys(value, path, issues, "J004");
   const tag = reservedKey(keys);
   if (tag !== undefined && !KNOWN_TAGS.has(tag)) {
-    // An unknown `$`-tag is a DOCUMENT-shape fact, caught HERE during the
-    // accumulating walk — so two bad tags in two fields both surface — rather
-    // than at decode time, which is fail-fast. Payload well-formedness for a
-    // KNOWN tag stays the decoder's, where a single default is being built.
-    addIssue(
-      issues,
-      path,
-      "J008",
-      `'${tag}' is not a tag this format defines. The tags are ${TAGS}`
-    );
+    addIssue(issues, path, "J008", `Unknown tag '${tag}', expected ${TAGS}`);
     return;
   }
   const record = emptyRecord<JsonValue>();
@@ -266,7 +243,7 @@ function enterCycle(
     issues,
     path,
     code,
-    `${ROLE_WORDS[walk.role].whole} contains a cycle; a document holds a finite value`
+    `${ROLE_WORDS[walk.role].whole} contains a cycle`
   );
   return true;
 }
@@ -415,27 +392,19 @@ function encodeValue(
   if (typeof value === "boolean") return value;
   if (typeof value === "number") {
     if (Number.isFinite(value)) return value;
-    return refuseValue(
-      issues,
-      path,
-      "A non-finite number has no JSON spelling; `JSON.stringify` would write it as `null`"
-    );
+    return refuseValue(issues, path, "Non-finite number cannot be serialized");
   }
   if (typeof value === "bigint") return tagged(BIGINT_TAG, value.toString(10));
   if (isUint8Array(value)) {
     try {
       return tagged(BYTES_TAG, encodeBase64(value));
     } catch {
-      return refuseValue(
-        issues,
-        path,
-        "This byte string has a detached buffer and cannot be serialized"
-      );
+      return refuseValue(issues, path, "Byte string has a detached buffer");
     }
   }
   if (isDate(value)) {
     if (Number.isNaN(Date.prototype.getTime.call(value))) {
-      return refuseValue(issues, path, "An invalid Date names no instant");
+      return refuseValue(issues, path, "Invalid Date");
     }
     return tagged(DATE_TAG, Date.prototype.toISOString.call(value));
   }
@@ -446,7 +415,7 @@ function encodeValue(
   return refuseValue(
     issues,
     path,
-    `${ROLE_WORDS[walk.role].whole} holds a value the document cannot state — ${ROLE_WORDS[walk.role].admitted}`
+    `${ROLE_WORDS[walk.role].whole}: unsupported value (${ROLE_WORDS[walk.role].admitted})`
   );
 }
 

@@ -15,14 +15,7 @@ import {
 } from "@client/client";
 import type { Schema } from "@client/types";
 import { ConnectionError, VibORMErrorCode } from "@errors";
-import type {
-  Client,
-  Config,
-  InStatement,
-  InValue,
-  ResultSet,
-  Transaction,
-} from "@libsql/client";
+import type { Client, Config, InValue, Transaction } from "@libsql/client";
 import { physicalConnectionQueue } from "../connection-scope";
 import {
   Driver,
@@ -123,58 +116,74 @@ const libsqlRowCount = (
 // DRIVER IMPLEMENTATION
 // ============================================================
 
+function libsqlDatabaseUrl(options: LibSQLDriverOptions): string {
+  if (options.databaseUrl) return options.databaseUrl;
+  if (options.dataDir) return `file:${options.dataDir}`;
+  return "file::memory:";
+}
+
+async function quarantineLibSQLOnBusy<R>(
+  driver: LibSQLDriver,
+  client: Client | Transaction,
+  work: () => Promise<R>
+): Promise<R> {
+  try {
+    return await work();
+  } catch (error) {
+    if (
+      driver["serializeTransactions"] &&
+      !("commit" in client) &&
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof error.code === "string" &&
+      (error.code === "SQLITE_BUSY" || error.code.startsWith("SQLITE_BUSY_"))
+    ) {
+      unsafeLocalClients.add(client);
+      driver["closeRetryClient"] = client;
+      driver["client"] = null;
+      driver["initPromise"] = null;
+    }
+    throw error;
+  }
+}
+
 export class LibSQLDriver extends Driver<Client, Client | Transaction> {
   readonly adapter: DatabaseAdapter = new SQLiteAdapter();
   readonly maxBindParametersPerStatement: number | undefined = 32_766;
   readonly result: DriverResultParser = sqliteResultParser;
   protected override readonly serializeTransactions: boolean;
 
-  private readonly driverOptions: LibSQLDriverOptions;
-  private readonly suppliedClient: Client | undefined;
+  private readonly _p: {
+    readonly o: LibSQLDriverOptions;
+    readonly c: Client | undefined;
+  };
 
   constructor(options: LibSQLDriverOptions = {}) {
     super("sqlite", "libsql");
-    this.driverOptions = options;
-    this.suppliedClient = options.client;
-    // A local database is one connection, whichever spelling names it:
-    // `@libsql/client` reads `:memory:` as `file::memory:`.
-    if (this.suppliedClient)
-      this.serializeTransactions = this.suppliedClient.protocol === "file";
-    else {
-      const url = this.getDatabaseUrl();
-      this.serializeTransactions =
-        url === ":memory:" || url.startsWith("file:");
-    }
-
-    if (this.suppliedClient) {
-      this.client = this.suppliedClient;
+    const suppliedClient = options.client;
+    this._p = { o: options, c: suppliedClient };
+    if (suppliedClient) {
+      this.serializeTransactions = suppliedClient.protocol === "file";
+      this.client = suppliedClient;
       if (this.serializeTransactions)
         Object.defineProperty(this, "connectionQueue", {
-          value: physicalConnectionQueue(this.suppliedClient),
+          value: physicalConnectionQueue(suppliedClient),
         });
+    } else {
+      const url = libsqlDatabaseUrl(options);
+      this.serializeTransactions =
+        url === ":memory:" || url.startsWith("file:");
     }
   }
 
   protected async initClient(): Promise<Client> {
-    if (this.suppliedClient) return this.suppliedClient;
+    if (this._p.c) return this._p.c;
     const { createClient } = await import("@libsql/client");
-    const url = this.getDatabaseUrl();
-
-    // No `PRAGMA foreign_keys = ON` here: libsql's engine flipped upstream
-    // SQLite's default, so enforcement is already on for file:, :memory: and
-    // Turso alike — and a per-connection pragma issued once at init could not
-    // be relied on across remote HTTP requests anyway. sqlite3 and bun-sqlite
-    // set it explicitly; here the engine itself states the same guarantee.
-
-    const authToken = this.driverOptions.authToken;
-    const options = this.driverOptions.options ?? {};
-
+    const { authToken, options = {} } = this._p.o;
     return createClient({
-      url,
+      url: libsqlDatabaseUrl(this._p.o),
       authToken,
-      // INTEGER columns come back as BigInt so values >2^53 survive (the
-      // default 'number' mode throws on them); the result parser converts
-      // int columns back to number
       timeout: 5000,
       ...options,
       intMode: "bigint",
@@ -182,7 +191,7 @@ export class LibSQLDriver extends Driver<Client, Client | Transaction> {
   }
 
   protected async closeClient(client: Client | Transaction): Promise<void> {
-    if (client !== this.suppliedClient && "close" in client) {
+    if (client !== this._p.c && "close" in client) {
       client.close();
       if (!("commit" in client)) unsafeLocalClients.delete(client);
     }
@@ -195,8 +204,9 @@ export class LibSQLDriver extends Driver<Client, Client | Transaction> {
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
     const operation = context?.operation ?? "execute";
-    const values = convertValuesForLibSQL(params);
-    const result = await this.executeStatement(client, { sql, args: values });
+    const result = await quarantineLibSQLOnBusy(this, client, () =>
+      client.execute({ sql, args: convertValuesForLibSQL(params) })
+    );
     return {
       rows: result.rows as T[],
       rowCount: libsqlRowCount(result, operation),
@@ -210,26 +220,23 @@ export class LibSQLDriver extends Driver<Client, Client | Transaction> {
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
     const operation = context?.operation ?? "executeRaw";
-    const values = params ? convertValuesForLibSQL(params) : [];
-    const result = await this.executeStatement(client, { sql, args: values });
+    const result = await quarantineLibSQLOnBusy(this, client, () =>
+      client.execute({
+        sql,
+        args: params ? convertValuesForLibSQL(params) : [],
+      })
+    );
     return {
       rows: result.rows as T[],
       rowCount: libsqlRowCount(result, operation),
     };
   }
 
-  /**
-   * libSQL speaks SQLite, so `Serializable` is honored by construction and the
-   * weaker levels are refused. `maxWait` is honored on both shapes, by two
-   * different mechanisms: in-memory databases serialize through the connection
-   * queue, and every other database awaits `client.transaction("write")`, an
-   * acquisition we can bound and close if we stop waiting.
-   */
   protected override transactionOptionSupport(): TransactionOptionSupport {
     return {
       isolationLevel: "serializable-only",
       isolationLevelReason:
-        "libSQL serializes writers the way SQLite does and has no statement to weaken isolation, so only Serializable can be honored truthfully",
+        "libSQL serializes writers like SQLite; only Serializable is supported",
       timeout: true,
       maxWait: this.serializeTransactions ? "queue" : "acquisition",
     };
@@ -246,7 +253,8 @@ export class LibSQLDriver extends Driver<Client, Client | Transaction> {
     }
 
     const tx = await acquireWithMaxWait(
-      () => this.quarantineOnBusy(client, () => client.transaction("write")),
+      () =>
+        quarantineLibSQLOnBusy(this, client, () => client.transaction("write")),
       (acquired) => acquired.close(),
       options?.maxWaitMs,
       { driverName: this.driverName, form: "callback" }
@@ -265,70 +273,17 @@ export class LibSQLDriver extends Driver<Client, Client | Transaction> {
     // Transactions own dedicated provider connections, including :memory:.
   }
 
-  private executeStatement(
-    client: Client | Transaction,
-    statement: InStatement
-  ): Promise<ResultSet> {
-    return this.quarantineOnBusy(client, () => client.execute(statement));
-  }
-
-  /**
-   * A local BUSY can leave the failed statement unfinished on libSQL's pooled
-   * connection; SQLite then never commits that connection's later autocommit
-   * writes. Statements and transaction acquisition (its BEGIN) both borrow
-   * that connection, so both quarantine this exact client.
-   */
-  private async quarantineOnBusy<R>(
-    client: Client | Transaction,
-    work: () => Promise<R>
-  ): Promise<R> {
-    try {
-      return await work();
-    } catch (error) {
-      if (
-        this.serializeTransactions &&
-        !("commit" in client) &&
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        typeof error.code === "string" &&
-        (error.code === "SQLITE_BUSY" || error.code.startsWith("SQLITE_BUSY_"))
-      ) {
-        unsafeLocalClients.add(client);
-        // The normal disconnect owner retains this exact handle for cleanup.
-        this.closeRetryClient = client;
-        this.client = null;
-        this.initPromise = null;
-      }
-      throw error;
-    }
-  }
-
   protected override async getClient(
     context?: QueryExecutionContext
   ): Promise<Client | Transaction> {
     const client = await super.getClient(context);
-    this.assertLocalClientUsable(client);
-    return client;
-  }
-
-  private assertLocalClientUsable(client: Client | Transaction): void {
     if (!("commit" in client) && unsafeLocalClients.has(client)) {
       throw new ConnectionError(
-        "Local libSQL execution encountered SQLITE_BUSY; disconnect an owned driver, or close and replace the supplied native client, before reuse.",
+        "Local libSQL encountered SQLITE_BUSY; disconnect or replace the client before reuse.",
         { code: VibORMErrorCode.CONNECTION_CLOSED, meta: { driver: "libsql" } }
       );
     }
-  }
-
-  private getDatabaseUrl(): string {
-    if (this.driverOptions.databaseUrl) {
-      return this.driverOptions.databaseUrl;
-    }
-    if (this.driverOptions.dataDir) {
-      return `file:${this.driverOptions.dataDir}`;
-    }
-    return "file::memory:";
+    return client;
   }
 }
 

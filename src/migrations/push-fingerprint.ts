@@ -14,14 +14,13 @@ import { decodeProviderTimestamp } from "../validation/primitives/datetime-physi
 
 import type { AnyDriver } from "../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../errors";
-import { isRecord } from "../validation/value-guards";
 import { canonicalizeJson, canonicalizeJsonText } from "./canonical-json";
 import type { IndexPredicateCanonicalizer } from "./differ";
 import type { BoundMigrationDriver, MigrationDriver } from "./drivers";
 import { domainHash, HASH_DOMAIN, type Sha256 } from "./identity";
 import { canPinSession, runsMigrationBatches } from "./pinned-session";
 import type { IndexDef, SchemaSnapshot, TableDef, ViewDef } from "./types";
-import { encodeSnapshot } from "./v1-parse-snapshot";
+import { encodeSnapshot, omitUndefinedKeys } from "./v1-parse-snapshot";
 import type { MarkerIndexPredicateV1, PushTargetIdentity } from "./v1-types";
 
 export async function pushTargetIdentity(
@@ -507,19 +506,7 @@ export function normalizeDefault(
   return spelling;
 }
 
-export function canonicalValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalValue(item));
-  }
-  if (isRecord(value)) {
-    const result: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (item !== undefined) result[key] = canonicalValue(item);
-    }
-    return result;
-  }
-  return value;
-}
+export const canonicalValue = omitUndefinedKeys;
 
 export function freezeDeep<T>(value: T): T {
   if (typeof value !== "object" || value === null) return value;

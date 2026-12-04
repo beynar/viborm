@@ -190,31 +190,31 @@ describe("snapshot-delta-2 admission", () => {
       "an insert in a delta-1 document",
       "snapshot-delta-1",
       { op: "insert", path: ["tables", 1], value: {} },
-      "set or remove",
+      "snapshot delta op invalid",
     ],
     [
       "a delta-1 removal before the final element",
       "snapshot-delta-1",
       { op: "remove", path: ["tables", 0] },
-      "final element",
+      "v1 remove must be tail",
     ],
     [
       "an insert on an object key",
       "snapshot-delta-2",
       { op: "insert", path: ["tables", 0, "name"], value: "x" },
-      "array index",
+      "insert requires array",
     ],
     [
       "an insert past the array's length",
       "snapshot-delta-2",
       { op: "insert", path: ["tables", 4], value: {} },
-      "append at length",
+      "array index out of bounds",
     ],
     [
       "a removal past the final element",
       "snapshot-delta-2",
       { op: "remove", path: ["tables", 3] },
-      "append at length",
+      "array index out of bounds",
     ],
     [
       "an insert without a value",
@@ -226,7 +226,7 @@ describe("snapshot-delta-2 admission", () => {
       "an unknown format",
       "snapshot-delta-3",
       { op: "remove", path: ["tables", 2] },
-      "a newer VibORM may have written it",
+      "Unsupported snapshot delta format snapshot-delta-3",
     ],
   ])("refuses %s without touching its base", async (_label, format, change, message) => {
     const storage = new MemoryEstateStorage();

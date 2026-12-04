@@ -2,17 +2,28 @@ import type { FieldRef } from "@schema/field-ref";
 import type { ScalarState } from "@schema/scalars/common";
 import { isSql } from "@sql";
 import { lazyScalarSchemas } from "../lazy";
-import type { DecimalDescriptor } from "../primitives/decimal-codec";
+import { boolean } from "../primitives/boolean";
+import { decimal } from "../primitives/decimal";
 import {
   createSchema,
   fail,
+  issuesUnder,
   ok,
-  standardSchemaFailure,
+  runValidate,
   validateSchema,
 } from "../primitives/helpers";
-import type { ObjectEntries, ObjectSchema } from "../primitives/object";
+import {
+  type ObjectEntries,
+  type ObjectSchema,
+  object,
+} from "../primitives/object";
+import { comparisonOperand } from "../primitives/operand";
+import { optional } from "../primitives/optional";
 import { valueNodeOr } from "../primitives/parameter";
-import v, { type V } from "../primitives/v";
+import { refused } from "../primitives/refused";
+import { shorthandArray, shorthandUpdate } from "../primitives/shorthand";
+import { union } from "../primitives/union";
+import type { V } from "../primitives/v";
 import type { InferInput, InferOutput, VibSchema } from "../types";
 import { isRecord } from "../value-guards";
 import { type ArithmeticOperand, REFINED_ARITHMETIC_REFUSAL } from "./family";
@@ -30,13 +41,6 @@ import {
 // precision and scale it is being compared or added to cannot refuse a value
 // outside them, and a filter that silently accepts `1.005` against a scale-2
 // column is a query whose answer no provider agrees on.
-
-/** The domain, in the shape `v.decimal` reads it. */
-type DomainOptions = { decimal: DecimalDescriptor | undefined };
-
-const domainOf = (state: ScalarState<"decimal">): DomainOptions => ({
-  decimal: state.decimal,
-});
 
 // =============================================================================
 // FILTER TYPES
@@ -232,52 +236,32 @@ const decimalComparisonOperand = <
 >(
   wrapped: TSchema
 ): DecimalComparisonOperandSchema<TSchema, C> => {
-  const operand = v.comparisonOperand("decimal", wrapped);
+  const operand = comparisonOperand("decimal", wrapped);
   const validateOperand = operand["~standard"].validate;
   const schema = createSchema<
     InferInput<DecimalComparisonOperandSchema<TSchema, C>>,
     InferOutput<DecimalComparisonOperandSchema<TSchema, C>>
   >("comparison_operand", (value) => {
-    const result = validateOperand(value);
-    if (result.issues) return standardSchemaFailure(result.issues);
+    const result = runValidate(validateOperand, value);
+    if (result.issues) return result;
     return isSql(result.value)
-      ? fail(
-          "An SQL fragment is not a decimal operand: it carries no precision or scale, so the comparison would mean something different on each provider. Use a field reference or raw SQL."
-        )
+      ? fail("SQL fragment is not a decimal operand.")
       : ok(result.value);
   });
-  const metadata: Pick<
-    DecimalComparisonOperandSchema<TSchema, C>,
-    "type" | "fieldType" | "wrapped" | "acceptsUndefined"
-  > = {
-    type: "comparison_operand",
-    fieldType: "decimal",
+  return Object.assign(schema, {
+    type: "comparison_operand" as const,
+    fieldType: "decimal" as const,
     wrapped,
     acceptsUndefined: operand.acceptsUndefined,
-  };
-
-  // `createSchema` owns the Standard Schema carrier. The metadata is the
-  // comparison-operand surface its JSON converter reads lazily.
-  return Object.assign(schema, metadata);
+  });
 };
 
 const OPERATION_REFUSAL = (keys: readonly string[]) =>
-  `A decimal update takes exactly one operation: ${keys.join(", ")}`;
+  `Decimal update requires one operation: ${keys.join(", ")}`;
 
-const OBJECT_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
-  "__defineGetter__",
-  "__defineSetter__",
-  "__lookupGetter__",
-  "__lookupSetter__",
-  "__proto__",
-  "constructor",
-  "hasOwnProperty",
-  "isPrototypeOf",
-  "propertyIsEnumerable",
-  "toLocaleString",
-  "toString",
-  "valueOf",
-]);
+const OBJECT_PROTOTYPE_KEYS: ReadonlySet<PropertyKey> = new Set(
+  Reflect.ownKeys(Object.prototype)
+);
 
 type OperationName<TEntries extends ObjectEntries> = Extract<
   keyof TEntries,
@@ -299,11 +283,10 @@ type OperationName<TEntries extends ObjectEntries> = Extract<
 const exactlyOneOperation = <TEntries extends Record<string, VibSchema>>(
   entries: TEntries
 ): ExactlyOneSchema<TEntries> => {
-  const keys = Object.keys(entries);
-  const keySet = new Set(keys);
+  const refusal = OPERATION_REFUSAL(Object.keys(entries));
   const isOperation = (
     operation: string
-  ): operation is OperationName<TEntries> => keySet.has(operation);
+  ): operation is OperationName<TEntries> => Object.hasOwn(entries, operation);
   const schema = createSchema<
     InferInput<ExactlyOneSchema<TEntries>>,
     InferOutput<ExactlyOneSchema<TEntries>>
@@ -316,40 +299,34 @@ const exactlyOneOperation = <TEntries extends Record<string, VibSchema>>(
       if (!isRecord(value)) return fail("Expected object");
 
       const ownKeys = Reflect.ownKeys(value);
-      if (ownKeys.length !== 1) return fail(OPERATION_REFUSAL(keys));
       const [operation] = ownKeys;
-      if (typeof operation !== "string" || !isOperation(operation)) {
-        return fail(OPERATION_REFUSAL(keys));
+      if (
+        ownKeys.length !== 1 ||
+        typeof operation !== "string" ||
+        !isOperation(operation)
+      ) {
+        return fail(refusal);
       }
 
-      // Any key on a caller-supplied prototype is a second declaration.
-      // Object.prototype's built-ins are language machinery, but any added
-      // string or symbol key still is not.
       const visited = new Set<object>();
       let prototype = Reflect.getPrototypeOf(value);
       while (prototype !== null) {
-        if (visited.has(prototype)) return fail(OPERATION_REFUSAL(keys));
+        if (visited.has(prototype)) return fail(refusal);
         visited.add(prototype);
         const isLanguageIntrinsic = prototype === Object.prototype;
         for (const inherited of Reflect.ownKeys(prototype)) {
-          if (
-            !isLanguageIntrinsic ||
-            typeof inherited !== "string" ||
-            !OBJECT_PROTOTYPE_KEYS.has(inherited)
-          ) {
-            return fail(OPERATION_REFUSAL(keys));
+          if (!(isLanguageIntrinsic && OBJECT_PROTOTYPE_KEYS.has(inherited))) {
+            return fail(refusal);
           }
         }
         prototype = Reflect.getPrototypeOf(prototype);
       }
 
-      // Read a caller accessor once. The selected validator never re-enters
-      // the hostile object.
       const operand = Reflect.get(value, operation);
-      if (operand === undefined) return fail(OPERATION_REFUSAL(keys));
+      if (operand === undefined) return fail(refusal);
       selected = { operation, operand };
     } catch {
-      return fail(OPERATION_REFUSAL(keys));
+      return fail(refusal);
     }
     // Carrier reflection is hostile input and is contained above. The selected
     // validator is a different trust boundary: an external `.schema()` failure
@@ -359,20 +336,15 @@ const exactlyOneOperation = <TEntries extends Record<string, VibSchema>>(
     const entry = entries[operation]!;
     const result = validateSchema(entry, operand);
     if (result.issues) {
-      if (entry.type === "refused") return result;
-      const [issue] = result.issues;
-      return fail(issue!.message, [operation, ...(issue!.path ?? [])]);
+      return entry.type === "refused"
+        ? result
+        : { issues: issuesUnder(operation, result.issues) };
     }
     const output = Object.create(null);
     output[operation] = result.value;
     return ok(output);
   });
-  const metadata: Pick<ExactlyOneSchema<TEntries>, "type" | "entries"> = {
-    type: "exact_one",
-    entries,
-  };
-
-  return Object.assign(schema, metadata);
+  return Object.assign(schema, { type: "exact_one" as const, entries });
 };
 
 type DecimalListOperations<
@@ -435,120 +407,106 @@ type DecimalCreateSchema<F extends ScalarState<"decimal">> =
 
 const buildDecimalCreateSchema = (state: ScalarState<"decimal">) => {
   if (!state.hasDefault || typeof state.default === "function") {
-    return v.decimal(state);
+    return decimal(state);
   }
   if (state.array && Array.isArray(state.default)) {
     const retained = state.default;
-    return v.optional(state.base, () => retained.slice());
+    return optional(state.base, () => retained.slice());
   }
-  return v.optional(state.base, state.default);
+  return optional(state.base, state.default);
 };
+
+const refusedListOps = (kind: "update" | "filter", ops: string) =>
+  Object.fromEntries(
+    ops
+      .split(" ")
+      .map((op) => [op, refused(`Decimal list ${kind} disallows '${op}'.`)])
+  );
+
+const DECIMAL_LIST_REFUSED_UPDATE = refusedListOps(
+  "update",
+  "increment decrement multiply divide"
+);
+const DECIMAL_LIST_REFUSED_FILTER = refusedListOps(
+  "filter",
+  "in notIn lt lte gt gte"
+);
 
 export function buildDecimalSchema<
   F extends ScalarState<"decimal">,
   C extends V.Operand<any> = V.Operand<any>,
 >(state: F): DecimalSchemas<F, C>;
 export function buildDecimalSchema(state: ScalarState<"decimal">) {
-  const domain = domainOf(state);
-  // One MEMBER schema and one LIST schema per field, both holding the declared
-  // domain. `state.base` carries the field's own nullability and arity, which
-  // an operand must not inherit: only the whole-value arms take `null`.
-  const member = () => v.decimal(domain);
-  const list = () => v.decimal({ ...domain, array: true });
-  const writeMember = () => v.decimal({ ...domain, schema: state.schema });
-  const writeList = () =>
-    v.decimal({ ...domain, array: true, schema: state.schema });
-  const arithmeticMember = () =>
-    state.schema === undefined
-      ? member()
-      : v.refused(REFINED_ARITHMETIC_REFUSAL);
+  const dec = (extra?: object) => decimal({ decimal: state.decimal, ...extra });
+  const member = () => dec();
+  const list = () => dec({ array: true });
   const filterBase = () =>
-    v.decimal({ ...domain, nullable: state.nullable, array: state.array });
+    dec({ nullable: state.nullable, array: state.array });
 
   return lazyScalarSchemas({
     base: state.base,
-    // Literal decimal defaults already crossed the complete field codec at
-    // declaration. Apply that trusted canonical output directly; explicit
-    // input still delegates to `state.base`. The list path returns a fresh
-    // container so operation output cannot mutate retained schema metadata. A
-    // factory remains untrusted until each invocation and keeps the full codec.
     create: () => buildDecimalCreateSchema(state),
-    update: () =>
-      state.array
-        ? v.union([
-            v.shorthandUpdate(state.base),
-            exactlyOneOperation({
-              set: state.base,
-              push: v.union([v.shorthandArray(writeMember()), writeList()]),
-              unshift: v.union([v.shorthandArray(writeMember()), writeList()]),
-              increment: v.refused(
-                "A decimal list update does not support 'increment'."
-              ),
-              decrement: v.refused(
-                "A decimal list update does not support 'decrement'."
-              ),
-              multiply: v.refused(
-                "A decimal list update does not support 'multiply'."
-              ),
-              divide: v.refused(
-                "A decimal list update does not support 'divide'."
-              ),
-            }),
-          ])
-        : v.union([
-            v.shorthandUpdate(state.base),
-            // All five operands are held to the field's own domain: the SQL
-            // rounding rule works in coefficient space at the field scale, so
-            // a finer `multiply` operand has no representation to be exact in.
-            // Only derived RESULTS round; no input ever does.
-            exactlyOneOperation({
-              set: state.base,
-              increment: arithmeticMember(),
-              decrement: arithmeticMember(),
-              multiply: arithmeticMember(),
-              divide: arithmeticMember(),
-            }),
-          ]),
-    filter: () =>
-      state.array
-        ? buildNegatableFilterSchema(
-            v.object({
-              equals: filterBase(),
-              has: member(),
-              hasEvery: list(),
-              hasSome: list(),
-              isEmpty: v.boolean(),
-              in: v.refused("A decimal list filter does not support 'in'."),
-              notIn: v.refused(
-                "A decimal list filter does not support 'notIn'."
-              ),
-              lt: v.refused("A decimal list filter does not support 'lt'."),
-              lte: v.refused("A decimal list filter does not support 'lte'."),
-              gt: v.refused("A decimal list filter does not support 'gt'."),
-              gte: v.refused("A decimal list filter does not support 'gte'."),
-            }),
-            filterBase()
-          )
-        : buildDecimalFilterSchema(filterBase(), member, list),
+    update: () => {
+      if (state.array) {
+        const push = union([
+          shorthandArray(dec({ schema: state.schema })),
+          dec({ array: true, schema: state.schema }),
+        ]);
+        return union([
+          shorthandUpdate(state.base),
+          exactlyOneOperation({
+            set: state.base,
+            push,
+            unshift: push,
+            ...DECIMAL_LIST_REFUSED_UPDATE,
+          }),
+        ]);
+      }
+      const arith =
+        state.schema === undefined
+          ? member()
+          : refused(REFINED_ARITHMETIC_REFUSAL);
+      return union([
+        shorthandUpdate(state.base),
+        exactlyOneOperation({
+          set: state.base,
+          increment: arith,
+          decrement: arith,
+          multiply: arith,
+          divide: arith,
+        }),
+      ]);
+    },
+    filter: () => {
+      const base = filterBase();
+      if (state.array) {
+        return buildNegatableFilterSchema(
+          object({
+            equals: base,
+            has: member(),
+            hasEvery: list(),
+            hasSome: list(),
+            isEmpty: boolean(),
+            ...DECIMAL_LIST_REFUSED_FILTER,
+          }),
+          base
+        );
+      }
+      const operand = decimalComparisonOperand(base);
+      const memberOp = decimalComparisonOperand(member());
+      const listOp = valueNodeOr(list());
+      return buildNegatableFilterSchema(
+        object({
+          equals: operand,
+          in: listOp,
+          notIn: listOp,
+          lt: memberOp,
+          lte: memberOp,
+          gt: memberOp,
+          gte: memberOp,
+        }),
+        operand
+      );
+    },
   });
 }
-
-const buildDecimalFilterSchema = <S extends V.Schema>(
-  base: S,
-  member: () => V.Decimal,
-  list: () => V.Decimal<{ array: true }>
-) => {
-  const operand = decimalComparisonOperand(base);
-  return buildNegatableFilterSchema(
-    v.object({
-      equals: operand,
-      in: valueNodeOr(list()),
-      notIn: valueNodeOr(list()),
-      lt: decimalComparisonOperand(member()),
-      lte: decimalComparisonOperand(member()),
-      gt: decimalComparisonOperand(member()),
-      gte: decimalComparisonOperand(member()),
-    }),
-    operand
-  );
-};

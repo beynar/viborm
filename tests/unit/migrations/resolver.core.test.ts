@@ -405,7 +405,7 @@ describe("createPredefinedResolver", () => {
           column: null,
         },
       ],
-      "is not a destructive operation",
+      "operation invalid",
     ],
     [
       "a mapping that is not an object",

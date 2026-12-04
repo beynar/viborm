@@ -1,7 +1,8 @@
+// biome-ignore-all lint/performance/useTopLevelRegex: a regex in a test runs a handful of times.
 import assert from "node:assert/strict";
 import { SQLite3Driver } from "@drivers/sqlite3";
-import { createTestCommandEngine } from "@tests/raptor3/harness/command-engine";
 import { s } from "@schema";
+import { createTestCommandEngine } from "@tests/raptor3/harness/command-engine";
 import Database from "better-sqlite3";
 import { describe, it } from "vitest";
 
@@ -27,8 +28,16 @@ function createWorld() {
   const insert = database.prepare(
     "INSERT INTO g4_places(id, name, at) VALUES (?, ?, ?)"
   );
-  insert.run(1, "paris", JSON.stringify({ longitude: 2.3522, latitude: 48.8566 }));
-  insert.run(2, "tokyo", JSON.stringify({ longitude: 139.6917, latitude: 35.6895 }));
+  insert.run(
+    1,
+    "paris",
+    JSON.stringify({ longitude: 2.3522, latitude: 48.8566 })
+  );
+  insert.run(
+    2,
+    "tokyo",
+    JSON.stringify({ longitude: 139.6917, latitude: 35.6895 })
+  );
   insert.run(3, "nowhere", null);
   const driver = new SQLite3Driver({ client: database });
   return {
@@ -80,12 +89,14 @@ describe("G4-01 GeoPoint tiers (Q-W07, SC-14)", () => {
       await assert.rejects(
         world.engine.execute("place", "findMany", {
           where: {
-            at: { distance: { to: { longitude: 2.3, latitude: 48.8 }, lte: 1000 } },
+            at: {
+              distance: { to: { longitude: 2.3, latitude: 48.8 }, lte: 1000 },
+            },
           },
         }),
         (error: Error) => {
           assert.equal(error.constructor.name, "FeatureNotSupportedError");
-          assert.match(error.message, /GeoPoint distance is not supported/);
+          assert.match(error.message, /GeoPoint distance unsupported/);
           return true;
         }
       );

@@ -37,8 +37,7 @@ import {
   type WitnessWorld,
 } from "./witness-world";
 
-const GEOGRAPHIC_DISTANCE_REFUSAL =
-  /GeoPoint distance is not supported by this provider/;
+const GEOGRAPHIC_DISTANCE_REFUSAL = /GeoPoint distance unsupported/;
 
 function assertDecimal(actual: unknown, expected: string, label: string): void {
   assert.ok(actual instanceof Decimal, `${label} is not a Decimal`);

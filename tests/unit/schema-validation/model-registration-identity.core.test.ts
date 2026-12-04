@@ -77,7 +77,7 @@ class EffectTrackingStorage extends MemoryEstateStorage {
   }
 }
 
-const REFUSAL = /one model object binds one schema key/;
+const REFUSAL = /Model '.*' cannot also register as '.*'/;
 
 describe("the write-once schema key", () => {
   it("names non-model namespace exports before binding any model", () => {
@@ -94,7 +94,7 @@ describe("the write-once schema key", () => {
           // @ts-expect-error Untyped namespace imports may include non-model exports.
           schema: { user, Status },
         })
-      ).toThrow("Schema entry 'Status' is not a model");
+      ).toThrow("Schema entry 'Status' is not an s.model()");
       expect(user["~"].names.ts).toBeUndefined();
     }
   });

@@ -48,8 +48,8 @@ const stranger = {
     .map("accounts"),
 };
 
-const AHEAD_REFUSAL = /ahead of this migration history/;
-const UNKNOWN_REFUSAL = /unknown to this migration estate/;
+const AHEAD_REFUSAL = /ahead of history/;
+const UNKNOWN_REFUSAL = /names unknown state/;
 
 let driver: AnyDriver;
 
@@ -112,7 +112,7 @@ describe("a marker ahead of this history", () => {
         code: VibORMErrorCode.MIGRATION_NOT_FOUND,
         message: expect.stringMatching(AHEAD_REFUSAL),
       });
-      await expect(old.apply(options)).rejects.toThrow(`names state ${head}`);
+      await expect(old.apply(options)).rejects.toThrow(`(${head})`);
     }
     await expect(old.apply({ dryRun: true })).rejects.toMatchObject({
       message: expect.stringMatching(AHEAD_REFUSAL),

@@ -111,7 +111,7 @@ describe("domain predicate nodes in the where schemas", () => {
       const filter = { parent: { recurse, self: true, some: { rank: 1 } } };
       expect(parse(filter).issues).toBeUndefined();
       expect(admit(filter).issues?.[0]?.message).toBe(
-        "A row predicate's recurse must write its depth (false, or a number)"
+        "Row recurse requires depth (false or number)"
       );
     }
     expect(

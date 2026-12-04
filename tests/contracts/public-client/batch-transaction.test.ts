@@ -708,9 +708,7 @@ describe("$transaction with array (batch mode)", () => {
       withTransactions(client).$transaction([
         Promise.resolve("not a pending operation"),
       ])
-    ).rejects.toThrow(
-      "$transaction array must contain only pending operations from client methods"
-    );
+    ).rejects.toThrow("$transaction array requires pending operations");
   });
 
   test("rejects batch transactions when the driver has no atomic mode", async () => {
@@ -1064,7 +1062,7 @@ describe("$transaction([...]) guard attribution after rollback", () => {
         ])
       ).rejects.toMatchObject({
         name: "NestedWriteError",
-        message: expect.stringContaining("was not found"),
+        message: expect.stringContaining("target not found"),
       });
 
       // The attribution fact this cell owns: the SAME operation submitted on
@@ -1078,7 +1076,7 @@ describe("$transaction([...]) guard attribution after rollback", () => {
         })
       ).rejects.toMatchObject({
         name: "NestedWriteError",
-        message: expect.stringContaining("was not found"),
+        message: expect.stringContaining("target not found"),
       });
 
       expect(await batchOnlyClient.user.findMany()).toEqual([

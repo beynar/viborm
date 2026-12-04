@@ -20,26 +20,31 @@ export const MANAGED_TABLES = Symbol("migration managed tables");
 /** The client's resolved limits (plans S1, T5a), bound with its driver. */
 export const MIGRATION_LIMITS = Symbol("migration limits");
 
+const invalidState = (message: string, meta?: Record<string, unknown>) =>
+  new MigrationError(
+    message,
+    VibORMErrorCode.MIGRATION_INVALID_STATE,
+    meta ? { meta } : undefined
+  );
+const targetMismatch = (message: string) =>
+  new MigrationError(message, VibORMErrorCode.MIGRATION_DIALECT_MISMATCH);
+
 /** Exact physical membership, authenticated as part of the estate target. */
 export function normalizeManagedTables(
   value: unknown
 ): readonly string[] | undefined {
   if (value === undefined) return;
   const entries = snapshotExactArray(value, "managed tables", (message) => {
-    throw new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_STATE);
+    throw invalidState(message);
   });
   const names: string[] = [];
   for (const name of entries) {
     if (typeof name !== "string" || name.length === 0 || name.includes("\0"))
-      throw new MigrationError(
-        "Managed tables must contain non-empty physical names",
-        VibORMErrorCode.MIGRATION_INVALID_STATE
+      throw invalidState(
+        "Managed tables must contain non-empty physical names"
       );
     if (names.includes(name))
-      throw new MigrationError(
-        `Managed table "${name}" is repeated`,
-        VibORMErrorCode.MIGRATION_INVALID_STATE
-      );
+      throw invalidState(`Managed table "${name}" is repeated`);
     names.push(name);
   }
   return Object.freeze(names.sort());
@@ -58,16 +63,9 @@ export function selectManagedSnapshot(
     name === CONTROL_TABLES.state ||
     name === CONTROL_TABLES.log;
   if (desired && snapshot.tables.some((table) => !names.includes(table.name)))
-    throw new MigrationError(
-      "The schema declares a physical table outside the authenticated managed-table list",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
-  // A view is named in the list as a table is.
+    throw invalidState("Schema table outside managed tables");
   if (desired && snapshot.views?.some((view) => !names.includes(view.name)))
-    throw new MigrationError(
-      "The schema declares a view outside the authenticated managed-table list",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
+    throw invalidState("Schema view outside managed tables");
   // A control-only selection (the control-table read) draws no user
   // boundary: a user table's keys must not make the control plane unreadable,
   // whatever scope the command selects.
@@ -77,9 +75,8 @@ export function selectManagedSnapshot(
   for (const table of userScope ? snapshot.tables : [])
     for (const fk of table.foreignKeys) {
       if (selected(table.name) !== selected(fk.referencedTable))
-        throw new MigrationError(
-          `Foreign key "${table.name}.${fk.name}" crosses the managed-table boundary`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE
+        throw invalidState(
+          `FK "${table.name}.${fk.name}" crosses the managed-table boundary`
         );
     }
   const tables = snapshot.tables.filter((table) => selected(table.name));
@@ -105,9 +102,8 @@ export function selectManagedSnapshot(
         )
       )
     )
-      throw new MigrationError(
-        `Table "${table.name}" shares a managed enum across the managed-table boundary`,
-        VibORMErrorCode.MIGRATION_INVALID_STATE
+      throw invalidState(
+        `Table "${table.name}" shares a managed enum across boundary`
       );
   }
   const views = snapshot.views?.filter((view) => selected(view.name));
@@ -255,11 +251,9 @@ export function resolveMigrationEstate(driver: AnyDriver): MigrationEstate {
 
   if (dialect === "postgresql") {
     if (namespace === undefined) {
-      throw new MigrationError(
-        `The PostgreSQL driver "${driver.driverName}" exposes no adapter namespace, so its migration estate has no proven schema. ` +
-          'Generated PostgreSQL migration SQL is schema-qualified, so the estate cannot fall back to "public": construct the driver with an explicit `namespace`, or supply an adapter that declares one.',
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { driver: driver.driverName, dialect } }
+      throw invalidState(
+        `PostgreSQL "${driver.driverName}" has no adapter namespace.`,
+        { driver: driver.driverName, dialect }
       );
     }
     return { target: Object.freeze({ dialect, namespace }), namespace };
@@ -314,36 +308,28 @@ export function assertEstateTargetMatches(
   live: MigrationTarget
 ): void {
   if ((stored.tables === undefined) !== (live.tables === undefined)) {
-    throw new MigrationError(
+    throw targetMismatch(
       stored.tables === undefined
-        ? "Estate managed-table scope does not match this client: the estate manages the whole database, and this client passes a `tables` list"
-        : "Estate managed-table scope does not match this client: the estate manages an exact `tables` list, and this client passes none",
-      VibORMErrorCode.MIGRATION_DIALECT_MISMATCH
+        ? "Estate scope mismatch: estate manages whole DB, client passes tables"
+        : "Estate scope mismatch: estate has tables list, client passes none"
     );
   }
   const missing =
     stored.tables?.filter((name) => !live.tables?.includes(name)) ?? [];
   if (missing.length > 0) {
-    throw new MigrationError(
-      `Estate managed-table scope does not match this client: its \`tables\` list omits ${missing.map((name) => `"${name}"`).join(", ")}, which the estate manages. A list may only grow.`,
-      VibORMErrorCode.MIGRATION_DIALECT_MISMATCH
+    throw targetMismatch(
+      `Estate scope mismatch: tables omits ${missing.map((name) => `"${name}"`).join(", ")}.`
     );
   }
   if (stored.dialect !== live.dialect) {
-    throw new MigrationError(
-      "Estate target dialect does not match this client",
-      VibORMErrorCode.MIGRATION_DIALECT_MISMATCH
-    );
+    throw targetMismatch("Estate target dialect mismatch");
   }
   if (
     stored.dialect === "postgresql" &&
     live.dialect === "postgresql" &&
     stored.namespace !== live.namespace
   ) {
-    throw new MigrationError(
-      "Estate target namespace does not match this client",
-      VibORMErrorCode.MIGRATION_DIALECT_MISMATCH
-    );
+    throw targetMismatch("Estate target namespace mismatch");
   }
 }
 

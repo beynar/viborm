@@ -70,8 +70,7 @@ type SettlementClient = VibORMClient<SettlementConfig>;
 const WRITE = /^(?:UPDATE|DELETE)\s+(?:FROM\s+)?"se_notes"/;
 
 /** The registered sentence for a captured set the effect did not match. */
-const CHANGED = (verb: string) =>
-  `${verb} selected-row cardinality changed during its locked mutation.`;
+const CHANGED = (verb: string) => `${verb} row count changed.`;
 
 /** What the client's listener throws when this batch acknowledges. */
 const OUTCOME_THREW = "closure-repair credential-free listener failed";
@@ -80,7 +79,7 @@ const LISTENER_FAILED =
   'Extension "failing-outcome" settled() failed (committed).';
 /** The one composition of a primary with a retained listener failure
  *  (`retainWriteOutcomeFailure`, `@errors`). */
-const COMPOSED = "Query execution and write-outcome publication both failed.";
+const COMPOSED = "Query and write-outcome publication failed.";
 
 /**
  * The transport with no RETURNING — the shape that CAPTURES the rows it writes

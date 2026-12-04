@@ -8,8 +8,7 @@ import {
   type World,
 } from "./world";
 
-const UNSUPPORTED_RELATION_CURSOR =
-  /Cursor pagination supports direct scalar sort directions only/;
+const UNSUPPORTED_RELATION_CURSOR = /Cursor requires scalar orderBy\./;
 
 /** Q-O01..Q-O04 / Q-P01..Q-P02 probes at the boundaries the author did not take. */
 function world(): World {

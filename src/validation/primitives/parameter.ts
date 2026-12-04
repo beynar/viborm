@@ -10,7 +10,14 @@
 
 import type { VibSchema } from "../types";
 import { withoutFilterDepthBound } from "./filter-depth";
-import { createSchema, fail, ok, validateSchema } from "./helpers";
+import {
+  createSchema,
+  fail,
+  ok,
+  patchValidate,
+  validateSchema,
+  withWrapped,
+} from "./helpers";
 
 /**
  * What a filter word stands for: `nodes`, kept as they are, and the filter
@@ -64,12 +71,7 @@ export function valueNodeOr<S extends VibSchema<any, any>>(wrapped: S): S {
     const node = valueNodeOf(value);
     return node === undefined ? validateSchema(wrapped, value) : ok(node);
   });
-  Object.assign(schema, {
-    wrapped,
-    acceptsUndefined:
-      (wrapped as { acceptsUndefined?: boolean }).acceptsUndefined === true,
-  });
-  return schema as unknown as S;
+  return withWrapped(schema, wrapped) as unknown as S;
 }
 
 /**
@@ -80,16 +82,17 @@ export function valueNodeOr<S extends VibSchema<any, any>>(wrapped: S): S {
  */
 export function conditionNodeOr<S extends VibSchema<any, any>>(where: S): S {
   const standard = where["~standard"];
-  const validate = standard.validate;
-  const admit = (value: object) => {
-    const word = admitting?.filter(value);
-    if (word === undefined) return validate(value);
-    if ("message" in word) return fail(word.message, [...word.path]);
-    for (const node of word.nodes) conditions.add(node);
-    return word.where === undefined ? ok(word.nodes[0]) : validate(word.where);
-  };
-  Object.defineProperty(standard, "validate", {
-    value: (value: unknown) => {
+  return patchValidate(where, (validate) => {
+    const admit = (value: object) => {
+      const word = admitting?.filter(value);
+      if (word === undefined) return validate(value);
+      if ("message" in word) return fail(word.message, [...word.path]);
+      for (const node of word.nodes) conditions.add(node);
+      return word.where === undefined
+        ? ok(word.nodes[0])
+        : validate(word.where);
+    };
+    return (value) => {
       if (typeof value !== "object" || value === null) return validate(value);
       if (conditions.has(value)) return ok(value);
       const seen = admitting && parsed;
@@ -101,9 +104,8 @@ export function conditionNodeOr<S extends VibSchema<any, any>>(where: S): S {
       const result = admit(value) as { issues?: unknown };
       if (result.issues === undefined) byValue.set(value, result);
       return result;
-    },
+    };
   });
-  return where;
 }
 
 /**
@@ -139,15 +141,8 @@ export function writtenDepth<S extends VibSchema<any, any>>(recurrence: S): S {
       (typeof value === "object" &&
         value !== null &&
         (value as { depth?: unknown }).depth === undefined))
-      ? fail(
-          "A row predicate's recurse must write its depth (false, or a number)"
-        )
+      ? fail("Row recurse requires depth (false or number)")
       : validateSchema(recurrence, value)
   );
-  Object.assign(schema, {
-    wrapped: recurrence,
-    acceptsUndefined:
-      (recurrence as { acceptsUndefined?: boolean }).acceptsUndefined === true,
-  });
-  return schema as unknown as S;
+  return withWrapped(schema, recurrence) as unknown as S;
 }

@@ -5,7 +5,7 @@ import type {
   VibSchema,
 } from "../types";
 import { isNumber } from "../value-guards";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema, frozenFail, ok } from "./helpers";
 
 // =============================================================================
 // Number Schema
@@ -21,9 +21,7 @@ export interface NumberSchema<TInput = number, TOutput = number>
 }
 
 // Pre-computed error for fast path
-const NUMBER_ERROR = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Expected finite number" })]),
-});
+const NUMBER_ERROR = /* @__PURE__ */ frozenFail("Expected finite number");
 
 /**
  * Validate that a value is a finite number (rejects NaN and Infinity).
@@ -69,12 +67,10 @@ export interface IntegerSchema<TInput = number, TOutput = number>
 }
 
 // Pre-computed error for fast path
-const INTEGER_ERROR = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Expected integer" })]),
-});
-const UNSAFE_INTEGER_ERROR = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Expected safe integer" })]),
-});
+const INTEGER_ERROR = /* @__PURE__ */ frozenFail("Expected integer");
+const UNSAFE_INTEGER_ERROR = /* @__PURE__ */ frozenFail(
+  "Expected safe integer"
+);
 
 /**
  * Validate that a value is an integer.

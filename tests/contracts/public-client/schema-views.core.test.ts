@@ -222,25 +222,23 @@ describe("a view's body", () => {
 
   test("refuses each root clause a view cannot hold, naming the view", () => {
     expect(refused({ cursor: { id: 1 }, take: 2 })).toThrow(
-      "View 'bad' cannot be created from a query that pages from a cursor"
+      "View 'bad' cannot page from cursor: not a row set."
     );
     expect(refused({ take: -2, orderBy: { id: "asc" } })).toThrow(
-      "View 'bad' cannot be created from a query that takes a negative window"
+      "View 'bad' cannot take negative window: not a row set."
     );
     expect(refused({ orderBy: { id: "asc" } })).toThrow(
-      "View 'bad' cannot be created from a query that orders its rows without a take"
+      "View 'bad' cannot order without take: views are unordered."
     );
     expect(refused({ skip: 1 })).toThrow(
-      "View 'bad' cannot be created from a query that skips rows without a take"
+      "View 'bad' cannot skip without take: views are unordered."
     );
     expect(
       refused({
         take: 2,
         orderBy: { embedding: { _distance: { to: [1, 0], metric: "l2" } } },
       })
-    ).toThrow(
-      "View 'bad' cannot be created from a query that orders by a distance"
-    );
+    ).toThrow("View 'bad' cannot order by distance: binds per-call value.");
     expect(
       refused({
         select: {
@@ -248,11 +246,9 @@ describe("a view's body", () => {
           embedding: { _distance: { to: [1, 0], metric: "l2" } },
         },
       })
-    ).toThrow(
-      "View 'bad' cannot be created from a query that selects a distance"
-    );
+    ).toThrow("View 'bad' cannot select distance: binds per-call value.");
     expect(refused({ where: { views: { gt: sql`1` } } })).toThrow(
-      "View 'bad' cannot be created from a query that filters with an SQL fragment"
+      "View 'bad' cannot filter with SQL fragment: views admit literals only."
     );
     expect(
       refused({
@@ -271,7 +267,7 @@ describe("a view's body", () => {
         },
       })
     ).toThrow(
-      "View 'bad' cannot be created from a query that reads a recursive relation or a polymorphic slot"
+      "View 'bad' cannot read recursive or polymorphic relation: decoding may refuse rows."
     );
   });
 
@@ -359,8 +355,7 @@ describe("a view at the client", () => {
     const write = (on: typeof client): Promise<unknown> =>
       // @ts-expect-error - a view has no write
       on.published.create({ data: { id: 1 } });
-    const refusal =
-      "'published' is a view: it is read, never written (create).";
+    const refusal = "View 'published' is read-only (create).";
     await expect(write(client)).rejects.toThrow(refusal);
     await expect(write(client)).rejects.toThrow(UnsupportedOperationError);
     const chained = client.$extends(
@@ -372,22 +367,20 @@ describe("a view at the client", () => {
     await expect(
       // @ts-expect-error - nor through a chain
       chained.published.deleteMany({})
-    ).rejects.toThrow(
-      "'published' is a view: it is read, never written (deleteMany)."
-    );
+    ).rejects.toThrow("View 'published' is read-only (deleteMany).");
     await expect(
       client.$transaction([
         client.post.findMany(),
         // @ts-expect-error - nor in a batch
         client.published.updateMany({ data: {} }),
       ])
-    ).rejects.toThrow("never written (updateMany)");
+    ).rejects.toThrow("View 'published' is read-only (updateMany).");
     await expect(
       client.$transaction(async (tx) =>
         // @ts-expect-error - nor in a transaction
         tx.counted.upsert({ where: { id: 1 }, create: {}, update: {} })
       )
-    ).rejects.toThrow("'counted' is a view");
+    ).rejects.toThrow("View 'counted' is read-only (upsert).");
     expect(driver.sent).toEqual([]);
     // What a read sends is recorded.
     await client.post.findMany();
@@ -397,8 +390,7 @@ describe("a view at the client", () => {
   test("refuses a unique read of a view without a key, naming it", async () => {
     const driver = new RecordingDriver(new PostgresAdapter(), "postgresql");
     const client = createClient({ schema, driver });
-    const refusal =
-      "'titles' is a view that projects no key of its source: no unique read names one of its rows (findUnique).";
+    const refusal = "View 'titles' has no key for findUnique.";
     await expect(
       // @ts-expect-error - no key names one of its rows
       client.titles.findUnique({ where: { title: "t" } })
@@ -433,9 +425,7 @@ describe("a view at the client", () => {
     await expect(
       // @ts-expect-error - restore writes
       tombs.titles.restore({ where: { title: "t" } })
-    ).rejects.toThrow(
-      "'titles' is a view: it is read, never written (update)."
-    );
+    ).rejects.toThrow("View 'titles' is read-only (update).");
     // Ordering moves a row by its key: it lists a view that projects one.
     const ranked = client.$extends(
       ordering({ models: { latest: { key: "title" } } })
@@ -447,9 +437,7 @@ describe("a view at the client", () => {
     await expect(
       // @ts-expect-error - rekey writes
       ranked.latest.rekey()
-    ).rejects.toThrow(
-      "'latest' is a view: it is read, never written (updateMany)."
-    );
+    ).rejects.toThrow("View 'latest' is read-only (updateMany).");
   });
 
   test("switches its _count column off as any column, and computes from its columns", async () => {
@@ -558,9 +546,7 @@ describe("a materialized view's $refresh", () => {
       );
       await expect(
         client.headings.$refresh({ concurrently: true })
-      ).rejects.toThrow(
-        "'headings' has no key to be refreshed concurrently by ($refresh)."
-      );
+      ).rejects.toThrow("'headings' needs a key for concurrent $refresh.");
       expect(driver.sent).toEqual([]);
     }
   });
@@ -585,9 +571,7 @@ describe("a materialized view's $refresh", () => {
     expect(driver.sent).toEqual([]);
     await expect(
       client.$transaction([client.author.count(), pending as never] as never)
-    ).rejects.toThrow(
-      "$transaction array must contain only pending operations"
-    );
+    ).rejects.toThrow("$transaction array requires pending operations");
     expect(driver.sent).toEqual([]);
     await pending;
     await pending;
@@ -704,18 +688,12 @@ describe("an aggregated view", () => {
     expect(statement).toContain('ORDER BY COUNT("q0"."published") DESC');
     expect(statement).toContain("LIMIT");
     for (const [query, clause] of [
-      [
-        { by: ["published"], _count: true, take: -1 },
-        "takes a negative window",
-      ],
+      [{ by: ["published"], _count: true, take: -1 }, "take negative window"],
       [
         { by: ["published"], _count: true, orderBy: { published: "asc" } },
-        "orders its rows without a take",
+        "order without take",
       ],
-      [
-        { by: ["published"], _count: true, skip: 1 },
-        "skips rows without a take",
-      ],
+      [{ by: ["published"], _count: true, skip: 1 }, "skip without take"],
     ] as const) {
       const bad = s.view(() => post, query as never).map("bad_view");
       expect(() =>
@@ -723,7 +701,7 @@ describe("an aggregated view", () => {
           { schema: { author, post, bad }, ...writer("postgresql") },
           bad
         )
-      ).toThrow(`View 'bad' cannot be created from a query that ${clause}`);
+      ).toThrow(`View 'bad' cannot ${clause}`);
     }
   });
 
@@ -736,14 +714,12 @@ describe("an aggregated view", () => {
         { schema: { author, post, summed }, ...writer("postgresql") },
         summed
       )
-    ).toThrow(
-      "View 'summed' cannot be created from a query that its source does not take"
-    );
+    ).toThrow("View 'summed' cannot its source does not take");
     for (const dialect of ["mysql", "sqlite"] as const)
       expect(() =>
         viewBody({ schema: grouped, ...writer(dialect) }, daily)
       ).toThrow(
-        "View 'daily' cannot be created from a query that this database cannot read: groupBy.timeStep is not supported. Grouping by a time step is supported on PostgreSQL only."
+        "View 'daily' cannot this database cannot read: groupBy.timeStep is not supported. Time-step groupBy is PostgreSQL-only."
       );
     expect(
       text(

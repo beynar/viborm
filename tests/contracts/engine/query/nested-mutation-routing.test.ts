@@ -351,7 +351,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot update relation 'author'");
+    ).rejects.toThrow("Cannot update 'author'");
 
     const post = await client.post.findUnique({ where: { id: "post-1" } });
     expect(post?.title).toBe("Orphan");
@@ -418,7 +418,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot update relation 'posts'");
+    ).rejects.toThrow("Cannot update 'posts'");
 
     const [user, bobPost] = await Promise.all([
       client.user.findUnique({ where: { id: "user-1" } }),
@@ -453,7 +453,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot update relation 'posts'");
+    ).rejects.toThrow("Cannot update 'posts'");
 
     const [user, post] = await Promise.all([
       client.user.findUnique({ where: { id: "user-1" } }),
@@ -1082,7 +1082,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot upsert relation 'posts'");
+    ).rejects.toThrow("Cannot upsert 'posts'");
 
     const [user, bobPost] = await Promise.all([
       client.user.findUnique({ where: { id: "user-1" } }),
@@ -1341,7 +1341,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot connect relation 'posts'");
+    ).rejects.toThrow("Cannot connect 'posts'");
 
     const user = await client.user.findUnique({ where: { id: "user-1" } });
     expect(user?.name).toBe("Alice");
@@ -1360,7 +1360,7 @@ describe("Nested Mutation Routing", () => {
         },
         update: { name: "Updated" },
       })
-    ).rejects.toThrow("Cannot connect relation 'posts'");
+    ).rejects.toThrow("Cannot connect 'posts'");
 
     const users = await client.user.findMany();
     expect(users).toHaveLength(0);
@@ -1382,7 +1382,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot connect relation 'posts'");
+    ).rejects.toThrow("Cannot connect 'posts'");
 
     const user = await client.user.findUnique({ where: { id: "user-1" } });
     expect(user?.name).toBe("Alice");
@@ -1399,7 +1399,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot connect relation 'author'");
+    ).rejects.toThrow("Cannot connect 'author'");
 
     const posts = await client.post.findMany();
     expect(posts).toHaveLength(0);
@@ -1490,7 +1490,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot disconnect relation 'posts'");
+    ).rejects.toThrow("Cannot disconnect 'posts'");
 
     const [user, bobPost] = await Promise.all([
       client.user.findUnique({ where: { id: "user-1" } }),
@@ -1530,7 +1530,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot delete relation 'posts'");
+    ).rejects.toThrow("Cannot delete 'posts'");
 
     const [user, bobPost] = await Promise.all([
       client.user.findUnique({ where: { id: "user-1" } }),
@@ -1626,7 +1626,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("foreign key field(s) userId are required");
+    ).rejects.toThrow("required FK userId cannot be cleared");
 
     const [user, post] = await Promise.all([
       client.requiredUser.findUnique({ where: { id: "required-user-1" } }),
@@ -1739,7 +1739,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow("Cannot set relation 'posts'");
+    ).rejects.toThrow("Cannot set 'posts'");
 
     const [user, post] = await Promise.all([
       client.user.findUnique({ where: { id: "user-1" } }),
@@ -1931,9 +1931,7 @@ describe("Nested Mutation Routing", () => {
           },
         },
       })
-    ).rejects.toThrow(
-      "supports neither transactions nor atomic batch execution"
-    );
+    ).rejects.toThrow("lacks transactions and atomic batches");
 
     const [user, posts] = await Promise.all([
       noAtomicClient.user.findUnique({ where: { id: "user-1" } }),

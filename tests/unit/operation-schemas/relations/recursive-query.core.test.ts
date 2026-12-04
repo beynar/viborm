@@ -432,9 +432,7 @@ describe("recursive relation admission — depth, cycle and clause rules", () =>
       for (const preventCycles of [false, true]) {
         expect(
           issueOf(parse(relation, { recurse: { depth: 3, preventCycles } }))
-        ).toContain(
-          "preventCycles applies only to a junction graph; a foreign-key recursion rejects every cycle it reaches"
-        );
+        ).toContain("preventCycles requires junction recursion.");
       }
     }
   });
@@ -453,13 +451,13 @@ describe("recursive relation admission — depth, cycle and clause rules", () =>
             [clause]: value,
           })
         )
-      ).toBe(`${clause} cannot be combined with recurse`);
+      ).toBe(`${clause} invalid with recurse`);
     }
   });
 
   test("refuses the asking key in either projection of its own recursive node", () => {
     const sentence = (key: string) =>
-      `${key} is produced by recurse and cannot be selected again inside its own recursive node`;
+      `${key} cannot be selected inside recurse`;
     expect(
       issueOf(
         parse(schemas.node.relations.children.include, {
@@ -507,8 +505,7 @@ describe("recursive relation admission — depth, cycle and clause rules", () =>
 
 describe("recursive relation admission — eligibility", () => {
   test("refuses recursion on a variant carrier and on the inverse bound to its storage", () => {
-    const sentence =
-      "recurse is available only on an ordinary self relation (a foreign key or a junction, never variant storage) whose model has a complete primary key";
+    const sentence = "recurse requires a self-relation with primary key.";
     expect(
       issueOf(
         parse(variantSchemas.thread.relations.replies.include, {
@@ -680,9 +677,7 @@ describe("recursive relation admission — one rule in both placements", () => {
       issueOf(
         parse(placementSchemas.grove.relations.root.include, { recurse: true })
       )
-    ).toContain(
-      "recurse is available only on an ordinary self relation (a foreign key or a junction, never variant storage) whose model has a complete primary key"
-    );
+    ).toContain("recurse requires a self-relation with primary key.");
   });
 });
 

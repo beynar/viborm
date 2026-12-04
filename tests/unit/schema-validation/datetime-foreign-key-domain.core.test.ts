@@ -2,8 +2,8 @@ import { s, TYPES } from "@schema";
 import { validateSchema } from "@schema/validation";
 import { describe, expect, it } from "vitest";
 
-const SAME_SQLITE_DATETIME_FORM = /same SQLite DateTime physical form/i;
-const SAME_SCALAR_LIST_SHAPE = /same scalar\/list shape/i;
+const SAME_SQLITE_DATETIME_FORM = /^Match 'parent\.at'$/;
+const SAME_SCALAR_LIST_SHAPE = /^Match 'parent\.(?:at|instants)'$/;
 
 function datetimeReference(
   local: Parameters<typeof s.dateTime>[0],

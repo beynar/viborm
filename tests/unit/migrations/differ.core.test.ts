@@ -1238,7 +1238,7 @@ describe("isDestructiveOperation", () => {
     ]);
     expect(description).toContain("precision 10, scale 4");
     expect(description).toContain("precision 10, scale 2");
-    expect(description).toContain("rather than rounding it");
+    expect(description).toContain('Narrow "ledger"."amount"');
   });
 });
 

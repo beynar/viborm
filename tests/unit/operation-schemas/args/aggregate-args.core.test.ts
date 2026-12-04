@@ -85,7 +85,7 @@ describe("Count Args - Simple Model Runtime", () => {
       "Expected integer"
     );
     expect(parse(schema, { skip: -1 }).issues?.[0]?.message).toBe(
-      "skip must be greater than or equal to 0"
+      "skip must be >= 0"
     );
     expect(parse(schema, { take: Number.NaN }).issues?.[0]?.message).toBe(
       "Expected integer"
@@ -442,11 +442,10 @@ describe("GroupBy Args - Simple Model Runtime", () => {
     const issue = (args: Record<string, unknown>) =>
       parse(schema, args).issues?.[0];
     expect(issue({ by: [] })).toEqual({
-      message: "groupBy needs at least one field in 'by'.",
+      message: "groupBy 'by' cannot be empty.",
       path: ["by"],
     });
-    const ungrouped =
-      "Scalar 'name' used in 'having' must be included in 'by'.";
+    const ungrouped = "'having' 'name' must be in 'by'.";
     expect(issue({ by: "active", having: { name: { equals: "x" } } })).toEqual({
       message: ungrouped,
       path: ["having", "name"],
@@ -465,8 +464,7 @@ describe("GroupBy Args - Simple Model Runtime", () => {
     expect(
       issue({ by: "active", having: { OR: [{ active: { equals: true } }] } })
     ).toBeUndefined();
-    const ordered =
-      "GroupBy orderBy field 'name' must be included in 'by' or be an aggregate (_count, _avg, _sum, _min, _max).";
+    const ordered = "orderBy 'name' must be in 'by' or aggregate.";
     expect(issue({ by: "active", orderBy: { name: "asc" } })).toEqual({
       message: ordered,
       path: ["orderBy", "name"],
@@ -522,9 +520,7 @@ describe("GroupBy Args - Simple Model Runtime", () => {
 
   test("output: refuses a duplicate by member", () => {
     const result = parse(schema, { by: ["active", "active"] });
-    expect(result.issues?.[0]?.message).toBe(
-      "GroupBy operation does not allow duplicate fields in 'by'"
-    );
+    expect(result.issues?.[0]?.message).toBe("Duplicate groupBy 'by' field.");
   });
 
   test("output: a missing by is refused before the collision question", () => {
@@ -611,7 +607,7 @@ describe("GroupBy Args - aggregate name collisions", () => {
   ] as const)("output: grouping by a field named %s while selecting it is refused", (aggregate, selection) => {
     const result = parse(schema, { by: [aggregate], [aggregate]: selection });
     expect(result.issues?.[0]?.message).toBe(
-      `Aggregate '${aggregate}' cannot be selected together with a model field named '${aggregate}'.`
+      `Aggregate '${aggregate}' conflicts with field.`
     );
   });
 
@@ -626,7 +622,7 @@ describe("GroupBy Args - aggregate name collisions", () => {
     // @ts-expect-error `_count` is a reserved member name: `s.model` refuses it at compile time too.
     const counted = s.model({ id: s.int().id(), _count: s.int() });
     expect(() => createSchemaRegistry({ counted })).toThrow(
-      "Model 'counted' declares a member named '_count'; '_count' is reserved for relation counts."
+      "[F010] 'counted._count' is reserved (relation counts); rename and use .map(\"_count\")"
     );
   });
 });

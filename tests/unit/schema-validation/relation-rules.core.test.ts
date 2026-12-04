@@ -93,7 +93,7 @@ describe("relation definition rules", () => {
     const tag = s.model({ id: s.string().id() });
 
     expect(() => s.toMany(() => tag).source("constructor")).toThrow(
-      "valid schema identifier"
+      "Invalid 'source' identifier"
     );
   });
 
@@ -120,7 +120,7 @@ describe("relation definition rules", () => {
     // empty string is not a schema identifier and never becomes state.
     expect(() =>
       s.toMany(() => s.model({ id: s.string().id() })).source("")
-    ).toThrow("valid schema identifier");
+    ).toThrow("Invalid 'source' identifier");
   });
 
   it("validates generated compound-side constraint names", () => {

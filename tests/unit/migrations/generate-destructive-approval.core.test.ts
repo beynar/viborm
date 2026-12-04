@@ -128,7 +128,7 @@ describe("generate asks before destructive changes", () => {
       .catch((error: unknown) => error);
     expect(refusal).toMatchObject({
       code: VibORMErrorCode.MIGRATION_CONSENT_REQUIRED,
-      meta: { hint: expect.stringContaining("migrations.resolve") },
+      meta: { hint: expect.stringContaining("change.proceed()") },
     });
     const { message } = refusal as Error;
     expect(message).toContain('Drop column "legacyCode" from table "account"');
@@ -322,13 +322,13 @@ describe("approval identity", () => {
   });
 
   test.each([
-    [[], "must be a non-empty array"],
+    [[], "must be non-empty array"],
     [
       [{ operation: "renameTable", table: "account", column: null }],
-      "is not a destructive operation",
+      "operation invalid",
     ],
-    [[{ operation: "dropTable", table: "", column: null }], "table must be"],
-    [[{ operation: "dropTable", table: "audit" }], "is missing column"],
+    [[{ operation: "dropTable", table: "", column: null }], "table invalid"],
+    [[{ operation: "dropTable", table: "audit" }], "missing column"],
   ])("the parser refuses approvals %j", (approvals, message) => {
     const encoded = manifest(body);
     const parsed = JSON.parse(new TextDecoder().decode(encoded.bytes));

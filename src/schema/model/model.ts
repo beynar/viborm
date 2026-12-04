@@ -4,7 +4,7 @@
 import type { ObjectSchema, VibSchema } from "@validation";
 import v from "@validation/primitives/v";
 import { isRecord } from "@validation/value-guards";
-import { emptyRecord, put } from "../record";
+import { emptyRecord, put, stateOf } from "../record";
 import type { AnyRelation } from "../relation";
 import type { Scalar } from "../scalars/base";
 import type { HydratedSchemaNames, SchemaNames } from "../scalars/common";
@@ -15,10 +15,8 @@ import {
   viewFacts,
 } from "../view/facts";
 import {
+  classifyShape,
   type DeclaredModelShape,
-  extractRelationMap,
-  extractScalarMap,
-  extractUniqueScalarMap,
   getNameFromKeys,
   type ModelShape,
   type NameFromKeys,
@@ -294,19 +292,15 @@ function compoundMembers(
     if (!scalar) {
       throw new Error(
         fieldName in state.relations
-          ? `${label} field '${fieldName}' is a relation and cannot be a key member`
+          ? `${label} field '${fieldName}' is a relation`
           : `${label} field '${fieldName}' does not exist`
       );
     }
-    put(members, fieldName, scalar["~"].state.base);
+    put(members, fieldName, stateOf(scalar).base);
   }
   return members;
 }
 
-/**
- * One compound ID or unique, written into its own slot. The first tuple of a
- * name is preserved before Record storage could overwrite it.
- */
 function withCompound(
   state: ModelState,
   slot: "compoundId" | "compoundUniques",
@@ -317,9 +311,7 @@ function withCompound(
   const storedFields = snapshotModelKeyMembers(fields, label);
   const name = getNameFromKeys(options?.name, storedFields);
   if (Object.hasOwn(state[slot] ?? {}, name)) {
-    throw new Error(
-      `${label} name '${name}' is already used by another compound key; give this tuple a distinct name`
-    );
+    throw new Error(`${label} name '${name}' already used`);
   }
   const fieldsRecord = compoundMembers(state, storedFields, label);
   return new Model({
@@ -333,36 +325,27 @@ function withCompound(
 
 /** Snapshot one declaration tuple without consulting caller iteration hooks. */
 function snapshotModelKeyMembers(fields: unknown, label: string): string[] {
-  if (!Array.isArray(fields)) {
-    throw new Error(`${label} fields must be a dense array of strings`);
+  function fail(): never {
+    throw new Error(`${label} fields must be strings`);
   }
-  const memberCount = fields.length;
-  const members = new Array<string>(memberCount);
-  for (let position = 0; position < memberCount; position++) {
-    if (!Object.hasOwn(fields, position)) {
-      throw new Error(`${label} fields must be a dense array of strings`);
-    }
-    const member: unknown = fields[position];
-    if (typeof member !== "string") {
-      throw new Error(`${label} fields must be a dense array of strings`);
-    }
-    members[position] = member;
+  if (!Array.isArray(fields)) fail();
+  const members = new Array<string>(fields.length);
+  for (let i = 0; i < fields.length; i++) {
+    if (!Object.hasOwn(fields, i) || typeof fields[i] !== "string") fail();
+    members[i] = fields[i];
   }
   return members;
 }
 
 /** Snapshot the four public index options, including inherited accessors. */
 function snapshotIndexOptions(options: IndexOptions): IndexOptions {
-  const name = options.name;
-  const unique = options.unique;
-  const type = options.type;
-  const where = options.where;
-  return {
-    ...(name === undefined ? {} : { name }),
-    ...(unique === undefined ? {} : { unique }),
-    ...(type === undefined ? {} : { type }),
-    ...(where === undefined ? {} : { where }),
-  };
+  const { name, unique, type, where } = options;
+  const out: IndexOptions = {};
+  if (name !== undefined) out.name = name;
+  if (unique !== undefined) out.unique = unique;
+  if (type !== undefined) out.type = type;
+  if (where !== undefined) out.where = where;
+  return out;
 }
 
 /** One physical key/index tuple cannot name the same column twice. */
@@ -371,7 +354,7 @@ function refuseDuplicateModelKeyMembers(
   label: string
 ): void {
   if (new Set(fields).size !== fields.length) {
-    throw new Error(`${label} cannot repeat a field in one tuple`);
+    throw new Error(`${label} duplicate field`);
   }
 }
 
@@ -553,14 +536,14 @@ export class Model<State extends ModelState> {
     options?: ExactOptions<O, MaterializedOptions>
   ): Model<S & MaterializedViewState> {
     const view = viewFacts(this);
-    if (view === undefined) throw new Error("Only a view is materialized");
+    if (view === undefined) throw new Error("Only views are materialized");
     if (
       options !== undefined &&
       (!isRecord(options) ||
         Object.keys(options).some((key) => key !== "refresh") ||
         (options.refresh !== undefined && options.refresh !== "auto"))
     )
-      throw new Error('materialized() accepts only { refresh?: "auto" }');
+      throw new Error('materialized() takes { refresh?: "auto" }');
     return new Model({
       ...this.#state,
       view: {
@@ -655,9 +638,7 @@ export class Model<State extends ModelState> {
     return new Model({
       ...this.#state,
       shape: newShape,
-      scalars: extractScalarMap(newShape),
-      relations: extractRelationMap(newShape),
-      uniques: extractUniqueScalarMap(newShape),
+      ...classifyShape(newShape),
     }) as unknown as Model<
       UpdateState<
         State,
@@ -696,7 +677,7 @@ export class Model<State extends ModelState> {
         if (registered) {
           return registered as HydratedSchemaNames;
         }
-        throw new Error(`Scalar "${key}" not found in nameRegistry`);
+        throw new Error(`Unknown scalar "${key}"`);
       },
       /** Cached scalar field names (computed once on first access) */
       get scalarFieldNames(): string[] {
@@ -731,9 +712,7 @@ export const model = <TShape extends DeclaredModelShape>(
     indexes: [],
     omit: undefined,
     shape,
-    scalars: extractScalarMap(shape),
-    relations: extractRelationMap(shape),
-    uniques: extractUniqueScalarMap(shape),
+    ...classifyShape(shape),
   });
 
 export type AnyModel = Model<any>;
@@ -743,7 +722,7 @@ export type AnyModel = Model<any>;
  * the given fallback.
  */
 export function getTableName(model: AnyModel, fallback = "unknown"): string {
-  return model["~"].names.sql ?? model["~"].state.tableName ?? fallback;
+  return model["~"].names.sql ?? stateOf(model).tableName ?? fallback;
 }
 
 /**

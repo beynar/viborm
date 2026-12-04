@@ -57,7 +57,7 @@ export function assertPositionalRows(
       row.length !== columns.length
     ) {
       throw new QueryError(
-        `Driver "${context.provider}" returned malformed positional rows for operation "${context.operation}".`,
+        `Driver "${context.provider}" malformed positional rows for "${context.operation}".`,
         { meta: createNormalizedResultMeta(context) }
       );
     }
@@ -70,7 +70,10 @@ export function borrowPositionalResult(
 ): QueryResult<unknown> {
   const rows = response.rows.map((row) =>
     Object.fromEntries(
-      response.columns.map((column, index) => [column, row[index]])
+      response.columns.map((column, index) => [
+        column,
+        Object.hasOwn(row, index) ? row[index] : undefined,
+      ])
     )
   );
   return { rows, rowCount: rows.length };

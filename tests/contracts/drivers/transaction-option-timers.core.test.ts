@@ -23,7 +23,7 @@ const context: TransactionOptionContext = {
   form: "callback",
 };
 
-const NAMED_BOUND = /timeout of 250ms/;
+const NAMED_BOUND = /exceeded timeout \(250ms\)/;
 
 /** A promise this test settles by hand, standing in for unfinished work. */
 function held<T>() {

@@ -507,7 +507,7 @@ describe.skipIf(!surrealUrl)("a change on a populated table", () => {
     await populated(async (db) => {
       const next = nextVersion(version({ rank: s.int() }), db);
       await expect(preview(next)).rejects.toThrow(
-        'Cannot add required column "item.rank"'
+        'Cannot add required "item.rank"'
       );
       expect(await db.item.findMany()).toEqual([{ id: "a", name: "A" }]);
     });
@@ -573,7 +573,7 @@ describe.skipIf(!surrealUrl)("a change on a populated table", () => {
         },
       });
       await expect(preview(nextVersion(shape("note"), db))).rejects.toThrow(
-        "no longer declares"
+        "stores undeclared"
       );
     });
   });

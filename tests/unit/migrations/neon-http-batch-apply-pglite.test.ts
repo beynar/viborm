@@ -341,7 +341,7 @@ describe("apply over Neon HTTP: one request per transactional group", () => {
     expect(refused.ddl).toHaveLength(1);
     expect(refused.failure).toMatchObject({
       code: VibORMErrorCode.MIGRATION_DRIFT,
-      message: "Destination checks failed before the marker could advance",
+      message: "Destination checks failed",
     });
     expect(nekiRefusals(refused.ddl[0]?.statements ?? [])).toEqual([]);
     expect(await hasColumn("nickname")).toBe(false);

@@ -279,9 +279,7 @@ describe("fields-less to-one validation", () => {
           },
         },
       })
-    ).rejects.toThrow(
-      "Unsupported to-one operation combination: create, connect"
-    );
+    ).rejects.toThrow("Invalid to-one ops: create, connect");
     // Validation refuses both arms, and the free row stays free.
     await expect(
       client.desk.findUnique({ where: { id: 4 } })

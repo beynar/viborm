@@ -197,7 +197,7 @@ describe("read-gated fields", () => {
     expect(error).toBeInstanceOf(QueryError);
     expect(error).toHaveProperty(
       "message",
-      'The "findMany" result is incompatible with the row scalar domain: a requested document is not a provider row.'
+      '"findMany" invalid row result: a requested document is not a provider row.'
     );
   });
 });

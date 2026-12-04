@@ -25,7 +25,7 @@ const TYPE_CHANGE = `ALTER TABLE ${ACCOUNTS} ALTER COLUMN "age" TYPE bigint USIN
 const FOREIGN_KEY = `ALTER TABLE ${ACCOUNTS} ADD CONSTRAINT "accounts_teamId_fkey" FOREIGN KEY ("teamId") REFERENCES ${TEAMS} ("id")`;
 const CHECK = `ALTER TABLE ${ACCOUNTS} ADD CONSTRAINT "viborm_decimal" CHECK ("price" = "price"::numeric(12,4))`;
 const NOT_NULL = `ALTER TABLE ${TEAMS} ALTER COLUMN "name" SET NOT NULL`;
-const STEP_FORM = "Or add the constraint NOT VALID";
+const STEP_FORM = "Or use generate({ lowLock: true }).";
 
 /**
  * One catalog: the relations that exist and the planner's row estimate for
@@ -87,7 +87,7 @@ describe("a rewrite or scan above limits.largeTableRows", () => {
     await expect(run).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringContaining(
-        `runs a column type change of "age" on ${ACCOUNTS}, which the planner estimates at 2000000 rows, above limits.largeTableRows (1000000)`
+        `Blocked column type change of "age" on ${ACCOUNTS} (~2000000 rows > largeTableRows 1000000)`
       ),
       meta: {
         table: ACCOUNTS,
@@ -151,7 +151,7 @@ describe("a rewrite or scan above limits.largeTableRows", () => {
     await expect(run).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringContaining(
-        `runs a column type change of "age" on ${ACCOUNTS}, whose row estimate EXPLAIN SELECT 1 FROM ${ACCOUNTS} did not report ("Seq Scan on accounts  (cost=0.00..1.00 width=0)"), so limits.largeTableRows (1000000) cannot admit it`
+        `Blocked column type change of "age" on ${ACCOUNTS} (unestimated ("Seq Scan on accounts  (cost=0.00..1.00 width=0)") > largeTableRows 1000000)`
       ),
       meta: { table: ACCOUNTS, feature: "large table rewrite" },
     });

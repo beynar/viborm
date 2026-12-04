@@ -110,12 +110,16 @@ export async function readCatalog(
   const selected = (name: string) =>
     !(refused.has(name) || CONTROL.has(name)) &&
     (tables === undefined || tables.includes(name));
+  const VIEW_SKIP_REASON = "document declares tables only";
+  const checkSkipReason = (definition: string) =>
+    `CHECK (${definition}) not in document; DB still enforces it`;
+
   for (const table of snapshot.tables)
     if (CONTROL.has(table.name))
       skipped.push({
         kind: "table",
         name: table.name,
-        reason: "it is VibORM's migration control table",
+        reason: "VibORM migration control table",
       });
   // A table holding a view kept by triggers is that view, never a model.
   for (const view of snapshot.views ?? [])
@@ -123,8 +127,7 @@ export async function readCatalog(
       skipped.push({
         kind: "view",
         name: view.name,
-        reason:
-          "it is a view kept by triggers, and a document declares tables only",
+        reason: VIEW_SKIP_REASON,
       });
 
   const identityColumns = new Set<string>();
@@ -145,7 +148,7 @@ export async function readCatalog(
       skipped.push({
         kind: "view",
         name: row.name,
-        reason: `it is a ${row.kind}, and a document declares tables only`,
+        reason: `${row.kind}; ${VIEW_SKIP_REASON}`,
       });
     for (const row of await rows<{
       table_name: string;
@@ -161,7 +164,7 @@ export async function readCatalog(
           kind: "check",
           table: row.table_name,
           name: row.name,
-          reason: `a document has no CHECK constraint (${row.definition}); the database keeps enforcing it`,
+          reason: checkSkipReason(row.definition),
         });
   } else if (dialect === "mysql") {
     // Binding proved the estate's database for MySQL.
@@ -174,7 +177,7 @@ export async function readCatalog(
       skipped.push({
         kind: "view",
         name: row.name,
-        reason: "it is a view, and a document declares tables only",
+        reason: VIEW_SKIP_REASON,
       });
     for (const row of await rows<{
       table_name: string;
@@ -190,7 +193,7 @@ export async function readCatalog(
           kind: "check",
           table: row.table_name,
           name: row.name,
-          reason: `a document has no CHECK constraint (${row.definition}); the database keeps enforcing it`,
+          reason: checkSkipReason(row.definition),
         });
   } else if (dialect === "snowflake") {
     const schema = migrationDriver.namespace;
@@ -204,7 +207,7 @@ export async function readCatalog(
       skipped.push({
         kind: "view",
         name: row.name,
-        reason: "it is a view, and a document declares tables only",
+        reason: VIEW_SKIP_REASON,
       });
   } else {
     for (const row of await rows<{ name: string }>(
@@ -215,7 +218,7 @@ export async function readCatalog(
       skipped.push({
         kind: "view",
         name: row.name,
-        reason: "it is a view, and a document declares tables only",
+        reason: VIEW_SKIP_REASON,
       });
   }
 

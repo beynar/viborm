@@ -42,10 +42,10 @@ const NO_HEADER =
   /must start with CREATE \[UNIQUE\] INDEX \{name\} ON \{table\}/;
 const NOT_A_SCALAR = /names \{titel\}, which is not a scalar field/;
 const NO_FIELD = /names no field/;
-const HASH_MISMATCH = /raw.hash does not match its template/;
+const HASH_MISMATCH = /raw\.hash mismatch/;
 const NO_TEMPLATE = /missing template/;
-const NOT_ONLY_RAW = /cannot also be unique/;
-const COLUMNS_MISMATCH = /columns are not the fields its template names/;
+const NOT_ONLY_RAW = /cannot be unique, typed, or partial/;
+const COLUMNS_MISMATCH = /columns mismatch template/;
 const NEEDS_NAME = /needs a name/;
 const TAKEN_NAME = /has the name of another index/;
 const COMMENT_TOO_LONG = /1024-byte index comment/;
@@ -54,9 +54,8 @@ const SAYS_CONCURRENTLY = /says CONCURRENTLY/;
 const SAYS_COMMENT = /says COMMENT/;
 const SAYS_ALGORITHM = /says ALGORITHM/;
 const SAYS_LOCK = /says LOCK/;
-const ONE_STATEMENT =
-  /one statement, with no semicolon and no comment left open/;
-const UNDECLARED = /this schema does not declare/;
+const ONE_STATEMENT = /one statement with no semicolon or open comment/;
+const UNDECLARED = /undeclared in schema/;
 const KEY_HOLDS_RAW_FIELD =
   /holding a field the raw index 'documents_slug_raw'/;
 

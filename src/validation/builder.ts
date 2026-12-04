@@ -132,10 +132,9 @@ class SchemaRegistry<S extends Record<string, AnyModel>>
   getModelSchemas = (model: AnyModel): ModelSchemas<AnyModel> => {
     let schemas = this.#cache.get(model);
     if (!schemas) {
-      schemas = this.#buildModelSchemas(model);
-      this.#cache.set(model, schemas);
+      this.#cache.set(model, (schemas = this.#buildModelSchemas(model)));
     }
-    return schemas as ModelSchemas<AnyModel>;
+    return schemas;
   };
 
   validate = (
@@ -170,7 +169,7 @@ class SchemaRegistry<S extends Record<string, AnyModel>>
       const result = validateSchema(schemas.args[operation], payload);
       if (result.issues) {
         const issues = result.issues.map((issue) => ({
-          path: issue.path?.map((part) => part).join(".") ?? "",
+          path: issue.path?.join(".") ?? "",
           message: issue.message,
         }));
         throw new ValidationError(operation, issues, {
@@ -182,12 +181,7 @@ class SchemaRegistry<S extends Record<string, AnyModel>>
       if (cause instanceof ValidationError) throw cause;
       throw new ValidationError(
         { kind: "operation", operation, model: modelName },
-        [
-          {
-            path: "",
-            message: "The external schema validator threw unexpectedly",
-          },
-        ],
+        [{ path: "", message: "External schema validator threw" }],
         {
           ...(cause instanceof Error ? { cause } : {}),
           meta: { model: modelName },

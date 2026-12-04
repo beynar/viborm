@@ -132,7 +132,7 @@ describe("postgres.js condemns a session it cannot prove clean", () => {
     expect(events).toEqual(["reserve", `reserved:SELECT ${RESET}()`]);
     expect(thrown).toBeInstanceOf(Error);
     expect(thrown instanceof Error ? thrown.message : "").toContain(
-      "advisory-lock state"
+      "lock state unknown"
     );
   });
 
@@ -190,7 +190,7 @@ describe("Bun SQL condemns a session it cannot prove clean", () => {
 
     expect(events).toEqual(["reserve", `reserved:SELECT ${RESET}()`]);
     expect(thrown instanceof Error ? thrown.message : "").toContain(
-      "advisory-lock state"
+      "lock state unknown"
     );
   });
 
@@ -253,7 +253,7 @@ describe("a hostile reset rejection cannot replace the condemnation", () => {
     // condemned session catches nothing when the normalizer throws instead.
     expect(thrown).toBeInstanceOf(ConnectionError);
     expect(thrown instanceof Error ? thrown.message : "").toContain(
-      "advisory-lock state"
+      "lock state unknown"
     );
     // Normalized rather than dropped — the reset's own value is what says WHY
     // the lock state cannot be accounted for.
@@ -306,7 +306,7 @@ describe("a command admitted BEFORE the condemnation", () => {
     expect(secondOutcome).toBeInstanceOf(ConnectionError);
     expect(
       secondOutcome instanceof Error ? secondOutcome.message : ""
-    ).toContain("will pin no further migration session");
+    ).toContain("condemned after failed");
   });
 });
 
@@ -358,12 +358,12 @@ describe("a transport whose owned closure FAILED", () => {
     // evidence — the caller acts on the lock state, not on the socket.
     expect(thrown).toBeInstanceOf(ConnectionError);
     const message = thrown instanceof Error ? thrown.message : "";
-    expect(message).toContain("advisory-lock state");
+    expect(message).toContain("lock state unknown");
     expect(readSuppressedFailures(thrown)).toHaveLength(1);
     // The close FAILED. Claiming the backend was ended is a claim about a
     // connection that may still be running — holding the very lock this
     // refusal exists to report.
-    expect(message).not.toContain("was closed");
+    expect(message).not.toContain("transport closed");
   });
 
   it("is withdrawn by Bun SQL, which then says so truthfully", async () => {
@@ -383,9 +383,9 @@ describe("a transport whose owned closure FAILED", () => {
 
     expect(thrown).toBeInstanceOf(ConnectionError);
     const message = thrown instanceof Error ? thrown.message : "";
-    expect(message).toContain("advisory-lock state");
+    expect(message).toContain("lock state unknown");
     expect(readSuppressedFailures(thrown)).toHaveLength(1);
-    expect(message).not.toContain("was closed");
+    expect(message).not.toContain("transport closed");
   });
 
   it("is never a transport the CALLER owns", async () => {
@@ -398,7 +398,7 @@ describe("a transport whose owned closure FAILED", () => {
 
     expect(thrown).toBeInstanceOf(ConnectionError);
     expect(thrown instanceof Error ? thrown.message : "").toContain(
-      "belongs to the caller"
+      "caller-owned"
     );
     expect(readSuppressedFailures(thrown)).toHaveLength(0);
 

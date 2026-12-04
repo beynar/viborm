@@ -227,7 +227,7 @@ describe("G4-02 — a relation-bearing upsert update DOES carry it", () => {
     });
     assert.equal(
       outcome.answer,
-      "UnsupportedOperationError: Arithmetic updates are not portable for number primary key field 'id'. Use an explicit set value."
+      "UnsupportedOperationError: Arithmetic updates unsupported on number PK 'id'; use set."
     );
   });
 
@@ -348,7 +348,7 @@ describe("G4-02 — one rule for a key's update, where the deleted engine had th
     const outcome = await bothEngines("owner", "g4u2u_owners", args);
     assert.equal(
       outcome.answer,
-      "UnsupportedOperationError: Primary key field 'id' accepts exactly one update operation; received set, multiply."
+      "UnsupportedOperationError: PK 'id' requires one update op; got set, multiply."
     );
     assert.deepEqual(outcome.rows, [{ id: 6, label: "o" }]);
   });
@@ -376,7 +376,7 @@ describe("G4-02 — one rule for a key's update, where the deleted engine had th
     const outcome = await bothEngines("note", "g4u2u_notes", args);
     assert.equal(
       outcome.answer,
-      "UnsupportedOperationError: Primary key field 'id' accepts exactly one update operation; received set, multiply."
+      "UnsupportedOperationError: PK 'id' requires one update op; got set, multiply."
     );
   });
 

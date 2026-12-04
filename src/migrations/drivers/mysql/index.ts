@@ -292,10 +292,7 @@ export class MySQLMigrationDriver
         { meta: { model: view, feature: "auto view", dialect: "mysql" } }
       );
     };
-    if (storage.grouped)
-      refuse(
-        "aggregated views kept by triggers deadlock under concurrent writes to one group on MySQL; use an ordinary view, or PostgreSQL, SQLite or SurrealDB"
-      );
+    if (storage.grouped) refuse("aggregated auto views unsupported on MySQL");
     const reads = new Set(storage.reads);
     const keys = (table: string) =>
       tables.find(({ name }) => name === table)?.foreignKeys ?? [];
@@ -306,7 +303,7 @@ export class MySQLMigrationDriver
         (key.onUpdate === "cascade" || key.onUpdate === "setNull")
       )
         refuse(
-          `the foreign key '${key.name}' of '${storage.source}' changes its column '${read}', which the view reads, on an update of '${key.referencedTable}' (onUpdate "${key.onUpdate}"), and that fires no trigger there; declare onUpdate "noAction" or "restrict"`
+          `FK '${key.name}' on '${storage.source}.${read}' onUpdate "${key.onUpdate}" fires no trigger`
         );
     }
     const parents = new Map<string, AutoViewCascade>();
@@ -344,7 +341,7 @@ export class MySQLMigrationDriver
       for (const { table: child } of parents.get(table)?.children ?? []) {
         if (path.includes(child))
           refuse(
-            `deleting a row of '${table}' cascades to '${child}', which the same delete reaches first, and MySQL refuses a trigger that changes a table its statement changes (error 1442)`
+            `cascade cycle '${table}' -> '${child}' hits MySQL error 1442 in triggers`
           );
         visit(child, [...path, child]);
       }
@@ -554,10 +551,8 @@ export class MySQLMigrationDriver
       return undefined;
     }
     return (
-      "MySQL cannot automatically roll back the decimal-list widening of " +
-      `"${operation.tableName}"."${operation.columnName}": the inverse narrows ` +
-      `${describeDecimalDomain(source)} to ${describeDecimalDomain(target)}, and ` +
-      "its implicit DDL commits cannot make the stricter proof, descriptor-marker change, and cleanup indivisible."
+      `MySQL cannot automatically roll back decimal-list widening of "${operation.tableName}"."${operation.columnName}" ` +
+      `(${describeDecimalDomain(source)} -> ${describeDecimalDomain(target)}).`
     );
   }
 
@@ -901,7 +896,7 @@ export class MySQLMigrationDriver
         );
         if (column && UNINDEXABLE_ORDINARY_TYPE.test(column.type)) {
           throw new MigrationError(
-            `MySQL key "${table.name}.${name}" cannot directly index ${column.type} column "${column.name}". Use an indexable native type such as VARCHAR, or manage a reviewed prefix/expression index outside this declaration.`,
+            `MySQL key "${table.name}.${name}" cannot directly index ${column.type} column "${column.name}".`,
             VibORMErrorCode.FEATURE_NOT_SUPPORTED,
             { meta: { table: table.name, column: column.name } }
           );
@@ -923,7 +918,7 @@ export class MySQLMigrationDriver
       )
     ) {
       throw new MigrationError(
-        `MySQL table "${table.name}" requires at most one AUTO_INCREMENT column, first in an ordinary key. Declare its primary key or leading index explicitly.`,
+        `MySQL table "${table.name}" allows at most one AUTO_INCREMENT column, first in an ordinary key.`,
         VibORMErrorCode.INVALID_INPUT,
         { meta: { table: table.name } }
       );
@@ -977,8 +972,7 @@ export class MySQLMigrationDriver
 
     if (!MySQLMigrationDriver.AUTO_INCREMENT_TYPES.has(baseType)) {
       throw new MigrationError(
-        "MySQL AUTO_INCREMENT requires an integer type (TINYINT, SMALLINT, MEDIUMINT, INT, INTEGER, BIGINT). " +
-          `Column "${column.name}" has type "${column.type}" which is not compatible with AUTO_INCREMENT.`,
+        `MySQL AUTO_INCREMENT requires an integer type; column "${column.name}" has "${column.type}".`,
         VibORMErrorCode.INVALID_INPUT,
         {
           meta: { column: column.name, type: column.type, autoIncrement: true },
@@ -1237,8 +1231,7 @@ export class MySQLMigrationDriver
     if (!decimalConversionRequired(from, to)) return null;
     if (op.columnName !== to.name) {
       throw new MigrationError(
-        `The MySQL decimal conversion for "${op.tableName}"."${op.columnName}" also renames the column to "${to.name}". ` +
-          "Run the rename as a separate migration step before changing the decimal descriptor; an interrupted CHECK proof must keep one stable column identity across MySQL's implicit DDL commits.",
+        `MySQL decimal conversion on "${op.tableName}"."${op.columnName}" cannot also rename to "${to.name}"; rename first.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         {
           meta: {
@@ -1253,14 +1246,12 @@ export class MySQLMigrationDriver
 
     const targetKind = mysqlDecimalStorageKind(to);
     if (source === undefined) {
-      // An unmarked JSON container has no proven descriptor and therefore no
-      // proven member scale. A scalar INT/BIGINT is different: its exact
-      // logical meaning is an integer at scale zero, and the transient CHECK
-      // can prove that every one survives the target domain unchanged.
       if (targetKind !== "scalar" || !isMySQLExactIntegerType(from.type)) {
         this.refuseDecimalAdoption(op, context, targetKind);
       }
-      return this.decimalScalarConversionBracket(op, table, to.type, target);
+      return this.decimalCheckBracket(op, table, "scalar", target, (col) =>
+        mysqlDecimalFitsCheck(col, to.type)
+      );
     }
 
     const sourceKind = mysqlDecimalStorageKind(from);
@@ -1268,77 +1259,50 @@ export class MySQLMigrationDriver
       this.refuseDecimalConversion(
         op,
         context,
-        `moves it from ${describeDecimalStorageKind(sourceKind)} to ${describeDecimalStorageKind(targetKind)} storage, which`
+        `changes ${describeDecimalStorageKind(sourceKind)} -> ${describeDecimalStorageKind(targetKind)}`
       );
     }
     if (targetKind === "list") {
-      // The coefficient spelling stays exact only while scale stands still.
-      // Widening then moves no member, but it still needs a live proof that
-      // malformed or out-of-source-domain storage cannot acquire a wider
-      // descriptor marker. Narrowing is deliberately refused: MySQL's
-      // implicit DDL commits cannot make its stricter proof, marker change,
-      // and cleanup one indivisible operation.
       const change = classifyDecimalListDescriptorChange(source, target);
-      if (change === "rescaling") {
+      if (change === "rescaling" || change === "narrowing") {
         this.refuseDecimalConversion(
           op,
           context,
-          `moves its JSON list from ${describeDecimalDomain(source)} to ${describeDecimalDomain(target)}, which rescales every member and so`
+          `${change === "rescaling" ? "rescales" : "narrows"} JSON list ${describeDecimalDomain(source)} -> ${describeDecimalDomain(target)}`
         );
       }
-      if (change === "narrowing") {
-        this.refuseDecimalConversion(
-          op,
-          context,
-          `narrows its JSON list from ${describeDecimalDomain(source)} to ${describeDecimalDomain(target)}, which`
-        );
-      }
-      return this.decimalListConversionBracket(op, table, source);
+      return this.decimalCheckBracket(op, table, "list", source, (col) =>
+        mysqlDecimalListFitsCheck(col, source)
+      );
     }
-    return this.decimalScalarConversionBracket(op, table, to.type, target);
+    return this.decimalCheckBracket(op, table, "scalar", target, (col) =>
+      mysqlDecimalFitsCheck(col, to.type)
+    );
   }
 
-  private decimalListConversionBracket(
+  private decimalCheckBracket(
     op: AlterColumnOperation,
     table: string,
-    narrower: NonNullable<ColumnDef["decimal"]>
+    kind: "scalar" | "list",
+    descriptor: NonNullable<ColumnDef["decimal"]>,
+    check: (col: string) => string
   ): { validate: string; release: string } {
     const constraint = this.escapeIdentifier(
-      decimalConversionConstraintName("list", narrower)
+      decimalConversionConstraintName(kind, descriptor)
     );
-    const col = this.escapeIdentifier(op.columnName);
     return {
-      validate: `ALTER TABLE ${table} ADD CONSTRAINT ${constraint} CHECK (${mysqlDecimalListFitsCheck(col, narrower)})`,
+      validate: `ALTER TABLE ${table} ADD CONSTRAINT ${constraint} CHECK (${check(this.escapeIdentifier(op.columnName))})`,
       release: `ALTER TABLE ${table} DROP CHECK ${constraint}`,
     };
   }
 
-  private decimalScalarConversionBracket(
-    op: AlterColumnOperation,
-    table: string,
-    targetType: string,
-    target: NonNullable<ColumnDef["decimal"]>
-  ): { validate: string; release: string } {
-    const constraint = this.escapeIdentifier(
-      decimalConversionConstraintName("scalar", target)
-    );
-    const col = this.escapeIdentifier(op.columnName);
-    return {
-      validate: `ALTER TABLE ${table} ADD CONSTRAINT ${constraint} CHECK (${mysqlDecimalFitsCheck(col, targetType)})`,
-      release: `ALTER TABLE ${table} DROP CHECK ${constraint}`,
-    };
-  }
-
-  /** Refuse an adoption whose source has no exact, descriptor-free meaning. */
   private refuseDecimalAdoption(
     op: AlterColumnOperation,
     context: DDLContext,
     targetKind: ReturnType<typeof mysqlDecimalStorageKind>
   ): never {
     throw new MigrationError(
-      `The declared change to "${op.tableName}"."${op.columnName}" would adopt unmarked ${op.from.type} storage as a fixed-decimal ${describeDecimalStorageKind(targetKind)}. ` +
-        "Only INT and BIGINT have one exact descriptor-free meaning that a transient target-domain CHECK can prove. Approximate, text, native-decimal-without-descriptor, and unmarked JSON storage could already contain rounded values or members at an unknown scale. " +
-        "The change is refused before any statement runs, so MySQL cannot implicitly round or reinterpret the stored data. Use an explicit migration that validates and rewrites the source values.",
+      `Cannot adopt ${op.from.type} on "${op.tableName}"."${op.columnName}" as fixed-decimal ${describeDecimalStorageKind(targetKind)}; only INT/BIGINT adopts automatically.`,
       VibORMErrorCode.FEATURE_NOT_SUPPORTED,
       {
         meta: {
@@ -1352,28 +1316,13 @@ export class MySQLMigrationDriver
     );
   }
 
-  /**
-   * Refuses a decimal conversion MySQL cannot perform without either rounding
-   * stored values or leaving them half-converted.
-   *
-   * The unsafe case is always a REWRITE of stored bytes: a JSON list whose
-   * members must be rescaled, or a column moving between the scalar and list
-   * shapes. Same-scale precision widening needs only a proof and uses the
-   * normalized-container CHECK above. Narrowing or changing scale cannot make
-   * its stricter proof or member rewrite plus descriptor-marker DDL
-   * indivisible across MySQL's implicit commits. It therefore refuses before
-   * any statement runs; PostgreSQL and the SQLite family convert the same
-   * change inside their atomic provider boundary.
-   */
   private refuseDecimalConversion(
     op: AlterColumnOperation,
     context: DDLContext,
     reason: string
   ): never {
     throw new MigrationError(
-      `The declared change to "${op.tableName}"."${op.columnName}" ${reason} would rewrite every stored value, and MySQL commits each DDL statement implicitly. ` +
-        "There is no boundary that could make the member rewrite and its descriptor-marker change indivisible. " +
-        "The change is refused before any statement runs, so the schema and its data are unchanged. Only same-scale precision widening is applied automatically; narrowing or a scale change needs an explicit migration that validates and moves the values itself.",
+      `Cannot ${reason} on "${op.tableName}"."${op.columnName}": requires rewrite under MySQL implicit DDL commits.`,
       VibORMErrorCode.FEATURE_NOT_SUPPORTED,
       {
         meta: {
@@ -1409,7 +1358,7 @@ export class MySQLMigrationDriver
       // MySQL in strict mode refuses an index comment over 1024 bytes, mid-migration.
       if (new TextEncoder().encode(marker).length > 1024)
         throw new MigrationError(
-          `The raw index "${index.name}" names too many or too long columns for MySQL's 1024-byte index comment, which holds VibORM's marker.`,
+          `Raw index "${index.name}" exceeds MySQL's 1024-byte index comment limit.`,
           VibORMErrorCode.FEATURE_NOT_SUPPORTED,
           { meta: { indexName: index.name } }
         );
@@ -1426,9 +1375,7 @@ export class MySQLMigrationDriver
     // the schema excluded, so refuse the declaration instead of dropping it.
     if (index.where) {
       throw new MigrationError(
-        `Index "${index.name}" declares a partial index predicate (where: "${index.where}"). ` +
-          "MySQL does not support partial indexes. " +
-          "Either remove 'where' from the index definition, or move the predicate into a generated column and index that.",
+        `Index "${index.name}" partial predicate unsupported on MySQL.`,
         VibORMErrorCode.FEATURE_NOT_SUPPORTED,
         { meta: { indexName: index.name, indexWhere: index.where } }
       );
@@ -1452,9 +1399,7 @@ export class MySQLMigrationDriver
     // UNIQUE cannot be combined with FULLTEXT or SPATIAL in MySQL
     if (index.unique && indexPrefix) {
       throw new MigrationError(
-        `Cannot combine UNIQUE with ${index.type?.toUpperCase()} index "${index.name}". ` +
-          `MySQL does not support UNIQUE ${index.type?.toUpperCase()} indexes. ` +
-          `Either remove 'unique: true' from the index definition, or create a separate unique index.`,
+        `Cannot combine UNIQUE with ${index.type?.toUpperCase()} index "${index.name}".`,
         VibORMErrorCode.MIGRATION_FAILED,
         { meta: { indexName: index.name, indexType: index.type } }
       );
@@ -1764,27 +1709,17 @@ export class MySQLMigrationDriver
   override programPreamble(): Promise<readonly string[]> {
     return Promise.reject(
       new MigrationError(
-        "This MySQL sequential migration program is not bound to its locked command's decimal-recovery scope.",
+        "MySQL sequential program is not bound to a locked command's recovery scope.",
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         { meta: { dialect: "mysql", type: "unbound-migration-command" } }
       )
     );
   }
 
-  /**
-   * The database whose migrations this lock serializes.
-   *
-   * An unbound driver is refused rather than falling back to a server-wide
-   * name: a lock that covers every database on the instance is not this
-   * estate's lock, and one that covers none protects nothing. No admitted path
-   * reaches here unbound — the admission owner gates every locking command on
-   * the resolved namespace first.
-   */
   private requireLockScope(): string {
     if (this.namespace === undefined) {
       throw new MigrationError(
-        "This MySQL migration driver is not bound to a database, so there is no lock scope to name. " +
-          "A MySQL named lock is server-wide, and VibORM will not take one that covers every database on the instance. Supply the live destination explicitly, in the connection URL, or through the driver's database option.",
+        "MySQL migration driver is not bound to a database; configure namespace or database.",
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         { meta: { dialect: "mysql", type: "unbound-database" } }
       );
@@ -1792,44 +1727,10 @@ export class MySQLMigrationDriver
     return this.namespace;
   }
 
-  // ===========================================================================
-  // SCHEMA INTROSPECTION HELPERS
-  // ===========================================================================
-
-  /**
-   * The reset inventory, filtered on the bound database.
-   *
-   * `DATABASE()` had to go: with a connection whose default database is not the
-   * configured one, it inventories — and therefore drops — a database this
-   * client never targeted.
-   *
-   * The bound name is the command's own spelling (§5.2): `information_schema`
-   * rows carry the server's, so binding a case-folded configured spelling here
-   * matches nothing and reports an existing database as empty — an inventory
-   * that decides what a reset DROPS cannot be answered by the wrong catalog.
-   *
-   * An unbound driver REFUSES rather than rendering a statement (plan §14,
-   * 2026-08-27 — the one declared exception to §12.21's unbound byte-freeze).
-   * There is no third option worth having: the baseline `DATABASE()` form is
-   * the ambient target this feature exists to remove, and `= NULL` matches
-   * nothing, so `reset` would inventory nothing, drop nothing, and report
-   * success over a database it never looked at. No admitted command path
-   * reaches here unbound — every caller is an effectful command the admission
-   * owner has already gated — so this is what an unreachable arm does when it
-   * is reached anyway.
-   */
   generateInventoryTables(): { sql: string; params: unknown[] } {
-    if (this.namespace === undefined) {
-      throw new MigrationError(
-        "This MySQL migration driver is not bound to a database, so there is no table inventory to read. " +
-          "VibORM will not fall back to the connection's ambient default database here: a reset inventory decides what gets DROPPED. Supply the live destination explicitly, in the connection URL, or through the driver's database option.",
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { dialect: "mysql", type: "unbound-database" } }
-      );
-    }
     return {
       sql: "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
-      params: [this.namespace],
+      params: [this.requireLockScope()],
     };
   }
 

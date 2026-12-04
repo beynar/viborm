@@ -1,5 +1,8 @@
 import type { ScalarState } from "@schema/scalars/common";
-import v, { type V } from "../primitives/v";
+import { boolean } from "../primitives/boolean";
+import { object } from "../primitives/object";
+import { comparisonOperand } from "../primitives/operand";
+import type { V } from "../primitives/v";
 import {
   buildSetUpdate,
   createScalarInterners,
@@ -17,27 +20,14 @@ import {
   type NegatableFilterSchema,
 } from "./negatable-filter";
 
-const booleanBase = once(() => v.boolean());
-const booleanList = once(() => v.boolean({ array: true }));
+const booleanBase = once(() => boolean());
+const booleanList = once(() => boolean({ array: true }));
 
-/**
- * Equality operand: a literal, a field reference to another boolean column, an
- * SQL fragment, or a callback returning one of the latter two.
- */
 type BooleanOperand<
   S extends V.Schema,
   C extends V.Operand<any>,
 > = V.ComparisonOperand<"boolean", S, C>;
 
-/**
- * `equals` and nothing else.
- *
- * A boolean has no ORDER, so `lt`/`lte`/`gt`/`gte` have no meaning, and over
- * two values set membership says nothing equality does not: `in: [true, false]`
- * is every row and `in: [true]` is `equals: true`. That is the whole reason
- * this filter is spelled here rather than built by the comparison family — the
- * LIST arm below is the family's, unchanged.
- */
 type BooleanFilterBase<S extends V.Schema, C extends V.Operand<any>> = {
   equals: BooleanOperand<S, C>;
 };
@@ -50,14 +40,11 @@ type BooleanFilterSchema<
 const buildBooleanFilterSchema = <S extends V.Schema, C extends V.Operand<any>>(
   schema: S
 ): BooleanFilterSchema<S, C> => {
-  const operand = v.comparisonOperand("boolean", schema);
-  const filter = v.object({
-    equals: operand,
-  });
+  const operand = comparisonOperand("boolean", schema);
   return buildNegatableFilterSchema<
     BooleanOperand<S, C>,
     BooleanFilterBase<S, C>
-  >(filter, operand);
+  >(object({ equals: operand }), operand);
 };
 
 const buildBooleanListFilterSchema = listFilterFamily(booleanBase, booleanList);
@@ -90,7 +77,7 @@ export const buildBooleanSchema = <
     scalarInternKey(state),
     {
       base: state.base,
-      create: () => v.boolean(state),
+      create: () => boolean(state),
       update: () =>
         state.array
           ? buildBooleanListUpdateSchema(state.base)

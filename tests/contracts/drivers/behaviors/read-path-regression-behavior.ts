@@ -18,8 +18,8 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
  * could not choose a foreign key. The relation gate owns it now (R009), so the
  * schema never produces a client that could mis-read in the first place.
  */
-const AMBIGUOUS_RELATION_PATTERN = /competing inverse candidates/;
-const EMPTY_SELECT_PATTERN = /at least one truthy value/i;
+const AMBIGUOUS_RELATION_PATTERN = /\[R009\].*has 2 inverses/;
+const EMPTY_SELECT_PATTERN = /at least one truthy field/i;
 
 // =============================================================================
 // Schema 1: two named relations between the same models + mapped FK column

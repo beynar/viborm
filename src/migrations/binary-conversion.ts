@@ -73,10 +73,7 @@ export function refuseBinaryReencoding(
   if (!isBinaryColumnType(toType, dialect)) return;
   if (isBinaryColumnType(fromType, dialect)) return;
   throw new MigrationError(
-    `Column "${column}" of "${table}" would change from ${fromType} to ${toType}, and no dialect can re-read the stored values as bytes: ` +
-      "the generated cast would store the old value's own spelling, which nothing can decode afterwards. " +
-      "Convert the rows yourself — add the new column, write the decoded values into it, drop the old one and rename — " +
-      "or, for a declared identifier format, keep the column as it is with a text-family native type, which validates the domain without changing storage.",
+    `Cannot alter "${table}"."${column}" from ${fromType} to ${toType}: cast would re-encode bytes.`,
     VibORMErrorCode.INVALID_INPUT
   );
 }

@@ -5,7 +5,7 @@ import type {
   VibSchema,
 } from "../types";
 import { isNumber } from "../value-guards";
-import { buildSchema, fail, ok } from "./helpers";
+import { buildSchema, fail, frozenFail, ok } from "./helpers";
 
 // =============================================================================
 // Vector Schema (array of numbers for embeddings/ML)
@@ -24,11 +24,7 @@ export interface VectorSchema<TInput = number[], TOutput = number[]>
 }
 
 // Pre-computed error for fast path
-const NOT_ARRAY_ERROR = Object.freeze({
-  issues: Object.freeze([
-    Object.freeze({ message: "Expected array of numbers" }),
-  ]),
-});
+const NOT_ARRAY_ERROR = /* @__PURE__ */ frozenFail("Expected array of numbers");
 
 /**
  * Validate that a value is a vector (array of numbers).
@@ -38,13 +34,7 @@ function createVectorValidator(dimensions?: number) {
   // Pre-compute dimension error if applicable
   const dimensionError =
     dimensions !== undefined
-      ? Object.freeze({
-          issues: Object.freeze([
-            Object.freeze({
-              message: `Expected vector of ${dimensions} dimensions`,
-            }),
-          ]),
-        })
+      ? frozenFail(`Expected vector of ${dimensions} dimensions`)
       : null;
 
   return (value: unknown) => {

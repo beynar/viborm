@@ -7,7 +7,9 @@
 
 import { s } from "@schema";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
-import { createSchemaRegistry, parse, toJsonSchema, v } from "@validation";
+import { createSchemaRegistry, parse, toJsonSchema } from "@validation";
+// biome-ignore lint/performance/noNamespaceImport: vi.spyOn requires module namespace
+import * as shorthand from "@validation/primitives/shorthand";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 const CREATED = "2026-01-01T01:02:03.000Z";
@@ -182,7 +184,7 @@ describe("`.updatedAt()` admission", () => {
       id: s.string().id(),
       touchedAt: s.dateTime().updatedAt().schema(custom),
     });
-    const updateSpy = vi.spyOn(v, "shorthandUpdate");
+    const updateSpy = vi.spyOn(shorthand, "shorthandUpdate");
 
     try {
       const field = createSchemaRegistry({ lazyModel }).proxy.lazyModel.scalars

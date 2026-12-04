@@ -148,8 +148,7 @@ const createRootDependencyScenarios: Scenario<CreateRootDependencySchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError:
-      "Cannot connect relation 'parent': target record was not found.",
+    expectedError: "Cannot connect 'parent': target not found.",
     expected: { nodes: [] },
   },
   {
@@ -175,8 +174,7 @@ const createRootDependencyScenarios: Scenario<CreateRootDependencySchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError:
-      "create assigns conflicting values to column 'parentId' through relation 'parent'.",
+    expectedError: "create conflicts on 'parentId' via 'parent'.",
     expected: { nodes: [] },
   },
   {
@@ -607,8 +605,7 @@ const numericDependencyScenarios: Scenario<NumericDependencySchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError:
-      "Cannot update relation 'items': target record was not found",
+    expectedError: "Cannot update 'items': target not found",
     expected: {
       owners: [{ id: 1, name: "Owner" }],
       items: [],
@@ -663,8 +660,7 @@ const numericDependencyScenarios: Scenario<NumericDependencySchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError:
-      "Cannot update relation 'items': target record was not found",
+    expectedError: "Cannot update 'items': target not found",
     expected: {
       owners: [{ id: 1, name: "Owner" }],
       items: [{ id: 1, label: "free", ownerId: null }],
@@ -697,8 +693,7 @@ const numericDependencyScenarios: Scenario<NumericDependencySchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError:
-      "Cannot upsert relation 'items': target record was not found",
+    expectedError: "Cannot upsert 'items': target not found",
     expected: {
       owners: [{ id: 1, name: "Owner" }],
       items: [{ id: 1, label: "free", ownerId: null }],
@@ -728,7 +723,7 @@ const numericDependencyScenarios: Scenario<NumericDependencySchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError: "Unsupported to-one operation combination",
+    expectedError: "Invalid to-one ops",
     expected: {
       owners: [{ id: 1, name: "Owner" }],
       items: [],
@@ -758,7 +753,7 @@ const numericDependencyScenarios: Scenario<NumericDependencySchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError: "Unsupported to-one operation combination",
+    expectedError: "Invalid to-one ops",
     expected: {
       owners: [{ id: 1, name: "Owner" }],
       items: [],
@@ -786,7 +781,7 @@ const numericDependencyScenarios: Scenario<NumericDependencySchema>[] = [
         data: { items: { delete: { id: 1 }, set: [{ id: 1 }] } },
       }),
     expectReject: true,
-    expectedError: "Cannot set relation 'items': target record was not found.",
+    expectedError: "Cannot set 'items': target not found.",
     expected: {
       owners: [{ id: 1, name: "Owner" }],
       items: [{ id: 1, label: "before", ownerId: 1 }],
@@ -946,7 +941,7 @@ const numericDependencyScenarios: Scenario<NumericDependencySchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError: "Unsupported to-one operation combination",
+    expectedError: "Invalid to-one ops",
     expected: {
       owners: [{ id: 1, name: "Owner" }],
       items: [],

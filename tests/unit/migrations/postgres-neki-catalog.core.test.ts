@@ -165,7 +165,7 @@ describe("a catalog read the provider refuses names itself", () => {
       readPostgresDecision(producer, getMigrationDriver(producer), "TRUE")
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining("one row per control table"),
+      message: expect.stringContaining("must return 2 rows"),
     });
   });
 
@@ -212,7 +212,7 @@ describe("a catalog read the provider refuses names itself", () => {
   it("a refused control catalog read is named, not an unauthenticated estate", async () => {
     const producer = pgEstateDriver("public");
     producer.respond = (sql) =>
-      sql.includes("AS control(position, name)")
+      sql.includes("AS control(position,name)")
         ? Object.assign(new Error("unsupported type name: pg_class"), {
             code: "0A000",
           })
@@ -497,11 +497,11 @@ describe("where Neki needs a commit inside one transaction", () => {
     await expect(run).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
       message: expect.stringContaining(
-        "runs statement 2 (UPDATE) after statement 1 (ALTER TABLE)"
+        "stmt 2 (UPDATE) after stmt 1 (ALTER TABLE)"
       ),
       meta: {
         dialect: "postgresql",
-        feature: "data after schema change in one transaction",
+        feature: "data after DDL in one tx",
       },
     });
     expect(asked).toEqual([VERSION]);
@@ -512,7 +512,7 @@ describe("where Neki needs a commit inside one transaction", () => {
       ).run
     ).rejects.toMatchObject({
       message: expect.stringContaining("(NK316)"),
-      meta: { feature: "column change of a new relation in one transaction" },
+      meta: { feature: "column change on new relation in one tx" },
     });
   });
 
@@ -526,7 +526,7 @@ describe("where Neki needs a commit inside one transaction", () => {
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
       message: expect.stringContaining(
-        "statement 1 of this migration runs UPDATE after ALTER TABLE in one dispatch"
+        "stmt 1 (UPDATE) after ALTER TABLE in one dispatch"
       ),
       meta: { feature: "dependent statements in one dispatch" },
     });

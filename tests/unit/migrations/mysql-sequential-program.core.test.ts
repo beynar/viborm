@@ -241,10 +241,8 @@ function transactionMarkersIn(driver: RecordingDriver): string[] {
 }
 
 const CREATE_TABLE = /^CREATE TABLE/;
-const NO_ROLLBACK = "NOTHING was rolled back";
-const NO_CLAIM =
-  "makes no claim about whether the statement that failed took effect";
-const PARTIAL_COMMIT = "failed partway through";
+const NO_ROLLBACK = "not rolled back";
+const PARTIAL_COMMIT = "failed partway";
 
 function messageOf(failure: unknown): string {
   return failure instanceof Error ? failure.message : String(failure);
@@ -550,9 +548,7 @@ describe("MySQL live DDL runs in no transaction at all", () => {
       code: VibORMErrorCode.MIGRATION_PARTIAL_EFFECT,
     });
     expect(messageOf(failure)).toContain(PARTIAL_COMMIT);
-    expect(messageOf(failure)).toContain(
-      "The last statement that completed was: (none"
-    );
+    expect(messageOf(failure)).toContain("Last completed: (none).");
     expect(driver.statements).toContain(cleanup);
   });
 
@@ -756,7 +752,9 @@ describe("a failed MySQL program reports the boundary it reached", () => {
 
     const message = messageOf(failure);
     expect(message).toContain(NO_ROLLBACK);
-    expect(message).toContain(NO_CLAIM);
+    expect(message).toContain(
+      "Last completed: DROP TABLE IF EXISTS `alpha`.`ns_orgs`."
+    );
     expect(failure).toMatchObject({
       code: VibORMErrorCode.MIGRATION_PARTIAL_EFFECT,
     });

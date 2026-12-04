@@ -50,11 +50,7 @@ describe("ordered comparison on an enum", () => {
     const result = parse(roleFilter(), { [operator]: "admin" });
     const message = result.issues?.[0]?.message ?? "";
 
-    expect(message).toContain(`Filter operation '${operator}'`);
-    expect(message).toContain("PostgreSQL orders enum values");
-    // The reason, not just the verdict: a caller has to be able to tell this
-    // apart from a typo and know what to reach for instead.
-    expect(message).toContain("Use 'equals'/'in'");
+    expect(message).toBe(`Enum filter does not support '${operator}'.`);
   });
 
   test("equality operators still work", () => {

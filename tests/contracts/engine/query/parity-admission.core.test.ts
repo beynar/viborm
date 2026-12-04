@@ -162,7 +162,7 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
 
   test("an empty scalar filter is not a filter", () => {
     expect(() => compile("findMany", { where: { name: {} } })).toThrow(
-      "Filter must contain at least one operation."
+      "Filter requires an operation."
     );
   });
 
@@ -170,9 +170,9 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
     const c = client(dialectCase);
     await expect(
       c.author.updateMany({ where: { name: {} }, data: { name: "x" } })
-    ).rejects.toThrow("must contain at least one operation");
+    ).rejects.toThrow("Filter requires an operation.");
     await expect(c.author.deleteMany({ where: { name: {} } })).rejects.toThrow(
-      "must contain at least one operation"
+      "Filter requires an operation."
     );
     await c.$disconnect();
   });
@@ -186,12 +186,12 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
   test("a filter that is empty only after undefined members is empty (D-23)", () => {
     expect(() =>
       compile("findMany", { where: { name: { equals: undefined } } })
-    ).toThrow("must contain at least one operation");
+    ).toThrow("Filter requires an operation.");
   });
 
   test("`not: {}` is empty too (D-23)", () => {
     expect(() => compile("findMany", { where: { name: { not: {} } } })).toThrow(
-      "must contain at least one operation"
+      "Filter requires an operation."
     );
   });
 
@@ -226,18 +226,18 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
   test("a JSON filter carrying only a path fails closed", () => {
     expect(() =>
       compile("findMany", { where: { metadata: { path: ["status"] } } })
-    ).toThrow("must contain at least one operation");
+    ).toThrow("Filter requires an operation.");
   });
 
   test.each([
     ["status", "must start with '$'"],
-    ["$.", "an object key may not be empty"],
-    ["$.a.", "an object key may not be empty"],
-    ["$.*", "wildcards are not supported"],
-    ["$[last]", "not a non-negative integer array index"],
-    ["$.a[]", "not a non-negative integer array index"],
-    ["$.a[-1]", "not a non-negative integer array index"],
-    ["$[0", "an unclosed '['"],
+    ["$.", "empty key"],
+    ["$.a.", "empty key"],
+    ["$.*", "wildcards unsupported"],
+    ["$[last]", "invalid index '[last]'"],
+    ["$.a[]", "invalid index '[]'"],
+    ["$.a[-1]", "invalid index '[-1]'"],
+    ["$[0", "unclosed '['"],
     ["$status", "unexpected 's'"],
   ])("the path grammar refuses %s", (path, reason) => {
     expect(() =>
@@ -250,17 +250,17 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
       compile("findMany", {
         where: { metadata: { path: ['quoted"key'], equals: "x" } },
       })
-    ).toThrow("portable JSON path");
+    ).toThrow("JSON path cannot contain '\"' or '\\'.");
     expect(() =>
       compile("findMany", {
         where: { metadata: { path: ["back\\slash"], equals: "x" } },
       })
-    ).toThrow("portable JSON path");
+    ).toThrow("JSON path cannot contain '\"' or '\\'.");
     expect(() =>
       compile("findMany", {
         where: { metadata: { path: '$."a b"', equals: "x" } },
       })
-    ).toThrow("portable JSON path");
+    ).toThrow("JSON path cannot contain '\"' or '\\'.");
   });
 
   test("the string path form compiles to the array form's statement", () => {
@@ -280,12 +280,12 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
       compile("findMany", {
         where: { metadata: { mode: "insensitive", equals: "x" } },
       })
-    ).toThrow("mode: 'insensitive'");
+    ).toThrow("JSON mode 'insensitive'");
     expect(() =>
       compile("findMany", {
         where: { metadata: { mode: "insensitive", not: DbNull } },
       })
-    ).toThrow("mode: 'insensitive'");
+    ).toThrow("JSON mode 'insensitive'");
     // The positive control: a mode that governs something still compiles.
     expect(
       compile("findMany", {
@@ -297,7 +297,7 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
   test("groupBy admits one column set", () => {
     expect(compile("groupBy", { by: "category" })).toContain("GROUP BY");
     expect(() => compile("groupBy", { by: ["category", "category"] })).toThrow(
-      "GroupBy operation does not allow duplicate fields in 'by'"
+      "Duplicate groupBy 'by' field."
     );
   });
 
@@ -305,7 +305,7 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
     const c = client(dialectCase);
     await expect(
       c.counter.createMany({ data: [{}], skipDuplicates: true })
-    ).rejects.toThrow("no portable duplicate-only DEFAULT VALUES primitive");
+    ).rejects.toThrow("skipDuplicates requires an explicit scalar per row.");
     // The nested spelling is the one the physical owner never sees: a nested
     // `createMany` is expanded row by row into `create` records long before
     // any set-oriented statement exists.
@@ -316,7 +316,7 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
           slots: { createMany: { data: [{}], skipDuplicates: true } },
         },
       })
-    ).rejects.toThrow("no portable duplicate-only DEFAULT VALUES primitive");
+    ).rejects.toThrow("skipDuplicates requires an explicit scalar per row.");
     // DEFAULT VALUES is admitted; the completed write's affected count is its
     // answer, even when a provider or a trigger reports zero inserted rows.
     await expect(c.counter.createMany({ data: [{}] })).resolves.toEqual({
@@ -344,7 +344,7 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
           },
         },
       })
-    ).rejects.toThrow("no portable duplicate-only DEFAULT VALUES primitive");
+    ).rejects.toThrow("skipDuplicates requires an explicit scalar per row.");
     await expect(
       c.gallery.update({
         where: { id: "g1" },
@@ -358,7 +358,7 @@ describe.each(dialectCases)("$name admission refusals", (dialectCase) => {
           },
         },
       })
-    ).rejects.toThrow("no portable duplicate-only DEFAULT VALUES primitive");
+    ).rejects.toThrow("skipDuplicates requires an explicit scalar per row.");
     await c.$disconnect();
   });
 });

@@ -62,7 +62,9 @@ test("a foreign DECIMAL(10,2) column is misread without an error and is refused 
       syncLiveSchema(client, { dryRun: true })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.FEATURE_NOT_SUPPORTED,
-      message: expect.stringContaining("unmarked DECIMAL(10,2) storage"),
+      message: expect.stringContaining(
+        'Cannot adopt DECIMAL(10,2) on "product"."price" as fixed-decimal'
+      ),
     });
     // Documented gap: each stored integer reads as a scaled coefficient.
     const prices = await client.product.findMany({ orderBy: { id: "asc" } });

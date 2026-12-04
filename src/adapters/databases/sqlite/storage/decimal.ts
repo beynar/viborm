@@ -127,9 +127,7 @@ export function readSqliteDecimalConstraint(
       );
       if (descriptor === undefined) {
         throw new MigrationError(
-          `The stored definition carries a constraint named "${clause.name}", which is inside the namespace VibORM reserves for the fixed-decimal descriptor it writes itself, but it is not a constraint VibORM wrote. ` +
-            "A reserved constraint is the ONLY place a SQLite column's declared precision and scale survive — the storage class is INTEGER or TEXT at every domain — so reading this one as a descriptor would plan conversions between domains the schema never declared, and ignoring it would re-plan the same alteration on every push. " +
-            "Rename or drop the constraint, or restore the definition VibORM wrote for this column.",
+          `Constraint "${clause.name}" uses reserved fixed-decimal namespace with unrecognized definition.`,
           VibORMErrorCode.INVALID_INPUT,
           {
             meta: {
@@ -144,8 +142,7 @@ export function readSqliteDecimalConstraint(
       }
       if (found !== undefined) {
         throw new MigrationError(
-          `The stored definition carries more than one fixed-decimal descriptor for column "${column.name}": ${describeDecimalDomain(found)} and ${describeDecimalDomain(descriptor)}. ` +
-            "One physical column can have only one logical decimal domain, so introspection refuses the ambiguous reserved carriers instead of choosing one by order.",
+          `Column "${column.name}" has multiple fixed-decimal descriptors: ${describeDecimalDomain(found)} and ${describeDecimalDomain(descriptor)}.`,
           VibORMErrorCode.INVALID_INPUT,
           { meta: { column: column.name } }
         );

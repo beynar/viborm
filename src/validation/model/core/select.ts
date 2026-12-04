@@ -1,12 +1,26 @@
 // Select and include schema factories
 
 import type { AnyModel } from "@schema/model";
-import type { StringKeyOf } from "@schema/model/helper";
 import type { AnyRelation } from "@schema/relation";
 import type { ScalarState } from "@schema/scalars";
 import { viewFacts } from "@schema/view/facts";
 import { polymorphicAggregateRefusal } from "@validation/relations/aggregate";
-import v, { type V } from "../../primitives/v";
+import { array } from "../../primitives/array";
+import { boolean } from "../../primitives/boolean";
+import { enum_ } from "../../primitives/enum";
+import {
+  entriesFromObject,
+  lazyEntriesFromObject,
+} from "../../primitives/from-object";
+import { lazyRef } from "../../primitives/lazy";
+import { literal } from "../../primitives/literal";
+import { number } from "../../primitives/number";
+import { object } from "../../primitives/object";
+import { point } from "../../primitives/point";
+import { entriesFromKeys } from "../../primitives/record";
+import { coerce } from "../../primitives/transform";
+import { union } from "../../primitives/union";
+import type { V } from "../../primitives/v";
 import type { VibSchema } from "../../types";
 import { isRecord } from "../../value-guards";
 import type { ScalarSchemas } from "../index";
@@ -25,7 +39,6 @@ import {
  */
 type ModelStateOf<M extends AnyModel> = M["~"]["state"];
 type ModelScalars<M extends AnyModel> = ModelStateOf<M>["scalars"];
-type ModelScalarKey<M extends AnyModel> = StringKeyOf<ModelScalars<M>>;
 type ScalarStateOf<F> = F extends { "~": { state: infer S } }
   ? S extends ScalarState
     ? S
@@ -69,8 +82,8 @@ type PlainScalarKeys<M extends AnyModel> = Exclude<
   AnyVectorScalarKeys<M> | AnyPointScalarKeys<M>
 >;
 
-const scalarSelectSchema = v.boolean({ optional: true });
-const vectorDistanceMetricSchema = v.enum(["l2", "cosine"]);
+const scalarSelectSchema = boolean({ optional: true });
+const vectorDistanceMetricSchema = enum_(["l2", "cosine"]);
 
 // =============================================================================
 // _count SCHEMA (object form + Prisma's `_count: true` shorthand)
@@ -153,31 +166,28 @@ const getCountSchema = <F extends RelationSchemaBundle>(
   slots: ReadonlyMap<string, unknown>
 ): CountSchema<F> => {
   const countAllNames = toManyRelationNames(model, slots);
-  const relationEntries = v.fromObject<
-    F["relations"],
-    "countFilter",
-    { optional: true }
-  >(schemas.relations, "countFilter", { optional: true });
-  const polymorphicEntries = v.fromObject<
-    F["polymorphic"],
-    "countFilter",
-    { optional: true }
-  >(schemas.polymorphic, "countFilter", { optional: true });
 
-  return v.union([
-    // A fresh object per parse — the desugared value is handed to the engine
-    // and must never alias a schema-level singleton.
-    v.coerce(v.literal(true), (): { select: CountAllSelection } => {
+  return union([
+    coerce(literal(true), (): { select: CountAllSelection } => {
       const select: CountAllSelection = {};
       for (const name of countAllNames) {
         select[name] = true;
       }
       return { select };
     }),
-    v.object(
+    object(
       {
-        select: v.object(
-          { ...relationEntries.entries, ...polymorphicEntries.entries },
+        select: object(
+          {
+            ...entriesFromObject<F["relations"], "countFilter">(
+              schemas.relations,
+              "countFilter"
+            ),
+            ...entriesFromObject<F["polymorphic"], "countFilter">(
+              schemas.polymorphic,
+              "countFilter"
+            ),
+          },
           { optional: true }
         ),
       },
@@ -202,7 +212,7 @@ const requireAggregatedRelation = (
 ): string | undefined =>
   Object.keys(entries).length > 0
     ? undefined
-    : "'_aggregate' names at least one relation.";
+    : "'_aggregate' requires a relation.";
 
 /**
  * `_aggregate: { <relation>: { where?, _count?, _sum?, _avg?, _min?, _max? } }`:
@@ -219,23 +229,22 @@ export type RelationAggregatesSchema<F extends RelationSchemaBundle> = V.Object<
 const getRelationAggregatesSchema = <F extends RelationSchemaBundle>(
   schemas: F
 ): RelationAggregatesSchema<F> =>
-  v.object(
+  object(
     {
-      ...v.fromObject(schemas.relations, "aggregate", { optional: true })
-        .entries,
-      ...v.fromKeys(
+      ...entriesFromObject(schemas.relations, "aggregate"),
+      ...entriesFromKeys(
         Object.keys(schemas.polymorphic),
         polymorphicAggregateRefusal()
-      ).entries,
+      ),
     },
     { refuse: requireAggregatedRelation }
   ) as RelationAggregatesSchema<F>;
 
-export const vectorDistanceSelectSchema = v.object(
+export const vectorDistanceSelectSchema = object(
   {
-    _distance: v.object(
+    _distance: object(
       {
-        to: v.array(v.number()),
+        to: array(number()),
         metric: vectorDistanceMetricSchema,
       },
       { partial: false }
@@ -244,11 +253,11 @@ export const vectorDistanceSelectSchema = v.object(
   { partial: false }
 );
 
-export const pointDistanceSelectSchema = v.object(
+export const pointDistanceSelectSchema = object(
   {
-    _distance: v.object(
+    _distance: object(
       {
-        to: v.point(),
+        to: point(),
       },
       { partial: false }
     ),
@@ -256,12 +265,12 @@ export const pointDistanceSelectSchema = v.object(
   { partial: false }
 );
 
-const vectorScalarSelectSchema = v.union([
+const vectorScalarSelectSchema = union([
   scalarSelectSchema,
   vectorDistanceSelectSchema,
 ]);
 type VectorScalarSelectSchema = typeof vectorScalarSelectSchema;
-const pointScalarSelectSchema = v.union([
+const pointScalarSelectSchema = union([
   scalarSelectSchema,
   pointDistanceSelectSchema,
 ]);
@@ -286,7 +295,7 @@ const requireSelectedField = (
       : selects(value)
   )
     ? undefined
-    : "select needs at least one truthy value; leave it out to return the default row.";
+    : "select requires at least one truthy field.";
 
 /** The refusal every written `select` carries ({@link requireSelectedField}). */
 type SelectRefusal = { readonly refuse: typeof requireSelectedField };
@@ -308,44 +317,23 @@ export type SelectSchema<
 
 /** The scalar half of a select schema, shared by both factories below. */
 const getScalarSelectEntries = <M extends AnyModel>(model: M) => {
-  // Scalar fields: boolean selection, plus vector-only computed distance select
-  const vectorScalarKeys: VectorScalarKeys<M>[] = [];
-  const pointScalarKeys: PointScalarKeys<M>[] = [];
-  const plainScalarKeys: PlainScalarKeys<M>[] = [];
-
-  const scalarKeys = projectableScalarNames(model) as ModelScalarKey<M>[];
-  for (const fieldName of scalarKeys) {
-    const scalar = model["~"].state.scalars[fieldName];
-    if (scalar["~"].state.type === "vector") {
-      vectorScalarKeys.push(fieldName as VectorScalarKeys<M>);
-      continue;
-    }
-    if (scalar["~"].state.type === "point") {
-      pointScalarKeys.push(fieldName as PointScalarKeys<M>);
-      continue;
-    }
-    plainScalarKeys.push(fieldName as PlainScalarKeys<M>);
+  const entries: Record<string, VibSchema<any, any>> = {};
+  const scalars = model["~"].state.scalars;
+  for (const fieldName of projectableScalarNames(model)) {
+    const type = scalars[fieldName]!["~"].state.type;
+    entries[fieldName] =
+      type === "vector"
+        ? vectorScalarSelectSchema
+        : type === "point"
+          ? pointScalarSelectSchema
+          : scalarSelectSchema;
   }
-
-  const scalarEntries = v.fromKeys<
+  return entries as V.FromKeys<
     PlainScalarKeys<M>[],
     typeof scalarSelectSchema
-  >(plainScalarKeys, scalarSelectSchema);
-  const vectorEntries = v.fromKeys<
-    VectorScalarKeys<M>[],
-    typeof vectorScalarSelectSchema
-  >(vectorScalarKeys, vectorScalarSelectSchema);
-
-  const pointEntries = v.fromKeys<
-    PointScalarKeys<M>[],
-    typeof pointScalarSelectSchema
-  >(pointScalarKeys, pointScalarSelectSchema);
-
-  return {
-    ...scalarEntries.entries,
-    ...vectorEntries.entries,
-    ...pointEntries.entries,
-  };
+  >["entries"] &
+    V.FromKeys<VectorScalarKeys<M>[], VectorScalarSelectSchema>["entries"] &
+    V.FromKeys<PointScalarKeys<M>[], PointScalarSelectSchema>["entries"];
 };
 
 /**
@@ -404,9 +392,8 @@ export const getThroughSelectSchema = <M extends AnyModel>(
   model: M
 ): ThroughSelectSchema<M> => {
   const names = projectableScalarNames(model);
-  return v.union([
-    // Fresh per parse: the engine must never hold a schema-level singleton.
-    v.coerce(v.boolean(), (value: boolean) =>
+  return union([
+    coerce(boolean(), (value: boolean) =>
       value
         ? {
             select: Object.fromEntries(
@@ -415,11 +402,13 @@ export const getThroughSelectSchema = <M extends AnyModel>(
           }
         : (false as const)
     ),
-    v.object(
+    object(
       {
-        select: v.object(
-          v.fromKeys(names as ProjectableScalarKeys<M>[], scalarSelectSchema)
-            .entries,
+        select: object(
+          entriesFromKeys(
+            names as ProjectableScalarKeys<M>[],
+            scalarSelectSchema
+          ),
           { refuse: requireSelectedField }
         ),
       },
@@ -428,14 +417,8 @@ export const getThroughSelectSchema = <M extends AnyModel>(
   ]) as never;
 };
 
-/**
- * What a written `select` or `include` is provided under: `$` and the
- * model's name, which no create of the model shares, so a key a chain
- * projects (`parseProviding`) is added to a projection and never to data.
- */
 const projection = (model: AnyModel) => `$${model["~"].names.ts}`;
 
-/** A written `select` refuses a key it does not declare, unless the parse adds it. */
 const selectOptions = (model: AnyModel) => ({
   refuse: requireSelectedField,
   provides: projection(model),
@@ -444,7 +427,16 @@ const selectOptions = (model: AnyModel) => ({
 export const getScalarSelectSchema = <M extends AnyModel>(
   model: M
 ): ScalarSelectSchema<M> =>
-  v.object(getScalarSelectEntries(model), selectOptions(model));
+  object(getScalarSelectEntries(model), selectOptions(model));
+
+const projectionStats = <M extends AnyModel, F extends RelationSchemaBundle>(
+  model: M,
+  schemas: F,
+  slots: ReadonlyMap<string, unknown>
+) => ({
+  _count: lazyRef(() => getCountSchema(model, schemas, slots)),
+  _aggregate: lazyRef(() => getRelationAggregatesSchema(schemas)),
+});
 
 export const getSelectSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
   model: M,
@@ -453,31 +445,25 @@ export const getSelectSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
 ): SelectSchema<M, F> => {
   const scalarEntries = getScalarSelectEntries(model);
 
-  // Relations: use relation's select schema (supports boolean or nested)
-  const relationEntries = v.fromObject<F["relations"], "select">(
+  const relationEntries = lazyEntriesFromObject<F["relations"], "select">(
     fieldSchemas.relations,
     "select"
   );
-  const polymorphicEntries = v.fromObject<F["polymorphic"], "select">(
+  const polymorphicEntries = lazyEntriesFromObject<F["polymorphic"], "select">(
     fieldSchemas.polymorphic,
     "select"
   );
 
-  return v.object(
+  return object(
     {
       ...scalarEntries,
-      ...relationEntries.entries,
-      ...polymorphicEntries.entries,
-      // Accepts `true` (count every to-many relation) or the explicit
-      // { select: { <relation>: true | { where } } } object.
-      _count: getCountSchema(model, fieldSchemas, slots),
-      _aggregate: getRelationAggregatesSchema(fieldSchemas),
-      // A view's JSON columns, each whole, by a boolean: frozen documents
-      // take no nested arguments. Last, so a column named `_count` is one.
-      ...v.fromKeys<ViewDocumentKeys<M>[], typeof scalarSelectSchema>(
+      ...relationEntries,
+      ...polymorphicEntries,
+      ...projectionStats(model, fieldSchemas, slots),
+      ...entriesFromKeys<ViewDocumentKeys<M>[], typeof scalarSelectSchema>(
         (viewFacts(model)?.documents ?? []) as ViewDocumentKeys<M>[],
         scalarSelectSchema
-      ).entries,
+      ),
     },
     selectOptions(model)
   );
@@ -519,39 +505,27 @@ export const getIncludeSchema = <
   slots: ReadonlyMap<string, unknown>
 ): IncludeSchema<M, F> => {
   // Relations: use relation's include schema (supports boolean or nested with where/orderBy/etc.)
-  const relationEntries = v.fromObject<
-    F["relations"],
-    "include",
-    { optional: true }
-  >(schemas.relations, "include", {
-    optional: true,
-  });
-  const polymorphicEntries = v.fromObject<
-    F["polymorphic"],
-    "include",
-    { optional: true }
-  >(schemas.polymorphic, "include", {
-    optional: true,
-  });
+  const relationEntries = lazyEntriesFromObject<F["relations"], "include">(
+    schemas.relations,
+    "include"
+  );
+  const polymorphicEntries = lazyEntriesFromObject<F["polymorphic"], "include">(
+    schemas.polymorphic,
+    "include"
+  );
 
   const options = { provides: projection(model) };
-  return v.object(
+  return object(
     {
-      ...relationEntries.entries,
-      ...polymorphicEntries.entries,
-      // Prisma supports `_count` under include as well as select — both the
-      // `true` shorthand and the explicit object; mirror the select-schema
-      // entry (the query engine already builds _count in include position).
-      _count: getCountSchema(model, schemas, slots),
-      _aggregate: getRelationAggregatesSchema(schemas),
-      // A view's stored `_count` or `_aggregate` is a column, which counts
-      // nothing at read time: read whole by a boolean, as `select` reads it.
-      ...v.fromKeys(
+      ...relationEntries,
+      ...polymorphicEntries,
+      ...projectionStats(model, schemas, slots),
+      ...entriesFromKeys(
         (viewFacts(model)?.documents ?? []).filter((name) =>
           STORED_COUNTS.includes(name)
         ) as Extract<ViewDocumentKeys<M>, StoredCounts>[],
         scalarSelectSchema
-      ).entries,
+      ),
     },
     options
   );

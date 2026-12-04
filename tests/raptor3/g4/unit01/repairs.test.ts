@@ -19,9 +19,8 @@ import { differential, seedAuthor, seedPost, type World } from "./world";
  */
 
 const DISTANCE_SELECT_UNSUPPORTED =
-  /point\.distance select is not supported\. GeoPoint distance is not supported by this provider\./;
-const ONE_DISTANCE_FIELD =
-  /Distance select supports only one _distance field per select\./;
+  /point\.distance select is not supported\. GeoPoint distance unsupported\./;
+const ONE_DISTANCE_FIELD = /Only one _distance per select\./;
 const ST_X = /ST_X/;
 const AS_DISTANCE = /AS "_distance"/;
 const AS_AT = /AS "at"/;

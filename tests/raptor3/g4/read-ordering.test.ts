@@ -1,3 +1,4 @@
+// biome-ignore-all lint/performance/useTopLevelRegex: a regex in a test runs a handful of times.
 /**
  * G4 C01 fixed witnesses — inventory family B ordering, Q-O01…Q-O04 and RF-07.
  *
@@ -195,7 +196,7 @@ describe("G4 C01 distance ordering (Q-O02)", () => {
       },
       {
         name: "FeatureNotSupportedError",
-        message: /GeoPoint distance is not supported by this provider/,
+        message: /GeoPoint distance unsupported/,
       }
     );
   });

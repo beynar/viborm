@@ -42,27 +42,25 @@ const foreignToken = createModelFieldRefs("user", schema.user);
  */
 const postToken = createModelFieldRefs("post", schema.post);
 
-const CROSS_MODEL_REFUSAL =
-  /Field reference 'user\.name' cannot be used while filtering 'post'/;
+const CROSS_MODEL_REFUSAL = /Field ref 'user\.name' must target 'post'\./;
 const WRONG_TYPE_REFUSAL =
-  /Field reference 'post\.views' is of type 'int', but a 'string' operand is required here/;
+  /Field reference 'post\.views' has type 'int', expected 'string'\./;
 const HAVING_REFUSAL = /is not supported in 'having'/;
 const JSON_FILTER_REFUSAL =
   /Field reference 'post\.payload' is not supported in a JSON filter operand/;
 const JSON_DATA_REFUSAL =
   /Field reference 'post\.payload' is not supported in JSON write data/;
 const DECIMAL_DOMAIN_REFUSAL =
-  /Field reference 'rate' cannot be compared with 'fee' on 'post': 'fee' is decimal\(12,2\) and 'rate' is decimal\(12,4\)/;
+  /Field ref 'rate' on 'post' decimal\(12,4\) != 'fee' decimal\(12,2\)\./;
 /** Two values of one compact domain, and its prefix is in neither column. */
 const TOKEN_A = "tok-a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
 const TOKEN_B = "tok-b1ffcd88-8d0a-4bf7-aa5c-5aa8ac270b22";
 
 const ID_STORAGE_REFUSAL =
-  /Field reference 'slug' cannot be compared with 'token' on 'post': 'token' is a uuid value prefixed 'tok-', stored as/;
+  /'token' \(a uuid value prefixed 'tok-' \(.*\)\) incompatible with 'slug' \(plain string\)\./;
 const ID_STORAGE_REFUSAL_REVERSED =
-  /Field reference 'token' cannot be compared with 'slug' on 'post': 'slug' is plain string text/;
-const ENUM_ORDER_REFUSAL =
-  /is not supported on an enum field: PostgreSQL orders enum values by their declaration order/;
+  /'slug' \(plain string\) incompatible with 'token' \(a uuid value prefixed 'tok-' \(.*\)\)\./;
+const ENUM_ORDER_REFUSAL = /Enum filter does not support/;
 
 export interface FieldReferenceBehaviorOptions {
   driverName: string;

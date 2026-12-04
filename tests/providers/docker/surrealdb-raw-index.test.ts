@@ -215,7 +215,7 @@ describe.skipIf(!surrealUrl)("SurrealDB raw indexes", () => {
       await expect(createMigrationClient(client).push()).rejects.toMatchObject({
         code: VibORMErrorCode.MIGRATION_INVALID_STATE,
         message: expect.stringContaining(
-          'table "surreal_raw_documents" carries a comment VibORM did not write'
+          'SurrealDB table "surreal_raw_documents" has a non-JSON comment'
         ),
       });
     } finally {

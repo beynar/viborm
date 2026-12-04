@@ -68,7 +68,7 @@ export type ToOneUpdateForm = "bare" | "envelope" | "ambiguous";
  * taxonomy.
  */
 export const AMBIGUOUS_TO_ONE_UPDATE =
-  "Ambiguous to-one nested `update`: `{ data: … }` reads both as the `{ where?, data }` envelope and as bare update data for this target's own `data` field. Spell the envelope out — `update: { where: {}, data: { … } }` updates the target's fields (put a filter in `where` to make it conditional), and `update: { where: {}, data: { data: … } }` writes its `data` field." as const;
+  "Ambiguous update: target has 'data'; wrap in { where: {}, data }." as const;
 
 /**
  * Decide which spelling a to-one `update` payload is, from the USER's payload.

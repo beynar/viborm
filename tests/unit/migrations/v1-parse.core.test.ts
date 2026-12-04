@@ -709,9 +709,7 @@ describe("migration v1 hostile parsers", () => {
       expect(() => target(hostile)).toThrowError(
         expect.objectContaining({
           code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-          message: expect.stringContaining(
-            "target.tables must be a sorted, unique array of physical table names"
-          ),
+          message: expect.stringContaining("target.tables invalid"),
         })
       );
     }
@@ -984,7 +982,7 @@ describe("migration v1 hostile parsers", () => {
     expect(approving("legacyRef")).not.toThrow();
     expect(approving(null)).not.toThrow();
     expect(approving("")).toThrow(
-      "state.parents[0].approvals[0].column must be a non-empty string or null"
+      "state.parents[0].approvals[0].column invalid"
     );
   });
 });

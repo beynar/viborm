@@ -65,7 +65,7 @@ describe("foreign-key definition rules", () => {
         .fields("tenantId", "authorId")
         // @ts-expect-error §11.1.8: `.references(...)` is equal-arity.
         .references("id")
-    ).toThrow("pairs them positionally");
+    ).toThrow("`.references()` has 1 field(s), expected 2");
   });
 
   it("accepts SET NULL when every owned FK is nullable", () => {

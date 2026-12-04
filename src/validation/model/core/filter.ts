@@ -1,10 +1,11 @@
 import type { AnyModel } from "@schema/model";
+import { fromObject } from "@validation/primitives/from-object";
 import {
   type NonNullableSchema,
   nonNullable,
 } from "@validation/primitives/non-nullable";
-import type { ObjectSchema } from "@validation/primitives/object";
-import v, { type V } from "../../primitives/v";
+import { type ObjectSchema, object } from "@validation/primitives/object";
+import type { V } from "../../primitives/v";
 import type { VibSchema } from "../../types";
 import type { ScalarSchemas } from "../index";
 
@@ -14,42 +15,16 @@ type UniqueScalarSchemas<M extends AnyModel, F extends ScalarSchemas<M>> = Pick<
   Extract<keyof F["scalars"], keyof ModelStateOf<M>["uniques"]>
 >;
 
-const getUniqueScalarSchemas = <M extends AnyModel, F extends ScalarSchemas<M>>(
-  model: M,
-  fieldSchemas: F
-): UniqueScalarSchemas<M, F> => {
-  const uniqueSchemas: Record<PropertyKey, unknown> = {};
-  for (const key of Object.keys(model["~"].state.uniques) as Array<
-    keyof F["scalars"]
-  >) {
-    const schema = fieldSchemas.scalars[key];
-    if (schema) {
-      uniqueSchemas[key] = schema;
-    }
-  }
-  return uniqueSchemas as unknown as UniqueScalarSchemas<M, F>;
-};
-
 export type ScalarFilterSchema<
   M extends AnyModel,
   F extends ScalarSchemas<M>,
 > = V.FromObject<F["scalars"], "filter">;
 export const getScalarFilter = <M extends AnyModel, F extends ScalarSchemas<M>>(
   fieldSchemas: F
-): ScalarFilterSchema<M, F> => {
-  return v.fromObject(fieldSchemas.scalars, "filter");
-};
+): ScalarFilterSchema<M, F> => fromObject(fieldSchemas.scalars, "filter");
 
-/**
- * A unique selector cannot be `null`: a unique index admits any number of
- * NULLs, so `{ code: null }` names no single row, and `update` / `delete`
- * by it wrote every row holding the NULL. Every member of a unique selector
- * is its field's value schema without `null` (Prisma refuses it the same).
- */
-export const UNIQUE_NULL_REFUSAL =
-  "A unique selector cannot be null: a unique index holds any number of nulls, so null names no single row.";
+export const UNIQUE_NULL_REFUSAL = "A unique selector cannot be null.";
 
-/** A field's value schema in a unique selector: never `null`. */
 type UniqueMember<S> = S extends {
   readonly base: infer Base extends VibSchema<any, any>;
 }
@@ -72,11 +47,11 @@ export const getUniqueFilter = <M extends AnyModel, F extends ScalarSchemas<M>>(
   fieldSchemas: F
 ): UniqueFilterSchema<M, F> => {
   const members: Record<string, VibSchema<any, any>> = {};
-  for (const [key, schema] of Object.entries(
-    getUniqueScalarSchemas(model, fieldSchemas)
-  ))
-    members[key] = uniqueMember((schema as { base: VibSchema<any, any> }).base);
-  return v.object(members) as UniqueFilterSchema<M, F>;
+  for (const key of Object.keys(model["~"].state.uniques)) {
+    const schema = fieldSchemas.scalars[key];
+    if (schema) members[key] = uniqueMember(schema.base);
+  }
+  return object(members) as UniqueFilterSchema<M, F>;
 };
 
 export type RelationFilterSchema<
@@ -89,9 +64,7 @@ export const getRelationFilter = <
   F extends ScalarSchemas<M>,
 >(
   fieldSchemas: F
-): RelationFilterSchema<M, F> => {
-  return v.fromObject(fieldSchemas.relations, "filter");
-};
+): RelationFilterSchema<M, F> => fromObject(fieldSchemas.relations, "filter");
 
 /**
  * Build compound constraint filter schema
@@ -151,27 +124,17 @@ type CompoundSelectorSchema = V.Object<
   { readonly partial: false }
 >;
 
-const compoundSelector = (
-  declared: ObjectSchema<Record<string, V.Schema>>,
-  scalars: CompoundMemberSources
-): CompoundSelectorSchema => {
-  const members: Record<string, V.Schema> = {};
-  for (const field of Object.keys(declared.entries)) {
-    // Every member IS a model scalar: `Model.id([...])` refuses a name that is
-    // not one, and the registry builds one schema per model scalar. There is
-    // no absent case to fall back for.
-    members[field] = uniqueMember(scalars[field]!.base);
-  }
-  return v.object(members, { partial: false });
-};
-
 const compoundSelectors = (
   declared: Record<string, ObjectSchema<Record<string, V.Schema>>> | undefined,
   scalars: CompoundMemberSources
 ): Record<string, CompoundSelectorSchema> => {
   const selectors: Record<string, CompoundSelectorSchema> = {};
   for (const [name, entry] of Object.entries(declared ?? {})) {
-    selectors[name] = compoundSelector(entry, scalars);
+    const members: Record<string, V.Schema> = {};
+    for (const field of Object.keys(entry.entries)) {
+      members[field] = uniqueMember(scalars[field]!.base);
+    }
+    selectors[name] = object(members, { partial: false });
   }
   return selectors;
 };
@@ -185,10 +148,10 @@ export const getCompoundConstraintFilter = <
 ): CompoundConstraintFilterSchema<M> => {
   const state = model["~"].state;
   if (!(state.compoundUniques || state.compoundId)) {
-    return v.object({}) as CompoundConstraintFilterSchema<M>;
+    return object({}) as CompoundConstraintFilterSchema<M>;
   }
   const scalars = fieldSchemas.scalars as CompoundMemberSources;
-  return v.object({
+  return object({
     ...compoundSelectors(state.compoundUniques, scalars),
     ...compoundSelectors(state.compoundId, scalars),
   }) as CompoundConstraintFilterSchema<M>;
@@ -206,9 +169,9 @@ export const getCompoundIdFilter = <
 ): CompoundIdFilterSchema<M> => {
   const state = model["~"].state;
   if (!state.compoundId) {
-    return v.object({}) as CompoundIdFilterSchema<M>;
+    return object({}) as CompoundIdFilterSchema<M>;
   }
-  return v.object(
+  return object(
     compoundSelectors(state.compoundId, fieldSchemas.scalars)
   ) as CompoundIdFilterSchema<M>;
 };

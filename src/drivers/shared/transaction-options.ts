@@ -145,14 +145,10 @@ function refuseTransactionOption(
   reason: string,
   context: TransactionOptionContext
 ): UnsupportedOperationError {
+  const method = methodForForm(context.form);
   return new UnsupportedOperationError(
-    `Driver "${context.driverName}" cannot honor the "${option}" transaction option on ${methodForForm(context.form)}: ${reason}`,
-    {
-      meta: {
-        driver: context.driverName,
-        method: methodForForm(context.form),
-      },
-    }
+    `Driver "${context.driverName}" unsupported "${option}" on ${method}: ${reason}`,
+    { meta: { driver: context.driverName, method } }
   );
 }
 
@@ -161,13 +157,7 @@ export function transactionTimeoutError(
   timeoutMs: number,
   context: TransactionOptionContext
 ): TransactionError {
-  return new TransactionError(
-    `Transaction on driver "${context.driverName}" exceeded its timeout of ${timeoutMs}ms and was rolled back.`,
-    {
-      code: VibORMErrorCode.TRANSACTION_TIMEOUT,
-      meta: { driver: context.driverName, method: methodForForm(context.form) },
-    }
-  );
+  return txTimeoutError("timeout", timeoutMs, context);
 }
 
 /** A transaction that never started because it outwaited its `maxWait`. */
@@ -175,8 +165,16 @@ export function transactionMaxWaitError(
   maxWaitMs: number,
   context: TransactionOptionContext
 ): TransactionError {
+  return txTimeoutError("maxWait", maxWaitMs, context);
+}
+
+function txTimeoutError(
+  kind: string,
+  ms: number,
+  context: TransactionOptionContext
+): TransactionError {
   return new TransactionError(
-    `Transaction on driver "${context.driverName}" waited longer than maxWait (${maxWaitMs}ms) for a transaction slot and never started.`,
+    `Transaction "${context.driverName}" exceeded ${kind} (${ms}ms).`,
     {
       code: VibORMErrorCode.TRANSACTION_TIMEOUT,
       meta: { driver: context.driverName, method: methodForForm(context.form) },
@@ -193,47 +191,30 @@ function readDurationOption(
   context: TransactionOptionContext
 ): number {
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
-    throw invalidTransactionOptions(
-      `Transaction option "${option}" must be a positive finite number of milliseconds.`,
-      context
-    );
+    throw invalidTransactionOptions(`"${option}" must be > 0.`, context);
   }
   return raw;
 }
 
-/**
- * Validate the raw second argument of `$transaction`. Unknown keys are rejected
- * rather than dropped: a misspelled option must never look like it took effect.
- */
 export function parseTransactionOptions(
   raw: unknown,
   context: TransactionOptionContext
 ): TransactionOptions | undefined {
   if (raw === undefined) return undefined;
   if (!isRecord(raw)) {
-    throw invalidTransactionOptions(
-      "Transaction options must be an object.",
-      context
-    );
+    throw invalidTransactionOptions("Expected options object.", context);
   }
 
   const allowed =
     context.form === "batch"
       ? ["isolationLevel"]
       : ["isolationLevel", "timeout", "maxWait"];
-  // `Reflect.ownKeys`, not `Object.keys`: a symbol-keyed property is still
-  // something the caller put there, and dropping it silently would be exactly
-  // the accept-and-ignore this boundary exists to prevent.
   for (const key of Reflect.ownKeys(raw)) {
     if (typeof key === "string" && allowed.includes(key)) continue;
-    if (context.form === "batch" && (key === "timeout" || key === "maxWait")) {
-      throw invalidTransactionOptions(
-        `Transaction option "${key}" is not available on $transaction([...]): an array of operations has no interactive window to bound. Use the callback form.`,
-        context
-      );
-    }
     throw invalidTransactionOptions(
-      `Unknown transaction option "${String(key)}". Supported options are ${allowed.map((name) => `"${name}"`).join(", ")}.`,
+      context.form === "batch" && (key === "timeout" || key === "maxWait")
+        ? `"${key}" invalid on batch.`
+        : `Unknown option "${String(key)}".`,
       context
     );
   }
@@ -242,18 +223,16 @@ export function parseTransactionOptions(
   if (raw.isolationLevel !== undefined) {
     if (!isIsolationLevel(raw.isolationLevel)) {
       throw invalidTransactionOptions(
-        `Unknown isolation level ${JSON.stringify(raw.isolationLevel)}. Supported levels are ${TRANSACTION_ISOLATION_LEVELS.map((level) => `"${level}"`).join(", ")}.`,
+        `Unknown isolationLevel ${JSON.stringify(raw.isolationLevel)}.`,
         context
       );
     }
     options.isolationLevel = raw.isolationLevel;
   }
-  if (raw.timeout !== undefined) {
+  if (raw.timeout !== undefined)
     options.timeout = readDurationOption(raw.timeout, "timeout", context);
-  }
-  if (raw.maxWait !== undefined) {
+  if (raw.maxWait !== undefined)
     options.maxWait = readDurationOption(raw.maxWait, "maxWait", context);
-  }
   return options;
 }
 
@@ -299,14 +278,13 @@ function resolveIsolationLevel(
         return { placement: support.isolationLevel };
       throw refuseTransactionOption(
         "isolationLevel",
-        `${level} is not available — ${support.isolationLevelReason ?? "this driver offers Serializable only"}.`,
+        `${level} is not available: ${support.isolationLevelReason ?? "Serializable only"}.`,
         context
       );
     default:
       throw refuseTransactionOption(
         "isolationLevel",
-        support.isolationLevelReason ??
-          "this driver does not open a transaction that can be configured",
+        support.isolationLevelReason ?? "no configurable transaction",
         context
       );
   }
@@ -322,65 +300,51 @@ export function resolveTransactionPlan(
   context: TransactionOptionContext
 ): TransactionPlan | undefined {
   if (!options) return undefined;
+  const { isolationLevel, timeout, maxWait } = options;
   if (
-    options.isolationLevel === undefined &&
-    options.timeout === undefined &&
-    options.maxWait === undefined
-  ) {
+    isolationLevel === undefined &&
+    timeout === undefined &&
+    maxWait === undefined
+  )
     return undefined;
-  }
 
-  let placement: IsolationLevelPlacement = "unsupported";
-  let statement: string | undefined;
-  if (options.isolationLevel !== undefined) {
-    const resolved = resolveIsolationLevel(
-      options.isolationLevel,
-      support,
-      context
-    );
-    placement = resolved.placement;
-    statement = resolved.statement;
-  }
+  const iso =
+    isolationLevel !== undefined
+      ? resolveIsolationLevel(isolationLevel, support, context)
+      : undefined;
+  const placement: IsolationLevelPlacement = iso?.placement ?? "unsupported";
 
-  if (options.timeout !== undefined && !support.timeout) {
+  if (timeout !== undefined && !support.timeout) {
     throw refuseTransactionOption(
       "timeout",
-      support.timeoutReason ??
-        "this driver does not run an interactive callback that could be interrupted",
+      support.timeoutReason ?? "no interactive callback",
       context
     );
   }
-
-  if (options.maxWait !== undefined && support.maxWait === "unsupported") {
+  if (maxWait !== undefined && support.maxWait === "unsupported") {
     throw refuseTransactionOption(
       "maxWait",
-      support.maxWaitReason ??
-        "this driver has no transaction-slot wait that VibORM can bound",
+      support.maxWaitReason ?? "no boundable slot wait",
       context
     );
   }
 
-  const driverOptions: {
-    isolationLevel?: TransactionIsolationLevel;
-    maxWaitMs?: number;
-  } = {};
-  if (placement === "pre-begin" && options.isolationLevel !== undefined) {
-    driverOptions.isolationLevel = options.isolationLevel;
-  }
-  if (support.maxWait === "acquisition" && options.maxWait !== undefined) {
-    driverOptions.maxWaitMs = options.maxWait;
-  }
-
+  const driverOptions: DriverTransactionOptions = {
+    ...(placement === "pre-begin" && isolationLevel !== undefined
+      ? { isolationLevel }
+      : {}),
+    ...(support.maxWait === "acquisition" && maxWait !== undefined
+      ? { maxWaitMs: maxWait }
+      : {}),
+  };
   return {
-    ...(options.isolationLevel === undefined
-      ? {}
-      : { isolationLevel: options.isolationLevel }),
-    ...(statement === undefined ? {} : { isolationStatement: statement }),
     isolationPlacement: placement,
-    ...(options.timeout === undefined ? {} : { timeoutMs: options.timeout }),
-    ...(options.maxWait === undefined ? {} : { maxWaitMs: options.maxWait }),
     maxWaitMode: support.maxWait,
-    ...(Object.keys(driverOptions).length === 0 ? {} : { driverOptions }),
+    ...(isolationLevel !== undefined && { isolationLevel }),
+    ...(iso?.statement !== undefined && { isolationStatement: iso.statement }),
+    ...(timeout !== undefined && { timeoutMs: timeout }),
+    ...(maxWait !== undefined && { maxWaitMs: maxWait }),
+    ...(Object.keys(driverOptions).length > 0 && { driverOptions }),
   };
 }
 

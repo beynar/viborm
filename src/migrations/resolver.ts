@@ -82,8 +82,7 @@ export function validateResolveResult(
         ? "null"
         : typeof result;
   throw new MigrationError(
-    `The resolve callback returned an invalid resolution result ${received} for a ${expected} change. ` +
-      "Return one of the methods on the exact change object that was supplied; a result for another change kind cannot authorize this migration.",
+    `Invalid resolution ${received} for ${expected} change; use change helper method.`,
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     {
       meta: {
@@ -377,12 +376,11 @@ export async function approveDestructiveOperations(
   );
   if (!resolve && changes.length > 0) {
     throw new MigrationError(
-      `Destructive changes need an approval:\n${changes.map((change) => `- ${change.description}`).join("\n")}\n\n` +
-        "Pass a resolve callback that returns change.proceed() or change.reject() for each one.",
+      `Destructive changes need approval:\n${changes.map((change) => `- ${change.description}`).join("\n")}\n\nPass resolve returning change.proceed() or change.reject().`,
       VibORMErrorCode.MIGRATION_CONSENT_REQUIRED,
       {
         meta: {
-          hint: "Review the changes, then pass a resolve callback (generate() or down()) that approves them with change.proceed(); for the CLI, set migrations.resolve in viborm.config.ts.",
+          hint: "Pass resolve returning change.proceed().",
         },
       }
     );
@@ -568,7 +566,7 @@ export function refuseUnusedDecisions(
   use.used.clear();
   if (unused.length > 0) {
     refuseDecision(
-      `These decisions match no change of the plan (an unknown table or column, or nothing to decide): ${JSON.stringify(unused)}`
+      `Unused decisions match no change: ${JSON.stringify(unused)}`
     );
   }
 }

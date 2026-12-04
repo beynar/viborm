@@ -175,8 +175,8 @@ const selfMembershipScenarios: ScenarioDefinition[] = cases.map((id) => ({
         assert.equal(
           failure.message,
           disconnect
-            ? "Cannot upsert relation 'children': target record was not found for this parent."
-            : "Nested operation 'upsert' on relation 'parent' depends on an earlier 'connect' membership write in the same nested write. Split these operations into separate queries."
+            ? "Cannot upsert 'children': target not found for parent."
+            : "Nested 'upsert' on 'parent' depends on 'connect' (membership)."
         );
         // dependency/overlap are not in the public diagnostic disclosure set;
         // the correlated refusal names its relation and nothing else.

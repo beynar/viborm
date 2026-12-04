@@ -33,8 +33,8 @@ interface FakeSession {
   readonly id: string;
 }
 
-const NO_SESSION = /No session can be reserved through this driver/;
-const NO_QUEUE_WAIT = /pinned session holds the connection queue/;
+const NO_SESSION = /No interactive session available on this driver/;
+const NO_QUEUE_WAIT = /pinned session holds connection queue/;
 
 const QUEUE_SUPPORT: TransactionOptionSupport = {
   isolationLevel: "unsupported",

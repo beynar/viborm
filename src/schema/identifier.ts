@@ -67,45 +67,30 @@ export function normalizeNamespace(
   value: unknown,
   dialect: NamespaceDialect
 ): string {
-  if (typeof value !== "string") {
-    refuseNamespace(
-      dialect,
-      `must be a string; received type "${typeof value}"`
-    );
-  }
+  if (typeof value !== "string")
+    refuseNamespace(dialect, `must be a string (got "${typeof value}")`);
   const limit = NAMESPACE_LENGTH_LIMIT[dialect];
-  if (value.length > limit) {
+  if (value.length > limit)
+    refuseNamespace(dialect, `exceeds ${limit} chars (${value.length})`);
+  if (!VALID_SCHEMA_IDENTIFIER.test(value))
+    refuseNamespace(dialect, `invalid identifier ${JSON.stringify(value)}`);
+  if (OBJECT_PROTOTYPE_PROPERTY_NAMES.has(value))
     refuseNamespace(
       dialect,
-      `must be at most ${limit} characters; received ${value.length}`
+      `cannot be Object.prototype key ${JSON.stringify(value)}`
     );
-  }
-  if (!VALID_SCHEMA_IDENTIFIER.test(value)) {
-    refuseNamespace(
-      dialect,
-      `must match [A-Za-z_][A-Za-z0-9_]*; received ${JSON.stringify(value)}`
-    );
-  }
-  if (OBJECT_PROTOTYPE_PROPERTY_NAMES.has(value)) {
-    refuseNamespace(
-      dialect,
-      `must not be an Object.prototype property name; received ${JSON.stringify(value)}`
-    );
-  }
   if (dialect === "postgresql") {
-    if (value === "information_schema" || value.startsWith("pg_")) {
+    if (value === "information_schema" || value.startsWith("pg_"))
       refuseNamespace(
         dialect,
-        `must not be a system schema; "information_schema" and the "pg_" prefix are reserved`
+        `cannot be system schema ${JSON.stringify(value)}`
       );
-    }
     return value;
   }
-  if (MYSQL_SYSTEM_DATABASES.has(value.toLowerCase())) {
+  if (MYSQL_SYSTEM_DATABASES.has(value.toLowerCase()))
     refuseNamespace(
       dialect,
-      `must not be a system database; received ${JSON.stringify(value)}`
+      `cannot be system database ${JSON.stringify(value)}`
     );
-  }
   return value;
 }

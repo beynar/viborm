@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
 import { bothOutcomes, ledRefs, lineRefs } from "./decimal-world";
@@ -23,9 +24,9 @@ const agrees = (
 };
 
 const SCALE_REFUSAL =
-  "Field reference 'micros' cannot be compared with 'cents' on 'led': 'cents' is decimal(12,2) and 'micros' is decimal(12,4). Two decimals compare exactly only when they declare the same precision and scale.";
+  "Field ref 'micros' on 'led' decimal(12,4) != 'cents' decimal(12,2).";
 const PRECISION_REFUSAL =
-  "Field reference 'wideCents' cannot be compared with 'cents' on 'led': 'cents' is decimal(12,2) and 'wideCents' is decimal(10,2). Two decimals compare exactly only when they declare the same precision and scale.";
+  "Field ref 'wideCents' on 'led' decimal(10,2) != 'cents' decimal(12,2).";
 
 describe("G4-01 repair 3 review — the decimal domain refusal fires where it must", () => {
   it("refuses a PRECISION-only difference, with the shipped sentence", async () => {
@@ -100,7 +101,7 @@ describe("G4-01 repair 3 review — the decimal domain refusal fires where it mu
       agrees(label, seen);
       assert.ok(
         (seen.candidate as { error?: string }).error?.includes(
-          "Two decimals compare exactly"
+          "decimal(12,4) != 'cents' decimal(12,2)."
         ),
         `${label} should refuse, saw ${JSON.stringify(seen.candidate)}`
       );
@@ -119,7 +120,7 @@ describe("G4-01 repair 3 review — the decimal domain refusal fires where it mu
       agrees(`${verb} reference`, seen);
       assert.ok(
         (seen.candidate as { error?: string }).error?.includes(
-          "Two decimals compare exactly"
+          "decimal(12,4) != 'cents' decimal(12,2)."
         ),
         `${verb} should refuse, saw ${JSON.stringify(seen.candidate)}`
       );
@@ -134,7 +135,7 @@ describe("G4-01 repair 3 review — the decimal domain refusal fires where it mu
     agrees("relation-scoped reference", seen);
     assert.deepEqual(seen.candidate, {
       error:
-        "Field reference 'feeMicros' cannot be compared with 'fee' on 'line': 'fee' is decimal(8,2) and 'feeMicros' is decimal(8,3). Two decimals compare exactly only when they declare the same precision and scale.",
+        "Field ref 'feeMicros' on 'line' decimal(8,3) != 'fee' decimal(8,2).",
     });
   });
 
@@ -151,7 +152,7 @@ describe("G4-01 repair 3 review — the decimal domain refusal fires where it mu
     agrees("nested-read reference", seen);
     assert.ok(
       (seen.candidate as { error?: string }).error?.includes(
-        "Two decimals compare exactly"
+        "decimal(8,3) != 'fee' decimal(8,2)."
       ),
       `nested read should refuse, saw ${JSON.stringify(seen.candidate)}`
     );
@@ -227,7 +228,7 @@ describe("G4-01 repair 3 review — and does NOT fire where it must not", () => 
     agrees("cross-model reference of a different domain", seen);
     assert.ok(
       (seen.candidate as { error?: string }).error?.includes(
-        "may only compare columns of the same model"
+        "must target 'led'."
       ),
       `scope refusal must win, saw ${JSON.stringify(seen.candidate)}`
     );

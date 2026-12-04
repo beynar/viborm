@@ -36,11 +36,10 @@ export function formatOperation(op: DiffOperation): string {
     case "dropPrimaryKey":
       return `- Drop primary key "${op.constraintName}" from "${op.tableName}"`;
     case "createView":
-      // The costly one: readers of a replaced materialized view wait on it.
       if (op.view.auto)
-        return `+ Create view "${op.view.name}" kept by triggers on "${op.view.auto.storage?.source ?? op.view.dependsOn[0]}" (its rows are computed in the migration, and writes to its source wait until they are)`;
+        return `+ Create auto view "${op.view.name}" on "${op.view.auto.storage?.source ?? op.view.dependsOn[0]}" (recomputes rows during migration)`;
       return op.view.materialized
-        ? `+ Create materialized view "${op.view.name}" (computed by its CREATE, which runs the whole query; its readers wait until the migration commits)`
+        ? `+ Create materialized view "${op.view.name}" (computed by CREATE; readers wait until commit)`
         : `+ Create view "${op.view.name}"`;
     case "dropView":
       if (op.auto)

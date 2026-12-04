@@ -84,7 +84,7 @@ describe("an authenticated pair refuses every unanswered probe", () => {
       assertControlTablesAuthentic(driver, getMigrationDriver(driver))
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: "Migration control tables cannot be authenticated",
+      message: "Control tables cannot be authenticated",
       originalCause: expect.any(Error),
     });
   });
@@ -102,7 +102,7 @@ describe("an authenticated pair refuses every unanswered probe", () => {
       assertControlTablesAuthentic(driver, getMigrationDriver(driver))
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: "Migration control tables cannot be authenticated",
+      message: "Control tables cannot be authenticated",
       originalCause: expect.any(Error),
     });
   });
@@ -121,7 +121,7 @@ describe("partial control state keeps the diagnosis it already made", () => {
       inspectControlPresence(producer, getMigrationDriver(driver))
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: "Migration control attachment probe must return exactly one row",
+      message: "Control attachment probe must return 1 row",
     });
   });
 });

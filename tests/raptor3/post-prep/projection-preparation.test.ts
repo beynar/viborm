@@ -20,8 +20,7 @@ const LEFT_SOURCE = /"left_source"/;
 const RIGHT_SOURCE = /"right_source"/;
 const INVALID_PROVIDER_DECIMAL = /Invalid provider decimal/;
 const LEADING_WORD = /^\w+/;
-const EMPTY_SELECT =
-  "select needs at least one truthy value; leave it out to return the default row.";
+const EMPTY_SELECT = "select requires at least one truthy field.";
 
 const selectAssembly = vi.hoisted(() => ({ calls: 0 }));
 

@@ -5,14 +5,8 @@
  * re-canonicalization against the original bytes, and hash recomputation.
  */
 
-import { MigrationError, VibORMErrorCode } from "../errors";
 import type { DecimalDescriptor } from "../validation/primitives/decimal-codec";
-import {
-  isBoolean,
-  isNumber,
-  isRecord,
-  isString,
-} from "../validation/value-guards";
+import { isNumber, isRecord, isString } from "../validation/value-guards";
 import {
   assertCanonicalBytes,
   canonicalizeJson,
@@ -41,158 +35,88 @@ import type {
   ViewDef,
 } from "./types";
 import {
+  corrupt,
+  exactKeys,
   exactObject,
-  parseIdentifierArray,
-  parseItems,
+  ks,
+  parseArray,
+  parseBoolean,
   parseMember,
-  parseRequiredString,
+  parseNonEmptyArray,
+  parseString,
   parseStringArray,
   refuse,
+  reqIds,
+  reqStr,
 } from "./v1-parse-shared";
 import { isViewHash, sortAutoViewObjects } from "./view";
 
-const SNAPSHOT_KEYS = [
-  "enums",
-  "polymorphicStorage",
-  "tables",
-  "views",
-] as const;
-const TABLE_KEYS = [
-  "columns",
-  "foreignKeys",
-  "indexes",
-  "junction",
-  "name",
-  "primaryKey",
-  "relationStorage",
-  "uniqueConstraints",
-] as const;
-const TABLE_REQUIRED_KEYS = [
-  "columns",
-  "foreignKeys",
-  "indexes",
-  "name",
-  "uniqueConstraints",
-] as const;
-const COLUMN_KEYS = [
-  "autoIncrement",
-  "dateTime",
-  "geoPointEncoding",
-  "decimal",
-  "default",
-  "name",
-  "nullable",
-  "type",
-] as const;
-const DECIMAL_KEYS = ["precision", "scale"] as const;
-const PRIMARY_KEY_KEYS = ["columns", "name", "withoutRowid"] as const;
-const INDEX_KEYS = [
-  "columns",
-  "name",
-  "raw",
-  "type",
-  "unique",
-  "where",
-] as const;
-const RAW_INDEX_KEYS = ["hash", "template"] as const;
-const FOREIGN_KEY_KEYS = [
-  "columns",
-  "name",
-  "onDelete",
-  "onUpdate",
-  "referencedColumns",
-  "referencedTable",
-] as const;
-const UNIQUE_CONSTRAINT_KEYS = ["columns", "name"] as const;
-const ENUM_KEYS = ["name", "values"] as const;
-const VIEW_KEYS = [
-  "auto",
-  "dependsOn",
-  "hash",
-  "indexes",
-  "materialized",
-  "name",
-  "sql",
-] as const;
-const AUTO_VIEW_KEYS = ["objects", "storage"] as const;
-const AUTO_OBJECT_KEYS = ["kind", "name", "table"] as const;
+const SNAPSHOT_KEYS = ks("enums polymorphicStorage tables views");
+const TABLE_KEYS = ks(
+  "columns foreignKeys indexes junction name primaryKey relationStorage uniqueConstraints"
+);
+const TABLE_REQUIRED_KEYS = ks(
+  "columns foreignKeys indexes name uniqueConstraints"
+);
+const COLUMN_KEYS = ks(
+  "autoIncrement dateTime geoPointEncoding decimal default name nullable type"
+);
+const DECIMAL_KEYS = ks("precision scale");
+const PRIMARY_KEY_KEYS = ks("columns name withoutRowid");
+const INDEX_KEYS = ks("columns name raw type unique where");
+const RAW_INDEX_KEYS = ks("hash template");
+const FOREIGN_KEY_KEYS = ks(
+  "columns name onDelete onUpdate referencedColumns referencedTable"
+);
+const UNIQUE_CONSTRAINT_KEYS = ks("columns name");
+const ENUM_KEYS = ks("name values");
+const VIEW_KEYS = ks("auto dependsOn hash indexes materialized name sql");
+const AUTO_VIEW_KEYS = ks("objects storage");
+const AUTO_OBJECT_KEYS = ks("kind name table");
 const AUTO_OBJECT_KINDS = ["function", "trigger", "view"] as const;
-const AUTO_STORAGE_KEYS = [
-  "cascades",
-  "columns",
-  "grouped",
-  "key",
-  "reads",
-  "source",
-  "sourceKey",
-] as const;
-const AUTO_CASCADE_KEYS = ["children", "table", "trigger"] as const;
-const AUTO_CHILD_KEYS = [
-  "action",
-  "columns",
-  "referencedColumns",
-  "table",
-] as const;
+const AUTO_STORAGE_KEYS = ks(
+  "cascades columns grouped key reads source sourceKey"
+);
+const AUTO_CASCADE_KEYS = ks("children table trigger");
+const AUTO_CHILD_KEYS = ks("action columns referencedColumns table");
 const AUTO_ACTIONS = ["cascade", "setNull"] as const;
-const VIEW_REQUIRED_KEYS = ["dependsOn", "hash", "name", "sql"] as const;
-const RELATION_STORAGE_KEYS = [
-  "idColumn",
-  "index",
-  "kind",
-  "typeColumn",
-] as const;
-const POLYMORPHIC_TO_ONE_KEYS = [
-  "kind",
-  "members",
-  "ownerTable",
-  "relation",
-  "storageRef",
-] as const;
-const POLYMORPHIC_TO_MANY_KEYS = [
-  "kind",
-  "members",
-  "ownerTable",
-  "relation",
-] as const;
-const POLYMORPHIC_TO_ONE_MEMBER_KEYS = [
-  "publicType",
-  "storedType",
-  "targetTable",
-] as const;
-const POLYMORPHIC_TO_MANY_MEMBER_KEYS = [
-  "inverseCardinality",
-  "memberJunctionTable",
-  "publicType",
-  "storedType",
-  "targetTable",
-] as const;
+const VIEW_REQUIRED_KEYS = ks("dependsOn hash name sql");
+const RELATION_STORAGE_KEYS = ks("idColumn index kind typeColumn");
+const POLYMORPHIC_TO_ONE_KEYS = ks(
+  "kind members ownerTable relation storageRef"
+);
+const POLYMORPHIC_TO_MANY_KEYS = ks("kind members ownerTable relation");
+const POLYMORPHIC_TO_ONE_MEMBER_KEYS = ks("publicType storedType targetTable");
+const POLYMORPHIC_TO_MANY_MEMBER_KEYS = ks(
+  "inverseCardinality memberJunctionTable publicType storedType targetTable"
+);
+const DATETIME_PHYSICAL: Readonly<Record<string, string>> = {
+  text: "TEXT",
+  epochMillis: "INTEGER",
+  julianDay: "REAL",
+};
 
 function parseColumn(value: unknown, label: string): ColumnDef {
   const record = exactObject(
     value,
     COLUMN_KEYS,
-    ["name", "nullable", "type"],
+    ks("name nullable type"),
     label
   );
-  if (!isBoolean(record.nullable)) refuse(`${label}.nullable must be boolean`);
   const column: ColumnDef = {
-    name: parseRequiredString(record.name, `${label}.name`),
-    type: parseRequiredString(record.type, `${label}.type`),
-    nullable: record.nullable,
+    name: reqStr(record, "name", label),
+    type: reqStr(record, "type", label),
+    nullable: parseBoolean(record.nullable, `${label}.nullable`),
   };
-  if ("default" in record) {
-    if (!isString(record.default)) refuse(`${label}.default must be a string`);
-    column.default = record.default;
-  }
-  if ("autoIncrement" in record) {
-    if (!isBoolean(record.autoIncrement)) {
-      refuse(`${label}.autoIncrement must be boolean`);
-    }
-    column.autoIncrement = record.autoIncrement;
-  }
-  if ("decimal" in record) {
+  if ("default" in record)
+    column.default = parseString(record.default, `${label}.default`);
+  if ("autoIncrement" in record)
+    column.autoIncrement = parseBoolean(
+      record.autoIncrement,
+      `${label}.autoIncrement`
+    );
+  if ("decimal" in record)
     column.decimal = parseDecimalDescriptor(record.decimal, `${label}.decimal`);
-  }
   if ("geoPointEncoding" in record) {
     if (
       (record.geoPointEncoding !== "legacy" &&
@@ -201,7 +125,7 @@ function parseColumn(value: unknown, label: string): ColumnDef {
       column.decimal !== undefined ||
       "dateTime" in record
     )
-      refuse(`${label}.geoPointEncoding contradicts its physical type`);
+      refuse(`${label}.geoPointEncoding invalid`);
     column.geoPointEncoding = record.geoPointEncoding;
   }
   if ("dateTime" in record) {
@@ -210,21 +134,12 @@ function parseColumn(value: unknown, label: string): ColumnDef {
       (record.dateTime !== "text" &&
         record.dateTime !== "epochMillis" &&
         record.dateTime !== "julianDay")
-    ) {
-      refuse(`${label}.dateTime must name a DateTime physical form`);
-    }
-    const physicalType =
-      record.dateTime === "text"
-        ? "TEXT"
-        : record.dateTime === "epochMillis"
-          ? "INTEGER"
-          : "REAL";
-    if (column.type.toUpperCase() !== physicalType) {
-      refuse(`${label}.dateTime contradicts its physical type`);
-    }
-    if (column.decimal !== undefined) {
-      refuse(`${label} cannot be both DateTime and fixed-decimal storage`);
-    }
+    )
+      refuse(`${label}.dateTime invalid`);
+    if (column.type.toUpperCase() !== DATETIME_PHYSICAL[record.dateTime])
+      refuse(`${label}.dateTime contradicts type`);
+    if (column.decimal !== undefined)
+      refuse(`${label} cannot be both dateTime and decimal`);
     column.dateTime = record.dateTime;
   }
   return column;
@@ -234,35 +149,31 @@ function parseDecimalDescriptor(
   value: unknown,
   label: string
 ): DecimalDescriptor {
-  const record = exactObject(value, DECIMAL_KEYS, DECIMAL_KEYS, label);
+  const record = exactKeys(value, DECIMAL_KEYS, label);
   if (
     !(isNumber(record.precision) && Number.isSafeInteger(record.precision)) ||
     record.precision < 1
-  ) {
-    refuse(`${label}.precision must be a positive safe integer`);
-  }
+  )
+    refuse(`${label}.precision invalid`);
   if (
     !(isNumber(record.scale) && Number.isSafeInteger(record.scale)) ||
     Object.is(record.scale, -0) ||
     record.scale < 0 ||
     record.scale > record.precision
-  ) {
-    refuse(`${label}.scale must be a safe integer between 0 and precision`);
-  }
+  )
+    refuse(`${label}.scale invalid`);
   return { precision: record.precision, scale: record.scale };
 }
 
 function parsePrimaryKey(value: unknown, label: string): PrimaryKeyDef {
   const record = exactObject(value, PRIMARY_KEY_KEYS, ["columns"], label);
   const primaryKey: PrimaryKeyDef = {
-    columns: parseIdentifierArray(record.columns, `${label}.columns`),
+    columns: reqIds(record, "columns", label),
   };
-  if ("name" in record) {
-    primaryKey.name = parseRequiredString(record.name, `${label}.name`);
-  }
+  if ("name" in record) primaryKey.name = reqStr(record, "name", label);
   if ("withoutRowid" in record) {
     if (record.withoutRowid !== true)
-      refuse(`${label}.withoutRowid must be true when present`);
+      refuse(`${label}.withoutRowid must be true`);
     primaryKey.withoutRowid = true;
   }
   return primaryKey;
@@ -272,48 +183,32 @@ function parseIndex(value: unknown, label: string): IndexDef {
   const record = exactObject(
     value,
     INDEX_KEYS,
-    ["columns", "name", "unique"],
+    ks("columns name unique"),
     label
   );
-  if (!isBoolean(record.unique)) refuse(`${label}.unique must be boolean`);
   const index: IndexDef = {
-    name: parseRequiredString(record.name, `${label}.name`),
-    columns: parseIdentifierArray(record.columns, `${label}.columns`),
-    unique: record.unique,
+    name: reqStr(record, "name", label),
+    columns: reqIds(record, "columns", label),
+    unique: parseBoolean(record.unique, `${label}.unique`),
   };
-  if ("type" in record) {
-    if (
-      record.type !== "btree" &&
-      record.type !== "hash" &&
-      record.type !== "gin" &&
-      record.type !== "gist" &&
-      record.type !== "fulltext" &&
-      record.type !== "spatial"
-    ) {
-      refuse(`${label}.type is invalid`);
-    }
-    index.type = record.type;
-  }
-  if ("where" in record) {
-    if (!isString(record.where)) refuse(`${label}.where must be a string`);
-    index.where = record.where;
-  }
-  if ("raw" in record) {
-    const raw = exactObject(
-      record.raw,
-      RAW_INDEX_KEYS,
-      RAW_INDEX_KEYS,
-      `${label}.raw`
+  if ("type" in record)
+    index.type = parseMember(
+      record.type,
+      ["btree", "hash", "gin", "gist", "fulltext", "spatial"] as const,
+      `${label}.type invalid`
     );
-    if (!isString(raw.template))
-      refuse(`${label}.raw.template must be a string`);
-    if (raw.hash !== rawIndexHash(raw.template))
-      refuse(`${label}.raw.hash does not match its template`);
+  if ("where" in record)
+    index.where = parseString(record.where, `${label}.where`);
+  if ("raw" in record) {
+    const raw = exactKeys(record.raw, RAW_INDEX_KEYS, `${label}.raw`);
+    const template = parseString(raw.template, `${label}.raw.template`);
+    if (raw.hash !== rawIndexHash(template))
+      refuse(`${label}.raw.hash mismatch`);
     if (index.unique || index.type !== undefined || index.where !== undefined)
-      refuse(`${label} is raw and cannot also be unique, typed or partial`);
-    if (rawIndexFields(raw.template).length !== index.columns.length)
-      refuse(`${label}.columns are not the fields its template names`);
-    index.raw = { hash: raw.hash, template: raw.template };
+      refuse(`${label} raw index cannot be unique, typed, or partial`);
+    if (rawIndexFields(template).length !== index.columns.length)
+      refuse(`${label}.columns mismatch template`);
+    index.raw = { hash: raw.hash, template };
   }
   return index;
 }
@@ -330,35 +225,27 @@ function parseForeignKey(value: unknown, label: string): ForeignKeyDef {
   const record = exactObject(
     value,
     FOREIGN_KEY_KEYS,
-    ["columns", "name", "referencedColumns", "referencedTable"],
+    ks("columns name referencedColumns referencedTable"),
     label
   );
   const foreignKey: ForeignKeyDef = {
-    name: parseRequiredString(record.name, `${label}.name`),
-    columns: parseIdentifierArray(record.columns, `${label}.columns`),
-    referencedTable: parseRequiredString(
-      record.referencedTable,
-      `${label}.referencedTable`
-    ),
-    referencedColumns: parseIdentifierArray(
-      record.referencedColumns,
-      `${label}.referencedColumns`
-    ),
+    name: reqStr(record, "name", label),
+    columns: reqIds(record, "columns", label),
+    referencedTable: reqStr(record, "referencedTable", label),
+    referencedColumns: reqIds(record, "referencedColumns", label),
   };
-  if ("onDelete" in record) {
+  if ("onDelete" in record)
     foreignKey.onDelete = parseMember(
       record.onDelete,
       REFERENTIAL_ACTIONS,
-      `${label}.onDelete is not a referential action`
+      `${label}.onDelete invalid`
     );
-  }
-  if ("onUpdate" in record) {
+  if ("onUpdate" in record)
     foreignKey.onUpdate = parseMember(
       record.onUpdate,
       REFERENTIAL_ACTIONS,
-      `${label}.onUpdate is not a referential action`
+      `${label}.onUpdate invalid`
     );
-  }
   return foreignKey;
 }
 
@@ -366,15 +253,10 @@ function parseUniqueConstraint(
   value: unknown,
   label: string
 ): UniqueConstraintDef {
-  const record = exactObject(
-    value,
-    UNIQUE_CONSTRAINT_KEYS,
-    UNIQUE_CONSTRAINT_KEYS,
-    label
-  );
+  const record = exactKeys(value, UNIQUE_CONSTRAINT_KEYS, label);
   return {
-    name: parseRequiredString(record.name, `${label}.name`),
-    columns: parseIdentifierArray(record.columns, `${label}.columns`),
+    name: reqStr(record, "name", label),
+    columns: reqIds(record, "columns", label),
   };
 }
 
@@ -386,29 +268,17 @@ function parseRelationStorage(
   const entries: Record<string, PolymorphicToOneStorageRegistryEntry> = {};
   for (const [storageRef, rawEntry] of Object.entries(value)) {
     const entryLabel = `${label}.${storageRef}`;
-    const record = exactObject(
-      rawEntry,
-      RELATION_STORAGE_KEYS,
-      RELATION_STORAGE_KEYS,
-      entryLabel
-    );
-    if (record.kind !== "polymorphicToOne") {
+    const record = exactKeys(rawEntry, RELATION_STORAGE_KEYS, entryLabel);
+    if (record.kind !== "polymorphicToOne")
       refuse(`${entryLabel}.kind must be polymorphicToOne`);
-    }
     Object.defineProperty(entries, storageRef, {
       configurable: true,
       enumerable: true,
       value: {
         kind: "polymorphicToOne",
-        typeColumn: parseRequiredString(
-          record.typeColumn,
-          `${entryLabel}.typeColumn`
-        ),
-        idColumn: parseRequiredString(
-          record.idColumn,
-          `${entryLabel}.idColumn`
-        ),
-        index: parseRequiredString(record.index, `${entryLabel}.index`),
+        typeColumn: reqStr(record, "typeColumn", entryLabel),
+        idColumn: reqStr(record, "idColumn", entryLabel),
+        index: reqStr(record, "index", entryLabel),
       },
       writable: true,
     });
@@ -418,51 +288,48 @@ function parseRelationStorage(
 
 function parseTable(value: unknown, label: string): TableDef {
   const record = exactObject(value, TABLE_KEYS, TABLE_REQUIRED_KEYS, label);
-  if (!Array.isArray(record.columns))
-    refuse(`${label}.columns must be an array`);
-  if (!Array.isArray(record.indexes))
-    refuse(`${label}.indexes must be an array`);
-  if (!Array.isArray(record.foreignKeys)) {
-    refuse(`${label}.foreignKeys must be an array`);
-  }
-  if (!Array.isArray(record.uniqueConstraints)) {
-    refuse(`${label}.uniqueConstraints must be an array`);
+  const name = reqStr(record, "name", label);
+  for (const key of [
+    "columns",
+    "indexes",
+    "foreignKeys",
+    "uniqueConstraints",
+  ] as const) {
+    if (!Array.isArray(record[key])) refuse(`${label}.${key} must be an array`);
   }
   const table: TableDef = {
-    name: parseRequiredString(record.name, `${label}.name`),
-    columns: parseItems(record.columns, `${label}.columns`, parseColumn),
-    indexes: parseItems(record.indexes, `${label}.indexes`, parseIndex),
-    foreignKeys: parseItems(
+    name,
+    columns: parseArray(record.columns, `${label}.columns`, parseColumn),
+    indexes: parseArray(record.indexes, `${label}.indexes`, parseIndex),
+    foreignKeys: parseArray(
       record.foreignKeys,
       `${label}.foreignKeys`,
       parseForeignKey
     ),
-    uniqueConstraints: parseItems(
+    uniqueConstraints: parseArray(
       record.uniqueConstraints,
       `${label}.uniqueConstraints`,
       parseUniqueConstraint
     ),
   };
-  if ("primaryKey" in record) {
+  if ("primaryKey" in record)
     table.primaryKey = parsePrimaryKey(
       record.primaryKey,
       `${label}.primaryKey`
     );
-  }
-  if ("relationStorage" in record) {
+  if ("relationStorage" in record)
     table.relationStorage = parseRelationStorage(
       record.relationStorage,
       `${label}.relationStorage`
     );
-  }
   if (record.junction === true) table.junction = true;
   return table;
 }
 
 function parseEnum(value: unknown, label: string): EnumDef {
-  const record = exactObject(value, ENUM_KEYS, ENUM_KEYS, label);
+  const record = exactKeys(value, ENUM_KEYS, label);
   return {
-    name: parseRequiredString(record.name, `${label}.name`),
+    name: reqStr(record, "name", label),
     values: parseStringArray(record.values, `${label}.values`),
   };
 }
@@ -474,106 +341,80 @@ function ascending(names: readonly string[]): boolean {
 
 /** What keeps a view kept by triggers, as the serializer writes it: every member, its objects sorted. */
 function parseAutoView(value: unknown, label: string): AutoViewDef {
-  const record = exactObject(value, AUTO_VIEW_KEYS, AUTO_VIEW_KEYS, label);
-  if (!Array.isArray(record.objects) || record.objects.length === 0)
-    refuse(`${label}.objects must be a non-empty array`);
-  const objects = parseItems(
+  const record = exactKeys(value, AUTO_VIEW_KEYS, label);
+  const objects = parseNonEmptyArray(
     record.objects,
     `${label}.objects`,
     (item, itemLabel): AutoViewObject => {
       const object = exactObject(
         item,
         AUTO_OBJECT_KEYS,
-        ["kind", "name"],
+        ks("kind name"),
         itemLabel
       );
       return {
         kind: parseMember(
           object.kind,
           AUTO_OBJECT_KINDS,
-          `${itemLabel}.kind is not a kind of object`
+          `${itemLabel}.kind invalid`
         ),
-        name: parseRequiredString(object.name, `${itemLabel}.name`),
+        name: reqStr(object, "name", itemLabel),
         ...("table" in object
-          ? { table: parseRequiredString(object.table, `${itemLabel}.table`) }
+          ? { table: reqStr(object, "table", itemLabel) }
           : {}),
       };
     }
   );
   if (JSON.stringify(sortAutoViewObjects(objects)) !== JSON.stringify(objects))
-    refuse(`${label}.objects must be sorted by kind, then name`);
+    refuse(`${label}.objects not sorted`);
+  const storageLabel = `${label}.storage`;
   const storage = exactObject(
     record.storage,
     AUTO_STORAGE_KEYS,
-    ["columns", "grouped", "key", "reads", "source", "sourceKey"],
-    `${label}.storage`
+    ks("columns grouped key reads source sourceKey"),
+    storageLabel
   );
-  if (!Array.isArray(storage.columns) || storage.columns.length === 0)
-    refuse(`${label}.storage.columns must be a non-empty array`);
-  if (typeof storage.grouped !== "boolean")
-    refuse(`${label}.storage.grouped must be boolean`);
-  const reads = parseIdentifierArray(storage.reads, `${label}.storage.reads`);
-  if (!ascending(reads))
-    refuse(`${label}.storage.reads must be sorted, each name once`);
+  const grouped = parseBoolean(storage.grouped, `${storageLabel}.grouped`);
+  const reads = reqIds(storage, "reads", storageLabel);
+  if (!ascending(reads)) refuse(`${storageLabel}.reads not sorted/unique`);
   const parsed: AutoViewStorage = {
-    source: parseRequiredString(storage.source, `${label}.storage.source`),
-    columns: parseItems(
+    source: reqStr(storage, "source", storageLabel),
+    columns: parseNonEmptyArray(
       storage.columns,
-      `${label}.storage.columns`,
+      `${storageLabel}.columns`,
       parseColumn
     ),
-    key: parseIdentifierArray(storage.key, `${label}.storage.key`),
-    sourceKey: parseIdentifierArray(
-      storage.sourceKey,
-      `${label}.storage.sourceKey`
-    ),
-    grouped: storage.grouped,
+    key: reqIds(storage, "key", storageLabel),
+    sourceKey: reqIds(storage, "sourceKey", storageLabel),
+    grouped,
     reads,
   };
   if ("cascades" in storage) {
-    if (!Array.isArray(storage.cascades) || storage.cascades.length === 0)
-      refuse(
-        `${label}.storage.cascades must be a non-empty array when present`
-      );
-    parsed.cascades = parseItems(
+    parsed.cascades = parseNonEmptyArray(
       storage.cascades,
-      `${label}.storage.cascades`,
+      `${storageLabel}.cascades`,
       (item, itemLabel): AutoViewCascade => {
-        const cascade = exactObject(
-          item,
-          AUTO_CASCADE_KEYS,
-          AUTO_CASCADE_KEYS,
-          itemLabel
-        );
-        if (!Array.isArray(cascade.children) || cascade.children.length === 0)
-          refuse(`${itemLabel}.children must be a non-empty array`);
+        const cascade = exactKeys(item, AUTO_CASCADE_KEYS, itemLabel);
         return {
-          table: parseRequiredString(cascade.table, `${itemLabel}.table`),
-          trigger: parseRequiredString(cascade.trigger, `${itemLabel}.trigger`),
-          children: parseItems(
+          table: reqStr(cascade, "table", itemLabel),
+          trigger: reqStr(cascade, "trigger", itemLabel),
+          children: parseNonEmptyArray(
             cascade.children,
             `${itemLabel}.children`,
             (child, childLabel) => {
-              const entry = exactObject(
-                child,
-                AUTO_CHILD_KEYS,
-                AUTO_CHILD_KEYS,
-                childLabel
-              );
+              const entry = exactKeys(child, AUTO_CHILD_KEYS, childLabel);
               return {
-                table: parseRequiredString(entry.table, `${childLabel}.table`),
-                columns: parseIdentifierArray(
-                  entry.columns,
-                  `${childLabel}.columns`
-                ),
-                referencedColumns: parseIdentifierArray(
-                  entry.referencedColumns,
-                  `${childLabel}.referencedColumns`
+                table: reqStr(entry, "table", childLabel),
+                columns: reqIds(entry, "columns", childLabel),
+                referencedColumns: reqIds(
+                  entry,
+                  "referencedColumns",
+                  childLabel
                 ),
                 action: parseMember(
                   entry.action,
                   AUTO_ACTIONS,
-                  `${childLabel}.action is not a cascade's`
+                  `${childLabel}.action invalid`
                 ),
               };
             }
@@ -587,38 +428,33 @@ function parseAutoView(value: unknown, label: string): AutoViewDef {
 
 function parseView(value: unknown, label: string): ViewDef {
   const record = exactObject(value, VIEW_KEYS, VIEW_REQUIRED_KEYS, label);
-  if (!isViewHash(record.hash))
-    refuse(`${label}.hash must be 40 lowercase hex characters`);
-  const dependsOn = parseIdentifierArray(
-    record.dependsOn,
-    `${label}.dependsOn`
-  );
-  if (!ascending(dependsOn))
-    refuse(`${label}.dependsOn must be sorted, each name once`);
+  if (!isViewHash(record.hash)) refuse(`${label}.hash invalid`);
+  const dependsOn = reqIds(record, "dependsOn", label);
+  if (!ascending(dependsOn)) refuse(`${label}.dependsOn not sorted/unique`);
   const view: ViewDef = {
-    name: parseRequiredString(record.name, `${label}.name`),
+    name: reqStr(record, "name", label),
     hash: record.hash,
-    sql: parseRequiredString(record.sql, `${label}.sql`),
+    sql: reqStr(record, "sql", label),
     dependsOn,
   };
-  // Each present only as the serializer writes it: `true`, and indexes on a
-  // materialized view alone, never an empty list.
   if ("materialized" in record) {
     if (record.materialized !== true)
-      refuse(`${label}.materialized must be true when present`);
+      refuse(`${label}.materialized must be true`);
     view.materialized = true;
   }
   if ("auto" in record) {
     if (view.materialized)
-      refuse(`${label} is materialized or kept by triggers, not both`);
+      refuse(`${label} cannot be both materialized and auto`);
     view.auto = parseAutoView(record.auto, `${label}.auto`);
   }
   if ("indexes" in record) {
     if (!(view.materialized || view.auto))
-      refuse(`${label}.indexes belong to a materialized view`);
-    if (!Array.isArray(record.indexes) || record.indexes.length === 0)
-      refuse(`${label}.indexes must be a non-empty array when present`);
-    view.indexes = parseItems(record.indexes, `${label}.indexes`, parseIndex);
+      refuse(`${label}.indexes requires materialized/auto view`);
+    view.indexes = parseNonEmptyArray(
+      record.indexes,
+      `${label}.indexes`,
+      parseIndex
+    );
   }
   return view;
 }
@@ -627,19 +463,11 @@ function parseToOneMember(
   value: unknown,
   label: string
 ): PolymorphicToOneSnapshotMember {
-  const record = exactObject(
-    value,
-    POLYMORPHIC_TO_ONE_MEMBER_KEYS,
-    POLYMORPHIC_TO_ONE_MEMBER_KEYS,
-    label
-  );
+  const record = exactKeys(value, POLYMORPHIC_TO_ONE_MEMBER_KEYS, label);
   return {
-    publicType: parseRequiredString(record.publicType, `${label}.publicType`),
-    storedType: parseRequiredString(record.storedType, `${label}.storedType`),
-    targetTable: parseRequiredString(
-      record.targetTable,
-      `${label}.targetTable`
-    ),
+    publicType: reqStr(record, "publicType", label),
+    storedType: reqStr(record, "storedType", label),
+    targetTable: reqStr(record, "targetTable", label),
   };
 }
 
@@ -647,29 +475,17 @@ function parseToManyMember(
   value: unknown,
   label: string
 ): PolymorphicToManySnapshotMember {
-  const record = exactObject(
-    value,
-    POLYMORPHIC_TO_MANY_MEMBER_KEYS,
-    POLYMORPHIC_TO_MANY_MEMBER_KEYS,
-    label
-  );
+  const record = exactKeys(value, POLYMORPHIC_TO_MANY_MEMBER_KEYS, label);
   if (
     record.inverseCardinality !== "one" &&
     record.inverseCardinality !== "many"
-  ) {
-    refuse(`${label}.inverseCardinality must be one or many`);
-  }
+  )
+    refuse(`${label}.inverseCardinality invalid`);
   return {
-    publicType: parseRequiredString(record.publicType, `${label}.publicType`),
-    storedType: parseRequiredString(record.storedType, `${label}.storedType`),
-    targetTable: parseRequiredString(
-      record.targetTable,
-      `${label}.targetTable`
-    ),
-    memberJunctionTable: parseRequiredString(
-      record.memberJunctionTable,
-      `${label}.memberJunctionTable`
-    ),
+    publicType: reqStr(record, "publicType", label),
+    storedType: reqStr(record, "storedType", label),
+    targetTable: reqStr(record, "targetTable", label),
+    memberJunctionTable: reqStr(record, "memberJunctionTable", label),
     inverseCardinality: record.inverseCardinality,
   };
 }
@@ -680,38 +496,22 @@ function parsePolymorphicStorage(
 ): PolymorphicSnapshotStorage {
   if (!isRecord(value)) refuse(`${label} must be an object`);
   if (value.kind === "toOne") {
-    const record = exactObject(
-      value,
-      POLYMORPHIC_TO_ONE_KEYS,
-      POLYMORPHIC_TO_ONE_KEYS,
-      label
-    );
-    if (!Array.isArray(record.members)) {
-      refuse(`${label}.members must be an array`);
-    }
+    const record = exactKeys(value, POLYMORPHIC_TO_ONE_KEYS, label);
     return {
-      ownerTable: parseRequiredString(record.ownerTable, `${label}.ownerTable`),
-      relation: parseRequiredString(record.relation, `${label}.relation`),
+      ownerTable: reqStr(record, "ownerTable", label),
+      relation: reqStr(record, "relation", label),
       kind: "toOne",
-      storageRef: parseRequiredString(record.storageRef, `${label}.storageRef`),
-      members: parseItems(record.members, `${label}.members`, parseToOneMember),
+      storageRef: reqStr(record, "storageRef", label),
+      members: parseArray(record.members, `${label}.members`, parseToOneMember),
     };
   }
   if (value.kind === "toMany") {
-    const record = exactObject(
-      value,
-      POLYMORPHIC_TO_MANY_KEYS,
-      POLYMORPHIC_TO_MANY_KEYS,
-      label
-    );
-    if (!Array.isArray(record.members)) {
-      refuse(`${label}.members must be an array`);
-    }
+    const record = exactKeys(value, POLYMORPHIC_TO_MANY_KEYS, label);
     return {
-      ownerTable: parseRequiredString(record.ownerTable, `${label}.ownerTable`),
-      relation: parseRequiredString(record.relation, `${label}.relation`),
+      ownerTable: reqStr(record, "ownerTable", label),
+      relation: reqStr(record, "relation", label),
       kind: "toMany",
-      members: parseItems(
+      members: parseArray(
         record.members,
         `${label}.members`,
         parseToManyMember
@@ -727,42 +527,26 @@ export function parseSnapshotDocument(
 ): SchemaSnapshot {
   const parsed = parseJsonBytes(bytes, `snapshots/${expectedHash}.json`);
   const record = exactObject(parsed, SNAPSHOT_KEYS, ["tables"], "snapshot");
-  if (!Array.isArray(record.tables)) refuse("snapshot.tables must be an array");
   const snapshot: SchemaSnapshot = {
-    tables: parseItems(record.tables, "snapshot.tables", parseTable),
+    tables: parseArray(record.tables, "snapshot.tables", parseTable),
   };
-  if ("enums" in record) {
-    if (!Array.isArray(record.enums)) refuse("snapshot.enums must be an array");
-    snapshot.enums = parseItems(record.enums, "snapshot.enums", parseEnum);
-  }
-  if ("polymorphicStorage" in record) {
-    if (!Array.isArray(record.polymorphicStorage)) {
-      refuse("snapshot.polymorphicStorage must be an array");
-    }
-    snapshot.polymorphicStorage = record.polymorphicStorage.map(
-      (storage, index) =>
-        parsePolymorphicStorage(
-          storage,
-          `snapshot.polymorphicStorage[${index}]`
-        )
+  if ("enums" in record)
+    snapshot.enums = parseArray(record.enums, "snapshot.enums", parseEnum);
+  if ("polymorphicStorage" in record)
+    snapshot.polymorphicStorage = parseArray(
+      record.polymorphicStorage,
+      "snapshot.polymorphicStorage",
+      parsePolymorphicStorage
     );
-  }
   if ("views" in record) {
-    if (!Array.isArray(record.views) || record.views.length === 0)
-      refuse("snapshot.views must be a non-empty array when present");
-    const views = parseItems(record.views, "snapshot.views", parseView);
+    const views = parseNonEmptyArray(record.views, "snapshot.views", parseView);
     if (!ascending(views.map(({ name }) => name)))
-      refuse("snapshot.views must be sorted by name, each name once");
+      refuse("snapshot.views not sorted/unique");
     snapshot.views = views;
   }
   assertCanonicalBytes(bytes, snapshot, `snapshots/${expectedHash}.json`);
-  const actual = domainHash(HASH_DOMAIN.snapshot, bytes);
-  if (actual !== expectedHash) {
-    throw new MigrationError(
-      "snapshot filename does not match its canonical bytes",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if (domainHash(HASH_DOMAIN.snapshot, bytes) !== expectedHash)
+    corrupt("snapshot hash mismatch");
   return snapshot;
 }
 
@@ -774,16 +558,13 @@ export function encodeSnapshot(snapshot: SchemaSnapshot): {
   return { bytes, snapshotHash: domainHash(HASH_DOMAIN.snapshot, bytes) };
 }
 
-function omitUndefinedKeys(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => omitUndefinedKeys(item));
-  }
+export function omitUndefinedKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(omitUndefinedKeys);
   if (!isRecord(value)) return value;
   const admitted: Record<string, unknown> = {};
   for (const key of Object.keys(value)) {
     const item = value[key];
-    if (item === undefined) continue;
-    admitted[key] = omitUndefinedKeys(item);
+    if (item !== undefined) admitted[key] = omitUndefinedKeys(item);
   }
   return admitted;
 }

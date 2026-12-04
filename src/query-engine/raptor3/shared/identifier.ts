@@ -174,26 +174,10 @@ export function aggregatedIdentifier(
 
 /** One phrase naming a column's identifier storage, for the refusal below. */
 function describeStorage(column: IdentifierColumn | undefined): string {
-  if (column === undefined) return "plain string text";
-  const stored =
-    column.representation === "text"
-      ? "as its own text"
-      : column.representation === "uuid"
-        ? "as a uuid payload"
-        : "as payload bytes";
-  return `${describeIdDomain(column.domain)}, stored ${stored}`;
+  if (column === undefined) return "plain string";
+  return `${describeIdDomain(column.domain)} (${column.representation})`;
 }
 
-/**
- * The comparability of two columns a FIELD REFERENCE puts side by side, or
- * the refusal's sentence when one public value would not have one physical
- * spelling in both.
- *
- * Admission cannot ask it: the interned filter schemas are model-blind and
- * see two strings. Two text columns compare whatever their domains — each
- * holds the whole public string — and two compact columns compare only inside
- * one domain in one storage.
- */
 export function incomparableIdentifiers(
   own: IdentifierColumn | undefined,
   other: IdentifierColumn | undefined,
@@ -205,9 +189,5 @@ export function incomparableIdentifiers(
     if (representation === "text") return undefined;
     if (sameIdDomain(own?.domain, other?.domain)) return undefined;
   }
-  return (
-    `'${ownField}' is ${describeStorage(own)} and '${otherField}' is ` +
-    `${describeStorage(other)}. Two columns compare only when one value has the ` +
-    "same physical spelling in both."
-  );
+  return `'${ownField}' (${describeStorage(own)}) incompatible with '${otherField}' (${describeStorage(other)}).`;
 }

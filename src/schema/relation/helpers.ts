@@ -87,7 +87,6 @@ export function automaticForeignKeyIndexName(
   return declaredNames.has(name) ? undefined : name;
 }
 
-/** Derive one portable junction constraint name from the side naming token. */
 export function getJunctionConstraintName(
   table: string,
   side: JunctionFieldGroup,
@@ -97,19 +96,12 @@ export function getJunctionConstraintName(
   if (!isValidSchemaIdentifier(name)) {
     throw new JunctionPhysicalNameError(
       "invalidIdentifier",
-      `Generated junction ${kind} name '${name}' is not a valid SQL identifier.`
+      `Invalid junction ${kind} name '${name}'`
     );
   }
   return name;
 }
 
-/**
- * Expand the two side naming tokens over their complete row keys. The four
- * guards live HERE and only here — row-key emptiness per side, token identifier
- * validity, expanded field identifier validity, and the cross-side field
- * collision — so the ordinary pair path and the variant member path share one
- * refusal set.
- */
 export function expandJunctionFieldGroups(
   sourceModelName: string,
   targetModelName: string,
@@ -118,40 +110,32 @@ export function expandJunctionFieldGroups(
   sourceRowKeyFields: readonly string[],
   targetRowKeyFields: readonly string[]
 ): JunctionFieldGroups {
-  if (sourceRowKeyFields.length === 0) {
-    throw new Error(
-      `Model '${sourceModelName}' has no primary key; a junction side requires a complete row key.`
-    );
-  }
-  if (targetRowKeyFields.length === 0) {
-    throw new Error(
-      `Model '${targetModelName}' has no primary key; a junction side requires a complete row key.`
-    );
+  const badId = (msg: string): never => {
+    throw new JunctionPhysicalNameError("invalidIdentifier", msg);
+  };
+  for (const [modelName, fields] of [
+    [sourceModelName, sourceRowKeyFields],
+    [targetModelName, targetRowKeyFields],
+  ] as const) {
+    if (fields.length === 0)
+      throw new Error(`Model '${modelName}' has no primary key`);
   }
   for (const token of [sourceToken, targetToken]) {
-    if (!isValidSchemaIdentifier(token)) {
-      throw new JunctionPhysicalNameError(
-        "invalidIdentifier",
-        `Junction side prefix '${token}' is not a valid SQL identifier.`
-      );
-    }
+    if (!isValidSchemaIdentifier(token))
+      badId(`Invalid junction prefix '${token}'`);
   }
   const source = junctionFieldGroup(sourceToken, sourceRowKeyFields.length);
   const target = junctionFieldGroup(targetToken, targetRowKeyFields.length);
   const occupied = new Map<string, string>();
   for (const field of [...source.fields, ...target.fields]) {
-    if (!isValidSchemaIdentifier(field)) {
-      throw new JunctionPhysicalNameError(
-        "invalidIdentifier",
-        `Expanded junction field '${field}' is not a valid SQL identifier.`
-      );
-    }
+    if (!isValidSchemaIdentifier(field))
+      badId(`Invalid junction field '${field}'`);
     const portableName = field.toLowerCase();
     const previous = occupied.get(portableName);
     if (previous !== undefined) {
       throw new JunctionPhysicalNameError(
         "collision",
-        `Junction fields '${previous}' and '${field}' collide after compound-prefix expansion.`
+        `Junction fields '${previous}' and '${field}' collide`
       );
     }
     occupied.set(portableName, field);

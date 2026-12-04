@@ -444,7 +444,7 @@ describe("relation arms", () => {
       })
     );
     expect(issues(error)).toEqual(["[J010] /models/user/fields/probe"]);
-    expect(error.issues[0]?.message).toContain("exact over the variant keys");
+    expect(error.issues[0]?.message).toContain("Must match ['a', 'b']");
     // The builder's own refusal is kept as the cause (the error framework
     // redacts its message); this boundary only attached the document location.
     expect(error.originalCause).toBeInstanceOf(Error);
@@ -458,15 +458,15 @@ describe("relation arms", () => {
     for (const [field, sentence] of [
       [
         '{ "type": "decimal", "precision": 10.5, "scale": 2 }',
-        "'precision' must be an integer between 1 and the maximum safe integer",
+        "'precision' must be positive int",
       ],
       [
         '{ "type": "decimal", "precision": 10, "scale": -0 }',
-        "'scale' must be an integer between 0 and precision",
+        "'scale' must be 0..precision",
       ],
       [
         '{ "type": "decimal", "precision": 4, "scale": 5 }',
-        "'scale' must be an integer between 0 and precision",
+        "'scale' must be 0..precision",
       ],
     ] as const) {
       const error = refusal(
@@ -556,9 +556,7 @@ describe("modifier legality", () => {
   it("re-throws a blob's deliberate refusal with the document path", () => {
     const error = refusal(withUserField({ type: "blob", array: true }));
     expect(issues(error)).toEqual(["[J010] /models/user/fields/probe/array"]);
-    expect(error.issues[0]?.message).toContain(
-      "Blob scalars don't support array modifier"
-    );
+    expect(error.issues[0]?.message).toContain("Blob cannot be array");
   });
 
   it("refuses a generator argument the generator does not take", () => {
@@ -605,7 +603,7 @@ describe("modifier legality", () => {
       expect(issues(error)).toEqual([
         "[J010] /models/user/fields/probe/generate",
       ]);
-      expect(error.issues[0]?.message).toContain("between 1 and 65536");
+      expect(error.issues[0]?.message).toContain("1..65536");
     }
   });
 });
@@ -671,7 +669,7 @@ describe("defaults", () => {
         "[J008] /models/user/fields/probe/default",
       ]);
       expect(error.issues[0]?.message).toContain(
-        "a JavaScript number is a double and is not accepted"
+        "Expected Decimal or decimal string (no exponent/number)"
       );
     }
     expect(String(serializedDefault({ ...decimal, default: "1.5" }))).toBe(

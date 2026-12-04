@@ -123,7 +123,7 @@ describe("D1 binding null-result statement contracts", () => {
       createSingleResultDriver(nullResult(1, lastRowId))._executeRaw(
         "INSERT INTO events DEFAULT VALUES"
       )
-    ).rejects.toThrow("an integer last_row_id");
+    ).rejects.toThrow("invalid results/meta");
   });
 
   test.each([

@@ -10,10 +10,85 @@ import type {
 } from "@schema/relation/static-membership";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
 import type { ModelSchemas } from "@validation/model";
-import { createSchema, fail, ok, validateSchema } from "../primitives/helpers";
-import v, { type V } from "../primitives/v";
+import { refuseDefaultOnlySkipDuplicates } from "@validation/model/args/mutation";
+import { array } from "../primitives/array";
+import { boolean } from "../primitives/boolean";
+import { entriesFromObject } from "../primitives/from-object";
+import {
+  createSchema,
+  fail,
+  issuesUnder,
+  ok,
+  validateSchema,
+} from "../primitives/helpers";
+import { object } from "../primitives/object";
+import { refused } from "../primitives/refused";
+import { singleOrArray } from "../primitives/single-or-array";
+import type { V } from "../primitives/v";
 import type { VibSchema } from "../types";
 import { isRecord } from "../value-guards";
+
+export const TO_MANY_QUANTIFIERS = ["some", "every", "none"] as const;
+
+export const quantifierEntries = <T>(where: T) => ({
+  some: where,
+  every: where,
+  none: where,
+});
+
+export const requireQuantifier = (
+  subject: string,
+  quantifiers: readonly string[]
+): ((value: Record<string, unknown>) => string | undefined) => {
+  const refusal = `${subject} requires one of: ${quantifiers.join(", ")}.`;
+  return (value) =>
+    quantifiers.some((q) => value[q] !== undefined) ? undefined : refusal;
+};
+
+export const linkedMany =
+  (linked: <S>(schema: S) => S) => (get: () => VibSchema<any, any>) => () =>
+    singleOrArray(linked(get()));
+
+export const upsertObject = (
+  where: () => VibSchema<any, any>,
+  create: () => VibSchema<any, any>,
+  update: () => VibSchema<any, any>
+) => object({ where, create, update }, { partial: false });
+
+export const connectOrCreateSchema = (
+  where: () => VibSchema<any, any>,
+  create: () => VibSchema<any, any>
+) => object({ where, create }, { partial: false });
+
+export const toOneSupplyEntries = (
+  create: () => VibSchema<any, any>,
+  connect: () => VibSchema<any, any>
+) => ({
+  create,
+  connect,
+  connectOrCreate: connectOrCreateSchema(connect, create),
+});
+
+export const coreProjectionEntries = (
+  core: () => {
+    readonly select: VibSchema<any, any>;
+    readonly include: VibSchema<any, any>;
+    readonly omit: VibSchema<any, any>;
+  }
+) => ({
+  select: () => core().select,
+  include: () => core().include,
+  omit: () => core().omit,
+});
+
+export const nestedCreateManySchema = (create: () => VibSchema<any, any>) =>
+  object(
+    {
+      data: () => array(create()),
+      skipDuplicates: boolean({ optional: true }),
+    },
+    { atLeast: ["data"], refuse: refuseDefaultOnlySkipDuplicates }
+  );
 
 /**
  * The one model a MODEL-target relation names. A variant target names several,
@@ -69,21 +144,20 @@ export type WhereWithLinkFilter<
  * order or a count, is refused with the same reason.
  */
 export const refusedRelationSchemas = (message: string) => {
-  const refused = v.refused(message);
+  const r = refused(message);
   return {
-    filter: refused,
-    create: refused,
-    createMany: refused,
-    update: refused,
-    select: refused,
-    include: refused,
-    orderBy: refused,
-    countFilter: refused,
-    aggregate: refused,
+    filter: r,
+    create: r,
+    createMany: r,
+    update: r,
+    select: r,
+    include: r,
+    orderBy: r,
+    countFilter: r,
+    aggregate: r,
   };
 };
 
-/** The declared model holding a slot's junction, where one does. */
 export const junctionModelOf = (
   resolved: ResolvedSlot
 ): AnyModel | undefined =>
@@ -91,19 +165,11 @@ export const junctionModelOf = (
     ? resolved.edge.topology.declared?.model
     : undefined;
 
-/**
- * A target's `where` as a slot reads it: the target's own, shared by every slot
- * reaching that model, and with `$through` beside it on a declared junction,
- * where a walk says `link` instead of the link row's filter. A thunk, because
- * the target's schemas are built only once something asks.
- */
 export const whereWithLinkFilter = (
   own: () => VibSchema<any, any>,
   junctionSchemas: JunctionSchemas,
   link: () => VibSchema<any, any> = () =>
-    v.object(
-      v.fromObject(junctionSchemas!().scalars as never, "filter").entries
-    )
+    object(entriesFromObject(junctionSchemas!().scalars as never, "filter"))
 ): (() => VibSchema<any, any>) => {
   if (!junctionSchemas) return own;
   let linked: VibSchema<any, any> | undefined;
@@ -146,18 +212,13 @@ export const withLinkWrite = (
     for (const [field, given] of Object.entries(value)) {
       if (given === undefined) continue;
       if (!Object.hasOwn(scalars, field))
-        return fail(`$through.${field} is not a column of the junction model`);
+        return fail(`$through.${field} is not a junction column`);
       if (members.has(modelScalars[field]!["~"].state.columnName ?? field))
-        return fail(
-          `$through.${field} is filled from the two rows the link joins, and cannot be written`
-        );
+        return fail(`$through.${field} is a read-only junction key`);
       const result = validateSchema(scalars[field]!.create, given);
       if (result.issues)
         return {
-          issues: result.issues.map((issue) => ({
-            ...issue,
-            path: ["$through", field, ...(issue.path ?? [])],
-          })),
+          issues: issuesUnder("$through", issuesUnder(field, result.issues)),
         };
       admitted[field] = result.value;
     }

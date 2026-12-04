@@ -195,7 +195,7 @@ describe("bulk insert row shapes", () => {
           },
         },
       })
-    ).rejects.toThrow("Explicit zero");
+    ).rejects.toThrow("0 disallowed on auto-increment");
     expect(await client.parent.count()).toBe(0);
   });
 
@@ -293,7 +293,7 @@ describe("bulk insert row shapes", () => {
         ],
         select: { id: true },
       })
-    ).rejects.toThrow("neither transactions nor atomic batch execution");
+    ).rejects.toThrow("lacks transactions and atomic batches");
     expect(await client.batchRow.count()).toBe(2);
   });
 });

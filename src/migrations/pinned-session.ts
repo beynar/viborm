@@ -129,7 +129,7 @@ export function openMigrationBatch(
   migrationDriver: BoundMigrationDriver
 ): MigrationBatch {
   const queries: BatchQuery[] = [
-    { sql: postgresSessionLimits(migrationDriver.limits).transaction },
+    { sql: postgresSessionLimits(migrationDriver.limits).t },
   ];
   const refusals: MigrationError[] = [];
   const producer: AnyDriver = Object.create(driver);
@@ -165,7 +165,7 @@ export function openMigrationBatch(
         const refusal = position && refusals[Number.parseInt(position[1]!, 36)];
         if (refusal) throw refusal;
         throw new MigrationError(
-          "The server refused the migration request, which rolled back: nothing of it was applied.",
+          "Server refused migration request; rolled back.",
           VibORMErrorCode.MIGRATION_FAILED,
           {
             cause: failure,
@@ -198,30 +198,45 @@ export interface PinnedSessionScope {
 
 /** The statements that impose, lift and reset one PostgreSQL session's limits. */
 interface PostgresSessionLimits {
-  /** Which of the optional settings this server has, read before `enter`. */
-  readonly settings: string;
-  /** Imposes the limits on the session, naming only `present` settings. */
-  enter(present: readonly string[]): string;
-  /** Resets what `enter(present)` set, one constant `RESET` each. */
-  exit(present: readonly string[]): readonly string[];
-  readonly transaction: string;
-  readonly unbound: string;
-  readonly rebound: string;
+  readonly s: string;
+  e(present: readonly string[]): string;
+  x(present: readonly string[]): readonly string[];
+  readonly t: string;
+  readonly u: string;
+  readonly r: string;
 }
 
 const DEFAULT_SCOPE: PinnedSessionScope = {
   connectionWait: DEFAULT_MIGRATION_LIMITS.connectionWait,
 };
 
-/**
- * Runs `body` against ONE reserved producer: this driver with its client
- * pinned to the reservation, so every statement, transactions included, runs
- * on one physical session (§3.5).
- *
- * The producer is discarded rather than released when the body throws or
- * condemns it; a LOST session is never written to again, and its failure
- * surfaces as the retryable connection error it is (plan S2).
- */
+async function resetSessionLimits(
+  driverName: string,
+  control: SessionControl,
+  limits: PostgresSessionLimits | undefined,
+  execute: (sql: string) => Promise<unknown>,
+  throwOnFailure: boolean
+): Promise<unknown> {
+  const present = control.ld();
+  if (limits === undefined || present === undefined || control.lost()) {
+    return undefined;
+  }
+  try {
+    for (const statement of limits.x(present)) {
+      await control.cleanup(() => execute(statement));
+    }
+    return undefined;
+  } catch (failure) {
+    const lostConnection = control.lost(failure, true);
+    control.ab();
+    const surfaced = lostConnection
+      ? failure
+      : limitsRefused(driverName, "reset", failure);
+    if (throwOnFailure) throw surfaced;
+    return surfaced;
+  }
+}
+
 export async function withPinnedSession<D extends AnyDriver, T>(
   driver: D,
   body: (pinned: D, control: SessionControl) => Promise<T>,
@@ -235,7 +250,7 @@ export async function withPinnedSession<D extends AnyDriver, T>(
     throw new FeatureNotSupportedError(
       driver.driverName,
       "pinnedSession",
-      "No session can be reserved through this driver: either the transport has no interactive session at all, or this view is itself one reserved session and reserving again would take a SECOND connection. A migration lock is session-scoped, so either way it could be released by a different connection — or never released at all."
+      "No interactive session available on this driver."
     );
   }
 
@@ -266,29 +281,14 @@ export async function withPinnedSession<D extends AnyDriver, T>(
         ? connectionLostError(driver.driverName, failure)
         : failure;
 
-    // Limits a stepwise program set on the session must not go back to the
-    // pool; a failed reset is RETURNED, so the release after it always runs.
-    // A session whose reset failed still carries them: it is abandoned
-    // (destroyed, never released to the pool) and the failure surfaces.
-    const resetLimits = async (): Promise<unknown> => {
-      const present = control.limited();
-      if (limits === undefined || present === undefined || control.lost()) {
-        return undefined;
-      }
-      try {
-        // Each reset is one cleanup statement, bounded on its own.
-        for (const statement of limits.exit(present)) {
-          await control.cleanup(() => view._executeRaw(statement));
-        }
-        return undefined;
-      } catch (resetFailure) {
-        const lostConnection = control.lost(resetFailure, true);
-        control.abandon();
-        return lostConnection
-          ? resetFailure
-          : limitsRefused(driver.driverName, "reset", resetFailure);
-      }
-    };
+    const resetLimits = () =>
+      resetSessionLimits(
+        driver.driverName,
+        control,
+        limits,
+        (statement) => view._executeRaw(statement),
+        false
+      );
 
     // The first failure stays primary; later ones are recorded beside it.
     const releaseAfter = async (
@@ -319,7 +319,7 @@ export async function withPinnedSession<D extends AnyDriver, T>(
       throw await releaseAfter(surface(resetFailure), undefined);
     }
     // Nothing else failed, so a release failure IS the failure.
-    await reservation.release(control.discarded(), false);
+    await reservation.release(control.dd(), false);
     return value;
   };
 
@@ -331,9 +331,7 @@ export async function withPinnedSession<D extends AnyDriver, T>(
   // (§3.5): a narrower lease lets a second command in, and a PostgreSQL
   // session advisory lock is reentrant. A transaction-bound caller is refused
   // before the lease rather than waiting on its own holder.
-  driver["assertBaseOperationAllowedDuringTransaction"](
-    driver["resolveExecutionContext"](undefined, "pinnedSession")
-  );
+  driver["assertPinnedSessionAllowed"]();
   const queue = driver["connectionQueue"];
   const identify = driver["physicalPinnedSession"];
   if (identify === undefined) {
@@ -349,14 +347,11 @@ export async function withPinnedSession<D extends AnyDriver, T>(
 
 /** The control of one reserved session, and what it knows about its connection. */
 interface SessionControl extends PinnedSessionControl {
-  discarded(): boolean;
+  dd(): boolean;
   lost(failure?: unknown, reported?: boolean): boolean;
-  /** Sends nothing more on this session, whose state can no longer be made clean. */
-  abandon(): void;
-  /** Records that the session itself now carries the command's limits, with the optional settings `present`. */
-  limit(present: readonly string[]): void;
-  /** The optional settings it carries when it does, and so must be reset before it goes back. */
-  limited(): readonly string[] | undefined;
+  ab(): void;
+  lm(present: readonly string[]): void;
+  ld(): readonly string[] | undefined;
 }
 
 function controlSession(
@@ -366,19 +361,18 @@ function controlSession(
   let discarded = false;
   let lost = false;
   let limited: readonly string[] | undefined;
-  const control = {
+  return {
     discard: () => {
       discarded = true;
     },
-    discarded: () => discarded,
-    abandon: () => {
+    dd: () => discarded,
+    ab: () => {
       lost = true;
     },
-    limit: (present: readonly string[]) => {
+    lm: (present: readonly string[]) => {
       limited = present;
     },
-    limited: () => limited,
-    /** With `reported`, whether `failure` itself reports the loss. */
+    ld: () => limited,
     lost: (failure?: unknown, reported = false) => {
       const reports =
         reservation.lost?.() !== undefined ||
@@ -390,7 +384,7 @@ function controlSession(
       settleWithin(run(), CLEANUP_BOUND_MS, () => {
         lost = true;
         return new ConnectionError(
-          `A cleanup statement of the pinned migration session on driver "${driver.driverName}" went unanswered for ${CLEANUP_BOUND_MS} ms; its connection is treated as lost.`,
+          `Pinned session cleanup timed out on "${driver.driverName}" (${CLEANUP_BOUND_MS}ms).`,
           {
             code: VibORMErrorCode.CONNECTION_TIMEOUT,
             meta: { driver: driver.driverName, operation: "pinnedSession" },
@@ -398,7 +392,6 @@ function controlSession(
         );
       }),
   };
-  return control;
 }
 
 /**
@@ -433,7 +426,7 @@ function connectionLostError(driverName: string, failure: unknown): unknown {
     return failure;
   }
   return new ConnectionError(
-    `The connection of the pinned migration session on driver "${driverName}" was lost. VibORM sent nothing more on it: the server rolls back its open transaction and frees its migration lock when that session ends. Run the command again; it re-reads the marker under the lock.`,
+    `Pinned migration session lost on "${driverName}"; retry under lock.`,
     {
       code: VibORMErrorCode.CONNECTION_FAILED,
       cause: errorCause(failure),
@@ -444,7 +437,7 @@ function connectionLostError(driverName: string, failure: unknown): unknown {
 
 function connectionWaitError(driverName: string, ms: number): ConnectionError {
   return new ConnectionError(
-    `Driver "${driverName}" got no connection for the migration session within ${ms} ms (connectionWait). Nothing was sent; the command can be retried.`,
+    `Driver "${driverName}" timed out acquiring migration session (${ms}ms).`,
     {
       code: VibORMErrorCode.CONNECTION_TIMEOUT,
       meta: { driver: driverName, operation: "pinnedSession" },
@@ -479,10 +472,10 @@ function createPinnedSessionView<D extends AnyDriver>(
   // The session's statements, its transactions' included, disclose failures
   // as the command's client does: only its `diagnostics`, not its chain.
   if (diagnostics !== undefined) {
-    Object.defineProperty(view, "boundContext", {
+    Object.defineProperty(view, "_bc", {
       value: snapshotExecutionContext(
         createExecutionContext({}, undefined, disclosingChain(diagnostics)),
-        driver["boundContext"]
+        driver._bc
       ),
     });
   }
@@ -518,13 +511,10 @@ function createPinnedSessionView<D extends AnyDriver>(
         params: unknown[] | undefined,
         context?: QueryExecutionContext
       ) {
-        // Nothing more is sent on a lost connection (plan S2).
         if (control.lost())
           throw connectionLostError(driver.driverName, undefined);
         const locked = LOCKED.get(this);
-        await locked?.before(sql);
-        // A `CONCURRENTLY` statement runs without the session's limits, which
-        // would cut it short: an INVALID index, a pending detach (plan S1).
+        await locked?.b(sql);
         const send = (statement: string, parameters?: unknown[]) =>
           executeRaw.call(this, client, statement, parameters, context);
         const run = async () => {
@@ -532,48 +522,39 @@ function createPinnedSessionView<D extends AnyDriver>(
             if (limits === undefined || !runsConcurrently(sql)) {
               return await send(sql, params);
             }
-            await send(limits.unbound);
+            await send(limits.u);
             const result = await send(sql, params);
-            await send(limits.rebound);
+            await send(limits.r);
             return result;
           } catch (failure) {
             control.lost(failure);
             throw failure;
           }
         };
-        // Awaited, never returned or chained: `run` and `failed` can reject
-        // before an `async` frame or a `.catch` adopts their promise a
-        // microtask later, which workerd's process emulation reports as
-        // unhandled (`nodejs-compat-rejections.test.ts`).
         try {
           return await run();
         } catch (failure) {
           if (locked === undefined) throw failure;
-          return await locked.failed(failure);
+          return await locked.x(failure);
         }
       },
     },
-    // The lease holds the queue for the whole session, so there is no queue
-    // wait left to bound.
     transactionOptionSupport: {
       value: (): TransactionOptionSupport =>
         support.maxWait === "queue"
           ? {
               ...support,
               maxWait: "unsupported",
-              maxWaitReason:
-                "the pinned session holds the connection queue's lease for its whole duration, so there is no queue wait to bound",
+              maxWaitReason: "pinned session holds connection queue",
             }
           : support,
     },
     migrationNamespaceAttestation: {
       value: driver.migrationNamespaceAttestation,
     },
-    // The hook runs outside any transaction: a SQLite command's locked
-    // transaction ends before it.
     beforeForeignKeysOff: {
       async value(this: AnyDriver) {
-        await LOCKED.get(this)?.between();
+        await LOCKED.get(this)?.t();
         await beforeForeignKeysOff?.call(this);
       },
     },
@@ -581,12 +562,6 @@ function createPinnedSessionView<D extends AnyDriver>(
   return view;
 }
 
-/**
- * One transaction on the already-reserved session, as `BEGIN`/`COMMIT`/
- * `ROLLBACK` on that producer: under a lock the session already holds
- * (MySQL's, or a PostgreSQL stepwise program's), opening with the PostgreSQL
- * limits (plan S1), and sending no `ROLLBACK` after a lost connection (S2).
- */
 function runPinnedTransaction<T>(
   view: AnyDriver,
   session: unknown,
@@ -595,15 +570,14 @@ function runPinnedTransaction<T>(
   control: PinnedSessionControl,
   limits: PostgresSessionLimits | undefined
 ): Promise<T> {
-  const locked = LOCKED.get(view)?.group(() => fn(session));
+  const locked = LOCKED.get(view)?.g(() => fn(session));
   if (locked !== undefined) return locked;
   const statement = (sql: string) =>
     view["executeRaw"](session, sql, undefined, context);
   return runTransactionLifecycle({
     begin: () => statement("BEGIN"),
-    // The session IS the transaction: a nested `$transaction` is a SAVEPOINT.
     callback: async () => {
-      if (limits !== undefined) await statement(limits.transaction);
+      if (limits !== undefined) await statement(limits.t);
       return fn(session);
     },
     commit: () => statement("COMMIT"),
@@ -711,61 +685,30 @@ export function withLockedMigrationProducer<T>(
       LOCKED.set(pinned, locked);
       let result: T;
       try {
-        if (holdsSession) await locked.hold();
+        if (holdsSession) await locked.h();
         result = await run(pinned);
       } catch (error) {
-        await locked.abort(error);
+        await locked.a(error);
         throw error;
       }
-      await locked.finish();
+      await locked.f();
       return result;
     },
     scope
   );
 }
 
-/**
- * The locked transactions one PostgreSQL or SQLite command runs in (plans D1,
- * S5), opened on demand before each statement: PostgreSQL `BEGIN`, its limits
- * and the bounded transaction lock; SQLite `BEGIN IMMEDIATE`. The first opens
- * before the namespace proof, so every decision is read under the lock.
- *
- * PostgreSQL stepwise work and `CONCURRENTLY` statements take the session lock
- * inside the open locked transaction, so the lock is never let go between the
- * decision and the work; where the command holds the session lock from its
- * start (`hold`, PlanetScale's Neki), no transaction lock is taken at all. SQLite's `PRAGMA foreign_keys` switch runs between
- * two transactions. A commit without the session lock lets the lock go, and
- * {@link lockedSinceDecision} is then false.
- */
 interface LockedTransactions {
-  /** Readies the session for one statement sent outside a group. */
-  before(sql: string): Promise<void>;
-  /** Ends what one statement's failure ended, then rethrows it. */
-  failed(failure: unknown): Promise<never>;
-  /** Runs one transactional group, or `undefined` once stepwise work took the session lock. */
-  group<T>(fn: () => Promise<T>): Promise<T> | undefined;
-  /** Marks the work about to run as stepwise (PostgreSQL). */
-  stepwise(): void;
-  /**
-   * Takes the session lock alone, in autocommit, before the command's first
-   * statement, waiting as `begin` does; the session's limits follow it
-   * (PlanetScale's Neki). Every transaction after it is a plain one.
-   */
-  hold(): Promise<void>;
-  /** Ends the open locked transaction: SQLite's pragma, a PostgreSQL bootstrap. */
-  between(): Promise<void>;
-  /**
-   * Ends it before the caller's own work. A session lock held alone (Neki) is
-   * released too, the session's limits reset first, and both are taken again
-   * before the next statement: the lock is then not continuous.
-   */
-  letGo(): Promise<void>;
-  /** Whether the lock has been held without a gap since the first read. */
-  continuous(): boolean;
-  /** Ends a command that succeeded: commits, then releases the session lock. */
-  finish(): Promise<void>;
-  /** Ends a command that failed: rolls back, releases, never replaces `cause`. */
-  abort(cause: unknown): Promise<void>;
+  b(sql: string): Promise<void>;
+  x(failure: unknown): Promise<never>;
+  g<T>(fn: () => Promise<T>): Promise<T> | undefined;
+  w(): void;
+  h(): Promise<void>;
+  t(): Promise<void>;
+  l(): Promise<void>;
+  c(): boolean;
+  f(): Promise<void>;
+  a(cause: unknown): Promise<void>;
 }
 
 const LOCKED = new WeakMap<object, LockedTransactions>();
@@ -778,7 +721,7 @@ const LOCKED = new WeakMap<object, LockedTransactions>();
 function openFrame(driver: AnyDriver): Promise<MigrationFrame> {
   if (!opensFrames(driver))
     throw new MigrationError(
-      `The SQLite driver "${driver.driverName}" declares \`exclusion: "frame"\` and implements no \`openMigrationFrame()\`, so no migration lock can be taken.`,
+      `SQLite driver "${driver.driverName}" declares exclusion "frame" without openMigrationFrame().`,
       VibORMErrorCode.DRIVER_NOT_SUPPORTED,
       { meta: { driver: driver.driverName } }
     );
@@ -868,8 +811,7 @@ function lockTransactions(
   // of what it takes, until the lock is free or `lockWait` is spent.
   const lockFree = `${migrationLockFree(migrationDriver)} AS acquired`;
   const tryLock = sqlite ? null : `SELECT ${lockFree}`;
-  const enter =
-    limits === undefined ? tryLock : `${limits.transaction}, ${lockFree}`;
+  const enter = limits === undefined ? tryLock : `${limits.t}, ${lockFree}`;
   // Each jittered pause doubles up to the cap; past `lockWait` the lock is
   // not held.
   const waiting = () => {
@@ -918,23 +860,22 @@ function lockTransactions(
   const imposeLimits = async (): Promise<void> => {
     if (limits === undefined) return;
     try {
-      const { rows } = await run<{ name: unknown }>(limits.settings);
+      const { rows } = await run<{ name: unknown }>(limits.s);
       const present = rows.flatMap(({ name }) =>
         typeof name === "string" ? [name] : []
       );
-      await run(limits.enter(present));
-      control.limit(present);
+      await run(limits.e(present));
+      control.lm(present);
     } catch (failure) {
       if (control.lost(failure)) throw failure;
       throw limitsRefused(pinned.driverName, "enter", failure);
     }
   };
-  // A transaction under the session lock held alone: its limits, no lock.
   const beginUnderSessionLock = async (): Promise<void> => {
     if (!sessionLocked) await hold();
     await run("BEGIN");
     open = true;
-    if (limits !== undefined) await run(limits.transaction);
+    if (limits !== undefined) await run(limits.t);
   };
   const hold = async (): Promise<void> => {
     const wait = waiting();
@@ -963,22 +904,7 @@ function lockTransactions(
   const letGo = async (): Promise<void> => {
     await between();
     if (!(heldAlone && sessionLocked)) return;
-    const present = control.limited();
-    if (limits !== undefined && present !== undefined) {
-      // Each reset is bounded like every cleanup statement (plan S2): one no
-      // one answers loses the session, and its lock with it, within
-      // CLEANUP_BOUND_MS instead of holding both while other commands wait.
-      try {
-        for (const statement of limits.exit(present)) {
-          await control.cleanup(() => run(statement));
-        }
-      } catch (failure) {
-        const lostConnection = control.lost(failure, true);
-        control.abandon();
-        if (lostConnection) throw failure;
-        throw limitsRefused(pinned.driverName, "reset", failure);
-      }
-    }
+    await resetSessionLimits(pinned.driverName, control, limits, run, true);
     await releaseLock(direct, migrationDriver, control);
     sessionLocked = false;
     continuous = false;
@@ -997,7 +923,7 @@ function lockTransactions(
   };
 
   return {
-    async failed(failure) {
+    async x(failure) {
       if (!(sqlite || grouped || control.lost(failure))) {
         await rollback().catch((cleanup: unknown) => {
           throw withSuppressedFailure(failure, cleanup);
@@ -1005,7 +931,7 @@ function lockTransactions(
       }
       throw failure;
     },
-    async before(sql) {
+    async b(sql) {
       if (heldAlone && !sessionLocked) await hold();
       if (grouped || sessionLocked) return;
       if (sqlite && FOREIGN_KEYS_SWITCH.test(sql)) {
@@ -1018,7 +944,7 @@ function lockTransactions(
       }
       if (!open) await begin();
     },
-    group(fn) {
+    g(fn) {
       if (sessionLocked && !heldAlone) return undefined;
       return runTransactionLifecycle({
         begin: () => {
@@ -1037,14 +963,14 @@ function lockTransactions(
         rollback,
       });
     },
-    stepwise() {
+    w() {
       armed = true;
     },
-    hold,
-    between,
-    letGo,
-    continuous: () => continuous,
-    async finish() {
+    h: hold,
+    t: between,
+    l: letGo,
+    c: () => continuous,
+    async f() {
       if (open) {
         try {
           await commit();
@@ -1055,66 +981,33 @@ function lockTransactions(
       }
       if (sessionLocked) await releaseLock(direct, migrationDriver, control);
     },
-    abort,
+    a: abort,
   };
 }
 
-/**
- * Commits a PostgreSQL command's open locked transaction after a bootstrap,
- * before any statement writes the control tables: PlanetScale's Neki plans a
- * statement against the schema committed before its transaction, so a control
- * table created in the same one is not there for it. SQLite writes them in the
- * transaction that made them; MySQL commits each DDL as it runs. The next
- * statement opens another, and {@link lockedSinceDecision} is then false.
- */
 export async function commitLockedTransaction(
   pinned: AnyDriver,
   command: BoundMigrationDriver
 ): Promise<void> {
   if (command.target.dialect === "postgresql") {
-    await LOCKED.get(pinned)?.between();
+    await LOCKED.get(pinned)?.t();
   }
 }
 
-/**
- * Lets the command's lock go before the caller's own work, such as a
- * `resolve` callback, which no lock waits on: past `idleTimeout` PostgreSQL
- * ends the session, and SQLite's `BEGIN IMMEDIATE` holds every other writer.
- * The open locked transaction ends; on Neki the session lock held alone is
- * released, its limits reset. The next statement takes the lock again, and
- * {@link lockedSinceDecision} is then false.
- */
 export async function letLockGo(pinned: AnyDriver): Promise<void> {
-  await LOCKED.get(pinned)?.letGo();
+  await LOCKED.get(pinned)?.l();
 }
 
-/**
- * Whether `producer`'s command has held its migration lock without a gap since
- * it read its decision; always true on MySQL, which holds a session lock.
- */
 export function lockedSinceDecision(producer: AnyDriver): boolean {
-  return LOCKED.get(producer)?.continuous() ?? true;
+  return LOCKED.get(producer)?.c() ?? true;
 }
 
-/** The settings a session's limits set only where the server has them. */
 const OPTIONAL_SESSION_SETTINGS = [
   "idle_in_transaction_session_timeout",
   "idle_session_timeout",
   "client_connection_check_interval",
 ] as const;
 
-/**
- * The PostgreSQL statements behind one command's time limits (plan S1).
- *
- * Every migration transaction opens with its own `SET LOCAL` limits, which
- * leave with it (plan D1); the session carries them only while it holds the
- * session lock (stepwise work, or PlanetScale's Neki for the whole command),
- * and is `RESET` before it goes back. Every setting is named by a constant:
- * Neki refuses `set_config` with a computed name in a routine body (`42501`)
- * and a `set_config` over `pg_settings` rows (`NK013`). Which optional
- * settings the server has is read first (`settings`); the idle limits are
- * never set on PGlite, whose in-process backend hangs on either idle timer.
- */
 function postgresSessionLimits(
   limits: ResolvedMigrationLimits
 ): PostgresSessionLimits {
@@ -1123,15 +1016,14 @@ function postgresSessionLimits(
   const { lockTimeout, statementTimeout, idleTimeout } = limits;
   const set = (name: string, value: number) =>
     `, set_config('${name}', '${value}', false)`;
+  const idleInTx = OPTIONAL_SESSION_SETTINGS[0];
   return {
-    settings: `SELECT name FROM pg_catalog.pg_settings WHERE name IN (${OPTIONAL_SESSION_SETTINGS.map((name) => `'${name}'`).join(", ")}) AND pg_catalog.version() NOT LIKE '%emscripten%' ORDER BY name`,
-    enter: (present) => {
+    s: `SELECT name FROM pg_catalog.pg_settings WHERE name IN (${OPTIONAL_SESSION_SETTINGS.map((name) => `'${name}'`).join(", ")}) AND pg_catalog.version() NOT LIKE '%emscripten%' ORDER BY name`,
+    e: (present) => {
       const idle = OPTIONAL_SESSION_SETTINGS.slice(0, 2)
         .filter((name) => present.includes(name))
         .map((name) => set(name, idleTimeout))
         .join("");
-      // Refused where the platform cannot check the socket, which is no
-      // reason to refuse the command.
       const check = present.includes("client_connection_check_interval")
         ? `
 BEGIN
@@ -1143,15 +1035,13 @@ END;`
 PERFORM ${bound(lockTimeout, statementTimeout, false)}${idle};${check}
 END$viborm_limits$`;
     },
-    exit: (present) =>
+    x: (present) =>
       ["lock_timeout", "statement_timeout", ...present].map(
         (name) => `RESET ${name}`
       ),
-    // Repeated in each transaction under the session lock too: a migration's
-    // own SQL may change the session's values.
-    transaction: `SELECT ${bound(lockTimeout, statementTimeout, true)}, set_config('idle_in_transaction_session_timeout', CASE WHEN pg_catalog.version() LIKE '%emscripten%' THEN pg_catalog.current_setting('idle_in_transaction_session_timeout') ELSE '${idleTimeout}' END, true)`,
-    unbound: `SELECT ${bound(0, 0, false)}`,
-    rebound: `SELECT ${bound(lockTimeout, statementTimeout, false)}`,
+    t: `SELECT ${bound(lockTimeout, statementTimeout, true)}, set_config('${idleInTx}', CASE WHEN pg_catalog.version() LIKE '%emscripten%' THEN pg_catalog.current_setting('${idleInTx}') ELSE '${idleTimeout}' END, true)`,
+    u: `SELECT ${bound(0, 0, false)}`,
+    r: `SELECT ${bound(lockTimeout, statementTimeout, false)}`,
   };
 }
 
@@ -1166,12 +1056,8 @@ function limitsRefused(
   step: "enter" | "reset",
   failure: unknown
 ): MigrationError {
-  const what =
-    step === "enter"
-      ? "refused the migration session's time limits, so the command stopped there and its session lock was let go"
-      : "refused to reset the migration session's time limits; the connection was closed rather than returned to the pool";
   return new MigrationError(
-    `Driver "${driverName}": the server ${what}.`,
+    `Driver "${driverName}": server refused to ${step === "enter" ? "set" : "reset"} session limits.`,
     VibORMErrorCode.MIGRATION_LOCK_FAILED,
     {
       cause: errorCause(failure),
@@ -1250,7 +1136,7 @@ export function mayWrapTransaction(
   dialect: string,
   transactional: boolean
 ): boolean {
-  if (!transactional) LOCKED.get(producer)?.stepwise();
+  if (!transactional) LOCKED.get(producer)?.w();
   return transactional && dialect !== "mysql" && producer.supportsTransactions;
 }
 
@@ -1365,12 +1251,8 @@ function partialProgramFailure(
   cause: unknown,
   committed: string | undefined
 ): MigrationError {
-  const boundary =
-    committed ?? "(none — the failure came before any statement completed)";
   return new MigrationError(
-    "This migration program failed partway through. MySQL commits DDL as each statement runs, so NOTHING was rolled back: every statement that completed stands, and VibORM makes no claim about whether the statement that failed took effect. " +
-      `The last statement that completed was: ${boundary}. ` +
-      "Estate artifacts and the control plane were not rewritten as a successful apply — fix the cause and re-run.",
+    `MySQL migration failed partway (not rolled back). Last completed: ${committed ?? "(none)"}.`,
     VibORMErrorCode.MIGRATION_PARTIAL_EFFECT,
     { cause: errorCause(cause), meta: providerFacts(cause) }
   );
@@ -1414,13 +1296,21 @@ async function lockHeld(
   return migrationDriver.provesLockAcquired(rows);
 }
 
+function lockError(message: string, error?: unknown): MigrationError {
+  return new MigrationError(
+    message,
+    VibORMErrorCode.MIGRATION_LOCK_FAILED,
+    error === undefined
+      ? undefined
+      : { cause: errorCause(error), meta: providerFacts(error) }
+  );
+}
+
 function lockNotConfirmed(
   migrationDriver: BoundMigrationDriver
 ): MigrationError {
-  return new MigrationError(
-    `Failed to acquire the migration lock for ${describeEstate(migrationDriver)}: the provider did not confirm the lock. ` +
-      "A wait that timed out, an error, or a malformed answer all mean the lock is NOT held; VibORM will not run migration work on that assumption.",
-    VibORMErrorCode.MIGRATION_LOCK_FAILED
+  return lockError(
+    `Migration lock not confirmed for ${describeEstate(migrationDriver)}.`
   );
 }
 
@@ -1428,10 +1318,9 @@ function lockStatementFailed(
   migrationDriver: BoundMigrationDriver,
   error: unknown
 ): MigrationError {
-  return new MigrationError(
-    `Failed to acquire the migration lock for ${describeEstate(migrationDriver)}: the lock statement itself failed.`,
-    VibORMErrorCode.MIGRATION_LOCK_FAILED,
-    { cause: errorCause(error), meta: providerFacts(error) }
+  return lockError(
+    `Migration lock failed for ${describeEstate(migrationDriver)}.`,
+    error
   );
 }
 
@@ -1476,18 +1365,16 @@ async function releaseLock(
   } catch (error) {
     control.discard();
     if (control.lost(error)) throw error;
-    throw new MigrationError(
-      `Failed to release the migration lock for ${describeEstate(migrationDriver)}. The pinned session was discarded rather than returned to the pool.`,
-      VibORMErrorCode.MIGRATION_LOCK_FAILED,
-      { cause: errorCause(error), meta: providerFacts(error) }
+    throw lockError(
+      `Failed to release migration lock for ${describeEstate(migrationDriver)}; session discarded.`,
+      error
     );
   }
 
   if (!migrationDriver.provesLockReleased(rows)) {
     control.discard();
-    throw new MigrationError(
-      `Failed to release the migration lock for ${describeEstate(migrationDriver)}: the provider did not confirm the release. The pinned session was discarded rather than returned to the pool, so the lock cannot outlive the connection.`,
-      VibORMErrorCode.MIGRATION_LOCK_FAILED
+    throw lockError(
+      `Migration lock release not confirmed for ${describeEstate(migrationDriver)}; session discarded.`
     );
   }
 }

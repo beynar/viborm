@@ -5,19 +5,24 @@
  * admission lives next to the ledger event that carries it.
  */
 
-import { MigrationError, VibORMErrorCode } from "../errors";
-import { isBoolean, isRecord, isString } from "../validation/value-guards";
+import { isRecord, isString } from "../validation/value-guards";
 import { canonicalizeJson } from "./canonical-json";
 import { domainHash, HASH_DOMAIN, parseSha256, type Sha256 } from "./identity";
 import { parseDispatch } from "./v1-parse-dispatch";
 import {
-  exactObject,
+  corrupt,
+  exactKeys,
+  ks,
+  nullableField,
+  parseArray,
+  parseBoolean,
   parseFiniteInteger,
   parseFormat,
   parseItems,
   parseMember,
   parseRequiredString,
   refuse,
+  reqStr,
 } from "./v1-parse-shared";
 import type {
   LedgerEffectStateV1,
@@ -37,67 +42,40 @@ export function eventIdFor(event: Omit<LedgerEventV1, "eventId">): Sha256 {
   return domainHash(HASH_DOMAIN.event, canonicalizeJson(event));
 }
 
-const MARKER_KEYS = [
-  "estateHash",
-  "format",
-  "path",
-  "pathHash",
-  "revision",
-  "snapshotHash",
-  "stateId",
-  "updatedAt",
-] as const;
-const PATH_EDGE_KEYS = [
-  "baselineBoundary",
-  "stateId",
-  "transitionHash",
-] as const;
+const sha = (record: Record<string, unknown>, key: string, label: string) =>
+  parseSha256(record[key], `${label}.${key}`);
+const nullSha = (record: Record<string, unknown>, key: string, label: string) =>
+  nullableField(record[key], parseSha256, `${label}.${key}`);
+const nullStr = (record: Record<string, unknown>, key: string, label: string) =>
+  nullableField(record[key], parseRequiredString, `${label}.${key}`);
+
+const MARKER_KEYS = ks(
+  "estateHash format path pathHash revision snapshotHash stateId updatedAt"
+);
+const PATH_EDGE_KEYS = ks("baselineBoundary stateId transitionHash");
 
 export function parseMarkerRow(value: unknown): MigrationMarkerV1 {
-  const record = exactObject(
-    value,
-    MARKER_KEYS,
-    MARKER_KEYS,
-    "migration marker"
-  );
-  if (!Array.isArray(record.path)) refuse("marker.path must be an array");
-  const path = record.path.map((edge, index) => {
-    const item = exactObject(
-      edge,
-      PATH_EDGE_KEYS,
-      PATH_EDGE_KEYS,
-      `marker.path[${index}]`
-    );
-    if (!isBoolean(item.baselineBoundary)) {
-      refuse(`marker.path[${index}].baselineBoundary must be boolean`);
-    }
+  const record = exactKeys(value, MARKER_KEYS, "migration marker");
+  const path = parseArray(record.path, "marker.path", (edge, edgeLabel) => {
+    const item = exactKeys(edge, PATH_EDGE_KEYS, edgeLabel);
     return {
-      stateId: parseSha256(item.stateId, `marker.path[${index}].stateId`),
-      transitionHash: parseSha256(
-        item.transitionHash,
-        `marker.path[${index}].transitionHash`
+      stateId: sha(item, "stateId", edgeLabel),
+      transitionHash: sha(item, "transitionHash", edgeLabel),
+      baselineBoundary: parseBoolean(
+        item.baselineBoundary,
+        `${edgeLabel}.baselineBoundary`
       ),
-      baselineBoundary: item.baselineBoundary,
     };
   });
-  const pathHash = parseSha256(record.pathHash, "marker.pathHash");
-  if (pathHash !== encodePathHash(path)) {
-    throw new MigrationError(
-      "marker.pathHash does not match the stored path",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
-  if (!isString(record.updatedAt) || record.updatedAt.length === 0) {
-    refuse("marker.updatedAt must be an ISO timestamp");
-  }
+  const pathHash = sha(record, "pathHash", "marker");
+  if (pathHash !== encodePathHash(path)) corrupt("marker.pathHash mismatch");
+  if (!isString(record.updatedAt) || record.updatedAt.length === 0)
+    refuse("marker.updatedAt invalid");
   return {
     format: parseFormat(record.format, "marker"),
-    estateHash: parseSha256(record.estateHash, "marker.estateHash"),
-    stateId:
-      record.stateId === null
-        ? null
-        : parseSha256(record.stateId, "marker.stateId"),
-    snapshotHash: parseSha256(record.snapshotHash, "marker.snapshotHash"),
+    estateHash: sha(record, "estateHash", "marker"),
+    stateId: nullSha(record, "stateId", "marker"),
+    snapshotHash: sha(record, "snapshotHash", "marker"),
     path,
     pathHash,
     revision: parseFiniteInteger(record.revision, "marker.revision"),
@@ -105,7 +83,7 @@ export function parseMarkerRow(value: unknown): MigrationMarkerV1 {
   };
 }
 
-const PREDICATE_KEYS = ["deparsed", "index", "table"] as const;
+const PREDICATE_KEYS = ks("deparsed index table");
 
 /**
  * The marker row: the marker and, beside it, the partial-index predicates an
@@ -119,16 +97,14 @@ export function parseMarkerPayload(value: unknown): {
     return { marker: parseMarkerRow(value), predicates: [] };
   }
   const { predicates, ...marker } = value;
-  if (!Array.isArray(predicates)) refuse("marker predicates must be an array");
   return {
     marker: parseMarkerRow(marker),
-    predicates: predicates.map((item: unknown, position) => {
-      const label = `marker predicates[${position}]`;
-      const record = exactObject(item, PREDICATE_KEYS, PREDICATE_KEYS, label);
+    predicates: parseArray(predicates, "marker predicates", (item, label) => {
+      const record = exactKeys(item, PREDICATE_KEYS, label);
       return {
-        table: parseRequiredString(record.table, `${label}.table`),
-        index: parseRequiredString(record.index, `${label}.index`),
-        deparsed: parseRequiredString(record.deparsed, `${label}.deparsed`),
+        table: reqStr(record, "table", label),
+        index: reqStr(record, "index", label),
+        deparsed: reqStr(record, "deparsed", label),
       };
     }),
   };
@@ -160,147 +136,81 @@ const DIRECTIONS: readonly LedgerEventV1["direction"][] = [
   "baseline",
   "resolve",
 ];
-const LEDGER_KEYS = [
-  "attemptId",
-  "direction",
-  "dispatchId",
-  "effectState",
-  "estateHash",
-  "eventId",
-  "failure",
-  "finishedAt",
-  "format",
-  "fromState",
-  "kind",
-  "operationId",
-  "snapshotHash",
-  "sqlHash",
-  "startedAt",
-  "toState",
-  "toolVersion",
-  "transitionHash",
-] as const;
-const RESET_LEDGER_KEYS = [...LEDGER_KEYS, "resetPlan"] as const;
-const RESET_PLAN_KEYS = [
-  "clearDispatches",
-  "estateHash",
-  "referencedStates",
-  "replayPath",
-  "resetPlanHash",
-  "sourceFingerprint",
-  "sourceRevision",
-  "targetIdentity",
-] as const;
+const LEDGER_KEYS = ks(
+  "attemptId direction dispatchId effectState estateHash eventId failure finishedAt format fromState kind operationId snapshotHash sqlHash startedAt toState toolVersion transitionHash"
+);
+const RESET_LEDGER_KEYS = [...LEDGER_KEYS, "resetPlan"];
+const RESET_PLAN_KEYS = ks(
+  "clearDispatches estateHash referencedStates replayPath resetPlanHash sourceFingerprint sourceRevision targetIdentity"
+);
 
 export function parseLedgerEvent(value: unknown): LedgerEventV1 {
   if (!isRecord(value)) refuse("ledger event must be an object");
   const kind = parseMember(
     value.kind,
     LEDGER_KINDS,
-    "ledger event.kind is not a V1 kind"
+    "ledger event.kind invalid"
   );
-  const record = exactObject(
+  const record = exactKeys(
     value,
-    kind === "reset-started" ? RESET_LEDGER_KEYS : LEDGER_KEYS,
     kind === "reset-started" ? RESET_LEDGER_KEYS : LEDGER_KEYS,
     "ledger event"
   );
   const event = {
     format: parseFormat(record.format, "ledger event"),
-    eventId: parseSha256(record.eventId, "ledger.eventId"),
-    attemptId: parseSha256(record.attemptId, "ledger.attemptId"),
+    eventId: sha(record, "eventId", "ledger"),
+    attemptId: sha(record, "attemptId", "ledger"),
     kind,
-    estateHash: parseSha256(record.estateHash, "ledger.estateHash"),
-    snapshotHash: parseSha256(record.snapshotHash, "ledger.snapshotHash"),
-    sqlHash:
-      record.sqlHash === null
-        ? null
-        : parseSha256(record.sqlHash, "ledger.sqlHash"),
-    fromState:
-      record.fromState === null
-        ? null
-        : parseSha256(record.fromState, "ledger.fromState"),
-    toState:
-      record.toState === null
-        ? null
-        : parseSha256(record.toState, "ledger.toState"),
-    transitionHash:
-      record.transitionHash === null
-        ? null
-        : parseSha256(record.transitionHash, "ledger.transitionHash"),
+    estateHash: sha(record, "estateHash", "ledger"),
+    snapshotHash: sha(record, "snapshotHash", "ledger"),
+    sqlHash: nullSha(record, "sqlHash", "ledger"),
+    fromState: nullSha(record, "fromState", "ledger"),
+    toState: nullSha(record, "toState", "ledger"),
+    transitionHash: nullSha(record, "transitionHash", "ledger"),
     direction: parseMember(
       record.direction,
       DIRECTIONS,
-      "ledger event.direction is invalid"
+      "ledger event.direction invalid"
     ),
-    operationId:
-      record.operationId === null
-        ? null
-        : parseRequiredString(record.operationId, "ledger.operationId"),
-    dispatchId:
-      record.dispatchId === null
-        ? null
-        : parseSha256(record.dispatchId, "ledger.dispatchId"),
+    operationId: nullStr(record, "operationId", "ledger"),
+    dispatchId: nullSha(record, "dispatchId", "ledger"),
     effectState: parseMember(
       record.effectState,
       EFFECT_STATES,
-      "ledger event.effectState is invalid"
+      "ledger event.effectState invalid"
     ),
-    startedAt: parseRequiredString(record.startedAt, "ledger.startedAt"),
-    finishedAt:
-      record.finishedAt === null
-        ? null
-        : parseRequiredString(record.finishedAt, "ledger.finishedAt"),
-    toolVersion: parseRequiredString(record.toolVersion, "ledger.toolVersion"),
-    failure:
-      record.failure === null
-        ? null
-        : parseRequiredString(record.failure, "ledger.failure"),
+    startedAt: reqStr(record, "startedAt", "ledger"),
+    finishedAt: nullStr(record, "finishedAt", "ledger"),
+    toolVersion: reqStr(record, "toolVersion", "ledger"),
+    failure: nullStr(record, "failure", "ledger"),
   };
   const admitted =
     kind === "reset-started"
       ? { ...event, resetPlan: parseResetPlan(record.resetPlan) }
       : event;
   const { eventId, ...body } = admitted;
-  if (eventId !== eventIdFor(body)) {
-    throw new MigrationError(
-      "ledger eventId does not match the canonical event",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if (eventId !== eventIdFor(body)) corrupt("ledger eventId mismatch");
   return admitted;
 }
 
 function parseResetPlan(value: unknown): ResetPlanV1 {
-  const record = exactObject(
-    value,
-    RESET_PLAN_KEYS,
-    RESET_PLAN_KEYS,
-    "reset plan"
-  );
+  const record = exactKeys(value, RESET_PLAN_KEYS, "reset plan");
   if (
     !(
       Array.isArray(record.replayPath) &&
       Array.isArray(record.clearDispatches) &&
       Array.isArray(record.referencedStates)
     )
-  ) {
-    refuse("reset plan arrays are malformed");
-  }
+  )
+    refuse("reset plan arrays malformed");
   const plan: ResetPlanV1 = {
-    estateHash: parseSha256(record.estateHash, "resetPlan.estateHash"),
-    targetIdentity: parseRequiredString(
-      record.targetIdentity,
-      "resetPlan.targetIdentity"
-    ),
+    estateHash: sha(record, "estateHash", "resetPlan"),
+    targetIdentity: reqStr(record, "targetIdentity", "resetPlan"),
     sourceRevision: parseFiniteInteger(
       record.sourceRevision,
       "resetPlan.sourceRevision"
     ),
-    sourceFingerprint: parseSha256(
-      record.sourceFingerprint,
-      "resetPlan.sourceFingerprint"
-    ),
+    sourceFingerprint: sha(record, "sourceFingerprint", "resetPlan"),
     replayPath: parseItems(
       record.replayPath,
       "resetPlan.replayPath",
@@ -316,16 +226,12 @@ function parseResetPlan(value: unknown): ResetPlanV1 {
       "resetPlan.referencedStates",
       parseSha256
     ),
-    resetPlanHash: parseSha256(record.resetPlanHash, "resetPlan.resetPlanHash"),
+    resetPlanHash: sha(record, "resetPlanHash", "resetPlan"),
   };
   const { resetPlanHash, ...body } = plan;
   if (
     resetPlanHash !== domainHash(HASH_DOMAIN.resetPlan, canonicalizeJson(body))
-  ) {
-    throw new MigrationError(
-      "resetPlanHash does not match the canonical reset plan",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  )
+    corrupt("resetPlanHash mismatch");
   return plan;
 }

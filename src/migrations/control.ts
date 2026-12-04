@@ -141,29 +141,27 @@ export function createControlTableSQL(driver: BoundMigrationDriver): {
   return { state: create("state"), log: create("log") };
 }
 
+function invalidState(message: string): MigrationError {
+  return new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_STATE);
+}
+
 export function refusePartialControl(presence: ControlPresence): void {
   if (presence.kind === "recoverable-state-only") {
-    throw new MigrationError(
-      "Migration control tables are inconsistent: log is missing after interrupted bootstrap",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
+    throw invalidState(
+      "Control tables inconsistent: log missing after interrupted bootstrap"
     );
   }
   if (presence.kind === "missing-table" && presence.table !== "both") {
-    throw new MigrationError(
-      `Migration control tables are inconsistent: ${presence.table} is missing`,
-      VibORMErrorCode.MIGRATION_INVALID_STATE
+    throw invalidState(
+      `Control tables inconsistent: ${presence.table} missing`
     );
   }
 }
 
 /** The events of attempts that never reached a state. */
-const CLOSED_WITHOUT_STATE: ReadonlySet<LedgerEventV1["kind"]> = new Set([
-  "started",
-  "step-confirmed",
-  "failed",
-  "rolled-back",
-  "resolved",
-]);
+const CLOSED_WITHOUT_STATE: ReadonlySet<string> = new Set(
+  "started step-confirmed failed rolled-back resolved".split(" ")
+);
 
 /**
  * Without a marker, history may only hold attempts closed by `failed`,
@@ -177,9 +175,8 @@ export function refuseIncompatibleHistory(
   if (marker !== null) return;
   if (unfinishedAttempts(ledger).length > 0) return;
   if (ledger.every((event) => CLOSED_WITHOUT_STATE.has(event.kind))) return;
-  throw new MigrationError(
-    "Migration ledger history exists without a current marker",
-    VibORMErrorCode.MIGRATION_INVALID_STATE
+  throw invalidState(
+    "Migration ledger history exists without a current marker"
   );
 }
 
@@ -236,22 +233,17 @@ function introspectControlTables(
   ]).introspect((sql, params) => producer._executeRaw(sql, params));
 }
 
-/** The refusals of the pair, and of a state table left without its log. */
-const UNAUTHENTIC = {
-  pair: {
-    unreadable: "Migration control tables cannot be authenticated",
-    unexpected: "Migration control tables have an unexpected definition",
-    attached: "Migration control tables have executable attachments",
-  },
-  state: {
-    unreadable:
-      "A partial migration control state table cannot be authenticated",
-    unexpected:
-      "A partial migration control state table has an unexpected definition",
-    attached:
-      "A partial migration control state table has executable attachments",
-  },
-} as const;
+const unauth = (
+  scope: "pair" | "state",
+  kind: "unreadable" | "unexpected" | "attached"
+) =>
+  `${scope === "state" ? "Partial state control table" : "Control tables"} ${
+    kind === "unreadable"
+      ? "cannot be authenticated"
+      : kind === "unexpected"
+        ? "unexpected definition"
+        : "have executable attachments"
+  }`;
 
 /**
  * Proves that both reserved control tables — or, with `scope` "state", the
@@ -261,7 +253,7 @@ const UNAUTHENTIC = {
 export async function assertControlTablesAuthentic(
   producer: AnyDriver,
   driver: BoundMigrationDriver,
-  scope: keyof typeof UNAUTHENTIC = "pair",
+  scope: "pair" | "state" = "pair",
   catalog?: PostgresControlCatalog
 ): Promise<void> {
   if (driver.target.dialect === "postgresql") {
@@ -271,7 +263,6 @@ export async function assertControlTablesAuthentic(
     );
     return;
   }
-  const refusal = UNAUTHENTIC[scope];
   if (driver.target.dialect === "surrealql") {
     await assertSurrealControlAuthentic(producer, driver, scope);
     return;
@@ -280,9 +271,8 @@ export async function assertControlTablesAuthentic(
   try {
     snapshot = await introspectControlTables(producer, driver);
   } catch (failure) {
-    // The pair keeps introspection's own refusal; the partial state wraps it.
     if (failure instanceof MigrationError && scope === "pair") throw failure;
-    throw unreadable(refusal.unreadable, failure);
+    throw unreadable(unauth(scope, "unreadable"), failure);
   }
   const matches = (name: string) =>
     snapshot.tables.filter((table) => table.name === name);
@@ -295,45 +285,30 @@ export async function assertControlTablesAuthentic(
     (scope === "pair" &&
       !(log && otherLogs.length === 0 && hasExpectedShape(log, driver, "log")))
   ) {
-    throw new MigrationError(
-      refusal.unexpected,
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
+    throw invalidState(unauth(scope, "unexpected"));
   }
   let hasSingletonCheck: boolean;
   try {
     hasSingletonCheck = await hasExpectedSingletonCheck(producer, driver);
   } catch (failure) {
-    throw unreadable(refusal.unreadable, failure);
+    throw unreadable(unauth(scope, "unreadable"), failure);
   }
-  if (!hasSingletonCheck) {
-    throw new MigrationError(
-      refusal.unexpected,
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
-  }
+  if (!hasSingletonCheck) throw invalidState(unauth(scope, "unexpected"));
   let hasAttachments: boolean;
   try {
     hasAttachments = await hasControlAttachments(producer, driver);
   } catch (failure) {
     if (failure instanceof MigrationError) throw failure;
-    throw unreadable(refusal.unreadable, failure);
+    throw unreadable(unauth(scope, "unreadable"), failure);
   }
-  if (hasAttachments) {
-    throw new MigrationError(
-      refusal.attached,
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
-  }
+  if (hasAttachments) throw invalidState(unauth(scope, "attached"));
 }
 
-/** Each control table's fields, unique key and no event, as SurrealDB reads them back. */
 async function assertSurrealControlAuthentic(
   producer: AnyDriver,
   driver: BoundMigrationDriver,
-  scope: keyof typeof UNAUTHENTIC
+  scope: "pair" | "state"
 ): Promise<void> {
-  const refusal = UNAUTHENTIC[scope];
   for (const table of scope === "pair"
     ? (["state", "log"] as const)
     : (["state"] as const)) {
@@ -349,7 +324,7 @@ async function assertSurrealControlAuthentic(
       );
       info = rows[0]!;
     } catch (failure) {
-      throw unreadable(refusal.unreadable, failure);
+      throw unreadable(unauth(scope, "unreadable"), failure);
     }
     const expected =
       table === "state"
@@ -361,15 +336,8 @@ async function assertSurrealControlAuthentic(
       info.indexes.length !== 1 ||
       info.indexes[0]?.name !== `${CONTROL_TABLES[table]}_key`
     )
-      throw new MigrationError(
-        refusal.unexpected,
-        VibORMErrorCode.MIGRATION_INVALID_STATE
-      );
-    if (info.events.length > 0)
-      throw new MigrationError(
-        refusal.attached,
-        VibORMErrorCode.MIGRATION_INVALID_STATE
-      );
+      throw invalidState(unauth(scope, "unexpected"));
+    if (info.events.length > 0) throw invalidState(unauth(scope, "attached"));
   }
 }
 
@@ -480,17 +448,11 @@ async function hasControlAttachments(
           [driver.namespace, ...names]
         );
   if (result.rows.length !== 1) {
-    throw new MigrationError(
-      "Migration control attachment probe must return exactly one row",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
+    throw invalidState("Control attachment probe must return 1 row");
   }
   const attached = readFlag(Object.values(result.rows[0]!)[0]);
   if (attached !== undefined) return attached;
-  throw new MigrationError(
-    "Migration control attachment probe returned an invalid flag",
-    VibORMErrorCode.MIGRATION_INVALID_STATE
-  );
+  throw invalidState("Control attachment probe returned invalid flag");
 }
 
 async function isStateControlEmpty(
@@ -505,7 +467,7 @@ async function isStateControlEmpty(
     return result.rows.length === 0;
   } catch (failure) {
     throw unreadable(
-      "A partial migration control state table cannot be proven empty",
+      "Partial state control table cannot be proven empty",
       failure
     );
   }
@@ -542,10 +504,7 @@ export async function isTableMissing(
     probeParameters(probe.parameters)
   );
   if (result.rows.length !== 1) {
-    throw new MigrationError(
-      "Control catalog probe must return exactly one row",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
+    throw invalidState("Control catalog probe must return 1 row");
   }
   return readFlag(Object.values(result.rows[0]!)[0]) !== true;
 }
@@ -578,19 +537,14 @@ export interface MigrationControlRead {
 }
 
 /** The event kinds that open an attempt, and those that close one. */
-const OPENING_KINDS: ReadonlySet<LedgerEventV1["kind"]> = new Set([
-  "started",
-  "reset-started",
-]);
-const CLOSING_KINDS: ReadonlySet<LedgerEventV1["kind"]> = new Set([
-  "applied",
-  "rolled-back",
-  "failed",
-  "baselined",
-  "reanchored",
-  "resolved",
-  "reset-applied",
-]);
+const OPENING_KINDS: ReadonlySet<string> = new Set(
+  "started reset-started".split(" ")
+);
+const CLOSING_KINDS: ReadonlySet<string> = new Set(
+  "applied rolled-back failed baselined reanchored resolved reset-applied".split(
+    " "
+  )
+);
 
 /**
  * Reads the control-plane view. A present pair is authenticated once before
@@ -891,18 +845,7 @@ interface PostgresControlCatalog {
  * these two relations only, so no managed table's state — an INVALID index
  * among them (plan S7) — can make the control plane unreadable.
  */
-const POSTGRES_CONTROL_CATALOG = `SELECT control.position, c.relkind::text AS kind, c.relispartition AS partition,
-  (SELECT json_agg(json_build_array(a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, a.atthasdef, a.attidentity::text, a.attgenerated::text) ORDER BY a.attnum) FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)::text AS columns,
-  (SELECT json_agg(json_build_array(k.contype::text, k.conname::text, pg_catalog.pg_get_constraintdef(k.oid, true)) ORDER BY k.conname) FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype <> 'n')::text AS constraints,
-  (SELECT count(*) FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid)::text AS indexes,
-  (EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal)
-    OR EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid AND w.rulename <> '_RETURN')
-    OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid)
-    OR c.relrowsecurity OR c.relforcerowsecurity) AS executable
-FROM (VALUES (1, $2::text), (2, $3::text)) AS control(position, name)
-LEFT JOIN pg_catalog.pg_class c ON c.relname = control.name AND c.relkind IN ('r', 'p')
-  AND c.relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1::text)
-ORDER BY control.position`;
+const POSTGRES_CONTROL_CATALOG = `SELECT control.position,c.relkind::text AS kind,c.relispartition AS partition,(SELECT json_agg(json_build_array(a.attname::text,pg_catalog.format_type(a.atttypid,a.atttypmod),a.attnotnull,a.atthasdef,a.attidentity::text,a.attgenerated::text) ORDER BY a.attnum) FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)::text AS columns,(SELECT json_agg(json_build_array(k.contype::text,k.conname::text,pg_catalog.pg_get_constraintdef(k.oid,true)) ORDER BY k.conname) FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype <> 'n')::text AS constraints,(SELECT count(*) FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid)::text AS indexes,(EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal) OR EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid AND w.rulename <> '_RETURN') OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid) OR c.relrowsecurity OR c.relforcerowsecurity) AS executable FROM (VALUES (1,$2::text),(2,$3::text)) AS control(position,name) LEFT JOIN pg_catalog.pg_class c ON c.relname = control.name AND c.relkind IN ('r','p') AND c.relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1::text) ORDER BY control.position`;
 
 /** {@link readPostgresControlCatalog} on PostgreSQL; nothing elsewhere. */
 function postgresControlCatalog(
@@ -926,13 +869,10 @@ async function readPostgresControlCatalog(
     ));
   } catch (failure) {
     throwIfCatalogRefusal("control catalog", failure);
-    throw unreadable(UNAUTHENTIC.pair.unreadable, failure);
+    throw unreadable(unauth("pair", "unreadable"), failure);
   }
   if (rows.length !== 2) {
-    throw new MigrationError(
-      "Migration control catalog read must return one row per control table",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
+    throw invalidState("Control catalog read must return 2 rows");
   }
   return {
     state: presentControlTable(rows[0]),
@@ -940,7 +880,6 @@ async function readPostgresControlCatalog(
   };
 }
 
-/** One row of the catalog read, or `undefined` when that table is absent. */
 function presentControlTable(row: unknown): PostgresControlTable | undefined {
   if (!isRecord(row) || row.kind === null || row.kind === undefined) return;
   const { kind, partition, columns, constraints, indexes, executable } = row;
@@ -949,7 +888,7 @@ function presentControlTable(row: unknown): PostgresControlTable | undefined {
 
 function assertPostgresControlAuthentic(
   { state, log }: PostgresControlCatalog,
-  scope: keyof typeof UNAUTHENTIC
+  scope: "pair" | "state"
 ): void {
   const pair = scope === "pair";
   if (
@@ -958,21 +897,13 @@ function assertPostgresControlAuthentic(
       hasPostgresShape(state, "state") &&
       (!pair || (log && hasPostgresShape(log, "log")))
     )
-  ) {
-    throw new MigrationError(
-      UNAUTHENTIC[scope].unexpected,
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
-  }
+  )
+    throw invalidState(unauth(scope, "unexpected"));
   if (
     readFlag(state.executable) !== false ||
     (pair && readFlag(log?.executable) !== false)
-  ) {
-    throw new MigrationError(
-      UNAUTHENTIC[scope].attached,
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
-  }
+  )
+    throw invalidState(unauth(scope, "attached"));
 }
 
 /**
@@ -1080,29 +1011,29 @@ export async function casMarker(
 ): Promise<void> {
   const { sql, params } = markerWrite(driver, expected, next, predicates);
   if (expected === null) {
+    let result: { readonly rowCount: number };
     try {
-      const result = await producer._executeRaw(sql, params);
-      if (result.rowCount !== 1) {
-        throw new MigrationError(
-          "Migration marker insert did not create the singleton row",
-          VibORMErrorCode.MIGRATION_MARKER_CONFLICT
-        );
-      }
+      result = await producer._executeRaw(sql, params);
     } catch (error) {
       if (error instanceof MigrationError) throw error;
       throw new MigrationError(
-        "Migration marker compare-and-swap failed",
+        "Marker CAS failed",
         VibORMErrorCode.MIGRATION_MARKER_CONFLICT,
         { cause: error instanceof Error ? error : undefined }
       );
     }
+    if (result.rowCount !== 1) {
+      throw new MigrationError(
+        "Marker insert did not create singleton row",
+        VibORMErrorCode.MIGRATION_MARKER_CONFLICT
+      );
+    }
     return;
   }
-
   const result = await producer._executeRaw(sql, params);
   if (result.rowCount !== 1) {
     throw new MigrationError(
-      "Migration marker compare-and-swap failed",
+      "Marker CAS failed",
       VibORMErrorCode.MIGRATION_MARKER_CONFLICT
     );
   }

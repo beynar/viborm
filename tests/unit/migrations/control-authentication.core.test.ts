@@ -134,7 +134,7 @@ describe("control table authentication refuses what it cannot read", () => {
       assertControlTablesAuthentic(producer, getMigrationDriver(driver))
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining("exactly one row"),
+      message: expect.stringContaining("must return 1 row"),
     });
   });
 });
@@ -159,7 +159,7 @@ describe("partial control state authentication", () => {
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringContaining(
-        "A partial migration control state table cannot be authenticated"
+        "Partial state control table cannot be authenticated"
       ),
     });
   });
@@ -179,7 +179,7 @@ describe("partial control state authentication", () => {
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringContaining(
-        "A partial migration control state table cannot be authenticated"
+        "Partial state control table cannot be authenticated"
       ),
     });
   });
@@ -199,7 +199,7 @@ describe("partial control state authentication", () => {
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringContaining(
-        "A partial migration control state table cannot be authenticated"
+        "Partial state control table cannot be authenticated"
       ),
     });
   });
@@ -253,7 +253,7 @@ describe("coverage low value", () => {
       )
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_MARKER_CONFLICT,
-      message: expect.stringContaining("compare-and-swap failed"),
+      message: expect.stringContaining("Marker CAS failed"),
       originalCause: undefined,
     });
   });

@@ -5,7 +5,7 @@ import { validateResolvedSchemaOrThrow } from "@schema/validation/validator";
 import { describe, expect, it } from "vitest";
 
 const MONEY = { precision: 12, scale: 2 };
-const SAME_DECIMAL_DOMAIN = /same.*precision.*scale/i;
+const SAME_DECIMAL_DOMAIN = /^Match 'account\.amount'$/;
 
 function decimalReference(domain: { precision: number; scale: number }) {
   const account = s.model({

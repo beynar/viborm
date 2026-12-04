@@ -38,19 +38,19 @@ const decimalRefusals: ReadonlyArray<{
     dialect: "postgresql",
     precision: 1001,
     scale: 2,
-    reason: "maximum precision of 1000",
+    reason: "max precision 1000",
   },
   {
     dialect: "mysql",
     precision: 66,
     scale: 2,
-    reason: "maximum precision of 65",
+    reason: "max precision 65",
   },
   {
     dialect: "sqlite",
     precision: 19,
     scale: 0,
-    reason: "maximum precision of 18",
+    reason: "max precision 18",
   },
 ];
 
@@ -146,8 +146,7 @@ describe("client construction capability boundaries", () => {
           code: "I006",
           severity: "error",
           model: "record",
-          message:
-            "Public selector name 'lookup' is ambiguous in 'record'; a compound selector must not reuse a model field, logical filter, or another compound selector name",
+          message: "Ambiguous selector 'lookup' in 'record'",
         },
       ],
     });
@@ -229,7 +228,7 @@ describe("unique selector validation", () => {
       issues: [
         {
           path: "where",
-          message: "whereUnique requires at least one unique discriminator.",
+          message: "whereUnique requires a unique key.",
         },
       ],
     });

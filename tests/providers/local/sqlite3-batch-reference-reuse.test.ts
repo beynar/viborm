@@ -122,8 +122,7 @@ const post = s
 
 const schema = { badge, gate, holder, office, pass, post, tag };
 
-const NULL_CODE =
-  "Cannot connect relation 'badge': the located target's referenced field 'code' is null.";
+const NULL_CODE = "Cannot connect 'badge': target 'code' is null.";
 
 /** The junction statement this bed's tag placement writes. */
 const JUNCTION_INSERT = /insert\s+into\s+"?te_brr_post_tags/i;

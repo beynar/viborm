@@ -1,5 +1,6 @@
-import type { ValidationIssue, VibSchema } from "@validation/types";
+import type { VibSchema } from "@validation/types";
 import { isRecord } from "@validation/value-guards";
+import { fail, patchValidate } from "../../primitives/helpers";
 
 /**
  * A bulk write whose `where` was emptied by `undefined` is refused.
@@ -32,25 +33,14 @@ import { isRecord } from "@validation/value-guards";
 /** No stated predicate; a stated constant; a real condition. */
 const VACANT = 0;
 const TRUE = 1;
-const FALSE = 2;
-const CONDITION = 3;
-type Truth = typeof VACANT | typeof TRUE | typeof FALSE | typeof CONDITION;
+const CONDITION = 2;
+const FALSE = 3;
+type Truth = typeof VACANT | typeof TRUE | typeof CONDITION | typeof FALSE;
 
-const matchesEveryRow = (truth: Truth): boolean =>
-  truth === VACANT || truth === TRUE;
+const matchesEveryRow = (truth: Truth): boolean => truth < CONDITION;
 
-/** `AND` of two arms; a vacant arm is absent. */
-const and = (left: Truth, right: Truth): Truth =>
-  left === FALSE || right === FALSE
-    ? FALSE
-    : left === CONDITION || right === CONDITION
-      ? CONDITION
-      : left === TRUE || right === TRUE
-        ? TRUE
-        : VACANT;
-
-/** `AND` over arms. */
-const conjunction = (arms: readonly Truth[]): Truth => arms.reduce(and, VACANT);
+const conjunction = (arms: readonly Truth[]): Truth =>
+  arms.reduce<Truth>((a, b) => (a > b ? a : b), VACANT);
 
 /** `NOT` of one arm: a constant flips, the rest stay. */
 const negation = (arm: Truth): Truth =>
@@ -66,13 +56,6 @@ const disjunction = (arms: readonly Truth[]): Truth => {
   return truth;
 };
 
-/**
- * What a where states. `dropped` collects the paths of members spelled
- * `undefined` when given; without it they count as conditions. At the top
- * (`path` empty) a member that is a condition or FALSE already decides that
- * the where does not match every row, so the walk stops there: an ordinary
- * bulk write reads one key.
- */
 function truthOf(
   where: unknown,
   path: string,
@@ -88,7 +71,8 @@ function truthOf(
       dropped.push(at);
       continue;
     }
-    truth = and(truth, memberTruth(key, value, at, dropped));
+    const next = memberTruth(key, value, at, dropped);
+    if (next > truth) truth = next;
     if (path === "" && !matchesEveryRow(truth)) return truth;
   }
   return truth;
@@ -106,7 +90,7 @@ function memberTruth(
       truthOf(clause, Array.isArray(value) ? `${at}[${index}]` : at, dropped)
     );
     if (key === "AND") return conjunction(arms);
-    if (key === "OR") return disjunction(arms.filter((arm) => arm !== VACANT));
+    if (key === "OR") return disjunction(arms);
     return conjunction(arms.map(negation));
   }
   // A filter whose only quantifier is `every` (no scalar filter has an
@@ -132,48 +116,39 @@ function memberTruth(
  */
 function undefinedOnlyWhere(where: unknown): string[] | undefined {
   const dropped: string[] = [];
-  if (!matchesEveryRow(truthOf(where, "", dropped))) return undefined;
-  if (dropped.length === 0) return undefined;
-  return matchesEveryRow(truthOf(where, "", undefined)) ? undefined : dropped;
+  return matchesEveryRow(truthOf(where, "", dropped)) &&
+    dropped.length > 0 &&
+    !matchesEveryRow(truthOf(where, "", undefined))
+    ? dropped
+    : undefined;
 }
 
-/**
- * `schema`, refusing a bulk write whose where {@link undefinedOnlyWhere}
- * empties. `member` names the key that holds the where in each payload
- * (`"where"`), or is absent when the payload IS the where (a nested
- * `deleteMany`); a payload may be one item or a list. Asked after the
- * schema admitted the payload, so its shape is already the where's.
- */
 export function refusingUndefinedOnlyWhere<S extends VibSchema<any, any>>(
   schema: S,
   operation: "updateMany" | "deleteMany",
   nested: boolean,
   member?: "where"
 ): S {
-  const standard = schema["~standard"] as {
-    validate: (value: unknown) => unknown;
-  };
-  const admit = standard.validate;
   const rows = nested ? "every related row" : "every row";
-  const effect = `${nested ? "This nested " : ""}${operation} would ${operation === "deleteMany" ? "delete" : "update"} ${rows}`;
-  standard.validate = (value: unknown) => {
-    const result = admit(value) as { issues?: unknown };
+  const effect = `${nested ? "Nested " : ""}${operation} would ${operation === "deleteMany" ? "delete" : "update"} ${rows}`;
+  return patchValidate(schema, (admit) => (value) => {
+    const result = admit(value);
     if (result.issues) return result;
-    const items = Array.isArray(value) ? value : [value];
+    const isArr = Array.isArray(value);
+    const items = isArr ? value : [value];
     for (let index = 0; index < items.length; index++) {
       const item = items[index];
-      const where = member ? (isRecord(item) ? item[member] : undefined) : item;
-      const keys = undefinedOnlyWhere(where);
+      const keys = undefinedOnlyWhere(
+        member ? (isRecord(item) ? item[member] : undefined) : item
+      );
       if (!keys) continue;
-      const path: PropertyKey[] = Array.isArray(value) ? [index] : [];
+      const path: PropertyKey[] = isArr ? [index] : [];
       if (member) path.push(member);
-      const issue: ValidationIssue = {
-        message: `${effect}: its where names only undefined values (${keys.join(", ")}), and an undefined value is no condition. Remove them, or pass where: {} to mean ${rows}.`,
-        path,
-      };
-      return { issues: [issue] };
+      return fail(
+        `${effect}: where has only undefined keys (${keys.join(", ")}); use where: {} to match ${rows}.`,
+        path
+      );
     }
     return result;
-  };
-  return schema;
+  });
 }

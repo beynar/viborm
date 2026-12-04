@@ -83,7 +83,7 @@ describe("generated estate merges", () => {
       })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-      message: expect.stringContaining("second virtual-root transition"),
+      message: expect.stringContaining("checkpoint (from: null)"),
     });
   });
 

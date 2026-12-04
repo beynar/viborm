@@ -6,11 +6,22 @@
  */
 
 import { MigrationError, VibORMErrorCode } from "../errors";
-import { isNumber, isRecord, isString } from "../validation/value-guards";
+import {
+  isBoolean,
+  isNumber,
+  isRecord,
+  isString,
+} from "../validation/value-guards";
 
 export function refuse(message: string): never {
   throw new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_ESTATE);
 }
+
+export function corrupt(message: string): never {
+  throw new MigrationError(message, VibORMErrorCode.MIGRATION_CORRUPTION);
+}
+
+export const ks = (keys: string): readonly string[] => keys.split(" ");
 
 export function exactObject(
   value: unknown,
@@ -20,12 +31,44 @@ export function exactObject(
 ): Record<string, unknown> {
   if (!isRecord(value)) refuse(`${label} must be an object`);
   for (const key of Object.keys(value)) {
-    if (!allowed.includes(key)) refuse(`${label} has unknown key ${key}`);
+    if (!allowed.includes(key)) refuse(`${label} unknown key ${key}`);
   }
   for (const key of required) {
-    if (!(key in value)) refuse(`${label} is missing ${key}`);
+    if (!(key in value)) refuse(`${label} missing ${key}`);
   }
   return value;
+}
+
+export function exactKeys(
+  value: unknown,
+  keys: readonly string[],
+  label: string
+): Record<string, unknown> {
+  return exactObject(value, keys, keys, label);
+}
+
+export function reqStr(
+  record: Record<string, unknown>,
+  key: string,
+  label: string
+): string {
+  return parseRequiredString(record[key], `${label}.${key}`);
+}
+
+export function reqIds(
+  record: Record<string, unknown>,
+  key: string,
+  label: string
+): string[] {
+  return parseIdentifierArray(record[key], `${label}.${key}`);
+}
+
+export function nullableField<T>(
+  value: unknown,
+  parse: (v: unknown, label: string) => T,
+  label: string
+): T | null {
+  return value === null ? null : parse(value, label);
 }
 
 export function parseFormat(value: unknown, label: string): "1" {
@@ -34,33 +77,52 @@ export function parseFormat(value: unknown, label: string): "1" {
 }
 
 export function parseFiniteInteger(value: unknown, label: string): number {
-  if (
-    !(isNumber(value) && Number.isInteger(value) && Number.isSafeInteger(value))
-  ) {
+  if (!(isNumber(value) && Number.isSafeInteger(value)))
     refuse(`${label} must be a safe integer`);
-  }
+  return value;
+}
+
+export function parseBoolean(value: unknown, label: string): boolean {
+  if (!isBoolean(value)) refuse(`${label} must be boolean`);
+  return value;
+}
+
+export function parseString(value: unknown, label: string): string {
+  if (!isString(value)) refuse(`${label} must be a string`);
   return value;
 }
 
 export function parseRequiredString(value: unknown, label: string): string {
   if (!isString(value) || value.length === 0)
-    refuse(`${label} must be a non-empty string`);
+    refuse(`${label} must be non-empty string`);
   return value;
 }
 
-export function parseStringArray(value: unknown, label: string): string[] {
+export function parseArray<T>(
+  value: unknown,
+  label: string,
+  parse: (item: unknown, itemLabel: string) => T
+): T[] {
   if (!Array.isArray(value)) refuse(`${label} must be an array`);
-  return value.map((entry, index) => {
-    if (!isString(entry)) refuse(`${label}[${index}] must be a string`);
-    return entry;
-  });
+  return parseItems(value, label, parse);
+}
+
+export function parseNonEmptyArray<T>(
+  value: unknown,
+  label: string,
+  parse: (item: unknown, itemLabel: string) => T
+): T[] {
+  if (!Array.isArray(value) || value.length === 0)
+    refuse(`${label} must be non-empty array`);
+  return parseItems(value, label, parse);
+}
+
+export function parseStringArray(value: unknown, label: string): string[] {
+  return parseArray(value, label, parseString);
 }
 
 export function parseIdentifierArray(value: unknown, label: string): string[] {
-  if (!Array.isArray(value)) refuse(`${label} must be an array`);
-  return value.map((entry, index) =>
-    parseRequiredString(entry, `${label}[${index}]`)
-  );
+  return parseArray(value, label, parseRequiredString);
 }
 
 /** One of a closed list of literals, or the refusal `message`. */

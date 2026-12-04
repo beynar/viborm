@@ -24,6 +24,7 @@ import {
   parseEstateDescriptor,
   parseStateManifest,
 } from "./v1-parse";
+import { corrupt } from "./v1-parse-shared";
 import type {
   MigrationBooleanCheckV1,
   MigrationDispatchV1,
@@ -48,7 +49,13 @@ export interface MigrationGraph {
   readonly emptySnapshotHash: Sha256;
 }
 
-/** Resolve one authenticated graph state to its already-parsed snapshot. */
+const invalidEstate = (message: string) =>
+  new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_ESTATE);
+const notFound = (message: string) =>
+  new MigrationError(message, VibORMErrorCode.MIGRATION_NOT_FOUND);
+const pathError = (message: string) =>
+  new MigrationError(message, VibORMErrorCode.MIGRATION_PATH_REQUIRED);
+
 export function requireStateSnapshot(
   graph: MigrationGraph,
   stateId: Sha256 | null
@@ -58,12 +65,7 @@ export function requireStateSnapshot(
       ? graph.emptySnapshotHash
       : graph.states.get(stateId)?.snapshotHash;
   const snapshot = snapshotHash ? graph.snapshots.get(snapshotHash) : undefined;
-  if (!snapshot) {
-    throw new MigrationError(
-      "A selected state is missing its authenticated snapshot",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if (!snapshot) corrupt("State missing snapshot");
   return snapshot;
 }
 
@@ -88,30 +90,34 @@ type CachedArtifact =
  * delta reconstruction charges its full canonical size as well as delta bytes.
  */
 export class ArtifactCache {
-  private readonly entries = new Map<Sha256, CachedArtifact>();
-  private readonly maxBytes: number;
-  private held = 0;
+  private readonly e = new Map<Sha256, CachedArtifact>();
+  private readonly m: number;
+  private h = 0;
 
   constructor(maxBytes: number) {
-    this.maxBytes = maxBytes;
+    this.m = maxBytes;
   }
 
   get heldBytes(): number {
-    return this.held;
+    return this.h;
   }
 
   storedSnapshot(bytes: Uint8Array, hash: Sha256): ParsedSnapshotArtifact {
-    const hit = this.hit(hash, bytes);
+    const hit = cacheHit(this.e, hash, bytes);
     if (hit && "delta" in hit)
       return { kind: "delta", delta: hit.delta, snapshot: hit.snapshot };
     if (hit && "snapshot" in hit)
       return { kind: "full", snapshot: hit.snapshot };
     const artifact = freezeDeep(parseSnapshotArtifact(bytes, hash));
-    if (artifact.kind === "full") {
-      this.keep(hash, { bytes: bytes.slice(), snapshot: artifact.snapshot });
-    } else {
-      this.keep(hash, { bytes: bytes.slice(), delta: artifact.delta });
-    }
+    this.h = cacheKeep(
+      this.e,
+      this.m,
+      this.h,
+      hash,
+      artifact.kind === "full"
+        ? { bytes: bytes.slice(), snapshot: artifact.snapshot }
+        : { bytes: bytes.slice(), delta: artifact.delta }
+    );
     return artifact;
   }
 
@@ -120,13 +126,11 @@ export class ArtifactCache {
     bytes: Uint8Array,
     snapshot: SchemaSnapshot
   ): void {
-    const entry = this.hit(hash, bytes);
+    const entry = cacheHit(this.e, hash, bytes);
     if (!(entry && "delta" in entry) || entry.snapshot) return;
-    // Charge the full canonical result as well as the small delta; compressed
-    // bytes must not turn the existing cache bound into unbounded decoded state.
-    this.entries.delete(hash);
-    this.held -= entry.bytes.length;
-    this.keep(hash, {
+    this.e.delete(hash);
+    this.h -= entry.bytes.length;
+    this.h = cacheKeep(this.e, this.m, this.h, hash, {
       ...entry,
       snapshot: freezeDeep(snapshot),
       decodedBytes: encodeSnapshot(snapshot).bytes.length,
@@ -134,36 +138,48 @@ export class ArtifactCache {
   }
 
   manifest(id: Sha256, bytes: Uint8Array): MigrationStateManifestV1 {
-    const hit = this.hit(id, bytes);
+    const hit = cacheHit(this.e, id, bytes);
     if (hit && "manifest" in hit) return hit.manifest;
     const manifest = freezeDeep(parseStateManifest(bytes, id));
-    return this.keep(id, { bytes: bytes.slice(), manifest }).manifest;
+    this.h = cacheKeep(this.e, this.m, this.h, id, {
+      bytes: bytes.slice(),
+      manifest,
+    });
+    return manifest;
   }
+}
 
-  private hit(hash: Sha256, bytes: Uint8Array): CachedArtifact | undefined {
-    const entry = this.entries.get(hash);
-    if (!(entry && bytesEqual(entry.bytes, bytes))) return undefined;
-    this.entries.delete(hash);
-    this.entries.set(hash, entry);
-    return entry;
-  }
+function cacheHit(
+  entries: Map<Sha256, CachedArtifact>,
+  hash: Sha256,
+  bytes: Uint8Array
+): CachedArtifact | undefined {
+  const entry = entries.get(hash);
+  if (!(entry && bytesEqual(entry.bytes, bytes))) return undefined;
+  entries.delete(hash);
+  entries.set(hash, entry);
+  return entry;
+}
 
-  private keep<T extends CachedArtifact>(hash: Sha256, entry: T): T {
-    // Only a miss parses, and a miss on a held hash has other bytes, which
-    // the parse refuses, so `hash` is never already held here.
-    this.entries.set(hash, entry);
-    this.held +=
-      entry.bytes.length +
-      ("decodedBytes" in entry ? (entry.decodedBytes ?? 0) : 0);
-    for (const [key, oldest] of this.entries) {
-      if (this.held <= this.maxBytes) break;
-      this.entries.delete(key);
-      this.held -=
-        oldest.bytes.length +
-        ("decodedBytes" in oldest ? (oldest.decodedBytes ?? 0) : 0);
-    }
-    return entry;
+const entrySize = (entry: CachedArtifact) =>
+  entry.bytes.length +
+  ("decodedBytes" in entry ? (entry.decodedBytes ?? 0) : 0);
+
+function cacheKeep(
+  entries: Map<Sha256, CachedArtifact>,
+  maxBytes: number,
+  held: number,
+  hash: Sha256,
+  entry: CachedArtifact
+): number {
+  entries.set(hash, entry);
+  let total = held + entrySize(entry);
+  for (const [key, oldest] of entries) {
+    if (total <= maxBytes) break;
+    entries.delete(key);
+    total -= entrySize(oldest);
   }
+  return total;
 }
 
 /**
@@ -177,12 +193,7 @@ export async function loadMigrationGraph(
   cache: ArtifactCache = artifacts
 ): Promise<MigrationGraph> {
   const estateBytes = await storage.readEstate();
-  if (!estateBytes) {
-    throw new MigrationError(
-      "Estate descriptor is missing",
-      VibORMErrorCode.MIGRATION_INVALID_ESTATE
-    );
-  }
+  if (!estateBytes) throw invalidEstate("Estate descriptor missing");
   const { descriptor, estateHash } = parseEstateDescriptor(estateBytes);
   const emptySnapshotHash = encodeSnapshot(emptyManagedSnapshot()).snapshotHash;
   const stateIds = await storage.listStates();
@@ -192,34 +203,19 @@ export async function loadMigrationGraph(
 
   for (const id of stateIds) {
     const bytes = await storage.readState(id);
-    if (!bytes) {
-      throw new MigrationError(
-        `State ${id} is listed but unreadable`,
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
-    if (states.has(id)) {
-      throw new MigrationError(
-        `State ${id} is listed more than once`,
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
+    if (!bytes) corrupt(`State ${id} unreadable`);
+    if (states.has(id)) corrupt(`State ${id} duplicated`);
     const manifest = cache.manifest(id, bytes);
-    if (manifest.estateHash !== estateHash) {
-      throw new MigrationError(
-        `State ${id} belongs to a different estate`,
-        VibORMErrorCode.MIGRATION_INVALID_ESTATE
-      );
-    }
+    if (manifest.estateHash !== estateHash)
+      throw invalidEstate(`State ${id} wrong estate`);
     states.set(id, manifest);
     if (
       manifest.snapshotArtifactHash !== undefined ||
       manifest.snapshotHash !== emptySnapshotHash
-    ) {
+    )
       neededSnapshots.add(
         manifest.snapshotArtifactHash ?? manifest.snapshotHash
       );
-    }
     neededSql.add(manifest.sqlHash);
   }
 
@@ -243,30 +239,17 @@ export async function loadMigrationGraph(
     const artifact = snapshotArtifacts.get(
       manifest.snapshotArtifactHash ?? manifest.snapshotHash
     )!;
-    if (artifact.snapshotHash !== manifest.snapshotHash) {
-      throw new MigrationError(
-        `State ${manifest.stateId} snapshot identity does not match its artifact`,
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
+    if (artifact.snapshotHash !== manifest.snapshotHash)
+      corrupt(`State ${manifest.stateId} snapshot mismatch`);
     snapshots.set(manifest.snapshotHash, artifact.snapshot);
   }
 
   const sql = new Map<Sha256, Uint8Array>();
   for (const hash of neededSql) {
     const bytes = await storage.readSql(hash);
-    if (!bytes) {
-      throw new MigrationError(
-        `SQL blob ${hash} is referenced but missing`,
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
-    if (encodeSqlBlob(bytes) !== hash) {
-      throw new MigrationError(
-        `SQL blob ${hash} does not match its bytes`,
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
+    if (!bytes) corrupt(`SQL blob ${hash} missing`);
+    if (encodeSqlBlob(bytes) !== hash)
+      corrupt(`SQL blob ${hash} hash mismatch`);
     sql.set(hash, bytes);
   }
 
@@ -306,10 +289,7 @@ export async function loadMigrationGraph(
       });
       if (parent.fromState === null) continue;
       if (!states.has(parent.fromState)) {
-        throw new MigrationError(
-          `State ${id} has a dangling parent`,
-          VibORMErrorCode.MIGRATION_INVALID_ESTATE
-        );
+        throw invalidEstate(`State ${id} has dangling parent`);
       }
       outgoing.get(parent.fromState)!.push(id);
     }
@@ -324,10 +304,7 @@ export async function loadMigrationGraph(
   assertNoCycle(states, outgoing);
 
   if (states.size > 0 && roots.length === 0) {
-    throw new MigrationError(
-      "Estate has states but no virtual-root transition",
-      VibORMErrorCode.MIGRATION_INVALID_ESTATE
-    );
+    throw invalidEstate("Estate has states but no virtual-root transition");
   }
   assertReachableFromEmpty(states, outgoing, roots);
 
@@ -366,40 +343,28 @@ function assertAdoption(
       target.tables.includes(name) ||
       !has(own, name) ||
       has(before, name)
-    ) {
-      throw new MigrationError(
-        `State ${stateId} adopts "${name}", which is not a table it adds to an estate with a \`tables\` list outside that list`,
-        VibORMErrorCode.MIGRATION_INVALID_ESTATE
-      );
-    }
+    )
+      throw invalidEstate(`State ${stateId} invalid adoption "${name}"`);
   }
 }
 
-/**
- * The symbolic namespace is one portable MySQL artifact value. PostgreSQL
- * stores its schema in the estate target and SQLite has no namespace, so the
- * tag in either estate is corruption rather than an executable parameter.
- */
 function assertStoredParameterDialect(
   dispatches: readonly MigrationDispatchV1[],
   dialect: MigrationEstateDescriptorV1["target"]["dialect"],
   artifact: string
 ): void {
-  if (dialect === "mysql") {
-    return;
-  }
+  if (dialect === "mysql") return;
   for (const dispatch of dispatches) {
     if (
       dispatch.parameters.some(
         (parameter) => parameter.kind === "target-namespace"
       )
-    ) {
+    )
       throw new MigrationError(
-        `Migration "${artifact}" contains a target-namespace parameter outside a MySQL estate`,
+        `Migration "${artifact}" has target-namespace parameter outside MySQL`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         { meta: { migrationName: artifact } }
       );
-    }
   }
 }
 
@@ -457,10 +422,7 @@ function assertNoCycle(
         const next = edges[frame.next++]!;
         const seen = color.get(next) ?? 0;
         if (seen === 1) {
-          throw new MigrationError(
-            "Estate graph contains a cycle",
-            VibORMErrorCode.MIGRATION_INVALID_ESTATE
-          );
+          throw invalidEstate("Estate graph contains a cycle");
         }
         if (seen === 0) {
           color.set(next, 1);
@@ -491,10 +453,7 @@ function assertReachableFromEmpty(
   }
   for (const id of states.keys()) {
     if (!reachable.has(id)) {
-      throw new MigrationError(
-        `State ${id} is not reachable from the empty state`,
-        VibORMErrorCode.MIGRATION_INVALID_ESTATE
-      );
+      throw invalidEstate(`State ${id} unreachable from empty`);
     }
   }
 }
@@ -506,51 +465,36 @@ export function resolveStateSelector(
   if (!selector) {
     if (graph.leaves.length === 1) return graph.leaves[0]!;
     if (graph.leaves.length === 0) {
-      throw new MigrationError(
-        "Estate has no states to target",
-        VibORMErrorCode.MIGRATION_NOT_FOUND
-      );
+      throw notFound("Estate has no states");
     }
     throw pathRequired(
       graph.leaves.map((leaf) => [leaf]),
-      "Multiple leaf states exist; choose the target with --to / { to }"
+      "Multiple leaves; specify --to / { to }"
     );
   }
   if ("id" in selector) {
     if (!graph.states.has(selector.id)) {
-      throw new MigrationError(
-        `Unknown state ${selector.id}`,
-        VibORMErrorCode.MIGRATION_NOT_FOUND
-      );
+      throw notFound(`Unknown state ${selector.id}`);
     }
     return selector.id;
   }
   if ("prefix" in selector) {
-    const matches = [...graph.states.keys()].filter((id) =>
-      id.startsWith(selector.prefix)
-    );
-    if (matches.length === 1) return matches[0]!;
-    if (matches.length === 0) {
-      throw new MigrationError(
-        `No state has prefix ${selector.prefix}`,
-        VibORMErrorCode.MIGRATION_NOT_FOUND
-      );
-    }
-    throw pathRequired(
-      matches.map((id) => [id]),
-      AMBIGUOUS_SELECTOR
+    return singleMatch(
+      [...graph.states.keys()].filter((id) => id.startsWith(selector.prefix)),
+      `No state has prefix ${selector.prefix}`
     );
   }
-  const matches = [...graph.states.values()]
-    .filter((state) => state.name === selector.name)
-    .map((state) => state.stateId);
+  return singleMatch(
+    [...graph.states.values()]
+      .filter((state) => state.name === selector.name)
+      .map((state) => state.stateId),
+    `No state named ${selector.name}`
+  );
+}
+
+function singleMatch(matches: readonly Sha256[], missing: string): Sha256 {
   if (matches.length === 1) return matches[0]!;
-  if (matches.length === 0) {
-    throw new MigrationError(
-      `No state is named ${selector.name}`,
-      VibORMErrorCode.MIGRATION_NOT_FOUND
-    );
-  }
+  if (matches.length === 0) throw notFound(missing);
   throw pathRequired(
     matches.map((id) => [id]),
     AMBIGUOUS_SELECTOR
@@ -565,26 +509,17 @@ export function selectRoute(
 ): readonly Sha256[] {
   if (via && via.length > 0) {
     if (via.at(-1) !== target) {
-      throw new MigrationError(
-        "via must end at the resolved target",
-        VibORMErrorCode.MIGRATION_PATH_REQUIRED
-      );
+      throw pathError("via must end at resolved target");
     }
     const seen = new Set<string>();
     let previous = origin;
     for (const step of via) {
       if (seen.has(step)) {
-        throw new MigrationError(
-          "via repeats a state",
-          VibORMErrorCode.MIGRATION_PATH_REQUIRED
-        );
+        throw pathError("via repeats a state");
       }
       seen.add(step);
       if (!hasEdge(graph, previous, step)) {
-        throw new MigrationError(
-          "via is not a real estate edge",
-          VibORMErrorCode.MIGRATION_PATH_REQUIRED
-        );
+        throw pathError("via is not a real estate edge");
       }
       previous = step;
     }
@@ -594,15 +529,9 @@ export function selectRoute(
   const routes = enumerateRoutes(graph, origin, target, 2);
   if (routes.length === 1) return routes[0]!;
   if (routes.length === 0) {
-    throw new MigrationError(
-      "No path exists from the current marker to the target",
-      VibORMErrorCode.MIGRATION_NOT_FOUND
-    );
+    throw notFound("No path from marker to target");
   }
-  throw pathRequired(
-    routes,
-    "Multiple migration paths exist; choose one with --via / { via }"
-  );
+  throw pathRequired(routes, "Multiple paths; specify --via / { via }");
 }
 
 function hasEdge(
@@ -690,7 +619,7 @@ function enumerateRoutes(
 }
 
 const AMBIGUOUS_SELECTOR =
-  "The state selector matches several states; pass a longer prefix or the full state id";
+  "Ambiguous state selector; pass longer prefix or full id";
 
 function pathRequired(
   routes: readonly (readonly Sha256[])[],
@@ -757,18 +686,8 @@ export function parentTransition(
   to: Sha256
 ): MigrationParentTransitionV1 {
   const state = graph.states.get(to);
-  if (!state) {
-    throw new MigrationError(
-      `Unknown state ${to}`,
-      VibORMErrorCode.MIGRATION_NOT_FOUND
-    );
-  }
+  if (!state) throw notFound(`Unknown state ${to}`);
   const found = state.parents.find((parent) => parent.fromState === from);
-  if (!found) {
-    throw new MigrationError(
-      "Selected edge has no parent transition",
-      VibORMErrorCode.MIGRATION_INVALID_ESTATE
-    );
-  }
+  if (!found) throw invalidEstate("Selected edge has no parent transition");
   return found;
 }

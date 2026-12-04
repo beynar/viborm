@@ -699,10 +699,10 @@ describe("dialect physical SQL vocabulary", () => {
       ["items", "0"],
     ]);
     expect(() => sqlite.json.extract(sql.raw`doc`, ['a"b'])).toThrow(
-      "portable query contract"
+      'SQLite JSON path cannot contain " or \\.'
     );
     expect(() => sqlite.json.extractText(sql.raw`doc`, ["a\\b"])).toThrow(
-      "portable query contract"
+      'SQLite JSON path cannot contain " or \\.'
     );
   });
 

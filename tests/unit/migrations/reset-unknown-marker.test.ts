@@ -94,7 +94,7 @@ const a = s.model({ id: s.string().id() }).map("a");
 const fresh = s.model({ id: s.string().id(), v: s.int() }).map("fresh");
 const freshOther = s.model({ id: s.string().id(), w: s.string() }).map("fresh");
 const UNACCOUNTED = /reset cannot account for table "fresh"/;
-const FOREIGN = /states this estate does not hold/;
+const FOREIGN = /unknown marker history/;
 
 const onEstate = (
   driver: ReturnType<typeof createInMemorySQLite3Driver>,

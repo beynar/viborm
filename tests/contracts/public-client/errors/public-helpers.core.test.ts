@@ -133,7 +133,7 @@ describe("concrete error contracts", () => {
       { meta: { model: "user" } }
     );
     expect(notCacheable.message).toContain(
-      'Operation "create" is not cacheable. Only read operations can be cached: findMany, findUnique'
+      '"create" is not cacheable; reads only: findMany, findUnique'
     );
     expect(notCacheable.meta).toEqual({ model: "user", operation: "create" });
 

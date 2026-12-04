@@ -5,7 +5,7 @@ import type {
   VibSchema,
 } from "../types";
 import { isBoolean } from "../value-guards";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema, frozenFail, ok } from "./helpers";
 
 // =============================================================================
 // Boolean Schema
@@ -24,9 +24,7 @@ export interface BooleanSchema<TInput = boolean, TOutput = boolean>
 }
 
 // Pre-computed error for fast path
-const BOOLEAN_ERROR = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Expected boolean" })]),
-});
+const BOOLEAN_ERROR = /* @__PURE__ */ frozenFail("Expected boolean");
 
 /**
  * Validate that a value is a boolean.

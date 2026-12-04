@@ -43,14 +43,7 @@ function hexBytes(hex: string): BinaryShape {
 
 function base64Bytes(base64: string): BinaryShape {
   if (!BASE64.test(base64)) return { unsupported: "base64 string" };
-  // The pattern admitted canonical, padded base64 only, so `atob` decodes it
-  // and cannot throw.
-  const binary = atob(base64);
-  const out = new Uint8Array(binary.length);
-  for (let index = 0; index < out.length; index++) {
-    out[index] = binary.charCodeAt(index);
-  }
-  return { bytes: out };
+  return { bytes: Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)) };
 }
 
 /** Normalize any driver binary representation to plain bytes, or say why not. */
@@ -58,13 +51,15 @@ export function normalizeBinaryValue(value: unknown): BinaryShape {
   if (value instanceof ArrayBuffer) {
     return { bytes: new Uint8Array(value.slice(0)) };
   }
+  if (value instanceof Uint8Array) {
+    const out = new Uint8Array(value.byteLength);
+    out.set(value);
+    return { bytes: out };
+  }
   if (ArrayBuffer.isView(value)) {
-    const view = new Uint8Array(
-      value.buffer,
-      value.byteOffset,
-      value.byteLength
-    );
-    return { bytes: new Uint8Array(view) };
+    const out = new Uint8Array(value.byteLength);
+    out.set(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    return { bytes: out };
   }
   if (Array.isArray(value)) {
     for (const byte of value) {
@@ -78,9 +73,7 @@ export function normalizeBinaryValue(value: unknown): BinaryShape {
     if (value.startsWith("\\x")) return hexBytes(value.slice(2));
     if (value.startsWith("base64:type")) {
       const match = BASE64_PROVIDER.exec(value);
-      if (!match) return { unsupported: "base64 string" };
-      const payloadStart = value.indexOf(":", "base64:type".length) + 1;
-      return base64Bytes(value.slice(payloadStart));
+      return match ? base64Bytes(match[1]!) : { unsupported: "base64 string" };
     }
     return hexBytes(value);
   }

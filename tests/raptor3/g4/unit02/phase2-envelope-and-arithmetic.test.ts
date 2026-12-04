@@ -259,10 +259,7 @@ describe("G4-02 scalar update language (SC-03…SC-06 write side)", () => {
         failure = caught;
       }
       assert.ok(failure instanceof QueryEngineError, String(failure));
-      assert.equal(
-        failure.message,
-        "Cannot divide decimal field 'amount' by zero."
-      );
+      assert.equal(failure.message, "Cannot divide decimal 'amount' by zero.");
       assert.deepEqual(
         live.database.prepare("SELECT id FROM g4u2_ledgers").all(),
         [{ id: 1 }],

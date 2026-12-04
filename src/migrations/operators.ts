@@ -94,6 +94,7 @@ import type {
   ResolveCallback,
   SchemaSnapshot,
 } from "./types";
+import { corrupt } from "./v1-parse-shared";
 import { encodeSnapshot } from "./v1-parse-snapshot";
 import type {
   BaselineOptions,
@@ -109,6 +110,15 @@ import type {
 } from "./v1-types";
 
 export { resetV1 } from "./reset-v1";
+
+const invalidState = (message: string) =>
+  new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_STATE);
+const notFound = (message: string) =>
+  new MigrationError(message, VibORMErrorCode.MIGRATION_NOT_FOUND);
+const markerConflict = (message: string) =>
+  new MigrationError(message, VibORMErrorCode.MIGRATION_MARKER_CONFLICT);
+const unfinishedError = (message: string) =>
+  new MigrationError(message, VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT);
 
 export interface StatusV1Result {
   readonly control: "absent" | "present";
@@ -199,17 +209,11 @@ export async function verifyV1(
     async (pinned, command) => {
       const control = await readCommandControl(pinned, command);
       if (control.presence.kind !== "present") {
-        throw new MigrationError(
-          "verify requires present control tables",
-          VibORMErrorCode.MIGRATION_NOT_FOUND
-        );
+        throw notFound("verify requires present control tables");
       }
       const { marker } = control;
       if (!marker) {
-        throw new MigrationError(
-          "verify requires a migration marker",
-          VibORMErrorCode.MIGRATION_NOT_FOUND
-        );
+        throw notFound("verify requires a migration marker");
       }
       const standing = markerStanding(graph, marker);
       if (standing !== "known") return { ok: false, markerState: standing };
@@ -239,10 +243,7 @@ export async function logV1(
   const control = await readControlState(client.$driver, command);
   if (control.presence.kind !== "present") {
     refusePartialControl(control.presence);
-    throw new MigrationError(
-      "log requires present control tables",
-      VibORMErrorCode.MIGRATION_NOT_FOUND
-    );
+    throw notFound("log requires present control tables");
   }
   return control.ledger;
 }
@@ -262,12 +263,10 @@ export async function baselineV1(
     async (pinned, command) => {
       const control = await readCommandControl(pinned, command, true);
       const { marker, ledger } = control;
-      if (marker || unfinishedAttempts(ledger).length > 0) {
-        throw new MigrationError(
-          "baseline requires an unmarked database without an unfinished attempt",
-          VibORMErrorCode.MIGRATION_INVALID_STATE
+      if (marker || unfinishedAttempts(ledger).length > 0)
+        throw invalidState(
+          "baseline requires unmarked DB with no open attempt"
         );
-      }
       refuseIncompatibleHistory(marker, ledger);
       assertStructuralRoute(graph, path, "baseline");
       await command.preflightSchemaRequirements(
@@ -276,8 +275,6 @@ export async function baselineV1(
         []
       );
       await assertAdoptable(pinned, command, graph, null, path);
-      // Committed before the proof, which then runs under the lock taken
-      // again, as does the marker it publishes.
       if (control.presence.kind !== "present") {
         await ensureControlTables(pinned, command);
         await commitLockedTransaction(pinned, command);
@@ -289,7 +286,7 @@ export async function baselineV1(
         graph,
         graph.states.get(target)!.snapshotHash,
         async (differences) =>
-          `baseline requires exact live equality with the target snapshot. Differences: ${await differences()}`
+          `baseline requires exact live match: ${await differences()}`
       );
       await adoptRoute(pinned, command, graph, path, null);
       return { stateId: target };
@@ -316,18 +313,10 @@ export async function reanchorV1(
     driver,
     async (pinned, command) => {
       const { marker, ledger } = await readCommandControl(pinned, command);
-      if (!marker || markerStanding(graph, marker) === "known") {
-        throw new MigrationError(
-          "reanchor moves only a marker naming a state this history does not hold; apply, verify and baseline handle the others",
-          VibORMErrorCode.MIGRATION_INVALID_STATE
-        );
-      }
-      if (unfinishedAttempts(ledger).length > 0) {
-        throw new MigrationError(
-          "reanchor refuses while an attempt is unfinished: resolve it first",
-          VibORMErrorCode.MIGRATION_INVALID_STATE
-        );
-      }
+      if (!marker || markerStanding(graph, marker) === "known")
+        throw invalidState("reanchor requires marker absent from history");
+      if (unfinishedAttempts(ledger).length > 0)
+        throw invalidState("reanchor refused with unfinished attempt");
       // One read of everything any candidate manages, then each candidate
       // compared with what it manages, selected in memory.
       const candidates = named ? [named] : [...graph.states.keys()];
@@ -373,23 +362,19 @@ export async function reanchorV1(
           ? ` Differences from ${reference}: ${JSON.stringify(await diff(liveAt(reference), requireStateSnapshot(graph, reference)))}`
           : "";
         throw new MigrationError(
-          `reanchor found no state of this history that the live schema matches.${differences}`,
+          `reanchor found no matching state.${differences}`,
           VibORMErrorCode.MIGRATION_DRIFT
         );
       }
-      if (matches.length > 1) {
-        throw new MigrationError(
-          `Several states of this history match the live schema (${matches.join(", ")}), and equal schemas never say which data the database holds: name one with reanchor({ to }).`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE
+      if (matches.length > 1)
+        throw invalidState(
+          `Multiple states match live (${matches.join(", ")}); specify reanchor({ to }).`
         );
-      }
       const target = matches[0]!;
-      if (marker.path.some((edge) => edge.stateId === target)) {
-        throw new MigrationError(
-          `reanchor refuses ${target}: the marker passed through it, so the transitions lost after it changed no schema and may have moved data. Regenerate the lost states from the same documents instead: their ids come back identical.`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE
+      if (marker.path.some((edge) => edge.stateId === target))
+        throw invalidState(
+          `reanchor refuses ${target}: already on marker path.`
         );
-      }
       const path = selectRoute(graph, null, target, options.via);
       assertStructuralRoute(graph, path, "reanchor");
       await command.preflightSchemaRequirements(
@@ -422,9 +407,8 @@ function assertStructuralRoute(
       ) ||
       parentSnapshot === state.snapshotHash
     ) {
-      throw new MigrationError(
-        `${command} refuses a path containing manual, opaque, or data-only transitions`,
-        VibORMErrorCode.MIGRATION_INVALID_STATE
+      throw invalidState(
+        `${command} refuses manual, opaque, or data-only transitions`
       );
     }
   }
@@ -542,12 +526,8 @@ export async function pruneV1(
         !artifact && dependency === graph.emptySnapshotHash
           ? ((await storage.readSnapshot(dependency)) ?? expected)
           : await present(storage.readSnapshot(dependency), dependency);
-      if (!bytesEqual(bytes, expected)) {
-        throw new MigrationError(
-          `Snapshot ${dependency} changed while prune copied it`,
-          VibORMErrorCode.MIGRATION_CORRUPTION
-        );
-      }
+      if (!bytesEqual(bytes, expected))
+        corrupt(`Snapshot ${dependency} changed during prune`);
       await into.publishSnapshot(dependency, expected.slice());
       copiedSnapshots.add(dependency);
     }
@@ -571,18 +551,9 @@ async function present(
   expected?: Uint8Array
 ): Promise<Uint8Array> {
   const bytes = await read;
-  if (!bytes) {
-    throw new MigrationError(
-      `${artifact} vanished from the history while prune copied it`,
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
-  if (expected && !bytesEqual(bytes, expected)) {
-    throw new MigrationError(
-      `${artifact} changed while prune copied it`,
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if (!bytes) corrupt(`${artifact} missing during prune`);
+  if (expected && !bytesEqual(bytes, expected))
+    corrupt(`${artifact} changed during prune`);
   return expected ?? bytes;
 }
 
@@ -752,10 +723,7 @@ async function planRollback(
   if (!marker) {
     // `down` refuses the attempt before it finds nothing to roll back.
     if (refusal) return { refusal, removed: [] };
-    throw new MigrationError(
-      "Nothing to roll back",
-      VibORMErrorCode.MIGRATION_NOT_FOUND
-    );
+    throw notFound("Nothing to roll back");
   }
   const removed = rollbackSlice(graph, marker, request);
   // `down` checks nothing more when it has nothing to roll back.
@@ -823,41 +791,24 @@ export async function resolveV1(
       const { ledger } = await readCommandControl(pinned, command);
       const open = unfinishedAttempts(ledger);
       if (open.length !== 1) {
-        throw new MigrationError(
+        throw invalidState(
           open.length === 0
             ? "resolve requires an unfinished attempt"
-            : "resolve requires exactly one unfinished attempt",
-          VibORMErrorCode.MIGRATION_INVALID_STATE
+            : "resolve requires exactly one unfinished attempt"
         );
       }
       const attempt = open[0]!;
       if (attempt.kind === "reset-started") {
-        throw new MigrationError(
-          "An unfinished reset can only be resumed by reset()",
-          VibORMErrorCode.MIGRATION_INVALID_STATE
-        );
+        throw invalidState("Unfinished reset must be resumed by reset()");
       }
       if (attempt.direction === "rollback") {
-        throw new MigrationError(
-          "An unfinished rollback can only be resumed by down()",
-          VibORMErrorCode.MIGRATION_INVALID_STATE
-        );
+        throw invalidState("Unfinished rollback must be resumed by down()");
       }
       const to = attempt.toState;
       const from = attempt.fromState;
-      if (!to) {
-        throw new MigrationError(
-          "Unfinished attempt is missing its target state",
-          VibORMErrorCode.MIGRATION_CORRUPTION
-        );
-      }
+      if (!to) corrupt("Unfinished attempt missing target");
       const state = graph.states.get(to);
-      if (!state) {
-        throw new MigrationError(
-          "Unfinished attempt target is absent from the estate",
-          VibORMErrorCode.MIGRATION_CORRUPTION
-        );
-      }
+      if (!state) corrupt("Unfinished attempt target missing");
       const blob = graph.sql.get(state.sqlHash)!;
       const transition = parentTransition(graph, from, to);
       const destSnapshot = requireStateSnapshot(graph, to);
@@ -888,9 +839,10 @@ export async function resolveV1(
         );
       }
       const read = await introspectManaged(pinned, across);
+      const fp = (snapshot: SchemaSnapshot) =>
+        fingerprintLive(snapshot, command, pinned);
       const destHolds =
-        (await fingerprintLive(read, command, pinned)) ===
-          (await fingerprintLive(destSnapshot, command, pinned)) &&
+        (await fp(read)) === (await fp(destSnapshot)) &&
         (await evaluateAllChecks(
           pinned,
           blob,
@@ -898,14 +850,12 @@ export async function resolveV1(
           command.namespace
         ));
       const originHolds =
-        (await fingerprintLive(
+        (await fp(
           selectManagedSnapshot(
             read,
             managedAt(command, graph, from, to).target
-          ),
-          command,
-          pinned
-        )) === (await fingerprintLive(originSnapshot, command, pinned)) &&
+          )
+        )) === (await fp(originSnapshot)) &&
         (await evaluateAllChecks(
           pinned,
           blob,
@@ -923,14 +873,9 @@ export async function resolveV1(
         if (
           !destHolds ||
           (manualOpaque && state.destinationChecks.length === 0)
-        ) {
-          throw new MigrationError(
-            "resolve cannot mark complete without destination proof",
-            VibORMErrorCode.MIGRATION_INVALID_STATE
-          );
-        }
+        )
+          throw invalidState("resolve complete requires destination proof");
         await runProgram(pinned, command, record, async (producer) => {
-          // Completing manual SQL canonicalizes what it stored, as apply does.
           await canonicalizeSqliteStorage(
             producer,
             transition.operations,
@@ -946,34 +891,22 @@ export async function resolveV1(
         if (
           !originHolds ||
           (manualOpaque && transition.originChecks.length === 0)
-        ) {
-          throw new MigrationError(
-            "resolve cannot mark rolled back without origin proof",
-            VibORMErrorCode.MIGRATION_INVALID_STATE
-          );
-        }
+        )
+          throw invalidState("resolve rolled-back requires origin proof");
         await runProgram(pinned, command, record, (producer) =>
           finishResolve(producer, command, graph, attempt, "rolled-back", from)
         );
         return { outcome: "rolled-back" };
       }
-      if (manualOpaque) {
-        throw new MigrationError(
-          "resolve cannot retry an opaque dispatch without origin or destination proof",
-          VibORMErrorCode.MIGRATION_INVALID_STATE
-        );
-      }
+      if (manualOpaque)
+        throw invalidState("resolve cannot retry opaque dispatch");
       if (
         transition.operations.some((operation) =>
           operation.steps.some((step) => step.retry === "opaque")
         ) &&
         !originHolds
-      ) {
-        throw new MigrationError(
-          "resolve cannot retry a generated structural transition except from the origin",
-          VibORMErrorCode.MIGRATION_INVALID_STATE
-        );
-      }
+      )
+        throw invalidState("resolve retry requires origin state");
       assertTransactionalBoundaryHonored(
         pinned.supportsTransactions,
         transition.requestedForwardBoundary
@@ -1196,12 +1129,7 @@ function previewRollbackEdge(
     (item) => item.transitionHash === edge.transitionHash
   );
   const blob = state && graph.sql.get(state.sqlHash);
-  if (!(parent && blob)) {
-    throw new MigrationError(
-      "Rollback cannot find the arrival transition or its SQL",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if (!(parent && blob)) corrupt("Rollback missing transition or SQL");
   const { approvals: _forward, ...transition } = parent;
   return {
     stateId: edge.stateId,
@@ -1229,20 +1157,14 @@ function admitRollbackAttempt(
 ): LedgerEventV1 | undefined {
   const open = unfinishedAttempts(ledger);
   if (open.length > 1) {
-    throw new MigrationError(
-      "Multiple unfinished migration attempts require manual repair",
-      VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT
-    );
+    throw unfinishedError("Multiple unfinished attempts require manual repair");
   }
   const attempt = open[0];
   if (
     attempt &&
     (attempt.kind !== "started" || attempt.direction !== "rollback")
   ) {
-    throw new MigrationError(
-      "An unfinished migration attempt is blocking ordinary work",
-      VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT
-    );
+    throw unfinishedError("Unfinished attempt blocks ordinary work");
   }
   return attempt;
 }
@@ -1266,9 +1188,8 @@ function assertResumesSelectedPath(
     resumed.nextState !== first.nextState ||
     resumed.edge.transitionHash !== first.edge.transitionHash
   ) {
-    throw new MigrationError(
-      "An unfinished rollback does not match the selected reverse path",
-      VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT
+    throw unfinishedError(
+      "Unfinished rollback does not match selected reverse path"
     );
   }
 }
@@ -1279,12 +1200,8 @@ function prepareRollbackAttempt(
   supportsTransactions: boolean,
   attempt: LedgerEventV1
 ): PreparedRollback {
-  if (!(attempt.fromState && attempt.transitionHash)) {
-    throw new MigrationError(
-      "Unfinished rollback is missing its authenticated edge identity",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if (!(attempt.fromState && attempt.transitionHash))
+    corrupt("Unfinished rollback missing edge");
   const item = prepareRollbackEdge(graph, command, supportsTransactions, {
     stateId: attempt.fromState,
     transitionHash: attempt.transitionHash,
@@ -1295,12 +1212,8 @@ function prepareRollbackAttempt(
     attempt.estateHash !== graph.estateHash ||
     attempt.snapshotHash !== item.state.snapshotHash ||
     attempt.sqlHash !== item.state.sqlHash
-  ) {
-    throw new MigrationError(
-      "Unfinished rollback does not match an authenticated estate edge",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  )
+    corrupt("Unfinished rollback edge mismatch");
   return item;
 }
 
@@ -1320,10 +1233,7 @@ async function executeRollbackEdge(
     current.path.at(-1)?.stateId !== edge.stateId ||
     current.path.at(-1)?.transitionHash !== edge.transitionHash
   ) {
-    throw new MigrationError(
-      "Rollback marker does not name the authenticated edge being reversed",
-      VibORMErrorCode.MIGRATION_MARKER_CONFLICT
-    );
+    throw markerConflict("Rollback marker does not match reversed edge");
   }
   if (!resume) {
     await assertAllChecks(
@@ -1388,10 +1298,7 @@ async function closeCompletedRollback(
 ): Promise<void> {
   remainingRollbackOperations(graph, item, attempt, ledger);
   if (marker ? marker.stateId !== item.nextState : item.nextState !== null) {
-    throw new MigrationError(
-      "Rollback marker is neither before nor after the unfinished edge",
-      VibORMErrorCode.MIGRATION_MARKER_CONFLICT
-    );
+    throw markerConflict("Rollback marker does not match unfinished edge");
   }
   await proveRolledBack(producer, command, graph, item);
   await appendRolledBackEvent(
@@ -1494,21 +1401,11 @@ function assertReversibleEdge(
   edge: MarkerPathEdgeV1
 ): void {
   const state = graph.states.get(edge.stateId);
-  if (!state) {
-    throw new MigrationError(
-      "Rollback target is missing from the estate",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if (!state) corrupt("Rollback target missing");
   const parent = state.parents.find(
     (item) => item.transitionHash === edge.transitionHash
   );
-  if (!parent) {
-    throw new MigrationError(
-      "Rollback cannot find the arrival transition",
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if (!parent) corrupt("Rollback transition missing");
   if (parent.rollback.kind === "irreversible") {
     throw new MigrationError(
       parent.rollback.reason,
@@ -1528,9 +1425,8 @@ function assertExpectedRevision(
   ) {
     return;
   }
-  throw new MigrationError(
-    `down expected marker revision ${request.expectRevision}, but the marker is at revision ${marker?.revision ?? "none"}: another command moved it`,
-    VibORMErrorCode.MIGRATION_MARKER_CONFLICT
+  throw markerConflict(
+    `down expected revision ${request.expectRevision}, got ${marker?.revision ?? "none"}`
   );
 }
 
@@ -1650,7 +1546,7 @@ function refuseOpaqueEffect(
   if (effect === undefined) return;
   const committed = effect.effectState === "committed";
   throw new MigrationError(
-    `resolve cannot mark this attempt rolled back: its opaque dispatch ${effect.dispatchId} ${committed ? "committed" : "may have committed"} and nothing undid it. Finish the transition by hand and resolve({ outcome: "complete" }).`,
+    `resolve rolled-back refused: opaque ${effect.dispatchId} ${committed ? "committed" : "may have committed"}.`,
     committed
       ? VibORMErrorCode.MIGRATION_PARTIAL_EFFECT
       : VibORMErrorCode.MIGRATION_AMBIGUOUS_COMMIT,
@@ -1674,10 +1570,7 @@ function rollbackSlice(
   options: NormalizedDownOptions
 ): MigrationMarkerV1["path"] {
   if (marker.path.length === 0) {
-    throw new MigrationError(
-      "Nothing to roll back",
-      VibORMErrorCode.MIGRATION_NOT_FOUND
-    );
+    throw notFound("Nothing to roll back");
   }
   const steps = options.to
     ? distanceTo(
@@ -1687,10 +1580,7 @@ function rollbackSlice(
     : options.steps;
   const removed = steps === 0 ? [] : marker.path.slice(-steps);
   if (removed.some((edge) => edge.baselineBoundary)) {
-    throw new MigrationError(
-      "down cannot cross a baseline boundary",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
+    throw invalidState("down cannot cross a baseline boundary");
   }
   return removed;
 }
@@ -1698,10 +1588,7 @@ function rollbackSlice(
 function distanceTo(path: readonly Sha256[], target: Sha256): number {
   const index = path.lastIndexOf(target);
   if (index < 0) {
-    throw new MigrationError(
-      "down target is not on the arrival path",
-      VibORMErrorCode.MIGRATION_NOT_FOUND
-    );
+    throw notFound("down target is not on the arrival path");
   }
   return path.length - 1 - index;
 }

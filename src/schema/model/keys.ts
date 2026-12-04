@@ -39,21 +39,12 @@
  * column resolution is a downstream projection through `getColumnName`.
  */
 
+import { mapGet, stateOf } from "../record";
 import { isTotalIndex, type Model } from "./model";
 
 export interface OrderedModelKey {
-  // No "uniqueIndex" kind, deliberately departing from the plan's §4.1 sketch:
-  // an index is never addressable, and an inhabited kind for it would invite
-  // someone to push index-derived keys into `addressableKeys`, silently making
-  // `where: { <indexed column> }` a unique discriminator.
   readonly kind: "primary" | "unique" | "compoundUnique";
-  /**
-   * The grouped-constraint selector name. Present exactly when the public
-   * selector is the constraint name wrapping an object of members; absent for
-   * a bare single-scalar selector.
-   */
   readonly name?: string;
-  /** Ordered members. Compound keys stay grouped; never flatten them. */
   readonly fields: readonly string[];
 }
 
@@ -64,57 +55,28 @@ export interface ModelKeyCatalog {
   readonly uniqueOverlapFields: readonly string[];
 }
 
-/**
- * One catalog per model instance. Models are immutable after construction
- * except name hydration, which binds COLUMN names only — key membership and
- * order never change, and the catalog stores no columns.
- */
 const catalogCache = new WeakMap<object, ModelKeyCatalog>();
 
 export function getModelKeyCatalog(model: Model<any>): ModelKeyCatalog {
-  const cached = catalogCache.get(model);
-  if (cached) {
-    return cached;
-  }
-  const catalog = buildModelKeyCatalog(model);
-  catalogCache.set(model, catalog);
-  return catalog;
+  return mapGet(catalogCache, model, () => buildModelKeyCatalog(model));
 }
 
-/**
- * Resolve one public unique-selector key to its addressable key.
- *
- * Definition validation guarantees that one model-local public selector name
- * identifies at most one key. The catalog therefore resolves one exact match;
- * it does not own a scalar/compound or primary/unique precedence policy.
- */
 export function findAddressableKey(
   model: Model<any>,
   selectorKey: string
 ): OrderedModelKey | undefined {
   for (const key of getModelKeyCatalog(model).addressableKeys) {
-    const selector = key.name ?? key.fields[0];
-    if (selector === selectorKey) {
-      return key;
-    }
+    if ((key.name ?? key.fields[0]) === selectorKey) return key;
   }
-  return undefined;
+  return;
 }
 
 const LOGICAL_FILTER_NAMES = ["AND", "OR", "NOT"] as const;
 
-/**
- * Find compound selectors that collide in the actual public unique-where
- * namespace. Extended unique selectors merge every model field and the three
- * logical filters with compound discriminators, so those names are occupied
- * before compound IDs and uniques are added. The namespace is model-local and
- * stays in TypeScript/query spelling; mapped columns and physical constraint
- * names are separate adapter/driver facts.
- */
 export function getAmbiguousPublicSelectorNames(
   model: Model<any>
 ): readonly string[] {
-  const state = model["~"].state;
+  const state = stateOf(model);
   const occupied = new Set<string>([
     ...Object.keys(state.shape),
     ...LOGICAL_FILTER_NAMES,
@@ -131,13 +93,6 @@ export function getAmbiguousPublicSelectorNames(
   return [...ambiguous];
 }
 
-/**
- * Resolve one complete referenced tuple to the target key's own order.
- *
- * Membership is order-insensitive, but the answer is ordered because MySQL
- * requires composite referenced columns to follow an index left-prefix. An
- * exactly-spelled key wins; otherwise catalog order supplies the stable answer.
- */
 export function findReferenceableKey(
   model: Model<any>,
   fields: readonly string[]
@@ -159,76 +114,43 @@ export function findReferenceableKey(
 }
 
 function buildModelKeyCatalog(model: Model<any>): ModelKeyCatalog {
-  const state = model["~"].state;
+  const state = stateOf(model);
   const addressableKeys: OrderedModelKey[] = [];
+  const overlap = new Set<string>();
 
-  // Bare scalar selectors, in shape-declaration order. `state.uniques` carries
-  // `.id()` scalars beside `.unique()` ones (`extractUniqueScalarMap` keys on
-  // `isUnique || isId`), so the scalar primary key is addressable here too.
   let scalarRowKey: OrderedModelKey | undefined;
   for (const field of Object.keys(state.uniques)) {
-    const isId = state.scalars[field]?.["~"].state.isId === true;
+    const scalar = state.scalars[field];
+    const isId = scalar !== undefined && stateOf(scalar).isId === true;
     const key: OrderedModelKey = isId
       ? { kind: "primary", fields: [field] }
       : { kind: "unique", fields: [field] };
-    if (isId && !scalarRowKey) {
-      scalarRowKey = key;
-    }
+    if (isId && !scalarRowKey) scalarRowKey = key;
     addressableKeys.push(key);
+    overlap.add(field);
   }
 
-  // EVERY declared compound-id constraint is addressable by its name — the
-  // selector grammar has always resolved any of them (a second `.id([...])` is
-  // representable; F002 refuses it at PUSH time only, never at `createClient`),
-  // and empty ones stay addressable so their established "must include at least
-  // one field" refusal keeps firing. The ROW key below is narrower: first
-  // non-empty constraint only.
   const compoundIds: Record<string, { entries: Record<string, unknown> }> =
     state.compoundId ?? {};
   let compoundRowKey: OrderedModelKey | undefined;
   let firstCompoundId = true;
   for (const [name, constraint] of Object.entries(compoundIds)) {
-    const key: OrderedModelKey = {
-      kind: "primary",
-      name,
-      fields: Object.keys(constraint.entries),
-    };
-    // The row key is the FIRST declared constraint only, and only when it has a
-    // name and members — a later non-empty constraint does not promote, exactly
-    // as `getCompoundIdConstraint` has always read the record.
+    const fields = Object.keys(constraint.entries);
+    const key: OrderedModelKey = { kind: "primary", name, fields };
     if (firstCompoundId) {
       firstCompoundId = false;
-      if (name && key.fields.length > 0) {
-        compoundRowKey = key;
-      }
+      if (name && fields.length > 0) compoundRowKey = key;
     }
     addressableKeys.push(key);
+    for (const f of fields) overlap.add(f);
   }
 
-  // Named compound uniques, in declaration order.
   const compoundUniques: Record<string, { entries: Record<string, unknown> }> =
     state.compoundUniques ?? {};
   for (const [name, constraint] of Object.entries(compoundUniques)) {
-    addressableKeys.push({
-      kind: "compoundUnique",
-      name,
-      fields: Object.keys(constraint.entries),
-    });
-  }
-
-  // The conservative flattened overlap view, in its established construction
-  // order: scalar unique/id fields, then every compound-id member, then every
-  // compound-unique member.
-  const overlap = new Set<string>(Object.keys(state.uniques));
-  for (const constraint of Object.values(compoundIds)) {
-    for (const field of Object.keys(constraint.entries)) {
-      overlap.add(field);
-    }
-  }
-  for (const constraint of Object.values(compoundUniques)) {
-    for (const field of Object.keys(constraint.entries)) {
-      overlap.add(field);
-    }
+    const fields = Object.keys(constraint.entries);
+    addressableKeys.push({ kind: "compoundUnique", name, fields });
+    for (const f of fields) overlap.add(f);
   }
 
   const referenceableKeys: readonly (readonly string[])[] = [
@@ -239,12 +161,6 @@ function buildModelKeyCatalog(model: Model<any>): ModelKeyCatalog {
   ];
 
   return {
-    // The row key prefers the compound constraint: `getPrimaryKeyFields` has
-    // always answered compound-first, and the projection contract pins that
-    // reading (`target-projection.core.test.ts`, "schema order is the KEY's
-    // order"). A model spelling both is refused by F002 at PUSH time only —
-    // `createClient` never runs that rule — so the cursor deliberately keeps
-    // its own scalar-first projection (`getCursorIdentityFields`).
     rowKey: compoundRowKey ?? scalarRowKey,
     addressableKeys,
     referenceableKeys,

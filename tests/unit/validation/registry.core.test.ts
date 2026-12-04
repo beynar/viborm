@@ -1,6 +1,8 @@
 import { ValidationError } from "@errors";
 import { s } from "@schema";
-import { createSchemaRegistry, parse, v } from "@validation";
+import { createSchemaRegistry, parse } from "@validation";
+// biome-ignore lint/performance/noNamespaceImport: vi.spyOn requires module namespace
+import * as enumMod from "@validation/primitives/enum";
 import { describe, expect, test, vi } from "vitest";
 
 /**
@@ -61,7 +63,7 @@ describe("schema registry proxy", () => {
 
   test("find args defer distinct construction and preserve its normalization", () => {
     const schemas = registry().proxy.user;
-    const enumSpy = vi.spyOn(v, "enum");
+    const enumSpy = vi.spyOn(enumMod, "enum_");
     try {
       const many = schemas.args.findMany;
       const first = schemas.args.findFirst;
@@ -142,7 +144,7 @@ describe("schema registry validate", () => {
     expect(error.issues).toEqual([
       {
         path: "",
-        message: "GroupBy operation does not allow duplicate fields in 'by'",
+        message: "Duplicate groupBy 'by' field.",
       },
     ]);
   });
@@ -160,7 +162,7 @@ describe("schema registry validate", () => {
       registry().validate("user", "findMany", payload)
     );
     expect(error.issues).toEqual([
-      { path: "", message: "The external schema validator threw unexpectedly" },
+      { path: "", message: "External schema validator threw" },
     ]);
     // The retained cause is a SANITIZED copy, never the schema's own object.
     expect(error.originalCause).toBeInstanceOf(Error);
@@ -180,7 +182,7 @@ describe("schema registry validate", () => {
       registry().validate("user", "findMany", payload)
     );
     expect(error.issues).toEqual([
-      { path: "", message: "The external schema validator threw unexpectedly" },
+      { path: "", message: "External schema validator threw" },
     ]);
     // Nothing guarantees a `throw` carries an Error, and a non-Error is not
     // one: the refusal stands on its own rather than wrapping a value the

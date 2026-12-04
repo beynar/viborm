@@ -7,9 +7,8 @@ import { withSuppressedFailure } from "./suppressed-failure";
 const ADVISORY_RESET = "SELECT pg_advisory_unlock_all()";
 
 /** Why a reserved session is abandoned, in the refusal's own words. */
-const LOST_SESSION =
-  "lost the connection of a reserved migration session and sent nothing more on it.";
-const ADVISORY_RESET_FAILED = `could not prove the advisory-lock state of a discarded migration session: its "${ADVISORY_RESET}" reset failed.`;
+const LOST_SESSION = "lost reserved migration session.";
+const ADVISORY_RESET_FAILED = `"${ADVISORY_RESET}" failed; lock state unknown.`;
 
 /**
  * How long one cleanup statement — `ROLLBACK`, the unlock, the limits reset,
@@ -137,7 +136,7 @@ function abandonedSessionError(
  */
 export function condemnedSessionError(driverName: string): ConnectionError {
   return new ConnectionError(
-    `Driver "${driverName}" will pin no further migration session: an earlier session's "${ADVISORY_RESET}" reset failed, so the advisory-lock state of its one client is unknown. That client was not closed — it is the caller's database, not a pooled connection VibORM may discard — and ordinary queries on it are unaffected.`,
+    `Driver "${driverName}" condemned after failed "${ADVISORY_RESET}".`,
     {
       code: VibORMErrorCode.CONNECTION_CLOSED,
       meta: { driver: driverName, operation: "pinnedSession" },
@@ -145,23 +144,9 @@ export function condemnedSessionError(driverName: string): ConnectionError {
   );
 }
 
-/**
- * What was actually DONE about the abandoned connection, in the refusal's own
- * words.
- *
- * Three outcomes, three sentences, each chosen once the outcome is known
- * rather than once the ownership is known. A single sentence written before the
- * close was attempted claimed the backend had been ended even when ending it
- * threw — and the one thing a caller does with that claim is stop looking for a
- * connection that is still running, still holding the lock this refusal exists
- * to report.
- */
-const CALLER_OWNED_CONTAINMENT =
-  "The reserved connection was abandoned rather than returned to the pool. VibORM did not close the transport, which belongs to the caller, so the lock is freed when that connection is.";
-const CLOSED_CONTAINMENT =
-  "The reserved connection was abandoned rather than returned to the pool, and the transport VibORM created for it was closed — which ends that backend, and with it every advisory lock it held.";
-const CLOSE_FAILED_CONTAINMENT =
-  "The reserved connection was abandoned rather than returned to the pool, and ending the transport VibORM created for it FAILED: that backend may still be running, and any advisory lock it holds is freed only when it goes away. VibORM withdrew that transport and will not use it again.";
+const CALLER_OWNED_CONTAINMENT = "Abandoned (caller-owned).";
+const CLOSED_CONTAINMENT = "Abandoned; transport closed.";
+const CLOSE_FAILED_CONTAINMENT = "Abandoned; close failed, locks may remain.";
 
 /**
  * Returns a reserved PostgreSQL session to its pool, or condemns it — the ONE
@@ -224,9 +209,7 @@ export async function releaseReservedPostgresSession(reservation: {
       reservation.reset(),
       CLEANUP_BOUND_MS,
       () =>
-        new Error(
-          `The advisory-lock reset went unanswered for ${CLEANUP_BOUND_MS} ms.`
-        )
+        new Error(`Advisory-lock reset timed out after ${CLEANUP_BOUND_MS}ms.`)
     );
   } catch (resetFailure) {
     await abandon(reservation, ADVISORY_RESET_FAILED, resetFailure);

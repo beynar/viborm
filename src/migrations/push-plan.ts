@@ -190,14 +190,14 @@ export async function buildPushPlan(
       if (!current.tables.some((table) => table.name === tableName)) continue;
       if (await command.tableHoldsRows(producer, tableName))
         throw new MigrationError(
-          `Cannot add required column "${operation.tableName}.${operation.column.name}" without a database default to a populated table. Application function/generator defaults do not backfill stored rows. Author a manual data migration that adds a nullable column, fills it, and then makes it required. No migration effects were executed.`,
+          `Cannot add required "${operation.tableName}.${operation.column.name}" without default to populated table; add nullable, backfill, then SET NOT NULL.`,
           VibORMErrorCode.MIGRATION_INVALID_STATE,
           {
             meta: {
               table: operation.tableName,
               column: operation.column.name,
               command: "push",
-              hint: "Use a reviewed manual migration for explicit backfill before making the column required.",
+              hint: "Backfill before making column required.",
             },
           }
         );
@@ -490,7 +490,7 @@ async function refuseOrphanedDiscriminators(
     );
     if (orphan)
       throw new MigrationError(
-        `Polymorphic storage "${slot.ownerTable}.${slot.relation}" stores "${String(orphan.stored)}", which the desired schema no longer declares; those rows would lose their target. Author an explicit manual data transition that rewrites the stored values. No migration effects were executed.`,
+        `Polymorphic "${slot.ownerTable}.${slot.relation}" stores undeclared "${String(orphan.stored)}"; author a manual transition.`,
         VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED,
         {
           meta: {
@@ -502,6 +502,13 @@ async function refuseOrphanedDiscriminators(
       );
   }
 }
+
+const consentMismatch = (message: string, cause?: unknown) =>
+  new MigrationError(
+    message,
+    VibORMErrorCode.MIGRATION_CONSENT_MISMATCH,
+    cause === undefined ? undefined : { cause: errorCause(cause) }
+  );
 
 function resolutionController(source: ResolutionSource): ResolutionController {
   if (source.kind === "record") {
@@ -526,18 +533,14 @@ function resolutionController(source: ResolutionSource): ResolutionController {
     callback: (change) => {
       const expected = source.resolutions[cursor++];
       if (!expected || expected.id !== resolutionId(change)) {
-        throw new MigrationError(
-          "The locked push requested a different set of resolutions",
-          VibORMErrorCode.MIGRATION_CONSENT_MISMATCH
-        );
+        throw consentMismatch("Locked push requested different resolutions");
       }
       return replayResolution(change, expected.decision);
     },
     finish: () => {
       if (cursor !== source.resolutions.length) {
-        throw new MigrationError(
-          "The locked push no longer requests every consented resolution",
-          VibORMErrorCode.MIGRATION_CONSENT_MISMATCH
+        throw consentMismatch(
+          "Locked push no longer requests all consented resolutions"
         );
       }
       return source.resolutions;
@@ -587,8 +590,7 @@ function closeResolution(
 
 function invalidResolution(change: ResolveChange): never {
   throw new MigrationError(
-    `The resolve callback returned an invalid resolution result for a ${change.type} change. ` +
-      "Return one of the methods on the exact change object that was supplied; a result for another change kind cannot authorize this migration.",
+    `Invalid resolution for ${change.type} change; use change helper method.`,
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     { meta: { type: "invalid-resolution-result" } }
   );
@@ -611,10 +613,7 @@ function replayResolution(
       return change.mapValues(parseResolutionMap(decision.slice(4)));
     }
   }
-  throw new MigrationError(
-    "Push consent contains a resolution that is invalid for the locked request",
-    VibORMErrorCode.MIGRATION_CONSENT_MISMATCH
-  );
+  throw consentMismatch("Push consent resolution invalid for locked request");
 }
 
 function resolutionId(change: ResolveChange): string {
@@ -651,25 +650,15 @@ function parseResolutionMap(text: string): Record<string, string | null> {
   try {
     parsed = JSON.parse(text);
   } catch (cause) {
-    throw new MigrationError(
-      "Push consent contains a malformed enum resolution",
-      VibORMErrorCode.MIGRATION_CONSENT_MISMATCH,
-      { cause: errorCause(cause) }
-    );
+    throw consentMismatch("Malformed enum resolution in push consent", cause);
   }
   if (!isRecord(parsed) || canonicalizeJsonText(parsed) !== text) {
-    throw new MigrationError(
-      "Push consent contains a non-canonical enum resolution",
-      VibORMErrorCode.MIGRATION_CONSENT_MISMATCH
-    );
+    throw consentMismatch("Non-canonical enum resolution in push consent");
   }
   const result: Record<string, string | null> = {};
   for (const [key, value] of Object.entries(parsed)) {
     if (typeof value !== "string" && value !== null) {
-      throw new MigrationError(
-        "Push consent enum mappings must contain only strings or null",
-        VibORMErrorCode.MIGRATION_CONSENT_MISMATCH
-      );
+      throw consentMismatch("Enum mappings must contain only strings or null");
     }
     result[key] = value;
   }

@@ -71,7 +71,7 @@ const CACHEABLE: readonly (readonly [string, Record<string, unknown>])[] = [
 ] as const;
 
 /** Where `CacheOperationNotCacheableError` publishes the gate's whole list. */
-const PUBLISHED_VOCABULARY = "Only read operations can be cached: ";
+const PUBLISHED_VOCABULARY = "reads only: ";
 
 /** Records every statement text the client submits. */
 class RecordingSQLiteDriver extends SQLite3Driver {

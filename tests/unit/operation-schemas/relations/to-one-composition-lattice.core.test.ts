@@ -160,42 +160,42 @@ describe("H — the child-held direction composes supplier, modify, and one vaca
     [
       "two suppliers name two identities for one slot",
       { connect: CONNECT, create: CREATE },
-      "Unsupported to-one operation combination: create, connect",
+      "Invalid to-one ops: create, connect",
     ],
     [
       "two suppliers stay refused even behind an accepted vacate",
       { disconnect: true, connect: CONNECT, create: CREATE },
-      "Unsupported to-one operation combination: create, connect, disconnect",
+      "Invalid to-one ops: create, connect, disconnect",
     ],
     [
       "two vacates",
       { disconnect: true, delete: true },
-      "Unsupported to-one operation combination: disconnect, delete",
+      "Invalid to-one ops: disconnect, delete",
     ],
     [
       "upsert beside another target intent",
       { upsert: { create: CREATE, update: UPDATE }, connect: CONNECT },
-      "Unsupported to-one operation combination: connect, upsert",
+      "Invalid to-one ops: connect, upsert",
     ],
     [
       "upsert beside a modify",
       { upsert: { create: CREATE, update: UPDATE }, update: UPDATE },
-      "Unsupported to-one operation combination: update, upsert",
+      "Invalid to-one ops: update, upsert",
     ],
     [
       "a vacate with no supplier to follow it",
       { disconnect: true, update: UPDATE },
-      "Unsupported to-one operation combination: update, disconnect",
+      "Invalid to-one ops: update, disconnect",
     ],
     [
       "delete + connectOrCreate, the replacement the accepted set never contained",
       { delete: true, connectOrCreate: CONNECT_OR_CREATE },
-      "Unsupported to-one operation combination: connectOrCreate, delete",
+      "Invalid to-one ops: connectOrCreate, delete",
     ],
     [
       "delete + connectOrCreate stays refused with a modify beside it too",
       { delete: true, connectOrCreate: CONNECT_OR_CREATE, update: UPDATE },
-      "Unsupported to-one operation combination: connectOrCreate, update, delete",
+      "Invalid to-one ops: connectOrCreate, update, delete",
     ],
   ])("refuses %s", (_label, input, message) => {
     expect(refusalOf(childHeld, input)).toBe(message);
@@ -221,22 +221,22 @@ describe("H — the parent-held direction folds to one foreign-key value", () =>
     [
       "create + update — the modify would address a row this statement is producing",
       { create: DESK_CREATE, update: DESK_UPDATE },
-      "Unsupported to-one operation combination: create, update",
+      "Invalid to-one ops: create, update",
     ],
     [
       "connectOrCreate + update, for the same reason on its missing arm",
       { connectOrCreate: DESK_CONNECT_OR_CREATE, update: DESK_UPDATE },
-      "Unsupported to-one operation combination: connectOrCreate, update",
+      "Invalid to-one ops: connectOrCreate, update",
     ],
     [
       "a replacement composed with a modify",
       { disconnect: true, connect: DESK_CONNECT, update: DESK_UPDATE },
-      "Unsupported to-one operation combination: connect, update, disconnect",
+      "Invalid to-one ops: connect, update, disconnect",
     ],
     [
       "delete + connectOrCreate here too",
       { delete: true, connectOrCreate: DESK_CONNECT_OR_CREATE },
-      "Unsupported to-one operation combination: connectOrCreate, delete",
+      "Invalid to-one ops: connectOrCreate, delete",
     ],
   ])("refuses %s", (_label, input, message) => {
     expect(refusalOf(parentHeld, input)).toBe(message);
@@ -266,7 +266,7 @@ describe("H — a surface that does not own a key cannot compose with it", () =>
     );
     expect(
       refusalOf(childHeldCreate, { connect: CONNECT, create: CREATE })
-    ).toBe("Unsupported to-one operation combination: create, connect");
+    ).toBe("Invalid to-one ops: create, connect");
   });
 });
 

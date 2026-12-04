@@ -9,15 +9,25 @@ import type {
 } from "@schema/relation/static-membership";
 import type { RelationState } from "@schema/relation/types";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
+import { boolean } from "../primitives/boolean";
 import { createSchema, fail, ok, validateSchema } from "../primitives/helpers";
+import { lazy } from "../primitives/lazy";
+import { maybeNullable } from "../primitives/nullable";
+import { object } from "../primitives/object";
+import { optional } from "../primitives/optional";
 import { writtenDepth } from "../primitives/parameter";
-import { type V, v } from "../primitives/v";
+import { refused } from "../primitives/refused";
+import { coerce } from "../primitives/transform";
+import type { V } from "../primitives/v";
 import type { VibSchema } from "../types";
 import { isRecord } from "../value-guards";
 import {
   type GetTargetSchemas,
   type JunctionSchemas,
+  quantifierEntries,
+  requireQuantifier,
   type SchemaGetter,
+  TO_MANY_QUANTIFIERS,
   type WhereWithLinkFilter,
   whereWithLinkFilter,
 } from "./helpers";
@@ -199,38 +209,17 @@ export type ToOneFilterSchema<
  * row. Unlike a scalar filter object, a relation filter schema is built per
  * RELATION, so it can and does still name the slot in its own sentence.
  */
-const TO_MANY_QUANTIFIERS = ["some", "every", "none"] as const;
 const TO_ONE_QUANTIFIERS = ["is", "isNot"] as const;
 
 const requireRelationQuantifier = (
   resolved: ResolvedSlot,
   quantifiers: readonly string[]
-): ((value: Record<string, unknown>) => string | undefined) => {
-  const refusal = `Relation filter '${resolved.slot.field}' requires one of: ${quantifiers.join(", ")}.`;
-  return (value) =>
-    quantifiers.some((quantifier) => value[quantifier] !== undefined)
-      ? undefined
-      : refusal;
-};
+) => requireQuantifier(`Relation filter '${resolved.slot.field}'`, quantifiers);
 
-/** {@link Quantifiers}' runtime entries, each the same `where`. */
-const quantifierEntries = (where: () => VibSchema<any, any>) => ({
-  some: where,
-  every: where,
-  none: where,
-});
-
-/** A walk reaches a row once per path, so it has no one link row to judge. */
-const LINK_FILTER_ON_A_WALK = v.optional(
-  v.refused(
-    "$through cannot filter a recurse walk: a row has one link row per path"
-  )
+const LINK_FILTER_ON_A_WALK = optional(
+  refused("$through cannot filter a recurse walk.")
 );
 
-/**
- * The recursive filter of a slot that can recurse, or `undefined`. Its
- * `recurse` is the `select`/`include` language without `maxOccurrences`.
- */
 const recursiveFilter = <S extends RelationState, T extends SchemaGetter<S>>(
   resolved: ResolvedSlot,
   reader: AnyModel,
@@ -245,10 +234,10 @@ const recursiveFilter = <S extends RelationState, T extends SchemaGetter<S>>(
   );
   return (
     recurrence &&
-    v.object(
+    object(
       {
         recurse: writtenDepth(recurrence),
-        self: v.boolean(),
+        self: boolean(),
         ...quantifierEntries(where),
         is: unavailableRecursiveClause("is"),
         isNot: unavailableRecursiveClause("isNot"),
@@ -261,14 +250,9 @@ const recursiveFilter = <S extends RelationState, T extends SchemaGetter<S>>(
   );
 };
 
-/** The keys that spell the explicit `{ is, isNot }` filter. */
-const EXPLICIT_TO_ONE_FILTER_KEYS = new Set(["is", "isNot"]);
-
 const isExplicitToOneFilter = (value: object): boolean => {
   for (const key in value) {
-    if (!EXPLICIT_TO_ONE_FILTER_KEYS.has(key)) {
-      return false;
-    }
+    if (key !== "is" && key !== "isNot") return false;
   }
   return true;
 };
@@ -284,43 +268,27 @@ export const toOneFilterFactory = <
   targetSchemas: T
 ): ToOneFilterSchema<Source, Key, S> => {
   const isOptional = slotMayBeEmpty(resolved);
-  const filterObject = v.object(
-    {
-      is: () =>
-        v.maybeNullable(
-          targetSchemas().core.where,
-          isOptional as MayBeEmpty<Source, Key, S>
-        ),
-      isNot: () =>
-        v.maybeNullable(
-          targetSchemas().core.where,
-          isOptional as MayBeEmpty<Source, Key, S>
-        ),
-    },
+  const where = () =>
+    maybeNullable(
+      targetSchemas().core.where,
+      isOptional as MayBeEmpty<Source, Key, S>
+    );
+  const filterObject = object(
+    { is: where, isNot: where },
     { refuse: requireRelationQuantifier(resolved, TO_ONE_QUANTIFIERS) }
   );
 
-  // The target `where` is reached through a thunk: building it here would
-  // resolve the target model's schemas while this one is still under
-  // construction, which never terminates for a self-referential relation.
-  // The cast narrows the shorthand's INPUT to exclude `is`/`isNot` (see the
-  // collision rule above); the runtime value is exactly this transform.
-  const shorthand = v.lazy(() =>
-    v.coerce(targetSchemas().core.where, (where) => ({ is: where }))
+  const shorthand = lazy(() =>
+    coerce(targetSchemas().core.where, (w) => ({ is: w }))
   ) as unknown as ToOneShorthandFilterSchema<Source, Key, S>;
 
   const members: readonly VibSchema<unknown, unknown>[] = isOptional
     ? [nullToIsNull, filterObject, shorthand]
     : [filterObject, shorthand];
 
-  // A genuine union of the members above, but with deterministic dispatch
-  // instead of first-match-wins. `type`/`options` mirror `v.union` so
-  // introspection (JSON Schema conversion) sees the alternatives it expects.
   const schema = createSchema<unknown, unknown>("union", (value) => {
-    if (value === null) {
-      return isOptional
-        ? validateSchema(nullToIsNull, value)
-        : fail("Expected object");
+    if (value === null && isOptional) {
+      return validateSchema(nullToIsNull, value);
     }
     if (!isRecord(value)) {
       return fail("Expected object");
@@ -381,7 +349,7 @@ export const toManyFilterFactory = <
 ): ToManyFilterSchema<Source, Key, S> => {
   const own = () => targetSchemas().core.where;
   return withRecursiveNode(
-    v.object(quantifierEntries(whereWithLinkFilter(own, junctionSchemas)), {
+    object(quantifierEntries(whereWithLinkFilter(own, junctionSchemas)), {
       refuse: requireRelationQuantifier(resolved, TO_MANY_QUANTIFIERS),
     }),
     recursiveFilter(resolved, reader, targetSchemas, junctionSchemas)

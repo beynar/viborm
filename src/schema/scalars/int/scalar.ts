@@ -5,7 +5,9 @@ import type { ComputeInput, ComputeOutput } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  INCREMENT_STATE,
   keyedScalarChain,
+  rebaseOpts,
   type ScalarState,
   type UpdateState,
   updateState,
@@ -18,7 +20,7 @@ import type {
   NativeTypeDeclaration,
 } from "../native-types";
 
-const intBase = v.integer();
+const intBase = /*#__PURE__*/ v.integer();
 
 export class IntScalar<
   State extends ScalarState<"int">,
@@ -153,24 +155,11 @@ export class IntScalar<
   };
 
   protected rebase(state: State) {
-    return v.integer({
-      nullable: state.nullable,
-      array: state.array,
-      schema: state.schema,
-    });
+    return v.integer(rebaseOpts(state));
   }
 
   increment() {
-    return new IntScalar(
-      updateState(this, {
-        hasDefault: true,
-        autoGenerate: { kind: "increment" },
-        default: undefined,
-        disallowZero: true,
-        optional: true,
-      }),
-      this._nativeType
-    );
+    return new IntScalar(updateState(this, INCREMENT_STATE), this._nativeType);
   }
 }
 

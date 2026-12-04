@@ -1,5 +1,6 @@
 import type { ScalarState } from "@schema/scalars/common";
-import v, { type V } from "../primitives/v";
+import { isoDate } from "../primitives/iso";
+import type { V } from "../primitives/v";
 import {
   type ComparisonFilterSchema,
   comparableScalar,
@@ -29,4 +30,4 @@ export const buildDateSchema: <
   C extends V.Operand<any> = V.Operand<any>,
 >(
   state: F
-) => DateSchemas<F, C> = comparableScalar("date", v.isoDate, false);
+) => DateSchemas<F, C> = comparableScalar("date", isoDate, false);

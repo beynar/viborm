@@ -1,7 +1,6 @@
 import type { ValidationResult, VibSchema } from "../types";
 import { geoLatitude, geoLongitude, validateGeoPoint } from "./geo-point-codec";
 import {
-  GEO_BOUNDS_KEYS,
   GEO_POLYGON_MIN_RING_POINTS,
   type GeoArea,
   type GeoBounds,
@@ -21,6 +20,7 @@ import { optional } from "./optional";
 export type { GeoArea, GeoBounds, GeoPolygon } from "./geo-values";
 
 const OUTWARD_BOUND_DEGREES = 1e-10;
+const RADIANS = Math.PI / 180;
 
 /** The fixed spherical Earth model shared by portable GeoPoint distance SQL. */
 export const GEO_POINT_EARTH_RADIUS_METERS = 6_371_008.8;
@@ -30,50 +30,45 @@ export const GEO_POINT_EARTH_RADIUS_METERS = 6_371_008.8;
  * trusted spherical distance cap. The exact distance predicate remains the
  * membership owner; this rectangle is only an index-friendly superset.
  */
+const fullBounds = (south = -90, north = 90): GeoBounds => ({
+  south,
+  west: -180,
+  north,
+  east: 180,
+});
+
 export function geoBoundsForDistance(
-  point: GeoPoint,
+  { latitude, longitude }: GeoPoint,
   meters: number
 ): GeoBounds {
   if (meters <= 0) {
     return {
-      south: point.latitude,
-      west: point.longitude,
-      north: point.latitude,
-      east: point.longitude,
+      south: latitude,
+      west: longitude,
+      north: latitude,
+      east: longitude,
     };
   }
 
   const angularRadius = meters / GEO_POINT_EARTH_RADIUS_METERS;
-  if (angularRadius >= Math.PI) {
-    return { south: -90, west: -180, north: 90, east: 180 };
-  }
+  if (angularRadius >= Math.PI) return fullBounds();
 
-  const latitudeRadians = (point.latitude * Math.PI) / 180;
-  const latitudeDelta = (angularRadius * 180) / Math.PI;
-  const south = Math.max(
-    -90,
-    point.latitude - latitudeDelta - OUTWARD_BOUND_DEGREES
-  );
-  const north = Math.min(
-    90,
-    point.latitude + latitudeDelta + OUTWARD_BOUND_DEGREES
-  );
-  if (south === -90 || north === 90) {
-    return { south, west: -180, north, east: 180 };
-  }
+  const latitudeDelta = angularRadius / RADIANS;
+  const south = Math.max(-90, latitude - latitudeDelta - OUTWARD_BOUND_DEGREES);
+  const north = Math.min(90, latitude + latitudeDelta + OUTWARD_BOUND_DEGREES);
+  if (south === -90 || north === 90) return fullBounds(south, north);
 
   const longitudeDelta =
-    (Math.asin(
-      Math.min(1, Math.sin(angularRadius) / Math.cos(latitudeRadians))
-    ) *
-      180) /
-      Math.PI +
+    Math.asin(
+      Math.min(1, Math.sin(angularRadius) / Math.cos(latitude * RADIANS))
+    ) /
+      RADIANS +
     OUTWARD_BOUND_DEGREES;
   return {
     south,
-    west: normalizeLongitude(point.longitude - longitudeDelta),
+    west: normalizeLongitude(longitude - longitudeDelta),
     north,
-    east: normalizeLongitude(point.longitude + longitudeDelta),
+    east: normalizeLongitude(longitude + longitudeDelta),
   };
 }
 
@@ -83,10 +78,10 @@ function normalizeLongitude(longitude: number): number {
 
 const boundsRecord = object(
   {
-    [GEO_BOUNDS_KEYS[0]]: geoLatitude,
-    [GEO_BOUNDS_KEYS[1]]: geoLongitude,
-    [GEO_BOUNDS_KEYS[2]]: geoLatitude,
-    [GEO_BOUNDS_KEYS[3]]: geoLongitude,
+    south: geoLatitude,
+    west: geoLongitude,
+    north: geoLatitude,
+    east: geoLongitude,
   },
   { partial: false }
 );
@@ -94,29 +89,20 @@ const boundsRecord = object(
 export function validateGeoBounds(value: unknown): ValidationResult<GeoBounds> {
   const bounds = validateSchema(boundsRecord, value);
   if (bounds.issues) return bounds;
-  // An inverted rectangle is no database error: the latitude arm of
-  // withinBounds (adapters/shared/geo-point.ts) would silently match nothing.
   if (bounds.value.south > bounds.value.north) {
-    return fail("GeoBounds south must be less than or equal to north", [
-      "south",
-    ]);
+    return fail("south > north", ["south"]);
   }
   return bounds;
 }
 
-/**
- * A ring is its vertices in input order, at least GEO_POLYGON_MIN_RING_POINTS
- * of them: the JSON Schema states that minimum, and closedRing
- * (adapters/shared/geo-point.ts) reads the first vertex of every ring. The
- * count is judged before any vertex, so a short ring reports its length.
- */
+const polyFail = (message: string, path?: PropertyKey[]) =>
+  fail(`GeoPolygon ${message}`, path);
+
 function validateRing(value: unknown): ValidationResult<GeoPoint[]> {
   const members = validateArray(value, ok);
   if (members.issues) return members;
   if (members.value.length < GEO_POLYGON_MIN_RING_POINTS) {
-    return fail(
-      `A GeoPolygon ring needs at least ${GEO_POLYGON_MIN_RING_POINTS} vertices`
-    );
+    return polyFail(`ring needs >= ${GEO_POLYGON_MIN_RING_POINTS} vertices`);
   }
   return validateArray(members.value, validateGeoPoint);
 }
@@ -169,57 +155,45 @@ type Vector = readonly [x: number, y: number, z: number];
 
 /** One ring vertex, its longitude unwrapped past ±180 along the ring. */
 interface UnwrappedPoint {
-  /**
-   * The longitude unwrapped: it records how the ring travels (the edges'
-   * directions, the area's lunes), never where the vertex lies.
-   */
-  readonly longitude: number;
-  readonly latitude: number;
+  readonly lon: number;
+  readonly phi: number;
   /** The longitude as written, where `sweep` places it. */
-  readonly written: number;
+  readonly raw: number;
   /** The vertex on the unit sphere, from its written coordinates. */
-  readonly vector: Vector;
+  readonly v: Vector;
 }
 
-/** One ring edge: the great-circle arc from `from` to `to`. */
+/** One ring edge: the great-circle arc from `f` to `t`. */
 interface Arc {
-  readonly from: UnwrappedPoint;
-  readonly to: UnwrappedPoint;
-  readonly start: Vector;
-  readonly end: Vector;
+  readonly f: UnwrappedPoint;
+  readonly t: UnwrappedPoint;
+  readonly s: Vector;
+  readonly e: Vector;
   /** The unit normal of the arc's great circle, start × end. */
-  readonly normal: Vector;
-  /**
-   * The pole the arc runs over, when its longitudes differ by exactly 180
-   * degrees: it rises along one meridian and falls along the other.
-   */
-  readonly pole: Vector | undefined;
+  readonly n: Vector;
+  /** The pole the arc runs over when its longitudes differ by exactly 180 degrees. */
+  readonly p: Vector | undefined;
 }
 
 /** A ring's arcs; a ring is refused before it could have fewer than two. */
 type Ring = readonly [Arc, ...Arc[]];
 
-const RADIANS = Math.PI / 180;
 /**
- * An angle of 1e-9 degrees, about 0.1 mm: a point this near an arc is on it,
- * and an edge this short is a repeated vertex. It is VibORM's resolution, a
- * domain choice (above), at every ring size: a smaller feature reads as a
- * touch or a repeated vertex, so a ring needs no size bound of its own, and a
- * vertex needs no pole clearance. How exactly rings are judged above it is
- * measured in the guard-ownership ledger's D2 addendum.
+ * Resolution (1e-9 degrees, ~0.1 mm): a point this near an arc is on it, and
+ * an edge this short is a repeated vertex.
  */
 const TOLERANCE = 1e-9 * RADIANS;
 /**
- * The chord between an edge's end and the antipode of its start below which
- * the edge is refused: 0.01 degrees, a domain choice (above). Two antipodal
- * points lie on every great circle through them, and near the antipode the
- * circle an edge takes turns by up to about 3e-12 / d degrees when a written
- * coordinate moves by one float64 step, d degrees from antipodal (measured in
- * the ledger's D2 addendum, "Near-antipodal edge"). From 0.01 degrees out the
- * edge's path is fixed to a third of TOLERANCE; nearer, the written
- * coordinates do not decide on which side of it a point lies.
+ * Near-antipodal chord cutoff (0.01 degrees): closer than this, one float64
+ * coordinate step turns the edge's great circle past a third of TOLERANCE.
  */
 const NEAREST_ANTIPODE = 2 * Math.sin(0.005 * RADIANS);
+
+const ERR_POLE = "contains pole";
+const ERR_SELF = "self-intersects";
+const ERR_OUTSIDE = "hole outside ring";
+const ERR_OVERLAP = "holes overlap";
+const INF = Number.POSITIVE_INFINITY;
 
 function toVector(longitude: number, latitude: number): Vector {
   const cosine = Math.cos(latitude * RADIANS);
@@ -235,10 +209,8 @@ function dot(first: Vector, second: Vector): number {
 }
 
 /**
- * first × second, taken as (first − second) × (first + second) / 2: the same
- * vector, but the difference of two nearby points is exact, so the normal of
- * a short arc keeps its direction; taken plainly it loses it at 1e-7 degrees
- * (the ledger's D2 addendum, "Cross products from vertex differences").
+ * first × second, taken as (first − second) × (first + second) / 2 so short
+ * arcs keep their exact normal direction.
  */
 function cross(first: Vector, second: Vector): Vector {
   const dx = first[0] - second[0];
@@ -272,151 +244,117 @@ function antipode(vector: Vector): Vector {
 }
 
 /** What an edge adds to its end's longitude to take the short way round. */
-function shortWay(delta: number): number {
-  if (delta > 180) return -360;
-  if (delta < -180) return 360;
-  return 0;
-}
+const shortWay = (delta: number): number =>
+  delta > 180 ? -360 : delta < -180 ? 360 : 0;
 
-/** One distinct ring vertex, at its index in the ring. */
-interface Distinct {
-  readonly vertex: GeoPoint;
-  readonly index: number;
-  readonly vector: Vector;
-}
-
-/**
- * The ring's distinct vertices, closed on the first. A vertex within TOLERANCE
- * of a pole is refused: on the pole it has no longitude, and so no meridian
- * for its edges. A repeated consecutive vertex, the caller's closing vertex
- * included, is admitted as the zero-length edge both databases ignore, and
- * dropped here.
- */
-function distinctVertices(
-  ring: readonly GeoPoint[],
-  path: readonly PropertyKey[]
-): ValidationResult<Distinct[]> {
-  const distinct: Distinct[] = [];
-  for (const [index, vertex] of ring.entries()) {
-    const vector = toVector(vertex.longitude, vertex.latitude);
-    if (Math.hypot(vector[0], vector[1]) <= TOLERANCE) {
-      return fail("A GeoPolygon ring cannot contain a pole", [...path, index]);
-    }
-    const last = distinct.at(-1);
-    if (!last || chord(last.vector, vector) > TOLERANCE) {
-      distinct.push({ vertex, index, vector });
-    }
-  }
-  const [first] = distinct;
-  const last = distinct.at(-1);
-  if (first && last && chord(last.vector, first.vector) > TOLERANCE) {
-    distinct.push(first);
-  }
-  return ok(distinct);
-}
+const wrapLon = (w: number): number => (w === 180 ? -180 : w);
 
 /**
  * The ring's arcs, each taking the short way round in longitude. An edge
- * whose longitudes differ by exactly 180 degrees has no short way: it runs
- * over the pole on the side of its endpoints' mean latitude, along one great
- * circle, and goes round whichever way leaves the ring no turn.
+ * whose longitudes differ by exactly 180 degrees runs over the pole on the
+ * side of its endpoints' mean latitude.
  */
 function ringArcs(
   ring: readonly GeoPoint[],
   path: readonly PropertyKey[]
 ): ValidationResult<Ring> {
-  const distinct = distinctVertices(ring, path);
-  if (distinct.issues) return distinct;
-  // The ring's turn in longitude, an edge over a pole taken as written.
-  let turn = 0;
-  for (const [position, { vertex }] of distinct.value.entries()) {
-    const previous = distinct.value[position - 1];
-    if (previous) {
-      turn += shortWay(vertex.longitude - previous.vertex.longitude);
+  const distinct: {
+    readonly pt: GeoPoint;
+    readonly i: number;
+    readonly v: Vector;
+  }[] = [];
+  for (let i = 0; i < ring.length; i++) {
+    const pt = ring[i]!;
+    const v = toVector(pt.longitude, pt.latitude);
+    if (Math.hypot(v[0], v[1]) <= TOLERANCE) {
+      return polyFail(ERR_POLE, [...path, i]);
     }
+    const last = distinct.at(-1);
+    if (!last || chord(last.v, v) > TOLERANCE) {
+      distinct.push({ pt, i, v });
+    }
+  }
+  const firstVertex = distinct[0];
+  const lastVertex = distinct.at(-1);
+  if (
+    firstVertex &&
+    lastVertex &&
+    chord(lastVertex.v, firstVertex.v) > TOLERANCE
+  ) {
+    distinct.push(firstVertex);
+  }
+  let turn = 0;
+  for (let i = 1; i < distinct.length; i++) {
+    turn += shortWay(distinct[i]!.pt.longitude - distinct[i - 1]!.pt.longitude);
   }
   const arcs: Arc[] = [];
   let wrap = 0;
   let from: UnwrappedPoint | undefined;
   let overPole: Vector | undefined;
-  for (const { vertex, index, vector } of distinct.value) {
-    let pole: Vector | undefined;
+  for (const { pt, i, v } of distinct) {
+    let p: Vector | undefined;
     if (from) {
-      const delta = vertex.longitude - from.written;
+      const delta = pt.longitude - from.raw;
       if (Math.abs(delta) === 180) {
-        pole = [0, 0, Math.sign(vertex.latitude + from.latitude)];
+        p = [0, 0, Math.sign(pt.latitude + from.phi)];
         if (Math.abs(delta - turn) === 180) wrap -= turn;
       }
       wrap += shortWay(delta);
     }
-    const to = {
-      longitude: vertex.longitude + wrap,
-      latitude: vertex.latitude,
-      written: vertex.longitude,
-      vector,
+    const to: UnwrappedPoint = {
+      lon: pt.longitude + wrap,
+      phi: pt.latitude,
+      raw: pt.longitude,
+      v,
     };
     if (from) {
-      if (chord(antipode(from.vector), vector) < NEAREST_ANTIPODE) {
-        return fail(
-          "A GeoPolygon edge cannot join vertices within 0.01 degrees of antipodal",
-          [...path, index]
-        );
+      if (chord(antipode(from.v), v) < NEAREST_ANTIPODE) {
+        return polyFail("antipodal edge", [...path, i]);
       }
-      // Over both poles the ring has no side away from both, and no way
-      // round that leaves it no turn. Over one pole twice it crosses itself
-      // there, which the sweep finds.
-      if (pole && overPole && pole[2] !== overPole[2]) {
-        return fail("A GeoPolygon cannot contain a pole", [...path]);
+      if (p && overPole && p[2] !== overPole[2]) {
+        return polyFail(ERR_POLE, [...path]);
       }
-      overPole ??= pole;
+      overPole ??= p;
       arcs.push({
-        from,
-        to,
-        start: from.vector,
-        end: vector,
-        normal: unit(cross(from.vector, vector)),
-        pole,
+        f: from,
+        t: to,
+        s: from.v,
+        e: v,
+        n: unit(cross(from.v, v)),
+        p,
       });
     }
     from = to;
   }
-  // Longitudes that went once around the globe enclose a pole, and the ring
-  // then has no side away from both poles.
-  if (wrap !== 0) return fail("A GeoPolygon cannot contain a pole", [...path]);
+  if (wrap !== 0) return polyFail(ERR_POLE, [...path]);
   const [first, ...rest] = arcs;
-  // The self-intersection no pair of non-neighbor arcs shows: a ring of at
-  // most three arcs on one great circle retraces itself, and a ring of one
-  // distinct vertex has no arc at all.
   if (
     !first ||
     (rest.length < 3 &&
-      rest.every(({ start }) => Math.abs(side(first, start)) <= TOLERANCE))
+      rest.every(({ s }) => Math.abs(side(first, s)) <= TOLERANCE))
   ) {
-    return fail("A GeoPolygon ring must have non-zero area", [...path]);
+    return polyFail("zero area ring", [...path]);
   }
-  // Neighbors meet at their shared vertex, which `sweep` excuses, unless
-  // one doubles back along the other: such arcs overlap, and the sweep
-  // cannot order arcs that overlap.
-  let behind = first;
-  for (const arc of [...rest, first]) {
-    if (onArc(arc.end, behind) || onArc(behind.start, arc)) {
-      return fail("A GeoPolygon ring cannot self-intersect", [...path]);
+  for (let i = 0; i < arcs.length; i++) {
+    const behind = arcs[i]!;
+    const arc = arcs[(i + 1) % arcs.length]!;
+    if (onArc(arc.e, behind) || onArc(behind.s, arc)) {
+      return polyFail(ERR_SELF, [...path]);
     }
-    behind = arc;
   }
   return ok([first, ...rest]);
 }
 
 /** The sine of the point's signed angular distance from the arc's circle. */
 function side(arc: Arc, point: Vector): number {
-  return dot(arc.normal, point);
+  return dot(arc.n, point);
 }
 
 function onArc(point: Vector, arc: Arc): boolean {
   return (
     Math.abs(side(arc, point)) <= TOLERANCE &&
-    dot(cross(arc.start, point), arc.normal) >= -TOLERANCE &&
-    dot(cross(point, arc.end), arc.normal) >= -TOLERANCE
+    dot(cross(arc.s, point), arc.n) >= -TOLERANCE &&
+    dot(cross(point, arc.e), arc.n) >= -TOLERANCE
   );
 }
 
@@ -427,162 +365,126 @@ function opposite(first: number, second: number): boolean {
   );
 }
 
-/**
- * The two arcs cross at one point interior to both: each straddles the
- * other's great circle, and they hold the same one of the two antipodal
- * points where the circles meet. An arc shorter than half a circle holds a
- * point of it when the point lies on the side of the arc's middle, where
- * start + end points; arcs that straddle each other but hold opposite points
- * (a ring reaching across all three coordinate planes has such pairs) are
- * apart.
- */
 function crosses(first: Arc, second: Arc): boolean {
   if (
     !(
-      opposite(side(first, second.start), side(first, second.end)) &&
-      opposite(side(second, first.start), side(second, first.end))
+      opposite(side(first, second.s), side(first, second.e)) &&
+      opposite(side(second, first.s), side(second, first.e))
     )
   ) {
     return false;
   }
-  const meeting = cross(first.normal, second.normal);
+  const meeting = cross(first.n, second.n);
   return (
-    dot(meeting, first.start) + dot(meeting, first.end) > 0 ===
-    dot(meeting, second.start) + dot(meeting, second.end) > 0
+    dot(meeting, first.s) + dot(meeting, first.e) > 0 ===
+    dot(meeting, second.s) + dot(meeting, second.e) > 0
   );
 }
 
 function meet(first: Arc, second: Arc): boolean {
   return (
     crosses(first, second) ||
-    onArc(first.start, second) ||
-    onArc(first.end, second) ||
-    onArc(second.start, first) ||
-    onArc(second.end, first)
+    onArc(first.s, second) ||
+    onArc(first.e, second) ||
+    onArc(second.s, first) ||
+    onArc(second.e, first)
   );
 }
 
-/**
- * One ring of the polygon, and where `sweep` places it among the others:
- * `around` is the innermost ring around it, `inside` whether it lies inside
- * the outer ring, `firstAround` and `firstWithin` the first hole around it
- * and inside it.
- */
+/** One ring of the polygon, and where `sweep` places it among the others. */
 interface RingNode {
   /** 0 the outer ring, then the holes. */
-  readonly index: number;
-  /** The ring's index in `holes`, none for the outer ring. */
-  readonly hole: number;
-  readonly points: GeoPoint[];
-  readonly arcs: Ring;
-  readonly counterClockwise: boolean;
-  around: RingNode | undefined;
-  inside: boolean;
-  firstAround: number;
-  firstWithin: number;
+  readonly i: number;
+  /** The ring's index in `holes`, Infinity for the outer ring. */
+  readonly h: number;
+  readonly pts: GeoPoint[];
+  readonly a: Ring;
+  readonly ccw: boolean;
+  out: RingNode | undefined;
+  in: boolean;
+  fa: number;
+  fw: number;
 }
 
-/** An arc of `ring` at `index` along it. */
+/** An arc of `r` at `i` along it. */
 interface Placed {
-  readonly arc: Arc;
-  readonly ring: RingNode;
-  readonly index: number;
+  readonly a: Arc;
+  readonly r: RingNode;
+  readonly i: number;
 }
 
-/**
- * One stretch of an arc between two meridians, as the sweep orders it, from
- * its west end.
- */
+/** One stretch of an arc between two meridians, ordered from its west end. */
 interface Stretch {
-  readonly placed: Placed;
-  readonly west: Vector;
-  readonly east: Vector;
+  readonly p: Placed;
+  readonly w: Vector;
+  readonly e: Vector;
   /** The arc's unit normal, turned north. */
-  readonly north: Vector;
-  /** Whether the arc runs east, so that its normal is `north`. */
-  readonly eastward: boolean;
+  readonly n: Vector;
+  /** Whether the arc runs east, so that its normal is `n`. */
+  readonly ew: boolean;
 }
 
 /** An arc along a meridian, which the sweep meets at one longitude. */
 interface Upright {
-  readonly placed: Placed;
-  readonly south: Vector;
-  readonly north: Vector;
-}
-
-interface Link {
-  previous: Entry | undefined;
-  next: Entry | undefined;
+  readonly p: Placed;
+  readonly s: Vector;
+  readonly n: Vector;
 }
 
 /** A stretch in the sweep's south-to-north order, a skip list. */
 interface Entry {
-  readonly stretch: Stretch | undefined;
-  readonly links: readonly Link[];
+  readonly s: Stretch | undefined;
+  readonly p: (Entry | undefined)[];
+  readonly n: (Entry | undefined)[];
 }
 
 const LEVELS = 24;
 
-function createLinks(height: number): Link[] {
-  return Array.from({ length: height }, () => ({
-    previous: undefined,
-    next: undefined,
-  }));
-}
-
-/**
- * Whether `entering` starts south of `resident` on the meridian where it
- * enters the sweep; one starting on the resident is ordered by where it
- * heads. Only neighbors in this order are compared, so the order must only
- * be right between arcs that do not meet.
- */
 function below(entering: Stretch, resident: Stretch): boolean {
-  const height = dot(resident.north, entering.west);
-  if (Math.abs(height) > TOLERANCE) return height < 0;
-  return dot(resident.north, entering.east) < 0;
+  const height = dot(resident.n, entering.w);
+  return Math.abs(height) > TOLERANCE
+    ? height < 0
+    : dot(resident.n, entering.e) < 0;
 }
 
 /** The last entry south of `point` on the sweep's meridian, or the head. */
-function southOf(head: Entry, point: Vector, level: number): Entry {
+function southOf(head: Entry, point: Vector): Entry {
   let cursor = head;
-  for (let at = level; at >= 0; at -= 1) {
-    let next = cursor.links[at]?.next;
-    while (next?.stretch && dot(next.stretch.north, point) > TOLERANCE) {
+  for (let at = LEVELS - 1; at >= 0; at--) {
+    let next = cursor.n[at];
+    while (next?.s && dot(next.s.n, point) > TOLERANCE) {
       cursor = next;
-      next = cursor.links[at]?.next;
+      next = cursor.n[at];
     }
   }
   return cursor;
 }
 
-function enter(head: Entry, stretch: Stretch, height: number): Entry {
-  const entry: Entry = { stretch, links: createLinks(height) };
+function enter(head: Entry, s: Stretch, height: number): Entry {
+  const entry: Entry = { s, p: new Array(height), n: new Array(height) };
   let cursor = head;
-  for (let level = LEVELS - 1; level >= 0; level -= 1) {
-    let next = cursor.links[level]?.next;
-    while (next?.stretch && !below(stretch, next.stretch)) {
+  for (let level = LEVELS - 1; level >= 0; level--) {
+    let next = cursor.n[level];
+    while (next?.s && !below(s, next.s)) {
       cursor = next;
-      next = cursor.links[level]?.next;
+      next = cursor.n[level];
     }
-    const link = entry.links[level];
-    const before = cursor.links[level];
-    if (link && before) {
-      link.previous = cursor;
-      link.next = before.next;
-      const after = before.next?.links[level];
-      if (after) after.previous = entry;
-      before.next = entry;
+    if (level < height) {
+      entry.p[level] = cursor;
+      entry.n[level] = next;
+      if (next) next.p[level] = entry;
+      cursor.n[level] = entry;
     }
   }
   return entry;
 }
 
 function leave(entry: Entry): void {
-  for (const [level, { previous, next }] of entry.links.entries()) {
-    const before = previous?.links[level];
-    if (before) before.next = next;
-    const after = next?.links[level];
-    if (after) after.previous = previous;
+  for (let level = 0; level < entry.p.length; level++) {
+    const before = entry.p[level]!;
+    const after = entry.n[level];
+    before.n[level] = after;
+    if (after) after.p[level] = before;
   }
 }
 
@@ -591,329 +493,194 @@ const ANTIMERIDIAN = toVector(180, 0);
 
 /** The point where the arc crosses the antimeridian. */
 function atAntimeridian(arc: Arc): Vector {
-  const meeting = unit(
-    cross(arc.normal, [-ANTIMERIDIAN[1], ANTIMERIDIAN[0], 0])
-  );
+  const meeting = unit(cross(arc.n, [-ANTIMERIDIAN[1], ANTIMERIDIAN[0], 0]));
   return dot(meeting, ANTIMERIDIAN) < 0 ? antipode(meeting) : meeting;
 }
 
-/**
- * At one longitude the arcs over a pole leave first, then the stretches
- * starting there enter, then the arcs along the meridian are walked, then the
- * stretches ending there leave.
- */
 type Event =
-  | { readonly longitude: number; readonly rank: 0 | 3; readonly slot: Slot }
-  | { readonly longitude: number; readonly rank: 1; readonly slot: Slot }
-  | { readonly longitude: number; readonly rank: 2; readonly upright: Upright };
+  | { readonly x: number; readonly k: 0 | 3; readonly s: Slot }
+  | { readonly x: number; readonly k: 1; readonly s: Slot }
+  | { readonly x: number; readonly k: 2; readonly u: Upright };
 
 interface Slot {
-  readonly stretch: Stretch;
-  entry: Entry | undefined;
+  readonly s: Stretch;
+  e: Entry | undefined;
 }
 
-/**
- * The arc's sweep events at its written longitudes, west to east, ±180 read
- * as -180 so that arcs meeting on the antimeridian are in the sweep
- * together: one for an arc along a meridian, else an entry and an exit per
- * stretch, two stretches when the arc crosses the antimeridian, split there.
- */
-function arcEvents(placed: Placed): Event[] {
-  const { from, to, normal, pole } = placed.arc;
-  const first = from.written === 180 ? -180 : from.written;
-  const second = to.written === 180 ? -180 : to.written;
+function addSlotEvents(
+  events: Event[],
+  start: number,
+  end: number,
+  endKind: 0 | 3,
+  s: Stretch
+): void {
+  const slot: Slot = { s, e: undefined };
+  events.push({ x: start, k: 1, s: slot }, { x: end, k: endKind, s: slot });
+}
+
+function addArcEvents(p: Placed, events: Event[]): void {
+  const { f, t, n, p: pole } = p.a;
+  const first = wrapLon(f.raw);
+  const second = wrapLon(t.raw);
   if (first === second) {
-    const [south, north] =
-      from.latitude < to.latitude ? [from, to] : [to, from];
-    const upright = { placed, south: south.vector, north: north.vector };
-    return [{ longitude: first, rank: 2, upright }];
+    const [south, north] = f.phi < t.phi ? [f, t] : [t, f];
+    events.push({ x: first, k: 2, u: { p, s: south.v, n: north.v } });
+    return;
   }
-  const eastward = from.longitude < to.longitude;
-  const [west, east] = eastward ? [from, to] : [to, from];
-  const north: Vector = eastward
-    ? normal
-    : [-normal[0], -normal[1], -normal[2]];
-  const [low, high] = eastward ? [first, second] : [second, first];
-  if (pole) return polarEvents(placed, pole, north, eastward, low, high);
-  const span = (start: number, end: number, point: Vector): Event[] => {
-    const slot = {
-      stretch: { placed, west: point, east: east.vector, north, eastward },
-      entry: undefined,
-    };
-    return [
-      { longitude: start, rank: 1, slot },
-      { longitude: end, rank: 3, slot },
-    ];
-  };
-  return low < high
-    ? span(low, high, west.vector)
-    : [
-        ...span(low, 180, west.vector),
-        ...span(-180, high, atAntimeridian(placed.arc)),
-      ];
+  const ew = f.lon < t.lon;
+  const [west, east] = ew ? [f, t] : [t, f];
+  const north = ew ? n : antipode(n);
+  const [low, high] = ew ? [first, second] : [second, first];
+  const emit = (
+    start: number,
+    end: number,
+    endKind: 0 | 3,
+    w: Vector,
+    e: Vector
+  ) => addSlotEvents(events, start, end, endKind, { p, w, e, n: north, ew });
+  if (pole) {
+    for (const { raw, v } of [f, t]) {
+      events.push({
+        x: wrapLon(raw),
+        k: 2,
+        u: { p, s: pole[2] > 0 ? v : pole, n: pole[2] > 0 ? pole : v },
+      });
+    }
+    if (low < high) emit(low, high, 0, pole, pole);
+    else {
+      emit(low, 180, 0, pole, pole);
+      if (high > -180) emit(-180, high, 0, pole, pole);
+    }
+    return;
+  }
+  if (low < high) emit(low, high, 3, west.v, east.v);
+  else {
+    emit(low, 180, 3, west.v, east.v);
+    emit(-180, high, 3, atAntimeridian(p.a), east.v);
+  }
 }
 
-/**
- * The sweep events of an arc over a pole: an arc along each of its meridians,
- * from its vertex to the pole, and between them a stretch at the pole, beyond
- * every other arc crossing those longitudes. The stretch keeps the arc's
- * circle, which has every point of the meridians between on its far side
- * from the pole. It leaves before the stretches starting on the arc's last
- * meridian enter, since the arc runs along that meridian there, which its
- * walk there covers.
- */
-function polarEvents(
-  placed: Placed,
-  pole: Vector,
-  north: Vector,
-  eastward: boolean,
-  low: number,
-  high: number
-): Event[] {
-  const walks = [placed.arc.from, placed.arc.to].map(
-    ({ written, vector }): Event => ({
-      longitude: written === 180 ? -180 : written,
-      rank: 2,
-      upright: {
-        placed,
-        south: pole[2] > 0 ? vector : pole,
-        north: pole[2] > 0 ? pole : vector,
-      },
-    })
-  );
-  const across = (start: number, end: number): Event[] => {
-    const slot = {
-      stretch: { placed, west: pole, east: pole, north, eastward },
-      entry: undefined,
-    };
-    return [
-      { longitude: start, rank: 1, slot },
-      { longitude: end, rank: 0, slot },
-    ];
-  };
-  if (low < high) return [...walks, ...across(low, high)];
-  return [
-    ...walks,
-    ...across(low, 180),
-    ...(high > -180 ? across(-180, high) : []),
-  ];
-}
-
-/**
- * The point's latitude, in radians, which orders points on one meridian. Its
- * z coordinate alone does not: z rounds to ±1 within about 6e-7 degrees of a
- * pole, where rings arriving together would tie.
- */
 function latitude(point: Vector): number {
   return Math.atan2(point[2], Math.hypot(point[0], point[1]));
 }
 
-/**
- * A ring on the meridian where the sweep first meets it, and the arc of
- * another ring first north of it there, if any.
- */
 interface Placement {
-  readonly ring: RingNode;
-  readonly north: Stretch | undefined;
+  readonly r: RingNode;
+  readonly n: Stretch | undefined;
 }
 
 type Swept =
-  | { readonly meeting: readonly [Placed, Placed] }
-  | { readonly meeting?: undefined; readonly placements: Placement[] };
+  | { readonly m: readonly [Placed, Placed] }
+  | { readonly m?: undefined; readonly p: Placement[] };
 
-/**
- * The first two arcs found meeting that `apart` does not excuse, by a sweep
- * from the antimeridian eastward that keeps the arcs it crosses in
- * south-to-north order and compares each only with its neighbors in it
- * (Shamos and Hoey): two arcs that meet are neighbors just before the
- * westernmost meeting, so admission takes expected n log n time in the arc
- * count however the arcs lie. At each longitude the arcs starting there enter
- * first; then each arc along that meridian is compared with the arcs crossing
- * its span, found by position; then the arcs ending there leave. Two arcs
- * along one meridian need no comparison of their own: where they meet, one
- * ends on the other, and the arc continuing its ring from that end crosses
- * the meridian there (a ring's arcs along one meridian that continue each
- * other end where the last one does, and a ring doubling back along a
- * meridian is refused in `ringArcs`), so the walk along the other one meets
- * it. An arc over a pole is walked along both its meridians, with a stretch
- * at the pole between them (`polarEvents`): two arcs over one pole meet
- * there, where either their stretches are neighbors at the pole or, when
- * their longitudes only touch, one's walk finds the other's stretch.
- *
- * Failing a meeting, where each ring was first met: once the arcs starting
- * on that meridian have entered, the arc north of the ring's northernmost
- * point there, skipping the ring's own arcs through that point. The rings
- * met on one meridian are listed north to south, so every ring is listed
- * after the ring of the arc north of it.
- */
 function sweep(
   arcs: readonly Placed[],
   apart: (first: Placed, second: Placed) => boolean
 ): Swept {
-  const events = arcs.flatMap(arcEvents);
-  events.sort(
-    (left, right) => left.longitude - right.longitude || left.rank - right.rank
-  );
-  const head: Entry = { stretch: undefined, links: createLinks(LEVELS) };
+  const events: Event[] = [];
+  for (const arc of arcs) addArcEvents(arc, events);
+  events.sort((left, right) => left.x - right.x || left.k - right.k);
+  const head: Entry = {
+    s: undefined,
+    p: new Array(LEVELS),
+    n: new Array(LEVELS),
+  };
   const meeting = (
     first: Placed | undefined,
     second: Placed | undefined
-  ): readonly [Placed, Placed] | undefined => {
-    if (!(first && second)) return;
-    if (apart(first, second) || !meet(first.arc, second.arc)) return;
-    return [first, second];
-  };
+  ): readonly [Placed, Placed] | undefined =>
+    first && second && !apart(first, second) && meet(first.a, second.a)
+      ? [first, second]
+      : undefined;
   const placements: Placement[] = [];
-  // Each ring met for the first time on the sweep's meridian, with its
-  // northernmost entry there so far.
-  const arrivals = new Map<RingNode, { entry: Entry; west: Vector }>();
+  const arrivals = new Map<RingNode, { e: Entry; w: Vector }>();
   const placeArrivals = (): void => {
-    const arrived = Array.from(arrivals, ([ring, { entry, west }]) => {
-      let next = entry.links[0]?.next;
-      while (next?.stretch?.placed.ring === ring) next = next.links[0]?.next;
-      return { ring, height: latitude(west), north: next?.stretch };
+    const arrived = Array.from(arrivals, ([r, { e, w }]) => {
+      let next = e.n[0];
+      while (next?.s?.p.r === r) next = next.n[0];
+      return { r, h: latitude(w), n: next?.s };
     });
-    arrived.sort((left, right) => right.height - left.height);
-    // One push per ring: a spread would pass every ring arriving on this
-    // meridian as a call argument, past the engine's argument limit.
-    for (const { ring, north } of arrived) placements.push({ ring, north });
+    arrived.sort((left, right) => right.h - left.h);
+    for (const item of arrived) placements.push(item);
     arrivals.clear();
   };
   const met = new Set<RingNode>();
-  for (const [index, event] of events.entries()) {
-    if (event.rank === 1) {
-      // A skip list's heights are coin flips the input cannot know: heights
-      // a polygon could predict let it keep its long-lived arcs low and make
-      // every search walk them one by one. The verdict does not depend on
-      // them: arcs that meet are neighbors before they meet at any height.
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index]!;
+    if (event.k === 1) {
       const height = 1 + Math.floor(-Math.log2(1 - Math.random()));
-      const entry = enter(head, event.slot.stretch, Math.min(LEVELS, height));
-      event.slot.entry = entry;
-      const [link] = entry.links;
+      const stretch = event.s.s;
+      const entry = enter(head, stretch, Math.min(LEVELS, height));
+      event.s.e = entry;
       const found =
-        meeting(link?.previous?.stretch?.placed, entry.stretch?.placed) ??
-        meeting(entry.stretch?.placed, link?.next?.stretch?.placed);
-      if (found) return { meeting: found };
-      const { placed, west } = event.slot.stretch;
-      const top = arrivals.get(placed.ring);
-      if (
-        !met.has(placed.ring) ||
-        (top && latitude(west) > latitude(top.west))
-      ) {
-        met.add(placed.ring);
-        arrivals.set(placed.ring, { entry, west });
+        meeting(entry.p[0]?.s?.p, stretch.p) ??
+        meeting(stretch.p, entry.n[0]?.s?.p);
+      if (found) return { m: found };
+      const { p, w } = stretch;
+      const top = arrivals.get(p.r);
+      if (!met.has(p.r) || (top && latitude(w) > latitude(top.w))) {
+        met.add(p.r);
+        arrivals.set(p.r, { e: entry, w });
       }
       const next = events[index + 1];
-      if (next?.rank !== 1 || next.longitude !== event.longitude) {
-        placeArrivals();
+      if (next?.k !== 1 || next.x !== event.x) placeArrivals();
+    } else if (event.k === 2) {
+      const { u } = event;
+      let entry: Entry | undefined = southOf(head, u.s);
+      entry = entry.s ? entry : entry.n[0];
+      while (entry?.s) {
+        const found = meeting(u.p, entry.s.p);
+        if (found) return { m: found };
+        if (dot(entry.s.n, u.n) < -TOLERANCE) break;
+        entry = entry.n[0];
       }
-    } else if (event.rank === 2) {
-      const { upright } = event;
-      // Every arc crossing the meridian within the span meets this one, so
-      // the walk stops at the first not excused, or past the north end.
-      let entry: Entry | undefined = southOf(head, upright.south, LEVELS - 1);
-      entry = entry.stretch ? entry : entry.links[0]?.next;
-      while (entry?.stretch) {
-        const found = meeting(upright.placed, entry.stretch.placed);
-        if (found) return { meeting: found };
-        if (dot(entry.stretch.north, upright.north) < -TOLERANCE) break;
-        entry = entry.links[0]?.next;
-      }
-    } else if (event.slot.entry) {
-      const [link] = event.slot.entry.links;
-      leave(event.slot.entry);
-      const found = meeting(
-        link?.previous?.stretch?.placed,
-        link?.next?.stretch?.placed
-      );
-      if (found) return { meeting: found };
+    } else if (event.s.e) {
+      const e = event.s.e;
+      leave(e);
+      const found = meeting(e.p[0]?.s?.p, e.n[0]?.s?.p);
+      if (found) return { m: found };
     }
   }
-  return { placements };
+  return { p: placements };
 }
 
-/**
- * The ring's signed area in steradians, positive when counterclockwise: the
- * sum of the triangles each arc makes with the north pole (Van Oosterom and
- * Strackee), taken through the south pole's triangle and the lune between the
- * arc's meridians when the arc lies nearer the south pole, where the north
- * pole's triangle loses its precision. The lunes' longitudes telescope, so
- * each run of such arcs adds the longitude from its start to its end: a ring
- * near the south pole is one run, and its lunes add exactly nothing, where
- * summed arc by arc their rounding would outweigh its area. No admitted ring
- * has a pole inside it (`wrap` in `ringArcs`), so this is the area on the
- * ring's pole-free side, and its sign says on which side of its arcs that
- * area lies.
- */
 function signedArea(ring: Ring): number {
   let sum = 0;
   let lune = 0;
   let run: number | undefined;
   let end = 0;
   for (const arc of ring) {
-    const turn = cross(arc.start, arc.end)[2];
-    const along = 1 + dot(arc.start, arc.end);
-    const lift = arc.start[2] + arc.end[2];
+    const turn = cross(arc.s, arc.e)[2];
+    const along = 1 + dot(arc.s, arc.e);
+    const lift = arc.s[2] + arc.e[2];
     if (lift >= 0) {
       sum += 2 * Math.atan2(turn, along + lift);
-      if (run !== undefined) lune += arc.from.longitude - run;
+      if (run !== undefined) lune += arc.f.lon - run;
       run = undefined;
     } else {
       sum += 2 * Math.atan2(-turn, along - lift);
-      run ??= arc.from.longitude;
+      run ??= arc.f.lon;
     }
-    end = arc.to.longitude;
+    end = arc.t.lon;
   }
   if (run !== undefined) lune += end - run;
   return sum + 2 * lune * RADIANS;
 }
 
-/*
- * A hole must lie strictly inside its outer ring, and holes must neither touch
- * nor overlap: a hole reaching outside its outer ring, or a point in two
- * holes, has no single reading (the ledger's D2 addendum tabulates what each
- * database answered). A touch is refused with them: a hole written touching a
- * straight parallel edge crosses that edge's arc.
- */
-
-/**
- * Kept output normalization, not a refusal: the GeoJSON that withinPolygon
- * binds (adapters/databases/{postgres,mysql}) always carries a counterclockwise
- * outer ring and clockwise holes, because neither database's reading of ring
- * orientation is proven portable (v1-public-api-geopoint-plan.md).
- */
-function wound(
-  ring: GeoPoint[],
-  counterClockwise: boolean,
-  wanted: boolean
-): GeoPoint[] {
-  return counterClockwise === wanted ? ring : ring.reverse();
-}
-
-function ringPath(ring: number): PropertyKey[] {
-  return ring === 0 ? ["outer"] : ["holes", ring - 1];
-}
-
-function ringNode(points: GeoPoint[], arcs: Ring, index: number): RingNode {
+function ringNode(pts: GeoPoint[], a: Ring, i: number): RingNode {
   return {
-    index,
-    hole: index === 0 ? Number.POSITIVE_INFINITY : index - 1,
-    points,
-    arcs,
-    counterClockwise: signedArea(arcs) > 0,
-    around: undefined,
-    inside: false,
-    firstAround: Number.POSITIVE_INFINITY,
-    firstWithin: Number.POSITIVE_INFINITY,
+    i,
+    h: i === 0 ? INF : i - 1,
+    pts,
+    a,
+    ccw: signedArea(a) > 0,
+    out: undefined,
+    in: false,
+    fa: INF,
+    fw: INF,
   };
 }
 
-/**
- * The walker admits the polygon's shape (exact keys, finite in-range
- * vertices, at least three per ring); the geometry then refuses the polygons
- * with no single meaning or outside the domain choices (above): each ring
- * alone, then the rings together.
- */
 export function validateGeoPolygon(
   value: unknown
 ): ValidationResult<GeoPolygon> {
@@ -923,82 +690,54 @@ export function validateGeoPolygon(
   if (outer.issues) return outer;
   const shell = ringNode(polygon.value.outer, outer.value, 0);
   const holes: RingNode[] = [];
-  for (const [index, points] of (polygon.value.holes ?? []).entries()) {
+  const rawHoles = polygon.value.holes ?? [];
+  for (let index = 0; index < rawHoles.length; index++) {
+    const points = rawHoles[index]!;
     const hole = ringArcs(points, ["holes", index]);
     if (hole.issues) return hole;
     holes.push(ringNode(points, hole.value, index + 1));
   }
-  const placed = [shell, ...holes].flatMap((ring) =>
-    ring.arcs.map((arc, index) => ({ arc, ring, index }))
-  );
-  // Neighbors along a ring meet at their shared vertex; an arc over a pole
-  // meets itself where its walks find its stretch.
-  const swept = sweep(
-    placed,
-    (first, second) =>
-      first.ring === second.ring &&
-      [0, 1, first.ring.arcs.length - 1].includes(
-        Math.abs(first.index - second.index)
-      )
-  );
-  if (swept.meeting) {
-    const [first, second] = swept.meeting;
-    const later = ringPath(Math.max(first.ring.index, second.ring.index));
-    // A ring meeting itself has no single reading (the ledger's D2 table:
-    // the bowtie and the ring past a whole turn over itself).
-    if (first.ring === second.ring) {
-      return fail("A GeoPolygon ring cannot self-intersect", later);
-    }
-    return Math.min(first.ring.index, second.ring.index) === 0
-      ? fail("A GeoPolygon hole must be strictly inside its outer ring", later)
-      : fail("GeoPolygon holes cannot touch or overlap", later);
+  const placed: Placed[] = [];
+  for (let k = 0; k <= holes.length; k++) {
+    const r = k === 0 ? shell : holes[k - 1]!;
+    for (let i = 0; i < r.a.length; i++) placed.push({ a: r.a[i]!, r, i });
   }
-  // No two rings meet, so where the sweep first met a ring places all of it:
-  // inside the ring of the arc north of it when that arc has its ring's
-  // interior to the south (a counterclockwise ring's interior is on the left
-  // of its arcs), else beside that ring, in the ring around it, which the
-  // sweep placed first.
-  for (const { ring, north } of swept.placements) {
-    const other = north?.placed.ring;
-    const around =
-      other === undefined || other.counterClockwise !== north?.eastward
-        ? other
-        : other.around;
-    ring.around = around;
-    ring.inside = around !== undefined && (around.index === 0 || around.inside);
-    ring.firstAround = around
-      ? Math.min(around.hole, around.firstAround)
-      : Number.POSITIVE_INFINITY;
+  const swept = sweep(placed, (first, second) => {
+    if (first.r !== second.r) return false;
+    const d = Math.abs(first.i - second.i);
+    return d <= 1 || d === first.r.a.length - 1;
+  });
+  if (swept.m) {
+    const [first, second] = swept.m;
+    const maxRing = Math.max(first.r.i, second.r.i);
+    const later: PropertyKey[] =
+      maxRing === 0 ? ["outer"] : ["holes", maxRing - 1];
+    return polyFail(
+      first.r === second.r
+        ? ERR_SELF
+        : Math.min(first.r.i, second.r.i) === 0
+          ? ERR_OUTSIDE
+          : ERR_OVERLAP,
+      later
+    );
   }
-  // Reversed in place, the list's last use: every ring now comes before the
-  // ring around it, which collects the first hole within it.
-  for (const { ring } of swept.placements.reverse()) {
-    const { around } = ring;
-    if (around) {
-      around.firstWithin = Math.min(
-        around.firstWithin,
-        ring.hole,
-        ring.firstWithin
-      );
-    }
+  for (const { r, n } of swept.p) {
+    const other = n?.p.r;
+    const out = other === undefined || other.ccw !== n?.ew ? other : other.out;
+    r.out = out;
+    r.in = out !== undefined && (out.i === 0 || out.in);
+    r.fa = out ? Math.min(out.h, out.fa) : INF;
   }
-  for (const { hole, inside, firstAround, firstWithin } of holes) {
-    if (!inside) {
-      return fail("A GeoPolygon hole must be strictly inside its outer ring", [
-        "holes",
-        hole,
-      ]);
-    }
-    if (Math.min(firstAround, firstWithin) < hole) {
-      return fail("GeoPolygon holes cannot touch or overlap", ["holes", hole]);
-    }
+  for (const { r } of swept.p.reverse()) {
+    const { out } = r;
+    if (out) out.fw = Math.min(out.fw, r.h, r.fw);
   }
-  const wide = wound(shell.points, shell.counterClockwise, true);
-  const cut = holes.map(({ points, counterClockwise }) =>
-    wound(points, counterClockwise, false)
-  );
-  // An empty and an absent holes list emit the same GeoJSON; one spelling
-  // keeps them one validated argument, and so one cache key.
+  for (const { h, in: inside, fa, fw } of holes) {
+    if (!inside) return polyFail(ERR_OUTSIDE, ["holes", h]);
+    if (Math.min(fa, fw) < h) return polyFail(ERR_OVERLAP, ["holes", h]);
+  }
+  const wide = shell.ccw ? shell.pts : shell.pts.reverse();
+  const cut = holes.map(({ pts, ccw }) => (ccw ? pts.reverse() : pts));
   return ok(cut.length > 0 ? { outer: wide, holes: cut } : { outer: wide });
 }
 
@@ -1011,13 +750,9 @@ export function validateGeoArea(value: unknown): ValidationResult<GeoArea> {
   const area = validateSchema(areaRecord, value);
   if (area.issues) return area;
   const { bounds, polygon } = area.value;
-  // Exactly one variant: buildGeoPointWithin (query-engine/builders/
-  // geo-point-builder.ts) branches on `"bounds" in area`, so a second variant
-  // would be dropped silently and a missing one would reach geoPolygonJson as
-  // undefined and throw a TypeError instead of a database error.
   if (bounds && !polygon) return ok({ bounds });
   if (polygon && !bounds) return ok({ polygon });
-  return fail("Expected GeoArea with exactly one of bounds or polygon");
+  return fail("Expected bounds or polygon");
 }
 
 export function geoAreaSchema(): VibSchema<GeoArea, GeoArea> {

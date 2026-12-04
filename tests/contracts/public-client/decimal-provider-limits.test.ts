@@ -53,13 +53,13 @@ const FIELD = /ledger\.amount/;
 const LIST_FIELD = /ledger\.amounts/;
 const PROVIDER = /postgresql/;
 const DESCRIPTOR = /precision 1001, scale 2/;
-const PG_PRECISION = /maximum precision of 1000/;
-const MYSQL_PRECISION = /maximum precision of 65/;
-const MYSQL_SCALE = /maximum scale of 30/;
+const PG_PRECISION = /exceeds max precision 1000/;
+const MYSQL_PRECISION = /exceeds max precision 65/;
+const MYSQL_SCALE = /exceeds max scale 30/;
 const MYSQL_SUM = /precision \+ scale <= 65/;
-const SQLITE_PRECISION = /maximum precision of 18/;
+const SQLITE_PRECISION = /exceeds max precision 18/;
 const SQLITE_SUM = /precision \+ scale <= 18/;
-const SQLITE_REASON = /multiply and divide/;
+const SQLITE_REASON = /requires precision \+ scale <= 18/;
 
 // The PostgreSQL driver below is CONSTRUCTED and never connected, so the
 // database it holds is only ever the one the driver would have used. Borrowing

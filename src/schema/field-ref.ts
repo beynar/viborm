@@ -38,6 +38,7 @@
  */
 
 import type { Model } from "./model/model";
+import { stateOf } from "./record";
 import type { ScalarType } from "./scalars/common";
 
 /**
@@ -152,28 +153,17 @@ export type ModelFieldRefs<TModelName extends string, M> = {
 
 const UNKNOWN_FIELD = (modelName: string, key: string, known: string[]) =>
   new Error(
-    `Unknown scalar field "${key}" on model '${modelName}'. Known fields: ${known.join(", ")}.`
+    `Unknown scalar '${key}' on '${modelName}' (known: ${known.join(", ")})`
   );
 
-/**
- * The reference table for ONE model: `{ likes, views, … }`, each entry built on
- * first read and memoized.
- *
- * This is what an operand callback receives as `ctx.fields`, built once per
- * model and cached there — a query that never compares columns never builds
- * one, and a model's table costs a single object until a field is read. The
- * model name is passed in because the token carries the model's SCHEMA KEY,
- * which is what the where-builder compares the query scope against (hydration
- * sets `names.ts` to that key — see `hydration.ts`).
- */
 export function createModelFieldRefs<
   TName extends string,
   M extends Model<any>,
 >(modelName: TName, model: M): ModelFieldRefs<TName, M> {
   const cache = new Map<string, AnyFieldRef>();
-  const scalars = model["~"].state.scalars;
+  const scalars = stateOf(model).scalars;
   const referenceableNames = Object.keys(scalars).filter(
-    (key) => scalars[key]!["~"].state.type !== "point"
+    (key) => stateOf(scalars[key]!).type !== "point"
   );
   const referenceableSet = new Set(referenceableNames);
   const table = new Proxy(Object.create(null) as Record<string, AnyFieldRef>, {
@@ -185,7 +175,7 @@ export function createModelFieldRefs<
       if (!scalar) {
         throw UNKNOWN_FIELD(modelName, key, referenceableNames);
       }
-      const state = scalar["~"].state;
+      const state = stateOf(scalar);
       const ref = createFieldRef(modelName, key, state.type, state.array);
       cache.set(key, ref);
       return ref;

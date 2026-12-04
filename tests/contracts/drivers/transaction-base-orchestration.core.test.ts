@@ -86,8 +86,8 @@ const POST_BEGIN_SUPPORT: TransactionOptionSupport = {
   maxWaitReason: "this recording driver owns no transaction-slot wait",
 };
 
-const NAMED_MAX_WAIT = /waited longer than maxWait \(1ms\)/;
-const UNORDERED_SEGMENTS = /cannot acknowledge ordered committed segments/;
+const NAMED_MAX_WAIT = /exceeded maxWait \(1ms\)/;
+const UNORDERED_SEGMENTS = /lacks ordered committed segments/;
 
 const QUEUE_MAX_WAIT_SUPPORT: TransactionOptionSupport = {
   isolationLevel: "unsupported",

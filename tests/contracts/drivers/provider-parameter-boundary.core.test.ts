@@ -231,7 +231,7 @@ describe("raw provider parameter ownership", () => {
       QueryError
     );
     expect(() => snapshotProviderParameters([build()], rawContext)).toThrow(
-      "raw array parameter 0"
+      "raw array at parameter 0"
     );
   });
 

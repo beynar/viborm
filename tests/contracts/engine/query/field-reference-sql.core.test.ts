@@ -65,11 +65,9 @@ const Post = s
 
 const schema = { User, Post };
 
-const CROSS_MODEL_REFUSAL =
-  /Field reference 'User\.name' cannot be used while filtering 'Post'/;
-const WRONG_TYPE_REFUSAL =
-  /is of type 'int', but a 'string' operand is required/;
-const LIST_REFUSAL = /is a list field/;
+const CROSS_MODEL_REFUSAL = /Field ref 'User\.name' must target 'Post'\./;
+const WRONG_TYPE_REFUSAL = /has type 'int', expected 'string'/;
+const LIST_REFUSAL = /cannot be a list/;
 const HAVING_REFUSAL = /is not supported in 'having'/;
 const JSON_FILTER_REFUSAL =
   /Field reference 'Post\.meta2' is not supported in a JSON filter operand/;

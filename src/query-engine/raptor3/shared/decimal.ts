@@ -53,23 +53,17 @@ export function requireDecimal(
   field: string
 ): DecimalDescriptor {
   if (!state.decimal)
-    engineFault(
-      `Decimal field '${field}' has no declared precision and scale, so it has no exact value to bind.`
-    );
+    engineFault(`Decimal '${field}' has no declared precision/scale.`);
   return state.decimal;
 }
 
-/** One bound decimal, canonical, or the binder's refusal. */
 export function canonicalDecimal(value: unknown, field: string): string {
   const canonical = canonicalizeDecimal(value);
   if (canonical === undefined)
-    engineFault(
-      `Decimal field '${field}' received a value that is not an exact decimal.`
-    );
+    engineFault(`Decimal '${field}' value is not an exact decimal.`);
   return canonical;
 }
 
-/** The members of a bound decimal list, in the provider's list spelling. */
 export function decimalMembers(
   state: ScalarState,
   values: readonly unknown[],
@@ -82,9 +76,7 @@ export function decimalMembers(
     result.decimalListRepresentation ?? "text"
   );
   if (members === undefined)
-    engineFault(
-      `Decimal list '${field}' received a member that is not an exact decimal.`
-    );
+    engineFault(`Decimal list '${field}' member is not an exact decimal.`);
   return members;
 }
 

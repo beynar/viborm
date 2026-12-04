@@ -237,7 +237,7 @@ describe("incremental snapshot artifacts", () => {
     ]);
     await expect(
       resolveSnapshotArtifacts(storage, [bad], artifacts)
-    ).rejects.toThrow("final element");
+    ).rejects.toThrow("v1 remove must be tail");
     expect(artifacts.has(bad)).toBe(false);
     expect(artifacts.get(base)?.snapshot).toEqual(snapshot());
     expect(artifacts.get(left)?.snapshot).toEqual(snapshot(1));
@@ -410,12 +410,12 @@ describe("incremental snapshot graph and generation", () => {
     {
       property: "dateTime",
       value: 1,
-      message: "dateTime must name a DateTime physical form",
+      message: "dateTime invalid",
     },
     {
       property: "geoPointEncoding",
       value: "binary64",
-      message: "geoPointEncoding contradicts its physical type",
+      message: "geoPointEncoding invalid",
     },
   ])("reconstruction refuses an invalid $property annotation", async ({
     property,
@@ -548,7 +548,7 @@ describe("incremental snapshot graph and generation", () => {
       pruneV1(storage, { checkpoint: { id: root.stateId }, into })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("vanished"),
+      message: expect.stringContaining("missing during prune"),
     });
     expect(await into.listStates()).toEqual([]);
   });
@@ -860,7 +860,7 @@ describe("incremental snapshot graph and generation", () => {
       actual
     );
     await expect(loadMigrationGraph(other)).rejects.toThrow(
-      "identity does not match"
+      "snapshot mismatch"
     );
   });
 

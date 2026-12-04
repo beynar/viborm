@@ -19,8 +19,8 @@ import { describe, expect, test } from "vitest";
 
 const MONEY = { precision: 10, scale: 2 } as const;
 
-const ID_REFUSAL = /cannot be an ID/i;
-const UNIQUE_REFUSAL = /unique field/i;
+const ID_REFUSAL = /cannot be '\.id\(\)'/i;
+const UNIQUE_REFUSAL = /cannot be '\.unique\(\)'/i;
 const LIST_REFUSAL = /cannot become a list/i;
 
 function refusalOf(build: () => unknown): ValidationError {

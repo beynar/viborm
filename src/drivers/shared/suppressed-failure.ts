@@ -152,6 +152,6 @@ function describe(primary: unknown): string {
   try {
     return typeof primary === "string" ? primary : String(primary);
   } catch {
-    return "The operation failed, with an additional suppressed failure.";
+    return "Operation failed with suppressed failure.";
   }
 }

@@ -679,7 +679,7 @@ export function registerSharedPkUpdateRootBehavior(
 
       expect(rejection).toBeInstanceOf(NestedWriteError);
       expect((rejection as Error).message).toBe(
-        "Cannot update relation 'notes' with onUpdate('restrict') while the current relation is occupied."
+        "Cannot update 'notes' (onUpdate 'restrict') while occupied."
       );
       // The record kept its key, the target was never created, and the incumbent stayed.
       expect(await cards(client)).toEqual([

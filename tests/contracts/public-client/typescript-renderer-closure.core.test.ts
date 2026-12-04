@@ -85,7 +85,7 @@ describe("TypeScript renderer degenerate domains", () => {
         select: { id: false },
       })
     ).toThrow(
-      "Validation failed for record.findMany: select: select needs at least one truthy value"
+      "Validation failed for record.findMany: select: select requires at least one truthy field."
     );
   });
 
@@ -124,7 +124,7 @@ describe("TypeScript renderer degenerate domains", () => {
           exit: { _distance: { to: paris } },
         },
       })
-    ).toThrow("Distance select supports only one _distance field per select.");
+    ).toThrow("Only one _distance per select.");
   });
 
   test("renders a row carrying no readable column as an empty object", () => {

@@ -227,3 +227,14 @@ export const passThroughParseResult: AdapterResultParser["parseResult"] = (
   _operation,
   next
 ) => next();
+
+export const passThroughParseRelation: AdapterResultParser["parseRelation"] = (
+  _value,
+  next
+) => next();
+
+export const passThroughParseField: AdapterResultParser["parseField"] = (
+  _value,
+  _scalarType,
+  next
+) => next();

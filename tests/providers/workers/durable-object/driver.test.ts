@@ -299,7 +299,7 @@ describe("Durable Object driver: statements", () => {
       ).rejects.toMatchObject({
         name: "UnsupportedOperationError",
         message: expect.stringContaining(
-          "raw statement because one indivisible statement needs 101 bound values, above the verified limit of 100"
+          "raw statement: statement needs 101 bind params (limit 100)"
         ),
       });
       await expect(

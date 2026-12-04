@@ -24,12 +24,17 @@
  */
 
 import type { AnyModel } from "@schema/model";
+import { fail, wrapObjectSchema } from "@validation/primitives/helpers";
 import type {
   ObjectOptions,
   ObjectSchema,
 } from "@validation/primitives/object";
 import { isRecord } from "@validation/value-guards";
-import v, { type V } from "../../primitives/v";
+import { boolean } from "../../primitives/boolean";
+import { lazyRef } from "../../primitives/lazy";
+import { object } from "../../primitives/object";
+import { entriesFromKeys } from "../../primitives/record";
+import type { V } from "../../primitives/v";
 import type { CoreSchemas } from "../core";
 import {
   defaultProjectionNames,
@@ -37,41 +42,31 @@ import {
   type ViewDocumentKeys,
 } from "../core/projection";
 import type { ScalarSchemas } from "../index";
+import { rejectSelectInclude } from "./select-include-exclusivity";
 
-const omitFlagSchema = v.boolean({ optional: true });
+const omitFlagSchema = boolean({ optional: true });
 
-/** What an `omit` may name: what a projection reads when it names none. */
 type OmittableKeys<M extends AnyModel> =
   | ProjectableScalarKeys<M>
   | ViewDocumentKeys<M>;
 
-/**
- * Keyed on {@link ProjectableScalarKeys}: a model-level `.omit()`-ed scalar has
- * no entry, so `omit: { passwordHash: false }` cannot re-include it (it is an
- * "Unknown key" failure). Client-level `omit` is a default and IS overridable —
- * but it is merged into this same value before validation runs, so `false` here
- * always means "keep it", never "re-open the schema". A view's JSON columns
- * are returned by default, so they are named here too.
- */
 export type OmitSchema<M extends AnyModel> = V.Object<
   V.FromKeys<OmittableKeys<M>[], typeof omitFlagSchema>["entries"],
   { optional: true }
 >;
 
 export const getOmitSchema = <M extends AnyModel>(model: M): OmitSchema<M> =>
-  v.object(
-    v.fromKeys<OmittableKeys<M>[], typeof omitFlagSchema>(
+  object(
+    entriesFromKeys<OmittableKeys<M>[], typeof omitFlagSchema>(
       defaultProjectionNames(model) as OmittableKeys<M>[],
       omitFlagSchema
-    ).entries,
+    ),
     { optional: true }
   ) as OmitSchema<M>;
 
 // ---------------------------------------------------------------------------
 // Desugaring wrapper
 // ---------------------------------------------------------------------------
-
-const issue = (message: string) => ({ issues: [{ message }] });
 
 const modelLabel = (model: AnyModel): string =>
   model["~"].names.ts ?? model["~"].state.tableName ?? "model";
@@ -93,25 +88,25 @@ export const buildOmitSelection = (
   return Object.keys(selection).length > 0 ? selection : undefined;
 };
 
-export const emptyOmitProjectionMessage = (
+const emptyOmitMessage = (
+  kind: "readable" | "selected",
   model: AnyModel,
   operation: string
 ): string =>
-  `'omit' on '${operation}' excluded every readable field of model '${modelLabel(model)}'. At least one field must remain in the result: drop a field from 'omit', or use 'select' to name what you want.`;
+  `'omit' on '${operation}' excluded all ${kind} fields of '${modelLabel(model)}'.`;
+
+export const emptyOmitProjectionMessage = (
+  model: AnyModel,
+  operation: string
+): string => emptyOmitMessage("readable", model, operation);
 
 export const emptySelectedOmitProjectionMessage = (
   model: AnyModel,
   operation: string
-): string =>
-  `'omit' on '${operation}' excluded every selected field of model '${modelLabel(model)}'. At least one field must remain in the result: remove a field from 'omit' or add another field to 'select'.`;
+): string => emptyOmitMessage("selected", model, operation);
 
-const hasProjectedValue = (selection: Record<string, unknown>): boolean => {
-  for (const field in selection) {
-    const selected = selection[field];
-    if (selected !== false && selected !== undefined) return true;
-  }
-  return false;
-};
+const hasProjectedValue = (selection: Record<string, unknown>): boolean =>
+  Object.values(selection).some((v) => v !== false && v !== undefined);
 
 /** Subtract local omit flags from an already-validated explicit selection. */
 const subtractOmitFromSelection = (
@@ -141,8 +136,7 @@ export const withOmitProjection = <
   operation: string
 ): ObjectSchema<TEntries, TOpts> => {
   const standard = schema["~standard"];
-
-  const validate: typeof standard.validate = (value) => {
+  return wrapObjectSchema(schema, (value) => {
     const hasOmit = isRecord(value) && value.omit !== undefined;
     const result = standard.validate(value) as Exclude<
       ReturnType<typeof standard.validate>,
@@ -150,24 +144,26 @@ export const withOmitProjection = <
     >;
     if (!hasOmit || result.issues) return result;
     return projectOmit(result, model, operation) as typeof result;
-  };
-
-  return {
-    ...schema,
-    parse: validate,
-    "~standard": {
-      version: standard.version,
-      vendor: standard.vendor,
-      validate,
-      get types() {
-        return standard.types;
-      },
-      get jsonSchema() {
-        return standard.jsonSchema;
-      },
-    },
-  };
+  });
 };
+
+export const projectionRefs = <M extends AnyModel, F extends ScalarSchemas<M>>(
+  core: CoreSchemas<M, F>
+) => ({
+  select: lazyRef(() => core.select),
+  include: lazyRef(() => core.include),
+  omit: lazyRef(() => core.omit),
+});
+
+export const withProjection = <
+  TEntries,
+  TOpts extends ObjectOptions | undefined,
+>(
+  schema: ObjectSchema<TEntries, TOpts>,
+  model: AnyModel,
+  operation: string
+): ObjectSchema<TEntries, TOpts> =>
+  withOmitProjection(rejectSelectInclude(schema), model, operation);
 
 /**
  * `omit` desugared into the `select` it means, apart from the per-call
@@ -186,13 +182,13 @@ function projectOmit(
   const selection = explicitSelection
     ? subtractOmitFromSelection(explicitSelection, omitValue)
     : buildOmitSelection(model, omitValue);
-  if (!selection) return issue(emptyOmitProjectionMessage(model, operation));
+  if (!selection) return fail(emptyOmitProjectionMessage(model, operation));
   if (
     explicitSelection &&
     hasProjectedValue(explicitSelection) &&
     !hasProjectedValue(selection)
   ) {
-    return issue(emptySelectedOmitProjectionMessage(model, operation));
+    return fail(emptySelectedOmitProjectionMessage(model, operation));
   }
 
   // The rewrite drops a key the schema declares and adds one it also declares,
@@ -232,12 +228,4 @@ export const getUpsertProjectionSchema = <
   model: M,
   core: CoreSchemas<M, F>
 ): UpsertProjectionSchema<M, F> =>
-  withOmitProjection(
-    v.object({
-      select: v.lazyRef(() => core.select),
-      include: v.lazyRef(() => core.include),
-      omit: v.lazyRef(() => core.omit),
-    }),
-    model,
-    "upsert"
-  );
+  withOmitProjection(object(projectionRefs(core)), model, "upsert");

@@ -242,7 +242,9 @@ describe("native array closures", () => {
       client.$transaction([unbatchable])
     ).rejects.toMatchObject({
       name: TransactionError.name,
-      message: expect.stringContaining("cannot be batched atomically"),
+      message: expect.stringContaining(
+        "cannot batch atomically without transactions"
+      ),
     });
     await flushObservations();
     expect(driver.batches).toEqual([]);
@@ -309,7 +311,9 @@ describe("native array closures", () => {
       client.$transaction([unbatchable])
     ).rejects.toMatchObject({
       name: TransactionError.name,
-      message: expect.stringContaining("cannot be batched atomically"),
+      message: expect.stringContaining(
+        "cannot batch atomically without transactions"
+      ),
     });
     expect(driver.batches).toEqual([]);
   });
@@ -333,7 +337,7 @@ describe("native array closures", () => {
     await expect(
       client.$transaction([client.record.findMany()])
     ).rejects.toMatchObject({
-      message: expect.stringContaining("expected 1, one per statement"),
+      message: expect.stringContaining("returned 0 results (expected 1)"),
     });
     expect(driver.batches).toHaveLength(1);
   });

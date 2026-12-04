@@ -1,22 +1,31 @@
 import type { AnyModel } from "@schema/model";
 import type { AnyRelation, VariantRelationState } from "@schema/relation";
-import { withOmitProjection } from "@validation/model/args/omit";
-import { rejectSelectInclude } from "@validation/model/args/select-include-exclusivity";
-import { projectableScalarNames } from "@validation/model/core/projection";
+import { boolean } from "@validation/primitives/boolean";
+import { enum_ } from "@validation/primitives/enum";
 import {
   createSchema,
   fail,
   ok,
   validateSchema,
+  wrapObjectSchema,
 } from "@validation/primitives/helpers";
-import type {
-  ObjectOptions,
-  ObjectSchema,
+import { lazy } from "@validation/primitives/lazy";
+import { literal } from "@validation/primitives/literal";
+import {
+  type ObjectOptions,
+  type ObjectSchema,
+  object,
 } from "@validation/primitives/object";
-import v from "@validation/primitives/v";
+import { coerce } from "@validation/primitives/transform";
+import { union } from "@validation/primitives/union";
 import type { InferInput, InferOutput, VibSchema } from "@validation/types";
 import { isRecord } from "@validation/value-guards";
-import { buildToManyNestedNode, defaultSelectionNode } from "../select-include";
+import { coreProjectionEntries } from "../helpers";
+import {
+  buildToManyNestedNode,
+  defaultSelectionNode,
+  nestedProjectionNode,
+} from "../select-include";
 import type {
   CoreInputAt,
   CoreOutputAt,
@@ -83,6 +92,27 @@ export type PolymorphicSelectSchema<Getters> = PolymorphicSchema<
 export type PolymorphicIncludeSchema<Getters> =
   PolymorphicSelectSchema<Getters>;
 
+const variantEntries = (
+  relation: AnyRelation,
+  targetSchemas: PolymorphicTargetSchemaGetters<VariantRelationState>,
+  arm: (
+    publicType: string,
+    target: AnyModel,
+    schemas: () => { readonly core: any }
+  ) => VibSchema<unknown, unknown>
+) => {
+  const publicTypes = polymorphicPublicTypes(
+    relation["~"].state as VariantRelationState
+  );
+  const entries: Record<string, () => VibSchema<unknown, unknown>> = {};
+  for (const publicType of publicTypes) {
+    const schemas = targetSchemas[publicType]!;
+    const target = relation["~"].settleTarget(publicType) as AnyModel;
+    entries[publicType] = () => arm(publicType, target, schemas);
+  }
+  return { publicTypes, entries };
+};
+
 export function polymorphicSelectFactory<
   State extends VariantRelationState,
   Getters extends PolymorphicTargetSchemaGetters<State>,
@@ -102,45 +132,22 @@ export function polymorphicSelectFactory(
 ): PolymorphicSelectSchema<
   PolymorphicTargetSchemaGetters<VariantRelationState>
 > {
-  const state = relation["~"].state as VariantRelationState;
-  const schemaGetters = targetSchemas;
-  const entries: Record<string, () => ReturnType<typeof v.union>> = {};
-  for (const publicType of polymorphicPublicTypes(state)) {
-    const schemas = schemaGetters[publicType]!;
-    // `settleTarget` is the one sanctioned getter invocation, settled once per
-    // declaration and shared by every schema graph that reuses this terminal.
-    const target = relation["~"].settleTarget(publicType) as AnyModel;
-    entries[publicType] = () =>
-      v.union([
-        v.literal(true),
-        v.lazy(() => {
-          const targetSchemasAtParse = schemas();
-          const targetModel = target;
-          const node = withOmitProjection(
-            rejectSelectInclude(
-              v.object({
-                select: () => targetSchemasAtParse.core.select,
-                include: () => targetSchemasAtParse.core.include,
-                omit: () => targetSchemasAtParse.core.omit,
-              })
-            ),
-            targetModel,
-            `polymorphic.${publicType}`
-          );
-          return v.coerce(node, (value) => {
-            if (value.select !== undefined) return value;
-            const select: Record<string, true> = {};
-            for (const field of projectableScalarNames(targetModel)) {
-              select[field] = true;
-            }
-            return Object.keys(select).length === 0
-              ? value
-              : { ...value, select };
-          });
-        }),
-      ]);
-  }
-  return v.union([v.boolean(), v.object(entries)]) as PolymorphicSelectSchema<
+  const { entries } = variantEntries(
+    relation,
+    targetSchemas,
+    (publicType, target, schemas) =>
+      union([
+        literal(true),
+        lazy(() =>
+          nestedProjectionNode(
+            target,
+            `polymorphic.${publicType}`,
+            coreProjectionEntries(() => schemas().core)
+          )
+        ),
+      ])
+  );
+  return union([boolean(), object(entries)]) as PolymorphicSelectSchema<
     PolymorphicTargetSchemaGetters<VariantRelationState>
   >;
 }
@@ -259,8 +266,7 @@ export type PolymorphicCollectionIncludeSchema<Getters> =
 const onlyAllowList = (
   publicTypes: string[]
 ): VibSchema<readonly string[], string[]> => {
-  const membership = v.enum(publicTypes, { array: true });
-  // `wrapped` is the membership list the JSON Schema export describes.
+  const membership = enum_(publicTypes, { array: true });
   return Object.assign(
     createSchema<readonly string[], string[]>("polymorphic_only", (value) => {
       const result = validateSchema(membership, value);
@@ -307,48 +313,27 @@ export const rejectVariantsOutsideOnly = <
 >(
   schema: ObjectSchema<TEntries, TOpts>
 ): ObjectSchema<TEntries, TOpts> => {
-  const standard = schema["~standard"];
-  const validate: typeof standard.validate = (value) => {
-    if (!isRecord(value)) return standard.validate(value);
-    const only = value.only;
-    const variants = value.variants;
-    // An absent `only` leaves `variants` unconstrained, and a malformed pair is
-    // the wrapped schema's refusal to phrase, not this rule's.
-    if (!(Array.isArray(only) && isRecord(variants))) {
-      return standard.validate(value);
+  const validate = schema["~standard"].validate;
+  return wrapObjectSchema(schema, (value) => {
+    const result = validate(value);
+    if (
+      result.issues ||
+      !(
+        isRecord(value) &&
+        Array.isArray(value.only) &&
+        isRecord(value.variants)
+      )
+    ) {
+      return result;
     }
-    const result = standard.validate(value);
-    if (result.issues) return result;
-    const allowed = new Set<unknown>(only);
-    const stray = Object.keys(variants).find(
+    const allowed = new Set<unknown>(value.only);
+    const stray = Object.keys(value.variants).find(
       (publicType) => !allowed.has(publicType)
     );
-    if (stray === undefined) return result;
-    return {
-      issues: [
-        {
-          message: `Variant '${stray}' is not in 'only'`,
-          path: ["variants", stray],
-        },
-      ],
-    };
-  };
-
-  return {
-    ...schema,
-    parse: validate,
-    "~standard": {
-      version: standard.version,
-      vendor: standard.vendor,
-      validate,
-      get types() {
-        return standard.types;
-      },
-      get jsonSchema() {
-        return standard.jsonSchema;
-      },
-    },
-  };
+    return stray === undefined
+      ? result
+      : fail(`Variant '${stray}' is not in 'only'`, ["variants", stray]);
+  });
 };
 
 export function polymorphicCollectionSelectFactory<
@@ -370,19 +355,13 @@ export function polymorphicCollectionSelectFactory(
 ): PolymorphicCollectionSelectSchema<
   PolymorphicTargetSchemaGetters<VariantRelationState>
 > {
-  const state = relation["~"].state as VariantRelationState;
-  const publicTypes = polymorphicPublicTypes(state);
-
-  const armEntries: Record<string, () => VibSchema<unknown, unknown>> = {};
-  for (const publicType of publicTypes) {
-    const schemas = targetSchemas[publicType]!;
-    const target = relation["~"].settleTarget(publicType) as AnyModel;
-    armEntries[publicType] = () =>
-      v.union([
-        // A bare `true` desugars to the SAME shape a spelled-out arm parses to,
-        // so the engine sees one arm shape rather than two.
-        v.coerce(v.literal(true), () => defaultSelectionNode(target)),
-        v.lazy(() =>
+  const { publicTypes, entries } = variantEntries(
+    relation,
+    targetSchemas,
+    (publicType, target, schemas) =>
+      union([
+        coerce(literal(true), () => defaultSelectionNode(target)),
+        lazy(() =>
           buildToManyNestedNode({
             targetModel: target,
             label: `polymorphic.${publicType}`,
@@ -390,17 +369,18 @@ export function polymorphicCollectionSelectFactory(
             scalarNames: Object.keys(target["~"].state.scalars),
           })
         ),
-      ]);
-  }
-
-  const envelope = rejectVariantsOutsideOnly(
-    v.object({
-      only: onlyAllowList(publicTypes),
-      variants: v.object(armEntries),
-    })
+      ])
   );
 
-  return v.union([v.boolean(), envelope]) as PolymorphicCollectionSelectSchema<
+  return union([
+    boolean(),
+    rejectVariantsOutsideOnly(
+      object({
+        only: onlyAllowList(publicTypes),
+        variants: object(entries),
+      })
+    ),
+  ]) as PolymorphicCollectionSelectSchema<
     PolymorphicTargetSchemaGetters<VariantRelationState>
   >;
 }

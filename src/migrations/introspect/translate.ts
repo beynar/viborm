@@ -95,12 +95,11 @@ const BINARY_KEY_TYPES: Record<IntrospectionDialect, string | undefined> = {
 };
 
 /** `.map()` takes identifiers only, so a name outside them has no spelling. */
-const UNMAPPABLE =
-  "its name is not an identifier (ASCII letters, digits and _, at most 63 bytes), which is all `.map()` accepts";
+const UNMAPPABLE = "name is not a valid ASCII identifier (<=63 bytes)";
 
 /** The warning a key column the database lets hold NULL carries. */
 const NULLABLE_KEY =
-  "the database lets this primary key column hold NULL (SQLite does unless it is NOT NULL, outside a rowid table's INTEGER key), and the document declares it NOT NULL, as every model key is: a push of the document rebuilds the table to make it NOT NULL, which fails while a row's key is NULL and cannot keep what the table carries beyond the document (its `unstated` warnings)";
+  "primary key column allows NULL; a push of the document rebuilds the table to make it NOT NULL";
 
 /** A junction foreign key's action: cascade, restrict or no action only. */
 function junctionAction(
@@ -454,7 +453,7 @@ export function translateSnapshot(input: TranslateInput): Translation {
         kind: "approximated",
         table: table.name,
         name: constraint.name,
-        message: `the unique constraint "${constraint.name}" is declared as a unique index under the same name, because a document names compound keys "<table>_<name>_key"; it is not a key \`findUnique\` accepts`,
+        message: `unique "${constraint.name}" declared as unique index (not addressable by findUnique)`,
       });
     }
 
@@ -462,11 +461,11 @@ export function translateSnapshot(input: TranslateInput): Translation {
       if (keyIndexes.includes(index)) continue;
       const lost = missing(index.columns);
       const reason = index.raw
-        ? "it is a raw index (`.rawIndex()`), which a document cannot declare: keep it in a TypeScript schema"
+        ? "raw index (.rawIndex()); keep in TypeScript schema"
         : index.where !== undefined
-          ? `it is a partial index (WHERE ${index.where}), and a document has no \`where\`: keep it in a TypeScript schema`
+          ? `partial index (WHERE ${index.where}); keep in TypeScript schema`
           : lost !== undefined
-            ? `its column "${lost}" is not translated`
+            ? `column "${lost}" not translated`
             : undefined;
       if (reason !== undefined) {
         skipped.push({
@@ -514,9 +513,7 @@ export function translateSnapshot(input: TranslateInput): Translation {
           reason,
         });
       if (target === undefined) {
-        skip(
-          `it references "${fk.referencedTable}", which the document does not declare`
-        );
+        skip(`references undeclared "${fk.referencedTable}"`);
         continue;
       }
       const lostOwn = fk.columns.find((column) => !owner.fieldOf.has(column));
@@ -525,19 +522,17 @@ export function translateSnapshot(input: TranslateInput): Translation {
       );
       if (lostOwn !== undefined || lostRef !== undefined) {
         skip(
-          `its column "${lostOwn ?? `${fk.referencedTable}.${lostRef}`}" is not translated`
+          `column "${lostOwn ?? `${fk.referencedTable}.${lostRef}`}" not translated`
         );
         continue;
       }
       if (fk.onDelete === "setDefault" || fk.onUpdate === "setDefault") {
-        skip(
-          "its referential action is SET DEFAULT, which a VibORM relation does not declare"
-        );
+        skip("SET DEFAULT action unsupported");
         continue;
       }
       if (!target.keys.some((key) => sameSet(key, fk.referencedColumns))) {
         skip(
-          `it references (${fk.referencedColumns.join(", ")}) of "${fk.referencedTable}", which the document does not declare as a key`
+          `references non-key (${fk.referencedColumns.join(", ")}) on "${fk.referencedTable}"`
         );
         continue;
       }

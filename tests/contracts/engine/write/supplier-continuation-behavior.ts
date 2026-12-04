@@ -496,9 +496,7 @@ export function registerSupplierContinuationRefusals(
             },
           },
         })
-      ).rejects.toThrow(
-        "Unsupported to-one operation combination: create, connect, update"
-      );
+      ).rejects.toThrow("Invalid to-one ops: create, connect, update");
       expect(await badges(client)).toEqual([
         ["b-alt", "alt", 5, null],
         ["b1", "incumbent", 1, "s1"],

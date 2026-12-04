@@ -177,7 +177,7 @@ describe("authored checkpoints", () => {
       db.at(FIRST + 1, history).generate({ name: "changed", from: null })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-      message: expect.stringContaining("authored checkpoint"),
+      message: expect.stringContaining("checkpoint (from: null)"),
     });
     const a = (await history.listStates())[0];
     await db.at(FIRST + 1, history).generate({ name: "b", from: a });

@@ -82,22 +82,43 @@ export function parseSQLiteField(
   return next(value, scalarType);
 }
 
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
 /** Raw INTEGER leaves retain exact values; only safe-range values become numbers. */
 export function normalizeSQLiteRawRows<T>(rows: T[]): T[] {
-  return rows.map((row) => {
-    if (row === null || typeof row !== "object") return row;
-    const normalized = { ...row };
-    for (const key of Object.keys(normalized)) {
-      const value: unknown = Reflect.get(normalized, key);
-      if (
-        typeof value === "bigint" &&
-        value >= BigInt(Number.MIN_SAFE_INTEGER) &&
-        value <= BigInt(Number.MAX_SAFE_INTEGER)
-      )
-        Reflect.set(normalized, key, Number(value));
+  const out = new Array<T>(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (row === null || typeof row !== "object") {
+      out[i] = row;
+      continue;
     }
-    return normalized;
-  });
+    const normalized: Record<string, unknown> = {};
+    const record = row as Record<string, unknown>;
+    for (const key in record) {
+      if (!Object.hasOwn(record, key)) continue;
+      const raw = record[key];
+      const value =
+        typeof raw === "bigint" &&
+        raw >= MIN_SAFE_BIGINT &&
+        raw <= MAX_SAFE_BIGINT
+          ? Number(raw)
+          : raw;
+      if (key in Object.prototype) {
+        Object.defineProperty(normalized, key, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        normalized[key] = value;
+      }
+    }
+    out[i] = normalized as T;
+  }
+  return out;
 }
 
 /**
@@ -111,7 +132,7 @@ export const LOCAL_SQLITE_TRANSACTION_SUPPORT: TransactionOptionSupport =
   Object.freeze({
     isolationLevel: "serializable-only",
     isolationLevelReason:
-      "SQLite serializes transactions on a single connection and has no statement to weaken isolation, so only Serializable can be honored truthfully",
+      "SQLite serializes transactions; only Serializable is supported",
     timeout: true,
     maxWait: "queue",
   });

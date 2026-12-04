@@ -38,6 +38,10 @@ import {
   type QueryExecutionContext,
 } from "../driver";
 import {
+  driverErrorContext,
+  getDiagnosticParameters,
+} from "../driver-instrumentation";
+import {
   normalizeDriverConnectionError,
   normalizeDriverError,
 } from "../error-mapping";
@@ -96,43 +100,30 @@ const utcSafeTypes: PoolConfig["types"] = {
 };
 
 interface BackgroundPoolFailure {
-  readonly error: Error;
-  readonly generation: number;
-  isAvailable: boolean;
+  readonly e: Error;
+  readonly g: number;
+  a: boolean;
 }
 
 interface OwnedPoolErrorState {
-  backgroundFailure?: BackgroundPoolFailure;
-  readonly retain: (error: Error) => void;
+  f?: BackgroundPoolFailure;
+  readonly r: (error: Error) => void;
 }
 
 function createOwnedPoolErrorState(): OwnedPoolErrorState {
   let generation = 0;
   const state: OwnedPoolErrorState = {
-    retain(error) {
+    r(error) {
       generation += 1;
-      state.backgroundFailure = { error, generation, isAvailable: true };
+      state.f = { e: error, g: generation, a: true };
     },
   };
   return state;
 }
 
-/**
- * The `error` channel of one checked-out client, owned for as long as VibORM
- * holds that client.
- *
- * pg-pool removes its idle listener on checkout and puts it back on release,
- * so a connection that drops in between (a restart, a failover, a terminated
- * backend) would otherwise emit an unhandled `error` and end the process. The
- * first failure is kept: its holder refuses to commit after it and releases the
- * client with it, so the pool destroys that connection instead of reusing it.
- *
- * This holds for a supplied pool too. Its `error` event stays the caller's, but
- * a checked-out client is the holder's to answer for until it is released.
- */
 interface HeldClientErrors {
-  readonly failure: () => Error | undefined;
-  readonly stop: () => void;
+  readonly f: () => Error | undefined;
+  readonly s: () => void;
 }
 
 function holdClientErrors(client: PgPoolClient): HeldClientErrors {
@@ -142,8 +133,8 @@ function holdClientErrors(client: PgPoolClient): HeldClientErrors {
   };
   client.on("error", retain);
   return {
-    failure: () => failure,
-    stop: () => {
+    f: () => failure,
+    s: () => {
       client.off("error", retain);
     },
   };
@@ -177,7 +168,7 @@ function connectionRecord(
   if (!given) return options;
   if (typeof options.password === "function") {
     throw new ClientInitializationError(
-      'Driver "pg" cannot keep a password callback beside a connection URL: node-postgres reads the password from the URL. Pass `host`, `user` and `database` in `options` instead.',
+      'Driver "pg": password callback conflicts with URL.',
       { meta: { driver: "pg", operation: "configuration" } }
     );
   }
@@ -199,10 +190,9 @@ function connectionRecord(
   );
   if (overrides.length === 0) return { ...options, connectionString };
   if (url === undefined) {
-    throw new ClientInitializationError(
-      'Driver "pg" could not read its connection URL to apply the connection options beside it.',
-      { meta: { driver: "pg", operation: "configuration" } }
-    );
+    throw new ClientInitializationError('Driver "pg": invalid URL.', {
+      meta: { driver: "pg", operation: "configuration" },
+    });
   }
   for (const [key, value] of overrides) {
     url.searchParams.delete(key);
@@ -313,6 +303,184 @@ const PG_CONFIG_KEYS: Record<keyof PgDriverOptions, true> = {
 // DRIVER IMPLEMENTATION
 // ============================================================
 
+interface PgState {
+  readonly p: PgPool | undefined;
+  readonly c: PoolConfig;
+  readonly e: WeakMap<object, OwnedPoolErrorState>;
+  v: string | undefined;
+  r: boolean;
+  readonly n: NamedStatements | undefined;
+}
+
+function readingPgClient(state: PgState): typeof Client {
+  return class extends Client {
+    constructor(config?: string | ClientConfig) {
+      super(config);
+      this.connection.on(
+        "parameterStatus",
+        (status: { parameterName: string; parameterValue: string }) => {
+          if (status.parameterName === "server_version")
+            state.v = status.parameterValue;
+        }
+      );
+    }
+  };
+}
+
+function readPoolFailure(
+  state: PgState,
+  pool: PgPool | PgPoolClient
+): BackgroundPoolFailure | undefined {
+  return state.e.get(pool)?.f;
+}
+
+function clearPoolFailure(
+  state: PgState,
+  pool: PgPool | PgPoolClient,
+  observed: BackgroundPoolFailure | undefined
+): boolean {
+  if (!observed?.a) return false;
+  observed.a = false;
+  const entry = state.e.get(pool);
+  if (entry?.f?.g === observed.g) entry.f = undefined;
+  return true;
+}
+
+function consumePoolFailure(
+  state: PgState,
+  pool: PgPool | PgPoolClient,
+  observed: BackgroundPoolFailure | undefined
+): Error | undefined {
+  return clearPoolFailure(state, pool, observed) ? observed?.e : undefined;
+}
+
+function failPgSend(
+  driver: PgDriver,
+  client: PgPool | PgPoolClient,
+  observed: BackgroundPoolFailure | undefined,
+  error: unknown,
+  sql: string,
+  params: unknown[] | undefined,
+  context: QueryExecutionContext | undefined
+): never {
+  learnRelationLimit(driver.adapter, error);
+  const background = consumePoolFailure(driver["_p"], client, observed);
+  if (background === undefined) throw error;
+  const queryFailure = normalizeDriverError(error, {
+    ...driverErrorContext(driver, context, true),
+    query: sql,
+    params: getDiagnosticParameters(params ?? [], context),
+    forceContext: true,
+  });
+  throw withSuppressedFailure(queryFailure, background);
+}
+
+async function sendPg(
+  driver: PgDriver,
+  client: PgPool | PgPoolClient,
+  sql: string,
+  params: unknown[] | undefined,
+  context: QueryExecutionContext | undefined,
+  fallbackOperation: "execute" | "executeRaw",
+  array: boolean
+) {
+  const state = driver["_p"];
+  const observed = readPoolFailure(state, client);
+  const name =
+    fallbackOperation === "execute" &&
+    params?.length &&
+    context?.model !== "$raw"
+      ? state.n?.name(sql, context?.named)
+      : undefined;
+  const query = array
+    ? { text: sql, values: params, types: utcSafeTypes, rowMode: "array" }
+    : { text: sql, values: params, types: utcSafeTypes };
+  const sent = client.query(name === undefined ? query : { ...query, name });
+  const fail = (err: unknown): never =>
+    failPgSend(driver, client, observed, err, sql, params, context);
+  let result: Awaited<typeof sent>;
+  try {
+    result = await sent;
+  } catch (error) {
+    if (name === undefined || !isStaleStatement(error)) return fail(error);
+    state.n?.retire(sql);
+    if ("release" in client) return fail(error);
+    try {
+      result = await client.query(query);
+    } catch (failure) {
+      return fail(failure);
+    }
+  }
+  clearPoolFailure(state, client, observed);
+  return result;
+}
+
+async function executePgQuery<T>(
+  driver: PgDriver,
+  client: PgPool | PgPoolClient,
+  sql: string,
+  params: unknown[] | undefined,
+  context: QueryExecutionContext | undefined,
+  fallbackOperation: "execute" | "executeRaw"
+): Promise<QueryResult<T>> {
+  const operation = context?.operation ?? fallbackOperation;
+  const result = await sendPg(
+    driver,
+    client,
+    sql,
+    params,
+    context,
+    fallbackOperation,
+    false
+  );
+  return {
+    rows: result.rows,
+    rowCount: normalizePostgresRowCount(
+      result.rowCount,
+      result.command,
+      result.rows,
+      { provider: "pg", operation }
+    ),
+  };
+}
+
+async function acquirePgClient(
+  driver: PgDriver,
+  pool: PgPool,
+  context: QueryExecutionContext = {},
+  maxWaitMs?: number
+): Promise<PgPoolClient> {
+  const state = driver["_p"];
+  const observed = readPoolFailure(state, pool);
+  let acquisitionSettled = false;
+  try {
+    return await acquireWithMaxWait(
+      async () => {
+        try {
+          const acquired = await pool.connect();
+          clearPoolFailure(state, pool, observed);
+          return acquired;
+        } finally {
+          acquisitionSettled = true;
+        }
+      },
+      (acquired) => acquired.release(),
+      maxWaitMs,
+      { driverName: driver.driverName, form: "callback" }
+    );
+  } catch (error) {
+    if (!acquisitionSettled) throw error;
+    const background = consumePoolFailure(state, pool, observed);
+    if (background === undefined) throw error;
+    const acquisitionFailure = normalizeDriverConnectionError(
+      error,
+      driverErrorContext(driver, context),
+      "Connection failed after pool error"
+    );
+    throw withSuppressedFailure(acquisitionFailure, background);
+  }
+}
+
 export class PgDriver extends Driver<PgPool, PgPoolClient> {
   static readonly #executeEntry = PgDriver.prototype._execute;
   static readonly #execute = PgDriver.prototype.execute;
@@ -320,61 +488,32 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
   declare readonly adapter: DatabaseAdapter;
   readonly maxBindParametersPerStatement: number | undefined = 65_535;
 
-  /**
-   * The EXACT pool the caller supplied, or absent when this driver makes its
-   * own. Identity, settled here, is the whole ownership answer: the caller's
-   * options object is theirs to change, and a `pool` key deleted after
-   * construction used to make `$disconnect()` end a transport VibORM was handed
-   * and may be sharing with the caller's own code.
-   */
-  private readonly suppliedPool: PgPool | undefined;
-  /**
-   * The caller's connection record, copied once.
-   *
-   * A copy of THIS record, not of what it points at: a nested `ssl` object or
-   * stream is the caller's to own, and the keys that decide where a pool
-   * connects — host, port, user, database, connectionString — all live here,
-   * with the caller's `databaseUrl` merged in (see `connectionRecord`).
-   */
-  private readonly connectionOptions: PoolConfig;
-  /**
-   * The listener and latest idle failure for each pool this driver created.
-   *
-   * Pool identity matters after a failed `end()`: the base lifecycle
-   * quarantines that exact pool for a later disconnect retry, while this state
-   * keeps its error listener and retained evidence attached to the same
-   * transport until a proven successful end.
-   */
-  private readonly ownedPoolErrors = new WeakMap<object, OwnedPoolErrorState>();
-  /**
-   * The `server_version` the last connection this driver's own pool opened
-   * received at startup, read for the relation bound (`boundByServer`); a
-   * pool given its own `Client` class, or supplied, is not read.
-   */
-  private serverVersion: string | undefined;
-  private readonly readsServer: boolean;
-  /** The statements sent named, when `namedStatements` asks for them. */
-  private readonly named: NamedStatements | undefined;
+  private readonly _p: PgState;
   /** The adapter and its parsers as installed, which positional rows require. */
   readonly #installed: readonly unknown[];
 
   constructor(options: PgDriverOptions = {}) {
     super("postgresql", "pg");
     const namespace = resolveNamespaceOption(options);
-    this.suppliedPool = options.pool;
+    const suppliedPool = options.pool;
     const connection = { ...options.options };
     refuseEmptyDatabaseUrl(
       "pg",
       options,
-      Boolean(
-        this.suppliedPool || connection.host || connection.connectionString
-      )
+      Boolean(suppliedPool || connection.host || connection.connectionString)
     );
-    this.connectionOptions = connectionRecord(connection, options.databaseUrl);
-    this.named = namedStatements("pg", options.namedStatements);
+    const state: PgState = {
+      p: suppliedPool,
+      c: connectionRecord(connection, options.databaseUrl),
+      e: new WeakMap(),
+      v: undefined,
+      r: false,
+      n: namedStatements("pg", options.namedStatements),
+    };
+    this._p = state;
 
-    if (this.suppliedPool) {
-      this.client = this.suppliedPool;
+    if (suppliedPool) {
+      this.client = suppliedPool;
     }
 
     installPostgresAdapter(this, namespace, options);
@@ -384,10 +523,10 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
       (query, context) => this.#executePositional(query, context),
       PgDriver.isPositionalCandidate
     );
-    this.readsServer =
-      this.suppliedPool === undefined &&
+    state.r =
+      suppliedPool === undefined &&
       connection.Client === undefined &&
-      boundByServer(this.adapter, () => this.serverVersion);
+      boundByServer(this.adapter, () => state.v);
     defineImmutableDriverFact(
       this,
       "migrationSessionAttestation",
@@ -397,211 +536,46 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
 
   /** Every host or URL this driver's pool connects through, for migration admission. */
   protected override migrationSessionEndpoints(): readonly unknown[] {
-    const supplied: unknown = this.suppliedPool
-      ? Reflect.get(this.suppliedPool, "options")
+    const state = this._p;
+    const supplied: unknown = state.p
+      ? Reflect.get(state.p, "options")
       : undefined;
     const pool =
       typeof supplied === "object" && supplied !== null ? supplied : {};
     return [
-      this.connectionOptions.host,
-      this.connectionOptions.connectionString,
+      state.c.host,
+      state.c.connectionString,
       Reflect.get(pool, "host"),
       Reflect.get(pool, "connectionString"),
     ];
   }
 
-  /**
-   * The pool this driver connects through.
-   *
-   * A caller's pool is RETURNED rather than replaced: reconnecting after a
-   * `$disconnect()` used to build a second pool behind their back — a transport
-   * they never asked for, pointed at whatever their options record said by
-   * then, and then never closed, because the ownership question was still
-   * answered "supplied".
-   *
-   * It is also returned UNSUBSCRIBED. A supplied pool is borrowed transport and
-   * its events belong to its owner: an 'error' listener added here is the very
-   * thing that stops Node from throwing, so VibORM would be silencing a crash
-   * for a caller who never asked it to — and for the other consumers of a pool
-   * two estates share. This driver listens only on the pool it made.
-   */
   protected initClient(): Promise<PgPool> {
-    if (this.suppliedPool !== undefined) {
-      return Promise.resolve(this.suppliedPool);
+    const state = this._p;
+    if (state.p !== undefined) {
+      return Promise.resolve(state.p);
     }
     const pool = new Pool({
       types: utcSafeTypes,
-      ...this.connectionOptions,
-      ...(this.readsServer ? { Client: this.readingClient() } : {}),
+      ...state.c,
+      ...(state.r ? { Client: readingPgClient(state) } : {}),
     });
     const errorState = createOwnedPoolErrorState();
-    this.ownedPoolErrors.set(pool, errorState);
-    pool.on("error", errorState.retain);
+    state.e.set(pool, errorState);
+    pool.on("error", errorState.r);
     return Promise.resolve(pool);
   }
 
-  /**
-   * node-postgres's `Client`, reading each connection's startup: it keeps no
-   * parameter status, so the `server_version` that names Neki is read as it
-   * arrives, before the connection is handed out (to a statement, or to a
-   * transaction before its callback builds any).
-   */
-  private readingClient(): typeof Client {
-    const read = (version: string) => {
-      this.serverVersion = version;
-    };
-    return class extends Client {
-      constructor(config?: string | ClientConfig) {
-        super(config);
-        this.connection.on(
-          "parameterStatus",
-          (status: { parameterName: string; parameterValue: string }) => {
-            if (status.parameterName === "server_version")
-              read(status.parameterValue);
-          }
-        );
-      }
-    };
-  }
-
-  private readBackgroundPoolFailure(
-    pool: PgPool | PgPoolClient
-  ): BackgroundPoolFailure | undefined {
-    return this.ownedPoolErrors.get(pool)?.backgroundFailure;
-  }
-
-  /** Clear exactly the failure observed before an operation started. */
-  private clearBackgroundPoolFailure(
-    pool: PgPool | PgPoolClient,
-    observed: BackgroundPoolFailure | undefined
-  ): boolean {
-    if (observed === undefined || !observed.isAvailable) return false;
-    observed.isAvailable = false;
-    const state = this.ownedPoolErrors.get(pool);
-    if (state?.backgroundFailure?.generation === observed.generation) {
-      state.backgroundFailure = undefined;
-    }
-    return true;
-  }
-
-  /** Claim one retained failure for one failed acquisition, at most once. */
-  private consumeBackgroundPoolFailure(
-    pool: PgPool | PgPoolClient,
-    observed: BackgroundPoolFailure | undefined
-  ): Error | undefined {
-    if (!this.clearBackgroundPoolFailure(pool, observed)) return undefined;
-    return observed?.error;
-  }
-
-  /** Surface one pool-owned idle failure beside one pool query failure. */
-  private throwPoolQueryFailure(
-    pool: PgPool | PgPoolClient,
-    observed: BackgroundPoolFailure | undefined,
-    error: unknown,
-    sql: string,
-    params: unknown[] | undefined,
-    context: QueryExecutionContext | undefined
-  ): never {
-    const background = this.consumeBackgroundPoolFailure(pool, observed);
-    if (background === undefined) throw error;
-    const queryFailure = normalizeDriverError(error, {
-      driverName: this.driverName,
-      dialect: this.dialect,
-      model: context?.model,
-      operation: context?.operation,
-      correlationId: context?.correlationId,
-      query: sql,
-      params: this.getDiagnosticParameters(params ?? [], context),
-      diagnostics: this.getErrorDisclosure(context),
-      forceContext: true,
-    });
-    throw withSuppressedFailure(queryFailure, background);
-  }
-
-  /**
-   * One pooled connection, and — when there is none to be had — the current
-   * acquisition failure as primary, with the pool's last background failure
-   * retained beside it.
-   *
-   * The acquisition rejection is the failure of the requested action, so it
-   * stays primary. The background report arrived outside every request and is
-   * retained through the shared suppressed-failure record. Reported once and
-   * released, so the next failure speaks for itself rather than inheriting an
-   * explanation that has already been given. An acquisition that fails with
-   * nothing retained is left exactly as it was.
-   */
-  private async acquirePooledClient(
-    pool: PgPool,
-    context: QueryExecutionContext = {},
-    maxWaitMs?: number
-  ): Promise<PgPoolClient> {
-    const observed = this.readBackgroundPoolFailure(pool);
-    let acquisitionSettled = false;
-    try {
-      const client = await acquireWithMaxWait(
-        async () => {
-          try {
-            const acquired = await pool.connect();
-            // This runs even when maxWait has already rejected the caller: a
-            // late success healed the pre-start failure before the abandoned
-            // client goes straight back to the pool.
-            this.clearBackgroundPoolFailure(pool, observed);
-            return acquired;
-          } finally {
-            acquisitionSettled = true;
-          }
-        },
-        (acquired) => acquired.release(),
-        maxWaitMs,
-        { driverName: this.driverName, form: "callback" }
-      );
-      return client;
-    } catch (error) {
-      // A maxWait winner abandons the acquisition. Its eventual rejection is
-      // observed by acquireWithMaxWait, but it must not consume evidence into
-      // a promise whose result no caller will ever inspect.
-      if (!acquisitionSettled) throw error;
-      const background = this.consumeBackgroundPoolFailure(pool, observed);
-      if (background === undefined) throw error;
-      const acquisitionFailure = normalizeDriverConnectionError(
-        error,
-        {
-          driverName: this.driverName,
-          model: context.model,
-          operation: context.operation,
-          correlationId: context.correlationId,
-          diagnostics: this.getErrorDisclosure(context),
-        },
-        "Database connection failed after the pool reported a background failure"
-      );
-      throw withSuppressedFailure(acquisitionFailure, background);
-    }
-  }
-
-  /**
-   * A supplied pool belongs to the caller, who may be sharing it with other
-   * clients — two schema-scoped estates over one pool is the documented shape
-   * — and §5.3's rule is that VibORM never changes a caller's connection
-   * state. `$disconnect()` used to end it regardless, so disconnecting one
-   * client tore down every other consumer of that pool.
-   *
-   * The test is on the pool's IDENTITY against what construction captured, so
-   * it answers for the pool actually being closed rather than for whatever the
-   * caller's record says now: every pool this driver made is ended, and the one
-   * it was handed never is.
-   */
   protected async closeClient(pool: PgPool): Promise<void> {
-    if (pool === this.suppliedPool) {
+    const state = this._p;
+    if (pool === state.p) {
       return;
     }
-    const errorState = this.ownedPoolErrors.get(pool);
+    const errorState = state.e.get(pool);
     try {
       await pool.end();
     } catch (error) {
-      const background = this.consumeBackgroundPoolFailure(
-        pool,
-        errorState?.backgroundFailure
-      );
+      const background = consumePoolFailure(state, pool, errorState?.f);
       if (background === undefined) throw error;
       const disconnectFailure = normalizeDriverConnectionError(
         error,
@@ -610,14 +584,9 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
       );
       throw withSuppressedFailure(disconnectFailure, background);
     }
-    // The pool keeps its listener for good. `end()` resolves once it has told
-    // its idle clients to close, not once their sockets have: pg's idle
-    // listener on each still re-emits on the pool what the server says on the
-    // way out, a terminated backend or a shutdown, after this has returned.
-    // Nothing reads it any more, and nothing throws it.
     if (errorState !== undefined) {
-      errorState.backgroundFailure = undefined;
-      this.ownedPoolErrors.delete(pool);
+      errorState.f = undefined;
+      state.e.delete(pool);
     }
   }
 
@@ -627,7 +596,7 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
     params: unknown[],
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    return this.executeQuery(client, sql, params, context, "execute");
+    return executePgQuery(this, client, sql, params, context, "execute");
   }
 
   protected async executeRaw<T>(
@@ -636,34 +605,7 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
     params: unknown[] | undefined,
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    return this.executeQuery(client, sql, params, context, "executeRaw");
-  }
-
-  private async executeQuery<T>(
-    client: PgPool | PgPoolClient,
-    sql: string,
-    params: unknown[] | undefined,
-    context: QueryExecutionContext | undefined,
-    fallbackOperation: "execute" | "executeRaw"
-  ): Promise<QueryResult<T>> {
-    const operation = context?.operation ?? fallbackOperation;
-    const result = await this.send(
-      client,
-      sql,
-      params,
-      context,
-      fallbackOperation,
-      false
-    );
-    return {
-      rows: result.rows,
-      rowCount: normalizePostgresRowCount(
-        result.rowCount,
-        result.command,
-        result.rows,
-        { provider: "pg", operation }
-      ),
-    };
+    return executePgQuery(this, client, sql, params, context, "executeRaw");
   }
 
   /**
@@ -688,8 +630,6 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
           provider: this.driverName,
           operation: executionContext.operation ?? "execute",
         };
-        // Transforms and observers ran after admission and may have replaced
-        // an execution surface: decide again at dispatch.
         if (!PgDriver.isPositionalCandidate(this)) {
           const result = await this.execute<unknown>(
             client,
@@ -700,7 +640,8 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
           assertNormalizedQueryResult(result, resultContext);
           return { kind: "borrowed", result };
         }
-        const result = await this.send(
+        const result = await sendPg(
+          this,
           client,
           sql,
           params,
@@ -709,8 +650,6 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
           true
         );
         const rows: unknown[] = result.rows;
-        // A supplied pool of node-postgres's shape that ignores `rowMode`
-        // answers object rows: they are read as such.
         if (rows.length > 0 && !Array.isArray(rows[0])) {
           const borrowed = { rows, rowCount: rows.length };
           assertNormalizedQueryResult(borrowed, resultContext);
@@ -723,16 +662,8 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
     );
   }
 
-  /**
-   * Positional rows skip the keyed result surface, so they are used only
-   * while it is the shipped one: this driver's own execution entry, provider
-   * execute and typed statement lifecycle, and the adapter's own parsers.
-   * Anything a caller replaced keeps keyed rows.
-   */
   private static isPositionalCandidate(driver: AnyDriver): boolean {
     if (!(driver instanceof PgDriver)) return false;
-    // {@link #surface}, part by part: asked at every read, where a list of
-    // the five parts and a closure to compare them were made each time.
     const installed = driver.#installed;
     const { adapter } = driver;
     const { result } = adapter;
@@ -763,87 +694,6 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
     ];
   }
 
-  /** One statement to node-postgres, named when the registry names it. */
-  // Not `#send`: a transaction's driver is this one through `Object.create`,
-  // and a delegate cannot reach a `#` member.
-  private async send(
-    client: PgPool | PgPoolClient,
-    sql: string,
-    params: unknown[] | undefined,
-    context: QueryExecutionContext | undefined,
-    fallbackOperation: "execute" | "executeRaw",
-    array: boolean
-  ) {
-    const observed = this.readBackgroundPoolFailure(client);
-    // Only a generated statement with values: naming moves node-postgres to
-    // the extended protocol, which a statement without values (several
-    // commands in one text, as raw SQL may be) does not use today. A tagged
-    // raw statement runs as a typed one and is the caller's text all the
-    // same: it takes no name a generated statement could have.
-    const name =
-      fallbackOperation === "execute" &&
-      params?.length &&
-      context?.model !== "$raw"
-        ? this.named?.name(sql, context?.named)
-        : undefined;
-    const query = array
-      ? { text: sql, values: params, types: utcSafeTypes, rowMode: "array" }
-      : { text: sql, values: params, types: utcSafeTypes };
-    // The statement is sent before the wait: what `query` throws at once is
-    // thrown as it is. Awaited here rather than through `.catch` handlers: a
-    // failure handler and a recovery handler made per statement, and the
-    // promise they answered through, were 0.4 kB of every statement.
-    const sent = client.query(name === undefined ? query : { ...query, name });
-    let result: Awaited<typeof sent>;
-    try {
-      result = await sent;
-    } catch (error) {
-      if (name === undefined || !isStaleStatement(error))
-        this.failSend(client, observed, error, sql, params, context);
-      this.named?.retire(sql);
-      // Alone on the pool, the statement failed before it did anything: it
-      // is sent once more, unnamed, and answers as it would have without
-      // names. In a transaction, the failure aborted it and stays the answer.
-      if ("release" in client)
-        this.failSend(client, observed, error, sql, params, context);
-      const again = client.query(query);
-      try {
-        result = await again;
-      } catch (failure) {
-        this.failSend(client, observed, failure, sql, params, context);
-      }
-    }
-    // `Pool.query` includes an acquisition. Its success proves transport
-    // recovery, but only for evidence that predates this exact operation.
-    this.clearBackgroundPoolFailure(client, observed);
-    return result;
-  }
-
-  /** A statement's failure as `send` throws it, the relation limit it states learnt. */
-  private failSend(
-    client: PgPool | PgPoolClient,
-    observed: BackgroundPoolFailure | undefined,
-    error: unknown,
-    sql: string,
-    params: unknown[] | undefined,
-    context: QueryExecutionContext | undefined
-  ): never {
-    learnRelationLimit(this.adapter, error);
-    return this.throwPoolQueryFailure(
-      client,
-      observed,
-      error,
-      sql,
-      params,
-      context
-    );
-  }
-
-  /**
-   * PostgreSQL takes the isolation level as the first statement inside the
-   * transaction, and node-postgres hands out a pooled client we can wait for
-   * with a bound (and release if we stop waiting).
-   */
   protected override transactionOptionSupport(): TransactionOptionSupport {
     return {
       isolationLevel: "post-begin",
@@ -863,16 +713,15 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
     }
 
     // Start a new transaction
-    const poolClient = await this.acquirePooledClient(
+    const poolClient = await acquirePgClient(
+      this,
       client,
       context,
       options?.maxWaitMs
     );
     const clientErrors = holdClientErrors(poolClient);
-    // A step's own failure stays primary; a different client failure travels
-    // beside it through the shared evidence owner instead of being lost.
     const withClientFailure = (error: unknown): unknown => {
-      const failure = clientErrors.failure();
+      const failure = clientErrors.f();
       return failure === undefined || failure === error
         ? error
         : withSuppressedFailure(error, failure);
@@ -896,22 +745,16 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
         }
       },
       commit: () => {
-        // A callback that settles after its connection failed must not commit:
-        // whatever it awaited meanwhile never reached the database.
-        const failure = clientErrors.failure();
+        const failure = clientErrors.f();
         if (failure !== undefined) throw failure;
         return queryOrDiscard("COMMIT");
       },
-      // The server ends a transaction with its session; a ROLLBACK sent on a
-      // client that is no longer queryable would only add a second failure.
       rollback: () =>
-        clientErrors.failure() === undefined
-          ? queryOrDiscard("ROLLBACK")
-          : undefined,
+        clientErrors.f() === undefined ? queryOrDiscard("ROLLBACK") : undefined,
       phases: getExecutionTransactionPhases(context),
       close: () => {
         try {
-          const discard = releaseError ?? clientErrors.failure();
+          const discard = releaseError ?? clientErrors.f();
           if (discard) {
             poolClient.release(discard);
             return;
@@ -919,14 +762,13 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
           poolClient.release();
         } catch (error) {
           super.transactionCleanupFailed(
-            new TransactionError(
-              'Driver "pg" could not release an unsafe transaction connection.',
-              { meta: { driver: "pg", method: "$transaction" } }
-            )
+            new TransactionError('Driver "pg": tx release failed.', {
+              meta: { driver: "pg", method: "$transaction" },
+            })
           );
           throw error;
         } finally {
-          clientErrors.stop();
+          clientErrors.s();
         }
       },
     });
@@ -936,11 +778,6 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
     // The failed PoolClient was discarded with release(error); the pool stays usable.
   }
 
-  /**
-   * One `PoolClient` from `pool.connect()` — plan §3.5's pinned producer for
-   * `pg`. `release(true)` destroys the connection instead of returning it, so a
-   * session whose advisory-lock state is unknown never re-enters the pool.
-   */
   protected override async pinnedSession(): Promise<
     PinnedSessionReservation<PgPool | PgPoolClient>
   > {
@@ -948,23 +785,18 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
     if ("release" in client) {
       throw nestedTransactionDispatchError(this.driverName);
     }
-    const poolClient = await this.acquirePooledClient(client, {
+    const poolClient = await acquirePgClient(this, client, {
       operation: "pinnedSession",
     });
     const clientErrors = holdClientErrors(poolClient);
     return {
       session: poolClient,
-      // The client's own `error` event is how pg reports a socket that died
-      // between or under statements; the pinned session then sends nothing
-      // more on it (plan S2). Release destroys it either way.
-      lost: clientErrors.failure,
+      lost: clientErrors.f,
       release: (discard) => {
         try {
-          poolClient.release(
-            clientErrors.failure() ?? (discard ? true : undefined)
-          );
+          poolClient.release(clientErrors.f() ?? (discard ? true : undefined));
         } finally {
-          clientErrors.stop();
+          clientErrors.s();
         }
         return Promise.resolve();
       },

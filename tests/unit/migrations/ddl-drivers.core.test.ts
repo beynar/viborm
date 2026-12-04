@@ -35,10 +35,10 @@ const MYSQL_RELEASE_LOCK_SHAPE =
   /^SELECT RELEASE_LOCK\('viborm_migration_billing_[0-9a-f]{8}'\) AS released$/;
 const UNBOUND_LOCK_SCOPE = /not bound to a database/;
 /** The two decimal-conversion refusals, by the fact each one names. */
-const BATCH_ONLY_SUBSTRATE = /one native batch/;
-const IMPLICIT_DDL_COMMIT = /commits each DDL statement/;
+const BATCH_ONLY_SUBSTRATE = /requires transactions/;
+const IMPLICIT_DDL_COMMIT = /MySQL implicit DDL commits/;
 const TARGET_DOMAIN = /precision 10, scale 4/;
-const SEPARATE_RENAME = /rename.*separate/i;
+const SEPARATE_RENAME = /rename first/i;
 const FIXED_DECIMAL_DATETIME_SOURCE =
   /fixed-decimal domain at precision 16, scale 3/;
 
@@ -1854,7 +1854,7 @@ describe("MySQL DDL Generation", () => {
       };
 
       expect(() => generateDDL(op)).toThrow(
-        'Index "idx_active_users" declares a partial index predicate (where: "active = 1"). MySQL does not support partial indexes.'
+        'Index "idx_active_users" partial predicate unsupported on MySQL.'
       );
     });
   });
