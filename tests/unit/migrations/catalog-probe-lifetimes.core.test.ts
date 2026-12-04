@@ -346,3 +346,166 @@ describe("catalog probes for column and index statements", () => {
     ]);
   });
 });
+
+describe("catalog probes for foreign keys and enums", () => {
+  const addForeignKey: DiffOperation = {
+    type: "addForeignKey",
+    tableName: "post",
+    fk: {
+      name: "post_authorId_fkey",
+      columns: ["authorId"],
+      referencedTable: "user",
+      referencedColumns: ["id"],
+    },
+  };
+
+  const dropForeignKey: DiffOperation = {
+    type: "dropForeignKey",
+    tableName: "post",
+    fkName: "post_authorId_fkey",
+  };
+
+  const createEnum: DiffOperation = {
+    type: "createEnum",
+    enumDef: { name: "task_priority", values: ["low", "high"] },
+  };
+
+  const dropEnum: DiffOperation = {
+    type: "dropEnum",
+    enumName: "task_priority",
+  };
+
+  const alterEnumAdd: DiffOperation = {
+    type: "alterEnum",
+    enumName: "task_priority",
+    addValues: ["Urgent", "Can'tWait"],
+    newValues: ["low", "high", "Urgent", "Can'tWait"],
+  };
+
+  test("PostgreSQL foreign key add, NOT VALID, validate, and drop emit exact constraint probes", () => {
+    const pg = postgresCommand();
+    const ordinary = probeForGeneratedStatement(
+      pg,
+      addForeignKey,
+      'ALTER TABLE "reporting"."post" ADD CONSTRAINT "post_authorId_fkey" FOREIGN KEY ("authorId") REFERENCES "reporting"."user" ("id")'
+    );
+    expect(ordinary?.pre).toMatchObject({
+      id: "foreign-key:absent:post.post_authorId_fkey",
+      equals: false,
+      parameters: [
+        { kind: "string", value: "reporting" },
+        { kind: "string", value: "post" },
+        { kind: "string", value: "post_authorId_fkey" },
+      ],
+    });
+    expect(ordinary?.post).toMatchObject({
+      id: "foreign-key:validated:exists:post.post_authorId_fkey",
+      equals: true,
+    });
+    expect(ordinary?.post.sql).toContain("con.convalidated");
+
+    const notValid = probeForGeneratedStatement(
+      pg,
+      addForeignKey,
+      'ALTER TABLE "reporting"."post" ADD CONSTRAINT "post_authorId_fkey" FOREIGN KEY ("authorId") REFERENCES "reporting"."user" ("id") NOT VALID'
+    );
+    expect(notValid?.post).toMatchObject({
+      id: "foreign-key:exists:post.post_authorId_fkey",
+      equals: true,
+    });
+    expect(notValid?.post.sql).not.toContain("convalidated");
+
+    const validate = probeForGeneratedStatement(
+      pg,
+      addForeignKey,
+      'ALTER TABLE "reporting"."post" VALIDATE CONSTRAINT "post_authorId_fkey"'
+    );
+    expect(validate?.pre).toMatchObject({
+      id: "foreign-key:unvalidated:exists:post.post_authorId_fkey",
+      equals: true,
+    });
+    expect(validate?.pre.sql).toContain("NOT con.convalidated");
+    expect(validate?.post).toMatchObject({
+      id: "foreign-key:validated:exists:post.post_authorId_fkey",
+      equals: true,
+    });
+
+    const dropped = probeForGeneratedStatement(
+      pg,
+      dropForeignKey,
+      'ALTER TABLE "reporting"."post" DROP CONSTRAINT IF EXISTS "post_authorId_fkey"'
+    );
+    expect(dropped?.pre.equals).toBe(true);
+    expect(dropped?.post.equals).toBe(false);
+  });
+
+  test("MySQL foreign key probes carry symbolic namespace and SQLite table rebuilds stay null", () => {
+    const mysql = probeForGeneratedStatement(
+      mysqlCommand(),
+      addForeignKey,
+      "ALTER TABLE `post` ADD CONSTRAINT `post_authorId_fkey` FOREIGN KEY (`authorId`) REFERENCES `user` (`id`)"
+    );
+    expect(mysql?.pre.parameters[0]).toEqual({ kind: "target-namespace" });
+    expect(mysql?.post.sql).toContain("information_schema.table_constraints");
+
+    expect(
+      probeForGeneratedStatement(
+        sqliteCommand(),
+        addForeignKey,
+        'CREATE TABLE "__new_post" ("id" TEXT PRIMARY KEY)'
+      )
+    ).toBeNull();
+  });
+
+  test("PostgreSQL enum create, drop, and ADD VALUE preserve exact label casing and ignore recreation statements", () => {
+    const pg = postgresCommand();
+    const created = probeForGeneratedStatement(
+      pg,
+      createEnum,
+      `CREATE TYPE "reporting"."task_priority" AS ENUM ('low', 'high')`
+    );
+    expect(created?.pre).toMatchObject({
+      id: "enum:absent:task_priority",
+      equals: false,
+    });
+    expect(created?.post).toMatchObject({
+      id: "enum:exists:task_priority",
+      equals: true,
+    });
+
+    const dropped = probeForGeneratedStatement(
+      pg,
+      dropEnum,
+      'DROP TYPE IF EXISTS "reporting"."task_priority"'
+    );
+    expect(dropped?.pre.equals).toBe(true);
+    expect(dropped?.post.equals).toBe(false);
+
+    const added = probeForGeneratedStatement(
+      pg,
+      alterEnumAdd,
+      `ALTER TYPE "reporting"."task_priority" ADD VALUE 'Can''tWait' BEFORE 'high'`
+    );
+    expect(added?.pre).toMatchObject({
+      id: "enum-value:absent:task_priority.Can'tWait",
+      equals: false,
+      parameters: [
+        { kind: "string", value: "reporting" },
+        { kind: "string", value: "task_priority" },
+        { kind: "string", value: "Can'tWait" },
+      ],
+    });
+    expect(added?.post).toMatchObject({
+      id: "enum-value:exists:task_priority.Can'tWait",
+      equals: true,
+    });
+
+    expect(
+      probeForGeneratedStatement(
+        pg,
+        alterEnumAdd,
+        'ALTER TABLE "reporting"."task" ALTER COLUMN "priority" TYPE text USING "priority"::text'
+      )
+    ).toBeNull();
+  });
+});

@@ -8,7 +8,12 @@ import type { AnyDriver } from "../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../errors";
 import type { BoundMigrationDriver, MigrationDriver } from "./drivers";
 import { RAW_INDEX_MARKER_PREFIX, rawIndexMarker } from "./raw-index";
-import type { AutoViewObject, DiffOperation, IndexDef } from "./types";
+import type {
+  AutoViewObject,
+  DiffOperation,
+  ForeignKeyDef,
+  IndexDef,
+} from "./types";
 import type { MigrationParameterV1 } from "./v1-types";
 
 export interface CatalogProbe {
@@ -252,6 +257,84 @@ export function indexExistsProbe(
   return existsProbe("index", indexName, exists, sql, params);
 }
 
+export function foreignKeyExistsProbe(
+  driver: MigrationDriver,
+  tableName: string,
+  fkName: string,
+  exists: boolean,
+  lifetime: CatalogProbeLifetime = "live-command",
+  validation?: "validated" | "unvalidated"
+): CatalogProbe {
+  const d = driver.dialect;
+  const suffix = validation ? `:${validation}` : "";
+  const [sql, params] =
+    d === "postgresql"
+      ? [
+          existsSql(
+            `pg_catalog.pg_constraint con JOIN ${PG_CLASS_NS} ON c.oid = con.conrelid`,
+            `n.nspname = $1 AND c.relname = $2 AND con.conname = $3 AND con.contype = 'f'${
+              validation === "validated"
+                ? " AND con.convalidated"
+                : validation === "unvalidated"
+                  ? " AND NOT con.convalidated"
+                  : ""
+            }`
+          ),
+          pgParams(driver, tableName, fkName),
+        ]
+      : [
+          existsSql(
+            "information_schema.table_constraints",
+            "table_schema = ? AND table_name = ? AND constraint_name = ? AND constraint_type = 'FOREIGN KEY'"
+          ),
+          myParams(driver, lifetime, tableName, fkName),
+        ];
+  return existsProbe(
+    `foreign-key${suffix}`,
+    `${tableName}.${fkName}`,
+    exists,
+    sql,
+    params
+  );
+}
+
+export function enumExistsProbe(
+  driver: MigrationDriver,
+  enumName: string,
+  exists: boolean
+): CatalogProbe {
+  return existsProbe(
+    "enum",
+    enumName,
+    exists,
+    existsSql(
+      "pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace",
+      "n.nspname = $1 AND t.typname = $2 AND t.typtype = 'e'"
+    ),
+    pgParams(driver, enumName)
+  );
+}
+
+export function enumValueExistsProbe(
+  driver: MigrationDriver,
+  enumName: string,
+  value: string,
+  exists: boolean
+): CatalogProbe {
+  return existsProbe(
+    "enum-value",
+    `${enumName}.${value}`,
+    exists,
+    existsSql(
+      "pg_catalog.pg_enum e JOIN pg_catalog.pg_type t ON t.oid = e.enumtypid JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace",
+      "n.nspname = $1 AND t.typname = $2 AND t.typtype = 'e' AND e.enumlabel = $3"
+    ),
+    pgParams(driver, enumName, value)
+  );
+}
+
+const ADD_ENUM_VALUE = /\bADD\s+VALUE\s+'((?:[^']|'')*)'/i;
+
 function rawIndexMarkerProbe(
   driver: MigrationDriver,
   index: IndexDef,
@@ -373,6 +456,56 @@ function createdIndexName(statement: string): string | undefined {
  * its header, neither one whose name it extends (`by_email_b`) nor a column
  * it indexes.
  */
+const ADD_FOREIGN_KEY_HEADER =
+  /^\s*ALTER\s+TABLE\s+[\s\S]*?\bADD\s+CONSTRAINT\s+("(?:[^"]|"")+"|`(?:[^`]|``)+`|[\w$]+)\s+FOREIGN\s+KEY\b/i;
+
+function unquoteHeaderIdentifier(token: string): string {
+  const quote = token[0];
+  if (quote === '"' || quote === "`") {
+    return token.slice(1, -1).replaceAll(quote + quote, quote);
+  }
+  return token;
+}
+
+function createdForeignKeyProbes(
+  driver: MigrationDriver,
+  tableName: string,
+  foreignKeys: readonly ForeignKeyDef[],
+  statement: string
+): { pre: CatalogProbe; post: CatalogProbe } | null {
+  if (driver.dialect !== "postgresql" && driver.dialect !== "mysql") {
+    return null;
+  }
+  const match = ADD_FOREIGN_KEY_HEADER.exec(statement);
+  if (!match) return null;
+  const name = unquoteHeaderIdentifier(match[1]!);
+  const fk = foreignKeys.find((item) => item.name === name);
+  if (!fk) return null;
+  if (driver.dialect === "postgresql") {
+    const notValid = statement.trim().toUpperCase().endsWith("NOT VALID");
+    return {
+      pre: foreignKeyExistsProbe(
+        driver,
+        tableName,
+        fk.name,
+        false,
+        "stored-artifact"
+      ),
+      post: foreignKeyExistsProbe(
+        driver,
+        tableName,
+        fk.name,
+        true,
+        "stored-artifact",
+        notValid ? undefined : "validated"
+      ),
+    };
+  }
+  return probePair(true, (exists) =>
+    foreignKeyExistsProbe(driver, tableName, fk.name, exists, "stored-artifact")
+  );
+}
+
 function createdIndexProbes(
   driver: MigrationDriver,
   relation: string,
@@ -436,12 +569,18 @@ export function probeForGeneratedStatement(
               "stored-artifact"
             )
           )
-        : createdIndexProbes(
+        : (createdIndexProbes(
             driver,
             operation.table.name,
             operation.table.indexes,
             statement
-          );
+          ) ??
+            createdForeignKeyProbes(
+              driver,
+              operation.table.name,
+              operation.table.foreignKeys,
+              statement
+            ));
     case "dropTable":
       return probePair(false, (exists) =>
         tableExistsProbe(driver, operation.tableName, exists, "stored-artifact")
@@ -510,6 +649,104 @@ export function probeForGeneratedStatement(
           "stored-artifact"
         )
       );
+    case "addForeignKey": {
+      if (
+        (driver.dialect !== "postgresql" && driver.dialect !== "mysql") ||
+        !text.startsWith("ALTER TABLE")
+      ) {
+        return null;
+      }
+      if (driver.dialect === "postgresql") {
+        if (text.includes("VALIDATE CONSTRAINT")) {
+          return {
+            pre: foreignKeyExistsProbe(
+              driver,
+              operation.tableName,
+              operation.fk.name,
+              true,
+              "stored-artifact",
+              "unvalidated"
+            ),
+            post: foreignKeyExistsProbe(
+              driver,
+              operation.tableName,
+              operation.fk.name,
+              true,
+              "stored-artifact",
+              "validated"
+            ),
+          };
+        }
+        return {
+          pre: foreignKeyExistsProbe(
+            driver,
+            operation.tableName,
+            operation.fk.name,
+            false,
+            "stored-artifact"
+          ),
+          post: foreignKeyExistsProbe(
+            driver,
+            operation.tableName,
+            operation.fk.name,
+            true,
+            "stored-artifact",
+            text.endsWith("NOT VALID") ? undefined : "validated"
+          ),
+        };
+      }
+      return probePair(true, (exists) =>
+        foreignKeyExistsProbe(
+          driver,
+          operation.tableName,
+          operation.fk.name,
+          exists,
+          "stored-artifact"
+        )
+      );
+    }
+    case "dropForeignKey":
+      if (
+        (driver.dialect !== "postgresql" && driver.dialect !== "mysql") ||
+        !text.startsWith("ALTER TABLE")
+      ) {
+        return null;
+      }
+      return probePair(false, (exists) =>
+        foreignKeyExistsProbe(
+          driver,
+          operation.tableName,
+          operation.fkName,
+          exists,
+          "stored-artifact"
+        )
+      );
+    case "createEnum":
+      if (driver.dialect !== "postgresql" || !text.startsWith("CREATE TYPE")) {
+        return null;
+      }
+      return probePair(true, (exists) =>
+        enumExistsProbe(driver, operation.enumDef.name, exists)
+      );
+    case "dropEnum":
+      if (driver.dialect !== "postgresql" || !text.startsWith("DROP TYPE")) {
+        return null;
+      }
+      return probePair(false, (exists) =>
+        enumExistsProbe(driver, operation.enumName, exists)
+      );
+    case "alterEnum": {
+      if (driver.dialect !== "postgresql" || !text.startsWith("ALTER TYPE")) {
+        return null;
+      }
+      const match = ADD_ENUM_VALUE.exec(statement);
+      if (!match) return null;
+      const value = match[1]!.replaceAll("''", "'");
+      if (!operation.addValues?.includes(value)) return null;
+      return probePair(true, (exists) =>
+        enumValueExistsProbe(driver, operation.enumName, value, exists)
+      );
+    }
     case "createView":
       if (operation.view.auto)
         return autoViewProbes(

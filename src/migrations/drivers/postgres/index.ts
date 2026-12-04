@@ -133,8 +133,47 @@ type RawExecutor = <T>(
  */
 const VECTOR_TYPE_TOKEN = /^(vector|halfvec|sparsevec)(?:\(\d+\))?(?:\[\])?$/i;
 const TEMPORAL_PRECISION_TOKEN = /\((\d+)\)/;
-/** The planner's row estimate in the first line of an EXPLAIN. */
+/** The planner's row estimate in an EXPLAIN line. */
 const PLAN_ROWS = /\brows=(\d+)/;
+
+/**
+ * Reads the total row estimate from an `EXPLAIN SELECT 1 FROM ...` result.
+ *
+ * Standard PostgreSQL puts the root estimate on the first line (indent 0),
+ * with child nodes indented beneath it. Sharded routers such as PlanetScale
+ * Neki open with `Shard ...` header line(s) that carry no estimate, followed
+ * by one top-level plan node per shard at the same indentation. Summing only
+ * the shallowest lines that match `PLAN_ROWS` reads the exact root estimate on
+ * standard PostgreSQL (without double-counting `Append`/`Gather` children) and
+ * sums every shard's top-level estimate on sharded plans. A plan with no
+ * `rows=` estimate anywhere returns `undefined` so the guard fails closed.
+ */
+function estimatePlanRows(rows: readonly Record<string, string>[]): {
+  readonly estimate: number | undefined;
+  readonly summary: string;
+} {
+  const lines = rows.map((row) => Object.values(row)[0] ?? "");
+  let minIndent = Number.POSITIVE_INFINITY;
+  let total = 0;
+  let found = false;
+  for (const line of lines) {
+    const match = PLAN_ROWS.exec(line);
+    if (!match) continue;
+    const indent = line.length - line.trimStart().length;
+    const value = Number(match[1]);
+    if (indent < minIndent) {
+      minIndent = indent;
+      total = value;
+      found = true;
+    } else if (indent === minIndent) {
+      total += value;
+    }
+  }
+  return {
+    estimate: found ? total : undefined,
+    summary: lines.join("\n"),
+  };
+}
 
 const NAMESPACE_EXISTS_QUERY =
   "SELECT 1 AS present FROM pg_catalog.pg_namespace WHERE nspname = $1";
@@ -807,10 +846,9 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         if (relation === null) continue;
         const explain = `EXPLAIN SELECT 1 FROM ${relation}`;
         const plan = await executeRaw<Record<string, string>>(explain);
-        const line = Object.values(plan.rows[0] ?? {})[0] ?? "";
-        const estimate = PLAN_ROWS.exec(line)?.[1];
+        const { estimate, summary } = estimatePlanRows(plan.rows);
         // A plan without an estimate is not admitted: it was not measured.
-        if (estimate !== undefined && Number(estimate) <= largeTableRows) {
+        if (estimate !== undefined && estimate <= largeTableRows) {
           continue;
         }
         const table = tables[index]!;
@@ -828,7 +866,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
           : "";
         const size =
           estimate === undefined
-            ? `unestimated (${JSON.stringify(line)})`
+            ? `unestimated (${JSON.stringify(summary)})`
             : `~${estimate} rows`;
         throw new MigrationError(
           `Blocked ${operation} on ${table} (${size} > largeTableRows ${largeTableRows}); nothing ran.${steps}`,

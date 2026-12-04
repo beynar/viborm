@@ -149,7 +149,7 @@ describe("migration commands on a Neki router that enforces checkTaint", () => {
     await expect(at(0).verify()).resolves.toEqual({ ok: true });
   });
 
-  it("an apply stopped at a generated statement is finished by resolve({ outcome: 'retry' })", async () => {
+  it("an apply stopped at a generated statement blocks down and can be finished by resolve({ outcome: 'retry' }) or resumed by apply()", async () => {
     const namespace = "taint_retry";
     const { at } = await retiredDatabase(namespace);
     await at(0).reset();
@@ -161,12 +161,36 @@ describe("migration commands on a Neki router that enforces checkTaint", () => {
     });
     simulation.fail = undefined;
     expect((await at(1).status()).unfinished).toBe(true);
-    // The open attempt blocks ordinary work until it is resolved.
-    await expect(at(1).apply()).rejects.toMatchObject({
+    // Other commands still see the open attempt until it is settled.
+    await expect(at(1).down()).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT,
     });
     await expect(at(1).resolve({ outcome: "retry" })).resolves.toEqual({
       outcome: "retry",
+    });
+    const done = await at(1).status();
+    expect(done.marker?.stateId).toBe(next);
+    expect(done.unfinished).toBe(false);
+    await expect(at(1).verify()).resolves.toEqual({ ok: true });
+    expect(simulation.refusals).toEqual([]);
+  });
+
+  it("an apply stopped at a generated statement is resumed directly by the next apply()", async () => {
+    const namespace = "taint_apply_resume";
+    const { at } = await retiredDatabase(namespace);
+    await at(0).reset();
+    const next = (await at(1).generate({ name: "nickname" })).stateId!;
+    simulation.fail = 'ADD COLUMN "nickname"';
+    await expect(at(1).apply()).rejects.toMatchObject({
+      code: VibORMErrorCode.MIGRATION_FAILED,
+      meta: { step: "apply", stateId: next, strategy: "stepwise" },
+    });
+    simulation.fail = undefined;
+    expect((await at(1).status()).unfinished).toBe(true);
+
+    await expect(at(1).apply()).resolves.toMatchObject({
+      outcome: "applied",
+      path: [next],
     });
     const done = await at(1).status();
     expect(done.marker?.stateId).toBe(next);

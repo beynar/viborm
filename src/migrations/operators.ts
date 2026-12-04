@@ -1262,7 +1262,12 @@ async function executeRollbackEdge(
       appendLedger(
         producer,
         command,
-        events.event("step-confirmed", effect, progress, failure)
+        events.event(
+          "step-confirmed",
+          progress.skipped ? "committed" : effect,
+          progress,
+          failure
+        )
       ),
     command.namespace,
     { fromState: edge.stateId, toState: nextState, step: "down" }

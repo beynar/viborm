@@ -27,11 +27,13 @@ const CHECK = `ALTER TABLE ${ACCOUNTS} ADD CONSTRAINT "viborm_decimal" CHECK ("p
 const NOT_NULL = `ALTER TABLE ${TEAMS} ALTER COLUMN "name" SET NOT NULL`;
 const STEP_FORM = "Or use generate({ lowLock: true }).";
 
+type PlanSpec = number | null | readonly string[];
+
 /**
  * One catalog: the relations that exist and the planner's row estimate for
- * each (`null`: a plan line without one).
+ * each (`null`: a plan line without one; `string[]`: custom multi-row EXPLAIN).
  */
-function catalog(estimates: Readonly<Record<string, number | null>>) {
+function catalog(estimates: Readonly<Record<string, PlanSpec>>) {
   const asked: string[] = [];
   const executeRaw = <T>(sql: string, params?: unknown[]) => {
     asked.push(sql);
@@ -48,8 +50,14 @@ function catalog(estimates: Readonly<Record<string, number | null>>) {
       ? sql.slice("EXPLAIN SELECT 1 FROM ".length)
       : undefined;
     if (explained !== undefined) {
-      const rows = estimates[explained];
-      const size = rows === null ? "" : ` rows=${rows}`;
+      const spec = estimates[explained];
+      if (Array.isArray(spec)) {
+        return Promise.resolve({
+          rows: spec.map((line) => ({ "QUERY PLAN": line })) as T[],
+          rowCount: spec.length,
+        });
+      }
+      const size = spec === null ? "" : ` rows=${spec}`;
       return Promise.resolve({
         rows: [
           {
@@ -66,7 +74,7 @@ function catalog(estimates: Readonly<Record<string, number | null>>) {
 
 function preflight(
   program: readonly string[],
-  estimates: Readonly<Record<string, number | null>>,
+  estimates: Readonly<Record<string, PlanSpec>>,
   limits: Partial<ResolvedMigrationLimits> = {}
 ) {
   const driver = getMigrationDriver(pgEstateDriver("public"), undefined, {
@@ -192,5 +200,106 @@ describe("what the preflight admits", () => {
 
     await expect(run).resolves.toBe(false);
     expect(asked).toEqual([]);
+  });
+});
+
+describe("multi-row and sharded EXPLAIN plans (PlanetScale Neki)", () => {
+  it("reads the row estimate after a leading shard header line", async () => {
+    const { run } = preflight([FOREIGN_KEY], {
+      [ACCOUNTS]: [
+        "Shard shnk9bb5n1y144 (sh1)",
+        "  ->  Seq Scan on accounts  (cost=0.00..1.10 rows=10 width=4)",
+      ],
+    });
+    await expect(run).resolves.toBe(false);
+
+    const tooLarge = preflight(
+      [FOREIGN_KEY],
+      {
+        [ACCOUNTS]: [
+          "Shard shnk9bb5n1y144 (sh1)",
+          "  ->  Seq Scan on accounts  (cost=0.00..9999.00 rows=1500000 width=4)",
+        ],
+      },
+      { largeTableRows: 1_000_000 }
+    );
+    await expect(tooLarge.run).rejects.toMatchObject({
+      code: VibORMErrorCode.MIGRATION_INVALID_STATE,
+      message: expect.stringContaining(
+        `Blocked FOREIGN KEY validation on ${ACCOUNTS} (~1500000 rows > largeTableRows 1000000)`
+      ),
+    });
+  });
+
+  it("sums only top-level shard estimates without double-counting nested parallel scans", async () => {
+    const belowLimit = preflight(
+      [FOREIGN_KEY],
+      {
+        [ACCOUNTS]: [
+          "Shard shnk9bb5n1y144 (sh1)",
+          "  ->  Gather  (cost=0.00..100.00 rows=400000 width=4)",
+          "        ->  Parallel Seq Scan on accounts  (cost=0.00..50.00 rows=200000 width=4)",
+          "Shard shnk9bb5n1y144 (sh2)",
+          "  ->  Gather  (cost=0.00..110.00 rows=400000 width=4)",
+          "        ->  Parallel Seq Scan on accounts  (cost=0.00..55.00 rows=200000 width=4)",
+        ],
+      },
+      { largeTableRows: 1_000_000 }
+    );
+    await expect(belowLimit.run).resolves.toBe(false);
+
+    const aboveLimit = preflight(
+      [FOREIGN_KEY],
+      {
+        [ACCOUNTS]: [
+          "Shard shnk9bb5n1y144 (sh1)",
+          "  ->  Gather  (cost=0.00..100.00 rows=600000 width=4)",
+          "        ->  Parallel Seq Scan on accounts  (cost=0.00..50.00 rows=300000 width=4)",
+          "Shard shnk9bb5n1y144 (sh2)",
+          "  ->  Gather  (cost=0.00..110.00 rows=500000 width=4)",
+          "        ->  Parallel Seq Scan on accounts  (cost=0.00..55.00 rows=250000 width=4)",
+        ],
+      },
+      { largeTableRows: 1_000_000 }
+    );
+    await expect(aboveLimit.run).rejects.toMatchObject({
+      code: VibORMErrorCode.MIGRATION_INVALID_STATE,
+      message: expect.stringContaining(
+        `Blocked FOREIGN KEY validation on ${ACCOUNTS} (~1100000 rows > largeTableRows 1000000)`
+      ),
+    });
+  });
+
+  it("reads only the root row of a standard PostgreSQL Append plan", async () => {
+    const { run } = preflight(
+      [FOREIGN_KEY],
+      {
+        [ACCOUNTS]: [
+          "Append  (cost=0.00..40.00 rows=600000 width=4)",
+          "  ->  Seq Scan on accounts_p1  (cost=0.00..20.00 rows=300000 width=4)",
+          "  ->  Seq Scan on accounts_p2  (cost=0.00..20.00 rows=300000 width=4)",
+        ],
+      },
+      { largeTableRows: 1_000_000 }
+    );
+    await expect(run).resolves.toBe(false);
+  });
+
+  it("still fails closed when a sharded or empty plan reports no row estimate anywhere", async () => {
+    const shardOnly = preflight([FOREIGN_KEY], {
+      [ACCOUNTS]: ["Shard shnk9bb5n1y144 (sh1)"],
+    });
+    await expect(shardOnly.run).rejects.toMatchObject({
+      code: VibORMErrorCode.MIGRATION_INVALID_STATE,
+      message: expect.stringContaining(
+        `unestimated ("Shard shnk9bb5n1y144 (sh1)")`
+      ),
+    });
+
+    const empty = preflight([FOREIGN_KEY], { [ACCOUNTS]: [] });
+    await expect(empty.run).rejects.toMatchObject({
+      code: VibORMErrorCode.MIGRATION_INVALID_STATE,
+      message: expect.stringContaining('unestimated ("")'),
+    });
   });
 });

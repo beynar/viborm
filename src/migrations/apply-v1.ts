@@ -586,7 +586,12 @@ async function runForwardEdge(
           appendLedger(
             producer,
             command,
-            attempt.event("step-confirmed", effect, progress, failure)
+            attempt.event(
+              "step-confirmed",
+              progress.skipped ? "committed" : effect,
+              progress,
+              failure
+            )
           )
       : undefined,
     command.namespace,
@@ -932,8 +937,9 @@ function mayResume(
 
 /**
  * An unfinished edge apply resumes: one split at Neki's commit boundaries
- * whose first parts committed, or a stepwise one stopped at a step the server
- * refused whole.
+ * whose first parts committed, or a stepwise one whose next unconfirmed step
+ * can be decided safely (a proven step, an unannounced or server-refused
+ * opaque step, or all steps already confirmed).
  */
 interface Resume {
   readonly attempt: LedgerEventV1;
@@ -948,10 +954,12 @@ interface Resume {
  * `undefined`, on the first edge of the route apply selected, on PostgreSQL:
  * - a transactional edge split at Neki's commit boundaries: each committed
  *   part recorded its steps in its own transaction, so their prefix is exact;
- * - a stepwise edge whose next step the server refused whole, recorded as
- *   such (`execute-dispatch.ts`): that step left nothing, and the steps
- *   before it each recorded their commit. Any other stepwise stop — a lost
- *   connection, an outcome the server could not prove, a failed check —
+ * - a stepwise edge whose next unconfirmed step has no ambiguous opaque
+ *   dispatch in flight: a proven step (re-checked via its postcheck/precheck),
+ *   an opaque step that was never announced or whose announcement was answered
+ *   by a recorded server refusal, or an attempt whose steps all committed
+ *   before destination proof/marker commit. An announced opaque step with no
+ *   recorded refusal (a lost connection mid-opaque-SQL, `DO`, `CONCURRENTLY`)
  *   still blocks.
  * Either way the origin checks ran before the first step, against the
  * origin; the resumed steps run without them, against the confirmed prefix,
@@ -975,41 +983,41 @@ function resumableAttempt(
     transition.operations,
     blob
   );
-  const refused = new Set(
-    ledger.flatMap((event) =>
-      event.attemptId === attempt.attemptId &&
-      event.kind === "step-confirmed" &&
-      event.failure
-        ? [event.dispatchId]
-        : []
-    )
-  );
-  // Its progress events are matched to this edge by `remainingSteps`; a
-  // stepwise attempt that recorded no refusal blocks before they are read.
   if (
     attempt.toState !== to ||
-    attempt.transitionHash !== transition.transitionHash ||
-    (boundary === "stepwise" && refused.size === 0)
+    attempt.transitionHash !== transition.transitionHash
   ) {
     return;
   }
-  const remaining = remainingSteps(
-    ledger,
-    attempt,
-    {
-      direction: "forward",
-      estateHash: graph.estateHash,
-      fromState: from,
-      toState: to,
-      transitionHash: transition.transitionHash,
-      sqlHash: state.sqlHash,
-      operations: transition.operations,
-      boundary,
-    },
-    "Forward"
-  );
-  const next = remaining.operations[0]?.steps[0]?.execute.dispatchId;
-  if (boundary === "stepwise" && !(next && refused.has(next))) return;
+  let remaining: ReturnType<typeof remainingSteps>;
+  try {
+    remaining = remainingSteps(
+      ledger,
+      attempt,
+      {
+        direction: "forward",
+        estateHash: graph.estateHash,
+        fromState: from,
+        toState: to,
+        transitionHash: transition.transitionHash,
+        sqlHash: state.sqlHash,
+        operations: transition.operations,
+        boundary,
+      },
+      "Forward"
+    );
+  } catch (error) {
+    // An announced opaque stepwise step with no recorded refusal may have
+    // committed: apply refuses it as an unfinished attempt (V11016).
+    if (
+      boundary === "stepwise" &&
+      error instanceof MigrationError &&
+      error.code === VibORMErrorCode.MIGRATION_AMBIGUOUS_COMMIT
+    ) {
+      return;
+    }
+    throw error;
+  }
   return { attempt, ...remaining };
 }
 
