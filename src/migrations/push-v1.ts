@@ -186,7 +186,7 @@ export async function pushV1(
       await assertPushControlInterlock(pinned, command, plan);
       if (plan.destructive) {
         throw new MigrationError(
-          "Destructive or force-reset push requires exact preview consent. Call push({ dryRun: true }), review the plan, then pass its consent unchanged to push({ consent }).",
+          "Destructive or force-reset push requires consent from push({ dryRun: true }).",
           VibORMErrorCode.MIGRATION_CONSENT_REQUIRED,
           {
             meta: {
@@ -194,7 +194,7 @@ export async function pushV1(
               dialect: plan.target.dialect,
               expectedChecksum: plan.planHash,
               expectedStatementCount: plan.statements.length,
-              hint: "Review push({ dryRun: true }) and pass the returned consent unchanged to push({ consent }).",
+              hint: "Pass consent from push({ dryRun: true }) to push({ consent }).",
             },
           }
         );
@@ -354,7 +354,7 @@ async function attestFinalFingerprint(
   const expected = await fingerprintLive(plan.desiredSchema, command, producer);
   if (fingerprint !== expected) {
     throw new MigrationError(
-      `Push completed its statements but the final live fingerprint does not match the desired schema: ${JSON.stringify(await diff(finalSnapshot, plan.desiredSchema))}`,
+      `Push final live fingerprint drifted from desired schema: ${JSON.stringify(await diff(finalSnapshot, plan.desiredSchema))}`,
       VibORMErrorCode.MIGRATION_DRIFT,
       {
         meta: {
@@ -420,7 +420,7 @@ async function assertPushControlInterlock(
   }
   if (plan.operations.length > 0 || plan.mode === "force-reset") {
     throw new MigrationError(
-      "Non-empty push against a migration marker is refused; use generate/apply or history-aware reset",
+      "Non-empty push against migration marker refused; use generate/apply or reset.",
       VibORMErrorCode.MIGRATION_INVALID_STATE,
       { meta: { planHash: plan.planHash } }
     );
@@ -430,7 +430,7 @@ async function assertPushControlInterlock(
     plan.sourceFingerprint !== plan.desiredFingerprint
   ) {
     throw new MigrationError(
-      "A no-op push cannot prove agreement between the marker, live schema, and desired schema",
+      "No-op push drifted from marker/live/desired schema.",
       VibORMErrorCode.MIGRATION_DRIFT,
       {
         meta: {

@@ -1,5 +1,6 @@
 import type { VariantRelationState } from "@schema/relation";
-import v, { type V } from "@validation/primitives/v";
+import { literal } from "@validation/primitives/literal";
+import type { V } from "@validation/primitives/v";
 import {
   type ToOneMutationSchema,
   toOneMutationSchema,
@@ -20,12 +21,6 @@ type PolymorphicTargetedEntries<Getters> = PolymorphicCreateEntries<Getters> & {
   upsert: TaggedSchema<Getters, { create: "create"; update: "update" }>;
 };
 
-/**
- * Removal is a SLOT fact: only an optional membership may be emptied, so only there
- * do `delete` and `disconnect` exist as keys at all. `disconnect` stays a `true`
- * literal rather than a boolean — `false` is not an inactive spelling of a payload
- * that must carry exactly one intent, it is a value this verb never had.
- */
 type PolymorphicRemovalEntries<Getters> = {
   delete: TaggedSchema<Getters, Record<never, never>>;
   disconnect: V.Literal<true>;
@@ -59,25 +54,17 @@ export function polymorphicUpdateFactory<
   const tagged = taggedVerbs<State, Getters>(state, targetSchemas);
   const targetedEntries = {
     ...polymorphicSupplyEntries(tagged),
-    // `where` FILTERS the one connected record; the discriminator and the data
-    // are what the engine needs to address it at all.
     update: tagged.core({ where: "where", data: "update" }, ["data"]),
     upsert: tagged.core({ create: "create", update: "update" }),
   };
-  if (state.optional !== true) {
-    return toOneMutationSchema(
-      targetedEntries,
-      undefined,
-      false,
-      "exactlyOne"
-    ) as unknown as PolymorphicUpdateSchema<State, Getters>;
-  }
   return toOneMutationSchema(
-    {
-      ...targetedEntries,
-      delete: tagged.core({}),
-      disconnect: v.literal(true),
-    },
+    state.optional === true
+      ? {
+          ...targetedEntries,
+          delete: tagged.core({}),
+          disconnect: literal(true),
+        }
+      : targetedEntries,
     undefined,
     false,
     "exactlyOne"

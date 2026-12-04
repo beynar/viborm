@@ -54,7 +54,7 @@ const BETA: MigrationTarget = { dialect: "postgresql", namespace: "beta" };
 const MYSQL: MigrationTarget = { dialect: "mysql" };
 const SQLITE: MigrationTarget = { dialect: "sqlite" };
 
-const NO_ADAPTER_NAMESPACE = /exposes no adapter namespace/;
+const NO_ADAPTER_NAMESPACE = /has no adapter namespace/;
 
 describe("resolveMigrationEstate", () => {
   it("copies the adapter's schema into a frozen PostgreSQL target", () => {

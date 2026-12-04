@@ -23,7 +23,7 @@ describe("bulk insert row-shape planning", () => {
 
     await expect(
       client.$transaction([client.batchRow.createMany({ data: [] })])
-    ).rejects.toThrow("No data to insert");
+    ).rejects.toThrow("No data for createMany.");
   });
 
   test("mixed row shapes require an atomic substrate", async () => {
@@ -40,6 +40,6 @@ describe("bulk insert row-shape planning", () => {
           { id: 50, code: "explicit", label: "second" },
         ],
       })
-    ).rejects.toThrow("neither transactions nor atomic batch execution");
+    ).rejects.toThrow("lacks transactions and atomic batches.");
   });
 });

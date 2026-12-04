@@ -145,7 +145,7 @@ describe("model-object registration (plan §9.4 last bullet)", () => {
     hydrateSchemaNames({ alpha: shared });
 
     expect(() => hydrateSchemaNames({ beta: shared })).toThrow(
-      "one model object binds one schema key"
+      "Model 'alpha' cannot also register as 'beta'"
     );
     // The refusal happens in the preflight phase, BEFORE any registry write.
     expect(shared["~"].names.ts).toBe("alpha");
@@ -156,7 +156,7 @@ describe("model-object registration (plan §9.4 last bullet)", () => {
     const shared = s.model({ id: s.string().id(), name: s.string() });
 
     expect(() => hydrateSchemaNames({ alpha: shared, beta: shared })).toThrow(
-      "one model object binds one schema key"
+      "Model 'alpha' cannot also register as 'beta'"
     );
     expect(shared["~"].names.ts).toBeUndefined();
   });
@@ -193,7 +193,7 @@ describe("junction physical-name refusal position (ruling D7)", () => {
   it("refuses the owning endpoint's own FKEY name, once, at the gate", () => {
     const errors = validateSchema(build()).errors;
     expect(errors.map((issue) => issue.message)).toEqual([
-      `Generated junction fkey name '${TABLE}_${SOURCE_TOKEN}_fkey' is not a valid SQL identifier.`,
+      `Invalid junction fkey name '${TABLE}_${SOURCE_TOKEN}_fkey'`,
     ]);
     expect(errors.map((issue) => issue.code)).toEqual(["JT002"]);
   });

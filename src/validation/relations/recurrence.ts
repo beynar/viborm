@@ -6,9 +6,16 @@ import type {
 } from "@schema/relation/static-membership";
 import type { RelationState } from "@schema/relation/types";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
+import { boolean } from "../primitives/boolean";
 import { createSchema, fail, ok } from "../primitives/helpers";
+import { literal } from "../primitives/literal";
 import { validateInteger } from "../primitives/number";
-import v, { type V } from "../primitives/v";
+import { object } from "../primitives/object";
+import { optional } from "../primitives/optional";
+import { refused } from "../primitives/refused";
+import { coerce } from "../primitives/transform";
+import { union } from "../primitives/union";
+import type { V } from "../primitives/v";
 import type { ValidationResult, VibSchema } from "../types";
 import { isRecord } from "../value-guards";
 
@@ -116,88 +123,58 @@ type GraphFilterRecurrenceSchema = V.Schema<
 const DEFAULT_DEPTH = 100;
 const DEPTH_BOUNDS = Object.freeze({ minimum: 1, maximum: 1000 });
 
-// An integer inside 1..1000 is necessarily a positive safe integer.
 const depth = Object.assign(
   createSchema<number, number>("integer", (value) => {
     const integer = validateInteger(value);
     if (integer.issues) return integer;
-    return integer.value >= DEPTH_BOUNDS.minimum &&
-      integer.value <= DEPTH_BOUNDS.maximum
+    return integer.value >= 1 && integer.value <= 1000
       ? ok(integer.value)
-      : fail(
-          "recurse.depth must be a positive safe integer between 1 and 1000"
-        );
+      : fail("recurse.depth must be 1..1000");
   }),
   DEPTH_BOUNDS
 );
 
-const foreignKeyOptions = v.object({
-  depth: v.optional(v.union([depth, v.literal(false)])),
-  preventCycles: v.optional(
-    v.refused(
-      "preventCycles applies only to a junction graph; a foreign-key recursion rejects every cycle it reaches"
-    )
+const foreignKeyOptions = object({
+  depth: optional(union([depth, literal(false)])),
+  preventCycles: optional(
+    refused("preventCycles requires junction recursion.")
   ),
 });
 
-const boundedGraphOptions = v.object({
-  depth: v.optional(depth),
-  preventCycles: v.optional(v.boolean()),
+const boundedGraphOptions = object({
+  depth: optional(depth),
+  preventCycles: optional(boolean()),
 });
 
-const exhaustiveGraphOptions = v.object(
+const exhaustiveGraphOptions = object(
   {
-    depth: v.literal(false),
-    preventCycles: v.optional(v.literal(true)),
+    depth: literal(false),
+    preventCycles: optional(literal(true)),
   },
   { atLeast: ["depth"] }
 );
 
-/**
- * What a projection's bag adds to its filter twin: its own output budget
- * ({@link DEFAULT_MAX_OCCURRENCES}) and `fewRows`.
- */
 const PROJECTION_OPTIONS = {
-  maxOccurrences: v.optional(
+  maxOccurrences: optional(
     createSchema<number, number>("integer", (value) =>
       typeof value === "number" && Number.isSafeInteger(value) && value >= 1
         ? ok(value)
-        : fail("recurse.maxOccurrences must be a positive safe integer")
+        : fail("recurse.maxOccurrences must be >= 1")
     )
   ),
-  /**
-   * A fact of the data only the caller knows: each outer row's walk reaches
-   * few rows of its table (a document's folder chain). Each reached row is
-   * then read by its key in the projection's node reader, where PostgreSQL,
-   * guessing ten rows a level, may scan the whole table for every outer row
-   * to join them; on a walk that reaches most of its table, that one probe
-   * per row is slower than the join.
-   */
-  fewRows: v.optional(v.boolean()),
+  fewRows: optional(boolean()),
 };
 
-/**
- * A filter walk's author states that the rows its predicate holds of are
- * few, and so are the rows that reach them (the actor's memberships, and the
- * teams above them): where its walk is read in bodies a statement computes
- * over their whole tables, it may be computed once, from those rows back
- * ({@link Queries.sharingBodies}). The schema cannot say it: an indexed
- * column may hold one value in most rows.
- */
-const SELECTIVE = { selective: v.optional(v.boolean()) };
+const SELECTIVE = { selective: optional(boolean()) };
 
-/** A bag's options beside its depth and cycles: a projection's or a filter's. */
 type BagOptions = ProjectionOptions & { readonly selective?: boolean };
 
-/**
- * A spelled budget and a stated `fewRows` or selectivity travel with the bag;
- * unspelled, they stay absent.
- */
-const withOptions = (
-  recurrence: Pick<NormalizedRecurrence, "depth" | "cycles">,
-  options: BagOptions
+const normalizeRecurrence = (
+  cycles: NormalizedRecurrence["cycles"],
+  options: { readonly depth?: number | false } & BagOptions
 ): NormalizedRecurrence => ({
-  ...recurrence,
+  depth: options.depth ?? DEFAULT_DEPTH,
+  cycles,
   ...(options.maxOccurrences !== undefined && {
     maxOccurrences: options.maxOccurrences,
   }),
@@ -205,41 +182,11 @@ const withOptions = (
   ...(options.fewRows === true && { fewRows: true as const }),
 });
 
-/** The one normalization of a foreign-key bag: it rejects every cycle. */
-const normalizeForeignKey = (
-  options: { readonly depth?: number | false } & BagOptions
-): NormalizedRecurrence =>
-  withOptions(
-    { depth: options.depth ?? DEFAULT_DEPTH, cycles: "reject" },
-    options
-  );
+const trueWalk = (cycles: NormalizedRecurrence["cycles"]) =>
+  coerce(literal(true), () => ({ depth: DEFAULT_DEPTH, cycles }));
+const TRUE_FOREIGN_KEY = trueWalk("reject");
+const TRUE_GRAPH = trueWalk("prevent");
 
-/** The one normalization of a graph bag: prevention unless declined. */
-const normalizeGraph = (
-  options: {
-    readonly depth?: number | false;
-    readonly preventCycles?: boolean;
-  } & BagOptions
-): NormalizedRecurrence =>
-  withOptions(
-    {
-      depth: options.depth ?? DEFAULT_DEPTH,
-      cycles: options.preventCycles === false ? "allow" : "prevent",
-    },
-    options
-  );
-
-// `true` is the empty bag of its topology, by construction.
-const TRUE_FOREIGN_KEY = v.coerce(v.literal(true), () =>
-  normalizeForeignKey({})
-);
-const TRUE_GRAPH = v.coerce(v.literal(true), () => normalizeGraph({}));
-
-/**
- * The two placements of one recurrence language. A `select`/`include` node
- * bounds what it decodes; a `where` filter reads the closure as a set, decodes
- * no occurrence, and so takes no budget.
- */
 interface RecurrenceLanguages {
   readonly projection: {
     readonly foreignKey: ForeignKeyRecurrenceSchema;
@@ -251,42 +198,38 @@ interface RecurrenceLanguages {
   };
 }
 
+function buildLanguage(
+  extra: typeof PROJECTION_OPTIONS
+): RecurrenceLanguages["projection"];
+function buildLanguage(extra: typeof SELECTIVE): RecurrenceLanguages["filter"];
+function buildLanguage(extra: typeof PROJECTION_OPTIONS | typeof SELECTIVE) {
+  return {
+    foreignKey: union([
+      TRUE_FOREIGN_KEY,
+      coerce(foreignKeyOptions.extend(extra), (options) =>
+        normalizeRecurrence("reject", options)
+      ),
+    ]),
+    junction: union([
+      TRUE_GRAPH,
+      coerce(
+        union([
+          boundedGraphOptions.extend(extra),
+          exhaustiveGraphOptions.extend(extra),
+        ]),
+        (options) =>
+          normalizeRecurrence(
+            options.preventCycles === false ? "allow" : "prevent",
+            options
+          )
+      ),
+    ]),
+  };
+}
+
 const LANGUAGES: RecurrenceLanguages = {
-  projection: {
-    foreignKey: v.union([
-      TRUE_FOREIGN_KEY,
-      v.coerce(
-        foreignKeyOptions.extend(PROJECTION_OPTIONS),
-        normalizeForeignKey
-      ),
-    ]),
-    junction: v.union([
-      TRUE_GRAPH,
-      v.coerce(
-        v.union([
-          boundedGraphOptions.extend(PROJECTION_OPTIONS),
-          exhaustiveGraphOptions.extend(PROJECTION_OPTIONS),
-        ]),
-        normalizeGraph
-      ),
-    ]),
-  },
-  filter: {
-    foreignKey: v.union([
-      TRUE_FOREIGN_KEY,
-      v.coerce(foreignKeyOptions.extend(SELECTIVE), normalizeForeignKey),
-    ]),
-    junction: v.union([
-      TRUE_GRAPH,
-      v.coerce(
-        v.union([
-          boundedGraphOptions.extend(SELECTIVE),
-          exhaustiveGraphOptions.extend(SELECTIVE),
-        ]),
-        normalizeGraph
-      ),
-    ]),
-  },
+  projection: buildLanguage(PROJECTION_OPTIONS),
+  filter: buildLanguage(SELECTIVE),
 };
 
 /**
@@ -339,17 +282,18 @@ export function recurrenceSchema(
  * relation filter.
  */
 export const UNAVAILABLE_RECURRENCE =
-  "recurse is available only on an ordinary self relation (a foreign key or a junction, never variant storage) whose model has a complete primary key";
+  "recurse requires a self-relation with primary key.";
 
-export const unavailableRecurrence = () =>
-  v.optional(v.refused(UNAVAILABLE_RECURRENCE));
+const UNAVAILABLE_RECURRENCE_SCHEMA = optional(refused(UNAVAILABLE_RECURRENCE));
+
+export const unavailableRecurrence = () => UNAVAILABLE_RECURRENCE_SCHEMA;
 
 export type UnavailableRecurrenceSchema = ReturnType<
   typeof unavailableRecurrence
 >;
 
 export const unavailableRecursiveClause = (clause: string) =>
-  v.optional(v.refused(`${clause} cannot be combined with recurse`));
+  optional(refused(`${clause} invalid with recurse`));
 
 export type UnavailableRecursiveClauseSchema = ReturnType<
   typeof unavailableRecursiveClause

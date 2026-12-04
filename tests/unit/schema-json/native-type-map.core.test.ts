@@ -247,9 +247,7 @@ describe("the reader", () => {
   it("leaves an empty map to the factory's refusal, located at the field", () => {
     const error = refusal(withProbe({ type: "string", nativeByDialect: {} }));
     expect(issues(error)).toEqual(["[J010] /models/user/fields/probe"]);
-    expect(error.issues[0]?.message).toContain(
-      "A native-type map names at least one dialect"
-    );
+    expect(error.issues[0]?.message).toContain("Native-type map is empty");
   });
 
   it("refuses a map on the two scalars without a native type", () => {

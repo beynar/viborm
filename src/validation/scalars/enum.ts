@@ -1,8 +1,12 @@
 import type { ScalarState } from "@schema/scalars/common";
 import type { EnumSchema, EnumValues } from "@validation/primitives/enum";
 import { lazyScalarSchemas } from "../lazy";
+import { enum_ } from "../primitives/enum";
+import { object } from "../primitives/object";
+import { comparisonOperand } from "../primitives/operand";
 import { valueNodeOr } from "../primitives/parameter";
-import v, { type V } from "../primitives/v";
+import { refused } from "../primitives/refused";
+import type { V } from "../primitives/v";
 import {
   buildSetUpdate,
   type ListFilterSchema,
@@ -80,16 +84,12 @@ type EnumListUpdateSchema<
  * portable ORM must not ship. `equals`/`not`/`in`/`notIn` are unaffected:
  * equality agrees everywhere.
  */
-const orderedEnumRefusal = (operator: string) =>
-  v.refused(
-    `Filter operation '${operator}' is not supported on an enum field: PostgreSQL orders enum values by their declaration order while MySQL and SQLite compare them as text, so the same query would answer differently per provider. Use 'equals'/'in', or model the field as a string or int if you need ordering.`
-  );
-
-const enumBase = <Values extends readonly string[]>(values: Values) =>
-  v.enum(values);
-
-const enumList = <Values extends readonly string[]>(values: Values) =>
-  v.enum(values, { array: true });
+const orderedEnumRefusals = Object.fromEntries(
+  ["lt", "lte", "gt", "gte"].map((op) => [
+    op,
+    refused(`Enum filter does not support '${op}'.`),
+  ])
+);
 
 const buildEnumFilterSchema = <
   S extends V.Schema,
@@ -99,50 +99,21 @@ const buildEnumFilterSchema = <
   schema: S,
   values: Values
 ): EnumFilterSchema<S, Values, C> => {
-  const list = enumList(values);
-  const operand = v.comparisonOperand("enum", schema);
-  const filter = v.object({
-    equals: operand,
-    in: valueNodeOr(list),
-    notIn: valueNodeOr(list),
-    lt: orderedEnumRefusal("lt"),
-    lte: orderedEnumRefusal("lte"),
-    gt: orderedEnumRefusal("gt"),
-    gte: orderedEnumRefusal("gte"),
-  });
+  const list = valueNodeOr(enum_(values, { array: true }));
+  const operand = comparisonOperand("enum", schema);
   return buildNegatableFilterSchema<
     EnumOperand<S, C>,
     EnumFilterBase<S, Values, C>
-  >(filter, operand);
+  >(
+    object({
+      equals: operand,
+      in: list,
+      notIn: list,
+      ...orderedEnumRefusals,
+    }) as never,
+    operand
+  );
 };
-
-const buildEnumListFilterSchema = <
-  S extends V.Schema,
-  Values extends readonly string[],
->(
-  schema: S,
-  values: Values
-): EnumListFilterSchema<S, Values> =>
-  listFilterFamily(
-    () => enumBase(values),
-    () => enumList(values)
-  )(schema);
-
-const buildEnumListUpdateSchema = <
-  S extends V.Schema,
-  Values extends readonly string[],
->(
-  schema: S,
-  values: Values
-): EnumListUpdateSchema<S, Values> =>
-  listUpdateFamily(
-    () => enumBase(values),
-    () => enumList(values)
-  )(schema);
-
-// =============================================================================
-// ENUM SCHEMA BUILDER
-// =============================================================================
 
 export interface EnumSchemas<
   Values extends readonly string[],
@@ -166,16 +137,18 @@ export const buildEnumSchema = <
   state: F
 ): EnumSchemas<EnumValues<F["base"]>, F, C> => {
   const values = (state.base as EnumSchema<EnumValues<F["base"]>>).values;
+  const member = () => enum_(values);
+  const list = () => enum_(values, { array: true });
   return lazyScalarSchemas<EnumSchemas<EnumValues<F["base"]>, F, C>>({
     base: state.base,
-    create: () => v.enum(values, state),
+    create: () => enum_(values, state),
     update: () =>
       (state.array
-        ? buildEnumListUpdateSchema(state.base, values)
+        ? listUpdateFamily(member, list)(state.base)
         : buildSetUpdate(state.base)) as never,
     filter: () =>
       (state.array
-        ? buildEnumListFilterSchema(state.base, values)
+        ? listFilterFamily(member, list)(state.base)
         : buildEnumFilterSchema(state.base, values)) as never,
   });
 };

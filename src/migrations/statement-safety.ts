@@ -77,90 +77,27 @@ import type { MigrationTarget } from "./types";
  * siblings need no entry of their own — `COMMIT PREPARED` and
  * `ROLLBACK PREPARED` already lead with a refused word.
  */
-const POSTGRES_TRANSACTION_LEADERS = new Set([
-  "ABORT",
-  "BEGIN",
-  "COMMIT",
-  "END",
-  "PREPARE TRANSACTION",
-  "RELEASE",
-  "ROLLBACK",
-  "SAVEPOINT",
-  "START",
-]);
+const wordSet = (words: string) => new Set(words.split(","));
 
-const MYSQL_TRANSACTION_LEADERS = new Set([
-  "BEGIN",
-  "COMMIT",
-  "LOCK",
-  "RELEASE",
-  "ROLLBACK",
-  "SAVEPOINT",
-  "START",
-  "UNLOCK",
-  "XA",
-]);
+const TRANSACTION_LEADERS: Record<ClassifiedDialect, ReadonlySet<string>> = {
+  postgresql: wordSet(
+    "ABORT,BEGIN,COMMIT,END,PREPARE TRANSACTION,RELEASE,ROLLBACK,SAVEPOINT,START"
+  ),
+  mysql: wordSet(
+    "BEGIN,COMMIT,LOCK,RELEASE,ROLLBACK,SAVEPOINT,START,UNLOCK,XA"
+  ),
+  sqlite: wordSet("BEGIN,COMMIT,END,RELEASE,ROLLBACK,SAVEPOINT"),
+};
 
-/** SQLite controls over the transaction boundary owned by the migration run. */
-const SQLITE_TRANSACTION_LEADERS = new Set([
-  "BEGIN",
-  "COMMIT",
-  "END",
-  "RELEASE",
-  "ROLLBACK",
-  "SAVEPOINT",
-]);
-
-/**
- * PostgreSQL's advisory-lock family, by prefix.
- *
- * A prefix rather than a list because the family is closed by naming
- * convention and open by variant: session and transaction scope, shared and
- * exclusive, blocking and `try_`. Enumerating them invites the one that is
- * missed.
- *
- * Being this wide is only safe because the prefix is read at a CALL and nowhere
- * else. `pg_advisory_notes` is a table an author may have kept for years, and
- * `pg_advisory_note` a column in it; the family's spelling makes neither of them
- * a function, and refusing them refused valid SQL over a resemblance.
- */
 const POSTGRES_ADVISORY_PREFIXES = ["PG_ADVISORY", "PG_TRY_ADVISORY"];
 
-/**
- * Words after which an identifier is the NAME of the object a statement
- * defines, never a function it calls — even with a `(` right behind it.
- *
- * `CREATE TABLE pg_advisory_notes (id INT)` opens a COLUMN list, and
- * `CREATE FUNCTION "pg_advisory_unlock_all"()` an argument declaration; neither
- * calls anything. These are the only words a `(`-followed identifier can sit
- * behind without being a call, and the two servers agree on them: neither has
- * an expression in which a called function's name follows the bare word TABLE,
- * VIEW, FUNCTION, PROCEDURE, AGGREGATE, or the EXISTS of `IF NOT EXISTS`.
- *
- * MySQL's inline index names — `UNIQUE KEY get_lock (id)` — are the one
- * definition this set does not reach, and `KEY`/`INDEX` stay out of it on
- * purpose: unlike the six above, each is also an ordinary column name, so the
- * set would start being reached from expressions and exempt what follows one.
- * A refused index name costs its author a rename; that exemption costs the
- * boundary.
- */
-const OBJECT_NAME_KEYWORDS = new Set([
-  "AGGREGATE",
-  "EXISTS",
-  "FUNCTION",
-  "PROCEDURE",
-  "TABLE",
-  "VIEW",
-]);
+const OBJECT_NAME_KEYWORDS = wordSet(
+  "AGGREGATE,EXISTS,FUNCTION,PROCEDURE,TABLE,VIEW"
+);
 
-/** MySQL's named-lock family: acquisition, release, and both probes. */
-const MYSQL_LOCK_FUNCTIONS = new Set([
-  "GET_LOCK",
-  "IS_FREE_LOCK",
-  "IS_USED_LOCK",
-  "RELEASE_ALL_LOCKS",
-  "RELEASE_LOCK",
-]);
+const MYSQL_LOCK_FUNCTIONS = wordSet(
+  "GET_LOCK,IS_FREE_LOCK,IS_USED_LOCK,RELEASE_ALL_LOCKS,RELEASE_LOCK"
+);
 
 /** The tag body of a PostgreSQL dollar quote: `$tag$`. */
 const DOLLAR_TAG_PART = /[A-Za-z0-9_]/;
@@ -215,70 +152,41 @@ const WORD_CHARACTERS: Record<
  * INT)`, which call nothing and are the author's to keep. `calls` is decided
  * once, by {@link callsArguments}, for bare and quoted identifiers alike.
  */
-type ScannedWord = {
-  /**
-   * The folded spelling. A bare word arrives uppercased, minus MySQL's system
-   * sigil; a called quoted identifier arrives in its own lowercase spelling,
-   * which is the only one that names a PostgreSQL built-in.
-   */
-  readonly text: string;
-  /** Whether an argument list opens behind it, in a position that may call. */
-  readonly calls: boolean;
-};
+type ScannedWord = readonly [text: string, calls: boolean];
 
-/**
- * What sits immediately in front of the cursor, whitespace and comments apart.
- *
- * `qualifier` is the `.` of a qualified name, and it is why the role of
- * `alpha.pg_advisory_notes` is decided by the word in front of `alpha`:
- * `CREATE TABLE` defines that name and `SELECT` calls it, and the qualifier
- * between them changes neither.
- */
 type PrecedingToken = "word" | "qualifier" | "other";
 
-/**
- * The EXECUTABLE bare words of an artifact chunk, grouped per statement.
- *
- * Grouping on the top-level `;` is load-bearing, not cosmetic: VibORM's
- * artifact parser splits on its own breakpoint marker, so ONE parsed chunk
- * routinely holds several SQL statements. A classifier that only looked at the
- * first word of the chunk would read `CREATE TABLE t; COMMIT;` as a `CREATE`
- * and let the `COMMIT` through — which is precisely the statement that ends the
- * transaction VibORM promised.
- *
- * Quoted identifiers are excluded rather than included WHEN THEY ARE NAMED: a
- * table or column the author quoted is a name, never a keyword, so
- * `CREATE TABLE "commit"` and a column named `` `get_lock` `` stay valid. Text
- * inside comments, single-quoted literals and PostgreSQL dollar-quoted bodies
- * is skipped for the same reason — it is data, not a statement.
- *
- * A quoted identifier the statement CALLS is the exception: quoting a
- * function's name does not stop PostgreSQL calling it, so
- * `pg_catalog."pg_advisory_unlock_all"()` frees the lock excluding every other
- * migration command while every word the scan retained says
- * `SELECT pg_catalog`. Which of the two a quoted run is comes from
- * {@link callsArguments}, the same owner that decides it for bare words.
- *
- * The dialect decides which runs are data. A MySQL executable comment is the
- * clearest case: its contents are not data at all, and the server runs them.
- */
 export function readExecutableStatements(
   sql: string,
   dialect: ClassifiedDialect
 ): string[][] {
   return scanStatements(sql, dialect).map((words) =>
-    words.map((word) => word.text)
+    words.map((word) => word[0])
   );
 }
 
-/**
- * The scan itself: executable words with the role their position gives them,
- * grouped per statement.
- *
- * {@link readExecutableStatements} is this without the roles, which is all the
- * enum-boundary question needs; {@link classifyOne} needs them, because a
- * spelling in a name position is not the call it refuses.
- */
+function skipCommentAt(
+  sql: string,
+  index: number,
+  dialect: ClassifiedDialect,
+  openExecutable: boolean
+): number {
+  const char = sql.charAt(index);
+  const next = sql.charAt(index + 1);
+  if (char === "-" && next === "-" && opensLineComment(sql, index, dialect)) {
+    return skipLine(sql, index);
+  }
+  if (dialect === "mysql" && char === "#") {
+    return skipLine(sql, index);
+  }
+  if (char === "/" && next === "*") {
+    return openExecutable && dialect === "mysql" && sql[index + 2] === "!"
+      ? openExecutableComment(sql, index)
+      : skipBlockComment(sql, index, dialect);
+  }
+  return -1;
+}
+
 function scanStatements(
   sql: string,
   dialect: ClassifiedDialect
@@ -288,41 +196,17 @@ function scanStatements(
   let words: ScannedWord[] = [];
   let index = 0;
   let preceding: PrecedingToken = "other";
-  /** The previous identifier RUN, whether or not the scan retained it. */
   let previousWord: string | undefined;
-  /** The word governing the identifier position the cursor stands in. */
   let governing: string | undefined;
-  /**
-   * The CASE … END depth inside an open PostgreSQL `BEGIN ATOMIC` body (a
-   * SQL function's, parsed when it is created): its `;` end its own
-   * statements, and its `END` closes it, so both stay in the one statement
-   * that creates the function.
-   */
   let atomic = 0;
 
   while (index < sql.length) {
+    const commentEnd = skipCommentAt(sql, index, dialect, true);
+    if (commentEnd >= 0) {
+      index = commentEnd;
+      continue;
+    }
     const char = sql.charAt(index);
-    const next = sql.charAt(index + 1);
-
-    if (char === "-" && next === "-" && opensLineComment(sql, index, dialect)) {
-      index = skipLine(sql, index);
-      continue;
-    }
-    // MySQL's second line-comment spelling. PostgreSQL has none: `#` is an
-    // operator character there, and skipping to end of line on it would blind
-    // the scan to whatever followed on that line.
-    if (dialect === "mysql" && char === "#") {
-      index = skipLine(sql, index);
-      continue;
-    }
-    if (char === "/" && next === "*") {
-      if (dialect === "mysql" && sql[index + 2] === "!") {
-        index = openExecutableComment(sql, index);
-        continue;
-      }
-      index = skipBlockComment(sql, index, dialect);
-      continue;
-    }
     if (char === "'" || char === '"' || char === "`") {
       const quoteEnd = skipQuoted(
         sql,
@@ -333,10 +217,8 @@ function scanStatements(
       governing = governingWord(preceding, previousWord, governing);
       const name = readQuotedIdentifier(sql, index, quoteEnd, char, dialect);
       if (name !== null && callsArguments(sql, quoteEnd, governing, dialect)) {
-        words.push({ text: name, calls: true });
+        words.push([name, true]);
       }
-      // A quoted run ends the reach of whatever governed it: nothing that
-      // follows a closing quote directly is the name of a defined object.
       preceding = "other";
       index = quoteEnd;
       continue;
@@ -373,20 +255,13 @@ function scanStatements(
         .slice(start, index)
         .toUpperCase()
         .replace(SYSTEM_VARIABLE_SIGIL, "");
-      // PostgreSQL's `E'…'` escape string. The `E` is the literal's prefix, not
-      // a bare word, and it is the ONE PostgreSQL string form where a backslash
-      // escapes the closing quote — reading it as a standard literal closes it
-      // early at `\'` and hides every statement up to the next quote.
       if (dialect === "postgresql" && text === "E" && sql[index] === "'") {
         index = skipQuoted(sql, index, "'", true);
         preceding = "other";
         continue;
       }
       governing = governingWord(preceding, previousWord, governing);
-      words.push({
-        text,
-        calls: callsArguments(sql, index, governing, dialect),
-      });
+      words.push([text, callsArguments(sql, index, governing, dialect)]);
       if (dialect === "postgresql") {
         if (atomic === 0 && text === "ATOMIC" && previousWord === "BEGIN")
           atomic = 1;
@@ -503,26 +378,13 @@ function callsArguments(
   }
   let cursor = end;
   while (cursor < sql.length) {
+    const commentEnd = skipCommentAt(sql, cursor, dialect, false);
+    if (commentEnd >= 0) {
+      cursor = commentEnd;
+      continue;
+    }
     const char = sql.charAt(cursor);
-    if (
-      char === "-" &&
-      sql[cursor + 1] === "-" &&
-      opensLineComment(sql, cursor, dialect)
-    ) {
-      cursor = skipLine(sql, cursor);
-      continue;
-    }
-    if (dialect === "mysql" && char === "#") {
-      cursor = skipLine(sql, cursor);
-      continue;
-    }
-    if (char === "/" && sql[cursor + 1] === "*") {
-      cursor = skipBlockComment(sql, cursor, dialect);
-      continue;
-    }
-    if (char.trim() !== "") {
-      return char === "(";
-    }
+    if (char.trim() !== "") return char === "(";
     cursor += 1;
   }
   return false;
@@ -698,9 +560,7 @@ function refuse(
   reason: string
 ): MigrationError {
   return new MigrationError(
-    `Migration "${artifact}" contains a statement VibORM cannot execute inside the boundary it publishes: ${reason}. ` +
-      `The offending statement begins "${statement.trim().slice(0, 80)}". ` +
-      "Manual migration SQL owns its object effects; VibORM refuses only the direct controls over its rollback scope, its migration lock, and its tracking boundary, so write the migration without them.",
+    `Migration "${artifact}" refused (${reason}): "${statement.trim().slice(0, 80)}".`,
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     { meta: { migrationName: artifact } }
   );
@@ -803,11 +663,7 @@ function scanSurreal(
 function assertSurrealStatementSafe(chunk: string, artifact: string): void {
   scanSurreal(chunk, (word, atStart, depth) => {
     if (atStart && depth === 0 && SURREAL_TRANSACTION_WORDS.has(word))
-      throw refuse(
-        artifact,
-        chunk,
-        `the transaction-control statement "${word}", which would end the transaction the command runs it in`
-      );
+      throw refuse(artifact, chunk, `transaction-control "${word}"`);
   });
 }
 
@@ -832,36 +688,23 @@ export function readSurrealStatements(chunk: string): string[][] {
  * whole trigger is the provider statement and its body controls stay inside it.
  */
 function isSqliteTrigger(first: readonly ScannedWord[] | undefined): boolean {
-  if (first?.[0]?.text !== "CREATE") {
-    return false;
-  }
-  const second = first[1]?.text;
+  if (first?.[0]?.[0] !== "CREATE") return false;
+  const second = first[1]?.[0];
   return (
     second === "TRIGGER" ||
     ((second === "TEMP" || second === "TEMPORARY") &&
-      first[2]?.text === "TRIGGER")
+      first[2]?.[0] === "TRIGGER")
   );
 }
 
-/**
- * The refusable leading phrase of one statement, or undefined.
- *
- * Two lookups, because an entry is one word or two and the longer one decides:
- * `COMMIT PREPARED 'g'` is refused for its `COMMIT`, `PREPARE TRANSACTION 'g'`
- * for the pair, and `PREPARE plan AS …` for neither. These are the statement's
- * EXECUTABLE words, so the pair is already case-folded and already free of
- * whatever whitespace or comment the author wrote between the two.
- */
 function leadingTransactionCommand(
   words: readonly ScannedWord[],
   leaders: ReadonlySet<string>
 ): string | undefined {
-  const first = words[0]?.text;
-  const second = words[1]?.text;
+  const first = words[0]?.[0];
+  const second = words[1]?.[0];
   const pair = second === undefined ? undefined : `${first} ${second}`;
-  if (pair !== undefined && leaders.has(pair)) {
-    return pair;
-  }
+  if (pair !== undefined && leaders.has(pair)) return pair;
   return first !== undefined && leaders.has(first) ? first : undefined;
 }
 
@@ -872,84 +715,47 @@ function classifyOne(
   dialect: ClassifiedDialect,
   artifact: string
 ): void {
-  // `scanStatements` keeps only statements with at least one word.
-  const leader = words[0]!.text;
-
-  if (dialect === "postgresql") {
-    const control = leadingTransactionCommand(
-      words,
-      POSTGRES_TRANSACTION_LEADERS
+  const leader = words[0]![0];
+  const control = leadingTransactionCommand(
+    words,
+    TRANSACTION_LEADERS[dialect]
+  );
+  if (control !== undefined) {
+    throw refuse(
+      artifact,
+      statement,
+      `${dialect === "mysql" ? "transaction/lock statement" : "transaction-control"} "${control}"`
     );
-    if (control !== undefined) {
-      throw refuse(
-        artifact,
-        statement,
-        `the transaction-control statement "${control}", which would end the transaction this migration runs inside`
-      );
-    }
-    // One fold reaches both forms the scan retains: a bare word arrives
-    // uppercased, and a called quoted identifier arrives in its own folded
-    // spelling, which is the only spelling that names the built-in.
+  }
+  if (dialect === "postgresql") {
     const advisory = words.find(
-      (word) =>
-        word.calls &&
+      ([text, calls]) =>
+        calls &&
         POSTGRES_ADVISORY_PREFIXES.some((prefix) =>
-          word.text.toUpperCase().startsWith(prefix)
+          text.toUpperCase().startsWith(prefix)
         )
     );
     if (advisory !== undefined) {
       throw refuse(
         artifact,
         statement,
-        `a call to "${advisory.text.toLowerCase()}", which would change the advisory-lock state this migration command holds`
+        `advisory-lock call "${advisory[0].toLowerCase()}"`
       );
     }
     return;
   }
-
-  if (dialect === "sqlite") {
-    const control = leadingTransactionCommand(
-      words,
-      SQLITE_TRANSACTION_LEADERS
-    );
-    if (control !== undefined) {
-      throw refuse(
-        artifact,
-        statement,
-        `the transaction-control statement "${control}", which would change the transaction boundary this migration runs inside`
-      );
-    }
-    return;
-  }
-
-  const control = leadingTransactionCommand(words, MYSQL_TRANSACTION_LEADERS);
-  if (control !== undefined) {
-    throw refuse(
-      artifact,
-      statement,
-      `the transaction- or table-lock statement "${control}", which would change the boundary this migration runs inside`
-    );
-  }
-  // `SET autocommit` reframes every following statement's commit boundary, and
-  // it is a SET, not a leader of its own — hence the word test. The scan folds
-  // `@@autocommit` to that same word and leaves `@autocommit` under its own
-  // name, so the setting is reached under both its spellings and the user
-  // variable under neither.
-  if (leader === "SET" && words.some((word) => word.text === "AUTOCOMMIT")) {
-    throw refuse(
-      artifact,
-      statement,
-      "a change to `autocommit`, which would change the commit boundary of every statement that follows"
-    );
+  if (dialect !== "mysql") return;
+  if (leader === "SET" && words.some(([text]) => text === "AUTOCOMMIT")) {
+    throw refuse(artifact, statement, "SET autocommit");
   }
   const named = words.find(
-    (word) => word.calls && MYSQL_LOCK_FUNCTIONS.has(word.text)
+    ([text, calls]) => calls && MYSQL_LOCK_FUNCTIONS.has(text)
   );
   if (named !== undefined) {
     throw refuse(
       artifact,
       statement,
-      `a call to "${named.text.toLowerCase()}", which would change the named-lock state this migration command holds`
+      `named-lock call "${named[0].toLowerCase()}"`
     );
   }
 }
@@ -984,16 +790,9 @@ export function needsEnumAdditionCommitBoundary(
   return false;
 }
 
-/** A PostgreSQL statement that changes the schema. */
-const SCHEMA_CHANGES = new Set(["ALTER", "COMMENT", "CREATE", "DROP"]);
-/**
- * Statements that are neither schema changes nor planned against the
- * committed schema on Neki: each ran there as on PostgreSQL after any schema
- * change of its own transaction (measured: see {@link catalogCommitBoundaries}).
- */
-const UNPLANNED = new Set(["GRANT", "SET", "TRUNCATE"]);
-/** A block, a procedure or a prepared statement: what it changes is not in its text. */
-const OPAQUE = new Set(["CALL", "DO", "EXECUTE"]);
+const SCHEMA_CHANGES = wordSet("ALTER,COMMENT,CREATE,DROP");
+const UNPLANNED = wordSet("GRANT,SET,TRUNCATE");
+const OPAQUE = wordSet("CALL,DO,EXECUTE");
 
 const NAME_START = /[A-Za-z_]/;
 const NAME_PART = /[A-Za-z0-9_$]/;

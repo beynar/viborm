@@ -484,7 +484,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
         increments[0]!.nullable)
     ) {
       throw new MigrationError(
-        `SQLite table "${table.name}" requires its AUTOINCREMENT column to be the sole non-null INTEGER primary key. Declare .id().autoIncrement() on that column.`,
+        `SQLite table "${table.name}" requires AUTOINCREMENT on the sole non-null INTEGER primary key.`,
         VibORMErrorCode.INVALID_INPUT,
         { meta: { table: table.name } }
       );
@@ -500,7 +500,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       sqliteGeoPointEncoding(operation.from) === "binary64" &&
       sqliteGeoPointEncoding(operation.to) === "legacy"
     ) {
-      return `Rollback cannot downgrade GeoPoint column "${operation.tableName}.${operation.columnName}" to its legacy CHECK without rounding coordinates. Author an explicit manual data transition.`;
+      return `Rollback cannot downgrade GeoPoint "${operation.tableName}.${operation.columnName}" to legacy CHECK; author manual transition.`;
     }
     return super.getIrreversibleRollbackReason(operation);
   }
@@ -595,9 +595,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     );
     if (lost.length > 0)
       throw new MigrationError(
-        `This migration rebuilds SQLite ${lost.map(({ table, dependent }) => `table "${table}", which ${dependent.type} "${dependent.name}" depends on`).join("; ")}. ` +
-          "A rebuild drops the table, which silently drops its triggers and breaks every view or trigger that reads it. " +
-          "The migration is refused before any statement runs, so the schema and data are unchanged. Drop them before this change (a SQL step earlier in the same migration path counts) and recreate them after it.",
+        `Cannot rebuild SQLite ${lost.map(({ table, dependent }) => `"${table}" (${dependent.type} "${dependent.name}")`).join("; ")}; drop dependents first.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         {
           meta: {
@@ -741,9 +739,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     // Validate that autoIncrement columns use INTEGER type
     if (column.autoIncrement && column.type.toUpperCase() !== "INTEGER") {
       throw new MigrationError(
-        "SQLite auto-increment requires INTEGER type. " +
-          `Column "${column.name}" has type "${column.type}" which is not compatible with auto-increment. ` +
-          "Note: SQLite auto-increment is implicit when using INTEGER PRIMARY KEY.",
+        `SQLite AUTOINCREMENT requires INTEGER; column "${column.name}" has "${column.type}".`,
         VibORMErrorCode.INVALID_INPUT,
         {
           meta: { column: column.name, type: column.type, autoIncrement: true },
@@ -889,8 +885,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       } else if (!col.nullable && col.default === undefined) {
         // New NOT NULL column without default - INSERT will fail
         throw new MigrationError(
-          `Cannot add NOT NULL column "${col.name}" without a default value during table recreation. ` +
-            "SQLite requires a default value or nullable column for table recreation.",
+          `Cannot add NOT NULL column "${col.name}" without default during table recreation.`,
           VibORMErrorCode.FEATURE_NOT_SUPPORTED
         );
       }
@@ -992,9 +987,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
             ? `${currentColumn?.type ?? "unknown"} storage`
             : `a fixed-decimal domain at ${describeDecimalDomain(currentColumn.decimal)}`;
         throw new MigrationError(
-          `The declared change to "${tableName}"."${sourceName}" would adopt ${sourceDomain} as a SQLite DateTime. ` +
-            "Only a declared DateTime or unmarked TEXT, INTEGER epoch-millisecond, or REAL Julian-day candidate can be converted exactly. " +
-            "The change is refused before any statement runs, so the schema and data stay unchanged. Use an explicit migration that validates and rewrites the source values.",
+          `Cannot adopt ${sourceDomain} on "${tableName}"."${sourceName}" as SQLite DateTime; use a manual migration.`,
           VibORMErrorCode.FEATURE_NOT_SUPPORTED,
           {
             meta: {
@@ -1040,9 +1033,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
         currentColumn?.type.toUpperCase() === "INTEGER";
       if (!adopting) {
         throw new MigrationError(
-          `The declared change to "${tableName}"."${sourceName}" would adopt unmarked ${currentColumn?.type ?? "unknown"} storage as a fixed-decimal ${targetKind}. ` +
-            "Only a scalar INTEGER has one exact descriptor-free meaning that can be rescaled into the target domain. TEXT and every list container carry no proven member scale, while other SQLite affinities can already have changed the stored value. " +
-            "The change is refused before any statement runs, so the schema and data stay unchanged. Use an explicit migration that validates and rewrites the source values.",
+          `Cannot adopt ${currentColumn?.type ?? "unknown"} on "${tableName}"."${sourceName}" as fixed-decimal ${targetKind}; only scalar INTEGER adopts automatically.`,
           VibORMErrorCode.FEATURE_NOT_SUPPORTED,
           {
             meta: {
@@ -1091,9 +1082,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       return `CASE WHEN ${source} IS NULL THEN NULL WHEN typeof(${source}) = 'integer' AND ${source} % ${factor} = 0 THEN ${source} / ${factor} ELSE ${SQLITE_ABORT} END`;
     }
     throw new MigrationError(
-      `The declared change to "${tableName}"."${sourceName}" would copy a fixed-decimal ${kind ?? "column"} at ${describeDecimalDomain(currentColumn.decimal)} into ${targetType} storage that declares no decimal domain. ` +
-        "SQLite stores the decimal as its scaled integer coefficient, and only a scalar copied into INTEGER storage can be descaled exactly. " +
-        "The change is refused before any statement runs, so the schema and data stay unchanged. Use an explicit migration that validates and rewrites the source values.",
+      `Cannot convert fixed-decimal ${kind ?? "column"} (${describeDecimalDomain(currentColumn.decimal)}) on "${tableName}"."${sourceName}" to ${targetType}; only scalar->INTEGER descales automatically.`,
       VibORMErrorCode.FEATURE_NOT_SUPPORTED,
       {
         meta: {
@@ -1211,9 +1200,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       return;
     }
     throw new MigrationError(
-      `Rebuilding "${tableName}"."${column.name}", ${description}, recreates the whole table, and the driver "${driver.driverName}" runs migrations without a transaction (D1 runs them as one native batch). ` +
-        "Without a transaction, `PRAGMA foreign_keys=OFF` cannot be proven before the rebuild drops a table that still has references, nor the drop rolled back — and a pragma that did not take raises on one referential action and silently deletes or nulls child rows on another. " +
-        "The change is refused before any statement runs, so the schema and its data are exactly as they were. Recreate the table without its references, or run the change on a driver with transactions.",
+      `Rebuilding "${tableName}"."${column.name}" (${description}) with relations on "${driver.driverName}" requires transactions.`,
       VibORMErrorCode.FEATURE_NOT_SUPPORTED,
       {
         meta: {

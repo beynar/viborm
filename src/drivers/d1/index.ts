@@ -28,6 +28,10 @@ import {
 } from "../driver";
 import { isVerbatimBatchQuery } from "../driver-batch-query-kind";
 import {
+  getBatchDiagnosticParameters,
+  normalizeStatementFailure,
+} from "../driver-instrumentation";
+import {
   assertNormalizedQueryResult,
   isNormalizedResultRow,
 } from "../normalized-result";
@@ -76,22 +80,11 @@ function convertD1Parameters(values: unknown[]): unknown[] {
   );
 }
 
-const ROW_PRODUCING_OPERATIONS = new Set([
-  "aggregate",
-  "count",
-  "create",
-  "createManyAndReturn",
-  "delete",
-  "deleteManyAndReturn",
-  "exist",
-  "findFirst",
-  "findMany",
-  "findUnique",
-  "groupBy",
-  "update",
-  "updateManyAndReturn",
-  "upsert",
-]);
+const ROW_PRODUCING_OPERATIONS = new Set(
+  "aggregate count create createManyAndReturn delete deleteManyAndReturn exist findFirst findMany findUnique groupBy update updateManyAndReturn upsert".split(
+    " "
+  )
+);
 
 function malformedD1Result(
   context: QueryExecutionContext,
@@ -99,7 +92,7 @@ function malformedD1Result(
 ): QueryError {
   const operation = context.operation ?? "execute";
   return new QueryError(
-    `Driver "d1" returned a malformed result payload for operation "${operation}": ${reason}.`,
+    `Driver "d1" malformed payload for "${operation}": ${reason}.`,
     { meta: { driver: "d1", ...context, operation } }
   );
 }
@@ -108,6 +101,7 @@ function assertD1BindingResult<T>(
   result: unknown,
   context: QueryExecutionContext
 ): asserts result is D1BindingResult<T> {
+  const m = isNormalizedResultRow(result) ? result.meta : undefined;
   if (
     !isNormalizedResultRow(result) ||
     result.success !== true ||
@@ -116,20 +110,12 @@ function assertD1BindingResult<T>(
         Array.isArray(result.results) &&
         result.results.every(isNormalizedResultRow)
       )) ||
-    !isNormalizedResultRow(result.meta) ||
-    typeof result.meta.changes !== "number" ||
-    !Number.isFinite(result.meta.changes) ||
-    !Number.isSafeInteger(result.meta.changes) ||
-    result.meta.changes < 0 ||
-    typeof result.meta.last_row_id !== "number" ||
-    !Number.isFinite(result.meta.last_row_id) ||
-    !Number.isInteger(result.meta.last_row_id)
-  ) {
-    throw malformedD1Result(
-      context,
-      "expected explicit object rows (or null), non-negative changes, and an integer last_row_id"
-    );
-  }
+    !isNormalizedResultRow(m) ||
+    !Number.isSafeInteger(m.changes) ||
+    (m.changes as number) < 0 ||
+    !Number.isInteger(m.last_row_id)
+  )
+    throw malformedD1Result(context, "invalid results/meta");
 }
 
 function normalizeD1Result<T>(
@@ -142,17 +128,11 @@ function normalizeD1Result<T>(
   assertD1BindingResult<T>(result, context);
   let rows: T[];
   if (result.results === null) {
-    const operationRequiresRows =
-      enforceOperationContract && ROW_PRODUCING_OPERATIONS.has(operation);
     if (
-      operationRequiresRows ||
+      (enforceOperationContract && ROW_PRODUCING_OPERATIONS.has(operation)) ||
       classifySQLiteStatementResult(sql) !== "no-rows"
-    ) {
-      throw malformedD1Result(
-        context,
-        "null results are not valid for a row-producing or unknown statement"
-      );
-    }
+    )
+      throw malformedD1Result(context, "null results");
     rows = [];
   } else {
     rows = result.results;
@@ -177,29 +157,111 @@ function normalizeD1Result<T>(
 // DRIVER IMPLEMENTATION
 // ============================================================
 
+function d1Surface(adapter: DatabaseAdapter): readonly unknown[] {
+  const { result } = adapter;
+  return [
+    adapter,
+    result,
+    result.parseField,
+    result.parseRelation,
+    result.parseResult,
+  ];
+}
+
+const d1Surfaces = new WeakMap<D1Driver, readonly unknown[]>();
+
+function isD1PositionalCandidate(driver: AnyDriver): boolean {
+  if (!(driver instanceof D1Driver)) return false;
+  const s = d1Surfaces.get(driver);
+  if (!s) return false;
+  const { adapter } = driver;
+  const { result } = adapter;
+  return (
+    Object.getPrototypeOf(driver) === D1Driver.prototype &&
+    driver._execute === d1ExecuteEntry &&
+    driver["execute"] === d1Execute &&
+    driver["executeTypedStatement"] === d1TypedStatement &&
+    driver.result === sqliteResultParser &&
+    driver.result.parseField === parseSQLiteField &&
+    driver.result.parseRelation === undefined &&
+    driver.result.parseResult === undefined &&
+    s[0] === adapter &&
+    s[1] === result &&
+    s[2] === result.parseField &&
+    s[3] === result.parseRelation &&
+    s[4] === result.parseResult
+  );
+}
+
+async function executeD1Statement<T>(
+  client: D1Database | D1DatabaseSession,
+  sql: string,
+  params: unknown[],
+  context: QueryExecutionContext
+): Promise<QueryResult<T>> {
+  const values = convertD1Parameters(params);
+  const result: unknown = await client
+    .prepare(sql)
+    .bind(...values)
+    .run<T>();
+  return normalizeD1Result<T>(result, sql, context, true);
+}
+
+function executeD1Positional(
+  driver: D1Driver,
+  query: Sql,
+  context: QueryExecutionContext
+): Promise<ProjectionExecutionResult> {
+  return driver["executeTypedStatement"](
+    query,
+    context,
+    async (
+      client,
+      sql,
+      params,
+      executionContext
+    ): Promise<ProjectionExecutionResult> => {
+      if (!isD1PositionalCandidate(driver)) {
+        const result = await driver["execute"]<unknown>(
+          client,
+          sql,
+          params,
+          executionContext
+        );
+        assertNormalizedQueryResult(result, {
+          provider: driver.driverName,
+          operation: executionContext.operation ?? "execute",
+        });
+        return { kind: "borrowed", result };
+      }
+      const values = convertD1Parameters(params);
+      const raw: unknown = await client
+        .prepare(sql)
+        .bind(...values)
+        .raw({ columnNames: true });
+      const [header, ...rows] = Array.isArray(raw) ? raw : [];
+      const columns = header ?? [];
+      if (
+        !(
+          Array.isArray(raw) &&
+          Array.isArray(columns) &&
+          columns.every((column: unknown) => typeof column === "string")
+        )
+      )
+        throw malformedD1Result(executionContext, "malformed positional rows");
+      assertPositionalRows(rows, columns, {
+        provider: driver.driverName,
+        operation: executionContext.operation ?? "execute",
+      });
+      return { kind: "positional", rows, columns };
+    }
+  );
+}
+
 export class D1Driver extends Driver<
   D1Database | D1DatabaseSession,
   D1Database | D1DatabaseSession
 > {
-  private static readonly canonicalExecuteEntry = D1Driver.prototype._execute;
-  private static readonly canonicalExecute = D1Driver.prototype.execute;
-  private static readonly canonicalTypedStatement =
-    D1Driver.prototype.executeTypedStatement;
-  private static readonly canonicalPositionalExecute =
-    D1Driver.prototype.executePositional;
-
-  // D1's authorizer refuses temporary objects (`SQLITE_AUTH`, the whole batch
-  // rejected), witnessed by `tests/providers/workers/d1.test.ts`. D1 compiles
-  // with an expression depth of 100 ("Expression tree is too large"):
-  // relation filters nest as derived tables and conjunctions as balanced
-  // trees (d1-permissions-verbs W-W3, W-W7). D1 refuses a statement over 100 KB: a
-  // relation body a statement repeats is stated once (d1-permissions-placement
-  // W-P10's update form), and a compound SELECT over 5 terms ("too many terms
-  // in compound SELECT", witnessed by d1-permissions-statement-budget W-K2f).
-  // D1 bounds no relations: it takes PostgreSQL's (256, Neki's) because
-  // below it walks kept in place serve a few rows faster (a take-10 read at
-  // 50x the permissions fixture: 0.6 ms, 5.2 ms as reaching sets), and above
-  // it the compact form keeps the largest reads well inside 100 KB.
   readonly adapter: DatabaseAdapter = new SQLiteAdapter({
     temporaryObjects: false,
     deepExpressions: false,
@@ -216,118 +278,22 @@ export class D1Driver extends Driver<
   /** Read-only: no foreign-key switch outside a batch, no migration lock. */
   readonly sqliteMigrationCapability = D1_MIGRATION_CAPABILITY;
 
-  private readonly driverOptions: D1DriverOptions;
-  private readonly canonicalAdapter = this.adapter;
-  private readonly canonicalAdapterResult = this.adapter.result;
-  private readonly canonicalAdapterParseField = this.adapter.result.parseField;
-  private readonly canonicalAdapterParseRelation =
-    this.adapter.result.parseRelation;
-  private readonly canonicalAdapterParseResult =
-    this.adapter.result.parseResult;
+  private readonly _o: D1DriverOptions;
 
   constructor(options: D1DriverOptions) {
     super("sqlite", "d1");
-    this.driverOptions = options;
-    // D1 database is passed directly from Worker environment
+    this._o = options;
     this.client = options.database;
+    d1Surfaces.set(this, d1Surface(this.adapter));
     registerPositionalResultDriver(
       this,
-      (query, context) => this.executePositional(query, context),
-      D1Driver.isPositionalCandidate
-    );
-  }
-
-  /**
-   * A collection read as positional rows: D1's `raw({ columnNames: true })`
-   * names the columns once instead of materializing every column name on
-   * every row, which is the larger share of a read's CPU in a Worker.
-   */
-  private executePositional(
-    query: Sql,
-    context: QueryExecutionContext
-  ): Promise<ProjectionExecutionResult> {
-    return this.executeTypedStatement(
-      query,
-      context,
-      async (
-        client,
-        sql,
-        params,
-        executionContext
-      ): Promise<ProjectionExecutionResult> => {
-        // Transforms and observers ran after admission and may have replaced
-        // an execution surface: decide again at dispatch, and let a replaced
-        // surface run as ordinary execution.
-        if (!D1Driver.isPositionalCandidate(this)) {
-          const result = await this.execute<unknown>(
-            client,
-            sql,
-            params,
-            executionContext
-          );
-          assertNormalizedQueryResult(result, {
-            provider: this.driverName,
-            operation: executionContext.operation ?? "execute",
-          });
-          return { kind: "borrowed", result };
-        }
-        const values = convertD1Parameters(params);
-        const raw: unknown = await client
-          .prepare(sql)
-          .bind(...values)
-          .raw({ columnNames: true });
-        const [header, ...rows] = Array.isArray(raw) ? raw : [];
-        const columns = header ?? [];
-        if (
-          !(
-            Array.isArray(raw) &&
-            Array.isArray(columns) &&
-            columns.every((column: unknown) => typeof column === "string")
-          )
-        )
-          throw malformedD1Result(
-            executionContext,
-            "the positional rows are malformed"
-          );
-        assertPositionalRows(rows, columns, {
-          provider: this.driverName,
-          operation: executionContext.operation ?? "execute",
-        });
-        return { kind: "positional", rows, columns };
-      }
-    );
-  }
-
-  /**
-   * Positional rows skip the keyed result surface and dispatch to the binding
-   * directly, so they are used only while both are the shipped ones: the stock
-   * parsers, and this driver's own execution entry, provider execute and typed
-   * statement lifecycle. Anything a caller replaced keeps keyed rows.
-   */
-  private static isPositionalCandidate(driver: AnyDriver): boolean {
-    if (!(driver instanceof D1Driver)) return false;
-    return (
-      Object.getPrototypeOf(driver) === D1Driver.prototype &&
-      driver._execute === D1Driver.canonicalExecuteEntry &&
-      driver.execute === D1Driver.canonicalExecute &&
-      driver.executeTypedStatement === D1Driver.canonicalTypedStatement &&
-      driver.executePositional === D1Driver.canonicalPositionalExecute &&
-      driver.result === sqliteResultParser &&
-      driver.result.parseField === parseSQLiteField &&
-      driver.result.parseRelation === undefined &&
-      driver.result.parseResult === undefined &&
-      driver.adapter === driver.canonicalAdapter &&
-      driver.adapter.result === driver.canonicalAdapterResult &&
-      driver.adapter.result.parseField === driver.canonicalAdapterParseField &&
-      driver.adapter.result.parseRelation ===
-        driver.canonicalAdapterParseRelation &&
-      driver.adapter.result.parseResult === driver.canonicalAdapterParseResult
+      (query, context) => executeD1Positional(this, query, context),
+      isD1PositionalCandidate
     );
   }
 
   protected async initClient(): Promise<D1Database | D1DatabaseSession> {
-    // D1 database binding is passed in constructor
-    return this.driverOptions.database;
+    return this._o.database;
   }
 
   protected async closeClient(
@@ -342,24 +308,12 @@ export class D1Driver extends Driver<
     params: unknown[],
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    return this.executeStatement<T>(
+    return executeD1Statement<T>(
       client,
       sql,
       params,
       context ?? { operation: "execute" }
     );
-  }
-
-  private async executeStatement<T>(
-    client: D1Database | D1DatabaseSession,
-    sql: string,
-    params: unknown[],
-    context: QueryExecutionContext
-  ): Promise<QueryResult<T>> {
-    const values = convertD1Parameters(params);
-    const stmt = client.prepare(sql).bind(...values);
-    const result: unknown = await stmt.run<T>();
-    return normalizeD1Result<T>(result, sql, context, true);
   }
 
   protected async executeRaw<T>(
@@ -368,8 +322,6 @@ export class D1Driver extends Driver<
     params: unknown[] | undefined,
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    // A typed statement was checked when it was built; a raw one's values
-    // are D1's binds as given, and its 100 is a hard limit.
     const values = params ?? [];
     assertStatementBindParameterCapacity(
       { values },
@@ -377,7 +329,7 @@ export class D1Driver extends Driver<
       this.maxBindParametersPerStatement,
       "raw statement"
     );
-    return await this.executeStatement<T>(
+    return executeD1Statement<T>(
       client,
       sql,
       values,
@@ -385,22 +337,14 @@ export class D1Driver extends Driver<
     );
   }
 
-  /**
-   * D1 bindings expose `batch()` and no callback transaction. There is no
-   * BEGIN to configure, no interactive body to time out, and no slot to wait
-   * for — every option is refused rather than quietly dropped.
-   */
   protected override transactionOptionSupport(): TransactionOptionSupport {
     return {
       isolationLevel: "unsupported",
-      isolationLevelReason:
-        "D1 bindings execute batches through batch(), which opens no transaction VibORM can set an isolation level on",
+      isolationLevelReason: "D1 batch has no configurable tx",
       timeout: false,
-      timeoutReason:
-        "D1 bindings run a batch as one provider call with no interactive body to interrupt",
+      timeoutReason: "D1 batch has no interactive body",
       maxWait: "unsupported",
-      maxWaitReason:
-        "D1 bindings submit the batch immediately with no connection to acquire",
+      maxWaitReason: "D1 batch has no connection wait",
     };
   }
 
@@ -425,7 +369,6 @@ export class D1Driver extends Driver<
     const statements: ReturnType<D1Database["prepare"]>[] = [];
     for (const query of queries) {
       const statementContext = query.context ?? batchContext;
-      // A raw member, unlike a typed one, was never checked against it.
       if (isVerbatimBatchQuery(query))
         assertStatementBindParameterCapacity(
           { values: query.params ?? [] },
@@ -437,17 +380,17 @@ export class D1Driver extends Driver<
         const values = query.params ? convertD1Parameters(query.params) : [];
         statements.push(client.prepare(query.sql).bind(...values));
       } catch (error) {
-        throw this.normalizeStatementFailure(
+        throw normalizeStatementFailure(
+          this,
           error,
           query.sql,
-          this.getBatchDiagnosticParameters(query),
+          getBatchDiagnosticParameters(query),
           statementContext,
           true
         );
       }
     }
 
-    // Execute all statements atomically
     const results: unknown = await client.batch<T>(statements);
     await committed?.();
 
@@ -455,19 +398,15 @@ export class D1Driver extends Driver<
       const actualResultCount = Array.isArray(results) ? results.length : 0;
       throw malformedD1Result(
         batchContext,
-        `expected ${queries.length} statement results but received ${actualResultCount}`
+        `expected ${queries.length} results, got ${actualResultCount}`
       );
     }
 
     const normalized: QueryResult<T>[] = [];
     for (let index = 0; index < results.length; index += 1) {
       const query = queries[index];
-      if (!query) {
-        throw malformedD1Result(
-          batchContext,
-          `missing statement metadata at batch result index ${index}`
-        );
-      }
+      if (!query)
+        throw malformedD1Result(batchContext, `missing query ${index}`);
       normalized.push(
         normalizeD1Result<T>(
           results[index],
@@ -480,6 +419,10 @@ export class D1Driver extends Driver<
     return normalized;
   }
 }
+
+const d1ExecuteEntry = D1Driver.prototype._execute;
+const d1Execute = D1Driver.prototype["execute"];
+const d1TypedStatement = D1Driver.prototype["executeTypedStatement"];
 
 // ============================================================
 // CONVENIENCE FUNCTION

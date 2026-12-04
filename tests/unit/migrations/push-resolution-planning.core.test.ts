@@ -189,7 +189,7 @@ describe("push planner ambiguity resolution", () => {
     await expect(
       planPush(client, driver, { resolve: () => undefined }, relations)
     ).rejects.toMatchObject({
-      message: `Unresolved ambiguous change: Table "account" → "profile" (rename or add+drop?)\nIf "account" is not this schema's table, set migrations.tables so push does not manage it; otherwise name the pair with change.rename() or change.addAndDrop().`,
+      message: `Unresolved ambiguous change: Table "account" → "profile" (rename or add+drop?)\nExclude "account" via migrations.tables or return change.rename() / change.addAndDrop().`,
     });
   });
 
@@ -223,7 +223,7 @@ describe("push planner ambiguity resolution", () => {
         labelledRelations
       )
     ).rejects.toMatchObject({
-      message: `Unresolved ambiguous change: Column "name" → "label" in table "profile" (rename or add+drop?)\nReturn change.rename() or change.addAndDrop() from the resolver.`,
+      message: `Unresolved ambiguous change: Column "name" → "label" in table "profile" (rename or add+drop?)\nReturn change.rename() or change.addAndDrop().`,
     });
   });
 

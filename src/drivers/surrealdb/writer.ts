@@ -999,8 +999,11 @@ export class SurrealWriter extends Writer {
         // The link that side holds takes the other row: the one it held goes.
         if (uniqueSide)
           statements.push(
-            sql`DELETE ${table} WHERE ${holds(edge[`${uniqueSide}Side`], pair[own])} AND !(${holds(
-              edge[uniqueSide === "source" ? "targetSide" : "sourceSide"],
+            sql`DELETE ${table} WHERE ${holds(
+              uniqueSide === "source" ? edge.sourceSide : edge.targetSide,
+              pair[own]
+            )} AND !(${holds(
+              uniqueSide === "source" ? edge.targetSide : edge.sourceSide,
               pair[1 - own]!
             )}) RETURN NONE`
           );

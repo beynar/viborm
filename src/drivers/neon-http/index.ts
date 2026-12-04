@@ -24,6 +24,10 @@ import type {
   NeonQueryFunction,
 } from "@neondatabase/serverless";
 import { Driver, type QueryExecutionContext } from "../driver";
+import {
+  getBatchDiagnosticParameters,
+  normalizeStatementFailure,
+} from "../driver-instrumentation";
 import { isNormalizedResultRow } from "../normalized-result";
 import {
   type BatchTransactionOptions,
@@ -97,7 +101,7 @@ function malformedNeonResult(
 ): QueryError {
   const operation = context.operation ?? "execute";
   return new QueryError(
-    `Driver "neon-http" returned a malformed result payload for operation "${operation}": ${reason}.`,
+    `Driver "neon-http" malformed result for "${operation}": ${reason}.`,
     { meta: { driver: "neon-http", ...context, operation } }
   );
 }
@@ -112,7 +116,6 @@ function assertNeonFullResult<T>(
     !Object.hasOwn(result, "rowCount") ||
     (result.rowCount !== null &&
       (typeof result.rowCount !== "number" ||
-        !Number.isFinite(result.rowCount) ||
         !Number.isSafeInteger(result.rowCount) ||
         result.rowCount < 0)) ||
     !Array.isArray(result.rows) ||
@@ -121,7 +124,7 @@ function assertNeonFullResult<T>(
   ) {
     throw malformedNeonResult(
       context,
-      "expected fullResults object with object rows and explicit rowCount"
+      "expected fullResults with object rows and rowCount"
     );
   }
 }
@@ -249,11 +252,9 @@ export class NeonHTTPDriver extends Driver<NeonQuery, NeonQuery> {
     return {
       isolationLevel: "provider",
       timeout: false,
-      timeoutReason:
-        "Neon HTTP runs a batch as one provider call with no interactive body to interrupt",
+      timeoutReason: "Neon HTTP batch has no interactive body",
       maxWait: "unsupported",
-      maxWaitReason:
-        "Neon HTTP submits the batch immediately with no connection to acquire",
+      maxWaitReason: "Neon HTTP batch has no connection wait",
     };
   }
 
@@ -285,10 +286,11 @@ export class NeonHTTPDriver extends Driver<NeonQuery, NeonQuery> {
             types: this.queryTypes,
           });
         } catch (error) {
-          throw this.normalizeStatementFailure(
+          throw normalizeStatementFailure(
+            this,
             error,
             query.sql,
-            this.getBatchDiagnosticParameters(query),
+            getBatchDiagnosticParameters(query),
             statementContext,
             true
           );

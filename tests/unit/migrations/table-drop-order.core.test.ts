@@ -492,7 +492,7 @@ describe("cycles", () => {
     expect(refusal).toHaveProperty(
       "message",
       expect.stringContaining(
-        'Tables "a_west", "b_east", "c_root" cannot be dropped in an order that satisfies their foreign keys: dropping "a_west" is refused by b_east(westId) -> a_west ON DELETE NO ACTION; dropping "b_east" is refused by a_west(eastId) -> b_east ON DELETE RESTRICT; dropping "c_root" is refused by b_east(rootId) -> c_root ON DELETE RESTRICT.'
+        'Cannot drop tables "a_west", "b_east", "c_root" in FK-safe order: dropping "a_west" is refused by b_east(westId) -> a_west ON DELETE NO ACTION; dropping "b_east" is refused by a_west(eastId) -> b_east ON DELETE RESTRICT; dropping "c_root" is refused by b_east(rootId) -> c_root ON DELETE RESTRICT.'
       )
     );
     expect(await storage.listStates()).toEqual(states);
@@ -605,7 +605,7 @@ describe("self-references", () => {
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       meta: { type: "cyclic-table-drop" },
       message: expect.stringContaining(
-        'Tables "a_node" cannot be dropped in an order that satisfies their foreign keys: dropping "a_node" is refused by a_node(parentId) -> a_node ON DELETE RESTRICT.'
+        'Cannot drop tables "a_node" in FK-safe order: dropping "a_node" is refused by a_node(parentId) -> a_node ON DELETE RESTRICT.'
       ),
     });
   });

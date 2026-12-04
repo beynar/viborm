@@ -245,7 +245,7 @@ describe("polymorphic definition rules", () => {
     const result = validateSchema({ post, owner });
     expect(codes(result)).toEqual(["P001"]);
     expect(result.errors[0]?.message).toBe(
-      "Target getter for variant 'video' of 'owner.subject' threw: target module missing"
+      "Target for variant 'video' of 'owner.subject' threw: target module missing"
     );
 
     let thrown: unknown;

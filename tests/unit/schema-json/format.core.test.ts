@@ -523,9 +523,7 @@ describe("a key is not a domain", () => {
           },
         },
       })
-    ).toThrow(
-      "An explicit generation choice belongs only to string identifier formats"
-    );
+    ).toThrow("`generate` boolean is only for string ID formats");
   });
 
   it("states a bare `.id()` as the key it is, with no generator node", () => {

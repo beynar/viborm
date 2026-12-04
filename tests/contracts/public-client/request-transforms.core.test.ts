@@ -287,7 +287,7 @@ describe("public request-transform integration", () => {
     const operation = client.entry.findUnique({ where: { id: "caller" } });
 
     expect(() => transactionOperation(operation).prepare()).toThrow(
-      "whereUnique requires at least one unique discriminator"
+      "whereUnique requires a unique key."
     );
   });
 

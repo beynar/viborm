@@ -152,9 +152,7 @@ describe("GeoArea validation boundary", () => {
   test("reads bounds and areas as ordinary records", () => {
     const bounds = { south: 0, west: 0, north: 1, east: 1 };
     const polygon = { outer: [point(0, 0), point(1, 0), point(1, 1)] };
-    const exactlyOne = [
-      { message: "Expected GeoArea with exactly one of bounds or polygon" },
-    ];
+    const exactlyOne = [{ message: "Expected bounds or polygon" }];
 
     expect(validateGeoArea({ bounds: { ...bounds, nort: 1 } }).issues).toEqual([
       { message: "Unknown key: nort", path: ["bounds", "nort"] },
@@ -177,7 +175,7 @@ describe("GeoArea validation boundary", () => {
     // Kept: an inverted rectangle would silently match nothing downstream.
     expect(validateGeoBounds({ ...bounds, south: 2 }).issues).toEqual([
       {
-        message: "GeoBounds south must be less than or equal to north",
+        message: "south > north",
         path: ["south"],
       },
     ]);
@@ -205,7 +203,7 @@ describe("GeoArea validation boundary", () => {
     // so the ring reads as empty and fails the vertex minimum.
     expect(validateGeoPolygon({ outer: inspectionTrap }).issues).toEqual([
       {
-        message: "A GeoPolygon ring needs at least 3 vertices",
+        message: "GeoPolygon ring needs >= 3 vertices",
         path: ["outer"],
       },
     ]);
@@ -234,7 +232,7 @@ describe("GeoArea validation boundary", () => {
 
   test("judges a short ring by its length before any vertex", () => {
     const shortRing = {
-      message: "A GeoPolygon ring needs at least 3 vertices",
+      message: "GeoPolygon ring needs >= 3 vertices",
       path: ["outer"],
     };
     expect(
@@ -306,7 +304,7 @@ describe("GeoArea validation boundary", () => {
 
   test("walks the ring shape before any geometry", () => {
     const square = [point(0, 0), point(4, 0), point(4, 4), point(0, 4)];
-    const vertices = "A GeoPolygon ring needs at least 3 vertices";
+    const vertices = "GeoPolygon ring needs >= 3 vertices";
 
     expect(validateGeoPolygon({ outer: [point(0, 0), point(1, 0)] })).toEqual({
       issues: [{ message: vertices, path: ["outer"] }],
@@ -339,12 +337,11 @@ describe("GeoArea validation boundary", () => {
    */
   const square = [point(0, 0), point(4, 0), point(4, 4), point(0, 4)];
   const wide = [point(0, 0), point(10, 0), point(10, 10), point(0, 10)];
-  const selfIntersect = "A GeoPolygon ring cannot self-intersect";
-  const zeroArea = "A GeoPolygon ring must have non-zero area";
-  const poleVertex = "A GeoPolygon ring cannot contain a pole";
-  const aroundPole = "A GeoPolygon cannot contain a pole";
-  const nearAntipode =
-    "A GeoPolygon edge cannot join vertices within 0.01 degrees of antipodal";
+  const selfIntersect = "GeoPolygon self-intersects";
+  const zeroArea = "GeoPolygon zero area ring";
+  const poleVertex = "GeoPolygon contains pole";
+  const aroundPole = "GeoPolygon contains pole";
+  const nearAntipode = "GeoPolygon antipodal edge";
   // A square `side` degrees on each side, from (longitude, latitude).
   const tiny = (longitude: number, latitude: number, side: number) => [
     point(longitude, latitude),
@@ -357,9 +354,8 @@ describe("GeoArea validation boundary", () => {
     ...[0, 48, 96, 144, -168, -120].map((longitude) => point(longitude, 70)),
     ...[-120, -168, 144, 96, 48, 0].map((longitude) => point(longitude, top)),
   ];
-  const holeOutside =
-    "A GeoPolygon hole must be strictly inside its outer ring";
-  const holesOverlap = "GeoPolygon holes cannot touch or overlap";
+  const holeOutside = "GeoPolygon hole outside ring";
+  const holesOverlap = "GeoPolygon holes overlap";
   // PostGIS reads an edge as a great-circle arc, MySQL within 0.0005 degrees
   // of it on this box (the ellipsoid's path): the south edge of this
   // box bows north to about latitude 40.105 at longitude 5, its north edge to

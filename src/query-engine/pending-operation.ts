@@ -12,7 +12,6 @@ import {
 import type { AdmittedArgs } from "@extensions/arguments";
 import type { CallOrigin } from "@extensions/origin";
 import type {
-  AroundHandlers,
   CallMode,
   PreparedModelQueryContext,
   WriteOutcomeRegistration,
@@ -217,7 +216,7 @@ export class PendingOperation<T>
       },
       executeCore: (operation, driver, notifications) =>
         operation.#execution.executeReserved(() =>
-          operation.#runCoreExecution(
+          operation.#run(
             driver,
             notifications?.committed,
             notifications?.mayHaveCommitted
@@ -229,15 +228,12 @@ export class PendingOperation<T>
       },
       executeWith: (operation, driver) => {
         const observation = operation.#engine.extensionChain?.observation;
-        if (observation === undefined) {
-          return operation.#execution.executeWith(driver, () =>
-            operation.#runCoreExecution(driver)
-          );
-        }
-        return operation.#execution.executeWith(driver, () =>
-          observation.run(operation.#unit(true), () =>
-            operation.#runCoreExecution(driver)
-          )
+        const exec = () => operation.#run(driver);
+        return operation.#execution.executeWith(
+          driver,
+          observation
+            ? () => observation.run(operation.#unit(true), exec)
+            : exec
         );
       },
       // One preparation answers both arms: the package this operation prepares
@@ -253,7 +249,7 @@ export class PendingOperation<T>
         const single = operation.#resolveSinglePackage();
         if (!single) {
           throw new QueryEngineError(
-            `Operation '${operation.#operation}' on model '${operation.#modelName}' publishes no single driver result to parse.`
+            `${operation.#modelName}.${operation.#operation} has no single result to parse.`
           );
         }
         return single.parseResult([raw]);
@@ -458,12 +454,8 @@ export class PendingOperation<T>
   #getPromise(): Promise<T> {
     return this.#execution.executeDefault(() => {
       const observation = this.#engine.extensionChain?.observation;
-      if (observation === undefined) {
-        return this.#finished(this.#runExecution());
-      }
-      return observation.run(this.#unit(true), () =>
-        this.#finished(this.#runExecution())
-      );
+      const exec = () => this.#finished(this.#runExecution());
+      return observation ? observation.run(this.#unit(true), exec) : exec();
     });
   }
 
@@ -491,116 +483,67 @@ export class PendingOperation<T>
 
   #runExecution(
     driverOverride?: AnyDriver,
-    committedWriteSegment?: CommittedWriteSegmentNotification,
-    writeMayBeVisible?: WriteMayBeVisibleNotification
+    committed?: CommittedWriteSegmentNotification,
+    mayHave?: WriteMayBeVisibleNotification
   ): Promise<T> {
-    return withOperationErrorContext(this.#attribution, () =>
-      this.#runAttributedExecution(
-        driverOverride,
-        committedWriteSegment,
-        writeMayBeVisible
-      )
-    );
-  }
-
-  #runAttributedExecution(
-    driverOverride?: AnyDriver,
-    committedWriteSegment?: CommittedWriteSegmentNotification,
-    writeMayBeVisible?: WriteMayBeVisibleNotification
-  ): Promise<T> {
-    const observerCommitted = this.#observationNotification("committed");
-    const observerMayHaveCommitted =
-      this.#observationNotification("may-have-committed");
-    const requestedOperation = this.#requested;
-    const handlers = this.#engine.extensionChain?.around?.handlers(
-      this.#modelName,
-      requestedOperation
-    );
-    if (
-      (handlers === undefined || handlers.length === 0) &&
-      this.#prepareWriteOutcomeRegistration === undefined
-    ) {
-      return this.#runCoreExecution(
-        driverOverride,
-        combineWriteNotifications(committedWriteSegment, observerCommitted),
-        combineWriteNotifications(writeMayBeVisible, observerMayHaveCommitted)
+    return withOperationErrorContext(this.#attribution, () => {
+      const obsCommitted = this.#observationNotification("committed");
+      const obsMayHave = this.#observationNotification("may-have-committed");
+      const handlers = this.#engine.extensionChain?.around?.handlers(
+        this.#modelName,
+        this.#requested
       );
-    }
-    return this.#runExtendedExecution(
-      handlers,
-      requestedOperation,
-      observerCommitted,
-      observerMayHaveCommitted,
-      driverOverride,
-      committedWriteSegment,
-      writeMayBeVisible
-    );
-  }
-
-  /** Query extensions and write-outcome registration, out of line. */
-  #runExtendedExecution(
-    handlers: AroundHandlers | undefined,
-    requestedOperation: string,
-    observerCommitted: (() => Promise<void>) | undefined,
-    observerMayHaveCommitted: (() => Promise<void>) | undefined,
-    driverOverride?: AnyDriver,
-    committedWriteSegment?: CommittedWriteSegmentNotification,
-    writeMayBeVisible?: WriteMayBeVisibleNotification
-  ): Promise<T> {
-    let preparedInput: Record<string, unknown>;
-    try {
-      preparedInput = this.#preparedInput();
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    const writeOutcomeRegistration = this.#resolveWriteOutcomeRegistration();
-    const coordination = this.#engine.extensionChain?.coordination;
-    if (
-      coordination === undefined ||
-      ((handlers === undefined || handlers.length === 0) &&
-        writeOutcomeRegistration === undefined)
-    ) {
-      return this.#runCoreExecution(
-        driverOverride,
-        combineWriteNotifications(committedWriteSegment, observerCommitted),
-        combineWriteNotifications(writeMayBeVisible, observerMayHaveCommitted)
-      );
-    }
-    const context =
-      handlers === undefined || handlers.length === 0
-        ? undefined
-        : this.#queryContext(
-            this.#engine.transaction ? "transaction" : "direct",
-            preparedInput
-          );
-    // Handlers come with `around` and a registration with the part that
-    // watches writes: each coordinates with what runs them.
-    return coordination.executePreparedQuery!<T, Record<string, unknown>>(
-      context,
-      handlers,
-      (notifications, driver) =>
-        this.#runCoreExecution(
+      const runCore = (
+        driver: AnyDriver | undefined,
+        extraC?: CommittedWriteSegmentNotification,
+        extraM?: WriteMayBeVisibleNotification
+      ) =>
+        this.#run(
           driver ?? driverOverride,
           combineWriteNotifications(
-            committedWriteSegment,
-            combineWriteNotifications(
-              notifications?.committed,
-              observerCommitted
-            )
+            committed,
+            combineWriteNotifications(extraC, obsCommitted)
           ),
           combineWriteNotifications(
-            writeMayBeVisible,
-            combineWriteNotifications(
-              notifications?.mayHaveCommitted,
-              observerMayHaveCommitted
-            )
+            mayHave,
+            combineWriteNotifications(extraM, obsMayHave)
           )
-        ),
-      !isReadOperation(requestedOperation),
-      this.#engine.transaction,
-      undefined,
-      writeOutcomeRegistration
-    );
+        );
+      if (
+        !handlers?.length &&
+        this.#prepareWriteOutcomeRegistration === undefined
+      )
+        return runCore(undefined);
+      let preparedInput: Record<string, unknown>;
+      try {
+        preparedInput = this.#preparedInput();
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      const registration = this.#resolveWriteOutcomeRegistration();
+      const coordination = this.#engine.extensionChain?.coordination;
+      if (!coordination || (!handlers?.length && registration === undefined))
+        return runCore(undefined);
+      return coordination.executePreparedQuery!<T, Record<string, unknown>>(
+        handlers?.length
+          ? this.#queryContext(
+              this.#engine.transaction ? "transaction" : "direct",
+              preparedInput
+            )
+          : undefined,
+        handlers,
+        (notifications, driver) =>
+          runCore(
+            driver,
+            notifications?.committed,
+            notifications?.mayHaveCommitted
+          ),
+        !isReadOperation(this.#requested),
+        this.#engine.transaction,
+        undefined,
+        registration
+      );
+    });
   }
 
   #observationNotification(
@@ -609,36 +552,17 @@ export class PendingOperation<T>
     if (
       this.#engine.transaction !== undefined ||
       this.#engine.extensionChain?.observation === undefined
-    ) {
+    )
       return undefined;
-    }
     return async () => {
       if (
         certainty === "committed" ||
         this.#observationCommitCertainty === undefined
-      ) {
+      )
         this.#observationCommitCertainty = certainty;
-      }
     };
   }
 
-  #runCoreExecution(
-    driverOverride?: AnyDriver,
-    committedWriteSegment?: CommittedWriteSegmentNotification,
-    writeMayBeVisible?: WriteMayBeVisibleNotification
-  ): Promise<T> {
-    return this.#run(driverOverride, committedWriteSegment, writeMayBeVisible);
-  }
-
-  /**
-   * Run this operation through the route. The driver an existing transaction or
-   * array owner supplied stays exactly the driver it supplied; this owner opens
-   * and closes no scope of its own, and retries nothing here. The engine's four
-   * bounded recoveries live inside the route (`raptor3/AGENTS.md`, "Which
-   * recovery REPLAYS and which RE-PLANS"); one of them reads `meta.raceable`
-   * off the failure to decide whether a premise may be answered by a second
-   * attempt.
-   */
   #run(
     driverOverride?: AnyDriver,
     committedWriteSegment?: CommittedWriteSegmentNotification,
@@ -650,67 +574,35 @@ export class PendingOperation<T>
     } catch (error) {
       return Promise.reject(error);
     }
-    // Below every per-call lifecycle step, outside any borrowed scope: a
-    // `findUnique` may share one read with the calls of the same tick.
-    // A read whose rows are kept (`codec`) is sent alone: a shared read's
-    // rows are not its own. Asked before the call is described to the batch:
-    // where the client shares none, nothing is made to describe it.
+    const run = () =>
+      routed.run({
+        committedWriteSegment,
+        context: this.#attribution,
+        driverOverride,
+        engineDriver: this.#engine.driver,
+        isWrite: !isReadOperation(this.#requested),
+        writeMayBeVisible,
+      }) as Promise<T>;
     if (
       this.#operation === "findUnique" &&
       driverOverride === undefined &&
       routed.seen === undefined &&
       sharesFindUnique(this.#engine)
-    )
-      return this.#runShared(routed, committedWriteSegment, writeMayBeVisible);
-    return this.#runRouted(
-      routed,
-      driverOverride,
-      committedWriteSegment,
-      writeMayBeVisible
-    );
-  }
-
-  #runRouted(
-    routed: PreparedOperation,
-    driverOverride?: AnyDriver,
-    committedWriteSegment?: CommittedWriteSegmentNotification,
-    writeMayBeVisible?: WriteMayBeVisibleNotification
-  ): Promise<T> {
-    return routed.run({
-      committedWriteSegment,
-      context: this.#attribution,
-      driverOverride,
-      engineDriver: this.#engine.driver,
-      isWrite: !isReadOperation(this.#requested),
-      writeMayBeVisible,
-    }) as Promise<T>;
-  }
-
-  /** A `findUnique` on a client that shares reads: in a batch, or alone where it joins none. */
-  #runShared(
-    routed: PreparedOperation,
-    committedWriteSegment?: CommittedWriteSegmentNotification,
-    writeMayBeVisible?: WriteMayBeVisibleNotification
-  ): Promise<T> {
-    const run = () =>
-      this.#runRouted(
+    ) {
+      const batched = batchFindUnique({
+        engine: this.#engine,
+        model: this.#model,
+        requested: this.#requested,
+        args: this.#resolveArgs(),
+        values: this.#inputPreparation?.values,
+        rows: () => this.#callRows(),
         routed,
-        undefined,
-        committedWriteSegment,
-        writeMayBeVisible
-      );
-    const batched = batchFindUnique({
-      engine: this.#engine,
-      model: this.#model,
-      requested: this.#requested,
-      args: this.#resolveArgs(),
-      values: this.#inputPreparation?.values,
-      rows: () => this.#callRows(),
-      routed,
-      context: this.#attribution,
-      run,
-    });
-    return batched === undefined ? run() : (batched as Promise<T>);
+        context: this.#attribution,
+        run,
+      });
+      if (batched !== undefined) return batched as Promise<T>;
+    }
+    return run();
   }
 
   getArgs(): Record<string, unknown> {

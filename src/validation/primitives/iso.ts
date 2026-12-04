@@ -10,7 +10,7 @@ import {
   isDateTimeInstant,
   isGregorianCalendarDate,
 } from "./datetime-values";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema, frozenFail, ok } from "./helpers";
 
 // =============================================================================
 // ISO Format Validators
@@ -26,12 +26,13 @@ const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 // ISO time regex: 10:30:00 or 10:30:00.000
 const ISO_TIME_REGEX = /^\d{2}:\d{2}:\d{2}(\.\d{1,3})?$/;
 
+const getDateTime = (value: Date) => Date.prototype.getTime.call(value);
+const toDateIso = (value: Date) => Date.prototype.toISOString.call(value);
+
 // Pre-computed errors
-const NOT_STRING_OR_DATE_ERROR = Object.freeze({
-  issues: Object.freeze([
-    Object.freeze({ message: "Expected string or Date" }),
-  ]),
-});
+const NOT_STRING_OR_DATE_ERROR = /* @__PURE__ */ frozenFail(
+  "Expected string or Date"
+);
 
 // =============================================================================
 // ISO Timestamp Schema
@@ -50,18 +51,12 @@ export interface IsoTimestampSchema<TInput = string | Date, TOutput = string>
 }
 
 // Pre-computed errors
-const INVALID_TIMESTAMP_FORMAT = Object.freeze({
-  issues: Object.freeze([
-    Object.freeze({
-      message: "Expected ISO timestamp format (YYYY-MM-DDTHH:mm:ss.sssZ)",
-    }),
-  ]),
-});
-const INVALID_TIMESTAMP_DATE = Object.freeze({
-  issues: Object.freeze([
-    Object.freeze({ message: "Invalid date in ISO timestamp" }),
-  ]),
-});
+const INVALID_TIMESTAMP_FORMAT = /* @__PURE__ */ frozenFail(
+  "Invalid ISO timestamp"
+);
+const INVALID_TIMESTAMP_DATE = /* @__PURE__ */ frozenFail(
+  "Invalid date in ISO timestamp"
+);
 
 /**
  * Validate ISO timestamp format.
@@ -70,11 +65,9 @@ const INVALID_TIMESTAMP_DATE = Object.freeze({
 function validateIsoTimestamp(value: unknown) {
   // Handle Date objects - convert to ISO string
   if (isDate(value)) {
-    const epochMilliseconds = Date.prototype.getTime.call(value);
-    if (!isDateTimeInstant(epochMilliseconds)) {
-      return INVALID_TIMESTAMP_DATE;
-    }
-    return ok(Date.prototype.toISOString.call(value));
+    return isDateTimeInstant(getDateTime(value))
+      ? ok(toDateIso(value))
+      : INVALID_TIMESTAMP_DATE;
   }
 
   if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
@@ -89,12 +82,22 @@ function validateIsoTimestamp(value: unknown) {
   if (
     !hasValidCalendarAndClock ||
     Number(match[7] ?? 0) > 23 ||
-    Number(match[8] ?? 0) > 59 ||
-    !isDateTimeInstant(Date.parse(value))
+    Number(match[8] ?? 0) > 59
   ) {
     return INVALID_TIMESTAMP_DATE;
   }
-  return ok(new Date(value).toISOString());
+  if (
+    value.length === 24 &&
+    value.charCodeAt(23) === 90 &&
+    value.charCodeAt(19) === 46
+  ) {
+    return ok(value);
+  }
+  const epoch = Date.parse(value);
+  if (!isDateTimeInstant(epoch)) {
+    return INVALID_TIMESTAMP_DATE;
+  }
+  return ok(new Date(epoch).toISOString());
 }
 
 /**
@@ -141,16 +144,10 @@ export interface IsoDateSchema<TInput = string | Date, TOutput = string>
 }
 
 // Pre-computed errors
-const INVALID_DATE_FORMAT = Object.freeze({
-  issues: Object.freeze([
-    Object.freeze({
-      message: "Expected ISO date format (YYYY-MM-DD)",
-    }),
-  ]),
-});
-const INVALID_DATE = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Invalid date" })]),
-});
+const INVALID_DATE_FORMAT = /* @__PURE__ */ frozenFail(
+  "Expected ISO date (YYYY-MM-DD)"
+);
+const INVALID_DATE = /* @__PURE__ */ frozenFail("Invalid date");
 
 /**
  * Validate ISO date format.
@@ -159,10 +156,9 @@ const INVALID_DATE = Object.freeze({
 function validateIsoDate(value: unknown) {
   // Handle Date objects - convert to ISO date string
   if (isDate(value)) {
-    if (!isDateTimeInstant(Date.prototype.getTime.call(value))) {
-      return INVALID_DATE;
-    }
-    return ok(Date.prototype.toISOString.call(value).slice(0, 10));
+    return isDateTimeInstant(getDateTime(value))
+      ? ok(toDateIso(value).slice(0, 10))
+      : INVALID_DATE;
   }
 
   if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
@@ -220,46 +216,28 @@ export interface IsoTimeSchema<TInput = string | Date, TOutput = string>
 }
 
 // Pre-computed errors
-const INVALID_TIME_FORMAT = Object.freeze({
-  issues: Object.freeze([
-    Object.freeze({
-      message: "Expected ISO time format (HH:mm:ss)",
-    }),
-  ]),
-});
-const INVALID_TIME = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Invalid time" })]),
-});
+const INVALID_TIME_FORMAT = /* @__PURE__ */ frozenFail(
+  "Expected ISO time (HH:mm:ss)"
+);
+const INVALID_TIME = /* @__PURE__ */ frozenFail("Invalid time");
 
-/**
- * Validate ISO time format.
- * Accepts Date objects and extracts the time portion (HH:mm:ss.sss).
- */
 function validateIsoTime(value: unknown) {
-  // Handle Date objects - extract time portion
   if (isDate(value)) {
-    if (Number.isNaN(Date.prototype.getTime.call(value))) return INVALID_TIME;
-    // Extract HH:mm:ss.sss from ISO string
-    const isoString = Date.prototype.toISOString.call(value);
-    const timePart = isoString.split("T")[1]!.replace("Z", "");
-    return ok(timePart);
+    return Number.isNaN(getDateTime(value))
+      ? INVALID_TIME
+      : ok(toDateIso(value).split("T")[1]!.slice(0, -1));
   }
 
   if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
   if (!ISO_TIME_REGEX.test(value)) return INVALID_TIME_FORMAT;
 
   const parts = value.split(":");
-  const hours = Number(parts[0]);
-  const minutes = Number(parts[1]);
-  const seconds = Math.trunc(Number(parts[2]));
-
   if (
-    hours < 0 ||
-    hours > 23 ||
-    minutes < 0 ||
-    minutes > 59 ||
-    seconds < 0 ||
-    seconds > 59
+    !isDateTimeClock(
+      Number(parts[0]),
+      Number(parts[1]),
+      Math.trunc(Number(parts[2]))
+    )
   ) {
     return INVALID_TIME;
   }

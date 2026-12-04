@@ -12,6 +12,7 @@ import {
   admitDecimal,
   canonicalDecimalText,
   type Decimal,
+  domainRefusal,
   fromCanonical,
   fromCoefficient,
   toCoefficient,
@@ -105,90 +106,19 @@ function decodeCoefficientText(
 // PROVIDER TEXT DECODE
 // =============================================================================
 
-/** Whether one UTF-16 code unit is an ASCII decimal digit. */
-function isDecimalDigit(code: number): boolean {
-  return code >= 48 && code <= 57;
-}
+/** Physical decimal text emitted by PostgreSQL/MySQL: optional minus, no leading zero, optional fraction. */
+const PROVIDER_TEXT_REGEX = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 
-/**
- * Validate and locate canonical physical decimal TEXT in one scan: an optional
- * minus, an integer part with no leading zero, and a fraction padded to the
- * column's scale — the spelling an adapter emits for `NUMERIC(p,s)` /
- * `DECIMAL(p,s)`. Narrower than the application grammar on purpose: a
- * spelling no adapter emits is a malformed row, not a number to guess at.
- *
- * Returns the canonical end offset (zero for normalized zero). The scan owns
- * scale and optional precision admission, so the field and SUM decoders never
- * reinterpret the spelling afterward.
- */
-function scanProviderText(
-  value: string,
+function decodeProviderText(
+  value: unknown,
   scale: number,
-  precision?: number
-): number | undefined {
-  const length = value.length;
-  if (length === 0) return undefined;
-
-  const negative = value.charCodeAt(0) === 45;
-  const integerStart = negative ? 1 : 0;
-  if (integerStart === length) return undefined;
-
-  let index = integerStart;
-  const first = value.charCodeAt(index);
-  const integerIsZero = first === 48;
-  if (integerIsZero) {
-    index++;
-    if (index < length && isDecimalDigit(value.charCodeAt(index))) {
-      return undefined;
-    }
-  } else {
-    if (first < 49 || first > 57) return undefined;
-    index++;
-    while (index < length && isDecimalDigit(value.charCodeAt(index))) index++;
-  }
-  const integerEnd = index;
-
-  let fractionStart = length;
-  let firstNonZeroFraction = -1;
-  let lastNonZeroFractionEnd = -1;
-  if (index < length) {
-    if (value.charCodeAt(index) !== 46) return undefined;
-    fractionStart = ++index;
-    if (index === length) return undefined;
-    for (; index < length; index++) {
-      const code = value.charCodeAt(index);
-      if (!isDecimalDigit(code)) return undefined;
-      if (code !== 48) {
-        if (firstNonZeroFraction < 0) {
-          firstNonZeroFraction = index - fractionStart;
-        }
-        lastNonZeroFractionEnd = index + 1;
-      }
-    }
-  }
-
-  const isZero = integerIsZero && firstNonZeroFraction < 0;
-  const fractionalDigits =
-    lastNonZeroFractionEnd < 0 ? 0 : lastNonZeroFractionEnd - fractionStart;
-  const coefficientDigits = integerIsZero
-    ? firstNonZeroFraction < 0
-      ? 0
-      : scale - firstNonZeroFraction
-    : integerEnd - integerStart + scale;
-  if (
-    fractionalDigits > scale ||
-    (precision !== undefined && coefficientDigits > precision)
-  ) {
-    return undefined;
-  }
-  if (isZero) return 0;
-  return fractionalDigits === 0 ? integerEnd : lastNonZeroFractionEnd;
-}
-
-/** Render one validated provider TEXT value as canonical private text. */
-function renderProviderText(text: string, end: number): string {
-  if (end === 0) return "0";
-  return end === text.length ? text : text.slice(0, end);
+  precision = Number.POSITIVE_INFINITY
+): string | undefined {
+  if (!(isString(value) && PROVIDER_TEXT_REGEX.test(value))) return undefined;
+  const canonical = admitDecimal(value)!;
+  return domainRefusal(canonical, precision, scale) === undefined
+    ? canonical
+    : undefined;
 }
 
 /**
@@ -205,15 +135,7 @@ export function decodeFieldScalar(
   text: unknown,
   descriptor: DecimalDescriptor
 ): string | undefined {
-  if (!isString(text)) return undefined;
-  const canonicalEnd = scanProviderText(
-    text,
-    descriptor.scale,
-    descriptor.precision
-  );
-  return canonicalEnd === undefined
-    ? undefined
-    : renderProviderText(text, canonicalEnd);
+  return decodeProviderText(text, descriptor.scale, descriptor.precision);
 }
 
 /**
@@ -226,11 +148,7 @@ export function decodeWidenedSum(
   value: unknown,
   scale: number
 ): string | undefined {
-  if (!isString(value)) return undefined;
-  const canonicalEnd = scanProviderText(value, scale);
-  return canonicalEnd === undefined
-    ? undefined
-    : renderProviderText(value, canonicalEnd);
+  return decodeProviderText(value, scale);
 }
 
 // =============================================================================
@@ -263,16 +181,28 @@ export function encodePhysicalDecimal(
   );
 }
 
-/** Construct one provider TEXT value after the shared grammar and domain scan. */
-function materializeProviderText(
+function decodePhysical(
   value: unknown,
   scale: number,
+  representation: DecimalPhysicalRepresentation,
+  precision?: number
+): string | undefined {
+  return representation === "text"
+    ? decodeProviderText(value, scale, precision)
+    : decodeCoefficientText(value, scale, precision);
+}
+
+function materializePhysical(
+  value: unknown,
+  scale: number,
+  representation: DecimalPhysicalRepresentation,
   precision?: number
 ): Decimal | undefined {
-  if (!isString(value)) return undefined;
-  const canonicalEnd = scanProviderText(value, scale, precision);
-  if (canonicalEnd === undefined) return undefined;
-  return fromCanonical(renderProviderText(value, canonicalEnd));
+  if (representation === "coefficient") {
+    return decodeCoefficient(value, scale, precision);
+  }
+  const canonical = decodeProviderText(value, scale, precision);
+  return canonical === undefined ? undefined : fromCanonical(canonical);
 }
 
 /**
@@ -283,25 +213,28 @@ export function decodePhysicalDecimal(
   descriptor: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): string | undefined {
-  return representation === "text"
-    ? decodeFieldScalar(value, descriptor)
-    : decodeCoefficientText(value, descriptor.scale, descriptor.precision);
+  return decodePhysical(
+    value,
+    descriptor.scale,
+    representation,
+    descriptor.precision
+  );
 }
 
 /**
- * Decode one ordinary scalar directly into its one fresh public Decimal: a
- * native decimal spelling through `renderProviderText` and the text seam, an
- * unscaled integer through the coefficient seam. Neither builds an
- * intermediate Decimal.
+ * Decode one ordinary scalar directly into its one fresh public Decimal.
  */
 export function materializePhysicalDecimal(
   value: unknown,
   descriptor: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): Decimal | undefined {
-  return representation === "text"
-    ? materializeProviderText(value, descriptor.scale, descriptor.precision)
-    : decodeCoefficient(value, descriptor.scale, descriptor.precision);
+  return materializePhysical(
+    value,
+    descriptor.scale,
+    representation,
+    descriptor.precision
+  );
 }
 
 /**
@@ -337,39 +270,28 @@ export function decodePhysicalDecimalList(
   descriptor: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): string[] | undefined {
-  let members: string[];
   if (representation === "coefficient") {
-    const decoded = decodeDecimalListContainer(
+    return decodeDecimalListContainer(
       value,
       descriptor.scale,
       descriptor.precision
     );
-    if (decoded === undefined) return undefined;
-    members = decoded;
-  } else {
-    // A supplied driver or result middleware can return a proxy rather than a
-    // provider's ordinary native array. Reflection over that value is the
-    // untrusted provider boundary: a revoked proxy, a hostile length getter, or
-    // an indexed trap is a malformed list, never an exception that escapes the
-    // result parser without its typed operation context.
-    try {
-      if (!Array.isArray(value)) return undefined;
-      const length = value.length;
-      if (!Number.isSafeInteger(length) || length < 0) return undefined;
-      members = new Array<string>(length);
-      for (let index = 0; index < length; index++) {
-        if (!Object.hasOwn(value, index)) return undefined;
-        const canonical = decodeFieldScalar(value[index], descriptor);
-        if (canonical === undefined) return undefined;
-        members[index] = canonical;
-      }
-    } catch {
-      return undefined;
+  }
+  try {
+    if (!Array.isArray(value)) return undefined;
+    const length = value.length;
+    if (!Number.isSafeInteger(length) || length < 0) return undefined;
+    const members = new Array<string>(length);
+    for (let index = 0; index < length; index++) {
+      if (!Object.hasOwn(value, index)) return undefined;
+      const canonical = decodeFieldScalar(value[index], descriptor);
+      if (canonical === undefined) return undefined;
+      members[index] = canonical;
     }
     return members;
+  } catch {
+    return undefined;
   }
-
-  return members;
 }
 
 /**
@@ -381,9 +303,7 @@ export function decodePhysicalWidenedSum(
   descriptor: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): string | undefined {
-  return representation === "text"
-    ? decodeWidenedSum(value, descriptor.scale)
-    : decodeCoefficientText(value, descriptor.scale);
+  return decodePhysical(value, descriptor.scale, representation);
 }
 
 /** Decode one widened SUM directly into its one fresh public Decimal. */
@@ -392,9 +312,7 @@ export function materializePhysicalWidenedSum(
   descriptor: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): Decimal | undefined {
-  return representation === "text"
-    ? materializeProviderText(value, descriptor.scale)
-    : decodeCoefficient(value, descriptor.scale);
+  return materializePhysical(value, descriptor.scale, representation);
 }
 
 // =============================================================================
@@ -446,17 +364,14 @@ export function describeProviderLimitRefusal(
 ): string | undefined {
   const limit = PROVIDER_LIMITS[dialect];
   const { precision, scale } = descriptor;
-  const named = `precision ${precision}, scale ${scale}`;
-  if (precision > limit.precision) {
-    return `${named} exceeds this provider's maximum precision of ${limit.precision}`;
-  }
-  if (scale > limit.scale) {
-    return `${named} exceeds this provider's maximum scale of ${limit.scale}`;
-  }
-  if (limit.sum !== undefined && precision + scale > limit.sum) {
-    return `${named} needs precision + scale <= ${limit.sum} on this provider, which is what makes its one-statement exact multiply and divide representable`;
-  }
-  return undefined;
+  const named = describeDecimalDomain(descriptor);
+  return precision > limit.precision
+    ? `${named} exceeds max precision ${limit.precision}`
+    : scale > limit.scale
+      ? `${named} exceeds max scale ${limit.scale}`
+      : limit.sum !== undefined && precision + scale > limit.sum
+        ? `${named} requires precision + scale <= ${limit.sum}`
+        : undefined;
 }
 
 /**
@@ -472,12 +387,11 @@ export function describeProviderLimitRefusal(
  */
 export function decimalColumnType(
   dialect: DecimalDialect,
-  descriptor: DecimalDescriptor
+  { precision, scale }: DecimalDescriptor
 ): string {
-  const { precision, scale } = descriptor;
-  if (dialect === "pg") return `NUMERIC(${precision},${scale})`;
-  if (dialect === "mysql") return `DECIMAL(${precision},${scale})`;
-  return "INTEGER";
+  return dialect === "sqlite"
+    ? "INTEGER"
+    : `${dialect === "pg" ? "NUMERIC" : "DECIMAL"}(${precision},${scale})`;
 }
 
 /**
@@ -522,38 +436,18 @@ export function decimalListDefaultText(
   if (dialect !== "pg") {
     return encodeDecimalListContainer(canonicals, descriptor.scale);
   }
-  const members = new Array<string>(canonicals.length);
-  for (const [index, canonical] of canonicals.entries()) {
-    members[index] = decimalDefaultText("pg", canonical, descriptor);
-  }
-  return `{${members.join(",")}}`;
+  return `{${canonicals.map((c) => decimalDefaultText("pg", c, descriptor)).join(",")}}`;
 }
 
 // =============================================================================
 // THE JSON LIST CONTAINER
 // =============================================================================
 
-/**
- * The physical container for a decimal list on the JSON-backed providers:
- * a JSON array of unscaled coefficient STRINGS.
- *
- * Strings, never JSON numeric tokens — JavaScript and D1 both round integers
- * above 2^53, so a numeric token is a silently wrong member rather than a
- * bigger one.
- */
 export function encodeDecimalListContainer(
   canonicals: readonly string[],
   scale: number
 ): string {
-  const members = new Array<string>(canonicals.length);
-  for (const [index, canonical] of canonicals.entries()) {
-    members[index] = encodePhysicalDecimalAtScale(
-      canonical,
-      scale,
-      "coefficient"
-    );
-  }
-  return JSON.stringify(members);
+  return JSON.stringify(canonicals.map((c) => toCoefficient(c, scale)));
 }
 
 /**
@@ -603,9 +497,8 @@ export function readStoredDecimalDescriptor(
     precision <= 0 ||
     scale < 0 ||
     scale > precision
-  ) {
+  )
     return undefined;
-  }
   const descriptor = { precision, scale };
   return describeProviderLimitRefusal(dialect, descriptor) === undefined
     ? descriptor
@@ -613,12 +506,11 @@ export function readStoredDecimalDescriptor(
 }
 
 function readStoredDecimalInteger(value: unknown): number | undefined {
-  if (typeof value === "number") {
-    return Number.isSafeInteger(value) ? value : undefined;
-  }
-  if (typeof value !== "string" || !STORED_DECIMAL_INTEGER.test(value)) {
-    return undefined;
-  }
-  const parsed = Number(value);
+  const parsed =
+    typeof value === "number"
+      ? value
+      : isString(value) && STORED_DECIMAL_INTEGER.test(value)
+        ? +value
+        : Number.NaN;
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }

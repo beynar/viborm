@@ -62,7 +62,7 @@ describe("groupBy time step admission", () => {
     for (const column of ["montant", "statut", "jours"]) {
       expect(issue({ by: [{ [column]: "month" }] })).toEqual([
         {
-          message: `'${column}' is not a date or dateTime column.`,
+          message: `'${column}' is not date/dateTime.`,
           path: ["by", 0, column],
         },
       ]);
@@ -77,19 +77,17 @@ describe("groupBy time step admission", () => {
   test("refuses an object naming several columns, or none", () => {
     expect(issue({ by: [{ date: "month", jour: "year" }] })).toEqual([
       {
-        message: 'A time step names one column: { date: "month" }.',
+        message: "Time step requires one column.",
         path: ["by", 0, "jour"],
       },
     ]);
     expect(issue({ by: [{}] })?.[0]?.message).toContain(
-      'A time step names one column: { date: "month" }.'
+      "Time step requires one column."
     );
   });
 
   test("refuses a column named twice, in any spelling", () => {
-    const duplicate = [
-      { message: "GroupBy operation does not allow duplicate fields in 'by'" },
-    ];
+    const duplicate = [{ message: "Duplicate groupBy 'by' field." }];
     expect(issue({ by: ["date", { date: "month" }] })).toEqual(duplicate);
     expect(issue({ by: [{ date: "month" }, { date: "year" }] })).toEqual(
       duplicate
@@ -115,8 +113,7 @@ describe("groupBy time step admission", () => {
         String(timeZone)
       ).toEqual([
         {
-          message:
-            "'timeZone' takes an IANA name such as 'America/Montreal', not an offset or an abbreviation.",
+          message: "Invalid IANA timeZone.",
           path: ["timeZone"],
         },
       ]);
@@ -135,8 +132,7 @@ describe("groupBy time step admission", () => {
   test("refuses 'having' on a column grouped by a time step; aggregates over it stay", () => {
     const stepped = (path: PropertyKey[]) => [
       {
-        message:
-          "'having' cannot compare 'date', grouped by a time step; filter it in 'where'.",
+        message: "'having' cannot filter time-step 'date'.",
         path: ["having", ...path],
       },
     ];

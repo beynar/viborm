@@ -1,23 +1,32 @@
 import type { AnyModel } from "@schema/model";
 import type { DecimalListScalarKeys, StringKeyOf } from "@schema/model/helper";
 import type { ScalarState } from "@schema/scalars";
+import { array } from "../../primitives/array";
+import { boolean } from "../../primitives/boolean";
+import { enum_ } from "../../primitives/enum";
 import { lazyEntriesFromObject } from "../../primitives/from-object";
-import { entriesFromKeys } from "../../primitives/record";
-import v, { type V } from "../../primitives/v";
+import { patchValidate } from "../../primitives/helpers";
+import { number } from "../../primitives/number";
+import { object } from "../../primitives/object";
+import { noOperandExpression } from "../../primitives/operand";
+import { point } from "../../primitives/point";
+import { refused } from "../../primitives/refused";
+import { union } from "../../primitives/union";
+import type { V } from "../../primitives/v";
 import type { VibSchema } from "../../types";
 import type { ScalarSchemas } from "../index";
 
-const orderEnum = v.enum(["asc", "desc"]);
-const vectorDistanceMetricSchema = v.enum(["l2", "cosine"]);
+const orderEnum = enum_(["asc", "desc"]);
+const vectorDistanceMetricSchema = enum_(["l2", "cosine"]);
 const forbiddenOrderByKeySchema = (key: string): VibSchema<never, never> =>
-  v.refused(`OrderBy key '${key}' is not valid here.`);
+  refused(`OrderBy key '${key}' is not valid here.`);
 
-export const sortOrderSchema = v.union([
+export const sortOrderSchema = union([
   orderEnum,
-  v.object(
+  object(
     {
       sort: orderEnum,
-      nulls: v.enum(["first", "last"]),
+      nulls: enum_(["first", "last"]),
       _distance: forbiddenOrderByKeySchema("_distance"),
     },
     { atLeast: ["sort"] }
@@ -25,15 +34,14 @@ export const sortOrderSchema = v.union([
 ]);
 export type SortOrderSchema = typeof sortOrderSchema;
 
-export const vectorDistanceOrderSchema = v.object(
+export const vectorDistanceOrderSchema = object(
   {
-    _distance: v.object(
+    _distance: object(
       {
-        to: v.array(v.number()),
+        to: array(number()),
         metric: vectorDistanceMetricSchema,
         sort: orderEnum,
-        /** Nearest first, an index may answer: approximate, possibly short of `take`. */
-        approximate: v.boolean(),
+        approximate: boolean(),
       },
       { atLeast: ["to", "metric"] }
     ),
@@ -43,11 +51,11 @@ export const vectorDistanceOrderSchema = v.object(
   { atLeast: ["_distance"] }
 );
 
-export const pointDistanceOrderSchema = v.object(
+export const pointDistanceOrderSchema = object(
   {
-    _distance: v.object(
+    _distance: object(
       {
-        to: v.point(),
+        to: point(),
         sort: orderEnum,
       },
       { partial: false }
@@ -59,7 +67,7 @@ export const pointDistanceOrderSchema = v.object(
 );
 export type PointDistanceOrderSchema = typeof pointDistanceOrderSchema;
 
-export const vectorSortOrderSchema = v.union([
+export const vectorSortOrderSchema = union([
   sortOrderSchema,
   vectorDistanceOrderSchema,
 ]);
@@ -111,8 +119,8 @@ type NonVectorScalarKeys<M extends AnyModel> = Exclude<
 export const isOrderableScalarState = (state: ScalarState): boolean =>
   state.type !== "point" && (state.type !== "decimal" || state.array !== true);
 
-export const decimalListOrderByRefusalSchema = v.refused(
-  "A decimal list cannot be used for numeric ordering."
+export const decimalListOrderByRefusalSchema = refused(
+  "Decimal list cannot be ordered."
 );
 export type DecimalListOrderByRefusalSchema =
   typeof decimalListOrderByRefusalSchema;
@@ -153,70 +161,30 @@ export const getOrderBySchema = <
   model: M,
   fieldSchemas: F
 ): OrderBySchema<M, F> => {
-  const vectorScalarKeys: VectorScalarKeys<M>[] = [];
-  const pointScalarKeys: PointScalarKeys<M>[] = [];
-  const nonVectorScalarKeys: NonVectorScalarKeys<M>[] = [];
-  const decimalListScalarKeys: ModelDecimalListScalarKeys<M>[] = [];
-
-  const scalarKeys = Object.keys(
-    model["~"].state.scalars
-  ) as ModelScalarKey<M>[];
-
-  for (const fieldName of scalarKeys) {
-    if (isDecimalListScalarKey(model, fieldName)) {
-      decimalListScalarKeys.push(fieldName);
-      continue;
-    }
-    const scalar = model["~"].state.scalars[fieldName];
-    const state = scalar["~"].state;
-    if (state.type === "vector") {
-      vectorScalarKeys.push(fieldName as VectorScalarKeys<M>);
-      continue;
-    }
-    if (state.type === "point") {
-      pointScalarKeys.push(fieldName as PointScalarKeys<M>);
-      continue;
-    }
-    nonVectorScalarKeys.push(fieldName as NonVectorScalarKeys<M>);
+  const entries: Record<string, VibSchema<any, any>> = {};
+  const scalars = model["~"].state.scalars;
+  for (const fieldName of Object.keys(scalars) as ModelScalarKey<M>[]) {
+    const type = scalars[fieldName]["~"].state.type;
+    entries[fieldName] = isDecimalListScalarKey(model, fieldName)
+      ? decimalListOrderByRefusalSchema
+      : type === "vector"
+        ? vectorSortOrderSchema
+        : type === "point"
+          ? pointDistanceOrderSchema
+          : sortOrderSchema;
   }
 
-  const scalarEntries = entriesFromKeys<
-    NonVectorScalarKeys<M>[],
-    typeof sortOrderSchema
-  >(nonVectorScalarKeys, sortOrderSchema);
-  const vectorEntries = entriesFromKeys<
-    VectorScalarKeys<M>[],
-    typeof vectorSortOrderSchema
-  >(vectorScalarKeys, vectorSortOrderSchema);
-  const pointEntries = entriesFromKeys<
-    PointScalarKeys<M>[],
-    PointDistanceOrderSchema
-  >(pointScalarKeys, pointDistanceOrderSchema);
-  const decimalListEntries = entriesFromKeys<
-    ModelDecimalListScalarKeys<M>[],
-    DecimalListOrderByRefusalSchema
-  >(decimalListScalarKeys, decimalListOrderByRefusalSchema);
-
-  const relationEntries = lazyEntriesFromObject<F["relations"], "orderBy">(
-    fieldSchemas.relations,
-    "orderBy"
-  );
-  const polymorphicEntries = lazyEntriesFromObject<F["polymorphic"], "orderBy">(
-    fieldSchemas.polymorphic,
-    "orderBy"
-  );
-
-  const schema = v.object({
-    ...scalarEntries,
-    ...vectorEntries,
-    ...pointEntries,
-    ...decimalListEntries,
-    ...relationEntries,
-    ...polymorphicEntries,
-  });
-  // This fresh model-owned object retains entries/extend; only its validation
-  // closes the unsupported expression boundary before enum/union matching.
-  const closed = v.noOperandExpression(schema, "'orderBy'");
-  Reflect.set(schema["~standard"], "validate", closed["~standard"].validate);
-  return schema;
+  const schema = object({
+    ...entries,
+    ...lazyEntriesFromObject<F["relations"], "orderBy">(
+      fieldSchemas.relations,
+      "orderBy"
+    ),
+    ...lazyEntriesFromObject<F["polymorphic"], "orderBy">(
+      fieldSchemas.polymorphic,
+      "orderBy"
+    ),
+  }) as OrderBySchema<M, F>;
+  const closed = noOperandExpression(schema, "'orderBy'");
+  return patchValidate(schema, () => closed["~standard"].validate);
 };

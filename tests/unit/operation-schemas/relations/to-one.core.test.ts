@@ -489,9 +489,9 @@ describe("coverage low value", () => {
 
     expect(() =>
       getRelationsSchemas(anonymous, unreachableSchemas, new Map())
-    ).toThrow("does not describe 'model.parent'");
+    ).toThrow("Relation index missing 'model.parent'");
     expect(() =>
       getRelationsSchemas(named, unreachableSchemas, new Map())
-    ).toThrow("does not describe 'named.parent'");
+    ).toThrow("Relation index missing 'named.parent'");
   });
 });

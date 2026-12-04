@@ -105,7 +105,7 @@ describe("estate route boundaries", () => {
       )
     ).toMatchObject({
       code: VibORMErrorCode.MIGRATION_NOT_FOUND,
-      message: expect.stringContaining("No path exists"),
+      message: expect.stringContaining("No path from marker to target"),
     });
   });
 

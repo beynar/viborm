@@ -10,10 +10,11 @@ import type { Scalar } from "@schema/scalars";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
 import {
   entriesFromObject,
+  fromObject,
   lazyEntriesFromObject,
 } from "../../primitives/from-object";
-import type { ObjectSchema } from "../../primitives/object";
-import v, { type V } from "../../primitives/v";
+import { type ObjectSchema, object } from "../../primitives/object";
+import type { V } from "../../primitives/v";
 import type { ScalarSchemas } from "../index";
 
 // =============================================================================
@@ -134,7 +135,7 @@ export const getScalarCreate = <M extends AnyModel, F extends ScalarSchemas<M>>(
   }) as ModelRequiredScalarKeys<ModelStateOf<M>["shape"]>[];
   // `provides` shapes no input type, so it stays out of the options type below.
   const options = { atLeast: requiredScalars, provides: model["~"].names.ts };
-  return v.fromObject<
+  return fromObject<
     F["scalars"],
     "create",
     {
@@ -213,7 +214,7 @@ export function getBulkCreate<M extends AnyModel, F extends ScalarSchemas<M>>(
     F["polymorphic"],
     "createMany"
   >(fieldSchemas.polymorphic, "createMany");
-  return v.object(
+  return object(
     {
       ...scalarCreate,
       ...relationCreate,
@@ -227,9 +228,6 @@ export function getBulkCreate<M extends AnyModel, F extends ScalarSchemas<M>>(
   ) as unknown as BulkCreateSchema<M, F>;
 }
 
-/**
- * Build relation create schema - combines all relation create inputs
- */
 export type RelationCreateSchema<
   M extends AnyModel,
   F extends ScalarSchemas<M>,
@@ -240,10 +238,7 @@ export const getRelationCreate = <
 >(
   fieldSchemas: F
 ): RelationCreateSchema<M, F> => {
-  return v.fromObject<F["relations"], "create">(
-    fieldSchemas.relations,
-    "create"
-  );
+  return fromObject<F["relations"], "create">(fieldSchemas.relations, "create");
 };
 
 /**
@@ -391,7 +386,7 @@ export const getNestedScalarCreateWithOmittedRequiredKeys = <
     "create"
   );
 
-  return v.object(scalarCreate, {
+  return object(scalarCreate, {
     atLeast: requiredScalars,
   }) as unknown as NestedScalarCreateWithOmittedRequiredKeys<
     M,
@@ -450,7 +445,7 @@ export const getCreateSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
     "create"
   );
 
-  return v.object(
+  return object(
     {
       ...scalarCreate,
       ...relationCreate,

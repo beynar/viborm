@@ -17,6 +17,7 @@ import { installAdapterNamespace } from "../../adapter-namespace";
 import type { QueryParts } from "../../adapter-query-parts";
 import {
   type AdapterResultParser,
+  passThroughParseRelation,
   passThroughParseResult,
 } from "../../adapter-result-parser";
 import { createNamedConstraintIdentities } from "../../constraint-identity";
@@ -72,6 +73,7 @@ import {
   createStandardLiterals,
   createSubqueries,
   escapeLikeLiteral,
+  identitySql,
   stringifyJson,
 } from "../../shared/standard-sql";
 
@@ -201,35 +203,21 @@ const mysqlGuardedDecimalAssignment = (
   return sql`${column} = CASE WHEN ${mysqlStrictMode} THEN ${logical} WHEN ${column} IS NULL THEN NULL WHEN ${intermediateFits} THEN CASE WHEN ${coefficient} BETWEEN -${maximum} AND ${maximum} THEN ${logical} ELSE ${mysqlArithmeticFailure} END ELSE ${mysqlArithmeticFailure} END`;
 };
 
-const mysqlDecimalIncrement = (
+const mysqlDecimalDelta = (
   column: Sql,
   by: Sql,
-  descriptor: DecimalDescriptor
+  descriptor: DecimalDescriptor,
+  add: boolean
 ): Sql => {
   const current = mysqlCoefficient(column, descriptor);
   const operand = mysqlCoefficient(by, descriptor);
   const maximum = mysqlMaximumCoefficient(descriptor.precision);
-  const fits = sql`CASE WHEN ${operand} > 0 THEN ${current} <= ${maximum} - ${operand} WHEN ${operand} < 0 THEN ${current} >= -${maximum} - ${operand} ELSE TRUE END`;
+  const fits = add
+    ? sql`CASE WHEN ${operand} > 0 THEN ${current} <= ${maximum} - ${operand} WHEN ${operand} < 0 THEN ${current} >= -${maximum} - ${operand} ELSE TRUE END`
+    : sql`CASE WHEN ${operand} > 0 THEN ${current} >= -${maximum} + ${operand} WHEN ${operand} < 0 THEN ${current} <= ${maximum} + ${operand} ELSE TRUE END`;
   return mysqlGuardedDecimalAssignment(
     column,
-    sql`(${current} + ${operand})`,
-    descriptor,
-    fits
-  );
-};
-
-const mysqlDecimalDecrement = (
-  column: Sql,
-  by: Sql,
-  descriptor: DecimalDescriptor
-): Sql => {
-  const current = mysqlCoefficient(column, descriptor);
-  const operand = mysqlCoefficient(by, descriptor);
-  const maximum = mysqlMaximumCoefficient(descriptor.precision);
-  const fits = sql`CASE WHEN ${operand} > 0 THEN ${current} >= -${maximum} + ${operand} WHEN ${operand} < 0 THEN ${current} <= ${maximum} + ${operand} ELSE TRUE END`;
-  return mysqlGuardedDecimalAssignment(
-    column,
-    sql`(${current} - ${operand})`,
+    add ? sql`(${current} + ${operand})` : sql`(${current} - ${operand})`,
     descriptor,
     fits
   );
@@ -377,6 +365,14 @@ const inlineIntegerLiteral = (fragment: Sql): Sql => {
     : fragment;
 };
 
+const mysqlJsonArray = (items: Sql[]): Sql =>
+  items.length === 0
+    ? sql.raw`JSON_ARRAY()`
+    : sql`JSON_ARRAY(${sql.join(items, ", ")})`;
+
+const mysqlJsonExtract = (column: Sql, path: string[]): Sql =>
+  sql`JSON_EXTRACT(${column}, ${buildJsonPath(path)})`;
+
 const mysqlJsonObject = (pairs: [string, Sql][]): Sql => {
   if (pairs.length === 0) return sql.raw`JSON_OBJECT()`;
   const args = pairs.flatMap(([key, value]) => [sql`${key}`, value]);
@@ -386,6 +382,11 @@ const mysqlJsonObject = (pairs: [string, Sql][]): Sql => {
 /** The one JSON list container every MySQL list value crosses as. */
 const mysqlJsonListValue = (values: unknown[]): Sql =>
   sql`CAST(${stringifyJson(values)} AS JSON)`;
+
+const mysqlAssert =
+  (not: string) =>
+  (query: Sql): Sql =>
+    sql`SELECT CASE WHEN ${sql.raw(not)}EXISTS (${query}) THEN 1 ELSE JSON_EXTRACT('x', '$') END AS \`__viborm_assert__\``;
 
 export class MySQLAdapter implements DatabaseAdapter {
   /**
@@ -584,17 +585,14 @@ export class MySQLAdapter implements DatabaseAdapter {
 
   json = {
     equals: (left: Sql, right: Sql): Sql => sql`${left} = ${right}`,
-    number: (expression: Sql): Sql => expression,
+    number: identitySql,
     boolean: (condition: Sql): Sql =>
       sql`JSON_EXTRACT(CASE WHEN ${condition} THEN 'true' ELSE 'false' END, '$')`,
-    document: (expression: Sql): Sql => expression,
+    document: identitySql,
 
     object: mysqlJsonObject,
 
-    array: (items: Sql[]): Sql => {
-      if (items.length === 0) return sql.raw`JSON_ARRAY()`;
-      return sql`JSON_ARRAY(${sql.join(items, ", ")})`;
-    },
+    array: mysqlJsonArray,
 
     emptyArray: (): Sql => sql.raw`JSON_ARRAY()`,
 
@@ -605,29 +603,28 @@ export class MySQLAdapter implements DatabaseAdapter {
 
     // buildJsonPath quotes/escapes key segments and maps integer segments
     // to array indices; '$' alone extracts the document root
-    extract: (column: Sql, path: string[]): Sql =>
-      sql`JSON_EXTRACT(${column}, ${buildJsonPath(path)})`,
+    extract: mysqlJsonExtract,
 
     extractText: (column: Sql, path: string[]): Sql =>
-      sql`JSON_UNQUOTE(JSON_EXTRACT(${column}, ${buildJsonPath(path)}))`,
+      sql`JSON_UNQUOTE(${mysqlJsonExtract(column, path)})`,
 
     // JSON_TYPE spells numbers three ways depending on how the literal was
     // stored; anything else (including an absent path, where JSON_TYPE is
     // NULL) falls through the CASE to NULL
     numberAtPath: (column: Sql, path: string[]): Sql => {
-      const jsonPath = buildJsonPath(path);
-      return sql`(CASE WHEN JSON_TYPE(JSON_EXTRACT(${column}, ${jsonPath})) IN ('INTEGER', 'DOUBLE', 'DECIMAL') THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(${column}, ${jsonPath})) AS DOUBLE) END)`;
+      const ex = mysqlJsonExtract(column, path);
+      return sql`(CASE WHEN JSON_TYPE(${ex}) IN ('INTEGER', 'DOUBLE', 'DECIMAL') THEN CAST(JSON_UNQUOTE(${ex}) AS DOUBLE) END)`;
     },
 
     // CAST(... AS BINARY) yields VARBINARY, so < / > compare bytes instead of
     // the column's (case- and accent-insensitive by default) collation
     stringAtPath: (column: Sql, path: string[]): Sql => {
-      const jsonPath = buildJsonPath(path);
-      return sql`(CASE WHEN JSON_TYPE(JSON_EXTRACT(${column}, ${jsonPath})) = 'STRING' THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(${column}, ${jsonPath})) AS BINARY) END)`;
+      const ex = mysqlJsonExtract(column, path);
+      return sql`(CASE WHEN JSON_TYPE(${ex}) = 'STRING' THEN CAST(JSON_UNQUOTE(${ex}) AS BINARY) END)`;
     },
     foldableStringAtPath: (column: Sql, path: string[]): Sql => {
-      const jsonPath = buildJsonPath(path);
-      return sql`(CASE WHEN JSON_TYPE(JSON_EXTRACT(${column}, ${jsonPath})) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(${column}, ${jsonPath})) END)`;
+      const ex = mysqlJsonExtract(column, path);
+      return sql`(CASE WHEN JSON_TYPE(${ex}) = 'STRING' THEN JSON_UNQUOTE(${ex}) END)`;
     },
 
     contains: (target: Sql, value: Sql): Sql =>
@@ -642,10 +639,7 @@ export class MySQLAdapter implements DatabaseAdapter {
 
   arrays = {
     // MySQL uses JSON arrays
-    literal: (items: Sql[]): Sql => {
-      if (items.length === 0) return sql.raw`JSON_ARRAY()`;
-      return sql`JSON_ARRAY(${sql.join(items, ", ")})`;
-    },
+    literal: mysqlJsonArray,
 
     value: mysqlJsonListValue,
 
@@ -710,12 +704,12 @@ export class MySQLAdapter implements DatabaseAdapter {
 
     increment: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
       target?.decimal
-        ? mysqlDecimalIncrement(column, by, target.decimal)
+        ? mysqlDecimalDelta(column, by, target.decimal, true)
         : sql`${column} = ${column} + ${by}`,
 
     decrement: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
       target?.decimal
-        ? mysqlDecimalDecrement(column, by, target.decimal)
+        ? mysqlDecimalDelta(column, by, target.decimal, false)
         : sql`${column} = ${column} - ${by}`,
 
     // A decimal target rounds the product back to the field's scale; every
@@ -863,10 +857,8 @@ export class MySQLAdapter implements DatabaseAdapter {
   };
 
   assertions = {
-    exists: (query: Sql): Sql =>
-      sql`SELECT CASE WHEN EXISTS (${query}) THEN 1 ELSE JSON_EXTRACT('x', '$') END AS \`__viborm_assert__\``,
-    notExists: (query: Sql): Sql =>
-      sql`SELECT CASE WHEN NOT EXISTS (${query}) THEN 1 ELSE JSON_EXTRACT('x', '$') END AS \`__viborm_assert__\``,
+    exists: mysqlAssert(""),
+    notExists: mysqlAssert("NOT "),
   };
 
   joins = {
@@ -876,9 +868,7 @@ export class MySQLAdapter implements DatabaseAdapter {
     // RIGHT joins). Never silently downgrade to LEFT JOIN: that drops rows.
     // The query engine never calls this today.
     full: (_table: Sql, _condition: Sql): Sql => {
-      throw new Error(
-        "MySQL does not support FULL OUTER JOIN. Check adapter.capabilities.supportsFullOuterJoin before calling."
-      );
+      throw new Error("MySQL does not support FULL OUTER JOIN.");
     },
 
     // MySQL 8.0.14+ supports LATERAL
@@ -934,9 +924,9 @@ export class MySQLAdapter implements DatabaseAdapter {
   readonly geoPoint: GeoPointSql = (() => {
     const longitude = (point: Sql): Sql => sql`ST_Longitude(${point})`;
     const latitude = (point: Sql): Sql => sql`ST_Latitude(${point})`;
+    const geojson = (json: string): Sql =>
+      sql`ST_GeomFromGeoJSON(${json}, 1, 4326)`;
     return {
-      // EPSG:4326 is latitude-longitude in MySQL's SRS catalog. The explicit
-      // WKT option makes the two bound coordinates longitude-latitude instead.
       value: (pointLongitude, pointLatitude) =>
         sql`ST_GeomFromText(CONCAT('POINT(', ${pointLongitude}, ' ', ${pointLatitude}, ')'), 4326, 'axis-order=long-lat')`,
       longitude,
@@ -950,18 +940,13 @@ export class MySQLAdapter implements DatabaseAdapter {
           if (polygons.length === 0) return;
           return this.operators.or(
             ...polygons.map(
-              (polygon) =>
-                sql`MBRIntersects(${point}, ST_GeomFromGeoJSON(${polygon}, 1, 4326))`
+              (polygon) => sql`MBRIntersects(${point}, ${geojson(polygon)})`
             )
           );
         }
       ),
-      withinPolygon: (point, polygon) => {
-        const geography = sql`ST_GeomFromGeoJSON(${geoPolygonJson(
-          polygon
-        )}, 1, 4326)`;
-        return sql`ST_Intersects(${geography}, ${point})`;
-      },
+      withinPolygon: (point, polygon) =>
+        sql`ST_Intersects(${geojson(geoPolygonJson(polygon))}, ${point})`,
       distance: (left, right) =>
         sql`ST_Distance_Sphere(${left}, ${right}, ${GEO_POINT_EARTH_RADIUS_METERS})`,
     };
@@ -1007,11 +992,7 @@ export class MySQLAdapter implements DatabaseAdapter {
     // (`g4/rulings/o2/receipts/leg-probe-mysql.log`). A RESULT is the
     // decoder's, and D-28's chain ends there.
     parseResult: passThroughParseResult,
-
-    parseRelation: (
-      _value: unknown,
-      next: (value?: unknown) => unknown
-    ): unknown => next(),
+    parseRelation: passThroughParseRelation,
 
     parseField: (
       value: unknown,

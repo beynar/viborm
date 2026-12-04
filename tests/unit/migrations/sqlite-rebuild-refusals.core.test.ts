@@ -24,7 +24,8 @@ import { describe, expect, test } from "vitest";
 
 const ROWS = 10_000;
 const NAMES_ITEM_AUDIT = /"item_audit"/;
-const NAMES_RENAMED_VIEW = /table "item", which view "item_labels" depends on/;
+const NAMES_RENAMED_VIEW =
+  /Cannot rebuild SQLite "item" \(view "item_labels"\)/;
 const ITEM_AUDIT = `CREATE TRIGGER "item_audit" AFTER UPDATE ON "item" BEGIN INSERT INTO "audit" ("id", "message") VALUES (NEW."id" || '-' || random(), 'updated'); END`;
 
 type Change =
@@ -181,7 +182,7 @@ describe("SQLite recreation preflight", () => {
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringMatching(
         new RegExp(
-          `table "item", which (trigger|view) "${dependent}" depends on`
+          `Cannot rebuild SQLite "item" \\((trigger|view) "${dependent}"\\)`
         )
       ),
     });
@@ -236,7 +237,7 @@ describe("SQLite recreation preflight", () => {
       ],
     });
     await expect(reading.migrations.apply()).rejects.toThrow(
-      'table "order", which view "order_labels" depends on'
+      'Cannot rebuild SQLite "order" (view "order_labels")'
     );
     expect(await reading.labelRequired()).toBe(true);
   });

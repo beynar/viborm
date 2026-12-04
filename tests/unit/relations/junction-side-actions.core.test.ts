@@ -187,9 +187,7 @@ describe("refusals at the modifier (witness: wrong keys, missing side, setNull)"
       refusal(() =>
         relation().onUpdate({ source: "cascade", target: "cascade", both: 1 })
       ).issues[0]?.message
-    ).toBe(
-      "A junction 'onUpdate' map is a plain record naming exactly 'source' (the foreign key to the declaring model) and 'target' (the foreign key to its target model)"
-    );
+    ).toBe("'onUpdate' must be { source, target }");
   });
 
   it("refuses a map that omits a side, or names neither", () => {
@@ -213,7 +211,7 @@ describe("refusals at the modifier (witness: wrong keys, missing side, setNull)"
       refusal(() =>
         relation().onDelete({ source: "cascade", target: "setNull" })
       ).issues[0]?.message
-    ).toContain("'setNull' cannot null a membership-key member");
+    ).toContain("Invalid junction action");
   });
 
   it("refuses an explicit undefined side: stated is not omitted", () => {
@@ -236,16 +234,13 @@ describe("refusals at the modifier (witness: wrong keys, missing side, setNull)"
     for (const value of [new Sides(), inherited, ["cascade", "noAction"]]) {
       expect(refused(value)).toEqual({
         source: REFUSED("onDelete").source,
-        message:
-          "A junction 'onDelete' map is a plain record naming exactly 'source' (the foreign key to the declaring model) and 'target' (the foreign key to its target model)",
+        message: "'onDelete' must be { source, target }",
       });
     }
     // A non-object is read as the shorthand: it is told the action vocabulary.
     for (const value of [null, "CASCADE"]) {
       expect(refused(value).source).toEqual(REFUSED("onDelete").source);
-      expect(refused(value).message).toContain(
-        "A junction referential action must be one of 'cascade', 'restrict' or 'noAction'"
-      );
+      expect(refused(value).message).toContain("Invalid junction action");
     }
   });
 

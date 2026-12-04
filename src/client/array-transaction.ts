@@ -65,12 +65,7 @@ export function executeArrayTransaction(
   let snapshotFailure: unknown;
   try {
     const length = candidates.length;
-    if (
-      typeof length !== "number" ||
-      !Number.isInteger(length) ||
-      length < 0 ||
-      length > 0xff_ff_ff_ff
-    ) {
+    if (!Number.isInteger(length) || length < 0 || length > 0xff_ff_ff_ff) {
       throw new InvalidTransactionInputError();
     }
     const snapshot = new Array<unknown>(length);
@@ -140,13 +135,9 @@ function finishArrayResults(
     }
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1)
-      throw new AggregateError(
-        failures,
-        "Several array members failed after commit.",
-        {
-          cause: failures[0],
-        }
-      );
+      throw new AggregateError(failures, "Array members failed after commit.", {
+        cause: failures[0],
+      });
     return values;
   });
 }
@@ -450,21 +441,20 @@ export async function settleSlots(
     throw combineArrayFailures(failures[0], failures.slice(1));
 }
 
-/** The primary failure, with the distinct ones that settled beside it. */
 export function combineArrayFailures(
   primary: unknown,
   suppressed: readonly unknown[]
 ): unknown {
   const distinct = suppressed.filter((failure) => failure !== primary);
-  if (distinct.length === 0) return primary;
-  return new AggregateError(
-    [primary, ...distinct],
-    "Array transaction and operation post-work both failed.",
-    { cause: primary }
-  );
+  return distinct.length === 0
+    ? primary
+    : new AggregateError(
+        [primary, ...distinct],
+        "Array transaction and post-work failed.",
+        { cause: primary }
+      );
 }
 
-/** An error of viborm's own marked with the array's commit certainty. */
 function markCommitCertainty(
   error: unknown,
   certainty: WriteOutcome["certainty"]
@@ -478,14 +468,12 @@ export interface ArrayDeferred<Value> {
   readonly reject: (reason: unknown) => void;
 }
 
-/** A promise settled from outside; the first settlement holds. */
 export function createArrayDeferred<Value>(): ArrayDeferred<Value> {
-  // Promise executors run synchronously; TypeScript does not model that guarantee.
   let resolve!: (value: Value) => void;
   let reject!: (reason: unknown) => void;
-  const promise = new Promise<Value>((ok, fail) => {
-    resolve = ok;
-    reject = fail;
+  const promise = new Promise<Value>((res, rej) => {
+    resolve = res;
+    reject = rej;
   });
   promise.catch(nothing);
   return { promise, resolve, reject };
@@ -523,7 +511,7 @@ export async function prepareNativeBatch(
           if (!result)
             throw arrayError(
               driver,
-              `omitted the result for operation "${owner.operation(operation)}"`,
+              `omitted result for "${owner.operation(operation)}"`,
               { operation: owner.operation(operation) }
             );
           return owner.parseResult(operation, result);
@@ -581,17 +569,11 @@ export function assertNativeBatchResults(
 
 export function assertAtomicArraySupport(driver: AnyDriver): void {
   if (driver.supportsTransactions || driver.supportsBatch) return;
-  throw arrayError(
-    driver,
-    "supports neither transactions nor atomic batch execution"
-  );
+  throw arrayError(driver, "lacks transactions and atomic batch");
 }
 
 export function unbatchableArrayError(driver: AnyDriver): TransactionError {
-  return arrayError(
-    driver,
-    "does not support callback transactions and this transaction contains operations that cannot be batched atomically"
-  );
+  return arrayError(driver, "cannot batch atomically without transactions");
 }
 
 function arrayError(

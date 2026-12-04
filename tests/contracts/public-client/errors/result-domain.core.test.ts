@@ -53,7 +53,7 @@ describe("expected result domain failures", () => {
           model: "entry",
           operation: "findMany",
           scalarType: "int",
-          reason: "the integer is outside the safe range",
+          reason: "outside safe integer range",
         },
       });
       if (!(failure instanceof QueryError)) throw failure;
@@ -65,7 +65,7 @@ describe("expected result domain failures", () => {
       expect(clone.meta).toMatchObject({
         model: "entry",
         scalarType: "int",
-        reason: "the integer is outside the safe range",
+        reason: "outside safe integer range",
         commitCertainty: "may-have-committed",
       });
       await expect(

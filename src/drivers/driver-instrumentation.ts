@@ -78,8 +78,8 @@ export interface DriverResultParser {
 export type { QueryExecutionContext } from "./types";
 
 export interface NestedTransactionObservation {
-  failure?: Error;
-  isRejectionObserved: boolean;
+  f?: Error;
+  r: boolean;
 }
 
 // ============================================================
@@ -191,7 +191,7 @@ export abstract class DriverInstrumentationBase<TClient, TTransaction> {
   protected closeRetryClient: TClient | TTransaction | null = null;
   protected isDisconnecting = false;
   protected transactionPoisonError: Error | undefined;
-  private readonly boundContext: Readonly<QueryExecutionContext>;
+  readonly _bc: Readonly<QueryExecutionContext>;
 
   // ============================================================
   // ABSTRACT METHODS - Concrete drivers implement these
@@ -246,14 +246,14 @@ export abstract class DriverInstrumentationBase<TClient, TTransaction> {
    * driver's declaration, one cell per driver per option.
    */
   protected transactionOptionSupport(): TransactionOptionSupport {
+    const undeclared = (option: string) => `driver has no ${option} contract`;
     return {
       isolationLevel: "unsupported",
-      isolationLevelReason:
-        "this driver has not declared an isolation-level contract",
+      isolationLevelReason: undeclared("isolation-level"),
       timeout: false,
-      timeoutReason: "this driver has not declared a timeout contract",
+      timeoutReason: undeclared("timeout"),
       maxWait: "unsupported",
-      maxWaitReason: "this driver has not declared a maxWait contract",
+      maxWaitReason: undeclared("maxWait"),
     };
   }
 
@@ -265,7 +265,7 @@ export abstract class DriverInstrumentationBase<TClient, TTransaction> {
   ) {
     defineImmutableDriverFact(this, "dialect", dialect);
     this.driverName = driverName;
-    this.boundContext = snapshotExecutionContext(boundContext);
+    this._bc = snapshotExecutionContext(boundContext);
     defineImmutableDriverFact(
       this,
       "migrationNamespaceAttestation",
@@ -284,85 +284,6 @@ export abstract class DriverInstrumentationBase<TClient, TTransaction> {
   }
 
   /**
-   * A typed statement as it is sent: over the bind budget, equal values bind
-   * once where the transport numbers its placeholders (a governed read
-   * repeats its constants and values); the budget is then enforced.
-   */
-  protected boundStatement(statement: Sql): Sql {
-    const limit = normalizedBindParameterLimit(
-      this.maxBindParametersPerStatement
-    );
-    const bound =
-      limit !== undefined &&
-      statement.values.length > limit &&
-      this.dialect !== "mysql" &&
-      this.numbersPlaceholders
-        ? new NumberedSql(statement, this.dialect === "postgresql" ? "$" : "?")
-        : statement;
-    assertStatementBindParameterCapacity(
-      bound,
-      this.driverName,
-      limit,
-      "operation"
-    );
-    return bound;
-  }
-
-  /**
-   * One prepared batch member as it is sent: `statement` is its typed
-   * statement, as the chain's rewriting units left it. A verbatim member has
-   * none and is sent as it is.
-   */
-  protected materializeTrustedBatchQuery(
-    query: BatchQuery,
-    context: QueryExecutionContext,
-    statement = readPreparedStatement(query)
-  ): BatchQuery {
-    if (statement === undefined) return query;
-    const bound = this.boundStatement(statement);
-    return {
-      sql: this.buildStatement(bound),
-      params: snapshotProviderParameters(bound.values, context),
-      ...(query.context === undefined ? {} : { context: query.context }),
-    };
-  }
-
-  /**
-   * A batch's members under the chain's rewriting units: every member is
-   * rewritten before `send` sends any. Without rewriting units, each
-   * member's prepared statement as it is.
-   */
-  protected rewriteBatch<Result>(
-    queries: readonly BatchQuery[],
-    context: QueryExecutionContext,
-    send: (statements: readonly (Sql | undefined)[]) => Promise<Result>,
-    refuse: (index: number, failure: unknown) => unknown
-  ): Promise<Result> {
-    const statements = queries.map(readPreparedStatement);
-    const rewrites = getExecutionExtensionChain(context)?.rewrites;
-    if (rewrites === undefined) return send(statements);
-    return rewrites.together(
-      statements.map((statement, index) => {
-        if (statement === undefined) return undefined;
-        const member = this.resolveExecutionContext(
-          queries[index]?.context ?? context,
-          "executeBatch"
-        );
-        return {
-          kind: "statement",
-          operation: member.operation,
-          model: member.model,
-          context: member,
-          driver: this,
-          statement,
-        };
-      }),
-      send,
-      refuse
-    );
-  }
-
-  /**
    * Build dialect-specific SQL statement.
    * Uses Sql.toStatement() which caches results per placeholder type.
    */
@@ -378,51 +299,6 @@ export abstract class DriverInstrumentationBase<TClient, TTransaction> {
     }
   }
 
-  protected getBatchDiagnosticParameters(query: BatchQuery): unknown[] {
-    try {
-      const snapshot = Reflect.get(query, BATCH_DIAGNOSTIC_PARAMS);
-      return Array.isArray(snapshot)
-        ? snapshot
-        : this.getDiagnosticParameters(query.params ?? [], query.context);
-    } catch {
-      return this.getDiagnosticParameters(query.params ?? [], query.context);
-    }
-  }
-
-  protected getDiagnosticParameters(
-    params: readonly unknown[],
-    context?: QueryExecutionContext,
-    relatedContext?: QueryExecutionContext
-  ): unknown[] {
-    if (
-      this.canDiscloseParameters(context) ||
-      (relatedContext !== undefined &&
-        relatedContext !== context &&
-        this.canDiscloseParameters(relatedContext))
-    ) {
-      return snapshotDiagnosticParameters(params);
-    }
-    return EMPTY_DIAGNOSTIC_PARAMS;
-  }
-
-  /**
-   * The open, usable client, when there is one: no wait for {@link getClient}.
-   *
-   * Only while acquisition is this class's own: a subclass that overrides
-   * {@link getClient} decides which connection each statement uses, so it is
-   * asked every time (the transaction-bound driver answers with its `tx`).
-   */
-  protected connectedClient(): TClient | TTransaction | undefined {
-    if (
-      this.getClient !== DriverInstrumentationBase.prototype.getClient ||
-      this.transactionPoisonError ||
-      this.isDisconnecting ||
-      this.closeRetryClient !== null
-    )
-      return undefined;
-    return this.client ?? undefined;
-  }
-
   /**
    * Get or initialize the client.
    */
@@ -434,178 +310,290 @@ export abstract class DriverInstrumentationBase<TClient, TTransaction> {
       this.isDisconnecting ||
       this.closeRetryClient !== null
     )
-      throw this.unavailableClientError(context);
+      throw unavailableClientError(this, context);
     if (this.client) return this.client;
-    return await this.initializeClient(context);
+    return await initializeClient(this, context);
   }
+}
 
-  /** Why the client cannot be used now, out of line from the usable path. */
-  private unavailableClientError(context: QueryExecutionContext): Error {
-    if (this.transactionPoisonError) {
-      return new TransactionError(
-        `Driver "${this.driverName}" is unavailable after transaction cleanup failed.`,
-        {
-          cause: this.transactionPoisonError,
-          meta: {
-            driver: this.driverName,
-            model: context.model,
-            operation: context.operation,
-            correlationId: context.correlationId,
-          },
-        }
+type AnyBase = DriverInstrumentationBase<any, any>;
+
+export function getErrorDisclosure(
+  context?: QueryExecutionContext
+): DiagnosticDisclosure {
+  return getExecutionExtensionChain(context)?.disclosure ?? EMPTY_DISCLOSURE;
+}
+
+export function canDiscloseParameters(
+  context?: QueryExecutionContext
+): boolean {
+  return getErrorDisclosure(context).includeParams === true;
+}
+
+export function resolveExecutionContext(
+  driver: AnyBase,
+  context: QueryExecutionContext | undefined,
+  fallbackOperation: string
+): QueryExecutionContext {
+  return snapshotExecutionContext(context, driver._bc, fallbackOperation);
+}
+
+export function getDiagnosticParameters(
+  params: readonly unknown[],
+  context?: QueryExecutionContext,
+  relatedContext?: QueryExecutionContext
+): unknown[] {
+  if (
+    canDiscloseParameters(context) ||
+    (relatedContext !== undefined &&
+      relatedContext !== context &&
+      canDiscloseParameters(relatedContext))
+  ) {
+    return snapshotDiagnosticParameters(params);
+  }
+  return EMPTY_DIAGNOSTIC_PARAMS;
+}
+
+export function getBatchDiagnosticParameters(query: BatchQuery): unknown[] {
+  try {
+    const snapshot = Reflect.get(query, BATCH_DIAGNOSTIC_PARAMS);
+    if (Array.isArray(snapshot)) return snapshot;
+  } catch {
+    // fall through
+  }
+  return getDiagnosticParameters(query.params ?? [], query.context);
+}
+
+export function boundStatement(driver: AnyBase, statement: Sql): Sql {
+  const limit = normalizedBindParameterLimit(
+    driver.maxBindParametersPerStatement
+  );
+  const bound =
+    limit !== undefined &&
+    statement.values.length > limit &&
+    driver.dialect !== "mysql" &&
+    driver["numbersPlaceholders"]
+      ? new NumberedSql(statement, driver.dialect === "postgresql" ? "$" : "?")
+      : statement;
+  assertStatementBindParameterCapacity(
+    bound,
+    driver.driverName,
+    limit,
+    "operation"
+  );
+  return bound;
+}
+
+export function materializeTrustedBatchQuery(
+  driver: AnyBase,
+  query: BatchQuery,
+  context: QueryExecutionContext,
+  statement = readPreparedStatement(query)
+): BatchQuery {
+  if (statement === undefined) return query;
+  const bound = boundStatement(driver, statement);
+  return {
+    sql: driver["buildStatement"](bound),
+    params: snapshotProviderParameters(bound.values, context),
+    ...(query.context === undefined ? {} : { context: query.context }),
+  };
+}
+
+export function rewriteBatch<Result>(
+  driver: AnyBase,
+  queries: readonly BatchQuery[],
+  context: QueryExecutionContext,
+  send: (statements: readonly (Sql | undefined)[]) => Promise<Result>,
+  refuse: (index: number, failure: unknown) => unknown
+): Promise<Result> {
+  const statements = queries.map(readPreparedStatement);
+  const rewrites = getExecutionExtensionChain(context)?.rewrites;
+  if (rewrites === undefined) return send(statements);
+  return rewrites.together(
+    statements.map((statement, index) => {
+      if (statement === undefined) return undefined;
+      const member = resolveExecutionContext(
+        driver,
+        queries[index]?.context ?? context,
+        "executeBatch"
       );
-    }
-    return this.connectionClosedError(
-      this.isDisconnecting
-        ? "Database connection is closing"
-        : "Database connection cleanup is incomplete",
-      context
+      return {
+        kind: "statement",
+        operation: member.operation,
+        model: member.model,
+        context: member,
+        driver,
+        statement,
+      };
+    }),
+    send,
+    refuse
+  );
+}
+
+export function connectedClient<TClient, TTransaction>(
+  driver: DriverInstrumentationBase<TClient, TTransaction>
+): TClient | TTransaction | undefined {
+  if (
+    driver["getClient"] !== DriverInstrumentationBase.prototype["getClient"] ||
+    driver["transactionPoisonError"] ||
+    driver["isDisconnecting"] ||
+    driver["closeRetryClient"] !== null
+  )
+    return undefined;
+  return driver["client"] ?? undefined;
+}
+
+export function driverErrorMeta(
+  driver: AnyBase,
+  context: QueryExecutionContext | undefined
+) {
+  return {
+    driver: driver.driverName,
+    model: context?.model,
+    operation: context?.operation,
+    correlationId: context?.correlationId,
+  };
+}
+
+export function driverErrorContext(
+  driver: AnyBase,
+  context: QueryExecutionContext | undefined,
+  includeDialect = false
+) {
+  return {
+    driverName: driver.driverName,
+    ...(includeDialect ? { dialect: driver.dialect } : {}),
+    model: context?.model,
+    operation: context?.operation,
+    correlationId: context?.correlationId,
+    diagnostics: getErrorDisclosure(context),
+  };
+}
+
+export function connectionClosedError(
+  driver: AnyBase,
+  message: string,
+  context: QueryExecutionContext
+): ConnectionError {
+  return new ConnectionError(message, {
+    code: VibORMErrorCode.CONNECTION_CLOSED,
+    diagnostics: getErrorDisclosure(context),
+    meta: driverErrorMeta(driver, context),
+  });
+}
+
+function unavailableClientError(
+  driver: AnyBase,
+  context: QueryExecutionContext
+): Error {
+  if (driver["transactionPoisonError"]) {
+    return new TransactionError(
+      `Driver "${driver.driverName}" unavailable after cleanup failure.`,
+      {
+        cause: driver["transactionPoisonError"],
+        meta: driverErrorMeta(driver, context),
+      }
     );
   }
+  return connectionClosedError(
+    driver,
+    driver["isDisconnecting"]
+      ? "Connection closing"
+      : "Database connection cleanup is incomplete",
+    context
+  );
+}
 
-  /** The one `CONNECTION_CLOSED` refusal shape, for each closed-transport reason. */
-  protected connectionClosedError(
-    message: string,
-    context: QueryExecutionContext
-  ): ConnectionError {
-    return new ConnectionError(message, {
-      code: VibORMErrorCode.CONNECTION_CLOSED,
-      diagnostics: this.getErrorDisclosure(context),
-      meta: {
-        driver: this.driverName,
-        model: context.model,
-        operation: context.operation,
-        correlationId: context.correlationId,
-      },
-    });
-  }
-
-  /** The first connection, out of line from the connected path. */
-  private async initializeClient(
-    context: QueryExecutionContext
-  ): Promise<TClient | TTransaction> {
-    if (!this.initPromise) {
-      this.initPromise = Promise.resolve()
-        .then(() => this.initClient())
-        .then((client) => {
-          this.client = client;
-          return client;
-        });
-    }
-
-    try {
-      return await this.initPromise;
-    } catch (error) {
-      throw normalizeDriverConnectionError(error, {
-        driverName: this.driverName,
-        model: context.model,
-        operation: context.operation,
-        correlationId: context.correlationId,
-        callsite: getExecutionCallsite(context),
-        diagnostics: this.getErrorDisclosure(context),
+async function initializeClient<TClient, TTransaction>(
+  driver: DriverInstrumentationBase<TClient, TTransaction>,
+  context: QueryExecutionContext
+): Promise<TClient | TTransaction> {
+  if (!driver["initPromise"]) {
+    driver["initPromise"] = Promise.resolve()
+      .then(() => driver["initClient"]())
+      .then((client) => {
+        driver["client"] = client;
+        return client;
       });
-    }
   }
 
-  // ============================================================
-  // INSTRUMENTATION HELPER
-  // ============================================================
-
-  /** Normalize one provider statement failure at its existing trust boundary. */
-  protected normalizeStatementFailure(
-    error: unknown,
-    sql: string,
-    params: unknown[],
-    context: QueryExecutionContext,
-    forceErrorContext: boolean
-  ): Error {
-    return normalizeDriverError(error, {
-      driverName: this.driverName,
-      dialect: this.dialect,
-      model: context.model,
-      operation: context.operation,
-      correlationId: context.correlationId,
+  try {
+    return await driver["initPromise"];
+  } catch (error) {
+    throw normalizeDriverConnectionError(error, {
+      ...driverErrorContext(driver, context),
       callsite: getExecutionCallsite(context),
-      query: sql,
-      params,
-      diagnostics: this.getErrorDisclosure(context),
-      forceContext: forceErrorContext,
     });
   }
+}
 
-  protected async executeNormalizedStatement<R>(
-    sql: string,
-    params: unknown[],
-    context: QueryExecutionContext,
-    executor: () => Promise<R>,
-    forceErrorContext: boolean
-  ): Promise<R> {
-    try {
-      return await executor();
-    } catch (error) {
-      throw this.normalizeStatementFailure(
-        error,
-        sql,
-        params,
-        context,
-        forceErrorContext
-      );
-    }
-  }
+export function normalizeStatementFailure(
+  driver: AnyBase,
+  error: unknown,
+  sql: string,
+  params: unknown[],
+  context: QueryExecutionContext,
+  forceErrorContext: boolean,
+  statementIndex?: number
+): Error {
+  return normalizeDriverError(error, {
+    ...driverErrorContext(driver, context, true),
+    ...(statementIndex === undefined
+      ? { callsite: getExecutionCallsite(context) }
+      : { statementIndex }),
+    query: sql,
+    params,
+    forceContext: forceErrorContext,
+  });
+}
 
-  /**
-   * `child` as one unit of real work of the context's chain, where the chain
-   * observes units; else `child` alone, with nothing built for a reader.
-   */
-  protected inUnit<Result>(
-    kind: UnitKind,
-    context: QueryExecutionContext,
-    child: () => Promise<Result>,
-    sql?: string,
-    params?: readonly unknown[],
-    // The diagnostic snapshot of `params` already taken, if any: a unit that
-    // reads the parameters reads it, so a caller's value is read once.
-    shown?: readonly unknown[],
-    batch?: readonly BatchQuery[]
-  ): Promise<Result> {
-    const observation = getExecutionExtensionChain(context)?.observation;
-    return observation === undefined
-      ? child()
-      : observation.run(
-          // The unit reads its operation from `context`.
-          {
-            kind,
-            model: context.model,
-            context,
-            driver: this,
-            sql,
-            params,
-            batch,
-            shown,
-          },
-          child
-        );
-  }
-
-  protected resolveExecutionContext(
-    context: QueryExecutionContext | undefined,
-    fallbackOperation: string
-  ): QueryExecutionContext {
-    return snapshotExecutionContext(
+export async function executeNormalizedStatement<R>(
+  driver: AnyBase,
+  sql: string,
+  params: unknown[],
+  context: QueryExecutionContext,
+  executor: () => Promise<R>,
+  forceErrorContext: boolean
+): Promise<R> {
+  try {
+    return await executor();
+  } catch (error) {
+    throw normalizeStatementFailure(
+      driver,
+      error,
+      sql,
+      params,
       context,
-      this.boundContext,
-      fallbackOperation
+      forceErrorContext
     );
   }
+}
 
-  protected canDiscloseParameters(context?: QueryExecutionContext): boolean {
-    return this.getErrorDisclosure(context).includeParams === true;
-  }
-
-  /** What a failure discloses: the chain's `disclosure` part, else nothing. */
-  protected getErrorDisclosure(
-    context?: QueryExecutionContext
-  ): DiagnosticDisclosure {
-    return getExecutionExtensionChain(context)?.disclosure ?? EMPTY_DISCLOSURE;
-  }
+export function inUnit<Result>(
+  driver: AnyBase,
+  kind: UnitKind,
+  context: QueryExecutionContext,
+  child: () => Promise<Result>,
+  sql?: string,
+  params?: readonly unknown[],
+  shown?: readonly unknown[],
+  batch?: readonly BatchQuery[]
+): Promise<Result> {
+  const observation = getExecutionExtensionChain(context)?.observation;
+  return observation === undefined
+    ? child()
+    : observation.run(
+        {
+          kind,
+          model: context.model,
+          context,
+          driver,
+          sql,
+          params,
+          batch,
+          shown,
+        },
+        child
+      );
 }

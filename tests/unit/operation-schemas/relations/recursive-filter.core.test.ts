@@ -438,7 +438,7 @@ describe("recursive filter — refusals", () => {
       });
     }
     expect(UNAVAILABLE_RECURRENCE).toBe(
-      "recurse is available only on an ordinary self relation (a foreign key or a junction, never variant storage) whose model has a complete primary key"
+      "recurse requires a self-relation with primary key."
     );
   });
 
@@ -480,7 +480,7 @@ describe("recursive filter — refusals", () => {
       );
       expect(refusal).toContain(
         Number.isInteger(depth)
-          ? "recurse.depth must be a positive safe integer between 1 and 1000"
+          ? "recurse.depth must be 1..1000"
           : "Expected integer"
       );
     }
@@ -492,9 +492,7 @@ describe("recursive filter — refusals", () => {
             some: {},
           })
         ).message
-      ).toContain(
-        "preventCycles applies only to a junction graph; a foreign-key recursion rejects every cycle it reaches"
-      );
+      ).toContain("preventCycles requires junction recursion.");
     }
     for (const [filter, include, recurse, sentence, path] of [
       [
@@ -530,7 +528,7 @@ describe("recursive filter — refusals", () => {
             [clause]: { personal: true },
           })
         ).message
-      ).toBe(`${clause} cannot be combined with recurse`);
+      ).toBe(`${clause} invalid with recurse`);
       expect(
         issueOf(
           parse(filters.documentParent, {
@@ -538,7 +536,7 @@ describe("recursive filter — refusals", () => {
             recurse: true,
           })
         ).message
-      ).toBe(`${clause} cannot be combined with recurse`);
+      ).toBe(`${clause} invalid with recurse`);
     }
   });
 

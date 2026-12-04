@@ -625,7 +625,7 @@ describe("Int Scalar", () => {
 
     test("runtime: rejects non-portable explicit zero", () => {
       expect(parse(schemas.create, 0).issues?.[0]?.message).toContain(
-        "Explicit zero"
+        "0 disallowed on auto-increment"
       );
     });
   });
@@ -894,7 +894,7 @@ describe("Number Scalar", () => {
         expect(
           parse(schemas.filter, { equals: fieldRefOfType("decimal") })
             .issues?.[0]?.message
-        ).toContain("a 'number' operand");
+        ).toContain("expected 'number'");
       });
     });
   });

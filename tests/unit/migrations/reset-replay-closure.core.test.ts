@@ -423,7 +423,7 @@ describe("reset replay evidence", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Reset progress does not match its authenticated plan",
+      message: "Reset progress plan mismatch",
     });
     expect(driver.statements).not.toContain("SELECT 'root-forward-0'");
   });
@@ -453,7 +453,7 @@ describe("reset replay evidence", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Reset replay progress names an unknown dispatch",
+      message: "Reset replay unknown dispatch",
     });
     expect(driver.statements).not.toContain("SELECT 'root-forward-0'");
   });
@@ -477,7 +477,7 @@ describe("reset replay evidence", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Reset replay progress names an unknown dispatch",
+      message: "Reset replay unknown dispatch",
     });
   });
 
@@ -500,7 +500,7 @@ describe("reset replay evidence", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_AMBIGUOUS_COMMIT,
-      message: "Reset replay progress has an ambiguous commit outcome",
+      message: "Reset replay ambiguous commit",
     });
   });
 
@@ -531,7 +531,7 @@ describe("reset replay evidence", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Reset replay progress is not contiguous",
+      message: "Reset replay non-contiguous",
     });
   });
 
@@ -646,7 +646,7 @@ describe("reset clear evidence", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Reset clear progress names an unknown dispatch",
+      message: "Reset clear unknown dispatch",
     });
   });
 
@@ -669,7 +669,7 @@ describe("reset clear evidence", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Reset clear progress is not a contiguous dispatch prefix",
+      message: "Reset clear non-contiguous",
     });
   });
 
@@ -692,7 +692,7 @@ describe("reset clear evidence", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: "Live remaining reset clears are not in the stored reset plan",
+      message: "Live reset clears missing from stored plan",
     });
     expect(droppedLeftover(driver)).toBe(false);
   });
@@ -938,7 +938,7 @@ describe("reset resume arithmetic", () => {
       resetV1(clientFor(driver), chain.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: "The unfinished reset does not match the requested reset",
+      message: "Unfinished reset does not match requested reset",
     });
     expect(driver.statements).not.toContain("SELECT 'root-forward-0'");
   });

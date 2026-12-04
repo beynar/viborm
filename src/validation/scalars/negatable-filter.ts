@@ -1,6 +1,13 @@
 import { limitFilterDepth } from "../primitives/filter-depth";
-import type { ObjectEntries, ObjectSchema } from "../primitives/object";
-import v, { type V } from "../primitives/v";
+import { lazyRef } from "../primitives/lazy";
+import {
+  type ObjectEntries,
+  type ObjectSchema,
+  object,
+} from "../primitives/object";
+import { shorthandFilter } from "../primitives/shorthand";
+import { union } from "../primitives/union";
+import type { V } from "../primitives/v";
 
 /**
  * Shared shape for every scalar filter that supports `not`.
@@ -35,8 +42,7 @@ const FILTER_MODIFIER_KEYS: ReadonlySet<string> = new Set(["path", "mode"]);
  * `path` is `where.name`, which is where an admission refusal names its
  * subject.
  */
-export const FILTER_WITHOUT_OPERATION =
-  "Filter must contain at least one operation.";
+export const FILTER_WITHOUT_OPERATION = "Filter requires an operation.";
 
 /**
  * The whole-object refusal every scalar filter object carries: `{}`,
@@ -98,12 +104,12 @@ export const buildNegatableFilterSchema = <
   base: ObjectSchema<TBase>,
   schema: S
 ): NegatableFilterSchema<S, TBase> => {
-  const negatable: NegatableFilter<S, TBase> = v.object(
+  const negatable: NegatableFilter<S, TBase> = object(
     {
       ...base.entries,
-      not: v.union([v.shorthandFilter(schema), v.lazyRef(() => negatable)]),
+      not: union([shorthandFilter(schema), lazyRef(() => negatable)]),
     },
     { refuse: requireFilterOperation }
   ) as unknown as NegatableFilter<S, TBase>;
-  return v.union([v.shorthandFilter(schema), limitFilterDepth(negatable)]);
+  return union([shorthandFilter(schema), limitFilterDepth(negatable)]);
 };

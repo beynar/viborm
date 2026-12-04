@@ -18,9 +18,9 @@ import { describe, expect, it } from "vitest";
 
 const MONEY = { precision: 10, scale: 2 } as const;
 
-const INDEX_MEMBER = /'amounts'.*fixed-decimal list.*an index/i;
+const INDEX_MEMBER = /Decimal list 'ledger\.amounts' disallowed in index/;
 const COMPOUND_ID = /compound ID/i;
-const FK_MEMBER = /FK 'amounts'.*fixed-decimal list.*foreign-key member/i;
+const FK_MEMBER = /FK 'amounts' is decimal\[\]/;
 
 const codes = (result: ReturnType<typeof validateSchema>): string[] =>
   result.errors.map((issue) => issue.code);

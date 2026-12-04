@@ -23,7 +23,7 @@ test("a junction cannot occupy a model's mapped table before client work", () =>
     unrelated: s.model({ id: s.string().id() }).map("links"),
   };
   expect(() => createClient({ schema, driver: new SQLite3Driver() })).toThrow(
-    "collides with the table"
+    "collides with table"
   );
   const resolution = new SchemaValidator().registerAll(schema).resolve();
   expect(resolution.ok).toBe(false);
@@ -31,7 +31,7 @@ test("a junction cannot occupy a model's mapped table before client work", () =>
     resolution.issues.filter((issue) => issue.code === "JT003")
   ).toHaveLength(1);
   expect(() => resolveCheckedSchemaOrThrow(schema)).toThrow(
-    "collides with the table"
+    "collides with table"
   );
 });
 
@@ -52,7 +52,7 @@ test("an implicit junction reserves its physical name against all registered mod
   };
   expect(() =>
     createClient({ schema: collision, driver: new SQLite3Driver() })
-  ).toThrow("collides with the table");
+  ).toThrow("collides with table");
   expect(() =>
     createClient({
       schema: {

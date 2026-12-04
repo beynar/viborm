@@ -192,7 +192,7 @@ describe("apply destination proof", () => {
       applyV1(clientFor(driver), published.storage)
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_DRIFT,
-      message: "Destination checks failed before the marker could advance",
+      message: "Destination checks failed",
     });
     // The dispatch ran: this is the failure of a transition that executed, not
     // a preflight refusal, and the marker still must not move.
@@ -224,7 +224,7 @@ describe("apply drift proof from an empty-state marker", () => {
       // Reaching the destination check is the evidence: an empty-state marker
       // that failed its drift proof would have refused before any dispatch.
       code: VibORMErrorCode.MIGRATION_DRIFT,
-      message: "Destination checks failed before the marker could advance",
+      message: "Destination checks failed",
     });
     expect(driver.statements).toContain(FORWARD_SQL);
     expect(wroteMarker(driver)).toBe(false);

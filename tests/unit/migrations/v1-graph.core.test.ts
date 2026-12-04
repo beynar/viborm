@@ -451,7 +451,7 @@ describe("migration v1 graph", () => {
 
     await expect(loadMigrationGraph(duplicate)).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("listed more than once"),
+      message: expect.stringContaining("duplicated"),
     });
   });
 

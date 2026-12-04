@@ -188,7 +188,7 @@ export async function proveMySQLExactValueSession(
     typeof serverVersion === "string" ? serverVersion : "<unreported>";
   if (!supportsEnforcedMySQLChecks(renderedVersion)) {
     throw new MigrationError(
-      `This MySQL migration session reports version "${renderedVersion}". Fixed-decimal conversions require MySQL 8.0.16 or later, where CHECK constraints are enforced; the command is refused before any migration effect.`,
+      `MySQL ${renderedVersion} unsupported: fixed-decimal conversions require MySQL 8.0.16+ for enforced CHECK constraints.`,
       VibORMErrorCode.DRIVER_NOT_SUPPORTED,
       {
         meta: {
@@ -207,8 +207,7 @@ export async function proveMySQLExactValueSession(
     return;
   }
   throw new MigrationError(
-    `This MySQL session runs in sql_mode "${declared}", which has neither STRICT_TRANS_TABLES nor STRICT_ALL_TABLES. ` +
-      "Effectful migration work is refused: without a strict mode MySQL answers an out-of-range DECIMAL with a warning and stores the clamped value, so an exact fixed-decimal column would silently stop holding what it was given. Enable a strict mode on the server or on this connection and run the command again.",
+    `MySQL sql_mode "${declared}" lacks STRICT_TRANS_TABLES or STRICT_ALL_TABLES; enable strict mode.`,
     VibORMErrorCode.DRIVER_NOT_SUPPORTED,
     {
       meta: {

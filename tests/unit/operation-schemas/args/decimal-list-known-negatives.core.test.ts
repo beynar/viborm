@@ -30,7 +30,7 @@ describe("decimal-list retained negative operation keys", () => {
       });
 
       expect(messageOf(result.issues)).toContain(
-        `A decimal list filter does not support '${operation}'.`
+        `Decimal list filter disallows '${operation}'.`
       );
     });
   }
@@ -41,7 +41,7 @@ describe("decimal-list retained negative operation keys", () => {
     });
 
     expect(messageOf(result.issues)).toContain(
-      "A decimal list filter does not support 'gt'."
+      "Decimal list filter disallows 'gt'."
     );
   });
 
@@ -57,7 +57,7 @@ describe("decimal-list retained negative operation keys", () => {
       });
 
       expect(messageOf(result.issues)).toContain(
-        `A decimal list update does not support '${operation}'.`
+        `Decimal list update disallows '${operation}'.`
       );
     });
   }
@@ -76,7 +76,7 @@ describe("decimal-list retained negative operation keys", () => {
         });
 
         expect(messageOf(result.issues)).toContain(
-          `A list cannot use '${aggregate}' in having; only '_count' is supported.`
+          `Lists cannot use '${aggregate}' in having; use '_count'.`
         );
       });
 
@@ -93,7 +93,7 @@ describe("decimal-list retained negative operation keys", () => {
         });
 
         expect(messageOf(result.issues)).toContain(
-          `A list cannot use '${aggregate}' in having; only '_count' is supported.`
+          `Lists cannot use '${aggregate}' in having; use '_count'.`
         );
       });
 
@@ -103,7 +103,7 @@ describe("decimal-list retained negative operation keys", () => {
         });
 
         expect(messageOf(result.issues)).toContain(
-          `A list cannot be projected by '${aggregate}'; only '_count' is supported.`
+          `Lists cannot be projected by '${aggregate}'; use '_count'.`
         );
       });
 
@@ -114,7 +114,7 @@ describe("decimal-list retained negative operation keys", () => {
         });
 
         expect(messageOf(result.issues)).toContain(
-          `A list cannot be projected by '${aggregate}'; only '_count' is supported.`
+          `Lists cannot be projected by '${aggregate}'; use '_count'.`
         );
       });
 
@@ -127,7 +127,7 @@ describe("decimal-list retained negative operation keys", () => {
         });
 
         expect(messageOf(result.issues)).toContain(
-          `A list cannot be ordered by '${aggregate}'; only '_count' is supported.`
+          `Lists cannot be ordered by '${aggregate}'; use '_count'.`
         );
       });
     }
@@ -151,7 +151,7 @@ describe("decimal-list retained negative operation keys", () => {
       amounts: [],
     });
     expect(messageOf(result.issues)).toBe(
-      "A decimal list cannot be used as a unique selector or cursor."
+      "Decimal list invalid as unique/cursor."
     );
   });
 

@@ -171,9 +171,7 @@ describe("extension parts", () => {
     const apply = () =>
       Reflect.apply(baseClient().$extends, baseClient(), [{ name: "literal" }]);
     expect(apply).toThrow(ClientInitializationError);
-    expect(apply).toThrow(
-      "client.$extends takes an extension: client.$extends(extension(name, ...parts))."
-    );
+    expect(apply).toThrow("$extends requires an extension.");
   });
 
   it("refuses a nameless extension and a part no builder made", () => {

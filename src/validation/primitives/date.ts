@@ -5,7 +5,7 @@ import type {
   VibSchema,
 } from "../types";
 import { isDate } from "../value-guards";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema, frozenFail, ok } from "./helpers";
 
 // =============================================================================
 // Date Schema (JavaScript Date objects)
@@ -17,12 +17,8 @@ export interface DateSchema<TInput = Date, TOutput = Date>
 }
 
 // Pre-computed errors for fast path
-const NOT_DATE_ERROR = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Expected Date" })]),
-});
-const INVALID_DATE_ERROR = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Expected valid Date" })]),
-});
+const NOT_DATE_ERROR = /* @__PURE__ */ frozenFail("Expected Date");
+const INVALID_DATE_ERROR = /* @__PURE__ */ frozenFail("Expected valid Date");
 
 /**
  * Validate that a value is a JavaScript Date object.

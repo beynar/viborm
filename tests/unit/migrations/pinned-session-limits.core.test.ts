@@ -587,7 +587,7 @@ describe("a lock protocol statement that fails", () => {
     expect(failure).toMatchObject({
       code: VibORMErrorCode.MIGRATION_LOCK_FAILED,
       message: expect.stringContaining(
-        "Failed to acquire the migration lock for the SQLite database: the lock statement itself failed."
+        "Migration lock failed for the SQLite database."
       ),
       // The driver's normalized report of the provider's own failure.
       cause: expect.objectContaining({ originalCause: expect.any(Error) }),
@@ -763,7 +763,7 @@ describe("a lock protocol statement that fails", () => {
     expect(failure).toMatchObject({
       code: VibORMErrorCode.MIGRATION_LOCK_FAILED,
       message: expect.stringContaining(
-        'Failed to release the migration lock for schema "public". The pinned session was discarded'
+        'Failed to release migration lock for schema "public"; session discarded.'
       ),
       // The provider's rejection, as the driver reports a failed statement.
       cause: expect.objectContaining({ code: VibORMErrorCode.QUERY_FAILED }),
@@ -896,9 +896,7 @@ describe("a lost reserved postgres.js / Bun SQL session is abandoned", () => {
       releaseReservedPostgresSession(reservation())
     ).rejects.toMatchObject({
       code: VibORMErrorCode.CONNECTION_CLOSED,
-      message: expect.stringContaining(
-        "lost the connection of a reserved migration session"
-      ),
+      message: expect.stringContaining("lost reserved migration session"),
     });
     expect(sent).toEqual([]);
   });
@@ -975,10 +973,10 @@ describe("migration time limits are settled once", () => {
     [{ idleTimeout: 1.5 }, "idleTimeout"],
     [{ lockWait: 0 }, "lockWait"],
     [{ connectionWait: "10s" }, "connectionWait"],
-    [{ statementTimeout: 10_000 }, "longer than lockWait"],
-    [{ statementTimeout: 3_000_000_000 }, "from 0 to 2147483647"],
+    [{ statementTimeout: 10_000 }, "> lockWait"],
+    [{ statementTimeout: 3_000_000_000 }, "(0..2147483647)"],
     [{ lockTimeOut: 10 }, "unknown key lockTimeOut"],
-    [{ largeTableRows: -1 }, "largeTableRows must be a whole number of rows"],
+    [{ largeTableRows: -1 }, "largeTableRows must be an integer"],
   ])("refuses %o", (input, message) => {
     expect(() => resolveMigrationLimits(input)).toThrowError(
       expect.objectContaining({

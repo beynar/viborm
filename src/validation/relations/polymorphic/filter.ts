@@ -1,8 +1,15 @@
 import type { VariantRelationState } from "@schema/relation";
-import v from "@validation/primitives/v";
+import { literal } from "@validation/primitives/literal";
+import { object } from "@validation/primitives/object";
+import { union } from "@validation/primitives/union";
 import { createSchema, fail, validateSchema } from "../../primitives/helpers";
 import type { VibSchema } from "../../types";
 import { isRecord } from "../../value-guards";
+import {
+  quantifierEntries,
+  requireQuantifier,
+  TO_MANY_QUANTIFIERS,
+} from "../helpers";
 import type {
   TaggedPredicateInput,
   TaggedPredicateOutput,
@@ -32,6 +39,15 @@ export type PolymorphicFilterSchema<
   | (State["optional"] extends true ? PresenceFilter : never)
 >;
 
+const MISSING_TYPE = "Expected polymorphic filter with a type";
+const PRESENCE_FILTER = union([
+  object({ is: literal(null) }, { partial: false }),
+  object({ isNot: literal(null) }, { partial: false }),
+]);
+const NULL_SHORTHAND = literal(null, {
+  transform: (): { readonly is: null } => ({ is: null }),
+});
+
 export function polymorphicFilterFactory<
   State extends VariantRelationState,
   Getters extends PolymorphicTargetSchemaGetters<State>,
@@ -39,65 +55,31 @@ export function polymorphicFilterFactory<
   state: State,
   targetSchemas: ExactPolymorphicTargetSchemaGetters<State, Getters>
 ): PolymorphicFilterSchema<State, Getters> {
-  const schemaGetters: PolymorphicTargetSchemaGetters<State> = targetSchemas;
-  const targetFilter = taggedTargetPredicate(state, schemaGetters);
-  const isNull = v.object({ is: v.literal(null) }, { partial: false });
-  const isNotNull = v.object({ isNot: v.literal(null) }, { partial: false });
-  const presenceMembers: readonly [typeof isNull, typeof isNotNull] = [
-    isNull,
-    isNotNull,
-  ];
-  const presenceFilter = v.union(presenceMembers);
-  const nullShorthand = v.literal(null, {
-    transform: (): { readonly is: null } => ({ is: null }),
-  });
+  const targetFilter = taggedTargetPredicate(state, targetSchemas);
   const optional = state.optional === true;
   const options: readonly VibSchema<unknown, unknown>[] = optional
-    ? [nullShorthand, presenceFilter, targetFilter]
+    ? [NULL_SHORTHAND, PRESENCE_FILTER, targetFilter]
     : [targetFilter];
   const schema = createSchema<unknown, unknown>("union", (value) => {
     if (value === null) {
       return optional
-        ? validateSchema(nullShorthand, value)
-        : fail("Expected polymorphic filter with a type");
+        ? validateSchema(NULL_SHORTHAND, value)
+        : fail(MISSING_TYPE);
     }
     if (!isRecord(value)) return fail("Expected object");
     if (Object.hasOwn(value, "type")) {
       return validateSchema(targetFilter, value);
     }
     return optional
-      ? validateSchema(presenceFilter, value)
-      : fail("Expected polymorphic filter with a type");
+      ? validateSchema(PRESENCE_FILTER, value)
+      : fail(MISSING_TYPE);
   });
-  (schema as { options?: unknown }).options = options;
-  return schema as PolymorphicFilterSchema<State, Getters>;
+  return Object.assign(schema, { options }) as PolymorphicFilterSchema<
+    State,
+    Getters
+  >;
 }
 
-// =============================================================================
-// COLLECTION QUANTIFIERS — cardinality `"many"`
-// =============================================================================
-
-/**
- * `{ some | every | none }` over the SAME tagged predicate the to-one filter
- * uses, and nothing else.
- *
- * NO null-presence arm. A collection has no null state — an empty collection is
- * the empty array, not `null` — so `is: null` / `isNot: null` would be a second
- * spelling of "empty" that disagrees with the result type. Callers asking
- * "is it empty" write `none: { type: … }` or a `_count` filter.
- *
- * NO hand-written `Object.hasOwn(value, "type")` dispatcher either. That lives
- * in the to-one factory to disambiguate the bare-`null` shorthand from the
- * tagged form; with no shorthand and no presence arm there is nothing to
- * disambiguate, and the strict object's own "Unknown key" is already the right
- * message.
- *
- * Every quantifier carries a TYPE. `some: { type: "post", is: … }` asks about
- * post members specifically — the plan's §7.3 rule that `every` means "every
- * member of the named variant satisfies the predicate AND no member of another
- * variant exists", which the engine lowers as a conjunction rather than trusting
- * a `NOT EXISTS` spelling to mean it.
- */
 export type PolymorphicCollectionFilterSchema<Getters> = PolymorphicSchema<
   {
     readonly some?: FilterInput<Getters>;
@@ -119,27 +101,13 @@ export function polymorphicCollectionFilterFactory<
   state: State,
   targetSchemas: ExactPolymorphicTargetSchemaGetters<State, Getters>
 ): PolymorphicCollectionFilterSchema<Getters> {
-  const schemaGetters: PolymorphicTargetSchemaGetters<State> = targetSchemas;
-  const predicate = taggedTargetPredicate(state, schemaGetters);
-  // A collection filter that names no quantifier is not a filter: the same
-  // rule (and the same registered sentence) the to-one and to-many relation
-  // filters own, on the third relation surface that spells quantifiers.
-  // `where: { items: {} }` read as silence lowers to TRUE, which is how
-  // `deleteMany({ where: { items: {} } })` came to delete every row.
-  const refusal = `Polymorphic collection filter '${slot}' requires one of: some, every, none.`;
-  return v.object(
+  return object(
+    quantifierEntries(taggedTargetPredicate(state, targetSchemas)),
     {
-      some: predicate,
-      every: predicate,
-      none: predicate,
-    },
-    {
-      refuse: (value) =>
-        value.some !== undefined ||
-        value.every !== undefined ||
-        value.none !== undefined
-          ? undefined
-          : refusal,
+      refuse: requireQuantifier(
+        `Polymorphic collection filter '${slot}'`,
+        TO_MANY_QUANTIFIERS
+      ),
     }
   ) as PolymorphicCollectionFilterSchema<Getters>;
 }

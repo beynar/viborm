@@ -1,4 +1,3 @@
-import { ValidationError } from "@errors";
 import {
   JsonNull,
   type JsonNullSentinel,
@@ -13,6 +12,7 @@ import {
   createDefaultState,
   type DefaultValue,
   type DefaultValueInput,
+  refuseBuilder,
   type ScalarState,
   scalarChain,
   type UpdateState,
@@ -26,7 +26,7 @@ import type {
   NativeTypeDeclaration,
 } from "../native-types";
 
-const jsonBase = v.json();
+const jsonBase = /*#__PURE__*/ v.json();
 
 export class JsonScalar<
   State extends ScalarState<"json"> = ScalarState<"json">,
@@ -93,14 +93,10 @@ export class JsonScalar<
   >(value: V) {
     const kind = jsonNullKindOf(value);
     if (kind === "AnyNull" || (kind === "DbNull" && !this.state.nullable)) {
-      throw new ValidationError(
-        { kind: "schema-builder", builder: "s.json", path: "default" },
-        [
-          {
-            path: "default",
-            message: "JSON default must name a null this column can store",
-          },
-        ]
+      refuseBuilder(
+        "s.json",
+        "default",
+        "JSON default must name a null this column can store"
       );
     }
     const defaultValue =

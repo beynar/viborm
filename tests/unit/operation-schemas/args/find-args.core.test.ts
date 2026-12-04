@@ -207,7 +207,7 @@ describe("Find Args - Top-level Select/Include Exclusivity Runtime", () => {
       include: { posts: true },
     });
     expect(result.issues?.[0]?.message).toBe(
-      "Mutually exclusive fields cannot be used together: select, include"
+      "Cannot use both select and include"
     );
   });
 
@@ -217,7 +217,7 @@ describe("Find Args - Top-level Select/Include Exclusivity Runtime", () => {
       include: { posts: true },
     });
     expect(result.issues?.[0]?.message).toBe(
-      "Mutually exclusive fields cannot be used together: select, include"
+      "Cannot use both select and include"
     );
   });
 
@@ -227,7 +227,7 @@ describe("Find Args - Top-level Select/Include Exclusivity Runtime", () => {
       include: { posts: true },
     });
     expect(result.issues?.[0]?.message).toBe(
-      "Mutually exclusive fields cannot be used together: select, include"
+      "Cannot use both select and include"
     );
   });
 
@@ -466,9 +466,7 @@ describe("FindMany Args - Simple Model Runtime", () => {
     const result = parse(schema, {
       skip: -1,
     });
-    expect(result.issues?.[0]?.message).toBe(
-      "skip must be greater than or equal to 0"
-    );
+    expect(result.issues?.[0]?.message).toBe("skip must be >= 0");
   });
 
   test("runtime: rejects non-finite take values", () => {

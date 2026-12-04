@@ -110,26 +110,23 @@ export async function evaluateCheck(
     sql,
     params
   );
-  if (result.rows.length !== 1) {
+  if (result.rows.length !== 1)
     throw new MigrationError(
-      `Check ${check.id} must return exactly one row`,
+      `Check ${check.id} must return 1 row`,
       VibORMErrorCode.MIGRATION_INVALID_STATE
     );
-  }
   const values = Object.values(result.rows[0]!);
-  if (values.length !== 1) {
+  if (values.length !== 1)
     throw new MigrationError(
-      `Check ${check.id} must return exactly one column`,
+      `Check ${check.id} must return 1 column`,
       VibORMErrorCode.MIGRATION_INVALID_STATE
     );
-  }
   const flag = readFlag(values[0]);
-  if (flag === undefined) {
+  if (flag === undefined)
     throw new MigrationError(
-      `Check ${check.id} did not return a boolean`,
+      `Check ${check.id} must return boolean`,
       VibORMErrorCode.MIGRATION_INVALID_STATE
     );
-  }
   return flag === check.equals;
 }
 

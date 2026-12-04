@@ -20,6 +20,7 @@
 
 import { isRecord } from "../../validation/value-guards";
 import { findReferenceableKey, getModelKeyCatalog, type Model } from "../model";
+import { mapGet, own, pushMap, stateOf } from "../record";
 import {
   type JunctionOverrideView,
   JunctionPhysicalNameError,
@@ -43,14 +44,14 @@ import type {
   VariantManyEntry,
   VariantOneEntry,
 } from "../relation/types";
+import type { Scalar } from "../scalars/base";
 import { type ViewFacts, viewFacts, viewTable } from "../view/facts";
-import { thrownAsError } from "./error";
+import { err, relErr, thrownAsError } from "./error";
 import { deriveIdDomains } from "./id-domains";
 import { checkStoredReference } from "./rules/fk";
 import {
   checkJunctionModel,
   type JunctionModelContext,
-  junctionIssue,
 } from "./rules/junction-model";
 import { getScalars } from "./rules/model-members";
 import {
@@ -59,6 +60,7 @@ import {
   collectReservedPhysicalNames,
   planVariantMemberNames,
   type StoredReferenceFact,
+  type VariantMemberInput,
   variantRowIndexName,
 } from "./rules/polymorphic";
 import type { Schema, SchemaValidationIssue, ValidationContext } from "./types";
@@ -227,14 +229,18 @@ export type RelationResolution =
  * serializer spells the constraint from this answer and the engine reads it to
  * know which deletes the database refuses, so the two cannot disagree.
  */
+const isNull = (s: Scalar | undefined): boolean =>
+  s !== undefined && stateOf(s).nullable === true;
+
+const sameSlot = (a: RelationSlot, b: RelationSlot): boolean =>
+  a.source === b.source && a.field === b.field;
+
 export function foreignKeyOnDelete(
   edge: Extract<ResolvedRelationEdge, { readonly kind: "foreignKey" }>
 ): ReferentialAction {
   if (edge.reference.onDelete !== undefined) return edge.reference.onDelete;
-  const scalars = edge.owner.source["~"].state.scalars;
-  return edge.reference.members.every(
-    (member) => scalars[member.foreignField]?.["~"].state.nullable === true
-  )
+  const scalars = stateOf(edge.owner.source).scalars;
+  return edge.reference.members.every((m) => isNull(scalars[m.foreignField]))
     ? "setNull"
     : "restrict";
 }
@@ -276,53 +282,46 @@ export function* resolvedEdges(
 // =============================================================================
 
 interface RegisteredModel {
-  readonly model: Model<any>;
-  readonly name: string;
+  readonly m: Model<any>;
+  readonly n: string;
 }
 
 interface SlotNode {
-  readonly slot: RelationSlot;
-  readonly modelName: string;
-  readonly field: string;
-  readonly order: number;
-  readonly state: RelationState;
-  readonly relation: AnyRelation;
+  readonly s: RelationSlot;
+  readonly x: Model<any>;
+  readonly m: string;
+  readonly f: string;
+  readonly t: RelationState;
+  readonly r: AnyRelation;
 }
 
 /** An ordinary slot, or one variant of a carrier: the two pairable things. */
 interface Endpoint {
-  readonly node: SlotNode;
-  /** The variant key when this endpoint is one member of a carrier. */
-  readonly variant: string | undefined;
-  readonly target: Model<any>;
-  readonly targetName: string;
-  /** Members inherit the carrier's optional relation-name claim. */
-  readonly name: string | undefined;
-  readonly cardinality: RelationCardinality;
-  /** Canonical position: model order, then field order, then variant order. */
-  readonly order: number;
+  readonly n: SlotNode;
+  readonly v: string | undefined;
+  readonly t: Model<any>;
+  readonly tn: string;
+  readonly nm: string | undefined;
+  readonly c: RelationCardinality;
+  readonly o: number;
 }
 
-/**
- * An endpoint that IS one member of a carrier, so its variant key is settled.
- *
- * Carrier resolution asks each member for its key many times — for the name
- * prepass, the storage columns, the bound inverse, the junction override. That
- * key is settled exactly once, HERE, by the partition that selects members;
- * every later reader takes it as a fact rather than re-defaulting it.
- */
-type VariantMember = Endpoint & { readonly variant: string };
+type VariantMember = Endpoint & { readonly v: string };
 
-const isVariantMember = (endpoint: Endpoint): endpoint is VariantMember =>
-  endpoint.variant !== undefined;
+const isVariant = (ep: Endpoint): ep is VariantMember => ep.v !== undefined;
 
-type Verdict =
-  | { readonly kind: "paired"; readonly partner: Endpoint }
-  | { readonly kind: "missing" }
-  | { readonly kind: "nameMismatch" }
-  | { readonly kind: "ambiguous" };
+/** Paired partner endpoint, or 0 = missing, 1 = nameMismatch, 2 = ambiguous. */
+type Verdict = Endpoint | 0 | 1 | 2;
 
 type VariantMapEntry = VariantOneEntry | VariantManyEntry;
+
+const pairedOf = (
+  verdicts: ReadonlyMap<Endpoint, Verdict>,
+  ep: Endpoint
+): Endpoint | undefined => {
+  const v = verdicts.get(ep);
+  return typeof v === "object" ? v : undefined;
+};
 
 // =============================================================================
 // THE GATE
@@ -331,108 +330,89 @@ type VariantMapEntry = VariantOneEntry | VariantManyEntry;
 export function resolveSchemaRelations(
   schema: Schema,
   context: ValidationContext,
-  // A schema `viborm check` validated skips the passes that only report
-  // (required cycles, junction claims); everything the topology needs runs.
   checked = false
 ): RelationResolution {
   const issues: SchemaValidationIssue[] = [];
-  const registration = registerModels(schema);
+  const byIdentity = new Map<unknown, RegisteredModel>();
+  for (const [n, m] of schema) byIdentity.set(m, { m, n });
 
-  const nodes = collectSlotNodes(registration.models);
-  const settlement = settleTargets(nodes, registration.byIdentity, issues);
-  if (settlement.cause) {
-    return { ok: false, issues, cause: settlement.cause };
-  }
+  const nodes = collectSlotNodes(schema);
+  const [endpoints, targetCause] = settleTargets(nodes, byIdentity, issues);
+  if (targetCause) return { ok: false, issues, cause: targetCause };
 
-  const endpoints = settlement.endpoints;
   const byHolder = new Map<Model<any>, Endpoint[]>();
-  for (const endpoint of endpoints) {
-    const held = byHolder.get(endpoint.node.slot.source);
-    if (held) held.push(endpoint);
-    else byHolder.set(endpoint.node.slot.source, [endpoint]);
-  }
+  for (const ep of endpoints) pushMap(byHolder, ep.n.x, ep);
 
   const structural = new Map<Endpoint, Endpoint[]>();
   const verdicts = new Map<Endpoint, Verdict>();
-  for (const endpoint of endpoints) {
-    const candidates = (byHolder.get(endpoint.target) ?? []).filter(
-      (candidate) =>
-        candidate.target === endpoint.node.slot.source &&
-        // The asking slot itself is never a candidate; a self edge needs two
-        // distinct fields.
-        candidate.node !== endpoint.node &&
-        // Two direct variant carriers never pair: neither owns the other's
-        // storage, and a carrier-wide name cannot choose a member.
-        !(candidate.variant !== undefined && endpoint.variant !== undefined)
+  for (const ep of endpoints) {
+    const candidates = (byHolder.get(ep.t) ?? []).filter(
+      (c) =>
+        c.t === ep.n.x &&
+        c.n !== ep.n &&
+        !(c.v !== undefined && ep.v !== undefined)
     );
-    structural.set(endpoint, candidates);
-    verdicts.set(endpoint, decide(endpoint, candidates));
+    structural.set(ep, candidates);
+    const exact = matching(ep, candidates);
+    verdicts.set(
+      ep,
+      exact.length === 1
+        ? exact[0]!
+        : exact.length > 1
+          ? 2
+          : candidates.length === 0 || ep.v !== undefined
+            ? 0
+            : 1
+    );
   }
 
-  const declared = settleJunctionModels(
+  const [jmPairs, jmSides, jmCause] = settleJunctionModels(
     endpoints,
     byHolder,
     structural,
     verdicts,
-    registration.byIdentity,
+    byIdentity,
     issues
   );
-  if (declared.cause) return { ok: false, issues, cause: declared.cause };
+  if (jmCause) return { ok: false, issues, cause: jmCause };
 
-  reportPairingIssues(endpoints, structural, verdicts, issues, declared.sides);
+  reportPairingIssues(endpoints, structural, verdicts, issues, jmSides);
 
-  const publication: Publication = {
-    edges: [],
-    slots: [],
-    storedReferences: [],
-    junctionTables: new Map(),
-    junctionNames: [],
-    junctionModels: declared.pairs,
-    junctionSides: declared.sides,
-    issues,
+  const pub: Publication = {
+    e: [],
+    s: [],
+    r: [],
+    jt: new Map(),
+    jn: [],
+    js: jmSides,
+    i: issues,
   };
 
-  for (const endpoint of endpoints) {
-    const verdict = verdicts.get(endpoint);
-    if (verdict?.kind !== "paired") continue;
-    const partner = verdict.partner;
-    if (endpoint.variant !== undefined || partner.variant !== undefined) {
+  for (const ep of endpoints) {
+    const partner = pairedOf(verdicts, ep);
+    if (
+      !partner ||
+      ep.v !== undefined ||
+      partner.v !== undefined ||
+      !pairedOf(verdicts, partner) ||
+      ep.o > partner.o
+    )
       continue;
-    }
-    // Both endpoints of an ordinary pair must select each other, and the pair
-    // is resolved once, from its canonically first endpoint.
-    if (verdicts.get(partner)?.kind !== "paired") continue;
-    if (endpoint.order > partner.order) continue;
-    const edge = resolveOrdinaryPair(endpoint, partner, publication);
+    const edge = resolveOrdinaryPair(ep, partner, pub);
     if (!edge) continue;
-    publication.edges.push(edge);
-    publication.slots.push(
-      { slot: endpoint.node.slot, edge },
-      { slot: partner.node.slot, edge }
-    );
+    pub.e.push(edge);
+    pub.s.push({ slot: ep.n.s, edge }, { slot: partner.n.s, edge });
   }
-  // After every ordinary pair, so a side with an inverse of its own has already
-  // published the foreign key its junction reads.
-  for (const pair of declared.pairs.values())
-    resolveModelJunction(pair, publication);
-  reportJunctionTableClaims(publication, context, checked);
-  if (!checked) {
-    reportRequiredCycles(publication, registration.byIdentity);
-  }
+  for (const pair of jmPairs.values()) resolveModelJunction(pair, pub);
+  reportJunctionTableClaims(pub, context, checked);
+  if (!checked) reportRequiredCycles(pub, byIdentity);
 
-  resolveVariantCarriers(
-    { schema, context, nodes, endpoints, verdicts },
-    publication
-  );
+  resolveCarriers(schema, context, nodes, endpoints, verdicts, pub);
 
   if (issues.some((entry) => entry.severity === "error")) {
     return { ok: false, issues };
   }
-  const index = buildIndex(registration.models, publication.slots);
-  // Identifier domains are DERIVED from the edges just published, so they are
-  // derived here and not by a rule beside the gate: every consumer that threads
-  // the index reads them, and a schema whose foreign keys cannot agree on what
-  // a column holds must not become an index at all.
+  const index = buildIndex(schema, pub.s);
   const identifiers = deriveIdDomains(index, context);
   if (identifiers.issues.length > 0) {
     return { ok: false, issues: [...issues, ...identifiers.issues] };
@@ -441,46 +421,13 @@ export function resolveSchemaRelations(
 }
 
 interface Publication {
-  readonly edges: ResolvedRelationEdge[];
-  readonly slots: ResolvedSlot[];
-  readonly storedReferences: StoredReferenceFact[];
-  /** Junction table name → the endpoint paths that claim it. */
-  readonly junctionTables: Map<string, string[]>;
-  /** Table and reverse-index names every ordinary junction reserves. */
-  readonly junctionNames: string[];
-  /** The pairs whose junction is a declared model, by their first endpoint. */
-  readonly junctionModels: ReadonlyMap<Endpoint, ModelJunctionPair>;
-  /** Their to-ones with no inverse of their own: each publishes its edge alone. */
-  readonly junctionSides: ReadonlySet<Endpoint>;
-  readonly issues: SchemaValidationIssue[];
-}
-
-// =============================================================================
-// REGISTRATION
-// =============================================================================
-
-interface Registration {
-  /** Schema key → model, first claim only. */
-  readonly models: ReadonlyMap<string, Model<any>>;
-  /** Identity lookup from a settled target value to the model it is. */
-  readonly byIdentity: ReadonlyMap<unknown, RegisteredModel>;
-}
-
-/**
- * Index the schema by key and by model identity.
- *
- * There is no duplicate-registration check HERE. "One model object binds one
- * schema key" is proved by the registration preflight before hydration writes
- * anything (§7.1), which every effect-capable boundary runs before it reaches
- * this gate — so a second check would be a second guard for one invariant, and a
- * later one, after the names it protects were already written.
- */
-function registerModels(schema: Schema): Registration {
-  const byIdentity = new Map<unknown, RegisteredModel>();
-  for (const [name, model] of schema) {
-    byIdentity.set(model, { model, name });
-  }
-  return { models: schema, byIdentity };
+  readonly e: ResolvedRelationEdge[];
+  readonly s: ResolvedSlot[];
+  readonly r: StoredReferenceFact[];
+  readonly jt: Map<string, string[]>;
+  readonly jn: string[];
+  readonly js: ReadonlySet<Endpoint>;
+  readonly i: SchemaValidationIssue[];
 }
 
 // =============================================================================
@@ -489,151 +436,96 @@ function registerModels(schema: Schema): Registration {
 
 function collectSlotNodes(models: ReadonlyMap<string, Model<any>>): SlotNode[] {
   const nodes: SlotNode[] = [];
-  let order = 0;
-  for (const [modelName, model] of models) {
-    // A view declares no relation: it inherits its source's (`buildIndex`).
+  for (const [m, model] of models) {
     if (viewFacts(model)) continue;
-    const relations: Record<string, AnyRelation> = model["~"].state.relations;
-    for (const [field, relation] of Object.entries(relations)) {
+    const relations: Record<string, AnyRelation> = stateOf(model).relations;
+    for (const [f, r] of Object.entries(relations)) {
       nodes.push({
-        slot: { source: model, field },
-        modelName,
-        field,
-        order: order++,
-        state: relation["~"].state,
-        relation,
+        s: { source: model, field: f },
+        x: model,
+        m,
+        f,
+        t: stateOf(r),
+        r,
       });
     }
   }
   return nodes;
 }
 
-interface Settlement {
-  readonly endpoints: Endpoint[];
-  readonly cause: Error | undefined;
+function settleRegistered(
+  run: () => unknown,
+  code: string,
+  node: SlotNode,
+  byIdentity: ReadonlyMap<unknown, RegisteredModel>,
+  issues: SchemaValidationIssue[],
+  label: string,
+  unreg: string
+): readonly [RegisteredModel | undefined, Error | undefined] {
+  let settled: unknown;
+  try {
+    settled = run();
+  } catch (thrown) {
+    const cause = thrownAsError(thrown);
+    issues.push(
+      refusal(
+        code,
+        node,
+        `${label} threw: ${cause.message}`,
+        "Return registered model"
+      )
+    );
+    return [undefined, cause];
+  }
+  const reg = byIdentity.get(settled);
+  if (!reg) issues.push(refusal(code, node, unreg, "Register model"));
+  return [reg, undefined];
 }
 
-/**
- * Consume each terminal's lazy once-cell exactly once per slot, in canonical
- * order, and prove the settled value is a registered model.
- *
- * A thrown getter stops resolution: the first failure in canonical order emits
- * its contextual issue and returns the terminal's own settled `Error`, so every
- * schema context observes the same object and later getters stay uninvoked.
- */
 function settleTargets(
   nodes: readonly SlotNode[],
   byIdentity: ReadonlyMap<unknown, RegisteredModel>,
   issues: SchemaValidationIssue[]
-): Settlement {
+): readonly [Endpoint[], Error | undefined] {
   const endpoints: Endpoint[] = [];
   for (const node of nodes) {
-    const target = node.state.target;
-    // A plain relation settles one target, under no variant name.
+    const target = node.t.target;
     const variants =
       target.kind === "model" ? [undefined] : Object.keys(target.entries);
-    for (const variant of variants) {
-      let settled: unknown;
-      try {
-        settled = node.relation["~"].settleTarget(variant);
-      } catch (thrown) {
-        issues.push(
-          thrownTargetIssue(
-            variant === undefined ? "R006" : "P001",
-            node,
-            variant,
-            thrown
-          )
-        );
-        return { endpoints, cause: thrownAsError(thrown) };
-      }
-      const registered = byIdentity.get(settled);
-      if (!registered) {
-        issues.push(unregisteredTargetIssue(node, variant));
-        continue;
-      }
-      endpoints.push(makeEndpoint(node, variant, registered, endpoints.length));
+    for (const v of variants) {
+      const [reg, cause] = settleRegistered(
+        () => node.r["~"].settleTarget(v),
+        v === undefined ? "R006" : "P001",
+        node,
+        byIdentity,
+        issues,
+        `Target for ${v ? `variant '${v}' of ` : ""}'${node.m}.${node.f}'`,
+        v === undefined
+          ? `'${node.m}.${node.f}' targets unregistered model`
+          : `Variant '${v}' of '${node.m}.${node.f}' unregistered`
+      );
+      if (cause) return [endpoints, cause];
+      if (!reg) continue;
+      endpoints.push({
+        n: node,
+        v,
+        t: reg.m,
+        tn: reg.n,
+        nm: node.t.name,
+        c: node.t.cardinality,
+        o: endpoints.length,
+      });
     }
   }
-  return { endpoints, cause: undefined };
-}
-
-function unregisteredTargetIssue(
-  node: SlotNode,
-  variant: string | undefined
-): SchemaValidationIssue {
-  return refusal(
-    variant === undefined ? "R006" : "P001",
-    node,
-    variant === undefined
-      ? `'${node.field}' in '${node.modelName}' targets a model that is not registered in the schema`
-      : `Variant '${variant}' in '${node.modelName}.${node.field}' is not registered in the schema`,
-    variant === undefined
-      ? "Register the target model in the schema passed to the client"
-      : `Register the '${variant}' target model in the schema`
-  );
-}
-
-function makeEndpoint(
-  node: SlotNode,
-  variant: string | undefined,
-  registered: RegisteredModel,
-  order: number
-): Endpoint {
-  return {
-    node,
-    variant,
-    target: registered.model,
-    targetName: registered.name,
-    name: node.state.name,
-    cardinality: node.state.cardinality,
-    order,
-  };
-}
-
-function thrownTargetIssue(
-  code: string,
-  node: SlotNode,
-  variant: string | undefined,
-  thrown: unknown
-): SchemaValidationIssue {
-  const where = variant ? `variant '${variant}' of ` : "";
-  return {
-    code,
-    message: `Target getter for ${where}'${node.modelName}.${node.field}' threw: ${thrownAsError(thrown).message}`,
-    severity: "error",
-    model: node.modelName,
-    relation: node.field,
-    repair: "Make the target getter return a registered model without throwing",
-  };
+  return [endpoints, undefined];
 }
 
 // =============================================================================
 // THE CANDIDATE GRAPH (§6.2)
 // =============================================================================
 
-function decide(endpoint: Endpoint, candidates: readonly Endpoint[]): Verdict {
-  const exact = matching(endpoint, candidates);
-  const [only] = exact;
-  if (only && exact.length === 1) return { kind: "paired", partner: only };
-  if (exact.length > 1) return { kind: "ambiguous" };
-  // §6.2 rule 4 reads the candidate count AFTER the label partition, so a
-  // variant member left with no same-named candidate has zero candidates and
-  // stays a valid direct-only member. The differently named candidate is always
-  // an ordinary slot — carriers never pair with carriers — and it must itself
-  // pair, so the mistake this could hide still reports exactly one diagnostic,
-  // at that slot.
-  if (candidates.length === 0 || endpoint.variant !== undefined) {
-    return { kind: "missing" };
-  }
-  return { kind: "nameMismatch" };
-}
-
-function matching(
-  endpoint: Endpoint,
-  candidates: readonly Endpoint[]
-): Endpoint[] {
-  return candidates.filter((candidate) => candidate.name === endpoint.name);
+function matching(ep: Endpoint, candidates: readonly Endpoint[]): Endpoint[] {
+  return candidates.filter((c) => c.nm === ep.nm);
 }
 
 function reportPairingIssues(
@@ -643,49 +535,63 @@ function reportPairingIssues(
   issues: SchemaValidationIssue[],
   junctionSides: ReadonlySet<Endpoint>
 ): void {
-  for (const endpoint of endpoints) {
-    // A declared junction's side has its partner in the slot that hops through
-    // it, so having no inverse of its own is what it is meant to look like.
-    if (junctionSides.has(endpoint)) continue;
-    const verdict = verdicts.get(endpoint);
-    // Both maps were filled from this same endpoint list, one entry each.
-    const candidates = structural.get(endpoint)!;
-    if (verdict?.kind === "missing") {
-      // A variant member with no candidate is a valid direct-only member.
-      if (endpoint.variant !== undefined) continue;
-      issues.push(missingInverseIssue(endpoint));
-      continue;
+  for (const ep of endpoints) {
+    if (junctionSides.has(ep)) continue;
+    const v = verdicts.get(ep);
+    if (typeof v !== "number") continue;
+    const candidates = structural.get(ep)!;
+    if (v === 0) {
+      if (ep.v === undefined)
+        issues.push(
+          viewFacts(ep.t)
+            ? refusal(
+                "R002",
+                ep.n,
+                `'${path(ep)}' targets view '${ep.tn}'`,
+                "Target view's source"
+              )
+            : refusal(
+                "R002",
+                ep.n,
+                `'${path(ep)}' has no inverse in '${ep.tn}'`,
+                `Add inverse on '${ep.tn}'`
+              )
+        );
+    } else if (v === 2) {
+      const competing = matching(ep, candidates);
+      issues.push(
+        refusal(
+          "R009",
+          ep.n,
+          `${describe(ep)} has ${competing.length} inverses in '${ep.tn}'`,
+          "Match .name() on each pair",
+          competing.map(path)
+        )
+      );
+    } else if (!candidates.some((c) => verdicts.get(c) === 1 && c.o < ep.o)) {
+      issues.push(
+        refusal(
+          "R010",
+          ep.n,
+          `${describe(ep)} name ${ep.nm === undefined ? "none" : `'${ep.nm}'`} unmatched in '${ep.tn}'`,
+          "Match .name() on both ends",
+          candidates.map(path)
+        )
+      );
     }
-    if (verdict?.kind === "ambiguous") {
-      const competing = matching(endpoint, candidates);
-      issues.push(competingInverseIssue(endpoint, competing));
-      continue;
-    }
-    if (verdict?.kind !== "nameMismatch") continue;
-    // A mismatch is a fact about the PAIR, so it is reported once, at the
-    // canonically first of the endpoints that disagree.
-    const disagreeing = candidates.filter(
-      (candidate) => verdicts.get(candidate)?.kind === "nameMismatch"
-    );
-    if (disagreeing.some((partner) => partner.order < endpoint.order)) continue;
-    issues.push(nameMismatchIssue(endpoint, candidates));
   }
 }
 
-function describe(endpoint: Endpoint): string {
-  return endpoint.variant === undefined
-    ? `'${endpoint.node.modelName}.${endpoint.node.field}'`
-    : `Variant '${endpoint.variant}' of '${endpoint.node.modelName}.${endpoint.node.field}'`;
+function describe(ep: Endpoint): string {
+  return ep.v === undefined
+    ? `'${ep.n.m}.${ep.n.f}'`
+    : `Variant '${ep.v}' of '${ep.n.m}.${ep.n.f}'`;
 }
 
-function path(endpoint: Endpoint): string {
-  return endpoint.variant === undefined
-    ? `${endpoint.node.modelName}.${endpoint.node.field}`
-    : `${endpoint.node.modelName}.${endpoint.node.field}.${endpoint.variant}`;
-}
-
-function label(name: string | undefined): string {
-  return name === undefined ? "no name" : `'${name}'`;
+function path(ep: Endpoint): string {
+  return ep.v === undefined
+    ? `${ep.n.m}.${ep.n.f}`
+    : `${ep.n.m}.${ep.n.f}.${ep.v}`;
 }
 
 // =============================================================================
@@ -695,390 +601,310 @@ function label(name: string | undefined): string {
 function resolveOrdinaryPair(
   first: Endpoint,
   second: Endpoint,
-  publication: Publication
+  pub: Publication
 ): ResolvedOrdinaryEdge | undefined {
-  const issues = publication.issues;
   const endpoints: readonly [RelationSlot, RelationSlot] = [
-    first.node.slot,
-    second.node.slot,
+    first.n.s,
+    second.n.s,
   ];
-  if (first.cardinality === "many" && second.cardinality === "many") {
-    return resolveJunctionEdge(first, second, endpoints, publication);
+  if (first.c === "many" && second.c === "many") {
+    return resolveJunctionEdge(first, second, endpoints, pub);
+  }
+  const pair = [first, second];
+  const badJ = pair.find((ep) => ep.n.t.junction !== undefined);
+  if (badJ) {
+    pub.i.push(misplaced(badJ, "junction", "junction pairs"));
+    return;
   }
 
-  for (const endpoint of [first, second]) {
-    if (endpoint.node.state.junction === undefined) continue;
-    issues.push(
-      misplaced(endpoint, "junction configuration", "an ordinary junction pair")
-    );
-    return undefined;
-  }
-
-  const owners = [first, second].filter(
-    (endpoint) => endpoint.node.state.foreignKey !== undefined
-  );
+  const owners = pair.filter((ep) => ep.n.t.foreignKey !== undefined);
   if (owners.length === 2) {
-    issues.push(doubleOwnerIssue(first, second));
-    return undefined;
+    pub.i.push(
+      refusal(
+        "CM003",
+        first.n,
+        `'${path(first)}' and '${path(second)}' both declare FK`,
+        "Drop FK from one end",
+        [path(first), path(second)]
+      )
+    );
+    return;
   }
   const owner = owners[0];
   if (!owner) {
-    // Name the ONE singular endpoint when exactly one is singular — that is
-    // the end whose slot cannot be empty and so the one that must store the
-    // key. Otherwise the canonically first endpoint carries the refusal.
-    const [onlySingular, alsoSingular] = [first, second].filter(
-      (endpoint) => endpoint.cardinality === "one"
+    const [onlyOne, alsoOne] = pair.filter((ep) => ep.c === "one");
+    const req = onlyOne && !alsoOne ? onlyOne : first;
+    pub.i.push(
+      refusal(
+        "FK004",
+        req.n,
+        `'${path(req)}' has no FK`,
+        `Add .fields().references() on '${path(req)}'`
+      )
     );
-    const required = onlySingular && !alsoSingular ? onlySingular : first;
-    issues.push(missingForeignKeyIssue(required));
-    return undefined;
+    return;
   }
 
   const partner = owner === first ? second : first;
-  const unique = first.cardinality === "one" && second.cardinality === "one";
-  const reference = storedReference(owner, partner, unique, publication);
+  const unique = first.c === "one" && second.c === "one";
+  const reference = storedReference(owner, partner, unique, pub);
   return (
     reference && {
       kind: "foreignKey",
       endpoints,
-      owner: owner.node.slot,
+      owner: owner.n.s,
       reference,
       unique,
     }
   );
 }
 
-/**
- * The reference `owner` stores towards `partner`, checked, and published as
- * the fact later name planning reads. A unique key under a collection is
- * refused here, for an ordinary pair and for a junction model's side alike.
- */
 function storedReference(
   owner: Endpoint,
   partner: Endpoint,
   unique: boolean,
-  publication: Publication
+  pub: Publication
 ): ResolvedStoredReference | undefined {
-  const foreignKey = owner.node.state.foreignKey!;
-  // The owner IS an endpoint whose foreign key is defined: its caller chose it
-  // for that, so the fact is not asked again here.
-  const check = checkStoredReference({
-    modelName: owner.node.modelName,
-    model: owner.node.slot.source,
-    relationName: owner.node.field,
-    targetName: partner.node.modelName,
-    target: partner.node.slot.source,
-    foreignKey,
-  });
-  publication.issues.push(...check.issues);
-  if (!unique && declaresUniqueKey(owner.node.slot.source, foreignKey.fields)) {
-    publication.issues.push(
-      uniqueCollectionKeyIssue(owner, partner, foreignKey)
+  const fk = owner.n.t.foreignKey!;
+  const [reference, refIssues] = checkStoredReference(
+    owner.n.m,
+    owner.n.x,
+    owner.n.f,
+    partner.n.m,
+    partner.n.x,
+    fk
+  );
+  pub.i.push(...refIssues);
+  if (!unique && findReferenceableKey(owner.n.x, fk.fields) !== undefined) {
+    pub.i.push(
+      refusal(
+        "FK009",
+        owner.n,
+        `'${path(owner)}' unique FK contradicts to-many '${path(partner)}'`,
+        `Drop unique on [${fk.fields.join(", ")}] or use s.toOne`
+      )
     );
-    return undefined;
+    return;
   }
-  if (!check.reference) return undefined;
-  // The published local columns follow the NORMALIZED member order (a permuted
-  // referenced tuple is reordered to its matched target key by
-  // `checkStoredReference`), so the automatic-index name this fact reserves is
-  // the same one the serializer derives from the members.
-  publication.storedReferences.push({
-    owner: owner.node.slot.source,
-    fields: check.reference.members.map((member) => member.foreignField),
-    unique,
+  if (!reference) return;
+  pub.r.push({
+    o: owner.n.x,
+    f: reference.members.map((m) => m.foreignField),
+    u: unique,
   });
-  return check.reference;
+  return reference;
 }
 
 function resolveJunctionEdge(
   first: Endpoint,
   second: Endpoint,
   endpoints: readonly [RelationSlot, RelationSlot],
-  publication: Publication
+  pub: Publication
 ): ResolvedOrdinaryEdge | undefined {
-  const issues = publication.issues;
   const configured = [first, second].filter(
-    (endpoint) => endpoint.node.state.junction !== undefined
+    (ep) => ep.n.t.junction !== undefined
   );
   if (configured.length === 2) {
-    issues.push(
+    pub.i.push(
       refusal(
         "R011",
-        first.node,
-        `'${first.node.modelName}.${first.node.field}' and '${second.node.modelName}.${second.node.field}' both configure this junction; exactly one endpoint owns every override`,
-        "Keep the junction configuration on one endpoint only",
+        first.n,
+        `'${path(first)}' and '${path(second)}' both configure junction`,
+        "Configure on one end",
         [path(first), path(second)]
       )
     );
-    return undefined;
+    return;
   }
-  // `configured` holds the endpoints whose junction value is set, so the sole
-  // configuring endpoint's overrides are there to read.
   const configuring = configured[0];
-  // A declared model's edge waits for its sides' foreign keys, once every pair
-  // has resolved; one that cannot be resolved has already said why.
-  if (configuring?.node.state.junction?.model !== undefined) return undefined;
+  if (configuring?.n.t.junction?.model !== undefined) return;
   const overrides =
     configuring === undefined
       ? undefined
       : configuring === first
-        ? configuring.node.state.junction
-        : mirrorOverrides(configuring.node.state.junction!);
+        ? configuring.n.t.junction
+        : mirrorOverrides(configuring.n.t.junction!);
 
-  const sourceRowKey =
-    getModelKeyCatalog(first.node.slot.source).rowKey?.fields ?? [];
-  const targetRowKey =
-    getModelKeyCatalog(second.node.slot.source).rowKey?.fields ?? [];
+  const rk = (ep: Endpoint) => getModelKeyCatalog(ep.n.x).rowKey?.fields ?? [];
+  const sourceRowKey = rk(first);
+  const targetRowKey = rk(second);
   const names = resolveOrdinaryJunctionNames({
-    sourceModelName: first.node.modelName,
-    targetModelName: second.node.modelName,
-    sourceField: first.node.field,
-    targetField: second.node.field,
+    sourceModelName: first.n.m,
+    targetModelName: second.n.m,
+    sourceField: first.n.f,
+    targetField: second.n.f,
     sourceRowKeyIsCompound: sourceRowKey.length > 1,
     targetRowKeyIsCompound: targetRowKey.length > 1,
-    pairName: first.name,
+    pairName: first.nm,
     overrides,
   });
-  claimJunctionTable(publication, names.table, first, second);
+  pushMap(pub.jt, names.table, `${path(first)}, ${path(second)}`);
+  const sideInput = (
+    ep: Endpoint,
+    rowKey: readonly string[],
+    token: string,
+    side: "source" | "target"
+  ) => ({
+    model: ep.n.x,
+    modelName: ep.n.m,
+    rowKey,
+    token,
+    ...(overrides?.onDelete?.[side] && { onDelete: overrides.onDelete[side] }),
+    ...(overrides?.onUpdate?.[side] && { onUpdate: overrides.onUpdate[side] }),
+  });
   try {
     const topology = resolveJunctionTopology({
       table: names.table,
-      source: {
-        model: first.node.slot.source,
-        modelName: first.node.modelName,
-        rowKey: sourceRowKey,
-        token: names.sourceToken,
-        ...sideActions(overrides, "source"),
-      },
-      target: {
-        model: second.node.slot.source,
-        modelName: second.node.modelName,
-        rowKey: targetRowKey,
-        token: names.targetToken,
-        ...sideActions(overrides, "target"),
-      },
-      pairName: first.name,
+      source: sideInput(first, sourceRowKey, names.sourceToken, "source"),
+      target: sideInput(second, targetRowKey, names.targetToken, "target"),
+      pairName: first.nm,
     });
     topology.foreignKeyName("source");
     topology.foreignKeyName("target");
-    publication.junctionNames.push(names.table, topology.reverseIndexName());
+    pub.jn.push(names.table, topology.reverseIndexName());
     return { kind: "junction", endpoints, topology };
   } catch (error) {
-    issues.push(
+    pub.i.push(
       refusal(
         error instanceof JunctionPhysicalNameError && error.kind === "collision"
           ? "JT003"
           : "JT002",
-        first.node,
+        first.n,
         thrownAsError(error).message,
-        "Give this junction an explicit .through(...) table and distinct .source(...)/.target(...) tokens"
+        "Set .through()/.source()/.target()"
       )
     );
-    return undefined;
+    return;
   }
-}
-
-function claimJunctionTable(
-  publication: Publication,
-  table: string,
-  first: Endpoint,
-  second: Endpoint
-): void {
-  const claims = publication.junctionTables.get(table);
-  const claim = `${path(first)}, ${path(second)}`;
-  if (claims) claims.push(claim);
-  else publication.junctionTables.set(table, [claim]);
 }
 
 /** JT001: one physical junction table belongs to exactly one resolved pair. */
 function reportJunctionTableClaims(
-  publication: Publication,
+  pub: Publication,
   context: ValidationContext,
   checked: boolean
 ): void {
-  for (const [table, claims] of publication.junctionTables) {
+  for (const [table, claims] of pub.jt) {
     const models = context.tableToModels.get(table);
     if (models) {
-      publication.issues.push({
-        code: "JT003",
-        message: `Junction '${table}' for ${claims.join("; ")} collides with the table of registered model ${models.join(", ")}`,
-        severity: "error",
-        candidates: models,
-        repair:
-          "Choose an unoccupied .through(...) table or map the model to a distinct table",
-      });
+      pub.i.push(
+        err(
+          "JT003",
+          `Junction '${table}' collides with table of ${models.join(", ")}`,
+          { candidates: models, repair: "Change .through() or .map()" }
+        )
+      );
     }
     if (checked || claims.length < 2) continue;
-    publication.issues.push({
-      code: "JT001",
-      message: `Junction '${table}' is claimed by more than one relation pair: ${claims.join("; ")}`,
-      severity: "error",
-      candidates: claims,
-      repair:
-        "Give each pair its own .through(...) table or a distinct .name(...)",
-    });
+    pub.i.push(
+      err("JT001", `Junction '${table}' claimed by: ${claims.join("; ")}`, {
+        candidates: claims,
+        repair: "Use distinct .through() or .name()",
+      })
+    );
   }
 }
 
-/**
- * CM002: a cycle of required foreign keys can never be inserted.
- *
- * "Required" is derived, not declared: a foreign key whose every local member is
- * non-nullable makes its target an insert dependency of its owner.
- */
 function reportRequiredCycles(
-  publication: Publication,
+  pub: Publication,
   byIdentity: ReadonlyMap<unknown, RegisteredModel>
 ): void {
   const graph = new Map<string, string[]>();
-  for (const registered of byIdentity.values()) graph.set(registered.name, []);
-  for (const edge of publication.edges) {
+  for (const edge of pub.e) {
     if (edge.kind !== "foreignKey") continue;
-    const owner = edge.owner;
-    const scalars = owner.source["~"].state.scalars;
-    const required = edge.reference.members.every(
-      (member) => scalars[member.foreignField]?.["~"].state.nullable !== true
-    );
-    if (!required) continue;
-    const [first, second] = edge.endpoints;
-    const partner = first === owner ? second : first;
-    const from = byIdentity.get(owner.source)?.name;
-    const to = byIdentity.get(partner.source)?.name;
-    if (from !== undefined && to !== undefined) graph.get(from)?.push(to);
+    const {
+      owner,
+      endpoints: [first, second],
+      reference,
+    } = edge;
+    const scalars = stateOf(owner.source).scalars;
+    if (reference.members.some((m) => isNull(scalars[m.foreignField])))
+      continue;
+    const from = byIdentity.get(owner.source)?.n;
+    const to = byIdentity.get((first === owner ? second : first).source)?.n;
+    if (from !== undefined && to !== undefined) pushMap(graph, from, to);
   }
 
-  const visited = new Set<string>();
-  const stack = new Set<string>();
+  const mark = new Map<string, 1 | 2>();
   const reported = new Set<string>();
   const walk = (node: string, trail: string[]): void => {
-    if (stack.has(node)) {
+    const state = mark.get(node);
+    if (state === 1) {
       const cycle = [...trail.slice(trail.indexOf(node)), node];
       const key = [...cycle].sort().join("->");
       if (reported.has(key)) return;
       reported.add(key);
-      publication.issues.push(requiredCycleIssue(cycle));
+      pub.i.push(
+        err("CM002", `Circular required relations: ${cycle.join(" → ")}`, {
+          repair: "Make one FK nullable",
+        })
+      );
       return;
     }
-    if (visited.has(node)) return;
-    visited.add(node);
-    stack.add(node);
+    if (state === 2) return;
+    mark.set(node, 1);
     trail.push(node);
-    // Seeded for every registered model, and a neighbour IS a registered name.
-    for (const neighbor of graph.get(node)!) walk(neighbor, trail);
-    stack.delete(node);
+    for (const neighbor of graph.get(node) ?? []) walk(neighbor, trail);
+    mark.set(node, 2);
     trail.pop();
   };
-  for (const node of graph.keys()) {
-    if (!visited.has(node)) walk(node, []);
-  }
+  for (const node of graph.keys()) if (!mark.has(node)) walk(node, []);
 }
 
-/**
- * The other endpoint's view of one owner's overrides: the two sides swap —
- * the side tokens and, with them, each action pair's sides.
- */
-function mirrorOverrides(
-  overrides: JunctionOverrideView
-): JunctionOverrideView {
+function mirrorOverrides(o: JunctionOverrideView): JunctionOverrideView {
+  const swap = (a: JunctionSideActions | undefined) =>
+    a && { source: a.target, target: a.source };
   return {
-    ...(overrides.table === undefined ? {} : { table: overrides.table }),
-    ...(overrides.target === undefined ? {} : { source: overrides.target }),
-    ...(overrides.source === undefined ? {} : { target: overrides.source }),
-    ...(overrides.onDelete === undefined
-      ? {}
-      : { onDelete: swapSides(overrides.onDelete) }),
-    ...(overrides.onUpdate === undefined
-      ? {}
-      : { onUpdate: swapSides(overrides.onUpdate) }),
+    ...(o.table !== undefined && { table: o.table }),
+    ...(o.target !== undefined && { source: o.target }),
+    ...(o.source !== undefined && { target: o.source }),
+    ...(o.onDelete && { onDelete: swap(o.onDelete) }),
+    ...(o.onUpdate && { onUpdate: swap(o.onUpdate) }),
   };
 }
 
-function swapSides(actions: JunctionSideActions): JunctionSideActions {
-  return { source: actions.target, target: actions.source };
-}
-
-/** One oriented side's slice of the owner's actions, for the topology. */
-function sideActions(
-  overrides: JunctionOverrideView | undefined,
-  side: "source" | "target"
-) {
-  const onDelete = overrides?.onDelete?.[side];
-  const onUpdate = overrides?.onUpdate?.[side];
-  return {
-    ...(onDelete === undefined ? {} : { onDelete }),
-    ...(onUpdate === undefined ? {} : { onUpdate }),
-  };
-}
-
-/** A refusal about one declared slot: every such issue is an error on it. */
 function refusal(
   code: string,
-  at: { readonly modelName: string; readonly field: string },
+  at: SlotNode,
   message: string,
   repair: string,
   candidates?: readonly string[]
 ): SchemaValidationIssue {
-  return {
+  return relErr(
     code,
+    at.m,
+    at.f,
     message,
-    severity: "error",
-    model: at.modelName,
-    relation: at.field,
-    ...(candidates && { candidates }),
     repair,
-  };
+    candidates && { candidates }
+  );
 }
 
 function misplaced(
-  endpoint: Endpoint,
+  ep: Endpoint,
   what: string,
   where: string
 ): SchemaValidationIssue {
   return refusal(
     "R012",
-    endpoint.node,
-    `${describe(endpoint)} declares ${what}, which only ${where} may carry`,
-    `Remove ${what} from '${endpoint.node.modelName}.${endpoint.node.field}'`
+    ep.n,
+    `${describe(ep)} cannot declare ${what} (only ${where})`,
+    `Remove ${what} from '${path(ep)}'`
   );
-}
-
-function declaresUniqueKey(
-  model: Model<any>,
-  fields: readonly string[]
-): boolean {
-  return findReferenceableKey(model, fields) !== undefined;
 }
 
 // =============================================================================
 // A DECLARED MODEL AS THE JUNCTION
 // =============================================================================
 
-/** One pair whose junction a model holds, oriented as its edge will be. */
 interface ModelJunctionPair {
-  readonly first: Endpoint;
-  readonly second: Endpoint;
-  readonly context: JunctionModelContext;
-  /** The to-one the FIRST endpoint hops through, and the second's. */
-  readonly firstSide: Endpoint;
-  readonly secondSide: Endpoint;
+  readonly a: Endpoint;
+  readonly b: Endpoint;
+  readonly c: JunctionModelContext;
+  readonly as: Endpoint;
+  readonly bs: Endpoint;
 }
 
-interface JunctionModelSettlement {
-  readonly pairs: ReadonlyMap<Endpoint, ModelJunctionPair>;
-  /** Side relations whose lack of an inverse is not an error. */
-  readonly sides: ReadonlySet<Endpoint>;
-  readonly cause?: Error;
-}
-
-/**
- * Settle every `.through(() => model)` exactly once, and decide which to-one of
- * that model each side reads. It runs before pairing issues are reported, because
- * a side with no inverse of its own is the expected shape and must not be R002.
- *
- * A thrown thunk stops resolution like a thrown target getter. A pair whose
- * endpoints did not pair is left to the pairing diagnostics: which slot it would
- * have been is not known, and neither are its sides.
- */
 function settleJunctionModels(
   endpoints: readonly Endpoint[],
   byHolder: ReadonlyMap<Model<any>, Endpoint[]>,
@@ -1086,730 +912,471 @@ function settleJunctionModels(
   verdicts: ReadonlyMap<Endpoint, Verdict>,
   byIdentity: ReadonlyMap<unknown, RegisteredModel>,
   issues: SchemaValidationIssue[]
-): JunctionModelSettlement {
+): readonly [
+  ReadonlyMap<Endpoint, ModelJunctionPair>,
+  ReadonlySet<Endpoint>,
+  Error | undefined,
+] {
   const pairs = new Map<Endpoint, ModelJunctionPair>();
   const sides = new Set<Endpoint>();
   const claims = new Map<Model<any>, string>();
-  // A to-one with nothing to pair with is expected of a junction's side, and
-  // reporting it would only distract from why that junction was refused.
   const exempt = (side: Endpoint) => {
-    const verdict = verdicts.get(side);
+    const v = verdicts.get(side);
     if (
-      verdict?.kind === "missing" ||
-      (verdict?.kind === "nameMismatch" &&
-        structural
-          .get(side)!
-          .every((candidate) => verdicts.get(candidate)?.kind === "paired"))
+      v === 0 ||
+      (v === 1 &&
+        structural.get(side)!.every((c) => typeof verdicts.get(c) === "object"))
     )
       sides.add(side);
   };
-  for (const endpoint of endpoints) {
-    const { node } = endpoint;
-    if (node.state.junction?.model === undefined) continue;
-    const holder = { holderName: node.modelName, holderField: node.field };
-    let settled: unknown;
-    try {
-      settled = node.relation["~"].settleJunctionModel!();
-    } catch (thrown) {
-      issues.push(
-        junctionIssue(
-          "JT004",
-          holder,
-          `Junction model getter for '${path(endpoint)}' threw: ${thrownAsError(thrown).message}`,
-          "Return a registered model from the .through(...) getter"
-        )
-      );
-      return { pairs, sides, cause: thrownAsError(thrown) };
-    }
-    const registered = byIdentity.get(settled);
-    if (!registered) {
-      issues.push(
-        junctionIssue(
-          "JT004",
-          holder,
-          `'${path(endpoint)}' goes through a model that is not registered in the schema`,
-          "Register the junction model in the schema"
-        )
-      );
-      continue;
-    }
-    const held = byHolder.get(registered.model) ?? [];
-    const pair = settleJunctionPair(
-      endpoint,
-      registered,
-      held,
-      verdicts,
-      claims,
-      issues
+  for (const ep of endpoints) {
+    const node = ep.n;
+    if (node.t.junction?.model === undefined) continue;
+    const [reg, cause] = settleRegistered(
+      () => node.r["~"].settleJunctionModel!(),
+      "JT004",
+      node,
+      byIdentity,
+      issues,
+      `Junction getter for '${path(ep)}'`,
+      `'${path(ep)}' goes through unregistered model`
     );
+    if (cause) return [pairs, sides, cause];
+    if (!reg) continue;
+    const held = byHolder.get(reg.m) ?? [];
+    const pair = settleJunctionPair(ep, reg, held, verdicts, claims, issues);
     if (!pair) {
-      for (const candidate of held)
-        if (candidate.cardinality === "one") exempt(candidate);
+      for (const c of held) if (c.c === "one") exempt(c);
       continue;
     }
-    pairs.set(pair.first, pair);
-    exempt(pair.firstSide);
-    exempt(pair.secondSide);
+    pairs.set(pair.a, pair);
+    exempt(pair.as);
+    exempt(pair.bs);
   }
-  return { pairs, sides };
+  return [pairs, sides, undefined];
 }
 
-/** One declaring endpoint's pair and its two sides; refused pairs say why. */
 function settleJunctionPair(
-  endpoint: Endpoint,
-  registered: RegisteredModel,
+  ep: Endpoint,
+  reg: RegisteredModel,
   held: readonly Endpoint[],
   verdicts: ReadonlyMap<Endpoint, Verdict>,
   claims: Map<Model<any>, string>,
   issues: SchemaValidationIssue[]
 ): ModelJunctionPair | undefined {
-  const { node } = endpoint;
-  // A pair that did not pair, or a to-one declaring it, has its own diagnostic.
-  const verdict = verdicts.get(endpoint);
-  if (verdict?.kind !== "paired") return undefined;
-  const partner = verdict.partner;
+  const node = ep.n;
+  const partner = pairedOf(verdicts, ep);
   if (
-    endpoint.cardinality !== "many" ||
-    partner.cardinality !== "many" ||
-    partner.variant !== undefined ||
-    verdicts.get(partner)?.kind !== "paired" ||
-    // Two endpoints declaring one junction is R011's, from the ordinary path.
-    partner.node.state.junction !== undefined
+    !partner ||
+    ep.c !== "many" ||
+    partner.c !== "many" ||
+    partner.v !== undefined ||
+    !pairedOf(verdicts, partner) ||
+    partner.n.t.junction !== undefined
   )
-    return undefined;
+    return;
 
-  const { model, name: modelName } = registered;
-  const context: JunctionModelContext = {
-    model,
-    modelName,
-    declaredAt: path(endpoint),
-    holderName: node.modelName,
-    holderField: node.field,
+  const { m: model, n: modelName } = reg;
+  const ctx: JunctionModelContext = {
+    m: model,
+    mn: modelName,
+    at: path(ep),
+    hn: node.m,
+    hf: node.f,
+  };
+  const fail = (code: string, msg: string, repair: string) => {
+    issues.push(relErr(code, ctx.hn, ctx.hf, msg, repair));
+    return undefined;
   };
   const claimedBy = claims.get(model);
   if (claimedBy !== undefined) {
-    issues.push(
-      junctionIssue(
-        "JT009",
-        context,
-        `'${modelName}' is already the junction of '${claimedBy}'`,
-        `Declare a separate junction model for '${context.declaredAt}'`
-      )
+    return fail(
+      "JT009",
+      `'${modelName}' already junction of '${claimedBy}'`,
+      "Use another junction model"
     );
-    return undefined;
   }
-  claims.set(model, context.declaredAt);
-  const relations: Record<string, AnyRelation> = model["~"].state.relations;
+  claims.set(model, ctx.at);
+  const relations: Record<string, AnyRelation> = stateOf(model).relations;
   if (
-    Object.values(relations).some(
-      (relation) => relation["~"].state.target.kind === "variants"
-    )
+    Object.values(relations).some((r) => stateOf(r).target.kind === "variants")
   ) {
-    issues.push(
-      junctionIssue(
-        "JT007",
-        context,
-        `'${modelName}' stores a polymorphic relation, so it cannot be the junction of '${context.declaredAt}'`,
-        `Remove the polymorphic relation from '${modelName}', or use it through its own delegate`
-      )
+    return fail(
+      "JT007",
+      `'${modelName}' has polymorphic relation`,
+      "Remove polymorphic relation"
     );
-    return undefined;
   }
-  const overrides = node.state.junction!;
-  const selfRelation = node.slot.source === partner.node.slot.source;
-  // The relation one side reads: the one it names, else the only candidate aimed
-  // at its model. A self relation has two candidates by construction and no way
-  // to tell which is which, so it states both, whatever the count of candidates.
+  const overrides = node.t.junction!;
+  const selfRelation = node.x === partner.n.x;
   const choose = (side: "source" | "target", at: Endpoint) => {
     const named = overrides[side];
     if (named !== undefined) return named;
-    const endpointName = at.node.modelName;
     if (selfRelation) {
-      issues.push(
-        junctionIssue(
-          "JT006",
-          context,
-          `'${context.declaredAt}' is a self relation through '${modelName}', so it must state .${side}(...): two to-one relations aim at '${endpointName}'`,
-          `Name the to-one relations of '${modelName}' with .source(...) and .target(...)`
-        )
-      );
-      return undefined;
-    }
-    const aimed = held.filter(
-      (candidate) =>
-        candidate.cardinality === "one" &&
-        candidate.target === at.node.slot.source
-    );
-    const [only] = aimed;
-    if (only && aimed.length === 1) return only.node.field;
-    issues.push(
-      junctionIssue(
+      return fail(
         "JT006",
-        context,
-        `'${context.declaredAt}' cannot choose its ${side} side: '${modelName}' has ${aimed.length} to-one relations aimed at '${endpointName}', and exactly one is required`,
-        `Name the relation with .${side}(...)`
-      )
-    );
-    return undefined;
+        `Self junction '${ctx.at}' via '${modelName}' needs .${side}()`,
+        "Set .source() and .target()"
+      );
+    }
+    const aimed = held.filter((c) => c.c === "one" && c.t === at.n.x);
+    return aimed.length === 1
+      ? aimed[0]!.n.f
+      : fail(
+          "JT006",
+          `'${ctx.at}' ${side}: '${modelName}' has ${aimed.length} to-one(s) to '${at.n.m}'`,
+          `Set .${side}()`
+        );
   };
-  const sourceName = choose("source", endpoint);
+  const sourceName = choose("source", ep);
   const targetName = choose("target", partner);
-  if (sourceName === undefined || targetName === undefined) return undefined;
-  const source = settleSide(
-    context,
-    "source",
-    sourceName,
-    endpoint,
-    held,
-    issues
-  );
-  const target = settleSide(
-    context,
-    "target",
-    targetName,
-    partner,
-    held,
-    issues
-  );
-  if (!(source && target)) return undefined;
+  if (sourceName === undefined || targetName === undefined) return;
+  const source = settleSide(ctx, "source", sourceName, ep, held, issues);
+  const target = settleSide(ctx, "target", targetName, partner, held, issues);
+  if (!(source && target)) return;
   if (source === target) {
-    issues.push(
-      junctionIssue(
-        "JT005",
-        context,
-        `'${context.declaredAt}' names '${sourceName}' as both of its sides`,
-        `Name two different to-one relations of '${modelName}'`
-      )
+    return fail(
+      "JT005",
+      `'${ctx.at}' uses '${sourceName}' for both sides`,
+      `Use two distinct to-ones on '${modelName}'`
     );
-    return undefined;
   }
-  const firstIsDeclaring = endpoint.order < partner.order;
+  const firstIsDeclaring = ep.o < partner.o;
   return {
-    first: firstIsDeclaring ? endpoint : partner,
-    second: firstIsDeclaring ? partner : endpoint,
-    context,
-    firstSide: firstIsDeclaring ? source : target,
-    secondSide: firstIsDeclaring ? target : source,
+    a: firstIsDeclaring ? ep : partner,
+    b: firstIsDeclaring ? partner : ep,
+    c: ctx,
+    as: firstIsDeclaring ? source : target,
+    bs: firstIsDeclaring ? target : source,
   };
 }
 
-/** The endpoint of the relation a side names, proven to be a usable side. */
 function settleSide(
-  context: JunctionModelContext,
+  ctx: JunctionModelContext,
   side: "source" | "target",
   name: string,
   at: Endpoint,
   held: readonly Endpoint[],
   issues: SchemaValidationIssue[]
 ): Endpoint | undefined {
-  const { modelName, model } = context;
-  const relation: AnyRelation | undefined = Object.hasOwn(
-    model["~"].state.relations,
-    name
-  )
-    ? model["~"].state.relations[name]
-    : undefined;
+  const { mn, m: model } = ctx;
+  const fail = (msg: string, repair: string) => {
+    issues.push(relErr("JT005", ctx.hn, ctx.hf, msg, repair));
+    return undefined;
+  };
+  const relation: AnyRelation | undefined = own(stateOf(model).relations, name);
   if (!relation) {
-    issues.push(
-      junctionIssue(
-        "JT005",
-        context,
-        `'${context.declaredAt}' names '${name}' as its ${side} side, which is not a relation of '${modelName}'`,
-        `Declare a to-one '${name}' on '${modelName}', or name another relation with .${side}(...)`
-      )
+    return fail(
+      `'${ctx.at}' ${side} '${name}' not on '${mn}'`,
+      `Add to-one '${name}' or fix .${side}()`
     );
-    return undefined;
   }
-  const state = relation["~"].state;
-  const endpoint = held.find((candidate) => candidate.node.field === name);
-  // A registered variant carrier is JT007's, refused before any side is read.
-  // A target left unregistered is R006's, already reported.
+  const state = stateOf(relation);
+  const ep = held.find((c) => c.n.f === name);
+  const label = `'${mn}.${name}' (${side} of '${ctx.at}')`;
   if (state.cardinality !== "one" || state.foreignKey === undefined) {
-    issues.push(
-      junctionIssue(
-        "JT005",
-        context,
-        `'${modelName}.${name}', the ${side} side of '${context.declaredAt}', must store its reference as a to-one`,
-        `Declare '${name}' as s.toOne(...).fields(...).references(...)`
-      )
+    return fail(
+      `${label} must be to-one with FK`,
+      `Add .fields().references() on '${name}'`
     );
-    return undefined;
   }
-  if (!endpoint) return undefined;
-  if (endpoint.target !== at.node.slot.source) {
-    issues.push(
-      junctionIssue(
-        "JT005",
-        context,
-        `'${modelName}.${name}', the ${side} side of '${context.declaredAt}', aims at '${endpoint.targetName}', but that side is '${at.node.modelName}'`,
-        `Aim '${name}' at '${at.node.modelName}', or name another relation with .${side}(...)`
-      )
+  if (!ep) return;
+  if (ep.t !== at.n.x) {
+    return fail(
+      `${label} targets '${ep.tn}', expected '${at.n.m}'`,
+      `Target '${at.n.m}' or fix .${side}()`
     );
-    return undefined;
   }
-  const nullable = state.foreignKey.fields.filter(
-    (field) => model["~"].state.scalars[field]?.["~"].state.nullable === true
-  );
+  const scalars = stateOf(model).scalars;
+  const nullable = state.foreignKey.fields.filter((f) => isNull(scalars[f]));
   if (nullable.length > 0) {
-    issues.push(
-      junctionIssue(
-        "JT005",
-        context,
-        `'${modelName}.${name}', the ${side} side of '${context.declaredAt}', stores nullable column(s) ${nullable.join(", ")}`,
-        `Make ${nullable.join(", ")} non-nullable`
-      )
+    return fail(
+      `${label} has nullable FK: ${nullable.join(", ")}`,
+      `Make ${nullable.join(", ")} non-nullable`
     );
-    return undefined;
   }
-  return endpoint;
+  return ep;
 }
 
-/**
- * The stored reference one side reads: its ordinary edge's when it pairs with an
- * inverse of its own, else proven here and published as a foreign-key edge of its
- * own, whose second endpoint is the collection that hops through it. That slot
- * stands on the model the reference targets, so every reader of the endpoints
- * reaches the right model, and the slot itself still resolves to the junction.
- */
 function sideReference(
   side: Endpoint,
   hoppedFrom: Endpoint,
-  publication: Publication
+  pub: Publication
 ): ResolvedStoredReference | undefined {
-  for (const edge of publication.edges) {
-    if (edge.kind === "foreignKey" && edge.owner === side.node.slot)
+  for (const edge of pub.e) {
+    if (edge.kind === "foreignKey" && edge.owner === side.n.s)
       return edge.reference;
   }
-  // A side with an inverse whose ordinary edge did not publish said why there.
-  if (!publication.junctionSides.has(side)) return undefined;
-  const reference = storedReference(side, hoppedFrom, false, publication);
-  if (!reference) return undefined;
+  if (!pub.js.has(side)) return;
+  const reference = storedReference(side, hoppedFrom, false, pub);
+  if (!reference) return;
   const edge: ResolvedOrdinaryEdge = {
     kind: "foreignKey",
-    endpoints: [side.node.slot, hoppedFrom.node.slot],
-    owner: side.node.slot,
+    endpoints: [side.n.s, hoppedFrom.n.s],
+    owner: side.n.s,
     reference,
     unique: false,
     junctionSide: true,
   };
-  publication.edges.push(edge);
-  publication.slots.push({ slot: side.node.slot, edge });
+  pub.e.push(edge);
+  pub.s.push({ slot: side.n.s, edge });
   return reference;
 }
 
-function resolveModelJunction(
-  pair: ModelJunctionPair,
-  publication: Publication
-): void {
-  const { first, second, context } = pair;
-  const { model, modelName } = context;
-  const issues = publication.issues;
-  const firstReference = sideReference(pair.firstSide, first, publication);
-  const secondReference = sideReference(pair.secondSide, second, publication);
-  if (!(firstReference && secondReference)) return;
+function resolveModelJunction(pair: ModelJunctionPair, pub: Publication): void {
+  const { a: first, b: second, c: ctx } = pair;
+  const { m: model, mn: modelName } = ctx;
+  const r1 = sideReference(pair.as, first, pub);
+  const r2 = sideReference(pair.bs, second, pub);
+  if (!(r1 && r2)) return;
 
-  const overrides = first.node.state.junction ?? second.node.state.junction!;
-  if (overrides.onDelete !== undefined || overrides.onUpdate !== undefined) {
-    issues.push(
-      junctionIssue(
+  const overrides = first.n.t.junction ?? second.n.t.junction!;
+  if (overrides.onDelete || overrides.onUpdate) {
+    pub.i.push(
+      relErr(
         "JT010",
-        context,
-        `'${context.declaredAt}' states a referential action, but '${modelName}' holds its foreign keys`,
-        `Move .onDelete(...) / .onUpdate(...) to the to-one relations of '${modelName}'`
+        ctx.hn,
+        ctx.hf,
+        `'${ctx.at}' cannot set actions; '${modelName}' owns FKs`,
+        `Move actions to '${modelName}'`
       )
     );
     return;
   }
 
-  const key = checkJunctionModel(
-    context,
-    { endpointModel: first.node.slot.source, reference: firstReference },
-    { endpointModel: second.node.slot.source, reference: secondReference },
-    issues
-  );
+  const key = checkJunctionModel(ctx, first.n.x, r1, second.n.x, r2, pub.i);
   if (!key) return;
 
+  const mState = stateOf(model);
   const side = (
     token: Endpoint,
     at: Endpoint,
-    reference: ResolvedStoredReference
+    ref: ResolvedStoredReference
   ): DeclaredJunctionSideInput => ({
-    model: at.node.slot.source,
-    modelName: at.node.modelName,
-    token: token.node.field,
-    fields: reference.members.map(
-      (member) =>
-        model["~"].state.scalars[member.foreignField]!["~"].state.columnName ??
-        member.foreignField
+    model: at.n.x,
+    modelName: at.n.m,
+    token: token.n.f,
+    fields: ref.members.map(
+      (m) =>
+        stateOf(mState.scalars[m.foreignField]!).columnName ?? m.foreignField
     ),
-    rowKey: reference.members.map((member) => member.referencedField),
-    // A side's every column is required and RA004 refused `setNull`, so this
-    // is the constraint's own action: RESTRICT unless the to-one says otherwise.
-    onDelete: (reference.onDelete ?? "restrict") as JunctionReferentialAction,
-    ...(reference.onUpdate === undefined
-      ? {}
-      : { onUpdate: reference.onUpdate as JunctionReferentialAction }),
+    rowKey: ref.members.map((m) => m.referencedField),
+    onDelete: (ref.onDelete ?? "restrict") as JunctionReferentialAction,
+    ...(ref.onUpdate && {
+      onUpdate: ref.onUpdate as JunctionReferentialAction,
+    }),
   });
   const topology = resolveDeclaredJunctionTopology({
-    table: model["~"].state.tableName ?? modelName,
-    source: side(pair.firstSide, first, firstReference),
-    target: side(pair.secondSide, second, secondReference),
-    pairName: first.name,
+    table: mState.tableName ?? modelName,
+    source: side(pair.as, first, r1),
+    target: side(pair.bs, second, r2),
+    pairName: first.nm,
     declared: { model, key },
   });
   const edge: ResolvedOrdinaryEdge = {
     kind: "junction",
-    endpoints: [first.node.slot, second.node.slot],
+    endpoints: [first.n.s, second.n.s],
     topology,
   };
-  publication.edges.push(edge);
-  publication.slots.push(
-    { slot: first.node.slot, edge },
-    { slot: second.node.slot, edge }
-  );
+  pub.e.push(edge);
+  pub.s.push({ slot: first.n.s, edge }, { slot: second.n.s, edge });
 }
 
 // =============================================================================
 // VARIANT TOPOLOGY (§6.5)
 // =============================================================================
 
-interface GraphView {
-  readonly schema: Schema;
-  readonly context: ValidationContext;
-  readonly nodes: readonly SlotNode[];
-  readonly endpoints: readonly Endpoint[];
-  readonly verdicts: ReadonlyMap<Endpoint, Verdict>;
-}
-
-function resolveVariantCarriers(
-  graph: GraphView,
-  publication: Publication
-): void {
-  // The variant map is read ONCE per carrier, here, where the partition that
-  // selects carriers is the same expression that narrows the target. Every
-  // later reader takes the entries as a fact instead of re-classifying a
-  // declaration it already knows is a carrier's.
-  const carriers: SlotNode[] = [];
-  const entriesByCarrier = new Map<
-    SlotNode,
-    Readonly<Record<string, VariantMapEntry>>
-  >();
-  for (const node of graph.nodes) {
-    const target = node.state.target;
-    if (target.kind !== "variants") continue;
-    carriers.push(node);
-    entriesByCarrier.set(node, target.entries);
-  }
-  if (carriers.length === 0) return;
-  resolveCarriers(graph, publication, carriers, entriesByCarrier);
-}
-
-/** The carriers found above, resolved; schemas without one never compile it. */
 function resolveCarriers(
-  graph: GraphView,
-  publication: Publication,
-  carriers: SlotNode[],
-  entriesByCarrier: Map<SlotNode, Readonly<Record<string, VariantMapEntry>>>
+  schema: Schema,
+  context: ValidationContext,
+  nodes: readonly SlotNode[],
+  endpoints: readonly Endpoint[],
+  verdicts: ReadonlyMap<Endpoint, Verdict>,
+  pub: Publication
 ): void {
-  // Every carrier gets an entry, empty or not: a carrier whose targets were all
-  // refused above contributed no member, and the two passes below then read one
-  // settled list in carrier order instead of each re-deciding what an absent
-  // carrier means. A member's node IS a carrier — the same
-  // `target.kind === "variants"` partition selected both — so the seeded list
-  // is always there to push into.
-  const membersByCarrier = new Map<SlotNode, VariantMember[]>();
-  for (const carrier of carriers) membersByCarrier.set(carrier, []);
-  for (const endpoint of graph.endpoints) {
-    if (!isVariantMember(endpoint)) continue;
-    membersByCarrier.get(endpoint.node)!.push(endpoint);
+  const carriers = new Map<
+    SlotNode,
+    readonly [Readonly<Record<string, VariantMapEntry>>, VariantMember[]]
+  >();
+  for (const node of nodes) {
+    if (node.t.target.kind === "variants")
+      carriers.set(node, [node.t.target.entries, []]);
   }
+  if (carriers.size === 0) return;
+
+  for (const ep of endpoints) {
+    if (isVariant(ep)) carriers.get(ep.n)![1].push(ep);
+  }
+
+  const bump = (map: Map<string, number>, key: string) =>
+    map.set(key, (map.get(key) ?? 0) + 1);
+  const memberInput = (
+    entries: Readonly<Record<string, VariantMapEntry>>,
+    m: VariantMember
+  ): VariantMemberInput => [m.v, m.t, m.tn, entries[m.v]?.junction];
+  const tableOf = (node: SlotNode) => stateOf(node.x).tableName ?? node.m;
 
   const memberNameCounts = new Map<string, number>();
   const indexNameCounts = new Map<string, number>();
-  for (const [carrier, members] of membersByCarrier) {
-    if (carrier.state.cardinality === "one") {
-      const indexName = variantRowIndexName(tableOf(carrier), carrier.field);
-      indexNameCounts.set(indexName, (indexNameCounts.get(indexName) ?? 0) + 1);
+  for (const [carrier, [entries, members]] of carriers) {
+    const tbl = tableOf(carrier);
+    if (carrier.t.cardinality === "one") {
+      bump(indexNameCounts, variantRowIndexName(tbl, carrier.f));
       continue;
     }
     for (const member of members) {
-      const plan = planVariantMemberNames({
-        model: carrier.slot.source,
-        modelName: carrier.modelName,
-        ownerTable: tableOf(carrier),
-        relationName: carrier.field,
-        member: memberInput(entriesByCarrier.get(carrier)!, member),
-      });
-      for (const claim of plan?.claims ?? []) {
-        memberNameCounts.set(claim, (memberNameCounts.get(claim) ?? 0) + 1);
-      }
+      for (const claim of planVariantMemberNames(
+        carrier.x,
+        carrier.m,
+        tbl,
+        carrier.f,
+        memberInput(entries, member)
+      ) ?? [])
+        bump(memberNameCounts, claim);
     }
   }
 
-  const reservedIndexes = collectReservedPhysicalNames({
-    schema: graph.schema,
-    ctx: graph.context,
-    junctionNames: publication.junctionNames,
-    storedReferences: publication.storedReferences,
-  });
+  const reservedIndexes = collectReservedPhysicalNames(
+    schema,
+    context,
+    pub.jn,
+    pub.r
+  );
 
-  for (const [carrier, members] of membersByCarrier) {
+  for (const [carrier, [entries, members]] of carriers) {
     const reservedColumns = new Set(
-      getScalars(carrier.slot.source).map(
-        ([field, scalar]) => scalar["~"].state.columnName ?? field
-      )
+      getScalars(carrier.x).map(([field, s]) => stateOf(s).columnName ?? field)
     );
-    const bound = bindMembers(members, graph, publication);
-    const edge: ResolvedVariantEdge | undefined =
-      carrier.state.cardinality === "one"
-        ? resolveRowCarrier({
+    const bound = new Map<string, Endpoint>();
+    for (const member of members) {
+      const inverse = pairedOf(verdicts, member);
+      if (!(inverse && pairedOf(verdicts, inverse))) continue;
+      if (
+        inverse.n.t.foreignKey !== undefined ||
+        inverse.n.t.junction !== undefined
+      ) {
+        pub.i.push(
+          inverse.n.t.foreignKey !== undefined
+            ? misplaced(inverse, "FK", "ordinary owners")
+            : misplaced(inverse, "junction", "junction pairs")
+        );
+        continue;
+      }
+      bound.set(member.v, inverse);
+    }
+    let edge: ResolvedVariantEdge | undefined;
+    if (carrier.t.cardinality === "one") {
+      const cardinalities = new Set([...bound.values()].map((inv) => inv.c));
+      if (cardinalities.size > 1) {
+        pub.i.push(
+          refusal(
+            "P012",
             carrier,
-            entries: entriesByCarrier.get(carrier)!,
-            members,
-            bound,
+            `'${carrier.m}.${carrier.f}' mixes to-one and to-many inverses`,
+            "Match inverse cardinalities"
+          )
+        );
+      } else {
+        const [storage, referencedFields, storageIssues] =
+          checkVariantRowStorage(
+            carrier.m,
+            tableOf(carrier),
+            carrier.f,
+            carrier.t.optional === true,
+            members.map((m) => [m.v, m.t]),
             reservedColumns,
             reservedIndexes,
-            indexNameCounts,
-            publication,
-          })
-        : resolveMemberJunctionCarrier({
-            carrier,
-            entries: entriesByCarrier.get(carrier)!,
-            members,
-            bound,
-            reservedColumns,
-            reservedIndexes,
-            memberNameCounts,
-            publication,
-          });
+            indexNameCounts
+          );
+        pub.i.push(...storageIssues);
+        if (storage) {
+          const [head, ...rest] = members.map(
+            (member): ResolvedVariantRowMember => {
+              const inverse = bound.get(member.v);
+              return {
+                variant: member.v,
+                entry: entries[member.v]!,
+                targetModel: member.t,
+                referencedField: referencedFields.get(member.v)!,
+                ...(inverse && { inverse: inverse.n.s }),
+              };
+            }
+          );
+          edge = {
+            kind: "variantRowCarrier",
+            carrier: carrier.s,
+            members: [head!, ...rest],
+            uniqueTarget: cardinalities.has("one"),
+            storage,
+          };
+        }
+      }
+    } else {
+      const [topologies, jIssues] = checkVariantMemberJunctions(
+        carrier.m,
+        carrier.x,
+        tableOf(carrier),
+        carrier.f,
+        members.map((m) => memberInput(entries, m)),
+        reservedColumns,
+        reservedIndexes,
+        memberNameCounts
+      );
+      pub.i.push(...jIssues);
+      const resolved: ResolvedVariantJunctionMember[] = [];
+      for (const member of members) {
+        const topology = topologies.get(member.v);
+        const entry = entries[member.v];
+        if (!(topology && entry)) break;
+        const inverse = bound.get(member.v);
+        resolved.push({
+          variant: member.v,
+          entry,
+          uniqueTarget: inverse?.c === "one",
+          topology,
+          ...(inverse && { inverse: inverse.n.s }),
+        });
+      }
+      const [head, ...rest] = resolved;
+      if (resolved.length === members.length && head) {
+        edge = {
+          kind: "variantJunctionCarrier",
+          carrier: carrier.s,
+          members: [head, ...rest],
+        };
+      }
+    }
     if (!edge) continue;
-    publication.edges.push(edge);
-    publication.slots.push({ slot: carrier.slot, edge });
-    // An inverse view points at the EXACT member object the carrier edge already
-    // owns — `member.inverse` is the slot that member bound, so there is no
-    // second lookup that could miss. `ResolvedSlot` pairs each edge form with
-    // its own member type; a member read from the edge's own list is of its
-    // form, which the one walk states with a cast.
+    pub.e.push(edge);
+    pub.s.push({ slot: carrier.s, edge });
     for (const member of edge.members) {
       if (member.inverse) {
-        publication.slots.push({
-          slot: member.inverse,
-          edge,
-          member,
-        } as ResolvedSlot);
+        pub.s.push({ slot: member.inverse, edge, member } as ResolvedSlot);
       }
     }
   }
-}
-
-/**
- * Variant key → the ordinary slot resolved onto that member.
- *
- * A bound inverse is a VIEW over carrier-owned storage: it configures neither a
- * foreign key nor a junction, because the carrier already owns both.
- */
-function bindMembers(
-  members: readonly VariantMember[],
-  graph: GraphView,
-  publication: Publication
-): Map<string, Endpoint> {
-  const bound = new Map<string, Endpoint>();
-  for (const member of members) {
-    const verdict = graph.verdicts.get(member);
-    if (verdict?.kind !== "paired") continue;
-    const inverse = verdict.partner;
-    if (graph.verdicts.get(inverse)?.kind !== "paired") continue;
-    if (inverse.node.state.foreignKey !== undefined) {
-      publication.issues.push(
-        misplaced(inverse, "a foreign key", "an ordinary edge's owner")
-      );
-      continue;
-    }
-    if (inverse.node.state.junction !== undefined) {
-      publication.issues.push(
-        misplaced(
-          inverse,
-          "junction configuration",
-          "an ordinary junction pair"
-        )
-      );
-      continue;
-    }
-    bound.set(member.variant, inverse);
-  }
-  return bound;
-}
-
-interface CarrierInput {
-  readonly carrier: SlotNode;
-  /** The carrier's normalized variant map, narrowed once at the partition. */
-  readonly entries: Readonly<Record<string, VariantMapEntry>>;
-  readonly members: readonly VariantMember[];
-  readonly bound: ReadonlyMap<string, Endpoint>;
-  readonly reservedColumns: Set<string>;
-  readonly reservedIndexes: Set<string>;
-  readonly publication: Publication;
-}
-
-function resolveRowCarrier(
-  input: CarrierInput & {
-    readonly indexNameCounts: ReadonlyMap<string, number>;
-  }
-): ResolvedVariantRowEdge | undefined {
-  const { carrier, members, bound, publication } = input;
-  const cardinalities = new Set(
-    [...bound.values()].map((inverse) => inverse.cardinality)
-  );
-  if (cardinalities.size > 1) {
-    publication.issues.push(
-      refusal(
-        "P012",
-        carrier,
-        `Variant relation '${carrier.field}' in '${carrier.modelName}' cannot mix to-one and to-many inverses; one composite index serves the whole carrier`,
-        "Give every bound inverse of this carrier the same cardinality"
-      )
-    );
-    return undefined;
-  }
-  const storage = checkVariantRowStorage({
-    modelName: carrier.modelName,
-    ownerTable: tableOf(carrier),
-    relationName: carrier.field,
-    optional: carrier.state.optional === true,
-    members: members.map((member) => ({
-      variant: member.variant,
-      target: member.target,
-    })),
-    reservedColumns: input.reservedColumns,
-    reservedIndexes: input.reservedIndexes,
-    indexNameCounts: input.indexNameCounts,
-  });
-  publication.issues.push(...storage.issues);
-  if (!storage.storage) return undefined;
-
-  const entries = input.entries;
-  const resolved: ResolvedVariantRowMember[] = [];
-  for (const member of members) {
-    const variant = member.variant;
-    // Storage is published ONLY when every member resolved a referenced field,
-    // and each member's key came from this same entry map — so both lookups are
-    // reads of what the completeness check above already decided.
-    const referencedField = storage.referencedFields.get(variant)!;
-    const entry = entries[variant]!;
-    const inverse = bound.get(variant);
-    resolved.push({
-      variant,
-      entry,
-      targetModel: member.target,
-      referencedField,
-      ...(inverse ? { inverse: inverse.node.slot } : {}),
-    });
-  }
-  // Published storage requires one portable identity, so a carrier that reaches
-  // here resolved at least one member.
-  const [head, ...rest] = resolved;
-  return {
-    kind: "variantRowCarrier",
-    carrier: carrier.slot,
-    members: [head!, ...rest],
-    uniqueTarget: cardinalities.has("one"),
-    storage: storage.storage,
-  };
-}
-
-function resolveMemberJunctionCarrier(
-  input: CarrierInput & {
-    readonly memberNameCounts: ReadonlyMap<string, number>;
-  }
-): ResolvedVariantJunctionEdge | undefined {
-  const { carrier, members, bound, publication } = input;
-  const junctions = checkVariantMemberJunctions({
-    modelName: carrier.modelName,
-    model: carrier.slot.source,
-    ownerTable: tableOf(carrier),
-    relationName: carrier.field,
-    members: members.map((member) => memberInput(input.entries, member)),
-    reservedColumns: input.reservedColumns,
-    reservedIndexes: input.reservedIndexes,
-    memberNameCounts: input.memberNameCounts,
-  });
-  publication.issues.push(...junctions.issues);
-
-  const entries = input.entries;
-  const resolved: ResolvedVariantJunctionMember[] = [];
-  for (const member of members) {
-    const variant = member.variant;
-    const topology = junctions.topologies.get(variant);
-    const entry = entries[variant];
-    if (!(topology && entry)) return undefined;
-    const inverse = bound.get(variant);
-    resolved.push({
-      variant,
-      entry,
-      uniqueTarget: inverse?.cardinality === "one",
-      topology,
-      ...(inverse ? { inverse: inverse.node.slot } : {}),
-    });
-  }
-  const [head, ...rest] = resolved;
-  if (!head) return undefined;
-  return {
-    kind: "variantJunctionCarrier",
-    carrier: carrier.slot,
-    members: [head, ...rest],
-  };
-}
-
-function memberInput(
-  entries: Readonly<Record<string, VariantMapEntry>>,
-  member: VariantMember
-) {
-  return {
-    variant: member.variant,
-    target: member.target,
-    targetName: member.targetName,
-    junction: entries[member.variant]?.junction,
-  };
-}
-
-function tableOf(node: SlotNode): string {
-  return node.slot.source["~"].state.tableName ?? node.modelName;
 }
 
 // =============================================================================
 // PUBLICATION
 // =============================================================================
 
-/**
- * Publish the slots as a per-model map in DECLARATION order.
- *
- * Resolution order is edge order — ordinary pairs first, at their canonically
- * first endpoint, then every variant carrier — so inserting `slots` as they were
- * produced would put a model's variant carrier after an ordinary slot declared
- * later. `resolvedEdges` promises schema/model/field order and the migration
- * serializer emits from it, so the shape order the model already holds is what
- * decides the map's order; the resolved slots are only looked up by it.
- */
 function buildIndex(
   models: ReadonlyMap<string, Model<any>>,
   slots: readonly ResolvedSlot[]
 ): ResolvedRelationIndex {
   const resolvedBySlot = new Map<Model<any>, Map<string, ResolvedSlot>>();
   for (const resolved of slots) {
-    const held = resolvedBySlot.get(resolved.slot.source);
-    if (held) held.set(resolved.slot.field, resolved);
-    else
-      resolvedBySlot.set(
-        resolved.slot.source,
-        new Map([[resolved.slot.field, resolved]])
-      );
+    mapGet(resolvedBySlot, resolved.slot.source, () => new Map()).set(
+      resolved.slot.field,
+      resolved
+    );
   }
   const index = new Map<Model<any>, Map<string, ResolvedSlot>>();
   for (const model of models.values()) {
     const declared = resolvedBySlot.get(model);
     const ordered = new Map<string, ResolvedSlot>();
-    const relations: Record<string, AnyRelation> = model["~"].state.relations;
-    for (const field of Object.keys(relations)) {
+    for (const field of Object.keys(stateOf(model).relations)) {
       const resolved = declared?.get(field);
       if (resolved) ordered.set(field, resolved);
     }
@@ -1822,11 +1389,11 @@ function buildIndex(
     inherited.add(model);
     inherit(facts.source);
     const from = index.get(facts.source);
-    const own = index.get(model)!;
-    for (const field of Object.keys(model["~"].state.relations)) {
+    const ownSlots = index.get(model)!;
+    for (const field of Object.keys(stateOf(model).relations)) {
       const resolved = from?.get(field);
       if (resolved && heldKeys(model, resolved).length === 0)
-        own.set(field, resolved);
+        ownSlots.set(field, resolved);
     }
     settleCount(facts, index);
   };
@@ -1834,18 +1401,6 @@ function buildIndex(
   return index;
 }
 
-/**
- * A view's `_count` column where its source is a view without one: `s.view`
- * lists it for `_count: true` when the source has a to-many relation, but a
- * view source reads only those it inherits, known here. Counting none, a read
- * gives no `_count` (`toManyRelationNames`), so the view has no column.
- *
- * Decided only where this schema can: its table and the source view are in
- * it, and each to-many of the source resolves at the table. Each inherited
- * slot is then the table's own, which no other schema resolves differently,
- * so the answer is the views' and never the order of the schemas that share
- * them; elsewhere the column is left as declared.
- */
 function settleCount(facts: ViewFacts, index: ResolvedRelationIndex): void {
   const { source, query } = facts;
   const projection = isRecord(query.select) ? query.select : query.include;
@@ -1857,37 +1412,24 @@ function settleCount(facts: ViewFacts, index: ResolvedRelationIndex): void {
   const slots = index.get(viewTable(source));
   const inherited = index.get(source);
   if (slots === undefined || inherited === undefined) return;
-  const relations: Record<string, AnyRelation> = source["~"].state.relations;
+  const relations: Record<string, AnyRelation> = stateOf(source).relations;
   for (const [field, relation] of Object.entries(relations))
     if (
-      relation["~"].state.cardinality === "many" &&
+      stateOf(relation).cardinality === "many" &&
       !(slots.has(field) && !inherited.has(field))
     )
       return;
   facts.documents = facts.documents.filter((name) => name !== "_count");
 }
 
-/**
- * The fields of the row it is read at that a slot joins on: a foreign key's
- * own members at its owner and the key they reference at the other end, a
- * junction side's key, a variant inverse's referenced key, and a carrier's
- * private `(type, id)` columns.
- *
- * A view inherits a relation of its source exactly when it keeps these
- * columns (`buildIndex`): the slot is the source's own, read at the view,
- * whose rows are its source's under the same field names. A relation the
- * view's columns do not hold is no slot of the view.
- */
 export function slotKeyFields({
   edge,
   slot,
   member,
 }: ResolvedSlot): readonly string[] {
-  const own = (end: RelationSlot) =>
-    end.source === slot.source && end.field === slot.field;
   if (edge.kind === "foreignKey")
     return edge.reference.members.map((key) =>
-      own(edge.owner) ? key.foreignField : key.referencedField
+      sameSlot(edge.owner, slot) ? key.foreignField : key.referencedField
     );
   if (edge.kind === "variantRowCarrier")
     return member
@@ -1898,7 +1440,7 @@ export function slotKeyFields({
     ? edge
     : ((member as ResolvedVariantJunctionMember | undefined) ??
       edge.members[0]);
-  const side = (junction ? own(edge.endpoints[0]) : !member)
+  const side = (junction ? sameSlot(edge.endpoints[0], slot) : !member)
     ? topology.source
     : topology.target;
   return side.members.map((key) => key.referencedField);
@@ -1906,27 +1448,14 @@ export function slotKeyFields({
 
 /** Whether a slot holds its own foreign key: a to-one, the only end `.fields()` is on. */
 function ownsToOne({ edge, slot }: ResolvedSlot): boolean {
-  return (
-    edge.kind === "foreignKey" &&
-    edge.owner.source === slot.source &&
-    edge.owner.field === slot.field
-  );
+  return edge.kind === "foreignKey" && sameSlot(edge.owner, slot);
 }
 
-/**
- * The key fields of `resolved`, a slot of `view`'s source, that the view does
- * not hold: none where it inherits the slot. A view of rows holds a column
- * under the source field's name; an aggregated view holds a group's value of
- * a field it groups by without a step, and only for a to-one whose own
- * foreign key it is: a group stands for many source rows, so it names one
- * row only through a value they all share (a to-many, or a to-one that
- * holds no column of the source, has every field missing).
- */
 function heldKeys(view: Model<any>, resolved: ResolvedSlot): string[] {
   const keys = slotKeyFields(resolved);
   const facts = viewFacts(view)!;
   if (facts.aggregated === undefined)
-    return keys.filter((key) => !(key in view["~"].state.scalars));
+    return keys.filter((key) => !(key in stateOf(view).scalars));
   if (!ownsToOne(resolved)) return [...keys];
   return keys.filter((key) => {
     const origin = facts.aggregated!.origins[key];
@@ -1934,112 +1463,19 @@ function heldKeys(view: Model<any>, resolved: ResolvedSlot): string[] {
   });
 }
 
-/**
- * Why a view does not read `field`, a relation of its source it has not
- * inherited: the key columns it does not keep, read off the table's slot.
- * Read where a call names the relation (`getRelationsSchemas`).
- */
 export function uninheritedRelationMessage(
   view: Model<any>,
   field: string,
   index: ResolvedRelationIndex
 ): string {
   const resolved = index.get(viewTable(view))?.get(field);
-  const missing = resolved ? heldKeys(view, resolved) : [];
-  const named = missing.map((key) => `'${key}'`).join(", ");
+  const named = (resolved ? heldKeys(view, resolved) : [])
+    .map((key) => `'${key}'`)
+    .join(", ");
   const reason = resolved
     ? viewFacts(view)?.aggregated
-      ? `an aggregated view reads only a to-one of its source whose fields are all in its \`by\`${ownsToOne(resolved) ? `, and ${named} ${missing.length === 1 ? "is" : "are"} not` : ""}`
-      : `it does not keep ${named}, which the relation joins on`
-    : "its source has no such relation";
-  return `The view '${view["~"].names.ts}' does not read '${field}': ${reason}`;
-}
-
-// Issue builders, apart from the resolution so a valid schema never compiles
-// them.
-
-function missingInverseIssue(endpoint: Endpoint): SchemaValidationIssue {
-  if (viewFacts(endpoint.target))
-    return refusal(
-      "R002",
-      endpoint.node,
-      `'${endpoint.node.modelName}.${endpoint.node.field}' targets the view '${endpoint.targetName}', which no relation reaches`,
-      "Relate it to the view's source"
-    );
-  return refusal(
-    "R002",
-    endpoint.node,
-    `'${endpoint.node.modelName}.${endpoint.node.field}' has no inverse relation in '${endpoint.targetName}'`,
-    `Declare a slot on '${endpoint.targetName}' whose target is '${endpoint.node.modelName}'`
-  );
-}
-
-function competingInverseIssue(
-  endpoint: Endpoint,
-  competing: readonly Endpoint[]
-): SchemaValidationIssue {
-  return refusal(
-    "R009",
-    endpoint.node,
-    `${describe(endpoint)} has ${competing.length} competing inverse candidates in '${endpoint.targetName}'`,
-    "Give each intended pair the same distinct .name(...) on both endpoints",
-    competing.map(path)
-  );
-}
-
-function nameMismatchIssue(
-  endpoint: Endpoint,
-  candidates: readonly Endpoint[]
-): SchemaValidationIssue {
-  return refusal(
-    "R010",
-    endpoint.node,
-    `${describe(endpoint)} claims relation name ${label(endpoint.name)}, but no candidate in '${endpoint.targetName}' claims the same name`,
-    "Spell the same .name(...) on both endpoints, or omit it on both",
-    candidates.map(path)
-  );
-}
-
-function doubleOwnerIssue(
-  first: Endpoint,
-  second: Endpoint
-): SchemaValidationIssue {
-  return refusal(
-    "CM003",
-    first.node,
-    `'${first.node.modelName}.${first.node.field}' and '${second.node.modelName}.${second.node.field}' both complete a foreign key; exactly one endpoint owns it`,
-    "Drop .fields(...).references(...) from one endpoint",
-    [path(first), path(second)]
-  );
-}
-
-function missingForeignKeyIssue(required: Endpoint): SchemaValidationIssue {
-  return refusal(
-    "FK004",
-    required.node,
-    `'${required.node.modelName}.${required.node.field}' stores no foreign key; one endpoint of this edge must complete .fields(...).references(...)`,
-    `Complete .fields(...).references(...) on '${required.node.modelName}.${required.node.field}'`
-  );
-}
-
-function uniqueCollectionKeyIssue(
-  owner: Endpoint,
-  partner: Endpoint,
-  foreignKey: NonNullable<Endpoint["node"]["state"]["foreignKey"]>
-): SchemaValidationIssue {
-  return refusal(
-    "FK009",
-    owner.node,
-    `'${owner.node.modelName}.${owner.node.field}' stores a unique foreign key, which contradicts the collection '${partner.node.modelName}.${partner.node.field}' declares`,
-    `Drop the unique key on [${foreignKey.fields.join(", ")}], or declare '${partner.node.modelName}.${partner.node.field}' with s.toOne`
-  );
-}
-
-function requiredCycleIssue(cycle: readonly string[]): SchemaValidationIssue {
-  return {
-    code: "CM002",
-    message: `Circular required relations: ${cycle.join(" → ")}`,
-    severity: "error",
-    repair: "Make one foreign key in the cycle nullable",
-  };
+      ? `aggregated view needs \`by\` key${ownsToOne(resolved) ? ` (${named})` : ""}`
+      : `missing key ${named}`
+    : "no such relation";
+  return `View '${view["~"].names.ts}' omits '${field}': ${reason}`;
 }

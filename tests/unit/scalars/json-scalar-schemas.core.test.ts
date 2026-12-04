@@ -179,7 +179,9 @@ describe("Raw JSON Scalar", () => {
 
     test("runtime: a bare null is refused, JsonNull is not", () => {
       const refused = parse(schemas.update, null);
-      expect(refused.issues?.[0]?.message).toContain("null is ambiguous");
+      expect(refused.issues?.[0]?.message).toBe(
+        "Use JsonNull instead of null in JSON write."
+      );
 
       const jsonNull = parse(schemas.update, JsonNull);
       if (jsonNull.issues) throw new Error("Expected success");
@@ -225,9 +227,7 @@ describe("Raw JSON Scalar", () => {
       // only a path used to lower to TRUE, which is how
       // `deleteMany({ where: { data: { path: ['a'] } } })` removed every row.
       const result = parse(schemas.filter, { path: ["user", "name"] });
-      expect(result.issues?.[0]?.message).toBe(
-        "Filter must contain at least one operation."
-      );
+      expect(result.issues?.[0]?.message).toBe("Filter requires an operation.");
     });
 
     test("runtime: a path beside an operation passes through", () => {
@@ -248,7 +248,7 @@ describe("Raw JSON Scalar", () => {
         { path: ["a"], not: { equals: JsonNull } },
       ]) {
         expect(parse(schemas.filter, filter).issues?.[0]?.message).toContain(
-          "JSON filter cannot combine 'path' with the JsonNull sentinel"
+          "JSON filter cannot combine 'path' with JsonNull; use 'equals: null'."
         );
       }
       expect(
@@ -258,7 +258,7 @@ describe("Raw JSON Scalar", () => {
 
     test("runtime: a sentinel in the filter's own position is refused by name", () => {
       expect(parse(schemas.filter, JsonNull).issues?.[0]?.message).toBe(
-        "JsonNull is an operand, not a JSON filter; compare with { equals: JsonNull }."
+        "JsonNull is not a JSON filter; use { equals: JsonNull }."
       );
     });
 
@@ -347,24 +347,22 @@ describe("Raw JSON Scalar", () => {
 
     test("a path string must start with '$'", () => {
       expect(refusal("status")).toBe(
-        "JSON filter has an unsupported path string 'status': a path string must start with '$'. The supported grammar is '$', '$.key', '$.key[0]' and nothing else; use the array form (path: ['a', 'b']) for keys containing '.', '[' or ']'."
+        "Invalid JSON path 'status': must start with '$'."
       );
     });
 
     test.each([
-      ["$.", "an object key may not be empty"],
-      ["$.a.", "an object key may not be empty"],
-      ["$.*", "wildcards are not supported"],
-      ["$.a.b*c", "wildcards are not supported"],
-      ["$[0", "an unclosed '['"],
-      ["$[last]", "'[last]' is not a non-negative integer array index"],
-      ["$.a[]", "'[]' is not a non-negative integer array index"],
-      ["$.a[-1]", "'[-1]' is not a non-negative integer array index"],
+      ["$.", "empty key"],
+      ["$.a.", "empty key"],
+      ["$.*", "wildcards unsupported"],
+      ["$.a.b*c", "wildcards unsupported"],
+      ["$[0", "unclosed '['"],
+      ["$[last]", "invalid index '[last]'"],
+      ["$.a[]", "invalid index '[]'"],
+      ["$.a[-1]", "invalid index '[-1]'"],
       ["$status", "unexpected 's'"],
     ] as const)("%s is refused: %s", (path, reason) => {
-      expect(refusal(path)).toBe(
-        `JSON filter has an unsupported path string '${path}': ${reason}. The supported grammar is '$', '$.key', '$.key[0]' and nothing else; use the array form (path: ['a', 'b']) for keys containing '.', '[' or ']'.`
-      );
+      expect(refusal(path)).toBe(`Invalid JSON path '${path}': ${reason}.`);
     });
 
     test("the root '$' alone is an empty segment list", () => {
@@ -383,25 +381,21 @@ describe("Raw JSON Scalar", () => {
     });
 
     test("a path that is neither a string nor an array is refused", () => {
-      expect(refusal(7)).toBe("Expected string or array of strings");
+      expect(refusal(7)).toBe("Expected string or string[]");
     });
 
     test.each([
       'quoted"key',
       "back\\slash",
     ] as const)("the array form refuses a segment carrying %s", (segment) => {
-      expect(refusal([segment])).toBe(
-        "JSON filter requires a portable JSON path; segments containing '\"' or '\\' are not supported."
-      );
+      expect(refusal([segment])).toBe("JSON path cannot contain '\"' or '\\'.");
     });
 
     test("the string form refuses a non-portable segment by the same rule", () => {
       // The string grammar admits `"` inside a key, so the ONE portability
       // rule has to be asked of the parsed segments too, not only of the
       // array spelling.
-      expect(refusal('$."a b"')).toBe(
-        "JSON filter requires a portable JSON path; segments containing '\"' or '\\' are not supported."
-      );
+      expect(refusal('$."a b"')).toBe("JSON path cannot contain '\"' or '\\'.");
     });
 
     test("segment values are stringified before the portability rule", () => {
@@ -418,8 +412,7 @@ describe("Raw JSON Scalar", () => {
    * is refused rather than accepted and ignored.
    */
   describe("filter mode", () => {
-    const INERT =
-      "JSON filter sets mode: 'insensitive' but has no string_contains/string_starts_with/string_ends_with operation for it to apply to.";
+    const INERT = "JSON mode 'insensitive' requires string_* operator.";
 
     test("a mode beside a string operator governs it", () => {
       const result = parse(schemas.filter, {
@@ -512,7 +505,9 @@ describe("Nullable JSON Scalar", () => {
 
     test("runtime: refuses a bare null, accepts both sentinels", () => {
       const refused = parse(schemas.create, null);
-      expect(refused.issues?.[0]?.message).toContain("null is ambiguous");
+      expect(refused.issues?.[0]?.message).toBe(
+        "Use DbNull or JsonNull instead of null in JSON write."
+      );
 
       const dbNull = parse(schemas.create, DbNull);
       if (dbNull.issues) throw new Error("Expected success");
@@ -541,7 +536,9 @@ describe("Nullable JSON Scalar", () => {
 
     test("runtime: a bare null is refused; sentinels coerce to set", () => {
       const refused = parse(schemas.update, null);
-      expect(refused.issues?.[0]?.message).toContain("null is ambiguous");
+      expect(refused.issues?.[0]?.message).toBe(
+        "Use DbNull or JsonNull instead of null in JSON write."
+      );
 
       const dbNull = parse(schemas.update, DbNull);
       if (dbNull.issues) throw new Error("Expected success");

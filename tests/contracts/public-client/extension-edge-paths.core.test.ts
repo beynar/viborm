@@ -497,7 +497,7 @@ describe("rules", () => {
     expect(failure).toBeInstanceOf(UnsupportedOperationError);
     expect(failure).toHaveProperty(
       "message",
-      "Cannot write $through of relation 'guests': this client's extensions judge or observe writes to 'seat'. Write the row through the 'seat' delegate."
+      "Cannot write $through of 'guests': extensions observe 'seat'; write via 'seat' delegate."
     );
     expect(driver.sent).toEqual([]);
   });
@@ -665,7 +665,7 @@ describe("computed fields", () => {
     expect(failure).toBeInstanceOf(ValidationError);
     expect(failure).toHaveProperty(
       "message",
-      "Validation failed for hidden.findMany: select: select needs at least one truthy value; leave it out to return the default row."
+      "Validation failed for hidden.findMany: select: select requires at least one truthy field."
     );
     expect(driver.sent).toEqual([]);
   });

@@ -139,7 +139,7 @@ function refuseUnknownFieldSchemas(
       issues,
       documentRoot,
       "J006",
-      `Field schema '${path}' does not name a scalar field of this schema; spell it '<model>.<field>'`
+      `Field schema '${path}' is not a scalar ('<model>.<field>')`
     );
   }
   if (issues.length > 0) throw refuseDocument(issues);
@@ -279,17 +279,12 @@ function buildScalar(
 ): Scalar {
   const type = document.type;
   let scalar = createScalar(document, schema, path);
-  if (document.array) {
-    scalar = modify(scalar, "array", [], type, pointer(path, "array"));
-  }
-  if (document.nullable) {
-    scalar = modify(scalar, "nullable", [], type, pointer(path, "nullable"));
-  }
+  const apply = (name: string, args: unknown[] = [], key = name) => {
+    scalar = modify(scalar, name, args, type, pointer(path, key));
+  };
+  if (document.array) apply("array");
+  if (document.nullable) apply("nullable");
   if (document.id) {
-    // An IMPLICIT generator is `.id()`'s own, prefix included: applying it here
-    // is what keeps a key a key. Declaring the ULID separately afterwards would
-    // NAME the format, which is a different field — a validated domain in a
-    // compact column — so the generate node below stands down for it.
     const implicit = document.generate?.implicit === true;
     const args =
       document.generate?.generate === false
@@ -302,54 +297,20 @@ function buildScalar(
         : implicit && document.generate?.prefix !== undefined
           ? [document.generate.prefix]
           : [];
-    scalar = modify(scalar, "id", args, type, pointer(path, "id"));
+    apply("id", args);
   }
-  if (document.unique) {
-    scalar = modify(scalar, "unique", [], type, pointer(path, "unique"));
-  }
-  if (document.withoutTimezone) {
-    scalar = modify(
-      scalar,
-      "withoutTimezone",
-      [],
-      type,
-      pointer(path, "withoutTimezone")
-    );
-  }
-  if (document.dimension !== undefined) {
-    scalar = modify(
-      scalar,
-      "dimension",
-      [document.dimension],
-      type,
-      pointer(path, "dimension")
-    );
-  }
+  if (document.unique) apply("unique");
+  if (document.withoutTimezone) apply("withoutTimezone");
+  if (document.dimension !== undefined)
+    apply("dimension", [document.dimension]);
   if (document.generate !== undefined && document.generate.implicit !== true) {
     scalar = applyGenerate(scalar, document.generate, type, path);
   }
-  const literal = document.default;
-  if (literal !== undefined) {
-    scalar = applyDefault(scalar, document, literal, path);
+  if (document.default !== undefined) {
+    scalar = applyDefault(scalar, document, document.default, path);
   }
-  if (document.column !== undefined) {
-    scalar = modify(
-      scalar,
-      "map",
-      [document.column],
-      type,
-      pointer(path, "column")
-    );
-  }
-  if (fieldSchema !== undefined) {
-    scalar = modify(
-      scalar,
-      "schema",
-      [fieldSchema],
-      type,
-      pointer(path, "schema")
-    );
-  }
+  if (document.column !== undefined) apply("map", [document.column], "column");
+  if (fieldSchema !== undefined) apply("schema", [fieldSchema]);
   return scalar;
 }
 
@@ -389,6 +350,16 @@ function createScalar(
  * This is the one owner of the `enums` reference: the first boundary that needs
  * the definition, so a dangling reference is refused exactly once.
  */
+function fail(
+  path: string,
+  code: "J006" | "J007" | "J008",
+  message: string
+): never {
+  const issues: DocumentIssues = [];
+  addIssue(issues, path, code, message);
+  throw refuseDocument(issues);
+}
+
 function resolveEnum(
   document: EnumFieldDocument,
   schema: SchemaDocument,
@@ -398,24 +369,9 @@ function resolveEnum(
   if (Array.isArray(reference)) return { values: reference };
   const definition = schema.enums?.[reference];
   if (definition !== undefined) return definition;
-  const issues: DocumentIssues = [];
-  addIssue(
-    issues,
-    pointer(path, "enum"),
-    "J006",
-    `\`enum\` names '${reference}', which \`enums\` does not declare`
-  );
-  throw refuseDocument(issues);
+  fail(pointer(path, "enum"), "J006", `Unknown enum '${reference}'`);
 }
 
-/**
- * Apply one modifier BY NAME.
- *
- * The scalar class surface is the only table of which modifiers a type has, and
- * an absent method is exactly what "this type has no such modifier" means. Blob
- * refuses `array`/`id`/`unique` by throwing instead — a deliberate runtime
- * refusal — and that throw comes back as this node's own issue.
- */
 function modify(
   scalar: Scalar,
   name: string,
@@ -425,27 +381,11 @@ function modify(
 ): Scalar {
   const method = builderMethod(scalar, name);
   if (method === undefined) {
-    const issues: DocumentIssues = [];
-    addIssue(
-      issues,
-      path,
-      "J007",
-      `A '${type}' field has no '${name}' modifier`
-    );
-    throw refuseDocument(issues);
+    fail(path, "J007", `'${type}' has no '${name}' modifier`);
   }
   return call(path, () => method.apply(scalar, args));
 }
 
-/**
- * `generate.kind` names the scalar method that installs the generator, so the
- * nine tokens are the nine methods.
- *
- * Whether that method TAKES a prefix or a length is read back from the state it
- * wrote rather than from a second arity table: a generator that ignored the
- * argument records nothing, and a declaration the builder cannot honor is
- * refused instead of silently dropped.
- */
 function applyGenerate(
   scalar: Scalar,
   generate: GenerateDocument,
@@ -467,26 +407,13 @@ function applyGenerate(
   ) {
     return generated;
   }
-  const issues: DocumentIssues = [];
-  addIssue(
-    issues,
+  fail(
     generatePath,
     "J007",
-    `The '${generate.kind}' generator does not take the 'prefix' or 'length' this node declares`
+    `'${generate.kind}' does not accept declared 'prefix'/'length'`
   );
-  throw refuseDocument(issues);
 }
 
-/**
- * A literal default, converted into the value the field's own domain holds.
- *
- * The codec owns the conversion — which tag denotes which domain, how deep it
- * reaches, and what a cycle costs. What is owned HERE is the check that follows
- * it: defaults BYPASS validation downstream — the create schema substitutes a
- * default without checking it — so a wrong-typed one is a late failure at bind
- * time. The field's own base schema is the single statement of its domain, and
- * checking against it here moves that failure to the document that wrote it.
- */
 function applyDefault(
   scalar: Scalar,
   document: ScalarFieldDocument,
@@ -499,23 +426,14 @@ function applyDefault(
     return modify(scalar, "default", [value], document.type, defaultPath);
   }
   const verdict = scalar["~"].state.base["~standard"].validate(value);
-  // A bigint field also READS integer text, the spelling a JSON payload
-  // carries; a default is the value the domain holds, so it stays tagged.
   const untaggedBigInt =
     document.type === "bigint" &&
     [value].flat().some((item) => typeof item === "string");
   if (verdict.issues || untaggedBigInt) {
     const reason = verdict.issues
       ? verdict.issues.map((issue) => issue.message).join("; ")
-      : 'a bigint is written {"$bigint": "<integer>"}';
-    const issues: DocumentIssues = [];
-    addIssue(
-      issues,
-      defaultPath,
-      "J008",
-      `A '${document.type}' default must be a value of the field's own domain: ${reason}`
-    );
-    throw refuseDocument(issues);
+      : 'bigint requires {"$bigint": "<integer>"}';
+    fail(defaultPath, "J008", `Invalid '${document.type}' default: ${reason}`);
   }
   if (scalar instanceof DecimalScalar) {
     return withValidatedDecimalDefault(scalar, verdict.value);

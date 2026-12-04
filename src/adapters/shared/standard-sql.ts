@@ -71,39 +71,71 @@ export const buildJsonPath = (path: string[]): string => {
   return jsonPath;
 };
 
+const SQL_NULL = sql.raw("NULL");
+
 export const createStandardLiterals = (): StandardLiterals => ({
   value: (v: unknown): Sql => sql`${v}`,
-  null: (): Sql => sql.raw("NULL"),
+  null: (): Sql => SQL_NULL,
   list: (values: Sql[]): Sql => {
     if (values.length === 0) return sql.raw("()");
     return sql`(${sql.join(values, ", ")})`;
   },
 });
 
+const unary = (prefix: string, suffix = "") => {
+  const strings = [prefix, suffix];
+  return (x: Sql): Sql => new Sql(strings, [x]);
+};
+
+const binary = (op: string, prefix = "", suffix = "") => {
+  const strings = [prefix, op, suffix];
+  return (left: Sql, right: Sql): Sql => new Sql(strings, [left, right]);
+};
+
+const rangeOp = (op: string) => {
+  const strings = ["", ` ${op} `, " AND ", ""];
+  return (column: Sql, min: Sql, max: Sql): Sql =>
+    new Sql(strings, [column, min, max]);
+};
+
+const joinOp = (kind: string) => {
+  const strings = [`${kind} JOIN `, " ON ", ""];
+  return (table: Sql, condition: Sql): Sql =>
+    new Sql(strings, [table, condition]);
+};
+
+const setOp =
+  (sep: string) =>
+  (...queries: Sql[]): Sql =>
+    sql.join(queries, sep);
+
+const deltaOp = (op: string) => {
+  const strings = ["", " = ", op, ""];
+  return (column: Sql, by: Sql): Sql => new Sql(strings, [column, column, by]);
+};
+
 export const createComparisonOperators = (): ComparisonOperators => ({
-  eq: (left: Sql, right: Sql): Sql => sql`${left} = ${right}`,
-  neq: (left: Sql, right: Sql): Sql => sql`${left} <> ${right}`,
-  lt: (left: Sql, right: Sql): Sql => sql`${left} < ${right}`,
-  lte: (left: Sql, right: Sql): Sql => sql`${left} <= ${right}`,
-  gt: (left: Sql, right: Sql): Sql => sql`${left} > ${right}`,
-  gte: (left: Sql, right: Sql): Sql => sql`${left} >= ${right}`,
+  eq: binary(" = "),
+  neq: binary(" <> "),
+  lt: binary(" < "),
+  lte: binary(" <= "),
+  gt: binary(" > "),
+  gte: binary(" >= "),
 });
 
 export const createNullOperators = (): NullOperators => ({
-  isNull: (expr: Sql): Sql => sql`${expr} IS NULL`,
-  isNotNull: (expr: Sql): Sql => sql`${expr} IS NOT NULL`,
+  isNull: unary("", " IS NULL"),
+  isNotNull: unary("", " IS NOT NULL"),
 });
 
 export const createRangeOperators = (): RangeOperators => ({
-  between: (column: Sql, min: Sql, max: Sql): Sql =>
-    sql`${column} BETWEEN ${min} AND ${max}`,
-  notBetween: (column: Sql, min: Sql, max: Sql): Sql =>
-    sql`${column} NOT BETWEEN ${min} AND ${max}`,
+  between: rangeOp("BETWEEN"),
+  notBetween: rangeOp("NOT BETWEEN"),
 });
 
 export const createExistenceOperators = (): ExistenceOperators => ({
-  exists: (subquery: Sql): Sql => sql`EXISTS (${subquery})`,
-  notExists: (subquery: Sql): Sql => sql`NOT EXISTS (${subquery})`,
+  exists: unary("EXISTS (", ")"),
+  notExists: unary("NOT EXISTS (", ")"),
 });
 
 type StandardAggregates = Omit<
@@ -126,8 +158,8 @@ export const createAggregateFunctions = (
 ): StandardAggregates => ({
   count: (expr?: Sql): Sql =>
     expr ? sql`COUNT(${expr})` : sql.raw("COUNT(*)"),
-  countDistinct: (expr: Sql): Sql => sql`COUNT(DISTINCT ${expr})`,
-  sum: (expr: Sql): Sql => sql`SUM(${expr})`,
+  countDistinct: unary("COUNT(DISTINCT ", ")"),
+  sum: unary("SUM(", ")"),
   numberSum: (expr: Sql) => {
     const high = sql`SUM(CASE WHEN ABS(${expr}) >= 1e-288 THEN ${expr} / 4294967296.0 / 4294967296.0 END)`;
     const low = sql`SUM(CASE WHEN ABS(${expr}) < 1e-288 THEN ${expr} END)`;
@@ -145,9 +177,9 @@ export const createAggregateFunctions = (
       order: infinity ? [value] : [value, high],
     };
   },
-  avg: (expr: Sql): Sql => sql`AVG(${expr})`,
-  min: (expr: Sql): Sql => sql`MIN(${expr})`,
-  max: (expr: Sql): Sql => sql`MAX(${expr})`,
+  avg: unary("AVG(", ")"),
+  min: unary("MIN(", ")"),
+  max: unary("MAX(", ")"),
 });
 
 /** The widened precision carried by one trusted coefficient spelling. */
@@ -168,12 +200,22 @@ export function createDecimalSumOperandPrecision(
 }
 
 export const createDirectionOrderBy = (): DirectionOrderBy => ({
-  asc: (column: Sql): Sql => sql`${column} ASC`,
-  desc: (column: Sql): Sql => sql`${column} DESC`,
+  asc: unary("", " ASC"),
+  desc: unary("", " DESC"),
 });
 
 const directionKeyword = (direction: "asc" | "desc"): Sql =>
   direction === "desc" ? sql.raw("DESC") : sql.raw("ASC");
+
+export const createNativeNullsOrderBy = (): Pick<
+  DatabaseAdapter["orderBy"],
+  "nullsFirst" | "nullsLast"
+> => ({
+  nullsFirst: (column: Sql, direction: "asc" | "desc"): Sql =>
+    sql`${column} ${directionKeyword(direction)} NULLS FIRST`,
+  nullsLast: (column: Sql, direction: "asc" | "desc"): Sql =>
+    sql`${column} ${directionKeyword(direction)} NULLS LAST`,
+});
 
 /**
  * NULLS FIRST/LAST emulation for dialects without native support
@@ -191,15 +233,15 @@ export const createEmulatedNullsOrderBy = (): Pick<
 });
 
 export const createStandardClauses = (): DatabaseAdapter["clauses"] => ({
-  select: (columns: Sql): Sql => sql`SELECT ${columns}`,
-  selectDistinct: (columns: Sql): Sql => sql`SELECT DISTINCT ${columns}`,
-  from: (table: Sql): Sql => sql`FROM ${table}`,
-  where: (condition: Sql): Sql => sql`WHERE ${condition}`,
-  orderBy: (orders: Sql): Sql => sql`ORDER BY ${orders}`,
-  limit: (count: Sql): Sql => sql`LIMIT ${count}`,
-  offset: (count: Sql): Sql => sql`OFFSET ${count}`,
-  groupBy: (columns: Sql): Sql => sql`GROUP BY ${columns}`,
-  having: (condition: Sql): Sql => sql`HAVING ${condition}`,
+  select: unary("SELECT "),
+  selectDistinct: unary("SELECT DISTINCT "),
+  from: unary("FROM "),
+  where: unary("WHERE "),
+  orderBy: unary("ORDER BY "),
+  limit: unary("LIMIT "),
+  offset: unary("OFFSET "),
+  groupBy: unary("GROUP BY "),
+  having: unary("HAVING "),
 });
 
 /**
@@ -214,33 +256,37 @@ export const createStandardClauses = (): DatabaseAdapter["clauses"] => ({
  * to route a decimal target through the shared half-even rule.
  */
 export const createNumericSetOperations = (): NumericSetOperations => ({
-  assign: (column: Sql, value: Sql): Sql => sql`${column} = ${value}`,
-  increment: (column: Sql, by: Sql): Sql => sql`${column} = ${column} + ${by}`,
-  decrement: (column: Sql, by: Sql): Sql => sql`${column} = ${column} - ${by}`,
+  assign: binary(" = "),
+  increment: deltaOp(" + "),
+  decrement: deltaOp(" - "),
 });
 
 export const createRelationFilters = (): DatabaseAdapter["filters"] => ({
-  some: (subquery: Sql): Sql => sql`EXISTS (${subquery})`,
-  none: (subquery: Sql): Sql => sql`NOT EXISTS (${subquery})`,
+  some: unary("EXISTS (", ")"),
+  none: unary("NOT EXISTS (", ")"),
 });
 
+export const identitySql = (expression: Sql): Sql => expression;
+
+export const bytesToHex = (value: Uint8Array): string =>
+  Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+export const pipeConcat = (...parts: Sql[]): Sql =>
+  parts.length === 0
+    ? sql.raw("''")
+    : parts.length === 1
+      ? parts[0]!
+      : sql`(${sql.join(parts, " || ")})`;
+
 export const createMutationCommands = (): MutationCommands => ({
-  update: (table: Sql, sets: Sql, where?: Sql): Sql => {
-    if (where) {
-      return sql`UPDATE ${table} SET ${sets} WHERE ${where}`;
-    }
-    return sql`UPDATE ${table} SET ${sets}`;
-  },
+  update: (table: Sql, sets: Sql, where?: Sql): Sql =>
+    sql`UPDATE ${table} SET ${sets}${where ? sql` WHERE ${where}` : sql.empty}`,
   updateFrom: (table, sets, source, on, where) =>
     sql`UPDATE ${table} SET ${sets} FROM ${source} WHERE (${on})${
       where ? sql` AND (${where})` : sql.empty
     }`,
-  delete: (table: Sql, where?: Sql): Sql => {
-    if (where) {
-      return sql`DELETE FROM ${table} WHERE ${where}`;
-    }
-    return sql`DELETE FROM ${table}`;
-  },
+  delete: (table: Sql, where?: Sql): Sql =>
+    sql`DELETE FROM ${table}${where ? sql` WHERE ${where}` : sql.empty}`,
 });
 
 /** One row's values, in order: `(a, b)`: a judged write's produced rows (`judged.ts`). */
@@ -248,10 +294,10 @@ export const rowValues = (row: readonly Sql[]): Sql =>
   sql`(${sql.join(row, ", ")})`;
 
 export const createSetOperations = (): DatabaseAdapter["setOperations"] => ({
-  union: (...queries: Sql[]): Sql => sql.join(queries, " UNION "),
-  unionAll: (...queries: Sql[]): Sql => sql.join(queries, " UNION ALL "),
-  intersect: (...queries: Sql[]): Sql => sql.join(queries, " INTERSECT "),
-  except: (left: Sql, right: Sql): Sql => sql`${left} EXCEPT ${right}`,
+  union: setOp(" UNION "),
+  unionAll: setOp(" UNION ALL "),
+  intersect: setOp(" INTERSECT "),
+  except: binary(" EXCEPT "),
 });
 
 // ============================================================
@@ -451,18 +497,48 @@ export const createInsertStatement =
     source: Sql[][] | { readonly select: Sql },
     prefix?: Sql
   ): Sql => {
-    const cols = columns.map((c) => sql.raw(quoteIdent(c)));
-    const body = Array.isArray(source)
-      ? sql`VALUES ${sql.join(
-          source.map((row) => sql`(${sql.join(row, ", ")})`),
-          ", "
-        )}`
-      : source.select;
-    const prefixPart = prefix ? sql`${prefix} ` : sql``;
-    return sql`INSERT ${prefixPart}INTO ${table} (${sql.join(
-      cols,
-      ", "
-    )}) ${body}`;
+    const colList = columns.map(quoteIdent).join(", ");
+    if (!Array.isArray(source)) {
+      const prefixPart = prefix ? sql`${prefix} ` : sql``;
+      return sql`INSERT ${prefixPart}INTO ${table} (${sql.raw(colList)}) ${source.select}`;
+    }
+    const strings: string[] = [];
+    const values: unknown[] = [];
+    let current = "INSERT ";
+    const pushSql = (part: Sql) => {
+      if (Sql.isSingleBound(part)) {
+        strings.push(current);
+        values.push(Sql.singleBoundValue(part));
+        current = "";
+        return;
+      }
+      const raw = Sql.leafText(part);
+      if (raw !== undefined) {
+        current += raw;
+      } else {
+        strings.push(current);
+        values.push(part);
+        current = "";
+      }
+    };
+    if (prefix) {
+      pushSql(prefix);
+      if (current !== "INSERT ") current += " ";
+    }
+    current += "INTO ";
+    pushSql(table);
+    current += ` (${colList}) VALUES `;
+    for (let r = 0; r < source.length; r++) {
+      current += r === 0 ? "(" : ", (";
+      const row = source[r]!;
+      for (let c = 0; c < row.length; c++) {
+        if (c > 0) current += ", ";
+        pushSql(row[c]!);
+      }
+      current += ")";
+    }
+    strings.push(current);
+    return new Sql(strings, values);
   };
 
 /** `INSERT … ON CONFLICT (key) DO NOTHING | UPDATE SET …`: PostgreSQL and SQLite. */
@@ -488,24 +564,13 @@ export const createOnConflictBuilders = (): Pick<
   DatabaseAdapter["mutations"],
   "onConflict" | "onConflictUpdate" | "onConflictNothing" | "skipDuplicates"
 > => ({
-  onConflict: (target: Sql | null, action: Sql, targetWhere?: Sql): Sql => {
-    if (target) {
-      if (targetWhere) {
-        // ON CONFLICT (id) WHERE <targetWhere> DO UPDATE ...
-        return sql`ON CONFLICT (${target}) WHERE ${targetWhere} DO ${action}`;
-      }
-      return sql`ON CONFLICT (${target}) DO ${action}`;
-    }
-    return sql`ON CONFLICT DO ${action}`;
-  },
+  onConflict: (target: Sql | null, action: Sql, targetWhere?: Sql): Sql =>
+    target
+      ? sql`ON CONFLICT (${target})${targetWhere ? sql` WHERE ${targetWhere}` : sql.empty} DO ${action}`
+      : sql`ON CONFLICT DO ${action}`,
 
-  onConflictUpdate: (sets: Sql, setWhere?: Sql): Sql => {
-    if (setWhere) {
-      // UPDATE SET x = y WHERE <setWhere>
-      return sql`UPDATE SET ${sets} WHERE ${setWhere}`;
-    }
-    return sql`UPDATE SET ${sets}`;
-  },
+  onConflictUpdate: (sets: Sql, setWhere?: Sql): Sql =>
+    sql`UPDATE SET ${sets}${setWhere ? sql` WHERE ${setWhere}` : sql.empty}`,
 
   onConflictNothing: (): Sql => sql`NOTHING`,
 
@@ -523,9 +588,18 @@ export const createMembershipOperators = (): Pick<
   DatabaseAdapter["operators"],
   "in" | "notIn"
 > => ({
-  in: (column: Sql, values: Sql): Sql => sql`${column} IN ${values}`,
-  notIn: (column: Sql, values: Sql): Sql => sql`${column} NOT IN ${values}`,
+  in: binary(" IN "),
+  notIn: binary(" NOT IN "),
 });
+
+const logicalJoin =
+  (separator: string, vacuous: () => Sql) =>
+  (...conditions: Sql[]): Sql =>
+    conditions.length === 0
+      ? vacuous()
+      : conditions.length === 1
+        ? conditions[0]!
+        : sql.join(conditions, separator, "(", ")");
 
 /**
  * AND/OR/NOT with vacuous-case literals: the dialect's TRUE for an empty
@@ -539,19 +613,9 @@ export const createLogicalOperators = (
   // inside a wrapper was two for every conjunction of every statement (with
   // `correlate`, the lateral joins and PostgreSQL's JSON object, 2 % to 4 %
   // of a relation read's client CPU).
-  and: (...conditions: Sql[]): Sql => {
-    if (conditions.length === 0) return vacuousTrue();
-    if (conditions.length === 1) return conditions[0]!;
-    return sql.join(conditions, " AND ", "(", ")");
-  },
-
-  or: (...conditions: Sql[]): Sql => {
-    if (conditions.length === 0) return vacuousFalse();
-    if (conditions.length === 1) return conditions[0]!;
-    return sql.join(conditions, " OR ", "(", ")");
-  },
-
-  not: (condition: Sql): Sql => sql`NOT (${condition})`,
+  and: logicalJoin(" AND ", vacuousTrue),
+  or: logicalJoin(" OR ", vacuousFalse),
+  not: unary("NOT (", ")"),
 });
 
 export const createCommonExpressions = (): Pick<
@@ -574,12 +638,12 @@ export const createCommonExpressions = (): Pick<
           ),
           " "
         )} ELSE ${otherwise} END`,
-  add: (left: Sql, right: Sql): Sql => sql`(${left} + ${right})`,
-  subtract: (left: Sql, right: Sql): Sql => sql`(${left} - ${right})`,
-  multiply: (left: Sql, right: Sql): Sql => sql`(${left} * ${right})`,
-  divide: (left: Sql, right: Sql): Sql => sql`(${left} / ${right})`,
-  upper: (expr: Sql): Sql => sql`UPPER(${expr})`,
-  lower: (expr: Sql): Sql => sql`LOWER(${expr})`,
+  add: binary(" + ", "(", ")"),
+  subtract: binary(" - ", "(", ")"),
+  multiply: binary(" * ", "(", ")"),
+  divide: binary(" / ", "(", ")"),
+  upper: unary("UPPER(", ")"),
+  lower: unary("LOWER(", ")"),
   coalesce: (...exprs: Sql[]): Sql => sql`COALESCE(${sql.join(exprs, ", ")})`,
 });
 
@@ -592,33 +656,24 @@ export const createCoreJoins = (): Pick<
   DatabaseAdapter["joins"],
   "inner" | "left" | "right" | "cross"
 > => ({
-  inner: (table: Sql, condition: Sql): Sql =>
-    sql`INNER JOIN ${table} ON ${condition}`,
-
-  left: (table: Sql, condition: Sql): Sql =>
-    sql`LEFT JOIN ${table} ON ${condition}`,
-
-  right: (table: Sql, condition: Sql): Sql =>
-    sql`RIGHT JOIN ${table} ON ${condition}`,
-
-  cross: (table: Sql): Sql => sql`CROSS JOIN ${table}`,
+  inner: joinOp("INNER"),
+  left: joinOp("LEFT"),
+  right: joinOp("RIGHT"),
+  cross: unary("CROSS JOIN "),
 });
 
 export const createLateralJoins = (
   quoteIdent: IdentifierQuoter
-): Pick<DatabaseAdapter["joins"], "lateral" | "lateralLeft"> => ({
-  lateral: (subquery: Sql, alias: string): Sql =>
-    new Sql(
-      ["JOIN LATERAL (", `) AS ${quoteIdent(alias)} ON TRUE`],
-      [subquery]
-    ),
-
-  lateralLeft: (subquery: Sql, alias: string): Sql =>
-    new Sql(
-      ["LEFT JOIN LATERAL (", `) AS ${quoteIdent(alias)} ON TRUE`],
-      [subquery]
-    ),
-});
+): Pick<DatabaseAdapter["joins"], "lateral" | "lateralLeft"> => {
+  const join =
+    (prefix: string) =>
+    (subquery: Sql, alias: string): Sql =>
+      new Sql([prefix, `) AS ${quoteIdent(alias)} ON TRUE`], [subquery]);
+  return {
+    lateral: join("JOIN LATERAL ("),
+    lateralLeft: join("LEFT JOIN LATERAL ("),
+  };
+};
 
 /**
  * Escape a user value so a SQL `LIKE` pattern matches it literally.

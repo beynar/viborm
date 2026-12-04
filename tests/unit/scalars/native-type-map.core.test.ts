@@ -126,7 +126,7 @@ describe("every native-typed factory takes the map", () => {
       builder: name,
       path: "nativeType.oracle",
       message: expect.stringContaining(
-        "'oracle' is not a dialect: a native-type map names only pg, mysql, sqlite"
+        "Unknown dialect 'oracle' (expected pg/mysql/sqlite)"
       ),
     });
   });
@@ -171,92 +171,82 @@ describe("a map entry", () => {
       "another dialect's constant",
       { mysql: PG.STRING.CITEXT },
       "nativeType.mysql",
-      "The 'mysql' entry must be a MYSQL native type",
+      "'mysql' entry must be { db: \"mysql\", type: string }",
     ],
     [
       "another dialect's parameterized constant",
       { pg: MYSQL.STRING.VARCHAR(80) },
       "nativeType.pg",
-      "The 'pg' entry must be a PG native type",
+      "'pg' entry must be { db: \"pg\", type: string }",
     ],
     [
       "an entry that is not an object",
       { sqlite: "TEXT" },
       "nativeType.sqlite",
-      "The 'sqlite' entry must be a SQLITE native type",
+      "'sqlite' entry must be { db: \"sqlite\", type: string }",
     ],
     [
       "an entry without a type",
       { sqlite: { db: "sqlite" } },
       "nativeType.sqlite",
-      "The 'sqlite' entry must be a SQLITE native type",
+      "'sqlite' entry must be { db: \"sqlite\", type: string }",
     ],
     [
       "an explicitly undefined entry",
       { pg: undefined },
       "nativeType.pg",
-      "The 'pg' entry must be a PG native type",
+      "'pg' entry must be { db: \"pg\", type: string }",
     ],
-    [
-      "an empty map",
-      {},
-      "nativeType",
-      "A native-type map names at least one dialect",
-    ],
+    ["an empty map", {}, "nativeType", "Native-type map is empty"],
     [
       "a map whose entries are only inherited",
       Object.create({ pg: PG.STRING.CITEXT }),
       "nativeType",
-      "A native-type map names at least one dialect",
+      "Native-type map is empty",
     ],
     [
       "a tagged native type beside a dialect key",
       { db: "pg", type: "text", mysql: MYSQL.STRING.LONGTEXT },
       "nativeType.mysql",
-      "A tagged native type ('db: pg') cannot also carry a 'mysql' entry",
+      "Tagged native type ('pg') cannot also have 'mysql' entry",
     ],
     [
       "a tagged native type of an unknown dialect",
       { db: "oracle", type: "text" },
       "nativeType",
-      "A tagged native type is `{ db, type }`",
+      "Tagged native type needs `db` (pg/mysql/sqlite) and string `type`",
     ],
     [
       "a tagged native type without a type",
       { db: "pg" },
       "nativeType",
-      "A tagged native type is `{ db, type }`",
+      "Tagged native type needs `db` (pg/mysql/sqlite) and string `type`",
     ],
     [
       "a tagged native type with a misspelled type",
       { db: "pg", typ: "citext" },
       "nativeType",
-      "A tagged native type is `{ db, type }`",
+      "Tagged native type needs `db` (pg/mysql/sqlite) and string `type`",
     ],
     [
       "a tagged native type whose type is not a string",
       { db: "pg", type: 5 },
       "nativeType",
-      "A tagged native type is `{ db, type }`",
+      "Tagged native type needs `db` (pg/mysql/sqlite) and string `type`",
     ],
     [
       "a type without a dialect tag",
       { type: "text" },
       "nativeType.type",
-      "'type' is not a dialect",
+      "Unknown dialect 'type' (expected pg/mysql/sqlite)",
     ],
     [
       "a declaration that is not an object",
       "citext",
       "nativeType",
-      "A native type is a `{ db, type }` constant or a map of them by dialect",
+      "Invalid native type",
     ],
-    [
-      "null",
-      null,
-      "nativeType",
-      "A native type is a `{ db, type }` constant or a map of them by dialect",
-    ],
+    ["null", null, "nativeType", "Invalid native type"],
   ];
 
   it.each(

@@ -1,5 +1,5 @@
 import type { VibSchema } from "../types";
-import { fail } from "./helpers";
+import { fail, patchValidate } from "./helpers";
 
 // Filter parsing is synchronous. Bound semantic filter containers before
 // descending, including scalar `not`, without restricting JSON data depth.
@@ -22,18 +22,14 @@ export function withoutFilterDepthBound<T>(parse: () => T): T {
 }
 
 export function limitFilterDepth<S extends VibSchema>(schema: S): S {
-  const validate = schema["~standard"].validate;
-  Object.defineProperty(schema["~standard"], "validate", {
-    value: (value: unknown) => {
-      if (bounded && activeDepth >= MAX_FILTER_DEPTH)
-        return fail(`Filter nesting exceeds ${MAX_FILTER_DEPTH} levels`);
-      activeDepth++;
-      try {
-        return validate(value);
-      } finally {
-        activeDepth--;
-      }
-    },
+  return patchValidate(schema, (validate) => (value) => {
+    if (bounded && activeDepth >= MAX_FILTER_DEPTH)
+      return fail(`Filter nesting exceeds ${MAX_FILTER_DEPTH} levels`);
+    activeDepth++;
+    try {
+      return validate(value);
+    } finally {
+      activeDepth--;
+    }
   });
-  return schema;
 }

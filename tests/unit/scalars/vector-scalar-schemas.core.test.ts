@@ -343,7 +343,7 @@ describe("Dimension Property", () => {
       Number.MAX_SAFE_INTEGER + 1,
     ]) {
       expect(() => vector().dimension(dimension)).toThrow(
-        "Vector dimension must be a positive safe integer"
+        "Dimension must be positive integer"
       );
     }
   });

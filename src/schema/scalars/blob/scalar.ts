@@ -19,7 +19,7 @@ import type {
   NativeTypeDeclaration,
 } from "../native-types";
 
-const blobBase = v.blob();
+const blobBase = /*#__PURE__*/ v.blob();
 
 export class BlobScalar<
   State extends ScalarState<"blob">,
@@ -78,7 +78,7 @@ export class BlobScalar<
 
   // Blob scalars don't support array(), id(), or unique()
   array(): never {
-    throw new Error("Blob scalars don't support array modifier");
+    throw new Error("Blob cannot be array");
   }
 
   id(): never {

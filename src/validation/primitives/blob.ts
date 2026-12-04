@@ -5,7 +5,7 @@ import type {
   VibSchema,
 } from "../types";
 import { isUint8Array } from "../value-guards";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema, frozenFail, ok } from "./helpers";
 
 // =============================================================================
 // Blob Schema (Uint8Array, including Node Buffer subclasses)
@@ -24,9 +24,7 @@ export interface BlobSchema<TInput = Uint8Array, TOutput = Uint8Array>
 }
 
 // Pre-computed error for fast path
-const BLOB_ERROR = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Expected Uint8Array" })]),
-});
+const BLOB_ERROR = /* @__PURE__ */ frozenFail("Expected Uint8Array");
 
 // %TypedArray%.prototype owns the metadata accessors. Start lookup there so a
 // genuine foreign view cannot redirect normalization through hostile own

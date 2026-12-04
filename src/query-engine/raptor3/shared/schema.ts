@@ -34,7 +34,14 @@ import {
   type Membership,
   type PhysicalField,
 } from "./storage";
-import { nameOf, scalarsOf } from "./terms";
+import {
+  fromEntries,
+  isArr,
+  nameOf,
+  objEntries,
+  objKeys,
+  scalarsOf,
+} from "./terms";
 
 export type Input = Record<string, unknown>;
 export type ReadOperation =
@@ -77,19 +84,17 @@ export function isReadOperation(
  * when its query projects a key of its source.
  */
 function admitViewOperation(model: AnyModel, operation: Operation): void {
-  if (!isReadOperation(operation))
-    throw new UnsupportedOperationError(
-      `'${nameOf(model)}' is a view: it is read, never written (${operation}).`,
-      { meta: { model: nameOf(model), operation } }
-    );
-  if (
-    operation === "findUnique" &&
-    getModelKeyCatalog(model).addressableKeys.length === 0
-  )
-    throw new UnsupportedOperationError(
-      `'${nameOf(model)}' is a view that projects no key of its source: no unique read names one of its rows (${operation}).`,
-      { meta: { model: nameOf(model), operation } }
-    );
+  const name = nameOf(model);
+  const msg = isReadOperation(operation)
+    ? operation === "findUnique" &&
+      getModelKeyCatalog(model).addressableKeys.length === 0
+      ? `View '${name}' has no key for ${operation}.`
+      : undefined
+    : `View '${name}' is read-only (${operation}).`;
+  if (msg)
+    throw new UnsupportedOperationError(msg, {
+      meta: { model: name, operation },
+    });
 }
 /**
  * The client's already-resolved schema views. A client that composed them once
@@ -166,7 +171,7 @@ export function record(value: unknown): Input {
   return value as Input;
 }
 export function entries(value: unknown): Input[] {
-  return Array.isArray(value) ? value : [record(value)];
+  return isArr(value) ? value : [record(value)];
 }
 /** `key`'s view in `views`, created on its first use and kept as long as `views`. */
 export function memo<K, V>(
@@ -300,8 +305,8 @@ export class EngineSchema {
       isRecord(raw.data)
         ? {
             ...raw,
-            data: Object.fromEntries(
-              Object.entries(raw.data)
+            data: fromEntries(
+              objEntries(raw.data)
                 .filter(([field, value]) => {
                   if (!(value instanceof InsertValue)) return true;
                   if (value instanceof Stored) kept.push(field);
@@ -324,8 +329,7 @@ export class EngineSchema {
       "",
       model
     ) as Arguments;
-    if (Object.keys(computed).length === 0 && kept.length === 0)
-      return admitted;
+    if (objKeys(computed).length === 0 && kept.length === 0) return admitted;
     const data: Record<string, unknown> = {
       ...(admitted.data as Input),
       ...computed,
@@ -377,40 +381,30 @@ export class EngineSchema {
       const named = KEY_UPDATE_OPERATIONS.filter(
         (operation) => update[operation] !== undefined
       );
+      let msg: string | undefined;
       if (named.length !== 1)
-        return new UnsupportedOperationError(
-          `Primary key field '${keyField}' accepts exactly one update operation; received ${named.join(", ") || "none"}.`
-        );
-      const operation = named[0]!;
-      if (operation === "set") continue;
-      const scalarType = scalarsOf(model)[keyField]?.["~"].state.type;
-      if (
-        scalarType === "number" ||
-        (scalarType === "decimal" && ROUNDING_KEY_UPDATES.includes(operation))
-      )
-        return new UnsupportedOperationError(
-          `Arithmetic updates are not portable for ${scalarType} primary key field '${keyField}'. Use an explicit set value.`
-        );
-      if (update.divide === 0 || update.divide === 0n)
-        return new UnsupportedOperationError(
-          `Cannot divide primary key field '${keyField}' by zero.`
-        );
+        msg = `PK '${keyField}' requires one update op; got ${named.join(", ") || "none"}.`;
+      else if (named[0] !== "set") {
+        const scalarType = scalarsOf(model)[keyField]?.["~"].state.type;
+        if (
+          scalarType === "number" ||
+          (scalarType === "decimal" && ROUNDING_KEY_UPDATES.includes(named[0]!))
+        )
+          msg = `Arithmetic updates unsupported on ${scalarType} PK '${keyField}'; use set.`;
+        else if (update.divide === 0 || update.divide === 0n)
+          msg = `Cannot divide PK '${keyField}' by zero.`;
+      }
+      if (msg) return new UnsupportedOperationError(msg);
     }
     return undefined;
   }
-  /**
-   * Scalar values admitted as a create admits them, field by field through
-   * each field's own create schema: a partial source (the fields a stamp
-   * writes), so the model's required fields are not asked for, and a field a
-   * create takes but an update refuses (`s.dateTime().now()`) is admitted.
-   */
-  createValues(model: AnyModel, source: Input): Input {
+  mkVals(model: AnyModel, source: Input): Input {
     const scalars = this.registry.getModelSchemas(model).scalars as Record<
       string,
       { readonly create: VibSchema }
     >;
     const admitted: Input = {};
-    for (const [field, value] of Object.entries(source))
+    for (const [field, value] of objEntries(source))
       admitted[field] = parseValidated(
         scalars[field]!.create,
         value,
@@ -420,19 +414,10 @@ export class EngineSchema {
       );
     return admitted;
   }
-  /**
-   * The fields of a declared junction beside its two sides' (`members`).
-   * `required`: those a link cannot fill itself, required as a create
-   * requires them; a write must state them. `defaults`: those its own create
-   * schema fills when it is given nothing; a field whose schema answers
-   * nothing (nullable, or the database's own default) stays out of the
-   * INSERT, and the column takes what it takes for any row. Asked once per
-   * model: a junction model holds one pair (JT010).
-   */
   linkFields(model: AnyModel, members: readonly string[]) {
     return memo(this.#linkFields, model, () => {
       const scalars = scalarsOf(model);
-      const beside = Object.keys(scalars).filter(
+      const beside = objKeys(scalars).filter(
         (field) => !members.includes(this.physicalField(model, field).name)
       );
       return {
@@ -442,8 +427,7 @@ export class EngineSchema {
         defaults: beside.filter(
           (field) =>
             scalars[field]!["~"].state.hasDefault === true &&
-            this.createValues(model, { [field]: undefined })[field] !==
-              undefined
+            this.mkVals(model, { [field]: undefined })[field] !== undefined
         ),
       };
     });
@@ -502,24 +486,16 @@ export class EngineSchema {
     });
   }
   clearability(resolved: ResolvedSlot): ClearableMembership {
-    return memo(this.#clearabilityViews, resolved, () => {
-      const view = clearableMembership(resolved);
-      if (view.kind === "columns") view.fields;
-      return view;
-    });
+    return memo(this.#clearabilityViews, resolved, () =>
+      clearableMembership(resolved)
+    );
   }
   physicalField(model: AnyModel, field: string): PhysicalField {
-    let fields = this.#physicalFields.get(model);
-    if (!fields) {
-      fields = new Map();
-      this.#physicalFields.set(model, fields);
-    }
-    let descriptor = fields.get(field);
-    if (!descriptor) {
-      descriptor = buildPhysicalFieldView(this, model, field);
-      fields.set(field, descriptor);
-    }
-    return descriptor;
+    return memo(
+      memo(this.#physicalFields, model, () => new Map()),
+      field,
+      () => buildPhysicalFieldView(this, model, field)
+    );
   }
   /**
    * One adapter's {@link QueryViews}, created on its first use.
@@ -540,7 +516,7 @@ export class EngineSchema {
    * object under the second caller's type, and the cast would hide it.
    */
   readonly #queryViewsByAdapter = new WeakMap<EngineFacts, QueryViews>();
-  queryViews(adapter: EngineFacts): QueryViews {
+  qViews(adapter: EngineFacts): QueryViews {
     return memo(this.#queryViewsByAdapter, adapter, createQueryViews);
   }
   storedFields(model: AnyModel): readonly string[] {

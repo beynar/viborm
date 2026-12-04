@@ -276,7 +276,7 @@ async function keepCommittedOutcome(
     return {
       ...committed.result,
       warnings: [
-        `The migration committed, but ending its session failed (${describeFailure(failure)}).`,
+        `Migration committed, but session close failed (${describeFailure(failure)}).`,
       ],
     };
   }
@@ -293,8 +293,8 @@ function followsAheadPolicy(
   if (standing === "ahead" && options.ifAhead === "noop") return true;
   throw new MigrationError(
     standing === "ahead"
-      ? `The database marker is ahead of this migration history: it names state ${marker?.stateId}, which newer code applied after a state this estate holds. Deploy that code, or pass apply({ ifAhead: "noop" }) to run against the newer schema without migrating.`
-      : `The database marker names state ${marker?.stateId}, which is unknown to this migration estate: no state on its arrival path belongs to this history.`,
+      ? `Marker is ahead of history (${marker?.stateId}); deploy newer code or pass apply({ ifAhead: "noop" }).`
+      : `Marker names unknown state ${marker?.stateId}.`,
     VibORMErrorCode.MIGRATION_NOT_FOUND
   );
 }
@@ -448,26 +448,14 @@ async function applyPathUnderLock(
             destination: true,
           }
         );
-        const { snapshotHash } = item.state;
-        current = await advanceMarker(
+        current = await commitEdgeArrival(
           producer,
           command,
-          graph.estateHash,
+          graph,
+          item,
           current,
-          [...nextPath],
-          snapshotHash,
-          1,
-          await proveLive(
-            producer,
-            managedAt(command, graph, item.to, item.from),
-            graph,
-            snapshotHash
-          )
-        );
-        await appendLedger(
-          producer,
-          command,
-          attempt.event("applied", "committed")
+          nextPath,
+          attempt
         );
       }
     };
@@ -510,12 +498,41 @@ async function applyPathUnderLock(
  * transport with no session runs only transactional groups, each as one
  * request.
  */
+async function commitEdgeArrival(
+  producer: Parameters<typeof appendLedger>[0],
+  command: BoundMigrationDriver,
+  graph: MigrationGraph,
+  item: PreparedForwardEdge,
+  current: MigrationMarkerV1 | null,
+  nextPath: readonly MarkerPathEdgeV1[],
+  attempt: ForwardAttempt
+): Promise<MigrationMarkerV1> {
+  const { snapshotHash } = item.state;
+  const next = await advanceMarker(
+    producer,
+    command,
+    graph.estateHash,
+    current,
+    [...nextPath],
+    snapshotHash,
+    1,
+    await proveLive(
+      producer,
+      managedAt(command, graph, item.to, item.from),
+      graph,
+      snapshotHash
+    )
+  );
+  await appendLedger(producer, command, attempt.event("applied", "committed"));
+  return next;
+}
+
 function refuseBatchedStepwise(
   pinned: import("../drivers/driver").AnyDriver,
   toState: Sha256
 ): never {
   throw new MigrationError(
-    `The driver "${pinned.driverName}" sends each transactional group as one request and has no session for a stepwise transition (CONCURRENTLY, or a manual stepwise step). Nothing ran. Apply it over a session driver: viborm/pg, Neon's WebSocket Pool included.`,
+    `Driver "${pinned.driverName}" cannot run stepwise; use a session driver.`,
     VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
     { meta: { dialect: "postgresql", toState, feature: "stepwise execution" } }
   );
@@ -555,7 +572,7 @@ async function runForwardEdge(
       blob,
       transition.originChecks,
       command.namespace,
-      "Origin checks failed before the first dispatch",
+      "Origin checks failed",
       batch
     );
   }
@@ -588,7 +605,7 @@ async function runForwardEdge(
     blob,
     state.destinationChecks,
     command.namespace,
-    "Destination checks failed before the marker could advance",
+    "Destination checks failed",
     batch
   );
   nextPath.push({
@@ -689,7 +706,7 @@ async function applyGroupBatch(
     unmoved.sql,
     unmoved.params,
     new MigrationError(
-      "Another migration command moved the marker, or opened an attempt, after this command read it. Nothing of this request was applied; running the command again re-reads the marker.",
+      "Marker moved concurrently; retry.",
       VibORMErrorCode.MIGRATION_MARKER_CONFLICT
     )
   );
@@ -744,7 +761,7 @@ function assertDigest(
     `(${digest.sql}) IS NOT NULL`,
     digest.parameters,
     new MigrationError(
-      "This change cannot be proven inside one request: the catalog digest abstains on the destination schema (a partial index, or a default it cannot reproduce; see drivers/postgres/catalog-digest.ts). Nothing was applied. Apply it over a session driver: viborm/pg, Neon's WebSocket Pool included.",
+      "Catalog digest abstains; use a session driver.",
       VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
     )
   );
@@ -752,7 +769,7 @@ function assertDigest(
     `(${digest.sql}) = $7`,
     [...digest.parameters, fingerprintSnapshot(snapshot, command)],
     new MigrationError(
-      "Live managed schema drifted from the authenticated snapshot",
+      "Live schema drifted from snapshot",
       VibORMErrorCode.MIGRATION_DRIFT
     )
   );
@@ -785,7 +802,7 @@ async function commitLanded(
   if (marker === undefined) {
     const fromState = items[0]?.from ?? null;
     throw new MigrationError(
-      "The migration's COMMIT was sent but its reply was lost, and the marker cannot be re-read, or another request still holds the migration lock: the transition may have committed. status() and apply() re-read the marker.",
+      "COMMIT reply lost and marker unreadable; check status() or retry apply().",
       VibORMErrorCode.MIGRATION_AMBIGUOUS_COMMIT,
       {
         cause: failure instanceof Error ? failure : undefined,
@@ -890,7 +907,7 @@ function previewStatements(
 
 function unfinishedAttemptBlocks(): MigrationError {
   return new MigrationError(
-    "An unfinished migration attempt is blocking ordinary work",
+    "Unfinished attempt blocks work",
     VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT
   );
 }
@@ -1217,7 +1234,7 @@ async function applySplitEdge(
               item.blob,
               item.transition.originChecks,
               command.namespace,
-              "Origin checks failed before the first dispatch"
+              "Origin checks failed"
             );
             await appendLedger(
               producer,
@@ -1237,26 +1254,14 @@ async function applySplitEdge(
             { operations, origin: false, destination: closes }
           );
           if (!closes) return;
-          const { snapshotHash } = item.state;
-          next = await advanceMarker(
+          next = await commitEdgeArrival(
             producer,
             command,
-            graph.estateHash,
+            graph,
+            item,
             current,
-            [...nextPath],
-            snapshotHash,
-            1,
-            await proveLive(
-              producer,
-              managedAt(command, graph, item.to, item.from),
-              graph,
-              snapshotHash
-            )
-          );
-          await appendLedger(
-            producer,
-            command,
-            attempt.event("applied", "committed")
+            nextPath,
+            attempt
           );
         }
       );

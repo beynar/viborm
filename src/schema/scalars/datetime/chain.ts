@@ -10,16 +10,14 @@ import {
 } from "../common";
 import { currentTemporalValue, type TemporalKind } from "./current";
 
-/** The value each generator of a kind writes: one closure per kind and generator. */
-const generated = (kind: TemporalKind) => ({
-  now: generatorDefault(() => currentTemporalValue(kind)),
-  updatedAt: generatorDefault(() => currentTemporalValue(kind)),
-});
-const GENERATED = {
-  datetime: generated("datetime"),
-  date: generated("date"),
-  time: generated("time"),
-};
+const GENERATED: Partial<
+  Record<TemporalKind, Record<"now" | "updatedAt", () => string>>
+> = {};
+const generatedFor = (kind: TemporalKind, mode: "now" | "updatedAt") =>
+  (GENERATED[kind] ??= {
+    now: generatorDefault(() => currentTemporalValue(kind)),
+    updatedAt: generatorDefault(() => currentTemporalValue(kind)),
+  })[mode];
 
 /** A generator writes one value: it cannot fill a list. */
 const refuseList = (state: ScalarState) =>
@@ -34,7 +32,7 @@ abstract class TemporalScalarChain extends KeyedScalarChain {
     return next(this, {
       hasDefault: true,
       autoGenerate: { kind },
-      default: GENERATED[this.state.type as TemporalKind][kind],
+      default: generatedFor(this.state.type as TemporalKind, kind),
       optional: true,
     });
   }

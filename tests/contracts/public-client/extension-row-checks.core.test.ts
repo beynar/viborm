@@ -398,15 +398,15 @@ describe("{ $row, up }", () => {
     };
     await refused(
       { role: row("role", 1) },
-      "reaches past the predicate it is written in"
+      '{ $row: "role", up: 1 } exceeds 0 enclosing relation(s).'
     );
     await refused(
       { org: { is: { members: { some: { role: row("rank", 2) } } } } },
-      "cannot be compared with 'role'"
+      "(int) incompatible with 'role' (string)."
     );
     await refused(
       { org: { is: { members: { some: { role: row("nope", 2) } } } } },
-      "does not name a scalar field of 'grant'"
+      "is not a scalar of 'grant'."
     );
   });
 
@@ -512,11 +512,11 @@ describe("folding, judging and sharing", () => {
           },
         },
       },
-      "crosses a recursive relation"
+      '{ $row: "orgId", up: 2 } crosses recursive relation.'
     );
     await refused(
       exists({ member: { budget: row("budget", 1) } }),
-      "two decimals compare exactly only when they declare the same precision and scale"
+      "decimal(12,4) != 'budget' decimal(10,2)."
     );
   });
 });

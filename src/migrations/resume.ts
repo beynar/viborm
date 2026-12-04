@@ -21,6 +21,7 @@ import type { MigrationGraph } from "./graph";
 import type { Sha256 } from "./identity";
 import { getPushMigrationDriver, type MigrationClient } from "./push/planner";
 import { assertEstateTargetMatches, withManagedTables } from "./target";
+import { corrupt } from "./v1-parse-shared";
 import type {
   LedgerEventV1,
   MigrationOperationV1,
@@ -69,9 +70,7 @@ export function confirmedPrefix(
 ): number {
   let length = 0;
   while (confirmed.has(length)) length += 1;
-  if ([...confirmed].some((index) => index >= length)) {
-    throw new MigrationError(refusal, VibORMErrorCode.MIGRATION_CORRUPTION);
-  }
+  if ([...confirmed].some((index) => index >= length)) corrupt(refusal);
   return length;
 }
 
@@ -184,34 +183,23 @@ export function remainingSteps(
       event.transitionHash !== edge.transitionHash ||
       event.sqlHash !== edge.sqlHash ||
       !event.dispatchId
-    ) {
-      throw new MigrationError(
-        `${noun} progress does not match its authenticated edge`,
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
+    )
+      corrupt(`${noun} progress edge mismatch`);
     const index = byDispatch.get(event.dispatchId);
-    if (
-      index === undefined ||
-      steps[index]!.operation.id !== event.operationId
-    ) {
-      throw new MigrationError(
-        `${noun} progress names an unknown dispatch`,
-        VibORMErrorCode.MIGRATION_CORRUPTION
-      );
-    }
+    if (index === undefined || steps[index]!.operation.id !== event.operationId)
+      corrupt(`${noun} progress unknown dispatch`);
     if (event.effectState === "committed") committed.add(index);
     countUnanswered(unanswered, index, event);
   }
   const completed = confirmedPrefix(
     committed,
-    `${noun} progress is not a contiguous dispatch prefix`
+    `${noun} progress non-contiguous`
   );
   refuseAmbiguousNext(
     steps[completed]?.step,
     edge.boundary,
     (unanswered.get(completed) ?? 0) > 0,
-    `The next ${noun.toLowerCase()} dispatch has an ambiguous commit outcome`
+    `Next ${noun.toLowerCase()} dispatch ambiguous`
   );
   return { completed, operations: sliceOperations(edge.operations, completed) };
 }

@@ -19,7 +19,7 @@ const describeIf = TEST_CONNECTION_STRING ? describe : describe.skip;
 
 const TABLE = "named_statements_member";
 const TOLD_MAX =
-  /^VibORM \(postgres\): named: true, but all namedStatements\.max \(1\) names are given/;
+  /^VibORM \(postgres\): namedStatements\.max \(1\) reached; sent unnamed/;
 
 const member = s
   .model({

@@ -24,13 +24,13 @@ const sqliteColumn = (name: string, type = "INTEGER", nullable = true) => ({
 });
 const ORPHANED_CARRIER = /viborm_decimal_amount_10_2/;
 const SQUATTED_CARRIER = /viborm_decimal_qty_4_1/;
-const BATCH_SUBSTRATE = /one native batch/;
+const BATCH_SUBSTRATE = /requires transactions/;
 const TARGET_DOMAIN = /precision 10, scale 4/;
 const SCALAR_WORD = /scalar/;
 const LIST_WORD = /list/;
-const AMBIGUOUS_CARRIER = /more than one fixed-decimal descriptor/i;
-const INVALID_STORED_DESCRIPTOR = /invalid fixed-decimal descriptor/i;
-const REFUSED_BEFORE_EFFECTS = /refused before any statement runs/i;
+const AMBIGUOUS_CARRIER = /multiple fixed-decimal descriptors/i;
+const INVALID_STORED_DESCRIPTOR = /invalid reserved decimal-list marker/i;
+const REFUSED_BEFORE_EFFECTS = /only INT\/BIGINT adopts automatically/i;
 
 /** The name on the left of every `"a"."b"` in a rendering. */
 const QUALIFIER = /"([^"]*)"\."/g;

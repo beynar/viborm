@@ -15,9 +15,8 @@ import { union } from "./union";
  * // Accepts: "foo" -> ["foo"]
  * // Accepts: ["foo", "bar"] -> ["foo", "bar"]
  */
-export const singleOrArray = <S extends VibSchema>(schema: S) => {
-  return union([
-    coerce(schema, (v: S[" vibInferred"]["1"]) => [v]),
-    array(schema),
-  ]);
-};
+export const singleOrArray = <S extends VibSchema>(schema: S) =>
+  union([coerce(schema, (v: S[" vibInferred"]["1"]) => [v]), array(schema)]);
+
+export const termOrList = <S extends VibSchema>(schema: S) =>
+  union([schema, array(schema)]);

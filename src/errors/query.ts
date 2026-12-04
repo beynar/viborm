@@ -179,7 +179,7 @@ export class NestedWriteError extends VibORMError {
  * The wording matches V1's frozen runtime verbatim; edit it nowhere else.
  */
 export const NESTED_WRITE_ASSERTION_FLOOR_MESSAGE =
-  "Nested write assertion failed: a batch precondition (e.g. a connect/disconnect target or ownership check) did not hold.";
+  "Nested write assertion failed: batch precondition did not hold.";
 
 /**
  * Batch-plan nested-write assertion failures
@@ -241,82 +241,76 @@ export class PendingOperationError extends VibORMError {
     super(message, code, options);
   }
 
-  /**
-   * Create error for attempting to await after executeWith()
-   */
   static alreadyExecutedWithDriver(
     model: string,
     operation: string
   ): PendingOperationError {
-    return new PendingOperationError(
-      "Cannot await a PendingOperation that was already executed with executeWith(). " +
-        `The ${model}.${operation}() operation was already executed in a transaction context. ` +
-        "Create a new operation if you need to execute outside the transaction.",
+    return pendingOpError(
+      model,
+      operation,
       VibORMErrorCode.OPERATION_ALREADY_EXECUTED,
-      { meta: { model, operation } }
+      `Cannot await ${model}.${operation}(): already executed with executeWith().`
     );
   }
 
-  /**
-   * Create error for attempting executeWith() after await
-   */
   static alreadyExecutedDefault(
     model: string,
     operation: string
   ): PendingOperationError {
-    return new PendingOperationError(
-      "Cannot call executeWith() on a PendingOperation that was already awaited. " +
-        `The ${model}.${operation}() operation was already executed outside a transaction. ` +
-        "Create a new operation for transaction execution.",
+    return pendingOpError(
+      model,
+      operation,
       VibORMErrorCode.OPERATION_EXECUTION_CONFLICT,
-      { meta: { model, operation } }
+      `Cannot executeWith() ${model}.${operation}(): already awaited.`
     );
   }
 
-  /**
-   * Create error for attempting executeWith() with a different driver
-   */
   static differentDriverConflict(
     model: string,
     operation: string
   ): PendingOperationError {
-    return new PendingOperationError(
-      "Cannot call executeWith() with a different driver. " +
-        `The ${model}.${operation}() operation was already executed in another transaction context.`,
+    return pendingOpError(
+      model,
+      operation,
       VibORMErrorCode.OPERATION_EXECUTION_CONFLICT,
-      { meta: { model, operation } }
+      `Cannot executeWith() ${model}.${operation}() on a different driver.`
     );
   }
 
-  /**
-   * Create error for operations from different clients in $transaction
-   */
   static clientMismatch(
     model: string,
     operation: string
   ): PendingOperationError {
-    return new PendingOperationError(
-      `Cannot execute ${model}.${operation}() in this transaction: ` +
-        "the operation was created by a different client instance. " +
-        "All operations in $transaction([...]) must come from the same client.",
+    return pendingOpError(
+      model,
+      operation,
       VibORMErrorCode.OPERATION_CLIENT_MISMATCH,
-      { meta: { model, operation } }
+      `${model}.${operation}() belongs to a different client.`
     );
   }
 
-  /** Create error for mixing root and transaction-bound operation scopes. */
   static scopeMismatch(
     model: string,
     operation: string
   ): PendingOperationError {
-    return new PendingOperationError(
-      `Cannot execute ${model}.${operation}() in this transaction: ` +
-        "the operation was created outside this transaction scope. " +
-        "Create the operation from the client provided to this transaction callback.",
+    return pendingOpError(
+      model,
+      operation,
       VibORMErrorCode.OPERATION_SCOPE_MISMATCH,
-      { meta: { model, operation } }
+      `${model}.${operation}() belongs to another transaction scope.`
     );
   }
+}
+
+function pendingOpError(
+  model: string,
+  operation: string,
+  code: PendingOperationErrorCode,
+  message: string
+): PendingOperationError {
+  return new PendingOperationError(message, code, {
+    meta: { model, operation },
+  });
 }
 
 /**
@@ -437,7 +431,7 @@ export function isNotFoundError(error: unknown): error is NotFoundError {
 export function retainWriteOutcomeFailure(
   primary: unknown,
   outcomeFailure: unknown,
-  message = "Query execution and write-outcome publication both failed."
+  message = "Query and write-outcome publication failed."
 ): AggregateError {
   const suppressed =
     outcomeFailure instanceof AggregateError
@@ -448,31 +442,21 @@ export function retainWriteOutcomeFailure(
   });
 }
 
+const noVector = (method: string) => (): never => {
+  throw new FeatureNotSupportedError(
+    "vector",
+    method,
+    "Load the pgvector extension."
+  );
+};
+
 /**
  * Unsupported vector operations
  *
  * Use this to override adapter.vector when pgvector is not available.
  */
 export const unsupportedVector = {
-  literal: (): never => {
-    throw new FeatureNotSupportedError(
-      "vector",
-      "literal",
-      "Load the pgvector extension."
-    );
-  },
-  l2: (): never => {
-    throw new FeatureNotSupportedError(
-      "vector",
-      "l2",
-      "Load the pgvector extension."
-    );
-  },
-  cosine: (): never => {
-    throw new FeatureNotSupportedError(
-      "vector",
-      "cosine",
-      "Load the pgvector extension."
-    );
-  },
+  literal: noVector("literal"),
+  l2: noVector("l2"),
+  cosine: noVector("cosine"),
 };

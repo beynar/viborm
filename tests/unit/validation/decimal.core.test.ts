@@ -141,7 +141,7 @@ describe("decimal validation", () => {
     }
     expect(issue.message).toBe(DECIMAL_INPUT_REFUSAL);
     expect(DECIMAL_INPUT_REFUSAL).toBe(
-      "Expected an exact decimal: a Decimal or a string like '-12.345' (sign, digits, at most one dot, no exponent); a JavaScript number is a double and is not accepted"
+      "Expected Decimal or decimal string (no exponent/number)"
     );
     expect(() => construct("1e3")).toThrow(DECIMAL_CONSTRUCTOR_REFUSAL);
   });
@@ -337,7 +337,7 @@ describe("decimal value boundary", () => {
       },
     } as never;
     expect(parseSchema(malformed, "1")).toEqual({
-      issues: [{ message: "Schema returned a malformed validation result" }],
+      issues: [{ message: "Malformed validation result" }],
     });
   });
 
@@ -493,24 +493,24 @@ describe("declared domain", () => {
 
   test("names which bound was exceeded", () => {
     expect(domainRefusal("1.005", 10, 2)).toBe(
-      "Expected at most 2 fractional digits, but '1.005' has 3"
+      "'1.005' exceeds scale 2 (3 fractional digits)"
     );
     expect(domainRefusal("0.05", 10, 1)).toBe(
-      "Expected at most 1 fractional digit, but '0.05' has 2"
+      "'0.05' exceeds scale 1 (2 fractional digits)"
     );
     expect(domainRefusal("100000", 10, 5)).toBe(
-      "Expected an unscaled coefficient of at most 10 digits, but '100000' needs 11"
+      "'100000' exceeds precision 10 (11 digits)"
     );
     expect(domainRefusal("1.2", 10, 5)).toBeUndefined();
     // The count reads the text: an integer part counts every digit, a zero
     // integer part counts from the first non-zero fraction digit, zero none.
     expect(domainRefusal("123456789.1", 10, 2)).toBe(
-      "Expected an unscaled coefficient of at most 10 digits, but '123456789.1' needs 11"
+      "'123456789.1' exceeds precision 10 (11 digits)"
     );
     expect(domainRefusal("-0.001", 3, 3)).toBeUndefined();
     expect(domainRefusal("0.001", 2, 3)).toBeUndefined();
     expect(domainRefusal("0.01", 1, 3)).toBe(
-      "Expected an unscaled coefficient of at most 1 digits, but '0.01' needs 2"
+      "'0.01' exceeds precision 1 (2 digits)"
     );
     expect(domainRefusal("0", 1, Number.MAX_SAFE_INTEGER)).toBeUndefined();
   });
@@ -960,10 +960,10 @@ describe("the two DDL renderings", () => {
   test("names each provider admission bound", () => {
     expect(
       describeProviderLimitRefusal("pg", { precision: 1001, scale: 0 })
-    ).toContain("maximum precision of 1000");
+    ).toContain("max precision 1000");
     expect(
       describeProviderLimitRefusal("mysql", { precision: 30, scale: 31 })
-    ).toContain("maximum scale of 30");
+    ).toContain("max scale 30");
     expect(
       describeProviderLimitRefusal("mysql", { precision: 36, scale: 30 })
     ).toContain("precision + scale <= 65");

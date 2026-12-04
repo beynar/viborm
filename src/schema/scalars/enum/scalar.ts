@@ -33,6 +33,10 @@ export class EnumScalar<
 > extends untypedListScalarChain<State> {
   private declare readonly state: State;
   private declare readonly _nativeType: NativeTypeDeclaration | undefined;
+  declare readonly ["~"]: {
+    state: State;
+    nativeType: NativeTypeDeclaration | undefined;
+  };
 
   get enumValues() {
     return (
@@ -135,13 +139,6 @@ export class EnumScalar<
       >,
       this._nativeType
     );
-  }
-
-  get ["~"]() {
-    return {
-      state: this.state,
-      nativeType: this._nativeType,
-    };
   }
 }
 

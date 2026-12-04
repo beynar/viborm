@@ -93,46 +93,33 @@ export async function resolveCatalogNamespace(
 ): Promise<string> {
   if (namespace === undefined) {
     throw new MigrationError(
-      "This MySQL client's adapter declares no database, so there is no catalog to read. " +
-        "MySQL migration artifacts are database-relative on purpose: supply the live destination explicitly, in the connection URL, or through the driver's database option.",
+      "MySQL adapter declares no database; configure namespace or database.",
       VibORMErrorCode.MIGRATION_INVALID_STATE,
       { meta: { dialect: "mysql", type: "unbound-database" } }
     );
   }
 
   const { rows } = await executeRaw<SchemataRow>(SCHEMATA_QUERY, [namespace]);
-  // A present-but-non-string name is the same as absent: unproven. Keeping one
-  // would publish it as "the resolved catalog spelling", bind it into all five
-  // subsequent filters, match nothing, and report an ABSENT database as an
-  // empty one — the single outcome refusal 2 exists to prevent. Dropping it
-  // here leaves that refusal owning the outcome. (Same doctrine as
-  // `src/migrations/target.ts`'s reader of `adapter.namespace`.)
   const candidates = rows
     .map((row) => row.SCHEMA_NAME)
     .filter((name): name is string => typeof name === "string");
 
   if (candidates.length === 0) {
     throw new MigrationError(
-      `The MySQL database "${namespace}" does not exist or is not visible to this connection. ` +
-        "VibORM never creates or drops a database: create it, or grant this user access to it, before running migration work against it.",
+      `MySQL database "${namespace}" does not exist or is not visible.`,
       VibORMErrorCode.MIGRATION_INVALID_STATE,
       { meta: { ...namespaceMeta(namespace), type: "missing-database" } }
     );
   }
 
   const exact = candidates.find((candidate) => candidate === namespace);
-  if (exact !== undefined) {
-    return exact;
-  }
+  if (exact !== undefined) return exact;
 
   const [folded] = candidates;
-  if (candidates.length === 1 && folded !== undefined) {
-    return folded;
-  }
+  if (candidates.length === 1 && folded !== undefined) return folded;
 
   throw new MigrationError(
-    `The MySQL database "${namespace}" matches ${candidates.length} existing databases that differ only by case (${candidates.join(", ")}). ` +
-      "Configure the exact name this server reports so migration work cannot land in the wrong one.",
+    `MySQL database "${namespace}" matches ${candidates.length} case-variant databases (${candidates.join(", ")}); specify exact casing.`,
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     {
       meta: {

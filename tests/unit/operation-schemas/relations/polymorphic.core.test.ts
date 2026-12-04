@@ -200,11 +200,11 @@ const refusalOf = (schema: Parameters<typeof parse>[0], value: unknown) =>
 
 /** The two sentences the direct surface now refuses with — the lattice's own. */
 const CREATE_INTENT_MISSING =
-  "Missing to-one operation: expected exactly one of connect, create, connectOrCreate";
+  "Missing to-one op: connect, create, connectOrCreate";
 const REQUIRED_UPDATE_INTENT_MISSING =
-  "Missing to-one operation: expected exactly one of connect, create, connectOrCreate, update, upsert";
+  "Missing to-one op: connect, create, connectOrCreate, update, upsert";
 const OPTIONAL_UPDATE_INTENT_MISSING =
-  "Missing to-one operation: expected exactly one of connect, create, connectOrCreate, update, upsert, delete, disconnect";
+  "Missing to-one op: connect, create, connectOrCreate, update, upsert, delete, disconnect";
 
 describe("polymorphic operation schema factories", () => {
   test("registry composes direct polymorphic inputs without exposing storage columns", () => {
@@ -632,7 +632,7 @@ describe("polymorphic operation schema factories", () => {
         connect: { type: "post", where: { id: "p1" } },
         create: { type: "post", data: { id: "p2", title: "second" } },
       })
-    ).toBe("Unsupported to-one operation combination: connect, create");
+    ).toBe("Invalid to-one ops: connect, create");
     expect(
       accepts(schema, {
         connect: { type: "post", where: { duration: 12 } },
@@ -815,7 +815,7 @@ describe("direct polymorphic payloads carry exactly one intent", () => {
         disconnect: true,
         connect: { type: "post", where: { id: "p1" } },
       })
-    ).toBe("Unsupported to-one operation combination: connect, disconnect");
+    ).toBe("Invalid to-one ops: connect, disconnect");
     // A vacate-then-supply and a supply-then-modify are both ACCEPTED compositions
     // on an ordinary to-one. They are refused here because the engine's resolver
     // takes one intent per payload: admitting them would silently drop the rest.
@@ -824,13 +824,13 @@ describe("direct polymorphic payloads carry exactly one intent", () => {
         connect: { type: "post", where: { id: "p1" } },
         update: { type: "post", data: { title: "changed" } },
       })
-    ).toBe("Unsupported to-one operation combination: connect, update");
+    ).toBe("Invalid to-one ops: connect, update");
     expect(
       refusalOf(optionalUpdateInputSchema, {
         delete: { type: "post" },
         create: { type: "post", data: { id: "p2", title: "new" } },
       })
-    ).toBe("Unsupported to-one operation combination: create, delete");
+    ).toBe("Invalid to-one ops: create, delete");
   });
 
   test("one intent parses to the single-key envelope the engine reads", () => {

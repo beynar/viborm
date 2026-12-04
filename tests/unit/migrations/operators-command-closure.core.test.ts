@@ -460,7 +460,7 @@ describe("down closure", () => {
       downV1(clientFor(driver), chain.storage, { steps: 1 })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Rollback target is missing from the estate",
+      message: "Rollback target missing",
     });
   });
 
@@ -480,7 +480,7 @@ describe("down closure", () => {
       downV1(clientFor(driver), chain.storage, { steps: 1 })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT,
-      message: expect.stringContaining("does not match the selected reverse"),
+      message: expect.stringContaining("does not match selected reverse path"),
     });
     expect(driver.statements).not.toContain("SELECT 'undo-child'");
   });
@@ -524,7 +524,7 @@ describe("down closure", () => {
       downV1(clientFor(driver), chain.storage, { steps: 1 })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_MARKER_CONFLICT,
-      message: expect.stringContaining("does not name the authenticated edge"),
+      message: expect.stringContaining("does not match reversed edge"),
     });
     expect(driver.statements).not.toContain("SELECT 'undo-root'");
   });
@@ -622,7 +622,7 @@ describe("down resume evidence", () => {
       downV1(clientFor(driver), chain.storage, { steps: 1 })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Rollback progress does not match its authenticated edge",
+      message: "Rollback progress edge mismatch",
     });
   });
 
@@ -650,7 +650,7 @@ describe("down resume evidence", () => {
       downV1(clientFor(driver), chain.storage, { steps: 1 })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Rollback progress names an unknown dispatch",
+      message: "Rollback progress unknown dispatch",
     });
   });
 
@@ -678,7 +678,7 @@ describe("down resume evidence", () => {
       downV1(clientFor(driver), chain.storage, { steps: 1 })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Rollback progress is not a contiguous dispatch prefix",
+      message: "Rollback progress non-contiguous",
     });
   });
 
@@ -739,7 +739,7 @@ describe("resolve closure", () => {
       resolveV1(clientFor(driver), chain.storage, { outcome: "complete" })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Unfinished attempt is missing its target state",
+      message: "Unfinished attempt missing target",
     });
   });
 
@@ -754,7 +754,7 @@ describe("resolve closure", () => {
       resolveV1(clientFor(driver), chain.storage, { outcome: "complete" })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: "Unfinished attempt target is absent from the estate",
+      message: "Unfinished attempt target missing",
     });
   });
 
@@ -773,7 +773,7 @@ describe("resolve closure", () => {
       resolveV1(clientFor(driver), chain.storage, { outcome: "retry" })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining("except from the origin"),
+      message: expect.stringContaining("resolve retry requires origin state"),
     });
     expect(driver.statements).not.toContain("SELECT 'root-forward'");
   });

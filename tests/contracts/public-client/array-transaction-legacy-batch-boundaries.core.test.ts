@@ -100,7 +100,9 @@ describe("unintercepted array transaction batch contracts", () => {
       client.$transaction([unbatchable])
     ).rejects.toMatchObject({
       name: TransactionError.name,
-      message: expect.stringContaining("cannot be batched atomically"),
+      message: expect.stringContaining(
+        "cannot batch atomically without transactions"
+      ),
     });
     expect(driver.batches).toEqual([]);
   });

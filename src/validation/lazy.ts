@@ -82,60 +82,41 @@ class LazyScalarSchemas<T extends ScalarVariantSchemas>
   declare readonly create: T["create"];
   declare readonly update: T["update"];
   declare readonly filter: T["filter"];
-  #create: LazyState<T["create"]>;
-  #update: LazyState<T["update"]>;
-  #filter: LazyState<T["filter"]>;
+  readonly #s: [LazyState<unknown>, LazyState<unknown>, LazyState<unknown>];
 
   constructor(builders: ScalarSchemaBuilders<T>) {
     this.base = builders.base;
-    this.#create = { build: builders.create };
-    this.#update = { build: builders.update };
-    this.#filter = { build: builders.filter };
-    Object.defineProperties(this, {
-      create: {
-        enumerable: true,
-        configurable: true,
-        get: LazyScalarSchemas.#readCreate,
-      },
-      update: {
-        enumerable: true,
-        configurable: true,
-        get: LazyScalarSchemas.#readUpdate,
-      },
-      filter: {
-        enumerable: true,
-        configurable: true,
-        get: LazyScalarSchemas.#readFilter,
-      },
-    });
+    this.#s = [
+      { build: builders.create },
+      { build: builders.update },
+      { build: builders.filter },
+    ];
+    Object.defineProperties(this, LazyScalarSchemas.#props);
   }
 
-  static #readCreate<T extends ScalarVariantSchemas>(
-    this: LazyScalarSchemas<T>
-  ): T["create"] {
-    if ("value" in this.#create) return this.#create.value;
-    const value = this.#create.build();
-    this.#create = { value };
+  #read(i: 0 | 1 | 2): unknown {
+    const slot = this.#s[i];
+    if ("value" in slot) return slot.value;
+    const value = slot.build();
+    this.#s[i] = { value };
     return value;
   }
 
-  static #readUpdate<T extends ScalarVariantSchemas>(
-    this: LazyScalarSchemas<T>
-  ): T["update"] {
-    if ("value" in this.#update) return this.#update.value;
-    const value = this.#update.build();
-    this.#update = { value };
-    return value;
+  static #prop(i: 0 | 1 | 2): PropertyDescriptor {
+    return {
+      enumerable: true,
+      configurable: true,
+      get(this: LazyScalarSchemas<ScalarVariantSchemas>) {
+        return this.#read(i);
+      },
+    };
   }
 
-  static #readFilter<T extends ScalarVariantSchemas>(
-    this: LazyScalarSchemas<T>
-  ): T["filter"] {
-    if ("value" in this.#filter) return this.#filter.value;
-    const value = this.#filter.build();
-    this.#filter = { value };
-    return value;
-  }
+  static readonly #props = {
+    create: LazyScalarSchemas.#prop(0),
+    update: LazyScalarSchemas.#prop(1),
+    filter: LazyScalarSchemas.#prop(2),
+  };
 }
 
 export function lazyScalarSchemas<T extends ScalarVariantSchemas>(

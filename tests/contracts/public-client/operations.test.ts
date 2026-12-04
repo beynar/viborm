@@ -788,7 +788,7 @@ describe("Update Operations", () => {
         })
       );
 
-      expect((error as Error).message).toContain("updateMany matched 2 rows");
+      expect((error as Error).message).toContain("updateMany (2)");
       expect((error as Error).message).toContain("'connect'");
       expect((error as Error).message).toContain("'posts'");
 

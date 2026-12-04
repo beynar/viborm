@@ -160,7 +160,7 @@ describe("PlanetScale refuses every effectful verb", () => {
 
     await expect(verb.run(client, storage)).rejects.toMatchObject({
       code: VibORMErrorCode.DRIVER_NOT_SUPPORTED,
-      message: expect.stringContaining("non-redirecting"),
+      message: expect.stringContaining("migrationNamespaceAttestation"),
       meta: { command: verb.command, driver: "planetscale" },
     });
     expect(executed).not.toHaveBeenCalled();
@@ -180,7 +180,7 @@ describe("PlanetScale refuses every effectful verb", () => {
 
     await expect(down(client, storage)).rejects.toMatchObject({
       code: VibORMErrorCode.DRIVER_NOT_SUPPORTED,
-      message: expect.stringContaining("non-redirecting"),
+      message: expect.stringContaining("migrationNamespaceAttestation"),
     });
     expect(capable.statements).toEqual([]);
     expect(capable.sessions).toEqual([]);

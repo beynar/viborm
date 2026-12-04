@@ -308,11 +308,10 @@ function variant(
   return changed;
 }
 
-const REQUIRED_NULL = "a required scalar is null";
-const VALUE_ABSENT = "the value is absent";
-const NOT_IN_DOMAIN =
-  "the value is not in this column's declared identifier domain";
-const PROVIDER_DECODE_FAILED = "provider scalar decoding failed";
+const REQUIRED_NULL = "required scalar is null";
+const VALUE_ABSENT = "absent";
+const NOT_IN_DOMAIN = "invalid identifier";
+const PROVIDER_DECODE_FAILED = "provider decode failed";
 /** `MIN("q0"."id")` — the stored value aggregated directly, the shape this must NOT take. */
 const BARE_COLUMN_AGGREGATE = /MIN\("q\d+"\."id"\)/;
 
@@ -683,12 +682,12 @@ describe("filtering an identifier column", () => {
 
 /** The storage refusal's own words, in each of the four shapes it names. */
 const BYTES_VS_TEXT =
-  /'id' is a ulid value, stored as payload bytes and 'title' is plain string text/;
+  /'id' \(a ulid value \(bytes\)\) incompatible with 'title' \(plain string\)/;
 const TEXT_VS_BYTES =
-  /'title' is plain string text and 'id' is a ulid value, stored as payload bytes/;
+  /'title' \(plain string\) incompatible with 'id' \(a ulid value \(bytes\)\)/;
 const TWO_COMPACT_DOMAINS =
-  /'id' is a ulid value, stored as payload bytes and 'authorId' is a uuid value prefixed 'usr-', stored as payload bytes/;
-const UUID_PAYLOAD = /stored as a uuid payload/;
+  /'id' \(a ulid value \(bytes\)\) incompatible with 'authorId' \(a uuid value prefixed 'usr-' \(bytes\)\)/;
+const UUID_PAYLOAD = /a uuid value prefixed 'usr-' \(uuid\)/;
 
 /**
  * A FIELD REFERENCE compares two columns rather than a column and a value, so

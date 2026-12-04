@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
 // HELPERS
 // =============================================================================
 
-const RENAME_FIRST = /Push the rename on its own, then the enum change/;
+const RENAME_FIRST = /push rename first/;
 
 function generateDDL(op: DiffOperation): string {
   return postgresMigrationDriver.generateDDL(op, ddlContext("artifact"));
@@ -877,7 +877,7 @@ describe("PostgreSQL DDL Generation", () => {
           expect.objectContaining({
             code: VibORMErrorCode.MIGRATION_INVALID_STATE,
             message: expect.stringContaining(
-              `CHECK constraint "note_of_a" on "items" names the value 'b'`
+              `CHECK "note_of_a" on "items" references removed enum "kind" value 'b'`
             ),
           })
         );

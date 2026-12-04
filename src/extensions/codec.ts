@@ -90,13 +90,29 @@ const isDocument = (value: object): boolean => {
  * keys, so a `__proto__` key stays data; an absent value is left out, as
  * JSON leaves it.
  */
-const record = (value: object, each: (member: unknown) => unknown) =>
-  Object.fromEntries(
-    Object.keys(value).flatMap((name) => {
-      const member: unknown = Reflect.get(value, name);
-      return member === undefined ? [] : [[name, each(member)]];
-    })
-  );
+const record = (
+  value: object,
+  each: (member: unknown) => unknown
+): Record<string, unknown> => {
+  const out: Record<string, unknown> = {};
+  for (const name in value) {
+    if (!Object.hasOwn(value, name)) continue;
+    const member = (value as Record<string, unknown>)[name];
+    if (member === undefined) continue;
+    const mapped = each(member);
+    if (name in Object.prototype) {
+      Object.defineProperty(out, name, {
+        value: mapped,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[name] = mapped;
+    }
+  }
+  return out;
+};
 
 /** One driver value as JSON data. */
 function stored(value: unknown): unknown {
@@ -147,8 +163,12 @@ function restore(value: unknown): unknown {
   if (isDocument(value)) return record(value, restore);
   if (!Array.isArray(value)) refuse();
   const [tag, body] = value;
-  // `from` reads a hole as `undefined`, which is refused.
-  if (tag === "a") return Array.from(value.slice(1), restore);
+  // Indexed loop reads a hole as `undefined`, which `restore` refuses.
+  if (tag === "a") {
+    const out = new Array<unknown>(value.length - 1);
+    for (let i = 1; i < value.length; i++) out[i - 1] = restore(value[i]);
+    return out;
+  }
   if (value.length === 2) {
     if (tag === "d" && (body === null || typeof body === "number"))
       return new Date(body ?? Number.NaN);

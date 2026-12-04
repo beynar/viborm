@@ -220,8 +220,7 @@ function cyclicDropRefusal(
       : [];
   });
   return new MigrationError(
-    `Tables ${blocked.map((name) => `"${name}"`).join(", ")} cannot be dropped in an order that satisfies their foreign keys: ${reasons.join("; ")}. This database enforces those keys while it drops a table and cannot drop a key without rebuilding its table, so the whole plan is refused before any statement runs. ` +
-      "Remove one of these relations, or change its delete action to SET NULL, in a separate change first; then drop the tables.",
+    `Cannot drop tables ${blocked.map((name) => `"${name}"`).join(", ")} in FK-safe order: ${reasons.join("; ")}. Remove a relation or set ON DELETE SET NULL first.`,
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     { meta: { type: "cyclic-table-drop" } }
   );

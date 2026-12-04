@@ -106,8 +106,7 @@ const BARE_PARAMETER_REGEX = /^\$\d+$/;
 const EXCESS_SCALE_REFUSAL = /fractional digit/;
 
 /** The provider-bounded widened-sum refusal from the generic query boundary. */
-const SUM_DOMAIN_REFUSAL =
-  /outside this provider's exact HAVING operand cast domain/;
+const SUM_DOMAIN_REFUSAL = /Decimal 'amount' \(\d+\) exceeds cast domain\./;
 
 /** Everything from the sort direction onward, so only the expression is left. */
 const SORT_DIRECTION_TAIL = / (ASC|DESC).*$/;

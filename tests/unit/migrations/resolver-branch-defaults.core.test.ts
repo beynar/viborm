@@ -55,7 +55,7 @@ describe("invalid resolution results", () => {
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_INVALID_STATE,
         message: expect.stringContaining(
-          "invalid resolution result null for a ambiguous change"
+          "Invalid resolution null for ambiguous change"
         ),
       })
     );
@@ -71,7 +71,7 @@ describe("invalid resolution results", () => {
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_INVALID_STATE,
         message: expect.stringContaining(
-          "invalid resolution result number for a ambiguous change"
+          "Invalid resolution number for ambiguous change"
         ),
       })
     );

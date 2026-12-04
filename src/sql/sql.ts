@@ -127,7 +127,28 @@ export class Sql {
    * `sql.raw`), read without composing anything; `undefined` for any other.
    */
   static leafText(fragment: Sql): string | undefined {
-    return fragment.rawValues.length === 0 ? fragment.rawStrings[0] : undefined;
+    return fragment.constructor === Sql && fragment.rawValues.length === 0
+      ? fragment.rawStrings[0]
+      : undefined;
+  }
+
+  /**
+   * Whether `fragment` is a plain single bound parameter (`sql.value(v)`)
+   * with no surrounding text, no nested fragment, and no open slot.
+   */
+  static isSingleBound(fragment: Sql): boolean {
+    return (
+      fragment.constructor === Sql &&
+      fragment.rawStrings.length === 2 &&
+      fragment.rawStrings[0] === "" &&
+      fragment.rawStrings[1] === "" &&
+      !(fragment.rawValues[0] instanceof Sql)
+    );
+  }
+
+  /** The bound parameter of a fragment {@link isSingleBound} accepted. */
+  static singleBoundValue(fragment: Sql): Value {
+    return fragment.rawValues[0];
   }
 
   /**
@@ -267,7 +288,7 @@ function raw(
     (typeof strings !== "string" && strings.length !== 1)
   )
     throw new TypeError(
-      "raw templates cannot interpolate values; use sql for parameters or raw(trustedText) for explicit SQL text."
+      "raw template cannot interpolate; use sql or raw(text)."
     );
   if (typeof strings === "string") {
     return new Sql([strings], []);

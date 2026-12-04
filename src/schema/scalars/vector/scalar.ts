@@ -2,12 +2,12 @@
 // The modifiers every scalar shares are implemented once, in the chain this
 // class extends; the class types them for this scalar's own state
 
-import { ValidationError } from "@errors";
 import v from "@validation/primitives/v";
 import type { VectorSchema } from "@validation/primitives/vector";
 import {
   createDefaultState,
   type DefaultValueInput,
+  refuseBuilder,
   type ScalarState,
   scalarChain,
   type UpdateState,
@@ -21,7 +21,7 @@ import type {
   NativeTypeDeclaration,
 } from "../native-types";
 
-const vectorBase = v.vector();
+const vectorBase = /*#__PURE__*/ v.vector();
 
 export class VectorScalar<
   State extends ScalarState<"vector">,
@@ -80,14 +80,10 @@ export class VectorScalar<
 
   dimension(dim: number) {
     if (!Number.isSafeInteger(dim) || dim <= 0) {
-      throw new ValidationError(
-        { kind: "schema-builder", builder: "s.vector", path: "dimension" },
-        [
-          {
-            path: "dimension",
-            message: "Vector dimension must be a positive safe integer",
-          },
-        ]
+      refuseBuilder(
+        "s.vector",
+        "dimension",
+        "Dimension must be positive integer"
       );
     }
     return new VectorScalar(

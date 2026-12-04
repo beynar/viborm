@@ -234,7 +234,7 @@ function refuseUnmatchedPath(
     [
       {
         path,
-        message: `fromObject path "${path}" did not match any entries in the source object`,
+        message: `Path "${path}" unmatched in source`,
       },
     ]
   );

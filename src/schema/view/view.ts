@@ -36,7 +36,7 @@ import { isRecord } from "@validation/value-guards";
 import { MAX_SCHEMA_IDENTIFIER_BYTES } from "../identifier";
 import { type AnyModel, Model, type ModelState } from "../model";
 import type { NameFromKeys } from "../model/helper";
-import { emptyRecord, put } from "../record";
+import { emptyRecord, put, stateOf } from "../record";
 import type {
   ForeignKeyOf,
   SlotKeyFields,
@@ -467,14 +467,8 @@ function deferredState(
     deriving = true;
     try {
       const derived = derive();
-      for (const key of STATE_KEYS) {
-        Object.defineProperty(state, key, {
-          value: derived[key],
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      }
+      for (const key of STATE_KEYS)
+        put(state as unknown as Record<string, unknown>, key, derived[key]);
     } finally {
       deriving = false;
     }
@@ -521,15 +515,10 @@ function countsRelation(from: ModelState, count: unknown): boolean {
   return isRecord(count)
     ? askedKeys(count.select).length > 0
     : Object.values(from.relations).some(
-        (relation) => relation["~"].state.cardinality === "many"
+        (relation) => stateOf(relation).cardinality === "many"
       );
 }
 
-/**
- * `scalar` as a column of an aggregated view: its type, list shape and
- * domain, under the view's field name and with none of what the source
- * declared for its own column (a `.map()`, a default, a key, a generator).
- */
 const columnOf = (
   scalar: Scalar,
   nullable: boolean,
@@ -547,41 +536,22 @@ const columnOf = (
     disallowZero: false,
   });
 
-/** The aggregates a view may hold, in the order `groupBy` answers them. */
 const AGGREGATES = ["_count", "_avg", "_sum", "_min", "_max"] as const;
 
-/**
- * The column an aggregate of `field` is held in: `count` for a count of
- * rows, else the aggregate's name and the field's (`sumAmount`).
- */
 const aggregateColumn = (aggregate: ViewAggregate, field: string): string =>
   field === "_all"
     ? aggregate.slice(1)
     : `${aggregate.slice(1)}${field.charAt(0).toUpperCase()}${field.slice(1)}`;
 
-/**
- * The scalar an aggregate is held in, chosen so that a view row decodes what
- * `groupBy` answers: a count an int; `_min`, `_max` and an average of
- * decimals the field's type, nullable; another average a number; a sum of
- * bigints a bigint, of ints or doubles a number (an int sum passes the int
- * range where `groupBy` still answers), of decimals a decimal at the field's
- * scale, as wide as every provider that stores the field stores one at that
- * scale: 18 digits less the scale where SQLite stores the field (its
- * coefficient is an int64), 65 less the scale where MySQL does and SQLite
- * does not, PostgreSQL's 1000 beyond. A field SQLite stores at its limit
- * (precision and scale adding up to 18) has no room above its own range.
- */
 function aggregateScalar(aggregate: ViewAggregate, field: Scalar): Scalar {
   if (aggregate === "_count") return int();
-  const state = field["~"].state;
+  const state = stateOf(field);
   if (aggregate === "_min" || aggregate === "_max")
     return columnOf(field, true);
   const { decimal: descriptor } = state;
   if (descriptor !== undefined) {
     if (aggregate === "_avg") return columnOf(field, true);
     const { precision, scale } = descriptor;
-    // 18 and 65: what precision and scale add up to at most on SQLite and
-    // on MySQL (`PROVIDER_LIMITS`, the decimal codec).
     const limit = [18, 65].find((sum) => precision + scale <= sum);
     return decimal({
       precision: limit ? limit - scale : 1000,
@@ -593,26 +563,46 @@ function aggregateScalar(aggregate: ViewAggregate, field: Scalar): Scalar {
     : number().nullable();
 }
 
-/**
- * An aggregated view's state: a column per grouped field (a period's start
- * as the `YYYY-MM-DD` text `groupBy` answers), then one per aggregate in the
- * order `groupBy` answers them, and the `by` list as its key where no member
- * is nullable. A name that is not a scalar of the source is no column, as in
- * a view of rows: admitting the query, the migration refuses it with the
- * view named.
- */
+function buildViewState(
+  from: ModelState,
+  scalars: Record<string, Scalar>,
+  uniques: Record<string, Scalar>,
+  compoundId: ModelState["compoundId"],
+  compoundUniques: ModelState["compoundUniques"],
+  view: ViewFacts,
+  taken: (name: string) => boolean
+): ViewModelState {
+  const relations = emptyRecord<AnyRelation>();
+  for (const [name, relation] of Object.entries(
+    from.relations as Record<string, AnyRelation>
+  ))
+    if (!taken(name)) put(relations, name, relation);
+  return {
+    shape: { ...scalars, ...relations },
+    scalars,
+    relations,
+    uniques,
+    compoundId,
+    compoundUniques,
+    tableName: undefined,
+    indexes: [],
+    omit: undefined,
+    view,
+  };
+}
+
 function deriveAggregatedState(
   source: AnyModel,
   query: Readonly<Record<string, unknown>>
 ): ViewModelState {
-  const from = source["~"].state;
+  const from = stateOf(source);
   const members = [query.by].flat() as GroupByMember[];
   const grouped = members
     .map(groupedColumn)
     .filter(({ field }) => from.scalars[field] !== undefined);
   const by = grouped.map(({ field }) => field);
   const keyed = grouped.every(
-    ({ field }) => !from.scalars[field]!["~"].state.nullable
+    ({ field }) => !stateOf(from.scalars[field]!).nullable
   );
   const columns: string[] = [];
   const origins = emptyRecord<ViewColumnOrigin>();
@@ -620,20 +610,16 @@ function deriveAggregatedState(
   const add = (name: string, origin: ViewColumnOrigin, scalar: Scalar) => {
     columns.push(name);
     put(origins, name, origin);
-    // A name longer than a column's (an aggregate's prefix on a long field
-    // name) holds no scalar: W004 refuses it with the field it reads, where
-    // the schema's names would refuse a field nobody declared.
     if (name.length <= MAX_SCHEMA_IDENTIFIER_BYTES) put(scalars, name, scalar);
   };
   for (const origin of grouped) {
     const field = from.scalars[origin.field]!;
-    const { nullable } = field["~"].state;
     add(
       origin.field,
       origin,
       columnOf(
         origin.step === undefined ? field : string(),
-        nullable,
+        stateOf(field).nullable,
         keyed && by.length === 1
       )
     );
@@ -656,8 +642,7 @@ function deriveAggregatedState(
     }
   }
   const key = emptyRecord<VibSchema>();
-  for (const field of by) put(key, field, scalars[field]!["~"].state.base);
-  // Named as `.id([...])` names one of the same fields.
+  for (const field of by) put(key, field, stateOf(scalars[field]!).base);
   const compoundId = (
     keyed && by.length > 1
       ? { [by.join("_")]: v.object(key, { partial: false }) }
@@ -665,32 +650,21 @@ function deriveAggregatedState(
   ) as ModelState["compoundId"];
   const uniques = emptyRecord<Scalar>();
   if (keyed && by.length === 1) put(uniques, by[0]!, scalars[by[0]!]!);
-  // As a view of rows: each relation of the source whose name no column
-  // takes. The schema's resolution keeps a to-one whose fields are all
-  // grouped, and no other (`buildIndex`).
-  const relations = emptyRecord<AnyRelation>();
-  for (const [name, relation] of Object.entries(
-    from.relations as Record<string, AnyRelation>
-  ))
-    if (!columns.includes(name)) put(relations, name, relation);
-  return {
-    shape: { ...scalars, ...relations },
+  return buildViewState(
+    from,
     scalars,
-    relations,
     uniques,
     compoundId,
-    compoundUniques: undefined,
-    tableName: undefined,
-    indexes: [],
-    omit: undefined,
-    view: {
+    undefined,
+    {
       source,
       query,
       columns,
       documents: [],
       aggregated: { by, origins, scalars, compoundId },
     },
-  };
+    (name) => columns.includes(name)
+  );
 }
 
 function deriveViewState(
@@ -701,16 +675,13 @@ function deriveViewState(
     throw new Error("A view reads a model or a view");
   }
   if (query.by !== undefined) return deriveAggregatedState(source, query);
-  const from = source["~"].state;
+  const from = stateOf(source);
   const projectable = projectableScalarNames(source);
   const selected = isRecord(query.select) ? askedKeys(query.select) : undefined;
   const omitted = new Set(askedKeys(query.omit));
-  // As a read does: `omit` takes from the selection, written or default.
   const columns = projectable.filter(
     (name) => (selected?.includes(name) ?? true) && !omitted.has(name)
   );
-  // A selection names scalars and JSON columns alike; without one, a view
-  // keeps its source's JSON columns and adds the relations it includes.
   const kept = viewFacts(source)?.documents ?? [];
   const counted = (
     isRecord(query.select) ? query.select : { ...(query.include as object) }
@@ -718,8 +689,7 @@ function deriveViewState(
   const documents = (
     selected
       ? selected.filter((name) => !projectable.includes(name))
-      : // A stored column the include names again is the one it keeps.
-        [...new Set([...kept, ...askedKeys(query.include)])]
+      : [...new Set([...kept, ...askedKeys(query.include)])]
   ).filter(
     (name) =>
       !omitted.has(name) &&
@@ -734,27 +704,15 @@ function deriveViewState(
     put(scalars, name, from.scalars[name]);
     if (name in from.uniques) put(uniques, name, from.uniques[name]);
   }
-  // Each relation of the source whose name no column of the view takes. The
-  // schema's resolution keeps those whose key columns the view holds; the
-  // targets are not read here, where they may not exist yet.
-  const relations = emptyRecord<AnyRelation>();
-  for (const [name, relation] of Object.entries(
-    from.relations as Record<string, AnyRelation>
-  ))
-    if (!(projected.has(name) || documents.includes(name)))
-      put(relations, name, relation);
-  return {
-    shape: { ...scalars, ...relations },
+  return buildViewState(
+    from,
     scalars,
-    relations,
     uniques,
-    compoundId: projectedCompoundKeys(from.compoundId, projected),
-    compoundUniques: projectedCompoundKeys(from.compoundUniques, projected),
-    tableName: undefined,
-    indexes: [],
-    omit: undefined,
-    view: { source, query, columns, documents },
-  };
+    projectedCompoundKeys(from.compoundId, projected),
+    projectedCompoundKeys(from.compoundUniques, projected),
+    { source, query, columns, documents },
+    (name) => projected.has(name) || documents.includes(name)
+  );
 }
 
 /**

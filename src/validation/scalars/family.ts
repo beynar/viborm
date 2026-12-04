@@ -1,9 +1,14 @@
 import type { ScalarState, ScalarType } from "@schema/scalars/common";
 import { lazyScalarSchemas, type ScalarVariantSchemas } from "../lazy";
+import { boolean } from "../primitives/boolean";
 import { createSchema, fail, ok, validateSchema } from "../primitives/helpers";
+import { object } from "../primitives/object";
+import { comparisonOperand } from "../primitives/operand";
 import { valueNodeOr } from "../primitives/parameter";
-import type { UnionSchema } from "../primitives/union";
-import v, { type V } from "../primitives/v";
+import { refused } from "../primitives/refused";
+import { shorthandArray, shorthandUpdate } from "../primitives/shorthand";
+import { type UnionSchema, union } from "../primitives/union";
+import type { V } from "../primitives/v";
 import { createScalarInterner, scalarInternKey } from "./intern";
 import {
   buildNegatableFilterSchema,
@@ -120,21 +125,24 @@ export const comparisonFilterFamily = <
 ) => {
   // Built on the kind's first filter, not at import: a schema that never
   // filters this kind never constructs it.
-  const createBase = () =>
-    v.object({
-      in: valueNodeOr(list()),
-      notIn: valueNodeOr(list()),
-      lt: v.comparisonOperand(kind, member()),
-      lte: v.comparisonOperand(kind, member()),
-      gt: v.comparisonOperand(kind, member()),
-      gte: v.comparisonOperand(kind, member()),
+  const createBase = () => {
+    const listOp = valueNodeOr(list());
+    const memberOp = comparisonOperand(kind, member());
+    return object({
+      in: listOp,
+      notIn: listOp,
+      lt: memberOp,
+      lte: memberOp,
+      gt: memberOp,
+      gte: memberOp,
     });
+  };
   let base: ReturnType<typeof createBase> | undefined;
   return <S extends V.Schema, C extends V.Operand<any> = V.Operand<any>>(
     schema: S
   ): ComparisonFilterSchema<K, S, M, L, C> => {
     base ??= createBase();
-    const operand = v.comparisonOperand<K, S, C>(kind, schema);
+    const operand = comparisonOperand<K, S, C>(kind, schema);
     return buildNegatableFilterSchema<
       V.ComparisonOperand<K, S, C>,
       ComparisonFilterBase<K, S, M, L, C>
@@ -142,23 +150,19 @@ export const comparisonFilterFamily = <
   };
 };
 
-/**
- * The list filter of one kind.
- *
- * `equals` compares the WHOLE list and therefore takes the field schema; the
- * membership operators take the kind's member and list schemas.
- */
 export const listFilterFamily = <M extends V.Schema, L extends V.Schema>(
   member: () => M,
   list: () => L
 ) => {
-  const createBase = () =>
-    v.object({
+  const createBase = () => {
+    const listOp = valueNodeOr(list());
+    return object({
       has: valueNodeOr(member()),
-      hasEvery: valueNodeOr(list()),
-      hasSome: valueNodeOr(list()),
-      isEmpty: v.boolean(),
+      hasEvery: listOp,
+      hasSome: listOp,
+      isEmpty: boolean(),
     });
+  };
   let base: ReturnType<typeof createBase> | undefined;
   return <S extends V.Schema>(schema: S): ListFilterSchema<S, M, L> => {
     base ??= createBase();
@@ -176,7 +180,7 @@ export const listFilterFamily = <M extends V.Schema, L extends V.Schema>(
 export type ArithmeticOperand<
   F extends ScalarState,
   M extends V.Schema,
-> = F["schema"] extends undefined ? M : ReturnType<typeof v.refused>;
+> = F["schema"] extends undefined ? M : ReturnType<typeof refused>;
 
 /** `set` plus the four arithmetic operations, for the numeric kinds. */
 export type ArithmeticUpdateSchema<
@@ -256,22 +260,22 @@ export const arithmeticUpdateFamily =
   <S extends V.Schema>(
     schema: S,
     refined = false
-  ): ArithmeticUpdateSchema<S, M> =>
-    v.union([
-      v.shorthandUpdate(schema),
-      v.object({
+  ): ArithmeticUpdateSchema<S, M> => {
+    const op = refined ? refused(REFINED_ARITHMETIC_REFUSAL) : member();
+    return union([
+      shorthandUpdate(schema),
+      object({
         set: schema,
-        increment: refined ? v.refused(REFINED_ARITHMETIC_REFUSAL) : member(),
-        decrement: refined ? v.refused(REFINED_ARITHMETIC_REFUSAL) : member(),
-        multiply: refined ? v.refused(REFINED_ARITHMETIC_REFUSAL) : member(),
-        divide: refined
-          ? v.refused(REFINED_ARITHMETIC_REFUSAL)
-          : withScalarOutputDomain(member(), nonzeroDivisor),
+        increment: op,
+        decrement: op,
+        multiply: op,
+        divide: refined ? op : withScalarOutputDomain(member(), nonzeroDivisor),
       }),
     ]) as never;
+  };
 
 export const REFINED_ARITHMETIC_REFUSAL =
-  "Arithmetic on a field with .schema() cannot validate the resulting stored value; use set with a validated value.";
+  "Arithmetic unsupported with .schema().";
 
 /** ORM write output must remain in the stored domain; primitive v.* transforms stay open. */
 export function withScalarOutputDomain<S extends V.Schema>(
@@ -279,21 +283,28 @@ export function withScalarOutputDomain<S extends V.Schema>(
   domain: V.Schema
 ): S {
   const validate = schema["~standard"].validate;
-  const result = { ...schema };
-  Object.defineProperties(result, Object.getOwnPropertyDescriptors(schema));
-  const descriptors = Object.getOwnPropertyDescriptors(schema["~standard"]);
-  Reflect.deleteProperty(descriptors, "validate");
-  const standard = Object.defineProperties({}, descriptors);
-  Object.defineProperty(standard, "validate", {
-    value: (value: unknown) => {
-      const admitted = validate(value);
-      if (admitted.issues) return admitted;
-      const physical = validateSchema(domain, admitted.value);
-      return physical;
-    },
-  });
-  Object.defineProperty(result, "~standard", { value: standard });
-  return result;
+  return Object.defineProperties(
+    { ...schema },
+    {
+      ...Object.getOwnPropertyDescriptors(schema),
+      "~standard": {
+        value: Object.defineProperties(
+          {},
+          {
+            ...Object.getOwnPropertyDescriptors(schema["~standard"]),
+            validate: {
+              value: (value: unknown) => {
+                const admitted = validate(value);
+                return admitted.issues
+                  ? admitted
+                  : validateSchema(domain, admitted.value);
+              },
+            },
+          }
+        ),
+      },
+    }
+  );
 }
 
 /**
@@ -306,23 +317,18 @@ export function withScalarOutputDomain<S extends V.Schema>(
 export const buildSetUpdate = <S extends V.Schema>(
   schema: S
 ): SetUpdateSchema<S> =>
-  v.union([
-    v.shorthandUpdate(schema),
-    v.object({ set: schema }, { partial: false }),
-  ]);
+  union([shorthandUpdate(schema), object({ set: schema }, { partial: false })]);
 
 /** The list update bag of one kind, held to that kind's member and list. */
 export const listUpdateFamily =
   <M extends V.Schema, L extends V.Schema>(member: () => M, list: () => L) =>
-  <S extends V.Schema>(schema: S): ListUpdateSchema<S, M, L> =>
-    v.union([
-      v.shorthandUpdate(schema),
-      v.object({
-        set: schema,
-        push: v.union([v.shorthandArray(member()), list()]),
-        unshift: v.union([v.shorthandArray(member()), list()]),
-      }),
+  <S extends V.Schema>(schema: S): ListUpdateSchema<S, M, L> => {
+    const push = union([shorthandArray(member()), list()]);
+    return union([
+      shorthandUpdate(schema),
+      object({ set: schema, push, unshift: push }),
     ]);
+  };
 
 /**
  * One value built on first use and kept. A kind's member and list schemas are
@@ -452,30 +458,21 @@ export const comparableScalar = <K extends ScalarType>(
       state.schema === undefined
         ? state.base
         : withScalarOutputDomain(state.base, storedDomain());
+    const refinedArm = (array: boolean, target: () => V.Schema) =>
+      withScalarOutputDomain(
+        primitive({
+          ...state,
+          array,
+          nullable: false,
+          optional: false,
+          default: undefined,
+        }),
+        target()
+      );
     const refinedListUpdate = () =>
       listUpdateFamily(
-        () =>
-          withScalarOutputDomain(
-            primitive({
-              ...state,
-              array: false,
-              nullable: false,
-              optional: false,
-              default: undefined,
-            }),
-            member()
-          ),
-        () =>
-          withScalarOutputDomain(
-            primitive({
-              ...state,
-              array: true,
-              nullable: false,
-              optional: false,
-              default: undefined,
-            }),
-            list()
-          )
+        () => refinedArm(false, member),
+        () => refinedArm(true, list)
       )(base);
     return internedScalarSchemas(interners, scalarInternKey(state), {
       base,

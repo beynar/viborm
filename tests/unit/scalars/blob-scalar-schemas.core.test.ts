@@ -444,7 +444,7 @@ describe("Default Value Behavior", () => {
 
 describe("Array Not Supported", () => {
   test("blob().array() throws error", () => {
-    expect(() => blob().array()).toThrow("Blob scalars don't support array");
+    expect(() => blob().array()).toThrow("Blob cannot be array");
   });
 
   test("blob().id() throws error", () => {

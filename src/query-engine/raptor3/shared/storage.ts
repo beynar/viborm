@@ -149,22 +149,20 @@ export function buildMembershipView(
     const member = ((resolved.member as Member | undefined) ??
       members.find((each) => each.variant === variant))!;
     const direct = resolved.member === undefined;
-    return {
+    return [
       member,
       direct,
-      base: {
+      {
         scope: { edge, member },
         clearability,
         name: direct ? `${name}.${member.variant}` : name,
         source,
         many,
       },
-    };
+    ] as const;
   };
   if (edge.kind === "variantRowCarrier") {
-    const { member, direct, base } = arm<ResolvedVariantRowMember>(
-      edge.members
-    );
+    const [member, direct, base] = arm<ResolvedVariantRowMember>(edge.members);
     return {
       ...base,
       target: direct ? member.targetModel : edge.carrier.source,
@@ -184,7 +182,7 @@ export function buildMembershipView(
     };
   }
   if (edge.kind === "variantJunctionCarrier") {
-    const { member, direct, base } = arm<ResolvedVariantJunctionMember>(
+    const [member, direct, base] = arm<ResolvedVariantJunctionMember>(
       edge.members
     );
     return {

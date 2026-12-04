@@ -156,12 +156,11 @@ export function guardedValue(
   try {
     return Reflect.get(record, key);
   } catch (thrown) {
-    addIssue(issues, pointer(path, key), code, "Reading this value threw");
+    addIssue(issues, pointer(path, key), code, "Property read threw");
     throw refuseDocument(issues, toError(thrown));
   }
 }
 
-/** `isPlainRecord`, with a throwing `getPrototypeOf` trap owned as a refusal. */
 export function inspectPlainRecord(
   value: unknown,
   path: string,
@@ -171,12 +170,11 @@ export function inspectPlainRecord(
   try {
     return isPlainRecord(value);
   } catch (thrown) {
-    addIssue(issues, path, code, "Inspecting this value's prototype threw");
+    addIssue(issues, path, code, "Prototype read threw");
     throw refuseDocument(issues, toError(thrown));
   }
 }
 
-/** `declaredKeys`, with a throwing `ownKeys` trap owned as a refusal. */
 export function inspectKeys(
   record: Record<string, unknown>,
   path: string,
@@ -186,7 +184,7 @@ export function inspectKeys(
   try {
     return declaredKeys(record);
   } catch (thrown) {
-    addIssue(issues, path, code, "Enumerating this value's keys threw");
+    addIssue(issues, path, code, "Key enumeration threw");
     throw refuseDocument(issues, toError(thrown));
   }
 }

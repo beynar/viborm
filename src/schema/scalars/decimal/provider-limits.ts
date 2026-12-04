@@ -10,6 +10,7 @@
 
 import type { Dialect } from "@drivers/types";
 import type { AnyModel } from "@schema/model";
+import { stateOf } from "@schema/record";
 import type { Scalar } from "@schema/scalars/base";
 import {
   type DecimalDescriptor,
@@ -25,17 +26,8 @@ export interface DecimalProviderLimitRefusal {
   readonly reason: string;
 }
 
-/**
- * The dialects with no limit to fit: a SurrealDB `decimal` holds any
- * precision and scale, and VibORM stores nothing in Snowflake.
- */
 type NoDecimalLimit = "surrealql" | "snowflake";
 
-/**
- * Every other dialect in the decimal codec's physical vocabulary: one added
- * to `Dialect` does not compile until it is here or above. Checked by the type
- * only, so the dialects above cost an application no byte.
- */
 const DECIMAL_DIALECT: Readonly<Partial<Record<Dialect, DecimalDialect>>> = {
   postgresql: "pg",
   mysql: "mysql",
@@ -50,9 +42,9 @@ export function findDecimalProviderLimitRefusal(
   const decimalDialect = DECIMAL_DIALECT[dialect];
   if (!decimalDialect) return;
   for (const [modelName, model] of Object.entries(schema)) {
-    const scalars: Record<string, Scalar> = model["~"].state.scalars;
+    const scalars: Record<string, Scalar> = stateOf(model).scalars;
     for (const [fieldName, scalar] of Object.entries(scalars)) {
-      const state = scalar["~"].state;
+      const state = stateOf(scalar);
       if (state.type !== "decimal" || state.decimal === undefined) continue;
       const reason = describeProviderLimitRefusal(
         decimalDialect,
@@ -68,7 +60,7 @@ export function findDecimalProviderLimitRefusal(
       };
     }
   }
-  return undefined;
+  return;
 }
 
 /** The shared diagnostic body; each composition root chooses its error model. */

@@ -93,7 +93,7 @@ export function readValidateOption(
       issues,
       pointer(OPTIONS_ROOT, key),
       "J003",
-      `Unknown option '${key}'; this call declares ${DECLARED_OPTIONS}`
+      `Unknown option '${key}'; allowed: ${DECLARED_OPTIONS}`
     );
   }
   const validate = member(options, "validate", OPTIONS_ROOT, issues);

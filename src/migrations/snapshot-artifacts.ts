@@ -3,7 +3,6 @@
  * schema hash; deltas have their own exact-byte address. No DDL meaning lives
  * here. Every consumer receives the existing strictly admitted full schema.
  */
-import { MigrationError, VibORMErrorCode } from "../errors";
 import { isRecord } from "../validation/value-guards";
 import {
   assertCanonicalBytes,
@@ -14,7 +13,7 @@ import {
 import { domainHash, HASH_DOMAIN, parseSha256, type Sha256 } from "./identity";
 import type { MigrationStorageReader } from "./storage/contract";
 import type { SchemaSnapshot } from "./types";
-import { exactObject, refuse } from "./v1-parse-shared";
+import { corrupt, exactKeys, ks, refuse } from "./v1-parse-shared";
 import { encodeSnapshot, parseSnapshotDocument } from "./v1-parse-snapshot";
 import type {
   SnapshotChangeV1,
@@ -23,6 +22,10 @@ import type {
 } from "./v1-types";
 
 export const MAX_SNAPSHOT_DELTA_DEPTH = 32;
+
+const DELTA_KEYS = ks("format baseArtifactHash snapshotHash changes");
+const REMOVE_KEYS = ks("op path");
+const SET_KEYS = ks("op path value");
 
 export interface ResolvedSnapshotArtifact {
   readonly snapshot: SchemaSnapshot;
@@ -69,10 +72,6 @@ export function parseSnapshotArtifact(
     : { kind: "full", snapshot: parseSnapshotDocument(bytes, hash) };
 }
 
-function corrupt(message: string): never {
-  throw new MigrationError(message, VibORMErrorCode.MIGRATION_CORRUPTION);
-}
-
 function parseChange(
   value: unknown,
   format: SnapshotDeltaFormat
@@ -83,29 +82,24 @@ function parseChange(
     (value.op !== "set" &&
       value.op !== "remove" &&
       !(inserts && value.op === "insert"))
-  ) {
-    refuse(
-      inserts
-        ? "snapshot delta change must set, insert or remove a path"
-        : "snapshot delta change must set or remove a path"
-    );
-  }
-  const keys = value.op === "remove" ? ["op", "path"] : ["op", "path", "value"];
-  const record = exactObject(value, keys, keys, "snapshot delta change");
-  if (!Array.isArray(record.path) || record.path.length === 0) {
-    refuse("snapshot delta path must be a non-empty array");
-  }
+  )
+    refuse("snapshot delta op invalid");
+  const record = exactKeys(
+    value,
+    value.op === "remove" ? REMOVE_KEYS : SET_KEYS,
+    "snapshot delta change"
+  );
+  if (!Array.isArray(record.path) || record.path.length === 0)
+    refuse("snapshot delta path empty");
   const path = record.path.map((segment) => {
-    if (typeof segment === "string") return segment;
     if (
-      typeof segment === "number" &&
-      Number.isSafeInteger(segment) &&
-      segment >= 0
+      typeof segment === "string" ||
+      (typeof segment === "number" &&
+        Number.isSafeInteger(segment) &&
+        segment >= 0)
     )
       return segment;
-    return refuse(
-      "snapshot delta path segments must be strings or nonnegative safe integers"
-    );
+    return refuse("snapshot delta path segment invalid");
   });
   return value.op === "remove"
     ? { op: "remove", path }
@@ -117,25 +111,13 @@ function parseDelta(
   value: unknown,
   hash: Sha256
 ): SnapshotDeltaV1 {
-  const keys = ["format", "baseArtifactHash", "snapshotHash", "changes"];
-  const record = exactObject(value, keys, keys, "snapshot delta");
+  const record = exactKeys(value, DELTA_KEYS, "snapshot delta");
   const format = record.format;
-  if (
-    typeof format === "string" &&
-    format.startsWith("snapshot-delta-") &&
-    format !== "snapshot-delta-1" &&
-    format !== "snapshot-delta-2"
-  ) {
-    refuse(
-      `snapshot delta format ${format} is not one this engine reads; a newer VibORM may have written it`
-    );
-  }
   if (
     (format !== "snapshot-delta-1" && format !== "snapshot-delta-2") ||
     !Array.isArray(record.changes)
-  ) {
-    refuse("snapshot delta format or changes is invalid");
-  }
+  )
+    refuse(`Unsupported snapshot delta format ${String(format)}`);
   const delta: SnapshotDeltaV1 = {
     format,
     baseArtifactHash: parseSha256(
@@ -149,9 +131,8 @@ function parseDelta(
     changes: record.changes.map((change) => parseChange(change, format)),
   };
   assertCanonicalBytes(bytes, delta, "snapshot delta");
-  if (domainHash(HASH_DOMAIN.snapshotDelta, bytes) !== hash) {
-    corrupt(`Snapshot delta ${hash} does not match its canonical bytes`);
-  }
+  if (domainHash(HASH_DOMAIN.snapshotDelta, bytes) !== hash)
+    corrupt(`Snapshot delta ${hash} hash mismatch`);
   return delta;
 }
 
@@ -178,16 +159,12 @@ function pathLocation(
       typeof segment !== "number" ||
       segment > container.length ||
       (!append && segment === container.length)
-    ) {
-      refuse(
-        "snapshot delta array path must name an existing index or append at length"
-      );
-    }
+    )
+      refuse("snapshot delta array index out of bounds");
     return { kind: "array", container, key: segment };
   }
-  if (!isRecord(container) || typeof segment !== "string") {
-    refuse("snapshot delta object path must name a string key on an object");
-  }
+  if (!isRecord(container) || typeof segment !== "string")
+    refuse("snapshot delta object key invalid");
   return { kind: "object", container, key: segment };
 }
 
@@ -203,8 +180,7 @@ function applyChange(
       location.container,
       location.key
     );
-    if (!descriptor)
-      refuse("snapshot delta path has a missing intermediate property");
+    if (!descriptor) refuse("snapshot delta missing intermediate");
     container = descriptor.value;
   }
   const location = pathLocation(
@@ -214,12 +190,11 @@ function applyChange(
   );
   if (change.op === "insert") {
     if (location.kind !== "array")
-      refuse("snapshot delta insert must name an array index");
+      refuse("snapshot delta insert requires array");
     location.container.splice(location.key, 0, change.value);
     return;
   }
   if (change.op === "set") {
-    // defineProperty treats __proto__ as a literal key, never a prototype setter.
     Object.defineProperty(location.container, location.key, {
       value: change.value,
       enumerable: true,
@@ -229,11 +204,11 @@ function applyChange(
     return;
   }
   if (!Object.hasOwn(location.container, location.key))
-    refuse("snapshot delta cannot remove a missing property");
+    refuse("snapshot delta missing property");
   if (location.kind === "array") {
     const { container: array, key: index } = location;
     if (format === "snapshot-delta-1" && index !== array.length - 1)
-      refuse("snapshot delta array removal must remove the final element");
+      refuse("snapshot delta v1 remove must be tail");
     array.splice(index, 1);
   } else {
     Reflect.deleteProperty(location.container, location.key);

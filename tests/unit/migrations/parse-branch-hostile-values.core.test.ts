@@ -199,7 +199,7 @@ describe("ledger value admission", () => {
     ).toThrowError(
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-        message: expect.stringContaining("reset plan arrays are malformed"),
+        message: expect.stringContaining("reset plan arrays malformed"),
       })
     );
   });

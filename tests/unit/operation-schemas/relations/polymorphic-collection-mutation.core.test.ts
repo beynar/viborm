@@ -468,7 +468,7 @@ describe("a collection bulk verb whose where undefined emptied", () => {
     expect(
       issues({ deleteMany: [{ type: "photo", where: { caption: undefined } }] })
     ).toEqual([
-      "This nested deleteMany would delete every related row: its where names only undefined values (caption), and an undefined value is no condition. Remove them, or pass where: {} to mean every related row.",
+      "Nested deleteMany would delete every related row: where has only undefined keys (caption); use where: {} to match every related row.",
     ]);
     expect(
       issues({
@@ -479,7 +479,7 @@ describe("a collection bulk verb whose where undefined emptied", () => {
         },
       })?.[0]
     ).toContain(
-      "This nested updateMany would update every related row: its where names only undefined values (NOT.views)"
+      "Nested updateMany would update every related row: where has only undefined keys (NOT.views)"
     );
   });
 

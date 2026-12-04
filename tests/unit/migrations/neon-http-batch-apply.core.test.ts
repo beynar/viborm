@@ -41,8 +41,8 @@ import {
 } from "./_estate";
 
 const DECISION = /AS digest WHERE pg_try_advisory_xact_lock\(/;
-const CONTROL_CATALOG = "AS control(position, name)";
-const LOCKED_DIGEST = "END AS digest\nFROM projection";
+const CONTROL_CATALOG = "AS control(position,name)";
+const LOCKED_DIGEST = "END AS digest FROM projection";
 const XACT_LOCK = /pg_try_advisory_xact_lock/;
 const DIGEST = /END AS digest/;
 const DDL = /^\s*(ALTER TABLE|CREATE (UNIQUE )?INDEX|CREATE TABLE)/i;

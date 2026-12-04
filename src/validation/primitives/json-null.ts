@@ -10,7 +10,7 @@ import {
   type JsonNullSentinel,
 } from "@schema/json-null";
 import type { InferInput, InferOutput, VibSchema } from "../types";
-import { createSchema, fail, ok, validateSchema } from "./helpers";
+import { createSchema, fail, ok, validateSchema, withWrapped } from "./helpers";
 
 /**
  * Why this is a brand-discriminated wrapper and not `v.union([...])`: a union
@@ -62,30 +62,22 @@ export interface JsonWriteSchema<
   readonly acceptsUndefined: boolean;
 }
 
-const ALL_KINDS: readonly JsonNullKind[] = ["DbNull", "JsonNull", "AnyNull"];
-
 /** `DbNull, JsonNull or AnyNull` — for the refusal messages. */
 function listKinds(kinds: readonly JsonNullKind[]): string {
   if (kinds.length === 1) return kinds[0] as string;
   return `${kinds.slice(0, -1).join(", ")} or ${kinds.at(-1)}`;
 }
 
-/**
- * The refusal a disallowed sentinel gets. It names the token the caller used
- * and the ones this slot would have accepted, because the whole point of the
- * sentinels is that "null" alone never says enough.
- */
 function refuseSentinel(
   sentinel: AnyJsonNullSentinel,
   allowed: readonly JsonNullKind[],
   where: string
 ) {
-  const rejected = ALL_KINDS.filter((kind) => !allowed.includes(kind));
-  const reason =
-    rejected.length === ALL_KINDS.length
-      ? `JSON null sentinels are not supported in ${where}`
-      : `${sentinel.kind} is not supported in ${where}; that slot accepts ${listKinds(allowed)}`;
-  return fail(`${reason}.`);
+  return fail(
+    allowed.length === 0
+      ? `JSON null sentinels are not supported in ${where}.`
+      : `${sentinel.kind} is not supported in ${where}; use ${listKinds(allowed)}.`
+  );
 }
 
 function checkSentinel(
@@ -98,26 +90,6 @@ function checkSentinel(
     : refuseSentinel(value, allowed, where);
 }
 
-function copyOptionality(
-  schema: object,
-  wrapped: VibSchema<any, any>,
-  allowed: readonly JsonNullKind[]
-): void {
-  (schema as { allowed: readonly JsonNullKind[] }).allowed = allowed;
-  (schema as { wrapped: VibSchema<any, any> }).wrapped = wrapped;
-  (schema as { acceptsUndefined: boolean }).acceptsUndefined =
-    (wrapped as { acceptsUndefined?: boolean }).acceptsUndefined === true;
-}
-
-/**
- * A JSON FILTER operand that also accepts the sentinels in `allowed`.
- *
- * A bare `null` is NOT intercepted here: it keeps whatever the wrapped operand
- * already meant (at the document root, "the column IS NULL"; under a `path`,
- * "the value at that path is the JSON null"). That behavior predates the
- * sentinels and stays pinned — see the regression witnesses in
- * `tests/drivers/json-null-sentinel-behavior.ts`.
- */
 export function jsonNullOr<
   TAllowed extends JsonNullKind,
   TSchema extends VibSchema<any, any>,
@@ -136,21 +108,9 @@ export function jsonNullOr<
     return validateSchema(wrapped, value) as never;
   }) as JsonNullOrSchema<TAllowed, TSchema>;
 
-  copyOptionality(schema, wrapped, allowed);
-  return schema;
+  return withWrapped(schema, wrapped, { allowed });
 }
 
-/**
- * A JSON WRITE slot: sentinels in `allowed`, any JSON document, no bare `null`.
- *
- * The bare-`null` refusal is the reason this is not just `jsonNullOr`. See
- * {@link JsonWriteSchema} for the rule and its citation.
- *
- * An OMITTED key is untouched: `undefined` falls through to the wrapped schema,
- * which applies the field's own default — for a nullable JSON field that
- * default is the database NULL, which is exactly what `DbNull` names. Only a
- * `null` the CALLER spelled is ambiguous, and only that one is refused.
- */
 export function jsonWrite<
   TAllowed extends JsonNullKind,
   TSchema extends VibSchema<any, any>,
@@ -169,8 +129,6 @@ export function jsonWrite<
     }
     if (value === null) return fail(nullRefusal) as never;
     const result = validateSchema(wrapped, value);
-    // A supplied document transformed to null is JSON null; omitted nullable
-    // defaults keep their separate SQL NULL path.
     return (
       !result.issues && result.value === null && value !== undefined
         ? checkSentinel(JsonNull, allowed, where)
@@ -178,6 +136,5 @@ export function jsonWrite<
     ) as never;
   }) as JsonWriteSchema<TAllowed, TSchema>;
 
-  copyOptionality(schema, wrapped, allowed);
-  return schema;
+  return withWrapped(schema, wrapped, { allowed });
 }

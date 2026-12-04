@@ -100,7 +100,7 @@ describe("a client validation refusal names its model", () => {
     [
       "empty unique selector",
       () => db.user.findUniqueOrThrow!({ where: {} }),
-      "Validation failed for user.findUnique: where: whereUnique requires at least one unique discriminator.",
+      "Validation failed for user.findUnique: where: whereUnique requires a unique key.",
     ],
   ];
 

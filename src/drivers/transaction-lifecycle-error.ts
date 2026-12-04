@@ -3,8 +3,8 @@ import { createTransactionCleanupError } from "./shared/transactions";
 
 export function toTransactionOperationError(error: unknown): Error {
   if (error instanceof Error) return error;
-  return new TransactionError("Transaction operation failed", {
-    cause: new Error("A transaction operation rejected without an Error"),
+  return new TransactionError("Transaction failed", {
+    cause: new Error("Transaction rejected with non-Error"),
   });
 }
 

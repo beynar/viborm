@@ -1,6 +1,8 @@
 import { s } from "@schema";
 import { hydrateSchemaNames } from "@schema/hydration";
-import { createSchemaRegistry, parse, toJsonSchema, v } from "@validation";
+import { createSchemaRegistry, parse, toJsonSchema } from "@validation";
+// biome-ignore lint/performance/noNamespaceImport: vi.spyOn requires module namespace
+import * as shorthand from "@validation/primitives/shorthand";
 import { describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 
@@ -74,7 +76,7 @@ describe("scalar schema interning", () => {
       value: s.string().schema(z.string().transform(customValidation)),
     });
     const isolatedRegistry = createSchemaRegistry({ isolated });
-    const updateSpy = vi.spyOn(v, "shorthandUpdate");
+    const updateSpy = vi.spyOn(shorthand, "shorthandUpdate");
 
     try {
       const value = isolatedRegistry.getModelSchemas(isolated).scalars.value;

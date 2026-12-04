@@ -141,7 +141,7 @@ async function sendRefresh(
   // PostgreSQL matches the rows of a concurrent refresh by a unique index.
   if (concurrently && getModelKeyCatalog(model).addressableKeys.length === 0)
     throw new UnsupportedOperationError(
-      `'${name}' has no key to be refreshed concurrently by ($refresh).`
+      `'${name}' needs a key for concurrent $refresh.`
     );
   const adapter = engine.driver.adapter as unknown as DatabaseAdapter;
   const table = getTableName(model);
@@ -217,10 +217,7 @@ function settleRawRows(
     client.extensionChain !== engine.extensionChain ||
     client.bound !== engine.bound
   ) {
-    throw rawInputError(
-      method,
-      "received a $rows() fragment of another client or view: take it from the handle the raw call runs on"
-    );
+    throw rawInputError(method, "received $rows() from another client or view");
   }
   const chain = client.extensionChain;
   const binding = chain?.callRows;
@@ -236,8 +233,7 @@ function settleRawRows(
 }
 
 /** Where a `$rows` fragment is refused: anywhere but its one place. */
-const ROWS_ONLY =
-  "received a $rows() fragment: only a tagged $queryRaw takes one, interpolated directly";
+const ROWS_ONLY = "$rows() requires tagged $queryRaw";
 
 /**
  * Refuse a `$rows` fragment inside a fragment the caller built: settling it
@@ -338,7 +334,7 @@ function copySqlStrings(strings: readonly string[]): string[] {
       !("value" in descriptor) ||
       typeof descriptor.value !== "string"
     ) {
-      throw new TypeError("Sql fragment strings must be plain string values");
+      throw new TypeError("Sql strings must be strings");
     }
     copy[index] = descriptor.value;
   }
@@ -356,60 +352,39 @@ function validateRawParametersFirst(
   method: RawMethodName,
   params: readonly unknown[]
 ): void {
+  const fail = (kind: string) => (i: number) =>
+    rawInputError(method, `received ${kind} at parameter ${i}.`, i);
   validateRawParameters(params, {
-    invalidDate: (parameterIndex) =>
-      rawInputError(
-        method,
-        `received an invalid Date as bound parameter ${parameterIndex}. An invalid Date names no instant, so a provider either refuses the statement after dispatch or binds it as null.`,
-        parameterIndex
-      ),
-    unsupportedArray: (parameterIndex) =>
-      rawInputError(
-        method,
-        `received raw array parameter ${parameterIndex} with custom inherited or accessor behavior. VibORM cannot validate that behavior without invoking caller code before dispatch.`,
-        parameterIndex
-      ),
+    invalidDate: fail("invalid Date"),
+    unsupportedArray: fail("unsupported raw array"),
   });
 }
 
 type CapturedRawQuery =
   | {
-      readonly family: "safe";
-      readonly query: RawQueryInput;
-      readonly values: readonly unknown[];
+      readonly u: false;
+      readonly q: RawQueryInput;
+      readonly v: readonly unknown[];
     }
-  | {
-      readonly family: "unsafe";
-      readonly query: unknown;
-      readonly values: readonly unknown[];
-    };
+  | { readonly u: true; readonly q: unknown; readonly v: readonly unknown[] };
 
-/**
- * A statement once resolved: also the one object an `around` part's two
- * moments of it are handed.
- */
 type ResolvedRawQuery = (
-  | { readonly kind: "fragment"; readonly query: Sql }
+  | { readonly q: Sql; readonly s?: undefined }
   | {
-      readonly kind: "verbatim";
-      readonly sql: string;
-      readonly params: readonly unknown[];
+      readonly q?: undefined;
+      readonly s: string;
+      readonly p: readonly unknown[];
     }
 ) &
   CallOrigin & {
-    /** Its input, once snapshotted (`inputOf`). */
-    input?: Readonly<Record<string, unknown>>;
+    i?: Readonly<Record<string, unknown>>;
   };
 
-/**
- * A resolved statement's input, snapshotted once: what its first moments and
- * its query handlers read.
- */
 const inputOf = (query: ResolvedRawQuery): Readonly<Record<string, unknown>> =>
-  (query.input ??= snapshotQueryInput(
-    query.kind === "fragment"
-      ? { query: query.query }
-      : { sql: query.sql, params: [...query.params] }
+  (query.i ??= snapshotQueryInput(
+    query.q !== undefined
+      ? { query: query.q }
+      : { sql: query.s, params: [...query.p] }
   ));
 
 type RawRow<T> = T extends (infer Row)[] ? Row : unknown;
@@ -513,23 +488,23 @@ class DeferredRawOperation<T>
         const execute = () =>
           operation.#runResolved(driver, operation.#resolve());
         const observation = operation.#engine.extensionChain?.observation;
-        if (observation === undefined) {
-          return operation.#execution.executeWith(driver, execute);
-        }
-        return operation.#execution.executeWith(driver, () =>
-          observation.run(operation.#unit(true), execute)
+        return operation.#execution.executeWith(
+          driver,
+          observation
+            ? () => observation.run(operation.#unit(true), execute)
+            : execute
         );
       },
       prepare: (operation, driver = operation.#engine.driver) => {
         const query = operation.#resolve();
-        if (query.kind === "verbatim") {
+        if (query.q === undefined) {
           return markVerbatimBatchQuery({
-            sql: query.sql,
-            params: [...query.params],
+            sql: query.s,
+            params: [...query.p],
             context: operation.#context,
           });
         }
-        const prepared = driver._prepare(query.query, operation.#context);
+        const prepared = driver._prepare(query.q, operation.#context);
         return transferPreparedStatement(prepared, {
           sql: prepared.sql,
           params: prepared.params ? [...prepared.params] : [],
@@ -579,16 +554,11 @@ class DeferredRawOperation<T>
   #resolve(): ResolvedRawQuery {
     if (this.#resolved) return this.#resolved;
 
-    // Refusing before memoizing keeps a rejected statement rejected however
-    // many times admission, the `around` parts and execution ask for it.
     const resolved = this.#resolveQuery();
     validateRawParametersFirst(
       this.#method,
-      resolved.kind === "fragment" ? resolved.query.values : resolved.params
+      resolved.q !== undefined ? resolved.q.values : resolved.p
     );
-    // The first moments of the parts without a target (the lookup's
-    // `global`) see the statement once it is known, before anything sends
-    // it: what they throw refuses it.
     const request = this.#engine.extensionChain?.call;
     request?.apply(this.#method, inputOf(resolved), request.global, resolved);
     this.#resolved = resolved;
@@ -597,30 +567,22 @@ class DeferredRawOperation<T>
 
   #resolveQuery(): ResolvedRawQuery {
     const method = this.#method;
-    const { query, values } = this.#captured;
-    if (this.#captured.family === "unsafe") {
-      if (values.some((value) => value instanceof RawRows)) {
+    const { u, q, v } = this.#captured;
+    if (u) {
+      if (v.some((value) => value instanceof RawRows)) {
         throw rawInputError(method, ROWS_ONLY);
       }
-      if (typeof query === "string") {
-        return { kind: "verbatim", sql: query, params: [...values] };
+      if (typeof q === "string") return { s: q, p: [...v] };
+    } else if (isTemplateStringsArray(q)) {
+      return { q: new Sql(q, this.#settle(v)) };
+    } else if (isSql(q)) {
+      if (v.length > 0) {
+        throw rawInputError(method, "cannot take extra values with Sql.");
       }
-    } else if (isTemplateStringsArray(query)) {
-      return { kind: "fragment", query: new Sql(query, this.#settle(values)) };
-    } else if (isSql(query)) {
-      if (values.length > 0) {
-        throw rawInputError(
-          method,
-          "received an Sql fragment together with extra values. The fragment already carries its parameters — interpolate them into it instead."
-        );
-      }
-      refuseNestedRows(method, query);
-      return { kind: "fragment", query: createOperationSql(query) };
+      refuseNestedRows(method, q);
+      return { q: createOperationSql(q) };
     }
-    throw rawInputError(
-      method,
-      `expects a tagged template (${method}\`SELECT ...\`) or an Sql fragment built with sql\`...\`. Received a value that is neither.`
-    );
+    throw rawInputError(method, "expects a tagged template or Sql.");
   }
 
   /**
@@ -661,47 +623,38 @@ class DeferredRawOperation<T>
   }
 
   #run(driver: AnyDriver): Promise<T> {
-    return withOperationErrorContext(this.#context, () =>
-      this.#runAttributed(driver)
-    );
-  }
-
-  #runAttributed(driver: AnyDriver): Promise<T> {
-    const handlers = this.#queryHandlers;
-    const coordination = this.#engine.extensionChain?.coordination;
-    if (
-      coordination === undefined ||
-      handlers === undefined ||
-      handlers.length === 0
-    ) {
-      return this.#runResolved(
-        driver,
-        this.#resolve(),
-        this.#withObservationNotifications()
-      );
-    }
-    let query: ResolvedRawQuery;
-    try {
-      query = this.#resolve();
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    // Handlers come with `around`, which coordinates with what runs them.
-    return coordination.executePreparedQuery!<T, Record<string, unknown>>(
-      this.#queryContext(
-        this.#engine.transaction ? "transaction" : "direct",
-        query
-      ),
-      handlers,
-      (notifications) =>
-        this.#runResolved(
+    return withOperationErrorContext(this.#context, () => {
+      const handlers = this.#queryHandlers;
+      const coordination = this.#engine.extensionChain?.coordination;
+      if (!(coordination && handlers?.length)) {
+        return this.#runResolved(
           driver,
-          query,
-          this.#withObservationNotifications(notifications)
+          this.#resolve(),
+          this.#withObservationNotifications()
+        );
+      }
+      let query: ResolvedRawQuery;
+      try {
+        query = this.#resolve();
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return coordination.executePreparedQuery!<T, Record<string, unknown>>(
+        this.#queryContext(
+          this.#engine.transaction ? "transaction" : "direct",
+          query
         ),
-      isRawWrite(this.#method),
-      this.#engine.transaction
-    );
+        handlers,
+        (notifications) =>
+          this.#runResolved(
+            driver,
+            query,
+            this.#withObservationNotifications(notifications)
+          ),
+        isRawWrite(this.#method),
+        this.#engine.transaction
+      );
+    });
   }
 
   async #runResolved(
@@ -715,11 +668,11 @@ class DeferredRawOperation<T>
     let raw: QueryResult<RawRow<T>>;
     try {
       raw =
-        query.kind === "fragment"
-          ? await driver._execute<RawRow<T>>(query.query, this.#context)
+        query.q !== undefined
+          ? await driver._execute<RawRow<T>>(query.q, this.#context)
           : await driver._executeRaw<RawRow<T>>(
-              query.sql,
-              [...query.params],
+              query.s,
+              [...query.p],
               this.#context
             );
     } catch (error) {
@@ -731,35 +684,31 @@ class DeferredRawOperation<T>
       throw error;
     }
 
-    let parseOutcome:
-      | { readonly status: "success"; readonly value: T }
-      | { readonly status: "failure"; readonly error: unknown };
+    let parsed: T;
+    let parseFailed = false;
+    let parseError: unknown;
     try {
-      parseOutcome = { status: "success", value: this.#parse(raw) };
+      parsed = this.#parse(raw);
     } catch (error) {
-      parseOutcome = { status: "failure", error };
+      parseFailed = true;
+      parseError = error;
     }
     try {
       await writeNotifications?.committed();
     } catch (outcomeFailure) {
-      if (parseOutcome.status === "failure") {
-        throw retainWriteOutcomeFailure(parseOutcome.error, outcomeFailure);
-      }
-      throw outcomeFailure;
+      throw parseFailed
+        ? retainWriteOutcomeFailure(parseError, outcomeFailure)
+        : outcomeFailure;
     }
-    if (parseOutcome.status === "failure") throw parseOutcome.error;
-    return parseOutcome.value;
+    if (parseFailed) throw parseError;
+    return parsed!;
   }
 
   #getPromise(): Promise<T> {
     return this.#execution.executeDefault(() => {
       const observation = this.#engine.extensionChain?.observation;
-      if (observation === undefined) {
-        return this.#run(this.#engine.driver);
-      }
-      return observation.run(this.#unit(true), () =>
-        this.#run(this.#engine.driver)
-      );
+      const exec = () => this.#run(this.#engine.driver);
+      return observation ? observation.run(this.#unit(true), exec) : exec();
     });
   }
 
@@ -850,9 +799,9 @@ export function createRawSurface(options: RawSurfaceOptions): RawSurface {
           engine,
           name,
           {
-            family: name.endsWith("Unsafe") ? "unsafe" : "safe",
-            query,
-            values: captureValues(values),
+            u: name.endsWith("Unsafe"),
+            q: query,
+            v: captureValues(values),
           } as CapturedRawQuery,
           isRawWrite(name) ? (raw) => raw.rowCount : (raw) => raw.rows
         ),

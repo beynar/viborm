@@ -85,7 +85,7 @@ describe("expandJunctionFieldGroups", () => {
         ["a", "b"],
         ["id"]
       )
-    ).toThrow("Expanded junction field");
+    ).toThrow("Invalid junction field");
   });
 
   test("refuses a cross-side collision that only appears after expansion", () => {
@@ -100,7 +100,7 @@ describe("expandJunctionFieldGroups", () => {
         ["id"],
         ["tenantId", "code"]
       )
-    ).toThrow("collide after compound-prefix expansion");
+    ).toThrow("Junction fields 'post_1' and 'Post_1' collide");
   });
 });
 
@@ -296,11 +296,11 @@ describe("resolveJunctionTopology", () => {
     });
 
     expect(() => topology.foreignKeyName("source")).toThrow(
-      "share naming token"
+      "sides share token"
     );
     // …and re-refuses on repeat, rather than memoizing a name it never derived.
     expect(() => topology.foreignKeyName("target")).toThrow(
-      "share naming token"
+      "sides share token"
     );
   });
 

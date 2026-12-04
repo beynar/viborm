@@ -298,9 +298,7 @@ describe("SQLite positive admission", () => {
         "effectful",
         "push()"
       )
-    ).toThrow(
-      'push() is refused: the SQLite driver "custom-sqlite" declares a read-only migration capability: it can neither switch foreign keys off nor hold a migration lock.'
-    );
+    ).toThrow('push() refused: SQLite "custom-sqlite" is read-only.');
     db.close();
   });
 });

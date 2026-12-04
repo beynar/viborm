@@ -41,6 +41,16 @@ import {
   MigrationDriver,
 } from "./base";
 
+const REFERENTIAL_ACTION_SQL: Record<ReferentialAction, string> = {
+  cascade: "CASCADE",
+  setNull: "SET NULL",
+  restrict: "RESTRICT",
+  setDefault: "SET DEFAULT",
+  noAction: "NO ACTION",
+};
+
+const DROP_OBJECT_ORDER = { trigger: 0, function: 1, view: 2 } as const;
+
 export abstract class SqlMigrationDriver
   extends MigrationDriver
   implements ViewColumnSql
@@ -215,18 +225,7 @@ export abstract class SqlMigrationDriver
    * Formats a referential action for foreign keys.
    */
   formatReferentialAction(action: ReferentialAction): string {
-    switch (action) {
-      case "cascade":
-        return "CASCADE";
-      case "setNull":
-        return "SET NULL";
-      case "restrict":
-        return "RESTRICT";
-      case "setDefault":
-        return "SET DEFAULT";
-      default:
-        return "NO ACTION";
-    }
+    return REFERENTIAL_ACTION_SQL[action] ?? "NO ACTION";
   }
 
   // ===========================================================================
@@ -649,22 +648,13 @@ export abstract class SqlMigrationDriver
     context: DDLContext
   ): string[] {
     return [
-      ...this.dropAutoViewObjects(auto.objects, context),
+      ...[...auto.objects]
+        .sort((a, b) => DROP_OBJECT_ORDER[a.kind] - DROP_OBJECT_ORDER[b.kind])
+        .map((object) => this.dropAutoViewObject(object, context)),
       ...(auto.tableless
         ? []
         : [`DROP TABLE ${this.tableRef(op.viewName, context.destination)}`]),
     ];
-  }
-
-  /** `objects` dropped where they are, the triggers first: they call the rest. */
-  private dropAutoViewObjects(
-    objects: readonly AutoViewObject[],
-    context: DDLContext
-  ): string[] {
-    const order = { trigger: 0, function: 1, view: 2 } as const;
-    return [...objects]
-      .sort((a, b) => order[a.kind] - order[b.kind])
-      .map((object) => this.dropAutoViewObject(object, context));
   }
 
   /** One object a view kept by triggers needs, dropped if it is there. */

@@ -130,19 +130,46 @@ export function generatorDefault<F extends () => unknown>(closure: F) {
   return closure;
 }
 
-/** A scalar generator cannot produce a complete list default. */
-export function refuseListGenerator(builder: string): never {
+/** Shared construction-time refusal for schema builders. */
+export function refuseBuilder(
+  builder: string,
+  path: string,
+  message: string,
+  cause?: Error
+): never {
   throw new ValidationError(
-    { kind: "schema-builder", builder, path: "array" },
-    [
-      {
-        path: "array",
-        message:
-          "Scalar generation is not supported on lists; declare an explicit array default",
-      },
-    ]
+    { kind: "schema-builder", builder, path },
+    [{ path, message }],
+    cause === undefined ? undefined : { cause }
   );
 }
+
+/** A scalar generator cannot produce a complete list default. */
+export function refuseListGenerator(builder: string): never {
+  refuseBuilder(builder, "array", "Scalar generation unsupported on lists");
+}
+
+/** Shared rebase options for keyed/temporal scalars. */
+export const rebaseOpts = <S extends ScalarState>(s: S) => ({
+  nullable: s.nullable,
+  array: s.array,
+  schema: s.schema,
+});
+
+/** Shared state patch for `.increment()` on int and bigInt scalars. */
+export const INCREMENT_STATE: {
+  readonly hasDefault: true;
+  readonly autoGenerate: { readonly kind: "increment" };
+  readonly default: undefined;
+  readonly disallowZero: true;
+  readonly optional: true;
+} = {
+  hasDefault: true,
+  autoGenerate: { kind: "increment" },
+  default: undefined,
+  disallowZero: true,
+  optional: true,
+};
 
 /** Nullable admission supplies null only when no default was already declared. */
 export function nullableDefault<State extends ScalarState>(

@@ -294,8 +294,7 @@ describe("the push control interlock runs before any push effect", () => {
       pushV1({ $driver: driver, $schema: {} })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_DRIFT,
-      message:
-        "A no-op push cannot prove agreement between the marker, live schema, and desired schema",
+      message: "No-op push drifted from marker/live/desired schema.",
       meta: expect.objectContaining({ expectedChecksum: HASH_SNAPSHOT }),
     });
   });

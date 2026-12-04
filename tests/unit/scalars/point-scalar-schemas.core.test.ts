@@ -23,7 +23,7 @@ describe("GeoPoint scalar schemas", () => {
 
   test("refuses even an explicitly undefined runtime argument", () => {
     expect(() => Reflect.apply(point, undefined, [undefined])).toThrow(
-      "s.point() takes no native type or options"
+      "s.point() takes no arguments"
     );
   });
 

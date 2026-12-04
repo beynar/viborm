@@ -137,7 +137,7 @@ function toQueryResult<T>(
 ): QueryResult<T> {
   if (isMultiStatementFields(fields)) {
     throw new QueryError(
-      `Driver "mysql2" returned multiple statement results for operation "${operation}"; VibORM requires exactly one statement result.`,
+      `Driver "mysql2" returned multiple statement results for "${operation}".`,
       { meta: { driver: "mysql2", operation } }
     );
   }
@@ -272,86 +272,56 @@ function parseMySQL2ConfiguredUrl(databaseUrl: string): MySQLConnectionOptions {
   }
 }
 
+function unsupportedMySQL2Option(option: string): never {
+  throw new ClientInitializationError(
+    `Driver "mysql2" does not support options.${option}.`,
+    { meta: { driver: "mysql2", operation: "configuration" } }
+  );
+}
+
 export class MySQL2Driver extends Driver<Pool, PoolConnection> {
   declare readonly adapter: DatabaseAdapter;
   readonly maxBindParametersPerStatement: number | undefined = 65_535;
 
-  /** The caller's pool and connection record, as construction captured them. */
-  private readonly suppliedPool: Pool | undefined;
-  private readonly connectionOptions: PoolOptions;
+  private readonly _p: {
+    readonly p: Pool | undefined;
+    readonly c: PoolOptions;
+  };
 
   constructor(options: MySQL2DriverOptions = {}) {
-    // Both facts are read before `super(...)` so the transport assertion is
-    // installed by the base constructor and no option can be read twice.
     const attestation = resolveMigrationNamespaceAttestationOption(options);
     const configuration = resolveMySQL2Configuration(options);
     super("mysql", "mysql2", {}, attestation);
-    if (configuration.connectionOptions.multipleStatements === true) {
-      throw new ClientInitializationError(
-        'Driver "mysql2" does not support options.multipleStatements=true because VibORM operations require one result per statement.',
-        { meta: { driver: "mysql2", operation: "configuration" } }
-      );
-    }
-    if (configuration.connectionOptions.rowsAsArray === true) {
-      throw new ClientInitializationError(
-        'Driver "mysql2" does not support options.rowsAsArray=true because VibORM requires row objects keyed by column name.',
-        { meta: { driver: "mysql2", operation: "configuration" } }
-      );
-    }
-    if (
-      configuration.connectionOptions.nestTables === true ||
-      typeof configuration.connectionOptions.nestTables === "string"
-    ) {
-      throw new ClientInitializationError(
-        'Driver "mysql2" does not support enabled options.nestTables because VibORM requires flat row objects keyed by result aliases.',
-        { meta: { driver: "mysql2", operation: "configuration" } }
-      );
-    }
-    this.suppliedPool = configuration.suppliedPool;
-    this.connectionOptions = configuration.connectionOptions;
+    const opts = configuration.connectionOptions;
+    if (opts.multipleStatements === true)
+      unsupportedMySQL2Option("multipleStatements=true");
+    if (opts.rowsAsArray === true) unsupportedMySQL2Option("rowsAsArray=true");
+    if (opts.nestTables === true || typeof opts.nestTables === "string")
+      unsupportedMySQL2Option("nestTables");
+    this._p = { p: configuration.suppliedPool, c: opts };
     defineImmutableDriverFact(
       this,
       "adapter",
       new MySQLAdapter(configuration.namespace)
     );
-    if (this.suppliedPool) {
-      this.client = this.suppliedPool;
+    if (configuration.suppliedPool) {
+      this.client = configuration.suppliedPool;
     }
   }
 
-  /**
-   * The pool this driver connects through.
-   *
-   * A caller's pool is RETURNED rather than replaced: reconnecting after a
-   * `$disconnect()` used to build a second pool behind their back — a transport
-   * they never asked for, pointed at whatever their options record said by
-   * then, and then never closed, because the ownership question was still
-   * answered "supplied".
-   */
   protected async initClient(): Promise<Pool> {
-    if (this.suppliedPool !== undefined) {
-      return this.suppliedPool;
+    if (this._p.p !== undefined) {
+      return this._p.p;
     }
     const mysql = await import("mysql2/promise");
 
     let options: PoolOptions = {
-      // DATETIME is stored as naive UTC wall-clock; read it back as UTC
-      // instead of shifting by the process timezone
       timezone: "Z",
-      // BIGINT/DECIMAL values outside Number's safe range arrive as strings
-      // (the result parser converts them losslessly) instead of lossy numbers
       supportBigNumbers: true,
-      // DATE as plain "YYYY-MM-DD" — the result parser builds a UTC-midnight
-      // Date, matching every other driver (mysql2 would build local midnight)
       dateStrings: ["DATE"],
-      // Already merged with the URL, from the one parse construction made:
-      // this driver never re-reads the caller's `databaseUrl`.
-      ...this.connectionOptions,
+      ...this._p.c,
     };
 
-    // The pool this driver creates defaults to the same database the adapter
-    // qualifies with, whichever source resolved it. A supplied pool never
-    // reaches here, so VibORM never changes a caller's connection state.
     if (this.adapter.namespace !== undefined) {
       options = { ...options, database: this.adapter.namespace };
     }
@@ -359,22 +329,8 @@ export class MySQL2Driver extends Driver<Pool, PoolConnection> {
     return mysql.createPool(options);
   }
 
-  /**
-   * Ends only a pool this driver created.
-   *
-   * A supplied pool belongs to the caller, who may be sharing it with other
-   * clients or with their own code, and §5.3's rule is that VibORM never
-   * changes a caller's connection state. `$disconnect()` used to end it
-   * regardless, so disconnecting one client tore down every other consumer of
-   * that pool.
-   *
-   * The test is on the pool's IDENTITY against what construction captured, so
-   * it answers for the pool actually being closed rather than for whatever the
-   * caller's record says now: every pool this driver made is ended, and the one
-   * it was handed never is.
-   */
   protected async closeClient(pool: Pool): Promise<void> {
-    if (pool === this.suppliedPool) {
+    if (pool === this._p.p) {
       return;
     }
     await pool.end();

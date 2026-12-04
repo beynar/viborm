@@ -259,7 +259,7 @@ describe("a nested delete judged at the target's delete verb", () => {
     const before = await state();
     const locked = await refusal(remove("locked"));
     expect(locked).toBe(
-      "NestedWriteError: Cannot delete relation 'crew': target record was not found for this parent."
+      "NestedWriteError: Cannot delete 'crew': target not found for parent."
     );
     expect(await refusal(remove("hidden"))).toBe(locked);
     expect(await state()).toEqual(before);
@@ -277,7 +277,7 @@ describe("a nested delete judged at the target's delete verb", () => {
       });
     const before = await state();
     expect(await refusal(remove("locked"))).toBe(
-      "NestedWriteError: Cannot delete relation 'badge': target record was not found for this parent."
+      "NestedWriteError: Cannot delete 'badge': target not found for parent."
     );
     expect(await state()).toEqual(before);
     await remove("hidden");

@@ -19,6 +19,6 @@ export function assertStatementBindParameterCapacity(
 ): void {
   if (limit === undefined || statement.values.length <= limit) return;
   throw new UnsupportedOperationError(
-    `Driver '${driverName}' cannot execute this ${subject} because one indivisible statement needs ${statement.values.length} bound values, above the verified limit of ${limit}.`
+    `Driver '${driverName}' cannot run ${subject}: statement needs ${statement.values.length} bind params (limit ${limit}).`
   );
 }

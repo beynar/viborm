@@ -54,7 +54,7 @@ test("a to-one create accepts at most one operation while its update composes a 
         email: "second@example.com",
       },
     }).issues?.[0]?.message
-  ).toBe("Unsupported to-one operation combination: create, connect");
+  ).toBe("Invalid to-one ops: create, connect");
 
   // LATTICE CHANGE (Package H): supply-then-modify. `User.profile` stores no
   // foreign key of its own — `Profile` does — so the update surface treats it as
@@ -81,7 +81,7 @@ test("a to-one create accepts at most one operation while its update composes a 
       create: { id: "author-2", name: "Second", email: "second@example.com" },
       update: { name: "Changed" },
     }).issues?.[0]?.message
-  ).toBe("Unsupported to-one operation combination: create, update");
+  ).toBe("Invalid to-one ops: create, update");
   expect(
     parse(optionalOneToOneSchemas.update, {
       connect: { id: "user-1" },
@@ -93,7 +93,7 @@ test("a to-one create accepts at most one operation while its update composes a 
       create: { id: "user-2", username: "second" },
       update: { username: "changed" },
     }).issues?.[0]?.message
-  ).toBe("Unsupported to-one operation combination: create, update");
+  ).toBe("Invalid to-one ops: create, update");
 });
 
 test("to-one updates refuse an ambiguous data-field spelling", () => {
@@ -116,7 +116,7 @@ test("to-one updates refuse an ambiguous data-field spelling", () => {
   expect(
     parse(schema, { update: { data: { label: "ambiguous" } } }).issues?.[0]
       ?.message
-  ).toContain("Ambiguous to-one nested `update`");
+  ).toContain("Ambiguous update: target has 'data'");
 });
 
 test("inverse to-one delete follows slot absence while disconnect follows FK nullability", () => {
@@ -208,7 +208,7 @@ test("inverse to-one delete follows slot absence while disconnect follows FK nul
       connect: { id: "child-1" },
       create: { id: "child-2" },
     }).issues?.[0]?.message
-  ).toContain("Unsupported to-one operation combination");
+  ).toContain("Invalid to-one ops");
   expect(
     parse(optionalMembership, {
       delete: true,
@@ -217,7 +217,7 @@ test("inverse to-one delete follows slot absence while disconnect follows FK nul
         create: { id: "child-2" },
       },
     }).issues?.[0]?.message
-  ).toBe("Unsupported to-one operation combination: connectOrCreate, delete");
+  ).toBe("Invalid to-one ops: connectOrCreate, delete");
 });
 
 test("to-many disconnect follows membership clearability while set stays available", () => {
@@ -603,7 +603,7 @@ describe("ToOne Update - Optional (Profile.user)", () => {
           connect: { id: "user-1" },
           create: { id: "user-2", username: "second" },
         }).issues?.[0]?.message
-      ).toBe("Unsupported to-one operation combination: create, connect");
+      ).toBe("Invalid to-one ops: create, connect");
     });
 
     test("runtime: accepts disconnect boolean for optional relation", () => {

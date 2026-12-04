@@ -11,6 +11,7 @@ import { isSha256, type Sha256 } from "./identity";
 import { snapshotExactArray, snapshotExactRecord } from "./input-boundary";
 import { freezeDeep } from "./push-fingerprint";
 import type { ResolveCallback } from "./types";
+import { ks } from "./v1-parse-shared";
 import type {
   PushConsent,
   PushResolution,
@@ -33,53 +34,38 @@ export interface ParsedPlanningOptions {
   readonly dryRun: boolean;
 }
 
+const PLAN_KEYS = ks("dryRun forceReset resolve skipValidation");
+const PUSH_KEYS = ["consent", ...PLAN_KEYS];
+const CONSENT_KEYS = ks("format mode planHash resolutions target validation");
+const TARGET_KEYS = ks("database dialect location namespace");
+
 export function snapshotPushOptions(
   value: unknown
 ): Readonly<Record<string, unknown>> {
-  return snapshotExactRecord(
-    value,
-    ["consent", "dryRun", "forceReset", "resolve", "skipValidation"],
-    "push options",
-    invalidOptions
-  );
+  return snapshotExactRecord(value, PUSH_KEYS, "push options", invalidOptions);
 }
 
 export function parsePlanningOptions(
   value: unknown,
   dryRun: boolean
 ): ParsedPlanningOptions {
-  const record = snapshotExactRecord(
-    value,
-    ["dryRun", "forceReset", "resolve", "skipValidation"],
-    "push options",
-    invalidOptions
+  return parseSnapshottedPlanningOptions(
+    snapshotExactRecord(value, PLAN_KEYS, "push options", invalidOptions),
+    dryRun
   );
-  return parseSnapshottedPlanningOptions(record, dryRun);
 }
 
 export function parseSnapshottedPlanningOptions(
   record: Readonly<Record<string, unknown>>,
   dryRun: boolean
 ): ParsedPlanningOptions {
-  if (record.dryRun !== undefined && typeof record.dryRun !== "boolean") {
-    invalidOptions("push options.dryRun must be boolean");
-  }
-  if (
-    record.forceReset !== undefined &&
-    typeof record.forceReset !== "boolean"
-  ) {
-    invalidOptions("push options.forceReset must be boolean");
-  }
-  if (
-    record.skipValidation !== undefined &&
-    typeof record.skipValidation !== "boolean"
-  ) {
-    invalidOptions("push options.skipValidation must be boolean");
+  for (const key of ks("dryRun forceReset skipValidation")) {
+    if (record[key] !== undefined && typeof record[key] !== "boolean")
+      invalidOptions(`push options.${key} must be boolean`);
   }
   const candidate = record.resolve;
-  if (candidate !== undefined && typeof candidate !== "function") {
+  if (candidate !== undefined && typeof candidate !== "function")
     invalidOptions("push options.resolve must be a function");
-  }
   const resolve: ResolveCallback | undefined =
     typeof candidate === "function"
       ? (change) => Reflect.apply(candidate, undefined, [change])
@@ -95,20 +81,16 @@ export function parseSnapshottedPlanningOptions(
 export function parseConsent(value: unknown): PushConsent {
   const record = snapshotExactRecord(
     value,
-    ["format", "mode", "planHash", "resolutions", "target", "validation"],
+    CONSENT_KEYS,
     "push consent",
     consentMismatch
   );
   if (record.format !== "1") consentMismatch("consent.format must be 1");
-  if (record.mode !== "diff" && record.mode !== "force-reset") {
-    consentMismatch("consent.mode is invalid");
-  }
-  if (record.validation !== "full" && record.validation !== "structural-only") {
-    consentMismatch("consent.validation is invalid");
-  }
-  if (!isSha256(record.planHash)) {
-    consentMismatch("consent.planHash is invalid");
-  }
+  if (record.mode !== "diff" && record.mode !== "force-reset")
+    consentMismatch("consent.mode invalid");
+  if (record.validation !== "full" && record.validation !== "structural-only")
+    consentMismatch("consent.validation invalid");
+  if (!isSha256(record.planHash)) consentMismatch("consent.planHash invalid");
   const resolutionEntries = snapshotExactArray(
     record.resolutions,
     "consent.resolutions",
@@ -117,13 +99,12 @@ export function parseConsent(value: unknown): PushConsent {
   const resolutions = resolutionEntries.map((resolution, index) => {
     const item = snapshotExactRecord(
       resolution,
-      ["decision", "id"],
+      ks("decision id"),
       `consent.resolutions[${index}]`,
       consentMismatch
     );
-    if (typeof item.id !== "string" || typeof item.decision !== "string") {
-      consentMismatch(`consent.resolutions[${index}] is invalid`);
-    }
+    if (typeof item.id !== "string" || typeof item.decision !== "string")
+      consentMismatch(`consent.resolutions[${index}] invalid`);
     return { id: item.id, decision: item.decision };
   });
   return freezeDeep({
@@ -199,12 +180,12 @@ export function hasConsent(
 function parseTarget(value: unknown): PushTargetIdentity {
   const record = snapshotExactRecord(
     value,
-    ["database", "dialect", "location", "namespace"],
+    TARGET_KEYS,
     "consent.target",
     consentMismatch
   );
   if (record.dialect === "postgresql") {
-    refuseTargetKeys(record, ["database", "dialect", "namespace"]);
+    refuseTargetKeys(record, ks("database dialect namespace"));
     return {
       dialect: "postgresql",
       database: requiredString(record.database, "consent.target.database"),
@@ -212,20 +193,19 @@ function parseTarget(value: unknown): PushTargetIdentity {
     };
   }
   if (record.dialect === "mysql" || record.dialect === "surrealql") {
-    refuseTargetKeys(record, ["database", "dialect"]);
+    refuseTargetKeys(record, ks("database dialect"));
     return {
       dialect: record.dialect,
       database: requiredString(record.database, "consent.target.database"),
     };
   }
   if (record.dialect === "sqlite") {
-    refuseTargetKeys(record, ["dialect", "location"]);
-    if (record.location !== null && typeof record.location !== "string") {
-      consentMismatch("consent.target.location must be string or null");
-    }
+    refuseTargetKeys(record, ks("dialect location"));
+    if (record.location !== null && typeof record.location !== "string")
+      consentMismatch("consent.target.location invalid");
     return { dialect: "sqlite", location: record.location };
   }
-  consentMismatch("consent.target.dialect is invalid");
+  consentMismatch("consent.target.dialect invalid");
 }
 
 function refuseTargetKeys(

@@ -106,42 +106,25 @@ const UNORDERED: SqlSelectControls = { purpose: "root", unique: true };
 /** A query clause a view cannot hold, and why, named with the view. */
 function refuse(view: string, clause: string, reason: string): never {
   throw new UnsupportedOperationError(
-    `View '${view}' cannot be created from a query that ${clause}: ${reason}.`,
+    `View '${view}' cannot ${clause}: ${reason}.`,
     { meta: { model: view, feature: clause } }
   );
 }
 
-/** What a view's query may not say at its root, read off its admitted form. */
 function refuseRoot(view: string, query: Arguments): void {
   if (query.cursor !== undefined)
-    refuse(view, "pages from a cursor", "a paging anchor is not a row set");
+    refuse(view, "page from cursor", "not a row set");
   if (query.take !== undefined && query.take < 0)
-    refuse(
-      view,
-      "takes a negative window",
-      "a window read from the end is a read's, not a row set's"
-    );
+    refuse(view, "take negative window", "not a row set");
   if (query.take === undefined && query.orderBy !== undefined)
-    refuse(
-      view,
-      "orders its rows without a take",
-      "a view has no order; order its rows where they are read"
-    );
+    refuse(view, "order without take", "views are unordered");
   if (query.take === undefined && query.skip !== undefined)
-    refuse(
-      view,
-      "skips rows without a take",
-      "a view has no order to skip rows in"
-    );
+    refuse(view, "skip without take", "views are unordered");
   if (query.orderBy === undefined) return;
   for (const term of entries(query.orderBy))
     for (const direction of Object.values(term))
       if (isRecord(direction) && direction._distance !== undefined)
-        refuse(
-          view,
-          "orders by a distance",
-          "the distance binds a query value per call"
-        );
+        refuse(view, "order by distance", "binds per-call value");
 }
 
 /**
@@ -195,18 +178,14 @@ class ViewBodyQueries extends SqlQueries {
     if (refusesWhileDecoding(projection))
       refuse(
         this.#view,
-        "reads a recursive relation or a polymorphic slot",
-        "their reads can refuse while decoding, so every read of the view could"
+        "read recursive or polymorphic relation",
+        "decoding may refuse rows"
       );
     const { model } = projection;
     const columns: Sql[] = [];
     for (const field of projection.fields) {
       if (field.kind === "distance")
-        refuse(
-          this.#view,
-          "selects a distance",
-          "the distance binds a query value per call"
-        );
+        refuse(this.#view, "select distance", "binds per-call value");
       columns.push(
         field.kind === "scalar"
           ? this.adapter.identifiers.aliased(
@@ -220,14 +199,10 @@ class ViewBodyQueries extends SqlQueries {
   }
 
   /** A grouped field at the root, as stored: the view's column is the table's. */
-  override projectedColumn(
-    model: AnyModel,
-    field: string,
-    alias?: string
-  ): Sql {
+  override pC(model: AnyModel, field: string, alias?: string): Sql {
     return alias !== undefined && alias === this.#root
       ? this.column(model, field, alias)
-      : super.projectedColumn(model, field, alias);
+      : super.pC(model, field, alias);
   }
 
   /**
@@ -235,14 +210,14 @@ class ViewBodyQueries extends SqlQueries {
    * for it (`count`, `sumAmount`), read off the view's facts. A carried
    * aggregate below the root (a relation's `_aggregate`) is a read's.
    */
-  protected override aggregateColumns(
+  protected override aggCols(
     model: AnyModel,
     selection: PreparedAggregates,
     alias: string
   ): [string, Sql][] {
     const aggregated = viewFacts(this.#model)?.aggregated;
     if (alias !== this.#root || aggregated === undefined)
-      return super.aggregateColumns(model, selection, alias);
+      return super.aggCols(model, selection, alias);
     return Object.entries(aggregated.origins).flatMap(
       ([name, { aggregate, field }]): [string, Sql][] =>
         aggregate === undefined
@@ -271,7 +246,7 @@ class ViewBodyQueries extends SqlQueries {
     const state =
       field === undefined ? undefined : scalarsOf(model)[field]?.["~"].state;
     if (aggregate === "_min" || aggregate === "_max") {
-      const { id } = this.scalarShape(model, field!);
+      const { id } = this.leaf(model, field!);
       const operand = aggregatedIdentifier(a, id, column!);
       const boolean = state?.type === "boolean";
       const picked =
@@ -293,43 +268,30 @@ class ViewBodyQueries extends SqlQueries {
     return this.#columns.viewCast(value, scalarsOf(this.#model)[name]!);
   }
 
-  protected override groupOrderTerms(
-    ...order: Parameters<SqlQueries["groupOrderTerms"]>
+  protected override grpOrd(
+    ...order: Parameters<SqlQueries["grpOrd"]>
   ): OrderTerm[] {
-    return this.unordered ? [] : super.groupOrderTerms(...order);
+    return this.unordered ? [] : super.grpOrd(...order);
   }
 
   /** Every caller's SQL operand is settled here before it is lowered. */
-  override settleRows(_fragment: Sql): Sql {
+  override settle(_fragment: Sql): Sql {
     return refuse(
       this.#view,
-      "filters with an SQL fragment",
-      "a view's query holds plain values, which its migration writes as literals"
+      "filter with SQL fragment",
+      "views admit literals only"
     );
   }
 }
 
-/** Why a view its triggers keep current cannot hold what a kept view cannot. */
 const AUTO: KeptViewReasons = {
-  stale:
-    "its triggers keep it current for the writes to its source table only, so what it reads of another table would go stale",
-  unordered:
-    "its triggers compute again the row or the group a write touched, and a view holds every row its filter keeps, in no order",
-  distinct:
-    "its triggers compute again the row a write touched, and a view holds one row per row of its source",
-  unfiltered:
-    "its triggers compute again the group a write touched, and keep no filter of the groups; filter them where the view is read",
-  noStep:
-    "its triggers find a group by the values of its fields, and a time step's period is computed from one",
+  stale: "triggers only track source table writes",
+  unordered: "triggers recompute on unordered rows",
+  distinct: "triggers require one row per source row",
+  unfiltered: "triggers do not filter groups",
+  noStep: "triggers key groups by stored columns",
 };
 
-/**
- * Refuses what a view declared `.materialized({ refresh: "auto" })` cannot
- * hold (`kept-view.ts`), and what its triggers need beside: a table as its
- * source, and a key to find what a write touched by, the source's primary
- * key in a view of rows, grouped fields that hold no NULL in a view of
- * groups.
- */
 function refuseAuto(
   view: AnyModel,
   source: AnyModel,
@@ -342,14 +304,11 @@ function refuseAuto(
   const table = tableOf(view);
   if (table.length > AUTO_VIEW_NAME_BYTES)
     at(
-      `is named '${table}', longer than ${AUTO_VIEW_NAME_BYTES} characters`,
-      "the view that holds its body takes its name and '_viborm_body', within the 63 bytes of a name"
+      `use name '${table}' (> ${AUTO_VIEW_NAME_BYTES} chars)`,
+      "exceeds 63-byte limit"
     );
   if (viewFacts(source) !== undefined)
-    at(
-      `reads the view '${nameOf(source)}'`,
-      "triggers keep a view current from the writes to a table, and a view takes none"
-    );
+    at(`read view '${nameOf(source)}'`, "triggers require a base table");
   refuseUnkept(
     view,
     admitted,
@@ -366,8 +325,8 @@ function refuseAuto(
     );
     if (!primary?.fields.every((field) => columns.includes(field)))
       at(
-        `does not select the key of '${nameOf(source)}'`,
-        "its triggers find the row a write touched by that key"
+        `omit primary key of '${nameOf(source)}'`,
+        "triggers locate rows by primary key"
       );
     return;
   }
@@ -375,10 +334,7 @@ function refuseAuto(
     (field) => aggregated.scalars[field]?.["~"].state.nullable
   );
   if (nullable !== undefined)
-    at(
-      `groups by the nullable '${nullable}'`,
-      "a group of NULL has no key its triggers can find it by"
-    );
+    at(`group by nullable '${nullable}'`, "triggers cannot key NULL groups");
 }
 
 /**

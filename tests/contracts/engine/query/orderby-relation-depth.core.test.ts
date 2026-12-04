@@ -12,7 +12,7 @@ import { describe, expect, test } from "vitest";
 
 const DEPTH_CAP_RE = /const MAX_RELATION_ORDER_DEPTH = (\d+);/;
 const UNKNOWN_PARENT_KEY_ERROR = /Unknown key: parent/;
-const TO_MANY_MID_CHAIN_ERROR = /cannot order through a to-many relation/;
+const TO_MANY_MID_CHAIN_ERROR = /cannot order by to-many/;
 
 const readDepthCap = (relativePath: string): number => {
   const source = readFileSync(join(REPOSITORY_ROOT, relativePath), "utf8");

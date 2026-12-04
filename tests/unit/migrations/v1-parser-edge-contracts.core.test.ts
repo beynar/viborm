@@ -77,7 +77,7 @@ describe("migration V1 parser edge contracts", () => {
       "snapshot.tables[0].indexes must be an array"
     );
     expect(() => parse([])).toThrow(
-      "snapshot.tables[0].columns[1].name must be a non-empty string"
+      "snapshot.tables[0].columns[1].name must be non-empty string"
     );
   });
 
@@ -101,13 +101,13 @@ describe("migration V1 parser edge contracts", () => {
   });
 
   test.each([
-    [null, "tagged parameter"],
-    [{}, "tagged parameter"],
+    [null, "invalid parameter"],
+    [{}, "invalid parameter"],
     [{ kind: "boolean", value: 1 }, "must be boolean"],
     [{ kind: "string", value: 1 }, "must be a string"],
     [{ kind: "number", value: Number.POSITIVE_INFINITY }, "finite number"],
-    [{ kind: "bytes", value: 1 }, "canonical text"],
-    [{ kind: "unknown" }, "not a V1 parameter tag"],
+    [{ kind: "bytes", value: 1 }, "invalid bytes"],
+    [{ kind: "unknown" }, "kind invalid"],
   ])("refuses malformed dispatch parameters %#", (parameter, message) => {
     expect(() =>
       parseDispatch(
@@ -170,7 +170,7 @@ describe("migration V1 parser edge contracts", () => {
       expect.objectContaining({ code: VibORMErrorCode.MIGRATION_CORRUPTION })
     );
     expect(() => parseMarkerRow({ ...marker, updatedAt: "" })).toThrow(
-      "ISO timestamp"
+      "marker.updatedAt invalid"
     );
   });
 
@@ -197,10 +197,10 @@ describe("migration V1 parser edge contracts", () => {
   });
 
   test.each([
-    [{ kind: "future" }, "not a V1 kind"],
-    [{ effectState: "unknown" }, "effectState is invalid"],
-    [{ direction: "sideways" }, "direction is invalid"],
-    [{ startedAt: "" }, "startedAt must be a non-empty string"],
+    [{ kind: "future" }, "kind invalid"],
+    [{ effectState: "unknown" }, "effectState invalid"],
+    [{ direction: "sideways" }, "direction invalid"],
+    [{ startedAt: "" }, "startedAt must be non-empty string"],
   ])("refuses malformed ledger values %#", (overrides, message) => {
     expect(() => parseLedgerEvent({ ...ledgerEvent(), ...overrides })).toThrow(
       message
@@ -247,7 +247,7 @@ describe("migration V1 parser edge contracts", () => {
       ],
     });
     expect(() => parseSnapshotDocument(invalid, actualHash)).toThrow(
-      "positive safe integer"
+      "precision invalid"
     );
   });
 });

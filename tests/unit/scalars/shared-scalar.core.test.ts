@@ -104,7 +104,7 @@ describe("Shared Scalar Across Models", () => {
 
     // Without hydration, getFieldName should throw
     expect(() => user["~"].getFieldName("email")).toThrow(
-      'Scalar "email" not found in nameRegistry'
+      'Unknown scalar "email"'
     );
   });
 });
@@ -120,9 +120,7 @@ describe("Schema hydration metadata", () => {
 
     expect(isSchemaHydrated({})).toBe(true);
     expect(isSchemaHydrated({ parent })).toBe(false);
-    expect(() => getModelSqlName(parent)).toThrow(
-      "Schema not hydrated. Call hydrateSchemaNames() or create a client first."
-    );
+    expect(() => getModelSqlName(parent)).toThrow("Schema not hydrated");
 
     hydrateSchemaNames({ parent, child });
 
@@ -143,7 +141,7 @@ describe("Schema hydration metadata", () => {
     const invalid = model({ id: string().id() });
 
     expect(() => hydrateSchemaNames({ "": invalid })).toThrow(
-      "Model '' is invalid identifier; identifiers must be ASCII, at most 63 bytes, and must not collide with Object.prototype properties"
+      "Model '' is not a valid ASCII identifier (<=63 bytes)"
     );
   });
 
@@ -151,17 +149,20 @@ describe("Schema hydration metadata", () => {
     {
       boundary: "mapped table",
       schema: () => ({ invalid: model({ id: string().id() }).map("") }),
-      message: "Mapped table '' in 'invalid' is invalid identifier",
+      message:
+        "Mapped table '' in 'invalid' is not a valid ASCII identifier (<=63 bytes)",
     },
     {
       boundary: "field key",
       schema: () => ({ invalid: model({ "": string() }) }),
-      message: "Field '' in 'invalid' is invalid identifier",
+      message:
+        "Field '' in 'invalid' is not a valid ASCII identifier (<=63 bytes)",
     },
     {
       boundary: "mapped column",
       schema: () => ({ invalid: model({ value: string().map("") }) }),
-      message: "Mapped column '' in 'invalid' is invalid identifier",
+      message:
+        "Mapped column '' in 'invalid' is not a valid ASCII identifier (<=63 bytes)",
     },
   ])("rejects an invalid $boundary", ({ schema, message }) => {
     expect(() => hydrateSchemaNames(schema())).toThrow(message);

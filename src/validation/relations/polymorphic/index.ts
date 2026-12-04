@@ -106,9 +106,7 @@ import {
   type PolymorphicCollectionSelectSchema,
   type PolymorphicIncludeSchema,
   type PolymorphicSelectSchema,
-  polymorphicCollectionIncludeFactory,
   polymorphicCollectionSelectFactory,
-  polymorphicIncludeFactory,
   polymorphicSelectFactory,
 } from "./select-include";
 import type { PolymorphicTargetSchemaGetters } from "./types";
@@ -310,28 +308,32 @@ export function getPolymorphicRelationsSchemas<Source extends AnyModel>(
     builders[relationKey] = () => {
       const targets = getTargetSchemas<typeof state>(relation, state, resolve);
       if (state.cardinality === "many") {
+        const create = () => polymorphicCollectionCreateFactory(state, targets);
+        const select = () =>
+          polymorphicCollectionSelectFactory(relation, targets);
         return lazyRecord({
           filter: () =>
             polymorphicCollectionFilterFactory(relationKey, state, targets),
-          create: () => polymorphicCollectionCreateFactory(state, targets),
-          createMany: () => polymorphicCollectionCreateFactory(state, targets),
+          create,
+          createMany: create,
           update: () => polymorphicCollectionUpdateFactory(state, targets),
-          select: () => polymorphicCollectionSelectFactory(relation, targets),
-          include: () => polymorphicCollectionIncludeFactory(relation, targets),
-          orderBy: () => polymorphicCollectionOrderByFactory(),
+          select,
+          include: select,
+          orderBy: polymorphicCollectionOrderByFactory,
           countFilter: () =>
             polymorphicCollectionCountFilterFactory(state, targets),
         });
       }
+      const select = () => polymorphicSelectFactory(relation, targets);
       return lazyRecord({
         filter: () => polymorphicFilterFactory(state, targets),
         create: () => polymorphicCreateFactory(state, targets),
         createMany: () => polymorphicCreateManyFactory(state, targets),
         update: () => polymorphicUpdateFactory(state, targets),
-        select: () => polymorphicSelectFactory(relation, targets),
-        include: () => polymorphicIncludeFactory(relation, targets),
-        orderBy: () => polymorphicToOneOrderByRefusal(),
-        countFilter: () => polymorphicToOneCountFilterRefusal(),
+        select,
+        include: select,
+        orderBy: polymorphicToOneOrderByRefusal,
+        countFilter: polymorphicToOneCountFilterRefusal,
       });
     };
   }

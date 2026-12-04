@@ -18,18 +18,33 @@ import {
   type VibORMClient,
 } from "@client/client";
 import type { Schema } from "@client/types";
-import { ClientInitializationError, VibORMErrorCode } from "@errors";
+import {
+  ClientInitializationError,
+  QueryError,
+  VibORMErrorCode,
+} from "@errors";
+import type { Sql } from "@sql";
 import postgres, {
   type Options as PostgresOptionsType,
   type Sql as PostgresSql,
 } from "postgres";
 import {
+  type AnyDriver,
   Driver,
   type MigrationSessionAttestation,
   type QueryExecutionContext,
 } from "../driver";
 import { normalizeDriverError } from "../error-mapping";
 import { getExecutionTransactionPhases } from "../execution-context";
+import {
+  assertNormalizedQueryResult,
+  createNormalizedResultMeta,
+} from "../normalized-result";
+import {
+  assertPositionalRows,
+  type ProjectionExecutionResult,
+  registerPositionalResultDriver,
+} from "../positional-result";
 import {
   acquireWithMaxWait,
   type DriverTransactionOptions,
@@ -166,50 +181,165 @@ const isTransaction = (
   return "savepoint" in client;
 };
 
+/** `.values()` passes array rows to postgres.js `transform.row`, changing its contract. */
+function hasRowTransform(transform: unknown): boolean {
+  if (typeof transform !== "object" || transform === null) return false;
+  const row = Reflect.get(transform, "row");
+  return (
+    typeof row === "function" ||
+    (typeof row === "object" &&
+      row !== null &&
+      typeof Reflect.get(row, "from") === "function")
+  );
+}
+
 // ============================================================
 // DRIVER IMPLEMENTATION
 // ============================================================
+
+interface PostgresState {
+  readonly o: PostgresDriverOptions;
+  readonly s: PostgresClient | undefined;
+  readonly n: NamedStatements | undefined;
+}
+
+function isPostgresConnectionFailure(
+  driver: PostgresDriver,
+  error: unknown
+): boolean {
+  const failure = normalizeDriverError(error, {
+    driverName: driver.driverName,
+    dialect: driver.dialect,
+  });
+  return (
+    failure.code === VibORMErrorCode.CONNECTION_FAILED ||
+    failure.code === VibORMErrorCode.CONNECTION_TIMEOUT
+  );
+}
+
+async function recoverPostgresBegin(
+  driver: PostgresDriver,
+  client: PostgresClient,
+  primary: unknown,
+  maxWaitMs: number
+): Promise<void> {
+  const deadline = Date.now() + maxWaitMs;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      await acquireWithMaxWait(
+        async () => {
+          await client.unsafe("SELECT 1");
+        },
+        () => undefined,
+        remaining,
+        { driverName: driver.driverName, form: "callback" }
+      );
+      return;
+    } catch (cleanup) {
+      withSuppressedFailure(primary, cleanup);
+      if (!isPostgresConnectionFailure(driver, cleanup)) break;
+    }
+  }
+}
+
+function sendPostgres<R>(
+  driver: PostgresDriver,
+  client: PostgresClient | PostgresTransaction,
+  sqlStr: string,
+  params: unknown[] | undefined,
+  context: QueryExecutionContext | undefined,
+  fallbackOperation: "execute" | "executeRaw",
+  run: (prepare: boolean) => Promise<R>
+): Promise<R> {
+  const state = driver["_p"];
+  const named =
+    fallbackOperation === "execute" &&
+    params?.length !== undefined &&
+    params.length > 0 &&
+    context?.model !== "$raw" &&
+    state.n?.name(sqlStr, context?.named) !== undefined;
+  const fail = (error: unknown): never => {
+    learnRelationLimit(driver.adapter, error);
+    throw error;
+  };
+  return run(
+    named || (context?.named !== false && state.o.options?.prepare === true)
+  ).catch((error: unknown) => {
+    if (!named || routineOf(error) !== REPLACED_TYPE) return fail(error);
+    state.n?.drop(sqlStr);
+    if (isTransaction(client)) return fail(error);
+    return run(false).catch(fail);
+  });
+}
+
+async function executePostgresQuery<T>(
+  driver: PostgresDriver,
+  client: PostgresClient | PostgresTransaction,
+  sqlStr: string,
+  params: unknown[] | undefined,
+  context: QueryExecutionContext | undefined,
+  fallbackOperation: "execute" | "executeRaw"
+): Promise<QueryResult<T>> {
+  const operation = context?.operation ?? fallbackOperation;
+  const result = await sendPostgres(
+    driver,
+    client,
+    sqlStr,
+    params,
+    context,
+    fallbackOperation,
+    (prepare) => client.unsafe<T[]>(sqlStr, params, { prepare })
+  );
+  return {
+    rows: result,
+    rowCount: normalizePostgresRowCount(result.count, result.command, result, {
+      provider: "postgres",
+      operation,
+    }),
+  };
+}
 
 export class PostgresDriver extends Driver<
   PostgresClient,
   PostgresTransaction
 > {
+  static readonly #executeEntry = PostgresDriver.prototype._execute;
+  static readonly #execute = PostgresDriver.prototype.execute;
+  static readonly #typedStatement =
+    PostgresDriver.prototype.executeTypedStatement;
   declare readonly adapter: DatabaseAdapter;
   readonly maxBindParametersPerStatement: number | undefined = 65_533;
 
-  private readonly driverOptions: PostgresDriverOptions;
-  /**
-   * The EXACT transport the caller supplied, or absent when this driver makes
-   * its own. Identity, settled here from ONE read, is the whole ownership
-   * answer: the caller's options object is theirs to change, and a `client`
-   * getter answering differently on a second read used to leave this driver
-   * holding the caller's transport while believing it had made its own.
-   */
-  private readonly suppliedClient: PostgresClient | undefined;
-  /** The statements prepared, when `namedStatements` asks for them. */
-  private readonly named: NamedStatements | undefined;
+  private readonly _p: PostgresState;
+  /** The adapter and its parsers as installed, which positional rows require. */
+  readonly #installed: readonly unknown[];
 
   constructor(options: PostgresDriverOptions = {}) {
     super("postgresql", "postgres");
     const namespace = resolveNamespaceOption(options);
-    this.driverOptions = {
+    const driverOptions: PostgresDriverOptions = {
       databaseUrl: options.databaseUrl,
       options: { ...options.options },
     };
-    this.suppliedClient = options.client;
-    this.named = namedStatements("postgres", options.namedStatements);
-    const { host, hostname } = this.driverOptions.options ?? {};
+    const suppliedClient = options.client;
+    this._p = {
+      o: driverOptions,
+      s: suppliedClient,
+      n: namedStatements("postgres", options.namedStatements),
+    };
+    const { host, hostname } = driverOptions.options ?? {};
     refuseEmptyDatabaseUrl(
       "postgres",
       options,
-      Boolean(this.suppliedClient || host || hostname)
+      Boolean(suppliedClient || host || hostname)
     );
 
-    if (this.suppliedClient) {
+    if (suppliedClient) {
       for (const oid of [1082, 1114, 1184]) {
         if (
-          this.suppliedClient.options?.parsers[oid] !==
-          vibormTypes.timestamp?.parse
+          suppliedClient.options?.parsers[oid] !== vibormTypes.timestamp?.parse
         ) {
           throw new ClientInitializationError(
             "A supplied postgres.js client must use VibORM temporal parsers; construct postgres(url, { types: vibormTypes }).",
@@ -217,11 +347,16 @@ export class PostgresDriver extends Driver<
           );
         }
       }
-      this.client = this.suppliedClient;
+      this.client = suppliedClient;
     }
 
     installPostgresAdapter(this, namespace, options);
-    // postgres.js keeps every parameter status its connections received.
+    this.#installed = PostgresDriver.#surface(this);
+    registerPositionalResultDriver(
+      this,
+      (query, context) => this.#executePositional(query, context),
+      PostgresDriver.isPositionalCandidate
+    );
     boundByServer(this.adapter, () => {
       const client = this.client;
       return client && !isTransaction(client)
@@ -235,51 +370,28 @@ export class PostgresDriver extends Driver<
     );
   }
 
-  /** Every host or URL this driver's client connects through, for migration admission. */
   protected override migrationSessionEndpoints(): readonly unknown[] {
-    const { databaseUrl, options } = this.driverOptions;
+    const { databaseUrl, options } = this._p.o;
     return [
       databaseUrl,
       options?.host,
       options?.hostname,
-      ...(this.suppliedClient?.options.host ?? []),
+      ...(this._p.s?.options.host ?? []),
     ];
   }
 
-  /**
-   * The transport this driver connects through.
-   *
-   * A caller's transport is RETURNED rather than replaced: reconnecting after a
-   * `$disconnect()` used to build a second one behind their back — a transport
-   * they never asked for, pointed at whatever their options record said by
-   * then, and then never closed, because the ownership question was still
-   * answered "supplied".
-   */
   protected async initClient(): Promise<PostgresClient> {
-    if (this.suppliedClient !== undefined) {
-      return this.suppliedClient;
+    if (this._p.s !== undefined) {
+      return this._p.s;
     }
-    // postgres.js reads the URL for the keys it carries and lets every key
-    // set in options win, which is the documented precedence.
-    const { databaseUrl, options } = this.driverOptions;
+    const { databaseUrl, options } = this._p.o;
     return databaseUrl
       ? postgres(systemRootAsVerifyFull(databaseUrl), withVibormTypes(options))
       : postgres(withVibormTypes(options));
   }
 
-  /**
-   * A supplied transport belongs to the caller, who may be sharing it with
-   * other clients — two schema-scoped estates over one transport is the
-   * documented shape — and §5.3's rule is that VibORM never changes a caller's
-   * connection state. `$disconnect()` used to end it regardless, so
-   * disconnecting one client tore down every other consumer of that transport.
-   *
-   * The test is on the transport's IDENTITY against what construction
-   * captured, so it answers for the transport actually being closed rather than
-   * for whatever the caller's record says now.
-   */
   protected async closeClient(sql: PostgresClient): Promise<void> {
-    if (sql === this.suppliedClient) {
+    if (sql === this._p.s) {
       return;
     }
     await sql.end();
@@ -291,9 +403,8 @@ export class PostgresDriver extends Driver<
     params: unknown[],
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    // postgres.js unsafe() takes (query, parameters?, queryOptions?)
-    // parameters must be cast as postgres expects specific types
-    return this.executeQuery(
+    return executePostgresQuery(
+      this,
       client,
       sqlStr,
       encodeListParameters(params),
@@ -308,76 +419,147 @@ export class PostgresDriver extends Driver<
     params: unknown[] | undefined,
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
-    return this.executeQuery(client, sqlStr, params, context, "executeRaw");
-  }
-
-  private async executeQuery<T>(
-    client: PostgresClient | PostgresTransaction,
-    sqlStr: string,
-    params: unknown[] | undefined,
-    context: QueryExecutionContext | undefined,
-    fallbackOperation: "execute" | "executeRaw"
-  ): Promise<QueryResult<T>> {
-    const operation = context?.operation ?? fallbackOperation;
-    // postgres.js retries a prepared statement the server lost, once, itself.
-    // Raw SQL is the caller's text, tagged or not: never prepared here.
-    const named =
-      fallbackOperation === "execute" &&
-      params?.length !== undefined &&
-      params.length > 0 &&
-      context?.model !== "$raw" &&
-      this.named?.name(sqlStr, context?.named) !== undefined;
-    const fail = (error: unknown): never => {
-      learnRelationLimit(this.adapter, error);
-      throw error;
-    };
-    const result = await client
-      .unsafe<T[]>(sqlStr, params, {
-        prepare:
-          named ||
-          (context?.named !== false &&
-            this.driverOptions.options?.prepare === true),
-      })
-      .catch((error: unknown) => {
-        // postgres.js retries a statement the server lost, or whose result
-        // type changed, itself, but not one whose parameter type a migration
-        // replaced, and it keys its statements by text: this text is no
-        // longer prepared. Alone, the statement failed before it did anything
-        // and is sent once more; in a transaction, the failure aborted it.
-        if (!named || routineOf(error) !== REPLACED_TYPE) return fail(error);
-        this.named?.drop(sqlStr);
-        if (isTransaction(client)) return fail(error);
-        return client
-          .unsafe<T[]>(sqlStr, params, { prepare: false })
-          .catch(fail);
-      });
-    return {
-      rows: result,
-      rowCount: normalizePostgresRowCount(
-        result.count,
-        result.command,
-        result,
-        {
-          provider: "postgres",
-          operation,
-        }
-      ),
-    };
+    return executePostgresQuery(
+      this,
+      client,
+      sqlStr,
+      params,
+      context,
+      "executeRaw"
+    );
   }
 
   /**
-   * postgres.js owns BEGIN inside `client.begin()`, so the isolation level goes
-   * in as the transaction's first statement. It also owns connection
-   * acquisition inside that same call: there is no acquisition step VibORM can
-   * bound or abandon, so `maxWait` is refused rather than faked.
+   * A collection read as positional rows: postgres.js's `.values()` hands each
+   * row over as an array and the columns once, instead of building an object
+   * keyed by every column name for every row.
    */
+  #executePositional(
+    query: Sql,
+    context: QueryExecutionContext
+  ): Promise<ProjectionExecutionResult> {
+    return this.executeTypedStatement(
+      query,
+      context,
+      async (
+        client,
+        sqlStr,
+        params,
+        executionContext
+      ): Promise<ProjectionExecutionResult> => {
+        const resultContext = {
+          provider: this.driverName,
+          operation: executionContext.operation ?? "execute",
+        };
+        if (!PostgresDriver.isPositionalCandidate(this)) {
+          const result = await this.execute<unknown>(
+            client,
+            sqlStr,
+            params,
+            executionContext
+          );
+          assertNormalizedQueryResult(result, resultContext);
+          return { kind: "borrowed", result };
+        }
+        const encoded = encodeListParameters(params);
+        const result = await sendPostgres<
+          | postgres.ValuesRowList<Record<string, unknown>[]>
+          | postgres.RowList<Record<string, unknown>[]>
+        >(
+          this,
+          client,
+          sqlStr,
+          encoded,
+          executionContext,
+          "execute",
+          (prepare) => {
+            const pending = client.unsafe<Record<string, unknown>[]>(
+              sqlStr,
+              encoded,
+              { prepare }
+            );
+            return typeof pending.values === "function"
+              ? pending.values()
+              : pending;
+          }
+        );
+        const rowCount = normalizePostgresRowCount(
+          result.count,
+          result.command,
+          result,
+          resultContext
+        );
+        const rows: unknown[] = result;
+        if (rows.length > 0 && !Array.isArray(rows[0])) {
+          const borrowed = { rows, rowCount };
+          assertNormalizedQueryResult(borrowed, resultContext);
+          return { kind: "borrowed", result: borrowed };
+        }
+        if (!Array.isArray(result.columns)) {
+          if (rows.length === 0) {
+            return { kind: "borrowed", result: { rows, rowCount } };
+          }
+          throw new QueryError(
+            `Driver "${resultContext.provider}" malformed positional rows for "${resultContext.operation}".`,
+            { meta: createNormalizedResultMeta(resultContext) }
+          );
+        }
+        const columns = result.columns.map((column) => column.name);
+        assertPositionalRows(rows, columns, resultContext);
+        return { kind: "positional", rows, columns };
+      }
+    );
+  }
+
+  private static isPositionalCandidate(driver: AnyDriver): boolean {
+    if (!(driver instanceof PostgresDriver)) return false;
+    const state = driver._p;
+    if (
+      hasRowTransform(state.o.options?.transform) ||
+      hasRowTransform(state.s?.options?.transform) ||
+      hasRowTransform(
+        driver.client && !isTransaction(driver.client)
+          ? driver.client.options?.transform
+          : undefined
+      )
+    )
+      return false;
+    const installed = driver.#installed;
+    const { adapter } = driver;
+    const { result } = adapter;
+    return (
+      Object.getPrototypeOf(driver) === PostgresDriver.prototype &&
+      driver._execute === PostgresDriver.#executeEntry &&
+      driver.execute === PostgresDriver.#execute &&
+      driver.executeTypedStatement === PostgresDriver.#typedStatement &&
+      driver.result === undefined &&
+      installed[0] === adapter &&
+      installed[1] === result &&
+      installed[2] === result.parseField &&
+      installed[3] === result.parseRelation &&
+      installed[4] === result.parseResult
+    );
+  }
+
+  /** The adapter and the parsers positional rows are decoded by. */
+  static #surface(driver: PostgresDriver): readonly unknown[] {
+    const { adapter } = driver;
+    const { result } = adapter;
+    return [
+      adapter,
+      result,
+      result.parseField,
+      result.parseRelation,
+      result.parseResult,
+    ];
+  }
+
   protected override transactionOptionSupport(): TransactionOptionSupport {
     return {
       isolationLevel: "post-begin",
       timeout: true,
       maxWait: "unsupported",
-      maxWaitReason:
-        "postgres.js acquires the connection inside client.begin(), which VibORM cannot observe or bound — the wait would be unbounded no matter what maxWait said",
+      maxWaitReason: "postgres.js client.begin() cannot bound maxWait",
     };
   }
 
@@ -400,8 +582,9 @@ export class PostgresDriver extends Driver<
             return callback(tx);
           });
         } catch (error) {
-          if (!entered && this.isConnectionFailure(error))
-            await this.recoverFailedBegin(
+          if (!entered && isPostgresConnectionFailure(this, error))
+            await recoverPostgresBegin(
+              this,
               client,
               error,
               options?.maxWaitMs ?? 5000
@@ -411,71 +594,10 @@ export class PostgresDriver extends Driver<
       },
       callback: fn,
       phases: getExecutionTransactionPhases(context),
-      // The provider transaction primitive already rolls back/discards its
-      // failed session. A transaction does not own this shared pool/database.
       close: async () => undefined,
     });
   }
 
-  private isConnectionFailure(error: unknown): boolean {
-    const failure = normalizeDriverError(error, {
-      driverName: this.driverName,
-      dialect: this.dialect,
-    });
-    return (
-      failure.code === VibORMErrorCode.CONNECTION_FAILED ||
-      failure.code === VibORMErrorCode.CONNECTION_TIMEOUT
-    );
-  }
-
-  private async recoverFailedBegin(
-    client: PostgresClient,
-    primary: unknown,
-    maxWaitMs: number
-  ): Promise<void> {
-    // postgres.js can retain a fatal response across reconnect, rejecting the
-    // next acquisition before dispatch. Drain that startup error with the
-    // driver's own probe, never caller SQL; the callback above has provably
-    // not entered. Not with `reserve()`: where the retained error refuses a
-    // lease, postgres.js loses the connection the lease asked for, and with
-    // `max: 1` every later query waits for ever (seen on Neon's direct
-    // endpoint, where the socket closes before the fatal response is read).
-    // A drain that cannot connect needs no quarantine: a connection failure
-    // before the callback leaves no live session, and the next statement
-    // that connects clears the state.
-    const deadline = Date.now() + maxWaitMs;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      try {
-        await acquireWithMaxWait(
-          async () => {
-            await client.unsafe("SELECT 1");
-          },
-          () => undefined,
-          remaining,
-          { driverName: this.driverName, form: "callback" }
-        );
-        return;
-      } catch (cleanup) {
-        withSuppressedFailure(primary, cleanup);
-        if (!this.isConnectionFailure(cleanup)) break;
-      }
-    }
-  }
-
-  /**
-   * One `reserve()` result — plan §3.5's pinned producer for postgres.js.
-   *
-   * postgres.js exposes no destroy for a reserved connection, so a condemned
-   * session is reset with PostgreSQL's own instrument before it goes back:
-   * `pg_advisory_unlock_all()` releases every advisory lock the session still
-   * holds, which is the exact state that must not survive the release. When
-   * that reset FAILS the session's lock state is unknown, and the shared rule
-   * below is what keeps it out of the pool — the reset's failure is not
-   * swallowed, because a session that may still hold VibORM's migration lock is
-   * not something a caller can be left unaware of.
-   */
   protected override async pinnedSession(): Promise<
     PinnedSessionReservation<PostgresClient | PostgresTransaction>
   > {
@@ -493,27 +615,12 @@ export class PostgresDriver extends Driver<
           lost,
           reset: () => reserved.unsafe("SELECT pg_advisory_unlock_all()"),
           release: () => reserved.release(),
-          // Ownership is the identity this driver settled at construction,
-          // never a later read of the caller's options object: a `client` key
-          // deleted after construction would otherwise make VibORM end a
-          // transport it was handed.
           closeOwnedTransport:
-            client === this.suppliedClient
+            client === this._p.s
               ? undefined
               : async () => {
-                  // Withdrawn BEFORE the close, never after it. `end()` can
-                  // reject — a socket already gone is the ordinary way — and
-                  // withdrawing afterwards left this exact transport installed,
-                  // so the next ordinary query ran on the connection whose
-                  // advisory-lock state is precisely what could not be
-                  // accounted for. The in-flight connect goes with it, because
-                  // `getClient()` answers from it when `client` is null.
                   this.client = null;
                   this.initPromise = null;
-                  // Bounded: an abandoned connection whose socket stopped
-                  // answering never finishes on its own, and `end()` without
-                  // a timeout waits for it. Past the bound postgres.js
-                  // terminates every connection of this transport.
                   await client.end({ timeout: CLEANUP_BOUND_MS / 1000 });
                 },
         }),

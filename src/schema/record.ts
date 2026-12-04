@@ -42,3 +42,29 @@ export function own<T>(
   if (source === undefined || !Object.hasOwn(source, key)) return;
   return source[key];
 }
+
+/** Read the internal state of a model, scalar, or relation. */
+export const stateOf = <T extends { readonly "~": { readonly state: any } }>(
+  x: T
+): T["~"]["state"] => x["~"].state;
+
+/** Append `value` to the array stored under `key` in `map`. */
+export function pushMap<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
+
+/** Get the value for `key` in `map`, inserting `make()` when absent. */
+export function mapGet<K, V>(
+  map: { get(key: K): V | undefined; set(key: K, value: V): unknown },
+  key: K,
+  make: () => V
+): V {
+  let value = map.get(key);
+  if (value === undefined) {
+    value = make();
+    map.set(key, value);
+  }
+  return value;
+}

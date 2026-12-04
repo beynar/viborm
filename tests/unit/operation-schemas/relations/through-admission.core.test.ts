@@ -9,11 +9,11 @@ import { describe, expect, test } from "vitest";
 
 const AT_LEAST_ONE = /at least one truthy/;
 const UNKNOWN_KEY = /Unknown key/;
-const NO_LINK_ROW_ON_A_WALK = /not available on a recurse walk/;
+const NO_LINK_ROW_ON_A_WALK = /not supported on recurse/;
 const NO_FILTER_ON_A_WALK = /cannot filter a recurse walk/;
 const NOT_AN_OBJECT = /must be an object/;
-const MEMBER_COLUMN = /filled from the two rows/;
-const NOT_A_COLUMN = /not a column/;
+const MEMBER_COLUMN = /read-only junction key/;
+const NOT_A_COLUMN = /not a junction column/;
 
 const schema = () => {
   const link = s

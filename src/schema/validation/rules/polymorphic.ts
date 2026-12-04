@@ -12,6 +12,7 @@
 import { sameDecimalDescriptor } from "@validation/primitives/decimal-codec";
 import { isValidSchemaIdentifier } from "../../identifier";
 import { getModelKeyCatalog, type Model } from "../../model";
+import { stateOf } from "../../record";
 import { automaticForeignKeyIndexName } from "../../relation/helpers";
 import {
   type ResolvedJunctionTopology,
@@ -22,7 +23,7 @@ import {
 import type { VariantJunctionOverride } from "../../relation/types";
 import { string } from "../../scalars";
 import type { Scalar } from "../../scalars/base";
-import { thrownAsError } from "../error";
+import { relErr, thrownAsError } from "../error";
 import type { ResolvedVariantRowStorage } from "../relation-resolution";
 import type {
   Schema,
@@ -33,354 +34,195 @@ import { getScalars } from "./model-members";
 
 const PORTABLE_ID_TYPES = new Set(["string", "int", "bigint", "decimal"]);
 
-function issue(
-  code: string,
-  message: string,
-  model: string,
-  relation: string,
-  repair: string
-): SchemaValidationIssue {
-  return { code, message, severity: "error", model, relation, repair };
-}
-
 // =============================================================================
 // SCHEMA-WIDE PHYSICAL NAME RESERVATIONS
 // =============================================================================
 
-/** One resolved row foreign key, as the serializer's index derivation sees it. */
 export interface StoredReferenceFact {
-  readonly owner: Model<any>;
-  readonly fields: readonly string[];
-  /** A unique tuple is already covered and gets no automatic index. */
-  readonly unique: boolean;
+  readonly o: Model<any>;
+  readonly f: readonly string[];
+  readonly u: boolean;
 }
 
-export interface ReservationInput {
-  readonly schema: Schema;
-  readonly ctx: ValidationContext;
-  /** Table and canonical reverse-index name of every resolved ordinary junction. */
-  readonly junctionNames: readonly string[];
-  readonly storedReferences: readonly StoredReferenceFact[];
-}
-
-/**
- * Every physical name the schema already claims, in the spelling the migration
- * serializer emits: table names, declared, raw and generated indexes, primary-key and
- * unique constraint names, automatic foreign-key indexes, and ordinary junction
- * tables with their reverse indexes. A generated variant storage name that lands
- * in this set is refused rather than silently shadowing an existing object.
- */
 export function collectReservedPhysicalNames(
-  input: ReservationInput
-): Set<string> {
-  const reserved = new Set<string>();
-  for (const [candidateName, candidate] of input.schema) {
-    const tableName = candidate["~"].state.tableName ?? candidateName;
-    for (const index of candidate["~"].state.indexes) {
-      reserved.add(
-        index.options.name ?? `${tableName}_${index.fields.join("_")}_idx`
-      );
-    }
-    for (const index of candidate["~"].rawIndexes) {
-      reserved.add(index.name);
-    }
-    const scalars = getScalars(candidate);
-    if (
-      scalars.some(([, scalar]) => scalar["~"].state.isId) ||
-      candidate["~"].state.compoundId
-    ) {
-      reserved.add(`${tableName}_pkey`);
-    }
-    for (const [field, scalar] of scalars) {
-      if (scalar["~"].state.isUnique && !scalar["~"].state.isId) {
-        const column = scalar["~"].state.columnName ?? field;
-        reserved.add(`${tableName}_${column}_key`);
-      }
-    }
-    for (const constraint of Object.keys(
-      candidate["~"].state.compoundUniques ?? {}
-    )) {
-      reserved.add(`${tableName}_${constraint}_key`);
-    }
-    for (const indexName of automaticForeignKeyIndexNames(
-      candidate,
-      tableName,
-      input.storedReferences
-    )) {
-      reserved.add(indexName);
-    }
-  }
-  for (const tableName of input.ctx.tableToModels.keys())
-    reserved.add(tableName);
-  for (const junctionName of input.junctionNames) reserved.add(junctionName);
-  return reserved;
-}
-
-/**
- * The index names the serializer generates for foreign keys that no declared
- * key or index already covers — reserved so a variant member junction cannot
- * claim one of them.
- */
-function automaticForeignKeyIndexNames(
-  model: Model<any>,
-  tableName: string,
+  schema: Schema,
+  ctx: ValidationContext,
+  junctionNames: readonly string[],
   storedReferences: readonly StoredReferenceFact[]
-): readonly string[] {
-  const state = model["~"].state;
-  const columnName = (field: string) =>
-    state.scalars[field]?.["~"].state.columnName ?? field;
-  const primaryKeyColumns = getScalars(model)
-    .filter(([, scalar]) => scalar["~"].state.isId)
-    .map(([field]) => columnName(field));
-  // The FIRST declared compound id, read the way the key catalog reads it: a
-  // second `.id([...])` is representable but F002 refuses it at push, so one
-  // lookup answers and an absent record is simply no compound columns.
-  const compoundIds: Record<string, { entries: Record<string, unknown> }> =
-    state.compoundId ?? {};
-  const [compoundId] = Object.values(compoundIds);
-  if (compoundId) {
-    primaryKeyColumns.push(...Object.keys(compoundId.entries).map(columnName));
-  }
-  const uniqueColumns = getScalars(model)
-    .filter(([, scalar]) => scalar["~"].state.isUnique)
-    .map(([field]) => [columnName(field)]);
-  if (state.compoundUniques) {
-    for (const constraintName of Object.keys(state.compoundUniques)) {
-      const constraint = state.compoundUniques[constraintName];
-      if (constraint?.entries) {
-        uniqueColumns.push(Object.keys(constraint.entries).map(columnName));
+): Set<string> {
+  const reserved = new Set<string>(junctionNames);
+  for (const [candidateName, candidate] of schema) {
+    const state = stateOf(candidate);
+    const tableName = state.tableName ?? candidateName;
+    const col = (f: string) => {
+      const sc = state.scalars[f];
+      return sc ? (stateOf(sc).columnName ?? f) : f;
+    };
+    const pkCols: string[] = [];
+    const covering: string[][] = [pkCols];
+    const emitted = new Set<string>();
+    for (const index of state.indexes) {
+      const idxName =
+        index.options.name ?? `${tableName}_${index.fields.join("_")}_idx`;
+      reserved.add(idxName);
+      emitted.add(idxName);
+      if (!index.options.where) covering.push(index.fields.map(col));
+    }
+    for (const index of candidate["~"].rawIndexes) reserved.add(index.name);
+    let hasPk = Boolean(state.compoundId);
+    for (const [field, scalar] of getScalars(candidate)) {
+      const s = stateOf(scalar);
+      const c = s.columnName ?? field;
+      if (s.isId) {
+        hasPk = true;
+        pkCols.push(c);
+      } else if (s.isUnique) {
+        reserved.add(`${tableName}_${c}_key`);
       }
+      if (s.isUnique) covering.push([c]);
+    }
+    if (hasPk) reserved.add(`${tableName}_pkey`);
+    const [compoundId] = Object.values(
+      (state.compoundId ?? {}) as Record<
+        string,
+        { entries: Record<string, unknown> }
+      >
+    );
+    if (compoundId) pkCols.push(...Object.keys(compoundId.entries).map(col));
+    for (const [name, c] of Object.entries(
+      (state.compoundUniques ?? {}) as Record<
+        string,
+        { entries?: Record<string, unknown> } | undefined
+      >
+    )) {
+      reserved.add(`${tableName}_${name}_key`);
+      if (c?.entries) covering.push(Object.keys(c.entries).map(col));
+    }
+    const own = storedReferences.filter((fact) => fact.o === candidate);
+    for (const fact of own) if (fact.u) covering.push(fact.f.map(col));
+    for (const fact of own) {
+      if (fact.u) continue;
+      const fkCols = fact.f.map(col);
+      if (covering.some((cols) => fkCols.every((c, i) => cols[i] === c)))
+        continue;
+      const name = automaticForeignKeyIndexName(tableName, fkCols, emitted);
+      if (name === undefined) continue;
+      emitted.add(name);
+      reserved.add(name);
     }
   }
-  const declaredIndexes = state.indexes.map((index) => {
-    const declaredName = index.options.name;
-    return {
-      name:
-        typeof declaredName === "string"
-          ? declaredName
-          : `${tableName}_${index.fields.join("_")}_idx`,
-      columns: index.fields.map(columnName),
-      where: index.options.where,
-    };
-  });
-  const own = storedReferences.filter((fact) => fact.owner === model);
-  const coveringColumns = [
-    primaryKeyColumns,
-    ...uniqueColumns,
-    ...own
-      .filter((fact) => fact.unique)
-      .map((fact) => fact.fields.map(columnName)),
-    ...declaredIndexes
-      .filter((index) => !index.where)
-      .map((index) => index.columns),
-  ];
-  const emittedNames = new Set<string>(
-    declaredIndexes.map((index) => index.name)
-  );
-  const automaticNames: string[] = [];
-  for (const fact of own) {
-    if (fact.unique) continue;
-    const foreignKeyColumns = fact.fields.map(columnName);
-    const alreadyIndexed = coveringColumns.some((columns) =>
-      foreignKeyColumns.every(
-        (column, position) => columns[position] === column
-      )
-    );
-    if (alreadyIndexed) continue;
-    const name = automaticForeignKeyIndexName(
-      tableName,
-      foreignKeyColumns,
-      emittedNames
-    );
-    if (name === undefined) continue;
-    emittedNames.add(name);
-    automaticNames.push(name);
-  }
-  return automaticNames;
+  for (const tableName of ctx.tableToModels.keys()) reserved.add(tableName);
+  return reserved;
 }
 
 // =============================================================================
 // ROW-HELD VARIANT STORAGE
 // =============================================================================
 
-export interface VariantRowMemberInput {
-  readonly variant: string;
-  readonly target: Model<any>;
-}
-
-export interface VariantRowStorageInput {
-  readonly modelName: string;
-  readonly ownerTable: string;
-  readonly relationName: string;
-  /** `.optional()` on the carrier — the nullability of both private columns. */
-  readonly optional: boolean;
-  readonly members: readonly VariantRowMemberInput[];
-  /** The owner's own column names; mutated as each carrier claims its pair. */
-  readonly reservedColumns: Set<string>;
-  /** Schema-wide index names; mutated as each carrier claims its index. */
-  readonly reservedIndexes: Set<string>;
-  /** How many carriers in the whole schema generate each poly index name. */
-  readonly indexNameCounts: ReadonlyMap<string, number>;
-}
-
-export interface VariantRowStorageResult {
-  /** Present only when every member resolved and the names are legal. */
-  readonly storage: ResolvedVariantRowStorage | undefined;
-  /** Variant key → the target's single scalar primary-key field. */
-  readonly referencedFields: ReadonlyMap<string, string>;
-  readonly issues: readonly SchemaValidationIssue[];
-}
-
-/**
- * The row-held `(type, id)` pair: one shared private column pair and one
- * composite index for the whole carrier, so every variant must expose the same
- * portable single-scalar identity.
- */
 export function checkVariantRowStorage(
-  input: VariantRowStorageInput
-): VariantRowStorageResult {
-  const { modelName, relationName } = input;
+  modelName: string,
+  ownerTable: string,
+  relationName: string,
+  optional: boolean,
+  members: readonly (readonly [string, Model<any>])[],
+  reservedColumns: Set<string>,
+  reservedIndexes: Set<string>,
+  indexNameCounts: ReadonlyMap<string, number>
+): readonly [
+  ResolvedVariantRowStorage | undefined,
+  ReadonlyMap<string, string>,
+  SchemaValidationIssue[],
+] {
   const issues: SchemaValidationIssue[] = [];
+  const fail = (code: string, msg: string, repair: string) =>
+    issues.push(relErr(code, modelName, relationName, msg, repair));
   const typeColumnName = `${relationName}_type`;
   const idColumnName = `${relationName}_id`;
-  const indexName = `${input.ownerTable}_${relationName}_poly_idx`;
+  const indexName = variantRowIndexName(ownerTable, relationName);
   const namesValid =
-    isValidSchemaIdentifier(typeColumnName) &&
-    isValidSchemaIdentifier(idColumnName) &&
-    isValidSchemaIdentifier(indexName) &&
-    !input.reservedColumns.has(typeColumnName) &&
-    !input.reservedColumns.has(idColumnName) &&
-    !input.reservedIndexes.has(indexName) &&
-    // The prepass counted this exact name for every row carrier, so the entry
-    // is there to read and a second default would be a second owner for it.
-    input.indexNameCounts.get(indexName)! === 1;
+    [typeColumnName, idColumnName, indexName].every(isValidSchemaIdentifier) &&
+    !reservedColumns.has(typeColumnName) &&
+    !reservedColumns.has(idColumnName) &&
+    !reservedIndexes.has(indexName) &&
+    indexNameCounts.get(indexName)! === 1;
   if (!namesValid) {
-    issues.push(
-      issue(
-        "P008",
-        `Variant relation '${relationName}' in '${modelName}' has invalid or colliding generated storage names`,
-        modelName,
-        relationName,
-        `Rename the relation field or .map() the owner table so '${typeColumnName}', '${idColumnName}' and '${indexName}' are free`
-      )
+    fail(
+      "P008",
+      `'${modelName}.${relationName}' storage name invalid/collision`,
+      `Rename '${relationName}' or table`
     );
   }
-  input.reservedColumns.add(typeColumnName);
-  input.reservedColumns.add(idColumnName);
-  input.reservedIndexes.add(indexName);
+  reservedColumns.add(typeColumnName).add(idColumnName);
+  reservedIndexes.add(indexName);
 
   const referencedFields = new Map<string, string>();
-  /**
-   * Every variant's key, with the model that owns it.
-   *
-   * The FIRST is the carrier's own: its scalar types the private id column and
-   * its (model, field) is what that column names as the key whose domain its
-   * values carry. Every variant agrees on both or the carrier is refused — on
-   * the representation below, and on the identifier domain in the derivation,
-   * which is the one pass that can see a domain a variant DERIVES rather than
-   * declares.
-   */
-  const keys: {
-    readonly model: Model<any>;
-    readonly field: string;
-    readonly scalar: Scalar;
-  }[] = [];
-  for (const member of input.members) {
-    const primaryKey = singlePrimaryKey(member.target);
-    if (!primaryKey) {
-      issues.push(
-        issue(
-          "P009",
-          `Variant '${member.variant}' in '${modelName}.${relationName}' requires one scalar primary key`,
-          modelName,
-          relationName,
-          `Give the '${member.variant}' target a single scalar .id() field`
-        )
+  const keys: (readonly [Model<any>, string, Scalar])[] = [];
+  for (const [variant, target] of members) {
+    const pk = singlePrimaryKey(target);
+    if (!pk) {
+      fail(
+        "P009",
+        `Variant '${variant}' of '${modelName}.${relationName}' needs scalar ID`,
+        `Add .id() on '${variant}'`
       );
       continue;
     }
-    referencedFields.set(member.variant, primaryKey.field);
-    keys.push({
-      model: member.target,
-      field: primaryKey.field,
-      scalar: primaryKey.scalar,
-    });
+    referencedFields.set(variant, pk[0]);
+    keys.push([target, pk[0], pk[1]]);
   }
 
-  const carrierKey = keys[0];
+  const head = keys[0];
   const portable =
-    carrierKey !== undefined &&
-    keys.every((key) =>
-      hasCompatibleVariantIdentity(carrierKey.scalar, key.scalar)
-    );
+    head !== undefined &&
+    keys.every((key) => hasCompatibleVariantIdentity(head[2], key[2]));
   if (keys.length > 0 && !portable) {
-    issues.push(
-      issue(
-        "P002",
-        `Variant targets in '${modelName}.${relationName}' require one compatible portable primary-key representation`,
-        modelName,
-        relationName,
-        "Give every variant target the same portable scalar id representation: one shared string, int, or bigint type, or decimal IDs with identical precision and scale"
-      )
+    fail(
+      "P002",
+      `Variants of '${modelName}.${relationName}' need matching IDs`,
+      "Align variant ID types"
     );
   }
 
-  const complete =
-    namesValid && portable && referencedFields.size === input.members.length;
-  const nullable = input.optional;
-  return {
-    storage:
-      complete && carrierKey
-        ? {
-            typeColumn: {
-              name: typeColumnName,
-              scalar: string(),
-              nullable,
-            },
-            idColumn: {
-              name: idColumnName,
-              // The scalar and the pair are ONE key read two ways, never two
-              // answers: the scalar types the column, the pair names the key
-              // whose domain its values carry.
-              scalar: carrierKey.scalar,
-              nullable,
-              reference: { model: carrierKey.model, field: carrierKey.field },
-            },
-            indexName,
-          }
-        : undefined,
+  return [
+    namesValid && portable && referencedFields.size === members.length && head
+      ? {
+          typeColumn: {
+            name: typeColumnName,
+            scalar: string(),
+            nullable: optional,
+          },
+          idColumn: {
+            name: idColumnName,
+            scalar: head[2],
+            nullable: optional,
+            reference: { model: head[0], field: head[1] },
+          },
+          indexName,
+        }
+      : undefined,
     referencedFields,
     issues,
-  };
+  ];
 }
 
 function hasCompatibleVariantIdentity(
   first: Scalar,
   candidate: Scalar
 ): boolean {
-  const firstState = first["~"].state;
-  const candidateState = candidate["~"].state;
+  const fs = stateOf(first);
+  const cs = stateOf(candidate);
   if (
-    !PORTABLE_ID_TYPES.has(candidateState.type) ||
-    candidateState.array === true ||
+    !PORTABLE_ID_TYPES.has(cs.type) ||
+    cs.array === true ||
     candidate["~"].nativeType !== undefined ||
-    candidateState.type !== firstState.type
-  ) {
+    cs.type !== fs.type
+  )
     return false;
-  }
-  // The identifier DOMAIN is part of the representation too, and it is checked
-  // where the DERIVED answer exists — in the identifier-domain derivation, over
-  // the resolved index this rule runs before. A variant key may hold a domain
-  // it never declared (the one-to-one child whose primary key is its parent
-  // foreign key), and comparing declarations here refused those pairs while
-  // admitting two derived domains that differ.
-  if (candidateState.type !== "decimal") return true;
-  const firstDescriptor = firstState.decimal;
-  const candidateDescriptor = candidateState.decimal;
   return (
-    firstDescriptor !== undefined &&
-    candidateDescriptor !== undefined &&
-    sameDecimalDescriptor(candidateDescriptor, firstDescriptor)
+    cs.type !== "decimal" ||
+    (fs.decimal !== undefined &&
+      cs.decimal !== undefined &&
+      sameDecimalDescriptor(cs.decimal, fs.decimal))
   );
 }
 
@@ -394,217 +236,182 @@ export function variantRowIndexName(
 
 function singlePrimaryKey(
   model: Model<any>
-): { readonly field: string; readonly scalar: Scalar } | undefined {
-  if (
-    model["~"].state.compoundId &&
-    Object.keys(model["~"].state.compoundId).length > 0
-  ) {
-    return undefined;
-  }
-  const primaryKeys = getScalars(model).filter(
-    ([, scalar]) => scalar["~"].state.isId
-  );
-  if (primaryKeys.length !== 1) return undefined;
-  const [field, scalar] = primaryKeys[0]!;
-  return { field, scalar };
+): readonly [string, Scalar] | undefined {
+  const cid = stateOf(model).compoundId;
+  if (cid && Object.keys(cid).length > 0) return undefined;
+  const primaryKeys = getScalars(model).filter(([, s]) => stateOf(s).isId);
+  return primaryKeys.length === 1 ? primaryKeys[0] : undefined;
 }
 
 // =============================================================================
 // MEMBER JUNCTION STORAGE
 // =============================================================================
 
-export interface VariantMemberInput {
-  readonly variant: string;
-  readonly target: Model<any>;
-  readonly targetName: string;
-  readonly junction: VariantJunctionOverride | undefined;
-}
+export type VariantMemberInput = readonly [
+  variant: string,
+  target: Model<any>,
+  targetName: string,
+  junction: VariantJunctionOverride | undefined,
+];
 
-export interface VariantMemberJunctionInput {
-  readonly modelName: string;
-  readonly model: Model<any>;
-  readonly ownerTable: string;
-  readonly relationName: string;
-  readonly members: readonly VariantMemberInput[];
-  readonly reservedColumns: ReadonlySet<string>;
-  /** Mutated: a refused member still claims its names, so a later flip cannot collide. */
-  readonly reservedIndexes: Set<string>;
-  /** Schema-wide claim counts, so a member can tell its own claim from a rival's. */
-  readonly memberNameCounts: ReadonlyMap<string, number>;
-}
-
-export interface VariantMemberJunctionResult {
-  readonly topologies: ReadonlyMap<string, ResolvedJunctionTopology>;
-  readonly issues: readonly SchemaValidationIssue[];
-}
-
-/** Per-variant member junctions: one fixed-target junction per variant. */
-export function checkVariantMemberJunctions(
-  input: VariantMemberJunctionInput
-): VariantMemberJunctionResult {
-  const { modelName, relationName } = input;
-  const issues: SchemaValidationIssue[] = [];
-  const topologies = new Map<string, ResolvedJunctionTopology>();
-  const ownerRowKey = getModelKeyCatalog(input.model).rowKey?.fields;
-  if (!ownerRowKey?.length) {
-    issues.push(
-      issue(
-        "P018",
-        `Variant relation '${relationName}' in '${modelName}' requires a complete owner row key for its member junctions`,
-        modelName,
-        relationName,
-        `Declare a primary key on '${modelName}'`
-      )
-    );
-    return { topologies, issues };
-  }
-
-  for (const member of input.members) {
-    const targetRowKey = getModelKeyCatalog(member.target).rowKey?.fields;
-    if (!targetRowKey?.length) {
-      issues.push(
-        issue(
-          "P009",
-          `Variant '${member.variant}' in '${modelName}.${relationName}' requires a complete row key`,
-          modelName,
-          relationName,
-          `Declare a primary key on '${member.targetName}'`
-        )
-      );
-      continue;
-    }
-    const names = resolveVariantMemberNames({
-      ownerTableName: input.ownerTable,
-      ownerModelName: modelName,
-      relationField: relationName,
-      publicType: member.variant,
-      ownerRowKeyIsCompound: ownerRowKey.length > 1,
-      targetRowKeyIsCompound: targetRowKey.length > 1,
-      junction: member.junction,
-    });
-    try {
-      const topology = resolveJunctionTopology({
+function memberNamesAndTopology(
+  model: Model<any>,
+  modelName: string,
+  ownerTable: string,
+  relationName: string,
+  [variant, target, targetName, junction]: VariantMemberInput,
+  ownerRowKey: readonly string[],
+  targetRowKey: readonly string[],
+  pairName: string | undefined
+): readonly [VariantMemberNames, () => ResolvedJunctionTopology] {
+  const names = resolveVariantMemberNames({
+    ownerTableName: ownerTable,
+    ownerModelName: modelName,
+    relationField: relationName,
+    publicType: variant,
+    ownerRowKeyIsCompound: ownerRowKey.length > 1,
+    targetRowKeyIsCompound: targetRowKey.length > 1,
+    junction,
+  });
+  return [
+    names,
+    () =>
+      resolveJunctionTopology({
         table: names.table,
         source: {
-          model: input.model,
+          model,
           modelName,
           rowKey: ownerRowKey,
           token: names.sourceToken,
         },
         target: {
-          model: member.target,
-          modelName: member.targetName,
+          model: target,
+          modelName: targetName,
           rowKey: targetRowKey,
           token: names.targetToken,
         },
-        pairName: `${modelName}.${relationName}.${member.variant}`,
-      });
-      const sourceForeignKey = topology.foreignKeyName("source");
-      const targetForeignKey = topology.foreignKeyName("target");
-      const reverseIndex = topology.reverseIndexName();
-      const uniqueTarget = topology.uniqueTargetName();
-      const collision = [names.table, reverseIndex].find(
-        (physicalName) =>
-          !isValidSchemaIdentifier(physicalName) ||
-          input.reservedColumns.has(physicalName) ||
-          input.reservedIndexes.has(physicalName) ||
-          // Counted for every member the prepass planned, this one included.
-          input.memberNameCounts.get(physicalName)! > 1
-      );
-      // Reserved even when refused: a refused member still claims its physical
-      // names, so an inverse flip elsewhere cannot newly collide a schema that
-      // was already valid.
-      input.reservedIndexes.add(names.table);
-      input.reservedIndexes.add(sourceForeignKey);
-      input.reservedIndexes.add(targetForeignKey);
-      input.reservedIndexes.add(reverseIndex);
-      input.reservedIndexes.add(uniqueTarget);
-      if (collision !== undefined) {
-        issues.push(
-          issue(
-            "P019",
-            `Variant '${member.variant}' in '${modelName}.${relationName}' has an invalid or colliding junction name '${collision}'`,
-            modelName,
-            relationName,
-            `Give this variant an explicit .through({ ${member.variant}: { table, source, target } }) entry`
-          )
-        );
-        continue;
-      }
-      topologies.set(member.variant, topology);
-    } catch (error) {
-      // Every throw on this path is a physical-name refusal: both row keys are
-      // proven non-empty above, and no other guard exists on the member path.
-      input.reservedIndexes.add(names.table);
-      issues.push(
-        issue(
-          "P019",
-          thrownAsError(error).message,
-          modelName,
-          relationName,
-          `Give this variant an explicit .through({ ${member.variant}: { table, source, target } }) entry`
-        )
-      );
-    }
-  }
-  return { topologies, issues };
+        pairName,
+      }),
+  ];
 }
 
-/**
- * The names one member junction WOULD claim — the counting prepass's input, so
- * a member can tell "someone else claims this name" from its own single claim.
- * `undefined` when the member has no complete row key to expand.
- */
-export function planVariantMemberNames(input: {
-  readonly model: Model<any>;
-  readonly modelName: string;
-  readonly ownerTable: string;
-  readonly relationName: string;
-  readonly member: VariantMemberInput;
-}):
-  | { readonly names: VariantMemberNames; readonly claims: readonly string[] }
-  | undefined {
-  const ownerRowKey = getModelKeyCatalog(input.model).rowKey?.fields;
-  const targetRowKey = getModelKeyCatalog(input.member.target).rowKey?.fields;
-  if (!(ownerRowKey?.length && targetRowKey?.length)) return undefined;
-  const names = resolveVariantMemberNames({
-    ownerTableName: input.ownerTable,
-    ownerModelName: input.modelName,
-    relationField: input.relationName,
-    publicType: input.member.variant,
-    ownerRowKeyIsCompound: ownerRowKey.length > 1,
-    targetRowKeyIsCompound: targetRowKey.length > 1,
-    junction: input.member.junction,
-  });
-  try {
-    const topology = resolveJunctionTopology({
-      table: names.table,
-      source: {
-        model: input.model,
-        modelName: input.modelName,
-        rowKey: ownerRowKey,
-        token: names.sourceToken,
-      },
-      target: {
-        model: input.member.target,
-        modelName: input.member.targetName,
-        rowKey: targetRowKey,
-        token: names.targetToken,
-      },
-      pairName: undefined,
-    });
-    return {
-      names,
-      claims: [
+const rowKeyOf = (model: Model<any>) =>
+  getModelKeyCatalog(model).rowKey?.fields;
+
+/** Per-variant member junctions: one fixed-target junction per variant. */
+export function checkVariantMemberJunctions(
+  modelName: string,
+  model: Model<any>,
+  ownerTable: string,
+  relationName: string,
+  members: readonly VariantMemberInput[],
+  reservedColumns: ReadonlySet<string>,
+  reservedIndexes: Set<string>,
+  memberNameCounts: ReadonlyMap<string, number>
+): readonly [
+  ReadonlyMap<string, ResolvedJunctionTopology>,
+  SchemaValidationIssue[],
+] {
+  const issues: SchemaValidationIssue[] = [];
+  const fail = (code: string, msg: string, repair: string) =>
+    issues.push(relErr(code, modelName, relationName, msg, repair));
+  const topologies = new Map<string, ResolvedJunctionTopology>();
+  const ownerRowKey = rowKeyOf(model);
+  if (!ownerRowKey?.length) {
+    fail(
+      "P018",
+      `'${modelName}.${relationName}' needs owner PK`,
+      `Add primary key on '${modelName}'`
+    );
+    return [topologies, issues];
+  }
+
+  for (const member of members) {
+    const [variant, target, targetName] = member;
+    const targetRowKey = rowKeyOf(target);
+    if (!targetRowKey?.length) {
+      fail(
+        "P009",
+        `Variant '${variant}' of '${modelName}.${relationName}' needs PK`,
+        `Add primary key on '${targetName}'`
+      );
+      continue;
+    }
+    const [names, build] = memberNamesAndTopology(
+      model,
+      modelName,
+      ownerTable,
+      relationName,
+      member,
+      ownerRowKey,
+      targetRowKey,
+      `${modelName}.${relationName}.${variant}`
+    );
+    const repair = `Set .through({ ${variant}: { table, source, target } })`;
+    try {
+      const topology = build();
+      const revIdx = topology.reverseIndexName();
+      const collision = [names.table, revIdx].find(
+        (n) =>
+          !isValidSchemaIdentifier(n) ||
+          reservedColumns.has(n) ||
+          reservedIndexes.has(n) ||
+          memberNameCounts.get(n)! > 1
+      );
+      for (const n of [
         names.table,
         topology.foreignKeyName("source"),
         topology.foreignKeyName("target"),
-        topology.reverseIndexName(),
-      ],
-    };
+        revIdx,
+        topology.uniqueTargetName(),
+      ])
+        reservedIndexes.add(n);
+      if (collision !== undefined) {
+        fail(
+          "P019",
+          `Variant '${variant}' of '${modelName}.${relationName}' junction '${collision}' collides or invalid`,
+          repair
+        );
+        continue;
+      }
+      topologies.set(variant, topology);
+    } catch (error) {
+      reservedIndexes.add(names.table);
+      fail("P019", thrownAsError(error).message, repair);
+    }
+  }
+  return [topologies, issues];
+}
+
+export function planVariantMemberNames(
+  model: Model<any>,
+  modelName: string,
+  ownerTable: string,
+  relationName: string,
+  member: VariantMemberInput
+): readonly string[] | undefined {
+  const ownerRowKey = rowKeyOf(model);
+  const targetRowKey = rowKeyOf(member[1]);
+  if (!(ownerRowKey?.length && targetRowKey?.length)) return;
+  const [names, build] = memberNamesAndTopology(
+    model,
+    modelName,
+    ownerTable,
+    relationName,
+    member,
+    ownerRowKey,
+    targetRowKey,
+    undefined
+  );
+  try {
+    const topology = build();
+    return [
+      names.table,
+      topology.foreignKeyName("source"),
+      topology.foreignKeyName("target"),
+      topology.reverseIndexName(),
+    ];
   } catch {
-    // A member whose names cannot even be expanded claims only its table; the
-    // per-member pass reports the refusal.
-    return { names, claims: [names.table] };
+    return [names.table];
   }
 }

@@ -20,7 +20,7 @@ import type {
   NativeTypeDeclaration,
 } from "../native-types";
 
-const booleanBase = v.boolean();
+const booleanBase = /*#__PURE__*/ v.boolean();
 
 export class BooleanScalar<
   State extends ScalarState<"boolean">,

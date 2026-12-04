@@ -120,162 +120,23 @@ type RawExecutor = <T>(
 // SQL QUERIES
 // =============================================================================
 
-export const POSTGRES_MANAGED_TABLE_NAMES_SOURCE = `
-SELECT tables.table_name, tables.table_name AS name, relation.relkind AS relation_kind, relation.relispartition AS is_partition
-FROM information_schema.tables tables
-JOIN pg_catalog.pg_class relation
-  ON relation.relname = tables.table_name
-JOIN pg_catalog.pg_namespace relation_namespace
-  ON relation_namespace.oid = relation.relnamespace
-  AND relation_namespace.nspname = tables.table_schema
-WHERE tables.table_schema = $1
-  AND tables.table_type = 'BASE TABLE'
-  AND NOT EXISTS (
-    SELECT 1
-    FROM pg_catalog.pg_depend dependency
-    JOIN pg_catalog.pg_extension extension
-      ON extension.oid = dependency.refobjid
-    WHERE dependency.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
-      AND dependency.objid = relation.oid
-      AND dependency.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
-      AND dependency.deptype = 'e'
-  )
-`;
-export const POSTGRES_MANAGED_TABLE_NAMES_QUERY = `${POSTGRES_MANAGED_TABLE_NAMES_SOURCE}ORDER BY tables.table_name;
-`;
+const notExtensionTable = (alias: string) =>
+  `AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ${alias}.oid AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass AND d.deptype = 'e')`;
 
-/**
- * Columns, with the type identity the snapshot cannot be built without.
- *
- * The catalog join beside `information_schema.columns` exists for two facts
- * that view cannot give: the server's formatted type (modifiers and array
- * structure) and the extension provenance that proves a non-estate type is a
- * provider object rather than an unknown external one. For an ARRAY column the
- * dependency is looked up on the ELEMENT type (`typcategory = 'A'`), because
- * the array type's own dependency is on its element, not on the extension.
- */
-export const COLUMNS_SOURCE = `
-SELECT
-  c.table_name,
-  c.column_name,
-  c.data_type,
-  c.udt_schema,
-  c.udt_name,
-  c.is_nullable,
-  c.column_default,
-  a.attgenerated AS generated_kind,
-  c.character_maximum_length,
-  c.numeric_precision,
-  c.numeric_scale,
-  pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type,
-  ext.extname AS type_extension,
-  ext_ns.nspname AS type_extension_schema
-FROM information_schema.columns c
-JOIN information_schema.tables t
-  ON c.table_name = t.table_name
-  AND c.table_schema = t.table_schema
-JOIN pg_catalog.pg_class cls
-  ON cls.relname = c.table_name
-JOIN pg_catalog.pg_namespace cls_ns
-  ON cls_ns.oid = cls.relnamespace
-  AND cls_ns.nspname = c.table_schema
-JOIN pg_catalog.pg_attribute a
-  ON a.attrelid = cls.oid
-  AND a.attname = c.column_name
-JOIN pg_catalog.pg_type col_type
-  ON col_type.oid = a.atttypid
-LEFT JOIN pg_catalog.pg_depend dep
-  ON dep.classid = 'pg_catalog.pg_type'::regclass
-  AND dep.objid = CASE
-    WHEN col_type.typcategory = 'A' THEN col_type.typelem
-    ELSE col_type.oid
-  END
-  AND dep.deptype = 'e'
-LEFT JOIN pg_catalog.pg_extension ext
-  ON ext.oid = dep.refobjid
-LEFT JOIN pg_catalog.pg_namespace ext_ns
-  ON ext_ns.oid = ext.extnamespace
-WHERE c.table_schema = $1
-  AND t.table_type = 'BASE TABLE'
-  AND NOT EXISTS (
-    SELECT 1
-    FROM pg_catalog.pg_depend relation_dependency
-    JOIN pg_catalog.pg_extension relation_extension
-      ON relation_extension.oid = relation_dependency.refobjid
-    WHERE relation_dependency.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
-      AND relation_dependency.objid = cls.oid
-      AND relation_dependency.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
-      AND relation_dependency.deptype = 'e'
-  )
-`;
-const COLUMNS_QUERY = `${COLUMNS_SOURCE}ORDER BY c.table_name, c.ordinal_position;
-`;
+export const POSTGRES_MANAGED_TABLE_NAMES_SOURCE = `SELECT tables.table_name,tables.table_name AS name,relation.relkind AS relation_kind,relation.relispartition AS is_partition FROM information_schema.tables tables JOIN pg_catalog.pg_class relation ON relation.relname = tables.table_name JOIN pg_catalog.pg_namespace relation_namespace ON relation_namespace.oid = relation.relnamespace AND relation_namespace.nspname = tables.table_schema WHERE tables.table_schema = $1 AND tables.table_type = 'BASE TABLE' ${notExtensionTable("relation")}`;
+export const POSTGRES_MANAGED_TABLE_NAMES_QUERY = `${POSTGRES_MANAGED_TABLE_NAMES_SOURCE} ORDER BY tables.table_name;`;
 
-export const PRIMARY_KEYS_SOURCE = `
-SELECT
-  tc.table_name,
-  tc.constraint_name,
-  kcu.column_name,
-  kcu.ordinal_position
-FROM information_schema.table_constraints tc
-JOIN information_schema.key_column_usage kcu
-  ON tc.constraint_name = kcu.constraint_name
-  AND tc.table_schema = kcu.table_schema
-WHERE tc.table_schema = $1
-  AND tc.constraint_type = 'PRIMARY KEY'
-`;
-const PRIMARY_KEYS_QUERY = `${PRIMARY_KEYS_SOURCE}ORDER BY tc.table_name, kcu.ordinal_position;
-`;
+export const COLUMNS_SOURCE = `SELECT c.table_name,c.column_name,c.data_type,c.udt_schema,c.udt_name,c.is_nullable,c.column_default,a.attgenerated AS generated_kind,c.character_maximum_length,c.numeric_precision,c.numeric_scale,pg_catalog.format_type(a.atttypid,a.atttypmod) AS formatted_type,ext.extname AS type_extension,ext_ns.nspname AS type_extension_schema FROM information_schema.columns c JOIN information_schema.tables t ON c.table_name = t.table_name AND c.table_schema = t.table_schema JOIN pg_catalog.pg_class cls ON cls.relname = c.table_name JOIN pg_catalog.pg_namespace cls_ns ON cls_ns.oid = cls.relnamespace AND cls_ns.nspname = c.table_schema JOIN pg_catalog.pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name JOIN pg_catalog.pg_type col_type ON col_type.oid = a.atttypid LEFT JOIN pg_catalog.pg_depend dep ON dep.classid = 'pg_catalog.pg_type'::regclass AND dep.objid = CASE WHEN col_type.typcategory = 'A' THEN col_type.typelem ELSE col_type.oid END AND dep.deptype = 'e' LEFT JOIN pg_catalog.pg_extension ext ON ext.oid = dep.refobjid LEFT JOIN pg_catalog.pg_namespace ext_ns ON ext_ns.oid = ext.extnamespace WHERE c.table_schema = $1 AND t.table_type = 'BASE TABLE' ${notExtensionTable("cls")}`;
+const COLUMNS_QUERY = `${COLUMNS_SOURCE} ORDER BY c.table_name,c.ordinal_position;`;
 
-/**
- * Standalone indexes. `conindid` names the index a UNIQUE or PRIMARY KEY
- * constraint owns — those stay in `uniqueConstraints` / `primaryKey`. A
- * foreign key also points `conindid` at the unique index it targets, so the
- * join must not treat that as ownership or a unique-index FK target vanishes
- * from both lists.
- *
- * A materialized view's indexes are read here too (`relkind = 'm'`): a view
- * holds no constraint, so each of them is a standalone index.
- *
- * `nullsNotDistinct` is the SQL that says whether a unique index takes NULLs
- * as equal, which no snapshot models: `ix.indnullsnotdistinct` where the
- * column exists ({@link NULLS_NOT_DISTINCT_QUERY}), `false` before PostgreSQL
- * 15. Never a whole-row read such as `to_jsonb(ix)`: PlanetScale's Neki
- * refuses a catalog relation's row type (0A000).
- */
-export const indexesSource = (nullsNotDistinct: string): string => `
-SELECT
-  t.relname AS table_name,
-  i.relname AS index_name,
-  a.attname AS column_name,
-  ix.indisunique AS is_unique,
-  ix.indisvalid AND ix.indisready AS is_valid,
-  (ix.indexprs IS NOT NULL OR ix.indnkeyatts <> ix.indnatts OR ${nullsNotDistinct}
-   OR EXISTS (SELECT 1 FROM unnest(ix.indoption) AS flags(value) WHERE flags.value <> 0)
-   OR EXISTS (SELECT 1 FROM unnest(ix.indclass) AS classes(oid) JOIN pg_opclass AS opc ON opc.oid=classes.oid WHERE NOT opc.opcdefault)
-   OR EXISTS (SELECT 1 FROM generate_series(0,ix.indnkeyatts-1) AS key(position) LEFT JOIN pg_attribute AS attr ON attr.attrelid=t.oid AND attr.attnum=ix.indkey[key.position] WHERE ix.indcollation[key.position] <> COALESCE(attr.attcollation,0))) AS unsupported_structure,
-  am.amname AS index_type,
-  pg_get_expr(ix.indpred, ix.indrelid) AS filter_condition,
-  pg_catalog.obj_description(ix.indexrelid, 'pg_class') AS index_comment,
-  array_position(ix.indkey, a.attnum) AS ordinal_position
-FROM pg_index ix
-JOIN pg_class t ON t.oid = ix.indrelid
-JOIN pg_class i ON i.oid = ix.indexrelid
-JOIN pg_am am ON am.oid = i.relam
-JOIN pg_namespace n ON n.oid = t.relnamespace
-LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
-LEFT JOIN pg_constraint c
-  ON c.conindid = ix.indexrelid
- AND c.contype IN ('u', 'p')
-WHERE n.nspname = $1
-  AND NOT ix.indisprimary
-  AND c.oid IS NULL
-  AND t.relkind IN ('r', 'm')
-`;
-const INDEXES_ORDER = `ORDER BY t.relname, i.relname, array_position(ix.indkey, a.attnum);
-`;
+export const PRIMARY_KEYS_SOURCE = `SELECT tc.table_name,tc.constraint_name,kcu.column_name,kcu.ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.table_schema = $1 AND tc.constraint_type = 'PRIMARY KEY'`;
+const PRIMARY_KEYS_QUERY = `${PRIMARY_KEYS_SOURCE} ORDER BY tc.table_name,kcu.ordinal_position;`;
 
-/** Whether this server's `pg_index` has `indnullsnotdistinct` (PostgreSQL 15+). */
+export const indexesSource = (nullsNotDistinct: string): string =>
+  `SELECT t.relname AS table_name,i.relname AS index_name,a.attname AS column_name,ix.indisunique AS is_unique,ix.indisvalid AND ix.indisready AS is_valid,(ix.indexprs IS NOT NULL OR ix.indnkeyatts <> ix.indnatts OR ${nullsNotDistinct} OR EXISTS (SELECT 1 FROM unnest(ix.indoption) AS flags(value) WHERE flags.value <> 0) OR EXISTS (SELECT 1 FROM unnest(ix.indclass) AS classes(oid) JOIN pg_opclass AS opc ON opc.oid=classes.oid WHERE NOT opc.opcdefault) OR EXISTS (SELECT 1 FROM generate_series(0,ix.indnkeyatts-1) AS key(position) LEFT JOIN pg_attribute AS attr ON attr.attrelid=t.oid AND attr.attnum=ix.indkey[key.position] WHERE ix.indcollation[key.position] <> COALESCE(attr.attcollation,0))) AS unsupported_structure,am.amname AS index_type,pg_get_expr(ix.indpred,ix.indrelid) AS filter_condition,pg_catalog.obj_description(ix.indexrelid,'pg_class') AS index_comment,array_position(ix.indkey,a.attnum) AS ordinal_position FROM pg_index ix JOIN pg_class t ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam JOIN pg_namespace n ON n.oid = t.relnamespace LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) LEFT JOIN pg_constraint c ON c.conindid = ix.indexrelid AND c.contype IN ('u','p') WHERE n.nspname = $1 AND NOT ix.indisprimary AND c.oid IS NULL AND t.relkind IN ('r','m')`;
+const INDEXES_ORDER =
+  " ORDER BY t.relname,i.relname,array_position(ix.indkey,a.attnum);";
+
 export const NULLS_NOT_DISTINCT_QUERY = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'pg_catalog.pg_index'::pg_catalog.regclass AND attname = 'indnullsnotdistinct' AND NOT attisdropped) AS present`;
 
 /**
@@ -290,166 +151,26 @@ export const NULLS_NOT_DISTINCT_QUERY = `SELECT EXISTS (SELECT 1 FROM pg_catalog
  * silently dropped — `CROSS_SCHEMA_FOREIGN_KEYS_QUERY` inventories both
  * directions and refuses the whole run before this snapshot is published.
  */
-export const FOREIGN_KEYS_SOURCE = `
-SELECT
-  owner.relname AS table_name,
-  con.conname AS constraint_name,
-  local_att.attname AS column_name,
-  referenced.relname AS foreign_table_name,
-  referenced_att.attname AS foreign_column_name,
-  CASE con.confdeltype
-    WHEN 'c' THEN 'CASCADE'
-    WHEN 'n' THEN 'SET NULL'
-    WHEN 'r' THEN 'RESTRICT'
-    WHEN 'd' THEN 'SET DEFAULT'
-    ELSE 'NO ACTION'
-  END AS delete_rule,
-  CASE con.confupdtype
-    WHEN 'c' THEN 'CASCADE'
-    WHEN 'n' THEN 'SET NULL'
-    WHEN 'r' THEN 'RESTRICT'
-    WHEN 'd' THEN 'SET DEFAULT'
-    ELSE 'NO ACTION'
-  END AS update_rule,
-  local.ordinality AS ordinal_position
-FROM pg_catalog.pg_constraint con
-JOIN pg_catalog.pg_class owner ON owner.oid = con.conrelid
-JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid = owner.relnamespace
-JOIN pg_catalog.pg_class referenced ON referenced.oid = con.confrelid
-JOIN pg_catalog.pg_namespace referenced_ns ON referenced_ns.oid = referenced.relnamespace
-JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS local(attnum, ordinality) ON TRUE
-JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS referenced_col(attnum, ordinality)
-  ON referenced_col.ordinality = local.ordinality
-JOIN pg_catalog.pg_attribute local_att
-  ON local_att.attrelid = owner.oid AND local_att.attnum = local.attnum
-JOIN pg_catalog.pg_attribute referenced_att
-  ON referenced_att.attrelid = referenced.oid
-  AND referenced_att.attnum = referenced_col.attnum
-WHERE con.contype = 'f'
-  AND owner_ns.nspname = $1
-  AND referenced_ns.nspname = $1
-`;
-const FOREIGN_KEYS_QUERY = `${FOREIGN_KEYS_SOURCE}ORDER BY owner.relname, con.conname, local.ordinality;
-`;
+const fkActionCase = (col: string) =>
+  `CASE ${col} WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'r' THEN 'RESTRICT' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END`;
 
-/**
- * Every foreign key with exactly ONE side in the selected schema.
- *
- * `pg_constraint` is joined to its owning and referenced relations through both
- * `pg_class`/`pg_namespace` pairs, so an INBOUND key — owned by a foreign
- * schema, pointing at an estate table — is found as readily as an outbound one.
- * The exclusive-or in the predicate is the whole test: a key with both sides in
- * the schema is ordinary, a key with neither belongs to somebody else.
- */
-export const CROSS_SCHEMA_FOREIGN_KEYS_SOURCE = `
-SELECT
-  con.conname AS constraint_name,
-  owner_ns.nspname AS owning_schema,
-  owner.relname AS owning_table,
-  referenced_ns.nspname AS referenced_schema,
-  referenced.relname AS referenced_table
-FROM pg_catalog.pg_constraint con
-JOIN pg_catalog.pg_class owner ON owner.oid = con.conrelid
-JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid = owner.relnamespace
-JOIN pg_catalog.pg_class referenced ON referenced.oid = con.confrelid
-JOIN pg_catalog.pg_namespace referenced_ns ON referenced_ns.oid = referenced.relnamespace
-WHERE con.contype = 'f'
-  AND (owner_ns.nspname = $1) <> (referenced_ns.nspname = $1)
-`;
-const CROSS_SCHEMA_FOREIGN_KEYS_QUERY = `${CROSS_SCHEMA_FOREIGN_KEYS_SOURCE}ORDER BY owner_ns.nspname, owner.relname, con.conname;
-`;
+export const FOREIGN_KEYS_SOURCE = `SELECT owner.relname AS table_name,con.conname AS constraint_name,local_att.attname AS column_name,referenced.relname AS foreign_table_name,referenced_att.attname AS foreign_column_name,${fkActionCase("con.confdeltype")} AS delete_rule,${fkActionCase("con.confupdtype")} AS update_rule,local.ordinality AS ordinal_position FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class owner ON owner.oid = con.conrelid JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid = owner.relnamespace JOIN pg_catalog.pg_class referenced ON referenced.oid = con.confrelid JOIN pg_catalog.pg_namespace referenced_ns ON referenced_ns.oid = referenced.relnamespace JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS local(attnum,ordinality) ON TRUE JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS referenced_col(attnum,ordinality) ON referenced_col.ordinality = local.ordinality JOIN pg_catalog.pg_attribute local_att ON local_att.attrelid = owner.oid AND local_att.attnum = local.attnum JOIN pg_catalog.pg_attribute referenced_att ON referenced_att.attrelid = referenced.oid AND referenced_att.attnum = referenced_col.attnum WHERE con.contype = 'f' AND owner_ns.nspname = $1 AND referenced_ns.nspname = $1`;
+const FOREIGN_KEYS_QUERY = `${FOREIGN_KEYS_SOURCE} ORDER BY owner.relname,con.conname,local.ordinality;`;
 
-export const UNIQUE_CONSTRAINTS_SOURCE = `
-SELECT
-  tc.table_name,
-  tc.constraint_name,
-  kcu.column_name,
-  kcu.ordinal_position
-FROM information_schema.table_constraints tc
-JOIN information_schema.key_column_usage kcu
-  ON tc.constraint_name = kcu.constraint_name
-  AND tc.table_schema = kcu.table_schema
-WHERE tc.table_schema = $1
-  AND tc.constraint_type = 'UNIQUE'
-`;
-const UNIQUE_CONSTRAINTS_QUERY = `${UNIQUE_CONSTRAINTS_SOURCE}ORDER BY tc.table_name, tc.constraint_name, kcu.ordinal_position;
-`;
+export const CROSS_SCHEMA_FOREIGN_KEYS_SOURCE = `SELECT con.conname AS constraint_name,owner_ns.nspname AS owning_schema,owner.relname AS owning_table,referenced_ns.nspname AS referenced_schema,referenced.relname AS referenced_table FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class owner ON owner.oid = con.conrelid JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid = owner.relnamespace JOIN pg_catalog.pg_class referenced ON referenced.oid = con.confrelid JOIN pg_catalog.pg_namespace referenced_ns ON referenced_ns.oid = referenced.relnamespace WHERE con.contype = 'f' AND (owner_ns.nspname = $1) <> (referenced_ns.nspname = $1)`;
+const CROSS_SCHEMA_FOREIGN_KEYS_QUERY = `${CROSS_SCHEMA_FOREIGN_KEYS_SOURCE} ORDER BY owner_ns.nspname,owner.relname,con.conname;`;
 
-export const ENUMS_SOURCE = `
-SELECT
-  t.typname AS enum_name,
-  e.enumlabel AS enum_value,
-  e.enumsortorder AS sort_order
-FROM pg_type t
-JOIN pg_enum e ON t.oid = e.enumtypid
-JOIN pg_namespace n ON n.oid = t.typnamespace
-WHERE n.nspname = $1
-`;
-const ENUMS_QUERY = `${ENUMS_SOURCE}ORDER BY t.typname, e.enumsortorder;
-`;
+export const UNIQUE_CONSTRAINTS_SOURCE = `SELECT tc.table_name,tc.constraint_name,kcu.column_name,kcu.ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.table_schema = $1 AND tc.constraint_type = 'UNIQUE'`;
+const UNIQUE_CONSTRAINTS_QUERY = `${UNIQUE_CONSTRAINTS_SOURCE} ORDER BY tc.table_name,tc.constraint_name,kcu.ordinal_position;`;
 
-/**
- * The namespace's views, materialized or not, each with its definition as
- * `pg_get_viewdef` deparses it: a materialized view's ends with the marker
- * as an ordinary view's does (measured on PostgreSQL 18 and PGlite).
- */
-export const VIEWS_SOURCE = `
-SELECT rel.oid AS view_oid, rel.relname::text AS view_name, rel.relkind = 'm' AS materialized, pg_catalog.pg_get_viewdef(rel.oid) AS definition
-FROM pg_catalog.pg_class rel
-JOIN pg_catalog.pg_namespace rel_namespace ON rel_namespace.oid = rel.relnamespace
-WHERE rel_namespace.nspname = $1
-  AND rel.relkind IN ('v', 'm')
-`;
-/**
- * The views and, as JSON text, the relations of the namespace each one's rule
- * depends on: what a drop under RESTRICT must come after. Then, `stored`, each
- * table whose comment may be a view's marker, its comment as its definition:
- * a table that holds a view kept by triggers (`.materialized({ refresh:
- * "auto" })`), read in the same statement.
- */
-const VIEWS_QUERY = `SELECT v.view_name, v.materialized, v.definition, false AS stored, coalesce((
-  SELECT json_agg(DISTINCT read_rel.relname::text)
-  FROM pg_catalog.pg_rewrite rw
-  JOIN pg_catalog.pg_depend dep
-    ON dep.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass
-    AND dep.objid = rw.oid
-    AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-  JOIN pg_catalog.pg_class read_rel ON read_rel.oid = dep.refobjid
-  JOIN pg_catalog.pg_namespace read_namespace ON read_namespace.oid = read_rel.relnamespace
-  WHERE rw.ev_class = v.view_oid
-    AND read_rel.oid <> v.view_oid
-    AND read_namespace.nspname = $1
-)::text, '[]') AS depends_on
-FROM (${VIEWS_SOURCE}) v
-UNION ALL
-SELECT c.relname::text, false, pg_catalog.obj_description(c.oid, 'pg_class'), true, '[]'
-FROM pg_catalog.pg_class c
-JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = $1 AND c.relkind = 'r'
-  AND pg_catalog.obj_description(c.oid, 'pg_class') LIKE 'viborm_view_%'
-UNION ALL
-SELECT ''::text, false, NULL, true, '[]'
-WHERE EXISTS (
-  SELECT 1 FROM pg_catalog.pg_proc p
-  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-  WHERE n.nspname = $1
-    AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid, 'pg_proc') LIKE 'viborm_view_%')
-)
-ORDER BY 1;
-`;
+export const ENUMS_SOURCE =
+  "SELECT t.typname AS enum_name,e.enumlabel AS enum_value,e.enumsortorder AS sort_order FROM pg_type t JOIN pg_enum e ON t.oid = e.enumtypid JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1";
+const ENUMS_QUERY = `${ENUMS_SOURCE} ORDER BY t.typname,e.enumsortorder;`;
 
-/**
- * The namespace's functions whose body carries a view's marker, each with
- * every trigger that calls it: what keeps a view kept by triggers current.
- */
-const AUTO_KEEPERS_QUERY = `SELECT p.proname::text AS function_name, p.prosrc || coalesce(' ' || pg_catalog.obj_description(p.oid, 'pg_proc'), '') AS source, t.tgname::text AS trigger_name, c.relname::text AS table_name, t.tgenabled::text AS trigger_enabled
-FROM pg_catalog.pg_proc p
-JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-LEFT JOIN pg_catalog.pg_trigger t ON t.tgfoid = p.oid AND NOT t.tgisinternal
-LEFT JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
-WHERE n.nspname = $1 AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid, 'pg_proc') LIKE 'viborm_view_%')
-ORDER BY p.proname, t.tgname;
-`;
+export const VIEWS_SOURCE = `SELECT rel.oid AS view_oid,rel.relname::text AS view_name,rel.relkind = 'm' AS materialized,pg_catalog.pg_get_viewdef(rel.oid) AS definition FROM pg_catalog.pg_class rel JOIN pg_catalog.pg_namespace rel_namespace ON rel_namespace.oid = rel.relnamespace WHERE rel_namespace.nspname = $1 AND rel.relkind IN ('v','m')`;
+const VIEWS_QUERY = `SELECT v.view_name,v.materialized,v.definition,false AS stored,coalesce((SELECT json_agg(DISTINCT read_rel.relname::text) FROM pg_catalog.pg_rewrite rw JOIN pg_catalog.pg_depend dep ON dep.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND dep.objid = rw.oid AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass JOIN pg_catalog.pg_class read_rel ON read_rel.oid = dep.refobjid JOIN pg_catalog.pg_namespace read_namespace ON read_namespace.oid = read_rel.relnamespace WHERE rw.ev_class = v.view_oid AND read_rel.oid <> v.view_oid AND read_namespace.nspname = $1)::text,'[]') AS depends_on FROM (${VIEWS_SOURCE}) v UNION ALL SELECT c.relname::text,false,pg_catalog.obj_description(c.oid,'pg_class'),true,'[]' FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'r' AND pg_catalog.obj_description(c.oid,'pg_class') LIKE 'viborm_view_%' UNION ALL SELECT ''::text,false,NULL,true,'[]' WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1 AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid,'pg_proc') LIKE 'viborm_view_%')) ORDER BY 1;`;
+
+const AUTO_KEEPERS_QUERY = `SELECT p.proname::text AS function_name,p.prosrc || coalesce(' ' || pg_catalog.obj_description(p.oid,'pg_proc'),'') AS source,t.tgname::text AS trigger_name,c.relname::text AS table_name,t.tgenabled::text AS trigger_enabled FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace LEFT JOIN pg_catalog.pg_trigger t ON t.tgfoid = p.oid AND NOT t.tgisinternal LEFT JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid WHERE n.nspname = $1 AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid,'pg_proc') LIKE 'viborm_view_%') ORDER BY p.proname,t.tgname;`;
 
 // =============================================================================
 // HELPER FUNCTIONS
@@ -492,8 +213,7 @@ function refuseUnrepresentableType(
   scope: PostgresIntrospectionScope
 ): never {
   throw new MigrationError(
-    `Column "${col.table_name}"."${col.column_name}" has type "${col.udt_schema}"."${baseTypeName(col.udt_name)}", which lives in another schema and no installed extension owns it. ` +
-      `VibORM manages one schema ("${scope.namespace}") and cannot represent that type in a snapshot or regenerate it as DDL.`,
+    `Column "${col.table_name}"."${col.column_name}" uses external type "${col.udt_schema}"."${baseTypeName(col.udt_name)}" outside "${scope.namespace}".`,
     VibORMErrorCode.FEATURE_NOT_SUPPORTED,
     {
       meta: {
@@ -538,8 +258,7 @@ function formatColumnType(
     !scope.admittedExtensionTypes.has(extensionType)
   ) {
     throw new MigrationError(
-      `Column "${col.table_name}"."${col.column_name}" uses PostGIS ${extensionType}, but this PostgreSQL adapter has no GeoPoint protocol. ` +
-        "Migration introspection refuses to erase its subtype and SRID into a bare extension type; construct the driver with `postgis: true` or use a client that does not manage this estate.",
+      `Column "${col.table_name}"."${col.column_name}" uses PostGIS ${extensionType}; construct the driver with postgis: true.`,
       VibORMErrorCode.DRIVER_NOT_SUPPORTED,
       {
         meta: {
@@ -625,7 +344,7 @@ function requireDecimalDomain(
   const descriptor = readStoredDecimalDescriptor(precision, scale, "pg");
   if (descriptor !== undefined) return descriptor;
   throw new MigrationError(
-    `PostgreSQL reported column "${col.table_name}"."${col.column_name}" as NUMERIC(${String(precision)},${String(scale)}), outside VibORM's fixed-decimal domain. Migration introspection is refused rather than publishing an invalid descriptor.`,
+    `Column "${col.table_name}"."${col.column_name}" has NUMERIC(${String(precision)},${String(scale)}) outside VibORM's fixed-decimal domain.`,
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     {
       meta: {
@@ -781,15 +500,9 @@ function assertNoCrossSchemaForeignKeys(
 
   const direction = first.owning_schema === scope.namespace ? "out of" : "into";
   throw new MigrationError(
-    `Foreign key "${first.constraint_name}" points ${direction} the migration estate: ` +
-      `"${first.owning_schema}"."${first.owning_table}" references "${first.referenced_schema}"."${first.referenced_table}". ` +
-      `VibORM manages one schema ("${scope.namespace}") per estate, so a constraint with one side outside it is an unsupported migration topology` +
-      (crossing.length > 1 ? ` (${crossing.length} such constraints).` : "."),
+    `FK "${first.constraint_name}" crosses ${direction} schema "${scope.namespace}" ("${first.owning_schema}"."${first.owning_table}" -> "${first.referenced_schema}"."${first.referenced_table}")${crossing.length > 1 ? ` (${crossing.length} total)` : ""}.`,
     VibORMErrorCode.FEATURE_NOT_SUPPORTED,
     {
-      // Both schemas are in the message: the metadata allowlist admits no
-      // namespace key, and a refusal that cannot say which boundary was
-      // crossed is not actionable.
       meta: {
         constraint: first.constraint_name,
         table: first.owning_table,
@@ -924,7 +637,7 @@ export async function introspectPostgresSchema(
       (table.relation_kind === "p" || table.is_partition === true)
     )
       throw new MigrationError(
-        `PostgreSQL table "${tableName}" is partitioned or a partition. Synchronization refuses before effects because its physical definition cannot be represented.`,
+        `Unsupported partitioned table "${tableName}".`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         { meta: { table: tableName, feature: "partitioned table" } }
       );
@@ -934,7 +647,7 @@ export async function introspectPostgresSchema(
     );
     if (selected && generated)
       throw new MigrationError(
-        `PostgreSQL column "${tableName}.${generated.column_name}" is generated. Synchronization refuses before effects because its expression cannot be represented.`,
+        `Unsupported generated column "${tableName}.${generated.column_name}".`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
         {
           meta: {
@@ -948,22 +661,15 @@ export async function introspectPostgresSchema(
     // Build columns
     const columns = (columnsByTable.get(tableName) || []).map((col) => ({
       name: col.column_name,
-      type:
-        scope.tables !== undefined && !scope.tables.includes(tableName)
-          ? col.udt_name.startsWith("_")
-            ? `${baseTypeName(col.udt_name)}[]`
-            : col.udt_name
-          : formatColumnType(col, scope),
+      type: selected
+        ? formatColumnType(col, scope)
+        : col.udt_name.startsWith("_")
+          ? `${baseTypeName(col.udt_name)}[]`
+          : col.udt_name,
       nullable: col.is_nullable === "YES",
-      default:
-        scope.tables !== undefined && !scope.tables.includes(tableName)
-          ? undefined
-          : cleanDefault(col, scope, managedEnums),
+      default: selected ? cleanDefault(col, scope, managedEnums) : undefined,
       autoIncrement: isAutoIncrement(col.column_default),
-      decimal:
-        scope.tables !== undefined && !scope.tables.includes(tableName)
-          ? undefined
-          : readDecimalDomain(col),
+      decimal: selected ? readDecimalDomain(col) : undefined,
     }));
 
     // Build primary key
@@ -1115,6 +821,8 @@ export async function introspectPostgresSchema(
  * relation the scope `manages`, an index this declaration cannot represent is
  * refused, and an INVALID one too; elsewhere it is left out.
  */
+const SUPPORTED_INDEX_METHODS = ["btree", "hash", "gin", "gist"] as const;
+
 function readIndexes(
   relation: string,
   rows: Map<string, PgIndexRow[]> | undefined,
@@ -1126,44 +834,29 @@ function readIndexes(
     indexCols.sort((a, b) => a.ordinal_position - b.ordinal_position);
     const firstCol = indexCols[0];
     if (!firstCol) continue;
-    const method = firstCol.index_type;
-    // `=== false` is not fail-open: is_valid is a NOT NULL boolean, and
-    // a transport returning non-booleans fails unsupported_structure.
+    const method = SUPPORTED_INDEX_METHODS.find(
+      (candidate) => candidate === firstCol.index_type
+    );
     if (managed && firstCol.is_valid === false) {
       throw new MigrationError(
-        `PostgreSQL index "${relation}.${indexName}" is INVALID: a CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY build of it was interrupted or is still running, and PostgreSQL never reads through it. status() lists it; resolve() repairs it when the unfinished migration attempt's own CONCURRENTLY statement named it, otherwise drop it with DROP INDEX CONCURRENTLY or rebuild it with REINDEX INDEX CONCURRENTLY.`,
+        `PostgreSQL index "${relation}.${indexName}" is INVALID; resolve(), DROP INDEX CONCURRENTLY, or REINDEX.`,
         VibORMErrorCode.MIGRATION_INVALID_INDEX,
         { meta: { table: relation, indexName } }
       );
     }
-    // A raw index is its marker: whatever its method or structure, it
-    // is the text the marker's hash names.
     const raw = readPostgresRawIndex(firstCol.index_comment, indexName);
     if (raw) {
       indexes.push(raw);
       continue;
     }
-    if (
-      managed &&
-      (firstCol.unsupported_structure !== false ||
-        (method !== "btree" &&
-          method !== "hash" &&
-          method !== "gin" &&
-          method !== "gist"))
-    ) {
+    if (managed && (firstCol.unsupported_structure !== false || !method)) {
       throw new MigrationError(
-        `PostgreSQL index "${relation}.${indexName}" has physical method/order/expression/include/opclass/collation semantics that this index declaration cannot represent. Synchronization refuses before effects and preserves the index. ${view ? "A view takes no .rawIndex(), so VibORM's materialized view cannot keep this index: drop it." : "Declare it with .rawIndex() (drop this hand-made copy first: only an index VibORM created carries the marker it recognizes), or manage its table outside this synchronization scope."}`,
+        `Unsupported PostgreSQL index "${relation}.${indexName}". ${view ? "Drop it." : "Use .rawIndex() or exclude table."}`,
         VibORMErrorCode.FEATURE_NOT_SUPPORTED,
         { meta: { table: relation, indexName } }
       );
     }
-    if (
-      method !== "btree" &&
-      method !== "hash" &&
-      method !== "gin" &&
-      method !== "gist"
-    )
-      continue;
+    if (!method) continue;
     if (indexCols.some((column) => column.column_name === null)) continue;
     indexes.push({
       name: indexName,

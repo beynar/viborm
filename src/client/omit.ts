@@ -148,7 +148,7 @@ export const createClientOmitResolver = <S extends Record<string, AnyModel>>(
     for (const field of Object.keys(entry)) {
       if (!projectable.has(field)) {
         throw new VibORMError(
-          `Client 'omit' names field '${field}' on model '${key}', which is not a readable scalar of that model.`,
+          `Client 'omit' field '${key}.${field}' is not a readable scalar.`,
           VibORMErrorCode.INVALID_INPUT,
           { meta: { model: key, field } }
         );
@@ -167,44 +167,25 @@ export const createClientOmitResolver = <S extends Record<string, AnyModel>>(
  * and a client default must never be what flips a return shape. Its nested
  * nodes are covered anyway — a bulk write projects scalars only.
  */
-export const PROJECTING_OPERATIONS: ReadonlySet<string> = new Set([
-  "findFirst",
-  "findFirstOrThrow",
-  "findMany",
-  "findUnique",
-  "findUniqueOrThrow",
-  "create",
-  "update",
-  "upsert",
-  "delete",
-]);
+export const PROJECTING_OPERATIONS: ReadonlySet<string> = new Set(
+  "findFirst findFirstOrThrow findMany findUnique findUniqueOrThrow create update upsert delete".split(
+    " "
+  )
+);
 
-/** A bulk write already carrying a projection: the caller opted into rows. */
-const bulkWriteProjects = (
-  operation: string,
-  args: Record<string, unknown>
-): boolean =>
-  (operation === "createMany" ||
-    operation === "updateMany" ||
-    operation === "deleteMany") &&
-  args.omit !== undefined;
-
-/**
- * Rewrite one payload so every projecting node carries the client defaults.
- * Returns the SAME object when nothing changed, so an unaffected query is not
- * copied.
- */
 export const applyClientOmit = (
   model: AnyModel,
   operation: Operations | string,
   args: Record<string, unknown>,
   resolve: ClientOmitResolver
-): Record<string, unknown> => {
-  const projects =
-    PROJECTING_OPERATIONS.has(operation) || bulkWriteProjects(operation, args);
-  if (!projects) return args;
-  return rewriteNode(model, args, resolve);
-};
+): Record<string, unknown> =>
+  PROJECTING_OPERATIONS.has(operation) ||
+  ((operation === "createMany" ||
+    operation === "updateMany" ||
+    operation === "deleteMany") &&
+    args.omit !== undefined)
+    ? rewriteNode(model, args, resolve)
+    : args;
 
 /**
  * One node of the projection tree. `select` present means the caller stated the
@@ -228,37 +209,25 @@ const rewriteNode = (
     : includeValue;
 
   const defaults = hasSelect ? undefined : resolve.omit(model);
-  const nextOmit = defaults ? mergeOmit(defaults, node.omit) : node.omit;
+  const nextOmit = defaults
+    ? isPlainRecord(node.omit)
+      ? { ...defaults, ...node.omit }
+      : { ...defaults }
+    : node.omit;
 
   if (
     nextSelect === selectValue &&
     nextInclude === includeValue &&
     nextOmit === node.omit
-  ) {
+  )
     return node;
-  }
 
-  const next: Record<string, unknown> = { ...node };
-  if (nextSelect !== selectValue) next.select = nextSelect;
-  if (nextInclude !== includeValue) next.include = nextInclude;
-  if (nextOmit !== node.omit) next.omit = nextOmit;
-  return next;
-};
-
-/**
- * The client defaults with the caller's own `omit` layered on top, per field —
- * so `{ passwordHash: false }` re-includes exactly one globally hidden column
- * and leaves the rest hidden. Returns the caller's value untouched when it
- * already overrides every default (nothing to add).
- */
-const mergeOmit = (
-  defaults: Record<string, boolean>,
-  local: unknown
-): Record<string, unknown> => {
-  if (!isPlainRecord(local)) return { ...defaults };
-  const merged: Record<string, unknown> = { ...defaults };
-  for (const field of Object.keys(local)) merged[field] = local[field];
-  return merged;
+  return {
+    ...node,
+    ...(nextSelect !== selectValue && { select: nextSelect }),
+    ...(nextInclude !== includeValue && { include: nextInclude }),
+    ...(nextOmit !== node.omit && { omit: nextOmit }),
+  };
 };
 
 /**
@@ -314,36 +283,23 @@ const rewriteRelationMap = (
     if (!resolved) continue;
     const value = map[key];
 
-    // ONE index, split here by the settled EDGE: a direct variant carrier spans
-    // several targets and projects a tagged envelope; every other slot — an
-    // ordinary pair, or a bound inverse view of one carrier member — reaches
-    // exactly one model.
     const carrier = directVariantCarrier(resolved);
+    let rewritten: unknown = value;
     if (carrier) {
-      const rewritten = rewriteVariantCarrier(carrier, value, resolve);
-      if (rewritten !== value) {
-        next[key] = rewritten;
-        changed = true;
+      rewritten = rewriteVariantCarrier(carrier, value, resolve);
+    } else {
+      const target = slotTarget(resolved);
+      if (value === true) {
+        const defaults = resolve.omit(target);
+        if (defaults) rewritten = { omit: { ...defaults } };
+      } else if (isPlainRecord(value)) {
+        rewritten = rewriteLinkRow(
+          resolved,
+          rewriteNode(target, value, resolve),
+          resolve
+        );
       }
-      continue;
     }
-
-    const target = slotTarget(resolved);
-
-    if (value === true) {
-      const defaults = resolve.omit(target);
-      if (!defaults) continue;
-      next[key] = { omit: { ...defaults } };
-      changed = true;
-      continue;
-    }
-    if (!isPlainRecord(value)) continue;
-
-    const rewritten = rewriteLinkRow(
-      resolved,
-      rewriteNode(target, value, resolve),
-      resolve
-    );
     if (rewritten !== value) {
       next[key] = rewritten;
       changed = true;

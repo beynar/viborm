@@ -166,7 +166,7 @@ describe("migration graph command boundaries", () => {
     expect(() => resolveStateSelector(multipleLeaves, undefined)).toThrowError(
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_PATH_REQUIRED,
-        message: expect.stringContaining("choose the target with --to"),
+        message: expect.stringContaining("specify --to"),
       })
     );
     expect(() =>
@@ -180,7 +180,7 @@ describe("migration graph command boundaries", () => {
     expect(() => resolveStateSelector(graph, { prefix: "" })).toThrowError(
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_PATH_REQUIRED,
-        message: expect.stringContaining("matches several states"),
+        message: expect.stringContaining("Ambiguous state selector"),
       })
     );
     expect(() => resolveStateSelector(graph, { name: "missing" })).toThrowError(
@@ -211,7 +211,7 @@ describe("migration graph command boundaries", () => {
     expect(() => selectRoute(graph, null, HASH_D)).toThrowError(
       expect.objectContaining({
         code: VibORMErrorCode.MIGRATION_PATH_REQUIRED,
-        message: expect.stringContaining("choose one with --via"),
+        message: expect.stringContaining("specify --via"),
       })
     );
     expect(() => selectRoute(graph, HASH_D, HASH_A)).toThrowError(
@@ -254,7 +254,7 @@ describe("migration graph command boundaries", () => {
     };
     await expect(loadMigrationGraph(unreadableReader)).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("listed but unreadable"),
+      message: expect.stringContaining("unreadable"),
     });
 
     const otherEstate = encodeEstateDescriptor({
@@ -264,7 +264,7 @@ describe("migration graph command boundaries", () => {
     const foreign = await publishStateFixture({ stateEstate: otherEstate });
     await expect(loadMigrationGraph(foreign.storage)).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-      message: expect.stringContaining("different estate"),
+      message: expect.stringContaining("wrong estate"),
     });
   });
 
@@ -282,7 +282,9 @@ describe("migration graph command boundaries", () => {
     const missingSql = await publishStateFixture({ publishSql: false });
     await expect(loadMigrationGraph(missingSql.storage)).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("referenced but missing"),
+      message: expect.stringContaining(
+        `SQL blob ${missingSql.blob.sqlHash} missing`
+      ),
     });
 
     const altered = await publishStateFixture({});
@@ -297,7 +299,7 @@ describe("migration graph command boundaries", () => {
     };
     await expect(loadMigrationGraph(alteredReader)).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("does not match its bytes"),
+      message: expect.stringContaining("hash mismatch"),
     });
   });
 
@@ -317,7 +319,7 @@ describe("migration graph command boundaries", () => {
 
     await expect(loadMigrationGraph(published.storage)).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-      message: expect.stringContaining("at least one parent transition"),
+      message: expect.stringContaining("state.parents must be non-empty array"),
     });
   });
 

@@ -23,6 +23,9 @@ import {
   unsupportedCallbackTransactionError,
 } from "@drivers/shared/transactions";
 import type { QueryExecutionContext } from "@drivers/types";
+
+const BAD_PG_ROW_COUNT_RE = /Driver "fixture-postgres" (?:bad PG|returned)/;
+
 import { QueryError, UnsupportedOperationError } from "@errors";
 import { sql } from "@sql";
 import { describe, expect, test, vi } from "vitest";
@@ -71,7 +74,7 @@ describe("driver bind parameter capacity", () => {
       expect.objectContaining({
         name: "UnsupportedOperationError",
         message:
-          "Driver 'fixture' cannot execute this write because one indivisible statement needs 2 bound values, above the verified limit of 1.",
+          "Driver 'fixture' cannot run write: statement needs 2 bind params (limit 1).",
       })
     );
     expect(() =>
@@ -114,7 +117,7 @@ describe("PostgreSQL provider result metadata", () => {
     ).toThrow(QueryError);
     expect(() =>
       normalizePostgresRowCount(count, command, rows, postgresContext)
-    ).toThrow('Driver "fixture-postgres" returned');
+    ).toThrow(BAD_PG_ROW_COUNT_RE);
   });
 });
 

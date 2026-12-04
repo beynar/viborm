@@ -18,6 +18,8 @@ import { installAdapterInternals } from "../../adapter-internals";
 import type { QueryParts } from "../../adapter-query-parts";
 import {
   type AdapterResultParser,
+  passThroughParseField,
+  passThroughParseRelation,
   passThroughParseResult,
 } from "../../adapter-result-parser";
 import { sqliteConstraintIdentities } from "../../constraint-identity";
@@ -43,6 +45,7 @@ import {
   assembleSelectQuery,
 } from "../../shared/select-assembly";
 import {
+  bytesToHex,
   createAggregateFunctions,
   createCastExpression,
   createCommonExpressions,
@@ -57,6 +60,7 @@ import {
   createLogicalOperators,
   createMembershipOperators,
   createMutationCommands,
+  createNativeNullsOrderBy,
   createNullOperators,
   createNumericSetOperations,
   createOnConflictBuilders,
@@ -69,6 +73,7 @@ import {
   createSubqueries,
   decimalCoefficientPrecision,
   escapeGlobLiteral,
+  pipeConcat,
   stringifyJson,
 } from "../../shared/standard-sql";
 import { SQLITE_BINARY64_FORMAT } from "./storage/json-number";
@@ -178,9 +183,7 @@ const jsonPathLeg = (segment: string): string => {
     return `$[${segment}]`;
   }
   if (JSON_UNADDRESSABLE_LABEL.test(segment)) {
-    throw new Error(
-      'SQLite JSON path segments containing " or \\ must be rejected by the portable query contract.'
-    );
+    throw new Error('SQLite JSON path cannot contain " or \\.');
   }
   return `$."${segment}"`;
 };
@@ -188,24 +191,17 @@ const jsonPathLeg = (segment: string): string => {
 /** Chain one bound `-> '$leg'` per path segment ('$' alone = document root). */
 const jsonExtract = (column: Sql, path: string[]): Sql => {
   let expr = sql`${column} -> '$'`;
-  for (const segment of path) {
-    expr = sql`${expr} -> ${jsonPathLeg(segment)}`;
-  }
+  for (const segment of path) expr = sql`${expr} -> ${jsonPathLeg(segment)}`;
   return expr;
 };
 
 /** Same chain, but the final leg uses `->>` so strings come back unquoted. */
 const jsonExtractText = (column: Sql, path: string[]): Sql => {
-  if (path.length === 0) {
-    return sql`${column} ->> '$'`;
-  }
-  const legs = path.map(jsonPathLeg);
-  const last = legs.pop()!;
-  let expr: Sql = column;
-  for (const leg of legs) {
-    expr = sql`${expr} -> ${leg}`;
-  }
-  return sql`${expr} ->> ${last}`;
+  if (path.length === 0) return sql`${column} ->> '$'`;
+  let expr = column;
+  for (let i = 0; i < path.length - 1; i++)
+    expr = sql`${expr} -> ${jsonPathLeg(path[i]!)}`;
+  return sql`${expr} ->> ${jsonPathLeg(path.at(-1)!)}`;
 };
 
 /**
@@ -243,8 +239,7 @@ const PLANNED_LIST = 25;
 function jsonMember(value: unknown): string | undefined {
   if (typeof value === "string")
     return LONE_SURROGATE.test(value) ? undefined : JSON.stringify(value);
-  if (value instanceof Uint8Array)
-    return `"${Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("")}"`;
+  if (value instanceof Uint8Array) return `"${bytesToHex(value)}"`;
   return typeof value === "bigint" ||
     typeof value === "boolean" ||
     Number.isSafeInteger(value)
@@ -468,11 +463,7 @@ const SQLITE_EXPRESSIONS = {
   caseFold: (expr: Sql): Sql => sql`lower(${expr})`,
   caseSensitiveText: (expr: Sql): Sql => sql`${expr} COLLATE BINARY`,
 
-  concat: (...parts: Sql[]): Sql => {
-    if (parts.length === 0) return sql.raw("''");
-    if (parts.length === 1) return parts[0]!;
-    return sql`(${sql.join(parts, " || ")})`;
-  },
+  concat: pipeConcat,
 
   // SQLite has no GREATEST/LEAST; multi-arg MAX/MIN are the scalar forms
   greatest: (...exprs: Sql[]): Sql => sql`MAX(${sql.join(exprs, ", ")})`,
@@ -570,6 +561,11 @@ const sqliteJsonObject = (pairs: [string, Sql][]): Sql => {
   return sql`json_object(${sql.join(args, ", ")})`;
 };
 
+const sqliteJsonArray = (items: Sql[]): Sql =>
+  items.length === 0
+    ? sql.raw("json_array()")
+    : sql`json_array(${sql.join(items, ", ")})`;
+
 const SQLITE_JSON = {
   equals: sqliteJsonEquals,
   number: (expression: Sql): Sql =>
@@ -583,10 +579,7 @@ const SQLITE_JSON = {
 
   object: sqliteJsonObject,
 
-  array: (items: Sql[]): Sql => {
-    if (items.length === 0) return sql.raw("json_array()");
-    return sql`json_array(${sql.join(items, ", ")})`;
-  },
+  array: sqliteJsonArray,
 
   emptyArray: (): Sql => sql.raw("json_array()"),
 
@@ -630,10 +623,7 @@ const SQLITE_JSON = {
 
 const SQLITE_ARRAYS = {
   // SQLite uses JSON arrays
-  literal: (items: Sql[]): Sql => {
-    if (items.length === 0) return sql.raw("json_array()");
-    return sql`json_array(${sql.join(items, ", ")})`;
-  },
+  literal: sqliteJsonArray,
 
   value: sqliteJsonListValue,
 
@@ -676,14 +666,7 @@ const SQLITE_ARRAYS = {
 
 const SQLITE_ORDER_BY = {
   ...createDirectionOrderBy(),
-  nullsFirst: (column: Sql, direction: "asc" | "desc"): Sql =>
-    direction === "desc"
-      ? sql`${column} DESC NULLS FIRST`
-      : sql`${column} ASC NULLS FIRST`,
-  nullsLast: (column: Sql, direction: "asc" | "desc"): Sql =>
-    direction === "desc"
-      ? sql`${column} DESC NULLS LAST`
-      : sql`${column} ASC NULLS LAST`,
+  ...createNativeNullsOrderBy(),
 };
 
 const SQLITE_SET = {
@@ -764,45 +747,28 @@ const SQLITE_MUTATIONS = {
   ...createOnConflictBuilders(),
 };
 
+const sqliteAssert =
+  (not: string) =>
+  (query: Sql): Sql =>
+    sql`SELECT CASE WHEN ${sql.raw(not)}EXISTS (${query}) THEN 1 ELSE json_extract('x', '$') END AS "__viborm_assert__"`;
+
 const SQLITE_ASSERTIONS = {
-  exists: (query: Sql): Sql =>
-    sql`SELECT CASE WHEN EXISTS (${query}) THEN 1 ELSE json_extract('x', '$') END AS "__viborm_assert__"`,
-  notExists: (query: Sql): Sql =>
-    sql`SELECT CASE WHEN NOT EXISTS (${query}) THEN 1 ELSE json_extract('x', '$') END AS "__viborm_assert__"`,
+  exists: sqliteAssert(""),
+  notExists: sqliteAssert("NOT "),
 };
+
+const noSqliteJoin =
+  (feature: string) =>
+  (..._args: unknown[]): never => {
+    throw new Error(`SQLite does not support ${feature}.`);
+  };
 
 const SQLITE_JOINS = {
   ...createCoreJoins(),
-
-  // SQLite doesn't support RIGHT JOIN (before 3.39, and driver support varies).
-  // Never silently downgrade: emitting LEFT JOIN without swapping operands
-  // returns wrong rows. The query engine never calls this today.
-  right: (_table: Sql, _condition: Sql): Sql => {
-    throw new Error(
-      "SQLite does not support RIGHT JOIN. Restructure the query with joins.left and swapped operands."
-    );
-  },
-
-  // SQLite doesn't support FULL OUTER JOIN (before 3.39, and driver support varies).
-  full: (_table: Sql, _condition: Sql): Sql => {
-    throw new Error(
-      "SQLite does not support FULL OUTER JOIN. Check adapter.capabilities.supportsFullOuterJoin before calling."
-    );
-  },
-
-  // SQLite does NOT support LATERAL joins
-  // These methods should never be called - query engine should check capability first
-  lateral: (_subquery: Sql, _alias: string): Sql => {
-    throw new Error(
-      "SQLite does not support LATERAL joins. Check adapter.capabilities.supportsLateralJoins before calling."
-    );
-  },
-
-  lateralLeft: (_subquery: Sql, _alias: string): Sql => {
-    throw new Error(
-      "SQLite does not support LATERAL joins. Check adapter.capabilities.supportsLateralJoins before calling."
-    );
-  },
+  right: noSqliteJoin("RIGHT JOIN"),
+  full: noSqliteJoin("FULL OUTER JOIN"),
+  lateral: noSqliteJoin("LATERAL joins"),
+  lateralLeft: noSqliteJoin("LATERAL joins"),
 };
 
 const SQLITE_CAPABILITIES = {
@@ -851,17 +817,8 @@ const SQLITE_RESULT: AdapterResultParser = {
     idStorageOf(domain, nativeType, "sqlite")?.representation ?? "text",
 
   parseResult: passThroughParseResult,
-
-  parseRelation: (
-    _value: unknown,
-    next: (value?: unknown) => unknown
-  ): unknown => next(),
-
-  parseField: (
-    _value: unknown,
-    _scalarType: string,
-    next: (value?: unknown) => unknown
-  ): unknown => next(),
+  parseRelation: passThroughParseRelation,
+  parseField: passThroughParseField,
 };
 
 const SQLITE_IDENTIFIERS = createIdentifiers(quoteIdent);

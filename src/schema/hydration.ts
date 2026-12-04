@@ -13,40 +13,21 @@
 
 import { isValidSchemaIdentifier } from "./identifier";
 import type { Model, NameRegistry } from "./model";
+import { stateOf } from "./record";
 import { preflightModelRegistrationIdentity } from "./registration-preflight";
 import type { Scalar } from "./scalars/base";
 import type { SchemaNames } from "./scalars/common";
 import { SchemaValidationError } from "./validation/error";
 
-/**
- * Schema type - record of model names to Model instances
- */
 export type Schema = Record<string, Model<any>>;
 
-/**
- * Hydrate name slots for all models and scalars in a schema.
- *
- * This function populates the model's nameRegistry:
- * - model["~"].names.ts = schema key (e.g., "User")
- * - model["~"].names.sql = tableName ?? schema key (e.g., "users")
- * - model["~"].nameRegistry.fields.get(fieldKey) = {ts, sql}
- *
- * Operation schemas are registry-owned; hydration only binds reusable schema
- * definitions to model-local names and relation sources.
- *
- * @param schema - The schema object mapping model names to Model instances
- */
 export function hydrateSchemaNames(schema: Schema, checked = false): void {
-  // A schema `viborm check` validated binds its names without re-proving them.
   if (checked) {
     for (const modelKey of Object.keys(schema))
       bindModelNames(modelKey, schema[modelKey]!);
     return;
   }
   const registrations = Object.entries(schema);
-  // TWO ordered phases. The preflight proves every model's identity and name
-  // stability BEFORE a single registry write, so a schema that fails validation
-  // never leaves models 0..N-1 bound while model N is refused.
   const identityIssue = preflightModelRegistrationIdentity(registrations);
   if (identityIssue) throw new SchemaValidationError([identityIssue]);
   for (const [modelKey, model] of registrations) {
@@ -57,19 +38,8 @@ export function hydrateSchemaNames(schema: Schema, checked = false): void {
   }
 }
 
-/**
- * Prove one model's identity: its identifiers are legal, and its schema key is
- * the one this model object is already bound to.
- *
- * A model object binds ONE schema key for its lifetime. Re-registering the same
- * object under the same key is idempotent — the same schema composed twice, or
- * a second client over the same models, is a normal thing to do — while a second
- * key is refused, because every derived name, junction table, index and
- * constraint in the estate is generated from the schema key and two keys would
- * make one model object mean two different tables.
- */
 function preflightModelIdentifiers(modelKey: string, model: Model<any>): void {
-  const state = model["~"].state;
+  const state = stateOf(model);
 
   assertValidIdentifier("Model", modelKey);
   if (state.tableName !== undefined) {
@@ -79,28 +49,16 @@ function preflightModelIdentifiers(modelKey: string, model: Model<any>): void {
     assertValidIdentifier("Field", fieldKey, modelKey);
   }
   for (const scalar of Object.values(state.scalars as Record<string, Scalar>)) {
-    if (scalar["~"].state.columnName !== undefined) {
-      assertValidIdentifier(
-        "Mapped column",
-        scalar["~"].state.columnName,
-        modelKey
-      );
-    }
+    const col = stateOf(scalar).columnName;
+    if (col !== undefined)
+      assertValidIdentifier("Mapped column", col, modelKey);
   }
 }
 
-/**
- * Bind one model's names and its scalar name registry.
- *
- * A relation has no name entry — its key is its only name, with no column to
- * map — and no relation is given a source model: `.extends()` may reuse one
- * relation object under more than one model or key, so a contextual operation
- * carries its own slot identity instead.
- */
 function bindModelNames(modelKey: string, model: Model<any>): void {
   const names = model["~"].names as SchemaNames;
   if (names.ts === modelKey) return;
-  const state = model["~"].state;
+  const state = stateOf(model);
   const registry = model["~"].nameRegistry as NameRegistry;
 
   names.ts = modelKey;
@@ -110,11 +68,9 @@ function bindModelNames(modelKey: string, model: Model<any>): void {
   for (const fieldKey in scalars) {
     registry.fields.set(fieldKey, {
       ts: fieldKey,
-      sql: scalars[fieldKey]!["~"].state.columnName ?? fieldKey,
+      sql: stateOf(scalars[fieldKey]!).columnName ?? fieldKey,
     });
   }
-
-  // Operation schemas are built by SchemaRegistry, not during name hydration.
 }
 
 function assertValidIdentifier(
@@ -123,34 +79,19 @@ function assertValidIdentifier(
   modelName?: string
 ): void {
   if (isValidSchemaIdentifier(identifier)) return;
-  const location = modelName ? ` in '${modelName}'` : "";
-  const renderedIdentifier = String(identifier);
   throw new Error(
-    `${kind} '${renderedIdentifier}'${location} is invalid identifier; identifiers must be ASCII, at most 63 bytes, and must not collide with Object.prototype properties`
+    `${kind} '${String(identifier)}'${modelName ? ` in '${modelName}'` : ""} is not a valid ASCII identifier (<=63 bytes)`
   );
 }
 
-/**
- * Check if a schema has been hydrated
- */
 export function isSchemaHydrated(schema: Schema): boolean {
   const firstModel = Object.values(schema)[0];
-  if (!firstModel) {
-    return true;
-  } // Empty schema is considered hydrated
-  return firstModel["~"].names.ts !== undefined;
+  return !firstModel || firstModel["~"].names.ts !== undefined;
 }
 
-/**
- * Get the SQL name for a model (throws if not hydrated)
- */
 export function getModelSqlName(model: Model<any>): string {
   const sqlName = model["~"].names.sql;
-  if (!sqlName) {
-    throw new Error(
-      "Schema not hydrated. Call hydrateSchemaNames() or create a client first."
-    );
-  }
+  if (!sqlName) throw new Error("Schema not hydrated");
   return sqlName;
 }
 

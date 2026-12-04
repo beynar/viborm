@@ -278,7 +278,7 @@ export async function generateV1(
           : undefined;
       if (lowLock && !split && lowLockSteps(staged, desired).size > 0) {
         warnings.push(
-          "lowLock: this change keeps its blocking index builds and validating foreign keys, because it merges several parents or changes something other than an index or a foreign key after its first index build. Generate those indexes and keys in a migration of their own to get their step form."
+          "lowLock kept blocking index/FK forms (merge or trailing non-index/FK change); isolate indexes/FKs."
         );
       }
       let origin = { from, current: adoption.current, approvals };
@@ -422,41 +422,23 @@ function admitAdoption(
   const refuse = (message: string): never => {
     throw new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_STATE);
   };
-  if (request.manualMigration || request.lowLock) {
-    refuse("generate adopt cannot be combined with manualMigration or lowLock");
-  }
-  if (request.from === null && graph.states.size > 0) {
-    refuse(
-      "An authored checkpoint creates its whole schema: it adopts nothing"
-    );
-  }
+  if (request.manualMigration || request.lowLock)
+    refuse("adopt cannot combine with manualMigration or lowLock");
+  if (request.from === null && graph.states.size > 0)
+    refuse("checkpoint cannot adopt tables");
   const frozen = graph.descriptor.target.tables;
-  if (frozen === undefined) {
-    return refuse(
-      "generate adopt needs an estate with a `tables` list: without one the estate manages the whole database, so an existing table is drift"
-    );
-  }
+  if (frozen === undefined) return refuse("adopt requires tables list");
   for (const name of names) {
-    if (!desired.tables.some((table) => table.name === name)) {
-      refuse(
-        `generate adopt names "${name}", which the schema does not declare`
-      );
-    }
-    if (frozen.includes(name)) {
-      refuse(
-        `generate adopt names "${name}", which the estate already manages: a raw table of that name is drift, not something to adopt`
-      );
-    }
+    if (!desired.tables.some((table) => table.name === name))
+      refuse(`adopt "${name}" not in schema`);
+    if (frozen.includes(name)) refuse(`adopt "${name}" already managed`);
     for (const parent of parents) {
       if (
         requireStateSnapshot(graph, parent).tables.some(
           (table) => table.name === name
         )
-      ) {
-        refuse(
-          `generate adopt names "${name}", which parent ${parent ?? "empty"} already has`
-        );
-      }
+      )
+        refuse(`adopt "${name}" already in parent ${parent ?? "empty"}`);
     }
   }
   return names;
@@ -710,7 +692,7 @@ function resolveParents(
           !sameSchema(requireStateSnapshot(graph, leaf), desired))
       ) {
         throw new MigrationError(
-          "A second virtual-root transition is an authored checkpoint: it must restate the schema of the estate's single leaf. Generate the change first, then the checkpoint.",
+          "A checkpoint (from: null) must restate the single leaf's schema.",
           VibORMErrorCode.MIGRATION_INVALID_ESTATE
         );
       }
@@ -779,7 +761,7 @@ function refuseUnprovedMerge(
   for (const parent of parents) {
     if (ancestryHasCustom(graph, parent)) {
       throw new MigrationError(
-        "A custom or data transition cannot be merged structurally; supply manualMigration for every parent",
+        "Cannot structurally merge custom/data transition; supply manualMigration.",
         VibORMErrorCode.MIGRATION_INVALID_ESTATE
       );
     }

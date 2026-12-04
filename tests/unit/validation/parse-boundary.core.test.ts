@@ -21,7 +21,7 @@ import { describe, expect, test } from "vitest";
  * `query-engine/cache-flow.ts` and `write-engine/parse-boundary.ts`).
  */
 
-const MALFORMED = "Schema returned a malformed validation result";
+const MALFORMED = "Malformed validation result";
 
 const foreignSchema = (
   validate: StandardSchemaV1["~standard"]["validate"]

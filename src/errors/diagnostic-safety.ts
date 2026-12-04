@@ -22,127 +22,29 @@ const PROVIDER_STATUS_PATTERN = /^\d{3}$/;
 const SQL_STATE_PATTERN = /^[0-9A-Z]{5}$/;
 const TRUSTED_CODE_PATTERN = /^V\d{4,5}$/;
 const PRISMA_CODE_PATTERN = /^P\d{4}$/;
-const SQL_STATE_CLASSES = new Set([
-  "00",
-  "01",
-  "02",
-  "03",
-  "08",
-  "09",
-  "0A",
-  "0B",
-  "0F",
-  "0L",
-  "0P",
-  "0Z",
-  "20",
-  "21",
-  "22",
-  "23",
-  "24",
-  "25",
-  "26",
-  "27",
-  "28",
-  "2B",
-  "2D",
-  "2F",
-  "34",
-  "38",
-  "39",
-  "3B",
-  "3D",
-  "3F",
-  "40",
-  "42",
-  "44",
-  "53",
-  "54",
-  "55",
-  "57",
-  "58",
-  "72",
-  "F0",
-  "HV",
-  "HY",
-  "IM",
-  "P0",
-  "S0",
-  "XA",
-  "XX",
-]);
+const SQL_STATE_CLASSES = new Set(
+  "0001020308090A0B0F0L0P0Z2021222324252627282B2D2F3438393B3D3F404244535455575872F0HVHYIMP0S0XAXX".match(
+    /../g
+  )
+);
+const prefix = (p: string, list: string): string[] =>
+  list.split(" ").map((s) => p + s);
 const STABLE_PROVIDER_CODES = new Set([
-  "CONNECTION_CLOSED",
-  "ABORTED",
-  "ALREADY_EXISTS",
-  "CANCELLED",
-  "DATA_LOSS",
-  "DEADLINE_EXCEEDED",
-  "EACCES",
-  "EADDRINUSE",
-  "EADDRNOTAVAIL",
-  "EAFNOSUPPORT",
-  "EAI_AGAIN",
-  "EALREADY",
-  "EBADF",
-  "EBUSY",
-  "ECONNABORTED",
-  "ECONNREFUSED",
-  "ECONNRESET",
-  "EEXIST",
-  "EHOSTUNREACH",
-  "EINTR",
-  "EINVAL",
-  "EISCONN",
-  "EMFILE",
-  "ENETUNREACH",
-  "ENFILE",
-  "ENOENT",
-  "ENOSPC",
-  "ENOTCONN",
-  "ENOTFOUND",
-  "EPERM",
-  "EPIPE",
-  "ER_BAD_FIELD_ERROR",
-  "ER_BAD_NULL_ERROR",
-  "ER_CON_COUNT_ERROR",
-  "ER_DATA_OUT_OF_RANGE",
-  "ER_NO_SUCH_TABLE",
-  "ER_TOO_MANY_USER_CONNECTIONS",
-  "ER_WARN_DATA_OUT_OF_RANGE",
-  "ER_CHECK_CONSTRAINT_VIOLATED",
-  "ER_DUP_ENTRY",
-  "ER_INVALID_JSON_TEXT_IN_PARAM",
-  "ER_LOCK_DEADLOCK",
-  "ER_LOCK_WAIT_TIMEOUT",
-  "ER_NO_REFERENCED_ROW_2",
-  "ER_ROW_IS_REFERENCED_2",
-  "EROFS",
-  "ETIMEDOUT",
-  "FAILED_PRECONDITION",
-  "INTERNAL",
-  "INVALID_ARGUMENT",
-  "NOT_FOUND",
-  "OUT_OF_RANGE",
-  "PERMISSION_DENIED",
-  "RESOURCE_EXHAUSTED",
-  "SQLITE_BUSY",
-  "SQLITE_BUSY_RECOVERY",
-  "SQLITE_BUSY_SNAPSHOT",
-  "SQLITE_BUSY_TIMEOUT",
-  "SQLITE_CONSTRAINT",
-  "SQLITE_CONSTRAINT_CHECK",
-  "SQLITE_CONSTRAINT_FOREIGNKEY",
-  "SQLITE_CONSTRAINT_NOTNULL",
-  "SQLITE_CONSTRAINT_UNIQUE",
-  "SQLITE_ERROR",
-  "SQLITE_LOCKED",
-  "SQLITE_LOCKED_SHAREDCACHE",
-  "SQLITE_LOCKED_VTAB",
-  "UNAUTHENTICATED",
-  "UNAVAILABLE",
-  "UNIMPLEMENTED",
-  "UNKNOWN",
+  ..."CONNECTION_CLOSED ABORTED ALREADY_EXISTS CANCELLED DATA_LOSS DEADLINE_EXCEEDED FAILED_PRECONDITION INTERNAL INVALID_ARGUMENT NOT_FOUND OUT_OF_RANGE PERMISSION_DENIED RESOURCE_EXHAUSTED UNAUTHENTICATED UNAVAILABLE UNIMPLEMENTED UNKNOWN".split(
+    " "
+  ),
+  ...prefix(
+    "E",
+    "ACCES ADDRINUSE ADDRNOTAVAIL AFNOSUPPORT AI_AGAIN ALREADY BADF BUSY CONNABORTED CONNREFUSED CONNRESET EXIST HOSTUNREACH INTR INVAL ISCONN MFILE NETUNREACH NFILE NOENT NOSPC NOTCONN NOTFOUND PERM PIPE ROFS TIMEDOUT"
+  ),
+  ...prefix(
+    "ER_",
+    "BAD_FIELD_ERROR BAD_NULL_ERROR CON_COUNT_ERROR DATA_OUT_OF_RANGE NO_SUCH_TABLE TOO_MANY_USER_CONNECTIONS WARN_DATA_OUT_OF_RANGE CHECK_CONSTRAINT_VIOLATED DUP_ENTRY INVALID_JSON_TEXT_IN_PARAM LOCK_DEADLOCK LOCK_WAIT_TIMEOUT NO_REFERENCED_ROW_2 ROW_IS_REFERENCED_2"
+  ),
+  ...prefix("SQLITE_", "BUSY ERROR LOCKED CONSTRAINT"),
+  ...prefix("SQLITE_BUSY_", "RECOVERY SNAPSHOT TIMEOUT"),
+  ...prefix("SQLITE_LOCKED_", "SHAREDCACHE VTAB"),
+  ...prefix("SQLITE_CONSTRAINT_", "CHECK FOREIGNKEY NOTNULL UNIQUE"),
 ]);
 
 export function sanitizeBytes(
@@ -154,14 +56,10 @@ export function sanitizeBytes(
     MAX_DIAGNOSTIC_ARRAY_LENGTH,
     Math.max(0, MAX_DIAGNOSTIC_ENTRIES - budget.entries)
   );
-  const bytes: number[] = [];
-  for (let index = 0; index < length; index += 1) {
-    bytes.push(value[index]!);
-  }
   const result = createSafeRecord();
   defineSafe(result, "type", "binary");
   defineSafe(result, "byteLength", value.byteLength);
-  defineSafe(result, "bytes", bytes);
+  defineSafe(result, "bytes", Array.from(value.subarray(0, length)));
   if (value.byteLength > length) defineSafe(result, "truncated", true);
   budget.entries += length;
   return result;
@@ -195,48 +93,47 @@ export function getNestedCause(error: Error): Error | undefined {
   return isError(cause) ? cause : undefined;
 }
 
-export function safeRead(value: object, key: PropertyKey): unknown {
+function guard<T>(fn: () => T, fallback: T): T {
   try {
-    return Reflect.get(value, key);
+    return fn();
   } catch {
-    return UNREADABLE_DIAGNOSTIC_VALUE;
+    return fallback;
   }
 }
 
+export function safeRead(value: object, key: PropertyKey): unknown {
+  return guard(() => Reflect.get(value, key), UNREADABLE_DIAGNOSTIC_VALUE);
+}
+
 export function safeHasOwn(value: object, key: PropertyKey): boolean {
-  try {
-    return Object.hasOwn(value, key);
-  } catch {
-    return false;
-  }
+  return guard(() => Object.hasOwn(value, key), false);
 }
 
 export function safeOwnPropertyDescriptor(
   value: object,
   key: PropertyKey
 ): PropertyDescriptor | undefined {
-  try {
-    return Reflect.getOwnPropertyDescriptor(value, key);
-  } catch {
-    return undefined;
-  }
+  return guard(() => Reflect.getOwnPropertyDescriptor(value, key), undefined);
 }
 
 export function isArrayValue(value: unknown): value is unknown[] {
-  try {
-    return Array.isArray(value);
-  } catch {
-    return false;
-  }
+  return guard(() => Array.isArray(value), false);
 }
 
+export const intIn = (
+  value: unknown,
+  min: number,
+  max: number
+): number | undefined =>
+  typeof value === "number" &&
+  Number.isSafeInteger(value) &&
+  value >= min &&
+  value <= max
+    ? value
+    : undefined;
+
 export function safeArrayLength(value: readonly unknown[]): number {
-  const length = safeRead(value, "length");
-  return typeof length === "number" &&
-    Number.isSafeInteger(length) &&
-    length >= 0
-    ? length
-    : 0;
+  return intIn(safeRead(value, "length"), 0, Number.MAX_SAFE_INTEGER) ?? 0;
 }
 
 export function createSafeRecord(): Record<string, unknown> {
@@ -260,14 +157,13 @@ export function filterSafeErrorProperty(
   key: (typeof SAFE_ERROR_KEYS)[number],
   value: unknown
 ): string | number | undefined {
-  if (key === "errno") return sanitizeProviderErrno(value);
-  if (key === "sqlState" || key === "sqlstate") {
-    return sanitizeSqlState(value);
-  }
-  if (key === "status" || key === "statusCode") {
-    return sanitizeProviderStatus(value);
-  }
-  return sanitizeProviderCode(value);
+  return key === "errno"
+    ? sanitizeProviderErrno(value)
+    : key === "sqlState" || key === "sqlstate"
+      ? sanitizeSqlState(value)
+      : key === "status" || key === "statusCode"
+        ? sanitizeProviderStatus(value)
+        : sanitizeProviderCode(value);
 }
 
 export function sanitizeProviderCode(
@@ -286,12 +182,7 @@ export function sanitizeProviderCode(
 }
 
 export function sanitizeProviderErrno(value: unknown): number | undefined {
-  return typeof value === "number" &&
-    Number.isSafeInteger(value) &&
-    value >= 0 &&
-    value <= 2_147_483_647
-    ? value
-    : undefined;
+  return intIn(value, 0, 2_147_483_647);
 }
 
 export function sanitizeSqlState(value: unknown): string | undefined {
@@ -305,17 +196,12 @@ export function sanitizeSqlState(value: unknown): string | undefined {
 export function sanitizeProviderStatus(
   value: unknown
 ): string | number | undefined {
-  if (
-    typeof value === "number" &&
-    Number.isSafeInteger(value) &&
-    value >= 100 &&
-    value <= 999
-  ) {
-    return value;
-  }
-  return typeof value === "string" && PROVIDER_STATUS_PATTERN.test(value)
-    ? value
-    : undefined;
+  return (
+    intIn(value, 100, 999) ??
+    (typeof value === "string" && PROVIDER_STATUS_PATTERN.test(value)
+      ? value
+      : undefined)
+  );
 }
 
 /** The one shape rule for a VibORM code: `V` + four or five digits. */
@@ -344,45 +230,35 @@ export function boundTrustedString(value: string): string {
 }
 
 export function safeDateString(value: Date): string {
-  try {
-    const milliseconds = Date.prototype.getTime.call(value);
-    return Number.isFinite(milliseconds)
+  return guard(() => {
+    const ms = Date.prototype.getTime.call(value);
+    return Number.isFinite(ms)
       ? Date.prototype.toISOString.call(value)
       : "Invalid Date";
-  } catch {
-    return "Invalid Date";
-  }
+  }, "Invalid Date");
 }
 
 export function freezeDiagnosticValue<T>(value: T): T {
   if (typeof value !== "object" || value === null) return value;
-  try {
+  return guard(() => {
     for (const key of Reflect.ownKeys(value)) {
       const descriptor = safeOwnPropertyDescriptor(value, key);
-      if (descriptor && "value" in descriptor) {
+      if (descriptor && "value" in descriptor)
         freezeDiagnosticValue(descriptor.value);
-      }
     }
     return Object.freeze(value);
-  } catch {
-    return value;
-  }
+  }, value);
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
-  try {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-  } catch {
-    return false;
-  }
+  return guard(
+    () => typeof value === "object" && value !== null && !Array.isArray(value),
+    false
+  );
 }
 
 export function isError(value: unknown): value is Error {
-  try {
-    return value instanceof Error;
-  } catch {
-    return false;
-  }
+  return guard(() => value instanceof Error, false);
 }
 
 /**

@@ -33,7 +33,7 @@ function boundCatalogNamespace(driver: MigrationDriver): string {
   const value = namespace(driver);
   if (value) return value;
   throw new MigrationError(
-    "A catalog probe needs the bound migration namespace and this driver has none",
+    "Catalog probe requires a bound migration namespace",
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     { meta: { driver: driver.dialect } }
   );
@@ -52,52 +52,75 @@ function mysqlNamespaceParam(
     : stringParam(boundCatalogNamespace(driver));
 }
 
+const PG_CLASS_NS =
+  "pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace";
+const existsSql = (from: string, where: string) =>
+  `SELECT EXISTS (SELECT 1 FROM ${from} WHERE ${where})`;
+const strParams = (...values: string[]) => values.map(stringParam);
+const pgParams = (driver: MigrationDriver, ...names: string[]) =>
+  strParams(boundCatalogNamespace(driver), ...names);
+const myParams = (
+  driver: MigrationDriver,
+  lifetime: CatalogProbeLifetime,
+  ...names: string[]
+) => [mysqlNamespaceParam(driver, lifetime), ...strParams(...names)];
+const sqliteMaster = (type: string) =>
+  existsSql("sqlite_master", `type = '${type}' AND name = ?`);
+
+const existsProbe = (
+  kind: string,
+  name: string,
+  exists: boolean,
+  sql: string,
+  parameters: readonly MigrationParameterV1[]
+): CatalogProbe => ({
+  id: `${kind}:${exists ? "exists" : "absent"}:${name}`,
+  sql,
+  parameters,
+  equals: exists,
+});
+
+const probePair = (
+  creating: boolean,
+  make: (exists: boolean) => CatalogProbe
+): { pre: CatalogProbe; post: CatalogProbe } => ({
+  pre: make(!creating),
+  post: make(creating),
+});
+
 export function tableExistsProbe(
   driver: MigrationDriver,
   tableName: string,
   exists: boolean,
   lifetime: CatalogProbeLifetime = "live-command"
 ): CatalogProbe {
-  const dialect = driver.dialect;
-  if (dialect === "surrealql")
-    return {
-      id: `table:${exists ? "exists" : "absent"}:${tableName}`,
-      sql: "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.name CONTAINS $p1 }]",
-      parameters: [stringParam(tableName)],
-      equals: exists,
-    };
-  if (dialect === "postgresql") {
-    const schema = boundCatalogNamespace(driver);
-    return {
-      id: `table:${exists ? "exists" : "absent"}:${tableName}`,
-      sql: `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p'))`,
-      parameters: [stringParam(schema), stringParam(tableName)],
-      equals: exists,
-    };
-  }
-  if (dialect === "mysql") {
-    return {
-      id: `table:${exists ? "exists" : "absent"}:${tableName}`,
-      sql: "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = ?)",
-      parameters: [
-        mysqlNamespaceParam(driver, lifetime),
-        stringParam(tableName),
-      ],
-      equals: exists,
-    };
-  }
-  return {
-    id: `table:${exists ? "exists" : "absent"}:${tableName}`,
-    sql: `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)`,
-    parameters: [stringParam(tableName)],
-    equals: exists,
-  };
+  const d = driver.dialect;
+  const [sql, params] =
+    d === "surrealql"
+      ? [
+          "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.name CONTAINS $p1 }]",
+          strParams(tableName),
+        ]
+      : d === "postgresql"
+        ? [
+            existsSql(
+              PG_CLASS_NS,
+              "n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')"
+            ),
+            pgParams(driver, tableName),
+          ]
+        : d === "mysql"
+          ? [
+              existsSql(
+                "information_schema.tables",
+                "table_schema = ? AND table_name = ?"
+              ),
+              myParams(driver, lifetime, tableName),
+            ]
+          : [sqliteMaster("table"), strParams(tableName)];
+  return existsProbe("table", tableName, exists, sql, params);
 }
 
-/**
- * Whether a view of that name exists (a table of the name is not one), of the
- * kind asked: only PostgreSQL has a materialized one.
- */
 export function viewExistsProbe(
   driver: MigrationDriver,
   viewName: string,
@@ -105,44 +128,34 @@ export function viewExistsProbe(
   lifetime: CatalogProbeLifetime = "live-command",
   materialized = false
 ): CatalogProbe {
-  const id = `${materialized ? "materialized-view" : "view"}:${exists ? "exists" : "absent"}:${viewName}`;
-  // A SurrealDB view is a table defined `AS SELECT`, which `INFO` reports.
-  if (driver.dialect === "surrealql")
-    return {
-      id,
-      sql: "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.filter(|$t| $t.view != NONE).name CONTAINS $p1 }]",
-      parameters: [stringParam(viewName)],
-      equals: exists,
-    };
-  if (driver.dialect === "postgresql")
-    return {
-      id,
-      sql: `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = '${materialized ? "m" : "v"}')`,
-      parameters: [
-        stringParam(boundCatalogNamespace(driver)),
-        stringParam(viewName),
-      ],
-      equals: exists,
-    };
-  if (driver.dialect === "mysql")
-    return {
-      id,
-      sql: "SELECT EXISTS (SELECT 1 FROM information_schema.views WHERE table_schema = ? AND table_name = ?)",
-      parameters: [
-        mysqlNamespaceParam(driver, lifetime),
-        stringParam(viewName),
-      ],
-      equals: exists,
-    };
-  return {
-    id,
-    sql: "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?)",
-    parameters: [stringParam(viewName)],
-    equals: exists,
-  };
+  const kind = materialized ? "materialized-view" : "view";
+  const d = driver.dialect;
+  const [sql, params] =
+    d === "surrealql"
+      ? [
+          "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.filter(|$t| $t.view != NONE).name CONTAINS $p1 }]",
+          strParams(viewName),
+        ]
+      : d === "postgresql"
+        ? [
+            existsSql(
+              PG_CLASS_NS,
+              `n.nspname = $1 AND c.relname = $2 AND c.relkind = '${materialized ? "m" : "v"}'`
+            ),
+            pgParams(driver, viewName),
+          ]
+        : d === "mysql"
+          ? [
+              existsSql(
+                "information_schema.views",
+                "table_schema = ? AND table_name = ?"
+              ),
+              myParams(driver, lifetime, viewName),
+            ]
+          : [sqliteMaster("view"), strParams(viewName)];
+  return existsProbe(kind, viewName, exists, sql, params);
 }
 
-/** Whether a trigger of that name exists (on `table`, where PostgreSQL names it so). */
 export function triggerExistsProbe(
   driver: MigrationDriver,
   table: string,
@@ -150,34 +163,26 @@ export function triggerExistsProbe(
   exists: boolean,
   lifetime: CatalogProbeLifetime = "live-command"
 ): CatalogProbe {
-  const id = `trigger:${exists ? "exists" : "absent"}:${table}.${triggerName}`;
-  if (driver.dialect === "postgresql")
-    return {
-      id,
-      sql: "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND t.tgname = $3)",
-      parameters: [
-        stringParam(boundCatalogNamespace(driver)),
-        stringParam(table),
-        stringParam(triggerName),
-      ],
-      equals: exists,
-    };
-  if (driver.dialect === "mysql")
-    return {
-      id,
-      sql: "SELECT EXISTS (SELECT 1 FROM information_schema.triggers WHERE trigger_schema = ? AND trigger_name = ?)",
-      parameters: [
-        mysqlNamespaceParam(driver, lifetime),
-        stringParam(triggerName),
-      ],
-      equals: exists,
-    };
-  return {
-    id,
-    sql: "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?)",
-    parameters: [stringParam(triggerName)],
-    equals: exists,
-  };
+  const d = driver.dialect;
+  const [sql, params] =
+    d === "postgresql"
+      ? [
+          existsSql(
+            `pg_catalog.pg_trigger t JOIN ${PG_CLASS_NS} ON c.oid = t.tgrelid`,
+            "n.nspname = $1 AND c.relname = $2 AND t.tgname = $3"
+          ),
+          pgParams(driver, table, triggerName),
+        ]
+      : d === "mysql"
+        ? [
+            existsSql(
+              "information_schema.triggers",
+              "trigger_schema = ? AND trigger_name = ?"
+            ),
+            myParams(driver, lifetime, triggerName),
+          ]
+        : [sqliteMaster("trigger"), strParams(triggerName)];
+  return existsProbe("trigger", `${table}.${triggerName}`, exists, sql, params);
 }
 
 export function columnExistsProbe(
@@ -187,38 +192,35 @@ export function columnExistsProbe(
   exists: boolean,
   lifetime: CatalogProbeLifetime = "live-command"
 ): CatalogProbe {
-  const dialect = driver.dialect;
-  if (dialect === "postgresql") {
-    const schema = boundCatalogNamespace(driver);
-    return {
-      id: `column:${exists ? "exists" : "absent"}:${tableName}.${columnName}`,
-      sql: "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3 AND a.attnum > 0 AND NOT a.attisdropped)",
-      parameters: [
-        stringParam(schema),
-        stringParam(tableName),
-        stringParam(columnName),
-      ],
-      equals: exists,
-    };
-  }
-  if (dialect === "mysql") {
-    return {
-      id: `column:${exists ? "exists" : "absent"}:${tableName}.${columnName}`,
-      sql: "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = ?)",
-      parameters: [
-        mysqlNamespaceParam(driver, lifetime),
-        stringParam(tableName),
-        stringParam(columnName),
-      ],
-      equals: exists,
-    };
-  }
-  return {
-    id: `column:${exists ? "exists" : "absent"}:${tableName}.${columnName}`,
-    sql: "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
-    parameters: [stringParam(tableName), stringParam(columnName)],
-    equals: exists,
-  };
+  const d = driver.dialect;
+  const [sql, params] =
+    d === "postgresql"
+      ? [
+          existsSql(
+            `pg_catalog.pg_attribute a JOIN ${PG_CLASS_NS} ON c.oid = a.attrelid`,
+            "n.nspname = $1 AND c.relname = $2 AND a.attname = $3 AND a.attnum > 0 AND NOT a.attisdropped"
+          ),
+          pgParams(driver, tableName, columnName),
+        ]
+      : d === "mysql"
+        ? [
+            existsSql(
+              "information_schema.columns",
+              "table_schema = ? AND table_name = ? AND column_name = ?"
+            ),
+            myParams(driver, lifetime, tableName, columnName),
+          ]
+        : [
+            existsSql("pragma_table_info(?)", "name = ?"),
+            strParams(tableName, columnName),
+          ];
+  return existsProbe(
+    "column",
+    `${tableName}.${columnName}`,
+    exists,
+    sql,
+    params
+  );
 }
 
 export function indexExistsProbe(
@@ -228,44 +230,28 @@ export function indexExistsProbe(
   exists: boolean,
   lifetime: CatalogProbeLifetime = "live-command"
 ): CatalogProbe {
-  const dialect = driver.dialect;
-  if (dialect === "postgresql") {
-    const schema = boundCatalogNamespace(driver);
-    return {
-      id: `index:${exists ? "exists" : "absent"}:${indexName}`,
-      // An index exists only once it is VALID: an interrupted CONCURRENTLY
-      // build leaves the relation behind with indisvalid = false. Absence
-      // still means no relation of that name at all.
-      sql: `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace${exists ? " JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid AND x.indisvalid" : ""} WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'i')`,
-      parameters: [stringParam(schema), stringParam(indexName)],
-      equals: exists,
-    };
-  }
-  if (dialect === "mysql") {
-    return {
-      id: `index:${exists ? "exists" : "absent"}:${indexName}`,
-      sql: "SELECT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? AND index_name = ?)",
-      parameters: [
-        mysqlNamespaceParam(driver, lifetime),
-        stringParam(tableName),
-        stringParam(indexName),
-      ],
-      equals: exists,
-    };
-  }
-  return {
-    id: `index:${exists ? "exists" : "absent"}:${indexName}`,
-    sql: `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?)`,
-    parameters: [stringParam(indexName)],
-    equals: exists,
-  };
+  const d = driver.dialect;
+  const [sql, params] =
+    d === "postgresql"
+      ? [
+          existsSql(
+            `${PG_CLASS_NS}${exists ? " JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid AND x.indisvalid" : ""}`,
+            "n.nspname = $1 AND c.relname = $2 AND c.relkind = 'i'"
+          ),
+          pgParams(driver, indexName),
+        ]
+      : d === "mysql"
+        ? [
+            existsSql(
+              "information_schema.statistics",
+              "table_schema = ? AND table_name = ? AND index_name = ?"
+            ),
+            myParams(driver, lifetime, tableName, indexName),
+          ]
+        : [sqliteMaster("index"), strParams(indexName)];
+  return existsProbe("index", indexName, exists, sql, params);
 }
 
-/**
- * Whether a raw index carries its marker (PostgreSQL holds it as the index's
- * comment, written by a statement of its own after the index's): an index
- * that exists says nothing about it, so a stepwise run would skip the comment.
- */
 function rawIndexMarkerProbe(
   driver: MigrationDriver,
   index: IndexDef,
@@ -273,12 +259,15 @@ function rawIndexMarkerProbe(
 ): CatalogProbe {
   return {
     id: `index-marker:${present ? "present" : "absent"}:${index.name}`,
-    sql: "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'i' AND pg_catalog.obj_description(c.oid, 'pg_class') IS NOT DISTINCT FROM $3)",
-    parameters: [
-      stringParam(boundCatalogNamespace(driver)),
-      stringParam(index.name),
-      stringParam(RAW_INDEX_MARKER_PREFIX + rawIndexMarker(index)),
-    ],
+    sql: existsSql(
+      PG_CLASS_NS,
+      "n.nspname = $1 AND c.relname = $2 AND c.relkind = 'i' AND pg_catalog.obj_description(c.oid, 'pg_class') IS NOT DISTINCT FROM $3"
+    ),
+    parameters: pgParams(
+      driver,
+      index.name,
+      RAW_INDEX_MARKER_PREFIX + rawIndexMarker(index)
+    ),
     equals: present,
   };
 }
@@ -328,10 +317,8 @@ function autoViewProbes(
   const text = statement.trimStart();
   // A creation's drops are of what a hand left: none is proven.
   if (creating && text.startsWith("DROP ")) return null;
-  const pair = (probe: (exists: boolean) => CatalogProbe) => ({
-    pre: probe(!creating),
-    post: probe(creating),
-  });
+  const pair = (probe: (exists: boolean) => CatalogProbe) =>
+    probePair(creating, probe);
   if (text.startsWith("CREATE TABLE ") || text.startsWith("DROP TABLE "))
     return pair((exists) =>
       tableExistsProbe(driver, view, exists, "stored-artifact")
@@ -396,23 +383,17 @@ function createdIndexProbes(
   if (!(text.startsWith("CREATE ") && text.includes("INDEX"))) return null;
   const created = createdIndexName(statement);
   const index = indexes.find((item) => item.name === created);
-  if (!index) return null;
-  return {
-    pre: indexExistsProbe(
-      driver,
-      relation,
-      index.name,
-      false,
-      "stored-artifact"
-    ),
-    post: indexExistsProbe(
-      driver,
-      relation,
-      index.name,
-      true,
-      "stored-artifact"
-    ),
-  };
+  return index
+    ? probePair(true, (exists) =>
+        indexExistsProbe(
+          driver,
+          relation,
+          index.name,
+          exists,
+          "stored-artifact"
+        )
+      )
+    : null;
 }
 
 export function probeForGeneratedStatement(
@@ -440,50 +421,31 @@ export function probeForGeneratedStatement(
     const index = commentedRawIndex(operation, statement);
     return index === undefined
       ? null
-      : {
-          pre: rawIndexMarkerProbe(driver, index, false),
-          post: rawIndexMarkerProbe(driver, index, true),
-        };
+      : probePair(true, (present) =>
+          rawIndexMarkerProbe(driver, index, present)
+        );
   }
   switch (operation.type) {
     case "createTable":
-      if (text.startsWith("CREATE TABLE")) {
-        return {
-          pre: tableExistsProbe(
+      return text.startsWith("CREATE TABLE")
+        ? probePair(true, (exists) =>
+            tableExistsProbe(
+              driver,
+              operation.table.name,
+              exists,
+              "stored-artifact"
+            )
+          )
+        : createdIndexProbes(
             driver,
             operation.table.name,
-            false,
-            "stored-artifact"
-          ),
-          post: tableExistsProbe(
-            driver,
-            operation.table.name,
-            true,
-            "stored-artifact"
-          ),
-        };
-      }
-      return createdIndexProbes(
-        driver,
-        operation.table.name,
-        operation.table.indexes,
-        statement
-      );
+            operation.table.indexes,
+            statement
+          );
     case "dropTable":
-      return {
-        pre: tableExistsProbe(
-          driver,
-          operation.tableName,
-          true,
-          "stored-artifact"
-        ),
-        post: tableExistsProbe(
-          driver,
-          operation.tableName,
-          false,
-          "stored-artifact"
-        ),
-      };
+      return probePair(false, (exists) =>
+        tableExistsProbe(driver, operation.tableName, exists, "stored-artifact")
+      );
     case "addColumn": {
       const pre = columnExistsProbe(
         driver,
@@ -519,56 +481,35 @@ export function probeForGeneratedStatement(
       };
     }
     case "dropColumn":
-      return {
-        pre: columnExistsProbe(
+      return probePair(false, (exists) =>
+        columnExistsProbe(
           driver,
           operation.tableName,
           operation.columnName,
-          true,
+          exists,
           "stored-artifact"
-        ),
-        post: columnExistsProbe(
-          driver,
-          operation.tableName,
-          operation.columnName,
-          false,
-          "stored-artifact"
-        ),
-      };
+        )
+      );
     case "createIndex":
-      return {
-        pre: indexExistsProbe(
+      return probePair(true, (exists) =>
+        indexExistsProbe(
           driver,
           operation.tableName,
           operation.index.name,
-          false,
+          exists,
           "stored-artifact"
-        ),
-        post: indexExistsProbe(
-          driver,
-          operation.tableName,
-          operation.index.name,
-          true,
-          "stored-artifact"
-        ),
-      };
+        )
+      );
     case "dropIndex":
-      return {
-        pre: indexExistsProbe(
+      return probePair(false, (exists) =>
+        indexExistsProbe(
           driver,
           operation.tableName,
           operation.indexName,
-          true,
+          exists,
           "stored-artifact"
-        ),
-        post: indexExistsProbe(
-          driver,
-          operation.tableName,
-          operation.indexName,
-          false,
-          "stored-artifact"
-        ),
-      };
+        )
+      );
     case "createView":
       if (operation.view.auto)
         return autoViewProbes(
@@ -587,22 +528,15 @@ export function probeForGeneratedStatement(
           operation.view.indexes ?? [],
           statement
         );
-      return {
-        pre: viewExistsProbe(
+      return probePair(true, (exists) =>
+        viewExistsProbe(
           driver,
           operation.view.name,
-          false,
+          exists,
           "stored-artifact",
           operation.view.materialized
-        ),
-        post: viewExistsProbe(
-          driver,
-          operation.view.name,
-          true,
-          "stored-artifact",
-          operation.view.materialized
-        ),
-      };
+        )
+      );
     case "dropView":
       if (operation.auto)
         return autoViewProbes(
@@ -613,22 +547,15 @@ export function probeForGeneratedStatement(
           statement,
           false
         );
-      return {
-        pre: viewExistsProbe(
+      return probePair(false, (exists) =>
+        viewExistsProbe(
           driver,
           operation.viewName,
-          true,
+          exists,
           "stored-artifact",
           operation.materialized
-        ),
-        post: viewExistsProbe(
-          driver,
-          operation.viewName,
-          false,
-          "stored-artifact",
-          operation.materialized
-        ),
-      };
+        )
+      );
     default:
       return null;
   }

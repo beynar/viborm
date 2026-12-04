@@ -52,7 +52,7 @@ test("GeoPoint proof belongs to its column and its exact reserved constraint", (
   )`;
   expect(readSqliteGeoPointColumn(ddl, column, quote)).toBe("binary64");
   expect(() => readSqliteGeoPointColumn(null, column, quote)).toThrow(
-    "without the exact canonical"
+    "without canonical GeoPoint CHECK"
   );
 });
 
@@ -122,12 +122,12 @@ test("decimal catalog proof uses primary-key nullability and list storage", () =
         amount,
         quote
       )
-    ).toThrow("not a constraint VibORM wrote");
+    ).toThrow("unrecognized definition");
     for (const tail of ["bad", "0_0"]) {
       const malformed = `CREATE TABLE records (amount INTEGER CONSTRAINT viborm_decimal_amount_${tail} CHECK (1))`;
       expect(() =>
         readSqliteDecimalConstraint(malformed, amount, quote)
-      ).toThrow("not a constraint VibORM wrote");
+      ).toThrow("unrecognized definition");
       expect(
         sqliteColumnDefinitionCarriesDecimalDescriptor(malformed, "amount")
       ).toBe(false);

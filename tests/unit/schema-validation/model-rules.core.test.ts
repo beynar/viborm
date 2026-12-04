@@ -5,10 +5,9 @@ import { hydrateSchemaNames } from "@src/schema/hydration";
 import { validateSchema } from "@src/schema/validation";
 import { describe, expect, it } from "vitest";
 
-const DUPLICATE_KEY_MEMBER = /cannot repeat a field/i;
-const DENSE_STRING_MEMBERS = /fields must be a dense array of strings/i;
-const DUPLICATE_COMPOUND_NAME =
-  /name '.*' is already used by another compound key/i;
+const DUPLICATE_KEY_MEMBER = /duplicate field/i;
+const DENSE_STRING_MEMBERS = /Index fields must be strings/i;
+const DUPLICATE_COMPOUND_NAME = /name '.*' already used/i;
 const AMBIGUOUS_PUBLIC_SELECTOR = "I006";
 const RESERVED_MEMBER_NAME = "F010";
 
@@ -277,7 +276,7 @@ describe("model definition rules", () => {
       {
         code: RESERVED_MEMBER_NAME,
         message:
-          "Model 'record' declares a member named '_count'; '_count' is reserved for relation counts. Rename it, and use .map(\"_count\") on a renamed scalar to keep its column name.",
+          "'record._count' is reserved (relation counts); rename and use .map(\"_count\")",
         severity: "error",
         model: "record",
         field: "_count",
@@ -285,7 +284,7 @@ describe("model definition rules", () => {
       {
         code: RESERVED_MEMBER_NAME,
         message:
-          "Model 'record' declares a member named '_distance'; '_distance' is reserved for distance results. Rename it, and use .map(\"_distance\") on a renamed scalar to keep its column name.",
+          "'record._distance' is reserved (distance results); rename and use .map(\"_distance\")",
         severity: "error",
         model: "record",
         field: "_distance",
@@ -420,7 +419,7 @@ describe("model definition rules", () => {
     });
 
     expect(() => Reflect.apply(base.id, base, [["region", "owner"]])).toThrow(
-      "Compound ID field 'owner' is a relation and cannot be a key member"
+      "Compound ID field 'owner' is a relation"
     );
   });
 
@@ -554,7 +553,7 @@ describe("model member extraction", () => {
     });
 
     expect(() => hydrateSchemaNames({ account: model })).toThrow(
-      "Field '__proto__' in 'account' is invalid identifier"
+      "Field '__proto__' in 'account' is not a valid ASCII identifier (<=63 bytes)"
     );
     expect(errorCodes({ account: model })).toContain("F001");
   });

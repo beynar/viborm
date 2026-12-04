@@ -351,7 +351,7 @@ describe("Neon HTTP controlled transport execution", () => {
       })
     );
 
-    expect(error.message).toContain("malformed result payload");
+    expect(error.message).toContain("malformed result");
     expect(error.meta).toMatchObject({
       correlationId: "malformed-neon",
       driver: "neon-http",

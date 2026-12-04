@@ -49,9 +49,7 @@ test("a JavaScript-constructed string key refuses a non-string generator", () =>
     ...s.string()["~"].state,
     autoGenerate: { kind: "now" },
   });
-  expect(() => scalar.id()).toThrow(
-    "This generator is not a string identifier format"
-  );
+  expect(() => scalar.id()).toThrow("Not a string identifier format");
 });
 
 type InferScalarInput<

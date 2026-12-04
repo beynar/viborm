@@ -48,8 +48,7 @@ const MODEL_ROW_OPERATIONS = new Set<Operation>([
  * for both result views: this schema-only shape and Raptor 3's prepared
  * projection (`raptor3/shared/query.ts`) raise it.
  */
-export const DISTANCE_SELECTED_TWICE =
-  "Distance select supports only one _distance field per select.";
+export const DISTANCE_SELECTED_TWICE = "Only one _distance per select.";
 
 /**
  * The node one arm of a variant slot is read with, or `undefined` when the

@@ -533,10 +533,10 @@ describe("Snowflake refusals", () => {
     const db = client();
     await expect(
       db.$transaction(async (tx) => tx.author.count())
-    ).rejects.toThrow("does not support callback transactions");
+    ).rejects.toThrow("lacks callback transactions");
     await expect(
       db.$transaction([db.author.count(), db.post.count()])
-    ).rejects.toThrow("supports neither transactions nor atomic batch");
+    ).rejects.toThrow("lacks transactions and atomic batch");
     expect(server.requests).toEqual([]);
   });
 

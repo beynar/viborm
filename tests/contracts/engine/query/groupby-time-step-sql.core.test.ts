@@ -166,7 +166,7 @@ describe("every other engine refuses before any statement", () => {
         .catch((error: unknown) => error);
       expect(refusal).toBeInstanceOf(FeatureNotSupportedError);
       expect((refusal as Error).message).toBe(
-        "groupBy.timeStep is not supported. Grouping by a time step is supported on PostgreSQL only."
+        "groupBy.timeStep is not supported. Time-step groupBy is PostgreSQL-only."
       );
       await expect(
         client.$transaction([

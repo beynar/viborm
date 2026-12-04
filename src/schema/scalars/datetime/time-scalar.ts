@@ -10,6 +10,7 @@ import {
   createDefaultState,
   type DefaultValueInput,
   type GeneratorDefaultBrand,
+  rebaseOpts,
   type ScalarState,
   type UpdateState,
   updateState,
@@ -23,7 +24,7 @@ import type {
 } from "../native-types";
 import { temporalScalarChain } from "./chain";
 
-const timeBase = v.isoTime();
+const timeBase = /*#__PURE__*/ v.isoTime();
 
 export class TimeScalar<
   State extends ScalarState<"time">,
@@ -187,11 +188,7 @@ export class TimeScalar<
   };
 
   protected rebase(state: State) {
-    return v.isoTime({
-      nullable: state.nullable,
-      array: state.array,
-      schema: state.schema,
-    });
+    return v.isoTime(rebaseOpts(state));
   }
 
   /**

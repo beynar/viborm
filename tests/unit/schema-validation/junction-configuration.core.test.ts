@@ -107,11 +107,11 @@ describe("junction referential actions (§11.2.17)", () => {
     expect(() =>
       // @ts-expect-error §9.4: a junction action is cascade/restrict/noAction.
       junction().onDelete("setNull")
-    ).toThrow("cannot null a membership-key member");
+    ).toThrow("Invalid junction action");
     expect(() =>
       // @ts-expect-error §9.4: same rule for onUpdate.
       junction().onUpdate("setNull")
-    ).toThrow("cannot null a membership-key member");
+    ).toThrow("Invalid junction action");
   });
 
   it("carries the surviving actions onto both resolved junction sides", () => {

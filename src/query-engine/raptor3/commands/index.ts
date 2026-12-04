@@ -20,6 +20,7 @@ import {
   type EngineConfig,
   EngineSchema,
   isReadOperation,
+  memo,
   type Operation,
 } from "../shared/schema";
 import {
@@ -309,28 +310,27 @@ class PreparedCommand implements PreparedOperation {
             mayBeVisible: execution.writeMayBeVisible,
           }
         : undefined;
+    let binding: ExecutionBinding | undefined;
     if (driverOverride)
-      return this.execute(
-        { driver: driverOverride, kind: "borrowed-transaction", writeOutcome },
-        execution.context
-      );
-    if (engineDriver === this.#config.driver)
-      return this.execute(
-        writeOutcome && { kind: "standalone", writeOutcome },
-        execution.context
-      );
-    const region: MemberRollback = (execute, scoped) =>
-      engineDriver.withTransaction(execute, undefined, scoped);
-    return this.execute(
-      {
+      binding = {
+        driver: driverOverride,
+        kind: "borrowed-transaction",
+        writeOutcome,
+      };
+    else if (engineDriver === this.#config.driver)
+      binding = writeOutcome && { kind: "standalone", writeOutcome };
+    else {
+      const region: MemberRollback = (execute, scoped) =>
+        engineDriver.withTransaction(execute, undefined, scoped);
+      binding = {
         driver: engineDriver,
         kind: "borrowed-transaction",
         memberRollback: region,
         operationRegion: region,
         writeOutcome,
-      },
-      execution.context
-    );
+      };
+    }
+    return this.execute(binding, execution.context);
   }
 
   prepareSingle(
@@ -344,7 +344,7 @@ class PreparedCommand implements PreparedOperation {
     const value = this.#read();
     if (!value) return undefined;
     const context = this.#context(true, attribution);
-    context.publishPrepared(value, this.#missing);
+    context.pubPrep(value, this.#missing);
     return context.preparedBatch();
   }
 
@@ -368,74 +368,44 @@ class PreparedCommand implements PreparedOperation {
  * outlive every client, and a transient driver's parser (with whatever it
  * captures) must be released with it. A driver without a parser has one slot.
  */
-interface QueriesByResult {
-  readonly parsers: WeakMap<object, Queries>;
-  none?: Queries;
-}
-
-/**
- * Engines over the same resolved registry share one schema view and, per
- * adapter and result parser, one query owner: both derive only from those
- * inputs, so a client created per request reuses the warm per-model views
- * instead of rebuilding them.
- */
-const sharedEngines = new WeakMap<
-  object,
-  {
-    schema: EngineSchema;
-    queries: WeakMap<object, QueriesByResult>;
-  }
->();
+type SharedEngine = readonly [
+  EngineSchema,
+  WeakMap<object, [WeakMap<object, Queries>, Queries?]>,
+];
+const sharedEngines = new WeakMap<object, SharedEngine>();
 
 function sharedQueries(config: EngineConfig): Queries {
   const { adapter, result, backend } = config.driver;
-  const createQueries = (
-    ...args: ConstructorParameters<typeof SqlQueries>
-  ): Queries =>
-    backend
-      ? new (engineBackend(backend).queries)(...args)
-      : new SqlQueries(...args);
+  const make = (schema: EngineSchema): Queries =>
+    new (backend ? engineBackend(backend).queries : SqlQueries)(
+      schema,
+      adapter,
+      result
+    );
   const key = config.resolved?.registry;
-  let shared = key && sharedEngines.get(key);
-  if (!shared) {
-    shared = {
-      schema: new EngineSchema(config.schema, config.resolved),
-      queries: new WeakMap(),
-    };
-    if (key) sharedEngines.set(key, shared);
-  }
-  let byResult = shared.queries.get(adapter);
-  if (!byResult)
-    shared.queries.set(adapter, (byResult = { parsers: new WeakMap() }));
-  if (!result) {
-    return (byResult.none ??= createQueries(shared.schema, adapter, result));
-  }
-  let queries = byResult.parsers.get(result);
-  if (!queries) {
-    queries = createQueries(shared.schema, adapter, result);
-    byResult.parsers.set(result, queries);
-  }
-  return queries;
+  const fresh = (): SharedEngine => [
+    new EngineSchema(config.schema, config.resolved),
+    new WeakMap(),
+  ];
+  const [schema, byAdapter] = key ? memo(sharedEngines, key, fresh) : fresh();
+  const byResult = memo(
+    byAdapter,
+    adapter,
+    (): [WeakMap<object, Queries>, Queries?] => [new WeakMap()]
+  );
+  return result
+    ? memo(byResult[0], result, () => make(schema))
+    : (byResult[1] ??= make(schema));
 }
 
-/** The one operation owner of a client lineage: what its engines consult. */
 export type CommandEngine = ReturnType<typeof createCommandEngine>;
 
-/**
- * The engine of one client lineage, bound to that client's root driver.
- * `config.resolved` is the client's own already-composed topology index and
- * schema registry, handed over by identity: nothing is hydrated, validated or
- * registered a second time (note.md B-3).
- */
 export function createCommandEngine(config: EngineConfig) {
-  // One query owner for the prepared read. The adapter is pinned by identity
-  // across transaction scoping (`TransactionBoundDriver` copies
-  // `baseDriver.adapter`), so the statement and shape prepared here are valid for
-  // every binding of this driver's lineage.
   const queries = sharedQueries(config);
-  let byAdapter = renderers.get(config.schema);
-  if (!byAdapter) renderers.set(config.schema, (byAdapter = new WeakMap()));
-  byAdapter.set(config.driver.adapter, queries);
+  memo(renderers, config.schema, () => new WeakMap()).set(
+    config.driver.adapter,
+    queries
+  );
   const { driver } = config;
   const prepare = (
     modelName: string,
@@ -444,11 +414,6 @@ export function createCommandEngine(config: EngineConfig) {
     rows?: CallRows
   ): PreparedOperation =>
     new PreparedCommand(config, queries, modelName, requested, rawArgs, rows);
-  /**
-   * `$rows`: `model`'s rows a root read under the chain's rules takes, as a raw read's
-   * `FROM` item named `alias`. A model whose layers gate a field's reads is
-   * refused: `SELECT *` would disclose it to every row.
-   */
   const rowsOf = (
     model: AnyModel,
     alias: string,
@@ -457,17 +422,13 @@ export function createCommandEngine(config: EngineConfig) {
   ): Sql => {
     if (driver.backend) unsupported("$rows() needs an SQL driver");
     if (adapterPinnedTable(queries.adapter) === undefined)
-      unsupported(
-        "$rows() needs a driver bound to its database (a MySQL namespace): a caller's CTE could otherwise stand for a table its rows read"
-      );
+      unsupported("$rows() requires a namespace.");
     const scope = rows?.prepare(queries, instant);
     scope?.domain.project?.refuseGatedRows(model);
-    const view = (scope ? scope.domain.reads(scope) : queries) as SqlQueries;
-    return view.rowsOf(model, alias);
+    return ((scope ? scope.domain.reads(scope) : queries) as SqlQueries).rowsOf(
+      model,
+      alias
+    );
   };
-  /**
-   * `driver` is the root driver the engine is bound to: an operation run on
-   * any other driver runs in a scope its owner opened.
-   */
   return { driver, prepare, rowsOf };
 }

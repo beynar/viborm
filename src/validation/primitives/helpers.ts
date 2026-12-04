@@ -12,10 +12,24 @@ import type {
 } from "../types";
 import { isFunction } from "../value-guards";
 import { canonicalizeId, describeIdDomain, type IdDomain } from "./id-codec";
+import type { ObjectOptions, ObjectSchema } from "./object";
 
 // =============================================================================
 // Core Validation Primitives
 // =============================================================================
+
+export function withWrapped<S extends object>(
+  schema: S,
+  wrapped: VibSchema<any, any>,
+  extra?: object
+): S {
+  return Object.assign(schema, {
+    wrapped,
+    acceptsUndefined:
+      (wrapped as { acceptsUndefined?: boolean }).acceptsUndefined === true,
+    ...extra,
+  });
+}
 
 /**
  * Create a failure result with a single issue.
@@ -27,6 +41,49 @@ export function fail(
   const issue: ValidationIssue =
     path && path.length > 0 ? { message, path } : { message };
   return { issues: [issue] };
+}
+
+/** Pre-computed frozen failure for hot-path primitive checks. */
+export function frozenFail(message: string): ValidationFailure {
+  return Object.freeze({
+    issues: Object.freeze([Object.freeze({ message })]),
+  });
+}
+
+/** Replace `~standard.validate` in place via `wrap(previous)`. */
+export function patchValidate<S extends VibSchema<any, any>>(
+  schema: S,
+  wrap: (inner: (value: unknown) => any) => (value: unknown) => any
+): S {
+  const std = schema["~standard"];
+  Object.defineProperty(std, "validate", { value: wrap(std.validate) });
+  return schema;
+}
+
+/** Wrap an object schema with a custom validator while preserving its metadata and lazy getters. */
+export function wrapObjectSchema<
+  TEntries,
+  TOpts extends ObjectOptions | undefined,
+>(
+  schema: ObjectSchema<TEntries, TOpts>,
+  validate: ObjectSchema<TEntries, TOpts>["~standard"]["validate"]
+): ObjectSchema<TEntries, TOpts> {
+  const standard = schema["~standard"];
+  return {
+    ...schema,
+    parse: validate,
+    "~standard": {
+      version: standard.version,
+      vendor: standard.vendor,
+      validate,
+      get types() {
+        return standard.types;
+      },
+      get jsonSchema() {
+        return standard.jsonSchema;
+      },
+    },
+  };
 }
 
 /**
@@ -92,9 +149,15 @@ export function standardSchemaFailure(
 // =============================================================================
 
 // Pre-allocated error objects (avoid allocation in hot path)
-const ARRAY_TYPE_ERROR = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: "Expected array" })]),
-});
+const ARRAY_TYPE_ERROR = /* @__PURE__ */ frozenFail("Expected array");
+const ASYNC_ERROR = /* @__PURE__ */ frozenFail(
+  "Async schemas are not supported"
+);
+
+function rejectAsync(pending: PromiseLike<unknown>): ValidationFailure {
+  discardAsyncValidationResult(pending);
+  return ASYNC_ERROR;
+}
 
 // Pre-allocated null/undefined results for fast paths
 export const OK_NULL = Object.freeze({ value: null });
@@ -243,7 +306,7 @@ export function buildValidator<T, TOut, TSchemaOut = T>(
   // Build the core validator (base + schema + transform chain)
   let validate: ValidatorFn<any> = baseValidate;
 
-  if (disallowZero) validate = refusingZero(validate);
+  if (disallowZero) validate = thenValidate(validate, refuseZero);
 
   // The identifier domain is the first AND the last word on the value.
   // First, before the custom schema and the transform: a `.schema()` a caller
@@ -263,8 +326,13 @@ export function buildValidator<T, TOut, TSchemaOut = T>(
 
   // Chain custom schema validation (if any)
 
-  if (schema !== undefined)
-    validate = withCustomSchema(validate, schema, admitIdDomain);
+  if (schema !== undefined) {
+    const schemaValidate = schema["~standard"].validate;
+    validate = thenValidate(validate, (value) =>
+      runValidate(schemaValidate, value)
+    );
+    if (admitIdDomain) validate = thenValidate(validate, admitIdDomain);
+  }
 
   // Chain transform (if any)
   if (hasTransform) validate = withTransform(validate, transform!);
@@ -326,53 +394,28 @@ export function wrapped(
 // The rarely declared field options, each composed by its own function so a
 // field without them never compiles their setup.
 
-function refusingZero(prev: ValidatorFn<any>): ValidatorFn<any> {
-  return (value): ValidationResult<any> => {
-    const result = prev(value);
-    if (result.issues) return result;
-    const validated = (result as { value: unknown }).value;
-    if (validated === 0 || validated === 0n) {
-      return fail("Explicit zero is not portable for an auto-increment field");
-    }
-    return result;
-  };
-}
+const refuseZero: ValidatorFn<unknown> = (value) =>
+  value === 0 || value === 0n
+    ? fail("0 disallowed on auto-increment")
+    : ok(value);
 
-function withCustomSchema(
-  prev: ValidatorFn<any>,
-  schema: NonNullable<ScalarOptions<any, any>["schema"]>,
-  admitIdDomain: ValidatorFn<any> | undefined
-): ValidatorFn<any> {
-  const schemaValidate = schema["~standard"].validate;
-  const validate: ValidatorFn<any> = (v): ValidationResult<any> => {
-    const r = prev(v);
-    if (r.issues) return r;
-    const sr = schemaValidate(r.value);
-    if ("then" in sr) {
-      discardAsyncValidationResult(sr);
-      return fail("Async schemas are not supported");
-    }
-    if (sr.issues) return standardSchemaFailure(sr.issues);
-    return ok(sr.value);
-  };
-  return admitIdDomain ? thenValidate(validate, admitIdDomain) : validate;
+export function transformFail(error: unknown): ValidationResult<never> {
+  return fail(
+    `Transform failed: ${error instanceof Error ? error.message : String(error)}`
+  );
 }
 
 export function withTransform(
   prev: ValidatorFn<any>,
   fn: (value: any) => any
 ): ValidatorFn<any> {
-  return (v) => {
-    const r = prev(v);
-    if (r.issues) return r;
+  return thenValidate(prev, (value) => {
     try {
-      return ok(fn((r as { value: any }).value));
+      return ok(fn(value));
     } catch (error) {
-      return fail(
-        `Transform failed: ${error instanceof Error ? error.message : String(error)}`
-      );
+      return transformFail(error);
     }
-  };
+  });
 }
 
 // =============================================================================
@@ -454,6 +497,18 @@ export function createSchema<TInput, TOutput>(
   return schema as VibSchema<TInput, TOutput>;
 }
 
+export function runValidate<T>(
+  validate: (
+    value: unknown
+  ) => StandardSchemaV1.Result<T> | PromiseLike<StandardSchemaV1.Result<T>>,
+  value: unknown
+): ValidationResult<T> {
+  const result = validate(value);
+  if ("then" in result) return rejectAsync(result);
+  if (result.issues) return standardSchemaFailure(result.issues);
+  return ok(result.value);
+}
+
 /**
  * Validate a value against a StandardSchema.
  */
@@ -461,13 +516,5 @@ export function validateSchema<const S extends StandardSchemaV1>(
   schema: S,
   value: unknown
 ): ValidationResult<StandardSchemaV1.InferOutput<S>> {
-  const result = schema["~standard"].validate(value);
-  if ("then" in result) {
-    discardAsyncValidationResult(result);
-    return fail("Async schemas are not supported");
-  }
-  if (result.issues) {
-    return standardSchemaFailure(result.issues);
-  }
-  return ok((result as { value: StandardSchemaV1.InferOutput<S> }).value);
+  return runValidate(schema["~standard"].validate, value);
 }

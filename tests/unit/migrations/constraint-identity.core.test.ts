@@ -199,7 +199,7 @@ describe("foreign-key identity by name (the dialects that carry one)", () => {
         posts({ foreignKeys: [declaredFk] }),
         { refuseConstraintNameChurn: true }
       )
-    ).rejects.toThrow("different physical name");
+    ).rejects.toThrow("under different name");
   });
 
   it("one name whose definition changed is dropped and re-added", async () => {

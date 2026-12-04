@@ -15,12 +15,12 @@ import {
 
 const UNKNOWN_KEY = /Unknown key/;
 const NO_FILTER_ON_A_WALK = /\$through cannot filter a recurse walk/;
-const NO_LINK_ROW_ON_A_WALK = /\$through is not available on a recurse walk/;
+const NO_LINK_ROW_ON_A_WALK = /\$through is not supported on recurse/;
 const UUID = /^[0-9a-f-]{36}$/;
-const SIDES_DISAGREE = /different values for 'organization_id'/;
+const SIDES_DISAGREE = /rows disagree on 'organization_id'/;
 const ROLE_REQUIRED = /requires \$through\.role/;
-const MEMBER_COLUMN = /filled from the two rows/;
-const NOT_A_COLUMN = /not a column/;
+const MEMBER_COLUMN = /read-only junction key/;
+const NOT_A_COLUMN = /not a junction column/;
 
 /**
  * A junction that is a declared model, on a real database: its table, its own

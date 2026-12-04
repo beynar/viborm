@@ -63,8 +63,7 @@ describe("operation-schema wrapper delegation", () => {
       parse(wrapped, { select: { id: true }, include: { posts: true } })
         .issues?.[0]
     ).toEqual({
-      message:
-        "Mutually exclusive fields cannot be used together: select, include",
+      message: "Cannot use both select and include",
     });
     expect(parse(wrapped, null).issues?.[0]).toEqual({
       message: "Expected object",

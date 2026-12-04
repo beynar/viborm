@@ -25,7 +25,7 @@ import { type AnyRelation, isVariantRelationState } from "@schema/relation";
 import type { Cardinality } from "@schema/relation/static-membership";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
 import { lazyRecord } from "../lazy";
-import v from "../primitives/v";
+import { lazyRef } from "../primitives/lazy";
 import type { VibSchema } from "../types";
 import {
   type RelationAggregateSchema,
@@ -64,9 +64,7 @@ import {
   type ToOneIncludeSchema,
   type ToOneSelectSchema,
   toManyIncludeFactory,
-  toManySelectFactory,
   toOneIncludeFactory,
-  toOneSelectFactory,
 } from "./select-include";
 import {
   type ToManyUpdateSchema,
@@ -74,114 +72,6 @@ import {
   toManyUpdateFactory,
   toOneUpdateFactory,
 } from "./update";
-
-// =============================================================================
-// SCHEMA BUNDLES
-// =============================================================================
-
-const toOneSchemas = <
-  Source extends AnyModel,
-  Key,
-  S extends RelationState,
-  T extends SchemaGetter<S>,
->(
-  relation: AnyRelation,
-  resolved: ResolvedSlot,
-  reader: AnyModel,
-  targetSchemas: T
-) => {
-  const state = relation["~"].state as S;
-  return {
-    filter: v.lazyRef(() =>
-      toOneFilterFactory<Source, Key, S, T>(resolved, reader, targetSchemas)
-    ),
-    create: v.lazyRef(() =>
-      toOneCreateFactory<Source, Key, S, T>(resolved, targetSchemas)
-    ),
-    update: v.lazyRef(() =>
-      toOneUpdateFactory<Source, Key, S, T>(state, resolved, targetSchemas)
-    ),
-    select: v.lazyRef(() =>
-      toOneSelectFactory<Source, Key, S, T>(
-        relation,
-        resolved,
-        reader,
-        targetSchemas
-      )
-    ),
-    include: v.lazyRef(() =>
-      toOneIncludeFactory<Source, Key, S, T>(
-        relation,
-        resolved,
-        reader,
-        targetSchemas
-      )
-    ),
-    orderBy: toOneOrderByFactory<S, T>(relation, targetSchemas),
-    countFilter: v.lazyRef(() => countFilterFactory(state, targetSchemas)),
-    aggregate: v.lazyRef(toOneAggregateRefusal),
-  };
-};
-
-const toManySchemas = <
-  Source extends AnyModel,
-  Key,
-  S extends RelationState,
-  T extends SchemaGetter<S>,
->(
-  relation: AnyRelation,
-  resolved: ResolvedSlot,
-  reader: AnyModel,
-  targetSchemas: T,
-  junctionSchemas: JunctionSchemas
-) => {
-  const state = relation["~"].state as S;
-  return {
-    filter: v.lazyRef(() =>
-      toManyFilterFactory<Source, Key, S, T>(
-        resolved,
-        reader,
-        targetSchemas,
-        junctionSchemas
-      )
-    ),
-    create: v.lazyRef(() =>
-      toManyCreateFactory<Source, Key, S, T>(
-        resolved,
-        targetSchemas,
-        junctionSchemas
-      )
-    ),
-    update: v.lazyRef(() =>
-      toManyUpdateFactory<Source, Key, S, T>(
-        resolved,
-        targetSchemas,
-        junctionSchemas
-      )
-    ),
-    select: v.lazyRef(() =>
-      toManySelectFactory<Source, Key, S, T>(
-        relation,
-        resolved,
-        reader,
-        targetSchemas,
-        junctionSchemas
-      )
-    ),
-    include: v.lazyRef(() =>
-      toManyIncludeFactory<Source, Key, S, T>(
-        relation,
-        resolved,
-        reader,
-        targetSchemas,
-        junctionSchemas
-      )
-    ),
-    orderBy: v.lazyRef(() => toManyOrderByFactory(relation)),
-    countFilter: v.lazyRef(() => countFilterFactory(state, targetSchemas)),
-    aggregate: v.lazyRef(() => relationAggregateFactory<S, T>(targetSchemas)),
-  };
-};
 
 // =============================================================================
 // TYPE INFERENCE
@@ -217,37 +107,6 @@ export type ToManySchemas<
   aggregate: RelationAggregateSchema<S>;
 };
 
-/**
- * A relation's schemas are decided by ITS OWN cardinality, and by nothing else.
- *
- * This is the FIRST step of §8.2's dispatch — cardinality, then target kind,
- * then resolved membership. The target-kind step lives one level up
- * (`getPolymorphicRelationsSchemas` owns the variant half's eight families);
- * the membership step lives inside the create/update families, where the
- * projection and the clearability owner answer it.
- *
- * The polymorphic-inverse dispatch that used to live here — a second to-one and a
- * second to-many family, spelled key by key — is gone: what differs about a
- * ROW-HELD variant inverse is which target schema its nested payloads write
- * into and whether its membership can be cleared, and both facts are now the
- * `nested-data-projection` and `clearability` owners', read by the same four
- * verb factories.
- *
- * BOTH COLLECTION INVERSE ARITIES ARE ORDINARY. A variant-bound to-many is a
- * fixed-variant junction VIEW (§9.5): the binder supplies the same
- * `ResolvedJunctionTopology` in reverse orientation, and `RelationJunctionPart` /
- * `JunctionStatements` — written entirely against `membership.source` /
- * `membership.target` — own every verb unchanged. A variant-bound singular slot
- * is one member-junction row under a UNIQUE over the complete variant side,
- * which is a to-one slot with a to-one slot's vocabulary.
- * `RelationJunctionToOnePart` lowers its four correlated spellings, so the
- * ordinary to-one families serve it verbatim and there is nothing left here to
- * substitute.
- *
- * The removal verbs hang on the two derived facts alone — `slotMayBeEmpty` and
- * `membershipCanBeCleared`, both read from the ONE resolved edge — rather than
- * on a declared flag a schema author had to remember to write.
- */
 export type GetRelationSchemas<
   Source extends AnyModel,
   Key,
@@ -273,26 +132,62 @@ export const getRelationSchemas = <
   targetSchemas: T,
   junctionSchemas?: JunctionSchemas
 ) => {
-  const isToMany = relation["~"].state.cardinality === "many";
-  // The bundle builders are left to INFER, so the union each write family really
-  // carries is visible inside this function; {@link GetRelationSchemas} is the
-  // type-level owner of which arm a given `<Source, Key, S>` lands on, and this is
-  // the single seam where the two meet — the same boundary crossing this return
-  // has always performed.
-  return (isToMany
-    ? toManySchemas<Source, Key, S, T>(
-        relation,
-        resolved,
-        reader,
-        targetSchemas,
-        junctionSchemas
-      )
-    : toOneSchemas<Source, Key, S, T>(
-        relation,
-        resolved,
-        reader,
-        targetSchemas
-      )) as unknown as GetRelationSchemas<Source, Key, S>;
+  const state = relation["~"].state as S;
+  const isMany = state.cardinality === "many";
+  const projection = () =>
+    isMany
+      ? toManyIncludeFactory<Source, Key, S, T>(
+          relation,
+          resolved,
+          reader,
+          targetSchemas,
+          junctionSchemas
+        )
+      : toOneIncludeFactory<Source, Key, S, T>(
+          relation,
+          resolved,
+          reader,
+          targetSchemas
+        );
+  return {
+    filter: lazyRef(() =>
+      isMany
+        ? toManyFilterFactory<Source, Key, S, T>(
+            resolved,
+            reader,
+            targetSchemas,
+            junctionSchemas
+          )
+        : toOneFilterFactory<Source, Key, S, T>(resolved, reader, targetSchemas)
+    ),
+    create: lazyRef(() =>
+      isMany
+        ? toManyCreateFactory<Source, Key, S, T>(
+            resolved,
+            targetSchemas,
+            junctionSchemas
+          )
+        : toOneCreateFactory<Source, Key, S, T>(resolved, targetSchemas)
+    ),
+    update: lazyRef(() =>
+      isMany
+        ? toManyUpdateFactory<Source, Key, S, T>(
+            resolved,
+            targetSchemas,
+            junctionSchemas
+          )
+        : toOneUpdateFactory<Source, Key, S, T>(state, resolved, targetSchemas)
+    ),
+    select: lazyRef(projection),
+    include: lazyRef(projection),
+    orderBy: isMany
+      ? lazyRef(() => toManyOrderByFactory(relation))
+      : toOneOrderByFactory<S, T>(relation, targetSchemas),
+    countFilter: lazyRef(() => countFilterFactory(state, targetSchemas)),
+    aggregate: isMany
+      ? lazyRef(() => relationAggregateFactory<S, T>(targetSchemas))
+      : lazyRef(toOneAggregateRefusal),
+  } as unknown as GetRelationSchemas<Source, Key, S>;
 };
 
 /**
@@ -363,7 +258,7 @@ const resolvedSlotOrThrow = (
   throw new ValidationError({ kind: "registry", property: field }, [
     {
       path: `${model}.${field}`,
-      message: `The resolved relation index does not describe '${model}.${field}'`,
+      message: `Relation index missing '${model}.${field}'`,
     },
   ]);
 };

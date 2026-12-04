@@ -137,8 +137,7 @@ export function readMysqlDecimalListMarker(
   const descriptor = readStoredDecimalDescriptor(match[1], match[2], "mysql");
   if (descriptor !== undefined) return descriptor;
   throw new MigrationError(
-    "The stored MySQL column comment uses VibORM's reserved decimal-list marker but carries an invalid fixed-decimal descriptor. " +
-      "A reserved marker must contain finite safe integers inside the complete MySQL decimal domain; repair or remove the comment before running migrations.",
+    "MySQL column comment has invalid reserved decimal-list marker.",
     VibORMErrorCode.INVALID_INPUT
   );
 }

@@ -158,7 +158,7 @@ describe("a compiled transition states why it cannot be rolled back", () => {
     expect(compiled.rollback).toEqual({
       kind: "irreversible",
       reason:
-        'Cannot invert dropTable "ghost": table not found in previous snapshot.',
+        'Cannot invert dropTable "ghost": missing from previous snapshot.',
     });
   });
 

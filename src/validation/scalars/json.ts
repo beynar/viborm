@@ -1,9 +1,26 @@
 import { JsonNull, type JsonNullKind, jsonNullKindOf } from "@schema/json-null";
 import type { ScalarState } from "@schema/scalars/common";
 import { lazyScalarSchemas } from "../lazy";
-import { createSchema, fail, ok, validateSchema } from "../primitives/helpers";
+import { array } from "../primitives/array";
+import { enum_ } from "../primitives/enum";
+import {
+  createSchema,
+  fail,
+  issuesUnder,
+  ok,
+  patchValidate,
+  validateSchema,
+} from "../primitives/helpers";
+import { json } from "../primitives/json";
+import { jsonNullOr, jsonWrite } from "../primitives/json-null";
+import { number } from "../primitives/number";
+import { object } from "../primitives/object";
+import { noFieldRef } from "../primitives/operand";
 import { valueNodeOr } from "../primitives/parameter";
-import v, { type V } from "../primitives/v";
+import { shorthandUpdate } from "../primitives/shorthand";
+import { string } from "../primitives/string";
+import { union } from "../primitives/union";
+import type { V } from "../primitives/v";
 import type { VibSchema } from "../types";
 import { isRecord } from "../value-guards";
 import { requireFilterOperation } from "./negatable-filter";
@@ -146,69 +163,34 @@ type JsonCreateSchema<
 
 const JSON_PATH_ARRAY_INDEX = /^\d+$/;
 
-const JSON_PATH_GRAMMAR =
-  "The supported grammar is '$', '$.key', '$.key[0]' and nothing else; use the array form (path: ['a', 'b']) for keys containing '.', '[' or ']'.";
-
-const unsupportedPathString = (raw: string, reason: string): string =>
-  `JSON filter has an unsupported path string '${raw}': ${reason}. ${JSON_PATH_GRAMMAR}`;
-
-/**
- * Parse Prisma-MySQL's string path form ('$.a.b', '$.arr[0]') into the array
- * form the preparer, the adapters and every dialect already speak.
- *
- * The grammar is DELIBERATELY small: '$' root, '.key' object steps, '[N]'
- * array indices. Quoted labels ('$."a b"'), wildcards ('$.*', '[*]'),
- * '[last]' and negative indices are REFUSED rather than half-supported —
- * SQLite's path grammar has no escape syntax inside quoted labels, so a
- * larger grammar could not stay portable. A '.' inside a key is a separator
- * here and can only be spelled with the array form (path: ['weird.key']).
- * A segment carrying '"' or '\\' falls through to the portability rule
- * below, which refuses it exactly as it does for the array form.
- */
 const parseJsonStringPath = (raw: string): string[] | string => {
-  if (!raw.startsWith("$")) {
-    return unsupportedPathString(raw, "a path string must start with '$'");
-  }
+  const err = (reason: string) => `Invalid JSON path '${raw}': ${reason}.`;
+  if (!raw.startsWith("$")) return err("must start with '$'");
   const segments: string[] = [];
   let index = 1;
   while (index < raw.length) {
     const char = raw[index];
     if (char === ".") {
-      index += 1;
-      const start = index;
+      const start = ++index;
       while (index < raw.length && raw[index] !== "." && raw[index] !== "[") {
         index += 1;
       }
       const key = raw.slice(start, index);
-      if (key.length === 0) {
-        return unsupportedPathString(raw, "an object key may not be empty");
-      }
-      if (key.includes("*")) {
-        // '$.*' means "any member" in MySQL's JSONPath. Reading it as a key
-        // literally named '*' would silently answer a different question,
-        // so refuse it; a real '*' key is addressable via the array form.
-        return unsupportedPathString(raw, "wildcards are not supported");
-      }
+      if (key.length === 0) return err("empty key");
+      if (key.includes("*")) return err("wildcards unsupported");
       segments.push(key);
-      continue;
-    }
-    if (char === "[") {
+    } else if (char === "[") {
       const close = raw.indexOf("]", index);
-      if (close === -1) {
-        return unsupportedPathString(raw, "an unclosed '['");
-      }
+      if (close === -1) return err("unclosed '['");
       const digits = raw.slice(index + 1, close);
       if (!JSON_PATH_ARRAY_INDEX.test(digits)) {
-        return unsupportedPathString(
-          raw,
-          `'[${digits}]' is not a non-negative integer array index`
-        );
+        return err(`invalid index '[${digits}]'`);
       }
       segments.push(digits);
       index = close + 1;
-      continue;
+    } else {
+      return err(`unexpected '${char}'`);
     }
-    return unsupportedPathString(raw, `unexpected '${char}'`);
   }
   return segments;
 };
@@ -222,87 +204,38 @@ const parseJsonStringPath = (raw: string): string[] | string => {
  * MySQL would make one question answer three ways. The SQLite adapter's own
  * throw stays what it says it is — a defensive backstop.
  */
-const portablePathRefusal = (
-  segments: readonly string[]
-): string | undefined =>
-  segments.some((segment) => segment.includes('"') || segment.includes("\\"))
-    ? "JSON filter requires a portable JSON path; segments containing '\"' or '\\' are not supported."
-    : undefined;
+const checkPortablePath = (segments: string[]) =>
+  segments.some((s) => s.includes('"') || s.includes("\\"))
+    ? fail("JSON path cannot contain '\"' or '\\'.")
+    : ok(segments);
 
-const jsonPathSegments = v.array(v.string());
-const jsonPathString = v.string();
+const jsonPathSchema: JsonPathOperand = Object.assign(
+  createSchema<readonly string[] | string, string[]>("union", (value) => {
+    if (Array.isArray(value)) return checkPortablePath(value.map(String));
+    if (typeof value !== "string") return fail("Expected string or string[]");
+    const parsed = parseJsonStringPath(value);
+    return typeof parsed === "string"
+      ? fail(parsed)
+      : checkPortablePath(parsed);
+  }),
+  { options: [array(string()), string()] }
+);
 
-const buildJsonPathSchema = (): JsonPathOperand => {
-  const schema = createSchema<readonly string[] | string, string[]>(
-    "union",
-    (value) => {
-      if (Array.isArray(value)) {
-        const segments = value.map(String);
-        const refusal = portablePathRefusal(segments);
-        return refusal ? fail(refusal) : ok(segments);
-      }
-      if (typeof value !== "string") {
-        return fail("Expected string or array of strings");
-      }
-      const parsed = parseJsonStringPath(value);
-      if (typeof parsed === "string") return fail(parsed);
-      const refusal = portablePathRefusal(parsed);
-      return refusal ? fail(refusal) : ok(parsed);
-    }
-  );
-  // `type`/`options` mirror `v.union` so introspection (JSON Schema
-  // conversion) sees the two spellings it expects.
-  (schema as { options?: unknown }).options = [
-    jsonPathSegments,
-    jsonPathString,
-  ];
-  return schema;
-};
-
-/**
- * The operators `mode: "insensitive"` governs. `equals`/`not`/`array_*`
- * compare whole JSON values, not text, so folding them would be meaningless
- * — which is why an inert `mode` is refused rather than ignored.
- */
 const MODE_GOVERNED_OPERATORS = [
   "string_contains",
   "string_starts_with",
   "string_ends_with",
 ] as const;
 
-const INERT_MODE_REFUSAL =
-  "JSON filter sets mode: 'insensitive' but has no string_contains/string_starts_with/string_ends_with operation for it to apply to.";
-
-/**
- * Fail closed on an inert `mode: "insensitive"`. A mode declared on THIS
- * object must govern a string operator here, or a nested `not` that inherits
- * it; otherwise the engine would accept the key and silently do nothing.
- * Inherited modes are exempt — `{ mode, string_contains, not: { equals } }`
- * is legitimate, and only the arm that spelled `mode` has to justify it.
- *
- * A SENTINEL `not` (`not: DbNull`) is not an exemption: it inherits nothing
- * and case-folds nothing, so a mode declared beside it governs exactly
- * nothing and has to be refused like any other inert one.
- */
 const inertModeRefusal = (
   value: Record<string, unknown>
-): string | undefined => {
-  if (value.mode !== "insensitive") return undefined;
-  if (value.not !== undefined && jsonNullKindOf(value.not) === undefined) {
-    return undefined;
-  }
-  return MODE_GOVERNED_OPERATORS.some(
-    (operator) => value[operator] !== undefined
-  )
-    ? undefined
-    : INERT_MODE_REFUSAL;
-};
+): string | undefined =>
+  value.mode === "insensitive" &&
+  (value.not === undefined || jsonNullKindOf(value.not) !== undefined) &&
+  !MODE_GOVERNED_OPERATORS.some((op) => value[op] !== undefined)
+    ? "JSON mode 'insensitive' requires string_* operator."
+    : undefined;
 
-/**
- * A sentinel names the database NULL or the JSON null of the WHOLE column, so
- * under a `path` (the filter's own, which also scopes its `not`) it means
- * nothing; `equals: null` is the JSON null at that path.
- */
 const pathSentinelRefusal = (
   value: Record<string, unknown>
 ): string | undefined => {
@@ -314,7 +247,7 @@ const pathSentinelRefusal = (
     (isRecord(not) ? jsonNullKindOf(not.equals) : undefined);
   return (
     sentinel &&
-    `JSON filter cannot combine 'path' with the ${sentinel} sentinel: the sentinels distinguish the database NULL from the JSON null value of the WHOLE column. Use 'path' with 'equals: null' to test for a JSON null at that path.`
+    `JSON filter cannot combine 'path' with ${sentinel}; use 'equals: null'.`
   );
 };
 
@@ -325,66 +258,48 @@ const pathSentinelRefusal = (
 const buildJsonFilterSchema = <S extends V.Schema>(
   schema: S
 ): JsonFilterSchema<S> => {
-  const comparisonOperand = v.union([v.number(), v.string()]);
-  const operand = v.noFieldRef(schema, JSON_FILTER_SITE);
-  const nullOperand = v.jsonNullOr(FILTER_SENTINELS, operand, JSON_FILTER_SITE);
+  const comparisonOperand = union([number(), string()]);
+  const str = string();
+  const operand = noFieldRef(schema, JSON_FILTER_SITE);
+  const nullOperand = jsonNullOr(FILTER_SENTINELS, operand, JSON_FILTER_SITE);
   const entries = {
     equals: valueNodeOr(nullOperand),
-    path: buildJsonPathSchema(),
-    mode: v.enum(["default", "insensitive"]),
+    path: jsonPathSchema,
+    mode: enum_(["default", "insensitive"]),
     lt: comparisonOperand,
     lte: comparisonOperand,
     gt: comparisonOperand,
     gte: comparisonOperand,
-    string_contains: v.string(),
-    string_starts_with: v.string(),
-    string_ends_with: v.string(),
+    string_contains: str,
+    string_starts_with: str,
+    string_ends_with: str,
     array_contains: operand,
     array_starts_with: operand,
     array_ends_with: operand,
   };
-  // `path` and `mode` SCOPE the filter; the refusal below is what makes
-  // `{ path: ['status'] }` fail closed instead of comparing the whole
-  // document, and what makes a declared `mode` justify itself.
   const refuse = (value: Record<string, unknown>): string | undefined =>
     requireFilterOperation(value) ??
     inertModeRefusal(value) ??
     pathSentinelRefusal(value);
-  const filter = v.object(entries, { refuse });
-  const jsonFilter = v.object(
+  const filter = object(entries, { refuse });
+  const jsonFilter = object(
     {
       ...entries,
-      // `not: DbNull` / `not: JsonNull` / `not: AnyNull` are the sentinel
-      // spellings Prisma uses; the nested filter object stays available for
-      // everything else (`not: { equals: … }`).
-      not: v.jsonNullOr(FILTER_SENTINELS, filter, JSON_FILTER_SITE),
+      not: jsonNullOr(FILTER_SENTINELS, filter, JSON_FILTER_SITE),
     },
     { refuse }
   );
-  // A sentinel is an operand: in the field's own position it compares
-  // nothing, so it is refused by name there instead of read as an object.
-  const validate = jsonFilter["~standard"].validate;
-  Object.defineProperty(jsonFilter["~standard"], "validate", {
-    value: (value: unknown) => {
-      const sentinel = jsonNullKindOf(value);
-      return sentinel
-        ? fail(
-            `${sentinel} is an operand, not a JSON filter; compare with { equals: ${sentinel} }.`
-          )
-        : validate(value);
-    },
+  patchValidate(jsonFilter, (validate) => (value) => {
+    const sentinel = jsonNullKindOf(value);
+    return sentinel
+      ? fail(`${sentinel} is not a JSON filter; use { equals: ${sentinel} }.`)
+      : validate(value);
   });
   return jsonFilter as unknown as JsonFilterSchema<S>;
 };
 
-/**
- * The refusal a bare top-level `null` gets in write position, spelled per
- * field so it can only recommend sentinels the field can actually store.
- */
 const nullWriteRefusal = (nullable: boolean): string =>
-  nullable
-    ? "null is ambiguous in JSON write data: it could mean the database NULL or the JSON value null. Use DbNull for the database NULL, or JsonNull for the JSON value null."
-    : "null is ambiguous in JSON write data: it could mean the database NULL or the JSON value null. This field is not nullable, so use JsonNull to write the JSON value null.";
+  `Use ${nullable ? "DbNull or JsonNull" : "JsonNull"} instead of null in JSON write.`;
 
 const buildJsonWriteOperand = <
   F extends ScalarState<"json">,
@@ -393,25 +308,13 @@ const buildJsonWriteOperand = <
   state: F,
   schema: S
 ): JsonWriteOperand<F, S> =>
-  v.jsonWrite(
+  jsonWrite(
     state.nullable ? NULLABLE_WRITE_SENTINELS : NON_NULLABLE_WRITE_SENTINELS,
-    // `create`/`update` are closed to field references for the same reason the
-    // filter operands are, with a worse failure mode: an unguarded token is not
-    // merely bound and ignored, it is WRITTEN — the ORM's own
-    // `{ model, field, type, list }` record lands in the user's JSON column as
-    // if it were their data.
-    v.noFieldRef(schema, JSON_DATA_SITE),
+    noFieldRef(schema, JSON_DATA_SITE),
     JSON_DATA_SITE,
     nullWriteRefusal(state.nullable)
   ) as JsonWriteOperand<F, S>;
 
-/**
- * A one-key `{ set }` object is the write ENVELOPE on every JSON write path —
- * create, createMany, both arms of upsert and nested creates as on update
- * (decision 5) — so `{ set: v }` stores `v`. It is unwrapped once: a literal
- * one-key `set` document is written `{ set: { set: v } }`, and an invalid
- * envelope value is refused, never retried as a document.
- */
 const isSetEnvelope = (value: unknown): value is { set: unknown } =>
   isRecord(value) &&
   Object.hasOwn(value, "set") &&
@@ -425,21 +328,16 @@ const buildJsonUpdateSchema = <
   schema: S
 ): JsonUpdateSchema<F, S> => {
   const operand = buildJsonWriteOperand(state, schema);
-  const explicit = v.object({ set: operand }, { partial: false });
-  const direct = v.shorthandUpdate(operand);
-  const update = v.union([explicit, direct]);
-  Object.defineProperty(update["~standard"], "validate", {
-    value: (value: unknown) =>
+  const explicit = object({ set: operand }, { partial: false });
+  const direct = shorthandUpdate(operand);
+  return patchValidate(
+    union([explicit, direct]),
+    () => (value) =>
       isSetEnvelope(value)
         ? validateSchema(explicit, value)
-        : validateSchema(direct, value),
-  });
-  return update;
+        : validateSchema(direct, value)
+  );
 };
-
-// =============================================================================
-// JSON SCHEMA BUILDER
-// =============================================================================
 
 export interface JsonSchemas<F extends ScalarState<"json">> {
   base: F["base"];
@@ -454,45 +352,36 @@ export const buildJsonSchema = <F extends ScalarState<"json">>(
   return lazyScalarSchemas<JsonSchemas<F>>({
     base: state.base,
     create: () => {
-      const operand = buildJsonWriteOperand(state, v.json(state));
-      const validate = operand["~standard"].validate;
-      const admit = (value: unknown) => {
-        if (value !== undefined || !state.hasDefault) return validate(value);
-        let defaultValue: unknown;
-        try {
-          defaultValue =
-            typeof state.default === "function"
-              ? state.default()
-              : state.default;
-        } catch {
-          return fail("JSON default failed");
-        }
-        if (defaultValue === undefined)
-          return fail("JSON default must resolve to a value");
-        // Omission preserves SQL NULL for nullable fields; an explicit JSON
-        // null default uses the same sentinel admitted by ordinary writes.
-        if (defaultValue === null)
-          return state.nullable ? ok(null) : validate(JsonNull);
-        return validate(defaultValue);
-      };
-      Object.defineProperty(operand["~standard"], "validate", {
-        value: (value: unknown) => {
+      const operand = buildJsonWriteOperand(state, json(state));
+      patchValidate(operand, (validate) => {
+        const admit = (value: unknown) => {
+          if (value !== undefined || !state.hasDefault) return validate(value);
+          let defaultValue: unknown;
+          try {
+            defaultValue =
+              typeof state.default === "function"
+                ? state.default()
+                : state.default;
+          } catch {
+            return fail("JSON default failed");
+          }
+          if (defaultValue === undefined)
+            return fail("JSON default must resolve to a value");
+          if (defaultValue === null)
+            return state.nullable ? ok(null) : validate(JsonNull);
+          return validate(defaultValue);
+        };
+        return (value) => {
           if (!isSetEnvelope(value)) return admit(value);
           const result = admit(value.set);
-          // Rooted under `set`, as the update's envelope reports them.
           return result.issues
-            ? {
-                issues: result.issues.map(({ message, path }) => ({
-                  message,
-                  path: ["set", ...(path ?? [])],
-                })),
-              }
+            ? { issues: issuesUnder("set", result.issues) }
             : result;
-        },
+        };
       });
       return operand as JsonCreateSchema<F, V.Json<F>>;
     },
     update: () => buildJsonUpdateSchema<F, F["base"]>(state, state.base),
-    filter: () => buildJsonFilterSchema(v.json()),
+    filter: () => buildJsonFilterSchema(json()),
   });
 };

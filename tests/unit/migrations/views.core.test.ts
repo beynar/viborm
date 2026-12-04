@@ -79,22 +79,20 @@ const H1 = "1".repeat(40);
 const H2 = "2".repeat(40);
 const H3 = "3".repeat(40);
 
-const NOT_HEX = /hash must be 40 lowercase hex characters/;
-const MISSING_SQL = /is missing sql/;
-const UNSORTED_VIEWS = /views must be sorted by name, each name once/;
-const EMPTY_VIEWS = /views must be a non-empty array when present/;
-const UNSORTED_READS = /dependsOn must be sorted, each name once/;
-const UNKNOWN_KEY = /has unknown key/;
-const NOT_DECLARED = /does not declare it, so nothing says how to create it/;
-const TABLE_OVER_VIEW =
-  /relation "v" is a view VibORM did not create, but this schema declares a table/;
-const VIEW_OVER_TABLE =
-  /relation "v" is a table, but this schema declares a view of that name/;
+const NOT_HEX = /\.hash invalid/;
+const MISSING_SQL = /missing sql/;
+const UNSORTED_VIEWS = /views not sorted\/unique/;
+const EMPTY_VIEWS = /views must be non-empty array/;
+const UNSORTED_READS = /dependsOn not sorted\/unique/;
+const UNKNOWN_KEY = /unknown key/;
+const NOT_DECLARED = /not declared in schema/;
+const TABLE_OVER_VIEW = /"v" unmanaged view conflicts with table/;
+const VIEW_OVER_TABLE = /"v" unmanaged table conflicts with view/;
 const VIEW_OVER_FOREIGN_VIEW =
-  /relation "v" is a view VibORM did not create, but this schema declares a view/;
+  /"v" unmanaged view \(not VibORM\) conflicts with view/;
 const SNOWFLAKE_VIEW = /Snowflake cannot create a view here/;
 const SNOWFLAKE_DROP = /Snowflake cannot drop a view here/;
-const OUTSIDE_LIST = /declares a view outside the authenticated managed-table/;
+const OUTSIDE_LIST = /view outside managed tables/;
 
 const table = (name: string, columns = ["id", "title"]): TableDef => ({
   name,
@@ -706,7 +704,7 @@ describe("inverse", () => {
       invertOperations([{ type: "dropView", viewName: "gone" }], previous)
         .warnings
     ).toEqual([
-      'Cannot invert dropView "gone": view not found in previous snapshot.',
+      'Cannot invert dropView "gone": missing from previous snapshot.',
     ]);
   });
 });

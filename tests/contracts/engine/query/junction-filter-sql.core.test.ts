@@ -122,4 +122,21 @@ describe("a many-to-many relation filter", () => {
         membership
       );
   });
+
+  test("joins the junction inside a nested relation filter even on a bounded PostgreSQL read", () => {
+    const postgres = engineFor("postgresql");
+    const statement = postgres.build(tag, "findMany", {
+      where: {
+        posts: {
+          some: {
+            tags: { some: { name: "orm" } },
+          },
+        },
+      },
+      take: 20,
+    });
+    expect(statement.toStatement("$n")).toContain(
+      'EXISTS (SELECT 1 FROM "public"."post_tag" AS "q3" INNER JOIN "public"."tag" AS "q2" ON "q2"."id" = "q3"."tagId" WHERE (("q3"."post_1" = "q1"."tenant" AND "q3"."post_2" = "q1"."local") AND "q2"."name" = $1))'
+    );
+  });
 });

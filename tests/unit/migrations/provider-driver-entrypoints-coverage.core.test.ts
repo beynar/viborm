@@ -305,7 +305,7 @@ describe("provider migration-driver public entrypoints", () => {
 
     expect(failure).toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining("could not prove"),
+      message: expect.stringContaining("PostgreSQL schema preflight failed"),
     });
     expect(failure).not.toBe(providerFailure);
     expect(String(failure)).not.toContain(providerFailure.message);

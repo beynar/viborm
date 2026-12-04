@@ -310,9 +310,7 @@ describe("operand and order lowering", () => {
             },
           },
         })
-      ).toThrow(
-        "Cursor pagination supports direct scalar sort directions only"
-      );
+      ).toThrow("Cursor requires scalar orderBy.");
     }
   });
 
@@ -329,7 +327,7 @@ describe("operand and order lowering", () => {
           },
         },
       })
-    ).toThrow("Cursor pagination supports direct scalar sort directions only");
+    ).toThrow("Cursor requires scalar orderBy.");
     // The same order without a cursor still lowers on that provider.
     expect(
       build(adapter, "postgresql", "findMany", {

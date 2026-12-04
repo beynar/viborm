@@ -70,7 +70,8 @@ const booking = s
 const schema = { booking, post, profile, ticket, user };
 
 /** The refusal's own words, so a reworded message cannot pass this test. */
-const NO_COMPACT_DOMAIN = /only uuid, uuidv7, ulid and ksuid change storage/;
+const NO_COMPACT_DOMAIN =
+  /no compact identifier domain \(uuid\/uuidv7\/ulid\/ksuid\)/;
 
 /** One check rendered as the statement a reviewer reads, parameters inlined. */
 const rendered = (query: Sql): string =>

@@ -203,9 +203,7 @@ export function union<const TOptions extends readonly VibSchema<any, any>[]>(
     }
 
     if (tied && tied.length > 1) return fail(tied.join(", or "));
-    return deepest
-      ? { issues: deepest }
-      : fail("Expected no value: the union has no member");
+    return deepest ? { issues: deepest } : fail("Empty union");
   }) as UnionSchema<TOptions>;
 
   (schema as any).options = options;

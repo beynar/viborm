@@ -228,6 +228,6 @@ test("a JSON field has no _min or _max to order by, at the root or through a rel
       }),
   ])
     await expect(call()).rejects.toThrow(
-      "A JSON, vector or blob field cannot be ordered by"
+      "JSON, vector, and blob cannot be ordered by"
     );
 });

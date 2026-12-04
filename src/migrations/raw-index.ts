@@ -80,21 +80,21 @@ export function declaredRawIndex(
 ): IndexDef {
   if (name === "")
     throw new MigrationError(
-      `A raw index of "${model}" needs a name.`,
+      `Raw index of "${model}" needs a name.`,
       VibORMErrorCode.INVALID_INPUT,
       { meta: { model } }
     );
   const header = dialect === "surrealql" ? SURREAL_HEADER : SQL_HEADER;
   if (!header.test(template))
     throw new MigrationError(
-      `The raw index "${model}.${name}" must start with ${dialect === "surrealql" ? "DEFINE INDEX {name} ON [TABLE] {table}" : "CREATE [UNIQUE] INDEX {name} ON {table}"}, so that VibORM names it and finds its table.`,
+      `Raw index "${model}.${name}" must start with ${dialect === "surrealql" ? "DEFINE INDEX {name} ON [TABLE] {table}" : "CREATE [UNIQUE] INDEX {name} ON {table}"}.`,
       VibORMErrorCode.INVALID_INPUT,
       { meta: { model, indexName: name } }
     );
   const fields = rawIndexFields(template);
   if (fields.length === 0)
     throw new MigrationError(
-      `The raw index "${model}.${name}" names no field: write each column it indexes as {field}, so that it follows renames and VibORM knows what it covers.`,
+      `Raw index "${model}.${name}" names no field ({field}).`,
       VibORMErrorCode.INVALID_INPUT,
       { meta: { model, indexName: name } }
     );
@@ -102,7 +102,7 @@ export function declaredRawIndex(
     const column = columnOf(field);
     if (column === undefined)
       throw new MigrationError(
-        `The raw index "${model}.${name}" names {${field}}, which is not a scalar field of "${model}". Besides {name} and {table}, a placeholder is a scalar field.`,
+        `Raw index "${model}.${name}" names {${field}}, which is not a scalar field of "${model}".`,
         VibORMErrorCode.INVALID_INPUT,
         { meta: { model, indexName: name, field } }
       );
@@ -131,7 +131,7 @@ export function renderRawIndex(
   const template = index.raw?.template;
   if (template === undefined)
     throw new MigrationError(
-      `The index "${index.name}" was read from the database as a raw index this schema does not declare, so nothing says how to create it again. Declare it with .rawIndex(), or drop it in its own step first.`,
+      `Raw index "${index.name}" undeclared in schema; declare via .rawIndex() or drop first.`,
       VibORMErrorCode.MIGRATION_INVALID_STATE,
       { meta: { indexName: index.name } }
     );
@@ -143,13 +143,6 @@ export function renderRawIndex(
   });
 }
 
-/**
- * Refuses a rendered template the marker cannot be attached to: one whose
- * marker would land outside its statement (a top-level `;` anywhere, a
- * comment left open), or a word VibORM writes itself (`refused`), as an
- * executable word of the statement, so a quoted identifier or a string that
- * spells one is no refusal. The dialect's own statement reader decides both.
- */
 export function refuseRawIndexStatement(
   index: IndexDef,
   rendered: string,
@@ -159,14 +152,14 @@ export function refuseRawIndexStatement(
   const statements = read(`${rendered}\n${END}`);
   if (statements.length !== 1 || statements[0]!.at(-1)?.toUpperCase() !== END)
     throw new MigrationError(
-      `The raw index "${index.name}" must be one statement, with no semicolon and no comment left open: VibORM attaches its marker to it.`,
+      `Raw index "${index.name}" must be one statement with no semicolon or open comment.`,
       VibORMErrorCode.FEATURE_NOT_SUPPORTED,
       { meta: { indexName: index.name } }
     );
   const word = refused.find((candidate) => statements[0]!.includes(candidate));
   if (word !== undefined)
     throw new MigrationError(
-      `The raw index "${index.name}" says ${word}, which VibORM writes itself on this database: ${word === "CONCURRENTLY" ? "a raw index is always built in the migration's own transaction" : "the index carries VibORM's marker there"}. Remove it from the template.`,
+      `Raw index "${index.name}" says ${word}; remove it from the template.`,
       VibORMErrorCode.FEATURE_NOT_SUPPORTED,
       { meta: { indexName: index.name } }
     );

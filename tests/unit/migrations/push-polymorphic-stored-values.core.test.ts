@@ -104,7 +104,7 @@ test("push refuses, before any effect, a stored-value change that orphans stored
     const refusal = {
       code: VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED,
       message: expect.stringContaining(
-        'Polymorphic storage "reaction.target" stores "post.v1"'
+        'Polymorphic "reaction.target" stores undeclared "post.v1"'
       ),
       meta: expect.objectContaining({
         table: "reaction",
@@ -184,7 +184,7 @@ test("the probe follows an accepted rename of the slot to the live column", asyn
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED,
       message: expect.stringContaining(
-        'Polymorphic storage "note.subject" stores "post.v1"'
+        'Polymorphic "note.subject" stores undeclared "post.v1"'
       ),
     });
   } finally {

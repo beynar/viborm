@@ -23,8 +23,8 @@ import { describe, expect, it } from "vitest";
 import { ddlContext, pgEstateDriver, RecordingDriver } from "./_estate";
 
 /** Refusal texts these controls pin, hoisted so no matcher builds one per call. */
-const UNBOUND_ESTATE = /not bound to an estate/;
-const EXTERNAL_SCHEMA_TYPE = /lives in another schema/;
+const UNBOUND_ESTATE = /not bound/;
+const EXTERNAL_SCHEMA_TYPE = /uses external type/;
 
 // =============================================================================
 // RENDERING — §4.1's position table

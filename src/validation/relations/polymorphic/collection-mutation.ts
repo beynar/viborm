@@ -1,7 +1,10 @@
 import type { VariantRelationState } from "@schema/relation";
 import { refusingUndefinedOnlyWhere } from "@validation/model/args/bulk-write-where";
 import { refuseDefaultOnlySkipDuplicates } from "@validation/model/args/mutation";
-import v from "@validation/primitives/v";
+import { array } from "@validation/primitives/array";
+import { boolean } from "@validation/primitives/boolean";
+import { object } from "@validation/primitives/object";
+import { singleOrArray } from "@validation/primitives/single-or-array";
 import type { VibSchema } from "@validation/types";
 import {
   type CoreInputAt,
@@ -142,44 +145,58 @@ export type PolymorphicCollectionUpdateSchema<Getters> = VibSchema<
   PolymorphicCollectionUpdateOutput<Getters>
 >;
 
-/** THE ELEVEN VERB BUILDERS — one owner, read by both context bags. */
 function collectionVerbs<
   State extends VariantRelationState,
   Getters extends PolymorphicTargetSchemaGetters<State>,
 >(
   state: State,
-  targetSchemas: ExactPolymorphicTargetSchemaGetters<State, Getters>
-): Record<CollectionVerb, VibSchema> {
+  targetSchemas: ExactPolymorphicTargetSchemaGetters<State, Getters>,
+  supplyOnly: true
+): Record<CollectionSupplyVerb, VibSchema>;
+function collectionVerbs<
+  State extends VariantRelationState,
+  Getters extends PolymorphicTargetSchemaGetters<State>,
+>(
+  state: State,
+  targetSchemas: ExactPolymorphicTargetSchemaGetters<State, Getters>,
+  supplyOnly?: false
+): Record<CollectionVerb, VibSchema>;
+function collectionVerbs<
+  State extends VariantRelationState,
+  Getters extends PolymorphicTargetSchemaGetters<State>,
+>(
+  state: State,
+  targetSchemas: ExactPolymorphicTargetSchemaGetters<State, Getters>,
+  supplyOnly = false
+): Record<string, VibSchema> {
   const schemaGetters: PolymorphicTargetSchemaGetters<State> = targetSchemas;
   const tagged = taggedVerbs<State, Getters>(state, targetSchemas);
   const many = (
     fields: TaggedFields,
     atLeast?: string[]
   ): VibSchema<unknown, unknown> =>
-    v.singleOrArray(tagged.core(fields, atLeast)) as unknown as VibSchema;
-
-  return {
+    singleOrArray(tagged.core(fields, atLeast)) as unknown as VibSchema;
+  const whereUnique = many({ where: "whereUnique" });
+  const supply = {
     create: many({ data: "create" }),
-    // The GROUP shape §9.1 pins — a `{data: [...], skipDuplicates?}` envelope —
-    // carried per variant, several groups per call.
-    createMany: v.singleOrArray(
+    createMany: singleOrArray(
       tagged.custom(
         (publicType) => ({
-          data: () => v.array(schemaGetters[publicType]().core.create),
-          skipDuplicates: v.boolean({ optional: true }),
+          data: () => array(schemaGetters[publicType]().core.create),
+          skipDuplicates: boolean({ optional: true }),
         }),
-        // The same admission fact the root and nested `createMany` arms ask
-        // ({@link refuseDefaultOnlySkipDuplicates}): this group is the third
-        // place the verb is spelled, and a default-only row has no conflict
-        // target to suppress on here either.
         { atLeast: ["type", "data"], refuse: refuseDefaultOnlySkipDuplicates }
       )
     ) as unknown as VibSchema,
-    connect: many({ where: "whereUnique" }),
+    connect: whereUnique,
     connectOrCreate: many({ where: "whereUnique", create: "create" }),
-    set: many({ where: "whereUnique" }),
-    // UNCONDITIONAL: a member junction row always clears.
-    disconnect: many({ where: "whereUnique" }),
+  };
+  if (supplyOnly) return supply;
+
+  return {
+    ...supply,
+    set: whereUnique,
+    disconnect: whereUnique,
     delete: many({ where: "whereUniqueExtended" }),
     deleteMany: refusingUndefinedOnlyWhere(
       many({ where: "where" }),
@@ -187,9 +204,6 @@ function collectionVerbs<
       true,
       "where"
     ),
-    // `where` is MANDATORY and EXTENDED — exactly where the ordinary to-many
-    // `update` addresses its member, and deliberately NOT the to-one polymorphic
-    // reading where `where` merely filters the one connected record.
     update: many({ where: "whereUniqueExtended", data: "update" }, [
       "where",
       "data",
@@ -208,18 +222,6 @@ function collectionVerbs<
   };
 }
 
-/**
- * The CREATE-context bag: four supply verbs, and **no `upsert`**.
- *
- * The ordinary `ToManyCreateSchema` carries a Prisma-superset `upsert` with
- * global-lookup / adopt-and-update semantics. The collection omits it, and the
- * asymmetry is deliberate: §9.2 gives the collection `upsert` UPDATE-context
- * semantics — the found arm is scoped to THIS owner's membership — and a fresh
- * owner has no membership to scope to. The only two readings left would be a
- * silent global adopt (a different verb wearing this name) or a refusal at
- * compile time in the engine (a grammar that accepts what it cannot execute).
- * Omitting the key says the same thing once, at the boundary.
- */
 export function polymorphicCollectionCreateFactory<
   State extends VariantRelationState,
   Getters extends PolymorphicTargetSchemaGetters<State>,
@@ -227,19 +229,11 @@ export function polymorphicCollectionCreateFactory<
   state: State,
   targetSchemas: ExactPolymorphicTargetSchemaGetters<State, Getters>
 ): PolymorphicCollectionCreateSchema<Getters> {
-  const verbs = collectionVerbs(state, targetSchemas);
-  return v.object(
-    {
-      create: verbs.create,
-      createMany: verbs.createMany,
-      connect: verbs.connect,
-      connectOrCreate: verbs.connectOrCreate,
-    },
-    { optional: true }
-  ) as unknown as PolymorphicCollectionCreateSchema<Getters>;
+  return object(collectionVerbs(state, targetSchemas, true), {
+    optional: true,
+  }) as unknown as PolymorphicCollectionCreateSchema<Getters>;
 }
 
-/** The UPDATE-context bag: all eleven §9.1 verbs, every one of them optional. */
 export function polymorphicCollectionUpdateFactory<
   State extends VariantRelationState,
   Getters extends PolymorphicTargetSchemaGetters<State>,
@@ -247,18 +241,7 @@ export function polymorphicCollectionUpdateFactory<
   state: State,
   targetSchemas: ExactPolymorphicTargetSchemaGetters<State, Getters>
 ): PolymorphicCollectionUpdateSchema<Getters> {
-  const verbs = collectionVerbs(state, targetSchemas);
-  return v.object({
-    create: verbs.create,
-    createMany: verbs.createMany,
-    connect: verbs.connect,
-    connectOrCreate: verbs.connectOrCreate,
-    set: verbs.set,
-    disconnect: verbs.disconnect,
-    delete: verbs.delete,
-    deleteMany: verbs.deleteMany,
-    update: verbs.update,
-    updateMany: verbs.updateMany,
-    upsert: verbs.upsert,
-  }) as unknown as PolymorphicCollectionUpdateSchema<Getters>;
+  return object(
+    collectionVerbs(state, targetSchemas)
+  ) as unknown as PolymorphicCollectionUpdateSchema<Getters>;
 }

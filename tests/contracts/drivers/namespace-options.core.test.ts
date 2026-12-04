@@ -122,7 +122,7 @@ describe("PostgreSQL drivers bind a schema", () => {
     // cannot be dropped instead: `namespace: 5` would otherwise fall through
     // to PostgreSQL's `public` default and bind a schema nobody asked for.
     expect(refusalFrom(() => build(5 as unknown as string)).message).toBe(
-      'The "namespace" option must be a string; received type "number".'
+      '"namespace" must be a string (got number).'
     );
   });
 
@@ -529,7 +529,7 @@ describe("hostile option accessors", () => {
 
     expect(refusal.originalCause).toBeInstanceOf(Error);
     expect(refusal.message).toBe(
-      'The "migrationNamespaceAttestation" option could not be read.'
+      'Cannot read "migrationNamespaceAttestation" option.'
     );
   });
 
@@ -615,7 +615,7 @@ describe("hostile option accessors", () => {
     );
 
     expect(reads).toBe(1);
-    expect(refusal.message).toBe('The "namespace" option could not be read.');
+    expect(refusal.message).toBe('Cannot read "namespace" option.');
     // Normalized rather than dropped: the accessor's failure is the only thing
     // the caller has to go on, and it is not rendered on the way through.
     expect(refusal.originalCause).toBeInstanceOf(Error);
@@ -637,7 +637,7 @@ describe("hostile option accessors", () => {
 
     expect(reads).toBe(1);
     expect(refusal.message).toBe(
-      'The "migrationNamespaceAttestation" option could not be read.'
+      'Cannot read "migrationNamespaceAttestation" option.'
     );
     expect(refusal.originalCause).toBeInstanceOf(Error);
   });

@@ -69,6 +69,7 @@ import { canonicalizeSqliteStorage } from "./sqlite-storage-audit";
 import type { MigrationStorageWriter } from "./storage/contract";
 import { managedTables, withManagedTables } from "./target";
 import { encodeDispatchIdentity, encodeSqlBlob } from "./v1-parse";
+import { corrupt } from "./v1-parse-shared";
 import type {
   LedgerEventV1,
   MarkerPathEdgeV1,
@@ -142,7 +143,7 @@ export async function resetV1(
           : undefined;
       if (open.length > 0 && !resetAttempt) {
         throw new MigrationError(
-          "An unfinished migration attempt is blocking reset",
+          "Unfinished attempt blocks reset",
           VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT
         );
       }
@@ -212,7 +213,7 @@ export async function resetV1(
         )
       ) {
         throw new MigrationError(
-          "The unfinished reset source marker no longer matches its plan",
+          "Unfinished reset source marker mismatch",
           VibORMErrorCode.MIGRATION_MARKER_CONFLICT
         );
       }
@@ -239,7 +240,7 @@ export async function resetV1(
         (livePlan.dropForeignKeys.length > 0 || livePlan.dropEnums.length > 0)
       ) {
         throw new MigrationError(
-          "Stepwise reset refuses clear dispatches without driver-owned pre/post proof",
+          "Stepwise reset refuses unproven clear dispatches",
           VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
         );
       }
@@ -374,6 +375,13 @@ function managedByMarker(
  * replay is proven able to recreate it: an adoption has no DDL, so replaying
  * one whose table the clear drops would lose that table and its rows.
  */
+const invalidState = (message: string, meta?: Record<string, unknown>) =>
+  new MigrationError(
+    message,
+    VibORMErrorCode.MIGRATION_INVALID_STATE,
+    meta ? { meta } : undefined
+  );
+
 function clearedBy(
   command: BoundMigrationDriver,
   graph: MigrationGraph,
@@ -384,9 +392,8 @@ function clearedBy(
   for (const { to, transition } of routeEdges(graph, null, path)) {
     const lost = transition.adopts?.find((name) => cleared?.includes(name));
     if (lost !== undefined) {
-      throw new MigrationError(
-        `reset cannot replay state ${to}, which adopts "${lost}": reset clears that table, and an adoption has no DDL to recreate it. Nothing ran.`,
-        VibORMErrorCode.MIGRATION_INVALID_STATE
+      throw invalidState(
+        `reset cannot replay ${to} which adopts "${lost}" (cleared with no DDL to recreate).`
       );
     }
   }
@@ -427,10 +434,9 @@ async function planClear(
       const foreign = marker?.path.some(
         ({ stateId }) => !graph.states.has(stateId)
       );
-      throw new MigrationError(
-        `reset cannot account for table "${table}": it exists, the replay creates it, and no state of this estate the marker reached managed it${foreign ? " (the marker names states this estate does not hold, so whether it belongs to that history or is yours cannot be told)" : ""}. reset never drops such a table. Drop or rename it yourself if its rows can go, then reset again. Nothing ran.`,
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { table } }
+      throw invalidState(
+        `reset cannot account for table "${table}": exists and replay creates it${foreign ? " (unknown marker history)" : ""}; drop or rename it first.`,
+        { table }
       );
     }
   }
@@ -484,10 +490,7 @@ function matchingResetPlan(
     !sameIds(plan.replayPath, path) ||
     !sameIds(plan.referencedStates, path)
   ) {
-    throw new MigrationError(
-      "The unfinished reset does not match the requested reset",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
+    throw invalidState("Unfinished reset does not match requested reset");
   }
   return plan;
 }
@@ -532,43 +535,20 @@ function assertStoredResetPlan(
   stored: ResetPlanV1,
   live: Omit<ResetPlanV1, "resetPlanHash">
 ): void {
-  if (stored.estateHash !== live.estateHash) {
-    throw new MigrationError(
-      "A stored reset plan does not match the current estate",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
-  }
-  if (stored.targetIdentity !== live.targetIdentity) {
-    throw new MigrationError(
-      "A stored reset plan does not match the current target",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
-  }
   if (
+    stored.estateHash !== live.estateHash ||
+    stored.targetIdentity !== live.targetIdentity ||
     stored.sourceRevision !== live.sourceRevision ||
-    stored.sourceFingerprint !== live.sourceFingerprint
-  ) {
-    throw new MigrationError(
-      "A stored reset plan does not match the current marker",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
-  }
-  if (!sameIds(stored.replayPath, live.replayPath)) {
-    throw new MigrationError(
-      "A stored reset plan does not match the requested replay path",
-      VibORMErrorCode.MIGRATION_INVALID_STATE
-    );
-  }
+    stored.sourceFingerprint !== live.sourceFingerprint ||
+    !sameIds(stored.replayPath, live.replayPath)
+  )
+    throw invalidState("Stored reset plan mismatch");
   const storedIds = new Set(
     stored.clearDispatches.map((dispatch) => dispatch.dispatchId)
   );
   for (const dispatch of live.clearDispatches) {
-    if (!storedIds.has(dispatch.dispatchId)) {
-      throw new MigrationError(
-        "Live remaining reset clears are not in the stored reset plan",
-        VibORMErrorCode.MIGRATION_INVALID_STATE
-      );
-    }
+    if (!storedIds.has(dispatch.dispatchId))
+      throw invalidState("Live reset clears missing from stored plan");
   }
 }
 
@@ -800,11 +780,8 @@ function remainingResetReplay(
       event.direction !== "reset" ||
       event.estateHash !== graph.estateHash ||
       !event.dispatchId
-    ) {
-      refuseResetProgress(
-        "Reset progress does not match its authenticated plan"
-      );
-    }
+    )
+      corrupt("Reset progress plan mismatch");
     const isClear =
       event.fromState === null &&
       event.toState === null &&
@@ -817,17 +794,14 @@ function remainingResetReplay(
         event.sqlHash !== plan.clearDispatches[clearIndex]!.sqlHash ||
         event.snapshotHash !== graph.emptySnapshotHash ||
         event.effectState !== "committed"
-      ) {
-        refuseResetProgress("Reset clear progress names an unknown dispatch");
-      }
+      )
+        corrupt("Reset clear unknown dispatch");
       clearCommitted.add(clearIndex);
       continue;
     }
     hasReplayEvidence = true;
     const index = byDispatch.get(event.dispatchId);
-    if (index === undefined) {
-      refuseResetProgress("Reset replay progress names an unknown dispatch");
-    }
+    if (index === undefined) corrupt("Reset replay unknown dispatch");
     const entry = steps[index];
     if (
       !entry ||
@@ -837,9 +811,8 @@ function remainingResetReplay(
       event.snapshotHash !== entry.edge.state.snapshotHash ||
       event.sqlHash !== entry.edge.state.sqlHash ||
       event.operationId !== entry.operation.id
-    ) {
-      refuseResetProgress("Reset replay progress names an unknown dispatch");
-    }
+    )
+      corrupt("Reset replay unknown dispatch");
     if (event.effectState === "committed") {
       completed.add(index);
     } else if (event.effectState === "none") {
@@ -847,41 +820,31 @@ function remainingResetReplay(
       else announced.add(index);
     } else {
       throw new MigrationError(
-        "Reset replay progress has an ambiguous commit outcome",
+        "Reset replay ambiguous commit",
         VibORMErrorCode.MIGRATION_AMBIGUOUS_COMMIT
       );
     }
   }
-  confirmedPrefix(
-    clearCommitted,
-    "Reset clear progress is not a contiguous dispatch prefix"
-  );
-  if (
-    hasReplayEvidence &&
-    clearCommitted.size !== plan.clearDispatches.length
-  ) {
-    refuseResetProgress(
-      "Reset replay progress exists before the clear prefix is complete"
-    );
-  }
+  confirmedPrefix(clearCommitted, "Reset clear non-contiguous");
+  if (hasReplayEvidence && clearCommitted.size !== plan.clearDispatches.length)
+    corrupt("Reset replay before clear complete");
   if (!hasReplayEvidence) return prepared;
   const completedCount = confirmedPrefix(
     completed,
-    "Reset replay progress is not a contiguous dispatch prefix"
+    "Reset replay non-contiguous"
   );
   if (
     [...announced].some(
       (index) => !completed.has(index) && index !== completedCount
     )
-  ) {
-    refuseResetProgress("Reset replay progress is not contiguous");
-  }
+  )
+    corrupt("Reset replay non-contiguous");
   const next = steps[completedCount];
   refuseAmbiguousNext(
     next?.step,
     next?.edge.boundary,
     announced.has(completedCount),
-    "The next reset dispatch has an ambiguous commit outcome"
+    "Next reset dispatch ambiguous"
   );
   const verificationEdge =
     completedCount === 0 ? undefined : steps[completedCount - 1]?.edgeIndex;
@@ -901,10 +864,6 @@ function remainingResetReplay(
     skipped = 0;
     return [{ ...edge, operations }];
   });
-}
-
-function refuseResetProgress(message: string): never {
-  throw new MigrationError(message, VibORMErrorCode.MIGRATION_CORRUPTION);
 }
 
 async function executeResetProgram(
@@ -989,29 +948,39 @@ async function executeResetProgram(
     admissionPending = undefined;
     await pending(target);
   };
+  const runPendingClear = async (
+    target: Parameters<typeof appendLedger>[0],
+    boundary: "transactional" | "stepwise"
+  ) => {
+    if (clearPending) {
+      const clear = clearPending;
+      clearPending = undefined;
+      await executeResetClear(
+        target,
+        command,
+        clear,
+        attemptId,
+        graph,
+        boundary
+      );
+    }
+    if (clearEvidencePending) {
+      await completeClearEvidence(target);
+      clearEvidencePending = false;
+    }
+  };
   // A driver whose index cannot share a transaction with what a clear wrote commits
   // the clear first, whatever boundary the program that follows asks for.
   if (
     clearPending &&
     (groups[0]?.boundary === "stepwise" || command.buildsApart?.([], true))
   ) {
-    const clear = clearPending;
-    clearPending = undefined;
     await runBoundary(
       "transactional",
-      resetProgram(clear, []),
+      resetProgram(clearPending, []),
       async (target) => {
         await admit(target);
-        await executeResetClear(
-          target,
-          command,
-          clear,
-          attemptId,
-          graph,
-          neki ? "stepwise" : "transactional"
-        );
-        await completeClearEvidence(target);
-        clearEvidencePending = false;
+        await runPendingClear(target, neki ? "stepwise" : "transactional");
       }
     );
   }
@@ -1022,20 +991,7 @@ async function executeResetProgram(
     const statements = resetProgram(clearPending, []);
     await runBoundary("transactional", statements, async (target) => {
       await admit(target);
-      if (clearPending) {
-        await executeResetClear(
-          target,
-          command,
-          clearPending,
-          attemptId,
-          graph,
-          neki ? "stepwise" : "transactional"
-        );
-      }
-      if (clearEvidencePending) {
-        await completeClearEvidence(target);
-        clearEvidencePending = false;
-      }
+      await runPendingClear(target, neki ? "stepwise" : "transactional");
       await finish(target);
     });
     return;
@@ -1044,21 +1000,7 @@ async function executeResetProgram(
     const statements = resetProgram(clearPending, group.items);
     await runBoundary(group.boundary, statements, async (target) => {
       await admit(target);
-      if (clearPending) {
-        await executeResetClear(
-          target,
-          command,
-          clearPending,
-          attemptId,
-          graph,
-          group.boundary
-        );
-        clearPending = undefined;
-      }
-      if (clearEvidencePending) {
-        await completeClearEvidence(target);
-        clearEvidencePending = false;
-      }
+      await runPendingClear(target, group.boundary);
       for (const edge of group.items) {
         await executeResetReplayEdge(
           target,

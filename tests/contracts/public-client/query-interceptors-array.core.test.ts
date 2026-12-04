@@ -332,7 +332,7 @@ describe("a chain without the write rail", () => {
       // @ts-expect-error - the array overload names only the operation
       // classes the client produces; this shell registers the same owner.
       nativeReading.$transaction([unbatchable])
-    ).rejects.toThrow("cannot be batched atomically");
+    ).rejects.toThrow("cannot batch atomically without transactions");
     await fallback.record.findMany();
     expect(modes).toEqual([
       "transaction",

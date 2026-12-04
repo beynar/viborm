@@ -41,7 +41,7 @@ const membership = s
   .id(["userId", "teamId"])
   .unique(["teamId", "role"], { name: "seat" });
 
-const TWO_COLUMNS = /does not keep '.+', '.+', which the relation joins on$/;
+const TWO_COLUMNS = /missing key '.+', '.+'$/;
 
 const codes = (result: ReturnType<typeof validateSchema>) =>
   result.errors.map(({ code }) => code);
@@ -361,7 +361,7 @@ describe("what a model can be told, classified for a view", () => {
   it.each(
     DECLARATIONS.filter(([, { viewOnly }]) => viewOnly)
   )("a table refuses %s at the call", (_, { declare }) => {
-    expect(() => declare(post)).toThrow("Only a view is materialized");
+    expect(() => declare(post)).toThrow("Only views are materialized");
   });
 
   it.each(
@@ -458,21 +458,13 @@ describe("definition validation of a view", () => {
         ({ code, message }) => [code, message]
       );
     expect(messages(authored.index(["title"]))).toEqual([
-      [
-        "W002",
-        "View 'declared' declares an index, and only a materialized view stores rows to index: declare it .materialized()",
-      ],
+      ["W002", "View 'declared' needs .materialized() for indexes"],
     ]);
     // A JSON column is a field of the view, which the type of `.index()`
     // already refuses: W002 says why, I001 does not.
     expect(
       messages(authored.materialized().index(["author"] as never))
-    ).toEqual([
-      [
-        "W002",
-        "View 'declared' indexes its JSON column 'author': a document has no order an index could keep",
-      ],
-    ]);
+    ).toEqual([["W002", "View 'declared' cannot index JSON 'author'"]]);
     // A name the view does not have is I001's, as on a table.
     expect(
       messages(authored.materialized().index(["published"] as never))
@@ -576,10 +568,10 @@ describe("the relations a view inherits", () => {
 
   it("names the columns a relation it does not inherit joins on", () => {
     expect(uninheritedRelationMessage(titles, "reviews", index)).toBe(
-      "The view 'titles' does not read 'reviews': it does not keep 'id', which the relation joins on"
+      "View 'titles' omits 'reviews': missing key 'id'"
     );
     expect(uninheritedRelationMessage(over, "owner", index)).toBe(
-      "The view 'over' does not read 'owner': it does not keep 'ownerId', which the relation joins on"
+      "View 'over' omits 'owner': missing key 'ownerId'"
     );
     expect(uninheritedRelationMessage(pinView, "pinned", index)).toMatch(
       TWO_COLUMNS
@@ -595,9 +587,7 @@ describe("the relations a view inherits", () => {
     expect(result.errors).toContainEqual(
       expect.objectContaining({
         code: "R002",
-        message: expect.stringContaining(
-          "'reader.kept' targets the view 'kept', which no relation reaches"
-        ),
+        message: expect.stringContaining("'reader.kept' targets view 'kept'"),
       })
     );
   });
@@ -704,7 +694,7 @@ describe("a view's relations through a declared junction", () => {
       "tags",
     ]);
     expect(uninheritedRelationMessage(teamIds, "parents", index)).toBe(
-      "The view 'teamIds' does not read 'parents': it does not keep 'organizationId', which the relation joins on"
+      "View 'teamIds' omits 'parents': missing key 'organizationId'"
     );
   });
 });
@@ -960,7 +950,7 @@ describe("an aggregated view", () => {
       expect.objectContaining({ code: "W004", model: "averaged" }),
     ]);
     expect(errors[0]!.message).toBe(
-      `View 'averaged' names the _avg of '${long}' 'avgL${long.slice(1)}': a column's name takes at most 63 bytes`
+      `View 'averaged' 'avgL${long.slice(1)}' > 63 bytes`
     );
     // One byte shorter is a column.
     const short = long.slice(1);
@@ -1082,10 +1072,10 @@ describe("the relations an aggregated view inherits", () => {
 
   it("says why it does not read the others", () => {
     expect(uninheritedRelationMessage(byCode, "region", index)).toBe(
-      "The view 'byCode' does not read 'region': an aggregated view reads only a to-one of its source whose fields are all in its `by`, and 'regionZone' is not"
+      "View 'byCode' omits 'region': aggregated view needs `by` key ('regionZone')"
     );
     expect(uninheritedRelationMessage(shopCounts, "sales", index)).toBe(
-      "The view 'shopCounts' does not read 'sales': an aggregated view reads only a to-one of its source whose fields are all in its `by`"
+      "View 'shopCounts' omits 'sales': aggregated view needs `by` key"
     );
   });
 });

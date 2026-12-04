@@ -82,7 +82,7 @@ describe("generate merge ancestry", () => {
       generateV1(merged, storage, { name: "merge" })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_ESTATE,
-      message: expect.stringContaining("cannot be merged structurally"),
+      message: expect.stringContaining("Cannot structurally merge"),
     });
     // The refusal is a decision, not a half-written estate.
     expect(await storage.listStates()).toHaveLength(3);

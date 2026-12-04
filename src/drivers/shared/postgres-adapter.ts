@@ -28,7 +28,7 @@ export function installPostgresAdapter(
   // A bound of 0, a fraction or NaN would escalate every statement or none.
   if (bound !== undefined && !(Number.isSafeInteger(bound) && bound > 0))
     throw new ClientInitializationError(
-      `The "relationsPerStatement" option must be a positive integer (256 for PlanetScale Neki); received ${typeof bound === "number" ? bound : `type "${typeof bound}"`}.`
+      `"relationsPerStatement" must be positive int; got ${typeof bound === "number" ? bound : typeof bound}.`
     );
   if (options.sharedRelationBodies !== false) {
     adapter.capabilities.sharesRelationBodies = true;

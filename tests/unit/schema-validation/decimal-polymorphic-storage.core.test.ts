@@ -4,7 +4,7 @@ import { resolveSchemaOrThrow } from "@schema/validation/validator";
 import { describe, expect, it } from "vitest";
 
 const MONEY = { precision: 12, scale: 2 } as const;
-const DECIMAL_DOMAIN_REPAIR_PATTERN = /same.*decimal.*precision.*scale/i;
+const DECIMAL_DOMAIN_REPAIR_PATTERN = /^Align variant ID types$/;
 
 function decimalCarrier(second: { precision: number; scale: number } = MONEY) {
   const postId = s.decimal(MONEY).id();

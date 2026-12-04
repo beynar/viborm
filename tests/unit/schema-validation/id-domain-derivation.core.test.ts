@@ -314,7 +314,7 @@ describe("disagreement is refused, never resolved", () => {
     expect(conflict?.message).toContain("post.authorId");
     expect(conflict?.message).toContain("a ulid value");
     expect(conflict?.message).toContain("a uuid value");
-    expect(conflict?.repair).toContain("declare nothing and let it derive");
+    expect(conflict?.repair).toContain("Match 'user.id' or omit format");
   });
 
   test("a foreign key declaring a different prefix", () => {
@@ -351,7 +351,7 @@ describe("disagreement is refused, never resolved", () => {
     const conflict = refusal({ user, post }).find(
       (issue) => issue.code === "FK012"
     );
-    expect(conflict?.message).toContain("no identifier domain");
+    expect(conflict?.message).toContain("no ID domain");
   });
 
   test("one column shared by two references that disagree", () => {
@@ -379,7 +379,7 @@ describe("disagreement is refused, never resolved", () => {
       (issue) => issue.code === "FK012"
     );
     expect(conflict?.candidates).toEqual(["author.id", "editor.id"]);
-    expect(conflict?.repair).toContain("the same identifier format");
+    expect(conflict?.repair).toContain("Align target ID formats");
   });
 
   test("a compound key whose members disagree is refused member-wise", () => {
@@ -492,7 +492,7 @@ describe("a variant row carrier holds one identifier domain", () => {
       (issue) => issue.code === "P002"
     );
     expect(conflict?.message).toContain(
-      "A column stores one identifier domain"
+      "'note.subject': a uuid value prefixed 'b-' (variantA.id) vs a ulid value (variantB.id)"
     );
     expect(conflict?.candidates).toEqual(["variantA.id", "variantB.id"]);
   });
@@ -502,7 +502,7 @@ describe("a variant row carrier holds one identifier domain", () => {
       carrierSchema("declared", "declared", "ulid")
     ).find((issue) => issue.code === "P002");
     expect(conflict?.relation).toBe("subject");
-    expect(conflict?.repair).toContain("the same identifier format");
+    expect(conflict?.repair).toContain("Align variant ID formats");
   });
 });
 
@@ -601,9 +601,9 @@ describe("a foreign key stores its key's values the way the key does", () => {
     );
     expect(issue?.field).toBe("authorId");
     expect(issue?.candidates).toEqual(["post.authorId", "user.id"]);
-    expect(issue?.message).toContain("as uuid on pg");
-    expect(issue?.message).toContain("'user.id', as varchar(40)");
-    expect(issue?.repair).toContain("the same pg native type");
+    expect(issue?.message).toContain("'post.authorId' (uuid)");
+    expect(issue?.message).toContain("'user.id' (varchar(40)) on pg");
+    expect(issue?.repair).toContain("Match pg type 'varchar(40)'");
   });
 
   test("a text-kept foreign key beside a compact key is refused", () => {

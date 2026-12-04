@@ -49,14 +49,14 @@ import { ddlContext, pgEstateDriver } from "./_estate";
 const H1 = "1".repeat(40);
 const H2 = "2".repeat(40);
 
-const NOT_TRUE = /materialized must be true when present/;
-const ORDINARY_INDEXES = /indexes belong to a materialized view/;
-const EMPTY_INDEXES = /indexes must be a non-empty array when present/;
+const NOT_TRUE = /materialized must be true/;
+const ORDINARY_INDEXES = /indexes requires materialized\/auto view/;
+const EMPTY_INDEXES = /indexes must be non-empty array/;
 const INDEX_UNIQUE = /unique must be boolean/;
 const TABLE_OVER_MATERIALIZED =
-  /relation "v" is a materialized view VibORM did not create, but this schema declares a table/;
+  /PostgreSQL "v" unmanaged materialized view conflicts with table/;
 const VIEW_OVER_MATERIALIZED =
-  /relation "v" is a materialized view VibORM did not create, but this schema declares a view/;
+  /PostgreSQL "v" unmanaged materialized view \(not VibORM\) conflicts with view/;
 
 // Schemas built with and without a member: the builders are taken untyped,
 // a model's type is not what is tested.
@@ -667,7 +667,7 @@ describe("collisions and display", () => {
 
   it("says a materialized view is computed by its creation", () => {
     expect(formatOperation({ type: "createView", view: stored(H1) })).toBe(
-      '+ Create materialized view "feed" (computed by its CREATE, which runs the whole query; its readers wait until the migration commits)'
+      '+ Create materialized view "feed" (computed by CREATE; readers wait until commit)'
     );
     expect(
       formatOperation({

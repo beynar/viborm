@@ -147,7 +147,7 @@ describe("settlement", () => {
     });
 
     expect(thrownError(() => relation["~"].settleTarget()).message).toBe(
-      "Relation target getter threw a non-Error value: Symbol(no target here)"
+      "Relation target threw: Symbol(no target here)"
     );
   });
 
@@ -163,7 +163,7 @@ describe("settlement", () => {
     const second = thrownError(() => relation["~"].settleTarget());
 
     expect(first.message).toBe(
-      "Relation target getter threw a non-Error value: <unrenderable non-Error value>"
+      "Relation target threw: <unrenderable non-Error value>"
     );
     expect(second).toBe(first);
     expect(calls).toBe(1);
@@ -185,7 +185,7 @@ describe("settlement", () => {
     const unkeyed = thrownError(() => relation["~"].settleTarget());
     const unknown = thrownError(() => relation["~"].settleTarget("audio"));
 
-    expect(unkeyed.message).toBe("Relation target getter is not a function");
+    expect(unkeyed.message).toBe("Relation target must be a function");
     expect(unknown.message).toBe(unkeyed.message);
     expect(unkeyed).toBe(thrownError(() => relation["~"].settleTarget()));
     expect(calls).toBe(0);

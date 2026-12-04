@@ -15,6 +15,7 @@ import {
   generatorDefault,
   isGeneratorDefault,
   keyedScalarChain,
+  rebaseOpts,
   refuseListGenerator,
   type ScalarState,
   type UpdateState,
@@ -133,15 +134,11 @@ function identifierGenerator(declaration: AutoGenerate): () => string {
     case "cuid":
       return defaultCuid(prefix);
     default:
-      return refuseId(
-        "s.string",
-        "generate",
-        "This generator is not a string identifier format"
-      );
+      return refuseId("s.string", "generate", "Not a string identifier format");
   }
 }
 
-const stringBase = v.string();
+const stringBase = /*#__PURE__*/ v.string();
 
 export class StringScalar<
   State extends ScalarState<"string">,
@@ -244,11 +241,7 @@ export class StringScalar<
   };
 
   protected rebase(state: State) {
-    return v.string({
-      nullable: state.nullable,
-      array: state.array,
-      schema: state.schema,
-    });
+    return v.string(rebaseOpts(state));
   }
 
   array() {
@@ -261,9 +254,8 @@ export class StringScalar<
           array: true;
           schema: State["schema"];
         }>({
-          nullable: this.state.nullable,
+          ...rebaseOpts(this.state),
           array: true,
-          schema: this.state.schema,
         }),
       }),
       this._nativeType
@@ -359,13 +351,14 @@ export class StringScalar<
       declaration.generate === true || (isId && declaration.generate !== false);
     const installed = generate && !customDefault;
     if (this.state.array && installed) refuseListGenerator("s.string");
+    const hasDefault = customDefault || installed;
     return new StringScalar(
       updateState(this, {
         isId,
         isUnique: isId || this.state.isUnique,
         autoGenerate: declaration,
-        hasDefault: customDefault || installed,
-        optional: customDefault || installed,
+        hasDefault,
+        optional: hasDefault,
         default: installed
           ? generatorDefault(generator)
           : customDefault
@@ -396,6 +389,6 @@ function refuseSecondIdPrefix(declared: {
   return refuseId(
     "s.string().id",
     "prefix",
-    `This field already declares a '${declared.kind}' generator${declared.prefix ? ` with the prefix '${declared.prefix}'` : ""}. A prefix is spelled once, on the call that declares the format`
+    `Already declares '${declared.kind}'${declared.prefix ? ` (prefix '${declared.prefix}')` : ""}; spell prefix once on the format`
   );
 }

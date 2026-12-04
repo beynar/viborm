@@ -35,8 +35,9 @@
 // the scalar factories need it; it imports the constant trees, so the trees'
 // module cannot import it back.
 
-import { ValidationError } from "@errors";
 import { isRecord } from "@validation/value-guards";
+import { mapGet } from "../record";
+import { refuseBuilder } from "./common";
 import {
   type DialectNativeType,
   isTaggedNativeType,
@@ -64,13 +65,6 @@ const PROBE_ARGUMENTS: readonly number[][] = [[], [1], [1, 2]];
 /** A parameterized-type argument the trees produce: a non-negative integer. */
 const INTEGER_ARGUMENT = /^\d+$/;
 
-/**
- * A native type at the matching boundary: a base identifier, optionally followed
- * by one parenthesized group of comma-separated integers. This gate REJECTS
- * everything a clause needs — a quote, a space, a semicolon, a comment, a second
- * group, a non-integer argument — so what survives is only shaped like a type,
- * and the catalog then decides whether it IS one.
- */
 const TYPE_EXPRESSION = /^[A-Za-z_][A-Za-z0-9_]*(\(\d+(,\d+)*\))?$/;
 
 const CONSTANT_NAMES: Record<Dialect, string> = {
@@ -79,68 +73,28 @@ const CONSTANT_NAMES: Record<Dialect, string> = {
   sqlite: "SQLITE",
 };
 
-// Built on the first native-type check rather than at import: walking every
-// dialect's constants runs dozens of probe calls, and a schema that declares
-// no native type never asks.
 let catalogs: Record<Dialect, DialectCatalog> | undefined;
 
-/**
- * Whether `type` is a native type the declared dialect's catalog admits. The
- * gate's single statement, used by the reader and the serializer alike.
- */
 export function isNativeTypeInCatalog(db: Dialect, type: string): boolean {
   catalogs ??= buildCatalogs();
   const catalog = catalogs[db];
-  if (catalog.exact.has(type)) {
-    return true;
-  }
-  if (!TYPE_EXPRESSION.test(type)) {
-    return false;
-  }
+  if (catalog.exact.has(type)) return true;
+  if (!TYPE_EXPRESSION.test(type)) return false;
   const open = type.indexOf("(");
-  if (open === -1) {
-    return catalog.templates.get(type)?.has(0) === true;
-  }
+  if (open === -1) return catalog.templates.get(type)?.has(0) === true;
   const base = type.slice(0, open);
   const arity = type.slice(open + 1, -1).split(",").length;
   return catalog.templates.get(base)?.has(arity) === true;
 }
 
-/**
- * The refusal both directions carry, naming the dialect whose catalog was
- * consulted and pointing at the documented list.
- */
 export function nativeTypeRefusal(db: Dialect): string {
-  return `A \`native.type\` is written into DDL verbatim, so a document may carry only a native type from the '${db}' dialect's closed catalog — the values the ${CONSTANT_NAMES[db]} native-type constants produce. See the native types documentation (docs/schema/native-types).`;
+  return `Native type must belong to '${db}' (${CONSTANT_NAMES[db]}) catalog`;
 }
 
 // =============================================================================
 // SCALAR FACTORY ADMISSION
 // =============================================================================
 
-/** The one construction-time refusal of a native-type argument. */
-function refuse(builder: string, path: string, message: string): never {
-  throw new ValidationError({ kind: "schema-builder", builder, path }, [
-    { path, message },
-  ]);
-}
-
-/**
- * A scalar factory's native-type argument, admitted: the declaration the scalar
- * stores and every modifier carries.
- *
- * The tagged shorthand is returned AS GIVEN — its open historical contract,
- * custom spellings and unrelated extra keys included, is unchanged — once it
- * names one of the three dialects as `db` and a string `type` (a value that does
- * not would be silently ignored by every dialect, or reach DDL as `undefined`),
- * and unless it also carries a dialect key, which makes it two declarations at
- * once. A map is the new form and is
- * held to its whole contract here, where types can be bypassed: only the three
- * dialect keys, at least one of them, each an OWN entry of its own dialect whose
- * type the catalog admits. It is then SNAPSHOT into a frozen map of frozen
- * `{ db, type }` entries, so the caller's object — or an entry it shares with
- * another declaration — can change afterwards without changing this scalar.
- */
 export function admitNativeType(
   builder: string,
   declaration: NativeTypeDeclaration | undefined
@@ -156,29 +110,25 @@ function admitDeclaredNativeType(
   declaration: NativeTypeDeclaration
 ): NativeTypeDeclaration {
   if (!isRecord(declaration)) {
-    refuse(
-      builder,
-      "nativeType",
-      "A native type is a `{ db, type }` constant or a map of them by dialect (`{ pg, mysql, sqlite }`)"
-    );
+    refuseBuilder(builder, "nativeType", "Invalid native type");
   }
   if (isTaggedNativeType(declaration)) {
     const { db, type } = declaration;
     if (!NATIVE_DIALECTS.includes(db) || typeof type !== "string") {
-      refuse(
+      refuseBuilder(
         builder,
         "nativeType",
-        `A tagged native type is \`{ db, type }\`: \`db\` one of ${NATIVE_DIALECTS.join(", ")} and \`type\` a string`
+        `Tagged native type needs \`db\` (${NATIVE_DIALECTS.join("/")}) and string \`type\``
       );
     }
     const beside = NATIVE_DIALECTS.find((dialect) =>
       Object.hasOwn(declaration, dialect)
     );
     if (beside !== undefined) {
-      refuse(
+      refuseBuilder(
         builder,
         `nativeType.${beside}`,
-        `A tagged native type ('db: ${db}') cannot also carry a '${beside}' entry: declare one tagged type, or a map by dialect (\`{ pg, mysql, sqlite }\`)`
+        `Tagged native type ('${db}') cannot also have '${beside}' entry`
       );
     }
     return declaration;
@@ -190,33 +140,27 @@ function admitNativeTypeMap(
   builder: string,
   map: NativeTypeMap
 ): NativeTypeMap {
-  for (const key of Object.keys(map)) {
-    if (!NATIVE_DIALECTS.some((dialect) => dialect === key)) {
-      refuse(
-        builder,
-        `nativeType.${key}`,
-        `'${key}' is not a dialect: a native-type map names only ${NATIVE_DIALECTS.join(", ")}`
-      );
-    }
-  }
   const snapshot: {
     pg?: DialectNativeType<"pg">;
     mysql?: DialectNativeType<"mysql">;
     sqlite?: DialectNativeType<"sqlite">;
   } = {};
-  if (Object.hasOwn(map, "pg")) snapshot.pg = admitEntry(builder, "pg", map.pg);
-  if (Object.hasOwn(map, "mysql")) {
-    snapshot.mysql = admitEntry(builder, "mysql", map.mysql);
+  const keys = Object.keys(map);
+  if (keys.length === 0) {
+    refuseBuilder(builder, "nativeType", "Native-type map is empty");
   }
-  if (Object.hasOwn(map, "sqlite")) {
-    snapshot.sqlite = admitEntry(builder, "sqlite", map.sqlite);
-  }
-  if (Object.keys(snapshot).length === 0) {
-    refuse(
-      builder,
-      "nativeType",
-      "A native-type map names at least one dialect; omit the argument to keep every automatic column"
-    );
+  for (const key of keys) {
+    if (key === "pg") snapshot.pg = admitEntry(builder, key, map.pg);
+    else if (key === "mysql")
+      snapshot.mysql = admitEntry(builder, key, map.mysql);
+    else if (key === "sqlite")
+      snapshot.sqlite = admitEntry(builder, key, map.sqlite);
+    else
+      refuseBuilder(
+        builder,
+        `nativeType.${key}`,
+        `Unknown dialect '${key}' (expected ${NATIVE_DIALECTS.join("/")})`
+      );
   }
   return Object.freeze(snapshot);
 }
@@ -227,13 +171,14 @@ function admitEntry<Entry extends Dialect>(
   dialect: Entry,
   entry: unknown
 ): DialectNativeType<Entry> {
-  const db = isRecord(entry) ? entry.db : undefined;
-  const type = isRecord(entry) ? entry.type : undefined;
+  const rec = isRecord(entry) ? entry : undefined;
+  const db = rec?.db;
+  const type = rec?.type;
   if (db !== dialect || typeof type !== "string") {
-    refuse(
+    refuseBuilder(
       builder,
       `nativeType.${dialect}`,
-      `The '${dialect}' entry must be a ${CONSTANT_NAMES[dialect]} native type (\`{ db: "${dialect}", type }\`)`
+      `'${dialect}' entry must be { db: "${dialect}", type: string }`
     );
   }
   return Object.freeze({ db: dialect, type });
@@ -244,38 +189,24 @@ function admitEntry<Entry extends Dialect>(
 // =============================================================================
 
 function buildCatalogs(): Record<Dialect, DialectCatalog> {
-  const catalogs: Record<Dialect, DialectCatalog> = {
-    pg: emptyCatalog(),
-    mysql: emptyCatalog(),
-    sqlite: emptyCatalog(),
+  const build = (tree: unknown): DialectCatalog => {
+    const catalog: DialectCatalog = { exact: new Set(), templates: new Map() };
+    walk(tree, catalog);
+    return catalog;
   };
-  walk(PG, catalogs.pg);
-  walk(MYSQL, catalogs.mysql);
-  walk(SQLITE, catalogs.sqlite);
-  return catalogs;
+  return { pg: build(PG), mysql: build(MYSQL), sqlite: build(SQLITE) };
 }
 
-function emptyCatalog(): DialectCatalog {
-  return { exact: new Set(), templates: new Map() };
-}
-
-// The trees are trusted, shipped constants — objects, categories and function
-// leaves, never a primitive or null — so this walk reads their shape directly.
-// The node type is `any` because a walk over a heterogeneous tree erases the
-// leaf types, and narrowing back to them would need the casts the house forbids.
 function walk(node: any, catalog: DialectCatalog): void {
   if (typeof node === "function") {
     deriveFunction(node, catalog);
     return;
   }
-  const type = node.type;
-  if (typeof type === "string") {
-    catalog.exact.add(type);
+  if (typeof node.type === "string") {
+    catalog.exact.add(node.type);
     return;
   }
-  for (const value of Object.values(node)) {
-    walk(value, catalog);
-  }
+  for (const value of Object.values(node)) walk(value, catalog);
 }
 
 /** A parameterized-type leaf, called generically — hence the erased type. */
@@ -284,23 +215,14 @@ function deriveFunction(factory: any, catalog: DialectCatalog): void {
     const type: string = factory(...args).type;
     const open = type.indexOf("(");
     if (open === -1) {
-      admit(catalog, type, 0);
+      mapGet(catalog.templates, type, () => new Set()).add(0);
       continue;
     }
-    // A required-argument function called with too few produces `base(undefined)`
-    // — never a value the constant yields — so a non-integer argument is skipped.
     const parts = type.slice(open + 1, -1).split(",");
     if (parts.every((part) => INTEGER_ARGUMENT.test(part))) {
-      admit(catalog, type.slice(0, open), parts.length);
+      mapGet(catalog.templates, type.slice(0, open), () => new Set()).add(
+        parts.length
+      );
     }
   }
-}
-
-function admit(catalog: DialectCatalog, base: string, arity: number): void {
-  const arities = catalog.templates.get(base);
-  if (arities === undefined) {
-    catalog.templates.set(base, new Set([arity]));
-    return;
-  }
-  arities.add(arity);
 }

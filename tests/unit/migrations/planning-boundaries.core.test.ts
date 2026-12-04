@@ -24,8 +24,8 @@ import { describe, expect, test } from "vitest";
 const NOT_CANONICAL = /not canonical/;
 const WITHOUT_BOM = /without a BOM/;
 const INVALID_UTF8_JSON = /valid UTF-8 JSON/;
-const INVALID_RESOLUTION = /invalid resolution result/;
-const INVALID_NULL_RESOLUTION = /invalid resolution result null/;
+const INVALID_RESOLUTION = /Invalid resolution /;
+const INVALID_NULL_RESOLUTION = /Invalid resolution null/;
 const REQUIRED_AMBIGUITY_DECISION =
   /^Unresolved ambiguous change: Column "name" → "display_name" in table "user" \(rename or add\+drop\?\)\nGenerate requires change\.rename\(\) or change\.addAndDrop\(\)/;
 
@@ -221,9 +221,10 @@ describe("migration planning boundaries", () => {
     ]);
     expect(inverted.warnings).toEqual(
       expect.arrayContaining([
-        expect.stringContaining("rollback removes values"),
-        expect.stringContaining("restores the values"),
-        expect.stringContaining("was lossy"),
+        expect.stringContaining("rollback removes [owner]"),
+        expect.stringContaining("rollback restores values only"),
+        expect.stringContaining("rollback restores column only"),
+        expect.stringContaining("rollback restores schema only"),
       ])
     );
   });

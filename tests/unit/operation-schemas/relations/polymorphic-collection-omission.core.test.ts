@@ -289,7 +289,7 @@ describe("collection polymorphic reads and writes land on every surface", () => 
     expect(
       parse(core().orderBy, { feature: { _count: "desc" } }).issues?.[0]
         ?.message
-    ).toContain("cannot be ordered on");
+    ).toContain("Cannot order by polymorphic to-one slot.");
 
     expect(
       parse(core().select, { _count: { select: { items: true } } }).issues
@@ -302,6 +302,6 @@ describe("collection polymorphic reads and writes land on every surface", () => 
     expect(
       parse(core().select, { _count: { select: { feature: true } } })
         .issues?.[0]?.message
-    ).toContain("no collection to count");
+    ).toContain("Cannot count polymorphic to-one slot.");
   });
 });

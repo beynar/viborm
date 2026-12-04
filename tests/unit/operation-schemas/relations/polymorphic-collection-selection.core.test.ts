@@ -170,7 +170,7 @@ describe("collection selection envelope", () => {
       parseSelect({
         variants: { post: { select: { id: true }, include: {} } },
       }).issues?.[0]?.message
-    ).toContain("Mutually exclusive fields");
+    ).toContain("Cannot use both select and include");
   });
 
   test("an arm's omit is subtracted into an explicit select", () => {

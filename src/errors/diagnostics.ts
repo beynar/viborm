@@ -5,6 +5,7 @@ import {
   filterSafeErrorProperty,
   freezeDiagnosticValue,
   getNestedCause,
+  intIn,
   isArrayValue,
   isRecord,
   MAX_DIAGNOSTIC_ARRAY_LENGTH,
@@ -50,23 +51,22 @@ export interface ResolvedDiagnosticDisclosure {
 }
 
 interface SanitizeState {
-  readonly disclosure: ResolvedDiagnosticDisclosure;
-  readonly seen: WeakSet<object>;
+  readonly d: ResolvedDiagnosticDisclosure;
+  readonly s: WeakSet<object>;
   entries: number;
   characters: number;
 }
 
 interface TrustedErrorSnapshot {
-  readonly cause?: Error | undefined;
-  readonly code: string;
-  readonly disclosure: ResolvedDiagnosticDisclosure;
-  readonly message: string;
-  readonly meta: Record<string, unknown>;
-  readonly name: string;
-  /** Prisma-compatible code, present only when the taxonomy claims one. */
-  readonly prismaCode?: string | undefined;
-  readonly timestamp: string;
-  readonly validation?: Record<string, unknown>;
+  readonly c?: Error | undefined;
+  readonly k: string;
+  readonly d: ResolvedDiagnosticDisclosure;
+  readonly m: string;
+  readonly t: Record<string, unknown>;
+  readonly n: string;
+  readonly p?: string | undefined;
+  readonly ts: string;
+  readonly v?: { readonly source: unknown; readonly issues: unknown };
 }
 
 export interface RecordSeriesProgress {
@@ -89,14 +89,10 @@ export interface RecordSeriesProgress {
 }
 
 const MAX_DEPTH = 8;
-const SQL_KEYS = new Set(["query", "querytext", "sql", "statement"]);
-const PARAMETER_KEYS = new Set([
-  "arguments",
-  "bindings",
-  "parameters",
-  "params",
-  "values",
-]);
+const SQL_KEYS = new Set("query querytext sql statement".split(" "));
+const PARAMETER_KEYS = new Set(
+  "arguments bindings parameters params values".split(" ")
+);
 const CAUSE_KEYS = new Set(["cause", "originalcause"]);
 /** How one metadata key's value is admitted: the value kept, or `undefined`. */
 type MetaRule = (value: unknown) => unknown;
@@ -112,104 +108,42 @@ const count: MetaRule = (value) =>
   value <= Number.MAX_SAFE_INTEGER
     ? value
     : undefined;
-// The migration-outcome keys (`stateId`, `fromState`, `toState`, `estateHash`,
-// `planHash`, `operationId`, `dispatchId`, `lastConfirmedStep`, `effectState`,
-// `partial`) are content addresses and authored operation ids of the estate,
-// never row data: a V11020 must still say which state and dispatch it lost.
-const EFFECT_STATES: ReadonlySet<string> = new Set([
-  "none",
-  "committed",
-  "partial",
-  "may-have-committed",
-]);
-// Seven of these keys name a MIGRATION ESTATE: `namespace` (the configured
-// schema/database), `target`, `journalTarget` and `clientTarget` (formatted
-// estate descriptions a refusal compares), `command` (the migration verb that
-// was refused), `referencedTable` (the far end of a cross-database foreign
-// key), and `candidates` (the catalog spellings a configured namespace
-// matched). All seven are ORM configuration or catalog identifiers — never row
-// data, query text, or credentials — and plan §3.3 requires the normalized
-// namespace to reach safe metadata, so a refusal can be read programmatically
-// instead of only as prose.
+const EFFECT_STATES: ReadonlySet<string> = new Set(
+  "none committed partial may-have-committed".split(" ")
+);
+const RECORD_SERIES_PHASES: ReadonlySet<string> = new Set(
+  "capture planning prefix member suffix result invalidation".split(" ")
+);
 const commitCertainty: MetaRule = (value) =>
   value === "committed" || value === "may-have-committed" ? value : undefined;
 const effectState: MetaRule = (value) =>
   typeof value === "string" && EFFECT_STATES.has(value) ? value : undefined;
+const META_RULES: Record<string, MetaRule> = {
+  c: count,
+  f: flag,
+  a: sanitizeStringArray,
+  m: commitCertainty,
+  e: effectState,
+  p: (value) => (isArrayValue(value) ? value : undefined),
+  C: sanitizeProviderCode,
+  E: sanitizeProviderErrno,
+  S: sanitizeSqlState,
+  T: sanitizeProviderStatus,
+  P: sanitizeRecordSeriesProgress,
+};
 /**
  * Every metadata key a sanitizer may keep, and how its value is admitted — in
  * key order, which is also the order sanitized metadata lists them.
  */
-const META_KEY_VALUES: ReadonlyMap<string, MetaRule> = new Map<
-  string,
-  MetaRule
->([
-  ["actualChecksum", text],
-  ["actualResultCount", count],
-  ["actualRowCount", count],
-  ["autoIncrement", flag],
-  ["callsite", text],
-  ["candidates", sanitizeStringArray],
-  ["clientTarget", text],
-  ["column", text],
-  ["columns", sanitizeStringArray],
-  ["command", text],
-  ["commitCertainty", commitCertainty],
-  ["conflictsWith", text],
-  ["constraint", text],
-  ["context", text],
-  ["correlationId", text],
-  ["dialect", text],
-  ["dispatchId", text],
-  ["driver", text],
-  ["effectState", effectState],
-  ["estateHash", text],
-  ["expectedChecksum", text],
-  ["expectedResultCount", count],
-  ["expectedRowCount", count],
-  ["expectedStatementCount", count],
-  ["feature", text],
-  ["field", text],
-  ["fromState", text],
-  ["hint", text],
-  ["indexName", text],
-  ["indexType", text],
-  ["journalTarget", text],
-  ["lastConfirmedStep", text],
-  ["method", text],
-  ["migrationIndex", count],
-  ["migrationName", text],
-  ["migrationsDir", text],
-  ["model", text],
-  ["namespace", text],
-  ["operation", text],
-  ["operationId", text],
-  ["parameterIndex", count],
-  ["params", (value) => (isArrayValue(value) ? value : undefined)],
-  ["partial", flag],
-  ["planHash", text],
-  ["providerCode", sanitizeProviderCode],
-  ["providerErrno", sanitizeProviderErrno],
-  ["providerSqlState", sanitizeSqlState],
-  ["providerStatus", sanitizeProviderStatus],
-  ["query", text],
-  ["recordSeriesProgress", sanitizeRecordSeriesProgress],
-  ["referencedTable", text],
-  ["relation", text],
-  ["relations", sanitizeStringArray],
-  ["representation", text],
-  ["resultIndex", count],
-  ["scalarType", text],
-  ["reason", text],
-  ["stateId", text],
-  ["statementIndex", count],
-  ["step", text],
-  ["strategy", text],
-  ["table", text],
-  ["target", text],
-  ["timeout", count],
-  ["toState", text],
-  ["type", text],
-]);
+const META_KEY_VALUES: ReadonlyMap<string, MetaRule> = new Map(
+  "actualChecksum actualResultCount:c actualRowCount:c autoIncrement:f callsite candidates:a clientTarget column columns:a command commitCertainty:m conflictsWith constraint context correlationId dialect dispatchId driver effectState:e estateHash expectedChecksum expectedResultCount:c expectedRowCount:c expectedStatementCount:c feature field fromState hint indexName indexType journalTarget lastConfirmedStep method migrationIndex:c migrationName migrationsDir model namespace operation operationId parameterIndex:c params:p partial:f planHash providerCode:C providerErrno:E providerSqlState:S providerStatus:T query recordSeriesProgress:P referencedTable relation relations:a representation resultIndex:c scalarType reason stateId statementIndex:c step strategy table target timeout:c toState type"
+    .split(" ")
+    .map((entry): [string, MetaRule] => {
+      const [key, tag] = entry.split(":");
+      return [key!, tag ? META_RULES[tag]! : text];
+    })
+);
+const PROVIDER_DETAIL_KEYS = new Set(["message", "detail", "hint"]);
 const REDACTED_CAUSE_MESSAGE = "Underlying error details redacted";
 const REDACTED_ERROR_MESSAGE = "Error details redacted";
 const CIRCULAR_VALUE = "[Circular]";
@@ -219,16 +153,17 @@ const UNREADABLE_VALUE = UNREADABLE_DIAGNOSTIC_VALUE;
 // object can carry, inherit or forge an entry, so a reader takes it as it is.
 const TRUSTED_SNAPSHOTS = new WeakMap<object, TrustedErrorSnapshot>();
 const TRUSTED_RECORD_SERIES_PROGRESS = new WeakMap<object, unknown>();
+const MISSING = Symbol("missing");
 
 export function resolveDiagnosticDisclosure(
   disclosure?: DiagnosticDisclosure
 ): ResolvedDiagnosticDisclosure {
+  const flagOf = (key: string) => ownValue(disclosure, key) === true;
   return {
-    includeSql: ownValue(disclosure, "includeSql") === true,
-    includeParams: ownValue(disclosure, "includeParams") === true,
-    includeProviderDetails:
-      ownValue(disclosure, "includeProviderDetails") === true,
-    includeCallsite: ownValue(disclosure, "includeCallsite") === true,
+    includeSql: flagOf("includeSql"),
+    includeParams: flagOf("includeParams"),
+    includeProviderDetails: flagOf("includeProviderDetails"),
+    includeCallsite: flagOf("includeCallsite"),
   };
 }
 
@@ -236,7 +171,19 @@ export function sanitizeErrorMetadata(
   value: Record<string, unknown>,
   disclosure?: DiagnosticDisclosure
 ): Record<string, unknown> {
-  return sanitizeAllowedRecord(value, disclosure);
+  const selected = createSafeRecord();
+  const state = createState(disclosure);
+  for (const [key, rule] of META_KEY_VALUES) {
+    const rawValue = ownData(value, key);
+    if (rawValue === MISSING) continue;
+    const filtered = rule(
+      key === "callsite" && typeof rawValue === "string"
+        ? sanitizeDiagnosticText(rawValue, state)
+        : rawValue
+    );
+    if (filtered !== undefined) defineSafe(selected, key, filtered);
+  }
+  return sanitizeObject(selected, state, 0, false, false);
 }
 
 export function sanitizeDiagnosticParameters(
@@ -279,8 +226,7 @@ export function serializeSanitizedError(
   error: Error | undefined,
   disclosure?: DiagnosticDisclosure
 ): Record<string, unknown> | undefined {
-  if (!error) return undefined;
-  return serializeError(error, createState(disclosure), 0);
+  return error ? serializeError(error, createState(disclosure), 0) : undefined;
 }
 
 export function registerTrustedError(
@@ -299,23 +245,21 @@ export function registerTrustedError(
 ): void {
   const disclosure = resolveDiagnosticDisclosure(snapshot.disclosure);
   const trusted: TrustedErrorSnapshot = Object.freeze({
-    cause: snapshot.cause
+    c: snapshot.cause
       ? freezeDiagnosticValue(
           sanitizeError(snapshot.cause, createState(disclosure), 0, true)
         )
       : undefined,
-    code: sanitizeTrustedCode(snapshot.code),
-    disclosure,
-    message: boundTrustedString(snapshot.message),
-    meta: freezeDiagnosticValue(
-      sanitizeErrorMetadata(snapshot.meta, disclosure)
-    ),
-    name: boundTrustedString(snapshot.name),
-    prismaCode: sanitizeTrustedPrismaCode(snapshot.prismaCode),
-    timestamp: safeDateString(snapshot.timestamp),
+    k: sanitizeTrustedCode(snapshot.code),
+    d: disclosure,
+    m: boundTrustedString(snapshot.message),
+    t: freezeDiagnosticValue(sanitizeErrorMetadata(snapshot.meta, disclosure)),
+    n: boundTrustedString(snapshot.name),
+    p: sanitizeTrustedPrismaCode(snapshot.prismaCode),
+    ts: safeDateString(snapshot.timestamp),
     ...(snapshot.validation
       ? {
-          validation: freezeDiagnosticValue(
+          v: freezeDiagnosticValue(
             sanitizeValidationDetails(snapshot.validation)
           ),
         }
@@ -328,30 +272,22 @@ export function registerTrustedError(
 export function serializeTrustedError(
   error: Error
 ): Record<string, unknown> | undefined {
-  const snapshot = getTrustedErrorSnapshot(error);
+  const snapshot = TRUSTED_SNAPSHOTS.get(error);
   if (!snapshot) return undefined;
   const serialized = createSafeRecord();
-  defineSafe(serialized, "name", snapshot.name);
-  defineSafe(serialized, "message", snapshot.message);
-  defineSafe(serialized, "code", snapshot.code);
-  if (snapshot.prismaCode !== undefined) {
-    defineSafe(serialized, "prismaCode", snapshot.prismaCode);
+  const set = (key: string, value: unknown) =>
+    defineSafe(serialized, key, value);
+  set("name", snapshot.n);
+  set("message", snapshot.m);
+  set("code", snapshot.k);
+  if (snapshot.p !== undefined) set("prismaCode", snapshot.p);
+  set("meta", trustedMetaWithRecordSeriesProgress(error, snapshot));
+  if (snapshot.v) {
+    set("source", snapshot.v.source);
+    set("issues", snapshot.v.issues);
   }
-  defineSafe(
-    serialized,
-    "meta",
-    trustedMetaWithRecordSeriesProgress(error, snapshot)
-  );
-  if (snapshot.validation) {
-    defineSafe(serialized, "source", snapshot.validation.source);
-    defineSafe(serialized, "issues", snapshot.validation.issues);
-  }
-  defineSafe(serialized, "timestamp", snapshot.timestamp);
-  defineSafe(
-    serialized,
-    "cause",
-    serializeSanitizedError(snapshot.cause, snapshot.disclosure)
-  );
+  set("timestamp", snapshot.ts);
+  set("cause", serializeSanitizedError(snapshot.c, snapshot.d));
   return serialized;
 }
 
@@ -376,74 +312,48 @@ export function sanitizeRecordSeriesProgress(
   value: unknown
 ): RecordSeriesProgress | undefined {
   if (!isRecord(value)) return undefined;
-  const atomicity = safeRead(value, "atomicity");
-  const phase = safeRead(value, "phase");
-  const committedSegments = safeProgressInteger(
-    safeRead(value, "committedSegments")
-  );
-  const completedMembers = safeProgressInteger(
-    safeRead(value, "completedMembers")
-  );
-  const committedWriteMembers = safeProgressInteger(
-    safeRead(value, "committedWriteMembers")
-  );
-  const mayHaveCommittedSegmentValue = safeRead(
-    value,
-    "mayHaveCommittedSegment"
-  );
-  const totalMembersValue = safeRead(value, "totalMembers");
+  const rd = (k: string) => safeRead(value, k);
+  const ri = (k: string) => safeProgressInteger(rd(k));
+  const atomicity = rd("atomicity");
+  const phase = rd("phase");
+  const committedSegments = ri("committedSegments");
+  const completedMembers = ri("completedMembers");
+  const committedWriteMembers = ri("committedWriteMembers");
+  const may = rd("mayHaveCommittedSegment");
+  const rawTotal = rd("totalMembers");
   const totalMembers =
-    totalMembersValue === undefined
-      ? undefined
-      : safeProgressInteger(totalMembersValue);
-  const memberPathValue = safeRead(value, "memberPath");
+    rawTotal === undefined ? undefined : safeProgressInteger(rawTotal);
+  const rawPath = rd("memberPath");
   const memberPath =
-    memberPathValue === undefined
+    rawPath === undefined
       ? undefined
-      : sanitizeProgressMemberPath(memberPathValue);
+      : readTypedArray(rawPath, 32, true, safeProgressInteger);
   if (
     atomicity !== "segment" ||
-    !isRecordSeriesProgressPhase(phase) ||
+    typeof phase !== "string" ||
+    !RECORD_SERIES_PHASES.has(phase) ||
     committedSegments === undefined ||
     completedMembers === undefined ||
     committedWriteMembers === undefined ||
-    (mayHaveCommittedSegmentValue !== undefined &&
-      mayHaveCommittedSegmentValue !== true) ||
-    (totalMembersValue !== undefined && totalMembers === undefined) ||
-    (memberPathValue !== undefined && memberPath === undefined)
-  ) {
+    (may !== undefined && may !== true) ||
+    (rawTotal !== undefined && totalMembers === undefined) ||
+    (rawPath !== undefined && memberPath === undefined)
+  )
     return undefined;
-  }
   return Object.freeze({
     atomicity,
-    phase,
+    phase: phase as RecordSeriesProgress["phase"],
     committedSegments,
     completedMembers,
     committedWriteMembers,
-    ...(mayHaveCommittedSegmentValue === true
-      ? { mayHaveCommittedSegment: true as const }
-      : {}),
-    ...(memberPath ? { memberPath: Object.freeze(memberPath) } : {}),
-    ...(totalMembers !== undefined ? { totalMembers } : {}),
+    ...(may && { mayHaveCommittedSegment: true as const }),
+    ...(memberPath && { memberPath: Object.freeze(memberPath) }),
+    ...(totalMembers !== undefined && { totalMembers }),
   });
 }
 
-function isRecordSeriesProgressPhase(
-  value: unknown
-): value is RecordSeriesProgress["phase"] {
-  return (
-    value === "capture" ||
-    value === "planning" ||
-    value === "prefix" ||
-    value === "member" ||
-    value === "suffix" ||
-    value === "result" ||
-    value === "invalidation"
-  );
-}
-
 export function getTrustedErrorCause(error: Error): Error | undefined {
-  return getTrustedErrorSnapshot(error)?.cause;
+  return TRUSTED_SNAPSHOTS.get(error)?.c;
 }
 
 const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)[^/\s]*@/gi;
@@ -452,10 +362,15 @@ const BEARER_CREDENTIALS = /\bBearer\s+[^\s,;]+/gi;
 const NAMED_CREDENTIALS =
   /((?:password|passwd|pwd|token|auth[_-]?token|api[_-]?key|secret)["']?\s*[=:]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s&,;]+)/gi;
 
-function ownValue(value: unknown, key: string): unknown {
-  if (typeof value !== "object" || value === null) return undefined;
+function ownData(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null) return MISSING;
   const descriptor = safeOwnPropertyDescriptor(value, key);
-  return descriptor && "value" in descriptor ? descriptor.value : undefined;
+  return descriptor && "value" in descriptor ? descriptor.value : MISSING;
+}
+
+function ownValue(value: unknown, key: string): unknown {
+  const raw = ownData(value, key);
+  return raw === MISSING ? undefined : raw;
 }
 
 function sanitizeDiagnosticText(value: string, state: SanitizeState): string {
@@ -470,37 +385,32 @@ function sanitizeDiagnosticText(value: string, state: SanitizeState): string {
 export function getTrustedErrorDisclosure(
   error: Error
 ): DiagnosticDisclosure | undefined {
-  return getTrustedErrorSnapshot(error)?.disclosure;
+  return TRUSTED_SNAPSHOTS.get(error)?.d;
 }
 
 function sanitizeValidationDetails(details: {
   source: unknown;
   issues: unknown;
-}): Record<string, unknown> {
+}): {
+  readonly source: Record<string, unknown>;
+  readonly issues: Record<string, unknown>[];
+} {
   const state = createState();
   const source = createSafeRecord();
-  for (const key of [
-    "kind",
-    "operation",
-    "model",
-    "property",
-    "builder",
-    "path",
-    "target",
-    "schemaType",
-  ]) {
+  for (const key of "kind operation model property builder path target schemaType".split(
+    " "
+  )) {
     const value = ownValue(details.source, key);
     if (typeof value === "string")
       defineSafe(source, key, sanitizeDiagnosticText(value, state));
   }
   const issues: Record<string, unknown>[] = [];
   if (isArrayValue(details.issues)) {
-    for (
-      let index = 0;
-      index <
-      Math.min(safeArrayLength(details.issues), MAX_DIAGNOSTIC_ARRAY_LENGTH);
-      index += 1
-    ) {
+    const limit = Math.min(
+      safeArrayLength(details.issues),
+      MAX_DIAGNOSTIC_ARRAY_LENGTH
+    );
+    for (let index = 0; index < limit; index += 1) {
       const issue = ownValue(details.issues, String(index));
       const path = ownValue(issue, "path");
       const message = ownValue(issue, "message");
@@ -516,8 +426,8 @@ function sanitizeValidationDetails(details: {
 
 function createState(disclosure?: DiagnosticDisclosure): SanitizeState {
   return {
-    disclosure: resolveDiagnosticDisclosure(disclosure),
-    seen: new WeakSet<object>(),
+    d: resolveDiagnosticDisclosure(disclosure),
+    s: new WeakSet<object>(),
     entries: 0,
     characters: 0,
   };
@@ -531,51 +441,45 @@ function sanitizeUnknown(
   insideParameters: boolean
 ): unknown {
   try {
-    if (depth > MAX_DEPTH || state.entries >= MAX_DIAGNOSTIC_ENTRIES) {
+    if (depth > MAX_DEPTH || state.entries >= MAX_DIAGNOSTIC_ENTRIES)
       return TRUNCATED_VALUE;
-    }
-    if (typeof value === "string") {
+    const kind = typeof value;
+    if (kind === "string")
       return insideCause
         ? REDACTED_CAUSE_MESSAGE
-        : sanitizeString(value, state);
-    }
-    if (
-      value === null ||
-      typeof value === "number" ||
-      typeof value === "boolean"
-    ) {
-      return value;
-    }
-    if (typeof value === "bigint") {
-      return sanitizeString(value.toString(), state);
-    }
-    if (typeof value === "undefined") return "[Undefined]";
-    if (typeof value === "symbol") return sanitizeString(String(value), state);
-    if (typeof value === "function") return "[Function]";
-    if (value instanceof Error) {
-      return sanitizeError(value, state, depth, true);
-    }
+        : sanitizeString(value as string, state);
+    if (value === null || kind === "number" || kind === "boolean") return value;
+    if (kind === "bigint" || kind === "symbol")
+      return sanitizeString(String(value), state);
+    if (kind === "undefined") return "[Undefined]";
+    if (kind === "function") return "[Function]";
+    if (value instanceof Error) return sanitizeError(value, state, depth, true);
     if (value instanceof Date) {
       const timestamp = Date.prototype.getTime.call(value);
       return Number.isFinite(timestamp)
         ? sanitizeString(Date.prototype.toISOString.call(value), state)
         : "[Invalid Date]";
     }
-    if (value instanceof ArrayBuffer) {
-      return sanitizeBytes(new Uint8Array(value), state);
-    }
-    if (ArrayBuffer.isView(value)) {
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
       return sanitizeBytes(
-        new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
+        value instanceof ArrayBuffer
+          ? new Uint8Array(value)
+          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
         state
       );
     }
-    if (state.seen.has(value)) return CIRCULAR_VALUE;
-    state.seen.add(value);
-    if (isArrayValue(value)) {
-      return sanitizeArray(value, state, depth, insideCause, insideParameters);
-    }
-    return sanitizeObject(value, state, depth, insideCause, insideParameters);
+    if (kind !== "object") return UNREADABLE_VALUE;
+    if (state.s.has(value as object)) return CIRCULAR_VALUE;
+    state.s.add(value as object);
+    return isArrayValue(value)
+      ? sanitizeArray(value, state, depth, insideCause, insideParameters)
+      : sanitizeObject(
+          value as object,
+          state,
+          depth,
+          insideCause,
+          insideParameters
+        );
   } catch {
     return UNREADABLE_VALUE;
   }
@@ -588,7 +492,8 @@ function sanitizeArray(
   insideCause: boolean,
   insideParameters: boolean
 ): unknown[] {
-  const length = Math.min(safeArrayLength(value), MAX_DIAGNOSTIC_ARRAY_LENGTH);
+  const total = safeArrayLength(value);
+  const length = Math.min(total, MAX_DIAGNOSTIC_ARRAY_LENGTH);
   const result: unknown[] = [];
   for (let index = 0; index < length; index += 1) {
     if (state.entries >= MAX_DIAGNOSTIC_ENTRIES) {
@@ -596,14 +501,18 @@ function sanitizeArray(
       break;
     }
     state.entries += 1;
-    const descriptor = safeOwnPropertyDescriptor(value, String(index));
-    const entry =
-      descriptor && "value" in descriptor ? descriptor.value : UNREADABLE_VALUE;
+    const raw = ownData(value, String(index));
     result.push(
-      sanitizeUnknown(entry, state, depth + 1, insideCause, insideParameters)
+      sanitizeUnknown(
+        raw === MISSING ? UNREADABLE_VALUE : raw,
+        state,
+        depth + 1,
+        insideCause,
+        insideParameters
+      )
     );
   }
-  if (safeArrayLength(value) > length) result.push(TRUNCATED_VALUE);
+  if (total > length) result.push(TRUNCATED_VALUE);
   return result;
 }
 
@@ -623,43 +532,26 @@ function sanitizeObject(
         break;
       }
       const normalizedKey = key.length <= 64 ? key.toLowerCase() : "";
+      const d = state.d;
       if (
-        !insideParameters &&
-        SQL_KEYS.has(normalizedKey) &&
-        !state.disclosure.includeSql
+        (!insideParameters &&
+          ((SQL_KEYS.has(normalizedKey) && !d.includeSql) ||
+            (PARAMETER_KEYS.has(normalizedKey) && !d.includeParams))) ||
+        (insideCause &&
+          (normalizedKey === "stack" ||
+            (!d.includeProviderDetails &&
+              PROVIDER_DETAIL_KEYS.has(normalizedKey)))) ||
+        (normalizedKey === "callsite" && !d.includeCallsite)
       ) {
         continue;
       }
-      if (
-        !insideParameters &&
-        PARAMETER_KEYS.has(normalizedKey) &&
-        !state.disclosure.includeParams
-      ) {
-        continue;
-      }
-      if (
-        insideCause &&
-        (normalizedKey === "stack" ||
-          (!state.disclosure.includeProviderDetails &&
-            (normalizedKey === "message" ||
-              normalizedKey === "detail" ||
-              normalizedKey === "hint")))
-      ) {
-        continue;
-      }
-      if (normalizedKey === "callsite" && !state.disclosure.includeCallsite)
-        continue;
       state.entries += 1;
-      const descriptor = safeOwnPropertyDescriptor(value, key);
-      const raw =
-        descriptor && "value" in descriptor
-          ? descriptor.value
-          : UNREADABLE_VALUE;
+      const raw = ownData(value, key);
       defineSafe(
         result,
         sanitizeString(key, state),
         sanitizeUnknown(
-          raw,
+          raw === MISSING ? UNREADABLE_VALUE : raw,
           state,
           depth + 1,
           insideCause || (!insideParameters && CAUSE_KEYS.has(normalizedKey)),
@@ -673,6 +565,25 @@ function sanitizeObject(
   return result;
 }
 
+function copySafeErrorKeys(error: Error, target: object): void {
+  for (const key of SAFE_ERROR_KEYS) {
+    const filtered = filterSafeErrorProperty(key, ownValue(error, key));
+    if (filtered !== undefined) defineSafe(target, key, filtered);
+  }
+}
+
+function copyProviderDetails(
+  error: Error,
+  target: object,
+  state: SanitizeState
+): void {
+  for (const key of ["detail", "hint"] as const) {
+    const value = ownValue(error, key);
+    if (typeof value === "string")
+      defineSafe(target, key, sanitizeDiagnosticText(value, state));
+  }
+}
+
 function sanitizeError(
   error: Error,
   state: SanitizeState,
@@ -680,11 +591,11 @@ function sanitizeError(
   redactMessage: boolean
 ): Error {
   if (depth > MAX_DEPTH) return new Error(TRUNCATED_VALUE);
-  if (state.seen.has(error)) return new Error(CIRCULAR_VALUE);
-  state.seen.add(error);
+  if (state.s.has(error)) return new Error(CIRCULAR_VALUE);
+  state.s.add(error);
 
-  const trusted = redactMessage ? undefined : getTrustedErrorSnapshot(error);
-  const providerMessage = state.disclosure.includeProviderDetails
+  const trusted = redactMessage ? undefined : TRUSTED_SNAPSHOTS.get(error);
+  const providerMessage = state.d.includeProviderDetails
     ? ownValue(error, "message")
     : undefined;
   const sanitized = new Error(
@@ -693,150 +604,89 @@ function sanitizeError(
       : redactMessage
         ? REDACTED_CAUSE_MESSAGE
         : trusted
-          ? sanitizeString(trusted.message, state)
+          ? sanitizeString(trusted.m, state)
           : REDACTED_ERROR_MESSAGE
   );
-  sanitized.name = trusted ? sanitizeString(trusted.name, state) : "Error";
+  sanitized.name = trusted ? sanitizeString(trusted.n, state) : "Error";
   sanitized.stack = undefined;
-  if (state.disclosure.includeProviderDetails && !trusted) {
-    for (const key of ["detail", "hint"] as const) {
-      const value = ownValue(error, key);
-      if (typeof value === "string")
-        defineSafe(sanitized, key, sanitizeDiagnosticText(value, state));
-    }
+  if (state.d.includeProviderDetails && !trusted) {
+    copyProviderDetails(error, sanitized, state);
   }
 
+  const set = (key: string, value: unknown) =>
+    defineSafe(sanitized, key, value);
   if (trusted) {
-    defineSafe(sanitized, "code", trusted.code);
-    if (trusted.prismaCode !== undefined) {
-      defineSafe(sanitized, "prismaCode", trusted.prismaCode);
-    }
-  } else {
-    for (const key of SAFE_ERROR_KEYS) {
-      const value = ownValue(error, key);
-      const filtered = filterSafeErrorProperty(key, value);
-      if (filtered !== undefined) defineSafe(sanitized, key, filtered);
-    }
-  }
-  const meta = trusted
-    ? trustedMetaWithRecordSeriesProgress(error, trusted)
-    : undefined;
-  if (!redactMessage && meta) {
-    defineSafe(
-      sanitized,
-      "meta",
-      sanitizeErrorMetadata(meta, state.disclosure)
-    );
-  }
-  if (trusted) {
-    defineSafe(sanitized, "timestamp", trusted.timestamp);
+    set("code", trusted.k);
+    if (trusted.p !== undefined) set("prismaCode", trusted.p);
+    set("meta", trustedMetaWithRecordSeriesProgress(error, trusted, state.d));
+    set("timestamp", trusted.ts);
     registerTrustedError(sanitized, {
-      cause: trusted.cause,
-      code: trusted.code,
-      disclosure: state.disclosure,
-      message: trusted.message,
-      meta: trusted.meta,
-      name: trusted.name,
-      prismaCode: trusted.prismaCode,
-      timestamp: new Date(trusted.timestamp),
-      ...(trusted.validation
-        ? {
-            validation: {
-              source: trusted.validation.source,
-              issues: trusted.validation.issues,
-            },
-          }
-        : {}),
+      cause: trusted.c,
+      code: trusted.k,
+      disclosure: state.d,
+      message: trusted.m,
+      meta: trusted.t,
+      name: trusted.n,
+      prismaCode: trusted.p,
+      timestamp: new Date(trusted.ts),
+      validation: trusted.v,
     });
     Object.defineProperty(sanitized, "toJSON", {
       value: () => serializeTrustedError(sanitized),
     });
-    const progress = sanitizeRecordSeriesProgress(
-      TRUSTED_RECORD_SERIES_PROGRESS.get(error)
-    );
+    const progress = getTrustedRecordSeriesProgress(error);
     if (progress) registerTrustedRecordSeriesProgress(sanitized, progress);
+  } else {
+    copySafeErrorKeys(error, sanitized);
   }
 
-  const nested = trusted?.cause ?? getNestedCause(error);
+  const nested = trusted?.c ?? getNestedCause(error);
   if (nested) {
     const safeCause = sanitizeError(nested, state, depth + 1, true);
-    defineSafe(sanitized, "cause", safeCause);
-    defineSafe(sanitized, "originalCause", safeCause);
+    set("cause", safeCause);
+    set("originalCause", safeCause);
   }
   return sanitized;
 }
 
-/** Keep only the metadata keys the package knows, each by its rule, sanitized. */
-function sanitizeAllowedRecord(
-  value: Record<string, unknown>,
-  disclosure: DiagnosticDisclosure | undefined
-): Record<string, unknown> {
-  const selected = createSafeRecord();
-  const state = createState(disclosure);
-  for (const [key, rule] of META_KEY_VALUES) {
-    const descriptor = safeOwnPropertyDescriptor(value, key);
-    if (!(descriptor && "value" in descriptor)) continue;
-    const raw =
-      key === "callsite" && typeof descriptor.value === "string"
-        ? sanitizeDiagnosticText(descriptor.value, state)
-        : descriptor.value;
-    const filtered = rule(raw);
-    if (filtered === undefined) continue;
-    defineSafe(selected, key, filtered);
-  }
-  return sanitizeObject(selected, state, 0, false, false);
-}
-
 function safeProgressInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-    ? value
-    : undefined;
+  return intIn(value, 0, Number.MAX_SAFE_INTEGER);
 }
 
-function sanitizeProgressMemberPath(value: unknown): number[] | undefined {
+function readTypedArray<T>(
+  value: unknown,
+  maxLength: number,
+  bounded: boolean,
+  read: (item: unknown) => T | undefined
+): T[] | undefined {
   if (!isArrayValue(value)) return undefined;
-  const length = safeArrayLength(value);
-  if (length > 32) return undefined;
-  const path: number[] = [];
+  const rawLength = safeArrayLength(value);
+  if (bounded && rawLength > maxLength) return undefined;
+  const length = bounded ? rawLength : Math.min(rawLength, maxLength);
+  const items: T[] = [];
   for (let index = 0; index < length; index += 1) {
-    const descriptor = safeOwnPropertyDescriptor(value, String(index));
-    if (!(descriptor && "value" in descriptor)) return undefined;
-    const ordinal = safeProgressInteger(descriptor.value);
-    if (ordinal === undefined) return undefined;
-    path.push(ordinal);
+    const item = read(ownData(value, String(index)));
+    if (item === undefined) return undefined;
+    items.push(item);
   }
-  return path;
+  return items;
 }
 
 function trustedMetaWithRecordSeriesProgress(
   error: Error,
-  snapshot: TrustedErrorSnapshot
+  snapshot: TrustedErrorSnapshot,
+  disclosure: DiagnosticDisclosure = snapshot.d
 ): Record<string, unknown> {
-  const meta = sanitizeErrorMetadata(snapshot.meta, snapshot.disclosure);
-  const progress = sanitizeRecordSeriesProgress(
-    TRUSTED_RECORD_SERIES_PROGRESS.get(error)
-  );
+  const meta = sanitizeErrorMetadata(snapshot.t, disclosure);
+  const progress = getTrustedRecordSeriesProgress(error);
   if (progress) defineSafe(meta, "recordSeriesProgress", progress);
   return meta;
 }
 
 function sanitizeStringArray(value: unknown): string[] | undefined {
-  if (!isArrayValue(value)) return undefined;
-  const length = Math.min(safeArrayLength(value), MAX_DIAGNOSTIC_ARRAY_LENGTH);
-  const strings: string[] = [];
-  for (let index = 0; index < length; index += 1) {
-    const descriptor = safeOwnPropertyDescriptor(value, String(index));
-    if (!(descriptor && "value" in descriptor)) return undefined;
-    if (typeof descriptor.value !== "string") return undefined;
-    strings.push(descriptor.value);
-  }
-  return strings;
-}
-
-function getTrustedErrorSnapshot(
-  error: Error
-): TrustedErrorSnapshot | undefined {
-  return TRUSTED_SNAPSHOTS.get(error);
+  return readTypedArray(value, MAX_DIAGNOSTIC_ARRAY_LENGTH, false, (item) =>
+    typeof item === "string" ? item : undefined
+  );
 }
 
 function serializeError(
@@ -845,37 +695,27 @@ function serializeError(
   depth: number
 ): Record<string, unknown> {
   const serialized = createSafeRecord();
-  if (state.seen.has(error)) {
-    defineSafe(serialized, "name", "Error");
-    defineSafe(serialized, "message", CIRCULAR_VALUE);
+  const set = (key: string, value: unknown) =>
+    defineSafe(serialized, key, value);
+  if (state.s.has(error)) {
+    set("name", "Error");
+    set("message", CIRCULAR_VALUE);
     return serialized;
   }
-  state.seen.add(error);
-  defineSafe(serialized, "name", safeErrorString(error, "name", state));
-  defineSafe(serialized, "message", safeErrorString(error, "message", state));
-  for (const key of SAFE_ERROR_KEYS) {
-    const value = ownValue(error, key);
-    const filtered = filterSafeErrorProperty(key, value);
-    if (filtered !== undefined) defineSafe(serialized, key, filtered);
-  }
-  if (state.disclosure.includeProviderDetails) {
-    for (const key of ["detail", "hint"] as const) {
-      const value = ownValue(error, key);
-      if (typeof value === "string")
-        defineSafe(serialized, key, sanitizeDiagnosticText(value, state));
-    }
+  state.s.add(error);
+  set("name", safeErrorString(error, "name", state));
+  set("message", safeErrorString(error, "message", state));
+  copySafeErrorKeys(error, serialized);
+  if (state.d.includeProviderDetails) {
+    copyProviderDetails(error, serialized, state);
   }
   const meta = safeRead(error, "meta");
   if (isRecord(meta)) {
-    defineSafe(
-      serialized,
-      "meta",
-      sanitizeUnknown(meta, state, depth + 1, true, false)
-    );
+    set("meta", sanitizeUnknown(meta, state, depth + 1, true, false));
   }
   const nested = getNestedCause(error);
   if (nested && depth < MAX_DEPTH) {
-    defineSafe(serialized, "cause", serializeError(nested, state, depth + 1));
+    set("cause", serializeError(nested, state, depth + 1));
   }
   return serialized;
 }

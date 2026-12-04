@@ -133,21 +133,22 @@ function digitsAt(value: string, at: number, count: number): number {
 }
 
 /**
- * The canonical stored spelling `YYYY-MM-DDTHH:MM:SS.sssZ` (what the
- * DateTime boundary writes), read by character: `false` for any other
- * spelling, and for a year below 100, which `Date.UTC` would read as 19xx.
- * The general grammar reads both; the domain rules are the same.
+ * Standard provider timestamps (`YYYY-MM-DD[T ]HH:MM:SS[.ffffff][Z|[+-]HH[:MM[:SS]]]`)
+ * read by character without regex or throwaway `Date` allocations: `false` for
+ * `BC` eras, years below 100 (which `Date.UTC` would read as 19xx), or any
+ * spelling outside this grammar. The general grammar reads both; the domain
+ * rules are the same.
  */
-function decodeCanonicalTimestamp(value: string): Date | undefined | false {
+function decodeFastTimestamp(value: string): Date | undefined | false {
+  const len = value.length;
+  if (len < 19) return false;
+  const sep = value.charCodeAt(10);
   if (
-    value.length !== 24 ||
     value.charCodeAt(4) !== 45 || // -
     value.charCodeAt(7) !== 45 || // -
-    value.charCodeAt(10) !== 84 || // T
+    (sep !== 84 && sep !== 32) || // T or space
     value.charCodeAt(13) !== 58 || // :
-    value.charCodeAt(16) !== 58 || // :
-    value.charCodeAt(19) !== 46 || // .
-    value.charCodeAt(23) !== 90 // Z
+    value.charCodeAt(16) !== 58 // :
   )
     return false;
   const year = digitsAt(value, 0, 4);
@@ -156,17 +157,67 @@ function decodeCanonicalTimestamp(value: string): Date | undefined | false {
   const hour = digitsAt(value, 11, 2);
   const minute = digitsAt(value, 14, 2);
   const second = digitsAt(value, 17, 2);
-  const millisecond = digitsAt(value, 20, 3);
   if (
     year < 100 ||
     month < 0 ||
     day < 0 ||
     hour < 0 ||
     minute < 0 ||
-    second < 0 ||
-    millisecond < 0
+    second < 0
   )
     return false;
+  let pos = 19;
+  let millisecond = 0;
+  if (pos < len && value.charCodeAt(pos) === 46 /* . */) {
+    pos += 1;
+    let frac = 0;
+    while (pos < len) {
+      const digit = value.charCodeAt(pos) - 48;
+      if (digit < 0 || digit > 9) break;
+      if (frac === 0) millisecond += digit * 100;
+      else if (frac === 1) millisecond += digit * 10;
+      else if (frac === 2) millisecond += digit;
+      frac += 1;
+      pos += 1;
+    }
+    if (frac === 0 || frac > 6) return false;
+  }
+  let offsetMs = 0;
+  if (pos < len) {
+    const tz = value.charCodeAt(pos);
+    if (tz === 90 /* Z */) {
+      pos += 1;
+    } else if (tz === 43 /* + */ || tz === 45 /* - */) {
+      pos += 1;
+      if (pos + 2 > len) return false;
+      const offsetHour = digitsAt(value, pos, 2);
+      if (offsetHour < 0 || offsetHour > 23) return false;
+      pos += 2;
+      let offsetMinute = 0;
+      let offsetSecond = 0;
+      if (pos < len && value.charCodeAt(pos) !== 32) {
+        if (value.charCodeAt(pos) === 58 /* : */) pos += 1;
+        if (pos + 2 > len) return false;
+        offsetMinute = digitsAt(value, pos, 2);
+        if (offsetMinute < 0 || offsetMinute > 59) return false;
+        pos += 2;
+        if (pos < len && value.charCodeAt(pos) !== 32) {
+          if (value.charCodeAt(pos) === 58 /* : */) pos += 1;
+          if (pos + 2 > len) return false;
+          offsetSecond = digitsAt(value, pos, 2);
+          if (offsetSecond < 0 || offsetSecond > 59) return false;
+          pos += 2;
+        }
+      }
+      offsetMs =
+        (tz === 45 ? -1 : 1) *
+        (offsetHour * 3600 + offsetMinute * 60 + offsetSecond) *
+        1000;
+    } else {
+      return false;
+    }
+    if (pos !== len) return false;
+  }
   if (
     !(
       isGregorianCalendarDate(year, month, day) &&
@@ -174,33 +225,28 @@ function decodeCanonicalTimestamp(value: string): Date | undefined | false {
     )
   )
     return undefined;
-  const epoch = Date.UTC(
-    year,
-    month - 1,
-    day,
-    hour,
-    minute,
-    second,
-    millisecond
-  );
+  const epoch =
+    Date.UTC(year, month - 1, day, hour, minute, second, millisecond) -
+    offsetMs;
   return isDateTimeInstant(epoch) ? new Date(epoch) : undefined;
 }
 
 /** The provider timestamp grammar; the domain rules are the codec's. */
 export function decodeProviderTimestamp(value: string): Date | undefined {
-  const canonical = decodeCanonicalTimestamp(value);
-  if (canonical !== false) return canonical;
+  const fast = decodeFastTimestamp(value);
+  if (fast !== false) return fast;
   const match = TIMESTAMP_TEXT.exec(value);
   if (!match) return undefined;
-  const year = match[13] ? 1 - Number(match[1]) : Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-  const offsetHour = Number(match[10] ?? 0);
-  const offsetMinute = Number(match[11] ?? 0);
-  const offsetSecond = Number(match[12] ?? 0);
+  const num = (index: number) => Number(match[index] ?? 0);
+  const year = match[13] ? 1 - num(1) : num(1);
+  const month = num(2);
+  const day = num(3);
+  const hour = num(4);
+  const minute = num(5);
+  const second = num(6);
+  const offsetHour = num(10);
+  const offsetMinute = num(11);
+  const offsetSecond = num(12);
   if (
     !(
       isGregorianCalendarDate(year, month, day) &&

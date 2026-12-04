@@ -47,7 +47,7 @@ import {
   record,
 } from "./schema";
 import { SqlQueries } from "./sql-queries";
-import { listed, nameOf, tableOf } from "./terms";
+import { hasOwn, listed, nameOf, tableOf } from "./terms";
 
 /** The rows a write returns, named where a statement answers over them. */
 const MUTATION_ROWS = "__viborm_mutation";
@@ -153,9 +153,7 @@ export class SqlOperationContext {
    */
   get #decoder(): Queries {
     const reader = this.#reader;
-    return reader !== undefined &&
-      this.scope === undefined &&
-      reader.decodes(this.driver)
+    return reader && !this.scope && reader.decs(this.driver)
       ? reader
       : this.queries;
   }
@@ -182,7 +180,7 @@ export class SqlOperationContext {
       const operation = this.operation;
       const { scalarType, reason } = error;
       return new QueryError(
-        `The "${operation}" result is incompatible with the ${scalarType} scalar domain: ${reason}.`,
+        `"${operation}" invalid ${scalarType} result: ${reason}.`,
         {
           code: VibORMErrorCode.QUERY_RESULT_INVALID,
           meta: { driver, model, operation, scalarType, reason },
@@ -205,7 +203,7 @@ export class SqlOperationContext {
   /** A read's rows as the call publishes them. */
   #published(read: Read, rows: Input[]): Input[] {
     const decoder = this.#decoder;
-    decoder.assertExpectedRows(read.query, rows.length);
+    decoder.chkRows(read.query, rows.length);
     return decoder.decodeResult(rows, this.operation, (raw) =>
       decoder.decodeProjection(read.query.shape, raw)
     );
@@ -241,7 +239,7 @@ export class SqlOperationContext {
       resolvePositionalResultDriver(this.driver) === positional
     ) {
       const decoder = this.#decoder;
-      decoder.assertExpectedRows(read.query, response.rows.length);
+      decoder.chkRows(read.query, response.rows.length);
       return decide(
         read,
         missing,
@@ -265,7 +263,7 @@ export class SqlOperationContext {
   }
 
   /** The read as a package: its statement, and the parser of its one result. */
-  publishPrepared(read: Read, missing?: () => Error): undefined {
+  pubPrep(read: Read, missing?: () => Error): undefined {
     const context = this.attribution;
     const prepared = this.driver._prepare(read.query.sql, context);
     // The driver owns the query's identity: what it registered against the
@@ -281,7 +279,7 @@ export class SqlOperationContext {
         const response = results[0];
         if (!response)
           throw new TransactionError(
-            `Driver '${this.driver.driverName}' omitted the prepared result for operation '${this.operation}'.`,
+            `Driver '${this.driver.driverName}' omitted result for '${this.operation}'.`,
             { meta: { ...this.#own } }
           );
         try {
@@ -303,13 +301,13 @@ export class SqlOperationContext {
   }
 
   /** A write of several statements needs a unit that takes all or none. */
-  requireAtomicUnit(): void {
+  reqAtom(): void {
     if (this.#owner !== "standalone") return;
     const driver = this.driver;
     const meta = { driver: driver.driverName, operation: this.operation };
     if (!(driver.supportsTransactions || driver.supportsBatch))
       throw new TransactionError(
-        `Driver "${driver.driverName}" supports neither transactions nor atomic batch execution.`,
+        `Driver "${driver.driverName}" lacks transactions and atomic batches.`,
         { meta }
       );
     if (
@@ -320,8 +318,8 @@ export class SqlOperationContext {
     )
       throw new TransactionError(
         this.operation === "upsert"
-          ? "cannot execute non-returning upsert writes atomically because public result parsing cannot be rolled back after an atomic batch commits"
-          : `Driver '${driver.driverName}' cannot execute '${this.operation}' because public result parsing cannot be rolled back.`,
+          ? "Non-returning upsert requires rollback."
+          : `Driver '${driver.driverName}' '${this.operation}' requires rollback.`,
         { meta }
       );
   }
@@ -387,32 +385,31 @@ export class SqlOperationContext {
     rows: Input[],
     asks?: (statement: Sql, model: AnyModel) => Promise<readonly Input[]>
   ): Input[] | Promise<Input[]> {
-    let fields: Map<string, { value: InsertValue; at: number[] }> | undefined;
+    let fields: Map<string, [InsertValue, number[]]> | undefined;
     for (let index = 0; index < rows.length; index++) {
       const row = rows[index]!;
       for (const field in row) {
         const value = row[field];
         if (value instanceof InsertValue) {
           fields ??= new Map();
-          const entry = fields.get(field) ?? { value, at: [] };
-          entry.at.push(index);
-          fields.set(field, entry);
+          const entry = fields.get(field);
+          if (entry) entry[1].push(index);
+          else fields.set(field, [value, [index]]);
         }
       }
     }
-    // Most rows hold nothing an extension computes: they are answered at once.
     return fields ? this.#compute(model, rows, fields, asks) : rows;
   }
 
   async #compute(
     model: AnyModel,
     rows: Input[],
-    fields: Map<string, { value: InsertValue; at: number[] }>,
+    fields: Map<string, [InsertValue, number[]]>,
     asks?: (statement: Sql, model: AnyModel) => Promise<readonly Input[]>
   ): Promise<Input[]> {
     const spelt = this.queries.spelling(model, this.driver.dialect);
     const computed = rows.map((row) => ({ ...row }));
-    for (const [field, { value, at }] of fields) {
+    for (const [field, [value, at]] of fields) {
       const values = await value.compute(
         {
           model: nameOf(model),
@@ -430,19 +427,8 @@ export class SqlOperationContext {
     return computed;
   }
 
-  /** {@link answersInStatement}'s projections over a write. */
-  #overWrites:
-    | WeakMap<
-        PreparedProjection,
-        { readonly answer: Sql; readonly folds: boolean }
-      >
-    | undefined;
+  #overWrites: WeakMap<PreparedProjection, readonly [Sql, boolean]> | undefined;
 
-  /**
-   * Whether the statement that writes can answer `projection` itself: where
-   * the provider returns rows, the projection does not refuse while it
-   * decodes, and nothing it reads is a row the statement is still writing.
-   */
   answersInStatement(
     model: AnyModel,
     projection: PreparedProjection,
@@ -456,18 +442,16 @@ export class SqlOperationContext {
     if (effect === "delete") return capabilities.supportsCteWithMutations;
     if (written !== undefined) {
       const keys = getModelKeyCatalog(model).referenceableKeys;
-      if (
-        keys.some((key) => key.some((field) => Object.hasOwn(written, field)))
-      )
+      if (keys.some((key) => key.some((field) => hasOwn(written, field))))
         return false;
     }
-    return this.#overWrite(model, projection).folds;
+    return this.#overWrite(model, projection)[1];
   }
 
   #overWrite(
     model: AnyModel,
     projection: PreparedProjection
-  ): { readonly answer: Sql; readonly folds: boolean } {
+  ): readonly [Sql, boolean] {
     const known = this.#overWrites?.get(projection);
     if (known !== undefined) return known;
     const a = this.driver.adapter;
@@ -488,7 +472,6 @@ export class SqlOperationContext {
       );
       folds = !a.cte.opens(answer);
     }
-    // A relation read from the written table would see it before the write.
     folds &&= !Sql.peek(answer).strings.some((text) => {
       for (
         let at = text.indexOf(name);
@@ -498,12 +481,11 @@ export class SqlOperationContext {
         if (text[at + name.length] !== ".") return true;
       return false;
     });
-    const over = { answer, folds };
+    const over = [answer, folds] as const;
     (this.#overWrites ??= new WeakMap()).set(projection, over);
     return over;
   }
 
-  /** `statement`, answering `projection` over the rows it writes. */
   answering(
     model: AnyModel,
     statement: Sql,
@@ -515,7 +497,7 @@ export class SqlOperationContext {
       return sql`${statement} ${a.mutations.returning(
         listed([...this.queries.lowerProjection(projection), ...extra])
       )}`;
-    const { answer } = this.#overWrite(model, projection);
+    const [answer] = this.#overWrite(model, projection);
     if (!a.capabilities.supportsCteWithMutations)
       return sql`${statement} ${a.mutations.returning(answer)}`;
     return sql`${a.cte.with([

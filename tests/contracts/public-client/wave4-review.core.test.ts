@@ -32,7 +32,8 @@ interface Loose {
   $disconnect(): Promise<void>;
 }
 
-const RESTRICTED = /Cannot (read|filter|write) \$through of relation/;
+const RESTRICTED =
+  /Cannot (read|filter|write) \$through of (?:relation )?'parents'/;
 
 const opened: Loose[] = [];
 afterEach(async () => {

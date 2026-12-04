@@ -1,5 +1,6 @@
 import type { ScalarState } from "@schema/scalars/common";
-import v, { type V } from "../primitives/v";
+import { bigint } from "../primitives/bigint";
+import type { V } from "../primitives/v";
 import {
   type ArithmeticUpdateSchema,
   type ComparisonFilterSchema,
@@ -32,4 +33,4 @@ export const buildBigIntSchema: <
   C extends V.Operand<any> = V.Operand<any>,
 >(
   state: F
-) => BigIntSchemas<F, C> = comparableScalar("bigint", v.bigint, true);
+) => BigIntSchemas<F, C> = comparableScalar("bigint", bigint, true);

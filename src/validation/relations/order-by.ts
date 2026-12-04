@@ -21,9 +21,11 @@ import {
   type VectorSortOrderSchema,
   vectorSortOrderSchema,
 } from "@validation/model/core/orderby";
-import { entriesFromKeys } from "../primitives/record";
-import v, { type V } from "../primitives/v";
-import type { VibSchema } from "../types";
+import { enum_ } from "../primitives/enum";
+import { lazyRef } from "../primitives/lazy";
+import { object } from "../primitives/object";
+import { refused } from "../primitives/refused";
+import type { V } from "../primitives/v";
 import type { SchemaGetter, TargetModel } from "./helpers";
 
 type ModelStateOf<M extends AnyModel> = M["~"]["state"];
@@ -146,105 +148,6 @@ type ToOneModelOrderBySchema<
 
 type ToOneOrderByRemainingDepth = ConsumeRelationHop<RelationOrderDepth>;
 
-/**
- * Which nested relations a to-one `orderBy` may descend into: MODEL-target
- * singular slots only. A variant slot has several targets and no single column
- * family to order by, which is why its own `orderBy` family is a named refusal;
- * reaching it from here would reopen that refusal one level down.
- */
-const isOrderableToOneRelation = (state: RelationState): boolean =>
-  state.cardinality === "one" && !isVariantRelationState(state);
-
-type ToManyRelationOrderByFailureSchema = VibSchema<never, never>;
-type RuntimeToOneRelationOrderByEntry =
-  | (() => ToOneModelOrderBySchema<AnyModel, []>)
-  | ToManyRelationOrderByFailureSchema;
-
-const createToManyRelationOrderByFailureSchema = (
-  relationName: string
-): ToManyRelationOrderByFailureSchema => {
-  return v.refused(
-    `Relation orderBy '${relationName}' cannot order through a to-many relation; use '_count'.`
-  );
-};
-
-const getModelScalarOrderByEntries = <M extends AnyModel>(
-  target: M
-): ModelScalarOrderByEntries<M> => {
-  const vectorScalarKeys: VectorScalarKey<M>[] = [];
-  const nonVectorScalarKeys: NonVectorScalarKey<M>[] = [];
-  const decimalListScalarKeys: ModelDecimalListScalarKey<M>[] = [];
-  const scalarKeys = Object.keys(
-    target["~"].state.scalars
-  ) as ModelScalarKey<M>[];
-
-  for (const fieldName of scalarKeys) {
-    if (isDecimalListScalarKey(target, fieldName)) {
-      decimalListScalarKeys.push(fieldName);
-      continue;
-    }
-    const scalar = target["~"].state.scalars[fieldName];
-    const state = scalar["~"].state;
-    if (state.type === "vector") {
-      vectorScalarKeys.push(fieldName as VectorScalarKey<M>);
-      continue;
-    }
-    nonVectorScalarKeys.push(fieldName as NonVectorScalarKey<M>);
-  }
-
-  const scalarEntries = entriesFromKeys<
-    NonVectorScalarKey<M>[],
-    SortOrderSchema
-  >(nonVectorScalarKeys, sortOrderSchema);
-  const vectorEntries = entriesFromKeys<
-    VectorScalarKey<M>[],
-    VectorSortOrderSchema
-  >(vectorScalarKeys, vectorSortOrderSchema);
-  const decimalListEntries = entriesFromKeys<
-    ModelDecimalListScalarKey<M>[],
-    DecimalListOrderByRefusalSchema
-  >(decimalListScalarKeys, decimalListOrderByRefusalSchema);
-
-  return {
-    ...scalarEntries,
-    ...vectorEntries,
-    ...decimalListEntries,
-  };
-};
-
-const getToOneRelationOrderByEntries = <
-  M extends AnyModel,
-  Depth extends readonly unknown[],
->(
-  target: M,
-  depth: number
-): ToOneRelationOrderByEntries<M, Depth> => {
-  if (depth <= 0) {
-    return {} as ToOneRelationOrderByEntries<M, Depth>;
-  }
-
-  const relationEntries: Record<string, RuntimeToOneRelationOrderByEntry> = {};
-  const relations = target["~"].state.relations as RuntimeRelationMap;
-  for (const [relationName, relation] of Object.entries(relations)) {
-    const relationState = relation["~"].state;
-    if (isOrderableToOneRelation(relationState)) {
-      relationEntries[relationName] = () =>
-        v.lazyRef(() =>
-          buildToOneOrderBySchema(
-            relation["~"].settleTarget() as AnyModel,
-            depth - 1
-          )
-        );
-      continue;
-    }
-
-    relationEntries[relationName] =
-      createToManyRelationOrderByFailureSchema(relationName);
-  }
-
-  return relationEntries as ToOneRelationOrderByEntries<M, Depth>;
-};
-
 const buildToOneOrderBySchema = <
   M extends AnyModel,
   Depth extends readonly unknown[] = ToOneOrderByRemainingDepth,
@@ -252,22 +155,38 @@ const buildToOneOrderBySchema = <
   target: M,
   depth: number
 ): ToOneModelOrderBySchema<M, Depth> => {
-  const scalarEntries = getModelScalarOrderByEntries(target);
-  const relationEntries = getToOneRelationOrderByEntries<M, Depth>(
-    target,
-    depth
-  );
-
-  return v.object({
-    ...scalarEntries,
-    ...relationEntries,
-  }) as ToOneModelOrderBySchema<M, Depth>;
+  const entries: Record<string, unknown> = {};
+  const { scalars, relations } = target["~"].state;
+  for (const fieldName of Object.keys(scalars) as ModelScalarKey<M>[]) {
+    entries[fieldName] = isDecimalListScalarKey(target, fieldName)
+      ? decimalListOrderByRefusalSchema
+      : scalars[fieldName]["~"].state.type === "vector"
+        ? vectorSortOrderSchema
+        : sortOrderSchema;
+  }
+  if (depth > 0) {
+    for (const [relationName, relation] of Object.entries(
+      relations as RuntimeRelationMap
+    )) {
+      const relationState = relation["~"].state;
+      entries[relationName] =
+        relationState.cardinality === "one" &&
+        !isVariantRelationState(relationState)
+          ? () =>
+              lazyRef(() =>
+                buildToOneOrderBySchema(
+                  relation["~"].settleTarget() as AnyModel,
+                  depth - 1
+                )
+              )
+          : refused(
+              `Relation orderBy '${relationName}' cannot order by to-many; use '_count'.`
+            );
+    }
+  }
+  return object(entries) as ToOneModelOrderBySchema<M, Depth>;
 };
 
-/**
- * To-one orderBy: scalar fields and bounded to-one chains from the related model.
- * e.g., orderBy: { author: { name: 'asc' } }
- */
 export type ToOneOrderBySchema<S extends RelationState> =
   () => ToOneModelOrderBySchema<TargetModel<S>, ToOneOrderByRemainingDepth>;
 
@@ -278,10 +197,8 @@ export const toOneOrderByFactory = <
   relation: AnyRelation,
   _targetSchemas: T
 ): ToOneOrderBySchema<S> => {
-  // OrderBy entries have no default. Reading their validator must not build a
-  // target branch until the input actually orders through that relation.
   return () =>
-    v.lazyRef(() =>
+    lazyRef(() =>
       buildToOneOrderBySchema(
         relation["~"].settleTarget() as TargetModel<S>,
         MAX_RELATION_ORDER_DEPTH - 1
@@ -289,11 +206,6 @@ export const toOneOrderByFactory = <
     );
 };
 
-/**
- * A to-many order term names ONE sort key: `_count`, or one aggregate of one
- * field. Several keys in one object would order by an order the caller never
- * wrote (the object's key order); an array of terms states it.
- */
 const requireOneAggregate = (
   term: Record<string, unknown>
 ): string | undefined => {
@@ -303,16 +215,10 @@ const requireOneAggregate = (
     (aggregate !== undefined &&
       aggregate !== "_count" &&
       Object.keys(term[aggregate] as object).length !== 1)
-    ? "A to-many relation orders by one aggregate: '_count', or one field of '_sum', '_avg', '_min' or '_max'; use an orderBy array for more."
+    ? "To-many orderBy takes one aggregate; use array."
     : undefined;
 };
 
-/**
- * To-many orderBy: by how many rows the relation reaches, or by an aggregate
- * of one of their fields, e.g. `{ posts: { _count: 'desc' } }` or
- * `{ posts: { _max: { createdAt: 'desc' } } }`. An aggregate over no row is
- * NULL, so its direction also takes `{ sort, nulls }`.
- */
 export type ToManyOrderBySchema<S extends RelationState> = V.Object<
   {
     _count: V.Enum<["asc", "desc"]>;
@@ -322,9 +228,9 @@ export type ToManyOrderBySchema<S extends RelationState> = V.Object<
 export const toManyOrderByFactory = <S extends RelationState>(
   relation: AnyRelation
 ): ToManyOrderBySchema<S> =>
-  v.object(
+  object(
     {
-      _count: v.enum(["asc", "desc"]),
+      _count: enum_(["asc", "desc"]),
       ...getAggregateOrderSchemas(
         relation["~"].settleTarget() as AnyModel,
         sortOrderSchema

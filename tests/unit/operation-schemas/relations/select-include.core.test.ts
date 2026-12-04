@@ -26,7 +26,7 @@ import { s } from "@schema";
 import { createSchemaRegistry, type InferInput, parse } from "@validation";
 import { describe, expect, expectTypeOf, test } from "vitest";
 
-const MUTUALLY_EXCLUSIVE = /mutually exclusive/i;
+const MUTUALLY_EXCLUSIVE = /cannot use both select and include/i;
 
 import {
   optionalOneToOneSchemas,

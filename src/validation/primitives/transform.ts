@@ -4,7 +4,13 @@ import type {
   ValidationResult,
   VibSchema,
 } from "../types";
-import { createSchema, fail, ok, validateSchema } from "./helpers";
+import {
+  createSchema,
+  ok,
+  transformFail,
+  validateSchema,
+  withWrapped,
+} from "./helpers";
 
 // =============================================================================
 // Transform Schema Wrapper
@@ -61,19 +67,12 @@ export function coerce<S extends VibSchema<any, any>, TOut>(
       try {
         return ok(fn((result as { value: InferOutput<S> }).value));
       } catch (e) {
-        return fail(
-          `Transform failed: ${e instanceof Error ? e.message : String(e)}`
-        );
+        return transformFail(e);
       }
     }
   ) as TransformSchema<InferInput<S>, TOut> & { wrapped: S };
 
-  (transformSchema as any).wrapped = schema;
-  // Inherit acceptsUndefined from wrapped schema
-  (transformSchema as any).acceptsUndefined =
-    (schema as any).acceptsUndefined === true;
-
-  return transformSchema;
+  return withWrapped(transformSchema, schema);
 }
 
 /**

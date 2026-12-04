@@ -533,7 +533,7 @@ describe("public query-interceptor integration", () => {
     const { client, driver } = integrationClient();
 
     await expect((async () => client.$queryRaw(fragment))()).rejects.toThrow(
-      "Sql fragment strings must be plain string values"
+      "Sql strings must be strings"
     );
 
     expect(getterReads).toBe(0);

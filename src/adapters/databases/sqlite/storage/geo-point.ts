@@ -81,8 +81,7 @@ function refuseUnprovenGeoPoint(
   column: Pick<PhysicalColumn, "name" | "type">
 ): never {
   throw new MigrationError(
-    `SQLite column "${column.name}" uses VibORM's reserved GeoPoint type "${column.type}" without the exact canonical GeoPoint CHECK constraint. ` +
-      "Migration introspection is refused rather than treating an unproven JSON carrier as a GeoPoint.",
+    `SQLite column "${column.name}" uses reserved GeoPoint type "${column.type}" without canonical GeoPoint CHECK.`,
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     {
       meta: {

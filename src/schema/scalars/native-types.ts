@@ -130,10 +130,6 @@ const fixed =
   <const Type extends string>(type: Type) =>
     ({ db, type }) as const;
 
-const pg = fixed("pg");
-const mysql = fixed("mysql");
-const sqlite = fixed("sqlite");
-
 /** A type that takes one required size: `varchar(80)`. */
 const sized =
   <Db extends NativeDialect>(db: Db, name: string) =>
@@ -149,193 +145,118 @@ const opt =
 
 // =============================================================================
 // POSTGRESQL NATIVE TYPES
-// https://www.prisma.io/docs/orm/reference/prisma-schema-reference#postgresql
 // =============================================================================
 
-export const PG = {
-  // String types
-  STRING: {
-    TEXT: pg("text"),
-    VARCHAR: sized("pg", "varchar"),
-    CHAR: sized("pg", "char"),
-    CITEXT: pg("citext"),
-    UUID: pg("uuid"),
-    BIT: sized("pg", "bit"),
-    // By hand: a zero size is the bare type here, not `varbit(0)`.
-    VARBIT: (n?: number): DialectNativeType<"pg"> => ({
-      db: "pg",
-      type: n ? `varbit(${n})` : "varbit",
-    }),
-    XML: pg("xml"),
-    INET: pg("inet"),
-    CIDR: pg("cidr"),
-    MACADDR: pg("macaddr"),
-    MACADDR8: pg("macaddr8"),
-    TSVECTOR: pg("tsvector"),
-    TSQUERY: pg("tsquery"),
-  },
+const makePg = () => {
+  const p = fixed("pg");
+  const sz = (n: string) => sized("pg", n);
+  const op = (n: string) => opt("pg", n);
+  return {
+    STRING: {
+      TEXT: p("text"),
+      VARCHAR: sz("varchar"),
+      CHAR: sz("char"),
+      CITEXT: p("citext"),
+      UUID: p("uuid"),
+      BIT: sz("bit"),
+      VARBIT: (n?: number): DialectNativeType<"pg"> => ({
+        db: "pg",
+        type: n ? `varbit(${n})` : "varbit",
+      }),
+      XML: p("xml"),
+      INET: p("inet"),
+      CIDR: p("cidr"),
+      MACADDR: p("macaddr"),
+      MACADDR8: p("macaddr8"),
+      TSVECTOR: p("tsvector"),
+      TSQUERY: p("tsquery"),
+    },
+    INT: { SMALLINT: p("smallint"), INTEGER: p("integer"), OID: p("oid") },
+    BIGINT: { BIGINT: p("bigint") },
+    FLOAT: { REAL: p("real"), DOUBLE_PRECISION: p("double precision") },
+    BOOLEAN: { BOOLEAN: p("boolean") },
+    DATETIME: {
+      TIMESTAMP: op("timestamp"),
+      TIMESTAMPTZ: op("timestamptz"),
+      DATE: p("date"),
+      TIME: op("time"),
+      TIMETZ: op("timetz"),
+    },
+    JSON: { JSON: p("json"), JSONB: p("jsonb") },
+    BLOB: { BYTEA: p("bytea") },
+  } as const;
+};
 
-  // Integer types
-  INT: {
-    SMALLINT: pg("smallint"),
-    INTEGER: pg("integer"),
-    OID: pg("oid"),
-  },
-
-  // BigInt types
-  BIGINT: {
-    BIGINT: pg("bigint"),
-  },
-
-  // Float types
-  FLOAT: {
-    REAL: pg("real"),
-    DOUBLE_PRECISION: pg("double precision"),
-  },
-
-  // Boolean types
-  BOOLEAN: {
-    BOOLEAN: pg("boolean"),
-  },
-
-  // DateTime types
-  DATETIME: {
-    TIMESTAMP: opt("pg", "timestamp"),
-    TIMESTAMPTZ: opt("pg", "timestamptz"),
-    DATE: pg("date"),
-    TIME: opt("pg", "time"),
-    TIMETZ: opt("pg", "timetz"),
-  },
-
-  // JSON types
-  JSON: {
-    JSON: pg("json"),
-    JSONB: pg("jsonb"),
-  },
-
-  // Binary types
-  BLOB: {
-    BYTEA: pg("bytea"),
-  },
-} as const;
+export const PG = /*#__PURE__*/ makePg();
 
 // =============================================================================
 // MYSQL NATIVE TYPES
-// https://www.prisma.io/docs/orm/reference/prisma-schema-reference#mysql
 // =============================================================================
 
-export const MYSQL = {
-  // String types
-  STRING: {
-    VARCHAR: sized("mysql", "VARCHAR"),
-    CHAR: sized("mysql", "CHAR"),
-    TEXT: mysql("TEXT"),
-    TINYTEXT: mysql("TINYTEXT"),
-    MEDIUMTEXT: mysql("MEDIUMTEXT"),
-    LONGTEXT: mysql("LONGTEXT"),
-    BIT: sized("mysql", "BIT"),
-  },
+const makeMysql = () => {
+  const m = fixed("mysql");
+  const sz = (n: string) => sized("mysql", n);
+  const op = (n: string) => opt("mysql", n);
+  return {
+    STRING: {
+      VARCHAR: sz("VARCHAR"),
+      CHAR: sz("CHAR"),
+      TEXT: m("TEXT"),
+      TINYTEXT: m("TINYTEXT"),
+      MEDIUMTEXT: m("MEDIUMTEXT"),
+      LONGTEXT: m("LONGTEXT"),
+      BIT: sz("BIT"),
+    },
+    INT: {
+      TINYINT: m("TINYINT"),
+      TINYINT_UNSIGNED: m("TINYINT UNSIGNED"),
+      SMALLINT: m("SMALLINT"),
+      SMALLINT_UNSIGNED: m("SMALLINT UNSIGNED"),
+      MEDIUMINT: m("MEDIUMINT"),
+      MEDIUMINT_UNSIGNED: m("MEDIUMINT UNSIGNED"),
+      INT: m("INT"),
+      INT_UNSIGNED: m("INT UNSIGNED"),
+      YEAR: m("YEAR"),
+    },
+    BIGINT: { BIGINT: m("BIGINT"), BIGINT_UNSIGNED: m("BIGINT UNSIGNED") },
+    FLOAT: { FLOAT: m("FLOAT"), DOUBLE: m("DOUBLE") },
+    BOOLEAN: { TINYINT: m("TINYINT(1)") },
+    DATETIME: {
+      DATETIME: op("DATETIME"),
+      TIMESTAMP: op("TIMESTAMP"),
+      DATE: m("DATE"),
+      TIME: op("TIME"),
+    },
+    JSON: { JSON: m("JSON") },
+    BLOB: {
+      BLOB: m("BLOB"),
+      TINYBLOB: m("TINYBLOB"),
+      MEDIUMBLOB: m("MEDIUMBLOB"),
+      LONGBLOB: m("LONGBLOB"),
+      BINARY: sz("BINARY"),
+      VARBINARY: sz("VARBINARY"),
+    },
+  } as const;
+};
 
-  // Integer types
-  INT: {
-    TINYINT: mysql("TINYINT"),
-    TINYINT_UNSIGNED: mysql("TINYINT UNSIGNED"),
-    SMALLINT: mysql("SMALLINT"),
-    SMALLINT_UNSIGNED: mysql("SMALLINT UNSIGNED"),
-    MEDIUMINT: mysql("MEDIUMINT"),
-    MEDIUMINT_UNSIGNED: mysql("MEDIUMINT UNSIGNED"),
-    INT: mysql("INT"),
-    INT_UNSIGNED: mysql("INT UNSIGNED"),
-    YEAR: mysql("YEAR"),
-  },
-
-  // BigInt types
-  BIGINT: {
-    BIGINT: mysql("BIGINT"),
-    BIGINT_UNSIGNED: mysql("BIGINT UNSIGNED"),
-  },
-
-  // Float types
-  FLOAT: {
-    FLOAT: mysql("FLOAT"),
-    DOUBLE: mysql("DOUBLE"),
-  },
-
-  // Boolean types (MySQL uses TINYINT(1))
-  BOOLEAN: {
-    TINYINT: mysql("TINYINT(1)"),
-  },
-
-  // DateTime types
-  DATETIME: {
-    DATETIME: opt("mysql", "DATETIME"),
-    TIMESTAMP: opt("mysql", "TIMESTAMP"),
-    DATE: mysql("DATE"),
-    TIME: opt("mysql", "TIME"),
-  },
-
-  // JSON types
-  JSON: {
-    JSON: mysql("JSON"),
-  },
-
-  // Binary types
-  BLOB: {
-    BLOB: mysql("BLOB"),
-    TINYBLOB: mysql("TINYBLOB"),
-    MEDIUMBLOB: mysql("MEDIUMBLOB"),
-    LONGBLOB: mysql("LONGBLOB"),
-    BINARY: sized("mysql", "BINARY"),
-    VARBINARY: sized("mysql", "VARBINARY"),
-  },
-} as const;
+export const MYSQL = /*#__PURE__*/ makeMysql();
 
 // =============================================================================
 // SQLITE NATIVE TYPES
-// https://www.prisma.io/docs/orm/reference/prisma-schema-reference#sqlite
-// SQLite has limited type affinity, but we expose common mappings
 // =============================================================================
 
-export const SQLITE = {
-  // String types (all map to TEXT)
-  STRING: {
-    TEXT: sqlite("TEXT"),
-  },
+const makeSqlite = () => {
+  const sq = fixed("sqlite");
+  return {
+    STRING: { TEXT: sq("TEXT") },
+    INT: { INTEGER: sq("INTEGER") },
+    BIGINT: { INTEGER: sq("INTEGER") },
+    FLOAT: { REAL: sq("REAL") },
+    BOOLEAN: { INTEGER: sq("INTEGER") },
+    DATETIME: { TEXT: sq("TEXT"), REAL: sq("REAL"), INTEGER: sq("INTEGER") },
+    JSON: { TEXT: sq("TEXT") },
+    BLOB: { BLOB: sq("BLOB") },
+  } as const;
+};
 
-  // Integer types
-  INT: {
-    INTEGER: sqlite("INTEGER"),
-  },
-
-  // BigInt types (same as INTEGER in SQLite)
-  BIGINT: {
-    INTEGER: sqlite("INTEGER"),
-  },
-
-  // Float types
-  FLOAT: {
-    REAL: sqlite("REAL"),
-  },
-
-  // Boolean types (stored as INTEGER 0/1)
-  BOOLEAN: {
-    INTEGER: sqlite("INTEGER"),
-  },
-
-  // DateTime types (stored as TEXT, REAL, or INTEGER)
-  DATETIME: {
-    TEXT: sqlite("TEXT"),
-    REAL: sqlite("REAL"),
-    INTEGER: sqlite("INTEGER"),
-  },
-
-  // JSON types (stored as TEXT)
-  JSON: {
-    TEXT: sqlite("TEXT"),
-  },
-
-  // Binary types
-  BLOB: {
-    BLOB: sqlite("BLOB"),
-  },
-} as const;
+export const SQLITE = /*#__PURE__*/ makeSqlite();

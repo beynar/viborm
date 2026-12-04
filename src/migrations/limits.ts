@@ -112,7 +112,7 @@ export function resolveMigrationLimits(
       value > MAX_TIME_LIMIT_MS
     ) {
       refuseLimits(
-        `migration limit ${key} must be a whole number of ${key === "largeTableRows" ? "rows" : "milliseconds"}, from ${least} to ${MAX_TIME_LIMIT_MS}`
+        `migration limit ${key} must be an integer (${least}..${MAX_TIME_LIMIT_MS}).`
       );
     }
     limits[key] = value;
@@ -122,7 +122,7 @@ export function resolveMigrationLimits(
     limits.statementTimeout <= limits.lockWait
   ) {
     refuseLimits(
-      `migration limit statementTimeout (${limits.statementTimeout} ms) must be 0 or longer than lockWait (${limits.lockWait} ms): the lock wait runs as one statement under it`
+      `statementTimeout (${limits.statementTimeout}ms) must be 0 or > lockWait (${limits.lockWait}ms).`
     );
   }
   return Object.freeze(limits);

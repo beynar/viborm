@@ -128,7 +128,7 @@ describe("decimal value: what it accepts", () => {
       expect(() => new Decimal(bad as never)).toThrow(TypeError);
     }
     expect(() => new Decimal("x" as never)).toThrow(
-      "Expected an exact decimal: a Decimal, a bigint, or a string like '-12.345' (sign, digits, at most one dot, no exponent); a JavaScript number is a double and is not accepted"
+      "Expected Decimal, bigint, or decimal string (no exponent/number)"
     );
   });
 

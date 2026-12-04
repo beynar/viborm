@@ -231,7 +231,7 @@ describe("select with omit", () => {
       select: { id: true },
       omit: { id: true },
     });
-    expect(messages(result)).toContain("excluded every selected field");
+    expect(messages(result)).toContain("excluded all selected fields");
   });
 
   test("omit does not weaken select + include exclusivity at either node", () => {
@@ -240,9 +240,7 @@ describe("select with omit", () => {
       include: { posts: true },
       omit: { passwordHash: true },
     });
-    expect(messages(root)).toContain(
-      "Mutually exclusive fields cannot be used together: select, include"
-    );
+    expect(messages(root)).toContain("Cannot use both select and include");
 
     const nested = parse(schemas.user.args.findMany, {
       include: {
@@ -253,9 +251,7 @@ describe("select with omit", () => {
         },
       },
     });
-    expect(messages(nested)).toContain(
-      "Mutually exclusive fields cannot be used together: select, include"
-    );
+    expect(messages(nested)).toContain("Cannot use both select and include");
   });
 });
 
@@ -264,7 +260,7 @@ describe("refusals", () => {
     const result = parse(allHiddenSchemas.allHidden.args.findMany, {
       omit: { id: true, label: true },
     });
-    expect(messages(result)).toContain("excluded every readable field");
+    expect(messages(result)).toContain("excluded all readable fields");
     expect(messages(result)).toContain("allHidden");
   });
 
@@ -281,7 +277,7 @@ describe("refusals", () => {
         },
       },
     });
-    expect(messages(result)).toContain("excluded every readable field");
+    expect(messages(result)).toContain("excluded all readable fields");
   });
 
   test("an unknown field in omit is refused", () => {
@@ -345,7 +341,7 @@ describe("model-level .omit() outranks an aggregate", () => {
 
   test("a hidden list keeps the list refusal its type promises", () => {
     expect(refused({ _max: { vaultTags: true } }, "aggregate")).toContain(
-      "A list cannot be projected by '_max'"
+      "Lists cannot be projected by '_max'"
     );
   });
 

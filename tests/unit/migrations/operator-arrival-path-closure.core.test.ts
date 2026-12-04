@@ -281,9 +281,9 @@ describe("down arrival-path planning", () => {
       [
         arrivalMarker(graph),
         [forwardAttempt(graph, "a".repeat(64))],
-        "blocking ordinary work",
+        "blocks ordinary work",
       ],
-      [null, [forwardAttempt(graph, "a".repeat(64))], "blocking ordinary work"],
+      [null, [forwardAttempt(graph, "a".repeat(64))], "blocks ordinary work"],
       [
         arrivalMarker(graph),
         [
@@ -340,7 +340,7 @@ describe("down arrival-path planning", () => {
       })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_DRIFT,
-      message: expect.stringContaining("exact live equality"),
+      message: expect.stringContaining("exact live match"),
     });
     expect(
       driver.statements.some((statement) => statement.startsWith("UPDATE"))
@@ -381,7 +381,7 @@ describe("coverage low value", () => {
     );
     await expect(downFrom(graph, marker, { steps: 1 })).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CORRUPTION,
-      message: expect.stringContaining("arrival transition"),
+      message: expect.stringContaining("Rollback transition missing"),
     });
   });
 });

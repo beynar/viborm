@@ -95,7 +95,7 @@ describe("variant target map", () => {
       REFUSED("target.video")
     );
     expect(refusalMessage(() => s.toOne(hostile({ video })))).toContain(
-      "() => model"
+      "Variant 'video' must be a getter"
     );
   });
 

@@ -30,14 +30,14 @@ describe("JSON null sentinels", () => {
     test("AnyNull is refused by name in write position", () => {
       const created = parse(nullable.create, AnyNull);
       expect(created.issues?.[0]?.message).toBe(
-        "AnyNull is not supported in JSON write data; that slot accepts DbNull or JsonNull."
+        "AnyNull is not supported in JSON write data; use DbNull or JsonNull."
       );
     });
 
     test("DbNull is refused on a non-nullable JSON field", () => {
       const created = parse(required.create, DbNull);
       expect(created.issues?.[0]?.message).toBe(
-        "DbNull is not supported in JSON write data; that slot accepts JsonNull."
+        "DbNull is not supported in JSON write data; use JsonNull."
       );
       const jsonNull = parse(required.create, JsonNull);
       expect(jsonNull.issues).toBeUndefined();
@@ -45,13 +45,13 @@ describe("JSON null sentinels", () => {
 
     test("a bare top-level null is refused, and says which token to use", () => {
       const message = parse(nullable.create, null).issues?.[0]?.message ?? "";
-      expect(message).toContain("null is ambiguous");
-      expect(message).toContain("DbNull");
-      expect(message).toContain("JsonNull");
+      expect(message).toBe(
+        "Use DbNull or JsonNull instead of null in JSON write."
+      );
 
       const nonNullable =
         parse(required.create, null).issues?.[0]?.message ?? "";
-      expect(nonNullable).toContain("not nullable");
+      expect(nonNullable).toBe("Use JsonNull instead of null in JSON write.");
     });
 
     /**

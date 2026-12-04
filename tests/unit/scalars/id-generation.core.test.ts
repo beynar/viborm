@@ -28,8 +28,8 @@ const UUID_V7 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const USER_PREFIX = /^usr-/;
 const A_PREFIX = /^a-/;
-const NANOID_LENGTH_BOUND = /between 1 and 65536/;
-const ID_PREFIX_CONFLICT = /already declares/;
+const NANOID_LENGTH_BOUND = /1\.\.65536/;
+const ID_PREFIX_CONFLICT = /already declares/i;
 const ULID_EXHAUSTED = /2\^80/;
 
 /** The closure a generator modifier installed, called once. */

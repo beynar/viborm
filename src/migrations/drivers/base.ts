@@ -543,7 +543,7 @@ export abstract class MigrationDriver {
     operation: NativeRenameOperation
   ): SchemaSnapshot {
     const projected = applyNativeRename(snapshot, operation);
-    const renames = this.derivedRenames(operation, snapshot);
+    const renames = derivedRenamesOf(this, operation, snapshot);
     if (renames.size === 0) return projected;
     const name = (from: string) => renames.get(from)?.to ?? from;
     const renamed = <T extends { readonly name: string }>(
@@ -587,96 +587,6 @@ export abstract class MigrationDriver {
     table: TableDef,
     context: DDLContext
   ): string[];
-
-  /**
-   * The names a native rename carries along, each derived from what it
-   * renames: the default primary key's (`<table>_pkey`), a per-column enum
-   * type (`<table>_<column>_enum`), and an index, unique or foreign key named
-   * after its own columns (`<table>_<columns>_idx`, `_key`, `_fkey`). A table
-   * rename also moves an index, unique or foreign key named `<table>_<rest>`
-   * that ends as the serializer ends them (`_idx`, `_key`, `_fkey`), whatever
-   * the rest is: field names, a compound key's name. Both spellings must fit
-   * unbounded (63 bytes) so the inverse rename reads the rest back. Any other
-   * name is custom, and stays; a self-set index name of that derived shape
-   * cannot be told apart, and moves.
-   */
-  private derivedRenames(
-    operation: NativeRenameOperation,
-    snapshot: SchemaSnapshot | undefined
-  ): Map<string, DerivedRename> {
-    const [from, to] =
-      operation.type === "renameTable"
-        ? [operation.from, operation.to]
-        : [operation.tableName, operation.tableName];
-    const renamed = (column: string) =>
-      operation.type === "renameColumn" && column === operation.from
-        ? operation.to
-        : column;
-    const renames = new Map<string, DerivedRename>();
-    const follow = (
-      kind: DerivedRename["kind"],
-      name: string | undefined,
-      derive: (table: string, column: (name: string) => string) => string,
-      tailed = false
-    ) => {
-      if (name === undefined) return;
-      const tail = name.slice(from.length);
-      const next =
-        name === derive(from, (column) => column)
-          ? derive(to, renamed)
-          : tailed &&
-              name.startsWith(`${from}_`) &&
-              DERIVED_TAIL.test(tail) &&
-              derivedMigrationName(to + tail) === to + tail
-            ? to + tail
-            : name;
-      if (next !== name) renames.set(name, { kind, to: next });
-    };
-    const named =
-      (columns: readonly string[], suffix: string) =>
-      (owner: string, column: (name: string) => string) =>
-        derivedMigrationName(
-          `${owner}_${columns.map(column).join("_")}_${suffix}`
-        );
-    const table = snapshot?.tables.find((item) => item.name === from);
-    if (!(table && this.renameDerivedNames)) return renames;
-    follow("constraint", table.primaryKey?.name, (owner) =>
-      this.generatedPrimaryKeyName(owner)
-    );
-    for (const column of table.columns) {
-      follow("type", column.type.replace(ARRAY_TYPE, ""), (owner, renamedTo) =>
-        this.getEnumColumnType(owner, renamedTo(column.name), [])
-      );
-    }
-    // A raw index's name is the one its declaration gives, whatever it reads like.
-    for (const index of table.indexes) {
-      if (index.raw) continue;
-      follow("index", index.name, named(index.columns, "idx"), true);
-    }
-    // A unique constraint's index carries its name: renaming it renames both.
-    for (const unique of table.uniqueConstraints) {
-      follow("index", unique.name, named(unique.columns, "key"), true);
-    }
-    for (const key of table.foreignKeys) {
-      follow("constraint", key.name, named(key.columns, "fkey"), true);
-    }
-    return renames;
-  }
-
-  private compileDerivedRenames(
-    operation: NativeRenameOperation,
-    context: DDLContext
-  ): string[] {
-    const snapshot = this.schemaAtOperation(context);
-    const renames = this.derivedRenames(operation, snapshot);
-    if (renames.size === 0) return [];
-    const owner =
-      operation.type === "renameTable" ? operation.to : operation.tableName;
-    const table = applyNativeRename(snapshot!, operation).tables.find(
-      (item) => item.name === owner
-    )!;
-    return this.renameDerivedNames!(owner, renames, table, context);
-  }
 
   /**
    * The raw indexes a column rename leaves with a stale marker, as the rename
@@ -1177,78 +1087,13 @@ export abstract class MigrationDriver {
     operation: DiffOperation,
     context: DDLContext
   ): readonly string[] {
-    const generated = this.generateOperation(operation, context);
+    const generated = generateOperationOf(this, operation, context);
     const statements = typeof generated === "string" ? [generated] : generated;
     return this.filterStatements(
       operation.type === "renameTable" || operation.type === "renameColumn"
-        ? [...statements, ...this.compileDerivedRenames(operation, context)]
+        ? [...statements, ...compileDerivedRenamesOf(this, operation, context)]
         : statements
     );
-  }
-
-  private generateOperation(
-    operation: DiffOperation,
-    context: DDLContext
-  ): GeneratedStatements {
-    switch (operation.type) {
-      case "createTable":
-        return this.generateCreateTable(operation, context);
-      case "dropTable":
-        return this.generateDropTable(operation, context);
-      case "renameTable":
-        return this.generateRenameTable(operation, context);
-      case "addColumn":
-        return this.generateAddColumn(operation, context);
-      case "dropColumn":
-        return this.generateDropColumn(operation, context);
-      case "renameColumn":
-        return this.generateRenameColumn(operation, context);
-      case "alterColumn":
-        // Asked HERE rather than in each driver's `generateAlterColumn`: the
-        // question is one — "can this dialect re-read the stored bytes as the
-        // new type?" — and three copies of it would drift the way the three
-        // conversion routes already did (PostgreSQL cast, SQLite rebuild,
-        // MySQL MODIFY, each silently wrong in its own way).
-        refuseBinaryReencoding(
-          operation.tableName,
-          operation.columnName,
-          operation.from.type,
-          operation.to.type,
-          this.dialect
-        );
-        return this.generateAlterColumn(operation, context);
-      case "createIndex":
-        return this.generateCreateIndex(operation, context);
-      case "dropIndex":
-        return this.generateDropIndex(operation, context);
-      case "addForeignKey":
-        return this.generateAddForeignKey(operation, context);
-      case "dropForeignKey":
-        return this.generateDropForeignKey(operation, context);
-      case "addUniqueConstraint":
-        return this.generateAddUniqueConstraint(operation, context);
-      case "dropUniqueConstraint":
-        return this.generateDropUniqueConstraint(operation, context);
-      case "addPrimaryKey":
-        return this.generateAddPrimaryKey(operation, context);
-      case "dropPrimaryKey":
-        return this.generateDropPrimaryKey(operation, context);
-      case "createView":
-        return this.generateCreateView(operation, context);
-      case "dropView":
-        return this.generateDropView(operation, context);
-      case "createEnum":
-        return this.generateCreateEnum(operation, context);
-      case "dropEnum":
-        return this.generateDropEnum(operation, context);
-      case "alterEnum":
-        return this.generateAlterEnum(operation, context);
-      default:
-        throw new MigrationError(
-          `Unknown operation type: ${(operation as any).type}`,
-          VibORMErrorCode.INTERNAL_ERROR
-        );
-    }
   }
 
   /**
@@ -1256,5 +1101,144 @@ export abstract class MigrationDriver {
    */
   generateDDL(operation: DiffOperation, context: DDLContext): string {
     return this.compileStatements(operation, context).join(";\n");
+  }
+}
+
+function derivedRenamesOf(
+  driver: MigrationDriver,
+  operation: NativeRenameOperation,
+  snapshot: SchemaSnapshot | undefined
+): Map<string, DerivedRename> {
+  const [from, to] =
+    operation.type === "renameTable"
+      ? [operation.from, operation.to]
+      : [operation.tableName, operation.tableName];
+  const renamed = (column: string) =>
+    operation.type === "renameColumn" && column === operation.from
+      ? operation.to
+      : column;
+  const renames = new Map<string, DerivedRename>();
+  const follow = (
+    kind: DerivedRename["kind"],
+    name: string | undefined,
+    derive: (table: string, column: (name: string) => string) => string,
+    tailed = false
+  ) => {
+    if (name === undefined) return;
+    const tail = name.slice(from.length);
+    const next =
+      name === derive(from, (column) => column)
+        ? derive(to, renamed)
+        : tailed &&
+            name.startsWith(`${from}_`) &&
+            DERIVED_TAIL.test(tail) &&
+            derivedMigrationName(to + tail) === to + tail
+          ? to + tail
+          : name;
+    if (next !== name) renames.set(name, { kind, to: next });
+  };
+  const named =
+    (columns: readonly string[], suffix: string) =>
+    (owner: string, column: (name: string) => string) =>
+      derivedMigrationName(
+        `${owner}_${columns.map(column).join("_")}_${suffix}`
+      );
+  const table = snapshot?.tables.find((item) => item.name === from);
+  if (!(table && driver["renameDerivedNames"])) return renames;
+  follow("constraint", table.primaryKey?.name, (owner) =>
+    driver.generatedPrimaryKeyName(owner)
+  );
+  for (const column of table.columns) {
+    follow("type", column.type.replace(ARRAY_TYPE, ""), (owner, renamedTo) =>
+      driver.getEnumColumnType(owner, renamedTo(column.name), [])
+    );
+  }
+  for (const index of table.indexes) {
+    if (index.raw) continue;
+    follow("index", index.name, named(index.columns, "idx"), true);
+  }
+  for (const unique of table.uniqueConstraints) {
+    follow("index", unique.name, named(unique.columns, "key"), true);
+  }
+  for (const key of table.foreignKeys) {
+    follow("constraint", key.name, named(key.columns, "fkey"), true);
+  }
+  return renames;
+}
+
+function compileDerivedRenamesOf(
+  driver: MigrationDriver,
+  operation: NativeRenameOperation,
+  context: DDLContext
+): string[] {
+  const snapshot = driver["schemaAtOperation"](context);
+  const renames = derivedRenamesOf(driver, operation, snapshot);
+  if (renames.size === 0) return [];
+  const owner =
+    operation.type === "renameTable" ? operation.to : operation.tableName;
+  const table = applyNativeRename(snapshot!, operation).tables.find(
+    (item) => item.name === owner
+  )!;
+  return driver["renameDerivedNames"]!(owner, renames, table, context);
+}
+
+function generateOperationOf(
+  driver: MigrationDriver,
+  operation: DiffOperation,
+  context: DDLContext
+): GeneratedStatements {
+  switch (operation.type) {
+    case "createTable":
+      return driver.generateCreateTable(operation, context);
+    case "dropTable":
+      return driver.generateDropTable(operation, context);
+    case "renameTable":
+      return driver.generateRenameTable(operation, context);
+    case "addColumn":
+      return driver.generateAddColumn(operation, context);
+    case "dropColumn":
+      return driver.generateDropColumn(operation, context);
+    case "renameColumn":
+      return driver.generateRenameColumn(operation, context);
+    case "alterColumn":
+      refuseBinaryReencoding(
+        operation.tableName,
+        operation.columnName,
+        operation.from.type,
+        operation.to.type,
+        driver.dialect
+      );
+      return driver.generateAlterColumn(operation, context);
+    case "createIndex":
+      return driver.generateCreateIndex(operation, context);
+    case "dropIndex":
+      return driver.generateDropIndex(operation, context);
+    case "addForeignKey":
+      return driver.generateAddForeignKey(operation, context);
+    case "dropForeignKey":
+      return driver.generateDropForeignKey(operation, context);
+    case "addUniqueConstraint":
+      return driver.generateAddUniqueConstraint(operation, context);
+    case "dropUniqueConstraint":
+      return driver.generateDropUniqueConstraint(operation, context);
+    case "addPrimaryKey":
+      return driver.generateAddPrimaryKey(operation, context);
+    case "dropPrimaryKey":
+      return driver.generateDropPrimaryKey(operation, context);
+    case "createView":
+      return driver.generateCreateView(operation, context);
+    case "dropView":
+      return driver.generateDropView(operation, context);
+    case "createEnum":
+      return driver.generateCreateEnum(operation, context);
+    case "dropEnum":
+      return driver.generateDropEnum(operation, context);
+    case "alterEnum":
+      return driver.generateAlterEnum(operation, context);
+    default:
+      throw new MigrationError(
+        `Unknown operation type: ${(operation as any).type}`,
+        VibORMErrorCode.INTERNAL_ERROR
+      );
   }
 }

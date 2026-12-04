@@ -337,15 +337,13 @@ describe("migration v1 authenticated push", () => {
       );
       const upgrade = await migrations.generate({ name: "binary64" });
       expect(upgrade.operations).toHaveLength(1);
-      expect(upgrade.warnings.join(" ")).toContain(
-        "without rounding coordinates"
-      );
+      expect(upgrade.warnings.join(" ")).toContain("cannot downgrade GeoPoint");
       await migrations.apply();
       expect(await migrations.verify()).toEqual({ ok: true });
       expect((await migrations.generate()).outcome).toBe("noop");
       expect(await storage.readState(state.stateId)).toEqual(state.bytes);
       await expect(migrations.down()).rejects.toThrow(
-        "without rounding coordinates"
+        "cannot downgrade GeoPoint"
       );
       const location = { longitude: Math.PI, latitude: 48.123_456_789_123_45 };
       expect(
@@ -616,7 +614,7 @@ describe("migration v1 authenticated push", () => {
     await expect(pushV1(after, { resolve })).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       message: expect.stringContaining(
-        'Cannot add required column "members.tier" without a database default to a populated table'
+        'Cannot add required "members.tier" without default to populated table'
       ),
     });
     await expect(before.account.findMany()).resolves.toEqual([
@@ -862,7 +860,9 @@ describe("migration v1 authenticated push", () => {
       await expect(
         createMigrationClient(required).push({ dryRun: true })
       ).rejects.toMatchObject({
-        message: expect.stringContaining("manual data migration"),
+        message: expect.stringContaining(
+          "add nullable, backfill, then SET NOT NULL"
+        ),
       });
       const columns = await driver._executeRaw<{ name: string }>(
         'PRAGMA table_info("user")'

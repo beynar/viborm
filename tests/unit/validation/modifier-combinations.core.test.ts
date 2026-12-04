@@ -195,8 +195,7 @@ describe("scalar modifier combinations", () => {
   });
 
   test("enforces the portable auto-increment zero rule after type validation", () => {
-    const zeroMessage =
-      "Explicit zero is not portable for an auto-increment field";
+    const zeroMessage = "0 disallowed on auto-increment";
 
     expect(parse(v.integer({ disallowZero: true }), 0)).toEqual({
       issues: [{ message: zeroMessage }],

@@ -21,8 +21,8 @@ const repeat = (length: number): string => "a".repeat(length);
 
 const NOT_A_STRING = /must be a string/;
 const PROTOTYPE_NAME = /Object\.prototype/;
-const POSTGRES_LIMIT = /at most 63 characters/;
-const MYSQL_LIMIT = /at most 64 characters/;
+const POSTGRES_LIMIT = /exceeds 63 chars/;
+const MYSQL_LIMIT = /exceeds 64 chars/;
 const SYSTEM_SCHEMA = /system schema/;
 const SYSTEM_DATABASE = /system database/;
 const POSTGRES_DIALECT = /PostgreSQL/;

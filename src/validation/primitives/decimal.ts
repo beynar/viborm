@@ -1,4 +1,3 @@
-import { discardAsyncValidationResult } from "../parse-failure";
 import type {
   ComputeInput,
   ComputeOutput,
@@ -15,7 +14,7 @@ import {
   type Decimal,
   domainRefusal,
 } from "./decimal-value";
-import { buildSchema, fail, ok, standardSchemaFailure } from "./helpers";
+import { buildSchema, fail, frozenFail, ok, runValidate } from "./helpers";
 
 // =============================================================================
 // Decimal Schema
@@ -83,12 +82,11 @@ export interface DecimalSchema<TInput = DecimalInput, TOutput = DecimalOutput>
 }
 
 /** The FIELD boundary's refusal, in the value module's own words. */
-const DECIMAL_ERROR: ValidationFailure = Object.freeze({
-  issues: Object.freeze([Object.freeze({ message: DECIMAL_INPUT_REFUSAL })]),
-});
+const DECIMAL_ERROR: ValidationFailure = /* @__PURE__ */ frozenFail(
+  DECIMAL_INPUT_REFUSAL
+);
 
-const DECIMAL_VALUE_ERROR =
-  "Expected a Decimal: a custom decimal schema may refine or brand the value it is given, but not return a string, a number, or a value of any other type";
+const DECIMAL_VALUE_ERROR = "Expected Decimal from custom schema";
 
 /**
  * Validate a decimal and NORMALIZE it to its canonical string in one step, so
@@ -128,14 +126,8 @@ function buildDecimalValueValidator(
     validate = (value) => {
       const parsed = base(value);
       if (parsed.issues) return parsed;
-      const refined = refine(toDecimal(parsed.value));
-      if ("then" in refined) {
-        discardAsyncValidationResult(refined);
-        return fail("Async schemas are not supported");
-      }
-      if (refined.issues) {
-        return standardSchemaFailure(refined.issues);
-      }
+      const refined = runValidate(refine, toDecimal(parsed.value));
+      if (refined.issues) return refined;
       // The return position admits only a Decimal: a string, a number or a
       // decimal-shaped object the constructor never built is a different
       // value family, so the brand reader alone answers here.

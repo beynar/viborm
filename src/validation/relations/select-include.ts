@@ -1,6 +1,6 @@
 // Relation Select & Include Schemas
 
-import type { AnyModel, ModelState } from "@schema/model";
+import type { AnyModel } from "@schema/model";
 import type { StringKeyOf } from "@schema/model/helper";
 import type { AnyRelation } from "@schema/relation";
 import type { JunctionModelOf } from "@schema/relation/static-membership";
@@ -19,9 +19,18 @@ import {
   getThroughSelectSchema,
   type ThroughSelectSchema,
 } from "../model/core/select";
-import v, { type V } from "../primitives/v";
+import { boolean } from "../primitives/boolean";
+import { enum_ } from "../primitives/enum";
+import { type ObjectEntries, object } from "../primitives/object";
+import { optional } from "../primitives/optional";
+import { refused } from "../primitives/refused";
+import { termOrList } from "../primitives/single-or-array";
+import { coerce } from "../primitives/transform";
+import { union } from "../primitives/union";
+import type { V } from "../primitives/v";
 import type { VibSchema } from "../types";
 import {
+  coreProjectionEntries,
   type GetTargetSchemas,
   type JunctionSchemas,
   junctionModelOf,
@@ -44,9 +53,6 @@ import {
 // =============================================================================
 // TRANSFORM HELPERS
 // =============================================================================
-
-const getTargetState = (relation: AnyRelation): ModelState =>
-  getTargetModel(relation)["~"].state as ModelState;
 
 /**
  * `settleTarget` is the one sanctioned getter invocation: the target is settled
@@ -74,45 +80,24 @@ const buildSelectionForModel = (target: AnyModel): Record<string, true> => {
   return { ...selection };
 };
 
-/**
- * The label a nested node's `omit` failure carries. Relations name themselves
- * when the schema disambiguated them (`.name()`); otherwise the message still
- * names the target model, which is the part a caller needs.
- */
 const nestedOmitLabel = (relation: AnyRelation): string => {
   const name = relation["~"].state.name;
   return name ? `include.${name}` : "a nested include";
 };
 
-/**
- * A relation node accepts `omit` exactly like a top-level operation does:
- * subtractive with `select`, composable with `include`, and desugared into one
- * explicit `select` before anything downstream sees it. Wrapping the node
- * schema with the SAME helper the top level uses is what keeps the two surfaces
- * from drifting — and it runs BEFORE `includeToField`, which then finds a
- * `select` already in place and leaves it alone.
- */
-const withOmitForModel = <Schema extends V.Object<any>>(
+export const nestedProjectionNode = <TEntries extends ObjectEntries>(
   target: AnyModel,
   label: string,
-  schema: Schema
-): Schema => withOmitProjection(schema as never, target, label) as never;
-
-const withNestedOmit = <Schema extends V.Object<any>>(
-  relation: AnyRelation,
-  schema: Schema
-): Schema =>
-  withOmitForModel(getTargetModel(relation), nestedOmitLabel(relation), schema);
-
-/** The asking key cannot have a second producer inside its own repeated node. */
-const askingKeyRefusal = (key: string) =>
-  v.optional(
-    v.refused(
-      `${key} is produced by recurse and cannot be selected again inside its own recursive node`
-    )
+  entries: TEntries
+) =>
+  coerce(
+    withOmitProjection(rejectSelectInclude(object(entries)), target, label),
+    includeToFieldForModel(target)
   );
 
-/** A target projection whose asking key is refused, keeping its options. */
+const askingKeyRefusal = (key: string) =>
+  optional(refused(`${key} cannot be selected inside recurse`));
+
 type ProjectionWithoutAsking<Schema extends V.Object<any, any>, Key> = V.Object<
   Omit<Schema["entries"], Extract<Key, keyof Schema["entries"]>> &
     Record<Extract<Key, string>, ReturnType<typeof askingKeyRefusal>>
@@ -128,18 +113,10 @@ const projectionWithoutAsking = (
     ...(throughModel && { $through: THROUGH_ON_A_WALK }),
   });
 
-/** A walk has no one link row to report: a row is reached once per path. */
-const THROUGH_ON_A_WALK = v.optional(
-  v.refused(
-    "$through is not available on a recurse walk: a row has one link row per path. Read the links through the junction model's delegate"
-  )
+const THROUGH_ON_A_WALK = optional(
+  refused("$through is not supported on recurse.")
 );
 
-/**
- * The target's projection as this slot reads it: its own schemas, with
- * `$through` beside the slot's link row. The target's schemas are the model's,
- * shared by every slot reaching it, so the key is added here and not there.
- */
 const coreWithThrough = <Core extends ToManyNestedTargetCore>(
   core: () => Core,
   model: AnyModel | undefined,
@@ -166,12 +143,12 @@ const coreWithThrough = <Core extends ToManyNestedTargetCore>(
         return own.omit;
       },
       get select() {
-        select ??= (own.select as V.Object<any, any>).extend(through);
-        return select;
+        return (select ??= (own.select as V.Object<any, any>).extend(through));
       },
       get include() {
-        include ??= (own.include as V.Object<any, any>).extend(through);
-        return include;
+        return (include ??= (own.include as V.Object<any, any>).extend(
+          through
+        ));
       },
     } as Core;
   };
@@ -182,48 +159,30 @@ type RecursiveClauses = Readonly<
   Record<string, VibSchema<any, any> | (() => VibSchema<any, any>)>
 >;
 
-/** A to-many node's `orderBy`: one order term, or a list of them. */
-const termOrList = <Term extends VibSchema<any, any>>(term: Term) =>
-  v.union([term, v.array(term)]);
-
 /**
  * The one recursive node: the four entries every recursive node shares, beside
  * the collection clauses a to-many node adds, under the ordinary node's
  * `rejectSelectInclude` + `withNestedOmit` + `includeToField` chain.
  */
 const buildRecursiveNode = <S extends RelationState, T extends SchemaGetter<S>>(
-  relation: AnyRelation,
+  target: AnyModel,
+  label: string,
   field: string,
   recurrence: RecurrenceSchema,
   targetSchemas: T,
   collectionClauses: RecursiveClauses = {},
   throughModel?: AnyModel
-) =>
-  v.coerce(
-    withNestedOmit(
-      relation,
-      rejectSelectInclude(
-        v.object({
-          ...collectionClauses,
-          select: () =>
-            projectionWithoutAsking(
-              targetSchemas().core.select,
-              field,
-              throughModel
-            ),
-          include: () =>
-            projectionWithoutAsking(
-              targetSchemas().core.include,
-              field,
-              throughModel
-            ),
-          omit: () => targetSchemas().core.omit,
-          recurse: recurrence,
-        })
-      )
-    ),
-    includeToField(relation)
-  );
+) => {
+  const proj = (schema: V.Object<any, any>) =>
+    projectionWithoutAsking(schema, field, throughModel);
+  return nestedProjectionNode(target, label, {
+    ...collectionClauses,
+    select: () => proj(targetSchemas().core.select),
+    include: () => proj(targetSchemas().core.include),
+    omit: () => targetSchemas().core.omit,
+    recurse: recurrence,
+  });
+};
 
 /**
  * The factory tail every relation node shares: the ordinary language alone
@@ -232,7 +191,8 @@ const buildRecursiveNode = <S extends RelationState, T extends SchemaGetter<S>>(
  */
 const withRecurrence = <S extends RelationState, T extends SchemaGetter<S>>(
   ordinary: V.Union<readonly [VibSchema<any, any>, VibSchema<any, any>]>,
-  relation: AnyRelation,
+  target: AnyModel,
+  label: string,
   resolved: ResolvedSlot,
   reader: AnyModel,
   targetSchemas: T,
@@ -243,7 +203,8 @@ const withRecurrence = <S extends RelationState, T extends SchemaGetter<S>>(
   return withRecursiveNode(
     ordinary,
     buildRecursiveNode(
-      relation,
+      target,
+      label,
       resolved.slot.field,
       recurrence,
       targetSchemas,
@@ -296,13 +257,6 @@ type NestedDistinctSchema<S extends RelationState> = V.Enum<
   { array: true }
 >;
 
-const nestedDistinctNames = <S extends RelationState>(
-  relation: AnyRelation
-): StringKeyOf<TargetModel<S>["~"]["state"]["scalars"]>[] =>
-  Object.keys(getTargetState(relation).scalars) as StringKeyOf<
-    TargetModel<S>["~"]["state"]["scalars"]
-  >[];
-
 type IncludeToField<Schema extends V.Object<any, any>> = V.Coerce<
   Schema,
   Schema[" vibInferred"]["1"] & { select?: Record<string, true> }
@@ -312,19 +266,11 @@ const includeToFieldForModel =
   (target: AnyModel) =>
   <V extends Record<string, any>>(
     value: V
-  ): V & { select?: Record<string, true> } => {
-    if (Object.hasOwn(value, "select") && value.select !== false) {
-      return value;
-    }
-    if (projectableScalarNames(target).length === 0) return value;
-    return {
-      ...value,
-      select: buildSelectionForModel(target),
-    };
-  };
-
-const includeToField = (relation: AnyRelation) =>
-  includeToFieldForModel(getTargetModel(relation));
+  ): V & { select?: Record<string, true> } =>
+    (Object.hasOwn(value, "select") && value.select !== false) ||
+    projectableScalarNames(target).length === 0
+      ? value
+      : { ...value, select: buildSelectionForModel(target) };
 
 type BooleanToSelect = V.Coerce<
   V.Boolean,
@@ -345,23 +291,12 @@ export const defaultSelectionNode = (
     : {};
 };
 
-// `false` stays `false` so the query engine omits the relation entirely
-// (Prisma parity: include/select `rel: false` must not return the relation)
-const booleanToSelect = (relation: AnyRelation): BooleanToSelect =>
-  v.coerce(
-    v.boolean(),
+const booleanToSelect = (target: AnyModel): BooleanToSelect =>
+  coerce(
+    boolean(),
     (value: boolean): { select?: Record<string, true> } | false =>
-      value ? defaultSelectionNode(getTargetModel(relation)) : false
+      value ? defaultSelectionNode(target) : false
   );
-
-// =============================================================================
-// INCLUDE FACTORY IMPLEMENTATIONS
-// =============================================================================
-
-/**
- * To-one include: true or nested { select, include }
- * `select` and `include` are mutually exclusive on the same node (Prisma parity)
- */
 
 export type ToOneIncludeSchema<
   Source extends AnyModel,
@@ -392,26 +327,19 @@ export const toOneIncludeFactory = <
   reader: AnyModel,
   targetSchemas: T
 ): ToOneIncludeSchema<Source, Key, S> => {
-  const ordinary = v.union([
-    booleanToSelect(relation),
-    v.coerce(
-      withNestedOmit(
-        relation,
-        rejectSelectInclude(
-          v.object({
-            select: () => targetSchemas().core.select,
-            include: () => targetSchemas().core.include,
-            omit: () => targetSchemas().core.omit,
-            recurse: unavailableRecurrence(),
-          })
-        )
-      ),
-      includeToField(relation)
-    ),
+  const target = getTargetModel(relation);
+  const label = nestedOmitLabel(relation);
+  const ordinary = union([
+    booleanToSelect(target),
+    nestedProjectionNode(target, label, {
+      ...coreProjectionEntries(() => targetSchemas().core),
+      recurse: unavailableRecurrence(),
+    }),
   ]);
   return withRecurrence(
     ordinary,
-    relation,
+    target,
+    label,
     resolved,
     reader,
     targetSchemas
@@ -490,27 +418,18 @@ export const buildToManyNestedNode = <
   // erases the caller's real schema and with it the whole nested node's input
   // type. Keying with a generic `K` keeps the deferred `Core[K]`.
   const at = <K extends keyof Core>(key: K): Core[K] => config.core()[key];
-  return v.coerce(
-    withOmitForModel(
-      targetModel,
-      label,
-      rejectSelectInclude(
-        v.object({
-          where: () => at("where"),
-          orderBy: () => termOrList(at("orderBy")),
-          take: paginationTake(),
-          skip: paginationSkip(),
-          cursor: () => at("whereUnique"),
-          distinct: v.enum(scalarNames, { array: true }),
-          select: () => at("select"),
-          include: () => at("include"),
-          omit: () => at("omit"),
-          recurse: unavailableRecurrence(),
-        })
-      )
-    ),
-    includeToFieldForModel(targetModel)
-  );
+  return nestedProjectionNode(targetModel, label, {
+    where: () => at("where"),
+    orderBy: () => termOrList(at("orderBy")),
+    take: paginationTake(),
+    skip: paginationSkip(),
+    cursor: () => at("whereUnique"),
+    distinct: enum_(scalarNames, { array: true }),
+    select: () => at("select"),
+    include: () => at("include"),
+    omit: () => at("omit"),
+    recurse: unavailableRecurrence(),
+  });
 };
 
 type ToManyRecursiveNodeSchema<
@@ -604,22 +523,25 @@ export const toManyIncludeFactory = <
   targetSchemas: T,
   junctionSchemas: JunctionSchemas = undefined
 ): ToManyIncludeSchema<Source, Key, S> => {
-  const ordinary = v.union([
-    booleanToSelect(relation),
+  const target = getTargetModel(relation);
+  const label = nestedOmitLabel(relation);
+  const ordinary = union([
+    booleanToSelect(target),
     buildToManyNestedNode({
-      targetModel: getTargetModel(relation),
-      label: nestedOmitLabel(relation),
+      targetModel: target,
+      label,
       core: coreWithThrough(
         () => targetSchemas().core,
         junctionModelOf(resolved),
         junctionSchemas
       ),
-      scalarNames: nestedDistinctNames<S>(relation),
+      scalarNames: Object.keys(target["~"].state.scalars),
     }),
   ]);
   return withRecurrence(
     ordinary,
-    relation,
+    target,
+    label,
     resolved,
     reader,
     targetSchemas,

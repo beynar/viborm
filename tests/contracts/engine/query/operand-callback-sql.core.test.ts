@@ -242,7 +242,7 @@ describe.each(dialectCases)("$name operand callbacks", (dialectCase) => {
     );
     expect(refusal.name).toBe("ValidationError");
     expect(refusal.issues?.[0]?.message).toContain(
-      `Unknown scalar field "nickname" on model 'post'`
+      `Unknown scalar 'nickname' on 'post'`
     );
   });
 
@@ -284,7 +284,7 @@ describe("what a callback may return", () => {
     // union reports through the member that read deepest: the filter object,
     // at the operator that refused (a wrong-typed reference reads the same way).
     expect(issue?.path).toBe("where.views.gt");
-    expect(issue?.message).toContain("must return a field reference");
+    expect(issue?.message).toContain("Callback must return field ref or Sql.");
     expect(issue?.message).toContain("'number'");
   });
 
@@ -294,8 +294,8 @@ describe("what a callback may return", () => {
         where: { views: { gt: async (ctx: PostCtx) => ctx.fields.likes } },
       })
     );
-    expect(refusal.issues?.[0]?.message).toContain("returned a promise");
-    expect(refusal.issues?.[0]?.message).toContain("cannot be async");
+    expect(refusal.issues?.[0]?.message).toContain("got a promise");
+    expect(refusal.issues?.[0]?.message).toContain("async unsupported");
   });
 
   test("a throwing callback surfaces as a validation issue at its path", () => {
@@ -331,9 +331,7 @@ describe("what a callback may return", () => {
         },
       })
     );
-    expect(refusal.issues?.[0]?.message).toContain(
-      'Unknown scalar field "likez"'
-    );
+    expect(refusal.issues?.[0]?.message).toContain("Unknown scalar 'likez'");
     expect(refusal.issues?.[0]?.message).toContain("likes");
   });
 
@@ -344,7 +342,7 @@ describe("what a callback may return", () => {
       })
     );
     expect(refusal.issues?.[0]?.message).toContain(
-      "is of type 'int', but a 'string' operand is required"
+      "has type 'int', expected 'string'"
     );
   });
 
@@ -358,7 +356,7 @@ describe("what a callback may return", () => {
     );
     expect(refusal.name).toBe("UnsupportedOperationError");
     expect(String((refusal as unknown as Error).message)).toContain(
-      "may only compare columns of the same model"
+      "Field ref 'user.name' must target 'post'."
     );
   });
 });

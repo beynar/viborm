@@ -38,7 +38,7 @@ const operationNames = [
   "upsert",
   "exist",
 ] satisfies readonly Operations[];
-const NO_ATOMIC_FORM = /supports neither transactions nor atomic batch/;
+const NO_ATOMIC_FORM = /lacks transactions and atomic batch/;
 
 const record = s.model({
   id: s.string().id(),

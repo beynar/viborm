@@ -56,7 +56,7 @@ describe("driver bind-parameter capacity", () => {
       name: "UnsupportedOperationError",
       code: "V8003",
       message: expect.stringContaining(
-        "32768 bound values, above the verified limit of 32767"
+        "statement needs 32768 bind params (limit 32767)"
       ),
     });
     expect(query).not.toHaveBeenCalled();

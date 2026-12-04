@@ -117,7 +117,7 @@ function refuseGeoPointFields(schema: Schema): void {
     for (const [fieldName, scalar] of Object.entries(scalars)) {
       if (scalar["~"].state.type !== "point") continue;
       throw new ClientInitializationError(
-        `GeoPoint field '${modelName}.${fieldName}' cannot be stored by this driver because its adapter has no GeoPoint protocol.`
+        `GeoPoint field '${modelName}.${fieldName}' unsupported by adapter.`
       );
     }
   }
@@ -1260,7 +1260,7 @@ export class VibORM<C extends VibORMConfig> {
           return (extension: unknown) => {
             if (!isAppliedExtension(extension))
               throw new ClientInitializationError(
-                "client.$extends takes an extension: client.$extends(extension(name, ...parts))."
+                "$extends requires an extension."
               );
             const extensionChain = extension.append(
               chain,
@@ -1297,9 +1297,7 @@ export class VibORM<C extends VibORMConfig> {
     ViewConfig extends VibORMConfig = LinkedClientConfig<C>,
   >(config: C): VibORMClient<ViewConfig> {
     if (!config.driver) {
-      throw new ClientInitializationError(
-        "Driver is required to create a client. Pass a driver in createClient options."
-      );
+      throw new ClientInitializationError("Driver is required.");
     }
 
     // PostgreSQL always qualifies, so an adapter with no namespace would send
@@ -1310,9 +1308,7 @@ export class VibORM<C extends VibORMConfig> {
       config.driver.dialect === "postgresql" &&
       config.driver.adapter.namespace === undefined
     ) {
-      throw new ClientInitializationError(
-        "A PostgreSQL driver must supply an adapter with a namespace. Construct PostgresAdapter, or set `namespace` on a custom adapter."
-      );
+      throw new ClientInitializationError("PostgreSQL requires a namespace.");
     }
 
     // Hydrate schema names (tsName, sqlName) for all models, scalars, and relations.

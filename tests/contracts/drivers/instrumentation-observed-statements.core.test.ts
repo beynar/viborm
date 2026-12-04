@@ -149,7 +149,7 @@ class NativeBatchDriver extends ObservedDriver {
   }
 }
 
-const CONNECTION_CLOSING = /Database connection is closing/;
+const CONNECTION_CLOSING = /connection (?:is )?closing/i;
 
 /** Let the observer's span finish; a span ends after the caller is resolved. */
 async function waitFor(check: () => boolean): Promise<void> {

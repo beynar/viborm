@@ -3,27 +3,26 @@
  * Reset-plan and state parsers share this owner; they do not import each other.
  */
 
-import { MigrationError, VibORMErrorCode } from "../errors";
 import { canonicalizeDecimal } from "../validation/primitives/decimal-codec";
-import {
-  isBoolean,
-  isNumber,
-  isRecord,
-  isString,
-} from "../validation/value-guards";
+import { isNumber, isRecord, isString } from "../validation/value-guards";
 import { decodeCanonicalBase64 } from "./base64";
 import { canonicalizeJson } from "./canonical-json";
 import { domainHash, HASH_DOMAIN, parseSha256, type Sha256 } from "./identity";
-import { exactObject, parseFiniteInteger, refuse } from "./v1-parse-shared";
+import {
+  corrupt,
+  exactKeys,
+  ks,
+  parseArray,
+  parseBoolean,
+  parseFiniteInteger,
+  parseString,
+  refuse,
+} from "./v1-parse-shared";
 import type { MigrationDispatchV1, MigrationParameterV1 } from "./v1-types";
 
-const DISPATCH_KEYS = [
-  "dispatchId",
-  "length",
-  "offset",
-  "parameters",
-  "sqlHash",
-] as const;
+const DISPATCH_KEYS = ks("dispatchId length offset parameters sqlHash");
+const KIND_ONLY = ["kind"];
+const KIND_VALUE = ks("kind value");
 
 const CANONICAL_BIGINT = /^(?:0|-?[1-9]\d*)$/;
 
@@ -43,120 +42,71 @@ export function parseDispatch(
   value: unknown,
   label: string
 ): MigrationDispatchV1 {
-  const record = exactObject(value, DISPATCH_KEYS, DISPATCH_KEYS, label);
+  const record = exactKeys(value, DISPATCH_KEYS, label);
   const offset = parseFiniteInteger(record.offset, `${label}.offset`);
   const length = parseFiniteInteger(record.length, `${label}.length`);
   if (offset < 0 || length < 0) refuse(`${label} range must be non-negative`);
-  if (!Array.isArray(record.parameters))
-    refuse(`${label}.parameters must be an array`);
-  const parameters = record.parameters.map((parameter, index) =>
-    parseParameter(parameter, `${label}.parameters[${index}]`)
+  const parameters = parseArray(
+    record.parameters,
+    `${label}.parameters`,
+    parseParameter
   );
   const sqlHash = parseSha256(record.sqlHash, `${label}.sqlHash`);
   const dispatchId = parseSha256(record.dispatchId, `${label}.dispatchId`);
-  const expected = encodeDispatchIdentity(sqlHash, offset, length, parameters);
-  if (dispatchId !== expected) {
-    throw new MigrationError(
-      `${label}.dispatchId does not match its SQL range and parameters`,
-      VibORMErrorCode.MIGRATION_CORRUPTION
-    );
-  }
+  if (
+    dispatchId !== encodeDispatchIdentity(sqlHash, offset, length, parameters)
+  )
+    corrupt(`${label}.dispatchId mismatch`);
   return { dispatchId, sqlHash, offset, length, parameters };
 }
 
+const VALUE_PARAM_KINDS = new Set(
+  "boolean string number bigint bytes date-time decimal json".split(" ")
+);
+
 function parseParameter(value: unknown, label: string): MigrationParameterV1 {
-  if (!(isRecord(value) && isString(value.kind))) {
-    refuse(`${label} must be a tagged parameter`);
+  if (!(isRecord(value) && isString(value.kind)))
+    refuse(`${label} invalid parameter`);
+  const { kind } = value;
+  if (kind === "null" || kind === "target-namespace") {
+    exactKeys(value, KIND_ONLY, label);
+    return { kind };
   }
-  switch (value.kind) {
-    case "null":
-      exactObject(value, ["kind"], ["kind"], label);
-      return { kind: "null" };
-    case "target-namespace":
-      exactObject(value, ["kind"], ["kind"], label);
-      return { kind: "target-namespace" };
-    case "boolean": {
-      const record = exactObject(
-        value,
-        ["kind", "value"],
-        ["kind", "value"],
-        label
-      );
-      if (!isBoolean(record.value)) refuse(`${label}.value must be boolean`);
-      return { kind: "boolean", value: record.value };
-    }
-    case "string": {
-      const record = exactObject(
-        value,
-        ["kind", "value"],
-        ["kind", "value"],
-        label
-      );
-      if (!isString(record.value)) refuse(`${label}.value must be a string`);
-      return { kind: "string", value: record.value };
-    }
-    case "number": {
-      const record = exactObject(
-        value,
-        ["kind", "value"],
-        ["kind", "value"],
-        label
-      );
-      if (!(isNumber(record.value) && Number.isFinite(record.value))) {
-        refuse(`${label}.value must be a finite number`);
-      }
-      return { kind: "number", value: record.value };
-    }
+  if (!VALUE_PARAM_KINDS.has(kind)) refuse(`${label}.kind invalid`);
+  const v = exactKeys(value, KIND_VALUE, label).value;
+  switch (kind) {
+    case "boolean":
+      return { kind, value: parseBoolean(v, `${label}.value`) };
+    case "string":
+      return { kind, value: parseString(v, `${label}.value`) };
+    case "number":
+      if (!(isNumber(v) && Number.isFinite(v)))
+        refuse(`${label}.value must be finite number`);
+      return { kind, value: v };
     case "bigint":
     case "bytes":
     case "date-time":
-    case "decimal": {
-      const record = exactObject(
-        value,
-        ["kind", "value"],
-        ["kind", "value"],
-        label
-      );
-      if (!isString(record.value))
-        refuse(`${label}.value must be canonical text`);
-      assertCanonicalParameterText(value.kind, record.value, label);
-      return { kind: value.kind, value: record.value };
-    }
-    case "json": {
-      const record = exactObject(
-        value,
-        ["kind", "value"],
-        ["kind", "value"],
-        label
-      );
-      return { kind: "json", value: record.value };
-    }
+    case "decimal":
+      if (!(isString(v) && isCanonicalParameterText(kind, v)))
+        refuse(`${label}.value invalid ${kind}`);
+      return { kind, value: v };
+    case "json":
+      return { kind, value: v };
     default:
-      refuse(`${label}.kind is not a V1 parameter tag`);
+      refuse(`${label}.kind invalid`);
   }
 }
 
-function assertCanonicalParameterText(
+function isCanonicalParameterText(
   kind: "bigint" | "bytes" | "date-time" | "decimal",
-  value: string,
-  label: string
-): void {
-  if (kind === "bigint" && !CANONICAL_BIGINT.test(value)) {
-    refuse(`${label}.value must be canonical bigint text`);
-  }
-  if (kind === "bytes" && decodeCanonicalBase64(value) === undefined) {
-    refuse(`${label}.value must be canonical base64 text`);
-  }
-  if (kind === "date-time") {
-    try {
-      if (new Date(value).toISOString() !== value) {
-        refuse(`${label}.value must be canonical date-time text`);
-      }
-    } catch {
-      refuse(`${label}.value must be canonical date-time text`);
-    }
-  }
-  if (kind === "decimal" && canonicalizeDecimal(value) !== value) {
-    refuse(`${label}.value must be canonical decimal text`);
+  value: string
+): boolean {
+  if (kind === "bigint") return CANONICAL_BIGINT.test(value);
+  if (kind === "bytes") return decodeCanonicalBase64(value) !== undefined;
+  if (kind === "decimal") return canonicalizeDecimal(value) === value;
+  try {
+    return new Date(value).toISOString() === value;
+  } catch {
+    return false;
   }
 }

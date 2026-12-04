@@ -11,6 +11,7 @@ import {
   NestedWriteAssertionError,
   NotNullConstraintError,
   QueryError,
+  type QueryErrorCode,
   TransactionError,
   type TransactionErrorCode,
   UniqueConstraintError,
@@ -44,8 +45,8 @@ const POSTGRES_CONNECTION_LOST_MESSAGES = new Set([
 // Symbolic BUSY/LOCKED codes are the exact base name or an underscore-delimited
 // extended family member. The delimiter is load-bearing: startsWith accepted
 // unrelated provider codes such as SQLITE_BUSYWORK and SQLITE_LOCKEDNESS.
-const SQLITE_CONTENTION_FAMILY_PATTERN =
-  /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z0-9]+)+$/;
+const SQLITE_CONTENTION_NAME_PATTERN =
+  /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z0-9]+)*$/;
 const ASCII_PROVIDER_SYMBOL_PATTERN = /[A-Za-z0-9_]+/g;
 // An extended result code is `base | (sub << 8)`, so the whole family keeps its
 // base in the low byte. That byte alone proves nothing across providers —
@@ -119,32 +120,8 @@ export function batchMayContainAssertionCollision(
   return false;
 }
 
-function isRefusal(
-  code: string | number | undefined,
-  errno: number | undefined,
-  message: string
-): boolean {
-  return (
-    message.includes(REFUSAL_SENTINEL) ||
-    errno === MYSQL_INVALID_JSON_PATH ||
-    code === "ER_INVALID_JSON_PATH"
-  );
-}
-
-function isAssertionFailure(
-  code: string | number | undefined,
-  errno: number | undefined,
-  message: string
-): boolean {
-  return (
-    code === POSTGRES_DIVISION_BY_ZERO ||
-    code === "ER_INVALID_JSON_TEXT_IN_PARAM" ||
-    errno === MYSQL_INVALID_JSON_TEXT ||
-    message.includes("division by zero") ||
-    message.includes("malformed JSON") ||
-    message.includes("Invalid JSON text")
-  );
-}
+const ASSERTION_MESSAGE_PATTERN =
+  /division by zero|malformed JSON|Invalid JSON text/;
 
 function isSQLiteContentionResultCode(
   value: string | number | undefined
@@ -155,14 +132,6 @@ function isSQLiteContentionResultCode(
   // biome-ignore lint/suspicious/noBitwiseOperators: SQLite defines an extended result code as `base | (sub << 8)`.
   const base = value & SQLITE_BASE_CODE_MASK;
   return base === SQLITE_BUSY_BASE_CODE || base === SQLITE_LOCKED_BASE_CODE;
-}
-
-function isSQLiteContentionName(value: string): boolean {
-  return (
-    value === "SQLITE_BUSY" ||
-    value === "SQLITE_LOCKED" ||
-    SQLITE_CONTENTION_FAMILY_PATTERN.test(value)
-  );
 }
 
 /**
@@ -177,18 +146,14 @@ function isSQLiteContention(
   dialect: Dialect | undefined
 ): boolean {
   if (dialect !== "sqlite") return false;
-  if (typeof code === "string" && isSQLiteContentionName(code)) {
+  if (typeof code === "string" && SQLITE_CONTENTION_NAME_PATTERN.test(code))
     return true;
-  }
-  if (
-    isSQLiteContentionResultCode(code) ||
-    isSQLiteContentionResultCode(errno)
-  ) {
+  if (isSQLiteContentionResultCode(code) || isSQLiteContentionResultCode(errno))
     return true;
+  for (const match of message.matchAll(ASCII_PROVIDER_SYMBOL_PATTERN)) {
+    if (SQLITE_CONTENTION_NAME_PATTERN.test(match[0])) return true;
   }
-  return [...message.matchAll(ASCII_PROVIDER_SYMBOL_PATTERN)].some((match) =>
-    isSQLiteContentionName(match[0])
-  );
+  return false;
 }
 
 /**
@@ -220,9 +185,9 @@ type ProviderFailure = readonly [
   /** PostgreSQL SQLSTATEs and SQLite extended symbolic codes, matched against `code`. */
   providerCodes: readonly unknown[],
   /** MySQL errnos, matched against `errno`. */
-  mysqlErrnos: readonly unknown[],
+  mysqlErrnos?: readonly unknown[],
   /** MySQL symbolic names, matched against `code`. */
-  mysqlNames: readonly unknown[],
+  mysqlNames?: readonly unknown[],
   /** A fragment of the SQLite message that names this failure. */
   sqliteMessage?: string,
   /** Whether that SQLite message lists the failing columns. */
@@ -261,11 +226,7 @@ const PROVIDER_FAILURES: readonly ProviderFailure[] = [
     ForeignKeyError,
     "Foreign key constraint violation",
     undefined,
-    // 23001 is restrict_violation — a RESTRICT referential action refused the
-    // write. Stock PostgreSQL folds it into 23503; pg-wire servers (CockroachDB)
-    // raise it as its own SQLSTATE with the same foreign-key metadata.
     ["23503", "23001", "SQLITE_CONSTRAINT_FOREIGNKEY"],
-    // 1451 is ER_ROW_IS_REFERENCED_2: the parent row is still referenced.
     [1452, 1451],
     ["ER_NO_REFERENCED_ROW_2", "ER_ROW_IS_REFERENCED_2"],
     "FOREIGN KEY constraint failed",
@@ -293,11 +254,6 @@ const PROVIDER_FAILURES: readonly ProviderFailure[] = [
     ValueTooLongError,
     "Value too long for column type",
     undefined,
-    // 22001 is string_data_right_truncation and MySQL errno 1406 is
-    // ER_DATA_TOO_LONG; Prisma maps both to LengthMismatch/P2000
-    // (quaint/src/connector/{postgres,mysql}/error.rs). SQLite has no
-    // counterpart: it does not enforce declared column lengths, and quaint's
-    // SQLite connector leaves SQLITE_TOOBIG unmapped.
     ["22001"],
     [1406],
     ["ER_DATA_TOO_LONG"],
@@ -307,16 +263,12 @@ const PROVIDER_FAILURES: readonly ProviderFailure[] = [
     "Transaction serialization failure",
     VibORMErrorCode.SERIALIZATION_FAILURE,
     ["40001"],
-    [],
-    [],
   ],
   [
     TransactionError,
     "Database lock is unavailable",
     VibORMErrorCode.TRANSACTION_CONTENTION,
     ["55P03"],
-    [],
-    [],
   ],
   [
     TransactionError,
@@ -351,53 +303,107 @@ export type DriverFailure =
   | UniqueConstraintError
   | ValueTooLongError;
 
-function isConfigurationFailure(
-  code: string | number | undefined,
-  errno?: number
-): boolean {
-  return (
-    [
-      "28P01",
-      "28000",
-      "3D000",
-      "ER_ACCESS_DENIED_ERROR",
-      "ER_BAD_DB_ERROR",
-    ].includes(String(code)) ||
-    errno === 1045 ||
-    errno === 1049
-  );
-}
+const codeSet = (codes: string): ReadonlySet<string> =>
+  new Set(codes.split(" "));
 
-function isConnectionCapacityFailure(
+const CONFIG_CODES = codeSet(
+  "28P01 28000 3D000 ER_ACCESS_DENIED_ERROR ER_BAD_DB_ERROR"
+);
+const CAPACITY_CODES = codeSet(
+  "53300 ER_CON_COUNT_ERROR ER_TOO_MANY_USER_CONNECTIONS"
+);
+
+const QUERY_FAILURES: readonly (readonly [
+  string,
+  QueryErrorCode,
+  ReadonlySet<string>,
+  readonly number[],
+  RegExp?,
+])[] = [
+  [
+    "Table or column not found",
+    VibORMErrorCode.QUERY_SCHEMA_MISMATCH,
+    codeSet("42P01 42703 ER_NO_SUCH_TABLE ER_BAD_FIELD_ERROR"),
+    [1146, 1054],
+    /no such (?:table|column):|has no column named/,
+  ],
+  [
+    "Numeric value out of range",
+    VibORMErrorCode.QUERY_OUT_OF_RANGE,
+    codeSet("22003 ER_WARN_DATA_OUT_OF_RANGE ER_DATA_OUT_OF_RANGE"),
+    [1264, 1690],
+    /integer overflow/,
+  ],
+  [
+    "Query timed out",
+    VibORMErrorCode.QUERY_TIMEOUT,
+    codeSet("57014 ER_LOCK_WAIT_TIMEOUT"),
+    [1205],
+  ],
+];
+
+const UNKNOWN_PROVIDER_ERROR = "Unknown provider error";
+
+const matchesCode = (
+  code: string | number | undefined,
+  errno: number | undefined,
+  codes: ReadonlySet<string>,
+  a: number,
+  b: number
+): boolean =>
+  (typeof code === "string" && codes.has(code)) || errno === a || errno === b;
+
+const isConfigurationFailure = (
   code: string | number | undefined,
   errno?: number
-): boolean {
-  return (
-    code === "53300" ||
-    code === "ER_CON_COUNT_ERROR" ||
-    code === "ER_TOO_MANY_USER_CONNECTIONS" ||
-    errno === 1040 ||
-    errno === 1203
-  );
-}
+): boolean => matchesCode(code, errno, CONFIG_CODES, 1045, 1049);
+
+const isConnectionCapacityFailure = (
+  code: string | number | undefined,
+  errno?: number
+): boolean => matchesCode(code, errno, CAPACITY_CODES, 1040, 1203);
 
 function configurationFailure(
   cause: Error,
   context: DriverErrorContext,
   meta: VibORMErrorMeta
 ): ClientInitializationError {
-  return new ClientInitializationError(
-    "Database authentication or configuration failed",
-    { cause, meta, diagnostics: context.diagnostics }
-  );
+  return new ClientInitializationError("Database auth/config failed", {
+    cause,
+    meta,
+    diagnostics: context.diagnostics,
+  });
 }
 
-function withProviderFailureEvidence<T extends DriverFailure>(
-  error: unknown,
-  failure: T
-): T {
-  transferSuppressedFailureEvidence(error, failure);
-  return failure;
+function extractProviderInfo(error: unknown, context: DriverErrorContext) {
+  const cause = toError(error);
+  const rawMessage = getErrorMessage(cause);
+  const dbError = readDriverErrorShape(error);
+  const meta = buildMeta(dbError, context, rawMessage);
+  return { cause, rawMessage, dbError, meta };
+}
+
+function connectionError(
+  code: string | number | undefined,
+  cause: Error,
+  context: DriverErrorContext,
+  meta: VibORMErrorMeta,
+  message: string,
+  capacity = false
+): ConnectionError {
+  return new ConnectionError(
+    capacity ? "Connection capacity exhausted" : message,
+    {
+      cause,
+      diagnostics: context.diagnostics,
+      meta,
+      code: capacity
+        ? VibORMErrorCode.CONNECTION_CAPACITY
+        : code === "ETIMEDOUT"
+          ? VibORMErrorCode.CONNECTION_TIMEOUT
+          : VibORMErrorCode.CONNECTION_FAILED,
+    }
+  );
 }
 
 /**
@@ -438,10 +444,10 @@ function mapProviderError(
   error: unknown,
   context: DriverErrorContext
 ): DriverFailure {
-  const cause = toError(error);
-  const rawMessage = getErrorMessage(cause);
-  const dbError = readDriverErrorShape(error);
-  const meta = buildMeta(dbError, context, rawMessage);
+  const { cause, rawMessage, dbError, meta } = extractProviderInfo(
+    error,
+    context
+  );
   const stringErrno = dbError.stringErrno;
   const bunSqlState =
     context.driverName === "bun-sql" &&
@@ -452,116 +458,56 @@ function mapProviderError(
       : undefined;
   const code = bunSqlState ?? dbError.sqlstate ?? dbError.code;
   if (bunSqlState) meta.providerCode = bunSqlState;
-  if (isConfigurationFailure(code, dbError.errno))
-    return withProviderFailureEvidence(
-      error,
-      configurationFailure(cause, context, meta)
-    );
-  const lost =
-    code === undefined &&
-    context.dialect === "postgresql" &&
-    POSTGRES_CONNECTION_LOST_MESSAGES.has(rawMessage);
-  if (
-    lost ||
+  const errno = dbError.errno ?? parseMessageErrno(rawMessage);
+  const base = { cause, diagnostics: context.diagnostics, meta };
+  let failure: DriverFailure;
+  if (isConfigurationFailure(code, dbError.errno)) {
+    failure = configurationFailure(cause, context, meta);
+  } else if (
+    (code === undefined &&
+      context.dialect === "postgresql" &&
+      POSTGRES_CONNECTION_LOST_MESSAGES.has(rawMessage)) ||
     (typeof code === "string" && PROVIDER_CONNECTION_CODE_PATTERN.test(code))
   ) {
-    return withProviderFailureEvidence(
-      error,
-      new ConnectionError("Database connection failed", {
-        cause,
-        diagnostics: context.diagnostics,
-        meta,
-        code:
-          code === "ETIMEDOUT"
-            ? VibORMErrorCode.CONNECTION_TIMEOUT
-            : VibORMErrorCode.CONNECTION_FAILED,
-      })
-    );
-  }
-  const errno = dbError.errno ?? parseMessageErrno(rawMessage);
-  if (errno !== undefined && meta.providerErrno === undefined) {
-    meta.providerErrno = errno;
-  }
-
-  const diagnostics = context.diagnostics;
-  // SQLSTATEs and MySQL constants name the physical failure, independently of
-  // localized provider text. SQLite exposes these categories only in messages.
-  const capacity = isConnectionCapacityFailure(code, errno);
-  const schemaMismatch =
-    code === "42P01" ||
-    code === "42703" ||
-    code === "ER_NO_SUCH_TABLE" ||
-    code === "ER_BAD_FIELD_ERROR" ||
-    errno === 1146 ||
-    errno === 1054 ||
-    (context.dialect === "sqlite" &&
-      (rawMessage.includes("no such table:") ||
-        rawMessage.includes("no such column:") ||
-        rawMessage.includes("has no column named")));
-  const outOfRange =
-    code === "22003" ||
-    code === "ER_WARN_DATA_OUT_OF_RANGE" ||
-    code === "ER_DATA_OUT_OF_RANGE" ||
-    errno === 1264 ||
-    errno === 1690 ||
-    (context.dialect === "sqlite" && rawMessage.includes("integer overflow"));
-  if (capacity || schemaMismatch || outOfRange)
-    return withProviderFailureEvidence(
-      error,
-      capacity
-        ? new ConnectionError("Database connection capacity exhausted", {
-            cause,
-            diagnostics,
-            meta,
-            code: VibORMErrorCode.CONNECTION_CAPACITY,
-          })
-        : new QueryError(
-            schemaMismatch
-              ? "Database table or column does not exist"
-              : "Value exceeds the database numeric range",
-            {
-              cause,
-              diagnostics,
-              meta,
-              code: schemaMismatch
-                ? VibORMErrorCode.QUERY_SCHEMA_MISMATCH
-                : VibORMErrorCode.QUERY_OUT_OF_RANGE,
-            }
-          )
-    );
-  if (code === "57014" || code === "ER_LOCK_WAIT_TIMEOUT" || errno === 1205) {
-    return withProviderFailureEvidence(
-      error,
-      new QueryError("Query timed out", {
-        cause,
-        diagnostics,
-        meta,
-        code: VibORMErrorCode.QUERY_TIMEOUT,
-      })
-    );
-  }
-  const recognized = recognizeProviderFailure(
-    code,
-    errno,
-    rawMessage,
-    meta,
-    context
-  );
-  let failure: DriverFailure;
-  if (recognized) {
-    const [Failure, message, failureCode] = recognized;
-    failure = new Failure(message, {
+    failure = connectionError(
+      code,
       cause,
-      code: failureCode,
-      diagnostics,
+      context,
       meta,
-    });
+      "Database connection failed"
+    );
   } else {
-    failure = new QueryError("Query execution failed", {
-      cause,
-      diagnostics,
-      meta,
-    });
+    if (errno !== undefined && meta.providerErrno === undefined)
+      meta.providerErrno = errno;
+    const isStr = typeof code === "string";
+    const isSqlite = context.dialect === "sqlite";
+    if (isConnectionCapacityFailure(code, errno)) {
+      failure = connectionError(code, cause, context, meta, "", true);
+    } else {
+      const queryMatch = QUERY_FAILURES.find(
+        ([, , codes, errnos, sqlitePattern]) =>
+          (isStr && codes.has(code)) ||
+          (errno !== undefined && errnos.includes(errno)) ||
+          (isSqlite && sqlitePattern?.test(rawMessage) === true)
+      );
+      if (queryMatch) {
+        failure = new QueryError(queryMatch[0], {
+          ...base,
+          code: queryMatch[1],
+        });
+      } else {
+        const recognized = recognizeProviderFailure(
+          code,
+          errno,
+          rawMessage,
+          meta,
+          context
+        );
+        failure = recognized
+          ? new recognized[0](recognized[1], { ...base, code: recognized[2] })
+          : new QueryError("Query execution failed", base);
+      }
+    }
   }
   transferSuppressedFailureEvidence(error, failure);
   return failure;
@@ -582,16 +528,21 @@ function recognizeProviderFailure(
 ): FailureConstruction | undefined {
   if (
     (context.query?.includes(JUDGEMENT_MARKER) &&
-      isRefusal(code, errno, message)) ||
+      (message.includes(REFUSAL_SENTINEL) ||
+        errno === MYSQL_INVALID_JSON_PATH ||
+        code === "ER_INVALID_JSON_PATH")) ||
     (context.query?.includes(ASSERTION_MARKER) &&
-      isAssertionFailure(code, errno, message))
+      (code === POSTGRES_DIVISION_BY_ZERO ||
+        code === "ER_INVALID_JSON_TEXT_IN_PARAM" ||
+        errno === MYSQL_INVALID_JSON_TEXT ||
+        ASSERTION_MESSAGE_PATTERN.test(message)))
   ) {
     return ASSERTION_FAILURE;
   }
   const recognized =
     PROVIDER_FAILURES.find((row) => row[3].includes(code)) ??
     PROVIDER_FAILURES.find(
-      (row) => row[4].includes(errno) || row[5].includes(code)
+      (row) => row[4]?.includes(errno) || row[5]?.includes(code)
     );
   if (recognized) {
     if (recognized[7] && typeof code === "string" && code.startsWith("SQLITE_"))
@@ -620,96 +571,81 @@ export function normalizeDriverConnectionError(
     return attachExecutionContext(error, context);
   }
 
-  const cause = toError(error);
-  const rawMessage = getErrorMessage(cause);
-  const dbError = readDriverErrorShape(error);
-  const meta = buildMeta(dbError, context, rawMessage);
+  const { cause, rawMessage, dbError, meta } = extractProviderInfo(
+    error,
+    context
+  );
   const errno = dbError.errno ?? parseMessageErrno(rawMessage);
   if (errno !== undefined && meta.providerErrno === undefined) {
     meta.providerErrno = errno;
   }
   const code = dbError.sqlstate ?? dbError.code;
-  if (isConfigurationFailure(code, errno))
-    return withProviderFailureEvidence(
-      error,
-      configurationFailure(cause, context, meta)
-    );
-  return withProviderFailureEvidence(
-    error,
-    new ConnectionError(
-      isConnectionCapacityFailure(code, errno)
-        ? "Database connection capacity exhausted"
-        : message,
-      {
+  const failure: DriverFailure = isConfigurationFailure(code, errno)
+    ? configurationFailure(cause, context, meta)
+    : connectionError(
+        code,
         cause,
-        diagnostics: context.diagnostics,
+        context,
         meta,
-        code: isConnectionCapacityFailure(code, errno)
-          ? VibORMErrorCode.CONNECTION_CAPACITY
-          : code === "ETIMEDOUT"
-            ? VibORMErrorCode.CONNECTION_TIMEOUT
-            : VibORMErrorCode.CONNECTION_FAILED,
-      }
-    )
-  );
+        message,
+        isConnectionCapacityFailure(code, errno)
+      );
+  transferSuppressedFailureEvidence(error, failure);
+  return failure;
 }
+
+const safe = <T>(fn: () => T, fallback: T): T => {
+  try {
+    return fn();
+  } catch {
+    return fallback;
+  }
+};
 
 function isKnownVibORMError(error: unknown): error is VibORMError {
-  try {
-    return isVibORMError(error);
-  } catch {
-    return false;
-  }
+  return safe(() => isVibORMError(error), false);
 }
 
-function toError(error: unknown): Error {
-  try {
-    return error instanceof Error ? error : new Error("Unknown provider error");
-  } catch {
-    return new Error("Unknown provider error");
-  }
-}
+const toError = (error: unknown): Error =>
+  safe(() => (error instanceof Error ? error : undefined), undefined) ??
+  new Error(UNKNOWN_PROVIDER_ERROR);
 
-function getErrorMessage(error: Error): string {
-  try {
-    return typeof error.message === "string"
-      ? error.message
-      : "Unknown provider error";
-  } catch {
-    return "Unknown provider error";
-  }
-}
+const getErrorMessage = (error: Error): string =>
+  safe(
+    () =>
+      typeof error.message === "string"
+        ? error.message
+        : UNKNOWN_PROVIDER_ERROR,
+    UNKNOWN_PROVIDER_ERROR
+  );
+
+const isObjectLike = (value: unknown): value is object =>
+  value !== null && (typeof value === "object" || typeof value === "function");
+
+const SHAPE_STR_KEYS =
+  "constraint table column constraint_name table_name column_name sqlState sqlstate".split(
+    " "
+  );
+const SHAPE_SN_KEYS = ["code", "status", "statusCode"];
 
 function readDriverErrorShape(error: unknown): DriverErrorShape {
-  if ((typeof error !== "object" && typeof error !== "function") || !error) {
-    return {};
-  }
+  if (!isObjectLike(error)) return {};
   const body = readProperty(error, "body");
   const errno = readProperty(error, "errno");
-  return {
-    code: readStringOrNumber(error, "code"),
-    bodyCode:
-      body && (typeof body === "object" || typeof body === "function")
-        ? readStringOrNumber(body, "code")
-        : undefined,
+  const out: DriverErrorShape = {
+    bodyCode: isObjectLike(body) ? readStringOrNumber(body, "code") : undefined,
     errno: typeof errno === "number" ? errno : undefined,
     stringErrno: typeof errno === "string" ? errno : undefined,
-    constraint: readString(error, "constraint"),
-    table: readString(error, "table"),
-    column: readString(error, "column"),
-    constraint_name: readString(error, "constraint_name"),
-    table_name: readString(error, "table_name"),
-    column_name: readString(error, "column_name"),
-    sqlState: readString(error, "sqlState"),
-    sqlstate: readString(error, "sqlstate"),
-    status: readStringOrNumber(error, "status"),
-    statusCode: readStringOrNumber(error, "statusCode"),
   };
-}
-
-function readString(value: object, key: string): string | undefined {
-  const member = readProperty(value, key);
-  return typeof member === "string" ? member : undefined;
+  for (const key of SHAPE_STR_KEYS) {
+    const member = readProperty(error, key);
+    if (typeof member === "string") Reflect.set(out, key, member);
+  }
+  for (const key of SHAPE_SN_KEYS) {
+    const member = readStringOrNumber(error, key);
+    if (member !== undefined) Reflect.set(out, key, member);
+  }
+  return out;
 }
 
 function readStringOrNumber(
@@ -723,8 +659,8 @@ function readStringOrNumber(
 }
 
 function parseMessageErrno(message: string): number | undefined {
-  const match = MYSQL_ERRNO_IN_MESSAGE_PATTERN.exec(message);
-  return match?.[1] ? Number(match[1]) : undefined;
+  const m = MYSQL_ERRNO_IN_MESSAGE_PATTERN.exec(message)?.[1];
+  return m ? +m : undefined;
 }
 
 /**
@@ -742,27 +678,28 @@ function findSQLiteMessageFailure(
   return row;
 }
 
+const SQLITE_IDENT_SRC = String.raw`(?:"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)`;
+const SQLITE_PATH_SRC = `${SQLITE_IDENT_SRC}(?:\\s*\\.\\s*${SQLITE_IDENT_SRC})*`;
+const SQLITE_LIST_RE = new RegExp(
+  `^\\s*${SQLITE_PATH_SRC}(?:\\s*,\\s*${SQLITE_PATH_SRC})*\\s*$`
+);
+const SQLITE_PATH_RE = new RegExp(SQLITE_PATH_SRC, "g");
+const SQLITE_IDENT_RE = new RegExp(SQLITE_IDENT_SRC, "g");
+
 function attachSQLiteColumns(message: string, meta: VibORMErrorMeta): void {
   const match = SQLITE_CONSTRAINT_COLUMNS_PATTERN.exec(message);
-  if (!match?.[1]) return;
-  // Accept only an unambiguous identifier list. Quoted dots/commas are leaves,
-  // not separators; arbitrary constraint expressions never become column names.
-  const identifier = String.raw`(?:"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)`;
-  const path = `${identifier}(?:\\s*\\.\\s*${identifier})*`;
-  if (!new RegExp(`^\\s*${path}(?:\\s*,\\s*${path})*\\s*$`).test(match[1]))
-    return;
-  const paths = match[1].match(new RegExp(path, "g"));
+  if (!(match?.[1] && SQLITE_LIST_RE.test(match[1]))) return;
+  const paths = match[1].match(SQLITE_PATH_RE);
   if (!paths) return;
   const columns: string[] = [];
   const tables = new Set<string>();
   for (const qualified of paths) {
-    const parts = qualified.match(new RegExp(identifier, "g"));
+    const parts = qualified.match(SQLITE_IDENT_RE);
     if (!parts?.length) return;
     const names = parts.map((part) => {
-      if (part.startsWith('"')) return part.slice(1, -1).replaceAll('""', '"');
-      if (part.startsWith("`")) return part.slice(1, -1).replaceAll("``", "`");
-      if (part.startsWith("[")) return part.slice(1, -1);
-      return part;
+      const q = part[0];
+      if (q === '"' || q === "`") return part.slice(1, -1).replaceAll(q + q, q);
+      return q === "[" ? part.slice(1, -1) : part;
     });
     const column = names.pop();
     if (column === undefined) return;

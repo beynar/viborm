@@ -80,7 +80,7 @@ describe("fromObject", () => {
     };
 
     expect(() => v.fromObject(object, "create")).toThrow(
-      'fromObject path "create" did not match any entries in the source object'
+      'Path "create" unmatched in source'
     );
 
     try {
@@ -168,7 +168,7 @@ describe("fromObject", () => {
     };
 
     expect(() => v.fromObject(object, "profile.create")).toThrow(
-      'fromObject path "profile.create" did not match any entries in the source object'
+      'Path "profile.create" unmatched in source'
     );
   });
 

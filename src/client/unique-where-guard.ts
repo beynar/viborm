@@ -29,7 +29,7 @@ export function assertNonEmptyUniqueWhere(
     [
       {
         path: "where",
-        message: "whereUnique requires at least one unique discriminator.",
+        message: "whereUnique requires a unique key.",
       },
     ],
     { meta: { model } }

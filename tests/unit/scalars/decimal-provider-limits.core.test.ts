@@ -20,9 +20,9 @@ describe("decimal provider limits", () => {
   });
 
   it.each([
-    ["postgresql", 1001, 2, "maximum precision of 1000"],
-    ["mysql", 66, 2, "maximum precision of 65"],
-    ["sqlite", 19, 0, "maximum precision of 18"],
+    ["postgresql", 1001, 2, "max precision 1000"],
+    ["mysql", 66, 2, "max precision 65"],
+    ["sqlite", 19, 0, "max precision 18"],
   ] as const)("names the first %s refusal with its model and field", (dialect, precision, scale, expectedReason) => {
     const refusal = findDecimalProviderLimitRefusal(
       schemaWith(precision, scale),

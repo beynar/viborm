@@ -56,7 +56,7 @@ describe("Select Schema - Simple Model Runtime", () => {
   test("runtime: refuses a selection that names nothing", () => {
     for (const selection of [{}, { id: false }, { id: undefined }]) {
       expect(parse(schema, selection).issues?.[0]?.message).toBe(
-        "select needs at least one truthy value; leave it out to return the default row."
+        "select requires at least one truthy field."
       );
     }
   });
@@ -214,9 +214,7 @@ describe("Select Schema - _count: true shorthand", () => {
   test("runtime: a _count that counts no relation selects nothing", () => {
     expect(
       parse(postSchemas.select, { _count: true }).issues?.[0]?.message
-    ).toBe(
-      "select needs at least one truthy value; leave it out to return the default row."
-    );
+    ).toBe("select requires at least one truthy field.");
   });
 
   test("runtime: a model whose only relation is to-one expands to nothing", () => {

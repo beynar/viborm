@@ -204,7 +204,7 @@ describe("migration v1 compiler", () => {
       )
     ).toThrowError(
       expect.objectContaining({
-        message: expect.stringContaining("whitespace"),
+        message: expect.stringContaining("is empty"),
       })
     );
     expect(() =>
@@ -347,9 +347,7 @@ describe("migration v1 compiler", () => {
         undefined,
         new SqlAssembly()
       )
-    ).toThrow(
-      "runs CONCURRENTLY, which PostgreSQL refuses inside a transaction"
-    );
+    ).toThrow('uses CONCURRENTLY; requires "stepwise"');
     expect(() =>
       assertTransactionalBoundaryHonored(false, "transactional")
     ).toThrowError(
@@ -401,7 +399,7 @@ describe("migration v1 compiler", () => {
       "DROP INDEX CONCURRENTLY ix_account_email",
       'ALTER TABLE "events" DETACH PARTITION "events_2026" CONCURRENTLY',
     ]) {
-      expect(() => compile(statement)).toThrow("runs CONCURRENTLY");
+      expect(() => compile(statement)).toThrow("uses CONCURRENTLY");
     }
   });
 

@@ -30,7 +30,15 @@ import { discardAsyncValidationResult } from "../parse-failure";
 import type { InferInput, InferOutput, VibSchema } from "../types";
 import { isFunction, isRecord } from "../value-guards";
 import { limitFilterDepth } from "./filter-depth";
-import { createSchema, fail, ok, validateSchema } from "./helpers";
+import {
+  createSchema,
+  fail,
+  ok,
+  patchValidate,
+  runValidate,
+  validateSchema,
+  withWrapped,
+} from "./helpers";
 import { valueNodeOf } from "./parameter";
 
 // =============================================================================
@@ -117,13 +125,12 @@ export function scopeOperands<S extends VibSchema<any, any>>(
   schema: S,
   model: AnyModel
 ): S {
-  const standard = schema["~standard"] as {
-    validate: (value: unknown) => unknown;
-  };
-  const inner = standard.validate;
-  standard.validate = (value: unknown) =>
-    runInOperandScope(model, () => inner(value));
-  return limitFilterDepth(schema);
+  return limitFilterDepth(
+    patchValidate(
+      schema,
+      (inner) => (value) => runInOperandScope(model, () => inner(value))
+    )
+  );
 }
 
 /** The context for the model in scope, or `undefined` outside any filter. */
@@ -179,16 +186,14 @@ export interface ComparisonOperandSchema<
   readonly acceptsUndefined: boolean;
 }
 
-const CALLBACK_OUT_OF_SCOPE =
-  "A filter callback is only meaningful inside a model filter, where the model whose columns it names is known.";
+const CALLBACK_OUT_OF_SCOPE = "Filter callback needs model scope.";
 
-const RETURN_REFUSAL =
-  "A filter callback must return a field reference (ctx.fields.<field>) or an SQL fragment (ctx.sql`…`)";
+const RETURN_REFUSAL = "Callback must return field ref or Sql.";
 
 function describe(value: unknown): string {
   if (value === null) return "null";
   if (Array.isArray(value)) return "an array";
-  return `a value of type '${typeof value}'`;
+  return `type '${typeof value}'`;
 }
 
 function resolveCallback(
@@ -216,11 +221,9 @@ function resolveCallback(
   }
   if (isRecord(returned) && isFunction(returned.then)) {
     discardAsyncValidationResult(returned);
-    return fail(
-      `${RETURN_REFUSAL}; it returned a promise. Validation is synchronous, so a filter callback cannot be async.`
-    );
+    return fail(`${RETURN_REFUSAL}; got a promise (async unsupported).`);
   }
-  return fail(`${RETURN_REFUSAL}; it returned ${describe(returned)}.`);
+  return fail(`${RETURN_REFUSAL}; got ${describe(returned)}.`);
 }
 
 /**
@@ -233,6 +236,31 @@ function resolveCallback(
  * an aggregate over a group rather than a column of one row, and the string
  * predicates keep the narrower {@link fieldRefOr} (a reference, no fragment).
  */
+function operandSchema(
+  type: "comparison_operand" | "field_ref_or",
+  fieldType: ScalarType,
+  wrapped: VibSchema<any, any>,
+  full: boolean
+) {
+  return withWrapped(
+    createSchema<any, any>(type, (value) => {
+      const node = valueNodeOf(value);
+      if (node !== undefined) return ok(node);
+      if (full && isFunction(value)) {
+        return resolveCallback(
+          value as (ctx: AnyOperandCtx) => unknown,
+          fieldType
+        );
+      }
+      if (isFieldRef(value)) return checkRef(value, fieldType);
+      if (full && isSql(value)) return ok(value);
+      return validateSchema(wrapped, value);
+    }),
+    wrapped,
+    { fieldType }
+  );
+}
+
 export function comparisonOperand<
   TType extends ScalarType,
   TSchema extends VibSchema<any, any>,
@@ -241,39 +269,12 @@ export function comparisonOperand<
   fieldType: TType,
   wrapped: TSchema
 ): ComparisonOperandSchema<TType, TSchema, TCtx> {
-  const schema = createSchema<
-    | InferInput<TSchema>
-    | FieldRef<string, TType>
-    | Sql
-    | ((ctx: TCtx) => FieldRef<string, TType> | Sql),
-    InferOutput<TSchema> | FieldRef<string, TType> | Sql
-  >("comparison_operand", (value) => {
-    const node = valueNodeOf(value);
-    if (node !== undefined) return ok(node) as never;
-    if (isFunction(value)) {
-      return resolveCallback(
-        value as (ctx: AnyOperandCtx) => unknown,
-        fieldType
-      ) as never;
-    }
-    if (isFieldRef(value)) {
-      return checkRef(value, fieldType) as never;
-    }
-    if (isSql(value)) {
-      return ok(value) as never;
-    }
-    return validateSchema(wrapped, value) as never;
-  }) as ComparisonOperandSchema<TType, TSchema, TCtx>;
-
-  (schema as { fieldType: TType }).fieldType = fieldType;
-  (schema as { wrapped: TSchema }).wrapped = wrapped;
-  // Neither a reference, a fragment, nor a callback is ever a default;
-  // optionality is entirely the wrapped schema's business, so mirror it for the
-  // object validator's fast path.
-  (schema as { acceptsUndefined: boolean }).acceptsUndefined =
-    (wrapped as { acceptsUndefined?: boolean }).acceptsUndefined === true;
-
-  return schema;
+  return operandSchema(
+    "comparison_operand",
+    fieldType,
+    wrapped,
+    true
+  ) as ComparisonOperandSchema<TType, TSchema, TCtx>;
 }
 
 // =============================================================================
@@ -309,26 +310,12 @@ export function fieldRefOr<
   TType extends ScalarType,
   TSchema extends VibSchema<any, any>,
 >(fieldType: TType, wrapped: TSchema): FieldRefOrSchema<TType, TSchema> {
-  const schema = createSchema<
-    InferInput<TSchema> | FieldRef<string, TType>,
-    InferOutput<TSchema> | FieldRef<string, TType>
-  >("field_ref_or", (value) => {
-    const node = valueNodeOf(value);
-    if (node !== undefined) return ok(node) as never;
-    if (isFieldRef(value)) {
-      return checkRef(value, fieldType);
-    }
-    return validateSchema(wrapped, value) as never;
-  }) as FieldRefOrSchema<TType, TSchema>;
-
-  (schema as { fieldType: TType }).fieldType = fieldType;
-  (schema as { wrapped: TSchema }).wrapped = wrapped;
-  // A reference is never a default; optionality is entirely the wrapped
-  // schema's business, so mirror it for the object validator's fast path.
-  (schema as { acceptsUndefined: boolean }).acceptsUndefined =
-    (wrapped as { acceptsUndefined?: boolean }).acceptsUndefined === true;
-
-  return schema;
+  return operandSchema(
+    "field_ref_or",
+    fieldType,
+    wrapped,
+    false
+  ) as FieldRefOrSchema<TType, TSchema>;
 }
 
 // =============================================================================
@@ -356,38 +343,23 @@ function closeOperands<TSchema extends VibSchema<any, any>>(
   where: string,
   fragments: boolean
 ): NoFieldRefSchema<TSchema> {
-  const standard = wrapped["~standard"];
-  const captured = {
-    "~standard": {
-      version: standard.version,
-      vendor: standard.vendor,
-      validate: standard.validate,
-    },
+  const validate = wrapped["~standard"].validate;
+  const rejectOpaque = (value: unknown) => {
+    const found = findOpaqueOperand(value, fragments);
+    return found ? fail(`${found} is not supported in ${where}.`) : undefined;
   };
   const schema = createSchema<InferInput<TSchema>, InferOutput<TSchema>>(
     "no_field_ref",
     (value) => {
-      const inputOperand = findOpaqueOperand(value, fragments);
-      if (inputOperand)
-        return fail(`${inputOperand} is not supported in ${where}.`);
-      const result = validateSchema(captured, value);
+      const pre = rejectOpaque(value);
+      if (pre) return pre;
+      const result = runValidate(validate, value);
       if (result.issues) return result as never;
-      const found = findOpaqueOperand(
-        (result as { value: unknown }).value,
-        fragments
-      );
-      if (found) {
-        return fail(`${found} is not supported in ${where}.`);
-      }
-      return result as never;
+      return (rejectOpaque(result.value) ?? result) as never;
     }
   ) as NoFieldRefSchema<TSchema>;
 
-  (schema as { wrapped: TSchema }).wrapped = wrapped;
-  (schema as { acceptsUndefined: boolean }).acceptsUndefined =
-    (wrapped as { acceptsUndefined?: boolean }).acceptsUndefined ?? false;
-
-  return schema;
+  return withWrapped(schema, wrapped);
 }
 
 /**
@@ -492,12 +464,12 @@ function checkRef(ref: AnyFieldRef, fieldType: ScalarType) {
   const payload = fieldRefPayload(ref);
   if (payload.list) {
     return fail(
-      `Field reference '${payload.model}.${payload.field}' is a list field; list fields cannot be used as a comparison operand.`
+      `Field reference '${payload.model}.${payload.field}' cannot be a list.`
     );
   }
   if (payload.type !== fieldType) {
     return fail(
-      `Field reference '${payload.model}.${payload.field}' is of type '${payload.type}', but a '${fieldType}' operand is required here.`
+      `Field reference '${payload.model}.${payload.field}' has type '${payload.type}', expected '${fieldType}'.`
     );
   }
   return ok(ref) as never;

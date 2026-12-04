@@ -7,7 +7,7 @@ import type {
   VibSchema,
 } from "../types";
 import { isBoolean, isNumber, isRecord, isString } from "../value-guards";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema, frozenFail, ok } from "./helpers";
 
 // =============================================================================
 // JSON Schema
@@ -58,11 +58,9 @@ export interface JsonSchema<TInput = JsonInput, TOutput = JsonValue>
 }
 
 // Pre-computed errors for fast path
-const NOT_JSON_ERROR = Object.freeze({
-  issues: Object.freeze([
-    Object.freeze({ message: "Expected JSON-compatible value" }),
-  ]),
-});
+const NOT_JSON_ERROR = /* @__PURE__ */ frozenFail(
+  "Expected JSON-compatible value"
+);
 
 /**
  * Check if a value is JSON-compatible (can be serialized without loss).

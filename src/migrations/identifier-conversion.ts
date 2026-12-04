@@ -325,7 +325,7 @@ export function identifierConversionChecks(
   const domain = idDomainOf(model, field, index);
   if (domain === undefined || !isCompactIdFormat(domain.format)) {
     throw new MigrationError(
-      `'${getTableName(model)}.${getColumnName(model, field)}' has no compactly stored identifier domain, so it has no text conversion to check: only uuid, uuidv7, ulid and ksuid change storage.`,
+      `'${getTableName(model)}.${getColumnName(model, field)}' has no compact identifier domain (uuid/uuidv7/ulid/ksuid).`,
       VibORMErrorCode.INVALID_INPUT
     );
   }
@@ -402,7 +402,7 @@ export function postgresTextToUuidGuard(
     "DO $viborm$ DECLARE invalid bigint; BEGIN " +
     `SELECT count(*) INTO invalid FROM ${qualifiedTable} WHERE ${quotedColumn} IS NOT NULL AND ${quotedColumn} !~ ${literal(PATTERNS.uuid.regex)}; ` +
     "IF invalid > 0 THEN RAISE EXCEPTION " +
-    `${literal(`VibORM: % row(s) of ${marker} are not canonical uuid text, so this conversion would abort on them. A prefixed identifier is one of the shapes that fails here: only the payload is stored, and no generated statement strips a prefix. Convert the rows yourself — add the uuid column, write the payloads into it, drop the old column and rename — or keep the column as it is with a text-family native type, which validates the domain without changing storage.`)}, invalid; ` +
+    `${literal(`VibORM: % row(s) of ${marker} are not canonical uuid text (prefixed IDs unsupported); convert manually or keep a text native type.`)}, invalid; ` +
     "END IF; END $viborm$"
   );
 }

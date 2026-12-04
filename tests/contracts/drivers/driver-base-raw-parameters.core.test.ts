@@ -26,7 +26,7 @@ import { describe, expect, test } from "vitest";
 const rawContext = { model: "$raw", operation: "$executeRaw" };
 const unnamedRawContext = { model: "$raw" };
 
-const REFUSED_ARRAY = /received raw array parameter 0/;
+const REFUSED_ARRAY = /received unsupported raw array at parameter 0/;
 const UNNAMED_OPERATION = /^Operation "statement" received/;
 
 /** A structural copy of one built-in prototype, member for member. */

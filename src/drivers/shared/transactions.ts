@@ -5,7 +5,7 @@ export function nestedTransactionDispatchError(
   driverName: string
 ): TransactionError {
   return new TransactionError(
-    `Driver "${driverName}" received nested provider state outside TransactionBoundDriver.`,
+    `Driver "${driverName}": nested state outside tx.`,
     { meta: { driver: driverName, method: "$transaction" } }
   );
 }
@@ -14,7 +14,7 @@ export function unsupportedCallbackTransactionError(
   driverName: string
 ): TransactionError {
   return new TransactionError(
-    `Driver "${driverName}" does not support callback transactions.`,
+    `Driver "${driverName}" lacks callback transactions.`,
     { meta: { driver: driverName, method: "$transaction(callback)" } }
   );
 }
@@ -59,21 +59,28 @@ export async function runProviderManagedTransaction<T, TTransaction>(
   let callbackPromise: Promise<T> | undefined;
   let closeAttempted = false;
   const capturedCloseFailures: unknown[] = [];
-  const closeBeforeCallbackDrain = async () => {
-    closeAttempted = true;
-    try {
-      await lifecycle.close();
-    } catch (error) {
-      capturedCloseFailures.push(error);
+  const drainPending = async (): Promise<boolean> => {
+    const pending =
+      callbackPromise !== undefined &&
+      readCallbackOutcome().status === "pending";
+    if (callbackPromise && pending) {
+      closeAttempted = true;
+      try {
+        await lifecycle.close();
+      } catch (error) {
+        capturedCloseFailures.push(error);
+      }
+      await callbackPromise.catch(() => undefined);
     }
+    return pending;
   };
+  const contractError = (reason: string) =>
+    new ProviderTransactionContractError(`Transaction provider ${reason}.`);
   try {
     await lifecycle.run((tx) => {
       callbackCallCount++;
       if (callbackCallCount > 1) {
-        throw new ProviderTransactionContractError(
-          "Transaction provider invoked the transaction callback more than once."
-        );
+        throw contractError("invoked callback more than once");
       }
       callbackPromise = (async () => {
         try {
@@ -90,13 +97,7 @@ export async function runProviderManagedTransaction<T, TTransaction>(
       return callbackPromise;
     });
   } catch (error) {
-    const providerSettledBeforeCallback =
-      callbackPromise !== undefined &&
-      readCallbackOutcome().status === "pending";
-    if (callbackPromise && providerSettledBeforeCallback) {
-      await closeBeforeCallbackDrain();
-      await callbackPromise.catch(() => undefined);
-    }
+    const providerSettledBeforeCallback = await drainPending();
     const settledOutcome = readCallbackOutcome();
     if (
       settledOutcome.status === "rejected" &&
@@ -109,11 +110,7 @@ export async function runProviderManagedTransaction<T, TTransaction>(
       settledOutcome.status === "rejected" ? settledOutcome.error : error;
     const cleanupFailures: unknown[] = [];
     if (providerSettledBeforeCallback) {
-      cleanupFailures.push(
-        new ProviderTransactionContractError(
-          "Transaction provider settled before the transaction callback settled."
-        )
-      );
+      cleanupFailures.push(contractError("settled before callback"));
     }
     if (
       settledOutcome.status === "rejected" &&
@@ -128,36 +125,23 @@ export async function runProviderManagedTransaction<T, TTransaction>(
     if (!closeAttempted) cleanupSteps.push(lifecycle.close);
     return throwAfterCleanup(primaryFailure, cleanupSteps);
   }
-  const providerSettledBeforeCallback =
-    callbackPromise !== undefined && readCallbackOutcome().status === "pending";
-  if (callbackPromise && providerSettledBeforeCallback) {
-    await closeBeforeCallbackDrain();
-    await callbackPromise.catch(() => undefined);
-  }
+  const providerSettledBeforeCallback = await drainPending();
   const settledOutcome = readCallbackOutcome();
   const contractFailures: TransactionError[] = [];
   if (callbackCallCount !== 1) {
     contractFailures.push(
-      new ProviderTransactionContractError(
+      contractError(
         callbackCallCount === 0
-          ? "Transaction provider completed without invoking the transaction callback."
-          : "Transaction provider invoked the transaction callback more than once."
+          ? "completed without invoking callback"
+          : "invoked callback more than once"
       )
     );
   }
   if (providerSettledBeforeCallback) {
-    contractFailures.push(
-      new ProviderTransactionContractError(
-        "Transaction provider completed before the transaction callback settled."
-      )
-    );
+    contractFailures.push(contractError("completed before callback settled"));
   }
   if (settledOutcome.status === "rejected") {
-    contractFailures.push(
-      new ProviderTransactionContractError(
-        "Transaction provider resolved after the transaction callback rejected."
-      )
-    );
+    contractFailures.push(contractError("resolved after callback rejected"));
   }
   if (contractFailures.length > 0) {
     const primaryFailure =
@@ -173,9 +157,7 @@ export async function runProviderManagedTransaction<T, TTransaction>(
   }
   if (settledOutcome.status !== "fulfilled") {
     return throwAfterCleanup(
-      new ProviderTransactionContractError(
-        "Transaction callback outcome was not recorded."
-      ),
+      new ProviderTransactionContractError("Callback outcome not recorded."),
       [lifecycle.close]
     );
   }
@@ -187,6 +169,10 @@ export async function runProviderManagedTransaction<T, TTransaction>(
 export async function runTransactionLifecycle<T>(
   lifecycle: TransactionLifecycle<T>
 ): Promise<T> {
+  const rollbackCleanup = () =>
+    lifecycle.close
+      ? [lifecycle.rollback, lifecycle.close]
+      : [lifecycle.rollback];
   try {
     await lifecycle.begin();
   } catch (error) {
@@ -197,9 +183,7 @@ export async function runTransactionLifecycle<T>(
   try {
     result = await lifecycle.callback();
   } catch (error) {
-    const cleanup = [lifecycle.rollback];
-    if (lifecycle.close) cleanup.push(lifecycle.close);
-    return throwAfterCleanup(error, cleanup);
+    return throwAfterCleanup(error, rollbackCleanup());
   }
 
   lifecycle.phases?.readyToCommit();
@@ -207,9 +191,7 @@ export async function runTransactionLifecycle<T>(
   try {
     await lifecycle.commit();
   } catch (error) {
-    const cleanup = [lifecycle.rollback];
-    if (lifecycle.close) cleanup.push(lifecycle.close);
-    return throwAfterCleanup(error, cleanup);
+    return throwAfterCleanup(error, rollbackCleanup());
   }
 
   lifecycle.phases?.committed();
@@ -224,24 +206,22 @@ export const runSavepoint = async <T>(
 ): Promise<T> => {
   const savepointName = `sp_${crypto.randomUUID().replace(/-/g, "")}`;
   await executeStatement(`SAVEPOINT ${savepointName}`);
+  const cleanup = [
+    () => executeStatement(`ROLLBACK TO SAVEPOINT ${savepointName}`),
+    () => executeStatement(`RELEASE SAVEPOINT ${savepointName}`),
+  ];
 
   let result: T;
   try {
     result = await fn();
   } catch (error) {
-    return throwAfterCleanup(error, [
-      () => executeStatement(`ROLLBACK TO SAVEPOINT ${savepointName}`),
-      () => executeStatement(`RELEASE SAVEPOINT ${savepointName}`),
-    ]);
+    return throwAfterCleanup(error, cleanup);
   }
 
   try {
     await executeStatement(`RELEASE SAVEPOINT ${savepointName}`);
   } catch (error) {
-    return throwAfterCleanup(error, [
-      () => executeStatement(`ROLLBACK TO SAVEPOINT ${savepointName}`),
-      () => executeStatement(`RELEASE SAVEPOINT ${savepointName}`),
-    ]);
+    return throwAfterCleanup(error, cleanup);
   }
   return result;
 };

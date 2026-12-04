@@ -10,9 +10,7 @@ describe("retainWriteOutcomeFailure", () => {
     expect(failure).toBeInstanceOf(AggregateError);
     expect(failure.errors).toEqual([primary, outcome]);
     expect(failure.cause).toBe(primary);
-    expect(failure.message).toBe(
-      "Query execution and write-outcome publication both failed."
-    );
+    expect(failure.message).toBe("Query and write-outcome publication failed.");
   });
 
   test("flattens an aggregate of listener failures and takes a caller message", () => {

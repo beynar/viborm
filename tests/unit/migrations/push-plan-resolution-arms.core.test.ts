@@ -174,7 +174,7 @@ describe("push plan resolution arms", () => {
       })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-      message: expect.stringContaining("invalid resolution result"),
+      message: expect.stringContaining("Invalid resolution "),
     });
   });
 
@@ -189,7 +189,7 @@ describe("push plan resolution arms", () => {
   }) => {
     await expect(planAmbiguity({ resolutions })).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CONSENT_MISMATCH,
-      message: expect.stringContaining("different set of resolutions"),
+      message: expect.stringContaining("different resolutions"),
     });
   });
 
@@ -209,7 +209,7 @@ describe("push plan resolution arms", () => {
       })
     ).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_CONSENT_MISMATCH,
-      message: expect.stringContaining("invalid for the locked request"),
+      message: expect.stringContaining("invalid for locked request"),
     });
   });
 });

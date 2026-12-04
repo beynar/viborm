@@ -33,7 +33,7 @@ describe("comparison operands", () => {
   test("refuses callbacks outside a model scope", () => {
     const result = parse(operand, (context: unknown) => context);
 
-    expect(result.issues?.[0]?.message).toContain("only meaningful inside");
+    expect(result.issues?.[0]?.message).toContain("model scope");
   });
 
   test("resolves reference and SQL callbacks in the active model scope", () => {
@@ -101,8 +101,8 @@ describe("comparison operands", () => {
 
     expect(thrownError.issues?.[0]?.message).toContain("callback exploded");
     expect(thrownValue.issues?.[0]?.message).toContain("callback refused");
-    expect(promised.issues?.[0]?.message).toContain("cannot be async");
-    expect(rejected.issues?.[0]?.message).toContain("cannot be async");
+    expect(promised.issues?.[0]?.message).toContain("async unsupported");
+    expect(rejected.issues?.[0]?.message).toContain("async unsupported");
     // The test runner also fails on any unhandled rejection after refusal.
     await new Promise((resolve) => setImmediate(resolve));
 
@@ -117,9 +117,9 @@ describe("comparison operands", () => {
   test("refuses list and mismatched field references", () => {
     expect(
       parse(operand, fieldRef("int", true)).issues?.[0]?.message
-    ).toContain("list fields");
+    ).toContain("cannot be a list");
     expect(parse(operand, fieldRef("string")).issues?.[0]?.message).toContain(
-      "a 'int' operand"
+      "expected 'int'"
     );
   });
 

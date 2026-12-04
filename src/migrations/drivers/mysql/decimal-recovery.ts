@@ -14,28 +14,11 @@ const RESERVED_NAME = /^viborm_decimal_([sl])_(\d+)_(\d+)$/;
 const CATALOG_CHARACTER_SET_INTRODUCER = /^_[a-zA-Z0-9]+(?=')/;
 const WHITESPACE = /\s/;
 
-const CONSTRAINTS_QUERY = `
-SELECT
-  tc.TABLE_NAME,
-  tc.CONSTRAINT_NAME,
-  tc.ENFORCED,
-  cc.CHECK_CLAUSE
-FROM information_schema.TABLE_CONSTRAINTS tc
-JOIN information_schema.CHECK_CONSTRAINTS cc
-  ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
-  AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
-WHERE tc.CONSTRAINT_SCHEMA = ?
-  AND tc.CONSTRAINT_TYPE = 'CHECK'
-  AND LEFT(tc.CONSTRAINT_NAME, 15) = ?
-ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME
-`;
+const CONSTRAINTS_QUERY =
+  "SELECT tc.TABLE_NAME, tc.CONSTRAINT_NAME, tc.ENFORCED, cc.CHECK_CLAUSE FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME WHERE tc.CONSTRAINT_SCHEMA = ? AND tc.CONSTRAINT_TYPE = 'CHECK' AND LEFT(tc.CONSTRAINT_NAME, 15) = ? ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME";
 
-const COLUMNS_QUERY = `
-SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_COMMENT
-FROM information_schema.COLUMNS
-WHERE TABLE_SCHEMA = ?
-ORDER BY TABLE_NAME, ORDINAL_POSITION
-`;
+const COLUMNS_QUERY =
+  "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION";
 
 interface ConstraintRow {
   readonly TABLE_NAME: unknown;
@@ -68,8 +51,7 @@ function refuseReservedConstraint(
   reason: string
 ): never {
   throw new MigrationError(
-    `The MySQL CHECK constraint "${constraintName}" on table "${tableName}" uses VibORM's reserved decimal-conversion namespace but ${reason}. ` +
-      "Migration work is refused before any cleanup or schema effect; rename the user-owned constraint, or restore the exact interrupted VibORM conversion proof and run the command again.",
+    `MySQL CHECK "${constraintName}" on "${tableName}" invalid reserved decimal proof: ${reason}.`,
     VibORMErrorCode.MIGRATION_INVALID_STATE,
     {
       meta: {

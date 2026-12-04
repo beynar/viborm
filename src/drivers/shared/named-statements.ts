@@ -135,7 +135,7 @@ export class NamedStatements {
     if (this.#refused.size >= SEEN_MAX || this.#refused.has(text)) return;
     this.#refused.add(text);
     console.warn(
-      `VibORM (${this.#driver}): named: true, but all namedStatements.max (${this.#max}) names are given; sent unnamed: ${text.slice(0, 160)}`
+      `VibORM (${this.#driver}): namedStatements.max (${this.#max}) reached; sent unnamed: ${text.slice(0, 160)}`
     );
   }
 
@@ -189,7 +189,7 @@ export const namedStatements = (
       : option !== true && option !== "explicit"
   )
     throw new ClientInitializationError(
-      `Driver "${driver}": namedStatements must be true, "explicit" or { max, auto? }, max a positive integer.`,
+      `Driver "${driver}": invalid namedStatements.`,
       { meta: { driver, operation: "configuration" } }
     );
   return new NamedStatements(driver, option);

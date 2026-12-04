@@ -345,7 +345,7 @@ describe("private adapter seam", () => {
   test("a detached public adapter surface has no internal seam", () => {
     const detached = { ...new PostgresAdapter() };
     expect(() => getAdapterInternals(detached)).toThrow(
-      "must extend a VibORM dialect adapter"
+      "must extend VibORM dialect adapter"
     );
   });
 

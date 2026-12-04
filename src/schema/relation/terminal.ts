@@ -7,8 +7,8 @@
 // which endpoint owns the foreign key, does the pair exist — belong to the
 // full-schema relation resolver and are deliberately absent.
 
-import { ValidationError } from "@errors";
 import { isValidSchemaIdentifier } from "../identifier";
+import { refuseBuilder } from "../scalars/common";
 import type {
   JunctionReferentialAction,
   JunctionSideActions,
@@ -19,22 +19,13 @@ import type {
 /** The builder label carried by every construction-time refusal. */
 export type RelationBuilder = "s.toOne" | "s.toMany" | "s.model";
 
-/**
- * The one construction-time refusal. Structural input the factories and
- * modifiers can judge on their own never reaches the schema resolver as a
- * `SchemaValidationIssue`; it fails here, at the call the author wrote.
- */
 export function refuseRelationInput(
   builder: RelationBuilder,
   path: string,
   message: string,
   cause?: Error
 ): never {
-  throw new ValidationError(
-    { kind: "schema-builder", builder, path },
-    [{ path, message }],
-    cause === undefined ? undefined : { cause }
-  );
+  refuseBuilder(builder, path, message, cause);
 }
 
 // =============================================================================
@@ -91,35 +82,18 @@ export function readCallerProperty(
     refuseRelationInput(
       builder,
       path,
-      `Could not read relation input '${path}'`,
-      normalizeThrown(
-        thrown,
-        `Reading relation input '${path}' threw a non-Error value`
-      )
+      `Could not read '${path}'`,
+      normalizeThrown(thrown, `Reading '${path}' threw non-Error`)
     );
   }
 }
 
-// =============================================================================
-// MODIFIER TOKENS
-// =============================================================================
-
-/**
- * A relation name is a non-empty PAIRING LABEL, not a SQL identifier: an
- * explicit `.through(...)` lets `"Post tags/v2"` name a pair without pretending
- * the label is a database name.
- */
 export function normalizeRelationName(
   builder: RelationBuilder,
   name: unknown
 ): string {
-  if (typeof name !== "string" || name.length === 0) {
-    refuseRelationInput(
-      builder,
-      "name",
-      "A relation name must be a non-empty string"
-    );
-  }
+  if (typeof name !== "string" || !name)
+    refuseRelationInput(builder, "name", "Relation name required");
   return name;
 }
 
@@ -135,14 +109,9 @@ export function normalizeReferentialAction(
   ) {
     return action;
   }
-  refuseRelationInput(
-    "s.toOne",
-    path,
-    "A referential action must be one of 'cascade', 'setNull', 'restrict' or 'noAction'"
-  );
+  refuseRelationInput("s.toOne", path, "Invalid referential action");
 }
 
-/** Junction actions exclude `setNull` at the type level and here. */
 function normalizeJunctionAction(
   path: string,
   action: unknown
@@ -150,22 +119,9 @@ function normalizeJunctionAction(
   if (action === "cascade" || action === "restrict" || action === "noAction") {
     return action;
   }
-  refuseRelationInput(
-    "s.toMany",
-    path,
-    "A junction referential action must be one of 'cascade', 'restrict' or 'noAction'; 'setNull' cannot null a membership-key member"
-  );
+  refuseRelationInput("s.toMany", path, "Invalid junction action");
 }
 
-/**
- * The ONE normalization of a junction action declaration. A bare action is the
- * symmetric shorthand and becomes the same pair a `{ source, target }` map
- * spells, so trusted state holds one form and no consumer asks which spelling
- * declared it. The map names both sides and nothing else: an omitted side
- * would silently keep a default the author never chose. Every object is read
- * as a map, so an array or a class instance is told what a map must be rather
- * than which actions exist.
- */
 export function normalizeJunctionActions(
   path: "onDelete" | "onUpdate",
   declared: unknown
@@ -183,7 +139,7 @@ export function normalizeJunctionActions(
     refuseRelationInput(
       "s.toMany",
       path,
-      `A junction '${path}' map is a plain record naming exactly 'source' (the foreign key to the declaring model) and 'target' (the foreign key to its target model)`
+      `'${path}' must be { source, target }`
     );
   }
   const side = (name: "source" | "target"): JunctionReferentialAction =>
@@ -194,39 +150,22 @@ export function normalizeJunctionActions(
   return Object.freeze({ source: side("source"), target: side("target") });
 }
 
-/** One junction table name or side naming token. */
 export function normalizeJunctionToken(path: string, token: unknown): string {
-  if (!isValidSchemaIdentifier(token)) {
-    refuseRelationInput(
-      "s.toMany",
-      path,
-      `Junction '${path}' must be a valid schema identifier`
-    );
-  }
+  if (!isValidSchemaIdentifier(token))
+    refuseRelationInput("s.toMany", path, `Invalid '${path}' identifier`);
   return token;
 }
 
-/** A non-empty foreign-key tuple whose members are distinct. */
 export function normalizeFieldTuple(
   builder: RelationBuilder,
   path: string,
   fields: readonly string[]
 ): NonEmptyFieldTuple {
   const [head, ...rest] = fields;
-  if (head === undefined) {
-    refuseRelationInput(
-      builder,
-      path,
-      `'${path}' requires at least one field key`
-    );
-  }
-  if (new Set(fields).size !== fields.length) {
-    refuseRelationInput(
-      builder,
-      path,
-      `'${path}' cannot repeat a field key in one foreign-key tuple`
-    );
-  }
+  if (head === undefined)
+    refuseRelationInput(builder, path, `'${path}' requires a field`);
+  if (new Set(fields).size !== fields.length)
+    refuseRelationInput(builder, path, `'${path}' has duplicate field`);
   return [head, ...rest];
 }
 
@@ -234,24 +173,8 @@ export function normalizeFieldTuple(
 // TARGET SETTLEMENT
 // =============================================================================
 
-type SettledTarget =
-  | { readonly settled: "value"; readonly value: unknown }
-  | { readonly settled: "error"; readonly error: Error };
+type SettledTarget = readonly [1, unknown] | readonly [0, Error];
 
-/**
- * The declaration-lifetime target cell.
- *
- * A raw getter stays lazy, but it is invoked at most ONCE per target: the first
- * resolution settles its return or one normalized `Error`, and every later
- * consumer — including a second schema graph reusing the same immutable
- * terminal — observes that same outcome. A resolver-local cache alone would let
- * a stateful getter give validation, migrations and the query engine different
- * declaration truth.
- *
- * Only settled outcomes live here. The resolver decides whether a return is a
- * registered model and attaches its own model/field path to any issue, so
- * contextual diagnostics are never cached on the shared terminal.
- */
 export function createTargetSettlement(
   readGetter: (variantKey: string | undefined) => unknown
 ): (variantKey?: string) => unknown {
@@ -263,8 +186,8 @@ export function createTargetSettlement(
       cell = settleTargetOnce(readGetter, variantKey);
       cells.set(cellKey, cell);
     }
-    if (cell.settled === "value") return cell.value;
-    throw cell.error;
+    if (cell[0] === 1) return cell[1];
+    throw cell[1];
   };
 }
 
@@ -272,31 +195,13 @@ function settleTargetOnce(
   readGetter: (variantKey: string | undefined) => unknown,
   variantKey: string | undefined
 ): SettledTarget {
-  // READING the getter cannot fail: every `readGetter` handed to
-  // {@link createTargetSettlement} is one property read over frozen
-  // declaration state. INVOKING it can, and that is the one `try` below.
   const getter = readGetter(variantKey);
-  // The read still may not produce one: a variant asked without a key or with
-  // an unknown one has no entry, and a forged state can carry a non-function
-  // target where the factories admit only a getter. Settling that as a failure
-  // is what keeps every later consumer from re-reading a target that can never
-  // resolve — and from reading `undefined` as a resolved one.
-  if (typeof getter !== "function") {
-    return {
-      settled: "error",
-      error: new Error("Relation target getter is not a function"),
-    };
-  }
+  if (typeof getter !== "function")
+    return [0, new Error("Relation target must be a function")];
   try {
-    return { settled: "value", value: getter() };
+    return [1, getter()];
   } catch (thrown) {
-    return {
-      settled: "error",
-      error: normalizeThrown(
-        thrown,
-        "Relation target getter threw a non-Error value"
-      ),
-    };
+    return [0, normalizeThrown(thrown, "Relation target threw")];
   }
 }
 

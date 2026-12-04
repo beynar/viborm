@@ -639,7 +639,7 @@ describe("coverage low value", () => {
       driver.introspect((sql, params) => execution._executeRaw(sql, params))
     ).rejects.toMatchObject({
       code: VibORMErrorCode.FEATURE_NOT_SUPPORTED,
-      message: expect.stringContaining("2 such constraints"),
+      message: expect.stringContaining("2 total"),
     });
   });
 });

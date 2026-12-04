@@ -177,23 +177,6 @@ export type UniqueScalarMap<T extends ModelShape> = {
  * no consumer has to ask which family a member belongs to. Scalars keep
  * `state.type`, so the two brands cannot collide.
  */
-function isRelation(value: unknown): value is AnyRelation {
-  if (
-    (typeof value !== "object" || value === null) &&
-    typeof value !== "function"
-  ) {
-    return false;
-  }
-  const internal = Reflect.get(value, "~");
-  if (typeof internal !== "object" || internal === null) return false;
-  const state = Reflect.get(internal, "state");
-  return (
-    typeof state === "object" &&
-    state !== null &&
-    Reflect.get(state, "kind") === "relation"
-  );
-}
-
 const SCALAR_TYPES = new Set<string>([
   "string",
   "int",
@@ -211,81 +194,59 @@ const SCALAR_TYPES = new Set<string>([
   "enum",
 ]);
 
-function isScalar(value: unknown): value is Scalar {
+function internalState(value: unknown): object | undefined {
   if (
     (typeof value !== "object" || value === null) &&
     typeof value !== "function"
-  ) {
-    return false;
-  }
+  )
+    return undefined;
   const internal = Reflect.get(value, "~");
-  if (typeof internal !== "object" || internal === null) return false;
+  if (typeof internal !== "object" || internal === null) return undefined;
   const state = Reflect.get(internal, "state");
-  if (typeof state !== "object" || state === null) return false;
+  return typeof state === "object" && state !== null ? state : undefined;
+}
+
+function isScalar(value: unknown, state: object): value is Scalar {
   const type = Reflect.get(state, "type");
   return typeof type === "string" && SCALAR_TYPES.has(type);
 }
 
-/**
- * The classified member maps are a PROJECTION of the shape: every member an
- * extractor recognizes appears in the map that claims it, under the key the
- * shape gave it. A shape key comes from the caller — a hand-written literal, a
- * generated schema, a JSON document's field name — so it can be any string, and
- * assigning into an ordinary object would lose a `__proto__` member to
- * `Object.prototype`'s setter. These maps come from `emptyRecord` and stay
- * private until complete: their null prototype makes every assignment an own
- * data entry, including `__proto__`, without defining a descriptor per member.
- *
- * Whether such a key is a LEGAL identifier is a separate question with a
- * separate owner (`isValidSchemaIdentifier`, enforced at hydration and by the
- * document reader). Keeping the member is what lets that owner name it.
- */
-export const extractScalarMap = <T extends ModelShape>(fields: T) => {
-  const scalars = emptyRecord<Scalar>();
-  for (const [key, value] of Object.entries(fields)) {
-    if (isScalar(value)) {
-      scalars[key] = value;
-    }
-  }
-  return scalars as ScalarMap<T>;
-};
+function isRelation(value: unknown, state: object): value is AnyRelation {
+  return Reflect.get(state, "kind") === "relation";
+}
 
-/**
- * The `s.model(...)` member-classification boundary for relations.
- *
- * It gains exactly ONE refusal: a transient references stage — a chain that
- * started `.fields(...)` and never received `.references(...)` — is rejected
- * loudly rather than silently dropped, because that member declares a foreign
- * key the schema would then never have. Every other unrecognized member keeps
- * its existing silent-drop behavior; widening that is a separate decision.
- */
-export const extractRelationMap = <T extends ModelShape>(fields: T) => {
+/** Classify a model shape into its scalar, relation, and unique-scalar maps in one pass. */
+export const classifyShape = <T extends ModelShape>(fields: T) => {
+  const scalars = emptyRecord<Scalar>();
   const relations = emptyRecord<AnyRelation>();
+  const uniques = emptyRecord<Scalar>();
   for (const [key, value] of Object.entries(fields)) {
-    if (isRelation(value)) {
-      relations[key] = value;
-    } else if (isReferencesStage(value)) {
+    const state = internalState(value);
+    if (state !== undefined) {
+      if (isScalar(value, state)) {
+        scalars[key] = value;
+        if (value["~"].state.isUnique || value["~"].state.isId)
+          uniques[key] = value;
+        continue;
+      }
+      if (isRelation(value, state)) {
+        relations[key] = value;
+        continue;
+      }
+    }
+    if (isReferencesStage(value)) {
       refuseRelationInput(
         "s.model",
         key,
-        `Relation '${key}' started \`.fields(...)\` without \`.references(...)\`; complete the foreign key before using it as a model field`
+        `Relation '${key}' started \`.fields(...)\` without \`.references(...)\``
       );
     }
   }
-  return relations as RelationMap<T>;
-};
-
-export const extractUniqueScalarMap = <T extends ModelShape>(fields: T) => {
-  const uniques = emptyRecord<Scalar>();
-  for (const [key, value] of Object.entries(fields)) {
-    if (
-      isScalar(value) &&
-      (value["~"].state.isUnique || value["~"].state.isId)
-    ) {
-      uniques[key] = value;
-    }
-  }
-  return uniques as UniqueScalarMap<T>;
+  return {
+    scalars: scalars as ScalarMap<T>,
+    relations: relations as RelationMap<T>,
+    uniques: uniques as UniqueScalarMap<T>,
+  };
 };
 
 export const getNameFromKeys = <

@@ -36,7 +36,7 @@ export class CacheOperationNotCacheableError extends VibORMError {
     options?: { meta?: VibORMErrorMeta }
   ) {
     super(
-      `Operation "${operation}" is not cacheable. Only read operations can be cached: ${cacheableOperations.join(", ")}`,
+      `"${operation}" is not cacheable; reads only: ${cacheableOperations.join(", ")}`,
       VibORMErrorCode.CACHE_OPERATION_NOT_CACHEABLE,
       {
         meta: { ...options?.meta, operation },
