@@ -81,7 +81,7 @@ export type PostgresOptions = PostgresOptionsType<
 >;
 
 export interface PostgresDriverOptions {
-  client?: PostgresSql<Record<string, unknown>>;
+  client?: PostgresSql;
   options?: PostgresOptions;
   pgvector?: boolean;
   postgis?: boolean;
@@ -203,9 +203,9 @@ const POSTGRES_CONFIG_KEYS: Record<keyof PostgresDriverOptions, true> = {
   namedStatements: true,
 };
 
-type PostgresClient = PostgresSql<Record<string, unknown>>;
-type PostgresTransaction = postgres.TransactionSql<Record<string, unknown>>;
-type PostgresReserved = postgres.ReservedSql<Record<string, unknown>>;
+type PostgresClient = PostgresSql;
+type PostgresTransaction = postgres.TransactionSql;
+type PostgresReserved = postgres.ReservedSql;
 type PostgresQueryable =
   | PostgresClient
   | PostgresTransaction
@@ -353,7 +353,12 @@ async function executePostgresQuery<T>(
     params,
     context,
     fallbackOperation,
-    (prepare) => client.unsafe<T[]>(sqlStr, params, { prepare })
+    (prepare) =>
+      client.unsafe<T[]>(
+        sqlStr,
+        params as postgres.ParameterOrJSON<never>[] | undefined,
+        { prepare }
+      )
   );
   return {
     rows: result,
@@ -543,7 +548,7 @@ export class PostgresDriver extends Driver<
           (prepare) => {
             const pending = client.unsafe<Record<string, unknown>[]>(
               sqlStr,
-              encoded,
+              encoded as postgres.ParameterOrJSON<never>[] | undefined,
               { prepare }
             );
             return typeof pending.values === "function"

@@ -431,9 +431,15 @@ describeIf("postgres.js Driver", () => {
     test("raw Date cutoff in a non-UTC session compares in session time on owned and supplied clients", async () => {
       const table = "postgresjs_raw_date_cutoff";
       const cutoff = new Date("2026-12-04T02:00:00Z"); // 2026-12-03 21:00 America/New_York
-      const verify = async (
-        client: ReturnType<typeof PostgresCreateClient<typeof schema>>
-      ) => {
+      const owned = PostgresCreateClient({
+        schema,
+        databaseUrl: TEST_CONNECTION_STRING,
+      });
+      const rawSql = postgres(String(TEST_CONNECTION_STRING), {
+        types: vibormTypes,
+      });
+      const supplied = PostgresCreateClient({ schema, client: rawSql });
+      const verify = async (client: typeof owned | typeof supplied) => {
         await client.$executeRawUnsafe(`DROP TABLE IF EXISTS "${table}"`);
         await client.$executeRawUnsafe(`
           CREATE TABLE "${table}" (
@@ -480,23 +486,11 @@ describeIf("postgres.js Driver", () => {
         await client.$executeRawUnsafe(`DROP TABLE IF EXISTS "${table}"`);
       };
 
-      const owned = PostgresCreateClient({
-        schema,
-        databaseUrl: TEST_CONNECTION_STRING,
-      });
       try {
         await verify(owned);
-      } finally {
-        await owned.$disconnect();
-      }
-
-      const rawSql = postgres(String(TEST_CONNECTION_STRING), {
-        types: vibormTypes,
-      });
-      const supplied = PostgresCreateClient({ schema, client: rawSql });
-      try {
         await verify(supplied);
       } finally {
+        await owned.$disconnect();
         await supplied.$disconnect();
         await rawSql.end();
       }
