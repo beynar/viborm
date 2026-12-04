@@ -6,7 +6,7 @@ import { describe, expect, test } from "vitest";
 const record = s.model({ id: s.string().id() });
 const schema = { record };
 
-const ORIGINATING_CLIENT = /cannot use the originating client/;
+const ORIGINATING_CLIENT = /is tx-bound; use tx/;
 
 const getFamily = usePGliteSchemaFamily(schema);
 

@@ -310,7 +310,7 @@ function deriveDeclaredIdDomains(
             {
               model: mName,
               field,
-              repair: `Use ${describeIdNativeTypes(domain.format, dialect)}`,
+              repair: `Specify ${describeIdNativeTypes(domain.format, dialect)}`,
             }
           )
         );

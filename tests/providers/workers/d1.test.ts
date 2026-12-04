@@ -685,9 +685,7 @@ describe("D1 binding provider", () => {
     const values = (n: number) => Array.from({ length: n }, (_, i) => i);
     const refusal = {
       name: "UnsupportedOperationError",
-      message: expect.stringContaining(
-        "needs 101 bound values, above the verified limit of 100"
-      ),
+      message: expect.stringContaining("needs 101 bind params (limit 100)"),
     };
     await expect(
       client.$queryRawUnsafe(`SELECT ${marks(101)}`, ...values(101))
@@ -1323,9 +1321,7 @@ describe("D1 binding provider", () => {
     expect(failure).toBeInstanceOf(NestedWriteError);
     if (!(failure instanceof NestedWriteError)) throw failure;
     expect(failure.code).toBe("V7001");
-    expect(failure.message).toBe(
-      "Cannot connect relation 'author': target record was not found."
-    );
+    expect(failure.message).toBe("Cannot connect 'author': target not found.");
     expect(failure.meta).not.toHaveProperty("recordSeriesProgress");
     await expect(client.post.findMany()).resolves.toEqual([]);
     await expect(client.author.findMany()).resolves.toEqual([]);

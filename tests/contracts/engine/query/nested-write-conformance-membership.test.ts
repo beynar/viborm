@@ -501,8 +501,7 @@ const membershipDependencyScenarios: Scenario<MembershipDependencySchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError:
-      "Cannot update relation 'children': target record was not found for this parent.",
+    expectedError: "Cannot update 'children': target not found for parent.",
     expected: {
       containers: [],
       nodes: [

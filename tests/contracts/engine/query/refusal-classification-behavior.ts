@@ -25,12 +25,12 @@ const CHILDREN = 100;
 const GRANDCHILDREN = 120;
 const DESCENDANTS = CHILDREN + CHILDREN * GRANDCHILDREN;
 const DEFAULT_BUDGET = 10_000;
-const BUDGET_REFUSAL = /maxOccurrences must be a positive safe integer/;
-const NAMES_NOTHING = /needs at least one truthy value/;
-const EMPTY_BY = /at least one field/;
-const OUTSIDE_BY = /must be included in 'by'/;
-const SENTINEL_UNDER_PATH = /cannot combine 'path' with the \w+Null sentinel/;
-const SENTINEL_AS_FILTER = /DbNull is an operand, not a JSON filter/;
+const BUDGET_REFUSAL = /recurse\.maxOccurrences must be >= 1/;
+const NAMES_NOTHING = /select requires at least one truthy field/;
+const EMPTY_BY = /groupBy 'by' cannot be empty/;
+const OUTSIDE_BY = /must be in 'by'/;
+const SENTINEL_UNDER_PATH = /cannot combine 'path' with \w+Null/;
+const SENTINEL_AS_FILTER = /DbNull is not a JSON filter/;
 
 function refusalSchema() {
   const category = s.model({

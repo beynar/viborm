@@ -249,9 +249,7 @@ export function registerCompileTransitionBehavior(
           where: { id: "b1" },
           data: { slot: null, pads: { create: { id: "p1" } } },
         })
-      ).rejects.toThrow(
-        "Cannot update relation key field 'slot' to null while mutating relation 'pads'. A null reference names no row for that relation to point at."
-      );
+      ).rejects.toThrow("Cannot null key 'slot' during 'pads'.");
       expect(await client.pad.findMany()).toEqual([]);
       expect((await client.bay.findMany()).map((row: any) => row.slot)).toEqual(
         ["west"]
@@ -299,7 +297,7 @@ export function registerCompileTransitionBehavior(
           data: { id: "o2", seats: { create: { id: "st1", name: "n" } } },
         })
       ).rejects.toThrow(
-        "Cannot update relation 'seats' with onUpdate('setNull') while the current relation is occupied."
+        "Cannot update 'seats' (onUpdate 'setNull') while occupied."
       );
       // Refused before any write, on both substrates: the root never moved and the
       // occupant still references the key it always did.

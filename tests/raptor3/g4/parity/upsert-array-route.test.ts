@@ -348,7 +348,7 @@ describe("D-46 — an upsert on the array route of a batch-only transport", () =
       ]),
       (error: unknown) =>
         error instanceof TransactionError &&
-        error.message.includes("does not support callback transactions")
+        error.message.includes("cannot batch atomically without transactions")
     );
     assert.deepEqual(database.prepare("SELECT id FROM d46_shelves").all(), []);
   });

@@ -89,7 +89,7 @@ it("still refuses a transaction handle where the database belongs", async () => 
   const probe = new TransactionProbe({ client: supplied });
   await supplied.transaction(async (tx) => {
     expect(() => probe.runOn(tx)).toThrow(
-      'Driver "pglite" received nested provider state outside TransactionBoundDriver.'
+      'Driver "pglite": nested state outside tx.'
     );
   });
 });

@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import { s } from "@schema";
@@ -152,9 +153,9 @@ export const variantJunctionScenarios: ScenarioDefinition[] = cases.map(
       };
       const initial = {
         shelves: [
-          ...(!fresh
-            ? [{ tenantId: "t1", code: "left", label: "Selected" }]
-            : []),
+          ...(fresh
+            ? []
+            : [{ tenantId: "t1", code: "left", label: "Selected" }]),
           { tenantId: "t1", code: "right", label: "Foreign" },
           { tenantId: "t2", code: "left", label: "Crossed owner" },
         ],
@@ -339,7 +340,7 @@ export const variantJunctionScenarios: ScenarioDefinition[] = cases.map(
                 name: "NestedWriteError",
                 code: "V7001",
                 message:
-                  "Cannot upsert relation 'items.note': target record was not found for this parent.",
+                  "Cannot upsert 'items.note': target not found for parent.",
                 meta: Object.assign(Object.create(null), {
                   relation: "items.note",
                 }),

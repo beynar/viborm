@@ -1241,7 +1241,9 @@ export function runDeletionCapabilityBehavior(
         })
       );
       expect(refused).toBeInstanceOf(NestedWriteError);
-      expect((refused as Error).message).toContain("Delete them instead");
+      expect((refused as Error).message).toContain(
+        "Cannot set 'posts': required FK authorId cannot be cleared."
+      );
       expect(
         (await base.post.findMany({ where: { authorId: 2 } })).length
       ).toBe(2);

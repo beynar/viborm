@@ -169,7 +169,7 @@ async function rejection(read: PromiseLike<unknown>): Promise<any> {
 
 /** The public malformed-result sentence for one scalar type and reason. */
 const malformed = (type: string, reason: string) =>
-  `The "findMany" result is incompatible with the ${type} scalar domain: ${reason}.`;
+  `"findMany" invalid ${type} result: ${reason}.`;
 
 /** One root box row, every required list set, `overrides` replacing cells. */
 function boxRow(overrides: Record<string, unknown> = {}) {
@@ -258,11 +258,11 @@ describe("the list container at a physical root cell", () => {
     await nullable.$disconnect();
 
     const cases: [Record<string, unknown>, string, string][] = [
-      [{ tags: null }, "tags", "a required list is null"],
-      [{ tags: undefined }, "tags", "the value is absent"],
-      [{ maybeTags: undefined }, "maybeTags", "the value is absent"],
-      [{ levels: null }, "levels", "a required list is null"],
-      [{ amounts: null }, "amounts", "a required list is null"],
+      [{ tags: null }, "tags", "required list is null"],
+      [{ tags: undefined }, "tags", "absent"],
+      [{ maybeTags: undefined }, "maybeTags", "absent"],
+      [{ levels: null }, "levels", "required list is null"],
+      [{ amounts: null }, "amounts", "required list is null"],
     ];
     for (const [cells, field, reason] of cases) {
       asks.length = 0;
@@ -293,9 +293,7 @@ describe("the list container at a physical root cell", () => {
         client.box.findMany({ select: { id: true, tags: true } })
       );
       expect(failure).toBeInstanceOf(QueryError);
-      expect(failure.message).toBe(
-        malformed("string", "a list scalar did not return an array")
-      );
+      expect(failure.message).toBe(malformed("string", "not an array"));
       await client.$disconnect();
     }
     // Baseline parity, not a stated contract: the list's `JSON.parse` sits
@@ -313,21 +311,17 @@ describe("the list container at a physical root cell", () => {
 
   it("refuses a member outside the element's domain, and a null member even in a nullable list", async () => {
     const cases: [Record<string, unknown>, string, string][] = [
-      [{ tags: '["ok",42]' }, "string", "the value is not a string"],
-      [{ tags: "[null]" }, "string", "a required scalar is null"],
-      [{ maybeTags: '["x",null]' }, "string", "a required scalar is null"],
-      [{ counts: '[1,"x"]' }, "int", "the value is not a canonical integer"],
-      [{ counts: "[1,1.5]" }, "int", "the integer is outside the safe range"],
+      [{ tags: '["ok",42]' }, "string", "not a string"],
+      [{ tags: "[null]" }, "string", "required scalar is null"],
+      [{ maybeTags: '["x",null]' }, "string", "required scalar is null"],
+      [{ counts: '[1,"x"]' }, "int", "not an integer"],
+      [{ counts: "[1,1.5]" }, "int", "outside safe integer range"],
       [
         { counts: [9_007_199_254_740_993n] },
         "int",
-        "the integer is outside the safe range",
+        "outside safe integer range",
       ],
-      [
-        { levels: '["LOW","MID"]' },
-        "enum",
-        "the value is not a declared enum member",
-      ],
+      [{ levels: '["LOW","MID"]' }, "enum", "invalid"],
     ];
     for (const [cells, type, reason] of cases) {
       const client = scripted([boxRow(cells)]);
@@ -381,9 +375,7 @@ describe("the list container at a physical root cell", () => {
     const failure = await rejection(
       refused.box.findMany({ select: { id: true, tags: true } })
     );
-    expect(failure.message).toBe(
-      malformed("string", "the value is not a string")
-    );
+    expect(failure.message).toBe(malformed("string", "not a string"));
     await refused.$disconnect();
   });
 });
@@ -413,9 +405,7 @@ describe("the own-index guard's one reachable input", () => {
     const failure = await rejection(
       client.box.findMany({ select: { id: true, tags: true } })
     );
-    expect(failure.message).toBe(
-      malformed("string", "a list scalar returned a sparse array")
-    );
+    expect(failure.message).toBe(malformed("string", "sparse array"));
     await client.$disconnect();
   });
 });
@@ -435,11 +425,11 @@ describe("the list representations an adapter declares", () => {
     });
     expect(thrown(() => read("{LOW,NULL}"))).toMatchObject({
       scalarType: "enum",
-      reason: "a required scalar is null",
+      reason: "required scalar is null",
     });
     expect(thrown(() => read("{LOW,MID}"))).toMatchObject({
       scalarType: "enum",
-      reason: "the value is not a declared enum member",
+      reason: "invalid",
     });
 
     // The declared PostgreSQL array-text carrier applies to every native
@@ -466,8 +456,7 @@ describe("the list representations an adapter declares", () => {
   it("reads a decimal list through its whole-list codec, never member by member", () => {
     const refusal = {
       scalarType: "decimal",
-      reason:
-        "the value is not an exact decimal list in this column's declared domain",
+      reason: "invalid",
     };
     // SQLite and MySQL: a JSON TEXT of scale-2 coefficients, and nothing else.
     for (const adapter of [new SQLiteAdapter(), new MySQLAdapter()]) {

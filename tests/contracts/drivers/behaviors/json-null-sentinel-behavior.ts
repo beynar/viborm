@@ -20,13 +20,13 @@ const entry = s
 
 const schema = { entry };
 
-const AMBIGUOUS_NULL = /null is ambiguous/;
+const AMBIGUOUS_NULL = /instead of null in JSON write/;
 const ANY_NULL_WRITE = /AnyNull is not supported/;
 const DB_NULL_NOT_NULLABLE = /DbNull is not supported/;
 const VALIDATION_FAILED = /Validation failed/;
-const PATH_WITH_DB_NULL = /cannot combine 'path' with the DbNull sentinel/;
-const PATH_WITH_JSON_NULL = /cannot combine 'path' with the JsonNull sentinel/;
-const INERT_MODE = /mode: 'insensitive'/;
+const PATH_WITH_DB_NULL = /cannot combine 'path' with DbNull/;
+const PATH_WITH_JSON_NULL = /cannot combine 'path' with JsonNull/;
+const INERT_MODE = /JSON mode 'insensitive' requires string_\* operator\./;
 
 type SentinelClientConfig = VibORMConfig<typeof schema>;
 

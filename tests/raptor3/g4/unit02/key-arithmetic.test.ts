@@ -292,7 +292,7 @@ describe("G4-02 — R-D2, decided by Arnaud on 2026-09-15", () => {
     assert.deepEqual(candidate, shipped);
     assert.equal(
       candidate.answer,
-      "UnsupportedOperationError: Primary key field 'id' accepts exactly one update operation; received set, increment."
+      "UnsupportedOperationError: PK 'id' requires one update op; got set, increment."
     );
     // The row is untouched on both engines: the refusal precedes every
     // statement, as `assertPortablePrimaryKeyUpdateInput` does.
@@ -348,7 +348,7 @@ describe("G4-02 — R-D2, decided by Arnaud on 2026-09-15", () => {
       assert.deepEqual(candidate, shipped, JSON.stringify(data));
       assert.equal(
         candidate.answer,
-        "UnsupportedOperationError: Arithmetic updates are not portable for number primary key field 'id'. Use an explicit set value."
+        "UnsupportedOperationError: Arithmetic updates unsupported on number PK 'id'; use set."
       );
       assert.deepEqual(candidate.rows, [{ id: 6, label: "a" }]);
     }
@@ -452,8 +452,7 @@ describe("G4-02 — the one shape with no expression form stays refused", () => 
           ),
         (error: Error) =>
           error.name === "QueryEngineError" &&
-          error.message ===
-            `Cannot determine the updated value of 'decKey.id' before '${operator}' executes: the database determines the stored result.`,
+          error.message === `Cannot precompute 'decKey.id' for '${operator}'.`,
         operator
       );
     }

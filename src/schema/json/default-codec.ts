@@ -202,7 +202,7 @@ function readRecord(
   const keys = inspectKeys(value, path, issues, "J004");
   const tag = reservedKey(keys);
   if (tag !== undefined && !KNOWN_TAGS.has(tag)) {
-    addIssue(issues, path, "J008", `Unknown tag '${tag}'; use ${TAGS}`);
+    addIssue(issues, path, "J008", `Unknown tag '${tag}', expected ${TAGS}`);
     return;
   }
   const record = emptyRecord<JsonValue>();

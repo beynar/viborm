@@ -369,8 +369,8 @@ function parentHeldScenario(
           assert.equal(
             observation.outcome.failure.message,
             validationRefused
-              ? "Validation failed for station.update: data.depot: Unsupported to-one operation combination: create, update"
-              : "Nested operation 'connect' on relation 'depot' depends on an earlier 'delete' target write in the same nested write. Split these operations into separate queries."
+              ? "Validation failed for station.update: data.depot: Invalid to-one ops: create, update"
+              : "Nested 'connect' on 'depot' depends on 'delete' (target)."
           );
           if (validationRefused)
             assert.equal(

@@ -9,7 +9,8 @@ import { createInMemorySQLite3Driver } from "@tests/fixtures/drivers/sqlite3";
 import { syncLiveSchema as push } from "@tests/fixtures/sync-schema";
 import { describe, expect, it } from "vitest";
 
-const INVALID_RESOLUTION_RESULT = /invalid resolution result/i;
+const INVALID_RESOLUTION_RESULT =
+  /Invalid resolution\b.*change; use change helper method\./;
 
 /**
  * Every PostgreSQL case below answers from the worker's ONE PGlite through this

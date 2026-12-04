@@ -3251,7 +3251,9 @@ export class SqlQueries extends Queries {
       canWrap &&
       baseCols.length > 0 &&
       (laterals.length > 0 ||
-        (page.s === true && prepared.fields.some(isSubqueryProjectionField)));
+        (this.#cap.joinsToOneLaterally === true &&
+          page.s === true &&
+          prepared.fields.some(isSubqueryProjectionField)));
     const querySql = wrapBase
       ? this.#selectSql({
           columns,
@@ -4409,12 +4411,13 @@ export class SqlQueries extends Queries {
     const cteSel = (body: Sql) => sql`${cte} ${this.#selClause(body)}`;
     if (!this.#cap.supportsLateralJoins)
       return this.#sq.scalar(cteSel(carrier(nodes, edges)));
+    const one = this.#al();
     const facts = this.#al();
     const nf = tag("nodes");
     const ef = tag("edges");
     return this.#scalar({
       columns: carrier(this.#at(facts, nf), this.#at(facts, ef)),
-      from: this.#aside(this.#selClause(sql`1`), this.#al()),
+      from: this.#aside(this.#selClause(sql`1`), one),
       joins: [
         this.#jn.lateral(
           cteSel(listed([this.#named(nodes, nf), this.#named(edges, ef)])),

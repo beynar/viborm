@@ -154,7 +154,7 @@ describe("M7 one error surface", () => {
       expect(live.error).toBeInstanceOf(NestedWriteError);
       expect(planned.error).toBeInstanceOf(NestedWriteError);
       const message =
-        "Cannot set relation 'postTags' because foreign key field(s) postId are required";
+        "Cannot set 'postTags': required FK postId cannot be cleared.";
       expect((live.error as Error).message).toContain(message);
       expect((planned.error as Error).message).toBe(
         (live.error as Error).message
@@ -219,9 +219,7 @@ describe("M7 one error surface", () => {
 
       expect(live.error).toBeInstanceOf(NestedWriteError);
       expect(planned.error).toBeInstanceOf(NestedWriteError);
-      expect((live.error as Error).message).toContain(
-        "Cannot update relation 'posts'"
-      );
+      expect((live.error as Error).message).toContain("Cannot update 'posts'");
       expect((planned.error as Error).message).toBe(
         (live.error as Error).message
       );

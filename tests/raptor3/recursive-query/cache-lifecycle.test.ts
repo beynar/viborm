@@ -196,7 +196,7 @@ const recursiveReads = (driver: RecordingSQLiteDriver): number =>
   driver.statements.filter(({ sql }) => RECURSIVE_READ.test(sql)).length;
 
 /** The decoder's own refusal of a foreign-key cycle inside the window. */
-const FK_CYCLE = /Recursive relation 'children' contains a cycle\./;
+const FK_CYCLE = /Recursive 'children' has a cycle\./;
 /** A first moment that sets a key deciding the result's shape is refused. */
 const SHAPE_REFUSED = /which decides the result's shape/;
 

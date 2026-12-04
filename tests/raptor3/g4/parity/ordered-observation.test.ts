@@ -208,7 +208,7 @@ for (const [route, make] of [
         (error: unknown) =>
           error instanceof NestedWriteError &&
           error.message ===
-            "Cannot delete relation 'edited': target record was not found for this parent."
+            "Cannot delete 'edited': target not found for parent."
       );
       assert.deepEqual(await client.user.findMany({ where: { id: "u1" } }), [
         { id: "u1", name: "Owner" },
@@ -258,7 +258,7 @@ for (const [route, make] of [
         (error: unknown) =>
           error instanceof NestedWriteError &&
           error.message ===
-            "Nested operation 'connect' on relation 'author' depends on an earlier 'delete' target write in the same nested write. Split these operations into separate queries."
+            "Nested 'connect' on 'author' depends on 'delete' (target)."
       );
       assert.deepEqual(
         (await client.post.findMany({ where: { id: "p1" } })).map(
@@ -501,7 +501,7 @@ for (const [route, make] of [
         (error: unknown) =>
           error instanceof NestedWriteError &&
           error.message ===
-            "Cannot upsert relation 'nodes': target record was not found for this parent."
+            "Cannot upsert 'nodes': target not found for parent."
       );
       assert.deepEqual(await client.node.findMany(), [
         { id: 1, label: "one", containerId: 10, ownerId: null },
@@ -570,7 +570,7 @@ for (const [route, make] of [
         },
         (error: unknown) =>
           error instanceof Error &&
-          error.message.includes("does not support callback transactions")
+          error.message.includes("cannot batch atomically without transactions")
       );
       assert.deepEqual(
         (await client.post.findMany({ orderBy: { id: "asc" } })).map((row) => [

@@ -129,8 +129,7 @@ function ownDatabaseUrl(admin: string): string {
 }
 
 /** The relation's one inherited representability sentence (R1). */
-const NULL_CODE =
-  "Cannot connect relation 'badge': the located target's referenced field 'code' is null.";
+const NULL_CODE = "Cannot connect 'badge': target 'code' is null.";
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);

@@ -365,9 +365,7 @@ describe("a generated index and foreign key on a 100,000-row table", () => {
     await expect(live(true).push({ dryRun: true })).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       meta: { operation: "FOREIGN KEY validation" },
-      message: expect.stringContaining(
-        "Or add the constraint NOT VALID and validate it (VALIDATE CONSTRAINT) in a later migration: neither step blocks writes. generate({ lowLock: true }) does this for foreign keys."
-      ),
+      message: expect.stringContaining("Or use generate({ lowLock: true })."),
     });
   });
 });

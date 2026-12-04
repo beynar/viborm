@@ -11,7 +11,7 @@ import { PG, s } from "@schema";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { syncLiveSchema } from "../../fixtures/sync-schema";
 
-const CROSS_SCHEMA_TOPOLOGY = /unsupported migration topology/;
+const CROSS_SCHEMA_TOPOLOGY = /crosses into schema/;
 
 // =============================================================================
 // CONVERGENCE ON A REAL SERVER (PGlite)

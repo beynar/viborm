@@ -77,3 +77,8 @@ auditConfig:
     - GHSA-rgjp-p5j7-w36x
     - GHSA-wpwg-r92p-fjjh
     - GHSA-xm6h-2993-3ch9
+    # Docs-site-only advisories (published 2026-12-03..2026-12-04) reachable
+    # solely through docs > blume (dompurify < 3.5.0, cross-spawn < 7.1.0).
+    # Never shipped in viborm or @viborm/studio. Drop once blume upgrades.
+    - GHSA-hrxw-jjj6-2g2j
+    - GHSA-m6qr-m48x-3xhh

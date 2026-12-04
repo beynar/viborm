@@ -448,7 +448,7 @@ describe("G4-02 D-7 — a lone statement leaves the batch", () => {
       assert.ok(failure instanceof QueryError, diagnostic);
       assert.equal(
         failure.message,
-        'The "createMany" result is incompatible with the int scalar domain: the value is not a canonical integer.',
+        '"createMany" invalid int result: not an integer.',
         diagnostic
       );
       assert.deepEqual(

@@ -12,8 +12,7 @@ import {
 import { createSchemaRegistry } from "@validation";
 import { describe, it } from "vitest";
 
-const DISTANCE_PATTERN_1 =
-  /Distance select supports only one _distance field per select\./;
+const DISTANCE_PATTERN_1 = /Only one _distance per select\./;
 const DISTANCE_PATTERN_2 = /(ASC|DESC)(\s+NULLS\s+(FIRST|LAST))?/g;
 
 /**

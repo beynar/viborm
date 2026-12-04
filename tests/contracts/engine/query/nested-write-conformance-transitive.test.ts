@@ -194,7 +194,7 @@ const crossRelationTargetScenarios: Scenario<CrossRelationTargetSchema>[] = [
         },
       }),
     expectReject: true,
-    expectedError: "Unsupported to-one operation combination",
+    expectedError: "Invalid to-one ops",
     expected: {
       accounts: [],
       records: [{ id: 1, primaryId: null, secondaryId: null }],

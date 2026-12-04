@@ -192,7 +192,7 @@ describe("E1 U1 — the lookup fold's provenance", () => {
           data: { author: { connect: { email: "target@x" } } },
         })
       ).rejects.toThrow(
-        'The "update" result is incompatible with the int scalar domain: a required scalar is null.'
+        '"update" invalid int result: required scalar is null.'
       );
       await expect(
         stateClient.book.findUnique({ where: { id: 2 } })

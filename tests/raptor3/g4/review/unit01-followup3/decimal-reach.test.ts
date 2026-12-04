@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
 import { bothOutcomes, ledRefs } from "./decimal-world";
@@ -46,7 +47,7 @@ describe("G4-01 repair 3 review — every other route to a field-ref operand", (
     agrees("distinct reference", seen);
     assert.ok(
       (seen.candidate as { error?: string }).error?.includes(
-        "Two decimals compare exactly"
+        "decimal(12,4) != 'cents' decimal(12,2)."
       ),
       `distinct should refuse, saw ${JSON.stringify(seen.candidate)}`
     );
@@ -71,7 +72,7 @@ describe("G4-01 repair 3 review — every other route to a field-ref operand", (
     agrees("windowed reference", seen);
     assert.ok(
       (seen.candidate as { error?: string }).error?.includes(
-        "Two decimals compare exactly"
+        "decimal(12,4) != 'cents' decimal(12,2)."
       ),
       `windowed read should refuse, saw ${JSON.stringify(seen.candidate)}`
     );

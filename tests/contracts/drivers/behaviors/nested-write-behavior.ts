@@ -62,7 +62,7 @@ export function runNestedWriteBehavior({
           data: [{}, {}],
           skipDuplicates: true,
         })
-      ).rejects.toThrow("no portable duplicate-only DEFAULT VALUES primitive");
+      ).rejects.toThrow("skipDuplicates requires an explicit scalar per row.");
 
       expect(await currentClient.defaultOnlyRecord.count()).toBe(0);
     });
@@ -82,7 +82,7 @@ export function runNestedWriteBehavior({
             },
           },
         })
-      ).rejects.toThrow("no portable duplicate-only DEFAULT VALUES primitive");
+      ).rejects.toThrow("skipDuplicates requires an explicit scalar per row.");
 
       expect(await currentClient.defaultOnlyParent.count()).toBe(0);
       expect(await currentClient.defaultOnlyChild.count()).toBe(0);
@@ -423,7 +423,7 @@ export function runNestedWriteBehavior({
             },
           },
         })
-      ).rejects.toThrow("target record was not found");
+      ).rejects.toThrow("target not found");
       const post = await currentClient.post.findUnique({
         where: { id: "post-related" },
       });
@@ -845,7 +845,7 @@ export function runNestedWriteBehavior({
       // time (§3.4 required probe) instead of the old generic assertion abort —
       // the M7 message-unification landing for M5-eligible FK trees (§7.3).
       await expect(updateOtherParentChild).rejects.toThrow(
-        "Cannot update relation 'posts'"
+        "Cannot update 'posts'"
       );
 
       const [user, otherPost] = await Promise.all([
@@ -1046,7 +1046,7 @@ export function runNestedWriteBehavior({
       // abort-attribution ladder (§7.3) maps it back to the orphan
       // GuardFailure's message — no longer the generic NestedWriteAssertionError.
       await expect(orphaningSet).rejects.toThrow(
-        "Cannot set relation 'postTags' because foreign key field(s) postId are required"
+        "Cannot set 'postTags': required FK postId cannot be cleared."
       );
 
       const [post, keptJoin, orphanJoin] = await Promise.all([
@@ -1161,9 +1161,7 @@ export function runNestedWriteBehavior({
             },
           },
         })
-      ).rejects.toThrow(
-        "Cannot connect relation 'posts': target record was not found."
-      );
+      ).rejects.toThrow("Cannot connect 'posts': target not found.");
 
       const present = await currentClient.post.findUnique({
         where: { id: "post-in-present" },
@@ -1234,7 +1232,7 @@ export function runNestedWriteBehavior({
           },
         })
       ).rejects.toThrow(
-        "Cannot disconnect relation 'posts': target record was not found for this parent."
+        "Cannot disconnect 'posts': target not found for parent."
       );
 
       const posts = await currentClient.post.findMany({

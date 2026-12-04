@@ -933,8 +933,7 @@ const labels = (prefix: string, from: number, to: number) => {
   return out;
 };
 
-const cycle = (relation: string) =>
-  `Recursive relation '${relation}' contains a cycle.`;
+const cycle = (relation: string) => `Recursive '${relation}' has a cycle.`;
 
 // ---------------------------------------------------------------------------
 // RQ-03 — foreign-key chains and hierarchies

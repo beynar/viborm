@@ -42,28 +42,28 @@ const FEED_BODY =
   /^DEFINE TABLE sv_feed AS SELECT id, title, score, views, price, at, cover, kind, tags, meta, author_ref FROM sv_posts WHERE id != NONE AND \(\(score > 0 AND title NOT IN \[s"line\\nbreak \\"quoted\\"", s"back\\\\slash"\]\)\) COMMENT "viborm_view_[0-9a-f]{40}";$/;
 const DIGEST_BODY =
   /^DEFINE TABLE sv_digest AS SELECT id, title FROM sv_feed WHERE id != NONE AND \(string::starts_with\(title, s"t"\)\) COMMENT "viborm_view_[0-9a-f]{40}";$/;
-const NO_KEY = /view that projects no key/;
-const NEVER_WRITTEN = /is a view: it is read, never written/;
+const NO_KEY = /has no key for findUnique/;
+const NEVER_WRITTEN = /is read-only/;
 const REMOVE_DIGEST = /^REMOVE TABLE sv_digest;/;
 const REMOVE_FEED = /^REMOVE TABLE sv_feed;/;
 const REMOVE_POSTS = /^REMOVE TABLE IF EXISTS sv_posts;/;
 const REMOVE_KINDS = /^REMOVE TABLE sv_kinds;/;
 const INCLUDED_RELATION =
-  /View 'bad' cannot be created from a query that selects 'author' through a relation: SurrealDB keeps a view current for writes to its source table only/;
+  /View 'bad' cannot be created from a query that selects 'author' through a relation: SurrealDB views track writes to the source table only/;
 const SELECTED_RELATION = /selects 'author' through a relation/;
 const SELECTED_COUNT = /selects '_count' through a relation/;
 const RELATION_FILTER =
   /View 'bad' cannot be created from a query that filters through a relation/;
 const WINDOW =
-  /takes a window: SurrealDB keeps no order and no window in a view/;
+  /takes a window: SurrealDB views do not support ORDER BY, LIMIT, or START/;
 const ORDER = /orders its rows/;
 const DISTINCT = /keeps one row per distinct value/;
 const SQL_FRAGMENT = /filters with an SQL fragment/;
 const NO_LITERAL = /has no SurrealQL literal: it holds a lone UTF-16 surrogate/;
 const FOREIGN_VIEW_OVER_VIEW =
-  /relation "sv_feed" is a view VibORM did not create, but this schema declares a view/;
+  /"sv_feed" unmanaged view .* conflicts with view/;
 const FOREIGN_VIEW_OVER_TABLE =
-  /relation "sv_extra" is a view VibORM did not create, but this schema declares a table/;
+  /"sv_extra" unmanaged view conflicts with table/;
 const UNBOUND =
   /View 'feed' is written by the read backend of the SurrealDB driver it is migrated with, and this migration is bound to none/;
 

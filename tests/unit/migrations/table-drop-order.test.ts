@@ -434,7 +434,7 @@ describe("no order satisfies the keys", () => {
         code: VibORMErrorCode.MIGRATION_INVALID_STATE,
         meta: { type: "cyclic-table-drop" },
         message: expect.stringContaining(
-          `Tables "a_east", "z_west" cannot be dropped in an order that satisfies their foreign keys: ${refusals}`
+          `Cannot drop tables "a_east", "z_west" in FK-safe order: ${refusals}`
         ),
       });
       expect(await tables(driver)).toEqual(["a_east", "z_west"]);
@@ -484,7 +484,7 @@ describe("no order satisfies the keys", () => {
       code: VibORMErrorCode.MIGRATION_INVALID_STATE,
       meta: { type: "cyclic-table-drop" },
       message: expect.stringContaining(
-        'Tables "node" cannot be dropped in an order that satisfies their foreign keys: dropping "node" is refused by node(parentId) -> node ON DELETE RESTRICT.'
+        'Cannot drop tables "node" in FK-safe order: dropping "node" is refused by node(parentId) -> node ON DELETE RESTRICT.'
       ),
     });
     expect(await count(driver, "node")).toBe(2);

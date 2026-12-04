@@ -282,9 +282,7 @@ export function registerJunctionUpsertArmProbeBehavior(
             },
           },
         })
-      ).rejects.toThrow(
-        "Cannot upsert relation 'tags': target record was not found for this parent."
-      );
+      ).rejects.toThrow("Cannot upsert 'tags': target not found for parent.");
       expect(await client.note.count({ where: { id: "n-no" } })).toBe(0);
     }, 120_000);
 

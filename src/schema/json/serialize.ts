@@ -425,7 +425,7 @@ function serializeScalar(
       issues,
       path,
       "J009",
-      "Custom `.schema()` cannot be serialized; use `attachFieldSchemas`"
+      "Custom `.schema()` cannot be serialized, use `attachFieldSchemas`"
     );
   }
   const literal = serializeDefault(state, path, issues);

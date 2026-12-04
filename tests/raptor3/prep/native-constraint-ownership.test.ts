@@ -1,22 +1,24 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
+// biome-ignore-all lint/performance/useTopLevelRegex: a regex in a test runs a handful of times.
 import assert from "node:assert/strict";
+import type { Schema } from "@client/types";
 import type { AnyDriver } from "@drivers";
 import { UniqueConstraintError, VibORMErrorCode } from "@errors";
 import { MySQLMigrationDriver } from "@migrations/drivers/mysql";
 import { PostgresMigrationDriver } from "@migrations/drivers/postgres";
 import { serializeModels } from "@migrations/serializer";
-import { createTestCommandEngine } from "@tests/raptor3/harness/command-engine";
 import { s } from "@schema";
-import { getModelKeyCatalog, type AnyModel } from "@schema/model";
+import { type AnyModel, getModelKeyCatalog } from "@schema/model";
 import { SchemaValidationError } from "@schema/validation";
-import type { Schema } from "@client/types";
+import { createTestCommandEngine } from "@tests/raptor3/harness/command-engine";
 import { describe, it } from "vitest";
 import type { CandidateEngineFactory } from "../harness/protocol";
 import {
-  liveProvider,
-  runLiveWorld,
   type LiveBarrier,
   type LiveFixture,
   type LiveNames,
+  liveProvider,
+  runLiveWorld,
 } from "../transitions/live-world";
 
 type World = Awaited<ReturnType<typeof runLiveWorld>>;
@@ -590,8 +592,7 @@ async function runDuplicateSelectorRefusalAndDistinctControl(
               code: "I006",
               severity: "error",
               model: "post",
-              message:
-                "Public selector name 'lookup' is ambiguous in 'post'; a compound selector must not reuse a model field, logical filter, or another compound selector name",
+              message: "Ambiguous selector 'lookup' in 'post'",
             },
           ]);
           return true;
@@ -654,8 +655,10 @@ async function runDuplicateSelectorRefusalAndDistinctControl(
   assert(
     world.statements.every(
       (statement) =>
-        !statement.sql.includes(duplicateTable) &&
-        !statement.parameters.includes(duplicateTable)
+        !(
+          statement.sql.includes(duplicateTable) ||
+          statement.parameters.includes(duplicateTable)
+        )
     ),
     "The rejected schema must perform no provider operation work"
   );
@@ -914,7 +917,8 @@ describe(`G3P-02 native ${liveProvider} constraint ownership`, () => {
   );
   it(
     "g3p02-duplicate-selector-definition-refusal-and-distinct-control",
-    () => runDuplicateSelectorRefusalAndDistinctControl(createTestCommandEngine),
+    () =>
+      runDuplicateSelectorRefusalAndDistinctControl(createTestCommandEngine),
     30_000
   );
   it(

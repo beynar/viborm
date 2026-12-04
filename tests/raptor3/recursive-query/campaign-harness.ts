@@ -420,7 +420,7 @@ export interface CaseVerdict {
 const RECURSIVE_CTE = /WITH RECURSIVE/;
 
 const cycleSentence = (relation: string) =>
-  `Recursive relation '${relation}' contains a cycle.`;
+  `Recursive '${relation}' has a cycle.`;
 
 /** Code-unit order: the order every provider gives these ASCII ids. */
 function compareText(left: string, right: string): number {

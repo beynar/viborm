@@ -180,7 +180,7 @@ describe("Raw JSON Scalar", () => {
     test("runtime: a bare null is refused, JsonNull is not", () => {
       const refused = parse(schemas.update, null);
       expect(refused.issues?.[0]?.message).toBe(
-        "Use JsonNull instead of null in JSON write."
+        "Pass JsonNull instead of null in JSON write."
       );
 
       const jsonNull = parse(schemas.update, JsonNull);
@@ -506,7 +506,7 @@ describe("Nullable JSON Scalar", () => {
     test("runtime: refuses a bare null, accepts both sentinels", () => {
       const refused = parse(schemas.create, null);
       expect(refused.issues?.[0]?.message).toBe(
-        "Use DbNull or JsonNull instead of null in JSON write."
+        "Pass DbNull or JsonNull instead of null in JSON write."
       );
 
       const dbNull = parse(schemas.create, DbNull);
@@ -537,7 +537,7 @@ describe("Nullable JSON Scalar", () => {
     test("runtime: a bare null is refused; sentinels coerce to set", () => {
       const refused = parse(schemas.update, null);
       expect(refused.issues?.[0]?.message).toBe(
-        "Use DbNull or JsonNull instead of null in JSON write."
+        "Pass DbNull or JsonNull instead of null in JSON write."
       );
 
       const dbNull = parse(schemas.update, DbNull);

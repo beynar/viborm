@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import { s } from "@schema";
@@ -144,7 +145,7 @@ function alternateLocatorScenario(
           assert.equal(observation.outcome.failure.code, "V7001");
           assert.equal(
             observation.outcome.failure.message,
-            "Cannot update relation 'seats' with onUpdate('setNull') while the current relation is occupied."
+            "Cannot update 'seats' (onUpdate 'setNull') while occupied."
           );
         },
       };
@@ -304,11 +305,11 @@ function arithmeticScenario(
       const initial = {
         counters: [
           { id: 10, tag: "selected" },
-          { id: 10000, tag: "decoy" },
+          { id: 10_000, tag: "decoy" },
         ],
         ticks: [
-          { id: "decoy-tick", counterId: 10000 },
-          ...(rollback ? [{ id: "tk1", counterId: 10000 }] : []),
+          { id: "decoy-tick", counterId: 10_000 },
+          ...(rollback ? [{ id: "tk1", counterId: 10_000 }] : []),
         ],
       };
       const observeState = (state: StateRows) => {
@@ -530,7 +531,7 @@ function nullableReferenceScenario(
           assert.equal(observation.outcome.failure.code, "V7001");
           assert.equal(
             observation.outcome.failure.message,
-            "Cannot update relation key field 'slot' to null while mutating relation 'pads'. A null reference names no row for that relation to point at."
+            "Cannot null key 'slot' during 'pads'."
           );
         },
       };

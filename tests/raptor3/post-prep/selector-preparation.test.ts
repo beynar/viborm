@@ -20,8 +20,7 @@ const RIGHT_ALIAS = /"right_source"/;
 const LEFT_ALIAS = /"left_source"/;
 const COLUMN_GREATER = /"([^"]+)"\."left_value"\s*>\s*"\1"\."right_value"/;
 const COLUMN_EQUAL = /"([^"]+)"\."left_value"\s*=\s*"\1"\."right_value"/;
-const FOREIGN_COLUMN =
-  /Field reference 'other\.right' cannot be used while filtering 'row': a field reference may only compare columns of the same model\./;
+const FOREIGN_COLUMN = /Field ref 'other\.right' must target 'row'\./;
 function selectorSchema() {
   const tenant = s
     .model({

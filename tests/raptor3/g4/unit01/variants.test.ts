@@ -5,8 +5,8 @@ import { createTestCommandEngine } from "@tests/raptor3/harness/command-engine";
 import Database from "better-sqlite3";
 import { describe, it } from "vitest";
 
-const UNKNOWN_DISCRIMINATOR_PATTERN = /unknown discriminator/;
-const INCOMPLETE_STORED_PAIR_PATTERN = /incomplete stored pair/;
+const UNKNOWN_DISCRIMINATOR_PATTERN = /Polymorphic 'subject' invalid row\./;
+const INCOMPLETE_STORED_PAIR_PATTERN = /Polymorphic 'subject' invalid row\./;
 
 const post = s
   .model({

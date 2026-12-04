@@ -180,9 +180,7 @@ export function registerVacateThenSupplyBehavior(
             },
           },
         })
-      ).rejects.toThrow(
-        "Unsupported to-one operation combination: connectOrCreate, delete"
-      );
+      ).rejects.toThrow("Invalid to-one ops: connectOrCreate, delete");
       expect(await badges(client)).toEqual([
         ["b-alt", "alt", null],
         ["b1", "incumbent", "s1"],
@@ -203,9 +201,7 @@ export function registerVacateThenSupplyBehavior(
             },
           },
         })
-      ).rejects.toThrow(
-        "Unsupported to-one operation combination: create, connect"
-      );
+      ).rejects.toThrow("Invalid to-one ops: create, connect");
       expect(await badges(client)).toEqual([
         ["b-alt", "alt", null],
         ["b1", "incumbent", "s1"],
@@ -221,9 +217,7 @@ export function registerVacateThenSupplyBehavior(
           where: { id: "s1" },
           data: { badge: { disconnect: true, delete: true } },
         })
-      ).rejects.toThrow(
-        "Unsupported to-one operation combination: disconnect, delete"
-      );
+      ).rejects.toThrow("Invalid to-one ops: disconnect, delete");
       expect(await badges(client)).toEqual([
         ["b-alt", "alt", null],
         ["b1", "incumbent", "s1"],
@@ -312,9 +306,7 @@ export function registerVacateThenSupplyBehavior(
             },
           },
         })
-      ).rejects.toThrow(
-        "Unsupported to-one operation combination: create, connect, disconnect"
-      );
+      ).rejects.toThrow("Invalid to-one ops: create, connect, disconnect");
       expect(await badges(client)).toEqual([
         ["b-alt", "alt", null],
         ["b1", "incumbent", "s1"],

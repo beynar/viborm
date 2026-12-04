@@ -336,7 +336,7 @@ describe("a SQLite parent rebuild runs only on a proven foreign-key lift", () =>
     expect(isMigrationError(error)).toBe(true);
     expect(error).toMatchObject({
       code: VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
-      message: expect.stringContaining("without a transaction"),
+      message: expect.stringContaining("has no transactions"),
     });
     expect(census(db)).toEqual(UNTOUCHED);
   }, 60_000);
@@ -411,7 +411,7 @@ describe("a SQLite parent rebuild runs only on a proven foreign-key lift", () =>
     expect(isMigrationError(error)).toBe(true);
     expect(error).toMatchObject({
       code: VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
-      message: expect.stringContaining("committed"),
+      message: expect.stringContaining("Committed"),
     });
     expect(
       db
@@ -451,7 +451,7 @@ describe("a SQLite parent rebuild runs only on a proven foreign-key lift", () =>
     });
     expect(await drop("DROP TABLE `p`")).toMatchObject({
       code: VibORMErrorCode.MIGRATION_FAILED,
-      message: expect.stringContaining("cannot be read"),
+      message: expect.stringContaining("Unparseable DROP TABLE"),
     });
     expect(db.prepare(`SELECT count(*) AS "n" FROM "c"`).get()).toEqual({
       n: 1,

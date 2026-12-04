@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import { s } from "@schema";
@@ -213,7 +214,7 @@ export const occupiedKeyScenarios: KeyScenario[] = cases.map((id) => ({
         // failure owner names that default "restrict" (messages.ts and its caller).
         assert.equal(
           observation.outcome.failure.message,
-          "Cannot update relation 'leaves' with onUpdate('restrict') while the current relation is occupied."
+          "Cannot update 'leaves' (onUpdate 'restrict') while occupied."
         );
       },
     };

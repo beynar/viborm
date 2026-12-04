@@ -296,9 +296,7 @@ export function registerParentHeldCompoundEdgeBehavior(
           where: { id: "s1" },
           data: { depot: { update: { note: "must-not-land" } } },
         })
-      ).rejects.toThrow(
-        "Cannot update relation 'depot': target record was not found for this parent."
-      );
+      ).rejects.toThrow("Cannot update 'depot': target not found for parent.");
       expect(await depots(client)).toEqual({
         "d-code-twin": "before",
         "d-region-twin": "before",

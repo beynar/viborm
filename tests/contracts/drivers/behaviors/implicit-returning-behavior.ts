@@ -237,7 +237,7 @@ export function runImplicitReturningBehavior({
         }
         const message = (thrown as Error | undefined)?.message ?? "";
         expect(message).toContain("is not supported on");
-        expect(message).toContain("Read the relation in a separate query.");
+        expect(message).toContain("bulk writes project scalars only.");
       }
 
       // Nothing was written, and the warehouse is still there: each refusal
@@ -292,7 +292,7 @@ export function runImplicitReturningBehavior({
         }
         const message = (thrown as Error | undefined)?.message ?? "";
         expect(message).toContain("'include' is not supported on");
-        expect(message).toContain("read relations in a separate query");
+        expect(message).toContain("bulk writes project scalars only.");
       }
     });
 
@@ -468,12 +468,12 @@ export function runImplicitReturningBehavior({
     test("explicit zero increment ids reject uniformly before mutation", async () => {
       await expect(
         client!.ticket.create({ data: { id: 0, label: "zero" } })
-      ).rejects.toThrow("Explicit zero");
+      ).rejects.toThrow("0 disallowed on auto-increment");
       await expect(
         client!.bigTicket.createMany({
           data: [{ id: 0n, label: "zero" }, { label: "would-write" }],
         })
-      ).rejects.toThrow("Explicit zero");
+      ).rejects.toThrow("0 disallowed on auto-increment");
 
       expect(await client!.ticket.count()).toBe(0);
       expect(await client!.bigTicket.count()).toBe(0);

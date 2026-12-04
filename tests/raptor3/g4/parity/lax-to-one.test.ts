@@ -278,7 +278,7 @@ for (const [route, make] of [
         (error: unknown) =>
           error instanceof NestedWriteError &&
           error.message ===
-            "Cannot delete relation 'posts': target record was not found for this parent."
+            "Cannot delete 'posts': target not found for parent."
       );
     });
   });

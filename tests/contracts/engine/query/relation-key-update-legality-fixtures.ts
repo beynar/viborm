@@ -15,21 +15,19 @@ import { expect } from "vitest";
 // Postgres schema so it still starts from its own empty tables. The scenarios stay
 // sliced across files by model family.
 
-export const AUTHOR_ID_RELATION_KEY_ERROR = /relation key field 'authorId'/;
+export const AUTHOR_ID_RELATION_KEY_ERROR = /Non-literal key 'authorId'/;
 // M12: the general owned-foreign-key refusal, which precedes this file's rule wherever
 // the rewritten relation key is the key the ENCLOSING relation owns.
 /** N1 — the parse boundary omits the enclosing relation's own foreign key from nested
  *  update data, so the payload's key is unknown before an operation is constructed. */
 export const POSTS_OWN_AUTHOR_ID_PARSE_ERROR = /Unknown key: authorId/;
-export const CODE_RELATION_KEY_ERROR = /relation key field 'code'/;
-export const ID_RELATION_KEY_ERROR = /relation key field 'id'/;
-export const OCCUPIED_RELATION_ERROR = /current relation is occupied/;
-export const SET_NULL_OCCUPIED_ERROR =
-  /onUpdate\('setNull'\).*current relation is occupied/;
+export const CODE_RELATION_KEY_ERROR = /Non-literal key 'code'/;
+export const ID_RELATION_KEY_ERROR = /Non-literal key 'id'/;
+export const OCCUPIED_RELATION_ERROR = /while occupied/;
+export const SET_NULL_OCCUPIED_ERROR = /\(onUpdate 'setNull'\).*while occupied/;
 export const RESTRICT_OCCUPIED_ERROR =
-  /onUpdate\('restrict'\).*current relation is occupied/;
-export const TARGET_NOT_FOUND_ERROR =
-  /target record was not found for this parent/;
+  /\(onUpdate 'restrict'\).*while occupied/;
+export const TARGET_NOT_FOUND_ERROR = /target not found for parent/;
 
 const author = s
   .model({

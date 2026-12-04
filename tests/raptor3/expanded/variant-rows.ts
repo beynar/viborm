@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import { s } from "@schema";
@@ -301,8 +302,7 @@ export const variantRowScenarios: ScenarioDefinition[] = cases.map((id) => ({
             failure: {
               name: "NestedWriteError",
               code: "V7001",
-              message:
-                "Cannot upsert relation 'comments': target record was not found for this parent.",
+              message: "Cannot upsert 'comments': target not found for parent.",
               meta: Object.assign(Object.create(null), {
                 relation: "comments",
               }),

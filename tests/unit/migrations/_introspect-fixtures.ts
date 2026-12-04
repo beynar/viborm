@@ -237,7 +237,7 @@ export async function expectLightDocument(
     .catch((error: unknown) => error);
   expect(refusal).toMatchObject({
     code: "V11009",
-    message: expect.stringContaining("comes from a light schema document"),
+    message: expect.stringContaining("is from a light schema"),
   });
   return { full, light, client };
 }

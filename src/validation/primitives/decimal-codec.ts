@@ -510,7 +510,7 @@ function readStoredDecimalInteger(value: unknown): number | undefined {
     typeof value === "number"
       ? value
       : isString(value) && STORED_DECIMAL_INTEGER.test(value)
-        ? +value
+        ? Number(value)
         : Number.NaN;
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }

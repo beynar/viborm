@@ -27,7 +27,7 @@ const getFamily = usePGliteSchemaFamily(cascadeSchema);
  * and an `increment: 0` move no slot at all and must be accepted — the verdict the
  * ROOT already makes.
  */
-const OCCUPIED_AT_DEPTH = /current relation is occupied/;
+const OCCUPIED_AT_DEPTH = /while occupied/;
 
 describe("nested update PK-transition cascade boundary (finding #1)", () => {
   for (const substrate of ["tx", "batch"] as const) {

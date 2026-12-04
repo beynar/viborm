@@ -31,8 +31,7 @@ const WITH_RECURSIVE = /WITH RECURSIVE\b/;
 const SIBLING_RANK_ASC = /"sibling_rank"\s+ASC/;
 const DISPLAY_LABEL_ASC = /"display_label"\s+ASC/;
 const NOTE_POSITION_ASC = /"note_position"\s+ASC/;
-const DEPTH_REFUSAL =
-  /recurse\.depth must be a positive safe integer between 1 and 1000/;
+const DEPTH_REFUSAL = /recurse\.depth must be 1\.\.1000/;
 const WHERE_REFUSAL = /where/;
 
 interface StatementObservation {
@@ -278,7 +277,7 @@ async function cycles(
     world.engine.execute("recursiveNode", "findMany", args),
     (error: unknown) =>
       error instanceof QueryEngineError &&
-      error.message === `Recursive relation '${relation}' contains a cycle.`
+      error.message === `Recursive '${relation}' has a cycle.`
   );
   assert.equal(world.driver.statements.length, statementCount + 1);
 }

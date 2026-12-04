@@ -85,7 +85,7 @@ export function checkStoredReference(
       fail(
         "FK010",
         `FK '${foreignField}' is decimal[]`,
-        "Use scalar",
+        "Use a scalar field",
         foreignField
       );
       continue;

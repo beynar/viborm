@@ -86,7 +86,7 @@ describeIf("MySQL2 $rows", () => {
       const bob = base.$extends(policy).$as({ name: "Bob" });
       await expect(
         bob.$queryRaw`SELECT p.id FROM ${bob.page.$rows("p")}`
-      ).rejects.toThrow("$rows() needs a driver bound to its database");
+      ).rejects.toThrow("$rows() requires a namespace.");
     } finally {
       await base.$disconnect();
       await pool.end();

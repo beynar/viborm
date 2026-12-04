@@ -98,7 +98,7 @@ const agrees = (
 
 // Refused at admission since 1.2.0 (engine-14): the issue path names the field.
 const sentence = (path: string, kind: string): string =>
-  `Validation failed for doc.findMany: ${path}: JSON filter cannot combine 'path' with the ${kind} sentinel: the sentinels distinguish the database NULL from the JSON null value of the WHOLE column. Use 'path' with 'equals: null' to test for a JSON null at that path.`;
+  `Validation failed for doc.findMany: ${path}: JSON filter cannot combine 'path' with ${kind}; use 'equals: null'.`;
 
 describe("G4-01 repair 3 review — the JSON sentinel refusal names its own field", () => {
   for (const [kind, sentinel] of [

@@ -59,10 +59,8 @@ const holder = s
   .map("r13_holders");
 const schema = { badge, holder };
 
-const NULL_CODE =
-  "Cannot connect relation 'badge': the located target's referenced field 'code' is null.";
-const NULL_CODE_HOLDERS =
-  "Cannot connect relation 'holders': the located target's referenced field 'code' is null.";
+const NULL_CODE = "Cannot connect 'badge': target 'code' is null.";
+const NULL_CODE_HOLDERS = "Cannot connect 'holders': target 'code' is null.";
 
 /** Children first: a table is dropped before the table it references. */
 const TABLES = ["r13_holders", "r13_badges"];

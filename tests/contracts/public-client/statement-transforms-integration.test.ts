@@ -431,7 +431,7 @@ describe("integrated statement transforms", () => {
       await expect(derived.author.findMany()).rejects.toMatchObject({
         name: UnsupportedOperationError.name,
         message: expect.stringContaining(
-          "2 bound values, above the verified limit of 1"
+          "statement needs 2 bind params (limit 1)"
         ),
       });
       expect(providerQuery).not.toHaveBeenCalled();

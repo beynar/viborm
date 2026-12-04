@@ -126,7 +126,9 @@ describe("adversarial PostgreSQL round trip", () => {
     await expect(
       createMigrationClient(required).push({ dryRun: true })
     ).rejects.toMatchObject({
-      message: expect.stringContaining("manual data migration"),
+      message: expect.stringContaining(
+        "without default to populated table; add nullable, backfill, then SET NOT NULL"
+      ),
     });
   });
 
@@ -355,7 +357,7 @@ describe("adversarial PostgreSQL round trip", () => {
     await expect(createMigrationClient(after).push()).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED,
       message: expect.stringContaining(
-        'Polymorphic storage "tagged_note.subject" stores "post.v1"'
+        'Polymorphic "tagged_note.subject" stores undeclared "post.v1"'
       ),
     });
     await expect(

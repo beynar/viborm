@@ -16,7 +16,8 @@ import { syncLiveSchema as push } from "@tests/fixtures/sync-schema";
 import { beforeAll, describe, expect, it } from "vitest";
 
 const ORPHANED_CARRIER = /viborm_decimal_amount_10_2/;
-const UNMARKED_TEXT_STORAGE = /unmarked TEXT storage/i;
+const UNMARKED_TEXT_STORAGE =
+  /Cannot adopt TEXT on .* as fixed-decimal (?:scalar|list); only scalar INTEGER adopts automatically\./;
 const CHANGE_REJECTED = /Change rejected/;
 
 function ledgerModel(field: string, precision: number, scale: number) {

@@ -3,12 +3,9 @@ import { QueryError, VibORMErrorCode } from "@errors";
 import { describe, it } from "vitest";
 import { closeWorld, createWorld, seedNote, seedPerson } from "./world";
 
-const INVALID_STRING_RESULT =
-  /incompatible with the string scalar domain: a required scalar is null/;
-const INVALID_ENUM_RESULT =
-  /incompatible with the enum scalar domain: the value is not a declared enum member/;
-const INVALID_INTEGER_RESULT =
-  /incompatible with the int scalar domain: the integer is outside the safe range/;
+const INVALID_STRING_RESULT = /invalid string result: required scalar is null/;
+const INVALID_ENUM_RESULT = /invalid enum result: invalid/;
+const INVALID_INTEGER_RESULT = /invalid int result: outside safe integer range/;
 
 /**
  * Q-R01 probe. Every leaf is decoded strictly, at every placement, and a

@@ -299,7 +299,7 @@ const buildJsonFilterSchema = <S extends V.Schema>(
 };
 
 const nullWriteRefusal = (nullable: boolean): string =>
-  `Use ${nullable ? "DbNull or JsonNull" : "JsonNull"} instead of null in JSON write.`;
+  `Pass ${nullable ? "DbNull or JsonNull" : "JsonNull"} instead of null in JSON write.`;
 
 const buildJsonWriteOperand = <
   F extends ScalarState<"json">,

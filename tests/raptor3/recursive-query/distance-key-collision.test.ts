@@ -59,7 +59,7 @@ const reservedSchema = { place: reservedPlace };
 
 const RESERVED = {
   code: "F010",
-  message: `Model 'place' declares a member named '_distance'; '_distance' is reserved for distance results. Rename it, and use .map("_distance") on a renamed scalar to keep its column name.`,
+  message: `'place._distance' is reserved (distance results); rename and use .map("_distance")`,
   severity: "error",
   model: "place",
   field: "_distance",

@@ -149,7 +149,7 @@ function assertMalformedResultFailure(
   assert.equal(failure.code, VibORMErrorCode.QUERY_RESULT_INVALID, diagnostic);
   assert.equal(
     failure.message,
-    `The "${operation}" result is incompatible with the int scalar domain: the value is not a canonical integer.`,
+    `"${operation}" invalid int result: not an integer.`,
     diagnostic
   );
   assert.deepEqual(
@@ -159,7 +159,7 @@ function assertMalformedResultFailure(
       model: "entity",
       operation,
       scalarType: "int",
-      reason: "the value is not a canonical integer",
+      reason: "not an integer",
       ...(progress ? { recordSeriesProgress: progress } : {}),
     },
     diagnostic

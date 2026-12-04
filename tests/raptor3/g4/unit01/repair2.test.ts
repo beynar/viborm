@@ -14,15 +14,15 @@ import { describe, it } from "vitest";
 import { differential, seedPost, type World } from "./world";
 
 const EXPECTED_ERROR_PATTERN = /<=>/;
-const PGVECTOR_ENABLED_POSTGRESQL_PATTERN = /pgvector-enabled PostgreSQL/;
+const PGVECTOR_ENABLED_POSTGRESQL_PATTERN = /requires pgvector/;
 const VECTOR_DISTANCE_SELECT_REQUIRES_PGVECTOR_ENABLED_PATTERN =
-  /vector distance select requires a pgvector-enabled PostgreSQL driver/;
+  /vector\.select is not supported\. vector distance requires pgvector/;
 const VECTOR_ORDERING_REQUIRES_PGVECTOR_ENABLED_POSTGRESQL_PATTERN =
-  /vector ordering requires a pgvector-enabled PostgreSQL driver/;
+  /vector\.orderBy is not supported\. vector orderBy requires pgvector/;
 const DIMENSION_MISMATCH_FOR_EMBEDDING_EXPECTED_VALUES_PATTERN =
-  /dimension mismatch for 'embedding': expected 3 values, received 2\./;
+  /Vector 'embedding' expected 3, got 2\./;
 const GEOPOINT_REQUIRES_PROVIDER_WITH_ITS_PHYSICAL_PATTERN =
-  /GeoPoint requires a provider with its physical point tier enabled\./;
+  /GeoPoint unsupported\./;
 
 /**
  * Repair-2 witnesses (review follow-up findings B, C and D). Every observable

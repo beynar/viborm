@@ -337,7 +337,7 @@ describe("loadConfig", () => {
         code: "R002",
         model: "user",
         relation: "profile",
-        message: "'user.profile' has no inverse relation in 'profile'",
+        message: "'user.profile' has no inverse in 'profile'",
       })
     );
   });

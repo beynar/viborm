@@ -3,9 +3,9 @@ import { describe, it } from "vitest";
 import { closeWorld, createWorld, seedAuthor } from "./world";
 
 const INVALID_BOOLEAN_RESULT =
-  /The "findMany" result is incompatible with the boolean scalar domain: the value is not true, false, zero, or one\./;
+  /"findMany" invalid boolean result: not a boolean\./;
 const UNSAFE_INTEGER_RESULT =
-  /The "findMany" result is incompatible with the int scalar domain: the integer is outside the safe range\./;
+  /"findMany" invalid int result: outside safe integer range\./;
 
 describe("G4-01 scalar codec crossings (SC-01..SC-14, SL-01..SL-10, Q-R01)", () => {
   it("decodes every admitted scalar domain from its physical spelling", async () => {

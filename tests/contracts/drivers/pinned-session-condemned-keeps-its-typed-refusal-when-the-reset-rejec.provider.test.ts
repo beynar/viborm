@@ -21,7 +21,7 @@ describe("PGlite condemns the one client it cannot hand back", () => {
       );
       expect(thrown).toBeInstanceOf(ConnectionError);
       expect(thrown instanceof Error ? thrown.message : "").toContain(
-        "advisory-lock state"
+        "lock state unknown"
       );
       expect(
         thrown instanceof ConnectionError ? thrown.originalCause : undefined
@@ -30,7 +30,7 @@ describe("PGlite condemns the one client it cannot hand back", () => {
         withPinnedSession(driver, () => Promise.resolve(1))
       );
       expect(second instanceof Error ? second.message : "").toContain(
-        "will pin no further migration session"
+        "condemned after failed"
       );
       const rows = await driver._executeRaw("SELECT 1 AS one");
       expect(rows.rows).toEqual([{ one: 1 }]);

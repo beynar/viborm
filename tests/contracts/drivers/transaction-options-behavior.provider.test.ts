@@ -26,7 +26,7 @@ const ISOLATION_SQL = /SET TRANSACTION ISOLATION LEVEL/i;
 const SELECT_SQL = /select/i;
 const ANY_LEVEL_SQL =
   /READ UNCOMMITTED|READ COMMITTED|REPEATABLE READ|SERIALIZABLE/;
-const NESTED_REASON = /runs inside the outer transaction/;
+const NESTED_REASON = /nested tx inherits outer isolation level/;
 
 /**
  * One PGlite for the whole worker, one private schema for this file, emptied

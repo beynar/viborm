@@ -984,7 +984,7 @@ describe.skipIf(credentials === undefined)("Snowflake, a real account", () => {
         select: { revisions: { where: { rev: 2 }, select: { scores: true } } },
       }),
     ])
-      await expect(read).rejects.toThrow("a required scalar is null");
+      await expect(read).rejects.toThrow("required scalar is null");
   });
 
   it("reads and filters an instant before 1970 through a dateTime field", async () => {

@@ -303,9 +303,7 @@ export function runVectorBehavior({
             },
           },
         })
-      ).rejects.toThrow(
-        "Vector distance orderBy dimension mismatch for 'embedding': expected 3 values, received 2."
-      );
+      ).rejects.toThrow("Vector 'embedding' expected 3, got 2.");
     });
 
     test.each([

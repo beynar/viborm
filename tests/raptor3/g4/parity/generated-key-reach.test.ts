@@ -38,8 +38,7 @@ import { RecordingSQLiteDriver } from "../unit02/world";
 const INSERT_STATEMENT = /^\s*insert\b/i;
 const RETURNING_CLAUSE = /returning/i;
 /** One sentence, whichever verb creates the row. */
-const UNNAMEABLE =
-  /Returning generated values requires RETURNING support or one generated increment field/;
+const UNNAMEABLE = /Generated values need RETURNING or one increment/;
 
 /**
  * MySQL's transport profile on a credential-free driver: an interactive

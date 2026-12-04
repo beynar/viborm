@@ -797,7 +797,7 @@ describeIf("the shared FOUND-consumption rule on native MySQL", () => {
       expect(planted.state.planted).toBe(true);
       expect(outcome.value).toBeUndefined();
       expect((outcome.failure as Error).message).toBe(
-        "Cannot upsert relation 'notes': target record was not found for this parent."
+        "Cannot upsert 'notes': target not found for parent."
       );
       expect(
         await planter.note.findUnique({ where: { id: "n1" } })

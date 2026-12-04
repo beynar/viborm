@@ -1,3 +1,5 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
+// biome-ignore-all lint/performance/useTopLevelRegex: a regex in a test runs a handful of times.
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import type { BatchQuery, QueryExecutionContext, QueryResult } from "@drivers";
@@ -230,14 +232,14 @@ describe("G3P-03 existing array-owner composition", () => {
         prepareCandidateBatch(candidate, "setRecord", "createMany", {
           data: [],
         })
-      ).rejects.toThrow("No data to insert for createMany.");
+      ).rejects.toThrow("No data for createMany.");
 
       await expect(
         prepareCandidateBatch(candidate, "setRecord", "createMany", {
           data: [],
           select: { id: true, label: true },
         })
-      ).rejects.toThrow("No data to insert for createMany.");
+      ).rejects.toThrow("No data for createMany.");
 
       // The same payload on the DIRECT route is still the no-op, with the same
       // zero-width result window the package used to publish.
@@ -260,7 +262,7 @@ describe("G3P-03 existing array-owner composition", () => {
             data: [{ id: 1, cohort: "kept", label: "inserted", score: 10 }],
           }),
         ])
-      ).rejects.toThrow("No data to insert for createMany.");
+      ).rejects.toThrow("No data for createMany.");
 
       // The array refused while it was being prepared, so the sibling member
       // that CAN be written never reached the driver either.

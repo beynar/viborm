@@ -118,7 +118,7 @@ export function runBulkWhereUndefinedBehavior({
       await expect(deleted).rejects.toBeInstanceOf(ValidationError);
       await expect(deleted).rejects.toMatchObject({ code: "V4001" });
       await expect(deleted).rejects.toThrow(
-        "deleteMany would delete every row: its where names only undefined values (tenantId)"
+        "deleteMany would delete every row: where has only undefined keys (tenantId)"
       );
       await expect(
         db.post.updateMany({
@@ -126,7 +126,7 @@ export function runBulkWhereUndefinedBehavior({
           data: { title: "x" },
         })
       ).rejects.toThrow(
-        "updateMany would update every row: its where names only undefined values (tenantId, AND[0].id)"
+        "updateMany would update every row: where has only undefined keys (tenantId, AND[0].id)"
       );
       await expect(
         db.post.deleteMany({ where: { tenantId }, limit: 1 })
@@ -264,7 +264,7 @@ export function runBulkWhereUndefinedBehavior({
           data: { posts: { deleteMany: { title: undefined } } },
         })
       ).rejects.toThrow(
-        "posts.deleteMany: This nested deleteMany would delete every related row: its where names only undefined values (title)"
+        "posts.deleteMany: Nested deleteMany would delete every related row: where has only undefined keys (title)"
       );
       await expect(
         db.author.update({
@@ -273,7 +273,7 @@ export function runBulkWhereUndefinedBehavior({
             posts: { deleteMany: [{ id: "p1" }, { NOT: { id: undefined } }] },
           },
         })
-      ).rejects.toThrow("posts.deleteMany.1: This nested deleteMany");
+      ).rejects.toThrow("posts.deleteMany.1: Nested deleteMany");
       await expect(
         db.author.update({
           where: { id: "a1" },
@@ -287,7 +287,7 @@ export function runBulkWhereUndefinedBehavior({
           },
         })
       ).rejects.toThrow(
-        "posts.updateMany.where: This nested updateMany would update every related row"
+        "posts.updateMany.where: Nested updateMany would update every related row"
       );
       expect(statements).toEqual([]);
       expect(await db.post.count()).toBe(3);

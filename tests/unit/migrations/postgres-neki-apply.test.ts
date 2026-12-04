@@ -443,7 +443,7 @@ describe.each([
     await expect(applying).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
       message: expect.stringContaining(
-        "statement 1 of this migration runs UPDATE after ALTER TABLE in one dispatch"
+        "stmt 1 (UPDATE) after ALTER TABLE in one dispatch"
       ),
       meta: { feature: "dependent statements in one dispatch" },
     });

@@ -471,7 +471,7 @@ export function runPolymorphicCollectionReadBehavior(
       });
       await expect(full).rejects.toBeInstanceOf(QueryEngineError);
       await expect(full).rejects.toThrow(
-        "Polymorphic relation 'items' references a missing 'clip' record."
+        "Polymorphic 'items' missing 'clip' record."
       );
 
       // AND the allow-list cannot hide it: `only: ["article"]` asks for nothing
@@ -481,17 +481,13 @@ export function runPolymorphicCollectionReadBehavior(
           where: { id: gallery.id },
           include: { items: { only: ["article"] } },
         })
-      ).rejects.toThrow(
-        "Polymorphic relation 'items' references a missing 'clip' record."
-      );
+      ).rejects.toThrow("Polymorphic 'items' missing 'clip' record.");
       await expect(
         client.gallery.findUniqueOrThrow({
           where: { id: gallery.id },
           include: { items: { only: [] } },
         })
-      ).rejects.toThrow(
-        "Polymorphic relation 'items' references a missing 'clip' record."
-      );
+      ).rejects.toThrow("Polymorphic 'items' missing 'clip' record.");
     });
 
     test("a singular inverse returns one row or null, and a plural one an array", async () => {

@@ -628,7 +628,7 @@ const m2mScenarios: Scenario<ManyToManySchema>[] = [
     // guard on one invariant (the AGENTS.md ban); the correlated probe already owns it.
     name: "m2m connect then overlapping upsert: the upsert's probe decides first",
     expectReject: true,
-    expectedError: "Cannot upsert relation 'tags': target record was not found",
+    expectedError: "Cannot upsert 'tags': target not found",
     seed: m2mBaselineSeed,
     act: (client) =>
       client.post.update({

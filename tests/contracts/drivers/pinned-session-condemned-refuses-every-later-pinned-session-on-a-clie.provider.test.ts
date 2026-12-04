@@ -18,13 +18,13 @@ describe("PGlite condemns the one client it cannot hand back", () => {
         withPinnedSession(driver, discardingBody())
       );
       expect(thrown instanceof Error ? thrown.message : "").toContain(
-        "advisory-lock state"
+        "lock state unknown"
       );
       const second = await rejection(
         withPinnedSession(driver, () => Promise.resolve(1))
       );
       expect(second instanceof Error ? second.message : "").toContain(
-        "advisory-lock state"
+        "condemned after failed"
       );
       const rows = await driver._executeRaw("SELECT 1 AS one");
       expect(rows.rows).toEqual([{ one: 1 }]);

@@ -12,19 +12,19 @@ const INVALID_PROVIDER_RECURSIVE_IDENTITY_PATTERN =
   /Invalid provider recursive identity/;
 const INVALID_PROVIDER_STRING_PATTERN = /Invalid provider string/;
 const INVALID_PROVIDER_DUPLICATE_RECURSIVE_NODE_PATTERN =
-  /Invalid provider duplicate recursive node/;
+  /Invalid provider recursive node/;
 const INVALID_PROVIDER_RECURSIVE_EDGE_ENDPOINT_PATTERN =
   /Invalid provider recursive edge endpoint/;
 const INVALID_PROVIDER_UNREACHABLE_RECURSIVE_NODE_PATTERN =
-  /Invalid provider unreachable recursive node/;
+  /Invalid provider recursive unreachable node/;
 const INVALID_PROVIDER_DUPLICATE_RECURSIVE_EDGE_PATTERN =
-  /Invalid provider duplicate recursive edge/;
+  /Invalid provider recursive edge/;
 const INVALID_PROVIDER_RECURSIVE_DEPTH_PATTERN =
   /Invalid provider recursive depth/;
 const INVALID_PROVIDER_EXHAUSTIVE_RECURSIVE_DEPTH_PATTERN =
-  /Invalid provider exhaustive recursive depth/;
+  /Invalid provider recursive depth/;
 const RECURSIVE_RELATION_CHILDREN_CONTAINS_CYCLE_PATTERN =
-  /Recursive relation 'children' contains a cycle/;
+  /Recursive 'children' has a cycle/;
 const INVALID_PROVIDER_RECURSIVE_NODE_PATTERN =
   /Invalid provider recursive node/;
 const INVALID_PROVIDER_RECURSIVE_EDGE_PATTERN =

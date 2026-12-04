@@ -190,7 +190,7 @@ function counterCells(substrate: () => Client) {
       });
     expect(String((await upsert()).credit)).toBe("10.5");
     await expect(upsert()).rejects.toThrow(
-      "Cannot divide decimal field 'credit' by zero."
+      "Cannot divide decimal 'credit' by zero."
     );
   });
 }

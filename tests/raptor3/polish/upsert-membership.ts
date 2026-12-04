@@ -169,7 +169,7 @@ export const upsertMembershipScenario: ScenarioDefinition = {
         // Preserve the measured private G2 diagnostic at this atomic-use cut.
         assert.equal(
           observation.outcome.failure.message,
-          "Cannot upsert relation 'children': target record was not found for this parent."
+          "Cannot upsert 'children': target not found for parent."
         );
         assert(isRecord(observation.outcome.failure.meta));
         assert.notEqual(observation.outcome.failure.meta.raceable, true);

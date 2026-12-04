@@ -54,7 +54,7 @@ const DROP_DIGEST = /^DROP VIEW .*view_digest/;
 const DROP_FEED = /^DROP VIEW .*view_feed/;
 const DROP_POSTS = /^DROP TABLE .*view_posts/;
 const VIEW_OVER_FOREIGN_VIEW =
-  /relation "view_feed" is a view VibORM did not create, but this schema declares a view/;
+  /"view_feed" unmanaged view \(not VibORM\) conflicts with view\./;
 
 /** One version of the schema. */
 interface Shape {
@@ -133,9 +133,8 @@ function schemaOf(
 }
 
 /** What a push says of a materialized view's creation. */
-const COMPUTED =
-  " (computed by its CREATE, which runs the whole query; its readers wait until the migration commits)";
-const NO_KEY = /has no key to be refreshed concurrently by/;
+const COMPUTED = " (computed by CREATE; readers wait until commit)";
+const NO_KEY = /needs a key for concurrent \$refresh\./;
 const ROLLED_BACK = /rolled back on purpose/;
 
 /** The client calls these tests make on the schema of a shape. */

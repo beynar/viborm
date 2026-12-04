@@ -83,8 +83,6 @@ describe("Create Args - Simple Model Runtime", () => {
       },
     };
     const result = parse(schema, input);
-    const age = schema.entries.data.entries.age;
-    const resultAge = parse(age, undefined);
     expect(result.issues).toBeUndefined();
     if (!result.issues) {
       // Schema injects defaults for optional fields with defaults

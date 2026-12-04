@@ -73,7 +73,7 @@ test("SQL parameters cannot smuggle references from another model or an object",
     })
   ).rejects.toMatchObject({
     code: "V8003",
-    message: expect.stringContaining("same model"),
+    message: expect.stringContaining("must target 'entry'"),
   });
   await expect(
     db.entry.count({
@@ -83,7 +83,7 @@ test("SQL parameters cannot smuggle references from another model or an object",
     })
   ).rejects.toMatchObject({
     code: "V8003",
-    message: expect.stringContaining("direct interpolation"),
+    message: expect.stringContaining("must be top-level"),
   });
   expect(await db.entry.count()).toBe(3);
 });

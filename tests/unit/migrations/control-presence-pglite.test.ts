@@ -71,7 +71,7 @@ describe("PostgreSQL control presence", () => {
       });
       await expect(ensureControlTables(driver, command)).rejects.toMatchObject({
         code: VibORMErrorCode.MIGRATION_INVALID_STATE,
-        message: "Migration control tables have an unexpected definition",
+        message: "Control tables unexpected definition",
       });
     } finally {
       await driver._disconnect();

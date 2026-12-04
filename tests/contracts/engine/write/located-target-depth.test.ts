@@ -40,7 +40,7 @@ class BeforeBatchDriver extends BatchOnlyPGliteDriver {
   }
 }
 
-const NOT_FOUND_FOR_PARENT = /target record was not found for this parent/;
+const NOT_FOUND_FOR_PARENT = /target not found for parent/;
 
 type Schema = Record<string, ReturnType<typeof s.model>>;
 

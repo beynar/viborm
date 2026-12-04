@@ -18,7 +18,7 @@ import { isRecord } from "@validation/value-guards";
 import Database from "better-sqlite3";
 import { describe, it } from "vitest";
 
-const OMITTED_PREPARED_RESULT = /omitted the prepared result/;
+const OMITTED_PREPARED_RESULT = /omitted result for/;
 const SELECT_STATEMENT = /^SELECT\b/i;
 
 const PARENT_INSERT = /^INSERT INTO "g3_author_execution_parents"/;
@@ -253,7 +253,7 @@ describe("G3-02 author execution regressions", () => {
       );
       assert.equal(
         loneFailure.message,
-        'The "createMany" result is incompatible with the int scalar domain: the value is not a canonical integer.',
+        '"createMany" invalid int result: not an integer.',
         loneDiagnostic
       );
       const { recordSeriesProgress: loneProgress, ...loneMeta } = {
@@ -266,7 +266,7 @@ describe("G3-02 author execution regressions", () => {
           model: "record",
           operation: "createMany",
           scalarType: "int",
-          reason: "the value is not a canonical integer",
+          reason: "not an integer",
         },
         loneDiagnostic
       );
@@ -391,7 +391,7 @@ describe("G3-02 author execution regressions", () => {
       assert(batchFailure instanceof QueryError, batchDiagnostic);
       assert.equal(
         batchFailure.message,
-        'The "createMany" result is incompatible with the int scalar domain: the value is not a canonical integer.',
+        '"createMany" invalid int result: not an integer.',
         batchDiagnostic
       );
       // The one member of the call (its parent row, with the child under

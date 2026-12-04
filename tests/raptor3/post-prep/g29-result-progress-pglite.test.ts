@@ -150,7 +150,7 @@ describe("G2.9 generated-result progress [commands]", () => {
       );
       assert.equal(
         failure.message,
-        'The "create" result is incompatible with the int scalar domain: the value is not a canonical integer.',
+        '"create" invalid int result: not an integer.',
         diagnostic
       );
       assert.deepEqual(
@@ -160,7 +160,7 @@ describe("G2.9 generated-result progress [commands]", () => {
           model: "entity",
           operation: "create",
           scalarType: "int",
-          reason: "the value is not a canonical integer",
+          reason: "not an integer",
           // The statement was acknowledged before its answer was read: the
           // failure says the row stands (1.14.0 said nothing of it).
           recordSeriesProgress: {

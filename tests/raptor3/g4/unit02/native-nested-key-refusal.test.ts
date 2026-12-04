@@ -32,7 +32,7 @@ const provider = process.env.VIBORM_RAPTOR3_PROVIDER;
 const port = Number(process.env.VIBORM_RAPTOR3_PROVIDER_PORT ?? "0");
 
 const ARITY_SET_INCREMENT =
-  "UnsupportedOperationError: Primary key field 'id' accepts exactly one update operation; received set, increment.";
+  "UnsupportedOperationError: PK 'id' requires one update op; got set, increment.";
 
 interface Outcome {
   readonly answer: string;

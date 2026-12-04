@@ -178,8 +178,7 @@ describe("G4-02 §5.4 — the malformed-result cut around the folded root create
       {
         name: "QueryError",
         code: (seen.failure as QueryError).code,
-        message:
-          'The "create" result is incompatible with the int scalar domain: the value is not a canonical integer.',
+        message: '"create" invalid int result: not an integer.',
         meta: undefined,
       }
     );
@@ -190,7 +189,7 @@ describe("G4-02 §5.4 — the malformed-result cut around the folded root create
         model: "entity",
         operation: "create",
         scalarType: "int",
-        reason: "the value is not a canonical integer",
+        reason: "not an integer",
       },
       "a TRANSACTION rolls back, so there is no committed segment to report"
     );
@@ -227,7 +226,7 @@ describe("G4-02 §5.4 — the malformed-result cut around the folded root create
     };
     assert.equal(
       observed.message,
-      'The "create" result is incompatible with the int scalar domain: the value is not a canonical integer.'
+      '"create" invalid int result: not an integer.'
     );
     assert.deepEqual(
       observed.meta.recordSeriesProgress,
@@ -327,7 +326,7 @@ describe("G4-02 §5.4 — the malformed-result cut around the folded root create
         model: "entity",
         operation: "create",
         scalarType: "int",
-        reason: "the value is not a canonical integer",
+        reason: "not an integer",
       },
       "no series, no progress record"
     );

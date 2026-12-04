@@ -125,8 +125,7 @@ const UNTOUCHED = { counters: [["c1", "t0", 10]], tags: [], slots: [] };
  * positions that reach it (create leaf at construction, adopt arm at compile) cannot
  * drift into two sentences again.
  */
-const NULL_REFERENCE_KEY =
-  "Cannot update relation key field 'token' to null while mutating relation 'tags'. A null reference names no row for that relation to point at.";
+const NULL_REFERENCE_KEY = "Cannot null key 'token' during 'tags'.";
 
 export function registerSqlOperandWallBehavior(
   name: string,
@@ -186,9 +185,7 @@ export function registerSqlOperandWallBehavior(
             where: { id: "c1" },
             data: { seq: operand, slots: { create: { id: "s1" } } },
           })
-        ).rejects.toThrow(
-          "Cannot update relation key field 'seq' with a non-literal operation while mutating relation 'slots'. Use a literal value or '{ set: ... }'."
-        );
+        ).rejects.toThrow("Non-literal key 'seq' update during 'slots'.");
       }
       expect(await state(client)).toEqual(UNTOUCHED);
 

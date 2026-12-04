@@ -543,12 +543,12 @@ export function runListJsonFilterBehavior({
           findNames({
             metadata: { path: ['pet".name'], equals: "Fido" },
           })
-        ).rejects.toThrow("portable JSON path");
+        ).rejects.toThrow("JSON path cannot contain '\"' or '\\'.");
         await expect(
           findNames({
             metadata: { path: ["pet\\name"], equals: "Fido" },
           })
-        ).rejects.toThrow("portable JSON path");
+        ).rejects.toThrow("JSON path cannot contain '\"' or '\\'.");
         expect(await requireClient(client).entry.count()).toBe(5);
       });
 
@@ -833,7 +833,9 @@ export function runListJsonFilterBehavior({
                 mode: "insensitive",
               },
             })
-          ).rejects.toThrow("mode: 'insensitive'");
+          ).rejects.toThrow(
+            "JSON mode 'insensitive' requires string_* operator."
+          );
           expect(await requireClient(client).entry.count()).toBe(5);
         });
       });
@@ -941,7 +943,7 @@ export function runListJsonFilterBehavior({
         ]) {
           await expect(
             findNames({ metadata: { path, equals: "dark" } })
-          ).rejects.toThrow("unsupported path string");
+          ).rejects.toThrow("Invalid JSON path");
         }
         expect(await requireClient(client).entry.count()).toBe(3);
       });
@@ -951,10 +953,10 @@ export function runListJsonFilterBehavior({
         // The parsed segment carries a '"', which no dialect can address
         await expect(
           findNames({ metadata: { path: '$."a b"', equals: "x" } })
-        ).rejects.toThrow("portable JSON path");
+        ).rejects.toThrow("JSON path cannot contain '\"' or '\\'.");
         await expect(
           findNames({ metadata: { path: "$.a\\b", equals: "x" } })
-        ).rejects.toThrow("portable JSON path");
+        ).rejects.toThrow("JSON path cannot contain '\"' or '\\'.");
       });
     });
 

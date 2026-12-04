@@ -30,7 +30,7 @@ import { describe, expect, test } from "vitest";
  * left free; the driver, the subject, and the synthetic limit are pinned.
  */
 const CAPACITY_REFUSAL =
-  /^Driver 'pglite' cannot execute this operation because one indivisible statement needs \d+ bound values, above the verified limit of 1\.$/;
+  /^Driver 'pglite' cannot run operation: statement needs \d+ bind params \(limit 1\)\.$/;
 
 /** PACKAGE E — the composed continuation on interactive and batch substrates.
  *  Each substrate takes a private schema on the worker's shared database; every

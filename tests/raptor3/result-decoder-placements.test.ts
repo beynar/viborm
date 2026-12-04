@@ -925,8 +925,7 @@ async function scriptedFailure(
   }
 }
 
-const NOT_A_ROW =
-  'The "findMany" result is incompatible with the row scalar domain: a requested document is not a provider row.';
+const NOT_A_ROW = '"findMany" invalid row result: not a row.';
 
 describe("the document rule at the later placements", () => {
   it("reads a variant arm's members by position and refuses one that is no document", async () => {
@@ -965,7 +964,7 @@ describe("the document rule at the later placements", () => {
         ),
         "message"
       ),
-      "Polymorphic relation 'subject' references a missing 'other' record."
+      "Polymorphic 'subject' missing 'other' record."
     );
   });
 
@@ -1048,7 +1047,7 @@ describe("the document rule at the later placements", () => {
     assert.ok(failure instanceof QueryError);
     assert.equal(
       failure.message,
-      'The "findMany" result is incompatible with the recursive depth scalar domain: an edge is not reachable at its recorded depth.'
+      '"findMany" invalid recursive depth result: invalid.'
     );
   });
 });

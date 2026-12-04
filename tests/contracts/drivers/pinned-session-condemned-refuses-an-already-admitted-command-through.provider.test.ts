@@ -41,11 +41,11 @@ describe("PGlite condemns the one client it cannot hand back", () => {
       const condemnation = await condemning;
       expect(
         condemnation instanceof Error ? condemnation.message : ""
-      ).toContain("advisory-lock state");
+      ).toContain("lock state unknown");
       const outcome = await refused;
       expect(bodyRan).toBe(false);
       expect(outcome instanceof Error ? outcome.message : "").toContain(
-        "will pin no further migration session"
+        "condemned after failed"
       );
       const created = await alpha._executeRaw(
         "SELECT to_regclass('beta_ran') AS present"

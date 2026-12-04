@@ -111,8 +111,7 @@ describe("postgres.js transaction during a server outage", () => {
 
       await expect(orm.invoice.count()).rejects.toMatchObject({
         code: VibORMErrorCode.TRANSACTION_FAILED,
-        message:
-          'Driver "postgres" is unavailable after transaction cleanup failed.',
+        message: 'Driver "postgres" unavailable after cleanup failure.',
       });
       const { rows } = await database.query(
         "SELECT count(*)::int AS total FROM pgjs_wire_invoice WHERE customer = 'inside-dead-session'"

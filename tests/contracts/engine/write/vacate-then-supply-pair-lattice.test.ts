@@ -44,14 +44,14 @@ const PAIR_ARMS: Record<string, unknown> = {
 function disposition(error: unknown): string {
   if (error === undefined) return "EXECUTED";
   const message = (error as Error).message;
-  if (message.includes("Unsupported to-one operation combination")) {
+  if (message.includes("Invalid to-one ops")) {
     return "VALIDATION-GUARD";
   }
   if (message.includes("requires ordered series execution")) {
     return "SUBSTRATE-GUARD";
   }
   if (message.includes("Unique constraint")) return "DATABASE-UNIQUE";
-  if (message.includes("Split these operations into separate queries")) {
+  if (message.includes("depends on '")) {
     return "OWN-WRITE-LEDGER";
   }
   return `UNCLASSIFIED: ${message}`;

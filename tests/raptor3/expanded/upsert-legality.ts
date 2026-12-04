@@ -1,3 +1,5 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
+// biome-ignore-all lint/performance/useTopLevelRegex: a regex in a test runs a handful of times.
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import { s } from "@schema";
@@ -195,7 +197,7 @@ export const upsertLegalityScenarios: ScenarioDefinition[] = cases.map(
           assert.equal(observation.outcome.failure.code, "V7001");
           assert.equal(
             observation.outcome.failure.message,
-            "Cannot update relation key field 'authorId' with a non-literal operation while mutating relation 'author'. Use a literal value or '{ set: ... }'."
+            "Non-literal key 'authorId' update during 'author'."
           );
         },
       };

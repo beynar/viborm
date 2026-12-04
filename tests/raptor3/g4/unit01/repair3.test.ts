@@ -19,7 +19,7 @@ import {
 } from "./world";
 
 const SAME_DECIMAL_DOMAIN_REQUIRED =
-  /Two decimals compare exactly only when they declare the same precision and scale\.$/;
+  /decimal\(\d+,\d+\) != '[^']+' decimal\(\d+,\d+\)\.$/;
 
 /**
  * Repair-3 witnesses (review follow-up-2 findings H, I and J). All three are
@@ -106,10 +106,7 @@ describe("G4-01 repair 3 — the cursor refusal identity (finding H, Q-P01)", ()
         `${label}\n  candidate ${JSON.stringify(seen.candidate)}\n  shipped   ${JSON.stringify(seen.shipped)}`
       );
       // Absolute: the agreement is on the SHIPPED sentence, not on any sentence.
-      assert.equal(
-        message(seen.shipped),
-        "Cursor pagination supports direct scalar sort directions only; relation and vector-distance orderBy are not supported."
-      );
+      assert.equal(message(seen.shipped), "Cursor requires scalar orderBy.");
     });
 
   it("still pages a direct scalar order beside a cursor on both engines", async () => {
@@ -152,7 +149,7 @@ describe("G4-01 repair 3 — the JSON sentinel-with-path refusal (finding I, Q-W
       // actionable when several JSON columns share one filter.
       assert.equal(
         message(seen.shipped),
-        `Validation failed for author.findMany: where.profile: JSON filter cannot combine 'path' with the ${label} sentinel: the sentinels distinguish the database NULL from the JSON null value of the WHOLE column. Use 'path' with 'equals: null' to test for a JSON null at that path.`
+        `Validation failed for author.findMany: where.profile: JSON filter cannot combine 'path' with ${label}; use 'equals: null'.`
       );
     });
 
@@ -279,7 +276,7 @@ describe("G4-01 repair 3 — decimal field-reference domains (finding J, SC-04)"
     );
     assert.equal(
       message(seen.shipped),
-      "Field reference 'micros' cannot be compared with 'cents' on 'ledger': 'cents' is decimal(12,2) and 'micros' is decimal(12,4). Two decimals compare exactly only when they declare the same precision and scale."
+      "Field ref 'micros' on 'ledger' decimal(12,4) != 'cents' decimal(12,2)."
     );
   });
 
@@ -290,7 +287,7 @@ describe("G4-01 repair 3 — decimal field-reference domains (finding J, SC-04)"
     assert.equal(message(seen.candidate), message(seen.shipped));
     assert.equal(
       message(seen.shipped),
-      "Field reference 'cents' cannot be compared with 'micros' on 'ledger': 'micros' is decimal(12,4) and 'cents' is decimal(12,2). Two decimals compare exactly only when they declare the same precision and scale."
+      "Field ref 'cents' on 'ledger' decimal(12,2) != 'micros' decimal(12,4)."
     );
   });
 

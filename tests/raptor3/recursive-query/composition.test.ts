@@ -156,7 +156,7 @@ const MOVING_UPDATE = /^UPDATE\b.*SET "parentId"/;
 const CTE_NAME = /WITH RECURSIVE "([^"]+)"/g;
 const LEADING_VERB = /^\s*(\w+)/;
 const SAVEPOINT_NAME = /sp_[0-9a-f]+/g;
-const FK_CYCLE = "Recursive relation 'children' contains a cycle.";
+const FK_CYCLE = "Recursive 'children' has a cycle.";
 
 /**
  * The provider seen from the test: every statement (batched members included —
@@ -1657,7 +1657,7 @@ describe("RQ-06 recursive projections composed through the shipped client", () =
     assert.deepEqual(identity(recursiveRead.failure), {
       name: "QueryError",
       code: "V2004",
-      message: "Database table or column does not exist",
+      message: "Table or column not found",
       meta: {
         driver: "sqlite3",
         model: "node",
@@ -1833,7 +1833,7 @@ describe("RQ-06 recursive projections composed through the shipped client", () =
     assert.equal(recursive.failure.message, FK_CYCLE);
     // A malformed carrier is the operation's malformed result (cell 13).
     const malformedCarrier =
-      'The "update" result is incompatible with the recursive carrier scalar domain: the carrier is not an object.';
+      '"update" invalid recursive carrier result: not an object.';
     assert.ok(malformed.failure instanceof QueryError);
     assert.equal(malformed.failure.message, malformedCarrier);
     assert.equal(malformed.failure.meta.scalarType, "recursive carrier");
@@ -1952,14 +1952,14 @@ describe("RQ-06 recursive projections composed through the shipped client", () =
     });
 
     const malformed: [string, (carrier: Carrier) => unknown, string][] = [
-      ["recursive carrier", () => [], "the carrier is not an object"],
+      ["recursive carrier", () => [], "not an object"],
       [
         "recursive carrier",
         (carrier) => ({
           __rq_root: carrier.__rq_root,
           __rq_nodes: carrier.__rq_nodes,
         }),
-        "the carrier's root, nodes or edges member is not an array",
+        "invalid",
       ],
       // P2: 'b' is reached at level 1 and, through 'a', at level 2; without
       // the level-3 fact b → r, the hop from 'b' at level 2 omits its child.
@@ -1974,7 +1974,7 @@ describe("RQ-06 recursive projections composed through the shipped client", () =
               JSON.stringify(get(edge, "__rq_child")) === key("r") &&
               get(edge, "__rq_depth") === 3
           ),
-        "a hop below the cutoff omits some of its parent's children",
+        "invalid",
       ],
       [
         "recursive edge endpoint",
@@ -1984,7 +1984,7 @@ describe("RQ-06 recursive projections composed through the shipped client", () =
             "__rq_nodes",
             (node) => JSON.stringify(get(node, "__rq_key")) === key("b")
           ),
-        "an edge's child is not a carried node",
+        "invalid",
       ],
     ];
     for (const [scalarType, rewrite, reason] of malformed) {
@@ -1994,7 +1994,7 @@ describe("RQ-06 recursive projections composed through the shipped client", () =
       assert.deepEqual(identity(seen.failure), {
         name: "QueryError",
         code: "V2006",
-        message: `The "findUnique" result is incompatible with the ${scalarType} scalar domain: ${reason}.`,
+        message: `"findUnique" invalid ${scalarType} result: ${reason}.`,
         meta: {
           driver: "sqlite3",
           model: "node",
@@ -2022,14 +2022,13 @@ describe("RQ-06 recursive projections composed through the shipped client", () =
     assert.deepEqual(identity(ordinary.failure), {
       name: "QueryError",
       code: "V2006",
-      message:
-        'The "findUnique" result is incompatible with the collection scalar domain: a requested relation is not a provider array.',
+      message: '"findUnique" invalid collection result: not an array.',
       meta: {
         driver: "sqlite3",
         operation: "findUnique",
         scalarType: "collection",
         model: "node",
-        reason: "a requested relation is not a provider array",
+        reason: "not an array",
       },
     });
   });

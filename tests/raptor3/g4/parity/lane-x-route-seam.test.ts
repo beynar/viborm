@@ -95,7 +95,7 @@ describe("lane X — route seam and affected-row counts", () => {
       (error: unknown) =>
         error instanceof Error &&
         error.message ===
-          "Driver 'lane-x-window' omitted the prepared result for operation 'createMany'."
+          "Driver 'lane-x-window' omitted result for 'createMany'."
     );
   });
 });

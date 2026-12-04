@@ -198,7 +198,7 @@ test("create root refuses two kinds on a child-held to-one before any statement"
 
   expect(error).toBeInstanceOf(Error);
   expect((error as Error).message).toBe(
-    "Validation failed for hub.create: data.card: Unsupported to-one operation combination: create, connect"
+    "Validation failed for hub.create: data.card: Invalid to-one ops: create, connect"
   );
   // Validation rejects the payload before planning, so nothing ran.
   expect(statements).toEqual([]);
@@ -227,7 +227,7 @@ test("update root refuses two kinds on a child-held to-one before any statement"
 
   expect(error).toBeInstanceOf(Error);
   expect((error as Error).message).toBe(
-    "Validation failed for hub.update: data.card: Unsupported to-one operation combination: create, connect"
+    "Validation failed for hub.update: data.card: Invalid to-one ops: create, connect"
   );
   expect(statements).toEqual([]);
   await expect(client.card.findMany({ where: { hubId: 2 } })).resolves.toEqual(
@@ -262,7 +262,7 @@ test("update root refuses two kinds on a NON-unique child-held to-one (the two-r
   ).resolves.toEqual([]);
   expect(error).toBeInstanceOf(Error);
   expect((error as Error).message).toBe(
-    "Validation failed for hub.update: data.ticket: Unsupported to-one operation combination: create, connect"
+    "Validation failed for hub.update: data.ticket: Invalid to-one ops: create, connect"
   );
   expect(statements).toEqual([]);
 });
@@ -286,9 +286,7 @@ test("the parent-held control uses the same validation boundary", async () => {
         },
       },
     })
-  ).rejects.toThrow(
-    "Unsupported to-one operation combination: create, connect"
-  );
+  ).rejects.toThrow("Invalid to-one ops: create, connect");
 
   await client.hub.create({ data: { id: 5, label: "e" } });
   await expect(
@@ -302,9 +300,7 @@ test("the parent-held control uses the same validation boundary", async () => {
         },
       },
     })
-  ).rejects.toThrow(
-    "Unsupported to-one operation combination: create, connect"
-  );
+  ).rejects.toThrow("Invalid to-one ops: create, connect");
 });
 
 test("ONE kind on a child-held to-one still executes at both roots", async () => {

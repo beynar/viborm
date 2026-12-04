@@ -472,10 +472,10 @@ function createPinnedSessionView<D extends AnyDriver>(
   // The session's statements, its transactions' included, disclose failures
   // as the command's client does: only its `diagnostics`, not its chain.
   if (diagnostics !== undefined) {
-    Object.defineProperty(view, "boundContext", {
+    Object.defineProperty(view, "_bc", {
       value: snapshotExecutionContext(
         createExecutionContext({}, undefined, disclosingChain(diagnostics)),
-        driver["boundContext"]
+        driver._bc
       ),
     });
   }

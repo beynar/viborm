@@ -1379,7 +1379,7 @@ for (const mode of ["transaction", "atomicBatch"] as const) {
     };
 
     const singularUpdateManyMessage = (verb: string) =>
-      `updateMany matched 2 rows, so it cannot apply '${verb}' to relation 'items': that target's member-junction slot can belong to only one of them — the last row updated would take it from the others. Narrow the filter (or add 'limit: 1') so exactly one row matches, or write this relation in a separate call.`;
+      `updateMany (2) cannot '${verb}' 'items': single parent only.`;
 
     test("root updateMany refuses one singular member across two owners before writing", async () => {
       const family = getFamily();

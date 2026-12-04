@@ -43,11 +43,10 @@ import { isRecord } from "@validation/value-guards";
 import Database from "better-sqlite3";
 import { describe, it } from "vitest";
 
-const COMPOSED = "Query execution and write-outcome publication both failed.";
+const COMPOSED = "Query and write-outcome publication failed.";
 const LISTENER_FAILED = /^Cache invalidation failed after mutation/;
 const LISTENER_CLASS = "CacheConfigurationError";
-const MALFORMED =
-  'The "createMany" result is incompatible with the int scalar domain: the value is not a canonical integer.';
+const MALFORMED = '"createMany" invalid int result: not an integer.';
 
 /**
  * A batch-only transport, so the write window really is a batch and `submit()`

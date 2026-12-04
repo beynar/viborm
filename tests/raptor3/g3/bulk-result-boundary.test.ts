@@ -12,7 +12,7 @@ import { describe, it, vi } from "vitest";
 const DELETE_STATEMENT = /^DELETE\b/i;
 const UPDATE_STATEMENT = /^UPDATE\b/i;
 const EMPTY_CREATE_MANY_MEMBER =
-  /cannot include a row with no explicit scalar values/;
+  /skipDuplicates requires an explicit scalar per row/;
 
 class ObservedSQLiteDriver extends SQLite3Driver {
   readonly statements: string[] = [];

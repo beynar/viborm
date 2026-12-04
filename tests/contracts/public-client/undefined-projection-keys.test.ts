@@ -334,8 +334,6 @@ describe("an undefined sibling projection is not a second projection", () => {
         select: { title: true },
         include: { tags: true },
       } as never)
-    ).rejects.toThrow(
-      "Mutually exclusive fields cannot be used together: select, include"
-    );
+    ).rejects.toThrow("Cannot use both select and include");
   });
 });

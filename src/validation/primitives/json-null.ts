@@ -76,7 +76,7 @@ function refuseSentinel(
   return fail(
     allowed.length === 0
       ? `JSON null sentinels are not supported in ${where}.`
-      : `${sentinel.kind} is not supported in ${where}; use ${listKinds(allowed)}.`
+      : `${sentinel.kind} is not supported in ${where}; pass ${listKinds(allowed)}.`
   );
 }
 

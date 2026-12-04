@@ -458,9 +458,7 @@ export function runPolymorphicRelationBehavior(
           where: { id: onVideo.id },
           select: unnamedArmSelections.requiredComment,
         })
-      ).rejects.toThrow(
-        "Polymorphic relation 'subject' references a missing 'video' record."
-      );
+      ).rejects.toThrow("Polymorphic 'subject' missing 'video' record.");
     });
 
     test.runIf(options.name === "pg")(
@@ -598,7 +596,7 @@ export function runPolymorphicRelationBehavior(
       });
       await expect(optionalRead).rejects.toBeInstanceOf(QueryEngineError);
       await expect(optionalRead).rejects.toThrow(
-        "Polymorphic relation 'commentable' references a missing 'post' record."
+        "Polymorphic 'commentable' missing 'post' record."
       );
       const requiredRead = client.requiredComment.findUniqueOrThrow({
         where: { id: required.id },
@@ -606,7 +604,7 @@ export function runPolymorphicRelationBehavior(
       });
       await expect(requiredRead).rejects.toBeInstanceOf(QueryEngineError);
       await expect(requiredRead).rejects.toThrow(
-        "Polymorphic relation 'subject' references a missing 'video' record."
+        "Polymorphic 'subject' missing 'video' record."
       );
     });
   });

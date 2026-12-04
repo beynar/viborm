@@ -242,9 +242,8 @@ class CorruptProbeBatchDriver extends CorruptProbePGliteDriver {
 
 /** V1's verbatim not-found abort for this family, spelled in full. */
 const PROFILE_NOT_FOUND =
-  /Cannot update relation 'profile': target record was not found for this parent\./;
-const NOTE_NOT_FOUND =
-  /Cannot update relation 'notes': target record was not found for this parent\./;
+  /Cannot update 'profile': target not found for parent\./;
+const NOTE_NOT_FOUND = /Cannot update 'notes': target not found for parent\./;
 /**
  * The typed refusal when a declared `firstRowField` output is absent.
  *
@@ -256,8 +255,7 @@ const NOTE_NOT_FOUND =
  * (`shared/operation-context.ts` `failure()`, mapping `InvalidScalarResult`).
  * Pinned whole — the attribution is the part that must not drift.
  */
-const UNRESOLVED_LOCATED_PK =
-  /^The "update" result is incompatible with the string scalar domain: the value is absent\.$/;
+const UNRESOLVED_LOCATED_PK = /^"update" invalid string result: absent\.$/;
 
 function makeClient(driver: PGliteDriver) {
   return createClient({ schema: inverseDepthSchema, driver });
@@ -905,7 +903,7 @@ describe("E2-U1 the carve-outs that stay refused", () => {
         },
       })
     ).rejects.toThrow(
-      "Cannot update relation 'notes' with onUpdate('restrict') while the current relation is occupied."
+      "Cannot update 'notes' (onUpdate 'restrict') while occupied."
     );
     driver.recording = false;
     await expect(

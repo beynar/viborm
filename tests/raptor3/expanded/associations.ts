@@ -1,3 +1,5 @@
+// biome-ignore-all lint/suspicious/noMisplacedAssertion: Shared assertion helpers are invoked only from registered tests.
+// biome-ignore-all lint/performance/useTopLevelRegex: a regex in a test runs a handful of times.
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import { s } from "@schema";
@@ -206,15 +208,15 @@ export const associationScenarios: ScenarioDefinition[] = recipes.map(
       const createArgs = { data: { id: 1, ...data }, select };
       const updateArgs = { where: { id: 1 }, data, select };
       const initialOwners = [
-        ...(!fresh
-          ? [
+        ...(fresh
+          ? []
+          : [
               {
                 id: 1,
                 label: "selected",
                 favoriteId: recipe === "selected-upsert-found" ? 11 : null,
               },
-            ]
-          : []),
+            ]),
         { id: 2, label: "foreign", favoriteId: 11 },
         { id: 3, label: "incoming", favoriteId: null },
       ];
@@ -381,7 +383,7 @@ export const associationScenarios: ScenarioDefinition[] = recipes.map(
             assert.deepEqual(observation.outcome.failure, {
               name: "NestedWriteError",
               code: "V7001",
-              message: `Cannot upsert relation '${relation}': target record was not found for this parent.`,
+              message: `Cannot upsert '${relation}': target not found for parent.`,
               meta: Object.assign(Object.create(null), { relation }),
             });
             return;
@@ -410,7 +412,7 @@ export const associationScenarios: ScenarioDefinition[] = recipes.map(
                   : "tags";
             assert.equal(
               observation.outcome.failure.message,
-              `Cannot connect relation '${relation}': target record was not found.`
+              `Cannot connect '${relation}': target not found.`
             );
           }
         },

@@ -131,8 +131,6 @@ for (const name of ["SQLite", "PGlite"] as const)
         { title: "draft" },
       ];
       for (const held of others)
-        await expect(again(held)).rejects.toThrow(
-          "target record was not found"
-        );
+        await expect(again(held)).rejects.toThrow("target not found");
     });
   });
