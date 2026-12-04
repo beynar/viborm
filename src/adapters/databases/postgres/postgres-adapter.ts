@@ -648,7 +648,8 @@ export class PostgresAdapter implements DatabaseAdapter {
       },
       constraints: POSTGRES_CONSTRAINTS,
       // Always qualified by its schema.
-      pinnedTable: (table: string) => this.identifiers.table(table),
+      pinnedTable: (table: string, alias?: string) =>
+        this.identifiers.table(table, alias),
       select: (parts: QueryParts): Sql => {
         if (parts.distinct && parts.orderBy) {
           return assembleDistinctOnEmulation(
