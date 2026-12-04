@@ -67,6 +67,14 @@ const configurations: readonly [string, (attest: Attest) => Configured][] = [
     (a) => new PostgresDriver({ options: { host: HYPERDRIVE }, ...a }),
   ],
   [
+    "postgres.js options.host array",
+    (a) => new PostgresDriver({ options: { host: [NEON_POOLER] }, ...a }),
+  ],
+  [
+    "postgres.js options.hostname array",
+    (a) => new PostgresDriver({ options: { hostname: [HYPERDRIVE] }, ...a }),
+  ],
+  [
     "postgres.js supplied client",
     (a) =>
       new PostgresDriver({

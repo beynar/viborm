@@ -11,17 +11,20 @@
  * trip, which is exactly one wait the client could not avoid.
  *
  * The verdict these tests pin is recorded in
- * `docs/architecture/query-performance-plan.md` under Phase 9. Should a future
- * postgres.js open the pipeline gate, `pipelining stays closed ...` fails and
- * sends the reader back to that section.
+ * `docs/architecture/query-performance-plan.md` under Phase 9.
  *
- * The door Phase 9 found behind `prepare` is now an opt-in, `namedStatements`
- * (1.15.0): without it the driver's batch keeps its 2N+2 round trips, with it a
- * warmed batch costs N+2.
+ * In postgres.js v4, unawaited unprepared statements overlap query i's
+ * Bind+Execute+Sync with query i+1's Parse+Describe+Flush (N+3 instead of
+ * 2N+2), and plain postgres.js (no custom `serialize`) fully pipelines warmed
+ * finite-number/null parameters via `loose()` (3 RTT). Sequential awaits and
+ * VibORM's `vibormTypes`-configured client keep 2N+2 without `namedStatements`
+ * (`vibormTypes.json.serialize` disables `loose()`, and string parameters are
+ * never eligible); with `namedStatements` a warmed batch costs N+2 sequentially
+ * and pipelines fully across all parameter types when unawaited.
  */
 
 import net from "node:net";
-import { PostgresDriver } from "@drivers/postgres";
+import { PostgresDriver, vibormTypes } from "@drivers/postgres";
 import postgres from "postgres";
 import {
   afterAll,
@@ -110,12 +113,15 @@ describeIf("postgres.js transport pipelining (Phase 9)", () => {
   const upstream = new URL(TEST_CONNECTION_STRING ?? "postgres://127.0.0.1");
   let proxy: RoundTripProxy;
   let sql: ReturnType<typeof postgres>;
+  let vibormSql: ReturnType<typeof postgres>;
   let driver: PostgresDriver;
   let named: PostgresDriver;
 
   /** The statements every arm runs: ref-free, order-sensitive, parameterized. */
   const rows = Array.from({ length: N }, (_, i) => i);
+  const labels = Array.from({ length: N }, (_, i) => `label-${i}`);
   const INSERT = `INSERT INTO "${TABLE}" ("v") VALUES ($1)`;
+  const INSERT_TEXT = `INSERT INTO "${TABLE}" ("label") VALUES ($1)`;
 
   /** Count the round trips one arm spends, with the table emptied first. */
   const measure = async (arm: () => Promise<unknown>): Promise<number> => {
@@ -143,15 +149,17 @@ describeIf("postgres.js transport pipelining (Phase 9)", () => {
       },
     };
     sql = postgres(proxied);
+    vibormSql = postgres({ ...proxied, types: vibormTypes });
     driver = new PostgresDriver({ options: proxied });
     named = new PostgresDriver({ options: proxied, namedStatements: true });
 
     await sql.unsafe(`DROP TABLE IF EXISTS "${TABLE}"`);
     await sql.unsafe(
-      `CREATE TABLE "${TABLE}" ("id" serial primary key, "v" int)`
+      `CREATE TABLE "${TABLE}" ("id" serial primary key, "v" int, "label" text)`
     );
-    // Open both connections before any measurement so that the startup
+    // Open all connections before any measurement so that the startup
     // handshake never lands inside a counting window.
+    await vibormSql.unsafe("SELECT 1");
     await driver._executeRaw("SELECT 1");
     await named._executeRaw("SELECT 1");
   });
@@ -162,6 +170,7 @@ describeIf("postgres.js transport pipelining (Phase 9)", () => {
     });
     await driver.disconnect();
     await named.disconnect();
+    await vibormSql.end();
     await sql.end();
     await proxy.close();
   });
@@ -204,7 +213,48 @@ describeIf("postgres.js transport pipelining (Phase 9)", () => {
   // THE PHASE 9 MECHANISM, MEASURED
   // ===========================================================================
 
-  test("pipelining stays closed when statements are issued without intermediate awaits", async () => {
+  test("unawaited unprepared statements overlap Describe with the previous Bind/Execute, even with text parameters or vibormTypes", async () => {
+    // In postgres.js v3, every unprepared parameterized query held the
+    // connection until ReadyForQuery, so `Promise.all` paid the same 2N+2
+    // round trips as sequential awaits. In v4, `connection.js` releases the
+    // blocker as soon as `Describe` arrives (`describing = false`), coalescing
+    // query i's Bind+Execute+Sync with query i+1's Parse+Describe+Flush into
+    // one burst: N+3 round trips instead of 2N+2. Sequential awaits still pay
+    // 2N+2 because neither text parameters nor a client with custom `serialize`
+    // (`vibormTypes.json.serialize`) can take v4's `loose()` 1-RTT path.
+    const textSequential = await measure(() =>
+      sql.begin(async (tx) => {
+        for (const label of labels) await tx.unsafe(INSERT_TEXT, [label]);
+      })
+    );
+    const textWithoutAwaits = await measure(() =>
+      sql.begin((tx) =>
+        Promise.all(labels.map((label) => tx.unsafe(INSERT_TEXT, [label])))
+      )
+    );
+    expect(textSequential).toBe(2 * N + 2);
+    expect(textWithoutAwaits).toBe(N + 3);
+
+    const vibormSequential = await measure(() =>
+      vibormSql.begin(async (tx) => {
+        for (const v of rows) await tx.unsafe(INSERT, [v]);
+      })
+    );
+    const vibormWithoutAwaits = await measure(() =>
+      vibormSql.begin((tx) =>
+        Promise.all(rows.map((v) => tx.unsafe(INSERT, [v])))
+      )
+    );
+    expect(vibormSequential).toBe(2 * N + 2);
+    expect(vibormWithoutAwaits).toBe(N + 3);
+  });
+
+  test("plain postgres.js v4 pipelines warmed unprepared finite-number parameters", async () => {
+    // Without custom serializers (`events.plain === true`), postgres.js v4's
+    // `loose()` skips the Describe wait after the first sighting of a text
+    // when every untyped parameter is a finite number or null: 1st insert
+    // pays 2 RTT, the remaining N-1 pay 1 RTT each (N + 3 total), and a
+    // warmed Promise.all pipelines all N inserts into one burst (3 RTT total).
     const sequential = await measure(() =>
       sql.begin(async (tx) => {
         for (const v of rows) await tx.unsafe(INSERT, [v]);
@@ -213,33 +263,35 @@ describeIf("postgres.js transport pipelining (Phase 9)", () => {
     const withoutAwaits = await measure(() =>
       sql.begin((tx) => Promise.all(rows.map((v) => tx.unsafe(INSERT, [v]))))
     );
-
-    // This is Phase 9's proposal, verbatim, and it buys exactly nothing.
-    // postgres.js gates pipelining on `!q.describeFirst` (connection.js), and
-    // `describeFirst` is true for every parameterized query that is not already
-    // a cached prepared statement. `sql.unsafe()` defaults to `prepare: false`,
-    // and so does viborm without `namedStatements`: its statements are never
-    // cached and the gate never opens.
-    expect(withoutAwaits).toBe(sequential);
-    expect(withoutAwaits).toBe(2 * N + 2);
+    expect(sequential).toBe(N + 3);
+    expect(withoutAwaits).toBe(3);
   });
 
-  test("the pipeline gate opens only for cached prepared statements", async () => {
-    // Warm the cache: the first execution still pays the describe round trip.
-    await sql.begin((tx) =>
-      Promise.all(rows.map((v) => tx.unsafe(INSERT, [v], { prepare: true })))
+  test("the pipeline gate opens for all parameter types once statements are prepared", async () => {
+    // Warm the cache on the VibORM-configured client with text parameters:
+    // the first execution still pays the describe round trip.
+    await vibormSql.begin((tx) =>
+      Promise.all(
+        labels.map((label) =>
+          tx.unsafe(INSERT_TEXT, [label], { prepare: true })
+        )
+      )
     );
     const pipelined = await measure(() =>
-      sql.begin((tx) =>
-        Promise.all(rows.map((v) => tx.unsafe(INSERT, [v], { prepare: true })))
+      vibormSql.begin((tx) =>
+        Promise.all(
+          labels.map((label) =>
+            tx.unsafe(INSERT_TEXT, [label], { prepare: true })
+          )
+        )
       )
     );
 
-    // The win Phase 9 was after is real, but it is behind `prepare`, not behind
-    // the await pattern. Adopting it is a deployment decision (a
-    // transaction-mode pooler must be configured for named statements, and
-    // postgres.js never evicts its cache), so it is the opt-in
-    // `namedStatements`, which bounds the statements it prepares.
+    // The win Phase 9 was after is real, and for VibORM's statements (custom
+    // json serializer + string/UUID/ISO parameters) it remains behind `prepare`.
+    // Adopting it is a deployment decision (a transaction-mode pooler must be
+    // configured for named statements, and postgres.js never evicts its cache
+    // below 1000/2000 entries), so it stays behind opt-in `namedStatements`.
     expect(pipelined).toBeLessThan(2 * N + 2);
     expect(pipelined).toBeLessThanOrEqual(N);
     // An upper bound alone would also be satisfied by an instrument that had
@@ -247,8 +299,10 @@ describeIf("postgres.js transport pipelining (Phase 9)", () => {
     // means the proxy went deaf rather than the transport getting faster.
     expect(pipelined).toBeGreaterThan(0);
 
-    const stored = await sql.unsafe(`SELECT "v" FROM "${TABLE}" ORDER BY "id"`);
-    expect(stored.map((r) => r.v)).toEqual(rows);
+    const stored = await sql.unsafe(
+      `SELECT "label" FROM "${TABLE}" ORDER BY "id"`
+    );
+    expect(stored.map((r) => r.label)).toEqual(labels);
   });
 
   // ===========================================================================

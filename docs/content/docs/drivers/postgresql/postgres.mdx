@@ -73,9 +73,10 @@ const client = createClient({
 ```
 
 This is postgres.js's own precedence; VibORM passes both through, except
-`sslrootcert=system` (in PlanetScale's and Neon's URLs), which postgres.js would
-send to the server as a setting it refuses: VibORM rewrites it to
-`sslmode=verify-full`, the TLS verification it stands for.
+`sslrootcert=system` (in PlanetScale's and Neon's URLs), which postgres.js v3
+sent to the server as a setting it refuses (v4 handles it natively): VibORM
+rewrites it to `sslmode=verify-full`, the TLS verification it stands for, so
+both `postgres` v3 and v4 work identically.
 `databaseUrl: undefined` or `""` (usually an unset environment variable) with no
 `client`, `host` or `hostname` fails at construction with
 `ClientInitializationError` (`V1004`) instead of connecting wherever
@@ -168,25 +169,30 @@ Raw SQL is never rewritten and keeps ordinary `search_path` semantics — see
 
 postgres.js supports full transactions with automatic savepoints for nested transactions — see [Transactions](/docs/client/transactions).
 
-When a physical connection failure rejects `BEGIN` before the callback enters,
-VibORM preserves that failure and drains the provider's stale reconnect response
-through at most two acquisitions from the same pool, within one cleanup deadline
-using the transaction acquisition budget (five seconds by default). It releases
-each lease without running caller SQL. It never
-replays the callback or closes a supplied pool. If the server is still
-unreachable, the transaction rejects with that retryable connection error and
-the client stays usable: no live session remains, so the next query or
-transaction reconnects once the server is back, without `$disconnect()`.
+When a physical connection drops during `BEGIN` before the callback enters,
+VibORM preserves that failure and drains any stale provider reconnect response
+through at most two probes on the same pool, within one cleanup deadline using
+the transaction acquisition budget (five seconds by default), without running
+caller SQL. Dial refusals (`ECONNREFUSED`, `CONNECT_TIMEOUT`, DNS errors) skip
+that probe because no session ever opened. It never replays the callback or
+closes a supplied pool. If the server is unreachable, the transaction rejects
+with that retryable connection error and the client stays usable: no live
+session remains, so the next query or transaction reconnects once the server is
+back, without `$disconnect()`.
 
 ## Prepared statements
 
 Generated and raw statements are unprepared by default, for a client built from
-`databaseUrl` or `options` and for a supplied one. postgres.js sends an
-unprepared statement that has parameters in two round trips: it parses and
-describes it, waits for the server's parameter types, then binds and executes.
-The unnamed statement leaves nothing on the server, so transaction-mode poolers
-accept it. [`viborm/pg`](/docs/drivers/postgresql/pg) (node-postgres) sends the
-same unnamed statement in one round trip.
+`databaseUrl` or `options` and for a supplied one. postgres.js (both v3 and v4)
+sends an unprepared statement that has parameters in two round trips: it parses
+and describes it, waits for the server's parameter types, then binds and
+executes. (In postgres.js v4, the unprepared one-round-trip `loose()` fast path
+applies only to warmed finite-number and null parameters when no custom type
+defines `serialize`; VibORM installs `vibormTypes.json.serialize` so raw JSON
+strings are not double-encoded, and string/UUID/timestamp parameters are never
+eligible for `loose()`.) The unnamed statement leaves nothing on the server, so
+transaction-mode poolers accept it. [`viborm/pg`](/docs/drivers/postgresql/pg)
+(node-postgres) sends the same unnamed statement in one round trip.
 
 Where the endpoint keeps prepared statements, opt in with `namedStatements`,
 also beside a supplied `client` that keeps postgres.js's default

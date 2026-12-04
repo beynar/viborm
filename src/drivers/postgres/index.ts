@@ -80,8 +80,6 @@ export type PostgresOptions = PostgresOptionsType<
   Record<string, postgres.PostgresType>
 >;
 
-type PostgresTransaction = postgres.TransactionSql<Record<string, unknown>>;
-
 export interface PostgresDriverOptions {
   client?: PostgresSql<Record<string, unknown>>;
   options?: PostgresOptions;
@@ -174,12 +172,41 @@ const POSTGRES_CONFIG_KEYS: Record<keyof PostgresDriverOptions, true> = {
 };
 
 type PostgresClient = PostgresSql<Record<string, unknown>>;
+type PostgresTransaction = postgres.TransactionSql<Record<string, unknown>>;
+type PostgresReserved = postgres.ReservedSql<Record<string, unknown>>;
+type PostgresQueryable =
+  | PostgresClient
+  | PostgresTransaction
+  | PostgresReserved;
 
 const isTransaction = (
-  client: PostgresClient | PostgresTransaction
+  client: PostgresQueryable
 ): client is PostgresTransaction => {
   return "savepoint" in client;
 };
+
+const hasConfiguredHost = (host: string | string[] | undefined): boolean =>
+  Array.isArray(host) ? host.length > 0 : Boolean(host);
+
+// Failures before a session ever opened cannot leave a retained fatal response
+// on a reconnecting connection; probing a refused endpoint on postgres.js v4
+// also bumps the pool's retry counter past 1 and activates fail-fast backoff.
+const DIAL_REFUSAL_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ETIMEDOUT",
+  "CONNECT_TIMEOUT",
+]);
+
+const isDialRefusal = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  "code" in error &&
+  typeof error.code === "string" &&
+  DIAL_REFUSAL_CODES.has(error.code);
 
 /** `.values()` passes array rows to postgres.js `transform.row`, changing its contract. */
 function hasRowTransform(transform: unknown): boolean {
@@ -239,14 +266,18 @@ async function recoverPostgresBegin(
       return;
     } catch (cleanup) {
       withSuppressedFailure(primary, cleanup);
-      if (!isPostgresConnectionFailure(driver, cleanup)) break;
+      if (
+        !isPostgresConnectionFailure(driver, cleanup) ||
+        isDialRefusal(cleanup)
+      )
+        break;
     }
   }
 }
 
 function sendPostgres<R>(
   driver: PostgresDriver,
-  client: PostgresClient | PostgresTransaction,
+  client: PostgresQueryable,
   sqlStr: string,
   params: unknown[] | undefined,
   context: QueryExecutionContext | undefined,
@@ -276,7 +307,7 @@ function sendPostgres<R>(
 
 async function executePostgresQuery<T>(
   driver: PostgresDriver,
-  client: PostgresClient | PostgresTransaction,
+  client: PostgresQueryable,
   sqlStr: string,
   params: unknown[] | undefined,
   context: QueryExecutionContext | undefined,
@@ -303,7 +334,8 @@ async function executePostgresQuery<T>(
 
 export class PostgresDriver extends Driver<
   PostgresClient,
-  PostgresTransaction
+  PostgresTransaction,
+  PostgresReserved
 > {
   static readonly #executeEntry = PostgresDriver.prototype._execute;
   static readonly #execute = PostgresDriver.prototype.execute;
@@ -333,7 +365,9 @@ export class PostgresDriver extends Driver<
     refuseEmptyDatabaseUrl(
       "postgres",
       options,
-      Boolean(suppliedClient || host || hostname)
+      Boolean(
+        suppliedClient || hasConfiguredHost(host) || hasConfiguredHost(hostname)
+      )
     );
 
     if (suppliedClient) {
@@ -360,7 +394,7 @@ export class PostgresDriver extends Driver<
     boundByServer(this.adapter, () => {
       const client = this.client;
       return client && !isTransaction(client)
-        ? client.parameters.server_version
+        ? client.parameters?.server_version
         : undefined;
     });
     defineImmutableDriverFact(
@@ -374,8 +408,10 @@ export class PostgresDriver extends Driver<
     const { databaseUrl, options } = this._p.o;
     return [
       databaseUrl,
-      options?.host,
-      options?.hostname,
+      ...(Array.isArray(options?.host) ? options.host : [options?.host]),
+      ...(Array.isArray(options?.hostname)
+        ? options.hostname
+        : [options?.hostname]),
       ...(this._p.s?.options.host ?? []),
     ];
   }
@@ -398,7 +434,7 @@ export class PostgresDriver extends Driver<
   }
 
   protected async execute<T>(
-    client: PostgresClient | PostgresTransaction,
+    client: PostgresQueryable,
     sqlStr: string,
     params: unknown[],
     context?: QueryExecutionContext
@@ -414,7 +450,7 @@ export class PostgresDriver extends Driver<
   }
 
   protected async executeRaw<T>(
-    client: PostgresClient | PostgresTransaction,
+    client: PostgresQueryable,
     sqlStr: string,
     params: unknown[] | undefined,
     context?: QueryExecutionContext
@@ -582,7 +618,11 @@ export class PostgresDriver extends Driver<
             return callback(tx);
           });
         } catch (error) {
-          if (!entered && isPostgresConnectionFailure(this, error))
+          if (
+            !entered &&
+            isPostgresConnectionFailure(this, error) &&
+            !isDialRefusal(error)
+          )
             await recoverPostgresBegin(
               this,
               client,
@@ -599,7 +639,7 @@ export class PostgresDriver extends Driver<
   }
 
   protected override async pinnedSession(): Promise<
-    PinnedSessionReservation<PostgresClient | PostgresTransaction>
+    PinnedSessionReservation<PostgresReserved>
   > {
     const client = await this.getClient({ operation: "pinnedSession" });
     if (isTransaction(client)) {

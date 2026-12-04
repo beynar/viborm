@@ -153,6 +153,7 @@ export interface CommitRerunningDriver {
 export abstract class Driver<
   TClient,
   TTransaction,
+  TPinned = TClient | TTransaction,
 > extends DriverTransactionBase<TClient, TTransaction> {
   protected createTransactionBoundDriver(
     tx: TTransaction,
@@ -234,9 +235,7 @@ export abstract class Driver<
    * D1) and on the SQLite family, which keeps its existing single-connection
    * queue and transaction ownership.
    */
-  protected pinnedSession?(): Promise<
-    PinnedSessionReservation<TClient | TTransaction>
-  >;
+  protected pinnedSession?(): Promise<PinnedSessionReservation<TPinned>>;
 
   /**
    * The PHYSICAL session a pinned command would run on, when that session can
@@ -315,7 +314,8 @@ export abstract class Driver<
  * lifetime, not the caller.
  */
 // biome-ignore lint/correctness/noUnusedVariables: a merged interface must restate the class's type parameters exactly, used or not.
-export interface Driver<TClient, TTransaction> extends AsyncDisposeMember {}
+export interface Driver<TClient, TTransaction, TPinned = TClient | TTransaction>
+  extends AsyncDisposeMember {}
 
 export type AnyDriver = Driver<unknown, unknown>;
 
@@ -337,7 +337,7 @@ if (ASYNC_DISPOSE !== undefined) {
 }
 
 interface TxScopeState<TClient, TTransaction> {
-  readonly b: Driver<TClient, TTransaction>;
+  readonly b: Driver<TClient, TTransaction, unknown>;
   readonly p: TransactionBoundDriver<TClient, TTransaction> | undefined;
   readonly tx: TTransaction;
   readonly q: SavepointQueue;
@@ -507,7 +507,7 @@ export class TransactionBoundDriver<TClient, TTransaction> extends Driver<
   override readonly maxBindParametersPerStatement: number | undefined;
 
   constructor(
-    baseDriver: Driver<TClient, TTransaction>,
+    baseDriver: Driver<TClient, TTransaction, unknown>,
     tx: TTransaction,
     context?: QueryExecutionContext
   ) {

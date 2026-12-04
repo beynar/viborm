@@ -171,6 +171,12 @@ allocations, and PostgreSQL query plans improve for nested many-to-many
 
 ### Changed
 
+- **`viborm/postgres` supports `postgres.js` v4 alongside v3.**
+  `peerDependencies.postgres` widens to `"^3.4.0 || ^4.0.0"` with full type
+  and runtime compatibility for `postgres@4.2.0` (including `ReservedSql`
+  pinned sessions, array `host`/`hostname` pooler checks, and skipping
+  recovery probes on dial refusals) while preserving `postgres@3` support and
+  preventing `npm` `ERESOLVE` conflicts with `better-auth` / `drizzle-orm`.
 - **Validation startup and bundle size (−10 % gzipped).** Operation validation
   builds field and relation entries lazily on first use, walks partial objects
   in a single pass, and dispatches union domains directly. Build output applies
