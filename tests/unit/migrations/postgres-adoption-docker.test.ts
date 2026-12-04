@@ -184,7 +184,7 @@ describeIfDocker("PostgreSQL adoption (docker)", () => {
         await expect(run(), feature).rejects.toMatchObject({
           code: "V11014",
           message: expect.stringContaining(
-            `Cannot adopt "dependency": it has ${feature}`
+            `Cannot adopt "dependency": unrepresented features (${feature})`
           ),
         });
       }

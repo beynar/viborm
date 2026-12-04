@@ -21,8 +21,7 @@ const describeIf = TEST_CONNECTION_STRING ? describe : describe.skip;
 
 const TABLE = "named_statements_person";
 const NAME = /^v[0-9a-z]+$/;
-const REFUSED =
-  /namedStatements must be true, "explicit" or \{ max, auto\? \}, max a positive integer/;
+const REFUSED = /invalid namedStatements/;
 const TOLD_MAX = /namedStatements\.max \(1\) reached/;
 const SELECT = /^SELECT/;
 

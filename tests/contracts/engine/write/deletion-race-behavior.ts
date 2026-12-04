@@ -124,8 +124,7 @@ export function runDeletionRaceBehavior(provider: DeletionRaceProvider): void {
         status: "rejected",
         reason: {
           name: "NestedWriteError",
-          message:
-            "Cannot connect relation 'post': target record was not found.",
+          message: "Cannot connect 'post': target not found.",
         },
       });
       expect(await postAndChildren()).toEqual({
