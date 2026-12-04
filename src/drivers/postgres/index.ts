@@ -140,14 +140,46 @@ export const vibormTypes: Record<string, postgres.PostgresType> = {
   },
 };
 
-/** Bind validated one-dimensional lists as PostgreSQL text, letting SQL infer
- * the column type; postgres.js otherwise guesses bigint[]/boolean[] wrongly. */
-function encodeListParameters(params: unknown[]): unknown[] {
-  return params.map((value) =>
-    Array.isArray(value)
-      ? `{${value.map((member) => (member === null ? "NULL" : `"${String(member).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`)).join(",")}}`
-      : value
-  );
+/**
+ * Encode parameters for postgres.js:
+ * - Wrap JS `Date` (and `Date[]`) with `client.typed(..., 1184/1185)` so
+ *   postgres.js v4 (where `infer` defaults to `false`) preserves v3's
+ *   `timestamptz` binding instead of letting PostgreSQL infer timezone-less
+ *   `timestamp` and compare UTC wall time against session-local columns.
+ * - For typed ORM statements (`encodeLists`), bind validated one-dimensional
+ *   lists as PostgreSQL array text so SQL infers the column element type
+ *   (postgres.js otherwise guesses bigint[]/boolean[] wrongly).
+ */
+function encodePostgresParameters(
+  client: PostgresQueryable,
+  params: unknown[] | undefined,
+  encodeLists: boolean
+): unknown[] | undefined {
+  if (!params || params.length === 0) return params;
+  const canType = typeof client.typed === "function";
+  let encoded: unknown[] | undefined;
+  for (let i = 0; i < params.length; i++) {
+    const value = params[i];
+    if (canType && value instanceof Date) {
+      encoded ??= params.slice();
+      encoded[i] = client.typed(value, 1184);
+    } else if (Array.isArray(value)) {
+      if (
+        canType &&
+        value.length > 0 &&
+        value.every((entry) => entry === null || entry instanceof Date) &&
+        value.some((entry) => entry instanceof Date)
+      ) {
+        encoded ??= params.slice();
+        encoded[i] = client.typed(value, 1185);
+      } else if (encodeLists) {
+        encoded ??= params.slice();
+        encoded[i] =
+          `{${value.map((member) => (member === null ? "NULL" : `"${String(member).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`)).join(",")}}`;
+      }
+    }
+  }
+  return encoded ?? params;
 }
 
 const withVibormTypes = (options: PostgresOptions = {}): PostgresOptions => ({
@@ -443,7 +475,7 @@ export class PostgresDriver extends Driver<
       this,
       client,
       sqlStr,
-      encodeListParameters(params),
+      encodePostgresParameters(client, params, true),
       context,
       "execute"
     );
@@ -459,7 +491,7 @@ export class PostgresDriver extends Driver<
       this,
       client,
       sqlStr,
-      params,
+      encodePostgresParameters(client, params, false),
       context,
       "executeRaw"
     );
@@ -497,7 +529,7 @@ export class PostgresDriver extends Driver<
           assertNormalizedQueryResult(result, resultContext);
           return { kind: "borrowed", result };
         }
-        const encoded = encodeListParameters(params);
+        const encoded = encodePostgresParameters(client, params, true);
         const result = await sendPostgres<
           | postgres.ValuesRowList<Record<string, unknown>[]>
           | postgres.RowList<Record<string, unknown>[]>

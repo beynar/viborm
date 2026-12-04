@@ -14,6 +14,7 @@ import {
   CheckConstraintError,
   ClientInitializationError,
   ForeignKeyError,
+  isRetryableError,
   isVibORMError,
   NestedWriteAssertionError,
   NotFoundError,
@@ -350,6 +351,32 @@ describe("normalizeDriverError fixtures", () => {
    * (quaint/src/connector/{postgres,mysql}/error.rs). SQLite is pinned as the documented
    * absence a few tests below.
    */
+  test("maps postgres.js v4 QUERY_TIMEOUT to retryable QUERY_TIMEOUT (V2002)", () => {
+    const serverCancel = Object.assign(
+      new Error("canceling statement due to user request"),
+      { code: "57014" }
+    );
+    const raw = Object.assign(
+      new Error("The query did not finish within query_timeout (1 seconds)"),
+      { code: "QUERY_TIMEOUT", cause: serverCancel }
+    );
+
+    const error = normalizeDriverError(raw, {
+      driverName: "postgres",
+      dialect: "postgresql",
+    });
+
+    expect(error).toBeInstanceOf(QueryError);
+    if (!isVibORMError(error)) throw new Error("expected a VibORMError");
+    expect(error.code).toBe(VibORMErrorCode.QUERY_TIMEOUT);
+    expect(isRetryableError(error)).toBe(true);
+    expect(error.meta?.providerCode).toBe("QUERY_TIMEOUT");
+    expect(error.cause).toMatchObject({
+      code: "QUERY_TIMEOUT",
+      cause: { code: "57014" },
+    });
+  });
+
   test("maps PostgreSQL 22001 to a value-too-long error (P2000)", () => {
     const raw = Object.assign(
       new Error(
