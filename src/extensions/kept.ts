@@ -34,7 +34,7 @@ import type { AnyRelation } from "@schema/relation/types";
 import type { AdmittedArgs } from "./arguments";
 import { rebind, refuseUndeclared } from "./call-rows";
 import type { ExtensionPart } from "./chain";
-import { extensionError } from "./chain";
+import { extensionError, shared } from "./chain";
 import { bindRows } from "./rows";
 
 /** Per managed model, what its deletes write instead, and who declared it. */
@@ -174,21 +174,22 @@ export class Kept extends Map<string, ResolvedKept> implements Tombstones {
   }
 }
 
-/** The slot a model is the declared junction of, for a refusal to name. */
-function junctionHolder(schema: Schema, model: AnyModel) {
-  for (const [holder, candidate] of Object.entries(schema))
-    for (const [field, relation] of Object.entries(
-      candidate["~"].state.relations
-    )) {
-      // A model state types its relations loosely; each is a relation.
-      const internal = (relation as AnyRelation)["~"];
-      if (
-        internal.state.junction?.model !== undefined &&
-        internal.settleJunctionModel!() === model
-      )
-        return `${holder}.${field}`;
+/** Map each declared junction model in `schema` to the `holder.field` slot that owns it. */
+function buildJunctionHolders(schema: Schema): Map<unknown, string> {
+  const holders = new Map<unknown, string>();
+  for (const holder in schema) {
+    if (!Object.hasOwn(schema, holder)) continue;
+    const relations = schema[holder]!["~"].state.relations;
+    for (const field in relations) {
+      if (!Object.hasOwn(relations, field)) continue;
+      const internal = (relations[field] as AnyRelation)["~"];
+      if (internal.state.junction?.model !== undefined) {
+        const target = internal.settleJunctionModel!();
+        if (!holders.has(target)) holders.set(target, `${holder}.${field}`);
+      }
     }
-  return undefined;
+  }
+  return holders;
 }
 
 /** What a delete of one model writes instead of removing the row, as `keep` writes it. */
@@ -221,7 +222,9 @@ export function keptPart(model: string, entry: KeptModel): ExtensionPart {
     join(application) {
       const { next, schema, name: extension } = application;
       refuseUndeclared(application, [entry.test?.parameter.arg]);
-      const holder = junctionHolder(schema, schema[model]!);
+      const holder = shared(application, buildJunctionHolders, () =>
+        buildJunctionHolders(schema)
+      ).get(schema[model]!);
       if (holder !== undefined)
         extensionError(
           `Extension "${extension}" rule.${model}.delete.instead: the model is the junction of '${holder}', so a kept link would still be followed. Delete the link with the relation's disconnect, or the row through its delegate.`,

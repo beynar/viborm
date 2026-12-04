@@ -110,18 +110,23 @@ export type {
 
 import { assertNonEmptyUniqueWhere } from "./unique-where-guard";
 
-/** The schema-bind refusal for an adapter with no physical GeoPoint protocol. */
-function refuseGeoPointFields(schema: Schema): void {
-  for (const [modelName, model] of Object.entries(schema)) {
-    const scalars: Record<string, Scalar> = model["~"].state.scalars;
-    for (const [fieldName, scalar] of Object.entries(scalars)) {
-      if (scalar["~"].state.type !== "point") continue;
-      throw new ClientInitializationError(
-        `GeoPoint field '${modelName}.${fieldName}' unsupported by adapter.`
-      );
+/** Find the first GeoPoint field (`model.field`), or `null` when none exists. */
+function findGeoPointField(schema: Schema): string | null {
+  for (const modelName in schema) {
+    if (!Object.hasOwn(schema, modelName)) continue;
+    const scalars: Record<string, Scalar> =
+      schema[modelName]!["~"].state.scalars;
+    for (const fieldName in scalars) {
+      if (!Object.hasOwn(scalars, fieldName)) continue;
+      if (scalars[fieldName]!["~"].state.type === "point") {
+        return `${modelName}.${fieldName}`;
+      }
     }
   }
+  return null;
 }
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 /**
  * Create a recursive proxy for model operations
@@ -139,22 +144,23 @@ function createModelProxy<S extends Schema, R>(
   core?: (model: keyof S, member: string, argument?: unknown) => unknown,
   path: string[] = [],
   /** The proxy's own target: a view that answers for a root hands its own. */
-  target: object = path.length === 2 ? () => undefined : {}
+  target: object = path.length === 2 ? () => undefined : {},
+  /** Pre-built root model-name set shared across every view of the same schema. */
+  rootMembers?: ReadonlySet<string>
 ): unknown {
   // A model's own methods, read (and their factories invoked) only once the
   // model itself is.
   const methods = path.length === 1 ? modelMethods?.(path[0]!) : undefined;
-  const members = new Set(
+  const members: ReadonlySet<string> =
     path.length === 0
-      ? Object.keys(schema)
+      ? (rootMembers ?? new Set(Object.keys(schema)))
       : path.length === 1
-        ? [
+        ? new Set([
             ...ROUTED_OPERATIONS,
             ...(core ? ["$rows", "$sql", "$refresh"] : []),
             ...Object.keys(methods ?? {}),
-          ]
-        : []
-  );
+          ])
+        : EMPTY_STRING_SET;
   const children = new Map<string, unknown>();
   const readMember = (key: string | symbol): unknown => {
     if (typeof key !== "string" || key === "then" || !members.has(key))
@@ -813,6 +819,7 @@ export class VibORM<C extends VibORMConfig> {
   readonly #relations: ResolvedRelationIndex;
   /** The schema's validation schemas, which also admit rule predicates. */
   readonly #registry: PreparedSchema["schemaRegistry"];
+  readonly #modelNames: ReadonlySet<string>;
   /** One resolved omission per chain's `omit` state on this client. */
   #extensionOmitResolvers:
     | WeakMap<object, Readonly<{ resolver: ClientOmitResolver | undefined }>>
@@ -825,10 +832,14 @@ export class VibORM<C extends VibORMConfig> {
    *   this exact object; nothing here resolves a second time and nothing
    *   copies it (§10E.10, §11.4.10).
    */
-  constructor(config: C, { relations, schemaRegistry }: PreparedSchema) {
+  constructor(
+    config: C,
+    { relations, schemaRegistry, modelNames }: PreparedSchema
+  ) {
     this.#schema = config.schema as ClientSchema<C>;
     this.#relations = relations;
     this.#registry = schemaRegistry;
+    this.#modelNames = modelNames;
 
     // The Raptor 3 route is the ONE operation owner (C-01). The two resolved
     // views above travel to it by identity, so the route's engine hydrates,
@@ -876,7 +887,8 @@ export class VibORM<C extends VibORMConfig> {
             ? createRowsFragment(engine, this.#schema[modelName]!, argument)
             : refreshView(engine, this.#schema[modelName]!, argument),
       [],
-      target
+      target,
+      this.#modelNames
     ) as Client<C>;
   }
 
@@ -1333,13 +1345,23 @@ export class VibORM<C extends VibORMConfig> {
           describeDecimalProviderLimitRefusal(decimalRefusal)
         );
       }
+      let geoPointField: string | null | undefined = reused?.geoPointField;
       if (config.driver.adapter.geoPoint === undefined) {
-        refuseGeoPointFields(config.schema);
+        if (geoPointField === undefined) {
+          geoPointField = findGeoPointField(config.schema);
+          if (reused) reused.geoPointField = geoPointField;
+        }
+        if (geoPointField !== null) {
+          throw new ClientInitializationError(
+            `GeoPoint field '${geoPointField}' unsupported by adapter.`
+          );
+        }
       }
       // ONE resolution for the whole client lifecycle: the gate's index goes
       // straight into the constructor, so the registry and query scopes are
       // composed over the same object (§11.4.10).
-      const prepared = reused ?? prepareSchema(config.schema, checked);
+      const prepared =
+        reused ?? prepareSchema(config.schema, checked, geoPointField);
       prepared.fittingDialects.add(config.driver.dialect);
       return new VibORM<C>(config, prepared);
     });
@@ -1352,11 +1374,15 @@ export class VibORM<C extends VibORMConfig> {
 
 /** The driver-independent construction a client derives from its schema. */
 interface PreparedSchema {
-  readonly entries: readonly (readonly [string, unknown])[];
+  readonly keys: readonly string[];
+  readonly models: readonly AnyModel[];
+  readonly modelNames: ReadonlySet<string>;
   readonly relations: ResolvedRelationIndex;
   readonly schemaRegistry: ReturnType<typeof createResolvedSchemaRegistry>;
   /** Dialects whose decimal storage limits this schema already fits. */
   readonly fittingDialects: Set<string>;
+  /** Memoized GeoPoint scan (`undefined` = unchecked, `null` = none, `string` = first `model.field`). */
+  geoPointField: string | null | undefined;
   /** Whether the full client validation ran, not only relation resolution. */
   readonly validated: boolean;
 }
@@ -1366,38 +1392,82 @@ interface PreparedSchema {
  * they derive from the models alone, so a client created per request (one per
  * Worker invocation) skips re-validating and rebuilding them. The entries are
  * compared on reuse, so a schema object that gained or swapped a model since
- * is prepared again.
+ * is prepared again. A second WeakMap keyed on the first model also catches
+ * fresh `{ ...models }` object literals wrapping the exact same model instances.
  */
 const preparedSchemas = new WeakMap<object, PreparedSchema>();
+const preparedByFirstModel = new WeakMap<object, PreparedSchema>();
+
+function matchesPreparedSchema(
+  schema: Schema,
+  prepared: PreparedSchema
+): boolean {
+  const { keys, models } = prepared;
+  let count = 0;
+  for (const key in schema) {
+    if (!Object.hasOwn(schema, key)) continue;
+    if (
+      count >= keys.length ||
+      keys[count] !== key ||
+      schema[key] !== models[count]
+    )
+      return false;
+    count++;
+  }
+  return count === keys.length;
+}
 
 function reusablePreparation(
   schema: Schema,
   checked: boolean
 ): PreparedSchema | undefined {
-  const prepared = preparedSchemas.get(schema);
+  let prepared = preparedSchemas.get(schema);
+  if (prepared === undefined) {
+    for (const key in schema) {
+      if (!Object.hasOwn(schema, key)) continue;
+      const first = schema[key];
+      if (first !== undefined && typeof first === "object" && first !== null) {
+        prepared = preparedByFirstModel.get(first);
+      }
+      break;
+    }
+  }
   // A validating client never reuses a preparation that skipped validation.
   if (!(prepared && (prepared.validated || checked))) return;
-  const keys = Object.keys(schema);
-  if (keys.length !== prepared.entries.length) return;
-  for (const [index, [key, model]] of prepared.entries.entries()) {
-    if (keys[index] !== key || schema[key] !== model) return;
-  }
+  if (!matchesPreparedSchema(schema, prepared)) return;
   return prepared;
 }
 
-function prepareSchema(schema: Schema, checked: boolean): PreparedSchema {
+function prepareSchema(
+  schema: Schema,
+  checked: boolean,
+  geoPointField: string | null | undefined
+): PreparedSchema {
   const relations = checked
     ? resolveCheckedSchemaOrThrow(schema)
-    : resolveSchemaOrThrow(schema);
+    : resolveSchemaOrThrow(schema, true);
   const schemaRegistry = createResolvedSchemaRegistry(schema, relations);
+  const keys: string[] = [];
+  const models: AnyModel[] = [];
+  for (const key in schema) {
+    if (!Object.hasOwn(schema, key)) continue;
+    keys.push(key);
+    models.push(schema[key]!);
+  }
   const prepared: PreparedSchema = {
-    entries: Object.entries(schema),
+    keys,
+    models,
+    modelNames: new Set(keys),
     relations,
     schemaRegistry,
     fittingDialects: new Set(),
+    geoPointField,
     validated: !checked,
   };
   preparedSchemas.set(schema, prepared);
+  if (models.length > 0 && models[0] !== undefined) {
+    preparedByFirstModel.set(models[0], prepared);
+  }
   return prepared;
 }
 

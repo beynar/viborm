@@ -14,7 +14,7 @@
 import { isValidSchemaIdentifier } from "./identifier";
 import type { Model, NameRegistry } from "./model";
 import { stateOf } from "./record";
-import { preflightModelRegistrationIdentity } from "./registration-preflight";
+import { preflightModelRegistrationIdentityRecord } from "./registration-preflight";
 import type { Scalar } from "./scalars/base";
 import type { SchemaNames } from "./scalars/common";
 import { SchemaValidationError } from "./validation/error";
@@ -23,18 +23,24 @@ export type Schema = Record<string, Model<any>>;
 
 export function hydrateSchemaNames(schema: Schema, checked = false): void {
   if (checked) {
-    for (const modelKey of Object.keys(schema))
-      bindModelNames(modelKey, schema[modelKey]!);
+    for (const modelKey in schema) {
+      if (Object.hasOwn(schema, modelKey)) {
+        bindModelNames(modelKey, schema[modelKey]!);
+      }
+    }
     return;
   }
-  const registrations = Object.entries(schema);
-  const identityIssue = preflightModelRegistrationIdentity(registrations);
+  const identityIssue = preflightModelRegistrationIdentityRecord(schema);
   if (identityIssue) throw new SchemaValidationError([identityIssue]);
-  for (const [modelKey, model] of registrations) {
-    preflightModelIdentifiers(modelKey, model);
+  for (const modelKey in schema) {
+    if (Object.hasOwn(schema, modelKey)) {
+      preflightModelIdentifiers(modelKey, schema[modelKey]!);
+    }
   }
-  for (const [modelKey, model] of registrations) {
-    bindModelNames(modelKey, model);
+  for (const modelKey in schema) {
+    if (Object.hasOwn(schema, modelKey)) {
+      bindModelNames(modelKey, schema[modelKey]!);
+    }
   }
 }
 
@@ -45,11 +51,16 @@ function preflightModelIdentifiers(modelKey: string, model: Model<any>): void {
   if (state.tableName !== undefined) {
     assertValidIdentifier("Mapped table", state.tableName, modelKey);
   }
-  for (const fieldKey of Object.keys(state.shape)) {
-    assertValidIdentifier("Field", fieldKey, modelKey);
+  const shape = state.shape;
+  for (const fieldKey in shape) {
+    if (Object.hasOwn(shape, fieldKey)) {
+      assertValidIdentifier("Field", fieldKey, modelKey);
+    }
   }
-  for (const scalar of Object.values(state.scalars as Record<string, Scalar>)) {
-    const col = stateOf(scalar).columnName;
+  const scalars = state.scalars as Record<string, Scalar>;
+  for (const fieldKey in scalars) {
+    if (!Object.hasOwn(scalars, fieldKey)) continue;
+    const col = stateOf(scalars[fieldKey]!).columnName;
     if (col !== undefined)
       assertValidIdentifier("Mapped column", col, modelKey);
   }
@@ -85,8 +96,12 @@ function assertValidIdentifier(
 }
 
 export function isSchemaHydrated(schema: Schema): boolean {
-  const firstModel = Object.values(schema)[0];
-  return !firstModel || firstModel["~"].names.ts !== undefined;
+  for (const key in schema) {
+    if (Object.hasOwn(schema, key)) {
+      return schema[key]!["~"].names.ts !== undefined;
+    }
+  }
+  return true;
 }
 
 export function getModelSqlName(model: Model<any>): string {

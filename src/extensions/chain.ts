@@ -46,7 +46,8 @@ export interface Application {
 
 /** What one extension's parts made of one schema, as its models were then. */
 interface Made {
-  readonly models: Schema;
+  readonly keys: readonly string[];
+  readonly models: readonly unknown[];
   readonly values: Map<object, unknown>;
 }
 
@@ -111,6 +112,22 @@ export function appendParts(
   return next;
 }
 
+function matchesMade(schema: Schema, known: Made): boolean {
+  const { keys, models } = known;
+  let count = 0;
+  for (const name in schema) {
+    if (!Object.hasOwn(schema, name)) continue;
+    if (
+      count >= keys.length ||
+      keys[count] !== name ||
+      schema[name] !== models[count]
+    )
+      return false;
+    count++;
+  }
+  return count === keys.length;
+}
+
 /**
  * What the extension's parts make of this schema, by the key each part
  * chose, made once per schema: every client of a schema applies the same
@@ -123,13 +140,15 @@ export function shared<T>(
   make: () => T
 ): T {
   let known = made.get(schema);
-  const names = Object.keys(schema);
-  if (
-    known === undefined ||
-    names.length !== Object.keys(known.models).length ||
-    names.some((name) => known!.models[name] !== schema[name])
-  ) {
-    known = { models: { ...schema }, values: new Map() };
+  if (known === undefined || !matchesMade(schema, known)) {
+    const keys: string[] = [];
+    const models: unknown[] = [];
+    for (const name in schema) {
+      if (!Object.hasOwn(schema, name)) continue;
+      keys.push(name);
+      models.push(schema[name]);
+    }
+    known = { keys, models, values: new Map() };
     made.set(schema, known);
   }
   const { values } = known;

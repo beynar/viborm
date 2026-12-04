@@ -1,4 +1,7 @@
-import { adapterPinnedTable } from "@adapters/adapter-internals";
+import {
+  adapterPinnedTable,
+  sharedAdapterFor,
+} from "@adapters/adapter-internals";
 import type { Operations } from "@client/types";
 import type { AnyDriver } from "@drivers/driver";
 import type { QueryExecutionContext } from "@drivers/types";
@@ -376,10 +379,11 @@ const sharedEngines = new WeakMap<object, SharedEngine>();
 
 function sharedQueries(config: EngineConfig): Queries {
   const { adapter, result, backend } = config.driver;
+  const queryAdapter = backend ? adapter : sharedAdapterFor(adapter);
   const make = (schema: EngineSchema): Queries =>
     new (backend ? engineBackend(backend).queries : SqlQueries)(
       schema,
-      adapter,
+      queryAdapter,
       result
     );
   const key = config.resolved?.registry;
@@ -390,7 +394,7 @@ function sharedQueries(config: EngineConfig): Queries {
   const [schema, byAdapter] = key ? memo(sharedEngines, key, fresh) : fresh();
   const byResult = memo(
     byAdapter,
-    adapter,
+    queryAdapter,
     (): [WeakMap<object, Queries>, Queries?] => [new WeakMap()]
   );
   return result
