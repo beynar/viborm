@@ -601,13 +601,15 @@ const SQLITE_JSON = {
   // json_type reads the chained `->` result (canonical JSON text), so it
   // sees 'integer'/'real' only for real JSON numbers; every other shape —
   // and an absent path, where `->` is NULL — falls through to NULL
-  numberAtPath: (column: Sql, path: string[]): Sql =>
-    sql`(CASE WHEN json_type(${jsonExtract(column, path)}) IN ('integer', 'real') THEN CAST(${jsonExtractText(column, path)} AS REAL) END)`,
+  numberAtPath(column: Sql, path: string[]): Sql {
+    return sql`(CASE WHEN json_type(${this.extract(column, path)}) IN ('integer', 'real') THEN CAST(${this.extractText(column, path)} AS REAL) END)`;
+  },
 
   // COLLATE BINARY is SQLite's default for these columns; naming it keeps
   // the code-point ordering contract explicit alongside PG's COLLATE "C"
-  stringAtPath: (column: Sql, path: string[]): Sql =>
-    sql`((CASE WHEN json_type(${jsonExtract(column, path)}) = 'text' THEN ${jsonExtractText(column, path)} END) COLLATE BINARY)`,
+  stringAtPath(column: Sql, path: string[]): Sql {
+    return sql`((CASE WHEN json_type(${this.extract(column, path)}) = 'text' THEN ${this.extractText(column, path)} END) COLLATE BINARY)`;
+  },
   // `lower` folds the same way under any collation, so the pin can stay.
   foldableStringAtPath(column: Sql, path: string[]): Sql {
     return this.stringAtPath(column, path);
@@ -871,94 +873,46 @@ const SQLITE_SHALLOW_ISOLATED: NonNullable<
   typeof SQLITE_SUBQUERIES.isolated
 > = (condition) => sql`EXISTS (SELECT 1 FROM (SELECT 1 WHERE ${condition}))`;
 
-const SQLITE_SELECT_ASSEMBLE = (parts: QueryParts): Sql => {
-  // SQLite doesn't support DISTINCT ON natively
-  // Simulate using ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)
-  if (parts.distinct) {
-    return assembleDistinctOnEmulation(
-      parts,
-      parts.distinct,
-      SQLITE_IDENTIFIERS.escape,
-      SQLITE_NO_LIMIT
-    );
-  }
-  // SQLite uses database-level locking, so FOR UPDATE is a no-op
-  // (ignoring parts.forUpdate intentionally)
-  return assembleSelectQuery(parts, {
-    forUpdate: "omit",
-    noLimitValue: SQLITE_NO_LIMIT,
-  });
-};
-
-let sqliteGeoPointDeep: GeoPointSql | undefined;
-let sqliteGeoPointBalanced: GeoPointSql | undefined;
-function getSqliteGeoPoint(deepExpressions: boolean): GeoPointSql {
-  if (deepExpressions) {
-    if (sqliteGeoPointDeep === undefined) {
-      const longitude = (point: Sql): Sql =>
-        SQLITE_JSON.numberAtPath(point, ["longitude"]);
-      const latitude = (point: Sql): Sql =>
-        SQLITE_JSON.numberAtPath(point, ["latitude"]);
-      sqliteGeoPointDeep = {
-        value: (pointLongitude, pointLatitude) =>
-          sql`json_object('longitude', ${SQLITE_JSON.document(SQLITE_JSON.number(pointLongitude))}, 'latitude', ${SQLITE_JSON.document(SQLITE_JSON.number(pointLatitude))})`,
-        longitude,
-        latitude,
-        ...createGeoPointCoordinatePredicates(
-          longitude,
-          latitude,
-          SQLITE_OPERATORS
-        ),
-      };
-    }
-    return sqliteGeoPointDeep;
-  }
-  if (sqliteGeoPointBalanced === undefined) {
-    const longitude = (point: Sql): Sql =>
-      SQLITE_JSON.numberAtPath(point, ["longitude"]);
-    const latitude = (point: Sql): Sql =>
-      SQLITE_JSON.numberAtPath(point, ["latitude"]);
-    sqliteGeoPointBalanced = {
-      value: (pointLongitude, pointLatitude) =>
-        sql`json_object('longitude', ${SQLITE_JSON.document(SQLITE_JSON.number(pointLongitude))}, 'latitude', ${SQLITE_JSON.document(SQLITE_JSON.number(pointLatitude))})`,
-      longitude,
-      latitude,
-      ...createGeoPointCoordinatePredicates(longitude, latitude, {
-        ...SQLITE_OPERATORS,
-        and: SQLITE_BALANCED_AND,
-      }),
-    };
-  }
-  return sqliteGeoPointBalanced;
+function createSqliteGeoPoint(adapter: SQLiteAdapter): GeoPointSql {
+  const longitude = (point: Sql): Sql =>
+    adapter.json.numberAtPath(point, ["longitude"]);
+  const latitude = (point: Sql): Sql =>
+    adapter.json.numberAtPath(point, ["latitude"]);
+  const ops = {
+    and: (...conditions: Sql[]) => adapter.operators.and(...conditions),
+    or: (...conditions: Sql[]) => adapter.operators.or(...conditions),
+    eq: (left: Sql, right: Sql) => adapter.operators.eq(left, right),
+    gte: (left: Sql, right: Sql) => adapter.operators.gte(left, right),
+    lte: (left: Sql, right: Sql) => adapter.operators.lte(left, right),
+  };
+  return {
+    value: (pointLongitude, pointLatitude) =>
+      sql`json_object('longitude', ${adapter.json.document(adapter.json.number(pointLongitude))}, 'latitude', ${adapter.json.document(adapter.json.number(pointLatitude))})`,
+    longitude,
+    latitude,
+    ...createGeoPointCoordinatePredicates(longitude, latitude, ops),
+  };
 }
 
-let sqliteBatchRefsTemp: BatchReferenceSqlAdapter | undefined;
-let sqliteBatchRefsPersistent: BatchReferenceSqlAdapter | undefined;
-function getSqliteBatchRefs(
+function createSqliteBatchRefs(
+  adapter: SQLiteAdapter,
   temporaryObjects: boolean
 ): BatchReferenceSqlAdapter {
-  const existing = temporaryObjects
-    ? sqliteBatchRefsTemp
-    : sqliteBatchRefsPersistent;
-  if (existing !== undefined) return existing;
   const table = sql.raw(quoteIdent(BATCH_REFS_TABLE));
   const create = sql.raw(
     temporaryObjects
       ? "CREATE TEMP TABLE IF NOT EXISTS"
       : "CREATE TABLE IF NOT EXISTS"
   );
-  const built = createOnConflictBatchRefs({
+  return createOnConflictBatchRefs({
     table,
     batchIdColumn: sql.raw('"batch_id"'),
     keyColumn: sql.raw('"ref_key"'),
     valueColumn: sql.raw('"ref_value"'),
     createTable: sql`${create} ${table} ("batch_id" TEXT NOT NULL, "ref_key" TEXT NOT NULL, "ref_value" TEXT, PRIMARY KEY ("batch_id", "ref_key"))`,
     castValue: (valueSql) => sql`CAST((${valueSql}) AS TEXT)`,
-    lastInsertId: SQLITE_LAST_INSERT_ID,
+    lastInsertId: () => adapter.lastInsertId(),
   });
-  if (temporaryObjects) sqliteBatchRefsTemp = built;
-  else sqliteBatchRefsPersistent = built;
-  return built;
 }
 
 /** Canonical unmutated SQLiteAdapter per option profile for `sharedQueries`. */
@@ -972,35 +926,45 @@ function ownDataEquals(obj: object, key: string, expected: unknown): boolean {
   return "value" in desc && desc.value === expected;
 }
 
-function capabilitiesMatch(
-  live: DatabaseAdapter["capabilities"],
-  stock: DatabaseAdapter["capabilities"]
-): boolean {
-  return (
-    live.namesQualifiedColumns === stock.namesQualifiedColumns &&
-    live.supportsReturning === stock.supportsReturning &&
-    live.supportsCteWithMutations === stock.supportsCteWithMutations &&
-    live.supportsFullOuterJoin === stock.supportsFullOuterJoin &&
-    live.supportsLateralJoins === stock.supportsLateralJoins &&
-    live.supportsVector === stock.supportsVector &&
-    live.supportsUpsertWhere === stock.supportsUpsertWhere &&
-    live.supportsTargetedUpsert === stock.supportsTargetedUpsert &&
-    live.supportsMutationTargetInSubquery ===
-      stock.supportsMutationTargetInSubquery &&
-    live.supportsMutationRowLimit === stock.supportsMutationRowLimit &&
-    live.supportsRowLocks === stock.supportsRowLocks &&
-    live.joinsJunctionFilters === stock.joinsJunctionFilters &&
-    live.readsNodesByKey === stock.readsNodesByKey &&
-    live.joinsToOneLaterally === stock.joinsToOneLaterally &&
-    live.carriesDocumentsAsArrays === stock.carriesDocumentsAsArrays &&
-    live.boundsExpressionDepth === stock.boundsExpressionDepth &&
-    live.sharesRelationBodies === stock.sharesRelationBodies &&
-    live.compoundSelectTerms === stock.compoundSelectTerms &&
-    live.relationsPerStatement === stock.relationsPerStatement &&
-    live.countsCascadedChanges === stock.countsCascadedChanges &&
-    live.locksMissingKeys === stock.locksMissingKeys
-  );
+/** Check every own data property of `live` matches `stock` without invoking getters. */
+function sameOwnData(live: object, stock: object): boolean {
+  const stockKeys = Object.keys(stock);
+  const liveKeys = Object.keys(live);
+  if (liveKeys.length !== stockKeys.length) return false;
+  for (const key of stockKeys) {
+    const desc = Object.getOwnPropertyDescriptor(live, key);
+    if (
+      desc === undefined ||
+      !("value" in desc) ||
+      desc.value !== (stock as Record<string, unknown>)[key]
+    )
+      return false;
+  }
+  return true;
 }
+
+const SQLITE_GROUP_KEYS = [
+  "identifiers",
+  "literals",
+  "operators",
+  "expressions",
+  "aggregates",
+  "json",
+  "arrays",
+  "orderBy",
+  "clauses",
+  "set",
+  "filters",
+  "subqueries",
+  "cte",
+  "mutations",
+  "assertions",
+  "joins",
+  "setOperations",
+  "capabilities",
+  "vector",
+  "result",
+] as const;
 
 export class SQLiteAdapter implements DatabaseAdapter {
   constructor(options: SQLiteAdapterOptions = {}) {
@@ -1013,7 +977,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
       relationsPerStatement,
       countsCascadedChanges,
     } = options;
-    this.geoPoint = getSqliteGeoPoint(deepExpressions);
+    this.geoPoint = createSqliteGeoPoint(this);
     installGeoPointSql(this, this.geoPoint);
     if (!deepExpressions) {
       this.subqueries.existsCheck = SQLITE_SHALLOW_EXISTS_CHECK;
@@ -1029,63 +993,46 @@ export class SQLiteAdapter implements DatabaseAdapter {
     if (relationsPerStatement !== undefined)
       this.capabilities.relationsPerStatement = relationsPerStatement;
     if (countsCascadedChanges) this.capabilities.countsCascadedChanges = true;
-    const initialResult = this.result;
-    const initialOperators = this.operators;
-    const initialSubqueries = this.subqueries;
-    const initialCapabilities = this.capabilities;
-    const expectedAnd = this.operators.and;
-    const expectedExistsCheck = this.subqueries.existsCheck;
-    const expectedIsolated = this.subqueries.isolated;
-    const profileKey = `${+temporaryObjects}:${+deepExpressions}:${+sharedRelationBodies}:${compoundSelectTerms ?? ""}:${relationsPerStatement ?? ""}:${+Boolean(countsCascadedChanges)}`;
+    const profileKey = `${temporaryObjects ? 1 : 0}:${deepExpressions ? 1 : 0}:${sharedRelationBodies ? 1 : 0}:${compoundSelectTerms ?? ""}:${relationsPerStatement ?? ""}:${countsCascadedChanges ? 1 : 0}`;
+    const adapter = this;
+    let batchRefs: BatchReferenceSqlAdapter | undefined;
     installAdapterInternals(this, {
       get batchRefs() {
-        return getSqliteBatchRefs(temporaryObjects);
+        batchRefs ??= createSqliteBatchRefs(adapter, temporaryObjects);
+        return batchRefs;
       },
       constraints: sqliteConstraintIdentities,
       pinnedTable: SQLITE_PINNED_TABLE,
-      select: SQLITE_SELECT_ASSEMBLE,
+      select: (parts: QueryParts): Sql => {
+        // SQLite doesn't support DISTINCT ON natively
+        // Simulate using ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)
+        if (parts.distinct) {
+          return assembleDistinctOnEmulation(
+            parts,
+            parts.distinct,
+            this.identifiers.escape,
+            this.noLimitValue
+          );
+        }
+        // SQLite uses database-level locking, so FOR UPDATE is a no-op
+        // (ignoring parts.forUpdate intentionally)
+        return assembleSelectQuery(parts, {
+          forUpdate: "omit",
+          noLimitValue: this.noLimitValue,
+        });
+      },
       sharedAdapter: isCanonical
         ? () => this
         : () => {
+            if (Object.getPrototypeOf(this) !== SQLiteAdapter.prototype)
+              return undefined;
             if (
               !(
-                ownDataEquals(this, "result", initialResult) &&
-                ownDataEquals(this, "operators", initialOperators) &&
-                ownDataEquals(this, "subqueries", initialSubqueries) &&
-                ownDataEquals(this, "capabilities", initialCapabilities) &&
-                ownDataEquals(this, "vector", unsupportedVector) &&
-                ownDataEquals(
-                  initialResult,
-                  "parseField",
-                  SQLITE_RESULT.parseField
-                ) &&
-                ownDataEquals(
-                  initialResult,
-                  "parseRelation",
-                  SQLITE_RESULT.parseRelation
-                ) &&
-                ownDataEquals(
-                  initialResult,
-                  "parseResult",
-                  SQLITE_RESULT.parseResult
-                ) &&
-                ownDataEquals(
-                  initialResult,
-                  "dateTimeRepresentation",
-                  SQLITE_RESULT.dateTimeRepresentation
-                ) &&
-                ownDataEquals(
-                  initialResult,
-                  "idRepresentation",
-                  SQLITE_RESULT.idRepresentation
-                ) &&
-                ownDataEquals(initialOperators, "and", expectedAnd) &&
-                ownDataEquals(
-                  initialSubqueries,
-                  "existsCheck",
-                  expectedExistsCheck
-                ) &&
-                ownDataEquals(initialSubqueries, "isolated", expectedIsolated)
+                ownDataEquals(this, "raw", SQLITE_RAW) &&
+                ownDataEquals(this, "noLimitValue", SQLITE_NO_LIMIT) &&
+                ownDataEquals(this, "lastInsertId", SQLITE_LAST_INSERT_ID) &&
+                Object.getOwnPropertyDescriptor(this, "refreshAuto") ===
+                  undefined
               )
             )
               return undefined;
@@ -1099,32 +1046,38 @@ export class SQLiteAdapter implements DatabaseAdapter {
               }
               STOCK_SQLITE_ADAPTERS.set(profileKey, canonical);
             }
-            return capabilitiesMatch(
-              initialCapabilities,
-              canonical.capabilities
-            )
-              ? canonical
-              : undefined;
+            for (const key of SQLITE_GROUP_KEYS) {
+              const desc = Object.getOwnPropertyDescriptor(this, key);
+              if (
+                desc === undefined ||
+                !("value" in desc) ||
+                typeof desc.value !== "object" ||
+                desc.value === null ||
+                !sameOwnData(desc.value as object, canonical[key])
+              )
+                return undefined;
+            }
+            return canonical;
           },
     });
   }
 
   raw = SQLITE_RAW;
 
-  identifiers = SQLITE_IDENTIFIERS;
+  identifiers = { ...SQLITE_IDENTIFIERS };
 
-  literals = SQLITE_LITERALS;
+  literals = { ...SQLITE_LITERALS };
 
   operators = { ...SQLITE_OPERATORS };
 
-  expressions = SQLITE_EXPRESSIONS;
+  expressions = { ...SQLITE_EXPRESSIONS };
 
-  aggregates = SQLITE_AGGREGATES;
+  aggregates = { ...SQLITE_AGGREGATES };
 
   // SQLite 3.38+ JSON functions
-  json = SQLITE_JSON;
+  json = { ...SQLITE_JSON };
 
-  arrays = SQLITE_ARRAYS;
+  arrays = { ...SQLITE_ARRAYS };
 
   // SQLite parses NULLS FIRST/LAST natively since 3.30 (2019-10-04), which is
   // below this adapter's documented 3.35+ floor. The `(col IS NULL)` emulation
@@ -1134,34 +1087,34 @@ export class SQLiteAdapter implements DatabaseAdapter {
   // FOR ORDER BY` at 3.356 ms per page and the native one plans `SCAN t USING
   // INDEX` at 0.005 ms. MySQL keeps the emulation — it has no native syntax at
   // any version.
-  orderBy = SQLITE_ORDER_BY;
+  orderBy = { ...SQLITE_ORDER_BY };
 
-  clauses = SQLITE_CLAUSES;
+  clauses = { ...SQLITE_CLAUSES };
 
-  set = SQLITE_SET;
+  set = { ...SQLITE_SET };
 
-  filters = SQLITE_FILTERS;
+  filters = { ...SQLITE_FILTERS };
 
   subqueries = { ...SQLITE_SUBQUERIES };
 
   // SQLite has no bare OFFSET; LIMIT -1 means "no limit"
   noLimitValue = SQLITE_NO_LIMIT;
 
-  cte = SQLITE_CTE;
+  cte = { ...SQLITE_CTE };
 
-  mutations = SQLITE_MUTATIONS;
+  mutations = { ...SQLITE_MUTATIONS };
 
-  assertions = SQLITE_ASSERTIONS;
+  assertions = { ...SQLITE_ASSERTIONS };
 
-  joins = SQLITE_JOINS;
+  joins = { ...SQLITE_JOINS };
 
-  setOperations = SQLITE_SET_OPERATIONS;
+  setOperations = { ...SQLITE_SET_OPERATIONS };
 
   capabilities: DatabaseAdapter["capabilities"] = { ...SQLITE_CAPABILITIES };
 
   lastInsertId = SQLITE_LAST_INSERT_ID;
 
-  vector = unsupportedVector;
+  vector = { ...unsupportedVector };
 
   readonly geoPoint: GeoPointSql;
 

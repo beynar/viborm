@@ -815,6 +815,8 @@ type DelegateRow<
  */
 export class VibORM<C extends VibORMConfig> {
   readonly #schema: ClientSchema<C>;
+  /** Detached snapshot of the validated schema entries, insulated from caller mutation. */
+  readonly #snapshot: ClientSchema<C>;
   readonly #engine: QueryEngine;
   readonly #relations: ResolvedRelationIndex;
   /** The schema's validation schemas, which also admit rule predicates. */
@@ -834,9 +836,10 @@ export class VibORM<C extends VibORMConfig> {
    */
   constructor(
     config: C,
-    { relations, schemaRegistry, modelNames }: PreparedSchema
+    { snapshot, relations, schemaRegistry, modelNames }: PreparedSchema
   ) {
     this.#schema = config.schema as ClientSchema<C>;
+    this.#snapshot = snapshot as ClientSchema<C>;
     this.#relations = relations;
     this.#registry = schemaRegistry;
     this.#modelNames = modelNames;
@@ -847,7 +850,7 @@ export class VibORM<C extends VibORMConfig> {
     this.#engine = new QueryEngine(
       config.driver,
       createCommandEngine({
-        schema: this.#schema,
+        schema: this.#snapshot,
         driver: config.driver,
         resolved: { index: relations, registry: schemaRegistry },
       })
@@ -867,7 +870,7 @@ export class VibORM<C extends VibORMConfig> {
     target: object
   ): Client<C> {
     return createModelProxy(
-      this.#schema,
+      this.#snapshot,
       ({ modelName, operation, args }) =>
         this.#prepareModelOperation(
           engine,
@@ -880,12 +883,12 @@ export class VibORM<C extends VibORMConfig> {
       (modelName, member, argument) =>
         member === "$sql"
           ? renderers
-              .get(this.#schema)!
+              .get(this.#snapshot)!
               .get(engine.driver.adapter)!
-              .spelling(this.#schema[modelName]!, engine.driver.dialect)
+              .spelling(this.#snapshot[modelName]!, engine.driver.dialect)
           : member === "$rows"
-            ? createRowsFragment(engine, this.#schema[modelName]!, argument)
-            : refreshView(engine, this.#schema[modelName]!, argument),
+            ? createRowsFragment(engine, this.#snapshot[modelName]!, argument)
+            : refreshView(engine, this.#snapshot[modelName]!, argument),
       [],
       target,
       this.#modelNames
@@ -901,7 +904,7 @@ export class VibORM<C extends VibORMConfig> {
     clientOmit: ClientOmitResolver | undefined
   ): PendingOperation<unknown> {
     const modelNameStr = String(modelName);
-    const model = this.#schema[modelName];
+    const model = this.#snapshot[modelName];
     if (!model) {
       throw new ClientInitializationError(
         `Model "${modelNameStr}" not found in schema`,
@@ -1067,7 +1070,7 @@ export class VibORM<C extends VibORMConfig> {
     const existing = resolvers.get(capability);
     if (existing !== undefined) return existing.resolver;
     const resolver = createClientOmitResolver(
-      this.#schema,
+      this.#snapshot,
       capability.config,
       this.#relations
     );
@@ -1124,7 +1127,7 @@ export class VibORM<C extends VibORMConfig> {
           return client[prop];
         }
         // A `$`-named model is still reachable; anything else is absent.
-        return Object.hasOwn(this.#schema, prop)
+        return Object.hasOwn(this.#snapshot, prop)
           ? Reflect.get(models, prop)
           : undefined;
       },
@@ -1276,7 +1279,7 @@ export class VibORM<C extends VibORMConfig> {
               );
             const extensionChain = extension.append(
               chain,
-              this.#schema,
+              this.#snapshot,
               this.#registry
             );
             return this.#createRootView(
@@ -1374,6 +1377,8 @@ export class VibORM<C extends VibORMConfig> {
 
 /** The driver-independent construction a client derives from its schema. */
 interface PreparedSchema {
+  /** Detached shallow snapshot of the validated schema entries. */
+  readonly snapshot: Schema;
   readonly keys: readonly string[];
   readonly models: readonly AnyModel[];
   readonly modelNames: ReadonlySet<string>;
@@ -1443,18 +1448,22 @@ function prepareSchema(
   checked: boolean,
   geoPointField: string | null | undefined
 ): PreparedSchema {
-  const relations = checked
-    ? resolveCheckedSchemaOrThrow(schema)
-    : resolveSchemaOrThrow(schema, true);
-  const schemaRegistry = createResolvedSchemaRegistry(schema, relations);
+  const snapshot: Schema = {};
   const keys: string[] = [];
   const models: AnyModel[] = [];
   for (const key in schema) {
     if (!Object.hasOwn(schema, key)) continue;
+    const model = schema[key]!;
     keys.push(key);
-    models.push(schema[key]!);
+    models.push(model);
+    snapshot[key] = model;
   }
+  const relations = checked
+    ? resolveCheckedSchemaOrThrow(snapshot)
+    : resolveSchemaOrThrow(snapshot, true);
+  const schemaRegistry = createResolvedSchemaRegistry(snapshot, relations);
   const prepared: PreparedSchema = {
+    snapshot,
     keys,
     models,
     modelNames: new Set(keys),

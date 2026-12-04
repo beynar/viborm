@@ -330,8 +330,9 @@ const PG_EXPRESSIONS: DatabaseAdapter["expressions"] = {
       ? sql`CAST(${expr} AS TEXT)`
       : expr;
   },
-  caseFold: (expr: Sql, nativeType?: NativeTypeDeclaration): Sql =>
-    sql`LOWER(${PG_EXPRESSIONS.caseSensitiveText(expr, nativeType, true)})`,
+  caseFold(expr: Sql, nativeType?: NativeTypeDeclaration): Sql {
+    return sql`LOWER(${this.caseSensitiveText(expr, nativeType, true)})`;
+  },
   concat: pipeConcat,
   greatest: (...exprs: Sql[]): Sql => sql`GREATEST(${sql.join(exprs, ", ")})`,
   least: (...exprs: Sql[]): Sql => sql`LEAST(${sql.join(exprs, ", ")})`,
@@ -354,39 +355,11 @@ const PG_EXPRESSIONS: DatabaseAdapter["expressions"] = {
   blobToHex: (expr: Sql): Sql => sql`encode(${expr}, 'hex')`,
 };
 
-const PG_OPERATORS: DatabaseAdapter["operators"] = {
+const PG_BASE_OPERATORS = {
   ...createComparisonOperators(),
   containsText: postgresLike("contains"),
   startsWithText: postgresLike("startsWith"),
   endsWithText: postgresLike("endsWith"),
-  insensitiveText: (
-    kind: TextMatch,
-    column: Sql,
-    value: Sql,
-    nativeType?: NativeTypeDeclaration
-  ): Sql =>
-    sql`${PG_EXPRESSIONS.caseSensitiveText(column, nativeType, true)} ILIKE ${postgresLikePattern(kind, value)} ESCAPE '\\'`,
-  startsWithPrefix: (
-    column: Sql,
-    value: string,
-    nativeType?: NativeTypeDeclaration
-  ): Sql =>
-    sql`${PG_EXPRESSIONS.caseSensitiveText(column, nativeType, true)} LIKE ${`${escapeLikeLiteral(value)}%`} ESCAPE '\\'`,
-  exactTextEq: (
-    column: Sql,
-    value: Sql,
-    nativeType?: NativeTypeDeclaration
-  ): Sql =>
-    sql`${PG_EXPRESSIONS.caseSensitiveText(column, nativeType, false)} = ${value}`,
-  exactTextIn: (
-    column: Sql,
-    values: Sql,
-    nativeType?: NativeTypeDeclaration
-  ): Sql =>
-    PG_OPERATORS.in(
-      PG_EXPRESSIONS.caseSensitiveText(column, nativeType, false),
-      values
-    ),
   in: (column: Sql, values: Sql): Sql =>
     values instanceof ArrayParameter
       ? sql`${column} = ANY(${values})`
@@ -427,12 +400,15 @@ const PG_JSON: DatabaseAdapter["json"] = {
     sql`(${column})::jsonb#>${path}::text[]`,
   extractText: (column: Sql, path: string[]): Sql =>
     sql`(${column})::jsonb#>>${path}::text[]`,
-  numberAtPath: (column: Sql, path: string[]): Sql =>
-    sql`(CASE WHEN jsonb_typeof(${PG_JSON.extract(column, path)}) = 'number' THEN (${PG_JSON.extractText(column, path)})::double precision END)`,
-  stringAtPath: (column: Sql, path: string[]): Sql =>
-    sql`(${PG_JSON.foldableStringAtPath(column, path)} COLLATE "C")`,
-  foldableStringAtPath: (column: Sql, path: string[]): Sql =>
-    sql`(CASE WHEN jsonb_typeof(${PG_JSON.extract(column, path)}) = 'string' THEN ${PG_JSON.extractText(column, path)} END)`,
+  numberAtPath(column: Sql, path: string[]): Sql {
+    return sql`(CASE WHEN jsonb_typeof(${this.extract(column, path)}) = 'number' THEN (${this.extractText(column, path)})::double precision END)`;
+  },
+  stringAtPath(column: Sql, path: string[]): Sql {
+    return sql`(${this.foldableStringAtPath(column, path)} COLLATE "C")`;
+  },
+  foldableStringAtPath(column: Sql, path: string[]): Sql {
+    return sql`(CASE WHEN jsonb_typeof(${this.extract(column, path)}) = 'string' THEN ${this.extractText(column, path)} END)`;
+  },
   contains: (target: Sql, value: Sql): Sql =>
     sql`(${target})::jsonb @> ${value}`,
   lastElement: (target: Sql): Sql => sql`(${target})::jsonb -> -1`,
@@ -487,17 +463,6 @@ const PG_SET: DatabaseAdapter["set"] = {
 
 const PG_FILTERS = createRelationFilters();
 const PG_SUBQUERIES = createSubqueries(quoteIdent);
-
-const PG_SELECT_ASSEMBLE = (parts: QueryParts): Sql => {
-  if (parts.distinct && parts.orderBy) {
-    return assembleDistinctOnEmulation(
-      parts,
-      parts.distinct,
-      PG_PUBLIC_IDENTIFIERS.escape
-    );
-  }
-  return assembleSelectQuery(parts, { forUpdate: "append" }, parts.distinct);
-};
 
 const PG_CTE = createCteBuilders(quoteIdent, {
   inlining: sql.raw("NOT MATERIALIZED"),
@@ -581,44 +546,47 @@ const PG_VECTOR: DatabaseAdapter["vector"] = {
       : sql`NULLIF(${column} <=> ${vector}, 'NaN'::double precision)`,
 };
 
-let pgGeoPoint: GeoPointSql | undefined;
-function getPgGeoPoint(): GeoPointSql {
-  if (pgGeoPoint === undefined) {
-    const longitude = (point: Sql): Sql => sql`ST_X(${point}::geometry)`;
-    const latitude = (point: Sql): Sql => sql`ST_Y(${point}::geometry)`;
-    const geojson = (json: string): Sql =>
-      sql`ST_SetSRID(ST_GeomFromGeoJSON(${json}), 4326)::geography`;
-    const rad = (coord: Sql): Sql => sql`RADIANS(${coord})`;
-    pgGeoPoint = {
-      value: (pointLongitude, pointLatitude) =>
-        sql`ST_SetSRID(ST_MakePoint(${pointLongitude}, ${pointLatitude}), 4326)::geography`,
+function createPgGeoPoint(adapter: PostgresAdapter): GeoPointSql {
+  const longitude = (point: Sql): Sql => sql`ST_X(${point}::geometry)`;
+  const latitude = (point: Sql): Sql => sql`ST_Y(${point}::geometry)`;
+  const geojson = (json: string): Sql =>
+    sql`ST_SetSRID(ST_GeomFromGeoJSON(${json}), 4326)::geography`;
+  const rad = (coord: Sql): Sql => sql`RADIANS(${coord})`;
+  const ops = {
+    and: (...conditions: Sql[]) => adapter.operators.and(...conditions),
+    or: (...conditions: Sql[]) => adapter.operators.or(...conditions),
+    eq: (left: Sql, right: Sql) => adapter.operators.eq(left, right),
+    gte: (left: Sql, right: Sql) => adapter.operators.gte(left, right),
+    lte: (left: Sql, right: Sql) => adapter.operators.lte(left, right),
+  };
+  return {
+    value: (pointLongitude, pointLatitude) =>
+      sql`ST_SetSRID(ST_MakePoint(${pointLongitude}, ${pointLatitude}), 4326)::geography`,
+    longitude,
+    latitude,
+    ...createGeoPointCoordinatePredicates(
       longitude,
       latitude,
-      ...createGeoPointCoordinatePredicates(
-        longitude,
-        latitude,
-        PG_OPERATORS,
-        (point, bounds) => {
-          const polygons = geoBoundsIndexPolygons(bounds);
-          if (polygons.length === 0) return;
-          return PG_OPERATORS.or(
-            ...polygons.map((polygon) => sql`${point} && ${geojson(polygon)}`)
-          );
-        }
-      ),
-      withinPolygon: (point, polygon) =>
-        sql`ST_Intersects(${geojson(geoPolygonJson(polygon))}, ${point})`,
-      distance: (left, right) => {
-        const lLon = rad(longitude(left));
-        const lLat = rad(latitude(left));
-        const rLon = rad(longitude(right));
-        const rLat = rad(latitude(right));
-        const haversine = sql`POWER(SIN((${rLat} - ${lLat}) / 2), 2) + COS(${lLat}) * COS(${rLat}) * POWER(SIN((${rLon} - ${lLon}) / 2), 2)`;
-        return sql`CASE WHEN ${left} IS NULL OR ${right} IS NULL THEN NULL ELSE CAST(${GEO_POINT_EARTH_RADIUS_METERS} AS double precision) * 2 * ASIN(SQRT(LEAST(1, GREATEST(0, ${haversine})))) END`;
-      },
-    };
-  }
-  return pgGeoPoint;
+      ops,
+      (point, bounds) => {
+        const polygons = geoBoundsIndexPolygons(bounds);
+        if (polygons.length === 0) return;
+        return adapter.operators.or(
+          ...polygons.map((polygon) => sql`${point} && ${geojson(polygon)}`)
+        );
+      }
+    ),
+    withinPolygon: (point, polygon) =>
+      sql`ST_Intersects(${geojson(geoPolygonJson(polygon))}, ${point})`,
+    distance: (left, right) => {
+      const lLon = rad(longitude(left));
+      const lLat = rad(latitude(left));
+      const rLon = rad(longitude(right));
+      const rLat = rad(latitude(right));
+      const haversine = sql`POWER(SIN((${rLat} - ${lLat}) / 2), 2) + COS(${lLat}) * COS(${rLat}) * POWER(SIN((${rLon} - ${lLon}) / 2), 2)`;
+      return sql`CASE WHEN ${left} IS NULL OR ${right} IS NULL THEN NULL ELSE CAST(${GEO_POINT_EARTH_RADIUS_METERS} AS double precision) * 2 * ASIN(SQRT(LEAST(1, GREATEST(0, ${haversine})))) END`;
+    },
+  };
 }
 
 const PG_RESULT: DatabaseAdapter["result"] = {
@@ -646,13 +614,13 @@ export class PostgresAdapter implements DatabaseAdapter {
     // before the constructor body.
     this.identifiers =
       this.namespace === "public"
-        ? PG_PUBLIC_IDENTIFIERS
+        ? { ...PG_PUBLIC_IDENTIFIERS }
         : createIdentifiers(
             quoteIdent,
             this.namespace,
             this.capabilities.namesQualifiedColumns
           );
-    installGeoPointSql(this, postgis ? getPgGeoPoint() : undefined);
+    installGeoPointSql(this, postgis ? createPgGeoPoint(this) : undefined);
     const capabilities = this.capabilities;
     let batchRefs: BatchReferenceSqlAdapter | undefined;
     installAdapterInternals(this, {
@@ -680,14 +648,27 @@ export class PostgresAdapter implements DatabaseAdapter {
       },
       constraints: POSTGRES_CONSTRAINTS,
       // Always qualified by its schema.
-      pinnedTable: this.identifiers.table,
-      select: PG_SELECT_ASSEMBLE,
+      pinnedTable: (table: string) => this.identifiers.table(table),
+      select: (parts: QueryParts): Sql => {
+        if (parts.distinct && parts.orderBy) {
+          return assembleDistinctOnEmulation(
+            parts,
+            parts.distinct,
+            this.identifiers.escape
+          );
+        }
+        return assembleSelectQuery(
+          parts,
+          { forUpdate: "append" },
+          parts.distinct
+        );
+      },
     });
   }
 
   raw = PG_RAW;
 
-  period: PeriodSql = PG_PERIOD;
+  period: PeriodSql = { ...PG_PERIOD };
 
   identifiers: DatabaseAdapter["identifiers"];
 
@@ -705,43 +686,73 @@ export class PostgresAdapter implements DatabaseAdapter {
     ];
   }
 
-  literals = PG_LITERALS;
+  literals = { ...PG_LITERALS };
 
-  operators = { ...PG_OPERATORS };
+  operators: DatabaseAdapter["operators"] = {
+    ...PG_BASE_OPERATORS,
+    insensitiveText: (
+      kind: TextMatch,
+      column: Sql,
+      value: Sql,
+      nativeType?: NativeTypeDeclaration
+    ): Sql =>
+      sql`${this.expressions.caseSensitiveText(column, nativeType, true)} ILIKE ${postgresLikePattern(kind, value)} ESCAPE '\\'`,
+    startsWithPrefix: (
+      column: Sql,
+      value: string,
+      nativeType?: NativeTypeDeclaration
+    ): Sql =>
+      sql`${this.expressions.caseSensitiveText(column, nativeType, true)} LIKE ${`${escapeLikeLiteral(value)}%`} ESCAPE '\\'`,
+    exactTextEq: (
+      column: Sql,
+      value: Sql,
+      nativeType?: NativeTypeDeclaration
+    ): Sql =>
+      sql`${this.expressions.caseSensitiveText(column, nativeType, false)} = ${value}`,
+    exactTextIn: (
+      column: Sql,
+      values: Sql,
+      nativeType?: NativeTypeDeclaration
+    ): Sql =>
+      this.operators.in(
+        this.expressions.caseSensitiveText(column, nativeType, false),
+        values
+      ),
+  };
 
-  expressions = PG_EXPRESSIONS;
+  expressions = { ...PG_EXPRESSIONS };
 
-  aggregates = PG_AGGREGATES;
+  aggregates = { ...PG_AGGREGATES };
 
-  json = PG_JSON;
+  json = { ...PG_JSON };
 
-  arrays = PG_ARRAYS;
+  arrays = { ...PG_ARRAYS };
 
-  orderBy = PG_ORDER_BY;
+  orderBy = { ...PG_ORDER_BY };
 
-  clauses = PG_CLAUSES;
+  clauses = { ...PG_CLAUSES };
 
-  set = PG_SET;
+  set = { ...PG_SET };
 
-  filters = PG_FILTERS;
+  filters = { ...PG_FILTERS };
 
   subqueries = { ...PG_SUBQUERIES };
 
-  cte = PG_CTE;
+  cte = { ...PG_CTE };
 
-  mutations = PG_MUTATIONS;
+  mutations = { ...PG_MUTATIONS };
 
-  assertions = PG_ASSERTIONS;
+  assertions = { ...PG_ASSERTIONS };
 
-  joins = PG_JOINS;
+  joins = { ...PG_JOINS };
 
-  setOperations = PG_SET_OPERATIONS;
+  setOperations = { ...PG_SET_OPERATIONS };
 
   capabilities: DatabaseAdapter["capabilities"] = { ...PG_CAPABILITIES };
 
   lastInsertId = PG_LAST_INSERT_ID;
 
-  vector = PG_VECTOR;
+  vector = { ...PG_VECTOR };
 
   result: DatabaseAdapter["result"] = { ...PG_RESULT };
 }
