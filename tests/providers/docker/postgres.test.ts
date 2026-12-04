@@ -20,9 +20,11 @@ import { createClient } from "@client/client";
 import {
   createClient as PostgresCreateClient,
   PostgresDriver,
+  vibormTypes,
 } from "@drivers/postgres";
-
+import { isRetryableError, QueryError, VibORMErrorCode } from "@errors";
 import { s } from "@schema";
+import { sql } from "@sql";
 import { geoPointContract } from "@tests/contracts/drivers/behaviors/geopoint-behavior";
 import { geoPointPostgresIndexContract } from "@tests/contracts/drivers/behaviors/geopoint-postgres-index-behavior";
 import { vectorContract } from "@tests/contracts/drivers/behaviors/vector-behavior";
@@ -32,6 +34,7 @@ import {
   dropEveryTable,
   TEST_CONNECTION_STRING,
 } from "@tests/providers/docker/postgres-fixtures";
+import postgres from "postgres";
 
 // =============================================================================
 // SCHEMA DEFINITION
@@ -423,6 +426,100 @@ describeIf("postgres.js Driver", () => {
       expect(posts).toHaveLength(1);
 
       await client.$disconnect();
+    });
+
+    test("raw Date cutoff in a non-UTC session compares in session time on owned and supplied clients", async () => {
+      const table = "postgresjs_raw_date_cutoff";
+      const cutoff = new Date("2026-12-04T02:00:00Z"); // 2026-12-03 21:00 America/New_York
+      const owned = PostgresCreateClient({
+        schema,
+        databaseUrl: TEST_CONNECTION_STRING,
+      });
+      const rawSql = postgres(String(TEST_CONNECTION_STRING), {
+        types: vibormTypes,
+      });
+      const supplied = PostgresCreateClient({ schema, client: rawSql });
+      const verify = async (client: typeof owned | typeof supplied) => {
+        await client.$executeRawUnsafe(`DROP TABLE IF EXISTS "${table}"`);
+        await client.$executeRawUnsafe(`
+          CREATE TABLE "${table}" (
+            id TEXT PRIMARY KEY,
+            last_seen TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+            active BOOLEAN NOT NULL DEFAULT TRUE
+          )
+        `);
+        await client.$executeRawUnsafe(`
+          INSERT INTO "${table}" (id, last_seen, active) VALUES
+            ('before', '2026-12-03 20:00:00', TRUE),
+            ('after',  '2026-12-03 23:00:00', TRUE)
+        `);
+        await client.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe("SET LOCAL TIME ZONE 'America/New_York'");
+          await tx.$executeRaw(
+            sql`UPDATE "postgresjs_raw_date_cutoff" SET active = FALSE WHERE last_seen < ${cutoff}`
+          );
+        });
+        const rows = await client.$queryRawUnsafe<
+          { id: string; active: boolean }[]
+        >(`SELECT id, active FROM "${table}" ORDER BY id`);
+        expect(rows).toEqual([
+          { id: "after", active: true },
+          { id: "before", active: false },
+        ]);
+
+        const matched = await client.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe("SET LOCAL TIME ZONE 'America/New_York'");
+          return tx.$queryRaw<{ id: string }[]>(
+            sql`SELECT id FROM "postgresjs_raw_date_cutoff" WHERE last_seen < ALL(${[cutoff]})`
+          );
+        });
+        expect(matched).toEqual([{ id: "before" }]);
+
+        const unsafeMatched = await client.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe("SET LOCAL TIME ZONE 'America/New_York'");
+          return tx.$queryRawUnsafe<{ id: string }[]>(
+            `SELECT id FROM "${table}" WHERE last_seen < $1 ORDER BY id`,
+            cutoff
+          );
+        });
+        expect(unsafeMatched).toEqual([{ id: "before" }]);
+        await client.$executeRawUnsafe(`DROP TABLE IF EXISTS "${table}"`);
+      };
+
+      try {
+        await verify(owned);
+        await verify(supplied);
+      } finally {
+        await owned.$disconnect();
+        await supplied.$disconnect();
+        await rawSql.end();
+      }
+    });
+
+    test("maps postgres.js query_timeout to retryable QUERY_TIMEOUT (V2002)", async () => {
+      const client = PostgresCreateClient({
+        schema,
+        databaseUrl: TEST_CONNECTION_STRING,
+        options: { query_timeout: 0.1 },
+      });
+      try {
+        let caught: unknown;
+        try {
+          await client.$queryRawUnsafe("SELECT pg_sleep(2)");
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(QueryError);
+        if (!(caught instanceof QueryError)) {
+          throw new Error("expected QueryError");
+        }
+        expect(caught.code).toBe(VibORMErrorCode.QUERY_TIMEOUT);
+        expect(isRetryableError(caught)).toBe(true);
+        expect(caught.meta?.providerCode).toBe("QUERY_TIMEOUT");
+        expect(caught.cause).toBeInstanceOf(Error);
+      } finally {
+        await client.$disconnect();
+      }
     });
   });
 });

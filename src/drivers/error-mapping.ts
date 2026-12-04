@@ -337,7 +337,7 @@ const QUERY_FAILURES: readonly (readonly [
   [
     "Query timed out",
     VibORMErrorCode.QUERY_TIMEOUT,
-    codeSet("57014 ER_LOCK_WAIT_TIMEOUT"),
+    codeSet("57014 ER_LOCK_WAIT_TIMEOUT QUERY_TIMEOUT"),
     [1205],
   ],
 ];

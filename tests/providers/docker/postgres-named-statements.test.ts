@@ -134,10 +134,18 @@ describeIf("postgres.js namedStatements", () => {
     await db.member.findUnique({ where: { id: "a" } });
     await db.member.findUnique({ where: { id: "a" } });
     await sql.unsafe("DEALLOCATE ALL");
+    // postgres.js recovers transparently: v4 drops the stale entry and replays
+    // the lost call unnamed, then prepares the named statement again on the
+    // next call (v3 re-prepares during the retry itself).
     expect(await db.member.findUnique({ where: { id: "c" } })).toEqual({
       id: "c",
       email: "c@x.io",
       name: null,
+    });
+    expect(await db.member.findUnique({ where: { id: "b" } })).toEqual({
+      id: "b",
+      email: "b@x.io",
+      name: "B",
     });
     expect(await prepared(sql)).toBe(1);
     await sql.end();

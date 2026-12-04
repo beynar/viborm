@@ -23,6 +23,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
 const MAX_WAIT = /maxWait/;
+const TX_CONTROL = /^\s*(begin|commit|rollback|savepoint|release)\b/i;
 const NEKI = "18.6 (Debian 18.6-1.pgdg13+2) (Neki)";
 const PLAIN = "18.6 (Debian 18.6-1.pgdg13+2)";
 
@@ -59,12 +60,14 @@ function startupServer(
 ) {
   const sockets = new Set<Socket>();
   let connections = 0;
-  const empty = (complete: Buffer[]) =>
+  const empty = (complete: Buffer[], tag = "SELECT 0") =>
     Buffer.concat([
       ...complete,
-      message("C", Buffer.from("SELECT 0\0")),
+      message("C", Buffer.from(`${tag}\0`)),
       message("Z", Buffer.from("I")),
     ]);
+  const simpleTag = (body: Buffer) =>
+    TX_CONTROL.exec(body.toString("utf8"))?.[1]?.toUpperCase() ?? "SELECT 0";
   const refusal = Buffer.concat([
     message(
       "E",
@@ -85,7 +88,7 @@ function startupServer(
       else if (refuseNext && (type === 0x51 || type === 0x53)) {
         refuseNext = false;
         socket.write(refusal);
-      } else if (type === 0x51) socket.write(empty([]));
+      } else if (type === 0x51) socket.write(empty([], simpleTag(body)));
       else if (type === 0x53)
         socket.write(
           empty([

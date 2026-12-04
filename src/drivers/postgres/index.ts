@@ -80,10 +80,8 @@ export type PostgresOptions = PostgresOptionsType<
   Record<string, postgres.PostgresType>
 >;
 
-type PostgresTransaction = postgres.TransactionSql<Record<string, unknown>>;
-
 export interface PostgresDriverOptions {
-  client?: PostgresSql<Record<string, unknown>>;
+  client?: PostgresSql;
   options?: PostgresOptions;
   pgvector?: boolean;
   postgis?: boolean;
@@ -142,14 +140,46 @@ export const vibormTypes: Record<string, postgres.PostgresType> = {
   },
 };
 
-/** Bind validated one-dimensional lists as PostgreSQL text, letting SQL infer
- * the column type; postgres.js otherwise guesses bigint[]/boolean[] wrongly. */
-function encodeListParameters(params: unknown[]): unknown[] {
-  return params.map((value) =>
-    Array.isArray(value)
-      ? `{${value.map((member) => (member === null ? "NULL" : `"${String(member).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`)).join(",")}}`
-      : value
-  );
+/**
+ * Encode parameters for postgres.js:
+ * - Wrap JS `Date` (and `Date[]`) with `client.typed(..., 1184/1185)` so
+ *   postgres.js v4 (where `infer` defaults to `false`) preserves v3's
+ *   `timestamptz` binding instead of letting PostgreSQL infer timezone-less
+ *   `timestamp` and compare UTC wall time against session-local columns.
+ * - For typed ORM statements (`encodeLists`), bind validated one-dimensional
+ *   lists as PostgreSQL array text so SQL infers the column element type
+ *   (postgres.js otherwise guesses bigint[]/boolean[] wrongly).
+ */
+function encodePostgresParameters(
+  client: PostgresQueryable,
+  params: unknown[] | undefined,
+  encodeLists: boolean
+): unknown[] | undefined {
+  if (!params || params.length === 0) return params;
+  const canType = typeof client.typed === "function";
+  let encoded: unknown[] | undefined;
+  for (let i = 0; i < params.length; i++) {
+    const value = params[i];
+    if (canType && value instanceof Date) {
+      encoded ??= params.slice();
+      encoded[i] = client.typed(value, 1184);
+    } else if (Array.isArray(value)) {
+      if (
+        canType &&
+        value.length > 0 &&
+        value.every((entry) => entry === null || entry instanceof Date) &&
+        value.some((entry) => entry instanceof Date)
+      ) {
+        encoded ??= params.slice();
+        encoded[i] = client.typed(value, 1185);
+      } else if (encodeLists) {
+        encoded ??= params.slice();
+        encoded[i] =
+          `{${value.map((member) => (member === null ? "NULL" : `"${String(member).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`)).join(",")}}`;
+      }
+    }
+  }
+  return encoded ?? params;
 }
 
 const withVibormTypes = (options: PostgresOptions = {}): PostgresOptions => ({
@@ -173,13 +203,42 @@ const POSTGRES_CONFIG_KEYS: Record<keyof PostgresDriverOptions, true> = {
   namedStatements: true,
 };
 
-type PostgresClient = PostgresSql<Record<string, unknown>>;
+type PostgresClient = PostgresSql;
+type PostgresTransaction = postgres.TransactionSql;
+type PostgresReserved = postgres.ReservedSql;
+type PostgresQueryable =
+  | PostgresClient
+  | PostgresTransaction
+  | PostgresReserved;
 
 const isTransaction = (
-  client: PostgresClient | PostgresTransaction
+  client: PostgresQueryable
 ): client is PostgresTransaction => {
   return "savepoint" in client;
 };
+
+const hasConfiguredHost = (host: string | string[] | undefined): boolean =>
+  Array.isArray(host) ? host.length > 0 : Boolean(host);
+
+// Failures before a session ever opened cannot leave a retained fatal response
+// on a reconnecting connection; probing a refused endpoint on postgres.js v4
+// also bumps the pool's retry counter past 1 and activates fail-fast backoff.
+const DIAL_REFUSAL_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ETIMEDOUT",
+  "CONNECT_TIMEOUT",
+]);
+
+const isDialRefusal = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  "code" in error &&
+  typeof error.code === "string" &&
+  DIAL_REFUSAL_CODES.has(error.code);
 
 /** `.values()` passes array rows to postgres.js `transform.row`, changing its contract. */
 function hasRowTransform(transform: unknown): boolean {
@@ -239,14 +298,18 @@ async function recoverPostgresBegin(
       return;
     } catch (cleanup) {
       withSuppressedFailure(primary, cleanup);
-      if (!isPostgresConnectionFailure(driver, cleanup)) break;
+      if (
+        !isPostgresConnectionFailure(driver, cleanup) ||
+        isDialRefusal(cleanup)
+      )
+        break;
     }
   }
 }
 
 function sendPostgres<R>(
   driver: PostgresDriver,
-  client: PostgresClient | PostgresTransaction,
+  client: PostgresQueryable,
   sqlStr: string,
   params: unknown[] | undefined,
   context: QueryExecutionContext | undefined,
@@ -276,7 +339,7 @@ function sendPostgres<R>(
 
 async function executePostgresQuery<T>(
   driver: PostgresDriver,
-  client: PostgresClient | PostgresTransaction,
+  client: PostgresQueryable,
   sqlStr: string,
   params: unknown[] | undefined,
   context: QueryExecutionContext | undefined,
@@ -290,7 +353,12 @@ async function executePostgresQuery<T>(
     params,
     context,
     fallbackOperation,
-    (prepare) => client.unsafe<T[]>(sqlStr, params, { prepare })
+    (prepare) =>
+      client.unsafe<T[]>(
+        sqlStr,
+        params as postgres.ParameterOrJSON<never>[] | undefined,
+        { prepare }
+      )
   );
   return {
     rows: result,
@@ -303,7 +371,8 @@ async function executePostgresQuery<T>(
 
 export class PostgresDriver extends Driver<
   PostgresClient,
-  PostgresTransaction
+  PostgresTransaction,
+  PostgresReserved
 > {
   static readonly #executeEntry = PostgresDriver.prototype._execute;
   static readonly #execute = PostgresDriver.prototype.execute;
@@ -333,7 +402,9 @@ export class PostgresDriver extends Driver<
     refuseEmptyDatabaseUrl(
       "postgres",
       options,
-      Boolean(suppliedClient || host || hostname)
+      Boolean(
+        suppliedClient || hasConfiguredHost(host) || hasConfiguredHost(hostname)
+      )
     );
 
     if (suppliedClient) {
@@ -360,7 +431,7 @@ export class PostgresDriver extends Driver<
     boundByServer(this.adapter, () => {
       const client = this.client;
       return client && !isTransaction(client)
-        ? client.parameters.server_version
+        ? client.parameters?.server_version
         : undefined;
     });
     defineImmutableDriverFact(
@@ -374,8 +445,10 @@ export class PostgresDriver extends Driver<
     const { databaseUrl, options } = this._p.o;
     return [
       databaseUrl,
-      options?.host,
-      options?.hostname,
+      ...(Array.isArray(options?.host) ? options.host : [options?.host]),
+      ...(Array.isArray(options?.hostname)
+        ? options.hostname
+        : [options?.hostname]),
       ...(this._p.s?.options.host ?? []),
     ];
   }
@@ -398,7 +471,7 @@ export class PostgresDriver extends Driver<
   }
 
   protected async execute<T>(
-    client: PostgresClient | PostgresTransaction,
+    client: PostgresQueryable,
     sqlStr: string,
     params: unknown[],
     context?: QueryExecutionContext
@@ -407,14 +480,14 @@ export class PostgresDriver extends Driver<
       this,
       client,
       sqlStr,
-      encodeListParameters(params),
+      encodePostgresParameters(client, params, true),
       context,
       "execute"
     );
   }
 
   protected async executeRaw<T>(
-    client: PostgresClient | PostgresTransaction,
+    client: PostgresQueryable,
     sqlStr: string,
     params: unknown[] | undefined,
     context?: QueryExecutionContext
@@ -423,7 +496,7 @@ export class PostgresDriver extends Driver<
       this,
       client,
       sqlStr,
-      params,
+      encodePostgresParameters(client, params, false),
       context,
       "executeRaw"
     );
@@ -461,7 +534,7 @@ export class PostgresDriver extends Driver<
           assertNormalizedQueryResult(result, resultContext);
           return { kind: "borrowed", result };
         }
-        const encoded = encodeListParameters(params);
+        const encoded = encodePostgresParameters(client, params, true);
         const result = await sendPostgres<
           | postgres.ValuesRowList<Record<string, unknown>[]>
           | postgres.RowList<Record<string, unknown>[]>
@@ -475,7 +548,7 @@ export class PostgresDriver extends Driver<
           (prepare) => {
             const pending = client.unsafe<Record<string, unknown>[]>(
               sqlStr,
-              encoded,
+              encoded as postgres.ParameterOrJSON<never>[] | undefined,
               { prepare }
             );
             return typeof pending.values === "function"
@@ -582,7 +655,11 @@ export class PostgresDriver extends Driver<
             return callback(tx);
           });
         } catch (error) {
-          if (!entered && isPostgresConnectionFailure(this, error))
+          if (
+            !entered &&
+            isPostgresConnectionFailure(this, error) &&
+            !isDialRefusal(error)
+          )
             await recoverPostgresBegin(
               this,
               client,
@@ -599,7 +676,7 @@ export class PostgresDriver extends Driver<
   }
 
   protected override async pinnedSession(): Promise<
-    PinnedSessionReservation<PostgresClient | PostgresTransaction>
+    PinnedSessionReservation<PostgresReserved>
   > {
     const client = await this.getClient({ operation: "pinnedSession" });
     if (isTransaction(client)) {

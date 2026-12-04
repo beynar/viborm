@@ -52,7 +52,7 @@ importers:
         version: 0.18.5
       '@better-auth/test-utils':
         specifier: ^1.7.29
-        version: 1.7.29(@better-auth/core@1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5))(better-auth@1.7.29(42c508ba401354a1d43dee44752fdb85))(vitest@4.1.12)
+        version: 1.7.29(@better-auth/core@1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5))(better-auth@1.7.29(f10162a48ada2619e471be24fa173bcc))(vitest@4.1.12)
       '@biomejs/biome':
         specifier: 2.3.11
         version: 2.3.11
@@ -136,13 +136,13 @@ importers:
         version: 2.2.3
       better-auth:
         specifier: ^1.7.29
-        version: 1.7.29(42c508ba401354a1d43dee44752fdb85)
+        version: 1.7.29(f10162a48ada2619e471be24fa173bcc)
       better-sqlite3:
         specifier: ^12.11.1
         version: 12.11.1
       drizzle-orm:
         specifier: ^0.45.3
-        version: 0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@12.11.1)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@3.4.8)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))
+        version: 0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@12.11.1)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@4.2.0)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))
       mysql2:
         specifier: 3.24.5
         version: 3.24.5(@types/node@22.20.5)
@@ -153,8 +153,8 @@ importers:
         specifier: ^0.7.2
         version: 0.7.2(@electric-sql/pglite@0.5.8)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3))
       postgres:
-        specifier: ^3.4.8
-        version: 3.4.8
+        specifier: ^4.2.0
+        version: 4.2.0
       prisma:
         specifier: ^7.9.1
         version: 7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3)
@@ -202,14 +202,14 @@ importers:
     dependencies:
       blume:
         specifier: ^2.2.1
-        version: 2.2.1(9d87c64874ed4df7920209c9959525fb)
+        version: 2.2.1(42fa70ddce6f99b293ac68e91c502388)
     devDependencies:
       '@astrojs/cloudflare':
         specifier: ^14.3.4
-        version: 14.3.4(@types/node@22.20.5)(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))(esbuild@0.28.2)(jiti@2.7.0)(wrangler@4.158.0(@cloudflare/workers-types@4.20260103.0)(@types/node@22.20.5))(yaml@2.9.1)
+        version: 14.3.4(@types/node@22.20.5)(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))(esbuild@0.28.2)(jiti@2.7.0)(wrangler@4.158.0(@cloudflare/workers-types@4.20260103.0)(@types/node@22.20.5))(yaml@2.9.1)
       astro:
         specifier: ^7.3.7
-        version: 7.3.7(81323e8309ad060d1e54c66f2269169c)
+        version: 7.3.7(56afbb0da63e9a58adda9579a187249c)
       wrangler:
         specifier: ^4.148.0
         version: 4.158.0(@cloudflare/workers-types@4.20260103.0)(@types/node@22.20.5)
@@ -6327,9 +6327,9 @@ packages:
     resolution: {integrity: sha512-Jtc2612XINuBjIl/QTWsV5UvE8UHuNblcO3vVADSrKsrc6RqGX6lOW1cEo3CM2v0XG4Nat8nI+YM7/f26VxXLw==}
     engines: {node: '>=12'}
 
-  postgres@3.4.8:
-    resolution: {integrity: sha512-d+JFcLM17njZaOLkv6SCev7uoLaBtfK86vMUXhW1Z4glPWh4jozno9APvW/XKFJ3CCxVoC7OL38BqRydtu5nGg==}
-    engines: {node: '>=12'}
+  postgres@4.2.0:
+    resolution: {integrity: sha512-9/HKJPaDuY7bhg97y8aYcTaF9hNAXGu85Fo/TNGnPkVoTGZWLsJNcLmhjv291K4mxC4glRdsfsbV42986JbntQ==}
+    engines: {node: '>=18'}
 
   powershell-utils@0.1.0:
     resolution: {integrity: sha512-dM0jVuXJPsDN6DvRpea484tCUaMiXWjuCn++HGTqUWzGDjv5tZkEZldAJ/UMlqRYGFrD/etByo4/xOuC/snX2A==}
@@ -7802,12 +7802,12 @@ snapshots:
       - prettier
       - prettier-plugin-astro
 
-  '@astrojs/cloudflare@14.3.4(@types/node@22.20.5)(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))(esbuild@0.28.2)(jiti@2.7.0)(wrangler@4.158.0(@cloudflare/workers-types@4.20260103.0)(@types/node@22.20.5))(yaml@2.9.1)':
+  '@astrojs/cloudflare@14.3.4(@types/node@22.20.5)(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))(esbuild@0.28.2)(jiti@2.7.0)(wrangler@4.158.0(@cloudflare/workers-types@4.20260103.0)(@types/node@22.20.5))(yaml@2.9.1)':
     dependencies:
       '@astrojs/internal-helpers': 0.12.0
       '@astrojs/underscore-redirects': 1.0.4
       '@cloudflare/vite-plugin': 1.63.0(@types/node@22.20.5)(vite@8.3.3(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(wrangler@4.158.0(@cloudflare/workers-types@4.20260103.0)(@types/node@22.20.5))
-      astro: 7.3.7(81323e8309ad060d1e54c66f2269169c)
+      astro: 7.3.7(56afbb0da63e9a58adda9579a187249c)
       piccolore: 0.1.3
       vite: 8.3.3(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
       wrangler: 4.158.0(@cloudflare/workers-types@4.20260103.0)(@types/node@22.20.5)
@@ -7921,17 +7921,17 @@ snapshots:
       github-slugger: 2.0.0
       satteri: 0.10.5
 
-  '@astrojs/mdx@8.0.3(@astrojs/markdown-satteri@0.4.3)(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))':
+  '@astrojs/mdx@8.0.3(@astrojs/markdown-satteri@0.4.3)(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))':
     dependencies:
       '@astrojs/internal-helpers': 0.12.0
       '@astrojs/markdown-satteri': 0.4.3
-      astro: 7.3.7(81323e8309ad060d1e54c66f2269169c)
+      astro: 7.3.7(56afbb0da63e9a58adda9579a187249c)
       es-module-lexer: 3.0.3
 
-  '@astrojs/node@11.1.7(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))':
+  '@astrojs/node@11.1.7(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))':
     dependencies:
       '@astrojs/internal-helpers': 0.12.0
-      astro: 7.3.7(81323e8309ad060d1e54c66f2269169c)
+      astro: 7.3.7(56afbb0da63e9a58adda9579a187249c)
       send: 1.2.1
       server-destroy: 1.0.1
     transitivePeerDependencies:
@@ -7979,14 +7979,14 @@ snapshots:
 
   '@astrojs/underscore-redirects@1.0.4': {}
 
-  '@astrojs/vercel@11.0.12(@sveltejs/kit@2.70.3(@opentelemetry/api@1.9.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(svelte@5.57.2)(typescript@6.0.3)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))(react@19.3.0)(rollup@4.62.2)(svelte@5.57.2)(ws@8.21.0)':
+  '@astrojs/vercel@11.0.12(@sveltejs/kit@2.70.3(@opentelemetry/api@1.9.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(svelte@5.57.2)(typescript@6.0.3)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))(react@19.3.0)(rollup@4.62.2)(svelte@5.57.2)(ws@8.21.0)':
     dependencies:
       '@astrojs/internal-helpers': 0.12.0
       '@vercel/analytics': 2.0.1(@sveltejs/kit@2.70.3(@opentelemetry/api@1.9.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(svelte@5.57.2)(typescript@6.0.3)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(react@19.3.0)(svelte@5.57.2)
       '@vercel/functions': 3.9.11(ws@8.21.0)
       '@vercel/nft': 1.11.0(rollup@4.62.2)
       '@vercel/routing-utils': 6.6.0
-      astro: 7.3.7(81323e8309ad060d1e54c66f2269169c)
+      astro: 7.3.7(56afbb0da63e9a58adda9579a187249c)
       esbuild: 0.28.2
       tinyglobby: 0.2.17
     transitivePeerDependencies:
@@ -8057,12 +8057,12 @@ snapshots:
     optionalDependencies:
       '@opentelemetry/api': 1.9.0
 
-  '@better-auth/drizzle-adapter@1.7.29(67ce55b3244644879337eda84dbdc841)':
+  '@better-auth/drizzle-adapter@1.7.29(3508730fc6c367c3ec7936cf41fc7cec)':
     dependencies:
       '@better-auth/core': 1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5)
       '@better-auth/utils': 0.5.1
     optionalDependencies:
-      drizzle-orm: 0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@12.11.1)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@3.4.8)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))
+      drizzle-orm: 0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@12.11.1)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@4.2.0)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))
 
   '@better-auth/kysely-adapter@1.7.29(@better-auth/core@1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(kysely@0.29.9)':
     dependencies:
@@ -8095,10 +8095,10 @@ snapshots:
       '@better-auth/utils': 0.5.1
       '@better-fetch/fetch': 1.3.3
 
-  '@better-auth/test-utils@1.7.29(@better-auth/core@1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5))(better-auth@1.7.29(42c508ba401354a1d43dee44752fdb85))(vitest@4.1.12)':
+  '@better-auth/test-utils@1.7.29(@better-auth/core@1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5))(better-auth@1.7.29(f10162a48ada2619e471be24fa173bcc))(vitest@4.1.12)':
     dependencies:
       '@better-auth/core': 1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5)
-      better-auth: 1.7.29(42c508ba401354a1d43dee44752fdb85)
+      better-auth: 1.7.29(f10162a48ada2619e471be24fa173bcc)
       vitest: 4.1.12(@opentelemetry/api@1.9.0)(@types/node@22.20.5)(@vitest/coverage-v8@4.1.12)(@vitest/ui@4.1.12)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
 
   '@better-auth/utils@0.5.1':
@@ -9828,10 +9828,10 @@ snapshots:
   '@rollup/rollup-win32-x64-msvc@4.62.2':
     optional: true
 
-  '@scalar/astro@0.4.28(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))':
+  '@scalar/astro@0.4.28(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))':
     dependencies:
       '@scalar/client-side-rendering': 0.4.10
-      astro: 7.3.7(81323e8309ad060d1e54c66f2269169c)
+      astro: 7.3.7(56afbb0da63e9a58adda9579a187249c)
 
   '@scalar/client-side-rendering@0.4.10':
     dependencies:
@@ -10883,7 +10883,7 @@ snapshots:
       estree-walker: 3.0.3
       js-tokens: 10.0.0
 
-  astro@7.3.7(81323e8309ad060d1e54c66f2269169c):
+  astro@7.3.7(56afbb0da63e9a58adda9579a187249c):
     dependencies:
       '@astrojs/compiler-rs': 0.5.1
       '@astrojs/internal-helpers': 0.12.0
@@ -10931,7 +10931,7 @@ snapshots:
       tinyglobby: 0.2.17
       ultrahtml: 1.7.0
       unifont: 0.7.5
-      unstorage: 1.17.5(1dcc73b7c6502df4177aab105bb10a86)
+      unstorage: 1.17.5(0b4c35045f7f8fe991df107c2443c3f2)
       verkit: 0.5.0
       vite: 8.3.3(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
       vitefu: 1.1.3(vite@8.3.3(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
@@ -10995,10 +10995,10 @@ snapshots:
 
   base64-js@1.5.1: {}
 
-  better-auth@1.7.29(42c508ba401354a1d43dee44752fdb85):
+  better-auth@1.7.29(f10162a48ada2619e471be24fa173bcc):
     dependencies:
       '@better-auth/core': 1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5)
-      '@better-auth/drizzle-adapter': 1.7.29(67ce55b3244644879337eda84dbdc841)
+      '@better-auth/drizzle-adapter': 1.7.29(3508730fc6c367c3ec7936cf41fc7cec)
       '@better-auth/kysely-adapter': 1.7.29(@better-auth/core@1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(kysely@0.29.9)
       '@better-auth/memory-adapter': 1.7.29(@better-auth/core@1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
       '@better-auth/mongo-adapter': 1.7.29(@better-auth/core@1.7.29(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.0)(better-call@1.4.6(zod@4.6.7))(jose@6.2.12)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
@@ -11017,7 +11017,7 @@ snapshots:
     optionalDependencies:
       '@prisma/client': 7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3)
       '@sveltejs/kit': 2.70.3(@opentelemetry/api@1.9.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(svelte@5.57.2)(typescript@5.9.3)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
-      drizzle-orm: 0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@12.11.1)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@3.4.8)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))
+      drizzle-orm: 0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@12.11.1)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@4.2.0)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))
       mysql2: 3.24.5(@types/node@22.20.5)
       pg: 8.22.0
       prisma: 7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3)
@@ -11067,14 +11067,14 @@ snapshots:
 
   blake3-wasm@2.1.5: {}
 
-  blume@2.2.1(9d87c64874ed4df7920209c9959525fb):
+  blume@2.2.1(42fa70ddce6f99b293ac68e91c502388):
     dependencies:
       '@astrojs/check': 0.9.10(@emnapi/runtime@1.11.1)(prettier@3.9.9)(typescript@6.0.3)
       '@astrojs/markdown-satteri': 0.4.3
-      '@astrojs/mdx': 8.0.3(@astrojs/markdown-satteri@0.4.3)(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))
-      '@astrojs/node': 11.1.7(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))
+      '@astrojs/mdx': 8.0.3(@astrojs/markdown-satteri@0.4.3)(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))
+      '@astrojs/node': 11.1.7(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))
       '@astrojs/react': 7.0.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(babel-plugin-react-compiler@1.0.0)(esbuild@0.28.2)(jiti@2.7.0)(oxc-transform-react@0.145.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(yaml@2.9.1)
-      '@astrojs/vercel': 11.0.12(@sveltejs/kit@2.70.3(@opentelemetry/api@1.9.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(svelte@5.57.2)(typescript@6.0.3)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))(react@19.3.0)(rollup@4.62.2)(svelte@5.57.2)(ws@8.21.0)
+      '@astrojs/vercel': 11.0.12(@sveltejs/kit@2.70.3(@opentelemetry/api@1.9.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(svelte@5.57.2)(typescript@6.0.3)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))(react@19.3.0)(rollup@4.62.2)(svelte@5.57.2)(ws@8.21.0)
       '@clack/prompts': 1.8.1
       '@iconify-json/lucide': 1.2.141
       '@iconify/types': 2.0.0
@@ -11082,7 +11082,7 @@ snapshots:
       '@modelcontextprotocol/sdk': 1.32.1(zod@4.6.7)
       '@orama/orama': 3.1.18
       '@pierre/diffs': 1.5.2(@shikijs/themes@4.5.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      '@scalar/astro': 0.4.28(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))
+      '@scalar/astro': 0.4.28(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))
       '@scalar/openapi-parser': 0.29.12
       '@scalar/openapi-types': 0.9.7
       '@shikijs/transformers': 4.5.0
@@ -11094,7 +11094,7 @@ snapshots:
       '@vercel/analytics': 2.0.1(@sveltejs/kit@2.70.3(@opentelemetry/api@1.9.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(svelte@5.57.2)(typescript@6.0.3)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(react@19.3.0)(svelte@5.57.2)
       '@vitejs/plugin-react': 6.1.1(babel-plugin-react-compiler@1.0.0)(oxc-transform-react@0.145.0)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
       ai: 7.0.133(zod@4.6.7)
-      astro: 7.3.7(81323e8309ad060d1e54c66f2269169c)
+      astro: 7.3.7(56afbb0da63e9a58adda9579a187249c)
       chokidar: 5.0.0
       citty: 0.2.2
       consola: 3.4.2
@@ -11152,7 +11152,7 @@ snapshots:
       write-file-atomic: 7.0.1
       zod: 4.6.7
     optionalDependencies:
-      '@astrojs/cloudflare': 14.3.4(@types/node@22.20.5)(astro@7.3.7(81323e8309ad060d1e54c66f2269169c))(esbuild@0.28.2)(jiti@2.7.0)(wrangler@4.158.0(@cloudflare/workers-types@4.20260103.0)(@types/node@22.20.5))(yaml@2.9.1)
+      '@astrojs/cloudflare': 14.3.4(@types/node@22.20.5)(astro@7.3.7(56afbb0da63e9a58adda9579a187249c))(esbuild@0.28.2)(jiti@2.7.0)(wrangler@4.158.0(@cloudflare/workers-types@4.20260103.0)(@types/node@22.20.5))(yaml@2.9.1)
     transitivePeerDependencies:
       - '@astrojs/markdown-remark'
       - '@aws-sdk/credential-provider-web-identity'
@@ -11710,12 +11710,12 @@ snapshots:
 
   dayjs@1.11.23: {}
 
-  db0@0.3.4(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(better-sqlite3@13.0.3)(drizzle-orm@0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))(typescript@6.0.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@13.0.3)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@3.4.8)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3)))(mysql2@3.24.5(@types/node@22.20.5)):
+  db0@0.3.4(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(better-sqlite3@13.0.3)(drizzle-orm@0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))(typescript@6.0.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@13.0.3)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@4.2.0)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3)))(mysql2@3.24.5(@types/node@22.20.5)):
     optionalDependencies:
       '@electric-sql/pglite': 0.5.8
       '@libsql/client': 0.18.0
       better-sqlite3: 13.0.3
-      drizzle-orm: 0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))(typescript@6.0.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@13.0.3)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@3.4.8)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))
+      drizzle-orm: 0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))(typescript@6.0.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@13.0.3)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@4.2.0)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))
       mysql2: 3.24.5(@types/node@22.20.5)
     optional: true
 
@@ -11824,7 +11824,7 @@ snapshots:
 
   dotenv@18.0.6: {}
 
-  drizzle-orm@0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@12.11.1)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@3.4.8)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3)):
+  drizzle-orm@0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3))(typescript@5.9.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@12.11.1)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@4.2.0)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3)):
     optionalDependencies:
       '@cloudflare/workers-types': 4.20260103.0
       '@electric-sql/pglite': 0.5.8
@@ -11840,10 +11840,10 @@ snapshots:
       kysely: 0.29.9
       mysql2: 3.24.5(@types/node@22.20.5)
       pg: 8.22.0
-      postgres: 3.4.8
+      postgres: 4.2.0
       prisma: 7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@12.11.1)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@5.9.3)
 
-  drizzle-orm@0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))(typescript@6.0.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@13.0.3)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@3.4.8)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3)):
+  drizzle-orm@0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))(typescript@6.0.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@13.0.3)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@4.2.0)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3)):
     optionalDependencies:
       '@cloudflare/workers-types': 4.20260103.0
       '@electric-sql/pglite': 0.5.8
@@ -11859,7 +11859,7 @@ snapshots:
       kysely: 0.29.9
       mysql2: 3.24.5(@types/node@22.20.5)
       pg: 8.22.0
-      postgres: 3.4.8
+      postgres: 4.2.0
       prisma: 7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3)
     optional: true
 
@@ -13648,7 +13648,7 @@ snapshots:
 
   postgres@3.4.7: {}
 
-  postgres@3.4.8: {}
+  postgres@4.2.0: {}
 
   powershell-utils@0.1.0: {}
 
@@ -14734,7 +14734,7 @@ snapshots:
       - '@emnapi/core'
       - '@emnapi/runtime'
 
-  unstorage@1.17.5(1dcc73b7c6502df4177aab105bb10a86):
+  unstorage@1.17.5(0b4c35045f7f8fe991df107c2443c3f2):
     dependencies:
       anymatch: 3.1.3
       chokidar: 5.0.0
@@ -14747,7 +14747,7 @@ snapshots:
     optionalDependencies:
       '@planetscale/database': 1.19.0
       '@vercel/functions': 3.9.11(ws@8.21.0)
-      db0: 0.3.4(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(better-sqlite3@13.0.3)(drizzle-orm@0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))(typescript@6.0.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@13.0.3)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@3.4.8)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3)))(mysql2@3.24.5(@types/node@22.20.5))
+      db0: 0.3.4(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(better-sqlite3@13.0.3)(drizzle-orm@0.45.4(@cloudflare/workers-types@4.20260103.0)(@electric-sql/pglite@0.5.8)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.0)(@opentelemetry/api@1.9.0)(@planetscale/database@1.19.0)(@prisma/client@7.9.1(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3))(typescript@6.0.3))(@types/better-sqlite3@7.6.13)(@types/pg@8.16.0)(better-sqlite3@13.0.3)(bun-types@1.3.6)(kysely@0.29.9)(mysql2@3.24.5(@types/node@22.20.5))(pg@8.22.0)(postgres@4.2.0)(prisma@7.9.1(@types/node@22.20.5)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(better-sqlite3@13.0.3)(magicast@0.5.5)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(typescript@6.0.3)))(mysql2@3.24.5(@types/node@22.20.5))
 
   uri-js@4.4.1:
     dependencies:

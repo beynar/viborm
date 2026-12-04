@@ -27,6 +27,10 @@ function fixture() {
     prepare: () => {
       throw new Error("Unexpected prepare in the controlled BEGIN fixture");
     },
+    rollback: () =>
+      Promise.reject(
+        new Error("Unexpected rollback in the controlled BEGIN fixture")
+      ),
   });
   const end = vi.spyOn(client, "end");
   const reserve = vi.spyOn(client, "reserve");
@@ -173,5 +177,27 @@ describe("postgres.js failed BEGIN recovery", () => {
     ).rejects.toThrow("Authentication refused");
     expect(reserve).not.toHaveBeenCalled();
     expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("never probes on a dial refusal and stops probing if a recovery probe hits one", async () => {
+    const { client, reserve, probe, driver } = fixture();
+    const refused = Object.assign(new Error("connect ECONNREFUSED"), {
+      code: "ECONNREFUSED",
+    });
+    vi.spyOn(client, "begin").mockRejectedValueOnce(refused);
+    await expect(driver.invoke(client, async () => "unreachable")).rejects.toBe(
+      refused
+    );
+    expect(reserve).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+
+    const primary = closed();
+    vi.spyOn(client, "begin").mockRejectedValueOnce(primary);
+    probe.mockRejectedValueOnce(refused).mockResolvedValueOnce(answered());
+    await expect(driver.invoke(client, async () => "unreachable")).rejects.toBe(
+      primary
+    );
+    expect(probe).toHaveBeenCalledOnce();
+    expect(readSuppressedFailures(primary)).toEqual([refused]);
   });
 });
