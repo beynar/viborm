@@ -5,7 +5,7 @@ Versioning.
 
 ## Unreleased
 
-## 1.16.0 — 2026-12-03
+## 1.16.0 — 2026-12-04
 
 Database views can be declared in the schema with `s.view()`: ordinary views,
 inherited relations, materialized views with `$refresh()`, aggregated views
@@ -15,6 +15,12 @@ To-many relations now support `_aggregate` in `select`/`include` and ordering
 by `_sum`, `_avg`, `_min` or `_max`. An official Better Auth adapter ships at
 `viborm/better-auth`, and model-omitted fields are excluded from `aggregate`,
 `groupBy` and relation `_aggregate` projections.
+
+Gzipped bundles shrink by roughly 10 % (`pg` application 177.7 → 162.3 kB),
+validation startup is deferred lazily per field and relation, `viborm/pglite`
+and `viborm/postgres` read positional rows, hot codecs avoid throwaway
+allocations, and PostgreSQL query plans improve for nested many-to-many
+`EXISTS` filters and paged relation reads.
 
 ### Added
 
@@ -162,6 +168,37 @@ by `_sum`, `_avg`, `_min` or `_max`. An official Better Auth adapter ships at
   - **Bundle.** The pg application grows 880 B gzip (173.72 → 174.60 kB) and
     the D1 Worker 840 B (170.97 → 171.81 kB); fourteen size limits are raised
     under OD-17.
+
+### Changed
+
+- **Validation startup and bundle size (−10 % gzipped).** Operation validation
+  builds field and relation entries lazily on first use, walks partial objects
+  in a single pass, and dispatches union domains directly. Build output applies
+  safe internal property mangling (preserving public class names, `view.hash`
+  and JSON boundaries) and tightens internal diagnostic prose while keeping
+  every error class and `VibORMErrorCode` unchanged. Across the published
+  worker and application targets, gzipped bundles drop by 10.0 % to 10.3 %
+  (`pg` application to 450.2 kB minified / 162.3 kB gzip).
+- **Positional row reads on `viborm/pglite` and `viborm/postgres`.**
+  `PGliteDriver` (`rowMode: "array"`) and `PostgresDriver` (`.values()`) now
+  transport collection rows as positional arrays decoded by column index,
+  matching `PgDriver`'s eligibility guards (falling back to keyed rows whenever
+  a custom parser, `transform.row`, or execution override is present).
+- **Faster row decoding and hot-path codecs.** Row decoders skip passthrough
+  wrappers and inline safe integer/finite checks; timestamp decoding scans
+  PostgreSQL `timestamptz`/`timestamp`, MySQL `datetime` and ISO-8601 strings
+  without regex or intermediate `Date` objects; JSON decoding uses a reentrant
+  local stack with hardened prototype safety; bulk inserts hoist field
+  encoders; binary decoding, `ExactDecimal` canonical text reuse, SHA-256 and
+  cache keys avoid intermediate allocations.
+- **PostgreSQL query plans for nested many-to-many filters and paged relation
+  reads.** Nested many-to-many `EXISTS` predicates (`depth > 1`) join their
+  junction table directly on PostgreSQL instead of nesting correlated `IN`
+  probes, avoiding repeated buffer scans on deep filters while keeping depth-1
+  probes fast. Paged (`take`/`skip`) reads isolate their base page in a derived
+  table before projecting target-list relation subqueries and nested `LEFT JOIN
+  LATERAL` joins, so skipped rows no longer evaluate relation subqueries and
+  nested to-one lateral joins can `Memoize` across sibling rows.
 
 ### Fixed
 
