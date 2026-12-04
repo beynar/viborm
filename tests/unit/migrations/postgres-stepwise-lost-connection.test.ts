@@ -20,6 +20,7 @@ import { createClient } from "@drivers/pglite";
 import { ConnectionError, VibORMErrorCode } from "@errors";
 import { createMigrationClient, MemoryEstateStorage } from "@migrations";
 import { s } from "@schema";
+import { sql } from "@sql";
 import { canonicalizeJson } from "@src/migrations/canonical-json";
 import { appendLedger, ensureControlTables } from "@src/migrations/control";
 import { getMigrationDriver } from "@src/migrations/drivers";
@@ -698,5 +699,88 @@ describe("stepwise apply resumes after a lost connection on Neki", () => {
     expect(after.marker?.stateId).toBe(v2);
     await expect(legacyClient.verify()).resolves.toEqual({ ok: true });
     expect(simulation.refusals).toEqual([]);
+  });
+
+  it("re-runs origin checks on retry when a stepwise attempt failed before any step ran", async () => {
+    const namespace = "origin_retry";
+    await database.exec(`CREATE SCHEMA "${namespace}"`);
+    const schema = makeBaseSchema();
+    const storage = new MemoryEstateStorage();
+    const client = createMigrationClient(
+      createClient({ client: database, schema, namespace }),
+      { storage }
+    );
+
+    const init = await client.generate({ name: "init" });
+    await client.apply({ to: { id: init.stateId! } });
+
+    const manual = await client.generate({
+      name: "guarded-cleanup",
+      manualMigration: {
+        transitions: [
+          {
+            from: init.stateId!,
+            execution: "stepwise",
+            originChecks: [
+              {
+                kind: "trusted-read",
+                query: sql.raw(
+                  `SELECT EXISTS (SELECT 1 FROM "${namespace}"."organization" WHERE "id" = 'ready') AS ok`
+                ),
+                equals: true,
+              },
+            ],
+            up: [
+              sql.raw(
+                `INSERT INTO "${namespace}"."organization" ("id") VALUES ('done')`
+              ),
+            ],
+            rollback: { kind: "irreversible", reason: "test" },
+          },
+        ],
+        destinationChecks: [
+          {
+            kind: "trusted-read",
+            query: sql.raw(
+              `SELECT EXISTS (SELECT 1 FROM "${namespace}"."organization" WHERE "id" = 'done') AS ok`
+            ),
+            equals: true,
+          },
+        ],
+      },
+    });
+
+    // First attempt fails the origin check and leaves an open attempt with 0 steps completed.
+    await expect(
+      client.apply({ to: { id: manual.stateId! } })
+    ).rejects.toMatchObject({
+      code: VibORMErrorCode.MIGRATION_DRIFT,
+      message: expect.stringContaining("Origin checks failed"),
+    });
+    // Retrying while the precondition is still false MUST re-run the origin check and refuse.
+    await expect(
+      client.apply({ to: { id: manual.stateId! } })
+    ).rejects.toMatchObject({
+      code: VibORMErrorCode.MIGRATION_DRIFT,
+      message: expect.stringContaining("Origin checks failed"),
+    });
+    const rowsBefore = await database.query<{ id: string }>(
+      `SELECT "id" FROM "${namespace}"."organization" WHERE "id" = 'done'`
+    );
+    expect(rowsBefore.rows).toEqual([]);
+
+    // Satisfy the precondition: retrying apply() now passes the origin check and commits.
+    await database.exec(
+      `INSERT INTO "${namespace}"."organization" ("id") VALUES ('ready')`
+    );
+    const applied = await client.apply({ to: { id: manual.stateId! } });
+    expect(applied).toMatchObject({
+      outcome: "applied",
+      path: [manual.stateId!],
+    });
+    const rowsAfter = await database.query<{ id: string }>(
+      `SELECT "id" FROM "${namespace}"."organization" WHERE "id" = 'done'`
+    );
+    expect(rowsAfter.rows).toEqual([{ id: "done" }]);
   });
 });

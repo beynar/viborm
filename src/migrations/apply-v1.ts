@@ -444,7 +444,7 @@ async function applyPathUnderLock(
           undefined,
           own && {
             operations: own.operations,
-            origin: false,
+            origin: own.completed === 0,
             destination: true,
           }
         );

@@ -3294,7 +3294,7 @@ export class SqlQueries extends Queries {
     if (shared?.a && src === undefined && !controls.forUpdate)
       shared.r ??= [
         alias,
-        sql`${columns}${sql.join(laterals, "")}${where ?? sql.empty}`,
+        sql`${columns}${sql.join(laterals, "")}${where ?? sql.empty}${page.o ?? sql.empty}`,
       ];
     const from =
       src === undefined
@@ -3325,8 +3325,8 @@ export class SqlQueries extends Queries {
               offset: page.f,
             }),
             alias,
-            sql`${columns}${sql.join(laterals, "")}`,
-            where ?? sql.empty,
+            sql`${columns}${sql.join(laterals, "")}${page.o ?? sql.empty}`,
+            sql`${where ?? sql.empty}${page.o ?? sql.empty}`,
             baseCols
           ),
           joins: laterals,
@@ -4038,10 +4038,8 @@ export class SqlQueries extends Queries {
               offset: window.f,
             }),
             childAlias,
-            sql`${childColumns}${sql.join(laterals, "")}`,
-            srcJoins
-              ? sql`${sql.join(srcJoins, "")}${childWhere ?? sql.empty}`
-              : (childWhere ?? sql.empty),
+            sql`${childColumns}${sql.join(laterals, "")}${window.o ?? sql.empty}`,
+            sql`${srcJoins ? sql.join(srcJoins, "") : sql.empty}${childWhere ?? sql.empty}${window.o ?? sql.empty}`,
             childBaseCols
           ),
           joins: laterals,

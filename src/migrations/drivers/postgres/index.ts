@@ -133,8 +133,9 @@ type RawExecutor = <T>(
  */
 const VECTOR_TYPE_TOKEN = /^(vector|halfvec|sparsevec)(?:\(\d+\))?(?:\[\])?$/i;
 const TEMPORAL_PRECISION_TOKEN = /\((\d+)\)/;
-/** The planner's row estimate in an EXPLAIN line. */
-const PLAN_ROWS = /\brows=(\d+)/;
+/** The planner's row estimate in a plan node's trailing `(cost=... rows=... width=...)` tuple. */
+const PLAN_ROWS =
+  /\(cost=\d+(?:\.\d+)?\.\.\d+(?:\.\d+)?\s+rows=(\d+)\s+width=\d+\)\s*$/;
 
 /**
  * Reads the total row estimate from an `EXPLAIN SELECT 1 FROM ...` result.

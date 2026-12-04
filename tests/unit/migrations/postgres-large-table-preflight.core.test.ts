@@ -302,4 +302,23 @@ describe("multi-row and sharded EXPLAIN plans (PlanetScale Neki)", () => {
       message: expect.stringContaining('unestimated ("")'),
     });
   });
+
+  it("ignores rows= tokens inside quoted table names and reads only the trailing cost tuple", async () => {
+    const quoted = preflight(
+      [FOREIGN_KEY],
+      {
+        [ACCOUNTS]: [
+          "Shard shnk9bb5n1y144 (sh1)",
+          '  ->  Seq Scan on "events rows=1"  (cost=0.00..50000.00 rows=2000000 width=0)',
+        ],
+      },
+      { largeTableRows: 1_000_000 }
+    );
+    await expect(quoted.run).rejects.toMatchObject({
+      code: VibORMErrorCode.MIGRATION_INVALID_STATE,
+      message: expect.stringContaining(
+        `Blocked FOREIGN KEY validation on ${ACCOUNTS} (~2000000 rows > largeTableRows 1000000)`
+      ),
+    });
+  });
 });
