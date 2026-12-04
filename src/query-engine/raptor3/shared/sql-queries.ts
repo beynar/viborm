@@ -209,11 +209,18 @@ interface UnstatedBody {
   readonly sl: readonly [Pick<PlacedBody, "s" | "i">];
   readonly st: () => void;
 }
+interface WrappedPage {
+  readonly s: SqlSlot;
+  readonly o: Sql;
+  readonly i: Sql;
+  readonly c: ReadonlySet<string>;
+}
 interface SharedBodies {
   k?: Map<string, SharedBody>;
   readonly o: (SharedBody | UnstatedBody)[];
   l?: Map<string, UnstatedBody>;
   readonly a?: Map<string, SqlSlot[]>;
+  w?: Map<string, WrappedPage>;
   r?: readonly [string, Sql];
 }
 interface TestedColumns {
@@ -691,6 +698,7 @@ export class SqlQueries extends Queries {
     }
     for (const slots of shared.a?.values() ?? [])
       for (const slot of slots) slot.settle(sql.empty);
+    for (const wrapped of shared.w?.values() ?? []) wrapped.s.settle(sql.empty);
     const uses = bySlot(stated);
     const readers = new Map<SharedBody, number>();
     const attached = new Map<Sql, string>();
@@ -837,6 +845,25 @@ export class SqlQueries extends Queries {
         : separate;
     });
     const joins = new Map<string, Sql[]>();
+    const outerJoins = new Map<SqlSlot, Sql[]>();
+    const wrappedNodes = new Map<WrappedPage, readonly [Set<Sql>, Set<Sql>]>();
+    const nodesOf = (wrapped: WrappedPage) => {
+      let pair = wrappedNodes.get(wrapped);
+      if (!pair) {
+        const inner = new Set<Sql>();
+        const outer = new Set<Sql>();
+        Sql.peekRuns(wrapped.i, (node) => {
+          inner.add(node);
+          return false;
+        });
+        Sql.peekRuns(wrapped.o, (node) => {
+          outer.add(node);
+          return false;
+        });
+        wrappedNodes.set(wrapped, (pair = [inner, outer]));
+      }
+      return pair;
+    };
     let named = shared.o.length;
     const chosen = new Set(flagged(plans));
     for (const plan of plans) {
@@ -868,23 +895,33 @@ export class SqlQueries extends Queries {
       for (const { t: test, p: placed } of groups) {
         const flag = this.#al();
         const member = this.#aliasedIdent(name, flag);
-        pushTo(
-          joins,
-          test.a,
-          held
-            ? this.#jn.cross(member)
-            : this.#jn.left(
-                member,
-                this.#and(
-                  ...test.c.map((column, index) =>
-                    this.#eq(
-                      this.#at(flag, keys[index]!),
-                      this.#at(test.a, column)
-                    )
+        const joinSql = held
+          ? this.#jn.cross(member)
+          : this.#jn.left(
+              member,
+              this.#and(
+                ...test.c.map((column, index) =>
+                  this.#eq(
+                    this.#at(flag, keys[index]!),
+                    this.#at(test.a, column)
                   )
                 )
               )
-        );
+            );
+        const wrapped = shared.w?.get(test.a);
+        if (wrapped) {
+          const [innerNodes, outerNodes] = nodesOf(wrapped);
+          const inInner = placed.some(([, slot]) => innerNodes.has(slot.s));
+          const inOuter = placed.some(([, slot]) => outerNodes.has(slot.s));
+          if (inInner || !inOuter) pushTo(joins, test.a, joinSql);
+          if (
+            inOuter &&
+            (held || test.c.every((column) => wrapped.c.has(column)))
+          )
+            pushTo(outerJoins, wrapped.s, joinSql);
+        } else {
+          pushTo(joins, test.a, joinSql);
+        }
         for (const [body, slot] of placed) {
           const col = this.#at(
             flag,
@@ -908,6 +945,8 @@ export class SqlQueries extends Queries {
       if (joined)
         for (const slot of slots) slot.settle(sql` ${sql.join(joined, " ")}`);
     }
+    for (const [slot, joined] of outerJoins)
+      slot.settle(sql` ${sql.join(joined, " ")}`);
     return [atoms, after, inRow];
   }
   #keyArrays(bodies: readonly SharedBody[], own: ReadonlySet<SharedBody>): Sql {
@@ -1086,6 +1125,25 @@ export class SqlQueries extends Queries {
     const table = this.#tbl(model, alias);
     const point = this.#attachPoint(alias);
     return point === sql.empty ? table : sql`${table}${point}`;
+  }
+  #wrapPageFrom(
+    inner: Sql,
+    alias: string,
+    outerSql: Sql,
+    innerSql: Sql,
+    baseCols: readonly string[]
+  ): Sql {
+    const aside = this.#aside(inner, alias);
+    const shared = this.#shared;
+    if (!shared?.a) return aside;
+    const slot = new SqlSlot(sql.empty);
+    (shared.w ??= new Map()).set(alias, {
+      s: slot,
+      o: outerSql,
+      i: innerSql,
+      c: new Set(baseCols),
+    });
+    return sql`${aside}${slot}`;
   }
   #attachPoint(alias: string): Sql {
     const attach = this.#shared?.a;
@@ -3257,7 +3315,7 @@ export class SqlQueries extends Queries {
     const querySql = wrapBase
       ? this.#selectSql({
           columns,
-          from: this.#aside(
+          from: this.#wrapPageFrom(
             this.#selectSql({
               columns: this.#baseColumns(alias, baseCols),
               from,
@@ -3266,7 +3324,10 @@ export class SqlQueries extends Queries {
               limit: page.l,
               offset: page.f,
             }),
-            alias
+            alias,
+            sql`${columns}${sql.join(laterals, "")}`,
+            where ?? sql.empty,
+            baseCols
           ),
           joins: laterals,
           orderBy: page.o,
@@ -3962,10 +4023,11 @@ export class SqlQueries extends Queries {
       (laterals.length > 0 ||
         (window.s === true &&
           projection.fields.some(isSubqueryProjectionField)));
+    const childColumns = listed(child);
     const page = wrapChild
       ? this.#selectSql({
-          columns: listed(child),
-          from: this.#aside(
+          columns: childColumns,
+          from: this.#wrapPageFrom(
             this.#selectSql({
               columns: this.#baseColumns(childAlias, childBaseCols),
               from: srcFrom,
@@ -3975,13 +4037,18 @@ export class SqlQueries extends Queries {
               limit: childLimit,
               offset: window.f,
             }),
-            childAlias
+            childAlias,
+            sql`${childColumns}${sql.join(laterals, "")}`,
+            srcJoins
+              ? sql`${sql.join(srcJoins, "")}${childWhere ?? sql.empty}`
+              : (childWhere ?? sql.empty),
+            childBaseCols
           ),
           joins: laterals,
           orderBy: window.o,
         })
       : this.#selectSql({
-          columns: listed(child),
+          columns: childColumns,
           from: srcFrom,
           joins: joined(srcJoins, window.j, laterals),
           where: childWhere,
