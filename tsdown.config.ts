@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { defineConfig, type Rolldown, type UserConfig } from "tsdown";
 import ts from "typescript";
 
@@ -454,7 +454,8 @@ function scanSourceProtectedIdents(
   file: string,
   text: string,
   target: Set<string>,
-  protectAllKeys: boolean
+  protectAllKeys: boolean,
+  protectAllPropertyReads = false
 ) {
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
   const walk = (n: ts.Node, inTagged: boolean) => {
@@ -489,6 +490,16 @@ function scanSourceProtectedIdents(
       ts.isIdentifier(n.name)
     ) {
       target.add(n.name.text);
+    }
+    if (protectAllPropertyReads) {
+      if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.name)) {
+        target.add(n.name.text);
+      } else if (ts.isBindingElement(n)) {
+        const key = n.propertyName ?? n.name;
+        if (ts.isIdentifier(key) || ts.isStringLiteral(key)) {
+          target.add(key.text);
+        }
+      }
     }
     const nextTagged = inTagged || ts.isTaggedTemplateExpression(n);
     ts.forEachChild(n, (child) => walk(child, nextTagged));
@@ -628,6 +639,38 @@ const PERSISTED_VIEW_SHAPE_KEYS = [
   "gate",
 ];
 
+function resolveScopedDepDirs(
+  packageDir: string,
+  scopePrefix: string
+): string[] {
+  if (!existsSync(packageDir)) return [];
+  const realDir = realpathSync(packageDir);
+  const manifestPath = join(realDir, "package.json");
+  if (!existsSync(manifestPath)) return [];
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    dependencies?: Record<string, string>;
+    optionalDependencies?: Record<string, string>;
+  };
+  const siblingNodeModules = dirname(realDir);
+  const found = new Set<string>();
+  for (const dep of Object.keys({
+    ...manifest.dependencies,
+    ...manifest.optionalDependencies,
+  })) {
+    if (!dep.startsWith(scopePrefix)) continue;
+    for (const candidate of [
+      join(siblingNodeModules, dep),
+      join("node_modules", dep),
+    ]) {
+      if (existsSync(candidate)) {
+        found.add(candidate);
+        break;
+      }
+    }
+  }
+  return [...found];
+}
+
 function buildProtectedPropertySet(): Set<string> {
   if (protectedDtsMembers.size === 0) {
     for (const file of walkFiles("dist", [".d.mts"])) {
@@ -656,17 +699,19 @@ function buildProtectedPropertySet(): Set<string> {
     "benchmarks/internal/operation.ts",
   ]) {
     const normalized = file.replaceAll("\\", "/");
+    const isBetterAuth = normalized.startsWith("src/better-auth/");
     const protectAll =
       SERIALIZED_BOUNDARY_FILES.has(normalized) ||
       normalized === "benchmarks/internal/operation.ts" ||
       normalized.startsWith("src/schema/json/") ||
-      normalized.startsWith("src/better-auth/");
+      isBetterAuth;
     const text = readFileSync(file, "utf8");
     scanSourceProtectedIdents(
       file,
       text,
       protectedIdents,
-      protectAll || text.includes("canonicalizeJson")
+      protectAll || text.includes("canonicalizeJson"),
+      isBetterAuth
     );
   }
   for (const dir of [
@@ -683,6 +728,7 @@ function buildProtectedPropertySet(): Set<string> {
     "node_modules/surrealdb",
     "node_modules/@types/better-sqlite3",
     "node_modules/better-auth",
+    ...resolveScopedDepDirs("node_modules/better-auth", "@better-auth/"),
     "node_modules/@opentelemetry/api",
     "node_modules/@standard-schema/spec",
     "node_modules/commander",

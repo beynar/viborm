@@ -47,6 +47,10 @@ const scripts = [
     "./migration-dialect-entries-smoke.mjs",
   ],
   [
+    "preserves Better Auth renamed fieldName columns in the built bundle",
+    "./better-auth-consumer-smoke.mjs",
+  ],
+  [
     "lets a third party build soft delete from public exports alone",
     "./soft-delete-consumer-smoke.mjs",
   ],
