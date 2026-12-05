@@ -188,7 +188,14 @@ export function remainingSteps(
     const index = byDispatch.get(event.dispatchId);
     if (index === undefined || steps[index]!.operation.id !== event.operationId)
       corrupt(`${noun} progress unknown dispatch`);
-    if (event.effectState === "committed") committed.add(index);
+    if (
+      event.effectState === "committed" ||
+      (steps[index]!.step.retry === "proven" &&
+        event.effectState === "none" &&
+        !event.failure)
+    ) {
+      committed.add(index);
+    }
     countUnanswered(unanswered, index, event);
   }
   const completed = confirmedPrefix(

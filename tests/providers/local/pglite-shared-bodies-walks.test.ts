@@ -34,6 +34,8 @@ const RECURSIVE_MEMBER = /RECURSIVE/g;
 /** An `$exists` answer read where it is tested, not from a joined row. */
 const EXISTS_READ = /EXISTS \(SELECT 1 FROM "__shared_\d+" WHERE TRUE\)/;
 const CROSS_JOIN = /CROSS JOIN/g;
+const WRAPPED_SHARED_JOIN =
+  /FROM \(SELECT .* CROSS JOIN "(__shared_\d+)" AS "(q\d+)" .* LIMIT \?\) AS "q0" CROSS JOIN "(__shared_\d+)" AS "(q\d+)"/;
 
 const user = arg("user");
 
@@ -722,5 +724,292 @@ test("a bounded read pages the columns its rule's walk settles to", async () => 
       owner: { name: "Owner" },
       $access: { read: true, update: true },
     },
+  ]);
+});
+
+// A paged governed findMany (take/skip) isolates the base page in a derived
+// table while relation subqueries and lateral joins sit outside it. When a
+// policy's shared set lowers to a CROSS JOIN on the root alias and both the
+// root rule and a projected relation's rule read that same shared set, the
+// outer query must also join the shared set so relation subqueries do not
+// fail with PostgreSQL 42P01 (missing FROM-clause entry).
+test("a paged governed read keeps its shared CROSS JOIN in scope outside the derived page", async () => {
+  const seat = s.model({
+    id: s.string().id(),
+    userId: s.string(),
+    orgId: s.string(),
+  });
+  const member = s.model({
+    id: s.string().id(),
+    name: s.string(),
+    orgId: s.string(),
+    tasks: s.toMany(() => task),
+  });
+  const task = s.model({
+    id: s.string().id(),
+    orgId: s.string(),
+    title: s.string(),
+    requesterId: s.string().nullable(),
+    requester: s
+      .toOne(() => member)
+      .fields("requesterId")
+      .references("id"),
+    parentId: s.string().nullable(),
+    parent: s
+      .toOne(() => task)
+      .fields("parentId")
+      .references("id")
+      .name("subtasks"),
+    subtasks: s.toMany(() => task).name("subtasks"),
+  });
+
+  const actor = v.object({ userId: v.string() });
+  const isSeated = {
+    $exists: { seat: { userId: { actor: "userId" } } },
+  } as const;
+  const inSeatedOrg = {
+    $exists: { seat: { userId: { actor: "userId" }, orgId: "o1" } },
+  } as const;
+  const governed = permissions({
+    actor,
+    models: {
+      seat: { actions: { read: [] }, read: true },
+      member: {
+        actions: { read: [] },
+        read: {
+          AND: [
+            isSeated,
+            {
+              OR: [
+                { id: { in: ["u1", "u2"] }, AND: [inSeatedOrg] },
+                { orgId: "o1", AND: [isSeated] },
+              ],
+            },
+          ],
+        },
+      },
+      task: {
+        actions: { read: [], update: ["read"] },
+        read: {
+          OR: [
+            { AND: [isSeated, inSeatedOrg, { orgId: "o1" }] },
+            { AND: [isSeated, { title: "public" }] },
+          ],
+        },
+        update: {
+          AND: [isSeated, inSeatedOrg, { requester: { orgId: "o1" } }],
+        },
+      },
+    },
+  });
+
+  const runFor = async (budget: number | undefined) => {
+    const driver = createInMemoryPGliteDriver();
+    driver.adapter.capabilities.sharesRelationBodies = true;
+    driver.adapter.capabilities.relationsPerStatement = budget;
+    const base = createClient({ schema: { seat, member, task }, driver });
+    await opened(base);
+    await syncLiveSchema(base);
+    await base.seat.create({ data: { id: "s1", userId: "ann", orgId: "o1" } });
+    await base.member.createMany({
+      data: [
+        { id: "u1", name: "Alice", orgId: "o1" },
+        { id: "u2", name: "Bob", orgId: "o2" },
+      ],
+    });
+    await base.task.createMany({
+      data: [
+        { id: "t1", orgId: "o1", title: "alpha", requesterId: "u1" },
+        { id: "t2", orgId: "o1", title: "beta", requesterId: "u2" },
+        {
+          id: "t3",
+          orgId: "o1",
+          title: "gamma",
+          requesterId: "u1",
+          parentId: "t1",
+        },
+        { id: "t4", orgId: "o2", title: "public", requesterId: "u2" },
+      ],
+    });
+    const statements: string[] = [];
+    const db = base.$extends(governed).$extends(
+      extension(
+        "statements",
+        unit(
+          (u, next) => {
+            const sent = statement(u);
+            if (sent === undefined) return next();
+            statements.push(sent.toStatement());
+            return next(sent);
+          },
+          ["statement"],
+          { rewrites: true }
+        )
+      )
+    );
+    const asAnn = (
+      db as unknown as {
+        $as(a: { userId: string }): {
+          task: { findMany(args: object): Promise<unknown> };
+        };
+      }
+    ).$as({ userId: "ann" });
+    const paged = await asAnn.task.findMany({
+      orderBy: { id: "asc" },
+      take: 2,
+      select: {
+        id: true,
+        title: true,
+        $access: true,
+        requester: { select: { id: true, name: true } },
+        subtasks: {
+          orderBy: { id: "asc" },
+          take: 1,
+          select: {
+            id: true,
+            requester: { select: { id: true, name: true } },
+          },
+        },
+      },
+    });
+    return { paged, sql: statements[0]! };
+  };
+
+  const baseline = await runFor(undefined);
+  const budgeted = await runFor(1);
+
+  expect(budgeted.paged).toEqual(baseline.paged);
+  expect(budgeted.paged).toEqual([
+    {
+      id: "t1",
+      title: "alpha",
+      $access: { read: true, update: true },
+      requester: { id: "u1", name: "Alice" },
+      subtasks: [{ id: "t3", requester: { id: "u1", name: "Alice" } }],
+    },
+    {
+      id: "t2",
+      title: "beta",
+      $access: { read: true, update: false },
+      requester: { id: "u2", name: "Bob" },
+      subtasks: [],
+    },
+  ]);
+  // Confirm the budgeted query actually wrapped the base page in a derived
+  // table AND joined the shared set both inside and outside that page under
+  // the same alias.
+  const wrapped = budgeted.sql.match(WRAPPED_SHARED_JOIN);
+  expect(wrapped).not.toBeNull();
+  expect(wrapped![3]).toBe(wrapped![1]);
+  expect(wrapped![4]).toBe(wrapped![2]);
+});
+
+// Ordering a wrapped page by a gated scalar puts the gate's shared-set test
+// inside ORDER BY, which runs both inside the derived page and outside it.
+// Both scopes must receive the flag join when flagging rewrites that test.
+test("a paged governed read ordered by a gated field keeps its flag join inside and outside the page", async () => {
+  const seat = s.model({
+    id: s.string().id(),
+    userId: s.string(),
+    orgId: s.string(),
+  });
+  const member = s.model({
+    id: s.string().id(),
+    name: s.string(),
+    tasks: s.toMany(() => task),
+  });
+  const task = s.model({
+    id: s.string().id(),
+    orgId: s.string(),
+    secretRank: s.string(),
+    secretTag: s.string(),
+    requesterId: s.string().nullable(),
+    requester: s
+      .toOne(() => member)
+      .fields("requesterId")
+      .references("id"),
+  });
+
+  const actor = v.object({ userId: v.string() });
+  const isSeated = {
+    $exists: { seat: { userId: { actor: "userId" } } },
+  } as const;
+  const inOrg = {
+    $exists: { seat: { userId: { actor: "userId" }, orgId: "o1" } },
+  } as const;
+  const gatedRule = { AND: [isSeated, inOrg] } as const;
+  const governed = permissions({
+    actor,
+    models: {
+      seat: { actions: { read: [] }, read: true },
+      member: { actions: { read: [] }, read: true },
+      task: {
+        actions: { read: [], readSecret: ["read"] },
+        read: true,
+        readSecret: gatedRule,
+        fields: {
+          secretRank: { read: "readSecret" },
+          secretTag: { read: "readSecret" },
+        },
+      },
+    },
+  });
+
+  const runFor = async (budget: number | undefined) => {
+    const driver = createInMemoryPGliteDriver();
+    driver.adapter.capabilities.sharesRelationBodies = true;
+    driver.adapter.capabilities.relationsPerStatement = budget;
+    const base = createClient({ schema: { seat, member, task }, driver });
+    await opened(base);
+    await syncLiveSchema(base);
+    await base.seat.create({ data: { id: "s1", userId: "ann", orgId: "o1" } });
+    await base.member.create({ data: { id: "u1", name: "Alice" } });
+    await base.task.createMany({
+      data: [
+        {
+          id: "t1",
+          orgId: "o1",
+          secretRank: "b",
+          secretTag: "z",
+          requesterId: "u1",
+        },
+        {
+          id: "t2",
+          orgId: "o1",
+          secretRank: "a",
+          secretTag: "y",
+          requesterId: "u1",
+        },
+        {
+          id: "t3",
+          orgId: "o1",
+          secretRank: "c",
+          secretTag: "x",
+          requesterId: "u1",
+        },
+      ],
+    });
+    const db = base.$extends(governed) as unknown as {
+      $as(a: { userId: string }): {
+        task: { findMany(args: object): Promise<unknown> };
+      };
+    };
+    return db.$as({ userId: "ann" }).task.findMany({
+      orderBy: [{ secretRank: "asc" }, { secretTag: "asc" }, { id: "asc" }],
+      take: 2,
+      select: {
+        id: true,
+        secretRank: true,
+        requester: { select: { name: true } },
+      },
+    });
+  };
+
+  const baseline = await runFor(undefined);
+  const budgeted = await runFor(1);
+  expect(budgeted).toEqual(baseline);
+  expect(budgeted).toEqual([
+    { id: "t2", secretRank: "a", requester: { name: "Alice" } },
+    { id: "t1", secretRank: "b", requester: { name: "Alice" } },
   ]);
 });

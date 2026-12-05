@@ -756,15 +756,19 @@ attempt: one forward `started` attempt from the marker, on the first edge of
 its route, of a transactional PostgreSQL transition, from its confirmed
 prefix (`resume.ts` `remainingSteps`, shared with `down`), without the drift
 proof its committed parts already moved past. On any PostgreSQL `apply` also
-resumes, the same way, the attempt of a stepwise edge whose next step the
-server refused whole (its announcement answered `none` with the refusal,
-`execute-dispatch.ts`): it re-runs that step and the rest, never a confirmed
-one, after the same marker and attempt-ownership proof, without the origin
-checks (they passed against the origin before the first step; the confirmed
-prefix has moved past them), and closes with the destination checks, the
-destination proof and the marker. A stepwise attempt that recorded no such
-refusal for its next step (a lost connection, `CALL`/`DO`/`EXECUTE`/
-`CONCURRENTLY`, a failed check or proven step) still blocks (V11016), and an
+resumes, the same way, the attempt of a stepwise edge whenever its next
+unconfirmed step has no ambiguous opaque dispatch in flight: a proven step
+(re-checked via its postcheck and precheck, skipping duplicate DDL and
+recording `committed` when the postcheck already holds), an opaque step that
+was never announced or whose announcement was answered by a recorded server
+refusal (`execute-dispatch.ts`), or an attempt whose steps all committed before
+destination checks and marker commit. It runs only from that step onward, never
+a confirmed one, after the same marker and attempt-ownership proof, without the
+origin checks (they passed against the origin before the first step; the
+confirmed prefix has moved past them), and closes with the destination checks,
+the destination proof and the marker. A stepwise attempt with an announced
+opaque step never answered by a recorded refusal (a lost connection mid-opaque
+statement, `CALL`/`DO`/`EXECUTE`/`CONCURRENTLY`) still blocks (V11016), and an
 announcement never answered is V11020; any other open attempt still blocks. On PostgreSQL, groups, statements and ledger events are unchanged. Stepwise and MySQL work keeps per-step
 probes and progress rows. Stepwise
 providers record durable progress and honest `partial` or

@@ -1046,7 +1046,12 @@ async function executeResetReplayEdge(
       appendLedger(
         pinned,
         command,
-        events.event("reset-step-confirmed", effect, progress, failure)
+        events.event(
+          "reset-step-confirmed",
+          progress.skipped ? "committed" : effect,
+          progress,
+          failure
+        )
       ),
     command.namespace,
     { fromState: from, toState: to, step: "reset-replay" }
