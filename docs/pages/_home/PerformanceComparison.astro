@@ -81,7 +81,7 @@ const benchmarks = [
   </div>
 
   <div class="mt-10 overflow-hidden rounded-blume border border-border">
-    <div class="hidden grid-cols-[1.5fr_0.9fr_0.9fr_0.9fr_0.9fr_0.8fr] border-border border-b bg-muted/40 px-5 py-3 font-medium text-muted-foreground text-xs uppercase tracking-wider lg:grid">
+    <div aria-hidden="true" class="hidden grid-cols-[1.5fr_0.9fr_0.9fr_0.9fr_0.9fr_0.8fr] border-border border-b bg-muted/40 px-5 py-3 font-medium text-muted-foreground text-xs uppercase tracking-wider lg:grid">
       <span>Workload</span>
       <span class="text-right text-accent">VibORM 1.17</span>
       <span class="text-right text-accent">VibORM named</span>
@@ -104,26 +104,26 @@ const benchmarks = [
             </div>
           </div>
           <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-accent uppercase tracking-wide lg:hidden">VibORM</span>
+            <span class="mb-0.5 block text-[10px] text-accent uppercase tracking-wide lg:sr-only">VibORM 1.17</span>
             <code class="font-mono font-semibold text-accent text-xs tabular-nums lg:text-[13px]">{row.viborm}</code>
           </div>
           <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-accent uppercase tracking-wide lg:hidden">VibORM named</span>
+            <span class="mb-0.5 block text-[10px] text-accent uppercase tracking-wide lg:sr-only">VibORM named</span>
             <code class="font-mono font-semibold text-accent text-xs tabular-nums lg:text-[13px]">{row.vibormNamed}</code>
           </div>
           <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-muted-foreground uppercase tracking-wide lg:hidden">Drizzle 0.45</span>
+            <span class="mb-0.5 block text-[10px] text-muted-foreground uppercase tracking-wide lg:sr-only">Drizzle 0.45</span>
             <code class="font-mono text-xs tabular-nums lg:text-[13px]">{row.drizzle}</code>
             {row.drizzleNote && (
               <span class="block text-[10px] text-muted-foreground">{row.drizzleNote}</span>
             )}
           </div>
           <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-muted-foreground uppercase tracking-wide lg:hidden">Prisma 7.9</span>
+            <span class="mb-0.5 block text-[10px] text-muted-foreground uppercase tracking-wide lg:sr-only">Prisma 7.9</span>
             <code class="font-mono text-xs tabular-nums lg:text-[13px]">{row.prisma}</code>
           </div>
           <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-muted-foreground uppercase tracking-wide lg:hidden">Raw pg</span>
+            <span class="mb-0.5 block text-[10px] text-muted-foreground uppercase tracking-wide lg:sr-only">Raw pg</span>
             <code class="font-mono text-muted-foreground text-xs tabular-nums lg:text-[13px]">{row.raw}</code>
           </div>
         </article>
