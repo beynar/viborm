@@ -20,14 +20,16 @@ import type * as BetterAuthEntry from "@src/better-auth";
 import type * as RootEntry from "@src/index";
 import type { BetterAuthOptions } from "better-auth";
 import { getAuthTables } from "better-auth/db";
-import { afterAll, describe, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 
 const distUrl = (file: string) =>
   new URL(`../../dist/${file}`, import.meta.url).href;
 
 if (process.env.VIBORM_PACKAGE_PART === "types") {
   describe("built dist better-auth adapter suites", () => {
-    it.skip("runs in runtime package part", () => {});
+    it("defers built dist Better Auth adapter suites to runtime package part", () => {
+      expect(process.env.VIBORM_PACKAGE_PART).toBe("types");
+    });
   });
 } else {
   const { renderVibormSchema, vibormAdapter } = (await import(

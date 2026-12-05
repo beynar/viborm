@@ -5,7 +5,6 @@
  * CRUD, nullable `eq null` filters, and joins.
  */
 
-import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAuthTables } from "better-auth/db";
@@ -16,12 +15,16 @@ import { createMigrationClient } from "../../dist/migrations/sqlite.mjs";
 import { createClient } from "../../dist/sqlite3.mjs";
 import { repositoryRoot } from "./packed-consumer.mjs";
 
+function ensure(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
 // Guard the emitted bundle directly: `fieldName` must not be mangled.
 const builtBundle = readFileSync(
   join(repositoryRoot, "dist/better-auth.mjs"),
   "utf8"
 );
-assert.ok(
+ensure(
   builtBundle.includes(".fieldName"),
   "dist/better-auth.mjs must preserve Better Auth's `.fieldName` property reads"
 );
@@ -47,7 +50,11 @@ const options = {
             authorEmail: {
               type: "string",
               required: true,
-              references: { model: "user", field: "email", onDelete: "cascade" },
+              references: {
+                model: "user",
+                field: "email",
+                onDelete: "cascade",
+              },
             },
           },
         },
@@ -59,19 +66,19 @@ const options = {
 const tables = getAuthTables(options);
 const rendered = renderVibormSchema(tables);
 
-assert.ok(
+ensure(
   rendered.includes("email_address: s.string().unique()"),
   `expected renamed email_address column in rendered schema:\n${rendered}`
 );
-assert.ok(
+ensure(
   rendered.includes("avatar_url: s.string().nullable()"),
   `expected renamed nullable avatar_url column in rendered schema:\n${rendered}`
 );
-assert.ok(
+ensure(
   rendered.includes('.fields("owner_id").references("id")'),
   `expected renamed FK owner_id in rendered schema:\n${rendered}`
 );
-assert.ok(
+ensure(
   rendered.includes('.fields("authorEmail").references("email_address")'),
   `expected reference to renamed column email_address in rendered schema:\n${rendered}`
 );
@@ -104,22 +111,33 @@ try {
       updatedAt: now,
     },
   });
-  assert.equal(created.email, "ada@example.com");
-  assert.equal(created.image, null);
+  ensure(
+    created.email === "ada@example.com",
+    `expected created.email to be ada@example.com, got ${String(created.email)}`
+  );
+  ensure(
+    created.image === null,
+    `expected created.image to be null, got ${String(created.image)}`
+  );
 
   const byEmail = await adapter.findOne({
     model: "user",
     where: [{ field: "email", value: "ada@example.com" }],
   });
-  assert.equal(byEmail?.id, created.id);
+  ensure(
+    byEmail?.id === created.id,
+    `expected findOne by renamed email to match ${created.id}`
+  );
 
   // Nullable renamed column must be tracked so `eq null` matches the row.
   const withoutAvatar = await adapter.findMany({
     model: "user",
     where: [{ field: "image", value: null }],
   });
-  assert.equal(withoutAvatar.length, 1);
-  assert.equal(withoutAvatar[0]?.id, created.id);
+  ensure(
+    withoutAvatar.length === 1 && withoutAvatar[0]?.id === created.id,
+    `expected eq null on renamed nullable image column to match ${created.id}`
+  );
 
   const session = await adapter.create({
     model: "session",
@@ -131,14 +149,20 @@ try {
       updatedAt: now,
     },
   });
-  assert.equal(session.userId, created.id);
+  ensure(
+    session.userId === created.id,
+    `expected session.userId to match ${created.id}`
+  );
 
   const joined = await adapter.findOne({
     model: "session",
     where: [{ field: "userId", value: created.id }],
     join: { user: true },
   });
-  assert.equal(joined?.user?.email, "ada@example.com");
+  ensure(
+    joined?.user?.email === "ada@example.com",
+    `expected join through renamed owner_id to return user email, got ${String(joined?.user?.email)}`
+  );
 } finally {
   await db.$disconnect();
   sqlite.close();
