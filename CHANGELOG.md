@@ -5,6 +5,36 @@ Versioning.
 
 ## Unreleased
 
+## 1.17.1 — 2026-12-06
+
+Patch release optimizing positional row decoding, DateTime physical parsing,
+SQL template projection, and `pg` temporal OID checks, and adding an end-to-end
+PostgreSQL 18 performance comparison table to the documentation homepage.
+
+### Performance
+
+- **Faster positional row decoding and scalar fast paths (#225).** Inlined
+  scalar fast paths (`string`, `boolean`, `int`, `num`) directly in
+  `#compileScalar`, pre-allocated output arrays in `decodeProjection` and
+  `#compileCollection`, and added a 4×-unrolled CSP/Edge-safe tuple builder
+  preserving prototype-pollution guards and Rule 5 ownership/copy semantics.
+  Cuts pure-JS mock-pool decoding overhead on 1,000 rows by ~32%.
+- **Faster DateTime physical codec (#225).** Replaced `digitsAt` loops and
+  `Date.UTC` calls in `datetime-physical-codec.ts` with `twoDigitsAt`, a UTC
+  `+00`/`Z` fast path, a `day > 28` calendar guard, and Howard Hinnant's
+  integer `daysFromCivil` calculation.
+- **Lower per-query `Sql` projection and `pg` OID-check allocations (#225).**
+  Hoisted `Sql.projectWalk`, fast-pathed `toStatement` for short templates
+  (`<= 8` parts), and replaced per-column array allocation in `pg`'s
+  `utcSafeTypes` OID checks with direct comparisons.
+
+### Documentation
+
+- **Homepage end-to-end performance comparison (#226).** Added an accessible
+  PostgreSQL 18 end-to-end benchmark table comparing VibORM (default and
+  `namedStatements: true`), Drizzle 0.45, Prisma 7.9, and Raw `pg` across six
+  workloads.
+
 ## 1.17.0 — 2026-12-05
 
 Minor release introducing lightweight runtime-only migration entrypoints
