@@ -1746,6 +1746,19 @@ export class Store {
       else if (k === "l" || k === "x") needs(e.ks.flat());
       else if (k === "r") needs(e.rs.map((row) => this.#key(row)));
     }
+    if (
+      sentFrom === 0 &&
+      last &&
+      needed.size === 0 &&
+      (this.#presumed?.size ?? 0) === 0 &&
+      (this.#used?.size ?? 0) === 0
+    ) {
+      const cteStep = this.#cteInsertStep(to);
+      if (cteStep !== undefined) {
+        this.#sent = to;
+        return [cteStep];
+      }
+    }
     const passed = (row: Row | undefined) =>
       sentFrom > 0 && row && this.#changed(row);
     const confirms = new Map<Entry, Question>();
@@ -2001,14 +2014,6 @@ export class Store {
       return values;
     };
     later.sort(([a], [b]) => a - b);
-    const cteStep =
-      sentFrom === 0 && last && needed.size === 0 && later.length === 0
-        ? this.#cteInsertStep(to)
-        : undefined;
-    if (cteStep !== undefined) {
-      this.#sent = to;
-      return [cteStep];
-    }
     for (let at = sentFrom; at < to; at++) {
       const entry = log[at]!;
       const place = at;
@@ -2282,7 +2287,12 @@ export class Store {
       return undefined;
     if (op.scope?.domain !== undefined || this.wt !== undefined)
       return undefined;
-    if ((this.#used?.size ?? 0) > 0 || to < 2) return undefined;
+    if (
+      (this.#presumed?.size ?? 0) > 0 ||
+      (this.#used?.size ?? 0) > 0 ||
+      to < 2
+    )
+      return undefined;
 
     const log = this.#log;
     const lastEntry = log[to - 1];
@@ -2301,10 +2311,9 @@ export class Store {
       return undefined;
 
     const settledOf = (row: Row): Input => {
-      const computes = this.#about(row).b;
       const values: Input = {};
       for (const field in row) {
-        const value = computes?.[field] ?? row[field];
+        const value = row[field];
         if (
           value !== undefined &&
           !(value instanceof Pending && value.r === row)
@@ -2314,10 +2323,23 @@ export class Store {
       return values;
     };
 
+    const bindsPerRow = (
+      model: AnyModel,
+      columns: readonly string[]
+    ): number => {
+      const scalars = scalarsOf(model);
+      let count = 0;
+      for (const column of columns) {
+        count += scalars[column]?.["~"].state.type === "point" ? 2 : 1;
+      }
+      return count;
+    };
+
     interface CteGroup {
       readonly model: AnyModel;
       readonly relation?: string;
       readonly columns: readonly string[];
+      readonly rowBinds: number;
       readonly rows: Row[];
       readonly settled: Input[];
       readonly cte: string;
@@ -2331,22 +2353,26 @@ export class Store {
       const entry = log[at]!;
       if (entry.k !== "i" || entry.rt || entry.at !== undefined)
         return undefined;
-      const model = this.#about(entry.r).m;
+      const meta = this.#about(entry.r);
+      if (meta.b !== undefined) return undefined;
+      const model = meta.m;
       const values = settledOf(entry.r);
       const existing = byModel.get(model);
       if (existing === undefined) {
         const columns = objKeys(values);
+        const rowBinds = bindsPerRow(model, columns);
         const group: CteGroup = {
           model,
           relation: entry.l,
           columns,
+          rowBinds,
           rows: [entry.r],
           settled: [values],
           cte: `__viborm_i${groups.length}`,
         };
         groups.push(group);
         byModel.set(model, group);
-        totalBinds += columns.length;
+        totalBinds += rowBinds;
       } else {
         if (
           groups.at(-1) !== existing ||
@@ -2356,16 +2382,15 @@ export class Store {
           return undefined;
         existing.rows.push(entry.r);
         existing.settled.push(values);
-        totalBinds += existing.columns.length;
+        totalBinds += existing.rowBinds;
       }
     }
 
     if (groups.length < 2) return undefined;
-    const maxBinds = op.driver.maxBindParametersPerStatement;
-    if (maxBinds !== undefined && totalBinds + 16 > maxBinds) return undefined;
 
     const readModels = new Set<AnyModel>();
     let rootCte: string | undefined;
+    const projectionBinds = { count: 0 };
     if (read) {
       const rootGroup = byModel.get(read.m);
       if (
@@ -2383,11 +2408,18 @@ export class Store {
           byModel,
           readModels,
           new Set([read.m]),
-          true
+          true,
+          projectionBinds
         )
       )
         return undefined;
     }
+    const maxBinds = op.driver.maxBindParametersPerStatement;
+    if (
+      maxBinds !== undefined &&
+      totalBinds + projectionBinds.count + 16 > maxBinds
+    )
+      return undefined;
 
     const step: Step = {
       wr: true,
@@ -2599,13 +2631,11 @@ function isScalarOrderBy(model: AnyModel, orderBy: unknown): boolean {
 function cteSafeProjection(
   model: AnyModel,
   projection: PreparedProjection,
-  byModel: ReadonlyMap<
-    AnyModel,
-    { readonly rows: readonly Row[]; readonly settled: readonly Input[] }
-  >,
+  byModel: ReadonlyMap<AnyModel, { readonly rows: readonly Row[] }>,
   readModels: Set<AnyModel>,
   visited: ReadonlySet<AnyModel>,
-  sourceInserted: boolean
+  sourceInserted: boolean,
+  projectionBinds: { count: number }
 ): boolean {
   for (const field of projection.fields) {
     if (field.kind === "scalar") continue;
@@ -2621,6 +2651,8 @@ function cteSafeProjection(
       !isScalarOrderBy(edge.target, nested.orderBy)
     )
       return false;
+    if (nested.take !== undefined) projectionBinds.count++;
+    if (nested.skip !== undefined) projectionBinds.count++;
     const targetInserted = byModel.has(edge.target);
     if (targetInserted) {
       if (!sourceInserted || visited.has(edge.target)) return false;
@@ -2629,12 +2661,19 @@ function cteSafeProjection(
         const dstRows = byModel.get(edge.target)!.rows;
         for (const srcRow of srcRows) {
           const matchesInserted = dstRows.some((dstRow) =>
-            edge.pairs.every(
-              (pair) =>
-                srcRow[pair.source] !== undefined &&
-                srcRow[pair.source] !== null &&
-                same(srcRow[pair.source], dstRow[pair.target])
-            )
+            edge.pairs.every((pair) => {
+              const srcVal = srcRow[pair.source];
+              const dstVal = dstRow[pair.target];
+              return (
+                srcVal !== undefined &&
+                srcVal !== null &&
+                !(srcVal instanceof Pending) &&
+                dstVal !== undefined &&
+                dstVal !== null &&
+                !(dstVal instanceof Pending) &&
+                same(srcVal, dstVal)
+              );
+            })
           );
           if (!matchesInserted) return false;
         }
@@ -2650,7 +2689,8 @@ function cteSafeProjection(
         byModel,
         readModels,
         nextVisited,
-        targetInserted
+        targetInserted,
+        projectionBinds
       )
     )
       return false;

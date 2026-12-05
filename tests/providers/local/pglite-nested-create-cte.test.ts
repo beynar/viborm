@@ -12,9 +12,19 @@
 import { defaultOmit } from "@client/default-omit-extension";
 import { createClient } from "@drivers/pglite";
 import { PGlite } from "@electric-sql/pglite";
-import { UniqueConstraintError } from "@errors";
-import { call, extension, settled, target, watch, writes } from "@extensions";
+import { NestedWriteError, UniqueConstraintError } from "@errors";
+import {
+  call,
+  defaults,
+  extension,
+  settled,
+  target,
+  watch,
+  writes,
+} from "@extensions";
+import { computed } from "@extensions/values";
 import { s } from "@schema";
+import { sql } from "@sql";
 import { permissions } from "@src/permissions";
 import { softDelete } from "@src/soft-delete";
 import { v } from "@validation";
@@ -428,5 +438,91 @@ describe("PostgreSQL single-CTE nested create", () => {
     });
     expect(resGuarded.id).toBe("u-perm");
     expect(resGuarded.posts.map((p) => p.id)).toEqual(["p-perm"]);
+  });
+
+  test("presumed to-one connect assertions and computed InsertValue defaults fall back cleanly", async () => {
+    const base = createClient({ schema, client: pg });
+
+    await base.user.create({
+      data: {
+        id: "u-seed",
+        email: "seed@test.dev",
+        name: "Seed",
+        posts: { create: [{ id: "p-old", title: "Old", published: true }] },
+      },
+    });
+
+    // 1. Presumed to-one connect with failing second unique filter must throw NestedWriteError and roll back
+    await expect(
+      base.post.create({
+        data: {
+          id: "p-bad-filter",
+          title: "BadFilter",
+          author: { connect: { id: "u-seed", email: "wrong@test.dev" } },
+          comments: { create: [{ id: "c-fresh-1", body: "Fresh 1" }] },
+        },
+        include: { comments: true },
+      })
+    ).rejects.toBeInstanceOf(NestedWriteError);
+
+    expect(
+      await base.post.findUnique({ where: { id: "p-bad-filter" } })
+    ).toBeNull();
+    expect(
+      await base.comment.findUnique({ where: { id: "c-fresh-1" } })
+    ).toBeNull();
+
+    // 2. Presumed to-one connect to missing ID must throw NestedWriteError
+    await expect(
+      base.user.create({
+        data: {
+          id: "u-missing-connect",
+          email: "missing@test.dev",
+          name: "Missing",
+          bestPost: { connect: { id: "p-does-not-exist" } },
+          posts: { create: [{ id: "p-fresh-2", title: "Fresh 2" }] },
+        },
+        include: { posts: true },
+      })
+    ).rejects.toBeInstanceOf(NestedWriteError);
+
+    expect(
+      await base.user.findUnique({ where: { id: "u-missing-connect" } })
+    ).toBeNull();
+
+    // 3. defaults extension with async computed() InsertValue reading parent row must see parent
+    const withComputed = base.$extends(
+      extension(
+        "computed-title",
+        defaults({
+          post: {
+            create: {
+              title: computed<string>(async ({ read, rows }, indexes) => {
+                const parentId = rows[indexes[0]!]?.authorId as string;
+                const found = await read!(
+                  sql`SELECT "name" FROM "cte_user" WHERE "id" = ${parentId}`
+                );
+                const parentName =
+                  (found[0]?.name as string | undefined) ?? "missing";
+                return indexes.map(() => `by:${parentName}`);
+              }),
+            },
+          },
+        })
+      )
+    );
+
+    const created = await withComputed.user.create({
+      data: {
+        id: "u-comp",
+        email: "comp@test.dev",
+        name: "VisibleParent",
+        posts: { create: [{ id: "p-comp" } as never] },
+      },
+      include: { posts: true },
+    });
+
+    expect(created.posts).toHaveLength(1);
+    expect(created.posts[0]?.title).toBe("by:VisibleParent");
   });
 });
