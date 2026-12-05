@@ -15,8 +15,8 @@ import {
   type VibORMError,
   VibORMErrorCode,
 } from "../errors";
-import { decodeParameter } from "./compile";
 import type { MigrationBatch } from "./pinned-session";
+import { decodeParameter } from "./runtime-dispatch";
 import { sliceDispatch } from "./sql-blob";
 import { readExecutableStatements } from "./statement-safety";
 import { readFlag } from "./v1-parse-shared";
@@ -25,6 +25,7 @@ import type {
   MigrationBooleanCheckV1,
   MigrationDispatchV1,
   MigrationOperationV1,
+  MigrationParameterV1,
   MigrationStepV1,
 } from "./v1-types";
 
@@ -234,6 +235,25 @@ export function annotateMigrationFailure(
   return isVibORMError(failure) ? attachMissingMeta(failure, meta) : failure;
 }
 
+/** Optional fast-path hooks for proven stepwise execution. */
+export interface ExecuteOperationsOptions {
+  /**
+   * True when the caller just proved the origin snapshot across this edge's
+   * managed scope under the migration lock on a fresh (non-resumed) attempt,
+   * so driver-compiled complement pre-DDL probes are already proven.
+   */
+  readonly provenOrigin?: boolean;
+  /**
+   * Atomically evaluates `postcheck` and records the `step-confirmed` ledger
+   * row in one statement (PostgreSQL stepwise). Returns `true` if `postcheck`
+   * held and the row was inserted, `false` if `postcheck` did not hold.
+   */
+  readonly confirmProvenStep?: (
+    postcheck: MigrationBooleanCheckV1,
+    progress: StepProgress
+  ) => Promise<boolean>;
+}
+
 /**
  * `atomic` is a program inside a real transaction (plan D5): its rollback
  * undoes whatever a failure leaves half done, so no step is probed, and the
@@ -249,9 +269,11 @@ export async function executeOperations(
   boundary: "transactional" | "stepwise" | "atomic",
   onProgress?: OnProgress,
   targetNamespace?: string,
-  edge?: DispatchEdge
+  edge?: DispatchEdge,
+  options?: ExecuteOperationsOptions
 ): Promise<void> {
   let statementIndex = 0;
+  let originStillProven = options?.provenOrigin === true;
   for (const operation of operations) {
     for (const step of operation.steps) {
       await executeStep(
@@ -266,8 +288,12 @@ export async function executeOperations(
         step,
         boundary,
         onProgress,
-        targetNamespace
+        targetNamespace,
+        originStillProven ? options : { ...options, provenOrigin: false }
       );
+      if (step.retry === "opaque") {
+        originStillProven = false;
+      }
       statementIndex += 1;
     }
   }
@@ -361,6 +387,44 @@ function refusedWhole(
   );
 }
 
+function sameParameters(
+  left: readonly MigrationParameterV1[],
+  right: readonly MigrationParameterV1[]
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (a.kind !== b.kind) return false;
+    if ("value" in a && "value" in b && a.value !== b.value) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether `pre` and `post` execute the exact same query with opposite boolean
+ * expectations (true for every generated CREATE/DROP/ADD probe pair). When
+ * `post` already evaluated to a valid boolean that did not match `post.equals`,
+ * `pre` is guaranteed to hold without sending the same query a second time.
+ */
+function isComplementCheck(
+  blob: Uint8Array,
+  pre: MigrationBooleanCheckV1,
+  post: MigrationBooleanCheckV1
+): boolean {
+  if (pre.equals === post.equals) return false;
+  if (!sameParameters(pre.query.parameters, post.query.parameters))
+    return false;
+  if (
+    pre.query.sqlHash === post.query.sqlHash &&
+    pre.query.offset === post.query.offset &&
+    pre.query.length === post.query.length
+  ) {
+    return true;
+  }
+  return sliceDispatch(blob, pre.query) === sliceDispatch(blob, post.query);
+}
+
 async function executeStep(
   producer: AnyDriver,
   blob: Uint8Array,
@@ -368,7 +432,8 @@ async function executeStep(
   step: MigrationStepV1,
   boundary: "transactional" | "stepwise" | "atomic",
   onProgress?: OnProgress,
-  targetNamespace?: string
+  targetNamespace?: string,
+  options?: ExecuteOperationsOptions
 ): Promise<void> {
   const { operationId } = site;
   if (boundary === "atomic") {
@@ -381,23 +446,56 @@ async function executeStep(
     return;
   }
   if (step.retry === "proven") {
-    if (await evaluateCheck(producer, blob, step.postcheck, targetNamespace)) {
-      await onProgress?.(
-        { operationId, dispatchId: step.execute.dispatchId, skipped: true },
-        "none"
-      );
-      return;
-    }
-    if (
-      !(await evaluateCheck(producer, blob, step.precheck, targetNamespace))
-    ) {
-      throw new MigrationError(
-        `Proven step ${operationId} is neither at origin nor destination`,
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { lastConfirmedStep: step.execute.dispatchId } }
-      );
+    const skipPreProbes =
+      options?.provenOrigin === true &&
+      step.precheck.kind === "driver" &&
+      step.postcheck.kind === "driver" &&
+      isComplementCheck(blob, step.precheck, step.postcheck);
+    if (!skipPreProbes) {
+      if (
+        await evaluateCheck(producer, blob, step.postcheck, targetNamespace)
+      ) {
+        await onProgress?.(
+          { operationId, dispatchId: step.execute.dispatchId, skipped: true },
+          "none"
+        );
+        return;
+      }
+      if (
+        !(
+          isComplementCheck(blob, step.precheck, step.postcheck) ||
+          (await evaluateCheck(producer, blob, step.precheck, targetNamespace))
+        )
+      ) {
+        throw new MigrationError(
+          `Proven step ${operationId} is neither at origin nor destination`,
+          VibORMErrorCode.MIGRATION_INVALID_STATE,
+          { meta: { lastConfirmedStep: step.execute.dispatchId } }
+        );
+      }
     }
     await runDispatch(producer, blob, site, step.execute, targetNamespace);
+    const progress: StepProgress = {
+      operationId,
+      dispatchId: step.execute.dispatchId,
+      skipped: false,
+    };
+    if (options?.confirmProvenStep && step.postcheck.kind === "driver") {
+      if (!(await options.confirmProvenStep(step.postcheck, progress))) {
+        throw new MigrationError(
+          `Proven step ${operationId} failed its postcheck`,
+          VibORMErrorCode.MIGRATION_PARTIAL_EFFECT,
+          {
+            meta: {
+              lastConfirmedStep: step.execute.dispatchId,
+              effectState: "partial",
+              partial: true,
+            },
+          }
+        );
+      }
+      return;
+    }
     if (
       !(await evaluateCheck(producer, blob, step.postcheck, targetNamespace))
     ) {
@@ -413,10 +511,7 @@ async function executeStep(
         }
       );
     }
-    await onProgress?.(
-      { operationId, dispatchId: step.execute.dispatchId, skipped: false },
-      "committed"
-    );
+    await onProgress?.(progress, "committed");
     return;
   }
 

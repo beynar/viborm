@@ -46,6 +46,7 @@ import {
   selectRoute,
 } from "./graph";
 import { domainHash, HASH_DOMAIN, type Sha256 } from "./identity";
+import { introspectManaged } from "./introspect-managed";
 import { planLiveNamespaceReset } from "./live-reset";
 import {
   commitLockedTransaction,
@@ -56,7 +57,6 @@ import {
 import { assertAdoptable, assertLockedSinceDecision, proveLive } from "./proof";
 import type { MigrationClient } from "./push/planner";
 import { fingerprintLive } from "./push-fingerprint";
-import { introspectManaged } from "./push-plan";
 import {
   confirmedPrefix,
   openCommand,
@@ -65,7 +65,6 @@ import {
   sliceOperations,
 } from "./resume";
 import { encodeSqlText } from "./sql-blob";
-import { canonicalizeSqliteStorage } from "./sqlite-storage-audit";
 import type { MigrationStorageWriter } from "./storage/contract";
 import { managedTables, withManagedTables } from "./target";
 import { encodeDispatchIdentity, encodeSqlBlob } from "./v1-parse";
@@ -97,7 +96,8 @@ export async function resetV1(
     client,
     graph,
     dryRun ? "read-only" : "effectful",
-    "reset()"
+    "reset()",
+    "full"
   );
   if (dryRun) {
     const command = await resolveCommandDriver(client.$driver, driver);
@@ -1057,7 +1057,7 @@ async function executeResetReplayEdge(
     { fromState: from, toState: to, step: "reset-replay" }
   );
   // Replayed manual SQL is canonicalized exactly as apply canonicalizes it.
-  await canonicalizeSqliteStorage(
+  await command.canonicalizeLiveStorage?.(
     pinned,
     operations,
     models,

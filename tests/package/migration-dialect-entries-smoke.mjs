@@ -33,15 +33,20 @@ const bundle = (contents, options) =>
   });
 
 // The package resolves itself by name, so its `sideEffects` applies.
-const bare = await bundle(`import "viborm/migrations/postgres";`, {
-  write: false,
-  platform: "neutral",
-  conditions: ["workerd", "worker", "browser"],
-});
-if (bare.outputFiles[0].contents.length === 0) {
-  throw new Error(
-    "a bundler dropped a bare import of viborm/migrations/postgres"
-  );
+for (const entry of [
+  "viborm/migrations/postgres",
+  "viborm/migrations/postgres/runtime",
+  "viborm/migrations/sqlite/runtime",
+  "viborm/migrations/mysql/runtime",
+]) {
+  const bare = await bundle(`import "${entry}";`, {
+    write: false,
+    platform: "neutral",
+    conditions: ["workerd", "worker", "browser"],
+  });
+  if (bare.outputFiles[0].contents.length === 0) {
+    throw new Error(`a bundler dropped a bare import of ${entry}`);
+  }
 }
 
 // Catalog SQL only PostgreSQL's introspection and digest spell, looked for in
@@ -68,7 +73,12 @@ const reachedChunks = (entry) => {
 const { exports } = JSON.parse(
   readFileSync(join(repositoryRoot, "package.json"), "utf8")
 );
-for (const entry of ["./migrations/sqlite", "./migrations/mysql"]) {
+for (const entry of [
+  "./migrations/sqlite",
+  "./migrations/sqlite/runtime",
+  "./migrations/mysql",
+  "./migrations/mysql/runtime",
+]) {
   const chunks = reachedChunks(join(repositoryRoot, exports[entry].import));
   const carried = POSTGRES_CATALOG.filter((marker) =>
     [...chunks].some((chunk) => readFileSync(chunk, "utf8").includes(marker))
@@ -76,6 +86,44 @@ for (const entry of ["./migrations/sqlite", "./migrations/mysql"]) {
   if (carried.length > 0) {
     throw new Error(
       `viborm${entry.slice(1)} carries PostgreSQL catalog code (${carried.join(", ")})`
+    );
+  }
+}
+
+// Runtime entries carry neither authoring DDL generators nor the SQL digest generator.
+// Use unmangled SQL string literals and assert the full PG entry carries every
+// marker so this guard can never silently go vacuous under property mangling.
+const AUTHORING_ONLY = [
+  "getdatabaseencoding",
+  "RENAME COLUMN ",
+  "DROP CONSTRAINT ",
+];
+const fullPgChunks = reachedChunks(
+  join(repositoryRoot, exports["./migrations/postgres"].import)
+);
+const missingFromFull = AUTHORING_ONLY.filter(
+  (marker) =>
+    ![...fullPgChunks].some((chunk) =>
+      readFileSync(chunk, "utf8").includes(marker)
+    )
+);
+if (missingFromFull.length > 0) {
+  throw new Error(
+    `AUTHORING_ONLY markers became vacuous (missing from viborm/migrations/postgres: ${missingFromFull.join(", ")})`
+  );
+}
+for (const entry of [
+  "./migrations/postgres/runtime",
+  "./migrations/sqlite/runtime",
+  "./migrations/mysql/runtime",
+]) {
+  const chunks = reachedChunks(join(repositoryRoot, exports[entry].import));
+  const carried = AUTHORING_ONLY.filter((marker) =>
+    [...chunks].some((chunk) => readFileSync(chunk, "utf8").includes(marker))
+  );
+  if (carried.length > 0) {
+    throw new Error(
+      `viborm${entry.slice(1)} carries authoring-only code (${carried.join(", ")})`
     );
   }
 }

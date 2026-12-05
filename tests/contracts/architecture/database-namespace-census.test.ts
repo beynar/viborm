@@ -101,26 +101,30 @@ const ADMITTED_LIVE_EXECUTION_OWNERS = [
   // the group's recording producer (`openMigrationBatch`), which appends it to
   // the one request instead of executing it.
   "src/migrations/apply-v1.ts executeRaw 2",
-  // S7 (1.2.0): status() lists INVALID PostgreSQL indexes with one read-only
-  // catalog query on the producer its caller hands it.
-  "src/migrations/catalog-probes.ts executeRaw 1",
-  // S7 (1.2.0): control authentication no longer interprets managed tables;
-  // its two scoped reads became one.
-  "src/migrations/control.ts executeRaw 18",
+  // Dialect-owned control discovery, authentication, and PG invalid-index reads
+  // moved onto each dialect's `control.ts` and shared `sql-control.ts`; every
+  // call still executes on the producer handed by `control.ts`.
+  "src/migrations/control.ts executeRaw 11",
+  "src/migrations/drivers/mysql/control.ts executeRaw 3",
   // Consolidation (1.2.0): MySQL's interrupted exact-decimal recovery plan is
   // the dialect's own `programPreamble`, reading on the producer the
-  // sequential program hands it (the pinned session). It moved here out of
-  // the shared operators; no new path opens.
-  "src/migrations/drivers/mysql/index.ts executeRaw 1",
+  // sequential program hands it (the pinned session). It lives on the MySQL
+  // runtime driver (`runtime.ts`) and sequential runner (`sequential-program.ts`).
+  "src/migrations/drivers/mysql/runtime.ts executeRaw 1",
+  "src/migrations/drivers/mysql/sequential-program.ts executeRaw 2",
   // D5 (1.2.0): the PostgreSQL catalog digest, one read-only statement on the
   // producer its caller hands it (the pinned session, or the pre-lock no-op
   // proof's own read).
   "src/migrations/drivers/postgres/catalog-digest.ts executeRaw 1",
+  "src/migrations/drivers/postgres/control.ts executeRaw 2",
+  "src/migrations/drivers/sql-control.ts executeRaw 1",
   // The SurrealQL driver takes and lets go of its lock record on the producer
   // `holdLock` was handed, and reads the builds a program left running
   // (`awaitIndexBuilds`) on the producer `runProgram` ran it on, the lock
   // still held. No other statement of its command runs here.
   "src/migrations/drivers/sql.ts executeRaw 2",
+  "src/migrations/drivers/sqlite/control.ts executeRaw 3",
+  "src/migrations/drivers/surrealql/control.ts executeRaw 2",
   "src/migrations/drivers/surrealql/index.ts executeRaw 5",
   "src/migrations/execute-dispatch.ts executeRaw 2",
   // S10 (1.2.0): the verified foreign-key lift reads `PRAGMA foreign_keys`
@@ -128,6 +132,8 @@ const ADMITTED_LIVE_EXECUTION_OWNERS = [
   // between two counts of the referencing tables, all on the pinned session
   // or the transaction it opened.
   "src/migrations/foreign-keys.ts executeRaw 8",
+  // Runtime managed introspection extracted from `push-plan.ts`.
+  "src/migrations/introspect-managed.ts executeRaw 1",
   // introspectSchema (viborm/schema/introspect) reads, never writes: the
   // dialect's own introspection, the table inventory, and the identity,
   // view and CHECK catalog reads, all on the one driver the call opened or
@@ -144,23 +150,11 @@ const ADMITTED_LIVE_EXECUTION_OWNERS = [
   // preflight on the unlocked producer it previews from.
   // T3 (1.2.0): reanchor runs the chosen state's schema preflight on
   // `pinned`, under the lock, as baseline does.
-  "src/migrations/operators.ts executeRaw 8",
+  // `verify-v1.ts` owns verify's read-only invalid-index/introspection site.
+  "src/migrations/operators.ts executeRaw 7",
   // §3.5's pinned-session owner: target selection, the command-view catalog
-  // read, and the sequential program's recording view. Exact-decimal migration
-  // recovery adds two sites in THIS SAME owner: its catalog read and execution
-  // of the recovery statements before the caller's program. Query executors
-  // remain here too: strict-mode proof, lock acquisition, and lock release.
-  // The manifest counts sites so a new parallel path is red even when it is
-  // added to an already admitted file.
-  // S1 (1.2.0): the session's time limits are set once it is reserved and
-  // reset before it goes back, both on the pinned view itself.
-  // Consolidation (1.2.0): MySQL's strict-mode proof moved into the dialect's
-  // `proveSession`, which reads through the catalog reader this owner hands
-  // it, so one query executor left this file.
-  // 1.2.3: the lock protocol asks the driver, on the pinned session, whether
-  // the command holds its session lock alone (holdsSessionLock: PlanetScale's
-  // Neki refuses mixing it with a transaction lock).
-  "src/migrations/pinned-session.ts executeRaw 8",
+  // read, and the session limits / transaction lifecycle on the pinned view.
+  "src/migrations/pinned-session.ts executeRaw 6",
   "src/migrations/pinned-session.ts queryExecutorFactory 2",
   // Flarion fixes (2026-11-09): the adoption proof's one read of what each
   // adopted table carries (`assertAdoptable`, through the dialect's
@@ -177,16 +171,17 @@ const ADMITTED_LIVE_EXECUTION_OWNERS = [
   // #85 (1.6.0): an enum recreation reads the CHECK constraints on the
   // columns it converts, one catalog query on the handed producer (the
   // pinned session under the lock), so it can drop and re-add them.
-  "src/migrations/push-plan.ts executeRaw 5",
+  "src/migrations/push-plan.ts executeRaw 4",
   "src/migrations/push/planner.ts executeRaw 2",
   // The added catalog probe uses the pinned producer and bound probe parameters.
   "src/migrations/reset-v1.ts executeRaw 3",
+  "src/migrations/runtime-utils.ts executeRaw 1",
   // S12 (1.2.0): the SQLite storage audit moved here from `check --db` and is
   // exported as auditStorage: its catalog read and its count are read-only and
   // run on the caller's driver. The post-transition rewrite runs through
   // execute-dispatch's executeExactSql on the pinned producer.
   "src/migrations/sqlite-storage-audit.ts executeRaw 2",
-  "src/migrations/utils.ts executeRaw 1",
+  "src/migrations/verify-v1.ts executeRaw 1",
 ];
 
 /* ------------------------------------------------------------------ *

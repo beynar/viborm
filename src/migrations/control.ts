@@ -1,25 +1,28 @@
-import { normalizeType } from "./push-fingerprint";
 /**
  * Marker and ledger control tables: one reserved pair.
  * Read-only commands never bootstrap. Parsers in v1-parse own row truth.
+ * Dialect-specific control SQL and authentication live on each dialect's
+ * `RuntimeMigrationDriver.controlDialect`.
  */
 
 import type { AnyDriver } from "../drivers/driver";
-import { isRetryableError, MigrationError, VibORMErrorCode } from "../errors";
-import { errorCause } from "../errors/diagnostic-safety";
+import { MigrationError, VibORMErrorCode } from "../errors";
 import { isRecord } from "../validation/value-guards";
 import { canonicalizeJsonText } from "./canonical-json";
+import { qualifiedName, tableExistsProbe } from "./catalog-runtime";
 import {
-  boundNamespace,
-  qualifiedName,
-  tableExistsProbe,
-} from "./catalog-probes";
+  CONTROL_TABLES,
+  type ControlDialect,
+  type ControlPresenceRead,
+  invalidControlState,
+  type MarkerIdentity,
+  unreadableControl,
+} from "./control-types";
 import type { BoundMigrationDriver } from "./drivers";
-import { throwIfCatalogRefusal } from "./drivers/postgres/catalog-refusal";
-import { providerFacts } from "./execute-dispatch";
 import { isSha256, type Sha256 } from "./identity";
-import { withManagedTables } from "./target";
-import type { SchemaSnapshot, TableDef } from "./types";
+import { withoutControlTables } from "./introspect-managed";
+import { selectManagedSnapshot } from "./target";
+import type { SchemaSnapshot } from "./types";
 import { encodePathHash, eventIdFor, parseLedgerEvent } from "./v1-parse";
 import { parseMarkerPayload } from "./v1-parse-control";
 import { readFlag } from "./v1-parse-shared";
@@ -29,130 +32,41 @@ import type {
   MigrationMarkerV1,
 } from "./v1-types";
 
-/** The reserved control pair: the marker's table and the ledger's. */
-export const CONTROL_TABLES: { readonly state: string; readonly log: string } =
-  Object.freeze({
-    state: "_viborm_migration_state",
-    log: "_viborm_migration_log",
-  });
-
-const CHECK_PREFIX = /^\s*check\s*/i;
-const CHECK_FORMATTING = /[\s()"`]/g;
+export { CONTROL_TABLES, type MarkerIdentity } from "./control-types";
 
 export type ControlPresence =
   | { readonly kind: "missing-table"; readonly table: "state" | "log" | "both" }
   | { readonly kind: "recoverable-state-only" }
   | { readonly kind: "present" };
 
-function placeholder(
-  dialect: BoundMigrationDriver["target"]["dialect"],
-  index: number
-): string {
-  if (dialect === "surrealql") return `$p${index}`;
-  return dialect === "postgresql" ? `$${index}` : "?";
-}
-
-type ControlTable = keyof typeof CONTROL_TABLES;
-
-/**
- * The one declaration of a control table: its columns, primary key first,
- * with the types VibORM's DDL spells.
- */
-function controlColumns(
-  dialect: BoundMigrationDriver["target"]["dialect"],
-  table: ControlTable
-): readonly (readonly [name: string, type: string])[] {
-  if (table === "state") {
-    return [
-      ["singleton", "INTEGER"],
-      ["payload", "TEXT"],
-    ];
+function requireControlDialect(driver: BoundMigrationDriver): ControlDialect {
+  if (!driver.controlDialect) {
+    throw invalidControlState(
+      `Migration driver "${driver.dialect}" does not support control tables`
+    );
   }
-  const id = dialect === "mysql" ? "VARCHAR(64)" : "TEXT";
-  return [
-    ["event_id", id],
-    ["attempt_id", id],
-    ["kind", dialect === "mysql" ? "VARCHAR(32)" : "TEXT"],
-    ["payload", "TEXT"],
-  ];
-}
-
-/** The parenthesized definition `CREATE TABLE` writes for one control table. */
-function controlDefinition(
-  dialect: BoundMigrationDriver["target"]["dialect"],
-  table: ControlTable
-): string {
-  const check = table === "state" ? " CHECK (singleton = 1)" : "";
-  const columns = controlColumns(dialect, table).map(([name, type], index) =>
-    index === 0
-      ? `${name} ${type} PRIMARY KEY${check}`
-      : `${name} ${type} NOT NULL`
-  );
-  return `(\n      ${columns.join(",\n      ")}\n    )`;
-}
-
-/** A control table in SurrealQL: its columns are fields, its key a unique index. */
-function surrealControlDefinition(
-  driver: BoundMigrationDriver,
-  table: ControlTable
-): string {
-  const name = qualifiedName(driver, CONTROL_TABLES[table]);
-  const key = table === "state" ? "singleton" : "event_id";
-  const fields =
-    table === "state"
-      ? ["singleton TYPE int ASSERT $value = 1", "payload TYPE string"]
-      : [
-          "event_id TYPE string",
-          "attempt_id TYPE string",
-          "kind TYPE string",
-          "payload TYPE string",
-        ];
-  return [
-    `DEFINE TABLE ${name} SCHEMAFULL;`,
-    ...fields.map((field) => {
-      const [column, ...rest] = field.split(" ");
-      return `DEFINE FIELD ${column} ON ${name} ${rest.join(" ")};`;
-    }),
-    `DEFINE INDEX ${CONTROL_TABLES[table]}_key ON ${name} FIELDS ${key} UNIQUE;`,
-  ].join(" ");
-}
-
-/** Exact writer-owned state definition; the control owner authenticates its contents separately. */
-export function isSqliteStateControlDefinition(
-  name: string,
-  sql: string | null
-): boolean {
-  return (
-    name === CONTROL_TABLES.state &&
-    sql !== null &&
-    sqliteDefinitionBody(sql) ===
-      sqliteDefinitionBody(controlDefinition("sqlite", "state"))
-  );
+  return driver.controlDialect;
 }
 
 export function createControlTableSQL(driver: BoundMigrationDriver): {
   state: string;
   log: string;
 } {
-  const create = (table: ControlTable) =>
-    driver.target.dialect === "surrealql"
-      ? surrealControlDefinition(driver, table)
-      : `CREATE TABLE IF NOT EXISTS ${qualifiedName(driver, CONTROL_TABLES[table])} ${controlDefinition(driver.target.dialect, table)}`;
-  return { state: create("state"), log: create("log") };
-}
-
-function invalidState(message: string): MigrationError {
-  return new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_STATE);
+  const dialect = requireControlDialect(driver);
+  return {
+    state: dialect.createTableSql(driver, "state"),
+    log: dialect.createTableSql(driver, "log"),
+  };
 }
 
 export function refusePartialControl(presence: ControlPresence): void {
   if (presence.kind === "recoverable-state-only") {
-    throw invalidState(
+    throw invalidControlState(
       "Control tables inconsistent: log missing after interrupted bootstrap"
     );
   }
   if (presence.kind === "missing-table" && presence.table !== "both") {
-    throw invalidState(
+    throw invalidControlState(
       `Control tables inconsistent: ${presence.table} missing`
     );
   }
@@ -175,36 +89,27 @@ export function refuseIncompatibleHistory(
   if (marker !== null) return;
   if (unfinishedAttempts(ledger).length > 0) return;
   if (ledger.every((event) => CLOSED_WITHOUT_STATE.has(event.kind))) return;
-  throw invalidState(
+  throw invalidControlState(
     "Migration ledger history exists without a current marker"
   );
 }
 
 /**
- * Which control tables exist. PostgreSQL answers from `catalog`, the one
- * statement that also authenticates them (plan D5), read here when not given.
+ * Which control tables exist. On PostgreSQL, `catalog` is the one statement
+ * that also authenticates them (plan D5).
  */
 export async function inspectControlPresence(
   producer: AnyDriver,
   driver: BoundMigrationDriver,
-  catalog?: PostgresControlCatalog
+  catalog?: ControlPresenceRead
 ): Promise<ControlPresence> {
-  const read = catalog ?? (await postgresControlCatalog(producer, driver));
-  const stateMissing = read
-    ? !read.state
-    : await isTableMissing(producer, driver, CONTROL_TABLES.state);
-  const logMissing = read
-    ? !read.log
-    : await isTableMissing(producer, driver, CONTROL_TABLES.log);
-  if (stateMissing && logMissing)
+  const dialect = requireControlDialect(driver);
+  const read = catalog ?? (await dialect.inspectPresence(producer, driver));
+  if (!(read.statePresent || read.logPresent))
     return { kind: "missing-table", table: "both" };
-  if (stateMissing) return { kind: "missing-table", table: "state" };
-  if (logMissing) {
-    // Bootstrap creates state before log. If the second CREATE failed, the
-    // empty state table is the one recognizable partial state that can be
-    // completed idempotently. A marker row means this is real history with a
-    // missing ledger and must remain a hard refusal.
-    await assertControlTablesAuthentic(producer, driver, "state", read);
+  if (!read.statePresent) return { kind: "missing-table", table: "state" };
+  if (!read.logPresent) {
+    await dialect.assertAuthentic(producer, driver, "state", read.catalog);
     if (await isStateControlEmpty(producer, driver)) {
       return { kind: "recoverable-state-only" };
     }
@@ -214,245 +119,21 @@ export async function inspectControlPresence(
 }
 
 /**
- * Introspects with the managed-table scope narrowed to the two control tables.
- *
- * Every dialect's introspection already reads an unselected table without
- * interpreting it (no refusal of its indexes, types or defaults), so a managed
- * table's state — an INVALID index left by an interrupted `CREATE INDEX
- * CONCURRENTLY` among them — can no longer make the control plane unreadable
- * and take `status()` and `log()` down with it. The view restates `target`
- * only, the way every execution view in this layer restates one member.
- */
-function introspectControlTables(
-  producer: AnyDriver,
-  driver: BoundMigrationDriver
-): Promise<SchemaSnapshot> {
-  return withManagedTables(driver, [
-    CONTROL_TABLES.log,
-    CONTROL_TABLES.state,
-  ]).introspect((sql, params) => producer._executeRaw(sql, params));
-}
-
-const unauth = (
-  scope: "pair" | "state",
-  kind: "unreadable" | "unexpected" | "attached"
-) =>
-  `${scope === "state" ? "Partial state control table" : "Control tables"} ${
-    kind === "unreadable"
-      ? "cannot be authenticated"
-      : kind === "unexpected"
-        ? "unexpected definition"
-        : "have executable attachments"
-  }`;
-
-/**
  * Proves that both reserved control tables — or, with `scope` "state", the
- * state table bootstrap left without its log — still have VibORM's exact
- * shape. PostgreSQL reads `catalog` when presence already read it.
+ * state table bootstrap left without its log — still have VibORM's exact shape.
  */
 export async function assertControlTablesAuthentic(
   producer: AnyDriver,
   driver: BoundMigrationDriver,
   scope: "pair" | "state" = "pair",
-  catalog?: PostgresControlCatalog
+  catalog?: ControlPresenceRead
 ): Promise<void> {
-  if (driver.target.dialect === "postgresql") {
-    assertPostgresControlAuthentic(
-      catalog ?? (await readPostgresControlCatalog(producer, driver)),
-      scope
-    );
-    return;
-  }
-  if (driver.target.dialect === "surrealql") {
-    await assertSurrealControlAuthentic(producer, driver, scope);
-    return;
-  }
-  let snapshot: SchemaSnapshot;
-  try {
-    snapshot = await introspectControlTables(producer, driver);
-  } catch (failure) {
-    if (failure instanceof MigrationError && scope === "pair") throw failure;
-    throw unreadable(unauth(scope, "unreadable"), failure);
-  }
-  const matches = (name: string) =>
-    snapshot.tables.filter((table) => table.name === name);
-  const [state, ...otherStates] = matches(CONTROL_TABLES.state);
-  const [log, ...otherLogs] = matches(CONTROL_TABLES.log);
-  if (
-    !state ||
-    otherStates.length > 0 ||
-    !hasExpectedShape(state, driver, "state") ||
-    (scope === "pair" &&
-      !(log && otherLogs.length === 0 && hasExpectedShape(log, driver, "log")))
-  ) {
-    throw invalidState(unauth(scope, "unexpected"));
-  }
-  let hasSingletonCheck: boolean;
-  try {
-    hasSingletonCheck = await hasExpectedSingletonCheck(producer, driver);
-  } catch (failure) {
-    throw unreadable(unauth(scope, "unreadable"), failure);
-  }
-  if (!hasSingletonCheck) throw invalidState(unauth(scope, "unexpected"));
-  let hasAttachments: boolean;
-  try {
-    hasAttachments = await hasControlAttachments(producer, driver);
-  } catch (failure) {
-    if (failure instanceof MigrationError) throw failure;
-    throw unreadable(unauth(scope, "unreadable"), failure);
-  }
-  if (hasAttachments) throw invalidState(unauth(scope, "attached"));
-}
-
-async function assertSurrealControlAuthentic(
-  producer: AnyDriver,
-  driver: BoundMigrationDriver,
-  scope: "pair" | "state"
-): Promise<void> {
-  for (const table of scope === "pair"
-    ? (["state", "log"] as const)
-    : (["state"] as const)) {
-    const name = qualifiedName(driver, CONTROL_TABLES[table]);
-    let info: {
-      readonly fields: readonly { readonly name: string }[];
-      readonly indexes: readonly { readonly name: string }[];
-      readonly events: readonly unknown[];
-    };
-    try {
-      const { rows } = await producer._executeRaw<typeof info>(
-        `RETURN [(INFO FOR TABLE ${name} STRUCTURE).{ fields, indexes, events }]`
-      );
-      info = rows[0]!;
-    } catch (failure) {
-      throw unreadable(unauth(scope, "unreadable"), failure);
-    }
-    const expected =
-      table === "state"
-        ? ["payload", "singleton"]
-        : ["attempt_id", "event_id", "kind", "payload"];
-    const fields = info.fields.map((field) => field.name).sort();
-    if (
-      fields.join() !== expected.join() ||
-      info.indexes.length !== 1 ||
-      info.indexes[0]?.name !== `${CONTROL_TABLES[table]}_key`
-    )
-      throw invalidState(unauth(scope, "unexpected"));
-    if (info.events.length > 0) throw invalidState(unauth(scope, "attached"));
-  }
-}
-
-/**
- * The definition VibORM creates, as introspection reads it back: the declared
- * columns, NOT NULL with no default (SQLite's TEXT key aside), and the primary
- * key alone. MySQL reports
- * the singleton's INTEGER as `int`.
- */
-function hasExpectedShape(
-  table: TableDef,
-  driver: BoundMigrationDriver,
-  kind: ControlTable
-): boolean {
-  const mysql = driver.target.dialect === "mysql";
-  const columns = controlColumns(driver.target.dialect, kind);
-  return (
-    table.columns.length === columns.length &&
-    table.columns.every((column, index) => {
-      const [name, type] = columns[index]!;
-      return (
-        column.name === name &&
-        (name === "singleton"
-          ? normalizeType(column.type) === normalizeType(mysql ? "INT" : type)
-          : column.type.toLowerCase() === type.toLowerCase()) &&
-        // SQLite lets a rowid table's key hold NULL unless it is the rowid
-        // alias, and the definition writes the key without NOT NULL.
-        column.nullable ===
-          (driver.target.dialect === "sqlite" &&
-            index === 0 &&
-            type !== "INTEGER") &&
-        column.default === undefined &&
-        column.autoIncrement !== true &&
-        column.decimal === undefined
-      );
-    }) &&
-    table.primaryKey?.name ===
-      (mysql ? "PRIMARY" : `${CONTROL_TABLES[kind]}_pkey`) &&
-    table.primaryKey.columns.length === 1 &&
-    table.primaryKey.columns[0] === columns[0]![0] &&
-    table.indexes.length === 0 &&
-    table.foreignKeys.length === 0 &&
-    table.uniqueConstraints.length === 0 &&
-    table.relationStorage === undefined
+  await requireControlDialect(driver).assertAuthentic(
+    producer,
+    driver,
+    scope,
+    catalog?.catalog
   );
-}
-
-async function hasExpectedSingletonCheck(
-  producer: AnyDriver,
-  driver: BoundMigrationDriver
-): Promise<boolean> {
-  if (driver.target.dialect === "sqlite") {
-    const result = await producer._executeRaw<{ sql: unknown }>(
-      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
-      [CONTROL_TABLES.state]
-    );
-    const sql = result.rows[0]?.sql;
-    return (
-      result.rows.length === 1 &&
-      typeof sql === "string" &&
-      isSqliteStateControlDefinition(CONTROL_TABLES.state, sql)
-    );
-  }
-  const result = await producer._executeRaw<{ definition: unknown }>(
-    `SELECT cc.CHECK_CLAUSE AS definition
-FROM information_schema.TABLE_CONSTRAINTS tc
-JOIN information_schema.CHECK_CONSTRAINTS cc
-  ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
-  AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
-WHERE tc.CONSTRAINT_SCHEMA = ?
-  AND tc.TABLE_NAME = ?
-  AND tc.CONSTRAINT_TYPE = 'CHECK'
-ORDER BY tc.CONSTRAINT_NAME`,
-    [driver.namespace, CONTROL_TABLES.state]
-  );
-  return (
-    result.rows.length === 1 &&
-    normalizeSingletonCheck(result.rows[0]?.definition) === "singleton=1"
-  );
-}
-
-function sqliteDefinitionBody(sql: string): string {
-  const body = sql.slice(sql.indexOf("("));
-  return body.replace(/[\s"`]/g, "").toLowerCase();
-}
-
-function normalizeSingletonCheck(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  return value
-    .replace(CHECK_PREFIX, "")
-    .replace(CHECK_FORMATTING, "")
-    .toLowerCase();
-}
-
-async function hasControlAttachments(
-  producer: AnyDriver,
-  driver: BoundMigrationDriver
-): Promise<boolean> {
-  const names = [CONTROL_TABLES.state, CONTROL_TABLES.log];
-  const result =
-    driver.target.dialect === "sqlite"
-      ? await producer._executeRaw<Record<string, unknown>>(
-          "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN (?, ?)) AS attached",
-          names
-        )
-      : await producer._executeRaw<Record<string, unknown>>(
-          "SELECT EXISTS (SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND EVENT_OBJECT_TABLE IN (?, ?)) AS attached",
-          [driver.namespace, ...names]
-        );
-  if (result.rows.length !== 1) {
-    throw invalidState("Control attachment probe must return 1 row");
-  }
-  const attached = readFlag(Object.values(result.rows[0]!)[0]);
-  if (attached !== undefined) return attached;
-  throw invalidState("Control attachment probe returned invalid flag");
 }
 
 async function isStateControlEmpty(
@@ -466,31 +147,11 @@ async function isStateControlEmpty(
     );
     return result.rows.length === 0;
   } catch (failure) {
-    throw unreadable(
+    throw unreadableControl(
       "Partial state control table cannot be proven empty",
       failure
     );
   }
-}
-
-/**
- * The refusal `message` for a control-table read that failed, or the failure
- * itself when it says nothing about the tables: the migration lock not taken
- * (the read may be the statement that reopens a command's locked transaction,
- * after a commit let the lock go), a lost connection or another retryable
- * failure, which the caller retries.
- */
-function unreadable(message: string, failure: unknown): unknown {
-  const transient =
-    isRetryableError(failure) ||
-    (failure instanceof MigrationError &&
-      failure.code === VibORMErrorCode.MIGRATION_LOCK_FAILED);
-  return transient
-    ? failure
-    : new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_STATE, {
-        cause: errorCause(failure),
-        meta: providerFacts(failure),
-      });
 }
 
 export async function isTableMissing(
@@ -501,38 +162,25 @@ export async function isTableMissing(
   const probe = tableExistsProbe(driver, tableName, true);
   const result = await producer._executeRaw<Record<string, unknown>>(
     probe.sql,
-    probeParameters(probe.parameters)
+    probe.parameters.map((parameter) => {
+      if (parameter.kind !== "string") {
+        throw new MigrationError(
+          "Control catalog probe parameters must be strings",
+          VibORMErrorCode.INTERNAL_ERROR
+        );
+      }
+      return parameter.value;
+    })
   );
   if (result.rows.length !== 1) {
-    throw invalidState("Control catalog probe must return 1 row");
+    throw invalidControlState("Control catalog probe must return 1 row");
   }
   return readFlag(Object.values(result.rows[0]!)[0]) !== true;
-}
-
-function probeParameters(
-  parameters: ReturnType<typeof tableExistsProbe>["parameters"]
-): unknown[] {
-  return parameters.map((parameter) => {
-    if (parameter.kind !== "string") {
-      throw new MigrationError(
-        "Control catalog probe parameters must be strings",
-        VibORMErrorCode.INTERNAL_ERROR
-      );
-    }
-    return parameter.value;
-  });
 }
 
 export interface MigrationControlRead {
   readonly presence: ControlPresence;
   readonly marker: MigrationMarkerV1 | null;
-  /**
-   * The ledger events, in causal order (`inCausalOrder`): every event, or
-   * with `{ ledger: "open" }` those of an unfinished attempt and the latest
-   * `failed` one (plan D5, new defect 6). Without a marker the history may
-   * only hold attempts that never reached a state, and all of it is read so
-   * `refuseIncompatibleHistory` can say so.
-   */
   readonly ledger: readonly LedgerEventV1[];
 }
 
@@ -556,17 +204,16 @@ export async function readControlState(
   driver: BoundMigrationDriver,
   { ledger: scope = "all" }: { readonly ledger?: "open" | "all" } = {}
 ): Promise<MigrationControlRead> {
-  const catalog = await postgresControlCatalog(producer, driver);
+  const dialect = requireControlDialect(driver);
+  const catalog = await dialect.inspectPresence(producer, driver);
   const presence = await inspectControlPresence(producer, driver, catalog);
   if (presence.kind !== "present") {
     return { presence, marker: null, ledger: [] };
   }
-  await assertControlTablesAuthentic(producer, driver, "pair", catalog);
+  await dialect.assertAuthentic(producer, driver, "pair", catalog.catalog);
   const markerResult = await producer._executeRaw<{ payload: unknown }>(
     `SELECT payload FROM ${qualifiedName(driver, CONTROL_TABLES.state)} WHERE singleton = 1`
   );
-  // Without a marker every event is read: `refuseIncompatibleHistory` judges
-  // the whole history then.
   const all = scope === "all" || markerResult.rows.length === 0;
   const ledgerResult = await producer._executeRaw<{ payload: unknown }>(
     ledgerSql(driver, all)
@@ -578,20 +225,12 @@ export async function readControlState(
   return { presence, marker, ledger };
 }
 
-/**
- * The ledger events a command reads, selected by their columns, which the
- * one writer (`appendLedger`) fills from the event it appends: every event,
- * or those of an unfinished attempt and the latest `failed` one (plan D5,
- * new defect 6).
- */
 function ledgerSql(driver: BoundMigrationDriver, all: boolean): string {
   const log = qualifiedName(driver, CONTROL_TABLES.log);
-  // Which attempts are open is `unfinishedAttempts`'s to read: a subquery here
-  // answers rows, not the list SQL's `IN` reads.
-  if (all || driver.target.dialect === "surrealql")
-    return `SELECT payload FROM ${log}`;
+  const dialect = requireControlDialect(driver);
+  if (all || dialect.readsAllLedger) return `SELECT payload FROM ${log}`;
   return `SELECT payload FROM ${log} WHERE ${openAttempt(log)}
-  OR event_id = (SELECT event_id FROM ${log} WHERE kind = 'failed' ORDER BY ${jsonField(driver.target.dialect, "startedAt")} DESC, event_id DESC LIMIT 1)`;
+  OR event_id = (SELECT event_id FROM ${log} WHERE kind = 'failed' ORDER BY ${dialect.jsonField("startedAt")} DESC, event_id DESC LIMIT 1)`;
 }
 
 /** The ledger rows of an unfinished attempt, as `unfinishedAttempts` reads them. */
@@ -612,38 +251,11 @@ export function markerUnmovedCondition(
   expected: MarkerIdentity | null
 ): { readonly sql: string; readonly params: unknown[] } {
   const log = qualifiedName(driver, CONTROL_TABLES.log);
-  const at = expected && markerAt(driver.target.dialect, 1, expected);
+  const at = expected && requireControlDialect(driver).markerMatch(1, expected);
   const marker = `EXISTS (SELECT 1 FROM ${qualifiedName(driver, CONTROL_TABLES.state)}${at ? ` WHERE singleton = 1 AND ${at.sql}` : ""})`;
   return {
     sql: `(${at ? "" : "NOT "}${marker} AND NOT EXISTS (SELECT 1 FROM ${log} WHERE ${openAttempt(log)}))`,
     params: at ? at.params : [],
-  };
-}
-
-/** What identifies a marker: `markerAt` matches it in SQL, `sameMarker` in JS. */
-export type MarkerIdentity = Pick<MigrationMarkerV1, "revision" | "pathHash">;
-
-/** The marker row is `expected`, bound from `$first` on. */
-function markerAt(
-  dialect: BoundMigrationDriver["target"]["dialect"],
-  first: number,
-  { revision, pathHash }: MarkerIdentity
-): { readonly sql: string; readonly params: unknown[] } {
-  const slot = placeholder(dialect, first);
-  if (dialect === "surrealql")
-    return {
-      sql: `encoding::json::decode(payload).revision = ${slot} AND encoding::json::decode(payload).pathHash = ${placeholder(dialect, first + 1)}`,
-      params: [revision, pathHash],
-    };
-  const revisionMatch =
-    dialect === "postgresql"
-      ? `(payload::json->>'revision')::bigint = ${slot}`
-      : dialect === "mysql"
-        ? `CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.revision')) AS UNSIGNED) = ${slot}`
-        : `CAST(json_extract(payload, '$.revision') AS INTEGER) = ${slot}`;
-  return {
-    sql: `${revisionMatch} AND ${jsonField(dialect, "pathHash")} = ${placeholder(dialect, first + 1)}`,
-    params: [revision, pathHash],
   };
 }
 
@@ -670,56 +282,90 @@ function decodeControlRows(
 /**
  * Plan D5: what a PostgreSQL no-op decides on, in two statements: the control
  * tables' definition, then the marker, the open attempts and the catalog
- * digest, read together and so in one snapshot, provided `lockFree` (the
- * migration lock taken and released at once) holds. Without a marker there is
- * no no-op to prove, so the ledger is never read whole here. `undefined`
- * unless both control tables are present, so no statement here names a table
- * that is not there, and while another command holds the lock; a pair that is
- * not exactly VibORM's is refused. The digest hashes partial-index predicates
- * as the server deparses them, for comparison with those recorded beside the
- * marker.
+ * digest (or live snapshot bundle on the runtime driver), read together in one
+ * snapshot provided `lockFree` holds.
  */
 export async function readPostgresDecision(
   producer: AnyDriver,
   driver: BoundMigrationDriver,
-  lockFree: string
+  lockFree: string,
+  targetStateId?: Sha256
 ): Promise<
   | {
       readonly marker: MigrationMarkerV1 | null;
       readonly predicates: readonly MarkerIndexPredicateV1[];
       readonly ledger: readonly LedgerEventV1[];
       readonly digest: Sha256 | undefined;
+      readonly liveSnapshot?: SchemaSnapshot | undefined;
     }
   | undefined
 > {
-  const catalog = await readPostgresControlCatalog(producer, driver);
-  if (!(catalog.state && catalog.log)) return;
-  assertPostgresControlAuthentic(catalog, "pair");
-  // Only PostgreSQL reads a decision in one statement: its driver owns this.
-  const digest = driver.catalogDigestQuery!(CONTROL_TABLES, true);
+  const dialect = requireControlDialect(driver);
+  const catalog = await dialect.readCatalog?.(producer, driver);
+  if (!(catalog?.statePresent && catalog.logPresent)) return;
+  await dialect.assertAuthentic(producer, driver, "pair", catalog.catalog);
+  const stateTable = qualifiedName(driver, CONTROL_TABLES.state);
+  const logTable = qualifiedName(driver, CONTROL_TABLES.log);
+  const digest = driver.catalogDigestQuery?.(CONTROL_TABLES, true);
+  const snap = digest ? undefined : driver.decisionSnapshotQuery?.();
+  const payloadQuery = digest ?? snap;
+  if (!payloadQuery) return;
+  const rawExpr = `(${payloadQuery.sql})`;
+  const payloadExpr =
+    targetStateId === undefined
+      ? rawExpr
+      : `(CASE WHEN (SELECT payload::json->>'stateId' FROM ${stateTable} WHERE singleton = 1) = $${payloadQuery.parameters.length + 1}::text AND NOT EXISTS (SELECT 1 FROM ${logTable} WHERE ${openAttempt(logTable)}) THEN ${rawExpr} END)`;
+  const params =
+    targetStateId === undefined
+      ? payloadQuery.parameters
+      : [...payloadQuery.parameters, targetStateId];
   const { rows } = await producer._executeRaw<{
     marker: unknown;
     ledger: unknown;
     digest: unknown;
   }>(
-    `SELECT (SELECT json_agg(json_build_object('payload', marker.payload)) FROM (SELECT payload FROM ${qualifiedName(driver, CONTROL_TABLES.state)} WHERE singleton = 1) marker)::text AS marker,
+    `SELECT (SELECT json_agg(json_build_object('payload', marker.payload)) FROM (SELECT payload FROM ${stateTable} WHERE singleton = 1) marker)::text AS marker,
   (SELECT json_agg(json_build_object('payload', ledger.payload)) FROM (${ledgerSql(driver, false)}) ledger)::text AS ledger,
-  (${digest.sql}) AS digest WHERE ${lockFree}`,
-    digest.parameters
+  ${payloadExpr} AS digest WHERE ${lockFree}`,
+    params
   );
   if (rows.length === 0) return;
-  return {
-    ...decodeControlRows(
-      readPayloadRows(rows[0]?.marker),
-      readPayloadRows(rows[0]?.ledger)
-    ),
-    digest: isSha256(rows[0]?.digest) ? rows[0].digest : undefined,
-  };
+  const decoded = decodeControlRows(
+    readPayloadRows(rows[0]?.marker),
+    readPayloadRows(rows[0]?.ledger)
+  );
+  if (digest) {
+    return {
+      ...decoded,
+      digest: isSha256(rows[0]?.digest) ? rows[0].digest : undefined,
+    };
+  }
+  const rawSnap = snap?.parse(rows[0]?.digest);
+  let liveSnapshot: SchemaSnapshot | undefined;
+  if (rawSnap !== undefined) {
+    try {
+      liveSnapshot = withoutControlTables(
+        selectManagedSnapshot(rawSnap, driver.target)
+      );
+    } catch {
+      liveSnapshot = undefined;
+    }
+  }
+  return { ...decoded, digest: undefined, liveSnapshot };
+}
+
+function readJsonOrNull(value: unknown): unknown {
+  if (typeof value !== "string") return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
 }
 
 /** The `{ payload }` rows a JSON aggregate carries; none for SQL NULL. */
 function readPayloadRows(value: unknown): { readonly payload: unknown }[] {
-  const rows: unknown = readCatalogJson(value);
+  const rows: unknown = readJsonOrNull(value);
   return Array.isArray(rows)
     ? rows.flatMap((row: unknown) =>
         isRecord(row) ? [{ payload: row.payload }] : []
@@ -727,16 +373,7 @@ function readPayloadRows(value: unknown): { readonly payload: unknown }[] {
     : [];
 }
 
-/**
- * The ledger in causal order (new defect 6). Without a sequence column the
- * clock is the order, and it ties: one millisecond can hold a whole
- * transactional group, or one attempt's close and the next one's start. The
- * events of one instant come attempt by attempt — the one opened earliest
- * first, then along the state chain (an attempt leaving the state another one
- * arrives at follows it), then by attempt id — and inside an attempt as it
- * ran: it opens, confirms steps, then closes. Only a cycle of attempts within
- * one millisecond (up, down, up) falls back to attempt ids.
- */
+/** The ledger in causal order (new defect 6). */
 function inCausalOrder(events: readonly LedgerEventV1[]): LedgerEventV1[] {
   const opened = new Map<Sha256, string>();
   for (const { attemptId, startedAt } of events) {
@@ -811,165 +448,6 @@ function causalRank(event: LedgerEventV1): number {
   return CLOSING_KINDS.has(event.kind) ? 2 : 1;
 }
 
-/** The text of one top-level field of a JSON payload, per dialect. */
-function jsonField(
-  dialect: BoundMigrationDriver["target"]["dialect"],
-  field: string
-): string {
-  if (dialect === "postgresql") return `payload::json->>'${field}'`;
-  if (dialect === "mysql") {
-    return `JSON_UNQUOTE(JSON_EXTRACT(payload, '$.${field}'))`;
-  }
-  return `json_extract(payload, '$.${field}')`;
-}
-
-/** One control table as the PostgreSQL catalog read reports it. */
-interface PostgresControlTable {
-  readonly kind: unknown;
-  readonly partition: unknown;
-  readonly columns: unknown;
-  readonly constraints: unknown;
-  readonly indexes: unknown;
-  readonly executable: unknown;
-}
-
-interface PostgresControlCatalog {
-  readonly state: PostgresControlTable | undefined;
-  readonly log: PostgresControlTable | undefined;
-}
-
-/**
- * Both control tables' definitions in one statement (plan D5): the columns,
- * the constraints but PostgreSQL 18's catalogued NOT NULLs, how many indexes,
- * and whether a trigger, rule, policy or row security is attached. It reads
- * these two relations only, so no managed table's state — an INVALID index
- * among them (plan S7) — can make the control plane unreadable.
- */
-const POSTGRES_CONTROL_CATALOG = `SELECT control.position,c.relkind::text AS kind,c.relispartition AS partition,(SELECT json_agg(json_build_array(a.attname::text,pg_catalog.format_type(a.atttypid,a.atttypmod),a.attnotnull,a.atthasdef,a.attidentity::text,a.attgenerated::text) ORDER BY a.attnum) FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)::text AS columns,(SELECT json_agg(json_build_array(k.contype::text,k.conname::text,pg_catalog.pg_get_constraintdef(k.oid,true)) ORDER BY k.conname) FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype <> 'n')::text AS constraints,(SELECT count(*) FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid)::text AS indexes,(EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal) OR EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid AND w.rulename <> '_RETURN') OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid) OR c.relrowsecurity OR c.relforcerowsecurity) AS executable FROM (VALUES (1,$2::text),(2,$3::text)) AS control(position,name) LEFT JOIN pg_catalog.pg_class c ON c.relname = control.name AND c.relkind IN ('r','p') AND c.relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1::text) ORDER BY control.position`;
-
-/** {@link readPostgresControlCatalog} on PostgreSQL; nothing elsewhere. */
-function postgresControlCatalog(
-  producer: AnyDriver,
-  driver: BoundMigrationDriver
-): Promise<PostgresControlCatalog | undefined> {
-  return driver.target.dialect === "postgresql"
-    ? readPostgresControlCatalog(producer, driver)
-    : Promise.resolve(undefined);
-}
-
-async function readPostgresControlCatalog(
-  producer: AnyDriver,
-  driver: BoundMigrationDriver
-): Promise<PostgresControlCatalog> {
-  let rows: readonly Record<string, unknown>[];
-  try {
-    ({ rows } = await producer._executeRaw<Record<string, unknown>>(
-      POSTGRES_CONTROL_CATALOG,
-      [boundNamespace(driver), CONTROL_TABLES.state, CONTROL_TABLES.log]
-    ));
-  } catch (failure) {
-    throwIfCatalogRefusal("control catalog", failure);
-    throw unreadable(unauth("pair", "unreadable"), failure);
-  }
-  if (rows.length !== 2) {
-    throw invalidState("Control catalog read must return 2 rows");
-  }
-  return {
-    state: presentControlTable(rows[0]),
-    log: presentControlTable(rows[1]),
-  };
-}
-
-function presentControlTable(row: unknown): PostgresControlTable | undefined {
-  if (!isRecord(row) || row.kind === null || row.kind === undefined) return;
-  const { kind, partition, columns, constraints, indexes, executable } = row;
-  return { kind, partition, columns, constraints, indexes, executable };
-}
-
-function assertPostgresControlAuthentic(
-  { state, log }: PostgresControlCatalog,
-  scope: "pair" | "state"
-): void {
-  const pair = scope === "pair";
-  if (
-    !(
-      state &&
-      hasPostgresShape(state, "state") &&
-      (!pair || (log && hasPostgresShape(log, "log")))
-    )
-  )
-    throw invalidState(unauth(scope, "unexpected"));
-  if (
-    readFlag(state.executable) !== false ||
-    (pair && readFlag(log?.executable) !== false)
-  )
-    throw invalidState(unauth(scope, "attached"));
-}
-
-/**
- * The exact definition VibORM creates: an ordinary table of NOT NULL columns
- * with no default, identity or generation, its primary key, the state
- * table's one `singleton = 1` CHECK, and no other constraint or index.
- */
-function hasPostgresShape(
-  table: PostgresControlTable,
-  kind: ControlTable
-): boolean {
-  const columns = controlColumns("postgresql", kind);
-  const constraints = readCatalogRows(table.constraints);
-  if (constraints === undefined) return false;
-  const checks = constraints.filter((constraint) => constraint[0] === "c");
-  const keys = constraints.filter((constraint) => constraint[0] === "p");
-  return (
-    table.kind === "r" &&
-    readFlag(table.partition) === false &&
-    String(table.indexes) === "1" &&
-    canonicalizeJsonText(readCatalogJson(table.columns)) ===
-      canonicalizeJsonText(
-        columns.map(([name, type]) => [
-          name,
-          type.toLowerCase(),
-          true,
-          false,
-          "",
-          "",
-        ])
-      ) &&
-    constraints.length === keys.length + checks.length &&
-    keys.length === 1 &&
-    keys[0]?.[1] === `${CONTROL_TABLES[kind]}_pkey` &&
-    keys[0]?.[2] === `PRIMARY KEY (${columns[0]![0]})` &&
-    checks.length === (kind === "state" ? 1 : 0) &&
-    checks.every((check) => normalizeSingletonCheck(check[2]) === "singleton=1")
-  );
-}
-
-/** A JSON column of the catalog read, or `null` when it is not JSON text. */
-function readCatalogJson(value: unknown): unknown {
-  if (typeof value !== "string") return null;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return null;
-  }
-}
-
-/** A JSON array of arrays (no rows: SQL NULL), or `undefined`. */
-function readCatalogRows(
-  value: unknown
-): readonly (readonly unknown[])[] | undefined {
-  if (value === null) return [];
-  const rows: unknown = readCatalogJson(value);
-  if (!Array.isArray(rows)) return undefined;
-  const checked: (readonly unknown[])[] = [];
-  for (const row of rows) {
-    const entry: unknown = row;
-    if (!Array.isArray(entry)) return undefined;
-    checked.push(entry);
-  }
-  return checked;
-}
-
 /**
  * Creates the pair, or completes the one a failed bootstrap left, under the
  * migration lock: no other command bootstraps between the presence read and
@@ -979,28 +457,28 @@ export async function ensureControlTables(
   producer: AnyDriver,
   driver: BoundMigrationDriver
 ): Promise<void> {
-  const catalog = await postgresControlCatalog(producer, driver);
+  const dialect = requireControlDialect(driver);
+  const catalog = await dialect.inspectPresence(producer, driver);
   const presence = await inspectControlPresence(producer, driver, catalog);
   if (presence.kind === "present") {
-    await assertControlTablesAuthentic(producer, driver, "pair", catalog);
+    await dialect.assertAuthentic(producer, driver, "pair", catalog.catalog);
     return;
   }
   if (presence.kind === "missing-table") refusePartialControl(presence);
   else {
     await producer._executeRaw(
-      `${driver.target.dialect === "surrealql" ? "REMOVE TABLE" : "DROP TABLE"} ${qualifiedName(driver, CONTROL_TABLES.state)}`
+      `${dialect.dropTableVerb ?? "DROP TABLE"} ${qualifiedName(driver, CONTROL_TABLES.state)}`
     );
   }
   const sql = createControlTableSQL(driver);
   await producer._executeRaw(sql.state);
   await producer._executeRaw(sql.log);
-  await assertControlTablesAuthentic(producer, driver);
+  await dialect.assertAuthentic(producer, driver, "pair");
 }
 
 /**
  * Moves the marker. `predicates`, recorded beside it, are the partial-index
- * predicates of `next`'s snapshot as PostgreSQL deparsed them; a marker
- * without them proves its no-op under the lock.
+ * predicates of `next`'s snapshot as PostgreSQL deparsed them.
  */
 export async function casMarker(
   producer: AnyDriver,
@@ -1041,8 +519,7 @@ export async function casMarker(
 
 /**
  * The statement {@link casMarker} sends: the first marker's INSERT, or the
- * UPDATE that matches only the `expected` marker. One request (plan D7)
- * sends it after asserting that marker under its lock.
+ * UPDATE that matches only the `expected` marker.
  */
 export function markerWrite(
   driver: BoundMigrationDriver,
@@ -1054,15 +531,15 @@ export function markerWrite(
   const payload = canonicalizeJsonText(
     predicates.length > 0 ? { ...next, predicates } : next
   );
-  const dialect = driver.target.dialect;
-  const at = expected && markerAt(dialect, 2, expected);
+  const dialect = requireControlDialect(driver);
+  const at = expected && dialect.markerMatch(2, expected);
   return at
     ? {
-        sql: `UPDATE ${table} SET payload = ${placeholder(dialect, 1)} WHERE singleton = 1 AND ${at.sql}`,
+        sql: `UPDATE ${table} SET payload = ${dialect.placeholder(1)} WHERE singleton = 1 AND ${at.sql}`,
         params: [payload, ...at.params],
       }
     : {
-        sql: `INSERT INTO ${table} (singleton, payload) VALUES (1, ${placeholder(dialect, 1)})`,
+        sql: `INSERT INTO ${table} (singleton, payload) VALUES (1, ${dialect.placeholder(1)})`,
         params: [payload],
       };
 }
@@ -1074,11 +551,12 @@ export async function appendLedger(
   ...events: readonly LedgerEventV1[]
 ): Promise<void> {
   const table = qualifiedName(driver, CONTROL_TABLES.log);
-  const dialect = driver.target.dialect;
+  const dialect = requireControlDialect(driver);
   const rows = events.map((_, index) =>
-    [1, 2, 3, 4].map((column) => placeholder(dialect, index * 4 + column))
+    [1, 2, 3, 4].map((column) => dialect.placeholder(index * 4 + column))
   );
-  await producer._executeRaw(
+  await runLedgerInsert(
+    producer,
     `INSERT INTO ${table} (event_id, attempt_id, kind, payload) VALUES ${rows.map((row) => `(${row.join(", ")})`).join(", ")}`,
     events.flatMap((event) => [
       event.eventId,
@@ -1087,6 +565,42 @@ export async function appendLedger(
       canonicalizeJsonText(event),
     ])
   );
+}
+
+/**
+ * Atomically verifies a PostgreSQL boolean check and appends a single ledger
+ * event in one round-trip. Returns `true` if the check held and the row was
+ * inserted, `false` otherwise.
+ */
+export async function appendLedgerIfCheckHolds(
+  producer: AnyDriver,
+  driver: BoundMigrationDriver,
+  event: LedgerEventV1,
+  checkSql: string,
+  checkParams: readonly unknown[]
+): Promise<boolean> {
+  const table = qualifiedName(driver, CONTROL_TABLES.log);
+  const base = checkParams.length;
+  const result = await runLedgerInsert(
+    producer,
+    `INSERT INTO ${table} (event_id, attempt_id, kind, payload) SELECT $${base + 1}::text, $${base + 2}::text, $${base + 3}::text, $${base + 4}::text WHERE ${checkSql}`,
+    [
+      ...checkParams,
+      event.eventId,
+      event.attemptId,
+      event.kind,
+      canonicalizeJsonText(event),
+    ]
+  );
+  return result.rowCount === 1;
+}
+
+function runLedgerInsert(
+  producer: AnyDriver,
+  sql: string,
+  params: unknown[]
+): Promise<{ readonly rowCount: number }> {
+  return producer._executeRaw(sql, params);
 }
 
 export function markerFromPath(
@@ -1129,7 +643,6 @@ export function ledgerEvent({
   return { ...event, eventId: eventIdFor(event) };
 }
 
-/** The fields every event of one attempt carries. */
 type AttemptSeed = Pick<
   LedgerEventV1,
   | "estateHash"
@@ -1154,7 +667,6 @@ export function attemptIdFor(seed: AttemptSeed): Sha256 {
   }).eventId;
 }
 
-/** The builder of one attempt's ledger events. */
 export interface AttemptEvents {
   readonly attemptId: Sha256;
   event(
@@ -1168,11 +680,6 @@ export interface AttemptEvents {
   ): LedgerEventV1;
 }
 
-/**
- * One attempt's events: each carries `seed` (and a reset plan, when it has
- * one) and `attemptId`, by default the id of the attempt's own `started`
- * event. An opening kind leaves its event unfinished.
- */
 export function attemptEvents(
   seed: AttemptSeed & Pick<LedgerEventV1, "resetPlan">,
   attemptId: Sha256 = attemptIdFor(seed)

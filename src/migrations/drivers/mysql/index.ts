@@ -12,7 +12,6 @@ import type { IdDomain } from "@validation/primitives/id-codec";
 
 import type { Scalar, ScalarState } from "@schema/scalars";
 import { type Sql, sql } from "@sql";
-import type { AnyDriver } from "../../../drivers/driver";
 import {
   MigrationError,
   UnsupportedOperationError,
@@ -86,10 +85,7 @@ import {
   AUTO_VIEW_PENDING_HASH,
   autoViewObjects,
   declaredViewSql,
-  type LiveRelation,
-  refuseRelationCollision,
   viewMarker,
-  viewRelationNames,
 } from "../../view";
 import type {
   AddColumnOperation,
@@ -116,30 +112,33 @@ import type {
   SqlViewWriter,
 } from "../base";
 import { SqlMigrationDriver } from "../sql";
-import {
-  getMySQLType,
-  MYSQL_TYPE_DEFAULTS,
-  mysqlEnumType,
-} from "../type-mapping";
 import type { MigrationCapabilities } from "../types";
 import { type CatalogReader, resolveCatalogNamespace } from "./catalog";
-import { planInterruptedMySQLDecimalRecovery } from "./decimal-recovery";
+import { mysqlControlDialect } from "./control";
 import { introspect as introspectMySQL } from "./introspect";
 import {
   mysqlAcquireLockStatement,
   mysqlLockAnswer,
   mysqlReleaseLockStatement,
   mysqlSelectTargetStatement,
-  proveMySQLExactValueSession,
 } from "./pinned-session";
-
-/**
- * The engine and collation every table VibORM creates is spelled with; its
- * columns write none, so each character column carries the table's. The
- * declaration an adoption is proven against states both.
- */
-const MYSQL_TABLE_ENGINE = "InnoDB";
-const MYSQL_TABLE_COLLATION = "utf8mb4_0900_bin";
+import {
+  MYSQL_CAPABILITIES,
+  MYSQL_LOCK_TIMEOUT_SECONDS,
+  MYSQL_TABLE_COLLATION,
+  MYSQL_TABLE_ENGINE,
+  mysqlAdoptionHazards,
+  mysqlPreflightSchemaRequirements,
+  mysqlProveSession,
+  mysqlRequireLockScope,
+  mysqlUnboundProgramPreamble,
+} from "./runtime";
+import { runSequentialProgram } from "./sequential-program";
+import {
+  getMySQLType,
+  MYSQL_TYPE_DEFAULTS,
+  mysqlEnumType,
+} from "./type-mapping";
 
 const MYSQL_POINT_ATTRIBUTE_START = MYSQL_TYPE_DEFAULTS.point.indexOf(" ");
 const MYSQL_POINT_BASE_TYPE = MYSQL_TYPE_DEFAULTS.point.slice(
@@ -149,14 +148,6 @@ const MYSQL_POINT_BASE_TYPE = MYSQL_TYPE_DEFAULTS.point.slice(
 const MYSQL_POINT_SRID_ATTRIBUTE = MYSQL_TYPE_DEFAULTS.point.slice(
   MYSQL_POINT_ATTRIBUTE_START + 1
 );
-
-/**
- * `GET_LOCK`'s wait bound. A migration command that cannot take the lock within
- * this window reports `MIGRATION_LOCK_FAILED` instead of waiting forever;
- * PostgreSQL's `pg_advisory_lock` blocks by contrast, which is its own
- * documented behaviour.
- */
-const MIGRATION_LOCK_TIMEOUT_SECONDS = 30;
 
 /**
  * The storage classes MySQL refuses a literal `DEFAULT` on. Its own error names
@@ -525,15 +516,9 @@ export class MySQLMigrationDriver
       : super.dropAutoViewObject(object, context);
   }
 
-  readonly capabilities: MigrationCapabilities = {
-    supportsNativeEnums: true, // MySQL has inline ENUM type
-    supportsAddEnumValueInTransaction: false, // MODIFY COLUMN is DDL and causes implicit commit
-    supportsIndexTypes: ["btree", "fulltext", "spatial"], // InnoDB does not support user-defined HASH indexes
-    supportsNativeArrays: false, // Use JSON instead
-    supportsAddForeignKeyViaAlter: true, // ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY
-    // `information_schema` reports the declared `CONSTRAINT_NAME`.
-    introspectionReadsConstraintNames: true,
-  };
+  readonly capabilities: MigrationCapabilities = MYSQL_CAPABILITIES;
+  override readonly controlDialect = mysqlControlDialect;
+  override readonly runSequentialProgram = runSequentialProgram;
 
   override getIrreversibleRollbackReason(
     operation: DiffOperation
@@ -567,44 +552,11 @@ export class MySQLMigrationDriver
    * connection, so an ambient default database — a pooled session, a proxy, a
    * URL path nobody re-read — can never decide which estate is introspected.
    */
-  override async preflightSchemaRequirements(
+  override preflightSchemaRequirements(
     snapshots: readonly SchemaSnapshot[],
     executeRaw: CatalogReader
   ): Promise<boolean> {
-    const names = new Set(
-      snapshots.flatMap((snapshot) => [
-        ...snapshot.tables.map((table) => table.name),
-        ...(snapshot.views ?? []).flatMap(viewRelationNames),
-      ])
-    );
-    if (names.size === 0) return false;
-    const namespace = await resolveCatalogNamespace(executeRaw, this.namespace);
-    const relations = await executeRaw<{
-      TABLE_NAME: string;
-      TABLE_TYPE: string;
-      VIEW_DEFINITION: string | null;
-      TABLE_COMMENT: string | null;
-    }>(
-      "SELECT t.TABLE_NAME, t.TABLE_TYPE, v.VIEW_DEFINITION, t.TABLE_COMMENT FROM information_schema.TABLES t LEFT JOIN information_schema.VIEWS v ON v.TABLE_SCHEMA = t.TABLE_SCHEMA AND v.TABLE_NAME = t.TABLE_NAME WHERE t.TABLE_SCHEMA = ?",
-      [namespace]
-    );
-    refuseRelationCollision(
-      "MySQL",
-      snapshots,
-      relations.rows.flatMap((row): LiveRelation[] =>
-        names.has(row.TABLE_NAME)
-          ? [
-              {
-                name: row.TABLE_NAME,
-                kind: row.TABLE_TYPE === "VIEW" ? "view" : "table",
-                definition: row.VIEW_DEFINITION,
-                comment: row.TABLE_COMMENT ?? undefined,
-              },
-            ]
-          : []
-      )
-    );
-    return false;
+    return mysqlPreflightSchemaRequirements(this, snapshots, executeRaw);
   }
 
   introspect(executeRaw: CatalogReader): Promise<SchemaSnapshot> {
@@ -615,51 +567,11 @@ export class MySQLMigrationDriver
    * A trigger, a CHECK, an engine other than InnoDB, and a table or column
    * collation other than the one VibORM's CREATE TABLE writes.
    */
-  override async adoptionHazards(
+  override adoptionHazards(
     tables: readonly string[],
     executeRaw: CatalogReader
   ): Promise<readonly AdoptionHazard[]> {
-    if (tables.length === 0) return [];
-    const namespace = await resolveCatalogNamespace(executeRaw, this.namespace);
-    const hazards: AdoptionHazard[] = [];
-    for (const table of tables) {
-      const scope = [namespace, table];
-      const [shape] = (
-        await executeRaw<{
-          ENGINE: string | null;
-          TABLE_COLLATION: string | null;
-        }>(
-          "SELECT ENGINE, TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-          scope
-        )
-      ).rows;
-      const triggers = await executeRaw<{ name: string }>(
-        "SELECT TRIGGER_NAME AS name FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ? ORDER BY TRIGGER_NAME",
-        scope
-      );
-      const checks = await executeRaw<{ name: string }>(
-        "SELECT CONSTRAINT_NAME AS name FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_TYPE = 'CHECK' ORDER BY CONSTRAINT_NAME",
-        scope
-      );
-      const collated = await executeRaw<{ name: string }>(
-        "SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLLATION_NAME IS NOT NULL AND COLLATION_NAME <> ? ORDER BY ORDINAL_POSITION",
-        [...scope, MYSQL_TABLE_COLLATION]
-      );
-      const features = [
-        ...triggers.rows.map(({ name }) => `trigger "${name}"`),
-        ...checks.rows.map(({ name }) => `CHECK constraint "${name}"`),
-        ...(shape?.ENGINE && shape.ENGINE !== MYSQL_TABLE_ENGINE
-          ? [`ENGINE=${shape.ENGINE}`]
-          : []),
-        ...(shape?.TABLE_COLLATION &&
-        shape.TABLE_COLLATION !== MYSQL_TABLE_COLLATION
-          ? [`the table collation ${shape.TABLE_COLLATION}`]
-          : []),
-        ...collated.rows.map(({ name }) => `a collation on column "${name}"`),
-      ];
-      hazards.push(...features.map((feature) => ({ table, feature })));
-    }
-    return hazards;
+    return mysqlAdoptionHazards(this, tables, executeRaw);
   }
 
   // ===========================================================================
@@ -1624,14 +1536,14 @@ export class MySQLMigrationDriver
    */
   generateAcquireLock(_lockId: number): string | null {
     return mysqlAcquireLockStatement(
-      this.requireLockScope(),
-      MIGRATION_LOCK_TIMEOUT_SECONDS,
+      mysqlRequireLockScope(this),
+      MYSQL_LOCK_TIMEOUT_SECONDS,
       (value) => this.escapeValue(value)
     );
   }
 
   generateReleaseLock(_lockId: number): string | null {
-    return mysqlReleaseLockStatement(this.requireLockScope(), (value) =>
+    return mysqlReleaseLockStatement(mysqlRequireLockScope(this), (value) =>
       this.escapeValue(value)
     );
   }
@@ -1670,67 +1582,19 @@ export class MySQLMigrationDriver
    * sequential program (after apply has read its journal), empty for later
    * ones, and left untaken when the plan's own proof fails.
    */
-  override async proveSession(read: CatalogRead): Promise<this> {
-    await proveMySQLExactValueSession(
-      read,
-      `database "${this.namespace ?? "(unbound)"}"`
-    );
-    const namespace = this.requireLockScope();
-    let taken = false;
-    let planned: Promise<readonly string[]> | undefined;
-    const command: this = Object.create(this);
-    Object.defineProperty(command, "programPreamble", {
-      value: async (producer: AnyDriver): Promise<readonly string[]> => {
-        if (taken) return [];
-        if (planned !== undefined) {
-          await planned;
-          return [];
-        }
-        planned = planInterruptedMySQLDecimalRecovery(
-          (sql, params) => producer._executeRaw(sql, params),
-          namespace,
-          (name) => this.escapeIdentifier(name)
-        );
-        try {
-          const statements = await planned;
-          taken = true;
-          return statements;
-        } catch (error) {
-          planned = undefined;
-          throw error;
-        }
-      },
-    });
-    Object.freeze(command);
-    return command;
+  override proveSession(read: CatalogRead): Promise<this> {
+    return mysqlProveSession(this, read);
   }
 
   /** A program no locked command bound has no recovery scope to run under. */
   override programPreamble(): Promise<readonly string[]> {
-    return Promise.reject(
-      new MigrationError(
-        "MySQL sequential program is not bound to a locked command's recovery scope.",
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { dialect: "mysql", type: "unbound-migration-command" } }
-      )
-    );
-  }
-
-  private requireLockScope(): string {
-    if (this.namespace === undefined) {
-      throw new MigrationError(
-        "MySQL migration driver is not bound to a database; configure namespace or database.",
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { dialect: "mysql", type: "unbound-database" } }
-      );
-    }
-    return this.namespace;
+    return mysqlUnboundProgramPreamble();
   }
 
   generateInventoryTables(): { sql: string; params: unknown[] } {
     return {
       sql: "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
-      params: [this.requireLockScope()],
+      params: [mysqlRequireLockScope(this)],
     };
   }
 
