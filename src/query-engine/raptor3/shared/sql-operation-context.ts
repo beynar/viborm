@@ -507,50 +507,6 @@ export class SqlOperationContext {
       },
     ])} ${answer}`;
   }
-
-  /**
-   * Several pure inserts (e.g. a nested create) and their optional root
-   * projection folded into one atomic data-modifying CTE statement on
-   * PostgreSQL-class adapters.
-   */
-  answeringInserts(
-    entries: readonly {
-      readonly model: AnyModel;
-      readonly statement: Sql;
-      readonly cte: string;
-      readonly read: boolean;
-    }[],
-    root?: {
-      readonly model: AnyModel;
-      readonly cte: string;
-      readonly projection: PreparedProjection;
-    }
-  ): Sql {
-    const a = this.driver.adapter;
-    const defs = entries.map((entry) => ({
-      name: entry.cte,
-      query: sql`${entry.statement} ${a.mutations.returning(
-        entry.read ? sql.raw("*") : sql.raw("1")
-      )}`,
-    }));
-    if (root === undefined) {
-      return sql`${a.cte.with(defs)} ${a.clauses.select(sql.raw("1"))}`;
-    }
-    const sources = new Map<AnyModel, string>();
-    for (const entry of entries) sources.set(entry.model, entry.cte);
-    let answer = this.queries.withCteSources(
-      sources,
-      () =>
-        this.queries.select(root.model, {}, undefined, {
-          projection: root.projection,
-          source: root.cte,
-          unique: true,
-        }).sql
-    );
-    if (a.cte.opens(answer))
-      answer = throughDerived(a, answer, MUTATION_ANSWER);
-    return sql`${a.cte.with(defs)} ${answer}`;
-  }
 }
 
 /** A read's value; the error of a required row that is not there. */

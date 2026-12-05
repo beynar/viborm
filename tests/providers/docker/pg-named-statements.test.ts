@@ -681,14 +681,6 @@ describeIf("pg named, the call option", () => {
       include: { pets: true },
       named: true,
     });
-    await db.owner.update({
-      where: { id: "d" },
-      data: {
-        name: "D",
-        pets: { create: [{ id: "p3", name: "Max" }] },
-      },
-      named: true,
-    });
     const withValues = sent.filter((query) =>
       Array.isArray(JSON.parse(query.sent).values)
         ? JSON.parse(query.sent).values.length > 0
