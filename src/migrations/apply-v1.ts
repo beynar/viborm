@@ -798,14 +798,17 @@ async function applyGroupBatch(
  */
 function requireBatchDigest(
   command: BoundMigrationDriver
-): NonNullable<BoundMigrationDriver["catalogDigestQuery"]> {
+): asserts command is BoundMigrationDriver & {
+  readonly catalogDigestQuery: NonNullable<
+    BoundMigrationDriver["catalogDigestQuery"]
+  >;
+} {
   if (!command.catalogDigestQuery) {
     throw new MigrationError(
       'Stateless batch drivers require the full "viborm/migrations/postgres" entrypoint (catalogDigestQuery is not included in the runtime-only driver).',
       VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
     );
   }
-  return command.catalogDigestQuery.bind(command);
 }
 
 function assertDigest(
@@ -813,7 +816,8 @@ function assertDigest(
   command: BoundMigrationDriver,
   snapshot: SchemaSnapshot
 ): void {
-  const digest = requireBatchDigest(command)(CONTROL_TABLES);
+  requireBatchDigest(command);
+  const digest = command.catalogDigestQuery(CONTROL_TABLES);
   batch.assert(
     `(${digest.sql}) IS NOT NULL`,
     digest.parameters,
