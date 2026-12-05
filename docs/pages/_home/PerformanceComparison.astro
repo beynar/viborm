@@ -4,64 +4,64 @@ import Icon from "blume/components/Icon.astro";
 const benchmarks = [
   {
     api: "findUnique({ where: { id } })",
-    drizzle: "74 µs",
+    drizzle: "79 µs",
     icon: "search",
     name: "Point lookup (1 row)",
-    prisma: "79 µs",
-    raw: "50 µs",
-    viborm: "62 µs",
-    vibormNamed: "50 µs",
+    prisma: "86 µs",
+    raw: "51 µs",
+    viborm: "66 µs",
+    vibormNamed: "55 µs",
   },
   {
     api: "findMany({ where, orderBy, take: 20 })",
     drizzle: "115 µs",
     icon: "list-filter",
     name: "Filtered page (20 rows)",
-    prisma: "119 µs",
-    raw: "79 µs",
-    viborm: "104 µs",
-    vibormNamed: "97 µs",
+    prisma: "126 µs",
+    raw: "83 µs",
+    viborm: "99 µs",
+    vibormNamed: "94 µs",
   },
   {
     api: "include: { posts: { orderBy } }",
-    drizzle: "906 µs",
+    drizzle: "1.15 ms",
     icon: "network",
     name: "1:N relation (20 users + 100 posts)",
-    prisma: "864 µs",
-    raw: "333 µs",
-    viborm: "324 µs",
-    vibormNamed: "297 µs",
+    prisma: "1.10 ms",
+    raw: "336 µs",
+    viborm: "339 µs",
+    vibormNamed: "310 µs",
   },
   {
     api: "include: { author: { include: { posts } } }",
-    drizzle: "18.12 ms",
+    drizzle: "18.09 ms",
     icon: "git-branch",
     name: "2-level nested relation (20 posts)",
-    prisma: "1.62 ms",
-    raw: "1.11 ms",
-    viborm: "641 µs",
-    vibormNamed: "641 µs",
+    prisma: "1.45 ms",
+    raw: "1.13 ms",
+    viborm: "658 µs",
+    vibormNamed: "623 µs",
   },
   {
     api: "findMany({ orderBy: { id: 'asc' } })",
-    drizzle: "1.68 ms",
+    drizzle: "1.70 ms",
     icon: "table-2",
     name: "Large collection (1,000 rows)",
-    prisma: "1.97 ms",
-    raw: "832 µs",
-    viborm: "1.20 ms",
-    vibormNamed: "1.15 ms",
+    prisma: "2.03 ms",
+    raw: "854 µs",
+    viborm: "1.13 ms",
+    vibormNamed: "1.25 ms",
   },
   {
     api: "create({ data: { ..., posts: { create } } })",
-    drizzle: "408 µs",
+    drizzle: "434 µs",
     drizzleNote: "manual tx",
     icon: "file-stack",
     name: "Nested write (1 user + 3 posts)",
-    prisma: "513 µs",
-    raw: "220 µs",
-    viborm: "355 µs",
-    vibormNamed: "341 µs",
+    prisma: "604 µs",
+    raw: "247 µs",
+    viborm: "563 µs",
+    vibormNamed: "495 µs",
   },
 ];
 ---
@@ -73,10 +73,10 @@ const benchmarks = [
       Prisma-level ergonomics. Raw-SQL-class latency.
     </h2>
     <p class="mx-auto mt-5 max-w-xl text-balance text-muted-foreground leading-relaxed">
-      Relation trees and pure nested creates compile to a single SQL statement
-      with positional JSON arrays and compiled result decoders—measured
-      end-to-end on PostgreSQL 18 over the same
-      <code class="font-mono text-foreground text-xs">pg</code> pool.
+      Every relation tree compiles to one SQL statement with positional JSON
+      arrays and compiled result decoders—measured end-to-end on PostgreSQL 18
+      over the same <code class="font-mono text-foreground text-xs">pg</code>
+      pool.
     </p>
   </div>
 
