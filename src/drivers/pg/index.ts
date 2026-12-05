@@ -90,8 +90,13 @@ const identityParser = (value: string) => value;
 const utcSafeTypes: PoolConfig["types"] = {
   getTypeParser: (oid: number, format?: string) => {
     if (
-      [DATE_OID, TIMESTAMP_OID, 1184, 1115, 1182, 1185].includes(oid) &&
-      format !== "binary"
+      format !== "binary" &&
+      (oid === DATE_OID ||
+        oid === TIMESTAMP_OID ||
+        oid === 1184 ||
+        oid === 1115 ||
+        oid === 1182 ||
+        oid === 1185)
     ) {
       return identityParser;
     }

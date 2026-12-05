@@ -121,15 +121,11 @@ export function decodePhysicalDateTime(
 const TIMESTAMP_TEXT =
   /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:(Z)|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)?(?: (BC))?$/;
 
-/** The digits `value` holds at `[at, at + count)`, or -1 where one is not a digit. */
-function digitsAt(value: string, at: number, count: number): number {
-  let parsed = 0;
-  for (let index = at; index < at + count; index += 1) {
-    const digit = value.charCodeAt(index) - 48;
-    if (digit < 0 || digit > 9) return -1;
-    parsed = parsed * 10 + digit;
-  }
-  return parsed;
+/** Two ASCII decimal digits at `[at, at + 2)`, or -1 when either is not a digit. */
+function twoDigitsAt(value: string, at: number): number {
+  const tens = value.charCodeAt(at) - 48;
+  const ones = value.charCodeAt(at + 1) - 48;
+  return tens < 0 || tens > 9 || ones < 0 || ones > 9 ? -1 : tens * 10 + ones;
 }
 
 /**
@@ -151,12 +147,14 @@ function decodeFastTimestamp(value: string): Date | undefined | false {
     value.charCodeAt(16) !== 58 // :
   )
     return false;
-  const year = digitsAt(value, 0, 4);
-  const month = digitsAt(value, 5, 2);
-  const day = digitsAt(value, 8, 2);
-  const hour = digitsAt(value, 11, 2);
-  const minute = digitsAt(value, 14, 2);
-  const second = digitsAt(value, 17, 2);
+  const yHi = twoDigitsAt(value, 0);
+  const yLo = twoDigitsAt(value, 2);
+  const year = yHi < 0 || yLo < 0 ? -1 : yHi * 100 + yLo;
+  const month = twoDigitsAt(value, 5);
+  const day = twoDigitsAt(value, 8);
+  const hour = twoDigitsAt(value, 11);
+  const minute = twoDigitsAt(value, 14);
+  const second = twoDigitsAt(value, 17);
   if (
     year < 100 ||
     month < 0 ||
@@ -186,11 +184,18 @@ function decodeFastTimestamp(value: string): Date | undefined | false {
   if (pos < len) {
     const tz = value.charCodeAt(pos);
     if (tz === 90 /* Z */) {
-      pos += 1;
+      if (pos + 1 !== len) return false;
+    } else if (
+      tz === 43 /* + */ &&
+      pos + 3 === len &&
+      value.charCodeAt(pos + 1) === 48 &&
+      value.charCodeAt(pos + 2) === 48
+    ) {
+      // Common PostgreSQL UTC timestamptz suffix "+00".
     } else if (tz === 43 /* + */ || tz === 45 /* - */) {
       pos += 1;
       if (pos + 2 > len) return false;
-      const offsetHour = digitsAt(value, pos, 2);
+      const offsetHour = twoDigitsAt(value, pos);
       if (offsetHour < 0 || offsetHour > 23) return false;
       pos += 2;
       let offsetMinute = 0;
@@ -198,17 +203,18 @@ function decodeFastTimestamp(value: string): Date | undefined | false {
       if (pos < len && value.charCodeAt(pos) !== 32) {
         if (value.charCodeAt(pos) === 58 /* : */) pos += 1;
         if (pos + 2 > len) return false;
-        offsetMinute = digitsAt(value, pos, 2);
+        offsetMinute = twoDigitsAt(value, pos);
         if (offsetMinute < 0 || offsetMinute > 59) return false;
         pos += 2;
         if (pos < len && value.charCodeAt(pos) !== 32) {
           if (value.charCodeAt(pos) === 58 /* : */) pos += 1;
           if (pos + 2 > len) return false;
-          offsetSecond = digitsAt(value, pos, 2);
+          offsetSecond = twoDigitsAt(value, pos);
           if (offsetSecond < 0 || offsetSecond > 59) return false;
           pos += 2;
         }
       }
+      if (pos !== len) return false;
       offsetMs =
         (tz === 45 ? -1 : 1) *
         (offsetHour * 3600 + offsetMinute * 60 + offsetSecond) *
@@ -216,17 +222,28 @@ function decodeFastTimestamp(value: string): Date | undefined | false {
     } else {
       return false;
     }
-    if (pos !== len) return false;
   }
   if (
-    !(
-      isGregorianCalendarDate(year, month, day) &&
-      isDateTimeClock(hour, minute, second)
-    )
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    (day > 28 && !isGregorianCalendarDate(year, month, day)) ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
   )
     return undefined;
+  // Howard Hinnant's proleptic-Gregorian days-from-civil formula (exact for year >= 100).
+  const adjYear = month <= 2 ? year - 1 : year;
+  const era = Math.floor(adjYear / 400);
+  const yoe = adjYear - era * 400;
+  const doy =
+    Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
   const epoch =
-    Date.UTC(year, month - 1, day, hour, minute, second, millisecond) -
+    (era * 146_097 + doe - 719_468) * MILLISECONDS_PER_DAY +
+    (hour * 3600 + minute * 60 + second) * 1000 +
+    millisecond -
     offsetMs;
   return isDateTimeInstant(epoch) ? new Date(epoch) : undefined;
 }

@@ -95,30 +95,49 @@ export class Sql {
    * The flat strings and values of `fragment`'s raw tree, read in one pass
    * over the raw fragments, so a nested Sql is never flattened itself.
    */
+  private static projectWalk(
+    rawStrings: readonly string[],
+    rawValues: readonly RawValue[],
+    template: boolean,
+    strings: string[],
+    values: Value[],
+    current: string
+  ): string {
+    let acc = current + stringAt(rawStrings, 0, template);
+    for (let i = 0; i < rawValues.length; i++) {
+      const child = rawValues[i]!;
+      if (child instanceof Sql) {
+        acc = Sql.projectWalk(
+          child.rawStrings,
+          child.rawValues,
+          child.template,
+          strings,
+          values,
+          acc
+        );
+      } else {
+        values.push(child);
+        strings.push(acc);
+        acc = "";
+      }
+      acc += stringAt(rawStrings, i + 1, template);
+    }
+    return acc;
+  }
+
   private static project(fragment: Sql): SqlProjection {
     const strings: string[] = [];
     const values: Value[] = [];
-    let current = "";
-    const walk = (
-      rawStrings: readonly string[],
-      rawValues: readonly RawValue[],
-      template: boolean
-    ): void => {
-      current += stringAt(rawStrings, 0, template);
-      for (let i = 0; i < rawValues.length; i++) {
-        const child = rawValues[i]!;
-        if (child instanceof Sql) {
-          walk(child.rawStrings, child.rawValues, child.template);
-        } else {
-          values.push(child);
-          strings.push(current);
-          current = "";
-        }
-        current += stringAt(rawStrings, i + 1, template);
-      }
-    };
-    walk(fragment.rawStrings, fragment.rawValues, fragment.template);
-    strings.push(current);
+    strings.push(
+      Sql.projectWalk(
+        fragment.rawStrings,
+        fragment.rawValues,
+        fragment.template,
+        strings,
+        values,
+        ""
+      )
+    );
     return { strings, values };
   }
 
@@ -252,13 +271,18 @@ export class Sql {
       result = strings.join("?");
     } else {
       const prefix = placeholder === "$n" ? "$" : ":";
-      const parts = new Array<string>(len * 2 - 1);
-      parts[0] = strings[0]!;
-      for (let i = 1; i < len; i++) {
-        parts[i * 2 - 1] = prefix + i;
-        parts[i * 2] = strings[i]!;
+      if (len <= 8) {
+        result = strings[0]!;
+        for (let i = 1; i < len; i++) result += prefix + i + strings[i]!;
+      } else {
+        const parts = new Array<string>(len * 2 - 1);
+        parts[0] = strings[0]!;
+        for (let i = 1; i < len; i++) {
+          parts[i * 2 - 1] = prefix + i;
+          parts[i * 2] = strings[i]!;
+        }
+        result = parts.join("");
       }
-      result = parts.join("");
     }
 
     const statements = this.statements ?? {};

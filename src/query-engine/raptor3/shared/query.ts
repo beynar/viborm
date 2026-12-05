@@ -232,14 +232,6 @@ type FieldReader = (value: unknown) => unknown;
  * answers the public one.
  */
 export type Reader = (value: unknown) => unknown;
-/**
- * A scalar placement's compiled reader, and the `typeof` of the values it
- * answers unchanged when it has one.
- */
-interface CompiledLeaf {
-  readonly read: Reader;
-  readonly unchanged: string | undefined;
-}
 type RelationProjectionArguments = Pick<
   Partial<Arguments>,
   "orderBy" | "take" | "skip" | "cursor" | "distinct"
@@ -3152,9 +3144,12 @@ export abstract class Queries {
     internal = false,
     columns?: readonly string[]
   ): Input[] {
-    if (rows.length === 0) return [];
+    const len = rows.length;
+    if (len === 0) return [];
     const read = this.compileReader(shape, internal, false, columns);
-    return rows.map((row) => read(row) as Input);
+    const out = new Array<Input>(len);
+    for (let i = 0; i < len; i++) out[i] = read(rows[i]) as Input;
+    return out;
   }
   compileReader(
     shape: Shape | Leaf,
@@ -3171,7 +3166,7 @@ export abstract class Queries {
     columns?: readonly string[]
   ): Reader {
     if (shape.kind === "scalar")
-      return this.#compileLeaf(shape, internal, carried).read;
+      return this.#compileLeaf(shape, internal, carried);
     if (shape.kind === "recursive") {
       const readRow = this.#cr(shape.row, internal, true);
       const readIdentity = shape.identity.map((leaf) =>
@@ -3236,17 +3231,13 @@ export abstract class Queries {
       return this.#compileCollection(shape, internal);
     const fields = objKeys(shape.fields);
     const readers: Reader[] = [];
-    const unchanged: (string | undefined)[] = [];
     for (const field of fields) {
       const nested = shape.fields[field]!;
-      if (nested.kind === "scalar") {
-        const leaf = this.#compileLeaf(nested, internal, carried);
-        readers.push(leaf.read);
-        unchanged.push(leaf.unchanged);
-      } else {
-        readers.push(this.#cr(nested, internal, true));
-        unchanged.push(undefined);
-      }
+      readers.push(
+        nested.kind === "scalar"
+          ? this.#compileLeaf(nested, internal, carried)
+          : this.#cr(nested, internal, true)
+      );
     }
     const members =
       carried && this.#a.capabilities.carriesDocumentsAsArrays === true;
@@ -3261,26 +3252,24 @@ export abstract class Queries {
         members
       );
     const inherited = fields.map((field) => field in Object.prototype);
+    const hasInherited = inherited.some(Boolean);
     if (members) {
       const size = fields.length + (shape.gates?.length ?? 0);
+      const fastTuple =
+        !hasInherited && allIdentityIndicesSafe(fields.length)
+          ? compileTupleBuilder(fields, readers)
+          : undefined;
       return (value) => {
         const source = providerMembers(value, size);
         if (!source) return refuseInvalidDocument(source, shape.nullable);
         const plain = Object.getPrototypeOf(source) === Array.prototype;
+        if (plain && fastTuple !== undefined) return fastTuple(source);
         const document: Input = {};
         for (let index = 0; index < fields.length; index++) {
           const field = fields[index]!;
           const raw =
             plain || hasOwn(source, index) ? source[index] : undefined;
-          const tag = unchanged[index];
-          const decoded =
-            typeof raw === tag ||
-            (typeof raw === "number" &&
-              (tag === "int"
-                ? Number.isSafeInteger(raw)
-                : tag === "num" && Number.isFinite(raw)))
-              ? raw
-              : readers[index]!(raw);
+          const decoded = readers[index]!(raw);
           if (inherited[index]) defineOwn(document, field, decoded);
           else document[field] = decoded;
         }
@@ -3289,8 +3278,21 @@ export abstract class Queries {
     }
     if (columns) {
       const positions = fields.map((field) => columns.lastIndexOf(field));
+      const fastTuple =
+        !hasInherited && allOwnIndicesSafe(positions)
+          ? compileTupleBuilder(
+              fields,
+              readers,
+              isIdentityPositions(positions) ? undefined : positions
+            )
+          : undefined;
       return (value) => {
         if (!isArr(value)) refuseResult("row");
+        if (
+          fastTuple !== undefined &&
+          Object.getPrototypeOf(value) === Array.prototype
+        )
+          return fastTuple(value);
         const document: Input = {};
         for (let index = 0; index < fields.length; index++) {
           const position = positions[index]!;
@@ -3299,15 +3301,7 @@ export abstract class Queries {
               ? value[position]
               : undefined;
           const field = fields[index]!;
-          const tag = unchanged[index];
-          const decoded =
-            typeof raw === tag ||
-            (typeof raw === "number" &&
-              (tag === "int"
-                ? Number.isSafeInteger(raw)
-                : tag === "num" && Number.isFinite(raw)))
-              ? raw
-              : readers[index]!(raw);
+          const decoded = readers[index]!(raw);
           if (inherited[index]) defineOwn(document, field, decoded);
           else document[field] = decoded;
         }
@@ -3323,16 +3317,7 @@ export abstract class Queries {
       if (plain)
         for (const key in source) {
           if (key !== fields[index] || inherited[index]) break;
-          const raw = source[key];
-          const tag = unchanged[index];
-          document[key] =
-            typeof raw === tag ||
-            (typeof raw === "number" &&
-              (tag === "int"
-                ? Number.isSafeInteger(raw)
-                : tag === "num" && Number.isFinite(raw)))
-              ? raw
-              : readers[index]!(raw);
+          document[key] = readers[index]!(source[key]);
           index++;
         }
       for (; index < fields.length; index++) {
@@ -3354,7 +3339,9 @@ export abstract class Queries {
     return (value) => {
       const decoded = providerJson(value);
       if (!isArr(decoded)) refuseResult("collection", "not an array");
-      const rows = decoded.map(readRow);
+      const len = decoded.length;
+      const rows = new Array<unknown>(len);
+      for (let i = 0; i < len; i++) rows[i] = readRow(decoded[i]);
       return shape.reversed ? rows.reverse() : rows;
     };
   }
@@ -3363,11 +3350,11 @@ export abstract class Queries {
     internal: boolean,
     provider?: FieldReader,
     list?: Reader
-  ): CompiledLeaf {
+  ): Reader {
     const readValue = list ?? this.#compileScalarValue(leaf, internal);
     const nullable = leaf.nullable;
     const allowsJsonNull = leaf.type === "json" && leaf.list !== true;
-    const read: Reader = (raw) => {
+    const slow: Reader = (raw) => {
       if (raw === null) {
         if (nullable) return null;
         if (!allowsJsonNull)
@@ -3379,15 +3366,27 @@ export abstract class Queries {
       if (raw === undefined) refuseResult(leaf.type, "absent");
       return readValue(provider === undefined ? raw : provider(raw));
     };
+    const unchanged = provider ? undefined : UNCHANGED_BY.get(readValue);
+    const read: Reader =
+      unchanged === "string"
+        ? (raw) => (typeof raw === "string" ? raw : slow(raw))
+        : unchanged === "boolean"
+          ? (raw) => (typeof raw === "boolean" ? raw : slow(raw))
+          : unchanged === "int"
+            ? (raw) =>
+                typeof raw === "number" && Number.isSafeInteger(raw)
+                  ? raw
+                  : slow(raw)
+            : unchanged === "num"
+              ? (raw) =>
+                  typeof raw === "number" && Number.isFinite(raw)
+                    ? raw
+                    : slow(raw)
+              : slow;
     const join = this.spSum(leaf)?.join;
-    if (join)
-      return { read: (parts) => read(join(parts)), unchanged: undefined };
-    return {
-      read,
-      unchanged: provider ? undefined : UNCHANGED_BY.get(readValue),
-    };
+    return join ? (parts) => read(join(parts)) : read;
   }
-  #compileLeaf(leaf: Leaf, internal: boolean, carried: boolean): CompiledLeaf {
+  #compileLeaf(leaf: Leaf, internal: boolean, carried: boolean): Reader {
     const provider = carried ? undefined : this.#fieldReader(leaf.type);
     const list = leaf.list ? this.#compileList(leaf, internal) : undefined;
     return this.#compileScalar(leaf, internal, provider, list);
@@ -3489,7 +3488,7 @@ export abstract class Queries {
     const readMember = this.#compileScalar(
       { ...leaf, list: undefined, nullable: false },
       internal
-    ).read;
+    );
     const arrayText = this.#a.result.enumListRepresentation === "arrayText";
     return (value) => {
       const items: unknown =
@@ -3921,6 +3920,52 @@ function providerArrayMembers(text: string): unknown[] {
     if (next === -1) break;
   }
   return members;
+}
+
+function allIdentityIndicesSafe(len: number): boolean {
+  for (let i = 0; i < len; i++) if (i in Array.prototype) return false;
+  return true;
+}
+
+function allOwnIndicesSafe(positions: readonly number[]): boolean {
+  for (const position of positions) {
+    if (position < 0 || position in Array.prototype) return false;
+  }
+  return true;
+}
+
+function isIdentityPositions(positions: readonly number[]): boolean {
+  for (let i = 0; i < positions.length; i++)
+    if (positions[i] !== i) return false;
+  return true;
+}
+
+function compileTupleBuilder(
+  fields: readonly string[],
+  readers: readonly Reader[],
+  positions?: readonly number[]
+): (row: readonly unknown[]) => Input {
+  const n = fields.length;
+  if (positions === undefined) {
+    return (row) => {
+      const document: Input = {};
+      let i = 0;
+      for (; i + 3 < n; i += 4) {
+        document[fields[i]!] = readers[i]!(row[i]);
+        document[fields[i + 1]!] = readers[i + 1]!(row[i + 1]);
+        document[fields[i + 2]!] = readers[i + 2]!(row[i + 2]);
+        document[fields[i + 3]!] = readers[i + 3]!(row[i + 3]);
+      }
+      for (; i < n; i++) document[fields[i]!] = readers[i]!(row[i]);
+      return document;
+    };
+  }
+  return (row) => {
+    const document: Input = {};
+    for (let i = 0; i < n; i++)
+      document[fields[i]!] = readers[i]!(row[positions[i]!]);
+    return document;
+  };
 }
 
 export type { PreparedDomain } from "@extensions/row-domain";
