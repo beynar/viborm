@@ -1,4 +1,5 @@
-import { isSqliteStateControlDefinition } from "../../control";
+import { CONTROL_TABLES } from "../../control-types";
+import { isSqliteStateControlDefinition } from "./control";
 /**
  * SQLite Schema Introspection
  *
@@ -275,7 +276,7 @@ export async function introspect(
   // application's similarly named tables stay visible.
   // The views and triggers ride along too: any carrying VibORM's marker belong to this schema.
   const relationsResult = await executeRaw<SqliteTable>(
-    `SELECT name, sql, type, tbl_name FROM sqlite_master WHERE (type = 'table' OR type = 'view' OR type = 'trigger') AND name NOT LIKE 'sqlite_%' AND name <> ?${reservedTablePrefixes === "_cf_" ? " AND name NOT GLOB '_cf_*'" : ""} ORDER BY name`,
+    `SELECT name, sql, type, tbl_name FROM sqlite_master WHERE (type = 'table' OR type = 'view' OR type = 'trigger' OR type = 'index') AND name NOT LIKE 'sqlite_%' AND name <> ?${reservedTablePrefixes === "_cf_" ? " AND name NOT GLOB '_cf_*'" : ""} ORDER BY name`,
     [BATCH_REFS_TABLE]
   );
 
@@ -284,25 +285,159 @@ export async function introspect(
   // reads are not read here: push takes a declared view's from its declaration.
   const views: ViewDef[] = [];
   const keepers: LiveAutoKeeper[] = [];
+  const tableRows: SqliteTable[] = [];
+  const indexSqlByTable = new Map<string, Map<string, string | null>>();
 
-  for (const tableRow of relationsResult.rows) {
-    if (tableRow.type === "trigger") {
-      const hash = readKeeperMarker(tableRow.sql);
-      if (hash !== undefined)
-        keepers.push({
-          kind: "trigger",
-          name: tableRow.name,
-          table: tableRow.tbl_name ?? undefined,
-          hash,
-        });
+  const controlOnly =
+    managedTables !== undefined &&
+    managedTables.length > 0 &&
+    managedTables.every(
+      (name) => name === CONTROL_TABLES.state || name === CONTROL_TABLES.log
+    );
+  const managedSet = managedTables ? new Set(managedTables) : undefined;
+
+  for (const row of relationsResult.rows) {
+    if (row.type === "trigger") {
+      if (!controlOnly) {
+        const hash = readKeeperMarker(row.sql);
+        if (hash !== undefined)
+          keepers.push({
+            kind: "trigger",
+            name: row.name,
+            table: row.tbl_name ?? undefined,
+            hash,
+          });
+      }
       continue;
     }
-    if (tableRow.type === "view") {
-      const hash = readViewMarker(tableRow.sql);
-      if (hash !== undefined)
-        views.push({ name: tableRow.name, hash, dependsOn: [] });
+    if (row.type === "view") {
+      if (!controlOnly) {
+        const hash = readViewMarker(row.sql);
+        if (hash !== undefined)
+          views.push({ name: row.name, hash, dependsOn: [] });
+      }
       continue;
     }
+    if (row.type === "index") {
+      const owner = row.tbl_name;
+      if (owner) {
+        let map = indexSqlByTable.get(owner);
+        if (!map) {
+          map = new Map();
+          indexSqlByTable.set(owner, map);
+        }
+        map.set(row.name, row.sql);
+      }
+      continue;
+    }
+    if (controlOnly && !managedSet!.has(row.name)) continue;
+    tableRows.push(row);
+  }
+
+  // Batch-read table metadata via SQLite table-valued PRAGMA functions (SQLite 3.16+):
+  // constant O(1) queries regardless of schema size, staying under D1's 100-param limit.
+  const detailTableNames = managedSet
+    ? tableRows
+        .filter(
+          (row) =>
+            managedSet.has(row.name) ||
+            row.name === CONTROL_TABLES.state ||
+            row.name === CONTROL_TABLES.log ||
+            readAutoTableMarker(row.sql) !== undefined
+        )
+        .map((row) => row.name)
+    : tableRows.map((row) => row.name);
+  const detailSet = new Set(detailTableNames);
+  const cfFilter =
+    reservedTablePrefixes === "_cf_" ? " AND m.name NOT GLOB '_cf_*'" : "";
+  const buildTableScope = (names: readonly string[]) =>
+    names.length <= 50
+      ? {
+          where: `WHERE m.type = 'table' AND m.name IN (${names.map(() => "?").join(",")})`,
+          params: [...names] as unknown[],
+        }
+      : {
+          where: `WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name <> ?${cfFilter}`,
+          params: [BATCH_REFS_TABLE] as unknown[],
+        };
+
+  const columnsByTable = new Map<string, SqliteColumn[]>();
+  const indexesByTable = new Map<string, SqliteIndex[]>();
+  const fksByTable = new Map<string, SqliteForeignKey[]>();
+  const indexColsByName = new Map<string, SqliteIndexColumn[]>();
+
+  if (detailTableNames.length > 0) {
+    const detailScope = buildTableScope(detailTableNames);
+    const colsResult = await executeRaw<SqliteColumn & { _tbl: string }>(
+      `SELECT m.name AS _tbl, c.cid, c.name, c.type, c."notnull", c.dflt_value, c.pk FROM sqlite_master m JOIN pragma_table_info(m.name) c ${detailScope.where} ORDER BY m.name, c.cid`,
+      detailScope.params
+    );
+    for (const row of colsResult.rows) {
+      if (!detailSet.has(row._tbl)) continue;
+      let list = columnsByTable.get(row._tbl);
+      if (!list) {
+        list = [];
+        columnsByTable.set(row._tbl, list);
+      }
+      list.push(row);
+    }
+
+    const idxsResult = await executeRaw<SqliteIndex & { _tbl: string }>(
+      `SELECT m.name AS _tbl, i.seq, i.name, i."unique", i.origin, i.partial FROM sqlite_master m JOIN pragma_index_list(m.name) i ${detailScope.where} ORDER BY m.name, i.seq`,
+      detailScope.params
+    );
+    let hasNonRawIndex = false;
+    for (const row of idxsResult.rows) {
+      if (!detailSet.has(row._tbl)) continue;
+      let list = indexesByTable.get(row._tbl);
+      if (!list) {
+        list = [];
+        indexesByTable.set(row._tbl, list);
+      }
+      list.push(row);
+      const raw = sqliteRawIndex(
+        indexSqlByTable.get(row._tbl)?.get(row.name) ?? null,
+        row.name
+      );
+      if (!raw) hasNonRawIndex = true;
+    }
+
+    if (hasNonRawIndex) {
+      const xinfoResult = await executeRaw<
+        SqliteIndexColumn & { _idx: string }
+      >(
+        `SELECT il.name AS _idx, x.seqno, x.cid, x.name, x."desc", x.coll, x.key FROM (SELECT i.name FROM sqlite_master m JOIN pragma_index_list(m.name) i ${detailScope.where}) il JOIN pragma_index_xinfo(il.name) x ORDER BY il.name, x.seqno`,
+        detailScope.params
+      );
+      for (const row of xinfoResult.rows) {
+        let list = indexColsByName.get(row._idx);
+        if (!list) {
+          list = [];
+          indexColsByName.set(row._idx, list);
+        }
+        list.push(row);
+      }
+    }
+  }
+
+  if (tableRows.length > 0) {
+    const allNames = tableRows.map((row) => row.name);
+    const fkScope = buildTableScope(allNames);
+    const fksResult = await executeRaw<SqliteForeignKey & { _tbl: string }>(
+      `SELECT m.name AS _tbl, f.id, f.seq, f."table", f."from", f."to", f.on_update, f.on_delete, f."match" FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f ${fkScope.where} ORDER BY m.name, f.id, f.seq`,
+      fkScope.params
+    );
+    for (const row of fksResult.rows) {
+      let list = fksByTable.get(row._tbl);
+      if (!list) {
+        list = [];
+        fksByTable.set(row._tbl, list);
+      }
+      list.push(row);
+    }
+  }
+
+  for (const tableRow of tableRows) {
     const tableName = tableRow.name;
 
     const selected =
@@ -331,42 +466,20 @@ export async function introspect(
         { meta: { table: tableName, feature: "virtual table" } }
       );
 
-    // Get columns using PRAGMA
-    const columnsResult = await executeRaw<SqliteColumn>(
-      `PRAGMA table_info(${escapeIdentifier(tableName)})`
-    );
     const tableSql = tableRow.sql;
     const hasAutoincrement = AUTOINCREMENT.test(tableSql ?? "");
-
-    // Get indexes
-    const indexesResult = await executeRaw<SqliteIndex>(
-      `PRAGMA index_list(${escapeIdentifier(tableName)})`
-    );
-    const keyIndexed = indexesResult.rows.some(({ origin }) => origin === "pk");
-
-    // The pragma reports that an index is partial but not what its predicate
-    // is; only the stored statement carries that.
-    const indexSqlResult = await executeRaw<{
-      name: string;
-      sql: string | null;
-    }>(
-      "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ?",
-      [tableName]
-    );
-    const indexSql = new Map(
-      indexSqlResult.rows.map((row) => [row.name, row.sql])
-    );
-
-    // Get foreign keys
-    const fksResult = await executeRaw<SqliteForeignKey>(
-      `PRAGMA foreign_key_list(${escapeIdentifier(tableName)})`
-    );
+    const tableCols = columnsByTable.get(tableName) ?? [];
+    const tableIndexes = indexesByTable.get(tableName) ?? [];
+    const keyIndexed = tableIndexes.some(({ origin }) => origin === "pk");
+    const indexSql =
+      indexSqlByTable.get(tableName) ?? new Map<string, string | null>();
+    const tableFks = fksByTable.get(tableName) ?? [];
 
     // Build columns
     const columns: ColumnDef[] = [];
     const pkColumns: { name: string; position: number }[] = [];
 
-    for (const col of columnsResult.rows) {
+    for (const col of tableCols) {
       const pk = int(col.pk);
       const type = col.type || "TEXT";
       const nullable = sqliteColumnNullable(int(col.notnull), pk, keyIndexed);
@@ -449,7 +562,7 @@ export async function introspect(
     const indexes: IndexDef[] = [];
     const uniqueConstraints: UniqueConstraintDef[] = [];
 
-    for (const idx of indexesResult.rows) {
+    for (const idx of tableIndexes) {
       // A raw index is its marker, whatever its key semantics are.
       const raw = sqliteRawIndex(indexSql.get(idx.name) ?? null, idx.name);
       if (raw) {
@@ -459,12 +572,8 @@ export async function introspect(
       // xinfo exposes the physical key semantics that index_info erases.
       // Auxiliary rowid columns are not key members; user expressions, DESC
       // and collations cannot be faithfully recreated by this declaration DSL.
-      const indexColsResult = await executeRaw<SqliteIndexColumn>(
-        `PRAGMA index_xinfo(${escapeIdentifier(idx.name)})`
-      );
-      const keys = indexColsResult.rows.filter(
-        (column) => int(column.key) === 1
-      );
+      const indexCols = indexColsByName.get(idx.name) ?? [];
+      const keys = indexCols.filter((column) => int(column.key) === 1);
       const unsupported =
         keys.length === 0 ||
         keys.some(
@@ -509,7 +618,7 @@ export async function introspect(
 
     // Build foreign keys - group by id (constraint)
     const fkMap = new Map<number, SqliteForeignKey[]>();
-    for (const fk of fksResult.rows) {
+    for (const fk of tableFks) {
       const id = int(fk.id);
       const existing = fkMap.get(id) || [];
       existing.push(fk);

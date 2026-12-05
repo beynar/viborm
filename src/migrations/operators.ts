@@ -6,20 +6,9 @@
 
 import type { AnyDriver } from "../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../errors";
-import { admitLiveMigrationCapability } from "./admission";
 import { bytesEqual, canonicalizeJson } from "./canonical-json";
-import {
-  type InvalidIndex,
-  qualifiedName,
-  readInvalidIndexes,
-} from "./catalog-probes";
-import {
-  assertTransactionalBoundaryHonored,
-  classifyStoredAtomicity,
-  groupContiguousAtomicity,
-  refuseSqliteStepwise,
-  stepStatements,
-} from "./compile";
+import { qualifiedName, readInvalidIndexes } from "./catalog-runtime";
+import type { MigrationClient } from "./client-driver";
 import {
   advanceMarker,
   appendLedger,
@@ -28,9 +17,7 @@ import {
   isTableMissing,
   ledgerEvent,
   type MigrationControlRead,
-  readControlState,
   refuseIncompatibleHistory,
-  refusePartialControl,
   unfinishedAttempts,
 } from "./control";
 import { diff, isDestructiveOperation } from "./differ";
@@ -51,6 +38,7 @@ import {
   statesFrom,
 } from "./graph";
 import type { Sha256 } from "./identity";
+import { introspectManaged } from "./introspect-managed";
 import {
   commitLockedTransaction,
   letLockGo,
@@ -67,9 +55,7 @@ import {
   proveLive,
 } from "./proof";
 import { renderMigrationReview } from "./public-view";
-import { getPushMigrationDriver, type MigrationClient } from "./push/planner";
 import { fingerprintLive } from "./push-fingerprint";
-import { introspectManaged } from "./push-plan";
 import { approveDestructiveOperations } from "./resolver";
 import {
   countUnanswered,
@@ -77,8 +63,14 @@ import {
   readCommandControl,
   remainingSteps,
 } from "./resume";
+import {
+  assertTransactionalBoundaryHonored,
+  classifyStoredAtomicity,
+  groupContiguousAtomicity,
+  refuseSqliteStepwise,
+  stepStatements,
+} from "./runtime-dispatch";
 import { sliceDispatch } from "./sql-blob";
-import { canonicalizeSqliteStorage } from "./sqlite-storage-audit";
 import type {
   MigrationStorageReader,
   MigrationStorageWriter,
@@ -109,7 +101,10 @@ import type {
   StateSelector,
 } from "./v1-types";
 
+export { logV1 } from "./log-v1";
 export { resetV1 } from "./reset-v1";
+export { type StatusV1Result, statusV1 } from "./status-v1";
+export { type VerifyV1Result, verifyV1 } from "./verify-v1";
 
 const invalidState = (message: string) =>
   new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_STATE);
@@ -119,134 +114,6 @@ const markerConflict = (message: string) =>
   new MigrationError(message, VibORMErrorCode.MIGRATION_MARKER_CONFLICT);
 const unfinishedError = (message: string) =>
   new MigrationError(message, VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT);
-
-export interface StatusV1Result {
-  readonly control: "absent" | "present";
-  readonly marker: MigrationMarkerV1 | null;
-  readonly pending: readonly Sha256[];
-  readonly unfinished: boolean;
-  /**
-   * Present only when the marker names a state this estate does not hold:
-   * `"ahead"` when its arrival path leaves this history after a state it holds
-   * (newer code migrated the database), `"unknown"` when nothing on that path
-   * belongs here. `pending` is then empty.
-   */
-  readonly markerState?: "ahead" | "unknown";
-  /** Present only when a managed table carries an INVALID index (PostgreSQL). */
-  readonly invalidIndexes?: readonly InvalidIndex[];
-  /**
-   * The latest `failed` ledger event, present once a rolled-back attempt left
-   * one: its `toState`, `dispatchId` and `failure` say what failed and why.
-   */
-  readonly lastFailure?: LedgerEventV1;
-}
-
-export async function statusV1(
-  client: MigrationClient,
-  storage: MigrationStorageReader
-): Promise<StatusV1Result> {
-  const graph = await loadMigrationGraph(storage);
-  const driver = openCommand(client, graph, "read-only", "status()");
-  const command = await resolveCommandDriver(client.$driver, driver);
-  const control = await readCommandControl(client.$driver, command);
-  const marked = control.marker?.stateId ?? null;
-  const invalidIndexes = await readInvalidIndexes(
-    client.$driver,
-    marked === null || graph.states.has(marked)
-      ? managedAt(command, graph, marked)
-      : command
-  );
-  const listed = invalidIndexes.length === 0 ? {} : { invalidIndexes };
-  if (control.presence.kind !== "present") {
-    return {
-      control: "absent",
-      marker: null,
-      pending: [...graph.roots],
-      unfinished: false,
-      ...listed,
-    };
-  }
-  const { marker, ledger } = control;
-  const unfinished = unfinishedAttempts(ledger).length > 0;
-  let lastFailure: LedgerEventV1 | undefined;
-  for (const event of ledger) {
-    if (event.kind === "failed") lastFailure = event;
-  }
-  const standing = markerStanding(graph, marker);
-  let pending: Sha256[] = [];
-  if (standing === "known" && graph.leaves.length === 1) {
-    const leaf = graph.leaves[0]!;
-    if ((marker?.stateId ?? null) !== leaf) {
-      pending = [...selectRoute(graph, marker?.stateId ?? null, leaf)];
-    }
-  }
-  return {
-    control: "present",
-    marker,
-    pending,
-    unfinished,
-    ...(standing === "known" ? {} : { markerState: standing }),
-    ...listed,
-    ...(lastFailure ? { lastFailure } : {}),
-  };
-}
-
-export interface VerifyV1Result {
-  readonly ok: boolean;
-  /** Present, with `ok: false`, when the marker names a state this estate does not hold. */
-  readonly markerState?: "ahead" | "unknown";
-}
-
-export async function verifyV1(
-  client: MigrationClient,
-  storage: MigrationStorageReader
-): Promise<VerifyV1Result> {
-  const graph = await loadMigrationGraph(storage);
-  const driver = openCommand(client, graph, "effectful", "verify()");
-  return withLockedMigrationProducer(
-    client.$driver,
-    driver,
-    async (pinned, command) => {
-      const control = await readCommandControl(pinned, command);
-      if (control.presence.kind !== "present") {
-        throw notFound("verify requires present control tables");
-      }
-      const { marker } = control;
-      if (!marker) {
-        throw notFound("verify requires a migration marker");
-      }
-      const standing = markerStanding(graph, marker);
-      if (standing !== "known") return { ok: false, markerState: standing };
-      const markedSnapshot = requireStateSnapshot(graph, marker.stateId);
-      await command.preflightSchemaRequirements(
-        [markedSnapshot],
-        (sql, params) => pinned._executeRaw(sql, params),
-        []
-      );
-      await assertNoDrift(
-        pinned,
-        managedAt(command, graph, marker.stateId),
-        graph,
-        marker
-      );
-      return { ok: true };
-    }
-  );
-}
-
-export async function logV1(
-  client: MigrationClient
-): Promise<readonly LedgerEventV1[]> {
-  const driver = getPushMigrationDriver(client);
-  admitLiveMigrationCapability(driver, "read-only", "log()");
-  const command = await resolveCommandDriver(client.$driver, driver);
-  const control = await readControlState(client.$driver, command);
-  if (control.presence.kind !== "present") {
-    refusePartialControl(control.presence);
-    throw notFound("log requires present control tables");
-  }
-  return control.ledger;
-}
 
 export async function baselineV1(
   client: MigrationClient,
@@ -876,7 +743,7 @@ export async function resolveV1(
         )
           throw invalidState("resolve complete requires destination proof");
         await runProgram(pinned, command, record, async (producer) => {
-          await canonicalizeSqliteStorage(
+          await command.canonicalizeLiveStorage?.(
             producer,
             transition.operations,
             client.$schema,
@@ -1273,7 +1140,7 @@ async function executeRollbackEdge(
     { fromState: edge.stateId, toState: nextState, step: "down" }
   );
   // Manual rollback SQL may store text typed queries cannot compare.
-  await canonicalizeSqliteStorage(
+  await command.canonicalizeLiveStorage?.(
     producer,
     rollback.operations,
     models,

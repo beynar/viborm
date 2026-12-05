@@ -102,6 +102,10 @@ const MIGRATION_CORE_PROVIDER_EXCEPTIONS = new Map([
   // The Durable Object storage stand-in runs the binding's SQL on an
   // in-memory better-sqlite3 database.
   [
+    "tests/unit/migrations/runtime-migration-client.core.test.ts",
+    "in-memory-sqlite",
+  ],
+  [
     "tests/unit/migrations/v1-cloudflare-storage.core.test.ts",
     "in-memory-sqlite",
   ],

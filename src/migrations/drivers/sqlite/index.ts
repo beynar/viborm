@@ -30,11 +30,6 @@ import {
   sqliteGeoPointCheck,
   sqliteGeoPointEncoding,
 } from "../../../adapters/databases/sqlite/storage/geo-point";
-import {
-  isSqliteBareIdentifierCharacter,
-  readSqliteIdentifier,
-  skipSqlNonStructuralRegion,
-} from "../../../adapters/databases/sqlite/storage/sql-lexing";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
 import { autoViewObjectName } from "../../../schema/view/auto-names";
 import {
@@ -50,6 +45,7 @@ import {
   refuseRawIndexStatement,
   renderRawIndex,
 } from "../../raw-index";
+import { canonicalizeSqliteStorage } from "../../sqlite-storage-audit";
 import { readExecutableStatements } from "../../statement-safety";
 import type {
   AutoViewStorage,
@@ -59,12 +55,8 @@ import type {
   TableDef,
   ViewDef,
 } from "../../types";
-import {
-  type LiveRelation,
-  refuseRelationCollision,
-  viewMarker,
-  viewRelationNames,
-} from "../../view";
+import type { MigrationOperationV1 } from "../../v1-types";
+import { viewMarker } from "../../view";
 import type {
   AddColumnOperation,
   AddForeignKeyOperation,
@@ -89,9 +81,17 @@ import type {
   SqlViewWriter,
 } from "../base";
 import { SqlMigrationDriver } from "../sql";
-import { getSQLiteType } from "../type-mapping";
 import type { MigrationCapabilities } from "../types";
-import { autoTableComment, introspect, sqliteTableHazards } from "./introspect";
+import { sqliteControlDialect } from "./control";
+import { introspect } from "./introspect";
+import { sqliteLockBridge } from "./lock-bridge";
+import {
+  SQLITE_CAPABILITIES,
+  sqliteAdoptionHazards,
+  sqlitePreflightSchemaRequirements,
+  sqliteRunWithForeignKeysLifted,
+} from "./runtime";
+import { getSQLiteType } from "./type-mapping";
 
 const COMPUTED_DEFAULT_PREFIX = /^(?:CURRENT_(?:TIME|DATE|TIMESTAMP)|\()/i;
 
@@ -99,160 +99,9 @@ const SQLITE_AUTOINDEX_PREFIX = "sqlite_autoindex_";
 
 /** The name a recreation builds its replacement under before the swap. */
 const RECREATION_PREFIX = "__new_";
-const CREATE_TABLE = /^CREATE\s+TABLE\s+/i;
-const ALTER_TABLE = /^ALTER\s+TABLE\s+/i;
-const RENAME_TO = /^\s+RENAME\s+TO\s+/i;
-const CREATE_DEPENDENT =
-  /^CREATE\s+(?:TEMP(?:ORARY)?\s+)?(TRIGGER|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?/i;
-const DROP_DEPENDENT = /^DROP\s+(?:TRIGGER|VIEW)\s+(?:IF\s+EXISTS\s+)?/i;
-const DROP_TABLE = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?/i;
-const IDENTIFIER_OPENERS = '"`[';
-const QUALIFIER_DOT = /^\s*\./;
-/**
- * The words SQLite never reads as a bare table name (checked on 3.53 against
- * every keyword, in FROM, INSERT, UPDATE, DELETE, JOIN and trigger `ON`). A
- * table spelled like one is quoted wherever SQL names it, so its bare spelling
- * is a keyword (`ORDER BY`), never a reference. Keywords SQLite also accepts
- * as names (`END`, `BY`, `VIEW`) stay references, the safe reading.
- */
-const SQLITE_RESERVED_WORD =
-  /^(?:add|all|alter|and|as|autoincrement|between|case|check|collate|commit|constraint|create|default|deferrable|delete|distinct|drop|else|escape|except|exists|foreign|from|group|having|in|index|insert|intersect|into|is|isnull|join|limit|not|nothing|notnull|null|on|or|order|primary|references|returning|select|set|table|then|to|transaction|union|unique|update|using|values|when|where)$/;
 const COLUMN_CHECK = /\s+CHECK\s*\(/;
 const TEXT_AFFINITY = /CHAR|CLOB|TEXT/;
 const REAL_AFFINITY = /REAL|FLOA|DOUB/;
-
-/**
- * A trigger or view as `sqlite_master` stores it; `table` is the lower-cased
- * `tbl_name`, a trigger's own table, unknown for one the program creates.
- */
-interface SqliteDependent {
-  readonly type: string;
-  readonly name: string;
-  readonly sql: string | null;
-  readonly table?: string;
-}
-
-/**
- * The triggers and views a program's recreations would lose, each with the
- * live table it depends on.
- *
- * The program is walked in order from the catalog as it stands before it
- * runs, past leading comments and a `schema.` qualifier: a
- * `CREATE TRIGGER|VIEW` adds a dependent, a `DROP TRIGGER|VIEW` releases one,
- * a `DROP TABLE` releases the catalog's triggers on that table, which SQLite
- * drops with it, and each recreation — read from the one spelling
- * `compileTableRecreation` writes, `CREATE TABLE "__new_<t>"`, as the
- * foreign-key bracket is read from its pragmas — loses the dependents that
- * name the table at that point. A native `ALTER TABLE … RENAME TO` earlier in
- * the program maps the rebuilt name back to the live table, and both spellings
- * count, because the catalog was read before the rename rewrote it.
- */
-function lostDependents(
-  program: readonly string[],
-  catalog: readonly SqliteDependent[]
-): { readonly table: string; readonly dependent: SqliteDependent }[] {
-  const dependents = new Map(
-    catalog.map((row) => [row.name.toLowerCase(), row])
-  );
-  const formerNames = new Map<string, string>();
-  const lost: { table: string; dependent: SqliteDependent }[] = [];
-  for (const statement of program) {
-    let text = statement.trim();
-    // A leading comment does not hide the statement's head.
-    let skipped = skipSqlNonStructuralRegion(text, 0);
-    while (skipped > 0) {
-      text = text.slice(skipped).trimStart();
-      skipped = skipSqlNonStructuralRegion(text, 0);
-    }
-    const create = CREATE_TABLE.exec(text);
-    const alter = ALTER_TABLE.exec(text);
-    const created = CREATE_DEPENDENT.exec(text);
-    const drop = DROP_DEPENDENT.exec(text);
-    const dropTable = DROP_TABLE.exec(text);
-    const head = create ?? alter ?? created ?? drop ?? dropTable;
-    const name = head && readObjectName(text, head[0].length);
-    if (!name) continue;
-    const key = name.value.toLowerCase();
-    if (created) {
-      const type = created[1]!.toLowerCase();
-      dependents.set(key, { type, name: name.value, sql: text });
-    } else if (drop) {
-      dependents.delete(key);
-    } else if (dropTable) {
-      const live = (formerNames.get(key) ?? name.value).toLowerCase();
-      for (const [dependentKey, dependent] of dependents) {
-        if (dependent.type === "trigger" && dependent.table === live) {
-          dependents.delete(dependentKey);
-        }
-      }
-    } else if (create && key.startsWith(RECREATION_PREFIX)) {
-      const rebuilt = name.value.slice(RECREATION_PREFIX.length);
-      const table = formerNames.get(rebuilt.toLowerCase()) ?? rebuilt;
-      const spellings = [rebuilt.toLowerCase(), table.toLowerCase()];
-      for (const [dependentKey, dependent] of dependents) {
-        const sql = dependent.sql ?? "";
-        if (!spellings.some((s) => sqlNamesTable(sql, dependent.name, s)))
-          continue;
-        lost.push({ table, dependent });
-        dependents.delete(dependentKey);
-      }
-    } else if (alter && !key.startsWith(RECREATION_PREFIX)) {
-      const rename = RENAME_TO.exec(text.slice(name.end));
-      const to =
-        rename && readSqliteIdentifier(text, name.end + rename[0].length);
-      if (to)
-        formerNames.set(
-          to.value.toLowerCase(),
-          formerNames.get(key) ?? name.value
-        );
-    }
-  }
-  return lost;
-}
-
-/** The object a statement head names, past an optional `schema.` qualifier. */
-function readObjectName(text: string, index: number) {
-  const first = readSqliteIdentifier(text, index);
-  const dot = first ? QUALIFIER_DOT.exec(text.slice(first.end)) : null;
-  return first && dot
-    ? readSqliteIdentifier(text, first.end + dot[0].length)
-    : first;
-}
-
-/**
- * Whether a stored view or trigger names the lower-cased `table` as an
- * identifier, past its own name. String literals and comments are skipped, so
- * a trigger that writes the text 'item' does not name the table `item`, and
- * neither does a bare reserved word (`SQLITE_RESERVED_WORD`); a column spelled
- * like the table does, and refusing is the safe reading.
- */
-function sqlNamesTable(sql: string, ownName: string, table: string): boolean {
-  let ownNamePending = true;
-  let index = 0;
-  while (index < sql.length) {
-    const character = sql.charAt(index);
-    const token =
-      IDENTIFIER_OPENERS.includes(character) ||
-      isSqliteBareIdentifierCharacter(character)
-        ? readSqliteIdentifier(sql, index)
-        : undefined;
-    if (token) {
-      const name = token.value.toLowerCase();
-      if (ownNamePending && name === ownName.toLowerCase()) {
-        ownNamePending = false;
-      } else if (
-        name === table &&
-        (token.quoted || !SQLITE_RESERVED_WORD.test(name))
-      ) {
-        return true;
-      }
-      index = token.end;
-    } else {
-      index = Math.max(skipSqlNonStructuralRegion(sql, index), index + 1);
-    }
-  }
-  return false;
-}
 
 /** SQLite's declared-type affinity rules; a column CHECK is not part of the type name. */
 function sqliteAffinity(type: string): string {
@@ -415,6 +264,8 @@ export function sqliteTableBearsRelations(
  */
 export class SQLite3MigrationDriver extends SqlMigrationDriver {
   readonly dialect = "sqlite" as const;
+  override readonly controlDialect = sqliteControlDialect;
+  override readonly sqliteLockBridge = sqliteLockBridge;
 
   override viewWriter(): SqlViewWriter {
     return {
@@ -505,109 +356,30 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     return super.getIrreversibleRollbackReason(operation);
   }
 
-  readonly capabilities: MigrationCapabilities = {
-    supportsNativeEnums: false,
-    supportsAddEnumValueInTransaction: true, // N/A but doesn't matter
-    supportsIndexTypes: ["btree"],
-    supportsNativeArrays: false,
-    // No `ALTER TABLE ADD FOREIGN KEY`: FKs stay inline in CREATE TABLE and
-    // rely on SQLite's lazy reference resolution (forward refs are fine).
-    supportsAddForeignKeyViaAlter: false,
-    // `PRAGMA foreign_key_list` has no name column, and an inline
-    // `CONSTRAINT x UNIQUE (...)` is only ever reported as
-    // `sqlite_autoindex_<table>_<n>`. Neither name survives a round trip.
-    introspectionReadsConstraintNames: false,
-  };
+  readonly capabilities: MigrationCapabilities = SQLITE_CAPABILITIES;
 
   // ===========================================================================
   // INTROSPECTION
   // ===========================================================================
 
   /** A trigger on the table, and what its stored definition declares beyond the snapshot. */
-  override async adoptionHazards(
+  override adoptionHazards(
     tables: readonly string[],
     executeRaw: Parameters<typeof introspect>[0]
   ): Promise<readonly AdoptionHazard[]> {
-    const hazards: AdoptionHazard[] = [];
-    for (const table of tables) {
-      const { rows } = await executeRaw<{
-        type: string;
-        name: string;
-        sql: string | null;
-      }>(
-        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'trigger') AND lower(tbl_name) = lower(?) ORDER BY type, name",
-        [table]
-      );
-      for (const row of rows) {
-        const features =
-          row.type === "trigger"
-            ? [`trigger "${row.name}"`]
-            : sqliteTableHazards(row.sql ?? "");
-        hazards.push(...features.map((feature) => ({ table, feature })));
-      }
-    }
-    return hazards;
+    return sqliteAdoptionHazards(tables, executeRaw);
   }
 
   /**
    * Also refuses, by name, every trigger and view a table recreation in
-   * `program` would lose. A recreation drops the table, and SQLite drops its
-   * triggers with it silently; a view or another table's trigger that reads it
-   * fails the swap with an error that names neither. A trigger always names
-   * its own table (`ON "t"`), so one read of the stored SQL finds both kinds
-   * (`lostDependents`). A trigger or view the program drops before the
-   * recreation is its own business; one it creates earlier is checked too.
+   * `program` would lose.
    */
-  override async preflightSchemaRequirements(
+  override preflightSchemaRequirements(
     snapshots: readonly SchemaSnapshot[],
     executeRaw: Parameters<typeof introspect>[0],
     program: readonly string[]
   ): Promise<boolean> {
-    const names = new Set(
-      snapshots.flatMap((snapshot) => [
-        ...snapshot.tables.map((table) => table.name),
-        ...(snapshot.views ?? []).flatMap(viewRelationNames),
-      ])
-    );
-    if (names.size === 0 && program.length === 0) return false;
-    const objects = await executeRaw<SqliteDependent>(
-      "SELECT type, name, sql, lower(tbl_name) AS \"table\" FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')"
-    );
-    refuseRelationCollision(
-      "SQLite",
-      snapshots,
-      objects.rows.flatMap((row): LiveRelation[] =>
-        names.has(row.name) && (row.type === "table" || row.type === "view")
-          ? [
-              {
-                name: row.name,
-                kind: row.type,
-                definition: row.sql,
-                comment: autoTableComment(row.sql),
-              },
-            ]
-          : []
-      )
-    );
-    const lost = lostDependents(
-      program,
-      objects.rows.filter((row) => row.type !== "table")
-    );
-    if (lost.length > 0)
-      throw new MigrationError(
-        `Cannot rebuild SQLite ${lost.map(({ table, dependent }) => `"${table}" (${dependent.type} "${dependent.name}")`).join("; ")}; drop dependents first.`,
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        {
-          meta: {
-            table: lost[0]!.table,
-            dependents: lost.map(
-              ({ dependent }) => `${dependent.type}:${dependent.name}`
-            ),
-            feature: "table recreation",
-          },
-        }
-      );
-    return false;
+    return sqlitePreflightSchemaRequirements(snapshots, executeRaw, program);
   }
 
   introspect(
@@ -1953,6 +1725,36 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
       params: [],
     };
+  }
+
+  override runWithForeignKeysLifted<T>(
+    pinned: import("../../../drivers/driver").AnyDriver,
+    statements: readonly string[],
+    transactional: boolean,
+    run: (
+      inside: <R>(
+        transaction: import("../../../drivers/driver").AnyDriver,
+        body: (
+          producer: import("../../../drivers/driver").AnyDriver
+        ) => Promise<R>
+      ) => Promise<R>
+    ) => Promise<T>
+  ): Promise<T> {
+    return sqliteRunWithForeignKeysLifted(
+      pinned,
+      statements,
+      transactional,
+      run
+    );
+  }
+
+  override canonicalizeLiveStorage(
+    producer: import("../../../drivers/driver").AnyDriver,
+    operations: readonly MigrationOperationV1[],
+    models: Record<string, import("@schema/model").AnyModel>,
+    snapshot: SchemaSnapshot
+  ): Promise<void> {
+    return canonicalizeSqliteStorage(producer, operations, models, snapshot);
   }
 
   generateInventoryEnums(): { sql: string; params: unknown[] } | null {

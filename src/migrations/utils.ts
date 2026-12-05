@@ -2,13 +2,18 @@
  * Shared migration helpers that do not own a V1 command.
  */
 
-import type { AnyDriver } from "../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../errors";
 import type { MigrationDriver } from "./drivers";
 import { orderTableDrops } from "./drop-order";
 import { sha256Hex, utf8Bytes } from "./identity";
-import type { Dialect, DiffOperation, SchemaSnapshot } from "./types";
+import type { DiffOperation, SchemaSnapshot } from "./types";
 import { withViewReplacements } from "./view";
+
+export {
+  createQueryExecutor,
+  normalizeDialect,
+  type QueryExecutor,
+} from "./runtime-utils";
 
 /** PostgreSQL/MySQL derived identifiers keep their uniqueness under byte caps. */
 export function derivedMigrationName(name: string): string {
@@ -27,58 +32,6 @@ export function defaultGeneratedPrimaryKeyName(
   name?: string
 ): string {
   return name || `${tableName}_pkey`;
-}
-
-// DIALECT UTILITIES
-// =============================================================================
-
-/**
- * Validates and normalizes the database dialect for migrations.
- * Throws if the dialect is not supported.
- */
-export function normalizeDialect(dialect: string): Dialect {
-  if (dialect === "postgresql" || dialect === "postgres") {
-    return "postgresql";
-  }
-  if (
-    dialect === "sqlite" ||
-    dialect === "mysql" ||
-    dialect === "surrealql" ||
-    dialect === "snowflake"
-  ) {
-    return dialect;
-  }
-  throw new MigrationError(
-    `Unsupported dialect for migrations: "${dialect}". ` +
-      "Supported dialects: postgresql, sqlite, mysql.",
-    VibORMErrorCode.MIGRATION_DIALECT_MISMATCH,
-    { meta: { dialect } }
-  );
-}
-
-// QUERY EXECUTOR
-// =============================================================================
-
-/**
- * Type for executing SQL queries and returning rows.
- */
-export type QueryExecutor = (
-  sql: string,
-  params?: unknown[]
-) => Promise<unknown[]>;
-
-/**
- * Creates a query executor from a driver.
- * Extracts rows from the QueryResult.
- */
-export function createQueryExecutor(driver: AnyDriver): QueryExecutor {
-  return async (sql: string, params?: unknown[]) => {
-    const result = await driver._executeRaw<Record<string, unknown>>(
-      sql,
-      params
-    );
-    return result.rows;
-  };
 }
 
 // =============================================================================

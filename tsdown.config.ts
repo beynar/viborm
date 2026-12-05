@@ -55,13 +55,18 @@ const runtime = {
     "cache/cloudflare-kv": "./src/cache/drivers/cloudflare-kv.ts",
 
     // Migrations: viborm/migrations registers every dialect's migration
-    // driver, viborm/migrations/<dialect> only its own.
+    // driver, viborm/migrations/<dialect> only its own, and
+    // viborm/migrations/<dialect>/runtime only the lightweight live executor.
     migrations: "./src/migrations/dialects/all.ts",
     "migrations/postgres": "./src/migrations/dialects/postgres.ts",
+    "migrations/postgres/runtime":
+      "./src/migrations/dialects/postgres-runtime.ts",
     "migrations/surrealdb": "./src/migrations/dialects/surrealql.ts",
     "migrations/snowflake": "./src/migrations/dialects/snowflake.ts",
     "migrations/sqlite": "./src/migrations/dialects/sqlite.ts",
+    "migrations/sqlite/runtime": "./src/migrations/dialects/sqlite-runtime.ts",
     "migrations/mysql": "./src/migrations/dialects/mysql.ts",
+    "migrations/mysql/runtime": "./src/migrations/dialects/mysql-runtime.ts",
     "migrations/storage/fs": "./src/migrations/storage/fs.ts",
     "migrations/storage/durable-object":
       "./src/migrations/storage/durable-object.ts",

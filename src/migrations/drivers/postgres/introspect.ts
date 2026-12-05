@@ -74,6 +74,7 @@ export interface PostgresIntrospectionScope {
   readonly namespace: string;
   readonly tables?: readonly string[];
   readonly admittedExtensionTypes: ReadonlySet<string>;
+  readonly executionDriver?: AnyDriver;
 }
 
 /**
@@ -120,57 +121,209 @@ type RawExecutor = <T>(
 // SQL QUERIES
 // =============================================================================
 
-const notExtensionTable = (alias: string) =>
-  `AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ${alias}.oid AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass AND d.deptype = 'e')`;
+const notExtensionTable = (a: string) =>
+  `AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid WHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass AND d.objid=${a}.oid AND d.refclassid='pg_catalog.pg_extension'::pg_catalog.regclass AND d.deptype='e')`;
 
-export const POSTGRES_MANAGED_TABLE_NAMES_SOURCE = `SELECT tables.table_name,tables.table_name AS name,relation.relkind AS relation_kind,relation.relispartition AS is_partition FROM information_schema.tables tables JOIN pg_catalog.pg_class relation ON relation.relname = tables.table_name JOIN pg_catalog.pg_namespace relation_namespace ON relation_namespace.oid = relation.relnamespace AND relation_namespace.nspname = tables.table_schema WHERE tables.table_schema = $1 AND tables.table_type = 'BASE TABLE' ${notExtensionTable("relation")}`;
-export const POSTGRES_MANAGED_TABLE_NAMES_QUERY = `${POSTGRES_MANAGED_TABLE_NAMES_SOURCE} ORDER BY tables.table_name;`;
+export const POSTGRES_MANAGED_TABLE_NAMES_SOURCE = `SELECT c.relname::text AS table_name,c.relname::text AS name,c.relkind AS relation_kind,c.relispartition AS is_partition FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p') ${notExtensionTable("c")}`;
+export const POSTGRES_MANAGED_TABLE_NAMES_QUERY = `${POSTGRES_MANAGED_TABLE_NAMES_SOURCE} ORDER BY c.relname;`;
 
-export const COLUMNS_SOURCE = `SELECT c.table_name,c.column_name,c.data_type,c.udt_schema,c.udt_name,c.is_nullable,c.column_default,a.attgenerated AS generated_kind,c.character_maximum_length,c.numeric_precision,c.numeric_scale,pg_catalog.format_type(a.atttypid,a.atttypmod) AS formatted_type,ext.extname AS type_extension,ext_ns.nspname AS type_extension_schema FROM information_schema.columns c JOIN information_schema.tables t ON c.table_name = t.table_name AND c.table_schema = t.table_schema JOIN pg_catalog.pg_class cls ON cls.relname = c.table_name JOIN pg_catalog.pg_namespace cls_ns ON cls_ns.oid = cls.relnamespace AND cls_ns.nspname = c.table_schema JOIN pg_catalog.pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name JOIN pg_catalog.pg_type col_type ON col_type.oid = a.atttypid LEFT JOIN pg_catalog.pg_depend dep ON dep.classid = 'pg_catalog.pg_type'::regclass AND dep.objid = CASE WHEN col_type.typcategory = 'A' THEN col_type.typelem ELSE col_type.oid END AND dep.deptype = 'e' LEFT JOIN pg_catalog.pg_extension ext ON ext.oid = dep.refobjid LEFT JOIN pg_catalog.pg_namespace ext_ns ON ext_ns.oid = ext.extnamespace WHERE c.table_schema = $1 AND t.table_type = 'BASE TABLE' ${notExtensionTable("cls")}`;
-const COLUMNS_QUERY = `${COLUMNS_SOURCE} ORDER BY c.table_name,c.ordinal_position;`;
+const BASE_TYPMOD =
+  "CASE WHEN t.typtype='d' THEN t.typtypmod ELSE a.atttypmod END";
+const BASE_TYPNAME = "COALESCE(bt.typname,t.typname)";
+const BASE_TYPSCHEMA = "COALESCE(btn.nspname,tn.nspname)";
 
-export const PRIMARY_KEYS_SOURCE = `SELECT tc.table_name,tc.constraint_name,kcu.column_name,kcu.ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.table_schema = $1 AND tc.constraint_type = 'PRIMARY KEY'`;
-const PRIMARY_KEYS_QUERY = `${PRIMARY_KEYS_SOURCE} ORDER BY tc.table_name,kcu.ordinal_position;`;
+export const COLUMNS_SOURCE = `SELECT c.relname::text AS table_name,a.attname::text AS column_name,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' THEN 'numeric' ELSE ${BASE_TYPNAME}::text END AS data_type,${BASE_TYPSCHEMA}::text AS udt_schema,${BASE_TYPNAME}::text AS udt_name,CASE WHEN a.attnotnull OR (t.typtype='d' AND t.typnotnull) THEN 'NO' ELSE 'YES' END AS is_nullable,CASE WHEN a.attgenerated='' THEN pg_catalog.pg_get_expr(ad.adbin,ad.adrelid) END AS column_default,a.attgenerated AS generated_kind,CASE WHEN (${BASE_TYPMOD})>4 AND ${BASE_TYPNAME} IN ('bpchar','varchar') AND ${BASE_TYPSCHEMA}='pg_catalog' THEN (${BASE_TYPMOD})-4 END AS character_maximum_length,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN (((${BASE_TYPMOD})-4)>>16)&65535 END AS numeric_precision,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN CASE WHEN (((${BASE_TYPMOD})-4)&65535)>=32768 THEN (((${BASE_TYPMOD})-4)&65535)-65536 ELSE ((${BASE_TYPMOD})-4)&65535 END END AS numeric_scale,pg_catalog.format_type(a.atttypid,a.atttypmod) AS formatted_type,e.extname AS type_extension,en.nspname AS type_extension_schema,a.attnum AS ordinal_position FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid=t.typnamespace LEFT JOIN pg_catalog.pg_type bt ON t.typtype='d' AND bt.oid=t.typbasetype LEFT JOIN pg_catalog.pg_namespace btn ON btn.oid=bt.typnamespace LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid=c.oid AND ad.adnum=a.attnum AND a.atthasdef LEFT JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_type'::regclass AND d.objid=CASE WHEN t.typcategory='A' THEN t.typelem ELSE t.oid END AND d.deptype='e' LEFT JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid LEFT JOIN pg_catalog.pg_namespace en ON en.oid=e.extnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p') ${notExtensionTable("c")}`;
+
+const keyConstraintSource = (kind: "p" | "u") =>
+  `SELECT c.relname::text AS table_name,k.conname::text AS constraint_name,a.attname::text AS column_name,o.ordinality::int AS ordinal_position FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid=k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN LATERAL unnest(k.conkey) WITH ORDINALITY AS o(attnum,ordinality) ON TRUE JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=o.attnum WHERE n.nspname=$1 AND c.relkind IN ('r','p') AND k.contype='${kind}'`;
+
+export const PRIMARY_KEYS_SOURCE = keyConstraintSource("p");
 
 export const indexesSource = (nullsNotDistinct: string): string =>
-  `SELECT t.relname AS table_name,i.relname AS index_name,a.attname AS column_name,ix.indisunique AS is_unique,ix.indisvalid AND ix.indisready AS is_valid,(ix.indexprs IS NOT NULL OR ix.indnkeyatts <> ix.indnatts OR ${nullsNotDistinct} OR EXISTS (SELECT 1 FROM unnest(ix.indoption) AS flags(value) WHERE flags.value <> 0) OR EXISTS (SELECT 1 FROM unnest(ix.indclass) AS classes(oid) JOIN pg_opclass AS opc ON opc.oid=classes.oid WHERE NOT opc.opcdefault) OR EXISTS (SELECT 1 FROM generate_series(0,ix.indnkeyatts-1) AS key(position) LEFT JOIN pg_attribute AS attr ON attr.attrelid=t.oid AND attr.attnum=ix.indkey[key.position] WHERE ix.indcollation[key.position] <> COALESCE(attr.attcollation,0))) AS unsupported_structure,am.amname AS index_type,pg_get_expr(ix.indpred,ix.indrelid) AS filter_condition,pg_catalog.obj_description(ix.indexrelid,'pg_class') AS index_comment,array_position(ix.indkey,a.attnum) AS ordinal_position FROM pg_index ix JOIN pg_class t ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam JOIN pg_namespace n ON n.oid = t.relnamespace LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) LEFT JOIN pg_constraint c ON c.conindid = ix.indexrelid AND c.contype IN ('u','p') WHERE n.nspname = $1 AND NOT ix.indisprimary AND c.oid IS NULL AND t.relkind IN ('r','m')`;
+  `SELECT t.relname AS table_name,i.relname AS index_name,a.attname AS column_name,ix.indisunique AS is_unique,ix.indisvalid AND ix.indisready AS is_valid,(ix.indexprs IS NOT NULL OR ix.indnkeyatts<>ix.indnatts OR ${nullsNotDistinct} OR EXISTS (SELECT 1 FROM unnest(ix.indoption) AS fl(v) WHERE fl.v<>0) OR EXISTS (SELECT 1 FROM unnest(ix.indclass) AS cl(oid) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE NOT opc.opcdefault) OR EXISTS (SELECT 1 FROM generate_series(0,ix.indnkeyatts-1) AS k(p) LEFT JOIN pg_attribute attr ON attr.attrelid=t.oid AND attr.attnum=ix.indkey[k.p] WHERE ix.indcollation[k.p]<>COALESCE(attr.attcollation,0))) AS unsupported_structure,am.amname AS index_type,pg_get_expr(ix.indpred,ix.indrelid) AS filter_condition,pg_catalog.obj_description(ix.indexrelid,'pg_class') AS index_comment,array_position(ix.indkey,a.attnum) AS ordinal_position FROM pg_index ix JOIN pg_class t ON t.oid=ix.indrelid JOIN pg_class i ON i.oid=ix.indexrelid JOIN pg_am am ON am.oid=i.relam JOIN pg_namespace n ON n.oid=t.relnamespace LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=ANY(ix.indkey) LEFT JOIN pg_constraint c ON c.conindid=ix.indexrelid AND c.contype IN ('u','p') WHERE n.nspname=$1 AND NOT ix.indisprimary AND c.oid IS NULL AND t.relkind IN ('r','m')`;
 const INDEXES_ORDER =
   " ORDER BY t.relname,i.relname,array_position(ix.indkey,a.attnum);";
 
-export const NULLS_NOT_DISTINCT_QUERY = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'pg_catalog.pg_index'::pg_catalog.regclass AND attname = 'indnullsnotdistinct' AND NOT attisdropped) AS present`;
+export const NULLS_NOT_DISTINCT_QUERY = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_index'::pg_catalog.regclass AND attname='indnullsnotdistinct' AND NOT attisdropped) AS present`;
 
-/**
- * Foreign keys OWNED by the selected schema.
- *
- * Read from `pg_constraint`, not `information_schema.referential_constraints`.
- * A foreign key may target a unique INDEX rather than a unique constraint;
- * that catalog view then leaves `unique_constraint_name` null and the join
- * drops the constraint. `pg_constraint.confrelid`/`confkey` still name the
- * referenced columns. Both sides stay in this schema so `referencedTable` is
- * a bare estate-relative name. A constraint that leaves the schema is not
- * silently dropped — `CROSS_SCHEMA_FOREIGN_KEYS_QUERY` inventories both
- * directions and refuses the whole run before this snapshot is published.
- */
 const fkActionCase = (col: string) =>
   `CASE ${col} WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'r' THEN 'RESTRICT' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END`;
 
-export const FOREIGN_KEYS_SOURCE = `SELECT owner.relname AS table_name,con.conname AS constraint_name,local_att.attname AS column_name,referenced.relname AS foreign_table_name,referenced_att.attname AS foreign_column_name,${fkActionCase("con.confdeltype")} AS delete_rule,${fkActionCase("con.confupdtype")} AS update_rule,local.ordinality AS ordinal_position FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class owner ON owner.oid = con.conrelid JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid = owner.relnamespace JOIN pg_catalog.pg_class referenced ON referenced.oid = con.confrelid JOIN pg_catalog.pg_namespace referenced_ns ON referenced_ns.oid = referenced.relnamespace JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS local(attnum,ordinality) ON TRUE JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS referenced_col(attnum,ordinality) ON referenced_col.ordinality = local.ordinality JOIN pg_catalog.pg_attribute local_att ON local_att.attrelid = owner.oid AND local_att.attnum = local.attnum JOIN pg_catalog.pg_attribute referenced_att ON referenced_att.attrelid = referenced.oid AND referenced_att.attnum = referenced_col.attnum WHERE con.contype = 'f' AND owner_ns.nspname = $1 AND referenced_ns.nspname = $1`;
-const FOREIGN_KEYS_QUERY = `${FOREIGN_KEYS_SOURCE} ORDER BY owner.relname,con.conname,local.ordinality;`;
+const FK_JOIN_BASE =
+  "FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class o ON o.oid=k.conrelid JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid=o.relnamespace JOIN pg_catalog.pg_class r ON r.oid=k.confrelid JOIN pg_catalog.pg_namespace referenced_ns ON referenced_ns.oid=r.relnamespace";
 
-export const CROSS_SCHEMA_FOREIGN_KEYS_SOURCE = `SELECT con.conname AS constraint_name,owner_ns.nspname AS owning_schema,owner.relname AS owning_table,referenced_ns.nspname AS referenced_schema,referenced.relname AS referenced_table FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class owner ON owner.oid = con.conrelid JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid = owner.relnamespace JOIN pg_catalog.pg_class referenced ON referenced.oid = con.confrelid JOIN pg_catalog.pg_namespace referenced_ns ON referenced_ns.oid = referenced.relnamespace WHERE con.contype = 'f' AND (owner_ns.nspname = $1) <> (referenced_ns.nspname = $1)`;
-const CROSS_SCHEMA_FOREIGN_KEYS_QUERY = `${CROSS_SCHEMA_FOREIGN_KEYS_SOURCE} ORDER BY owner_ns.nspname,owner.relname,con.conname;`;
+export const FOREIGN_KEYS_SOURCE = `SELECT o.relname AS table_name,k.conname AS constraint_name,la.attname AS column_name,r.relname AS foreign_table_name,ra.attname AS foreign_column_name,${fkActionCase("k.confdeltype")} AS delete_rule,${fkActionCase("k.confupdtype")} AS update_rule,l.ordinality AS ordinal_position ${FK_JOIN_BASE} JOIN LATERAL unnest(k.conkey) WITH ORDINALITY AS l(attnum,ordinality) ON TRUE JOIN LATERAL unnest(k.confkey) WITH ORDINALITY AS rc(attnum,ordinality) ON rc.ordinality=l.ordinality JOIN pg_catalog.pg_attribute la ON la.attrelid=o.oid AND la.attnum=l.attnum JOIN pg_catalog.pg_attribute ra ON ra.attrelid=r.oid AND ra.attnum=rc.attnum WHERE k.contype='f' AND owner_ns.nspname=$1 AND referenced_ns.nspname=$1`;
 
-export const UNIQUE_CONSTRAINTS_SOURCE = `SELECT tc.table_name,tc.constraint_name,kcu.column_name,kcu.ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.table_schema = $1 AND tc.constraint_type = 'UNIQUE'`;
-const UNIQUE_CONSTRAINTS_QUERY = `${UNIQUE_CONSTRAINTS_SOURCE} ORDER BY tc.table_name,tc.constraint_name,kcu.ordinal_position;`;
+export const CROSS_SCHEMA_FOREIGN_KEYS_SOURCE = `SELECT k.conname AS constraint_name,owner_ns.nspname AS owning_schema,o.relname AS owning_table,referenced_ns.nspname AS referenced_schema,r.relname AS referenced_table ${FK_JOIN_BASE} WHERE k.contype='f' AND (owner_ns.nspname = $1) <> (referenced_ns.nspname = $1)`;
+
+export const UNIQUE_CONSTRAINTS_SOURCE = keyConstraintSource("u");
 
 export const ENUMS_SOURCE =
-  "SELECT t.typname AS enum_name,e.enumlabel AS enum_value,e.enumsortorder AS sort_order FROM pg_type t JOIN pg_enum e ON t.oid = e.enumtypid JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1";
-const ENUMS_QUERY = `${ENUMS_SOURCE} ORDER BY t.typname,e.enumsortorder;`;
+  "SELECT t.typname AS enum_name,e.enumlabel AS enum_value,e.enumsortorder AS sort_order FROM pg_type t JOIN pg_enum e ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=$1";
 
-export const VIEWS_SOURCE = `SELECT rel.oid AS view_oid,rel.relname::text AS view_name,rel.relkind = 'm' AS materialized,pg_catalog.pg_get_viewdef(rel.oid) AS definition FROM pg_catalog.pg_class rel JOIN pg_catalog.pg_namespace rel_namespace ON rel_namespace.oid = rel.relnamespace WHERE rel_namespace.nspname = $1 AND rel.relkind IN ('v','m')`;
-const VIEWS_QUERY = `SELECT v.view_name,v.materialized,v.definition,false AS stored,coalesce((SELECT json_agg(DISTINCT read_rel.relname::text) FROM pg_catalog.pg_rewrite rw JOIN pg_catalog.pg_depend dep ON dep.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND dep.objid = rw.oid AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass JOIN pg_catalog.pg_class read_rel ON read_rel.oid = dep.refobjid JOIN pg_catalog.pg_namespace read_namespace ON read_namespace.oid = read_rel.relnamespace WHERE rw.ev_class = v.view_oid AND read_rel.oid <> v.view_oid AND read_namespace.nspname = $1)::text,'[]') AS depends_on FROM (${VIEWS_SOURCE}) v UNION ALL SELECT c.relname::text,false,pg_catalog.obj_description(c.oid,'pg_class'),true,'[]' FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'r' AND pg_catalog.obj_description(c.oid,'pg_class') LIKE 'viborm_view_%' UNION ALL SELECT ''::text,false,NULL,true,'[]' WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1 AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid,'pg_proc') LIKE 'viborm_view_%')) ORDER BY 1;`;
+const AUTO_VIEW_TABLE_FILTER = `FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='r' AND pg_catalog.obj_description(c.oid,'pg_class') LIKE 'viborm_view_%'`;
+const AUTO_VIEW_PROC_FILTER = `FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid,'pg_proc') LIKE 'viborm_view_%')`;
 
-const AUTO_KEEPERS_QUERY = `SELECT p.proname::text AS function_name,p.prosrc || coalesce(' ' || pg_catalog.obj_description(p.oid,'pg_proc'),'') AS source,t.tgname::text AS trigger_name,c.relname::text AS table_name,t.tgenabled::text AS trigger_enabled FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace LEFT JOIN pg_catalog.pg_trigger t ON t.tgfoid = p.oid AND NOT t.tgisinternal LEFT JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid WHERE n.nspname = $1 AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid,'pg_proc') LIKE 'viborm_view_%') ORDER BY p.proname,t.tgname;`;
+export const VIEWS_SOURCE = `SELECT c.oid AS view_oid,c.relname::text AS view_name,c.relkind='m' AS materialized,pg_catalog.pg_get_viewdef(c.oid) AS definition FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('v','m')`;
+const VIEWS_UNORDERED = `SELECT v.view_name,v.materialized,v.definition,false AS stored,coalesce((SELECT json_agg(DISTINCT r.relname::text) FROM pg_catalog.pg_rewrite rw JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_rewrite'::pg_catalog.regclass AND d.objid=rw.oid AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass JOIN pg_catalog.pg_class r ON r.oid=d.refobjid JOIN pg_catalog.pg_namespace rn ON rn.oid=r.relnamespace WHERE rw.ev_class=v.view_oid AND r.oid<>v.view_oid AND rn.nspname=$1)::text,'[]') AS depends_on FROM (${VIEWS_SOURCE}) v UNION ALL SELECT c.relname::text,false,pg_catalog.obj_description(c.oid,'pg_class'),true,'[]' ${AUTO_VIEW_TABLE_FILTER} UNION ALL SELECT ''::text,false,NULL,true,'[]' WHERE EXISTS (SELECT 1 ${AUTO_VIEW_PROC_FILTER})`;
+
+const jsonBundle = (
+  alias: string,
+  fields: string,
+  order: string,
+  source: string
+) =>
+  `(SELECT coalesce(json_agg(json_build_object(${fields
+    .split(",")
+    .map((f) => `'${f}',${alias}.${f}`)
+    .join(",")}) ORDER BY ${order}),'[]'::json) FROM (${source}) ${alias})`;
+
+const BUNDLE_ENTRIES: readonly (readonly [string, string])[] = [
+  [
+    "tables",
+    jsonBundle(
+      "t",
+      "table_name,relation_kind,is_partition",
+      "t.table_name",
+      POSTGRES_MANAGED_TABLE_NAMES_SOURCE
+    ),
+  ],
+  [
+    "columns",
+    jsonBundle(
+      "c",
+      "table_name,column_name,data_type,udt_schema,udt_name,is_nullable,column_default,generated_kind,character_maximum_length,numeric_precision,numeric_scale,formatted_type,type_extension,type_extension_schema",
+      "c.table_name,c.ordinal_position",
+      COLUMNS_SOURCE
+    ),
+  ],
+  [
+    "primary_keys",
+    jsonBundle(
+      "p",
+      "table_name,constraint_name,column_name,ordinal_position",
+      "p.table_name,p.ordinal_position",
+      PRIMARY_KEYS_SOURCE
+    ),
+  ],
+  [
+    "foreign_keys",
+    jsonBundle(
+      "f",
+      "table_name,constraint_name,column_name,foreign_table_name,foreign_column_name,delete_rule,update_rule,ordinal_position",
+      "f.table_name,f.constraint_name,f.ordinal_position",
+      FOREIGN_KEYS_SOURCE
+    ),
+  ],
+  [
+    "crossing_foreign_keys",
+    jsonBundle(
+      "x",
+      "constraint_name,owning_schema,owning_table,referenced_schema,referenced_table",
+      "x.owning_schema,x.owning_table,x.constraint_name",
+      CROSS_SCHEMA_FOREIGN_KEYS_SOURCE
+    ),
+  ],
+  [
+    "unique_constraints",
+    jsonBundle(
+      "u",
+      "table_name,constraint_name,column_name,ordinal_position",
+      "u.table_name,u.constraint_name,u.ordinal_position",
+      UNIQUE_CONSTRAINTS_SOURCE
+    ),
+  ],
+  [
+    "enums",
+    jsonBundle(
+      "e",
+      "enum_name,enum_value,sort_order",
+      "e.enum_name,e.sort_order",
+      ENUMS_SOURCE
+    ),
+  ],
+  [
+    "views",
+    jsonBundle(
+      "vw",
+      "view_name,materialized,definition,stored,depends_on",
+      "vw.view_name",
+      VIEWS_UNORDERED
+    ),
+  ],
+];
+
+/**
+ * Single-round-trip `pg_catalog` bundle for tables, columns, keys, foreign keys,
+ * cross-schema foreign keys, uniques, enums, and views. Uses explicit
+ * `json_build_object` (never whole-row references) so PlanetScale Neki accepts it.
+ */
+export const BUNDLED_CATALOG_QUERY = `SELECT ${BUNDLE_ENTRIES.map(([k, q]) => `${q}::text AS ${k}`).join(",")};`;
+
+/**
+ * Single-statement `pg_catalog` snapshot JSON query (including indexes via
+ * `pg_get_indexdef` for `NULLS NOT DISTINCT`, safe on all PG 12–18 & Neki).
+ * Used by the lightweight runtime PostgreSQL driver for 3-statement pre-lock
+ * no-op proof without bundling the 16.8 kB SQL digest generator.
+ */
+export const DECISION_SNAPSHOT_QUERY = `SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1::text) AND NOT EXISTS (SELECT 1 ${AUTO_VIEW_TABLE_FILTER}) AND NOT EXISTS (SELECT 1 ${AUTO_VIEW_PROC_FILTER}) THEN json_build_object(${[
+  ...BUNDLE_ENTRIES,
+  [
+    "indexes",
+    jsonBundle(
+      "i",
+      "table_name,index_name,column_name,is_unique,is_valid,unsupported_structure,index_type,filter_condition,index_comment,ordinal_position",
+      "i.table_name,i.index_name,i.ordinal_position",
+      indexesSource(
+        "strpos(pg_catalog.pg_get_indexdef(ix.indexrelid), ' NULLS NOT DISTINCT') > 0"
+      )
+    ),
+  ] as const,
+]
+  .map(([k, q]) => `'${k}',${q}`)
+  .join(",")})::text END`;
+
+const asRows = <T>(value: unknown): T[] =>
+  Array.isArray(value) ? (value as T[]) : [];
+
+/**
+ * Parses the JSON payload produced by {@link DECISION_SNAPSHOT_QUERY} into a
+ * `SchemaSnapshot`, returning `undefined` on any refusal or abstention so the
+ * pre-lock no-op falls back cleanly to the locked path.
+ */
+export function parseDecisionSnapshotPayload(
+  raw: unknown,
+  scope: PostgresIntrospectionScope
+): SchemaSnapshot | undefined {
+  if (typeof raw !== "string" || raw.length === 0) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null) return undefined;
+  const r = parsed as Record<string, unknown>;
+  try {
+    return assemblePostgresSnapshot(
+      scope,
+      asRows<PgTable>(r.tables),
+      asRows<PgColumn>(r.columns),
+      asRows<PgPrimaryKey>(r.primary_keys),
+      asRows<PgIndexRow>(r.indexes),
+      asRows<PgForeignKey>(r.foreign_keys),
+      asRows<PgCrossSchemaForeignKey>(r.crossing_foreign_keys),
+      asRows<PgUniqueConstraint>(r.unique_constraints),
+      asRows<PgEnum>(r.enums),
+      asRows<PgView>(r.views),
+      []
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+const AUTO_KEEPERS_QUERY = `SELECT p.proname::text AS function_name,p.prosrc||coalesce(' '||pg_catalog.obj_description(p.oid,'pg_proc'),'') AS source,t.tgname::text AS trigger_name,c.relname::text AS table_name,t.tgenabled::text AS trigger_enabled FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace LEFT JOIN pg_catalog.pg_trigger t ON t.tgfoid=p.oid AND NOT t.tgisinternal LEFT JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid WHERE n.nspname=$1 AND (p.prosrc LIKE '%viborm_view_%' OR pg_catalog.obj_description(p.oid,'pg_proc') LIKE 'viborm_view_%') ORDER BY p.proname,t.tgname;`;
 
 // =============================================================================
 // HELPER FUNCTIONS
@@ -539,40 +692,58 @@ export async function introspectPostgresSchema(
       throw error;
     }
   };
-  const tablesResult = await read<PgTable>(
-    "tables",
-    POSTGRES_MANAGED_TABLE_NAMES_QUERY
-  );
-  const columnsResult = await read<PgColumn>("columns", COLUMNS_QUERY);
-  const primaryKeysResult = await read<PgPrimaryKey>(
-    "primary keys",
-    PRIMARY_KEYS_QUERY
-  );
-  const columnProbe = await read<{ present: boolean }>(
-    "nulls not distinct",
-    NULLS_NOT_DISTINCT_QUERY,
-    []
-  );
-  const nullsNotDistinct =
-    columnProbe.rows[0]?.present === true ? "ix.indnullsnotdistinct" : "false";
+  const parseJsonArray = <T>(raw: unknown): T[] => {
+    if (Array.isArray(raw)) return raw as T[];
+    if (typeof raw !== "string" || raw.length === 0) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  };
+
+  const bundleResult = await read<{
+    tables: unknown;
+    columns: unknown;
+    primary_keys: unknown;
+    foreign_keys: unknown;
+    crossing_foreign_keys: unknown;
+    unique_constraints: unknown;
+    enums: unknown;
+    views: unknown;
+  }>("catalog", BUNDLED_CATALOG_QUERY);
+  const bundle = bundleResult.rows[0];
+  const tablesResult = { rows: parseJsonArray<PgTable>(bundle?.tables) };
+  const columnsResult = { rows: parseJsonArray<PgColumn>(bundle?.columns) };
+  const primaryKeysResult = {
+    rows: parseJsonArray<PgPrimaryKey>(bundle?.primary_keys),
+  };
+  const foreignKeysResult = {
+    rows: parseJsonArray<PgForeignKey>(bundle?.foreign_keys),
+  };
+  const crossSchemaForeignKeysResult = {
+    rows: parseJsonArray<PgCrossSchemaForeignKey>(
+      bundle?.crossing_foreign_keys
+    ),
+  };
+  const uniqueConstraintsResult = {
+    rows: parseJsonArray<PgUniqueConstraint>(bundle?.unique_constraints),
+  };
+  const enumsResult = { rows: parseJsonArray<PgEnum>(bundle?.enums) };
+  const viewsResult = { rows: parseJsonArray<PgView>(bundle?.views) };
+
+  const hasNullsNotDistinct =
+    (
+      await read<{ present: boolean }>(
+        "nulls not distinct",
+        NULLS_NOT_DISTINCT_QUERY,
+        []
+      )
+    ).rows[0]?.present === true;
+  const nullsNotDistinct = hasNullsNotDistinct
+    ? "ix.indnullsnotdistinct"
+    : "false";
   const indexesResult = await read<PgIndexRow>(
     "indexes",
     `${indexesSource(nullsNotDistinct)}${INDEXES_ORDER}`
   );
-  const foreignKeysResult = await read<PgForeignKey>(
-    "foreign keys",
-    FOREIGN_KEYS_QUERY
-  );
-  const crossSchemaForeignKeysResult = await read<PgCrossSchemaForeignKey>(
-    "cross-schema foreign keys",
-    CROSS_SCHEMA_FOREIGN_KEYS_QUERY
-  );
-  const uniqueConstraintsResult = await read<PgUniqueConstraint>(
-    "unique constraints",
-    UNIQUE_CONSTRAINTS_QUERY
-  );
-  const enumsResult = await read<PgEnum>("enums", ENUMS_QUERY);
-  const viewsResult = await read<PgView>("views", VIEWS_QUERY);
   // A table that holds a view kept by triggers is the view, not a table;
   // what keeps it is read only where one is.
   const autoTables = new Map<string, string>();
@@ -600,33 +771,73 @@ export async function introspectPostgresSchema(
           trigger_enabled: string | null;
         }>("triggers of views", AUTO_KEEPERS_QUERY);
 
-  assertNoCrossSchemaForeignKeys(crossSchemaForeignKeysResult.rows, scope);
+  return assemblePostgresSnapshot(
+    scope,
+    tablesResult.rows,
+    columnsResult.rows,
+    primaryKeysResult.rows,
+    indexesResult.rows,
+    foreignKeysResult.rows,
+    crossSchemaForeignKeysResult.rows,
+    uniqueConstraintsResult.rows,
+    enumsResult.rows,
+    viewsResult.rows,
+    autoKeepersResult.rows
+  );
+}
+
+function assemblePostgresSnapshot(
+  scope: PostgresIntrospectionScope,
+  tableRows: readonly PgTable[],
+  columnRows: readonly PgColumn[],
+  primaryKeyRows: readonly PgPrimaryKey[],
+  indexRows: readonly PgIndexRow[],
+  foreignKeyRows: readonly PgForeignKey[],
+  crossingForeignKeyRows: readonly PgCrossSchemaForeignKey[],
+  uniqueConstraintRows: readonly PgUniqueConstraint[],
+  enumRows: readonly PgEnum[],
+  viewRows: readonly PgView[],
+  autoKeeperRows: readonly {
+    function_name: string;
+    source: string | null;
+    trigger_name: string | null;
+    table_name: string | null;
+    trigger_enabled: string | null;
+  }[]
+): SchemaSnapshot {
+  const autoTables = new Map<string, string>();
+  for (const row of viewRows) {
+    const hash = row.stored ? readViewComment(row.definition) : undefined;
+    if (hash !== undefined) autoTables.set(row.view_name, hash);
+  }
+
+  assertNoCrossSchemaForeignKeys(crossingForeignKeyRows, scope);
 
   // Group results using helper functions
-  const columnsByTable = groupBy(columnsResult.rows, (col) => col.table_name);
-  const pkByTable = groupBy(primaryKeysResult.rows, (pk) => pk.table_name);
+  const columnsByTable = groupBy(columnRows, (col) => col.table_name);
+  const pkByTable = groupBy(primaryKeyRows, (pk) => pk.table_name);
   const indexesByTable = groupByNested(
-    indexesResult.rows,
+    indexRows,
     (idx) => idx.table_name,
     (idx) => idx.index_name
   );
   const fkByTable = groupByNested(
-    foreignKeysResult.rows,
+    foreignKeyRows,
     (fk) => fk.table_name,
     (fk) => fk.constraint_name
   );
   const uniqueByTable = groupByNested(
-    uniqueConstraintsResult.rows,
+    uniqueConstraintRows,
     (uq) => uq.table_name,
     (uq) => uq.constraint_name
   );
-  const enumsByName = groupBy(enumsResult.rows, (e) => e.enum_name);
+  const enumsByName = groupBy(enumRows, (e) => e.enum_name);
   const managedEnums = new Set(enumsByName.keys());
 
   // Build tables
   const tables: TableDef[] = [];
 
-  for (const table of tablesResult.rows) {
+  for (const table of tableRows) {
     const tableName = table.table_name;
     if (autoTables.has(tableName)) continue;
 
@@ -749,7 +960,7 @@ export async function introspectPostgresSchema(
   // is not this schema's, and stays out of the snapshot. A materialized one
   // holds its indexes, read as a table's are.
   const views: ViewDef[] = [];
-  for (const row of viewsResult.rows) {
+  for (const row of viewRows) {
     if (row.stored) continue;
     const hash = readViewMarker(row.definition);
     if (hash === undefined) continue;
@@ -774,7 +985,7 @@ export async function introspectPostgresSchema(
   }
 
   const keepers: LiveAutoKeeper[] = [];
-  for (const row of autoKeepersResult.rows) {
+  for (const row of autoKeeperRows) {
     const hash = readKeeperMarker(row.source);
     if (hash === undefined) continue;
     if (
