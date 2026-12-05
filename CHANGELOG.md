@@ -5,6 +5,38 @@ Versioning.
 
 ## Unreleased
 
+## 1.16.1 — 2026-12-05
+
+Patch release fixing stepwise migration recovery after a lost connection on
+PlanetScale Neki (PostgreSQL 18.7), multi-row sharded `EXPLAIN` parsing for
+the large-table preflight guard, and a 1.16.0 regression on paged governed
+reads with shared-set `CROSS JOIN`s.
+
+### Fixed
+
+- **Stepwise `apply()` resumes after a lost connection.** When a transport drop
+  (such as `08006` broken pipe on PlanetScale Neki) interrupts a stepwise
+  migration after a DDL statement commits and before its post-check or ledger
+  confirmation lands, the next `apply()` now resumes the open attempt by
+  probing catalog state instead of blocking permanently on `V11016` (including
+  open attempts written by earlier `1.12.x` ledgers). Added catalog probes for
+  `addForeignKey`, `dropForeignKey`, `createTable` foreign keys, `createEnum`,
+  `dropEnum`, and `alterEnum` (`ADD VALUE`). Retrying a stepwise attempt that
+  failed before any step ran (`completed === 0`, such as a failed origin check)
+  re-runs origin checks before executing any statement.
+- **Multi-row sharded `EXPLAIN` parsing for `largeTableRows` preflight.**
+  PostgreSQL's large-table preflight now reads the shallowest plan node's
+  trailing `(cost=... rows=N width=...)` tuple across all `EXPLAIN` rows
+  (summing top-level shard estimates on PlanetScale Neki instead of reading
+  only row 0's `Shard ...` header, and ignoring `rows=` substrings inside
+  quoted table names).
+- **Paged governed reads keep shared `CROSS JOIN` aliases in scope.** In 1.16.0,
+  `take`/`skip` reads that isolated the base page in a derived table kept
+  shared-set joins (`CROSS JOIN "__shared_N" AS "qM"`) only inside the inner
+  page, causing PostgreSQL `42P01` when outer relation subqueries, lateral
+  joins, `$access`, or gated `ORDER BY` terms referenced `"qM"`. Shared-set
+  joins are now attached to both inner and outer page scopes as needed.
+
 ## 1.16.0 — 2026-12-04
 
 Database views can be declared in the schema with `s.view()`: ordinary views,
