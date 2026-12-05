@@ -5,6 +5,59 @@ Versioning.
 
 ## Unreleased
 
+## 1.17.0 — 2026-12-05
+
+Minor release introducing lightweight runtime-only migration entrypoints
+(>= 3.5x smaller worker bundles), major migration introspection and stepwise
+latency reductions across PostgreSQL, SQLite, and PlanetScale Neki, client
+startup optimizations, and a fix for `viborm/better-auth` `fieldName` property
+mangling in the published build.
+
+### Added
+
+- **Lightweight runtime-only migration entrypoints.** New subpath exports
+  `viborm/migrations/runtime`, `viborm/migrations/postgres/runtime`,
+  `viborm/migrations/sqlite/runtime`, and `viborm/migrations/mysql/runtime`
+  ship only live migration execution (`apply`, `status`, `verify`, `log`),
+  omitting DDL compilers, schema diffing, and authoring code. A Cloudflare
+  Worker bundle using `viborm/migrations/postgres/runtime` drops from ~359 kB
+  minified (~108 kB gzip) to ~102 kB minified (~30 kB gzip).
+
+### Performance
+
+- **Direct `pg_catalog` introspection and materialized digest CTEs.** Replaced
+  `information_schema` joins with direct `pg_catalog` queries, bundled the
+  introspection catalog reads into a single round-trip (`BUNDLED_CATALOG_QUERY`),
+  materialized hot CTEs in `catalog-digest.ts`, and skipped computing the
+  catalog digest during pre-lock `provenNoop` when `stateId !== target`.
+- **Constant-query SQLite introspection.** Batched `pragma_table_info`,
+  `pragma_index_list`, `pragma_index_xinfo`, and `pragma_foreign_key_list`
+  table-valued PRAGMA calls over `sqlite_master`, reducing introspection query
+  count by ~10.9x on 50-table schemas while staying within Cloudflare D1
+  parameter limits.
+- **PlanetScale Neki stepwise RTT cuts.** Skipped redundant pre-DDL catalog
+  probes on a proven origin and fused post-checks with ledger writes in
+  stepwise PostgreSQL applies.
+- **Faster `createClient`, adapter instantiation, and extension setup (#217).**
+  Reused immutable schema preparation artifacts and adapter groups across
+  clients while preserving per-client isolation.
+
+### Fixed
+
+- **`viborm/better-auth`: preserve `fieldName` and Better Auth boundary
+  properties in built `dist` (#220, #222).** Protected transitive
+  `@better-auth/*` dependency property names and `src/better-auth/` boundary
+  property reads during `tsdown` property mangling so Better Auth's custom
+  `fieldName` mappings (and nested foreign-key references) work identically in
+  published builds as in source. Verified with Better Auth's official test
+  suites (`334/334`) running directly against built `dist/better-auth.mjs`.
+- **SQLite literal `sqlite_` prefix filtering.** Used `NOT GLOB 'sqlite_*'`
+  instead of `NOT LIKE 'sqlite_%'` in SQLite catalog introspection and
+  force-reset table inventory, and collected all non-auto index definitions
+  unconditionally, so user tables/indexes such as `sqliteX_active` or
+  `sqliteX_legacy` keep their partial-index predicates and reset cleanly while
+  real internal `sqlite_*` tables remain excluded.
+
 ## 1.16.1 — 2026-12-05
 
 Patch release fixing stepwise migration recovery after a lost connection on
