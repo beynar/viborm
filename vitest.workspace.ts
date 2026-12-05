@@ -336,6 +336,9 @@ export const projects: TestProjectConfiguration[] = [
       ...baseConfig.test,
       setupFiles: [],
       name: "package",
+      // Isolate each package test file in its own fork so better-auth-dist's
+      // worker exits and releases memory before package.test.ts spawns tsc.
+      isolate: true,
       // A failed smoke can leave compiler descendants alive until the bounded
       // launcher closes its group. Never start a successor in that group.
       bail: 1,

@@ -1,7 +1,8 @@
 /**
  * Runs Better Auth's official adapter suites (normal, uuid, joins — the exact
  * suites from issue #220 covering modified `fieldName` columns) against the
- * BUILT `dist/better-auth.mjs` entry on PGlite.
+ * BUILT `dist/better-auth.mjs` entry on in-memory SQLite3 (`better-sqlite3`,
+ * keeping the `package` project well under its 1536 MiB RSS ceiling).
  *
  * Uses runtime URL imports so `pnpm test:types` stays independent of `dist/`.
  */
@@ -13,13 +14,13 @@ import {
   uuidTestSuite,
 } from "@better-auth/test-utils/adapter";
 import type { Schema } from "@client/types";
-import type * as PgliteEntry from "@drivers/pglite";
-import { PGlite } from "@electric-sql/pglite";
-import type * as PgMigrationsEntry from "@migrations/dialects/postgres";
+import type * as Sqlite3Entry from "@drivers/sqlite3";
+import type * as SqliteMigrationsEntry from "@migrations/dialects/sqlite";
 import type * as BetterAuthEntry from "@src/better-auth";
 import type * as RootEntry from "@src/index";
 import type { BetterAuthOptions } from "better-auth";
 import { getAuthTables } from "better-auth/db";
+import Database from "better-sqlite3";
 import { afterAll, describe, expect, it } from "vitest";
 
 const distUrl = (file: string) =>
@@ -37,11 +38,11 @@ if (process.env.VIBORM_PACKAGE_PART === "types") {
   )) as typeof BetterAuthEntry;
   const { s } = (await import(distUrl("index.mjs"))) as typeof RootEntry;
   const { createClient } = (await import(
-    distUrl("pglite.mjs")
-  )) as typeof PgliteEntry;
+    distUrl("sqlite3.mjs")
+  )) as typeof Sqlite3Entry;
   const { createMigrationClient } = (await import(
-    distUrl("migrations/postgres.mjs")
-  )) as typeof PgMigrationsEntry;
+    distUrl("migrations/sqlite.mjs")
+  )) as typeof SqliteMigrationsEntry;
 
   const COMMENT_LINES = /^\/\/[^\n]*\n+/gm;
   const VIBORM_IMPORT = /^import\s+\{[^}]+\}\s+from\s+"viborm";\s*$/m;
@@ -66,14 +67,14 @@ if (process.env.VIBORM_PACKAGE_PART === "types") {
     return cached;
   }
 
-  const pglite = new PGlite();
+  const sqlite = new Database(":memory:");
   const clients = new Map<Schema, ReturnType<typeof createClient>>();
 
   function databaseFor(options: BetterAuthOptions) {
     const schema = buildSchemaFromDist(options);
     let db = clients.get(schema);
     if (!db) {
-      db = createClient({ schema, client: pglite });
+      db = createClient({ schema, client: sqlite });
       clients.set(schema, db);
     }
     return db;
@@ -102,6 +103,6 @@ if (process.env.VIBORM_PACKAGE_PART === "types") {
     for (const db of clients.values()) {
       await db.$disconnect();
     }
-    await pglite.close();
+    sqlite.close();
   });
 }
