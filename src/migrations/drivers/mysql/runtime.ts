@@ -19,15 +19,11 @@ import {
   refuseRelationCollision,
   viewRelationNames,
 } from "../../view";
-import {
-  type AdoptionHazard,
-  RuntimeMigrationDriver,
-} from "../runtime-base";
+import { type AdoptionHazard, RuntimeMigrationDriver } from "../runtime-base";
 import type { MigrationCapabilities } from "../types";
 import { type CatalogReader, resolveCatalogNamespace } from "./catalog";
-import { planInterruptedMySQLDecimalRecovery } from "./decimal-recovery";
-import { runSequentialProgram } from "./sequential-program";
 import { mysqlControlDialect } from "./control";
+import { planInterruptedMySQLDecimalRecovery } from "./decimal-recovery";
 import { introspect as introspectMySQL } from "./introspect";
 import {
   mysqlAcquireLockStatement,
@@ -36,6 +32,7 @@ import {
   mysqlSelectTargetStatement,
   proveMySQLExactValueSession,
 } from "./pinned-session";
+import { runSequentialProgram } from "./sequential-program";
 
 export const MYSQL_TABLE_ENGINE = "InnoDB";
 export const MYSQL_TABLE_COLLATION = "utf8mb4_0900_bin";

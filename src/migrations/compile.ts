@@ -28,6 +28,7 @@ export {
   stepStatements,
   tableRewrites,
 } from "./runtime-dispatch";
+
 import type {
   AtomicityClass,
   MigrationApprovalV1,
@@ -610,8 +611,6 @@ export function rebindRollback(
     operations: rebindDispatches(rollback.operations, dispatches),
   };
 }
-
-const ALTER_TYPE_ADD_VALUE = /ALTER\s+TYPE\s+\S+\s+ADD\s+VALUE/i;
 
 export function classifyGeneratedAtomicity(
   driver: MigrationDriver,

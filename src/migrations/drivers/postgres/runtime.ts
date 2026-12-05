@@ -27,10 +27,7 @@ import {
   viewRelationNames,
 } from "../../view";
 import type { BoundMigrationDriver } from "..";
-import {
-  type AdoptionHazard,
-  RuntimeMigrationDriver,
-} from "../runtime-base";
+import { type AdoptionHazard, RuntimeMigrationDriver } from "../runtime-base";
 import type { MigrationCapabilities } from "../types";
 import {
   type BatchExecutor,
@@ -63,14 +60,20 @@ const postgisObj = (cls: string, fn: string, arg: string) =>
 const POSTGIS_PREFLIGHT_QUERY = `WITH postgis AS (SELECT oid FROM pg_catalog.pg_extension WHERE extname='postgis'),req(c,o) AS (VALUES ${[
   postgisObj("type", "type", "geometry"),
   postgisObj("type", "type", "geography"),
-  postgisObj("proc", "procedure", "st_makepoint(double precision,double precision)"),
+  postgisObj(
+    "proc",
+    "procedure",
+    "st_makepoint(double precision,double precision)"
+  ),
   postgisObj("proc", "procedure", "st_setsrid(geometry,integer)"),
   postgisObj("proc", "procedure", "st_x(geometry)"),
   postgisObj("proc", "procedure", "st_y(geometry)"),
   postgisObj("proc", "procedure", "st_geomfromgeojson(text)"),
   postgisObj("proc", "procedure", "st_intersects(geography,geography)"),
   postgisObj("operator", "operator", "&&(geography,geography)"),
-].join(",")}) SELECT (EXISTS(SELECT 1 FROM postgis) AND NOT EXISTS(SELECT 1 FROM req WHERE req.o IS NULL OR NOT EXISTS(SELECT 1 FROM pg_catalog.pg_depend d CROSS JOIN postgis WHERE d.classid=req.c AND d.objid=req.o AND d.objsubid=0 AND d.refclassid='pg_catalog.pg_extension'::pg_catalog.regclass AND d.refobjid=postgis.oid AND d.deptype='e'))) AS ready`;
+].join(
+  ","
+)}) SELECT (EXISTS(SELECT 1 FROM postgis) AND NOT EXISTS(SELECT 1 FROM req WHERE req.o IS NULL OR NOT EXISTS(SELECT 1 FROM pg_catalog.pg_depend d CROSS JOIN postgis WHERE d.classid=req.c AND d.objid=req.o AND d.objsubid=0 AND d.refclassid='pg_catalog.pg_extension'::pg_catalog.regclass AND d.refobjid=postgis.oid AND d.deptype='e'))) AS ready`;
 
 export const ADOPTION_HAZARDS_QUERY = `SELECT c.relname AS "table",c.relpersistence='u' AS unlogged,c.relrowsecurity OR c.relforcerowsecurity AS "rowSecurity",EXISTS(SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal) AS triggers,EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class=c.oid AND w.rulename<>'_RETURN') AS rules,EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype='c') AS checks,EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.condeferrable) AS deferrable,(SELECT string_agg('column "'||a.attname||'"',', ' ORDER BY a.attnum) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND a.attcollation<>0 AND a.attcollation<>t.typcollation) AS collated FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=ANY($2::text[]) AND c.relkind IN ('r','p') ORDER BY c.relname`;
 
@@ -249,9 +252,7 @@ export async function pgPreflightSchemaRequirements(
     const { boundaries, first, inside } = catalogCommitBoundaries(program);
     const neki =
       boundaries.length > 0 && (await serverIsNeki(driver, executeRaw));
-    const refused = neki
-      ? (inside ?? (splits ? undefined : first))
-      : undefined;
+    const refused = neki ? (inside ?? (splits ? undefined : first)) : undefined;
     if (refused) throw nekiRefusal(driver.dialect, refused, refused === inside);
 
     const { largeTableRows } = driver.limits ?? DEFAULT_MIGRATION_LIMITS;
@@ -454,7 +455,9 @@ export async function pgProveNamespaceExists(
     throw new MigrationError(
       `PostgreSQL schema "${namespace}" does not exist; create it or fix namespace.`,
       VibORMErrorCode.MIGRATION_INVALID_STATE,
-      { meta: { dialect: driver.dialect, driver: driver.driverName, namespace } }
+      {
+        meta: { dialect: driver.dialect, driver: driver.driverName, namespace },
+      }
     );
   }
 }

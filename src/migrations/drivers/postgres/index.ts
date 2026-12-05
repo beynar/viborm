@@ -110,7 +110,7 @@ import {
   pgRequireNamespace,
   serverIsNeki,
 } from "./runtime";
-import { getPostgresType, PG_TYPE_DEFAULTS } from "./type-mapping";
+import { getPostgresType } from "./type-mapping";
 
 /** PostgreSQL key types with a B-tree opclass (so GROUP BY succeeds) but no hash opclass. */
 const UNHASHABLE_PG_KEY =

@@ -70,14 +70,10 @@ const BUILT_IN_TYPE_SCHEMAS = new Set(["pg_catalog", "information_schema"]);
  * type outside that set is still read — through `udt_name`, the way every
  * snapshot written before `format_type` was consulted holds it.
  */
-/** Cached `pg_index.indnullsnotdistinct` capability per concrete driver instance. */
-const NULLS_NOT_DISTINCT_CACHE = new WeakMap<AnyDriver, boolean>();
-
 export interface PostgresIntrospectionScope {
   readonly namespace: string;
   readonly tables?: readonly string[];
   readonly admittedExtensionTypes: ReadonlySet<string>;
-  /** Concrete driver whose `indnullsnotdistinct` support may be cached across calls. */
   readonly executionDriver?: AnyDriver;
 }
 
@@ -131,7 +127,8 @@ const notExtensionTable = (a: string) =>
 export const POSTGRES_MANAGED_TABLE_NAMES_SOURCE = `SELECT c.relname::text AS table_name,c.relname::text AS name,c.relkind AS relation_kind,c.relispartition AS is_partition FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p') ${notExtensionTable("c")}`;
 export const POSTGRES_MANAGED_TABLE_NAMES_QUERY = `${POSTGRES_MANAGED_TABLE_NAMES_SOURCE} ORDER BY c.relname;`;
 
-const BASE_TYPMOD = "CASE WHEN t.typtype='d' THEN t.typtypmod ELSE a.atttypmod END";
+const BASE_TYPMOD =
+  "CASE WHEN t.typtype='d' THEN t.typtypmod ELSE a.atttypmod END";
 const BASE_TYPNAME = "COALESCE(bt.typname,t.typname)";
 const BASE_TYPSCHEMA = "COALESCE(btn.nspname,tn.nspname)";
 
@@ -152,7 +149,8 @@ export const NULLS_NOT_DISTINCT_QUERY = `SELECT EXISTS (SELECT 1 FROM pg_catalog
 const fkActionCase = (col: string) =>
   `CASE ${col} WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'r' THEN 'RESTRICT' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END`;
 
-const FK_JOIN_BASE = `FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class o ON o.oid=k.conrelid JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid=o.relnamespace JOIN pg_catalog.pg_class r ON r.oid=k.confrelid JOIN pg_catalog.pg_namespace referenced_ns ON referenced_ns.oid=r.relnamespace`;
+const FK_JOIN_BASE =
+  "FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class o ON o.oid=k.conrelid JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid=o.relnamespace JOIN pg_catalog.pg_class r ON r.oid=k.confrelid JOIN pg_catalog.pg_namespace referenced_ns ON referenced_ns.oid=r.relnamespace";
 
 export const FOREIGN_KEYS_SOURCE = `SELECT o.relname AS table_name,k.conname AS constraint_name,la.attname AS column_name,r.relname AS foreign_table_name,ra.attname AS foreign_column_name,${fkActionCase("k.confdeltype")} AS delete_rule,${fkActionCase("k.confupdtype")} AS update_rule,l.ordinality AS ordinal_position ${FK_JOIN_BASE} JOIN LATERAL unnest(k.conkey) WITH ORDINALITY AS l(attnum,ordinality) ON TRUE JOIN LATERAL unnest(k.confkey) WITH ORDINALITY AS rc(attnum,ordinality) ON rc.ordinality=l.ordinality JOIN pg_catalog.pg_attribute la ON la.attrelid=o.oid AND la.attnum=l.attnum JOIN pg_catalog.pg_attribute ra ON ra.attrelid=r.oid AND ra.attnum=rc.attnum WHERE k.contype='f' AND owner_ns.nspname=$1 AND referenced_ns.nspname=$1`;
 
@@ -285,7 +283,8 @@ export const DECISION_SNAPSHOT_QUERY = `SELECT CASE WHEN EXISTS (SELECT 1 FROM p
   .map(([k, q]) => `'${k}',${q}`)
   .join(",")})::text END`;
 
-const asRows = <T>(value: unknown): T[] => (Array.isArray(value) ? (value as T[]) : []);
+const asRows = <T>(value: unknown): T[] =>
+  Array.isArray(value) ? (value as T[]) : [];
 
 /**
  * Parses the JSON payload produced by {@link DECISION_SNAPSHOT_QUERY} into a
@@ -730,25 +729,14 @@ export async function introspectPostgresSchema(
   const enumsResult = { rows: parseJsonArray<PgEnum>(bundle?.enums) };
   const viewsResult = { rows: parseJsonArray<PgView>(bundle?.views) };
 
-  const cachedNnd = scope.executionDriver
-    ? NULLS_NOT_DISTINCT_CACHE.get(scope.executionDriver)
-    : undefined;
-  let hasNullsNotDistinct: boolean;
-  if (cachedNnd !== undefined) {
-    hasNullsNotDistinct = cachedNnd;
-  } else {
-    hasNullsNotDistinct =
-      (
-        await read<{ present: boolean }>(
-          "nulls not distinct",
-          NULLS_NOT_DISTINCT_QUERY,
-          []
-        )
-      ).rows[0]?.present === true;
-    if (scope.executionDriver) {
-      NULLS_NOT_DISTINCT_CACHE.set(scope.executionDriver, hasNullsNotDistinct);
-    }
-  }
+  const hasNullsNotDistinct =
+    (
+      await read<{ present: boolean }>(
+        "nulls not distinct",
+        NULLS_NOT_DISTINCT_QUERY,
+        []
+      )
+    ).rows[0]?.present === true;
   const nullsNotDistinct = hasNullsNotDistinct
     ? "ix.indnullsnotdistinct"
     : "false";

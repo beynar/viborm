@@ -34,13 +34,13 @@ import {
   readViewComment,
   readViewMarker,
 } from "../../view";
+import { groupBy, groupByNested, mapReferentialAction } from "../utils";
+import { type CatalogReader, resolveCatalogNamespace } from "./catalog";
 import {
   MYSQL_PRINTED_CHARACTERS,
   mysqlEnumType,
   parseMySqlEnumValues,
 } from "./type-mapping";
-import { groupBy, groupByNested, mapReferentialAction } from "../utils";
-import { type CatalogReader, resolveCatalogNamespace } from "./catalog";
 import type {
   MySQLColumn,
   MySQLForeignKey,

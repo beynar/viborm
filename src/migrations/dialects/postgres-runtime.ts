@@ -5,8 +5,8 @@
  * no offline authoring, diffing, push, reset, or rollback code).
  */
 
-import { registerRuntimeMigrationDriver } from "../drivers/registry";
 import { postgresRuntimeMigrationDriver } from "../drivers/postgres/runtime";
+import { registerRuntimeMigrationDriver } from "../drivers/registry";
 
 registerRuntimeMigrationDriver(postgresRuntimeMigrationDriver);
 

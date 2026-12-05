@@ -32,7 +32,7 @@ import type {
   MigrationMarkerV1,
 } from "./v1-types";
 
-export { CONTROL_TABLES, type MarkerIdentity };
+export { CONTROL_TABLES, type MarkerIdentity } from "./control-types";
 
 export type ControlPresence =
   | { readonly kind: "missing-table"; readonly table: "state" | "log" | "both" }
@@ -105,7 +105,7 @@ export async function inspectControlPresence(
 ): Promise<ControlPresence> {
   const dialect = requireControlDialect(driver);
   const read = catalog ?? (await dialect.inspectPresence(producer, driver));
-  if (!read.statePresent && !read.logPresent)
+  if (!(read.statePresent || read.logPresent))
     return { kind: "missing-table", table: "both" };
   if (!read.statePresent) return { kind: "missing-table", table: "state" };
   if (!read.logPresent) {
@@ -251,8 +251,7 @@ export function markerUnmovedCondition(
   expected: MarkerIdentity | null
 ): { readonly sql: string; readonly params: unknown[] } {
   const log = qualifiedName(driver, CONTROL_TABLES.log);
-  const at =
-    expected && requireControlDialect(driver).markerMatch(1, expected);
+  const at = expected && requireControlDialect(driver).markerMatch(1, expected);
   const marker = `EXISTS (SELECT 1 FROM ${qualifiedName(driver, CONTROL_TABLES.state)}${at ? ` WHERE singleton = 1 AND ${at.sql}` : ""})`;
   return {
     sql: `(${at ? "" : "NOT "}${marker} AND NOT EXISTS (SELECT 1 FROM ${log} WHERE ${openAttempt(log)}))`,
@@ -303,7 +302,7 @@ export async function readPostgresDecision(
 > {
   const dialect = requireControlDialect(driver);
   const catalog = await dialect.readCatalog?.(producer, driver);
-  if (!(catalog && catalog.statePresent && catalog.logPresent)) return;
+  if (!(catalog?.statePresent && catalog.logPresent)) return;
   await dialect.assertAuthentic(producer, driver, "pair", catalog.catalog);
   const stateTable = qualifiedName(driver, CONTROL_TABLES.state);
   const logTable = qualifiedName(driver, CONTROL_TABLES.log);

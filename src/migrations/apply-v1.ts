@@ -4,13 +4,7 @@
  */
 
 import { isVibORMError, MigrationError, VibORMErrorCode } from "../errors";
-import {
-  assertTransactionalBoundaryHonored,
-  classifyStoredAtomicity,
-  groupContiguousAtomicity,
-  refuseSqliteStepwise,
-  stepStatements,
-} from "./runtime-dispatch";
+import type { MigrationClient } from "./client-driver";
 import {
   type AttemptEvents,
   advanceMarker,
@@ -45,6 +39,7 @@ import {
   selectRoute,
 } from "./graph";
 import type { Sha256 } from "./identity";
+import type { introspectManaged } from "./introspect-managed";
 import {
   commitLockedTransaction,
   type MigrationBatch,
@@ -64,10 +59,15 @@ import {
   markerStanding,
   proveLive,
 } from "./proof";
-import type { MigrationClient } from "./client-driver";
 import { fingerprintDeparsed, fingerprintSnapshot } from "./push-fingerprint";
-import type { introspectManaged } from "./introspect-managed";
 import { openCommand, readCommandControl, remainingSteps } from "./resume";
+import {
+  assertTransactionalBoundaryHonored,
+  classifyStoredAtomicity,
+  groupContiguousAtomicity,
+  refuseSqliteStepwise,
+  stepStatements,
+} from "./runtime-dispatch";
 import { sliceDispatch } from "./sql-blob";
 import { catalogCommitBoundaries, UNCHANGED_CATALOG } from "./statement-safety";
 import type { MigrationStorageReader } from "./storage/contract";
@@ -243,7 +243,12 @@ async function provenNoop(
   target: Sha256,
   options: ApplyV1Options
 ): Promise<ApplyV1Result | undefined> {
-  const decision = await readPostgresDecision(session, driver, lockFree, target);
+  const decision = await readPostgresDecision(
+    session,
+    driver,
+    lockFree,
+    target
+  );
   const marker = decision?.marker;
   if (!marker || unfinishedAttempts(decision.ledger).length > 0) return;
   // A refusal thrown here is decided again, and thrown, under the lock.
@@ -456,7 +461,7 @@ async function applyPathUnderLock(
           },
           item === first &&
             own === undefined &&
-            !(item.transition.adopts?.length) &&
+            !item.transition.adopts?.length &&
             (!needsBootstrap || command.commitsSchemaChangesAlone())
         );
         current = await commitEdgeArrival(

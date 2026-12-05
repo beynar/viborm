@@ -99,7 +99,9 @@ export async function readInvalidIndexes(
   producer: AnyDriver,
   driver: BoundMigrationDriver
 ): Promise<readonly InvalidIndex[]> {
-  return (await driver.controlDialect?.readInvalidIndexes?.(producer, driver)) ?? [];
+  return (
+    (await driver.controlDialect?.readInvalidIndexes?.(producer, driver)) ?? []
+  );
 }
 
 export function boundNamespace(

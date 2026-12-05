@@ -26,9 +26,9 @@ import { sqliteDateTimePhysicalForm } from "../schema/scalars/datetime/physical"
 import { viewFacts } from "../schema/view/facts";
 import { createIdentifierQuoter } from "../sql/identifiers";
 import type { DecimalDescriptor } from "../validation/primitives/decimal-codec";
+import type { MigrationClient } from "./client-driver";
 import { sqliteColumnNullable } from "./drivers/sqlite/introspect";
 import { executeExactSql } from "./execute-dispatch";
-import type { MigrationClient } from "./client-driver";
 import type { ColumnDef, SchemaSnapshot } from "./types";
 import type { MigrationOperationV1 } from "./v1-types";
 

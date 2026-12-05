@@ -471,7 +471,8 @@ export async function introspect(
     const tableCols = columnsByTable.get(tableName) ?? [];
     const tableIndexes = indexesByTable.get(tableName) ?? [];
     const keyIndexed = tableIndexes.some(({ origin }) => origin === "pk");
-    const indexSql = indexSqlByTable.get(tableName) ?? new Map<string, string | null>();
+    const indexSql =
+      indexSqlByTable.get(tableName) ?? new Map<string, string | null>();
     const tableFks = fksByTable.get(tableName) ?? [];
 
     // Build columns

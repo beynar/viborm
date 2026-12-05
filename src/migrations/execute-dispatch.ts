@@ -15,8 +15,8 @@ import {
   type VibORMError,
   VibORMErrorCode,
 } from "../errors";
-import { decodeParameter } from "./runtime-dispatch";
 import type { MigrationBatch } from "./pinned-session";
+import { decodeParameter } from "./runtime-dispatch";
 import { sliceDispatch } from "./sql-blob";
 import { readExecutableStatements } from "./statement-safety";
 import { readFlag } from "./v1-parse-shared";
@@ -452,7 +452,9 @@ async function executeStep(
       step.postcheck.kind === "driver" &&
       isComplementCheck(blob, step.precheck, step.postcheck);
     if (!skipPreProbes) {
-      if (await evaluateCheck(producer, blob, step.postcheck, targetNamespace)) {
+      if (
+        await evaluateCheck(producer, blob, step.postcheck, targetNamespace)
+      ) {
         await onProgress?.(
           { operationId, dispatchId: step.execute.dispatchId, skipped: true },
           "none"
@@ -460,8 +462,10 @@ async function executeStep(
         return;
       }
       if (
-        !isComplementCheck(blob, step.precheck, step.postcheck) &&
-        !(await evaluateCheck(producer, blob, step.precheck, targetNamespace))
+        !(
+          isComplementCheck(blob, step.precheck, step.postcheck) ||
+          (await evaluateCheck(producer, blob, step.precheck, targetNamespace))
+        )
       ) {
         throw new MigrationError(
           `Proven step ${operationId} is neither at origin nor destination`,

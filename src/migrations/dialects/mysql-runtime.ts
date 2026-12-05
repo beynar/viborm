@@ -5,8 +5,8 @@
  * authoring, diffing, push, reset, or rollback code).
  */
 
-import { registerRuntimeMigrationDriver } from "../drivers/registry";
 import { mysqlRuntimeMigrationDriver } from "../drivers/mysql/runtime";
+import { registerRuntimeMigrationDriver } from "../drivers/registry";
 
 registerRuntimeMigrationDriver(mysqlRuntimeMigrationDriver);
 

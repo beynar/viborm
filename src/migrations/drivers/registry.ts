@@ -205,8 +205,7 @@ function findMigrationDriver(
   const driver = name === undefined ? undefined : driverRegistry.get(name);
   if (driver) {
     if (requireFull && name !== undefined && !fullDrivers.has(name)) {
-      const entry =
-        dialect === "postgresql" ? "postgres" : dialect;
+      const entry = dialect === "postgresql" ? "postgres" : dialect;
       throw new MigrationError(
         `Migration driver "${driverName}" only registered its runtime driver; import "viborm/migrations/${entry}" for authoring commands.`,
         VibORMErrorCode.DRIVER_NOT_SUPPORTED,

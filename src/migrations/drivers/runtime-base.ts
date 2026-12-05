@@ -92,7 +92,9 @@ export abstract class RuntimeMigrationDriver {
    */
   async proveNamespaceExists(
     _executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
-  ): Promise<void> {}
+  ): Promise<void> {
+    // Default: dialect has no namespace preflight.
+  }
 
   /**
    * Checks dialect-specific schema prerequisites before live effects run.
@@ -149,9 +151,7 @@ export abstract class RuntimeMigrationDriver {
    * Single-statement live catalog bundle for pre-lock PostgreSQL no-op proof
    * when `catalogDigestQuery` is omitted (lightweight runtime PostgreSQL driver).
    */
-  decisionSnapshotQuery?(
-    this: BoundMigrationDriver
-  ): {
+  decisionSnapshotQuery?(this: BoundMigrationDriver): {
     readonly sql: string;
     readonly parameters: unknown[];
     readonly parse: (raw: unknown) => SchemaSnapshot | undefined;

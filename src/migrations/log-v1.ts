@@ -5,10 +5,7 @@
 
 import { MigrationError, VibORMErrorCode } from "../errors";
 import { admitLiveMigrationCapability } from "./admission";
-import {
-  getRuntimeClientDriver,
-  type MigrationClient,
-} from "./client-driver";
+import { getRuntimeClientDriver, type MigrationClient } from "./client-driver";
 import { readControlState, refusePartialControl } from "./control";
 import { resolveCommandDriver } from "./pinned-session";
 import type { LedgerEventV1 } from "./v1-types";

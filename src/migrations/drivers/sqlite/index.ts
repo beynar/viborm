@@ -47,7 +47,6 @@ import {
 } from "../../raw-index";
 import { canonicalizeSqliteStorage } from "../../sqlite-storage-audit";
 import { readExecutableStatements } from "../../statement-safety";
-import type { MigrationOperationV1 } from "../../v1-types";
 import type {
   AutoViewStorage,
   ColumnDef,
@@ -56,6 +55,7 @@ import type {
   TableDef,
   ViewDef,
 } from "../../types";
+import type { MigrationOperationV1 } from "../../v1-types";
 import { viewMarker } from "../../view";
 import type {
   AddColumnOperation,
@@ -81,17 +81,17 @@ import type {
   SqlViewWriter,
 } from "../base";
 import { SqlMigrationDriver } from "../sql";
-import { getSQLiteType } from "./type-mapping";
 import type { MigrationCapabilities } from "../types";
 import { sqliteControlDialect } from "./control";
-import { sqliteLockBridge } from "./lock-bridge";
 import { introspect } from "./introspect";
+import { sqliteLockBridge } from "./lock-bridge";
 import {
   SQLITE_CAPABILITIES,
   sqliteAdoptionHazards,
   sqlitePreflightSchemaRequirements,
   sqliteRunWithForeignKeysLifted,
 } from "./runtime";
+import { getSQLiteType } from "./type-mapping";
 
 const COMPUTED_DEFAULT_PREFIX = /^(?:CURRENT_(?:TIME|DATE|TIMESTAMP)|\()/i;
 
@@ -1740,7 +1740,12 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       ) => Promise<R>
     ) => Promise<T>
   ): Promise<T> {
-    return sqliteRunWithForeignKeysLifted(pinned, statements, transactional, run);
+    return sqliteRunWithForeignKeysLifted(
+      pinned,
+      statements,
+      transactional,
+      run
+    );
   }
 
   override canonicalizeLiveStorage(

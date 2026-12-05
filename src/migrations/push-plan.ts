@@ -12,12 +12,10 @@ import type { ResolvedRelationIndex } from "../schema/validation/relation-resolu
 import { isRecord } from "../validation/value-guards";
 import { canonicalizeJson, canonicalizeJsonText } from "./canonical-json";
 import { classifyGeneratedAtomicity, dispatchAt } from "./compile";
-import {
-  introspectManaged,
-  withoutControlTables,
-} from "./introspect-managed";
+import { introspectManaged, withoutControlTables } from "./introspect-managed";
 
-export { introspectManaged };
+export { introspectManaged } from "./introspect-managed";
+
 import type {
   BoundMigrationDriver,
   DDLContext,

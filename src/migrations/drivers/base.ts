@@ -34,13 +34,9 @@ import type {
 } from "../types";
 import { defaultGeneratedPrimaryKeyName, derivedMigrationName } from "../utils";
 import type { PushTargetIdentity } from "../v1-types";
-import {
-  type AdoptionHazard,
-  type ControlTableNames,
-  RuntimeMigrationDriver,
-} from "./runtime-base";
+import { RuntimeMigrationDriver } from "./runtime-base";
 
-export type { AdoptionHazard, ControlTableNames };
+export type { AdoptionHazard, ControlTableNames } from "./runtime-base";
 
 const ARRAY_TYPE = /\[\]$/;
 

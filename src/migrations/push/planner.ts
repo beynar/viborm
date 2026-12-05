@@ -1,24 +1,15 @@
 import type { AnyDriver } from "../../drivers/driver";
-import { CLIENT_DIAGNOSTICS } from "../../drivers/execution-context";
-import {
-  type DiagnosticDisclosure,
-  MigrationError,
-  VibORMErrorCode,
-} from "../../errors";
-import type { AnyModel } from "../../schema/model";
+import { MigrationError, VibORMErrorCode } from "../../errors";
 import type { ResolvedRelationIndex } from "../../schema/validation/relation-resolution";
-import {
-  getPushMigrationDriver,
-  type MigrationClient,
-} from "../client-driver";
 import { admitLiveMigrationCapability } from "../admission";
+import { getPushMigrationDriver, type MigrationClient } from "../client-driver";
 import {
   type DiffOptions,
   diff,
   type IndexPredicateCanonicalizer,
   isDestructiveOperation,
 } from "../differ";
-import type { BoundMigrationDriver, MigrationDriver } from "../drivers";
+import type { MigrationDriver } from "../drivers";
 import { emptyManagedSnapshot } from "../empty-snapshot";
 import { applyNativeRename } from "../native-rename";
 import {
@@ -52,7 +43,7 @@ import {
   formatDestructiveOperation,
 } from "./format";
 
-export { getPushMigrationDriver, type MigrationClient };
+export { getPushMigrationDriver, type MigrationClient } from "../client-driver";
 
 export interface PushOptions {
   /** Planner-only auto-resolution; public V1 push does not expose this key. */

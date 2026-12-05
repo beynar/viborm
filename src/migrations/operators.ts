@@ -6,17 +6,9 @@
 
 import type { AnyDriver } from "../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../errors";
-import { admitLiveMigrationCapability } from "./admission";
 import { bytesEqual, canonicalizeJson } from "./canonical-json";
 import { qualifiedName, readInvalidIndexes } from "./catalog-runtime";
-import { getPushMigrationDriver, type MigrationClient } from "./client-driver";
-import {
-  assertTransactionalBoundaryHonored,
-  classifyStoredAtomicity,
-  groupContiguousAtomicity,
-  refuseSqliteStepwise,
-  stepStatements,
-} from "./runtime-dispatch";
+import type { MigrationClient } from "./client-driver";
 import {
   advanceMarker,
   appendLedger,
@@ -25,9 +17,7 @@ import {
   isTableMissing,
   ledgerEvent,
   type MigrationControlRead,
-  readControlState,
   refuseIncompatibleHistory,
-  refusePartialControl,
   unfinishedAttempts,
 } from "./control";
 import { diff, isDestructiveOperation } from "./differ";
@@ -48,6 +38,7 @@ import {
   statesFrom,
 } from "./graph";
 import type { Sha256 } from "./identity";
+import { introspectManaged } from "./introspect-managed";
 import {
   commitLockedTransaction,
   letLockGo,
@@ -65,7 +56,6 @@ import {
 } from "./proof";
 import { renderMigrationReview } from "./public-view";
 import { fingerprintLive } from "./push-fingerprint";
-import { introspectManaged } from "./introspect-managed";
 import { approveDestructiveOperations } from "./resolver";
 import {
   countUnanswered,
@@ -73,6 +63,13 @@ import {
   readCommandControl,
   remainingSteps,
 } from "./resume";
+import {
+  assertTransactionalBoundaryHonored,
+  classifyStoredAtomicity,
+  groupContiguousAtomicity,
+  refuseSqliteStepwise,
+  stepStatements,
+} from "./runtime-dispatch";
 import { sliceDispatch } from "./sql-blob";
 import type {
   MigrationStorageReader,

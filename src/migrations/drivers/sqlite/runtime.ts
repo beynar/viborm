@@ -18,7 +18,10 @@ import {
 } from "../../../adapters/databases/sqlite/storage/sql-lexing";
 import type { AnyDriver } from "../../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
-import { liftForeignKeyPragmas, withForeignKeysLifted } from "../../foreign-keys";
+import {
+  liftForeignKeyPragmas,
+  withForeignKeysLifted,
+} from "../../foreign-keys";
 import { canonicalizeSqliteStorage } from "../../sqlite-storage-audit";
 import type { SchemaSnapshot } from "../../types";
 import type { MigrationOperationV1 } from "../../v1-types";
@@ -27,14 +30,11 @@ import {
   refuseRelationCollision,
   viewRelationNames,
 } from "../../view";
-import {
-  type AdoptionHazard,
-  RuntimeMigrationDriver,
-} from "../runtime-base";
+import { type AdoptionHazard, RuntimeMigrationDriver } from "../runtime-base";
 import type { MigrationCapabilities } from "../types";
 import { sqliteControlDialect } from "./control";
-import { sqliteLockBridge } from "./lock-bridge";
 import { autoTableComment, introspect, sqliteTableHazards } from "./introspect";
+import { sqliteLockBridge } from "./lock-bridge";
 
 const RECREATION_PREFIX = "__new_";
 const CREATE_TABLE = /^CREATE\s+TABLE\s+/i;
@@ -345,7 +345,12 @@ export class SQLiteRuntimeMigrationDriver extends RuntimeMigrationDriver {
       ) => Promise<R>
     ) => Promise<T>
   ): Promise<T> {
-    return sqliteRunWithForeignKeysLifted(pinned, statements, transactional, run);
+    return sqliteRunWithForeignKeysLifted(
+      pinned,
+      statements,
+      transactional,
+      run
+    );
   }
 
   override canonicalizeLiveStorage(

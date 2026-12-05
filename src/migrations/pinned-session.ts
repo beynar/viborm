@@ -8,10 +8,7 @@
  * the bound migration driver.
  */
 
-import type {
-  AnyDriver,
-  MigrationFrame,
-} from "../drivers/driver";
+import type { AnyDriver, MigrationFrame } from "../drivers/driver";
 import { normalizeDriverError } from "../drivers/error-mapping";
 import {
   createExecutionContext,

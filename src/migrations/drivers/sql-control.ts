@@ -18,6 +18,8 @@ import type { SchemaSnapshot, TableDef } from "../types";
 import { readFlag } from "../v1-parse-shared";
 import type { BoundMigrationDriver } from ".";
 
+const SINGLETON_INT_TYPE = /^(?:int|integer|int4)(?:\(\d+\))?$/i;
+
 function hasExpectedShape(
   table: TableDef,
   driver: BoundMigrationDriver,
@@ -32,7 +34,7 @@ function hasExpectedShape(
       return (
         column.name === name &&
         (name === "singleton"
-          ? /^(?:int|integer|int4)(?:\(\d+\))?$/i.test(column.type.trim())
+          ? SINGLETON_INT_TYPE.test(column.type.trim())
           : column.type.toLowerCase() === type.toLowerCase()) &&
         column.nullable ===
           (driver.target.dialect === "sqlite" &&
@@ -100,12 +102,15 @@ export async function assertSqlControlAuthentic(
     }
     const flag = readFlag(Object.values(result.rows[0]!)[0]);
     if (flag === undefined) {
-      throw invalidControlState("Control attachment probe returned invalid flag");
+      throw invalidControlState(
+        "Control attachment probe returned invalid flag"
+      );
     }
     attached = flag;
   } catch (failure) {
     if (failure instanceof MigrationError) throw failure;
     throw unreadableControl(unauthControlMessage(scope, "unreadable"), failure);
   }
-  if (attached) throw invalidControlState(unauthControlMessage(scope, "attached"));
+  if (attached)
+    throw invalidControlState(unauthControlMessage(scope, "attached"));
 }

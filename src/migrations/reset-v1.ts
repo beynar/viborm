@@ -46,6 +46,7 @@ import {
   selectRoute,
 } from "./graph";
 import { domainHash, HASH_DOMAIN, type Sha256 } from "./identity";
+import { introspectManaged } from "./introspect-managed";
 import { planLiveNamespaceReset } from "./live-reset";
 import {
   commitLockedTransaction,
@@ -56,7 +57,6 @@ import {
 import { assertAdoptable, assertLockedSinceDecision, proveLive } from "./proof";
 import type { MigrationClient } from "./push/planner";
 import { fingerprintLive } from "./push-fingerprint";
-import { introspectManaged } from "./introspect-managed";
 import {
   confirmedPrefix,
   openCommand,

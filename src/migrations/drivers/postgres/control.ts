@@ -116,7 +116,10 @@ async function readPostgresControlCatalog(
     ));
   } catch (failure) {
     throwIfCatalogRefusal("control catalog", failure);
-    throw unreadableControl(unauthControlMessage("pair", "unreadable"), failure);
+    throw unreadableControl(
+      unauthControlMessage("pair", "unreadable"),
+      failure
+    );
   }
   if (rows.length !== 2) {
     throw invalidControlState("Control catalog read must return 2 rows");

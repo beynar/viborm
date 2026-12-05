@@ -13,8 +13,8 @@ import type { AnyDriver } from "../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../errors";
 import { CONTROL_TABLES } from "./control";
 import { snapshotExactArray } from "./input-boundary";
-import type { MigrationTarget, SchemaSnapshot } from "./types";
 import { normalizeDialect } from "./runtime-utils";
+import type { MigrationTarget, SchemaSnapshot } from "./types";
 
 export const MANAGED_TABLES = Symbol("migration managed tables");
 /** The client's resolved limits (plans S1, T5a), bound with its driver. */

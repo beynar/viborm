@@ -1,6 +1,6 @@
 import { createClient } from "@client/client";
-import { s } from "@schema";
 import { CLIENT_DIAGNOSTICS } from "@drivers/execution-context";
+import { s } from "@schema";
 import { VibORMErrorCode } from "@src/errors";
 import { createMigrationClient } from "@src/migrations/client";
 import {
@@ -277,14 +277,11 @@ describe("PostgresRuntimeMigrationDriver", () => {
       }
       return [];
     };
-    const bound = Object.assign(
-      Object.create(postgresRuntimeMigrationDriver),
-      {
-        namespace: "public",
-        target: { dialect: "postgresql" as const, namespace: "public" },
-        executionDriver: driver,
-      }
-    );
+    const bound = Object.assign(Object.create(postgresRuntimeMigrationDriver), {
+      namespace: "public",
+      target: { dialect: "postgresql" as const, namespace: "public" },
+      executionDriver: driver,
+    });
     const decision = await readPostgresDecision(driver, bound, "TRUE");
     expect(decision?.digest).toBeUndefined();
     expect(decision?.liveSnapshot?.tables.map((t) => t.name)).toEqual([
@@ -372,7 +369,7 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
     const rt = new MySQLRuntimeMigrationDriver();
     expect(rt.escapeIdentifier("a`b")).toBe("`a``b`");
     expect(() => rt.escapeIdentifier(null as unknown as string)).toThrowError(
-      /Cannot escape/
+      "Cannot escape"
     );
     expect(rt.generateSelectTarget()).toBeNull();
     expect(rt.provesLockAcquired([{ acquired: 1 }])).toBe(true);
@@ -429,7 +426,11 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
     }
     const minimal = new MinimalRuntime();
     expect(
-      await minimal.preflightSchemaRequirements([], async () => ({ rows: [] }), [])
+      await minimal.preflightSchemaRequirements(
+        [],
+        async () => ({ rows: [] }),
+        []
+      )
     ).toBe(false);
     expect(await minimal.holdsSessionLock(async () => ({ rows: [] }))).toBe(
       false
@@ -474,7 +475,9 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
       ["t"],
       async (sql: string) => {
         if (sql.includes("information_schema.SCHEMATA"))
-          return { rows: [{ name: "app", SCHEMA_NAME: "app", schema_name: "app" }] };
+          return {
+            rows: [{ name: "app", SCHEMA_NAME: "app", schema_name: "app" }],
+          };
         if (sql.includes("information_schema.TABLES"))
           return {
             rows: [
@@ -528,8 +531,8 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
       }))
     ).rejects.toMatchObject({ code: VibORMErrorCode.DRIVER_NOT_SUPPORTED });
     const fakeFrame = {
-      commit: async () => {},
-      rollback: async () => {},
+      commit: () => Promise.resolve(),
+      rollback: () => Promise.resolve(),
     };
     const frameDriver = Object.assign(Object.create(bareDriver), {
       openMigrationFrame: async () => fakeFrame,
@@ -606,22 +609,22 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
       sql: "encoding::json::decode(payload).revision = $p1 AND encoding::json::decode(payload).pathHash = $p2",
       params: [1, "h"],
     });
-    expect(surrealControlDialect.createTableSql(surrealBound, "state")).toContain(
-      "DEFINE TABLE _viborm_migration_state SCHEMAFULL;"
-    );
+    expect(
+      surrealControlDialect.createTableSql(surrealBound, "state")
+    ).toContain("DEFINE TABLE _viborm_migration_state SCHEMAFULL;");
     expect(surrealControlDialect.createTableSql(surrealBound, "log")).toContain(
       "DEFINE TABLE _viborm_migration_log SCHEMAFULL;"
     );
 
-    const mockSurreal = (
-      fn: (sql: string, params?: unknown[]) => unknown[]
-    ) =>
+    const mockSurreal = (fn: (sql: string, params?: unknown[]) => unknown[]) =>
       ({
         _executeRaw: async (sql: string, params?: unknown[]) => ({
           rows: fn(sql, params),
           rowCount: 1,
         }),
-      }) as unknown as Parameters<typeof surrealControlDialect.inspectPresence>[0];
+      }) as unknown as Parameters<
+        typeof surrealControlDialect.inspectPresence
+      >[0];
 
     expect(
       await surrealControlDialect.inspectPresence(
@@ -714,7 +717,7 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
       "postgresql"
     );
     expect(() => isolatedRegistry.getMigrationDriver(pgMock)).toThrowError(
-      /only registered its runtime driver/
+      "only registered its runtime driver"
     );
     vi.resetModules();
 
@@ -751,12 +754,12 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
           storage,
           extra: true,
         } as unknown as Parameters<typeof createRuntimeMigrationClient>[1])
-      ).toThrowError(/unknown key extra/);
+      ).toThrowError("unknown key extra");
       expect(() =>
         createRuntimeMigrationClient(okDb, {
           storage: {} as unknown as typeof storage,
         })
-      ).toThrowError(/MigrationStorageReader/);
+      ).toThrowError("MigrationStorageReader");
 
       // Snowflake refusal
       const snowClient = {
@@ -765,7 +768,7 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
       } as unknown as Parameters<typeof createRuntimeMigrationClient>[0];
       expect(() =>
         createRuntimeMigrationClient(snowClient, { storage })
-      ).toThrowError(/Snowflake has no migrations/);
+      ).toThrowError("Snowflake has no migrations");
 
       // Preserves [CLIENT_DIAGNOSTICS] and annotates apply failures with step: "apply"
       const diagClient = Object.assign(Object.create(okDb), {

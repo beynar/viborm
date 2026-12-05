@@ -12,7 +12,6 @@ import type { IdDomain } from "@validation/primitives/id-codec";
 
 import type { Scalar, ScalarState } from "@schema/scalars";
 import { type Sql, sql } from "@sql";
-import type { AnyDriver } from "../../../drivers/driver";
 import {
   MigrationError,
   UnsupportedOperationError,
@@ -113,13 +112,16 @@ import type {
   SqlViewWriter,
 } from "../base";
 import { SqlMigrationDriver } from "../sql";
-import {
-  getMySQLType,
-  MYSQL_TYPE_DEFAULTS,
-  mysqlEnumType,
-} from "./type-mapping";
 import type { MigrationCapabilities } from "../types";
 import { type CatalogReader, resolveCatalogNamespace } from "./catalog";
+import { mysqlControlDialect } from "./control";
+import { introspect as introspectMySQL } from "./introspect";
+import {
+  mysqlAcquireLockStatement,
+  mysqlLockAnswer,
+  mysqlReleaseLockStatement,
+  mysqlSelectTargetStatement,
+} from "./pinned-session";
 import {
   MYSQL_CAPABILITIES,
   MYSQL_LOCK_TIMEOUT_SECONDS,
@@ -132,14 +134,11 @@ import {
   mysqlUnboundProgramPreamble,
 } from "./runtime";
 import { runSequentialProgram } from "./sequential-program";
-import { mysqlControlDialect } from "./control";
-import { introspect as introspectMySQL } from "./introspect";
 import {
-  mysqlAcquireLockStatement,
-  mysqlLockAnswer,
-  mysqlReleaseLockStatement,
-  mysqlSelectTargetStatement,
-} from "./pinned-session";
+  getMySQLType,
+  MYSQL_TYPE_DEFAULTS,
+  mysqlEnumType,
+} from "./type-mapping";
 
 const MYSQL_POINT_ATTRIBUTE_START = MYSQL_TYPE_DEFAULTS.point.indexOf(" ");
 const MYSQL_POINT_BASE_TYPE = MYSQL_TYPE_DEFAULTS.point.slice(
