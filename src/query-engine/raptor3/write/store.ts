@@ -2279,9 +2279,10 @@ export class Store {
     const caps = op.driver.adapter.capabilities;
     if (
       !(
+        op.operation === "create" &&
         caps.supportsCteWithMutations &&
         caps.supportsReturning &&
-        (op.driver.supportsTransactions || op.driver.supportsBatch)
+        op.driver.supportsTransactions
       )
     )
       return undefined;
