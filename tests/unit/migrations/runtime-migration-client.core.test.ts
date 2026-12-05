@@ -965,4 +965,44 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
       Reflect.deleteProperty(registeredPg, "catalogDigestQuery");
     }
   });
+
+  test("SQLite force-reset push removes sqliteX_legacy tables while excluding sqlite_ internal tables", async () => {
+    const driver = createInMemorySQLite3Driver();
+    try {
+      await driver._executeRaw(
+        'CREATE TABLE "sqliteX_legacy" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "name" TEXT)'
+      );
+      await driver._executeRaw(
+        'INSERT INTO "sqliteX_legacy" ("name") VALUES (\'old\')'
+      );
+      const client = createClient({
+        driver,
+        schema: {
+          accounts: s.model({
+            id: s.string().id(),
+          }),
+        },
+      });
+      const migrations = createMigrationClient(client);
+      const preview = await migrations.push({ forceReset: true, dryRun: true });
+      expect(preview.outcome).toBe("planned");
+      expect(preview.consent).toBeDefined();
+      const applied = await migrations.push({
+        forceReset: true,
+        consent: preview.consent,
+      });
+      expect(applied.outcome).toBe("applied");
+
+      const remaining = await driver._executeRaw<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name"
+      );
+      expect(remaining.rows.map((r) => r.name)).toEqual(["accounts"]);
+      const internal = await driver._executeRaw<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+      );
+      expect(internal.rows).toHaveLength(1);
+    } finally {
+      await driver.disconnect();
+    }
+  });
 });

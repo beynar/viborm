@@ -276,7 +276,7 @@ export async function introspect(
   // application's similarly named tables stay visible.
   // The views and triggers ride along too: any carrying VibORM's marker belong to this schema.
   const relationsResult = await executeRaw<SqliteTable>(
-    `SELECT name, sql, type, tbl_name FROM sqlite_master WHERE ((type IN ('table', 'view', 'trigger') AND name NOT GLOB 'sqlite_*' AND name <> ?${reservedTablePrefixes === "_cf_" ? " AND name NOT GLOB '_cf_*'" : ""}) OR (type = 'index' AND sql IS NOT NULL)) ORDER BY name`,
+    `SELECT name, sql, type, tbl_name FROM sqlite_master WHERE (((type = 'table' OR type = 'view' OR type = 'trigger') AND name NOT GLOB 'sqlite_*' AND name <> ?${reservedTablePrefixes === "_cf_" ? " AND name NOT GLOB '_cf_*'" : ""}) OR (type = 'index' AND sql IS NOT NULL)) ORDER BY name`,
     [BATCH_REFS_TABLE]
   );
 

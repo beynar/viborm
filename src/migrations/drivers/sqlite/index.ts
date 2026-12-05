@@ -1722,7 +1722,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
 
   generateInventoryTables(): { sql: string; params: unknown[] } {
     return {
-      sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
       params: [],
     };
   }
