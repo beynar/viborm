@@ -1157,8 +1157,23 @@ export class SqlQueries extends Queries {
     this.#rows.set(alias, model);
     return alias;
   }
+  #cteSources: ReadonlyMap<AnyModel, string> | undefined;
+  withCteSources<T>(sources: ReadonlyMap<AnyModel, string>, run: () => T): T {
+    const outer = this.#cteSources;
+    this.#cteSources = sources;
+    try {
+      return run();
+    } finally {
+      this.#cteSources = outer;
+    }
+  }
   #tbl(model: AnyModel, alias?: string): Sql {
     if (alias !== undefined) this.#rows.set(alias, model);
+    const cte = this.#cteSources?.get(model);
+    if (cte !== undefined)
+      return alias !== undefined
+        ? this.#aliasedIdent(cte, alias)
+        : this.#escaped(cte);
     return this.#tableNamed(tableOf(model), alias);
   }
   table(model: AnyModel, alias?: string): Sql {

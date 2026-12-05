@@ -18,6 +18,7 @@ import {
   type PreparedProjection,
   type Query,
   readUpdate,
+  refusesWhileDecoding,
   returningSafeProjection,
 } from "../shared/query";
 import type { EngineSchema, Input } from "../shared/schema";
@@ -2000,6 +2001,14 @@ export class Store {
       return values;
     };
     later.sort(([a], [b]) => a - b);
+    const cteStep =
+      sentFrom === 0 && last && needed.size === 0 && later.length === 0
+        ? this.#cteInsertStep(to)
+        : undefined;
+    if (cteStep !== undefined) {
+      this.#sent = to;
+      return [cteStep];
+    }
     for (let at = sentFrom; at < to; at++) {
       const entry = log[at]!;
       const place = at;
@@ -2255,6 +2264,169 @@ export class Store {
     return steps;
   }
 
+  /**
+   * Folds a standalone multi-table pure-insert call (e.g. nested `create` with
+   * optional `select`/`include`) into one atomic PostgreSQL data-modifying CTE
+   * statement so it runs in a single roundtrip without `BEGIN`/`COMMIT`.
+   */
+  #cteInsertStep(to: number): Step | undefined {
+    const { w, op } = this;
+    const caps = op.driver.adapter.capabilities;
+    if (
+      !(
+        caps.supportsCteWithMutations &&
+        caps.supportsReturning &&
+        (op.driver.supportsTransactions || op.driver.supportsBatch)
+      )
+    )
+      return undefined;
+    if (op.scope?.domain !== undefined || this.wt !== undefined)
+      return undefined;
+    if ((this.#used?.size ?? 0) > 0 || to < 2) return undefined;
+
+    const log = this.#log;
+    const lastEntry = log[to - 1];
+    const read = lastEntry?.k === "r" ? lastEntry : undefined;
+    const insertEnd = read ? to - 1 : to;
+    if (insertEnd < 2) return undefined;
+    if (
+      read &&
+      !(
+        read.p !== undefined &&
+        read.rs.length === 1 &&
+        read.at === undefined &&
+        !refusesWhileDecoding(read.p)
+      )
+    )
+      return undefined;
+
+    const settledOf = (row: Row): Input => {
+      const computes = this.#about(row).b;
+      const values: Input = {};
+      for (const field in row) {
+        const value = computes?.[field] ?? row[field];
+        if (
+          value !== undefined &&
+          !(value instanceof Pending && value.r === row)
+        )
+          values[field] = value;
+      }
+      return values;
+    };
+
+    interface CteGroup {
+      readonly model: AnyModel;
+      readonly relation?: string;
+      readonly columns: readonly string[];
+      readonly rows: Row[];
+      readonly settled: Input[];
+      readonly cte: string;
+    }
+
+    const groups: CteGroup[] = [];
+    const byModel = new Map<AnyModel, CteGroup>();
+    let totalBinds = 0;
+
+    for (let at = 0; at < insertEnd; at++) {
+      const entry = log[at]!;
+      if (entry.k !== "i" || entry.rt || entry.at !== undefined)
+        return undefined;
+      const model = this.#about(entry.r).m;
+      const values = settledOf(entry.r);
+      const existing = byModel.get(model);
+      if (existing === undefined) {
+        const columns = objKeys(values);
+        const group: CteGroup = {
+          model,
+          relation: entry.l,
+          columns,
+          rows: [entry.r],
+          settled: [values],
+          cte: `__viborm_i${groups.length}`,
+        };
+        groups.push(group);
+        byModel.set(model, group);
+        totalBinds += columns.length;
+      } else {
+        if (
+          groups.at(-1) !== existing ||
+          entry.l !== existing.relation ||
+          !w.bsd(model, existing.columns, existing.rows.length, values)
+        )
+          return undefined;
+        existing.rows.push(entry.r);
+        existing.settled.push(values);
+        totalBinds += existing.columns.length;
+      }
+    }
+
+    if (groups.length < 2) return undefined;
+    const maxBinds = op.driver.maxBindParametersPerStatement;
+    if (maxBinds !== undefined && totalBinds + 16 > maxBinds) return undefined;
+
+    const readModels = new Set<AnyModel>();
+    let rootCte: string | undefined;
+    if (read) {
+      const rootGroup = byModel.get(read.m);
+      if (
+        rootGroup === undefined ||
+        rootGroup.rows.length !== 1 ||
+        rootGroup.rows[0] !== read.rs[0]
+      )
+        return undefined;
+      rootCte = rootGroup.cte;
+      readModels.add(read.m);
+      if (
+        !cteSafeProjection(
+          read.m,
+          read.p!,
+          byModel,
+          readModels,
+          new Set([read.m]),
+          true
+        )
+      )
+        return undefined;
+    }
+
+    const step: Step = {
+      wr: true,
+      w: async () => {
+        const built = await Promise.all(
+          groups.map(async (group) => {
+            const stmt = await w.insert(
+              group.model,
+              group.settled.map((values) => this.#said(values)),
+              group.relation
+            );
+            return {
+              model: group.model,
+              statement: stmt.sql,
+              cte: group.cte,
+              read: readModels.has(group.model),
+            };
+          })
+        );
+        const cteSql = op.answeringInserts(
+          built,
+          read && rootCte
+            ? { model: read.m, cte: rootCte, projection: read.p! }
+            : undefined
+        );
+        return [{ model: read?.m ?? groups[0]!.model, sql: cteSql }];
+      },
+      t: (sent) => {
+        for (const group of groups)
+          for (const row of group.rows) this.#about(row).i = 1;
+        if (read) {
+          (this.#heard ??= new Map()).set(to - 1, sent);
+          read.tk?.(sent);
+        }
+      },
+    };
+    return step;
+  }
+
   #whole(
     entry: AllEntry | SkippingEntry | EitherEntry
   ): Statement[] | Promise<Statement[]> {
@@ -2409,4 +2581,79 @@ export class Store {
       throw error;
     }
   }
+}
+
+function isScalarOrderBy(model: AnyModel, orderBy: unknown): boolean {
+  if (orderBy === undefined) return true;
+  const scalars = scalarsOf(model);
+  const items = isArr(orderBy) ? orderBy : [orderBy];
+  for (const item of items) {
+    if (typeof item !== "object" || item === null) return false;
+    for (const key of objKeys(item)) {
+      if (!hasOwn(scalars, key)) return false;
+    }
+  }
+  return true;
+}
+
+function cteSafeProjection(
+  model: AnyModel,
+  projection: PreparedProjection,
+  byModel: ReadonlyMap<
+    AnyModel,
+    { readonly rows: readonly Row[]; readonly settled: readonly Input[] }
+  >,
+  readModels: Set<AnyModel>,
+  visited: ReadonlySet<AnyModel>,
+  sourceInserted: boolean
+): boolean {
+  for (const field of projection.fields) {
+    if (field.kind === "scalar") continue;
+    if (field.kind !== "relation") return false;
+    const { edge, arguments: nested, projection: child } = field;
+    if (
+      field.recurrence !== undefined ||
+      field.linkRow !== undefined ||
+      edge.kind !== "reference" ||
+      edge.discriminator !== undefined ||
+      nested.selector !== undefined ||
+      nested.cursor !== undefined ||
+      !isScalarOrderBy(edge.target, nested.orderBy)
+    )
+      return false;
+    const targetInserted = byModel.has(edge.target);
+    if (targetInserted) {
+      if (!sourceInserted || visited.has(edge.target)) return false;
+      if (edge.owner === "source") {
+        const srcRows = byModel.get(model)!.rows;
+        const dstRows = byModel.get(edge.target)!.rows;
+        for (const srcRow of srcRows) {
+          const matchesInserted = dstRows.some((dstRow) =>
+            edge.pairs.every(
+              (pair) =>
+                srcRow[pair.source] !== undefined &&
+                srcRow[pair.source] !== null &&
+                same(srcRow[pair.source], dstRow[pair.target])
+            )
+          );
+          if (!matchesInserted) return false;
+        }
+      }
+      readModels.add(edge.target);
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(edge.target);
+    if (
+      !cteSafeProjection(
+        edge.target,
+        child,
+        byModel,
+        readModels,
+        nextVisited,
+        targetInserted
+      )
+    )
+      return false;
+  }
+  return true;
 }

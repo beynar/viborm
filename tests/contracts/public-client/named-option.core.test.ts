@@ -109,6 +109,18 @@ describe("named", () => {
       },
       named: true,
     });
+    expect(driver.sent.length).toBeGreaterThanOrEqual(1);
+    expect(driver.sent.every((sent) => sent.named === true)).toBe(true);
+
+    driver.sent.length = 0;
+    await client.owner.update({
+      where: { id: "o1" },
+      data: {
+        name: "two",
+        pets: { create: [{ id: "p3", name: "c" }] },
+      },
+      named: true,
+    });
     expect(driver.sent.length).toBeGreaterThan(1);
     expect(driver.sent.every((sent) => sent.named === true)).toBe(true);
   });

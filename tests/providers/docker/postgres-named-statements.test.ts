@@ -464,7 +464,7 @@ describeIf("postgres.js named, the call option", () => {
       named: true,
     });
     const texts = await preparedTexts(sql);
-    expect(texts.some((text) => text.startsWith("INSERT INTO"))).toBe(true);
+    expect(texts.some((text) => text.includes("INSERT INTO"))).toBe(true);
     expect(texts.some((text) => text.includes(PETS))).toBe(true);
     await sql.end();
   });
