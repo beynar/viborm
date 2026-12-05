@@ -322,8 +322,8 @@ describeIfPg("tenant migrator in a Durable Object (PostgreSQL)", () => {
     for (let poll = 0; poll < 100 && blocked === 0; poll += 1) {
       await wait(50);
       const waiting = await holder.query(
-        "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database() AND query LIKE $1",
-        [`%${namespace}%`]
+        "SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT l.granted AND n.nspname = $1 AND c.relname = 'member'",
+        [namespace]
       );
       blocked = waiting.rowCount ?? 0;
     }
