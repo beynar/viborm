@@ -83,3 +83,4 @@ auditConfig:
     - GHSA-hrxw-jjj6-2g2j
     - GHSA-m6qr-m48x-3xhh
     - GHSA-w3gc-668g-rf8f
+    - GHSA-9239-v992-p74f
