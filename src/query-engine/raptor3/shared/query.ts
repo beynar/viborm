@@ -1,4 +1,7 @@
-import { assembleAdapterSelect } from "@adapters/adapter-internals";
+import {
+  assembleAdapterSelect,
+  sharedAdapterFor,
+} from "@adapters/adapter-internals";
 import { passThroughParseField } from "@adapters/adapter-result-parser";
 import type { DatabaseAdapter, EngineFacts } from "@adapters/database-adapter";
 import type { DriverResultParser } from "@drivers/exports";
@@ -1628,7 +1631,11 @@ export abstract class Queries {
     readonly adapter: EngineFacts;
     readonly result?: DriverResultParser;
   }): boolean {
-    return driver.adapter === this.adapter && driver.result === this.result;
+    return (
+      driver.result === this.result &&
+      (driver.adapter === this.adapter ||
+        sharedAdapterFor(driver.adapter) === this.adapter)
+    );
   }
   /**
    * The domain predicate a lowering-time read takes for `model`: the call's

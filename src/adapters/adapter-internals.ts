@@ -18,6 +18,11 @@ interface AdapterInternals {
    * unbound MySQL adapter).
    */
   readonly pinnedTable?: (tableName: string, alias?: string) => Sql;
+  /**
+   * Canonical unmutated adapter equivalent to this one for query-view caching,
+   * or `undefined` when this adapter has been customized or mutated.
+   */
+  readonly sharedAdapter?: () => DatabaseAdapter | undefined;
 }
 
 interface AdapterWithInternals extends DatabaseAdapter {
@@ -77,4 +82,15 @@ export function adapterPinnedTable(
   return ADAPTER_INTERNALS in adapter
     ? (adapter as AdapterWithInternals)[ADAPTER_INTERNALS].pinnedTable
     : undefined;
+}
+
+/**
+ * Canonical unmutated adapter equivalent to `adapter` for `sharedQueries`
+ * caching, or `adapter` itself when customized or mutated.
+ */
+export function sharedAdapterFor(adapter: EngineFacts): EngineFacts {
+  return ADAPTER_INTERNALS in adapter
+    ? ((adapter as AdapterWithInternals)[ADAPTER_INTERNALS].sharedAdapter?.() ??
+        adapter)
+    : adapter;
 }

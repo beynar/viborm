@@ -141,43 +141,66 @@ function deriveDeclaredIdDomains(
     `${nameOf(ctx, model)}.${field}`;
 
   const settleComponent = (members: readonly ReferenceTarget[]) => {
+    let hasAgreed = false;
     let agreed: IdDomain | undefined;
-    let agreedFrom: string | undefined;
+    let agreedModel: Model<any> | undefined;
+    let agreedField = "";
     let conflicted = false;
-    for (const [model, field] of members) {
-      const own = marker(model, field);
-      const declared = declaredDomainOf(model, field);
-      const answers: (readonly [IdDomain | undefined, string])[] =
-        declared === undefined ? [] : [[declared, own]];
-      for (const [tm, tf] of graph.get(model)?.get(field) ?? []) {
-        const outside = settled.get(tm);
-        if (outside?.has(tf) === true)
-          answers.push([outside.get(tf), marker(tm, tf)]);
+
+    const record = (
+      model: Model<any>,
+      field: string,
+      declared: IdDomain | undefined,
+      domain: IdDomain | undefined,
+      fromModel: Model<any>,
+      fromField: string
+    ) => {
+      if (!hasAgreed) {
+        hasAgreed = true;
+        agreed = domain;
+        agreedModel = fromModel;
+        agreedField = fromField;
+        return;
       }
-      for (const [domain, from] of answers) {
-        if (agreedFrom === undefined) {
-          agreed = domain;
-          agreedFrom = from;
-          continue;
+      if (sameIdDomain(agreed, domain)) return;
+      conflicted = true;
+      const own = marker(model, field);
+      const agreedFrom = marker(agreedModel!, agreedField);
+      const from =
+        fromModel === model && fromField === field
+          ? own
+          : marker(fromModel, fromField);
+      const other = from === own ? agreedFrom : from;
+      issues.push(
+        err(
+          "FK012",
+          `'${own}': ${describeIdDomain2(agreed)} (${agreedFrom}) vs ${describeIdDomain2(domain)} (${from})`,
+          {
+            model: nameOf(ctx, model),
+            field,
+            candidates: [agreedFrom, from],
+            repair:
+              declared === undefined
+                ? "Align target ID formats"
+                : `Match '${other}' or omit format`,
+          }
+        )
+      );
+    };
+
+    for (const [model, field] of members) {
+      const declared = declaredDomainOf(model, field);
+      if (declared !== undefined) {
+        record(model, field, declared, declared, model, field);
+      }
+      const targets = graph.get(model)?.get(field);
+      if (targets !== undefined) {
+        for (const [tm, tf] of targets) {
+          const outside = settled.get(tm);
+          if (outside?.has(tf) === true) {
+            record(model, field, declared, outside.get(tf), tm, tf);
+          }
         }
-        if (sameIdDomain(agreed, domain)) continue;
-        conflicted = true;
-        const other = from === own ? agreedFrom : from;
-        issues.push(
-          err(
-            "FK012",
-            `'${own}': ${describeIdDomain2(agreed)} (${agreedFrom}) vs ${describeIdDomain2(domain)} (${from})`,
-            {
-              model: nameOf(ctx, model),
-              field,
-              candidates: [agreedFrom, from],
-              repair:
-                declared === undefined
-                  ? "Align target ID formats"
-                  : `Match '${other}' or omit format`,
-            }
-          )
-        );
       }
     }
     const final = conflicted ? undefined : agreed;
@@ -191,22 +214,35 @@ function deriveDeclaredIdDomains(
     const [model, field] = node;
     const discovery = discoveries++;
     mapOf(discovered, model).set(field, discovery);
+    const startIndex = open.length;
     open.push(node);
     let lowest = discovery;
-    for (const target of graph.get(model)?.get(field) ?? []) {
-      const [tm, tf] = target;
-      const seen = discovered.get(tm)?.get(tf);
-      if (seen === undefined) lowest = Math.min(lowest, connect(target));
-      else if (settled.get(tm)?.has(tf) !== true)
-        lowest = Math.min(lowest, seen);
+    const targets = graph.get(model)?.get(field);
+    if (targets !== undefined) {
+      for (const target of targets) {
+        const [tm, tf] = target;
+        const seen = discovered.get(tm)?.get(tf);
+        if (seen === undefined) lowest = Math.min(lowest, connect(target));
+        else if (settled.get(tm)?.has(tf) !== true)
+          lowest = Math.min(lowest, seen);
+      }
     }
-    if (lowest === discovery) settleComponent(open.splice(open.indexOf(node)));
+    if (lowest === discovery) settleComponent(open.splice(startIndex));
     return lowest;
   };
 
   const resolve = (model: Model<any>, field: string): IdDomain | undefined => {
     if (settled.get(model)?.has(field) !== true) connect([model, field]);
     return settled.get(model)?.get(field);
+  };
+
+  const resolvedDomainOf = (
+    model: Model<any>,
+    field: string
+  ): IdDomain | undefined => {
+    const byField = settled.get(model);
+    if (byField?.has(field)) return byField.get(field);
+    return declaredDomainOf(model, field);
   };
 
   for (const [model, byField] of graph) {
@@ -235,10 +271,12 @@ function deriveDeclaredIdDomains(
   }
 
   for (const [model, byField] of graph) {
+    const settledModel = settled.get(model);
+    const scalars = stateOf(model).scalars;
     for (const [field, targets] of byField) {
-      const domain = resolve(model, field);
+      const domain = settledModel?.get(field);
       if (domain === undefined) continue;
-      const own = stateOf(model).scalars[field]?.["~"].nativeType;
+      const own = scalars[field]?.["~"].nativeType;
       for (const [tm, tf] of targets) {
         const split = storageDisagreement(
           domain,
@@ -267,13 +305,19 @@ function deriveDeclaredIdDomains(
 
   for (const edge of resolvedEdges(index)) {
     if (edge.kind !== "variantRowCarrier") continue;
-    const carrier = marker(edge.carrier.source, edge.carrier.field);
     const [head, ...rest] = edge.members;
-    const agreed = resolve(head.targetModel, head.referencedField);
-    let agreedFrom = marker(head.targetModel, head.referencedField);
+    const agreed = resolvedDomainOf(head.targetModel, head.referencedField);
+    let agreedModel = head.targetModel;
+    let agreedField = head.referencedField;
+    let carrier: string | undefined;
     for (const member of rest) {
-      const domain = resolve(member.targetModel, member.referencedField);
+      const domain = resolvedDomainOf(
+        member.targetModel,
+        member.referencedField
+      );
       if (sameIdDomain(agreed, domain)) continue;
+      carrier ??= marker(edge.carrier.source, edge.carrier.field);
+      const agreedFrom = marker(agreedModel, agreedField);
       const memberMarker = marker(member.targetModel, member.referencedField);
       issues.push(
         relErr(
@@ -285,17 +329,26 @@ function deriveDeclaredIdDomains(
           { candidates: [agreedFrom, memberMarker] }
         )
       );
-      agreedFrom = memberMarker;
+      agreedModel = member.targetModel;
+      agreedField = member.referencedField;
     }
   }
 
   for (const model of index.keys()) {
     const scalars = stateOf(model).scalars;
-    const mName = nameOf(ctx, model);
+    const settledModel = settled.get(model);
+    let mName: string | undefined;
     for (const field in scalars) {
-      const domain = resolve(model, field);
+      let domain: IdDomain | undefined;
+      if (settledModel?.has(field)) {
+        domain = settledModel.get(field);
+      } else {
+        domain = declaredDomainOf(model, field);
+        if (domain !== undefined) mapOf(domains, model).set(field, domain);
+      }
       if (domain === undefined) continue;
       const declaration = scalars[field]?.["~"].nativeType;
+      if (declaration === undefined) continue;
       for (const dialect of NATIVE_DIALECTS) {
         const nativeType = nativeTypeFor(declaration, dialect);
         if (
@@ -303,6 +356,7 @@ function deriveDeclaredIdDomains(
           idStorageOf(domain, declaration, dialect) !== undefined
         )
           continue;
+        mName ??= nameOf(ctx, model);
         issues.push(
           err(
             "F013",
@@ -327,6 +381,7 @@ function storageDisagreement(
   own: NativeTypeDeclaration | undefined,
   theirs: NativeTypeDeclaration | undefined
 ): readonly [string, string, string] | undefined {
+  if (own === theirs) return;
   for (const dialect of NATIVE_DIALECTS) {
     const a = idStorageOf(domain, own, dialect);
     const b = idStorageOf(domain, theirs, dialect);

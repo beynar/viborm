@@ -8,7 +8,10 @@
 
 import type { Model } from "../model";
 import { pushMap, stateOf } from "../record";
-import { preflightModelRegistrationIdentity } from "../registration-preflight";
+import {
+  preflightModelRegistrationIdentity,
+  preflightModelRegistrationIdentityRecord,
+} from "../registration-preflight";
 import { err, SchemaValidationError } from "./error";
 import {
   type RelationResolution,
@@ -206,6 +209,26 @@ const SELECTOR_RULES: ValidationRule[] = [
   memberNamesAreNotReserved,
 ];
 
+/** Build schema map and context in a single pass over a schema record. */
+function buildSchemaAndContext(models: Record<string, Model<any>>): {
+  schema: Schema;
+  ctx: ValidationContext;
+} {
+  const schema: Schema = new Map();
+  const modelToName = new Map<Model<any>, string>();
+  const tableToModels = new Map<string, string[]>();
+
+  for (const name in models) {
+    if (!Object.hasOwn(models, name)) continue;
+    const model = models[name]!;
+    schema.set(name, model);
+    modelToName.set(model, name);
+    pushMap(tableToModels, stateOf(model).tableName ?? name, name);
+  }
+
+  return { schema, ctx: { modelToName, tableToModels } };
+}
+
 /**
  * The mandatory structural gate, for every boundary that can produce effects:
  * client construction, standalone registry construction, and migration
@@ -213,12 +236,15 @@ const SELECTOR_RULES: ValidationRule[] = [
  * which may skip advice but never this.
  */
 export function resolveSchemaOrThrow(
-  models: Record<string, Model<any>>
+  models: Record<string, Model<any>>,
+  identityChecked = false
 ): ResolvedRelationIndex {
-  // `Object.entries` keys are unique, so no name can be registered twice.
-  const schema: Schema = new Map(Object.entries(models));
-  const ctx = buildContext(schema);
-  const resolution = resolveRegistered(schema, ctx);
+  if (!identityChecked) {
+    const identityIssue = preflightModelRegistrationIdentityRecord(models);
+    if (identityIssue) throw validationError([identityIssue]);
+  }
+  const { schema, ctx } = buildSchemaAndContext(models);
+  const resolution = resolveSchemaRelations(schema, ctx);
   const errors = schemaIssues(schema, ctx, resolution, SELECTOR_RULES).filter(
     (issue) => issue.severity === "error"
   );
@@ -234,8 +260,8 @@ export function resolveSchemaOrThrow(
 export function resolveCheckedSchemaOrThrow(
   models: Record<string, Model<any>>
 ): ResolvedRelationIndex {
-  const schema: Schema = new Map(Object.entries(models));
-  const resolution = resolveSchemaRelations(schema, buildContext(schema), true);
+  const { schema, ctx } = buildSchemaAndContext(models);
+  const resolution = resolveSchemaRelations(schema, ctx, true);
   if (resolution.ok) return resolution.index;
   throw validationError(
     resolution.issues.filter((issue) => issue.severity === "error"),

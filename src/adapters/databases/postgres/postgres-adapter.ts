@@ -272,6 +272,333 @@ const pgAssert =
   (query: Sql): Sql =>
     sql`SELECT 1 / CASE WHEN ${sql.raw(not)}EXISTS (${query}) THEN 1 ELSE 0 END AS "__viborm_assert__"`;
 
+const PG_RAW = createRawSql();
+
+const PG_PERIOD: PeriodSql = Object.freeze({
+  of: (
+    column: Sql,
+    step: TimeStep,
+    source: PeriodSource,
+    zone: string
+  ): Sql => {
+    const wall = source.date
+      ? sql`CAST(${column} AS TIMESTAMP)`
+      : storesInstant(source)
+        ? sql`(${column} AT TIME ZONE ${zone})`
+        : column;
+    return sql`CAST(date_trunc(${PERIOD_FIELD[step]}, ${wall}) AS DATE)`;
+  },
+  text: (period: Sql): Sql =>
+    sql`to_char(CAST(${period} AS TIMESTAMP), 'YYYY-MM-DD BC')`,
+});
+
+const PG_PUBLIC_IDENTIFIERS = createIdentifiers(quoteIdent, "public", true);
+
+const PG_LITERALS: DatabaseAdapter["literals"] = {
+  ...createStandardLiterals(),
+  dateTime: (iso: string): Sql => sql`${encodePostgresTemporal(iso)}`,
+  true: (): Sql => sql.raw`TRUE`,
+  false: (): Sql => sql.raw`FALSE`,
+  json: (v: unknown): Sql => sql`${JsonParameter.from(v)}`,
+  decimal: (canonical: string, descriptor: DecimalDescriptor): Sql =>
+    new CastParameter(
+      encodePhysicalDecimal(canonical, descriptor, "text"),
+      decimalColumnType("pg", descriptor)
+    ),
+  id: (physical: string | Uint8Array, representation: IdRepresentation): Sql =>
+    representation === "uuid"
+      ? new CastParameter(physical, "UUID")
+      : sql`${physical}`,
+  list: (values: Sql[]): Sql =>
+    arrayParameter(values) ?? PARENTHESIZED_LIST(values),
+};
+
+const PG_EXPRESSIONS: DatabaseAdapter["expressions"] = {
+  ...createCommonExpressions(),
+  caseSensitiveText: (
+    expr: Sql,
+    nativeType?: NativeTypeDeclaration,
+    textOperation = false
+  ): Sql => {
+    const type = nativeTypeFor(nativeType, "pg")?.type;
+    if (!textOperation && type?.toLowerCase() === "xml")
+      throw new UnsupportedOperationError(
+        "PostgreSQL XML has no equality/order operator.",
+        { meta: { dialect: "pg", scalarType: "string" } }
+      );
+    return textOperation && type && NON_TEXT_STRING_TYPE.test(type)
+      ? sql`CAST(${expr} AS TEXT)`
+      : expr;
+  },
+  caseFold(expr: Sql, nativeType?: NativeTypeDeclaration): Sql {
+    return sql`LOWER(${this.caseSensitiveText(expr, nativeType, true)})`;
+  },
+  concat: pipeConcat,
+  greatest: (...exprs: Sql[]): Sql => sql`GREATEST(${sql.join(exprs, ", ")})`,
+  least: (...exprs: Sql[]): Sql => sql`LEAST(${sql.join(exprs, ", ")})`,
+  integerDivide: (left: Sql, right: Sql): Sql => sql`(${left} / ${right})`,
+  decimalCast: (expr: Sql, descriptor: DecimalDescriptor): Sql =>
+    sql`CAST(${expr} AS ${sql.raw(decimalColumnType("pg", descriptor))})`,
+  idCast: (expr: Sql, representation: IdRepresentation): Sql =>
+    representation === "bytes"
+      ? sql`decode(${expr}, 'hex')`
+      : sql`CAST(${expr} AS ${sql.raw(
+          representation === "uuid" ? "UUID" : "TEXT"
+        )})`,
+  cast: createCastExpression({
+    text: "TEXT",
+    integer: "INTEGER",
+    bigint: "BIGINT",
+    boolean: "BOOLEAN",
+    numeric: "NUMERIC",
+  }),
+  blobToHex: (expr: Sql): Sql => sql`encode(${expr}, 'hex')`,
+};
+
+const PG_BASE_OPERATORS = {
+  ...createComparisonOperators(),
+  containsText: postgresLike("contains"),
+  startsWithText: postgresLike("startsWith"),
+  endsWithText: postgresLike("endsWith"),
+  in: (column: Sql, values: Sql): Sql =>
+    values instanceof ArrayParameter
+      ? sql`${column} = ANY(${values})`
+      : sql`${column} IN ${values}`,
+  notIn: (column: Sql, values: Sql): Sql =>
+    values instanceof ArrayParameter
+      ? sql`${column} <> ALL(${values})`
+      : sql`${column} NOT IN ${values}`,
+  ...createNullOperators(),
+  ...createRangeOperators(),
+  ...createLogicalOperators(PG_LITERALS.true, PG_LITERALS.false),
+  ...createExistenceOperators(),
+};
+
+const PG_AGGREGATES: DatabaseAdapter["aggregates"] = {
+  ...createAggregateFunctions("'Infinity'::float8"),
+  min: (column: Sql, boolean = false): Sql =>
+    boolean ? sql`BOOL_AND(${column})` : sql`MIN(${column})`,
+  max: (column: Sql, boolean = false): Sql =>
+    boolean ? sql`BOOL_OR(${column})` : sql`MAX(${column})`,
+  decimalAvg: (column: Sql, descriptor: DecimalDescriptor): Sql =>
+    logicalDecimalAverage(POSTGRES_INTEGERS, column, descriptor),
+  decimalSumOperandPrecision: createDecimalSumOperandPrecision(1000),
+};
+
+const PG_JSON: DatabaseAdapter["json"] = {
+  equals: (left: Sql, right: Sql): Sql =>
+    sql`(${left})::jsonb = (${right})::jsonb`,
+  boolean: identitySql,
+  document: identitySql,
+  number: identitySql,
+  object: postgresJsonObject,
+  array: postgresJsonArray,
+  emptyArray: (): Sql => sql.raw`'[]'::json`,
+  agg: (expr: Sql): Sql => sql`COALESCE(json_agg(${expr}), '[]'::json)`,
+  objectFromColumns: postgresJsonObject,
+  extract: (column: Sql, path: string[]): Sql =>
+    sql`(${column})::jsonb#>${path}::text[]`,
+  extractText: (column: Sql, path: string[]): Sql =>
+    sql`(${column})::jsonb#>>${path}::text[]`,
+  numberAtPath(column: Sql, path: string[]): Sql {
+    return sql`(CASE WHEN jsonb_typeof(${this.extract(column, path)}) = 'number' THEN (${this.extractText(column, path)})::double precision END)`;
+  },
+  stringAtPath(column: Sql, path: string[]): Sql {
+    return sql`(${this.foldableStringAtPath(column, path)} COLLATE "C")`;
+  },
+  foldableStringAtPath(column: Sql, path: string[]): Sql {
+    return sql`(CASE WHEN jsonb_typeof(${this.extract(column, path)}) = 'string' THEN ${this.extractText(column, path)} END)`;
+  },
+  contains: (target: Sql, value: Sql): Sql =>
+    sql`(${target})::jsonb @> ${value}`,
+  lastElement: (target: Sql): Sql => sql`(${target})::jsonb -> -1`,
+  value: (v: unknown): Sql => sql`${JsonParameter.from(v)}`,
+};
+
+const PG_ARRAYS: DatabaseAdapter["arrays"] = {
+  literal: (items: Sql[]): Sql => {
+    if (items.length === 0) return sql.raw`'{}'`;
+    return sql`ARRAY[${sql.join(items, ", ")}]`;
+  },
+  value: (values: unknown[], temporal?: "date" | "datetime"): Sql =>
+    sql`${temporal ? values.map((value) => (typeof value === "string" ? encodePostgresTemporal(value) : value)) : values}`,
+  enumValue: (values: unknown[]): Sql => sql`${arrayLiteralText(values)}`,
+  ofRows: (query: Sql): Sql => sql`ARRAY(${query})`,
+  has: (column: Sql, value: Sql): Sql => sql`${value} = ANY(${column})`,
+  hasEvery: (column: Sql, values: Sql): Sql => sql`${column} @> ${values}`,
+  hasSome: (column: Sql, values: Sql): Sql => sql`${column} && ${values}`,
+  isEmpty: (column: Sql): Sql =>
+    sql`(cardinality(${column}) = 0 OR ${column} IS NULL)`,
+  exactNumericProjection: (column: Sql): Sql => sql`CAST(${column} AS TEXT[])`,
+  length: (column: Sql): Sql => sql`cardinality(${column})`,
+  get: (column: Sql, index: Sql): Sql => sql`${column}[${index}]`,
+  push: (column: Sql, value: Sql): Sql =>
+    sql`array_append(${column}, ${value})`,
+  set: (column: Sql, index: Sql, value: Sql): Sql =>
+    sql`${column}[:${index}-1] || ARRAY[${value}] || ${column}[${index}+1:]`,
+};
+
+const PG_ORDER_BY: DatabaseAdapter["orderBy"] = {
+  ...createDirectionOrderBy(),
+  ...createNativeNullsOrderBy(),
+};
+
+const PG_CLAUSES = createStandardClauses();
+
+const PG_SET: DatabaseAdapter["set"] = {
+  ...createNumericSetOperations(),
+  multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
+    target?.decimal
+      ? logicalDecimalMultiply(POSTGRES_INTEGERS, column, by, target.decimal)
+      : sql`${column} = ${column} * ${by}`,
+  divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
+    target?.decimal
+      ? logicalDecimalDivide(POSTGRES_INTEGERS, column, by, target.decimal)
+      : sql`${column} = ${column} / ${by}`,
+  push: (column: Sql, values: Sql): Sql =>
+    sql`${column} = array_cat(COALESCE(${column}, '{}'), ${values})`,
+  unshift: (column: Sql, values: Sql): Sql =>
+    sql`${column} = array_cat(${values}, COALESCE(${column}, '{}'))`,
+};
+
+const PG_FILTERS = createRelationFilters();
+const PG_SUBQUERIES = createSubqueries(quoteIdent);
+
+const PG_CTE = createCteBuilders(quoteIdent, {
+  inlining: sql.raw("NOT MATERIALIZED"),
+});
+
+const PG_MUTATIONS: DatabaseAdapter["mutations"] = {
+  skipDuplicatesStrategy: "sql" as const,
+  insert: createInsertStatement(quoteIdent),
+  insertAbsent: createInsertAbsent(quoteIdent),
+  insertDefault: (table: Sql): Sql => sql`INSERT INTO ${table} DEFAULT VALUES`,
+  ...createMutationCommands(),
+  returning: (columns: Sql): Sql => sql`RETURNING ${columns}`,
+  upserted: sql.raw("(xmax = 0)"),
+  ...createOnConflictBuilders(),
+};
+
+const PG_ASSERTIONS: DatabaseAdapter["assertions"] = {
+  exists: pgAssert(""),
+  notExists: pgAssert("NOT "),
+};
+
+const PG_JOINS: DatabaseAdapter["joins"] = {
+  ...createCoreJoins(),
+  full: (table: Sql, condition: Sql): Sql =>
+    sql`FULL OUTER JOIN ${table} ON ${condition}`,
+  ...createLateralJoins(quoteIdent),
+};
+
+const PG_SET_OPERATIONS = createSetOperations();
+
+const PG_CAPABILITIES: DatabaseAdapter["capabilities"] = {
+  namesQualifiedColumns: true,
+  supportsReturning: true,
+  supportsCteWithMutations: true,
+  supportsFullOuterJoin: true,
+  supportsLateralJoins: true,
+  supportsVector: false,
+  supportsUpsertWhere: true,
+  supportsTargetedUpsert: true,
+  supportsMutationTargetInSubquery: true,
+  supportsMutationRowLimit: false,
+  supportsRowLocks: true,
+  joinsJunctionFilters: "unbounded",
+  readsNodesByKey: true,
+  joinsToOneLaterally: true,
+  carriesDocumentsAsArrays: true,
+};
+
+const PG_LAST_INSERT_ID = (): Sql => sql.raw`lastval()`;
+
+let pgCteBatchRefs: BatchReferenceSqlAdapter | undefined;
+function getPgCteBatchRefs(): BatchReferenceSqlAdapter {
+  pgCteBatchRefs ??= createOnConflictBatchRefs({
+    table: sql.raw`"__viborm_batch_refs"`,
+    batchIdColumn: sql.raw`"batch_id"`,
+    keyColumn: sql.raw`"ref_key"`,
+    valueColumn: sql.raw`"ref_value"`,
+    createTable: sql.raw`CREATE TEMP TABLE IF NOT EXISTS "__viborm_batch_refs" ("batch_id" TEXT NOT NULL, "ref_key" TEXT NOT NULL, "ref_value" TEXT, PRIMARY KEY ("batch_id", "ref_key"))`,
+    castValue: (valueSql) => sql`CAST((${valueSql}) AS TEXT)`,
+    storeReturning: (batchId, key, insert, column) =>
+      sql`WITH "__viborm_inserted" AS (${insert} RETURNING ${column}) INSERT INTO "__viborm_batch_refs" ("batch_id", "ref_key", "ref_value") SELECT ${batchId}, ${key}, CAST(${column} AS TEXT) FROM "__viborm_inserted"`,
+  });
+  return pgCteBatchRefs;
+}
+
+const PG_VECTOR: DatabaseAdapter["vector"] = {
+  literal: (values: number[]): Sql => {
+    if (values.some((value) => !Number.isFinite(Math.fround(value))))
+      throw new QueryError("PG vector requires finite float32.", {
+        code: VibORMErrorCode.INVALID_INPUT,
+      });
+    return sql`${`[${values.join(",")}]`}::vector`;
+  },
+  l2: (column: Sql, vector: Sql, order?: VectorOrderKey): Sql =>
+    order === "exact"
+      ? sql`(${column} <-> ${vector}) + 0`
+      : sql`${column} <-> ${vector}`,
+  cosine: (column: Sql, vector: Sql, order?: VectorOrderKey): Sql =>
+    order === "servable"
+      ? sql`${column} <=> ${vector}`
+      : sql`NULLIF(${column} <=> ${vector}, 'NaN'::double precision)`,
+};
+
+function createPgGeoPoint(adapter: PostgresAdapter): GeoPointSql {
+  const longitude = (point: Sql): Sql => sql`ST_X(${point}::geometry)`;
+  const latitude = (point: Sql): Sql => sql`ST_Y(${point}::geometry)`;
+  const geojson = (json: string): Sql =>
+    sql`ST_SetSRID(ST_GeomFromGeoJSON(${json}), 4326)::geography`;
+  const rad = (coord: Sql): Sql => sql`RADIANS(${coord})`;
+  const ops = {
+    and: (...conditions: Sql[]) => adapter.operators.and(...conditions),
+    or: (...conditions: Sql[]) => adapter.operators.or(...conditions),
+    eq: (left: Sql, right: Sql) => adapter.operators.eq(left, right),
+    gte: (left: Sql, right: Sql) => adapter.operators.gte(left, right),
+    lte: (left: Sql, right: Sql) => adapter.operators.lte(left, right),
+  };
+  return {
+    value: (pointLongitude, pointLatitude) =>
+      sql`ST_SetSRID(ST_MakePoint(${pointLongitude}, ${pointLatitude}), 4326)::geography`,
+    longitude,
+    latitude,
+    ...createGeoPointCoordinatePredicates(
+      longitude,
+      latitude,
+      ops,
+      (point, bounds) => {
+        const polygons = geoBoundsIndexPolygons(bounds);
+        if (polygons.length === 0) return;
+        return adapter.operators.or(
+          ...polygons.map((polygon) => sql`${point} && ${geojson(polygon)}`)
+        );
+      }
+    ),
+    withinPolygon: (point, polygon) =>
+      sql`ST_Intersects(${geojson(geoPolygonJson(polygon))}, ${point})`,
+    distance: (left, right) => {
+      const lLon = rad(longitude(left));
+      const lLat = rad(latitude(left));
+      const rLon = rad(longitude(right));
+      const rLat = rad(latitude(right));
+      const haversine = sql`POWER(SIN((${rLat} - ${lLat}) / 2), 2) + COS(${lLat}) * COS(${rLat}) * POWER(SIN((${rLon} - ${lLon}) / 2), 2)`;
+      return sql`CASE WHEN ${left} IS NULL OR ${right} IS NULL THEN NULL ELSE CAST(${GEO_POINT_EARTH_RADIUS_METERS} AS double precision) * 2 * ASIN(SQRT(LEAST(1, GREATEST(0, ${haversine})))) END`;
+    },
+  };
+}
+
+const PG_RESULT: DatabaseAdapter["result"] = {
+  nativeScalarPassthrough: true,
+  enumListRepresentation: "arrayText",
+  idRepresentation: (domain, nativeType) =>
+    idStorageOf(domain, nativeType, "pg")?.representation ?? "text",
+  parseResult: passThroughParseResult,
+  parseRelation: passThroughParseRelation,
+  parseField: passThroughParseField,
+};
+
 export class PostgresAdapter implements DatabaseAdapter {
   /**
    * The bound schema. PostgreSQL always qualifies, so this adapter has no
@@ -285,51 +612,64 @@ export class PostgresAdapter implements DatabaseAdapter {
     installAdapterNamespace(this, namespace, "postgresql");
     // Reads the installed value, so it cannot be a field initializer: those run
     // before the constructor body.
-    this.identifiers = createIdentifiers(
-      quoteIdent,
-      this.namespace,
-      this.capabilities.namesQualifiedColumns
-    );
-    installGeoPointSql(this, postgis ? this.#createGeoPointSql() : undefined);
+    this.identifiers =
+      this.namespace === "public"
+        ? { ...PG_PUBLIC_IDENTIFIERS }
+        : createIdentifiers(
+            quoteIdent,
+            this.namespace,
+            this.capabilities.namesQualifiedColumns
+          );
+    installGeoPointSql(this, postgis ? createPgGeoPoint(this) : undefined);
+    const capabilities = this.capabilities;
+    let batchRefs: BatchReferenceSqlAdapter | undefined;
     installAdapterInternals(this, {
-      batchRefs: this.#batchRefs,
+      get batchRefs() {
+        if (batchRefs === undefined) {
+          const withCte = getPgCteBatchRefs();
+          batchRefs = {
+            setup: withCte.setup,
+            cleanup: withCte.cleanup,
+            store: withCte.store,
+            read: withCte.read,
+            get storeReturning() {
+              return capabilities.supportsCteWithMutations
+                ? withCte.storeReturning
+                : undefined;
+            },
+            get storeInsertedKey() {
+              return capabilities.supportsCteWithMutations
+                ? withCte.storeInsertedKey
+                : undefined;
+            },
+          };
+        }
+        return batchRefs;
+      },
       constraints: POSTGRES_CONSTRAINTS,
       // Always qualified by its schema.
-      pinnedTable: this.identifiers.table,
-      select: this.#assemble.select,
+      pinnedTable: (table: string, alias?: string) =>
+        this.identifiers.table(table, alias),
+      select: (parts: QueryParts): Sql => {
+        if (parts.distinct && parts.orderBy) {
+          return assembleDistinctOnEmulation(
+            parts,
+            parts.distinct,
+            this.identifiers.escape
+          );
+        }
+        return assembleSelectQuery(
+          parts,
+          { forUpdate: "append" },
+          parts.distinct
+        );
+      },
     });
   }
 
-  raw = createRawSql();
+  raw = PG_RAW;
 
-  /**
-   * `date_trunc` reads a `timestamptz` in the SESSION zone and turns a `date`
-   * into one, so the wall time it truncates is always stated: the instant in
-   * `zone`, a `timestamp` as stored, a `date` as a `timestamp`. The period is
-   * a `date`, grouped and ordered as one, so it keeps its era (year zero is
-   * 1 BC here); its text is `to_char`'s over a `timestamp`, which neither the
-   * session's `DateStyle` nor its zone changes. A `week` starts on Monday.
-   */
-  period: PeriodSql = Object.freeze({
-    of: (
-      column: Sql,
-      step: TimeStep,
-      source: PeriodSource,
-      zone: string
-    ): Sql => {
-      const wall = source.date
-        ? sql`CAST(${column} AS TIMESTAMP)`
-        : storesInstant(source)
-          ? sql`(${column} AT TIME ZONE ${zone})`
-          : column;
-      return sql`CAST(date_trunc(${PERIOD_FIELD[step]}, ${wall}) AS DATE)`;
-    },
-    // `to_char` has no `date` form: given one, PostgreSQL picks the
-    // `timestamptz` form, whose midnight is the session zone's and may not
-    // exist there (Samoa skipped 2011-12-30). A `timestamp` has no zone.
-    text: (period: Sql): Sql =>
-      sql`to_char(CAST(${period} AS TIMESTAMP), 'YYYY-MM-DD BC')`,
-  });
+  period: PeriodSql = { ...PG_PERIOD };
 
   identifiers: DatabaseAdapter["identifiers"];
 
@@ -347,59 +687,10 @@ export class PostgresAdapter implements DatabaseAdapter {
     ];
   }
 
-  literals = {
-    ...createStandardLiterals(),
+  literals = { ...PG_LITERALS };
 
-    dateTime: (iso: string): Sql => sql`${encodePostgresTemporal(iso)}`,
-
-    true: (): Sql => sql.raw`TRUE`,
-
-    false: (): Sql => sql.raw`FALSE`,
-
-    // Serialized JSON text — PG casts the param to json/jsonb from the column
-    // context. Stringifying (not raw binding) keeps primitives valid: a bare
-    // 'hello' is not valid JSON input, '"hello"' is. The carrier is what tells
-    // a transport that this text is already a document; see json-parameter.ts.
-    json: (v: unknown): Sql => sql`${JsonParameter.from(v)}`,
-
-    // Cast into the operand's own `NUMERIC(p,s)` domain, the same type the DDL
-    // emits for the field. PostgreSQL would usually infer `numeric` from the
-    // column context anyway; saying it makes the comparison independent of what
-    // the surrounding expression does to the operand's inferred type, and
-    // naming the precision keeps the operand and the column one domain rather
-    // than two that happen to agree.
-    decimal: (canonical: string, descriptor: DecimalDescriptor): Sql =>
-      new CastParameter(
-        encodePhysicalDecimal(canonical, descriptor, "text"),
-        decimalColumnType("pg", descriptor)
-      ),
-
-    // A `uuid` column takes canonical text and is TYPED: PostgreSQL has no
-    // `uuid = text` operator, so an untyped operand raises 42883 rather than
-    // comparing. `bytea` takes the payload's bytes as an ordinary binary
-    // parameter — the same parameter every blob scalar already binds — and a
-    // text-stored domain takes the public string unchanged.
-    id: (
-      physical: string | Uint8Array,
-      representation: IdRepresentation
-    ): Sql =>
-      representation === "uuid"
-        ? new CastParameter(physical, "UUID")
-        : sql`${physical}`,
-
-    list: (values: Sql[]): Sql =>
-      arrayParameter(values) ?? PARENTHESIZED_LIST(values),
-  };
-
-  operators = {
-    ...createComparisonOperators(),
-
-    containsText: postgresLike("contains"),
-    startsWithText: postgresLike("startsWith"),
-    endsWithText: postgresLike("endsWith"),
-    // `ILIKE` folds case as the column's collation does: every letter on a
-    // libc or ICU locale, ASCII only on a `C` one. On the bare column, so a
-    // trigram index on it serves the filter.
+  operators: DatabaseAdapter["operators"] = {
+    ...PG_BASE_OPERATORS,
     insensitiveText: (
       kind: TextMatch,
       column: Sql,
@@ -407,39 +698,12 @@ export class PostgresAdapter implements DatabaseAdapter {
       nativeType?: NativeTypeDeclaration
     ): Sql =>
       sql`${this.expressions.caseSensitiveText(column, nativeType, true)} ILIKE ${postgresLikePattern(kind, value)} ESCAPE '\\'`,
-    // PostgreSQL is the one dialect where the escaped LIKE spelling is both
-    // exact and index-usable, so it stands alone here: `LIKE` is case- and
-    // accent-sensitive natively, which is the contract `startsWithText` holds,
-    // and `match_pattern_prefix` extracts `name >= 'x' AND name < 'y'` from the
-    // constant-folded pattern even though it arrives as a bound parameter.
-    //
-    // THE INDEX RANGE HAS A COLLATION PRECONDITION, and the common case does
-    // not meet it. Measured, 20k rows, plain btree index:
-    //   - C-collated database (PGlite, `datcollate = 'C'`): Bitmap Index Scan
-    //     over 111 rows, where `LEFT(col, LENGTH($1)) = $1` is a Seq Scan over
-    //     all 20000.
-    //   - `en_US.utf8` (postgres:16 — the project's own test container, and
-    //     what a default `initdb` produces): BOTH spellings Seq Scan. Only a
-    //     `(col text_pattern_ops)` index ranges, and `generateCreateIndex`
-    //     (src/migrations/drivers/postgres/index.ts) emits no opclass, so
-    //     viborm cannot create one.
-    // What survives on a default-locale cluster — and the reason this spelling
-    // still stands there — is the row estimate: `LIKE` tracks the data
-    // (202/1010/11111/19998 against truths 111/1111/11111/20000) while
-    // `LEFT(...)` is an opaque function estimated at a flat 100 for every
-    // prefix width, a 111x error at `name1%` that propagates into the row
-    // estimate of any join above it. It is never worse than the spelling it
-    // replaced on any measured leg. Full record: Decision 7.3 in
-    // docs/architecture/query-performance-plan.md.
     startsWithPrefix: (
       column: Sql,
       value: string,
       nativeType?: NativeTypeDeclaration
     ): Sql =>
       sql`${this.expressions.caseSensitiveText(column, nativeType, true)} LIKE ${`${escapeLikeLiteral(value)}%`} ESCAPE '\\'`,
-
-    // Preserve native equality and indexes; the shared text boundary refuses
-    // native types such as XML that cannot express an exact comparison.
     exactTextEq: (
       column: Sql,
       value: Sql,
@@ -455,440 +719,41 @@ export class PostgresAdapter implements DatabaseAdapter {
         this.expressions.caseSensitiveText(column, nativeType, false),
         values
       ),
-
-    // Set membership: a bound list (`literals.list`) is an array, read by
-    // ANY/ALL; a parenthesized list or a subquery is read by IN.
-    in: (column: Sql, values: Sql): Sql =>
-      values instanceof ArrayParameter
-        ? sql`${column} = ANY(${values})`
-        : sql`${column} IN ${values}`,
-    notIn: (column: Sql, values: Sql): Sql =>
-      values instanceof ArrayParameter
-        ? sql`${column} <> ALL(${values})`
-        : sql`${column} NOT IN ${values}`,
-
-    ...createNullOperators(),
-
-    ...createRangeOperators(),
-
-    ...createLogicalOperators(this.literals.true, this.literals.false),
-
-    ...createExistenceOperators(),
   };
 
-  expressions = {
-    ...createCommonExpressions(),
-
-    caseSensitiveText: (
-      expr: Sql,
-      nativeType?: NativeTypeDeclaration,
-      textOperation = false
-    ): Sql => {
-      const type = nativeTypeFor(nativeType, "pg")?.type;
-      if (!textOperation && type?.toLowerCase() === "xml")
-        throw new UnsupportedOperationError(
-          "PostgreSQL XML has no equality/order operator.",
-          { meta: { dialect: "pg", scalarType: "string" } }
-        );
-      return textOperation && type && NON_TEXT_STRING_TYPE.test(type)
-        ? sql`CAST(${expr} AS TEXT)`
-        : expr;
-    },
-    caseFold: (expr: Sql, nativeType?: NativeTypeDeclaration): Sql =>
-      sql`LOWER(${this.expressions.caseSensitiveText(expr, nativeType, true)})`,
-
-    concat: pipeConcat,
-
-    greatest: (...exprs: Sql[]): Sql => sql`GREATEST(${sql.join(exprs, ", ")})`,
-    least: (...exprs: Sql[]): Sql => sql`LEAST(${sql.join(exprs, ", ")})`,
-
-    // PostgreSQL integer division already truncates toward zero, which is why
-    // `set.divide` ignores `target.integer` here as well. Casting either side
-    // would narrow a `bigint` operand to `int4`.
-    integerDivide: (left: Sql, right: Sql): Sql => sql`(${left} / ${right})`,
-
-    decimalCast: (expr: Sql, descriptor: DecimalDescriptor): Sql =>
-      sql`CAST(${expr} AS ${sql.raw(decimalColumnType("pg", descriptor))})`,
-
-    idCast: (expr: Sql, representation: IdRepresentation): Sql =>
-      representation === "bytes"
-        ? sql`decode(${expr}, 'hex')`
-        : sql`CAST(${expr} AS ${sql.raw(
-            representation === "uuid" ? "UUID" : "TEXT"
-          )})`,
-
-    cast: createCastExpression({
-      text: "TEXT",
-      integer: "INTEGER",
-      bigint: "BIGINT",
-      boolean: "BOOLEAN",
-      numeric: "NUMERIC",
-    }),
-
-    blobToHex: (expr: Sql): Sql => sql`encode(${expr}, 'hex')`,
-  };
-
-  aggregates = {
-    ...createAggregateFunctions("'Infinity'::float8"),
-
-    min: (column: Sql, boolean = false): Sql =>
-      boolean ? sql`BOOL_AND(${column})` : sql`MIN(${column})`,
-    max: (column: Sql, boolean = false): Sql =>
-      boolean ? sql`BOOL_OR(${column})` : sql`MAX(${column})`,
-
-    decimalAvg: (column: Sql, descriptor: DecimalDescriptor): Sql =>
-      logicalDecimalAverage(POSTGRES_INTEGERS, column, descriptor),
-
-    // `sum(numeric)` is itself unbounded on PostgreSQL; 1000 is the widest
-    // `NUMERIC(p,s)` an operand can be CAST into to meet it, which is the
-    // domain a comparison against that sum is actually limited by.
-    decimalSumOperandPrecision: createDecimalSumOperandPrecision(1000),
-  };
-
-  json = {
-    equals: (left: Sql, right: Sql): Sql =>
-      sql`(${left})::jsonb = (${right})::jsonb`,
-    boolean: identitySql,
-    document: identitySql,
-    number: identitySql,
-
-    object: postgresJsonObject,
-
-    array: postgresJsonArray,
-
-    emptyArray: (): Sql => sql.raw`'[]'::json`,
-
-    agg: (expr: Sql): Sql => sql`COALESCE(json_agg(${expr}), '[]'::json)`,
-
-    objectFromColumns: postgresJsonObject,
-
-    // #>/#>> with a text[] param handles every path shape uniformly:
-    // '{}' returns the document root, and integer segments address array
-    // elements (a single-segment `-> '0'` would only match an object key)
-    extract: (column: Sql, path: string[]): Sql =>
-      sql`(${column})::jsonb#>${path}::text[]`,
-
-    extractText: (column: Sql, path: string[]): Sql =>
-      sql`(${column})::jsonb#>>${path}::text[]`,
-
-    // jsonb_typeof gates the cast: a non-number (or an absent path, where
-    // jsonb_typeof is NULL) short-circuits to NULL instead of raising
-    // "invalid input syntax for type double precision"
-    numberAtPath: (column: Sql, path: string[]): Sql =>
-      sql`(CASE WHEN jsonb_typeof(${this.json.extract(column, path)}) = 'number' THEN (${this.json.extractText(column, path)})::double precision END)`,
-
-    // COLLATE "C" pins byte (= code point) ordering; the database's default
-    // collation (en_US.UTF-8 and friends) orders 'a' before 'B', which would
-    // make < / > disagree with MySQL and SQLite
-    stringAtPath: (column: Sql, path: string[]): Sql =>
-      sql`(${this.json.foldableStringAtPath(column, path)} COLLATE "C")`,
-    foldableStringAtPath: (column: Sql, path: string[]): Sql =>
-      sql`(CASE WHEN jsonb_typeof(${this.json.extract(column, path)}) = 'string' THEN ${this.json.extractText(column, path)} END)`,
+  expressions = { ...PG_EXPRESSIONS };
 
-    contains: (target: Sql, value: Sql): Sql =>
-      sql`(${target})::jsonb @> ${value}`,
-
-    lastElement: (target: Sql): Sql => sql`(${target})::jsonb -> -1`,
-
-    // Serialized JSON text, same format literals.json writes — PG casts the
-    // param to jsonb from the comparison context
-    value: (v: unknown): Sql => sql`${JsonParameter.from(v)}`,
-  };
-
-  arrays = {
-    literal: (items: Sql[]): Sql => {
-      if (items.length === 0) return sql.raw`'{}'`;
-      return sql`ARRAY[${sql.join(items, ", ")}]`;
-    },
-
-    // Native array parameter; drivers serialize JS arrays to PG array format
-    value: (values: unknown[], temporal?: "date" | "datetime"): Sql =>
-      sql`${temporal ? values.map((value) => (typeof value === "string" ? encodePostgresTemporal(value) : value)) : values}`,
-
-    // One untyped parameter holding PostgreSQL's own array literal. A managed
-    // enum's array OID is created by the estate, so no driver has a serializer
-    // for it and the native parameter above arrives malformed; an unknown
-    // parameter instead takes its type from the column or operand it meets,
-    // which is how the enum type is reached without naming it here.
-    enumValue: (values: unknown[]): Sql => sql`${arrayLiteralText(values)}`,
-
-    ofRows: (query: Sql): Sql => sql`ARRAY(${query})`,
-
-    has: (column: Sql, value: Sql): Sql => sql`${value} = ANY(${column})`,
-
-    hasEvery: (column: Sql, values: Sql): Sql => sql`${column} @> ${values}`,
-
-    hasSome: (column: Sql, values: Sql): Sql => sql`${column} && ${values}`,
-
-    isEmpty: (column: Sql): Sql =>
-      sql`(cardinality(${column}) = 0 OR ${column} IS NULL)`,
-
-    // `numeric[]::text[]` casts every ELEMENT. `numeric[]::text` would produce
-    // one string holding PostgreSQL's array literal, and `to_json(numeric[])`
-    // JSON numbers — the two spellings a decimal list cannot survive.
-    exactNumericProjection: (column: Sql): Sql =>
-      sql`CAST(${column} AS TEXT[])`,
-
-    length: (column: Sql): Sql => sql`cardinality(${column})`,
-
-    get: (column: Sql, index: Sql): Sql => sql`${column}[${index}]`,
-
-    push: (column: Sql, value: Sql): Sql =>
-      sql`array_append(${column}, ${value})`,
-
-    set: (column: Sql, index: Sql, value: Sql): Sql =>
-      sql`${column}[:${index}-1] || ARRAY[${value}] || ${column}[${index}+1:]`,
-  };
-
-  orderBy = {
-    ...createDirectionOrderBy(),
-    ...createNativeNullsOrderBy(),
-  };
-
-  clauses = createStandardClauses();
-
-  set = {
-    ...createNumericSetOperations(),
-
-    // A decimal target rounds the product/quotient back to the field's scale
-    // half-to-even; every other numeric column keeps PostgreSQL's own
-    // arithmetic, whose integer division already truncates toward zero.
-    multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-      target?.decimal
-        ? logicalDecimalMultiply(POSTGRES_INTEGERS, column, by, target.decimal)
-        : sql`${column} = ${column} * ${by}`,
-
-    divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-      target?.decimal
-        ? logicalDecimalDivide(POSTGRES_INTEGERS, column, by, target.decimal)
-        : sql`${column} = ${column} / ${by}`,
-
-    // `values` is already the destination field's one complete list crossing:
-    // a native array parameter for ordinary lists or an untyped PostgreSQL
-    // array literal for managed enums. `array_cat` lets the column resolve that
-    // one parameter's exact array type and keeps bind/SQL size constant.
-    push: (column: Sql, values: Sql): Sql =>
-      sql`${column} = array_cat(COALESCE(${column}, '{}'), ${values})`,
-
-    unshift: (column: Sql, values: Sql): Sql =>
-      sql`${column} = array_cat(${values}, COALESCE(${column}, '{}'))`,
-  };
-
-  filters = createRelationFilters();
-
-  subqueries = createSubqueries(quoteIdent);
-
-  readonly #assemble = {
-    select: (parts: QueryParts): Sql => {
-      // DISTINCT ON requires ORDER BY to lead with the distinct columns, which
-      // would override the user's ordering — emulate via ROW_NUMBER() instead
-      if (parts.distinct && parts.orderBy) {
-        return assembleDistinctOnEmulation(
-          parts,
-          parts.distinct,
-          this.identifiers.escape
-        );
-      }
-
-      // PostgreSQL supports DISTINCT ON (columns)
-      return assembleSelectQuery(
-        parts,
-        { forUpdate: "append" },
-        parts.distinct
-      );
-    },
-  };
-
-  cte = createCteBuilders(quoteIdent, {
-    inlining: sql.raw("NOT MATERIALIZED"),
-  });
-
-  mutations = {
-    skipDuplicatesStrategy: "sql" as const,
-    insert: createInsertStatement(quoteIdent),
-    insertAbsent: createInsertAbsent(quoteIdent),
-    insertDefault: (table: Sql): Sql =>
-      sql`INSERT INTO ${table} DEFAULT VALUES`,
-
-    ...createMutationCommands(),
-
-    returning: (columns: Sql): Sql => sql`RETURNING ${columns}`,
-    // An inserted row version has no deleting transaction yet; the row an
-    // ON CONFLICT update rewrote carries the updating one.
-    upserted: sql.raw("(xmax = 0)"),
-
-    ...createOnConflictBuilders(),
-  };
-
-  assertions = {
-    exists: pgAssert(""),
-    notExists: pgAssert("NOT "),
-  };
-
-  joins = {
-    ...createCoreJoins(),
-
-    full: (table: Sql, condition: Sql): Sql =>
-      sql`FULL OUTER JOIN ${table} ON ${condition}`,
-
-    ...createLateralJoins(quoteIdent),
-  };
-
-  setOperations = createSetOperations();
-
-  capabilities: DatabaseAdapter["capabilities"] = {
-    namesQualifiedColumns: true,
-    supportsReturning: true,
-    supportsCteWithMutations: true,
-    supportsFullOuterJoin: true,
-    supportsLateralJoins: true,
-    supportsVector: false,
-    supportsUpsertWhere: true, // PostgreSQL supports WHERE in ON CONFLICT
-    supportsTargetedUpsert: true, // ON CONFLICT (cols) arbitrates on those cols
-    supportsMutationTargetInSubquery: true,
-    supportsMutationRowLimit: false, // PostgreSQL has no UPDATE/DELETE ... LIMIT
-    supportsRowLocks: true,
-    joinsJunctionFilters: "unbounded",
-    readsNodesByKey: true,
-    joinsToOneLaterally: true,
-    carriesDocumentsAsArrays: true,
-  };
-
-  lastInsertId = (): Sql => sql.raw`lastval()`;
-
-  readonly #cteBatchRefs = createOnConflictBatchRefs({
-    table: sql.raw`"__viborm_batch_refs"`,
-    batchIdColumn: sql.raw`"batch_id"`,
-    keyColumn: sql.raw`"ref_key"`,
-    valueColumn: sql.raw`"ref_value"`,
-    // The table is not ON COMMIT DROP, so it survives the native batch that
-    // created it (D-50); the scratch itself belongs to the dispatched batch —
-    // each batch stores its own reference rows, reads back what it stored at
-    // its own end and deletes them there (D-58), so a later batch never names
-    // a reference an earlier one stored. The table lingers on the session like
-    // the SQLite and MySQL scratch tables do.
-    createTable: sql.raw`CREATE TEMP TABLE IF NOT EXISTS "__viborm_batch_refs" ("batch_id" TEXT NOT NULL, "ref_key" TEXT NOT NULL, "ref_value" TEXT, PRIMARY KEY ("batch_id", "ref_key"))`,
-    castValue: (valueSql) => sql`CAST((${valueSql}) AS TEXT)`,
-    // The exact identity of an INSERT, carried by the statement that runs it:
-    // the INSERT is the data-modifying CTE, its RETURNING feeds the reference
-    // row, and nothing session-global (lastval) is read.
-    storeReturning: (batchId, key, insert, column) =>
-      sql`WITH "__viborm_inserted" AS (${insert} RETURNING ${column}) INSERT INTO "__viborm_batch_refs" ("batch_id", "ref_key", "ref_value") SELECT ${batchId}, ${key}, CAST(${column} AS TEXT) FROM "__viborm_inserted"`,
-  });
-
-  // Whether this provider can mutate inside a CTE is the capability's fact,
-  // read live: the CTE store and the key store it derives are offered only
-  // while `capabilities.supportsCteWithMutations` holds, and a PostgreSQL
-  // without it offers no exact key store at all (lastval() is not exact).
-  readonly #batchRefs: BatchReferenceSqlAdapter = (() => {
-    const withCte = this.#cteBatchRefs;
-    const capabilities = this.capabilities;
-    return {
-      setup: withCte.setup,
-      cleanup: withCte.cleanup,
-      store: withCte.store,
-      read: withCte.read,
-      get storeReturning() {
-        return capabilities.supportsCteWithMutations
-          ? withCte.storeReturning
-          : undefined;
-      },
-      get storeInsertedKey() {
-        return capabilities.supportsCteWithMutations
-          ? withCte.storeInsertedKey
-          : undefined;
-      },
-    };
-  })();
-
-  vector = {
-    literal: (values: number[]): Sql => {
-      if (values.some((value) => !Number.isFinite(Math.fround(value))))
-        throw new QueryError("PG vector requires finite float32.", {
-          code: VibORMErrorCode.INVALID_INPUT,
-        });
-      return sql`${`[${values.join(",")}]`}::vector`;
-    },
-
-    // pgvector's index serves `column <-> vector` as an ORDER BY key, and
-    // nothing else: an exact order adds a zero it cannot see through.
-    l2: (column: Sql, vector: Sql, order?: VectorOrderKey): Sql =>
-      order === "exact"
-        ? sql`(${column} <-> ${vector}) + 0`
-        : sql`${column} <-> ${vector}`,
-
-    // A zero vector's cosine distance is NaN; the value reads it as NULL, and
-    // so does an exact order, which that NULLIF already keeps from an index.
-    cosine: (column: Sql, vector: Sql, order?: VectorOrderKey): Sql =>
-      order === "servable"
-        ? sql`${column} <=> ${vector}`
-        : sql`NULLIF(${column} <=> ${vector}, 'NaN'::double precision)`,
-  };
-
-  #createGeoPointSql(): GeoPointSql {
-    const longitude = (point: Sql): Sql => sql`ST_X(${point}::geometry)`;
-    const latitude = (point: Sql): Sql => sql`ST_Y(${point}::geometry)`;
-    const geojson = (json: string): Sql =>
-      sql`ST_SetSRID(ST_GeomFromGeoJSON(${json}), 4326)::geography`;
-    const rad = (coord: Sql): Sql => sql`RADIANS(${coord})`;
-    return {
-      value: (pointLongitude, pointLatitude) =>
-        sql`ST_SetSRID(ST_MakePoint(${pointLongitude}, ${pointLatitude}), 4326)::geography`,
-      longitude,
-      latitude,
-      ...createGeoPointCoordinatePredicates(
-        longitude,
-        latitude,
-        this.operators,
-        (point, bounds) => {
-          const polygons = geoBoundsIndexPolygons(bounds);
-          if (polygons.length === 0) return;
-          return this.operators.or(
-            ...polygons.map((polygon) => sql`${point} && ${geojson(polygon)}`)
-          );
-        }
-      ),
-      withinPolygon: (point, polygon) =>
-        sql`ST_Intersects(${geojson(geoPolygonJson(polygon))}, ${point})`,
-      distance: (left, right) => {
-        const lLon = rad(longitude(left));
-        const lLat = rad(latitude(left));
-        const rLon = rad(longitude(right));
-        const rLat = rad(latitude(right));
-        const haversine = sql`POWER(SIN((${rLat} - ${lLat}) / 2), 2) + COS(${lLat}) * COS(${rLat}) * POWER(SIN((${rLon} - ${lLon}) / 2), 2)`;
-        return sql`CASE WHEN ${left} IS NULL OR ${right} IS NULL THEN NULL ELSE CAST(${GEO_POINT_EARTH_RADIUS_METERS} AS double precision) * 2 * ASIN(SQRT(LEAST(1, GREATEST(0, ${haversine})))) END`;
-      },
-    };
-  }
-
-  result: DatabaseAdapter["result"] = {
-    // PostgreSQL returns native JS scalars and parseField below is a pure
-    // passthrough, so the result parser may take the identity fast path for
-    // plain string/int/number/boolean columns (byte-identical, guarded).
-    nativeScalarPassthrough: true,
-
-    // A managed enum's array OID is in no driver's result-type table, so an
-    // enum LIST comes back as the array's own text rather than a JS array.
-    enumListRepresentation: "arrayText",
-
-    // The one physical promise an identifier column makes, derived from the
-    // ONE storage owner so the column the migration creates, the parameter the
-    // write binds and the value this reads back cannot be three decisions.
-    idRepresentation: (domain, nativeType) =>
-      idStorageOf(domain, nativeType, "pg")?.representation ?? "text",
-
-    // The contract's shape, deciding nothing. This leg used to offer
-    // `convertBigIntToNumber(raw)`, but `Queries.decodeResult` hands it the
-    // operation's ROW ARRAY, which is never a bigint, and an integer's width
-    // is a VALUE's fact that the engine's `int` codec owns - it turns a bigint
-    // or an integer text into a number and refuses one outside the safe range
-    // (`raptor3/shared/query.ts`). Measured on live PostgreSQL over seven
-    // operations and both routes, on `pg` and on `postgres.js`: 40 asks, 40
-    // `undefined` (Arnaud's D-40, `g4/rulings/o2/receipts/leg-probe-pg.log`
-    // and `leg-probe-postgresjs-2.log`), with `COUNT(*)` arriving as the text
-    // `"2"` on both transports.
-    parseResult: passThroughParseResult,
-    parseRelation: passThroughParseRelation,
-    parseField: passThroughParseField,
-  };
+  aggregates = { ...PG_AGGREGATES };
+
+  json = { ...PG_JSON };
+
+  arrays = { ...PG_ARRAYS };
+
+  orderBy = { ...PG_ORDER_BY };
+
+  clauses = { ...PG_CLAUSES };
+
+  set = { ...PG_SET };
+
+  filters = { ...PG_FILTERS };
+
+  subqueries = { ...PG_SUBQUERIES };
+
+  cte = { ...PG_CTE };
+
+  mutations = { ...PG_MUTATIONS };
+
+  assertions = { ...PG_ASSERTIONS };
+
+  joins = { ...PG_JOINS };
+
+  setOperations = { ...PG_SET_OPERATIONS };
+
+  capabilities: DatabaseAdapter["capabilities"] = { ...PG_CAPABILITIES };
+
+  lastInsertId = PG_LAST_INSERT_ID;
+
+  vector = { ...PG_VECTOR };
+
+  result: DatabaseAdapter["result"] = { ...PG_RESULT };
 }
