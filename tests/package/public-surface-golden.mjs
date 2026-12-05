@@ -7,6 +7,51 @@ function surface(runtime, typeOnly, both, namespaces = []) {
   });
 }
 
+// viborm/migrations/<dialect>/runtime exports the lightweight live executor
+// without DDL generation, authoring, or cross-dialect drivers.
+const MIGRATIONS_RUNTIME_SURFACE = surface(
+  [
+    "MemoryConditionalObjectStore",
+    "MemoryEstateStorage",
+    "MigrationError",
+    "ObjectStoreEstateStorage",
+    "applyMigrations",
+    "createRuntimeMigrationClient",
+    "getMigrationLog",
+    "getMigrationStatus",
+    "isMigrationError",
+    "refuseWorkersKvWritable",
+    "verifyMigrations",
+  ],
+  [
+    "ApplyOptions",
+    "ApplyResult",
+    "InvalidIndex",
+    "LedgerEventV1",
+    "MigrationEstateDescriptorV1",
+    "MigrationLimits",
+    "MigrationStateManifestV1",
+    "MigrationStorageReader",
+    "MigrationStorageWriter",
+    "MigrationTarget",
+    "ObjectStoreConditionalPut",
+    "PublishResult",
+    "RuntimeMigrationClientOptions",
+    "RuntimeMigrationLogOptions",
+    "RuntimeMigrations",
+    "SchemaSnapshot",
+    "StateSelector",
+    "StatusResult",
+    "VerifyResult",
+  ],
+  [
+    "MemoryConditionalObjectStore",
+    "MemoryEstateStorage",
+    "MigrationError",
+    "ObjectStoreEstateStorage",
+  ]
+);
+
 // viborm/migrations and each dialect entry (viborm/migrations/<dialect>)
 // export the same API; they differ only in the migration drivers registered.
 const MIGRATIONS_SURFACE = surface(
@@ -693,10 +738,13 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
   ),
   "./migrations": MIGRATIONS_SURFACE,
   "./migrations/postgres": MIGRATIONS_SURFACE,
+  "./migrations/postgres/runtime": MIGRATIONS_RUNTIME_SURFACE,
   "./migrations/sqlite": MIGRATIONS_SURFACE,
+  "./migrations/sqlite/runtime": MIGRATIONS_RUNTIME_SURFACE,
   "./migrations/surrealdb": MIGRATIONS_SURFACE,
   "./migrations/snowflake": MIGRATIONS_SURFACE,
   "./migrations/mysql": MIGRATIONS_SURFACE,
+  "./migrations/mysql/runtime": MIGRATIONS_RUNTIME_SURFACE,
   "./migrations/storage/fs": surface(["createFsStorageWriter"], [], []),
   "./migrations/storage/durable-object": surface(
     ["createDurableObjectStorageWriter"],

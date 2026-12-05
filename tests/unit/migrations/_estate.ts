@@ -225,7 +225,7 @@ export class RecordingDriver extends Driver<{ tag: "client" }, { tag: "tx" }> {
       return this.serverVersionAnswer ?? [{ version: "170000" }];
     // Plan D5's decision read names the transaction lock as its predicate,
     // not as a lock to prove: what it returns is the suite's answer.
-    if (sql.includes(") AS digest WHERE ")) return undefined;
+    if (sql.includes(" AS digest WHERE ")) return undefined;
     if (
       sql.includes("pg_try_advisory_lock") ||
       sql.includes("pg_try_advisory_xact_lock") ||
@@ -337,7 +337,7 @@ export function sqliteControlDefinitionAnswer(
   if (
     sql.includes("SELECT name, sql") &&
     sql.includes("FROM sqlite_master") &&
-    sql.includes("type = 'table'")
+    (sql.includes("type = 'table'") || sql.includes("type IN ('table'"))
   ) {
     return definitions;
   }
@@ -349,44 +349,98 @@ export function sqliteControlDefinitionAnswer(
       .filter((definition) => definition.name.endsWith("_state"))
       .map(({ sql: definition }) => ({ sql: definition }));
   }
-  const table = sql.includes("_viborm_migration_state")
-    ? "state"
-    : sql.includes("_viborm_migration_log")
-      ? "log"
-      : undefined;
-  if (sql.startsWith("PRAGMA table_info") && table === "state") {
-    return [
-      {
-        cid: 0,
-        name: "singleton",
-        type: "INTEGER",
-        notnull: 0,
-        dflt_value: null,
-        pk: 1,
-      },
-      {
-        cid: 1,
-        name: "payload",
-        type: "TEXT",
-        notnull: 1,
-        dflt_value: null,
-        pk: 0,
-      },
-    ];
-  }
-  if (sql.startsWith("PRAGMA table_info") && table === "log") {
-    return ["event_id", "attempt_id", "kind", "payload"].map((name, index) => ({
+  const stateCols = [
+    {
+      _tbl: "_viborm_migration_state",
+      cid: 0,
+      name: "singleton",
+      type: "INTEGER",
+      notnull: 0,
+      dflt_value: null,
+      pk: 1,
+    },
+    {
+      _tbl: "_viborm_migration_state",
+      cid: 1,
+      name: "payload",
+      type: "TEXT",
+      notnull: 1,
+      dflt_value: null,
+      pk: 0,
+    },
+  ];
+  const logCols = ["event_id", "attempt_id", "kind", "payload"].map(
+    (name, index) => ({
+      _tbl: "_viborm_migration_log",
       cid: index,
       name,
       type: "TEXT",
       notnull: index === 0 ? 0 : 1,
       dflt_value: null,
       pk: index === 0 ? 1 : 0,
-    }));
+    })
+  );
+  const logKeyIndex = "sqlite_autoindex__viborm_migration_log_1";
+  if (sql.includes("JOIN pragma_table_info(m.name)")) {
+    return [
+      ...(presence.state ? stateCols : []),
+      ...(presence.log ? logCols : []),
+    ];
+  }
+  if (sql.includes("JOIN pragma_index_xinfo(il.name)")) {
+    return presence.log
+      ? [
+          {
+            _idx: logKeyIndex,
+            seqno: 0,
+            cid: 0,
+            name: "event_id",
+            desc: 0,
+            coll: "BINARY",
+            key: 1,
+          },
+          {
+            _idx: logKeyIndex,
+            seqno: 1,
+            cid: -1,
+            name: null,
+            desc: 0,
+            coll: "BINARY",
+            key: 0,
+          },
+        ]
+      : [];
+  }
+  if (sql.includes("JOIN pragma_index_list(m.name)")) {
+    return presence.log
+      ? [
+          {
+            _tbl: "_viborm_migration_log",
+            seq: 0,
+            name: logKeyIndex,
+            unique: 1,
+            origin: "pk",
+            partial: 0,
+          },
+        ]
+      : [];
+  }
+  if (sql.includes("JOIN pragma_foreign_key_list(m.name)")) {
+    return [];
+  }
+  const table = sql.includes("_viborm_migration_state")
+    ? "state"
+    : sql.includes("_viborm_migration_log")
+      ? "log"
+      : undefined;
+  if (sql.startsWith("PRAGMA table_info") && table === "state") {
+    return stateCols;
+  }
+  if (sql.startsWith("PRAGMA table_info") && table === "log") {
+    return logCols;
   }
   // The log's TEXT key is backed by SQLite's own index, as on a real
   // database; the state's INTEGER key is the rowid alias and has none.
-  const logKeyIndex = "sqlite_autoindex__viborm_migration_log_1";
   if (sql.startsWith("PRAGMA index_list") && table === "log") {
     return [{ seq: 0, name: logKeyIndex, unique: 1, origin: "pk", partial: 0 }];
   }

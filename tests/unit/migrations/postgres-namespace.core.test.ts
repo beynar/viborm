@@ -386,7 +386,7 @@ describe("control and inventory statements name the estate", () => {
 
   it("binds the estate's schema into both inventories, with no public fallback", () => {
     const tables = billing.generateInventoryTables();
-    expect(tables.sql).toContain("tables.table_schema = $1");
+    expect(tables.sql).toContain("n.nspname=$1");
     expect(tables.sql).toContain("pg_catalog.pg_depend");
     expect(tables.sql).not.toContain("'billing'");
     expect(tables.params).toEqual(["billing"]);
@@ -509,6 +509,7 @@ describe("the configured schema is proven to exist", () => {
 
 type CatalogQuery =
   | "proof"
+  | "catalog"
   | "tables"
   | "columns"
   | "primaryKeys"
@@ -524,6 +525,8 @@ type CatalogQuery =
 /** Which catalog question a statement is, by a fragment unique to it. */
 function classifyCatalogQuery(sql: string): CatalogQuery {
   if (sql.includes("SELECT 1 AS present")) return "proof";
+  if (sql.includes("AS tables,") && sql.includes("AS columns,"))
+    return "catalog";
   if (sql.includes("pg_get_viewdef")) return "views";
   if (sql.includes("format_type")) return "columns";
   if (sql.includes("(owner_ns.nspname = $1) <> (referenced_ns.nspname = $1)")) {
@@ -531,12 +534,11 @@ function classifyCatalogQuery(sql: string): CatalogQuery {
   }
   if (sql.includes("FROM pg_index ix")) return "indexes";
   if (sql.includes("JOIN pg_enum e")) return "enums";
-  if (sql.includes("'PRIMARY KEY'")) return "primaryKeys";
-  if (sql.includes("con.contype = 'f'")) return "foreignKeys";
-  if (sql.includes("'UNIQUE'")) return "uniques";
-  if (sql.includes("information_schema.tables")) return "tables";
-  if (sql.includes("attname = 'indnullsnotdistinct'"))
-    return "nullsNotDistinct";
+  if (sql.includes("contype='p'")) return "primaryKeys";
+  if (sql.includes("contype='f'")) return "foreignKeys";
+  if (sql.includes("contype='u'")) return "uniques";
+  if (sql.includes("pg_catalog.pg_class")) return "tables";
+  if (sql.includes("indnullsnotdistinct")) return "nullsNotDistinct";
   return "unknown";
 }
 
@@ -545,6 +547,24 @@ function catalogExecutor(answers: Partial<Record<CatalogQuery, unknown[]>>) {
   const execute = <T>(sql: string, params?: unknown[]) => {
     const query = classifyCatalogQuery(sql);
     asked.set(query, { sql, params });
+    if (query === "catalog") {
+      return Promise.resolve({
+        rows: [
+          {
+            tables: JSON.stringify(answers.tables ?? []),
+            columns: JSON.stringify(answers.columns ?? []),
+            primary_keys: JSON.stringify(answers.primaryKeys ?? []),
+            foreign_keys: JSON.stringify(answers.foreignKeys ?? []),
+            crossing_foreign_keys: JSON.stringify(
+              answers.crossSchemaForeignKeys ?? []
+            ),
+            unique_constraints: JSON.stringify(answers.uniques ?? []),
+            enums: JSON.stringify(answers.enums ?? []),
+            views: JSON.stringify(answers.views ?? []),
+          },
+        ] as T[],
+      });
+    }
     const rows = query === "proof" ? [{ present: 1 }] : (answers[query] ?? []);
     return Promise.resolve({ rows: rows as T[] });
   };
@@ -574,17 +594,10 @@ describe("introspection is relative to the estate's schema", () => {
 
     // Every question this introspection asks, and no unclassified one.
     expect([...executor.asked.keys()].sort()).toEqual([
-      "columns",
-      "crossSchemaForeignKeys",
-      "enums",
-      "foreignKeys",
+      "catalog",
       "indexes",
       "nullsNotDistinct",
-      "primaryKeys",
       "proof",
-      "tables",
-      "uniques",
-      "views",
     ]);
     for (const [query, statement] of executor.asked) {
       // Whether `pg_index` has a column is a question about the server, not
@@ -596,14 +609,12 @@ describe("introspection is relative to the estate's schema", () => {
       expect(statement.sql).not.toContain("'public'");
       expect(statement.sql).not.toContain("'billing'");
     }
-    for (const query of ["tables", "columns"] as const) {
-      const statement = executor.asked.get(query);
-      expect(statement?.sql).toContain("pg_catalog.pg_depend");
-      expect(statement?.sql).toContain(
-        "refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass"
-      );
-      expect(statement?.sql).toContain("deptype = 'e'");
-    }
+    const bundled = executor.asked.get("catalog");
+    expect(bundled?.sql).toContain("pg_catalog.pg_depend");
+    expect(bundled?.sql).toContain(
+      "refclassid='pg_catalog.pg_extension'::pg_catalog.regclass"
+    );
+    expect(bundled?.sql).toContain("deptype='e'");
   });
 
   it("retains the server formatted built-in type and modifiers", async () => {

@@ -33,8 +33,11 @@ const WORKER_CONDITIONS = ["workerd", "worker", "browser", "import", "default"];
 
 const ENTRY_BINDINGS = {
   "./migrations/postgres": "createMigrationClient",
+  "./migrations/postgres/runtime": "createRuntimeMigrationClient",
   "./migrations/sqlite": "createMigrationClient",
+  "./migrations/sqlite/runtime": "createRuntimeMigrationClient",
   "./migrations/mysql": "createMigrationClient",
+  "./migrations/mysql/runtime": "createRuntimeMigrationClient",
   "./migrations/storage/durable-object": "createDurableObjectStorageWriter",
   "./migrations/storage/r2": "createR2StorageWriter",
   "./migrations/tenant": "createTenantMigrator",

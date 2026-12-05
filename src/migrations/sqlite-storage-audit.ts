@@ -21,14 +21,14 @@ import {
 } from "../adapters/databases/sqlite/storage/decimal";
 import type { AnyDriver } from "../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../errors";
-import { type AnyModel, getTableName, type ModelState } from "../schema/model";
+import type { AnyModel, ModelState } from "../schema/model";
 import { sqliteDateTimePhysicalForm } from "../schema/scalars/datetime/physical";
 import { viewFacts } from "../schema/view/facts";
 import { createIdentifierQuoter } from "../sql/identifiers";
 import type { DecimalDescriptor } from "../validation/primitives/decimal-codec";
 import { sqliteColumnNullable } from "./drivers/sqlite/introspect";
 import { executeExactSql } from "./execute-dispatch";
-import type { MigrationClient } from "./push/planner";
+import type { MigrationClient } from "./client-driver";
 import type { ColumnDef, SchemaSnapshot } from "./types";
 import type { MigrationOperationV1 } from "./v1-types";
 
@@ -75,8 +75,8 @@ function storageColumns(models: Record<string, AnyModel>): StorageColumn[] {
     // A view stores nothing: what its columns read is its source's, audited
     // there, and an aggregated view's totals are computed when it is read.
     if (viewFacts(model)) continue;
-    const table = getTableName(model, name);
     const state: ModelState = model["~"].state;
+    const table = model["~"].names.sql ?? state.tableName ?? name;
     for (const [field, scalar] of Object.entries(state.scalars)) {
       const definition = scalar["~"].state;
       const list = definition.array === true;

@@ -20,36 +20,28 @@ import { encodePostgresTemporal } from "@validation/primitives/datetime-physical
 import { hasIdPrefix } from "@validation/primitives/id-formats";
 import type { AnyDriver } from "../../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
-import { errorCause } from "../../../errors/diagnostic-safety";
 import {
   autoViewBodyName,
   autoViewObjectName,
 } from "../../../schema/view/auto-names";
-import { renderQualifiedIdentifier } from "../../../sql/identifiers";
-import { type LowLockContext, tableRewrites } from "../../compile";
+import type { LowLockContext } from "../../compile";
 import {
   decimalConversionConstraintName,
   decimalConversionRequired,
   postgresDecimalFitsCheck,
 } from "../../decimal";
-import { providerFacts } from "../../execute-dispatch";
 import {
   isPostgresTextToUuid,
   postgresTextToUuidGuard,
 } from "../../identifier-conversion";
 import type { Sha256 } from "../../identity";
-import { DEFAULT_MIGRATION_LIMITS } from "../../limits";
 import {
   RAW_INDEX_MARKER_PREFIX,
   rawIndexMarker,
   refuseRawIndexStatement,
   renderRawIndex,
 } from "../../raw-index";
-import {
-  type CatalogHazard,
-  catalogCommitBoundaries,
-  readExecutableStatements,
-} from "../../statement-safety";
+import { readExecutableStatements } from "../../statement-safety";
 import type {
   AutoViewObject,
   AutoViewStorage,
@@ -62,13 +54,7 @@ import type {
   ViewDef,
 } from "../../types";
 import { derivedMigrationName } from "../../utils";
-import {
-  autoViewObjects,
-  type LiveRelation,
-  refuseRelationCollision,
-  viewMarker,
-  viewRelationNames,
-} from "../../view";
+import { autoViewObjects, viewMarker } from "../../view";
 import type { BoundMigrationDriver } from "..";
 import type {
   AddColumnOperation,
@@ -96,12 +82,6 @@ import type {
   SqlViewWriter,
 } from "../base";
 import { SqlMigrationDriver } from "../sql";
-import { getPostgresType, PG_TYPE_DEFAULTS } from "../type-mapping";
-
-/** PostgreSQL key types with a B-tree opclass (so GROUP BY succeeds) but no hash opclass. */
-const UNHASHABLE_PG_KEY =
-  /^(?:bit(?:\s+varying)?|varbit|money|tsvector|tsquery)\b/i;
-
 import type { MigrationCapabilities } from "../types";
 import {
   type BatchExecutor,
@@ -111,143 +91,37 @@ import {
   postgresCatalogDigest,
   postgresCatalogDigestQuery,
 } from "./catalog-digest";
+import { postgresControlDialect } from "./control";
 import {
   admittedExtensionTypes,
   introspectPostgresSchema,
   POSTGRES_MANAGED_TABLE_NAMES_QUERY,
 } from "./introspect";
+import {
+  NEKI,
+  PG_CAPABILITIES,
+  pgAdoptionHazards,
+  pgCommitsSchemaChangesAlone,
+  pgGenerateAcquireLock,
+  pgPreflightSchemaRequirements,
+  pgProveNamespaceExists,
+  pgProvesLockFlag,
+  pgQualify,
+  pgRequireNamespace,
+  serverIsNeki,
+} from "./runtime";
+import { getPostgresType, PG_TYPE_DEFAULTS } from "./type-mapping";
+
+/** PostgreSQL key types with a B-tree opclass (so GROUP BY succeeds) but no hash opclass. */
+const UNHASHABLE_PG_KEY =
+  /^(?:bit(?:\s+varying)?|varbit|money|tsvector|tsquery)\b/i;
 
 type RawExecutor = <T>(
   sql: string,
   params?: unknown[]
 ) => Promise<{ rows: T[] }>;
 
-/**
- * One catalog existence proof for the estate's schema.
- *
- * Bound, never interpolated, and asking `pg_namespace` exactly one question:
- * does this schema exist. Privilege failures are deliberately NOT folded in —
- * a schema this role cannot use is a different fact with a different fix, and
- * it surfaces as the provider's own error from the statement that needed the
- * privilege.
- */
-const VECTOR_TYPE_TOKEN = /^(vector|halfvec|sparsevec)(?:\(\d+\))?(?:\[\])?$/i;
 const TEMPORAL_PRECISION_TOKEN = /\((\d+)\)/;
-/** The planner's row estimate in a plan node's trailing `(cost=... rows=... width=...)` tuple. */
-const PLAN_ROWS =
-  /\(cost=\d+(?:\.\d+)?\.\.\d+(?:\.\d+)?\s+rows=(\d+)\s+width=\d+\)\s*$/;
-
-/**
- * Reads the total row estimate from an `EXPLAIN SELECT 1 FROM ...` result.
- *
- * Standard PostgreSQL puts the root estimate on the first line (indent 0),
- * with child nodes indented beneath it. Sharded routers such as PlanetScale
- * Neki open with `Shard ...` header line(s) that carry no estimate, followed
- * by one top-level plan node per shard at the same indentation. Summing only
- * the shallowest lines that match `PLAN_ROWS` reads the exact root estimate on
- * standard PostgreSQL (without double-counting `Append`/`Gather` children) and
- * sums every shard's top-level estimate on sharded plans. A plan with no
- * `rows=` estimate anywhere returns `undefined` so the guard fails closed.
- */
-function estimatePlanRows(rows: readonly Record<string, string>[]): {
-  readonly estimate: number | undefined;
-  readonly summary: string;
-} {
-  const lines = rows.map((row) => Object.values(row)[0] ?? "");
-  let minIndent = Number.POSITIVE_INFINITY;
-  let total = 0;
-  let found = false;
-  for (const line of lines) {
-    const match = PLAN_ROWS.exec(line);
-    if (!match) continue;
-    const indent = line.length - line.trimStart().length;
-    const value = Number(match[1]);
-    if (indent < minIndent) {
-      minIndent = indent;
-      total = value;
-      found = true;
-    } else if (indent === minIndent) {
-      total += value;
-    }
-  }
-  return {
-    estimate: found ? total : undefined,
-    summary: lines.join("\n"),
-  };
-}
-
-const NAMESPACE_EXISTS_QUERY =
-  "SELECT 1 AS present FROM pg_catalog.pg_namespace WHERE nspname = $1";
-
-const POSTGIS_PREFLIGHT_QUERY = `WITH postgis AS (SELECT oid FROM pg_catalog.pg_extension WHERE extname = 'postgis'),required_objects(classid,objid) AS (VALUES ('pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regtype('geometry')::pg_catalog.oid),('pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regtype('geography')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_makepoint(double precision,double precision)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_setsrid(geometry,integer)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_x(geometry)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_y(geometry)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_geomfromgeojson(text)')::pg_catalog.oid),('pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regprocedure('st_intersects(geography,geography)')::pg_catalog.oid),('pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_regoperator('&&(geography,geography)')::pg_catalog.oid)) SELECT (EXISTS (SELECT 1 FROM postgis) AND NOT EXISTS (SELECT 1 FROM required_objects required WHERE required.objid IS NULL OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend dependency CROSS JOIN postgis WHERE dependency.classid = required.classid AND dependency.objid = required.objid AND dependency.objsubid = 0 AND dependency.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass AND dependency.refobjid = postgis.oid AND dependency.deptype = 'e'))) AS ready`;
-
-/** The Neki fact a bound migration driver's lock protocol already read. */
-const NEKI = new WeakMap<object, boolean>();
-
-/**
- * Whether the server is PlanetScale's Neki (its `version()` names it): the
- * one read of that fact, asked once per command by the lock protocol
- * ({@link PostgresMigrationDriver.holdsSessionLock}), whose answer the
- * preflight of a program that would need a commit there reuses; a command
- * outside the lock protocol asks it there.
- */
-async function serverIsNeki(
-  driver: object,
-  executeRaw: RawExecutor
-): Promise<boolean> {
-  const known = NEKI.get(driver);
-  if (known !== undefined) return known;
-  const { rows } = await executeRaw<{ neki: boolean }>(
-    "SELECT pg_catalog.version() LIKE '%(Neki)%' AS neki"
-  );
-  const neki = rows[0]?.neki === true;
-  NEKI.set(driver, neki);
-  return neki;
-}
-
-/**
- * The refusal of a program PlanetScale's Neki cannot run (V11021), before any
- * effect: one entry whose own statements need a commit between them
- * (`inside`), where no commit can be placed, or, for a command that runs its
- * program in one transaction, the first statement that needs one.
- */
-function nekiRefusal(
-  dialect: string,
-  { kind, change, statement }: CatalogHazard,
-  inside: boolean
-): MigrationError {
-  const reason =
-    kind === "rows"
-      ? "cannot read earlier DDL in same tx"
-      : "cannot alter/drop new/renamed table columns in same tx (NK316)";
-  const where = inside
-    ? `stmt ${statement.position + 1} (${statement.words}) after ${change.words} in one dispatch`
-    : `stmt ${statement.position + 1} (${statement.words}) after stmt ${change.position + 1} (${change.words})`;
-  return new MigrationError(
-    `Neki: ${reason}: ${where}.`,
-    VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER,
-    {
-      meta: {
-        dialect,
-        feature: inside
-          ? "dependent statements in one dispatch"
-          : kind === "rows"
-            ? "data after DDL in one tx"
-            : "column change on new relation in one tx",
-      },
-    }
-  );
-}
-
-function snapshotUsesGeoPoint(snapshot: SchemaSnapshot): boolean {
-  const physicalType = PG_TYPE_DEFAULTS.point.toLowerCase().replace(/\s+/g, "");
-  return snapshot.tables.some((table) =>
-    table.columns.some(
-      (column) => column.type.toLowerCase().replace(/\s+/g, "") === physicalType
-    )
-  );
-}
-
 const QUOTED_LITERAL = /^'(.*)'$/s;
 
 const storesEnum = (column: ColumnDef, enumName: string) =>
@@ -357,8 +231,6 @@ function readsAddedValue(
   return false;
 }
 
-const ADOPTION_HAZARDS_QUERY = `SELECT c.relname AS "table",c.relpersistence = 'u' AS unlogged,c.relrowsecurity OR c.relforcerowsecurity AS "rowSecurity",EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal) AS triggers,EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid AND w.rulename <> '_RETURN') AS rules,EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'c') AS checks,EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.condeferrable) AS deferrable,(SELECT string_agg('column "' || a.attname || '"',', ' ORDER BY a.attnum) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attcollation <> 0 AND a.attcollation <> t.typcollation) AS collated FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = ANY($2::text[]) AND c.relkind IN ('r','p') ORDER BY c.relname`;
-
 const ENUM_DEPENDENT_CHECKS_QUERY = `SELECT t.typname AS "enumName",c.relname AS "tableName",con.conname AS name,pg_catalog.pg_get_constraintdef(con.oid) AS definition,pg_catalog.format_type(t.oid,NULL) AS type FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid JOIN pg_catalog.pg_constraint con ON con.conrelid = c.oid AND con.contype = 'c' WHERE n.nspname = $1 AND t.typtype = 'e' AND t.typname = ANY($2::text[]) AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey) AND a.atttypid IN (t.oid,t.typarray)) ORDER BY t.typname,c.relname,con.conname`;
 
 /**
@@ -396,31 +268,6 @@ function enumValuesNamed(definition: string, type: string): string[] {
   }
   return [...values];
 }
-
-const pgEstateNamespace = (
-  driver: PostgresMigrationDriver
-): string | undefined =>
-  driver.target?.dialect === "postgresql" ? driver.target.namespace : undefined;
-
-function pgRequireNamespace(driver: PostgresMigrationDriver): string {
-  const namespace = pgEstateNamespace(driver);
-  if (namespace !== undefined) return namespace;
-  throw new MigrationError(
-    "PostgreSQL migration driver not bound; use getMigrationDriver(driver).",
-    VibORMErrorCode.MIGRATION_INVALID_STATE,
-    { meta: { dialect: driver.dialect } }
-  );
-}
-
-const pgQualify = (
-  driver: PostgresMigrationDriver,
-  objectName: string
-): string =>
-  renderQualifiedIdentifier(
-    (name) => driver.escapeIdentifier(name),
-    pgEstateNamespace(driver),
-    objectName
-  );
 
 function pgManagedEnumNames(context: DDLContext): ReadonlySet<string> {
   const names = new Set<string>();
@@ -480,16 +327,6 @@ function pgRawIndexStatements(
     ["CONCURRENTLY"]
   );
   return [rendered, pgRawIndexComment(driver, index)];
-}
-
-function pgProvesLockFlag(rows: readonly unknown[], key: string): boolean {
-  const row = rows[0];
-  return (
-    rows.length === 1 &&
-    typeof row === "object" &&
-    row !== null &&
-    Reflect.get(row, key) === true
-  );
 }
 
 function pgRecreatedEnumChecks(
@@ -732,15 +569,8 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   }
   readonly driverName = "postgresql";
 
-  readonly capabilities: MigrationCapabilities = {
-    supportsNativeEnums: true,
-    supportsAddEnumValueInTransaction: true,
-    supportsIndexTypes: ["btree", "hash", "gin", "gist"],
-    supportsNativeArrays: true,
-    supportsAddForeignKeyViaAlter: true,
-    // `pg_constraint.conname` is the name the DDL gave the constraint.
-    introspectionReadsConstraintNames: true,
-  };
+  readonly capabilities: MigrationCapabilities = PG_CAPABILITIES;
+  override readonly controlDialect = postgresControlDialect;
 
   /** A table position is qualified like any object, whatever the destination. */
   protected override tableRef(tableName: string): string {
@@ -753,6 +583,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       namespace: pgRequireNamespace(this),
       tables: this.target?.tables,
       admittedExtensionTypes: admittedExtensionTypes(this.executionDriver),
+      executionDriver: this.executionDriver,
     });
   }
 
@@ -772,274 +603,30 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     return postgresCatalogDigest(producer, this, control);
   }
 
-  /**
-   * A trigger, a rule, row security, `UNLOGGED`, a CHECK, a DEFERRABLE key,
-   * and a column collation other than its type's default — the declaration
-   * writes no COLLATE, so the database default is what it states.
-   */
-  override async adoptionHazards(
+  override adoptionHazards(
     tables: readonly string[],
     executeRaw: RawExecutor
   ): Promise<readonly AdoptionHazard[]> {
-    if (tables.length === 0) return [];
-    const { rows } = await executeRaw<{
-      table: string;
-      unlogged: boolean;
-      rowSecurity: boolean;
-      triggers: boolean;
-      rules: boolean;
-      checks: boolean;
-      deferrable: boolean;
-      collated: string | null;
-    }>(ADOPTION_HAZARDS_QUERY, [
-      pgRequireNamespace(this),
-      arrayLiteralText(tables),
-    ]);
-    return rows.flatMap((row) =>
-      [
-        row.triggers && "triggers",
-        row.rules && "rules",
-        row.rowSecurity && "row-level security",
-        row.unlogged && "UNLOGGED storage",
-        row.checks && "CHECK constraints",
-        row.deferrable && "DEFERRABLE keys",
-        row.collated && `a collation on ${row.collated}`,
-      ]
-        .filter((feature): feature is string => typeof feature === "string")
-        .map((feature) => ({ table: row.table, feature }))
-    );
+    return pgAdoptionHazards(this, tables, executeRaw);
   }
 
-  override async preflightSchemaRequirements(
+  override preflightSchemaRequirements(
     snapshots: readonly SchemaSnapshot[],
     executeRaw: RawExecutor,
     program: readonly string[],
     splits = false
   ): Promise<boolean> {
-    try {
-      // PlanetScale's Neki plans a statement against the schema committed
-      // before its transaction (`catalogCommitBoundaries`). Asked of the
-      // server only for a program that would need a commit there.
-      const { boundaries, first, inside } = catalogCommitBoundaries(program);
-      const neki =
-        boundaries.length > 0 && (await serverIsNeki(this, executeRaw));
-      const refused = neki
-        ? (inside ?? (splits ? undefined : first))
-        : undefined;
-      if (refused) throw nekiRefusal(this.dialect, refused, refused === inside);
-      // T5a: a statement that rewrites or scans a table holds a lock that
-      // blocks it for as long as that takes, so above `largeTableRows` (the
-      // planner's estimate, as EXPLAIN reports it) it is refused here, before
-      // any effect. A table the program creates is not there yet: it is empty.
-      const { largeTableRows } = this.limits ?? DEFAULT_MIGRATION_LIMITS;
-      const rewrites = largeTableRows > 0 ? tableRewrites(program) : [];
-      const tables = [...new Set(rewrites.map(({ table }) => table))];
-      const relations =
-        tables.length === 0
-          ? []
-          : (
-              await executeRaw<{ relation: string | null }>(
-                "SELECT pg_catalog.to_regclass(name)::text AS relation FROM unnest($1::text[]) WITH ORDINALITY AS input(name, position) ORDER BY position",
-                [arrayLiteralText(tables)]
-              )
-            ).rows;
-      for (const [index, { relation }] of relations.entries()) {
-        if (relation === null) continue;
-        const explain = `EXPLAIN SELECT 1 FROM ${relation}`;
-        const plan = await executeRaw<Record<string, string>>(explain);
-        const { estimate, summary } = estimatePlanRows(plan.rows);
-        // A plan without an estimate is not admitted: it was not measured.
-        if (estimate !== undefined && estimate <= largeTableRows) {
-          continue;
-        }
-        const table = tables[index]!;
-        const operations = [
-          ...new Set(
-            rewrites.flatMap((item) =>
-              item.table === table ? [item.operation] : []
-            )
-          ),
-        ];
-        const operation = operations.join(" and ");
-        // T5b: a validation alone has a step form that blocks no write.
-        const steps = operations.every((name) => name.endsWith(" validation"))
-          ? " Or use generate({ lowLock: true })."
-          : "";
-        const size =
-          estimate === undefined
-            ? `unestimated (${JSON.stringify(summary)})`
-            : `~${estimate} rows`;
-        throw new MigrationError(
-          `Blocked ${operation} on ${table} (${size} > largeTableRows ${largeTableRows}); nothing ran.${steps}`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE,
-          {
-            meta: { table, operation, feature: "large table rewrite" },
-          }
-        );
-      }
-      const vectors = new Set(
-        snapshots.flatMap((snapshot) =>
-          snapshot.tables.flatMap((table) =>
-            table.columns.flatMap(
-              (column) =>
-                VECTOR_TYPE_TOKEN.exec(column.type)?.[1]?.toLowerCase() ?? []
-            )
-          )
-        )
-      );
-      if (
-        vectors.size > 0 &&
-        !this.executionDriver?.adapter.capabilities.supportsVector
-      )
-        throw new MigrationError(
-          "pgvector required: enable pgvector: true.",
-          VibORMErrorCode.DRIVER_NOT_SUPPORTED,
-          { meta: { dialect: this.dialect, feature: "vector" } }
-        );
-      if (
-        snapshots.some(snapshotUsesGeoPoint) &&
-        !this.executionDriver?.adapter.geoPoint
-      )
-        throw new MigrationError(
-          "PostGIS required: enable postgis: true.",
-          VibORMErrorCode.DRIVER_NOT_SUPPORTED,
-          { meta: { dialect: this.dialect, feature: "GeoPoint" } }
-        );
-      const declaredNames = [
-        ...new Set(
-          snapshots.flatMap((snapshot) => [
-            ...snapshot.tables.map((table) => table.name),
-            ...(snapshot.views ?? []).flatMap(viewRelationNames),
-          ])
-        ),
-      ];
-      if (declaredNames.length > 0) {
-        const relations = await executeRaw<{
-          name: string;
-          kind: string;
-          definition: string | null;
-          comment: string | null;
-        }>(
-          `SELECT relation.relname AS name, relation.relkind AS kind, CASE WHEN relation.relkind IN ('v','m') THEN pg_catalog.pg_get_viewdef(relation.oid) END AS definition, pg_catalog.obj_description(relation.oid, 'pg_class') AS comment FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace WHERE namespace.nspname=$1 AND relation.relkind IN ('r','p','f','v','m') AND relation.relname=ANY($2::text[])`,
-          [pgRequireNamespace(this), arrayLiteralText(declaredNames)]
-        );
-        refuseRelationCollision(
-          "PostgreSQL",
-          snapshots,
-          relations.rows.map(
-            (row): LiveRelation => ({
-              name: row.name,
-              kind:
-                row.kind === "v"
-                  ? "view"
-                  : row.kind === "m"
-                    ? "materialized view"
-                    : "table",
-              definition: row.definition,
-              comment: row.comment ?? undefined,
-            })
-          )
-        );
-      }
-      if (vectors.size > 0) {
-        const proof = await executeRaw<{ ready: boolean }>(
-          `SELECT NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS required(name) WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension AS e JOIN pg_catalog.pg_depend AS d ON d.refobjid=e.oid AND d.refclassid='pg_catalog.pg_extension'::regclass AND d.deptype='e' JOIN pg_catalog.pg_type AS t ON t.oid=d.objid AND d.classid='pg_catalog.pg_type'::regclass WHERE e.extname='vector' AND t.typname=required.name AND pg_catalog.pg_type_is_visible(t.oid))) AS ready`,
-          [arrayLiteralText([...vectors])]
-        );
-        if (proof.rows.length !== 1 || proof.rows[0]?.ready !== true)
-          throw new MigrationError(
-            "pgvector preflight failed: install the vector extension.",
-            VibORMErrorCode.MIGRATION_INVALID_STATE,
-            { meta: { dialect: this.dialect, feature: "vector" } }
-          );
-      }
-      const needsAuto = snapshots.some((snapshot) =>
-        (snapshot.views ?? []).some((view) => view.auto !== undefined)
-      );
-      const needsEnum = snapshots.some(
-        (snapshot) => (snapshot.enums?.length ?? 0) > 0
-      );
-      if (needsAuto || needsEnum) {
-        const version = await executeRaw<{ version: string }>(
-          "SELECT current_setting('server_version_num') AS version"
-        );
-        const number = Number(version.rows[0]?.version);
-        if (needsAuto && (!Number.isInteger(number) || number < 140_000))
-          throw new MigrationError(
-            "PostgreSQL auto views require PG 14+ (server_version_num >= 140000).",
-            VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
-          );
-        if (needsEnum && (!Number.isInteger(number) || number < 120_000))
-          throw new MigrationError(
-            "PostgreSQL enum migrations require PG 12+ (server_version_num >= 120000).",
-            VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
-          );
-      }
-      if (!snapshots.some(snapshotUsesGeoPoint)) return neki;
-      let rows: readonly { ready?: unknown }[];
-      try {
-        rows = (await executeRaw<{ ready?: unknown }>(POSTGIS_PREFLIGHT_QUERY))
-          .rows;
-      } catch (failure) {
-        throw new MigrationError(
-          "PostGIS preflight query failed.",
-          VibORMErrorCode.MIGRATION_INVALID_STATE,
-          {
-            cause: errorCause(failure),
-            meta: {
-              dialect: this.dialect,
-              feature: "GeoPoint",
-              ...providerFacts(failure),
-            },
-          }
-        );
-      }
-      if (rows.length !== 1 || rows[0]?.ready !== true) {
-        throw new MigrationError(
-          "PostGIS preflight failed: install PostGIS.",
-          VibORMErrorCode.MIGRATION_INVALID_STATE,
-          { meta: { dialect: this.dialect, feature: "GeoPoint" } }
-        );
-      }
-      return neki;
-    } catch (failure) {
-      if (failure instanceof MigrationError) throw failure;
-      throw new MigrationError(
-        "PostgreSQL schema preflight failed.",
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        {
-          cause: errorCause(failure),
-          meta: {
-            dialect: this.dialect,
-            feature: "schema catalog",
-            ...providerFacts(failure),
-          },
-        }
-      );
-    }
+    return pgPreflightSchemaRequirements(
+      this,
+      snapshots,
+      executeRaw,
+      program,
+      splits
+    );
   }
 
-  /**
-   * PostgreSQL reports a missing schema as SQLSTATE `3F000` only where the
-   * statement names one; a catalog read filtered on a schema name that does not
-   * exist just returns nothing. This proof is what makes that silence
-   * impossible, and it runs before any missing-tracking-table translation can
-   * be consulted, because PostgreSQL reports a missing schema and a missing
-   * relation alike as `42P01`.
-   */
-  override async proveNamespaceExists(executeRaw: RawExecutor): Promise<void> {
-    const namespace = pgRequireNamespace(this);
-    const { rows } = await executeRaw<{ present: number }>(
-      NAMESPACE_EXISTS_QUERY,
-      [namespace]
-    );
-    if (rows.length === 0) {
-      throw new MigrationError(
-        `PostgreSQL schema "${namespace}" does not exist; create it or fix namespace.`,
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { dialect: this.dialect, driver: this.driverName, namespace } }
-      );
-    }
+  override proveNamespaceExists(executeRaw: RawExecutor): Promise<void> {
+    return pgProveNamespaceExists(this, executeRaw);
   }
 
   override canonicalizeIndexPredicates(
@@ -1569,48 +1156,20 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
    * that one with {@link generateReleaseLock}.
    */
   generateAcquireLock(lockId: number): string | null {
-    const { lockWait } = this.limits ?? DEFAULT_MIGRATION_LIMITS;
-    return `WITH RECURSIVE lock_attempt AS (
-      SELECT pg_try_advisory_xact_lock(${lockId}) AS acquired, clock_timestamp() + interval '${lockWait / 1000} seconds' AS deadline
-      UNION ALL
-      SELECT pg_try_advisory_xact_lock(${lockId}), previous.deadline
-      FROM lock_attempt previous
-      CROSS JOIN LATERAL (SELECT pg_sleep(CASE WHEN previous.acquired THEN 0 ELSE 0.05 END)) waiting
-      WHERE NOT previous.acquired AND clock_timestamp() < previous.deadline
-    ) SELECT acquired FROM lock_attempt ORDER BY acquired DESC LIMIT 1`;
+    return pgGenerateAcquireLock(this, lockId);
   }
 
   generateReleaseLock(lockId: number): string | null {
     return `SELECT pg_advisory_unlock(${lockId}) AS released`;
   }
 
-  /**
-   * PlanetScale's Neki refuses a session advisory lock and a transaction one
-   * in the same session (`NK013`, "Mixing session and transaction advisory
-   * locks is unavailable"), so a command there holds only the session lock.
-   */
   override holdsSessionLock(read: RawExecutor): Promise<boolean> {
-    // Read afresh for each command: its answer is then the command's.
     NEKI.delete(this);
     return serverIsNeki(this, read);
   }
 
-  /**
-   * Neki's router plans every statement against the schema committed before
-   * its transaction, and on some of its cells refuses any relation once the
-   * transaction changed the schema: the answer the lock protocol read for
-   * this command (or the command it views).
-   */
   override commitsSchemaChangesAlone(): boolean {
-    for (
-      let owner: object | null = this;
-      owner !== null;
-      owner = Object.getPrototypeOf(owner)
-    ) {
-      const neki = NEKI.get(owner);
-      if (neki !== undefined) return neki;
-    }
-    return false;
+    return pgCommitsSchemaChangesAlone(this);
   }
 
   override generateSessionLock(lockId: number): string {

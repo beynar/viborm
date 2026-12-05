@@ -1,12 +1,12 @@
 import { renderQualifiedIdentifier } from "../sql/identifiers";
-/**
- * Driver catalog probes. These are the only checks the ORM proves read-only.
- * Manual trusted-read checks are a different arm.
- */
-
-import type { AnyDriver } from "../drivers/driver";
-import { MigrationError, VibORMErrorCode } from "../errors";
-import type { BoundMigrationDriver, MigrationDriver } from "./drivers";
+import {
+  boundCatalogNamespace,
+  type CatalogProbe,
+  type CatalogProbeLifetime,
+  driverNamespace as namespace,
+  tableExistsProbe,
+} from "./catalog-runtime";
+import type { MigrationDriver } from "./drivers";
 import { RAW_INDEX_MARKER_PREFIX, rawIndexMarker } from "./raw-index";
 import type {
   AutoViewObject,
@@ -16,33 +16,14 @@ import type {
 } from "./types";
 import type { MigrationParameterV1 } from "./v1-types";
 
-export interface CatalogProbe {
-  readonly id: string;
-  readonly sql: string;
-  readonly parameters: readonly MigrationParameterV1[];
-  readonly equals: boolean;
-}
-
-type CatalogProbeLifetime = "live-command" | "stored-artifact";
-
-function namespace(driver: MigrationDriver): string | undefined {
-  return (
-    driver.namespace ??
-    (driver.target?.dialect === "postgresql"
-      ? driver.target.namespace
-      : undefined)
-  );
-}
-
-function boundCatalogNamespace(driver: MigrationDriver): string {
-  const value = namespace(driver);
-  if (value) return value;
-  throw new MigrationError(
-    "Catalog probe requires a bound migration namespace",
-    VibORMErrorCode.MIGRATION_INVALID_STATE,
-    { meta: { driver: driver.dialect } }
-  );
-}
+export {
+  boundNamespace,
+  type CatalogProbe,
+  type InvalidIndex,
+  qualifiedName,
+  readInvalidIndexes,
+  tableExistsProbe,
+} from "./catalog-runtime";
 
 function stringParam(value: string): MigrationParameterV1 {
   return { kind: "string", value };
@@ -92,39 +73,6 @@ const probePair = (
   pre: make(!creating),
   post: make(creating),
 });
-
-export function tableExistsProbe(
-  driver: MigrationDriver,
-  tableName: string,
-  exists: boolean,
-  lifetime: CatalogProbeLifetime = "live-command"
-): CatalogProbe {
-  const d = driver.dialect;
-  const [sql, params] =
-    d === "surrealql"
-      ? [
-          "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.name CONTAINS $p1 }]",
-          strParams(tableName),
-        ]
-      : d === "postgresql"
-        ? [
-            existsSql(
-              PG_CLASS_NS,
-              "n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')"
-            ),
-            pgParams(driver, tableName),
-          ]
-        : d === "mysql"
-          ? [
-              existsSql(
-                "information_schema.tables",
-                "table_schema = ? AND table_name = ?"
-              ),
-              myParams(driver, lifetime, tableName),
-            ]
-          : [sqliteMaster("table"), strParams(tableName)];
-  return existsProbe("table", tableName, exists, sql, params);
-}
 
 export function viewExistsProbe(
   driver: MigrationDriver,
@@ -796,52 +744,4 @@ export function probeForGeneratedStatement(
     default:
       return null;
   }
-}
-
-/** One index an interrupted CONCURRENTLY build left INVALID. */
-export interface InvalidIndex {
-  readonly table: string;
-  readonly index: string;
-}
-
-/**
- * The INVALID indexes on the estate's managed tables. Only PostgreSQL has the
- * state: MySQL and SQLite build an index or fail without leaving one behind.
- */
-export async function readInvalidIndexes(
-  producer: AnyDriver,
-  driver: BoundMigrationDriver
-): Promise<readonly InvalidIndex[]> {
-  if (driver.dialect !== "postgresql") return [];
-  const result = await producer._executeRaw<InvalidIndex>(
-    `SELECT t.relname AS "table", i.relname AS "index" FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid JOIN pg_catalog.pg_class t ON t.oid = x.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = $1 AND t.relkind = 'r' AND NOT (x.indisvalid AND x.indisready) ORDER BY t.relname, i.relname`,
-    [boundCatalogNamespace(driver)]
-  );
-  const managed = driver.target.tables;
-  return result.rows.filter(
-    (row) => managed === undefined || managed.includes(row.table)
-  );
-}
-
-export function boundNamespace(
-  driver: BoundMigrationDriver
-): string | undefined {
-  return namespace(driver);
-}
-
-/**
- * One object's name as a live statement spells it: qualified with the bound
- * namespace, or bare on SQLite and on unbound MySQL.
- */
-export function qualifiedName(
-  driver: BoundMigrationDriver,
-  name: string
-): string {
-  return renderQualifiedIdentifier(
-    (part) => driver.escapeIdentifier(part),
-    driver.target.dialect === "sqlite" || driver.target.dialect === "surrealql"
-      ? undefined
-      : namespace(driver),
-    name
-  );
 }

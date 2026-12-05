@@ -12,7 +12,12 @@ import type { ResolvedRelationIndex } from "../schema/validation/relation-resolu
 import { isRecord } from "../validation/value-guards";
 import { canonicalizeJson, canonicalizeJsonText } from "./canonical-json";
 import { classifyGeneratedAtomicity, dispatchAt } from "./compile";
-import { CONTROL_TABLES } from "./control";
+import {
+  introspectManaged,
+  withoutControlTables,
+} from "./introspect-managed";
+
+export { introspectManaged };
 import type {
   BoundMigrationDriver,
   DDLContext,
@@ -377,15 +382,6 @@ export function hashPushPlan(input: {
   );
 }
 
-export async function introspectManaged(
-  producer: AnyDriver,
-  driver: MigrationDriver
-): Promise<SchemaSnapshot> {
-  return withoutControlTables(
-    await driver.introspect((sql, params) => producer._executeRaw(sql, params))
-  );
-}
-
 function managedPlanningDriver(
   driver: BoundMigrationDriver
 ): BoundMigrationDriver {
@@ -397,16 +393,6 @@ function managedPlanningDriver(
   });
   Object.freeze(managed);
   return managed;
-}
-
-function withoutControlTables(snapshot: SchemaSnapshot): SchemaSnapshot {
-  return {
-    ...snapshot,
-    tables: snapshot.tables.filter(
-      (table) =>
-        table.name !== CONTROL_TABLES.state && table.name !== CONTROL_TABLES.log
-    ),
-  };
 }
 
 /**

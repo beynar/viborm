@@ -16,7 +16,10 @@ import {
 import { isDestructiveOperation } from "./differ";
 import type { Sha256 } from "./identity";
 import type { MigrationLimits } from "./limits";
-import { getPushMigrationDriver, type MigrationClient } from "./push/planner";
+import {
+  getRuntimeClientDriver,
+  type MigrationClient,
+} from "./client-driver";
 import { createPredefinedResolver } from "./resolver";
 import type {
   MigrationStorageReader,
@@ -161,7 +164,7 @@ export function createTenantMigrator({
       signal?.throwIfAborted();
       // A transport apply refuses is refused before generate publishes.
       admitLiveMigrationCapability(
-        getPushMigrationDriver(client),
+        getRuntimeClientDriver(client),
         "batch",
         "apply()"
       );

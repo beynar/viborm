@@ -17,7 +17,7 @@ import {
   VibORMErrorCode,
 } from "../../../errors";
 import { isRecord, isString } from "../../../validation/value-guards";
-import { CONTROL_TABLES } from "../../control";
+import { CONTROL_TABLES } from "../../control-types";
 import {
   rawIndexMarker,
   readRawIndexMarker,
@@ -67,6 +67,7 @@ import {
   type ViewBodyWriter,
 } from "../base";
 import type { MigrationCapabilities } from "../types";
+import { surrealControlDialect } from "./control";
 import { surrealViewWriter } from "./view";
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -273,6 +274,7 @@ function ownIndexFacts(facts: unknown): boolean {
 export class SurrealMigrationDriver extends MigrationDriver {
   readonly dialect = "surrealql";
   readonly driverName = "surrealql";
+  override readonly controlDialect = surrealControlDialect;
   readonly capabilities: MigrationCapabilities = {
     supportsNativeEnums: false,
     supportsAddEnumValueInTransaction: false,

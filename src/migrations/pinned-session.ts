@@ -11,7 +11,6 @@
 import type {
   AnyDriver,
   MigrationFrame,
-  MigrationFrameDriver,
 } from "../drivers/driver";
 import { normalizeDriverError } from "../drivers/error-mapping";
 import {
@@ -41,14 +40,15 @@ import { errorCause } from "../errors/diagnostic-safety";
 import type { ResolvedExtensionChain } from "../extensions/chain";
 import type { BoundMigrationDriver } from "./drivers";
 import { providerFacts, providerRefused } from "./execute-dispatch";
-import { liftForeignKeyPragmas, withForeignKeysLifted } from "./foreign-keys";
 import {
   DEFAULT_MIGRATION_LIMITS,
   type ResolvedMigrationLimits,
 } from "./limits";
+import { createQueryExecutor } from "./runtime-utils";
 import { runsConcurrently } from "./statement-safety";
 import { type CatalogRead, readsCommandNamespace } from "./target";
-import { createQueryExecutor } from "./utils";
+
+export { runSequentialProgram } from "./drivers/mysql/sequential-program";
 
 /**
  * The migration lock's key, "viborm" in hex. PostgreSQL's advisory lock is
@@ -621,13 +621,7 @@ export function withLockedMigrationProducer<T>(
     diagnostics: migrationDriver.diagnostics,
     limits:
       dialect === "postgresql" ? postgresSessionLimits(limits) : undefined,
-    session:
-      dialect === "sqlite"
-        ? async () => ({
-            session: await driver["getClient"]({ operation: "pinnedSession" }),
-            release: () => Promise.resolve(),
-          })
-        : undefined,
+    session: migrationDriver.sqliteLockBridge?.session(driver),
   };
   if (runsMigrationBatches(driver)) {
     return (async () => {
@@ -713,39 +707,14 @@ interface LockedTransactions {
 
 const LOCKED = new WeakMap<object, LockedTransactions>();
 
-/**
- * A frame from the driver the capability says opens them. A declaration that
- * claims frames without the hook would lock nothing, so it is refused here,
- * before the command's first statement.
- */
-function openFrame(driver: AnyDriver): Promise<MigrationFrame> {
-  if (!opensFrames(driver))
-    throw new MigrationError(
-      `SQLite driver "${driver.driverName}" declares exclusion "frame" without openMigrationFrame().`,
-      VibORMErrorCode.DRIVER_NOT_SUPPORTED,
-      { meta: { driver: driver.driverName } }
-    );
-  return driver.openMigrationFrame();
-}
-const opensFrames = (
-  driver: AnyDriver
-): driver is AnyDriver & MigrationFrameDriver =>
-  typeof Reflect.get(driver, "openMigrationFrame") === "function";
-
-/** The switch SQLite ignores inside a transaction; its read form runs anywhere. */
-const FOREIGN_KEYS_SWITCH = /^\s*PRAGMA\s+foreign_keys\s*=/i;
-
 function lockTransactions(
   pinned: AnyDriver,
   migrationDriver: BoundMigrationDriver,
   control: SessionControl,
   limits: PostgresSessionLimits | undefined
 ): LockedTransactions {
-  const sqlite = migrationDriver.target.dialect === "sqlite";
-  // `exclusion: "frame"`: the driver's platform transaction is the lock, and
-  // it stands where the statements below would be sent.
-  const frames =
-    migrationDriver.sqliteMigrationCapability?.exclusion === "frame";
+  const sqliteBridge = migrationDriver.sqliteLockBridge;
+  const sqlite = sqliteBridge !== undefined;
   // The protocol's own statements, on the same session, past `before`.
   const direct: AnyDriver = Object.create(pinned);
   const run = <T = Record<string, unknown>>(sql: string) =>
@@ -784,24 +753,8 @@ function lockTransactions(
     open = false;
     continuous &&= sessionLocked && !heldAlone;
   };
-  // SQLite's lock IS its BEGIN IMMEDIATE: `lockWait` bounds that one
-  // statement's busy wait, then the connection's own timeout is restored.
-  // A frame has no wait to bound: the driver's queue lease is already held.
   const beginImmediate = async (): Promise<void> => {
-    if (frames) {
-      frame = await openFrame(direct);
-      return;
-    }
-    const [own] = (await run<{ timeout: unknown }>("PRAGMA busy_timeout")).rows;
-    await run(`PRAGMA busy_timeout = ${migrationDriver.limits.lockWait}`);
-    try {
-      await run("BEGIN IMMEDIATE");
-    } finally {
-      // Interpolated, so only an integer is written back.
-      if (Number.isInteger(own?.timeout)) {
-        await run(`PRAGMA busy_timeout = ${own?.timeout}`);
-      }
-    }
+    frame = await sqliteBridge!.beginImmediate(direct, migrationDriver, run);
   };
   // A PostgreSQL transaction takes its limits and tries the lock in one
   // statement. A refused try waits outside any transaction, so the wait holds
@@ -934,7 +887,7 @@ function lockTransactions(
     async b(sql) {
       if (heldAlone && !sessionLocked) await hold();
       if (grouped || sessionLocked) return;
-      if (sqlite && FOREIGN_KEYS_SWITCH.test(sql)) {
+      if (sqliteBridge?.isForeignKeysSwitch(sql)) {
         await between();
         return;
       }
@@ -1165,97 +1118,65 @@ export async function runProgram<T>(
   body: (producer: AnyDriver, atomic: boolean) => Promise<T>
 ): Promise<T> {
   const { dialect } = command.target;
-  if (dialect === "mysql") {
-    return runSequentialProgram(pinned, command, (producer) =>
+  if (command.runSequentialProgram) {
+    return command.runSequentialProgram(pinned, command, (producer) =>
       body(producer, false)
     );
   }
   if (!program) return body(pinned, false);
-  const { bracket } = liftForeignKeyPragmas(pinned, program.statements);
   // What the program builds in the background, once it has committed.
   const settle = () => command.awaitIndexBuilds?.(pinned, program.statements);
-  // Neki refuses any statement after a schema change in its transaction:
-  // the body's own ledger and marker writes run outside one.
-  if (
-    !mayWrapTransaction(
-      pinned,
-      dialect,
-      program.transactional && !command.commitsSchemaChangesAlone()
-    )
-  ) {
-    // A statement that fails leaves the ones before it committed, builds too:
-    // they are waited for, and the statement's failure stays the one reported.
-    const result = await body(pinned, false).catch(async (failure) => {
-      await settle()?.catch((wait) => {
-        throw withSuppressedFailure(failure, wait);
-      });
-      throw failure;
-    });
-    await settle();
-    return result;
-  }
-  const { phase } = program;
-  return withForeignKeysLifted(pinned, bracket, async (inside) => {
-    const result = await pinned.withTransaction(async (transaction) => {
-      const value = await inside(transaction, (producer) =>
-        body(producer, true)
-      );
-      if (phase) phase.committing = true;
-      return value;
-    });
-    if (phase) phase.committed = true;
-    await settle();
-    return result;
-  });
-}
-
-/**
- * Runs a MySQL sequential program on `producer`, after the command's
- * `programPreamble`, and reports the boundary it reached (§6.2, §6.3): MySQL
- * commits DDL as each statement runs, so a failure part-way through is the
- * partial commit it is, recorded by the producer the body runs on.
- */
-export async function runSequentialProgram<T>(
-  producer: AnyDriver,
-  migrationDriver: BoundMigrationDriver,
-  body: (recording: AnyDriver) => Promise<T>
-): Promise<T> {
-  const preamble = await migrationDriver.programPreamble(producer);
-  /** The last statement that RAN TO COMPLETION, which here IS committed. */
-  let committed: string | undefined;
-  const recording: AnyDriver = Object.create(producer);
-  Object.defineProperty(recording, "_executeRaw", {
-    value: async (sql: string, params?: unknown[]) => {
-      const result = await producer._executeRaw(sql, params);
-      committed = sql;
-      return result;
-    },
-  });
-
-  try {
-    for (const statement of preamble) {
-      await recording._executeRaw(statement);
-    }
-    return await body(recording);
-  } catch (cause) {
-    throw partialProgramFailure(cause, committed);
-  }
-}
-
-/**
- * The honest report for a program that cannot be undone (§6.2, §6.3): the
- * last statement known to have completed, no claim of a rollback, and the
- * provider's failure as the cause.
- */
-function partialProgramFailure(
-  cause: unknown,
-  committed: string | undefined
-): MigrationError {
-  return new MigrationError(
-    `MySQL migration failed partway (not rolled back). Last completed: ${committed ?? "(none)"}.`,
-    VibORMErrorCode.MIGRATION_PARTIAL_EFFECT,
-    { cause: errorCause(cause), meta: providerFacts(cause) }
+  const wraps = mayWrapTransaction(
+    pinned,
+    dialect,
+    program.transactional && !command.commitsSchemaChangesAlone()
   );
+  const execute = (
+    inside: <R>(
+      transaction: AnyDriver,
+      fn: (producer: AnyDriver) => Promise<R>
+    ) => Promise<R>
+  ): Promise<T> => {
+    // Neki refuses any statement after a schema change in its transaction:
+    // the body's own ledger and marker writes run outside one.
+    if (!wraps) {
+      // A statement that fails leaves the ones before it committed, builds too:
+      // they are waited for, and the statement's failure stays the one reported.
+      return body(pinned, false)
+        .catch(async (failure) => {
+          await settle()?.catch((wait) => {
+            throw withSuppressedFailure(failure, wait);
+          });
+          throw failure;
+        })
+        .then(async (result) => {
+          await settle();
+          return result;
+        });
+    }
+    const { phase } = program;
+    return pinned
+      .withTransaction(async (transaction) => {
+        const value = await inside(transaction, (producer) =>
+          body(producer, true)
+        );
+        if (phase) phase.committing = true;
+        return value;
+      })
+      .then(async (result) => {
+        if (phase) phase.committed = true;
+        await settle();
+        return result;
+      });
+  };
+  return command.runWithForeignKeysLifted
+    ? command.runWithForeignKeysLifted(
+        pinned,
+        program.statements,
+        wraps,
+        execute
+      )
+    : execute((transaction, fn) => fn(transaction));
 }
 
 /**

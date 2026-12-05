@@ -262,6 +262,11 @@ const PACKAGE_FIXTURES = [
   ["pg-default-omit", "pg-default-omit.mjs"],
   ["d1-worker", "d1-worker.mjs", WORKER_OPTIONS],
   ["pg-migrations-worker", "pg-migrations-worker.mjs", WORKER_OPTIONS],
+  [
+    "pg-migrations-runtime-worker",
+    "pg-migrations-runtime-worker.mjs",
+    WORKER_OPTIONS,
+  ],
 ];
 
 const LIBRARY_FIXTURES = [

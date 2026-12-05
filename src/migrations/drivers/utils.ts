@@ -30,7 +30,7 @@ export function mapReferentialAction(rule: string): ReferentialAction {
  * @returns Map from key to array of items
  */
 export function groupBy<T>(
-  items: T[],
+  items: readonly T[],
   keyFn: (item: T) => string
 ): Map<string, T[]> {
   const map = new Map<string, T[]>();
@@ -55,7 +55,7 @@ export function groupBy<T>(
  * @returns Nested Map structure
  */
 export function groupByNested<T>(
-  items: T[],
+  items: readonly T[],
   primaryKeyFn: (item: T) => string,
   secondaryKeyFn: (item: T) => string
 ): Map<string, Map<string, T[]>> {

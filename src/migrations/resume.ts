@@ -19,7 +19,11 @@ import {
 import type { BoundMigrationDriver } from "./drivers";
 import type { MigrationGraph } from "./graph";
 import type { Sha256 } from "./identity";
-import { getPushMigrationDriver, type MigrationClient } from "./push/planner";
+import {
+  getPushMigrationDriver,
+  getRuntimeClientDriver,
+  type MigrationClient,
+} from "./client-driver";
 import { assertEstateTargetMatches, withManagedTables } from "./target";
 import { corrupt } from "./v1-parse-shared";
 import type {
@@ -38,9 +42,13 @@ export function openCommand(
   client: MigrationClient,
   graph: MigrationGraph,
   requirement: MigrationLiveRequirement,
-  label: string
+  label: string,
+  mode: "runtime" | "full" = "runtime"
 ): BoundMigrationDriver {
-  const driver = getPushMigrationDriver(client);
+  const driver =
+    mode === "full"
+      ? getPushMigrationDriver(client)
+      : getRuntimeClientDriver(client);
   assertEstateTargetMatches(graph.descriptor.target, driver.target);
   admitLiveMigrationCapability(driver, requirement, label);
   return withManagedTables(driver, graph.descriptor.target.tables);

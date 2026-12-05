@@ -1,5 +1,4 @@
 import { readArrayLiteralText } from "../adapters/databases/postgres/array-literal";
-import { sqliteGeoPointEncoding } from "../adapters/databases/sqlite/storage/geo-point";
 import { decodeProviderTimestamp } from "../validation/primitives/datetime-physical-codec";
 /**
  * Live schema fingerprint and push target identity.
@@ -213,8 +212,8 @@ export function fingerprintSnapshot(
           nullable: column.nullable,
           default: normalizeDefault(column.default, column.type) ?? null,
           autoIncrement: column.autoIncrement ?? false,
-          ...(sqliteGeoPointEncoding(column)
-            ? { geoPointEncoding: sqliteGeoPointEncoding(column) }
+          ...(column.type.toUpperCase() === "VIBORM_GEO_TEXT"
+            ? { geoPointEncoding: column.geoPointEncoding ?? "legacy" }
             : {}),
         }))
         .sort(byName),
@@ -336,29 +335,35 @@ export function canonicalUniqueEntities(
   };
 }
 
+const TYPE_NORM_RULES: readonly (readonly [RegExp, string])[] = [
+  [/\s+/g, " "],
+  [/\s*,\s*/g, ","],
+  [/\s+\[\]/g, "[]"],
+  [/\bcharacter varying\b/g, "varchar"],
+  [/\bcharacter\b/g, "char"],
+  [/\bbit varying\b/g, "varbit"],
+  [/\btimestamptz(\(\d+\))?/g, "timestamp$1 with time zone"],
+  [/\btimetz(\(\d+\))?/g, "time$1 with time zone"],
+  [/\b(timestamp|time)(\(\d+\))? without time zone/g, "$1$2"],
+  [/\bint4\b/g, "integer"],
+  [/\bint8\b/g, "bigint"],
+  [/\bint2\b/g, "smallint"],
+  [/\bfloat4\b/g, "real"],
+  [/\bfloat8\b/g, "double precision"],
+  [/\bbool\b/g, "boolean"],
+];
+
 export function normalizeType(type: string): string {
   const tokens =
     type.trim().match(/'(?:[^']|'')*'|"(?:[^"]|"")*"|[^'"]+/g) ?? [];
   return tokens
     .map((token) => {
       if (token.startsWith("'") || token.startsWith('"')) return token;
-      return token
-        .toLowerCase()
-        .replace(/\s+/g, " ")
-        .replace(/\s*,\s*/g, ",")
-        .replace(/\s+\[\]/g, "[]")
-        .replace(/\bcharacter varying\b/g, "varchar")
-        .replace(/\bcharacter\b/g, "char")
-        .replace(/\bbit varying\b/g, "varbit")
-        .replace(/\btimestamptz(\(\d+\))?/g, "timestamp$1 with time zone")
-        .replace(/\btimetz(\(\d+\))?/g, "time$1 with time zone")
-        .replace(/\b(timestamp|time)(\(\d+\))? without time zone/g, "$1$2")
-        .replace(/\bint4\b/g, "integer")
-        .replace(/\bint8\b/g, "bigint")
-        .replace(/\bint2\b/g, "smallint")
-        .replace(/\bfloat4\b/g, "real")
-        .replace(/\bfloat8\b/g, "double precision")
-        .replace(/\bbool\b/g, "boolean");
+      let out = token.toLowerCase();
+      for (const [pattern, replacement] of TYPE_NORM_RULES) {
+        out = out.replace(pattern, replacement);
+      }
+      return out;
     })
     .join("");
 }

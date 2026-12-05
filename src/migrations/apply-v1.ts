@@ -10,11 +10,12 @@ import {
   groupContiguousAtomicity,
   refuseSqliteStepwise,
   stepStatements,
-} from "./compile";
+} from "./runtime-dispatch";
 import {
   type AttemptEvents,
   advanceMarker,
   appendLedger,
+  appendLedgerIfCheckHolds,
   attemptEvents,
   CONTROL_TABLES,
   ensureControlTables,
@@ -31,6 +32,7 @@ import type { BoundMigrationDriver } from "./drivers";
 import {
   annotateMigrationFailure,
   assertAllChecks,
+  checkCondition,
   executeOperations,
 } from "./execute-dispatch";
 import {
@@ -62,12 +64,11 @@ import {
   markerStanding,
   proveLive,
 } from "./proof";
-import type { MigrationClient } from "./push/planner";
+import type { MigrationClient } from "./client-driver";
 import { fingerprintDeparsed, fingerprintSnapshot } from "./push-fingerprint";
-import type { introspectManaged } from "./push-plan";
+import type { introspectManaged } from "./introspect-managed";
 import { openCommand, readCommandControl, remainingSteps } from "./resume";
 import { sliceDispatch } from "./sql-blob";
-import { canonicalizeSqliteStorage } from "./sqlite-storage-audit";
 import { catalogCommitBoundaries, UNCHANGED_CATALOG } from "./statement-safety";
 import type { MigrationStorageReader } from "./storage/contract";
 import type { SchemaSnapshot } from "./types";
@@ -242,19 +243,25 @@ async function provenNoop(
   target: Sha256,
   options: ApplyV1Options
 ): Promise<ApplyV1Result | undefined> {
-  const decision = await readPostgresDecision(session, driver, lockFree);
+  const decision = await readPostgresDecision(session, driver, lockFree, target);
   const marker = decision?.marker;
   if (!marker || unfinishedAttempts(decision.ledger).length > 0) return;
   // A refusal thrown here is decided again, and thrown, under the lock.
   if (followsAheadPolicy(graph, marker, options)) {
     return { outcome: "noop", path: [], statements: [] };
   }
-  if (marker.stateId !== target || decision.digest === undefined) return;
+  if (marker.stateId !== target) return;
+  const liveDigest =
+    decision.digest ??
+    (decision.liveSnapshot
+      ? fingerprintSnapshot(decision.liveSnapshot, driver)
+      : undefined);
+  if (liveDigest === undefined) return;
   // `markedSnapshotHash` proved the snapshot is in the estate. Partial-index
   // predicates compare as the server deparsed them: the live ones in the
-  // digest, the snapshot's from the record beside the marker.
+  // digest/snapshot, the snapshot's from the record beside the marker.
   const expected = graph.snapshots.get(markedSnapshotHash(graph, marker))!;
-  return decision.digest ===
+  return liveDigest ===
     fingerprintDeparsed(expected, decision.predicates, driver)
     ? { outcome: "noop", path: [], statements: [] }
     : undefined;
@@ -446,7 +453,11 @@ async function applyPathUnderLock(
             operations: own.operations,
             origin: own.completed === 0,
             destination: true,
-          }
+          },
+          item === first &&
+            own === undefined &&
+            !(item.transition.adopts?.length) &&
+            (!needsBootstrap || command.commitsSchemaChangesAlone())
         );
         current = await commitEdgeArrival(
           producer,
@@ -563,7 +574,8 @@ async function runForwardEdge(
   models: MigrationClient["$schema"],
   probed: boolean,
   batch?: MigrationBatch,
-  part?: ForwardPart
+  part?: ForwardPart,
+  provenOrigin = false
 ): Promise<void> {
   const { from, to, transition, state, blob, boundary } = attempt.item;
   if (part?.origin ?? true) {
@@ -595,11 +607,34 @@ async function runForwardEdge(
           )
       : undefined,
     command.namespace,
-    { fromState: from, toState: to, step: "apply" }
+    { fromState: from, toState: to, step: "apply" },
+    probed
+      ? {
+          provenOrigin,
+          ...(command.target.dialect === "postgresql"
+            ? {
+                confirmProvenStep: (postcheck, progress) => {
+                  const { sql, params } = checkCondition(
+                    blob,
+                    postcheck,
+                    command.namespace
+                  );
+                  return appendLedgerIfCheckHolds(
+                    producer,
+                    command,
+                    attempt.event("step-confirmed", "committed", progress),
+                    sql,
+                    params
+                  );
+                },
+              }
+            : {}),
+        }
+      : undefined
   );
   if (!(part?.destination ?? true)) return;
   // Manual SQL may store text typed queries cannot compare (`datetime('now')`).
-  await canonicalizeSqliteStorage(
+  await command.canonicalizeLiveStorage?.(
     producer,
     transition.operations,
     models,
@@ -760,8 +795,13 @@ function assertDigest(
   command: BoundMigrationDriver,
   snapshot: SchemaSnapshot
 ): void {
-  // A batch runs only on PostgreSQL, whose driver owns the digest.
-  const digest = command.catalogDigestQuery!(CONTROL_TABLES);
+  if (!command.catalogDigestQuery) {
+    throw new MigrationError(
+      'Stateless batch drivers require the full "viborm/migrations/postgres" entrypoint (catalogDigestQuery is not included in the runtime-only driver).',
+      VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
+    );
+  }
+  const digest = command.catalogDigestQuery(CONTROL_TABLES);
   batch.assert(
     `(${digest.sql}) IS NOT NULL`,
     digest.parameters,

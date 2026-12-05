@@ -13,16 +13,11 @@ import type { AnyModel } from "@schema/model";
 import type { Scalar, ScalarState } from "@schema/scalars";
 import { refinedStringDefault } from "@schema/validation/rules/model";
 import type { IdDomain } from "@validation/primitives/id-codec";
-import type {
-  AnyDriver,
-  SqliteMigrationCapability,
-} from "../../drivers/driver";
+import type { AnyDriver } from "../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../errors";
 import type { ResolvedSchemaViews } from "../../query-engine/raptor3/shared/schema";
 import type { ViewColumnSql } from "../../query-engine/raptor3/view-body";
 import { refuseBinaryReencoding } from "../binary-conversion";
-import type { Sha256 } from "../identity";
-import type { ResolvedMigrationLimits } from "../limits";
 import {
   applyNativeRename,
   type NativeRenameOperation,
@@ -34,36 +29,28 @@ import type {
   DiffOperation,
   EnumDependentCheck,
   IndexDef,
-  MigrationTarget,
   SchemaSnapshot,
   TableDef,
 } from "../types";
 import { defaultGeneratedPrimaryKeyName, derivedMigrationName } from "../utils";
 import type { PushTargetIdentity } from "../v1-types";
-import type { BoundMigrationDriver } from ".";
-import type { Dialect, MigrationCapabilities } from "./types";
+import {
+  type AdoptionHazard,
+  type ControlTableNames,
+  RuntimeMigrationDriver,
+} from "./runtime-base";
+
+export type { AdoptionHazard, ControlTableNames };
 
 const ARRAY_TYPE = /\[\]$/;
 
 /** How the serializer ends an index, unique or foreign key name it derives. */
 const DERIVED_TAIL = /_(?:idx|f?key)$/;
 
-/** A feature of a live table that its adoption would take over unseen. */
-export interface AdoptionHazard {
-  readonly table: string;
-  readonly feature: string;
-}
-
 /** A name a native rename carries along, and the statement kind that does. */
 export interface DerivedRename {
   readonly kind: "constraint" | "index" | "type";
   readonly to: string;
-}
-
-/** The two control tables the fingerprint leaves out. */
-export interface ControlTableNames {
-  readonly state: string;
-  readonly log: string;
 }
 
 /**
@@ -224,75 +211,7 @@ export interface ViewBodyWriter {
 /** See {@link MigrationDriver.viewWriter}. */
 export type ViewWriter = SqlViewWriter | ViewBodyWriter;
 
-export abstract class MigrationDriver {
-  /**
-   * The SQL dialect this driver targets.
-   */
-  abstract readonly dialect: Dialect;
-
-  /**
-   * The specific driver name (e.g., "pg", "postgres", "pglite", "sqlite3", "libsql").
-   * Used for driver-specific registration and lookup.
-   */
-  abstract readonly driverName: string;
-
-  /**
-   * Capabilities supported by this driver.
-   */
-  abstract readonly capabilities: MigrationCapabilities;
-
-  // ===========================================================================
-  // ESTATE BINDING (installed by the registry, never mutated on a singleton)
-  // ===========================================================================
-
-  // All three are `declare`: the class DECLARES the shape a bound view has and
-  // emits no field for it. Under `useDefineForClassFields` (tsconfig target
-  // es2022) an ordinary optional field would install a writable, enumerable own
-  // property valued `undefined` on the REGISTERED SINGLETON — module-level
-  // state that `Reflect.set` could then fill in, which §3.1 forbids. With
-  // `declare`, `"namespace" in postgresMigrationDriver` is false, and the only
-  // instances carrying these facts are the frozen views the registry defines
-  // them on.
-
-  /**
-   * The estate target this instance is bound to.
-   *
-   * Absent on the REGISTERED singleton, which stays stateless: binding happens
-   * at lookup and produces a separate frozen view whose prototype is the
-   * singleton. Renderers that need the estate must handle the unbound case
-   * rather than assume one, because a singleton reached by name renders
-   * artifact SQL with no estate behind it.
-   */
-  declare readonly target?: MigrationTarget;
-
-  /**
-   * The exact concrete execution driver this instance was bound to, retained
-   * for live admission (its immutable attestation) and for the adapter's
-   * capabilities. Absent on the unbound singleton.
-   */
-  declare readonly executionDriver?: AnyDriver;
-
-  /**
-   * The bound SQLite driver's migration capability, read once at binding.
-   * Absent on the unbound singleton and on every other dialect.
-   */
-  declare readonly sqliteMigrationCapability?: SqliteMigrationCapability;
-
-  /**
-   * The live execution namespace read once from the bound adapter.
-   *
-   * Present for PostgreSQL (its target proved it) and for a bound MySQL
-   * adapter; absent for an unbound MySQL adapter used for artifact-only work
-   * and for SQLite, which has no namespace.
-   */
-  declare readonly namespace?: string;
-
-  /**
-   * The limits of the command this instance is bound for (plans S1, T5a).
-   * Absent on the unbound singleton, which renders under the defaults.
-   */
-  declare readonly limits?: ResolvedMigrationLimits;
-
+export abstract class MigrationDriver extends RuntimeMigrationDriver {
   /**
    * Who writes a view's body, made for one body, or nothing where VibORM
    * creates no view. A SQL dialect answers with its own adapter, so a bundle
@@ -351,87 +270,6 @@ export abstract class MigrationDriver {
     return;
   }
 
-  // ===========================================================================
-  // INTROSPECTION
-  // ===========================================================================
-
-  /**
-   * Introspects the current database schema.
-   *
-   * @param executeRaw - Function to execute raw SQL queries
-   * @returns The current schema snapshot
-   */
-  abstract introspect(
-    executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
-  ): Promise<SchemaSnapshot>;
-
-  /**
-   * Proves external physical requirements encoded by authenticated snapshots.
-   * Dialects with no such requirement keep the no-op owner here.
-   *
-   * `program` is the statement list the command is about to run (empty when
-   * it runs none), so a dialect can refuse what that program would destroy
-   * (SQLite: a recreation's dependent triggers and views). Required: a caller
-   * cannot skip these refusals by leaving it out.
-   *
-   * Answers whether the program must commit where `catalogCommitBoundaries`
-   * names (PlanetScale's Neki). A caller that `splits` commits there itself
-   * and is told so; any other is refused such a program before effects.
-   */
-  async preflightSchemaRequirements(
-    _snapshots: readonly SchemaSnapshot[],
-    _executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>,
-    _program: readonly string[],
-    _splits?: boolean
-  ): Promise<boolean> {
-    // Most dialects have no external schema requirement to prove.
-    return false;
-  }
-
-  /**
-   * What each named live table carries that changes how it behaves and that
-   * no snapshot describes, so the adoption proof cannot see it (a trigger, a
-   * conflict clause, a collation the declaration does not state): one entry
-   * per table and feature, none when there is nothing. Asked of the tables a
-   * command's path adopts (`assertAdoptable`, `proof.ts`): a managed table
-   * keeps whatever it has, and `verify` never asks. `introspectSchema` asks it
-   * of every table it reads, whose document cannot carry these either.
-   */
-  async adoptionHazards(
-    _tables: readonly string[],
-    _executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
-  ): Promise<readonly AdoptionHazard[]> {
-    return [];
-  }
-
-  /**
-   * Returns this database's own spelling of each declared partial-index
-   * predicate, so the differ can compare a declaration against what the catalog
-   * gave back (Decision 7.4).
-   *
-   * Optional, and implemented only where the two spellings can differ.
-   * PostgreSQL deparses through `pg_get_expr`, so a declared `active = true`
-   * reads back as `(active = true)` and every push re-creates the index;
-   * SQLite stores the CREATE INDEX statement verbatim and has nothing to
-   * reconcile; MySQL refuses a partial index outright.
-   *
-   * `executeRaw` runs on ONE pinned connection for the whole call — the
-   * canonicalization may need session-local scratch objects, which a pooled
-   * connection per statement would scatter. Positional result; `undefined` at
-   * a position means the database did not answer, and the differ then refuses
-   * to call that predicate equal to anything. `executeBatch` is given where
-   * no connection can be pinned (Neon HTTP): each request may be a new
-   * session, so session-local work goes out as one request.
-   */
-  canonicalizeIndexPredicates?(
-    tableName: string,
-    predicates: readonly string[],
-    executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>,
-    executeBatch?: <T>(
-      statements: readonly string[]
-    ) => Promise<ReadonlyArray<{ rows: T[] }>>
-  ): Promise<ReadonlyArray<string | undefined>>;
-
   /**
    * The CHECK constraints on the columns of each named enum, read from the
    * live catalog for `push`: a schema snapshot models none, and an enum
@@ -443,24 +281,6 @@ export abstract class MigrationDriver {
     enumNames: readonly string[],
     executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
   ): Promise<ReadonlyArray<EnumDependentCheck & { readonly enumName: string }>>;
-
-  /**
-   * The live managed schema's fingerprint in one statement, where this
-   * dialect can compute it (PostgreSQL, `postgres/catalog-digest.ts`): the
-   * statement for a caller that embeds it, and the digest read, `undefined`
-   * where it abstains. Absent elsewhere, and the caller introspects. The bound
-   * driver owns it, so another dialect's bundle never carries it.
-   */
-  catalogDigestQuery?(
-    this: BoundMigrationDriver,
-    control: ControlTableNames,
-    deparsedPredicates?: boolean
-  ): { readonly sql: string; readonly parameters: unknown[] };
-  catalogDigest?(
-    this: BoundMigrationDriver,
-    producer: AnyDriver,
-    control: ControlTableNames
-  ): Promise<Sha256 | undefined>;
 
   /**
    * Explains why one inverted operation cannot be rendered as an automatic
@@ -859,7 +679,6 @@ export abstract class MigrationDriver {
         statement.trim().length > 0
     );
   }
-  abstract escapeIdentifier(name: string): string;
   abstract getDefaultExpression(
     _scalar: Scalar,
     scalarState: ScalarState
@@ -894,27 +713,6 @@ export abstract class MigrationDriver {
   }
 
   // ===========================================================================
-  // LIVE CONTROL AND NAMESPACE
-  // ===========================================================================
-
-  /**
-   * Proves the configured namespace exists before an empty inventory or an
-   * empty applied set may be published.
-   *
-   * A catalog-driven read cannot otherwise tell a configured-but-absent
-   * namespace from an existing namespace holding zero managed objects, and
-   * PostgreSQL reports a missing schema and a missing table with the same
-   * SQLSTATE. Default: nothing to prove — SQLite has no namespace, and this
-   * is not a SQLite namespace feature. PostgreSQL (`pg_namespace`) and MySQL
-   * (`information_schema.SCHEMATA`) install their proofs in their own units.
-   */
-  proveNamespaceExists(
-    _executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
-  ): Promise<void> {
-    return Promise.resolve();
-  }
-
-  // ===========================================================================
   // PUSH PROBES
   // ===========================================================================
 
@@ -927,126 +725,6 @@ export abstract class MigrationDriver {
     column: string,
     declared: readonly string[]
   ): Promise<{ readonly stored: unknown } | undefined>;
-
-  // ===========================================================================
-  // MIGRATION LOCKING
-  // ===========================================================================
-
-  /**
-   * Generates SQL for acquiring a migration lock, with a stable `acquired`
-   * alias so the caller reads one known column rather than a provider-shaped
-   * name derived from the expression text.
-   *
-   * Returns null when this dialect takes no session lock (SQLite/LibSQL, which
-   * keep their own single-connection queue).
-   *
-   * @param lockId - A numeric lock identifier
-   * @returns SQL statement or null
-   */
-  abstract generateAcquireLock(lockId: number): string | null;
-
-  /**
-   * Generates SQL for releasing a migration lock, with a stable `released`
-   * alias. Returns null on the dialects that take no lock.
-   *
-   * @param lockId - A numeric lock identifier
-   * @returns SQL statement or null
-   */
-  abstract generateReleaseLock(lockId: number): string | null;
-
-  /**
-   * Whether the provider's answer to {@link generateAcquireLock} PROVES the
-   * lock is held.
-   *
-   * Asked only when a lock statement was emitted, so the dialects that emit
-   * none never reach it. The default is `false` because a lock nobody proved is
-   * a lock nobody holds: MySQL's `GET_LOCK` returns `0` on timeout and `NULL`
-   * on error, and the previous owner discarded that answer entirely and ran the
-   * "protected" work anyway.
-   */
-  provesLockAcquired(_rows: readonly unknown[]): boolean {
-    return false;
-  }
-
-  /**
-   * Whether the provider's answer to {@link generateReleaseLock} PROVES the
-   * lock was released. A false answer condemns the session: it is holding a
-   * lock nobody will release, and returning it to a pool would strand it.
-   */
-  provesLockReleased(_rows: readonly unknown[]): boolean {
-    return false;
-  }
-
-  /**
-   * Selects the live migration target on a pinned session, or null when this
-   * dialect has nothing to select.
-   *
-   * MySQL is the only arm: its generated artifacts are database-relative, so
-   * the target has to be selected on the connection that executes them. Every
-   * other dialect qualifies its statements and must never touch session state
-   * (§13).
-   */
-  generateSelectTarget(): string | null {
-    return null;
-  }
-
-  /**
-   * Whether this server holds one command's migration lock as the session
-   * lock alone, taken once before its first transaction and never mixed with
-   * the transaction lock (PlanetScale's Neki). Asked once per command, on its
-   * pinned session, before any lock. Default: no.
-   */
-  holdsSessionLock(
-    _read: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
-  ): Promise<boolean> {
-    return Promise.resolve(false);
-  }
-
-  /**
-   * Whether this command's server refuses to plan a statement against any
-   * relation in a transaction that changed the schema (PlanetScale's Neki,
-   * `NK013` "[817] … earlier DDL in this transaction is not reflected in the
-   * router's schema view"), VibORM's own ledger and marker writes included:
-   * its work then runs stepwise, each statement committed alone, its control
-   * writes in their own. Known once {@link holdsSessionLock} answered for the
-   * command. Default: no.
-   */
-  commitsSchemaChangesAlone(): boolean {
-    return false;
-  }
-
-  /**
-   * The session lock PostgreSQL stepwise work keeps (plan D1), taken while
-   * the session holds the transaction lock on the same key (or alone, where
-   * {@link holdsSessionLock}); null elsewhere.
-   */
-  generateSessionLock(_lockId: number): string | null {
-    return null;
-  }
-
-  /**
-   * A condition true while no command holds the migration lock (plan D5).
-   * The default never proves it: only PostgreSQL can ask.
-   */
-  generateLockFree(_lockId: number): string {
-    return "false";
-  }
-
-  /**
-   * Proves a locked session may run this command's work, once, after its
-   * target is selected, and returns the driver the command renders from.
-   * Default: nothing to prove.
-   */
-  proveSession(
-    _read: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
-  ): Promise<this> {
-    return Promise.resolve(this);
-  }
-
-  /** The statements a sequential program runs first, on its producer. */
-  programPreamble(_producer: AnyDriver): Promise<readonly string[]> {
-    return Promise.resolve([]);
-  }
 
   // ===========================================================================
   // SCHEMA INTROSPECTION HELPERS

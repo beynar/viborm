@@ -9,7 +9,7 @@ export {
   sqliteCanonicalTimeExpression,
 } from "../adapters/databases/sqlite/storage/datetime";
 export { isMigrationError, MigrationError } from "../errors";
-export type { InvalidIndex } from "./catalog-probes";
+export type { InvalidIndex } from "./catalog-runtime";
 export type { CheckFinding, CheckResult } from "./check";
 export type {
   ApplyResult,

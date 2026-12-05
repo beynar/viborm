@@ -7,6 +7,10 @@ import {
 } from "../../errors";
 import type { AnyModel } from "../../schema/model";
 import type { ResolvedRelationIndex } from "../../schema/validation/relation-resolution";
+import {
+  getPushMigrationDriver,
+  type MigrationClient,
+} from "../client-driver";
 import { admitLiveMigrationCapability } from "../admission";
 import {
   type DiffOptions,
@@ -15,9 +19,7 @@ import {
   isDestructiveOperation,
 } from "../differ";
 import type { BoundMigrationDriver, MigrationDriver } from "../drivers";
-import { getMigrationDriver } from "../drivers";
 import { emptyManagedSnapshot } from "../empty-snapshot";
-import type { ResolvedMigrationLimits } from "../limits";
 import { applyNativeRename } from "../native-rename";
 import {
   alwaysAddDropResolver,
@@ -28,7 +30,6 @@ import {
   validateResolveResult,
 } from "../resolver";
 import { serializeResolvedModels } from "../serializer";
-import { MANAGED_TABLES, MIGRATION_LIMITS } from "../target";
 import type {
   AmbiguousChange,
   ChangeResolution,
@@ -51,18 +52,7 @@ import {
   formatDestructiveOperation,
 } from "./format";
 
-/**
- * Minimal client interface required for migrations.
- * This allows push() to work with any object that has $driver and $schema.
- */
-export interface MigrationClient {
-  $driver: AnyDriver;
-  $schema: Record<string, AnyModel>;
-  readonly [MANAGED_TABLES]?: readonly string[] | undefined;
-  readonly [MIGRATION_LIMITS]?: ResolvedMigrationLimits | undefined;
-  /** The client's own `instrumentation({ diagnostics })`, when it has one. */
-  readonly [CLIENT_DIAGNOSTICS]?: DiagnosticDisclosure | undefined;
-}
+export { getPushMigrationDriver, type MigrationClient };
 
 export interface PushOptions {
   /** Planner-only auto-resolution; public V1 push does not expose this key. */
@@ -120,17 +110,6 @@ export interface PushOptions {
 export interface PushPlan {
   operations: DiffOperation[];
   currentSchema: SchemaSnapshot;
-}
-
-export function getPushMigrationDriver(
-  client: MigrationClient
-): BoundMigrationDriver {
-  return getMigrationDriver(
-    client.$driver,
-    client[MANAGED_TABLES],
-    client[MIGRATION_LIMITS],
-    client[CLIENT_DIAGNOSTICS]
-  );
 }
 
 /**

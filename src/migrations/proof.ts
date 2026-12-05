@@ -13,14 +13,14 @@ import {
   sameMarker,
   unfinishedAttempts,
 } from "./control";
-import { diff } from "./differ";
 import type { BoundMigrationDriver } from "./drivers";
 import { type MigrationGraph, requireStateSnapshot, routeEdges } from "./graph";
 import type { Sha256 } from "./identity";
+import { introspectManaged } from "./introspect-managed";
 import { lockedSinceDecision } from "./pinned-session";
 import { fingerprintLive } from "./push-fingerprint";
-import { introspectManaged } from "./push-plan";
 import { managedTables, withManagedTables } from "./target";
+import type { SchemaSnapshot } from "./types";
 import { corrupt } from "./v1-parse-shared";
 import type { MarkerIndexPredicateV1, MigrationMarkerV1 } from "./v1-types";
 
@@ -193,7 +193,7 @@ export async function proveLive(
   const live = await introspectManaged(producer, command);
   if ((await fingerprintLive(live, command, producer)) !== fingerprint) {
     throw drift(
-      await refusal(async () => JSON.stringify(await diff(live, expected)))
+      await refusal(async () => JSON.stringify(summarizeDrift(live, expected)))
     );
   }
   if (digest !== undefined) {
@@ -252,4 +252,36 @@ export async function assertEmptyManaged(
       VibORMErrorCode.MIGRATION_INVALID_STATE
     );
   }
+}
+
+function summarizeDrift(live: SchemaSnapshot, expected: SchemaSnapshot) {
+  const byName = <T extends { readonly name: string }>(
+    items: readonly T[] | undefined
+  ) => new Map((items ?? []).map((item) => [item.name, item]));
+  const diffSet = <T extends { readonly name: string }>(
+    a: readonly T[] | undefined,
+    b: readonly T[] | undefined
+  ) => {
+    const left = byName(a);
+    const right = byName(b);
+    const extra = [...left.keys()].filter((name) => !right.has(name)).sort();
+    const missing = [...right.keys()].filter((name) => !left.has(name)).sort();
+    const changed = [...left.keys()]
+      .filter(
+        (name) =>
+          right.has(name) &&
+          JSON.stringify(left.get(name)) !== JSON.stringify(right.get(name))
+      )
+      .sort();
+    return {
+      ...(extra.length > 0 ? { extra } : {}),
+      ...(missing.length > 0 ? { missing } : {}),
+      ...(changed.length > 0 ? { changed } : {}),
+    };
+  };
+  return {
+    tables: diffSet(live.tables, expected.tables),
+    enums: diffSet(live.enums, expected.enums),
+    views: diffSet(live.views, expected.views),
+  };
 }

@@ -38,7 +38,7 @@ import {
   MYSQL_PRINTED_CHARACTERS,
   mysqlEnumType,
   parseMySqlEnumValues,
-} from "../type-mapping";
+} from "./type-mapping";
 import { groupBy, groupByNested, mapReferentialAction } from "../utils";
 import { type CatalogReader, resolveCatalogNamespace } from "./catalog";
 import type {

@@ -18,28 +18,28 @@ type CatalogRows = Partial<
   >
 >;
 
-function classify(sql: string): keyof CatalogRows | "proof" | "unknown" {
-  if (sql.includes("SELECT 1 AS present")) return "proof";
-  if (sql.includes("format_type")) return "columns";
-  if (sql.includes("(owner_ns.nspname = $1) <>")) {
-    return "crossingForeignKeys";
-  }
-  if (sql.includes("FROM pg_index ix")) return "indexes";
-  if (sql.includes("JOIN pg_enum e")) return "enums";
-  if (sql.includes("constraint_type = 'PRIMARY KEY'")) return "primaryKeys";
-  if (sql.includes("con.contype = 'f'")) return "foreignKeys";
-  if (sql.includes("constraint_type = 'UNIQUE'")) return "uniques";
-  if (sql.includes("information_schema.tables")) return "tables";
-  return "unknown";
-}
-
 function catalogDriver(answers: CatalogRows) {
   const execution = pgEstateDriver("billing");
   execution.respond = (sql) => {
-    const query = classify(sql);
-    if (query === "proof") return [{ present: 1 }];
-    if (query === "unknown") return [];
-    return [...(answers[query] ?? [])];
+    if (sql.includes("SELECT 1 AS present")) return [{ present: 1 }];
+    if (sql.includes("AS crossing_foreign_keys")) {
+      return [
+        {
+          tables: JSON.stringify(answers.tables ?? []),
+          columns: JSON.stringify(answers.columns ?? []),
+          primary_keys: JSON.stringify(answers.primaryKeys ?? []),
+          foreign_keys: JSON.stringify(answers.foreignKeys ?? []),
+          crossing_foreign_keys: JSON.stringify(
+            answers.crossingForeignKeys ?? []
+          ),
+          unique_constraints: JSON.stringify(answers.uniques ?? []),
+          enums: JSON.stringify(answers.enums ?? []),
+          views: "[]",
+        },
+      ];
+    }
+    if (sql.includes("FROM pg_index ix")) return [...(answers.indexes ?? [])];
+    return [];
   };
   return execution;
 }
@@ -400,7 +400,7 @@ describe("provider-free PostgreSQL catalog reconstruction", () => {
         inFlight -= 1;
       }
     });
-    expect(reads.length).toBeGreaterThan(8);
+    expect(reads.length).toBeGreaterThanOrEqual(3);
     expect(peak).toBe(1);
   });
 
