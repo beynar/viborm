@@ -343,6 +343,7 @@ async function applyPathUnderLock(
   { splits, resume }: { readonly splits: boolean; readonly resume?: Resume }
 ): Promise<void> {
   const batched = runsMigrationBatches(pinned);
+  if (batched) requireBatchDigest(command);
   const prepared = routeEdges(graph, origin, path).map((edge) => {
     const requested = edge.transition.requestedForwardBoundary;
     assertTransactionalBoundaryHonored(
@@ -795,18 +796,24 @@ async function applyGroupBatch(
  * (`catalog-digest.ts`) is the snapshot's fingerprint. Where the digest
  * abstains, the request cannot prove the destination, and is refused.
  */
-function assertDigest(
-  batch: MigrationBatch,
-  command: BoundMigrationDriver,
-  snapshot: SchemaSnapshot
-): void {
+function requireBatchDigest(
+  command: BoundMigrationDriver
+): NonNullable<BoundMigrationDriver["catalogDigestQuery"]> {
   if (!command.catalogDigestQuery) {
     throw new MigrationError(
       'Stateless batch drivers require the full "viborm/migrations/postgres" entrypoint (catalogDigestQuery is not included in the runtime-only driver).',
       VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
     );
   }
-  const digest = command.catalogDigestQuery(CONTROL_TABLES);
+  return command.catalogDigestQuery.bind(command);
+}
+
+function assertDigest(
+  batch: MigrationBatch,
+  command: BoundMigrationDriver,
+  snapshot: SchemaSnapshot
+): void {
+  const digest = requireBatchDigest(command)(CONTROL_TABLES);
   batch.assert(
     `(${digest.sql}) IS NOT NULL`,
     digest.parameters,

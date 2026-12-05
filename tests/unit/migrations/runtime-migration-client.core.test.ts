@@ -874,4 +874,95 @@ describe("SQLiteRuntimeMigrationDriver and MySQLRuntimeMigrationDriver", () => {
       "SELECT post",
     ]);
   });
+
+  test("SQLite introspection preserves partial-index predicates for index names matching sqlite_% LIKE wildcard (e.g. sqliteX_active)", async () => {
+    const driver = createInMemorySQLite3Driver();
+    try {
+      await driver._executeRaw(
+        'CREATE TABLE "accounts" ("id" TEXT PRIMARY KEY, "state" TEXT)'
+      );
+      await driver._executeRaw(
+        'CREATE INDEX "sqliteX_active" ON "accounts" ("state") WHERE "state" IS NOT NULL'
+      );
+      const rt = new SQLiteRuntimeMigrationDriver("sqlite3");
+      const snapshot = await rt.introspect((sql, params) =>
+        driver._executeRaw(sql, params)
+      );
+      const accounts = snapshot.tables.find((t) => t.name === "accounts");
+      expect(accounts).toBeDefined();
+      const idx = accounts?.indexes.find((i) => i.name === "sqliteX_active");
+      expect(idx).toMatchObject({
+        name: "sqliteX_active",
+        columns: ["state"],
+        where: '"state" IS NOT NULL',
+      });
+    } finally {
+      await driver.disconnect();
+    }
+  });
+
+  test("batched runtime-only PostgreSQL apply refuses before bootstrapping control tables on a fresh database", async () => {
+    const schema = {
+      item: s.model({
+        id: s.string().id(),
+      }),
+    };
+    const storage = new MemoryEstateStorage();
+    const authorClient = createClient({
+      driver: pgEstateDriver("public"),
+      schema,
+    });
+    await createMigrationClient(authorClient, { storage }).generate({
+      name: "init",
+    });
+
+    const batchDriver = pgEstateDriver("public");
+    // Simulate a stateless batch transport (like Neon HTTP) using ONLY the
+    // lightweight runtime PostgreSQL driver (no catalogDigestQuery).
+    Object.defineProperty(batchDriver, "supportsTransactions", {
+      value: false,
+    });
+    Object.defineProperty(batchDriver, "supportsBatch", { value: true });
+    Object.defineProperty(batchDriver, "supportsOrderedCommittedSegments", {
+      value: true,
+    });
+    Object.defineProperty(batchDriver, "pinnedSession", { value: undefined });
+    batchDriver.respond = (sql) => {
+      const cat = postgresControlCatalogAnswer(sql, {
+        state: false,
+        log: false,
+      });
+      if (cat !== undefined) return cat;
+      if (sql.includes("pg_namespace WHERE nspname")) return [{ present: 1 }];
+      if (sql.includes("pg_catalog.version()")) return [{ neki: false }];
+      return [];
+    };
+
+    const runtimeClient = createClient({
+      driver: batchDriver,
+      schema,
+    });
+    const runtime = createRuntimeMigrationClient(runtimeClient, { storage });
+    // Simulate a runtime-only bundle where PostgresMigrationDriver's
+    // catalogDigestQuery is absent.
+    const registeredPg = Object.getPrototypeOf(
+      getRuntimeMigrationDriver(batchDriver)
+    ) as Record<string, unknown>;
+    Object.defineProperty(registeredPg, "catalogDigestQuery", {
+      value: undefined,
+      configurable: true,
+    });
+    try {
+      await expect(runtime.apply()).rejects.toThrow(
+        'Stateless batch drivers require the full "viborm/migrations/postgres" entrypoint'
+      );
+      expect(
+        batchDriver.statements.some((q) =>
+          q.toUpperCase().includes("CREATE TABLE")
+        )
+      ).toBe(false);
+    } finally {
+      Reflect.deleteProperty(registeredPg, "catalogDigestQuery");
+    }
+  });
 });
