@@ -1159,6 +1159,72 @@ export function runListJsonFilterBehavior({
         expect(await bucketsWhereCount({ lte: 1 })).toEqual(["b"]);
       });
     });
+
+    describe("cross-dialect null and array-index semantics", () => {
+      test("NOT over array has/hasEvery/hasSome excludes NULL array columns", async () => {
+        await seed();
+        expect(await findNames({ NOT: { tags: { has: "alpha" } } })).toEqual([
+          "empty",
+          "single",
+        ]);
+        expect(
+          await findNames({ NOT: { tags: { hasEvery: ["alpha"] } } })
+        ).toEqual(["empty", "single"]);
+        expect(
+          await findNames({ NOT: { tags: { hasSome: ["alpha"] } } })
+        ).toEqual(["empty", "single"]);
+      });
+
+      test("whole-number JSON path segments index arrays only, never objects or scalars", async () => {
+        await requireClient(client).entry.createMany({
+          data: [
+            { id: "j-arr", name: "arr", metadata: { toys: ["ball"] } },
+            { id: "j-str", name: "str", metadata: { toys: "ball" } },
+            { id: "j-obj", name: "obj", metadata: { toys: { "0": "ball" } } },
+          ],
+        });
+        expect(
+          await findNames({ metadata: { path: ["toys", "0"], equals: "ball" } })
+        ).toEqual(["arr"]);
+        expect(
+          await findNames({
+            metadata: { path: ["toys", "0"], string_contains: "bal" },
+          })
+        ).toEqual(["arr"]);
+      });
+
+      test("array_ends_with matches arrays only and negative path segments read object keys only", async () => {
+        await requireClient(client).entry.createMany({
+          data: [
+            { id: "j-arr", name: "arr", metadata: { toys: ["a", "ball"] } },
+            { id: "j-str", name: "str", metadata: { toys: "ball" } },
+            {
+              id: "j-obj",
+              name: "obj",
+              metadata: { toys: { "-1": "ball", k: 1 } },
+            },
+          ],
+        });
+        expect(
+          await findNames({
+            metadata: { path: ["toys"], array_ends_with: "ball" },
+          })
+        ).toEqual(["arr"]);
+        expect(
+          await findNames({
+            metadata: {
+              path: ["toys"],
+              array_ends_with: { "-1": "ball", k: 1 },
+            },
+          })
+        ).toEqual([]);
+        expect(
+          await findNames({
+            metadata: { path: ["toys", "-1"], equals: "ball" },
+          })
+        ).toEqual(["obj"]);
+      });
+    });
   });
 }
 

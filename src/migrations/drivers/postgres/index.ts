@@ -34,7 +34,7 @@ import {
   isPostgresTextToUuid,
   postgresTextToUuidGuard,
 } from "../../identifier-conversion";
-import type { Sha256 } from "../../identity";
+import { domainHash, HASH_DOMAIN, type Sha256 } from "../../identity";
 import {
   RAW_INDEX_MARKER_PREFIX,
   rawIndexMarker,
@@ -231,7 +231,7 @@ function readsAddedValue(
   return false;
 }
 
-const ENUM_DEPENDENT_CHECKS_QUERY = `SELECT t.typname AS "enumName",c.relname AS "tableName",con.conname AS name,pg_catalog.pg_get_constraintdef(con.oid) AS definition,pg_catalog.format_type(t.oid,NULL) AS type FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid JOIN pg_catalog.pg_constraint con ON con.conrelid = c.oid AND con.contype = 'c' WHERE n.nspname = $1 AND t.typtype = 'e' AND t.typname = ANY($2::text[]) AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey) AND a.atttypid IN (t.oid,t.typarray)) ORDER BY t.typname,c.relname,con.conname`;
+const ENUM_DEPENDENT_CHECKS_QUERY = `SELECT t.typname AS "enumName",c.relname AS "tableName",con.conname AS name,pg_catalog.pg_get_constraintdef(con.oid) AS definition,pg_catalog.format_type(t.oid,NULL) AS type,ARRAY(SELECT a.attname::text FROM pg_catalog.pg_attribute a WHERE a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey)) AS columns FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid JOIN pg_catalog.pg_constraint con ON con.conrelid = c.oid AND con.contype = 'c' WHERE n.nspname = $1 AND t.typtype = 'e' AND t.typname = ANY($2::text[]) AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey) AND a.atttypid IN (t.oid,t.typarray)) ORDER BY t.typname,c.relname,con.conname`;
 
 /**
  * The values of an enum a deparsed definition names as constants: PostgreSQL
@@ -327,6 +327,83 @@ function pgRawIndexStatements(
     ["CONCURRENTLY"]
   );
   return [rendered, pgRawIndexComment(driver, index)];
+}
+
+const PG_SEQUENCE_TYPE_MAP: Record<string, "smallint" | "integer" | "bigint"> =
+  {
+    smallint: "smallint",
+    int2: "smallint",
+    integer: "integer",
+    int4: "integer",
+    int: "integer",
+    bigint: "bigint",
+    int8: "bigint",
+  };
+
+function pgSequenceIntegerType(
+  column: ColumnDef
+): "smallint" | "integer" | "bigint" {
+  const mapped = PG_SEQUENCE_TYPE_MAP[column.type.toLowerCase()];
+  if (mapped) return mapped;
+  throw new MigrationError(
+    `PostgreSQL SERIAL requires INTEGER/BIGINT/SMALLINT; column "${column.name}" has type "${column.type}".`,
+    VibORMErrorCode.INVALID_INPUT,
+    {
+      meta: {
+        column: column.name,
+        type: column.type,
+        autoIncrement: true,
+      },
+    }
+  );
+}
+
+function pgDollarBlock(body: string): string {
+  let tag = "$viborm$";
+  for (let n = 1; body.includes(tag); n++) {
+    tag = `$viborm_${n}$`;
+  }
+  return `DO ${tag} ${body} ${tag}`;
+}
+
+function pgIdentitySequenceSubquery(
+  tableLiteral: string,
+  columnNameLiteral: string,
+  projection: string
+): string {
+  return (
+    `SELECT ${projection} FROM pg_catalog.pg_depend d ` +
+    "JOIN pg_catalog.pg_class s ON s.oid = d.objid AND s.relkind = 'S' " +
+    "JOIN pg_catalog.pg_namespace sn ON sn.oid = s.relnamespace " +
+    "JOIN pg_catalog.pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid " +
+    "WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass " +
+    "AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass " +
+    `AND d.refobjid = ${tableLiteral}::pg_catalog.regclass ` +
+    `AND a.attname = ${columnNameLiteral} ` +
+    "AND NOT a.attisdropped AND d.deptype = 'i'"
+  );
+}
+
+function pgSequenceAttachBody(params: {
+  readonly baseSeqNameLiteral: string;
+  readonly tableNameLiteral: string;
+  readonly columnNameLiteral: string;
+  readonly seqType: "smallint" | "integer" | "bigint";
+}): string {
+  return [
+    `_viborm_seq_name := ${params.baseSeqNameLiteral};`,
+    `WHILE pg_catalog.to_regclass(pg_catalog.format('%I.%I', _viborm_tbl_schema, _viborm_seq_name)) IS NOT NULL LOOP`,
+    "  _viborm_seq_n := _viborm_seq_n + 1;",
+    `  _viborm_seq_name := ${params.baseSeqNameLiteral} || '_' || _viborm_seq_n;`,
+    "END LOOP;",
+    `EXECUTE pg_catalog.format('CREATE SEQUENCE %I.%I AS ${params.seqType}', _viborm_tbl_schema, _viborm_seq_name);`,
+    "IF _viborm_tbl_owner IS NOT NULL AND _viborm_tbl_owner <> current_user THEN",
+    `  EXECUTE pg_catalog.format('ALTER SEQUENCE %I.%I OWNER TO %I', _viborm_tbl_schema, _viborm_seq_name, _viborm_tbl_owner);`,
+    "END IF;",
+    `EXECUTE pg_catalog.format('ALTER SEQUENCE %I.%I OWNED BY %I.%I.%I', _viborm_tbl_schema, _viborm_seq_name, _viborm_tbl_schema, ${params.tableNameLiteral}, ${params.columnNameLiteral});`,
+    `PERFORM pg_catalog.setval(pg_catalog.format('%I.%I', _viborm_tbl_schema, _viborm_seq_name)::pg_catalog.regclass, _viborm_next_val, false);`,
+    `EXECUTE pg_catalog.format('ALTER TABLE %I.%I ALTER COLUMN %I SET DEFAULT nextval(%L::pg_catalog.regclass)', _viborm_tbl_schema, ${params.tableNameLiteral}, ${params.columnNameLiteral}, pg_catalog.format('%I.%I', _viborm_tbl_schema, _viborm_seq_name));`,
+  ].join(" ");
 }
 
 function pgRecreatedEnumChecks(
@@ -1010,6 +1087,26 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       );
     }
 
+    const droppingAutoIncrement =
+      Boolean(from.autoIncrement) && !to.autoIncrement;
+    const enablingAutoIncrement =
+      !from.autoIncrement && Boolean(to.autoIncrement);
+    const makingAutoIncrementNullable =
+      Boolean(from.autoIncrement) &&
+      Boolean(to.autoIncrement) &&
+      !from.nullable &&
+      to.nullable;
+
+    // Drop any existing IDENTITY generator (and SERIAL nextval default when no
+    // explicit default was tracked) before type, nullability, or default changes
+    // so PostgreSQL does not refuse DROP NOT NULL, SET DEFAULT, or type casts.
+    if (droppingAutoIncrement) {
+      statements.push(`${alter} DROP IDENTITY IF EXISTS`);
+      if (from.default === undefined) {
+        statements.push(`${alter} DROP DEFAULT`);
+      }
+    }
+
     if (from.type !== to.type) {
       if (from.default !== undefined) statements.push(`${alter} DROP DEFAULT`);
       const newType = pgRenderTypeToken(this, to.type, context);
@@ -1027,7 +1124,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       );
     }
 
-    if (from.nullable !== to.nullable) {
+    if (from.nullable !== to.nullable && !makingAutoIncrementNullable) {
       statements.push(`${alter} ${to.nullable ? "DROP" : "SET"} NOT NULL`);
     }
 
@@ -1039,6 +1136,105 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         to.default === undefined
           ? `${alter} DROP DEFAULT`
           : `${alter} SET DEFAULT ${to.default}`
+      );
+    }
+
+    if (enablingAutoIncrement) {
+      const tableLiteral = this.escapeValue(table);
+      const columnNameLiteral = this.escapeValue(columnName);
+      if (to.nullable) {
+        // PostgreSQL forbids nullable IDENTITY columns, so attach a
+        // collision-free sequence owned by the table's actual owner under
+        // ACCESS EXCLUSIVE lock.
+        const seqType = pgSequenceIntegerType(to);
+        const seqHash = domainHash(
+          HASH_DOMAIN.plan,
+          new TextEncoder().encode(`${tableName}\0${columnName}`)
+        ).slice(0, 16);
+        const baseSeqNameLiteral = this.escapeValue(`viborm_seq_${seqHash}`);
+        const tableNameLiteral = this.escapeValue(tableName);
+        const attach = pgSequenceAttachBody({
+          baseSeqNameLiteral,
+          tableNameLiteral,
+          columnNameLiteral,
+          seqType,
+        });
+        statements.push(
+          pgDollarBlock(
+            "DECLARE _viborm_tbl_schema name; _viborm_tbl_owner name; _viborm_next_val bigint; _viborm_seq_name text; _viborm_seq_n integer := 0; BEGIN " +
+              `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; ` +
+              "SELECT n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO _viborm_tbl_schema, _viborm_tbl_owner " +
+              "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
+              `WHERE c.oid = ${tableLiteral}::pg_catalog.regclass; ` +
+              `SELECT GREATEST(COALESCE(MAX(_viborm_src.${col}), 0), 0) + 1 INTO _viborm_next_val FROM ${table} AS _viborm_src; ` +
+              `${attach} END`
+          )
+        );
+      } else {
+        // Non-null additions use native IDENTITY DDL: PostgreSQL assigns a
+        // collision-free sequence owned by the table's owner (supporting
+        // delegated ownership), requires no separate sequence USAGE grant for
+        // existing writers, and holds ACCESS EXCLUSIVE from ALTER TABLE through
+        // setval. Target the internal (deptype = 'i') identity sequence
+        // explicitly so a leftover owned SERIAL sequence (deptype = 'a') is
+        // never seeded instead.
+        const identitySeq = pgIdentitySequenceSubquery(
+          tableLiteral,
+          columnNameLiteral,
+          "s.oid::pg_catalog.regclass"
+        );
+        const nextSeed = `GREATEST(COALESCE((SELECT MAX(_viborm_src.${col}) FROM ${table} AS _viborm_src), 0), 0) + 1`;
+        statements.push(
+          `${alter} ADD GENERATED BY DEFAULT AS IDENTITY`,
+          `SELECT pg_catalog.setval((${identitySeq}), ${nextSeed}, false)`
+        );
+      }
+    } else if (makingAutoIncrementNullable) {
+      // A SERIAL column only needs DROP NOT NULL (preserving its sequence and
+      // any role USAGE grants). An IDENTITY column cannot be nullable in
+      // PostgreSQL, so convert it under ACCESS EXCLUSIVE lock while preserving
+      // the counter and matching the table's owner.
+      const seqType = pgSequenceIntegerType(to);
+      const seqHash = domainHash(
+        HASH_DOMAIN.plan,
+        new TextEncoder().encode(`${tableName}\0${columnName}`)
+      ).slice(0, 16);
+      const baseSeqNameLiteral = this.escapeValue(`viborm_seq_${seqHash}`);
+      const tableLiteral = this.escapeValue(table);
+      const tableNameLiteral = this.escapeValue(tableName);
+      const columnNameLiteral = this.escapeValue(columnName);
+      const attach = pgSequenceAttachBody({
+        baseSeqNameLiteral,
+        tableNameLiteral,
+        columnNameLiteral,
+        seqType,
+      });
+      const identitySeqFormatted = pgIdentitySequenceSubquery(
+        tableLiteral,
+        columnNameLiteral,
+        "pg_catalog.format('%I.%I', sn.nspname, s.relname)"
+      );
+      statements.push(
+        pgDollarBlock(
+          `DECLARE _viborm_id_kind "char"; _viborm_tbl_schema name; _viborm_tbl_owner name; _viborm_old_seq text; _viborm_max_val bigint; _viborm_seq_val bigint; _viborm_seq_called boolean; _viborm_next_val bigint; _viborm_seq_name text; _viborm_seq_n integer := 0; BEGIN ` +
+            `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; ` +
+            "SELECT a.attidentity, n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO _viborm_id_kind, _viborm_tbl_schema, _viborm_tbl_owner " +
+            "FROM pg_catalog.pg_class c " +
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
+            `JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = ${columnNameLiteral} AND NOT a.attisdropped ` +
+            `WHERE c.oid = ${tableLiteral}::pg_catalog.regclass; ` +
+            `IF _viborm_id_kind IN ('a', 'd') THEN ` +
+            `_viborm_old_seq := (${identitySeqFormatted}); ` +
+            `SELECT MAX(_viborm_src.${col}) INTO _viborm_max_val FROM ${table} AS _viborm_src; ` +
+            "IF _viborm_old_seq IS NOT NULL THEN " +
+            "EXECUTE pg_catalog.format('SELECT last_value, is_called FROM %s', _viborm_old_seq) INTO _viborm_seq_val, _viborm_seq_called; " +
+            "END IF; " +
+            "_viborm_next_val := GREATEST(COALESCE(_viborm_max_val, 0) + 1, CASE WHEN _viborm_seq_val IS NULL THEN 1 WHEN _viborm_seq_called THEN _viborm_seq_val + 1 ELSE _viborm_seq_val END, 1); " +
+            `${alter} DROP IDENTITY; ` +
+            `${alter} DROP NOT NULL; ` +
+            `${attach} ` +
+            `ELSE ${alter} DROP NOT NULL; END IF; END`
+        )
       );
     }
 
@@ -1210,7 +1406,12 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     enumNames: readonly string[],
     executeRaw: RawExecutor
   ): Promise<
-    ReadonlyArray<EnumDependentCheck & { readonly enumName: string }>
+    ReadonlyArray<
+      EnumDependentCheck & {
+        readonly enumName: string;
+        readonly columns?: readonly string[];
+      }
+    >
   > {
     const result = await executeRaw<{
       enumName: string;
@@ -1218,13 +1419,24 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       name: string;
       definition: string;
       type: string;
+      columns?: string | readonly string[] | null;
     }>(ENUM_DEPENDENT_CHECKS_QUERY, [
       pgRequireNamespace(this),
       arrayLiteralText(enumNames),
     ]);
-    return result.rows.map(({ type, ...check }) => ({
+    return result.rows.map(({ type, columns, ...check }) => ({
       ...check,
       values: enumValuesNamed(check.definition, type),
+      ...(Array.isArray(columns)
+        ? { columns }
+        : typeof columns === "string"
+          ? {
+              columns:
+                readArrayLiteralText(columns)?.filter(
+                  (c): c is string => c !== null
+                ) ?? [],
+            }
+          : {}),
     }));
   }
 

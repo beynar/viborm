@@ -14,6 +14,7 @@ export interface PgTable {
 export interface PgColumn {
   table_name: string;
   generated_kind?: string;
+  identity_kind?: string;
   column_name: string;
   data_type: string;
   /**

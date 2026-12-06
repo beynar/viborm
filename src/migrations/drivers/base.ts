@@ -276,7 +276,14 @@ export abstract class MigrationDriver extends RuntimeMigrationDriver {
   readEnumDependentChecks?(
     enumNames: readonly string[],
     executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
-  ): Promise<ReadonlyArray<EnumDependentCheck & { readonly enumName: string }>>;
+  ): Promise<
+    ReadonlyArray<
+      EnumDependentCheck & {
+        readonly enumName: string;
+        readonly columns?: readonly string[];
+      }
+    >
+  >;
 
   /**
    * Explains why one inverted operation cannot be rendered as an automatic

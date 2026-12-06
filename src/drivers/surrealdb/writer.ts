@@ -50,6 +50,7 @@ import {
   isOneValue,
   onceEach,
   type SurrealReadBackend,
+  surrealName,
   walksFurther,
 } from "./read-backend";
 import { FORBIDDEN_ROW, isConflict, STOPPED } from "./transaction";
@@ -106,7 +107,7 @@ function refuse(what: string): never {
   );
 }
 
-const fieldName = (identifier: string): Sql => sql.raw(identifier);
+const fieldName = surrealName;
 
 /** A key part's value after arithmetic, computed here since a record's id is fixed. */
 function arithmetic(
@@ -1439,9 +1440,7 @@ export class SurrealWriter extends Writer {
             );
             continue;
           }
-          if (
-            holders.some(({ column }) => column.toStatement().startsWith("id"))
-          ) {
+          if (holders.some(({ part }) => q.keyOrder(source).includes(part))) {
             if (action === "setNull")
               refuse("setNull on a key that holds another");
             for (const row of await this.#heard(

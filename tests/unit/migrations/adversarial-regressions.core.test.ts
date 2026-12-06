@@ -3,9 +3,13 @@ import { createMigrationClient } from "@migrations";
 import { compileGeneratedTransition } from "@migrations/compile";
 import { diff, isDestructiveOperation } from "@migrations/differ";
 import { getMigrationDriver } from "@migrations/drivers";
+import { libsqlMigrationDriver } from "@migrations/drivers/libsql";
 import { mysqlMigrationDriver } from "@migrations/drivers/mysql";
+import { introspect as introspectMySQL } from "@migrations/drivers/mysql/introspect";
 import { postgresMigrationDriver } from "@migrations/drivers/postgres";
+import { introspectPostgresSchema } from "@migrations/drivers/postgres/introspect";
 import { sqlite3MigrationDriver } from "@migrations/drivers/sqlite";
+import { introspect as introspectSQLite } from "@migrations/drivers/sqlite/introspect";
 import { parseMySqlEnumValues } from "@migrations/drivers/type-mapping";
 import { generateV1 } from "@migrations/generate-v1";
 import { inlineEnumValues } from "@migrations/push/enum-removals";
@@ -1240,5 +1244,832 @@ describe("adversarial migration regressions", () => {
     expect(normalizeType(`TEXT CHECK("Status" IN ('character'))`)).toContain(
       "'character'"
     );
+  });
+
+  test("SQLite replays alterEnum and groups same-table multi-column enum updates", () => {
+    const orders: TableDef = {
+      name: "orders",
+      columns: [
+        { name: "id", type: "INTEGER", nullable: false },
+        {
+          name: "primary_status",
+          type: `TEXT CHECK("primary_status" IN ('active', 'retired'))`,
+          nullable: false,
+        },
+        {
+          name: "fallback_status",
+          type: `TEXT CHECK("fallback_status" IN ('active', 'retired'))`,
+          nullable: true,
+        },
+        { name: "note", type: "TEXT", nullable: true },
+      ],
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [],
+    };
+    const alterEnumOp = {
+      type: "alterEnum" as const,
+      enumName: "status",
+      newValues: ["active", "archived"],
+      removeValues: ["retired"],
+      defaultReplacement: "archived",
+      dependentColumns: [
+        { tableName: "orders", columnName: "primary_status" },
+        { tableName: "orders", columnName: "fallback_status" },
+      ],
+    };
+    const enumSql = sqlite3MigrationDriver.generateDDL(
+      alterEnumOp,
+      ddlContext("artifact", { currentSchema: snapshot(orders) })
+    );
+    // Both columns updated in a single table recreation (never clobbering the first).
+    expect(enumSql.match(/CREATE TABLE "__new_orders"/g)).toHaveLength(1);
+    expect(enumSql).toContain(
+      `TEXT CHECK("primary_status" IN ('active', 'archived'))`
+    );
+    expect(enumSql).toContain(
+      `TEXT CHECK("fallback_status" IN ('active', 'archived'))`
+    );
+
+    // A later table-recreating op in the same batch must see the updated CHECK constraints.
+    const laterSql = sqlite3MigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "orders",
+        columnName: "note",
+        from: { name: "note", type: "TEXT", nullable: true },
+        to: { name: "note", type: "TEXT", nullable: false, default: "''" },
+      },
+      ddlContext("artifact", {
+        currentSchema: snapshot(orders),
+        precedingOperations: [alterEnumOp],
+      })
+    );
+    expect(laterSql).toContain(
+      `TEXT CHECK("primary_status" IN ('active', 'archived'))`
+    );
+    expect(laterSql).toContain(
+      `TEXT CHECK("fallback_status" IN ('active', 'archived'))`
+    );
+    expect(laterSql).not.toContain("'retired'");
+  });
+
+  test("MySQL alterEnum follows preceding renames and omits removed default values", () => {
+    const orderTable: TableDef = {
+      name: "order",
+      columns: [
+        { name: "id", type: "INT", nullable: false },
+        {
+          name: "status",
+          type: "ENUM('draft', 'active')",
+          nullable: false,
+          default: "'draft'",
+        },
+      ],
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [],
+    };
+    const ddl = mysqlMigrationDriver.generateDDL(
+      {
+        type: "alterEnum",
+        enumName: "status",
+        newValues: ["active", "archived"],
+        removeValues: ["draft"],
+        defaultReplacement: "active",
+        dependentColumns: [{ tableName: "orders", columnName: "state" }],
+      },
+      ddlContext("artifact", {
+        currentSchema: snapshot(orderTable),
+        precedingOperations: [
+          { type: "renameTable", from: "order", to: "orders" },
+          {
+            type: "renameColumn",
+            tableName: "orders",
+            from: "status",
+            to: "state",
+          },
+        ],
+      })
+    );
+    expect(ddl).toContain(
+      "ALTER TABLE `orders` MODIFY COLUMN `state` ENUM('active', 'archived') NOT NULL"
+    );
+    expect(ddl).not.toContain("DEFAULT 'draft'");
+    expect(ddl).not.toContain("not found");
+  });
+
+  test("LibSQL falls back to recreation on decimal exit, GeoPoint upgrade, and inline constraints", () => {
+    // 1. Decimal exit (scaled INTEGER -> plain INTEGER) must descale via recreation.
+    const decimalTable: TableDef = {
+      name: "ledger",
+      columns: [
+        {
+          name: "amount",
+          type: "INTEGER",
+          nullable: false,
+          decimal: { precision: 10, scale: 2 },
+        },
+      ],
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [],
+    };
+    const exitDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "ledger",
+        columnName: "amount",
+        from: decimalTable.columns[0]!,
+        to: { name: "amount", type: "INTEGER", nullable: false },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(decimalTable) })
+    );
+    expect(exitDdl).not.toContain("ALTER COLUMN");
+    expect(exitDdl).toContain('CREATE TABLE "__new_ledger"');
+    expect(exitDdl).toContain("/ 100");
+
+    // 2. GeoPoint legacy -> binary64 upgrade must recreate and re-encode.
+    const geoTable: TableDef = {
+      name: "places",
+      columns: [
+        {
+          name: "loc",
+          type: "VIBORM_GEO_TEXT",
+          nullable: false,
+          geoPointEncoding: "legacy",
+        },
+      ],
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [],
+    };
+    const geoDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "places",
+        columnName: "loc",
+        from: geoTable.columns[0]!,
+        to: {
+          name: "loc",
+          type: "VIBORM_GEO_TEXT",
+          nullable: false,
+          geoPointEncoding: "binary64",
+        },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(geoTable) })
+    );
+    expect(geoDdl).not.toContain("ALTER COLUMN");
+    expect(geoDdl).toContain('CREATE TABLE "__new_places"');
+
+    // 3. Altering a column with a single-column FK must recreate so REFERENCES is preserved.
+    const fkTable: TableDef = {
+      name: "posts",
+      columns: [
+        { name: "id", type: "INTEGER", nullable: false, autoIncrement: true },
+        { name: "author_id", type: "INTEGER", nullable: false },
+      ],
+      primaryKey: { columns: ["id"] },
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [
+        {
+          name: "posts_author_fk",
+          columns: ["author_id"],
+          referencedTable: "users",
+          referencedColumns: ["id"],
+        },
+      ],
+    };
+    const fkAlterDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "posts",
+        columnName: "author_id",
+        from: { name: "author_id", type: "INTEGER", nullable: false },
+        to: { name: "author_id", type: "INTEGER", nullable: true },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(fkTable) })
+    );
+    expect(fkAlterDdl).not.toContain("ALTER COLUMN");
+    expect(fkAlterDdl).toContain('REFERENCES "users" ("id")');
+
+    // 4. Adding a second single-column FK or adding an FK to an AUTOINCREMENT column must recreate.
+    const secondFkDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "addForeignKey",
+        tableName: "posts",
+        fk: {
+          name: "posts_author_fk_2",
+          columns: ["author_id"],
+          referencedTable: "accounts",
+          referencedColumns: ["id"],
+        },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(fkTable) })
+    );
+    expect(secondFkDdl).toContain('CREATE TABLE "__new_posts"');
+    expect(secondFkDdl).toContain('REFERENCES "users" ("id")');
+    expect(secondFkDdl).toContain('REFERENCES "accounts" ("id")');
+
+    const autoIncFkDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "addForeignKey",
+        tableName: "posts",
+        fk: {
+          name: "posts_id_fk",
+          columns: ["id"],
+          referencedTable: "entities",
+          referencedColumns: ["id"],
+        },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(fkTable) })
+    );
+    expect(autoIncFkDdl).toContain('CREATE TABLE "__new_posts"');
+    expect(autoIncFkDdl).toContain("INTEGER PRIMARY KEY AUTOINCREMENT");
+    expect(autoIncFkDdl).toContain('UPDATE "sqlite_sequence"');
+    expect(autoIncFkDdl).toContain('INSERT INTO "sqlite_sequence"');
+  });
+
+  test("recreating alterEnum runs after drops and excludes dropped tables/columns from dependentColumns", async () => {
+    const current: SchemaSnapshot = {
+      enums: [{ name: "status", values: ["open", "closed", "legacy"] }],
+      tables: [
+        {
+          name: "orders",
+          columns: [
+            { name: "id", type: "integer", nullable: false },
+            { name: "status", type: "status", nullable: true },
+          ],
+          indexes: [
+            {
+              name: "orders_status_idx",
+              columns: ["status"],
+              unique: false,
+              where: "status = 'legacy'",
+            },
+          ],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+        {
+          name: "dropped_col_holder",
+          columns: [
+            { name: "id", type: "integer", nullable: false },
+            { name: "status", type: "status", nullable: false },
+          ],
+          indexes: [],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+      ],
+    };
+    const desired: SchemaSnapshot = {
+      enums: [{ name: "status", values: ["open", "closed"] }],
+      tables: [
+        {
+          name: "orders",
+          columns: [
+            { name: "id", type: "integer", nullable: false },
+            { name: "status", type: "status", nullable: true },
+          ],
+          indexes: [],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+        {
+          name: "dropped_col_holder",
+          columns: [{ name: "id", type: "integer", nullable: false }],
+          indexes: [],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+      ],
+    };
+    const result = await diff(current, desired);
+    const alterEnum = result.operations.find((op) => op.type === "alterEnum");
+    const dropIndex = result.operations.find((op) => op.type === "dropIndex");
+    const dropColumn = result.operations.find((op) => op.type === "dropColumn");
+    expect(alterEnum).toMatchObject({
+      type: "alterEnum",
+      dependentColumns: [{ tableName: "orders", columnName: "status" }],
+    });
+    const sorted = sortOperations(result.operations);
+    expect(sorted.indexOf(dropIndex!)).toBeLessThan(sorted.indexOf(alterEnum!));
+    expect(sorted.indexOf(dropColumn!)).toBeLessThan(
+      sorted.indexOf(alterEnum!)
+    );
+  });
+
+  test("diff detects autoIncrement changes and PostgreSQL emits identity/owner-safe sequence DDL", async () => {
+    const before = serializeModels(
+      { item: s.model({ id: s.int().id() }) },
+      { migrationDriver: postgresMigrationDriver }
+    );
+    const after = serializeModels(
+      { item: s.model({ id: s.int().id().increment() }) },
+      { migrationDriver: postgresMigrationDriver }
+    );
+    const result = await diff(before, after);
+    expect(result.operations).toHaveLength(1);
+    expect(result.operations[0]).toMatchObject({
+      type: "alterColumn",
+      tableName: "item",
+      columnName: "id",
+    });
+    const ddl = postgresMigrationDriver.generateDDL(
+      result.operations[0]!,
+      ddlContext("artifact")
+    );
+    expect(ddl).toContain(
+      'ALTER TABLE "item" ALTER COLUMN "id" ADD GENERATED BY DEFAULT AS IDENTITY'
+    );
+    expect(ddl).toContain("d.deptype = 'i'");
+    expect(ddl).toContain("GREATEST(COALESCE((SELECT MAX(_viborm_src.");
+    expect(ddl.indexOf("ADD GENERATED BY DEFAULT AS IDENTITY")).toBeLessThan(
+      ddl.indexOf("pg_catalog.setval(")
+    );
+
+    // Direct nullable autoIncrement addition attaches an owner-matched sequence under ACCESS EXCLUSIVE.
+    const nullableAddDdl = postgresMigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "item",
+        columnName: "next_val",
+        from: {
+          name: "next_val",
+          type: "integer",
+          nullable: true,
+          autoIncrement: false,
+        },
+        to: {
+          name: "next_val",
+          type: "integer",
+          nullable: true,
+          autoIncrement: true,
+        },
+      },
+      ddlContext("artifact")
+    );
+    expect(nullableAddDdl).toContain(
+      'LOCK TABLE "item" IN ACCESS EXCLUSIVE MODE'
+    );
+    expect(nullableAddDdl).toContain('MAX(_viborm_src."next_val")');
+    expect(nullableAddDdl).toContain("OWNER TO %I");
+    expect(nullableAddDdl).toContain("OWNED BY %I.%I.%I");
+
+    // Making an existing autoIncrement column nullable inspects attidentity under lock:
+    // SERIAL columns only DROP NOT NULL; IDENTITY columns convert while preserving owner & counter.
+    const nullableKeepDdl = postgresMigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "item",
+        columnName: "seq",
+        from: {
+          name: "seq",
+          type: "integer",
+          nullable: false,
+          autoIncrement: true,
+        },
+        to: {
+          name: "seq",
+          type: "integer",
+          nullable: true,
+          autoIncrement: true,
+        },
+      },
+      ddlContext("artifact")
+    );
+    expect(nullableKeepDdl).toContain(
+      'LOCK TABLE "item" IN ACCESS EXCLUSIVE MODE'
+    );
+    expect(nullableKeepDdl).toContain("IF _viborm_id_kind IN ('a', 'd') THEN");
+    expect(nullableKeepDdl).toContain("d.deptype = 'i'");
+    expect(nullableKeepDdl).toContain("OWNER TO %I");
+    expect(nullableKeepDdl).toContain(
+      'ELSE ALTER TABLE "item" ALTER COLUMN "seq" DROP NOT NULL; END IF;'
+    );
+
+    const dropDdl = postgresMigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "item",
+        columnName: "id",
+        from: {
+          name: "id",
+          type: "integer",
+          nullable: false,
+          autoIncrement: true,
+        },
+        to: {
+          name: "id",
+          type: "integer",
+          nullable: true,
+          autoIncrement: false,
+        },
+      },
+      ddlContext("artifact")
+    );
+    expect(dropDdl).toContain("DROP IDENTITY IF EXISTS");
+    expect(dropDdl).toContain("DROP NOT NULL");
+    expect(dropDdl).toContain("DROP DEFAULT");
+    expect(dropDdl.indexOf("DROP IDENTITY IF EXISTS")).toBeLessThan(
+      dropDdl.indexOf("DROP NOT NULL")
+    );
+  });
+
+  test("SQLite introspection ignores AUTOINCREMENT in string defaults and resolves shorthand REFERENCES parent", async () => {
+    const executeRaw = async (query: string) => {
+      if (query.includes("FROM sqlite_master") && !query.includes("pragma_")) {
+        return {
+          rows: [
+            {
+              type: "table",
+              name: "parent",
+              sql: "CREATE TABLE parent (id INTEGER PRIMARY KEY AUTOINCREMENT)",
+            },
+            {
+              type: "table",
+              name: "child",
+              sql: "CREATE TABLE child (id TEXT NOT NULL PRIMARY KEY, parent_id INTEGER REFERENCES parent, note TEXT DEFAULT 'no autoincrement here')",
+            },
+          ],
+        };
+      }
+      if (query.includes("pragma_table_info")) {
+        return {
+          rows: [
+            {
+              _tbl: "parent",
+              cid: 0,
+              name: "id",
+              type: "INTEGER",
+              notnull: 0,
+              dflt_value: null,
+              pk: 1,
+            },
+            {
+              _tbl: "child",
+              cid: 0,
+              name: "id",
+              type: "TEXT",
+              notnull: 1,
+              dflt_value: null,
+              pk: 1,
+            },
+            {
+              _tbl: "child",
+              cid: 1,
+              name: "parent_id",
+              type: "INTEGER",
+              notnull: 0,
+              dflt_value: null,
+              pk: 0,
+            },
+            {
+              _tbl: "child",
+              cid: 2,
+              name: "note",
+              type: "TEXT",
+              notnull: 0,
+              dflt_value: "'no autoincrement here'",
+              pk: 0,
+            },
+          ],
+        };
+      }
+      if (query.includes("pragma_foreign_key_list")) {
+        return {
+          rows: [
+            {
+              _tbl: "child",
+              id: 0,
+              seq: 0,
+              table: "parent",
+              from: "parent_id",
+              to: null,
+              on_update: "NO ACTION",
+              on_delete: "NO ACTION",
+              match: "NONE",
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    };
+    const snap = await introspectSQLite(executeRaw as never);
+    const child = snap.tables.find((t) => t.name === "child")!;
+    const parent = snap.tables.find((t) => t.name === "parent")!;
+    expect(parent.columns.find((c) => c.name === "id")?.autoIncrement).toBe(
+      true
+    );
+    expect(child.columns.find((c) => c.name === "id")?.autoIncrement).toBe(
+      false
+    );
+    expect(child.foreignKeys).toEqual([
+      expect.objectContaining({
+        columns: ["parent_id"],
+        referencedTable: "parent",
+        referencedColumns: ["id"],
+      }),
+    ]);
+  });
+
+  test("MySQL introspection rejects managed functional, prefix, and DESC indexes", async () => {
+    const executeRaw = async (query: string) => {
+      if (query.includes("information_schema.SCHEMATA"))
+        return { rows: [{ SCHEMA_NAME: "app" }] };
+      if (query.includes("information_schema.TABLES"))
+        return { rows: [{ TABLE_NAME: "users", TABLE_COMMENT: "" }] };
+      if (query.includes("information_schema.COLUMNS"))
+        return {
+          rows: [
+            {
+              TABLE_NAME: "users",
+              COLUMN_NAME: "email",
+              DATA_TYPE: "varchar",
+              COLUMN_TYPE: "varchar(255)",
+              IS_NULLABLE: "NO",
+              COLUMN_DEFAULT: null,
+              CHARACTER_MAXIMUM_LENGTH: 255,
+              NUMERIC_PRECISION: null,
+              NUMERIC_SCALE: null,
+              EXTRA: "",
+              COLUMN_COMMENT: "",
+            },
+          ],
+        };
+      if (query.includes("information_schema.STATISTICS"))
+        return {
+          rows: [
+            {
+              TABLE_NAME: "users",
+              INDEX_NAME: "idx_lower_email",
+              COLUMN_NAME: null,
+              NON_UNIQUE: 1,
+              INDEX_TYPE: "BTREE",
+              INDEX_COMMENT: "",
+              SEQ_IN_INDEX: 1,
+              SUB_PART: null,
+              COLLATION: "A",
+              EXPRESSION: "lower(`email`)",
+            },
+          ],
+        };
+      return { rows: [] };
+    };
+    await expect(introspectMySQL(executeRaw as never, "app")).rejects.toThrow(
+      "unsupported expression, prefix length, or descending"
+    );
+  });
+
+  test("PostgreSQL introspection does not classify TEXT nextval() expressions as autoIncrement", async () => {
+    const executeRaw = async (query: string) => {
+      if (query.includes("AS tables")) {
+        return {
+          rows: [
+            {
+              tables: [
+                {
+                  table_name: "invoice",
+                  relation_kind: "r",
+                  is_partition: false,
+                },
+              ],
+              columns: [
+                {
+                  table_name: "invoice",
+                  column_name: "id",
+                  data_type: "integer",
+                  udt_schema: "pg_catalog",
+                  udt_name: "int4",
+                  is_nullable: "NO",
+                  column_default: "nextval('invoice_id_seq'::regclass)",
+                  generated_kind: "",
+                  character_maximum_length: null,
+                  numeric_precision: 32,
+                  numeric_scale: 0,
+                  formatted_type: "integer",
+                  type_extension: null,
+                  type_extension_schema: null,
+                },
+                {
+                  table_name: "invoice",
+                  column_name: "code",
+                  data_type: "text",
+                  udt_schema: "pg_catalog",
+                  udt_name: "text",
+                  is_nullable: "NO",
+                  column_default:
+                    "('INV-'::text || nextval('inv_seq'::regclass))",
+                  generated_kind: "",
+                  character_maximum_length: null,
+                  numeric_precision: null,
+                  numeric_scale: null,
+                  formatted_type: "text",
+                  type_extension: null,
+                  type_extension_schema: null,
+                },
+              ],
+              primary_keys: [
+                {
+                  table_name: "invoice",
+                  constraint_name: "invoice_pkey",
+                  column_name: "id",
+                  ordinal_position: 1,
+                },
+              ],
+              foreign_keys: [],
+              crossing_foreign_keys: [],
+              unique_constraints: [],
+              enums: [],
+              views: [],
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    };
+    const snap = await introspectPostgresSchema(executeRaw as never, {
+      namespace: "public",
+      admittedExtensionTypes: new Set(),
+    });
+    const invoice = snap.tables.find((t) => t.name === "invoice")!;
+    expect(invoice.columns.find((c) => c.name === "id")?.autoIncrement).toBe(
+      true
+    );
+    const code = invoice.columns.find((c) => c.name === "code")!;
+    expect(code.autoIncrement).toBe(false);
+    expect(code.default).toContain("nextval");
+  });
+
+  test("SQLite scoped introspection resolves unmanaged shorthand FKs and table-level PRIMARY KEY AUTOINCREMENT", async () => {
+    const executeRaw = async (query: string) => {
+      if (query.includes("FROM sqlite_master WHERE")) {
+        return {
+          rows: [
+            {
+              name: "invoice",
+              type: "table",
+              tbl_name: "invoice",
+              sql: "CREATE TABLE invoice (id INTEGER, note TEXT DEFAULT 'AUTOINCREMENT', /* AUTOINCREMENT */ PRIMARY KEY (id AUTOINCREMENT))",
+            },
+            {
+              name: "parent",
+              type: "table",
+              tbl_name: "parent",
+              sql: "CREATE TABLE parent (id INTEGER PRIMARY KEY)",
+            },
+            {
+              name: "child",
+              type: "table",
+              tbl_name: "child",
+              sql: "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent)",
+            },
+          ],
+        };
+      }
+      if (query.includes("pragma_table_info") && query.includes("c.pk > 0")) {
+        return {
+          rows: [
+            {
+              _tbl: "parent",
+              cid: 0,
+              name: "id",
+              type: "INTEGER",
+              notnull: 1,
+              dflt_value: null,
+              pk: 1,
+            },
+          ],
+        };
+      }
+      if (query.includes("pragma_table_info")) {
+        return {
+          rows: [
+            {
+              _tbl: "invoice",
+              cid: 0,
+              name: "id",
+              type: "INTEGER",
+              notnull: 1,
+              dflt_value: null,
+              pk: 1,
+            },
+            {
+              _tbl: "invoice",
+              cid: 1,
+              name: "note",
+              type: "TEXT",
+              notnull: 0,
+              dflt_value: "'AUTOINCREMENT'",
+              pk: 0,
+            },
+          ],
+        };
+      }
+      if (query.includes("pragma_foreign_key_list")) {
+        return {
+          rows: [
+            {
+              _tbl: "child",
+              id: 0,
+              seq: 0,
+              table: "parent",
+              from: "parent_id",
+              to: null,
+              on_update: "NO ACTION",
+              on_delete: "NO ACTION",
+              match: "NONE",
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    };
+
+    const snap = await introspectSQLite(executeRaw as never, ["invoice"]);
+    const invoice = snap.tables.find((t) => t.name === "invoice")!;
+    expect(invoice.columns.find((c) => c.name === "id")?.autoIncrement).toBe(
+      true
+    );
+    expect(invoice.columns.find((c) => c.name === "note")?.autoIncrement).toBe(
+      false
+    );
+    const child = snap.tables.find((t) => t.name === "child")!;
+    expect(child.foreignKeys[0]?.referencedColumns).toEqual(["id"]);
+  });
+
+  test("MySQL introspection admits SPATIAL (RTREE) indexes with SUB_PART=32 while rejecting BTREE prefix indexes", async () => {
+    const makeExecutor =
+      (indexRow: Record<string, unknown>) => async (query: string) => {
+        if (query.includes("information_schema.SCHEMATA"))
+          return { rows: [{ SCHEMA_NAME: "app" }] };
+        if (query.includes("information_schema.TABLES"))
+          return { rows: [{ TABLE_NAME: "places", TABLE_COMMENT: "" }] };
+        if (query.includes("information_schema.COLUMNS"))
+          return {
+            rows: [
+              {
+                TABLE_NAME: "places",
+                COLUMN_NAME: "location",
+                DATA_TYPE: "point",
+                COLUMN_TYPE: "point",
+                IS_NULLABLE: "NO",
+                COLUMN_DEFAULT: null,
+                CHARACTER_MAXIMUM_LENGTH: null,
+                NUMERIC_PRECISION: null,
+                NUMERIC_SCALE: null,
+                EXTRA: "",
+                COLUMN_COMMENT: "",
+              },
+            ],
+          };
+        if (query.includes("information_schema.STATISTICS"))
+          return { rows: [indexRow] };
+        return { rows: [] };
+      };
+
+    const spatialSnap = await introspectMySQL(
+      makeExecutor({
+        TABLE_NAME: "places",
+        INDEX_NAME: "places_location_spatial",
+        COLUMN_NAME: "location",
+        NON_UNIQUE: 1,
+        INDEX_TYPE: "SPATIAL",
+        INDEX_COMMENT: "",
+        SEQ_IN_INDEX: 1,
+        SUB_PART: 32,
+        COLLATION: "A",
+        EXPRESSION: null,
+      }) as never,
+      "app"
+    );
+    expect(spatialSnap.tables[0]?.indexes).toEqual([
+      {
+        name: "places_location_spatial",
+        columns: ["location"],
+        unique: false,
+        type: "spatial",
+      },
+    ]);
+
+    await expect(
+      introspectMySQL(
+        makeExecutor({
+          TABLE_NAME: "places",
+          INDEX_NAME: "places_prefix_idx",
+          COLUMN_NAME: "location",
+          NON_UNIQUE: 1,
+          INDEX_TYPE: "BTREE",
+          INDEX_COMMENT: "",
+          SEQ_IN_INDEX: 1,
+          SUB_PART: 10,
+          COLLATION: "A",
+          EXPRESSION: null,
+        }) as never,
+        "app"
+      )
+    ).rejects.toThrow("unsupported expression, prefix length, or descending");
   });
 });

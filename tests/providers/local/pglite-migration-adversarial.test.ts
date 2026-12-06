@@ -1,7 +1,11 @@
 import { createClient } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { createMigrationClient } from "@migrations";
+import { CONTROL_TABLES } from "@migrations/control-types";
 import { getMigrationDriver } from "@migrations/drivers";
+import { postgresCatalogDigest } from "@migrations/drivers/postgres/catalog-digest";
+import { introspectManaged } from "@migrations/introspect-managed";
+import { fingerprintLive } from "@migrations/push-fingerprint";
 import type { ResolveChange } from "@migrations/types";
 import { s } from "@schema";
 import { PG } from "@schema/scalars/native-types";
@@ -366,5 +370,581 @@ describe("adversarial PostgreSQL round trip", () => {
         include: { subject: true },
       })
     ).resolves.toMatchObject({ subject: { type: "post", data: { id: "p1" } } });
+  });
+
+  test("enabling PostgreSQL autoIncrement does not hijack colliding sequence names and handles negative IDs", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_autoinc_seq`;
+    await fixture.database.exec(`CREATE SCHEMA "${namespace}"`);
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+
+    // `order_line.id` owns `order_line_id_seq` and holds IDs 1..50;
+    // `order.line_id` has the colliding conventional sequence name `order_line_id_seq`
+    // and holds negative IDs (-10, -5).
+    await fixture.database.exec(`
+      CREATE TABLE "${namespace}"."order_line" (
+        "id" SERIAL PRIMARY KEY,
+        "label" text NOT NULL
+      );
+      INSERT INTO "${namespace}"."order_line" ("label")
+        SELECT 'item-' || g FROM generate_series(1, 50) g;
+      CREATE TABLE "${namespace}"."order" (
+        "line_id" integer PRIMARY KEY,
+        "note" text NOT NULL
+      );
+      INSERT INTO "${namespace}"."order" ("line_id", "note")
+        VALUES (-10, 'neg1'), (-5, 'neg2');
+    `);
+
+    const orderLine = s
+      .model({
+        id: s.int().id().increment(),
+        label: s.string(),
+      })
+      .map("order_line");
+    const order = s
+      .model({
+        lineId: s.int().id().increment().map("line_id"),
+        note: s.string(),
+      })
+      .map("order");
+
+    const client = createClient({
+      schema: { orderLine, order },
+      driver,
+    });
+    await syncLiveSchema(client);
+
+    // Repeating push must converge to a no-op (attidentity recognized as autoIncrement).
+    await expect(syncLiveSchema(client)).resolves.toMatchObject({
+      outcome: "noop",
+    });
+
+    // `order_line` must keep its original sequence counter at 51 (never reset!).
+    const nextLine = await client.orderLine.create({
+      data: { label: "item-51" },
+    });
+    expect(nextLine.id).toBe(51);
+
+    // `order` must allocate 1 (clamped above negative IDs).
+    const nextOrder = await client.order.create({
+      data: { note: "pos1" },
+    });
+    expect(nextOrder.lineId).toBe(1);
+
+    // Removing increment must cleanly drop the identity without error.
+    const orderPlain = s
+      .model({
+        lineId: s.int().id().map("line_id"),
+        note: s.string(),
+      })
+      .map("order");
+    const droppedClient = createClient({
+      schema: { orderLine, order: orderPlain },
+      driver,
+    });
+    await syncLiveSchema(droppedClient);
+    await expect(syncLiveSchema(droppedClient)).resolves.toMatchObject({
+      outcome: "noop",
+    });
+  });
+
+  test("dropping an enum-bearing table with CHECK constraints while reordering the shared enum keeps surviving checks", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_enum_drop_chk`;
+    await fixture.database.exec(`CREATE SCHEMA "${namespace}"`);
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+
+    const beforeStatus = s.enum(["open", "closed"]).name("shared_order_status");
+    const activeOrdersBefore = s
+      .model({ id: s.string().id(), status: beforeStatus })
+      .map("active_orders");
+    const oldOrdersBefore = s
+      .model({ id: s.string().id(), status: beforeStatus })
+      .map("old_orders");
+    const beforeClient = createClient({
+      schema: {
+        activeOrders: activeOrdersBefore,
+        oldOrders: oldOrdersBefore,
+      },
+      driver,
+    });
+    await syncLiveSchema(beforeClient);
+
+    // Attach CHECK constraints referencing the enum on both tables.
+    await fixture.database.exec(`
+      ALTER TABLE "${namespace}"."old_orders"
+        ADD CONSTRAINT "old_orders_status_chk" CHECK ("status" IN ('open', 'closed'));
+      ALTER TABLE "${namespace}"."active_orders"
+        ADD CONSTRAINT "active_orders_status_chk" CHECK ("status" IS NOT NULL);
+    `);
+    await beforeClient.activeOrders.create({
+      data: { id: "a1", status: "open" },
+    });
+
+    // Drop `old_orders` while reordering `shared_order_status` labels.
+    const afterStatus = s.enum(["closed", "open"]).name("shared_order_status");
+    const activeOrdersAfter = s
+      .model({ id: s.string().id(), status: afterStatus })
+      .map("active_orders");
+    const afterClient = createClient({
+      schema: { activeOrders: activeOrdersAfter },
+      driver,
+    });
+    await syncLiveSchema(afterClient);
+
+    // Surviving table keeps its row and its CHECK constraint.
+    expect(
+      await afterClient.activeOrders.findUnique({ where: { id: "a1" } })
+    ).toEqual({ id: "a1", status: "open" });
+    const checks = await fixture.database.query<{ conname: string }>(
+      `SELECT con.conname FROM pg_constraint con
+       JOIN pg_class c ON c.oid = con.conrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = $1 AND c.relname = 'active_orders' AND con.contype = 'c'`,
+      [namespace]
+    );
+    expect(checks.rows.map((r) => r.conname)).toEqual([
+      "active_orders_status_chk",
+    ]);
+  });
+
+  test("identity and serial columns match catalogDigest/proveLive and preserve grants/counters across nullable transitions", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_identity_nullable`;
+    await fixture.database.exec(`CREATE SCHEMA "${namespace}"`);
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+    const migrationDriver = getMigrationDriver(driver);
+
+    // 1. Hand-written GENERATED BY DEFAULT AS IDENTITY table must match catalogDigest
+    //    and cleanly drop identity + NOT NULL when changed to `.nullable()`.
+    await fixture.database.exec(`
+      CREATE TABLE "${namespace}"."hand_identity" (
+        "id" text PRIMARY KEY,
+        "seq" integer GENERATED BY DEFAULT AS IDENTITY NOT NULL
+      );
+      INSERT INTO "${namespace}"."hand_identity" ("id") VALUES ('h1');
+    `);
+    const handIntro = await introspectManaged(driver, migrationDriver);
+    const handFullFp = await fingerprintLive(
+      handIntro,
+      migrationDriver,
+      driver
+    );
+    const handDigestFp = await postgresCatalogDigest(
+      driver,
+      migrationDriver,
+      CONTROL_TABLES
+    );
+    expect(handDigestFp).toBe(handFullFp);
+    expect(await migrationDriver.catalogDigest?.(driver, CONTROL_TABLES)).toBe(
+      handFullFp
+    );
+
+    const handNullableModel = s
+      .model({ id: s.string().id(), seq: s.int().nullable() })
+      .map("hand_identity");
+    const handAfter = createClient({
+      schema: { handIdentity: handNullableModel },
+      driver,
+    });
+    await syncLiveSchema(handAfter);
+    await expect(
+      handAfter.handIdentity.create({ data: { id: "h2", seq: null } })
+    ).resolves.toEqual({ id: "h2", seq: null });
+    await expect(syncLiveSchema(handAfter)).resolves.toMatchObject({
+      outcome: "noop",
+    });
+
+    // 2. Non-null column -> `.increment()` -> `.nullable().increment()` preserves
+    //    both the counter (including after deleting highest row) and existing grants.
+    const ticketPlain = s
+      .model({ id: s.string().id(), seq: s.int() })
+      .map("ticket");
+    const ticketInc = s
+      .model({ id: s.string().id(), seq: s.int().increment() })
+      .map("ticket");
+    const ticketNullableInc = s
+      .model({ id: s.string().id(), seq: s.int().nullable().increment() })
+      .map("ticket");
+    const ticketNullablePlain = s
+      .model({ id: s.string().id(), seq: s.int().nullable() })
+      .map("ticket");
+
+    // Also create a SERIAL table with a separate application role granted USAGE on its sequence.
+    const serialInc = s
+      .model({ id: s.string().id(), seq: s.int().increment() })
+      .map("serial_ticket");
+    const serialNullableInc = s
+      .model({ id: s.string().id(), seq: s.int().nullable().increment() })
+      .map("serial_ticket");
+
+    const c1 = createClient({
+      schema: {
+        handIdentity: handNullableModel,
+        ticket: ticketPlain,
+        serialTicket: serialInc,
+      },
+      driver,
+    });
+    await syncLiveSchema(c1);
+    await c1.ticket.create({ data: { id: "t1", seq: 10 } });
+
+    // Grant USAGE on the original SERIAL sequence to an application role,
+    // and grant ONLY table INSERT/SELECT (NO sequence grants) on `ticket`.
+    const roleName = `app_role_${namespace.replace(/[^a-z0-9_]/gi, "")}`;
+    await fixture.database.exec(`
+      CREATE ROLE "${roleName}";
+      GRANT USAGE ON SCHEMA "${namespace}" TO "${roleName}";
+      GRANT INSERT, SELECT ON "${namespace}"."ticket" TO "${roleName}";
+      GRANT INSERT, SELECT ON "${namespace}"."serial_ticket" TO "${roleName}";
+      GRANT USAGE ON SEQUENCE "${namespace}"."serial_ticket_seq_seq" TO "${roleName}";
+    `);
+
+    // Enable `.increment()` on non-null `ticket.seq`: uses native IDENTITY so
+    // the existing writer role (with NO sequence grant) can still insert omitting `seq`.
+    const c2 = createClient({
+      schema: {
+        handIdentity: handNullableModel,
+        ticket: ticketInc,
+        serialTicket: serialInc,
+      },
+      driver,
+    });
+    await syncLiveSchema(c2);
+    // Catalog digest matches live fingerprint right after IDENTITY addition.
+    const idIntro = await introspectManaged(driver, migrationDriver);
+    const idFullFp = await fingerprintLive(idIntro, migrationDriver, driver);
+    expect(
+      await postgresCatalogDigest(driver, migrationDriver, CONTROL_TABLES)
+    ).toBe(idFullFp);
+
+    // Existing application writer with ONLY table INSERT/SELECT (no sequence grant)
+    // inserts omitting `seq` -> must succeed and allocate 11!
+    await fixture.database.exec(`
+      SET LOCAL ROLE "${roleName}";
+      INSERT INTO "${namespace}"."ticket" ("id") VALUES ('t2');
+      RESET ROLE;
+    `);
+    const created2 = await c2.ticket.findUnique({ where: { id: "t2" } });
+    expect(created2?.seq).toBe(11);
+    await c2.ticket.delete({ where: { id: "t2" } });
+
+    // Transition BOTH `ticket.seq` (IDENTITY) and `serial_ticket.seq` (SERIAL)
+    // to `.nullable().increment()`.
+    const c3 = createClient({
+      schema: {
+        handIdentity: handNullableModel,
+        ticket: ticketNullableInc,
+        serialTicket: serialNullableInc,
+      },
+      driver,
+    });
+    await syncLiveSchema(c3);
+
+    // `ticket.seq` must continue at 12 (preserved IDENTITY counter after delete) and accept null.
+    const created3 = await c3.ticket.create({ data: { id: "t3" } });
+    expect(created3.seq).toBe(12);
+    const createdNull = await c3.ticket.create({
+      data: { id: "t4", seq: null },
+    });
+    expect(createdNull.seq).toBeNull();
+
+    // Separate application role must STILL be able to insert into `serial_ticket` omitting `seq`
+    // because the original `serial_ticket_seq_seq` and its USAGE grant were preserved.
+    await fixture.database.exec(`
+      SET LOCAL ROLE "${roleName}";
+      INSERT INTO "${namespace}"."serial_ticket" ("id") VALUES ('s1');
+      RESET ROLE;
+    `);
+    expect(await c3.serialTicket.findUnique({ where: { id: "s1" } })).toEqual({
+      id: "s1",
+      seq: 1,
+    });
+    await expect(syncLiveSchema(c3)).resolves.toMatchObject({
+      outcome: "noop",
+    });
+
+    // And disabling `.increment()` cleanly drops the default.
+    const c4 = createClient({
+      schema: {
+        handIdentity: handNullableModel,
+        ticket: ticketNullablePlain,
+        serialTicket: serialNullableInc,
+      },
+      driver,
+    });
+    await syncLiveSchema(c4);
+    await expect(syncLiveSchema(c4)).resolves.toMatchObject({
+      outcome: "noop",
+    });
+  });
+
+  test("delegated table ownership succeeds for non-null IDENTITY, IDENTITY->nullable, and direct nullable .increment()", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_delegated_owner`;
+    const suffix = namespace.replace(/[^a-z0-9_]/gi, "");
+    const ownerRole = `schema_owner_${suffix}`;
+    const migratorRole = `migrator_${suffix}`;
+    const writerRole = `writer_${suffix}`;
+
+    await fixture.database.exec(`
+      CREATE ROLE "${ownerRole}";
+      CREATE ROLE "${migratorRole}" INHERIT;
+      CREATE ROLE "${writerRole}";
+      GRANT "${ownerRole}" TO "${migratorRole}";
+      CREATE SCHEMA "${namespace}" AUTHORIZATION "${ownerRole}";
+      SET LOCAL ROLE "${ownerRole}";
+      CREATE TABLE "${namespace}"."delegated" (
+        "id" text PRIMARY KEY,
+        "req_seq" integer NOT NULL,
+        "opt_seq" integer
+      );
+      INSERT INTO "${namespace}"."delegated" ("id", "req_seq", "opt_seq") VALUES ('d1', 5, 20);
+      GRANT USAGE ON SCHEMA "${namespace}" TO "${writerRole}";
+      GRANT INSERT, SELECT ON "${namespace}"."delegated" TO "${writerRole}";
+      RESET ROLE;
+    `);
+
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+
+    // Execute migrations as `migratorRole` (inherits `ownerRole`, does NOT match `ownerRole`).
+    await fixture.database.exec(`SET ROLE "${migratorRole}"`);
+    try {
+      // Step 1: Enable `.increment()` on both non-null `req_seq` (IDENTITY)
+      // and nullable `opt_seq` (owner-matched sequence).
+      const step1Model = s
+        .model({
+          id: s.string().id(),
+          req_seq: s.int().increment(),
+          opt_seq: s.int().nullable().increment(),
+        })
+        .map("delegated");
+      const c1 = createClient({ schema: { delegated: step1Model }, driver });
+      await syncLiveSchema(c1);
+
+      const row2 = await c1.delegated.create({ data: { id: "d2" } });
+      expect(row2).toEqual({ id: "d2", req_seq: 6, opt_seq: 21 });
+
+      // Step 2: Transition `req_seq` (IDENTITY owned by `ownerRole`) to `.nullable().increment()`.
+      await c1.delegated.delete({ where: { id: "d2" } });
+      const step2Model = s
+        .model({
+          id: s.string().id(),
+          req_seq: s.int().nullable().increment(),
+          opt_seq: s.int().nullable().increment(),
+        })
+        .map("delegated");
+      const c2 = createClient({ schema: { delegated: step2Model }, driver });
+      await syncLiveSchema(c2);
+
+      // Counter preserved at 7 (not 6), and both columns accept null.
+      const row3 = await c2.delegated.create({ data: { id: "d3" } });
+      expect(row3).toEqual({ id: "d3", req_seq: 7, opt_seq: 22 });
+      const rowNull = await c2.delegated.create({
+        data: { id: "d4", req_seq: null, opt_seq: null },
+      });
+      expect(rowNull).toEqual({ id: "d4", req_seq: null, opt_seq: null });
+      await expect(syncLiveSchema(c2)).resolves.toMatchObject({
+        outcome: "noop",
+      });
+
+      // Verify both sequences are owned by `ownerRole` (matching the table owner).
+      const seqOwners = await fixture.database.query<{
+        relname: string;
+        owner: string;
+      }>(
+        `SELECT c.relname, pg_catalog.pg_get_userbyid(c.relowner) AS owner
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relkind = 'S'
+         ORDER BY c.relname`,
+        [namespace]
+      );
+      expect(seqOwners.rows.length).toBe(2);
+      for (const row of seqOwners.rows) {
+        expect(row.owner).toBe(ownerRole);
+      }
+    } finally {
+      await fixture.database.exec("RESET ROLE");
+    }
+
+    // Also verify writerRole can insert into a delegated table where a non-null column gained `.increment()`.
+    await fixture.database.exec(`
+      SET LOCAL ROLE "${ownerRole}";
+      CREATE TABLE "${namespace}"."delegated_writer" (
+        "id" text PRIMARY KEY,
+        "seq" integer NOT NULL
+      );
+      GRANT INSERT, SELECT ON "${namespace}"."delegated_writer" TO "${writerRole}";
+      RESET ROLE;
+    `);
+    await fixture.database.exec(`SET ROLE "${migratorRole}"`);
+    try {
+      const delegatedBoth = {
+        delegated: s
+          .model({
+            id: s.string().id(),
+            req_seq: s.int().nullable().increment(),
+            opt_seq: s.int().nullable().increment(),
+          })
+          .map("delegated"),
+        delegatedWriter: s
+          .model({
+            id: s.string().id(),
+            seq: s.int().increment(),
+          })
+          .map("delegated_writer"),
+      };
+      await syncLiveSchema(createClient({ schema: delegatedBoth, driver }));
+    } finally {
+      await fixture.database.exec("RESET ROLE");
+    }
+
+    await fixture.database.exec(`
+      SET LOCAL ROLE "${writerRole}";
+      INSERT INTO "${namespace}"."delegated_writer" ("id") VALUES ('w1');
+      RESET ROLE;
+    `);
+    const written = await fixture.database.query<{ id: string; seq: number }>(
+      `SELECT "id", "seq" FROM "${namespace}"."delegated_writer" WHERE "id" = 'w1'`
+    );
+    expect(written.rows).toEqual([{ id: "w1", seq: 1 }]);
+  });
+
+  test("re-enabling .increment() on a former SERIAL column seeds the identity sequence and avoids column-name collisions", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_reserial_and_colnames`;
+    await fixture.database.exec(`CREATE SCHEMA "${namespace}"`);
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+
+    // 1. Create a populated SERIAL PK table (rows 1..10), disable `.increment()`,
+    //    then re-enable `.increment()`. The leftover SERIAL sequence (deptype='a')
+    //    must NOT be seeded instead of the new IDENTITY sequence (deptype='i').
+    const serialModel = s
+      .model({ id: s.int().id().increment(), label: s.string() })
+      .map("re_serial");
+    const c1 = createClient({ schema: { reSerial: serialModel }, driver });
+    await syncLiveSchema(c1);
+    for (let i = 1; i <= 10; i++) {
+      await c1.reSerial.create({ data: { label: `r${i}` } });
+    }
+
+    const disabledModel = s
+      .model({ id: s.int().id(), label: s.string() })
+      .map("re_serial");
+    const c2 = createClient({ schema: { reSerial: disabledModel }, driver });
+    await syncLiveSchema(c2);
+
+    // Re-enable `.increment()` on the former SERIAL column.
+    const c3 = createClient({ schema: { reSerial: serialModel }, driver });
+    await syncLiveSchema(c3);
+    const row11 = await c3.reSerial.create({ data: { label: "r11" } });
+    expect(row11.id).toBe(11);
+
+    // Also verify IDENTITY -> `.nullable().increment()` on a column that has a
+    // leftover owned SERIAL sequence (deptype='a') reads the IDENTITY counter (11),
+    // not the stale SERIAL counter.
+    const serialNonPk = s
+      .model({ id: s.string().id(), seq: s.int().increment() })
+      .map("re_serial_nullable");
+    const plainNonPk = s
+      .model({ id: s.string().id(), seq: s.int() })
+      .map("re_serial_nullable");
+    const nullableNonPk = s
+      .model({ id: s.string().id(), seq: s.int().nullable().increment() })
+      .map("re_serial_nullable");
+
+    const n1 = createClient({
+      schema: { reSerial: serialModel, item: serialNonPk },
+      driver,
+    });
+    await syncLiveSchema(n1);
+    await n1.item.create({ data: { id: "a" } }); // SERIAL allocates 1
+    const n2 = createClient({
+      schema: { reSerial: serialModel, item: plainNonPk },
+      driver,
+    });
+    await syncLiveSchema(n2);
+    await n2.item.create({ data: { id: "b", seq: 10 } }); // manual 10 while SERIAL sits at 1
+    const n3 = createClient({
+      schema: { reSerial: serialModel, item: serialNonPk },
+      driver,
+    });
+    await syncLiveSchema(n3);
+    const cItem = await n3.item.create({ data: { id: "c" } }); // IDENTITY allocates 11
+    expect(cItem.seq).toBe(11);
+    await n3.item.delete({ where: { id: "c" } }); // IDENTITY last_value=11 > MAX=10, SERIAL still 1
+
+    const n4 = createClient({
+      schema: { reSerial: serialModel, item: nullableNonPk },
+      driver,
+    });
+    await syncLiveSchema(n4);
+    const dItem = await n4.item.create({ data: { id: "d" } });
+    expect(dItem.seq).toBe(12);
+
+    // 2. Column names matching PL/pgSQL variable names (`next_val`, `max_val`,
+    //    `_viborm_next_val`) must never trigger ambiguous column/variable errors.
+    const colBefore = s
+      .model({
+        id: s.string().id(),
+        next_val: s.int().nullable(),
+        max_val: s.int(),
+        _viborm_next_val: s.int().nullable(),
+      })
+      .map("tricky_cols");
+    const colMid = s
+      .model({
+        id: s.string().id(),
+        next_val: s.int().nullable().increment(),
+        max_val: s.int().increment(),
+        _viborm_next_val: s.int().nullable().increment(),
+      })
+      .map("tricky_cols");
+    const colAfter = s
+      .model({
+        id: s.string().id(),
+        next_val: s.int().nullable().increment(),
+        max_val: s.int().nullable().increment(),
+        _viborm_next_val: s.int().nullable().increment(),
+      })
+      .map("tricky_cols");
+
+    const t1 = createClient({
+      schema: { reSerial: serialModel, item: nullableNonPk, tricky: colBefore },
+      driver,
+    });
+    await syncLiveSchema(t1);
+    await t1.tricky.create({
+      data: { id: "k1", next_val: 7, max_val: 30, _viborm_next_val: 40 },
+    });
+
+    const t2 = createClient({
+      schema: { reSerial: serialModel, item: nullableNonPk, tricky: colMid },
+      driver,
+    });
+    await syncLiveSchema(t2);
+    const k2 = await t2.tricky.create({ data: { id: "k2" } });
+    expect(k2).toEqual({
+      id: "k2",
+      next_val: 8,
+      max_val: 31,
+      _viborm_next_val: 41,
+    });
+    await t2.tricky.delete({ where: { id: "k2" } });
+
+    const t3 = createClient({
+      schema: { reSerial: serialModel, item: nullableNonPk, tricky: colAfter },
+      driver,
+    });
+    await syncLiveSchema(t3);
+    const k3 = await t3.tricky.create({ data: { id: "k3" } });
+    expect(k3).toEqual({
+      id: "k3",
+      next_val: 9,
+      max_val: 32,
+      _viborm_next_val: 42,
+    });
   });
 });

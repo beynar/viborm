@@ -42,8 +42,10 @@ const DIALECTS: Readonly<Record<string, RawIndexDialect>> = {
     first: "CREATE INDEX {name} ON {table} ({FIELD}(16))",
     second: "CREATE INDEX {name} ON {table} ({FIELD}(8))",
     // The column is TEXT: a raw index keys nothing, so it stays as declared.
+    // Use a supported FULLTEXT hand-made index (no prefix SUB_PART, which
+    // MySQL introspection refuses as an unsupported non-raw prefix index).
     handMade: (column) =>
-      `CREATE INDEX \`${INDEX}\` ON \`${TABLE}\` (\`${column}\`(10))`,
+      `CREATE FULLTEXT INDEX \`${INDEX}\` ON \`${TABLE}\` (\`${column}\`)`,
     drop: `DROP INDEX \`${INDEX}\` ON \`${TABLE}\``,
   },
   sqlite: {

@@ -690,12 +690,13 @@ describe("dialect physical SQL vocabulary", () => {
 
     expect(
       mysql.json.extract(sql.raw`doc`, ["items", "0", "a.b"]).values
-    ).toEqual(['$."items"[0]."a.b"']);
+    ).toEqual(['$."items"', '$."items"[0]."a.b"']);
     expect(sqlite.json.extract(sql.raw`doc`, ["items", "0"]).values).toEqual([
       '$."items"',
       "$[0]",
     ]);
     expect(postgres.json.extract(sql.raw`doc`, ["items", "0"]).values).toEqual([
+      ["items"],
       ["items", "0"],
     ]);
     expect(() => sqlite.json.extract(sql.raw`doc`, ['a"b'])).toThrow(

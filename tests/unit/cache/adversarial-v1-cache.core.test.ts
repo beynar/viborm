@@ -225,4 +225,62 @@ describe("adversarial cache boundaries", () => {
     };
     expect(probe).toBeTypeOf("function");
   });
+
+  it("skips materializing expired retained entries and refills on miss", async () => {
+    const clock = createTestClock();
+    class RetainedMemory extends ClockedMemory {
+      seedRaw<T>(
+        key: string,
+        ttl: number,
+        entry: CacheEntry<T>
+      ): Promise<void> {
+        return super.set(key, ttl, entry);
+      }
+      protected override set<T>(
+        key: string,
+        _ttl: number,
+        entry: CacheEntry<T>
+      ): Promise<void> {
+        return super.set(key, 60_000, entry);
+      }
+    }
+    const cache = new RetainedMemory(clock);
+    const scope = "viborm:cache:expired-materialize";
+    const id = stableStringify(["post", "count", {}]);
+    const storageKey = scopedKey(scope, id);
+    // Write a retained entry with a malformed payload (not a number) whose TTL will expire.
+    await cache.seedRaw(storageKey, 60_000, {
+      value: { broken: true },
+      createdAt: clock.now(),
+      ttl: 60_000,
+    });
+    clock.advance(50);
+
+    let materialized = 0;
+    const pending: Promise<unknown>[] = [];
+    const result = await cache[SERVE]({
+      revalidate: staleWhileRevalidate,
+      id,
+      codec: {
+        run: async () => 42,
+        snapshot: () => 42,
+        materialize(value: unknown): number {
+          materialized++;
+          if (typeof value !== "number") throw new Error("bad snapshot");
+          return value;
+        },
+      },
+      read: { ttlMs: 10, swr: false, bypass: false },
+      namespace: scope,
+      waitUntil: (p) => pending.push(p),
+      model: "post",
+      operation: "count",
+      origin: {},
+      database: { dialect: "sqlite", namespace: undefined, driverName: "t" },
+    });
+    await Promise.all(pending);
+    expect(result).toBe(42);
+    expect(materialized).toBe(0);
+    await cache.disconnect();
+  });
 });

@@ -75,7 +75,7 @@ const PRIMARY_KEYS_QUERY =
   "SELECT tc.TABLE_NAME, tc.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.ORDINAL_POSITION FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA AND tc.TABLE_NAME = kcu.TABLE_NAME WHERE tc.TABLE_SCHEMA = ? AND tc.CONSTRAINT_TYPE = 'PRIMARY KEY' ORDER BY tc.TABLE_NAME, kcu.ORDINAL_POSITION";
 
 const INDEXES_QUERY =
-  "SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE, INDEX_COMMENT, SEQ_IN_INDEX FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND INDEX_NAME != 'PRIMARY' ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX";
+  "SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE, INDEX_COMMENT, SEQ_IN_INDEX, SUB_PART, COLLATION, EXPRESSION FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND INDEX_NAME != 'PRIMARY' ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX";
 
 const FOREIGN_KEYS_QUERY =
   "SELECT tc.TABLE_SCHEMA, tc.TABLE_NAME, tc.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, rc.DELETE_RULE, rc.UPDATE_RULE, kcu.ORDINAL_POSITION FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA AND tc.TABLE_NAME = kcu.TABLE_NAME JOIN information_schema.REFERENTIAL_CONSTRAINTS rc ON rc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME AND rc.CONSTRAINT_SCHEMA = tc.TABLE_SCHEMA WHERE tc.CONSTRAINT_TYPE = 'FOREIGN KEY' AND (tc.TABLE_SCHEMA = ? OR kcu.REFERENCED_TABLE_SCHEMA = ?) ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION";
@@ -601,11 +601,39 @@ export async function introspect(
         }
         if (firstCol) {
           const rawIndexType = firstCol.INDEX_TYPE.toLowerCase();
-          // MySQL INFORMATION_SCHEMA reports RTREE for spatial indexes, normalize to "spatial"
+          // MySQL INFORMATION_SCHEMA reports RTREE (with SUB_PART = 32) for
+          // spatial indexes; only treat SUB_PART as a prefix index on non-spatial indexes.
+          const isSpatial =
+            rawIndexType === "spatial" || rawIndexType === "rtree";
+          const managed =
+            managedTables === undefined || managedTables.includes(tableName);
+          const hasUnsupportedShape = indexCols.some(
+            (idx) =>
+              idx.COLUMN_NAME === null ||
+              idx.EXPRESSION != null ||
+              (!isSpatial && idx.SUB_PART != null) ||
+              idx.COLLATION === "D"
+          );
+          if (hasUnsupportedShape) {
+            if (managed) {
+              throw new MigrationError(
+                `MySQL index "${indexName}" on table "${tableName}" uses an unsupported expression, prefix length, or descending key order; declare it as a raw index instead.`,
+                VibORMErrorCode.FEATURE_NOT_SUPPORTED,
+                {
+                  meta: {
+                    dialect: "mysql",
+                    table: tableName,
+                    index: indexName,
+                  },
+                }
+              );
+            }
+            continue;
+          }
           const indexType = rawIndexType === "rtree" ? "spatial" : rawIndexType;
           indexes.push({
             name: indexName,
-            columns: indexCols.map((idx) => idx.COLUMN_NAME),
+            columns: indexCols.map((idx) => idx.COLUMN_NAME!),
             unique: firstCol.NON_UNIQUE === 0,
             // MySQL uses BTREE, HASH, FULLTEXT, SPATIAL (reported as RTREE) - preserve all supported types
             type:

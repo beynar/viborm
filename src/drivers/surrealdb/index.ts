@@ -39,7 +39,10 @@ import {
   Driver,
   TransactionBoundDriver,
 } from "../driver";
-import { getExecutionExtensionChain } from "../execution-context";
+import {
+  getExecutionExtensionChain,
+  getExecutionTransactionPhases,
+} from "../execution-context";
 import type {
   DriverTransactionOptions,
   TransactionOptionSupport,
@@ -62,7 +65,79 @@ import { SurrealCall, SurrealWriter } from "./writer";
 
 /** In a text of several statements, where one's answers end: a statement may hold several of its own ahead of itself. */
 const MARKED = "viborm:|";
-const NAMED_PARAMETER = /\$p(\d+)\b/g;
+const DIGIT_CHAR = /\d/;
+const IDENT_CONT = /[A-Za-z0-9_]/;
+
+/**
+ * Offsets `$pN` bind placeholders in `statement` by `offset`, skipping quoted
+ * string literals, backtick identifiers, and SurrealQL comments so literal
+ * text like `"$p1"` is never rewritten.
+ */
+function offsetSurrealParameters(statement: string, offset: number): string {
+  if (offset === 0) return statement;
+  let out = "";
+  let i = 0;
+  const len = statement.length;
+  while (i < len) {
+    const ch = statement[i]!;
+    // Single- or double-quoted string literal, or backtick identifier.
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const start = i++;
+      while (i < len) {
+        const cur = statement[i]!;
+        if (cur === "\\" && ch !== "`") {
+          i += 2;
+          continue;
+        }
+        if (cur === ch) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += statement.slice(start, i);
+      continue;
+    }
+    // Line comments: `--`, `//`, `#`
+    if (
+      ch === "#" ||
+      (ch === "-" && statement[i + 1] === "-") ||
+      (ch === "/" && statement[i + 1] === "/")
+    ) {
+      const start = i;
+      const nl = statement.indexOf("\n", i);
+      i = nl === -1 ? len : nl + 1;
+      out += statement.slice(start, i);
+      continue;
+    }
+    // Block comment: `/* ... */`
+    if (ch === "/" && statement[i + 1] === "*") {
+      const start = i;
+      const close = statement.indexOf("*/", i + 2);
+      i = close === -1 ? len : close + 2;
+      out += statement.slice(start, i);
+      continue;
+    }
+    // Bind parameter `$p<digits>` not followed by an identifier character.
+    if (
+      ch === "$" &&
+      statement[i + 1] === "p" &&
+      DIGIT_CHAR.test(statement[i + 2] ?? "")
+    ) {
+      let end = i + 2;
+      while (end < len && DIGIT_CHAR.test(statement[end]!)) end++;
+      if (end === len || !IDENT_CONT.test(statement[end]!)) {
+        const num = Number(statement.slice(i + 2, end));
+        out += `$p${offset + num}`;
+        i = end;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
 
 /**
  * How long the first connection of a driver given a `url` may take. The SDK
@@ -390,11 +465,12 @@ export class SurrealDriver
     queries: BatchQuery[]
   ): Promise<QueryResult<T>[]> {
     const values: Record<string, unknown> = {};
+    const marker = `${MARKED}${crypto.randomUUID()}`;
     let bound = 0;
     const texts = queries.map(({ sql, params = [] }) => {
       const from = bound;
       for (const value of params) values[`p${++bound}`] = value;
-      return `${sql.replace(NAMED_PARAMETER, (_, at) => `$p${from + Number(at)}`)}; RETURN "${MARKED}";`;
+      return `${offsetSurrealParameters(sql, from)}; RETURN "${marker}";`;
     });
     const whole = !(client instanceof ReplayedTransaction);
     try {
@@ -405,11 +481,17 @@ export class SurrealDriver
       const results: QueryResult<T>[] = [];
       let last: unknown;
       for (const answer of answers) {
-        if (answer === MARKED) {
+        if (answer === marker) {
           const rows = Array.isArray(last) ? last : [];
           results.push({ rows: plain(rows) as T[], rowCount: rows.length });
         }
         last = answer;
+      }
+      if (results.length !== queries.length) {
+        throw new QueryError(
+          `SurrealDB batch returned ${results.length} results for ${queries.length} statements.`,
+          { code: VibORMErrorCode.QUERY_RESULT_INVALID }
+        );
       }
       return results;
     } catch (error) {
@@ -482,9 +564,10 @@ export class SurrealDriver
   protected async transaction<T>(
     client: Surreal | ReplayedTransaction,
     fn: (tx: ReplayedTransaction) => Promise<T>,
-    _context?: QueryExecutionContext,
+    context?: QueryExecutionContext,
     options?: DriverTransactionOptions
   ): Promise<T> {
+    const phases = getExecutionTransactionPhases(context);
     const transaction = await ReplayedTransaction.begin(
       client as Surreal,
       options?.maxWaitMs
@@ -498,7 +581,13 @@ export class SurrealDriver
     }
     try {
       await transaction.commit();
+      phases?.readyToCommit?.();
+      phases?.committed?.();
     } catch (error) {
+      // Only report uncertain durability when the provider did not prove the
+      // commit was refused (e.g. transport error); a refused commit whose
+      // replay canceled or exhausted retries never became durable.
+      if (!transaction.notCommitted) phases?.readyToCommit?.();
       throw refusal(error);
     }
     return result;

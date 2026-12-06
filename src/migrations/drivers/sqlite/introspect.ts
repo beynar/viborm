@@ -17,7 +17,10 @@ import {
   readSqliteGeoPointColumn,
   SQLITE_GEO_POINT_TYPE,
 } from "../../../adapters/databases/sqlite/storage/geo-point";
-import { skipSqlNonStructuralRegion } from "../../../adapters/databases/sqlite/storage/sql-lexing";
+import {
+  readSqliteIdentifier,
+  skipSqlNonStructuralRegion,
+} from "../../../adapters/databases/sqlite/storage/sql-lexing";
 import type { SqliteMigrationCapability } from "../../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
 import { RAW_INDEX_MARKER_PREFIX, readRawIndexMarker } from "../../raw-index";
@@ -92,7 +95,6 @@ function columnDefault(value: string | null): string | undefined {
   if (value === null) return;
   return LITERAL_DEFAULT.test(value) ? value : `(${value})`;
 }
-const AUTOINCREMENT = /\bAUTOINCREMENT\b/i;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -256,6 +258,88 @@ export function sqliteColumnNullable(
   keyIndexed: boolean
 ): boolean {
   return notnull === 0 && (pk === 0 || keyIndexed);
+}
+
+/**
+ * Recognizes table-level `PRIMARY KEY (<col> [ASC|DESC] AUTOINCREMENT)` clauses
+ * using quote- and comment-aware scanning, returning the lower-cased column name.
+ */
+function tablePrimaryKeyAutoIncrementColumn(
+  definition: string
+): string | undefined {
+  let cursor = 0;
+  const headerKeywords: string[] = [];
+  let openParen = -1;
+  while (cursor < definition.length) {
+    const skipped = skipSqlNonStructuralRegion(definition, cursor);
+    if (skipped !== cursor) {
+      cursor = skipped;
+      continue;
+    }
+    if (definition[cursor] === "(") {
+      openParen = cursor;
+      break;
+    }
+    const token = readSqliteIdentifier(definition, cursor);
+    if (token) {
+      if (!token.quoted) headerKeywords.push(token.value.toUpperCase());
+      cursor = token.end;
+      continue;
+    }
+    cursor++;
+  }
+  if (
+    openParen === -1 ||
+    headerKeywords.length < 2 ||
+    headerKeywords.at(-2) !== "PRIMARY" ||
+    headerKeywords.at(-1) !== "KEY"
+  ) {
+    return undefined;
+  }
+
+  let depth = 1;
+  cursor = openParen + 1;
+  let columnName: string | undefined;
+  let hasAutoIncrement = false;
+  while (cursor < definition.length && depth > 0) {
+    const skipped = skipSqlNonStructuralRegion(definition, cursor);
+    if (skipped !== cursor) {
+      cursor = skipped;
+      continue;
+    }
+    const ch = definition[cursor];
+    if (ch === "(") {
+      depth++;
+      cursor++;
+      continue;
+    }
+    if (ch === ")") {
+      depth--;
+      cursor++;
+      continue;
+    }
+    if (ch === "," && depth === 1) {
+      // Compound table-level primary keys cannot use AUTOINCREMENT.
+      return undefined;
+    }
+    if (depth === 1) {
+      const token = readSqliteIdentifier(definition, cursor);
+      if (token) {
+        if (columnName === undefined) {
+          columnName = token.value.toLowerCase();
+        } else if (
+          !token.quoted &&
+          token.value.toUpperCase() === "AUTOINCREMENT"
+        ) {
+          hasAutoIncrement = true;
+        }
+        cursor = token.end;
+        continue;
+      }
+    }
+    cursor++;
+  }
+  return hasAutoIncrement ? columnName : undefined;
 }
 
 export async function introspect(
@@ -437,6 +521,66 @@ export async function introspect(
     }
   }
 
+  const pkColumnsByTable = new Map<string, string[]>();
+  const registerPkColumns = (name: string, cols: readonly SqliteColumn[]) => {
+    const pkCols = cols
+      .filter((col) => int(col.pk) > 0)
+      .sort((a, b) => int(a.pk) - int(b.pk))
+      .map((col) => col.name);
+    if (pkCols.length > 0) {
+      pkColumnsByTable.set(name, pkCols);
+      const lower = name.toLowerCase();
+      if (!pkColumnsByTable.has(lower)) pkColumnsByTable.set(lower, pkCols);
+    }
+  };
+  for (const [name, cols] of columnsByTable) {
+    registerPkColumns(name, cols);
+  }
+
+  // Scoped introspection reads foreign keys for all visible tables so crossing
+  // edges are detected, while only loading full column details for managed
+  // tables. Resolve primary-key columns for any unmanaged parent referenced by
+  // a shorthand `REFERENCES parent` constraint without expanding detail scope.
+  const tableNameByLower = new Map<string, string>();
+  for (const row of tableRows) {
+    const lower = row.name.toLowerCase();
+    if (!tableNameByLower.has(lower)) tableNameByLower.set(lower, row.name);
+  }
+  const extraPkTableNames = new Set<string>();
+  for (const fkList of fksByTable.values()) {
+    for (const fk of fkList) {
+      if (fk.to !== null && fk.to !== undefined) continue;
+      if (
+        pkColumnsByTable.has(fk.table) ||
+        pkColumnsByTable.has(fk.table.toLowerCase())
+      ) {
+        continue;
+      }
+      const actualName = tableNameByLower.get(fk.table.toLowerCase());
+      if (actualName) extraPkTableNames.add(actualName);
+    }
+  }
+  if (extraPkTableNames.size > 0) {
+    const extraScope = buildTableScope([...extraPkTableNames]);
+    const extraPkResult = await executeRaw<SqliteColumn & { _tbl: string }>(
+      `SELECT m.name AS _tbl, c.cid, c.name, c.type, c."notnull", c.dflt_value, c.pk FROM sqlite_master m JOIN pragma_table_info(m.name) c ${extraScope.where} AND c.pk > 0 ORDER BY m.name, c.pk`,
+      extraScope.params
+    );
+    const extraByTable = new Map<string, SqliteColumn[]>();
+    for (const row of extraPkResult.rows) {
+      if (!extraPkTableNames.has(row._tbl)) continue;
+      let list = extraByTable.get(row._tbl);
+      if (!list) {
+        list = [];
+        extraByTable.set(row._tbl, list);
+      }
+      list.push(row);
+    }
+    for (const [name, cols] of extraByTable) {
+      registerPkColumns(name, cols);
+    }
+  }
+
   for (const tableRow of tableRows) {
     const tableName = tableRow.name;
 
@@ -467,7 +611,16 @@ export async function introspect(
       );
 
     const tableSql = tableRow.sql;
-    const hasAutoincrement = AUTOINCREMENT.test(tableSql ?? "");
+    const autoIncrementColumns = new Set<string>();
+    for (const definition of definitions) {
+      if (definition.columnName !== undefined) {
+        if (sqliteDefinitionKeywords(definition.text).includes("AUTOINCREMENT"))
+          autoIncrementColumns.add(definition.columnName.toLowerCase());
+      } else {
+        const pkAutoInc = tablePrimaryKeyAutoIncrementColumn(definition.text);
+        if (pkAutoInc !== undefined) autoIncrementColumns.add(pkAutoInc);
+      }
+    }
     const tableCols = columnsByTable.get(tableName) ?? [];
     const tableIndexes = indexesByTable.get(tableName) ?? [];
     const keyIndexed = tableIndexes.some(({ origin }) => origin === "pk");
@@ -496,7 +649,8 @@ export async function introspect(
           : `${type}${sqliteEnumCheckSuffix(tableSql, col.name) ?? ""}`,
         nullable,
         default: columnDefault(col.dflt_value),
-        autoIncrement: pk === 1 && hasAutoincrement,
+        autoIncrement:
+          pk === 1 && autoIncrementColumns.has(col.name.toLowerCase()),
         // The declared domain, recovered from the reserved CHECK constraint
         // the driver wrote. Nothing else on this dialect carries it: the type
         // is `INTEGER` (or `TEXT`) at every precision and scale, and the
@@ -630,11 +784,31 @@ export async function introspect(
       const sorted = fkCols.sort((a, b) => int(a.seq) - int(b.seq));
       const first = sorted[0];
       if (first) {
+        const refPk =
+          pkColumnsByTable.get(first.table) ??
+          pkColumnsByTable.get(first.table.toLowerCase());
+        const referencedColumns = sorted.map((f, index) => {
+          if (f.to !== null && f.to !== undefined) return f.to;
+          const resolved = refPk?.[index];
+          if (!resolved) {
+            throw new MigrationError(
+              `Foreign key "${tableName}_fk_${id}" references "${first.table}" without explicit columns, but "${first.table}" has no matching primary key column.`,
+              VibORMErrorCode.MIGRATION_INVALID_STATE,
+              {
+                meta: {
+                  table: tableName,
+                  referencedTable: first.table,
+                },
+              }
+            );
+          }
+          return resolved;
+        });
         foreignKeys.push({
           name: `${tableName}_fk_${id}`,
           columns: sorted.map((f) => f.from),
           referencedTable: first.table,
-          referencedColumns: sorted.map((f) => f.to),
+          referencedColumns,
           onDelete: mapReferentialAction(first.on_delete),
           onUpdate: mapReferentialAction(first.on_update),
         });

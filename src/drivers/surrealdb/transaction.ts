@@ -67,6 +67,8 @@ interface Statement {
   values: Record<string, unknown>;
   /** Absent when it failed, having perhaps written part of its change. */
   answer?: unknown;
+  /** True when the provider rejected this statement so replay skips it while rollbackTo still restarts. */
+  failed?: true;
 }
 
 /**
@@ -125,6 +127,7 @@ export class ReplayedTransaction {
   #ended = false;
   readonly #log: Statement[] = [];
   #conflicted = false;
+  #notCommitted = false;
 
   private constructor(client: Surreal, slots: Slots, open: SurrealTransaction) {
     this.#client = client;
@@ -171,6 +174,11 @@ export class ReplayedTransaction {
     return this.#conflicted;
   }
 
+  /** True when commit proved the provider refused the transaction without committing. */
+  get notCommitted(): boolean {
+    return this.#notCommitted;
+  }
+
   /** How far this transaction has come, to {@link rollbackTo} later. */
   get mark(): number {
     return this.#log.length;
@@ -178,11 +186,20 @@ export class ReplayedTransaction {
 
   async query<R>(text: string, values: Record<string, unknown>): Promise<R> {
     const statement: Statement = { text, values };
-    // In the order they were sent, whichever answers first.
-    this.#log.push(statement);
     await this.#reserveSequences(statement);
-    statement.answer = await this.#open.query(statement.text, statement.values);
-    return statement.answer as R;
+    // Keep failed entries in the log so `rollbackTo` knows a partial write may
+    // have dirtied the native transaction, while `#replay` skips them.
+    this.#log.push(statement);
+    try {
+      statement.answer = await this.#open.query(
+        statement.text,
+        statement.values
+      );
+      return statement.answer as R;
+    } catch (error) {
+      statement.failed = true;
+      throw error;
+    }
   }
 
   /**
@@ -219,6 +236,7 @@ export class ReplayedTransaction {
     await this.#open.cancel().catch(() => undefined);
     this.#open = await this.#client.beginTransaction();
     for (const statement of this.#log) {
+      if (statement.failed) continue;
       const answer = await this.#open.query(statement.text, statement.values);
       if (asText(answer) !== asText(statement.answer)) {
         this.#conflicted = true;
@@ -233,11 +251,17 @@ export class ReplayedTransaction {
   async commit(): Promise<void> {
     try {
       for (let attempt = 1; ; attempt++) {
+        this.#notCommitted = false;
         try {
           await this.#open.commit();
           return;
         } catch (error) {
-          if (!isConflict(error) || attempt === COMMITS) throw error;
+          if (isConflict(error)) {
+            this.#notCommitted = true;
+            if (attempt === COMMITS) throw error;
+          } else {
+            throw error;
+          }
         }
         await backOff(attempt);
         await this.#replay();

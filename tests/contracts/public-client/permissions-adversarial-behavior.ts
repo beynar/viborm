@@ -384,5 +384,78 @@ export function runPermissionsAdversarialBehavior(substrate: {
         (await base.document.findUnique({ where: { id: "alice-a" } }))?.title
       ).toBe("original");
     });
+
+    test("nested to-one upsert refuses when the existing row is readable but not updatable", async () => {
+      // Reuse the prepared `document` -> `organization` to-one relation so
+      // shared-database substrates (such as D1) do not need a second schema.
+      // Case 1: row-level update rule denies updating existing organization "a".
+      const rowPolicy = permissions({
+        actor: v.object({ id: v.string() }),
+        models: {
+          document: { "read, update": {} },
+          organization: {
+            read: {},
+            create: {},
+            update: { id: "writable-org" },
+          },
+        },
+      });
+      const rowDb = base.$extends(rowPolicy).$as({ id: "alice" });
+      await expect(
+        rowDb.document.update({
+          where: { id: "alice-a" },
+          data: {
+            organization: {
+              upsert: {
+                create: { id: "c-new" },
+                update: { id: "a-changed" },
+              },
+            },
+          },
+        })
+      ).rejects.toThrow();
+      expect(await base.organization.count()).toBe(2);
+      expect(
+        await base.document.findUnique({
+          where: { id: "alice-a" },
+          include: { organization: true },
+        })
+      ).toMatchObject({
+        id: "alice-a",
+        organizationId: "a",
+        organization: { id: "a" },
+      });
+
+      // Case 2: field-level update rule denies writing `id` on existing organization "a".
+      const fieldPolicy = permissions({
+        actor: v.object({ id: v.string() }),
+        models: {
+          document: { "read, update": {} },
+          organization: {
+            read: {},
+            create: {},
+            update: { fields: { id: { id: "writable-org" } } },
+          },
+        },
+      });
+      const fieldDb = base.$extends(fieldPolicy).$as({ id: "alice" });
+      await expect(
+        fieldDb.document.update({
+          where: { id: "alice-a" },
+          data: {
+            organization: {
+              upsert: {
+                create: { id: "c-new2" },
+                update: { id: "a-changed" },
+              },
+            },
+          },
+        })
+      ).rejects.toThrow();
+      expect(await base.organization.count()).toBe(2);
+      expect(
+        await base.organization.findUnique({ where: { id: "a" } })
+      ).toEqual({ id: "a" });
+    });
   });
 }

@@ -243,7 +243,9 @@ export function decodeValue(column: SnowflakeColumn, value: unknown): unknown {
       throw malformed("BOOLEAN", value);
     case "date": {
       if (!INTEGER.test(value)) throw malformed("DATE", value);
-      return isoDate(new Date(Number(value) * 86_400_000));
+      const date = new Date(Number(value) * 86_400_000);
+      if (Number.isNaN(date.getTime())) throw malformed("DATE", value);
+      return isoDate(date);
     }
     case "time":
       return isoLocal(nanoseconds(value, "TIME"), "TIME", value).slice(11);

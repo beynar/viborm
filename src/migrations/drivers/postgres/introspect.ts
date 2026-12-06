@@ -132,7 +132,7 @@ const BASE_TYPMOD =
 const BASE_TYPNAME = "COALESCE(bt.typname,t.typname)";
 const BASE_TYPSCHEMA = "COALESCE(btn.nspname,tn.nspname)";
 
-export const COLUMNS_SOURCE = `SELECT c.relname::text AS table_name,a.attname::text AS column_name,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' THEN 'numeric' ELSE ${BASE_TYPNAME}::text END AS data_type,${BASE_TYPSCHEMA}::text AS udt_schema,${BASE_TYPNAME}::text AS udt_name,CASE WHEN a.attnotnull OR (t.typtype='d' AND t.typnotnull) THEN 'NO' ELSE 'YES' END AS is_nullable,CASE WHEN a.attgenerated='' THEN pg_catalog.pg_get_expr(ad.adbin,ad.adrelid) END AS column_default,a.attgenerated AS generated_kind,CASE WHEN (${BASE_TYPMOD})>4 AND ${BASE_TYPNAME} IN ('bpchar','varchar') AND ${BASE_TYPSCHEMA}='pg_catalog' THEN (${BASE_TYPMOD})-4 END AS character_maximum_length,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN (((${BASE_TYPMOD})-4)>>16)&65535 END AS numeric_precision,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN CASE WHEN (((${BASE_TYPMOD})-4)&65535)>=32768 THEN (((${BASE_TYPMOD})-4)&65535)-65536 ELSE ((${BASE_TYPMOD})-4)&65535 END END AS numeric_scale,pg_catalog.format_type(a.atttypid,a.atttypmod) AS formatted_type,e.extname AS type_extension,en.nspname AS type_extension_schema,a.attnum AS ordinal_position FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid=t.typnamespace LEFT JOIN pg_catalog.pg_type bt ON t.typtype='d' AND bt.oid=t.typbasetype LEFT JOIN pg_catalog.pg_namespace btn ON btn.oid=bt.typnamespace LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid=c.oid AND ad.adnum=a.attnum AND a.atthasdef LEFT JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_type'::regclass AND d.objid=CASE WHEN t.typcategory='A' THEN t.typelem ELSE t.oid END AND d.deptype='e' LEFT JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid LEFT JOIN pg_catalog.pg_namespace en ON en.oid=e.extnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p') ${notExtensionTable("c")}`;
+export const COLUMNS_SOURCE = `SELECT c.relname::text AS table_name,a.attname::text AS column_name,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' THEN 'numeric' ELSE ${BASE_TYPNAME}::text END AS data_type,${BASE_TYPSCHEMA}::text AS udt_schema,${BASE_TYPNAME}::text AS udt_name,CASE WHEN a.attnotnull OR (t.typtype='d' AND t.typnotnull) THEN 'NO' ELSE 'YES' END AS is_nullable,CASE WHEN a.attgenerated='' THEN pg_catalog.pg_get_expr(ad.adbin,ad.adrelid) END AS column_default,a.attgenerated AS generated_kind,a.attidentity AS identity_kind,CASE WHEN (${BASE_TYPMOD})>4 AND ${BASE_TYPNAME} IN ('bpchar','varchar') AND ${BASE_TYPSCHEMA}='pg_catalog' THEN (${BASE_TYPMOD})-4 END AS character_maximum_length,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN (((${BASE_TYPMOD})-4)>>16)&65535 END AS numeric_precision,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN CASE WHEN (((${BASE_TYPMOD})-4)&65535)>=32768 THEN (((${BASE_TYPMOD})-4)&65535)-65536 ELSE ((${BASE_TYPMOD})-4)&65535 END END AS numeric_scale,pg_catalog.format_type(a.atttypid,a.atttypmod) AS formatted_type,e.extname AS type_extension,en.nspname AS type_extension_schema,a.attnum AS ordinal_position FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid=t.typnamespace LEFT JOIN pg_catalog.pg_type bt ON t.typtype='d' AND bt.oid=t.typbasetype LEFT JOIN pg_catalog.pg_namespace btn ON btn.oid=bt.typnamespace LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid=c.oid AND ad.adnum=a.attnum AND a.atthasdef LEFT JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_type'::regclass AND d.objid=CASE WHEN t.typcategory='A' THEN t.typelem ELSE t.oid END AND d.deptype='e' LEFT JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid LEFT JOIN pg_catalog.pg_namespace en ON en.oid=e.extnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p') ${notExtensionTable("c")}`;
 
 const keyConstraintSource = (kind: "p" | "u") =>
   `SELECT c.relname::text AS table_name,k.conname::text AS constraint_name,a.attname::text AS column_name,o.ordinality::int AS ordinal_position FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid=k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN LATERAL unnest(k.conkey) WITH ORDINALITY AS o(attnum,ordinality) ON TRUE JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=o.attnum WHERE n.nspname=$1 AND c.relkind IN ('r','p') AND k.contype='${kind}'`;
@@ -192,7 +192,7 @@ const BUNDLE_ENTRIES: readonly (readonly [string, string])[] = [
     "columns",
     jsonBundle(
       "c",
-      "table_name,column_name,data_type,udt_schema,udt_name,is_nullable,column_default,generated_kind,character_maximum_length,numeric_precision,numeric_scale,formatted_type,type_extension,type_extension_schema",
+      "table_name,column_name,data_type,udt_schema,udt_name,is_nullable,column_default,generated_kind,identity_kind,character_maximum_length,numeric_precision,numeric_scale,formatted_type,type_extension,type_extension_schema",
       "c.table_name,c.ordinal_position",
       COLUMNS_SOURCE
     ),
@@ -510,11 +510,17 @@ function requireDecimalDomain(
   );
 }
 
-function isAutoIncrement(columnDefault: string | null): boolean {
-  if (!columnDefault) return false;
+const PG_SERIAL_UDT_TYPES = new Set(["int2", "int4", "int8"]);
+const PG_NEXTVAL_DEFAULT = /^nextval\('(?:[^']|'')+'::regclass\)$/;
+
+function isAutoIncrement(
+  col: Pick<PgColumn, "udt_name" | "column_default" | "identity_kind">
+): boolean {
+  if (col.identity_kind === "a" || col.identity_kind === "d") return true;
+  if (!col.column_default) return false;
   return (
-    columnDefault.includes("nextval(") ||
-    columnDefault.includes("_seq'::regclass)")
+    PG_SERIAL_UDT_TYPES.has(col.udt_name) &&
+    PG_NEXTVAL_DEFAULT.test(col.column_default.trim())
   );
 }
 
@@ -583,7 +589,7 @@ function cleanDefault(
   if (!columnDefault) return undefined;
 
   // Skip auto-increment defaults
-  if (isAutoIncrement(columnDefault)) return undefined;
+  if (isAutoIncrement(col)) return undefined;
 
   // Clean up type casting (e.g., 'value'::text -> 'value')
   const withoutEnumCast = stripManagedEnumCast(
@@ -879,7 +885,7 @@ function assemblePostgresSnapshot(
           : col.udt_name,
       nullable: col.is_nullable === "YES",
       default: selected ? cleanDefault(col, scope, managedEnums) : undefined,
-      autoIncrement: isAutoIncrement(col.column_default),
+      autoIncrement: isAutoIncrement(col),
       decimal: selected ? readDecimalDomain(col) : undefined,
     }));
 

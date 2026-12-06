@@ -321,7 +321,10 @@ function detached(value: unknown): unknown {
   if (value === null || typeof value !== "object") return value;
   if (value instanceof Date) return new Date(value.getTime());
   if (Array.isArray(value)) return value.map(detached);
-  if (value instanceof Uint8Array) return value.slice();
+  if (value instanceof Uint8Array)
+    return typeof Buffer !== "undefined" && Buffer.isBuffer(value)
+      ? Buffer.from(value)
+      : value.slice();
   if (Object.getPrototypeOf(value) !== Object.prototype) return value;
   const copy: Row = {};
   // A plain object: its prototype was checked above.

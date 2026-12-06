@@ -88,6 +88,7 @@ import {
   createSubqueries,
   escapeLikeLiteral,
   identitySql,
+  JSON_PATH_ARRAY_INDEX,
   pipeConcat,
 } from "../../shared/standard-sql";
 import { arrayLiteralText } from "./array-literal";
@@ -385,6 +386,29 @@ const PG_AGGREGATES: DatabaseAdapter["aggregates"] = {
   decimalSumOperandPrecision: createDecimalSumOperandPrecision(1000),
 };
 
+const PG_NEGATIVE_ARRAY_INDEX = /^-\d+$/;
+
+function pgJsonPathGuards(column: Sql, path: string[]): Sql | undefined {
+  const guards: Sql[] = [];
+  for (let i = 0; i < path.length; i++) {
+    const segment = path[i]!;
+    const isArrayIndex = JSON_PATH_ARRAY_INDEX.test(segment);
+    const isNegativeIndex =
+      !isArrayIndex && PG_NEGATIVE_ARRAY_INDEX.test(segment);
+    if (!(isArrayIndex || isNegativeIndex)) continue;
+    const parent =
+      i === 0
+        ? sql`(${column})::jsonb`
+        : sql`(${column})::jsonb#>${path.slice(0, i)}::text[]`;
+    guards.push(
+      isArrayIndex
+        ? sql`jsonb_typeof(${parent}) = 'array'`
+        : sql`jsonb_typeof(${parent}) = 'object'`
+    );
+  }
+  return guards.length > 0 ? sql.join(guards, " AND ") : undefined;
+}
+
 const PG_JSON: DatabaseAdapter["json"] = {
   equals: (left: Sql, right: Sql): Sql =>
     sql`(${left})::jsonb = (${right})::jsonb`,
@@ -396,10 +420,16 @@ const PG_JSON: DatabaseAdapter["json"] = {
   emptyArray: (): Sql => sql.raw`'[]'::json`,
   agg: (expr: Sql): Sql => sql`COALESCE(json_agg(${expr}), '[]'::json)`,
   objectFromColumns: postgresJsonObject,
-  extract: (column: Sql, path: string[]): Sql =>
-    sql`(${column})::jsonb#>${path}::text[]`,
-  extractText: (column: Sql, path: string[]): Sql =>
-    sql`(${column})::jsonb#>>${path}::text[]`,
+  extract: (column: Sql, path: string[]): Sql => {
+    const raw = sql`(${column})::jsonb#>${path}::text[]`;
+    const guard = pgJsonPathGuards(column, path);
+    return guard ? sql`(CASE WHEN ${guard} THEN ${raw} END)` : raw;
+  },
+  extractText: (column: Sql, path: string[]): Sql => {
+    const raw = sql`(${column})::jsonb#>>${path}::text[]`;
+    const guard = pgJsonPathGuards(column, path);
+    return guard ? sql`(CASE WHEN ${guard} THEN ${raw} END)` : raw;
+  },
   numberAtPath(column: Sql, path: string[]): Sql {
     return sql`(CASE WHEN jsonb_typeof(${this.extract(column, path)}) = 'number' THEN (${this.extractText(column, path)})::double precision END)`;
   },
@@ -411,7 +441,8 @@ const PG_JSON: DatabaseAdapter["json"] = {
   },
   contains: (target: Sql, value: Sql): Sql =>
     sql`(${target})::jsonb @> ${value}`,
-  lastElement: (target: Sql): Sql => sql`(${target})::jsonb -> -1`,
+  lastElement: (target: Sql): Sql =>
+    sql`(CASE WHEN jsonb_typeof((${target})::jsonb) = 'array' THEN (${target})::jsonb -> -1 END)`,
   value: (v: unknown): Sql => sql`${JsonParameter.from(v)}`,
 };
 

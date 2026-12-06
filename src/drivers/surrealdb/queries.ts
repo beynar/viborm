@@ -27,7 +27,7 @@ import type { Arguments, Input } from "@query-engine/raptor3/shared/schema";
 import type { Membership } from "@query-engine/raptor3/shared/storage";
 import { viewFacts } from "@schema/view/facts";
 import { Sql, sql } from "@sql";
-import { SurrealReadBackend } from "./read-backend";
+import { SurrealReadBackend, surrealName } from "./read-backend";
 
 type AnyModel = Parameters<Queries["select"]>[0];
 
@@ -162,7 +162,7 @@ export class SurrealQueries extends Queries {
     const low = this.lowering;
     return {
       dialect,
-      table: () => sql.raw(model["~"].names.sql!),
+      table: () => surrealName(model["~"].names.sql!),
       column: (field) => low.physical(model, field),
       value: (field, value) => low.value(model, field, value),
       name: (...path) => sql.raw(path.join(".")),
@@ -205,7 +205,7 @@ export class SurrealQueries extends Queries {
     const where = selector.predicate
       ? sql`WHERE ${this.lowering.predicate(selector.predicate, true)} `
       : sql.raw("");
-    return sql`(SELECT VALUE ${this.lowering.physical(model, field)} FROM ${sql.raw(model["~"].names.sql!)} ${where}LIMIT 1)[0]`;
+    return sql`(SELECT VALUE ${this.lowering.physical(model, field)} FROM ${surrealName(model["~"].names.sql!)} ${where}LIMIT 1)[0]`;
   }
 
   /** Rows a write named, by key, in the order it named them: a list reads so. */
