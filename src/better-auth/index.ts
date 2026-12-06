@@ -153,23 +153,13 @@ const isJsonSetEnvelope = (value: unknown): boolean =>
   Object.hasOwn(value, "set") &&
   Object.keys(value).length === 1;
 
-function wrapJsonWriteData(
-  data: Row,
-  jsonColumns: ReadonlySet<string>,
-  nonNullableJsonColumns: ReadonlySet<string>
-): Row {
+function wrapJsonWriteData(data: Row, jsonColumns: ReadonlySet<string>): Row {
   if (jsonColumns.size === 0) return data;
   let wrapped: Row | undefined;
   for (const key of Object.keys(data)) {
     if (!jsonColumns.has(key)) continue;
     const value = data[key];
-    if (
-      nonNullableJsonColumns.has(key) &&
-      (value === null || value === DbNull)
-    ) {
-      wrapped ??= { ...data };
-      wrapped[key] = JsonNull;
-    } else if (isJsonSetEnvelope(value)) {
+    if (isJsonSetEnvelope(value)) {
       wrapped ??= { ...data };
       wrapped[key] = { set: value };
     }
@@ -192,14 +182,12 @@ function collectModelKeySets(model: AnyModel): {
   readonly addressableUnique: ReadonlySet<string>;
   readonly textFoldable: ReadonlySet<string>;
   readonly jsonColumns: ReadonlySet<string>;
-  readonly nonNullableJsonColumns: ReadonlySet<string>;
 } {
   const catalog = getModelKeyCatalog(model);
   const uniqueColumns = new Set<string>();
   const addressableUnique = new Set<string>();
   const textFoldable = new Set<string>();
   const jsonColumns = new Set<string>();
-  const nonNullableJsonColumns = new Set<string>();
   // Unconditional single-column unique keys: addressable keys plus total unique
   // indexes only (partial unique indexes are excluded by the key catalog).
   for (const fields of catalog.referenceableKeys) {
@@ -223,9 +211,6 @@ function collectModelKeySets(model: AnyModel): {
     const state = scalar["~"].state;
     if (state.type === "json" && !state.array) {
       jsonColumns.add(field);
-      if (!state.nullable) {
-        nonNullableJsonColumns.add(field);
-      }
     }
   }
   return {
@@ -233,7 +218,6 @@ function collectModelKeySets(model: AnyModel): {
     addressableUnique,
     textFoldable,
     jsonColumns,
-    nonNullableJsonColumns,
   };
 }
 
@@ -329,7 +313,6 @@ interface ModelMeta {
   readonly uniqueColumns: ReadonlySet<string>;
   readonly addressableUnique: ReadonlySet<string>;
   readonly jsonColumns: ReadonlySet<string>;
-  readonly nonNullableJsonColumns: ReadonlySet<string>;
   readonly fullRow: Selection;
   readonly joins: Map<string, ResolvedJoin | null>;
 }
@@ -388,13 +371,8 @@ const createOperations =
           )
           .map(([field, attribute]) => attribute.fieldName ?? field)
       );
-      const {
-        uniqueColumns,
-        addressableUnique,
-        textFoldable,
-        jsonColumns,
-        nonNullableJsonColumns,
-      } = collectModelKeySets(client.$schema[model]!);
+      const { uniqueColumns, addressableUnique, textFoldable, jsonColumns } =
+        collectModelKeySets(client.$schema[model]!);
       cached = {
         model,
         modelKey,
@@ -406,7 +384,6 @@ const createOperations =
         uniqueColumns,
         addressableUnique,
         jsonColumns,
-        nonNullableJsonColumns,
         fullRow: columns(modelKey, ["id", ...Object.keys(baFields)]),
         joins: new Map(),
       };
@@ -521,11 +498,7 @@ const createOperations =
       create: async <T>({ model, data }: AdapterArgs<"create">) => {
         const meta = metaOf(model);
         return (await meta.delegate.create({
-          data: wrapJsonWriteData(
-            data,
-            meta.jsonColumns,
-            meta.nonNullableJsonColumns
-          ),
+          data: wrapJsonWriteData(data, meta.jsonColumns),
           ...namedArg("create", meta),
         })) as T;
       },
@@ -621,11 +594,7 @@ const createOperations =
         update,
       }: AdapterArgs<"update">) => {
         const meta = metaOf(model);
-        const data = wrapJsonWriteData(
-          update as Row,
-          meta.jsonColumns,
-          meta.nonNullableJsonColumns
-        );
+        const data = wrapJsonWriteData(update as Row, meta.jsonColumns);
         const [updated] = await meta.delegate.updateMany({
           where: convertWhere(conditions, meta.whereFacts),
           data,
@@ -641,11 +610,7 @@ const createOperations =
 
       updateMany: async ({ model, where: conditions, update }) => {
         const meta = metaOf(model);
-        const data = wrapJsonWriteData(
-          update,
-          meta.jsonColumns,
-          meta.nonNullableJsonColumns
-        );
+        const data = wrapJsonWriteData(update, meta.jsonColumns);
         return (
           await meta.delegate.updateMany({
             where: convertWhere(conditions, meta.whereFacts),
@@ -702,13 +667,7 @@ const createOperations =
           { increment: delta },
         ]);
         const data: Row = {
-          ...(set
-            ? wrapJsonWriteData(
-                set,
-                meta.jsonColumns,
-                meta.nonNullableJsonColumns
-              )
-            : undefined),
+          ...(set ? wrapJsonWriteData(set, meta.jsonColumns) : undefined),
           ...Object.fromEntries(deltas),
         };
         const [updated] = await meta.delegate.updateMany({
