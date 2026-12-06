@@ -80,7 +80,12 @@ const benchmarks = [
     </p>
   </div>
 
-  <div class="mt-10 overflow-x-auto rounded-blume border border-border">
+  <div
+    aria-label="End-to-end performance comparison"
+    class="mt-10 overflow-x-auto rounded-blume border border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+    role="region"
+    tabindex="0"
+  >
     <table class="w-full min-w-[40rem] border-collapse text-left">
       <caption class="sr-only">
         End-to-end PostgreSQL 18 median query latency comparing VibORM 1.17.1,
