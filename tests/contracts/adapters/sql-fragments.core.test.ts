@@ -48,6 +48,15 @@ describe("SQL fragment contracts", () => {
     expect(query.toStatement(":n")).toBe("a = :1 AND b = :2");
     expect(query.toStatement()).toBe("a = ? AND b = ?");
     expect(query.toStatement()).toBe("a = ? AND b = ?");
+
+    const wide = sql`VALUES (${1}, ${2}, ${3}, ${4}, ${5}, ${6}, ${7}, ${8}, ${9})`;
+    expect(wide.toStatement("$n")).toBe(
+      "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+    );
+    expect(wide.toStatement(":n")).toBe(
+      "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9)"
+    );
+    expect(wide.toStatement()).toBe("VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
   });
 
   test("shares a placeholder-free statement across every convention", () => {

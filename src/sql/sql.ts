@@ -91,10 +91,7 @@ export class Sql {
     return fragment.projection ?? Sql.project(fragment);
   }
 
-  /**
-   * The flat strings and values of `fragment`'s raw tree, read in one pass
-   * over the raw fragments, so a nested Sql is never flattened itself.
-   */
+  /** Depth-first walk over a fragment's raw tree, appending flat strings and values. */
   private static projectWalk(
     rawStrings: readonly string[],
     rawValues: readonly RawValue[],
@@ -125,6 +122,10 @@ export class Sql {
     return acc;
   }
 
+  /**
+   * The flat strings and values of `fragment`'s raw tree, read in one pass
+   * over the raw fragments, so a nested Sql is never flattened itself.
+   */
   private static project(fragment: Sql): SqlProjection {
     const strings: string[] = [];
     const values: Value[] = [];
