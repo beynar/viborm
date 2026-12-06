@@ -1010,6 +1010,41 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       );
     }
 
+    const droppingAutoIncrement =
+      Boolean(from.autoIncrement) && !to.autoIncrement;
+    const becomingNullableAutoIncrement =
+      Boolean(from.autoIncrement) &&
+      Boolean(to.autoIncrement) &&
+      !from.nullable &&
+      to.nullable;
+
+    const nullableAutoIncSeq = (): { seq: string; seqLiteral: string } => {
+      const seqHash = domainHash(
+        HASH_DOMAIN.plan,
+        new TextEncoder().encode(`${tableName}\0${columnName}`)
+      ).slice(0, 16);
+      const seq = pgQualify(this, `viborm_seq_${seqHash}`);
+      return { seq, seqLiteral: this.escapeValue(seq) };
+    };
+
+    // Drop any existing IDENTITY generator before type, nullability, or default
+    // changes (PostgreSQL forbids DROP NOT NULL, SET DEFAULT, or incompatible
+    // type casts on an active identity column). When retaining auto-increment on
+    // a newly nullable column, seed a collision-safe sequence from the greater
+    // of MAX(col) and the existing sequence counter before dropping identity.
+    let transitionSeq: { seq: string; seqLiteral: string } | undefined;
+    if (droppingAutoIncrement) {
+      statements.push(`${alter} DROP IDENTITY IF EXISTS`);
+    } else if (becomingNullableAutoIncrement) {
+      transitionSeq = nullableAutoIncSeq();
+      const preservedSeed = `GREATEST(COALESCE((SELECT MAX(${col}) FROM ${table}), 0), COALESCE(pg_sequence_last_value(pg_get_serial_sequence(${this.escapeValue(table)}, ${this.escapeValue(columnName)})::regclass), 0), 0) + 1`;
+      statements.push(
+        `CREATE SEQUENCE IF NOT EXISTS ${transitionSeq.seq}`,
+        `SELECT setval(${transitionSeq.seqLiteral}, ${preservedSeed}, false)`,
+        `${alter} DROP IDENTITY IF EXISTS`
+      );
+    }
+
     if (from.type !== to.type) {
       if (from.default !== undefined) statements.push(`${alter} DROP DEFAULT`);
       const newType = pgRenderTypeToken(this, to.type, context);
@@ -1031,12 +1066,6 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       statements.push(`${alter} ${to.nullable ? "DROP" : "SET"} NOT NULL`);
     }
 
-    const droppingAutoIncrement =
-      Boolean(from.autoIncrement) && !to.autoIncrement;
-    if (droppingAutoIncrement) {
-      statements.push(`${alter} DROP IDENTITY IF EXISTS`);
-    }
-
     if (
       from.default !== to.default ||
       (from.type !== to.type && from.default !== undefined)
@@ -1048,18 +1077,18 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       );
     }
 
-    if (Boolean(from.autoIncrement) !== Boolean(to.autoIncrement)) {
+    if (transitionSeq) {
+      statements.push(
+        `ALTER SEQUENCE ${transitionSeq.seq} OWNED BY ${table}.${col}`,
+        `${alter} SET DEFAULT nextval(${transitionSeq.seqLiteral}::regclass)`
+      );
+    } else if (Boolean(from.autoIncrement) !== Boolean(to.autoIncrement)) {
       if (to.autoIncrement) {
         const nextSeed = `GREATEST(COALESCE((SELECT MAX(${col}) FROM ${table}), 0), 0) + 1`;
         if (to.nullable) {
-          const seqHash = domainHash(
-            HASH_DOMAIN.plan,
-            new TextEncoder().encode(`${tableName}\0${columnName}`)
-          ).slice(0, 16);
-          const seq = pgQualify(this, `viborm_seq_${seqHash}`);
-          const seqLiteral = this.escapeValue(seq);
+          const { seq, seqLiteral } = nullableAutoIncSeq();
           statements.push(
-            `CREATE SEQUENCE ${seq}`,
+            `CREATE SEQUENCE IF NOT EXISTS ${seq}`,
             `ALTER SEQUENCE ${seq} OWNED BY ${table}.${col}`,
             `SELECT setval(${seqLiteral}, ${nextSeed}, false)`,
             `${alter} SET DEFAULT nextval(${seqLiteral}::regclass)`

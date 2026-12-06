@@ -464,7 +464,8 @@ describe("SQLite3 vibormAdapter targeted contracts", () => {
         count: 2,
       });
 
-      // Non-nullable JSON `null` writes (`create` and `updateMany`) store JsonNull (`null`).
+      // Non-nullable JSON `null` (`JsonNull`) must match `eq: null` and be excluded by `ne: null`
+      // across reads, updates, and deletes (including updateMany writes of null).
       const createdNull = await jsonAdapter.create<{
         id: string;
         meta: unknown;
@@ -477,22 +478,39 @@ describe("SQLite3 vibormAdapter targeted contracts", () => {
       expect(
         await jsonAdapter.findOne<{ id: string; meta: unknown }>({
           model: "jsonItem",
-          where: [{ field: "id", value: createdNull.id }],
+          where: [{ field: "meta", value: null }],
         })
       ).toMatchObject({ id: createdNull.id, meta: null });
       expect(
+        (
+          await jsonAdapter.findMany<{ id: string }>({
+            model: "jsonItem",
+            where: [{ field: "meta", operator: "ne", value: null }],
+          })
+        ).map((row) => row.id)
+      ).toEqual([createdSet.id]);
+      expect(
         await jsonAdapter.updateMany({
           model: "jsonItem",
-          where: [{ field: "id", value: createdSet.id }],
-          update: { meta: null },
+          where: [{ field: "meta", value: null }],
+          update: { count: 12 },
+        })
+      ).toBe(1);
+      // Bulk delete with `ne: null` must NOT remove the JsonNull record.
+      expect(
+        await jsonAdapter.deleteMany({
+          model: "jsonItem",
+          where: [{ field: "meta", operator: "ne", value: null }],
         })
       ).toBe(1);
       expect(
-        await jsonAdapter.findOne<{ id: string; meta: unknown }>({
-          model: "jsonItem",
-          where: [{ field: "id", value: createdSet.id }],
-        })
-      ).toMatchObject({ id: createdSet.id, meta: null });
+        await jsonAdapter.findOne<{ id: string; meta: unknown; count: number }>(
+          {
+            model: "jsonItem",
+            where: [{ field: "id", value: createdNull.id }],
+          }
+        )
+      ).toMatchObject({ id: createdNull.id, meta: null, count: 12 });
     } finally {
       await jsonDb.$disconnect();
       jsonSqlite.close();

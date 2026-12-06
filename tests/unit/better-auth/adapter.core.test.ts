@@ -366,12 +366,17 @@ describe("vibormAdapter core behavior", () => {
     });
     expect(driver.sent[0]!.sql).toContain("IS NULL");
 
+    // Filtering a required (non-nullable) JSON column against null matches JsonNull
+    // so reads/updates/deletes align with what writes store (never folding ne: null to TRUE).
     driver.sent.length = 0;
     await adapter.count({
       model: "profile",
       where: [{ field: "requiredMeta", value: null }],
     });
-    expect(driver.sent[0]!.sql).toContain("FALSE");
+    expect(driver.sent[0]!.sql).not.toContain("FALSE");
+    expect(driver.sent[0]!.params).toContainEqual(
+      expect.objectContaining({ json: "null" })
+    );
   });
 
   test("omits mode: insensitive on enum columns while preserving it on plain text columns", async () => {

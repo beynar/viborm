@@ -7,6 +7,7 @@
  * one transaction of (`executeDispatchGroup`), run again the same way.
  */
 
+import { createClient } from "@client/client";
 import { bindExecutionTransactionPhases } from "@drivers/execution-context";
 import { SurrealDriver } from "@drivers/surrealdb";
 import { surrealName } from "@drivers/surrealdb/read-backend";
@@ -17,6 +18,7 @@ import {
   executeExactSql,
 } from "@migrations/execute-dispatch";
 import { SqlAssembly } from "@migrations/sql-assembly";
+import { s } from "@schema";
 import type { Surreal } from "surrealdb";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -393,5 +395,31 @@ describe("SurrealDB Round 2 adversarial regressions", () => {
     expect(surrealName("order-items").toStatement()).toBe("`order-items`");
     expect(surrealName("first-name").toStatement()).toBe("`first-name`");
     expect(surrealName("users").toStatement()).toBe("users");
+  });
+
+  it("deeply nested JSON path filters stay linear in SQL size and bound parameters", async () => {
+    const sent: { text: string; values: Record<string, unknown> }[] = [];
+    const client = {
+      query(text: string, values: Record<string, unknown>) {
+        sent.push({ text, values });
+        return Promise.resolve([[]]);
+      },
+    } as unknown as Surreal;
+    const item = s.model({
+      id: s.string().id(),
+      meta: s.json(),
+    });
+    const db = createClient({
+      schema: { item },
+      driver: new SurrealDriver({ client }),
+    });
+    const path = Array.from({ length: 16 }, (_, i) => `k${i}`);
+    await db.item.findMany({
+      where: { meta: { path, equals: "leaf" } },
+    });
+    expect(sent).toHaveLength(1);
+    // 16 path keys + 1 comparison value = 17 parameters (linear, never 2^16 - 1).
+    expect(Object.keys(sent[0]!.values)).toHaveLength(17);
+    expect(sent[0]!.text.length).toBeLessThan(2048);
   });
 });

@@ -1,7 +1,11 @@
 import { createClient } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { createMigrationClient } from "@migrations";
+import { CONTROL_TABLES } from "@migrations/control-types";
 import { getMigrationDriver } from "@migrations/drivers";
+import { postgresCatalogDigest } from "@migrations/drivers/postgres/catalog-digest";
+import { introspectManaged } from "@migrations/introspect-managed";
+import { fingerprintLive } from "@migrations/push-fingerprint";
 import type { ResolveChange } from "@migrations/types";
 import { s } from "@schema";
 import { PG } from "@schema/scalars/native-types";
@@ -503,5 +507,125 @@ describe("adversarial PostgreSQL round trip", () => {
     expect(checks.rows.map((r) => r.conname)).toEqual([
       "active_orders_status_chk",
     ]);
+  });
+
+  test("identity columns match catalogDigest/proveLive and transition cleanly to nullable or nullable+increment", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_identity_nullable`;
+    await fixture.database.exec(`CREATE SCHEMA "${namespace}"`);
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+    const migrationDriver = getMigrationDriver(driver);
+
+    const v1 = {
+      ticket: s
+        .model({
+          id: s.string().id(),
+          seq: s.int(),
+        })
+        .map("ticket"),
+    };
+    const v2 = {
+      ticket: s
+        .model({
+          id: s.string().id(),
+          seq: s.int().increment(),
+        })
+        .map("ticket"),
+    };
+    const v3NullableInc = {
+      ticket: s
+        .model({
+          id: s.string().id(),
+          seq: s.int().nullable().increment(),
+        })
+        .map("ticket"),
+    };
+    const v4NullablePlain = {
+      ticket: s
+        .model({
+          id: s.string().id(),
+          seq: s.int().nullable(),
+        })
+        .map("ticket"),
+    };
+
+    const c1 = createClient({ schema: v1, driver });
+    await syncLiveSchema(c1);
+    await c1.ticket.create({ data: { id: "t1", seq: 10 } });
+
+    // v1 -> v2: add identity generator to existing non-null non-PK column.
+    const c2 = createClient({ schema: v2, driver });
+    await syncLiveSchema(c2);
+    const created2 = await c2.ticket.create({ data: { id: "t2" } });
+    expect(created2.seq).toBe(11);
+    // Delete the highest row so counter (11) > MAX(seq) (10).
+    await c2.ticket.delete({ where: { id: "t2" } });
+
+    // Catalog digest MUST match full introspection fingerprint (so proveLive agrees!).
+    const introspected = await introspectManaged(driver, migrationDriver);
+    const fullFp = await fingerprintLive(introspected, migrationDriver, driver);
+    const digestFp = await postgresCatalogDigest(
+      driver,
+      migrationDriver,
+      CONTROL_TABLES
+    );
+    expect(digestFp).toBe(fullFp);
+    expect(await migrationDriver.catalogDigest?.(driver, CONTROL_TABLES)).toBe(
+      fullFp
+    );
+
+    // v2 -> v3: change identity column to `.nullable().increment()` preserving counter (next = 12).
+    const c3 = createClient({ schema: v3NullableInc, driver });
+    await syncLiveSchema(c3);
+    const created3 = await c3.ticket.create({ data: { id: "t3" } });
+    expect(created3.seq).toBe(12);
+    const createdNull = await c3.ticket.create({
+      data: { id: "t4", seq: null },
+    });
+    expect(createdNull.seq).toBeNull();
+    await expect(syncLiveSchema(c3)).resolves.toMatchObject({
+      outcome: "noop",
+    });
+
+    // Also test direct identity -> `.nullable()` (dropping both identity and NOT NULL in one step).
+    const ticket2Plain = s
+      .model({ id: s.string().id(), seq: s.int() })
+      .map("ticket2");
+    const ticket2Inc = s
+      .model({ id: s.string().id(), seq: s.int().increment() })
+      .map("ticket2");
+    const ticket2Nullable = s
+      .model({ id: s.string().id(), seq: s.int().nullable() })
+      .map("ticket2");
+    await syncLiveSchema(
+      createClient({
+        schema: { ticket: v3NullableInc.ticket, ticket2: ticket2Plain },
+        driver,
+      })
+    );
+    await syncLiveSchema(
+      createClient({
+        schema: { ticket: v3NullableInc.ticket, ticket2: ticket2Inc },
+        driver,
+      })
+    );
+    const v4b = createClient({
+      schema: { ticket: v3NullableInc.ticket, ticket2: ticket2Nullable },
+      driver,
+    });
+    await syncLiveSchema(v4b);
+    await expect(syncLiveSchema(v4b)).resolves.toMatchObject({
+      outcome: "noop",
+    });
+
+    // And v3 -> v4 on original ticket table.
+    const c4 = createClient({
+      schema: { ticket: v4NullablePlain.ticket, ticket2: ticket2Nullable },
+      driver,
+    });
+    await syncLiveSchema(c4);
+    await expect(syncLiveSchema(c4)).resolves.toMatchObject({
+      outcome: "noop",
+    });
   });
 });

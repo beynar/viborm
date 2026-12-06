@@ -756,7 +756,7 @@ const BASE_FACTORY_CONFIG = {
   customTransformInput: ({ data, fieldAttributes }) => {
     if (fieldAttributes.type !== "json") return data;
     if (data === null) {
-      return DbNull;
+      return isNullable(fieldAttributes) ? DbNull : JsonNull;
     }
     return data;
   },

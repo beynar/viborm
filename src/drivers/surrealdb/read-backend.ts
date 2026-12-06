@@ -234,11 +234,28 @@ function recordKey(model: AnyModel, field: string, value: Sql): Sql {
     : keyCast(model, field, value);
 }
 
-/** One step of a JSON path: whole numbers index arrays only; other keys read objects only. */
-function jsonStep(at: Sql, step: string): Sql {
-  return INDEX.test(step)
-    ? sql`(IF type::is_array(${at}) { array::at(${at}, ${sql.raw(String(Number(step)))}) } ELSE { NONE })`
-    : sql`(IF type::is_object(${at}) { ${at}[${step}] } ELSE { NONE })`;
+/**
+ * Walks a JSON path linearly via block-scoped LET bindings: whole-number steps
+ * index arrays only, other steps read object keys only, and each intermediate
+ * value is evaluated once (O(steps) SQL size and parameters).
+ */
+function buildJsonPathLets(
+  column: Sql,
+  steps: readonly string[]
+): { readonly lets: Sql[]; readonly at: Sql } {
+  if (steps.length === 0) return { lets: [], at: column };
+  const lets: Sql[] = [sql`LET $j0 = ${column};`];
+  for (let i = 0; i < steps.length; i++) {
+    const prev = sql.raw(`$j${i}`);
+    const next = sql.raw(`$j${i + 1}`);
+    const step = steps[i]!;
+    lets.push(
+      INDEX.test(step)
+        ? sql`LET ${next} = IF type::is_array(${prev}) { array::at(${prev}, ${sql.raw(String(Number(step)))}) } ELSE { NONE };`
+        : sql`LET ${next} = IF type::is_object(${prev}) { ${prev}[${step}] } ELSE { NONE };`
+    );
+  }
+  return { lets, at: sql.raw(`$j${steps.length}`) };
 }
 
 const sameValue = (_key: string, value: unknown) =>
@@ -3299,12 +3316,14 @@ export class SurrealReadBackend implements ReadBackend {
   ): Sql {
     const { target, operator, value, insensitive } = predicate;
     const steps = target.kind === "column" ? (target.path ?? []) : [];
-    const at = steps.reduce(jsonStep, column);
+    const { lets, at } = buildJsonPathLets(column, steps);
+    const wrap = (body: Sql): Sql =>
+      lets.length === 0 ? body : sql`({ ${sql.join(lets, " ")} ${body} })`;
     const answer = (test: Sql, reads: Sql = at) =>
-      positive ? test : sql`(${reads} != NONE AND !(${test}))`;
+      wrap(positive ? test : sql`(${reads} != NONE AND !(${test}))`);
     // A value this operator cannot compare answers neither it nor its negation.
     const typed = (guard: Sql, test: Sql) =>
-      sql`(${guard} AND ${positive ? test : sql`!(${test})`})`;
+      wrap(sql`(${guard} AND ${positive ? test : sql`!(${test})`})`);
     const text = (fn: string) => {
       const fold = (member: Sql) =>
         insensitive ? sql`string::lowercase(${member})` : member;
