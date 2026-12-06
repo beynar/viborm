@@ -18,11 +18,11 @@ PostgreSQL 18 performance comparison table to the documentation homepage.
   `#compileScalar`, pre-allocated output arrays in `decodeProjection` and
   `#compileCollection`, and added a 4×-unrolled CSP/Edge-safe tuple builder
   preserving prototype-pollution guards and Rule 5 ownership/copy semantics.
-  Cuts pure-JS mock-pool decoding overhead on 1,000 rows by ~32%.
 - **Faster DateTime physical codec (#225).** Replaced `digitsAt` loops and
-  `Date.UTC` calls in `datetime-physical-codec.ts` with `twoDigitsAt`, a UTC
-  `+00`/`Z` fast path, a `day > 28` calendar guard, and Howard Hinnant's
-  integer `daysFromCivil` calculation.
+  `Date.UTC` calls with `twoDigitsAt`, a PostgreSQL `+00` UTC suffix shortcut,
+  and a shared `civilDateTimeToDate` helper in `datetime-values.ts` using
+  Howard Hinnant's integer `daysFromCivil` calculation with a `day <= 28`
+  calendar shortcut.
 - **Lower per-query `Sql` projection and `pg` OID-check allocations (#225).**
   Hoisted `Sql.projectWalk`, fast-pathed `toStatement` for short templates
   (`<= 8` parts), and replaced per-column array allocation in `pg`'s
@@ -30,7 +30,7 @@ PostgreSQL 18 performance comparison table to the documentation homepage.
 
 ### Documentation
 
-- **Homepage end-to-end performance comparison (#226).** Added an accessible
+- **Homepage end-to-end performance comparison (#226).** Added a semantic
   PostgreSQL 18 end-to-end benchmark table comparing VibORM (default and
   `namedStatements: true`), Drizzle 0.45, Prisma 7.9, and Raw `pg` across six
   workloads.

@@ -16,11 +16,7 @@
  */
 
 import { isBigInt, isNumber } from "../value-guards";
-import {
-  isDateTimeClock,
-  isDateTimeInstant,
-  isGregorianCalendarDate,
-} from "./datetime-values";
+import { civilDateTimeToDate, isDateTimeInstant } from "./datetime-values";
 
 /**
  * The three physical spellings a datetime column can hold.
@@ -121,19 +117,20 @@ export function decodePhysicalDateTime(
 const TIMESTAMP_TEXT =
   /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:(Z)|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)?(?: (BC))?$/;
 
-/** Two ASCII decimal digits at `[at, at + 2)`, or -1 when either is not a digit. */
+/** Two ASCII decimal digits at `[at, at + 2)`, or -1 when out of range or non-digit. */
 function twoDigitsAt(value: string, at: number): number {
   const tens = value.charCodeAt(at) - 48;
   const ones = value.charCodeAt(at + 1) - 48;
-  return tens < 0 || tens > 9 || ones < 0 || ones > 9 ? -1 : tens * 10 + ones;
+  return tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9
+    ? tens * 10 + ones
+    : -1;
 }
 
 /**
  * Standard provider timestamps (`YYYY-MM-DD[T ]HH:MM:SS[.ffffff][Z|[+-]HH[:MM[:SS]]]`)
- * read by character without regex or throwaway `Date` allocations: `false` for
- * `BC` eras, years below 100 (which `Date.UTC` would read as 19xx), or any
- * spelling outside this grammar. The general grammar reads both; the domain
- * rules are the same.
+ * read by character without regex allocations: `false` for `BC` eras or any
+ * spelling outside this grammar. Both paths delegate calendar, clock, and epoch
+ * bounds to {@link civilDateTimeToDate}.
  */
 function decodeFastTimestamp(value: string): Date | undefined | false {
   const len = value.length;
@@ -155,14 +152,7 @@ function decodeFastTimestamp(value: string): Date | undefined | false {
   const hour = twoDigitsAt(value, 11);
   const minute = twoDigitsAt(value, 14);
   const second = twoDigitsAt(value, 17);
-  if (
-    year < 100 ||
-    month < 0 ||
-    day < 0 ||
-    hour < 0 ||
-    minute < 0 ||
-    second < 0
-  )
+  if (year < 0 || month < 0 || day < 0 || hour < 0 || minute < 0 || second < 0)
     return false;
   let pos = 19;
   let millisecond = 0;
@@ -223,29 +213,16 @@ function decodeFastTimestamp(value: string): Date | undefined | false {
       return false;
     }
   }
-  if (
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    (day > 28 && !isGregorianCalendarDate(year, month, day)) ||
-    hour > 23 ||
-    minute > 59 ||
-    second > 59
-  )
-    return undefined;
-  // Howard Hinnant's proleptic-Gregorian days-from-civil formula (exact for year >= 100).
-  const adjYear = month <= 2 ? year - 1 : year;
-  const era = Math.floor(adjYear / 400);
-  const yoe = adjYear - era * 400;
-  const doy =
-    Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
-  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
-  const epoch =
-    (era * 146_097 + doe - 719_468) * MILLISECONDS_PER_DAY +
-    (hour * 3600 + minute * 60 + second) * 1000 +
-    millisecond -
-    offsetMs;
-  return isDateTimeInstant(epoch) ? new Date(epoch) : undefined;
+  return civilDateTimeToDate(
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    millisecond,
+    offsetMs
+  );
 }
 
 /** The provider timestamp grammar; the domain rules are the codec's. */
@@ -264,28 +241,20 @@ export function decodeProviderTimestamp(value: string): Date | undefined {
   const offsetHour = num(10);
   const offsetMinute = num(11);
   const offsetSecond = num(12);
-  if (
-    !(
-      isGregorianCalendarDate(year, month, day) &&
-      isDateTimeClock(hour, minute, second)
-    ) ||
-    offsetHour > 23 ||
-    offsetMinute > 59 ||
-    offsetSecond > 59
-  )
+  if (offsetHour > 23 || offsetMinute > 59 || offsetSecond > 59)
     return undefined;
-  const parsed = new Date(0);
-  // setUTCFullYear keeps years 0..99 literal; Date.UTC reinterprets them as 1900..1999.
-  parsed.setUTCFullYear(year, month - 1, day);
-  parsed.setUTCHours(
+  const millisecond = Number((match[7] ?? "").padEnd(3, "0").slice(0, 3));
+  const offset = (offsetHour * 3600 + offsetMinute * 60 + offsetSecond) * 1000;
+  return civilDateTimeToDate(
+    year,
+    month,
+    day,
     hour,
     minute,
     second,
-    Number((match[7] ?? "").padEnd(3, "0").slice(0, 3))
+    millisecond,
+    match[9] === "-" ? -offset : offset
   );
-  const offset = (offsetHour * 3600 + offsetMinute * 60 + offsetSecond) * 1000;
-  const epoch = parsed.getTime() - (match[9] === "-" ? -offset : offset);
-  return isDateTimeInstant(epoch) ? new Date(epoch) : undefined;
 }
 
 /** MySQL DATETIME stores the admitted instant as a naive UTC wall clock. */

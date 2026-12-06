@@ -47,6 +47,8 @@ describe("datetime physical codec", () => {
     "2024-02-29 05:00:00+00:00:60",
     "0000-01-01 00:00:00+01",
     "9999-12-31 23:59:59-01",
+    "2024-01-15T10:30:00Zx",
+    "2024-01-15T10:30:00+05:30x",
   ])("refuses a provider timestamp outside the DateTime domain: %s", (input) => {
     expect(decodeProviderTimestamp(input)).toBeUndefined();
   });
@@ -90,6 +92,7 @@ describe("datetime physical codec", () => {
     ["2024-01-15T10:30:00.123+01:00", "2024-01-15T09:30:00.123Z"],
     ["2024-01-15T10:30:00.123-0130", "2024-01-15T12:00:00.123Z"],
     ["2024-01-15T10:30:00.123", "2024-01-15T10:30:00.123Z"],
+    ["2024-06-01T00:00:00.000+00", "2024-06-01T00:00:00.000Z"],
     ["0050-06-01T00:00:00.000+00", "0050-06-01T00:00:00.000Z"],
   ])("a near-canonical spelling %s still takes the general grammar", (input, expected) => {
     expect(decodeProviderTimestamp(input)?.toISOString()).toBe(expected);

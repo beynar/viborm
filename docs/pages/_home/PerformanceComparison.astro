@@ -4,64 +4,64 @@ import Icon from "blume/components/Icon.astro";
 const benchmarks = [
   {
     api: "findUnique({ where: { id } })",
-    drizzle: "79 µs",
+    drizzle: "75 µs",
     icon: "search",
     name: "Point lookup (1 row)",
-    prisma: "86 µs",
-    raw: "51 µs",
-    viborm: "66 µs",
-    vibormNamed: "55 µs",
+    prisma: "84 µs",
+    raw: "49 µs",
+    viborm: "64 µs",
+    vibormNamed: "53 µs",
   },
   {
     api: "findMany({ where, orderBy, take: 20 })",
-    drizzle: "115 µs",
+    drizzle: "109 µs",
     icon: "list-filter",
     name: "Filtered page (20 rows)",
-    prisma: "126 µs",
-    raw: "83 µs",
-    viborm: "99 µs",
-    vibormNamed: "94 µs",
+    prisma: "121 µs",
+    raw: "78 µs",
+    viborm: "98 µs",
+    vibormNamed: "88 µs",
   },
   {
     api: "include: { posts: { orderBy } }",
-    drizzle: "1.15 ms",
+    drizzle: "854 µs",
     icon: "network",
     name: "1:N relation (20 users + 100 posts)",
-    prisma: "1.10 ms",
-    raw: "336 µs",
-    viborm: "339 µs",
-    vibormNamed: "310 µs",
+    prisma: "782 µs",
+    raw: "325 µs",
+    viborm: "326 µs",
+    vibormNamed: "300 µs",
   },
   {
     api: "include: { author: { include: { posts } } }",
-    drizzle: "18.09 ms",
+    drizzle: "19.30 ms",
     icon: "git-branch",
     name: "2-level nested relation (20 posts)",
-    prisma: "1.45 ms",
-    raw: "1.13 ms",
-    viborm: "658 µs",
-    vibormNamed: "623 µs",
+    prisma: "1.17 ms",
+    raw: "1.25 ms",
+    viborm: "693 µs",
+    vibormNamed: "614 µs",
   },
   {
     api: "findMany({ orderBy: { id: 'asc' } })",
-    drizzle: "1.70 ms",
+    drizzle: "1.03 ms",
     icon: "table-2",
     name: "Large collection (1,000 rows)",
-    prisma: "2.03 ms",
-    raw: "854 µs",
-    viborm: "1.13 ms",
-    vibormNamed: "1.25 ms",
+    prisma: "1.54 ms",
+    raw: "842 µs",
+    viborm: "1.09 ms",
+    vibormNamed: "977 µs",
   },
   {
     api: "create({ data: { ..., posts: { create } } })",
-    drizzle: "434 µs",
+    drizzle: "421 µs",
     drizzleNote: "manual tx",
     icon: "file-stack",
     name: "Nested write (1 user + 3 posts)",
-    prisma: "604 µs",
-    raw: "247 µs",
-    viborm: "563 µs",
-    vibormNamed: "495 µs",
+    prisma: "564 µs",
+    raw: "266 µs",
+    viborm: "527 µs",
+    vibormNamed: "479 µs",
   },
 ];
 ---
@@ -73,69 +73,79 @@ const benchmarks = [
       Prisma-level ergonomics. Raw-SQL-class latency.
     </h2>
     <p class="mx-auto mt-5 max-w-xl text-balance text-muted-foreground leading-relaxed">
-      Every relation tree compiles to one SQL statement with positional JSON
+      Every relation query compiles to one SQL statement with positional JSON
       arrays and compiled result decoders—measured end-to-end on PostgreSQL 18
       over the same <code class="font-mono text-foreground text-xs">pg</code>
       pool.
     </p>
   </div>
 
-  <div class="mt-10 overflow-hidden rounded-blume border border-border">
-    <div aria-hidden="true" class="hidden grid-cols-[1.5fr_0.9fr_0.9fr_0.9fr_0.9fr_0.8fr] border-border border-b bg-muted/40 px-5 py-3 font-medium text-muted-foreground text-xs uppercase tracking-wider lg:grid">
-      <span>Workload</span>
-      <span class="text-right text-accent">VibORM 1.17</span>
-      <span class="text-right text-accent">VibORM named</span>
-      <span class="text-right">Drizzle 0.45</span>
-      <span class="text-right">Prisma 7.9</span>
-      <span class="text-right">Raw pg</span>
-    </div>
-    {
-      benchmarks.map((row) => (
-        <article class="grid grid-cols-2 gap-x-3 gap-y-3 border-border border-b p-4 last:border-b-0 sm:grid-cols-5 lg:grid-cols-[1.5fr_0.9fr_0.9fr_0.9fr_0.9fr_0.8fr] lg:items-center lg:gap-4 lg:p-5">
-          <div class="col-span-2 sm:col-span-5 lg:col-span-1">
-            <div class="flex items-center gap-3">
-              <span class="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-accent lg:size-9">
-                <Icon name={row.icon} size={16} />
-              </span>
-              <div class="min-w-0">
-                <h3 class="font-medium text-sm lg:text-base">{row.name}</h3>
-                <code class="block truncate font-mono text-muted-foreground text-[11px] lg:text-xs">{row.api}</code>
-              </div>
-            </div>
-          </div>
-          <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-accent uppercase tracking-wide lg:sr-only">VibORM 1.17</span>
-            <code class="font-mono font-semibold text-accent text-xs tabular-nums lg:text-[13px]">{row.viborm}</code>
-          </div>
-          <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-accent uppercase tracking-wide lg:sr-only">VibORM named</span>
-            <code class="font-mono font-semibold text-accent text-xs tabular-nums lg:text-[13px]">{row.vibormNamed}</code>
-          </div>
-          <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-muted-foreground uppercase tracking-wide lg:sr-only">Drizzle 0.45</span>
-            <code class="font-mono text-xs tabular-nums lg:text-[13px]">{row.drizzle}</code>
-            {row.drizzleNote && (
-              <span class="block text-[10px] text-muted-foreground">{row.drizzleNote}</span>
-            )}
-          </div>
-          <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-muted-foreground uppercase tracking-wide lg:sr-only">Prisma 7.9</span>
-            <code class="font-mono text-xs tabular-nums lg:text-[13px]">{row.prisma}</code>
-          </div>
-          <div class="min-w-0 lg:text-right">
-            <span class="mb-0.5 block text-[10px] text-muted-foreground uppercase tracking-wide lg:sr-only">Raw pg</span>
-            <code class="font-mono text-muted-foreground text-xs tabular-nums lg:text-[13px]">{row.raw}</code>
-          </div>
-        </article>
-      ))
-    }
+  <div
+    aria-label="End-to-end performance comparison"
+    class="mt-10 overflow-x-auto rounded-blume border border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+    role="region"
+    tabindex="0"
+  >
+    <table class="w-full min-w-[40rem] border-collapse text-left">
+      <caption class="sr-only">
+        End-to-end PostgreSQL 18 median query latency comparing VibORM 1.17.1,
+        VibORM named statements, Drizzle 0.45, Prisma 7.9, and Raw pg
+      </caption>
+      <thead>
+        <tr class="border-border border-b bg-muted/40 font-medium text-muted-foreground text-xs uppercase tracking-wider">
+          <th class="px-5 py-3 font-medium" scope="col">Workload</th>
+          <th class="px-4 py-3 text-right font-medium text-accent" scope="col">VibORM 1.17.1</th>
+          <th class="px-4 py-3 text-right font-medium text-accent" scope="col">VibORM named</th>
+          <th class="px-4 py-3 text-right font-medium" scope="col">Drizzle 0.45</th>
+          <th class="px-4 py-3 text-right font-medium" scope="col">Prisma 7.9</th>
+          <th class="px-5 py-3 text-right font-medium" scope="col">Raw pg</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-border">
+        {
+          benchmarks.map((row) => (
+            <tr>
+              <th class="px-5 py-4 font-normal" scope="row">
+                <div class="flex items-center gap-3">
+                  <span class="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-accent lg:size-9">
+                    <Icon name={row.icon} size={16} />
+                  </span>
+                  <div class="min-w-0">
+                    <div class="font-medium text-sm lg:text-base">{row.name}</div>
+                    <code class="block break-words font-mono text-muted-foreground text-[11px] lg:text-xs" title={row.api}>{row.api}</code>
+                  </div>
+                </div>
+              </th>
+              <td class="whitespace-nowrap px-4 py-4 text-right">
+                <code class="font-mono font-semibold text-accent text-xs tabular-nums lg:text-[13px]">{row.viborm}</code>
+              </td>
+              <td class="whitespace-nowrap px-4 py-4 text-right">
+                <code class="font-mono font-semibold text-accent text-xs tabular-nums lg:text-[13px]">{row.vibormNamed}</code>
+              </td>
+              <td class="whitespace-nowrap px-4 py-4 text-right">
+                <code class="font-mono text-xs tabular-nums lg:text-[13px]">{row.drizzle}</code>
+                {row.drizzleNote && (
+                  <span class="block text-[10px] text-muted-foreground">{row.drizzleNote}</span>
+                )}
+              </td>
+              <td class="whitespace-nowrap px-4 py-4 text-right">
+                <code class="font-mono text-xs tabular-nums lg:text-[13px]">{row.prisma}</code>
+              </td>
+              <td class="whitespace-nowrap px-5 py-4 text-right">
+                <code class="font-mono text-muted-foreground text-xs tabular-nums lg:text-[13px]">{row.raw}</code>
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
   </div>
 
   <p class="mt-5 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-center text-muted-foreground text-xs sm:text-sm">
     <Icon class="shrink-0 text-accent" name="gauge" size={16} />
     <span>
-      Median latency on local PostgreSQL 18 (1,000 users, 5,000 posts, identical
-      canonical SHA-256 outputs, 3 alternating isolated rounds over
+      Median latency on local PostgreSQL 18 (1,000 users, 5,000 indexed posts,
+      identical canonical SHA-256 outputs, 5 alternating isolated rounds over
       <code class="font-mono text-xs">pg@8.22</code>).
     </span>
     <a class="font-medium text-accent underline-offset-4 hover:underline" href="/docs/internals/performance">
