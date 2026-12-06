@@ -252,7 +252,7 @@ describe("adversarial cache boundaries", () => {
     await cache.seedRaw(storageKey, 60_000, {
       value: { broken: true },
       createdAt: clock.now(),
-      version: 1,
+      ttl: 60_000,
     });
     clock.advance(50);
 

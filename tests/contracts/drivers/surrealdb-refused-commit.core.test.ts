@@ -281,7 +281,112 @@ describe("SurrealDB Round 2 adversarial regressions", () => {
       }
     );
     await driver._transaction(async () => "done", undefined, context);
-    expect(events).toEqual(["readyToCommit", "commit", "committed"]);
+    expect(events).toEqual(["commit", "readyToCommit", "committed"]);
+  });
+
+  it("ReplayedTransaction rollbackTo restarts the native transaction after a failed partial write", async () => {
+    let begins = 0;
+    let cancels = 0;
+    const replayed: string[] = [];
+    const makeTx = () => {
+      const id = ++begins;
+      return {
+        query(text: string) {
+          replayed.push(`${id}:${text}`);
+          if (text.startsWith("INSERT IGNORE")) {
+            return Promise.reject(new Error("partial row failure"));
+          }
+          return Promise.resolve([[{ ok: 1 }]]);
+        },
+        commit: () => Promise.resolve(),
+        cancel: () => {
+          cancels += 1;
+          return Promise.resolve();
+        },
+      };
+    };
+    const client = {
+      beginTransaction: () => Promise.resolve(makeTx()),
+    } as unknown as Surreal;
+    const tx = await ReplayedTransaction.begin(client);
+    await tx.query("INSERT OUTER", {});
+    const mark = tx.mark;
+    await expect(
+      tx.query("INSERT IGNORE INTO item [$p1, $p2]", {})
+    ).rejects.toThrow("partial row failure");
+    await tx.rollbackTo(mark);
+    expect(cancels).toBe(1);
+    expect(begins).toBe(2);
+    expect(replayed).toEqual([
+      "1:INSERT OUTER",
+      "1:INSERT IGNORE INTO item [$p1, $p2]",
+      "2:INSERT OUTER",
+    ]);
+    await tx.commit();
+  });
+
+  it("SurrealDriver.transaction withholds readyToCommit when commit conflict cancels replay, but reports it on transport error", async () => {
+    const events: string[] = [];
+    let attempt = 0;
+    const conflictClient = {
+      beginTransaction: () => {
+        const txAttempt = ++attempt;
+        return Promise.resolve({
+          query: () =>
+            Promise.resolve(
+              txAttempt === 1 ? [[{ value: "v1" }]] : [[{ value: "v2" }]]
+            ),
+          commit: () => Promise.reject(new Error(CONFLICT)),
+          cancel: () => Promise.resolve(),
+        });
+      },
+    } as unknown as Surreal;
+    waits();
+    const conflictDriver = new SurrealDriver({ client: conflictClient });
+    const conflictCtx = bindExecutionTransactionPhases(
+      { operation: "transaction" },
+      {
+        readyToCommit: () => events.push("readyToCommit"),
+        committed: () => events.push("committed"),
+      }
+    );
+    await expect(
+      conflictDriver._transaction(
+        async (tx) => {
+          await tx.query("SELECT * FROM item", {});
+        },
+        undefined,
+        conflictCtx
+      )
+    ).rejects.toBeInstanceOf(TransactionError);
+    expect(events).toEqual([]);
+
+    // Transport failure on commit leaves durability uncertain -> readyToCommit fires.
+    const transportEvents: string[] = [];
+    const transportClient = {
+      beginTransaction: () =>
+        Promise.resolve({
+          query: () => Promise.resolve([]),
+          commit: () => Promise.reject(new Error("ECONNRESET")),
+          cancel: () => Promise.resolve(),
+        }),
+    } as unknown as Surreal;
+    const transportDriver = new SurrealDriver({ client: transportClient });
+    const transportCtx = bindExecutionTransactionPhases(
+      { operation: "transaction" },
+      {
+        readyToCommit: () => transportEvents.push("readyToCommit"),
+        committed: () => transportEvents.push("committed"),
+      }
+    );
+    await expect(
+      transportDriver._transaction(
+        async () => undefined,
+        undefined,
+        transportCtx
+      )
+    ).rejects.toThrow();
+    expect(transportEvents).toEqual(["readyToCommit"]);
   });
 
   it("surrealName quotes hyphenated mapped identifiers and leaves plain identifiers unquoted", () => {

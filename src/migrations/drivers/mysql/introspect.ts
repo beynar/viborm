@@ -600,13 +600,18 @@ export async function introspect(
           continue;
         }
         if (firstCol) {
+          const rawIndexType = firstCol.INDEX_TYPE.toLowerCase();
+          // MySQL INFORMATION_SCHEMA reports RTREE (with SUB_PART = 32) for
+          // spatial indexes; only treat SUB_PART as a prefix index on non-spatial indexes.
+          const isSpatial =
+            rawIndexType === "spatial" || rawIndexType === "rtree";
           const managed =
             managedTables === undefined || managedTables.includes(tableName);
           const hasUnsupportedShape = indexCols.some(
             (idx) =>
               idx.COLUMN_NAME === null ||
               idx.EXPRESSION != null ||
-              idx.SUB_PART != null ||
+              (!isSpatial && idx.SUB_PART != null) ||
               idx.COLLATION === "D"
           );
           if (hasUnsupportedShape) {
@@ -625,8 +630,6 @@ export async function introspect(
             }
             continue;
           }
-          const rawIndexType = firstCol.INDEX_TYPE.toLowerCase();
-          // MySQL INFORMATION_SCHEMA reports RTREE for spatial indexes, normalize to "spatial"
           const indexType = rawIndexType === "rtree" ? "spatial" : rawIndexType;
           indexes.push({
             name: indexName,

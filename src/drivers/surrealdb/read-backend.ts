@@ -50,8 +50,8 @@ type VariantJunctionMember = Extract<
 >["members"][number];
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
-/** What a path reads as an array index, as PostgreSQL's `#>` does: `01` and `-1` too. */
-const INDEX = /^-?\d{1,9}$/;
+/** Non-negative integer path segment: indexes JSON arrays only, never objects. */
+const INDEX = /^\d{1,9}$/;
 const QUOTABLE = /^[^`]+$/;
 /**
  * How many rows a filter's body reads ahead of a page before it stops: past this,
@@ -234,11 +234,11 @@ function recordKey(model: AnyModel, field: string, value: Sql): Sql {
     : keyCast(model, field, value);
 }
 
-/** One step of a JSON path: a key, bound, or both of what a number can name. */
+/** One step of a JSON path: whole numbers index arrays only; other keys read objects only. */
 function jsonStep(at: Sql, step: string): Sql {
   return INDEX.test(step)
-    ? sql`(IF type::is_array(${at}) { array::at(${at}, ${sql.raw(String(Number(step)))}) } ELSE { ${at}[${step}] })`
-    : sql`${at}[${step}]`;
+    ? sql`(IF type::is_array(${at}) { array::at(${at}, ${sql.raw(String(Number(step)))}) } ELSE { NONE })`
+    : sql`(IF type::is_object(${at}) { ${at}[${step}] } ELSE { NONE })`;
 }
 
 const sameValue = (_key: string, value: unknown) =>

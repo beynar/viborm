@@ -721,6 +721,21 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       );
     }
 
+    // 3b. Preserve historical AUTOINCREMENT high-water mark before DROP TABLE
+    // removes the source table's sqlite_sequence row (so deleted highest IDs
+    // are never reused after a rebuild, including on empty tables).
+    if (
+      currentTable.columns.some((col) => col.autoIncrement) &&
+      newTable.columns.some((col) => col.autoIncrement)
+    ) {
+      const oldName = this.escapeValue(tableName);
+      const newName = this.escapeValue(tempName);
+      statements.push(
+        `UPDATE "sqlite_sequence" SET "seq" = MAX("seq", COALESCE((SELECT "seq" FROM "sqlite_sequence" WHERE "name" = ${oldName}), 0)) WHERE "name" = ${newName}`,
+        `INSERT INTO "sqlite_sequence" ("name", "seq") SELECT ${newName}, "seq" FROM "sqlite_sequence" WHERE "name" = ${oldName} AND NOT EXISTS (SELECT 1 FROM "sqlite_sequence" WHERE "name" = ${newName})`
+      );
+    }
+
     // 4. Drop old table
     statements.push(`DROP TABLE ${this.escapeIdentifier(tableName)}`);
 

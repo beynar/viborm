@@ -490,7 +490,7 @@ export class SurrealDriver
       if (results.length !== queries.length) {
         throw new QueryError(
           `SurrealDB batch returned ${results.length} results for ${queries.length} statements.`,
-          VibORMErrorCode.QUERY_RESULT_INVALID
+          { code: VibORMErrorCode.QUERY_RESULT_INVALID }
         );
       }
       return results;
@@ -580,10 +580,14 @@ export class SurrealDriver
       throw error;
     }
     try {
-      phases?.readyToCommit?.();
       await transaction.commit();
+      phases?.readyToCommit?.();
       phases?.committed?.();
     } catch (error) {
+      // Only report uncertain durability when the provider did not prove the
+      // commit was refused (e.g. transport error); a refused commit whose
+      // replay canceled or exhausted retries never became durable.
+      if (!transaction.notCommitted) phases?.readyToCommit?.();
       throw refusal(error);
     }
     return result;

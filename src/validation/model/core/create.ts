@@ -44,13 +44,7 @@ type RequiredForeignKeyMembers<
   Members extends string,
 > = Extract<Members, RequiredModelScalarKeys<M>>;
 
-/**
- * One singular stored reference, as the key sets a create payload may satisfy
- * its non-produced columns with. An empty slot still needs every non-null member;
- * a nonempty slot needs the whole tuple. A column-producing relation input is the
- * other alternative in both cases.
- */
-type CreateRequirementGroup<M extends AnyModel> = {
+type RelationsCoveringField<M extends AnyModel, Field extends string> = {
   [K in keyof ModelRelations<M>]: Cardinality<
     ModelRelations<M>[K]
   > extends "one"
@@ -59,19 +53,118 @@ type CreateRequirementGroup<M extends AnyModel> = {
           readonly fields: readonly (infer ScalarKey extends string)[];
         };
       }
-      ? [RequiredForeignKeyMembers<M, ScalarKey>] extends [never]
-        ? never
-        : readonly [
-            readonly (SlotMayBeEmpty<M, K, ModelRelations<M>[K]> extends false
-              ? ScalarKey
-              : RequiredForeignKeyMembers<M, ScalarKey>)[],
-            readonly [Extract<K, string>],
-          ]
+      ? Field extends ScalarKey
+        ? Extract<K, string>
+        : never
+      : never
+    : never;
+}[keyof ModelRelations<M>];
+
+type UnsharedRequiredFkColumns<
+  M extends AnyModel,
+  K extends keyof ModelRelations<M>,
+  Cols extends string,
+> = Cols extends unknown
+  ? [Exclude<RelationsCoveringField<M, Cols>, Extract<K, string>>] extends [
+      never,
+    ]
+    ? Cols
+    : never
+  : never;
+
+type RelationRequiredFkColumns<
+  M extends AnyModel,
+  K extends keyof ModelRelations<M>,
+> = Cardinality<ModelRelations<M>[K]> extends "one"
+  ? ModelRelations<M>[K]["~"]["state"] extends {
+      readonly foreignKey: {
+        readonly fields: readonly (infer ScalarKey extends string)[];
+      };
+    }
+    ? [RequiredForeignKeyMembers<M, ScalarKey>] extends [never]
+      ? never
+      : SlotMayBeEmpty<M, K, ModelRelations<M>[K]> extends false
+        ? ScalarKey
+        : RequiredForeignKeyMembers<M, ScalarKey>
+    : never
+  : never;
+
+type UnsharedRelationRequirementGroup<M extends AnyModel> = {
+  [K in keyof ModelRelations<M>]: [
+    UnsharedRequiredFkColumns<M, K, RelationRequiredFkColumns<M, K>>,
+  ] extends [never]
+    ? never
+    : readonly [
+        readonly UnsharedRequiredFkColumns<
+          M,
+          K,
+          RelationRequiredFkColumns<M, K>
+        >[],
+        readonly [Extract<K, string>],
+      ];
+}[keyof ModelRelations<M>];
+
+type RequiredFkColumns<M extends AnyModel> = {
+  [K in keyof ModelRelations<M>]: RelationRequiredFkColumns<M, K>;
+}[keyof ModelRelations<M>];
+
+type IsSharedColumn<
+  M extends AnyModel,
+  Col extends string,
+  Owners extends string = RelationsCoveringField<M, Col>,
+> = Owners extends unknown
+  ? [Exclude<Owners, RelationsCoveringField<M, Col>>] extends [never]
+    ? [Exclude<RelationsCoveringField<M, Col>, Owners>] extends [never]
+      ? false
+      : true
+    : true
+  : false;
+
+type SharedRequiredFkColumns<M extends AnyModel> =
+  RequiredFkColumns<M> extends infer Col extends string
+    ? Col extends unknown
+      ? true extends IsSharedColumn<M, Col>
+        ? Col
+        : never
+      : never
+    : never;
+
+type SingleKeySet<K extends string> = K extends unknown ? readonly [K] : never;
+
+type ColumnRequirementGroup<
+  M extends AnyModel,
+  Col extends string,
+> = Col extends unknown
+  ? readonly SingleKeySet<Col | RelationsCoveringField<M, Col>>[]
+  : never;
+
+type NonFkRequiredRelationGroup<M extends AnyModel> = {
+  [K in keyof ModelRelations<M>]: Cardinality<
+    ModelRelations<M>[K]
+  > extends "one"
+    ? ModelRelations<M>[K]["~"]["state"] extends {
+        readonly foreignKey: {
+          readonly fields: readonly string[];
+        };
+      }
+      ? never
       : SlotMayBeEmpty<M, K, ModelRelations<M>[K]> extends false
         ? readonly [readonly [Extract<K, string>]]
         : never
     : never;
 }[keyof ModelRelations<M>];
+
+/**
+ * Required foreign-key provider choices, plus non-empty column-less singular
+ * relations. Columns covered exclusively by one to-one relation collapse into a
+ * single `[columns, [relation]]` group (exact by Boolean distributivity, keeping
+ * wide composite foreign keys O(1) for TypeScript); columns shared across
+ * multiple to-one relations each emit a per-column provider choice.
+ */
+type CreateRequirementGroup<M extends AnyModel> =
+  | UnsharedRelationRequirementGroup<M>
+  | ColumnRequirementGroup<M, SharedRequiredFkColumns<M>>
+  | NonFkRequiredRelationGroup<M>;
 type OmittedRequiredKeyUnion<TKeys extends readonly string[] | undefined> =
   TKeys extends readonly (infer Key extends string)[] ? Key : never;
 type ScalarCreateEntries<F extends { scalars: Record<string, unknown> }> =
@@ -324,7 +417,11 @@ function getFkRequirementKeySets(
   }
 
   const groups: (readonly (readonly string[])[])[] = [];
-  const seenGroupKeys = new Set<string>();
+  const columnsByOwnersKey = new Map<
+    string,
+    { owners: readonly string[]; columns: string[] }
+  >();
+  const seenColumns = new Set<string>();
 
   for (const [relationName, relation] of Object.entries(state.relations)) {
     const relState: RelationState = relation["~"].state;
@@ -336,49 +433,21 @@ function getFkRequirementKeySets(
       );
       if (requiredMembers.length > 0) {
         const resolved = slots.get(relationName);
-        const requiredKeySet =
+        const requiredColumns =
           resolved && !slotMayBeEmpty(resolved)
             ? foreignKey.fields
             : requiredMembers;
-        // Every required column may be supplied as a scalar OR through any
-        // to-one relation whose foreign key includes that column.
-        let alternatives: string[][] = [[]];
-        for (const column of requiredKeySet) {
-          const providers = [column, ...(relationsByColumn.get(column) ?? [])];
-          const next: string[][] = [];
-          const seenSet = new Set<string>();
-          for (const current of alternatives) {
-            for (const provider of providers) {
-              const merged = current.includes(provider)
-                ? current
-                : [...current, provider];
-              const signature = [...merged].sort().join("\0");
-              if (!seenSet.has(signature)) {
-                seenSet.add(signature);
-                next.push(merged);
-              }
-            }
-          }
-          alternatives = next;
-        }
-        // Keep only minimal key sets (drop any superset of another alternative).
-        const minimal = alternatives.filter(
-          (candidate, i) =>
-            !alternatives.some(
-              (other, j) =>
-                j !== i &&
-                other.length <= candidate.length &&
-                other.every((k) => candidate.includes(k)) &&
-                (other.length < candidate.length || j < i)
-            )
-        );
-        const groupSig = minimal
-          .map((set) => [...set].sort().join("\0"))
-          .sort()
-          .join("\x01");
-        if (!seenGroupKeys.has(groupSig)) {
-          seenGroupKeys.add(groupSig);
-          groups.push(minimal);
+        // Group required columns by their identical covering to-one relation
+        // set: by distributivity, AND_c (c OR OR_r r) == (AND_c c) OR OR_r r.
+        // O(columns) runtime and 2 alternatives for any unshared composite FK.
+        for (const column of requiredColumns) {
+          if (seenColumns.has(column)) continue;
+          seenColumns.add(column);
+          const owners = relationsByColumn.get(column) ?? [];
+          const ownersKey = owners.join("\0");
+          const bucket = columnsByOwnersKey.get(ownersKey);
+          if (bucket) bucket.columns.push(column);
+          else columnsByOwnersKey.set(ownersKey, { owners, columns: [column] });
         }
       }
       continue;
@@ -387,6 +456,10 @@ function getFkRequirementKeySets(
     if (resolved && !slotMayBeEmpty(resolved)) {
       groups.push([[relationName]]);
     }
+  }
+
+  for (const { owners, columns } of columnsByOwnersKey.values()) {
+    groups.push([columns, ...owners.map((rel) => [rel])]);
   }
 
   return groups;

@@ -367,4 +367,141 @@ describe("adversarial PostgreSQL round trip", () => {
       })
     ).resolves.toMatchObject({ subject: { type: "post", data: { id: "p1" } } });
   });
+
+  test("enabling PostgreSQL autoIncrement does not hijack colliding sequence names and handles negative IDs", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_autoinc_seq`;
+    await fixture.database.exec(`CREATE SCHEMA "${namespace}"`);
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+
+    // `order_line.id` owns `order_line_id_seq` and holds IDs 1..50;
+    // `order.line_id` has the colliding conventional sequence name `order_line_id_seq`
+    // and holds negative IDs (-10, -5).
+    await fixture.database.exec(`
+      CREATE TABLE "${namespace}"."order_line" (
+        "id" SERIAL PRIMARY KEY,
+        "label" text NOT NULL
+      );
+      INSERT INTO "${namespace}"."order_line" ("label")
+        SELECT 'item-' || g FROM generate_series(1, 50) g;
+      CREATE TABLE "${namespace}"."order" (
+        "line_id" integer PRIMARY KEY,
+        "note" text NOT NULL
+      );
+      INSERT INTO "${namespace}"."order" ("line_id", "note")
+        VALUES (-10, 'neg1'), (-5, 'neg2');
+    `);
+
+    const orderLine = s
+      .model({
+        id: s.int().id().increment(),
+        label: s.string(),
+      })
+      .map("order_line");
+    const order = s
+      .model({
+        lineId: s.int().id().increment().map("line_id"),
+        note: s.string(),
+      })
+      .map("order");
+
+    const client = createClient({
+      schema: { orderLine, order },
+      driver,
+    });
+    await syncLiveSchema(client);
+
+    // Repeating push must converge to a no-op (attidentity recognized as autoIncrement).
+    await expect(syncLiveSchema(client)).resolves.toMatchObject({
+      outcome: "noop",
+    });
+
+    // `order_line` must keep its original sequence counter at 51 (never reset!).
+    const nextLine = await client.orderLine.create({
+      data: { label: "item-51" },
+    });
+    expect(nextLine.id).toBe(51);
+
+    // `order` must allocate 1 (clamped above negative IDs).
+    const nextOrder = await client.order.create({
+      data: { note: "pos1" },
+    });
+    expect(nextOrder.lineId).toBe(1);
+
+    // Removing increment must cleanly drop the identity without error.
+    const orderPlain = s
+      .model({
+        lineId: s.int().id().map("line_id"),
+        note: s.string(),
+      })
+      .map("order");
+    const droppedClient = createClient({
+      schema: { orderLine, order: orderPlain },
+      driver,
+    });
+    await syncLiveSchema(droppedClient);
+    await expect(syncLiveSchema(droppedClient)).resolves.toMatchObject({
+      outcome: "noop",
+    });
+  });
+
+  test("dropping an enum-bearing table with CHECK constraints while reordering the shared enum keeps surviving checks", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_enum_drop_chk`;
+    await fixture.database.exec(`CREATE SCHEMA "${namespace}"`);
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+
+    const beforeStatus = s.enum(["open", "closed"]).name("shared_order_status");
+    const activeOrdersBefore = s
+      .model({ id: s.string().id(), status: beforeStatus })
+      .map("active_orders");
+    const oldOrdersBefore = s
+      .model({ id: s.string().id(), status: beforeStatus })
+      .map("old_orders");
+    const beforeClient = createClient({
+      schema: {
+        activeOrders: activeOrdersBefore,
+        oldOrders: oldOrdersBefore,
+      },
+      driver,
+    });
+    await syncLiveSchema(beforeClient);
+
+    // Attach CHECK constraints referencing the enum on both tables.
+    await fixture.database.exec(`
+      ALTER TABLE "${namespace}"."old_orders"
+        ADD CONSTRAINT "old_orders_status_chk" CHECK ("status" IN ('open', 'closed'));
+      ALTER TABLE "${namespace}"."active_orders"
+        ADD CONSTRAINT "active_orders_status_chk" CHECK ("status" IS NOT NULL);
+    `);
+    await beforeClient.activeOrders.create({
+      data: { id: "a1", status: "open" },
+    });
+
+    // Drop `old_orders` while reordering `shared_order_status` labels.
+    const afterStatus = s.enum(["closed", "open"]).name("shared_order_status");
+    const activeOrdersAfter = s
+      .model({ id: s.string().id(), status: afterStatus })
+      .map("active_orders");
+    const afterClient = createClient({
+      schema: { activeOrders: activeOrdersAfter },
+      driver,
+    });
+    await syncLiveSchema(afterClient);
+
+    // Surviving table keeps its row and its CHECK constraint.
+    expect(
+      await afterClient.activeOrders.findUnique({ where: { id: "a1" } })
+    ).toEqual({ id: "a1", status: "open" });
+    const checks = await fixture.database.query<{ conname: string }>(
+      `SELECT con.conname FROM pg_constraint con
+       JOIN pg_class c ON c.oid = con.conrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = $1 AND c.relname = 'active_orders' AND con.contype = 'c'`,
+      [namespace]
+    );
+    expect(checks.rows.map((r) => r.conname)).toEqual([
+      "active_orders_status_chk",
+    ]);
+  });
 });

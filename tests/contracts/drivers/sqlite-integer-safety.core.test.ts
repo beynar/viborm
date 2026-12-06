@@ -270,8 +270,10 @@ describe("Cloudflare SQLite bigint literal casting", () => {
       >["database"],
     });
     const durableObject = createDurableObjectDriver({
-      sql: { exec: () => ({ toArray: () => [], rowsWritten: 0 }) },
-    });
+      sql: {
+        exec: () => ({ toArray: () => [], rowsWritten: 0 }),
+      },
+    } as never);
 
     const stockLiteral = stock.literals.value(100n);
     expect(stockLiteral.strings.join("?")).toBe("?");

@@ -329,9 +329,11 @@ type RequireOneKeySet<T, Alternatives> = [Alternatives] extends [never]
         ]
       ? RequireKeySet<T, KeySet[number]> | RequireOneKeySet<T, Rest>
       : Alternatives extends readonly (infer KeySet extends readonly string[])[]
-        ? [KeySet[number]] extends [never]
-          ? T
-          : RequireKeySet<T, KeySet[number]>
+        ? KeySet extends unknown
+          ? [KeySet[number]] extends [never]
+            ? T
+            : RequireKeySet<T, KeySet[number]>
+          : never
         : T;
 
 type UnionToIntersection<T> = (

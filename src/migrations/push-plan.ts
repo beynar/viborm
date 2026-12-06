@@ -416,10 +416,61 @@ async function withEnumDependentChecks(
     enumNames,
     (sql, params) => producer._executeRaw(sql, params)
   );
+  // Track tables and columns removed or renamed before each enum recreation so
+  // checks already cascade-dropped by earlier operations are never targeted.
+  const droppedTables = new Set<string>();
+  const droppedColumns = new Set<string>();
+  const renamedTables = new Map<string, string>();
+  const renamedColumns = new Map<string, string>();
+  const currentTableName = (initial: string): string => {
+    let name = initial;
+    while (renamedTables.has(name)) name = renamedTables.get(name)!;
+    return name;
+  };
+  const currentColumnName = (table: string, initial: string): string => {
+    let col = initial;
+    while (renamedColumns.has(`${table}\0${col}`)) {
+      col = renamedColumns.get(`${table}\0${col}`)!;
+    }
+    return col;
+  };
   return operations.map((operation) => {
+    if (operation.type === "renameTable") {
+      renamedTables.set(operation.from, operation.to);
+      return operation;
+    }
+    if (operation.type === "renameColumn") {
+      renamedColumns.set(
+        `${operation.tableName}\0${operation.from}`,
+        operation.to
+      );
+      return operation;
+    }
+    if (operation.type === "dropTable") {
+      droppedTables.add(operation.tableName);
+      return operation;
+    }
+    if (operation.type === "dropColumn") {
+      droppedColumns.add(`${operation.tableName}\0${operation.columnName}`);
+      return operation;
+    }
     if (operation.type !== "alterEnum") return operation;
-    const dependentChecks = checks.flatMap(({ enumName, ...check }) =>
-      enumName === operation.enumName ? [check] : []
+    const dependentChecks = checks.flatMap(
+      ({ enumName, columns, ...check }) => {
+        if (enumName !== operation.enumName) return [];
+        const tableName = currentTableName(check.tableName);
+        if (droppedTables.has(tableName)) return [];
+        if (
+          columns?.some((column) =>
+            droppedColumns.has(
+              `${tableName}\0${currentColumnName(tableName, column)}`
+            )
+          )
+        ) {
+          return [];
+        }
+        return [{ ...check, tableName }];
+      }
     );
     return dependentChecks.length === 0
       ? operation

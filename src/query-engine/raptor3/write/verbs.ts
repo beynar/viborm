@@ -415,7 +415,9 @@ export class Verbs {
       if (written === undefined) continue;
       const plain = isObj(written) && "set" in written ? written.set : written;
       if (
-        (value instanceof Date || typeof value !== "object") &&
+        (value === null ||
+          value instanceof Date ||
+          typeof value !== "object") &&
         same(plain, value)
       )
         continue;

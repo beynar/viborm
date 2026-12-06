@@ -7,6 +7,9 @@ import { cache } from "@cache/extension";
 import { createClient } from "@client/client";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import { UnsupportedOperationError } from "@errors";
+import { libsqlMigrationDriver } from "@migrations/drivers/libsql";
+import { sqlite3MigrationDriver } from "@migrations/drivers/sqlite";
+import type { TableDef } from "@migrations/types";
 import { compileBindBudgetChunks } from "@query-engine/bind-budget";
 import { EngineSchema } from "@query-engine/raptor3/shared/schema";
 import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
@@ -25,6 +28,33 @@ const EXISTS_PATTERN = /EXISTS/i;
 const REQUIRED_EXISTENCE_RESULT_ROW_PATTERN = /Missing row\./;
 const CREATE_CONFLICT_ORG_ID = /create conflicts on 'orgId'/;
 const UPDATE_CONFLICT_ORG_ID = /update conflicts on 'orgId'/;
+
+const sharedLeft = s
+  .model({
+    id: s.int().id(),
+    items: s.toMany(() => sharedItem),
+  })
+  .map("left");
+const sharedRight = s
+  .model({
+    id: s.int().id(),
+    items: s.toMany(() => sharedItem),
+  })
+  .map("right");
+const sharedItem = s
+  .model({
+    id: s.string().id(),
+    sharedId: s.int().nullable(),
+    left: s
+      .toOne(() => sharedLeft)
+      .fields("sharedId")
+      .references("id"),
+    right: s
+      .toOne(() => sharedRight)
+      .fields("sharedId")
+      .references("id"),
+  })
+  .map("item");
 
 const parent = s
   .model({ id: s.int().id(), children: s.toMany(() => child) })
@@ -919,6 +949,313 @@ describe("adversarial V1 query repairs", () => {
       });
     } finally {
       await client.$disconnect();
+      database.close();
+    }
+  });
+
+  it("allows disconnecting two optional to-one relations sharing a nullable FK column", async () => {
+    const database = new Database(":memory:");
+    const driver = new SQLite3Driver({ client: database });
+    const client = createClient({
+      schema: { left: sharedLeft, right: sharedRight, item: sharedItem },
+      driver,
+    });
+    try {
+      database.exec(`
+        CREATE TABLE left (id INTEGER PRIMARY KEY);
+        CREATE TABLE right (id INTEGER PRIMARY KEY);
+        CREATE TABLE item (
+          id TEXT PRIMARY KEY,
+          sharedId INTEGER REFERENCES left(id)
+        );
+      `);
+      await client.left.create({ data: { id: 7 } });
+      await client.right.create({ data: { id: 7 } });
+      await client.item.create({ data: { id: "i1", sharedId: 7 } });
+
+      const updated = await client.item.update({
+        where: { id: "i1" },
+        data: { left: { disconnect: true }, right: { disconnect: true } },
+      });
+      assert.deepEqual(updated, { id: "i1", sharedId: null });
+    } finally {
+      await client.$disconnect();
+      database.close();
+    }
+  });
+
+  it("handles wide 16-column composite foreign keys in linear time on create", async () => {
+    const wideParent = s
+      .model({
+        k0: s.string(),
+        k1: s.string(),
+        k2: s.string(),
+        k3: s.string(),
+        k4: s.string(),
+        k5: s.string(),
+        k6: s.string(),
+        k7: s.string(),
+        k8: s.string(),
+        k9: s.string(),
+        k10: s.string(),
+        k11: s.string(),
+        k12: s.string(),
+        k13: s.string(),
+        k14: s.string(),
+        k15: s.string(),
+        children: s.toMany(() => wideChild),
+      })
+      .id([
+        "k0",
+        "k1",
+        "k2",
+        "k3",
+        "k4",
+        "k5",
+        "k6",
+        "k7",
+        "k8",
+        "k9",
+        "k10",
+        "k11",
+        "k12",
+        "k13",
+        "k14",
+        "k15",
+      ]);
+    const wideChild = s.model({
+      id: s.string().id(),
+      k0: s.string(),
+      k1: s.string(),
+      k2: s.string(),
+      k3: s.string(),
+      k4: s.string(),
+      k5: s.string(),
+      k6: s.string(),
+      k7: s.string(),
+      k8: s.string(),
+      k9: s.string(),
+      k10: s.string(),
+      k11: s.string(),
+      k12: s.string(),
+      k13: s.string(),
+      k14: s.string(),
+      k15: s.string(),
+      parent: s
+        .toOne(() => wideParent)
+        .fields(
+          "k0",
+          "k1",
+          "k2",
+          "k3",
+          "k4",
+          "k5",
+          "k6",
+          "k7",
+          "k8",
+          "k9",
+          "k10",
+          "k11",
+          "k12",
+          "k13",
+          "k14",
+          "k15"
+        )
+        .references(
+          "k0",
+          "k1",
+          "k2",
+          "k3",
+          "k4",
+          "k5",
+          "k6",
+          "k7",
+          "k8",
+          "k9",
+          "k10",
+          "k11",
+          "k12",
+          "k13",
+          "k14",
+          "k15"
+        ),
+    });
+    const database = new Database(":memory:");
+    const driver = new SQLite3Driver({ client: database });
+    const client = createClient({
+      schema: { wideParent, wideChild },
+      driver,
+    });
+    try {
+      const cols = [
+        "k0",
+        "k1",
+        "k2",
+        "k3",
+        "k4",
+        "k5",
+        "k6",
+        "k7",
+        "k8",
+        "k9",
+        "k10",
+        "k11",
+        "k12",
+        "k13",
+        "k14",
+        "k15",
+      ] as const;
+      const colDefs = cols.map((c) => `${c} TEXT NOT NULL`).join(", ");
+      database.exec(`
+        CREATE TABLE wideParent (${colDefs}, PRIMARY KEY (${cols.join(", ")}));
+        CREATE TABLE wideChild (id TEXT PRIMARY KEY, ${colDefs});
+      `);
+      const keyObj = {
+        k0: "v",
+        k1: "v",
+        k2: "v",
+        k3: "v",
+        k4: "v",
+        k5: "v",
+        k6: "v",
+        k7: "v",
+        k8: "v",
+        k9: "v",
+        k10: "v",
+        k11: "v",
+        k12: "v",
+        k13: "v",
+        k14: "v",
+        k15: "v",
+      };
+      const started = performance.now();
+      await client.wideParent.create({ data: keyObj });
+      await client.wideChild.create({ data: { id: "c1", ...keyObj } });
+      const elapsedMs = performance.now() - started;
+      assert.ok(elapsedMs < 5000, `wide FK create took ${elapsedMs}ms`);
+    } finally {
+      await client.$disconnect();
+      database.close();
+    }
+  });
+
+  it("preserves sqlite_sequence high-water mark across SQLite/LibSQL table rebuilds (deleted highest IDs and empty tables)", () => {
+    const database = new Database(":memory:");
+    try {
+      database.exec(`
+        CREATE TABLE parent (id INTEGER PRIMARY KEY);
+        INSERT INTO parent (id) VALUES (1), (2);
+        CREATE TABLE child (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          parent_id INTEGER NOT NULL DEFAULT 1 REFERENCES parent(id)
+        );
+        CREATE TABLE untouched (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          parent_id INTEGER NOT NULL DEFAULT 1 REFERENCES parent(id)
+        );
+      `);
+
+      const makeTable = (name: string, defaultVal: string): TableDef => ({
+        name,
+        columns: [
+          {
+            name: "id",
+            type: "INTEGER",
+            nullable: false,
+            autoIncrement: true,
+          },
+          {
+            name: "parent_id",
+            type: "INTEGER",
+            nullable: false,
+            default: defaultVal,
+          },
+        ],
+        primaryKey: { columns: ["id"] },
+        indexes: [],
+        foreignKeys: [
+          {
+            name: `fk_${name}_parent`,
+            columns: ["parent_id"],
+            referencedTable: "parent",
+            referencedColumns: ["id"],
+            onDelete: "noAction",
+            onUpdate: "noAction",
+          },
+        ],
+        uniqueConstraints: [],
+      });
+
+      // Case 1: Freshly created empty AUTOINCREMENT table with no sqlite_sequence row yet
+      const untouchedRebuild = libsqlMigrationDriver.compileStatements(
+        {
+          type: "alterColumn",
+          tableName: "untouched",
+          columnName: "parent_id",
+          from: makeTable("untouched", "1").columns[1]!,
+          to: makeTable("untouched", "2").columns[1]!,
+        },
+        {
+          destination: "artifact",
+          currentSchema: { tables: [makeTable("untouched", "1")], enums: [] },
+        }
+      );
+      for (const stmt of untouchedRebuild) database.exec(stmt);
+      database.exec("INSERT INTO untouched DEFAULT VALUES");
+      assert.deepEqual(
+        database.prepare("SELECT id, parent_id FROM untouched").all(),
+        [{ id: 1, parent_id: 2 }]
+      );
+
+      // Case 2: Deleted highest IDs (insert 1..5, delete 2..5 -> next insert after rebuild must be 6)
+      database.exec(
+        "INSERT INTO child (parent_id) VALUES (1), (1), (1), (1), (1); DELETE FROM child WHERE id >= 2;"
+      );
+      const rebuildWithGap = libsqlMigrationDriver.compileStatements(
+        {
+          type: "alterColumn",
+          tableName: "child",
+          columnName: "parent_id",
+          from: makeTable("child", "1").columns[1]!,
+          to: makeTable("child", "2").columns[1]!,
+        },
+        {
+          destination: "artifact",
+          currentSchema: { tables: [makeTable("child", "1")], enums: [] },
+        }
+      );
+      for (const stmt of rebuildWithGap) database.exec(stmt);
+      database.exec("INSERT INTO child DEFAULT VALUES");
+      assert.deepEqual(
+        database.prepare("SELECT id, parent_id FROM child ORDER BY id").all(),
+        [
+          { id: 1, parent_id: 1 },
+          { id: 6, parent_id: 2 },
+        ]
+      );
+
+      // Case 3: Table emptied completely after allocating ID 6 -> next insert after rebuild must be 7
+      database.exec("DELETE FROM child");
+      const rebuildEmpty = sqlite3MigrationDriver.compileStatements(
+        {
+          type: "alterColumn",
+          tableName: "child",
+          columnName: "parent_id",
+          from: makeTable("child", "2").columns[1]!,
+          to: makeTable("child", "1").columns[1]!,
+        },
+        {
+          destination: "artifact",
+          currentSchema: { tables: [makeTable("child", "2")], enums: [] },
+        }
+      );
+      for (const stmt of rebuildEmpty) database.exec(stmt);
+      database.exec("INSERT INTO child DEFAULT VALUES");
+      assert.deepEqual(
+        database.prepare("SELECT id, parent_id FROM child").all(),
+        [{ id: 7, parent_id: 1 }]
+      );
+    } finally {
       database.close();
     }
   });
