@@ -85,6 +85,18 @@ describe("SavepointQueue", () => {
     expect(results[2]).toEqual({ status: "fulfilled", value: "success-3" });
   });
 
+  test("recovers without deadlocking when a queued callback throws synchronously", async () => {
+    const queue = new SavepointQueue();
+    const syncError = new Error("synchronous boom");
+    const first = queue.enqueue(() => {
+      throw syncError;
+    });
+    const second = queue.enqueue(async () => "recovered");
+
+    await expect(first).rejects.toThrow("synchronous boom");
+    await expect(second).resolves.toBe("recovered");
+  });
+
   test("operations from different ticks are still serialized", async () => {
     const queue = new SavepointQueue();
     const executionOrder: number[] = [];

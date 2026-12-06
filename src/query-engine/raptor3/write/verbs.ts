@@ -659,15 +659,16 @@ export class Verbs {
         edge,
         ...this.#single(undefined, model, edge, payload, said),
       ]);
-    const takes = Object.assign(
-      {},
+    const takes: Input =
       relation === undefined
-        ? given
-        : this.#once("create", model, said, given, relation, true),
-      ...held.map(([edge, ownTakes]) =>
-        this.#once("create", model, given, ownTakes, edge.name)
-      )
-    );
+        ? { ...given }
+        : { ...this.#once("create", model, said, given, relation, true) };
+    for (const [edge, ownTakes] of held) {
+      Object.assign(
+        takes,
+        this.#once("create", model, takes, ownTakes, edge.name)
+      );
+    }
     const row = this.#store.ins(
       model,
       data,
@@ -780,15 +781,15 @@ export class Verbs {
         fields.set(field, [edge.name.split(".")[0]!, verb]);
       (this.#slots ??= new WeakMap()).set(row, fields);
     }
-    const takes = Object.assign(
-      {},
-      given && this.#once("update", model, said, given, relation!, true),
-      ...singles.map(([ownTakes], at) =>
-        given
-          ? this.#once("update", model, given, ownTakes, own[at]![1].name)
-          : ownTakes
-      )
-    );
+    const takes: Input = given
+      ? { ...this.#once("update", model, said, given, relation!, true) }
+      : {};
+    for (const [at, [ownTakes]] of singles.entries()) {
+      Object.assign(
+        takes,
+        this.#once("update", model, takes, ownTakes, own[at]![1].name)
+      );
+    }
     for (const [, edge] of relations)
       if (
         edge.kind === "reference" &&
@@ -868,7 +869,7 @@ export class Verbs {
       of
         ? this.#members(of, edge, entry === true ? undefined : entry, {
             ...ask,
-            strict: entry === true,
+            strict: ask.strict ?? entry === true,
           })[0]
         : undefined;
     const disconnect = first("disconnect");
@@ -950,6 +951,7 @@ export class Verbs {
           writes: this.#writes(target, upsert.update as Input),
           verb: "upsert",
           makes: true,
+          strict: true,
         },
         upsert.where as Input | undefined
       );

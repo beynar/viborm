@@ -1487,18 +1487,26 @@ export class Store {
     });
   }
 
+  #snap(question: Question): Question {
+    const { member } = question;
+    return member
+      ? { ...question, member: { ...member, of: this.#of(member) } }
+      : question;
+  }
+
   wr(question: Question): void {
     if (question.strict && this.w.jdg(question))
-      this.#note({ k: "n", q: question });
+      this.#note({ k: "n", q: this.#snap(question) });
   }
 
   n(question: Question, stops: PreparedGuardFailure): void {
     if (question.member) linksReady(question.member);
-    this.#note({ k: "n", q: question, st: stops });
+    this.#note({ k: "n", q: this.#snap(question), st: stops });
   }
 
   ab(question: Question): void {
-    if (!this.#transport.holds) this.#note({ k: "n", q: question, b: true });
+    if (!this.#transport.holds)
+      this.#note({ k: "n", q: this.#snap(question), b: true });
   }
 
   r(

@@ -903,12 +903,12 @@ describe("LibSQL DDL Generation", () => {
   });
 
   describe("alterColumn (native support)", () => {
-    it("should generate ALTER TABLE ALTER COLUMN TO (not table recreation)", () => {
+    it("should generate ALTER TABLE ALTER COLUMN TO for same-affinity changes (not table recreation)", () => {
       const op: DiffOperation = {
         type: "alterColumn",
         tableName: "users",
         columnName: "age",
-        from: { name: "age", type: "TEXT", nullable: false },
+        from: { name: "age", type: "INT", nullable: false },
         to: { name: "age", type: "INTEGER", nullable: false },
       };
 
@@ -920,6 +920,33 @@ describe("LibSQL DDL Generation", () => {
       );
       expect(ddl).not.toContain("PRAGMA");
       expect(ddl).not.toContain("__new_");
+    });
+
+    it("falls back to table recreation for affinity-converting type changes", () => {
+      const currentSchema: SchemaSnapshot = {
+        tables: [
+          {
+            name: "users",
+            columns: [{ name: "age", type: "TEXT", nullable: false }],
+            indexes: [],
+            foreignKeys: [],
+            uniqueConstraints: [],
+          },
+        ],
+      };
+      const op: DiffOperation = {
+        type: "alterColumn",
+        tableName: "users",
+        columnName: "age",
+        from: { name: "age", type: "TEXT", nullable: false },
+        to: { name: "age", type: "INTEGER", nullable: false },
+      };
+
+      const ddl = generateDDL(op, { currentSchema });
+
+      expect(ddl).not.toContain("ALTER COLUMN");
+      expect(ddl).toContain('CREATE TABLE "__new_users"');
+      expect(ddl).toContain('CAST("age" AS INTEGER)');
     });
 
     it("should handle nullable change", () => {

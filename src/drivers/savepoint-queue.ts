@@ -72,7 +72,13 @@ export class SavepointQueue {
   run<T>(fn: () => Promise<T>, wait?: QueueWaitBound): Promise<T> {
     if (this.#processing) return this.enqueue(fn, wait);
     this.#processing = true;
-    const result = fn();
+    let result: Promise<T>;
+    try {
+      result = fn();
+    } catch (error) {
+      this.#flush();
+      return Promise.reject(error);
+    }
     const release = () => this.#flush();
     result.then(release, release);
     return result;

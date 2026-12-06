@@ -384,5 +384,105 @@ export function runPermissionsAdversarialBehavior(substrate: {
         (await base.document.findUnique({ where: { id: "alice-a" } }))?.title
       ).toBe("original");
     });
+
+    test("nested to-one upsert refuses when the existing row is readable but not updatable", async () => {
+      const box = s.model({
+        id: s.string().id(),
+        cardId: s.string().nullable().unique(),
+        card: s
+          .toOne(() => card)
+          .fields("cardId")
+          .references("id"),
+      });
+      const card = s.model({
+        id: s.string().id(),
+        locked: s.boolean(),
+        note: s.string(),
+        box: s.toOne(() => box),
+      });
+      const localDriver = substrate.createDriver();
+      const localBase = createClient({
+        schema: { box, card },
+        driver: localDriver,
+      });
+      try {
+        await substrate.prepare(localBase as unknown as AdversarialClient);
+        await localBase.card.create({
+          data: { id: "c1", locked: true, note: "original" },
+        });
+        await localBase.box.create({ data: { id: "b1", cardId: "c1" } });
+
+        // Case 1: row-level update rule denies the existing locked card.
+        const rowPolicy = permissions({
+          actor: v.object({ id: v.string() }),
+          models: {
+            box: { "read, update": {} },
+            card: {
+              read: {},
+              create: {},
+              update: { locked: false },
+            },
+          },
+        });
+        const rowDb = localBase.$extends(rowPolicy).$as({ id: "u1" });
+        await expect(
+          rowDb.box.update({
+            where: { id: "b1" },
+            data: {
+              card: {
+                upsert: {
+                  create: { id: "c-new", locked: false, note: "replaced" },
+                  update: { note: "changed" },
+                },
+              },
+            },
+          })
+        ).rejects.toThrow();
+        expect(await localBase.card.count()).toBe(1);
+        expect(
+          await localBase.box.findUnique({
+            where: { id: "b1" },
+            include: { card: true },
+          })
+        ).toEqual({
+          id: "b1",
+          cardId: "c1",
+          card: { id: "c1", locked: true, note: "original" },
+        });
+
+        // Case 2: field-level update rule denies writing `note` on the existing card.
+        const fieldPolicy = permissions({
+          actor: v.object({ id: v.string() }),
+          models: {
+            box: { "read, update": {} },
+            card: {
+              read: {},
+              create: {},
+              update: { fields: { note: { locked: false } } },
+            },
+          },
+        });
+        const fieldDb = localBase.$extends(fieldPolicy).$as({ id: "u1" });
+        await expect(
+          fieldDb.box.update({
+            where: { id: "b1" },
+            data: {
+              card: {
+                upsert: {
+                  create: { id: "c-new2", locked: false, note: "replaced" },
+                  update: { note: "changed" },
+                },
+              },
+            },
+          })
+        ).rejects.toThrow();
+        expect(await localBase.card.count()).toBe(1);
+        expect(
+          (await localBase.card.findUnique({ where: { id: "c1" } }))?.note
+        ).toBe("original");
+      } finally {
+        await localBase.$disconnect();
+      }
+    });
   });
 }

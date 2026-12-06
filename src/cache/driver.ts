@@ -255,9 +255,9 @@ export abstract class CacheDriver {
           ttl > 0 &&
           expiresAt! >= createdAt
         ) {
-          const value = codec.materialize(cached.value);
           const now = this.clock.now();
           if (now - createdAt < ttl) {
+            const value = codec.materialize(cached.value);
             note(origin, cacheOutcome("hit"));
             return value;
           }
@@ -271,7 +271,7 @@ export abstract class CacheDriver {
               store,
             })
           )
-            return value;
+            return codec.materialize(cached.value);
         }
       }
       outcome = "miss";

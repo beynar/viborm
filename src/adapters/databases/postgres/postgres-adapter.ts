@@ -88,6 +88,7 @@ import {
   createSubqueries,
   escapeLikeLiteral,
   identitySql,
+  JSON_PATH_ARRAY_INDEX,
   pipeConcat,
 } from "../../shared/standard-sql";
 import { arrayLiteralText } from "./array-literal";
@@ -385,6 +386,19 @@ const PG_AGGREGATES: DatabaseAdapter["aggregates"] = {
   decimalSumOperandPrecision: createDecimalSumOperandPrecision(1000),
 };
 
+function pgJsonArrayGuards(column: Sql, path: string[]): Sql | undefined {
+  const guards: Sql[] = [];
+  for (let i = 0; i < path.length; i++) {
+    if (!JSON_PATH_ARRAY_INDEX.test(path[i]!)) continue;
+    const parent =
+      i === 0
+        ? sql`(${column})::jsonb`
+        : sql`(${column})::jsonb#>${path.slice(0, i)}::text[]`;
+    guards.push(sql`jsonb_typeof(${parent}) = 'array'`);
+  }
+  return guards.length > 0 ? sql.join(guards, " AND ") : undefined;
+}
+
 const PG_JSON: DatabaseAdapter["json"] = {
   equals: (left: Sql, right: Sql): Sql =>
     sql`(${left})::jsonb = (${right})::jsonb`,
@@ -396,10 +410,16 @@ const PG_JSON: DatabaseAdapter["json"] = {
   emptyArray: (): Sql => sql.raw`'[]'::json`,
   agg: (expr: Sql): Sql => sql`COALESCE(json_agg(${expr}), '[]'::json)`,
   objectFromColumns: postgresJsonObject,
-  extract: (column: Sql, path: string[]): Sql =>
-    sql`(${column})::jsonb#>${path}::text[]`,
-  extractText: (column: Sql, path: string[]): Sql =>
-    sql`(${column})::jsonb#>>${path}::text[]`,
+  extract: (column: Sql, path: string[]): Sql => {
+    const raw = sql`(${column})::jsonb#>${path}::text[]`;
+    const guard = pgJsonArrayGuards(column, path);
+    return guard ? sql`(CASE WHEN ${guard} THEN ${raw} END)` : raw;
+  },
+  extractText: (column: Sql, path: string[]): Sql => {
+    const raw = sql`(${column})::jsonb#>>${path}::text[]`;
+    const guard = pgJsonArrayGuards(column, path);
+    return guard ? sql`(CASE WHEN ${guard} THEN ${raw} END)` : raw;
+  },
   numberAtPath(column: Sql, path: string[]): Sql {
     return sql`(CASE WHEN jsonb_typeof(${this.extract(column, path)}) = 'number' THEN (${this.extractText(column, path)})::double precision END)`;
   },

@@ -269,6 +269,7 @@ export class D1Driver extends Driver<
     compoundSelectTerms: 5,
     relationsPerStatement: 256,
     countsCascadedChanges: true,
+    castBigIntLiterals: true,
   });
   readonly maxBindParametersPerStatement: number | undefined = 100;
   readonly result: DriverResultParser = sqliteResultParser;

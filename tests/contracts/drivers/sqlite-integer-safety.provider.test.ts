@@ -1,3 +1,4 @@
+import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
 import { createClient } from "@client/client";
 import type { AnyDriver, BatchQuery } from "@drivers/exports";
 import { LibSQLDriver } from "@drivers/libsql";
@@ -107,6 +108,46 @@ describe("SQLite3 provider integer safety", () => {
       ]);
     } finally {
       await client.$disconnect();
+    }
+  });
+
+  test("CAST(? AS INTEGER) keeps HAVING bigint comparisons exact when parameters travel as decimal strings", async () => {
+    const driver = new SQLite3Driver({ dataDir: ":memory:" });
+    try {
+      await driver._executeRaw(
+        `CREATE TABLE "metrics" ("grp" TEXT NOT NULL, "amount" INTEGER NOT NULL)`
+      );
+      await driver._executeRaw(
+        `INSERT INTO "metrics" VALUES ('a', 100), ('b', ? )`,
+        [EXACT]
+      );
+      const adapter = new SQLiteAdapter({ castBigIntLiterals: true });
+
+      const eq100 = await driver._executeRaw<{ grp: string }>(
+        `SELECT "grp" FROM "metrics" GROUP BY "grp" HAVING MAX("amount") = ${adapter.literals.value(100n).strings.join("?")}`,
+        [...adapter.literals.value(100n).values]
+      );
+      expect(eq100.rows).toEqual([{ grp: "a" }]);
+
+      const gt10 = await driver._executeRaw<{ grp: string }>(
+        `SELECT "grp" FROM "metrics" GROUP BY "grp" HAVING MAX("amount") > ${adapter.literals.value(10n).strings.join("?")} ORDER BY "grp"`,
+        [...adapter.literals.value(10n).values]
+      );
+      expect(gt10.rows).toEqual([{ grp: "a" }, { grp: "b" }]);
+
+      const lt10 = await driver._executeRaw<{ grp: string }>(
+        `SELECT "grp" FROM "metrics" GROUP BY "grp" HAVING MAX("amount") < ${adapter.literals.value(10n).strings.join("?")}`,
+        [...adapter.literals.value(10n).values]
+      );
+      expect(lt10.rows).toEqual([]);
+
+      const eqExact = await driver._executeRaw<{ grp: string }>(
+        `SELECT "grp" FROM "metrics" GROUP BY "grp" HAVING MAX("amount") = ${adapter.literals.value(EXACT).strings.join("?")}`,
+        [...adapter.literals.value(EXACT).values]
+      );
+      expect(eqExact.rows).toEqual([{ grp: "b" }]);
+    } finally {
+      await driver.disconnect();
     }
   });
 });

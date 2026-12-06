@@ -33,6 +33,7 @@ const MIGRATIONS_SQLITE = pathToFileURL(
 const INSTRUMENTATION = pathToFileURL(
   join(SOURCE_ROOT, "instrumentation/exports.ts")
 ).href;
+const VIBORM_ROOT = pathToFileURL(join(SOURCE_ROOT, "index.ts")).href;
 /** The project's own `viborm` migrations, as this repository's sources. */
 const projectModule = (_specifier: string) =>
   import(MIGRATIONS) as Promise<unknown>;
@@ -269,6 +270,53 @@ export default { client };
       ),
       JSON.stringify(queried.spans)
     ).toBe(true);
+    stop();
+    await running;
+  });
+
+  test("queries still trace when the project client already applies instrumentation()", async () => {
+    writeProject(project.dir, NOTE);
+    writeFileSync(
+      join(project.dir, "viborm.config.ts"),
+      `import { createClient } from ${JSON.stringify(SQLITE3)};
+import { createMigrationClient } from ${JSON.stringify(MIGRATIONS)};
+import ${JSON.stringify(MIGRATIONS_SQLITE)};
+import { instrumentation } from ${JSON.stringify(INSTRUMENTATION)};
+import * as viborm from ${JSON.stringify(VIBORM_ROOT)};
+import { schema } from "./schema";
+const base = createClient({ schema, dataDir: ":memory:" });
+await createMigrationClient(base).push();
+export const client = base.$extends(instrumentation({ logging: { query: () => undefined } }));
+Reflect.set(globalThis, "__studioInstrumentation", { instrumentation });
+Reflect.set(globalThis, "__studioViborm", viborm);
+export default { client };
+`
+    );
+    const running = runStudio(
+      options({
+        projectModule: (specifier) =>
+          specifier === "viborm/instrumentation"
+            ? Promise.resolve(
+                Reflect.get(globalThis, "__studioInstrumentation")
+              )
+            : specifier === "viborm"
+              ? Promise.resolve(Reflect.get(globalThis, "__studioViborm"))
+              : projectModule(specifier),
+      })
+    );
+    const url = await serving();
+    const response = await fetch(`${url}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "note", operation: "count", args: {} }),
+    });
+    expect(response.status).toBe(200);
+    const queried = (await response.json()) as {
+      result: number;
+      statements: { sql: string }[];
+    };
+    expect(queried).toMatchObject({ result: 0 });
+    expect(queried.statements[0]?.sql).toMatch(SELECT_COUNT);
     stop();
     await running;
   });

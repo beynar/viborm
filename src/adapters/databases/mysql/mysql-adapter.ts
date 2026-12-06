@@ -74,6 +74,7 @@ import {
   createSubqueries,
   escapeLikeLiteral,
   identitySql,
+  JSON_PATH_ARRAY_INDEX,
   stringifyJson,
 } from "../../shared/standard-sql";
 
@@ -370,8 +371,21 @@ const mysqlJsonArray = (items: Sql[]): Sql =>
     ? sql.raw`JSON_ARRAY()`
     : sql`JSON_ARRAY(${sql.join(items, ", ")})`;
 
-const mysqlJsonExtract = (column: Sql, path: string[]): Sql =>
-  sql`JSON_EXTRACT(${column}, ${buildJsonPath(path)})`;
+const mysqlJsonExtract = (column: Sql, path: string[]): Sql => {
+  const raw = sql`JSON_EXTRACT(${column}, ${buildJsonPath(path)})`;
+  const guards: Sql[] = [];
+  for (let i = 0; i < path.length; i++) {
+    if (!JSON_PATH_ARRAY_INDEX.test(path[i]!)) continue;
+    const parent =
+      i === 0
+        ? column
+        : sql`JSON_EXTRACT(${column}, ${buildJsonPath(path.slice(0, i))})`;
+    guards.push(sql`JSON_TYPE(${parent}) = 'ARRAY'`);
+  }
+  return guards.length > 0
+    ? sql`(CASE WHEN ${sql.join(guards, " AND ")} THEN ${raw} END)`
+    : raw;
+};
 
 const mysqlJsonObject = (pairs: [string, Sql][]): Sql => {
   if (pairs.length === 0) return sql.raw`JSON_OBJECT()`;

@@ -312,7 +312,19 @@ function getFkRequirementKeySets(
   state: ModelState,
   slots: ReadonlyMap<string, ResolvedSlot>
 ): readonly (readonly (readonly string[])[])[] {
+  const relationsByColumn = new Map<string, string[]>();
+  for (const [relationName, relation] of Object.entries(state.relations)) {
+    const relState: RelationState = relation["~"].state;
+    if (relState.cardinality !== "one" || !relState.foreignKey) continue;
+    for (const column of relState.foreignKey.fields) {
+      const owners = relationsByColumn.get(column);
+      if (owners) owners.push(relationName);
+      else relationsByColumn.set(column, [relationName]);
+    }
+  }
+
   const groups: (readonly (readonly string[])[])[] = [];
+  const seenGroupKeys = new Set<string>();
 
   for (const [relationName, relation] of Object.entries(state.relations)) {
     const relState: RelationState = relation["~"].state;
@@ -328,7 +340,46 @@ function getFkRequirementKeySets(
           resolved && !slotMayBeEmpty(resolved)
             ? foreignKey.fields
             : requiredMembers;
-        groups.push([requiredKeySet, [relationName]]);
+        // Every required column may be supplied as a scalar OR through any
+        // to-one relation whose foreign key includes that column.
+        let alternatives: string[][] = [[]];
+        for (const column of requiredKeySet) {
+          const providers = [column, ...(relationsByColumn.get(column) ?? [])];
+          const next: string[][] = [];
+          const seenSet = new Set<string>();
+          for (const current of alternatives) {
+            for (const provider of providers) {
+              const merged = current.includes(provider)
+                ? current
+                : [...current, provider];
+              const signature = [...merged].sort().join("\0");
+              if (!seenSet.has(signature)) {
+                seenSet.add(signature);
+                next.push(merged);
+              }
+            }
+          }
+          alternatives = next;
+        }
+        // Keep only minimal key sets (drop any superset of another alternative).
+        const minimal = alternatives.filter(
+          (candidate, i) =>
+            !alternatives.some(
+              (other, j) =>
+                j !== i &&
+                other.length <= candidate.length &&
+                other.every((k) => candidate.includes(k)) &&
+                (other.length < candidate.length || j < i)
+            )
+        );
+        const groupSig = minimal
+          .map((set) => [...set].sort().join("\0"))
+          .sort()
+          .join("\x01");
+        if (!seenGroupKeys.has(groupSig)) {
+          seenGroupKeys.add(groupSig);
+          groups.push(minimal);
+        }
       }
       continue;
     }

@@ -104,11 +104,32 @@ export const spellings: Readonly<
 function decoded(s: Spelling, key: Sql): Sql {
   const head = s.small(sql`substr(${key}, 1, 1)`);
   const second = s.small(sql`substr(${key}, 2, 1)`);
-  return sql`CASE WHEN substr(${key}, 1, 1) = '0' THEN ${s.big(
-    sql`NULLIF(substr(${key}, 3, 9 - ${second}), '')`
-  )} - ${s.big(sql`substr(${POWERS}, 1, 10 - ${second})`)} ELSE ${s.big(
-    sql`NULLIF(substr(${key}, 2, ${head}), '')`
-  )} END`;
+  const negWidth = sql`9 - ${second}`;
+  const negBody = s.big(sql`substr(${key}, 3, ${negWidth})`);
+  const negPower = s.big(sql`substr(${POWERS}, 1, 10 - ${second})`);
+  const negMinPower = s.big(sql`substr(${POWERS}, 1, ${negWidth})`);
+  const lastChar = sql`substr(${key}, length(${key}), 1)`;
+  return sql`CASE
+    WHEN ${key} IS NULL OR NOT (${s.digits(key)}) THEN NULL
+    WHEN substr(${key}, 1, 1) = '0' THEN
+      CASE
+        WHEN ${second} < 9
+          AND length(${key}) >= 2 + ${negWidth}
+          AND (length(${key}) = 2 + ${negWidth} OR ${lastChar} <> '0')
+          AND ${negBody} >= 1
+          AND ${negBody} <= 9 * ${negMinPower}
+        THEN ${negBody} - ${negPower}
+        ELSE NULL
+      END
+    ELSE
+      CASE
+        WHEN length(${key}) >= 1 + ${head}
+          AND (${head} = 1 OR substr(${key}, 2, 1) <> '0')
+          AND (length(${key}) = 1 + ${head} OR ${lastChar} <> '0')
+        THEN ${s.big(sql`substr(${key}, 2, ${head})`)}
+        ELSE NULL
+      END
+  END`;
 }
 
 /** The integer part encoding `value` (a column `n`); NULL past 10^9. */
@@ -155,15 +176,16 @@ export function between(
     : sql`FALSE`;
   const key = sql`CASE
     WHEN ${missing} THEN NULL
+    WHEN (${lo} IS NOT NULL AND ${il} IS NULL) OR (${hi} IS NOT NULL AND ${ih} IS NULL) THEN NULL
     WHEN ${lo} IS NULL AND ${hi} IS NULL THEN ${s.concat(sql`'10'`, r)}
     WHEN ${hi} IS NULL THEN ${s.concat(encoded(s, sql`CASE WHEN ${il} < 0 THEN 0 ELSE ${il} + 1 END`), r)}
     WHEN ${lo} IS NULL THEN ${s.concat(encoded(s, sql`${ih} - 1`), r)}
     WHEN NOT (${lo} < ${hi}) THEN NULL
     WHEN ${ih} - ${il} >= 2 THEN ${s.concat(encoded(s, sql`${il} + 1`), r)}
-    WHEN substr(${hi}, 1, length(${lo})) = ${lo} THEN ${s.concat(lo, sql`substr(${ZEROS}, 1, ${zeros})`, r)}
+    WHEN substr(${hi}, 1, length(${lo})) = ${lo} THEN CASE WHEN ${s.trimZeros(rest)} = '' THEN NULL ELSE ${s.concat(lo, sql`substr(${ZEROS}, 1, ${zeros})`, r)} END
     ELSE ${s.concat(lo, r)}
   END`;
-  return sql`(SELECT CASE WHEN length(d.k) <= ${sql.raw(String(MAX_KEY_LENGTH))} THEN d.k END FROM (SELECT ${key} AS k FROM (SELECT b.lo, b.hi, ${decoded(s, sql.raw("b.lo"))} AS il, ${decoded(s, sql.raw("b.hi"))} AS ih FROM (SELECT (${lower}) AS lo, (${upper}) AS hi${s.fence}) AS b${s.fence}) AS c${s.fence}) AS d)`;
+  return sql`(SELECT CASE WHEN length(d.k) <= ${sql.raw(String(MAX_KEY_LENGTH))} AND (d.lo IS NULL OR d.lo < d.k) AND (d.hi IS NULL OR d.k < d.hi) THEN d.k END FROM (SELECT c.lo, c.hi, ${key} AS k FROM (SELECT b.lo, b.hi, ${decoded(s, sql.raw("b.lo"))} AS il, ${decoded(s, sql.raw("b.hi"))} AS ih FROM (SELECT (${lower}) AS lo, (${upper}) AS hi${s.fence}) AS b${s.fence}) AS c${s.fence}) AS d)`;
 }
 
 /** Two random digits, the last not zero: a moved key's random part. */

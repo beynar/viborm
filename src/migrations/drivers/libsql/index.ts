@@ -28,7 +28,7 @@ import type {
   DDLContext,
   DropForeignKeyOperation,
 } from "../base";
-import { SQLite3MigrationDriver } from "../sqlite";
+import { SQLite3MigrationDriver, sqliteConvertingAffinity } from "../sqlite";
 import type { MigrationCapabilities } from "../types";
 
 export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
@@ -75,9 +75,33 @@ export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
     // is the only route that carries the values across; §9.6 states it as a
     // falsifier ("LibSQL cannot take a native ALTER route that skips
     // conversion").
+    const currentTable = this.getCurrentTable(op.tableName, context);
+    const hasInlineForeignKey =
+      currentTable?.foreignKeys.some(
+        (fk) => fk.columns.length === 1 && fk.columns[0] === op.columnName
+      ) ?? false;
+    const isSinglePrimaryKey =
+      currentTable?.primaryKey?.columns.length === 1 &&
+      currentTable.primaryKey.columns[0] === op.columnName;
+    const geoPointUpgrades =
+      op.to.geoPointEncoding === "binary64" &&
+      sqliteGeoPointEncoding(op.from) === "legacy";
+    const exitsDecimal =
+      op.from.decimal !== undefined && op.to.decimal === undefined;
+
     if (
       decimalConversionRequired(op.from, op.to) ||
-      sqliteDateTimeTargetRequiresRecreation(op.from.dateTime, op.to.dateTime)
+      exitsDecimal ||
+      sqliteDateTimeTargetRequiresRecreation(
+        op.from.dateTime,
+        op.to.dateTime
+      ) ||
+      geoPointUpgrades ||
+      sqliteConvertingAffinity(op.from, op.to) !== undefined ||
+      op.from.autoIncrement ||
+      op.to.autoIncrement ||
+      hasInlineForeignKey ||
+      isSinglePrimaryKey
     ) {
       return this.compileAlterColumnByRecreation(op, context, false);
     }
@@ -210,6 +234,24 @@ export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
       );
     }
 
+    // `ALTER COLUMN ... TO` replaces the whole column definition and emits at
+    // most one REFERENCES clause without PRIMARY KEY / AUTOINCREMENT, so fall
+    // back to table recreation when the column already carries any of those.
+    const isSinglePrimaryKey =
+      currentTable.primaryKey?.columns.length === 1 &&
+      currentTable.primaryKey.columns[0] === fkColumn;
+    const hasExistingSingleColumnFk = currentTable.foreignKeys.some(
+      (existing) =>
+        existing.columns.length === 1 && existing.columns[0] === fkColumn
+    );
+    if (
+      column.autoIncrement ||
+      isSinglePrimaryKey ||
+      hasExistingSingleColumnFk
+    ) {
+      return super.generateAddForeignKey(op, context);
+    }
+
     const table = this.escapeIdentifier(tableName);
     const col = this.escapeIdentifier(fkColumn);
 
@@ -266,6 +308,22 @@ export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
       throw new Error(
         `Cannot drop foreign key: column "${fkColumn}" not found in table "${op.tableName}".`
       );
+    }
+
+    // Fall back to table recreation when rewriting the column without
+    // REFERENCES would strip AUTOINCREMENT, a single-column PK, or another
+    // single-column FK on the same column.
+    const isSinglePrimaryKey =
+      currentTable.primaryKey?.columns.length === 1 &&
+      currentTable.primaryKey.columns[0] === fkColumn;
+    const hasOtherSingleColumnFk = currentTable.foreignKeys.some(
+      (existing) =>
+        existing.name !== fk.name &&
+        existing.columns.length === 1 &&
+        existing.columns[0] === fkColumn
+    );
+    if (column.autoIncrement || isSinglePrimaryKey || hasOtherSingleColumnFk) {
+      return super.generateDropForeignKey(op, context);
     }
 
     const table = this.escapeIdentifier(op.tableName);

@@ -770,7 +770,9 @@ export class Writer {
       model,
       {
         selector: this.selector(
-          strict ? { ...question, intent: undefined } : question
+          strict
+            ? { ...question, intent: undefined, writes: undefined }
+            : question
         ),
         ...(strict && {
           unless: this.#q.domainOf(model, "related", this.judged(question)),
