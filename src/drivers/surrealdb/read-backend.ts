@@ -3318,7 +3318,7 @@ export class SurrealReadBackend implements ReadBackend {
     const steps = target.kind === "column" ? (target.path ?? []) : [];
     const { lets, at } = buildJsonPathLets(column, steps);
     const wrap = (body: Sql): Sql =>
-      lets.length === 0 ? body : sql`({ ${sql.join(lets, " ")} ${body} })`;
+      lets.length === 0 ? body : sql`({ ${sql.join(lets, " ")} (${body}) })`;
     const answer = (test: Sql, reads: Sql = at) =>
       wrap(positive ? test : sql`(${reads} != NONE AND !(${test}))`);
     // A value this operator cannot compare answers neither it nor its negation.

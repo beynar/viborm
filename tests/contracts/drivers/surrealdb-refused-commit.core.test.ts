@@ -421,5 +421,8 @@ describe("SurrealDB Round 2 adversarial regressions", () => {
     // 16 path keys + 1 comparison value = 17 parameters (linear, never 2^16 - 1).
     expect(Object.keys(sent[0]!.values)).toHaveLength(17);
     expect(sent[0]!.text.length).toBeLessThan(2048);
+    // Parenthesized final comparison prevents SurrealDB 4 from parsing `$j16 = $p`
+    // at block-statement position as a deprecated `$var = val` assignment.
+    expect(sent[0]!.text).toContain("($j16 = $p");
   });
 });
