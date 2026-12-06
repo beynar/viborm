@@ -590,16 +590,19 @@ describe("adversarial PostgreSQL round trip", () => {
     await syncLiveSchema(c1);
     await c1.ticket.create({ data: { id: "t1", seq: 10 } });
 
-    // Grant USAGE on the original SERIAL sequence to an application role.
+    // Grant USAGE on the original SERIAL sequence to an application role,
+    // and grant ONLY table INSERT/SELECT (NO sequence grants) on `ticket`.
     const roleName = `app_role_${namespace.replace(/[^a-z0-9_]/gi, "")}`;
     await fixture.database.exec(`
       CREATE ROLE "${roleName}";
       GRANT USAGE ON SCHEMA "${namespace}" TO "${roleName}";
-      GRANT INSERT ON "${namespace}"."serial_ticket" TO "${roleName}";
+      GRANT INSERT, SELECT ON "${namespace}"."ticket" TO "${roleName}";
+      GRANT INSERT, SELECT ON "${namespace}"."serial_ticket" TO "${roleName}";
       GRANT USAGE ON SEQUENCE "${namespace}"."serial_ticket_seq_seq" TO "${roleName}";
     `);
 
-    // Enable `.increment()` on `ticket.seq`, allocate 11, delete it (counter = 11 > MAX = 10).
+    // Enable `.increment()` on non-null `ticket.seq`: uses native IDENTITY so
+    // the existing writer role (with NO sequence grant) can still insert omitting `seq`.
     const c2 = createClient({
       schema: {
         handIdentity: handNullableModel,
@@ -609,11 +612,26 @@ describe("adversarial PostgreSQL round trip", () => {
       driver,
     });
     await syncLiveSchema(c2);
-    const created2 = await c2.ticket.create({ data: { id: "t2" } });
-    expect(created2.seq).toBe(11);
+    // Catalog digest matches live fingerprint right after IDENTITY addition.
+    const idIntro = await introspectManaged(driver, migrationDriver);
+    const idFullFp = await fingerprintLive(idIntro, migrationDriver, driver);
+    expect(
+      await postgresCatalogDigest(driver, migrationDriver, CONTROL_TABLES)
+    ).toBe(idFullFp);
+
+    // Existing application writer with ONLY table INSERT/SELECT (no sequence grant)
+    // inserts omitting `seq` -> must succeed and allocate 11!
+    await fixture.database.exec(`
+      SET LOCAL ROLE "${roleName}";
+      INSERT INTO "${namespace}"."ticket" ("id") VALUES ('t2');
+      RESET ROLE;
+    `);
+    const created2 = await c2.ticket.findUnique({ where: { id: "t2" } });
+    expect(created2?.seq).toBe(11);
     await c2.ticket.delete({ where: { id: "t2" } });
 
-    // Transition BOTH `ticket.seq` and `serial_ticket.seq` to `.nullable().increment()`.
+    // Transition BOTH `ticket.seq` (IDENTITY) and `serial_ticket.seq` (SERIAL)
+    // to `.nullable().increment()`.
     const c3 = createClient({
       schema: {
         handIdentity: handNullableModel,
@@ -624,7 +642,7 @@ describe("adversarial PostgreSQL round trip", () => {
     });
     await syncLiveSchema(c3);
 
-    // `ticket.seq` must continue at 12 and accept null.
+    // `ticket.seq` must continue at 12 (preserved IDENTITY counter after delete) and accept null.
     const created3 = await c3.ticket.create({ data: { id: "t3" } });
     expect(created3.seq).toBe(12);
     const createdNull = await c3.ticket.create({
@@ -660,5 +678,137 @@ describe("adversarial PostgreSQL round trip", () => {
     await expect(syncLiveSchema(c4)).resolves.toMatchObject({
       outcome: "noop",
     });
+  });
+
+  test("delegated table ownership succeeds for non-null IDENTITY, IDENTITY->nullable, and direct nullable .increment()", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_delegated_owner`;
+    const suffix = namespace.replace(/[^a-z0-9_]/gi, "");
+    const ownerRole = `schema_owner_${suffix}`;
+    const migratorRole = `migrator_${suffix}`;
+    const writerRole = `writer_${suffix}`;
+
+    await fixture.database.exec(`
+      CREATE ROLE "${ownerRole}";
+      CREATE ROLE "${migratorRole}" INHERIT;
+      CREATE ROLE "${writerRole}";
+      GRANT "${ownerRole}" TO "${migratorRole}";
+      CREATE SCHEMA "${namespace}" AUTHORIZATION "${ownerRole}";
+      SET LOCAL ROLE "${ownerRole}";
+      CREATE TABLE "${namespace}"."delegated" (
+        "id" text PRIMARY KEY,
+        "req_seq" integer NOT NULL,
+        "opt_seq" integer
+      );
+      INSERT INTO "${namespace}"."delegated" ("id", "req_seq", "opt_seq") VALUES ('d1', 5, 20);
+      GRANT USAGE ON SCHEMA "${namespace}" TO "${writerRole}";
+      GRANT INSERT, SELECT ON "${namespace}"."delegated" TO "${writerRole}";
+      RESET ROLE;
+    `);
+
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+
+    // Execute migrations as `migratorRole` (inherits `ownerRole`, does NOT match `ownerRole`).
+    await fixture.database.exec(`SET ROLE "${migratorRole}"`);
+    try {
+      // Step 1: Enable `.increment()` on both non-null `req_seq` (IDENTITY)
+      // and nullable `opt_seq` (owner-matched sequence).
+      const step1Model = s
+        .model({
+          id: s.string().id(),
+          req_seq: s.int().increment(),
+          opt_seq: s.int().nullable().increment(),
+        })
+        .map("delegated");
+      const c1 = createClient({ schema: { delegated: step1Model }, driver });
+      await syncLiveSchema(c1);
+
+      const row2 = await c1.delegated.create({ data: { id: "d2" } });
+      expect(row2).toEqual({ id: "d2", req_seq: 6, opt_seq: 21 });
+
+      // Step 2: Transition `req_seq` (IDENTITY owned by `ownerRole`) to `.nullable().increment()`.
+      await c1.delegated.delete({ where: { id: "d2" } });
+      const step2Model = s
+        .model({
+          id: s.string().id(),
+          req_seq: s.int().nullable().increment(),
+          opt_seq: s.int().nullable().increment(),
+        })
+        .map("delegated");
+      const c2 = createClient({ schema: { delegated: step2Model }, driver });
+      await syncLiveSchema(c2);
+
+      // Counter preserved at 7 (not 6), and both columns accept null.
+      const row3 = await c2.delegated.create({ data: { id: "d3" } });
+      expect(row3).toEqual({ id: "d3", req_seq: 7, opt_seq: 22 });
+      const rowNull = await c2.delegated.create({
+        data: { id: "d4", req_seq: null, opt_seq: null },
+      });
+      expect(rowNull).toEqual({ id: "d4", req_seq: null, opt_seq: null });
+      await expect(syncLiveSchema(c2)).resolves.toMatchObject({
+        outcome: "noop",
+      });
+
+      // Verify both sequences are owned by `ownerRole` (matching the table owner).
+      const seqOwners = await fixture.database.query<{
+        relname: string;
+        owner: string;
+      }>(
+        `SELECT c.relname, pg_catalog.pg_get_userbyid(c.relowner) AS owner
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relkind = 'S'
+         ORDER BY c.relname`,
+        [namespace]
+      );
+      expect(seqOwners.rows.length).toBe(2);
+      for (const row of seqOwners.rows) {
+        expect(row.owner).toBe(ownerRole);
+      }
+    } finally {
+      await fixture.database.exec("RESET ROLE");
+    }
+
+    // Also verify writerRole can insert into a delegated table where a non-null column gained `.increment()`.
+    await fixture.database.exec(`
+      SET LOCAL ROLE "${ownerRole}";
+      CREATE TABLE "${namespace}"."delegated_writer" (
+        "id" text PRIMARY KEY,
+        "seq" integer NOT NULL
+      );
+      GRANT INSERT, SELECT ON "${namespace}"."delegated_writer" TO "${writerRole}";
+      RESET ROLE;
+    `);
+    await fixture.database.exec(`SET ROLE "${migratorRole}"`);
+    try {
+      const delegatedBoth = {
+        delegated: s
+          .model({
+            id: s.string().id(),
+            req_seq: s.int().nullable().increment(),
+            opt_seq: s.int().nullable().increment(),
+          })
+          .map("delegated"),
+        delegatedWriter: s
+          .model({
+            id: s.string().id(),
+            seq: s.int().increment(),
+          })
+          .map("delegated_writer"),
+      };
+      await syncLiveSchema(createClient({ schema: delegatedBoth, driver }));
+    } finally {
+      await fixture.database.exec("RESET ROLE");
+    }
+
+    await fixture.database.exec(`
+      SET LOCAL ROLE "${writerRole}";
+      INSERT INTO "${namespace}"."delegated_writer" ("id") VALUES ('w1');
+      RESET ROLE;
+    `);
+    const written = await fixture.database.query<{ id: string; seq: number }>(
+      `SELECT "id", "seq" FROM "${namespace}"."delegated_writer" WHERE "id" = 'w1'`
+    );
+    expect(written.rows).toEqual([{ id: "w1", seq: 1 }]);
   });
 });
