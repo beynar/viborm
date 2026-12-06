@@ -1042,6 +1042,22 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       );
     }
 
+    if (Boolean(from.autoIncrement) !== Boolean(to.autoIncrement)) {
+      if (to.autoIncrement) {
+        const seqName = `${tableName}_${columnName}_seq`;
+        const seq = pgQualify(this, seqName);
+        const seqLiteral = this.escapeValue(seq);
+        statements.push(
+          `CREATE SEQUENCE IF NOT EXISTS ${seq}`,
+          `ALTER SEQUENCE ${seq} OWNED BY ${table}.${col}`,
+          `SELECT setval(${seqLiteral}, COALESCE((SELECT MAX(${col}) FROM ${table}), 0) + 1, false)`,
+          `${alter} SET DEFAULT nextval(${seqLiteral}::regclass)`
+        );
+      } else if (to.default === undefined && from.default === undefined) {
+        statements.push(`${alter} DROP DEFAULT`);
+      }
+    }
+
     if (decimalConstraint) {
       statements.push(
         `ALTER TABLE ${table} DROP CONSTRAINT ${decimalConstraint}`

@@ -644,7 +644,8 @@ export class MySQLAdapter implements DatabaseAdapter {
     contains: (target: Sql, value: Sql): Sql =>
       sql`JSON_CONTAINS(${target}, ${value})`,
 
-    lastElement: (target: Sql): Sql => sql`JSON_EXTRACT(${target}, '$[last]')`,
+    lastElement: (target: Sql): Sql =>
+      sql`(CASE WHEN JSON_TYPE(${target}) = 'ARRAY' THEN JSON_EXTRACT(${target}, '$[last]') END)`,
 
     // Comparing a JSON column to a plain string coerces the string to a JSON
     // string scalar (always-false for documents); CAST parses it as JSON

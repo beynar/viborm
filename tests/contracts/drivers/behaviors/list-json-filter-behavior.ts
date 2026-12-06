@@ -1192,6 +1192,38 @@ export function runListJsonFilterBehavior({
           })
         ).toEqual(["arr"]);
       });
+
+      test("array_ends_with matches arrays only and negative path segments read object keys only", async () => {
+        await requireClient(client).entry.createMany({
+          data: [
+            { id: "j-arr", name: "arr", metadata: { toys: ["a", "ball"] } },
+            { id: "j-str", name: "str", metadata: { toys: "ball" } },
+            {
+              id: "j-obj",
+              name: "obj",
+              metadata: { toys: { "-1": "ball", k: 1 } },
+            },
+          ],
+        });
+        expect(
+          await findNames({
+            metadata: { path: ["toys"], array_ends_with: "ball" },
+          })
+        ).toEqual(["arr"]);
+        expect(
+          await findNames({
+            metadata: {
+              path: ["toys"],
+              array_ends_with: { "-1": "ball", k: 1 },
+            },
+          })
+        ).toEqual([]);
+        expect(
+          await findNames({
+            metadata: { path: ["toys", "-1"], equals: "ball" },
+          })
+        ).toEqual(["obj"]);
+      });
     });
   });
 }

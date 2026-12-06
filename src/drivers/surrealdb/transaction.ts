@@ -178,11 +178,21 @@ export class ReplayedTransaction {
 
   async query<R>(text: string, values: Record<string, unknown>): Promise<R> {
     const statement: Statement = { text, values };
-    // In the order they were sent, whichever answers first.
-    this.#log.push(statement);
     await this.#reserveSequences(statement);
-    statement.answer = await this.#open.query(statement.text, statement.values);
-    return statement.answer as R;
+    // In the order they were sent, whichever answers first; remove on failure
+    // so a caught error is never replayed by a later savepoint rollback or OCC retry.
+    this.#log.push(statement);
+    try {
+      statement.answer = await this.#open.query(
+        statement.text,
+        statement.values
+      );
+      return statement.answer as R;
+    } catch (error) {
+      const index = this.#log.indexOf(statement);
+      if (index !== -1) this.#log.splice(index, 1);
+      throw error;
+    }
   }
 
   /**

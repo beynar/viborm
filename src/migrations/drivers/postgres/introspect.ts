@@ -510,11 +510,16 @@ function requireDecimalDomain(
   );
 }
 
-function isAutoIncrement(columnDefault: string | null): boolean {
-  if (!columnDefault) return false;
+const PG_SERIAL_UDT_TYPES = new Set(["int2", "int4", "int8"]);
+const PG_NEXTVAL_DEFAULT = /^nextval\('(?:[^']|'')+'::regclass\)$/;
+
+function isAutoIncrement(
+  col: Pick<PgColumn, "udt_name" | "column_default">
+): boolean {
+  if (!col.column_default) return false;
   return (
-    columnDefault.includes("nextval(") ||
-    columnDefault.includes("_seq'::regclass)")
+    PG_SERIAL_UDT_TYPES.has(col.udt_name) &&
+    PG_NEXTVAL_DEFAULT.test(col.column_default.trim())
   );
 }
 
@@ -583,7 +588,7 @@ function cleanDefault(
   if (!columnDefault) return undefined;
 
   // Skip auto-increment defaults
-  if (isAutoIncrement(columnDefault)) return undefined;
+  if (isAutoIncrement(col)) return undefined;
 
   // Clean up type casting (e.g., 'value'::text -> 'value')
   const withoutEnumCast = stripManagedEnumCast(
@@ -879,7 +884,7 @@ function assemblePostgresSnapshot(
           : col.udt_name,
       nullable: col.is_nullable === "YES",
       default: selected ? cleanDefault(col, scope, managedEnums) : undefined,
-      autoIncrement: isAutoIncrement(col.column_default),
+      autoIncrement: isAutoIncrement(col),
       decimal: selected ? readDecimalDomain(col) : undefined,
     }));
 

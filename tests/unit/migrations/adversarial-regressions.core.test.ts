@@ -5,8 +5,11 @@ import { diff, isDestructiveOperation } from "@migrations/differ";
 import { getMigrationDriver } from "@migrations/drivers";
 import { libsqlMigrationDriver } from "@migrations/drivers/libsql";
 import { mysqlMigrationDriver } from "@migrations/drivers/mysql";
+import { introspect as introspectMySQL } from "@migrations/drivers/mysql/introspect";
 import { postgresMigrationDriver } from "@migrations/drivers/postgres";
+import { introspectPostgresSchema } from "@migrations/drivers/postgres/introspect";
 import { sqlite3MigrationDriver } from "@migrations/drivers/sqlite";
+import { introspect as introspectSQLite } from "@migrations/drivers/sqlite/introspect";
 import { parseMySqlEnumValues } from "@migrations/drivers/type-mapping";
 import { generateV1 } from "@migrations/generate-v1";
 import { inlineEnumValues } from "@migrations/push/enum-removals";
@@ -1484,5 +1487,260 @@ describe("adversarial migration regressions", () => {
     );
     expect(autoIncFkDdl).toContain('CREATE TABLE "__new_posts"');
     expect(autoIncFkDdl).toContain("INTEGER PRIMARY KEY AUTOINCREMENT");
+  });
+
+  test("recreating alterEnum runs after drops and excludes dropped tables/columns from dependentColumns", async () => {
+    const current: SchemaSnapshot = {
+      enums: [{ name: "status", values: ["open", "closed", "legacy"] }],
+      tables: [
+        {
+          name: "orders",
+          columns: [
+            { name: "id", type: "integer", nullable: false },
+            { name: "status", type: "status", nullable: true },
+          ],
+          indexes: [
+            {
+              name: "orders_status_idx",
+              columns: ["status"],
+              unique: false,
+              where: "status = 'legacy'",
+            },
+          ],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+        {
+          name: "dropped_col_holder",
+          columns: [
+            { name: "id", type: "integer", nullable: false },
+            { name: "status", type: "status", nullable: false },
+          ],
+          indexes: [],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+      ],
+    };
+    const desired: SchemaSnapshot = {
+      enums: [{ name: "status", values: ["open", "closed"] }],
+      tables: [
+        {
+          name: "orders",
+          columns: [
+            { name: "id", type: "integer", nullable: false },
+            { name: "status", type: "status", nullable: true },
+          ],
+          indexes: [],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+        {
+          name: "dropped_col_holder",
+          columns: [{ name: "id", type: "integer", nullable: false }],
+          indexes: [],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+      ],
+    };
+    const result = await diff(current, desired);
+    const alterEnum = result.operations.find((op) => op.type === "alterEnum");
+    const dropIndex = result.operations.find((op) => op.type === "dropIndex");
+    const dropColumn = result.operations.find((op) => op.type === "dropColumn");
+    expect(alterEnum).toMatchObject({
+      type: "alterEnum",
+      dependentColumns: [{ tableName: "orders", columnName: "status" }],
+    });
+    const sorted = sortOperations(result.operations);
+    expect(sorted.indexOf(dropIndex!)).toBeLessThan(sorted.indexOf(alterEnum!));
+    expect(sorted.indexOf(dropColumn!)).toBeLessThan(
+      sorted.indexOf(alterEnum!)
+    );
+  });
+
+  test("diff detects autoIncrement changes and PostgreSQL emits sequence DDL", async () => {
+    const before = serializeModels(
+      { item: s.model({ id: s.int().id() }) },
+      { migrationDriver: postgresMigrationDriver }
+    );
+    const after = serializeModels(
+      { item: s.model({ id: s.int().id().increment() }) },
+      { migrationDriver: postgresMigrationDriver }
+    );
+    const result = await diff(before, after);
+    expect(result.operations).toHaveLength(1);
+    expect(result.operations[0]).toMatchObject({
+      type: "alterColumn",
+      tableName: "item",
+      columnName: "id",
+    });
+    const ddl = postgresMigrationDriver.generateDDL(
+      result.operations[0]!,
+      ddlContext("artifact")
+    );
+    expect(ddl).toContain("CREATE SEQUENCE IF NOT EXISTS");
+    expect(ddl).toContain("SET DEFAULT nextval(");
+  });
+
+  test("SQLite introspection ignores AUTOINCREMENT in string defaults and resolves shorthand REFERENCES parent", async () => {
+    const { SQLite3Driver } = await import("@drivers/sqlite3");
+    const driver = new SQLite3Driver({ dataDir: ":memory:" });
+    try {
+      await driver._executeRaw(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY AUTOINCREMENT)"
+      );
+      await driver._executeRaw(
+        `CREATE TABLE child (id TEXT NOT NULL PRIMARY KEY, parent_id INTEGER REFERENCES parent, note TEXT DEFAULT 'no autoincrement here')`
+      );
+      const snap = await introspectSQLite(
+        (statement, params) => driver._executeRaw(statement, params) as never
+      );
+      const child = snap.tables.find((t) => t.name === "child")!;
+      const parent = snap.tables.find((t) => t.name === "parent")!;
+      expect(parent.columns.find((c) => c.name === "id")?.autoIncrement).toBe(
+        true
+      );
+      expect(child.columns.find((c) => c.name === "id")?.autoIncrement).toBe(
+        false
+      );
+      expect(child.foreignKeys).toEqual([
+        expect.objectContaining({
+          columns: ["parent_id"],
+          referencedTable: "parent",
+          referencedColumns: ["id"],
+        }),
+      ]);
+    } finally {
+      await driver.disconnect();
+    }
+  });
+
+  test("MySQL introspection rejects managed functional, prefix, and DESC indexes", async () => {
+    const executeRaw = async (query: string) => {
+      if (query.includes("information_schema.SCHEMATA"))
+        return { rows: [{ SCHEMA_NAME: "app" }] };
+      if (query.includes("information_schema.TABLES"))
+        return { rows: [{ TABLE_NAME: "users", TABLE_COMMENT: "" }] };
+      if (query.includes("information_schema.COLUMNS"))
+        return {
+          rows: [
+            {
+              TABLE_NAME: "users",
+              COLUMN_NAME: "email",
+              DATA_TYPE: "varchar",
+              COLUMN_TYPE: "varchar(255)",
+              IS_NULLABLE: "NO",
+              COLUMN_DEFAULT: null,
+              CHARACTER_MAXIMUM_LENGTH: 255,
+              NUMERIC_PRECISION: null,
+              NUMERIC_SCALE: null,
+              EXTRA: "",
+              COLUMN_COMMENT: "",
+            },
+          ],
+        };
+      if (query.includes("information_schema.STATISTICS"))
+        return {
+          rows: [
+            {
+              TABLE_NAME: "users",
+              INDEX_NAME: "idx_lower_email",
+              COLUMN_NAME: null,
+              NON_UNIQUE: 1,
+              INDEX_TYPE: "BTREE",
+              INDEX_COMMENT: "",
+              SEQ_IN_INDEX: 1,
+              SUB_PART: null,
+              COLLATION: "A",
+              EXPRESSION: "lower(`email`)",
+            },
+          ],
+        };
+      return { rows: [] };
+    };
+    await expect(introspectMySQL(executeRaw as never, "app")).rejects.toThrow(
+      "unsupported expression, prefix length, or descending"
+    );
+  });
+
+  test("PostgreSQL introspection does not classify TEXT nextval() expressions as autoIncrement", async () => {
+    const executeRaw = async (query: string) => {
+      if (query.includes("AS tables")) {
+        return {
+          rows: [
+            {
+              tables: [
+                {
+                  table_name: "invoice",
+                  relation_kind: "r",
+                  is_partition: false,
+                },
+              ],
+              columns: [
+                {
+                  table_name: "invoice",
+                  column_name: "id",
+                  data_type: "integer",
+                  udt_schema: "pg_catalog",
+                  udt_name: "int4",
+                  is_nullable: "NO",
+                  column_default: "nextval('invoice_id_seq'::regclass)",
+                  generated_kind: "",
+                  character_maximum_length: null,
+                  numeric_precision: 32,
+                  numeric_scale: 0,
+                  formatted_type: "integer",
+                  type_extension: null,
+                  type_extension_schema: null,
+                },
+                {
+                  table_name: "invoice",
+                  column_name: "code",
+                  data_type: "text",
+                  udt_schema: "pg_catalog",
+                  udt_name: "text",
+                  is_nullable: "NO",
+                  column_default:
+                    "('INV-'::text || nextval('inv_seq'::regclass))",
+                  generated_kind: "",
+                  character_maximum_length: null,
+                  numeric_precision: null,
+                  numeric_scale: null,
+                  formatted_type: "text",
+                  type_extension: null,
+                  type_extension_schema: null,
+                },
+              ],
+              primary_keys: [
+                {
+                  table_name: "invoice",
+                  constraint_name: "invoice_pkey",
+                  column_name: "id",
+                  ordinal_position: 1,
+                },
+              ],
+              foreign_keys: [],
+              crossing_foreign_keys: [],
+              unique_constraints: [],
+              enums: [],
+              views: [],
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    };
+    const snap = await introspectPostgresSchema(executeRaw as never, {
+      namespace: "public",
+      admittedExtensionTypes: new Set(),
+    });
+    const invoice = snap.tables.find((t) => t.name === "invoice")!;
+    expect(invoice.columns.find((c) => c.name === "id")?.autoIncrement).toBe(
+      true
+    );
+    const code = invoice.columns.find((c) => c.name === "code")!;
+    expect(code.autoIncrement).toBe(false);
+    expect(code.default).toContain("nextval");
   });
 });

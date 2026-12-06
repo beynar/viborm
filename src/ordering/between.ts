@@ -41,6 +41,8 @@ export const equal = (
 export interface Spelling {
   /** `a` and `b` equal, NULL equal to NULL. */
   readonly same: (a: Sql, b: Sql) => Sql;
+  /** `a` strictly before `b` in byte order (avoids MySQL collation mixes). */
+  readonly lt: (a: Sql, b: Sql) => Sql;
   /** `key` holds two digits or more and nothing else. */
   readonly digits: (key: Sql) => Sql;
   readonly small: (value: Sql) => Sql;
@@ -58,6 +60,7 @@ export interface Spelling {
 
 /** PostgreSQL's and SQLite's spellings of text. */
 const piped = {
+  lt: (a: Sql, b: Sql) => sql`${a} < ${b}`,
   concat: (...parts: Sql[]) => sql`(${sql.join(parts, " || ")})`,
   text: (value: Sql) => sql`CAST(${value} AS TEXT)`,
   trimZeros: (text: Sql) => sql`ltrim(${text}, '0')`,
@@ -89,6 +92,7 @@ export const spellings: Readonly<
   },
   mysql: {
     same: (a, b) => sql`${a} <=> ${b}`,
+    lt: (a, b) => sql`CAST(${a} AS BINARY) < CAST(${b} AS BINARY)`,
     digits: (key) => sql`${key} REGEXP '^[0-9]{2,}$'`,
     small: signed,
     big: signed,
@@ -180,12 +184,12 @@ export function between(
     WHEN ${lo} IS NULL AND ${hi} IS NULL THEN ${s.concat(sql`'10'`, r)}
     WHEN ${hi} IS NULL THEN ${s.concat(encoded(s, sql`CASE WHEN ${il} < 0 THEN 0 ELSE ${il} + 1 END`), r)}
     WHEN ${lo} IS NULL THEN ${s.concat(encoded(s, sql`${ih} - 1`), r)}
-    WHEN NOT (${lo} < ${hi}) THEN NULL
+    WHEN NOT (${s.lt(lo, hi)}) THEN NULL
     WHEN ${ih} - ${il} >= 2 THEN ${s.concat(encoded(s, sql`${il} + 1`), r)}
     WHEN substr(${hi}, 1, length(${lo})) = ${lo} THEN CASE WHEN ${s.trimZeros(rest)} = '' THEN NULL ELSE ${s.concat(lo, sql`substr(${ZEROS}, 1, ${zeros})`, r)} END
     ELSE ${s.concat(lo, r)}
   END`;
-  return sql`(SELECT CASE WHEN length(d.k) <= ${sql.raw(String(MAX_KEY_LENGTH))} AND (d.lo IS NULL OR d.lo < d.k) AND (d.hi IS NULL OR d.k < d.hi) THEN d.k END FROM (SELECT c.lo, c.hi, ${key} AS k FROM (SELECT b.lo, b.hi, ${decoded(s, sql.raw("b.lo"))} AS il, ${decoded(s, sql.raw("b.hi"))} AS ih FROM (SELECT (${lower}) AS lo, (${upper}) AS hi${s.fence}) AS b${s.fence}) AS c${s.fence}) AS d)`;
+  return sql`(SELECT CASE WHEN length(d.k) <= ${sql.raw(String(MAX_KEY_LENGTH))} AND (d.lo IS NULL OR ${s.lt(sql.raw("d.lo"), sql.raw("d.k"))}) AND (d.hi IS NULL OR ${s.lt(sql.raw("d.k"), sql.raw("d.hi"))}) THEN d.k END FROM (SELECT c.lo, c.hi, ${key} AS k FROM (SELECT b.lo, b.hi, ${decoded(s, sql.raw("b.lo"))} AS il, ${decoded(s, sql.raw("b.hi"))} AS ih FROM (SELECT (${lower}) AS lo, (${upper}) AS hi${s.fence}) AS b${s.fence}) AS c${s.fence}) AS d)`;
 }
 
 /** Two random digits, the last not zero: a moved key's random part. */

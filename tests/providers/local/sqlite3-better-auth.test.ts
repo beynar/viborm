@@ -411,4 +411,86 @@ describe("SQLite3 vibormAdapter targeted contracts", () => {
       partialSqlite.close();
     }
   });
+
+  test("handles literal { set } JSON values in update WHERE and non-nullable JsonNull filters consistently", async () => {
+    const jsonItem = s.model({
+      id: s.string().id(),
+      meta: s.json(),
+      count: s.int(),
+    });
+    const jsonSqlite = new Database(":memory:");
+    const jsonDb = createClient({
+      schema: { jsonItem },
+      client: jsonSqlite,
+    });
+    try {
+      const migrations = createMigrationClient(jsonDb);
+      await migrations.push();
+      const jsonAdapter = vibormAdapter(jsonDb)({
+        plugins: [
+          {
+            id: "json-edge",
+            schema: {
+              jsonItem: {
+                fields: {
+                  meta: { type: "json", required: true },
+                  count: { type: "number", required: true },
+                },
+              },
+            },
+          },
+        ],
+      });
+
+      // Literal `{ set: "hello" }` must round-trip and match in update's WHERE clause.
+      const createdSet = await jsonAdapter.create<{ id: string }>({
+        model: "jsonItem",
+        data: { meta: { set: "hello" }, count: 1 },
+      });
+      const updatedSet = await jsonAdapter.update<{
+        id: string;
+        meta: unknown;
+        count: number;
+      }>({
+        model: "jsonItem",
+        where: [{ field: "meta", value: { set: "hello" } }],
+        update: { count: 2 },
+      });
+      expect(updatedSet).toEqual({
+        id: createdSet.id,
+        meta: { set: "hello" },
+        count: 2,
+      });
+
+      // Non-nullable JSON `null` (`JsonNull`) must match `eq: null` and be excluded by `ne: null`.
+      const createdNull = await jsonAdapter.create<{ id: string }>({
+        model: "jsonItem",
+        data: { meta: null, count: 10 },
+      });
+      expect(
+        await jsonAdapter.findOne<{ id: string }>({
+          model: "jsonItem",
+          where: [{ field: "meta", value: null }],
+        })
+      ).toMatchObject({ id: createdNull.id, meta: null });
+      expect(
+        (
+          await jsonAdapter.findMany<{ id: string }>({
+            model: "jsonItem",
+            where: [{ field: "meta", operator: "ne", value: null }],
+          })
+        ).map((row) => row.id)
+      ).toEqual([createdSet.id]);
+      expect(
+        await jsonAdapter.updateMany({
+          model: "jsonItem",
+          where: [{ field: "meta", value: null }],
+          update: { count: 12 },
+        })
+      ).toBe(1);
+    } finally {
+      await jsonDb.$disconnect();
+      jsonSqlite.close();
+    }
+  });
 });

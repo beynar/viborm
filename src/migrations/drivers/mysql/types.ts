@@ -44,12 +44,15 @@ export interface MySQLPrimaryKey {
 export interface MySQLIndex {
   TABLE_NAME: string;
   INDEX_NAME: string;
-  COLUMN_NAME: string;
+  COLUMN_NAME: string | null;
   NON_UNIQUE: number; // 0 = unique, 1 = non-unique
   INDEX_TYPE: string; // BTREE, HASH, FULLTEXT, SPATIAL
   /** Where VibORM keeps a raw index's marker. */
   INDEX_COMMENT: string | null;
   SEQ_IN_INDEX: number;
+  SUB_PART?: number | null;
+  COLLATION?: string | null;
+  EXPRESSION?: string | null;
 }
 
 export interface MySQLForeignKey {

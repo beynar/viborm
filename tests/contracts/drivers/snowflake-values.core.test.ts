@@ -187,6 +187,9 @@ describe("Snowflake answers", () => {
     expect(() =>
       decodeValue(column("timestamp_ntz"), "9000000000000000.000000000")
     ).toThrow("cannot read");
+    expect(() => decodeValue(column("date"), "99999999999")).toThrow(
+      "cannot read"
+    );
   });
 
   it("answers null for NULL and the text for a type it does not know", () => {

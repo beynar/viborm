@@ -7,7 +7,10 @@
  * one transaction of (`executeDispatchGroup`), run again the same way.
  */
 
+import { bindExecutionTransactionPhases } from "@drivers/execution-context";
 import { SurrealDriver } from "@drivers/surrealdb";
+import { surrealName } from "@drivers/surrealdb/read-backend";
+import { ReplayedTransaction } from "@drivers/surrealdb/transaction";
 import { TransactionError } from "@errors";
 import {
   executeDispatchGroup,
@@ -86,6 +89,9 @@ describe("SurrealDB: a statement refused at the commit of its own transaction", 
   });
 });
 
+const BATCH_MARKER = /RETURN "(viborm:\|[^"]+)"/;
+const ANY_BATCH_MARKER = /RETURN "viborm:\|[^"]+"/g;
+
 /** A connected client answering a batch, whose first `failures` sends fail with `error`. */
 function refusingBatchClient(failures: number, error = CONFLICT) {
   const sent: string[] = [];
@@ -94,10 +100,11 @@ function refusingBatchClient(failures: number, error = CONFLICT) {
       sent.push(text);
       if (sent.length <= failures) return Promise.reject(new Error(error));
       // `BEGIN`, each statement and its marker, `COMMIT`.
-      const statements = text.split('RETURN "viborm:|"').length - 1;
+      const marker = BATCH_MARKER.exec(text)?.[1] ?? "viborm:|";
+      const statements = text.split(`RETURN "${marker}"`).length - 1;
       return Promise.resolve([
         null,
-        ...Array.from({ length: statements }, () => [[], "viborm:|"]).flat(),
+        ...Array.from({ length: statements }, () => [[], marker]).flat(),
         null,
       ]);
     },
@@ -121,6 +128,9 @@ describe("SurrealDB: statements a migration commits together", () => {
   const request =
     'BEGIN; DEFINE TABLE card SCHEMAFULL;; RETURN "viborm:|"; DEFINE FIELD n ON card TYPE int;; RETURN "viborm:|"; COMMIT;';
 
+  const normalize = (texts: readonly string[]) =>
+    texts.map((text) => text.replace(ANY_BATCH_MARKER, 'RETURN "viborm:|"'));
+
   it("are one request, one transaction, run again until it commits", async () => {
     const { client, sent } = refusingBatchClient(2);
     await executeDispatchGroup(
@@ -128,7 +138,7 @@ describe("SurrealDB: statements a migration commits together", () => {
       bytes,
       dispatches
     );
-    expect(sent).toEqual(new Array(3).fill(request));
+    expect(normalize(sent)).toEqual(new Array(3).fill(request));
   });
 
   it("are sent once when refused for anything but a conflict", async () => {
@@ -136,7 +146,7 @@ describe("SurrealDB: statements a migration commits together", () => {
     await expect(
       executeDispatchGroup(new SurrealDriver({ client }), bytes, dispatches)
     ).rejects.toThrow("already exists");
-    expect(sent).toEqual([request]);
+    expect(normalize(sent)).toEqual([request]);
   });
 
   it("fail with the conflict once every attempt met one", async () => {
@@ -184,5 +194,99 @@ describe("SurrealDB: a transaction refused at its commit", () => {
     await driver._transaction(async () => undefined);
     expect(commits).toHaveLength(5);
     expect(taken).toEqual([20, 40, 80, 160]);
+  });
+});
+
+describe("SurrealDB Round 2 adversarial regressions", () => {
+  it("offsets $pN placeholders only outside quoted literals and uses a collision-safe batch sentinel", async () => {
+    const sent: { text: string; values: Record<string, unknown> }[] = [];
+    const client = {
+      query(text: string, values: Record<string, unknown>) {
+        sent.push({ text, values });
+        const marker = BATCH_MARKER.exec(text)?.[1] ?? "viborm:|";
+        return Promise.resolve([
+          null,
+          [{ a: 1 }],
+          marker,
+          "viborm:|",
+          marker,
+          null,
+        ]);
+      },
+    } as unknown as Surreal;
+    const driver = new SurrealDriver({ client });
+    const results = await driver._executeBatch([
+      { sql: "SELECT $p1 AS a", params: [1] },
+      { sql: 'SELECT "$p1" AS literal, $p1 AS bound', params: [2] },
+    ]);
+    expect(results).toHaveLength(2);
+    expect(sent[0]!.text).toContain('SELECT "$p1" AS literal, $p2 AS bound');
+    expect(sent[0]!.values).toEqual({ p1: 1, p2: 2 });
+  });
+
+  it("ReplayedTransaction does not replay a previously failed statement on savepoint rollback", async () => {
+    const executed: string[] = [];
+    let failFirst = true;
+    const makeTx = () => ({
+      query(text: string) {
+        executed.push(text);
+        if (text === "INSERT FAIL" && failFirst) {
+          failFirst = false;
+          return Promise.reject(new Error("unique violation"));
+        }
+        return Promise.resolve([[{ ok: 1 }]]);
+      },
+      commit: () => Promise.resolve(),
+      cancel: () => Promise.resolve(),
+    });
+    const client = {
+      beginTransaction: () => Promise.resolve(makeTx()),
+    } as unknown as Surreal;
+    const tx = await ReplayedTransaction.begin(client);
+    await expect(tx.query("INSERT FAIL", {})).rejects.toThrow(
+      "unique violation"
+    );
+    await tx.query("INSERT OK", {});
+    const mark = tx.mark;
+    await tx.query("INSERT ROLLBACK", {});
+    await tx.rollbackTo(mark);
+    expect(executed).toEqual([
+      "INSERT FAIL",
+      "INSERT OK",
+      "INSERT ROLLBACK",
+      "INSERT OK",
+    ]);
+    await tx.commit();
+  });
+
+  it("SurrealDriver.transaction notifies readyToCommit and committed phases", async () => {
+    const events: string[] = [];
+    const client = {
+      beginTransaction: () =>
+        Promise.resolve({
+          query: () => Promise.resolve([]),
+          commit: () => {
+            events.push("commit");
+            return Promise.resolve();
+          },
+          cancel: () => Promise.resolve(),
+        }),
+    } as unknown as Surreal;
+    const driver = new SurrealDriver({ client });
+    const context = bindExecutionTransactionPhases(
+      { operation: "transaction" },
+      {
+        readyToCommit: () => events.push("readyToCommit"),
+        committed: () => events.push("committed"),
+      }
+    );
+    await driver._transaction(async () => "done", undefined, context);
+    expect(events).toEqual(["readyToCommit", "commit", "committed"]);
+  });
+
+  it("surrealName quotes hyphenated mapped identifiers and leaves plain identifiers unquoted", () => {
+    expect(surrealName("order-items").toStatement()).toBe("`order-items`");
+    expect(surrealName("first-name").toStatement()).toBe("`first-name`");
+    expect(surrealName("users").toStatement()).toBe("users");
   });
 });

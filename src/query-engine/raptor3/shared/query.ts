@@ -2812,15 +2812,17 @@ export abstract class Queries {
     model: AnyModel,
     args: Partial<Arguments>,
     internal = false,
-    path = ""
+    path = "",
+    namedSelect: unknown = args.select
   ): PreparedProjection {
     const added = internal
       ? undefined
-      : this.domain?.project?.preparing(model, args.select, path);
+      : this.domain?.project?.preparing(model, namedSelect, path);
     const scalars =
       args.select === undefined ||
       (added === undefined && namesDefault(model, args.select));
-    const shared = scalars && args.include === undefined;
+    const shared =
+      scalars && args.include === undefined && namedSelect === undefined;
     const defaults = added?.defaults ?? this.#views.defaultProjections;
     if (shared) {
       const resolved = defaults.get(model);

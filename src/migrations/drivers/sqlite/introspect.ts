@@ -92,7 +92,6 @@ function columnDefault(value: string | null): string | undefined {
   if (value === null) return;
   return LITERAL_DEFAULT.test(value) ? value : `(${value})`;
 }
-const AUTOINCREMENT = /\bAUTOINCREMENT\b/i;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -437,6 +436,19 @@ export async function introspect(
     }
   }
 
+  const pkColumnsByTable = new Map<string, string[]>();
+  for (const [name, cols] of columnsByTable) {
+    const pkCols = cols
+      .filter((col) => int(col.pk) > 0)
+      .sort((a, b) => int(a.pk) - int(b.pk))
+      .map((col) => col.name);
+    if (pkCols.length > 0) {
+      pkColumnsByTable.set(name, pkCols);
+      const lower = name.toLowerCase();
+      if (!pkColumnsByTable.has(lower)) pkColumnsByTable.set(lower, pkCols);
+    }
+  }
+
   for (const tableRow of tableRows) {
     const tableName = tableRow.name;
 
@@ -467,7 +479,15 @@ export async function introspect(
       );
 
     const tableSql = tableRow.sql;
-    const hasAutoincrement = AUTOINCREMENT.test(tableSql ?? "");
+    const autoIncrementColumns = new Set(
+      definitions
+        .filter(
+          (definition) =>
+            definition.columnName !== undefined &&
+            sqliteDefinitionKeywords(definition.text).includes("AUTOINCREMENT")
+        )
+        .map((definition) => definition.columnName!.toLowerCase())
+    );
     const tableCols = columnsByTable.get(tableName) ?? [];
     const tableIndexes = indexesByTable.get(tableName) ?? [];
     const keyIndexed = tableIndexes.some(({ origin }) => origin === "pk");
@@ -496,7 +516,8 @@ export async function introspect(
           : `${type}${sqliteEnumCheckSuffix(tableSql, col.name) ?? ""}`,
         nullable,
         default: columnDefault(col.dflt_value),
-        autoIncrement: pk === 1 && hasAutoincrement,
+        autoIncrement:
+          pk === 1 && autoIncrementColumns.has(col.name.toLowerCase()),
         // The declared domain, recovered from the reserved CHECK constraint
         // the driver wrote. Nothing else on this dialect carries it: the type
         // is `INTEGER` (or `TEXT`) at every precision and scale, and the
@@ -630,11 +651,31 @@ export async function introspect(
       const sorted = fkCols.sort((a, b) => int(a.seq) - int(b.seq));
       const first = sorted[0];
       if (first) {
+        const refPk =
+          pkColumnsByTable.get(first.table) ??
+          pkColumnsByTable.get(first.table.toLowerCase());
+        const referencedColumns = sorted.map((f, index) => {
+          if (f.to !== null && f.to !== undefined) return f.to;
+          const resolved = refPk?.[index];
+          if (!resolved) {
+            throw new MigrationError(
+              `Foreign key "${tableName}_fk_${id}" references "${first.table}" without explicit columns, but "${first.table}" has no matching primary key column.`,
+              VibORMErrorCode.MIGRATION_INVALID_STATE,
+              {
+                meta: {
+                  table: tableName,
+                  referencedTable: first.table,
+                },
+              }
+            );
+          }
+          return resolved;
+        });
         foreignKeys.push({
           name: `${tableName}_fk_${id}`,
           columns: sorted.map((f) => f.from),
           referencedTable: first.table,
-          referencedColumns: sorted.map((f) => f.to),
+          referencedColumns,
           onDelete: mapReferentialAction(first.on_delete),
           onUpdate: mapReferentialAction(first.on_update),
         });

@@ -187,10 +187,14 @@ const showRows: ShowRows = (context, wants, told) => {
             ...args.include,
           };
           return {
-            // Whole rows, beside those.
+            // Whole rows, beside those, keeping the caller's admitted `select`
+            // identity so field read-gate refusals still fire.
             projection: queries.prepareProjection(
               model,
-              Object.keys(beside).length > 0 ? { include: beside } : {}
+              Object.keys(beside).length > 0 ? { include: beside } : {},
+              false,
+              "",
+              select
             ),
             cut(rows, kind) {
               if (kind && wants(name, kind) && rows.length > 0)

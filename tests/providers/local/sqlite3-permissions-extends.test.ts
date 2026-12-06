@@ -6,6 +6,7 @@ import { ForbiddenError } from "@errors";
 import { s } from "@schema";
 import { createModelFieldRefs } from "@schema/field-ref";
 import { extension, methods } from "@src/index";
+import { on } from "@src/on";
 import { permissions, type Rule } from "@src/permissions";
 import { softDelete } from "@src/soft-delete";
 import { v } from "@src/validation";
@@ -1235,6 +1236,81 @@ test.each([
     await expect(db.$as({ admin: false }).post.findMany()).rejects.toThrow(
       "$if names one control and exactly one test of it"
     );
+  } finally {
+    await base.$disconnect();
+  }
+});
+
+test("viborm/on watch preserves permissions read-gate select refusals and detaches Buffer blobs", async () => {
+  const item = s.model({
+    id: s.string().id(),
+    ownerId: s.string(),
+    name: s.string(),
+    secret: s.string(),
+    payload: s.blob().nullable(),
+  });
+  const base = createClient({ schema: { item }, dataDir: ":memory:" });
+  try {
+    await syncLiveSchema(base);
+    await base.item.create({
+      data: {
+        id: "i1",
+        ownerId: "u1",
+        name: "before",
+        secret: "top-secret",
+        payload: Buffer.from([1, 2, 3]),
+      },
+    });
+    const policy = permissions({
+      actor: v.object({ userId: v.string() }),
+      models: {
+        item: {
+          actions: { read: [], update: [], seeSecret: ["read"] },
+          read: true,
+          update: true,
+          seeSecret: { ownerId: { actor: "userId" } },
+          fields: { secret: { read: "seeSecret" } },
+        },
+      },
+    });
+    const seen: Buffer[] = [];
+    const watched = base
+      .$extends(
+        on({
+          item: {
+            update(rows) {
+              for (const row of rows) {
+                if (row.payload instanceof Uint8Array) {
+                  row.payload[0] = 99;
+                  seen.push(Buffer.from(row.payload));
+                }
+              }
+            },
+          },
+        })
+      )
+      .$extends(policy);
+
+    // Selecting a gated field on update must still throw V4001 and roll back even when `on` watches writes.
+    await expect(
+      watched.$as({ userId: "other" }).item.update({
+        where: { id: "i1" },
+        data: { name: "tampered" },
+        select: { id: true, secret: true },
+      })
+    ).rejects.toThrow("select.secret");
+    expect((await base.item.findUnique({ where: { id: "i1" } }))?.name).toBe(
+      "before"
+    );
+
+    // Mutating a Buffer blob inside an `on` hook must not mutate the caller's returned Buffer.
+    const updated = await watched.$as({ userId: "u1" }).item.update({
+      where: { id: "i1" },
+      data: { name: "after" },
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]![0]).toBe(99);
+    expect(updated.payload?.[0]).toBe(1);
   } finally {
     await base.$disconnect();
   }

@@ -68,11 +68,13 @@ function refuse(what: string): never {
   );
 }
 
-function name(identifier: string): Sql {
+export function surrealName(identifier: string): Sql {
   if (IDENTIFIER.test(identifier)) return sql.raw(identifier);
   if (QUOTABLE.test(identifier)) return sql.raw(`\`${identifier}\``);
   return refuse(`the name '${identifier}'`);
 }
+
+const name = surrealName;
 
 function tableOf(model: AnyModel): string {
   return model["~"].names.sql!;

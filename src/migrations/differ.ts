@@ -170,6 +170,7 @@ function columnPropertiesEqual(
   return (
     normalizeType(a.type) === normalizeType(b.type) &&
     a.nullable === b.nullable &&
+    Boolean(a.autoIncrement) === Boolean(b.autoIncrement) &&
     normalizeDefault(a.default, a.type) ===
       normalizeDefault(b.default, b.type) &&
     // The declared domain is compared beside the physical type, not instead of
@@ -903,13 +904,29 @@ export async function diff(
   if (current.enums || desired.enums) {
     const currentEnums = new Map((current.enums || []).map((e) => [e.name, e]));
     const desiredEnums = new Map((desired.enums || []).map((e) => [e.name, e]));
-    const dependentColumnsOf = (enumName: string) => {
+    const droppedTables = new Set(
+      operations
+        .filter((op) => op.type === "dropTable")
+        .map((op) => op.tableName)
+    );
+    const droppedColumns = new Set(
+      operations
+        .filter((op) => op.type === "dropColumn")
+        .map((op) => `${op.tableName}\0${op.columnName}`)
+    );
+    const dependentColumnsOf = (enumName: string, excludeDropped = false) => {
       const cols = current.tables.flatMap((table) =>
-        table.columns.flatMap((column) =>
-          column.type === enumName || column.type === `${enumName}[]`
-            ? [{ tableName: table.name, columnName: column.name }]
-            : []
-        )
+        excludeDropped && droppedTables.has(table.name)
+          ? []
+          : table.columns.flatMap((column) =>
+              (column.type === enumName || column.type === `${enumName}[]`) &&
+              !(
+                excludeDropped &&
+                droppedColumns.has(`${table.name}\0${column.name}`)
+              )
+                ? [{ tableName: table.name, columnName: column.name }]
+                : []
+            )
       );
       return cols.length > 0 ? cols : undefined;
     };
@@ -954,7 +971,7 @@ export async function diff(
             addValues: addValues.length > 0 ? addValues : undefined,
             removeValues: removeValues.length > 0 ? removeValues : undefined,
             newValues: desiredEnum.values,
-            dependentColumns: dependentColumnsOf(name),
+            dependentColumns: dependentColumnsOf(name, true),
           });
         }
       }

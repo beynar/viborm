@@ -98,16 +98,25 @@ const SUPERSEDED_INDEX_DROP_PRIORITY =
  */
 function supersededIndexDrops(operations: DiffOperation[]): Set<DiffOperation> {
   const createdIndexNames = new Set<string>();
+  const tablesCreatingIndex = new Set<string>();
   const tablesLosingColumns = new Set<string>();
+  const tablesAlteringEnum = new Set<string>();
   for (const op of operations) {
     if (op.type === "createIndex") {
       createdIndexNames.add(op.index.name);
+      tablesCreatingIndex.add(op.tableName);
     } else if (op.type === "addUniqueConstraint") {
       createdIndexNames.add(op.constraint.name);
-    } else if (op.type === "addPrimaryKey" && op.primaryKey.name) {
-      createdIndexNames.add(op.primaryKey.name);
+      tablesCreatingIndex.add(op.tableName);
+    } else if (op.type === "addPrimaryKey") {
+      if (op.primaryKey.name) createdIndexNames.add(op.primaryKey.name);
+      tablesCreatingIndex.add(op.tableName);
     } else if (op.type === "dropColumn") {
       tablesLosingColumns.add(op.tableName);
+    } else if (op.type === "alterEnum" && op.dependentColumns) {
+      for (const dep of op.dependentColumns) {
+        tablesAlteringEnum.add(dep.tableName);
+      }
     }
   }
 
@@ -115,12 +124,14 @@ function supersededIndexDrops(operations: DiffOperation[]): Set<DiffOperation> {
   for (const op of operations) {
     if (
       op.type === "dropIndex" &&
-      // A raw index covers no foreign key, so 1553 never holds it; and a table
-      // rebuild before its drop would have to re-create it, from a template
-      // a removed declaration no longer has.
+      // Only defer when a replacement index/constraint is being created on the
+      // same table (MySQL 1553), and never when the table drops a column or
+      // alters an enum (partial indexes on enum columns must drop first).
       !op.raw &&
+      tablesCreatingIndex.has(op.tableName) &&
       !createdIndexNames.has(op.indexName) &&
-      !tablesLosingColumns.has(op.tableName)
+      !tablesLosingColumns.has(op.tableName) &&
+      !tablesAlteringEnum.has(op.tableName)
     ) {
       superseded.add(op);
     }
@@ -144,12 +155,27 @@ function supersededIndexDrops(operations: DiffOperation[]): Set<DiffOperation> {
  * Views are dropped before all of it and created after all of it; their
  * order among themselves is `withViewReplacements`'.
  */
+/**
+ * Slot for `alterEnum` operations that rewrite/recreate the enum type
+ * (removing or reordering values): after drop operations (2-7) so dropped
+ * partial indexes, columns, and tables do not block type recreation, and
+ * before creates/renames/alters (8-12). Additive-only `alterEnum` stays at 1.5.
+ */
+const RECREATING_ALTER_ENUM_PRIORITY = 7.5;
+
 export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
   const superseded = supersededIndexDrops(operations);
-  const priorityOf = (op: DiffOperation) =>
-    superseded.has(op)
-      ? SUPERSEDED_INDEX_DROP_PRIORITY
-      : OPERATION_PRIORITY[op.type];
+  const priorityOf = (op: DiffOperation) => {
+    if (superseded.has(op)) return SUPERSEDED_INDEX_DROP_PRIORITY;
+    if (
+      op.type === "alterEnum" &&
+      (Boolean(op.removeValues?.length) ||
+        (op.newValues !== undefined && !op.addValues?.length))
+    ) {
+      return RECREATING_ALTER_ENUM_PRIORITY;
+    }
+    return OPERATION_PRIORITY[op.type];
+  };
   const baseline = operations
     .map((operation, index) => ({ operation, index }))
     .sort((a, b) => priorityOf(a.operation) - priorityOf(b.operation));
