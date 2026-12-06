@@ -23,6 +23,8 @@ const IN_PATTERN = / IN /;
 const REQUIRED_AGGREGATE_RESULT_ROW_PATTERN = /Missing row\./;
 const EXISTS_PATTERN = /EXISTS/i;
 const REQUIRED_EXISTENCE_RESULT_ROW_PATTERN = /Missing row\./;
+const CREATE_CONFLICT_ORG_ID = /create conflicts on 'orgId'/;
+const UPDATE_CONFLICT_ORG_ID = /update conflicts on 'orgId'/;
 
 const parent = s
   .model({ id: s.int().id(), children: s.toMany(() => child) })
@@ -796,5 +798,128 @@ describe("adversarial V1 query repairs", () => {
     assert.equal(chunks[0]!.end, 1000);
     assert.equal(chunks.at(-1)!.end, 80_000);
     assert.ok(visited < 1_500_000, `compiled ${visited} values`);
+  });
+
+  it("validates and detects conflicts across two to-one relations sharing an FK column", async () => {
+    const org = s.model({
+      id: s.string().id(),
+      members: s.toMany(() => member),
+      docs: s.toMany(() => doc),
+    });
+    const member = s
+      .model({
+        orgId: s.string(),
+        userId: s.string(),
+        org: s
+          .toOne(() => org)
+          .fields("orgId")
+          .references("id"),
+        docs: s.toMany(() => doc),
+      })
+      .id(["orgId", "userId"]);
+    const doc = s.model({
+      id: s.string().id(),
+      orgId: s.string(),
+      ownerUserId: s.string().nullable(),
+      org: s
+        .toOne(() => org)
+        .fields("orgId")
+        .references("id"),
+      owner: s
+        .toOne(() => member)
+        .fields("orgId", "ownerUserId")
+        .references("orgId", "userId"),
+    });
+
+    const database = new Database(":memory:");
+    const driver = new SQLite3Driver({ client: database });
+    const client = createClient({ schema: { org, member, doc }, driver });
+    try {
+      database.exec(`
+        CREATE TABLE org (id TEXT PRIMARY KEY);
+        CREATE TABLE member (
+          orgId TEXT NOT NULL REFERENCES org(id),
+          userId TEXT NOT NULL,
+          PRIMARY KEY (orgId, userId)
+        );
+        CREATE TABLE doc (
+          id TEXT PRIMARY KEY,
+          orgId TEXT NOT NULL REFERENCES org(id),
+          ownerUserId TEXT,
+          FOREIGN KEY (orgId, ownerUserId) REFERENCES member(orgId, userId)
+        );
+      `);
+      await client.org.createMany({ data: [{ id: "o1" }, { id: "o2" }] });
+      await client.member.createMany({
+        data: [
+          { orgId: "o1", userId: "u1" },
+          { orgId: "o2", userId: "u1" },
+        ],
+      });
+
+      // Only connecting `org` satisfies the required `orgId` without supplying `owner` (Opus #3).
+      const solo = await client.doc.create({
+        data: { id: "d0", org: { connect: { id: "o1" } } },
+      });
+      assert.deepEqual(solo, { id: "d0", orgId: "o1", ownerUserId: null });
+
+      // Matching `orgId` across both relations succeeds.
+      const matched = await client.doc.create({
+        data: {
+          id: "d1",
+          org: { connect: { id: "o1" } },
+          owner: { connect: { orgId_userId: { orgId: "o1", userId: "u1" } } },
+        },
+      });
+      assert.deepEqual(matched, { id: "d1", orgId: "o1", ownerUserId: "u1" });
+
+      // Conflicting `orgId` across two relations is refused on create (both orders) (Opus #1).
+      await assert.rejects(
+        client.doc.create({
+          data: {
+            id: "d2",
+            org: { connect: { id: "o1" } },
+            owner: {
+              connect: { orgId_userId: { orgId: "o2", userId: "u1" } },
+            },
+          },
+        }),
+        CREATE_CONFLICT_ORG_ID
+      );
+      await assert.rejects(
+        client.doc.create({
+          data: {
+            id: "d3",
+            owner: {
+              connect: { orgId_userId: { orgId: "o2", userId: "u1" } },
+            },
+            org: { connect: { id: "o1" } },
+          },
+        }),
+        CREATE_CONFLICT_ORG_ID
+      );
+
+      // Conflicting `orgId` across two relations is also refused on update (Opus #1).
+      await assert.rejects(
+        client.doc.update({
+          where: { id: "d1" },
+          data: {
+            org: { connect: { id: "o1" } },
+            owner: {
+              connect: { orgId_userId: { orgId: "o2", userId: "u1" } },
+            },
+          },
+        }),
+        UPDATE_CONFLICT_ORG_ID
+      );
+      assert.deepEqual(await client.doc.findUnique({ where: { id: "d1" } }), {
+        id: "d1",
+        orgId: "o1",
+        ownerUserId: "u1",
+      });
+    } finally {
+      await client.$disconnect();
+      database.close();
+    }
   });
 });

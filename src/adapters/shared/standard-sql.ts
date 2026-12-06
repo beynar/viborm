@@ -53,7 +53,7 @@ export const stringifyJson = (value: unknown): string =>
     typeof v === "bigint" ? v.toString() : v
   );
 
-const JSON_PATH_ARRAY_INDEX = /^\d+$/;
+export const JSON_PATH_ARRAY_INDEX = /^\d+$/;
 
 /**
  * Build a MySQL/SQLite JSONPath string from path segments: '$' plus `[N]`

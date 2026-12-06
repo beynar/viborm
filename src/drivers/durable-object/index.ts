@@ -329,7 +329,11 @@ export function createDurableObjectDriver(
     const driver = new DurableObjectDriver(
       storage,
       adapter ??
-        new SQLiteAdapter({ temporaryObjects: false, deepExpressions: false })
+        new SQLiteAdapter({
+          temporaryObjects: false,
+          deepExpressions: false,
+          castBigIntLiterals: true,
+        })
     );
     drivers.set(storage.sql, driver);
     return driver;

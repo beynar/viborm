@@ -339,6 +339,14 @@ export interface SQLiteAdapterOptions {
    * D1's `meta.changes` does. Defaults to `false`, SQLite's own count.
    */
   readonly countsCascadedChanges?: boolean;
+  /**
+   * Whether `bigint` parameters must be cast with `CAST(? AS INTEGER)` because
+   * the transport binds them as decimal strings (Cloudflare D1 binds every
+   * bigint as TEXT; Durable Objects bind `|x| > 2^53 - 1` as TEXT). Without the
+   * cast, affinity-less expressions such as `HAVING MAX(col) > ?` compare
+   * INTEGER against TEXT by storage class. Defaults to `false`.
+   */
+  readonly castBigIntLiterals?: boolean;
 }
 
 /**
@@ -347,6 +355,18 @@ export interface SQLiteAdapterOptions {
  * hook (`driver.adapter.result.parseField = …`) changes only its own adapter,
  * as before, while a driver per request no longer rebuilds every closure.
  */
+const SQLITE_CAST_BIGINT_VALUE = (value: unknown): Sql => {
+  if (typeof value === "bigint") {
+    const digits = String(value);
+    if (sqliteIntegerPrecision(digits) === undefined)
+      throw new UnsupportedOperationError(
+        "SQLite bigint values must fit signed 64-bit integers."
+      );
+    return new Sql(COEFFICIENT, [digits]);
+  }
+  return sql`${value}`;
+};
+
 const SQLITE_LITERALS = {
   ...createStandardLiterals(),
 
@@ -635,15 +655,16 @@ const SQLITE_ARRAYS = {
   // describes one member.
   enumValue: sqliteJsonListValue,
 
-  // Check if value exists in JSON array using json_each
+  // Check if value exists in JSON array using json_each; preserve SQL 3-valued
+  // NULL semantics when the column itself is NULL (matching PG, MySQL, Snowflake).
   has: (column: Sql, value: Sql): Sql =>
-    sql`EXISTS (SELECT 1 FROM json_each(${column}) WHERE value = ${value})`,
+    sql`CASE WHEN ${column} IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM json_each(${column}) WHERE value = ${value}) END`,
 
   hasEvery: (column: Sql, values: Sql): Sql =>
-    sql`(SELECT COUNT(*) FROM json_each(${values}) WHERE value IN (SELECT value FROM json_each(${column}))) = json_array_length(${values})`,
+    sql`CASE WHEN ${column} IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM json_each(${values}) WHERE value IN (SELECT value FROM json_each(${column}))) = json_array_length(${values}) END`,
 
   hasSome: (column: Sql, values: Sql): Sql =>
-    sql`EXISTS (SELECT 1 FROM json_each(${column}) AS a, json_each(${values}) AS b WHERE a.value = b.value)`,
+    sql`CASE WHEN ${column} IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM json_each(${column}) AS a, json_each(${values}) AS b WHERE a.value = b.value) END`,
 
   isEmpty: (column: Sql): Sql =>
     sql`(json_array_length(${column}) = 0 OR ${column} IS NULL)`,
@@ -976,9 +997,13 @@ export class SQLiteAdapter implements DatabaseAdapter {
       compoundSelectTerms,
       relationsPerStatement,
       countsCascadedChanges,
+      castBigIntLiterals = false,
     } = options;
     this.geoPoint = createSqliteGeoPoint(this);
     installGeoPointSql(this, this.geoPoint);
+    if (castBigIntLiterals) {
+      this.literals.value = SQLITE_CAST_BIGINT_VALUE;
+    }
     if (!deepExpressions) {
       this.subqueries.existsCheck = SQLITE_SHALLOW_EXISTS_CHECK;
       // A derived table's `WHERE` is resolved on its own branch: a level's
@@ -993,7 +1018,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
     if (relationsPerStatement !== undefined)
       this.capabilities.relationsPerStatement = relationsPerStatement;
     if (countsCascadedChanges) this.capabilities.countsCascadedChanges = true;
-    const profileKey = `${temporaryObjects ? 1 : 0}:${deepExpressions ? 1 : 0}:${sharedRelationBodies ? 1 : 0}:${compoundSelectTerms ?? ""}:${relationsPerStatement ?? ""}:${countsCascadedChanges ? 1 : 0}`;
+    const profileKey = `${temporaryObjects ? 1 : 0}:${deepExpressions ? 1 : 0}:${sharedRelationBodies ? 1 : 0}:${compoundSelectTerms ?? ""}:${relationsPerStatement ?? ""}:${countsCascadedChanges ? 1 : 0}:${castBigIntLiterals ? 1 : 0}`;
     const adapter = this;
     let batchRefs: BatchReferenceSqlAdapter | undefined;
     installAdapterInternals(this, {

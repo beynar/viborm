@@ -222,22 +222,86 @@ function projectTools(fromProject: (specifier: string) => Promise<unknown>) {
       const extend = Reflect.get(client, "$extends") as (
         extension: unknown
       ) => object;
-      return extend.call(
-        client,
-        instrumentation({
-          logging: {
-            query: ({ sql, params, duration }) =>
-              report.statement({ sql, params, duration }),
-            includeSql: true,
-            includeParams: true,
-          },
-          tracing: {
-            tracer: recordingTracer(report.span),
-            includeSql: true,
-            includeParams: true,
-          },
-        })
-      );
+      const tracer = recordingTracer(report.span);
+      try {
+        return extend.call(
+          client,
+          instrumentation({
+            logging: {
+              query: ({ sql, params, duration }) =>
+                report.statement({ sql, params, duration }),
+              includeSql: true,
+              includeParams: true,
+            },
+            tracing: {
+              tracer,
+              includeSql: true,
+              includeParams: true,
+            },
+          })
+        );
+      } catch (error) {
+        const alreadyInstalled =
+          error instanceof Error &&
+          error.message.includes("viborm.instrumentation");
+        if (!alreadyInstalled) throw error;
+        const viborm = (await fromProject("viborm")) as {
+          extension: (name: string, ...parts: unknown[]) => unknown;
+          unit: (
+            fn: (
+              u: { readonly kind: string },
+              next: () => Promise<{ readonly durationMs?: number }>
+            ) => Promise<void>
+          ) => unknown;
+          text: (u: unknown) => string | undefined;
+          parameters: (u: unknown) => readonly unknown[] | undefined;
+          origin: (u: unknown) => {
+            readonly model?: string;
+            readonly operation?: string;
+          };
+          failure: (end: unknown) => unknown;
+        };
+        return extend.call(
+          client,
+          viborm.extension(
+            "viborm.studio.trace",
+            viborm.unit(async (u, next) => {
+              const { model, operation } = viborm.origin(u);
+              const spanName =
+                u.kind === "operation"
+                  ? `viborm.${model ?? "client"}.${operation ?? "operation"}`
+                  : `viborm.${u.kind}`;
+              await tracer.startActiveSpan(spanName, async (span) => {
+                if (model) span.setAttribute("viborm.model", model);
+                if (operation) span.setAttribute("viborm.operation", operation);
+                const sqlText =
+                  u.kind === "statement" ? viborm.text(u) : undefined;
+                const params =
+                  u.kind === "statement" ? viborm.parameters(u) : undefined;
+                if (sqlText !== undefined)
+                  span.setAttribute("db.statement", sqlText);
+                try {
+                  const end = await next();
+                  const err = viborm.failure(end);
+                  if (err instanceof Error) {
+                    span.recordException(err);
+                    span.setStatus({ code: 2, message: err.message });
+                  }
+                  if (u.kind === "statement" && sqlText !== undefined) {
+                    report.statement({
+                      sql: sqlText,
+                      params: params ? [...params] : undefined,
+                      duration: end.durationMs ?? 0,
+                    });
+                  }
+                } finally {
+                  span.end();
+                }
+              });
+            })
+          )
+        );
+      }
     },
   };
 }

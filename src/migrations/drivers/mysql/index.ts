@@ -1440,17 +1440,27 @@ export class MySQLMigrationDriver
       return [`-- MySQL: no dependent columns found for enum "${enumName}"`];
     }
 
+    const physicalContext = {
+      ...context,
+      currentSchema: this.schemaAtOperation(context),
+    };
     const statements: string[] = [];
     const enumType = this.getEnumColumnType("", "", newValues);
+    const allowedDefaults = new Set(
+      newValues.map((value) => mysqlStringLiteral(value))
+    );
+    const removedDefaults = new Set(
+      (op.removeValues ?? []).map((value) => mysqlStringLiteral(value))
+    );
 
     // Migrate rows off removed values before MODIFY COLUMN — with rows still
     // holding a removed value, MODIFY errors in strict mode. Replacement
     // targets must already exist in the old enum (surviving values or NULL);
     // mapping to a value added in the same alter is not supported.
-    statements.push(...this.buildEnumReplacementUpdates(op, context));
+    statements.push(...this.buildEnumReplacementUpdates(op, physicalContext));
 
     for (const dep of dependentColumns) {
-      const currentTable = context.currentSchema?.tables.find(
+      const currentTable = physicalContext.currentSchema?.tables.find(
         (t) => t.name === dep.tableName
       );
       const column = currentTable?.columns.find(
@@ -1467,8 +1477,12 @@ export class MySQLMigrationDriver
       const table = this.tableRef(dep.tableName, context.destination);
       const col = this.escapeIdentifier(dep.columnName);
       const nullable = column.nullable ? "" : " NOT NULL";
-      const defaultVal =
-        column.default !== undefined ? ` DEFAULT ${column.default}` : "";
+      const keepDefault =
+        column.default !== undefined &&
+        !removedDefaults.has(column.default) &&
+        (column.default.toUpperCase() === "NULL" ||
+          allowedDefaults.has(column.default));
+      const defaultVal = keepDefault ? ` DEFAULT ${column.default}` : "";
 
       statements.push(
         `ALTER TABLE ${table} MODIFY COLUMN ${col} ${enumType}${nullable}${defaultVal}`

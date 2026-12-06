@@ -123,7 +123,7 @@ function sqliteAffinity(type: string): string {
  * 2^53. A BLOB target stores values verbatim, and NUMERIC is the JSON
  * container's, whose CAST would read every JSON object as 0.
  */
-function sqliteConvertingAffinity(
+export function sqliteConvertingAffinity(
   from: ColumnDef,
   to: ColumnDef
 ): "INTEGER" | "REAL" | "TEXT" | undefined {
@@ -134,6 +134,17 @@ function sqliteConvertingAffinity(
     : undefined;
 }
 
+function sqliteEnumCheckType(
+  columnName: string,
+  values: readonly string[]
+): string {
+  const escapedValues = values
+    .map((v) => `'${v.replace(/'/g, "''")}'`)
+    .join(", ");
+  const escapedColumn = `"${columnName.replace(/"/g, '""')}"`;
+  return `TEXT CHECK(${escapedColumn} IN (${escapedValues}))`;
+}
+
 /**
  * One preceding operation of the batch, applied to the table definition a later
  * recreation will rebuild. `SQLite3MigrationDriver.getCurrentTable` explains
@@ -141,6 +152,40 @@ function sqliteConvertingAffinity(
  * when it is left behind.
  */
 function applyToTable(table: TableDef, op: DiffOperation): TableDef {
+  if (op.type === "alterEnum") {
+    if (!(op.newValues?.length && op.dependentColumns?.length)) return table;
+    const targetCols = new Set(
+      op.dependentColumns
+        .filter((dep) => dep.tableName === table.name)
+        .map((dep) => dep.columnName)
+    );
+    if (targetCols.size === 0) return table;
+    return {
+      ...table,
+      columns: table.columns.map((column) =>
+        targetCols.has(column.name)
+          ? { ...column, type: sqliteEnumCheckType(column.name, op.newValues!) }
+          : column
+      ),
+    };
+  }
+  if (op.type === "dropEnum") {
+    if (!op.dependentColumns?.length) return table;
+    const targetCols = new Set(
+      op.dependentColumns
+        .filter((dep) => dep.tableName === table.name)
+        .map((dep) => dep.columnName)
+    );
+    if (targetCols.size === 0) return table;
+    return {
+      ...table,
+      columns: table.columns.map((column) =>
+        targetCols.has(column.name) && column.type.includes("CHECK")
+          ? { ...column, type: "TEXT" }
+          : column
+      ),
+    };
+  }
   if (!("tableName" in op) || op.tableName !== table.name) {
     return table;
   }
@@ -496,10 +541,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     values: string[]
   ): string {
     // SQLite uses TEXT with CHECK constraint for enum validation
-    const escapedValues = values
-      .map((v) => `'${v.replace(/'/g, "''")}'`)
-      .join(", ");
-    return `TEXT CHECK(${this.escapeIdentifier(columnName)} IN (${escapedValues}))`;
+    return sqliteEnumCheckType(columnName, values);
   }
 
   // ===========================================================================
@@ -1594,20 +1636,30 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       return `-- SQLite: no dependent columns for enum "${enumName}"`;
     }
 
+    const byTable = new Map<string, Set<string>>();
+    for (const dep of dependentColumns) {
+      let cols = byTable.get(dep.tableName);
+      if (!cols) {
+        cols = new Set();
+        byTable.set(dep.tableName, cols);
+      }
+      cols.add(dep.columnName);
+    }
+
     const statements: string[] = [];
 
-    for (const dep of dependentColumns) {
-      const currentTable = this.getCurrentTable(dep.tableName, context);
+    for (const [tableName, columnNames] of byTable) {
+      const currentTable = this.getCurrentTable(tableName, context);
       if (!currentTable) {
         throw new MigrationError(
-          `Table "${dep.tableName}" not found for enum "${enumName}"`,
+          `Table "${tableName}" not found for enum "${enumName}"`,
           VibORMErrorCode.INTERNAL_ERROR
         );
       }
 
-      // Change the column type to plain TEXT (remove CHECK constraint)
+      // Change the column types to plain TEXT (remove CHECK constraint)
       const newColumns = currentTable.columns.map((col) => {
-        if (col.name === dep.columnName && col.type.includes("CHECK")) {
+        if (columnNames.has(col.name) && col.type.includes("CHECK")) {
           return { ...col, type: "TEXT" };
         }
         return col;
@@ -1616,7 +1668,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       const newTable: TableDef = { ...currentTable, columns: newColumns };
       statements.push(
         ...this.compileTableRecreation(
-          dep.tableName,
+          tableName,
           newTable,
           currentTable,
           context
@@ -1632,7 +1684,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     context: DDLContext
   ): string | readonly string[] {
     // Altering an enum means updating CHECK constraints on dependent columns
-    // This requires table recreation for each dependent column
+    // This requires table recreation for each dependent table
     const { enumName, newValues, dependentColumns } = op;
     const statements: string[] = [];
 
@@ -1646,54 +1698,54 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
 
     // Apply mappings in the reconstruction SELECT. A replacement belongs to
     // the destination CHECK, including a value introduced in this change.
-
-    // Generate new CHECK constraint
-    const escapedValues = newValues
-      .map((v) => `'${v.replace(/'/g, "''")}'`)
-      .join(", ");
-
+    const byTable = new Map<string, Set<string>>();
     for (const dep of dependentColumns) {
-      const currentTable = this.getCurrentTable(dep.tableName, context);
+      let cols = byTable.get(dep.tableName);
+      if (!cols) {
+        cols = new Set();
+        byTable.set(dep.tableName, cols);
+      }
+      cols.add(dep.columnName);
+    }
+
+    for (const [tableName, columnNames] of byTable) {
+      const currentTable = this.getCurrentTable(tableName, context);
       if (!currentTable) {
-        statements.push(`-- SQLite: table "${dep.tableName}" not found`);
+        statements.push(`-- SQLite: table "${tableName}" not found`);
         continue;
       }
 
-      // Build new CHECK constraint for this column
-      const newCheckType = `TEXT CHECK(${this.escapeIdentifier(dep.columnName)} IN (${escapedValues}))`;
-
-      // Update the column type with new CHECK
+      // Update each dependent column's type with the new CHECK constraint
       const newColumns = currentTable.columns.map((col) => {
-        if (col.name === dep.columnName) {
-          return { ...col, type: newCheckType };
+        if (columnNames.has(col.name)) {
+          return {
+            ...col,
+            type: this.getEnumColumnType(tableName, col.name, newValues),
+          };
         }
         return col;
       });
 
       const newTable: TableDef = { ...currentTable, columns: newColumns };
-      const source = this.escapeIdentifier(dep.columnName);
-      const cases = this.enumReplacementCases(
-        op,
-        dep.tableName,
-        dep.columnName
-      );
-      const expressions =
-        cases.length === 0
-          ? undefined
-          : new Map([
-              [
-                dep.columnName,
-                `CASE ${source} ${cases.join(" ")} ELSE ${source} END`,
-              ],
-            ]);
+      const expressions = new Map<string, string>();
+      for (const columnName of columnNames) {
+        const source = this.escapeIdentifier(columnName);
+        const cases = this.enumReplacementCases(op, tableName, columnName);
+        if (cases.length > 0) {
+          expressions.set(
+            columnName,
+            `CASE ${source} ${cases.join(" ")} ELSE ${source} END`
+          );
+        }
+      }
       statements.push(
         ...this.compileTableRecreation(
-          dep.tableName,
+          tableName,
           newTable,
           currentTable,
           context,
           undefined,
-          expressions
+          expressions.size === 0 ? undefined : expressions
         )
       );
     }

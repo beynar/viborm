@@ -1408,6 +1408,31 @@ export function describeOrdering(
       expect(await ids("t")).toEqual(["c", "b", "a"]);
       expect(await ids("u")).toEqual(["a"]);
     });
+
+    test.each([
+      ["trailing zero", "10", "100"],
+      ["oversized width prefix", "99", "991"],
+      ["zero-prefixed malformed bound", "00", "10"],
+    ])("respaces cleanly instead of producing out-of-order keys on %s bounds (%s, %s)", async (_label, lo, hi) => {
+      await setup();
+      await base_.legacy.createMany({
+        data: [
+          { id: "a", rank: lo, title: "a" },
+          { id: "b", rank: hi, title: "b" },
+          { id: "c", rank: "299", title: "c" },
+        ],
+      });
+      const db = base_.$extends(ordering({ legacy: { key: "rank" } }));
+      await db.legacy.move({ where: { id: "c" }, after: { id: "a" } });
+      const rows = (await db.legacy.findMany()) as {
+        id: string;
+        rank: string;
+      }[];
+      expect(rows.map((row) => row.id)).toEqual(["a", "c", "b"]);
+      expect(rows.every((row) => isKeyFormat(row.rank))).toBe(true);
+      expect(rows[0]!.rank < rows[1]!.rank).toBe(true);
+      expect(rows[1]!.rank < rows[2]!.rank).toBe(true);
+    });
   });
 }
 

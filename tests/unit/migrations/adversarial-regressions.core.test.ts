@@ -3,6 +3,7 @@ import { createMigrationClient } from "@migrations";
 import { compileGeneratedTransition } from "@migrations/compile";
 import { diff, isDestructiveOperation } from "@migrations/differ";
 import { getMigrationDriver } from "@migrations/drivers";
+import { libsqlMigrationDriver } from "@migrations/drivers/libsql";
 import { mysqlMigrationDriver } from "@migrations/drivers/mysql";
 import { postgresMigrationDriver } from "@migrations/drivers/postgres";
 import { sqlite3MigrationDriver } from "@migrations/drivers/sqlite";
@@ -1240,5 +1241,248 @@ describe("adversarial migration regressions", () => {
     expect(normalizeType(`TEXT CHECK("Status" IN ('character'))`)).toContain(
       "'character'"
     );
+  });
+
+  test("SQLite replays alterEnum and groups same-table multi-column enum updates", () => {
+    const orders: TableDef = {
+      name: "orders",
+      columns: [
+        { name: "id", type: "INTEGER", nullable: false },
+        {
+          name: "primary_status",
+          type: `TEXT CHECK("primary_status" IN ('active', 'retired'))`,
+          nullable: false,
+        },
+        {
+          name: "fallback_status",
+          type: `TEXT CHECK("fallback_status" IN ('active', 'retired'))`,
+          nullable: true,
+        },
+        { name: "note", type: "TEXT", nullable: true },
+      ],
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [],
+    };
+    const alterEnumOp = {
+      type: "alterEnum" as const,
+      enumName: "status",
+      newValues: ["active", "archived"],
+      removeValues: ["retired"],
+      defaultReplacement: "archived",
+      dependentColumns: [
+        { tableName: "orders", columnName: "primary_status" },
+        { tableName: "orders", columnName: "fallback_status" },
+      ],
+    };
+    const enumSql = sqlite3MigrationDriver.generateDDL(
+      alterEnumOp,
+      ddlContext("artifact", { currentSchema: snapshot(orders) })
+    );
+    // Both columns updated in a single table recreation (never clobbering the first).
+    expect(enumSql.match(/CREATE TABLE "__new_orders"/g)).toHaveLength(1);
+    expect(enumSql).toContain(
+      `TEXT CHECK("primary_status" IN ('active', 'archived'))`
+    );
+    expect(enumSql).toContain(
+      `TEXT CHECK("fallback_status" IN ('active', 'archived'))`
+    );
+
+    // A later table-recreating op in the same batch must see the updated CHECK constraints.
+    const laterSql = sqlite3MigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "orders",
+        columnName: "note",
+        from: { name: "note", type: "TEXT", nullable: true },
+        to: { name: "note", type: "TEXT", nullable: false, default: "''" },
+      },
+      ddlContext("artifact", {
+        currentSchema: snapshot(orders),
+        precedingOperations: [alterEnumOp],
+      })
+    );
+    expect(laterSql).toContain(
+      `TEXT CHECK("primary_status" IN ('active', 'archived'))`
+    );
+    expect(laterSql).toContain(
+      `TEXT CHECK("fallback_status" IN ('active', 'archived'))`
+    );
+    expect(laterSql).not.toContain("'retired'");
+  });
+
+  test("MySQL alterEnum follows preceding renames and omits removed default values", () => {
+    const orderTable: TableDef = {
+      name: "order",
+      columns: [
+        { name: "id", type: "INT", nullable: false },
+        {
+          name: "status",
+          type: "ENUM('draft', 'active')",
+          nullable: false,
+          default: "'draft'",
+        },
+      ],
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [],
+    };
+    const ddl = mysqlMigrationDriver.generateDDL(
+      {
+        type: "alterEnum",
+        enumName: "status",
+        newValues: ["active", "archived"],
+        removeValues: ["draft"],
+        defaultReplacement: "active",
+        dependentColumns: [{ tableName: "orders", columnName: "state" }],
+      },
+      ddlContext("artifact", {
+        currentSchema: snapshot(orderTable),
+        precedingOperations: [
+          { type: "renameTable", from: "order", to: "orders" },
+          {
+            type: "renameColumn",
+            tableName: "orders",
+            from: "status",
+            to: "state",
+          },
+        ],
+      })
+    );
+    expect(ddl).toContain(
+      "ALTER TABLE `orders` MODIFY COLUMN `state` ENUM('active', 'archived') NOT NULL"
+    );
+    expect(ddl).not.toContain("DEFAULT 'draft'");
+    expect(ddl).not.toContain("not found");
+  });
+
+  test("LibSQL falls back to recreation on decimal exit, GeoPoint upgrade, and inline constraints", () => {
+    // 1. Decimal exit (scaled INTEGER -> plain INTEGER) must descale via recreation.
+    const decimalTable: TableDef = {
+      name: "ledger",
+      columns: [
+        {
+          name: "amount",
+          type: "INTEGER",
+          nullable: false,
+          decimal: { precision: 10, scale: 2 },
+        },
+      ],
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [],
+    };
+    const exitDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "ledger",
+        columnName: "amount",
+        from: decimalTable.columns[0]!,
+        to: { name: "amount", type: "INTEGER", nullable: false },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(decimalTable) })
+    );
+    expect(exitDdl).not.toContain("ALTER COLUMN");
+    expect(exitDdl).toContain('CREATE TABLE "__new_ledger"');
+    expect(exitDdl).toContain("/ 100");
+
+    // 2. GeoPoint legacy -> binary64 upgrade must recreate and re-encode.
+    const geoTable: TableDef = {
+      name: "places",
+      columns: [
+        {
+          name: "loc",
+          type: "VIBORM_GEO_TEXT",
+          nullable: false,
+          geoPointEncoding: "legacy",
+        },
+      ],
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [],
+    };
+    const geoDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "places",
+        columnName: "loc",
+        from: geoTable.columns[0]!,
+        to: {
+          name: "loc",
+          type: "VIBORM_GEO_TEXT",
+          nullable: false,
+          geoPointEncoding: "binary64",
+        },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(geoTable) })
+    );
+    expect(geoDdl).not.toContain("ALTER COLUMN");
+    expect(geoDdl).toContain('CREATE TABLE "__new_places"');
+
+    // 3. Altering a column with a single-column FK must recreate so REFERENCES is preserved.
+    const fkTable: TableDef = {
+      name: "posts",
+      columns: [
+        { name: "id", type: "INTEGER", nullable: false, autoIncrement: true },
+        { name: "author_id", type: "INTEGER", nullable: false },
+      ],
+      primaryKey: { columns: ["id"] },
+      indexes: [],
+      uniqueConstraints: [],
+      foreignKeys: [
+        {
+          name: "posts_author_fk",
+          columns: ["author_id"],
+          referencedTable: "users",
+          referencedColumns: ["id"],
+        },
+      ],
+    };
+    const fkAlterDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "alterColumn",
+        tableName: "posts",
+        columnName: "author_id",
+        from: { name: "author_id", type: "INTEGER", nullable: false },
+        to: { name: "author_id", type: "INTEGER", nullable: true },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(fkTable) })
+    );
+    expect(fkAlterDdl).not.toContain("ALTER COLUMN");
+    expect(fkAlterDdl).toContain('REFERENCES "users" ("id")');
+
+    // 4. Adding a second single-column FK or adding an FK to an AUTOINCREMENT column must recreate.
+    const secondFkDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "addForeignKey",
+        tableName: "posts",
+        fk: {
+          name: "posts_author_fk_2",
+          columns: ["author_id"],
+          referencedTable: "accounts",
+          referencedColumns: ["id"],
+        },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(fkTable) })
+    );
+    expect(secondFkDdl).toContain('CREATE TABLE "__new_posts"');
+    expect(secondFkDdl).toContain('REFERENCES "users" ("id")');
+    expect(secondFkDdl).toContain('REFERENCES "accounts" ("id")');
+
+    const autoIncFkDdl = libsqlMigrationDriver.generateDDL(
+      {
+        type: "addForeignKey",
+        tableName: "posts",
+        fk: {
+          name: "posts_id_fk",
+          columns: ["id"],
+          referencedTable: "entities",
+          referencedColumns: ["id"],
+        },
+      },
+      ddlContext("artifact", { currentSchema: snapshot(fkTable) })
+    );
+    expect(autoIncFkDdl).toContain('CREATE TABLE "__new_posts"');
+    expect(autoIncFkDdl).toContain("INTEGER PRIMARY KEY AUTOINCREMENT");
   });
 });

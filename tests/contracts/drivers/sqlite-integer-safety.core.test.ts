@@ -20,9 +20,12 @@
  * runtime, by `bun-sqlite-runtime.test.ts`.
  */
 
+import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
 import { createClient } from "@client/client";
 import type { AnyDriver, BatchQuery } from "@drivers";
 import { BunSQLiteDriver } from "@drivers/bun-sqlite";
+import { D1Driver } from "@drivers/d1";
+import { createDurableObjectDriver } from "@drivers/durable-object";
 import { FeatureNotSupportedError } from "@errors";
 import { s } from "@schema";
 import { sql } from "@sql";
@@ -254,6 +257,30 @@ describe("Bun SQLite integer safety", () => {
       expect(all).not.toHaveBeenCalled();
     } finally {
       await driver.disconnect();
+    }
+  });
+});
+
+describe("Cloudflare SQLite bigint literal casting", () => {
+  test("D1 and Durable Object adapters cast bigint literals as INTEGER while stock SQLite binds natively", () => {
+    const stock = new SQLiteAdapter();
+    const d1 = new D1Driver({
+      database: {} as NonNullable<
+        ConstructorParameters<typeof D1Driver>[0]
+      >["database"],
+    });
+    const durableObject = createDurableObjectDriver({
+      sql: { exec: () => ({ toArray: () => [], rowsWritten: 0 }) },
+    });
+
+    const stockLiteral = stock.literals.value(100n);
+    expect(stockLiteral.strings.join("?")).toBe("?");
+    expect(stockLiteral.values).toEqual([100n]);
+
+    for (const adapter of [d1.adapter, durableObject.adapter]) {
+      const literal = adapter.literals.value(EXACT);
+      expect(literal.strings.join("?")).toBe("CAST(? AS INTEGER)");
+      expect(literal.values).toEqual([EXACT.toString()]);
     }
   });
 });
