@@ -366,6 +366,24 @@ function pgDollarBlock(body: string): string {
   return `DO ${tag} ${body} ${tag}`;
 }
 
+function pgIdentitySequenceSubquery(
+  tableLiteral: string,
+  columnNameLiteral: string,
+  projection: string
+): string {
+  return (
+    `SELECT ${projection} FROM pg_catalog.pg_depend d ` +
+    "JOIN pg_catalog.pg_class s ON s.oid = d.objid AND s.relkind = 'S' " +
+    "JOIN pg_catalog.pg_namespace sn ON sn.oid = s.relnamespace " +
+    "JOIN pg_catalog.pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid " +
+    "WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass " +
+    "AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass " +
+    `AND d.refobjid = ${tableLiteral}::pg_catalog.regclass ` +
+    `AND a.attname = ${columnNameLiteral} ` +
+    "AND NOT a.attisdropped AND d.deptype = 'i'"
+  );
+}
+
 function pgSequenceAttachBody(params: {
   readonly baseSeqNameLiteral: string;
   readonly tableNameLiteral: string;
@@ -373,18 +391,18 @@ function pgSequenceAttachBody(params: {
   readonly seqType: "smallint" | "integer" | "bigint";
 }): string {
   return [
-    `seq_name := ${params.baseSeqNameLiteral};`,
-    `WHILE pg_catalog.to_regclass(pg_catalog.format('%I.%I', tbl_schema, seq_name)) IS NOT NULL LOOP`,
-    "  seq_n := seq_n + 1;",
-    `  seq_name := ${params.baseSeqNameLiteral} || '_' || seq_n;`,
+    `_viborm_seq_name := ${params.baseSeqNameLiteral};`,
+    `WHILE pg_catalog.to_regclass(pg_catalog.format('%I.%I', _viborm_tbl_schema, _viborm_seq_name)) IS NOT NULL LOOP`,
+    "  _viborm_seq_n := _viborm_seq_n + 1;",
+    `  _viborm_seq_name := ${params.baseSeqNameLiteral} || '_' || _viborm_seq_n;`,
     "END LOOP;",
-    `EXECUTE pg_catalog.format('CREATE SEQUENCE %I.%I AS ${params.seqType}', tbl_schema, seq_name);`,
-    "IF tbl_owner IS NOT NULL AND tbl_owner <> current_user THEN",
-    `  EXECUTE pg_catalog.format('ALTER SEQUENCE %I.%I OWNER TO %I', tbl_schema, seq_name, tbl_owner);`,
+    `EXECUTE pg_catalog.format('CREATE SEQUENCE %I.%I AS ${params.seqType}', _viborm_tbl_schema, _viborm_seq_name);`,
+    "IF _viborm_tbl_owner IS NOT NULL AND _viborm_tbl_owner <> current_user THEN",
+    `  EXECUTE pg_catalog.format('ALTER SEQUENCE %I.%I OWNER TO %I', _viborm_tbl_schema, _viborm_seq_name, _viborm_tbl_owner);`,
     "END IF;",
-    `EXECUTE pg_catalog.format('ALTER SEQUENCE %I.%I OWNED BY %I.%I.%I', tbl_schema, seq_name, tbl_schema, ${params.tableNameLiteral}, ${params.columnNameLiteral});`,
-    `PERFORM pg_catalog.setval(pg_catalog.format('%I.%I', tbl_schema, seq_name)::pg_catalog.regclass, next_val, false);`,
-    `EXECUTE pg_catalog.format('ALTER TABLE %I.%I ALTER COLUMN %I SET DEFAULT nextval(%L::pg_catalog.regclass)', tbl_schema, ${params.tableNameLiteral}, ${params.columnNameLiteral}, pg_catalog.format('%I.%I', tbl_schema, seq_name));`,
+    `EXECUTE pg_catalog.format('ALTER SEQUENCE %I.%I OWNED BY %I.%I.%I', _viborm_tbl_schema, _viborm_seq_name, _viborm_tbl_schema, ${params.tableNameLiteral}, ${params.columnNameLiteral});`,
+    `PERFORM pg_catalog.setval(pg_catalog.format('%I.%I', _viborm_tbl_schema, _viborm_seq_name)::pg_catalog.regclass, _viborm_next_val, false);`,
+    `EXECUTE pg_catalog.format('ALTER TABLE %I.%I ALTER COLUMN %I SET DEFAULT nextval(%L::pg_catalog.regclass)', _viborm_tbl_schema, ${params.tableNameLiteral}, ${params.columnNameLiteral}, pg_catalog.format('%I.%I', _viborm_tbl_schema, _viborm_seq_name));`,
   ].join(" ");
 }
 
@@ -1143,12 +1161,12 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         });
         statements.push(
           pgDollarBlock(
-            "DECLARE tbl_schema name; tbl_owner name; next_val bigint; seq_name text; seq_n integer := 0; BEGIN " +
+            "DECLARE _viborm_tbl_schema name; _viborm_tbl_owner name; _viborm_next_val bigint; _viborm_seq_name text; _viborm_seq_n integer := 0; BEGIN " +
               `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; ` +
-              "SELECT n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO tbl_schema, tbl_owner " +
+              "SELECT n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO _viborm_tbl_schema, _viborm_tbl_owner " +
               "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
               `WHERE c.oid = ${tableLiteral}::pg_catalog.regclass; ` +
-              `SELECT GREATEST(COALESCE(MAX(${col}), 0), 0) + 1 INTO next_val FROM ${table}; ` +
+              `SELECT GREATEST(COALESCE(MAX(_viborm_src.${col}), 0), 0) + 1 INTO _viborm_next_val FROM ${table} AS _viborm_src; ` +
               `${attach} END`
           )
         );
@@ -1157,11 +1175,18 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         // collision-free sequence owned by the table's owner (supporting
         // delegated ownership), requires no separate sequence USAGE grant for
         // existing writers, and holds ACCESS EXCLUSIVE from ALTER TABLE through
-        // setval.
-        const nextSeed = `GREATEST(COALESCE((SELECT MAX(${col}) FROM ${table}), 0), 0) + 1`;
+        // setval. Target the internal (deptype = 'i') identity sequence
+        // explicitly so a leftover owned SERIAL sequence (deptype = 'a') is
+        // never seeded instead.
+        const identitySeq = pgIdentitySequenceSubquery(
+          tableLiteral,
+          columnNameLiteral,
+          "s.oid::pg_catalog.regclass"
+        );
+        const nextSeed = `GREATEST(COALESCE((SELECT MAX(_viborm_src.${col}) FROM ${table} AS _viborm_src), 0), 0) + 1`;
         statements.push(
           `${alter} ADD GENERATED BY DEFAULT AS IDENTITY`,
-          `SELECT pg_catalog.setval(pg_catalog.pg_get_serial_sequence(${tableLiteral}, ${columnNameLiteral})::pg_catalog.regclass, ${nextSeed}, false)`
+          `SELECT pg_catalog.setval((${identitySeq}), ${nextSeed}, false)`
         );
       }
     } else if (makingAutoIncrementNullable) {
@@ -1184,22 +1209,27 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         columnNameLiteral,
         seqType,
       });
+      const identitySeqFormatted = pgIdentitySequenceSubquery(
+        tableLiteral,
+        columnNameLiteral,
+        "pg_catalog.format('%I.%I', sn.nspname, s.relname)"
+      );
       statements.push(
         pgDollarBlock(
-          `DECLARE id_kind "char"; tbl_schema name; tbl_owner name; old_seq text; max_val bigint; seq_val bigint; seq_called boolean; next_val bigint; seq_name text; seq_n integer := 0; BEGIN ` +
+          `DECLARE _viborm_id_kind "char"; _viborm_tbl_schema name; _viborm_tbl_owner name; _viborm_old_seq text; _viborm_max_val bigint; _viborm_seq_val bigint; _viborm_seq_called boolean; _viborm_next_val bigint; _viborm_seq_name text; _viborm_seq_n integer := 0; BEGIN ` +
             `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; ` +
-            "SELECT a.attidentity, n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO id_kind, tbl_schema, tbl_owner " +
+            "SELECT a.attidentity, n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO _viborm_id_kind, _viborm_tbl_schema, _viborm_tbl_owner " +
             "FROM pg_catalog.pg_class c " +
             "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
             `JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = ${columnNameLiteral} AND NOT a.attisdropped ` +
             `WHERE c.oid = ${tableLiteral}::pg_catalog.regclass; ` +
-            `IF id_kind IN ('a', 'd') THEN ` +
-            `old_seq := pg_catalog.pg_get_serial_sequence(${tableLiteral}, ${columnNameLiteral}); ` +
-            `SELECT MAX(${col}) INTO max_val FROM ${table}; ` +
-            "IF old_seq IS NOT NULL THEN " +
-            `EXECUTE pg_catalog.format('SELECT last_value, is_called FROM %s', old_seq) INTO seq_val, seq_called; ` +
+            `IF _viborm_id_kind IN ('a', 'd') THEN ` +
+            `_viborm_old_seq := (${identitySeqFormatted}); ` +
+            `SELECT MAX(_viborm_src.${col}) INTO _viborm_max_val FROM ${table} AS _viborm_src; ` +
+            "IF _viborm_old_seq IS NOT NULL THEN " +
+            "EXECUTE pg_catalog.format('SELECT last_value, is_called FROM %s', _viborm_old_seq) INTO _viborm_seq_val, _viborm_seq_called; " +
             "END IF; " +
-            "next_val := GREATEST(COALESCE(max_val, 0) + 1, CASE WHEN seq_val IS NULL THEN 1 WHEN seq_called THEN seq_val + 1 ELSE seq_val END, 1); " +
+            "_viborm_next_val := GREATEST(COALESCE(_viborm_max_val, 0) + 1, CASE WHEN _viborm_seq_val IS NULL THEN 1 WHEN _viborm_seq_called THEN _viborm_seq_val + 1 ELSE _viborm_seq_val END, 1); " +
             `${alter} DROP IDENTITY; ` +
             `${alter} DROP NOT NULL; ` +
             `${attach} ` +

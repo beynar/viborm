@@ -811,4 +811,140 @@ describe("adversarial PostgreSQL round trip", () => {
     );
     expect(written.rows).toEqual([{ id: "w1", seq: 1 }]);
   });
+
+  test("re-enabling .increment() on a former SERIAL column seeds the identity sequence and avoids column-name collisions", async () => {
+    const fixture = family();
+    const namespace = `${fixture.namespace}_reserial_and_colnames`;
+    await fixture.database.exec(`CREATE SCHEMA "${namespace}"`);
+    const driver = new PGliteDriver({ client: fixture.database, namespace });
+
+    // 1. Create a populated SERIAL PK table (rows 1..10), disable `.increment()`,
+    //    then re-enable `.increment()`. The leftover SERIAL sequence (deptype='a')
+    //    must NOT be seeded instead of the new IDENTITY sequence (deptype='i').
+    const serialModel = s
+      .model({ id: s.int().id().increment(), label: s.string() })
+      .map("re_serial");
+    const c1 = createClient({ schema: { reSerial: serialModel }, driver });
+    await syncLiveSchema(c1);
+    for (let i = 1; i <= 10; i++) {
+      await c1.reSerial.create({ data: { label: `r${i}` } });
+    }
+
+    const disabledModel = s
+      .model({ id: s.int().id(), label: s.string() })
+      .map("re_serial");
+    const c2 = createClient({ schema: { reSerial: disabledModel }, driver });
+    await syncLiveSchema(c2);
+
+    // Re-enable `.increment()` on the former SERIAL column.
+    const c3 = createClient({ schema: { reSerial: serialModel }, driver });
+    await syncLiveSchema(c3);
+    const row11 = await c3.reSerial.create({ data: { label: "r11" } });
+    expect(row11.id).toBe(11);
+
+    // Also verify IDENTITY -> `.nullable().increment()` on a column that has a
+    // leftover owned SERIAL sequence (deptype='a') reads the IDENTITY counter (11),
+    // not the stale SERIAL counter.
+    const serialNonPk = s
+      .model({ id: s.string().id(), seq: s.int().increment() })
+      .map("re_serial_nullable");
+    const plainNonPk = s
+      .model({ id: s.string().id(), seq: s.int() })
+      .map("re_serial_nullable");
+    const nullableNonPk = s
+      .model({ id: s.string().id(), seq: s.int().nullable().increment() })
+      .map("re_serial_nullable");
+
+    const n1 = createClient({
+      schema: { reSerial: serialModel, item: serialNonPk },
+      driver,
+    });
+    await syncLiveSchema(n1);
+    await n1.item.create({ data: { id: "a" } }); // SERIAL allocates 1
+    const n2 = createClient({
+      schema: { reSerial: serialModel, item: plainNonPk },
+      driver,
+    });
+    await syncLiveSchema(n2);
+    await n2.item.create({ data: { id: "b", seq: 10 } }); // manual 10 while SERIAL sits at 1
+    const n3 = createClient({
+      schema: { reSerial: serialModel, item: serialNonPk },
+      driver,
+    });
+    await syncLiveSchema(n3);
+    const cItem = await n3.item.create({ data: { id: "c" } }); // IDENTITY allocates 11
+    expect(cItem.seq).toBe(11);
+    await n3.item.delete({ where: { id: "c" } }); // IDENTITY last_value=11 > MAX=10, SERIAL still 1
+
+    const n4 = createClient({
+      schema: { reSerial: serialModel, item: nullableNonPk },
+      driver,
+    });
+    await syncLiveSchema(n4);
+    const dItem = await n4.item.create({ data: { id: "d" } });
+    expect(dItem.seq).toBe(12);
+
+    // 2. Column names matching PL/pgSQL variable names (`next_val`, `max_val`,
+    //    `_viborm_next_val`) must never trigger ambiguous column/variable errors.
+    const colBefore = s
+      .model({
+        id: s.string().id(),
+        next_val: s.int().nullable(),
+        max_val: s.int(),
+        _viborm_next_val: s.int().nullable(),
+      })
+      .map("tricky_cols");
+    const colMid = s
+      .model({
+        id: s.string().id(),
+        next_val: s.int().nullable().increment(),
+        max_val: s.int().increment(),
+        _viborm_next_val: s.int().nullable().increment(),
+      })
+      .map("tricky_cols");
+    const colAfter = s
+      .model({
+        id: s.string().id(),
+        next_val: s.int().nullable().increment(),
+        max_val: s.int().nullable().increment(),
+        _viborm_next_val: s.int().nullable().increment(),
+      })
+      .map("tricky_cols");
+
+    const t1 = createClient({
+      schema: { reSerial: serialModel, item: nullableNonPk, tricky: colBefore },
+      driver,
+    });
+    await syncLiveSchema(t1);
+    await t1.tricky.create({
+      data: { id: "k1", next_val: 7, max_val: 30, _viborm_next_val: 40 },
+    });
+
+    const t2 = createClient({
+      schema: { reSerial: serialModel, item: nullableNonPk, tricky: colMid },
+      driver,
+    });
+    await syncLiveSchema(t2);
+    const k2 = await t2.tricky.create({ data: { id: "k2" } });
+    expect(k2).toEqual({
+      id: "k2",
+      next_val: 8,
+      max_val: 31,
+      _viborm_next_val: 41,
+    });
+    await t2.tricky.delete({ where: { id: "k2" } });
+
+    const t3 = createClient({
+      schema: { reSerial: serialModel, item: nullableNonPk, tricky: colAfter },
+      driver,
+    });
+    await syncLiveSchema(t3);
+    const k3 = await t3.tricky.create({ data: { id: "k3" } });
+    expect(k3).toEqual({
+      id: "k3",
+      next_val: 9,
+      max_val: 32,
+      _viborm_next_val: 42,
+    });
+  });
 });
