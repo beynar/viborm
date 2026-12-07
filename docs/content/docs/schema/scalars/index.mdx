@@ -34,7 +34,15 @@ s.string()
   .nullable()          // string | null
   .unique()            // Unique constraint
   .default("hello")    // Static default; .default(() => ...) for runtime defaults
+  .omit("default")     // Omitted from default row projections, selectable on demand
   .map("column_name"); // Custom database column name
+
+// Database-computed column (STORED or VIRTUAL; {field} tracks .map() renames)
+s.string(PG.STRING.TSVECTOR)
+  .generated("to_tsvector('english', COALESCE({title}, '') || ' ' || COALESCE({body}, ''))", {
+    stored: true,
+  })
+  .omit("default");
 ```
 
 | Method                            | Effect                                              | Type impact        |
@@ -74,24 +82,7 @@ Not every modifier exists on every scalar:
 
 ### Generated Columns
 
-Use `.generated(expression, { stored?: boolean })` to declare a database-computed column on PostgreSQL, MySQL, or SQLite. Placeholders written `{fieldName}` resolve to each field's mapped database column name so migrations track `.map()` renames automatically:
-
-```ts
-const article = s.model({
-  id: s.string().id(),
-  title: s.string().map("doc_title"),
-  body: s.string(),
-  searchVec: s
-    .string(PG.STRING.TSVECTOR)
-    .generated(
-      "to_tsvector('english', COALESCE({title}, '') || ' ' || COALESCE({body}, ''))",
-      { stored: true }
-    )
-    .omit("default"),
-});
-```
-
-You can also pass a per-dialect expression map (`{ pg, mysql, sqlite }`). Generated columns are read-only in `create`, `update`, and `upsert` inputs; converting an ordinary column to generated (or vice versa) requires destructive consent during migrations.
+Use `.generated(expression, { stored?: boolean })` to declare a database-computed column on PostgreSQL, MySQL, or SQLite. Placeholders written `{fieldName}` resolve to each field's mapped database column name so migrations track `.map()` renames automatically. You can pass a single SQL expression or a per-dialect map (`{ pg, mysql, sqlite }`). Generated columns are read-only in `create`, `update`, and `upsert` inputs; converting an ordinary column to generated (or vice versa) requires destructive consent during migrations. See [Search & Hybrid Ranking](/docs/client/search#schema-setup) for a full model example.
 
 `.nullable()` preserves an existing literal or generated default; it supplies
 `null` only when no default was declared. `.schema()` remains attached through
