@@ -115,11 +115,18 @@ release version and its `viborm` peer range to `~X.Y.Z`;
 `scripts/release-studio.mjs` refuses anything else. The run builds the
 studio, packs exactly its CLI, its app, its manifest and its notices, and
 smoke-tests it against the exact `viborm` tarball (a clean project with a
-PGlite config, the studio started as a user starts it). `publish` waits for
-that proof, so both packages ship or neither does. `publish-studio` then
-publishes the studio after `viborm` is published and verified, in its own
-job behind the same `npm-production` approval, so a studio failure never
-holds back `viborm` or its GitHub release. A re-run skips a studio version
+PGlite config, the studio started as a user starts it). `publish` waits for that proof, so both packages ship or neither does. Under
+the single `npm-production` approval, `publish` publishes and verifies `viborm`
+first and then publishes `@viborm/studio` within a bounded step budget without
+letting a studio failure hold back `viborm` or its GitHub release;
+`verify-studio` then verifies the published studio bytes on npm in parallel
+with `finalize` without a second approval (or fails terminally if studio
+publication failed, so the run never holds the release concurrency lock). To
+recover a failed studio publication later—even after `main` has moved on—rerun
+the original workflow run (`gh run rerun <run-id>`): once `viborm` is already
+on npm with verified SLSA provenance for that commit, `publish` skips the
+tip-of-`main` recheck and republishes `@viborm/studio` from the original
+release commit with authentic SLSA provenance. A re-run skips a studio version
 already on npm with the same bytes and refuses one with other bytes.
 
 ## Required release evidence

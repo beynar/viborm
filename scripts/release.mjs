@@ -1164,20 +1164,60 @@ function queryRegistryState(packageName, version, channel) {
   );
 }
 
+const REGISTRY_PROPAGATION_RETRY_DELAYS_MS = Object.freeze([
+  2000, 4000, 8000, 15_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000,
+]);
+const TRANSIENT_REGISTRY_ERROR_PATTERN =
+  /\b(?:E404|404 Not Found|E429|429 Too Many Requests|E5\d\d|50[0234]\b|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNECTIONTIMEOUT|EIDLETIMEOUT|ERESPONSETIMEOUT|ETRANSFERTIMEOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EPIPE|fetch failed|network timeout at:|status (?:404|408|429|5\d\d))\b/i;
+
+export function isTransientRegistryError(error) {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  if (TRANSIENT_REGISTRY_ERROR_PATTERN.test(error.message)) {
+    return true;
+  }
+  return error.cause instanceof Error
+    ? isTransientRegistryError(error.cause)
+    : false;
+}
+
+export async function retryTransientRegistryOperation(
+  operation,
+  {
+    delays = REGISTRY_PROPAGATION_RETRY_DELAYS_MS,
+    sleep = (ms) => new Promise((resolveDelay) => setTimeout(resolveDelay, ms)),
+  } = {}
+) {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await operation(attempt);
+    } catch (error) {
+      if (attempt >= delays.length || !isTransientRegistryError(error)) {
+        throw error;
+      }
+      await sleep(delays[attempt]);
+      attempt += 1;
+    }
+  }
+}
+
 async function queryRegistryStateWithRetry(
   packageName,
   version,
   channel,
   requirePresent
 ) {
-  let registry = queryRegistryState(packageName, version, channel);
-  if (
-    !requirePresent ||
-    (registry.integrity !== undefined &&
-      registry.channelVersion === version &&
-      registry.attestations !== undefined)
-  ) {
-    return registry;
+  const isComplete = (registry) =>
+    registry.integrity !== undefined &&
+    registry.channelVersion === version &&
+    registry.attestations !== undefined;
+
+  if (!requirePresent) {
+    return retryTransientRegistryOperation(() =>
+      queryRegistryState(packageName, version, channel)
+    );
   }
 
   // npm answers a publish with "being processed and may take a few minutes
@@ -1188,40 +1228,55 @@ async function queryRegistryStateWithRetry(
     1000, 2000, 4000, 8000, 15_000, 30_000, 60_000, 60_000, 60_000, 60_000,
     60_000, 60_000, 60_000,
   ];
-  for (const delay of retryDelays) {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, delay));
-    registry = queryRegistryState(packageName, version, channel);
-    if (
-      registry.integrity !== undefined &&
-      registry.channelVersion === version &&
-      registry.attestations !== undefined
-    ) {
-      return registry;
+  let registry;
+  let lastError;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise((resolveDelay) =>
+        setTimeout(resolveDelay, retryDelays[attempt - 1])
+      );
     }
+    try {
+      registry = queryRegistryState(packageName, version, channel);
+      lastError = undefined;
+      if (isComplete(registry)) {
+        return registry;
+      }
+    } catch (error) {
+      if (!isTransientRegistryError(error)) {
+        throw error;
+      }
+      lastError = error;
+    }
+  }
+  if (lastError !== undefined && registry === undefined) {
+    throw lastError;
   }
   return registry;
 }
 
 async function queryRegistryAttestationResponse(url) {
-  let response;
-  try {
-    response = await fetch(url, {
-      headers: { accept: "application/json" },
-      redirect: "error",
-    });
-  } catch (cause) {
-    refuse("Could not query npm registry attestations", { cause });
-  }
-  if (!response.ok) {
-    refuse(
-      `npm registry attestation query failed with status ${response.status}`
-    );
-  }
-  try {
-    return await response.json();
-  } catch (cause) {
-    refuse("npm registry returned invalid attestation JSON", { cause });
-  }
+  return retryTransientRegistryOperation(async () => {
+    let response;
+    try {
+      response = await fetch(url, {
+        headers: { accept: "application/json" },
+        redirect: "error",
+      });
+    } catch (cause) {
+      refuse("Could not query npm registry attestations", { cause });
+    }
+    if (!response.ok) {
+      refuse(
+        `npm registry attestation query failed with status ${response.status}`
+      );
+    }
+    try {
+      return await response.json();
+    } catch (cause) {
+      refuse("npm registry returned invalid attestation JSON", { cause });
+    }
+  });
 }
 
 export function verifyNpmSignatureAuditReport(audit) {
@@ -1244,10 +1299,12 @@ export function verifyNpmSignatureAuditReport(audit) {
   }
 }
 
-function verifyNpmSignatureAudit(consumerRoot) {
-  const source = run("npm", ["audit", "signatures", "--json"], {
-    cwd: consumerRoot,
-  });
+async function verifyNpmSignatureAudit(consumerRoot, cacheDirectory) {
+  const source = await retryTransientRegistryOperation(() =>
+    run("npm", ["audit", "signatures", "--json", "--cache", cacheDirectory], {
+      cwd: consumerRoot,
+    })
+  );
   let audit;
   try {
     audit = JSON.parse(source);
@@ -1270,36 +1327,71 @@ function writeGithubOutput(path, state, manifest) {
   );
 }
 
-function verifyConsumer(manifestPath, source) {
+function prepareConsumerProject(consumerRoot) {
+  writeFileSync(
+    join(consumerRoot, "package.json"),
+    `${JSON.stringify({ name: "viborm-release-consumer", private: true, type: "module" })}\n`
+  );
+}
+
+async function verifyConsumer(manifestPath, source) {
   const verified = verifyArtifact(manifestPath);
   const isRegistrySource = source === "registry";
+  const installTarget = isRegistrySource
+    ? `${verified.manifest.package}@${verified.manifest.version}`
+    : verified.tarballPath;
   const consumerRoot = mkdtempSync(
     join(
       tmpdir(),
       isRegistrySource ? "viborm-registry-release-" : "viborm-artifact-release-"
     )
   );
+  const cacheDirectory = join(consumerRoot, ".npm-cache");
   try {
-    writeFileSync(
-      join(consumerRoot, "package.json"),
-      `${JSON.stringify({ name: "viborm-release-consumer", private: true, type: "module" })}\n`
-    );
-    run(
-      "npm",
-      [
-        "install",
-        "--ignore-scripts",
-        "--no-audit",
-        "--no-fund",
-        "--omit=optional",
-        isRegistrySource
-          ? `${verified.manifest.package}@${verified.manifest.version}`
-          : verified.tarballPath,
-      ],
-      { cwd: consumerRoot }
-    );
     if (isRegistrySource) {
-      verifyNpmSignatureAudit(consumerRoot);
+      // On npm's CDN, the packument (`npm view`) can update seconds before the
+      // `.tgz` edge cache propagates (1.18.0 run 47897566834). Retry transient
+      // registry/CDN failures with a clean node_modules, lockfile, and npm
+      // cache on every attempt so a negatively-cached 404 is never replayed.
+      await retryTransientRegistryOperation(() => {
+        rmSync(join(consumerRoot, "node_modules"), {
+          force: true,
+          recursive: true,
+        });
+        rmSync(join(consumerRoot, "package-lock.json"), { force: true });
+        rmSync(cacheDirectory, { force: true, recursive: true });
+        prepareConsumerProject(consumerRoot);
+        run(
+          "npm",
+          [
+            "install",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--omit=optional",
+            "--prefer-online",
+            "--cache",
+            cacheDirectory,
+            installTarget,
+          ],
+          { cwd: consumerRoot }
+        );
+      });
+      await verifyNpmSignatureAudit(consumerRoot, cacheDirectory);
+    } else {
+      prepareConsumerProject(consumerRoot);
+      run(
+        "npm",
+        [
+          "install",
+          "--ignore-scripts",
+          "--no-audit",
+          "--no-fund",
+          "--omit=optional",
+          installTarget,
+        ],
+        { cwd: consumerRoot }
+      );
     }
 
     const probePath = join(consumerRoot, "probe.mjs");
@@ -1400,7 +1492,7 @@ export async function runReleaseCli(argv) {
     const manifestPath = resolve(
       options.get("--manifest") ?? DEFAULT_MANIFEST_PATH
     );
-    const manifest = verifyConsumer(manifestPath, "artifact");
+    const manifest = await verifyConsumer(manifestPath, "artifact");
     printJson({
       status: "verified",
       version: manifest.version,
@@ -1454,7 +1546,7 @@ export async function runReleaseCli(argv) {
     const manifestPath = resolve(
       options.get("--manifest") ?? DEFAULT_MANIFEST_PATH
     );
-    const manifest = verifyConsumer(manifestPath, "registry");
+    const manifest = await verifyConsumer(manifestPath, "registry");
     printJson({
       status: "verified",
       version: manifest.version,

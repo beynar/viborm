@@ -22,8 +22,10 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   hashArtifactBytes,
+  isTransientRegistryError,
   parseReleaseVersion,
   ReleaseContractError,
+  retryTransientRegistryOperation,
   verifyArtifactIntegrity,
 } from "./release.mjs";
 
@@ -147,6 +149,7 @@ async function smokeTest(studioTarball, vibormTarball) {
         "install",
         "--no-audit",
         "--no-fund",
+        "--omit=optional",
         vibormTarball,
         studioTarball,
         `@electric-sql/pglite@${pglite}`,
@@ -281,11 +284,44 @@ export function studioRegistryState(manifest, registryIntegrity) {
 function registryIntegrity(manifest) {
   const result = spawnSync(
     "npm",
-    ["view", `${STUDIO_PACKAGE}@${manifest.version}`, "dist.integrity"],
+    [
+      "view",
+      `${STUDIO_PACKAGE}@${manifest.version}`,
+      "dist.integrity",
+      "--json",
+    ],
     { encoding: "utf8" }
   );
-  const integrity = result.status === 0 ? result.stdout.trim() : "";
-  return integrity === "" ? undefined : integrity;
+  if (result.error) {
+    refuse("Could not query the npm registry for @viborm/studio", {
+      cause: result.error,
+    });
+  }
+  if (result.status === 0) {
+    const raw = (result.stdout ?? "").trim();
+    if (raw === "") return undefined;
+    try {
+      const parsed = JSON.parse(raw);
+      return typeof parsed === "string" && parsed.length > 0
+        ? parsed
+        : undefined;
+    } catch (cause) {
+      refuse("npm registry returned invalid studio integrity JSON", { cause });
+    }
+  }
+  let npmError;
+  try {
+    npmError = JSON.parse(result.stdout ?? "");
+  } catch {
+    npmError = undefined;
+  }
+  if (npmError?.error?.code === "E404") {
+    return undefined;
+  }
+  const stderr = typeof result.stderr === "string" ? result.stderr.trim() : "";
+  refuse(
+    `npm registry query for ${STUDIO_PACKAGE}@${manifest.version} failed with exit code ${result.status}${stderr.length > 0 ? `: ${stderr}` : ""}`
+  );
 }
 
 function readManifest(argv) {
@@ -299,9 +335,13 @@ function readManifest(argv) {
   return { manifest, githubOutput: parsed.get("--github-output") };
 }
 
-function registryState(argv) {
+async function registryState(argv) {
   const { manifest, githubOutput } = readManifest(argv);
-  const state = studioRegistryState(manifest, registryIntegrity(manifest));
+  const integrity = await retryTransientRegistryOperation(
+    () => registryIntegrity(manifest),
+    { delays: [2000, 4000, 8000] }
+  );
+  const state = studioRegistryState(manifest, integrity);
   if (githubOutput) {
     appendFileSync(
       githubOutput,
@@ -319,16 +359,28 @@ async function verifyRegistry(argv) {
     0, 1000, 2000, 4000, 8000, 15_000, 30_000, 60_000, 60_000, 60_000, 60_000,
     60_000, 60_000, 60_000,
   ];
+  let lastError;
   for (const delay of delays) {
     await new Promise((resolveDelay) => setTimeout(resolveDelay, delay));
-    const integrity = registryIntegrity(manifest);
-    if (integrity !== undefined) {
-      studioRegistryState(manifest, integrity);
-      process.stdout.write(
-        `${STUDIO_PACKAGE}@${manifest.version} is on npm with the tested bytes\n`
-      );
-      return;
+    try {
+      const integrity = registryIntegrity(manifest);
+      lastError = undefined;
+      if (integrity !== undefined) {
+        studioRegistryState(manifest, integrity);
+        process.stdout.write(
+          `${STUDIO_PACKAGE}@${manifest.version} is on npm with the tested bytes\n`
+        );
+        return;
+      }
+    } catch (error) {
+      if (!isTransientRegistryError(error)) {
+        throw error;
+      }
+      lastError = error;
     }
+  }
+  if (lastError !== undefined) {
+    throw lastError;
   }
   refuse(`${STUDIO_PACKAGE}@${manifest.version} did not appear on npm`);
 }

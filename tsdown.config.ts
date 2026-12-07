@@ -1,4 +1,11 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { defineConfig, type Rolldown, type UserConfig } from "tsdown";
 import ts from "typescript";
@@ -243,6 +250,14 @@ function restoreSharedFunctionValues(source: ts.SourceFile, code: string) {
   return repaired;
 }
 
+const TSDOWN_STAGE = process.env.VIBORM_TSDOWN_STAGE;
+const PROTECTED_DTS_MEMBERS_CACHE_PATH = join(
+  "node_modules",
+  ".cache",
+  "viborm-tsdown",
+  "protected-dts-members.json"
+);
+
 const protectedDtsMembers = new Set<string>();
 let resolveDtsReady: (() => void) | undefined;
 const dtsReady = new Promise<void>((resolve) => {
@@ -355,6 +370,13 @@ const declarationExportKinds: Rolldown.Plugin = {
         .sort((left, right) => right - left);
       for (const position of positions)
         chunk.code = `${chunk.code.slice(0, position)}type ${chunk.code.slice(position)}`;
+    }
+    if (TSDOWN_STAGE === "dts") {
+      mkdirSync(dirname(PROTECTED_DTS_MEMBERS_CACHE_PATH), { recursive: true });
+      writeFileSync(
+        PROTECTED_DTS_MEMBERS_CACHE_PATH,
+        `${JSON.stringify([...protectedDtsMembers].sort())}\n`
+      );
     }
     resolveDtsReady?.();
   },
@@ -818,7 +840,21 @@ function generateShortNames(avoid: Set<string>, needed: number): string[] {
 const mangleInternalProperties: Rolldown.Plugin = {
   name: "mangle-internal-properties",
   async generateBundle(_options, bundle) {
-    await dtsReady;
+    if (TSDOWN_STAGE === "runtime") {
+      if (!existsSync(PROTECTED_DTS_MEMBERS_CACHE_PATH)) {
+        throw new Error(
+          `Missing ${PROTECTED_DTS_MEMBERS_CACHE_PATH}; run VIBORM_TSDOWN_STAGE=dts before VIBORM_TSDOWN_STAGE=runtime.`
+        );
+      }
+      protectedDtsMembers.clear();
+      for (const member of JSON.parse(
+        readFileSync(PROTECTED_DTS_MEMBERS_CACHE_PATH, "utf8")
+      ) as string[]) {
+        protectedDtsMembers.add(member);
+      }
+    } else {
+      await dtsReady;
+    }
     const protectedIdents = buildProtectedPropertySet();
     const chunks = Object.values(bundle).filter(
       (item): item is Rolldown.OutputChunk =>
@@ -995,22 +1031,30 @@ const mangleInternalProperties: Rolldown.Plugin = {
   },
 };
 
-export default defineConfig([
-  {
-    ...runtime,
-    plugins: [
-      inlineErrorCodes,
-      preservePublicClassNames,
-      mangleInternalProperties,
-    ],
-  },
-  {
-    ...runtime,
-    clean: false,
-    minify: false,
-    sourcemap: false,
-    outputOptions: { keepNames: false },
-    dts: { emitDtsOnly: true },
-    plugins: [declarationExportKinds],
-  },
-]);
+const runtimeConfig: UserConfig = {
+  ...runtime,
+  clean: TSDOWN_STAGE !== "runtime",
+  plugins: [
+    inlineErrorCodes,
+    preservePublicClassNames,
+    mangleInternalProperties,
+  ],
+};
+
+const dtsConfig: UserConfig = {
+  ...runtime,
+  clean: TSDOWN_STAGE === "dts",
+  minify: false,
+  sourcemap: false,
+  outputOptions: { keepNames: false },
+  dts: { emitDtsOnly: true },
+  plugins: [declarationExportKinds],
+};
+
+export default defineConfig(
+  TSDOWN_STAGE === "runtime"
+    ? [runtimeConfig]
+    : TSDOWN_STAGE === "dts"
+      ? [dtsConfig]
+      : [runtimeConfig, dtsConfig]
+);
