@@ -359,8 +359,8 @@ test("release reuses exact-main CI and retains artifact gates", () => {
     recoveryStudioJob.includes("node scripts/release.mjs verify-registry")
   );
   assert.ok(
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion in the workflow
     recoveryStudioJob.includes(
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion in the workflow
       'npm publish "./release-studio/${STUDIO_TARBALL}"'
     )
   );
