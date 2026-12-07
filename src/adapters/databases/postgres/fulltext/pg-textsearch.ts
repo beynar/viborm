@@ -15,7 +15,7 @@ export interface PgTextSearchFulltextOptions {
 }
 
 const PG_TEXTSEARCH_INDEX_RE =
-  /USING\s+bm25\s*\(\s*("(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)\s*\)(?:[\s\S]*?text_config\s*=\s*'([^']+)')?/i;
+  /USING\s+bm25\s*\(\s*("(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)\s*\)(?:[\s\S]*?text_config\s*=\s*(?:'([^']+)'|([a-zA-Z_][a-zA-Z0-9_.]*)))?/i;
 const KEY_FIELD_RE = /key_field\s*=/i;
 
 function unquotePgIdentifier(token: string): string {
@@ -148,9 +148,14 @@ export function pgTextSearchFulltext(
             ? { columns: [...row.columns] }
             : undefined;
         }
+        const rawLang = match[2] ?? match[3];
+        const lowerLang = rawLang?.toLowerCase();
+        const language = lowerLang?.startsWith("pg_catalog.")
+          ? lowerLang.slice("pg_catalog.".length)
+          : lowerLang;
         return {
           columns: [unquotePgIdentifier(match[1]!)],
-          ...(match[2] ? { language: match[2] } : {}),
+          ...(language ? { language } : {}),
         };
       },
     },

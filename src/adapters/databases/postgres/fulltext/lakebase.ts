@@ -21,8 +21,19 @@ function extractWebsearchPositiveTerms(query: string): string {
   const tokens = query.trim().match(WEBSEARCH_TOKEN_RE);
   if (!tokens) return "";
   const positive: string[] = [];
-  for (const tok of tokens) {
-    if (tok === "OR" || (tok.startsWith("-") && tok.length > 1)) continue;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok.startsWith("-") && tok.length > 1) continue;
+    // PostgreSQL websearch only treats `OR` as an operator between two tokens;
+    // leading or trailing `OR` is a literal word.
+    if (
+      tok === "OR" &&
+      i > 0 &&
+      i < tokens.length - 1 &&
+      tokens[i - 1] !== "OR"
+    ) {
+      continue;
+    }
     const unwrapped =
       tok.startsWith('"') && tok.endsWith('"') && tok.length >= 2
         ? tok.slice(1, -1).trim()

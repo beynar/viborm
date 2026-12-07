@@ -709,6 +709,45 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
     expect(lbWeb.match?.values).toEqual([
       'apple -draft -"internal note" OR pear',
     ]);
+    // Leading/trailing `OR` stays a literal search term (matches PG websearch_to_tsquery)
+    const lbTrailingOr = lb.score({
+      tableAlias: "q0",
+      tableName: "docs",
+      namespace: "public",
+      indexName: "docs_body_idx",
+      columns: [
+        {
+          column: sql.raw('"q0"."body"'),
+          fieldName: "body",
+          columnName: "body",
+          isPrecomputedTsvector: false,
+        },
+      ],
+      query: "apple OR",
+      mode: "websearch",
+      language: "simple",
+    });
+    expect(lbTrailingOr.orderExpr?.values).toEqual(["apple OR"]);
+
+    // pg_textsearch introspects both bare `text_config=french` and quoted `text_config='pg_catalog.french'`
+    expect(
+      pgTs.migration.introspectIndex!({
+        indexName: "idx",
+        accessMethod: "bm25",
+        columns: ["body"],
+        indexDef:
+          "CREATE INDEX idx ON public.docs USING bm25 (body) WITH (text_config=french)",
+      })
+    ).toEqual({ columns: ["body"], language: "french" });
+    expect(
+      pgTs.migration.introspectIndex!({
+        indexName: "idx",
+        accessMethod: "bm25",
+        columns: ["body"],
+        indexDef:
+          "CREATE INDEX idx ON public.docs USING bm25 (body) WITH (text_config='pg_catalog.french')",
+      })
+    ).toEqual({ columns: ["body"], language: "french" });
 
     // Backslash + quote in explicit regclass index name uses E'...' escape string (safe under standard_conforming_strings=off)
     const injected = pgTs.match({
