@@ -205,6 +205,10 @@ const client = createClient({
 
 Each engine is tree-shaken: only the engine you import enters your bundle. During migrations, PostgreSQL preflight verifies that the engine's required extensions and access methods exist (or installs them when you pass `{ installExtensions: true }` to `migrations.push()`).
 
+:::info[Expression index matching on PostgreSQL]
+Prefer typed `.index(["body"], { type: "fulltext", language: "english" })` over hand-written `.rawIndex()` expressions so the index expression (`to_tsvector('<lang>'::regconfig, COALESCE("body", ''))`) matches VibORM's generated queries verbatim and enables PostgreSQL index scans. If you write a custom `.rawIndex()` expression for `gin` or `lakebase_bm25` on a text column, include `COALESCE({col}, '')` (or index a `.generated()` `PG.STRING.TSVECTOR` column directly).
+:::
+
 ## Permissions & Non-Oracle Guarantees
 
 When a field is protected by [`viborm/permissions`](/docs/extensions/permissions) read gates or declared `.omit("always")`:

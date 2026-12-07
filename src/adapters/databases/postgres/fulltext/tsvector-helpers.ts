@@ -29,7 +29,9 @@ export function pgTsQuery(
       : mode === "phrase"
         ? "phraseto_tsquery"
         : "plainto_tsquery";
-  return sql`${sql.raw(fn)}(${cfg}::regconfig, ${query})`;
+  // Emit the validated regconfig as a SQL literal (not a `$n` param) so
+  // PostgreSQL matches expression indexes even on generic prepared plans.
+  return sql`${sql.raw(fn)}('${sql.raw(cfg)}'::regconfig, ${query})`;
 }
 
 export function pgColumnTsVector(
@@ -38,5 +40,5 @@ export function pgColumnTsVector(
 ): Sql {
   if (col.isPrecomputedTsvector) return col.column;
   const cfg = assertPgTextConfig(language);
-  return sql`to_tsvector(${cfg}::regconfig, COALESCE(${col.column}, ''))`;
+  return sql`to_tsvector('${sql.raw(cfg)}'::regconfig, COALESCE(${col.column}, ''))`;
 }

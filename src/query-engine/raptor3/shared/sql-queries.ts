@@ -3163,7 +3163,15 @@ export class SqlQueries extends Queries {
           rel.index as string | undefined
         )
       );
-      return sortKey(scored.expr, rel.sort !== "asc", "last", true);
+      const orderExpr = scored.orderExpr ?? scored.expr;
+      const bestFirst = rel.sort !== "asc";
+      const desc = scored.orderDirection === "asc" ? !bestFirst : bestFirst;
+      return sortKey(
+        orderExpr,
+        desc,
+        scored.orderExpr ? undefined : "last",
+        !scored.orderExpr
+      );
     }
     if (model["~"].state.relations[field])
       return this.#relationOrderTerm(
@@ -3545,6 +3553,9 @@ export class SqlQueries extends Queries {
 
       const baseFilter = selector ? this.#ls(selector, armAlias) : undefined;
       let valExpr: Sql;
+      let rawOrderExpr: Sql | undefined;
+      let rawOrderDesc: boolean | undefined;
+      let rawOrderServable = false;
       let valAlias = "_s";
       let desc = true;
       let filterNaN = false;
@@ -3577,6 +3588,11 @@ export class SqlQueries extends Queries {
         valExpr = scored.expr;
         valAlias = "_s";
         desc = rel.sort !== "asc";
+        if (scored.orderExpr) {
+          rawOrderExpr = scored.orderExpr;
+          rawOrderDesc = scored.orderDirection === "asc" ? !desc : desc;
+          rawOrderServable = true;
+        }
         relevanceArms.push({ idx: i, name: rankedName });
       } else {
         const physical = this.#ph(model, armKey);
@@ -3630,7 +3646,12 @@ export class SqlQueries extends Queries {
       // Vector arms with approximate:true use bare distance ORDER BY without
       // trailing PK so HNSW/IVFFlat index scans remain eligible.
       const rawOrder = this.#lowerOrder([
-        sortKey(valExpr, desc, "last", true),
+        sortKey(
+          rawOrderExpr ?? valExpr,
+          rawOrderDesc ?? desc,
+          rawOrderServable ? undefined : "last",
+          !rawOrderServable
+        ),
       ])!;
       const rawQuery = this.#selectSql({
         columns: listed([

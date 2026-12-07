@@ -259,7 +259,7 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
     );
   });
 
-  it("negates Lakebase <@> BM25 scores to higher-is-better and generates lakebase_bm25 DDL", () => {
+  it("passes tsvector to Lakebase to_bm25query, orders by raw <@> ASC for index scan, and negates only in SELECT expr", () => {
     const lakebase = lakebaseFulltext({ defaultLanguage: "english" });
     const score = lakebase.score({
       tableAlias: "t0",
@@ -277,11 +277,22 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
       query: "neural search",
       mode: "plain",
     });
+    const exprSql = score.expr.strings.join("?");
+    const orderSql = score.orderExpr?.strings.join("?") ?? "";
+    const matchSql = score.match?.strings.join("?") ?? "";
     expect(score.direction).toBe("desc");
-    expect(score.expr.strings.join("?")).toContain("-(");
-    expect(score.expr.strings.join("?")).toContain("<@>");
-    expect(score.expr.strings.join("?")).toContain("to_bm25query");
-    expect(score.match?.strings.join("?")).toContain("@@");
+    expect(score.orderDirection).toBe("asc");
+    // to_bm25query MUST receive a tsvector (NOT plainto_tsquery) and a constant regclass literal!
+    expect(orderSql).toContain(
+      `to_bm25query(to_tsvector('english'::regconfig, ?), '"public"."docs_body_idx"'::regclass)`
+    );
+    expect(orderSql).not.toContain("plainto_tsquery");
+    expect(orderSql).not.toContain("-(");
+    // Projected _relevance negates the distance for higher-is-better
+    expect(exprSql).toContain("-(");
+    expect(exprSql).toContain("<@>");
+    // Match filter preserves plain/phrase/websearch semantics via @@
+    expect(matchSql).toContain("@@ plainto_tsquery('english'::regconfig, ?)");
 
     const ddl = lakebase.migration.createIndex({
       tableRef: '"public"."docs"',

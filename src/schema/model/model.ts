@@ -409,12 +409,14 @@ function snapshotIndexOptions(options: IndexOptions): IndexOptions {
     m,
     efConstruction,
     lists,
+    language,
   } = options;
   const out: IndexOptions = {};
   if (name !== undefined) out.name = name;
   if (unique !== undefined) out.unique = unique;
   if (type !== undefined) out.type = type;
   if (where !== undefined) out.where = where;
+  if (language !== undefined) out.language = language;
   if (type === "vector") {
     if (unique) {
       throw new Error("Vector index cannot be unique");

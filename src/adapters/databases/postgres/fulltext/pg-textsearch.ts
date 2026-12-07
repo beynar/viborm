@@ -64,16 +64,17 @@ export function pgTextSearchFulltext(
     );
   }
 
-  const indexLiteral = (
+  const indexRegclassSql = (
     ctx: FulltextMatchContext,
     fieldName: string
-  ): string => {
+  ): Sql => {
     const indexName = derivedIdentifierName(
       ctx.indexName ?? `${ctx.tableName}_${fieldName}_idx`
     );
-    return ctx.namespace
+    const literal = ctx.namespace
       ? `${quoteIdent(ctx.namespace)}.${quoteIdent(indexName)}`
       : quoteIdent(indexName);
+    return sql.raw(`'${literal.replace(/'/g, "''")}'::regclass`);
   };
 
   return Object.freeze<PostgresFulltextEngine>({
@@ -91,8 +92,8 @@ export function pgTextSearchFulltext(
       }
       const col = ctx.columns[0]!;
       const q = formatBm25QueryText(ctx.query, ctx.mode);
-      const idx = indexLiteral(ctx, col.fieldName);
-      return sql`((${col.column} <@> to_bm25query(${q}, ${idx}::regclass)) < 0)`;
+      const idx = indexRegclassSql(ctx, col.fieldName);
+      return sql`((${col.column} <@> to_bm25query(${q}, ${idx})) < 0)`;
     },
     score(ctx: FulltextMatchContext) {
       if (ctx.columns.length !== 1) {
@@ -106,12 +107,15 @@ export function pgTextSearchFulltext(
       }
       const col = ctx.columns[0]!;
       const q = formatBm25QueryText(ctx.query, ctx.mode);
-      const idx = indexLiteral(ctx, col.fieldName);
-      const distance = sql`(${col.column} <@> to_bm25query(${q}, ${idx}::regclass))`;
+      const idx = indexRegclassSql(ctx, col.fieldName);
+      const distance = sql`(${col.column} <@> to_bm25query(${q}, ${idx}))`;
       // pg_textsearch `<@>` returns negative BM25 scores (more negative = better);
-      // negate once in L7 so `_relevance` is always higher-is-better.
+      // order by the bare `<@>` ascending so PostgreSQL can plan a `bm25` Index
+      // Scan, and negate only in `expr` so `_relevance` is higher-is-better.
       return {
         expr: sql`(-(${distance}))::double precision`,
+        orderExpr: distance,
+        orderDirection: "asc" as const,
         direction: "desc" as const,
         match: sql`(${distance} < 0)`,
       };

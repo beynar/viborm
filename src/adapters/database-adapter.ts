@@ -78,9 +78,17 @@ export interface FulltextMatchContext {
 }
 
 export interface FulltextScoreResult {
-  /** Higher-is-better numeric relevance score expression. */
+  /** Higher-is-better numeric relevance score expression (for SELECT `_relevance`). */
   readonly expr: Sql;
-  /** Default best-first order direction (always `"desc"`). */
+  /**
+   * Optional index-servable ordering expression when the engine's index orders
+   * by a raw operator (e.g. Lakebase / `pg_textsearch` `<@>` ascending) that
+   * cannot be wrapped in negation without disabling PostgreSQL Index Scan.
+   */
+  readonly orderExpr?: Sql | undefined;
+  /** Best-first order direction for `orderExpr ?? expr` (`"desc"` when omitted). */
+  readonly orderDirection?: "asc" | "desc" | undefined;
+  /** Default best-first order direction for `expr` (always `"desc"`). */
   readonly direction: "desc";
   /** Optional match predicate to exclude non-matching rows when ranking. */
   readonly match?: Sql | undefined;

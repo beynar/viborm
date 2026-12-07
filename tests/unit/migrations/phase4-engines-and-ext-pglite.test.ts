@@ -3,6 +3,7 @@
  * ParadeDB `paradeDbFulltext()`, and SurrealDB `ReadBackend` BM25 + HNSW `_rank`.
  */
 
+import { lakebaseFulltext } from "@adapters/databases/postgres/fulltext/lakebase";
 import { paradeDbFulltext } from "@adapters/databases/postgres/fulltext/paradedb";
 import { pgTextSearchFulltext } from "@adapters/databases/postgres/fulltext/pg-textsearch";
 import { createClient } from "@client/client";
@@ -107,6 +108,57 @@ describe("Phase 4: installExtensions, pg_textsearch, ParadeDB & SurrealDB hybrid
     const tsSql = pgTsScripted.sent[0]!.sql;
     expect(tsSql).toContain("<@> to_bm25query(");
     expect(tsSql).toContain("-(");
+    // ORDER BY MUST sort by the raw `<@>` expression ASC (not negated DESC) so
+    // PostgreSQL's `bm25` AM can plan an Index Scan!
+    const tsOrderIdx = tsSql.lastIndexOf("ORDER BY");
+    expect(tsOrderIdx).toBeGreaterThan(-1);
+    const tsOrderClause = tsSql.slice(tsOrderIdx);
+    expect(tsOrderClause).toContain("<@> to_bm25query(");
+    expect(tsOrderClause).not.toContain("-(");
+    expect(tsOrderClause).toContain(" ASC");
+
+    // 1b. lakebaseFulltext() SQL shape: to_bm25query(to_tsvector(...), '...'::regclass)
+    //     ordered by bare `<@>` ASC for lakebase_bm25 Index Scan (both standalone & _rank!)
+    const lbScripted = new ScriptedDriver("postgresql");
+    (lbScripted as any).adapter = new PGliteDriver({
+      fulltext: lakebaseFulltext(),
+    }).adapter;
+    const lbClient = createClient({ driver: lbScripted, schema: { doc } });
+    await lbClient.doc.findMany({
+      orderBy: { _relevance: { fields: ["body"], search: "maison duval" } },
+      select: { id: true, _relevance: true },
+      take: 5,
+    });
+    const lbSql = lbScripted.sent[0]!.sql;
+    expect(lbSql).toContain(`to_bm25query(to_tsvector('english'::regconfig, $`);
+    expect(lbSql).toContain('\'"public"."p4_bm25_docs_body_idx"\'::regclass');
+    const lbOrderIdx = lbSql.lastIndexOf("ORDER BY");
+    const lbOrderClause = lbSql.slice(lbOrderIdx);
+    expect(lbOrderClause).toContain("<@> to_bm25query(to_tsvector(");
+    expect(lbOrderClause).not.toContain("-(");
+    expect(lbOrderClause).toContain(" ASC");
+
+    await lbClient.doc.findMany({
+      orderBy: {
+        _rank: {
+          by: [
+            { _relevance: { fields: ["body"], search: "maison duval" } },
+            { id: "asc" },
+          ],
+        },
+      },
+      select: { id: true, _score: true, _relevance: true },
+      take: 5,
+    });
+    const lbRankSql = lbScripted.sent[1]!.sql;
+    // Materialized raw arm MUST order by bare `<@>` ASC (not negated DESC)!
+    const rawArmOrder = lbRankSql.slice(
+      lbRankSql.indexOf("ORDER BY"),
+      lbRankSql.indexOf("LIMIT")
+    );
+    expect(rawArmOrder).toContain("<@> to_bm25query(to_tsvector(");
+    expect(rawArmOrder).not.toContain("-(");
+    expect(rawArmOrder).toContain(" ASC");
 
     const pgTsLive = createClient({
       driver: new PGliteDriver({ fulltext: pgTextSearchFulltext() }),

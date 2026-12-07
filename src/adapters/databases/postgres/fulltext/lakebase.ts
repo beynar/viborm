@@ -74,10 +74,19 @@ export function lakebaseFulltext(
       const regclassLiteral = ctx.namespace
         ? `${quoteIdent(ctx.namespace)}.${quoteIdent(indexName)}`
         : quoteIdent(indexName);
-      // Lakebase `<@>` returns negative BM25 scores (more negative = better);
-      // negate once in L7 so `_relevance` is always higher-is-better.
+      const regclassSql = sql.raw(
+        `'${regclassLiteral.replace(/'/g, "''")}'::regclass`
+      );
+      // Neon `lakebase_text` defines `to_bm25query(tsvector, regclass)` (NOT
+      // `tsquery`). Keep `@@` with `tsq` for plain/phrase/websearch filtering,
+      // order by the bare `<@>` ascending so PG plans a `lakebase_bm25` Index
+      // Scan, and negate only in `expr` so `_relevance` is higher-is-better.
+      const queryVec = sql`to_tsvector('${sql.raw(lang)}'::regconfig, ${ctx.query})`;
+      const distance = sql`(${tsv} <@> to_bm25query(${queryVec}, ${regclassSql}))`;
       return {
-        expr: sql`(-((${tsv} <@> to_bm25query(${tsq}, ${regclassLiteral}::regclass))))::double precision`,
+        expr: sql`(-(${distance}))::double precision`,
+        orderExpr: distance,
+        orderDirection: "asc" as const,
         direction: "desc" as const,
         match: sql`(${tsv} @@ ${tsq})`,
       };

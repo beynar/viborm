@@ -16,7 +16,7 @@ import { createClient } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { PGlite } from "@electric-sql/pglite";
 import { vector } from "@electric-sql/pglite-pgvector";
-import { extension, gate, rule } from "@extensions";
+import { extension, gate, rule, text, unit } from "@extensions";
 import "@migrations/dialects/postgres";
 import { PG, s } from "@schema";
 import { pushV1 } from "@src/migrations/push-v1";
@@ -467,6 +467,68 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
       // MUST introspect cleanly and diff as a noop.
       const noop = await pushV1(client, { dryRun: true });
       expect(noop.operations).toHaveLength(0);
+    } finally {
+      await client.$disconnect();
+    }
+  });
+
+  it("plans a GIN Bitmap Index Scan on a typed fulltext index even under PostgreSQL generic prepared plans", async () => {
+    const pg = new PGlite();
+    const driver = new PGliteDriver({ client: pg });
+
+    const doc = s
+      .model({
+        id: s.int().id(),
+        body: s.string(),
+      })
+      .index(["body"], {
+        type: "fulltext",
+        language: "english",
+        name: "rev_pg_ft_generic_idx",
+      })
+      .map("rev_pg_ft_generic");
+
+    const client = createClient({ driver, schema: { doc } });
+    try {
+      await pushV1(client);
+      await pg.exec(`
+        INSERT INTO "rev_pg_ft_generic" (id, body)
+        SELECT g, CASE WHEN g = 42 THEN 'rare zebra quantum token' ELSE 'common filler text ' || g END
+        FROM generate_series(1, 3000) g;
+        ANALYZE "rev_pg_ft_generic";
+        SET plan_cache_mode = force_generic_plan;
+      `);
+
+      let querySql = "";
+      const capturing = client.$extends(
+        extension(
+          "capture-sql",
+          unit(
+            (u, next) => {
+              querySql = text(u) ?? "";
+              return next();
+            },
+            ["statement"]
+          )
+        )
+      );
+      const hits = await capturing.doc.findMany({
+        where: {
+          body: { search: { query: "zebra", language: "english" } },
+        },
+        select: { id: true },
+      });
+      expect(hits).toEqual([{ id: 42 }]);
+      const idxRows = await pg.query<{ indexdef: string }>(
+        `SELECT indexdef FROM pg_indexes WHERE tablename = 'rev_pg_ft_generic' AND indexname = 'rev_pg_ft_generic_idx'`
+      );
+      expect(idxRows.rows[0]?.indexdef).toContain("'english'::regconfig");
+      await pg.exec(`PREPARE ft_generic_probe(text) AS ${querySql}`);
+      const plan = await pg.query<{ "QUERY PLAN": string }>(
+        `EXPLAIN EXECUTE ft_generic_probe('zebra')`
+      );
+      const planText = plan.rows.map((r) => r["QUERY PLAN"]).join("\n");
+      expect(planText).toContain("Bitmap Index Scan on rev_pg_ft_generic_idx");
     } finally {
       await client.$disconnect();
     }
