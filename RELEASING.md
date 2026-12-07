@@ -120,12 +120,14 @@ the single `npm-production` approval, `publish` publishes and verifies `viborm`
 first and then publishes `@viborm/studio` within a bounded step budget without
 letting a studio failure hold back `viborm` or its GitHub release;
 `verify-studio` then verifies the published studio bytes on npm in parallel
-with `finalize` without a second approval. If studio publication fails inside
-`publish`, `publish-studio-recovery` activates behind `npm-production` so the
-original run's tested studio tarball can be retried after verifying the
-published `viborm` release, even if `main` has moved on. A re-run skips a
-studio version already on npm with the same bytes and refuses one with other
-bytes.
+with `finalize` without a second approval (or fails terminally if studio
+publication failed, so the run never holds the release concurrency lock). To
+recover a failed studio publication later—even after `main` has moved on—run
+`release.yml` with `version` and `recover_studio_run_id=<original-run-id>`,
+which runs `recover-studio` behind `npm-production` against the original run's
+exact tested artifacts after verifying the matching `viborm` release on npm. A
+re-run skips a studio version already on npm with the same bytes and refuses
+one with other bytes.
 
 ## Required release evidence
 

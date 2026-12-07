@@ -329,37 +329,30 @@ test("release reuses exact-main CI and retains artifact gates", () => {
     .map(([name]) => name);
   assert.deepEqual(
     approvedJobs,
-    ["publish", "publish-studio-recovery"],
-    "only publish and the conditional studio recovery job may use npm-production"
+    ["publish", "recover-studio"],
+    "only publish and the explicit recover-studio dispatch job may use npm-production"
   );
   const verifyStudioJob = releaseJobs.get("verify-studio");
   assert.ok(verifyStudioJob, "verify-studio job must verify studio on npm");
   assert.ok(verifyStudioJob.includes("      - publish\n"));
-  assert.ok(
-    verifyStudioJob.includes(
-      "if: needs.publish.outputs.studio_publish_outcome == 'success'"
-    )
-  );
   assert.ok(!verifyStudioJob.includes("name: npm-production"));
   assert.ok(
     verifyStudioJob.includes("node scripts/release-studio.mjs verify-registry")
   );
-  const recoveryStudioJob = releaseJobs.get("publish-studio-recovery");
+  const recoverStudioJob = releaseJobs.get("recover-studio");
   assert.ok(
-    recoveryStudioJob,
-    "publish-studio-recovery must allow retrying studio after main advances"
+    recoverStudioJob,
+    "recover-studio must allow explicitly retrying studio after main advances"
   );
   assert.ok(
-    recoveryStudioJob.includes(
-      "if: needs.publish.outputs.studio_publish_outcome != 'success'"
-    )
+    recoverStudioJob.includes("if: inputs.recover_studio_run_id != ''")
   );
-  assert.ok(recoveryStudioJob.includes("name: npm-production"));
+  assert.ok(recoverStudioJob.includes("name: npm-production"));
   assert.ok(
-    recoveryStudioJob.includes("node scripts/release.mjs verify-registry")
+    recoverStudioJob.includes("node scripts/release.mjs verify-registry")
   );
   assert.ok(
-    recoveryStudioJob.includes(
+    recoverStudioJob.includes(
       // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion in the workflow
       'npm publish "./release-studio/${STUDIO_TARBALL}"'
     )
