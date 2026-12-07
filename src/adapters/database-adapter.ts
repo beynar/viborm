@@ -1033,10 +1033,11 @@ export interface DatabaseAdapter {
    * VECTOR
    * Vector operations for similarity search (pgvector)
    *
-   * The `_distance` metrics `{ l2, cosine }`: the selected distance, and the
-   * order key of a distance `orderBy`. Drivers that don't support vector
-   * operations can override this property with an object that throws
-   * FeatureNotSupportedError.
+   * The `_distance` metrics `{ l2, cosine, ip }`: the selected distance, and the
+   * order key of a distance `orderBy`. `ip` returns the negative inner product
+   * (pgvector `<#>`) so ascending order consistently means nearest / highest
+   * inner product. Drivers that don't support vector operations can override
+   * this property with an object that throws FeatureNotSupportedError.
    *
    * Without `order` a metric is the distance VALUE. With it, an order key: an
    * `"exact"` key is one no index can serve, so the order is exact whatever
@@ -1044,12 +1045,14 @@ export interface DatabaseAdapter {
    * may serve, and is approximate where it does.
    */
   vector: {
-    /** Create a vector literal from number array: '[1,2,3]'::vector */
-    literal: (values: number[]) => Sql;
+    /** Create a vector literal from number array: '[1,2,3]'::vector or ::halfvec */
+    literal: (values: number[], storage?: "vector" | "halfvec") => Sql;
     /** L2 (Euclidean) distance: column <-> vector */
     l2: (column: Sql, vector: Sql, order?: VectorOrderKey) => Sql;
     /** Cosine distance: column <=> vector */
     cosine: (column: Sql, vector: Sql, order?: VectorOrderKey) => Sql;
+    /** Negative inner product: column <#> vector (ascending = highest inner product) */
+    ip: (column: Sql, vector: Sql, order?: VectorOrderKey) => Sql;
   };
 
   /**

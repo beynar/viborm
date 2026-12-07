@@ -11,6 +11,7 @@ import {
   type DefaultValueInput,
   type GeneratorDefaultBrand,
   rebaseOpts,
+  type OmitMode,
   type ScalarState,
   type UpdateState,
 } from "../common";
@@ -151,6 +152,16 @@ export class DateScalar<
       State,
       {
         readonly columnName: string;
+      }
+    >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => DateScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
       }
     >
   >;

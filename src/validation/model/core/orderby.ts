@@ -17,7 +17,7 @@ import type { VibSchema } from "../../types";
 import type { ScalarSchemas } from "../index";
 
 const orderEnum = enum_(["asc", "desc"]);
-const vectorDistanceMetricSchema = enum_(["l2", "cosine"]);
+const vectorDistanceMetricSchema = enum_(["l2", "cosine", "ip"]);
 const forbiddenOrderByKeySchema = (key: string): VibSchema<never, never> =>
   refused(`OrderBy key '${key}' is not valid here.`);
 

@@ -83,7 +83,7 @@ type PlainScalarKeys<M extends AnyModel> = Exclude<
 >;
 
 const scalarSelectSchema = boolean({ optional: true });
-const vectorDistanceMetricSchema = enum_(["l2", "cosine"]);
+const vectorDistanceMetricSchema = enum_(["l2", "cosine", "ip"]);
 
 // =============================================================================
 // _count SCHEMA (object form + Prisma's `_count: true` shorthand)

@@ -7,6 +7,7 @@ import {
   createDefaultState,
   type DefaultValueInput,
   refuseBuilder,
+  type OmitMode,
   type ScalarState,
   scalarChain,
   type UpdateState,
@@ -38,6 +39,16 @@ export class PointScalar<
       State,
       {
         readonly columnName: string;
+      }
+    >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => PointScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
       }
     >
   >;

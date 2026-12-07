@@ -7,6 +7,7 @@ import {
   createDefaultState,
   type DefaultValueInput,
   rebaseOpts,
+  type OmitMode,
   type ScalarState,
   type UpdateState,
   untypedKeyedScalarChain,
@@ -195,6 +196,12 @@ export class DecimalScalar<
   override map(columnName: string) {
     return super.map(columnName) as DecimalScalar<
       UpdateState<this["~"]["state"], { readonly columnName: string }>
+    >;
+  }
+
+  override omit<const M extends OmitMode>(mode: M) {
+    return super.omit(mode) as DecimalScalar<
+      UpdateState<this["~"]["state"], { readonly omit: M }>
     >;
   }
 }

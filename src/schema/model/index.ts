@@ -34,6 +34,9 @@ export type {
   RawIndexDefinition,
   RawIndexEntry,
   RawIndexTemplates,
+  VectorIndexMethod,
+  VectorIndexMetric,
+  VectorIndexOptions,
 } from "./model";
 export {
   type AnyModel,

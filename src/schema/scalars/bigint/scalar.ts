@@ -12,6 +12,7 @@ import {
   INCREMENT_STATE,
   keyedScalarChain,
   rebaseOpts,
+  type OmitMode,
   type ScalarState,
   type UpdateState,
   updateState,
@@ -150,6 +151,16 @@ export class BigIntScalar<
       State,
       {
         readonly columnName: string;
+      }
+    >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => BigIntScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
       }
     >
   >;

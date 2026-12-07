@@ -17,6 +17,7 @@ import {
   keyedScalarChain,
   rebaseOpts,
   refuseListGenerator,
+  type OmitMode,
   type ScalarState,
   type UpdateState,
   updateState,
@@ -232,6 +233,16 @@ export class StringScalar<
       State,
       {
         readonly columnName: string;
+      }
+    >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => StringScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
       }
     >
   >;

@@ -110,7 +110,11 @@ export function admittedExtensionTypes(
 }
 
 /** An index row, with the validity an interrupted CONCURRENTLY build clears. */
-type PgIndexRow = PgIndex & { readonly is_valid: boolean };
+type PgIndexRow = PgIndex & {
+  readonly is_valid: boolean;
+  readonly opclass_name?: string | null;
+  readonly index_options?: readonly string[] | null;
+};
 
 type RawExecutor = <T>(
   sql: string,
@@ -139,8 +143,11 @@ const keyConstraintSource = (kind: "p" | "u") =>
 
 export const PRIMARY_KEYS_SOURCE = keyConstraintSource("p");
 
+const VECTOR_OPCLASS_SQL =
+  "(am.amname IN ('hnsw','ivfflat') AND ix.indnkeyatts=1 AND NOT ix.indisunique AND EXISTS (SELECT 1 FROM unnest(ix.indclass) AS cl(oid) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE opc.opcname ~ '^(vector|halfvec)_(cosine|l2|ip)_ops$'))";
+
 export const indexesSource = (nullsNotDistinct: string): string =>
-  `SELECT t.relname AS table_name,i.relname AS index_name,a.attname AS column_name,ix.indisunique AS is_unique,ix.indisvalid AND ix.indisready AS is_valid,(ix.indexprs IS NOT NULL OR ix.indnkeyatts<>ix.indnatts OR ${nullsNotDistinct} OR EXISTS (SELECT 1 FROM unnest(ix.indoption) AS fl(v) WHERE fl.v<>0) OR EXISTS (SELECT 1 FROM unnest(ix.indclass) AS cl(oid) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE NOT opc.opcdefault) OR EXISTS (SELECT 1 FROM generate_series(0,ix.indnkeyatts-1) AS k(p) LEFT JOIN pg_attribute attr ON attr.attrelid=t.oid AND attr.attnum=ix.indkey[k.p] WHERE ix.indcollation[k.p]<>COALESCE(attr.attcollation,0))) AS unsupported_structure,am.amname AS index_type,pg_get_expr(ix.indpred,ix.indrelid) AS filter_condition,pg_catalog.obj_description(ix.indexrelid,'pg_class') AS index_comment,array_position(ix.indkey,a.attnum) AS ordinal_position FROM pg_index ix JOIN pg_class t ON t.oid=ix.indrelid JOIN pg_class i ON i.oid=ix.indexrelid JOIN pg_am am ON am.oid=i.relam JOIN pg_namespace n ON n.oid=t.relnamespace LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=ANY(ix.indkey) LEFT JOIN pg_constraint c ON c.conindid=ix.indexrelid AND c.contype IN ('u','p') WHERE n.nspname=$1 AND NOT ix.indisprimary AND c.oid IS NULL AND t.relkind IN ('r','m')`;
+  `SELECT t.relname AS table_name,i.relname AS index_name,a.attname AS column_name,ix.indisunique AS is_unique,ix.indisvalid AND ix.indisready AS is_valid,(ix.indexprs IS NOT NULL OR ix.indnkeyatts<>ix.indnatts OR ${nullsNotDistinct} OR EXISTS (SELECT 1 FROM unnest(ix.indoption) AS fl(v) WHERE fl.v<>0) OR (NOT ${VECTOR_OPCLASS_SQL} AND EXISTS (SELECT 1 FROM unnest(ix.indclass) AS cl(oid) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE NOT opc.opcdefault)) OR EXISTS (SELECT 1 FROM generate_series(0,ix.indnkeyatts-1) AS k(p) LEFT JOIN pg_attribute attr ON attr.attrelid=t.oid AND attr.attnum=ix.indkey[k.p] WHERE ix.indcollation[k.p]<>COALESCE(attr.attcollation,0))) AS unsupported_structure,am.amname AS index_type,pg_get_expr(ix.indpred,ix.indrelid) AS filter_condition,pg_catalog.obj_description(ix.indexrelid,'pg_class') AS index_comment,(SELECT opc.opcname::text FROM unnest(ix.indclass) WITH ORDINALITY AS cl(oid,pos) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE cl.pos=1) AS opclass_name,i.reloptions AS index_options,array_position(ix.indkey,a.attnum) AS ordinal_position FROM pg_index ix JOIN pg_class t ON t.oid=ix.indrelid JOIN pg_class i ON i.oid=ix.indexrelid JOIN pg_am am ON am.oid=i.relam JOIN pg_namespace n ON n.oid=t.relnamespace LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=ANY(ix.indkey) LEFT JOIN pg_constraint c ON c.conindid=ix.indexrelid AND c.contype IN ('u','p') WHERE n.nspname=$1 AND NOT ix.indisprimary AND c.oid IS NULL AND t.relkind IN ('r','m')`;
 const INDEXES_ORDER =
   " ORDER BY t.relname,i.relname,array_position(ix.indkey,a.attnum);";
 
@@ -272,7 +279,7 @@ export const DECISION_SNAPSHOT_QUERY = `SELECT CASE WHEN EXISTS (SELECT 1 FROM p
     "indexes",
     jsonBundle(
       "i",
-      "table_name,index_name,column_name,is_unique,is_valid,unsupported_structure,index_type,filter_condition,index_comment,ordinal_position",
+      "table_name,index_name,column_name,is_unique,is_valid,unsupported_structure,index_type,filter_condition,index_comment,opclass_name,index_options,ordinal_position",
       "i.table_name,i.index_name,i.ordinal_position",
       indexesSource(
         "strpos(pg_catalog.pg_get_indexdef(ix.indexrelid), ' NULLS NOT DISTINCT') > 0"
@@ -1040,6 +1047,60 @@ function assemblePostgresSnapshot(
  */
 const SUPPORTED_INDEX_METHODS = ["btree", "hash", "gin", "gist"] as const;
 
+const VECTOR_OPCLASS_RE = /^(vector|halfvec)_(cosine|l2|ip)_ops$/;
+
+function readPostgresVectorIndex(
+  firstCol: PgIndexRow,
+  indexName: string,
+  indexCols: readonly PgIndexRow[]
+): IndexDef | undefined {
+  if (
+    firstCol.unsupported_structure !== false ||
+    firstCol.is_unique ||
+    (firstCol.index_type !== "hnsw" && firstCol.index_type !== "ivfflat") ||
+    indexCols.length !== 1 ||
+    firstCol.column_name === null
+  )
+    return undefined;
+  const opMatch = firstCol.opclass_name
+    ? VECTOR_OPCLASS_RE.exec(firstCol.opclass_name)
+    : null;
+  if (!opMatch) return undefined;
+  const storage = opMatch[1] === "halfvec" ? ("halfvec" as const) : undefined;
+  const metric = opMatch[2] as "cosine" | "l2" | "ip";
+  const method = firstCol.index_type;
+  let m: number | undefined;
+  let efConstruction: number | undefined;
+  let lists: number | undefined;
+  for (const entry of firstCol.index_options ?? []) {
+    const eq = entry.indexOf("=");
+    if (eq === -1) continue;
+    const key = entry.slice(0, eq).trim().toLowerCase();
+    const rawVal = entry.slice(eq + 1).trim();
+    if (!/^\d+$/.test(rawVal)) continue;
+    const val = Number.parseInt(rawVal, 10);
+    if (!Number.isSafeInteger(val) || val <= 0) continue;
+    if (key === "m") m = val;
+    else if (key === "ef_construction") efConstruction = val;
+    else if (key === "lists") lists = val;
+  }
+  return {
+    name: indexName,
+    columns: [firstCol.column_name],
+    unique: false,
+    type: "vector",
+    vector: {
+      method,
+      metric,
+      ...(m !== undefined ? { m } : {}),
+      ...(efConstruction !== undefined ? { efConstruction } : {}),
+      ...(lists !== undefined ? { lists } : {}),
+      ...(storage !== undefined ? { storage } : {}),
+    },
+    where: firstCol.filter_condition || undefined,
+  };
+}
+
 function readIndexes(
   relation: string,
   rows: Map<string, PgIndexRow[]> | undefined,
@@ -1064,6 +1125,11 @@ function readIndexes(
     const raw = readPostgresRawIndex(firstCol.index_comment, indexName);
     if (raw) {
       indexes.push(raw);
+      continue;
+    }
+    const vec = readPostgresVectorIndex(firstCol, indexName, indexCols);
+    if (vec) {
+      indexes.push(vec);
       continue;
     }
     if (managed && (firstCol.unsupported_structure !== false || !method)) {

@@ -66,6 +66,7 @@ export {
   type InferCreateType,
   type MaybeArray,
   type MaybeNullable,
+  type OmitMode,
   type ScalarState,
   type ScalarType,
   type UpdateState,

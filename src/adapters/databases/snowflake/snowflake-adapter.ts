@@ -644,6 +644,8 @@ export class SnowflakeAdapter implements DatabaseAdapter {
     // A zero vector's cosine is NaN; read as NULL, as on PostgreSQL.
     cosine: (column: Sql, vector: Sql): Sql =>
       sql`NULLIF(1 - VECTOR_COSINE_SIMILARITY(${column}, ${vector}), 'NaN'::FLOAT)`,
+    ip: (column: Sql, vector: Sql): Sql =>
+      sql`-VECTOR_INNER_PRODUCT(${column}, ${vector})`,
   };
 
   result: DatabaseAdapter["result"] = {

@@ -9,6 +9,7 @@ import {
   createDefaultState,
   type DefaultValueInput,
   listScalarChain,
+  type OmitMode,
   type ScalarState,
   type UpdateState,
 } from "../common";
@@ -99,6 +100,16 @@ export class BooleanScalar<
       State,
       {
         readonly columnName: string;
+      }
+    >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => BooleanScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
       }
     >
   >;

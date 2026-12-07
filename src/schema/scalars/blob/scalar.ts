@@ -7,6 +7,7 @@ import v from "@validation/primitives/v";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type OmitMode,
   type ScalarState,
   scalarChain,
   type UpdateState,
@@ -62,6 +63,16 @@ export class BlobScalar<
       State,
       {
         readonly columnName: string;
+      }
+    >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => BlobScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
       }
     >
   >;

@@ -63,6 +63,7 @@ import {
   resolveSchemaOrThrow,
 } from "@schema/validation/validator";
 import { createResolvedSchemaRegistry } from "@validation/builder";
+import { schemaHasDefaultOmit } from "@validation/model/core/projection";
 import { executeArrayTransaction } from "./array-transaction";
 import {
   applyClientOmit,
@@ -1058,12 +1059,22 @@ export class VibORM<C extends VibORMConfig> {
     );
   }
 
-  /** Resolve a chain's omission once for this client's schema. */
+  /** Cached schema-level `"default"` omit resolver (built only when needed). */
+  #schemaDefaultOmitResolver: ClientOmitResolver | null | undefined;
+
+  /** Resolve schema-level `"default"` omissions plus any chain `defaultOmit` once. */
   #resolveClientOmit(
-    chain: ResolvedExtensionChain
+    chain: ResolvedExtensionChain | undefined
   ): ClientOmitResolver | undefined {
-    const capability = chain.omit;
-    if (capability === undefined) return undefined;
+    const capability = chain?.omit;
+    if (capability === undefined) {
+      if (this.#schemaDefaultOmitResolver === undefined) {
+        this.#schemaDefaultOmitResolver = schemaHasDefaultOmit(this.#snapshot)
+          ? createClientOmitResolver(this.#snapshot, undefined, this.#relations)
+          : null;
+      }
+      return this.#schemaDefaultOmitResolver ?? undefined;
+    }
     const resolvers =
       this.#extensionOmitResolvers ??
       (this.#extensionOmitResolvers = new WeakMap());
@@ -1249,8 +1260,7 @@ export class VibORM<C extends VibORMConfig> {
     ViewConfig extends VibORMConfig = C,
   >(engine: QueryEngine, eager = true): VibORMClient<ViewConfig, X> {
     const chain = engine.extensionChain;
-    const clientOmit =
-      chain === undefined ? undefined : this.#resolveClientOmit(chain);
+    const clientOmit = this.#resolveClientOmit(chain);
     // One close path behind two doors: `$disconnect()` and, where the platform
     // has the protocol, `await using`. They are the same function object.
     const disconnect = () =>

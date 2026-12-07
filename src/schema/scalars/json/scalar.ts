@@ -13,6 +13,7 @@ import {
   type DefaultValue,
   type DefaultValueInput,
   refuseBuilder,
+  type OmitMode,
   type ScalarState,
   scalarChain,
   type UpdateState,
@@ -67,6 +68,16 @@ export class JsonScalar<
       State,
       {
         readonly columnName: string;
+      }
+    >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => JsonScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
       }
     >
   >;

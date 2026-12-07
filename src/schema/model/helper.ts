@@ -103,6 +103,14 @@ export type NonNullablePointScalarKeys<T extends ModelShape> = {
     : never;
 }[keyof T];
 
+export type VectorScalarKeys<T extends ModelShape> = {
+  [K in keyof T]: T[K] extends Scalar
+    ? T[K]["~"]["state"]["type"] extends "vector"
+      ? ToString<K>
+      : never
+    : never;
+}[keyof T];
+
 export type NonPointScalarKeys<T extends ModelShape> = Exclude<
   ScalarKeys<T>,
   string extends keyof T ? never : PointScalarKeys<T>

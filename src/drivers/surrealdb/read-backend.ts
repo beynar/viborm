@@ -3305,6 +3305,8 @@ export class SurrealReadBackend implements ReadBackend {
     // A zero vector has no direction, so no cosine: NONE, as PostgreSQL's NULL.
     if (spec.metric === "cosine")
       return sql`(IF ${column} != NONE AND vector::magnitude(${column}) > 0 { 1 - vector::similarity::cosine(${column}, ${to}) } ELSE { NONE })`;
+    if (spec.metric === "ip")
+      return sql`(IF ${column} != NONE { -vector::dot(${column}, ${to}) } ELSE { NONE })`;
     return sql`(IF ${column} != NONE { vector::distance::euclidean(${column}, ${to}) } ELSE { NONE })`;
   }
 

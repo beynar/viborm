@@ -459,4 +459,5 @@ export const unsupportedVector = {
   literal: noVector("literal"),
   l2: noVector("l2"),
   cosine: noVector("cosine"),
+  ip: noVector("ip"),
 };

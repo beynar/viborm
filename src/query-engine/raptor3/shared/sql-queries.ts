@@ -33,6 +33,7 @@ import { slotMayBeEmpty } from "@schema/relation/clearability";
 import type { ResolvedJunctionSide } from "@schema/relation/junction-topology";
 import type { Scalar } from "@schema/scalars/base";
 import type { ScalarState } from "@schema/scalars/common";
+import { nativeTypeFor } from "@schema/scalars/native-types";
 import { viewFacts } from "@schema/view/facts";
 import { Sql, sql } from "@sql";
 import {
@@ -1311,7 +1312,7 @@ export class SqlQueries extends Queries {
       }
       case "vector":
         return this.#cap.supportsVector
-          ? a.vector.literal(value as number[])
+          ? a.vector.literal(value as number[], this.#vectorStorage(scalar))
           : lit.json(value);
       case "datetime":
       case "date": {
@@ -1964,6 +1965,7 @@ export class SqlQueries extends Queries {
         const spec = predicate.value as Input;
         const expr = this.#distanceExpression(
           column,
+          scalar!.physical.scalar,
           scalar!.physical.state,
           scalar!.field,
           spec,
@@ -2089,8 +2091,32 @@ export class SqlQueries extends Queries {
         return eq(j.lastElement(target), value);
     }
   }
+  #vectorStorage(scalar: Scalar): "vector" | "halfvec" | undefined {
+    const native = nativeTypeFor(this.natType(scalar), "pg")?.type.toLowerCase();
+    return native?.startsWith("halfvec") ? "halfvec" : undefined;
+  }
+  #fieldGate(
+    model: AnyModel,
+    field: string,
+    alias?: string
+  ): Sql | undefined {
+    return this.unbounded > 0
+      ? undefined
+      : this.domain?.project?.gatePredicate(this, model, field, alias);
+  }
+  #approximateDistanceGate(
+    model: AnyModel,
+    orderBy: Arguments["orderBy"],
+    alias: string
+  ): Sql | undefined {
+    const first = isArr(orderBy) ? orderBy[0] : orderBy;
+    if (!first) return undefined;
+    const [field] = objKeys(first);
+    return field === undefined ? undefined : this.#fieldGate(model, field, alias);
+  }
   #distanceExpression(
     column: Sql,
+    scalar: Scalar,
     state: ScalarState,
     field: string,
     specification: Input,
@@ -2111,9 +2137,15 @@ export class SqlQueries extends Queries {
           `Vector '${field}' expected ${dimension}, got ${to.length}.`
         );
       const vec = this.#a.vector;
-      return vec[specification.metric === "cosine" ? "cosine" : "l2"](
+      const metric =
+        specification.metric === "cosine"
+          ? "cosine"
+          : specification.metric === "ip"
+            ? "ip"
+            : "l2";
+      return vec[metric](
         column,
-        vec.literal(to),
+        vec.literal(to, this.#vectorStorage(scalar)),
         usage === "orderBy" ? (servable ? "servable" : "exact") : undefined
       );
     }
@@ -2931,9 +2963,16 @@ export class SqlQueries extends Queries {
       if (cursored) unsupported(CURSOR_ORDER_REFUSAL);
       const distance = spec._distance as Input;
       const point = state.type === "point";
+      // Under servable (approximate) vector ordering, keep the bare column so
+      // HNSW/IVFFlat remains eligible; `#page` ANDs any read gate into WHERE.
+      const distanceColumn =
+        servable && state.type === "vector"
+          ? this.#col(model, field, alias)
+          : column;
       return sortKey(
         this.#distanceExpression(
-          column,
+          distanceColumn,
+          physical.scalar,
           state,
           field,
           distance,
@@ -3052,10 +3091,12 @@ export class SqlQueries extends Queries {
           : undefined,
       l: args.take === undefined ? undefined : this.#val(Math.abs(args.take)),
       f: args.skip === undefined ? undefined : this.#val(args.skip),
-      c:
+      c: this.#all([
         args.cursor === undefined
           ? undefined
           : this.#cursorCondition(model, presented, args.cursor, purpose),
+        approximate ? this.#approximateDistanceGate(model, args.orderBy, alias) : undefined,
+      ]),
       d: args.distinct?.length
         ? listed(
             args.distinct.map((field) => this.#operand(model, field, alias))
@@ -3711,14 +3752,17 @@ export class SqlQueries extends Queries {
           this.#document(this.#correlatedAggregates(entry, pa)),
         ])
       );
-    if (field.kind === "distance")
+    if (field.kind === "distance") {
+      const physical = this.#ph(projection.model, field.field);
       return this.#distanceExpression(
-        this.#col(projection.model, field.field, alias),
-        this.#ph(projection.model, field.field).state,
+        this.#operand(projection.model, field.field, alias),
+        physical.scalar,
+        physical.state,
         field.field,
         field.specification,
         "select"
       );
+    }
     const resolved = this.schema.index.get(projection.model)!.get(field.name)!;
     let integrity: [string, Sql][] | undefined;
     if (field.memberships.length > 0)

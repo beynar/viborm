@@ -21,6 +21,7 @@ import type {
   DDLContext,
   MigrationDriver,
 } from "./drivers";
+import { readInstalledPostgresExtensions } from "./drivers/postgres/runtime";
 import { emptyManagedSnapshot } from "./empty-snapshot";
 import { domainHash, HASH_DOMAIN, type Sha256 } from "./identity";
 import {
@@ -107,31 +108,6 @@ interface ResolutionController {
   finish(): readonly PushResolution[];
 }
 
-const PG_INSTALLED_EXTENSIONS_QUERY =
-  "SELECT extname, extversion FROM pg_catalog.pg_extension";
-
-async function probeInstalledExtensions(
-  producer: AnyDriver,
-  schema: MigrationClient["$schema"],
-  dialect: BoundMigrationDriver["target"]["dialect"]
-): Promise<ReadonlyMap<string, string> | undefined> {
-  if (
-    dialect !== "postgresql" ||
-    !schemaHasConditionalRawIndexes(schema, dialect)
-  ) {
-    return undefined;
-  }
-  const result = await producer._executeRaw<{
-    extname: string;
-    extversion: string;
-  }>(PG_INSTALLED_EXTENSIONS_QUERY);
-  const map = new Map<string, string>();
-  for (const row of result.rows) {
-    map.set(row.extname, row.extversion);
-  }
-  return map;
-}
-
 export async function buildPushPlan(
   client: MigrationClient,
   producer: AnyDriver,
@@ -141,11 +117,13 @@ export async function buildPushPlan(
   resolutionSource: ResolutionSource
 ): Promise<InternalPushPlan> {
   const controller = resolutionController(resolutionSource);
-  const installedExtensions = await probeInstalledExtensions(
-    producer,
-    client.$schema,
-    command.target.dialect
-  );
+  const executeRaw = <T>(sql: string, params?: unknown[]) =>
+    producer._executeRaw<T>(sql, params);
+  const installedExtensions =
+    command.target.dialect === "postgresql" &&
+    schemaHasConditionalRawIndexes(client.$schema, command.target.dialect)
+      ? await readInstalledPostgresExtensions(executeRaw)
+      : undefined;
   const plannerOptions: PlannerPushOptions = {
     skipValidation: options.skipValidation,
     resolve: controller.callback,
@@ -162,11 +140,7 @@ export async function buildPushPlan(
   // is its to replace by a view of the same name, which only the managed
   // snapshot says (below).
   const { views: declaredViews, ...declaredTables } = desired;
-  await command.preflightSchemaRequirements(
-    [declaredTables],
-    (sql, params) => producer._executeRaw(sql, params),
-    []
-  );
+  await command.preflightSchemaRequirements([declaredTables], executeRaw, []);
   const mode: PushConsent["mode"] = options.forceReset ? "force-reset" : "diff";
 
   let reset: LiveNamespaceResetPlan | undefined;

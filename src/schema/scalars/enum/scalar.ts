@@ -8,6 +8,7 @@ import type { ComputeInput, ComputeOutput, VibSchema } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type OmitMode,
   type ScalarState,
   type UpdateState,
   untypedListScalarChain,
@@ -116,6 +117,12 @@ export class EnumScalar<
   override map(columnName: string) {
     return super.map(columnName) as EnumScalar<
       UpdateState<this["~"]["state"], { readonly columnName: string }>
+    >;
+  }
+
+  override omit<const M extends OmitMode>(mode: M) {
+    return super.omit(mode) as EnumScalar<
+      UpdateState<this["~"]["state"], { readonly omit: M }>
     >;
   }
 

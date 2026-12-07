@@ -103,6 +103,7 @@ const INDEX_TYPES: Record<IndexType, true> = {
   gist: true,
   fulltext: true,
   spatial: true,
+  vector: true,
 };
 
 const GENERATE_KINDS: Record<AutoGenerateType, true> = {

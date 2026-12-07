@@ -300,6 +300,7 @@ function indexProjection(index: IndexDef) {
         columns: index.columns,
         unique: index.unique ?? false,
         type: index.type ?? "btree",
+        ...(index.vector ? { vector: index.vector } : {}),
         where: index.where?.trim() || null,
       };
 }

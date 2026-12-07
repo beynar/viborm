@@ -20,7 +20,11 @@ import type {
 import type { Scalar, ScalarState } from "@schema/scalars";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import type { Prettify } from "@validation";
-import type { StateDocumentKeys } from "@validation/model/core/projection";
+import type {
+  StateAlwaysOmittedKeys,
+  StateDefaultOmit,
+  StateDocumentKeys,
+} from "@validation/model/core/projection";
 import type { Decimal } from "@validation/primitives/decimal-value";
 import type { EnumValues } from "@validation/primitives/enum";
 import type { GeoPoint } from "@validation/primitives/geo-point-codec";
@@ -398,20 +402,20 @@ export type InferModelOutput<S extends ModelState> = S extends {
   readonly view: object;
 }
   ? ViewModelOutput<S>
-  : S["omit"] extends Record<string, true>
-    ? Omit<
+  : [StateAlwaysOmittedKeys<S>] extends [never]
+    ? {
+        [K in keyof S["scalars"]]: S["scalars"][K] extends Scalar
+          ? InferScalarOutput<S["scalars"][K]>
+          : never;
+      }
+    : Omit<
         {
           [K in keyof S["scalars"]]: S["scalars"][K] extends Scalar
             ? InferScalarOutput<S["scalars"][K]>
             : never;
         },
-        keyof S["omit"]
-      >
-    : {
-        [K in keyof S["scalars"]]: S["scalars"][K] extends Scalar
-          ? InferScalarOutput<S["scalars"][K]>
-          : never;
-      };
+        StateAlwaysOmittedKeys<S>
+      >;
 
 /** A view's row: its scalars, then its JSON columns (a view omits nothing). */
 type ViewModelOutput<S extends ModelState> = {
@@ -707,7 +711,10 @@ export type InferRelationResult<
     R,
     ApplyOmit<
       InferModelOutput<GetTargetModelState<R>>,
-      ResolveClientOmit<GetTargetModel<R>, ClientDefaults>
+      MergeClientOmit<
+        StateDefaultOmit<GetTargetModelState<R>>,
+        ResolveClientOmit<GetTargetModel<R>, ClientDefaults>
+      >
     >
   >,
   R,
@@ -723,7 +730,10 @@ type InferPolymorphicTargetVariant<
     ? Override extends true
       ? ApplyOmit<
           InferModelOutput<TargetState>,
-          ResolveClientOmit<Target, ClientDefaults>
+          MergeClientOmit<
+            StateDefaultOmit<TargetState>,
+            ResolveClientOmit<Target, ClientDefaults>
+          >
         >
       : Override extends object
         ? InferSelectInclude<
@@ -738,7 +748,10 @@ type InferPolymorphicTargetVariant<
           >
         : ApplyOmit<
             InferModelOutput<TargetState>,
-            ResolveClientOmit<Target, ClientDefaults>
+            MergeClientOmit<
+              StateDefaultOmit<TargetState>,
+              ResolveClientOmit<Target, ClientDefaults>
+            >
           >
     : never
   : never;
@@ -957,11 +970,12 @@ type InferUnselectedRow<
   Args,
   Omission = NodeOmit<Args>,
   ClientDefaults = never,
+  EffectiveOmit = MergeClientOmit<StateDefaultOmit<S>, Omission>,
 > = undefined extends NodeInclude<Args>
-  ? ApplyOmit<InferModelOutput<S>, Omission>
+  ? ApplyOmit<InferModelOutput<S>, EffectiveOmit>
   : ApplyOmit<
       InferIncludeResult<S, NodeInclude<Args>, ClientDefaults>,
-      Omission
+      EffectiveOmit
     >;
 
 /**
@@ -1257,7 +1271,10 @@ type WithLinkRow<
                 $through: NodeLinkRow<Node> extends true
                   ? ApplyOmit<
                       InferModelOutput<State>,
-                      ResolveClientOmit<M, ClientDefaults>
+                      MergeClientOmit<
+                        StateDefaultOmit<State>,
+                        ResolveClientOmit<M, ClientDefaults>
+                      >
                     >
                   : InferSelectInclude<
                       State,

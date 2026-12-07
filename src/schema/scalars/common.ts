@@ -193,6 +193,15 @@ export function isGeneratorDefault(value: unknown): boolean {
  * This is the single generic that flows through the scalar class.
  */
 
+/**
+ * How a scalar is omitted from query results:
+ * - `"always"` (Layer 1, hard): never leaves the database — excluded from
+ *   `select`, `omit`, `aggregate`, and default projections.
+ * - `"default"` (Layer 2, soft): excluded from default projections, but
+ *   selectable via explicit `select: { f: true }` or `omit: { f: false }`.
+ */
+export type OmitMode = "always" | "default";
+
 export interface ScalarState<T extends ScalarType = ScalarType> {
   type: T;
   nullable: boolean;
@@ -225,6 +234,8 @@ export interface ScalarState<T extends ScalarType = ScalarType> {
   dimension?: number | undefined;
   /** Custom enum type name in the database (set via .name() on enum scalars) */
   enumName?: string | undefined;
+  /** Schema-level omission mode declared via `.omit("always" | "default")`. */
+  omit?: OmitMode | undefined;
 }
 
 // =============================================================================
@@ -437,6 +448,12 @@ abstract class ScalarChain {
   map(columnName: string) {
     return next(this, { columnName });
   }
+  omit(mode: OmitMode) {
+    if (mode !== "always" && mode !== "default") {
+      refuseBuilder("scalar", "omit", 'omit() requires "always" or "default"');
+    }
+    return next(this, { omit: mode });
+  }
   get ["~"]() {
     return (this.#internal ??= {
       state: this.state,
@@ -487,6 +504,7 @@ export declare abstract class UntypedScalarChain extends TypedScalarChain {
   array(): unknown;
   default(value: unknown): unknown;
   map(columnName: string): unknown;
+  omit(mode: OmitMode): unknown;
 }
 export const untypedListScalarChain =
   ListScalarChain as unknown as abstract new <State>(

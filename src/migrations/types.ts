@@ -268,12 +268,32 @@ export interface PrimaryKeyDef {
   withoutRowid?: true | undefined;
 }
 
+export interface VectorIndexDef {
+  readonly method: "hnsw" | "ivfflat";
+  readonly metric: "cosine" | "l2" | "ip";
+  readonly m?: number | undefined;
+  readonly efConstruction?: number | undefined;
+  readonly lists?: number | undefined;
+  /** Physical pgvector opclass family; omitted for default `vector`, `"halfvec"` for `halfvec`. */
+  readonly storage?: "halfvec" | undefined;
+}
+
 export interface IndexDef {
   name: string;
   columns: string[];
   unique: boolean;
-  type?: "btree" | "hash" | "gin" | "gist" | "fulltext" | "spatial" | undefined;
+  type?:
+    | "btree"
+    | "hash"
+    | "gin"
+    | "gist"
+    | "fulltext"
+    | "spatial"
+    | "vector"
+    | undefined;
   where?: string | undefined; // For partial indexes
+  /** Vector ANN index configuration when `type === "vector"`. */
+  vector?: VectorIndexDef | undefined;
   /**
    * An index in the database's own language (`Model.rawIndex`). `columns` are
    * the columns its template names, in the order they first appear, and it is

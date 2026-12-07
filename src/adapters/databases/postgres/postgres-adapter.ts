@@ -559,8 +559,24 @@ function getPgCteBatchRefs(): BatchReferenceSqlAdapter {
   return pgCteBatchRefs;
 }
 
+const HALFVEC_MAX_FINITE = 65_504;
+
 const PG_VECTOR: DatabaseAdapter["vector"] = {
-  literal: (values: number[]): Sql => {
+  literal: (values: number[], storage?: "vector" | "halfvec"): Sql => {
+    if (storage === "halfvec") {
+      if (
+        values.some(
+          (value) => !Number.isFinite(value) || Math.abs(value) > HALFVEC_MAX_FINITE
+        )
+      )
+        throw new QueryError(
+          `PG halfvec requires finite float16 values (|v| <= ${HALFVEC_MAX_FINITE}).`,
+          {
+            code: VibORMErrorCode.INVALID_INPUT,
+          }
+        );
+      return sql`${`[${values.join(",")}]`}::halfvec`;
+    }
     if (values.some((value) => !Number.isFinite(Math.fround(value))))
       throw new QueryError("PG vector requires finite float32.", {
         code: VibORMErrorCode.INVALID_INPUT,
@@ -575,6 +591,10 @@ const PG_VECTOR: DatabaseAdapter["vector"] = {
     order === "servable"
       ? sql`${column} <=> ${vector}`
       : sql`NULLIF(${column} <=> ${vector}, 'NaN'::double precision)`,
+  ip: (column: Sql, vector: Sql, order?: VectorOrderKey): Sql =>
+    order === "exact"
+      ? sql`(${column} <#> ${vector}) + 0`
+      : sql`${column} <#> ${vector}`,
 };
 
 function createPgGeoPoint(adapter: PostgresAdapter): GeoPointSql {

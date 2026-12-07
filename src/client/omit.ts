@@ -37,7 +37,11 @@ import type {
   ResolvedSlot,
   ResolvedVariantEdge,
 } from "@schema/validation/relation-resolution";
-import { projectableScalarNames } from "@validation/model/core/projection";
+import {
+  type ProjectableScalarKeys,
+  projectableScalarNames,
+  schemaDefaultOmit,
+} from "@validation/model/core/projection";
 import { junctionModelOf } from "@validation/relations/helpers";
 import { isRecord as isPlainRecord } from "@validation/value-guards";
 import type { Operations } from "./types";
@@ -61,15 +65,7 @@ export type ClientOmitConfig<S extends Record<string, AnyModel>> = {
 type ProjectableKeysOf<M extends AnyModel> = 0 extends 1 &
   M["~"]["state"]["scalars"]
   ? string
-  : Extract<
-      Exclude<
-        keyof M["~"]["state"]["scalars"],
-        M["~"]["state"]["omit"] extends Record<string, true>
-          ? keyof M["~"]["state"]["omit"]
-          : never
-      >,
-      string
-    >;
+  : ProjectableScalarKeys<M>;
 
 /**
  * The fields one model hides by default, each flagged `true`.
@@ -134,29 +130,37 @@ export interface ClientOmitResolver {
  */
 export const createClientOmitResolver = <S extends Record<string, AnyModel>>(
   schema: S,
-  config: ClientOmitConfig<S>,
+  config: ClientOmitConfig<S> | undefined,
   relations: ResolvedRelationIndex
 ): ClientOmitResolver => {
   const byModel = new Map<AnyModel, Record<string, boolean>>();
-  for (const key of Object.keys(config)) {
-    // `defaults` wrote the config, naming only models of this schema.
-    const model = schema[key]!;
-    const entry = config[key as keyof ClientOmitConfig<S>];
-    if (!isPlainRecord(entry)) continue;
-    const projectable = new Set(projectableScalarNames(model));
-    const flags: Record<string, boolean> = {};
-    for (const field of Object.keys(entry)) {
-      if (!projectable.has(field)) {
-        throw new VibORMError(
-          `Client 'omit' field '${key}.${field}' is not a readable scalar.`,
-          VibORMErrorCode.INVALID_INPUT,
-          { meta: { model: key, field } }
-        );
-      }
-      // `omitted` writes each field it hides as true, and nothing else.
-      flags[field] = true;
+  for (const model of Object.values(schema)) {
+    const schemaOmit = schemaDefaultOmit(model);
+    if (schemaOmit !== undefined) {
+      byModel.set(model, { ...schemaOmit });
     }
-    byModel.set(model, flags);
+  }
+  if (config !== undefined) {
+    for (const key of Object.keys(config)) {
+      // `defaults` wrote the config, naming only models of this schema.
+      const model = schema[key]!;
+      const entry = config[key as keyof ClientOmitConfig<S>];
+      if (!isPlainRecord(entry)) continue;
+      const projectable = new Set(projectableScalarNames(model));
+      const flags: Record<string, boolean> = { ...(byModel.get(model) ?? {}) };
+      for (const field of Object.keys(entry)) {
+        if (!projectable.has(field)) {
+          throw new VibORMError(
+            `Client 'omit' field '${key}.${field}' is not a readable scalar.`,
+            VibORMErrorCode.INVALID_INPUT,
+            { meta: { model: key, field } }
+          );
+        }
+        // `omitted` writes each field it hides as true, and nothing else.
+        flags[field] = true;
+      }
+      byModel.set(model, flags);
+    }
   }
   return { omit: (model: AnyModel) => byModel.get(model), relations };
 };

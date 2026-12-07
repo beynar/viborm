@@ -67,7 +67,9 @@ const COLUMN_KEYS = ks(
 );
 const DECIMAL_KEYS = ks("precision scale");
 const PRIMARY_KEY_KEYS = ks("columns name withoutRowid");
-const INDEX_KEYS = ks("columns name raw type unique where");
+const INDEX_KEYS = ks("columns name raw type unique vector where");
+const VECTOR_INDEX_KEYS = ks("efConstruction lists m method metric storage");
+const VECTOR_INDEX_REQUIRED_KEYS = ks("method metric");
 const RAW_INDEX_KEYS = ks("hash requires template");
 const RAW_INDEX_REQUIRED_KEYS = ks("hash template");
 const FOREIGN_KEY_KEYS = ks(
@@ -199,9 +201,65 @@ function parseIndex(value: unknown, label: string): IndexDef {
   if ("type" in record)
     index.type = parseMember(
       record.type,
-      ["btree", "hash", "gin", "gist", "fulltext", "spatial"] as const,
+      [
+        "btree",
+        "hash",
+        "gin",
+        "gist",
+        "fulltext",
+        "spatial",
+        "vector",
+      ] as const,
       `${label}.type invalid`
     );
+  if ("vector" in record) {
+    if (index.type !== "vector")
+      refuse(`${label}.vector requires type "vector"`);
+    const vec = exactObject(
+      record.vector,
+      VECTOR_INDEX_KEYS,
+      VECTOR_INDEX_REQUIRED_KEYS,
+      `${label}.vector`
+    );
+    const method = parseMember(
+      vec.method,
+      ["hnsw", "ivfflat"] as const,
+      `${label}.vector.method invalid`
+    );
+    const metric = parseMember(
+      vec.metric,
+      ["cosine", "l2", "ip"] as const,
+      `${label}.vector.metric invalid`
+    );
+    const parsePosInt = (v: unknown, field: string): number => {
+      if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0)
+        refuse(`${label}.vector.${field} must be a positive integer`);
+      return v;
+    };
+    const m = vec.m === undefined ? undefined : parsePosInt(vec.m, "m");
+    const efConstruction =
+      vec.efConstruction === undefined
+        ? undefined
+        : parsePosInt(vec.efConstruction, "efConstruction");
+    const lists =
+      vec.lists === undefined ? undefined : parsePosInt(vec.lists, "lists");
+    const storage =
+      vec.storage === undefined
+        ? undefined
+        : parseMember(
+            vec.storage,
+            ["halfvec"] as const,
+            `${label}.vector.storage invalid`
+          );
+    index.vector = {
+      method,
+      metric,
+      ...(m !== undefined ? { m } : {}),
+      ...(efConstruction !== undefined ? { efConstruction } : {}),
+      ...(lists !== undefined ? { lists } : {}),
+      ...(storage !== undefined ? { storage } : {}),
+    };
+  }
   if ("where" in record)
     index.where = parseString(record.where, `${label}.where`);
   if ("raw" in record) {

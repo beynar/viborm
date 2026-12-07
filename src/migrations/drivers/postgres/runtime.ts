@@ -59,6 +59,22 @@ const PLAN_ROWS =
 const NAMESPACE_EXISTS_QUERY =
   "SELECT 1 AS present FROM pg_catalog.pg_namespace WHERE nspname = $1";
 
+const PG_INSTALLED_EXTENSIONS_QUERY =
+  "SELECT extname, extversion FROM pg_catalog.pg_extension";
+
+export async function readInstalledPostgresExtensions(
+  executeRaw: RawExecutor
+): Promise<ReadonlyMap<string, string>> {
+  const result = await executeRaw<{ extname: string; extversion: string }>(
+    PG_INSTALLED_EXTENSIONS_QUERY
+  );
+  const map = new Map<string, string>();
+  for (const row of result.rows) {
+    map.set(row.extname, row.extversion);
+  }
+  return map;
+}
+
 const postgisObj = (cls: string, fn: string, arg: string) =>
   `('pg_catalog.pg_${cls}'::pg_catalog.regclass::pg_catalog.oid,pg_catalog.to_reg${fn}('${arg}')::pg_catalog.oid)`;
 
@@ -331,6 +347,15 @@ async function pgPreflightRawIndexRequirements(
   for (const snapshot of snapshots) {
     for (const table of snapshot.tables) {
       for (const index of table.indexes) {
+        if (index.type === "vector" && index.vector) {
+          accessMethods.push({
+            method: index.vector.method,
+            table: table.name,
+            indexName: index.name,
+            requires: ["vector"],
+          });
+          continue;
+        }
         if (!index.raw) continue;
         const source = `Raw index "${table.name}.${index.name}"`;
         for (const spec of index.raw.requires ?? []) {

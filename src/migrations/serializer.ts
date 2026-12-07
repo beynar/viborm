@@ -29,6 +29,7 @@ import {
 import type { RelationSlot } from "../schema/relation";
 import { automaticForeignKeyIndexName } from "../schema/relation/helpers";
 import type { Scalar } from "../schema/scalars/base";
+import { nativeTypeFor } from "../schema/scalars/native-types";
 import { sqliteDateTimePhysicalForm } from "../schema/scalars/datetime/physical";
 import {
   describeDecimalProviderLimitRefusal,
@@ -186,13 +187,33 @@ function declaredIndex(
   relation: string,
   index: ModelState["indexes"][number]
 ): IndexDef {
-  return {
+  const def: IndexDef = {
     name: index.options.name || `${relation}_${index.fields.join("_")}_idx`,
     columns: index.fields.map((field) => model["~"].getFieldName(field).sql),
     unique: index.options.unique ?? false,
     type: index.options.type,
     where: index.options.where,
   };
+  if (index.options.type === "vector") {
+    const field = index.fields[0];
+    const scalar = field ? model["~"].state.scalars[field] : undefined;
+    const pgNative = scalar
+      ? nativeTypeFor(scalar["~"].nativeType, "pg")?.type.toLowerCase()
+      : undefined;
+    def.vector = {
+      method: index.options.method ?? "hnsw",
+      metric: index.options.metric ?? "cosine",
+      ...(index.options.m !== undefined ? { m: index.options.m } : {}),
+      ...(index.options.efConstruction !== undefined
+        ? { efConstruction: index.options.efConstruction }
+        : {}),
+      ...(index.options.lists !== undefined
+        ? { lists: index.options.lists }
+        : {}),
+      ...(pgNative?.startsWith("halfvec") ? { storage: "halfvec" } : {}),
+    };
+  }
+  return def;
 }
 
 /**

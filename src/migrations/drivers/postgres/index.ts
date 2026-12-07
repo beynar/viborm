@@ -745,7 +745,13 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     // The declaration's PostgreSQL choice, if it makes one
     const nativeType = nativeTypeFor(declaration, "pg");
     if (nativeType) {
-      return scalarState.array ? `${nativeType.type}[]` : nativeType.type;
+      const base =
+        scalarState.type === "vector" &&
+        scalarState.dimension !== undefined &&
+        !nativeType.type.includes("(")
+          ? `${nativeType.type}(${scalarState.dimension})`
+          : nativeType.type;
+      return scalarState.array ? `${base}[]` : base;
     }
 
     // Use centralized type mapping
@@ -1253,6 +1259,25 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   ): string | string[] {
     const { tableName, index } = op;
     if (index.raw) return pgRawIndexStatements(this, tableName, index);
+    if (index.type === "vector") {
+      const vec = index.vector ?? { method: "hnsw", metric: "cosine" };
+      const opPrefix = vec.storage === "halfvec" ? "halfvec" : "vector";
+      const opclass = `${opPrefix}_${vec.metric}_ops`;
+      const withParts: string[] = [];
+      if (vec.method === "hnsw") {
+        if (vec.m !== undefined) withParts.push(`m = ${vec.m}`);
+        if (vec.efConstruction !== undefined)
+          withParts.push(`ef_construction = ${vec.efConstruction}`);
+      } else if (vec.lists !== undefined) {
+        withParts.push(`lists = ${vec.lists}`);
+      }
+      const withClause =
+        withParts.length > 0 ? ` WITH (${withParts.join(", ")})` : "";
+      const where = index.where ? ` WHERE ${index.where}` : "";
+      const concurrently = context.lowLock === "add" ? " CONCURRENTLY" : "";
+      const column = this.escapeIdentifier(index.columns[0]!);
+      return `CREATE INDEX${concurrently} ${this.escapeIdentifier(index.name)} ON ${pgQualify(this, tableName)} USING ${vec.method} (${column} ${opclass})${withClause}${where}`;
+    }
     const physicalType = index.type === "spatial" ? "gist" : index.type;
     this.validateIndexType(physicalType, index.name);
 

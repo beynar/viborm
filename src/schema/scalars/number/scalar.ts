@@ -7,6 +7,7 @@ import {
   type DefaultValueInput,
   keyedScalarChain,
   rebaseOpts,
+  type OmitMode,
   type ScalarState,
   type UpdateState,
 } from "../common";
@@ -143,6 +144,16 @@ export class NumberScalar<
       State,
       {
         readonly columnName: string;
+      }
+    >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => NumberScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
       }
     >
   >;

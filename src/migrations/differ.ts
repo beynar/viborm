@@ -272,6 +272,22 @@ function indexWhereEqual(
   return leftCanonical !== undefined && leftCanonical === rightCanonical;
 }
 
+function vectorIndexEqual(
+  a: IndexDef["vector"],
+  b: IndexDef["vector"]
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.method === b.method &&
+    a.metric === b.metric &&
+    a.m === b.m &&
+    a.efConstruction === b.efConstruction &&
+    a.lists === b.lists &&
+    a.storage === b.storage
+  );
+}
+
 function indexesEqual(
   tableName: string,
   a: IndexDef,
@@ -291,6 +307,7 @@ function indexesEqual(
     normalizeIndexUnique(a.unique) === normalizeIndexUnique(b.unique) &&
     arraysEqual(a.columns, b.columns) &&
     normalizeIndexType(a.type) === normalizeIndexType(b.type) &&
+    vectorIndexEqual(a.vector, b.vector) &&
     indexWhereEqual(tableName, a, b, canonical)
   );
 }

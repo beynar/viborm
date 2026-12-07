@@ -211,6 +211,22 @@ export const projectionOf = (domain: PreparedDomain) => {
           );
     },
     /**
+     * The folded read-gate predicate for `field` on `model` at `alias`:
+     * `undefined` when ungated or statically always-true (zero SQL cost),
+     * `FALSE` when statically always-false, or the per-row `AND` predicate
+     * so indexed search/distance arms keep bare columns index-eligible without
+     * oracle leaks.
+     */
+    gatePredicate(
+      q: SqlQueries,
+      model: AnyModel,
+      field: string,
+      alias?: string
+    ): Sql | undefined {
+      const gate = gatesOf(model)?.get(field);
+      return gate && gateHolds(q, model, gate, alias, true);
+    },
+    /**
      * A call's arguments admitted with the projection keys this domain
      * declares kept beside the schema's.
      */
