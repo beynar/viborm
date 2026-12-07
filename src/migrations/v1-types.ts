@@ -333,6 +333,12 @@ export interface GenerateV1Options {
    * which a transaction pooler cannot give. Other dialects ignore it.
    */
   readonly lowLock?: boolean;
+  /**
+   * Explicit PostgreSQL extension profile (e.g. `["tin", "vector@0.8.0"]`) used
+   * to deterministically resolve extension-conditioned `.rawIndex()` alternatives
+   * during offline `generate()`.
+   */
+  readonly extensions?: readonly string[];
 }
 
 export type PathHash = Sha256;

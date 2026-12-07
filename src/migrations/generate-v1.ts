@@ -46,6 +46,7 @@ import {
   resolveAmbiguousChanges,
   strictResolver,
 } from "./resolver";
+import { parseExtensionProfile } from "./raw-index";
 import { serializeResolvedModels } from "./serializer";
 import {
   type EncodedSnapshotArtifact,
@@ -122,7 +123,16 @@ export async function generateV1(
     ? await loadMigrationGraph(storage)
     : emptyGraph(estateHash, descriptor);
 
-  const desired = serializeResolvedModels(client.$schema, driver, relations);
+  const installedExtensions =
+    request.extensions === undefined
+      ? undefined
+      : parseExtensionProfile(request.extensions);
+  const desired = serializeResolvedModels(
+    client.$schema,
+    driver,
+    relations,
+    installedExtensions
+  );
   const desiredEncoded = encodeSnapshot(desired);
   const parents = resolveParents(loaded, request, desired);
   refuseUnprovedMerge(loaded, parents, request.manualMigration);

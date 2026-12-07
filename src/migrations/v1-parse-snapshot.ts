@@ -13,7 +13,11 @@ import {
   parseJsonBytes,
 } from "./canonical-json";
 import { domainHash, HASH_DOMAIN, type Sha256 } from "./identity";
-import { rawIndexFields, rawIndexHash } from "./raw-index";
+import {
+  parseExtensionRequirement,
+  rawIndexFields,
+  rawIndexHash,
+} from "./raw-index";
 import type {
   AutoViewCascade,
   AutoViewDef,
@@ -64,7 +68,8 @@ const COLUMN_KEYS = ks(
 const DECIMAL_KEYS = ks("precision scale");
 const PRIMARY_KEY_KEYS = ks("columns name withoutRowid");
 const INDEX_KEYS = ks("columns name raw type unique where");
-const RAW_INDEX_KEYS = ks("hash template");
+const RAW_INDEX_KEYS = ks("hash requires template");
+const RAW_INDEX_REQUIRED_KEYS = ks("hash template");
 const FOREIGN_KEY_KEYS = ks(
   "columns name onDelete onUpdate referencedColumns referencedTable"
 );
@@ -200,7 +205,12 @@ function parseIndex(value: unknown, label: string): IndexDef {
   if ("where" in record)
     index.where = parseString(record.where, `${label}.where`);
   if ("raw" in record) {
-    const raw = exactKeys(record.raw, RAW_INDEX_KEYS, `${label}.raw`);
+    const raw = exactObject(
+      record.raw,
+      RAW_INDEX_KEYS,
+      RAW_INDEX_REQUIRED_KEYS,
+      `${label}.raw`
+    );
     const template = parseString(raw.template, `${label}.raw.template`);
     if (raw.hash !== rawIndexHash(template))
       refuse(`${label}.raw.hash mismatch`);
@@ -208,7 +218,25 @@ function parseIndex(value: unknown, label: string): IndexDef {
       refuse(`${label} raw index cannot be unique, typed, or partial`);
     if (rawIndexFields(template).length !== index.columns.length)
       refuse(`${label}.columns mismatch template`);
-    index.raw = { hash: raw.hash, template };
+    let requires: string[] | undefined;
+    if ("requires" in raw && raw.requires !== undefined) {
+      const list = parseStringArray(raw.requires, `${label}.raw.requires`);
+      if (list.length === 0)
+        refuse(`${label}.raw.requires must not be empty`);
+      for (const spec of list) {
+        try {
+          parseExtensionRequirement(spec, `${label}.raw.requires`);
+        } catch {
+          refuse(`${label}.raw.requires contains invalid spec "${spec}"`);
+        }
+      }
+      requires = list;
+    }
+    index.raw = {
+      hash: raw.hash,
+      template,
+      ...(requires === undefined ? {} : { requires }),
+    };
   }
   return index;
 }

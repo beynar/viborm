@@ -48,7 +48,10 @@ import {
 import { resolveSchemaOrThrow } from "../schema/validation/validator";
 import { heldField, viewFacts } from "../schema/view/facts";
 import type { MigrationDriver } from "./drivers";
-import { declaredRawIndex, RAW_INDEX_TEMPLATE_KEY } from "./raw-index";
+import {
+  RAW_INDEX_TEMPLATE_KEY,
+  resolveRawIndexTemplate,
+} from "./raw-index";
 import type {
   AutoViewStorage,
   ColumnDef,
@@ -73,6 +76,23 @@ import { viewDefinition, viewSourceReads } from "./view-definition";
 
 export interface SerializeOptions {
   migrationDriver: MigrationDriver;
+  /** Installed PostgreSQL extensions (`name -> version`, or `"*"` for offline profiles). */
+  installedExtensions?: ReadonlyMap<string, string> | undefined;
+}
+
+/** Whether any model declares extension-conditioned `.rawIndex()` alternatives for `dialect`. */
+export function schemaHasConditionalRawIndexes(
+  models: Record<string, AnyModel>,
+  dialect: Dialect
+): boolean {
+  const key = RAW_INDEX_TEMPLATE_KEY[dialect];
+  if (key === undefined) return false;
+  for (const model of Object.values(models)) {
+    for (const rawIndex of model["~"].rawIndexes) {
+      if (Array.isArray(rawIndex.templates[key])) return true;
+    }
+  }
+  return false;
 }
 
 /** Translate the shared pure refusal into the migration boundary's error. */
@@ -322,7 +342,8 @@ export function serializeModels(
   return serializeResolvedModels(
     models,
     options.migrationDriver,
-    resolveSchemaOrThrow(models)
+    resolveSchemaOrThrow(models),
+    options.installedExtensions
   );
 }
 
@@ -330,7 +351,8 @@ export function serializeModels(
 export function serializeResolvedModels(
   models: Record<string, AnyModel>,
   migrationDriver: MigrationDriver,
-  index: ResolvedRelationIndex
+  index: ResolvedRelationIndex,
+  installedExtensions?: ReadonlyMap<string, string>
 ): SchemaSnapshot {
   const { byModel, junctions } = stageEdges(index);
   const tables: TableDef[] = [];
@@ -636,7 +658,7 @@ export function serializeResolvedModels(
           { meta: { model: modelName, indexName: rawIndex.name } }
         );
       indexes.push(
-        declaredRawIndex(
+        resolveRawIndexTemplate(
           modelName,
           rawIndex.name,
           template,
@@ -644,7 +666,8 @@ export function serializeResolvedModels(
           (field) =>
             Object.hasOwn(modelState.scalars, field)
               ? model["~"].getFieldName(field).sql
-              : undefined
+              : undefined,
+          installedExtensions
         )
       );
     }

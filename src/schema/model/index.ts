@@ -30,7 +30,9 @@ export type {
   InitialModelState,
   // State types
   ModelState,
+  RawIndexAlternative,
   RawIndexDefinition,
+  RawIndexEntry,
   RawIndexTemplates,
 } from "./model";
 export {

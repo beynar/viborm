@@ -287,6 +287,7 @@ export interface IndexDef {
 export interface RawIndexDef {
   readonly hash: string;
   readonly template?: string | undefined;
+  readonly requires?: readonly string[] | undefined;
 }
 
 export interface ForeignKeyDef {

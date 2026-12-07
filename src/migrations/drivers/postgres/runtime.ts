@@ -15,6 +15,11 @@ import { errorCause } from "../../../errors/diagnostic-safety";
 import { renderQualifiedIdentifier } from "../../../sql/identifiers";
 import { providerFacts } from "../../execute-dispatch";
 import { DEFAULT_MIGRATION_LIMITS } from "../../limits";
+import {
+  compareExtensionVersions,
+  extractRawIndexAccessMethod,
+  parseExtensionRequirement,
+} from "../../raw-index";
 import { tableRewrites } from "../../runtime-dispatch";
 import {
   type CatalogHazard,
@@ -241,6 +246,145 @@ export async function pgAdoptionHazards(
   );
 }
 
+export interface PgExtensionPreflightRequirement {
+  readonly name: string;
+  readonly minVersion?: string | undefined;
+  readonly source: string;
+}
+
+/**
+ * Verify that every required PostgreSQL extension exists in `pg_extension`
+ * and satisfies its optional `minVersion` before any DDL runs.
+ */
+export async function pgPreflightExtensions(
+  driver: RuntimeMigrationDriver,
+  executeRaw: RawExecutor,
+  requirements: readonly PgExtensionPreflightRequirement[]
+): Promise<ReadonlyMap<string, string>> {
+  const installed = new Map<string, string>();
+  if (requirements.length === 0) return installed;
+  const names = [...new Set(requirements.map((req) => req.name))];
+  const res = await executeRaw<{ extname: string; extversion: string }>(
+    "SELECT extname, extversion FROM pg_catalog.pg_extension WHERE extname = ANY($1::text[])",
+    [arrayLiteralText(names)]
+  );
+  for (const row of res.rows) {
+    installed.set(row.extname, row.extversion);
+  }
+  for (const req of requirements) {
+    const version = installed.get(req.name);
+    if (version === undefined) {
+      throw new MigrationError(
+        `${req.source} requires PostgreSQL extension "${req.name}", which is not installed.`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE,
+        {
+          meta: {
+            dialect: driver.dialect,
+            extension: req.name,
+            feature: req.name,
+          },
+        }
+      );
+    }
+    if (
+      req.minVersion !== undefined &&
+      compareExtensionVersions(version, req.minVersion) < 0
+    ) {
+      throw new MigrationError(
+        `${req.source} requires PostgreSQL extension "${req.name}" >= ${req.minVersion} (installed: ${version}).`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE,
+        {
+          meta: {
+            dialect: driver.dialect,
+            extension: req.name,
+            installedVersion: version,
+            requiredVersion: req.minVersion,
+          },
+        }
+      );
+    }
+  }
+  return installed;
+}
+
+const PG_BUILTIN_ACCESS_METHODS: ReadonlySet<string> = new Set([
+  "btree",
+  "hash",
+  "gist",
+  "gin",
+  "spgist",
+  "brin",
+]);
+
+async function pgPreflightRawIndexRequirements(
+  driver: RuntimeMigrationDriver,
+  executeRaw: RawExecutor,
+  snapshots: readonly SchemaSnapshot[]
+): Promise<void> {
+  const extRequirements: PgExtensionPreflightRequirement[] = [];
+  const accessMethods: {
+    readonly method: string;
+    readonly table: string;
+    readonly indexName: string;
+    readonly requires?: readonly string[] | undefined;
+  }[] = [];
+  for (const snapshot of snapshots) {
+    for (const table of snapshot.tables) {
+      for (const index of table.indexes) {
+        if (!index.raw) continue;
+        const source = `Raw index "${table.name}.${index.name}"`;
+        for (const spec of index.raw.requires ?? []) {
+          const parsed = parseExtensionRequirement(spec, source);
+          extRequirements.push({
+            name: parsed.name,
+            minVersion: parsed.minVersion,
+            source,
+          });
+        }
+        if (index.raw.template !== undefined) {
+          const method = extractRawIndexAccessMethod(index.raw.template);
+          if (method !== undefined && !PG_BUILTIN_ACCESS_METHODS.has(method)) {
+            accessMethods.push({
+              method,
+              table: table.name,
+              indexName: index.name,
+              requires: index.raw.requires,
+            });
+          }
+        }
+      }
+    }
+  }
+  await pgPreflightExtensions(driver, executeRaw, extRequirements);
+  if (accessMethods.length === 0) return;
+  const distinctMethods = [...new Set(accessMethods.map((m) => m.method))];
+  const amRes = await executeRaw<{ amname: string }>(
+    "SELECT amname FROM pg_catalog.pg_am WHERE amname = ANY($1::text[])",
+    [arrayLiteralText(distinctMethods)]
+  );
+  const available = new Set(amRes.rows.map((row) => row.amname.toLowerCase()));
+  for (const item of accessMethods) {
+    if (!available.has(item.method)) {
+      const extHint =
+        item.requires && item.requires.length > 0
+          ? ` (requires extension ${item.requires.join(", ")})`
+          : "";
+      throw new MigrationError(
+        `Raw index "${item.table}.${item.indexName}" uses access method "${item.method}", which is not installed in pg_am${extHint}.`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE,
+        {
+          meta: {
+            dialect: driver.dialect,
+            table: item.table,
+            indexName: item.indexName,
+            accessMethod: item.method,
+          },
+        }
+      );
+    }
+  }
+}
+
 export async function pgPreflightSchemaRequirements(
   driver: RuntimeMigrationDriver,
   snapshots: readonly SchemaSnapshot[],
@@ -376,6 +520,7 @@ export async function pgPreflightSchemaRequirements(
           { meta: { dialect: driver.dialect, feature: "vector" } }
         );
     }
+    await pgPreflightRawIndexRequirements(driver, executeRaw, snapshots);
     const needsAuto = snapshots.some((snapshot) =>
       (snapshot.views ?? []).some((view) => view.auto !== undefined)
     );

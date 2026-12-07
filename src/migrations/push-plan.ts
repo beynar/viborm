@@ -41,7 +41,10 @@ import {
   hashSnapshot,
   pushTargetIdentity,
 } from "./push-fingerprint";
-import { serializeResolvedModels } from "./serializer";
+import {
+  schemaHasConditionalRawIndexes,
+  serializeResolvedModels,
+} from "./serializer";
 import { SqlAssembly } from "./sql-assembly";
 import { sliceDispatch } from "./sql-blob";
 import {
@@ -104,6 +107,31 @@ interface ResolutionController {
   finish(): readonly PushResolution[];
 }
 
+const PG_INSTALLED_EXTENSIONS_QUERY =
+  "SELECT extname, extversion FROM pg_catalog.pg_extension";
+
+async function probeInstalledExtensions(
+  producer: AnyDriver,
+  schema: MigrationClient["$schema"],
+  dialect: BoundMigrationDriver["target"]["dialect"]
+): Promise<ReadonlyMap<string, string> | undefined> {
+  if (
+    dialect !== "postgresql" ||
+    !schemaHasConditionalRawIndexes(schema, dialect)
+  ) {
+    return undefined;
+  }
+  const result = await producer._executeRaw<{
+    extname: string;
+    extversion: string;
+  }>(PG_INSTALLED_EXTENSIONS_QUERY);
+  const map = new Map<string, string>();
+  for (const row of result.rows) {
+    map.set(row.extname, row.extversion);
+  }
+  return map;
+}
+
 export async function buildPushPlan(
   client: MigrationClient,
   producer: AnyDriver,
@@ -113,15 +141,22 @@ export async function buildPushPlan(
   resolutionSource: ResolutionSource
 ): Promise<InternalPushPlan> {
   const controller = resolutionController(resolutionSource);
+  const installedExtensions = await probeInstalledExtensions(
+    producer,
+    client.$schema,
+    command.target.dialect
+  );
   const plannerOptions: PlannerPushOptions = {
     skipValidation: options.skipValidation,
     resolve: controller.callback,
+    installedExtensions,
   };
   const planningDriver = managedPlanningDriver(command);
   const desired = serializeResolvedModels(
     client.$schema,
     planningDriver,
-    relations
+    relations,
+    installedExtensions
   );
   // The declared views wait for the live tables: a table this push manages
   // is its to replace by a view of the same name, which only the managed

@@ -7,6 +7,7 @@ import { Sql } from "@sql";
 import { MigrationError, VibORMErrorCode } from "../errors";
 import { errorCause } from "../errors/diagnostic-safety";
 import { snapshotExactArray, snapshotExactRecord } from "./input-boundary";
+import { parseExtensionProfile } from "./raw-index";
 import type { ResolveCallback } from "./types";
 import { ks } from "./v1-parse-shared";
 import type {
@@ -17,7 +18,7 @@ import type {
 } from "./v1-types";
 
 const GEN_KEYS = ks(
-  "name from dryRun resolve skipValidation manualMigration lowLock adopt"
+  "name from dryRun resolve skipValidation manualMigration lowLock adopt extensions"
 );
 
 export function normalizeGenerateOptions(options: unknown): GenerateV1Options {
@@ -27,7 +28,7 @@ export function normalizeGenerateOptions(options: unknown): GenerateV1Options {
     "generate options",
     refuseGenerateOptions
   );
-  const { name, from, resolve, manualMigration, adopt } = record;
+  const { name, from, resolve, manualMigration, adopt, extensions } = record;
   if (name !== undefined && typeof name !== "string")
     refuseGenerateOptions("generate name must be string");
   if (from !== undefined && from !== null && typeof from !== "string")
@@ -50,10 +51,37 @@ export function normalizeGenerateOptions(options: unknown): GenerateV1Options {
     ...(resolve === undefined ? {} : { resolve }),
     ...(skipValidation === undefined ? {} : { skipValidation }),
     ...(lowLock === undefined ? {} : { lowLock }),
+    ...(extensions === undefined
+      ? {}
+      : { extensions: snapshotExtensions(extensions) }),
     ...(manualMigration === undefined
       ? {}
       : { manualMigration: snapshotManualMigration(manualMigration) }),
   });
+}
+
+/** The extension specs `extensions` lists, detached and validated. */
+function snapshotExtensions(value: unknown): readonly string[] {
+  const entries = snapshotExactArray(
+    value,
+    "generate extensions",
+    refuseGenerateOptions
+  );
+  for (const entry of entries) {
+    if (typeof entry !== "string" || entry.trim().length === 0) {
+      return refuseGenerateOptions(
+        "generate extensions must contain non-empty extension specs"
+      );
+    }
+  }
+  try {
+    parseExtensionProfile(entries as string[]);
+  } catch (failure) {
+    return refuseGenerateOptions(
+      failure instanceof Error ? failure.message : "Invalid generate extensions"
+    );
+  }
+  return Object.freeze([...(entries as string[])]);
 }
 
 /** The physical table names `adopt` lists, detached, sorted, unrepeated. */

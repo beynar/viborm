@@ -129,8 +129,22 @@ type GeoPointSpatialIndexOptions = {
  * escaped identifiers, the table qualified by the bound namespace. A dialect
  * without a text has no such index.
  */
+/**
+ * One extension-conditioned PostgreSQL raw index alternative. When an array of
+ * alternatives is given to `.rawIndex()`, `push()` selects the first whose
+ * `requires` extensions (and optional `>= minVersion`) are installed on the
+ * target database. Offline `generate()` requires an explicit `extensions`
+ * profile (or a single unconditional string template).
+ */
+export interface RawIndexAlternative {
+  readonly requires?: string | readonly string[] | undefined;
+  readonly text: string;
+}
+
+export type RawIndexEntry = string | readonly RawIndexAlternative[];
+
 export interface RawIndexTemplates {
-  pg?: string;
+  pg?: RawIndexEntry;
   mysql?: string;
   sqlite?: string;
   surrealdb?: string;
@@ -493,11 +507,29 @@ export class Model<State extends ModelState> {
     // The migration that renders a template is what checks it. The list rides
     // the state object, so every builder's spread carries it, but not its type:
     // every state type maps over ModelState's keys, per model.
+    const clonedPg = Array.isArray(templates.pg)
+      ? templates.pg.map((alt) => ({
+          ...(alt.requires === undefined
+            ? {}
+            : {
+                requires: Array.isArray(alt.requires)
+                  ? [...alt.requires]
+                  : alt.requires,
+              }),
+          text: alt.text,
+        }))
+      : templates.pg;
     const state = {
       ...this.#state,
       rawIndexes: [
         ...this["~"].rawIndexes,
-        { name, templates: { ...templates } },
+        {
+          name,
+          templates: {
+            ...templates,
+            ...(clonedPg === undefined ? {} : { pg: clonedPg }),
+          },
+        },
       ],
     };
     return new Model<State>(state);
