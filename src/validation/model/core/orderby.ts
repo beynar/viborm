@@ -89,19 +89,19 @@ const refuseInvalidRank = (
   if (!Array.isArray(by) || by.length === 0) {
     return "'_rank.by' requires at least one ranking arm.";
   }
-  if (entry.k !== undefined) {
-    if (typeof entry.k !== "number" || !Number.isFinite(entry.k) || entry.k <= 0) {
-      return "'_rank.k' must be a positive finite number.";
-    }
+  if (
+    entry.k !== undefined &&
+    (typeof entry.k !== "number" || !Number.isFinite(entry.k) || entry.k <= 0)
+  ) {
+    return "'_rank.k' must be a positive finite number.";
   }
-  if (entry.candidates !== undefined) {
-    if (
-      typeof entry.candidates !== "number" ||
+  if (
+    entry.candidates !== undefined &&
+    (typeof entry.candidates !== "number" ||
       !Number.isSafeInteger(entry.candidates) ||
-      entry.candidates < 1
-    ) {
-      return "'_rank.candidates' must be a positive integer.";
-    }
+      entry.candidates < 1)
+  ) {
+    return "'_rank.candidates' must be a positive integer.";
   }
   if (entry.weights !== undefined) {
     if (!Array.isArray(entry.weights) || entry.weights.length !== by.length) {

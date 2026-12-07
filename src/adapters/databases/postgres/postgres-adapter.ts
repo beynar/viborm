@@ -574,6 +574,7 @@ const PGVECTOR_MAX_EF_SEARCH = 1000;
 const PGVECTOR_DEFAULT_EF_SEARCH = "40";
 const PGVECTOR_DEFAULT_ITERATIVE_SCAN = "off";
 const PGVECTOR_DEFAULT_MAX_SCAN_TUPLES = "20000";
+const DIGITS_ONLY = /^\d+$/;
 
 function createPgVectorSearchTuning(
   options?: PgVectorOptions
@@ -592,7 +593,7 @@ function createPgVectorSearchTuning(
       );
       const currentEfRaw = current?.ef;
       const currentEf =
-        typeof currentEfRaw === "string" && /^\d+$/.test(currentEfRaw)
+        typeof currentEfRaw === "string" && DIGITS_ONLY.test(currentEfRaw)
           ? Number.parseInt(currentEfRaw, 10)
           : 0;
       if (targetEf > currentEf) {
@@ -612,9 +613,7 @@ function createPgVectorSearchTuning(
           sql`set_config('hnsw.max_scan_tuples', ${String(options.maxScanTuples)}, true)`
         );
       }
-      return calls.length === 0
-        ? []
-        : [sql`SELECT ${sql.join(calls, ", ")}`];
+      return calls.length === 0 ? [] : [sql`SELECT ${sql.join(calls, ", ")}`];
     },
     restoreStatements: (current: Record<string, unknown>) => {
       const calls: Sql[] = [
@@ -651,7 +650,8 @@ const PG_VECTOR: DatabaseAdapter["vector"] = {
     if (storage === "halfvec") {
       if (
         values.some(
-          (value) => !Number.isFinite(value) || Math.abs(value) > HALFVEC_MAX_FINITE
+          (value) =>
+            !Number.isFinite(value) || Math.abs(value) > HALFVEC_MAX_FINITE
         )
       )
         throw new QueryError(
@@ -767,8 +767,10 @@ export class PostgresAdapter implements DatabaseAdapter {
     const ns = this.namespace;
     this.fulltext = Object.freeze<PostgresFulltextEngine>({
       ...engine,
-      match: (ctx) => engine.match(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
-      score: (ctx) => engine.score(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
+      match: (ctx) =>
+        engine.match(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
+      score: (ctx) =>
+        engine.score(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
     });
     this.vector = {
       ...PG_VECTOR,

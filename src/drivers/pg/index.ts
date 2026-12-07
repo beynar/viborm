@@ -12,7 +12,11 @@
  * reasons.
  */
 
-import type { DatabaseAdapter } from "@adapters/database-adapter";
+import type {
+  DatabaseAdapter,
+  PgVectorOptions,
+} from "@adapters/database-adapter";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -76,8 +80,6 @@ import {
   type NamedStatementsOption,
   namedStatements,
 } from "../shared/named-statements";
-import type { PgVectorOptions } from "@adapters/database-adapter";
-import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import { boundByServer, learnRelationLimit } from "../shared/relation-bound";
 import type { QueryResult } from "../types";

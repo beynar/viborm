@@ -393,7 +393,11 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     // SQLite FTS5 does not persist a language tag; strip language on fulltext
     // indexes so portable schemas with `{ type: "fulltext", language }` do not
     // drift on subsequent pushes.
-    if (table.indexes.some((idx) => idx.type === "fulltext" && idx.language !== undefined)) {
+    if (
+      table.indexes.some(
+        (idx) => idx.type === "fulltext" && idx.language !== undefined
+      )
+    ) {
       return {
         ...table,
         indexes: table.indexes.map((idx) =>
@@ -1567,7 +1571,11 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
           { meta: { table: tableName, index: index.name } }
         );
       }
-      return this.sqliteCreateFts5Statements(tableName, index.name, index.columns);
+      return this.sqliteCreateFts5Statements(
+        tableName,
+        index.name,
+        index.columns
+      );
     }
 
     // Validate index type against capabilities

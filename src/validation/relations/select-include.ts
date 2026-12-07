@@ -548,7 +548,8 @@ export const toManyIncludeFactory = <
     targetSchemas,
     () => ({
       where: () => targetSchemas().core.where,
-      orderBy: () => refuseRankOrderBy(termOrList(targetSchemas().core.orderBy)),
+      orderBy: () =>
+        refuseRankOrderBy(termOrList(targetSchemas().core.orderBy)),
       take: unavailableRecursiveClause("take"),
       skip: unavailableRecursiveClause("skip"),
       cursor: unavailableRecursiveClause("cursor"),

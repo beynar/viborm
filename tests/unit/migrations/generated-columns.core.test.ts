@@ -1,6 +1,9 @@
 import { MySQLAdapter } from "@adapters/databases/mysql/mysql-adapter";
 import { lakebaseFulltext } from "@adapters/databases/postgres/fulltext/lakebase";
-import { buildTinQuery, tinFulltext } from "@adapters/databases/postgres/fulltext/tin";
+import {
+  buildTinQuery,
+  tinFulltext,
+} from "@adapters/databases/postgres/fulltext/tin";
 import { tsvectorFulltext } from "@adapters/databases/postgres/fulltext/tsvector";
 import { MySQLMigrationDriver } from "@migrations/drivers/mysql";
 import { PostgresMigrationDriver } from "@migrations/drivers/postgres";
@@ -12,12 +15,18 @@ import {
 } from "@migrations/generated-column";
 import { tableRewrites } from "@migrations/runtime-dispatch";
 import { serializeModels } from "@migrations/serializer";
-import { encodeSnapshot, parseSnapshotDocument } from "@migrations/v1-parse-snapshot";
-import { canonicalizeJson } from "@migrations/canonical-json";
+import {
+  encodeSnapshot,
+  parseSnapshotDocument,
+} from "@migrations/v1-parse-snapshot";
 import { PG, s } from "@schema";
 import { validateSchema } from "@schema/validation";
 import { sql } from "@sql";
 import { describe, expect, it } from "vitest";
+
+const SELF_REF_RE = /cannot reference itself/i;
+const UNKNOWN_SCALAR_RE = /unknown scalar/i;
+const CTID_RE = /ctid/i;
 
 describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
   it("tracks {field} column renames in .generated() and round-trips through v1 snapshot parser", () => {
@@ -36,7 +45,9 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
 
     const pgDriver = new PostgresMigrationDriver();
     const snapshot = serializeModels({ doc }, { migrationDriver: pgDriver });
-    const col = snapshot.tables[0]!.columns.find((c) => c.name === "searchVec")!;
+    const col = snapshot.tables[0]!.columns.find(
+      (c) => c.name === "searchVec"
+    )!;
     expect(col.generated).toBeDefined();
     expect(col.generated!.stored).toBe(true);
     expect(col.generated!.expression).toContain('"doc_title"');
@@ -45,9 +56,9 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
 
     const encoded = encodeSnapshot(snapshot);
     const parsed = parseSnapshotDocument(encoded.bytes, encoded.snapshotHash);
-    expect(parsed.tables[0]!.columns.find((c) => c.name === "searchVec")!.generated).toEqual(
-      col.generated
-    );
+    expect(
+      parsed.tables[0]!.columns.find((c) => c.name === "searchVec")!.generated
+    ).toEqual(col.generated);
 
     const createStmts = pgDriver.generateCreateTable(
       { type: "createTable", table: snapshot.tables[0]! },
@@ -55,7 +66,9 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
     );
     expect(createStmts[0]).toContain("GENERATED ALWAYS AS (");
     expect(createStmts[0]).toContain("STORED");
-    expect(createStmts.some((st) => st.includes("COMMENT ON COLUMN"))).toBe(true);
+    expect(createStmts.some((st) => st.includes("COMMENT ON COLUMN"))).toBe(
+      true
+    );
     expect(
       createStmts.some((st) =>
         st.includes(formatGeneratedColumnMarker(col.generated!))
@@ -68,20 +81,21 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
       id: s.string().id(),
       first: s.string(),
       last: s.string(),
-      fullName: s
-        .string()
-        .generated(
-          {
-            pg: "{first} || ' ' || {last}",
-            mysql: "CONCAT({first}, ' ', {last})",
-            sqlite: "{first} || ' ' || {last}",
-          },
-          { stored: false }
-        ),
+      fullName: s.string().generated(
+        {
+          pg: "{first} || ' ' || {last}",
+          mysql: "CONCAT({first}, ' ', {last})",
+          sqlite: "{first} || ' ' || {last}",
+        },
+        { stored: false }
+      ),
     });
 
     const mysqlDriver = new MySQLMigrationDriver();
-    const mysqlSnap = serializeModels({ item }, { migrationDriver: mysqlDriver });
+    const mysqlSnap = serializeModels(
+      { item },
+      { migrationDriver: mysqlDriver }
+    );
     const mysqlSql = mysqlDriver.generateCreateTable(
       { type: "createTable", table: mysqlSnap.tables[0]! },
       { destination: "live" }
@@ -92,7 +106,10 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
     expect(mysqlSql).toContain("viborm:gen:virtual:");
 
     const sqliteDriver = new SQLite3MigrationDriver();
-    const sqliteSnap = serializeModels({ item }, { migrationDriver: sqliteDriver });
+    const sqliteSnap = serializeModels(
+      { item },
+      { migrationDriver: sqliteDriver }
+    );
     const sqliteSql = sqliteDriver.generateCreateTable(
       { type: "createTable", table: sqliteSnap.tables[0]! },
       { destination: "live" }
@@ -114,7 +131,9 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
       `ALTER TABLE "public"."docs" ALTER COLUMN "search_vec" SET EXPRESSION AS (to_tsvector('french', "body"))`,
     ]);
     expect(setExprRewrites).toHaveLength(1);
-    expect(setExprRewrites[0]!.operation).toContain("generated column expression");
+    expect(setExprRewrites[0]!.operation).toContain(
+      "generated column expression"
+    );
   });
 
   it("refuses invalid .generated() combinations and self/chained references", () => {
@@ -131,7 +150,7 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
         { selfRef },
         { migrationDriver: new PostgresMigrationDriver() }
       )
-    ).toThrow(/cannot reference itself/i);
+    ).toThrow(SELF_REF_RE);
 
     const unknownRef = s.model({
       id: s.string().id(),
@@ -142,7 +161,7 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
         { unknownRef },
         { migrationDriver: new PostgresMigrationDriver() }
       )
-    ).toThrow(/unknown scalar/i);
+    ).toThrow(UNKNOWN_SCALAR_RE);
   });
 
   it("reserves _score and _relevance under F010", () => {
@@ -155,9 +174,9 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
     });
     const res = validateSchema({ bad });
     expect(res.valid).toBe(false);
-    expect(res.errors.some((e) => e.code === "F010" && e.field === "_score")).toBe(
-      true
-    );
+    expect(
+      res.errors.some((e) => e.code === "F010" && e.field === "_score")
+    ).toBe(true);
     expect(
       res.errors.some((e) => e.code === "F010" && e.field === "_relevance")
     ).toBe(true);
@@ -225,7 +244,7 @@ describe("Phase 2: generated columns, F010 & full-text engines (unit)", () => {
         query: "budget",
         mode: "plain",
       })
-    ).toThrow(/ctid/i);
+    ).toThrow(CTID_RE);
 
     const ddl = tin.migration.createIndex({
       tableRef: '"public"."docs"',

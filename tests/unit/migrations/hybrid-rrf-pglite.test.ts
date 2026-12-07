@@ -25,12 +25,17 @@ import { vector } from "@electric-sql/pglite-pgvector";
 import { extension } from "@extensions/extension";
 import { accepts, arg, args, gate, rule } from "@extensions/index";
 import "@migrations/dialects/postgres";
-import { PG, s } from "@schema";
+import { s } from "@schema";
 import { pushV1 } from "@src/migrations/push-v1";
 import { permissions } from "@src/permissions";
 import { ScriptedDriver } from "@tests/fixtures/drivers/scripted";
 import v from "@validation/primitives/v";
 import { describe, expect, it } from "vitest";
+
+const DOUBLE_WITH_RE = /\)\s*WITH\b/i;
+const CURSOR_RE = /cursor/i;
+const NEGATIVE_TAKE_RE = /negative|take/i;
+const WEIGHTS_RE = /weights/i;
 
 const countSqlRelations = (sqlText: string): number =>
   (sqlText.match(/\b(?:FROM|JOIN)\b/gi) ?? []).length;
@@ -332,51 +337,53 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
 
       // Force index scan so HNSW is genuinely exercised
       await pg.exec("SET enable_seqscan = off;");
-      const results = await (secured.$as({ userId: "alice" } as never) as any)
-        .doc.findMany({
-          orderBy: {
-            embedding: {
-              _distance: { to: [1, 0, 0], metric: "l2", approximate: true },
-            },
+      const results = await (
+        secured.$as({ userId: "alice" } as never) as any
+      ).doc.findMany({
+        orderBy: {
+          embedding: {
+            _distance: { to: [1, 0, 0], metric: "l2", approximate: true },
           },
-          select: { id: true, ownerId: true },
-          take: 25,
-        });
+        },
+        select: { id: true, ownerId: true },
+        take: 25,
+      });
       await pg.exec("SET enable_seqscan = on;");
 
       expect(results).toHaveLength(25);
-      expect(results.every((r: { ownerId: string }) => r.ownerId === "alice")).toBe(
-        true
-      );
+      expect(
+        results.every((r: { ownerId: string }) => r.ownerId === "alice")
+      ).toBe(true);
 
       // Also verify _rank returns all 25 authorized rows without starvation
       await pg.exec("SET enable_seqscan = off;");
-      const ranked = await (secured.$as({ userId: "alice" } as never) as any)
-        .doc.findMany({
-          orderBy: {
-            _rank: {
-              by: [
-                {
-                  embedding: {
-                    _distance: {
-                      to: [1, 0, 0],
-                      metric: "l2",
-                      approximate: true,
-                    },
+      const ranked = await (
+        secured.$as({ userId: "alice" } as never) as any
+      ).doc.findMany({
+        orderBy: {
+          _rank: {
+            by: [
+              {
+                embedding: {
+                  _distance: {
+                    to: [1, 0, 0],
+                    metric: "l2",
+                    approximate: true,
                   },
                 },
-                {
-                  _relevance: {
-                    fields: ["body"],
-                    search: "confidential",
-                  },
+              },
+              {
+                _relevance: {
+                  fields: ["body"],
+                  search: "confidential",
                 },
-              ],
-            },
+              },
+            ],
           },
-          select: { id: true, _score: true },
-          take: 25,
-        });
+        },
+        select: { id: true, _score: true },
+        take: 25,
+      });
       await pg.exec("SET enable_seqscan = on;");
 
       expect(ranked).toHaveLength(25);
@@ -465,7 +472,11 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
 
       // Bob queries for Alice's exact vector and exact keyword:
       // Alice's row must NOT appear in ranked results (zero rank/score oracle)!
-      const bobHits = await (secured.secretDoc.findMany as Function)({
+      const bobHits = await (
+        secured.secretDoc.findMany as unknown as (
+          args: Record<string, unknown>
+        ) => Promise<{ id: string }[]>
+      )({
         userId: "bob",
         orderBy: {
           _rank: {
@@ -489,7 +500,11 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
       expect(bobHits.map((r: { id: string }) => r.id)).toEqual(["bob-doc"]);
 
       // Charlie owns nothing -> zero hits
-      const charlieHits = await (secured.secretDoc.findMany as Function)({
+      const charlieHits = await (
+        secured.secretDoc.findMany as unknown as (
+          args: Record<string, unknown>
+        ) => Promise<{ id: string }[]>
+      )({
         userId: "charlie",
         orderBy: {
           _rank: {
@@ -613,41 +628,41 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
       schema: { folder, file, fileChunk },
     }).$extends(policy);
 
-    await (scriptedDb.$as({ userId: "alice" } as never) as any).fileChunk.findMany(
-      {
-        distinct: ["fileId"],
-        orderBy: {
-          _rank: {
-            by: [
-              {
-                embedding: {
-                  _distance: {
-                    to: [1, 0, 0],
-                    metric: "cosine",
-                    approximate: true,
-                  },
+    await (
+      scriptedDb.$as({ userId: "alice" } as never) as any
+    ).fileChunk.findMany({
+      distinct: ["fileId"],
+      orderBy: {
+        _rank: {
+          by: [
+            {
+              embedding: {
+                _distance: {
+                  to: [1, 0, 0],
+                  metric: "cosine",
+                  approximate: true,
                 },
               },
-              {
-                _relevance: {
-                  fields: ["text"],
-                  search: "budget",
-                  language: "english",
-                },
+            },
+            {
+              _relevance: {
+                fields: ["text"],
+                search: "budget",
+                language: "english",
               },
-            ],
-          },
+            },
+          ],
         },
-        select: {
-          id: true,
-          text: true,
-          _score: true,
-          $access: ["delete"],
-          file: { select: { id: true, title: true } },
-        },
-        take: 10,
-      }
-    );
+      },
+      select: {
+        id: true,
+        text: true,
+        _score: true,
+        $access: ["delete"],
+        file: { select: { id: true, title: true } },
+      },
+      take: 10,
+    });
 
     const mainSql = scripted.sent
       .map((s) => s.sql)
@@ -655,9 +670,9 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
     expect(mainSql).toBeDefined();
     // ONE top-level WITH (never chained `WITH ... ) WITH ...`)
     expect(mainSql.trimStart().startsWith("WITH ")).toBe(true);
-    expect(mainSql).not.toMatch(/\)\s*WITH\b/i);
+    expect(mainSql).not.toMatch(DOUBLE_WITH_RE);
     // Raw arms materialized on PG
-    expect(mainSql).toContain('AS MATERIALIZED (');
+    expect(mainSql).toContain("AS MATERIALIZED (");
     // Well within Neki / PlanetScale 256-relation budget
     expect(countSqlRelations(mainSql)).toBeLessThanOrEqual(256);
 
@@ -714,10 +729,10 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
       .map((s) => s.sql)
       .find((s) => s.includes("__rk_fused"))!;
     expect(hoistedSql.trimStart().startsWith("WITH RECURSIVE ")).toBe(true);
-    expect(hoistedSql).not.toMatch(/\)\s*WITH\b/i);
-    expect((hoistedSql.match(/\bWITH\s+(?:RECURSIVE\s+)?/gi) ?? []).length).toBe(
-      1
-    );
+    expect(hoistedSql).not.toMatch(DOUBLE_WITH_RE);
+    expect(
+      (hoistedSql.match(/\bWITH\s+(?:RECURSIVE\s+)?/gi) ?? []).length
+    ).toBe(1);
 
     // 2. Also execute live on PGlite to prove the generated SQL runs cleanly end-to-end!
     const pg = new PGlite({ extensions: { vector } });
@@ -849,7 +864,9 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
 
     // 2. Stateless batch driver (supportsTransactions=false, supportsBatch=true, like NeonHTTPDriver)
     const batchDriver = new ScriptedDriver("postgresql");
-    Object.defineProperty(batchDriver, "supportsTransactions", { value: false });
+    Object.defineProperty(batchDriver, "supportsTransactions", {
+      value: false,
+    });
     Object.defineProperty(batchDriver, "supportsBatch", { value: true });
     // Enable pgvector search tuning on the scripted PG adapter before creating client
     const tunedAdapter = new PGliteDriver({ pgvector: true }).adapter;
@@ -863,7 +880,12 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
       ...rest: unknown[]
     ) => {
       executedBatches.push(queries.map((q) => q.sql));
-      return (origBatch as Function)(queries, ...rest);
+      return (
+        origBatch as unknown as (
+          q: unknown,
+          ...r: unknown[]
+        ) => Promise<unknown>
+      )(queries, ...rest);
     };
 
     await pgClient.item.findMany({
@@ -912,7 +934,7 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
         orderBy: validRank,
         select: { id: true },
       })
-    ).rejects.toThrow(/cursor/i);
+    ).rejects.toThrow(CURSOR_RE);
 
     // 2. negative take with _rank
     await expect(
@@ -921,7 +943,7 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
         orderBy: validRank,
         select: { id: true },
       })
-    ).rejects.toThrow(/negative|take/i);
+    ).rejects.toThrow(NEGATIVE_TAKE_RE);
 
     // 3. mixing _rank with another orderBy item
     await expect(
@@ -929,7 +951,7 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
         orderBy: [validRank, { id: "asc" }],
         select: { id: true },
       })
-    ).rejects.toThrow(/_rank/);
+    ).rejects.toThrow("_rank");
 
     // 4. empty by array
     await expect(
@@ -950,7 +972,7 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
         },
         select: { id: true },
       })
-    ).rejects.toThrow(/weights/i);
+    ).rejects.toThrow(WEIGHTS_RE);
 
     // 6. select._score without orderBy._rank
     await expect(
@@ -958,7 +980,7 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
         // @ts-expect-error select._score requires orderBy._rank
         select: { id: true, _score: true },
       })
-    ).rejects.toThrow(/_score/);
+    ).rejects.toThrow("_score");
 
     // 7. select._distance: true without a single vector arm in orderBy._rank
     await expect(
@@ -966,6 +988,6 @@ describe("Phase 3: Hybrid RRF (orderBy._rank), permissions, distinct & iterative
         orderBy: validRank,
         select: { id: true, _distance: true },
       })
-    ).rejects.toThrow(/_distance/);
+    ).rejects.toThrow("_distance");
   });
 });

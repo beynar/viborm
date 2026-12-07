@@ -11,12 +11,12 @@
  */
 
 import type { AnyModel } from "@schema/model";
+import { isSqliteFts5TriggerName } from "../../../adapters/databases/sqlite/storage/fts5";
 import {
   isSqliteBareIdentifierCharacter,
   readSqliteIdentifier,
   skipSqlNonStructuralRegion,
 } from "../../../adapters/databases/sqlite/storage/sql-lexing";
-import { isSqliteFts5TriggerName } from "../../../adapters/databases/sqlite/storage/fts5";
 import type { AnyDriver } from "../../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
 import {

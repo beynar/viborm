@@ -16,6 +16,8 @@ import { pushV1 } from "@src/migrations/push-v1";
 import { ScriptedDriver } from "@tests/fixtures/drivers/scripted";
 import { describe, expect, it } from "vitest";
 
+const VECTOR_RE = /vector/i;
+
 describe("Phase 4: installExtensions, pg_textsearch, ParadeDB & SurrealDB hybrid parity", () => {
   it("installs missing PG extensions opt-in via installExtensions before DDL, stays idempotent, and refuses unavailable extensions", async () => {
     // Fresh PGlite with vector extension available but NOT yet CREATE EXTENSION'd!
@@ -37,7 +39,7 @@ describe("Phase 4: installExtensions, pg_textsearch, ParadeDB & SurrealDB hybrid
     const client = createClient({ driver, schema: { doc } });
     try {
       // Without installExtensions: preflight MUST fail closed
-      await expect(pushV1(client)).rejects.toThrow(/vector/i);
+      await expect(pushV1(client)).rejects.toThrow(VECTOR_RE);
 
       // With installExtensions: true -> installs vector in explicit SCHEMA "public", then pushes DDL
       const applied = await pushV1(client, { installExtensions: true });
@@ -74,7 +76,7 @@ describe("Phase 4: installExtensions, pg_textsearch, ParadeDB & SurrealDB hybrid
       });
       await expect(
         pushV1(missingClient, { installExtensions: { schema: "public" } })
-      ).rejects.toThrow(/viborm_nonexistent_ext/);
+      ).rejects.toThrow("viborm_nonexistent_ext");
     } finally {
       await client.$disconnect();
     }
@@ -96,7 +98,9 @@ describe("Phase 4: installExtensions, pg_textsearch, ParadeDB & SurrealDB hybrid
     }).adapter;
     const pgTsClient = createClient({ driver: pgTsScripted, schema: { doc } });
     await pgTsClient.doc.findMany({
-      where: { body: { search: { query: "quarterly budget", mode: "phrase" } } },
+      where: {
+        body: { search: { query: "quarterly budget", mode: "phrase" } },
+      },
       orderBy: { _relevance: { fields: ["body"], search: "quarterly budget" } },
       select: { id: true, _relevance: true },
     });
@@ -109,7 +113,7 @@ describe("Phase 4: installExtensions, pg_textsearch, ParadeDB & SurrealDB hybrid
       schema: { doc },
     });
     try {
-      await expect(pushV1(pgTsLive)).rejects.toThrow(/pg_textsearch/);
+      await expect(pushV1(pgTsLive)).rejects.toThrow("pg_textsearch");
     } finally {
       await pgTsLive.$disconnect();
     }
@@ -121,7 +125,9 @@ describe("Phase 4: installExtensions, pg_textsearch, ParadeDB & SurrealDB hybrid
     }).adapter;
     const pdbClient = createClient({ driver: pdbScripted, schema: { doc } });
     await pdbClient.doc.findMany({
-      where: { body: { search: { query: "budget -draft", mode: "websearch" } } },
+      where: {
+        body: { search: { query: "budget -draft", mode: "websearch" } },
+      },
       orderBy: { _relevance: { fields: ["body"], search: "budget" } },
       select: { id: true, _relevance: true },
     });
@@ -134,7 +140,7 @@ describe("Phase 4: installExtensions, pg_textsearch, ParadeDB & SurrealDB hybrid
       schema: { doc },
     });
     try {
-      await expect(pushV1(pdbLive)).rejects.toThrow(/pg_search/);
+      await expect(pushV1(pdbLive)).rejects.toThrow("pg_search");
     } finally {
       await pdbLive.$disconnect();
     }
@@ -160,7 +166,9 @@ describe("Phase 4: installExtensions, pg_textsearch, ParadeDB & SurrealDB hybrid
         captured.push({ query: q, vars: vars ?? {} });
         return [[]];
       },
-      close: async () => {},
+      close: async () => {
+        return;
+      },
     };
     const driver = new SurrealDriver({ client: fakeSurreal as never });
     const client = createClient({ driver, schema: { chunk } });

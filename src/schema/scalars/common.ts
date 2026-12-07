@@ -274,8 +274,16 @@ function normalizeGeneratedSpec(
     );
   }
   if (options !== undefined) {
-    if (options === null || typeof options !== "object" || Array.isArray(options)) {
-      refuseBuilder("scalar", "generated", "generated() options must be an object");
+    if (
+      options === null ||
+      typeof options !== "object" ||
+      Array.isArray(options)
+    ) {
+      refuseBuilder(
+        "scalar",
+        "generated",
+        "generated() options must be an object"
+      );
     }
     for (const key of Object.keys(options)) {
       if (key !== "stored") {
@@ -287,7 +295,11 @@ function normalizeGeneratedSpec(
       }
     }
     if (options.stored !== undefined && typeof options.stored !== "boolean") {
-      refuseBuilder("scalar", "generated", 'generated() "stored" must be a boolean');
+      refuseBuilder(
+        "scalar",
+        "generated",
+        'generated() "stored" must be a boolean'
+      );
     }
   }
   return {
@@ -542,7 +554,7 @@ abstract class ScalarChain {
       this,
       {
         nullable: true,
-        hasDefault: generated ? false : true,
+        hasDefault: !generated,
         default: generated ? undefined : nullableDefault(this.state),
         optional: true,
       },

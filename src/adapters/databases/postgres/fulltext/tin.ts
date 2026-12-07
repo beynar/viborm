@@ -8,6 +8,7 @@ import type {
 import type { PostgresFulltextEngine } from "./types";
 
 const quoteIdent = createIdentifierQuoter('"');
+const WHITESPACE_SPLIT = /\s+/;
 
 /**
  * Escape a single literal token for PlanetScale TIN / Tantivy query syntax
@@ -37,7 +38,7 @@ export function buildTinQuery(query: string, mode: FulltextSearchMode): string {
     return escapeTinQuoted(trimmed);
   }
   if (mode === "plain") {
-    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    const tokens = trimmed.split(WHITESPACE_SPLIT).filter(Boolean);
     return tokens.map(escapeTinQuoted).join(" ");
   }
   // mode === "websearch"
@@ -47,11 +48,7 @@ export function buildTinQuery(query: string, mode: FulltextSearchMode): string {
   for (let i = 0; i < rawTokens.length; i++) {
     const tok = rawTokens[i]!;
     if (tok === "OR") {
-      if (
-        out.length > 0 &&
-        i + 1 < rawTokens.length &&
-        out[out.length - 1] !== "OR"
-      ) {
+      if (out.length > 0 && i + 1 < rawTokens.length && out.at(-1) !== "OR") {
         out.push("OR");
       }
       continue;
@@ -67,7 +64,7 @@ export function buildTinQuery(query: string, mode: FulltextSearchMode): string {
     out.push(negated ? `-${escaped}` : escaped);
   }
   if (out.length === 0) return '""';
-  if (out[out.length - 1] === "OR") out.pop();
+  if (out.at(-1) === "OR") out.pop();
   return out.join(" ");
 }
 
@@ -106,7 +103,9 @@ export function tinFulltext(): PostgresFulltextEngine {
         (col) => sql`(${col.column} ==> ${tinql})`
       );
       const match =
-        clauses.length === 1 ? clauses[0]! : sql`(${sql.join(clauses, " OR ")})`;
+        clauses.length === 1
+          ? clauses[0]!
+          : sql`(${sql.join(clauses, " OR ")})`;
       const aliasRef = sql.raw(quoteIdent(ctx.tableAlias));
       return {
         expr: sql`tin.score(${aliasRef}."ctid")::double precision`,

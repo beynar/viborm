@@ -447,7 +447,9 @@ export class SurrealReadBackend implements ReadBackend {
   /** Match predicates required in `WHERE` by `orderBy._relevance` (`search::score(N)`). */
   #relevanceMatches: Sql[] = [];
   /** Search reference entries (with optional read gate) active for `select._relevance: true`. */
-  #relevanceRefs: { readonly ref: number; readonly gate?: Sql | undefined }[] | undefined;
+  #relevanceRefs:
+    | { readonly ref: number; readonly gate?: Sql | undefined }[]
+    | undefined;
   /** Active hybrid RRF projection context (`orderBy._rank`). */
   #rankCtx:
     | {
@@ -1421,7 +1423,12 @@ export class SurrealReadBackend implements ReadBackend {
     if (!orderBy) return undefined;
     const entries = Array.isArray(orderBy) ? orderBy : [orderBy];
     for (const entry of entries) {
-      if (entry && typeof entry === "object" && "_rank" in entry && entry._rank) {
+      if (
+        entry &&
+        typeof entry === "object" &&
+        "_rank" in entry &&
+        entry._rank
+      ) {
         return entry._rank as Input;
       }
     }
@@ -1445,8 +1452,7 @@ export class SurrealReadBackend implements ReadBackend {
     const candidates =
       (rank.candidates as number | undefined) ??
       Math.max(60, (skip + take) * (distinct?.length ? 10 : 4));
-    const weights =
-      (rank.weights as number[] | undefined) ?? arms.map(() => 1);
+    const weights = (rank.weights as number[] | undefined) ?? arms.map(() => 1);
     const baseWhere = onceEach([
       ...(predicate ? this.located(model, predicate) : []),
       ...conditions,
@@ -1469,7 +1475,10 @@ export class SurrealReadBackend implements ReadBackend {
       if (armKey === "_relevance") {
         const rel = armVal as Input;
         const fields = rel.fields as string[];
-        const refEntries: { readonly ref: number; readonly gate?: Sql | undefined }[] = [];
+        const refEntries: {
+          readonly ref: number;
+          readonly gate?: Sql | undefined;
+        }[] = [];
         const matchParts = fields.map((f) => {
           const ref = this.#searchRef++;
           const bareMatch = sql`(${this.physical(model, f)} @${sql.raw(String(ref))}@ ${rel.search})`;
@@ -1482,9 +1491,14 @@ export class SurrealReadBackend implements ReadBackend {
             ? matchParts[0]!
             : sql`(${sql.join(matchParts, " OR ")})`
         );
-        const scorePart = (entry: { readonly ref: number; readonly gate?: Sql | undefined }) => {
+        const scorePart = (entry: {
+          readonly ref: number;
+          readonly gate?: Sql | undefined;
+        }) => {
           const base = sql`(search::score(${sql.raw(String(entry.ref))}) ?? 0f)`;
-          return entry.gate ? sql`(IF ${entry.gate} { ${base} } ELSE { 0f })` : base;
+          return entry.gate
+            ? sql`(IF ${entry.gate} { ${base} } ELSE { 0f })`
+            : base;
         };
         valExpr =
           refEntries.length === 1
@@ -1496,7 +1510,9 @@ export class SurrealReadBackend implements ReadBackend {
       } else {
         const state = model["~"].state.scalars[armKey]?.["~"].state;
         const spec =
-          typeof armVal === "string" ? undefined : (armVal as Input | undefined);
+          typeof armVal === "string"
+            ? undefined
+            : (armVal as Input | undefined);
         if (spec?._distance !== undefined && state) {
           const distance = spec._distance as Input;
           const col = this.#operand(model, armKey);
@@ -2452,7 +2468,10 @@ export class SurrealReadBackend implements ReadBackend {
         if (field === "_relevance") {
           const rel = spec as Input;
           const fields = rel.fields as string[];
-          const refEntries: { readonly ref: number; readonly gate?: Sql | undefined }[] = [];
+          const refEntries: {
+            readonly ref: number;
+            readonly gate?: Sql | undefined;
+          }[] = [];
           const matchParts = fields.map((f) => {
             const ref = this.#searchRef++;
             const bareMatch = sql`(${this.physical(model, f)} @${sql.raw(String(ref))}@ ${rel.search})`;
@@ -2466,9 +2485,14 @@ export class SurrealReadBackend implements ReadBackend {
               : sql`(${sql.join(matchParts, " OR ")})`
           );
           this.#relevanceRefs = refEntries;
-          const scorePart = (entry: { readonly ref: number; readonly gate?: Sql | undefined }) => {
+          const scorePart = (entry: {
+            readonly ref: number;
+            readonly gate?: Sql | undefined;
+          }) => {
             const base = sql`(search::score(${sql.raw(String(entry.ref))}) ?? 0f)`;
-            return entry.gate ? sql`(IF ${entry.gate} { ${base} } ELSE { 0f })` : base;
+            return entry.gate
+              ? sql`(IF ${entry.gate} { ${base} } ELSE { 0f })`
+              : base;
           };
           const scoreExpr =
             refEntries.length === 1
@@ -2706,9 +2730,14 @@ export class SurrealReadBackend implements ReadBackend {
             "select._relevance requires orderBy._relevance."
           );
         }
-        const scorePart = (entry: { readonly ref: number; readonly gate?: Sql | undefined }) => {
+        const scorePart = (entry: {
+          readonly ref: number;
+          readonly gate?: Sql | undefined;
+        }) => {
           const base = sql`(search::score(${sql.raw(String(entry.ref))}) ?? 0f)`;
-          return entry.gate ? sql`(IF ${entry.gate} { ${base} } ELSE { 0f })` : base;
+          return entry.gate
+            ? sql`(IF ${entry.gate} { ${base} } ELSE { 0f })`
+            : base;
         };
         return {
           value:

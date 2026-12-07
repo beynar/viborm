@@ -124,7 +124,7 @@ export function parseSqliteFts5VirtualTable(
   name: string,
   sqlText: string | null
 ): ParsedSqliteFts5Table | undefined {
-  if (!name.startsWith(SQLITE_FTS5_PREFIX) || !sqlText) return undefined;
+  if (!(name.startsWith(SQLITE_FTS5_PREFIX) && sqlText)) return undefined;
   const match = FTS5_VIRTUAL_RE.exec(sqlText.trim());
   if (!match) return undefined;
   const args = splitFts5Args(match[3]!);
@@ -139,7 +139,11 @@ export function parseSqliteFts5VirtualTable(
       continue;
     }
     const trimmed = arg.trim();
-    if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    if (
+      trimmed.startsWith('"') &&
+      trimmed.endsWith('"') &&
+      trimmed.length >= 2
+    ) {
       columns.push(unquoteDouble(trimmed.slice(1, -1)));
     } else if (trimmed.length > 0) {
       columns.push(trimmed);
@@ -153,6 +157,8 @@ export function parseSqliteFts5VirtualTable(
     columns,
   };
 }
+
+const WHITESPACE_SPLIT = /\s+/;
 
 function escapeFts5Phrase(term: string): string {
   return `"${term.replace(/"/g, '""')}"`;
@@ -193,7 +199,8 @@ export function formatSqliteFts5Query(
         if (inner.length === 0) continue;
         const phrase = escapeFts5Phrase(inner);
         if (pendingOr && positives.length > 0) {
-          positives[positives.length - 1] = `(${positives[positives.length - 1]} OR ${phrase})`;
+          positives[positives.length - 1] =
+            `(${positives.at(-1)} OR ${phrase})`;
           pendingOr = false;
         } else {
           positives.push(phrase);
@@ -207,7 +214,7 @@ export function formatSqliteFts5Query(
       }
       const term = escapeFts5Phrase(raw);
       if (pendingOr && positives.length > 0) {
-        positives[positives.length - 1] = `(${positives[positives.length - 1]} OR ${term})`;
+        positives[positives.length - 1] = `(${positives.at(-1)} OR ${term})`;
         pendingOr = false;
       } else {
         positives.push(term);
@@ -220,7 +227,7 @@ export function formatSqliteFts5Query(
   }
   // plain: quote every whitespace token so FTS5 operators (OR/NOT/NEAR/*/:/^) cannot inject
   const terms = trimmed
-    .split(/\s+/)
+    .split(WHITESPACE_SPLIT)
     .filter((t) => t.length > 0)
     .map(escapeFts5Phrase);
   return terms.length > 0 ? terms.join(" ") : undefined;

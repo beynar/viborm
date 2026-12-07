@@ -32,11 +32,6 @@ import {
   type TextMatch,
 } from "../../database-adapter";
 import {
-  defaultSqliteFts5IndexName,
-  formatSqliteFts5Query,
-  sqliteFts5TableName,
-} from "./storage/fts5";
-import {
   BATCH_REFS_TABLE,
   createOnConflictBatchRefs,
 } from "../../shared/batch-refs";
@@ -83,6 +78,11 @@ import {
   pipeConcat,
   stringifyJson,
 } from "../../shared/standard-sql";
+import {
+  defaultSqliteFts5IndexName,
+  formatSqliteFts5Query,
+  sqliteFts5TableName,
+} from "./storage/fts5";
 import { SQLITE_BINARY64_FORMAT } from "./storage/json-number";
 
 const quoteIdent = createIdentifierQuoter('"');

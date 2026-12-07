@@ -2898,7 +2898,7 @@ export abstract class Queries {
           const rankEntry = orderEntries.find(
             (entry) => isObj(entry) && entry._rank !== undefined
           );
-          if (!rankEntry || !isObj(rankEntry._rank)) {
+          if (!(rankEntry && isObj(rankEntry._rank))) {
             engineFault("select._score requires orderBy._rank.");
           }
           prepared.push({

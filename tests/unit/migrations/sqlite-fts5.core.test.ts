@@ -236,6 +236,73 @@ describe("Phase 4: SQLite FTS5 fulltext search, sync triggers, introspection & h
           },
         }
       )
-    ).toThrow(/WITHOUT ROWID/);
+    ).toThrow("WITHOUT ROWID");
+  });
+
+  it('handles mapped column, portable language, -"phrase", and include+take without rowid breakage', async () => {
+    const author = s
+      .model({
+        id: s.string().id(),
+        name: s.string(),
+        articles: s.toMany(() => article),
+      })
+      .map("rev_fts_authors");
+    const article = s
+      .model({
+        id: s.string().id(),
+        authorId: s.string(),
+        author: s
+          .toOne(() => author)
+          .fields("authorId")
+          .references("id"),
+        body: s.string().map("article_body"),
+      })
+      .index(["body"], { type: "fulltext", language: "english" })
+      .map("rev_fts_articles");
+
+    const driver = new SQLite3Driver();
+    const client = createClient({ driver, schema: { author, article } });
+    try {
+      const pushed = await pushV1(client);
+      expect(pushed.outcome).toBe("applied");
+
+      // Portable language: "english" must NOT drift on SQLite
+      const noop = await pushV1(client, { dryRun: true });
+      expect(noop.operations).toHaveLength(0);
+
+      await client.author.create({ data: { id: "u1", name: "Ada" } });
+      await client.article.createMany({
+        data: [
+          {
+            id: "a1",
+            authorId: "u1",
+            body: "quarterly budget forecast report",
+          },
+          { id: "a2", authorId: "u1", body: "quarterly budget dark matter" },
+        ],
+      });
+
+      // Negated quoted phrase in websearch mode
+      const negPhrase = await client.article.findMany({
+        where: {
+          body: {
+            search: { query: 'budget -"dark matter"', mode: "websearch" },
+          },
+        },
+        select: { id: true },
+      });
+      expect(negPhrase.map((r) => r.id)).toEqual(["a1"]);
+
+      // Mapped column + orderBy._relevance + take + include (wrapBase must NOT break rowid!)
+      const withInclude = await client.article.findMany({
+        orderBy: { _relevance: { fields: ["body"], search: "budget" } },
+        take: 1,
+        include: { author: true },
+      });
+      expect(withInclude).toHaveLength(1);
+      expect(withInclude[0]!.author.name).toBe("Ada");
+    } finally {
+      await client.$disconnect();
+    }
   });
 });

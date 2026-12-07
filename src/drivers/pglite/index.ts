@@ -6,7 +6,11 @@ import { physicalConnectionQueue } from "../connection-scope";
  * Supports optional pgvector and PostGIS extensions.
  */
 
-import type { DatabaseAdapter } from "@adapters/database-adapter";
+import type {
+  DatabaseAdapter,
+  PgVectorOptions,
+} from "@adapters/database-adapter";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -46,8 +50,6 @@ import {
   type PinnedSessionReservation,
   unprovenLockStateError,
 } from "../shared/pinned-session";
-import type { PgVectorOptions } from "@adapters/database-adapter";
-import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import type { QueryResult } from "../types";
 

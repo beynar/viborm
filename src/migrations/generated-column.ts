@@ -97,31 +97,34 @@ export function serializeGeneratedColumn(
       { meta: { dialect, field: selfField } }
     );
   }
-  const rendered = template.replace(PLACEHOLDER, (_match, fieldName: string) => {
-    if (fieldName === selfField) {
-      throw new MigrationError(
-        `${context} generated expression cannot reference itself ("{${fieldName}}").`,
-        VibORMErrorCode.INVALID_INPUT,
-        { meta: { field: selfField } }
-      );
+  const rendered = template.replace(
+    PLACEHOLDER,
+    (_match, fieldName: string) => {
+      if (fieldName === selfField) {
+        throw new MigrationError(
+          `${context} generated expression cannot reference itself ("{${fieldName}}").`,
+          VibORMErrorCode.INVALID_INPUT,
+          { meta: { field: selfField } }
+        );
+      }
+      if (generatedFields.has(fieldName)) {
+        throw new MigrationError(
+          `${context} generated expression cannot reference another generated column ("{${fieldName}}").`,
+          VibORMErrorCode.INVALID_INPUT,
+          { meta: { field: selfField, referenced: fieldName } }
+        );
+      }
+      const columnName = fieldToColumn.get(fieldName);
+      if (!columnName) {
+        throw new MigrationError(
+          `${context} generated expression references unknown scalar "{${fieldName}}".`,
+          VibORMErrorCode.INVALID_INPUT,
+          { meta: { field: selfField, referenced: fieldName } }
+        );
+      }
+      return quoteIdentifier(columnName);
     }
-    if (generatedFields.has(fieldName)) {
-      throw new MigrationError(
-        `${context} generated expression cannot reference another generated column ("{${fieldName}}").`,
-        VibORMErrorCode.INVALID_INPUT,
-        { meta: { field: selfField, referenced: fieldName } }
-      );
-    }
-    const columnName = fieldToColumn.get(fieldName);
-    if (!columnName) {
-      throw new MigrationError(
-        `${context} generated expression references unknown scalar "{${fieldName}}".`,
-        VibORMErrorCode.INVALID_INPUT,
-        { meta: { field: selfField, referenced: fieldName } }
-      );
-    }
-    return quoteIdentifier(columnName);
-  });
+  );
   const expression = rendered.trim();
   return {
     expression,

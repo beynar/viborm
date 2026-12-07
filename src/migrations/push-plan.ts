@@ -133,7 +133,10 @@ export async function buildPushPlan(
     relations,
     installedExtensions
   );
-  if (!deferExtensionInstall && !options.dryRun && options.installExtensions?.enabled) {
+  if (
+    !(deferExtensionInstall || options.dryRun) &&
+    options.installExtensions?.enabled
+  ) {
     const installed = await command.installRequiredExtensions(
       executeRaw,
       [desired],

@@ -9,7 +9,11 @@
  * connection; options.prepare: true prepares every statement, unbounded.
  */
 
-import type { DatabaseAdapter } from "@adapters/database-adapter";
+import type {
+  DatabaseAdapter,
+  PgVectorOptions,
+} from "@adapters/database-adapter";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -72,8 +76,6 @@ import {
   routineOf,
 } from "../shared/named-statements";
 import { CLEANUP_BOUND_MS } from "../shared/pinned-session";
-import type { PgVectorOptions } from "@adapters/database-adapter";
-import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import { boundByServer, learnRelationLimit } from "../shared/relation-bound";
 import type { QueryResult } from "../types";

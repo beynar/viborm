@@ -1,7 +1,7 @@
 # Vector, Full-Text & Hybrid (RRF) Search — Architecture & Implementation Plan
 
-**Status:** Approved design (post dual adversarial review: Opus 5.5 + Neon).  
-**Anchor:** `main` (`ccb6fc40e`, Raptor 3, `viborm/permissions`, migrations v1).  
+**Status:** Approved design (post dual adversarial review: Opus 5.5 + Neon).
+**Anchor:** `main` (`ccb6fc40e`, Raptor 3, `viborm/permissions`, migrations v1).
 **Replaces / relates to:**
 - Supersedes [vector-similarity-plan.md](vector-similarity-plan.md) (whose Phases 0–3 — `capabilities.supportsVector`, `orderBy._distance` with `approximate`, `select._distance`, and `approximateOrder()` — are already shipped on `main`).
 - Absorbs [GitHub Issue #204](https://github.com/beynar/viborm/issues/204) (PG full-text `search` / `_relevance`, BM25 engines, extension-aware `.rawIndex()`, extension preflight/install, and `.generated()` columns).

@@ -190,7 +190,11 @@ describe("Phase 1: PGlite pgvector halfvec, ip metric, typed vector index & read
     );
 
     // Even though `theirs-exact-match` matches [1,0,0] with distance 0, u1 cannot probe it!
-    const approxHits = await (gated.secretDoc.findMany as Function)({
+    const approxHits = await (
+      gated.secretDoc.findMany as unknown as (
+        args: Record<string, unknown>
+      ) => Promise<{ id: string; _distance: number | null }[]>
+    )({
       viewerId: "u1",
       orderBy: {
         embedding: {
@@ -208,7 +212,11 @@ describe("Phase 1: PGlite pgvector halfvec, ip metric, typed vector index & read
     expect(approxHits[0]._distance).toBeCloseTo(1, 3);
 
     // Under exact read + select._distance, gated row returns NULL for _distance (never leaks 0!)
-    const selectHits = await (gated.secretDoc.findMany as Function)({
+    const selectHits = await (
+      gated.secretDoc.findMany as unknown as (
+        args: Record<string, unknown>
+      ) => Promise<{ id: string; _distance: number | null }[]>
+    )({
       viewerId: "u1",
       orderBy: { id: "asc" },
       select: {

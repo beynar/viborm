@@ -10,8 +10,8 @@
  * - PG generated column expression alter index preservation & `DROP EXPRESSION` data preservation
  */
 
-import { cache } from "@cache/exports";
 import { MemoryCache } from "@cache/drivers/memory";
+import { cache } from "@cache/exports";
 import { createClient } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { PGlite } from "@electric-sql/pglite";
@@ -254,7 +254,11 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
         where: { tag: "a" },
         orderBy: {
           embedding: {
-            _distance: { to: [1, 0, 0], metric: "cosine" as const, approximate: true as const },
+            _distance: {
+              to: [1, 0, 0],
+              metric: "cosine" as const,
+              approximate: true as const,
+            },
           },
         },
         take: 10,
@@ -305,9 +309,7 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
         .model({
           id: s.string().id(),
           title: s.string(),
-          titleLower: s
-            .string()
-            .generated("lower(title)", { stored: true }),
+          titleLower: s.string().generated("lower(title)", { stored: true }),
           embedding: s.vector().dimension(3).omit("default"),
         })
         .index(["embedding"], {
@@ -364,7 +366,9 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
       });
 
       const found = await clientV1.article.findMany({
-        where: { searchVec: { search: { query: "quarterly", language: "english" } } },
+        where: {
+          searchVec: { search: { query: "quarterly", language: "english" } },
+        },
         select: { id: true },
       });
       expect(found.map((r) => r.id)).toEqual(["a1"]);

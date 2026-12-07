@@ -8,10 +8,10 @@ import type { ComputeInput, ComputeOutput } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
-  listScalarChain,
   type GeneratedExpressionInput,
   type GeneratedOptions,
   type GeneratedStateUpdate,
+  listScalarChain,
   type OmitMode,
   type ScalarState,
   type UpdateState,

@@ -12,8 +12,8 @@ import {
   readMysqlDecimalListMarker,
   readStoredDecimalDescriptor,
 } from "../../decimal";
-import { decodeUtf8 } from "../../identity";
 import { parseGeneratedColumnMarker } from "../../generated-column";
+import { decodeUtf8 } from "../../identity";
 import { RAW_INDEX_MARKER_PREFIX, readRawIndexMarker } from "../../raw-index";
 import type {
   ColumnDef,

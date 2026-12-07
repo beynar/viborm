@@ -96,12 +96,18 @@ const hasOrderByKey = (orderBy: unknown, key: string): boolean => {
   return isRecord(orderBy) && orderBy[key] !== undefined;
 };
 
-const extractRankSpec = (orderBy: unknown): Record<string, unknown> | undefined => {
+const extractRankSpec = (
+  orderBy: unknown
+): Record<string, unknown> | undefined => {
   if (Array.isArray(orderBy)) {
-    const found = orderBy.find((item) => isRecord(item) && item._rank !== undefined);
+    const found = orderBy.find(
+      (item) => isRecord(item) && item._rank !== undefined
+    );
     return isRecord(found) && isRecord(found._rank) ? found._rank : undefined;
   }
-  return isRecord(orderBy) && isRecord(orderBy._rank) ? orderBy._rank : undefined;
+  return isRecord(orderBy) && isRecord(orderBy._rank)
+    ? orderBy._rank
+    : undefined;
 };
 
 const countDistanceTerms = (entries: readonly unknown[]): number => {

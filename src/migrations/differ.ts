@@ -167,7 +167,7 @@ function generatedColumnEqual(
   b: ColumnDef["generated"]
 ): boolean {
   if (a === b) return true;
-  if (!a || !b) return false;
+  if (!(a && b)) return false;
   return a.stored === b.stored && a.hash === b.hash;
 }
 
@@ -287,7 +287,7 @@ function vectorIndexEqual(
   b: IndexDef["vector"]
 ): boolean {
   if (a === b) return true;
-  if (!a || !b) return false;
+  if (!(a && b)) return false;
   return (
     a.method === b.method &&
     a.metric === b.metric &&

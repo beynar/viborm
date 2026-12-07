@@ -312,7 +312,9 @@ type UpdateAdmission<Schemas, State> = State extends {
         ? Schemas extends {
             readonly base: infer Base;
             readonly create: infer Create;
-            readonly update: { readonly [inferred]: [infer Input, infer Output] };
+            readonly update: {
+              readonly [inferred]: [infer Input, infer Output];
+            };
             readonly filter: infer Filter;
           }
           ? UpdatedAtSchemas<Base, Create, Input, Output, Filter>

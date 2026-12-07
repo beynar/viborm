@@ -9,8 +9,8 @@
  * ZERO `PostgresAdapter`, ZERO `type-mapping.ts`, and ZERO `drivers/base.ts`.
  */
 
-import type { PostgresFulltextEngine } from "../../../adapters/databases/postgres/fulltext/types";
 import { arrayLiteralText } from "../../../adapters/databases/postgres/array-literal";
+import type { PostgresFulltextEngine } from "../../../adapters/databases/postgres/fulltext/types";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
 import { errorCause } from "../../../errors/diagnostic-safety";
 import { renderQualifiedIdentifier } from "../../../sql/identifiers";
@@ -715,7 +715,10 @@ export async function pgPreflightSchemaRequirements(
         "SELECT current_setting('server_version_num') AS version"
       );
       const number = Number(version.rows[0]?.version);
-      if (needsVirtualGenerated && (!Number.isInteger(number) || number < 180_000))
+      if (
+        needsVirtualGenerated &&
+        (!Number.isInteger(number) || number < 180_000)
+      )
         throw new MigrationError(
           "PostgreSQL VIRTUAL generated columns require PG 18+ (server_version_num >= 180000); use { stored: true } on PostgreSQL 12–17.",
           VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER

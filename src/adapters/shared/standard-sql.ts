@@ -656,8 +656,10 @@ export const createCommonExpressions = (): Pick<
   upper: unary("UPPER(", ")"),
   lower: unary("LOWER(", ")"),
   coalesce: (...exprs: Sql[]): Sql => sql`COALESCE(${sql.join(exprs, ", ")})`,
-  rowNumber: (orderBy: Sql): Sql => sql`ROW_NUMBER() OVER (ORDER BY ${orderBy})`,
-  isNotNaN: (expr: Sql): Sql => sql`(${expr} IS NOT NULL AND ${expr} = ${expr})`,
+  rowNumber: (orderBy: Sql): Sql =>
+    sql`ROW_NUMBER() OVER (ORDER BY ${orderBy})`,
+  isNotNaN: (expr: Sql): Sql =>
+    sql`(${expr} IS NOT NULL AND ${expr} = ${expr})`,
 });
 
 export const createCastExpression =

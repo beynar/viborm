@@ -156,7 +156,7 @@ describe("Phase 0: live PGlite push with conditional .rawIndex()", () => {
     const client = createClient({ driver, schema: { bad: badModel } });
 
     await expect(pushV1(client)).rejects.toThrow(
-      /Raw index "bad_am_tbl\.bad_am_idx" uses access method "nonexistent_am", which is not installed in pg_am/
+      'Raw index "bad_am_tbl.bad_am_idx" uses access method "nonexistent_am", which is not installed in pg_am'
     );
     // Verify ZERO DDL ran (table was never created)
     const tables = await pg.query<{ relname: string }>(

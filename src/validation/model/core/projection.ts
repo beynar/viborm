@@ -54,18 +54,20 @@ export type ScalarDefaultOmittedKeys<Scalars> = 0 extends 1 & Scalars
     }[keyof Scalars];
 
 /** Model `.omit()` keys flagged `true` or `"always"` (Layer 1 hard exclusion). */
-export type ModelAlwaysOmittedKeys<O> = O extends Record<string, unknown>
-  ? {
-      [K in keyof O]: O[K] extends true | "always" ? K & string : never;
-    }[keyof O]
-  : never;
+export type ModelAlwaysOmittedKeys<O> =
+  O extends Record<string, unknown>
+    ? {
+        [K in keyof O]: O[K] extends true | "always" ? K & string : never;
+      }[keyof O]
+    : never;
 
 /** Model `.omit()` keys flagged `"default"` (Layer 2 soft schema default). */
-export type ModelDefaultOmittedKeys<O> = O extends Record<string, unknown>
-  ? {
-      [K in keyof O]: O[K] extends "default" ? K & string : never;
-    }[keyof O]
-  : never;
+export type ModelDefaultOmittedKeys<O> =
+  O extends Record<string, unknown>
+    ? {
+        [K in keyof O]: O[K] extends "default" ? K & string : never;
+      }[keyof O]
+    : never;
 
 /** Layer 1 hard-omitted keys from a model state (model or scalar `"always"` / `true`). */
 export type StateAlwaysOmittedKeys<S extends ModelState> =
@@ -73,10 +75,9 @@ export type StateAlwaysOmittedKeys<S extends ModelState> =
   | ScalarAlwaysOmittedKeys<S["scalars"]>;
 
 /** Layer 2 soft-default-omitted keys from a model state (excluding any Layer 1 keys). */
-export type StateDefaultOmittedKeys<S extends ModelState> = (
+export type StateDefaultOmittedKeys<S extends ModelState> =
   | ModelDefaultOmittedKeys<S["omit"]>
-  | ScalarDefaultOmittedKeys<S["scalars"]>
-) extends infer D
+  | ScalarDefaultOmittedKeys<S["scalars"]> extends infer D
   ? [D] extends [never]
     ? never
     : Exclude<D & string, StateAlwaysOmittedKeys<S>>
@@ -120,7 +121,11 @@ export const projectableScalarNames = (model: AnyModel): readonly string[] => {
     const all = Object.keys(state.scalars);
     names = Object.freeze(
       all.filter((name) => {
-        if (omitted && Object.hasOwn(omitted, name) && isHardOmit(omitted[name]))
+        if (
+          omitted &&
+          Object.hasOwn(omitted, name) &&
+          isHardOmit(omitted[name])
+        )
           return false;
         const scalar = state.scalars[name];
         if (scalar?.["~"].state.omit === "always") return false;

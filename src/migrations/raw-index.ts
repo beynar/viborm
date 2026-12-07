@@ -94,15 +94,15 @@ export function formatExtensionRequirement(req: ExtensionRequirement): string {
     : `${req.name} >= ${req.minVersion}`;
 }
 
+const VERSION_PARTS_RE = /^([0-9]+(?:\.[0-9]+)*)(?:-([A-Za-z0-9._-]+))?/;
+
 /** Compare dotted numeric version strings with optional pre-release suffixes (e.g. "0.8.1-rc1" < "0.8.1"). */
 export function compareExtensionVersions(
   installed: string,
   required: string
 ): number {
   const parse = (value: string): { nums: number[]; pre: string } => {
-    const match = /^([0-9]+(?:\.[0-9]+)*)(?:-([A-Za-z0-9._-]+))?/.exec(
-      value.trim()
-    );
+    const match = VERSION_PARTS_RE.exec(value.trim());
     return match
       ? {
           nums: match[1]!.split(".").map((n) => Number(n)),

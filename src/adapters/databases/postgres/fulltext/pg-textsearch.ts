@@ -19,6 +19,7 @@ export interface PgTextSearchFulltextOptions {
 
 const PG_TEXTSEARCH_INDEX_RE =
   /USING\s+bm25\s*\(\s*("(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)\s*\)(?:[\s\S]*?text_config\s*=\s*'([^']+)')?/i;
+const KEY_FIELD_RE = /key_field\s*=/i;
 
 function unquotePgIdentifier(token: string): string {
   return token.startsWith('"') && token.endsWith('"')
@@ -63,7 +64,10 @@ export function pgTextSearchFulltext(
     );
   }
 
-  const indexLiteral = (ctx: FulltextMatchContext, fieldName: string): string => {
+  const indexLiteral = (
+    ctx: FulltextMatchContext,
+    fieldName: string
+  ): string => {
     const indexName = derivedIdentifierName(
       ctx.indexName ?? `${ctx.tableName}_${fieldName}_idx`
     );
@@ -139,7 +143,7 @@ export function pgTextSearchFulltext(
         if (row.accessMethod !== "bm25") return undefined;
         if (!row.indexDef) return undefined;
         // ParadeDB also uses access method `bm25`, distinguished by `key_field`.
-        if (/key_field\s*=/i.test(row.indexDef)) return undefined;
+        if (KEY_FIELD_RE.test(row.indexDef)) return undefined;
         const match = PG_TEXTSEARCH_INDEX_RE.exec(row.indexDef);
         if (!match) {
           return row.columns.length === 1

@@ -8,8 +8,8 @@ import { createClient } from "@client/client";
 import { defaultOmit } from "@client/default-omit-extension";
 import type { InferDatabase } from "@client/types";
 import { SQLite3Driver } from "@drivers/sqlite3";
-import { gate, rule } from "@extensions/index";
 import { extension } from "@extensions/extension";
+import { gate, rule } from "@extensions/index";
 import { s } from "@schema";
 import { PG } from "@schema/scalars/native-types";
 import {
@@ -67,8 +67,10 @@ describe("Phase 1: unified OmitMode ('always' | 'default')", () => {
 
   it("refuses invalid omit mode on scalars at runtime", () => {
     expect(() =>
-      (s.string() as unknown as { omit: (m: string) => unknown }).omit("invalid")
-    ).toThrow(/omit\(\) requires "always" or "default"/);
+      (s.string() as unknown as { omit: (m: string) => unknown }).omit(
+        "invalid"
+      )
+    ).toThrow('omit() requires "always" or "default"');
   });
 
   it("infers InferDatabase Row excluding both 'always' and 'default' omitted fields", () => {
@@ -102,7 +104,10 @@ describe("Phase 1: unified OmitMode ('always' | 'default')", () => {
       secret: s.string().omit("always"),
       blobText: s.string().omit("default"),
       folderId: s.string(),
-      folder: s.toOne(() => folder).fields("folderId").references("id"),
+      folder: s
+        .toOne(() => folder)
+        .fields("folderId")
+        .references("id"),
     });
 
     const sqlite = new Database(":memory:");
@@ -118,9 +123,7 @@ describe("Phase 1: unified OmitMode ('always' | 'default')", () => {
 
     // Default read omits both 'secret' (Layer 1) and 'blobText' (Layer 2)
     const defaultRows = await client.item.findMany();
-    expect(defaultRows).toEqual([
-      { id: "i1", title: "Alpha", folderId: "f1" },
-    ]);
+    expect(defaultRows).toEqual([{ id: "i1", title: "Alpha", folderId: "f1" }]);
     expectTypeOf(defaultRows).toEqualTypeOf<
       { id: string; title: string; folderId: string }[]
     >();
@@ -205,18 +208,18 @@ describe("Phase 1: PG_VECTOR halfvec bounds and ip metric SQL", () => {
   const adapter = new PostgresAdapter();
 
   it("emits ::halfvec cast and enforces float16 finite bounds", () => {
-    const ok = adapter.vector.literal([1, -2.5, 65504], "halfvec");
+    const ok = adapter.vector.literal([1, -2.5, 65_504], "halfvec");
     expect(ok.strings.join("?")).toBe("?::halfvec");
     expect(ok.values).toEqual(["[1,-2.5,65504]"]);
 
-    expect(() => adapter.vector.literal([65505], "halfvec")).toThrow(
-      /halfvec requires finite float16/
+    expect(() => adapter.vector.literal([65_505], "halfvec")).toThrow(
+      "halfvec requires finite float16"
     );
-    expect(() => adapter.vector.literal([-70000], "halfvec")).toThrow(
-      /halfvec requires finite float16/
+    expect(() => adapter.vector.literal([-70_000], "halfvec")).toThrow(
+      "halfvec requires finite float16"
     );
     expect(() => adapter.vector.literal([Number.NaN], "halfvec")).toThrow(
-      /halfvec requires finite float16/
+      "halfvec requires finite float16"
     );
   });
 

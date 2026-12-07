@@ -10,6 +10,10 @@ import { pushV1 } from "@src/migrations/push-v1";
 import v from "@validation/primitives/v";
 import { describe, expect, it } from "vitest";
 
+const INDEX_SCAN_RE = /Bitmap Index Scan|Index Scan/i;
+const TIN_RE = /tin/i;
+const LAKEBASE_RE = /lakebase_text/i;
+
 describe("Phase 2: generated columns & full-text search (live PGlite)", () => {
   it("pushes .generated() STORED tsvector + GIN index, idempotently round-trips, plans GIN scan, and enforces read-only writes", async () => {
     const article = s
@@ -138,7 +142,7 @@ describe("Phase 2: generated columns & full-text search (live PGlite)", () => {
           // @ts-expect-error select._relevance requires orderBy._relevance
           select: { id: true, _relevance: true },
         })
-      ).rejects.toThrow(/_relevance/);
+      ).rejects.toThrow("_relevance");
 
       // EXPLAIN with enable_seqscan=off confirms GIN index is usable on searchVec
       await driver._executeRaw("SET enable_seqscan = off");
@@ -147,7 +151,7 @@ describe("Phase 2: generated columns & full-text search (live PGlite)", () => {
       );
       await driver._executeRaw("SET enable_seqscan = on");
       const planText = explain.rows.map((r) => r["QUERY PLAN"]).join("\n");
-      expect(planText).toMatch(/Bitmap Index Scan|Index Scan/i);
+      expect(planText).toMatch(INDEX_SCAN_RE);
     } finally {
       await client.$disconnect();
     }
@@ -205,7 +209,11 @@ describe("Phase 2: generated columns & full-text search (live PGlite)", () => {
       );
 
       // Bob searches for "merger": must NOT match or score Alice's row!
-      const bobHits = await (secured.note.findMany as Function)({
+      const bobHits = await (
+        secured.note.findMany as unknown as (
+          args: Record<string, unknown>
+        ) => Promise<{ id: string }[]>
+      )({
         userId: "bob",
         where: { secretText: { search: "merger" } },
         orderBy: { _relevance: { fields: ["secretText"], search: "merger" } },
@@ -214,7 +222,11 @@ describe("Phase 2: generated columns & full-text search (live PGlite)", () => {
       expect(bobHits.map((r: { id: string }) => r.id)).toEqual(["n2"]);
 
       // Charlie owns no rows -> zero hits, zero oracle leak
-      const charlieHits = await (secured.note.findMany as Function)({
+      const charlieHits = await (
+        secured.note.findMany as unknown as (
+          args: Record<string, unknown>
+        ) => Promise<{ id: string }[]>
+      )({
         userId: "charlie",
         orderBy: { _relevance: { fields: ["secretText"], search: "merger" } },
         select: { id: true, _relevance: true },
@@ -240,7 +252,7 @@ describe("Phase 2: generated columns & full-text search (live PGlite)", () => {
     });
     try {
       await expect(pushV1(tinClient, { forceReset: true })).rejects.toThrow(
-        /tin/i
+        TIN_RE
       );
     } finally {
       await tinClient.$disconnect();
@@ -252,7 +264,7 @@ describe("Phase 2: generated columns & full-text search (live PGlite)", () => {
     });
     try {
       await expect(pushV1(lbClient, { forceReset: true })).rejects.toThrow(
-        /lakebase_text/i
+        LAKEBASE_RE
       );
     } finally {
       await lbClient.$disconnect();

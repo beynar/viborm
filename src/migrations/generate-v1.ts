@@ -38,6 +38,7 @@ import {
 } from "./push/enum-removals";
 import type { getPushMigrationDriver, MigrationClient } from "./push/planner";
 import { prepareSchema } from "./push-v1";
+import { parseExtensionProfile } from "./raw-index";
 import {
   approveDestructiveOperations,
   callbackAsResolver,
@@ -46,7 +47,6 @@ import {
   resolveAmbiguousChanges,
   strictResolver,
 } from "./resolver";
-import { parseExtensionProfile } from "./raw-index";
 import { serializeResolvedModels } from "./serializer";
 import {
   type EncodedSnapshotArtifact,

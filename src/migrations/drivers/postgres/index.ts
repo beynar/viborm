@@ -32,11 +32,11 @@ import {
   decimalConversionRequired,
   postgresDecimalFitsCheck,
 } from "../../decimal";
+import { formatGeneratedColumnMarker } from "../../generated-column";
 import {
   isPostgresTextToUuid,
   postgresTextToUuidGuard,
 } from "../../identifier-conversion";
-import { formatGeneratedColumnMarker } from "../../generated-column";
 import { domainHash, HASH_DOMAIN, type Sha256 } from "../../identity";
 import {
   RAW_INDEX_MARKER_PREFIX,
@@ -455,6 +455,8 @@ function pgRecreatedEnumChecks(
   }
   return checks;
 }
+
+const CREATE_INDEX_PREFIX_RE = /^CREATE INDEX\b/i;
 
 export class PostgresMigrationDriver extends SqlMigrationDriver {
   readonly dialect = "postgresql" as const;
@@ -1200,17 +1202,16 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         }
         const handledIndexes = new Set(
           (context.followingOperations ?? []).flatMap((next) =>
-            (next.type === "dropIndex" && next.tableName === tableName
+            next.type === "dropIndex" && next.tableName === tableName
               ? [next.indexName]
               : next.type === "createIndex" && next.tableName === tableName
                 ? [next.index.name]
-                : [])
+                : []
           )
         );
         const handledUniques = new Set(
           (context.followingOperations ?? []).flatMap((next) =>
-            next.type === "dropUniqueConstraint" &&
-            next.tableName === tableName
+            next.type === "dropUniqueConstraint" && next.tableName === tableName
               ? [next.constraintName]
               : next.type === "addUniqueConstraint" &&
                   next.tableName === tableName
@@ -1496,7 +1497,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       });
       if (context.lowLock === "add") {
         sqlStmt = sqlStmt.replace(
-          /^CREATE INDEX\b/i,
+          CREATE_INDEX_PREFIX_RE,
           "CREATE INDEX CONCURRENTLY"
         );
       }

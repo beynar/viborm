@@ -31,7 +31,9 @@ export interface PostgresFulltextMigrationAdapter {
   createIndex(ctx: PostgresFulltextIndexContext): string;
   introspectIndex?(
     row: PostgresFulltextIntrospectRow
-  ): { readonly columns: string[]; readonly language?: string | undefined } | undefined;
+  ):
+    | { readonly columns: string[]; readonly language?: string | undefined }
+    | undefined;
 }
 
 /**

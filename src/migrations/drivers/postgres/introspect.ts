@@ -62,6 +62,7 @@ const TYPE_CAST_REGEX =
   /::(?:"(?:[^"]|"")+"|[a-zA-Z_][\w$]*)(?:\.(?:"(?:[^"]|"")+"|[a-zA-Z_][\w$]*))?(?:\s+(?:varying|precision|with time zone|without time zone))?(?:\(\d+(?:,\s*\d+)?\))?(?:\[\])?$/;
 
 /** The schemas PostgreSQL's own types live in; never estate-owned. */
+const DIGITS_ONLY = /^\d+$/;
 const BUILT_IN_TYPE_SCHEMAS = new Set(["pg_catalog", "information_schema"]);
 
 /**
@@ -1098,7 +1099,7 @@ function readPostgresVectorIndex(
     if (eq === -1) continue;
     const key = entry.slice(0, eq).trim().toLowerCase();
     const rawVal = entry.slice(eq + 1).trim();
-    if (!/^\d+$/.test(rawVal)) continue;
+    if (!DIGITS_ONLY.test(rawVal)) continue;
     const val = Number.parseInt(rawVal, 10);
     if (!Number.isSafeInteger(val) || val <= 0) continue;
     if (key === "m") m = val;

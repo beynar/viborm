@@ -57,7 +57,7 @@ export function lakebaseFulltext(
     score(ctx: FulltextMatchContext) {
       if (ctx.columns.length !== 1) {
         throw new QueryError(
-          `Lakebase BM25 relevance scoring requires a single indexed column (use a .generated() column to combine fields).`,
+          "Lakebase BM25 relevance scoring requires a single indexed column (use a .generated() column to combine fields).",
           {
             code: VibORMErrorCode.INVALID_INPUT,
             meta: { columns: ctx.columns.map((c) => c.fieldName) },

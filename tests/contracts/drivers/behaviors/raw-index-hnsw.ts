@@ -12,8 +12,11 @@ import { MemoryEstateStorage } from "@migrations/storage/memory";
 import { s } from "@schema";
 import { describe, expect, test } from "vitest";
 
+// `vector_l1_ops` (Manhattan distance) is a real pgvector HNSW operator class
+// that typed `.index({ type: "vector", metric: "cosine" | "l2" | "ip" })`
+// deliberately does not cover, so it remains `.rawIndex()` territory.
 const HNSW =
-  "CREATE INDEX {name} ON {table} USING hnsw ({embedding} vector_cosine_ops)";
+  "CREATE INDEX {name} ON {table} USING hnsw ({embedding} vector_l1_ops)";
 
 const schema = () => ({
   document: s
@@ -93,7 +96,7 @@ export function runRawIndexHnswBehavior({
       try {
         await createMigrationClient(plain).push();
         await driver._executeRaw(
-          'CREATE INDEX "raw_hnsw_documents_embedding" ON "raw_hnsw_documents" USING hnsw ("embedding" vector_cosine_ops)'
+          'CREATE INDEX "raw_hnsw_documents_embedding" ON "raw_hnsw_documents" USING hnsw ("embedding" vector_l1_ops)'
         );
         await expect(
           createMigrationClient(

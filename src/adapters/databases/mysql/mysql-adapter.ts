@@ -404,6 +404,7 @@ const mysqlAssert =
   (query: Sql): Sql =>
     sql`SELECT CASE WHEN ${sql.raw(not)}EXISTS (${query}) THEN 1 ELSE JSON_EXTRACT('x', '$') END AS \`__viborm_assert__\``;
 
+const WHITESPACE_SPLIT = /\s+/;
 function mysqlBooleanTerm(token: string): string {
   const cleaned = token.replace(/[+\-><()~*"@]+/g, " ").trim();
   return cleaned.length === 0 ? "" : cleaned;
@@ -429,8 +430,7 @@ function mysqlBooleanQuery(
     // MySQL BOOLEAN MODE defaults bare terms to optional (OR); prefix `+`
     // unless the term participates in an explicit `OR` alternation so
     // `websearch` AND semantics match PostgreSQL and SQLite.
-    const inOrGroup =
-      rawTokens[i - 1] === "OR" || rawTokens[i + 1] === "OR";
+    const inOrGroup = rawTokens[i - 1] === "OR" || rawTokens[i + 1] === "OR";
     const prefix = negated ? "-" : inOrGroup ? "" : "+";
     if (body.startsWith('"') && body.endsWith('"') && body.length >= 2) {
       const inner = body.slice(1, -1).replace(/"/g, " ").trim();
@@ -439,7 +439,7 @@ function mysqlBooleanQuery(
     }
     const term = mysqlBooleanTerm(body);
     if (term.length > 0) {
-      for (const word of term.split(/\s+/)) {
+      for (const word of term.split(WHITESPACE_SPLIT)) {
         if (word.length > 0) out.push(`${prefix}${word}`);
       }
     }

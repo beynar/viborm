@@ -12,8 +12,8 @@ import {
   canonicalizeJson,
   parseJsonBytes,
 } from "./canonical-json";
-import { domainHash, HASH_DOMAIN, isSha256, type Sha256 } from "./identity";
 import { generatedColumnHash } from "./generated-column";
+import { domainHash, HASH_DOMAIN, isSha256, type Sha256 } from "./identity";
 import {
   parseExtensionRequirement,
   rawIndexFields,
@@ -313,8 +313,7 @@ function parseIndex(value: unknown, label: string): IndexDef {
     let requires: string[] | undefined;
     if ("requires" in raw && raw.requires !== undefined) {
       const list = parseStringArray(raw.requires, `${label}.raw.requires`);
-      if (list.length === 0)
-        refuse(`${label}.raw.requires must not be empty`);
+      if (list.length === 0) refuse(`${label}.raw.requires must not be empty`);
       for (const spec of list) {
         try {
           parseExtensionRequirement(spec, `${label}.raw.requires`);

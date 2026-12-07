@@ -2162,14 +2162,13 @@ export class SqlQueries extends Queries {
     }
   }
   #vectorStorage(scalar: Scalar): "vector" | "halfvec" | undefined {
-    const native = nativeTypeFor(this.natType(scalar), "pg")?.type.toLowerCase();
+    const native = nativeTypeFor(
+      this.natType(scalar),
+      "pg"
+    )?.type.toLowerCase();
     return native?.startsWith("halfvec") ? "halfvec" : undefined;
   }
-  #fieldGate(
-    model: AnyModel,
-    field: string,
-    alias?: string
-  ): Sql | undefined {
+  #fieldGate(model: AnyModel, field: string, alias?: string): Sql | undefined {
     return this.#lowersLayer || this.#masked
       ? undefined
       : this.domain?.project?.gatePredicate(this, model, field, alias);
@@ -2219,8 +2218,7 @@ export class SqlQueries extends Queries {
       const matchesCols =
         idx.fields.length === fields.length &&
         idx.fields.every((f, i) => f === fields[i]);
-      const idxName =
-        opts.name ?? `${tableName}_${idx.fields.join("_")}_idx`;
+      const idxName = opts.name ?? `${tableName}_${idx.fields.join("_")}_idx`;
       if (explicitIndex !== undefined) {
         if (idxName === explicitIndex) {
           resolvedIndexName = idxName;
@@ -2290,7 +2288,9 @@ export class SqlQueries extends Queries {
     const first = isArr(orderBy) ? orderBy[0] : orderBy;
     if (!first) return undefined;
     const [field] = objKeys(first);
-    return field === undefined ? undefined : this.#fieldGate(model, field, alias);
+    return field === undefined
+      ? undefined
+      : this.#fieldGate(model, field, alias);
   }
   #distanceExpression(
     column: Sql,
@@ -3494,8 +3494,7 @@ export class SqlQueries extends Queries {
       (rank.candidates as number | undefined) ?? defaultCandidates,
       skip + take
     );
-    const weights =
-      (rank.weights as number[] | undefined) ?? arms.map(() => 1);
+    const weights = (rank.weights as number[] | undefined) ?? arms.map(() => 1);
     const keyAliases = keyFields.map((_, idx) => `_k${idx}`);
 
     const given =
@@ -3609,7 +3608,9 @@ export class SqlQueries extends Queries {
       const rawWhere = this.#all([baseFilter, armWhereExtra]);
       // Vector arms with approximate:true use bare distance ORDER BY without
       // trailing PK so HNSW/IVFFlat index scans remain eligible.
-      const rawOrder = this.#lowerOrder([sortKey(valExpr, desc, "last", true)])!;
+      const rawOrder = this.#lowerOrder([
+        sortKey(valExpr, desc, "last", true),
+      ])!;
       const rawQuery = this.#selectSql({
         columns: listed([
           ...keyFields.map((f, idx) =>
@@ -3837,7 +3838,9 @@ export class SqlQueries extends Queries {
     controls: SqlSelectControls
   ): Query {
     const rankSpec =
-      membership === undefined && !controls.unique && controls.source === undefined
+      membership === undefined &&
+      !controls.unique &&
+      controls.source === undefined
         ? this.#extractRankSpec(args.orderBy)
         : undefined;
     if (rankSpec !== undefined) {

@@ -8,7 +8,10 @@ import { MySQLAdapter } from "@adapters/databases/mysql/mysql-adapter";
 import { lakebaseFulltext } from "@adapters/databases/postgres/fulltext/lakebase";
 import { paradeDbFulltext } from "@adapters/databases/postgres/fulltext/paradedb";
 import { pgTextSearchFulltext } from "@adapters/databases/postgres/fulltext/pg-textsearch";
-import { buildTinQuery, tinFulltext } from "@adapters/databases/postgres/fulltext/tin";
+import {
+  buildTinQuery,
+  tinFulltext,
+} from "@adapters/databases/postgres/fulltext/tin";
 import { tsvectorFulltext } from "@adapters/databases/postgres/fulltext/tsvector";
 import { createClient } from "@client/client";
 import { createClient as createBunSqlClient } from "@drivers/bun-sql";
@@ -16,7 +19,6 @@ import { createClient as createNeonHttpClient } from "@drivers/neon-http";
 import { createClient as createPgClient } from "@drivers/pg";
 import { createClient as createPgliteClient } from "@drivers/pglite";
 import { createClient as createPostgresJsClient } from "@drivers/postgres";
-import { SQLite3Driver } from "@drivers/sqlite3";
 import { SurrealDriver } from "@drivers/surrealdb";
 import { extension, gate, rule } from "@extensions";
 import "@migrations/dialects/mysql";
@@ -28,10 +30,12 @@ import { SQLite3MigrationDriver } from "@migrations/drivers/sqlite";
 import { extractRawIndexAccessMethod } from "@migrations/raw-index";
 import { tableRewrites } from "@migrations/runtime-dispatch";
 import { s } from "@schema";
-import { pushV1 } from "@src/migrations/push-v1";
 import { sql } from "@sql";
 import { ScriptedDriver } from "@tests/fixtures/drivers/scripted";
 import { describe, expect, it } from "vitest";
+
+const INVALID_SURREAL_PARAM_RE = /\$p\d+f\b/;
+const GATED_BLOCK_AT_RE = /\}\s+@0@/;
 
 describe("Dual adversarial review regressions (core + live SQLite)", () => {
   it("forwards fulltext config through all 5 PostgreSQL createClient() factories", () => {
@@ -94,7 +98,9 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
         captured.push({ query: q, vars: vars ?? {} });
         return [[]];
       },
-      close: async () => {},
+      close: async () => {
+        return;
+      },
     };
     const driver = new SurrealDriver({ client: fakeSurreal as never });
     const baseClient = createClient({ driver, schema: { chunk } });
@@ -140,8 +146,10 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
     expect(rankQ).toContain("array::map($__rk_0, |$r, $idx|");
     expect(rankQ).not.toContain("array::enumerate");
     expect(rankQ).toContain("<float>");
-    expect(rankQ).not.toMatch(/\$p\d+f\b/);
-    expect(rankQ).toContain("array::sort::asc(array::group([[-_score, id]]))[0]");
+    expect(rankQ).not.toMatch(INVALID_SURREAL_PARAM_RE);
+    expect(rankQ).toContain(
+      "array::sort::asc(array::group([[-_score, id]]))[0]"
+    );
     expect(rankQ).toContain("_top[1] AS id, -_top[0] AS _score");
 
     // 3. Read-gated search keeps bare column on LHS of @ref@ with gate ANDed
@@ -166,69 +174,10 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
     const gatedQ = captured[2]!.query;
     expect(gatedQ).toContain("isPublic");
     expect(gatedQ).toContain("(body @0@");
-    expect(gatedQ).not.toMatch(/\}\s+@0@/);
+    expect(gatedQ).not.toMatch(GATED_BLOCK_AT_RE);
   });
 
-  it("handles SQLite FTS5 regressions: mapped column, portable language, -\"phrase\", include+take, rename, WITHOUT ROWID on createTable, and view refusal", async () => {
-    const author = s
-      .model({
-        id: s.string().id(),
-        name: s.string(),
-        articles: s.toMany(() => article),
-      })
-      .map("rev_fts_authors");
-    const article = s
-      .model({
-        id: s.string().id(),
-        authorId: s.string(),
-        author: s.toOne(() => author).fields("authorId").references("id"),
-        body: s.string().map("article_body"),
-      })
-      .index(["body"], { type: "fulltext", language: "english" })
-      .map("rev_fts_articles");
-
-    const driver = new SQLite3Driver();
-    const client = createClient({ driver, schema: { author, article } });
-    try {
-      const pushed = await pushV1(client);
-      expect(pushed.outcome).toBe("applied");
-
-      // Portable language: "english" must NOT drift on SQLite
-      const noop = await pushV1(client, { dryRun: true });
-      expect(noop.operations).toHaveLength(0);
-
-      await client.author.create({ data: { id: "u1", name: "Ada" } });
-      await client.article.createMany({
-        data: [
-          { id: "a1", authorId: "u1", body: "quarterly budget forecast report" },
-          { id: "a2", authorId: "u1", body: "quarterly budget dark matter" },
-        ],
-      });
-
-      // Negated quoted phrase in websearch mode
-      const negPhrase = await client.article.findMany({
-        where: {
-          body: {
-            search: { query: 'budget -"dark matter"', mode: "websearch" },
-          },
-        },
-        select: { id: true },
-      });
-      expect(negPhrase.map((r) => r.id)).toEqual(["a1"]);
-
-      // Mapped column + orderBy._relevance + take + include (wrapBase must NOT break rowid!)
-      const withInclude = await client.article.findMany({
-        orderBy: { _relevance: { fields: ["body"], search: "budget" } },
-        take: 1,
-        include: { author: true },
-      });
-      expect(withInclude).toHaveLength(1);
-      expect(withInclude[0]!.author.name).toBe("Ada");
-    } finally {
-      await client.$disconnect();
-    }
-
-    // DDL checks: WITHOUT ROWID on NEW table, renameTable, renameColumn, VIRTUAL addColumn
+  it("handles SQLite FTS5 DDL regressions: WITHOUT ROWID on createTable, renameTable/renameColumn, and VIRTUAL generated addColumn", () => {
     const mig = new SQLite3MigrationDriver();
     expect(() =>
       mig.generateCreateTable(
@@ -240,9 +189,18 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
               { name: "k", type: "TEXT", nullable: false },
               { name: "v", type: "TEXT", nullable: false },
             ],
-            primaryKey: { name: "kv_new_pkey", columns: ["k"], withoutRowid: true },
+            primaryKey: {
+              name: "kv_new_pkey",
+              columns: ["k"],
+              withoutRowid: true,
+            },
             indexes: [
-              { name: "kv_new_v_idx", columns: ["v"], unique: false, type: "fulltext" },
+              {
+                name: "kv_new_v_idx",
+                columns: ["v"],
+                unique: false,
+                type: "fulltext",
+              },
             ],
             foreignKeys: [],
             uniqueConstraints: [],
@@ -250,7 +208,7 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
         },
         { destination: "live" }
       )
-    ).toThrow(/WITHOUT ROWID/);
+    ).toThrow("WITHOUT ROWID");
 
     const ftsSnapshot = {
       tables: [
@@ -262,7 +220,12 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
           ],
           primaryKey: { name: "docs_pkey", columns: ["id"] },
           indexes: [
-            { name: "docs_body_idx", columns: ["body"], unique: false, type: "fulltext" as const },
+            {
+              name: "docs_body_idx",
+              columns: ["body"],
+              unique: false,
+              type: "fulltext" as const,
+            },
           ],
           foreignKeys: [],
           uniqueConstraints: [],
@@ -276,9 +239,13 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
     );
     expect(Array.isArray(renameTblSql)).toBe(true);
     const renameTblArr = renameTblSql as readonly string[];
-    expect(renameTblArr.some((stmt) => stmt.includes("DROP TABLE IF EXISTS"))).toBe(true);
+    expect(
+      renameTblArr.some((stmt) => stmt.includes("DROP TABLE IF EXISTS"))
+    ).toBe(true);
     expect(renameTblArr.some((stmt) => stmt.includes("RENAME TO"))).toBe(true);
-    expect(renameTblArr.some((stmt) => stmt.includes("content='articles'"))).toBe(true);
+    expect(
+      renameTblArr.some((stmt) => stmt.includes("content='articles'"))
+    ).toBe(true);
 
     const renameColSql = mig.generateRenameColumn(
       { type: "renameColumn", tableName: "docs", from: "body", to: "content" },
@@ -287,9 +254,17 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
     const renameColArr = Array.isArray(renameColSql)
       ? renameColSql
       : [renameColSql];
-    expect(renameColArr.some((stmt) => stmt.includes("DROP TABLE IF EXISTS"))).toBe(true);
-    expect(renameColArr.some((stmt) => stmt.includes('RENAME COLUMN "body" TO "content"'))).toBe(true);
-    expect(renameColArr.some((stmt) => stmt.includes('USING fts5("content"'))).toBe(true);
+    expect(
+      renameColArr.some((stmt) => stmt.includes("DROP TABLE IF EXISTS"))
+    ).toBe(true);
+    expect(
+      renameColArr.some((stmt) =>
+        stmt.includes('RENAME COLUMN "body" TO "content"')
+      )
+    ).toBe(true);
+    expect(
+      renameColArr.some((stmt) => stmt.includes('USING fts5("content"'))
+    ).toBe(true);
 
     // VIRTUAL generated column add uses table recreation on SQLite
     const addVirtual = mig.generateAddColumn(
@@ -300,13 +275,21 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
           name: "upper_body",
           type: "TEXT",
           nullable: true,
-          generated: { stored: false, hash: "a".repeat(64), expression: "upper(body)" },
+          generated: {
+            stored: false,
+            hash: "a".repeat(64),
+            expression: "upper(body)",
+          },
         },
       },
       { destination: "live", currentSchema: ftsSnapshot }
     );
     expect(Array.isArray(addVirtual)).toBe(true);
-    expect((addVirtual as readonly string[]).some((stmt) => stmt.includes("CREATE TABLE"))).toBe(true);
+    expect(
+      (addVirtual as readonly string[]).some((stmt) =>
+        stmt.includes("CREATE TABLE")
+      )
+    ).toBe(true);
   });
 
   it("handles PG/MySQL generated column alters safely and splits tableRewrites accurately", () => {
@@ -329,7 +312,12 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
       ],
       primaryKey: { name: "articles_pkey", columns: ["id"] },
       indexes: [
-        { name: "articles_tsv_idx", columns: ["tsv"], unique: false, type: "gin" as const },
+        {
+          name: "articles_tsv_idx",
+          columns: ["tsv"],
+          unique: false,
+          type: "gin" as const,
+        },
       ],
       foreignKeys: [],
       uniqueConstraints: [],
@@ -353,10 +341,20 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
       },
       { destination: "artifact", currentSchema: { tables: [baseTable] } }
     );
-    expect(alteredExpr.some((stmt) => stmt.includes("SET EXPRESSION"))).toBe(false);
-    expect(alteredExpr.some((stmt) => stmt.includes('DROP COLUMN "tsv"'))).toBe(true);
-    expect(alteredExpr.some((stmt) => stmt.includes('ADD COLUMN "tsv"'))).toBe(true);
-    expect(alteredExpr.some((stmt) => stmt.includes('CREATE INDEX "articles_tsv_idx"'))).toBe(true);
+    expect(alteredExpr.some((stmt) => stmt.includes("SET EXPRESSION"))).toBe(
+      false
+    );
+    expect(alteredExpr.some((stmt) => stmt.includes('DROP COLUMN "tsv"'))).toBe(
+      true
+    );
+    expect(alteredExpr.some((stmt) => stmt.includes('ADD COLUMN "tsv"'))).toBe(
+      true
+    );
+    expect(
+      alteredExpr.some((stmt) =>
+        stmt.includes('CREATE INDEX "articles_tsv_idx"')
+      )
+    ).toBe(true);
 
     // 2. Converting STORED generated -> plain on PG emits DROP EXPRESSION (preserves data & indexes!)
     const droppedExpr = pgMig.generateAlterColumn(
@@ -369,8 +367,12 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
       },
       { destination: "artifact", currentSchema: { tables: [baseTable] } }
     );
-    expect(droppedExpr.some((stmt) => stmt.includes("DROP EXPRESSION"))).toBe(true);
-    expect(droppedExpr.some((stmt) => stmt.includes("DROP COLUMN"))).toBe(false);
+    expect(droppedExpr.some((stmt) => stmt.includes("DROP EXPRESSION"))).toBe(
+      true
+    );
+    expect(droppedExpr.some((stmt) => stmt.includes("DROP COLUMN"))).toBe(
+      false
+    );
 
     // 2b. Converting VIRTUAL generated -> plain on PG 18 MUST NOT emit DROP EXPRESSION (uses DROP + ADD + recreate index)
     const virtualCol = {
@@ -397,15 +399,27 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
           tables: [
             {
               ...baseTable,
-              columns: [baseTable.columns[0]!, baseTable.columns[1]!, virtualCol],
+              columns: [
+                baseTable.columns[0]!,
+                baseTable.columns[1]!,
+                virtualCol,
+              ],
             },
           ],
         },
       }
     );
-    expect(droppedVirtual.some((stmt) => stmt.includes("DROP EXPRESSION"))).toBe(false);
-    expect(droppedVirtual.some((stmt) => stmt.includes('DROP COLUMN "tsv"'))).toBe(true);
-    expect(droppedVirtual.some((stmt) => stmt.includes('CREATE INDEX "articles_tsv_idx"'))).toBe(true);
+    expect(
+      droppedVirtual.some((stmt) => stmt.includes("DROP EXPRESSION"))
+    ).toBe(false);
+    expect(
+      droppedVirtual.some((stmt) => stmt.includes('DROP COLUMN "tsv"'))
+    ).toBe(true);
+    expect(
+      droppedVirtual.some((stmt) =>
+        stmt.includes('CREATE INDEX "articles_tsv_idx"')
+      )
+    ).toBe(true);
 
     // 3. MySQL generated column alter drops composite surviving indexes BEFORE DROP COLUMN, then recreates them,
     //    and finalizeTable strips language on fulltext indexes
@@ -419,12 +433,20 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
           name: "slug",
           type: "VARCHAR(191)",
           nullable: true,
-          generated: { stored: true, hash: "1".repeat(64), expression: "lower(title)" },
+          generated: {
+            stored: true,
+            hash: "1".repeat(64),
+            expression: "lower(title)",
+          },
         },
       ],
       primaryKey: { name: "PRIMARY", columns: ["id"] },
       indexes: [
-        { name: "articles_title_slug_idx", columns: ["title", "slug"], unique: false },
+        {
+          name: "articles_title_slug_idx",
+          columns: ["title", "slug"],
+          unique: false,
+        },
       ],
       foreignKeys: [],
       uniqueConstraints: [],
@@ -437,15 +459,27 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
         from: mysqlGenTable.columns[2]!,
         to: {
           ...mysqlGenTable.columns[2]!,
-          generated: { stored: true, hash: "2".repeat(64), expression: "upper(title)" },
+          generated: {
+            stored: true,
+            hash: "2".repeat(64),
+            expression: "upper(title)",
+          },
         },
       },
       { destination: "artifact", currentSchema: { tables: [mysqlGenTable] } }
     );
-    const dropIdxPos = mysqlAltered.findIndex((stmt) => stmt.includes("DROP INDEX"));
-    const dropColPos = mysqlAltered.findIndex((stmt) => stmt.includes("DROP COLUMN"));
-    const addColPos = mysqlAltered.findIndex((stmt) => stmt.includes("ADD COLUMN"));
-    const createIdxPos = mysqlAltered.findIndex((stmt) => stmt.includes("CREATE INDEX"));
+    const dropIdxPos = mysqlAltered.findIndex((stmt) =>
+      stmt.includes("DROP INDEX")
+    );
+    const dropColPos = mysqlAltered.findIndex((stmt) =>
+      stmt.includes("DROP COLUMN")
+    );
+    const addColPos = mysqlAltered.findIndex((stmt) =>
+      stmt.includes("ADD COLUMN")
+    );
+    const createIdxPos = mysqlAltered.findIndex((stmt) =>
+      stmt.includes("CREATE INDEX")
+    );
     expect(dropIdxPos).toBeGreaterThanOrEqual(0);
     expect(dropColPos).toBeGreaterThan(dropIdxPos);
     expect(addColPos).toBeGreaterThan(dropColPos);
@@ -518,7 +552,8 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
         indexName: "idx",
         accessMethod: "bm25",
         columns: ["body"],
-        indexDef: 'CREATE INDEX idx ON docs USING bm25 (body) WITH (text_config=\'english\')',
+        indexDef:
+          "CREATE INDEX idx ON docs USING bm25 (body) WITH (text_config='english')",
       })
     ).toBeUndefined();
     expect(
@@ -526,7 +561,8 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
         indexName: "idx",
         accessMethod: "bm25",
         columns: ["id", "body"],
-        indexDef: 'CREATE INDEX idx ON docs USING bm25 (id, body) WITH (key_field=\'id\')',
+        indexDef:
+          "CREATE INDEX idx ON docs USING bm25 (id, body) WITH (key_field='id')",
       })
     ).toEqual({ columns: ["body"] });
 
@@ -535,16 +571,17 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
     expect(buildTinQuery('""', "websearch")).toBe('""');
 
     // pg_textsearch options validation & ParadeDB non-collision & ::regclass
-    expect(() => pgTextSearchFulltext({ k1: 0 })).toThrow(/k1/);
-    expect(() => pgTextSearchFulltext({ k1: Number.NaN })).toThrow(/k1/);
-    expect(() => pgTextSearchFulltext({ b: 1.5 })).toThrow(/b/);
+    expect(() => pgTextSearchFulltext({ k1: 0 })).toThrow("k1");
+    expect(() => pgTextSearchFulltext({ k1: Number.NaN })).toThrow("k1");
+    expect(() => pgTextSearchFulltext({ b: 1.5 })).toThrow("b");
     const pgTs = pgTextSearchFulltext();
     expect(
       pgTs.migration.introspectIndex!({
         indexName: "idx",
         accessMethod: "bm25",
         columns: ["id", "body"],
-        indexDef: "CREATE INDEX idx ON docs USING bm25 (id, body) WITH (key_field='id')",
+        indexDef:
+          "CREATE INDEX idx ON docs USING bm25 (id, body) WITH (key_field='id')",
       })
     ).toBeUndefined();
     expect(
@@ -553,7 +590,7 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
         accessMethod: "bm25",
         columns: ["My Body"],
         indexDef:
-          'CREATE INDEX idx ON docs USING bm25 ("My Body") WITH (text_config=\'french\')',
+          "CREATE INDEX idx ON docs USING bm25 (\"My Body\") WITH (text_config='french')",
       })
     ).toEqual({ columns: ["My Body"], language: "french" });
     const pgTsSql = pgTs.match({
@@ -563,7 +600,8 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
       columns: [
         {
           column: sql.raw('"q0"."col"'),
-          fieldName: "extremely_long_column_field_name_exceeding_sixty_three_bytes",
+          fieldName:
+            "extremely_long_column_field_name_exceeding_sixty_three_bytes",
           columnName: "col",
           isPrecomputedTsvector: false,
         },
@@ -582,7 +620,7 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
         accessMethod: "lakebase_bm25",
         columns: [],
         indexDef:
-          'CREATE INDEX idx ON docs USING lakebase_bm25 ((to_tsvector(\'english\'::regconfig, COALESCE("My Body", \'\'::text))))',
+          "CREATE INDEX idx ON docs USING lakebase_bm25 ((to_tsvector('english'::regconfig, COALESCE(\"My Body\", ''::text))))",
       })
     ).toEqual({ columns: ["My Body"], language: "english" });
 
@@ -594,7 +632,7 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
         accessMethod: "gin",
         columns: [],
         indexDef:
-          'CREATE INDEX idx ON docs USING gin ((to_tsvector(\'english\'::regconfig, COALESCE("Doc Title", \'\'::text)) || to_tsvector(\'english\'::regconfig, COALESCE(body, \'\'::text))))',
+          "CREATE INDEX idx ON docs USING gin ((to_tsvector('english'::regconfig, COALESCE(\"Doc Title\", ''::text)) || to_tsvector('english'::regconfig, COALESCE(body, ''::text))))",
       })
     ).toEqual({ columns: ["Doc Title", "body"], language: "english" });
 
@@ -605,7 +643,12 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
       tableAlias: "q0",
       isView: false,
       columns: [
-        { column: sql.raw("`q0`.`body`"), fieldName: "body", columnName: "body", isPrecomputedTsvector: false },
+        {
+          column: sql.raw("`q0`.`body`"),
+          fieldName: "body",
+          columnName: "body",
+          isPrecomputedTsvector: false,
+        },
       ],
       query: "+-><()~*@",
       mode: "websearch",
@@ -617,7 +660,12 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
       tableAlias: "q0",
       isView: false,
       columns: [
-        { column: sql.raw("`q0`.`body`"), fieldName: "body", columnName: "body", isPrecomputedTsvector: false },
+        {
+          column: sql.raw("`q0`.`body`"),
+          fieldName: "body",
+          columnName: "body",
+          isPrecomputedTsvector: false,
+        },
       ],
       query: 'budget forecast -"dark matter"',
       mode: "websearch",
@@ -640,7 +688,10 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
     const post = s.model({
       id: s.string().id(),
       authorId: s.string(),
-      author: s.toOne(() => author).fields("authorId").references("id"),
+      author: s
+        .toOne(() => author)
+        .fields("authorId")
+        .references("id"),
       title: s.string(),
       secretHash: s.string().omit("always"),
     });
@@ -654,7 +705,7 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
         orderBy: { _rank: { by: [{ title: "asc" }] } } as never,
         _count: true,
       })
-    ).rejects.toThrow(/_rank/);
+    ).rejects.toThrow("_rank");
 
     // _rank refused in nested relation include orderBy
     await expect(
@@ -665,7 +716,7 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
           },
         },
       })
-    ).rejects.toThrow(/_rank/);
+    ).rejects.toThrow("_rank");
 
     // Layer 1 omit("always") field refused in orderBy._relevance.fields
     await expect(

@@ -24,6 +24,9 @@ import {
   parseSnapshotDocument,
 } from "@src/migrations/v1-parse-snapshot";
 import { describe, expect, it } from "vitest";
+
+const TIN_ONLY_RE = /chunk\.chunk_tin_only.*tin.*vector >= 0\.8\.0/;
+
 import { pgEstateDriver } from "./_estate";
 
 const TIN_SQL = "CREATE INDEX {name} ON {table} USING tin ({snippet})";
@@ -40,10 +43,7 @@ const chunkWithFallback = () =>
       snippet: s.string(),
     })
     .rawIndex("chunk_search_idx", {
-      pg: [
-        { requires: "tin >= 0.2.0", text: TIN_SQL },
-        { text: GIN_SQL },
-      ],
+      pg: [{ requires: "tin >= 0.2.0", text: TIN_SQL }, { text: GIN_SQL }],
     })
     .map("chunks");
 
@@ -65,8 +65,8 @@ describe("Phase 0: extension requirement & access method helpers", () => {
       name: "vector",
       minVersion: "0.8.0",
     });
-    expect(() => parseExtensionRequirement("bad spec!")).toThrow(/invalid/);
-    expect(() => parseExtensionRequirement("")).toThrow(/invalid/);
+    expect(() => parseExtensionRequirement("bad spec!")).toThrow("invalid");
+    expect(() => parseExtensionRequirement("")).toThrow("invalid");
   });
 
   it("compares dotted extension versions accurately", () => {
@@ -83,8 +83,8 @@ describe("Phase 0: extension requirement & access method helpers", () => {
     const profile = parseExtensionProfile(["tin", "vector@0.8.0"]);
     expect(profile.get("tin")).toBe("*");
     expect(profile.get("vector")).toBe("0.8.0");
-    expect(() => parseExtensionProfile(["tin", "tin"])).toThrow(/repeats/);
-    expect(() => parseExtensionProfile(["vector@bad"])).toThrow(/Invalid/);
+    expect(() => parseExtensionProfile(["tin", "tin"])).toThrow("repeats");
+    expect(() => parseExtensionProfile(["vector@bad"])).toThrow("Invalid");
   });
 
   it("extracts PostgreSQL access methods from raw index templates", () => {
@@ -161,7 +161,7 @@ describe("Phase 0: extension-conditioned .rawIndex() serialization & generate", 
           installedExtensions: new Map([["vector", "0.7.4"]]),
         }
       )
-    ).toThrow(/chunk\.chunk_tin_only.*tin.*vector >= 0\.8\.0/);
+    ).toThrow(TIN_ONLY_RE);
   });
 
   it("validates unpicked fallback templates eagerly", () => {
@@ -181,7 +181,7 @@ describe("Phase 0: extension-conditioned .rawIndex() serialization & generate", 
           installedExtensions: new Map([["tin", "1.0.0"]]),
         }
       )
-    ).toThrow(/nonexistent/);
+    ).toThrow("nonexistent");
   });
 
   it("round-trips raw.requires through snapshot encode/parse", () => {
@@ -208,7 +208,7 @@ describe("Phase 0: extension-conditioned .rawIndex() serialization & generate", 
     const storage = new MemoryEstateStorage();
 
     await expect(generateV1(client, storage)).rejects.toThrow(
-      /cannot be resolved offline without an explicit extensions profile/
+      "cannot be resolved offline without an explicit extensions profile"
     );
 
     const withTin = await generateV1(client, storage, {
@@ -275,7 +275,7 @@ describe("Phase 0: PostgreSQL preflight (pg_extension, extversion, pg_am)", () =
         []
       )
     ).rejects.toThrow(
-      /Raw index "chunks\.chunk_search_idx" requires PostgreSQL extension "tin", which is not installed/
+      'Raw index "chunks.chunk_search_idx" requires PostgreSQL extension "tin", which is not installed'
     );
   });
 
@@ -295,7 +295,7 @@ describe("Phase 0: PostgreSQL preflight (pg_extension, extversion, pg_am)", () =
         []
       )
     ).rejects.toThrow(
-      /Raw index "chunks\.chunk_search_idx" requires PostgreSQL extension "tin" >= 0\.2\.0 \(installed: 0\.1\.5\)/
+      'Raw index "chunks.chunk_search_idx" requires PostgreSQL extension "tin" >= 0.2.0 (installed: 0.1.5)'
     );
   });
 
@@ -314,7 +314,7 @@ describe("Phase 0: PostgreSQL preflight (pg_extension, extversion, pg_am)", () =
         []
       )
     ).rejects.toThrow(
-      /Raw index "chunks\.chunk_search_idx" uses access method "lakebase_bm25", which is not installed in pg_am/
+      'Raw index "chunks.chunk_search_idx" uses access method "lakebase_bm25", which is not installed in pg_am'
     );
   });
 

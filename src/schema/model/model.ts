@@ -399,8 +399,17 @@ function snapshotModelKeyMembers(fields: unknown, label: string): string[] {
 
 /** Snapshot the public index options, validating vector tuning parameters. */
 function snapshotIndexOptions(options: IndexOptions): IndexOptions {
-  const { name, unique, type, where, method, metric, m, efConstruction, lists } =
-    options;
+  const {
+    name,
+    unique,
+    type,
+    where,
+    method,
+    metric,
+    m,
+    efConstruction,
+    lists,
+  } = options;
   const out: IndexOptions = {};
   if (name !== undefined) out.name = name;
   if (unique !== undefined) out.unique = unique;
@@ -412,7 +421,9 @@ function snapshotIndexOptions(options: IndexOptions): IndexOptions {
     }
     const resolvedMethod = method ?? "hnsw";
     if (resolvedMethod !== "hnsw" && resolvedMethod !== "ivfflat") {
-      throw new Error(`Invalid vector index method '${String(resolvedMethod)}'`);
+      throw new Error(
+        `Invalid vector index method '${String(resolvedMethod)}'`
+      );
     }
     if (method !== undefined) out.method = resolvedMethod;
     const resolvedMetric = metric ?? "cosine";
@@ -421,7 +432,9 @@ function snapshotIndexOptions(options: IndexOptions): IndexOptions {
       resolvedMetric !== "l2" &&
       resolvedMetric !== "ip"
     ) {
-      throw new Error(`Invalid vector index metric '${String(resolvedMetric)}'`);
+      throw new Error(
+        `Invalid vector index metric '${String(resolvedMetric)}'`
+      );
     }
     if (metric !== undefined) out.metric = resolvedMetric;
     const assertPosInt = (val: unknown, label: string): number => {

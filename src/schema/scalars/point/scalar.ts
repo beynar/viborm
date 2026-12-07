@@ -6,11 +6,11 @@ import v from "@validation/primitives/v";
 import {
   createDefaultState,
   type DefaultValueInput,
-  refuseBuilder,
   type GeneratedExpressionInput,
   type GeneratedOptions,
   type GeneratedStateUpdate,
   type OmitMode,
+  refuseBuilder,
   type ScalarState,
   scalarChain,
   type UpdateState,

@@ -2016,7 +2016,9 @@ type ProjectionKeySeal<
           WrittenKeys<NonNullable<Clause>>,
           | "_count"
           | "_aggregate"
-          | (Kind extends "select" ? "_relevance" | "_score" | "_distance" : never)
+          | (Kind extends "select"
+              ? "_relevance" | "_score" | "_distance"
+              : never)
           | ([LinkModel] extends [never] ? never : "$through")
           | keyof T["~"]["state"][Kind extends "select" ? "shape" : "relations"]
         >]?: undefined;

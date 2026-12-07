@@ -8,6 +8,8 @@ import type {
 import type { PostgresFulltextEngine } from "./types";
 
 const quoteIdent = createIdentifierQuoter('"');
+const WHITESPACE_SPLIT = /\s+/;
+const KEY_FIELD_RE = /key_field\s*=/i;
 
 export interface ParadeDbFulltextOptions {
   /** Primary key column name registered as `key_field` on the BM25 index (defaults to `"id"`). */
@@ -24,10 +26,7 @@ function escapeParadeDbQuoted(text: string): string {
   return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
-function formatParadeDbQuery(
-  query: string,
-  mode: FulltextSearchMode
-): string {
+function formatParadeDbQuery(query: string, mode: FulltextSearchMode): string {
   const trimmed = query.trim();
   if (trimmed.length === 0) return '""';
   if (mode === "phrase") {
@@ -42,7 +41,7 @@ function formatParadeDbQuery(
         if (
           parts.length > 0 &&
           i + 1 < tokens.length &&
-          parts[parts.length - 1] !== "OR"
+          parts.at(-1) !== "OR"
         ) {
           parts.push("OR");
         }
@@ -59,12 +58,12 @@ function formatParadeDbQuery(
       parts.push(negated ? `-${quoted}` : quoted);
     }
     if (parts.length === 0) return '""';
-    if (parts[parts.length - 1] === "OR") parts.pop();
+    if (parts.at(-1) === "OR") parts.pop();
     return parts.join(" ");
   }
   // plain: quote every token so Tantivy operators & keywords cannot be injected
   return trimmed
-    .split(/\s+/)
+    .split(WHITESPACE_SPLIT)
     .filter((t) => t.length > 0)
     .map(escapeParadeDbQuoted)
     .join(" AND ");
@@ -137,7 +136,7 @@ export function paradeDbFulltext(
       introspectIndex(row) {
         if (row.accessMethod !== "bm25") return undefined;
         // Distinguish ParadeDB (`key_field=...`) from Timescale `pg_textsearch`.
-        if (!row.indexDef || !/key_field\s*=/i.test(row.indexDef)) {
+        if (!(row.indexDef && KEY_FIELD_RE.test(row.indexDef))) {
           return undefined;
         }
         const indexedCols = row.columns.filter((c) => c !== keyField);

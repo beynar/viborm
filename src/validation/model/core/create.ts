@@ -505,10 +505,10 @@ export const getNestedScalarCreateWithOmittedRequiredKeys = <
     // Check if scalar has default or is optional
     const scalarState = state.scalars[key]!["~"].state;
     return !(
-    scalarState.hasDefault ||
-    scalarState.optional ||
-    scalarState.generated
-  );
+      scalarState.hasDefault ||
+      scalarState.optional ||
+      scalarState.generated
+    );
   }) as RequiredScalarCreateKeys<
     M,
     F,

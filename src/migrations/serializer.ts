@@ -29,12 +29,12 @@ import {
 import type { RelationSlot } from "../schema/relation";
 import { automaticForeignKeyIndexName } from "../schema/relation/helpers";
 import type { Scalar } from "../schema/scalars/base";
-import { nativeTypeFor } from "../schema/scalars/native-types";
 import { sqliteDateTimePhysicalForm } from "../schema/scalars/datetime/physical";
 import {
   describeDecimalProviderLimitRefusal,
   findDecimalProviderLimitRefusal,
 } from "../schema/scalars/decimal/provider-limits";
+import { nativeTypeFor } from "../schema/scalars/native-types";
 import { idDomainOf } from "../schema/validation/id-domains";
 import {
   foreignKeyOnDelete,
@@ -50,10 +50,7 @@ import { resolveSchemaOrThrow } from "../schema/validation/validator";
 import { heldField, viewFacts } from "../schema/view/facts";
 import type { MigrationDriver } from "./drivers";
 import { serializeGeneratedColumn } from "./generated-column";
-import {
-  RAW_INDEX_TEMPLATE_KEY,
-  resolveRawIndexTemplate,
-} from "./raw-index";
+import { RAW_INDEX_TEMPLATE_KEY, resolveRawIndexTemplate } from "./raw-index";
 import type {
   AutoViewStorage,
   ColumnDef,

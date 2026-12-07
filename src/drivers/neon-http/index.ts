@@ -9,7 +9,11 @@
  *   because Neon HTTP requires all queries to be submitted at once
  */
 
-import type { DatabaseAdapter } from "@adapters/database-adapter";
+import type {
+  DatabaseAdapter,
+  PgVectorOptions,
+} from "@adapters/database-adapter";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -37,8 +41,6 @@ import {
   unsupportedCallbackTransactionError,
 } from "../shared";
 import { refuseUnknownDriverConfigKeys } from "../shared/driver-options";
-import type { PgVectorOptions } from "@adapters/database-adapter";
-import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import type {
   BatchQuery,

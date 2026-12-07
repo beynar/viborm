@@ -240,24 +240,28 @@ export class SqlOperationContext {
       for (const stmt of applyStmts) {
         await this.driver._execute(stmt, context);
       }
-      let succeeded = false;
+      let response: QueryResult<Input> | undefined;
+      let readError: unknown;
+      let hasReadError = false;
       try {
-        const response = await this.driver._execute<Input>(statement, context);
-        succeeded = true;
-        return response;
-      } finally {
-        if (applyStmts.length > 0) {
-          for (const stmt of tuning.restoreStatements(current)) {
-            try {
-              await this.driver._execute(stmt, context);
-            } catch (restoreError) {
-              // If the read failed and left a PG transaction in aborted state
-              // (25P02), do not mask the original error with a restore error.
-              if (succeeded) throw restoreError;
-            }
+        response = await this.driver._execute<Input>(statement, context);
+      } catch (err) {
+        readError = err;
+        hasReadError = true;
+      }
+      if (applyStmts.length > 0) {
+        for (const stmt of tuning.restoreStatements(current)) {
+          try {
+            await this.driver._execute(stmt, context);
+          } catch (restoreError) {
+            // If the read failed and left a PG transaction in aborted state
+            // (25P02), do not mask the original error with a restore error.
+            if (!hasReadError) throw restoreError;
           }
         }
       }
+      if (hasReadError) throw readError;
+      return response!;
     }
     if (this.driver.supportsTransactions) {
       const applyStmts = tuning.applyStatements(plan);
@@ -293,7 +297,7 @@ export class SqlOperationContext {
         undefined,
         context
       );
-      const last = results[results.length - 1];
+      const last = results.at(-1);
       if (!last) {
         throw new TransactionError(
           `Driver '${this.driver.driverName}' omitted result for '${this.operation}'.`,
