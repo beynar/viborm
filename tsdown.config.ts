@@ -35,6 +35,10 @@ const runtime = {
       "./src/adapters/databases/postgres/fulltext/tsvector.ts",
     "postgres/lakebase":
       "./src/adapters/databases/postgres/fulltext/lakebase.ts",
+    "postgres/pg-textsearch":
+      "./src/adapters/databases/postgres/fulltext/pg-textsearch.ts",
+    "postgres/paradedb":
+      "./src/adapters/databases/postgres/fulltext/paradedb.ts",
     pglite: "./src/drivers/pglite/index.ts",
     "neon-http": "./src/drivers/neon-http/index.ts",
     "bun-sql": "./src/drivers/bun-sql/index.ts",

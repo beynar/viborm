@@ -27,14 +27,23 @@ interface ConsentedPlan {
   readonly resolutions: readonly PushResolution[];
 }
 
+export interface ParsedInstallExtensions {
+  readonly enabled: true;
+  readonly schema?: string | undefined;
+}
+
 export interface ParsedPlanningOptions {
   readonly forceReset: boolean;
   readonly skipValidation: boolean;
   readonly resolve: ResolveCallback | undefined;
   readonly dryRun: boolean;
+  readonly installExtensions?: ParsedInstallExtensions | undefined;
 }
 
-const PLAN_KEYS = ks("dryRun forceReset resolve skipValidation");
+const PLAN_KEYS = ks(
+  "dryRun forceReset installExtensions resolve skipValidation"
+);
+const INSTALL_EXTENSIONS_KEYS = ks("schema");
 const PUSH_KEYS = ["consent", ...PLAN_KEYS];
 const CONSENT_KEYS = ks("format mode planHash resolutions target validation");
 const TARGET_KEYS = ks("database dialect location namespace");
@@ -70,11 +79,42 @@ export function parseSnapshottedPlanningOptions(
     typeof candidate === "function"
       ? (change) => Reflect.apply(candidate, undefined, [change])
       : undefined;
+  let installExtensions: ParsedInstallExtensions | undefined;
+  const rawInstall = record.installExtensions;
+  if (rawInstall !== undefined) {
+    if (typeof rawInstall === "boolean") {
+      if (rawInstall) installExtensions = { enabled: true };
+    } else if (typeof rawInstall === "object" && rawInstall !== null) {
+      const obj = snapshotExactRecord(
+        rawInstall,
+        INSTALL_EXTENSIONS_KEYS,
+        "push options.installExtensions",
+        invalidOptions
+      );
+      if (
+        obj.schema !== undefined &&
+        (typeof obj.schema !== "string" || obj.schema.trim().length === 0)
+      ) {
+        invalidOptions(
+          "push options.installExtensions.schema must be a non-empty string"
+        );
+      }
+      installExtensions = {
+        enabled: true,
+        ...(typeof obj.schema === "string" ? { schema: obj.schema } : {}),
+      };
+    } else {
+      invalidOptions(
+        "push options.installExtensions must be a boolean or { schema?: string }"
+      );
+    }
+  }
   return {
     dryRun: dryRun || record.dryRun === true,
     forceReset: record.forceReset === true,
     skipValidation: record.skipValidation === true,
     resolve,
+    ...(installExtensions ? { installExtensions } : {}),
   };
 }
 

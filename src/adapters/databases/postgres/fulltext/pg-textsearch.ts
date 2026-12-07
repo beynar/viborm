@@ -1,0 +1,133 @@
+import { QueryError, VibORMErrorCode } from "@errors";
+import { type Sql, sql } from "@sql";
+import { createIdentifierQuoter } from "../../../../sql/identifiers";
+import type {
+  FulltextMatchContext,
+  FulltextSearchMode,
+} from "../../../database-adapter";
+import { assertPgTextConfig } from "./tsvector-helpers";
+import type { PostgresFulltextEngine } from "./types";
+
+const quoteIdent = createIdentifierQuoter('"');
+
+export interface PgTextSearchFulltextOptions {
+  readonly defaultLanguage?: string | undefined;
+  readonly k1?: number | undefined;
+  readonly b?: number | undefined;
+}
+
+const PG_TEXTSEARCH_INDEX_RE =
+  /USING\s+bm25\s*\(\s*"?([a-zA-Z_][a-zA-Z0-9_]*)"?\s*\)(?:[\s\S]*?text_config\s*=\s*'([^']+)')?/i;
+
+function formatBm25QueryText(query: string, mode: FulltextSearchMode): string {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return "";
+  if (mode === "phrase") {
+    return `"${trimmed.replace(/"/g, "")}"`;
+  }
+  return trimmed;
+}
+
+/**
+ * Timescale `pg_textsearch` BM25 full-text engine.
+ *
+ * Uses `USING bm25 ("<col>") WITH (text_config='<lang>')` and the `<@>`
+ * BM25 distance operator (negated in L7 so `_relevance` is always
+ * higher-is-better across all engines).
+ */
+export function pgTextSearchFulltext(
+  options?: PgTextSearchFulltextOptions
+): PostgresFulltextEngine {
+  const defaultLanguage = assertPgTextConfig(
+    options?.defaultLanguage ?? "english"
+  );
+  const k1 = options?.k1;
+  const b = options?.b;
+
+  const indexLiteral = (ctx: FulltextMatchContext, colName: string): string => {
+    const indexName = ctx.indexName ?? `${ctx.tableName}_${colName}_idx`;
+    return ctx.namespace
+      ? `${quoteIdent(ctx.namespace)}.${quoteIdent(indexName)}`
+      : quoteIdent(indexName);
+  };
+
+  return Object.freeze<PostgresFulltextEngine>({
+    engineId: "pg-textsearch",
+    requiredExtensions: [{ name: "pg_textsearch" }],
+    match(ctx: FulltextMatchContext): Sql {
+      if (ctx.columns.length !== 1) {
+        throw new QueryError(
+          "pg_textsearch BM25 search requires a single indexed column (use a .generated() column to combine fields).",
+          {
+            code: VibORMErrorCode.INVALID_INPUT,
+            meta: { columns: ctx.columns.map((c) => c.fieldName) },
+          }
+        );
+      }
+      const col = ctx.columns[0]!;
+      const q = formatBm25QueryText(ctx.query, ctx.mode);
+      const idx = indexLiteral(ctx, col.columnName);
+      return sql`((${col.column} <@> to_bm25query(${q}, ${idx})) < 0)`;
+    },
+    score(ctx: FulltextMatchContext) {
+      if (ctx.columns.length !== 1) {
+        throw new QueryError(
+          "pg_textsearch BM25 relevance scoring requires a single indexed column (use a .generated() column to combine fields).",
+          {
+            code: VibORMErrorCode.INVALID_INPUT,
+            meta: { columns: ctx.columns.map((c) => c.fieldName) },
+          }
+        );
+      }
+      const col = ctx.columns[0]!;
+      const q = formatBm25QueryText(ctx.query, ctx.mode);
+      const idx = indexLiteral(ctx, col.columnName);
+      const distance = sql`(${col.column} <@> to_bm25query(${q}, ${idx}))`;
+      // pg_textsearch `<@>` returns negative BM25 scores (more negative = better);
+      // negate once in L7 so `_relevance` is always higher-is-better.
+      return {
+        expr: sql`(-(${distance}))::double precision`,
+        direction: "desc" as const,
+        match: sql`(${distance} < 0)`,
+      };
+    },
+    migration: {
+      accessMethod: "bm25",
+      defaultLanguage,
+      requiredExtensions: [{ name: "pg_textsearch" }],
+      createIndex(ctx) {
+        if (ctx.columns.length !== 1) {
+          throw new QueryError(
+            `pg_textsearch BM25 index "${ctx.indexName}" supports a single column per index.`,
+            {
+              code: VibORMErrorCode.INVALID_INPUT,
+              meta: { indexName: ctx.indexName, columns: [...ctx.columns] },
+            }
+          );
+        }
+        const lang = assertPgTextConfig(ctx.language ?? defaultLanguage);
+        const indexName = ctx.quoteIdentifier(ctx.indexName);
+        const col = ctx.quoteIdentifier(ctx.columns[0]!);
+        const withParts = [`text_config=${ctx.escapeValue(lang)}`];
+        if (k1 !== undefined) withParts.push(`k1=${k1}`);
+        if (b !== undefined) withParts.push(`b=${b}`);
+        const whereClause = ctx.where ? ` WHERE ${ctx.where}` : "";
+        return `CREATE INDEX ${indexName} ON ${ctx.tableRef} USING bm25 (${col}) WITH (${withParts.join(", ")})${whereClause}`;
+      },
+      introspectIndex(row) {
+        if (row.accessMethod !== "bm25") return undefined;
+        if (!row.indexDef) return undefined;
+        const match = PG_TEXTSEARCH_INDEX_RE.exec(row.indexDef);
+        if (!match) {
+          return row.columns.length === 1
+            ? { columns: [...row.columns] }
+            : undefined;
+        }
+        return {
+          columns: [match[1]!],
+          ...(match[2] ? { language: match[2] } : {}),
+        };
+      },
+    },
+  });
+}

@@ -657,11 +657,8 @@ describe("SQLite3 DDL Generation", () => {
       );
     });
 
-    // Plan §10.6: `IndexType` now spells `fulltext`/`spatial` because MySQL's
-    // whole round trip already did. The per-dialect refusal is what keeps the
-    // widened union honest, and it is stated here rather than assumed.
-    it("refuses a fulltext index by name — SQLite has none", () => {
-      const op: DiffOperation = {
+    it("generates FTS5 virtual table + sync triggers for fulltext and refuses unsupported types (gin) by name", () => {
+      const ftsOp: DiffOperation = {
         type: "createIndex",
         tableName: "posts",
         index: {
@@ -671,9 +668,24 @@ describe("SQLite3 DDL Generation", () => {
           type: "fulltext",
         },
       };
+      const ftsDdl = generateDDL(ftsOp);
+      expect(ftsDdl).toContain(
+        'CREATE VIRTUAL TABLE "__viborm_fts_idx_posts_body" USING fts5("body"'
+      );
+      expect(ftsDdl).toContain("AFTER INSERT ON");
 
-      expect(() => generateDDL(op)).toThrow(
-        'Index "idx_posts_body" uses unsupported index type "fulltext". Supported types for sqlite: btree'
+      const ginOp: DiffOperation = {
+        type: "createIndex",
+        tableName: "posts",
+        index: {
+          name: "idx_posts_tags",
+          columns: ["tags"],
+          unique: false,
+          type: "gin",
+        },
+      };
+      expect(() => generateDDL(ginOp)).toThrow(
+        'Index "idx_posts_tags" uses unsupported index type "gin". Supported types for sqlite: btree, fulltext'
       );
     });
 

@@ -139,9 +139,7 @@ export type RequiredScalarKeys<T extends ModelShape> = {
   [K in keyof T]: T[K] extends Scalar
     ? T[K]["~"]["state"]["optional"] extends true
       ? never
-      : T[K]["~"]["state"]["generated"] extends true
-        ? never
-        : ToString<K>
+      : ToString<K>
     : never;
 }[keyof T];
 

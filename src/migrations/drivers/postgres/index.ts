@@ -101,6 +101,7 @@ import {
   POSTGRES_MANAGED_TABLE_NAMES_QUERY,
 } from "./introspect";
 import {
+  ensurePostgresExtensions,
   NEKI,
   PG_CAPABILITIES,
   pgAdoptionHazards,
@@ -111,6 +112,7 @@ import {
   pgProvesLockFlag,
   pgQualify,
   pgRequireNamespace,
+  readInstalledPostgresExtensions,
   serverIsNeki,
 } from "./runtime";
 import { getPostgresType } from "./type-mapping";
@@ -703,6 +705,20 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       program,
       splits
     );
+  }
+
+  override readInstalledExtensions(
+    executeRaw: RawExecutor
+  ): Promise<ReadonlyMap<string, string>> {
+    return readInstalledPostgresExtensions(executeRaw);
+  }
+
+  override installRequiredExtensions(
+    executeRaw: RawExecutor,
+    snapshots: readonly SchemaSnapshot[],
+    options?: { readonly schema?: string | undefined }
+  ): Promise<readonly string[]> {
+    return ensurePostgresExtensions(this, executeRaw, snapshots, options);
   }
 
   override proveNamespaceExists(executeRaw: RawExecutor): Promise<void> {

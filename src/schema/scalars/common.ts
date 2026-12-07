@@ -333,10 +333,15 @@ export interface ScalarState<T extends ScalarType = ScalarType> {
   enumName?: string | undefined;
   /** Schema-level omission mode declared via `.omit("always" | "default")`. */
   omit?: OmitMode | undefined;
-  /** Whether this column is a database-generated column (`.generated(...)`). */
-  generated?: boolean | undefined;
-  /** Generated column declaration (expression template + storage mode). */
-  generatedSpec?: GeneratedColumnSpec | undefined;
+  /** Database-generated column marker/spec (set via `.generated(...)`). */
+  generated?: boolean | GeneratedColumnSpec | undefined;
+}
+
+export interface GeneratedStateUpdate {
+  readonly generated: true;
+  readonly hasDefault: false;
+  readonly default: undefined;
+  readonly optional: true;
 }
 
 // =============================================================================
@@ -532,7 +537,7 @@ abstract class ScalarChain {
   }
   abstract rebase(state: ScalarState): VibSchema;
   nullable() {
-    const generated = this.state.generated === true;
+    const generated = Boolean(this.state.generated);
     return next(
       this,
       {
@@ -583,10 +588,10 @@ abstract class ScalarChain {
       );
     }
     return next(this, {
-      generated: true,
-      generatedSpec: normalizeGeneratedSpec(expression, options),
+      generated: normalizeGeneratedSpec(expression, options),
       hasDefault: false,
       default: undefined,
+      optional: true,
     });
   }
   get ["~"]() {

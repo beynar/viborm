@@ -2359,39 +2359,43 @@ type GroupByMembersGuard<
     : unknown
   : unknown;
 
+type ScoringSelectKeys = "_relevance" | "_score" | "_distance";
+
 type ScoringSelectGuard<O extends Operations, Arg> = "select" extends keyof Arg
-  ? ("_relevance" extends keyof NonNullable<Arg["select"]>
-      ? [ValueAt<NonNullable<Arg["select"]>, "_relevance">] extends [true]
-        ? O extends "findMany" | "findFirst"
-          ? Arg extends {
-              readonly orderBy:
-                | { readonly _relevance: object }
-                | { readonly _rank: object }
-                | readonly unknown[];
-            }
-            ? unknown
-            : { readonly select?: { readonly _relevance?: never } }
-          : { readonly select?: { readonly _relevance?: never } }
-        : unknown
-      : unknown) &
-      ("_score" extends keyof NonNullable<Arg["select"]>
-        ? [ValueAt<NonNullable<Arg["select"]>, "_score">] extends [true]
+  ? Extract<keyof NonNullable<Arg["select"]>, ScoringSelectKeys> extends never
+    ? unknown
+    : ("_relevance" extends keyof NonNullable<Arg["select"]>
+        ? [ValueAt<NonNullable<Arg["select"]>, "_relevance">] extends [true]
           ? O extends "findMany" | "findFirst"
-            ? Arg extends { readonly orderBy: { readonly _rank: object } }
+            ? Arg extends {
+                readonly orderBy:
+                  | { readonly _relevance: object }
+                  | { readonly _rank: object }
+                  | readonly unknown[];
+              }
               ? unknown
-              : { readonly select?: { readonly _score?: never } }
-            : { readonly select?: { readonly _score?: never } }
+              : { readonly select?: { readonly _relevance?: never } }
+            : { readonly select?: { readonly _relevance?: never } }
           : unknown
         : unknown) &
-      ("_distance" extends keyof NonNullable<Arg["select"]>
-        ? [ValueAt<NonNullable<Arg["select"]>, "_distance">] extends [true]
-          ? O extends "findMany" | "findFirst"
-            ? Arg extends { readonly orderBy: object }
-              ? unknown
+        ("_score" extends keyof NonNullable<Arg["select"]>
+          ? [ValueAt<NonNullable<Arg["select"]>, "_score">] extends [true]
+            ? O extends "findMany" | "findFirst"
+              ? Arg extends { readonly orderBy: { readonly _rank: object } }
+                ? unknown
+                : { readonly select?: { readonly _score?: never } }
+              : { readonly select?: { readonly _score?: never } }
+            : unknown
+          : unknown) &
+        ("_distance" extends keyof NonNullable<Arg["select"]>
+          ? [ValueAt<NonNullable<Arg["select"]>, "_distance">] extends [true]
+            ? O extends "findMany" | "findFirst"
+              ? Arg extends { readonly orderBy: object }
+                ? unknown
+                : { readonly select?: { readonly _distance?: never } }
               : { readonly select?: { readonly _distance?: never } }
-            : { readonly select?: { readonly _distance?: never } }
-          : unknown
-        : unknown)
+            : unknown
+          : unknown)
   : unknown;
 
 export type NoExtraOperationKeys<

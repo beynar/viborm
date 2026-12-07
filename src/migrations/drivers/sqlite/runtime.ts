@@ -16,6 +16,7 @@ import {
   readSqliteIdentifier,
   skipSqlNonStructuralRegion,
 } from "../../../adapters/databases/sqlite/storage/sql-lexing";
+import { isSqliteFts5TriggerName } from "../../../adapters/databases/sqlite/storage/fts5";
 import type { AnyDriver } from "../../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
 import {
@@ -134,6 +135,13 @@ export function lostSqliteDependents(
       const table = formerNames.get(rebuilt.toLowerCase()) ?? rebuilt;
       const spellings = [rebuilt.toLowerCase(), table.toLowerCase()];
       for (const [dependentKey, dependent] of dependents) {
+        if (
+          dependent.type === "trigger" &&
+          isSqliteFts5TriggerName(dependent.name)
+        ) {
+          dependents.delete(dependentKey);
+          continue;
+        }
         const sql = dependent.sql ?? "";
         if (!spellings.some((s) => sqlNamesTable(sql, dependent.name, s)))
           continue;
@@ -157,7 +165,7 @@ export function lostSqliteDependents(
 export const SQLITE_CAPABILITIES: MigrationCapabilities = {
   supportsNativeEnums: false,
   supportsAddEnumValueInTransaction: true,
-  supportsIndexTypes: ["btree"],
+  supportsIndexTypes: ["btree", "fulltext"],
   supportsNativeArrays: false,
   supportsAddForeignKeyViaAlter: false,
   introspectionReadsConstraintNames: false,

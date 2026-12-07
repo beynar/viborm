@@ -138,6 +138,7 @@ export class EnumScalar<
           readonly generated: true;
           readonly hasDefault: false;
           readonly default: undefined;
+          readonly optional: true;
         }
       >
     >;

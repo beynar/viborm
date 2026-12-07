@@ -13,6 +13,7 @@ import {
   rebaseOpts,
   type GeneratedExpressionInput,
   type GeneratedOptions,
+  type GeneratedStateUpdate,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -158,26 +159,12 @@ export class DateTimeScalar<
   >;
   declare readonly omit: <const M extends OmitMode>(
     mode: M
-  ) => DateTimeScalar<
-    UpdateState<
-      State,
-      {
-        readonly omit: M;
-      }
-    >
-  >;
+  ) => DateTimeScalar<Omit<State, "omit"> & { readonly omit: M }>;
   declare readonly generated: (
     expression: GeneratedExpressionInput,
     options?: GeneratedOptions
   ) => DateTimeScalar<
-    UpdateState<
-      State,
-      {
-        readonly generated: true;
-        readonly hasDefault: false;
-        readonly default: undefined;
-      }
-    >
+    Omit<State, keyof GeneratedStateUpdate> & GeneratedStateUpdate
   >;
   declare readonly now: () => DateTimeScalar<
     UpdateState<

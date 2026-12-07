@@ -474,7 +474,10 @@ export function serializeResolvedModels(
     }
 
     let generated: ColumnDef["generated"];
-    if (scalarState.generated && scalarState.generatedSpec) {
+    if (
+      typeof scalarState.generated === "object" &&
+      scalarState.generated !== null
+    ) {
       const fieldToColumn = new Map<string, string>();
       const generatedFields = new Set<string>();
       for (const [k, s] of Object.entries<Scalar>(model["~"].state.scalars)) {
@@ -482,7 +485,7 @@ export function serializeResolvedModels(
         if (s["~"].state.generated) generatedFields.add(k);
       }
       generated = serializeGeneratedColumn(
-        scalarState.generatedSpec,
+        scalarState.generated,
         migrationDriver.dialect,
         fieldName,
         fieldToColumn,

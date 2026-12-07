@@ -9,6 +9,7 @@ import {
   rebaseOpts,
   type GeneratedExpressionInput,
   type GeneratedOptions,
+  type GeneratedStateUpdate,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -151,26 +152,12 @@ export class NumberScalar<
   >;
   declare readonly omit: <const M extends OmitMode>(
     mode: M
-  ) => NumberScalar<
-    UpdateState<
-      State,
-      {
-        readonly omit: M;
-      }
-    >
-  >;
+  ) => NumberScalar<Omit<State, "omit"> & { readonly omit: M }>;
   declare readonly generated: (
     expression: GeneratedExpressionInput,
     options?: GeneratedOptions
   ) => NumberScalar<
-    UpdateState<
-      State,
-      {
-        readonly generated: true;
-        readonly hasDefault: false;
-        readonly default: undefined;
-      }
-    >
+    Omit<State, keyof GeneratedStateUpdate> & GeneratedStateUpdate
   >;
   declare readonly ["~"]: {
     state: State;

@@ -235,7 +235,7 @@ export class SqlOperationContext {
         tuning.readCurrent(),
         context
       );
-      const current = (currentRes.rows[0] ?? {}) as Record<string, unknown>;
+      const current = currentRes.rows[0] ?? {};
       const applyStmts = tuning.applyStatements(plan, current);
       for (const stmt of applyStmts) {
         await this.driver._execute(stmt, context);
@@ -255,7 +255,7 @@ export class SqlOperationContext {
             tuning.readCurrent(),
             context
           );
-          const current = (currentRes.rows[0] ?? {}) as Record<string, unknown>;
+          const current = currentRes.rows[0] ?? {};
           for (const stmt of tuning.applyStatements(plan, current)) {
             await tx._execute(stmt, context);
           }

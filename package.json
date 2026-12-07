@@ -69,6 +69,16 @@
       "import": "./dist/postgres/lakebase.mjs",
       "default": "./dist/postgres/lakebase.mjs"
     },
+    "./postgres/pg-textsearch": {
+      "types": "./dist/postgres/pg-textsearch.d.mts",
+      "import": "./dist/postgres/pg-textsearch.mjs",
+      "default": "./dist/postgres/pg-textsearch.mjs"
+    },
+    "./postgres/paradedb": {
+      "types": "./dist/postgres/paradedb.d.mts",
+      "import": "./dist/postgres/paradedb.mjs",
+      "default": "./dist/postgres/paradedb.mjs"
+    },
     "./pglite": {
       "types": "./dist/pglite.d.mts",
       "import": "./dist/pglite.mjs",

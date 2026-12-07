@@ -10,6 +10,7 @@ import {
   rebaseOpts,
   type GeneratedExpressionInput,
   type GeneratedOptions,
+  type GeneratedStateUpdate,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -154,26 +155,12 @@ export class IntScalar<
   >;
   declare readonly omit: <const M extends OmitMode>(
     mode: M
-  ) => IntScalar<
-    UpdateState<
-      State,
-      {
-        readonly omit: M;
-      }
-    >
-  >;
+  ) => IntScalar<Omit<State, "omit"> & { readonly omit: M }>;
   declare readonly generated: (
     expression: GeneratedExpressionInput,
     options?: GeneratedOptions
   ) => IntScalar<
-    UpdateState<
-      State,
-      {
-        readonly generated: true;
-        readonly hasDefault: false;
-        readonly default: undefined;
-      }
-    >
+    Omit<State, keyof GeneratedStateUpdate> & GeneratedStateUpdate
   >;
   declare readonly ["~"]: {
     state: State;

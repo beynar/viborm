@@ -132,16 +132,11 @@ export interface IndexOptions {
   language?: string;
 }
 
-type OrdinaryIndexOptions = Pick<IndexOptions, "name" | "unique" | "where"> & {
-  type?: Exclude<IndexType, "spatial" | "vector" | "fulltext">;
-};
-
-export type FulltextIndexOptions = {
-  name?: string;
-  type: "fulltext";
-  language?: string;
-  unique?: never;
-  where?: string;
+type OrdinaryIndexOptions = Pick<
+  IndexOptions,
+  "name" | "unique" | "where" | "language"
+> & {
+  type?: Exclude<IndexType, "spatial" | "vector">;
 };
 
 type GeoPointSpatialIndexOptions = {
@@ -570,11 +565,18 @@ export class Model<State extends ModelState> {
     >[KState];
   }>;
   index<
-    const Key extends NonNullablePointScalarKeys<State["scalars"]>,
-    const O extends GeoPointSpatialIndexOptions,
+    const O extends GeoPointSpatialIndexOptions | VectorIndexOptions,
+    const Key extends O extends { readonly type: "vector" }
+      ? VectorScalarKeys<State["scalars"]>
+      : NonNullablePointScalarKeys<State["scalars"]>,
   >(
     fields: [Key],
-    options: ExactOptions<O, GeoPointSpatialIndexOptions>
+    options: ExactOptions<
+      O,
+      O extends { readonly type: "vector" }
+        ? VectorIndexOptions
+        : GeoPointSpatialIndexOptions
+    >
   ): Model<{
     [KState in keyof UpdateState<
       State,
@@ -582,36 +584,6 @@ export class Model<State extends ModelState> {
     >]: UpdateState<
       State,
       { indexes: UpdateIndexDefinition<State, { fields: [Key]; options: O }> }
-    >[KState];
-  }>;
-  index<
-    const Key extends VectorScalarKeys<State["scalars"]>,
-    const O extends VectorIndexOptions,
-  >(
-    fields: [Key],
-    options: ExactOptions<O, VectorIndexOptions>
-  ): Model<{
-    [KState in keyof UpdateState<
-      State,
-      { indexes: UpdateIndexDefinition<State, { fields: [Key]; options: O }> }
-    >]: UpdateState<
-      State,
-      { indexes: UpdateIndexDefinition<State, { fields: [Key]; options: O }> }
-    >[KState];
-  }>;
-  index<
-    const Keys extends PortableKeyScalarKeys<State["scalars"]>[],
-    const O extends FulltextIndexOptions,
-  >(
-    fields: Keys,
-    options: ExactOptions<O, FulltextIndexOptions>
-  ): Model<{
-    [KState in keyof UpdateState<
-      State,
-      { indexes: UpdateIndexDefinition<State, { fields: Keys; options: O }> }
-    >]: UpdateState<
-      State,
-      { indexes: UpdateIndexDefinition<State, { fields: Keys; options: O }> }
     >[KState];
   }>;
   index(fields: string[], options: IndexOptions = {}): Model<any> {

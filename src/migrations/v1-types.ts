@@ -425,10 +425,20 @@ export interface LedgerEventV1 {
   readonly failure: string | null;
 }
 
+export interface InstallExtensionsOption {
+  readonly schema?: string;
+}
+
 export interface PushPlanningOptions {
   readonly forceReset?: boolean;
   readonly skipValidation?: boolean;
   readonly resolve?: ResolveCallback;
+  /**
+   * Opt-in extension installation on PostgreSQL before schema DDL runs.
+   * Emits `CREATE EXTENSION IF NOT EXISTS "<ext>" SCHEMA "<schema>"` (never
+   * drops extensions) in its own committed statement prior to schema DDL.
+   */
+  readonly installExtensions?: boolean | InstallExtensionsOption;
 }
 
 export type PushTargetIdentity =
@@ -485,7 +495,8 @@ export type PushOptionKey =
   | "skipValidation"
   | "resolve"
   | "dryRun"
-  | "consent";
+  | "consent"
+  | "installExtensions";
 
 export type ExactPushOptions<O> = O &
   Record<Exclude<keyof O & string, PushOptionKey>, never>;

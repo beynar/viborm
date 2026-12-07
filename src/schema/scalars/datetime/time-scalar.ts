@@ -13,6 +13,7 @@ import {
   rebaseOpts,
   type GeneratedExpressionInput,
   type GeneratedOptions,
+  type GeneratedStateUpdate,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -172,16 +173,7 @@ export class TimeScalar<
   declare readonly generated: (
     expression: GeneratedExpressionInput,
     options?: GeneratedOptions
-  ) => TimeScalar<
-    UpdateState<
-      State,
-      {
-        readonly generated: true;
-        readonly hasDefault: false;
-        readonly default: undefined;
-      }
-    >
-  >;
+  ) => TimeScalar<UpdateState<State, GeneratedStateUpdate>>;
   declare readonly now: () => TimeScalar<
     UpdateState<
       State,

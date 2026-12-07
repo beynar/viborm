@@ -4,46 +4,46 @@
   "fixtures": {
     "50": {
       "base": {
-        "instantiations": 79067,
-        "types": 18152
+        "instantiations": 81994,
+        "types": 18631
       },
       "deep": {
-        "instantiations": 191802,
-        "types": 28870
+        "instantiations": 198005,
+        "types": 30052
       },
       "filter": {
-        "instantiations": 191487,
-        "types": 30746
+        "instantiations": 196477,
+        "types": 31884
       },
       "create": {
-        "instantiations": 221171,
-        "types": 31963
+        "instantiations": 230388,
+        "types": 33353
       },
       "extended": {
-        "instantiations": 649244,
-        "types": 120607
+        "instantiations": 641214,
+        "types": 121959
       }
     },
     "100": {
       "base": {
-        "instantiations": 145656,
-        "types": 31128
+        "instantiations": 148583,
+        "types": 31607
       },
       "deep": {
-        "instantiations": 314841,
-        "types": 44746
+        "instantiations": 321044,
+        "types": 45928
       },
       "filter": {
-        "instantiations": 313876,
-        "types": 46622
+        "instantiations": 318866,
+        "types": 47760
       },
       "create": {
-        "instantiations": 349410,
-        "types": 47839
+        "instantiations": 360427,
+        "types": 49229
       },
       "extended": {
-        "instantiations": 899335,
-        "types": 143050
+        "instantiations": 875732,
+        "types": 142540
       }
     }
   }

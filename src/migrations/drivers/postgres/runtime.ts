@@ -333,6 +333,112 @@ const PG_BUILTIN_ACCESS_METHODS: ReadonlySet<string> = new Set([
   "brin",
 ]);
 
+/**
+ * Opt-in PostgreSQL extension installation prior to schema DDL.
+ *
+ * Installs missing required extensions via
+ * `CREATE EXTENSION IF NOT EXISTS "<ext>" SCHEMA "<targetSchema>"`
+ * in individual committed statements (Neki `NK316` commit boundary safe),
+ * refusing unavailable extensions or missing privileges before any schema DDL
+ * effect. Never emits `DROP EXTENSION`.
+ */
+export async function ensurePostgresExtensions(
+  driver: RuntimeMigrationDriver,
+  executeRaw: RawExecutor,
+  snapshots: readonly SchemaSnapshot[],
+  options?: { readonly schema?: string | undefined }
+): Promise<readonly string[]> {
+  const required = new Map<string, string>();
+  const addReq = (name: string, source: string) => {
+    if (!required.has(name)) required.set(name, source);
+  };
+  for (const snapshot of snapshots) {
+    if (snapshotUsesGeoPoint(snapshot)) {
+      addReq("postgis", "GeoPoint column");
+    }
+    for (const table of snapshot.tables) {
+      for (const column of table.columns) {
+        if (VECTOR_TYPE_TOKEN.test(column.type)) {
+          addReq("vector", `Vector column "${table.name}.${column.name}"`);
+        }
+      }
+      for (const index of table.indexes) {
+        if (index.type === "vector" && index.vector) {
+          addReq("vector", `Vector index "${table.name}.${index.name}"`);
+        } else if (index.type === "fulltext") {
+          const ft = driver.executionDriver?.adapter.fulltext as
+            | PostgresFulltextEngine
+            | undefined;
+          for (const req of ft?.migration.requiredExtensions ?? []) {
+            addReq(req.name, `Fulltext index "${table.name}.${index.name}"`);
+          }
+        } else if (index.raw?.requires) {
+          for (const spec of index.raw.requires) {
+            const parsed = parseExtensionRequirement(
+              spec,
+              `Raw index "${table.name}.${index.name}"`
+            );
+            addReq(parsed.name, `Raw index "${table.name}.${index.name}"`);
+          }
+        }
+      }
+    }
+  }
+  if (required.size === 0) return [];
+
+  const installed = await readInstalledPostgresExtensions(executeRaw);
+  const missing = [...required.entries()].filter(
+    ([name]) => !installed.has(name)
+  );
+  if (missing.length === 0) return [];
+
+  const availRes = await executeRaw<{ name: string }>(
+    "SELECT name FROM pg_catalog.pg_available_extensions WHERE name = ANY($1::text[])",
+    [arrayLiteralText(missing.map(([name]) => name))]
+  );
+  const available = new Set(availRes.rows.map((r) => r.name));
+  for (const [name, source] of missing) {
+    if (!available.has(name)) {
+      throw new MigrationError(
+        `Cannot install PostgreSQL extension "${name}" required by ${source}: extension is not available on this server.`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE,
+        {
+          meta: {
+            dialect: driver.dialect,
+            extension: name,
+            feature: name,
+          },
+        }
+      );
+    }
+  }
+
+  const targetSchema = options?.schema ?? pgRequireNamespace(driver);
+  const created: string[] = [];
+  for (const [name, source] of missing) {
+    try {
+      await executeRaw(
+        `CREATE EXTENSION IF NOT EXISTS ${driver.escapeIdentifier(name)} SCHEMA ${driver.escapeIdentifier(targetSchema)}`
+      );
+      created.push(name);
+    } catch (error) {
+      throw new MigrationError(
+        `Failed to install PostgreSQL extension "${name}" (schema "${targetSchema}") required by ${source}: ${error instanceof Error ? error.message : String(error)}`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE,
+        {
+          cause: error instanceof Error ? error : undefined,
+          meta: {
+            dialect: driver.dialect,
+            extension: name,
+            schema: targetSchema,
+          },
+        }
+      );
+    }
+  }
+  return created;
+}
+
 async function pgPreflightRawIndexRequirements(
   driver: RuntimeMigrationDriver,
   executeRaw: RawExecutor,
@@ -740,6 +846,20 @@ export class PostgresRuntimeMigrationDriver extends RuntimeMigrationDriver {
       program,
       splits
     );
+  }
+
+  override readInstalledExtensions(
+    executeRaw: RawExecutor
+  ): Promise<ReadonlyMap<string, string>> {
+    return readInstalledPostgresExtensions(executeRaw);
+  }
+
+  override installRequiredExtensions(
+    executeRaw: RawExecutor,
+    snapshots: readonly SchemaSnapshot[],
+    options?: { readonly schema?: string | undefined }
+  ): Promise<readonly string[]> {
+    return ensurePostgresExtensions(this, executeRaw, snapshots, options);
   }
 
   override proveNamespaceExists(executeRaw: RawExecutor): Promise<void> {

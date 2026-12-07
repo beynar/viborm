@@ -21,7 +21,6 @@ import type {
   DDLContext,
   MigrationDriver,
 } from "./drivers";
-import { readInstalledPostgresExtensions } from "./drivers/postgres/runtime";
 import { emptyManagedSnapshot } from "./empty-snapshot";
 import { domainHash, HASH_DOMAIN, type Sha256 } from "./identity";
 import {
@@ -119,11 +118,12 @@ export async function buildPushPlan(
   const controller = resolutionController(resolutionSource);
   const executeRaw = <T>(sql: string, params?: unknown[]) =>
     producer._executeRaw<T>(sql, params);
-  const installedExtensions =
-    command.target.dialect === "postgresql" &&
-    schemaHasConditionalRawIndexes(client.$schema, command.target.dialect)
-      ? await readInstalledPostgresExtensions(executeRaw)
-      : undefined;
+  const installedExtensions = schemaHasConditionalRawIndexes(
+    client.$schema,
+    command.target.dialect
+  )
+    ? await command.readInstalledExtensions(executeRaw)
+    : undefined;
   const plannerOptions: PlannerPushOptions = {
     skipValidation: options.skipValidation,
     resolve: controller.callback,
@@ -136,6 +136,13 @@ export async function buildPushPlan(
     relations,
     installedExtensions
   );
+  if (!options.dryRun && options.installExtensions?.enabled) {
+    await command.installRequiredExtensions(
+      executeRaw,
+      [desired],
+      options.installExtensions
+    );
+  }
   // The declared views wait for the live tables: a table this push manages
   // is its to replace by a view of the same name, which only the managed
   // snapshot says (below).

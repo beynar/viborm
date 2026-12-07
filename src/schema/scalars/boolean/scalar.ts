@@ -11,6 +11,7 @@ import {
   listScalarChain,
   type GeneratedExpressionInput,
   type GeneratedOptions,
+  type GeneratedStateUpdate,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -107,26 +108,12 @@ export class BooleanScalar<
   >;
   declare readonly omit: <const M extends OmitMode>(
     mode: M
-  ) => BooleanScalar<
-    UpdateState<
-      State,
-      {
-        readonly omit: M;
-      }
-    >
-  >;
+  ) => BooleanScalar<Omit<State, "omit"> & { readonly omit: M }>;
   declare readonly generated: (
     expression: GeneratedExpressionInput,
     options?: GeneratedOptions
   ) => BooleanScalar<
-    UpdateState<
-      State,
-      {
-        readonly generated: true;
-        readonly hasDefault: false;
-        readonly default: undefined;
-      }
-    >
+    Omit<State, keyof GeneratedStateUpdate> & GeneratedStateUpdate
   >;
   declare readonly ["~"]: {
     state: State;

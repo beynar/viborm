@@ -19,6 +19,7 @@ import {
   refuseListGenerator,
   type GeneratedExpressionInput,
   type GeneratedOptions,
+  type GeneratedStateUpdate,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -240,26 +241,12 @@ export class StringScalar<
   >;
   declare readonly omit: <const M extends OmitMode>(
     mode: M
-  ) => StringScalar<
-    UpdateState<
-      State,
-      {
-        readonly omit: M;
-      }
-    >
-  >;
+  ) => StringScalar<Omit<State, "omit"> & { readonly omit: M }>;
   declare readonly generated: (
     expression: GeneratedExpressionInput,
     options?: GeneratedOptions
   ) => StringScalar<
-    UpdateState<
-      State,
-      {
-        readonly generated: true;
-        readonly hasDefault: false;
-        readonly default: undefined;
-      }
-    >
+    Omit<State, keyof GeneratedStateUpdate> & GeneratedStateUpdate
   >;
   declare readonly ["~"]: {
     state: State;

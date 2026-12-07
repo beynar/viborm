@@ -217,6 +217,7 @@ export class DecimalScalar<
           readonly generated: true;
           readonly hasDefault: false;
           readonly default: undefined;
+          readonly optional: true;
         }
       >
     >;

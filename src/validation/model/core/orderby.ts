@@ -216,10 +216,10 @@ export interface RelevanceOrderInput<Field extends string = string> {
 }
 
 type SearchableStringScalarKeys<M extends AnyModel> = {
-  [K in keyof ModelScalars<M>]: ScalarStateOf<
-    ModelScalars<M>[K]
-  >["type"] extends "string"
-    ? ScalarStateOf<ModelScalars<M>[K]>["array"] extends true
+  [K in keyof ModelScalars<M>]: ModelScalars<M>[K] extends {
+    "~": { state: { type: "string" } };
+  }
+    ? ModelScalars<M>[K] extends { "~": { state: { array: true } } }
       ? never
       : K & string
     : never;
@@ -237,41 +237,49 @@ export interface RankOrderInput<Arm = Record<string, unknown>> {
   readonly weights?: readonly number[] | undefined;
 }
 
-type RankArmInput<M extends AnyModel> = Partial<
-  {
-    readonly [K in NonVectorScalarKeys<M>]:
-      | "asc"
-      | "desc"
-      | {
-          readonly sort: "asc" | "desc";
-          readonly nulls?: "first" | "last" | undefined;
-        };
-  } & {
-    readonly [K in VectorScalarKeys<M>]:
-      | "asc"
-      | "desc"
-      | {
-          readonly _distance: {
-            readonly to: readonly number[];
-            readonly metric: "l2" | "cosine" | "ip";
-            readonly sort?: "asc" | "desc" | undefined;
-            readonly approximate?: boolean | undefined;
-          };
-        };
-  } & {
-    readonly [K in PointScalarKeys<M>]: {
+type RankArmSort =
+  | "asc"
+  | "desc"
+  | {
+      readonly sort: "asc" | "desc";
+      readonly nulls?: "first" | "last" | undefined;
+    };
+
+type RankArmVector =
+  | "asc"
+  | "desc"
+  | {
       readonly _distance: {
-        readonly to: {
-          readonly longitude: number;
-          readonly latitude: number;
-        };
+        readonly to: readonly number[];
+        readonly metric: "l2" | "cosine" | "ip";
         readonly sort?: "asc" | "desc" | undefined;
+        readonly approximate?: boolean | undefined;
       };
     };
-  } & {
-    readonly _relevance: RelevanceOrderInput<SearchableStringScalarKeys<M>>;
-  }
->;
+
+type RankArmPoint = {
+  readonly _distance: {
+    readonly to: {
+      readonly longitude: number;
+      readonly latitude: number;
+    };
+    readonly sort?: "asc" | "desc" | undefined;
+  };
+};
+
+type RankArmEntry<F> = F extends { "~": { state: { type: infer T } } }
+  ? T extends "vector"
+    ? RankArmVector
+    : T extends "point"
+      ? RankArmPoint
+      : RankArmSort
+  : RankArmSort;
+
+type RankArmInput<M extends AnyModel> = {
+  readonly [K in keyof ModelScalars<M>]?: RankArmEntry<ModelScalars<M>[K]>;
+} & {
+  readonly _relevance?: RelevanceOrderInput<SearchableStringScalarKeys<M>>;
+};
 
 export type RankOrderSchema<M extends AnyModel> = VibSchema<
   RankOrderInput<RankArmInput<M>>,

@@ -109,6 +109,22 @@ export abstract class RuntimeMigrationDriver {
     return false;
   }
 
+  /** Reads installed dialect extensions (e.g. PG `pg_extension`), when supported. */
+  async readInstalledExtensions(
+    _executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
+  ): Promise<ReadonlyMap<string, string> | undefined> {
+    return undefined;
+  }
+
+  /** Installs opt-in required extensions prior to schema DDL, when supported. */
+  async installRequiredExtensions(
+    _executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>,
+    _snapshots: readonly SchemaSnapshot[],
+    _options?: { readonly schema?: string | undefined }
+  ): Promise<readonly string[]> {
+    return [];
+  }
+
   /**
    * Live features on `tables` that VibORM snapshots do not represent, refusing
    * adoption before any effect.

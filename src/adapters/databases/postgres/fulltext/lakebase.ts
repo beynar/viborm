@@ -2,7 +2,11 @@ import { QueryError, VibORMErrorCode } from "@errors";
 import { type Sql, sql } from "@sql";
 import { createIdentifierQuoter } from "../../../../sql/identifiers";
 import type { FulltextMatchContext } from "../../../database-adapter";
-import { assertPgTextConfig, pgColumnTsVector, pgTsQuery } from "./tsvector";
+import {
+  assertPgTextConfig,
+  pgColumnTsVector,
+  pgTsQuery,
+} from "./tsvector-helpers";
 import type { PostgresFulltextEngine } from "./types";
 
 const quoteIdent = createIdentifierQuoter('"');

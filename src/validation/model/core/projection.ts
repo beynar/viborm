@@ -73,17 +73,22 @@ export type StateAlwaysOmittedKeys<S extends ModelState> =
   | ScalarAlwaysOmittedKeys<S["scalars"]>;
 
 /** Layer 2 soft-default-omitted keys from a model state (excluding any Layer 1 keys). */
-export type StateDefaultOmittedKeys<S extends ModelState> = Exclude<
-  ModelDefaultOmittedKeys<S["omit"]> | ScalarDefaultOmittedKeys<S["scalars"]>,
-  StateAlwaysOmittedKeys<S>
->;
+export type StateDefaultOmittedKeys<S extends ModelState> = (
+  | ModelDefaultOmittedKeys<S["omit"]>
+  | ScalarDefaultOmittedKeys<S["scalars"]>
+) extends infer D
+  ? [D] extends [never]
+    ? never
+    : Exclude<D & string, StateAlwaysOmittedKeys<S>>
+  : never;
 
 /** Layer 2 schema default-omit record for a model state, or `undefined` when none. */
-export type StateDefaultOmit<S extends ModelState> = [
-  StateDefaultOmittedKeys<S>,
-] extends [never]
-  ? undefined
-  : { readonly [K in StateDefaultOmittedKeys<S>]: true };
+export type StateDefaultOmit<S extends ModelState> =
+  StateDefaultOmittedKeys<S> extends infer D
+    ? [D] extends [never]
+      ? undefined
+      : { readonly [K in D & string]: true }
+    : undefined;
 
 /**
  * The keys a model hides for good (Layer 1: `model.omit({ f: true | "always" })`

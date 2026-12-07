@@ -9,6 +9,7 @@ import {
   refuseBuilder,
   type GeneratedExpressionInput,
   type GeneratedOptions,
+  type GeneratedStateUpdate,
   type OmitMode,
   type ScalarState,
   scalarChain,
@@ -57,16 +58,7 @@ export class PointScalar<
   declare readonly generated: (
     expression: GeneratedExpressionInput,
     options?: GeneratedOptions
-  ) => PointScalar<
-    UpdateState<
-      State,
-      {
-        readonly generated: true;
-        readonly hasDefault: false;
-        readonly default: undefined;
-      }
-    >
-  >;
+  ) => PointScalar<UpdateState<State, GeneratedStateUpdate>>;
   declare readonly ["~"]: { state: State; nativeType?: undefined };
 
   protected rebase(state: State) {

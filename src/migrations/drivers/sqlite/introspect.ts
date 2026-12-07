@@ -14,6 +14,10 @@ import {
 } from "../../../adapters/databases/sqlite/storage/column-constraints";
 import { readSqliteDecimalConstraint } from "../../../adapters/databases/sqlite/storage/decimal";
 import {
+  isSqliteFts5ShadowTable,
+  parseSqliteFts5VirtualTable,
+} from "../../../adapters/databases/sqlite/storage/fts5";
+import {
   readSqliteGeoPointColumn,
   SQLITE_GEO_POINT_TYPE,
 } from "../../../adapters/databases/sqlite/storage/geo-point";
@@ -370,7 +374,9 @@ export async function introspect(
   // reads are not read here: push takes a declared view's from its declaration.
   const views: ViewDef[] = [];
   const keepers: LiveAutoKeeper[] = [];
-  const tableRows: SqliteTable[] = [];
+  const rawTableRows: SqliteTable[] = [];
+  const ftsTableNames = new Set<string>();
+  const ftsIndexesByTable = new Map<string, IndexDef[]>();
   const indexSqlByTable = new Map<string, Map<string, string | null>>();
 
   const controlOnly =
@@ -416,8 +422,30 @@ export async function introspect(
       continue;
     }
     if (controlOnly && !managedSet!.has(row.name)) continue;
-    tableRows.push(row);
+    const fts = parseSqliteFts5VirtualTable(row.name, row.sql);
+    if (fts) {
+      ftsTableNames.add(fts.ftsTableName);
+      let list = ftsIndexesByTable.get(fts.tableName);
+      if (!list) {
+        list = [];
+        ftsIndexesByTable.set(fts.tableName, list);
+      }
+      list.push({
+        name: fts.indexName,
+        columns: [...fts.columns],
+        unique: false,
+        type: "fulltext",
+      });
+      continue;
+    }
+    rawTableRows.push(row);
   }
+  const tableRows: SqliteTable[] =
+    ftsTableNames.size === 0
+      ? rawTableRows
+      : rawTableRows.filter(
+          (row) => !isSqliteFts5ShadowTable(row.name, ftsTableNames)
+        );
 
   // Batch-read table metadata via SQLite table-valued PRAGMA functions (SQLite 3.16+):
   // constant O(1) queries regardless of schema size, staying under D1's 100-param limit.
@@ -799,6 +827,10 @@ export async function introspect(
           where: partialIndexPredicate(indexSql.get(idx.name) ?? null),
         });
       }
+    }
+
+    for (const ftsIndex of ftsIndexesByTable.get(tableName) ?? []) {
+      indexes.push(ftsIndex);
     }
 
     // Build foreign keys - group by id (constraint)
