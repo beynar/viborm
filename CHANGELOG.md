@@ -5,6 +5,72 @@ Versioning.
 
 ## Unreleased
 
+## 1.18.0 — 2026-12-07
+
+Minor release adding typed full-text search, vector index DDL and `halfvec`
+storage, database-generated columns, hybrid Reciprocal Rank Fusion (`_rank`),
+tree-shakeable PostgreSQL full-text engines, managed SQLite FTS5, SurrealDB
+BM25/HNSW hybrid ranking, and PostgreSQL extension preflight with opt-in
+installation (#232, closes #204).
+
+### Added
+
+- **Full-text search and relevance ranking (#232).** Added `where.search`
+  (`{ query, mode, fields, language }` with `plain`, `phrase`, `web`, and
+  `boolean` modes), `orderBy._search` relevance sorting, and `select._search`
+  relevance score projection across PostgreSQL, MySQL (`FULLTEXT`), SQLite
+  (FTS5), and SurrealDB (`SEARCH ANALYZER` / BM25), including
+  `minScore`/`maxScore` thresholds and multi-signal search scoring.
+- **Hybrid Reciprocal Rank Fusion (`orderBy._rank`) (#232).** Added typed
+  hybrid ranking combining `search` and `vector` signals in a single query
+  with configurable `k`, per-signal `weight`, `candidateLimit`, and `select._rank`
+  fused score projection across PostgreSQL, SQLite, and SurrealDB.
+- **Tree-shakeable PostgreSQL full-text engines (#232).** Added dedicated
+  subpath exports for PostgreSQL full-text engines: `viborm/postgres/tsvector`
+  (built-in default), `viborm/postgres/tin`, `viborm/postgres/lakebase`,
+  `viborm/postgres/pg-textsearch` (TigerData BM25), and
+  `viborm/postgres/paradedb` (ParadeDB `pg_search`), passed via driver
+  `fullText` configuration without bloating the default PostgreSQL bundle.
+- **Vector index DDL, `halfvec`, and inner-product metric (#232).** Added
+  `s.vector(dim)` index options (`hnsw`, `ivfflat`, `diskann`, `mtree`),
+  `halfvec` 16-bit storage (`storage: "halfvec"`), `innerProduct` (`<#>`)
+  distance metric, pgvector/VectorChord/pgvectorscale DDL generation and
+  introspection, plus MySQL and SurrealDB vector index support.
+- **Generated columns (`.generated()`) (#232).** Added stored and virtual
+  generated scalar columns (`s.string().generated("...")` /
+  `{ expression, stored }`) with DDL, introspection, diffing, and write-schema
+  exclusion across PostgreSQL, MySQL, and SQLite.
+- **Managed SQLite FTS5 indexes (#232).** Added `s.fullTextIndex(...)`
+  compilation to external-content SQLite FTS5 virtual tables with automatic
+  `INSERT`/`UPDATE`/`DELETE` sync triggers, `tokenizer` support, catalog
+  introspection, and schema diffing.
+- **PostgreSQL extension preflight, conditional `.rawIndex()`, and opt-in
+  `installExtensions` (#232).** Added `rawIndex(..., { ifExtension })` for
+  extension-gated raw indexes, migration preflight checking required PostgreSQL
+  extensions before applying DDL, and opt-in `installExtensions: true` on
+  `push()` / `viborm push --install-extensions` to create missing extensions
+  explicitly.
+- **Unified `.omit("always" | "default")` (#232).** Extended scalar `.omit()`
+  to accept `"always"` (excluded from default selection and cannot be opted
+  back in via `select`) alongside `"default"` (omitted unless explicitly
+  selected), with full validation and client type support.
+
+### Fixed
+
+- **Full-text index `language` retention (#232).** Preserved the declared
+  `language` on `s.fullTextIndex()` through migration introspection, catalog
+  digests, and PostgreSQL `GIN` expression rendering instead of silently
+  falling back to `'simple'`. *Upgrade note:* existing PostgreSQL full-text
+  indexes that declared a non-default language previously rendered with
+  `'simple'` and will be rebuilt with the declared language on the next `push`.
+
+### Documentation
+
+- **Search & Hybrid Ranking guide and reference updates (#232).** Added the
+  Search & Hybrid Ranking guide (`/docs/client/search`) and updated schema,
+  vector, sorting, filtering, omit, driver, package entry point, and `push`
+  documentation.
+
 ## 1.17.2 — 2026-12-06
 
 Patch release fixing 32 correctness, security, and edge-case bugs identified
