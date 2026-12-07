@@ -312,6 +312,8 @@ export type SelectSchema<
       _count: CountSchema<F>;
       _aggregate: RelationAggregatesSchema<F>;
       _relevance: typeof scalarSelectSchema;
+      _score: typeof scalarSelectSchema;
+      _distance: typeof scalarSelectSchema;
     } & V.FromKeys<ViewDocumentKeys<M>[], typeof scalarSelectSchema>["entries"],
   SelectRefusal
 >;
@@ -500,6 +502,8 @@ export const getFindSelectSchema = <
         scalarSelectSchema
       ),
       _relevance: scalarSelectSchema,
+      _score: scalarSelectSchema,
+      _distance: scalarSelectSchema,
     },
     selectOptions(model)
   ) as unknown as SelectSchema<M, F>;

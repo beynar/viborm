@@ -33,6 +33,7 @@ import {
 } from "../shared";
 import { refuseUnknownDriverConfigKeys } from "../shared/driver-options";
 import { CLEANUP_BOUND_MS } from "../shared/pinned-session";
+import type { PgVectorOptions } from "@adapters/database-adapter";
 import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import { learnRelationLimit } from "../shared/relation-bound";
@@ -144,7 +145,7 @@ export interface BunSQLDriverOptions {
   client?: BunSQL;
   databaseUrl?: string;
   options?: BunSQLOptions;
-  pgvector?: boolean;
+  pgvector?: boolean | PgVectorOptions;
   postgis?: boolean;
   fulltext?: PostgresFulltextEngine;
   /** Each relation filter body a statement repeats is stated once (default `true`); `false` keeps every body inline. */

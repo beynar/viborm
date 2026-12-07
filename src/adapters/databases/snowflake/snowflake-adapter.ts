@@ -676,6 +676,7 @@ const CAST_TYPES: Readonly<Record<CastType, string>> = {
   bigint: "NUMBER(38,0)",
   boolean: "BOOLEAN",
   numeric: "NUMBER(38,10)",
+  float: "DOUBLE",
 };
 
 /** Snowflake keeps no batch scratch: VibORM writes nothing there. */

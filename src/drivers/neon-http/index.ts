@@ -37,6 +37,7 @@ import {
   unsupportedCallbackTransactionError,
 } from "../shared";
 import { refuseUnknownDriverConfigKeys } from "../shared/driver-options";
+import type { PgVectorOptions } from "@adapters/database-adapter";
 import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import type {
@@ -55,7 +56,7 @@ export interface NeonHTTPDriverOptions {
     fetchOptions?: RequestInit;
     authToken?: string | (() => Promise<string> | string);
   };
-  pgvector?: boolean;
+  pgvector?: boolean | PgVectorOptions;
   postgis?: boolean;
   fulltext?: PostgresFulltextEngine;
   /** Each relation filter body a statement repeats is stated once (default `true`); `false` keeps every body inline. */

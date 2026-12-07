@@ -445,21 +445,30 @@ export const createSubqueries = (
  */
 export const createCteBuilders = (
   quoteIdent: IdentifierQuoter,
-  hints: { readonly inlining?: Sql; readonly materializing?: Sql } = {}
+  hints: {
+    readonly inlining?: Sql;
+    readonly materializing?: Sql;
+    readonly forceMaterializing?: Sql;
+  } = {}
 ): DatabaseAdapter["cte"] => ({
   with: (
     definitions: {
       name: string;
       query: Sql;
       inlined?: boolean;
+      materialized?: boolean;
       recursive?: boolean;
     }[]
   ): Sql => {
-    const defs = definitions.map(({ name, query, inlined }) => {
-      // A member stating no form (`inlined` absent) is left to the database.
+    const defs = definitions.map(({ name, query, inlined, materialized }) => {
+      // Explicit `materialized: true` fences single-use CTEs on PG/SQLite.
+      // Otherwise `inlined` selects the dialect hint; absent leaves it to the DB.
       let hint: Sql | undefined;
-      if (inlined !== undefined)
+      if (materialized) {
+        hint = hints.forceMaterializing ?? hints.materializing;
+      } else if (inlined !== undefined) {
         hint = inlined ? hints.inlining : hints.materializing;
+      }
       return hint
         ? sql`${sql.raw(quoteIdent(name))} AS ${hint} (${query})`
         : sql`${sql.raw(quoteIdent(name))} AS (${query})`;
@@ -628,6 +637,8 @@ export const createCommonExpressions = (): Pick<
   | "upper"
   | "lower"
   | "coalesce"
+  | "rowNumber"
+  | "isNotNaN"
 > => ({
   caseWhen: (branches, otherwise): Sql =>
     branches.length === 0
@@ -645,6 +656,8 @@ export const createCommonExpressions = (): Pick<
   upper: unary("UPPER(", ")"),
   lower: unary("LOWER(", ")"),
   coalesce: (...exprs: Sql[]): Sql => sql`COALESCE(${sql.join(exprs, ", ")})`,
+  rowNumber: (orderBy: Sql): Sql => sql`ROW_NUMBER() OVER (ORDER BY ${orderBy})`,
+  isNotNaN: (expr: Sql): Sql => sql`(${expr} IS NOT NULL AND ${expr} = ${expr})`,
 });
 
 export const createCastExpression =

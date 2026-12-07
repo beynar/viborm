@@ -160,6 +160,39 @@ export function installGeoPointSql(
 /** The three substring filters, as `insensitiveText` names them. */
 export type TextMatch = "contains" | "startsWith" | "endsWith";
 
+/** Automatic ANN search tuning requested by a filtered approximate vector read. */
+export interface VectorSearchPlan {
+  /** Minimum HNSW `ef_search` to cover the candidate budget. */
+  readonly efSearch: number;
+  /** `"relaxed_order"` inside RRF arms (re-ranked by `_d`); `"strict_order"` at root. */
+  readonly iterativeScan: "relaxed_order" | "strict_order";
+}
+
+/** Dialect-owned SQL statements for transaction-scoped ANN search tuning. */
+export interface VectorSearchTuning {
+  /** Read current session/tx settings so a caller `$transaction` can restore them. */
+  readonly readCurrent: () => Sql;
+  /** Build `set_config(..., is_local=true)` statements from the plan and current probe row. */
+  readonly applyStatements: (
+    plan: VectorSearchPlan,
+    current?: Record<string, unknown>
+  ) => readonly Sql[];
+  /** Restore statements for a caller `$transaction` `finally` block. */
+  readonly restoreStatements: (
+    current: Record<string, unknown>
+  ) => readonly Sql[];
+}
+
+/** Driver-level pgvector search tuning defaults. */
+export interface PgVectorOptions {
+  /** Minimum `hnsw.ef_search` (overrides default when larger). */
+  readonly efSearch?: number | undefined;
+  /** Optional `hnsw.max_scan_tuples` cap for iterative scans. */
+  readonly maxScanTuples?: number | undefined;
+  /** Override iterative scan mode (`"off"` disables automatic iterative_scan). */
+  readonly iterativeScan?: "relaxed_order" | "strict_order" | "off" | undefined;
+}
+
 /** A vector distance as an order key: see {@link DatabaseAdapter.vector}. */
 export type VectorOrderKey = "exact" | "servable";
 
@@ -502,6 +535,10 @@ export interface DatabaseAdapter {
 
     // Utility
     coalesce: (...exprs: Sql[]) => Sql;
+    /** Window `ROW_NUMBER() OVER (ORDER BY ...)`. */
+    rowNumber: (orderBy: Sql) => Sql;
+    /** True iff `expr` is neither NULL nor IEEE-754 NaN (PG overrides because `'NaN' = 'NaN'` is true in PG). */
+    isNotNaN: (expr: Sql) => Sql;
     /** Reserved — not called by the query engine yet. */
     greatest: (...exprs: Sql[]) => Sql;
     /** Reserved — not called by the query engine yet. */
@@ -887,6 +924,7 @@ export interface DatabaseAdapter {
         name: string;
         query: Sql;
         inlined?: boolean;
+        materialized?: boolean;
         recursive?: boolean;
       }[]
     ) => Sql;
@@ -1101,6 +1139,8 @@ export interface DatabaseAdapter {
     cosine: (column: Sql, vector: Sql, order?: VectorOrderKey) => Sql;
     /** Negative inner product: column <#> vector (ascending = highest inner product) */
     ip: (column: Sql, vector: Sql, order?: VectorOrderKey) => Sql;
+    /** Optional dialect-owned ANN search tuning (e.g. pgvector `ef_search` / `iterative_scan`). */
+    readonly searchTuning?: VectorSearchTuning | undefined;
   };
 
   /**

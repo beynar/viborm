@@ -39,8 +39,11 @@ import {
   installGeoPointSql,
   type PeriodSource,
   type PeriodSql,
+  type PgVectorOptions,
   type TextMatch,
   type VectorOrderKey,
+  type VectorSearchPlan,
+  type VectorSearchTuning,
 } from "../../database-adapter";
 import { createOnConflictBatchRefs } from "../../shared/batch-refs";
 import {
@@ -318,6 +321,8 @@ const PG_LITERALS: DatabaseAdapter["literals"] = {
 
 const PG_EXPRESSIONS: DatabaseAdapter["expressions"] = {
   ...createCommonExpressions(),
+  isNotNaN: (expr: Sql): Sql =>
+    sql`(${expr} IS NOT NULL AND ${expr} <> 'NaN'::double precision)`,
   caseSensitiveText: (
     expr: Sql,
     nativeType?: NativeTypeDeclaration,
@@ -354,6 +359,7 @@ const PG_EXPRESSIONS: DatabaseAdapter["expressions"] = {
     bigint: "BIGINT",
     boolean: "BOOLEAN",
     numeric: "NUMERIC",
+    float: "DOUBLE PRECISION",
   }),
   blobToHex: (expr: Sql): Sql => sql`encode(${expr}, 'hex')`,
 };
@@ -499,6 +505,7 @@ const PG_SUBQUERIES = createSubqueries(quoteIdent);
 
 const PG_CTE = createCteBuilders(quoteIdent, {
   inlining: sql.raw("NOT MATERIALIZED"),
+  forceMaterializing: sql.raw("MATERIALIZED"),
 });
 
 const PG_MUTATIONS: DatabaseAdapter["mutations"] = {
@@ -562,6 +569,69 @@ function getPgCteBatchRefs(): BatchReferenceSqlAdapter {
 }
 
 const HALFVEC_MAX_FINITE = 65_504;
+
+function createPgVectorSearchTuning(
+  options?: PgVectorOptions
+): VectorSearchTuning {
+  return {
+    readCurrent: () =>
+      sql`SELECT current_setting('hnsw.ef_search', true) AS ef, current_setting('hnsw.iterative_scan', true) AS iter, current_setting('hnsw.max_scan_tuples', true) AS max_tuples`,
+    applyStatements: (plan: VectorSearchPlan, current?: Record<string, unknown>) => {
+      const statements: Sql[] = [];
+      const targetEf = Math.max(plan.efSearch, options?.efSearch ?? 0);
+      const currentEfRaw = current?.ef;
+      const currentEf =
+        typeof currentEfRaw === "string" && /^\d+$/.test(currentEfRaw)
+          ? Number.parseInt(currentEfRaw, 10)
+          : 0;
+      if (targetEf > currentEf) {
+        statements.push(
+          sql`SELECT set_config('hnsw.ef_search', ${String(targetEf)}, true)`
+        );
+      }
+      const iterMode = options?.iterativeScan ?? plan.iterativeScan;
+      if (iterMode !== "off" && current?.iter !== iterMode) {
+        statements.push(
+          sql`SELECT set_config('hnsw.iterative_scan', ${iterMode}, true)`
+        );
+      }
+      if (
+        options?.maxScanTuples !== undefined &&
+        current?.max_tuples !== String(options.maxScanTuples)
+      ) {
+        statements.push(
+          sql`SELECT set_config('hnsw.max_scan_tuples', ${String(options.maxScanTuples)}, true)`
+        );
+      }
+      return statements;
+    },
+    restoreStatements: (current: Record<string, unknown>) => {
+      const statements: Sql[] = [];
+      if (typeof current.ef === "string") {
+        statements.push(
+          sql`SELECT set_config('hnsw.ef_search', ${current.ef}, true)`
+        );
+      } else {
+        statements.push(sql`RESET "hnsw.ef_search"`);
+      }
+      if (typeof current.iter === "string") {
+        statements.push(
+          sql`SELECT set_config('hnsw.iterative_scan', ${current.iter}, true)`
+        );
+      } else {
+        statements.push(sql`RESET "hnsw.iterative_scan"`);
+      }
+      if (typeof current.max_tuples === "string") {
+        statements.push(
+          sql`SELECT set_config('hnsw.max_scan_tuples', ${current.max_tuples}, true)`
+        );
+      } else if (options?.maxScanTuples !== undefined) {
+        statements.push(sql`RESET "hnsw.max_scan_tuples"`);
+      }
+      return statements;
+    },
+  };
+}
 
 const PG_VECTOR: DatabaseAdapter["vector"] = {
   literal: (values: number[], storage?: "vector" | "halfvec"): Sql => {
@@ -665,7 +735,8 @@ export class PostgresAdapter implements DatabaseAdapter {
   constructor(
     namespace = "public",
     postgis = false,
-    fulltext?: PostgresFulltextEngine
+    fulltext?: PostgresFulltextEngine,
+    pgvectorOptions?: PgVectorOptions
   ) {
     installAdapterNamespace(this, namespace, "postgresql");
     // Reads the installed value, so it cannot be a field initializer: those run
@@ -686,6 +757,10 @@ export class PostgresAdapter implements DatabaseAdapter {
       match: (ctx) => engine.match(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
       score: (ctx) => engine.score(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
     });
+    this.vector = {
+      ...PG_VECTOR,
+      searchTuning: createPgVectorSearchTuning(pgvectorOptions),
+    };
     const capabilities = this.capabilities;
     let batchRefs: BatchReferenceSqlAdapter | undefined;
     installAdapterInternals(this, {

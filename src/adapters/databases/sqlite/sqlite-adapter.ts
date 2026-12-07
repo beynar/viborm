@@ -514,6 +514,7 @@ const SQLITE_EXPRESSIONS = {
     bigint: "INTEGER",
     boolean: "INTEGER",
     numeric: "NUMERIC",
+    float: "REAL",
   }),
 
   blobToHex: (expr: Sql): Sql => sql`lower(hex(${expr}))`,

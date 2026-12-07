@@ -1017,6 +1017,7 @@ type InferSelectedFields<
         | "_aggregate"
         | "_relevance"
         | "_score"
+        | "_distance"
         | DocumentKeys<S>
       ) as K extends keyof S["shape"]
       ? S["shape"][K] extends Scalar
@@ -1024,7 +1025,7 @@ type InferSelectedFields<
           ? K
           : never
         : K
-      : K extends "_relevance" | "_score"
+      : K extends "_relevance" | "_score" | "_distance"
         ? true extends Selection[K]
           ? K
           : never
@@ -1048,9 +1049,11 @@ type NonShapeMember<S extends ModelState, K, Value> = K extends
   | "_relevance"
   | "_score"
   ? number
-  : K extends DocumentKeys<S>
-    ? ViewDocument<S, K>
-    : RelationAggregatesResult<S, Value>;
+  : K extends "_distance"
+    ? number | null
+    : K extends DocumentKeys<S>
+      ? ViewDocument<S, K>
+      : RelationAggregatesResult<S, Value>;
 
 /** One selected relation member, per target kind then per projection value. */
 type InferSelectedRelation<

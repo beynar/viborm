@@ -40,6 +40,53 @@ const refuseInvalidRelevance = (
   return undefined;
 };
 
+const refuseInvalidRankArm = (
+  entry: Record<string, unknown>
+): string | undefined => {
+  const keys = Object.keys(entry).filter((k) => entry[k] !== undefined);
+  if (keys.length !== 1) {
+    return "Each '_rank.by' arm must specify exactly one ordering criterion.";
+  }
+  if (keys[0] === "_rank") {
+    return "'_rank' cannot be nested inside '_rank.by'.";
+  }
+  return undefined;
+};
+
+const refuseInvalidRank = (
+  entry: Record<string, unknown>
+): string | undefined => {
+  const by = entry.by;
+  if (!Array.isArray(by) || by.length === 0) {
+    return "'_rank.by' requires at least one ranking arm.";
+  }
+  if (entry.k !== undefined) {
+    if (typeof entry.k !== "number" || !Number.isFinite(entry.k) || entry.k <= 0) {
+      return "'_rank.k' must be a positive finite number.";
+    }
+  }
+  if (entry.candidates !== undefined) {
+    if (
+      typeof entry.candidates !== "number" ||
+      !Number.isSafeInteger(entry.candidates) ||
+      entry.candidates < 1
+    ) {
+      return "'_rank.candidates' must be a positive integer.";
+    }
+  }
+  if (entry.weights !== undefined) {
+    if (!Array.isArray(entry.weights) || entry.weights.length !== by.length) {
+      return "'_rank.weights' length must match '_rank.by' length.";
+    }
+    for (const w of entry.weights) {
+      if (typeof w !== "number" || !Number.isFinite(w) || w <= 0) {
+        return "'_rank.weights' entries must be positive finite numbers.";
+      }
+    }
+  }
+  return undefined;
+};
+
 export const sortOrderSchema = union([
   orderEnum,
   object(
@@ -183,6 +230,54 @@ export type RelevanceOrderSchema<M extends AnyModel> = VibSchema<
   RelevanceOrderInput<SearchableStringScalarKeys<M>>
 >;
 
+export interface RankOrderInput<Arm = Record<string, unknown>> {
+  readonly k?: number | undefined;
+  readonly candidates?: number | undefined;
+  readonly by: readonly Arm[];
+  readonly weights?: readonly number[] | undefined;
+}
+
+type RankArmInput<M extends AnyModel> = Partial<
+  {
+    readonly [K in NonVectorScalarKeys<M>]:
+      | "asc"
+      | "desc"
+      | {
+          readonly sort: "asc" | "desc";
+          readonly nulls?: "first" | "last" | undefined;
+        };
+  } & {
+    readonly [K in VectorScalarKeys<M>]:
+      | "asc"
+      | "desc"
+      | {
+          readonly _distance: {
+            readonly to: readonly number[];
+            readonly metric: "l2" | "cosine" | "ip";
+            readonly sort?: "asc" | "desc" | undefined;
+            readonly approximate?: boolean | undefined;
+          };
+        };
+  } & {
+    readonly [K in PointScalarKeys<M>]: {
+      readonly _distance: {
+        readonly to: {
+          readonly longitude: number;
+          readonly latitude: number;
+        };
+        readonly sort?: "asc" | "desc" | undefined;
+      };
+    };
+  } & {
+    readonly _relevance: RelevanceOrderInput<SearchableStringScalarKeys<M>>;
+  }
+>;
+
+export type RankOrderSchema<M extends AnyModel> = VibSchema<
+  RankOrderInput<RankArmInput<M>>,
+  RankOrderInput<RankArmInput<M>>
+>;
+
 export type OrderBySchema<
   M extends AnyModel,
   F extends ScalarSchemas<M>,
@@ -195,6 +290,7 @@ export type OrderBySchema<
       DecimalListOrderByRefusalSchema
     >["entries"] & {
       _relevance: RelevanceOrderSchema<M>;
+      _rank: RankOrderSchema<M>;
     } & V.FromObject<F["relations"], "orderBy">["entries"] &
     V.FromObject<F["polymorphic"], "orderBy">["entries"]
 >;
@@ -243,9 +339,31 @@ export const getOrderBySchema = <
     }
   );
 
+  const rankArmSchema = object(
+    {
+      ...entries,
+      _relevance: relevanceSchema,
+    },
+    { refuse: refuseInvalidRankArm }
+  );
+
+  const rankSchema = object(
+    {
+      k: number(),
+      candidates: number(),
+      by: array(rankArmSchema),
+      weights: array(number()),
+    },
+    {
+      atLeast: ["by"],
+      refuse: refuseInvalidRank,
+    }
+  );
+
   const schema = object({
     ...entries,
     _relevance: relevanceSchema,
+    _rank: rankSchema,
     ...lazyEntriesFromObject<F["relations"], "orderBy">(
       fieldSchemas.relations,
       "orderBy"

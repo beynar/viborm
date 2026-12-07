@@ -639,6 +639,7 @@ export class MySQLAdapter implements DatabaseAdapter {
       bigint: "SIGNED",
       boolean: "UNSIGNED",
       numeric: "DECIMAL",
+      float: "DOUBLE",
     }),
 
     blobToHex: (expr: Sql): Sql => sql`LOWER(HEX(${expr}))`,

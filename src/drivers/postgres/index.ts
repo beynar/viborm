@@ -72,6 +72,7 @@ import {
   routineOf,
 } from "../shared/named-statements";
 import { CLEANUP_BOUND_MS } from "../shared/pinned-session";
+import type { PgVectorOptions } from "@adapters/database-adapter";
 import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import { boundByServer, learnRelationLimit } from "../shared/relation-bound";
@@ -84,7 +85,7 @@ export type PostgresOptions = PostgresOptionsType<
 export interface PostgresDriverOptions {
   client?: PostgresSql;
   options?: PostgresOptions;
-  pgvector?: boolean;
+  pgvector?: boolean | PgVectorOptions;
   postgis?: boolean;
   fulltext?: PostgresFulltextEngine;
   /** Each relation filter body a statement repeats is stated once (default `true`); `false` keeps every body inline. */

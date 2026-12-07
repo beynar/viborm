@@ -76,6 +76,7 @@ import {
   type NamedStatementsOption,
   namedStatements,
 } from "../shared/named-statements";
+import type { PgVectorOptions } from "@adapters/database-adapter";
 import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import { boundByServer, learnRelationLimit } from "../shared/relation-bound";
@@ -246,7 +247,7 @@ interface PgPool extends Pick<Pool, "query" | "end">, PgErrorEvents {
 export interface PgDriverOptions {
   pool?: PgPool;
   options?: PoolConfig;
-  pgvector?: boolean;
+  pgvector?: boolean | PgVectorOptions;
   postgis?: boolean;
   fulltext?: PostgresFulltextEngine;
   databaseUrl?: string;

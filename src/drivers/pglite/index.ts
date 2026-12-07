@@ -46,6 +46,7 @@ import {
   type PinnedSessionReservation,
   unprovenLockStateError,
 } from "../shared/pinned-session";
+import type { PgVectorOptions } from "@adapters/database-adapter";
 import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import type { QueryResult } from "../types";
@@ -69,7 +70,7 @@ export interface PGliteDriverOptions {
   client?: PGlite;
   dataDir?: string;
   options?: PGliteOptions;
-  pgvector?: boolean;
+  pgvector?: boolean | PgVectorOptions;
   postgis?: boolean;
   fulltext?: PostgresFulltextEngine;
   /** Each relation filter body a statement repeats is stated once (default `true`); `false` keeps every body inline. */

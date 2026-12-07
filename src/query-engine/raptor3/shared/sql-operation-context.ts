@@ -4,14 +4,22 @@
  * is the write path's (`../write`), which asks this for what a statement can
  * answer and for the failure a caller sees.
  */
-import type { DatabaseAdapter } from "@adapters/database-adapter";
+import type {
+  DatabaseAdapter,
+  VectorSearchPlan,
+  VectorSearchTuning,
+} from "@adapters/database-adapter";
 import type { AnyDriver } from "@drivers/driver";
 import {
   borrowPositionalResult,
   resolvePositionalResultDriver,
 } from "@drivers/positional-result";
 import { transferPreparedStatement } from "@drivers/prepared-statement-provenance";
-import type { QueryExecutionContext } from "@drivers/types";
+import type {
+  BatchQuery,
+  QueryExecutionContext,
+  QueryResult,
+} from "@drivers/types";
 import {
   QueryError,
   retainWriteOutcomeFailure,
@@ -210,6 +218,84 @@ export class SqlOperationContext {
   }
 
   /**
+   * Executes a read requiring adapter-level vector search tuning (e.g. PG
+   * `hnsw.ef_search` / `hnsw.iterative_scan`) with transaction-local isolation:
+   * - borrowed transaction: reads current settings, applies, runs read, restores
+   * - standalone with tx support: wraps in a short transaction (`SET LOCAL`)
+   * - standalone stateless batch driver (e.g. Neon HTTP): runs in one `_executeBatch`
+   */
+  async #executeWithVectorSearch(
+    statement: Sql,
+    plan: VectorSearchPlan,
+    tuning: VectorSearchTuning
+  ): Promise<QueryResult<Input>> {
+    const context = this.attribution;
+    if (this.#owner === "borrowed-transaction") {
+      const currentRes = await this.driver._execute<Input>(
+        tuning.readCurrent(),
+        context
+      );
+      const current = (currentRes.rows[0] ?? {}) as Record<string, unknown>;
+      const applyStmts = tuning.applyStatements(plan, current);
+      for (const stmt of applyStmts) {
+        await this.driver._execute(stmt, context);
+      }
+      const response = await this.driver._execute<Input>(statement, context);
+      if (applyStmts.length > 0) {
+        for (const stmt of tuning.restoreStatements(current)) {
+          await this.driver._execute(stmt, context);
+        }
+      }
+      return response;
+    }
+    if (this.driver.supportsTransactions) {
+      return this.driver.withTransaction(
+        async (tx) => {
+          const currentRes = await tx._execute<Input>(
+            tuning.readCurrent(),
+            context
+          );
+          const current = (currentRes.rows[0] ?? {}) as Record<string, unknown>;
+          for (const stmt of tuning.applyStatements(plan, current)) {
+            await tx._execute(stmt, context);
+          }
+          return tx._execute<Input>(statement, context);
+        },
+        undefined,
+        context
+      );
+    }
+    if (this.driver.supportsBatch) {
+      const applyStmts = tuning.applyStatements(plan);
+      if (applyStmts.length === 0) {
+        return this.driver._execute<Input>(statement, context);
+      }
+      const queries: BatchQuery[] = [...applyStmts, statement].map((stmt) => {
+        const prepared = this.driver._prepare(stmt, context);
+        return transferPreparedStatement(prepared, {
+          sql: prepared.sql,
+          params: prepared.params ?? [],
+          context,
+        });
+      });
+      const results = await this.driver._executeBatch<Input>(
+        queries,
+        undefined,
+        context
+      );
+      const last = results[results.length - 1];
+      if (!last) {
+        throw new TransactionError(
+          `Driver '${this.driver.driverName}' omitted result for '${this.operation}'.`,
+          { meta: { ...this.#own } }
+        );
+      }
+      return last;
+    }
+    return this.driver._execute<Input>(statement, context);
+  }
+
+  /**
    * One read: its one statement sent, or queued for the owner the call
    * prepares for, and its rows decoded and decided once. `seen` is told the
    * driver's rows first; it takes object rows, as a prepared parser does.
@@ -219,6 +305,20 @@ export class SqlOperationContext {
     missing?: () => Error,
     seen?: (rows: readonly unknown[]) => void
   ): Promise<unknown> {
+    const vectorSearch = read.query.vectorSearch;
+    const tuning =
+      vectorSearch !== undefined && this.#owner !== "batch-preparation"
+        ? this.driver.adapter.vector?.searchTuning
+        : undefined;
+    if (tuning !== undefined && vectorSearch !== undefined) {
+      const response = await this.#executeWithVectorSearch(
+        read.query.sql,
+        vectorSearch,
+        tuning
+      );
+      seen?.(response.rows);
+      return decide(read, missing, this.#published(read, response.rows));
+    }
     const positional =
       seen === undefined &&
       this.#owner === "standalone" &&

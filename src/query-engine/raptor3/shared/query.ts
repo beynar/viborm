@@ -3,7 +3,11 @@ import {
   sharedAdapterFor,
 } from "@adapters/adapter-internals";
 import { passThroughParseField } from "@adapters/adapter-result-parser";
-import type { DatabaseAdapter, EngineFacts } from "@adapters/database-adapter";
+import type {
+  DatabaseAdapter,
+  EngineFacts,
+  VectorSearchPlan,
+} from "@adapters/database-adapter";
 import type { DriverResultParser } from "@drivers/exports";
 import type { Dialect } from "@drivers/types";
 import {
@@ -328,11 +332,17 @@ export type PreparedProjectionField =
       readonly name: string;
       readonly field: string;
       readonly specification: Input;
+      readonly fromRank?: true;
     }
   | {
       readonly kind: "relevance";
       readonly name: string;
       readonly specification: Input;
+      readonly fromRank?: true;
+    }
+  | {
+      readonly kind: "score";
+      readonly name: string;
     }
   | ({
       readonly kind: "relation";
@@ -405,6 +415,7 @@ export function refusesWhileDecoding(projection: PreparedProjection): boolean {
 export interface Query {
   sql: Sql;
   shape: Shape;
+  vectorSearch?: VectorSearchPlan;
   expectedRows?: {
     readonly count: number;
     readonly missing: Error;
@@ -1027,6 +1038,8 @@ export interface ResultRefusal {
 const DISTANCE_FIELD = "_distance";
 /** The public output name of a `_relevance` projection, stated once. */
 const RELEVANCE_FIELD = "_relevance";
+/** The public output name of a `_score` projection, stated once. */
+const SCORE_FIELD = "_score";
 /**
  * The private recursive carrier's member names, stated once: the one wire
  * vocabulary the recursive lowering writes and `decodeRecursiveCarrier` reads.
@@ -2875,6 +2888,81 @@ export abstract class Queries {
         );
         continue;
       }
+      if (name === SCORE_FIELD) {
+        if (selection === true) {
+          const orderEntries = isArr(args.orderBy)
+            ? args.orderBy
+            : args.orderBy
+              ? [args.orderBy]
+              : [];
+          const rankEntry = orderEntries.find(
+            (entry) => isObj(entry) && entry._rank !== undefined
+          );
+          if (!rankEntry || !isObj(rankEntry._rank)) {
+            engineFault("select._score requires orderBy._rank.");
+          }
+          prepared.push({
+            kind: "score",
+            name: SCORE_FIELD,
+          });
+          fields[SCORE_FIELD] = {
+            kind: "scalar",
+            type: "number",
+            nullable: false,
+          };
+        }
+        continue;
+      }
+      if (name === DISTANCE_FIELD) {
+        if (selection === true) {
+          if (distanceSelected) engineFault(DISTANCE_SELECTED_TWICE);
+          const orderEntries = isArr(args.orderBy)
+            ? args.orderBy
+            : args.orderBy
+              ? [args.orderBy]
+              : [];
+          const rankEntry = orderEntries.find(
+            (entry) => isObj(entry) && entry._rank !== undefined
+          );
+          const rankBy =
+            rankEntry && isObj(rankEntry._rank) && isArr(rankEntry._rank.by)
+              ? (rankEntry._rank.by as Input[])
+              : [];
+          const vectorArms: [string, Input][] = [];
+          for (const arm of rankBy) {
+            if (!isObj(arm)) continue;
+            for (const key of objKeys(arm)) {
+              const val = arm[key];
+              if (isObj(val) && isObj(val._distance)) {
+                vectorArms.push([key, val._distance as Input]);
+              }
+            }
+          }
+          if (vectorArms.length !== 1) {
+            engineFault(
+              "select._distance shorthand requires orderBy._rank with exactly one vector distance arm."
+            );
+          }
+          const [vecField, vecSpec] = vectorArms[0]!;
+          prepared.push({
+            kind: "distance",
+            name: DISTANCE_FIELD,
+            field: vecField,
+            specification: vecSpec,
+            fromRank: true,
+          });
+          const physical = this.#ph(model, vecField);
+          fields[DISTANCE_FIELD] = {
+            kind: "scalar",
+            type: "number",
+            nullable:
+              physical.nullable ||
+              (physical.state.type === "vector" && vecSpec.metric === "cosine"),
+          };
+          distanceSelected = true;
+        }
+        continue;
+      }
       if (name === RELEVANCE_FIELD) {
         if (selection === true) {
           const orderEntries = isArr(args.orderBy)
@@ -2885,14 +2973,35 @@ export abstract class Queries {
           const relEntry = orderEntries.find(
             (entry) => isObj(entry) && entry._relevance !== undefined
           );
-          if (!relEntry || !isObj(relEntry._relevance)) {
-            engineFault("select._relevance requires orderBy._relevance.");
+          if (relEntry && isObj(relEntry._relevance)) {
+            prepared.push({
+              kind: "relevance",
+              name: RELEVANCE_FIELD,
+              specification: relEntry._relevance as Input,
+            });
+          } else {
+            const rankEntry = orderEntries.find(
+              (entry) => isObj(entry) && entry._rank !== undefined
+            );
+            const rankBy =
+              rankEntry && isObj(rankEntry._rank) && isArr(rankEntry._rank.by)
+                ? (rankEntry._rank.by as Input[])
+                : [];
+            const relArms = rankBy
+              .filter((arm) => isObj(arm) && isObj(arm._relevance))
+              .map((arm) => arm._relevance as Input);
+            if (relArms.length !== 1) {
+              engineFault(
+                "select._relevance requires orderBy._relevance or orderBy._rank with exactly one _relevance arm."
+              );
+            }
+            prepared.push({
+              kind: "relevance",
+              name: RELEVANCE_FIELD,
+              specification: relArms[0]!,
+              fromRank: true,
+            });
           }
-          prepared.push({
-            kind: "relevance",
-            name: RELEVANCE_FIELD,
-            specification: relEntry._relevance as Input,
-          });
           fields[RELEVANCE_FIELD] = {
             kind: "scalar",
             type: "number",

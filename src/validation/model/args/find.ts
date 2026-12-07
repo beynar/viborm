@@ -1,4 +1,4 @@
-import type { AnyModel } from "@schema/model";
+import { type AnyModel, getModelKeyCatalog } from "@schema/model";
 import type { NonPointScalarKeys } from "@schema/model/helper";
 import { isRecord } from "@validation/value-guards";
 import { enum_ } from "../../primitives/enum";
@@ -96,17 +96,97 @@ const hasOrderByKey = (orderBy: unknown, key: string): boolean => {
   return isRecord(orderBy) && orderBy[key] !== undefined;
 };
 
-const refuseInvalidFindClauses = (
-  args: Record<string, unknown>
-): string | undefined => {
-  const select = args.select;
-  if (isRecord(select) && select._relevance === true) {
-    if (!hasOrderByKey(args.orderBy, "_relevance")) {
-      return "'select._relevance' requires 'orderBy._relevance'.";
+const extractRankSpec = (orderBy: unknown): Record<string, unknown> | undefined => {
+  if (Array.isArray(orderBy)) {
+    const found = orderBy.find((item) => isRecord(item) && item._rank !== undefined);
+    return isRecord(found) && isRecord(found._rank) ? found._rank : undefined;
+  }
+  return isRecord(orderBy) && isRecord(orderBy._rank) ? orderBy._rank : undefined;
+};
+
+const countDistanceTerms = (entries: readonly unknown[]): number => {
+  let count = 0;
+  for (const entry of entries) {
+    if (!isRecord(entry)) continue;
+    for (const val of Object.values(entry)) {
+      if (isRecord(val) && val._distance !== undefined) count++;
     }
   }
-  return undefined;
+  return count;
 };
+
+const countRelevanceTerms = (entries: readonly unknown[]): number => {
+  let count = 0;
+  for (const entry of entries) {
+    if (isRecord(entry) && entry._relevance !== undefined) count++;
+  }
+  return count;
+};
+
+const refuseInvalidFindClauses =
+  (model: AnyModel) =>
+  (args: Record<string, unknown>): string | undefined => {
+    const orderBy = args.orderBy;
+    const rankSpec = extractRankSpec(orderBy);
+    if (rankSpec !== undefined) {
+      if (Array.isArray(orderBy)) {
+        if (orderBy.length > 1) {
+          return "'orderBy._rank' cannot be combined with other 'orderBy' items.";
+        }
+        const first = orderBy[0];
+        if (
+          isRecord(first) &&
+          Object.keys(first).filter((k) => first[k] !== undefined).length > 1
+        ) {
+          return "'orderBy._rank' cannot be combined with other 'orderBy' keys.";
+        }
+      } else if (
+        isRecord(orderBy) &&
+        Object.keys(orderBy).filter((k) => orderBy[k] !== undefined).length > 1
+      ) {
+        return "'orderBy._rank' cannot be combined with other 'orderBy' keys.";
+      }
+      if (args.cursor !== undefined) {
+        return "'orderBy._rank' cannot be used with 'cursor'.";
+      }
+      if (typeof args.take === "number" && args.take < 0) {
+        return "'orderBy._rank' cannot be used with negative 'take'.";
+      }
+      if (getModelKeyCatalog(model).addressableKeys.length === 0) {
+        return "'orderBy._rank' requires a model or view with a key.";
+      }
+    }
+    const select = args.select;
+    if (isRecord(select)) {
+      if (select._score === true && rankSpec === undefined) {
+        return "'select._score' requires 'orderBy._rank'.";
+      }
+      if (select._relevance === true) {
+        const hasTopRel = hasOrderByKey(orderBy, "_relevance");
+        const rankRelCount = rankSpec
+          ? countRelevanceTerms(rankSpec.by as unknown[])
+          : 0;
+        if (!hasTopRel && rankRelCount !== 1) {
+          return "'select._relevance' requires 'orderBy._relevance' or a single '_relevance' arm in 'orderBy._rank'.";
+        }
+      }
+      if (select._distance === true) {
+        const topEntries = Array.isArray(orderBy)
+          ? orderBy
+          : orderBy
+            ? [orderBy]
+            : [];
+        const topDistCount = countDistanceTerms(topEntries);
+        const rankDistCount = rankSpec
+          ? countDistanceTerms(rankSpec.by as unknown[])
+          : 0;
+        if (topDistCount !== 1 && rankDistCount !== 1) {
+          return "'select._distance: true' requires a single '_distance' term in 'orderBy' or 'orderBy._rank'.";
+        }
+      }
+    }
+    return undefined;
+  };
 
 const getFindArgs =
   (operation: "findFirst" | "findMany") =>
@@ -127,7 +207,7 @@ const getFindArgs =
           omit: lazyRef(() => core.omit),
           distinct: lazyRef(() => getDistinctSchema(model)),
         },
-        { optional: true, refuse: refuseInvalidFindClauses }
+        { optional: true, refuse: refuseInvalidFindClauses(model) }
       ),
       model,
       operation
