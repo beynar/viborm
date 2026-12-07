@@ -7,6 +7,8 @@ import type { VectorSchema } from "@validation/primitives/vector";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
   type OmitMode,
   refuseBuilder,
   type ScalarState,
@@ -75,6 +77,19 @@ export class VectorScalar<
       State,
       {
         readonly omit: M;
+      }
+    >
+  >;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => VectorScalar<
+    UpdateState<
+      State,
+      {
+        readonly generated: true;
+        readonly hasDefault: false;
+        readonly default: undefined;
       }
     >
   >;

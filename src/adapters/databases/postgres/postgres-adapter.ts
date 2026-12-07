@@ -92,6 +92,8 @@ import {
   pipeConcat,
 } from "../../shared/standard-sql";
 import { arrayLiteralText } from "./array-literal";
+import { tsvectorFulltext } from "./fulltext/tsvector";
+import type { PostgresFulltextEngine } from "./fulltext/types";
 
 const quoteIdent = createIdentifierQuoter('"');
 /**
@@ -658,8 +660,13 @@ export class PostgresAdapter implements DatabaseAdapter {
    */
   declare readonly namespace: string;
   readonly geoPoint: GeoPointSql | undefined;
+  readonly fulltext: PostgresFulltextEngine;
 
-  constructor(namespace = "public", postgis = false) {
+  constructor(
+    namespace = "public",
+    postgis = false,
+    fulltext?: PostgresFulltextEngine
+  ) {
     installAdapterNamespace(this, namespace, "postgresql");
     // Reads the installed value, so it cannot be a field initializer: those run
     // before the constructor body.
@@ -672,6 +679,13 @@ export class PostgresAdapter implements DatabaseAdapter {
             this.capabilities.namesQualifiedColumns
           );
     installGeoPointSql(this, postgis ? createPgGeoPoint(this) : undefined);
+    const engine = fulltext ?? tsvectorFulltext();
+    const ns = this.namespace;
+    this.fulltext = Object.freeze<PostgresFulltextEngine>({
+      ...engine,
+      match: (ctx) => engine.match(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
+      score: (ctx) => engine.score(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
+    });
     const capabilities = this.capabilities;
     let batchRefs: BatchReferenceSqlAdapter | undefined;
     installAdapterInternals(this, {

@@ -329,6 +329,11 @@ export type PreparedProjectionField =
       readonly field: string;
       readonly specification: Input;
     }
+  | {
+      readonly kind: "relevance";
+      readonly name: string;
+      readonly specification: Input;
+    }
   | ({
       readonly kind: "relation";
       readonly name: string;
@@ -1020,6 +1025,8 @@ export interface ResultRefusal {
 
 /** The public output name of a `_distance` projection, stated once. */
 const DISTANCE_FIELD = "_distance";
+/** The public output name of a `_relevance` projection, stated once. */
+const RELEVANCE_FIELD = "_relevance";
 /**
  * The private recursive carrier's member names, stated once: the one wire
  * vocabulary the recursive lowering writes and `decodeRecursiveCarrier` reads.
@@ -1061,7 +1068,7 @@ const QUANTIFIERS: ReadonlySet<string> = new Set(
   "is isNot some every none".split(" ")
 );
 const FILTER_OPERATORS: ReadonlySet<string> = new Set(
-  "equals not in notIn lt lte gt gte contains startsWith endsWith mode has hasEvery hasSome isEmpty path string_contains string_starts_with string_ends_with array_contains array_starts_with array_ends_with within distance".split(
+  "equals not in notIn lt lte gt gte contains startsWith endsWith mode search has hasEvery hasSome isEmpty path string_contains string_starts_with string_ends_with array_contains array_starts_with array_ends_with within distance".split(
     " "
   )
 );
@@ -2866,6 +2873,32 @@ export abstract class Queries {
           fields,
           prepared
         );
+        continue;
+      }
+      if (name === RELEVANCE_FIELD) {
+        if (selection === true) {
+          const orderEntries = isArr(args.orderBy)
+            ? args.orderBy
+            : args.orderBy
+              ? [args.orderBy]
+              : [];
+          const relEntry = orderEntries.find(
+            (entry) => isObj(entry) && entry._relevance !== undefined
+          );
+          if (!relEntry || !isObj(relEntry._relevance)) {
+            engineFault("select._relevance requires orderBy._relevance.");
+          }
+          prepared.push({
+            kind: "relevance",
+            name: RELEVANCE_FIELD,
+            specification: relEntry._relevance as Input,
+          });
+          fields[RELEVANCE_FIELD] = {
+            kind: "scalar",
+            type: "number",
+            nullable: false,
+          };
+        }
         continue;
       }
       const isRel = Boolean(rels[name]);

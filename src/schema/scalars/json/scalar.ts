@@ -13,6 +13,8 @@ import {
   type DefaultValue,
   type DefaultValueInput,
   refuseBuilder,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
   type OmitMode,
   type ScalarState,
   scalarChain,
@@ -78,6 +80,19 @@ export class JsonScalar<
       State,
       {
         readonly omit: M;
+      }
+    >
+  >;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => JsonScalar<
+    UpdateState<
+      State,
+      {
+        readonly generated: true;
+        readonly hasDefault: false;
+        readonly default: undefined;
       }
     >
   >;

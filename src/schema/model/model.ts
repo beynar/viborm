@@ -128,10 +128,20 @@ export interface IndexOptions {
   efConstruction?: number;
   /** IVFFlat number of inverted lists (positive integer). */
   lists?: number;
+  /** Text search language/config for fulltext indexes (e.g. "english", "french", "simple"). */
+  language?: string;
 }
 
 type OrdinaryIndexOptions = Pick<IndexOptions, "name" | "unique" | "where"> & {
-  type?: Exclude<IndexType, "spatial" | "vector">;
+  type?: Exclude<IndexType, "spatial" | "vector" | "fulltext">;
+};
+
+export type FulltextIndexOptions = {
+  name?: string;
+  type: "fulltext";
+  language?: string;
+  unique?: never;
+  where?: string;
 };
 
 type GeoPointSpatialIndexOptions = {
@@ -587,6 +597,21 @@ export class Model<State extends ModelState> {
     >]: UpdateState<
       State,
       { indexes: UpdateIndexDefinition<State, { fields: [Key]; options: O }> }
+    >[KState];
+  }>;
+  index<
+    const Keys extends PortableKeyScalarKeys<State["scalars"]>[],
+    const O extends FulltextIndexOptions,
+  >(
+    fields: Keys,
+    options: ExactOptions<O, FulltextIndexOptions>
+  ): Model<{
+    [KState in keyof UpdateState<
+      State,
+      { indexes: UpdateIndexDefinition<State, { fields: Keys; options: O }> }
+    >]: UpdateState<
+      State,
+      { indexes: UpdateIndexDefinition<State, { fields: Keys; options: O }> }
     >[KState];
   }>;
   index(fields: string[], options: IndexOptions = {}): Model<any> {

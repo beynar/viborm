@@ -31,6 +31,8 @@ export type DeclaredModelShape = ModelShape & {
   readonly _count?: "`_count` is reserved for relation counts (F010)";
   readonly _aggregate?: "`_aggregate` is reserved for relation aggregates (F010)";
   readonly _distance?: "`_distance` is reserved for distance results (F010)";
+  readonly _score?: "`_score` is reserved for hybrid ranking scores (F010)";
+  readonly _relevance?: "`_relevance` is reserved for full-text relevance scores (F010)";
   readonly $through?: "`$through` is reserved for a relation's link row (F010)";
 };
 
@@ -137,7 +139,9 @@ export type RequiredScalarKeys<T extends ModelShape> = {
   [K in keyof T]: T[K] extends Scalar
     ? T[K]["~"]["state"]["optional"] extends true
       ? never
-      : ToString<K>
+      : T[K]["~"]["state"]["generated"] extends true
+        ? never
+        : ToString<K>
     : never;
 }[keyof T];
 

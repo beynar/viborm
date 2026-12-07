@@ -212,6 +212,14 @@ export function fingerprintSnapshot(
           nullable: column.nullable,
           default: normalizeDefault(column.default, column.type) ?? null,
           autoIncrement: column.autoIncrement ?? false,
+          ...(column.generated
+            ? {
+                generated: {
+                  stored: column.generated.stored,
+                  hash: column.generated.hash,
+                },
+              }
+            : {}),
           ...(column.type.toUpperCase() === "VIBORM_GEO_TEXT"
             ? { geoPointEncoding: column.geoPointEncoding ?? "legacy" }
             : {}),
@@ -300,6 +308,7 @@ function indexProjection(index: IndexDef) {
         columns: index.columns,
         unique: index.unique ?? false,
         type: index.type ?? "btree",
+        ...(index.language ? { language: index.language } : {}),
         ...(index.vector ? { vector: index.vector } : {}),
         where: index.where?.trim() || null,
       };

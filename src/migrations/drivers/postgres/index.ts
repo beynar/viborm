@@ -1,3 +1,5 @@
+import { tsvectorFulltext } from "@adapters/databases/postgres/fulltext/tsvector";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { PostgresAdapter } from "@adapters/databases/postgres/postgres-adapter";
 import { isGeneratorDefault } from "@schema/scalars/common";
 import { nativeTypeFor } from "@schema/scalars/native-types";
@@ -34,6 +36,7 @@ import {
   isPostgresTextToUuid,
   postgresTextToUuidGuard,
 } from "../../identifier-conversion";
+import { formatGeneratedColumnMarker } from "../../generated-column";
 import { domainHash, HASH_DOMAIN, type Sha256 } from "../../identity";
 import {
   RAW_INDEX_MARKER_PREFIX,
@@ -764,7 +767,15 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     });
   }
 
+  private get fulltextEngine(): PostgresFulltextEngine {
+    const adapterFt = this.executionDriver?.adapter.fulltext as
+      | PostgresFulltextEngine
+      | undefined;
+    return adapterFt?.migration ? adapterFt : tsvectorFulltext();
+  }
+
   override finalizeTable(table: TableDef): TableDef {
+    const defaultFtLang = this.fulltextEngine.migration.defaultLanguage;
     return {
       ...table,
       ...(table.primaryKey?.name
@@ -787,6 +798,11 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         ...index,
         name: derivedMigrationName(index.name),
         ...(index.type === "spatial" ? { type: "gist" as const } : {}),
+        ...(index.type === "fulltext" &&
+        index.language === undefined &&
+        defaultFtLang !== undefined
+          ? { language: defaultFtLang }
+          : {}),
       })),
     };
   }
@@ -1001,6 +1017,14 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       `CREATE TABLE ${pgQualify(this, table.name)} (\n  ${columnDefs.join(",\n  ")}\n)`,
     ];
 
+    for (const col of table.columns) {
+      if (col.generated) {
+        statements.push(
+          `COMMENT ON COLUMN ${pgQualify(this, table.name)}.${this.escapeIdentifier(col.name)} IS ${this.escapeValue(formatGeneratedColumnMarker(col.generated))}`
+        );
+      }
+    }
+
     for (const idx of table.indexes) {
       const created = this.generateCreateIndex(
         { type: "createIndex", tableName: table.name, index: idx },
@@ -1046,9 +1070,17 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     return name || derivedMigrationName(`${tableName}_pkey`);
   }
 
-  generateAddColumn(op: AddColumnOperation, context: DDLContext): string {
+  generateAddColumn(
+    op: AddColumnOperation,
+    context: DDLContext
+  ): string | readonly string[] {
     const colDef = this.generateColumnDef(op.column, context);
-    return `ALTER TABLE ${pgQualify(this, op.tableName)} ADD COLUMN ${colDef}`;
+    const addSql = `ALTER TABLE ${pgQualify(this, op.tableName)} ADD COLUMN ${colDef}`;
+    if (!op.column.generated) return addSql;
+    return [
+      addSql,
+      `COMMENT ON COLUMN ${pgQualify(this, op.tableName)}.${this.escapeIdentifier(op.column.name)} IS ${this.escapeValue(formatGeneratedColumnMarker(op.column.generated))}`,
+    ];
   }
 
   generateDropColumn(op: DropColumnOperation, _context: DDLContext): string {
@@ -1076,6 +1108,41 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     const table = pgQualify(this, tableName);
     const col = this.escapeIdentifier(columnName);
     const alter = `ALTER TABLE ${table} ALTER COLUMN ${col}`;
+
+    const generatedChanged =
+      Boolean(from.generated) !== Boolean(to.generated) ||
+      (from.generated !== undefined &&
+        to.generated !== undefined &&
+        (from.generated.stored !== to.generated.stored ||
+          from.generated.hash !== to.generated.hash));
+    if (generatedChanged) {
+      if (
+        from.generated &&
+        to.generated &&
+        from.generated.stored === to.generated.stored &&
+        from.type === to.type &&
+        to.generated.expression
+      ) {
+        statements.push(
+          `${alter} SET EXPRESSION AS (${to.generated.expression})`
+        );
+        if (from.nullable !== to.nullable) {
+          statements.push(`${alter} ${to.nullable ? "DROP" : "SET"} NOT NULL`);
+        }
+        statements.push(
+          `COMMENT ON COLUMN ${table}.${col} IS ${this.escapeValue(formatGeneratedColumnMarker(to.generated))}`
+        );
+        return statements;
+      }
+      statements.push(`ALTER TABLE ${table} DROP COLUMN ${col}`);
+      const added = this.generateAddColumn(
+        { type: "addColumn", tableName, column: to },
+        context
+      );
+      if (typeof added === "string") statements.push(added);
+      else statements.push(...added);
+      return statements;
+    }
 
     const conversion = decimalConversionRequired(from, to);
     let decimalConstraint: string | undefined;
@@ -1277,6 +1344,34 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       const concurrently = context.lowLock === "add" ? " CONCURRENTLY" : "";
       const column = this.escapeIdentifier(index.columns[0]!);
       return `CREATE INDEX${concurrently} ${this.escapeIdentifier(index.name)} ON ${pgQualify(this, tableName)} USING ${vec.method} (${column} ${opclass})${withClause}${where}`;
+    }
+    if (index.type === "fulltext") {
+      const targetTable = this.schemaAtOperation(context)?.tables.find(
+        (t) => t.name === tableName
+      );
+      const colTypes = new Map(
+        (targetTable?.columns ?? []).map((c) => [c.name, c.type.toLowerCase()])
+      );
+      const columnIsTsvector = index.columns.map(
+        (c) => colTypes.get(c) === "tsvector"
+      );
+      let sqlStmt = this.fulltextEngine.migration.createIndex({
+        tableRef: pgQualify(this, tableName),
+        indexName: index.name,
+        columns: index.columns,
+        columnIsTsvector,
+        language: index.language,
+        where: index.where,
+        quoteIdentifier: (id) => this.escapeIdentifier(id),
+        escapeValue: (val) => this.escapeValue(val),
+      });
+      if (context.lowLock === "add") {
+        sqlStmt = sqlStmt.replace(
+          /^CREATE INDEX\b/i,
+          "CREATE INDEX CONCURRENTLY"
+        );
+      }
+      return sqlStmt;
     }
     const physicalType = index.type === "spatial" ? "gist" : index.type;
     this.validateIndexType(physicalType, index.name);

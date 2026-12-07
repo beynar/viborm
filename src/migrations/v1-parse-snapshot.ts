@@ -12,7 +12,8 @@ import {
   canonicalizeJson,
   parseJsonBytes,
 } from "./canonical-json";
-import { domainHash, HASH_DOMAIN, type Sha256 } from "./identity";
+import { domainHash, HASH_DOMAIN, isSha256, type Sha256 } from "./identity";
+import { generatedColumnHash } from "./generated-column";
 import {
   parseExtensionRequirement,
   rawIndexFields,
@@ -63,11 +64,13 @@ const TABLE_REQUIRED_KEYS = ks(
   "columns foreignKeys indexes name uniqueConstraints"
 );
 const COLUMN_KEYS = ks(
-  "autoIncrement dateTime geoPointEncoding decimal default name nullable type"
+  "autoIncrement dateTime geoPointEncoding generated decimal default name nullable type"
 );
+const GENERATED_COLUMN_KEYS = ks("expression hash stored");
+const GENERATED_COLUMN_REQUIRED_KEYS = ks("hash stored");
 const DECIMAL_KEYS = ks("precision scale");
 const PRIMARY_KEY_KEYS = ks("columns name withoutRowid");
-const INDEX_KEYS = ks("columns name raw type unique vector where");
+const INDEX_KEYS = ks("columns language name raw type unique vector where");
 const VECTOR_INDEX_KEYS = ks("efConstruction lists m method metric storage");
 const VECTOR_INDEX_REQUIRED_KEYS = ks("method metric");
 const RAW_INDEX_KEYS = ks("hash requires template");
@@ -149,6 +152,32 @@ function parseColumn(value: unknown, label: string): ColumnDef {
       refuse(`${label} cannot be both dateTime and decimal`);
     column.dateTime = record.dateTime;
   }
+  if ("generated" in record) {
+    const gen = exactObject(
+      record.generated,
+      GENERATED_COLUMN_KEYS,
+      GENERATED_COLUMN_REQUIRED_KEYS,
+      `${label}.generated`
+    );
+    const stored = parseBoolean(gen.stored, `${label}.generated.stored`);
+    const hash = reqStr(gen, "hash", `${label}.generated`);
+    if (!isSha256(hash)) refuse(`${label}.generated.hash invalid`);
+    const expression =
+      "expression" in gen
+        ? reqStr(gen, "expression", `${label}.generated`)
+        : undefined;
+    if (
+      expression !== undefined &&
+      generatedColumnHash(expression, stored) !== hash
+    ) {
+      refuse(`${label}.generated.hash does not match expression`);
+    }
+    column.generated = {
+      ...(expression !== undefined ? { expression } : {}),
+      stored,
+      hash,
+    };
+  }
   return column;
 }
 
@@ -212,6 +241,11 @@ function parseIndex(value: unknown, label: string): IndexDef {
       ] as const,
       `${label}.type invalid`
     );
+  if ("language" in record) {
+    if (index.type !== "fulltext")
+      refuse(`${label}.language requires type "fulltext"`);
+    index.language = reqStr(record, "language", label);
+  }
   if ("vector" in record) {
     if (index.type !== "vector")
       refuse(`${label}.vector requires type "vector"`);

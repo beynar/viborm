@@ -33,6 +33,7 @@ import {
 } from "../shared";
 import { refuseUnknownDriverConfigKeys } from "../shared/driver-options";
 import { CLEANUP_BOUND_MS } from "../shared/pinned-session";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import { learnRelationLimit } from "../shared/relation-bound";
 import type { QueryResult } from "../types";
@@ -145,6 +146,7 @@ export interface BunSQLDriverOptions {
   options?: BunSQLOptions;
   pgvector?: boolean;
   postgis?: boolean;
+  fulltext?: PostgresFulltextEngine;
   /** Each relation filter body a statement repeats is stated once (default `true`); `false` keeps every body inline. */
   sharedRelationBodies?: boolean;
   /** The most relations (`FROM` items) one statement may reference: past it, a statement repeating recursive filters states them as key sets, which some plans pay for. PlanetScale Neki refuses more than 256: Bun SQL keeps no startup message, so set 256 there; absent, Neki's first refusal teaches it 256 (that statement fails). A stated bound always wins. Only where relation bodies are shared. */
@@ -169,6 +171,7 @@ const BUN_SQL_CONFIG_KEYS: Record<keyof BunSQLDriverOptions, true> = {
   options: true,
   pgvector: true,
   postgis: true,
+  fulltext: true,
   sharedRelationBodies: true,
   relationsPerStatement: true,
   namespace: true,

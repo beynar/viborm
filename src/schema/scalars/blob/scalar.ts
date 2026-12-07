@@ -7,6 +7,8 @@ import v from "@validation/primitives/v";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
   type OmitMode,
   type ScalarState,
   scalarChain,
@@ -73,6 +75,19 @@ export class BlobScalar<
       State,
       {
         readonly omit: M;
+      }
+    >
+  >;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => BlobScalar<
+    UpdateState<
+      State,
+      {
+        readonly generated: true;
+        readonly hasDefault: false;
+        readonly default: undefined;
       }
     >
   >;

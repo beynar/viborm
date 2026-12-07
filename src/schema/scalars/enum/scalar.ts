@@ -8,6 +8,8 @@ import type { ComputeInput, ComputeOutput, VibSchema } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -123,6 +125,21 @@ export class EnumScalar<
   override omit<const M extends OmitMode>(mode: M) {
     return super.omit(mode) as EnumScalar<
       UpdateState<this["~"]["state"], { readonly omit: M }>
+    >;
+  }
+  override generated(
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) {
+    return super.generated(expression, options) as EnumScalar<
+      UpdateState<
+        this["~"]["state"],
+        {
+          readonly generated: true;
+          readonly hasDefault: false;
+          readonly default: undefined;
+        }
+      >
     >;
   }
 

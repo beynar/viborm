@@ -1,16 +1,19 @@
 import type { AnyModel } from "@schema/model";
 import type { DecimalListScalarKeys, StringKeyOf } from "@schema/model/helper";
 import type { ScalarState } from "@schema/scalars";
+import { idDomainOfState } from "@schema/scalars/string/id-domain";
 import { array } from "../../primitives/array";
 import { boolean } from "../../primitives/boolean";
 import { enum_ } from "../../primitives/enum";
 import { lazyEntriesFromObject } from "../../primitives/from-object";
 import { patchValidate } from "../../primitives/helpers";
+import { isCompactIdFormat } from "../../primitives/id-codec";
 import { number } from "../../primitives/number";
 import { object } from "../../primitives/object";
 import { noOperandExpression } from "../../primitives/operand";
 import { point } from "../../primitives/point";
 import { refused } from "../../primitives/refused";
+import { string } from "../../primitives/string";
 import { union } from "../../primitives/union";
 import type { V } from "../../primitives/v";
 import type { VibSchema } from "../../types";
@@ -18,8 +21,24 @@ import type { ScalarSchemas } from "../index";
 
 const orderEnum = enum_(["asc", "desc"]);
 const vectorDistanceMetricSchema = enum_(["l2", "cosine", "ip"]);
+const fulltextModeSchema = enum_(["plain", "websearch", "phrase"]);
+const relevanceStringSchema = string();
 const forbiddenOrderByKeySchema = (key: string): VibSchema<never, never> =>
   refused(`OrderBy key '${key}' is not valid here.`);
+
+const refuseInvalidRelevance = (
+  entry: Record<string, unknown>
+): string | undefined => {
+  const fields = entry.fields;
+  if (!Array.isArray(fields) || fields.length === 0) {
+    return "'_relevance.fields' requires at least one field.";
+  }
+  const search = entry.search;
+  if (typeof search !== "string" || search.trim().length === 0) {
+    return "'_relevance.search' must be a non-empty string.";
+  }
+  return undefined;
+};
 
 export const sortOrderSchema = union([
   orderEnum,
@@ -140,6 +159,30 @@ export function isDecimalListScalarKey<M extends AnyModel>(
  * chosen per row). Both entries exist, because the family key set is identical
  * across cardinalities — see `relations/polymorphic/index.ts` for why.
  */
+export interface RelevanceOrderInput<Field extends string = string> {
+  readonly fields: readonly Field[];
+  readonly search: string;
+  readonly mode?: "plain" | "websearch" | "phrase" | undefined;
+  readonly language?: string | undefined;
+  readonly sort?: "asc" | "desc" | undefined;
+  readonly index?: string | undefined;
+}
+
+type SearchableStringScalarKeys<M extends AnyModel> = {
+  [K in keyof ModelScalars<M>]: ScalarStateOf<
+    ModelScalars<M>[K]
+  >["type"] extends "string"
+    ? ScalarStateOf<ModelScalars<M>[K]>["array"] extends true
+      ? never
+      : K & string
+    : never;
+}[keyof ModelScalars<M>];
+
+export type RelevanceOrderSchema<M extends AnyModel> = VibSchema<
+  RelevanceOrderInput<SearchableStringScalarKeys<M>>,
+  RelevanceOrderInput<SearchableStringScalarKeys<M>>
+>;
+
 export type OrderBySchema<
   M extends AnyModel,
   F extends ScalarSchemas<M>,
@@ -150,8 +193,9 @@ export type OrderBySchema<
     V.FromKeys<
       ModelDecimalListScalarKeys<M>[],
       DecimalListOrderByRefusalSchema
-    >["entries"] &
-    V.FromObject<F["relations"], "orderBy">["entries"] &
+    >["entries"] & {
+      _relevance: RelevanceOrderSchema<M>;
+    } & V.FromObject<F["relations"], "orderBy">["entries"] &
     V.FromObject<F["polymorphic"], "orderBy">["entries"]
 >;
 export const getOrderBySchema = <
@@ -163,8 +207,18 @@ export const getOrderBySchema = <
 ): OrderBySchema<M, F> => {
   const entries: Record<string, VibSchema<any, any>> = {};
   const scalars = model["~"].state.scalars;
+  const searchableFields: string[] = [];
   for (const fieldName of Object.keys(scalars) as ModelScalarKey<M>[]) {
-    const type = scalars[fieldName]["~"].state.type;
+    const state = scalars[fieldName]["~"].state;
+    const type = state.type;
+    const idDomain = idDomainOfState(state);
+    if (
+      type === "string" &&
+      !state.array &&
+      !(idDomain !== undefined && isCompactIdFormat(idDomain.format))
+    ) {
+      searchableFields.push(fieldName);
+    }
     entries[fieldName] = isDecimalListScalarKey(model, fieldName)
       ? decimalListOrderByRefusalSchema
       : type === "vector"
@@ -174,8 +228,24 @@ export const getOrderBySchema = <
           : sortOrderSchema;
   }
 
+  const relevanceSchema = object(
+    {
+      fields: array(enum_(searchableFields as SearchableStringScalarKeys<M>[])),
+      search: relevanceStringSchema,
+      mode: fulltextModeSchema,
+      language: relevanceStringSchema,
+      sort: orderEnum,
+      index: relevanceStringSchema,
+    },
+    {
+      atLeast: ["fields", "search"],
+      refuse: refuseInvalidRelevance,
+    }
+  );
+
   const schema = object({
     ...entries,
+    _relevance: relevanceSchema,
     ...lazyEntriesFromObject<F["relations"], "orderBy">(
       fieldSchemas.relations,
       "orderBy"

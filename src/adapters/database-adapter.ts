@@ -51,6 +51,49 @@ export interface PeriodSql {
   readonly text: (period: Sql) => Sql;
 }
 
+/** Full-text search query parsing modes. */
+export type FulltextSearchMode = "plain" | "websearch" | "phrase";
+
+export interface FulltextColumnRef {
+  /** Quoted column SQL expression (e.g. `"t0"."snippet"`). */
+  readonly column: Sql;
+  /** Physical SQL column name. */
+  readonly columnName: string;
+  /** Logical schema field name. */
+  readonly fieldName: string;
+  /** True when the column stores native PostgreSQL `tsvector`. */
+  readonly isPrecomputedTsvector: boolean;
+}
+
+export interface FulltextMatchContext {
+  readonly tableAlias: string;
+  readonly tableName: string;
+  readonly namespace?: string | undefined;
+  readonly columns: readonly FulltextColumnRef[];
+  readonly query: string;
+  readonly mode: FulltextSearchMode;
+  readonly language?: string | undefined;
+  readonly indexName?: string | undefined;
+  readonly isView?: boolean | undefined;
+}
+
+export interface FulltextScoreResult {
+  /** Higher-is-better numeric relevance score expression. */
+  readonly expr: Sql;
+  /** Default best-first order direction (always `"desc"`). */
+  readonly direction: "desc";
+  /** Optional match predicate to exclude non-matching rows when ranking. */
+  readonly match?: Sql | undefined;
+}
+
+/** Optional dialect-owned full-text search SQL protocol. */
+export interface FulltextSql {
+  readonly engineId: string;
+  readonly requiresBaseTableCtid?: boolean | undefined;
+  readonly match: (ctx: FulltextMatchContext) => Sql;
+  readonly score: (ctx: FulltextMatchContext) => FulltextScoreResult;
+}
+
 /** The one physical SQL vocabulary for a logical EPSG:4326 GeoPoint. */
 export interface GeoPointSql {
   /** Construct a stored point from already-bound longitude and latitude. */
@@ -128,6 +171,8 @@ export interface EngineFacts
   extends Pick<DatabaseAdapter, "namespace" | "capabilities" | "result"> {
   /** Set when this database holds a geographic point, however it writes one. */
   readonly geoPoint?: object;
+  /** Set when this database supports full-text search. */
+  readonly fulltext?: FulltextSql;
   readonly mutations: Pick<
     DatabaseAdapter["mutations"],
     "skipDuplicatesStrategy" | "upserted"
@@ -968,6 +1013,9 @@ export interface DatabaseAdapter {
     /** Abort unless the provided SELECT returns no rows. */
     notExists: (query: Sql) => Sql;
   };
+
+  /** Optional dialect-owned full-text search protocol. */
+  readonly fulltext?: FulltextSql | undefined;
 
   capabilities: DatabaseAdapterCapabilities;
 

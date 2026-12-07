@@ -34,6 +34,7 @@ export {
 } from "./orderby";
 // Select/Include exports
 export {
+  getFindSelectSchema,
   getIncludeSchema,
   getScalarSelectSchema,
   getSelectSchema,
@@ -98,6 +99,7 @@ import {
 } from "./filter";
 import { getOrderBySchema, type OrderBySchema } from "./orderby";
 import {
+  getFindSelectSchema,
   getIncludeSchema,
   getScalarSelectSchema,
   getSelectSchema,
@@ -153,6 +155,8 @@ export type CoreSchemas<M extends AnyModel, F extends ScalarSchemas<M>> = {
   create: CreateSchema<M, F>;
   update: UpdateSchema<M, F>;
   select: SelectSchema<M, F>;
+  /** Root `findMany`/`findFirst` runtime select including `_relevance`. */
+  findSelect: SelectSchema<M, F>;
   /**
    * The negative projection (see `src/validation/model/args/omit.ts`). Keyed on
    * the scalars a query may project, so a model-level `.omit()`-ed field cannot
@@ -197,6 +201,7 @@ export const getCoreSchemas = <M extends AnyModel, F extends ScalarSchemas<M>>(
     create: () => getCreateSchema(model, fieldSchemas, slots),
     update: () => getUpdateSchema<M, F>(fieldSchemas),
     select: () => getSelectSchema(model, fieldSchemas, slots),
+    findSelect: () => getFindSelectSchema(model, fieldSchemas, slots),
     omit: () => getOmitSchema(model),
     // Self-referential, and safe: `lazyRecord` builds each entry on first
     // access, long after `core` is bound.

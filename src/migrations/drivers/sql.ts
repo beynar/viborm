@@ -425,13 +425,30 @@ export abstract class SqlMigrationDriver
     const columnType = this.formatColumnType(column, context);
     parts.push(columnType);
 
+    if (column.generated) {
+      if (!column.generated.expression) {
+        throw new MigrationError(
+          `Generated column "${column.name}" has no SQL expression to emit.`,
+          VibORMErrorCode.MIGRATION_INVALID_STATE,
+          { meta: { column: column.name } }
+        );
+      }
+      parts.push(
+        `GENERATED ALWAYS AS (${column.generated.expression}) ${column.generated.stored ? "STORED" : "VIRTUAL"}`
+      );
+    }
+
     // NOT NULL constraint
     if (!column.nullable) {
       parts.push("NOT NULL");
     }
 
-    // DEFAULT clause (skip for auto-increment columns)
-    if (column.default !== undefined && !column.autoIncrement) {
+    // DEFAULT clause (skip for auto-increment and generated columns)
+    if (
+      column.default !== undefined &&
+      !column.autoIncrement &&
+      !column.generated
+    ) {
       parts.push(`DEFAULT ${column.default}`);
     }
 

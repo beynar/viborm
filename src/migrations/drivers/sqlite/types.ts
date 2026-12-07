@@ -37,6 +37,7 @@ export interface SqliteColumn {
   notnull: SqliteInt;
   dflt_value: string | null;
   pk: SqliteInt;
+  hidden?: SqliteInt;
 }
 
 export interface SqliteIndex {

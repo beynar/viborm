@@ -162,6 +162,15 @@ async function canonicalizeChangedPredicates(
 // HELPER FUNCTIONS
 // =============================================================================
 
+function generatedColumnEqual(
+  a: ColumnDef["generated"],
+  b: ColumnDef["generated"]
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.stored === b.stored && a.hash === b.hash;
+}
+
 function columnPropertiesEqual(
   a: ColumnDef,
   b: ColumnDef,
@@ -173,6 +182,7 @@ function columnPropertiesEqual(
     Boolean(a.autoIncrement) === Boolean(b.autoIncrement) &&
     normalizeDefault(a.default, a.type) ===
       normalizeDefault(b.default, b.type) &&
+    generatedColumnEqual(a.generated, b.generated) &&
     // The declared domain is compared beside the physical type, not instead of
     // it, because the two carry different amounts of the fact per dialect: a
     // PostgreSQL `numeric(10,5)` spells its whole domain in the type, while a
@@ -307,6 +317,7 @@ function indexesEqual(
     normalizeIndexUnique(a.unique) === normalizeIndexUnique(b.unique) &&
     arraysEqual(a.columns, b.columns) &&
     normalizeIndexType(a.type) === normalizeIndexType(b.type) &&
+    (a.language ?? undefined) === (b.language ?? undefined) &&
     vectorIndexEqual(a.vector, b.vector) &&
     indexWhereEqual(tableName, a, b, canonical)
   );

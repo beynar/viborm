@@ -9,6 +9,8 @@ import {
   createDefaultState,
   type DefaultValueInput,
   listScalarChain,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -110,6 +112,19 @@ export class BooleanScalar<
       State,
       {
         readonly omit: M;
+      }
+    >
+  >;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => BooleanScalar<
+    UpdateState<
+      State,
+      {
+        readonly generated: true;
+        readonly hasDefault: false;
+        readonly default: undefined;
       }
     >
   >;

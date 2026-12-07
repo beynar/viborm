@@ -1,5 +1,6 @@
 import type { AnyModel } from "@schema/model";
 import type { NonPointScalarKeys } from "@schema/model/helper";
+import { isRecord } from "@validation/value-guards";
 import { enum_ } from "../../primitives/enum";
 import { lazyRef } from "../../primitives/lazy";
 import { object } from "../../primitives/object";
@@ -88,6 +89,25 @@ export type FindFirstArgs<
   F extends ScalarSchemas<M>,
 > = FindManyArgs<M, F>;
 
+const hasOrderByKey = (orderBy: unknown, key: string): boolean => {
+  if (Array.isArray(orderBy)) {
+    return orderBy.some((item) => isRecord(item) && item[key] !== undefined);
+  }
+  return isRecord(orderBy) && orderBy[key] !== undefined;
+};
+
+const refuseInvalidFindClauses = (
+  args: Record<string, unknown>
+): string | undefined => {
+  const select = args.select;
+  if (isRecord(select) && select._relevance === true) {
+    if (!hasOrderByKey(args.orderBy, "_relevance")) {
+      return "'select._relevance' requires 'orderBy._relevance'.";
+    }
+  }
+  return undefined;
+};
+
 const getFindArgs =
   (operation: "findFirst" | "findMany") =>
   <M extends AnyModel, F extends ScalarSchemas<M>>(
@@ -102,14 +122,16 @@ const getFindArgs =
           take: paginationTake(),
           skip: paginationSkip(),
           cursor: lazyRef(() => core.whereUnique),
-          ...projectionRefs(core),
+          select: lazyRef(() => core.findSelect),
+          include: lazyRef(() => core.include),
+          omit: lazyRef(() => core.omit),
           distinct: lazyRef(() => getDistinctSchema(model)),
         },
-        { optional: true }
+        { optional: true, refuse: refuseInvalidFindClauses }
       ),
       model,
       operation
-    );
+    ) as FindManyArgs<M, F>;
 
 export const getFindFirstArgs = getFindArgs("findFirst");
 export const getFindManyArgs = getFindArgs("findMany");

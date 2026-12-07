@@ -23,6 +23,7 @@ import {
 } from "../../../adapters/databases/sqlite/storage/sql-lexing";
 import type { SqliteMigrationCapability } from "../../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
+import { parseGeneratedColumnMarker } from "../../generated-column";
 import { RAW_INDEX_MARKER_PREFIX, readRawIndexMarker } from "../../raw-index";
 import type {
   ColumnDef,
@@ -452,8 +453,15 @@ export async function introspect(
 
   if (detailTableNames.length > 0) {
     const detailScope = buildTableScope(detailTableNames);
+    const hasGeneratedTables = tableRows.some(
+      (row) =>
+        detailSet.has(row.name) &&
+        parseGeneratedColumnMarker(row.sql) !== undefined
+    );
     const colsResult = await executeRaw<SqliteColumn & { _tbl: string }>(
-      `SELECT m.name AS _tbl, c.cid, c.name, c.type, c."notnull", c.dflt_value, c.pk FROM sqlite_master m JOIN pragma_table_info(m.name) c ${detailScope.where} ORDER BY m.name, c.cid`,
+      hasGeneratedTables
+        ? `SELECT m.name AS _tbl, c.cid, c.name, c.type, c."notnull", c.dflt_value, c.pk, c.hidden FROM sqlite_master m JOIN pragma_table_xinfo(m.name) c ${detailScope.where} AND c.hidden IN (0, 2, 3) ORDER BY m.name, c.cid`
+        : `SELECT m.name AS _tbl, c.cid, c.name, c.type, c."notnull", c.dflt_value, c.pk FROM sqlite_master m JOIN pragma_table_info(m.name) c ${detailScope.where} ORDER BY m.name, c.cid`,
       detailScope.params
     );
     for (const row of colsResult.rows) {
@@ -587,12 +595,21 @@ export async function introspect(
     const selected =
       managedTables === undefined || managedTables.includes(tableName);
     const definitions = sqliteTableDefinitions(tableRow.sql ?? "");
-    if (
-      selected &&
-      definitions.some((definition) =>
-        sqliteDefinitionKeywords(definition.text).includes("AS")
-      )
-    )
+    const generatedByColumn = new Map<
+      string,
+      { readonly stored: boolean; readonly hash: string }
+    >();
+    let hasUnmanagedGenerated = false;
+    for (const definition of definitions) {
+      if (!sqliteDefinitionKeywords(definition.text).includes("AS")) continue;
+      const marker = parseGeneratedColumnMarker(definition.text);
+      if (marker && definition.columnName !== undefined) {
+        generatedByColumn.set(definition.columnName.toLowerCase(), marker);
+      } else {
+        hasUnmanagedGenerated = true;
+      }
+    }
+    if (selected && hasUnmanagedGenerated)
       throw new MigrationError(
         `SQLite table "${tableName}" has unsupported generated columns.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
@@ -634,6 +651,19 @@ export async function introspect(
 
     for (const col of tableCols) {
       const pk = int(col.pk);
+      const hidden = col.hidden !== undefined ? int(col.hidden) : 0;
+      const generatedMarker = generatedByColumn.get(col.name.toLowerCase());
+      if (
+        selected &&
+        (hidden === 2 || hidden === 3) &&
+        (!generatedMarker || generatedMarker.stored !== (hidden === 3))
+      ) {
+        throw new MigrationError(
+          `SQLite table "${tableName}" has unsupported generated columns.`,
+          VibORMErrorCode.MIGRATION_INVALID_STATE,
+          { meta: { table: tableName, feature: "generated columns" } }
+        );
+      }
       const type = col.type || "TEXT";
       const nullable = sqliteColumnNullable(int(col.notnull), pk, keyIndexed);
       const geoPointEncoding = readSqliteGeoPointColumn(
@@ -648,9 +678,10 @@ export async function introspect(
           ? SQLITE_GEO_POINT_TYPE
           : `${type}${sqliteEnumCheckSuffix(tableSql, col.name) ?? ""}`,
         nullable,
-        default: columnDefault(col.dflt_value),
+        default: generatedMarker ? undefined : columnDefault(col.dflt_value),
         autoIncrement:
           pk === 1 && autoIncrementColumns.has(col.name.toLowerCase()),
+        ...(generatedMarker ? { generated: generatedMarker } : {}),
         // The declared domain, recovered from the reserved CHECK constraint
         // the driver wrote. Nothing else on this dialect carries it: the type
         // is `INTEGER` (or `TEXT`) at every precision and scale, and the

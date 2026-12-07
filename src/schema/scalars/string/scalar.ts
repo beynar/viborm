@@ -17,6 +17,8 @@ import {
   keyedScalarChain,
   rebaseOpts,
   refuseListGenerator,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -243,6 +245,19 @@ export class StringScalar<
       State,
       {
         readonly omit: M;
+      }
+    >
+  >;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => StringScalar<
+    UpdateState<
+      State,
+      {
+        readonly generated: true;
+        readonly hasDefault: false;
+        readonly default: undefined;
       }
     >
   >;

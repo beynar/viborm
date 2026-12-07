@@ -49,6 +49,7 @@ import {
 import { resolveSchemaOrThrow } from "../schema/validation/validator";
 import { heldField, viewFacts } from "../schema/view/facts";
 import type { MigrationDriver } from "./drivers";
+import { serializeGeneratedColumn } from "./generated-column";
 import {
   RAW_INDEX_TEMPLATE_KEY,
   resolveRawIndexTemplate,
@@ -192,6 +193,9 @@ function declaredIndex(
     columns: index.fields.map((field) => model["~"].getFieldName(field).sql),
     unique: index.options.unique ?? false,
     type: index.options.type,
+    ...(index.options.type === "fulltext" && index.options.language
+      ? { language: index.options.language }
+      : {}),
     where: index.options.where,
   };
   if (index.options.type === "vector") {
@@ -469,12 +473,34 @@ export function serializeResolvedModels(
       );
     }
 
+    let generated: ColumnDef["generated"];
+    if (scalarState.generated && scalarState.generatedSpec) {
+      const fieldToColumn = new Map<string, string>();
+      const generatedFields = new Set<string>();
+      for (const [k, s] of Object.entries<Scalar>(model["~"].state.scalars)) {
+        fieldToColumn.set(k, model["~"].getFieldName(k).sql);
+        if (s["~"].state.generated) generatedFields.add(k);
+      }
+      generated = serializeGeneratedColumn(
+        scalarState.generatedSpec,
+        migrationDriver.dialect,
+        fieldName,
+        fieldToColumn,
+        generatedFields,
+        (id) => migrationDriver.escapeIdentifier(id),
+        `${model["~"].names.ts || tableName}.${fieldName}`
+      );
+    }
+
     const columnDef: ColumnDef = {
       name: columnName,
       type: columnType,
       nullable: scalarState.nullable,
-      default: migrationDriver.getDefaultExpression(scalar, scalarState),
+      default: generated
+        ? undefined
+        : migrationDriver.getDefaultExpression(scalar, scalarState),
       autoIncrement: scalarState.autoGenerate?.kind === "increment",
+      ...(generated ? { generated } : {}),
       // Carried by REFERENCE off the resolved scalar, never rebuilt: the
       // frozen descriptor is the one source of truth, and the physical type
       // above is derived from it. On SQLite that type is `INTEGER` or `TEXT`

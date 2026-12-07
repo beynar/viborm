@@ -76,6 +76,7 @@ import {
   type NamedStatementsOption,
   namedStatements,
 } from "../shared/named-statements";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import { boundByServer, learnRelationLimit } from "../shared/relation-bound";
 import type { QueryResult } from "../types";
@@ -247,6 +248,7 @@ export interface PgDriverOptions {
   options?: PoolConfig;
   pgvector?: boolean;
   postgis?: boolean;
+  fulltext?: PostgresFulltextEngine;
   databaseUrl?: string;
   /** The PostgreSQL schema this driver's persistent objects live in. Defaults to `public`. */
   namespace?: string;
@@ -296,6 +298,7 @@ const PG_CONFIG_KEYS: Record<keyof PgDriverOptions, true> = {
   options: true,
   pgvector: true,
   postgis: true,
+  fulltext: true,
   databaseUrl: true,
   namespace: true,
   sharedRelationBodies: true,

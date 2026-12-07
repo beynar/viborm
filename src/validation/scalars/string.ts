@@ -9,6 +9,7 @@ import { object } from "../primitives/object";
 import { comparisonOperand, fieldRefOr } from "../primitives/operand";
 import { valueNodeOr } from "../primitives/parameter";
 import { string } from "../primitives/string";
+import { union } from "../primitives/union";
 import type { V } from "../primitives/v";
 import {
   buildSetUpdate,
@@ -32,6 +33,38 @@ import {
 const stringBase = once(() => string());
 const stringList = once(() => string({ array: true }));
 
+export type StringSearchFilterInput =
+  | string
+  | {
+      readonly query: string;
+      readonly mode?: "plain" | "websearch" | "phrase" | undefined;
+      readonly language?: string | undefined;
+    };
+
+type StringSearchFilterSchema = V.Schema<
+  StringSearchFilterInput,
+  StringSearchFilterInput
+>;
+
+const fulltextModeSchema = once(() => enum_(["plain", "websearch", "phrase"]));
+const fulltextSearchObjectSchema = once(() =>
+  object(
+    {
+      query: stringBase(),
+      mode: fulltextModeSchema(),
+      language: stringBase(),
+    },
+    { atLeast: ["query"] }
+  )
+);
+const stringSearchFilterSchema = once(
+  () =>
+    union([
+      stringBase(),
+      fulltextSearchObjectSchema(),
+    ]) as unknown as StringSearchFilterSchema
+);
+
 // Internal filter base
 const stringFilterBase = once(() => {
   const list = stringList();
@@ -43,6 +76,7 @@ const stringFilterBase = once(() => {
     startsWith: text,
     endsWith: text,
     mode: enum_(["default", "insensitive"]),
+    search: stringSearchFilterSchema(),
   });
 });
 
@@ -84,6 +118,7 @@ type StringFilterBase<S extends V.Schema, C extends V.Operand<any>> = {
   startsWith: StringTextOperand;
   endsWith: StringTextOperand;
   mode: V.Enum<["default", "insensitive"]>;
+  search: StringSearchFilterSchema;
 };
 
 type StringFilterSchema<

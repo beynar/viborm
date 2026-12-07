@@ -180,7 +180,9 @@ type RequireScalarKeys<T, K extends string> = {
 type RequiredModelScalarKeys<M extends AnyModel> = {
   [K in keyof ModelStateOf<M>["scalars"]]: ModelStateOf<M>["scalars"][K]["~"]["state"]["optional"] extends true
     ? never
-    : Extract<K, string>;
+    : ModelStateOf<M>["scalars"][K]["~"]["state"]["generated"] extends true
+      ? never
+      : Extract<K, string>;
 }[keyof ModelStateOf<M>["scalars"]];
 type RequiredScalarCreateKeys<
   M extends AnyModel,
@@ -221,7 +223,7 @@ export const getScalarCreate = <M extends AnyModel, F extends ScalarSchemas<M>>(
   const state = model["~"].state;
   const requiredScalars = Object.keys(state.scalars).filter((key) => {
     const scalar = state.shape[key] as Scalar;
-    if (scalar["~"]["state"]["optional"]) {
+    if (scalar["~"]["state"]["optional"] || scalar["~"]["state"]["generated"]) {
       return false;
     }
     return true;
@@ -382,7 +384,11 @@ function getRequiredCreateScalars(
  */
 function mustBeSuppliedOnCreate(state: ModelState, key: string): boolean {
   const scalarState = state.scalars[key]!["~"].state;
-  return !(scalarState.hasDefault || scalarState.optional);
+  return !(
+    scalarState.hasDefault ||
+    scalarState.optional ||
+    scalarState.generated
+  );
 }
 
 /**
@@ -498,7 +504,11 @@ export const getNestedScalarCreateWithOmittedRequiredKeys = <
     if (omittedRequiredKeySet.has(key)) return false;
     // Check if scalar has default or is optional
     const scalarState = state.scalars[key]!["~"].state;
-    return !(scalarState.hasDefault || scalarState.optional);
+    return !(
+    scalarState.hasDefault ||
+    scalarState.optional ||
+    scalarState.generated
+  );
   }) as RequiredScalarCreateKeys<
     M,
     F,

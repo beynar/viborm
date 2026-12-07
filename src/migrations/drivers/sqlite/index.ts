@@ -38,6 +38,7 @@ import {
   sqliteDecimalStorageKind,
 } from "../../decimal";
 import { foreignKeyPragmasCannotBeLifted } from "../../foreign-keys";
+import { formatGeneratedColumnMarker } from "../../generated-column";
 import { applyNativeRename } from "../../native-rename";
 import {
   RAW_INDEX_MARKER_PREFIX,
@@ -567,12 +568,29 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
 
     const parts: string[] = [this.escapeIdentifier(column.name), column.type];
 
+    if (column.generated) {
+      if (!column.generated.expression) {
+        throw new MigrationError(
+          `Generated column "${column.name}" has no SQL expression to emit.`,
+          VibORMErrorCode.MIGRATION_INVALID_STATE,
+          { meta: { column: column.name } }
+        );
+      }
+      parts.push(
+        `GENERATED ALWAYS AS (${column.generated.expression}) ${column.generated.stored ? "STORED" : "VIRTUAL"}`
+      );
+    }
+
     if (!column.nullable) {
       parts.push("NOT NULL");
     }
 
-    if (column.default !== undefined) {
+    if (column.default !== undefined && !column.generated) {
       parts.push(`DEFAULT ${column.default}`);
+    }
+
+    if (column.generated) {
+      parts.push(`/* ${formatGeneratedColumnMarker(column.generated)} */`);
     }
 
     if (column.type.toUpperCase() === SQLITE_GEO_POINT_TYPE) {
@@ -676,6 +694,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     const copyColumns: Array<{ source: string; target: string }> = [];
 
     for (const col of newTable.columns) {
+      if (col.generated) continue;
       const sourceName = sourceNames.get(col.name) ?? col.name;
 
       // Only copy if source column exists in current table
@@ -1217,8 +1236,9 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     context: DDLContext
   ): string | readonly string[] {
     if (
-      op.column.default !== undefined &&
-      COMPUTED_DEFAULT_PREFIX.test(op.column.default)
+      op.column.generated?.stored === true ||
+      (op.column.default !== undefined &&
+        COMPUTED_DEFAULT_PREFIX.test(op.column.default))
     ) {
       const current = this.getCurrentTable(op.tableName, context);
       if (!current)

@@ -173,6 +173,13 @@ const TABLE_REWRITES: readonly (readonly [RegExp, (name: string) => string])[] =
     ],
     [
       new RegExp(
+        String.raw`\bALTER\s+(?:COLUMN\s+)?(${IDENTIFIER})\s+SET\s+EXPRESSION\b`,
+        "i"
+      ),
+      (column) => `generated column expression rewrite of ${column}`,
+    ],
+    [
+      new RegExp(
         String.raw`\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!(?:CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK|EXCLUDE)\b)(${IDENTIFIER})[\s\S]*?(?:\b(?:gen_random_uuid|uuidv[47]|uuid_generate_v[14]|random|clock_timestamp|timeofday|nextval)\s*\(|\b(?:SMALL|BIG)?SERIAL\b|\bGENERATED\b)`,
         "i"
       ),

@@ -7,6 +7,8 @@ import {
   createDefaultState,
   type DefaultValueInput,
   rebaseOpts,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
   type OmitMode,
   type ScalarState,
   type UpdateState,
@@ -202,6 +204,21 @@ export class DecimalScalar<
   override omit<const M extends OmitMode>(mode: M) {
     return super.omit(mode) as DecimalScalar<
       UpdateState<this["~"]["state"], { readonly omit: M }>
+    >;
+  }
+  override generated(
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) {
+    return super.generated(expression, options) as DecimalScalar<
+      UpdateState<
+        this["~"]["state"],
+        {
+          readonly generated: true;
+          readonly hasDefault: false;
+          readonly default: undefined;
+        }
+      >
     >;
   }
 }

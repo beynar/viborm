@@ -311,6 +311,7 @@ export type SelectSchema<
     V.FromObject<F["polymorphic"], "select">["entries"] & {
       _count: CountSchema<F>;
       _aggregate: RelationAggregatesSchema<F>;
+      _relevance: typeof scalarSelectSchema;
     } & V.FromKeys<ViewDocumentKeys<M>[], typeof scalarSelectSchema>["entries"],
   SelectRefusal
 >;
@@ -466,7 +467,42 @@ export const getSelectSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
       ),
     },
     selectOptions(model)
+  ) as unknown as SelectSchema<M, F>;
+};
+
+export const getFindSelectSchema = <
+  M extends AnyModel,
+  F extends ScalarSchemas<M>,
+>(
+  model: M,
+  fieldSchemas: F,
+  slots: ReadonlyMap<string, unknown>
+): SelectSchema<M, F> => {
+  const scalarEntries = getScalarSelectEntries(model);
+
+  const relationEntries = lazyEntriesFromObject<F["relations"], "select">(
+    fieldSchemas.relations,
+    "select"
   );
+  const polymorphicEntries = lazyEntriesFromObject<F["polymorphic"], "select">(
+    fieldSchemas.polymorphic,
+    "select"
+  );
+
+  return object(
+    {
+      ...scalarEntries,
+      ...relationEntries,
+      ...polymorphicEntries,
+      ...projectionStats(model, fieldSchemas, slots),
+      ...entriesFromKeys<ViewDocumentKeys<M>[], typeof scalarSelectSchema>(
+        (viewFacts(model)?.documents ?? []) as ViewDocumentKeys<M>[],
+        scalarSelectSchema
+      ),
+      _relevance: scalarSelectSchema,
+    },
+    selectOptions(model)
+  ) as unknown as SelectSchema<M, F>;
 };
 
 // =============================================================================

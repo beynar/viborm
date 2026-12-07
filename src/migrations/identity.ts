@@ -28,6 +28,7 @@ export const HASH_DOMAIN = {
   event: "viborm.migration.event.v1",
   rawIndex: "viborm.migration.raw-index.v1",
   view: "viborm.migration.view.v1",
+  generatedColumn: "viborm.migration.generated-column.v1",
 } as const;
 
 export type HashDomain = (typeof HASH_DOMAIN)[keyof typeof HASH_DOMAIN];

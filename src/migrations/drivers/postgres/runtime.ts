@@ -9,6 +9,7 @@
  * ZERO `PostgresAdapter`, ZERO `type-mapping.ts`, and ZERO `drivers/base.ts`.
  */
 
+import type { PostgresFulltextEngine } from "../../../adapters/databases/postgres/fulltext/types";
 import { arrayLiteralText } from "../../../adapters/databases/postgres/array-literal";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
 import { errorCause } from "../../../errors/diagnostic-safety";
@@ -354,6 +355,32 @@ async function pgPreflightRawIndexRequirements(
             indexName: index.name,
             requires: ["vector"],
           });
+          continue;
+        }
+        if (index.type === "fulltext") {
+          const ft = driver.executionDriver?.adapter.fulltext as
+            | PostgresFulltextEngine
+            | undefined;
+          const migration = ft?.migration;
+          if (migration) {
+            const source = `Fulltext index "${table.name}.${index.name}"`;
+            for (const req of migration.requiredExtensions) {
+              extRequirements.push({
+                name: req.name,
+                minVersion: req.minVersion,
+                source,
+              });
+            }
+            const am = migration.accessMethod.toLowerCase();
+            if (!PG_BUILTIN_ACCESS_METHODS.has(am)) {
+              accessMethods.push({
+                method: am,
+                table: table.name,
+                indexName: index.name,
+                requires: migration.requiredExtensions.map((r) => r.name),
+              });
+            }
+          }
           continue;
         }
         if (!index.raw) continue;

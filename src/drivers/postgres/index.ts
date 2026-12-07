@@ -72,6 +72,7 @@ import {
   routineOf,
 } from "../shared/named-statements";
 import { CLEANUP_BOUND_MS } from "../shared/pinned-session";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import { boundByServer, learnRelationLimit } from "../shared/relation-bound";
 import type { QueryResult } from "../types";
@@ -85,6 +86,7 @@ export interface PostgresDriverOptions {
   options?: PostgresOptions;
   pgvector?: boolean;
   postgis?: boolean;
+  fulltext?: PostgresFulltextEngine;
   /** Each relation filter body a statement repeats is stated once (default `true`); `false` keeps every body inline. */
   sharedRelationBodies?: boolean;
   /** The most relations (`FROM` items) one statement may reference: past it, a statement repeating recursive filters states them as key sets, which some plans pay for. PlanetScale Neki refuses more than 256: absent, the driver reads each connection's startup, 256 on Neki and before the first connection, none elsewhere. A stated bound always wins. Only where relation bodies are shared. */
@@ -195,6 +197,7 @@ const POSTGRES_CONFIG_KEYS: Record<keyof PostgresDriverOptions, true> = {
   options: true,
   pgvector: true,
   postgis: true,
+  fulltext: true,
   sharedRelationBodies: true,
   relationsPerStatement: true,
   databaseUrl: true,

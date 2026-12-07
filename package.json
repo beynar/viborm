@@ -54,6 +54,21 @@
       "import": "./dist/postgres.mjs",
       "default": "./dist/postgres.mjs"
     },
+    "./postgres/tin": {
+      "types": "./dist/postgres/tin.d.mts",
+      "import": "./dist/postgres/tin.mjs",
+      "default": "./dist/postgres/tin.mjs"
+    },
+    "./postgres/tsvector": {
+      "types": "./dist/postgres/tsvector.d.mts",
+      "import": "./dist/postgres/tsvector.mjs",
+      "default": "./dist/postgres/tsvector.mjs"
+    },
+    "./postgres/lakebase": {
+      "types": "./dist/postgres/lakebase.d.mts",
+      "import": "./dist/postgres/lakebase.mjs",
+      "default": "./dist/postgres/lakebase.mjs"
+    },
     "./pglite": {
       "types": "./dist/pglite.d.mts",
       "import": "./dist/pglite.mjs",

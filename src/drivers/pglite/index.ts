@@ -46,6 +46,7 @@ import {
   type PinnedSessionReservation,
   unprovenLockStateError,
 } from "../shared/pinned-session";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import type { QueryResult } from "../types";
 
@@ -70,6 +71,7 @@ export interface PGliteDriverOptions {
   options?: PGliteOptions;
   pgvector?: boolean;
   postgis?: boolean;
+  fulltext?: PostgresFulltextEngine;
   /** Each relation filter body a statement repeats is stated once (default `true`); `false` keeps every body inline. */
   sharedRelationBodies?: boolean;
   /** The most relations (`FROM` items) one statement may reference: past it, a statement repeating recursive filters states them as key sets, which some plans pay for. Set 256 for PlanetScale Neki, which refuses more. Absent: unbounded. Only where relation bodies are shared. */
@@ -86,6 +88,7 @@ const PGLITE_CONFIG_KEYS: Record<keyof PGliteDriverOptions, true> = {
   options: true,
   pgvector: true,
   postgis: true,
+  fulltext: true,
   sharedRelationBodies: true,
   relationsPerStatement: true,
   namespace: true,

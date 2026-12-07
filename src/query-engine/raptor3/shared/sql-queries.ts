@@ -13,6 +13,10 @@ import {
 import type { QueryParts } from "@adapters/adapter-query-parts";
 import type {
   DatabaseAdapter,
+  FulltextColumnRef,
+  FulltextMatchContext,
+  FulltextSearchMode,
+  FulltextSql,
   GeoPointSql,
   TextMatch,
 } from "@adapters/database-adapter";
@@ -1948,6 +1952,38 @@ export class SqlQueries extends Queries {
         const empty = arr.isEmpty(column);
         return predicate.value ? empty : this.#not(empty);
       }
+      case "search": {
+        const ft = this.#fulltext("search");
+        const rawSearch = predicate.value as
+          | string
+          | {
+              query: string;
+              mode?: FulltextSearchMode;
+              language?: string;
+            };
+        const query =
+          typeof rawSearch === "string" ? rawSearch : rawSearch.query;
+        const mode: FulltextSearchMode =
+          (typeof rawSearch === "string" ? "plain" : rawSearch.mode) ?? "plain";
+        const language =
+          typeof rawSearch === "string" ? undefined : rawSearch.language;
+        const targetModel = scalar!.model;
+        const fieldName = scalar!.field;
+        const fieldGate = this.#fieldGate(targetModel, fieldName, alias);
+        const bareCol = this.#col(targetModel, fieldName, alias);
+        const match = ft.match(
+          this.#fulltextCtx(
+            targetModel,
+            [fieldName],
+            alias,
+            [bareCol],
+            query,
+            mode,
+            language
+          )
+        );
+        return fieldGate === undefined ? match : this.#and(fieldGate, match);
+      }
       case "within": {
         const area = predicate.value as GeoArea;
         const geoPoint = this.#geoPoint("within");
@@ -2103,6 +2139,115 @@ export class SqlQueries extends Queries {
     return this.unbounded > 0
       ? undefined
       : this.domain?.project?.gatePredicate(this, model, field, alias);
+  }
+  #fulltext(feature: string): FulltextSql {
+    const ft = this.#a.fulltext;
+    if (!ft)
+      this.#noFeat(
+        "fulltext",
+        feature,
+        `Full-text ${feature} is unsupported on this database adapter.`
+      );
+    return ft;
+  }
+  #fulltextCtx(
+    model: AnyModel,
+    fields: readonly string[],
+    alias: string | undefined,
+    columns: readonly Sql[],
+    query: string,
+    mode: FulltextSearchMode,
+    language?: string,
+    explicitIndex?: string
+  ): FulltextMatchContext {
+    const tableName = tableOf(model);
+    const colRefs: FulltextColumnRef[] = fields.map((fieldName, idx) => {
+      const physical = this.#ph(model, fieldName);
+      const pgNative = nativeTypeFor(
+        this.natType(physical.scalar),
+        "pg"
+      )?.type.toLowerCase();
+      return {
+        column: columns[idx]!,
+        columnName: physical.name,
+        fieldName,
+        isPrecomputedTsvector: pgNative === "tsvector",
+      };
+    });
+    const declaredIndexes = model["~"].state.indexes;
+    let resolvedIndexName = explicitIndex;
+    let resolvedLanguage = language;
+    for (const idx of declaredIndexes) {
+      const opts = idx.options as
+        | { type?: string; name?: string; language?: string }
+        | undefined;
+      if (opts?.type !== "fulltext") continue;
+      const matchesCols =
+        idx.fields.length === fields.length &&
+        idx.fields.every((f, i) => f === fields[i]);
+      const idxName =
+        opts.name ??
+        `${tableName}_${idx.fields.map((f) => this.#ph(model, f).name).join("_")}_idx`;
+      if (explicitIndex !== undefined) {
+        if (idxName === explicitIndex) {
+          resolvedIndexName = idxName;
+          resolvedLanguage ??= opts.language;
+          break;
+        }
+      } else if (matchesCols) {
+        resolvedIndexName ??= idxName;
+        resolvedLanguage ??= opts.language;
+        break;
+      }
+    }
+    return {
+      tableAlias: alias ?? this.rootAlias(),
+      tableName,
+      columns: colRefs,
+      query,
+      mode,
+      language: resolvedLanguage,
+      indexName: resolvedIndexName,
+      isView: viewFacts(model) !== undefined,
+    };
+  }
+  #relevanceCondition(
+    model: AnyModel,
+    orderBy: Arguments["orderBy"],
+    alias: string
+  ): Sql | undefined {
+    const entries = isArr(orderBy) ? orderBy : orderBy ? [orderBy] : [];
+    const conditions: Sql[] = [];
+    for (const entry of entries) {
+      if (
+        typeof entry !== "object" ||
+        entry === null ||
+        entry._relevance === undefined
+      )
+        continue;
+      const rel = entry._relevance as Input;
+      const fields = rel.fields as string[];
+      const ft = this.#fulltext("orderBy._relevance");
+      for (const field of fields) {
+        const gate = this.#fieldGate(model, field, alias);
+        if (gate !== undefined) conditions.push(gate);
+      }
+      const cols = fields.map((f) => this.#col(model, f, alias));
+      const scored = ft.score(
+        this.#fulltextCtx(
+          model,
+          fields,
+          alias,
+          cols,
+          rel.search as string,
+          (rel.mode as FulltextSearchMode | undefined) ?? "plain",
+          rel.language as string | undefined,
+          rel.index as string | undefined
+        )
+      );
+      if (scored.match) conditions.push(scored.match);
+    }
+    return conditions.length === 0 ? undefined : this.#and(...conditions);
   }
   #approximateDistanceGate(
     model: AnyModel,
@@ -2943,6 +3088,26 @@ export class SqlQueries extends Queries {
     joins?: OrderJoins,
     servable = false
   ): OrderTerm {
+    if (field === "_relevance") {
+      if (cursored) unsupported(CURSOR_ORDER_REFUSAL);
+      const rel = direction as Input;
+      const fields = rel.fields as string[];
+      const ft = this.#fulltext("orderBy._relevance");
+      const cols = fields.map((f) => this.#col(model, f, alias));
+      const scored = ft.score(
+        this.#fulltextCtx(
+          model,
+          fields,
+          alias,
+          cols,
+          rel.search as string,
+          (rel.mode as FulltextSearchMode | undefined) ?? "plain",
+          rel.language as string | undefined,
+          rel.index as string | undefined
+        )
+      );
+      return sortKey(scored.expr, rel.sort !== "asc", "last", true);
+    }
     if (model["~"].state.relations[field])
       return this.#relationOrderTerm(
         model,
@@ -3095,7 +3260,10 @@ export class SqlQueries extends Queries {
         args.cursor === undefined
           ? undefined
           : this.#cursorCondition(model, presented, args.cursor, purpose),
-        approximate ? this.#approximateDistanceGate(model, args.orderBy, alias) : undefined,
+        approximate
+          ? this.#approximateDistanceGate(model, args.orderBy, alias)
+          : undefined,
+        this.#relevanceCondition(model, args.orderBy, alias),
       ]),
       d: args.distinct?.length
         ? listed(
@@ -3290,11 +3458,25 @@ export class SqlQueries extends Queries {
           );
       prepared = controls.projection ?? this.prepareProjection(model, args);
       bounded = page.l !== undefined || page.f !== undefined;
+      const orderEntries = isArr(args.orderBy)
+        ? args.orderBy
+        : args.orderBy
+          ? [args.orderBy]
+          : [];
       canWrap =
         src === undefined &&
         !controls.forUpdate &&
         !page.d &&
-        !(bounded && page.j);
+        !(bounded && page.j) &&
+        !(
+          this.#a.fulltext?.requiresBaseTableCtid === true &&
+          orderEntries.some(
+            (entry) =>
+              typeof entry === "object" &&
+              entry !== null &&
+              entry._relevance !== undefined
+          )
+        );
       this.#readColumns = projected;
       [projection, laterals] = this.#lateralScope(canWrap, () =>
         this.lowerProjection(prepared, alias, controls.purpose !== undefined)
@@ -3762,6 +3944,24 @@ export class SqlQueries extends Queries {
         field.specification,
         "select"
       );
+    }
+    if (field.kind === "relevance") {
+      const rel = field.specification;
+      const fields = rel.fields as string[];
+      const ft = this.#fulltext("select._relevance");
+      const cols = fields.map((f) => this.#col(projection.model, f, alias));
+      return ft.score(
+        this.#fulltextCtx(
+          projection.model,
+          fields,
+          alias,
+          cols,
+          rel.search as string,
+          (rel.mode as FulltextSearchMode | undefined) ?? "plain",
+          rel.language as string | undefined,
+          rel.index as string | undefined
+        )
+      ).expr;
     }
     const resolved = this.schema.index.get(projection.model)!.get(field.name)!;
     let integrity: [string, Sql][] | undefined;

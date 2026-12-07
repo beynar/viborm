@@ -23,6 +23,8 @@ import {
 import { createNamedConstraintIdentities } from "../../constraint-identity";
 import {
   type DatabaseAdapter,
+  type FulltextMatchContext,
+  type FulltextSql,
   type GeoPointSql,
   installGeoPointSql,
   type TextMatch,
@@ -402,6 +404,47 @@ const mysqlAssert =
   (query: Sql): Sql =>
     sql`SELECT CASE WHEN ${sql.raw(not)}EXISTS (${query}) THEN 1 ELSE JSON_EXTRACT('x', '$') END AS \`__viborm_assert__\``;
 
+function mysqlBooleanTerm(token: string): string {
+  const cleaned = token.replace(/[+\-><()~*"@]+/g, " ").trim();
+  return cleaned.length === 0 ? "" : cleaned;
+}
+
+function mysqlBooleanQuery(
+  query: string,
+  mode: FulltextMatchContext["mode"]
+): string {
+  const trimmed = query.trim();
+  if (mode === "phrase") {
+    return `"${trimmed.replace(/"/g, " ")}"`;
+  }
+  const out: string[] = [];
+  const tokenRe = /(-?"[^"]*"|\S+)/g;
+  for (const tok of trimmed.match(tokenRe) ?? []) {
+    if (tok === "OR") continue;
+    const negated = tok.startsWith("-") && tok.length > 1;
+    const body = negated ? tok.slice(1) : tok;
+    if (body.startsWith('"') && body.endsWith('"') && body.length >= 2) {
+      const inner = body.slice(1, -1).replace(/"/g, " ").trim();
+      if (inner.length > 0) out.push(negated ? `-"${inner}"` : `"${inner}"`);
+      continue;
+    }
+    const term = mysqlBooleanTerm(body);
+    if (term.length > 0) out.push(negated ? `-${term}` : term);
+  }
+  return out.join(" ") || trimmed;
+}
+
+function mysqlFulltextExpr(ctx: FulltextMatchContext): Sql {
+  const cols = sql.join(
+    ctx.columns.map((c) => c.column),
+    ", "
+  );
+  if (ctx.mode === "plain") {
+    return sql`MATCH (${cols}) AGAINST (${ctx.query} IN NATURAL LANGUAGE MODE)`;
+  }
+  return sql`MATCH (${cols}) AGAINST (${mysqlBooleanQuery(ctx.query, ctx.mode)} IN BOOLEAN MODE)`;
+}
+
 export class MySQLAdapter implements DatabaseAdapter {
   /**
    * The bound database, or `undefined` for the unqualified mode a
@@ -433,6 +476,22 @@ export class MySQLAdapter implements DatabaseAdapter {
   }
 
   raw = createRawSql();
+
+  readonly fulltext: FulltextSql = {
+    engineId: "mysql-fulltext",
+    match: (ctx: FulltextMatchContext): Sql => {
+      const expr = mysqlFulltextExpr(ctx);
+      return sql`(${expr} > 0)`;
+    },
+    score: (ctx: FulltextMatchContext) => {
+      const expr = mysqlFulltextExpr(ctx);
+      return {
+        expr,
+        direction: "desc" as const,
+        match: sql`(${expr} > 0)`,
+      };
+    },
+  };
 
   identifiers: DatabaseAdapter["identifiers"];
 
