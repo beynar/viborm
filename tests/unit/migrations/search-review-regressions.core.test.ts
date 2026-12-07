@@ -30,6 +30,7 @@ import { SQLite3MigrationDriver } from "@migrations/drivers/sqlite";
 import { extractRawIndexAccessMethod } from "@migrations/raw-index";
 import { tableRewrites } from "@migrations/runtime-dispatch";
 import { s } from "@schema";
+import { parseSchema, serializeSchema } from "@schema/json";
 import { sql } from "@sql";
 import { ScriptedDriver } from "@tests/fixtures/drivers/scripted";
 import { describe, expect, it } from "vitest";
@@ -685,6 +686,63 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
           "CREATE INDEX idx ON docs USING gin ((to_tsvector('english'::regconfig, COALESCE(title, ''::text)) || to_tsvector('french'::regconfig, COALESCE(body, ''::text))))",
       })
     ).toBeUndefined();
+
+    // Lakebase websearch scoring strips `-excluded` terms so exclusions never boost BM25 score
+    const lbWeb = lb.score({
+      tableAlias: "q0",
+      tableName: "docs",
+      namespace: "public",
+      indexName: "docs_body_idx",
+      columns: [
+        {
+          column: sql.raw('"q0"."body"'),
+          fieldName: "body",
+          columnName: "body",
+          isPrecomputedTsvector: false,
+        },
+      ],
+      query: 'apple -draft -"internal note" OR pear',
+      mode: "websearch",
+      language: "english",
+    });
+    expect(lbWeb.orderExpr?.values).toEqual(["apple pear"]);
+    expect(lbWeb.match?.values).toEqual([
+      'apple -draft -"internal note" OR pear',
+    ]);
+
+    // Backslash + quote in explicit regclass index name uses E'...' escape string (safe under standard_conforming_strings=off)
+    const injected = pgTs.match({
+      tableAlias: "q0",
+      tableName: "docs",
+      indexName: "idx\\' ; DROP TABLE docs; --",
+      columns: [
+        {
+          column: sql.raw('"q0"."body"'),
+          fieldName: "body",
+          columnName: "body",
+          isPrecomputedTsvector: false,
+        },
+      ],
+      query: "budget",
+      mode: "plain",
+    });
+    expect(injected.strings.join("?")).toContain(
+      `E'"idx\\\\'' ; DROP TABLE docs; --"'::regclass`
+    );
+
+    // Schema JSON serialize/parse preserves fulltext index language
+    const ftModel = s
+      .model({
+        id: s.string().id(),
+        body: s.string(),
+      })
+      .index(["body"], { type: "fulltext", language: "english" });
+    const serialized = serializeSchema({ ftModel });
+    expect(serialized.models.ftModel?.indexes?.[0]?.language).toBe("english");
+    const restored = parseSchema(serialized);
+    expect(restored.ftModel?.["~"].state.indexes[0]?.options.language).toBe(
+      "english"
+    );
 
     // MySQL fulltext escaping & AND semantics in websearch
     const mysql = new MySQLAdapter();

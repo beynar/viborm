@@ -842,16 +842,20 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
           (defaultFtLang === undefined ||
             (allTsvector &&
               this.fulltextEngine.migration.accessMethod === "lakebase_bm25"));
+        const rawLang =
+          index.language ?? (isFulltext ? defaultFtLang : undefined);
+        const lowerLang = rawLang?.toLowerCase();
+        const normalizedLang = lowerLang?.startsWith("pg_catalog.")
+          ? lowerLang.slice("pg_catalog.".length)
+          : lowerLang;
         return {
           ...index,
           name: derivedMigrationName(index.name),
           ...(index.type === "spatial" ? { type: "gist" as const } : {}),
           ...(stripLanguage
             ? { language: undefined }
-            : isFulltext &&
-                index.language === undefined &&
-                defaultFtLang !== undefined
-              ? { language: defaultFtLang }
+            : isFulltext && normalizedLang !== undefined
+              ? { language: normalizedLang }
               : {}),
         };
       }),

@@ -1,16 +1,36 @@
 import { QueryError, VibORMErrorCode } from "@errors";
 import { type Sql, sql } from "@sql";
 import { derivedIdentifierName } from "../../../../sql/derived-identifier";
-import { createIdentifierQuoter } from "../../../../sql/identifiers";
 import type { FulltextMatchContext } from "../../../database-adapter";
 import {
   assertPgTextConfig,
   pgColumnTsVector,
+  pgRegclassLiteral,
   pgTsQuery,
 } from "./tsvector-helpers";
 import type { PostgresFulltextEngine } from "./types";
 
-const quoteIdent = createIdentifierQuoter('"');
+const WEBSEARCH_TOKEN_RE = /(-?"[^"]*"|\S+)/g;
+
+/**
+ * Strip `-word`, `-"quoted phrase"` exclusions and standalone `OR` operators
+ * from a PostgreSQL websearch query so Lakebase's `to_bm25query(to_tsvector(...))`
+ * never boosts rows for containing excluded terms.
+ */
+function extractWebsearchPositiveTerms(query: string): string {
+  const tokens = query.trim().match(WEBSEARCH_TOKEN_RE);
+  if (!tokens) return "";
+  const positive: string[] = [];
+  for (const tok of tokens) {
+    if (tok === "OR" || (tok.startsWith("-") && tok.length > 1)) continue;
+    const unwrapped =
+      tok.startsWith('"') && tok.endsWith('"') && tok.length >= 2
+        ? tok.slice(1, -1).trim()
+        : tok;
+    if (unwrapped.length > 0) positive.push(unwrapped);
+  }
+  return positive.join(" ");
+}
 
 export interface LakebaseFulltextOptions {
   readonly defaultLanguage?: string | undefined;
@@ -71,17 +91,17 @@ export function lakebaseFulltext(
       const indexName = derivedIdentifierName(
         ctx.indexName ?? `${ctx.tableName}_${col.fieldName}_idx`
       );
-      const regclassLiteral = ctx.namespace
-        ? `${quoteIdent(ctx.namespace)}.${quoteIdent(indexName)}`
-        : quoteIdent(indexName);
-      const regclassSql = sql.raw(
-        `'${regclassLiteral.replace(/'/g, "''")}'::regclass`
-      );
+      const regclassSql = pgRegclassLiteral(ctx.namespace, indexName);
       // Neon `lakebase_text` defines `to_bm25query(tsvector, regclass)` (NOT
       // `tsquery`). Keep `@@` with `tsq` for plain/phrase/websearch filtering,
-      // order by the bare `<@>` ascending so PG plans a `lakebase_bm25` Index
-      // Scan, and negate only in `expr` so `_relevance` is higher-is-better.
-      const queryVec = sql`to_tsvector('${sql.raw(lang)}'::regconfig, ${ctx.query})`;
+      // strip `-excluded` terms in websearch mode so exclusions never boost
+      // BM25 scores, order by bare `<@>` ASC for Index Scan, and negate only
+      // in `expr` so `_relevance` is higher-is-better.
+      const bm25QueryText =
+        ctx.mode === "websearch"
+          ? extractWebsearchPositiveTerms(ctx.query)
+          : ctx.query;
+      const queryVec = sql`to_tsvector('${sql.raw(lang)}'::regconfig, ${bm25QueryText})`;
       const distance = sql`(${tsv} <@> to_bm25query(${queryVec}, ${regclassSql}))`;
       return {
         expr: sql`(-(${distance}))::double precision`,

@@ -219,6 +219,7 @@ function buildIndexes(
       ...(index.name === undefined ? {} : { name: index.name }),
       ...(index.unique === undefined ? {} : { unique: index.unique }),
       ...(index.type === undefined ? {} : { type: index.type }),
+      ...(index.language === undefined ? {} : { language: index.language }),
     };
     const into = indexed;
     indexed = call(indexPath, () =>

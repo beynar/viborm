@@ -152,7 +152,7 @@ const MODEL_KEYS = [
   "omit",
   "withoutRowid",
 ];
-const INDEX_KEYS = ["fields", "name", "unique", "type", "where"];
+const INDEX_KEYS = ["fields", "name", "unique", "type", "where", "language"];
 const COMPOUND_KEYS = ["fields", "name"];
 const VIEW_KEYS = [
   "source",
@@ -719,6 +719,8 @@ function readIndexNode(
       );
     }
   }
+  const language = optString(node, "language", path, issues);
+  if (language !== undefined) index.language = language;
   return index;
 }
 

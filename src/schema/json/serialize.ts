@@ -296,6 +296,9 @@ function serializeIndexes(
       document.unique = index.options.unique;
     }
     if (index.options.type !== undefined) document.type = index.options.type;
+    if (index.options.language !== undefined) {
+      document.language = index.options.language;
+    }
     documents.push(document);
   }
   return documents;

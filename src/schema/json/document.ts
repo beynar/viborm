@@ -126,6 +126,7 @@ export interface IndexDocument {
   name?: string;
   unique?: boolean;
   type?: IndexType;
+  language?: string;
 }
 
 export interface CompoundKeyDocument {

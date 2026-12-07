@@ -515,6 +515,33 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
       expect(added.outcome).toBe("applied");
       const noopV2 = await pushV1(clientV2, { dryRun: true });
       expect(noopV2.operations).toHaveLength(0);
+
+      // Qualified pg_catalog.english normalizes cleanly to PG's introspected
+      // `english` (noop on second push), while switching to pg_catalog.french
+      // still plans one index replacement.
+      const qualDriver = await isolatedDriver("rev_ft_qual");
+      const qualEn = s
+        .model({ id: s.string().id(), body: s.string() })
+        .index(["body"], { type: "fulltext", language: "pg_catalog.english" })
+        .map("rev_pg_ft_qual");
+      const qualEnClient = createClient({
+        driver: qualDriver,
+        schema: { doc: qualEn },
+      });
+      await pushV1(qualEnClient);
+      const qualNoop = await pushV1(qualEnClient, { dryRun: true });
+      expect(qualNoop.operations).toHaveLength(0);
+
+      const qualFr = s
+        .model({ id: s.string().id(), body: s.string() })
+        .index(["body"], { type: "fulltext", language: "pg_catalog.french" })
+        .map("rev_pg_ft_qual");
+      const qualFrClient = createClient({
+        driver: qualDriver,
+        schema: { doc: qualFr },
+      });
+      const qualSwap = await pushV1(qualFrClient, { dryRun: true });
+      expect(qualSwap.operations.length).toBeGreaterThan(0);
     } finally {
       await client.$disconnect();
     }

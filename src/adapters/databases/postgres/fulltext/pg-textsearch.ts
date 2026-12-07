@@ -1,15 +1,12 @@
 import { QueryError, VibORMErrorCode } from "@errors";
 import { type Sql, sql } from "@sql";
 import { derivedIdentifierName } from "../../../../sql/derived-identifier";
-import { createIdentifierQuoter } from "../../../../sql/identifiers";
 import type {
   FulltextMatchContext,
   FulltextSearchMode,
 } from "../../../database-adapter";
-import { assertPgTextConfig } from "./tsvector-helpers";
+import { assertPgTextConfig, pgRegclassLiteral } from "./tsvector-helpers";
 import type { PostgresFulltextEngine } from "./types";
-
-const quoteIdent = createIdentifierQuoter('"');
 
 export interface PgTextSearchFulltextOptions {
   readonly defaultLanguage?: string | undefined;
@@ -71,10 +68,7 @@ export function pgTextSearchFulltext(
     const indexName = derivedIdentifierName(
       ctx.indexName ?? `${ctx.tableName}_${fieldName}_idx`
     );
-    const literal = ctx.namespace
-      ? `${quoteIdent(ctx.namespace)}.${quoteIdent(indexName)}`
-      : quoteIdent(indexName);
-    return sql.raw(`'${literal.replace(/'/g, "''")}'::regclass`);
+    return pgRegclassLiteral(ctx.namespace, indexName);
   };
 
   return Object.freeze<PostgresFulltextEngine>({
