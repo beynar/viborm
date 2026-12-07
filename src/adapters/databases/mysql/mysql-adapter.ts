@@ -412,37 +412,49 @@ function mysqlBooleanTerm(token: string): string {
 function mysqlBooleanQuery(
   query: string,
   mode: FulltextMatchContext["mode"]
-): string {
+): string | undefined {
   const trimmed = query.trim();
+  if (trimmed.length === 0) return undefined;
   if (mode === "phrase") {
-    return `"${trimmed.replace(/"/g, " ")}"`;
+    const inner = trimmed.replace(/"/g, " ").trim();
+    return inner.length === 0 ? undefined : `"${inner}"`;
   }
+  const rawTokens = trimmed.match(/-?"[^"]*"|\S+/g) ?? [];
   const out: string[] = [];
-  const tokenRe = /(-?"[^"]*"|\S+)/g;
-  for (const tok of trimmed.match(tokenRe) ?? []) {
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i]!;
     if (tok === "OR") continue;
     const negated = tok.startsWith("-") && tok.length > 1;
     const body = negated ? tok.slice(1) : tok;
+    // MySQL BOOLEAN MODE defaults bare terms to optional (OR); prefix `+`
+    // unless the term participates in an explicit `OR` alternation so
+    // `websearch` AND semantics match PostgreSQL and SQLite.
+    const inOrGroup =
+      rawTokens[i - 1] === "OR" || rawTokens[i + 1] === "OR";
+    const prefix = negated ? "-" : inOrGroup ? "" : "+";
     if (body.startsWith('"') && body.endsWith('"') && body.length >= 2) {
       const inner = body.slice(1, -1).replace(/"/g, " ").trim();
-      if (inner.length > 0) out.push(negated ? `-"${inner}"` : `"${inner}"`);
+      if (inner.length > 0) out.push(`${prefix}"${inner}"`);
       continue;
     }
     const term = mysqlBooleanTerm(body);
-    if (term.length > 0) out.push(negated ? `-${term}` : term);
+    if (term.length > 0) out.push(`${prefix}${term}`);
   }
-  return out.join(" ") || trimmed;
+  return out.length > 0 ? out.join(" ") : undefined;
 }
 
-function mysqlFulltextExpr(ctx: FulltextMatchContext): Sql {
+function mysqlFulltextExpr(ctx: FulltextMatchContext): Sql | undefined {
   const cols = sql.join(
     ctx.columns.map((c) => c.column),
     ", "
   );
   if (ctx.mode === "plain") {
+    if (ctx.query.trim().length === 0) return undefined;
     return sql`MATCH (${cols}) AGAINST (${ctx.query} IN NATURAL LANGUAGE MODE)`;
   }
-  return sql`MATCH (${cols}) AGAINST (${mysqlBooleanQuery(ctx.query, ctx.mode)} IN BOOLEAN MODE)`;
+  const booleanQuery = mysqlBooleanQuery(ctx.query, ctx.mode);
+  if (booleanQuery === undefined) return undefined;
+  return sql`MATCH (${cols}) AGAINST (${booleanQuery} IN BOOLEAN MODE)`;
 }
 
 export class MySQLAdapter implements DatabaseAdapter {
@@ -481,10 +493,17 @@ export class MySQLAdapter implements DatabaseAdapter {
     engineId: "mysql-fulltext",
     match: (ctx: FulltextMatchContext): Sql => {
       const expr = mysqlFulltextExpr(ctx);
-      return sql`(${expr} > 0)`;
+      return expr ? sql`(${expr} > 0)` : sql.raw`(1 = 0)`;
     },
     score: (ctx: FulltextMatchContext) => {
       const expr = mysqlFulltextExpr(ctx);
+      if (!expr) {
+        return {
+          expr: sql.raw`0.0`,
+          direction: "desc" as const,
+          match: sql.raw`(1 = 0)`,
+        };
+      }
       return {
         expr,
         direction: "desc" as const,

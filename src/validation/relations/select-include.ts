@@ -14,6 +14,7 @@ import {
   paginationTake,
 } from "../model/args/pagination";
 import { rejectSelectInclude } from "../model/args/select-include-exclusivity";
+import { refuseRankOrderBy } from "../model/core/orderby";
 import { projectableScalarNames } from "../model/core/projection";
 import {
   getThroughSelectSchema,
@@ -420,7 +421,7 @@ export const buildToManyNestedNode = <
   const at = <K extends keyof Core>(key: K): Core[K] => config.core()[key];
   return nestedProjectionNode(targetModel, label, {
     where: () => at("where"),
-    orderBy: () => termOrList(at("orderBy")),
+    orderBy: () => refuseRankOrderBy(termOrList(at("orderBy"))),
     take: paginationTake(),
     skip: paginationSkip(),
     cursor: () => at("whereUnique"),
@@ -547,7 +548,7 @@ export const toManyIncludeFactory = <
     targetSchemas,
     () => ({
       where: () => targetSchemas().core.where,
-      orderBy: () => termOrList(targetSchemas().core.orderBy),
+      orderBy: () => refuseRankOrderBy(termOrList(targetSchemas().core.orderBy)),
       take: unavailableRecursiveClause("take"),
       skip: unavailableRecursiveClause("skip"),
       cursor: unavailableRecursiveClause("cursor"),

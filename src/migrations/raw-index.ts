@@ -54,7 +54,7 @@ const SQL_HEADER =
 const SURREAL_HEADER =
   /^\s*DEFINE\s+INDEX\s+\{name\}\s+ON\s+(?:TABLE\s+)?\{table\}/i;
 const SQL_USING_AM =
-  /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+\{name\}\s+ON\s+\{table\}\s+USING\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))/i;
+  /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?\{name\}\s+ON\s+\{table\}\s+USING\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))/i;
 const EXTENSION_REQ =
   /^([A-Za-z_][A-Za-z0-9_-]*)(?:\s*>=\s*([0-9]+(?:\.[0-9]+)*))?$/;
 const EXTENSION_PROFILE_ENTRY =
@@ -94,24 +94,34 @@ export function formatExtensionRequirement(req: ExtensionRequirement): string {
     : `${req.name} >= ${req.minVersion}`;
 }
 
-/** Compare dotted numeric version strings (e.g. "0.8.0" vs "0.8.1-rc1"). */
+/** Compare dotted numeric version strings with optional pre-release suffixes (e.g. "0.8.1-rc1" < "0.8.1"). */
 export function compareExtensionVersions(
   installed: string,
   required: string
 ): number {
-  const parse = (value: string): number[] => {
-    const match = /^([0-9]+(?:\.[0-9]+)*)/.exec(value.trim());
-    return match ? match[1]!.split(".").map((n) => Number(n)) : [];
+  const parse = (value: string): { nums: number[]; pre: string } => {
+    const match = /^([0-9]+(?:\.[0-9]+)*)(?:[-+]([A-Za-z0-9._-]+))?/.exec(
+      value.trim()
+    );
+    return match
+      ? {
+          nums: match[1]!.split(".").map((n) => Number(n)),
+          pre: match[2] ?? "",
+        }
+      : { nums: [], pre: "" };
   };
   const a = parse(installed);
   const b = parse(required);
-  const len = Math.max(a.length, b.length);
+  const len = Math.max(a.nums.length, b.nums.length);
   for (let i = 0; i < len; i++) {
-    const av = a[i] ?? 0;
-    const bv = b[i] ?? 0;
+    const av = a.nums[i] ?? 0;
+    const bv = b.nums[i] ?? 0;
     if (av !== bv) return av < bv ? -1 : 1;
   }
-  return 0;
+  if (a.pre === b.pre) return 0;
+  if (a.pre === "") return 1;
+  if (b.pre === "") return -1;
+  return a.pre < b.pre ? -1 : 1;
 }
 
 /** Whether `installed` (name → version, or `"*"` for unversioned profile) satisfies `req`. */

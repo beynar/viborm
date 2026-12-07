@@ -173,13 +173,19 @@ export function formatSqliteFts5Query(
     return escapeFts5Phrase(trimmed);
   }
   if (mode === "websearch") {
-    const tokens = trimmed.match(/"[^"]*"|\S+/g) ?? [];
+    const tokens = trimmed.match(/-?"[^"]*"|\S+/g) ?? [];
     const positives: string[] = [];
     const negatives: string[] = [];
     let pendingOr = false;
     for (const raw of tokens) {
       if (raw.toUpperCase() === "OR") {
         if (positives.length > 0) pendingOr = true;
+        continue;
+      }
+      if (raw.startsWith('-"') && raw.endsWith('"') && raw.length >= 3) {
+        const inner = raw.slice(2, -1).trim();
+        if (inner.length > 0) negatives.push(escapeFts5Phrase(inner));
+        pendingOr = false;
         continue;
       }
       if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {

@@ -118,31 +118,43 @@ export async function buildPushPlan(
   const controller = resolutionController(resolutionSource);
   const executeRaw = <T>(sql: string, params?: unknown[]) =>
     producer._executeRaw<T>(sql, params);
-  const installedExtensions = schemaHasConditionalRawIndexes(
+  const hasConditionalRaw = schemaHasConditionalRawIndexes(
     client.$schema,
     command.target.dialect
-  )
+  );
+  let installedExtensions = hasConditionalRaw
     ? await command.readInstalledExtensions(executeRaw)
     : undefined;
-  const plannerOptions: PlannerPushOptions = {
-    skipValidation: options.skipValidation,
-    resolve: controller.callback,
-    installedExtensions,
-  };
   const planningDriver = managedPlanningDriver(command);
-  const desired = serializeResolvedModels(
+  let desired = serializeResolvedModels(
     client.$schema,
     planningDriver,
     relations,
     installedExtensions
   );
   if (!options.dryRun && options.installExtensions?.enabled) {
-    await command.installRequiredExtensions(
+    const installed = await command.installRequiredExtensions(
       executeRaw,
       [desired],
       options.installExtensions
     );
+    // Re-read installed extensions when new ones were created so conditional
+    // `.rawIndex({ requires })` branches select the newly available alternative.
+    if (installed.length > 0 && hasConditionalRaw) {
+      installedExtensions = await command.readInstalledExtensions(executeRaw);
+      desired = serializeResolvedModels(
+        client.$schema,
+        planningDriver,
+        relations,
+        installedExtensions
+      );
+    }
   }
+  const plannerOptions: PlannerPushOptions = {
+    skipValidation: options.skipValidation,
+    resolve: controller.callback,
+    installedExtensions,
+  };
   // The declared views wait for the live tables: a table this push manages
   // is its to replace by a view of the same name, which only the managed
   // snapshot says (below).

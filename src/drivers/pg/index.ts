@@ -840,6 +840,7 @@ export function createClient<S extends Schema, C extends DriverConfig<S>>(
     ...(Object.hasOwn(config, "databaseUrl") ? { databaseUrl } : {}),
     pgvector,
     postgis,
+    fulltext: config.fulltext,
     sharedRelationBodies: config.sharedRelationBodies,
     relationsPerStatement: config.relationsPerStatement,
     namedStatements: config.namedStatements,

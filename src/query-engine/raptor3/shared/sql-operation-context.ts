@@ -240,23 +240,33 @@ export class SqlOperationContext {
       for (const stmt of applyStmts) {
         await this.driver._execute(stmt, context);
       }
-      const response = await this.driver._execute<Input>(statement, context);
-      if (applyStmts.length > 0) {
-        for (const stmt of tuning.restoreStatements(current)) {
-          await this.driver._execute(stmt, context);
+      let succeeded = false;
+      try {
+        const response = await this.driver._execute<Input>(statement, context);
+        succeeded = true;
+        return response;
+      } finally {
+        if (applyStmts.length > 0) {
+          for (const stmt of tuning.restoreStatements(current)) {
+            try {
+              await this.driver._execute(stmt, context);
+            } catch (restoreError) {
+              // If the read failed and left a PG transaction in aborted state
+              // (25P02), do not mask the original error with a restore error.
+              if (succeeded) throw restoreError;
+            }
+          }
         }
       }
-      return response;
     }
     if (this.driver.supportsTransactions) {
+      const applyStmts = tuning.applyStatements(plan);
+      if (applyStmts.length === 0) {
+        return this.driver._execute<Input>(statement, context);
+      }
       return this.driver.withTransaction(
         async (tx) => {
-          const currentRes = await tx._execute<Input>(
-            tuning.readCurrent(),
-            context
-          );
-          const current = currentRes.rows[0] ?? {};
-          for (const stmt of tuning.applyStatements(plan, current)) {
+          for (const stmt of applyStmts) {
             await tx._execute(stmt, context);
           }
           return tx._execute<Input>(statement, context);
@@ -365,18 +375,31 @@ export class SqlOperationContext {
   /** The read as a package: its statement, and the parser of its one result. */
   pubPrep(read: Read, missing?: () => Error): undefined {
     const context = this.attribution;
-    const prepared = this.driver._prepare(read.query.sql, context);
-    // The driver owns the query's identity: what it registered against the
-    // object it returned travels with the copy that carries the context.
-    const query = transferPreparedStatement(prepared, {
-      sql: prepared.sql,
-      params: prepared.params ?? [],
-      context,
+    const vectorSearch = read.query.vectorSearch;
+    const tuning =
+      vectorSearch !== undefined
+        ? this.driver.adapter.vector?.searchTuning
+        : undefined;
+    const preambleStmts =
+      tuning !== undefined && vectorSearch !== undefined
+        ? tuning.applyStatements(vectorSearch)
+        : [];
+    const statements = [...preambleStmts, read.query.sql];
+    const queries = statements.map((stmt) => {
+      const prepared = this.driver._prepare(stmt, context);
+      // The driver owns the query's identity: what it registered against the
+      // object it returned travels with the copy that carries the context.
+      return transferPreparedStatement(prepared, {
+        sql: prepared.sql,
+        params: prepared.params ?? [],
+        context,
+      });
     });
+    const resultIndex = queries.length - 1;
     this.#package = {
-      queries: [query],
+      queries,
       parseResult: (results) => {
-        const response = results[0];
+        const response = results[resultIndex];
         if (!response)
           throw new TransactionError(
             `Driver '${this.driver.driverName}' omitted result for '${this.operation}'.`,

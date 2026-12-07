@@ -1151,20 +1151,31 @@ export class SQLiteAdapter implements DatabaseAdapter {
 
   fulltext: FulltextSql = {
     engineId: "sqlite-fts5",
+    requiresBaseTableCtid: true,
     match(ctx: FulltextMatchContext): Sql {
+      if (ctx.isView) {
+        throw new UnsupportedOperationError(
+          `SQLite FTS5 full-text search is not supported on views ("${ctx.tableName}").`
+        );
+      }
       const ftsQuery = formatSqliteFts5Query(ctx.query, ctx.mode);
       if (ftsQuery === undefined) return sql`(1 = 0)`;
       const indexName =
         ctx.indexName ??
         defaultSqliteFts5IndexName(
           ctx.tableName,
-          ctx.columns.map((c) => c.columnName)
+          ctx.columns.map((c) => c.fieldName)
         );
       const ftsTable = sql.raw(quoteIdent(sqliteFts5TableName(indexName)));
       const alias = sql.raw(quoteIdent(ctx.tableAlias));
       return sql`(${alias}."rowid" IN (SELECT "rowid" FROM ${ftsTable} WHERE ${ftsTable} MATCH ${ftsQuery}))`;
     },
     score(ctx: FulltextMatchContext) {
+      if (ctx.isView) {
+        throw new UnsupportedOperationError(
+          `SQLite FTS5 full-text relevance is not supported on views ("${ctx.tableName}").`
+        );
+      }
       const ftsQuery = formatSqliteFts5Query(ctx.query, ctx.mode);
       if (ftsQuery === undefined) {
         return {
@@ -1177,7 +1188,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
         ctx.indexName ??
         defaultSqliteFts5IndexName(
           ctx.tableName,
-          ctx.columns.map((c) => c.columnName)
+          ctx.columns.map((c) => c.fieldName)
         );
       const ftsTable = sql.raw(quoteIdent(sqliteFts5TableName(indexName)));
       const alias = sql.raw(quoteIdent(ctx.tableAlias));

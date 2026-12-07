@@ -76,7 +76,7 @@ export type FindManyArgs<
     take: PaginationTakeSchema;
     skip: PaginationSkipSchema;
     cursor: CoreSchemas<M, F>["whereUnique"];
-    select: CoreSchemas<M, F>["select"];
+    select: CoreSchemas<M, F>["findSelect"];
     include: CoreSchemas<M, F>["include"];
     omit: OmitSchema<M>;
     distinct: DistinctSchema<M>;
@@ -163,9 +163,10 @@ const refuseInvalidFindClauses =
       }
       if (select._relevance === true) {
         const hasTopRel = hasOrderByKey(orderBy, "_relevance");
-        const rankRelCount = rankSpec
-          ? countRelevanceTerms(rankSpec.by as unknown[])
-          : 0;
+        const rankRelCount =
+          rankSpec && Array.isArray(rankSpec.by)
+            ? countRelevanceTerms(rankSpec.by)
+            : 0;
         if (!hasTopRel && rankRelCount !== 1) {
           return "'select._relevance' requires 'orderBy._relevance' or a single '_relevance' arm in 'orderBy._rank'.";
         }
@@ -177,9 +178,10 @@ const refuseInvalidFindClauses =
             ? [orderBy]
             : [];
         const topDistCount = countDistanceTerms(topEntries);
-        const rankDistCount = rankSpec
-          ? countDistanceTerms(rankSpec.by as unknown[])
-          : 0;
+        const rankDistCount =
+          rankSpec && Array.isArray(rankSpec.by)
+            ? countDistanceTerms(rankSpec.by)
+            : 0;
         if (topDistCount !== 1 && rankDistCount !== 1) {
           return "'select._distance: true' requires a single '_distance' term in 'orderBy' or 'orderBy._rank'.";
         }
@@ -211,7 +213,7 @@ const getFindArgs =
       ),
       model,
       operation
-    ) as FindManyArgs<M, F>;
+    );
 
 export const getFindFirstArgs = getFindArgs("findFirst");
 export const getFindManyArgs = getFindArgs("findMany");

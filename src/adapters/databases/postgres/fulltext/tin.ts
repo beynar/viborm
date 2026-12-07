@@ -46,13 +46,14 @@ export function buildTinQuery(query: string, mode: FulltextSearchMode): string {
   const rawTokens = trimmed.match(tokenRe) ?? [];
   for (let i = 0; i < rawTokens.length; i++) {
     const tok = rawTokens[i]!;
-    if (
-      tok === "OR" &&
-      out.length > 0 &&
-      i + 1 < rawTokens.length &&
-      out[out.length - 1] !== "OR"
-    ) {
-      out.push("OR");
+    if (tok === "OR") {
+      if (
+        out.length > 0 &&
+        i + 1 < rawTokens.length &&
+        out[out.length - 1] !== "OR"
+      ) {
+        out.push("OR");
+      }
       continue;
     }
     const negated = tok.startsWith("-") && tok.length > 1;
@@ -65,7 +66,7 @@ export function buildTinQuery(query: string, mode: FulltextSearchMode): string {
     const escaped = escapeTinQuoted(unwrapped);
     out.push(negated ? `-${escaped}` : escaped);
   }
-  if (out.length === 0) return escapeTinQuoted(trimmed);
+  if (out.length === 0) return '""';
   if (out[out.length - 1] === "OR") out.pop();
   return out.join(" ");
 }

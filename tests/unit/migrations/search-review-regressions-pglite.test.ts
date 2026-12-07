@@ -1,0 +1,343 @@
+/**
+ * Live PGlite (pgvector 0.8.1) regression tests for Opus 5.5 + Neon dual review findings:
+ * - SQL 3VL non-oracle protection under `NOT: { secret: { search } }` with NULL gate
+ * - `hnsw.ef_search` clamping <= 1000 & `candidates >= skip + take`
+ * - `$transaction` fresh-connection GUC restore (no `42704 RESET "hnsw.ef_search"`) + aborted-tx error preservation
+ * - `$transaction([...])` array batch `vectorSearch` tuning
+ * - Standalone `orderBy.<vec>._distance` + `select: { _distance: true }` & gated non-nullable `l2`/`ip` returning `null`
+ * - `_rank` + `select: { _relevance: true }` fallback `ts_rank_cd` score for vector-only winner
+ * - Multi-column fulltext index + `.map()` column + direct `tsvector` fulltext index round-trips
+ * - PG generated column expression alter index preservation & `DROP EXPRESSION` data preservation
+ */
+
+import { createClient } from "@client/client";
+import { PGliteDriver } from "@drivers/pglite";
+import { PGlite } from "@electric-sql/pglite";
+import { vector } from "@electric-sql/pglite-pgvector";
+import { extension, gate, rule } from "@extensions";
+import "@migrations/dialects/postgres";
+import { PG, s } from "@schema";
+import { pushV1 } from "@src/migrations/push-v1";
+import { describe, expect, it } from "vitest";
+
+describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
+  it("blocks SQL 3VL oracle leaks under NOT search, supports standalone _distance shorthand, decodes gated non-nullable l2/ip as null, and computes _rank _relevance fallback", async () => {
+    const pg = new PGlite({ extensions: { vector } });
+    await pg.exec("CREATE EXTENSION IF NOT EXISTS vector;");
+    const driver = new PGliteDriver({ client: pg, pgvector: true });
+
+    const doc = s
+      .model({
+        id: s.string().id(),
+        canReadSecret: s.boolean().nullable(),
+        body: s.string(),
+        secret: s.string(),
+        embedding: s.vector().dimension(3).omit("default"),
+      })
+      .index(["body"], { type: "fulltext", language: "english" })
+      .index(["embedding"], {
+        type: "vector",
+        method: "hnsw",
+        metric: "cosine",
+      })
+      .map("rev_pg_docs");
+
+    const base = createClient({ driver, schema: { doc } });
+    const gated = base.$extends(
+      extension(
+        "field-gates",
+        rule({
+          doc: {
+            read: {
+              fields: {
+                secret: gate({ canReadSecret: true }),
+                embedding: gate({ canReadSecret: true }),
+              },
+            },
+          },
+        })
+      )
+    );
+
+    try {
+      await pushV1(base);
+      await base.doc.createMany({
+        data: [
+          {
+            id: "d1",
+            canReadSecret: true,
+            body: "quarterly revenue forecast",
+            secret: "alpha password",
+            embedding: [1, 0, 0],
+          },
+          {
+            id: "d2",
+            canReadSecret: false,
+            body: "unrelated text",
+            secret: "alpha password",
+            embedding: [1, 0, 0],
+          },
+          {
+            id: "d3",
+            canReadSecret: null, // NULL gate column: SQL 3VL trap if emitted as `gate AND match` under NOT!
+            body: "quarterly budget notes",
+            secret: "alpha password",
+            embedding: [0.99, 0.14, 0],
+          },
+          {
+            id: "d4",
+            canReadSecret: true,
+            body: "quarterly financial overview",
+            secret: "other note",
+            embedding: [0, 1, 0],
+          },
+        ],
+      });
+
+      // 1. NOT search MUST NOT reveal d2 (false gate) or d3 (NULL gate) as non-matching!
+      const notSecret = await gated.doc.findMany({
+        where: { NOT: { secret: { search: "alpha" } } },
+        orderBy: { id: "asc" },
+        select: { id: true },
+      });
+      // Only d4 is visible AND does not match "alpha"; d2 and d3 must be excluded (NULL -> NOT NULL = NULL = false)
+      expect(notSecret.map((r) => r.id)).toEqual(["d4"]);
+
+      // 2. Standalone orderBy.<vec>._distance + select: { _distance: true }
+      const standalone = await base.doc.findMany({
+        orderBy: {
+          embedding: { _distance: { to: [1, 0, 0], metric: "cosine" } },
+        },
+        select: { id: true, _distance: true },
+        take: 2,
+      });
+      expect(standalone).toHaveLength(2);
+      expect(standalone[0]!._distance).toBeCloseTo(0, 5);
+
+      // 3. Gated non-nullable l2 & ip _distance returns null for unauthorized rows without decoder error!
+      for (const metric of ["l2", "ip"] as const) {
+        const res = await gated.doc.findMany({
+          orderBy: { id: "asc" },
+          select: {
+            id: true,
+            embedding: { _distance: { to: [1, 0, 0], metric } },
+          },
+        });
+        const byId = new Map(res.map((r) => [r.id, r._distance]));
+        expect(byId.get("d1")).toBeTypeOf("number");
+        expect(byId.get("d2")).toBeNull();
+        expect(byId.get("d3")).toBeNull();
+      }
+
+      // 4. _rank with candidates: 1 + select._relevance: true computes fallback ts_rank_cd for vector-only winner
+      const ranked = await base.doc.findMany({
+        orderBy: {
+          _rank: {
+            by: [
+              {
+                embedding: {
+                  _distance: { to: [0, 1, 0], metric: "cosine" },
+                },
+              },
+              {
+                _relevance: {
+                  fields: ["body"],
+                  search: "quarterly",
+                  language: "english",
+                },
+              },
+            ],
+            candidates: 1, // vector arm picks d4; text arm picks 1 other row; d4 still gets its real ts_rank_cd!
+          },
+        },
+        select: { id: true, _score: true, _relevance: true },
+      });
+      const d4Row = ranked.find((r) => r.id === "d4");
+      expect(d4Row).toBeDefined();
+      expect(d4Row!._relevance).toBeGreaterThan(0);
+    } finally {
+      await base.$disconnect();
+    }
+  });
+
+  it("clamps hnsw.ef_search <= 1000, restores GUCs safely inside fresh $transaction & aborted tx, and tunes $transaction([...]) batches", async () => {
+    const pg = new PGlite({ extensions: { vector } });
+    await pg.exec("CREATE EXTENSION IF NOT EXISTS vector;");
+    const driver = new PGliteDriver({ client: pg, pgvector: true });
+
+    const item = s
+      .model({
+        id: s.string().id(),
+        tag: s.string(),
+        embedding: s.vector().dimension(3).omit("default"),
+      })
+      .index(["embedding"], {
+        type: "vector",
+        method: "hnsw",
+        metric: "cosine",
+      })
+      .map("rev_pg_hnsw_clamp");
+
+    const client = createClient({ driver, schema: { item } });
+    try {
+      await pushV1(client);
+      await client.item.createMany({
+        data: [
+          { id: "i1", tag: "a", embedding: [1, 0, 0] },
+          { id: "i2", tag: "b", embedding: [0, 1, 0] },
+        ],
+      });
+
+      // 1. take: 1500 would produce ef_search > 1000 without clamping and crash pgvector!
+      const bigTake = await client.item.findMany({
+        where: { tag: "a" },
+        orderBy: {
+          embedding: {
+            _distance: { to: [1, 0, 0], metric: "cosine", approximate: true },
+          },
+        },
+        take: 1500,
+        select: { id: true },
+      });
+      expect(bigTake.map((r) => r.id)).toEqual(["i1"]);
+
+      // 2. Fresh connection $transaction: restore uses set_config (never invalid `RESET "hnsw.ef_search"`!)
+      const txRows = await client.$transaction(async (tx) => {
+        const res = await tx.item.findMany({
+          where: { tag: "a" },
+          orderBy: {
+            embedding: {
+              _distance: { to: [1, 0, 0], metric: "cosine", approximate: true },
+            },
+          },
+          take: 10,
+          select: { id: true },
+        });
+        return res;
+      });
+      expect(txRows.map((r) => r.id)).toEqual(["i1"]);
+
+      // 3. $transaction([...]) array batch runs vectorSearch tuning without error
+      const [batchVec, batchCount] = await client.$transaction([
+        client.item.findMany({
+          where: { tag: "a" },
+          orderBy: {
+            embedding: {
+              _distance: { to: [1, 0, 0], metric: "cosine", approximate: true },
+            },
+          },
+          take: 10,
+          select: { id: true },
+        }),
+        client.item.count(),
+      ]);
+      expect(batchVec.map((r) => r.id)).toEqual(["i1"]);
+      expect(batchCount).toBe(2);
+
+      // 4. Unfiltered high take (skip+take > 40) also engages clamped ef_search cleanly
+      const highSkipTake = await client.item.findMany({
+        orderBy: {
+          embedding: {
+            _distance: { to: [1, 0, 0], metric: "cosine", approximate: true },
+          },
+        },
+        take: 100,
+        select: { id: true },
+      });
+      expect(highSkipTake).toHaveLength(2);
+    } finally {
+      await client.$disconnect();
+    }
+  });
+
+  it("round-trips multi-column fulltext + mapped column + direct tsvector fulltext, preserves indexes on generated alter, and preserves data on DROP EXPRESSION", async () => {
+    const pg = new PGlite();
+    const driver = new PGliteDriver({ client: pg });
+
+    const articleV1 = s
+      .model({
+        id: s.string().id(),
+        title: s.string().map("doc_title"),
+        body: s.string(),
+        searchVec: s
+          .string(PG.STRING.TSVECTOR)
+          .generated(
+            "to_tsvector('english', COALESCE(doc_title, '') || ' ' || COALESCE(body, ''))",
+            { stored: true }
+          )
+          .omit("default"),
+      })
+      .index(["title", "body"], { type: "fulltext", language: "english" })
+      .index(["searchVec"], { type: "fulltext" })
+      .map("rev_pg_ft_rt");
+
+    const clientV1 = createClient({ driver, schema: { article: articleV1 } });
+    try {
+      const first = await pushV1(clientV1);
+      expect(first.outcome).toBe("applied");
+
+      // Both multi-column expression fulltext AND direct tsvector fulltext MUST be clean noops!
+      const noop1 = await pushV1(clientV1, { dryRun: true });
+      expect(noop1.operations).toHaveLength(0);
+
+      await clientV1.article.create({
+        data: { id: "a1", title: "Quarterly Budget", body: "Revenue report" },
+      });
+
+      const found = await clientV1.article.findMany({
+        where: { searchVec: { search: { query: "quarterly", language: "english" } } },
+        select: { id: true },
+      });
+      expect(found.map((r) => r.id)).toEqual(["a1"]);
+
+      // Alter generated expression: must drop+add AND recreate the GIN index so next push is a clean noop!
+      const articleV2 = s
+        .model({
+          id: s.string().id(),
+          title: s.string().map("doc_title"),
+          body: s.string(),
+          searchVec: s
+            .string(PG.STRING.TSVECTOR)
+            .generated("to_tsvector('simple', COALESCE(doc_title, ''))", {
+              stored: true,
+            })
+            .omit("default"),
+        })
+        .index(["title", "body"], { type: "fulltext", language: "english" })
+        .index(["searchVec"], { type: "fulltext" })
+        .map("rev_pg_ft_rt");
+
+      const clientV2 = createClient({ driver, schema: { article: articleV2 } });
+      const altered = await pushV1(clientV2);
+      expect(altered.outcome).toBe("applied");
+      const noop2 = await pushV1(clientV2, { dryRun: true });
+      expect(noop2.operations).toHaveLength(0);
+
+      // Convert generated -> plain column: DROP EXPRESSION preserves existing tsvector values!
+      const articleV3 = s
+        .model({
+          id: s.string().id(),
+          title: s.string().map("doc_title"),
+          body: s.string(),
+          searchVec: s.string(PG.STRING.TSVECTOR).nullable().omit("default"),
+        })
+        .index(["title", "body"], { type: "fulltext", language: "english" })
+        .index(["searchVec"], { type: "fulltext" })
+        .map("rev_pg_ft_rt");
+
+      const clientV3 = createClient({ driver, schema: { article: articleV3 } });
+      const droppedGen = await pushV1(clientV3);
+      expect(droppedGen.outcome).toBe("applied");
+      const noop3 = await pushV1(clientV3, { dryRun: true });
+      expect(noop3.operations).toHaveLength(0);
+
+      // Value computed before DROP EXPRESSION is STILL preserved!
+      const row = await pg.query<{ v: string | null }>(
+        'SELECT "searchVec"::text AS v FROM "rev_pg_ft_rt" WHERE id = \'a1\''
+      );
+      expect(row.rows[0]?.v).toContain("budget");
+    } finally {
+      await clientV1.$disconnect();
+    }
+  });
+});

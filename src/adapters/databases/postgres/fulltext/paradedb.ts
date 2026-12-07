@@ -1,4 +1,4 @@
-import { QueryError, VibORMErrorCode } from "@errors";
+import { FeatureNotSupportedError, QueryError, VibORMErrorCode } from "@errors";
 import { type Sql, sql } from "@sql";
 import { createIdentifierQuoter } from "../../../../sql/identifiers";
 import type {
@@ -14,9 +14,14 @@ export interface ParadeDbFulltextOptions {
   readonly keyField?: string | undefined;
 }
 
-/** Escape special Tantivy/ParadeDB query syntax characters for plain/phrase searches. */
-function escapeParadeDbTerm(term: string): string {
-  return term.replace(/([+\-&|!(){}[\]^"~*?:\\/])/g, "\\$1");
+/**
+ * Quote a literal token for Tantivy/ParadeDB query syntax. Wrapping in double
+ * quotes and escaping `\` and `"` neutralizes every Tantivy operator AND
+ * boolean keyword (`AND`, `OR`, `NOT`, `IN`) so arbitrary user text cannot
+ * break parsing.
+ */
+function escapeParadeDbQuoted(text: string): string {
+  return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
 function formatParadeDbQuery(
@@ -24,32 +29,44 @@ function formatParadeDbQuery(
   mode: FulltextSearchMode
 ): string {
   const trimmed = query.trim();
-  if (trimmed.length === 0) return "";
+  if (trimmed.length === 0) return '""';
   if (mode === "phrase") {
-    return `"${trimmed.replace(/["\\]/g, "\\$&")}"`;
+    return escapeParadeDbQuoted(trimmed);
   }
   if (mode === "websearch") {
-    const tokens = trimmed.match(/"[^"]*"|\S+/g) ?? [];
+    const tokens = trimmed.match(/-?"[^"]*"|\S+/g) ?? [];
     const parts: string[] = [];
-    for (const raw of tokens) {
-      if (raw.toUpperCase() === "OR") {
-        parts.push("OR");
-      } else if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
-        const inner = raw.slice(1, -1).replace(/["\\]/g, "\\$&");
-        parts.push(`"${inner}"`);
-      } else if (raw.startsWith("-") && raw.length > 1) {
-        parts.push(`-${escapeParadeDbTerm(raw.slice(1))}`);
-      } else {
-        parts.push(escapeParadeDbTerm(raw));
+    for (let i = 0; i < tokens.length; i++) {
+      const raw = tokens[i]!;
+      if (raw === "OR") {
+        if (
+          parts.length > 0 &&
+          i + 1 < tokens.length &&
+          parts[parts.length - 1] !== "OR"
+        ) {
+          parts.push("OR");
+        }
+        continue;
       }
+      const negated = raw.startsWith("-") && raw.length > 1;
+      const body = negated ? raw.slice(1) : raw;
+      const unwrapped =
+        body.startsWith('"') && body.endsWith('"') && body.length >= 2
+          ? body.slice(1, -1)
+          : body;
+      if (unwrapped.trim().length === 0) continue;
+      const quoted = escapeParadeDbQuoted(unwrapped);
+      parts.push(negated ? `-${quoted}` : quoted);
     }
+    if (parts.length === 0) return '""';
+    if (parts[parts.length - 1] === "OR") parts.pop();
     return parts.join(" ");
   }
-  // plain: escape every token so Tantivy operators cannot be injected
+  // plain: quote every token so Tantivy operators & keywords cannot be injected
   return trimmed
     .split(/\s+/)
     .filter((t) => t.length > 0)
-    .map(escapeParadeDbTerm)
+    .map(escapeParadeDbQuoted)
     .join(" AND ");
 }
 
@@ -79,11 +96,19 @@ export function paradeDbFulltext(
 
   return Object.freeze<PostgresFulltextEngine>({
     engineId: "pg-paradedb",
+    requiresBaseTableCtid: true,
     requiredExtensions: [{ name: "pg_search" }],
     match(ctx: FulltextMatchContext): Sql {
       return buildMatch(ctx);
     },
     score(ctx: FulltextMatchContext) {
+      if (ctx.isView) {
+        throw new FeatureNotSupportedError(
+          "fulltext",
+          "paradedb.score",
+          `ParadeDB BM25 scoring requires a physical indexed base table; view "${ctx.tableName}" is unsupported.`
+        );
+      }
       const keyRef = sql.raw(`${quoteIdent(ctx.tableAlias)}.${quotedKey}`);
       return {
         expr: sql`paradedb.score(${keyRef})::double precision`,
@@ -93,7 +118,6 @@ export function paradeDbFulltext(
     },
     migration: {
       accessMethod: "bm25",
-      defaultLanguage: "english",
       requiredExtensions: [{ name: "pg_search" }],
       createIndex(ctx) {
         if (ctx.columns.length === 0) {
@@ -112,6 +136,10 @@ export function paradeDbFulltext(
       },
       introspectIndex(row) {
         if (row.accessMethod !== "bm25") return undefined;
+        // Distinguish ParadeDB (`key_field=...`) from Timescale `pg_textsearch`.
+        if (!row.indexDef || !/key_field\s*=/i.test(row.indexDef)) {
+          return undefined;
+        }
         const indexedCols = row.columns.filter((c) => c !== keyField);
         return {
           columns: indexedCols.length > 0 ? indexedCols : [...row.columns],

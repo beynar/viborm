@@ -570,65 +570,78 @@ function getPgCteBatchRefs(): BatchReferenceSqlAdapter {
 
 const HALFVEC_MAX_FINITE = 65_504;
 
+const PGVECTOR_MAX_EF_SEARCH = 1000;
+const PGVECTOR_DEFAULT_EF_SEARCH = "40";
+const PGVECTOR_DEFAULT_ITERATIVE_SCAN = "off";
+const PGVECTOR_DEFAULT_MAX_SCAN_TUPLES = "20000";
+
 function createPgVectorSearchTuning(
   options?: PgVectorOptions
 ): VectorSearchTuning {
   return {
     readCurrent: () =>
       sql`SELECT current_setting('hnsw.ef_search', true) AS ef, current_setting('hnsw.iterative_scan', true) AS iter, current_setting('hnsw.max_scan_tuples', true) AS max_tuples`,
-    applyStatements: (plan: VectorSearchPlan, current?: Record<string, unknown>) => {
-      const statements: Sql[] = [];
-      const targetEf = Math.max(plan.efSearch, options?.efSearch ?? 0);
+    applyStatements: (
+      plan: VectorSearchPlan,
+      current?: Record<string, unknown>
+    ) => {
+      const calls: Sql[] = [];
+      const targetEf = Math.min(
+        PGVECTOR_MAX_EF_SEARCH,
+        Math.max(1, plan.efSearch, options?.efSearch ?? 0)
+      );
       const currentEfRaw = current?.ef;
       const currentEf =
         typeof currentEfRaw === "string" && /^\d+$/.test(currentEfRaw)
           ? Number.parseInt(currentEfRaw, 10)
           : 0;
       if (targetEf > currentEf) {
-        statements.push(
-          sql`SELECT set_config('hnsw.ef_search', ${String(targetEf)}, true)`
+        calls.push(
+          sql`set_config('hnsw.ef_search', ${String(targetEf)}, true)`
         );
       }
       const iterMode = options?.iterativeScan ?? plan.iterativeScan;
       if (iterMode !== "off" && current?.iter !== iterMode) {
-        statements.push(
-          sql`SELECT set_config('hnsw.iterative_scan', ${iterMode}, true)`
-        );
+        calls.push(sql`set_config('hnsw.iterative_scan', ${iterMode}, true)`);
       }
       if (
         options?.maxScanTuples !== undefined &&
         current?.max_tuples !== String(options.maxScanTuples)
       ) {
-        statements.push(
-          sql`SELECT set_config('hnsw.max_scan_tuples', ${String(options.maxScanTuples)}, true)`
+        calls.push(
+          sql`set_config('hnsw.max_scan_tuples', ${String(options.maxScanTuples)}, true)`
         );
       }
-      return statements;
+      return calls.length === 0
+        ? []
+        : [sql`SELECT ${sql.join(calls, ", ")}`];
     },
     restoreStatements: (current: Record<string, unknown>) => {
-      const statements: Sql[] = [];
-      if (typeof current.ef === "string") {
-        statements.push(
-          sql`SELECT set_config('hnsw.ef_search', ${current.ef}, true)`
+      const calls: Sql[] = [
+        sql`set_config('hnsw.ef_search', ${
+          typeof current.ef === "string"
+            ? current.ef
+            : PGVECTOR_DEFAULT_EF_SEARCH
+        }, true)`,
+        sql`set_config('hnsw.iterative_scan', ${
+          typeof current.iter === "string"
+            ? current.iter
+            : PGVECTOR_DEFAULT_ITERATIVE_SCAN
+        }, true)`,
+      ];
+      if (
+        typeof current.max_tuples === "string" ||
+        options?.maxScanTuples !== undefined
+      ) {
+        calls.push(
+          sql`set_config('hnsw.max_scan_tuples', ${
+            typeof current.max_tuples === "string"
+              ? current.max_tuples
+              : PGVECTOR_DEFAULT_MAX_SCAN_TUPLES
+          }, true)`
         );
-      } else {
-        statements.push(sql`RESET "hnsw.ef_search"`);
       }
-      if (typeof current.iter === "string") {
-        statements.push(
-          sql`SELECT set_config('hnsw.iterative_scan', ${current.iter}, true)`
-        );
-      } else {
-        statements.push(sql`RESET "hnsw.iterative_scan"`);
-      }
-      if (typeof current.max_tuples === "string") {
-        statements.push(
-          sql`SELECT set_config('hnsw.max_scan_tuples', ${current.max_tuples}, true)`
-        );
-      } else if (options?.maxScanTuples !== undefined) {
-        statements.push(sql`RESET "hnsw.max_scan_tuples"`);
-      }
-      return statements;
+      return [sql`SELECT ${sql.join(calls, ", ")}`];
     },
   };
 }

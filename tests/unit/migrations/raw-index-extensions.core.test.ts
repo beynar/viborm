@@ -74,7 +74,9 @@ describe("Phase 0: extension requirement & access method helpers", () => {
     expect(compareExtensionVersions("0.8.1", "0.8.0")).toBe(1);
     expect(compareExtensionVersions("0.7.4", "0.8.0")).toBe(-1);
     expect(compareExtensionVersions("1.0", "0.9.9")).toBe(1);
-    expect(compareExtensionVersions("0.8.0-rc1", "0.8.0")).toBe(0);
+    expect(compareExtensionVersions("0.8.0-rc1", "0.8.0")).toBe(-1);
+    expect(compareExtensionVersions("0.8.0", "0.8.0-rc1")).toBe(1);
+    expect(compareExtensionVersions("0.8.0-rc1", "0.8.0-rc2")).toBe(-1);
   });
 
   it("parses offline extension profiles", () => {

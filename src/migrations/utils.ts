@@ -2,10 +2,10 @@
  * Shared migration helpers that do not own a V1 command.
  */
 
+import { derivedIdentifierName } from "../sql/derived-identifier";
 import { MigrationError, VibORMErrorCode } from "../errors";
 import type { MigrationDriver } from "./drivers";
 import { orderTableDrops } from "./drop-order";
-import { sha256Hex, utf8Bytes } from "./identity";
 import type { DiffOperation, SchemaSnapshot } from "./types";
 import { withViewReplacements } from "./view";
 
@@ -17,13 +17,7 @@ export {
 
 /** PostgreSQL/MySQL derived identifiers keep their uniqueness under byte caps. */
 export function derivedMigrationName(name: string): string {
-  if (utf8Bytes(name).length <= 63) return name;
-  let prefix = "";
-  for (const character of name) {
-    if (utf8Bytes(prefix + character).length > 54) break;
-    prefix += character;
-  }
-  return `${prefix}_${sha256Hex(utf8Bytes(name)).slice(0, 8)}`;
+  return derivedIdentifierName(name);
 }
 
 /** Default generated-key spelling; dialects may supply their physical rule. */

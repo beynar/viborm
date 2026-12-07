@@ -392,11 +392,20 @@ export async function ensurePostgresExtensions(
   );
   if (missing.length === 0) return [];
 
-  const availRes = await executeRaw<{ name: string }>(
-    "SELECT name FROM pg_catalog.pg_available_extensions WHERE name = ANY($1::text[])",
+  const availRes = await executeRaw<{
+    name: string;
+    relocatable: boolean;
+    schema: string | null;
+  }>(
+    "SELECT a.name, COALESCE(v.relocatable, true) AS relocatable, v.schema FROM pg_catalog.pg_available_extensions a LEFT JOIN pg_catalog.pg_available_extension_versions v ON v.name = a.name AND v.version = a.default_version WHERE a.name = ANY($1::text[])",
     [arrayLiteralText(missing.map(([name]) => name))]
   );
-  const available = new Set(availRes.rows.map((r) => r.name));
+  const available = new Map(
+    availRes.rows.map((r) => [
+      r.name,
+      { relocatable: r.relocatable !== false, schema: r.schema },
+    ])
+  );
   for (const [name, source] of missing) {
     if (!available.has(name)) {
       throw new MigrationError(
@@ -416,10 +425,19 @@ export async function ensurePostgresExtensions(
   const targetSchema = options?.schema ?? pgRequireNamespace(driver);
   const created: string[] = [];
   for (const [name, source] of missing) {
+    const extMeta = available.get(name);
+    // Non-relocatable extensions with a fixed schema refuse `SCHEMA "..."`
+    // with PG 0A000; install them into their own declared schema instead.
+    const useSchemaClause =
+      extMeta === undefined ||
+      extMeta.relocatable ||
+      extMeta.schema === null ||
+      extMeta.schema === targetSchema;
+    const ddl = useSchemaClause
+      ? `CREATE EXTENSION IF NOT EXISTS ${driver.escapeIdentifier(name)} SCHEMA ${driver.escapeIdentifier(targetSchema)}`
+      : `CREATE EXTENSION IF NOT EXISTS ${driver.escapeIdentifier(name)}`;
     try {
-      await executeRaw(
-        `CREATE EXTENSION IF NOT EXISTS ${driver.escapeIdentifier(name)} SCHEMA ${driver.escapeIdentifier(targetSchema)}`
-      );
+      await executeRaw(ddl);
       created.push(name);
     } catch (error) {
       throw new MigrationError(
@@ -685,11 +703,23 @@ export async function pgPreflightSchemaRequirements(
     const needsEnum = snapshots.some(
       (snapshot) => (snapshot.enums?.length ?? 0) > 0
     );
-    if (needsAuto || needsEnum) {
+    const needsVirtualGenerated = snapshots.some((snapshot) =>
+      snapshot.tables.some((table) =>
+        table.columns.some(
+          (col) => col.generated !== undefined && col.generated.stored === false
+        )
+      )
+    );
+    if (needsAuto || needsEnum || needsVirtualGenerated) {
       const version = await executeRaw<{ version: string }>(
         "SELECT current_setting('server_version_num') AS version"
       );
       const number = Number(version.rows[0]?.version);
+      if (needsVirtualGenerated && (!Number.isInteger(number) || number < 180_000))
+        throw new MigrationError(
+          "PostgreSQL VIRTUAL generated columns require PG 18+ (server_version_num >= 180000); use { stored: true } on PostgreSQL 12–17.",
+          VibORMErrorCode.MIGRATION_UNSUPPORTED_PROVIDER
+        );
       if (needsAuto && (!Number.isInteger(number) || number < 140_000))
         throw new MigrationError(
           "PostgreSQL auto views require PG 14+ (server_version_num >= 140000).",

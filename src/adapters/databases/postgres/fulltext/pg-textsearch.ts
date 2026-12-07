@@ -1,5 +1,6 @@
 import { QueryError, VibORMErrorCode } from "@errors";
 import { type Sql, sql } from "@sql";
+import { derivedIdentifierName } from "../../../../sql/derived-identifier";
 import { createIdentifierQuoter } from "../../../../sql/identifiers";
 import type {
   FulltextMatchContext,
@@ -17,7 +18,13 @@ export interface PgTextSearchFulltextOptions {
 }
 
 const PG_TEXTSEARCH_INDEX_RE =
-  /USING\s+bm25\s*\(\s*"?([a-zA-Z_][a-zA-Z0-9_]*)"?\s*\)(?:[\s\S]*?text_config\s*=\s*'([^']+)')?/i;
+  /USING\s+bm25\s*\(\s*("(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)\s*\)(?:[\s\S]*?text_config\s*=\s*'([^']+)')?/i;
+
+function unquotePgIdentifier(token: string): string {
+  return token.startsWith('"') && token.endsWith('"')
+    ? token.slice(1, -1).replaceAll('""', '"')
+    : token;
+}
 
 function formatBm25QueryText(query: string, mode: FulltextSearchMode): string {
   const trimmed = query.trim();
@@ -43,9 +50,23 @@ export function pgTextSearchFulltext(
   );
   const k1 = options?.k1;
   const b = options?.b;
+  if (k1 !== undefined && (!Number.isFinite(k1) || k1 <= 0)) {
+    throw new QueryError(
+      `pg_textsearch BM25 option "k1" must be a finite number > 0 (got ${String(k1)}).`,
+      { code: VibORMErrorCode.INVALID_INPUT, meta: { k1 } }
+    );
+  }
+  if (b !== undefined && (!Number.isFinite(b) || b < 0 || b > 1)) {
+    throw new QueryError(
+      `pg_textsearch BM25 option "b" must be a finite number in [0, 1] (got ${String(b)}).`,
+      { code: VibORMErrorCode.INVALID_INPUT, meta: { b } }
+    );
+  }
 
-  const indexLiteral = (ctx: FulltextMatchContext, colName: string): string => {
-    const indexName = ctx.indexName ?? `${ctx.tableName}_${colName}_idx`;
+  const indexLiteral = (ctx: FulltextMatchContext, fieldName: string): string => {
+    const indexName = derivedIdentifierName(
+      ctx.indexName ?? `${ctx.tableName}_${fieldName}_idx`
+    );
     return ctx.namespace
       ? `${quoteIdent(ctx.namespace)}.${quoteIdent(indexName)}`
       : quoteIdent(indexName);
@@ -66,8 +87,8 @@ export function pgTextSearchFulltext(
       }
       const col = ctx.columns[0]!;
       const q = formatBm25QueryText(ctx.query, ctx.mode);
-      const idx = indexLiteral(ctx, col.columnName);
-      return sql`((${col.column} <@> to_bm25query(${q}, ${idx})) < 0)`;
+      const idx = indexLiteral(ctx, col.fieldName);
+      return sql`((${col.column} <@> to_bm25query(${q}, ${idx}::regclass)) < 0)`;
     },
     score(ctx: FulltextMatchContext) {
       if (ctx.columns.length !== 1) {
@@ -81,8 +102,8 @@ export function pgTextSearchFulltext(
       }
       const col = ctx.columns[0]!;
       const q = formatBm25QueryText(ctx.query, ctx.mode);
-      const idx = indexLiteral(ctx, col.columnName);
-      const distance = sql`(${col.column} <@> to_bm25query(${q}, ${idx}))`;
+      const idx = indexLiteral(ctx, col.fieldName);
+      const distance = sql`(${col.column} <@> to_bm25query(${q}, ${idx}::regclass))`;
       // pg_textsearch `<@>` returns negative BM25 scores (more negative = better);
       // negate once in L7 so `_relevance` is always higher-is-better.
       return {
@@ -117,6 +138,8 @@ export function pgTextSearchFulltext(
       introspectIndex(row) {
         if (row.accessMethod !== "bm25") return undefined;
         if (!row.indexDef) return undefined;
+        // ParadeDB also uses access method `bm25`, distinguished by `key_field`.
+        if (/key_field\s*=/i.test(row.indexDef)) return undefined;
         const match = PG_TEXTSEARCH_INDEX_RE.exec(row.indexDef);
         if (!match) {
           return row.columns.length === 1
@@ -124,7 +147,7 @@ export function pgTextSearchFulltext(
             : undefined;
         }
         return {
-          columns: [match[1]!],
+          columns: [unquotePgIdentifier(match[1]!)],
           ...(match[2] ? { language: match[2] } : {}),
         };
       },

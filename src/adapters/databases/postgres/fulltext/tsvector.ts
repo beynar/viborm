@@ -21,8 +21,15 @@ function combinedTsVector(
   );
 }
 
-const PG_TSVECTOR_EXPR_INDEX_RE =
-  /USING\s+gin\s*\(\s*\(?\s*to_tsvector\s*\(\s*'([^']+)'::regconfig\s*,\s*(?:COALESCE\s*\(\s*)?"?([a-zA-Z_][a-zA-Z0-9_]*)"?/i;
+const PG_GIN_BODY_RE = /USING\s+gin\s*\(([\s\S]+)\)(?:\s+WHERE\s+[\s\S]+)?$/i;
+const PG_TSVECTOR_TERM_RE =
+  /to_tsvector\s*\(\s*'([^']+)'::regconfig\s*,\s*(?:COALESCE\s*\(\s*)?("(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)/gi;
+
+function unquotePgIdentifier(token: string): string {
+  return token.startsWith('"') && token.endsWith('"')
+    ? token.slice(1, -1).replaceAll('""', '"')
+    : token;
+}
 
 export interface TsvectorFulltextOptions {
   readonly defaultLanguage?: string | undefined;
@@ -93,11 +100,19 @@ export function tsvectorFulltext(
       introspectIndex(row) {
         if (row.accessMethod !== "gin") return undefined;
         if (!row.indexDef) return undefined;
-        const match = PG_TSVECTOR_EXPR_INDEX_RE.exec(row.indexDef);
-        if (!match) return undefined;
+        const bodyMatch = PG_GIN_BODY_RE.exec(row.indexDef);
+        if (!bodyMatch) return undefined;
+        const body = bodyMatch[1]!;
+        const columns: string[] = [];
+        let language: string | undefined;
+        for (const match of body.matchAll(PG_TSVECTOR_TERM_RE)) {
+          if (language === undefined) language = match[1]!;
+          columns.push(unquotePgIdentifier(match[2]!));
+        }
+        if (columns.length === 0) return undefined;
         return {
-          columns: [match[2]!],
-          language: match[1]!,
+          columns,
+          ...(language !== undefined ? { language } : {}),
         };
       },
     },

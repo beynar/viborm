@@ -2924,12 +2924,13 @@ export abstract class Queries {
           const rankEntry = orderEntries.find(
             (entry) => isObj(entry) && entry._rank !== undefined
           );
-          const rankBy =
+          const vectorArms: [string, Input][] = [];
+          const fromRank = rankEntry !== undefined;
+          const sources: Input[] =
             rankEntry && isObj(rankEntry._rank) && isArr(rankEntry._rank.by)
               ? (rankEntry._rank.by as Input[])
-              : [];
-          const vectorArms: [string, Input][] = [];
-          for (const arm of rankBy) {
+              : (orderEntries.filter(isObj) as Input[]);
+          for (const arm of sources) {
             if (!isObj(arm)) continue;
             for (const key of objKeys(arm)) {
               const val = arm[key];
@@ -2940,7 +2941,7 @@ export abstract class Queries {
           }
           if (vectorArms.length !== 1) {
             engineFault(
-              "select._distance shorthand requires orderBy._rank with exactly one vector distance arm."
+              "select._distance shorthand requires a single '_distance' term in orderBy or orderBy._rank."
             );
           }
           const [vecField, vecSpec] = vectorArms[0]!;
@@ -2949,14 +2950,18 @@ export abstract class Queries {
             name: DISTANCE_FIELD,
             field: vecField,
             specification: vecSpec,
-            fromRank: true,
+            ...(fromRank ? { fromRank: true as const } : {}),
           });
           const physical = this.#ph(model, vecField);
+          const gated = Boolean(
+            this.domain?.project?.projected(model)?.gates.has(vecField)
+          );
           fields[DISTANCE_FIELD] = {
             kind: "scalar",
             type: "number",
             nullable:
               physical.nullable ||
+              gated ||
               (physical.state.type === "vector" && vecSpec.metric === "cosine"),
           };
           distanceSelected = true;
@@ -3024,11 +3029,15 @@ export abstract class Queries {
             specification: spec,
           });
           const physical = this.#ph(model, name);
+          const gated = Boolean(
+            this.domain?.project?.projected(model)?.gates.has(name)
+          );
           fields[DISTANCE_FIELD] = {
             kind: "scalar",
             type: "number",
             nullable:
               physical.nullable ||
+              gated ||
               (physical.state.type === "vector" && spec.metric === "cosine"),
           };
           distanceSelected = true;

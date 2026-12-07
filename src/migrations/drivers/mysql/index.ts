@@ -785,7 +785,14 @@ export class MySQLMigrationDriver
       columns: table.columns.map((column) =>
         finalizeMySQLColumn(column, keyedColumns.has(column.name))
       ),
-      indexes: [...table.indexes, ...uniquesAsIndexes],
+      indexes: [
+        ...table.indexes.map((index) =>
+          index.type === "fulltext" && index.language !== undefined
+            ? { ...index, language: undefined }
+            : index
+        ),
+        ...uniquesAsIndexes,
+      ],
       uniqueConstraints: [],
     };
     const ordinary = finalized.indexes.filter(
@@ -1121,10 +1128,47 @@ export class MySQLMigrationDriver
         (from.generated.stored !== to.generated.stored ||
           from.generated.hash !== to.generated.hash));
     if (generatedChanged) {
-      return [
+      const snapshotBefore = this.schemaAtOperation(context);
+      let activeIndexes =
+        snapshotBefore?.tables.find((t) => t.name === tableName)?.indexes ?? [];
+      for (const prior of context.precedingOperations ?? []) {
+        if (prior.type === "dropIndex" && prior.tableName === tableName) {
+          activeIndexes = activeIndexes.filter(
+            (idx) => idx.name !== prior.indexName
+          );
+        } else if (
+          prior.type === "createIndex" &&
+          prior.tableName === tableName
+        ) {
+          activeIndexes = [...activeIndexes, prior.index];
+        }
+      }
+      const handledIndexes = new Set(
+        (context.followingOperations ?? []).flatMap((next) =>
+          next.type === "dropIndex" && next.tableName === tableName
+            ? [next.indexName]
+            : next.type === "createIndex" && next.tableName === tableName
+              ? [next.index.name]
+              : []
+        )
+      );
+      const survivingIndexes = activeIndexes.filter(
+        (idx) =>
+          idx.columns.includes(columnName) && !handledIndexes.has(idx.name)
+      );
+      const stmts = [
         `ALTER TABLE ${table} DROP COLUMN ${this.escapeIdentifier(columnName)}`,
         `ALTER TABLE ${table} ADD COLUMN ${colDef}`,
       ];
+      for (const idx of survivingIndexes) {
+        stmts.push(
+          this.generateCreateIndex(
+            { type: "createIndex", tableName, index: idx },
+            context
+          )
+        );
+      }
+      return stmts;
     }
 
     const alter =

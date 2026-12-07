@@ -17,6 +17,7 @@ import {
   type DecimalDescriptor,
   decimalDefaultText,
 } from "@validation/primitives/decimal-codec";
+import { tsvectorFulltext } from "../../../adapters/databases/postgres/fulltext/tsvector";
 import type { PostgresFulltextEngine } from "../../../adapters/databases/postgres/fulltext/types";
 import type { AnyDriver } from "../../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
@@ -1128,10 +1129,11 @@ function readPostgresFulltextIndex(
   executionDriver: AnyDriver | undefined
 ): IndexDef | undefined {
   if (firstCol.is_unique) return undefined;
-  const ft = executionDriver?.adapter.fulltext as
+  const adapterFt = executionDriver?.adapter.fulltext as
     | PostgresFulltextEngine
     | undefined;
-  const introspect = ft?.migration?.introspectIndex;
+  const ft = adapterFt?.migration ? adapterFt : tsvectorFulltext();
+  const introspect = ft.migration.introspectIndex;
   if (!introspect) return undefined;
   const parsed = introspect({
     indexName,

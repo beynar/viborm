@@ -390,6 +390,19 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
         { meta: { table: table.name } }
       );
     }
+    // SQLite FTS5 does not persist a language tag; strip language on fulltext
+    // indexes so portable schemas with `{ type: "fulltext", language }` do not
+    // drift on subsequent pushes.
+    if (table.indexes.some((idx) => idx.type === "fulltext" && idx.language !== undefined)) {
+      return {
+        ...table,
+        indexes: table.indexes.map((idx) =>
+          idx.type === "fulltext" && idx.language !== undefined
+            ? { ...idx, language: undefined }
+            : idx
+        ),
+      };
+    }
     return table;
   }
 
@@ -1220,6 +1233,13 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
 
     // Create indexes separately
     for (const idx of table.indexes) {
+      if (idx.type === "fulltext" && table.primaryKey?.withoutRowid) {
+        throw new MigrationError(
+          `SQLite FTS5 fulltext index "${idx.name}" cannot be created on WITHOUT ROWID table "${table.name}".`,
+          VibORMErrorCode.FEATURE_NOT_SUPPORTED,
+          { meta: { table: table.name, index: idx.name } }
+        );
+      }
       const created = this.generateCreateIndex(
         {
           type: "createIndex",
@@ -1250,8 +1270,22 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     return [...ftsDrops, `DROP TABLE ${this.escapeIdentifier(op.tableName)}`];
   }
 
-  generateRenameTable(op: RenameTableOperation, _context: DDLContext): string {
-    return `ALTER TABLE ${this.escapeIdentifier(op.from)} RENAME TO ${this.escapeIdentifier(op.to)}`;
+  generateRenameTable(
+    op: RenameTableOperation,
+    context: DDLContext
+  ): string | readonly string[] {
+    const current = this.getCurrentTable(op.from, context);
+    const ftsIndexes =
+      current?.indexes.filter((idx) => idx.type === "fulltext") ?? [];
+    const renameStmt = `ALTER TABLE ${this.escapeIdentifier(op.from)} RENAME TO ${this.escapeIdentifier(op.to)}`;
+    if (ftsIndexes.length === 0) return renameStmt;
+    return [
+      ...ftsIndexes.flatMap((idx) => this.sqliteDropFts5Statements(idx.name)),
+      renameStmt,
+      ...ftsIndexes.flatMap((idx) =>
+        this.sqliteCreateFts5Statements(op.to, idx.name, idx.columns)
+      ),
+    ];
   }
 
   // ===========================================================================
@@ -1263,7 +1297,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     context: DDLContext
   ): string | readonly string[] {
     if (
-      op.column.generated?.stored === true ||
+      op.column.generated !== undefined ||
       (op.column.default !== undefined &&
         COMPUTED_DEFAULT_PREFIX.test(op.column.default))
     ) {
@@ -1321,9 +1355,22 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     // SQLite 3.25.0+ supports RENAME COLUMN
     const nativeRename = `ALTER TABLE ${this.escapeIdentifier(op.tableName)} RENAME COLUMN ${this.escapeIdentifier(op.from)} TO ${this.escapeIdentifier(op.to)}`;
     if (currentTable === undefined || renamed?.decimal === undefined) {
-      // SQLite rewrites the index's text, but not the marker in its comment.
+      // SQLite rewrites the index's text, but not the marker in its comment;
+      // FTS5 virtual tables and triggers also reference the old column name.
+      const ftsRenamed =
+        currentTable?.indexes.filter(
+          (idx) => idx.type === "fulltext" && idx.columns.includes(op.from)
+        ) ?? [];
       return [
+        ...ftsRenamed.flatMap((idx) => this.sqliteDropFts5Statements(idx.name)),
         nativeRename,
+        ...ftsRenamed.flatMap((idx) =>
+          this.sqliteCreateFts5Statements(
+            op.tableName,
+            idx.name,
+            idx.columns.map((c) => (c === op.from ? op.to : c))
+          )
+        ),
         ...this.rawIndexesRenamedBy(op, context).flatMap((index) => {
           const dropped = this.generateDropIndex(
             {
@@ -1566,7 +1613,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       `CREATE VIRTUAL TABLE ${ftsIdent} USING fts5(${colList}, content=${this.escapeValue(tableName)}, content_rowid='rowid', tokenize='unicode61')`,
       `CREATE TRIGGER ${this.escapeIdentifier(triggers.ai)} AFTER INSERT ON ${tableIdent} BEGIN INSERT INTO ${ftsIdent}(rowid, ${colList}) VALUES (new.rowid, ${newCols}); END`,
       `CREATE TRIGGER ${this.escapeIdentifier(triggers.ad)} AFTER DELETE ON ${tableIdent} BEGIN INSERT INTO ${ftsIdent}(${ftsIdent}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldCols}); END`,
-      `CREATE TRIGGER ${this.escapeIdentifier(triggers.au)} AFTER UPDATE OF ${colList} ON ${tableIdent} BEGIN INSERT INTO ${ftsIdent}(${ftsIdent}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldCols}); INSERT INTO ${ftsIdent}(rowid, ${colList}) VALUES (new.rowid, ${newCols}); END`,
+      `CREATE TRIGGER ${this.escapeIdentifier(triggers.au)} AFTER UPDATE ON ${tableIdent} BEGIN INSERT INTO ${ftsIdent}(${ftsIdent}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldCols}); INSERT INTO ${ftsIdent}(rowid, ${colList}) VALUES (new.rowid, ${newCols}); END`,
       `INSERT INTO ${ftsIdent}(${ftsIdent}) VALUES('rebuild')`,
     ];
   }

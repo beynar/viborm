@@ -2008,7 +2008,15 @@ export class SqlQueries extends Queries {
             language
           )
         );
-        return fieldGate === undefined ? match : this.#and(fieldGate, match);
+        if (fieldGate === undefined) return match;
+        // Under SQL NOT, (NULL AND FALSE) evaluates to FALSE so NOT(...) would
+        // return TRUE and leak hidden matches. In negative contexts use CASE so
+        // unauthorized rows yield NULL (matching guarded() 3VL semantics); in
+        // positive contexts COALESCE(gate, FALSE) keeps the predicate 2-valued
+        // and index-eligible.
+        return this.#negative
+          ? this.#when(fieldGate, match, this.#null)
+          : this.#and(this.#ex.coalesce(fieldGate, this.#false), match);
       }
       case "within": {
         const area = predicate.value as GeoArea;
@@ -2162,7 +2170,7 @@ export class SqlQueries extends Queries {
     field: string,
     alias?: string
   ): Sql | undefined {
-    return this.unbounded > 0
+    return this.#lowersLayer || this.#masked
       ? undefined
       : this.domain?.project?.gatePredicate(this, model, field, alias);
   }
@@ -2212,8 +2220,7 @@ export class SqlQueries extends Queries {
         idx.fields.length === fields.length &&
         idx.fields.every((f, i) => f === fields[i]);
       const idxName =
-        opts.name ??
-        `${tableName}_${idx.fields.map((f) => this.#ph(model, f).name).join("_")}_idx`;
+        opts.name ?? `${tableName}_${idx.fields.join("_")}_idx`;
       if (explicitIndex !== undefined) {
         if (idxName === explicitIndex) {
           resolvedIndexName = idxName;
@@ -3114,6 +3121,9 @@ export class SqlQueries extends Queries {
     joins?: OrderJoins,
     servable = false
   ): OrderTerm {
+    if (field === "_rank") {
+      throw engineFault("orderBy._rank must lower through #selectRanked.");
+    }
     if (field === "_relevance") {
       if (cursored) unsupported(CURSOR_ORDER_REFUSAL);
       const rel = direction as Input;
@@ -3480,7 +3490,10 @@ export class SqlQueries extends Queries {
       60,
       (skip + take) * (distinctFields.length > 0 ? 10 : 4)
     );
-    const candidates = (rank.candidates as number | undefined) ?? defaultCandidates;
+    const candidates = Math.max(
+      (rank.candidates as number | undefined) ?? defaultCandidates,
+      skip + take
+    );
     const weights =
       (rank.weights as number[] | undefined) ?? arms.map(() => 1);
     const keyAliases = keyFields.map((_, idx) => `_k${idx}`);
@@ -3810,7 +3823,7 @@ export class SqlQueries extends Queries {
       ...(usesApproxVector
         ? {
             vectorSearch: {
-              efSearch: Math.max(40, candidates),
+              efSearch: Math.min(1000, Math.max(40, candidates)),
               iterativeScan: "relaxed_order" as const,
             },
           }
@@ -3970,13 +3983,16 @@ export class SqlQueries extends Queries {
             prepared.fields.map((field) => field.name)
           ),
         });
+    const rootHorizon = (args.skip ?? 0) + (args.take ?? 20);
     const vectorSearch: VectorSearchPlan | undefined =
       controls.approximate &&
       (filter !== undefined ||
         page.c !== undefined ||
-        this.domain !== undefined)
+        this.domain !== undefined ||
+        rootHorizon > 40 ||
+        (args.distinct?.length ?? 0) > 0)
         ? {
-            efSearch: Math.max(40, (args.skip ?? 0) + (args.take ?? 20)),
+            efSearch: Math.min(1000, Math.max(40, rootHorizon)),
             iterativeScan: "strict_order",
           }
         : undefined;
@@ -4373,15 +4389,20 @@ export class SqlQueries extends Queries {
       return exactExpr;
     }
     if (field.kind === "relevance") {
-      if (field.fromRank && this.#rankCtx?.relevanceArmAlias) {
-        return this.#ex.coalesce(
-          this.#qcol(this.#rankCtx.relevanceArmAlias, "_s"),
-          this.#cast(this.#val(0), "float")
-        );
-      }
       const rel = field.specification;
       const fields = rel.fields as string[];
       const ft = this.#fulltext("select._relevance");
+      const zeroFloat = this.#cast(this.#val(0), "float");
+      if (
+        field.fromRank &&
+        this.#rankCtx?.relevanceArmAlias &&
+        ft.requiresBaseTableCtid
+      ) {
+        return this.#ex.coalesce(
+          this.#qcol(this.#rankCtx.relevanceArmAlias, "_s"),
+          zeroFloat
+        );
+      }
       const gates: Sql[] = [];
       for (const f of fields) {
         const g = this.#fieldGate(projection.model, f, alias);
@@ -4400,14 +4421,17 @@ export class SqlQueries extends Queries {
           rel.index as string | undefined
         )
       ).expr;
-      if (gates.length > 0) {
-        return this.#when(
-          this.#and(...gates),
-          scoreExpr,
-          this.#cast(this.#val(0), "float")
+      const gatedFallback =
+        gates.length > 0
+          ? this.#when(this.#and(...gates), scoreExpr, zeroFloat)
+          : scoreExpr;
+      if (field.fromRank && this.#rankCtx?.relevanceArmAlias) {
+        return this.#ex.coalesce(
+          this.#qcol(this.#rankCtx.relevanceArmAlias, "_s"),
+          gatedFallback
         );
       }
-      return scoreExpr;
+      return gatedFallback;
     }
     const resolved = this.schema.index.get(projection.model)!.get(field.name)!;
     let integrity: [string, Sql][] | undefined;

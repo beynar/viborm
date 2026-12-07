@@ -411,6 +411,7 @@ export function createClient<S extends Schema, C extends DriverConfig<S>>(
     options,
     pgvector,
     postgis,
+    fulltext: config.fulltext,
     sharedRelationBodies: config.sharedRelationBodies,
     relationsPerStatement: config.relationsPerStatement,
     namespace,

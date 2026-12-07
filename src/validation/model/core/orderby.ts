@@ -53,6 +53,35 @@ const refuseInvalidRankArm = (
   return undefined;
 };
 
+/** Wraps an `orderBy` term-or-list schema to refuse `_rank` outside top-level findMany/findFirst. */
+export function refuseRankOrderBy<S extends VibSchema<any, any>>(schema: S): S {
+  return patchValidate(schema, (inner) => (value: unknown) => {
+    const res = inner(value);
+    if ("issues" in res && res.issues) return res;
+    const entries = Array.isArray(value) ? value : [value];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (
+        entry !== null &&
+        typeof entry === "object" &&
+        "_rank" in entry &&
+        (entry as Record<string, unknown>)._rank !== undefined
+      ) {
+        return {
+          issues: [
+            {
+              message:
+                "'orderBy._rank' is only supported on top-level findMany and findFirst queries.",
+              path: Array.isArray(value) ? [i, "_rank"] : ["_rank"],
+            },
+          ],
+        };
+      }
+    }
+    return res;
+  });
+}
+
 const refuseInvalidRank = (
   entry: Record<string, unknown>
 ): string | undefined => {
@@ -311,12 +340,19 @@ export const getOrderBySchema = <
 ): OrderBySchema<M, F> => {
   const entries: Record<string, VibSchema<any, any>> = {};
   const scalars = model["~"].state.scalars;
+  const modelOmit = model["~"].state.omit;
   const searchableFields: string[] = [];
   for (const fieldName of Object.keys(scalars) as ModelScalarKey<M>[]) {
     const state = scalars[fieldName]["~"].state;
     const type = state.type;
     const idDomain = idDomainOfState(state);
+    const modelOmitMode = modelOmit?.[fieldName];
+    const alwaysOmitted =
+      state.omit === "always" ||
+      modelOmitMode === true ||
+      modelOmitMode === "always";
     if (
+      !alwaysOmitted &&
       type === "string" &&
       !state.array &&
       !(idDomain !== undefined && isCompactIdFormat(idDomain.format))

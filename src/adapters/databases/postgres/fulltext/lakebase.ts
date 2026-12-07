@@ -1,5 +1,6 @@
 import { QueryError, VibORMErrorCode } from "@errors";
 import { type Sql, sql } from "@sql";
+import { derivedIdentifierName } from "../../../../sql/derived-identifier";
 import { createIdentifierQuoter } from "../../../../sql/identifiers";
 import type { FulltextMatchContext } from "../../../database-adapter";
 import {
@@ -16,7 +17,13 @@ export interface LakebaseFulltextOptions {
 }
 
 const LAKEBASE_INDEX_RE =
-  /USING\s+lakebase_bm25\s*\(\s*\(?\s*to_tsvector\s*\(\s*'([^']+)'::regconfig\s*,\s*(?:COALESCE\s*\(\s*)?"?([a-zA-Z_][a-zA-Z0-9_]*)"?/i;
+  /USING\s+lakebase_bm25\s*\(\s*\(?\s*to_tsvector\s*\(\s*'([^']+)'::regconfig\s*,\s*(?:COALESCE\s*\(\s*)?("(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)/i;
+
+function unquotePgIdentifier(token: string): string {
+  return token.startsWith('"') && token.endsWith('"')
+    ? token.slice(1, -1).replaceAll('""', '"')
+    : token;
+}
 
 /**
  * Neon `lakebase_text` BM25 full-text engine (Issue #204).
@@ -61,8 +68,9 @@ export function lakebaseFulltext(
       const lang = assertPgTextConfig(ctx.language ?? defaultLanguage);
       const tsv = pgColumnTsVector(col, lang);
       const tsq = pgTsQuery(ctx.query, ctx.mode, lang);
-      const indexName =
-        ctx.indexName ?? `${ctx.tableName}_${col.columnName}_idx`;
+      const indexName = derivedIdentifierName(
+        ctx.indexName ?? `${ctx.tableName}_${col.fieldName}_idx`
+      );
       const regclassLiteral = ctx.namespace
         ? `${quoteIdent(ctx.namespace)}.${quoteIdent(indexName)}`
         : quoteIdent(indexName);
@@ -107,7 +115,7 @@ export function lakebaseFulltext(
             : undefined;
         }
         return {
-          columns: [match[2]!],
+          columns: [unquotePgIdentifier(match[2]!)],
           language: match[1]!,
         };
       },
