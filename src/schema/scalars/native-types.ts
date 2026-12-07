@@ -184,6 +184,7 @@ const makePg = () => {
     },
     JSON: { JSON: p("json"), JSONB: p("jsonb") },
     BLOB: { BYTEA: p("bytea") },
+    VECTOR: { VECTOR: p("vector"), HALFVEC: p("halfvec") },
   } as const;
 };
 

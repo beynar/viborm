@@ -23,6 +23,8 @@ import {
 import { createNamedConstraintIdentities } from "../../constraint-identity";
 import {
   type DatabaseAdapter,
+  type FulltextMatchContext,
+  type FulltextSql,
   type GeoPointSql,
   installGeoPointSql,
   type TextMatch,
@@ -402,6 +404,63 @@ const mysqlAssert =
   (query: Sql): Sql =>
     sql`SELECT CASE WHEN ${sql.raw(not)}EXISTS (${query}) THEN 1 ELSE JSON_EXTRACT('x', '$') END AS \`__viborm_assert__\``;
 
+const WHITESPACE_SPLIT = /\s+/;
+function mysqlBooleanTerm(token: string): string {
+  const cleaned = token.replace(/[+\-><()~*"@]+/g, " ").trim();
+  return cleaned.length === 0 ? "" : cleaned;
+}
+
+function mysqlBooleanQuery(
+  query: string,
+  mode: FulltextMatchContext["mode"]
+): string | undefined {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return undefined;
+  if (mode === "phrase") {
+    const inner = trimmed.replace(/"/g, " ").trim();
+    return inner.length === 0 ? undefined : `"${inner}"`;
+  }
+  const rawTokens = trimmed.match(/-?"[^"]*"|\S+/g) ?? [];
+  const out: string[] = [];
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i]!;
+    if (tok === "OR") continue;
+    const negated = tok.startsWith("-") && tok.length > 1;
+    const body = negated ? tok.slice(1) : tok;
+    // MySQL BOOLEAN MODE defaults bare terms to optional (OR); prefix `+`
+    // unless the term participates in an explicit `OR` alternation so
+    // `websearch` AND semantics match PostgreSQL and SQLite.
+    const inOrGroup = rawTokens[i - 1] === "OR" || rawTokens[i + 1] === "OR";
+    const prefix = negated ? "-" : inOrGroup ? "" : "+";
+    if (body.startsWith('"') && body.endsWith('"') && body.length >= 2) {
+      const inner = body.slice(1, -1).replace(/"/g, " ").trim();
+      if (inner.length > 0) out.push(`${prefix}"${inner}"`);
+      continue;
+    }
+    const term = mysqlBooleanTerm(body);
+    if (term.length > 0) {
+      for (const word of term.split(WHITESPACE_SPLIT)) {
+        if (word.length > 0) out.push(`${prefix}${word}`);
+      }
+    }
+  }
+  return out.length > 0 ? out.join(" ") : undefined;
+}
+
+function mysqlFulltextExpr(ctx: FulltextMatchContext): Sql | undefined {
+  const cols = sql.join(
+    ctx.columns.map((c) => c.column),
+    ", "
+  );
+  if (ctx.mode === "plain") {
+    if (ctx.query.trim().length === 0) return undefined;
+    return sql`MATCH (${cols}) AGAINST (${ctx.query} IN NATURAL LANGUAGE MODE)`;
+  }
+  const booleanQuery = mysqlBooleanQuery(ctx.query, ctx.mode);
+  if (booleanQuery === undefined) return undefined;
+  return sql`MATCH (${cols}) AGAINST (${booleanQuery} IN BOOLEAN MODE)`;
+}
+
 export class MySQLAdapter implements DatabaseAdapter {
   /**
    * The bound database, or `undefined` for the unqualified mode a
@@ -433,6 +492,29 @@ export class MySQLAdapter implements DatabaseAdapter {
   }
 
   raw = createRawSql();
+
+  readonly fulltext: FulltextSql = {
+    engineId: "mysql-fulltext",
+    match: (ctx: FulltextMatchContext): Sql => {
+      const expr = mysqlFulltextExpr(ctx);
+      return expr ? sql`(${expr} > 0)` : sql.raw`(1 = 0)`;
+    },
+    score: (ctx: FulltextMatchContext) => {
+      const expr = mysqlFulltextExpr(ctx);
+      if (!expr) {
+        return {
+          expr: sql.raw`0.0`,
+          direction: "desc" as const,
+          match: sql.raw`(1 = 0)`,
+        };
+      }
+      return {
+        expr,
+        direction: "desc" as const,
+        match: sql`(${expr} > 0)`,
+      };
+    },
+  };
 
   identifiers: DatabaseAdapter["identifiers"];
 
@@ -580,6 +662,7 @@ export class MySQLAdapter implements DatabaseAdapter {
       bigint: "SIGNED",
       boolean: "UNSIGNED",
       numeric: "DECIMAL",
+      float: "DOUBLE",
     }),
 
     blobToHex: (expr: Sql): Sql => sql`LOWER(HEX(${expr}))`,

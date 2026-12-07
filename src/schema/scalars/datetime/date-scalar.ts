@@ -9,7 +9,11 @@ import type { ComputeInput, ComputeOutput } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
+  type GeneratedStateUpdate,
   type GeneratorDefaultBrand,
+  type OmitMode,
   rebaseOpts,
   type ScalarState,
   type UpdateState,
@@ -154,6 +158,20 @@ export class DateScalar<
       }
     >
   >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => DateScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
+      }
+    >
+  >;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => DateScalar<UpdateState<State, GeneratedStateUpdate>>;
   declare readonly now: () => DateScalar<
     UpdateState<
       State,

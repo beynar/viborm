@@ -158,8 +158,9 @@ export async function pushV1(
       client.$driver,
       command,
       relations,
-      parsed,
-      { kind: "record", callback: parsed.resolve }
+      { ...parsed, installExtensions: undefined },
+      { kind: "record", callback: parsed.resolve },
+      Boolean(parsed.installExtensions?.enabled)
     );
   }
 

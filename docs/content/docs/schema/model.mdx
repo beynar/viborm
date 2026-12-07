@@ -21,7 +21,7 @@ const user = s.model({
 
 ### Reserved member names
 
-Three keys belong to what a selection produces, so no member may take them:
+Five keys belong to what a selection produces, so no member may take them:
 
 - `_count` is reserved for [relation counts](/docs/client/selecting#count-relations):
   in `select` and `include` it always means the counts of the model's relations;
@@ -30,9 +30,11 @@ Three keys belong to what a selection produces, so no member may take them:
   maximums of the rows of the model's relations;
 - `_distance` is reserved for distance results: it is the key a selected
   [point](/docs/schema/scalars/point#select-and-order-by-distance) or
-  [vector](/docs/schema/scalars/vector) distance is returned under.
+  [vector](/docs/schema/scalars/vector) distance is returned under;
+- `_relevance` is reserved for [full-text relevance](/docs/client/search#ranking-with-orderby_relevance) scores;
+- `_score` is reserved for [hybrid RRF](/docs/client/search#hybrid-rrf-ranking-orderby_rank) ranking scores.
 
-A model that declares a member named `_count`, `_aggregate` or `_distance` — a scalar, a
+A model that declares a member named `_count`, `_aggregate`, `_distance`, `_relevance` or `_score` — a scalar, a
 relation or a polymorphic slot — is refused when the schema is validated, at
 client construction and by `validateSchema` (`F010`). In TypeScript, `s.model`
 and `.extends` already refuse the key at compile time, with a diagnostic that
@@ -97,12 +99,16 @@ Not every `type` exists on every database. `push` and `migrate` refuse an index
 whose type the target does not have, naming the index and listing what that
 dialect supports — they never quietly build a different index:
 
-| `type` | PostgreSQL | MySQL | SQLite |
-|---|---|---|---|
-| `btree` (default) | ✅ | ✅ | ✅ |
-| `hash` | ✅ | ❌ (InnoDB has no user-defined HASH index) | ❌ |
-| `gin`, `gist` | ✅ | ❌ | ❌ |
-| `fulltext`, `spatial` | ❌ | ✅ (cannot be combined with `unique`) | ❌ |
+| `type` | PostgreSQL | MySQL | SQLite | SurrealDB |
+|---|---|---|---|---|
+| `btree` (default) | ✅ | ✅ | ✅ | ✅ |
+| `hash` | ✅ | ❌ (InnoDB has no user-defined HASH index) | ❌ | ❌ |
+| `gin`, `gist` | ✅ | ❌ | ❌ | ❌ |
+| `fulltext` | ✅ (via configured engine; GIN `tsvector` default) | ✅ (cannot be combined with `unique`) | ✅ (FTS5 virtual table + sync triggers) | ✅ (BM25) |
+| `vector` | ✅ (`hnsw` / `ivfflat`, `cosine` / `l2` / `ip`) | ❌ | ❌ | ✅ (`hnsw`) |
+| `spatial` | ❌ | ✅ (cannot be combined with `unique`) | ❌ | ❌ |
+
+`fulltext` indexes accept `{ language?: string, where?: string }` (partial full-text indexes on PostgreSQL) and `vector` indexes accept `{ method: "hnsw" | "ivfflat", metric: "cosine" | "l2" | "ip", m?: number, efConstruction?: number, lists?: number, where?: string }`. See [Search & Hybrid Ranking](/docs/client/search).
 
 `where` is the same story: PostgreSQL and SQLite build the partial index, and
 MySQL — which has no partial index at all — refuses the declaration by name
@@ -153,18 +159,26 @@ need this — the automatic foreign-key index already answers it.
 ### `.rawIndex(name, templates)`
 
 Declares an index in each database's own language, for what `.index()` cannot
-say: a pgvector or SurrealDB HNSW index, an expression, a key order, a prefix.
+say: a custom opclass (like `vector_l1_ops` or `gin_trgm_ops`), an expression,
+a key order, or a prefix. On PostgreSQL, `pg` may also be an array of
+extension-conditioned alternatives (`{ requires?: string | string[], text: string }`):
+`push` picks the first alternative whose required extensions (with optional
+`>= minVersion` bounds) are installed on the target database.
 
 ```ts
 const document = s
   .model({
     id: s.string().id(),
+    title: s.string(),
     embedding: s.vector().dimension(1536),
   })
-  .rawIndex("document_embedding_hnsw", {
-    pg: "CREATE INDEX {name} ON {table} USING hnsw ({embedding} vector_cosine_ops)",
-    surrealdb:
-      "DEFINE INDEX {name} ON {table} FIELDS {embedding} HNSW DIMENSION 1536 DIST COSINE",
+  .rawIndex("document_embedding_l1", {
+    pg: [
+      {
+        requires: "vector >= 0.7.0",
+        text: "CREATE INDEX {name} ON {table} USING hnsw ({embedding} vector_l1_ops)",
+      },
+    ],
   });
 ```
 
@@ -294,12 +308,17 @@ const user = baseModel.extends({
 
 ## Index Options
 
-| Option   | Type                                   | Description             |
-| -------- | -------------------------------------- | ----------------------- |
-| `name`   | `string`                               | Custom index name       |
-| `type`   | `"btree" \| "hash" \| "gin" \| "gist"` | Index type (PostgreSQL) |
-| `unique` | `boolean`                              | Unique index            |
-| `where`  | `string`                               | Partial index condition |
+| Option | Type | Description |
+| --- | --- | --- |
+| `name` | `string` | Custom index name |
+| `type` | `"btree" \| "hash" \| "gin" \| "gist" \| "fulltext" \| "spatial" \| "vector"` | Index type (see dialect table above) |
+| `unique` | `boolean` | Unique index |
+| `where` | `string` | Partial index condition |
+| `language` | `string` | Text search language/config for `type: "fulltext"` |
+| `method` | `"hnsw" \| "ivfflat"` | Vector index access method for `type: "vector"` |
+| `metric` | `"cosine" \| "l2" \| "ip"` | Vector distance metric for `type: "vector"` |
+| `m`, `efConstruction` | `number` | HNSW tuning parameters (`method: "hnsw"`) |
+| `lists` | `number` | IVFFlat inverted list count (`method: "ivfflat"`) |
 
 ## Complete Example
 

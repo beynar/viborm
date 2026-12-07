@@ -13,8 +13,13 @@ import {
 import type { QueryParts } from "@adapters/adapter-query-parts";
 import type {
   DatabaseAdapter,
+  FulltextColumnRef,
+  FulltextMatchContext,
+  FulltextSearchMode,
+  FulltextSql,
   GeoPointSql,
   TextMatch,
+  VectorSearchPlan,
 } from "@adapters/database-adapter";
 import type { Dialect } from "@drivers/types";
 import { FeatureNotSupportedError, QueryEngineError } from "@errors";
@@ -33,6 +38,7 @@ import { slotMayBeEmpty } from "@schema/relation/clearability";
 import type { ResolvedJunctionSide } from "@schema/relation/junction-topology";
 import type { Scalar } from "@schema/scalars/base";
 import type { ScalarState } from "@schema/scalars/common";
+import { nativeTypeFor } from "@schema/scalars/native-types";
 import { viewFacts } from "@schema/view/facts";
 import { Sql, sql } from "@sql";
 import {
@@ -215,6 +221,18 @@ interface WrappedPage {
   readonly i: Sql;
   readonly c: ReadonlySet<string>;
 }
+interface CteEntry {
+  readonly name: string;
+  readonly query: Sql;
+  readonly inlined?: boolean;
+  readonly materialized?: boolean;
+  readonly recursive?: boolean;
+}
+interface RankContext {
+  readonly winAlias: string;
+  readonly vectorArmAlias?: string;
+  readonly relevanceArmAlias?: string;
+}
 interface SharedBodies {
   k?: Map<string, SharedBody>;
   readonly o: (SharedBody | UnstatedBody)[];
@@ -222,6 +240,7 @@ interface SharedBodies {
   readonly a?: Map<string, SqlSlot[]>;
   w?: Map<string, WrappedPage>;
   r?: readonly [string, Sql];
+  t?: CteEntry[];
 }
 interface TestedColumns {
   readonly t: SetTest;
@@ -402,6 +421,9 @@ export class SqlQueries extends Queries {
     if (alias === this.#readAlias) this.#readColumns?.add(field);
     return this.#a.identifiers.column(alias, field);
   }
+  #qcol(alias: string, col: string): Sql {
+    return this.#a.identifiers.column(alias, col);
+  }
   #readAlias: string | undefined;
   #readColumns: Set<string> | undefined;
   get #named() {
@@ -569,6 +591,7 @@ export class SqlQueries extends Queries {
    * subquery reads it.
    */
   #laterals: Sql[] | undefined;
+  #rankCtx: RankContext | undefined;
   /**
    * `build`'s statement, where the adapter shares relation bodies
    * (`capabilities.sharesRelationBodies`): each body the statement lowers
@@ -626,7 +649,11 @@ export class SqlQueries extends Queries {
     for (const body of shared.o)
       if (!("st" in body) && body.sl.length > 1) repeated.push(body);
       else body.sl[0]!.s.settle(body.sl[0]!.i);
-    if (repeated.length === 0) return statement;
+    if (repeated.length === 0) {
+      return shared.t?.length
+        ? sql`${this.#a.cte.with(shared.t)} ${statement}`
+        : statement;
+    }
     const walks = repeated.filter((body) => body.r);
     const settle = (
       reaching: ReadonlySet<SharedBody>,
@@ -719,6 +746,7 @@ export class SqlQueries extends Queries {
       });
     };
     for (const [index, body] of stated.entries()) scan(body.q, index, body);
+    for (const tail of shared.t ?? []) scan(tail.query, stated.length);
     scan(statement, stated.length);
     const [atoms, after, held] = this.#flagging(
       shared,
@@ -733,20 +761,23 @@ export class SqlQueries extends Queries {
     if (materialized)
       for (const body of reads)
         if (body.c && (readers.get(body) ?? 0) > 1) materialized.add(body);
-    const definitions = stated.flatMap((body) => [
-      ...(held.has(body)
-        ? []
-        : [
-            {
-              name: body.n,
-              query: body.q,
-              ...(body.r
-                ? { recursive: true }
-                : { inlined: body.c && !reads.has(body) }),
-            },
-          ]),
-      ...(after.get(body) ?? []),
-    ]);
+    const definitions = [
+      ...stated.flatMap((body) => [
+        ...(held.has(body)
+          ? []
+          : [
+              {
+                name: body.n,
+                query: body.q,
+                ...(body.r
+                  ? { recursive: true }
+                  : { inlined: body.c && !reads.has(body) }),
+              },
+            ]),
+        ...(after.get(body) ?? []),
+      ]),
+      ...(shared.t ?? []),
+    ];
     return definitions.length
       ? sql`${this.#a.cte.with(definitions)} ${statement}`
       : statement;
@@ -1311,7 +1342,7 @@ export class SqlQueries extends Queries {
       }
       case "vector":
         return this.#cap.supportsVector
-          ? a.vector.literal(value as number[])
+          ? a.vector.literal(value as number[], this.#vectorStorage(scalar))
           : lit.json(value);
       case "datetime":
       case "date": {
@@ -1947,6 +1978,46 @@ export class SqlQueries extends Queries {
         const empty = arr.isEmpty(column);
         return predicate.value ? empty : this.#not(empty);
       }
+      case "search": {
+        const ft = this.#fulltext("search");
+        const rawSearch = predicate.value as
+          | string
+          | {
+              query: string;
+              mode?: FulltextSearchMode;
+              language?: string;
+            };
+        const query =
+          typeof rawSearch === "string" ? rawSearch : rawSearch.query;
+        const mode: FulltextSearchMode =
+          (typeof rawSearch === "string" ? "plain" : rawSearch.mode) ?? "plain";
+        const language =
+          typeof rawSearch === "string" ? undefined : rawSearch.language;
+        const targetModel = scalar!.model;
+        const fieldName = scalar!.field;
+        const fieldGate = this.#fieldGate(targetModel, fieldName, alias);
+        const bareCol = this.#col(targetModel, fieldName, alias);
+        const match = ft.match(
+          this.#fulltextCtx(
+            targetModel,
+            [fieldName],
+            alias,
+            [bareCol],
+            query,
+            mode,
+            language
+          )
+        );
+        if (fieldGate === undefined) return match;
+        // Under SQL NOT, (NULL AND FALSE) evaluates to FALSE so NOT(...) would
+        // return TRUE and leak hidden matches. In negative contexts use CASE so
+        // unauthorized rows yield NULL (matching guarded() 3VL semantics); in
+        // positive contexts COALESCE(gate, FALSE) keeps the predicate 2-valued
+        // and index-eligible.
+        return this.#negative
+          ? this.#when(fieldGate, match, this.#null)
+          : this.#and(this.#ex.coalesce(fieldGate, this.#false), match);
+      }
       case "within": {
         const area = predicate.value as GeoArea;
         const geoPoint = this.#geoPoint("within");
@@ -1964,6 +2035,7 @@ export class SqlQueries extends Queries {
         const spec = predicate.value as Input;
         const expr = this.#distanceExpression(
           column,
+          scalar!.physical.scalar,
           scalar!.physical.state,
           scalar!.field,
           spec,
@@ -2089,8 +2161,167 @@ export class SqlQueries extends Queries {
         return eq(j.lastElement(target), value);
     }
   }
+  #vectorStorage(scalar: Scalar): "vector" | "halfvec" | undefined {
+    const native = nativeTypeFor(
+      this.natType(scalar),
+      "pg"
+    )?.type.toLowerCase();
+    return native?.startsWith("halfvec") ? "halfvec" : undefined;
+  }
+  #fieldGate(model: AnyModel, field: string, alias?: string): Sql | undefined {
+    return this.#lowersLayer || this.#masked
+      ? undefined
+      : this.domain?.project?.gatePredicate(this, model, field, alias);
+  }
+  #fulltext(feature: string): FulltextSql {
+    const ft = this.#a.fulltext;
+    if (!ft)
+      this.#noFeat(
+        "fulltext",
+        feature,
+        `Full-text ${feature} is unsupported on this database adapter.`
+      );
+    return ft;
+  }
+  #fulltextCtx(
+    model: AnyModel,
+    fields: readonly string[],
+    alias: string | undefined,
+    columns: readonly Sql[],
+    query: string,
+    mode: FulltextSearchMode,
+    language?: string,
+    explicitIndex?: string
+  ): FulltextMatchContext {
+    const tableName = tableOf(model);
+    const colRefs: FulltextColumnRef[] = fields.map((fieldName, idx) => {
+      const physical = this.#ph(model, fieldName);
+      const pgNative = nativeTypeFor(
+        this.natType(physical.scalar),
+        "pg"
+      )?.type.toLowerCase();
+      return {
+        column: columns[idx]!,
+        columnName: physical.name,
+        fieldName,
+        isPrecomputedTsvector: pgNative === "tsvector",
+      };
+    });
+    const declaredIndexes = model["~"].state.indexes;
+    let resolvedIndexName = explicitIndex;
+    let resolvedLanguage = language;
+    let matchedDeclaredIndex = false;
+    for (const idx of declaredIndexes) {
+      const opts = idx.options as
+        | { type?: string; name?: string; language?: string }
+        | undefined;
+      if (opts?.type !== "fulltext") continue;
+      const matchesCols =
+        idx.fields.length === fields.length &&
+        idx.fields.every((f, i) => f === fields[i]);
+      const idxName = opts.name ?? `${tableName}_${idx.fields.join("_")}_idx`;
+      if (explicitIndex !== undefined) {
+        if (idxName === explicitIndex) {
+          // Never allow an explicit index override to read/score fields outside
+          // the requested (and gate-checked) `fields` list.
+          if (idx.fields.some((f) => !fields.includes(f))) {
+            unsupported(
+              `Full-text index "${explicitIndex}" covers fields outside [${fields.join(", ")}].`
+            );
+          }
+          matchedDeclaredIndex = true;
+          resolvedIndexName = idxName;
+          resolvedLanguage ??= opts.language;
+          break;
+        }
+      } else if (matchesCols) {
+        resolvedIndexName ??= idxName;
+        resolvedLanguage ??= opts.language;
+        break;
+      }
+    }
+    if (explicitIndex !== undefined && !matchedDeclaredIndex) {
+      const hasReadGates =
+        (this.domain?.project?.projected(model)?.gates.size ?? 0) > 0;
+      const modelOmit = model["~"].state.omit as
+        | Record<string, boolean | "always" | "default" | undefined>
+        | undefined;
+      const hasAlwaysOmit = objKeys(model["~"].state.scalars).some(
+        (field) =>
+          this.#ph(model, field).state.omit === "always" ||
+          modelOmit?.[field] === true ||
+          modelOmit?.[field] === "always"
+      );
+      if (hasReadGates || hasAlwaysOmit) {
+        unsupported(
+          `Undeclared full-text index "${explicitIndex}" cannot be used on a model with restricted fields.`
+        );
+      }
+    }
+    return {
+      tableAlias: alias ?? this.rootAlias(),
+      tableName,
+      columns: colRefs,
+      query,
+      mode,
+      language: resolvedLanguage,
+      indexName: resolvedIndexName,
+      isView: viewFacts(model) !== undefined,
+    };
+  }
+  #relevanceCondition(
+    model: AnyModel,
+    orderBy: Arguments["orderBy"],
+    alias: string
+  ): Sql | undefined {
+    const entries = isArr(orderBy) ? orderBy : orderBy ? [orderBy] : [];
+    const conditions: Sql[] = [];
+    for (const entry of entries) {
+      if (
+        typeof entry !== "object" ||
+        entry === null ||
+        entry._relevance === undefined
+      )
+        continue;
+      const rel = entry._relevance as Input;
+      const fields = rel.fields as string[];
+      const ft = this.#fulltext("orderBy._relevance");
+      for (const field of fields) {
+        const gate = this.#fieldGate(model, field, alias);
+        if (gate !== undefined) conditions.push(gate);
+      }
+      const cols = fields.map((f) => this.#col(model, f, alias));
+      const scored = ft.score(
+        this.#fulltextCtx(
+          model,
+          fields,
+          alias,
+          cols,
+          rel.search as string,
+          (rel.mode as FulltextSearchMode | undefined) ?? "plain",
+          rel.language as string | undefined,
+          rel.index as string | undefined
+        )
+      );
+      if (scored.match) conditions.push(scored.match);
+    }
+    return conditions.length === 0 ? undefined : this.#and(...conditions);
+  }
+  #approximateDistanceGate(
+    model: AnyModel,
+    orderBy: Arguments["orderBy"],
+    alias: string
+  ): Sql | undefined {
+    const first = isArr(orderBy) ? orderBy[0] : orderBy;
+    if (!first) return undefined;
+    const [field] = objKeys(first);
+    return field === undefined
+      ? undefined
+      : this.#fieldGate(model, field, alias);
+  }
   #distanceExpression(
     column: Sql,
+    scalar: Scalar,
     state: ScalarState,
     field: string,
     specification: Input,
@@ -2111,9 +2342,15 @@ export class SqlQueries extends Queries {
           `Vector '${field}' expected ${dimension}, got ${to.length}.`
         );
       const vec = this.#a.vector;
-      return vec[specification.metric === "cosine" ? "cosine" : "l2"](
+      const metric =
+        specification.metric === "cosine"
+          ? "cosine"
+          : specification.metric === "ip"
+            ? "ip"
+            : "l2";
+      return vec[metric](
         column,
-        vec.literal(to),
+        vec.literal(to, this.#vectorStorage(scalar)),
         usage === "orderBy" ? (servable ? "servable" : "exact") : undefined
       );
     }
@@ -2911,6 +3148,37 @@ export class SqlQueries extends Queries {
     joins?: OrderJoins,
     servable = false
   ): OrderTerm {
+    if (field === "_rank") {
+      throw engineFault("orderBy._rank must lower through #selectRanked.");
+    }
+    if (field === "_relevance") {
+      if (cursored) unsupported(CURSOR_ORDER_REFUSAL);
+      const rel = direction as Input;
+      const fields = rel.fields as string[];
+      const ft = this.#fulltext("orderBy._relevance");
+      const cols = fields.map((f) => this.#col(model, f, alias));
+      const scored = ft.score(
+        this.#fulltextCtx(
+          model,
+          fields,
+          alias,
+          cols,
+          rel.search as string,
+          (rel.mode as FulltextSearchMode | undefined) ?? "plain",
+          rel.language as string | undefined,
+          rel.index as string | undefined
+        )
+      );
+      const orderExpr = scored.orderExpr ?? scored.expr;
+      const bestFirst = rel.sort !== "asc";
+      const desc = scored.orderDirection === "asc" ? !bestFirst : bestFirst;
+      return sortKey(
+        orderExpr,
+        desc,
+        scored.orderExpr ? undefined : "last",
+        !scored.orderExpr
+      );
+    }
     if (model["~"].state.relations[field])
       return this.#relationOrderTerm(
         model,
@@ -2931,9 +3199,16 @@ export class SqlQueries extends Queries {
       if (cursored) unsupported(CURSOR_ORDER_REFUSAL);
       const distance = spec._distance as Input;
       const point = state.type === "point";
+      // Under servable (approximate) vector ordering, keep the bare column so
+      // HNSW/IVFFlat remains eligible; `#page` ANDs any read gate into WHERE.
+      const distanceColumn =
+        servable && state.type === "vector"
+          ? this.#col(model, field, alias)
+          : column;
       return sortKey(
         this.#distanceExpression(
-          column,
+          distanceColumn,
+          physical.scalar,
           state,
           field,
           distance,
@@ -3052,10 +3327,15 @@ export class SqlQueries extends Queries {
           : undefined,
       l: args.take === undefined ? undefined : this.#val(Math.abs(args.take)),
       f: args.skip === undefined ? undefined : this.#val(args.skip),
-      c:
+      c: this.#all([
         args.cursor === undefined
           ? undefined
           : this.#cursorCondition(model, presented, args.cursor, purpose),
+        approximate
+          ? this.#approximateDistanceGate(model, args.orderBy, alias)
+          : undefined,
+        this.#relevanceCondition(model, args.orderBy, alias),
+      ]),
       d: args.distinct?.length
         ? listed(
             args.distinct.map((field) => this.#operand(model, field, alias))
@@ -3214,12 +3494,406 @@ export class SqlQueries extends Queries {
       (query, statement) => ({ ...query, sql: statement })
     );
   }
+  #extractRankSpec(orderBy: Arguments["orderBy"]): Input | undefined {
+    const first = isArr(orderBy) ? orderBy[0] : orderBy;
+    if (
+      typeof first === "object" &&
+      first !== null &&
+      typeof first._rank === "object" &&
+      first._rank !== null
+    ) {
+      return first._rank as Input;
+    }
+    return undefined;
+  }
+  #selectRanked(
+    model: AnyModel,
+    args: Partial<Arguments>,
+    rank: Input,
+    controls: SqlSelectControls
+  ): Query {
+    const keyFields = this.#ks(model);
+    if (keyFields.length === 0) {
+      unsupported("orderBy._rank requires a model or view with a key.");
+    }
+    const arms = rank.by as Input[];
+    const k = (rank.k as number | undefined) ?? 60;
+    const take = args.take ?? 20;
+    const skip = args.skip ?? 0;
+    const distinctFields = args.distinct ?? [];
+    const defaultCandidates = Math.max(
+      60,
+      (skip + take) * (distinctFields.length > 0 ? 10 : 4)
+    );
+    const candidates = Math.max(
+      (rank.candidates as number | undefined) ?? defaultCandidates,
+      skip + take
+    );
+    const weights = (rank.weights as number[] | undefined) ?? arms.map(() => 1);
+    const keyAliases = keyFields.map((_, idx) => `_k${idx}`);
+
+    const given =
+      controls.selector ??
+      (args.where === undefined ? undefined : this.#ps(model, args.where));
+    const selector =
+      controls.purpose === undefined
+        ? given
+        : this.#within(model, given, controls.purpose);
+
+    const ctes: CteEntry[] = [];
+    const armRankNames: string[] = [];
+    const vectorArms: { readonly idx: number; readonly name: string }[] = [];
+    const relevanceArms: { readonly idx: number; readonly name: string }[] = [];
+    let usesApproxVector = false;
+
+    const kCol = (cteAlias: string, idx: number): Sql =>
+      this.#qcol(cteAlias, keyAliases[idx]!);
+
+    for (let i = 0; i < arms.length; i++) {
+      const arm = arms[i]!;
+      const [armKey, armVal] = objEntries(arm)[0]!;
+      const armAlias = this.#al();
+      const rawName = `__rk_${i}_raw`;
+      const rankedName = `__rk_${i}`;
+      armRankNames.push(rankedName);
+
+      const baseFilter = selector ? this.#ls(selector, armAlias) : undefined;
+      let valExpr: Sql;
+      let rawOrderExpr: Sql | undefined;
+      let rawOrderDesc: boolean | undefined;
+      let rawOrderServable = false;
+      let valAlias = "_s";
+      let desc = true;
+      let filterNaN = false;
+      let armWhereExtra: Sql | undefined;
+
+      if (armKey === "_relevance") {
+        const rel = armVal as Input;
+        const fields = rel.fields as string[];
+        const ft = this.#fulltext("orderBy._rank");
+        const gates: Sql[] = [];
+        for (const f of fields) {
+          const g = this.#fieldGate(model, f, armAlias);
+          if (g !== undefined) gates.push(g);
+        }
+        const cols = fields.map((f) => this.#col(model, f, armAlias));
+        const scored = ft.score(
+          this.#fulltextCtx(
+            model,
+            fields,
+            armAlias,
+            cols,
+            rel.search as string,
+            (rel.mode as FulltextSearchMode | undefined) ?? "plain",
+            rel.language as string | undefined,
+            rel.index as string | undefined
+          )
+        );
+        if (scored.match) gates.push(scored.match);
+        armWhereExtra = gates.length > 0 ? this.#and(...gates) : undefined;
+        valExpr = scored.expr;
+        valAlias = "_s";
+        desc = rel.sort !== "asc";
+        if (scored.orderExpr) {
+          rawOrderExpr = scored.orderExpr;
+          rawOrderDesc = scored.orderDirection === "asc" ? !desc : desc;
+          rawOrderServable = true;
+        }
+        relevanceArms.push({ idx: i, name: rankedName });
+      } else {
+        const physical = this.#ph(model, armKey);
+        const spec =
+          armVal === "asc" || armVal === "desc" ? undefined : (armVal as Input);
+        if (spec?._distance !== undefined) {
+          const distance = spec._distance as Input;
+          const isVec = physical.state.type === "vector";
+          const approx = isVec && distance.approximate === true;
+          if (approx) usesApproxVector = true;
+          const gate = this.#fieldGate(model, armKey, armAlias);
+          if (gate !== undefined) armWhereExtra = gate;
+          const colExpr = this.#col(model, armKey, armAlias);
+          // Filter NULL vector/point rows out of the distance arm so they never
+          // pollute candidate slots or rank ordering.
+          const notNull = this.#isNotNull(colExpr);
+          armWhereExtra =
+            armWhereExtra === undefined
+              ? notNull
+              : this.#and(armWhereExtra, notNull);
+          valExpr = this.#distanceExpression(
+            colExpr,
+            physical.scalar,
+            physical.state,
+            armKey,
+            distance,
+            "orderBy",
+            approx
+          );
+          valAlias = "_d";
+          desc = distance.sort === "desc";
+          filterNaN = isVec && distance.metric === "cosine";
+          if (filterNaN && !approx && desc) {
+            const notNaN = this.#ex.isNotNaN(valExpr);
+            armWhereExtra =
+              armWhereExtra === undefined
+                ? notNaN
+                : this.#and(armWhereExtra, notNaN);
+          }
+          vectorArms.push({ idx: i, name: rankedName });
+        } else {
+          const gate = this.#fieldGate(model, armKey, armAlias);
+          if (gate !== undefined) armWhereExtra = gate;
+          valExpr = this.#col(model, armKey, armAlias);
+          valAlias = "_s";
+          desc = (spec ? spec.sort : armVal) === "desc";
+        }
+      }
+
+      const rawWhere = this.#all([baseFilter, armWhereExtra]);
+      // Vector arms with approximate:true use bare distance ORDER BY without
+      // trailing PK so HNSW/IVFFlat index scans remain eligible.
+      const rawOrder = this.#lowerOrder([
+        sortKey(
+          rawOrderExpr ?? valExpr,
+          rawOrderDesc ?? desc,
+          rawOrderServable ? undefined : "last",
+          !rawOrderServable
+        ),
+      ])!;
+      const rawQuery = this.#selectSql({
+        columns: listed([
+          ...keyFields.map((f, idx) =>
+            this.#named(this.#col(model, f, armAlias), keyAliases[idx]!)
+          ),
+          this.#named(valExpr, valAlias),
+        ]),
+        from: this.#attached(model, armAlias),
+        where: rawWhere,
+        orderBy: rawOrder,
+        limit: this.#val(candidates),
+      });
+      // Materialize raw arm on PostgreSQL (`materialized: true` -> AS MATERIALIZED)
+      // so PG 12+ does not inline ROW_NUMBER() into the HNSW/TIN scan.
+      ctes.push({ name: rawName, query: rawQuery, materialized: true });
+
+      const rawValCol = this.#qcol(rawName, valAlias);
+      const rnOrder = this.#lowerOrder([
+        sortKey(rawValCol, desc, "last", true),
+        ...keyAliases.map((_, idx) =>
+          sortKey(kCol(rawName, idx), false, "last", false)
+        ),
+      ])!;
+      const rankedQuery = this.#selectSql({
+        columns: listed([
+          ...keyAliases.map((_, idx) => kCol(rawName, idx)),
+          rawValCol,
+          this.#named(this.#ex.rowNumber(rnOrder), "_rn"),
+        ]),
+        from: this.#escaped(rawName),
+        where: filterNaN ? this.#ex.isNotNaN(rawValCol) : undefined,
+      });
+      ctes.push({ name: rankedName, query: rankedQuery });
+    }
+
+    // Fuse arms via float8 RRF: SUM(CAST(w AS float8) / CAST(k + _rn AS float8))
+    const unionArms = armRankNames.map((armName, i) => {
+      const wFloat = this.#cast(this.#val(weights[i]!), "float");
+      const denomFloat = this.#cast(
+        this.#ex.add(this.#val(k), this.#qcol(armName, "_rn")),
+        "float"
+      );
+      return this.#selectSql({
+        columns: listed([
+          ...keyAliases.map((_, idx) => kCol(armName, idx)),
+          this.#named(this.#ex.divide(wFloat, denomFloat), "_part"),
+        ]),
+        from: this.#escaped(armName),
+      });
+    });
+    const fusedName = "__rk_fused";
+    const unionAlias = "__rk_u";
+    const unionSql =
+      unionArms.length === 1
+        ? unionArms[0]!
+        : this.#a.setOperations.unionAll(...unionArms);
+    const fusedQuery = this.#selectSql({
+      columns: listed([
+        ...keyAliases.map((_, idx) => kCol(unionAlias, idx)),
+        this.#named(
+          this.#a.aggregates.sum(this.#qcol(unionAlias, "_part")),
+          "_score"
+        ),
+      ]),
+      from: this.#aside(unionSql, unionAlias),
+      groupBy: listed(keyAliases.map((_, idx) => kCol(unionAlias, idx))),
+    });
+    ctes.push({ name: fusedName, query: fusedQuery });
+
+    // Winning page CTE `__rk_win`: applies optional `distinct` (reusing
+    // `#distinctOrder`) + ORDER BY _score DESC, pk ASC + LIMIT/OFFSET so outer
+    // `$access` and `include` laterals run ONLY on the winning `take` rows.
+    const winName = "__rk_win";
+    const scoreDescOrder = (ref: string) => [
+      sortKey(this.#qcol(ref, "_score"), true, "last", false),
+      ...keyAliases.map((_, idx) =>
+        sortKey(kCol(ref, idx), false, "last", false)
+      ),
+    ];
+    let winQuery: Sql;
+    if (distinctFields.length > 0) {
+      const distAlias = this.#al();
+      const joinCond = this.#and(
+        ...keyFields.map((f, idx) =>
+          this.#eq(this.#col(model, f, distAlias), kCol(fusedName, idx))
+        )
+      );
+      const terms = scoreDescOrder(fusedName);
+      const distPage: Page = {
+        o: this.#lowerOrder(terms),
+        d: listed(
+          distinctFields.map((f) => this.#operand(model, f, distAlias))
+        ),
+        dr: this.#distinctOrder(terms, terms),
+        l: args.take === undefined ? undefined : this.#val(take),
+        f: args.skip === undefined ? undefined : this.#val(skip),
+      };
+      winQuery = this.#selectSql({
+        columns: listed([
+          ...keyAliases.map((aName, idx) =>
+            this.#named(kCol(fusedName, idx), aName)
+          ),
+          this.#named(this.#qcol(fusedName, "_score"), "_score"),
+        ]),
+        from: this.#escaped(fusedName),
+        joins: [this.#inner(this.#tbl(model, distAlias), joinCond)],
+        orderBy: distPage.o,
+        limit: distPage.l,
+        offset: distPage.f,
+        ...distinctParts(distPage, [...keyAliases, "_score"]),
+      });
+    } else {
+      winQuery = this.#selectSql({
+        columns: listed([
+          ...keyAliases.map((_, idx) => kCol(fusedName, idx)),
+          this.#qcol(fusedName, "_score"),
+        ]),
+        from: this.#escaped(fusedName),
+        orderBy: this.#lowerOrder(scoreDescOrder(fusedName)),
+        limit: args.take === undefined ? undefined : this.#val(take),
+        offset: args.skip === undefined ? undefined : this.#val(skip),
+      });
+    }
+    ctes.push({ name: winName, query: winQuery });
+
+    // Outer SELECT over the winning `take` rows: join base table + optional
+    // single vector/relevance arm for shorthand projection reuse, plus any
+    // `$access` evidence and `include` laterals.
+    const alias = this.rootAlias();
+    this.#rows.set(alias, model);
+    const prepared = controls.projection ?? this.prepareProjection(model, args);
+
+    const needsVectorJoin =
+      vectorArms.length === 1 &&
+      prepared.fields.some((f) => f.kind === "distance" && f.fromRank);
+    const needsRelevanceJoin =
+      relevanceArms.length === 1 &&
+      prepared.fields.some((f) => f.kind === "relevance" && f.fromRank);
+    const vectorArmAlias = needsVectorJoin ? vectorArms[0]!.name : undefined;
+    const relevanceArmAlias = needsRelevanceJoin
+      ? relevanceArms[0]!.name
+      : undefined;
+
+    const prevRankCtx = this.#rankCtx;
+    this.#rankCtx = { winAlias: winName, vectorArmAlias, relevanceArmAlias };
+    let projection: Sql[];
+    let laterals: Sql[];
+    try {
+      [projection, laterals] = this.#lateralScope(true, () =>
+        this.lowerProjection(prepared, alias, controls.purpose !== undefined)
+      );
+    } finally {
+      this.#rankCtx = prevRankCtx;
+    }
+
+    const outerJoins: Sql[] = [
+      this.#inner(
+        this.#tbl(model, alias),
+        this.#and(
+          ...keyFields.map((f, idx) =>
+            this.#eq(this.#col(model, f, alias), kCol(winName, idx))
+          )
+        )
+      ),
+    ];
+    if (vectorArmAlias) {
+      outerJoins.push(
+        this.#jn.left(
+          this.#escaped(vectorArmAlias),
+          this.#and(
+            ...keyAliases.map((_, idx) =>
+              this.#eq(kCol(vectorArmAlias, idx), kCol(winName, idx))
+            )
+          )
+        )
+      );
+    }
+    if (relevanceArmAlias) {
+      outerJoins.push(
+        this.#jn.left(
+          this.#escaped(relevanceArmAlias),
+          this.#and(
+            ...keyAliases.map((_, idx) =>
+              this.#eq(kCol(relevanceArmAlias, idx), kCol(winName, idx))
+            )
+          )
+        )
+      );
+    }
+    outerJoins.push(...laterals);
+
+    const outerQuery = this.#selectSql({
+      columns: listed(projection),
+      from: this.#escaped(winName),
+      joins: outerJoins,
+      orderBy: this.#lowerOrder(scoreDescOrder(winName)),
+    });
+
+    const shared = this.#shared;
+    let finalSql: Sql;
+    if (shared) {
+      shared.t = [...(shared.t ?? []), ...ctes];
+      finalSql = outerQuery;
+    } else {
+      finalSql = sql`${this.#a.cte.with(ctes)} ${outerQuery}`;
+    }
+
+    return {
+      sql: finalSql,
+      shape: prepared.shape,
+      ...(usesApproxVector
+        ? {
+            vectorSearch: {
+              efSearch: Math.min(1000, Math.max(40, candidates)),
+              iterativeScan: "relaxed_order" as const,
+            },
+          }
+        : {}),
+    };
+  }
   #select(
     model: AnyModel,
     args: Partial<Arguments>,
     membership: { edge: Membership; parent: Input } | undefined,
     controls: SqlSelectControls
   ): Query {
+    const rankSpec =
+      membership === undefined &&
+      !controls.unique &&
+      controls.source === undefined
+        ? this.#extractRankSpec(args.orderBy)
+        : undefined;
+    if (rankSpec !== undefined) {
+      return this.#selectRanked(model, args, rankSpec, controls);
+    }
     const alias = this.rootAlias();
     const src = controls.source;
     if (src === undefined) this.#rows.set(alias, model);
@@ -3249,11 +3923,25 @@ export class SqlQueries extends Queries {
           );
       prepared = controls.projection ?? this.prepareProjection(model, args);
       bounded = page.l !== undefined || page.f !== undefined;
+      const orderEntries = isArr(args.orderBy)
+        ? args.orderBy
+        : args.orderBy
+          ? [args.orderBy]
+          : [];
       canWrap =
         src === undefined &&
         !controls.forUpdate &&
         !page.d &&
-        !(bounded && page.j);
+        !(bounded && page.j) &&
+        !(
+          this.#a.fulltext?.requiresBaseTableCtid === true &&
+          orderEntries.some(
+            (entry) =>
+              typeof entry === "object" &&
+              entry !== null &&
+              entry._relevance !== undefined
+          )
+        );
       this.#readColumns = projected;
       [projection, laterals] = this.#lateralScope(canWrap, () =>
         this.lowerProjection(prepared, alias, controls.purpose !== undefined)
@@ -3346,7 +4034,24 @@ export class SqlQueries extends Queries {
             prepared.fields.map((field) => field.name)
           ),
         });
-    return { sql: querySql, shape: prepared.shape };
+    const rootHorizon = (args.skip ?? 0) + (args.take ?? 20);
+    const vectorSearch: VectorSearchPlan | undefined =
+      controls.approximate &&
+      (filter !== undefined ||
+        page.c !== undefined ||
+        this.domain !== undefined ||
+        rootHorizon > 40 ||
+        (args.distinct?.length ?? 0) > 0)
+        ? {
+            efSearch: Math.min(1000, Math.max(40, rootHorizon)),
+            iterativeScan: "strict_order",
+          }
+        : undefined;
+    return {
+      sql: querySql,
+      shape: prepared.shape,
+      ...(vectorSearch ? { vectorSearch } : {}),
+    };
   }
   override read(
     model: AnyModel,
@@ -3711,14 +4416,74 @@ export class SqlQueries extends Queries {
           this.#document(this.#correlatedAggregates(entry, pa)),
         ])
       );
-    if (field.kind === "distance")
-      return this.#distanceExpression(
-        this.#col(projection.model, field.field, alias),
-        this.#ph(projection.model, field.field).state,
+    if (field.kind === "score") {
+      const ctx = this.#rankCtx;
+      if (!ctx) engineFault("select._score requires orderBy._rank.");
+      return this.#qcol(ctx.winAlias, "_score");
+    }
+    if (field.kind === "distance") {
+      const physical = this.#ph(projection.model, field.field);
+      const exactExpr = this.#distanceExpression(
+        this.#operand(projection.model, field.field, alias),
+        physical.scalar,
+        physical.state,
         field.field,
         field.specification,
         "select"
       );
+      if (field.fromRank && this.#rankCtx?.vectorArmAlias) {
+        return this.#ex.coalesce(
+          this.#qcol(this.#rankCtx.vectorArmAlias, "_d"),
+          exactExpr
+        );
+      }
+      return exactExpr;
+    }
+    if (field.kind === "relevance") {
+      const rel = field.specification;
+      const fields = rel.fields as string[];
+      const ft = this.#fulltext("select._relevance");
+      const zeroFloat = this.#cast(this.#val(0), "float");
+      if (
+        field.fromRank &&
+        this.#rankCtx?.relevanceArmAlias &&
+        ft.requiresBaseTableCtid
+      ) {
+        return this.#ex.coalesce(
+          this.#qcol(this.#rankCtx.relevanceArmAlias, "_s"),
+          zeroFloat
+        );
+      }
+      const gates: Sql[] = [];
+      for (const f of fields) {
+        const g = this.#fieldGate(projection.model, f, alias);
+        if (g !== undefined) gates.push(g);
+      }
+      const cols = fields.map((f) => this.#col(projection.model, f, alias));
+      const scoreExpr = ft.score(
+        this.#fulltextCtx(
+          projection.model,
+          fields,
+          alias,
+          cols,
+          rel.search as string,
+          (rel.mode as FulltextSearchMode | undefined) ?? "plain",
+          rel.language as string | undefined,
+          rel.index as string | undefined
+        )
+      ).expr;
+      const gatedFallback =
+        gates.length > 0
+          ? this.#when(this.#and(...gates), scoreExpr, zeroFloat)
+          : scoreExpr;
+      if (field.fromRank && this.#rankCtx?.relevanceArmAlias) {
+        return this.#ex.coalesce(
+          this.#qcol(this.#rankCtx.relevanceArmAlias, "_s"),
+          gatedFallback
+        );
+      }
+      return gatedFallback;
+    }
     const resolved = this.schema.index.get(projection.model)!.get(field.name)!;
     let integrity: [string, Sql][] | undefined;
     if (field.memberships.length > 0)

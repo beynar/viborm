@@ -1389,10 +1389,11 @@ describe("native types", () => {
     // name (`s.decimal` publishes none). The fixed GeoPoint language then
     // removed PostgreSQL's three configurable point spellings.
     // PostgreSQL INTERVAL was removed: it cannot represent the DateTime domain.
-    expect(produced).toHaveLength(95);
+    // PG.VECTOR added `vector` and `halfvec` (+2).
+    expect(produced).toHaveLength(97);
     expect(new Set(produced.map((n) => `${n.db} ${n.type}`))).toHaveProperty(
       "size",
-      73
+      75
     );
 
     for (const native of produced) {

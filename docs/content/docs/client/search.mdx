@@ -1,0 +1,216 @@
+---
+title: Search & Hybrid Ranking
+description: Full-text search, vector similarity, and hybrid Reciprocal Rank Fusion (RRF) across PostgreSQL, MySQL, SQLite, and SurrealDB
+icon: search
+---
+
+VibORM provides a single, type-safe query surface for **full-text search** (`where.<col>.search`, `orderBy._relevance`), **vector similarity** (`orderBy.<vec>._distance`), and **hybrid Reciprocal Rank Fusion** (`orderBy._rank`) across PostgreSQL, MySQL, SQLite (FTS5), and SurrealDB.
+
+## Database Support
+
+| Capability | PostgreSQL | MySQL 8 | SQLite | SurrealDB 4 |
+| --- | --- | --- | --- | --- |
+| Full-text `where.<col>.search` & `_relevance` | ✅ 5 pluggable engines | ✅ `FULLTEXT` | ✅ FTS5 + sync triggers | ✅ BM25 |
+| Vector `_distance` (`cosine`, `l2`, `ip`) | ✅ `pgvector` (`vector`, `halfvec`) | ✅ `VECTOR` (`cosine`, `l2`) | ❌ | ✅ Native + HNSW |
+| Typed `.index({ type: "vector" })` | ✅ HNSW / IVFFlat | ❌ | ❌ | ✅ HNSW |
+| Typed `.index({ type: "fulltext" })` | ✅ Engine-specific | ✅ `FULLTEXT` | ✅ FTS5 virtual table | ✅ BM25 analyzer |
+| Hybrid RRF `orderBy._rank` & `_score` | ✅ Single-`WITH` CTE | ✅ Single-`WITH` CTE | ✅ Single-`WITH` CTE | ✅ Native SurrealQL RRF |
+| Read-gate non-oracle protection | ✅ | ✅ | ✅ | ✅ |
+
+## Schema Setup
+
+Combine `.index({ type: "fulltext" })`, `.index({ type: "vector" })`, `.generated()`, and `.omit("default")` to keep large embeddings and precomputed search vectors out of default row payloads while keeping them selectable on demand:
+
+```ts
+import { PG, s } from "viborm";
+
+export const article = s
+  .model({
+    id: s.string().id().ulid(),
+    status: s.string(),
+    title: s.string(),
+    body: s.string(),
+    // Precomputed STORED tsvector (placeholders track .map() renames)
+    searchVec: s
+      .string(PG.STRING.TSVECTOR)
+      .generated(
+        "to_tsvector('english', COALESCE({title}, '') || ' ' || COALESCE({body}, ''))",
+        { stored: true }
+      )
+      .omit("default"),
+    // float16 halfvec embedding, omitted from default reads
+    embedding: s.vector(PG.VECTOR.HALFVEC).dimension(1536).omit("default"),
+  })
+  .index(["searchVec"], { type: "fulltext" })
+  .index(["title", "body"], {
+    type: "fulltext",
+    language: "english",
+    where: "status = 'published'",
+  })
+  .index(["embedding"], {
+    type: "vector",
+    method: "hnsw",
+    metric: "cosine",
+    m: 16,
+    efConstruction: 64,
+  });
+```
+
+On SQLite, declaring `.index(["title", "body"], { type: "fulltext" })` automatically creates an external-content FTS5 virtual table and `INSERT`/`UPDATE`/`DELETE` synchronization triggers during `push` and `migrate`. Tables with `.withoutRowid()` cannot host an FTS5 index and are refused before DDL runs.
+
+## Full-Text Search
+
+### Filtering with `where.<col>.search`
+
+Pass either a plain query string or an options object with `mode` (`"plain" | "phrase" | "websearch"`) and optional `language`:
+
+```ts
+// Plain keyword search
+const plain = await client.article.findMany({
+  where: { body: { search: "quarterly revenue" } },
+});
+
+// Websearch syntax with phrase and negation
+const web = await client.article.findMany({
+  where: {
+    body: {
+      search: {
+        query: '"quarterly revenue" -draft',
+        mode: "websearch",
+        language: "english",
+      },
+    },
+  },
+});
+```
+
+Empty or whitespace-only search strings safely match zero rows instead of raising syntax errors on any dialect.
+
+### Ranking with `orderBy._relevance`
+
+Order matching rows by full-text relevance and optionally project `_relevance: number` (always higher-is-better across all dialects):
+
+```ts
+const hits = await client.article.findMany({
+  where: { status: "published" },
+  orderBy: {
+    _relevance: {
+      fields: ["title", "body"],
+      search: "quarterly revenue",
+      mode: "websearch",
+      language: "english",
+    },
+  },
+  select: { id: true, title: true, _relevance: true },
+  take: 10,
+});
+```
+
+When targeting an explicit named full-text index via `index: "my_fts_idx"`, VibORM checks that the index does not cover fields outside `fields` and refuses undeclared index overrides on models with read-gated or `.omit("always")` fields.
+
+## Vector Similarity Search
+
+Order by `_distance` with `metric: "cosine" | "l2" | "ip"` and project `_distance: true` directly in `select`:
+
+```ts
+const nearest = await client.article.findMany({
+  where: { status: "published" },
+  orderBy: {
+    embedding: {
+      _distance: {
+        to: queryVector,
+        metric: "cosine",
+        approximate: true,
+      },
+    },
+  },
+  select: { id: true, title: true, _distance: true },
+  take: 10,
+});
+```
+
+With `approximate: true` on PostgreSQL, VibORM automatically raises `hnsw.ef_search` (clamped to `<= 1000`) to match your requested window (`skip + take`) and restores the session setting after the query. See [Vector](/docs/schema/scalars/vector) for details on `halfvec`, metrics, and index options.
+
+## Hybrid RRF Ranking (`orderBy._rank`)
+
+Fuse two or more ranking signals (vector distance, full-text relevance, or scalar ordering such as recency/priority) in a single query using Reciprocal Rank Fusion (`SUM(weight / (k + rank))`):
+
+```ts
+const ranked = await client.article.findMany({
+  where: { status: "published" },
+  distinct: ["status"],
+  orderBy: {
+    _rank: {
+      by: [
+        {
+          embedding: {
+            _distance: { to: queryVector, metric: "cosine", approximate: true },
+          },
+        },
+        {
+          _relevance: {
+            fields: ["title", "body"],
+            search: "quarterly revenue",
+            language: "english",
+          },
+        },
+      ],
+      weights: [0.7, 0.3],
+      k: 60,
+      candidates: 100,
+    },
+  },
+  select: {
+    id: true,
+    title: true,
+    _score: true,
+    _distance: true,
+    _relevance: true,
+  },
+  take: 20,
+});
+```
+
+Key guarantees of `orderBy._rank`:
+
+- **Single statement**: compiles to one single-`WITH` CTE query on SQL dialects (`AS MATERIALIZED` per arm so index plans stay intact) and one native SurrealQL statement on SurrealDB.
+- **Computed projections**: select `_score` (the fused RRF score), `_distance`, and/or `_relevance` alongside normal fields and relations.
+- **Pagination & `distinct`**: works with `take`, `skip`, `distinct`, `include`, and `viborm/cache`.
+- **Safe defaults**: `k` defaults to `60`, `weights` defaults to `1` per arm, and `candidates` defaults to a window sized from `skip + take`.
+
+## Pluggable PostgreSQL Full-Text Engines
+
+By default, PostgreSQL drivers use built-in `tsvector` + GIN (`tsvectorFulltext()`), requiring zero extensions. To use an alternative engine, import its tree-shakeable entry point and pass it to the driver's `fulltext` option:
+
+| Import | Factory | Extension / Backend |
+| --- | --- | --- |
+| `viborm/postgres/tsvector` | `tsvectorFulltext(options?)` | Built-in PostgreSQL `tsvector` + GIN (default) |
+| `viborm/postgres/tin` | `tinFulltext()` | `tin` (PlanetScale Postgres TIN / `planetscale/lead`) |
+| `viborm/postgres/lakebase` | `lakebaseFulltext(options?)` | `lakebase_text` (Neon Lakebase BM25) |
+| `viborm/postgres/pg-textsearch` | `pgTextSearchFulltext(options?)` | Timescale `pg_textsearch` BM25 (`<@>`) |
+| `viborm/postgres/paradedb` | `paradeDbFulltext(options?)` | ParadeDB `pg_search` BM25 (`@@@`) |
+
+```ts
+import { createClient } from "viborm/postgres";
+import { paradeDbFulltext } from "viborm/postgres/paradedb";
+
+const client = createClient({
+  databaseUrl: process.env.DATABASE_URL,
+  pgvector: true,
+  fulltext: paradeDbFulltext(),
+  schema,
+});
+```
+
+Each engine is tree-shaken: only the engine you import enters your bundle. During migrations, PostgreSQL preflight verifies that the engine's required extensions and access methods exist (or installs them when you pass `{ installExtensions: true }` to `migrations.push()`).
+
+:::info[Expression index matching on PostgreSQL]
+Prefer typed `.index(["body"], { type: "fulltext", language: "english" })` over hand-written `.rawIndex()` expressions so the index expression (`to_tsvector('<lang>'::regconfig, COALESCE("body", ''))`) matches VibORM's generated queries verbatim and enables PostgreSQL index scans. If you write a custom `.rawIndex()` expression for `gin` or `lakebase_bm25` on a text column, include `COALESCE({col}, '')` (or index a `.generated()` `PG.STRING.TSVECTOR` column directly).
+:::
+
+## Permissions & Non-Oracle Guarantees
+
+When a field is protected by [`viborm/permissions`](/docs/extensions/permissions) read gates or declared `.omit("always")`:
+
+- `where.<col>.search` (including inside `NOT`) never leaks whether an unauthorized row matched the search term (three-valued SQL logic is guarded so `NULL` gates never flip to `true` under `NOT`).
+- `orderBy._relevance`, `orderBy.<vec>._distance`, and `orderBy._rank` enforce each field's read gate inside every ranking arm; unauthorized computed projections return `null` for `_distance` and `0` for `_relevance` instead of exposing hidden values.

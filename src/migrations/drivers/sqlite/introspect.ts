@@ -14,6 +14,10 @@ import {
 } from "../../../adapters/databases/sqlite/storage/column-constraints";
 import { readSqliteDecimalConstraint } from "../../../adapters/databases/sqlite/storage/decimal";
 import {
+  isSqliteFts5ShadowTable,
+  parseSqliteFts5VirtualTable,
+} from "../../../adapters/databases/sqlite/storage/fts5";
+import {
   readSqliteGeoPointColumn,
   SQLITE_GEO_POINT_TYPE,
 } from "../../../adapters/databases/sqlite/storage/geo-point";
@@ -23,6 +27,7 @@ import {
 } from "../../../adapters/databases/sqlite/storage/sql-lexing";
 import type { SqliteMigrationCapability } from "../../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
+import { parseGeneratedColumnMarker } from "../../generated-column";
 import { RAW_INDEX_MARKER_PREFIX, readRawIndexMarker } from "../../raw-index";
 import type {
   ColumnDef,
@@ -59,6 +64,104 @@ import type {
 
 function escapeIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
+}
+
+const SQLITE_WHITESPACE_RE = /\s/;
+
+function skipSqliteWhitespaceAndComments(text: string, index: number): number {
+  let cursor = index;
+  while (cursor < text.length) {
+    while (cursor < text.length && SQLITE_WHITESPACE_RE.test(text[cursor]!)) {
+      cursor++;
+    }
+    const isComment =
+      (text[cursor] === "-" && text[cursor + 1] === "-") ||
+      (text[cursor] === "/" && text[cursor + 1] === "*");
+    if (!isComment) break;
+    cursor = skipSqlNonStructuralRegion(text, cursor);
+  }
+  return cursor;
+}
+
+/**
+ * Recover the balanced SQL expression inside `GENERATED ALWAYS AS (<expr>)`
+ * from SQLite's `sqlite_master.sql` column definition so table rebuilds can
+ * re-emit unchanged generated columns verbatim.
+ *
+ * Uses quote- and comment-aware scanning after the leading column identifier so
+ * quoted identifiers, string literals, comments, or earlier parenthesized
+ * constraints containing `AS (` cannot hijack the match.
+ */
+function extractSqliteGeneratedExpression(
+  definitionText: string
+): string | undefined {
+  const columnToken = readSqliteIdentifier(definitionText, 0);
+  if (!columnToken) return undefined;
+
+  let cursor = columnToken.end;
+  let depth = 0;
+  let exprStart = -1;
+  while (cursor < definitionText.length) {
+    cursor = skipSqliteWhitespaceAndComments(definitionText, cursor);
+    if (cursor >= definitionText.length) break;
+    const skipped = skipSqlNonStructuralRegion(definitionText, cursor);
+    if (skipped !== cursor) {
+      cursor = skipped;
+      continue;
+    }
+    const ch = definitionText[cursor]!;
+    if (ch === "(") {
+      depth++;
+      cursor++;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) depth--;
+      cursor++;
+      continue;
+    }
+    if (depth === 0) {
+      const token = readSqliteIdentifier(definitionText, cursor);
+      if (token) {
+        cursor = token.end;
+        if (!token.quoted && token.value.toUpperCase() === "AS") {
+          const afterAs = skipSqliteWhitespaceAndComments(
+            definitionText,
+            cursor
+          );
+          if (definitionText[afterAs] === "(") {
+            exprStart = afterAs + 1;
+            break;
+          }
+        }
+        continue;
+      }
+    }
+    cursor++;
+  }
+  if (exprStart === -1) return undefined;
+
+  let exprDepth = 1;
+  let i = exprStart;
+  while (i < definitionText.length) {
+    const skipped = skipSqlNonStructuralRegion(definitionText, i);
+    if (skipped !== i) {
+      i = skipped;
+      continue;
+    }
+    const ch = definitionText[i]!;
+    if (ch === "(") {
+      exprDepth++;
+    } else if (ch === ")") {
+      exprDepth--;
+      if (exprDepth === 0) {
+        const expr = definitionText.slice(exprStart, i).trim();
+        return expr.length > 0 ? expr : undefined;
+      }
+    }
+    i++;
+  }
+  return undefined;
 }
 
 /**
@@ -369,7 +472,9 @@ export async function introspect(
   // reads are not read here: push takes a declared view's from its declaration.
   const views: ViewDef[] = [];
   const keepers: LiveAutoKeeper[] = [];
-  const tableRows: SqliteTable[] = [];
+  const rawTableRows: SqliteTable[] = [];
+  const ftsTableNames = new Set<string>();
+  const ftsIndexesByTable = new Map<string, IndexDef[]>();
   const indexSqlByTable = new Map<string, Map<string, string | null>>();
 
   const controlOnly =
@@ -415,8 +520,30 @@ export async function introspect(
       continue;
     }
     if (controlOnly && !managedSet!.has(row.name)) continue;
-    tableRows.push(row);
+    const fts = parseSqliteFts5VirtualTable(row.name, row.sql);
+    if (fts) {
+      ftsTableNames.add(fts.ftsTableName);
+      let list = ftsIndexesByTable.get(fts.tableName);
+      if (!list) {
+        list = [];
+        ftsIndexesByTable.set(fts.tableName, list);
+      }
+      list.push({
+        name: fts.indexName,
+        columns: [...fts.columns],
+        unique: false,
+        type: "fulltext",
+      });
+      continue;
+    }
+    rawTableRows.push(row);
   }
+  const tableRows: SqliteTable[] =
+    ftsTableNames.size === 0
+      ? rawTableRows
+      : rawTableRows.filter(
+          (row) => !isSqliteFts5ShadowTable(row.name, ftsTableNames)
+        );
 
   // Batch-read table metadata via SQLite table-valued PRAGMA functions (SQLite 3.16+):
   // constant O(1) queries regardless of schema size, staying under D1's 100-param limit.
@@ -452,8 +579,15 @@ export async function introspect(
 
   if (detailTableNames.length > 0) {
     const detailScope = buildTableScope(detailTableNames);
+    const hasGeneratedTables = tableRows.some(
+      (row) =>
+        detailSet.has(row.name) &&
+        parseGeneratedColumnMarker(row.sql) !== undefined
+    );
     const colsResult = await executeRaw<SqliteColumn & { _tbl: string }>(
-      `SELECT m.name AS _tbl, c.cid, c.name, c.type, c."notnull", c.dflt_value, c.pk FROM sqlite_master m JOIN pragma_table_info(m.name) c ${detailScope.where} ORDER BY m.name, c.cid`,
+      hasGeneratedTables
+        ? `SELECT m.name AS _tbl, c.cid, c.name, c.type, c."notnull", c.dflt_value, c.pk, c.hidden FROM sqlite_master m JOIN pragma_table_xinfo(m.name) c ${detailScope.where} AND c.hidden IN (0, 2, 3) ORDER BY m.name, c.cid`
+        : `SELECT m.name AS _tbl, c.cid, c.name, c.type, c."notnull", c.dflt_value, c.pk FROM sqlite_master m JOIN pragma_table_info(m.name) c ${detailScope.where} ORDER BY m.name, c.cid`,
       detailScope.params
     );
     for (const row of colsResult.rows) {
@@ -587,12 +721,29 @@ export async function introspect(
     const selected =
       managedTables === undefined || managedTables.includes(tableName);
     const definitions = sqliteTableDefinitions(tableRow.sql ?? "");
-    if (
-      selected &&
-      definitions.some((definition) =>
-        sqliteDefinitionKeywords(definition.text).includes("AS")
-      )
-    )
+    const generatedByColumn = new Map<
+      string,
+      {
+        readonly stored: boolean;
+        readonly hash: string;
+        readonly expression?: string | undefined;
+      }
+    >();
+    let hasUnmanagedGenerated = false;
+    for (const definition of definitions) {
+      if (!sqliteDefinitionKeywords(definition.text).includes("AS")) continue;
+      const marker = parseGeneratedColumnMarker(definition.text);
+      if (marker && definition.columnName !== undefined) {
+        const expression = extractSqliteGeneratedExpression(definition.text);
+        generatedByColumn.set(definition.columnName.toLowerCase(), {
+          ...marker,
+          ...(expression !== undefined ? { expression } : {}),
+        });
+      } else {
+        hasUnmanagedGenerated = true;
+      }
+    }
+    if (selected && hasUnmanagedGenerated)
       throw new MigrationError(
         `SQLite table "${tableName}" has unsupported generated columns.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
@@ -634,6 +785,19 @@ export async function introspect(
 
     for (const col of tableCols) {
       const pk = int(col.pk);
+      const hidden = col.hidden !== undefined ? int(col.hidden) : 0;
+      const generatedMarker = generatedByColumn.get(col.name.toLowerCase());
+      if (
+        selected &&
+        (hidden === 2 || hidden === 3) &&
+        (!generatedMarker || generatedMarker.stored !== (hidden === 3))
+      ) {
+        throw new MigrationError(
+          `SQLite table "${tableName}" has unsupported generated columns.`,
+          VibORMErrorCode.MIGRATION_INVALID_STATE,
+          { meta: { table: tableName, feature: "generated columns" } }
+        );
+      }
       const type = col.type || "TEXT";
       const nullable = sqliteColumnNullable(int(col.notnull), pk, keyIndexed);
       const geoPointEncoding = readSqliteGeoPointColumn(
@@ -648,9 +812,10 @@ export async function introspect(
           ? SQLITE_GEO_POINT_TYPE
           : `${type}${sqliteEnumCheckSuffix(tableSql, col.name) ?? ""}`,
         nullable,
-        default: columnDefault(col.dflt_value),
+        default: generatedMarker ? undefined : columnDefault(col.dflt_value),
         autoIncrement:
           pk === 1 && autoIncrementColumns.has(col.name.toLowerCase()),
+        ...(generatedMarker ? { generated: generatedMarker } : {}),
         // The declared domain, recovered from the reserved CHECK constraint
         // the driver wrote. Nothing else on this dialect carries it: the type
         // is `INTEGER` (or `TEXT`) at every precision and scale, and the
@@ -768,6 +933,10 @@ export async function introspect(
           where: partialIndexPredicate(indexSql.get(idx.name) ?? null),
         });
       }
+    }
+
+    for (const ftsIndex of ftsIndexesByTable.get(tableName) ?? []) {
+      indexes.push(ftsIndex);
     }
 
     // Build foreign keys - group by id (constraint)

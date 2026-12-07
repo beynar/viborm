@@ -12,8 +12,13 @@ import {
   canonicalizeJson,
   parseJsonBytes,
 } from "./canonical-json";
-import { domainHash, HASH_DOMAIN, type Sha256 } from "./identity";
-import { rawIndexFields, rawIndexHash } from "./raw-index";
+import { generatedColumnHash } from "./generated-column";
+import { domainHash, HASH_DOMAIN, isSha256, type Sha256 } from "./identity";
+import {
+  parseExtensionRequirement,
+  rawIndexFields,
+  rawIndexHash,
+} from "./raw-index";
 import type {
   AutoViewCascade,
   AutoViewDef,
@@ -59,12 +64,17 @@ const TABLE_REQUIRED_KEYS = ks(
   "columns foreignKeys indexes name uniqueConstraints"
 );
 const COLUMN_KEYS = ks(
-  "autoIncrement dateTime geoPointEncoding decimal default name nullable type"
+  "autoIncrement dateTime geoPointEncoding generated decimal default name nullable type"
 );
+const GENERATED_COLUMN_KEYS = ks("expression hash stored");
+const GENERATED_COLUMN_REQUIRED_KEYS = ks("hash stored");
 const DECIMAL_KEYS = ks("precision scale");
 const PRIMARY_KEY_KEYS = ks("columns name withoutRowid");
-const INDEX_KEYS = ks("columns name raw type unique where");
-const RAW_INDEX_KEYS = ks("hash template");
+const INDEX_KEYS = ks("columns language name raw type unique vector where");
+const VECTOR_INDEX_KEYS = ks("efConstruction lists m method metric storage");
+const VECTOR_INDEX_REQUIRED_KEYS = ks("method metric");
+const RAW_INDEX_KEYS = ks("hash requires template");
+const RAW_INDEX_REQUIRED_KEYS = ks("hash template");
 const FOREIGN_KEY_KEYS = ks(
   "columns name onDelete onUpdate referencedColumns referencedTable"
 );
@@ -142,6 +152,32 @@ function parseColumn(value: unknown, label: string): ColumnDef {
       refuse(`${label} cannot be both dateTime and decimal`);
     column.dateTime = record.dateTime;
   }
+  if ("generated" in record) {
+    const gen = exactObject(
+      record.generated,
+      GENERATED_COLUMN_KEYS,
+      GENERATED_COLUMN_REQUIRED_KEYS,
+      `${label}.generated`
+    );
+    const stored = parseBoolean(gen.stored, `${label}.generated.stored`);
+    const hash = reqStr(gen, "hash", `${label}.generated`);
+    if (!isSha256(hash)) refuse(`${label}.generated.hash invalid`);
+    const expression =
+      "expression" in gen
+        ? reqStr(gen, "expression", `${label}.generated`)
+        : undefined;
+    if (
+      expression !== undefined &&
+      generatedColumnHash(expression, stored) !== hash
+    ) {
+      refuse(`${label}.generated.hash does not match expression`);
+    }
+    column.generated = {
+      ...(expression !== undefined ? { expression } : {}),
+      stored,
+      hash,
+    };
+  }
   return column;
 }
 
@@ -194,13 +230,79 @@ function parseIndex(value: unknown, label: string): IndexDef {
   if ("type" in record)
     index.type = parseMember(
       record.type,
-      ["btree", "hash", "gin", "gist", "fulltext", "spatial"] as const,
+      [
+        "btree",
+        "hash",
+        "gin",
+        "gist",
+        "fulltext",
+        "spatial",
+        "vector",
+      ] as const,
       `${label}.type invalid`
     );
+  if ("language" in record) {
+    if (index.type !== "fulltext")
+      refuse(`${label}.language requires type "fulltext"`);
+    index.language = reqStr(record, "language", label);
+  }
+  if ("vector" in record) {
+    if (index.type !== "vector")
+      refuse(`${label}.vector requires type "vector"`);
+    const vec = exactObject(
+      record.vector,
+      VECTOR_INDEX_KEYS,
+      VECTOR_INDEX_REQUIRED_KEYS,
+      `${label}.vector`
+    );
+    const method = parseMember(
+      vec.method,
+      ["hnsw", "ivfflat"] as const,
+      `${label}.vector.method invalid`
+    );
+    const metric = parseMember(
+      vec.metric,
+      ["cosine", "l2", "ip"] as const,
+      `${label}.vector.metric invalid`
+    );
+    const parsePosInt = (v: unknown, field: string): number => {
+      if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0)
+        refuse(`${label}.vector.${field} must be a positive integer`);
+      return v;
+    };
+    const m = vec.m === undefined ? undefined : parsePosInt(vec.m, "m");
+    const efConstruction =
+      vec.efConstruction === undefined
+        ? undefined
+        : parsePosInt(vec.efConstruction, "efConstruction");
+    const lists =
+      vec.lists === undefined ? undefined : parsePosInt(vec.lists, "lists");
+    const storage =
+      vec.storage === undefined
+        ? undefined
+        : parseMember(
+            vec.storage,
+            ["halfvec"] as const,
+            `${label}.vector.storage invalid`
+          );
+    index.vector = {
+      method,
+      metric,
+      ...(m !== undefined ? { m } : {}),
+      ...(efConstruction !== undefined ? { efConstruction } : {}),
+      ...(lists !== undefined ? { lists } : {}),
+      ...(storage !== undefined ? { storage } : {}),
+    };
+  }
   if ("where" in record)
     index.where = parseString(record.where, `${label}.where`);
   if ("raw" in record) {
-    const raw = exactKeys(record.raw, RAW_INDEX_KEYS, `${label}.raw`);
+    const raw = exactObject(
+      record.raw,
+      RAW_INDEX_KEYS,
+      RAW_INDEX_REQUIRED_KEYS,
+      `${label}.raw`
+    );
     const template = parseString(raw.template, `${label}.raw.template`);
     if (raw.hash !== rawIndexHash(template))
       refuse(`${label}.raw.hash mismatch`);
@@ -208,7 +310,24 @@ function parseIndex(value: unknown, label: string): IndexDef {
       refuse(`${label} raw index cannot be unique, typed, or partial`);
     if (rawIndexFields(template).length !== index.columns.length)
       refuse(`${label}.columns mismatch template`);
-    index.raw = { hash: raw.hash, template };
+    let requires: string[] | undefined;
+    if ("requires" in raw && raw.requires !== undefined) {
+      const list = parseStringArray(raw.requires, `${label}.raw.requires`);
+      if (list.length === 0) refuse(`${label}.raw.requires must not be empty`);
+      for (const spec of list) {
+        try {
+          parseExtensionRequirement(spec, `${label}.raw.requires`);
+        } catch {
+          refuse(`${label}.raw.requires contains invalid spec "${spec}"`);
+        }
+      }
+      requires = list;
+    }
+    index.raw = {
+      hash: raw.hash,
+      template,
+      ...(requires === undefined ? {} : { requires }),
+    };
   }
   return index;
 }

@@ -91,6 +91,8 @@ export interface PushOptions {
    * ```
    */
   resolve?: ResolveCallback;
+  /** Installed PostgreSQL extensions probed once by push (`name -> version`). */
+  installedExtensions?: ReadonlyMap<string, string> | undefined;
 }
 
 // Push deliberately carries NO storage owner. Ordinary push and force-reset
@@ -193,7 +195,8 @@ export async function planRebuildFromEmpty(
   const desired = serializeResolvedModels(
     client.$schema,
     migrationDriver,
-    relations
+    relations,
+    options.installedExtensions
   );
   const current = emptyManagedSnapshot();
   const diffOptions: DiffOptions = {
@@ -232,7 +235,8 @@ export async function planPush(
   const desired = serializeResolvedModels(
     client.$schema,
     migrationDriver,
-    relations
+    relations,
+    options.installedExtensions
   );
   // Live introspection sees the private columns and index, but a text
   // discriminator cannot reveal historical public/stored member mappings.

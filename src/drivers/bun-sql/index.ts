@@ -4,7 +4,11 @@
  * Driver implementation for Bun's built-in PostgreSQL client.
  */
 
-import type { DatabaseAdapter } from "@adapters/database-adapter";
+import type {
+  DatabaseAdapter,
+  PgVectorOptions,
+} from "@adapters/database-adapter";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -143,8 +147,9 @@ export interface BunSQLDriverOptions {
   client?: BunSQL;
   databaseUrl?: string;
   options?: BunSQLOptions;
-  pgvector?: boolean;
+  pgvector?: boolean | PgVectorOptions;
   postgis?: boolean;
+  fulltext?: PostgresFulltextEngine;
   /** Each relation filter body a statement repeats is stated once (default `true`); `false` keeps every body inline. */
   sharedRelationBodies?: boolean;
   /** The most relations (`FROM` items) one statement may reference: past it, a statement repeating recursive filters states them as key sets, which some plans pay for. PlanetScale Neki refuses more than 256: Bun SQL keeps no startup message, so set 256 there; absent, Neki's first refusal teaches it 256 (that statement fails). A stated bound always wins. Only where relation bodies are shared. */
@@ -169,6 +174,7 @@ const BUN_SQL_CONFIG_KEYS: Record<keyof BunSQLDriverOptions, true> = {
   options: true,
   pgvector: true,
   postgis: true,
+  fulltext: true,
   sharedRelationBodies: true,
   relationsPerStatement: true,
   namespace: true,
@@ -407,6 +413,7 @@ export function createClient<S extends Schema, C extends DriverConfig<S>>(
     options,
     pgvector,
     postgis,
+    fulltext: config.fulltext,
     sharedRelationBodies: config.sharedRelationBodies,
     relationsPerStatement: config.relationsPerStatement,
     namespace,

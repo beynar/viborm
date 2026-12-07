@@ -9,8 +9,12 @@ import type { ComputeInput, ComputeOutput } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
+  type GeneratedStateUpdate,
   INCREMENT_STATE,
   keyedScalarChain,
+  type OmitMode,
   rebaseOpts,
   type ScalarState,
   type UpdateState,
@@ -153,6 +157,20 @@ export class BigIntScalar<
       }
     >
   >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => BigIntScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
+      }
+    >
+  >;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => BigIntScalar<UpdateState<State, GeneratedStateUpdate>>;
   declare readonly ["~"]: {
     state: State;
     nativeType: NativeTypeDeclaration | undefined;

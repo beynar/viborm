@@ -6,6 +6,9 @@ import type { VibSchema } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
+  type OmitMode,
   rebaseOpts,
   type ScalarState,
   type UpdateState,
@@ -195,6 +198,28 @@ export class DecimalScalar<
   override map(columnName: string) {
     return super.map(columnName) as DecimalScalar<
       UpdateState<this["~"]["state"], { readonly columnName: string }>
+    >;
+  }
+
+  override omit<const M extends OmitMode>(mode: M) {
+    return super.omit(mode) as DecimalScalar<
+      UpdateState<this["~"]["state"], { readonly omit: M }>
+    >;
+  }
+  override generated(
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) {
+    return super.generated(expression, options) as DecimalScalar<
+      UpdateState<
+        this["~"]["state"],
+        {
+          readonly generated: true;
+          readonly hasDefault: false;
+          readonly default: undefined;
+          readonly optional: true;
+        }
+      >
     >;
   }
 }

@@ -12,7 +12,11 @@
  * reasons.
  */
 
-import type { DatabaseAdapter } from "@adapters/database-adapter";
+import type {
+  DatabaseAdapter,
+  PgVectorOptions,
+} from "@adapters/database-adapter";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -245,8 +249,9 @@ interface PgPool extends Pick<Pool, "query" | "end">, PgErrorEvents {
 export interface PgDriverOptions {
   pool?: PgPool;
   options?: PoolConfig;
-  pgvector?: boolean;
+  pgvector?: boolean | PgVectorOptions;
   postgis?: boolean;
+  fulltext?: PostgresFulltextEngine;
   databaseUrl?: string;
   /** The PostgreSQL schema this driver's persistent objects live in. Defaults to `public`. */
   namespace?: string;
@@ -296,6 +301,7 @@ const PG_CONFIG_KEYS: Record<keyof PgDriverOptions, true> = {
   options: true,
   pgvector: true,
   postgis: true,
+  fulltext: true,
   databaseUrl: true,
   namespace: true,
   sharedRelationBodies: true,
@@ -836,6 +842,7 @@ export function createClient<S extends Schema, C extends DriverConfig<S>>(
     ...(Object.hasOwn(config, "databaseUrl") ? { databaseUrl } : {}),
     pgvector,
     postgis,
+    fulltext: config.fulltext,
     sharedRelationBodies: config.sharedRelationBodies,
     relationsPerStatement: config.relationsPerStatement,
     namedStatements: config.namedStatements,

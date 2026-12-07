@@ -30,6 +30,15 @@ const runtime = {
     // PostgreSQL drivers (viborm/pg, viborm/postgres, etc.)
     pg: "./src/drivers/pg/index.ts",
     postgres: "./src/drivers/postgres/index.ts",
+    "postgres/tin": "./src/adapters/databases/postgres/fulltext/tin.ts",
+    "postgres/tsvector":
+      "./src/adapters/databases/postgres/fulltext/tsvector.ts",
+    "postgres/lakebase":
+      "./src/adapters/databases/postgres/fulltext/lakebase.ts",
+    "postgres/pg-textsearch":
+      "./src/adapters/databases/postgres/fulltext/pg-textsearch.ts",
+    "postgres/paradedb":
+      "./src/adapters/databases/postgres/fulltext/paradedb.ts",
     pglite: "./src/drivers/pglite/index.ts",
     "neon-http": "./src/drivers/neon-http/index.ts",
     "bun-sql": "./src/drivers/bun-sql/index.ts",

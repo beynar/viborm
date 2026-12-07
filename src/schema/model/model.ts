@@ -7,7 +7,11 @@ import { isRecord } from "@validation/value-guards";
 import { emptyRecord, put, stateOf } from "../record";
 import type { AnyRelation } from "../relation";
 import type { Scalar } from "../scalars/base";
-import type { HydratedSchemaNames, SchemaNames } from "../scalars/common";
+import type {
+  HydratedSchemaNames,
+  OmitMode,
+  SchemaNames,
+} from "../scalars/common";
 import {
   type DeclaredViewState,
   type MaterializedOptions,
@@ -26,6 +30,7 @@ import {
   type ScalarMap,
   type StringKeyOf,
   type UniqueScalarMap,
+  type VectorScalarKeys,
 } from "./helper";
 // Re-export types from helpers for external use
 
@@ -43,7 +48,7 @@ export interface ModelState {
     | undefined;
   tableName: string | undefined;
   indexes: IndexDefinition[];
-  omit: Record<string, true> | undefined;
+  omit: Record<string, true | OmitMode> | undefined;
   scalars: Record<string, Scalar>;
   /** ONE canonical relation map, holding both target domains in shape order. */
   relations: Record<string, AnyRelation>;
@@ -102,17 +107,36 @@ export type IndexType =
   | "gin"
   | "gist"
   | "fulltext"
-  | "spatial";
+  | "spatial"
+  | "vector";
+
+export type VectorIndexMethod = "hnsw" | "ivfflat";
+export type VectorIndexMetric = "cosine" | "l2" | "ip";
 
 export interface IndexOptions {
   name?: string;
   unique?: boolean;
   type?: IndexType;
   where?: string; // For partial indexes (PostgreSQL)
+  /** Vector index access method (`"hnsw"` default, or `"ivfflat"`). */
+  method?: VectorIndexMethod;
+  /** Vector index distance metric (`"cosine"` default, `"l2"`, or `"ip"`). */
+  metric?: VectorIndexMetric;
+  /** HNSW max connections per layer (positive integer). */
+  m?: number;
+  /** HNSW dynamic candidate list size during build (positive integer). */
+  efConstruction?: number;
+  /** IVFFlat number of inverted lists (positive integer). */
+  lists?: number;
+  /** Text search language/config for fulltext indexes (e.g. "english", "french", "simple"). */
+  language?: string;
 }
 
-type OrdinaryIndexOptions = Omit<IndexOptions, "type"> & {
-  type?: Exclude<IndexType, "spatial">;
+type OrdinaryIndexOptions = Pick<
+  IndexOptions,
+  "name" | "unique" | "where" | "language"
+> & {
+  type?: Exclude<IndexType, "spatial" | "vector">;
 };
 
 type GeoPointSpatialIndexOptions = {
@@ -122,6 +146,18 @@ type GeoPointSpatialIndexOptions = {
   where?: never;
 };
 
+export type VectorIndexOptions = {
+  name?: string;
+  type: "vector";
+  method?: VectorIndexMethod;
+  metric?: VectorIndexMetric;
+  m?: number;
+  efConstruction?: number;
+  lists?: number;
+  unique?: never;
+  where?: string;
+};
+
 /**
  * One index per dialect, written in that database's own language, for what the
  * index declaration cannot say (pgvector's HNSW, SurrealDB's HNSW, an expression).
@@ -129,8 +165,22 @@ type GeoPointSpatialIndexOptions = {
  * escaped identifiers, the table qualified by the bound namespace. A dialect
  * without a text has no such index.
  */
+/**
+ * One extension-conditioned PostgreSQL raw index alternative. When an array of
+ * alternatives is given to `.rawIndex()`, `push()` selects the first whose
+ * `requires` extensions (and optional `>= minVersion`) are installed on the
+ * target database. Offline `generate()` requires an explicit `extensions`
+ * profile (or a single unconditional string template).
+ */
+export interface RawIndexAlternative {
+  readonly requires?: string | readonly string[] | undefined;
+  readonly text: string;
+}
+
+export type RawIndexEntry = string | readonly RawIndexAlternative[];
+
 export interface RawIndexTemplates {
-  pg?: string;
+  pg?: RawIndexEntry;
   mysql?: string;
   sqlite?: string;
   surrealdb?: string;
@@ -249,8 +299,18 @@ type UnknownOmitKeys<Hidden extends string, State extends ModelState> = Exclude<
  * the very literal being typed. Without this member `.omit({ ` autocompletes
  * the global scope; with it, the model's scalars.
  */
+type OmitItemValue = true | OmitMode;
+
+type MutableOmit<Items> = {
+  -readonly [K in keyof Items]: Items[K];
+};
+
+type ExactOmitItems<Items> = {
+  [K in keyof Items]-?: Exclude<Items[K], undefined> & OmitItemValue;
+};
+
 export type ModelOmitInput<State extends ModelState> = Partial<
-  Record<StringKeyOf<State["scalars"]>, true>
+  Record<StringKeyOf<State["scalars"]>, OmitItemValue>
 >;
 
 /**
@@ -337,14 +397,74 @@ function snapshotModelKeyMembers(fields: unknown, label: string): string[] {
   return members;
 }
 
-/** Snapshot the four public index options, including inherited accessors. */
+/** Snapshot the public index options, validating vector tuning parameters. */
 function snapshotIndexOptions(options: IndexOptions): IndexOptions {
-  const { name, unique, type, where } = options;
+  const {
+    name,
+    unique,
+    type,
+    where,
+    method,
+    metric,
+    m,
+    efConstruction,
+    lists,
+    language,
+  } = options;
   const out: IndexOptions = {};
   if (name !== undefined) out.name = name;
   if (unique !== undefined) out.unique = unique;
   if (type !== undefined) out.type = type;
   if (where !== undefined) out.where = where;
+  if (language !== undefined) out.language = language;
+  if (type === "vector") {
+    if (unique) {
+      throw new Error("Vector index cannot be unique");
+    }
+    const resolvedMethod = method ?? "hnsw";
+    if (resolvedMethod !== "hnsw" && resolvedMethod !== "ivfflat") {
+      throw new Error(
+        `Invalid vector index method '${String(resolvedMethod)}'`
+      );
+    }
+    if (method !== undefined) out.method = resolvedMethod;
+    const resolvedMetric = metric ?? "cosine";
+    if (
+      resolvedMetric !== "cosine" &&
+      resolvedMetric !== "l2" &&
+      resolvedMetric !== "ip"
+    ) {
+      throw new Error(
+        `Invalid vector index metric '${String(resolvedMetric)}'`
+      );
+    }
+    if (metric !== undefined) out.metric = resolvedMetric;
+    const assertPosInt = (val: unknown, label: string): number => {
+      if (typeof val !== "number" || !Number.isSafeInteger(val) || val <= 0) {
+        throw new Error(`Vector index '${label}' must be a positive integer`);
+      }
+      return val;
+    };
+    if (m !== undefined) {
+      if (resolvedMethod !== "hnsw")
+        throw new Error("Vector index 'm' is only valid for method 'hnsw'");
+      out.m = assertPosInt(m, "m");
+    }
+    if (efConstruction !== undefined) {
+      if (resolvedMethod !== "hnsw")
+        throw new Error(
+          "Vector index 'efConstruction' is only valid for method 'hnsw'"
+        );
+      out.efConstruction = assertPosInt(efConstruction, "efConstruction");
+    }
+    if (lists !== undefined) {
+      if (resolvedMethod !== "ivfflat")
+        throw new Error(
+          "Vector index 'lists' is only valid for method 'ivfflat'"
+        );
+      out.lists = assertPosInt(lists, "lists");
+    }
+  }
   return out;
 }
 
@@ -425,9 +545,12 @@ export class Model<State extends ModelState> {
    * `extends string` would fall back to `string` there and hand the state a
    * record keyed by every conceivable name.
    */
-  omit<Hidden extends string = never>(
-    items: Record<Hidden, true> &
-      Record<UnknownOmitKeys<Hidden, State>, never> &
+  omit<
+    const Items extends Record<string, OmitItemValue> = Record<never, never>,
+  >(
+    items: Items &
+      ExactOmitItems<Items> &
+      Record<UnknownOmitKeys<StringKeyOf<Items>, State>, never> &
       ModelOmitInput<State>
   ) {
     return new Model({
@@ -436,8 +559,8 @@ export class Model<State extends ModelState> {
     }) as unknown as Model<{
       [KState in keyof UpdateState<
         State,
-        { omit: Record<Hidden, true> }
-      >]: UpdateState<State, { omit: Record<Hidden, true> }>[KState];
+        { omit: MutableOmit<Items> }
+      >]: UpdateState<State, { omit: MutableOmit<Items> }>[KState];
     }>;
   }
 
@@ -457,11 +580,18 @@ export class Model<State extends ModelState> {
     >[KState];
   }>;
   index<
-    const Key extends NonNullablePointScalarKeys<State["scalars"]>,
-    const O extends GeoPointSpatialIndexOptions,
+    const O extends GeoPointSpatialIndexOptions | VectorIndexOptions,
+    const Key extends O extends { readonly type: "vector" }
+      ? VectorScalarKeys<State["scalars"]>
+      : NonNullablePointScalarKeys<State["scalars"]>,
   >(
     fields: [Key],
-    options: ExactOptions<O, GeoPointSpatialIndexOptions>
+    options: ExactOptions<
+      O,
+      O extends { readonly type: "vector" }
+        ? VectorIndexOptions
+        : GeoPointSpatialIndexOptions
+    >
   ): Model<{
     [KState in keyof UpdateState<
       State,
@@ -493,11 +623,29 @@ export class Model<State extends ModelState> {
     // The migration that renders a template is what checks it. The list rides
     // the state object, so every builder's spread carries it, but not its type:
     // every state type maps over ModelState's keys, per model.
+    const clonedPg = Array.isArray(templates.pg)
+      ? templates.pg.map((alt) => ({
+          ...(alt.requires === undefined
+            ? {}
+            : {
+                requires: Array.isArray(alt.requires)
+                  ? [...alt.requires]
+                  : alt.requires,
+              }),
+          text: alt.text,
+        }))
+      : templates.pg;
     const state = {
       ...this.#state,
       rawIndexes: [
         ...this["~"].rawIndexes,
-        { name, templates: { ...templates } },
+        {
+          name,
+          templates: {
+            ...templates,
+            ...(clonedPg === undefined ? {} : { pg: clonedPg }),
+          },
+        },
       ],
     };
     return new Model<State>(state);

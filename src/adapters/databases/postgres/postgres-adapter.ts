@@ -39,8 +39,11 @@ import {
   installGeoPointSql,
   type PeriodSource,
   type PeriodSql,
+  type PgVectorOptions,
   type TextMatch,
   type VectorOrderKey,
+  type VectorSearchPlan,
+  type VectorSearchTuning,
 } from "../../database-adapter";
 import { createOnConflictBatchRefs } from "../../shared/batch-refs";
 import {
@@ -92,6 +95,8 @@ import {
   pipeConcat,
 } from "../../shared/standard-sql";
 import { arrayLiteralText } from "./array-literal";
+import { tsvectorFulltext } from "./fulltext/tsvector";
+import type { PostgresFulltextEngine } from "./fulltext/types";
 
 const quoteIdent = createIdentifierQuoter('"');
 /**
@@ -316,6 +321,8 @@ const PG_LITERALS: DatabaseAdapter["literals"] = {
 
 const PG_EXPRESSIONS: DatabaseAdapter["expressions"] = {
   ...createCommonExpressions(),
+  isNotNaN: (expr: Sql): Sql =>
+    sql`(${expr} IS NOT NULL AND ${expr} <> 'NaN'::double precision)`,
   caseSensitiveText: (
     expr: Sql,
     nativeType?: NativeTypeDeclaration,
@@ -352,6 +359,7 @@ const PG_EXPRESSIONS: DatabaseAdapter["expressions"] = {
     bigint: "BIGINT",
     boolean: "BOOLEAN",
     numeric: "NUMERIC",
+    float: "DOUBLE PRECISION",
   }),
   blobToHex: (expr: Sql): Sql => sql`encode(${expr}, 'hex')`,
 };
@@ -497,6 +505,7 @@ const PG_SUBQUERIES = createSubqueries(quoteIdent);
 
 const PG_CTE = createCteBuilders(quoteIdent, {
   inlining: sql.raw("NOT MATERIALIZED"),
+  forceMaterializing: sql.raw("MATERIALIZED"),
 });
 
 const PG_MUTATIONS: DatabaseAdapter["mutations"] = {
@@ -559,8 +568,100 @@ function getPgCteBatchRefs(): BatchReferenceSqlAdapter {
   return pgCteBatchRefs;
 }
 
+const HALFVEC_MAX_FINITE = 65_504;
+
+const PGVECTOR_MAX_EF_SEARCH = 1000;
+const PGVECTOR_DEFAULT_EF_SEARCH = "40";
+const PGVECTOR_DEFAULT_ITERATIVE_SCAN = "off";
+const PGVECTOR_DEFAULT_MAX_SCAN_TUPLES = "20000";
+const DIGITS_ONLY = /^\d+$/;
+
+function createPgVectorSearchTuning(
+  options?: PgVectorOptions
+): VectorSearchTuning {
+  return {
+    readCurrent: () =>
+      sql`SELECT current_setting('hnsw.ef_search', true) AS ef, current_setting('hnsw.iterative_scan', true) AS iter, current_setting('hnsw.max_scan_tuples', true) AS max_tuples`,
+    applyStatements: (
+      plan: VectorSearchPlan,
+      current?: Record<string, unknown>
+    ) => {
+      const calls: Sql[] = [];
+      const targetEf = Math.min(
+        PGVECTOR_MAX_EF_SEARCH,
+        Math.max(1, plan.efSearch, options?.efSearch ?? 0)
+      );
+      const currentEfRaw = current?.ef;
+      const currentEf =
+        typeof currentEfRaw === "string" && DIGITS_ONLY.test(currentEfRaw)
+          ? Number.parseInt(currentEfRaw, 10)
+          : 0;
+      if (targetEf > currentEf) {
+        calls.push(
+          sql`set_config('hnsw.ef_search', ${String(targetEf)}, true)`
+        );
+      }
+      const iterMode = options?.iterativeScan ?? plan.iterativeScan;
+      if (iterMode !== "off" && current?.iter !== iterMode) {
+        calls.push(sql`set_config('hnsw.iterative_scan', ${iterMode}, true)`);
+      }
+      if (
+        options?.maxScanTuples !== undefined &&
+        current?.max_tuples !== String(options.maxScanTuples)
+      ) {
+        calls.push(
+          sql`set_config('hnsw.max_scan_tuples', ${String(options.maxScanTuples)}, true)`
+        );
+      }
+      return calls.length === 0 ? [] : [sql`SELECT ${sql.join(calls, ", ")}`];
+    },
+    restoreStatements: (current: Record<string, unknown>) => {
+      const calls: Sql[] = [
+        sql`set_config('hnsw.ef_search', ${
+          typeof current.ef === "string"
+            ? current.ef
+            : PGVECTOR_DEFAULT_EF_SEARCH
+        }, true)`,
+        sql`set_config('hnsw.iterative_scan', ${
+          typeof current.iter === "string"
+            ? current.iter
+            : PGVECTOR_DEFAULT_ITERATIVE_SCAN
+        }, true)`,
+      ];
+      if (
+        typeof current.max_tuples === "string" ||
+        options?.maxScanTuples !== undefined
+      ) {
+        calls.push(
+          sql`set_config('hnsw.max_scan_tuples', ${
+            typeof current.max_tuples === "string"
+              ? current.max_tuples
+              : PGVECTOR_DEFAULT_MAX_SCAN_TUPLES
+          }, true)`
+        );
+      }
+      return [sql`SELECT ${sql.join(calls, ", ")}`];
+    },
+  };
+}
+
 const PG_VECTOR: DatabaseAdapter["vector"] = {
-  literal: (values: number[]): Sql => {
+  literal: (values: number[], storage?: "vector" | "halfvec"): Sql => {
+    if (storage === "halfvec") {
+      if (
+        values.some(
+          (value) =>
+            !Number.isFinite(value) || Math.abs(value) > HALFVEC_MAX_FINITE
+        )
+      )
+        throw new QueryError(
+          `PG halfvec requires finite float16 values (|v| <= ${HALFVEC_MAX_FINITE}).`,
+          {
+            code: VibORMErrorCode.INVALID_INPUT,
+          }
+        );
+      return sql`${`[${values.join(",")}]`}::halfvec`;
+    }
     if (values.some((value) => !Number.isFinite(Math.fround(value))))
       throw new QueryError("PG vector requires finite float32.", {
         code: VibORMErrorCode.INVALID_INPUT,
@@ -575,6 +676,10 @@ const PG_VECTOR: DatabaseAdapter["vector"] = {
     order === "servable"
       ? sql`${column} <=> ${vector}`
       : sql`NULLIF(${column} <=> ${vector}, 'NaN'::double precision)`,
+  ip: (column: Sql, vector: Sql, order?: VectorOrderKey): Sql =>
+    order === "exact"
+      ? sql`(${column} <#> ${vector}) + 0`
+      : sql`${column} <#> ${vector}`,
 };
 
 function createPgGeoPoint(adapter: PostgresAdapter): GeoPointSql {
@@ -638,8 +743,14 @@ export class PostgresAdapter implements DatabaseAdapter {
    */
   declare readonly namespace: string;
   readonly geoPoint: GeoPointSql | undefined;
+  readonly fulltext: PostgresFulltextEngine;
 
-  constructor(namespace = "public", postgis = false) {
+  constructor(
+    namespace = "public",
+    postgis = false,
+    fulltext?: PostgresFulltextEngine,
+    pgvectorOptions?: PgVectorOptions
+  ) {
     installAdapterNamespace(this, namespace, "postgresql");
     // Reads the installed value, so it cannot be a field initializer: those run
     // before the constructor body.
@@ -652,6 +763,19 @@ export class PostgresAdapter implements DatabaseAdapter {
             this.capabilities.namesQualifiedColumns
           );
     installGeoPointSql(this, postgis ? createPgGeoPoint(this) : undefined);
+    const engine = fulltext ?? tsvectorFulltext();
+    const ns = this.namespace;
+    this.fulltext = Object.freeze<PostgresFulltextEngine>({
+      ...engine,
+      match: (ctx) =>
+        engine.match(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
+      score: (ctx) =>
+        engine.score(ctx.namespace ? ctx : { ...ctx, namespace: ns }),
+    });
+    this.vector = {
+      ...PG_VECTOR,
+      searchTuning: createPgVectorSearchTuning(pgvectorOptions),
+    };
     const capabilities = this.capabilities;
     let batchRefs: BatchReferenceSqlAdapter | undefined;
     installAdapterInternals(this, {

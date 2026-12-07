@@ -11,10 +11,14 @@ import {
   type AutoGenerate,
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
+  type GeneratedStateUpdate,
   type GeneratorDefaultBrand,
   generatorDefault,
   isGeneratorDefault,
   keyedScalarChain,
+  type OmitMode,
   rebaseOpts,
   refuseListGenerator,
   type ScalarState,
@@ -234,6 +238,15 @@ export class StringScalar<
         readonly columnName: string;
       }
     >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => StringScalar<Omit<State, "omit"> & { readonly omit: M }>;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => StringScalar<
+    Omit<State, keyof GeneratedStateUpdate> & GeneratedStateUpdate
   >;
   declare readonly ["~"]: {
     state: State;

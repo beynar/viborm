@@ -38,6 +38,7 @@ import {
 } from "./push/enum-removals";
 import type { getPushMigrationDriver, MigrationClient } from "./push/planner";
 import { prepareSchema } from "./push-v1";
+import { parseExtensionProfile } from "./raw-index";
 import {
   approveDestructiveOperations,
   callbackAsResolver,
@@ -122,7 +123,16 @@ export async function generateV1(
     ? await loadMigrationGraph(storage)
     : emptyGraph(estateHash, descriptor);
 
-  const desired = serializeResolvedModels(client.$schema, driver, relations);
+  const installedExtensions =
+    request.extensions === undefined
+      ? undefined
+      : parseExtensionProfile(request.extensions);
+  const desired = serializeResolvedModels(
+    client.$schema,
+    driver,
+    relations,
+    installedExtensions
+  );
   const desiredEncoded = encodeSnapshot(desired);
   const parents = resolveParents(loaded, request, desired);
   refuseUnprovedMerge(loaded, parents, request.manualMigration);

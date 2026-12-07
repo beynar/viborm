@@ -34,6 +34,7 @@ import {
   describeDecimalProviderLimitRefusal,
   findDecimalProviderLimitRefusal,
 } from "../schema/scalars/decimal/provider-limits";
+import { nativeTypeFor } from "../schema/scalars/native-types";
 import { idDomainOf } from "../schema/validation/id-domains";
 import {
   foreignKeyOnDelete,
@@ -48,7 +49,8 @@ import {
 import { resolveSchemaOrThrow } from "../schema/validation/validator";
 import { heldField, viewFacts } from "../schema/view/facts";
 import type { MigrationDriver } from "./drivers";
-import { declaredRawIndex, RAW_INDEX_TEMPLATE_KEY } from "./raw-index";
+import { serializeGeneratedColumn } from "./generated-column";
+import { RAW_INDEX_TEMPLATE_KEY, resolveRawIndexTemplate } from "./raw-index";
 import type {
   AutoViewStorage,
   ColumnDef,
@@ -73,6 +75,23 @@ import { viewDefinition, viewSourceReads } from "./view-definition";
 
 export interface SerializeOptions {
   migrationDriver: MigrationDriver;
+  /** Installed PostgreSQL extensions (`name -> version`, or `"*"` for offline profiles). */
+  installedExtensions?: ReadonlyMap<string, string> | undefined;
+}
+
+/** Whether any model declares extension-conditioned `.rawIndex()` alternatives for `dialect`. */
+export function schemaHasConditionalRawIndexes(
+  models: Record<string, AnyModel>,
+  dialect: Dialect
+): boolean {
+  const key = RAW_INDEX_TEMPLATE_KEY[dialect];
+  if (key === undefined) return false;
+  for (const model of Object.values(models)) {
+    for (const rawIndex of model["~"].rawIndexes) {
+      if (Array.isArray(rawIndex.templates[key])) return true;
+    }
+  }
+  return false;
 }
 
 /** Translate the shared pure refusal into the migration boundary's error. */
@@ -166,13 +185,36 @@ function declaredIndex(
   relation: string,
   index: ModelState["indexes"][number]
 ): IndexDef {
-  return {
+  const def: IndexDef = {
     name: index.options.name || `${relation}_${index.fields.join("_")}_idx`,
     columns: index.fields.map((field) => model["~"].getFieldName(field).sql),
     unique: index.options.unique ?? false,
     type: index.options.type,
+    ...(index.options.type === "fulltext" && index.options.language
+      ? { language: index.options.language }
+      : {}),
     where: index.options.where,
   };
+  if (index.options.type === "vector") {
+    const field = index.fields[0];
+    const scalar = field ? model["~"].state.scalars[field] : undefined;
+    const pgNative = scalar
+      ? nativeTypeFor(scalar["~"].nativeType, "pg")?.type.toLowerCase()
+      : undefined;
+    def.vector = {
+      method: index.options.method ?? "hnsw",
+      metric: index.options.metric ?? "cosine",
+      ...(index.options.m !== undefined ? { m: index.options.m } : {}),
+      ...(index.options.efConstruction !== undefined
+        ? { efConstruction: index.options.efConstruction }
+        : {}),
+      ...(index.options.lists !== undefined
+        ? { lists: index.options.lists }
+        : {}),
+      ...(pgNative?.startsWith("halfvec") ? { storage: "halfvec" } : {}),
+    };
+  }
+  return def;
 }
 
 /**
@@ -322,7 +364,8 @@ export function serializeModels(
   return serializeResolvedModels(
     models,
     options.migrationDriver,
-    resolveSchemaOrThrow(models)
+    resolveSchemaOrThrow(models),
+    options.installedExtensions
   );
 }
 
@@ -330,7 +373,8 @@ export function serializeModels(
 export function serializeResolvedModels(
   models: Record<string, AnyModel>,
   migrationDriver: MigrationDriver,
-  index: ResolvedRelationIndex
+  index: ResolvedRelationIndex,
+  installedExtensions?: ReadonlyMap<string, string>
 ): SchemaSnapshot {
   const { byModel, junctions } = stageEdges(index);
   const tables: TableDef[] = [];
@@ -426,12 +470,37 @@ export function serializeResolvedModels(
       );
     }
 
+    let generated: ColumnDef["generated"];
+    if (
+      typeof scalarState.generated === "object" &&
+      scalarState.generated !== null
+    ) {
+      const fieldToColumn = new Map<string, string>();
+      const generatedFields = new Set<string>();
+      for (const [k, s] of Object.entries<Scalar>(model["~"].state.scalars)) {
+        fieldToColumn.set(k, model["~"].getFieldName(k).sql);
+        if (s["~"].state.generated) generatedFields.add(k);
+      }
+      generated = serializeGeneratedColumn(
+        scalarState.generated,
+        migrationDriver.dialect,
+        fieldName,
+        fieldToColumn,
+        generatedFields,
+        (id) => migrationDriver.escapeIdentifier(id),
+        `${model["~"].names.ts || tableName}.${fieldName}`
+      );
+    }
+
     const columnDef: ColumnDef = {
       name: columnName,
       type: columnType,
       nullable: scalarState.nullable,
-      default: migrationDriver.getDefaultExpression(scalar, scalarState),
+      default: generated
+        ? undefined
+        : migrationDriver.getDefaultExpression(scalar, scalarState),
       autoIncrement: scalarState.autoGenerate?.kind === "increment",
+      ...(generated ? { generated } : {}),
       // Carried by REFERENCE off the resolved scalar, never rebuilt: the
       // frozen descriptor is the one source of truth, and the physical type
       // above is derived from it. On SQLite that type is `INTEGER` or `TEXT`
@@ -636,7 +705,7 @@ export function serializeResolvedModels(
           { meta: { model: modelName, indexName: rawIndex.name } }
         );
       indexes.push(
-        declaredRawIndex(
+        resolveRawIndexTemplate(
           modelName,
           rawIndex.name,
           template,
@@ -644,7 +713,8 @@ export function serializeResolvedModels(
           (field) =>
             Object.hasOwn(modelState.scalars, field)
               ? model["~"].getFieldName(field).sql
-              : undefined
+              : undefined,
+          installedExtensions
         )
       );
     }

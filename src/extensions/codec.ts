@@ -68,9 +68,7 @@ export function codec<R>(run: Run<unknown, R>): Codec<R> {
       );
       // The read's own parser, the decoder a driver's answer goes through,
       // answers what `run` resolves to: its type is the run's.
-      return prepared
-        .prepareSingle(of?.context)!
-        .parseResult([{ rows, rowCount: rows.length }]) as R;
+      return prepared.decodeRead(rows, of?.context) as R;
     },
   };
 }

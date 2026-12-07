@@ -279,6 +279,8 @@ const RESERVED_MEMBER_NAMES = {
   _count: "relation counts",
   _aggregate: "relation aggregates",
   _distance: "distance results",
+  _score: "hybrid ranking scores",
+  _relevance: "full-text relevance scores",
 } as const;
 
 /** F010: a model member never takes a reserved name. */

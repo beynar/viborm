@@ -8,7 +8,11 @@ import type { ComputeInput, ComputeOutput } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
+  type GeneratedStateUpdate,
   listScalarChain,
+  type OmitMode,
   type ScalarState,
   type UpdateState,
 } from "../common";
@@ -101,6 +105,15 @@ export class BooleanScalar<
         readonly columnName: string;
       }
     >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => BooleanScalar<Omit<State, "omit"> & { readonly omit: M }>;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => BooleanScalar<
+    Omit<State, keyof GeneratedStateUpdate> & GeneratedStateUpdate
   >;
   declare readonly ["~"]: {
     state: State;

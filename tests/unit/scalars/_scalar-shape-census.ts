@@ -169,7 +169,7 @@ export const EXPECTED_SCALAR_SHAPE_CENSUS: ShapeCensus = {
     create: "string",
     update: "union[transform, object{set: string}]",
     filter:
-      "union[transform, object{in: value_node_or, notIn: value_node_or, contains: field_ref_or, startsWith: field_ref_or, endsWith: field_ref_or, mode: enum, equals: comparison_operand, lt: comparison_operand, lte: comparison_operand, gt: comparison_operand, gte: comparison_operand, not: union[transform, lazyRef]}]",
+      "union[transform, object{in: value_node_or, notIn: value_node_or, contains: field_ref_or, startsWith: field_ref_or, endsWith: field_ref_or, mode: enum, search: union[string, object], equals: comparison_operand, lt: comparison_operand, lte: comparison_operand, gt: comparison_operand, gte: comparison_operand, not: union[transform, lazyRef]}]",
   },
   "string[]": {
     create: "string",
@@ -188,7 +188,7 @@ export const EXPECTED_SCALAR_SHAPE_CENSUS: ShapeCensus = {
     create: "string",
     update: "union[transform, object{set: string}]",
     filter:
-      "union[transform, object{in: value_node_or, notIn: value_node_or, contains: field_ref_or, startsWith: field_ref_or, endsWith: field_ref_or, mode: enum, equals: comparison_operand, lt: comparison_operand, lte: comparison_operand, gt: comparison_operand, gte: comparison_operand, not: union[transform, lazyRef]}]",
+      "union[transform, object{in: value_node_or, notIn: value_node_or, contains: field_ref_or, startsWith: field_ref_or, endsWith: field_ref_or, mode: enum, search: union[string, object], equals: comparison_operand, lt: comparison_operand, lte: comparison_operand, gt: comparison_operand, gte: comparison_operand, not: union[transform, lazyRef]}]",
   },
   dateTime: {
     create: "iso_timestamp",

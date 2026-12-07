@@ -28,8 +28,9 @@ const client = createClient({
 | `options` | `Options` | postgres.js configuration |
 | `databaseUrl` | `string` | PostgreSQL connection URL |
 | `namespace` | `string` | PostgreSQL schema for VibORM-owned objects (default `public`) |
-| `pgvector` | `boolean` | Enable pgvector support |
+| `pgvector` | `boolean` | Enable pgvector support (`vector` & `halfvec`) |
 | `postgis` | `boolean` | Enable PostGIS support |
+| `fulltext` | `PostgresFulltextEngine` | Pluggable full-text search engine (default `tsvectorFulltext()`; see [Full-Text Engines](#with-full-text-engines)) |
 | `sharedRelationBodies` | `boolean` | State each relation-filter body a statement repeats once, in a `WITH` (default `true`; `false` keeps the bodies inline) |
 | `relationsPerStatement` | `number` | The most relations (`FROM` items) one statement may reference (PlanetScale Neki: `256`); a statement over it is rewritten to fit. See [Neki](/docs/extensions/permissions#providers) |
 | `namedStatements` | `boolean \| "explicit" \| { max: number; auto?: boolean }` | Prepare statements, at most `max` per connection (100 with `true` or `"explicit"`): the ones VibORM repeats, and the calls that pass `named: true`; with `"explicit"` or `auto: false`, only those calls. Off by default. See [Prepared statements](#prepared-statements) |
@@ -118,6 +119,23 @@ const client = createClient({
   schema,
 });
 ```
+
+### With Full-Text Engines
+
+Built-in `tsvector` + GIN (`viborm/postgres/tsvector`) is active by default with zero extensions. Pass any tree-shakeable PostgreSQL full-text engine (`viborm/postgres/tin`, `viborm/postgres/lakebase`, `viborm/postgres/pg-textsearch`, `viborm/postgres/paradedb`) via `fulltext`:
+
+```typescript
+import { createClient } from "viborm/postgres";
+import { paradeDbFulltext } from "viborm/postgres/paradedb";
+
+const client = createClient({
+  databaseUrl: process.env.DATABASE_URL,
+  fulltext: paradeDbFulltext(),
+  schema,
+});
+```
+
+See [Search & Hybrid Ranking](/docs/client/search#pluggable-postgresql-full-text-engines).
 
 ### With GeoPoint
 

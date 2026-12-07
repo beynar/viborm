@@ -37,7 +37,13 @@ export interface ArithmeticTarget {
  * casts through `decimalCast(expression, descriptor)`. Both consume the one
  * descriptor from `s.decimal({ precision, scale })`.
  */
-export type CastType = "text" | "integer" | "bigint" | "boolean" | "numeric";
+export type CastType =
+  | "text"
+  | "integer"
+  | "bigint"
+  | "boolean"
+  | "numeric"
+  | "float";
 
 /**
  * @internal Adapter-owned SQL for atomic batch reference storage.

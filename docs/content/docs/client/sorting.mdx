@@ -66,23 +66,25 @@ const users = await client.user.findMany({
 
 ## Vector Distance Sorting
 
-Sort vector scalars by distance to a query vector:
+Sort vector scalars by distance to a query vector (`metric`: `"cosine" | "l2" | "ip"`):
 
 ```ts
 const queryEmbedding = [0.12, 0.34, 0.56];
 
 const nearest = await client.document.findMany({
-  select: { id: true, title: true },
+  select: { id: true, title: true, _distance: true },
   orderBy: {
     embedding: {
       _distance: {
         to: queryEmbedding,
-        metric: "cosine", // "l2" | "cosine"
+        metric: "cosine", // "cosine" | "l2" | "ip"
       },
     },
   },
   take: 10,
 });
+
+nearest[0]?._distance; // number | null
 ```
 
 `sort` is optional. `"asc"` means nearest-first and is the default; `"desc"` means farthest-first:
@@ -102,40 +104,59 @@ const farthest = await client.document.findMany({
 });
 ```
 
-Select the distance score with the same `_distance` object. The selected score is returned as `_distance: number`:
-
-```ts
-const results = await client.document.findMany({
-  select: {
-    id: true,
-    embedding: {
-      _distance: {
-        to: queryEmbedding,
-        metric: "cosine",
-      },
-    },
-  },
-  orderBy: {
-    embedding: {
-      _distance: {
-        to: queryEmbedding,
-        metric: "cosine",
-      },
-    },
-  },
-});
-
-results[0]?._distance; // number | undefined
-```
+You can also select a distance independently of `orderBy` using `{ embedding: { _distance: { to: queryEmbedding, metric: "cosine" } } }` in `select`.
 
 The order is exact, even when the column has a nearest-neighbour index. Add
 `approximate: true` to let such an index answer a nearest-first root read with
-`take`: faster, approximate, and possibly fewer rows than `take`. See
-[Approximate nearest neighbours](/docs/schema/scalars/vector#approximate-nearest-neighbours).
+`take`: faster, approximate, and automatically tuned (`hnsw.ef_search`) on
+PostgreSQL. See [Approximate nearest neighbours](/docs/schema/scalars/vector#approximate-nearest-neighbours).
 
 :::warning
-Vector distance sorting requires a pgvector-enabled PostgreSQL driver, for example `new PgDriver({ pgvector: true })`. Other drivers throw `FeatureNotSupportedError`, and the `to` vector length must match the scalar dimension.
+Vector distance sorting requires a vector-capable driver (`pgvector: true` on PostgreSQL, MySQL 8 `VECTOR`, or SurrealDB). Other drivers throw `FeatureNotSupportedError`, and the `to` vector length must match the scalar dimension.
 :::
+
+## Full-Text Relevance Sorting
+
+Rank matching rows by full-text relevance (`_relevance`, higher is better) across PostgreSQL, MySQL, SQLite (FTS5), and SurrealDB:
+
+```ts
+const hits = await client.article.findMany({
+  orderBy: {
+    _relevance: {
+      fields: ["title", "body"],
+      search: "quarterly revenue",
+      mode: "websearch",
+      language: "english",
+    },
+  },
+  select: { id: true, title: true, _relevance: true },
+  take: 10,
+});
+```
+
+## Hybrid RRF Ranking (`_rank`)
+
+Combine vector distance, full-text relevance, and scalar ordering in a single Reciprocal Rank Fusion query and project `_score`, `_distance`, and `_relevance`:
+
+```ts
+const ranked = await client.article.findMany({
+  orderBy: {
+    _rank: {
+      by: [
+        { embedding: { _distance: { to: queryEmbedding, metric: "cosine", approximate: true } } },
+        { _relevance: { fields: ["title", "body"], search: "quarterly revenue" } },
+      ],
+      weights: [0.7, 0.3],
+      k: 60,
+      candidates: 100,
+    },
+  },
+  select: { id: true, title: true, _score: true, _distance: true, _relevance: true },
+  take: 20,
+});
+```
+
+See [Search & Hybrid Ranking](/docs/client/search) for full details, database support, and pluggable PostgreSQL engines.
 
 ## GeoPoint Distance Sorting
 

@@ -12,6 +12,7 @@ import {
   readMysqlDecimalListMarker,
   readStoredDecimalDescriptor,
 } from "../../decimal";
+import { parseGeneratedColumnMarker } from "../../generated-column";
 import { decodeUtf8 } from "../../identity";
 import { RAW_INDEX_MARKER_PREFIX, readRawIndexMarker } from "../../raw-index";
 import type {
@@ -517,10 +518,17 @@ export async function introspect(
     // Build columns
     const columns: ColumnDef[] = [];
     for (const col of columnsByTable.get(tableName) || []) {
+      const upperExtra = col.EXTRA.toUpperCase();
+      const isVirtualGen = upperExtra.includes("VIRTUAL GENERATED");
+      const isStoredGen = upperExtra.includes("STORED GENERATED");
+      const generatedMarker =
+        isVirtualGen || isStoredGen
+          ? parseGeneratedColumnMarker(col.COLUMN_COMMENT)
+          : undefined;
       if (
         (managedTables === undefined || managedTables.includes(tableName)) &&
-        (col.EXTRA.toUpperCase().includes("VIRTUAL GENERATED") ||
-          col.EXTRA.toUpperCase().includes("STORED GENERATED"))
+        (isVirtualGen || isStoredGen) &&
+        (!generatedMarker || generatedMarker.stored !== isStoredGen)
       )
         throw new MigrationError(
           `Unsupported generated MySQL column "${tableName}.${col.COLUMN_NAME}".`,
@@ -555,9 +563,10 @@ export async function introspect(
         name: col.COLUMN_NAME,
         type: managed ? formatColumnType(col) : col.COLUMN_TYPE,
         nullable: col.IS_NULLABLE === "YES",
-        default: managed ? cleanDefault(col) : undefined,
+        default: managed && !generatedMarker ? cleanDefault(col) : undefined,
         autoIncrement: isAutoIncrement(col.EXTRA),
         decimal,
+        ...(generatedMarker ? { generated: generatedMarker } : {}),
       });
     }
 

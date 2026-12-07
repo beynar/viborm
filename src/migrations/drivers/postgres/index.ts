@@ -1,3 +1,5 @@
+import { tsvectorFulltext } from "@adapters/databases/postgres/fulltext/tsvector";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import { PostgresAdapter } from "@adapters/databases/postgres/postgres-adapter";
 import { isGeneratorDefault } from "@schema/scalars/common";
 import { nativeTypeFor } from "@schema/scalars/native-types";
@@ -30,6 +32,7 @@ import {
   decimalConversionRequired,
   postgresDecimalFitsCheck,
 } from "../../decimal";
+import { formatGeneratedColumnMarker } from "../../generated-column";
 import {
   isPostgresTextToUuid,
   postgresTextToUuidGuard,
@@ -98,6 +101,7 @@ import {
   POSTGRES_MANAGED_TABLE_NAMES_QUERY,
 } from "./introspect";
 import {
+  ensurePostgresExtensions,
   NEKI,
   PG_CAPABILITIES,
   pgAdoptionHazards,
@@ -108,6 +112,7 @@ import {
   pgProvesLockFlag,
   pgQualify,
   pgRequireNamespace,
+  readInstalledPostgresExtensions,
   serverIsNeki,
 } from "./runtime";
 import { getPostgresType } from "./type-mapping";
@@ -451,6 +456,8 @@ function pgRecreatedEnumChecks(
   return checks;
 }
 
+const CREATE_INDEX_PREFIX_RE = /^CREATE INDEX\b/i;
+
 export class PostgresMigrationDriver extends SqlMigrationDriver {
   readonly dialect = "postgresql" as const;
 
@@ -702,6 +709,20 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     );
   }
 
+  override readInstalledExtensions(
+    executeRaw: RawExecutor
+  ): Promise<ReadonlyMap<string, string>> {
+    return readInstalledPostgresExtensions(executeRaw);
+  }
+
+  override installRequiredExtensions(
+    executeRaw: RawExecutor,
+    snapshots: readonly SchemaSnapshot[],
+    options?: { readonly schema?: string | undefined }
+  ): Promise<readonly string[]> {
+    return ensurePostgresExtensions(this, executeRaw, snapshots, options);
+  }
+
   override proveNamespaceExists(executeRaw: RawExecutor): Promise<void> {
     return pgProveNamespaceExists(this, executeRaw);
   }
@@ -745,7 +766,13 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     // The declaration's PostgreSQL choice, if it makes one
     const nativeType = nativeTypeFor(declaration, "pg");
     if (nativeType) {
-      return scalarState.array ? `${nativeType.type}[]` : nativeType.type;
+      const base =
+        scalarState.type === "vector" &&
+        scalarState.dimension !== undefined &&
+        !nativeType.type.includes("(")
+          ? `${nativeType.type}(${scalarState.dimension})`
+          : nativeType.type;
+      return scalarState.array ? `${base}[]` : base;
     }
 
     // Use centralized type mapping
@@ -758,7 +785,20 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     });
   }
 
+  private get fulltextEngine(): PostgresFulltextEngine {
+    const adapterFt = this.executionDriver?.adapter.fulltext as
+      | PostgresFulltextEngine
+      | undefined;
+    return adapterFt?.migration ? adapterFt : tsvectorFulltext();
+  }
+
   override finalizeTable(table: TableDef): TableDef {
+    const defaultFtLang = this.fulltextEngine.migration.defaultLanguage;
+    const tsvectorCols = new Set(
+      table.columns
+        .filter((col) => col.type.toLowerCase() === "tsvector")
+        .map((col) => col.name)
+    );
     return {
       ...table,
       ...(table.primaryKey?.name
@@ -777,11 +817,48 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         ...item,
         name: derivedMigrationName(item.name),
       })),
-      indexes: table.indexes.map((index) => ({
-        ...index,
-        name: derivedMigrationName(index.name),
-        ...(index.type === "spatial" ? { type: "gist" as const } : {}),
-      })),
+      indexes: table.indexes.map((index) => {
+        const isFulltext = index.type === "fulltext";
+        const allTsvector =
+          isFulltext &&
+          index.columns.length > 0 &&
+          index.columns.every((col) => tsvectorCols.has(col));
+        if (
+          allTsvector &&
+          this.fulltextEngine.migration.accessMethod === "gin"
+        ) {
+          // A GIN index directly over `tsvector` column(s) is physically
+          // indistinguishable from `{ type: "gin" }` in `pg_catalog`; normalize
+          // like `spatial -> gist` so both spellings round-trip without drift.
+          return {
+            ...index,
+            name: derivedMigrationName(index.name),
+            type: "gin" as const,
+            language: undefined,
+          };
+        }
+        const stripLanguage =
+          isFulltext &&
+          (defaultFtLang === undefined ||
+            (allTsvector &&
+              this.fulltextEngine.migration.accessMethod === "lakebase_bm25"));
+        const rawLang =
+          index.language ?? (isFulltext ? defaultFtLang : undefined);
+        const lowerLang = rawLang?.toLowerCase();
+        const normalizedLang = lowerLang?.startsWith("pg_catalog.")
+          ? lowerLang.slice("pg_catalog.".length)
+          : lowerLang;
+        return {
+          ...index,
+          name: derivedMigrationName(index.name),
+          ...(index.type === "spatial" ? { type: "gist" as const } : {}),
+          ...(stripLanguage
+            ? { language: undefined }
+            : isFulltext && normalizedLang !== undefined
+              ? { language: normalizedLang }
+              : {}),
+        };
+      }),
     };
   }
 
@@ -995,13 +1072,35 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       `CREATE TABLE ${pgQualify(this, table.name)} (\n  ${columnDefs.join(",\n  ")}\n)`,
     ];
 
-    for (const idx of table.indexes) {
-      const created = this.generateCreateIndex(
-        { type: "createIndex", tableName: table.name, index: idx },
-        context
-      );
-      if (typeof created === "string") statements.push(created);
-      else statements.push(...created);
+    for (const col of table.columns) {
+      if (col.generated) {
+        statements.push(
+          `COMMENT ON COLUMN ${pgQualify(this, table.name)}.${this.escapeIdentifier(col.name)} IS ${this.escapeValue(formatGeneratedColumnMarker(col.generated))}`
+        );
+      }
+    }
+
+    if (table.indexes.length > 0) {
+      const existing = this.schemaAtOperation(context);
+      const tableContext: DDLContext = {
+        ...context,
+        currentSchema: {
+          ...(existing ?? { tables: [] }),
+          tables: [
+            ...(existing?.tables.filter((t) => t.name !== table.name) ?? []),
+            table,
+          ],
+        },
+        precedingOperations: undefined,
+      };
+      for (const idx of table.indexes) {
+        const created = this.generateCreateIndex(
+          { type: "createIndex", tableName: table.name, index: idx },
+          tableContext
+        );
+        if (typeof created === "string") statements.push(created);
+        else statements.push(...created);
+      }
     }
 
     for (const fk of table.foreignKeys) {
@@ -1040,9 +1139,17 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     return name || derivedMigrationName(`${tableName}_pkey`);
   }
 
-  generateAddColumn(op: AddColumnOperation, context: DDLContext): string {
+  generateAddColumn(
+    op: AddColumnOperation,
+    context: DDLContext
+  ): string | readonly string[] {
     const colDef = this.generateColumnDef(op.column, context);
-    return `ALTER TABLE ${pgQualify(this, op.tableName)} ADD COLUMN ${colDef}`;
+    const addSql = `ALTER TABLE ${pgQualify(this, op.tableName)} ADD COLUMN ${colDef}`;
+    if (!op.column.generated) return addSql;
+    return [
+      addSql,
+      `COMMENT ON COLUMN ${pgQualify(this, op.tableName)}.${this.escapeIdentifier(op.column.name)} IS ${this.escapeValue(formatGeneratedColumnMarker(op.column.generated))}`,
+    ];
   }
 
   generateDropColumn(op: DropColumnOperation, _context: DDLContext): string {
@@ -1070,6 +1177,126 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     const table = pgQualify(this, tableName);
     const col = this.escapeIdentifier(columnName);
     const alter = `ALTER TABLE ${table} ALTER COLUMN ${col}`;
+
+    const generatedChanged =
+      Boolean(from.generated) !== Boolean(to.generated) ||
+      (from.generated !== undefined &&
+        to.generated !== undefined &&
+        (from.generated.stored !== to.generated.stored ||
+          from.generated.hash !== to.generated.hash));
+    if (generatedChanged) {
+      if (from.generated?.stored && !to.generated) {
+        // PostgreSQL 13+ supports DROP EXPRESSION in place for STORED columns,
+        // preserving existing column data and dependent indexes. VIRTUAL columns
+        // (PG 18+) do not support DROP EXPRESSION and take the DROP + ADD path.
+        statements.push(
+          `${alter} DROP EXPRESSION`,
+          `COMMENT ON COLUMN ${table}.${col} IS NULL`
+        );
+      } else {
+        const snapshotBefore = this.schemaAtOperation(context);
+        const currentTable = snapshotBefore?.tables.find(
+          (t) => t.name === tableName
+        );
+        let activeIndexes = currentTable?.indexes ?? [];
+        let activeUniques = currentTable?.uniqueConstraints ?? [];
+        for (const prior of context.precedingOperations ?? []) {
+          if (prior.type === "dropIndex" && prior.tableName === tableName) {
+            activeIndexes = activeIndexes.filter(
+              (idx) => idx.name !== prior.indexName
+            );
+          } else if (
+            prior.type === "createIndex" &&
+            prior.tableName === tableName
+          ) {
+            activeIndexes = [...activeIndexes, prior.index];
+          } else if (
+            prior.type === "dropUniqueConstraint" &&
+            prior.tableName === tableName
+          ) {
+            activeUniques = activeUniques.filter(
+              (uq) => uq.name !== prior.constraintName
+            );
+          } else if (
+            prior.type === "addUniqueConstraint" &&
+            prior.tableName === tableName
+          ) {
+            activeUniques = [...activeUniques, prior.constraint];
+          }
+        }
+        const handledIndexes = new Set(
+          (context.followingOperations ?? []).flatMap((next) =>
+            next.type === "dropIndex" && next.tableName === tableName
+              ? [next.indexName]
+              : next.type === "createIndex" && next.tableName === tableName
+                ? [next.index.name]
+                : []
+          )
+        );
+        const handledUniques = new Set(
+          (context.followingOperations ?? []).flatMap((next) =>
+            next.type === "dropUniqueConstraint" && next.tableName === tableName
+              ? [next.constraintName]
+              : next.type === "addUniqueConstraint" &&
+                  next.tableName === tableName
+                ? [next.constraint.name]
+                : []
+          )
+        );
+        const survivingIndexes = activeIndexes.filter(
+          (idx) =>
+            idx.columns.includes(columnName) && !handledIndexes.has(idx.name)
+        );
+        const survivingUniques = activeUniques.filter(
+          (uq) =>
+            uq.columns.includes(columnName) && !handledUniques.has(uq.name)
+        );
+        statements.push(`ALTER TABLE ${table} DROP COLUMN ${col}`);
+        const added = this.generateAddColumn(
+          { type: "addColumn", tableName, column: to },
+          context
+        );
+        if (typeof added === "string") statements.push(added);
+        else statements.push(...added);
+        const postAlterContext: DDLContext =
+          snapshotBefore !== undefined
+            ? {
+                ...context,
+                currentSchema: {
+                  ...snapshotBefore,
+                  tables: snapshotBefore.tables.map((t) =>
+                    t.name === tableName
+                      ? {
+                          ...t,
+                          columns: t.columns.map((c) =>
+                            c.name === columnName ? to : c
+                          ),
+                        }
+                      : t
+                  ),
+                },
+                precedingOperations: undefined,
+              }
+            : context;
+        for (const uq of survivingUniques) {
+          statements.push(
+            this.generateAddUniqueConstraint(
+              { type: "addUniqueConstraint", tableName, constraint: uq },
+              postAlterContext
+            )
+          );
+        }
+        for (const idx of survivingIndexes) {
+          const recreated = this.generateCreateIndex(
+            { type: "createIndex", tableName, index: idx },
+            postAlterContext
+          );
+          if (typeof recreated === "string") statements.push(recreated);
+          else statements.push(...recreated);
+        }
+        return statements;
+      }
+    }
 
     const conversion = decimalConversionRequired(from, to);
     let decimalConstraint: string | undefined;
@@ -1253,6 +1480,53 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   ): string | string[] {
     const { tableName, index } = op;
     if (index.raw) return pgRawIndexStatements(this, tableName, index);
+    if (index.type === "vector") {
+      const vec = index.vector ?? { method: "hnsw", metric: "cosine" };
+      const opPrefix = vec.storage === "halfvec" ? "halfvec" : "vector";
+      const opclass = `${opPrefix}_${vec.metric}_ops`;
+      const withParts: string[] = [];
+      if (vec.method === "hnsw") {
+        if (vec.m !== undefined) withParts.push(`m = ${vec.m}`);
+        if (vec.efConstruction !== undefined)
+          withParts.push(`ef_construction = ${vec.efConstruction}`);
+      } else if (vec.lists !== undefined) {
+        withParts.push(`lists = ${vec.lists}`);
+      }
+      const withClause =
+        withParts.length > 0 ? ` WITH (${withParts.join(", ")})` : "";
+      const where = index.where ? ` WHERE ${index.where}` : "";
+      const concurrently = context.lowLock === "add" ? " CONCURRENTLY" : "";
+      const column = this.escapeIdentifier(index.columns[0]!);
+      return `CREATE INDEX${concurrently} ${this.escapeIdentifier(index.name)} ON ${pgQualify(this, tableName)} USING ${vec.method} (${column} ${opclass})${withClause}${where}`;
+    }
+    if (index.type === "fulltext") {
+      const targetTable = this.schemaAtOperation(context)?.tables.find(
+        (t) => t.name === tableName
+      );
+      const colTypes = new Map(
+        (targetTable?.columns ?? []).map((c) => [c.name, c.type.toLowerCase()])
+      );
+      const columnIsTsvector = index.columns.map(
+        (c) => colTypes.get(c) === "tsvector"
+      );
+      let sqlStmt = this.fulltextEngine.migration.createIndex({
+        tableRef: pgQualify(this, tableName),
+        indexName: index.name,
+        columns: index.columns,
+        columnIsTsvector,
+        language: index.language,
+        where: index.where,
+        quoteIdentifier: (id) => this.escapeIdentifier(id),
+        escapeValue: (val) => this.escapeValue(val),
+      });
+      if (context.lowLock === "add") {
+        sqlStmt = sqlStmt.replace(
+          CREATE_INDEX_PREFIX_RE,
+          "CREATE INDEX CONCURRENTLY"
+        );
+      }
+      return sqlStmt;
+    }
     const physicalType = index.type === "spatial" ? "gist" : index.type;
     this.validateIndexType(physicalType, index.name);
 

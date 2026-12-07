@@ -212,12 +212,23 @@ export interface TableDef {
   junction?: true | undefined;
 }
 
+export interface GeneratedColumnDef {
+  /** Rendered SQL expression with physical column names (present in desired/stored snapshots). */
+  readonly expression?: string | undefined;
+  /** `true` = `STORED`, `false` = `VIRTUAL`. */
+  readonly stored: boolean;
+  /** Content hash of `(stored, expression)` carried by catalog markers. */
+  readonly hash: string;
+}
+
 export interface ColumnDef {
   name: string;
   type: string; // Normalized type (e.g., "varchar(255)", "integer", "boolean")
   nullable: boolean;
   default?: string | undefined; // SQL expression for default value
   autoIncrement?: boolean | undefined;
+  /** Generated column declaration (`GENERATED ALWAYS AS (...) STORED|VIRTUAL`). */
+  generated?: GeneratedColumnDef | undefined;
   /**
    * The declared fixed-decimal domain this column stores, when it stores one.
    *
@@ -268,12 +279,34 @@ export interface PrimaryKeyDef {
   withoutRowid?: true | undefined;
 }
 
+export interface VectorIndexDef {
+  readonly method: "hnsw" | "ivfflat";
+  readonly metric: "cosine" | "l2" | "ip";
+  readonly m?: number | undefined;
+  readonly efConstruction?: number | undefined;
+  readonly lists?: number | undefined;
+  /** Physical pgvector opclass family; omitted for default `vector`, `"halfvec"` for `halfvec`. */
+  readonly storage?: "halfvec" | undefined;
+}
+
 export interface IndexDef {
   name: string;
   columns: string[];
   unique: boolean;
-  type?: "btree" | "hash" | "gin" | "gist" | "fulltext" | "spatial" | undefined;
+  type?:
+    | "btree"
+    | "hash"
+    | "gin"
+    | "gist"
+    | "fulltext"
+    | "spatial"
+    | "vector"
+    | undefined;
   where?: string | undefined; // For partial indexes
+  /** Vector ANN index configuration when `type === "vector"`. */
+  vector?: VectorIndexDef | undefined;
+  /** Text search language/config when `type === "fulltext"`. */
+  language?: string | undefined;
   /**
    * An index in the database's own language (`Model.rawIndex`). `columns` are
    * the columns its template names, in the order they first appear, and it is
@@ -287,6 +320,7 @@ export interface IndexDef {
 export interface RawIndexDef {
   readonly hash: string;
   readonly template?: string | undefined;
+  readonly requires?: readonly string[] | undefined;
 }
 
 export interface ForeignKeyDef {

@@ -94,6 +94,7 @@ const MIGRATION_CORE_PROVIDER_EXCEPTIONS = new Map([
     "tests/unit/migrations/sqlite-migration-capability.core.test.ts",
     "in-memory-sqlite",
   ],
+  ["tests/unit/migrations/sqlite-fts5.core.test.ts", "in-memory-sqlite"],
   [
     "tests/unit/migrations/push-polymorphic-stored-values.core.test.ts",
     "in-memory-sqlite",
@@ -115,6 +116,11 @@ const MIGRATION_CORE_PROVIDER_EXCEPTIONS = new Map([
   // lazily, and admission reads their configured hosts before any I/O.
   [
     "tests/unit/migrations/postgres-pooler-hosts-drivers.core.test.ts",
+    "no-database",
+  ],
+  // Lazy client/driver construction only (no live DB I/O).
+  [
+    "tests/unit/migrations/search-review-regressions.core.test.ts",
     "no-database",
   ],
   // The libSQL driver connects lazily; binding and admission run before it.

@@ -6,7 +6,11 @@ import { physicalConnectionQueue } from "../connection-scope";
  * Supports optional pgvector and PostGIS extensions.
  */
 
-import type { DatabaseAdapter } from "@adapters/database-adapter";
+import type {
+  DatabaseAdapter,
+  PgVectorOptions,
+} from "@adapters/database-adapter";
+import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -68,8 +72,9 @@ export interface PGliteDriverOptions {
   client?: PGlite;
   dataDir?: string;
   options?: PGliteOptions;
-  pgvector?: boolean;
+  pgvector?: boolean | PgVectorOptions;
   postgis?: boolean;
+  fulltext?: PostgresFulltextEngine;
   /** Each relation filter body a statement repeats is stated once (default `true`); `false` keeps every body inline. */
   sharedRelationBodies?: boolean;
   /** The most relations (`FROM` items) one statement may reference: past it, a statement repeating recursive filters states them as key sets, which some plans pay for. Set 256 for PlanetScale Neki, which refuses more. Absent: unbounded. Only where relation bodies are shared. */
@@ -86,6 +91,7 @@ const PGLITE_CONFIG_KEYS: Record<keyof PGliteDriverOptions, true> = {
   options: true,
   pgvector: true,
   postgis: true,
+  fulltext: true,
   sharedRelationBodies: true,
   relationsPerStatement: true,
   namespace: true,
@@ -446,6 +452,7 @@ export function createClient<S extends Schema, C extends DriverConfig<S>>(
     options,
     pgvector,
     postgis,
+    fulltext: config.fulltext,
     sharedRelationBodies: config.sharedRelationBodies,
     relationsPerStatement: config.relationsPerStatement,
     namespace,

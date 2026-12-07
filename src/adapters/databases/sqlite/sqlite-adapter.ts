@@ -25,6 +25,8 @@ import {
 import { sqliteConstraintIdentities } from "../../constraint-identity";
 import {
   type DatabaseAdapter,
+  type FulltextMatchContext,
+  type FulltextSql,
   type GeoPointSql,
   installGeoPointSql,
   type TextMatch,
@@ -76,6 +78,11 @@ import {
   pipeConcat,
   stringifyJson,
 } from "../../shared/standard-sql";
+import {
+  defaultSqliteFts5IndexName,
+  formatSqliteFts5Query,
+  sqliteFts5TableName,
+} from "./storage/fts5";
 import { SQLITE_BINARY64_FORMAT } from "./storage/json-number";
 
 const quoteIdent = createIdentifierQuoter('"');
@@ -514,6 +521,7 @@ const SQLITE_EXPRESSIONS = {
     bigint: "INTEGER",
     boolean: "INTEGER",
     numeric: "NUMERIC",
+    float: "REAL",
   }),
 
   blobToHex: (expr: Sql): Sql => sql`lower(hex(${expr}))`,
@@ -1140,6 +1148,57 @@ export class SQLiteAdapter implements DatabaseAdapter {
   lastInsertId = SQLITE_LAST_INSERT_ID;
 
   vector = { ...unsupportedVector };
+
+  fulltext: FulltextSql = {
+    engineId: "sqlite-fts5",
+    requiresBaseTableCtid: true,
+    match(ctx: FulltextMatchContext): Sql {
+      if (ctx.isView) {
+        throw new UnsupportedOperationError(
+          `SQLite FTS5 full-text search is not supported on views ("${ctx.tableName}").`
+        );
+      }
+      const ftsQuery = formatSqliteFts5Query(ctx.query, ctx.mode);
+      if (ftsQuery === undefined) return sql`(1 = 0)`;
+      const indexName =
+        ctx.indexName ??
+        defaultSqliteFts5IndexName(
+          ctx.tableName,
+          ctx.columns.map((c) => c.fieldName)
+        );
+      const ftsTable = sql.raw(quoteIdent(sqliteFts5TableName(indexName)));
+      const alias = sql.raw(quoteIdent(ctx.tableAlias));
+      return sql`(${alias}."rowid" IN (SELECT "rowid" FROM ${ftsTable} WHERE ${ftsTable} MATCH ${ftsQuery}))`;
+    },
+    score(ctx: FulltextMatchContext) {
+      if (ctx.isView) {
+        throw new UnsupportedOperationError(
+          `SQLite FTS5 full-text relevance is not supported on views ("${ctx.tableName}").`
+        );
+      }
+      const ftsQuery = formatSqliteFts5Query(ctx.query, ctx.mode);
+      if (ftsQuery === undefined) {
+        return {
+          expr: sql`0.0`,
+          direction: "desc" as const,
+          match: sql`(1 = 0)`,
+        };
+      }
+      const indexName =
+        ctx.indexName ??
+        defaultSqliteFts5IndexName(
+          ctx.tableName,
+          ctx.columns.map((c) => c.fieldName)
+        );
+      const ftsTable = sql.raw(quoteIdent(sqliteFts5TableName(indexName)));
+      const alias = sql.raw(quoteIdent(ctx.tableAlias));
+      return {
+        expr: sql`COALESCE((SELECT (-bm25(${ftsTable})) FROM ${ftsTable} WHERE ${ftsTable} MATCH ${ftsQuery} AND ${ftsTable}."rowid" = ${alias}."rowid"), 0.0)`,
+        direction: "desc" as const,
+        match: sql`(${alias}."rowid" IN (SELECT "rowid" FROM ${ftsTable} WHERE ${ftsTable} MATCH ${ftsQuery}))`,
+      };
+    },
+  };
 
   readonly geoPoint: GeoPointSql;
 

@@ -193,6 +193,124 @@ export function isGeneratorDefault(value: unknown): boolean {
  * This is the single generic that flows through the scalar class.
  */
 
+/**
+ * How a scalar is omitted from query results:
+ * - `"always"` (Layer 1, hard): never leaves the database — excluded from
+ *   `select`, `omit`, `aggregate`, and default projections.
+ * - `"default"` (Layer 2, soft): excluded from default projections, but
+ *   selectable via explicit `select: { f: true }` or `omit: { f: false }`.
+ */
+export type OmitMode = "always" | "default";
+
+export interface DialectGeneratedExpression {
+  readonly pg?: string | undefined;
+  readonly mysql?: string | undefined;
+  readonly sqlite?: string | undefined;
+}
+
+export type GeneratedExpressionInput = string | DialectGeneratedExpression;
+
+export interface GeneratedOptions {
+  readonly stored?: boolean | undefined;
+}
+
+export interface GeneratedColumnSpec {
+  readonly expression: GeneratedExpressionInput;
+  readonly stored: boolean;
+}
+
+const GENERATED_DIALECT_KEYS = new Set(["pg", "mysql", "sqlite"]);
+
+function normalizeGeneratedSpec(
+  expression: GeneratedExpressionInput,
+  options?: GeneratedOptions
+): GeneratedColumnSpec {
+  if (typeof expression === "string") {
+    if (expression.trim().length === 0) {
+      refuseBuilder(
+        "scalar",
+        "generated",
+        "generated() expression must be a non-empty SQL expression"
+      );
+    }
+  } else if (
+    expression !== null &&
+    typeof expression === "object" &&
+    !Array.isArray(expression)
+  ) {
+    const entries = Object.entries(expression);
+    let hasOne = false;
+    for (const [key, value] of entries) {
+      if (!GENERATED_DIALECT_KEYS.has(key)) {
+        refuseBuilder(
+          "scalar",
+          "generated",
+          `Unknown generated() dialect key "${key}"; expected "pg", "mysql", or "sqlite"`
+        );
+      }
+      if (value !== undefined) {
+        if (typeof value !== "string" || value.trim().length === 0) {
+          refuseBuilder(
+            "scalar",
+            "generated",
+            `generated() expression for "${key}" must be a non-empty string`
+          );
+        }
+        hasOne = true;
+      }
+    }
+    if (!hasOne) {
+      refuseBuilder(
+        "scalar",
+        "generated",
+        "generated() requires at least one non-empty dialect expression"
+      );
+    }
+  } else {
+    refuseBuilder(
+      "scalar",
+      "generated",
+      "generated() requires a SQL expression string or dialect map"
+    );
+  }
+  if (options !== undefined) {
+    if (
+      options === null ||
+      typeof options !== "object" ||
+      Array.isArray(options)
+    ) {
+      refuseBuilder(
+        "scalar",
+        "generated",
+        "generated() options must be an object"
+      );
+    }
+    for (const key of Object.keys(options)) {
+      if (key !== "stored") {
+        refuseBuilder(
+          "scalar",
+          "generated",
+          `Unknown generated() option "${key}"; expected "stored"`
+        );
+      }
+    }
+    if (options.stored !== undefined && typeof options.stored !== "boolean") {
+      refuseBuilder(
+        "scalar",
+        "generated",
+        'generated() "stored" must be a boolean'
+      );
+    }
+  }
+  return {
+    expression:
+      typeof expression === "string"
+        ? expression
+        : Object.freeze({ ...expression }),
+    stored: options?.stored ?? true,
+  };
+}
+
 export interface ScalarState<T extends ScalarType = ScalarType> {
   type: T;
   nullable: boolean;
@@ -225,6 +343,17 @@ export interface ScalarState<T extends ScalarType = ScalarType> {
   dimension?: number | undefined;
   /** Custom enum type name in the database (set via .name() on enum scalars) */
   enumName?: string | undefined;
+  /** Schema-level omission mode declared via `.omit("always" | "default")`. */
+  omit?: OmitMode | undefined;
+  /** Database-generated column marker/spec (set via `.generated(...)`). */
+  generated?: boolean | GeneratedColumnSpec | undefined;
+}
+
+export interface GeneratedStateUpdate {
+  readonly generated: true;
+  readonly hasDefault: false;
+  readonly default: undefined;
+  readonly optional: true;
 }
 
 // =============================================================================
@@ -420,22 +549,62 @@ abstract class ScalarChain {
   }
   abstract rebase(state: ScalarState): VibSchema;
   nullable() {
+    const generated = Boolean(this.state.generated);
     return next(
       this,
       {
         nullable: true,
-        hasDefault: true,
-        default: nullableDefault(this.state),
+        hasDefault: !generated,
+        default: generated ? undefined : nullableDefault(this.state),
         optional: true,
       },
       true
     );
   }
   default(value: unknown) {
+    if (this.state.generated) {
+      refuseBuilder(
+        "scalar",
+        "default",
+        "A generated column cannot declare a default value"
+      );
+    }
     return next(this, { hasDefault: true, default: value, optional: true });
   }
   map(columnName: string) {
     return next(this, { columnName });
+  }
+  omit(mode: OmitMode) {
+    if (mode !== "always" && mode !== "default") {
+      refuseBuilder("scalar", "omit", 'omit() requires "always" or "default"');
+    }
+    return next(this, { omit: mode });
+  }
+  generated(expression: GeneratedExpressionInput, options?: GeneratedOptions) {
+    if (
+      this.state.autoGenerate !== undefined ||
+      (this.state.hasDefault &&
+        !(this.state.nullable && this.state.default === null))
+    ) {
+      refuseBuilder(
+        "scalar",
+        "generated",
+        "A generated column cannot also declare a default or generator"
+      );
+    }
+    if (this.state.isId) {
+      refuseBuilder(
+        "scalar",
+        "generated",
+        "A generated column cannot be a primary key"
+      );
+    }
+    return next(this, {
+      generated: normalizeGeneratedSpec(expression, options),
+      hasDefault: false,
+      default: undefined,
+      optional: true,
+    });
   }
   get ["~"]() {
     return (this.#internal ??= {
@@ -487,6 +656,11 @@ export declare abstract class UntypedScalarChain extends TypedScalarChain {
   array(): unknown;
   default(value: unknown): unknown;
   map(columnName: string): unknown;
+  omit(mode: OmitMode): unknown;
+  generated(
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ): unknown;
 }
 export const untypedListScalarChain =
   ListScalarChain as unknown as abstract new <State>(

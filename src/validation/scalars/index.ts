@@ -157,6 +157,7 @@ export const getScalarsSchemas = <Source extends AnyModel>(
     const state = scalars[scalar]!["~"].state;
     builders[scalar] = () => {
       const schemas = getScalarSchemas(state, derived?.get(scalar));
+      if (state.generated) return readOnly(schemas);
       if (state.autoGenerate?.kind === "now") return insertOnly(schemas);
       if (state.autoGenerate?.kind === "updatedAt" && !state.array)
         return updatesAt(schemas, state.type);
@@ -190,6 +191,17 @@ const insertOnly = <T extends object>(schemas: T): T =>
   Object.defineProperty(schemas, "update", {
     value: undefined,
     enumerable: true,
+  });
+
+/**
+ * A `.generated()` column is READ-ONLY: the database computes it, so both
+ * `create` and `update` are `undefined`. `fromObject` omits both keys and
+ * refuses any write payload naming the field as `Unknown key`.
+ */
+const readOnly = <T extends object>(schemas: T): T =>
+  Object.defineProperties(schemas, {
+    create: { value: undefined, enumerable: true },
+    update: { value: undefined, enumerable: true },
   });
 
 type DefaultedUpdate<Input, Output> = VibSchema<Input | undefined, Output> & {
@@ -282,23 +294,32 @@ const updatesAt = <
  * `tests/types/operation-schemas/updated-at.core.types.ts`.
  */
 type UpdateAdmission<Schemas, State> = State extends {
-  readonly autoGenerate: { readonly kind: "now" };
+  readonly generated: true;
 }
-  ? Omit<Schemas, "update"> & { readonly update: undefined }
-  : State extends { readonly array: true }
-    ? Schemas
-    : State extends {
-          readonly autoGenerate: { readonly kind: "updatedAt" };
-        }
-      ? Schemas extends {
-          readonly base: infer Base;
-          readonly create: infer Create;
-          readonly update: { readonly [inferred]: [infer Input, infer Output] };
-          readonly filter: infer Filter;
-        }
-        ? UpdatedAtSchemas<Base, Create, Input, Output, Filter>
-        : Schemas
-      : Schemas;
+  ? Omit<Schemas, "create" | "update"> & {
+      readonly create: undefined;
+      readonly update: undefined;
+    }
+  : State extends {
+        readonly autoGenerate: { readonly kind: "now" };
+      }
+    ? Omit<Schemas, "update"> & { readonly update: undefined }
+    : State extends { readonly array: true }
+      ? Schemas
+      : State extends {
+            readonly autoGenerate: { readonly kind: "updatedAt" };
+          }
+        ? Schemas extends {
+            readonly base: infer Base;
+            readonly create: infer Create;
+            readonly update: {
+              readonly [inferred]: [infer Input, infer Output];
+            };
+            readonly filter: infer Filter;
+          }
+          ? UpdatedAtSchemas<Base, Create, Input, Output, Filter>
+          : Schemas
+        : Schemas;
 
 export type GetScalarsSchemas<Source extends AnyModel> = {
   [F in keyof Source["~"]["state"]["scalars"]]: UpdateAdmission<

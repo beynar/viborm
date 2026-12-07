@@ -5,8 +5,12 @@ import type { ComputeInput, ComputeOutput } from "@validation/types";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
+  type GeneratedStateUpdate,
   INCREMENT_STATE,
   keyedScalarChain,
+  type OmitMode,
   rebaseOpts,
   type ScalarState,
   type UpdateState,
@@ -148,6 +152,15 @@ export class IntScalar<
         readonly columnName: string;
       }
     >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => IntScalar<Omit<State, "omit"> & { readonly omit: M }>;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => IntScalar<
+    Omit<State, keyof GeneratedStateUpdate> & GeneratedStateUpdate
   >;
   declare readonly ["~"]: {
     state: State;

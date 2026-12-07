@@ -93,6 +93,7 @@ describe("scalar schema interning", () => {
       expect(updateSpy).not.toHaveBeenCalled();
 
       expect(value.create).toBeDefined();
+      if (!value.create) throw new Error("Expected a create schema");
       expect(customValidation).not.toHaveBeenCalled();
       expect(parse(value.create, "first")).toMatchObject({ value: "first" });
       expect(customValidation).toHaveBeenCalledOnce();

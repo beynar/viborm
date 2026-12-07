@@ -170,6 +170,10 @@ export interface PreparedOperation {
   prepareSingle(
     attribution?: QueryExecutionContext
   ): PreparedBatchOperation<unknown> | undefined;
+  decodeRead(
+    rows: readonly Record<string, unknown>[],
+    attribution?: QueryExecutionContext
+  ): unknown;
 }
 
 /** A class, not a closure: one is made per call, and its methods are made once. */
@@ -349,6 +353,20 @@ class PreparedCommand implements PreparedOperation {
     const context = this.#context(true, attribution);
     context.pubPrep(value, this.#missing);
     return context.preparedBatch();
+  }
+
+  decodeRead(
+    rows: readonly Record<string, unknown>[],
+    attribution?: QueryExecutionContext
+  ): unknown {
+    this.args;
+    const value = this.#read();
+    if (!value) return undefined;
+    return this.#context(true, attribution).decodeRead(
+      value,
+      this.#missing,
+      rows
+    );
   }
 
   async prepareBatch(

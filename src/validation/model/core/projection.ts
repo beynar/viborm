@@ -24,27 +24,89 @@
  * models would disagree about which payloads are valid.
  */
 
-import type { AnyModel } from "@schema/model";
+import type { AnyModel, ModelState } from "@schema/model";
 import type { StringKeyOf } from "@schema/model/helper";
 import type { Cardinality } from "@schema/relation/static-membership";
 import { viewFacts } from "@schema/view/facts";
 
 type ModelStateOf<M extends AnyModel> = M["~"]["state"];
 
-/**
- * The keys a model's `.omit()` hides for good. `undefined` (the common case,
- * no `.omit()` at all) contributes nothing.
- */
-export type ModelOmittedKeys<M extends AnyModel> =
-  ModelStateOf<M>["omit"] extends Record<string, true>
-    ? StringKeyOf<ModelStateOf<M>["omit"]>
+/** Scalars that declared `.omit("always")` on the scalar itself. */
+export type ScalarAlwaysOmittedKeys<Scalars> = 0 extends 1 & Scalars
+  ? never
+  : {
+      [K in keyof Scalars]: Scalars[K] extends {
+        readonly "~": { readonly state: { readonly omit: "always" } };
+      }
+        ? K & string
+        : never;
+    }[keyof Scalars];
+
+/** Scalars that declared `.omit("default")` on the scalar itself. */
+export type ScalarDefaultOmittedKeys<Scalars> = 0 extends 1 & Scalars
+  ? never
+  : {
+      [K in keyof Scalars]: Scalars[K] extends {
+        readonly "~": { readonly state: { readonly omit: "default" } };
+      }
+        ? K & string
+        : never;
+    }[keyof Scalars];
+
+/** Model `.omit()` keys flagged `true` or `"always"` (Layer 1 hard exclusion). */
+export type ModelAlwaysOmittedKeys<O> =
+  O extends Record<string, unknown>
+    ? {
+        [K in keyof O]: O[K] extends true | "always" ? K & string : never;
+      }[keyof O]
     : never;
+
+/** Model `.omit()` keys flagged `"default"` (Layer 2 soft schema default). */
+export type ModelDefaultOmittedKeys<O> =
+  O extends Record<string, unknown>
+    ? {
+        [K in keyof O]: O[K] extends "default" ? K & string : never;
+      }[keyof O]
+    : never;
+
+/** Layer 1 hard-omitted keys from a model state (model or scalar `"always"` / `true`). */
+export type StateAlwaysOmittedKeys<S extends ModelState> =
+  | ModelAlwaysOmittedKeys<S["omit"]>
+  | ScalarAlwaysOmittedKeys<S["scalars"]>;
+
+/** Layer 2 soft-default-omitted keys from a model state (excluding any Layer 1 keys). */
+export type StateDefaultOmittedKeys<S extends ModelState> =
+  | ModelDefaultOmittedKeys<S["omit"]>
+  | ScalarDefaultOmittedKeys<S["scalars"]> extends infer D
+  ? [D] extends [never]
+    ? never
+    : Exclude<D & string, StateAlwaysOmittedKeys<S>>
+  : never;
+
+/** Layer 2 schema default-omit record for a model state, or `undefined` when none. */
+export type StateDefaultOmit<S extends ModelState> =
+  StateDefaultOmittedKeys<S> extends infer D
+    ? [D] extends [never]
+      ? undefined
+      : { readonly [K in D & string]: true }
+    : undefined;
+
+/**
+ * The keys a model hides for good (Layer 1: `model.omit({ f: true | "always" })`
+ * or `scalar.omit("always")`).
+ */
+export type ModelOmittedKeys<M extends AnyModel> = StateAlwaysOmittedKeys<
+  ModelStateOf<M>
+>;
 
 /** Every scalar of the model that a query is allowed to project. */
 export type ProjectableScalarKeys<M extends AnyModel> = Exclude<
   StringKeyOf<ModelStateOf<M>["scalars"]>,
   ModelOmittedKeys<M>
 >;
+
+const isHardOmit = (value: unknown): boolean =>
+  value === true || value === "always";
 
 /**
  * Runtime mirror of {@link ProjectableScalarKeys}. Order follows the model's
@@ -58,11 +120,17 @@ export const projectableScalarNames = (model: AnyModel): readonly string[] => {
     const omitted = state.omit;
     const all = Object.keys(state.scalars);
     names = Object.freeze(
-      omitted
-        ? all.filter(
-            (name) => !Object.hasOwn(omitted, name) || omitted[name] !== true
-          )
-        : all
+      all.filter((name) => {
+        if (
+          omitted &&
+          Object.hasOwn(omitted, name) &&
+          isHardOmit(omitted[name])
+        )
+          return false;
+        const scalar = state.scalars[name];
+        if (scalar?.["~"].state.omit === "always") return false;
+        return true;
+      })
     );
     projectable.set(state, names);
   }
@@ -70,6 +138,46 @@ export const projectableScalarNames = (model: AnyModel): readonly string[] => {
 };
 /** The names, once per model state: a default projection reads them per call. */
 const projectable = new WeakMap<object, readonly string[]>();
+
+/**
+ * Runtime mirror of {@link StateDefaultOmit}: scalars hidden by default via
+ * `scalar.omit("default")` or `model.omit({ f: "default" })` (Layer 2 soft
+ * default), or `undefined` when the model declares none.
+ */
+export const schemaDefaultOmit = (
+  model: AnyModel
+): Record<string, true> | undefined => {
+  const state = model["~"].state;
+  if (schemaDefaultOmitCache.has(state))
+    return schemaDefaultOmitCache.get(state);
+  const omitted = state.omit;
+  let result: Record<string, true> | undefined;
+  for (const name of projectableScalarNames(model)) {
+    const modelMode =
+      omitted && Object.hasOwn(omitted, name) ? omitted[name] : undefined;
+    const scalarMode = state.scalars[name]?.["~"].state.omit;
+    if (modelMode === "default" || scalarMode === "default") {
+      (result ??= {})[name] = true;
+    }
+  }
+  const frozen = result ? Object.freeze(result) : undefined;
+  schemaDefaultOmitCache.set(state, frozen);
+  return frozen;
+};
+const schemaDefaultOmitCache = new WeakMap<
+  object,
+  Record<string, true> | undefined
+>();
+
+/** Whether any model in `schema` declares a Layer 2 `"default"` omission. */
+export const schemaHasDefaultOmit = (
+  schema: Record<string, AnyModel>
+): boolean => {
+  for (const model of Object.values(schema)) {
+    if (schemaDefaultOmit(model) !== undefined) return true;
+  }
+  return false;
+};
 
 /** The keys of a selection its value does not switch off. */
 type AskedKeys<Selection> = {

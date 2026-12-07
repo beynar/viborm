@@ -43,6 +43,7 @@ import {
   decimalListOrderByRefusalSchema,
   isOrderableScalarState,
   type OrderableScalarKeys,
+  refuseRankOrderBy,
   type SortOrderSchema,
   sortOrderSchema,
 } from "../core/orderby";
@@ -167,7 +168,7 @@ const baseQueryEntries = <M extends AnyModel, F extends ScalarSchemas<M>>(
   core: CoreSchemas<M, F>
 ) => ({
   where: lazyRef(() => core.where),
-  orderBy: lazyRef(() => termOrList(core.orderBy)),
+  orderBy: lazyRef(() => refuseRankOrderBy(termOrList(core.orderBy))),
   cursor: lazyRef(() => core.whereUnique),
   take: paginationTake(),
   skip: paginationSkip(),

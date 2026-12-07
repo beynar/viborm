@@ -12,6 +12,10 @@ import {
   createDefaultState,
   type DefaultValue,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
+  type GeneratedStateUpdate,
+  type OmitMode,
   refuseBuilder,
   type ScalarState,
   scalarChain,
@@ -69,6 +73,15 @@ export class JsonScalar<
         readonly columnName: string;
       }
     >
+  >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => JsonScalar<Omit<State, "omit"> & { readonly omit: M }>;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => JsonScalar<
+    Omit<State, keyof GeneratedStateUpdate> & GeneratedStateUpdate
   >;
   declare readonly ["~"]: {
     state: State;

@@ -7,6 +7,10 @@ import v from "@validation/primitives/v";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
+  type GeneratedStateUpdate,
+  type OmitMode,
   type ScalarState,
   scalarChain,
   type UpdateState,
@@ -65,6 +69,20 @@ export class BlobScalar<
       }
     >
   >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => BlobScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
+      }
+    >
+  >;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => BlobScalar<UpdateState<State, GeneratedStateUpdate>>;
   declare readonly ["~"]: {
     state: State;
     nativeType: NativeTypeDeclaration | undefined;

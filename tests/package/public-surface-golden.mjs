@@ -631,6 +631,27 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
     ["PostgresClientConfig", "PostgresDriverOptions", "PostgresOptions"],
     ["PostgresDriver"]
   ),
+  "./postgres/tin": surface(["buildTinQuery", "tinFulltext"], [], []),
+  "./postgres/tsvector": surface(
+    ["tsvectorFulltext"],
+    ["TsvectorFulltextOptions"],
+    []
+  ),
+  "./postgres/lakebase": surface(
+    ["lakebaseFulltext"],
+    ["LakebaseFulltextOptions"],
+    []
+  ),
+  "./postgres/pg-textsearch": surface(
+    ["pgTextSearchFulltext"],
+    ["PgTextSearchFulltextOptions"],
+    []
+  ),
+  "./postgres/paradedb": surface(
+    ["paradeDbFulltext"],
+    ["ParadeDbFulltextOptions"],
+    []
+  ),
   "./pglite": surface(
     ["PGliteDriver", "createClient"],
     ["PGliteConfig", "PGliteDriverOptions", "PGliteOptions"],

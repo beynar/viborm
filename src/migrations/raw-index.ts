@@ -14,7 +14,11 @@
 
 import type { Dialect } from "../drivers/types";
 import { MigrationError, VibORMErrorCode } from "../errors";
-import type { RawIndexTemplates } from "../schema/model";
+import type {
+  RawIndexAlternative,
+  RawIndexEntry,
+  RawIndexTemplates,
+} from "../schema/model";
 import { isRecord, isString } from "../validation/value-guards";
 import { canonicalizeJsonText } from "./canonical-json";
 import {
@@ -49,8 +53,128 @@ const SQL_HEADER =
   /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+\{name\}\s+ON\s+\{table\}/i;
 const SURREAL_HEADER =
   /^\s*DEFINE\s+INDEX\s+\{name\}\s+ON\s+(?:TABLE\s+)?\{table\}/i;
+const SQL_USING_AM =
+  /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?\{name\}\s+ON\s+\{table\}\s+USING\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))/i;
+const EXTENSION_REQ =
+  /^([A-Za-z_][A-Za-z0-9_-]*)(?:\s*>=\s*([0-9]+(?:\.[0-9]+)*))?$/;
+const EXTENSION_PROFILE_ENTRY =
+  /^([A-Za-z_][A-Za-z0-9_-]*)(?:@([0-9]+(?:\.[0-9]+)*))?$/;
 /** A word read after the text: it ends the only statement unless a `;` or an open comment came first. */
 const END = "VIBORM_END";
+
+/** A declared PostgreSQL extension requirement (name and optional minimum version). */
+export interface ExtensionRequirement {
+  readonly name: string;
+  readonly minVersion?: string | undefined;
+}
+
+/** Parse `"tin"` or `"vector >= 0.8.0"` into a normalized requirement. */
+export function parseExtensionRequirement(
+  spec: string,
+  context = "Extension requirement"
+): ExtensionRequirement {
+  const trimmed = spec.trim();
+  const match = EXTENSION_REQ.exec(trimmed);
+  if (!match) {
+    throw new MigrationError(
+      `${context} "${spec}" is invalid; expected "<name>" or "<name> >= <version>".`,
+      VibORMErrorCode.INVALID_INPUT,
+      { meta: { extension: spec } }
+    );
+  }
+  const name = match[1]!;
+  const minVersion = match[2];
+  return minVersion === undefined ? { name } : { name, minVersion };
+}
+
+/** Normalize an extension requirement back to its canonical string spelling. */
+export function formatExtensionRequirement(req: ExtensionRequirement): string {
+  return req.minVersion === undefined
+    ? req.name
+    : `${req.name} >= ${req.minVersion}`;
+}
+
+const VERSION_PARTS_RE = /^([0-9]+(?:\.[0-9]+)*)(?:-([A-Za-z0-9._-]+))?/;
+
+/** Compare dotted numeric version strings with optional pre-release suffixes (e.g. "0.8.1-rc1" < "0.8.1"). */
+export function compareExtensionVersions(
+  installed: string,
+  required: string
+): number {
+  const parse = (value: string): { nums: number[]; pre: string } => {
+    const match = VERSION_PARTS_RE.exec(value.trim());
+    return match
+      ? {
+          nums: match[1]!.split(".").map((n) => Number(n)),
+          pre: match[2] ?? "",
+        }
+      : { nums: [], pre: "" };
+  };
+  const a = parse(installed);
+  const b = parse(required);
+  const len = Math.max(a.nums.length, b.nums.length);
+  for (let i = 0; i < len; i++) {
+    const av = a.nums[i] ?? 0;
+    const bv = b.nums[i] ?? 0;
+    if (av !== bv) return av < bv ? -1 : 1;
+  }
+  if (a.pre === b.pre) return 0;
+  if (a.pre === "") return 1;
+  if (b.pre === "") return -1;
+  return a.pre < b.pre ? -1 : 1;
+}
+
+/** Whether `installed` (name → version, or `"*"` for unversioned profile) satisfies `req`. */
+export function isExtensionSatisfied(
+  req: ExtensionRequirement,
+  installed: ReadonlyMap<string, string>
+): boolean {
+  const version = installed.get(req.name);
+  if (version === undefined) return false;
+  if (req.minVersion === undefined || version === "*") return true;
+  return compareExtensionVersions(version, req.minVersion) >= 0;
+}
+
+/**
+ * Parse an explicit offline `extensions` profile (e.g. `["tin", "vector@0.8.0"]`)
+ * into the same `name -> version` map used by live `push()`.
+ */
+export function parseExtensionProfile(
+  entries: readonly string[]
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  for (const raw of entries) {
+    const trimmed = raw.trim();
+    const match = EXTENSION_PROFILE_ENTRY.exec(trimmed);
+    if (!match) {
+      throw new MigrationError(
+        `Invalid extension profile entry "${raw}"; expected "<name>" or "<name>@<version>".`,
+        VibORMErrorCode.INVALID_INPUT,
+        { meta: { extension: raw } }
+      );
+    }
+    const name = match[1]!;
+    const version = match[2] ?? "*";
+    if (map.has(name)) {
+      throw new MigrationError(
+        `Extension profile repeats "${name}".`,
+        VibORMErrorCode.INVALID_INPUT,
+        { meta: { extension: name } }
+      );
+    }
+    map.set(name, version);
+  }
+  return map;
+}
+
+/** Extract the PostgreSQL index access method from `CREATE [UNIQUE] INDEX {name} ON {table} USING <am>`. */
+export function extractRawIndexAccessMethod(
+  template: string
+): string | undefined {
+  const match = SQL_USING_AM.exec(template);
+  if (!match) return undefined;
+  return (match[1] ?? match[2])?.toLowerCase();
+}
 
 /** The fields a template names, each once, in the order they first appear. */
 export function rawIndexFields(template: string): string[] {
@@ -114,6 +238,86 @@ export function declaredRawIndex(
     unique: false,
     raw: { hash: rawIndexHash(template), template },
   };
+}
+
+/** Normalize an alternative's `requires` list and validate every spec. */
+function normalizeAlternativeRequires(
+  model: string,
+  name: string,
+  requires: RawIndexAlternative["requires"]
+): readonly ExtensionRequirement[] {
+  if (requires === undefined) return [];
+  const specs = Array.isArray(requires) ? requires : [requires];
+  return specs.map((spec) =>
+    parseExtensionRequirement(spec, `Raw index "${model}.${name}" requirement`)
+  );
+}
+
+/**
+ * Resolve a raw index entry (either a single template string or an ordered list
+ * of extension-conditioned alternatives) to its concrete `IndexDef`.
+ */
+export function resolveRawIndexTemplate(
+  model: string,
+  name: string,
+  entry: RawIndexEntry,
+  dialect: Dialect,
+  columnOf: (field: string) => string | undefined,
+  installedExtensions?: ReadonlyMap<string, string>
+): IndexDef {
+  if (typeof entry === "string") {
+    return declaredRawIndex(model, name, entry, dialect, columnOf);
+  }
+  if (!Array.isArray(entry) || entry.length === 0) {
+    throw new MigrationError(
+      `Raw index "${model}.${name}" alternatives must be a non-empty array.`,
+      VibORMErrorCode.INVALID_INPUT,
+      { meta: { model, indexName: name } }
+    );
+  }
+  // Validate every alternative eagerly so an unpicked fallback cannot stay broken.
+  const validated = entry.map((alt) => {
+    const reqs = normalizeAlternativeRequires(model, name, alt.requires);
+    const indexDef = declaredRawIndex(model, name, alt.text, dialect, columnOf);
+    return { reqs, indexDef };
+  });
+  if (installedExtensions === undefined) {
+    throw new MigrationError(
+      `Raw index "${model}.${name}" uses extension-conditioned alternatives, which cannot be resolved offline without an explicit extensions profile (pass generate({ extensions: [...] })).`,
+      VibORMErrorCode.INVALID_INPUT,
+      { meta: { model, indexName: name } }
+    );
+  }
+  for (const candidate of validated) {
+    if (
+      candidate.reqs.every((req) =>
+        isExtensionSatisfied(req, installedExtensions)
+      )
+    ) {
+      if (candidate.reqs.length === 0) return candidate.indexDef;
+      return {
+        ...candidate.indexDef,
+        raw: {
+          ...candidate.indexDef.raw!,
+          requires: candidate.reqs.map(formatExtensionRequirement),
+        },
+      };
+    }
+  }
+  const missing = [
+    ...new Set(
+      validated.flatMap((candidate) =>
+        candidate.reqs
+          .filter((req) => !isExtensionSatisfied(req, installedExtensions))
+          .map(formatExtensionRequirement)
+      )
+    ),
+  ];
+  throw new MigrationError(
+    `Raw index "${model}.${name}" has no matching alternative; missing required extension(s): ${missing.join(", ")}.`,
+    VibORMErrorCode.MIGRATION_INVALID_STATE,
+    { meta: { model, indexName: name, extensions: missing } }
+  );
 }
 
 /** How a driver spells the parts a template leaves to it. */

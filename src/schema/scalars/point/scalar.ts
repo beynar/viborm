@@ -6,6 +6,10 @@ import v from "@validation/primitives/v";
 import {
   createDefaultState,
   type DefaultValueInput,
+  type GeneratedExpressionInput,
+  type GeneratedOptions,
+  type GeneratedStateUpdate,
+  type OmitMode,
   refuseBuilder,
   type ScalarState,
   scalarChain,
@@ -41,6 +45,20 @@ export class PointScalar<
       }
     >
   >;
+  declare readonly omit: <const M extends OmitMode>(
+    mode: M
+  ) => PointScalar<
+    UpdateState<
+      State,
+      {
+        readonly omit: M;
+      }
+    >
+  >;
+  declare readonly generated: (
+    expression: GeneratedExpressionInput,
+    options?: GeneratedOptions
+  ) => PointScalar<UpdateState<State, GeneratedStateUpdate>>;
   declare readonly ["~"]: { state: State; nativeType?: undefined };
 
   protected rebase(state: State) {

@@ -498,6 +498,43 @@ export abstract class MigrationDriver extends RuntimeMigrationDriver {
             (table) => table.name !== operation.tableName
           ),
         };
+      } else if (operation.type === "addColumn") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? { ...table, columns: [...table.columns, operation.column] }
+              : table
+          ),
+        };
+      } else if (operation.type === "dropColumn") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  columns: table.columns.filter(
+                    (col) => col.name !== operation.columnName
+                  ),
+                }
+              : table
+          ),
+        };
+      } else if (operation.type === "alterColumn") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  columns: table.columns.map((col) =>
+                    col.name === operation.columnName ? operation.to : col
+                  ),
+                }
+              : table
+          ),
+        };
       } else if (
         operation.type === "addPrimaryKey" ||
         operation.type === "dropPrimaryKey"

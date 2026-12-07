@@ -28,6 +28,7 @@ import {
   mysqlDecimalListMarker,
   mysqlDecimalStorageKind,
 } from "../../decimal";
+import { formatGeneratedColumnMarker } from "../../generated-column";
 import type {
   AutoViewCascade,
   AutoViewObject,
@@ -784,7 +785,14 @@ export class MySQLMigrationDriver
       columns: table.columns.map((column) =>
         finalizeMySQLColumn(column, keyedColumns.has(column.name))
       ),
-      indexes: [...table.indexes, ...uniquesAsIndexes],
+      indexes: [
+        ...table.indexes.map((index) =>
+          index.type === "fulltext" && index.language !== undefined
+            ? { ...index, language: undefined }
+            : index
+        ),
+        ...uniquesAsIndexes,
+      ],
       uniqueConstraints: [],
     };
     const ordinary = finalized.indexes.filter(
@@ -914,6 +922,19 @@ export class MySQLMigrationDriver
       parts.push(isGeoPoint ? MYSQL_POINT_BASE_TYPE : column.type);
     }
 
+    if (column.generated) {
+      if (!column.generated.expression) {
+        throw new MigrationError(
+          `Generated column "${column.name}" has no SQL expression to emit.`,
+          VibORMErrorCode.MIGRATION_INVALID_STATE,
+          { meta: { column: column.name } }
+        );
+      }
+      parts.push(
+        `GENERATED ALWAYS AS (${column.generated.expression}) ${column.generated.stored ? "STORED" : "VIRTUAL"}`
+      );
+    }
+
     // NOT NULL constraint
     if (!column.nullable) {
       parts.push("NOT NULL");
@@ -925,22 +946,23 @@ export class MySQLMigrationDriver
       parts.push(MYSQL_POINT_SRID_ATTRIBUTE);
     }
 
-    // DEFAULT clause (an auto-increment column has no default to spell).
+    // DEFAULT clause (an auto-increment or generated column has no default to spell).
     // `finalizeMySQLColumn` already spelled a default whose storage class
     // refuses a literal as MySQL's expression default, so every default that
     // reaches here is one MySQL can take.
-    if (column.default !== undefined && !column.autoIncrement) {
+    if (
+      column.default !== undefined &&
+      !column.autoIncrement &&
+      !column.generated
+    ) {
       parts.push(`DEFAULT ${column.default}`);
     }
 
-    // The descriptor marker for a JSON-backed decimal LIST. A scalar needs
-    // none — `DECIMAL(p,s)` spells its own domain — but JSON carries nothing,
-    // so the comment is the only place a list's precision and scale survive
-    // (§6.2). It is emitted from `generateColumnDef`, which is also what
-    // `MODIFY COLUMN` renders, because MODIFY rewrites the WHOLE definition:
-    // a comment this method did not re-emit would be dropped by the very
-    // statement that changed the column.
-    if (column.decimal && mysqlDecimalStorageKind(column) === "list") {
+    if (column.generated) {
+      parts.push(
+        `COMMENT ${this.escapeValue(formatGeneratedColumnMarker(column.generated))}`
+      );
+    } else if (column.decimal && mysqlDecimalStorageKind(column) === "list") {
       parts.push(
         `COMMENT ${this.escapeValue(mysqlDecimalListMarker(column.decimal))}`
       );
@@ -1093,11 +1115,73 @@ export class MySQLMigrationDriver
     op: AlterColumnOperation,
     context: DDLContext
   ): readonly string[] {
-    const { tableName, columnName, to } = op;
+    const { tableName, columnName, from, to } = op;
     const table = this.tableRef(tableName, context.destination);
 
     // Build the new column definition
     const colDef = this.generateColumnDef(to, context);
+
+    const generatedChanged =
+      Boolean(from.generated) !== Boolean(to.generated) ||
+      (from.generated !== undefined &&
+        to.generated !== undefined &&
+        (from.generated.stored !== to.generated.stored ||
+          from.generated.hash !== to.generated.hash));
+    if (generatedChanged) {
+      const snapshotBefore = this.schemaAtOperation(context);
+      let activeIndexes =
+        snapshotBefore?.tables.find((t) => t.name === tableName)?.indexes ?? [];
+      for (const prior of context.precedingOperations ?? []) {
+        if (prior.type === "dropIndex" && prior.tableName === tableName) {
+          activeIndexes = activeIndexes.filter(
+            (idx) => idx.name !== prior.indexName
+          );
+        } else if (
+          prior.type === "createIndex" &&
+          prior.tableName === tableName
+        ) {
+          activeIndexes = [...activeIndexes, prior.index];
+        }
+      }
+      const handledIndexes = new Set(
+        (context.followingOperations ?? []).flatMap((next) =>
+          next.type === "dropIndex" && next.tableName === tableName
+            ? [next.indexName]
+            : next.type === "createIndex" && next.tableName === tableName
+              ? [next.index.name]
+              : []
+        )
+      );
+      const survivingIndexes = activeIndexes.filter(
+        (idx) =>
+          idx.columns.includes(columnName) && !handledIndexes.has(idx.name)
+      );
+      const stmts: string[] = [];
+      // MySQL DROP COLUMN only drops single-column indexes; composite indexes
+      // survive with the dropped column removed and would fail CREATE INDEX
+      // with ER_DUP_KEYNAME (1061). Drop surviving indexes explicitly first.
+      for (const idx of survivingIndexes) {
+        stmts.push(
+          this.generateDropIndex(
+            { type: "dropIndex", tableName, indexName: idx.name },
+            context
+          )
+        );
+      }
+      stmts.push(
+        `ALTER TABLE ${table} DROP COLUMN ${this.escapeIdentifier(columnName)}`,
+        `ALTER TABLE ${table} ADD COLUMN ${colDef}`
+      );
+      for (const idx of survivingIndexes) {
+        stmts.push(
+          this.generateCreateIndex(
+            { type: "createIndex", tableName, index: idx },
+            context
+          )
+        );
+      }
+      return stmts;
+    }
 
     const alter =
       // If column name changed, use CHANGE COLUMN (which handles rename + alter)

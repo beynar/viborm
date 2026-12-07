@@ -9,7 +9,7 @@
  * it writes for. What it does not cover refuses by name rather than read wrongly.
  */
 
-import { UnsupportedOperationError } from "@errors";
+import { QueryEngineError, UnsupportedOperationError } from "@errors";
 import type {
   FieldGate,
   PreparedPredicate,
@@ -442,6 +442,21 @@ export class SurrealReadBackend implements ReadBackend {
   #judging = false;
   /** What holds each row a relation filter stepped away from, innermost last. */
   readonly #above: string[] = [];
+  /** Next SurrealQL full-text search reference index (`@0@`, `@1@`, ...). */
+  #searchRef = 0;
+  /** Match predicates required in `WHERE` by `orderBy._relevance` (`search::score(N)`). */
+  #relevanceMatches: Sql[] = [];
+  /** Search reference entries (with optional read gate) active for `select._relevance: true`. */
+  #relevanceRefs:
+    | { readonly ref: number; readonly gate?: Sql | undefined }[]
+    | undefined;
+  /** Active hybrid RRF projection context (`orderBy._rank`). */
+  #rankCtx:
+    | {
+        readonly scoreExpr: Sql;
+        readonly relevanceArmVar?: Sql;
+      }
+    | undefined;
 
   /**
    * A statement that may compute what reads no row ahead of itself. A list held
@@ -452,6 +467,9 @@ export class SurrealReadBackend implements ReadBackend {
     if (this.#lets) return build();
     this.#lets = [];
     this.#hoists = 0;
+    this.#searchRef = 0;
+    this.#relevanceMatches = [];
+    this.#relevanceRefs = undefined;
     this.#hoisted.clear();
     try {
       const body = build();
@@ -667,8 +685,9 @@ export class SurrealReadBackend implements ReadBackend {
       case "layer":
         return this.#walksForward(predicate.predicate);
       case "always":
-      case "operation":
         return true;
+      case "operation":
+        return predicate.operator !== "search";
       case "relation": {
         const { edge, closure, link, predicate: inner } = predicate;
         if (closure || link) return false;
@@ -1400,6 +1419,207 @@ export class SurrealReadBackend implements ReadBackend {
     );
   }
 
+  #extractRankSpec(orderBy: Arguments["orderBy"]): Input | undefined {
+    if (!orderBy) return undefined;
+    const entries = Array.isArray(orderBy) ? orderBy : [orderBy];
+    for (const entry of entries) {
+      if (
+        entry &&
+        typeof entry === "object" &&
+        "_rank" in entry &&
+        entry._rank
+      ) {
+        return entry._rank as Input;
+      }
+    }
+    return undefined;
+  }
+
+  #statementRanked(
+    model: AnyModel,
+    prepared: PreparedProjection,
+    args: Partial<Arguments>,
+    predicate: PreparedPredicate | undefined,
+    conditions: readonly Sql[],
+    rank: Input
+  ): Sql {
+    const table = name(tableOf(model));
+    const arms = rank.by as Input[];
+    const k = (rank.k as number | undefined) ?? 60;
+    const take = args.take ?? 20;
+    const skip = args.skip ?? 0;
+    const distinct = args.distinct as string[] | undefined;
+    const candidates =
+      (rank.candidates as number | undefined) ??
+      Math.max(60, (skip + take) * (distinct?.length ? 10 : 4));
+    const weights = (rank.weights as number[] | undefined) ?? arms.map(() => 1);
+    const baseWhere = onceEach([
+      ...(predicate ? this.located(model, predicate) : []),
+      ...conditions,
+    ]);
+
+    const lets: Sql[] = [];
+    const partVars: Sql[] = [];
+    const relevanceArmVars: Sql[] = [];
+
+    for (let i = 0; i < arms.length; i++) {
+      const arm = arms[i]!;
+      const [armKey, armVal] = Object.entries(arm)[0]!;
+      const armVar = sql.raw(`$__rk_${i}`);
+      const partVar = sql.raw(`$__rk_p${i}`);
+      const armWhere = [...baseWhere];
+      let valExpr: Sql;
+      let valAlias = "_v";
+      let desc = true;
+
+      if (armKey === "_relevance") {
+        const rel = armVal as Input;
+        const fields = rel.fields as string[];
+        const refEntries: {
+          readonly ref: number;
+          readonly gate?: Sql | undefined;
+        }[] = [];
+        const matchParts = fields.map((f) => {
+          const ref = this.#searchRef++;
+          const bareMatch = sql`(${this.physical(model, f)} @${sql.raw(String(ref))}@ ${rel.search})`;
+          const gate = this.#fieldGateExpr(model, f);
+          refEntries.push({ ref, gate });
+          return gate ? sql`(${gate} AND ${bareMatch})` : bareMatch;
+        });
+        armWhere.push(
+          matchParts.length === 1
+            ? matchParts[0]!
+            : sql`(${sql.join(matchParts, " OR ")})`
+        );
+        const scorePart = (entry: {
+          readonly ref: number;
+          readonly gate?: Sql | undefined;
+        }) => {
+          const base = sql`(search::score(${sql.raw(String(entry.ref))}) ?? 0f)`;
+          return entry.gate
+            ? sql`(IF ${entry.gate} { ${base} } ELSE { 0f })`
+            : base;
+        };
+        valExpr =
+          refEntries.length === 1
+            ? scorePart(refEntries[0]!)
+            : sql`(${sql.join(refEntries.map(scorePart), " + ")})`;
+        valAlias = "_s";
+        desc = rel.sort !== "asc";
+        relevanceArmVars.push(armVar);
+      } else {
+        const state = model["~"].state.scalars[armKey]?.["~"].state;
+        const spec =
+          typeof armVal === "string"
+            ? undefined
+            : (armVal as Input | undefined);
+        if (spec?._distance !== undefined && state) {
+          const distance = spec._distance as Input;
+          const col = this.#operand(model, armKey);
+          armWhere.push(sql`${col} != NONE`);
+          if (state.type === "vector" && distance.metric === "cosine") {
+            armWhere.push(sql`vector::magnitude(${col}) > 0`);
+          }
+          if (
+            state.type === "vector" &&
+            distance.approximate === true &&
+            !this.#gatedHere(model, armKey)
+          ) {
+            const to = distance.to as number[];
+            const indexes = nearestIndexesOf(model).filter(
+              (idx) => idx.field === armKey
+            );
+            const idx = indexes.length === 1 ? indexes[0] : undefined;
+            if (
+              idx &&
+              idx.distance === DISTANCES[distance.metric as string] &&
+              (idx.dimension === undefined || idx.dimension === to.length)
+            ) {
+              armWhere.push(
+                sql`${this.physical(model, armKey)} ${sql.raw(
+                  `<|${candidates},${Math.max(EF_SEARCH, candidates)}|>`
+                )} ${to}`
+              );
+            }
+          }
+          valExpr = this.#distance(col, state, armKey, distance, "orderBy");
+          valAlias = "_d";
+          desc = distance.sort === "desc";
+        } else {
+          valExpr = this.#operand(model, armKey);
+          valAlias = "_v";
+          desc = (spec ? spec.sort : armVal) === "desc";
+        }
+      }
+
+      const whereClause =
+        armWhere.length > 0
+          ? sql`WHERE ${sql.join(armWhere, " AND ")} `
+          : sql.raw("");
+      const dir = sql.raw(desc ? "DESC" : "ASC");
+      lets.push(
+        sql`LET ${armVar} = (SELECT id, ${valExpr} AS ${sql.raw(valAlias)} FROM ${table} ${whereClause}ORDER BY ${sql.raw(valAlias)} ${dir}, id ASC LIMIT ${sql.raw(String(candidates))});`
+      );
+      lets.push(
+        sql`LET ${partVar} = array::map(${armVar}, |$r, $idx| { id: $r.id, part: (<float> ${weights[i]!} / (<float> ${k} + <float> ($idx + 1))) });`
+      );
+      partVars.push(partVar);
+    }
+
+    const concatExpr =
+      partVars.length === 1
+        ? partVars[0]!
+        : sql`array::flatten([${sql.join(partVars, ", ")}])`;
+    lets.push(sql`LET $__rk_all = ${concatExpr};`);
+    lets.push(
+      sql`LET $__rk_fused = (SELECT id, math::sum(part) AS _score FROM $__rk_all GROUP BY id ORDER BY _score DESC, id ASC);`
+    );
+
+    if (distinct && distinct.length > 0) {
+      const groupKeys = distinct.map((f, idx) => ({
+        expr: sql`id.${this.physical(model, f)}`,
+        alias: name(`__dg${idx}`),
+      }));
+      const groupSelect = sql.join(
+        groupKeys.map((g) => sql`${g.expr} AS ${g.alias}`),
+        ", "
+      );
+      const groupBy = sql.join(
+        groupKeys.map((g) => g.alias),
+        ", "
+      );
+      lets.push(
+        sql`LET $__rk_dedup_raw = (SELECT array::sort::asc(array::group([[-_score, id]]))[0] AS _top, ${groupSelect} FROM $__rk_fused GROUP BY ${groupBy});`
+      );
+      lets.push(
+        sql`LET $__rk_dedup = (SELECT _top[1] AS id, -_top[0] AS _score FROM $__rk_dedup_raw ORDER BY _score DESC, id ASC);`
+      );
+      lets.push(
+        sql`LET $__rk_win = array::slice($__rk_dedup, ${sql.raw(String(skip))}${args.take === undefined ? sql.raw("") : sql.raw(`, ${take}`)});`
+      );
+    } else {
+      lets.push(
+        sql`LET $__rk_win = array::slice($__rk_fused, ${sql.raw(String(skip))}${args.take === undefined ? sql.raw("") : sql.raw(`, ${take}`)});`
+      );
+    }
+
+    const prevCtx = this.#rankCtx;
+    this.#rankCtx = {
+      scoreExpr: sql.raw("$__rk_w._score"),
+      relevanceArmVar:
+        relevanceArmVars.length === 1 ? relevanceArmVars[0] : undefined,
+    };
+    let projection: Sql;
+    try {
+      projection = this.columns(prepared);
+    } finally {
+      this.#rankCtx = prevCtx;
+    }
+
+    const body = sql`RETURN array::map($__rk_win, |$__rk_w| (SELECT ${projection} FROM ONLY $__rk_w.id));`;
+    return sql`${sql.join(lets, " ")} ${body}`;
+  }
+
   statement(
     model: AnyModel,
     prepared: PreparedProjection,
@@ -1412,6 +1632,19 @@ export class SurrealReadBackend implements ReadBackend {
     conditions: readonly Sql[] = [],
     path?: Sql
   ): Sql {
+    if (!path) {
+      const rank = this.#extractRankSpec(args.orderBy);
+      if (rank !== undefined) {
+        return this.#statementRanked(
+          model,
+          prepared,
+          args,
+          predicate,
+          conditions,
+          rank
+        );
+      }
+    }
     if (path || args.distinct?.length)
       return this.#page(
         model,
@@ -2000,6 +2233,8 @@ export class SurrealReadBackend implements ReadBackend {
   ): { readonly extras: Sql[]; readonly clauses: Sql[] } {
     const { terms, forward } = this.#ordering(model, args);
     const { extras, order } = this.#ordered(terms);
+    const relMatches = this.#relevanceMatches;
+    this.#relevanceMatches = [];
     const located = [
       ...(predicate
         ? args.named
@@ -2007,6 +2242,7 @@ export class SurrealReadBackend implements ReadBackend {
           : this.located(model, predicate)
         : []),
       ...conditions,
+      ...relMatches,
     ];
     const cursor =
       args.cursor === undefined
@@ -2229,6 +2465,47 @@ export class SurrealReadBackend implements ReadBackend {
     for (const order of orders) {
       for (const [field, spec] of Object.entries(order)) {
         if (spec === undefined) continue;
+        if (field === "_relevance") {
+          const rel = spec as Input;
+          const fields = rel.fields as string[];
+          const refEntries: {
+            readonly ref: number;
+            readonly gate?: Sql | undefined;
+          }[] = [];
+          const matchParts = fields.map((f) => {
+            const ref = this.#searchRef++;
+            const bareMatch = sql`(${this.physical(model, f)} @${sql.raw(String(ref))}@ ${rel.search})`;
+            const gate = this.#fieldGateExpr(model, f);
+            refEntries.push({ ref, gate });
+            return gate ? sql`(${gate} AND ${bareMatch})` : bareMatch;
+          });
+          this.#relevanceMatches.push(
+            matchParts.length === 1
+              ? matchParts[0]!
+              : sql`(${sql.join(matchParts, " OR ")})`
+          );
+          this.#relevanceRefs = refEntries;
+          const scorePart = (entry: {
+            readonly ref: number;
+            readonly gate?: Sql | undefined;
+          }) => {
+            const base = sql`(search::score(${sql.raw(String(entry.ref))}) ?? 0f)`;
+            return entry.gate
+              ? sql`(IF ${entry.gate} { ${base} } ELSE { 0f })`
+              : base;
+          };
+          const scoreExpr =
+            refEntries.length === 1
+              ? scorePart(refEntries[0]!)
+              : sql`(${sql.join(refEntries.map(scorePart), " + ")})`;
+          terms.push({
+            expression: scoreExpr,
+            named: false,
+            descending: rel.sort !== "asc",
+            nullable: false,
+          });
+          continue;
+        }
         if (model["~"].state.relations[field]) {
           terms.push(this.#relationOrder(model, field, spec as Input));
           continue;
@@ -2433,10 +2710,47 @@ export class SurrealReadBackend implements ReadBackend {
         return { value: this.#evidence(model, field), alias: field.name };
       case "sentinel":
         return { value: sql.raw("true"), alias: field.name };
+      case "score": {
+        if (!this.#rankCtx) {
+          throw new QueryEngineError("select._score requires orderBy._rank.");
+        }
+        return { value: this.#rankCtx.scoreExpr, alias: field.name };
+      }
+      case "relevance": {
+        if (field.fromRank && this.#rankCtx?.relevanceArmVar) {
+          const arm = this.#rankCtx.relevanceArmVar;
+          return {
+            value: sql`((SELECT VALUE _s FROM ${arm} WHERE id = $parent.id)[0] ?? 0f)`,
+            alias: field.name,
+          };
+        }
+        const refEntries = this.#relevanceRefs;
+        if (!refEntries || refEntries.length === 0) {
+          throw new QueryEngineError(
+            "select._relevance requires orderBy._relevance."
+          );
+        }
+        const scorePart = (entry: {
+          readonly ref: number;
+          readonly gate?: Sql | undefined;
+        }) => {
+          const base = sql`(search::score(${sql.raw(String(entry.ref))}) ?? 0f)`;
+          return entry.gate
+            ? sql`(IF ${entry.gate} { ${base} } ELSE { 0f })`
+            : base;
+        };
+        return {
+          value:
+            refEntries.length === 1
+              ? scorePart(refEntries[0]!)
+              : sql`(${sql.join(refEntries.map(scorePart), " + ")})`,
+          alias: field.name,
+        };
+      }
       case "distance": {
         const state = model["~"].state.scalars[field.field]!["~"].state;
         const distance = this.#distance(
-          this.physical(model, field.field),
+          this.#operand(model, field.field),
           state,
           field.field,
           field.specification,
@@ -2515,6 +2829,19 @@ export class SurrealReadBackend implements ReadBackend {
    * takes, so `read` holds there and the field's own predicate decides. A layer's
    * predicates read the column itself.
    */
+  #fieldGateExpr(model: AnyModel, field: string): Sql | undefined {
+    const q = this.#queries;
+    if (q.lowersLayer) return undefined;
+    const gate = q.domain?.project?.projected(model)?.gates.get(field);
+    if (!gate) return undefined;
+    const held = gate.flatMap(([layer, read, input]) => {
+      if (input === read) return [];
+      const lowered = this.#layerHolds(model, layer, input);
+      return lowered ? [lowered] : [];
+    });
+    return held.length > 0 ? sql.join(held, " AND ") : undefined;
+  }
+
   #gated(model: AnyModel, field: string, column: Sql, path = ""): Sql {
     const q = this.#queries;
     if (q.lowersLayer) return column;
@@ -3218,6 +3545,25 @@ export class SurrealReadBackend implements ReadBackend {
         );
       return sql`(${sql.join(bounds, " AND ")})`;
     }
+    if (operator === "search") {
+      const searchSpec =
+        typeof value === "string"
+          ? { query: value }
+          : (value as { readonly query: string });
+      const ref = this.#searchRef++;
+      const targetModel = predicate.target.scalar?.model;
+      const targetField = predicate.target.scalar?.field;
+      const bareCol =
+        targetModel && targetField
+          ? this.physical(targetModel, targetField)
+          : column;
+      const gate =
+        targetModel && targetField
+          ? this.#fieldGateExpr(targetModel, targetField)
+          : undefined;
+      const bareMatch = sql`(${bareCol} @${sql.raw(String(ref))}@ ${searchSpec.query})`;
+      return gate ? sql`(${gate} AND ${bareMatch})` : bareMatch;
+    }
     if (facts.type !== "point" || facts.array) return undefined;
     const longitude = sql`${column}.coordinates[0]`;
     const latitude = sql`${column}.coordinates[1]`;
@@ -3305,6 +3651,8 @@ export class SurrealReadBackend implements ReadBackend {
     // A zero vector has no direction, so no cosine: NONE, as PostgreSQL's NULL.
     if (spec.metric === "cosine")
       return sql`(IF ${column} != NONE AND vector::magnitude(${column}) > 0 { 1 - vector::similarity::cosine(${column}, ${to}) } ELSE { NONE })`;
+    if (spec.metric === "ip")
+      return sql`(IF ${column} != NONE { -vector::dot(${column}, ${to}) } ELSE { NONE })`;
     return sql`(IF ${column} != NONE { vector::distance::euclidean(${column}, ${to}) } ELSE { NONE })`;
   }
 
