@@ -88,11 +88,37 @@ same change. A value that no row stores, and a `NULL` slot, never block. Rewrite
 the stored values in a reviewed manual migration first; see
 [schema evolution](/docs/schema/relations/polymorphic#schema-evolution).
 
-Selected generated columns, unsupported native indexes, SQLite custom CHECK
+Unmanaged hand-made generated columns, unsupported native indexes, SQLite custom CHECK
 constraints and mapped view collisions refuse synchronization when their physical
-semantics cannot be represented. Manage those tables outside the authenticated
-`migrations.tables` selection until a faithful declaration/manual workflow exists;
-an unrelated excluded object does not block the selected tables.
+semantics cannot be represented. VibORM-declared `.generated()` columns (on PostgreSQL,
+MySQL, and SQLite), typed `.index({ type: "vector" | "fulltext" })` indexes (including
+SQLite FTS5 virtual tables and sync triggers), and `.rawIndex()` declarations are
+managed automatically; converting between an ordinary column and a generated column is
+treated as destructive and requires explicit consent. Manage tables with unmanaged
+objects outside the authenticated `migrations.tables` selection until a faithful
+declaration/manual workflow exists; an unrelated excluded object does not block the
+selected tables.
+
+## PostgreSQL Extensions & Preflight
+
+Before applying DDL on PostgreSQL, `push` checks that every extension and index access
+method required by your schema (such as `vector` for `pgvector`, or `pg_search` /
+`pg_textsearch` / `pg_tin` for pluggable full-text engines, or `requires` on
+`.rawIndex()`) is installed and meets any minimum version bound. Missing extensions
+refuse synchronization cleanly before any DDL runs.
+
+To install missing extensions automatically before schema DDL runs, opt in explicitly
+with `installExtensions`:
+
+```ts
+await migrations.push({ installExtensions: true });
+
+// Or install into a specific PostgreSQL schema
+await migrations.push({ installExtensions: { schema: "extensions" } });
+```
+
+`installExtensions` emits `CREATE EXTENSION IF NOT EXISTS ...` in its own committed
+statement before schema DDL and never drops extensions.
 
 ## Resolving Changes
 

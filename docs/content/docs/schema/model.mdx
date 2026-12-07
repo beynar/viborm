@@ -97,12 +97,16 @@ Not every `type` exists on every database. `push` and `migrate` refuse an index
 whose type the target does not have, naming the index and listing what that
 dialect supports — they never quietly build a different index:
 
-| `type` | PostgreSQL | MySQL | SQLite |
-|---|---|---|---|
-| `btree` (default) | ✅ | ✅ | ✅ |
-| `hash` | ✅ | ❌ (InnoDB has no user-defined HASH index) | ❌ |
-| `gin`, `gist` | ✅ | ❌ | ❌ |
-| `fulltext`, `spatial` | ❌ | ✅ (cannot be combined with `unique`) | ❌ |
+| `type` | PostgreSQL | MySQL | SQLite | SurrealDB |
+|---|---|---|---|---|
+| `btree` (default) | ✅ | ✅ | ✅ | ✅ |
+| `hash` | ✅ | ❌ (InnoDB has no user-defined HASH index) | ❌ | ❌ |
+| `gin`, `gist` | ✅ | ❌ | ❌ | ❌ |
+| `fulltext` | ✅ (via configured engine; GIN `tsvector` default) | ✅ (cannot be combined with `unique`) | ✅ (FTS5 virtual table + sync triggers) | ✅ (BM25) |
+| `vector` | ✅ (`hnsw` / `ivfflat`, `cosine` / `l2` / `ip`) | ❌ | ❌ | ✅ (`hnsw`) |
+| `spatial` | ❌ | ✅ (cannot be combined with `unique`) | ❌ | ❌ |
+
+`fulltext` indexes accept `{ language?: string, where?: string }` (partial full-text indexes on PostgreSQL) and `vector` indexes accept `{ method: "hnsw" | "ivfflat", metric: "cosine" | "l2" | "ip", m?: number, efConstruction?: number, lists?: number, where?: string }`. See [Search & Hybrid Ranking](/docs/client/search).
 
 `where` is the same story: PostgreSQL and SQLite build the partial index, and
 MySQL — which has no partial index at all — refuses the declaration by name
@@ -153,18 +157,26 @@ need this — the automatic foreign-key index already answers it.
 ### `.rawIndex(name, templates)`
 
 Declares an index in each database's own language, for what `.index()` cannot
-say: a pgvector or SurrealDB HNSW index, an expression, a key order, a prefix.
+say: a custom opclass (like `vector_l1_ops` or `gin_trgm_ops`), an expression,
+a key order, or a prefix. On PostgreSQL, `pg` may also be an array of
+extension-conditioned alternatives (`{ requires?: string | string[], text: string }`):
+`push` picks the first alternative whose required extensions (with optional
+`>= minVersion` bounds) are installed on the target database.
 
 ```ts
 const document = s
   .model({
     id: s.string().id(),
+    title: s.string(),
     embedding: s.vector().dimension(1536),
   })
-  .rawIndex("document_embedding_hnsw", {
-    pg: "CREATE INDEX {name} ON {table} USING hnsw ({embedding} vector_cosine_ops)",
-    surrealdb:
-      "DEFINE INDEX {name} ON {table} FIELDS {embedding} HNSW DIMENSION 1536 DIST COSINE",
+  .rawIndex("document_embedding_l1", {
+    pg: [
+      {
+        requires: "vector >= 0.7.0",
+        text: "CREATE INDEX {name} ON {table} USING hnsw ({embedding} vector_l1_ops)",
+      },
+    ],
   });
 ```
 

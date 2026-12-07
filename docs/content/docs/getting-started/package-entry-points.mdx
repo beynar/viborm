@@ -31,6 +31,11 @@ internal.
 | `viborm/adapters` | `DatabaseAdapter` and the three concrete dialect adapters |
 | `viborm/pg` | node-postgres driver and bound client factory |
 | `viborm/postgres` | postgres.js driver and bound client factory |
+| `viborm/postgres/tsvector` | Default PostgreSQL `tsvector` + GIN full-text engine (`tsvectorFulltext`) |
+| `viborm/postgres/tin` | PostgreSQL TIN full-text engine (`tinFulltext`) |
+| `viborm/postgres/lakebase` | Databricks Lakebase full-text engine (`lakebaseFulltext`) |
+| `viborm/postgres/pg-textsearch` | Timescale `pg_textsearch` BM25 full-text engine (`pgTextSearchFulltext`) |
+| `viborm/postgres/paradedb` | ParadeDB `pg_search` BM25 full-text engine (`paradeDbFulltext`) |
 | `viborm/pglite` | PGlite driver and bound client factory |
 | `viborm/neon-http` | Neon HTTP driver and bound client factory |
 | `viborm/bun-sql` | Bun SQL driver and bound client factory |

@@ -5,25 +5,24 @@ icon: sparkles
 ---
 
 :::info
-Vector scalars require PostgreSQL with the `pgvector` extension. On MySQL and SQLite the values are stored as JSON and similarity search is unavailable.
+Vector scalars support similarity search on PostgreSQL (`pgvector`, both `vector` and `halfvec`), SurrealDB (native vectors + HNSW), and MySQL 8 (`VECTOR` for `cosine` and `l2`). On SQLite, values are stored as JSON and similarity search is unavailable.
 :::
 
 ## Basic Usage
 
 ```ts
-import { s } from "viborm";
+import { PG, s } from "viborm";
 
-s.vector()               // Required number[]
-s.vector().dimension(3)  // Fixed-length number[]
-s.vector().nullable()    // number[] | null
+s.vector()                                         // Required number[]
+s.vector().dimension(1536)                         // Fixed-length pgvector vector(1536)
+s.vector(PG.VECTOR.HALFVEC).dimension(1536)        // float16 halfvec(1536) on PostgreSQL
+s.vector().dimension(1536).omit("default")         // Omitted from default reads, selectable on demand
+s.vector().nullable()                              // number[] | null
 ```
 
-Stored as a pgvector `vector(n)` column. Vectors support `.nullable()`, `.default()`, `.map()`, and `.dimension(n)` — but **not** `.array()`, `.id()`, `.unique()`, or `.schema()`. See the [support matrix](/docs/schema/scalars).
+Stored as `vector(n)` (or `halfvec(n)` with `PG.VECTOR.HALFVEC`, which halves storage and supports up to 4000 indexed dimensions on pgvector >= 0.7). Vectors support `.nullable()`, `.default()`, `.omit()`, `.map()`, and `.dimension(n)` — but **not** `.array()`, `.id()`, `.unique()`, or `.schema()`. See the [support matrix](/docs/schema/scalars).
 
-Components must be finite numbers. PostgreSQL components must also fit float32;
-an out-of-range value is refused before dispatch. Cosine distance is `null`
-when either vector has zero norm; L2 distance remains defined for zero vectors.
-A nullable source vector produces a nullable distance for either metric.
+Components must be finite numbers. PostgreSQL `vector` components must fit float32 (`halfvec` components fit float16); an out-of-range value is refused before dispatch. Cosine distance is `null` when either vector has zero norm; L2 and inner product (`ip`) distances remain defined for zero vectors. A nullable source vector (or a row whose field fails a read permission gate) produces a `null` distance.
 
 ## PostgreSQL Setup
 
@@ -54,53 +53,31 @@ await client.document.create({
 
 ## Similarity Search
 
-Use `_distance` in `orderBy` for nearest-neighbor searches:
+Use `_distance` in `orderBy` for nearest-neighbor searches (`metric`: `"cosine" | "l2" | "ip"`), and project `_distance: true` directly in `select`:
 
 ```ts
 const queryEmbedding = [0.1, 0.2, 0.3 /* 1533 more values */];
 
 const similar = await client.document.findMany({
-  select: { id: true, content: true },
+  select: { id: true, content: true, _distance: true },
   orderBy: {
     embedding: {
       _distance: {
         to: queryEmbedding,
-        metric: "cosine", // "l2" | "cosine"
+        metric: "cosine", // "cosine" | "l2" | "ip"
       },
     },
   },
   take: 10,
 });
+
+similar[0]?._distance; // number | null
 ```
 
-Set `sort: "desc"` to return farthest matches first. You can also select the distance score; it is returned as `_distance: number`:
-
-```ts
-const scored = await client.document.findMany({
-  select: {
-    id: true,
-    embedding: {
-      _distance: {
-        to: queryEmbedding,
-        metric: "l2",
-      },
-    },
-  },
-  orderBy: {
-    embedding: {
-      _distance: {
-        to: queryEmbedding,
-        metric: "l2",
-      },
-    },
-  },
-});
-
-scored[0]?._distance; // number | undefined
-```
+Set `sort: "desc"` to return farthest matches first. You can also select a distance independently of `orderBy` using `{ embedding: { _distance: { to, metric } } }` in `select`. To combine vector similarity with full-text relevance in one query, see [Search & Hybrid Ranking](/docs/client/search).
 
 :::warning
-Distance ordering and selection require a pgvector-enabled PostgreSQL driver, for example `new PgDriver({ pgvector: true })`. Other drivers throw `FeatureNotSupportedError`, and the query vector length must match `.dimension(...)` when a dimension is declared.
+Distance ordering and selection require a vector-capable driver — for example `createClient({ pgvector: true })` on PostgreSQL, MySQL 8 (`VECTOR`), or SurrealDB. Other drivers throw `FeatureNotSupportedError`, and the query vector length must match `.dimension(...)` when a dimension is declared.
 :::
 
 ## Vector Dimensions
@@ -116,25 +93,38 @@ Distance ordering and selection require a pgvector-enabled PostgreSQL driver, fo
 ## Indexing Vectors
 
 Without an index, distance ordering reads the whole table: exact, and fine for
-small tables. For larger tables, declare an approximate nearest-neighbour index
-in the database's own language with `.rawIndex()`, chained on the model like
-`.index()`. Migrations create it, recognize it and recreate it when its text
-changes. On the `document` model above:
+small tables. For larger tables, declare a typed vector index directly with
+`.index()`:
 
 ```ts
-const indexedDocument = document.rawIndex("documents_embedding_hnsw", {
-  pg: "CREATE INDEX {name} ON {table} USING hnsw ({embedding} vector_cosine_ops)",
-  surrealdb:
-    "DEFINE INDEX {name} ON {table} FIELDS {embedding} HNSW DIMENSION 1536 DIST COSINE",
+const indexedDocument = document.index(["embedding"], {
+  type: "vector",
+  method: "hnsw", // "hnsw" | "ivfflat"
+  metric: "cosine", // "cosine" | "l2" | "ip"
+  m: 16,
+  efConstruction: 64,
 });
 ```
 
-`{name}`, `{table}` and `{embedding}` become the escaped index, table and column
-names, so the declaration follows renames and tenant namespaces. A dialect left
-out has no such index. Match the index to the metric you order by: pgvector's
-`vector_cosine_ops` serves `metric: "cosine"` and `vector_l2_ops` serves
-`metric: "l2"`; on SurrealDB `DIST COSINE` serves cosine and `DIST EUCLIDEAN`
-(the default) serves l2.
+Migrations automatically choose the matching pgvector opclass (`vector_*_ops` or
+`halfvec_*_ops` when the column uses `PG.VECTOR.HALFVEC`) on PostgreSQL, and
+`HNSW DIMENSION <n> DIST <COSINE|EUCLIDEAN>` on SurrealDB, then introspect and
+diff it cleanly on subsequent pushes.
+
+For custom opclasses or database-specific syntax outside the typed vocabulary
+(such as `vector_l1_ops`), use `.rawIndex()` with optional PostgreSQL extension
+requirements:
+
+```ts
+const l1IndexedDocument = document.rawIndex("documents_embedding_l1_hnsw", {
+  pg: [
+    {
+      requires: "vector >= 0.7.0",
+      text: "CREATE INDEX {name} ON {table} USING hnsw ({embedding} vector_l1_ops)",
+    },
+  ],
+});
+```
 
 ### Approximate nearest neighbours
 
@@ -145,7 +135,7 @@ you ask for it with `approximate: true`:
 
 ```ts
 const nearby = await client.document.findMany({
-  select: { id: true, content: true },
+  select: { id: true, content: true, _distance: true },
   where: { content: { contains: "launch" } },
   orderBy: {
     embedding: {
@@ -160,42 +150,42 @@ What `approximate: true` means:
 
 - The rows are approximate neighbours, returned nearest first by their exact
   distance. Some true neighbours may be missing.
-- A read can return **fewer rows than `take`**. pgvector's HNSW search keeps at
-  most `hnsw.ef_search` candidates (40 by default), and filters — your `where`
-  and those extensions add, such as soft delete or permissions — apply to what
-  the index found, after the search.
+- On PostgreSQL, VibORM automatically raises `hnsw.ef_search` (clamped to
+  `<= 1000`) to fit your `skip + take` window and restores the session GUC
+  after execution, helping filtered queries return fuller result sets. Even so,
+  a filtered read can still return **fewer rows than `take`** when filters
+  eliminate candidates found by the index.
 - Rows whose vector is `null` are never returned, and an index may also skip
   zero vectors (pgvector does for cosine).
-- The flag is honored only where an index can answer: a root `findMany` or
+- The flag is honored where an index can answer: a root `findMany` or
   `findFirst` whose **first** `orderBy` term is the distance, ascending, with
-  `take > 0` (implied by `findFirst`) and no `cursor`, `skip` or `distinct`.
+  `take > 0` (implied by `findFirst`) and no `cursor`, `skip` or `distinct`, as
+  well as vector arms inside [`orderBy._rank`](/docs/client/search#hybrid-rrf-ranking-orderby_rank).
   Everywhere else — an `include`, a nested read, an aggregate — it is ignored
   and the order is exact.
 - `approximate: false` and leaving it out are the same exact order.
-- On SurrealDB, the read uses the HNSW index only when the model declares
-  exactly one `.rawIndex()` HNSW index on that field with a matching `DIST`,
-  the field carries no read permission, and the read is of the table itself.
-  When the search finds nothing (for example the index is not built yet), the
-  exact order answers instead.
+- On SurrealDB, the read uses the HNSW index when the model declares a matching
+  typed `.index({ type: "vector" })` or `.rawIndex()` HNSW index on that field
+  with a matching `DIST`, the field carries no read permission, and the read is
+  of the table itself. When the search finds nothing (for example the index is
+  not built yet), the exact order answers instead.
 
 On PostgreSQL the planner still decides: a selective `where` may lead it to
 read the table instead, which returns the exact answer.
 
-:::warning[An index VibORM does not know blocks migrations]
-A vector index created by hand, outside `.rawIndex()`, makes every `push` and
-`migrate` apply in the namespace fail with `V8001` before it changes anything:
-VibORM keeps the index but cannot synchronize a table that holds an index it
-cannot declare. Declare it with `.rawIndex()` instead, and drop the hand-made
-one once: an HNSW or IVFFlat index VibORM did not create still refuses after it
-is declared, and the next `push` creates the declared one.
+:::warning[An undeclared vector index blocks migrations]
+A vector index created by hand, outside `.index({ type: "vector" })` or
+`.rawIndex()`, makes `push` and `migrate` refuse synchronization with `V8001`
+before changing anything. Declare it on the model so VibORM recognizes and
+manages it.
 :::
 
 ## When to Use Vector
 
 | Use Case | Recommendation |
 |----------|----------------|
-| Semantic search | Vector embeddings |
-| Image similarity | Vector embeddings |
-| Recommendation | Vector embeddings |
-| Full-text search | PostgreSQL tsvector or dedicated search |
+| Semantic search | Vector embeddings (`s.vector()`) |
+| Hybrid semantic + keyword search | [`orderBy._rank`](/docs/client/search) |
+| Large 1536–4000d embeddings | `s.vector(PG.VECTOR.HALFVEC)` + `.omit("default")` |
+| Keyword / BM25 full-text search | [Search & Hybrid Ranking](/docs/client/search) |
 | Exact matching | Regular scalars with indexes |

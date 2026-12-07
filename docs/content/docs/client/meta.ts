@@ -16,6 +16,7 @@ export default defineMeta({
     "selecting",
     "omit",
     "sorting",
+    "search",
     "pagination",
     "opt-ins",
     "transactions",

@@ -225,6 +225,15 @@ create a second provider-specific precision or representation. See
 | `MYSQL.BLOB.BINARY(n)` / `VARBINARY(n)` | `BINARY(n)` / `VARBINARY(n)` |
 | `SQLITE.BLOB.BLOB` | `BLOB` |
 
+## Vector
+
+| Constant | Column type |
+| --- | --- |
+| `PG.VECTOR.VECTOR` | `vector(n)` (float32, default on PostgreSQL) |
+| `PG.VECTOR.HALFVEC` | `halfvec(n)` (float16, pgvector >= 0.7, up to 4000 indexed dimensions) |
+
+Use with `s.vector(PG.VECTOR.HALFVEC).dimension(1536)`. See [Vector](/docs/schema/scalars/vector).
+
 ## GeoPoint has no native override
 
 `s.point()` is one fixed EPSG:4326 language. It has no native-type argument and

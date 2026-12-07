@@ -18,9 +18,32 @@ const users = await client.user.findMany({
 
 | Layer | Spelling | Meaning | Can a query undo it? |
 |---|---|---|---|
-| Model | `s.model({...}).omit({...})` | Exclude the scalar from model row projections | No |
+| Scalar (`always`) | `s.string().omit("always")` or `.omit()` | Exclude the scalar from all model row projections | No |
+| Scalar (`default`) | `s.vector().omit("default")` | Exclude the scalar from default row projections | Yes (`select: { field: true }` or `omit: { field: false }`) |
+| Model | `s.model({...}).omit({...})` | Exclude listed scalars from all model row projections (`"always"`) | No |
 | Client default | [`defaultOmit({...})`](/docs/extensions/omit) | Default projection on one derived client | Yes |
 | Query | `findMany({ omit: {...} })` | Projection for one call | — |
+
+### Scalar `.omit("default" | "always")`
+
+Chain `.omit("default")` directly on large or internal columns — such as vector embeddings or precomputed `tsvector` columns — so ordinary reads never transfer them unless a query explicitly asks for them:
+
+```ts
+const document = s.model({
+  id: s.string().id(),
+  title: s.string(),
+  embedding: s.vector().dimension(1536).omit("default"),
+  secretHash: s.string().omit("always"),
+});
+
+// Default read: { id, title } — neither embedding nor secretHash is selected
+const docs = await client.document.findMany();
+
+// Explicit opt-in works for "default", never for "always"
+const withVec = await client.document.findMany({
+  select: { id: true, embedding: true },
+});
+```
 
 ### Model `.omit()`
 

@@ -28,8 +28,9 @@ const client = createClient({
 | `options` | `PoolConfig` | pg pool configuration |
 | `databaseUrl` | `string` | PostgreSQL connection URL |
 | `namespace` | `string` | PostgreSQL schema for VibORM-owned objects (default `public`) |
-| `pgvector` | `boolean` | Enable pgvector support |
+| `pgvector` | `boolean` | Enable pgvector support (`vector` & `halfvec`) |
 | `postgis` | `boolean` | Enable PostGIS support |
+| `fulltext` | `PostgresFulltextEngine` | Pluggable full-text search engine (default `tsvectorFulltext()`; import from `viborm/postgres/{tsvector,tin,lakebase,pg-textsearch,paradedb}`) |
 | `sharedRelationBodies` | `boolean` | State each relation-filter body a statement repeats once, in a `WITH` (default `true`; `false` keeps the bodies inline) |
 | `relationsPerStatement` | `number` | The most relations (`FROM` items) one statement may reference (PlanetScale Neki: `256`); a statement over it is rewritten to fit. See [Neki](/docs/extensions/permissions#providers) |
 | `migrationSessionAttestation` | `"dedicated-session"` | Your claim, at your risk, that every connection of the pool is one server session for its whole life; lifts the migration refusal of Hyperdrive and Neon `-pooler` hosts (see [Migrations through a pooler](/docs/drivers/production#migrations-through-a-pooler)) |

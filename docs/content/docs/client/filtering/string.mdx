@@ -17,6 +17,7 @@ icon: type
 | `contains` | Contains substring |
 | `startsWith` | Starts with prefix |
 | `endsWith` | Ends with suffix |
+| `search` | Full-text search (`string` or `{ query, mode?, language? }`) |
 | `mode` | Case sensitivity |
 
 `equals`, `not`, `in`, and `notIn` work the same on every scalar type — see [Filtering](/docs/client/filtering).
@@ -80,6 +81,28 @@ On PostgreSQL the pattern filters keep the column bare, so a trigram index on it
 
 Default string equality, membership, and substring filters are case-sensitive
 on every supported database, independent of its default collation.
+
+## search (Full-Text)
+
+Filter string columns (or precomputed PostgreSQL `tsvector` columns) with native full-text search on PostgreSQL, MySQL, SQLite (FTS5), and SurrealDB:
+
+```ts
+// Plain search
+where: { body: { search: "quarterly revenue" } }
+
+// Phrase or websearch mode with language
+where: {
+  body: {
+    search: {
+      query: '"quarterly revenue" -draft',
+      mode: "websearch", // "plain" | "phrase" | "websearch"
+      language: "english",
+    },
+  },
+}
+```
+
+See [Search & Hybrid Ranking](/docs/client/search) for full-text indexes, `_relevance` ranking, and hybrid RRF.
 
 ## Examples
 

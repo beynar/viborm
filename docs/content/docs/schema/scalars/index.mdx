@@ -45,6 +45,8 @@ s.string()
 | `.unique()`                       | Unique constraint                                   | —                  |
 | `.default(v)` / `.default(() => v)` | Default value                                     | Optional in create |
 | `.schema(s)`                      | Extra [Standard Schema](https://standardschema.dev/) validation | May narrow `T` |
+| `.omit("always" \| "default")`    | Exclude from row projections (`"default"` remains selectable explicitly) | Omitted from default output |
+| `.generated(expr, opts?)`         | Database-computed column (`STORED` or `VIRTUAL`); read-only in writes | Optional/excluded in create & update |
 | `.map(name)`                      | Custom column name                                  | —                  |
 
 ## Support Matrix
@@ -68,7 +70,28 @@ Not every modifier exists on every scalar:
 | `point`    | —       | —           | —          | —           | bounds, polygon and distance query language |
 | `vector`   | —       | —           | —          | —           | `.dimension()`          |
 
-`.nullable()`, `.default()`, and `.map()` are available on every scalar. The scalar pages below only document their scalar-specific methods.
+`.nullable()`, `.default()`, `.omit()`, `.generated()`, and `.map()` are available on every scalar. The scalar pages below only document their scalar-specific methods.
+
+### Generated Columns
+
+Use `.generated(expression, { stored?: boolean })` to declare a database-computed column on PostgreSQL, MySQL, or SQLite. Placeholders written `{fieldName}` resolve to each field's mapped database column name so migrations track `.map()` renames automatically:
+
+```ts
+const article = s.model({
+  id: s.string().id(),
+  title: s.string().map("doc_title"),
+  body: s.string(),
+  searchVec: s
+    .string(PG.STRING.TSVECTOR)
+    .generated(
+      "to_tsvector('english', COALESCE({title}, '') || ' ' || COALESCE({body}, ''))",
+      { stored: true }
+    )
+    .omit("default"),
+});
+```
+
+You can also pass a per-dialect expression map (`{ pg, mysql, sqlite }`). Generated columns are read-only in `create`, `update`, and `upsert` inputs; converting an ordinary column to generated (or vice versa) requires destructive consent during migrations.
 
 `.nullable()` preserves an existing literal or generated default; it supplies
 `null` only when no default was declared. `.schema()` remains attached through
