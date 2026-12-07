@@ -372,6 +372,19 @@ export class SqlOperationContext {
     );
   }
 
+  /** Decode already-fetched raw rows for a read without preparing SQL statements. */
+  decodeRead(
+    read: Read,
+    missing: (() => Error) | undefined,
+    rows: readonly Record<string, unknown>[]
+  ): unknown {
+    try {
+      return decide(read, missing, this.#published(read, rows.map(record)));
+    } catch (error) {
+      throw this.failure(error);
+    }
+  }
+
   /** The read as a package: its statement, and the parser of its one result. */
   pubPrep(read: Read, missing?: () => Error): undefined {
     const context = this.attribution;
@@ -384,7 +397,11 @@ export class SqlOperationContext {
       tuning !== undefined && vectorSearch !== undefined
         ? tuning.applyStatements(vectorSearch)
         : [];
-    const statements = [...preambleStmts, read.query.sql];
+    const postambleStmts =
+      preambleStmts.length > 0 && tuning !== undefined
+        ? tuning.restoreStatements({})
+        : [];
+    const statements = [...preambleStmts, read.query.sql, ...postambleStmts];
     const queries = statements.map((stmt) => {
       const prepared = this.driver._prepare(stmt, context);
       // The driver owns the query's identity: what it registered against the
@@ -395,7 +412,7 @@ export class SqlOperationContext {
         context,
       });
     });
-    const resultIndex = queries.length - 1;
+    const resultIndex = preambleStmts.length;
     this.#package = {
       queries,
       parseResult: (results) => {

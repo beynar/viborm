@@ -1078,7 +1078,11 @@ export function isDestructiveOperation(operation: DiffOperation): boolean {
   if (operation.type === "alterEnum")
     return (operation.removeValues?.length ?? 0) > 0;
   if (operation.type === "addColumn")
-    return !operation.column.nullable && operation.column.default === undefined;
+    return (
+      !operation.column.nullable &&
+      operation.column.default === undefined &&
+      operation.column.generated === undefined
+    );
   if (operation.type === "dropTable" || operation.type === "dropColumn") {
     return true;
   }

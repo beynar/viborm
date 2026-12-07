@@ -137,10 +137,12 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
       take: 5,
     });
     const rankQ = captured[1]!.query;
-    expect(rankQ).toContain("array::enumerate(");
+    expect(rankQ).toContain("array::map($__rk_0, |$r, $idx|");
+    expect(rankQ).not.toContain("array::enumerate");
     expect(rankQ).toContain("<float>");
     expect(rankQ).not.toMatch(/\$p\d+f\b/);
-    expect(rankQ).toContain("array::group([_score, id])");
+    expect(rankQ).toContain("array::sort::asc(array::group([[-_score, id]]))[0]");
+    expect(rankQ).toContain("_top[1] AS id, -_top[0] AS _score");
 
     // 3. Read-gated search keeps bare column on LHS of @ref@ with gate ANDed
     const gatedClient = baseClient.$extends(
@@ -356,7 +358,7 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
     expect(alteredExpr.some((stmt) => stmt.includes('ADD COLUMN "tsv"'))).toBe(true);
     expect(alteredExpr.some((stmt) => stmt.includes('CREATE INDEX "articles_tsv_idx"'))).toBe(true);
 
-    // 2. Converting generated -> plain on PG emits DROP EXPRESSION (preserves data & indexes!)
+    // 2. Converting STORED generated -> plain on PG emits DROP EXPRESSION (preserves data & indexes!)
     const droppedExpr = pgMig.generateAlterColumn(
       {
         type: "alterColumn",
@@ -370,8 +372,85 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
     expect(droppedExpr.some((stmt) => stmt.includes("DROP EXPRESSION"))).toBe(true);
     expect(droppedExpr.some((stmt) => stmt.includes("DROP COLUMN"))).toBe(false);
 
-    // 3. MySQL generated column alter recreates surviving indexes and finalizeTable strips language
+    // 2b. Converting VIRTUAL generated -> plain on PG 18 MUST NOT emit DROP EXPRESSION (uses DROP + ADD + recreate index)
+    const virtualCol = {
+      name: "tsv",
+      type: "tsvector",
+      nullable: true,
+      generated: {
+        stored: false,
+        hash: "1".repeat(64),
+        expression: "to_tsvector('english', title)",
+      },
+    };
+    const droppedVirtual = pgMig.generateAlterColumn(
+      {
+        type: "alterColumn",
+        tableName: "articles",
+        columnName: "tsv",
+        from: virtualCol,
+        to: { name: "tsv", type: "tsvector", nullable: true },
+      },
+      {
+        destination: "artifact",
+        currentSchema: {
+          tables: [
+            {
+              ...baseTable,
+              columns: [baseTable.columns[0]!, baseTable.columns[1]!, virtualCol],
+            },
+          ],
+        },
+      }
+    );
+    expect(droppedVirtual.some((stmt) => stmt.includes("DROP EXPRESSION"))).toBe(false);
+    expect(droppedVirtual.some((stmt) => stmt.includes('DROP COLUMN "tsv"'))).toBe(true);
+    expect(droppedVirtual.some((stmt) => stmt.includes('CREATE INDEX "articles_tsv_idx"'))).toBe(true);
+
+    // 3. MySQL generated column alter drops composite surviving indexes BEFORE DROP COLUMN, then recreates them,
+    //    and finalizeTable strips language on fulltext indexes
     const mysqlMig = new MySQLMigrationDriver();
+    const mysqlGenTable = {
+      name: "articles",
+      columns: [
+        { name: "id", type: "VARCHAR(191)", nullable: false },
+        { name: "title", type: "VARCHAR(191)", nullable: false },
+        {
+          name: "slug",
+          type: "VARCHAR(191)",
+          nullable: true,
+          generated: { stored: true, hash: "1".repeat(64), expression: "lower(title)" },
+        },
+      ],
+      primaryKey: { name: "PRIMARY", columns: ["id"] },
+      indexes: [
+        { name: "articles_title_slug_idx", columns: ["title", "slug"], unique: false },
+      ],
+      foreignKeys: [],
+      uniqueConstraints: [],
+    };
+    const mysqlAltered = mysqlMig.generateAlterColumn(
+      {
+        type: "alterColumn",
+        tableName: "articles",
+        columnName: "slug",
+        from: mysqlGenTable.columns[2]!,
+        to: {
+          ...mysqlGenTable.columns[2]!,
+          generated: { stored: true, hash: "2".repeat(64), expression: "upper(title)" },
+        },
+      },
+      { destination: "artifact", currentSchema: { tables: [mysqlGenTable] } }
+    );
+    const dropIdxPos = mysqlAltered.findIndex((stmt) => stmt.includes("DROP INDEX"));
+    const dropColPos = mysqlAltered.findIndex((stmt) => stmt.includes("DROP COLUMN"));
+    const addColPos = mysqlAltered.findIndex((stmt) => stmt.includes("ADD COLUMN"));
+    const createIdxPos = mysqlAltered.findIndex((stmt) => stmt.includes("CREATE INDEX"));
+    expect(dropIdxPos).toBeGreaterThanOrEqual(0);
+    expect(dropColPos).toBeGreaterThan(dropIdxPos);
+    expect(addColPos).toBeGreaterThan(dropColPos);
+    expect(createIdxPos).toBeGreaterThan(addColPos);
+
     const mysqlFinalized = mysqlMig.finalizeTable({
       ...baseTable,
       columns: [

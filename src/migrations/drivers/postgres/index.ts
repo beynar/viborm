@@ -1159,9 +1159,10 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         (from.generated.stored !== to.generated.stored ||
           from.generated.hash !== to.generated.hash));
     if (generatedChanged) {
-      if (from.generated && !to.generated) {
-        // PostgreSQL 13+ supports DROP EXPRESSION in place, preserving existing
-        // column data and dependent indexes.
+      if (from.generated?.stored && !to.generated) {
+        // PostgreSQL 13+ supports DROP EXPRESSION in place for STORED columns,
+        // preserving existing column data and dependent indexes. VIRTUAL columns
+        // (PG 18+) do not support DROP EXPRESSION and take the DROP + ADD path.
         statements.push(
           `${alter} DROP EXPRESSION`,
           `COMMENT ON COLUMN ${table}.${col} IS NULL`

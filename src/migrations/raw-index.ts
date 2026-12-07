@@ -100,7 +100,7 @@ export function compareExtensionVersions(
   required: string
 ): number {
   const parse = (value: string): { nums: number[]; pre: string } => {
-    const match = /^([0-9]+(?:\.[0-9]+)*)(?:[-+]([A-Za-z0-9._-]+))?/.exec(
+    const match = /^([0-9]+(?:\.[0-9]+)*)(?:-([A-Za-z0-9._-]+))?/.exec(
       value.trim()
     );
     return match

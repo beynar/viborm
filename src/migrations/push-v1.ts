@@ -159,7 +159,8 @@ export async function pushV1(
       command,
       relations,
       { ...parsed, installExtensions: undefined },
-      { kind: "record", callback: parsed.resolve }
+      { kind: "record", callback: parsed.resolve },
+      Boolean(parsed.installExtensions?.enabled)
     );
   }
 

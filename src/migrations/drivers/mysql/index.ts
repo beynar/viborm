@@ -1156,10 +1156,22 @@ export class MySQLMigrationDriver
         (idx) =>
           idx.columns.includes(columnName) && !handledIndexes.has(idx.name)
       );
-      const stmts = [
+      const stmts: string[] = [];
+      // MySQL DROP COLUMN only drops single-column indexes; composite indexes
+      // survive with the dropped column removed and would fail CREATE INDEX
+      // with ER_DUP_KEYNAME (1061). Drop surviving indexes explicitly first.
+      for (const idx of survivingIndexes) {
+        stmts.push(
+          this.generateDropIndex(
+            { type: "dropIndex", tableName, indexName: idx.name },
+            context
+          )
+        );
+      }
+      stmts.push(
         `ALTER TABLE ${table} DROP COLUMN ${this.escapeIdentifier(columnName)}`,
-        `ALTER TABLE ${table} ADD COLUMN ${colDef}`,
-      ];
+        `ALTER TABLE ${table} ADD COLUMN ${colDef}`
+      );
       for (const idx of survivingIndexes) {
         stmts.push(
           this.generateCreateIndex(

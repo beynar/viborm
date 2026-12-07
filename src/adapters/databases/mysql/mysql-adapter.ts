@@ -438,7 +438,11 @@ function mysqlBooleanQuery(
       continue;
     }
     const term = mysqlBooleanTerm(body);
-    if (term.length > 0) out.push(`${prefix}${term}`);
+    if (term.length > 0) {
+      for (const word of term.split(/\s+/)) {
+        if (word.length > 0) out.push(`${prefix}${word}`);
+      }
+    }
   }
   return out.length > 0 ? out.join(" ") : undefined;
 }

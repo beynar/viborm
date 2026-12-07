@@ -10,6 +10,8 @@
  * - PG generated column expression alter index preservation & `DROP EXPRESSION` data preservation
  */
 
+import { cache } from "@cache/exports";
+import { MemoryCache } from "@cache/drivers/memory";
 import { createClient } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { PGlite } from "@electric-sql/pglite";
@@ -245,8 +247,85 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
         select: { id: true },
       });
       expect(highSkipTake).toHaveLength(2);
+
+      // 5. Official cache() extension (codec.materialize) works on tuned PG vector queries!
+      const cached = client.$extends(cache({ driver: new MemoryCache() }));
+      const cacheQuery = {
+        where: { tag: "a" },
+        orderBy: {
+          embedding: {
+            _distance: { to: [1, 0, 0], metric: "cosine" as const, approximate: true as const },
+          },
+        },
+        take: 10,
+        select: { id: true, _distance: true },
+      };
+      const miss = await cached.item.findMany(cacheQuery);
+      const hit = await cached.item.findMany(cacheQuery);
+      expect(miss.map((r) => r.id)).toEqual(["i1"]);
+      expect(hit.map((r) => r.id)).toEqual(["i1"]);
+      expect(hit[0]!._distance).toBeCloseTo(0, 5);
     } finally {
       await client.$disconnect();
+    }
+  });
+
+  it("supports pushV1({ installExtensions: true, resolve }) and adding NOT NULL generated column to a populated table", async () => {
+    const pg = new PGlite({ extensions: { vector } });
+    const driver = new PGliteDriver({ client: pg, pgvector: true });
+
+    const docV1 = s
+      .model({
+        id: s.string().id(),
+        title: s.string(),
+        embedding: s.vector().dimension(3).omit("default"),
+      })
+      .index(["embedding"], {
+        type: "vector",
+        method: "hnsw",
+        metric: "cosine",
+      })
+      .map("rev_pg_ext_resolve");
+
+    const clientV1 = createClient({ driver, schema: { doc: docV1 } });
+    try {
+      // Vector extension is NOT installed yet; combining installExtensions + resolve must succeed!
+      const applied = await pushV1(clientV1, {
+        installExtensions: true,
+        resolve: async () => "recreate" as never,
+      });
+      expect(applied.outcome).toBe("applied");
+
+      // Populate table, then add a NOT NULL STORED generated column without default
+      await clientV1.doc.create({
+        data: { id: "d1", title: "Hello", embedding: [1, 0, 0] },
+      });
+
+      const docV2 = s
+        .model({
+          id: s.string().id(),
+          title: s.string(),
+          titleLower: s
+            .string()
+            .generated("lower(title)", { stored: true }),
+          embedding: s.vector().dimension(3).omit("default"),
+        })
+        .index(["embedding"], {
+          type: "vector",
+          method: "hnsw",
+          metric: "cosine",
+        })
+        .map("rev_pg_ext_resolve");
+
+      const clientV2 = createClient({ driver, schema: { doc: docV2 } });
+      const addedGen = await pushV1(clientV2);
+      expect(addedGen.outcome).toBe("applied");
+      const row = await clientV2.doc.findFirst({
+        select: { id: true, titleLower: true },
+      });
+      expect(row).toEqual({ id: "d1", titleLower: "hello" });
+    } finally {
+      await clientV1.$disconnect();
     }
   });
 

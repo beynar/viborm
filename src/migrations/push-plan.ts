@@ -113,7 +113,8 @@ export async function buildPushPlan(
   command: BoundMigrationDriver,
   relations: ResolvedRelationIndex,
   options: ParsedPlanningOptions,
-  resolutionSource: ResolutionSource
+  resolutionSource: ResolutionSource,
+  deferExtensionInstall = false
 ): Promise<InternalPushPlan> {
   const controller = resolutionController(resolutionSource);
   const executeRaw = <T>(sql: string, params?: unknown[]) =>
@@ -132,7 +133,7 @@ export async function buildPushPlan(
     relations,
     installedExtensions
   );
-  if (!options.dryRun && options.installExtensions?.enabled) {
+  if (!deferExtensionInstall && !options.dryRun && options.installExtensions?.enabled) {
     const installed = await command.installRequiredExtensions(
       executeRaw,
       [desired],
@@ -157,9 +158,13 @@ export async function buildPushPlan(
   };
   // The declared views wait for the live tables: a table this push manages
   // is its to replace by a view of the same name, which only the managed
-  // snapshot says (below).
+  // snapshot says (below). When the unlocked `resolve` pass defers extension
+  // installation to the locked pass, skip extension preflight here; the locked
+  // pass installs extensions and runs full preflight before any DDL executes.
   const { views: declaredViews, ...declaredTables } = desired;
-  await command.preflightSchemaRequirements([declaredTables], executeRaw, []);
+  if (!deferExtensionInstall) {
+    await command.preflightSchemaRequirements([declaredTables], executeRaw, []);
+  }
   const mode: PushConsent["mode"] = options.forceReset ? "force-reset" : "diff";
 
   let reset: LiveNamespaceResetPlan | undefined;
@@ -189,7 +194,7 @@ export async function buildPushPlan(
       planned.operations
     );
   }
-  if (declaredViews !== undefined)
+  if (declaredViews !== undefined && !deferExtensionInstall)
     await command.preflightSchemaRequirements(
       [
         desired,
@@ -214,7 +219,8 @@ export async function buildPushPlan(
         operation.type !== "addColumn" ||
         operation.column.nullable ||
         operation.column.default !== undefined ||
-        operation.column.autoIncrement
+        operation.column.autoIncrement ||
+        operation.column.generated !== undefined
       )
         continue;
       const tableName = liveTableName(operations, operation.tableName);
