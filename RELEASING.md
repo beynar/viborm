@@ -122,12 +122,12 @@ letting a studio failure hold back `viborm` or its GitHub release;
 `verify-studio` then verifies the published studio bytes on npm in parallel
 with `finalize` without a second approval (or fails terminally if studio
 publication failed, so the run never holds the release concurrency lock). To
-recover a failed studio publication later—even after `main` has moved on—run
-`release.yml` with `version` and `recover_studio_run_id=<original-run-id>`,
-which runs `recover-studio` behind `npm-production` against the original run's
-exact tested artifacts after verifying the matching `viborm` release on npm. A
-re-run skips a studio version already on npm with the same bytes and refuses
-one with other bytes.
+recover a failed studio publication later—even after `main` has moved on—rerun
+the original workflow run (`gh run rerun <run-id>`): once `viborm` is already
+on npm with verified SLSA provenance for that commit, `publish` skips the
+tip-of-`main` recheck and republishes `@viborm/studio` from the original
+release commit with authentic SLSA provenance. A re-run skips a studio version
+already on npm with the same bytes and refuses one with other bytes.
 
 ## Required release evidence
 

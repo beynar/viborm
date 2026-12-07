@@ -7,11 +7,6 @@ on:
         description: Exact package version, without the v tag prefix
         required: true
         type: string
-      recover_studio_run_id:
-        description: Optional workflow run ID to recover @viborm/studio publication only
-        required: false
-        default: ""
-        type: string
 
 permissions:
   contents: read
@@ -33,7 +28,6 @@ env:
 jobs:
   authorize:
     name: Authorize release input
-    if: inputs.recover_studio_run_id == ''
     runs-on: ubuntu-latest
     # 5 unchanged: no test lane, no build, and no registry call runs here.
     # `release.mjs contract` reads package.json, the release contract file and
@@ -307,7 +301,20 @@ jobs:
           node scripts/release.mjs verify-artifact
           --manifest release/viborm-release.json
 
+      - name: Check registry state
+        id: registry
+        run: >-
+          node scripts/release.mjs verify-registry
+          --manifest release/viborm-release.json
+          --github-output "${GITHUB_OUTPUT}"
+
+      # Require this commit to still be the tip of protected main before
+      # publishing a new viborm release. On a rerun after viborm is already on
+      # npm with verified SLSA provenance for this exact commit (`publish=false`),
+      # allow resuming (e.g. to publish @viborm/studio with authentic provenance
+      # for the original build commit) even if main has moved forward.
       - name: Reauthenticate protected main after approval
+        if: steps.registry.outputs.publish == 'true'
         env:
           RELEASE_REF: ${{ github.ref }}
           RELEASE_SHA: ${{ github.sha }}
@@ -324,13 +331,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-ci.mjs
-
-      - name: Check registry state
-        id: registry
-        run: >-
-          node scripts/release.mjs verify-registry
-          --manifest release/viborm-release.json
-          --github-output "${GITHUB_OUTPUT}"
 
       - name: Publish through npm trusted publishing
         if: steps.registry.outputs.publish == 'true'
@@ -352,8 +352,9 @@ jobs:
       # an explicit step timeout and continue-on-error so a studio failure or
       # registry stall never exhausts the publish job deadline or holds back
       # viborm's finalize job / immutable GitHub release. If studio fails here,
-      # `publish-studio-recovery` activates to allow retrying studio alone from
-      # this run's exact artifact even after `main` moves forward.
+      # `verify-studio` fails terminally (never holding the concurrency lock),
+      # and rerunning this workflow run resumes on the original build commit
+      # with authentic SLSA provenance even after `main` moves forward.
       - name: Download the tested studio tarball
         id: studio-download
         continue-on-error: true
@@ -407,7 +408,8 @@ jobs:
   # Normal path: verifies @viborm/studio on npm in parallel with `finalize`,
   # with no second npm-production approval gate. If studio publication failed
   # inside `publish`, this job fails terminally (never leaving the run waiting
-  # on a concurrency lock) and prints the explicit studio-only recovery command.
+  # on a concurrency lock) and prints the command to rerun on the original
+  # release commit.
   verify-studio:
     name: Verify published studio on npm
     needs:
@@ -433,14 +435,13 @@ jobs:
 
       - name: Require studio publication to have succeeded
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
           RUN_ID: ${{ github.run_id }}
           STUDIO_PUBLISH_OUTCOME: ${{ needs.publish.outputs.studio_publish_outcome }}
         run: |
           if [ "${STUDIO_PUBLISH_OUTCOME}" != "success" ]; then
             echo "Publishing @viborm/studio failed in the publish job; viborm itself is unaffected." >&2
-            echo "Recover @viborm/studio from this run's exact artifacts with:" >&2
-            echo "  gh workflow run release.yml --ref main -f version=${RELEASE_VERSION} -f recover_studio_run_id=${RUN_ID}" >&2
+            echo "Recover @viborm/studio on the original release commit with authentic SLSA provenance via:" >&2
+            echo "  gh run rerun ${RUN_ID}" >&2
             exit 1
           fi
 
@@ -449,110 +450,6 @@ jobs:
         with:
           name: viborm-studio-release
           path: release-studio
-
-      - name: Verify published studio registry bytes
-        run: >-
-          node scripts/release-studio.mjs verify-registry
-          --manifest release-studio/studio-release.json
-
-  # Explicit studio-only recovery path: never runs automatically on a normal
-  # release (so a studio failure never leaves a run waiting on the shared
-  # concurrency lock). Invoked explicitly with `recover_studio_run_id` to
-  # download the original run's exact tested artifacts, prove the matching
-  # viborm release is live on npm with SLSA provenance, and publish/verify
-  # @viborm/studio under npm-production even after `main` moves forward.
-  recover-studio:
-    name: Recover studio publication to npm
-    if: inputs.recover_studio_run_id != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    environment:
-      name: npm-production
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    steps:
-      - name: Check out the release scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
-          sparse-checkout: scripts
-
-      - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Install exact npm
-        run: npm install --global "npm@${NPM_VERSION}"
-
-      - name: Download the original viborm tarball
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: viborm-release
-          path: release
-          run-id: ${{ inputs.recover_studio_run_id }}
-          github-token: ${{ github.token }}
-
-      - name: Download the original studio tarball
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: viborm-studio-release
-          path: release-studio
-          run-id: ${{ inputs.recover_studio_run_id }}
-          github-token: ${{ github.token }}
-
-      - name: Verify source run, artifact versions, and published viborm release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          RECOVER_RUN_ID: ${{ inputs.recover_studio_run_id }}
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          if ! [[ "${RECOVER_RUN_ID}" =~ ^[1-9][0-9]*$ ]]; then
-            echo "recover_studio_run_id must be a positive integer workflow run ID" >&2
-            exit 1
-          fi
-          RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RECOVER_RUN_ID}")"
-          RUN_JSON="${RUN_JSON}" node -e '
-            const fs = require("node:fs");
-            const expected = process.env.RELEASE_VERSION;
-            const run = JSON.parse(process.env.RUN_JSON);
-            const viborm = JSON.parse(fs.readFileSync("release/viborm-release.json", "utf8"));
-            const studio = JSON.parse(fs.readFileSync("release-studio/studio-release.json", "utf8"));
-            if (run.path !== ".github/workflows/release.yml" || run.event !== "workflow_dispatch" || run.head_branch !== "main") {
-              throw new Error(`Run ${run.id} is not a main workflow_dispatch of release.yml`);
-            }
-            if (run.head_sha !== viborm.commit) {
-              throw new Error(`Run ${run.id} SHA ${run.head_sha} does not match viborm manifest commit ${viborm.commit}`);
-            }
-            if (viborm.version !== expected || studio.version !== expected) {
-              throw new Error(`Artifact versions (${viborm.version}, ${studio.version}) do not match requested version ${expected}`);
-            }
-          '
-          node scripts/release.mjs verify-artifact \
-            --manifest release/viborm-release.json
-          node scripts/release.mjs verify-registry \
-            --manifest release/viborm-release.json \
-            --require-present
-
-      - name: Check studio registry state
-        id: registry
-        run: >-
-          node scripts/release-studio.mjs registry-state
-          --manifest release-studio/studio-release.json
-          --github-output "${GITHUB_OUTPUT}"
-
-      - name: Publish the studio through npm trusted publishing
-        if: steps.registry.outputs.publish == 'true'
-        env:
-          STUDIO_CHANNEL: ${{ steps.registry.outputs.channel }}
-          STUDIO_TARBALL: ${{ steps.registry.outputs.tarball }}
-        run: >-
-          npm publish "./release-studio/${STUDIO_TARBALL}"
-          --tag "${STUDIO_CHANNEL}"
-          --access public
 
       - name: Verify published studio registry bytes
         run: >-

@@ -329,8 +329,12 @@ test("release reuses exact-main CI and retains artifact gates", () => {
     .map(([name]) => name);
   assert.deepEqual(
     approvedJobs,
-    ["publish", "recover-studio"],
-    "only publish and the explicit recover-studio dispatch job may use npm-production"
+    ["publish"],
+    "only the publish job may require manual npm-production approval"
+  );
+  assert.ok(
+    publishJob.includes("if: steps.registry.outputs.publish == 'true'"),
+    "protected-main tip recheck must gate new viborm publication while allowing original-commit reruns after viborm provenance is verified"
   );
   const verifyStudioJob = releaseJobs.get("verify-studio");
   assert.ok(verifyStudioJob, "verify-studio job must verify studio on npm");
@@ -338,24 +342,6 @@ test("release reuses exact-main CI and retains artifact gates", () => {
   assert.ok(!verifyStudioJob.includes("name: npm-production"));
   assert.ok(
     verifyStudioJob.includes("node scripts/release-studio.mjs verify-registry")
-  );
-  const recoverStudioJob = releaseJobs.get("recover-studio");
-  assert.ok(
-    recoverStudioJob,
-    "recover-studio must allow explicitly retrying studio after main advances"
-  );
-  assert.ok(
-    recoverStudioJob.includes("if: inputs.recover_studio_run_id != ''")
-  );
-  assert.ok(recoverStudioJob.includes("name: npm-production"));
-  assert.ok(
-    recoverStudioJob.includes("node scripts/release.mjs verify-registry")
-  );
-  assert.ok(
-    recoverStudioJob.includes(
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion in the workflow
-      'npm publish "./release-studio/${STUDIO_TARBALL}"'
-    )
   );
 });
 // Without ./, npm parses release/<archive> as GitHub owner/repository shorthand.
