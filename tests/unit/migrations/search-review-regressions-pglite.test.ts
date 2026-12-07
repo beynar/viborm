@@ -477,6 +477,44 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
       // MUST introspect cleanly and diff as a noop.
       const noop = await pushV1(client, { dryRun: true });
       expect(noop.operations).toHaveLength(0);
+
+      // Adding a new tsvector column + mixed [tsvector, text] fulltext index to
+      // an EXISTING table must replay addColumn in schemaAtOperation so
+      // createIndex emits bare `extraVec` (never COALESCE(extraVec, '')).
+      const docV2 = s
+        .model({
+          id: s.string().id(),
+          status: s.string(),
+          title: s.string(),
+          summary: s.string(),
+          body: s.string(),
+          extraVec: s
+            .string(PG.STRING.TSVECTOR)
+            .generated("to_tsvector('english', COALESCE(title, ''))", {
+              stored: true,
+            })
+            .omit("default"),
+        })
+        .index(["title", "summary", "body"], {
+          type: "fulltext",
+          language: "english",
+        })
+        .index(["body"], {
+          type: "fulltext",
+          language: "english",
+          name: "rev_pg_ft_partial_idx",
+          where: "status = 'published'",
+        })
+        .index(["extraVec", "body"], {
+          type: "fulltext",
+          language: "english",
+        })
+        .map("rev_pg_ft_3col_partial");
+      const clientV2 = createClient({ driver, schema: { doc: docV2 } });
+      const added = await pushV1(clientV2);
+      expect(added.outcome).toBe("applied");
+      const noopV2 = await pushV1(clientV2, { dryRun: true });
+      expect(noopV2.operations).toHaveLength(0);
     } finally {
       await client.$disconnect();
     }

@@ -143,9 +143,10 @@ const ranked = await client.article.findMany({
   orderBy: {
     _rank: {
       by: [
-        { embedding: { _distance: { to: queryEmbedding, metric: "cosine", approximate: true } }, weight: 0.7 },
-        { _relevance: { fields: ["title", "body"], search: "quarterly revenue" }, weight: 0.3 },
+        { embedding: { _distance: { to: queryEmbedding, metric: "cosine", approximate: true } } },
+        { _relevance: { fields: ["title", "body"], search: "quarterly revenue" } },
       ],
+      weights: [0.7, 0.3],
       k: 60,
       candidates: 100,
     },

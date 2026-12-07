@@ -821,10 +821,12 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         const isFulltext = index.type === "fulltext";
         const allTsvector =
           isFulltext &&
-          this.fulltextEngine.migration.accessMethod === "gin" &&
           index.columns.length > 0 &&
           index.columns.every((col) => tsvectorCols.has(col));
-        if (allTsvector) {
+        if (
+          allTsvector &&
+          this.fulltextEngine.migration.accessMethod === "gin"
+        ) {
           // A GIN index directly over `tsvector` column(s) is physically
           // indistinguishable from `{ type: "gin" }` in `pg_catalog`; normalize
           // like `spatial -> gist` so both spellings round-trip without drift.
@@ -835,7 +837,11 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
             language: undefined,
           };
         }
-        const stripLanguage = isFulltext && defaultFtLang === undefined;
+        const stripLanguage =
+          isFulltext &&
+          (defaultFtLang === undefined ||
+            (allTsvector &&
+              this.fulltextEngine.migration.accessMethod === "lakebase_bm25"));
         return {
           ...index,
           name: derivedMigrationName(index.name),

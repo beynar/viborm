@@ -229,7 +229,9 @@ export function tsvectorFulltext(
           const fnMatch = PG_TSVECTOR_TERM_EXACT_RE.exec(term);
           if (fnMatch) {
             hasTsVectorCall = true;
-            if (language === undefined) language = fnMatch[1]!;
+            const termLang = fnMatch[1]!;
+            if (language === undefined) language = termLang;
+            else if (language !== termLang) return undefined;
             columns.push(unquotePgIdentifier(fnMatch[2]!));
             continue;
           }

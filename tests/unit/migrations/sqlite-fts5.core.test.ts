@@ -457,6 +457,41 @@ describe("Phase 4: SQLite FTS5 fulltext search, sync triggers, introspection & h
       } finally {
         await omitClient.$disconnect();
       }
+      // Naming an undeclared index on a model with model-level `.omit({ secretHash: true })` MUST also be refused!
+      const modelOmitDoc = s
+        .model({
+          id: s.string().id(),
+          title: s.string(),
+          secretHash: s.string(),
+        })
+        .omit({ secretHash: true })
+        .index(["title"], {
+          type: "fulltext",
+          name: "model_omit_fts_title_idx",
+        })
+        .map("rev_fts_model_omit_override");
+      const modelOmitDriver = new SQLite3Driver();
+      const modelOmitClient = createClient({
+        driver: modelOmitDriver,
+        schema: { doc: modelOmitDoc },
+      });
+      try {
+        await pushV1(modelOmitClient);
+        await expect(
+          modelOmitClient.doc.findMany({
+            orderBy: {
+              _relevance: {
+                fields: ["title"],
+                search: "launchcode",
+                index: "some_external_fts_idx",
+              },
+            },
+            select: { id: true, _relevance: true },
+          })
+        ).rejects.toThrow("Undeclared full-text index");
+      } finally {
+        await modelOmitClient.$disconnect();
+      }
     } finally {
       await base.$disconnect();
     }

@@ -18,9 +18,9 @@ const users = await client.user.findMany({
 
 | Layer | Spelling | Meaning | Can a query undo it? |
 |---|---|---|---|
-| Scalar (`always`) | `s.string().omit("always")` or `.omit()` | Exclude the scalar from all model row projections | No |
+| Scalar (`always`) | `s.string().omit("always")` | Exclude the scalar from all model row projections | No |
 | Scalar (`default`) | `s.vector().omit("default")` | Exclude the scalar from default row projections | Yes (`select: { field: true }` or `omit: { field: false }`) |
-| Model | `s.model({...}).omit({...})` | Exclude listed scalars from all model row projections (`"always"`) | No |
+| Model | `s.model({...}).omit({ secret: true \| "always" \| "default" })` | Exclude listed scalars (`true` / `"always"` is permanent; `"default"` is overridable) | Only for `"default"` |
 | Client default | [`defaultOmit({...})`](/docs/extensions/omit) | Default projection on one derived client | Yes |
 | Query | `findMany({ omit: {...} })` | Projection for one call | — |
 

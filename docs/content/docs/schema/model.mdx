@@ -21,7 +21,7 @@ const user = s.model({
 
 ### Reserved member names
 
-Three keys belong to what a selection produces, so no member may take them:
+Five keys belong to what a selection produces, so no member may take them:
 
 - `_count` is reserved for [relation counts](/docs/client/selecting#count-relations):
   in `select` and `include` it always means the counts of the model's relations;
@@ -30,9 +30,11 @@ Three keys belong to what a selection produces, so no member may take them:
   maximums of the rows of the model's relations;
 - `_distance` is reserved for distance results: it is the key a selected
   [point](/docs/schema/scalars/point#select-and-order-by-distance) or
-  [vector](/docs/schema/scalars/vector) distance is returned under.
+  [vector](/docs/schema/scalars/vector) distance is returned under;
+- `_relevance` is reserved for [full-text relevance](/docs/client/search#ranking-with-orderby_relevance) scores;
+- `_score` is reserved for [hybrid RRF](/docs/client/search#hybrid-rrf-ranking-orderby_rank) ranking scores.
 
-A model that declares a member named `_count`, `_aggregate` or `_distance` — a scalar, a
+A model that declares a member named `_count`, `_aggregate`, `_distance`, `_relevance` or `_score` — a scalar, a
 relation or a polymorphic slot — is refused when the schema is validated, at
 client construction and by `validateSchema` (`F010`). In TypeScript, `s.model`
 and `.extends` already refuse the key at compile time, with a diagnostic that
@@ -306,12 +308,17 @@ const user = baseModel.extends({
 
 ## Index Options
 
-| Option   | Type                                   | Description             |
-| -------- | -------------------------------------- | ----------------------- |
-| `name`   | `string`                               | Custom index name       |
-| `type`   | `"btree" \| "hash" \| "gin" \| "gist"` | Index type (PostgreSQL) |
-| `unique` | `boolean`                              | Unique index            |
-| `where`  | `string`                               | Partial index condition |
+| Option | Type | Description |
+| --- | --- | --- |
+| `name` | `string` | Custom index name |
+| `type` | `"btree" \| "hash" \| "gin" \| "gist" \| "fulltext" \| "spatial" \| "vector"` | Index type (see dialect table above) |
+| `unique` | `boolean` | Unique index |
+| `where` | `string` | Partial index condition |
+| `language` | `string` | Text search language/config for `type: "fulltext"` |
+| `method` | `"hnsw" \| "ivfflat"` | Vector index access method for `type: "vector"` |
+| `metric` | `"cosine" \| "l2" \| "ip"` | Vector distance metric for `type: "vector"` |
+| `m`, `efConstruction` | `number` | HNSW tuning parameters (`method: "hnsw"`) |
+| `lists` | `number` | IVFFlat inverted list count (`method: "ivfflat"`) |
 
 ## Complete Example
 

@@ -34,6 +34,8 @@ import { sql } from "@sql";
 import { ScriptedDriver } from "@tests/fixtures/drivers/scripted";
 import { describe, expect, it } from "vitest";
 
+const REGCLASS_LIT_RE = /'([^']+)'::regclass/;
+
 const INVALID_SURREAL_PARAM_RE = /\$p\d+f\b/;
 const GATED_BLOCK_AT_RE = /\}\s+@0@/;
 
@@ -609,10 +611,13 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
       query: "budget",
       mode: "plain",
     });
-    expect(pgTsSql.strings.join("?")).toContain("::regclass");
-    expect(String(pgTsSql.values[1]).length).toBeLessThanOrEqual(65);
+    const pgTsText = pgTsSql.strings.join("?");
+    expect(pgTsText).toContain("::regclass");
+    const regclassMatch = REGCLASS_LIT_RE.exec(pgTsText);
+    expect(regclassMatch).not.toBeNull();
+    expect(regclassMatch![1]!.length).toBeLessThanOrEqual(65);
 
-    // Lakebase quoted identifier introspection
+    // Lakebase quoted identifier introspection + tsvector direct column finalizeTable parity (no language drift)
     const lb = lakebaseFulltext();
     expect(
       lb.migration.introspectIndex!({
@@ -623,8 +628,44 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
           "CREATE INDEX idx ON docs USING lakebase_bm25 ((to_tsvector('english'::regconfig, COALESCE(\"My Body\", ''::text))))",
       })
     ).toEqual({ columns: ["My Body"], language: "english" });
+    expect(
+      lb.migration.introspectIndex!({
+        indexName: "idx",
+        accessMethod: "lakebase_bm25",
+        columns: ["searchVec"],
+        indexDef: 'CREATE INDEX idx ON docs USING lakebase_bm25 ("searchVec")',
+      })
+    ).toEqual({ columns: ["searchVec"] });
+    const lbMigDriver = Object.assign(new PostgresMigrationDriver(), {
+      executionDriver: { adapter: { fulltext: lb } },
+    });
+    const finalizedLb = lbMigDriver.finalizeTable({
+      name: "docs",
+      columns: [
+        { name: "id", type: "text", nullable: false },
+        { name: "searchVec", type: "tsvector", nullable: true },
+      ],
+      indexes: [
+        {
+          name: "docs_searchVec_idx",
+          columns: ["searchVec"],
+          unique: false,
+          type: "fulltext",
+          language: "english",
+        },
+      ],
+      foreignKeys: [],
+      uniqueConstraints: [],
+    });
+    expect(finalizedLb.indexes[0]).toEqual({
+      name: "docs_searchVec_idx",
+      columns: ["searchVec"],
+      unique: false,
+      type: "fulltext",
+      language: undefined,
+    });
 
-    // tsvector multi-column & quoted identifier introspection
+    // tsvector multi-column, quoted identifier, and mixed-language rejection
     const tsv = tsvectorFulltext();
     expect(
       tsv.migration.introspectIndex!({
@@ -635,6 +676,15 @@ describe("Dual adversarial review regressions (core + live SQLite)", () => {
           "CREATE INDEX idx ON docs USING gin ((to_tsvector('english'::regconfig, COALESCE(\"Doc Title\", ''::text)) || to_tsvector('english'::regconfig, COALESCE(body, ''::text))))",
       })
     ).toEqual({ columns: ["Doc Title", "body"], language: "english" });
+    expect(
+      tsv.migration.introspectIndex!({
+        indexName: "idx",
+        accessMethod: "gin",
+        columns: [],
+        indexDef:
+          "CREATE INDEX idx ON docs USING gin ((to_tsvector('english'::regconfig, COALESCE(title, ''::text)) || to_tsvector('french'::regconfig, COALESCE(body, ''::text))))",
+      })
+    ).toBeUndefined();
 
     // MySQL fulltext escaping & AND semantics in websearch
     const mysql = new MySQLAdapter();

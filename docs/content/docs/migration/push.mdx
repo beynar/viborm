@@ -102,8 +102,8 @@ selected tables.
 ## PostgreSQL Extensions & Preflight
 
 Before applying DDL on PostgreSQL, `push` checks that every extension and index access
-method required by your schema (such as `vector` for `pgvector`, or `pg_search` /
-`pg_textsearch` / `pg_tin` for pluggable full-text engines, or `requires` on
+method required by your schema (such as `vector` for `pgvector`, or `lakebase_text` /
+`tin` / `pg_textsearch` / `pg_search` for pluggable full-text engines, or `requires` on
 `.rawIndex()`) is installed and meets any minimum version bound. Missing extensions
 refuse synchronization cleanly before any DDL runs.
 
@@ -367,6 +367,7 @@ interface PushPlanningOptions {
   forceReset?: boolean;
   skipValidation?: boolean;
   resolve?: ResolveCallback;
+  installExtensions?: boolean | { schema?: string };
 }
 
 type PushOptions =
@@ -387,6 +388,7 @@ type PushOptions =
 | `dryRun` | `boolean` | `false` | Preview SQL without executing |
 | `skipValidation` | `boolean` | `false` | Skip schema validation before pushing. Validation catches definition errors that would otherwise corrupt data silently — only skip it when deliberately pushing a shape the validator flags. |
 | `resolve` | `ResolveCallback` | - | Callback for resolving destructive or ambiguous changes. |
+| `installExtensions` | `boolean \| { schema?: string }` | `false` | Opt-in PostgreSQL `CREATE EXTENSION IF NOT EXISTS` before schema DDL (never drops extensions). |
 | `consent` | `PushConsent` | - | The only option in the apply-after-preview arm. Required for destructive and force-reset work. |
 
 A safe non-destructive plan may execute directly. A destructive or force-reset

@@ -146,7 +146,6 @@ const ranked = await client.article.findMany({
           embedding: {
             _distance: { to: queryVector, metric: "cosine", approximate: true },
           },
-          weight: 0.7,
         },
         {
           _relevance: {
@@ -154,9 +153,9 @@ const ranked = await client.article.findMany({
             search: "quarterly revenue",
             language: "english",
           },
-          weight: 0.3,
         },
       ],
+      weights: [0.7, 0.3],
       k: 60,
       candidates: 100,
     },
@@ -177,7 +176,7 @@ Key guarantees of `orderBy._rank`:
 - **Single statement**: compiles to one single-`WITH` CTE query on SQL dialects (`AS MATERIALIZED` per arm so index plans stay intact) and one native SurrealQL statement on SurrealDB.
 - **Computed projections**: select `_score` (the fused RRF score), `_distance`, and/or `_relevance` alongside normal fields and relations.
 - **Pagination & `distinct`**: works with `take`, `skip`, `distinct`, `include`, and `viborm/cache`.
-- **Safe defaults**: `k` defaults to `60`, each arm's `weight` defaults to `1`, and `candidates` defaults to a window sized from `skip + take`.
+- **Safe defaults**: `k` defaults to `60`, `weights` defaults to `1` per arm, and `candidates` defaults to a window sized from `skip + take`.
 
 ## Pluggable PostgreSQL Full-Text Engines
 
@@ -186,8 +185,8 @@ By default, PostgreSQL drivers use built-in `tsvector` + GIN (`tsvectorFulltext(
 | Import | Factory | Extension / Backend |
 | --- | --- | --- |
 | `viborm/postgres/tsvector` | `tsvectorFulltext(options?)` | Built-in PostgreSQL `tsvector` + GIN (default) |
-| `viborm/postgres/tin` | `tinFulltext(options?)` | `pg_tin` / TIN full-text |
-| `viborm/postgres/lakebase` | `lakebaseFulltext(options?)` | Databricks Lakebase full-text |
+| `viborm/postgres/tin` | `tinFulltext()` | `tin` (PlanetScale Postgres TIN / `planetscale/lead`) |
+| `viborm/postgres/lakebase` | `lakebaseFulltext(options?)` | `lakebase_text` (Neon Lakebase BM25) |
 | `viborm/postgres/pg-textsearch` | `pgTextSearchFulltext(options?)` | Timescale `pg_textsearch` BM25 (`<@>`) |
 | `viborm/postgres/paradedb` | `paradeDbFulltext(options?)` | ParadeDB `pg_search` BM25 (`@@@`) |
 
@@ -214,4 +213,4 @@ Prefer typed `.index(["body"], { type: "fulltext", language: "english" })` over 
 When a field is protected by [`viborm/permissions`](/docs/extensions/permissions) read gates or declared `.omit("always")`:
 
 - `where.<col>.search` (including inside `NOT`) never leaks whether an unauthorized row matched the search term (three-valued SQL logic is guarded so `NULL` gates never flip to `true` under `NOT`).
-- `orderBy._relevance`, `orderBy.<vec>._distance`, and `orderBy._rank` enforce each field's read gate inside every ranking arm and return `null` for unauthorized computed projections (`_distance`, `_relevance`) instead of exposing hidden values.
+- `orderBy._relevance`, `orderBy.<vec>._distance`, and `orderBy._rank` enforce each field's read gate inside every ranking arm; unauthorized computed projections return `null` for `_distance` and `0` for `_relevance` instead of exposing hidden values.
