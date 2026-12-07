@@ -209,7 +209,7 @@ describe("Phase 1: PGlite pgvector halfvec, ip metric, typed vector index & read
     });
     // Under approximate: true, gated-out rows are filtered out by AND <gateHolds> (no oracle!)
     expect(approxHits.map((r: { id: string }) => r.id)).toEqual(["mine"]);
-    expect(approxHits[0]._distance).toBeCloseTo(1, 3);
+    expect(approxHits[0]?._distance).toBeCloseTo(1, 3);
 
     // Under exact read + select._distance, gated row returns NULL for _distance (never leaks 0!)
     const selectHits = await (
