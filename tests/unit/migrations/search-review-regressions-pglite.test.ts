@@ -20,13 +20,83 @@ import { extension, gate, rule, text, unit } from "@extensions";
 import "@migrations/dialects/postgres";
 import { PG, s } from "@schema";
 import { pushV1 } from "@src/migrations/push-v1";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
-  it("blocks SQL 3VL oracle leaks under NOT search, supports standalone _distance shorthand, decodes gated non-nullable l2/ip as null, and computes _rank _relevance fallback", async () => {
-    const pg = new PGlite({ extensions: { vector } });
-    await pg.exec("CREATE EXTENSION IF NOT EXISTS vector;");
+  // Share ONE PGlite WASM instance across all 6 tests using isolated PG schemas
+  // so process-group RSS stays well below the 2560 MiB CI ceiling.
+  let pg!: PGlite;
+  beforeAll(() => {
+    pg = new PGlite({ extensions: { vector } });
+  });
+  afterAll(async () => {
+    await pg.close();
+  });
+
+  async function isolatedDriver(namespace: string, pgvector = false) {
+    await pg.exec(`CREATE SCHEMA IF NOT EXISTS "${namespace}";`);
+    return new PGliteDriver({ client: pg, namespace, pgvector });
+  }
+
+  it("supports pushV1({ installExtensions: true, resolve }) and adding NOT NULL generated column to a populated table", async () => {
     const driver = new PGliteDriver({ client: pg, pgvector: true });
+
+    const docV1 = s
+      .model({
+        id: s.string().id(),
+        title: s.string(),
+        embedding: s.vector().dimension(3).omit("default"),
+      })
+      .index(["embedding"], {
+        type: "vector",
+        method: "hnsw",
+        metric: "cosine",
+      })
+      .map("rev_pg_ext_resolve");
+
+    const clientV1 = createClient({ driver, schema: { doc: docV1 } });
+    try {
+      // Vector extension is NOT installed yet; combining installExtensions + resolve must succeed!
+      const applied = await pushV1(clientV1, {
+        installExtensions: true,
+        resolve: async () => "recreate" as never,
+      });
+      expect(applied.outcome).toBe("applied");
+
+      // Populate table, then add a NOT NULL STORED generated column without default
+      await clientV1.doc.create({
+        data: { id: "d1", title: "Hello", embedding: [1, 0, 0] },
+      });
+
+      const docV2 = s
+        .model({
+          id: s.string().id(),
+          title: s.string(),
+          titleLower: s.string().generated("lower(title)", { stored: true }),
+          embedding: s.vector().dimension(3).omit("default"),
+        })
+        .index(["embedding"], {
+          type: "vector",
+          method: "hnsw",
+          metric: "cosine",
+        })
+        .map("rev_pg_ext_resolve");
+
+      const clientV2 = createClient({ driver, schema: { doc: docV2 } });
+      const addedGen = await pushV1(clientV2);
+      expect(addedGen.outcome).toBe("applied");
+      const row = await clientV2.doc.findFirst({
+        select: { id: true, titleLower: true },
+      });
+      expect(row).toEqual({ id: "d1", titleLower: "hello" });
+    } finally {
+      await clientV1.$disconnect();
+    }
+  });
+
+  it("blocks SQL 3VL oracle leaks under NOT search, supports standalone _distance shorthand, decodes gated non-nullable l2/ip as null, and computes _rank _relevance fallback", async () => {
+    await pg.exec("CREATE EXTENSION IF NOT EXISTS vector;");
+    const driver = await isolatedDriver("rev_3vl", true);
 
     const doc = s
       .model({
@@ -163,9 +233,8 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
   });
 
   it("clamps hnsw.ef_search <= 1000, restores GUCs safely inside fresh $transaction & aborted tx, and tunes $transaction([...]) batches", async () => {
-    const pg = new PGlite({ extensions: { vector } });
     await pg.exec("CREATE EXTENSION IF NOT EXISTS vector;");
-    const driver = new PGliteDriver({ client: pg, pgvector: true });
+    const driver = await isolatedDriver("rev_hnsw", true);
 
     const item = s
       .model({
@@ -274,66 +343,8 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
     }
   });
 
-  it("supports pushV1({ installExtensions: true, resolve }) and adding NOT NULL generated column to a populated table", async () => {
-    const pg = new PGlite({ extensions: { vector } });
-    const driver = new PGliteDriver({ client: pg, pgvector: true });
-
-    const docV1 = s
-      .model({
-        id: s.string().id(),
-        title: s.string(),
-        embedding: s.vector().dimension(3).omit("default"),
-      })
-      .index(["embedding"], {
-        type: "vector",
-        method: "hnsw",
-        metric: "cosine",
-      })
-      .map("rev_pg_ext_resolve");
-
-    const clientV1 = createClient({ driver, schema: { doc: docV1 } });
-    try {
-      // Vector extension is NOT installed yet; combining installExtensions + resolve must succeed!
-      const applied = await pushV1(clientV1, {
-        installExtensions: true,
-        resolve: async () => "recreate" as never,
-      });
-      expect(applied.outcome).toBe("applied");
-
-      // Populate table, then add a NOT NULL STORED generated column without default
-      await clientV1.doc.create({
-        data: { id: "d1", title: "Hello", embedding: [1, 0, 0] },
-      });
-
-      const docV2 = s
-        .model({
-          id: s.string().id(),
-          title: s.string(),
-          titleLower: s.string().generated("lower(title)", { stored: true }),
-          embedding: s.vector().dimension(3).omit("default"),
-        })
-        .index(["embedding"], {
-          type: "vector",
-          method: "hnsw",
-          metric: "cosine",
-        })
-        .map("rev_pg_ext_resolve");
-
-      const clientV2 = createClient({ driver, schema: { doc: docV2 } });
-      const addedGen = await pushV1(clientV2);
-      expect(addedGen.outcome).toBe("applied");
-      const row = await clientV2.doc.findFirst({
-        select: { id: true, titleLower: true },
-      });
-      expect(row).toEqual({ id: "d1", titleLower: "hello" });
-    } finally {
-      await clientV1.$disconnect();
-    }
-  });
-
   it("round-trips multi-column fulltext + mapped column + direct tsvector fulltext, preserves indexes on generated alter, and preserves data on DROP EXPRESSION", async () => {
-    const pg = new PGlite();
-    const driver = new PGliteDriver({ client: pg });
+    const driver = await isolatedDriver("rev_ft_rt");
 
     const articleV1 = s
       .model({
@@ -422,7 +433,7 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
 
       // Value computed before DROP EXPRESSION is STILL preserved!
       const row = await pg.query<{ v: string | null }>(
-        'SELECT "searchVec"::text AS v FROM "rev_pg_ft_rt" WHERE id = \'a1\''
+        'SELECT "searchVec"::text AS v FROM "rev_ft_rt"."rev_pg_ft_rt" WHERE id = \'a1\''
       );
       expect(row.rows[0]?.v).toContain("budget");
 
@@ -435,8 +446,7 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
   });
 
   it("round-trips 3-column and partial PostgreSQL fulltext GIN indexes as clean noops", async () => {
-    const pg = new PGlite();
-    const driver = new PGliteDriver({ client: pg });
+    const driver = await isolatedDriver("rev_ft_3col");
 
     const doc = s
       .model({
@@ -473,8 +483,7 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
   });
 
   it("plans a GIN Bitmap Index Scan on a typed fulltext index even under PostgreSQL generic prepared plans", async () => {
-    const pg = new PGlite();
-    const driver = new PGliteDriver({ client: pg });
+    const driver = await isolatedDriver("rev_ft_gen");
 
     const doc = s
       .model({
@@ -492,10 +501,10 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
     try {
       await pushV1(client);
       await pg.exec(`
-        INSERT INTO "rev_pg_ft_generic" (id, body)
+        INSERT INTO "rev_ft_gen"."rev_pg_ft_generic" (id, body)
         SELECT g, CASE WHEN g = 42 THEN 'rare zebra quantum token' ELSE 'common filler text ' || g END
         FROM generate_series(1, 3000) g;
-        ANALYZE "rev_pg_ft_generic";
+        ANALYZE "rev_ft_gen"."rev_pg_ft_generic";
         SET plan_cache_mode = force_generic_plan;
       `);
 
@@ -520,7 +529,7 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
       });
       expect(hits).toEqual([{ id: 42 }]);
       const idxRows = await pg.query<{ indexdef: string }>(
-        `SELECT indexdef FROM pg_indexes WHERE tablename = 'rev_pg_ft_generic' AND indexname = 'rev_pg_ft_generic_idx'`
+        `SELECT indexdef FROM pg_indexes WHERE schemaname = 'rev_ft_gen' AND tablename = 'rev_pg_ft_generic' AND indexname = 'rev_pg_ft_generic_idx'`
       );
       expect(idxRows.rows[0]?.indexdef).toContain("'english'::regconfig");
       await pg.exec(`PREPARE ft_generic_probe(text) AS ${querySql}`);
@@ -530,6 +539,7 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
       const planText = plan.rows.map((r) => r["QUERY PLAN"]).join("\n");
       expect(planText).toContain("Bitmap Index Scan on rev_pg_ft_generic_idx");
     } finally {
+      await pg.exec("DEALLOCATE ALL; SET plan_cache_mode = auto;");
       await client.$disconnect();
     }
   });
