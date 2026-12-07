@@ -66,75 +66,100 @@ function escapeIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
-const SQLITE_GENERATED_AS_RE = /\b(?:GENERATED\s+ALWAYS\s+)?AS\s*\(/i;
+const SQLITE_WHITESPACE_RE = /\s/;
+
+function skipSqliteWhitespaceAndComments(text: string, index: number): number {
+  let cursor = index;
+  while (cursor < text.length) {
+    while (cursor < text.length && SQLITE_WHITESPACE_RE.test(text[cursor]!)) {
+      cursor++;
+    }
+    const isComment =
+      (text[cursor] === "-" && text[cursor + 1] === "-") ||
+      (text[cursor] === "/" && text[cursor + 1] === "*");
+    if (!isComment) break;
+    cursor = skipSqlNonStructuralRegion(text, cursor);
+  }
+  return cursor;
+}
 
 /**
  * Recover the balanced SQL expression inside `GENERATED ALWAYS AS (<expr>)`
  * from SQLite's `sqlite_master.sql` column definition so table rebuilds can
  * re-emit unchanged generated columns verbatim.
+ *
+ * Uses quote- and comment-aware scanning after the leading column identifier so
+ * quoted identifiers, string literals, comments, or earlier parenthesized
+ * constraints containing `AS (` cannot hijack the match.
  */
 function extractSqliteGeneratedExpression(
   definitionText: string
 ): string | undefined {
-  const match = SQLITE_GENERATED_AS_RE.exec(definitionText);
-  if (!match) return undefined;
-  const start = match.index + match[0].length;
-  let depth = 1;
-  let inSingle = false;
-  let inDouble = false;
-  let inBlockComment = false;
-  for (let i = start; i < definitionText.length; i++) {
-    const ch = definitionText[i]!;
-    const next = definitionText[i + 1];
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i++;
-      }
+  const columnToken = readSqliteIdentifier(definitionText, 0);
+  if (!columnToken) return undefined;
+
+  let cursor = columnToken.end;
+  let depth = 0;
+  let exprStart = -1;
+  while (cursor < definitionText.length) {
+    cursor = skipSqliteWhitespaceAndComments(definitionText, cursor);
+    if (cursor >= definitionText.length) break;
+    const skipped = skipSqlNonStructuralRegion(definitionText, cursor);
+    if (skipped !== cursor) {
+      cursor = skipped;
       continue;
     }
-    if (inSingle) {
-      if (ch === "'") {
-        if (next === "'") i++;
-        else inSingle = false;
-      }
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"') {
-        if (next === '"') i++;
-        else inDouble = false;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      i++;
-      continue;
-    }
-    if (ch === "-" && next === "-") {
-      const nl = definitionText.indexOf("\n", i + 2);
-      if (nl === -1) break;
-      i = nl;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
+    const ch = definitionText[cursor]!;
     if (ch === "(") {
       depth++;
+      cursor++;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) depth--;
+      cursor++;
+      continue;
+    }
+    if (depth === 0) {
+      const token = readSqliteIdentifier(definitionText, cursor);
+      if (token) {
+        cursor = token.end;
+        if (!token.quoted && token.value.toUpperCase() === "AS") {
+          const afterAs = skipSqliteWhitespaceAndComments(
+            definitionText,
+            cursor
+          );
+          if (definitionText[afterAs] === "(") {
+            exprStart = afterAs + 1;
+            break;
+          }
+        }
+        continue;
+      }
+    }
+    cursor++;
+  }
+  if (exprStart === -1) return undefined;
+
+  let exprDepth = 1;
+  let i = exprStart;
+  while (i < definitionText.length) {
+    const skipped = skipSqlNonStructuralRegion(definitionText, i);
+    if (skipped !== i) {
+      i = skipped;
+      continue;
+    }
+    const ch = definitionText[i]!;
+    if (ch === "(") {
+      exprDepth++;
     } else if (ch === ")") {
-      depth--;
-      if (depth === 0) {
-        const expr = definitionText.slice(start, i).trim();
+      exprDepth--;
+      if (exprDepth === 0) {
+        const expr = definitionText.slice(exprStart, i).trim();
         return expr.length > 0 ? expr : undefined;
       }
     }
+    i++;
   }
   return undefined;
 }

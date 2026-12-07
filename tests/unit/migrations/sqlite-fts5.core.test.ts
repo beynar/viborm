@@ -8,6 +8,10 @@ import { SQLite3Driver } from "@drivers/sqlite3";
 import { extension, gate, rule } from "@extensions";
 import "@migrations/dialects/sqlite";
 import { SQLite3MigrationDriver } from "@migrations/drivers/sqlite";
+import {
+  formatGeneratedColumnMarker,
+  generatedColumnHash,
+} from "@migrations/generated-column";
 import { s } from "@schema";
 import { pushV1 } from "@src/migrations/push-v1";
 import { describe, expect, it } from "vitest";
@@ -421,8 +425,73 @@ describe("Phase 4: SQLite FTS5 fulltext search, sync triggers, introspection & h
           select: { id: true, _relevance: true },
         })
       ).rejects.toThrow("Undeclared full-text index");
+
+      // Naming an undeclared index on a model with an `.omit("always")` field MUST also be refused!
+      const omittedDoc = s
+        .model({
+          id: s.string().id(),
+          title: s.string(),
+          secretHash: s.string().omit("always"),
+        })
+        .index(["title"], { type: "fulltext", name: "omit_fts_title_idx" })
+        .map("rev_fts_omit_override");
+      const omitDriver = new SQLite3Driver();
+      const omitClient = createClient({
+        driver: omitDriver,
+        schema: { doc: omittedDoc },
+      });
+      try {
+        await pushV1(omitClient);
+        await expect(
+          omitClient.doc.findMany({
+            orderBy: {
+              _relevance: {
+                fields: ["title"],
+                search: "launchcode",
+                index: "some_external_fts_idx",
+              },
+            },
+            select: { id: true, _relevance: true },
+          })
+        ).rejects.toThrow("Undeclared full-text index");
+      } finally {
+        await omitClient.$disconnect();
+      }
     } finally {
       await base.$disconnect();
+    }
+  });
+
+  it("extracts SQLite generated expressions cleanly even when a column name or comment contains 'AS ('", async () => {
+    const driver = new SQLite3Driver();
+    const client = createClient({ driver, schema: {} });
+    const migDriver = new SQLite3MigrationDriver();
+    const expr = 'lower("name")';
+    const hash = generatedColumnHash(expr, true);
+    const marker = formatGeneratedColumnMarker({ stored: true, hash });
+    try {
+      await client.$executeRawUnsafe(
+        `CREATE TABLE "rev_sqlite_tricky_gen" (
+          "id" TEXT PRIMARY KEY,
+          "name" TEXT NOT NULL,
+          "weird AS (1) col" TEXT /* AS (999) */ GENERATED ALWAYS AS (${expr}) STORED /* ${marker} */
+        )`
+      );
+
+      const snapshot = await migDriver.introspect((sqlText, params) =>
+        driver._executeRaw(sqlText, params)
+      );
+      const table = snapshot.tables.find(
+        (t) => t.name === "rev_sqlite_tricky_gen"
+      );
+      const genCol = table?.columns.find((c) => c.name === "weird AS (1) col");
+      expect(genCol?.generated).toEqual({
+        expression: expr,
+        stored: true,
+        hash,
+      });
+    } finally {
+      await client.$disconnect();
     }
   });
 });

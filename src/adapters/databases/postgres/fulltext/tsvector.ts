@@ -21,10 +21,43 @@ function combinedTsVector(
   );
 }
 
-const PG_GIN_BODY_RE = /USING\s+gin\s*\(([\s\S]+)\)(?:\s+WHERE\s+[\s\S]+)?$/i;
+const PG_USING_GIN_OPEN_RE = /USING\s+gin\s*\(/i;
 const PG_TSVECTOR_TERM_EXACT_RE =
   /^to_tsvector\s*\(\s*'([^']+)'::regconfig\s*,\s*(?:COALESCE\s*\(\s*)?("(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)(?:\s*,\s*''(?:::[a-zA-Z_ ]+)?\s*\))?\s*\)$/i;
 const PG_BARE_IDENT_RE = /^("(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)$/;
+
+function extractGinKeyList(indexDef: string): string | undefined {
+  const match = PG_USING_GIN_OPEN_RE.exec(indexDef);
+  if (!match) return undefined;
+  const start = match.index + match[0].length;
+  let depth = 1;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = start; i < indexDef.length; i++) {
+    const ch = indexDef[i]!;
+    const next = indexDef[i + 1];
+    if (inSingle) {
+      if (ch === "'" && next === "'") i++;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"' && next === '"') i++;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        return indexDef.slice(start, i);
+      }
+    }
+  }
+  return undefined;
+}
 
 function unquotePgIdentifier(token: string): string {
   return token.startsWith('"') && token.endsWith('"')
@@ -102,6 +135,21 @@ function splitTopLevelConcat(expr: string): string[] {
   return parts;
 }
 
+/**
+ * Recursively flatten PostgreSQL's left-associative parenthesization of 3+
+ * concatenated `||` terms (e.g. `(((a || b) || c))` -> `[a, b, c]`).
+ */
+function flattenConcatTerms(expr: string): string[] {
+  const stripped = stripOuterParens(expr);
+  const parts = splitTopLevelConcat(stripped);
+  if (parts.length <= 1) return [stripped];
+  const out: string[] = [];
+  for (const part of parts) {
+    out.push(...flattenConcatTerms(part));
+  }
+  return out;
+}
+
 export interface TsvectorFulltextOptions {
   readonly defaultLanguage?: string | undefined;
 }
@@ -171,15 +219,13 @@ export function tsvectorFulltext(
       introspectIndex(row) {
         if (row.accessMethod !== "gin") return undefined;
         if (!row.indexDef) return undefined;
-        const bodyMatch = PG_GIN_BODY_RE.exec(row.indexDef);
-        if (!bodyMatch) return undefined;
-        const body = stripOuterParens(bodyMatch[1]!);
-        const terms = splitTopLevelConcat(body);
+        const keyList = extractGinKeyList(row.indexDef);
+        if (!keyList) return undefined;
+        const terms = flattenConcatTerms(keyList);
         const columns: string[] = [];
         let language: string | undefined;
         let hasTsVectorCall = false;
-        for (const rawTerm of terms) {
-          const term = stripOuterParens(rawTerm);
+        for (const term of terms) {
           const fnMatch = PG_TSVECTOR_TERM_EXACT_RE.exec(term);
           if (fnMatch) {
             hasTsVectorCall = true;

@@ -2243,8 +2243,8 @@ export class SqlQueries extends Queries {
     if (explicitIndex !== undefined && !matchedDeclaredIndex) {
       const hasReadGates =
         (this.domain?.project?.projected(model)?.gates.size ?? 0) > 0;
-      const hasAlwaysOmit = Object.values(model["~"].state.scalars).some(
-        (sc) => sc["~"].state.omitMode === "always"
+      const hasAlwaysOmit = objKeys(model["~"].state.scalars).some(
+        (field) => this.#ph(model, field).state.omit === "always"
       );
       if (hasReadGates || hasAlwaysOmit) {
         unsupported(

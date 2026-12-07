@@ -433,4 +433,42 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
       await clientV1.$disconnect();
     }
   });
+
+  it("round-trips 3-column and partial PostgreSQL fulltext GIN indexes as clean noops", async () => {
+    const pg = new PGlite();
+    const driver = new PGliteDriver({ client: pg });
+
+    const doc = s
+      .model({
+        id: s.string().id(),
+        status: s.string(),
+        title: s.string(),
+        summary: s.string(),
+        body: s.string(),
+      })
+      .index(["title", "summary", "body"], {
+        type: "fulltext",
+        language: "english",
+      })
+      .index(["body"], {
+        type: "fulltext",
+        language: "english",
+        name: "rev_pg_ft_partial_idx",
+        where: "status = 'published'",
+      })
+      .map("rev_pg_ft_3col_partial");
+
+    const client = createClient({ driver, schema: { doc } });
+    try {
+      const first = await pushV1(client);
+      expect(first.outcome).toBe("applied");
+
+      // Both the 3-column nested `||` index and the partial `WHERE (...)` index
+      // MUST introspect cleanly and diff as a noop.
+      const noop = await pushV1(client, { dryRun: true });
+      expect(noop.operations).toHaveLength(0);
+    } finally {
+      await client.$disconnect();
+    }
+  });
 });
