@@ -5,9 +5,11 @@ import {
   auditPackedPackage,
   compareReleaseVersions,
   hashArtifactBytes,
+  isTransientRegistryError,
   parseReleaseVersion,
   ReleaseContractError,
   resolveRegistryState,
+  retryTransientRegistryOperation,
   runReleaseCli,
   validateReleaseContract,
   verifyArtifactIntegrity,
@@ -305,19 +307,37 @@ test("release reuses exact-main CI and retains artifact gates", () => {
     assert.ok(releaseJobs.get(name)?.includes("!/docs/architecture/"));
   }
   // @viborm/studio: proven against the exact viborm tarball before anything
-  // is published, then published in its own approved job after viborm.
+  // is published, then published after viborm under the same single
+  // npm-production approval and verified in parallel without a second approval.
   assert.ok(publishJob.includes("      - studio-artifact\n"));
   assert.ok(
     releaseJobs
       .get("studio-artifact")
       ?.includes("node scripts/release-studio.mjs artifact")
   );
-  const studioJob = releaseJobs.get("publish-studio");
-  assert.ok(studioJob?.includes("      - publish\n"));
-  assert.ok(studioJob?.includes("name: npm-production"));
   assert.ok(
     // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion in the workflow
-    studioJob?.includes('npm publish "./release-studio/${STUDIO_TARBALL}"')
+    publishJob.includes('npm publish "./release-studio/${STUDIO_TARBALL}"')
+  );
+  assert.ok(
+    publishJob.indexOf("node scripts/release.mjs verify-registry") <
+      publishJob.indexOf("node scripts/release-studio.mjs registry-state"),
+    "viborm must be published and verified before @viborm/studio is published"
+  );
+  const approvedJobs = [...releaseJobs.entries()]
+    .filter(([, body]) => body.includes("name: npm-production"))
+    .map(([name]) => name);
+  assert.deepEqual(
+    approvedJobs,
+    ["publish"],
+    "only the publish job may require manual npm-production approval"
+  );
+  const verifyStudioJob = releaseJobs.get("verify-studio");
+  assert.ok(verifyStudioJob, "verify-studio job must verify studio on npm");
+  assert.ok(verifyStudioJob.includes("      - publish\n"));
+  assert.ok(!verifyStudioJob.includes("name: npm-production"));
+  assert.ok(
+    verifyStudioJob.includes("node scripts/release-studio.mjs verify-registry")
   );
 });
 // Without ./, npm parses release/<archive> as GitHub owner/repository shorthand.
@@ -601,5 +621,94 @@ await expectAsyncRefusal(
     ]),
   "was supplied more than once"
 );
+
+test("retries transient npm CDN and registry errors without retrying permanent failures", async () => {
+  for (const message of [
+    "npm install viborm@1.18.0 failed with exit code 1: npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/viborm/-/viborm-1.18.0.tgz - Not found",
+    "npm registry attestation query failed with status 404",
+    "npm registry attestation query failed with status 503",
+    "Could not query npm registry attestations",
+    "npm audit signatures failed: request failed, reason: ECONNRESET",
+  ]) {
+    const error =
+      message === "Could not query npm registry attestations"
+        ? new ReleaseContractError(message, {
+            cause: new TypeError("fetch failed"),
+          })
+        : new ReleaseContractError(message);
+    assert.equal(
+      isTransientRegistryError(error),
+      true,
+      `Expected transient classification for: ${message}`
+    );
+  }
+  for (const message of [
+    "npm install failed: npm error code ERESOLVE",
+    "npm signature audit found an invalid package signature",
+    "Registry integrity differs from release manifest",
+  ]) {
+    assert.equal(
+      isTransientRegistryError(new ReleaseContractError(message)),
+      false,
+      `Expected non-transient classification for: ${message}`
+    );
+  }
+
+  const slept = [];
+  let transientAttempts = 0;
+  const result = await retryTransientRegistryOperation(
+    () => {
+      transientAttempts += 1;
+      if (transientAttempts < 3) {
+        throw new ReleaseContractError(
+          "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/viborm/-/viborm-1.18.0.tgz"
+        );
+      }
+      return "installed";
+    },
+    {
+      delays: [10, 20, 30],
+      sleep: (ms) => {
+        slept.push(ms);
+        return Promise.resolve();
+      },
+    }
+  );
+  assert.equal(result, "installed");
+  assert.equal(transientAttempts, 3);
+  assert.deepEqual(slept, [10, 20]);
+
+  let permanentAttempts = 0;
+  await expectAsyncRefusal(
+    "non-transient registry error stops immediately",
+    () =>
+      retryTransientRegistryOperation(
+        () => {
+          permanentAttempts += 1;
+          throw new ReleaseContractError("npm error code ERESOLVE");
+        },
+        { delays: [10, 20], sleep: () => Promise.resolve() }
+      ),
+    "ERESOLVE"
+  );
+  assert.equal(permanentAttempts, 1);
+
+  let exhaustedAttempts = 0;
+  await expectAsyncRefusal(
+    "exhausted transient retries rethrow",
+    () =>
+      retryTransientRegistryOperation(
+        () => {
+          exhaustedAttempts += 1;
+          throw new ReleaseContractError(
+            "npm registry attestation query failed with status 503"
+          );
+        },
+        { delays: [10, 20], sleep: () => Promise.resolve() }
+      ),
+    "status 503"
+  );
+  assert.equal(exhaustedAttempts, 3);
+});
 
 console.log("release artifact contract: pass");

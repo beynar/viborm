@@ -272,6 +272,7 @@ jobs:
       id-token: write
     outputs:
       channel: ${{ steps.registry.outputs.channel }}
+      studio_publish_outcome: ${{ steps.studio-outcome.outputs.outcome }}
       tarball: ${{ steps.registry.outputs.tarball }}
       version: ${{ steps.registry.outputs.version }}
     steps:
@@ -340,22 +341,69 @@ jobs:
           --manifest release/viborm-release.json
           --require-present
 
-  # Its own job, after viborm is published and verified: a studio failure can
-  # neither publish viborm nor hold back viborm's GitHub release.
-  publish-studio:
-    name: Publish the studio to npm
+      # Publish @viborm/studio under the same single npm-production approval,
+      # only after viborm is published and verified. Studio steps use
+      # continue-on-error so a studio failure never holds back viborm's
+      # finalize job or immutable GitHub release; `verify-studio` surfaces any
+      # studio publication failure without requiring a second manual approval.
+      - name: Download the tested studio tarball
+        id: studio-download
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: viborm-studio-release
+          path: release-studio
+
+      - name: Check studio registry state
+        id: studio-registry
+        if: steps.studio-download.outcome == 'success'
+        continue-on-error: true
+        run: >-
+          node scripts/release-studio.mjs registry-state
+          --manifest release-studio/studio-release.json
+          --github-output "${GITHUB_OUTPUT}"
+
+      - name: Publish the studio through npm trusted publishing
+        id: studio-publish
+        if: >-
+          steps.studio-registry.outcome == 'success' &&
+          steps.studio-registry.outputs.publish == 'true'
+        continue-on-error: true
+        env:
+          STUDIO_CHANNEL: ${{ steps.studio-registry.outputs.channel }}
+          STUDIO_TARBALL: ${{ steps.studio-registry.outputs.tarball }}
+        run: >-
+          npm publish "./release-studio/${STUDIO_TARBALL}"
+          --tag "${STUDIO_CHANNEL}"
+          --access public
+
+      - name: Record studio publication outcome
+        id: studio-outcome
+        env:
+          DOWNLOAD_OUTCOME: ${{ steps.studio-download.outcome }}
+          PUBLISH_OUTCOME: ${{ steps.studio-publish.outcome }}
+          PUBLISH_REQUIRED: ${{ steps.studio-registry.outputs.publish }}
+          REGISTRY_OUTCOME: ${{ steps.studio-registry.outcome }}
+        run: |
+          if [ "${DOWNLOAD_OUTCOME}" = "success" ] && \
+             [ "${REGISTRY_OUTCOME}" = "success" ] && \
+             { [ "${PUBLISH_REQUIRED}" != "true" ] || [ "${PUBLISH_OUTCOME}" = "success" ]; }; then
+            echo "outcome=success" >> "${GITHUB_OUTPUT}"
+          else
+            echo "outcome=failure" >> "${GITHUB_OUTPUT}"
+          fi
+
+  # Verifies @viborm/studio on npm in parallel with `finalize`, with no second
+  # npm-production approval gate: a studio failure fails this job loudly
+  # without holding back viborm's GitHub release.
+  verify-studio:
+    name: Verify published studio on npm
     needs:
       - publish
       - studio-artifact
     runs-on: ubuntu-latest
-    # 20: an artifact download, one registry read, one `npm publish`, and the
-    # registry verification's ladder of about eight minutes (as viborm's).
-    timeout-minutes: 20
-    environment:
-      name: npm-production
-    permissions:
-      contents: read
-      id-token: write
+    # 15: artifact download plus the studio registry verification ladder (~8 min).
+    timeout-minutes: 15
     steps:
       - name: Check out the exact release revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -377,24 +425,16 @@ jobs:
           name: viborm-studio-release
           path: release-studio
 
-      - name: Check registry state
-        id: registry
-        run: >-
-          node scripts/release-studio.mjs registry-state
-          --manifest release-studio/studio-release.json
-          --github-output "${GITHUB_OUTPUT}"
-
-      - name: Publish through npm trusted publishing
-        if: steps.registry.outputs.publish == 'true'
+      - name: Require studio publication to have succeeded
         env:
-          STUDIO_CHANNEL: ${{ steps.registry.outputs.channel }}
-          STUDIO_TARBALL: ${{ steps.registry.outputs.tarball }}
-        run: >-
-          npm publish "./release-studio/${STUDIO_TARBALL}"
-          --tag "${STUDIO_CHANNEL}"
-          --access public
+          STUDIO_PUBLISH_OUTCOME: ${{ needs.publish.outputs.studio_publish_outcome }}
+        run: |
+          if [ "${STUDIO_PUBLISH_OUTCOME}" != "success" ]; then
+            echo "Publishing @viborm/studio failed in the publish job; inspect its logs." >&2
+            exit 1
+          fi
 
-      - name: Verify published registry bytes
+      - name: Verify published studio registry bytes
         run: >-
           node scripts/release-studio.mjs verify-registry
           --manifest release-studio/studio-release.json

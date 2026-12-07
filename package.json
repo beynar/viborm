@@ -362,7 +362,7 @@
     "db:run": "docker run -d --name baseorm -p 2222:5432 -e POSTGRES_DB=baseorm -e POSTGRES_PASSWORD=password postgres",
     "db:push": "prisma db push",
     "db:generate": "prisma generate",
-    "package:build": "node scripts/run-node-safe.mjs 1280 300000 node_modules/tsdown/dist/run.mjs",
+    "package:build": "VIBORM_TSDOWN_STAGE=dts node scripts/run-node-safe.mjs 1280 300000 node_modules/tsdown/dist/run.mjs && VIBORM_TSDOWN_STAGE=runtime node scripts/run-node-safe.mjs 1280 300000 node_modules/tsdown/dist/run.mjs",
     "probes": "node scripts/probe-corpus.mjs",
     "package:dev": "tsdown --watch",
     "package:lint": "publint run --strict && attw --pack . --profile esm-only",
