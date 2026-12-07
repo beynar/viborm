@@ -84,3 +84,9 @@ auditConfig:
     - GHSA-m6qr-m48x-3xhh
     - GHSA-w3gc-668g-rf8f
     - GHSA-9239-v992-p74f
+    # Docs-site-only advisories (published 2026-12-07) reachable solely through
+    # docs > blume > @astrojs/vercel > @vercel/nft > @mapbox/node-pre-gyp >
+    # tar < 8.0.0. Never shipped in viborm or @viborm/studio. Drop once
+    # blume/vercel upgrade these transitive dependencies.
+    - GHSA-5qxq-cgm8-6j7r
+    - GHSA-343g-5v7x-x325
