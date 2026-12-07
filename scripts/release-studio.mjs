@@ -337,8 +337,9 @@ function readManifest(argv) {
 
 async function registryState(argv) {
   const { manifest, githubOutput } = readManifest(argv);
-  const integrity = await retryTransientRegistryOperation(() =>
-    registryIntegrity(manifest)
+  const integrity = await retryTransientRegistryOperation(
+    () => registryIntegrity(manifest),
+    { delays: [2000, 4000, 8000] }
   );
   const state = studioRegistryState(manifest, integrity);
   if (githubOutput) {

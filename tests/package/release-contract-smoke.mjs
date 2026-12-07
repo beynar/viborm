@@ -329,15 +329,40 @@ test("release reuses exact-main CI and retains artifact gates", () => {
     .map(([name]) => name);
   assert.deepEqual(
     approvedJobs,
-    ["publish"],
-    "only the publish job may require manual npm-production approval"
+    ["publish", "publish-studio-recovery"],
+    "only publish and the conditional studio recovery job may use npm-production"
   );
   const verifyStudioJob = releaseJobs.get("verify-studio");
   assert.ok(verifyStudioJob, "verify-studio job must verify studio on npm");
   assert.ok(verifyStudioJob.includes("      - publish\n"));
+  assert.ok(
+    verifyStudioJob.includes(
+      "if: needs.publish.outputs.studio_publish_outcome == 'success'"
+    )
+  );
   assert.ok(!verifyStudioJob.includes("name: npm-production"));
   assert.ok(
     verifyStudioJob.includes("node scripts/release-studio.mjs verify-registry")
+  );
+  const recoveryStudioJob = releaseJobs.get("publish-studio-recovery");
+  assert.ok(
+    recoveryStudioJob,
+    "publish-studio-recovery must allow retrying studio after main advances"
+  );
+  assert.ok(
+    recoveryStudioJob.includes(
+      "if: needs.publish.outputs.studio_publish_outcome != 'success'"
+    )
+  );
+  assert.ok(recoveryStudioJob.includes("name: npm-production"));
+  assert.ok(
+    recoveryStudioJob.includes("node scripts/release.mjs verify-registry")
+  );
+  assert.ok(
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion in the workflow
+    recoveryStudioJob.includes(
+      'npm publish "./release-studio/${STUDIO_TARBALL}"'
+    )
   );
 });
 // Without ./, npm parses release/<archive> as GitHub owner/repository shorthand.
@@ -629,6 +654,10 @@ test("retries transient npm CDN and registry errors without retrying permanent f
     "npm registry attestation query failed with status 503",
     "Could not query npm registry attestations",
     "npm audit signatures failed: request failed, reason: ECONNRESET",
+    "npm registry query for @viborm/studio@1.18.0 failed with exit code 1: npm error code ERESPONSETIMEOUT\nnpm error network timeout at: https://registry.npmjs.org/@viborm%2fstudio",
+    "npm registry query failed: npm error code ECONNECTIONTIMEOUT",
+    "npm registry query failed: npm error code EIDLETIMEOUT",
+    "npm registry query failed: npm error code ETRANSFERTIMEOUT",
   ]) {
     const error =
       message === "Could not query npm registry attestations"

@@ -117,9 +117,13 @@ studio, packs exactly its CLI, its app, its manifest and its notices, and
 smoke-tests it against the exact `viborm` tarball (a clean project with a
 PGlite config, the studio started as a user starts it). `publish` waits for that proof, so both packages ship or neither does. Under
 the single `npm-production` approval, `publish` publishes and verifies `viborm`
-first and then publishes `@viborm/studio` without letting a studio failure hold
-back `viborm` or its GitHub release; `verify-studio` then verifies the
-published studio bytes on npm in parallel with `finalize`. A re-run skips a
+first and then publishes `@viborm/studio` within a bounded step budget without
+letting a studio failure hold back `viborm` or its GitHub release;
+`verify-studio` then verifies the published studio bytes on npm in parallel
+with `finalize` without a second approval. If studio publication fails inside
+`publish`, `publish-studio-recovery` activates behind `npm-production` so the
+original run's tested studio tarball can be retried after verifying the
+published `viborm` release, even if `main` has moved on. A re-run skips a
 studio version already on npm with the same bytes and refuses one with other
 bytes.
 

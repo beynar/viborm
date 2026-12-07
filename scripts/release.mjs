@@ -1168,7 +1168,7 @@ const REGISTRY_PROPAGATION_RETRY_DELAYS_MS = Object.freeze([
   2000, 4000, 8000, 15_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000,
 ]);
 const TRANSIENT_REGISTRY_ERROR_PATTERN =
-  /\b(?:E404|404 Not Found|E429|429 Too Many Requests|E5\d\d|50[0234]\b|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EPIPE|fetch failed|status (?:404|408|429|5\d\d))\b/i;
+  /\b(?:E404|404 Not Found|E429|429 Too Many Requests|E5\d\d|50[0234]\b|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNECTIONTIMEOUT|EIDLETIMEOUT|ERESPONSETIMEOUT|ETRANSFERTIMEOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EPIPE|fetch failed|network timeout at:|status (?:404|408|429|5\d\d))\b/i;
 
 export function isTransientRegistryError(error) {
   if (!(error instanceof Error)) {
