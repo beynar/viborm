@@ -5,6 +5,7 @@
 
 import { createClient } from "@client/client";
 import { SQLite3Driver } from "@drivers/sqlite3";
+import { extension, gate, rule } from "@extensions";
 import "@migrations/dialects/sqlite";
 import { SQLite3MigrationDriver } from "@migrations/drivers/sqlite";
 import { s } from "@schema";
@@ -303,6 +304,125 @@ describe("Phase 4: SQLite FTS5 fulltext search, sync triggers, introspection & h
       expect(withInclude[0]!.author.name).toBe("Ada");
     } finally {
       await client.$disconnect();
+    }
+  });
+
+  it("rebuilds SQLite tables holding existing generated columns when adding a second generated column", async () => {
+    const itemV1 = s
+      .model({
+        id: s.string().id(),
+        name: s.string(),
+        normalizedName: s.string().generated("lower({name})", { stored: true }),
+      })
+      .map("rev_sqlite_gen_rebuild");
+
+    const driver = new SQLite3Driver();
+    const clientV1 = createClient({ driver, schema: { item: itemV1 } });
+    try {
+      const first = await pushV1(clientV1);
+      expect(first.outcome).toBe("applied");
+      await clientV1.item.create({ data: { id: "i1", name: "Alpha" } });
+
+      // Adding a second generated column forces a SQLite table rebuild from
+      // the live introspected snapshot, which must carry `normalizedName`'s expression.
+      const itemV2 = s
+        .model({
+          id: s.string().id(),
+          name: s.string(),
+          normalizedName: s
+            .string()
+            .generated("lower({name})", { stored: true }),
+          nameLen: s.int().generated("length({name})", { stored: false }),
+        })
+        .map("rev_sqlite_gen_rebuild");
+
+      const clientV2 = createClient({ driver, schema: { item: itemV2 } });
+      const second = await pushV1(clientV2);
+      expect(second.outcome).toBe("applied");
+      const noop = await pushV1(clientV2, { dryRun: true });
+      expect(noop.operations).toHaveLength(0);
+
+      const row = await clientV2.item.findFirst({
+        select: { id: true, normalizedName: true, nameLen: true },
+      });
+      expect(row).toEqual({
+        id: "i1",
+        normalizedName: "alpha",
+        nameLen: 5,
+      });
+    } finally {
+      await clientV1.$disconnect();
+    }
+  });
+
+  it("refuses full-text index overrides that target restricted or undeclared fields on SQLite FTS5", async () => {
+    const doc = s
+      .model({
+        id: s.string().id(),
+        isPublic: s.boolean(),
+        title: s.string(),
+        secret: s.string(),
+      })
+      .index(["title"], { type: "fulltext", name: "sec_fts_title_idx" })
+      .index(["secret"], { type: "fulltext", name: "sec_fts_secret_idx" })
+      .map("rev_fts_gate_override");
+
+    const driver = new SQLite3Driver();
+    const base = createClient({ driver, schema: { doc } });
+    const gated = base.$extends(
+      extension(
+        "gate-secret",
+        rule({
+          doc: {
+            read: {
+              fields: {
+                secret: gate({ isPublic: true }),
+              },
+            },
+          },
+        })
+      )
+    );
+    try {
+      await pushV1(base);
+      await base.doc.create({
+        data: {
+          id: "d1",
+          isPublic: false,
+          title: "public headline",
+          secret: "topsecret launchcode",
+        },
+      });
+
+      // Scoring readable `title` while naming the index over restricted `secret` MUST be refused!
+      await expect(
+        gated.doc.findMany({
+          orderBy: {
+            _relevance: {
+              fields: ["title"],
+              search: "launchcode",
+              index: "sec_fts_secret_idx",
+            },
+          },
+          select: { id: true, _relevance: true },
+        })
+      ).rejects.toThrow("covers fields outside");
+
+      // Naming an undeclared index on a model with restricted fields MUST also be refused!
+      await expect(
+        gated.doc.findMany({
+          orderBy: {
+            _relevance: {
+              fields: ["title"],
+              search: "launchcode",
+              index: "some_external_fts_idx",
+            },
+          },
+          select: { id: true, _relevance: true },
+        })
+      ).rejects.toThrow("Undeclared full-text index");
+    } finally {
+      await base.$disconnect();
     }
   });
 });

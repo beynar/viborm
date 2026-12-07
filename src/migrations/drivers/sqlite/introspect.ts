@@ -66,6 +66,79 @@ function escapeIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+const SQLITE_GENERATED_AS_RE = /\b(?:GENERATED\s+ALWAYS\s+)?AS\s*\(/i;
+
+/**
+ * Recover the balanced SQL expression inside `GENERATED ALWAYS AS (<expr>)`
+ * from SQLite's `sqlite_master.sql` column definition so table rebuilds can
+ * re-emit unchanged generated columns verbatim.
+ */
+function extractSqliteGeneratedExpression(
+  definitionText: string
+): string | undefined {
+  const match = SQLITE_GENERATED_AS_RE.exec(definitionText);
+  if (!match) return undefined;
+  const start = match.index + match[0].length;
+  let depth = 1;
+  let inSingle = false;
+  let inDouble = false;
+  let inBlockComment = false;
+  for (let i = start; i < definitionText.length; i++) {
+    const ch = definitionText[i]!;
+    const next = definitionText[i + 1];
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        if (next === "'") i++;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        if (next === '"') i++;
+        else inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      const nl = definitionText.indexOf("\n", i + 2);
+      if (nl === -1) break;
+      i = nl;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        const expr = definitionText.slice(start, i).trim();
+        return expr.length > 0 ? expr : undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
  * A pragma's integer column, as a number.
  *
@@ -625,14 +698,22 @@ export async function introspect(
     const definitions = sqliteTableDefinitions(tableRow.sql ?? "");
     const generatedByColumn = new Map<
       string,
-      { readonly stored: boolean; readonly hash: string }
+      {
+        readonly stored: boolean;
+        readonly hash: string;
+        readonly expression?: string | undefined;
+      }
     >();
     let hasUnmanagedGenerated = false;
     for (const definition of definitions) {
       if (!sqliteDefinitionKeywords(definition.text).includes("AS")) continue;
       const marker = parseGeneratedColumnMarker(definition.text);
       if (marker && definition.columnName !== undefined) {
-        generatedByColumn.set(definition.columnName.toLowerCase(), marker);
+        const expression = extractSqliteGeneratedExpression(definition.text);
+        generatedByColumn.set(definition.columnName.toLowerCase(), {
+          ...marker,
+          ...(expression !== undefined ? { expression } : {}),
+        });
       } else {
         hasUnmanagedGenerated = true;
       }

@@ -1070,13 +1070,27 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       }
     }
 
-    for (const idx of table.indexes) {
-      const created = this.generateCreateIndex(
-        { type: "createIndex", tableName: table.name, index: idx },
-        context
-      );
-      if (typeof created === "string") statements.push(created);
-      else statements.push(...created);
+    if (table.indexes.length > 0) {
+      const existing = this.schemaAtOperation(context);
+      const tableContext: DDLContext = {
+        ...context,
+        currentSchema: {
+          ...(existing ?? { tables: [] }),
+          tables: [
+            ...(existing?.tables.filter((t) => t.name !== table.name) ?? []),
+            table,
+          ],
+        },
+        precedingOperations: undefined,
+      };
+      for (const idx of table.indexes) {
+        const created = this.generateCreateIndex(
+          { type: "createIndex", tableName: table.name, index: idx },
+          tableContext
+        );
+        if (typeof created === "string") statements.push(created);
+        else statements.push(...created);
+      }
     }
 
     for (const fk of table.foreignKeys) {

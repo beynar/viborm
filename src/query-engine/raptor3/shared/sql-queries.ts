@@ -2210,6 +2210,7 @@ export class SqlQueries extends Queries {
     const declaredIndexes = model["~"].state.indexes;
     let resolvedIndexName = explicitIndex;
     let resolvedLanguage = language;
+    let matchedDeclaredIndex = false;
     for (const idx of declaredIndexes) {
       const opts = idx.options as
         | { type?: string; name?: string; language?: string }
@@ -2221,6 +2222,14 @@ export class SqlQueries extends Queries {
       const idxName = opts.name ?? `${tableName}_${idx.fields.join("_")}_idx`;
       if (explicitIndex !== undefined) {
         if (idxName === explicitIndex) {
+          // Never allow an explicit index override to read/score fields outside
+          // the requested (and gate-checked) `fields` list.
+          if (idx.fields.some((f) => !fields.includes(f))) {
+            unsupported(
+              `Full-text index "${explicitIndex}" covers fields outside [${fields.join(", ")}].`
+            );
+          }
+          matchedDeclaredIndex = true;
           resolvedIndexName = idxName;
           resolvedLanguage ??= opts.language;
           break;
@@ -2229,6 +2238,18 @@ export class SqlQueries extends Queries {
         resolvedIndexName ??= idxName;
         resolvedLanguage ??= opts.language;
         break;
+      }
+    }
+    if (explicitIndex !== undefined && !matchedDeclaredIndex) {
+      const hasReadGates =
+        (this.domain?.project?.projected(model)?.gates.size ?? 0) > 0;
+      const hasAlwaysOmit = Object.values(model["~"].state.scalars).some(
+        (sc) => sc["~"].state.omitMode === "always"
+      );
+      if (hasReadGates || hasAlwaysOmit) {
+        unsupported(
+          `Undeclared full-text index "${explicitIndex}" cannot be used on a model with restricted fields.`
+        );
       }
     }
     return {

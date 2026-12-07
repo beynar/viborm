@@ -350,6 +350,7 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
       })
       .index(["title", "body"], { type: "fulltext", language: "english" })
       .index(["searchVec"], { type: "fulltext" })
+      .index(["searchVec", "body"], { type: "fulltext", language: "english" })
       .map("rev_pg_ft_rt");
 
     const clientV1 = createClient({ driver, schema: { article: articleV1 } });
@@ -388,6 +389,7 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
         })
         .index(["title", "body"], { type: "fulltext", language: "english" })
         .index(["searchVec"], { type: "fulltext" })
+        .index(["searchVec", "body"], { type: "fulltext", language: "english" })
         .map("rev_pg_ft_rt");
 
       const clientV2 = createClient({ driver, schema: { article: articleV2 } });
@@ -396,7 +398,7 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
       const noop2 = await pushV1(clientV2, { dryRun: true });
       expect(noop2.operations).toHaveLength(0);
 
-      // Convert generated -> plain column: DROP EXPRESSION preserves existing tsvector values!
+      // Convert generated -> plain column requires destructive consent, then DROP EXPRESSION preserves existing tsvector values!
       const articleV3 = s
         .model({
           id: s.string().id(),
@@ -406,10 +408,14 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
         })
         .index(["title", "body"], { type: "fulltext", language: "english" })
         .index(["searchVec"], { type: "fulltext" })
+        .index(["searchVec", "body"], { type: "fulltext", language: "english" })
         .map("rev_pg_ft_rt");
 
       const clientV3 = createClient({ driver, schema: { article: articleV3 } });
-      const droppedGen = await pushV1(clientV3);
+      await expect(pushV1(clientV3)).rejects.toThrow("consent");
+      const previewV3 = await pushV1(clientV3, { dryRun: true });
+      expect(previewV3.destructive).toBe(true);
+      const droppedGen = await pushV1(clientV3, { consent: previewV3.consent });
       expect(droppedGen.outcome).toBe("applied");
       const noop3 = await pushV1(clientV3, { dryRun: true });
       expect(noop3.operations).toHaveLength(0);
@@ -419,6 +425,10 @@ describe("Dual adversarial review regressions (live PGlite + pgvector)", () => {
         'SELECT "searchVec"::text AS v FROM "rev_pg_ft_rt" WHERE id = \'a1\''
       );
       expect(row.rows[0]?.v).toContain("budget");
+
+      // Converting ordinary -> generated also requires destructive consent!
+      const clientV4 = createClient({ driver, schema: { article: articleV2 } });
+      await expect(pushV1(clientV4)).rejects.toThrow("consent");
     } finally {
       await clientV1.$disconnect();
     }

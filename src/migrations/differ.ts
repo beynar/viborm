@@ -1090,6 +1090,7 @@ export function isDestructiveOperation(operation: DiffOperation): boolean {
     operation.type === "alterColumn" &&
     (normalizeType(operation.from.type) !== normalizeType(operation.to.type) ||
       (operation.from.nullable && !operation.to.nullable) ||
+      Boolean(operation.from.generated) !== Boolean(operation.to.generated) ||
       decimalChangeNarrows(operation.from, operation.to))
   );
 }
@@ -1109,6 +1110,10 @@ export function getDestructiveOperationDescriptions(
         );
       if (op.from.nullable && !op.to.nullable)
         descriptions.push(`Make ${col} NOT NULL (fails if NULLs exist)`);
+      if (Boolean(op.from.generated) !== Boolean(op.to.generated))
+        descriptions.push(
+          `Convert ${col} ${op.to.generated ? "to" : "from"} a generated column (may discard stored values)`
+        );
       if (
         op.from.decimal &&
         op.to.decimal &&
