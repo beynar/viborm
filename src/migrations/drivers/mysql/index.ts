@@ -1261,7 +1261,17 @@ export class MySQLMigrationDriver
       : undefined;
     const betweenDropAndAdd =
       dropPkIdx !== undefined && addPkIdx !== undefined && addPkIdx > dropPkIdx
-        ? ops.slice(dropPkIdx + 1, addPkIdx)
+        ? ops
+            .map((op, index) => ({ op, index }))
+            .slice(dropPkIdx + 1, addPkIdx)
+            .filter(
+              ({ index }) =>
+                !(
+                  (deferAddAuto && index === addAutoIdx) ||
+                  (deferAlterAutoOn && index === alterAutoOnIdx)
+                )
+            )
+            .map(({ op }) => op)
         : [];
     const intermediateTouchesOldPk = betweenDropAndAdd.some(
       (op) =>
@@ -1275,6 +1285,18 @@ export class MySQLMigrationDriver
           op.tableName === tableName &&
           oldPkCols.has(op.columnName))
     );
+    const betweenTouchedCols = new Set<string>();
+    for (const op of betweenDropAndAdd) {
+      if (
+        (op.type === "dropColumn" || op.type === "alterColumn") &&
+        op.tableName === tableName
+      ) {
+        betweenTouchedCols.add(op.columnName);
+      } else if (op.type === "renameColumn" && op.tableName === tableName) {
+        betweenTouchedCols.add(op.from);
+        betweenTouchedCols.add(op.to);
+      }
+    }
     const needsAutoPreserve =
       dropPkIdx !== undefined &&
       dropAutoColIdx === undefined &&
@@ -1287,17 +1309,56 @@ export class MySQLMigrationDriver
       addPkOp !== undefined &&
       addPkLead === finalAutoColName &&
       finalAutoColName === autoColBeforeDrop.name;
-    // When an intermediate op drops/alters/renames another column of the old PK
-    // (e.g. PK(id AUTO_INCREMENT, b) -> PK(id) + b nullable) and every column of
-    // the new PK already exists, swap the PK right at dropPkIdx before those ops.
-    const earlyReplacePk =
-      needsAtomicAutoPkReplace &&
+    const atomicAutoPromotion =
+      !needsAutoPreserve &&
+      dropPkIdx !== undefined &&
+      addPkOp !== undefined &&
+      dropAutoColIdx === undefined &&
+      !coalesceAutoOffWithDropPk &&
+      (deferAddAuto || deferAlterAutoOn);
+    const canEarlyAutoPromotion =
+      atomicAutoPromotion &&
       intermediateTouchesOldPk &&
-      !deferAddAuto &&
-      !deferAlterAutoOn &&
-      addPkOp.primaryKey.columns.every((c) => existingColsBeforeDrop.has(c));
+      addPkOp.primaryKey.columns.every((c) => {
+        if (
+          deferAddAuto &&
+          addAutoIdx !== undefined &&
+          (ops[addAutoIdx] as AddColumnOperation).column.name === c
+        ) {
+          return !(existingColsBeforeDrop.has(c) || betweenTouchedCols.has(c));
+        }
+        if (
+          deferAlterAutoOn &&
+          alterAutoOnIdx !== undefined &&
+          (ops[alterAutoOnIdx] as AlterColumnOperation).to.name === c
+        ) {
+          const alterOp = ops[alterAutoOnIdx] as AlterColumnOperation;
+          return (
+            existingColsBeforeDrop.has(alterOp.columnName) &&
+            !betweenTouchedCols.has(alterOp.columnName) &&
+            (alterOp.columnName === c ||
+              !(existingColsBeforeDrop.has(c) || betweenTouchedCols.has(c)))
+          );
+        }
+        return existingColsBeforeDrop.has(c) && !betweenTouchedCols.has(c);
+      });
+    // When an intermediate op drops/alters/renames another column of the old PK
+    // (e.g. PK(id AUTO_INCREMENT, b) -> PK(id) + b nullable, or PK(code) ->
+    // drop code + add AUTO_INCREMENT PK(id)) and the new PK columns are ready,
+    // swap the PK atomically at dropPkIdx so sql_require_primary_key=ON holds.
+    const earlyReplacePk =
+      (needsAtomicAutoPkReplace &&
+        intermediateTouchesOldPk &&
+        !deferAddAuto &&
+        !deferAlterAutoOn &&
+        addPkOp.primaryKey.columns.every((c) =>
+          existingColsBeforeDrop.has(c)
+        )) ||
+      canEarlyAutoPromotion;
     const deferDropPk =
-      needsAtomicAutoPkReplace && !intermediateTouchesOldPk && !earlyReplacePk;
+      (needsAtomicAutoPkReplace || atomicAutoPromotion) &&
+      !intermediateTouchesOldPk &&
+      !earlyReplacePk;
 
     // General AUTO_INCREMENT preservation: if neither early nor deferred atomic
     // PK replacement applies (e.g. PK(id) -> UNIQUE(id), PK(id) -> INDEX(id),
@@ -1351,12 +1412,31 @@ export class MySQLMigrationDriver
         ];
       }
       if (earlyReplacePk && addPkOp) {
+        const clauses: string[] = ["DROP PRIMARY KEY"];
+        if (canEarlyAutoPromotion && deferAddAuto && addAutoIdx !== undefined) {
+          const addOp = ops[addAutoIdx] as AddColumnOperation;
+          clauses.push(
+            `ADD COLUMN ${this.generateColumnDef(addOp.column, context)}`
+          );
+        }
+        if (
+          canEarlyAutoPromotion &&
+          deferAlterAutoOn &&
+          alterAutoOnIdx !== undefined
+        ) {
+          const alterOp = ops[alterAutoOnIdx] as AlterColumnOperation;
+          const colDef = this.generateColumnDef(alterOp.to, context);
+          clauses.push(
+            alterOp.columnName === alterOp.to.name
+              ? `MODIFY COLUMN ${colDef}`
+              : `CHANGE COLUMN ${this.escapeIdentifier(alterOp.columnName)} ${colDef}`
+          );
+        }
         const cols = addPkOp.primaryKey.columns
           .map((c) => this.escapeIdentifier(c))
           .join(", ");
-        return [
-          `ALTER TABLE ${tableRef} DROP PRIMARY KEY, ADD PRIMARY KEY (${cols})`,
-        ];
+        clauses.push(`ADD PRIMARY KEY (${cols})`);
+        return [`ALTER TABLE ${tableRef} ${clauses.join(", ")}`];
       }
       if (deferDropPk) return [];
       if (coalesceAutoOffWithDropPk && alterAutoOffIdx !== undefined) {

@@ -559,6 +559,68 @@ export abstract class MigrationDriver extends RuntimeMigrationDriver {
               : table
           ),
         };
+      } else if (operation.type === "createIndex") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  indexes: [
+                    ...table.indexes.filter(
+                      (idx) => idx.name !== operation.index.name
+                    ),
+                    operation.index,
+                  ],
+                }
+              : table
+          ),
+        };
+      } else if (operation.type === "dropIndex") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  indexes: table.indexes.filter(
+                    (idx) => idx.name !== operation.indexName
+                  ),
+                }
+              : table
+          ),
+        };
+      } else if (operation.type === "addUniqueConstraint") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  uniqueConstraints: [
+                    ...table.uniqueConstraints.filter(
+                      (uq) => uq.name !== operation.constraint.name
+                    ),
+                    operation.constraint,
+                  ],
+                }
+              : table
+          ),
+        };
+      } else if (operation.type === "dropUniqueConstraint") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  uniqueConstraints: table.uniqueConstraints.filter(
+                    (uq) => uq.name !== operation.constraintName
+                  ),
+                }
+              : table
+          ),
+        };
       }
     }
     return snapshot;

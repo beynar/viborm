@@ -620,6 +620,17 @@ export class SqlQueries extends Queries {
    * (`capabilities.joinsToOneLaterally`), where `open` and no relation budget
    * holds; none otherwise. Every projection lowered inside reads its own.
    */
+  #hasCtidRelevanceOrder(orderBy: unknown): boolean {
+    if (this.#a.fulltext?.requiresBaseTableCtid !== true || !orderBy)
+      return false;
+    const entries = isArr(orderBy) ? orderBy : [orderBy];
+    return entries.some(
+      (entry) =>
+        typeof entry === "object" &&
+        entry !== null &&
+        (entry as Input)._relevance !== undefined
+    );
+  }
   #lateralScope<T>(open: boolean, lower: () => T): [T, Sql[]] {
     const outer = this.#laterals;
     const joins: Sql[] = [];
@@ -1321,7 +1332,7 @@ export class SqlQueries extends Queries {
     if (value === null || value === undefined) return this.#null;
     const member = state.array === true;
     if (member && isArr(value))
-      return this.#listValue(state, value, field, this.natType(scalar));
+      return this.#listValue(state, value, field, scalar["~"].nativeType);
     const lit = this.#lit;
     if (isCompact(id))
       return lit.id(encodeIdentifier(id, value), id.representation);
@@ -1368,7 +1379,7 @@ export class SqlQueries extends Queries {
         const admitted = validateIsoTime(value);
         const wire = "value" in admitted ? admitted.value : value;
         return typeof wire === "string" && lit.time
-          ? lit.time(wire, member ? undefined : this.natType(scalar))
+          ? lit.time(wire, scalar["~"].nativeType)
           : this.#literal(wire);
       }
       default:
@@ -1862,6 +1873,8 @@ export class SqlQueries extends Queries {
       operator === "contains" ||
       operator === "startsWith" ||
       operator === "endsWith";
+    const isNormalizedTime =
+      state?.type === "time" && !isList && ex.normalizeTime !== undefined;
     const exact = (expression: Sql, field = scalar) =>
       text
         ? ex.caseSensitiveText(
@@ -1869,7 +1882,9 @@ export class SqlQueries extends Queries {
             field?.physical.nativeType,
             pattern || insensitive
           )
-        : expression;
+        : isNormalizedTime
+          ? ex.normalizeTime!(expression, field?.physical.nativeType)
+          : expression;
     const nativeType = scalar?.physical.nativeType;
     const folded =
       text && insensitive
@@ -1960,7 +1975,7 @@ export class SqlQueries extends Queries {
           ? op.notIn(exact(column), list)
           : text
             ? op.exactTextIn(column, list, nativeType)
-            : op.in(column, list);
+            : op.in(exact(column), list);
       }
       case "contains":
       case "startsWith":
@@ -3941,24 +3956,11 @@ export class SqlQueries extends Queries {
       bounded = page.l !== undefined || page.f !== undefined;
       distinct = Boolean(page.d);
       gated = bounded || distinct;
-      const orderEntries = isArr(args.orderBy)
-        ? args.orderBy
-        : args.orderBy
-          ? [args.orderBy]
-          : [];
       canWrap =
         src === undefined &&
         !controls.forUpdate &&
         !(gated && page.j) &&
-        !(
-          this.#a.fulltext?.requiresBaseTableCtid === true &&
-          orderEntries.some(
-            (entry) =>
-              typeof entry === "object" &&
-              entry !== null &&
-              entry._relevance !== undefined
-          )
-        );
+        !this.#hasCtidRelevanceOrder(args.orderBy);
       this.#readColumns = projected;
       [projection, laterals] = this.#lateralScope(canWrap, () =>
         this.lowerProjection(prepared, alias, controls.purpose !== undefined)
@@ -4765,7 +4767,11 @@ export class SqlQueries extends Queries {
       distinct = Boolean(window.d);
       gated = bounded || distinct;
       canWrap =
-        !(linkRow || (gated && window.j)) &&
+        !(
+          linkRow ||
+          (gated && window.j) ||
+          this.#hasCtidRelevanceOrder(nested.orderBy)
+        ) &&
         (this.#cap.joinsToOneLaterally === true || distinct);
       if (!unpaged) this.#readColumns = childProjected;
       [child, laterals] = this.#lateralScope(

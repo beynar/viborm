@@ -320,4 +320,46 @@ describe("upstream ORM audit — pure driver, URL, error-mapping & cross-realm c
     expect(releases[1]?.[0]).toBe("stale");
     expect(releases[1]?.[1]).toBeInstanceOf(Error);
   });
+
+  test("F-37: PgDriver validateConnection catches async client 'error' events during probe without crashing", async () => {
+    const releases: unknown[][] = [];
+    let connects = 0;
+    const crashing = Object.assign(new EventEmitter(), {
+      query: () =>
+        new Promise(() => {
+          // Emit a socket-level 'error' event while SELECT 1 is in flight.
+          queueMicrotask(() => {
+            crashing.emit("error", new Error("ECONNRESET during probe"));
+          });
+        }),
+      release: (...args: unknown[]) => releases.push(["crashing", ...args]),
+    });
+    const healthy = Object.assign(new EventEmitter(), {
+      query: async () => ({
+        rows: [{ ok: 2 }],
+        rowCount: 1,
+        command: "SELECT",
+      }),
+      release: (...args: unknown[]) => releases.push(["healthy", ...args]),
+    });
+    const pool = Object.assign(new EventEmitter(), {
+      connect: async () => {
+        connects += 1;
+        return connects === 1 ? crashing : healthy;
+      },
+      query: async () => ({ rows: [], rowCount: 0, command: "SELECT" }),
+      end: async () => undefined,
+    });
+
+    const driver = new PgDriver({
+      pool: pool as never,
+      validateConnection: { timeoutMs: 250 },
+    });
+    const res = await driver._executeRaw("SELECT 2 AS ok");
+    expect(res.rows).toEqual([{ ok: 2 }]);
+    expect(releases[0]?.[0]).toBe("crashing");
+    expect(releases[0]?.[1]).toBeInstanceOf(Error);
+    expect(crashing.listenerCount("error")).toBe(0);
+    expect(healthy.listenerCount("error")).toBe(0);
+  });
 });

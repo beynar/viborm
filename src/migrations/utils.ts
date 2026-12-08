@@ -202,7 +202,16 @@ function supersededIndexDrops(operations: DiffOperation[]): Set<DiffOperation> {
  */
 const RECREATING_ALTER_ENUM_PRIORITY = 7.5;
 
-export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
+export interface SortOperationsOptions {
+  /** Pre-migration schema snapshot, used to distinguish pre-existing indexes
+   *  that already occupy a rename destination from post-rename derived indexes. */
+  readonly currentSchema?: SchemaSnapshot;
+}
+
+export function sortOperations(
+  operations: DiffOperation[],
+  options?: SortOperationsOptions
+): DiffOperation[] {
   const superseded = supersededIndexDrops(operations);
   const priorityOf = (op: DiffOperation) => {
     if (superseded.has(op)) return SUPERSEDED_INDEX_DROP_PRIORITY;
@@ -232,6 +241,52 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
       droppedColumnKeys.add(`${operation.tableName}\0${operation.columnName}`);
     }
   }
+  let existingTableIndexes: Map<string, Set<string>> | undefined;
+  if (options?.currentSchema) {
+    existingTableIndexes = new Map();
+    for (const table of options.currentSchema.tables) {
+      existingTableIndexes.set(
+        table.name,
+        new Set(table.indexes.map((idx) => idx.name))
+      );
+    }
+    for (const view of options.currentSchema.views ?? []) {
+      if (view.indexes?.length) {
+        existingTableIndexes.set(
+          view.name,
+          new Set(view.indexes.map((idx) => idx.name))
+        );
+      }
+    }
+  }
+  const preexistingRenameDropTable = (
+    cand: Extract<DiffOperation, { type: "dropIndex" }>,
+    rename: Extract<DiffOperation, { type: "renameTable" | "renameColumn" }>
+  ): string | undefined => {
+    if (!indexNameClaimedByRename(cand.indexName, rename)) return undefined;
+    if (rename.type === "renameTable") {
+      if (existingTableIndexes !== undefined) {
+        if (existingTableIndexes.get(rename.to)?.has(cand.indexName)) {
+          return rename.to;
+        }
+        if (existingTableIndexes.get(rename.from)?.has(cand.indexName)) {
+          return rename.from;
+        }
+        return undefined;
+      }
+      return droppedTableNames.has(rename.to) ? cand.tableName : undefined;
+    }
+    if (cand.tableName !== rename.tableName) return undefined;
+    if (existingTableIndexes !== undefined) {
+      return existingTableIndexes.get(rename.tableName)?.has(cand.indexName)
+        ? rename.tableName
+        : undefined;
+    }
+    return droppedColumnKeys.has(`${rename.tableName}\0${rename.to}`)
+      ? cand.tableName
+      : undefined;
+  };
+  const preRenameDropOverrides = new Map<number, DiffOperation>();
   const ordered: DiffOperation[] = [];
   const visited = new Set<number>();
   const active = new Set<number>();
@@ -247,17 +302,22 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
     const operation = entry.operation;
     // Name-freeing drops must run before a rename claims their name.
     if (operation.type === "renameTable") {
-      const targetDropped = droppedTableNames.has(operation.to);
       for (const candidate of baseline) {
         if (candidate.index === entry.index) continue;
         const cand = candidate.operation;
-        if (
-          (cand.type === "dropTable" && cand.tableName === operation.to) ||
-          (targetDropped &&
-            cand.type === "dropIndex" &&
-            indexNameClaimedByRename(cand.indexName, operation))
-        ) {
+        if (cand.type === "dropTable" && cand.tableName === operation.to) {
           visit(candidate);
+        } else if (cand.type === "dropIndex") {
+          const preTable = preexistingRenameDropTable(cand, operation);
+          if (preTable !== undefined) {
+            if (preTable !== cand.tableName) {
+              preRenameDropOverrides.set(candidate.index, {
+                ...cand,
+                tableName: preTable,
+              });
+            }
+            visit(candidate);
+          }
         }
       }
     } else if (operation.type === "renameColumn") {
@@ -271,6 +331,11 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
           cand.type === "dropColumn" &&
           cand.tableName === operation.tableName &&
           cand.columnName === operation.to
+        ) {
+          visit(candidate);
+        } else if (
+          cand.type === "dropIndex" &&
+          preexistingRenameDropTable(cand, operation) !== undefined
         ) {
           visit(candidate);
         } else if (
@@ -302,6 +367,12 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
           )
         )
           continue;
+        if (
+          operation.type === "dropIndex" &&
+          preexistingRenameDropTable(operation, rename) !== undefined
+        ) {
+          continue;
+        }
         const needed =
           operation.type === "renameTable"
             ? prerequisite.index < entry.index && rename.to === operation.from
@@ -311,6 +382,12 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
               : operationTargetsTable(operation, rename.to, droppedTableNames);
         if (needed) visit(prerequisite);
       } else if (rename.type === "renameColumn") {
+        if (
+          operation.type === "dropIndex" &&
+          preexistingRenameDropTable(operation, rename) !== undefined
+        ) {
+          continue;
+        }
         const needed =
           operation.type === "renameTable"
             ? prerequisite.index < entry.index &&
@@ -334,7 +411,7 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
     }
     active.delete(entry.index);
     visited.add(entry.index);
-    ordered.push(entry.operation);
+    ordered.push(preRenameDropOverrides.get(entry.index) ?? entry.operation);
   };
   for (const entry of baseline) visit(entry);
   return ordered;

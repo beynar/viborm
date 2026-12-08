@@ -1393,27 +1393,32 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         );
         if (dependent.length > 0) {
           const depNames = new Set(dependent.map((dep) => dep.name));
-          const droppedIndexes = new Set(
-            following
-              .filter(
-                (next): next is DropIndexOperation =>
-                  next.type === "dropIndex" && next.tableName === tableName
-              )
-              .map((next) => next.indexName)
-          );
-          const droppedUniques = new Set(
-            following
-              .filter(
-                (next): next is DropUniqueConstraintOperation =>
-                  next.type === "dropUniqueConstraint" &&
-                  next.tableName === tableName
-              )
-              .map((next) => next.constraintName)
-          );
+          const handledIndexes = new Set<string>();
+          const handledUniques = new Set<string>();
+          for (const next of following) {
+            if (next.type === "dropIndex" && next.tableName === tableName) {
+              handledIndexes.add(next.indexName);
+            } else if (
+              next.type === "createIndex" &&
+              next.tableName === tableName
+            ) {
+              handledIndexes.add(next.index.name);
+            } else if (
+              next.type === "dropUniqueConstraint" &&
+              next.tableName === tableName
+            ) {
+              handledUniques.add(next.constraintName);
+            } else if (
+              next.type === "addUniqueConstraint" &&
+              next.tableName === tableName
+            ) {
+              handledUniques.add(next.constraint.name);
+            }
+          }
           const uniques = liveTable.uniqueConstraints.filter(
             (uq) =>
               uq.columns.some((c) => depNames.has(c)) &&
-              !droppedUniques.has(uq.name)
+              !handledUniques.has(uq.name)
           );
           const indexes = liveTable.indexes.filter(
             (idx) =>
@@ -1424,7 +1429,35 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
                       expressionReferencesColumn(idx.raw!.template!, dep)
                     )
                 )) &&
-              !droppedIndexes.has(idx.name)
+              !handledIndexes.has(idx.name)
+          );
+          // Refuse before DROP COLUMN if any unmanaged CHECK or EXCLUDE
+          // constraint depends on a generated column being rebuilt, since
+          // PostgreSQL would silently cascade-drop table-local constraints.
+          const depColLiterals = dependent
+            .map((dep) => this.escapeValue(dep.name))
+            .join(", ");
+          const tableLiteral = this.escapeValue(table);
+          statements.push(
+            pgDollarBlock(
+              "DECLARE _viborm_dep text; BEGIN " +
+                `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; ` +
+                "SELECT string_agg(DISTINCT c.conname, ', ' ORDER BY c.conname) INTO _viborm_dep " +
+                "FROM pg_catalog.pg_constraint c " +
+                `JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attname IN (${depColLiterals}) AND NOT a.attisdropped ` +
+                `WHERE c.conrelid = ${tableLiteral}::pg_catalog.regclass ` +
+                "AND c.contype IN ('c', 'x') " +
+                "AND (a.attnum = ANY(c.conkey) OR EXISTS (" +
+                "SELECT 1 FROM pg_catalog.pg_depend d " +
+                "WHERE d.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass " +
+                "AND d.objid = c.oid " +
+                "AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass " +
+                "AND d.refobjid = c.conrelid " +
+                "AND d.refobjsubid = a.attnum)); " +
+                "IF _viborm_dep IS NOT NULL THEN " +
+                `RAISE EXCEPTION 'Cannot rebuild generated column(s) on % because dependent unmanaged CHECK/EXCLUDE constraint(s) would be dropped: %. Use a manual migration to preserve them.', ${tableLiteral}, _viborm_dep; ` +
+                "END IF; END"
+            )
           );
           for (const dep of dependent) {
             statements.push(

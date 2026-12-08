@@ -348,6 +348,8 @@ const PG_EXPRESSIONS: DatabaseAdapter["expressions"] = {
       ? sql`CAST(${expr} AS TEXT)`
       : expr;
   },
+  normalizeTime: (expr: Sql, nativeType?: NativeTypeDeclaration): Sql =>
+    isTimeWithZone(nativeType) ? sql`(${expr} AT TIME ZONE 'UTC')` : expr,
   caseFold(expr: Sql, nativeType?: NativeTypeDeclaration): Sql {
     return sql`LOWER(${this.caseSensitiveText(expr, nativeType, true)})`;
   },

@@ -297,9 +297,46 @@ describe("upstream ORM audit — pure migration, DDL & introspection contracts (
     expect(compileAll([promoteCol, addIdPk])).toEqual([
       "ALTER TABLE `users` MODIFY COLUMN `id` INT AUTO_INCREMENT NOT NULL, ADD PRIMARY KEY (`id`)",
     ]);
+    // Replacing an existing non-auto PK with an AUTO_INCREMENT PK folds DROP + MODIFY/ADD + ADD PK
+    // into one atomic ALTER TABLE so sql_require_primary_key=ON never rejects a PK-less gap.
     expect(compileAll([dropPk, promoteCol, addIdPk])).toEqual([
-      "ALTER TABLE `users` DROP PRIMARY KEY",
-      "ALTER TABLE `users` MODIFY COLUMN `id` INT AUTO_INCREMENT NOT NULL, ADD PRIMARY KEY (`id`)",
+      "ALTER TABLE `users` DROP PRIMARY KEY, MODIFY COLUMN `id` INT AUTO_INCREMENT NOT NULL, ADD PRIMARY KEY (`id`)",
+    ]);
+    const codePkSnapshot: SchemaSnapshot = {
+      tables: [
+        {
+          name: "users",
+          columns: [{ name: "code", type: "VARCHAR(32)", nullable: false }],
+          primaryKey: { columns: ["code"] },
+          indexes: [],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+      ],
+      enums: [],
+    };
+    const addAutoId: DiffOperation = {
+      type: "addColumn",
+      tableName: "users",
+      column: { name: "id", type: "INT", nullable: false, autoIncrement: true },
+    };
+    expect(compileAll([dropPk, addAutoId, addIdPk], codePkSnapshot)).toEqual([
+      "ALTER TABLE `users` DROP PRIMARY KEY, ADD COLUMN `id` INT AUTO_INCREMENT NOT NULL, ADD PRIMARY KEY (`id`)",
+    ]);
+    // Dropping the old PK column while adding a new AUTO_INCREMENT PK swaps the PK atomically first.
+    expect(
+      compileAll(
+        [
+          dropPk,
+          addAutoId,
+          { type: "dropColumn", tableName: "users", columnName: "code" },
+          addIdPk,
+        ],
+        codePkSnapshot
+      )
+    ).toEqual([
+      "ALTER TABLE `users` DROP PRIMARY KEY, ADD COLUMN `id` INT AUTO_INCREMENT NOT NULL, ADD PRIMARY KEY (`id`)",
+      "ALTER TABLE `users` DROP COLUMN `code`",
     ]);
 
     // Non-AUTO_INCREMENT PK replacements MUST keep DROP PRIMARY KEY before intermediate

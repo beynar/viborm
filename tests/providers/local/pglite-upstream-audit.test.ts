@@ -99,6 +99,60 @@ describe("upstream ORM audit — PGlite live regressions (F-01, F-04, F-05, F-07
       expect(calcTable?.indexes.some((i) => i.columns.includes("g"))).toBe(
         true
       );
+
+      // Removing .index(["g"]) while widening `c` again must NOT resurrect the dropped index.
+      const m3 = s.model({
+        id: s.int().id(),
+        c: s.int(),
+        g: s.bigInt().generated("c * 2"),
+      });
+      const client3 = createClient({ schema: { calc: m3 }, driver });
+      const preview3 = await push(client3, { dryRun: true });
+      const res3 = await push(
+        client3,
+        preview3.consent ? { consent: preview3.consent } : undefined
+      );
+      expect(res3.operations.length).toBeGreaterThan(0);
+      const snap3 = await boundPg.introspect((q, p) =>
+        driver._executeRaw(q, p)
+      );
+      const calcTable3 = snap3.tables.find((t) => t.name === "calc");
+      expect(calcTable3?.indexes.some((i) => i.columns.includes("g"))).toBe(
+        false
+      );
+
+      // A manually added CHECK constraint referencing the generated column MUST refuse
+      // before DROP COLUMN so the constraint is never silently dropped.
+      await driver._executeRaw(
+        'ALTER TABLE "calc" ADD CONSTRAINT "calc_g_nonneg" CHECK ("g" >= 0)'
+      );
+      const m4 = s.model({
+        id: s.int().id(),
+        c: s.bigInt(),
+        g: s.bigInt().generated("c * 2"),
+      });
+      const client4 = createClient({ schema: { calc: m4 }, driver });
+      const preview4 = await push(client4, { dryRun: true });
+      const pushFailure = await push(
+        client4,
+        preview4.consent ? { consent: preview4.consent } : undefined
+      ).catch((error: unknown) => error);
+      expect(pushFailure).toMatchObject({
+        meta: { providerCode: "P0001" },
+      });
+      // Column `c` stayed integer (rolled back before DROP COLUMN) and CHECK still enforces >= 0.
+      const snap4 = await boundPg.introspect((q, p) =>
+        driver._executeRaw(q, p)
+      );
+      expect(
+        snap4.tables
+          .find((t) => t.name === "calc")
+          ?.columns.find((col) => col.name === "c")?.type
+      ).toBe("integer");
+      // The CHECK constraint is still enforced after the refused push.
+      await expect(
+        driver._executeRaw('INSERT INTO "calc" ("id", "c") VALUES (2, -5)')
+      ).rejects.toThrow();
     } finally {
       await driver.disconnect();
     }
@@ -148,33 +202,84 @@ describe("upstream ORM audit — PGlite live regressions (F-01, F-04, F-05, F-07
         CREATE TABLE "schedule" (
           "id" integer PRIMARY KEY,
           "at_tz" timetz NOT NULL,
-          "at_plain" time NOT NULL
+          "at_plain" time NOT NULL,
+          "slots_tz" timetz[] NOT NULL DEFAULT '{}',
+          "slots_plain" time[] NOT NULL DEFAULT '{}'
         )
       `);
       const schedule = s.model({
         id: s.int().id(),
         at_tz: s.time(PG.DATETIME.TIMETZ()),
         at_plain: s.time(),
+        slots_tz: s.time(PG.DATETIME.TIMETZ()).array(),
+        slots_plain: s.time().array(),
       });
       const db = createClient({ schema: { schedule }, driver });
       await db.schedule.create({
-        data: { id: 1, at_tz: "10:30:00.123", at_plain: "10:30:00" },
+        data: {
+          id: 1,
+          at_tz: "10:30:00.123",
+          at_plain: "10:30:00",
+          slots_tz: ["10:30:00", "23:45:00"],
+          slots_plain: ["10:30:00", "23:45:00"],
+        },
       });
 
-      const raw = await driver._executeRaw<{ tz: string }>(
-        'SELECT "at_tz"::text AS tz FROM "schedule" WHERE "id" = 1'
+      const raw = await driver._executeRaw<{ tz: string; arr: string }>(
+        'SELECT "at_tz"::text AS tz, "slots_tz"::text AS arr FROM "schedule" WHERE "id" = 1'
       );
       expect(raw.rows[0]?.tz).toBe("10:30:00.123+00");
+      expect(raw.rows[0]?.arr).toBe("{10:30:00+00,23:45:00+00}");
 
       await driver._executeRaw(
-        `INSERT INTO "schedule" VALUES (2, '10:30:00+05:30', '10:30:00'), (3, '01:00:00+05:30', '01:00:00')`
+        `INSERT INTO "schedule" ("id", "at_tz", "at_plain", "slots_tz", "slots_plain") VALUES (2, '10:30:00+05:30', '10:30:00', '{}', '{}'), (3, '01:00:00+05:30', '01:00:00', '{}', '{}')`
       );
       const read = await db.schedule.findMany({ orderBy: { id: "asc" } });
       expect(read).toEqual([
-        { id: 1, at_tz: "10:30:00.123", at_plain: "10:30:00" },
-        { id: 2, at_tz: "05:00:00", at_plain: "10:30:00" },
-        { id: 3, at_tz: "19:30:00", at_plain: "01:00:00" },
+        {
+          id: 1,
+          at_tz: "10:30:00.123",
+          at_plain: "10:30:00",
+          slots_tz: ["10:30:00", "23:45:00"],
+          slots_plain: ["10:30:00", "23:45:00"],
+        },
+        {
+          id: 2,
+          at_tz: "05:00:00",
+          at_plain: "10:30:00",
+          slots_tz: [],
+          slots_plain: [],
+        },
+        {
+          id: 3,
+          at_tz: "19:30:00",
+          at_plain: "01:00:00",
+          slots_tz: [],
+          slots_plain: [],
+        },
       ]);
+
+      // Filtering by the returned UTC wall time matches rows persisted with nonzero offsets.
+      expect(
+        (await db.schedule.findMany({ where: { at_tz: "05:00:00" } })).map(
+          (r) => r.id
+        )
+      ).toEqual([2]);
+      expect(
+        (
+          await db.schedule.findMany({
+            where: { at_tz: { in: ["05:00:00", "19:30:00"] } },
+            orderBy: { id: "asc" },
+          })
+        ).map((r) => r.id)
+      ).toEqual([2, 3]);
+      expect(
+        (
+          await db.schedule.findMany({
+            where: { slots_tz: { has: "10:30:00" } },
+          })
+        ).map((r) => r.id)
+      ).toEqual([1]);
     } finally {
       await driver.disconnect();
     }
@@ -378,6 +483,87 @@ describe("upstream ORM audit — PGlite live regressions (F-01, F-04, F-05, F-07
       expect(res.rows[0]?.ext).toContain("10000-01-01");
       expect(res.rows[0]?.bc).toContain("0001-06-15");
       expect(res.rows[0]?.bc).toContain("BC");
+    } finally {
+      await driver.disconnect();
+    }
+  });
+
+  test("F-02 live PGlite: occupied destination index names are dropped before column and table renames", async () => {
+    const driver = new PGliteDriver({ dataDir: "memory://" });
+    try {
+      // 1. Column rename collision: items has derived items_a_idx on `a` (kept)
+      //    and explicitly named items_b_idx on `c` (dropped) while renaming `a -> b`.
+      const itemsV1 = s
+        .model({
+          id: s.int().id(),
+          a: s.string(),
+          c: s.string(),
+        })
+        .index(["a"])
+        .index(["c"], { name: "items_b_idx" });
+      await push(createClient({ schema: { items: itemsV1 }, driver }));
+
+      const itemsV2 = s
+        .model({
+          id: s.int().id(),
+          b: s.string(),
+          c: s.string(),
+        })
+        .index(["b"]);
+      const resolveRename = (change: {
+        type: string;
+        rename?: () => unknown;
+        proceed?: () => unknown;
+      }) =>
+        change.type === "ambiguous" ? change.rename!() : change.proceed!();
+      const clientV2 = createClient({ schema: { items: itemsV2 }, driver });
+      const previewCol = await push(clientV2, {
+        dryRun: true,
+        resolve: resolveRename as never,
+      });
+      const resCol = await push(clientV2, {
+        resolve: resolveRename as never,
+        ...(previewCol.consent ? { consent: previewCol.consent } : {}),
+      });
+      expect(resCol.operations.length).toBeGreaterThan(0);
+
+      // 2. Table rename collision: old_items has derived old_items_a_idx on `a` (kept)
+      //    and explicit new_items_a_idx on `c` (dropped) while renaming `old_items -> new_items`.
+      const oldItems = s
+        .model({
+          id: s.int().id(),
+          a: s.string(),
+          c: s.string(),
+        })
+        .index(["a"])
+        .index(["c"], { name: "new_items_a_idx" });
+      await push(
+        createClient({
+          schema: { items: itemsV2, old_items: oldItems },
+          driver,
+        })
+      );
+
+      const newItems = s
+        .model({
+          id: s.int().id(),
+          a: s.string(),
+          c: s.string(),
+        })
+        .index(["a"]);
+      const clientTbl = createClient({
+        schema: { items: itemsV2, new_items: newItems },
+        driver,
+      });
+      const previewTbl = await push(clientTbl, {
+        dryRun: true,
+        resolve: resolveRename as never,
+      });
+      const resTbl = await push(clientTbl, {
+        resolve: resolveRename as never,
+        ...(previewTbl.consent ? { consent: previewTbl.consent } : {}),
+      });
+      expect(resTbl.operations.length).toBeGreaterThan(0);
     } finally {
       await driver.disconnect();
     }

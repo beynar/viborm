@@ -507,6 +507,8 @@ export interface DatabaseAdapter {
       nativeType?: NativeTypeDeclaration,
       textOperation?: boolean
     ) => Sql;
+    /** Normalize a time column expression for comparison (e.g. PostgreSQL `timetz AT TIME ZONE 'UTC'`). */
+    normalizeTime?: (expr: Sql, nativeType?: NativeTypeDeclaration) => Sql;
 
     /** Cast a deferred value into one fixed-decimal field's exact domain. */
     decimalCast: (expr: Sql, descriptor: DecimalDescriptor) => Sql;

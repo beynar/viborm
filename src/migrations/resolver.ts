@@ -210,7 +210,9 @@ export async function resolveAmbiguousChanges(
     );
   }
 
-  return sortOperations([...resolutionOperations, ...diffResult.operations]);
+  return sortOperations([...resolutionOperations, ...diffResult.operations], {
+    currentSchema: currentSnapshot,
+  });
 }
 
 /**

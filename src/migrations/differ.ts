@@ -402,7 +402,8 @@ function uniqueConstraintShape(constraint: UniqueConstraintDef): string {
 function matchByIdentity<T>(
   current: readonly T[],
   desired: readonly T[],
-  identityOf: (item: T) => string
+  identityOf: (item: T) => string,
+  equal?: (from: T, to: T) => boolean
 ): { matches: Array<T | undefined>; unmatchedDesired: T[] } {
   const availableByIdentity = new Map<string, number[]>();
   for (const [position, item] of desired.entries()) {
@@ -416,12 +417,30 @@ function matchByIdentity<T>(
   }
 
   const consumed = new Set<number>();
-  const matches = current.map((item) => {
+  const matches: Array<T | undefined> = new Array(current.length).fill(
+    undefined
+  );
+  // First pass: prefer exact structural matches when duplicate projected
+  // identities exist (e.g. a renamed derived index colliding with an existing
+  // explicitly named index of the same destination name).
+  if (equal) {
+    for (const [index, item] of current.entries()) {
+      const positions = availableByIdentity.get(identityOf(item));
+      if (!positions || positions.length === 0) continue;
+      const hit = positions.findIndex((pos) => equal(item, desired[pos]!));
+      if (hit === -1) continue;
+      const [position] = positions.splice(hit, 1);
+      consumed.add(position!);
+      matches[index] = desired[position!];
+    }
+  }
+  for (const [index, item] of current.entries()) {
+    if (matches[index] !== undefined) continue;
     const position = availableByIdentity.get(identityOf(item))?.shift();
-    if (position === undefined) return undefined;
+    if (position === undefined) continue;
     consumed.add(position);
-    return desired[position];
-  });
+    matches[index] = desired[position];
+  }
 
   return {
     matches,
@@ -447,7 +466,8 @@ function diffKeyed<T>(
   const { matches, unmatchedDesired } = matchByIdentity(
     current,
     desired,
-    identityOf
+    identityOf,
+    equal
   );
   return [
     ...current.flatMap((item, position) => {
@@ -1063,7 +1083,8 @@ export async function diff(
             };
         }
         return operation;
-      })
+      }),
+      { currentSchema: physicalCurrent }
     ),
     ambiguousChanges,
   };

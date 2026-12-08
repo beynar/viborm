@@ -518,7 +518,7 @@ async function resolveWithCallback(
     ...applyResolvedEnumMappings(resolvedOperations, enumColumnMappings)
   );
 
-  return sortOperations(finalOperations);
+  return sortOperations(finalOperations, { currentSchema: current });
 }
 
 function retargetEnumRemovals(

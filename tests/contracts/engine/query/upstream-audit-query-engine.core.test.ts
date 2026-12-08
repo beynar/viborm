@@ -1,3 +1,5 @@
+import { tinFulltext } from "@adapters/databases/postgres/fulltext/tin";
+import { PostgresAdapter } from "@adapters/databases/postgres/postgres-adapter";
 import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
 import { readArrayLiteralText } from "@adapters/shared/array-literal";
 import { hydrateSchemaNames, s } from "@schema";
@@ -117,5 +119,67 @@ describe("upstream ORM audit — pure query, adapter, codec & Studio contracts (
       decodeProviderTimestamp("Mon Jan 15 10:30:00.123 2024 UTC")?.toISOString()
     ).toBe("2024-01-15T10:30:00.123Z");
     expect(decodeProviderTimestamp("03/04/2024 10:30:00")).toBeUndefined();
+  });
+
+  test("F-07: nested distinct + TIN _relevance ordering + deeper include keeps ctid on physical base table", () => {
+    const author = s.model({
+      id: s.int().id(),
+      name: s.string(),
+      posts: s.toMany(() => post),
+    });
+    const post = s
+      .model({
+        id: s.int().id(),
+        category: s.string(),
+        title: s.string(),
+        authorId: s.int(),
+        author: s
+          .toOne(() => author)
+          .fields("authorId")
+          .references("id"),
+        comments: s.toMany(() => comment),
+      })
+      .index(["title"], { type: "fulltext" });
+    const comment = s.model({
+      id: s.int().id(),
+      body: s.string(),
+      postId: s.int(),
+      post: s
+        .toOne(() => post)
+        .fields("postId")
+        .references("id"),
+    });
+    const schema = { author, post, comment };
+    hydrateSchemaNames(schema);
+    const registry = createModelRegistry(schema, createSchemaRegistry(schema));
+    class TinPlanningDriver extends PlanningDriver {
+      override readonly adapter = new PostgresAdapter(
+        "public",
+        false,
+        tinFulltext()
+      );
+      constructor() {
+        super("postgresql");
+      }
+    }
+    const engine = new TestQueryEngine(new TinPlanningDriver(), registry);
+    const stmt = engine
+      .build(author, "findMany", {
+        include: {
+          posts: {
+            distinct: ["category"],
+            orderBy: {
+              _relevance: { fields: ["title"], search: "hello", sort: "desc" },
+            },
+            include: { comments: true },
+          },
+        },
+      })
+      .toStatement();
+    // TIN scoring must stay inside the inner physical-table query (never re-evaluated
+    // after `_distinct_subquery`, where the derived table has no `ctid`).
+    expect(stmt).toContain("tin.score(");
+    const afterDistinct = stmt.slice(stmt.indexOf('"_distinct_subquery"'));
+    expect(afterDistinct).not.toContain("tin.score(");
   });
 });
