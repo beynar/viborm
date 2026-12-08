@@ -223,9 +223,12 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
       operation.type === "renameTable" || operation.type === "renameColumn"
   );
   if (renames.length === 0) return baseline.map(({ operation }) => operation);
+  const droppedTableNames = new Set<string>();
   const droppedColumnKeys = new Set<string>();
   for (const { operation } of baseline) {
-    if (operation.type === "dropColumn") {
+    if (operation.type === "dropTable") {
+      droppedTableNames.add(operation.tableName);
+    } else if (operation.type === "dropColumn") {
       droppedColumnKeys.add(`${operation.tableName}\0${operation.columnName}`);
     }
   }
@@ -244,12 +247,14 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
     const operation = entry.operation;
     // Name-freeing drops must run before a rename claims their name.
     if (operation.type === "renameTable") {
+      const targetDropped = droppedTableNames.has(operation.to);
       for (const candidate of baseline) {
         if (candidate.index === entry.index) continue;
         const cand = candidate.operation;
         if (
           (cand.type === "dropTable" && cand.tableName === operation.to) ||
-          (cand.type === "dropIndex" &&
+          (targetDropped &&
+            cand.type === "dropIndex" &&
             indexNameClaimedByRename(cand.indexName, operation))
         ) {
           visit(candidate);
@@ -266,11 +271,6 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
           cand.type === "dropColumn" &&
           cand.tableName === operation.tableName &&
           cand.columnName === operation.to
-        ) {
-          visit(candidate);
-        } else if (
-          cand.type === "dropIndex" &&
-          indexNameClaimedByRename(cand.indexName, operation)
         ) {
           visit(candidate);
         } else if (
@@ -308,7 +308,7 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
             : operation.type === "createTable"
               ? rename.from === operation.table.name ||
                 rename.to === operation.table.name
-              : operationTargetsTable(operation, rename.to);
+              : operationTargetsTable(operation, rename.to, droppedTableNames);
         if (needed) visit(prerequisite);
       } else if (rename.type === "renameColumn") {
         const needed =
@@ -343,11 +343,13 @@ export function sortOperations(operations: DiffOperation[]): DiffOperation[] {
 /** A table operation that must address the post-rename identity. */
 function operationTargetsTable(
   operation: DiffOperation,
-  tableName: string
+  tableName: string,
+  droppedTableNames: ReadonlySet<string>
 ): boolean {
   if (operation.type === "dropTable") return false;
   if (
     operation.type === "dropIndex" &&
+    droppedTableNames.has(tableName) &&
     indexNameClaimedByRename(operation.indexName, {
       type: "renameTable",
       from: "",
@@ -380,18 +382,7 @@ function operationTargetsColumn(
   // name follows its column. A raw index's name never does, and when the
   // target column name is being dropped in the same batch, key drops on that
   // table must release the old name before the rename claims it.
-  if (
-    operation.type === "dropIndex" &&
-    (operation.raw ||
-      indexNameClaimedByRename(operation.indexName, {
-        type: "renameColumn",
-        tableName,
-        from: "",
-        to: columnName,
-      }))
-  ) {
-    return false;
-  }
+  if (operation.type === "dropIndex" && operation.raw) return false;
   if (
     operation.type === "dropIndex" ||
     operation.type === "dropUniqueConstraint" ||

@@ -127,8 +127,9 @@ describe("upstream ORM audit — pure migration, DDL & introspection contracts (
     expect(sorted.indexOf(dropColB)).toBeLessThan(sorted.indexOf(renameColAB));
     expect(sorted.indexOf(renameColAB)).toBeLessThan(sorted.indexOf(addColA));
 
-    // Rename-claimed dropIndex still runs before renameColumn even when column `b` is not dropped.
-    const dropIdxNoDropCol = sortOperations([
+    // When the target column is NOT dropped, a dropIndex naming the post-rename
+    // derived index (`items_b_idx`) must run AFTER `renameColumn(a -> b)` renames it.
+    const dropPostRenameIdx = sortOperations([
       renameColAB,
       dropIdxB,
       {
@@ -137,8 +138,8 @@ describe("upstream ORM audit — pure migration, DDL & introspection contracts (
         index: { name: "items_c_idx", columns: ["c"], unique: false },
       },
     ]);
-    expect(dropIdxNoDropCol.indexOf(dropIdxB)).toBeLessThan(
-      dropIdxNoDropCol.indexOf(renameColAB)
+    expect(dropPostRenameIdx.indexOf(renameColAB)).toBeLessThan(
+      dropPostRenameIdx.indexOf(dropIdxB)
     );
 
     // B3: unrelated column renames (including short target `id`) MUST NOT disable
