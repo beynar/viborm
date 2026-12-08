@@ -275,6 +275,14 @@ export const projects: TestProjectConfiguration[] = [
       testTimeout: 60_000,
     },
   },
+  {
+    extends: "./vitest.config.ts",
+    test: {
+      name: "oracles-docker",
+      include: ["tests/oracles-docker/*.oracle.test.ts"],
+      testTimeout: 120_000,
+    },
+  },
   // Every provider project globs its own prefix. Exact paths silently dropped
   // the pieces when the heavy suites were split for the 1280 MB shard heap.
   providerProject("pglite", ["tests/providers/local/pglite*.test.ts"]),

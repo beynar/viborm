@@ -294,6 +294,7 @@ export const EXTENDED_LOCAL_TESTS = Object.freeze(
         !(
           file.endsWith(".core.test.ts") ||
           file.startsWith("tests/oracles/") ||
+          file.startsWith("tests/oracles-docker/") ||
           file.startsWith("tests/package/") ||
           file.startsWith("tests/providers/") ||
           // Review- and unit-owned scratch suites under a milestone's
