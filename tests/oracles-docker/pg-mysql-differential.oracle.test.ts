@@ -794,8 +794,14 @@ function referenceModel(raw: QueryParityHistory): ParityObservation {
     .sort(cmpCodepoint);
 
   // 7. RBAC multi-tenant projection + anti-leakage relational probe
+  // Note: `actions: { read: [], readSecret: ["read"] }` means `readSecret`
+  // implies `read` (within the mandatory `orgId === actor.orgId` tenant).
+  const canReadSecret = (e: SeedEntry): boolean =>
+    e.orgId === h.actorOrgId &&
+    (h.actorRole === "admin" || e.ownerId === h.actorId);
   const canReadEntry = (e: SeedEntry): boolean => {
     if (e.orgId !== h.actorOrgId) return false;
+    if (canReadSecret(e)) return true;
     if (h.actorRole === "admin") return true;
     if (e.visibility === "public") return true;
     if (h.actorRole === "member") {
@@ -803,8 +809,6 @@ function referenceModel(raw: QueryParityHistory): ParityObservation {
     }
     return false;
   };
-  const canReadSecret = (e: SeedEntry): boolean =>
-    h.actorRole === "admin" || e.ownerId === h.actorId;
   const canReadNote = (n: SeedNote): boolean => {
     if (n.orgId !== h.actorOrgId) return false;
     return h.actorRole === "admin" || !n.urgent;
