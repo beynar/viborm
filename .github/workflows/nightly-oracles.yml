@@ -9,9 +9,6 @@ name: Nightly oracles
 # `scripts/release-ci.mjs` reads it.
 
 on:
-  push:
-    branches:
-      - oracles/pilot
   schedule:
     # Nightly unseeded fuzz across every credential-free and Docker oracle file.
     - cron: "17 4 * * *"
