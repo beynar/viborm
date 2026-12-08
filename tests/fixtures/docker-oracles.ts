@@ -56,6 +56,16 @@ export function withMysqlDatabase(
   return url.toString();
 }
 
+export function withPgJitOff(connectionString: string): string {
+  const url = new URL(connectionString);
+  const options = url.searchParams.get("options");
+  url.searchParams.set(
+    "options",
+    options ? `${options} -c jit=off` : "-c jit=off"
+  );
+  return url.href;
+}
+
 export interface IsolatedPgContext {
   readonly driver: PgDriver;
   readonly namespace: string;
@@ -69,13 +79,16 @@ export async function withIsolatedPgNamespace<T>(
     readonly adminConnectionString?: string;
     readonly prefix?: string;
     readonly maxConnections?: number;
+    readonly jitOff?: boolean;
   }
 ): Promise<T> {
-  const connStr = options?.connectionString ?? PG_DOCKER_URL;
+  const rawConnStr = options?.connectionString ?? PG_DOCKER_URL;
   const adminStr = options?.adminConnectionString ?? PG_DOCKER_URL;
-  if (!connStr) {
+  if (!rawConnStr) {
     throw new Error("PG_TEST_CONNECTION_STRING is not configured");
   }
+  const connStr =
+    options?.jitOff === false ? rawConnStr : withPgJitOff(rawConnStr);
   const namespace = `${options?.prefix ?? "viborm_od"}_${randomSuffix()}`;
   await pgAdminExec(adminStr, `CREATE SCHEMA "${namespace}"`);
   const driver = new PgDriver({
@@ -122,6 +135,7 @@ export async function withIsolatedMysqlDatabase<T>(
   const databaseUrl = withMysqlDatabase(baseStr, database);
   const driver = new MySQL2Driver({
     databaseUrl,
+    migrationNamespaceAttestation: "non-redirecting",
     ...(options?.connectionLimit !== undefined
       ? { options: { connectionLimit: options.connectionLimit } }
       : {}),
