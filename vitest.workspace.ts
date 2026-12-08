@@ -1,6 +1,9 @@
 import { defineConfig, type TestProjectConfiguration } from "vitest/config";
 import { CLIENT_COVERAGE_TESTS } from "./scripts/client-test-manifest.mjs";
-import { EXTENDED_LOCAL_TESTS } from "./scripts/credential-free-test-manifest.mjs";
+import {
+  EXTENDED_LOCAL_TESTS,
+  ORACLE_TESTS,
+} from "./scripts/credential-free-test-manifest.mjs";
 import {
   DRIVER_CORE_TESTS,
   DRIVER_COVERAGE_TESTS,
@@ -262,6 +265,14 @@ export const projects: TestProjectConfiguration[] = [
     test: {
       name: "extended-local",
       include: [...EXTENDED_LOCAL_TESTS],
+    },
+  },
+  {
+    extends: "./vitest.config.ts",
+    test: {
+      name: "oracles",
+      include: [...ORACLE_TESTS],
+      testTimeout: 60_000,
     },
   },
   // Every provider project globs its own prefix. Exact paths silently dropped
