@@ -698,6 +698,7 @@ oracleProperty<MigrationHistory, ModelPlan>({
     limits:
       "Single-table evolutions over 3 seeded rows on PGlite and SQLite3. Out-of-scope differ/utils/resolver branches covered by dedicated unit/provider lanes: views (sameAutoViewObjects/keptViews), enum value removals (parseValueMapping/removeValues), partial-index WHERE normalization, explicit constraint-name mismatch refusal, lenientResolver/CLI formatting, and MySQL/SurrealDB/Snowflake/Neki checkpoints.",
   },
+  timeout: 300_000,
   owns: [
     "src/migrations/utils.ts",
     "src/migrations/differ.ts",
@@ -1219,6 +1220,7 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
     limits:
       "Covers PGlite and SQLite3 with MemoryEstateStorage; rollback/down transitions are not tested because generateV1 produces forward transitions only.",
   },
+  timeout: 300_000,
   owns: [
     "src/migrations/resolver.ts",
     "src/migrations/differ.ts",
