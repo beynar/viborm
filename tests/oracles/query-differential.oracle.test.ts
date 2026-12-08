@@ -2166,6 +2166,7 @@ type CodecCase =
   | "decimal-numeric-order-not-lexicographic"
   | "bigint-above-max-safe-integer"
   | "datetime-boundary-0001-to-9999"
+  | "datetime-eastern-tz-9999-boundary"
   | "blob-json-geopoint-roundtrip"
   | "postgres-timetz-utc-filter-equivalence";
 
@@ -2173,6 +2174,7 @@ const CODEC_CASES: readonly CodecCase[] = [
   "decimal-numeric-order-not-lexicographic",
   "bigint-above-max-safe-integer",
   "datetime-boundary-0001-to-9999",
+  "datetime-eastern-tz-9999-boundary",
   "blob-json-geopoint-roundtrip",
   "postgres-timetz-utc-filter-equivalence",
 ];
@@ -2197,6 +2199,11 @@ function expectedCodecOutcome(kind: CodecCase): unknown {
           "2026-06-15T12:30:45.123Z",
           "9999-12-31T10:00:00.000Z",
         ],
+      };
+    case "datetime-eastern-tz-9999-boundary":
+      return {
+        paris: ["9999-12-31T23:59:59.000Z", "9999-12-31T23:59:59.999Z"],
+        tokyo: ["9999-12-31T23:59:59.000Z", "9999-12-31T23:59:59.999Z"],
       };
     case "blob-json-geopoint-roundtrip":
       return {
@@ -2226,9 +2233,9 @@ oracleProperty<
     authority:
       "src/schema/scalars/AGENTS.md — Decimal, GeoPoint, DateTime & BigInt contracts",
     limits:
-      "TIMETZ non-zero offset storage is PostgreSQL-specific (verified on PGlite); SQLite3 has no native TIMETZ type. Known defect surfaced by this oracle: on eastern non-UTC PostgreSQL sessions (+01..+14), 9999-12-31T23:59:59Z formats as 5-digit local year '10000-01-01 ...+01', which datetime-physical-codec.ts TIMESTAMP_TEXT (\\d{4}) rejects; tracked for a dedicated bugfix PR.",
+      "TIMETZ non-zero offset storage and session SET TIME ZONE are PostgreSQL-specific (verified on PGlite); SQLite3 has no native TIMETZ type or session timezone.",
   },
-  owns: ["src/permissions/compile.ts"],
+  owns: ["src/validation/primitives/datetime-physical-codec.ts"],
   histories: {
     enumerated: CODEC_CASES,
   },
@@ -2360,6 +2367,48 @@ oracleProperty<
         return {
           isos: rows.map((r) => r.at.toISOString()),
         };
+      }
+
+      if (kind === "datetime-eastern-tz-9999-boundary") {
+        for (const [id, iso] of [
+          ["sec", "9999-12-31T23:59:59.000Z"],
+          ["ms", "9999-12-31T23:59:59.999Z"],
+        ] as const) {
+          await client.codecRow.create({
+            data: {
+              id,
+              amount: "1",
+              big: 1n,
+              at: new Date(iso),
+              raw: baseRaw,
+              meta: baseMeta,
+              loc: baseLoc,
+            },
+          });
+        }
+        if (dialect === "sqlite3") {
+          const rows = await client.codecRow.findMany({
+            orderBy: { at: "asc" },
+          });
+          const isos = rows.map((r) => r.at.toISOString());
+          return { paris: isos, tokyo: isos };
+        }
+        try {
+          await client.$executeRawUnsafe("SET TIME ZONE 'Europe/Paris'");
+          const parisRows = await client.codecRow.findMany({
+            orderBy: { at: "asc" },
+          });
+          await client.$executeRawUnsafe("SET TIME ZONE 'Asia/Tokyo'");
+          const tokyoRows = await client.codecRow.findMany({
+            orderBy: { at: "asc" },
+          });
+          return {
+            paris: parisRows.map((r) => r.at.toISOString()),
+            tokyo: tokyoRows.map((r) => r.at.toISOString()),
+          };
+        } finally {
+          await client.$executeRawUnsafe("SET TIME ZONE 'UTC'");
+        }
       }
 
       await client.codecRow.create({
