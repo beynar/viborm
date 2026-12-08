@@ -576,6 +576,22 @@ export function describeOrdering(
       await db.card.create({ data: { id: "u1", columnId: null, title: "u1" } });
       await db.card.create({ data: { id: "u2", columnId: null, title: "u2" } });
       expect(await listOf(db, null)).toEqual(["u1", "u2"]);
+      // Moving a row out of a NULL list into a non-NULL list (and back) must
+      // treat SQL NULL != 'c1' as outside the target list, not 3-valued UNKNOWN.
+      await db.card.move({
+        where: { id: "u1" },
+        last: true,
+        to: { columnId: "c1" },
+      });
+      expect(await listOf(db, "c1")).toEqual(["u1"]);
+      expect(await listOf(db, null)).toEqual(["u2"]);
+      await db.card.move({
+        where: { id: "u1" },
+        first: true,
+        to: { columnId: null },
+      });
+      expect(await listOf(db, null)).toEqual(["u1", "u2"]);
+      expect(await listOf(db, "c1")).toEqual([]);
     });
 
     test("an explicit key is written as given", async () => {

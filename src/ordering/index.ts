@@ -803,7 +803,7 @@ function methods(ordered: Ordered) {
       // list fields needed), else the key and the list; `to` tries the move
       // first. A list field in the row key is written by the read path, by
       // value.
-      const outside = guarded(sql`NOT (${inList()})`, joined);
+      const outside = guarded(sql`NOT COALESCE((${inList()}), 1 = 0)`, joined);
       const inside = guarded(sql`${inList()} AND (${away})`, keyed);
       return settle(
         list !== undefined
@@ -914,11 +914,23 @@ function methods(ordered: Ordered) {
       // fields), else the key and the list. `to` tries the move first.
       const keyed = { [key]: next };
       const stay: Write = [{ ...where, ...group }, keyed];
+      const outsideGroup = (): Row => ({
+        OR: Object.entries(group).flatMap<Row>(([field, value]) =>
+          value === null
+            ? [{ [field]: { not: null } }]
+            : scalars[field]!["~"].state.nullable
+              ? [{ [field]: { not: value } }, { [field]: null }]
+              : [{ [field]: { not: value } }]
+        ),
+      });
       const join = (guarded: boolean): Write => [
         guarded
           ? {
               ...where,
-              NOT: where.NOT === undefined ? group : [where.NOT, group].flat(),
+              AND:
+                where.AND === undefined
+                  ? [outsideGroup()]
+                  : [where.AND, outsideGroup()].flat(),
             }
           : where,
         { ...keyed, ...group },
