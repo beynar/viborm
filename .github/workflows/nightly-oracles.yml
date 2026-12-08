@@ -57,6 +57,7 @@ jobs:
           - on-hooks
           - ordering-keys
           - permissions-rbac
+          - query-advanced-differential
           - query-differential
           - tx-savepoints
     steps:
