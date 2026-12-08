@@ -28,6 +28,7 @@ import {
   VibORMErrorCode,
 } from "@errors";
 import type { Sql } from "@sql";
+import { isDate } from "@validation/value-guards";
 import postgres, {
   type Options as PostgresOptionsType,
   type Sql as PostgresSql,
@@ -119,6 +120,27 @@ export interface PostgresDriverOptions {
   namedStatements?: NamedStatementsOption;
 }
 
+const EXTENDED_YEAR_LEADING_ZEROS = /^0+(?=\d{4,}-)/;
+
+/** Format a JS Date for PostgreSQL, handling extended years (>= 10000) and BC eras. */
+function serializePostgresDate(value: Date): string {
+  const iso = value.toISOString();
+  if (iso.startsWith("+")) {
+    // "+010000-01-01T00:00:00.000Z" -> "10000-01-01T00:00:00.000Z"
+    return iso.slice(1).replace(EXTENDED_YEAR_LEADING_ZEROS, "");
+  }
+  if (iso.startsWith("-")) {
+    // ISO year -Y is PostgreSQL year (Y + 1) BC (year 0 is 1 BC, -1 is 2 BC).
+    const dash = iso.indexOf("-", 1);
+    const bcYear = Number(iso.slice(1, dash)) + 1;
+    return `${String(bcYear).padStart(4, "0")}${iso.slice(dash)} BC`;
+  }
+  if (iso.startsWith("0000-")) {
+    return `0001${iso.slice(4)} BC`;
+  }
+  return iso;
+}
+
 export const vibormTypes: Record<string, postgres.PostgresType> = {
   // TIMESTAMP WITHOUT TIME ZONE (1114): postgres.js builds process-local
   // Dates, shifting the stored UTC wall clock by the process timezone. Keep
@@ -128,7 +150,7 @@ export const vibormTypes: Record<string, postgres.PostgresType> = {
     to: 1114,
     from: [1082, 1114, 1184],
     serialize: (value: unknown) =>
-      value instanceof Date ? value.toISOString() : String(value),
+      isDate(value) ? serializePostgresDate(value) : String(value),
     parse: (value: string) => value,
   },
   // The adapter binds a `JsonParameter` carrier (src/sql/json-parameter.ts),

@@ -12,7 +12,7 @@ import { bindExecutionTransactionPhases } from "@drivers/execution-context";
 import { SurrealDriver } from "@drivers/surrealdb";
 import { surrealName } from "@drivers/surrealdb/read-backend";
 import { ReplayedTransaction } from "@drivers/surrealdb/transaction";
-import { TransactionError } from "@errors";
+import { TransactionError, UniqueConstraintError } from "@errors";
 import {
   executeDispatchGroup,
   executeExactSql,
@@ -147,7 +147,7 @@ describe("SurrealDB: statements a migration commits together", () => {
     const { client, sent } = refusingBatchClient(1, "Field n already exists");
     await expect(
       executeDispatchGroup(new SurrealDriver({ client }), bytes, dispatches)
-    ).rejects.toThrow("already exists");
+    ).rejects.toBeInstanceOf(UniqueConstraintError);
     expect(normalize(sent)).toEqual([request]);
   });
 

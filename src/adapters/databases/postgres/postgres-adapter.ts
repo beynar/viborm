@@ -300,9 +300,19 @@ const PG_PERIOD: PeriodSql = Object.freeze({
 
 const PG_PUBLIC_IDENTIFIERS = createIdentifiers(quoteIdent, "public", true);
 
+const isTimeWithZone = (nativeType?: NativeTypeDeclaration): boolean => {
+  const native = nativeTypeFor(nativeType, "pg")?.type.toLowerCase();
+  return (
+    native !== undefined &&
+    (native.includes("timetz") || native.includes("with time zone"))
+  );
+};
+
 const PG_LITERALS: DatabaseAdapter["literals"] = {
   ...createStandardLiterals(),
   dateTime: (iso: string): Sql => sql`${encodePostgresTemporal(iso)}`,
+  time: (iso: string, nativeType?: NativeTypeDeclaration): Sql =>
+    sql`${isTimeWithZone(nativeType) ? `${iso}+00` : iso}`,
   true: (): Sql => sql.raw`TRUE`,
   false: (): Sql => sql.raw`FALSE`,
   json: (v: unknown): Sql => sql`${JsonParameter.from(v)}`,
@@ -338,6 +348,8 @@ const PG_EXPRESSIONS: DatabaseAdapter["expressions"] = {
       ? sql`CAST(${expr} AS TEXT)`
       : expr;
   },
+  normalizeTime: (expr: Sql, nativeType?: NativeTypeDeclaration): Sql =>
+    isTimeWithZone(nativeType) ? sql`(${expr} AT TIME ZONE 'UTC')` : expr,
   caseFold(expr: Sql, nativeType?: NativeTypeDeclaration): Sql {
     return sql`LOWER(${this.caseSensitiveText(expr, nativeType, true)})`;
   },
@@ -459,8 +471,18 @@ const PG_ARRAYS: DatabaseAdapter["arrays"] = {
     if (items.length === 0) return sql.raw`'{}'`;
     return sql`ARRAY[${sql.join(items, ", ")}]`;
   },
-  value: (values: unknown[], temporal?: "date" | "datetime"): Sql =>
-    sql`${temporal ? values.map((value) => (typeof value === "string" ? encodePostgresTemporal(value) : value)) : values}`,
+  value: (
+    values: unknown[],
+    temporal?: "date" | "datetime" | "time",
+    nativeType?: NativeTypeDeclaration
+  ): Sql => {
+    if (temporal === "time") {
+      return isTimeWithZone(nativeType)
+        ? sql`${values.map((value) => (typeof value === "string" ? `${value}+00` : value))}`
+        : sql`${values}`;
+    }
+    return sql`${temporal ? values.map((value) => (typeof value === "string" ? encodePostgresTemporal(value) : value)) : values}`;
+  },
   enumValue: (values: unknown[]): Sql => sql`${arrayLiteralText(values)}`,
   ofRows: (query: Sql): Sql => sql`ARRAY(${query})`,
   has: (column: Sql, value: Sql): Sql => sql`${value} = ANY(${column})`,

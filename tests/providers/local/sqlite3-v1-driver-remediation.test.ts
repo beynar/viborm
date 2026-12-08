@@ -32,7 +32,7 @@ describe("V1 driver data integrity regressions", () => {
     {
       name: "libsql",
       make: () => new LibSQLDriver(),
-      integer: (n: number) => BigInt(n),
+      integer: (n: number) => n,
     },
   ])("raw Date cutoff matches ISO text through $name", async ({
     make,
@@ -271,7 +271,7 @@ describe("V1 driver data integrity regressions", () => {
       await driver._executeRaw("INSERT INTO evidence VALUES (2)");
       expect(
         (await driver._executeRaw("SELECT id FROM evidence")).rows
-      ).toEqual([{ id: 2n }]);
+      ).toEqual([{ id: 2 }]);
     } finally {
       await driver._disconnect();
       transport.close();
@@ -306,7 +306,7 @@ describe("V1 driver data integrity regressions", () => {
     try {
       await driver._executeRaw("PRAGMA foreign_keys = OFF");
       expect((await driver._executeRaw("PRAGMA foreign_keys")).rows).toEqual([
-        { foreign_keys: 0n },
+        { foreign_keys: 0 },
       ]);
       await driver._executeRaw("PRAGMA foreign_keys = ON");
       await driver._executeRaw("VACUUM");

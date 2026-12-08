@@ -83,7 +83,8 @@ type FieldDraft =
 // DEFAULTS (shared literal reading)
 // =============================================================================
 
-const QUOTED = /^'([\s\S]*)'$/;
+const QUOTED_STANDARD = /^'((?:[^']|'')*)'$/;
+const QUOTED_MYSQL = /^'((?:[^'\\]|''|\\[\s\S])*)'$/;
 const NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const INTEGER = /^[+-]?\d+$/;
 const NOW_DEFAULTS = new Set([
@@ -278,7 +279,9 @@ function readDefault(
     dialect === "mysql"
       ? MYSQL_EXPRESSION_LITERAL.exec(spelled)?.[1]
       : undefined;
-  const quoted = QUOTED.exec(expression ?? spelled);
+  const quoted = (dialect === "mysql" ? QUOTED_MYSQL : QUOTED_STANDARD).exec(
+    expression ?? spelled
+  );
   const literal = quoted ? unquote(quoted[1]!, dialect) : sqlText.trim();
   if (literal === undefined) return unsupported;
   if (field.array) {

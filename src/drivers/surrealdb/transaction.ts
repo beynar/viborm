@@ -27,6 +27,11 @@ export const STOPPED = "viborm: what this write asks is not so";
 
 /** Two transactions that met at commit, in the words SurrealDB has for it. */
 export function isConflict(error: unknown): boolean {
+  if (
+    error instanceof TransactionError &&
+    error.message === "Transaction conflict"
+  )
+    return true;
   return (
     error instanceof Error &&
     (CONFLICT.test(error.message) ||

@@ -25,10 +25,15 @@ export function isBoolean(value: unknown): value is boolean {
  * question, owned by the schemas that consume this.
  */
 export function isDate(value: unknown): value is Date {
-  // Non-objects hold no slot, and routing them through the throwing path would
-  // cost every string an exception on the ISO timestamp boundary.
+  // Non-objects hold no slot, and plain objects / arrays cannot be Dates:
+  // short-circuiting them avoids throwing on the hot path of cache keys and
+  // JSON validation while still rejecting Proxy(new Date()) and throwing traps.
   if (value === null || typeof value !== "object") return false;
   try {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null || Array.isArray(value)) {
+      return false;
+    }
     Date.prototype.getTime.call(value);
     return true;
   } catch {
@@ -50,6 +55,60 @@ export function isUint8Array(value: unknown): value is Uint8Array {
   return (
     Reflect.get(typedArrayPrototype, Symbol.toStringTag, value) === "Uint8Array"
   );
+}
+
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  "byteLength"
+)?.get;
+
+/**
+ * Identifies an ArrayBuffer — including one from another realm — by its
+ * `[[ArrayBufferData]]` internal slot.
+ */
+export function isArrayBuffer(value: unknown): value is ArrayBuffer {
+  if (value === null || typeof value !== "object") return false;
+  if (!arrayBufferByteLength) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    if (
+      proto === Object.prototype ||
+      proto === null ||
+      Array.isArray(value) ||
+      ArrayBuffer.isView(value)
+    ) {
+      return false;
+    }
+    arrayBufferByteLength.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `value`'s prototype is null or any realm's `Object.prototype`. */
+export function isPlainPrototype(value: object): boolean {
+  let prototype: object | null;
+  try {
+    prototype = Object.getPrototypeOf(value);
+  } catch {
+    return false;
+  }
+  if (prototype === null || prototype === Object.prototype) return true;
+  try {
+    if (Object.getPrototypeOf(prototype) !== null) return false;
+    // Distinguish a foreign realm's Object.prototype from Object.create(Object.create(null)).
+    if (Object.keys(prototype).length > 0) return false;
+    const ctorDesc = Object.getOwnPropertyDescriptor(prototype, "constructor");
+    return (
+      ctorDesc !== undefined &&
+      !ctorDesc.enumerable &&
+      typeof ctorDesc.value === "function" &&
+      ctorDesc.value.prototype === prototype
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function isNumber(value: unknown): value is number {

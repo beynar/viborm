@@ -4,6 +4,7 @@
 import type { ObjectSchema, VibSchema } from "@validation";
 import v from "@validation/primitives/v";
 import { isRecord } from "@validation/value-guards";
+import { isValidSchemaIdentifier } from "../identifier";
 import { emptyRecord, put, stateOf } from "../record";
 import type { AnyRelation } from "../relation";
 import type { Scalar } from "../scalars/base";
@@ -369,17 +370,26 @@ function withCompound(
   options: CompoundKeyOptions | undefined
 ): Model<any> {
   const storedFields = snapshotModelKeyMembers(fields, label);
+  if (options?.name !== undefined && !isValidSchemaIdentifier(options.name)) {
+    throw new Error(
+      `${label} name '${String(options.name)}' is not a valid identifier`
+    );
+  }
   const name = getNameFromKeys(options?.name, storedFields);
   if (Object.hasOwn(state[slot] ?? {}, name)) {
     throw new Error(`${label} name '${name}' already used`);
   }
   const fieldsRecord = compoundMembers(state, storedFields, label);
+  const nextKeys = Object.assign(
+    emptyRecord<
+      ObjectSchema<Record<string, VibSchema>, { readonly partial: false }>
+    >(),
+    state[slot]
+  );
+  put(nextKeys, name, v.object(fieldsRecord, { partial: false }));
   return new Model({
     ...state,
-    [slot]: {
-      ...state[slot],
-      [name]: v.object(fieldsRecord, { partial: false }),
-    },
+    [slot]: nextKeys,
   });
 }
 

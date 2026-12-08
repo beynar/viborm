@@ -9,6 +9,27 @@ import {
   arrayLiteralText,
   readArrayLiteralText,
 } from "../../../adapters/databases/postgres/array-literal";
+
+const REGEXP_ESCAPE = /[.*+?^${}()|[\]\\]/g;
+
+/**
+ * Whether a SQL expression references `columnName` as an identifier rather than
+ * as a substring of another identifier (e.g. `id` inside `user_id`) or inside a
+ * string literal.
+ */
+function expressionReferencesColumn(
+  expression: string,
+  columnName: string
+): boolean {
+  const stripped = expression.replace(/'(?:''|[^'])*'/g, "''");
+  const quoted = `"${columnName.replaceAll('"', '""')}"`;
+  if (stripped.includes(quoted)) return true;
+  const escaped = columnName.replace(REGEXP_ESCAPE, "\\$&");
+  return new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`).test(
+    stripped
+  );
+}
+
 /**
  * PostgreSQL Migration Driver
  *
@@ -54,6 +75,7 @@ import type {
   IndexDef,
   SchemaSnapshot,
   TableDef,
+  UniqueConstraintDef,
   ViewDef,
 } from "../../types";
 import { derivedMigrationName } from "../../utils";
@@ -1334,7 +1356,117 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       }
     }
 
+    let recreatedGenerated:
+      | {
+          readonly columns: readonly ColumnDef[];
+          readonly uniques: readonly UniqueConstraintDef[];
+          readonly indexes: readonly IndexDef[];
+        }
+      | undefined;
+
     if (from.type !== to.type) {
+      // PostgreSQL refuses `ALTER COLUMN TYPE` on any column referenced by a
+      // generated column (0A000). Drop surviving dependent generated columns
+      // first, then recreate them with their markers and surviving keys/indexes.
+      const liveTable = this.schemaAtOperation(context)?.tables.find(
+        (item) => item.name === tableName
+      );
+      if (liveTable) {
+        const following = context.followingOperations ?? [];
+        const droppedLater = new Set(
+          following
+            .filter(
+              (next): next is DropColumnOperation =>
+                next.type === "dropColumn" && next.tableName === tableName
+            )
+            .map((next) => next.columnName)
+        );
+        const dependent = liveTable.columns.filter(
+          (candidate) =>
+            candidate.name !== columnName &&
+            candidate.generated?.expression !== undefined &&
+            expressionReferencesColumn(
+              candidate.generated.expression,
+              columnName
+            ) &&
+            !droppedLater.has(candidate.name)
+        );
+        if (dependent.length > 0) {
+          const depNames = new Set(dependent.map((dep) => dep.name));
+          const handledIndexes = new Set<string>();
+          const handledUniques = new Set<string>();
+          for (const next of following) {
+            if (next.type === "dropIndex" && next.tableName === tableName) {
+              handledIndexes.add(next.indexName);
+            } else if (
+              next.type === "createIndex" &&
+              next.tableName === tableName
+            ) {
+              handledIndexes.add(next.index.name);
+            } else if (
+              next.type === "dropUniqueConstraint" &&
+              next.tableName === tableName
+            ) {
+              handledUniques.add(next.constraintName);
+            } else if (
+              next.type === "addUniqueConstraint" &&
+              next.tableName === tableName
+            ) {
+              handledUniques.add(next.constraint.name);
+            }
+          }
+          const uniques = liveTable.uniqueConstraints.filter(
+            (uq) =>
+              uq.columns.some((c) => depNames.has(c)) &&
+              !handledUniques.has(uq.name)
+          );
+          const indexes = liveTable.indexes.filter(
+            (idx) =>
+              (idx.columns.some((c) => depNames.has(c)) ||
+                Boolean(
+                  idx.raw?.template &&
+                    [...depNames].some((dep) =>
+                      expressionReferencesColumn(idx.raw!.template!, dep)
+                    )
+                )) &&
+              !handledIndexes.has(idx.name)
+          );
+          // Refuse before DROP COLUMN if any unmanaged CHECK or EXCLUDE
+          // constraint depends on a generated column being rebuilt, since
+          // PostgreSQL would silently cascade-drop table-local constraints.
+          const depColLiterals = dependent
+            .map((dep) => this.escapeValue(dep.name))
+            .join(", ");
+          const tableLiteral = this.escapeValue(table);
+          statements.push(
+            pgDollarBlock(
+              "DECLARE _viborm_dep text; BEGIN " +
+                `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; ` +
+                "SELECT string_agg(DISTINCT c.conname, ', ' ORDER BY c.conname) INTO _viborm_dep " +
+                "FROM pg_catalog.pg_constraint c " +
+                `JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attname IN (${depColLiterals}) AND NOT a.attisdropped ` +
+                `WHERE c.conrelid = ${tableLiteral}::pg_catalog.regclass ` +
+                "AND c.contype IN ('c', 'x') " +
+                "AND (a.attnum = ANY(c.conkey) OR EXISTS (" +
+                "SELECT 1 FROM pg_catalog.pg_depend d " +
+                "WHERE d.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass " +
+                "AND d.objid = c.oid " +
+                "AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass " +
+                "AND d.refobjid = c.conrelid " +
+                "AND d.refobjsubid = a.attnum)); " +
+                "IF _viborm_dep IS NOT NULL THEN " +
+                `RAISE EXCEPTION 'Cannot rebuild generated column(s) on % because dependent unmanaged CHECK/EXCLUDE constraint(s) would be dropped: %. Use a manual migration to preserve them.', ${tableLiteral}, _viborm_dep; ` +
+                "END IF; END"
+            )
+          );
+          for (const dep of dependent) {
+            statements.push(
+              `ALTER TABLE ${table} DROP COLUMN ${this.escapeIdentifier(dep.name)}`
+            );
+          }
+          recreatedGenerated = { columns: dependent, uniques, indexes };
+        }
+      }
       if (from.default !== undefined) statements.push(`${alter} DROP DEFAULT`);
       const newType = pgRenderTypeToken(this, to.type, context);
       if (isPostgresTextToUuid(from.type, newType)) {
@@ -1364,6 +1496,33 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
           ? `${alter} DROP DEFAULT`
           : `${alter} SET DEFAULT ${to.default}`
       );
+    }
+
+    if (recreatedGenerated) {
+      for (const dep of recreatedGenerated.columns) {
+        const added = this.generateAddColumn(
+          { type: "addColumn", tableName, column: dep },
+          context
+        );
+        if (typeof added === "string") statements.push(added);
+        else statements.push(...added);
+      }
+      for (const uq of recreatedGenerated.uniques) {
+        statements.push(
+          this.generateAddUniqueConstraint(
+            { type: "addUniqueConstraint", tableName, constraint: uq },
+            context
+          )
+        );
+      }
+      for (const idx of recreatedGenerated.indexes) {
+        const created = this.generateCreateIndex(
+          { type: "createIndex", tableName, index: idx },
+          context
+        );
+        if (typeof created === "string") statements.push(created);
+        else statements.push(...created);
+      }
     }
 
     if (enablingAutoIncrement) {

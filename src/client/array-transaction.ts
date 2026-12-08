@@ -6,7 +6,10 @@
  * the chain's state, so an application without one carries none of it.
  */
 
-import { attachCommitCertainty } from "@drivers/driver-error-context";
+import {
+  attachCommitCertainty,
+  attachMissingMeta,
+} from "@drivers/driver-error-context";
 import type {
   AnyDriver,
   BatchQuery,
@@ -288,10 +291,15 @@ function sendTransaction(
       const operation = operations[index]!;
       const slot = slots?.[index];
       if (slot === undefined) {
-        results[index] = await transactionOperationOwner(operation).executeWith(
-          operation,
-          transactionDriver
-        );
+        try {
+          results[index] = await transactionOperationOwner(
+            operation
+          ).executeWith(operation, transactionDriver);
+        } catch (failure) {
+          throw isVibORMError(failure)
+            ? attachMissingMeta(failure, { statementIndex: index })
+            : failure;
+        }
         continue;
       }
       // The reserved execution turns what its core throws into a rejection.
@@ -301,9 +309,12 @@ function sendTransaction(
       try {
         results[index] = await memberValue(slot);
       } catch (failure) {
+        const attributed = isVibORMError(failure)
+          ? attachMissingMeta(failure, { statementIndex: index })
+          : failure;
         // The members after a failed one never run: their handlers resume
         // with its failure before the rollback, which fails with it.
-        await settleSlots(slots!.slice(index + 1), [failure]);
+        await settleSlots(slots!.slice(index + 1), [attributed]);
       }
     }
     return results;

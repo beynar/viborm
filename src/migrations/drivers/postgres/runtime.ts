@@ -97,7 +97,7 @@ const POSTGIS_PREFLIGHT_QUERY = `WITH postgis AS (SELECT oid FROM pg_catalog.pg_
   ","
 )}) SELECT (EXISTS(SELECT 1 FROM postgis) AND NOT EXISTS(SELECT 1 FROM req WHERE req.o IS NULL OR NOT EXISTS(SELECT 1 FROM pg_catalog.pg_depend d CROSS JOIN postgis WHERE d.classid=req.c AND d.objid=req.o AND d.objsubid=0 AND d.refclassid='pg_catalog.pg_extension'::pg_catalog.regclass AND d.refobjid=postgis.oid AND d.deptype='e'))) AS ready`;
 
-export const ADOPTION_HAZARDS_QUERY = `SELECT c.relname AS "table",c.relpersistence='u' AS unlogged,c.relrowsecurity OR c.relforcerowsecurity AS "rowSecurity",EXISTS(SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal) AS triggers,EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class=c.oid AND w.rulename<>'_RETURN') AS rules,EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype='c') AS checks,EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.condeferrable) AS deferrable,(SELECT string_agg('column "'||a.attname||'"',', ' ORDER BY a.attnum) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND a.attcollation<>0 AND a.attcollation<>t.typcollation) AS collated FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=ANY($2::text[]) AND c.relkind IN ('r','p') ORDER BY c.relname`;
+export const ADOPTION_HAZARDS_QUERY = `SELECT c.relname AS "table",c.relpersistence='u' AS unlogged,c.relrowsecurity OR c.relforcerowsecurity AS "rowSecurity",EXISTS(SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal) AS triggers,EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class=c.oid AND w.rulename<>'_RETURN') AS rules,EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype='c') AS checks,EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype='x') AS exclusions,EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_index ix ON ix.indexrelid=k.conindid WHERE k.conrelid=c.oid AND k.contype IN ('p','u') AND ix.indnkeyatts<>ix.indnatts) AS "includeKeys",EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.condeferrable) AS deferrable,(SELECT string_agg('column "'||a.attname||'"',', ' ORDER BY a.attnum) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND a.attcollation<>0 AND a.attcollation<>t.typcollation) AS collated FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=ANY($2::text[]) AND c.relkind IN ('r','p') ORDER BY c.relname`;
 
 export const NEKI = new WeakMap<object, boolean>();
 
@@ -242,6 +242,8 @@ export async function pgAdoptionHazards(
     triggers: boolean;
     rules: boolean;
     checks: boolean;
+    exclusions: boolean;
+    includeKeys: boolean;
     deferrable: boolean;
     collated: string | null;
   }>(ADOPTION_HAZARDS_QUERY, [
@@ -255,6 +257,8 @@ export async function pgAdoptionHazards(
       row.rowSecurity && "row-level security",
       row.unlogged && "UNLOGGED storage",
       row.checks && "CHECK constraints",
+      row.exclusions && "EXCLUDE constraints",
+      row.includeKeys && "INCLUDE columns on keys",
       row.deferrable && "DEFERRABLE keys",
       row.collated && `a collation on ${row.collated}`,
     ]

@@ -38,6 +38,8 @@ for (const entry of [
   "viborm/migrations/postgres/runtime",
   "viborm/migrations/sqlite/runtime",
   "viborm/migrations/mysql/runtime",
+  "viborm/migrations/surrealdb",
+  "viborm/migrations/snowflake",
 ]) {
   const bare = await bundle(`import "${entry}";`, {
     write: false,
@@ -135,9 +137,9 @@ const outDirectory = join(
 mkdirSync(outDirectory, { recursive: true });
 
 // Each push's operation count, or the code it was refused with.
-// The ORM owns these in-memory providers, so the push's finally disconnect
-// releases them before the next bundled consumer opens another database.
-const pushes = async (entry) => {
+// Bundle every consumer before stopping esbuild so the Go bundler process is
+// gone before PGlite allocates its Wasm heap inside the shared RSS budget.
+const buildPushBundle = async (entry) => {
   const outfile = join(outDirectory, `${entry.replaceAll("/", "-")}.mjs`);
   await bundle(
     `import { createMigrationClient } from "${entry}";
@@ -162,23 +164,31 @@ console.log(JSON.stringify(await run()));
 `,
     { outfile, platform: "node" }
   );
+  return outfile;
+};
+
+const pushCases = [
+  ["viborm/migrations", "planned"],
+  ["viborm/migrations/postgres", "V8002"],
+];
+const pushOutfiles = [];
+for (const [entry] of pushCases) {
+  pushOutfiles.push(await buildPushBundle(entry));
+}
+await esbuild.stop();
+
+for (let i = 0; i < pushCases.length; i++) {
+  const [entry, sqlite] = pushCases[i];
   // Closing PGlite releases its database, but the process may retain its Wasm
   // allocation. A finished consumer process releases that memory before the
   // next consumer starts, while also isolating their dialect registries.
   // This smoke checks SQL and dialect registration, not V8 tiering. Baseline
   // Wasm compilation avoids PGlite startup exceeding the shared RSS ceiling.
-  return JSON.parse(
-    execFileSync(process.execPath, ["--liftoff-only", outfile], {
+  const [postgresPush, sqlitePush] = JSON.parse(
+    execFileSync(process.execPath, ["--liftoff-only", pushOutfiles[i]], {
       encoding: "utf8",
     })
   );
-};
-
-for (const [entry, sqlite] of [
-  ["viborm/migrations", "planned"],
-  ["viborm/migrations/postgres", "V8002"],
-]) {
-  const [postgresPush, sqlitePush] = await pushes(entry);
   const sqliteOutcome = typeof sqlitePush === "number" ? "planned" : sqlitePush;
   if (!(postgresPush > 0 && sqliteOutcome === sqlite)) {
     throw new Error(

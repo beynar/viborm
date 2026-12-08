@@ -1029,7 +1029,7 @@ export class MySQLMigrationDriver
     for (const idx of table.indexes) {
       if (idx === inlineIndex) continue;
       statements.push(
-        this.generateCreateIndex(
+        this.renderCreateIndex(
           {
             type: "createIndex",
             tableName: table.name,
@@ -1080,12 +1080,479 @@ export class MySQLMigrationDriver
   // DDL GENERATION - Column Operations
   // ===========================================================================
 
-  generateAddColumn(op: AddColumnOperation, context: DDLContext): string {
+  /**
+   * Single owner of MySQL's `AUTO_INCREMENT` + `PRIMARY KEY` operation
+   * coalescing for one table across a migration batch (ER_WRONG_AUTO_KEY 1075
+   * and `sql_require_primary_key`). Returns the exact statement override for
+   * `current`, or `undefined` when `current` emits normally.
+   */
+  private mysqlPkRewriteFor(
+    tableName: string,
+    current:
+      | AddColumnOperation
+      | AlterColumnOperation
+      | DropColumnOperation
+      | AddPrimaryKeyOperation
+      | DropPrimaryKeyOperation
+      | AddUniqueConstraintOperation
+      | CreateIndexOperation,
+    context: DDLContext
+  ): readonly string[] | undefined {
+    const preceding = context.precedingOperations ?? [];
+    const following = context.followingOperations ?? [];
+    if (
+      preceding.length === 0 &&
+      following.length === 0 &&
+      current.type !== "dropPrimaryKey"
+    )
+      return undefined;
+    const ops: DiffOperation[] = [...preceding, current, ...following];
+    const currentIndex = preceding.length;
+
+    let dropPkIdx: number | undefined;
+    let addPkIdx: number | undefined;
+    let addAutoIdx: number | undefined;
+    let alterAutoOnIdx: number | undefined;
+    let alterAutoOffIdx: number | undefined;
+    const droppedCols = new Map<string, number>();
+    const droppedKeys = new Set<string>();
+    const renamedCols = new Map<string, string>();
+
+    for (let i = 0; i < ops.length; i += 1) {
+      const op = ops[i]!;
+      if (op.type === "dropPrimaryKey" && op.tableName === tableName) {
+        dropPkIdx = i;
+      } else if (op.type === "addPrimaryKey" && op.tableName === tableName) {
+        addPkIdx = i;
+      } else if (
+        op.type === "addColumn" &&
+        op.tableName === tableName &&
+        op.column.autoIncrement
+      ) {
+        addAutoIdx = i;
+      } else if (
+        op.type === "alterColumn" &&
+        op.tableName === tableName &&
+        !op.from.generated &&
+        !op.to.generated
+      ) {
+        if (op.from.name !== op.to.name) {
+          renamedCols.set(op.from.name, op.to.name);
+        }
+        if (!op.from.autoIncrement && op.to.autoIncrement) alterAutoOnIdx = i;
+        else if (op.from.autoIncrement && !op.to.autoIncrement)
+          alterAutoOffIdx = i;
+      } else if (op.type === "dropColumn" && op.tableName === tableName) {
+        droppedCols.set(op.columnName, i);
+      } else if (op.type === "renameColumn" && op.tableName === tableName) {
+        renamedCols.set(op.from, op.to);
+      } else if (op.type === "dropIndex" && op.tableName === tableName) {
+        droppedKeys.add(op.indexName);
+      } else if (
+        op.type === "dropUniqueConstraint" &&
+        op.tableName === tableName
+      ) {
+        droppedKeys.add(op.constraintName);
+      }
+    }
+
+    let autoColBeforeDrop: ColumnDef | undefined;
+    let coveredByOtherKey = false;
+    const oldPkCols = new Set<string>();
+    const existingColsBeforeDrop = new Set<string>();
+    const existingKeyNames = new Set<string>();
+    if (dropPkIdx !== undefined) {
+      const table = this.schemaAtOperation({
+        ...context,
+        precedingOperations: ops.slice(0, dropPkIdx),
+      })?.tables.find((item) => item.name === tableName);
+      if (table) {
+        for (const col of table.columns) existingColsBeforeDrop.add(col.name);
+        for (const u of table.uniqueConstraints) existingKeyNames.add(u.name);
+        for (const idx of table.indexes) existingKeyNames.add(idx.name);
+      }
+      if (table?.primaryKey) {
+        for (const col of table.primaryKey.columns) oldPkCols.add(col);
+        autoColBeforeDrop = table.columns.find(
+          (col) => col.autoIncrement && oldPkCols.has(col.name)
+        );
+        if (autoColBeforeDrop) {
+          const colName = autoColBeforeDrop.name;
+          const droppedAfter = (afterIdx: number, name: string): boolean => {
+            for (let j = afterIdx + 1; j < ops.length; j += 1) {
+              const later = ops[j]!;
+              if (
+                (later.type === "dropIndex" &&
+                  later.tableName === tableName &&
+                  later.indexName === name) ||
+                (later.type === "dropUniqueConstraint" &&
+                  later.tableName === tableName &&
+                  later.constraintName === name)
+              ) {
+                return true;
+              }
+            }
+            return false;
+          };
+          coveredByOtherKey =
+            table.uniqueConstraints.some(
+              (u) => u.columns[0] === colName && !droppedKeys.has(u.name)
+            ) ||
+            table.indexes.some(
+              (idx) => idx.columns[0] === colName && !droppedKeys.has(idx.name)
+            ) ||
+            ops.slice(0, dropPkIdx).some((prior, priorIdx) => {
+              if (
+                prior.type === "addUniqueConstraint" &&
+                prior.tableName === tableName
+              ) {
+                existingKeyNames.add(prior.constraint.name);
+                return (
+                  prior.constraint.columns[0] === colName &&
+                  !droppedAfter(priorIdx, prior.constraint.name)
+                );
+              }
+              if (
+                prior.type === "createIndex" &&
+                prior.tableName === tableName
+              ) {
+                existingKeyNames.add(prior.index.name);
+                return (
+                  !prior.index.raw &&
+                  prior.index.type !== "fulltext" &&
+                  prior.index.type !== "spatial" &&
+                  prior.index.columns[0] === colName &&
+                  !droppedAfter(priorIdx, prior.index.name)
+                );
+              }
+              return false;
+            });
+        }
+      }
+    }
+
+    const dropAutoColIdx = autoColBeforeDrop
+      ? droppedCols.get(autoColBeforeDrop.name)
+      : undefined;
+    const coalesceAutoOffWithDropPk =
+      dropPkIdx !== undefined &&
+      dropAutoColIdx === undefined &&
+      autoColBeforeDrop !== undefined &&
+      alterAutoOffIdx !== undefined &&
+      (ops[alterAutoOffIdx] as AlterColumnOperation).columnName ===
+        autoColBeforeDrop.name;
+
+    const addPkOp =
+      addPkIdx !== undefined
+        ? (ops[addPkIdx] as AddPrimaryKeyOperation)
+        : undefined;
+    const addPkLead = addPkOp?.primaryKey.columns[0];
+    const deferAddAuto =
+      addPkOp !== undefined &&
+      addAutoIdx !== undefined &&
+      (ops[addAutoIdx] as AddColumnOperation).column.name === addPkLead;
+    const deferAlterAutoOn =
+      addPkOp !== undefined &&
+      alterAutoOnIdx !== undefined &&
+      (ops[alterAutoOnIdx] as AlterColumnOperation).to.name === addPkLead;
+
+    const finalAutoColName = autoColBeforeDrop
+      ? (renamedCols.get(autoColBeforeDrop.name) ?? autoColBeforeDrop.name)
+      : undefined;
+    const betweenDropAndAdd =
+      dropPkIdx !== undefined && addPkIdx !== undefined && addPkIdx > dropPkIdx
+        ? ops
+            .map((op, index) => ({ op, index }))
+            .slice(dropPkIdx + 1, addPkIdx)
+            .filter(
+              ({ index }) =>
+                !(
+                  (deferAddAuto && index === addAutoIdx) ||
+                  (deferAlterAutoOn && index === alterAutoOnIdx)
+                )
+            )
+            .map(({ op }) => op)
+        : [];
+    const intermediateTouchesOldPk = betweenDropAndAdd.some(
+      (op) =>
+        (op.type === "dropColumn" &&
+          op.tableName === tableName &&
+          oldPkCols.has(op.columnName)) ||
+        (op.type === "renameColumn" &&
+          op.tableName === tableName &&
+          oldPkCols.has(op.from)) ||
+        (op.type === "alterColumn" &&
+          op.tableName === tableName &&
+          oldPkCols.has(op.columnName))
+    );
+    const betweenTouchedCols = new Set<string>();
+    for (const op of betweenDropAndAdd) {
+      if (
+        (op.type === "dropColumn" || op.type === "alterColumn") &&
+        op.tableName === tableName
+      ) {
+        betweenTouchedCols.add(op.columnName);
+      } else if (op.type === "renameColumn" && op.tableName === tableName) {
+        betweenTouchedCols.add(op.from);
+        betweenTouchedCols.add(op.to);
+      }
+    }
+    const needsAutoPreserve =
+      dropPkIdx !== undefined &&
+      dropAutoColIdx === undefined &&
+      !coalesceAutoOffWithDropPk &&
+      autoColBeforeDrop !== undefined &&
+      !coveredByOtherKey;
+    const needsAtomicAutoPkReplace =
+      needsAutoPreserve &&
+      autoColBeforeDrop !== undefined &&
+      addPkOp !== undefined &&
+      addPkLead === finalAutoColName &&
+      finalAutoColName === autoColBeforeDrop.name;
+    const atomicAutoPromotion =
+      !needsAutoPreserve &&
+      dropPkIdx !== undefined &&
+      addPkOp !== undefined &&
+      dropAutoColIdx === undefined &&
+      !coalesceAutoOffWithDropPk &&
+      (deferAddAuto || deferAlterAutoOn);
+    const canEarlyAutoPromotion =
+      atomicAutoPromotion &&
+      intermediateTouchesOldPk &&
+      addPkOp.primaryKey.columns.every((c) => {
+        if (
+          deferAddAuto &&
+          addAutoIdx !== undefined &&
+          (ops[addAutoIdx] as AddColumnOperation).column.name === c
+        ) {
+          return !(existingColsBeforeDrop.has(c) || betweenTouchedCols.has(c));
+        }
+        if (
+          deferAlterAutoOn &&
+          alterAutoOnIdx !== undefined &&
+          (ops[alterAutoOnIdx] as AlterColumnOperation).to.name === c
+        ) {
+          const alterOp = ops[alterAutoOnIdx] as AlterColumnOperation;
+          return (
+            existingColsBeforeDrop.has(alterOp.columnName) &&
+            !betweenTouchedCols.has(alterOp.columnName) &&
+            (alterOp.columnName === c ||
+              !(existingColsBeforeDrop.has(c) || betweenTouchedCols.has(c)))
+          );
+        }
+        return existingColsBeforeDrop.has(c) && !betweenTouchedCols.has(c);
+      });
+    // When an intermediate op drops/alters/renames another column of the old PK
+    // (e.g. PK(id AUTO_INCREMENT, b) -> PK(id) + b nullable, or PK(code) ->
+    // drop code + add AUTO_INCREMENT PK(id)) and the new PK columns are ready,
+    // swap the PK atomically at dropPkIdx so sql_require_primary_key=ON holds.
+    const earlyReplacePk =
+      (needsAtomicAutoPkReplace &&
+        intermediateTouchesOldPk &&
+        !deferAddAuto &&
+        !deferAlterAutoOn &&
+        addPkOp.primaryKey.columns.every((c) =>
+          existingColsBeforeDrop.has(c)
+        )) ||
+      canEarlyAutoPromotion;
+    const deferDropPk =
+      (needsAtomicAutoPkReplace || atomicAutoPromotion) &&
+      !intermediateTouchesOldPk &&
+      !earlyReplacePk;
+
+    // General AUTO_INCREMENT preservation: if neither early nor deferred atomic
+    // PK replacement applies (e.g. PK(id) -> UNIQUE(id), PK(id) -> INDEX(id),
+    // PK(id) -> PK(uid)+UNIQUE(id), or PK(id,b) -> PK(id,c) + add c + drop b),
+    // bridge the gap with a temporary non-unique KEY on `autoColBeforeDrop` and
+    // drop it as soon as the new leading key is created. Never strip AUTO_INCREMENT.
+    let tempKeyDropAt: number | undefined;
+    let tempKeyName: string | undefined;
+    if (
+      needsAutoPreserve &&
+      autoColBeforeDrop !== undefined &&
+      !earlyReplacePk &&
+      !deferDropPk &&
+      dropPkIdx !== undefined &&
+      finalAutoColName !== undefined
+    ) {
+      for (let i = dropPkIdx + 1; i < ops.length; i += 1) {
+        const op = ops[i]!;
+        if (
+          (op.type === "addPrimaryKey" &&
+            op.tableName === tableName &&
+            op.primaryKey.columns[0] === finalAutoColName) ||
+          (op.type === "addUniqueConstraint" &&
+            op.tableName === tableName &&
+            op.constraint.columns[0] === finalAutoColName) ||
+          (op.type === "createIndex" &&
+            op.tableName === tableName &&
+            !op.index.raw &&
+            op.index.type !== "fulltext" &&
+            op.index.type !== "spatial" &&
+            op.index.columns[0] === finalAutoColName)
+        ) {
+          tempKeyDropAt = i;
+          const base = `__viborm_ai_${autoColBeforeDrop.name.slice(0, 48)}`;
+          let candidate = base;
+          for (let n = 2; existingKeyNames.has(candidate); n += 1) {
+            candidate = `${base}_${n}`;
+          }
+          tempKeyName = candidate;
+          break;
+        }
+      }
+    }
+
+    const tableRef = this.tableRef(tableName, context.destination);
+
+    if (currentIndex === dropPkIdx) {
+      if (dropAutoColIdx !== undefined && autoColBeforeDrop) {
+        return [
+          `ALTER TABLE ${tableRef} DROP PRIMARY KEY, DROP COLUMN ${this.escapeIdentifier(autoColBeforeDrop.name)}`,
+        ];
+      }
+      if (earlyReplacePk && addPkOp) {
+        const clauses: string[] = ["DROP PRIMARY KEY"];
+        if (canEarlyAutoPromotion && deferAddAuto && addAutoIdx !== undefined) {
+          const addOp = ops[addAutoIdx] as AddColumnOperation;
+          clauses.push(
+            `ADD COLUMN ${this.generateColumnDef(addOp.column, context)}`
+          );
+        }
+        if (
+          canEarlyAutoPromotion &&
+          deferAlterAutoOn &&
+          alterAutoOnIdx !== undefined
+        ) {
+          const alterOp = ops[alterAutoOnIdx] as AlterColumnOperation;
+          const colDef = this.generateColumnDef(alterOp.to, context);
+          clauses.push(
+            alterOp.columnName === alterOp.to.name
+              ? `MODIFY COLUMN ${colDef}`
+              : `CHANGE COLUMN ${this.escapeIdentifier(alterOp.columnName)} ${colDef}`
+          );
+        }
+        const cols = addPkOp.primaryKey.columns
+          .map((c) => this.escapeIdentifier(c))
+          .join(", ");
+        clauses.push(`ADD PRIMARY KEY (${cols})`);
+        return [`ALTER TABLE ${tableRef} ${clauses.join(", ")}`];
+      }
+      if (deferDropPk) return [];
+      if (coalesceAutoOffWithDropPk && alterAutoOffIdx !== undefined) {
+        const alterOp = ops[alterAutoOffIdx] as AlterColumnOperation;
+        const colDef = this.generateColumnDef(alterOp.to, context);
+        const modify =
+          alterOp.columnName === alterOp.to.name
+            ? `MODIFY COLUMN ${colDef}`
+            : `CHANGE COLUMN ${this.escapeIdentifier(alterOp.columnName)} ${colDef}`;
+        return [`ALTER TABLE ${tableRef} ${modify}, DROP PRIMARY KEY`];
+      }
+      if (tempKeyName && autoColBeforeDrop) {
+        return [
+          `ALTER TABLE ${tableRef} ADD KEY ${this.escapeIdentifier(tempKeyName)} (${this.escapeIdentifier(autoColBeforeDrop.name)}), DROP PRIMARY KEY`,
+        ];
+      }
+      if (needsAutoPreserve && autoColBeforeDrop) {
+        throw new MigrationError(
+          `Cannot drop PRIMARY KEY on MySQL table "${tableName}" while AUTO_INCREMENT column "${autoColBeforeDrop.name}" has no surviving or replacement leading key.`,
+          VibORMErrorCode.MIGRATION_INVALID_STATE
+        );
+      }
+      return undefined;
+    }
+
+    if (dropAutoColIdx !== undefined && currentIndex === dropAutoColIdx) {
+      return [];
+    }
+    if (coalesceAutoOffWithDropPk && currentIndex === alterAutoOffIdx) {
+      return [];
+    }
+    if (deferAddAuto && currentIndex === addAutoIdx) {
+      return [];
+    }
+    if (deferAlterAutoOn && currentIndex === alterAutoOnIdx) {
+      return [];
+    }
+    if (earlyReplacePk && currentIndex === addPkIdx) {
+      return [];
+    }
+
+    if (
+      currentIndex === addPkIdx &&
+      addPkOp &&
+      (deferDropPk ||
+        deferAddAuto ||
+        deferAlterAutoOn ||
+        tempKeyDropAt === addPkIdx)
+    ) {
+      const clauses: string[] = [];
+      if (deferDropPk) clauses.push("DROP PRIMARY KEY");
+      if (deferAddAuto && addAutoIdx !== undefined) {
+        const addOp = ops[addAutoIdx] as AddColumnOperation;
+        clauses.push(
+          `ADD COLUMN ${this.generateColumnDef(addOp.column, context)}`
+        );
+      }
+      if (deferAlterAutoOn && alterAutoOnIdx !== undefined) {
+        const alterOp = ops[alterAutoOnIdx] as AlterColumnOperation;
+        const colDef = this.generateColumnDef(alterOp.to, context);
+        clauses.push(
+          alterOp.columnName === alterOp.to.name
+            ? `MODIFY COLUMN ${colDef}`
+            : `CHANGE COLUMN ${this.escapeIdentifier(alterOp.columnName)} ${colDef}`
+        );
+      }
+      const cols = addPkOp.primaryKey.columns
+        .map((c) => this.escapeIdentifier(c))
+        .join(", ");
+      clauses.push(`ADD PRIMARY KEY (${cols})`);
+      if (tempKeyDropAt === addPkIdx && tempKeyName) {
+        clauses.push(`DROP KEY ${this.escapeIdentifier(tempKeyName)}`);
+      }
+      return [`ALTER TABLE ${tableRef} ${clauses.join(", ")}`];
+    }
+
+    if (
+      tempKeyDropAt !== undefined &&
+      tempKeyName &&
+      currentIndex === tempKeyDropAt
+    ) {
+      if (current.type === "addUniqueConstraint") {
+        const cols = current.constraint.columns
+          .map((c) => this.escapeIdentifier(c))
+          .join(", ");
+        return [
+          `ALTER TABLE ${tableRef} ADD CONSTRAINT ${this.escapeIdentifier(current.constraint.name)} UNIQUE (${cols}), DROP KEY ${this.escapeIdentifier(tempKeyName)}`,
+        ];
+      }
+      if (current.type === "createIndex") {
+        return [
+          this.renderCreateIndex(current, context),
+          `ALTER TABLE ${tableRef} DROP KEY ${this.escapeIdentifier(tempKeyName)}`,
+        ];
+      }
+    }
+
+    return undefined;
+  }
+
+  generateAddColumn(
+    op: AddColumnOperation,
+    context: DDLContext
+  ): string | readonly string[] {
+    const rewritten = this.mysqlPkRewriteFor(op.tableName, op, context);
+    if (rewritten !== undefined) return rewritten;
     const colDef = this.generateColumnDef(op.column, context);
     return `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} ADD COLUMN ${colDef}`;
   }
 
-  generateDropColumn(op: DropColumnOperation, context: DDLContext): string {
+  generateDropColumn(
+    op: DropColumnOperation,
+    context: DDLContext
+  ): string | readonly string[] {
+    const rewritten = this.mysqlPkRewriteFor(op.tableName, op, context);
+    if (rewritten !== undefined) return rewritten;
     return `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} DROP COLUMN ${this.escapeIdentifier(op.columnName)}`;
   }
 
@@ -1103,7 +1570,7 @@ export class MySQLMigrationDriver
           { type: "dropIndex", tableName: op.tableName, indexName: index.name },
           context
         ),
-        this.generateCreateIndex(
+        this.renderCreateIndex(
           { type: "createIndex", tableName: op.tableName, index },
           context
         ),
@@ -1115,6 +1582,8 @@ export class MySQLMigrationDriver
     op: AlterColumnOperation,
     context: DDLContext
   ): readonly string[] {
+    const rewritten = this.mysqlPkRewriteFor(op.tableName, op, context);
+    if (rewritten !== undefined) return rewritten;
     const { tableName, columnName, from, to } = op;
     const table = this.tableRef(tableName, context.destination);
 
@@ -1174,7 +1643,7 @@ export class MySQLMigrationDriver
       );
       for (const idx of survivingIndexes) {
         stmts.push(
-          this.generateCreateIndex(
+          this.renderCreateIndex(
             { type: "createIndex", tableName, index: idx },
             context
           )
@@ -1336,7 +1805,19 @@ export class MySQLMigrationDriver
   // DDL GENERATION - Index Operations
   // ===========================================================================
 
-  generateCreateIndex(op: CreateIndexOperation, context: DDLContext): string {
+  generateCreateIndex(
+    op: CreateIndexOperation,
+    context: DDLContext
+  ): string | readonly string[] {
+    const rewritten = this.mysqlPkRewriteFor(op.tableName, op, context);
+    if (rewritten !== undefined) return rewritten;
+    return this.renderCreateIndex(op, context);
+  }
+
+  private renderCreateIndex(
+    op: CreateIndexOperation,
+    context: DDLContext
+  ): string {
     const { tableName, index } = op;
     if (index.raw) {
       const rendered = renderRawIndex(index, {
@@ -1455,7 +1936,9 @@ export class MySQLMigrationDriver
   generateAddUniqueConstraint(
     op: AddUniqueConstraintOperation,
     context: DDLContext
-  ): string {
+  ): string | readonly string[] {
+    const rewritten = this.mysqlPkRewriteFor(op.tableName, op, context);
+    if (rewritten !== undefined) return rewritten;
     const { tableName, constraint } = op;
     const cols = constraint.columns
       .map((c) => this.escapeIdentifier(c))
@@ -1478,7 +1961,9 @@ export class MySQLMigrationDriver
   generateAddPrimaryKey(
     op: AddPrimaryKeyOperation,
     context: DDLContext
-  ): string {
+  ): string | readonly string[] {
+    const rewritten = this.mysqlPkRewriteFor(op.tableName, op, context);
+    if (rewritten !== undefined) return rewritten;
     const { tableName, primaryKey } = op;
     const cols = primaryKey.columns
       .map((c) => this.escapeIdentifier(c))
@@ -1489,7 +1974,9 @@ export class MySQLMigrationDriver
   generateDropPrimaryKey(
     op: DropPrimaryKeyOperation,
     context: DDLContext
-  ): string {
+  ): string | readonly string[] {
+    const rewritten = this.mysqlPkRewriteFor(op.tableName, op, context);
+    if (rewritten !== undefined) return rewritten;
     // MySQL doesn't name primary keys in DROP
     return `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} DROP PRIMARY KEY`;
   }

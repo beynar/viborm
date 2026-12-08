@@ -11,7 +11,7 @@ import {
 } from "@adapters/adapter-internals";
 import { NestedWriteError, type UniqueConstraintError } from "@errors";
 import type { AnyModel } from "@schema/model";
-import { type Sql, sql } from "@sql";
+import { isSql, type Sql, sql } from "@sql";
 import type { PreparedGuardFailure } from "../../types";
 import { writeSinks } from "../../write-sinks";
 import { InsertValue, JoinedValue, Stored } from "../shared/insert-value";
@@ -464,24 +464,48 @@ export class Writer {
       },
     };
   }
-  /** Whether `row` travels in the statement that inserts `count` rows of these `columns`: the same columns, within what the provider binds in one statement. */
+  #pointBindsCache?: number;
+  #pointBinds(): number {
+    if (this.#pointBindsCache === undefined) {
+      const probe = sql`${0}`;
+      this.#pointBindsCache =
+        this.adapter.geoPoint?.value(probe, probe).values.length ?? 2;
+    }
+    return this.#pointBindsCache;
+  }
+  /** Actual bind parameters a single inserted row consumes for `columns` (0 when driver has no bind limit). */
+  rowBinds(model: AnyModel, columns: readonly string[], row: Input): number {
+    if (this.operation.driver.maxBindParametersPerStatement === undefined)
+      return 0;
+    const scalars = scalarsOf(model);
+    let total = 0;
+    for (const field of columns) {
+      const value = row[field];
+      if (value === null || value === undefined) continue;
+      if (isSql(value)) total += value.values.length;
+      else if (scalars[field]?.["~"].state.type === "point")
+        total += this.#pointBinds();
+      else total += 1;
+    }
+    return total;
+  }
+  /** Whether `row` travels in the statement that already binds `usedBinds` of these `columns`: the same columns, within what the provider binds in one statement. Returns updated bind count, or `-1`. */
   bsd(
     model: AnyModel,
     columns: readonly string[],
-    count: number,
+    usedBinds: number,
     row: Input
-  ): boolean {
+  ): number {
     let fields = 0;
-    for (const field in row) if (field !== columns[fields++]) return false;
+    for (const field in row) if (field !== columns[fields++]) return -1;
     // A row of defaults only is a statement of its own.
-    if (fields === 0 || fields !== columns.length) return false;
+    if (fields === 0 || fields !== columns.length) return -1;
     const bound = this.operation.driver.maxBindParametersPerStatement;
-    if (bound === undefined) return true;
-    return (
-      (count + 1) * fields +
-        (this.#q.domain?.judge?.binds(this.#q, model) ?? 0) <=
-      bound
-    );
+    if (bound === undefined) return 0;
+    const total = usedBinds + this.rowBinds(model, columns, row);
+    return total + (this.#q.domain?.judge?.binds(this.#q, model) ?? 0) <= bound
+      ? total
+      : -1;
   }
   /** Rows of `model`; where the call may not create one, the statement refuses it, in the name of `relation` where they are created through one. */
   insert(

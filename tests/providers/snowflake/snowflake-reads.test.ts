@@ -771,7 +771,7 @@ describe.skipIf(credentials === undefined)("Snowflake, a real account", () => {
       .catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(QueryError);
     expect(failure).toMatchObject({
-      message: expect.stringContaining("invalid Recursive CTE"),
+      cause: expect.objectContaining({ sqlstate: "42601", status: 422 }),
     });
   });
 

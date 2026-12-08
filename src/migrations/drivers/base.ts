@@ -559,6 +559,68 @@ export abstract class MigrationDriver extends RuntimeMigrationDriver {
               : table
           ),
         };
+      } else if (operation.type === "createIndex") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  indexes: [
+                    ...table.indexes.filter(
+                      (idx) => idx.name !== operation.index.name
+                    ),
+                    operation.index,
+                  ],
+                }
+              : table
+          ),
+        };
+      } else if (operation.type === "dropIndex") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  indexes: table.indexes.filter(
+                    (idx) => idx.name !== operation.indexName
+                  ),
+                }
+              : table
+          ),
+        };
+      } else if (operation.type === "addUniqueConstraint") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  uniqueConstraints: [
+                    ...table.uniqueConstraints.filter(
+                      (uq) => uq.name !== operation.constraint.name
+                    ),
+                    operation.constraint,
+                  ],
+                }
+              : table
+          ),
+        };
+      } else if (operation.type === "dropUniqueConstraint") {
+        snapshot = {
+          ...snapshot,
+          tables: snapshot.tables.map((table) =>
+            table.name === operation.tableName
+              ? {
+                  ...table,
+                  uniqueConstraints: table.uniqueConstraints.filter(
+                    (uq) => uq.name !== operation.constraintName
+                  ),
+                }
+              : table
+          ),
+        };
       }
     }
     return snapshot;
@@ -881,7 +943,29 @@ function derivedRenamesOf(
   for (const key of table.foreignKeys) {
     follow("constraint", key.name, named(key.columns, "fkey"), true);
   }
-  return renames;
+  if (renames.size <= 1) return renames;
+  // Topologically order renames so `Y -> Z` frees `Y` before `X -> Y` claims it.
+  const ordered = new Map<string, DerivedRename>();
+  const visited = new Set<string>();
+  const active = new Set<string>();
+  const visit = (name: string): void => {
+    if (visited.has(name)) return;
+    const rename = renames.get(name);
+    if (!rename) return;
+    if (active.has(name)) {
+      throw new MigrationError(
+        `Derived rename cycle involving "${name}"`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE
+      );
+    }
+    active.add(name);
+    if (renames.has(rename.to)) visit(rename.to);
+    active.delete(name);
+    visited.add(name);
+    ordered.set(name, rename);
+  };
+  for (const name of renames.keys()) visit(name);
+  return ordered;
 }
 
 function compileDerivedRenamesOf(

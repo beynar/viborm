@@ -302,6 +302,8 @@ export interface DatabaseAdapter {
       nativeType?: NativeTypeDeclaration,
       member?: boolean
     ) => Sql;
+    /** Time-of-day operand from a validated ISO time string (PG TIMETZ suffixes `+00`). */
+    time?: (iso: string, nativeType?: NativeTypeDeclaration) => Sql;
     /**
      * Decimal operand from a canonical decimal string, in the DOMAIN it is
      * being compared or assigned against.
@@ -505,6 +507,8 @@ export interface DatabaseAdapter {
       nativeType?: NativeTypeDeclaration,
       textOperation?: boolean
     ) => Sql;
+    /** Normalize a time column expression for comparison (e.g. PostgreSQL `timetz AT TIME ZONE 'UTC'`). */
+    normalizeTime?: (expr: Sql, nativeType?: NativeTypeDeclaration) => Sql;
 
     /** Cast a deferred value into one fixed-decimal field's exact domain. */
     decimalCast: (expr: Sql, descriptor: DecimalDescriptor) => Sql;
@@ -726,7 +730,11 @@ export interface DatabaseAdapter {
      * format: native array param (PG), CAST(? AS JSON) (MySQL), canonical
      * JSON text param (SQLite). Used for list writes and equals/not filters.
      */
-    value: (values: unknown[], temporal?: "date" | "datetime") => Sql;
+    value: (
+      values: unknown[],
+      temporal?: "date" | "datetime" | "time",
+      nativeType?: NativeTypeDeclaration
+    ) => Sql;
     /**
      * Parameterized value for a complete ENUM list.
      *

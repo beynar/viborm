@@ -5,6 +5,7 @@
  */
 
 import { ClientInitializationError } from "@errors";
+import { parseDatabaseUrl } from "./driver-options";
 
 /**
  * The connection options a MySQL database URL carries: only the keys it
@@ -14,7 +15,8 @@ import { ClientInitializationError } from "@errors";
 export interface MySQLConnectionOptions {
   [option: string]: unknown;
   ssl?: object | string;
-  host: string;
+  /** Absent when the URL carries an empty host (e.g. Unix socket DSN). */
+  host?: string;
   port?: number;
   /** Absent when the URL carries no database path. */
   database?: string;
@@ -35,7 +37,9 @@ function tlsRefusal(message: string): ClientInitializationError {
 }
 
 export function parseMySQLUrl(url: string): MySQLConnectionOptions {
-  const parsed = new URL(url);
+  const result = parseDatabaseUrl(url);
+  if (!result) throw new TypeError("Invalid URL");
+  const { url: parsed, emptyHost } = result;
   const database = decodeURIComponent(parsed.pathname.slice(1));
   const queryOptions: Record<string, unknown> = {};
   for (const [key, value] of parsed.searchParams) {
@@ -76,7 +80,7 @@ export function parseMySQLUrl(url: string): MySQLConnectionOptions {
   const user = decodeURIComponent(parsed.username);
   const password = decodeURIComponent(parsed.password);
   return {
-    host: parsed.hostname,
+    ...(emptyHost ? {} : { host: parsed.hostname }),
     ...(parsed.port ? { port: Number.parseInt(parsed.port, 10) } : {}),
     ...(database === "" ? {} : { database }),
     ...(user === "" ? {} : { user }),

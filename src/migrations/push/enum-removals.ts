@@ -55,7 +55,8 @@ export function detectEnumValueRemovals(
     ) {
       const unresolvedValues = op.removeValues.filter((value) => {
         const hasExplicit =
-          op.valueReplacements !== undefined && value in op.valueReplacements;
+          op.valueReplacements !== undefined &&
+          Object.hasOwn(op.valueReplacements, value);
         const hasDefault = op.defaultReplacement !== undefined;
         return !(hasExplicit || hasDefault);
       });
@@ -274,7 +275,7 @@ function setColumnMappings(
 }
 
 function createNullMappings(values: string[]): Record<string, null> {
-  const nullMappings: Record<string, null> = {};
+  const nullMappings: Record<string, null> = Object.create(null);
   for (const value of values) {
     nullMappings[value] = null;
   }

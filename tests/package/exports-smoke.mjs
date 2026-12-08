@@ -38,6 +38,15 @@ if (Object.hasOwn(packageJson.exports, "./internal/benchmark-operation")) {
 
 let exportIndex = 0;
 for (const [exportName, target] of Object.entries(packageJson.exports)) {
+  if (exportName === "./package.json") {
+    if (target !== "./package.json") {
+      throw new Error(
+        `Export ./package.json must point to "./package.json", got ${JSON.stringify(target)}`
+      );
+    }
+    accessSync(resolve(repositoryRoot, target));
+    continue;
+  }
   if (!(target && typeof target === "object")) {
     throw new Error(
       `Export ${exportName} must declare import and types targets`

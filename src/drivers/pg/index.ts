@@ -25,7 +25,11 @@ import {
   type VibORMClient,
 } from "@client/client";
 import type { Schema } from "@client/types";
-import { ClientInitializationError, TransactionError } from "@errors";
+import {
+  ClientInitializationError,
+  ConnectionError,
+  TransactionError,
+} from "@errors";
 import type { Sql } from "@sql";
 import {
   Client,
@@ -70,6 +74,7 @@ import {
   withSuppressedFailure,
 } from "../shared";
 import {
+  parseDatabaseUrl,
   refuseEmptyDatabaseUrl,
   refuseUnknownDriverConfigKeys,
   systemRootAsVerifyFull,
@@ -135,16 +140,28 @@ interface HeldClientErrors {
   readonly s: () => void;
 }
 
-function holdClientErrors(client: PgPoolClient): HeldClientErrors {
+function holdClientErrors(
+  client: PgPoolClient,
+  onFirstError?: (error: Error) => void
+): HeldClientErrors {
+  if (typeof client.on !== "function") {
+    return {
+      f: () => undefined,
+      s: () => undefined,
+    };
+  }
   let failure: Error | undefined;
   const retain = (error: Error) => {
-    failure ??= error;
+    if (failure === undefined) {
+      failure = error;
+      onFirstError?.(error);
+    }
   };
   client.on("error", retain);
   return {
     f: () => failure,
     s: () => {
-      client.off("error", retain);
+      client.off?.("error", retain);
     },
   };
 }
@@ -182,12 +199,8 @@ function connectionRecord(
     );
   }
   const connectionString = systemRootAsVerifyFull(given);
-  let url: URL | undefined;
-  try {
-    url = new URL(connectionString);
-  } catch {
-    url = undefined;
-  }
+  const parsed = parseDatabaseUrl(connectionString);
+  const url = parsed?.url;
   const entries: [string, unknown][] = Object.entries(options);
   const overrides = entries.filter(
     ([key, value]) =>
@@ -198,7 +211,7 @@ function connectionRecord(
         (key !== "connectionString" && url?.searchParams.has(key)))
   );
   if (overrides.length === 0) return { ...options, connectionString };
-  if (url === undefined) {
+  if (parsed === undefined || url === undefined) {
     throw new ClientInitializationError('Driver "pg": invalid URL.', {
       meta: { driver: "pg", operation: "configuration" },
     });
@@ -216,7 +229,7 @@ function connectionRecord(
       url.searchParams.set(key, String(value));
     }
   }
-  return { ...options, connectionString: url.href };
+  return { ...options, connectionString: parsed.format() };
 }
 
 // ============================================================
@@ -292,6 +305,13 @@ export interface PgDriverOptions {
    * transaction mode, set `max_prepared_statements` first.
    */
   namedStatements?: NamedStatementsOption;
+  /**
+   * Probe pooled connections with `SELECT 1` before handing them out,
+   * discarding silent NAT / scale-to-zero dead sockets. Pass `true` for the
+   * default 5 000 ms probe timeout, or `{ timeoutMs }` for a custom bound.
+   * Off by default to avoid an extra round trip per checkout.
+   */
+  validateConnection?: boolean | { readonly timeoutMs?: number };
 }
 
 export type PgClientConfig<C extends DriverConfig> = PgDriverOptions & C;
@@ -308,6 +328,7 @@ const PG_CONFIG_KEYS: Record<keyof PgDriverOptions, true> = {
   relationsPerStatement: true,
   migrationSessionAttestation: true,
   namedStatements: true,
+  validateConnection: true,
 };
 
 // ============================================================
@@ -321,6 +342,7 @@ interface PgState {
   v: string | undefined;
   r: boolean;
   readonly n: NamedStatements | undefined;
+  readonly l: number | undefined;
 }
 
 function readingPgClient(state: PgState): typeof Client {
@@ -397,6 +419,33 @@ async function sendPg(
 ) {
   const state = driver["_p"];
   const observed = readPoolFailure(state, client);
+  if (state.l && !("release" in client)) {
+    const { client: validated, errors: held } = await acquirePgClient(
+      driver,
+      client,
+      context
+    );
+    let failed: Error | boolean | undefined;
+    try {
+      return await sendPg(
+        driver,
+        validated,
+        sql,
+        params,
+        context,
+        fallbackOperation,
+        array
+      );
+    } catch (error) {
+      failed = error instanceof Error ? error : true;
+      throw error;
+    } finally {
+      const discard = failed ?? held.f();
+      if (discard) validated.release(discard);
+      else validated.release();
+      held.s();
+    }
+  }
   const name =
     fallbackOperation === "execute" &&
     params?.length &&
@@ -455,12 +504,74 @@ async function executePgQuery<T>(
   };
 }
 
+const MAX_LIVENESS_ATTEMPTS = 4;
+const DEFAULT_LIVENESS_TIMEOUT_MS = 5000;
+
+function resolveValidateConnectionTimeout(
+  option: PgDriverOptions["validateConnection"]
+): number | undefined {
+  if (!option) return undefined;
+  const timeoutMs =
+    option === true
+      ? DEFAULT_LIVENESS_TIMEOUT_MS
+      : (option.timeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new ClientInitializationError(
+      'Driver "pg": validateConnection.timeoutMs must be a positive finite number.',
+      { meta: { driver: "pg", operation: "configuration" } }
+    );
+  }
+  return timeoutMs;
+}
+
+function probePgClient(
+  client: PgPoolClient,
+  timeoutMs: number,
+  setOnError: (handler: ((error: Error) => void) | undefined) => void,
+  existingFailure: () => Error | undefined
+): Promise<void> {
+  const already = existingFailure();
+  if (already !== undefined) return Promise.reject(already);
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (error?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      setOnError(undefined);
+      if (error !== undefined) reject(error);
+      else resolve();
+    };
+    setOnError((error) => finish(error));
+    const timer = setTimeout(() => {
+      finish(
+        new ConnectionError(
+          'Driver "pg": connection liveness probe timed out.',
+          {
+            meta: { driver: "pg", timeout: timeoutMs },
+          }
+        )
+      );
+    }, timeoutMs);
+    timer.unref?.();
+    client.query("SELECT 1").then(
+      () => {
+        const failure = existingFailure();
+        if (failure !== undefined) finish(failure);
+        else finish();
+      },
+      (error) => finish(error)
+    );
+  });
+}
+
 async function acquirePgClient(
   driver: PgDriver,
   pool: PgPool,
   context: QueryExecutionContext = {},
-  maxWaitMs?: number
-): Promise<PgPoolClient> {
+  maxWaitMs?: number,
+  onFirstError?: (error: Error) => void
+): Promise<{ client: PgPoolClient; errors: HeldClientErrors }> {
   const state = driver["_p"];
   const observed = readPoolFailure(state, pool);
   let acquisitionSettled = false;
@@ -468,14 +579,42 @@ async function acquirePgClient(
     return await acquireWithMaxWait(
       async () => {
         try {
-          const acquired = await pool.connect();
-          clearPoolFailure(state, pool, observed);
-          return acquired;
+          for (let attempt = 0; ; attempt += 1) {
+            const acquired = await pool.connect();
+            clearPoolFailure(state, pool, observed);
+            let activeOnError: ((error: Error) => void) | undefined =
+              onFirstError;
+            const errors = holdClientErrors(acquired, (error) => {
+              activeOnError?.(error);
+            });
+            if (state.l === undefined) return { client: acquired, errors };
+            try {
+              await probePgClient(
+                acquired,
+                state.l,
+                (handler) => {
+                  activeOnError = handler;
+                },
+                errors.f
+              );
+              const lateFailure = errors.f();
+              if (lateFailure !== undefined) throw lateFailure;
+              activeOnError = onFirstError;
+              return { client: acquired, errors };
+            } catch (probeError) {
+              errors.s();
+              acquired.release(probeError instanceof Error ? probeError : true);
+              if (attempt + 1 >= MAX_LIVENESS_ATTEMPTS) throw probeError;
+            }
+          }
         } finally {
           acquisitionSettled = true;
         }
       },
-      (acquired) => acquired.release(),
+      ({ client: acquired, errors }) => {
+        errors.s();
+        acquired.release();
+      },
       maxWaitMs,
       { driverName: driver.driverName, form: "callback" }
     );
@@ -520,6 +659,7 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
       v: undefined,
       r: false,
       n: namedStatements("pg", options.namedStatements),
+      l: resolveValidateConnectionTimeout(options.validateConnection),
     };
     this._p = state;
 
@@ -724,35 +864,75 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
     }
 
     // Start a new transaction
-    const poolClient = await acquirePgClient(
+    let poolClient!: PgPoolClient;
+    let released = false;
+    let inCallback = false;
+    let releaseError: Error | boolean | undefined;
+    const releaseOnce = (discard?: Error | boolean) => {
+      if (released) return;
+      released = true;
+      if (discard) poolClient.release(discard);
+      else poolClient.release();
+    };
+    const acquired = await acquirePgClient(
       this,
       client,
       context,
-      options?.maxWaitMs
+      options?.maxWaitMs,
+      (error) => {
+        // Free the pool slot immediately when the client drops mid-callback
+        // instead of holding it until an unrelated promise settles.
+        if (inCallback && releaseError === undefined) {
+          try {
+            releaseOnce(error);
+          } catch {
+            // Ignored here; close() handles cleanup reporting if needed.
+          }
+        }
+      }
     );
-    const clientErrors = holdClientErrors(poolClient);
+    poolClient = acquired.client;
+    const clientErrors = acquired.errors;
     const withClientFailure = (error: unknown): unknown => {
       const failure = clientErrors.f();
       return failure === undefined || failure === error
         ? error
         : withSuppressedFailure(error, failure);
     };
-    let releaseError: Error | boolean | undefined;
     const queryOrDiscard = async (statement: string) => {
+      let result: { command?: unknown } | undefined;
       try {
-        await poolClient.query(statement);
+        result = await poolClient.query(statement);
       } catch (error) {
         releaseError ??= error instanceof Error ? error : true;
         throw withClientFailure(error);
+      }
+      // PostgreSQL responds with command === "ROLLBACK" when COMMIT finishes
+      // an already-aborted transaction; the connection itself stays healthy.
+      if (
+        statement === "COMMIT" &&
+        result &&
+        typeof result.command === "string" &&
+        result.command !== "COMMIT"
+      ) {
+        throw withClientFailure(
+          new TransactionError(
+            `Driver "pg": COMMIT ended with ${result.command}.`,
+            { meta: { driver: "pg", method: "$transaction" } }
+          )
+        );
       }
     };
     return runTransactionLifecycle({
       begin: () => queryOrDiscard("BEGIN"),
       callback: async () => {
+        inCallback = true;
         try {
           return await fn(poolClient);
         } catch (error) {
           throw withClientFailure(error);
+        } finally {
+          inCallback = false;
         }
       },
       commit: () => {
@@ -765,12 +945,7 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
       phases: getExecutionTransactionPhases(context),
       close: () => {
         try {
-          const discard = releaseError ?? clientErrors.f();
-          if (discard) {
-            poolClient.release(discard);
-            return;
-          }
-          poolClient.release();
+          releaseOnce(releaseError ?? clientErrors.f());
         } catch (error) {
           super.transactionCleanupFailed(
             new TransactionError('Driver "pg": tx release failed.', {
@@ -796,10 +971,13 @@ export class PgDriver extends Driver<PgPool, PgPoolClient> {
     if ("release" in client) {
       throw nestedTransactionDispatchError(this.driverName);
     }
-    const poolClient = await acquirePgClient(this, client, {
-      operation: "pinnedSession",
-    });
-    const clientErrors = holdClientErrors(poolClient);
+    const { client: poolClient, errors: clientErrors } = await acquirePgClient(
+      this,
+      client,
+      {
+        operation: "pinnedSession",
+      }
+    );
     return {
       session: poolClient,
       lost: clientErrors.f,

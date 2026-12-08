@@ -21,6 +21,7 @@ import {
   QueryError,
   TransactionError,
 } from "@errors";
+import { isUint8Array } from "@validation/value-guards";
 import type { Pool, PoolConnection, PoolOptions } from "mysql2/promise";
 import { Driver, type QueryExecutionContext } from "../driver";
 import { getExecutionTransactionPhases } from "../execution-context";
@@ -91,7 +92,7 @@ const MYSQL2_CONFIG_KEYS: Record<keyof MySQL2DriverOptions, true> = {
 /** mysql2 escapes plain Uint8Array as an object — convert to Buffer for blobs. */
 function convertValuesForMySQL(values: unknown[]): unknown[] {
   return values.map((v) =>
-    v instanceof Uint8Array && !Buffer.isBuffer(v)
+    isUint8Array(v) && !Buffer.isBuffer(v)
       ? Buffer.from(v.buffer, v.byteOffset, v.byteLength)
       : v
   );

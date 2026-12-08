@@ -1164,10 +1164,17 @@ export class SurrealWriter extends Writer {
     error: UniqueConstraintError
   ): boolean {
     const table = model["~"].names.sql!;
-    return error.message.includes(
-      key.kind === "primary"
-        ? `Database record \`${table}:`
-        : `index \`${table}_${key.name ?? this.#q.columnName(model, key.fields[0]!)}_key\``
+    if (key.kind === "primary") {
+      return (
+        error.meta?.table === table ||
+        error.meta?.constraint === `${table}_pkey` ||
+        error.message.includes(`Database record \`${table}:`)
+      );
+    }
+    const expectedIndex = `${table}_${key.name ?? this.#q.columnName(model, key.fields[0]!)}_key`;
+    return (
+      error.meta?.constraint === expectedIndex ||
+      error.message.includes(`index \`${expectedIndex}\``)
     );
   }
 
