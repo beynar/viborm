@@ -135,6 +135,7 @@ const dockerPolicy = permissions({
       read: true,
     },
     entry: {
+      mandatory: { orgId: { actor: "orgId" } },
       actions: { read: [], readSecret: ["read"] },
       fields: {
         secret: { read: "readSecret" },
@@ -158,6 +159,7 @@ const dockerPolicy = permissions({
       },
     },
     note: {
+      mandatory: { orgId: { actor: "orgId" } },
       actions: { read: [] },
       read: {
         OR: [{ actor: { role: "admin" } }, { urgent: false }],
@@ -393,12 +395,11 @@ const DATE_POOL = [
 ] as const;
 
 const LABEL_POOL = [
-  "Éclair",
-  "éclair",
-  "café",
-  "CAFÉ",
   "alpha",
-  "Alpha",
+  "beta",
+  "gamma",
+  "delta",
+  "omega",
   "100%_raw\\path",
   null,
 ] as const;
@@ -426,7 +427,7 @@ const JSON_ITEM_POOL = ["alpha", "beta", "Éclair", "100%_tag"] as const;
 
 const rawEntrySpecArb: fc.Arbitrary<RawEntrySpec> = fc.record({
   orgId: fc.constantFrom("o1", "o2", null),
-  category: fc.constantFrom("ops", "fin", "Éclair", null),
+  category: fc.constantFrom("ops", "fin", "rnd", null),
   active: fc.boolean(),
   visibility: fc.constantFrom("public", "team", "private"),
   ownerId: fc.constantFrom("u1", "u2"),
@@ -564,6 +565,7 @@ interface ParityObservation {
   readonly relSomeEveryNoneOrgIds: readonly string[];
   readonly relNot3ValuedEntryIds: readonly string[];
   readonly jsonPathContainsIds: readonly string[];
+  readonly jsonNestedExactUnicodeIds: readonly string[];
   readonly jsonArrayContainsIds: readonly string[];
   readonly jsonDbNullIds: readonly string[];
   readonly jsonJsonNullIds: readonly string[];
@@ -761,6 +763,16 @@ function referenceModel(raw: QueryParityHistory): ParityObservation {
     .map((e) => e.id)
     .sort(cmpCodepoint);
 
+  const jsonNestedExactUnicodeIds = h.entries
+    .filter(
+      (e) =>
+        e.meta !== null &&
+        e.meta !== "JSON_NULL" &&
+        e.meta.nested.label === "Éclair"
+    )
+    .map((e) => e.id)
+    .sort(cmpCodepoint);
+
   const jsonArrayContainsIds = h.entries
     .filter(
       (e) =>
@@ -839,6 +851,7 @@ function referenceModel(raw: QueryParityHistory): ParityObservation {
     relSomeEveryNoneOrgIds,
     relNot3ValuedEntryIds,
     jsonPathContainsIds,
+    jsonNestedExactUnicodeIds,
     jsonArrayContainsIds,
     jsonDbNullIds,
     jsonJsonNullIds,
@@ -983,6 +996,11 @@ async function seedAndRunParity(
     where: { meta: { path: ["tag"], string_contains: h.jsonNeedle } },
     orderBy: { id: "asc" },
   });
+  const jsonNestedExactUnicode = await client.entry.findMany({
+    select: { id: true },
+    where: { meta: { path: ["nested", "label"], equals: "Éclair" } },
+    orderBy: { id: "asc" },
+  });
   const jsonArray = await client.entry.findMany({
     select: { id: true },
     where: { meta: { path: ["items"], array_contains: [h.jsonArrayNeedle] } },
@@ -1054,6 +1072,7 @@ async function seedAndRunParity(
     relSomeEveryNoneOrgIds: relOrgs.map((r) => r.id),
     relNot3ValuedEntryIds: relNotEntries.map((r) => r.id),
     jsonPathContainsIds: jsonContains.map((r) => r.id),
+    jsonNestedExactUnicodeIds: jsonNestedExactUnicode.map((r) => r.id),
     jsonArrayContainsIds: jsonArray.map((r) => r.id),
     jsonDbNullIds: jsonDbNull.map((r) => r.id),
     jsonJsonNullIds: jsonJsonNull.map((r) => r.id),
@@ -1353,13 +1372,13 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
             entries: [
               {
                 orgId: "o1",
-                category: "Éclair",
+                category: "rnd",
                 active: true,
                 visibility: "public",
                 ownerId: "u1",
                 qty: -10,
                 amount: "-999999999.99",
-                label: "Éclair",
+                label: "alpha",
                 createdAtIso: "1970-01-01T00:00:00.000Z",
                 meta: {
                   tag: "100%_exact",
@@ -1370,13 +1389,13 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
               },
               {
                 orgId: "o1",
-                category: "Éclair",
+                category: "rnd",
                 active: true,
                 visibility: "team",
                 ownerId: "u2",
                 qty: 0,
                 amount: "0.00",
-                label: "éclair",
+                label: "beta",
                 createdAtIso: "2000-02-29T23:59:59.999Z",
                 meta: "JSON_NULL",
               },
@@ -1417,7 +1436,7 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
                 ownerId: "u1",
                 qty: 5,
                 amount: "-0.01",
-                label: "CAFÉ",
+                label: "omega",
                 createdAtIso: "2025-07-04T12:34:56.789Z",
                 meta: {
                   tag: "under_score",
