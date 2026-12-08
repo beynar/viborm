@@ -23,6 +23,7 @@ const triggerHeading = /^ {2}([a-z_]+):/gm;
 const localLane = /^ {10}- lane: (.+)\n {12}select: (.+)$/gm;
 const coverageGroup = /^ {10}- group: (.+)\n {12}subsystems: (.+)$/gm;
 const packageNodes = /^ {8}node:\n((?: {10}- .+\n)+)/m;
+const oracleMatrix = /^ {8}oracle:\n((?: {10}- .+\n)+)/m;
 const listEntry = /^ {10}- "?([^"\n]+)"?$/gm;
 const shardSelect = /^--shard=([1-9]\d*)\/([1-9]\d*)$/;
 const localRunCommand = /^\s+run: (pnpm test:all --ci-local(?: .*)?)$/gm;
@@ -350,6 +351,36 @@ test("absolute timing budgets are asserted only in the nightly timing run", () =
   assert(gated.length > 0);
   const named = [...timings.matchAll(namedTestFile)].map((match) => match[1]);
   assert.deepEqual(named.toSorted(), gated);
+});
+
+test("nightly oracles run unseeded fuzz and periodic gaps off the pull-request path", () => {
+  const workflow = readWorkflow("nightly-oracles.yml");
+  const jobs = workflowJobs(workflow);
+  assert.deepEqual([...jobs.keys()], ["nightly-fuzz", "oracle-gaps-audit"]);
+  assert.deepEqual(workflowTriggers(workflow), [
+    "schedule",
+    "workflow_dispatch",
+  ]);
+  assertShallowSparseCheckouts(jobs);
+
+  const fuzz = jobs.get("nightly-fuzz");
+  assert(fuzz.includes("      fail-fast: false\n"));
+  assert(fuzz.includes("ORACLE_RUNS_MULTIPLIER:"));
+  assert(fuzz.includes("          ORACLE_SEED: random\n"));
+  const oracleFiles = readdirSync(join(repositoryRoot, "tests/oracles"))
+    .filter((name) => name.endsWith(".oracle.test.ts"))
+    .map((name) => name.slice(0, -".oracle.test.ts".length))
+    .sort();
+  assert(oracleFiles.length > 0);
+  const matrixBlock = fuzz.match(oracleMatrix);
+  assert(matrixBlock, "nightly-fuzz must list every oracle file in its matrix");
+  const listed = [...matrixBlock[1].matchAll(listEntry)].map((m) => m[1]);
+  assert.deepEqual(listed.toSorted(), oracleFiles);
+
+  const gaps = jobs.get("oracle-gaps-audit");
+  assert(gaps.includes("pnpm test:oracles:gaps"));
+  assert(gaps.includes("--diff-base FETCH_HEAD"));
+  assert(!readWorkflow("ci.yml").includes("ORACLE_RUNS_MULTIPLIER"));
 });
 
 function listStages(...arguments_) {
