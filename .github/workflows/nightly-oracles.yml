@@ -1,22 +1,31 @@
 name: Nightly oracles
 
-# Unseeded high-run property fuzzing and periodic mutation-gap auditing for
-# `@tanstack/oracles` suites (`tests/oracles/*.oracle.test.ts`). Pull-request
-# CI runs the same oracle files with fixed seeds through the credential-free
-# launcher; only unseeded exploration (`ORACLE_RUNS_MULTIPLIER=5`) and
-# `oracle-gaps` mutation audits run here. Nothing waits for this workflow:
-# neither branch protection nor `scripts/release-ci.mjs` reads it.
+# Unseeded high-run property fuzzing, Docker PostgreSQL/MySQL/PgBouncer oracles,
+# and periodic mutation-gap auditing for `@tanstack/oracles` suites. Pull-request
+# CI runs credential-free `tests/oracles/*.oracle.test.ts` with fixed seeds;
+# high-run unseeded exploration (`ORACLE_RUNS_MULTIPLIER=20`), Docker oracles
+# (`tests/oracles-docker/*.oracle.test.ts`), and `oracle-gaps` mutation audits
+# run here. Nothing waits for this workflow: neither branch protection nor
+# `scripts/release-ci.mjs` reads it.
 
 on:
+  push:
+    branches:
+      - oracles/pilot
   schedule:
-    # Nightly unseeded fuzz across every oracle file.
+    # Nightly unseeded fuzz across every credential-free and Docker oracle file.
     - cron: "17 4 * * *"
     # Weekly compact `oracle-gaps` mutation audit.
     - cron: "17 5 * * 0"
   workflow_dispatch:
     inputs:
       runs_multiplier:
-        description: "ORACLE_RUNS_MULTIPLIER for fuzz runs"
+        description: "ORACLE_RUNS_MULTIPLIER for credential-free fuzz runs"
+        required: false
+        default: "20"
+        type: string
+      docker_runs_multiplier:
+        description: "ORACLE_RUNS_MULTIPLIER for Docker oracle runs"
         required: false
         default: "5"
         type: string
@@ -46,7 +55,7 @@ jobs:
   nightly-fuzz:
     name: Nightly oracle fuzz (${{ matrix.oracle }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -88,7 +97,7 @@ jobs:
       - name: Run unseeded oracle fuzz
         env:
           ORACLE_SEED: random
-          ORACLE_RUNS_MULTIPLIER: ${{ inputs.runs_multiplier || '5' }}
+          ORACLE_RUNS_MULTIPLIER: ${{ inputs.runs_multiplier || '20' }}
         run: |
           set -o pipefail
           mkdir -p oracle-artifacts
@@ -111,6 +120,113 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-oracle-failure-${{ matrix.oracle }}
+          path: oracle-artifacts/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  nightly-docker-oracles:
+    name: Nightly Docker oracles (${{ matrix.oracle }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        oracle:
+          - concurrency-and-faults
+          - pg-mysql-differential
+    services:
+      postgres:
+        image: postgis/postgis@sha256:8828b03e9a95269f808abe62aa83215b22a2d3710f54a55e8040327b7b5f9932 # 16-3.5
+        env:
+          POSTGRES_DB: viborm
+          POSTGRES_PASSWORD: password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d viborm"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql@sha256:b3b90af2a6552ae30c266fdb7d5dd55f3afb72404bb78d37fe8a23eb857fd3fb # 8.4
+        env:
+          MYSQL_DATABASE: viborm
+          MYSQL_ROOT_PASSWORD: password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ppassword"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 15
+      pgbouncer:
+        image: edoburu/pgbouncer@sha256:7d7a27d9e90985cab5cf42256f5c13a3120baa4b055b69df37beb272b89b2340 # v1.25.2-p0
+        env:
+          DATABASE_URL: postgres://postgres:password@postgres:5432/viborm
+          AUTH_TYPE: scram-sha-256
+          POOL_MODE: transaction
+          SERVER_ROUND_ROBIN: "1"
+          MIN_POOL_SIZE: "4"
+        ports:
+          - 6432:5432
+    env:
+      PG_TEST_CONNECTION_STRING: postgres://postgres:password@127.0.0.1:5432/viborm
+      MYSQL_TEST_CONNECTION_STRING: mysql://root:password@127.0.0.1:3306/viborm
+      PGBOUNCER_TEST_CONNECTION_STRING: postgres://postgres:password@127.0.0.1:6432/viborm
+    steps:
+      - name: Check out the exact revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/docs/architecture/raptor3-evidence/
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Docker oracle suite
+        env:
+          ORACLE_SEED: random
+          ORACLE_RUNS_MULTIPLIER: ${{ inputs.docker_runs_multiplier || '5' }}
+        run: |
+          set -o pipefail
+          mkdir -p oracle-artifacts
+          if [ "${ORACLE_SEED:-}" = "random" ]; then unset ORACLE_SEED; fi
+          node scripts/run-vitest-safe.mjs --wall-limit-ms=1500000 run \
+            --config vitest.workspace.ts \
+            --project=oracles-docker \
+            "tests/oracles-docker/${{ matrix.oracle }}.oracle.test.ts" \
+            2>&1 | tee "oracle-artifacts/docker-${{ matrix.oracle }}.log"
+
+      - name: Extract failure seeds and replay commands
+        if: failure()
+        run: |
+          mkdir -p oracle-artifacts
+          if [ -f "oracle-artifacts/docker-${{ matrix.oracle }}.log" ]; then
+            grep -E 'ORACLE_SEED|Replay:|Counterexample:|OracleViolation:' \
+              "oracle-artifacts/docker-${{ matrix.oracle }}.log" \
+              > "oracle-artifacts/docker-${{ matrix.oracle }}-replay.txt" || true
+          fi
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-docker-oracle-failure-${{ matrix.oracle }}
           path: oracle-artifacts/
           retention-days: 14
           if-no-files-found: ignore

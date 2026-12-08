@@ -353,10 +353,13 @@ test("absolute timing budgets are asserted only in the nightly timing run", () =
   assert.deepEqual(named.toSorted(), gated);
 });
 
-test("nightly oracles run unseeded fuzz and periodic gaps off the pull-request path", () => {
+test("nightly oracles run unseeded fuzz, Docker oracles, and periodic gaps off the pull-request path", () => {
   const workflow = readWorkflow("nightly-oracles.yml");
   const jobs = workflowJobs(workflow);
-  assert.deepEqual([...jobs.keys()], ["nightly-fuzz", "oracle-gaps-audit"]);
+  assert.deepEqual(
+    [...jobs.keys()],
+    ["nightly-fuzz", "nightly-docker-oracles", "oracle-gaps-audit"]
+  );
   assert.deepEqual(workflowTriggers(workflow), [
     "schedule",
     "workflow_dispatch",
@@ -376,6 +379,31 @@ test("nightly oracles run unseeded fuzz and periodic gaps off the pull-request p
   assert(matrixBlock, "nightly-fuzz must list every oracle file in its matrix");
   const listed = [...matrixBlock[1].matchAll(listEntry)].map((m) => m[1]);
   assert.deepEqual(listed.toSorted(), oracleFiles);
+
+  const docker = jobs.get("nightly-docker-oracles");
+  assert(docker.includes("      fail-fast: false\n"));
+  assert(docker.includes("ORACLE_RUNS_MULTIPLIER:"));
+  assert(docker.includes("          ORACLE_SEED: random\n"));
+  assert(docker.includes("--project=oracles-docker"));
+  assert(docker.includes("postgis/postgis@sha256:"));
+  assert(docker.includes("mysql@sha256:"));
+  assert(docker.includes("edoburu/pgbouncer@sha256:"));
+  const dockerOracleFiles = readdirSync(
+    join(repositoryRoot, "tests/oracles-docker")
+  )
+    .filter((name) => name.endsWith(".oracle.test.ts"))
+    .map((name) => name.slice(0, -".oracle.test.ts".length))
+    .sort();
+  assert(dockerOracleFiles.length > 0);
+  const dockerMatrixBlock = docker.match(oracleMatrix);
+  assert(
+    dockerMatrixBlock,
+    "nightly-docker-oracles must list every Docker oracle file in its matrix"
+  );
+  const dockerListed = [...dockerMatrixBlock[1].matchAll(listEntry)].map(
+    (m) => m[1]
+  );
+  assert.deepEqual(dockerListed.toSorted(), dockerOracleFiles);
 
   const gaps = jobs.get("oracle-gaps-audit");
   assert(gaps.includes("pnpm test:oracles:gaps"));
