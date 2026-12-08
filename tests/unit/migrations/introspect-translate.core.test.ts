@@ -653,6 +653,100 @@ describe("relations", () => {
       target: "post_tag",
     });
   });
+
+  it("writes a composite-PK generated junction as a generated junction using its side token", () => {
+    const result = translate([
+      table("parent", [column("tenantId", "text"), column("code", "text")], {
+        pk: ["tenantId", "code"],
+      }),
+      table("tag", [column("id", "text")]),
+      table(
+        "parent_tag",
+        [
+          column("parent_1", "text"),
+          column("parent_2", "text"),
+          column("tagId", "text"),
+        ],
+        {
+          pk: ["parent_1", "parent_2", "tagId"],
+          fks: [
+            fk(
+              "parent_tag",
+              ["parent_1", "parent_2"],
+              "parent",
+              ["tenantId", "code"],
+              {
+                name: "parent_tag_parent_fkey",
+                onDelete: "cascade",
+                onUpdate: "cascade",
+              }
+            ),
+            fk("parent_tag", ["tagId"], "tag", ["id"], {
+              name: "parent_tag_tagId_fkey",
+              onDelete: "cascade",
+              onUpdate: "cascade",
+            }),
+          ],
+          indexes: [
+            {
+              name: "parent_tag_tagId_idx",
+              columns: ["tagId"],
+              unique: false,
+            },
+          ],
+        }
+      ),
+    ]);
+    expect(Object.keys(result.document.models)).toEqual(["parent", "tag"]);
+    expect(result.document.models.parent!.fields.tag).toEqual({
+      type: "toMany",
+      target: "tag",
+      junction: {
+        table: "parent_tag",
+        source: "parent",
+        target: "tagId",
+        onDelete: "cascade",
+        onUpdate: "cascade",
+      },
+    });
+    expect(result.document.models.tag!.fields.parent).toEqual({
+      type: "toMany",
+      target: "parent",
+    });
+    expect([...result.generatedJunctions]).toEqual(["parent_tag"]);
+  });
+
+  it("keeps a composite-PK join table with custom column names as a junction model", () => {
+    const result = translate([
+      table("parent", [column("tenantId", "text"), column("code", "text")], {
+        pk: ["tenantId", "code"],
+      }),
+      table("tag", [column("id", "text")]),
+      table(
+        "parent_tag",
+        [
+          column("tenant_ref", "text"),
+          column("code_ref", "text"),
+          column("tagId", "text"),
+        ],
+        {
+          pk: ["tenant_ref", "code_ref", "tagId"],
+          fks: [
+            fk(
+              "parent_tag",
+              ["tenant_ref", "code_ref"],
+              "parent",
+              ["tenantId", "code"],
+              { onDelete: "cascade" }
+            ),
+            fk("parent_tag", ["tagId"], "tag", ["id"], { onDelete: "cascade" }),
+          ],
+        }
+      ),
+    ]);
+    expect(Object.keys(result.document.models)).toContain("parent_tag");
+    expect([...result.generatedJunctions]).toEqual([]);
+  });
 });
 
 describe("enums", () => {
