@@ -56,6 +56,7 @@ jobs:
           - migrations-stateful
           - on-hooks
           - ordering-keys
+          - permissions-rbac
           - query-differential
           - tx-savepoints
     steps:
@@ -129,6 +130,12 @@ jobs:
             sources: "src/cache/extension.ts,src/soft-delete/index.ts,src/drivers/savepoint-queue.ts,src/extensions/array-admission.ts,src/on/index.ts"
           - group: ordering
             sources: "src/ordering/keys.ts,src/ordering/placed.ts,src/ordering/between.ts,src/ordering/append.ts"
+          - group: permissions
+            sources: "src/permissions/index.ts,src/permissions/actor.ts,src/permissions/rules.ts"
+            extra_args: ""
+          - group: permissions-compile
+            sources: "src/permissions/compile.ts"
+            extra_args: "--sample 40"
     steps:
       - name: Check out the exact revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -164,11 +171,14 @@ jobs:
         env:
           GAPS_DIFF_BASE: ${{ inputs.gaps_diff_base }}
           GAPS_SOURCES: ${{ matrix.sources }}
+          GAPS_EXTRA_ARGS: ${{ matrix.extra_args || '' }}
         run: |
           mkdir -p oracle-gaps-out
           EXTRA_ARGS=()
           if [ -n "$GAPS_DIFF_BASE" ]; then
             EXTRA_ARGS+=(--diff-base FETCH_HEAD)
+          elif [ -n "$GAPS_EXTRA_ARGS" ]; then
+            read -r -a EXTRA_ARGS <<< "$GAPS_EXTRA_ARGS"
           fi
           pnpm test:oracles:gaps \
             --source "$GAPS_SOURCES" \
