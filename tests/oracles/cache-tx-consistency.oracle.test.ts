@@ -1536,7 +1536,7 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
           }
           case "invalidate": {
             if (action.target === "all") {
-              await dbA.$invalidate();
+              await dbA.$invalidate("*");
             } else {
               await dbA.$invalidate("note:*");
             }

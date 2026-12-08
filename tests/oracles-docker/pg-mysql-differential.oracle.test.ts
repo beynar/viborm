@@ -128,7 +128,6 @@ const dockerPolicy = permissions({
   tenant: {
     field: "orgId",
     actor: "orgId",
-    except: ["org"],
   },
   models: {
     org: {
