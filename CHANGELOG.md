@@ -5,6 +5,82 @@ Versioning.
 
 ## Unreleased
 
+## 1.19.0 — 2026-12-08
+
+Minor hardening release resolving 37 cross-ORM reliability, security, migration,
+driver, query-engine, codec, and packaging issues identified by an upstream ORM
+audit (`F-01`–`F-37`), plus release pipeline improvements (#234, #235, #236).
+
+### Added
+
+- **PostgreSQL connection liveness validation (`validateConnection`) (#236).**
+  Added opt-in `validateConnection: true | { timeoutMs }` on `PgDriver` to
+  probe pooled connections with a bounded `SELECT 1` check (attaching a
+  checked-out client error listener before probing so socket resets never crash
+  Node), automatically discarding stale or hung sockets and retrying checkout.
+- **PostgreSQL extended-year and BC timestamp serialization (#236).**
+  Added full support for years `>= 10000` and BC eras in the `postgres.js`
+  timestamp serializer and unambiguous `German`/`Postgres` `DateStyle` decoding
+  in `decodeProviderTimestamp` (while refusing ambiguous `MDY`/`DMY` inputs).
+
+### Fixed
+
+- **Migrations & DDL ordering (#236).**
+  - Lifted forward-referencing foreign keys out of `CREATE TABLE` when an
+    existing parent table gains the referenced column, index, or unique
+    constraint in the same diff (`F-01`).
+  - Hardened `sortOperations` and `resolveAmbiguousChanges` for simultaneous
+    renames (`B -> C` before `A -> B`), pre-existing destination index drops
+    (including rewriting MySQL `DROP INDEX ... ON <source>` before
+    `RENAME TABLE`), and post-rename derived index drops (`F-02`).
+  - Coalesced MySQL 8 `AUTO_INCREMENT` primary-key additions, promotions,
+    replacements, and drops into atomic `ALTER TABLE` statements so neither
+    `ER_WRONG_AUTO_KEY` (`1075`) nor `sql_require_primary_key=ON` rejects valid
+    key transitions, with temporary bridge keys where required (`F-03`).
+  - Rebuilt dependent PostgreSQL generated columns (plus their represented
+    unique constraints and indexes) safely on referenced-column type changes
+    using identifier-boundary matching, replaying prior index/unique drops in
+    `schemaAtOperation`, and refusing before `DROP COLUMN` if any unmanaged
+    `CHECK` or `EXCLUDE` constraint depends on a rebuilt generated column
+    (`F-04`).
+  - Filtered PostgreSQL `EXCLUDE` backing indexes out of user-index diffs and
+    reported both `EXCLUDE` constraints and `INCLUDE` key columns in
+    `pgAdoptionHazards` (`F-05`, `F-22`).
+  - Distinguished unowned `nextval(shared_seq)` defaults from `SERIAL` /
+    `IDENTITY` columns (`F-12`), canonicalized `ARRAY[]::type[]` empty array
+    defaults (`F-21`), kept initial `applyV1` control-table bootstrap inside
+    the locked migration transaction (`F-23`), refused MySQL
+    `NO_BACKSLASH_ESCAPES` sessions during preflight (`F-19`), and prevented
+    multi-literal SQL expressions like `'a'::text || 'b'` from being misread as
+    plain string defaults in `pull` (`F-33`).
+- **Query engine, codecs & adapters (#236).**
+  - Wrapped base deduplication (`DISTINCT ON` / window emulation) before
+    `include` lateral/subquery joins across PostgreSQL, MySQL, and SQLite while
+    keeping `ctid`-based TIN `_relevance` scoring on physical base tables
+    (`F-07`).
+  - Fixed PostgreSQL `TIMETZ` and `TIMETZ[]` encoding/decoding across non-UTC
+    sessions: appended `+00` on writes (including array literals and `has`/
+    `push` elements), converted offsets to UTC on reads, normalized `TIMETZ`
+    filter comparisons via `AT TIME ZONE 'UTC'`, and preserved physical
+    equality for unique-key `findUnique` lookups (`F-09`).
+  - Rejected `Object.prototype` / `__proto__` compound key names, ignored
+    inherited properties in `v.object`, and used null-prototype maps in Studio
+    plan catalogs and enum-removal handling (`F-11`).
+  - Chunked SQLite `json_object` (>50 pairs) and `json_array` (>100 items)
+    below `SQLITE_MAX_FUNCTION_ARG` (`F-13`), fixed PostgreSQL array literal
+    parsing for escaped `NULL` and unquoted escaped commas (`F-15`), and
+    normalized safe integer raw reads on `LibSQLDriver` to match `SQLite3Driver`
+    and `BunSQLiteDriver` (`F-27`).
+- **Driver error sanitization, NUL guards & transaction safety (#236).**
+  - Redacted provider PII from driver error messages (preserving structured
+    schema metadata and error codes across PostgreSQL, MySQL, SQLite,
+    Snowflake, and SurrealDB) (`F-31`), refused NUL bytes on `LibSQLDriver`
+    with `QueryError(INVALID_INPUT)` (`F-32`), expanded SQLite/MySQL constraint
+    code mapping, and hardened MySQL/PG transaction lifecycle handling.
+- **Release & CI reliability (#234, #235).** Eliminated npm CDN propagation
+  flakiness, double-approval pauses, and build RSS flakes in the release
+  workflow, and scoped audit ignores to docs-only transitive advisories.
+
 ## 1.18.0 — 2026-12-07
 
 Minor release adding typed full-text search, vector index DDL and `halfvec`
