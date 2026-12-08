@@ -215,6 +215,9 @@ const OUT_OF_RANGE =
   /Expected `(?:none \| )?i32` but found|must conform to.*math::abs|Cannot perform (?:addition|subtraction|multiplication) with/s;
 const TOO_DEEP = /Exceeded (?:query|expression) recursion depth limit/;
 
+const SURREAL_UNIQUE_INDEX_RE = /Database index `([^`]+)`/;
+const SURREAL_UNIQUE_RECORD_RE = /Database record `([^:`]+):/;
+
 /**
  * A provider failure in viborm's own words. Refusals carry no code here, so their
  * sentences are the only evidence.
@@ -223,17 +226,31 @@ function refusal(error: unknown): unknown {
   const message = error instanceof Error ? error.message : String(error);
   const cause = error instanceof Error ? error : undefined;
   if (isConflict(error))
-    return new TransactionError("Transaction conflict", {
-      cause,
-      code: VibORMErrorCode.SERIALIZATION_FAILURE,
-    });
+    return new TransactionError("Transaction conflict", { cause });
   // The statement stopped itself: its call says what it refuses with.
   if (message.includes(FORBIDDEN_ROW) || message.includes(STOPPED))
     return new NestedWriteAssertionError(message, { cause });
-  if (UNIQUE_REFUSAL.test(message))
+  if (UNIQUE_REFUSAL.test(message)) {
+    const indexMatch = SURREAL_UNIQUE_INDEX_RE.exec(message);
+    if (indexMatch) {
+      const constraint = indexMatch[1]!;
+      return new UniqueConstraintError(
+        `Unique constraint violation on index "${constraint}"`,
+        { cause, meta: { constraint } }
+      );
+    }
+    const recordMatch = SURREAL_UNIQUE_RECORD_RE.exec(message);
+    if (recordMatch) {
+      const table = recordMatch[1]!;
+      return new UniqueConstraintError(
+        `Unique constraint violation on "${table}"`,
+        { cause, meta: { table, constraint: `${table}_pkey` } }
+      );
+    }
     return new UniqueConstraintError("Unique constraint violation", {
       cause,
     });
+  }
   if (REFERENCE_REFUSAL.test(message))
     return new ForeignKeyError("Foreign key constraint violation", { cause });
   if (OUT_OF_RANGE.test(message))

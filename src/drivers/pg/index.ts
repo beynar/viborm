@@ -144,6 +144,12 @@ function holdClientErrors(
   client: PgPoolClient,
   onFirstError?: (error: Error) => void
 ): HeldClientErrors {
+  if (typeof client.on !== "function") {
+    return {
+      f: () => undefined,
+      s: () => undefined,
+    };
+  }
   let failure: Error | undefined;
   const retain = (error: Error) => {
     if (failure === undefined) {
@@ -155,7 +161,7 @@ function holdClientErrors(
   return {
     f: () => failure,
     s: () => {
-      client.off("error", retain);
+      client.off?.("error", retain);
     },
   };
 }

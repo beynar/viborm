@@ -13,7 +13,7 @@
  * strictly as a write. Holding the answers costs no work until they are compared.
  */
 
-import { TransactionError, VibORMErrorCode } from "@errors";
+import { TransactionError } from "@errors";
 import type { Surreal, SurrealTransaction } from "surrealdb";
 import { acquireWithMaxWait } from "../shared/transaction-options";
 
@@ -29,7 +29,7 @@ export const STOPPED = "viborm: what this write asks is not so";
 export function isConflict(error: unknown): boolean {
   if (
     error instanceof TransactionError &&
-    error.code === VibORMErrorCode.SERIALIZATION_FAILURE
+    error.message === "Transaction conflict"
   )
     return true;
   return (

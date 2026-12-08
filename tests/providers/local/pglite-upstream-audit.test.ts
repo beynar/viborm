@@ -280,6 +280,39 @@ describe("upstream ORM audit — PGlite live regressions (F-01, F-04, F-05, F-07
           })
         ).map((r) => r.id)
       ).toEqual([1]);
+
+      // Unique TIMETZ key lookups keep physical equality so distinct stored offsets
+      // sharing a UTC clock time select the exact `+00` row rather than an arbitrary match.
+      await driver._executeRaw(`
+        CREATE TABLE "unique_schedule" (
+          "id" integer PRIMARY KEY,
+          "at_tz" timetz NOT NULL UNIQUE
+        )
+      `);
+      await driver._executeRaw(
+        `INSERT INTO "unique_schedule" VALUES (1, '10:30:00+05:30'), (2, '05:00:00+00')`
+      );
+      const uniqueSchedule = s.model({
+        id: s.int().id(),
+        at_tz: s.time(PG.DATETIME.TIMETZ()).unique(),
+      });
+      const uniqueDb = createClient({
+        schema: { unique_schedule: uniqueSchedule },
+        driver,
+      });
+      expect(
+        await uniqueDb.unique_schedule.findUnique({
+          where: { at_tz: "05:00:00" },
+        })
+      ).toEqual({ id: 2, at_tz: "05:00:00" });
+      expect(
+        (
+          await uniqueDb.unique_schedule.findMany({
+            where: { at_tz: "05:00:00" },
+            orderBy: { id: "asc" },
+          })
+        ).map((r) => r.id)
+      ).toEqual([1, 2]);
     } finally {
       await driver.disconnect();
     }

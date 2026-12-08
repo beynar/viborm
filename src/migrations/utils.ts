@@ -287,6 +287,20 @@ export function sortOperations(
       : undefined;
   };
   const preRenameDropOverrides = new Map<number, DiffOperation>();
+  for (const { operation: rename } of renames) {
+    if (rename.type !== "renameTable") continue;
+    for (const candidate of baseline) {
+      const cand = candidate.operation;
+      if (cand.type !== "dropIndex") continue;
+      const preTable = preexistingRenameDropTable(cand, rename);
+      if (preTable !== undefined && preTable !== cand.tableName) {
+        preRenameDropOverrides.set(candidate.index, {
+          ...cand,
+          tableName: preTable,
+        });
+      }
+    }
+  }
   const ordered: DiffOperation[] = [];
   const visited = new Set<number>();
   const active = new Set<number>();
@@ -307,17 +321,11 @@ export function sortOperations(
         const cand = candidate.operation;
         if (cand.type === "dropTable" && cand.tableName === operation.to) {
           visit(candidate);
-        } else if (cand.type === "dropIndex") {
-          const preTable = preexistingRenameDropTable(cand, operation);
-          if (preTable !== undefined) {
-            if (preTable !== cand.tableName) {
-              preRenameDropOverrides.set(candidate.index, {
-                ...cand,
-                tableName: preTable,
-              });
-            }
-            visit(candidate);
-          }
+        } else if (
+          cand.type === "dropIndex" &&
+          preexistingRenameDropTable(cand, operation) !== undefined
+        ) {
+          visit(candidate);
         }
       }
     } else if (operation.type === "renameColumn") {

@@ -142,6 +142,54 @@ describe("upstream ORM audit — pure migration, DDL & introspection contracts (
       dropPostRenameIdx.indexOf(dropIdxB)
     );
 
+    // MySQL table rename with pre-existing destination-named index on the source table:
+    // dropIndex must target `old_items` (pre-rename name) before `RENAME TABLE old_items TO new_items`.
+    const oldItemsSnapshot: SchemaSnapshot = {
+      tables: [
+        {
+          name: "old_items",
+          columns: [
+            { name: "id", type: "INT", nullable: false },
+            { name: "a", type: "VARCHAR(255)", nullable: false },
+            { name: "c", type: "VARCHAR(255)", nullable: false },
+          ],
+          primaryKey: { columns: ["id"] },
+          indexes: [
+            { name: "old_items_a_idx", columns: ["a"], unique: false },
+            { name: "new_items_a_idx", columns: ["c"], unique: false },
+          ],
+          uniqueConstraints: [],
+          foreignKeys: [],
+        },
+      ],
+      enums: [],
+    };
+    const mysqlRenameOps = sortOperations(
+      [
+        { type: "renameTable", from: "old_items", to: "new_items" },
+        {
+          type: "dropIndex",
+          tableName: "new_items",
+          indexName: "new_items_a_idx",
+        },
+      ],
+      { currentSchema: oldItemsSnapshot }
+    );
+    const mysqlRenameSql = mysqlRenameOps.flatMap((op, i) =>
+      mysqlMigrationDriver.compileStatements(
+        op,
+        ddlContext({
+          currentSchema: oldItemsSnapshot,
+          precedingOperations: mysqlRenameOps.slice(0, i),
+          followingOperations: mysqlRenameOps.slice(i + 1),
+        })
+      )
+    );
+    expect(mysqlRenameSql[0]).toBe(
+      "DROP INDEX `new_items_a_idx` ON `old_items`"
+    );
+    expect(mysqlRenameSql[1]).toBe("RENAME TABLE `old_items` TO `new_items`");
+
     // B3: unrelated column renames (including short target `id`) MUST NOT disable
     // superseded dropIndex deferral (prevents MySQL errno 1553 on FK-backing indexes).
     const dropFkIdx: DiffOperation = {

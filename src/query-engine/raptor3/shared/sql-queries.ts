@@ -1874,7 +1874,10 @@ export class SqlQueries extends Queries {
       operator === "startsWith" ||
       operator === "endsWith";
     const isNormalizedTime =
-      state?.type === "time" && !isList && ex.normalizeTime !== undefined;
+      !(isCol && target.key) &&
+      state?.type === "time" &&
+      !isList &&
+      ex.normalizeTime !== undefined;
     const exact = (expression: Sql, field = scalar) =>
       text
         ? ex.caseSensitiveText(
