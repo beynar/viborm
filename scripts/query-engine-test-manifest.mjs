@@ -44,6 +44,7 @@ export const QUERY_ENGINE_CORE_TESTS = Object.freeze([
   "tests/contracts/engine/query/result-aliases.core.test.ts",
   "tests/contracts/engine/query/select-mode-capability-matrix.core.test.ts",
   "tests/contracts/engine/query/starts-with-prefix-sql.core.test.ts",
+  "tests/contracts/engine/query/upstream-audit-query-engine.core.test.ts",
 ]);
 
 /**

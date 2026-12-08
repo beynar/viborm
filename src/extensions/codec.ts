@@ -13,6 +13,12 @@
  * cannot be stored: the read simply runs.
  */
 import { UnsupportedOperationError } from "@errors";
+import {
+  isArrayBuffer,
+  isDate,
+  isPlainPrototype,
+  isUint8Array,
+} from "@validation/value-guards";
 import type { Run } from "./contract";
 import { callOf } from "./origin";
 
@@ -78,10 +84,7 @@ function refuse(): never {
 }
 
 /** A document, not a class instance: what a driver's JSON is. */
-const isDocument = (value: object): boolean => {
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-};
+const isDocument = isPlainPrototype;
 
 /**
  * A row or a document, each value through `each`. `fromEntries` defines its
@@ -125,11 +128,10 @@ function stored(value: unknown): unknown {
     if (Array.isArray(value)) {
       // `includes` reads a hole as `undefined`: neither has a JSON form.
       if (!value.includes(undefined)) return ["a", ...value.map(stored)];
-    } else if (value instanceof Date) return ["d", value.getTime()];
-    else if (value instanceof Uint8Array) return ["b", base64(value)];
-    else if (value instanceof ArrayBuffer)
-      return ["B", base64(new Uint8Array(value))];
-    else if (isDocument(value)) return record(value, stored);
+    } else if (isDocument(value)) return record(value, stored);
+    else if (isUint8Array(value)) return ["b", base64(value)];
+    else if (isDate(value)) return ["d", value.getTime()];
+    else if (isArrayBuffer(value)) return ["B", base64(new Uint8Array(value))];
   }
   throw new TypeError("A row holds a value the cache cannot store.");
 }

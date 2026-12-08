@@ -13,6 +13,7 @@ import { CacheInvalidKeyError } from "@errors";
 import { fieldRefPayload, isFieldRef } from "@schema/field-ref";
 import { isJsonNullSentinel } from "@schema/json-null";
 import { isSql } from "@sql";
+import { isDate, isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";
 import { base64 } from "./codec";
 import type { Run } from "./contract";
@@ -169,11 +170,11 @@ export function stableStringify(value: unknown, seen?: object[]): string {
     return brandToken("json", JSON.stringify(value.json));
   }
 
-  if (value instanceof Date) {
+  if (isUint8Array(value)) return brandToken("bytes", base64(value));
+
+  if (isDate(value)) {
     return brandToken("date", value.toISOString());
   }
-
-  if (value instanceof Uint8Array) return brandToken("bytes", base64(value));
 
   // `path` holds the objects on the current PATH only: one object reached
   // twice through different keys (`{ a: ids, b: ids }`) is data, not a cycle.

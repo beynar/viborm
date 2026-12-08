@@ -179,8 +179,13 @@ try {
     readFileSync(join(installedRoot, "package.json"), "utf8")
   );
   const expectedSubpaths = Object.keys(PACKAGE_SURFACE_GOLDEN);
+  assert.equal(
+    installedPackage.exports["./package.json"],
+    "./package.json",
+    "./package.json export must remain exposed"
+  );
   assert.deepEqual(
-    Object.keys(installedPackage.exports),
+    Object.keys(installedPackage.exports).filter((k) => k !== "./package.json"),
     expectedSubpaths,
     "packed export subpaths changed"
   );
@@ -297,9 +302,14 @@ s.model({ id: s.string().id(), _distance: s.number() });
     "utf8"
   );
 
-  const declarationFiles = Object.values(installedPackage.exports).map(
-    (target) => resolve(installedRoot, target.types)
-  );
+  const declarationFiles = Object.values(installedPackage.exports)
+    .filter(
+      (target) =>
+        typeof target === "object" &&
+        target !== null &&
+        typeof target.types === "string"
+    )
+    .map((target) => resolve(installedRoot, target.types));
   const declarationKindFixtureFile = join(
     consumerRoot,
     "export-kind-fixture.d.ts"

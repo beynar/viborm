@@ -164,6 +164,7 @@ export async function resolveAmbiguousChanges(
 
   while (diffResult.ambiguousChanges.length > 0) {
     const resolutions = await resolver(diffResult.ambiguousChanges);
+    const roundOperations: DiffOperation[] = [];
 
     for (const change of diffResult.ambiguousChanges) {
       const key = ambiguityKey(change);
@@ -181,22 +182,24 @@ export async function resolveAmbiguousChanges(
           `Missing resolution for ${formatAmbiguousChange(change)}`,
           VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED
         );
-      const operations = operationsFor(change, resolution);
-      resolutionOperations.push(...operations);
+      roundOperations.push(...operationsFor(change, resolution));
+    }
 
-      for (const operation of operations) {
-        workingSnapshot = applyResolutionEffect(
-          workingSnapshot,
-          operation,
-          options.projectRename
-        );
-        if (operation.type === "renameTable") {
-          const liveName = liveTableNames.get(operation.from) ?? operation.from;
-          liveTableNames.delete(operation.from);
-          liveTableNames.set(operation.to, liveName);
-        } else if (operation.type === "dropTable") {
-          liveTableNames.delete(operation.tableName);
-        }
+    const orderedRound = orderSimultaneousRenames(roundOperations);
+    resolutionOperations.push(...orderedRound);
+
+    for (const operation of orderedRound) {
+      workingSnapshot = applyResolutionEffect(
+        workingSnapshot,
+        operation,
+        options.projectRename
+      );
+      if (operation.type === "renameTable") {
+        const liveName = liveTableNames.get(operation.from) ?? operation.from;
+        liveTableNames.delete(operation.from);
+        liveTableNames.set(operation.to, liveName);
+      } else if (operation.type === "dropTable") {
+        liveTableNames.delete(operation.tableName);
       }
     }
 
@@ -208,6 +211,54 @@ export async function resolveAmbiguousChanges(
   }
 
   return sortOperations([...resolutionOperations, ...diffResult.operations]);
+}
+
+/**
+ * Orders simultaneous renames from one diff round so a name vacated by
+ * `B -> C` runs before `A -> B` claims `B` (and refuses cycles like `A <-> B`).
+ */
+function orderSimultaneousRenames(
+  operations: DiffOperation[]
+): DiffOperation[] {
+  if (operations.length <= 1) return operations;
+  const result: DiffOperation[] = [];
+  const visited = new Set<number>();
+  const active = new Set<number>();
+  const visit = (index: number): void => {
+    if (visited.has(index)) return;
+    if (active.has(index)) {
+      throw new MigrationError(
+        "Simultaneous rename resolutions contain a cycle",
+        VibORMErrorCode.MIGRATION_INVALID_STATE
+      );
+    }
+    active.add(index);
+    const op = operations[index]!;
+    if (op.type === "renameTable") {
+      for (let i = 0; i < operations.length; i += 1) {
+        if (i === index) continue;
+        const other = operations[i]!;
+        if (other.type === "renameTable" && other.from === op.to) visit(i);
+      }
+    } else if (op.type === "renameColumn") {
+      for (let i = 0; i < operations.length; i += 1) {
+        if (i === index) continue;
+        const other = operations[i]!;
+        if (
+          other.type === "renameColumn" &&
+          other.tableName === op.tableName &&
+          other.from === op.to
+        ) {
+          visit(i);
+        }
+      }
+    }
+    active.delete(index);
+    visited.add(index);
+    result.push(op);
+  };
+  for (let i = 0; i < operations.length; i += 1) visit(i);
+  return result;
 }
 
 function ambiguityKey(change: AmbiguousChange): string {
@@ -669,7 +720,7 @@ function parseValueMapping(
   label: string
 ): Readonly<Record<string, string | null>> {
   if (!isRecord(value)) return refuseDecision(`${label} must be an object`);
-  const mapping: Record<string, string | null> = {};
+  const mapping: Record<string, string | null> = Object.create(null);
   for (const [from, to] of Object.entries(value)) {
     if (!(typeof to === "string" || to === null)) {
       refuseDecision(`${label}.${from} must be a string or null`);

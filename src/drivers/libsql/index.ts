@@ -14,7 +14,7 @@ import {
   type VibORMClient,
 } from "@client/client";
 import type { Schema } from "@client/types";
-import { ConnectionError, VibORMErrorCode } from "@errors";
+import { ConnectionError, QueryError, VibORMErrorCode } from "@errors";
 import type { Client, Config, InValue, Transaction } from "@libsql/client";
 import { physicalConnectionQueue } from "../connection-scope";
 import {
@@ -36,6 +36,7 @@ import {
   type TransactionOptionSupport,
 } from "../shared";
 import { refuseUnknownDriverConfigKeys } from "../shared/driver-options";
+import { normalizeSQLiteRawRows } from "../shared/sqlite-utils";
 import type { QueryResult } from "../types";
 
 // ============================================================
@@ -71,8 +72,9 @@ function convertValuesForLibSQL(values: unknown[]): InValue[] {
   return values.map((parameter) => {
     const value = convertValueForSQLite(parameter);
     if (typeof value === "string" && value.includes("\0")) {
-      throw new TypeError(
-        "libSQL cannot preserve strings containing NUL bytes"
+      throw new QueryError(
+        "libSQL cannot preserve strings containing NUL bytes",
+        { code: VibORMErrorCode.INVALID_INPUT, meta: { driver: "libsql" } }
       );
     }
     if (isSQLiteBinaryValue(value)) {
@@ -207,8 +209,13 @@ export class LibSQLDriver extends Driver<Client, Client | Transaction> {
     const result = await quarantineLibSQLOnBusy(this, client, () =>
       client.execute({ sql, args: convertValuesForLibSQL(params) })
     );
+    const rows = (
+      context?.model === "$raw"
+        ? normalizeSQLiteRawRows(result.rows)
+        : result.rows
+    ) as T[];
     return {
-      rows: result.rows as T[],
+      rows,
       rowCount: libsqlRowCount(result, operation),
     };
   }
@@ -227,7 +234,7 @@ export class LibSQLDriver extends Driver<Client, Client | Transaction> {
       })
     );
     return {
-      rows: result.rows as T[],
+      rows: normalizeSQLiteRawRows(result.rows) as T[],
       rowCount: libsqlRowCount(result, operation),
     };
   }

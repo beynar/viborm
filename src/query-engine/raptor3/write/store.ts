@@ -1855,21 +1855,47 @@ export class Store {
         later.push([from, () => ask(q, id, "presumed", undefined, from)]);
       else ask(q, id, "presumed");
     }
+    const touchedBefore = (
+      before: number,
+      reads: ReadonlySet<unknown>
+    ): boolean => {
+      for (let i = sentFrom; i < before; i++) {
+        const p = log[i]!;
+        if (
+          p.k === "i" || p.k === "u" || p.k === "d"
+            ? reads.has(about(p.r).m)
+            : p.k === "a" || p.k === "e"
+              ? reads.has(p.q.model)
+              : p.k === "s"
+                ? reads.has(p.m)
+                : (p.k === "l" || p.k === "x") &&
+                  (reads.has(p.e.source) || reads.has(p.e.target))
+        )
+          return true;
+      }
+      return false;
+    };
     const under = (
       e: UpdateEntry | DeleteEntry,
-      run: readonly (UpdateEntry | DeleteEntry)[] = [e]
-    ) => ({
-      ...this.#asked({ ...e.q, member: confirms.get(e)?.member }),
-      through: e.q.member?.edge ?? e.q.through,
-      again:
-        !holds &&
-        run.every(
-          (each) =>
-            each.q.where === e.q.where &&
-            firsts.get(each.r) === each &&
-            !this.#meta?.get(each.r)?.c
-        ),
-    });
+      run: readonly (UpdateEntry | DeleteEntry)[] = [e],
+      before = sentFrom
+    ) => {
+      const asked = this.#asked({ ...e.q, member: confirms.get(e)?.member });
+      return {
+        ...asked,
+        through: e.q.member?.edge ?? e.q.through,
+        again:
+          !holds &&
+          run.every(
+            (each) =>
+              each.q.where === e.q.where &&
+              firsts.get(each.r) === each &&
+              !this.#meta?.get(each.r)?.c
+          ) &&
+          (before <= sentFrom ||
+            !touchedBefore(before, w.selector(asked).facts.reads)),
+      };
+    };
     const consumed = (q: Question, rows: number, sent: Sent | undefined) => {
       if (q.again && sent && w.cnt(sent) < rows)
         throw new TransactionError(
@@ -2042,17 +2068,23 @@ export class Store {
       if (entry.k === "i") {
         const model = about(entry.r).m;
         const decided = entry.d;
-        const columns = objKeys(settled(entry.r));
-        const fits = (rows: Row[], next: Entry | undefined) =>
-          next?.k === "i" &&
-          about(next.r).m === model &&
-          next.l === entry.l &&
-          w.bsd(model, columns, rows.length, settled(next.r));
+        const firstSettled = settled(entry.r);
+        const columns = objKeys(firstSettled);
+        const initialBinds = w.rowBinds(model, columns, firstSettled);
+        let usedBinds = initialBinds;
+        const fits = (next: Entry | undefined) =>
+          next?.k === "i" && about(next.r).m === model && next.l === entry.l
+            ? w.bsd(model, columns, usedBinds, settled(next.r))
+            : -1;
         let rows = [entry.r];
         const mine = own.get(entry);
         let end = at + 1;
-        while (!mine && end < to && fits(rows, log[end]))
+        while (!mine && end < to) {
+          const nextBinds = fits(log[end]);
+          if (nextBinds < 0) break;
+          usedBinds = nextBinds;
           rows.push((log[end++] as InsertEntry).r);
+        }
         let read = mine?.[0] ?? answered(end, rows, "insert");
         const both = Boolean(mine) && wanted(entry.r);
         if (mine && both && !(holds && returningSafeProjection(mine[0].p!))) {
@@ -2063,12 +2095,15 @@ export class Store {
         else {
           read = undefined;
           rows = [entry.r];
+          usedBinds = initialBinds;
           beside<InsertEntry>((next) => {
-            const joins =
-              fits(rows, next) &&
-              !(needed.has(entry.r) || needed.has(next.r) || own.has(next));
-            if (joins) rows.push(next.r);
-            return joins;
+            if (needed.has(entry.r) || needed.has(next.r) || own.has(next))
+              return false;
+            const nextBinds = fits(next);
+            if (nextBinds < 0) return false;
+            usedBinds = nextBinds;
+            rows.push(next.r);
+            return true;
           });
         }
         const hears = (both || !read) && needed.has(entry.r);
@@ -2138,9 +2173,10 @@ export class Store {
           w: async () => {
             const set = said(entry.s);
             const first =
-              hears.length > 0 && w.cmp(under(entry), said(entry.y), set);
+              hears.length > 0 &&
+              w.cmp(under(entry, [entry], place), said(entry.y), set);
             askedComp = Boolean(first);
-            named = under(entry, run);
+            named = under(entry, run, place);
             const stmt = await w.update(
               named,
               set,
@@ -2167,7 +2203,7 @@ export class Store {
             next.k === "d" && next.q.model === model && mates(entry, next)
         );
         if (run.length > 1) sizes.set(entry, run.length);
-        const named = under(entry, run);
+        const named = under(entry, run, place);
         push({
           c: confirms.has(entry),
           w: () => [
@@ -2229,7 +2265,13 @@ export class Store {
         ) {
           at++;
           push({
-            w: () => [w.remove(under(removal), [said(removal.y)], entry.p)],
+            w: () => [
+              w.remove(
+                under(removal, [removal], place),
+                [said(removal.y)],
+                entry.p
+              ),
+            ],
             t: (sent) => {
               confirmed(removal, sent[0]!);
               take(sent);
@@ -2290,12 +2332,17 @@ export class Store {
       );
     const chunks: Input[][] = [];
     let columns: string[] = [];
+    let usedBinds = 0;
     for (const row of entry.rs) {
       const chunk = chunks.at(-1);
-      if (chunk && w.bsd(entry.m, columns, chunk.length, row)) chunk.push(row);
-      else {
+      const nextBinds = chunk ? w.bsd(entry.m, columns, usedBinds, row) : -1;
+      if (chunk && nextBinds >= 0) {
+        usedBinds = nextBinds;
+        chunk.push(row);
+      } else {
         chunks.push([row]);
         columns = objKeys(row);
+        usedBinds = w.rowBinds(entry.m, columns, row);
       }
     }
     const written = chunks.map((chunk) =>

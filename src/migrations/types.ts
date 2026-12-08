@@ -793,7 +793,7 @@ export function createEnumValueRemovalChange(props: {
     type: "enumValueRemoval",
     ...props,
     mapValues: (replacements: Record<string, string | null>) => {
-      const mappings: Record<string, string | null> = {};
+      const mappings: Record<string, string | null> = Object.create(null);
       for (const [value, replacement] of Object.entries(replacements)) {
         mappings[value] = replacement;
       }

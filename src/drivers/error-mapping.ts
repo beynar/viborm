@@ -188,8 +188,8 @@ type ProviderFailure = readonly [
   mysqlErrnos?: readonly unknown[],
   /** MySQL symbolic names, matched against `code`. */
   mysqlNames?: readonly unknown[],
-  /** A fragment of the SQLite message that names this failure. */
-  sqliteMessage?: string,
+  /** A fragment (or list of fragments) of the SQLite message that names this failure. */
+  sqliteMessage?: string | readonly string[],
   /** Whether that SQLite message lists the failing columns. */
   sqliteColumns?: true,
 ];
@@ -216,10 +216,10 @@ const PROVIDER_FAILURES: readonly ProviderFailure[] = [
     UniqueConstraintError,
     "Unique constraint violation",
     undefined,
-    ["23505", "SQLITE_CONSTRAINT_UNIQUE"],
-    [1062],
-    ["ER_DUP_ENTRY"],
-    "UNIQUE constraint failed",
+    ["23505", "SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_PRIMARYKEY"],
+    [1062, 1586],
+    ["ER_DUP_ENTRY", "ER_DUP_ENTRY_WITH_KEY_NAME"],
+    ["UNIQUE constraint failed", "PRIMARY KEY constraint failed"],
     true,
   ],
   [
@@ -236,8 +236,8 @@ const PROVIDER_FAILURES: readonly ProviderFailure[] = [
     "Not-null constraint violation",
     undefined,
     ["23502", "SQLITE_CONSTRAINT_NOTNULL"],
-    [1048],
-    ["ER_BAD_NULL_ERROR"],
+    [1048, 1263, 1364],
+    ["ER_BAD_NULL_ERROR", "ER_WARN_NULL_TO_NOTNULL", "ER_NO_DEFAULT_FOR_FIELD"],
     "NOT NULL constraint failed",
     true,
   ],
@@ -246,8 +246,8 @@ const PROVIDER_FAILURES: readonly ProviderFailure[] = [
     "Check constraint violation",
     undefined,
     ["23514", "SQLITE_CONSTRAINT_CHECK"],
-    [3819],
-    ["ER_CHECK_CONSTRAINT_VIOLATED"],
+    [3819, 4025],
+    ["ER_CHECK_CONSTRAINT_VIOLATED", "ER_CONSTRAINT_FAILED"],
     "CHECK constraint failed",
   ],
   [
@@ -552,6 +552,12 @@ function recognizeProviderFailure(
   if (isSQLiteContention(code, errno, message, context.dialect)) {
     return SQLITE_CONTENTION_FAILURE;
   }
+  if (
+    (context.dialect !== undefined && context.dialect !== "sqlite") ||
+    code === "SQLITE_ERROR"
+  ) {
+    return undefined;
+  }
   return findSQLiteMessageFailure(message, meta);
 }
 
@@ -671,9 +677,13 @@ function findSQLiteMessageFailure(
   message: string,
   meta: VibORMErrorMeta
 ): ProviderFailure | undefined {
-  const row = PROVIDER_FAILURES.find(
-    (candidate) => candidate[6] && message.includes(candidate[6])
-  );
+  const row = PROVIDER_FAILURES.find((candidate) => {
+    const fragment = candidate[6];
+    if (!fragment) return false;
+    return typeof fragment === "string"
+      ? message.includes(fragment)
+      : fragment.some((entry) => message.includes(entry));
+  });
   if (row?.[7]) attachSQLiteColumns(message, meta);
   return row;
 }

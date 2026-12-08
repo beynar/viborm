@@ -110,12 +110,19 @@ export abstract class SqlMigrationDriver
     columnName: string,
     removedValue: string
   ): string | null | undefined {
+    const columnKey = `${tableName}.${columnName}`;
     const perColumn =
-      op.columnValueReplacements?.[`${tableName}.${columnName}`];
-    if (perColumn && removedValue in perColumn) {
+      op.columnValueReplacements &&
+      Object.hasOwn(op.columnValueReplacements, columnKey)
+        ? op.columnValueReplacements[columnKey]
+        : undefined;
+    if (perColumn && Object.hasOwn(perColumn, removedValue)) {
       return perColumn[removedValue];
     }
-    if (op.valueReplacements && removedValue in op.valueReplacements) {
+    if (
+      op.valueReplacements &&
+      Object.hasOwn(op.valueReplacements, removedValue)
+    ) {
       return op.valueReplacements[removedValue];
     }
     return op.defaultReplacement;

@@ -38,7 +38,10 @@ import { slotMayBeEmpty } from "@schema/relation/clearability";
 import type { ResolvedJunctionSide } from "@schema/relation/junction-topology";
 import type { Scalar } from "@schema/scalars/base";
 import type { ScalarState } from "@schema/scalars/common";
-import { nativeTypeFor } from "@schema/scalars/native-types";
+import {
+  type NativeTypeDeclaration,
+  nativeTypeFor,
+} from "@schema/scalars/native-types";
 import { viewFacts } from "@schema/view/facts";
 import { Sql, sql } from "@sql";
 import {
@@ -1317,7 +1320,8 @@ export class SqlQueries extends Queries {
       return sentinel === "DbNull" ? this.#null : this.#js.value(null);
     if (value === null || value === undefined) return this.#null;
     const member = state.array === true;
-    if (member && isArr(value)) return this.#listValue(state, value, field);
+    if (member && isArr(value))
+      return this.#listValue(state, value, field, this.natType(scalar));
     const lit = this.#lit;
     if (isCompact(id))
       return lit.id(encodeIdentifier(id, value), id.representation);
@@ -1362,7 +1366,10 @@ export class SqlQueries extends Queries {
       }
       case "time": {
         const admitted = validateIsoTime(value);
-        return this.#literal("value" in admitted ? admitted.value : value);
+        const wire = "value" in admitted ? admitted.value : value;
+        return typeof wire === "string" && lit.time
+          ? lit.time(wire, member ? undefined : this.natType(scalar))
+          : this.#literal(wire);
       }
       default:
         return this.#literal(value);
@@ -1371,7 +1378,8 @@ export class SqlQueries extends Queries {
   #listValue(
     state: ScalarState,
     values: readonly unknown[],
-    field: string
+    field: string,
+    nativeType?: NativeTypeDeclaration
   ): Sql {
     if (state.type === "decimal")
       return this.#ar.value(
@@ -1381,9 +1389,12 @@ export class SqlQueries extends Queries {
       ? this.#ar.enumValue([...values])
       : this.#ar.value(
           [...values],
-          state.type === "datetime" || state.type === "date"
+          state.type === "datetime" ||
+            state.type === "date" ||
+            state.type === "time"
             ? state.type
-            : undefined
+            : undefined,
+          nativeType
         );
   }
   #geoPoint(usage: string): GeoPointSql {
@@ -3897,7 +3908,10 @@ export class SqlQueries extends Queries {
     const alias = this.rootAlias();
     const src = controls.source;
     if (src === undefined) this.#rows.set(alias, model);
-    const windowed = args.take !== undefined || args.skip !== undefined;
+    const windowed =
+      args.take !== undefined ||
+      args.skip !== undefined ||
+      Boolean(args.distinct?.length);
     const ordered = windowed ? new Set<string>() : undefined;
     const projected = windowed ? new Set<string>() : undefined;
     const outerAlias = this.#readAlias;
@@ -3907,6 +3921,8 @@ export class SqlQueries extends Queries {
     let page: Page;
     let prepared: PreparedProjection;
     let bounded: boolean;
+    let distinct: boolean;
+    let gated: boolean;
     let canWrap: boolean;
     let projection: Sql[];
     let laterals: Sql[];
@@ -3923,6 +3939,8 @@ export class SqlQueries extends Queries {
           );
       prepared = controls.projection ?? this.prepareProjection(model, args);
       bounded = page.l !== undefined || page.f !== undefined;
+      distinct = Boolean(page.d);
+      gated = bounded || distinct;
       const orderEntries = isArr(args.orderBy)
         ? args.orderBy
         : args.orderBy
@@ -3931,8 +3949,7 @@ export class SqlQueries extends Queries {
       canWrap =
         src === undefined &&
         !controls.forUpdate &&
-        !page.d &&
-        !(bounded && page.j) &&
+        !(gated && page.j) &&
         !(
           this.#a.fulltext?.requiresBaseTableCtid === true &&
           orderEntries.some(
@@ -3991,14 +4008,14 @@ export class SqlQueries extends Queries {
           : this.#attached(model, alias)
         : this.#aliasedIdent(src, alias);
     const baseCols =
-      bounded && canWrap ? [...new Set([...projected!, ...ordered!])] : [];
+      gated && canWrap ? [...new Set([...projected!, ...ordered!])] : [];
     const wrapBase =
-      bounded &&
+      gated &&
       canWrap &&
       baseCols.length > 0 &&
       (laterals.length > 0 ||
-        (this.#cap.joinsToOneLaterally === true &&
-          page.s === true &&
+        ((distinct ||
+          (this.#cap.joinsToOneLaterally === true && page.s === true)) &&
           prepared.fields.some(isSubqueryProjectionField)));
     const querySql = wrapBase
       ? this.#selectSql({
@@ -4011,10 +4028,11 @@ export class SqlQueries extends Queries {
               orderBy: page.o,
               limit: page.l,
               offset: page.f,
+              ...distinctParts(page, baseCols),
             }),
             alias,
             sql`${columns}${sql.join(laterals, "")}${page.o ?? sql.empty}`,
-            sql`${where ?? sql.empty}${page.o ?? sql.empty}`,
+            sql`${where ?? sql.empty}${page.o ?? sql.empty}${page.d ?? sql.empty}`,
             baseCols
           ),
           joins: laterals,
@@ -4730,6 +4748,8 @@ export class SqlQueries extends Queries {
     const outerColumns = this.#readColumns;
     let window: Page;
     let bounded: boolean;
+    let distinct: boolean;
+    let gated: boolean;
     let canWrap: boolean;
     let child: Sql[];
     let laterals: Sql[];
@@ -4742,14 +4762,14 @@ export class SqlQueries extends Queries {
         ? UNIQUE_PAGE
         : this.#page(edge.target, nested, childAlias, "related");
       bounded = window.l !== undefined || window.f !== undefined;
+      distinct = Boolean(window.d);
+      gated = bounded || distinct;
       canWrap =
-        this.#cap.joinsToOneLaterally === true &&
-        !window.d &&
-        !linkRow &&
-        !(bounded && window.j);
+        !(linkRow || (gated && window.j)) &&
+        (this.#cap.joinsToOneLaterally === true || distinct);
       if (!unpaged) this.#readColumns = childProjected;
       [child, laterals] = this.#lateralScope(
-        unpaged || (canWrap && bounded),
+        unpaged || (canWrap && gated && this.#cap.joinsToOneLaterally === true),
         () => this.lowerProjection(projection, childAlias, true)
       );
     } finally {
@@ -4778,15 +4798,15 @@ export class SqlQueries extends Queries {
       ? (window.l ?? (window.o ? this.#a.noLimitValue : undefined))
       : this.#val(1);
     const childBaseCols =
-      canWrap && bounded
+      canWrap && gated
         ? [...new Set([...childProjected!, ...childOrdered!])]
         : [];
     const wrapChild =
       canWrap &&
-      bounded &&
+      gated &&
       childBaseCols.length > 0 &&
       (laterals.length > 0 ||
-        (window.s === true &&
+        ((distinct || window.s === true) &&
           projection.fields.some(isSubqueryProjectionField)));
     const childColumns = listed(child);
     const page = wrapChild
@@ -4801,10 +4821,11 @@ export class SqlQueries extends Queries {
               orderBy: window.o,
               limit: childLimit,
               offset: window.f,
+              ...distinctParts(window, childBaseCols),
             }),
             childAlias,
             sql`${childColumns}${sql.join(laterals, "")}${window.o ?? sql.empty}`,
-            sql`${srcJoins ? sql.join(srcJoins, "") : sql.empty}${childWhere ?? sql.empty}${window.o ?? sql.empty}`,
+            sql`${srcJoins ? sql.join(srcJoins, "") : sql.empty}${childWhere ?? sql.empty}${window.o ?? sql.empty}${window.d ?? sql.empty}`,
             childBaseCols
           ),
           joins: laterals,

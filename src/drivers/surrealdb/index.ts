@@ -222,18 +222,22 @@ const TOO_DEEP = /Exceeded (?:query|expression) recursion depth limit/;
 function refusal(error: unknown): unknown {
   const message = error instanceof Error ? error.message : String(error);
   const cause = error instanceof Error ? error : undefined;
-  if (isConflict(error)) return new TransactionError(message, { cause });
+  if (isConflict(error))
+    return new TransactionError("Transaction conflict", {
+      cause,
+      code: VibORMErrorCode.SERIALIZATION_FAILURE,
+    });
   // The statement stopped itself: its call says what it refuses with.
   if (message.includes(FORBIDDEN_ROW) || message.includes(STOPPED))
     return new NestedWriteAssertionError(message, { cause });
   if (UNIQUE_REFUSAL.test(message))
-    return new UniqueConstraintError(`Unique constraint failed: ${message}`, {
+    return new UniqueConstraintError("Unique constraint violation", {
       cause,
     });
   if (REFERENCE_REFUSAL.test(message))
-    return new ForeignKeyError(message, { cause });
+    return new ForeignKeyError("Foreign key constraint violation", { cause });
   if (OUT_OF_RANGE.test(message))
-    return new QueryError(message, {
+    return new QueryError("Numeric value out of range", {
       cause,
       code: VibORMErrorCode.QUERY_OUT_OF_RANGE,
     });

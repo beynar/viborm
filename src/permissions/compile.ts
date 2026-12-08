@@ -527,8 +527,21 @@ export function policyCompiler(
     if (typeof value === "bigint") return `b${value}`;
     if (value == null || typeof value === "boolean") return `p${value}`;
     // A date is read at each comparison; an invalid one equals only itself.
-    if (value instanceof Date && !Number.isNaN(value.getTime()))
-      return `d${value.getTime()}`;
+    if (typeof value === "object") {
+      try {
+        const proto = Object.getPrototypeOf(value);
+        if (
+          proto !== Object.prototype &&
+          proto !== null &&
+          !Array.isArray(value)
+        ) {
+          const ms = Date.prototype.getTime.call(value);
+          if (!Number.isNaN(ms)) return `d${ms}`;
+        }
+      } catch {
+        // Not a Date; fall through to structural or opaque handling.
+      }
+    }
     if (typeof value !== "object") {
       let key = opaque.get(value);
       if (key === undefined) opaque.set(value, (key = `o${next++}`));

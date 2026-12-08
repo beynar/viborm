@@ -6,7 +6,13 @@ import type {
   ValidationResult,
   VibSchema,
 } from "../types";
-import { isBoolean, isNumber, isRecord, isString } from "../value-guards";
+import {
+  isBoolean,
+  isNumber,
+  isPlainPrototype,
+  isRecord,
+  isString,
+} from "../value-guards";
 import { buildSchema, frozenFail, ok } from "./helpers";
 
 // =============================================================================
@@ -90,8 +96,7 @@ function normalizeJson(
     seen.set(value, result);
     return result;
   }
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== null && prototype !== Object.prototype) return INVALID_JSON;
+  if (!isPlainPrototype(value)) return INVALID_JSON;
   const result: Record<string, JsonValue> = {};
   for (const key of Object.keys(value)) {
     const original = value[key];

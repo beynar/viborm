@@ -114,8 +114,19 @@ export function decodePhysicalDateTime(
   return new Date(epochMilliseconds);
 }
 
-const TIMESTAMP_TEXT =
-  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:(Z)|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)?(?: (BC))?$/;
+const TZ_OPT =
+  "(?: ?(?:Z|UTC|GMT)| ?([+-])(\\d{2})(?::?(\\d{2}))?(?::?(\\d{2}))?)?(?: (BC))?$";
+const HMS_OPT = "(\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,6}))?";
+const TIMESTAMP_TEXT = new RegExp(
+  `^(\\d{4})-(\\d{2})-(\\d{2})[T ]${HMS_OPT}${TZ_OPT}`
+);
+const GERMAN_TIMESTAMP_TEXT = new RegExp(
+  `^(\\d{2})\\.(\\d{2})\\.(\\d{4}) ${HMS_OPT}${TZ_OPT}`
+);
+const POSTGRES_STYLE_TIMESTAMP_TEXT = new RegExp(
+  `^(?:[A-Z][a-z]{2} )?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\\d{2}) ${HMS_OPT} (\\d{4})${TZ_OPT}`
+);
+const MONTHS_INDEX = "JanFebMarAprMayJunJulAugSepOctNovDec";
 
 /** Two ASCII decimal digits at `[at, at + 2)`, or -1 when out of range or non-digit. */
 function twoDigitsAt(value: string, at: number): number {
@@ -225,36 +236,74 @@ function decodeFastTimestamp(value: string): Date | undefined | false {
   );
 }
 
+function buildMatchedTimestamp(
+  match: RegExpExecArray,
+  year: number,
+  month: number,
+  day: number,
+  hmsAt: number,
+  tzAt: number
+): Date | undefined {
+  const n = (i: number) => Number(match[i] ?? 0);
+  const offsetHour = n(tzAt + 1);
+  const offsetMinute = n(tzAt + 2);
+  const offsetSecond = n(tzAt + 3);
+  if (offsetHour > 23 || offsetMinute > 59 || offsetSecond > 59)
+    return undefined;
+  const millisecond = Number(
+    (match[hmsAt + 3] ?? "").padEnd(3, "0").slice(0, 3)
+  );
+  const offset = (offsetHour * 3600 + offsetMinute * 60 + offsetSecond) * 1000;
+  return civilDateTimeToDate(
+    match[tzAt + 4] ? 1 - year : year,
+    month,
+    day,
+    n(hmsAt),
+    n(hmsAt + 1),
+    n(hmsAt + 2),
+    millisecond,
+    match[tzAt] === "-" ? -offset : offset
+  );
+}
+
 /** The provider timestamp grammar; the domain rules are the codec's. */
 export function decodeProviderTimestamp(value: string): Date | undefined {
   const fast = decodeFastTimestamp(value);
   if (fast !== false) return fast;
-  const match = TIMESTAMP_TEXT.exec(value);
-  if (!match) return undefined;
-  const num = (index: number) => Number(match[index] ?? 0);
-  const year = match[13] ? 1 - num(1) : num(1);
-  const month = num(2);
-  const day = num(3);
-  const hour = num(4);
-  const minute = num(5);
-  const second = num(6);
-  const offsetHour = num(10);
-  const offsetMinute = num(11);
-  const offsetSecond = num(12);
-  if (offsetHour > 23 || offsetMinute > 59 || offsetSecond > 59)
-    return undefined;
-  const millisecond = Number((match[7] ?? "").padEnd(3, "0").slice(0, 3));
-  const offset = (offsetHour * 3600 + offsetMinute * 60 + offsetSecond) * 1000;
-  return civilDateTimeToDate(
-    year,
-    month,
-    day,
-    hour,
-    minute,
-    second,
-    millisecond,
-    match[9] === "-" ? -offset : offset
-  );
+  const iso = TIMESTAMP_TEXT.exec(value);
+  if (iso)
+    return buildMatchedTimestamp(
+      iso,
+      Number(iso[1]),
+      Number(iso[2]),
+      Number(iso[3]),
+      4,
+      8
+    );
+  const german = GERMAN_TIMESTAMP_TEXT.exec(value);
+  if (german)
+    return buildMatchedTimestamp(
+      german,
+      Number(german[3]),
+      Number(german[2]),
+      Number(german[1]),
+      4,
+      8
+    );
+  const pg = POSTGRES_STYLE_TIMESTAMP_TEXT.exec(value);
+  if (pg) {
+    const pos = MONTHS_INDEX.indexOf(pg[1]!);
+    if (pos < 0 || pos % 3 !== 0) return undefined;
+    return buildMatchedTimestamp(
+      pg,
+      Number(pg[7]),
+      pos / 3 + 1,
+      Number(pg[2]),
+      3,
+      8
+    );
+  }
+  return undefined;
 }
 
 /** MySQL DATETIME stores the admitted instant as a naive UTC wall clock. */

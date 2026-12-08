@@ -211,9 +211,9 @@ async function postgresCatalog(
   tables: readonly string[],
   schemas: Readonly<Record<string, string>>
 ): Promise<Catalog> {
-  const indexes: Record<string, TableIndex[]> = {};
-  const columns: Record<string, string[]> = {};
-  const tableRows: Record<string, number> = {};
+  const indexes: Record<string, TableIndex[]> = Object.create(null);
+  const columns: Record<string, string[]> = Object.create(null);
+  const tableRows: Record<string, number> = Object.create(null);
   // The relation the statement named: its schema when it names one, else the search path's.
   const qualified = tables.map((table) =>
     schemas[table]
@@ -268,9 +268,9 @@ async function mysqlCatalog(
   tables: readonly string[],
   schemas: Readonly<Record<string, string>>
 ): Promise<Catalog> {
-  const indexes: Record<string, TableIndex[]> = {};
-  const columns: Record<string, string[]> = {};
-  const tableRows: Record<string, number> = {};
+  const indexes: Record<string, TableIndex[]> = Object.create(null);
+  const columns: Record<string, string[]> = Object.create(null);
+  const tableRows: Record<string, number> = Object.create(null);
   const target = tables
     .map(() => "(TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?)")
     .join(" OR ");
@@ -324,9 +324,9 @@ async function sqliteCatalog(
   raw: Raw,
   tables: readonly string[]
 ): Promise<Catalog> {
-  const indexes: Record<string, TableIndex[]> = {};
-  const columns: Record<string, string[]> = {};
-  const tableRows: Record<string, number> = {};
+  const indexes: Record<string, TableIndex[]> = Object.create(null);
+  const columns: Record<string, string[]> = Object.create(null);
+  const tableRows: Record<string, number> = Object.create(null);
   for (const table of tables) {
     const info = await raw(`PRAGMA table_info(${quotedName(table)})`);
     columns[table] = info.map((column) => String(column.name));

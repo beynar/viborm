@@ -273,7 +273,8 @@
       "types": "./dist/adapters.d.mts",
       "import": "./dist/adapters.mjs",
       "default": "./dist/adapters.mjs"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
     "viborm": "dist/cli.mjs"
@@ -296,7 +297,9 @@
     "./dist/migrations/sqlite.mjs",
     "./dist/migrations/sqlite/runtime.mjs",
     "./dist/migrations/mysql.mjs",
-    "./dist/migrations/mysql/runtime.mjs"
+    "./dist/migrations/mysql/runtime.mjs",
+    "./dist/migrations/surrealdb.mjs",
+    "./dist/migrations/snowflake.mjs"
   ],
   "scripts": {
     "build": "node scripts/run-typecheck.mjs",

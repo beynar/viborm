@@ -50,7 +50,7 @@ const identifierOf = (name: string) =>
       : name;
 /** The tables a statement reads, by the alias it gives them (`FROM "public"."orders" AS "q0"`). */
 export function aliasesOf(sql: string): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const [, , table = "", alias = ""] of sql.matchAll(ALIAS)) {
     if (!KEYWORDS.has(alias.toLowerCase()))
       out[identifierOf(alias)] = identifierOf(table);
@@ -59,7 +59,7 @@ export function aliasesOf(sql: string): Record<string, string> {
 }
 /** The schema a statement names for each table it reads (`"public"."orders"`), when it names one. */
 export function schemasOf(sql: string): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const [, schema, table = ""] of sql.matchAll(ALIAS)) {
     if (schema) out[identifierOf(table)] = identifierOf(schema);
   }

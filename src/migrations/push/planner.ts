@@ -242,9 +242,12 @@ export async function planPush(
   // discriminator cannot reveal historical public/stored member mappings.
   // Push therefore compares structure only. Stored-value history is owned by
   // file-based generate(), where both serialized snapshots are available.
-  const current = withDeclaredViews(
-    withDeclaredRawTemplates(
-      await introspectSchema(client.$driver, migrationDriver),
+  const current = withDeclaredGeneratedExpressions(
+    withDeclaredViews(
+      withDeclaredRawTemplates(
+        await introspectSchema(client.$driver, migrationDriver),
+        desired
+      ),
       desired
     ),
     desired
@@ -280,6 +283,47 @@ export async function planPush(
       migrationDriver
     ),
     currentSchema: current,
+  };
+}
+
+/**
+ * The live generated columns with the expressions the schema declares for them.
+ * PostgreSQL's introspection keeps only `{ stored, hash }` on unchanged
+ * generated columns; rehydrating `expression` by `(table, column, hash)` lets
+ * `ALTER COLUMN TYPE` on a referenced base column drop and recreate dependent
+ * generated columns safely during `push()`.
+ */
+function withDeclaredGeneratedExpressions(
+  current: SchemaSnapshot,
+  desired: SchemaSnapshot
+): SchemaSnapshot {
+  const expressions = new Map<string, string>();
+  for (const table of desired.tables) {
+    for (const col of table.columns) {
+      if (col.generated?.expression !== undefined) {
+        expressions.set(
+          `${table.name}\0${col.name}\0${col.generated.hash}`,
+          col.generated.expression
+        );
+      }
+    }
+  }
+  if (expressions.size === 0) return current;
+  return {
+    ...current,
+    tables: current.tables.map((table) => ({
+      ...table,
+      columns: table.columns.map((col) => {
+        if (!col.generated || col.generated.expression !== undefined)
+          return col;
+        const expression = expressions.get(
+          `${table.name}\0${col.name}\0${col.generated.hash}`
+        );
+        return expression === undefined
+          ? col
+          : { ...col, generated: { ...col.generated, expression } };
+      }),
+    })),
   };
 }
 

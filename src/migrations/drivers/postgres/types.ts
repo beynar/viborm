@@ -15,6 +15,7 @@ export interface PgColumn {
   table_name: string;
   generated_kind?: string;
   identity_kind?: string;
+  has_owned_sequence?: boolean;
   column_comment?: string | null;
   column_name: string;
   data_type: string;

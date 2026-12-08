@@ -365,11 +365,15 @@ async function applyPathUnderLock(
 
   let current = marker;
   const nextPath = marker ? [...marker.path] : [];
-  // Before the program, as statements of their own: one request cannot read
-  // what the bootstrap reads (plan D7), and a PostgreSQL bootstrap commits.
+  // Before the program, as statements of their own: on Neki (where schema
+  // changes cannot share a transaction with later writes) bootstrap commits
+  // immediately; on standard PostgreSQL keeping the open advisory-locked
+  // transaction avoids dropping the lock between concurrent initializers.
   if (needsBootstrap) {
     await ensureControlTables(pinned, command);
-    await commitLockedTransaction(pinned, command);
+    if (command.commitsSchemaChangesAlone()) {
+      await commitLockedTransaction(pinned, command);
+    }
   }
   const statementsOf = ({ transition, blob }: PreparedForwardEdge) =>
     stepStatements(blob, transition.operations);

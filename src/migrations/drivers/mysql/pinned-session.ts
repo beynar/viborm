@@ -199,10 +199,23 @@ export async function proveMySQLExactValueSession(
       }
     );
   }
-  const hasStrictMode = declared.split(",").some((mode) => {
-    const token = mode.trim();
-    return token === "STRICT_TRANS_TABLES" || token === "STRICT_ALL_TABLES";
-  });
+  const modeTokens = declared.split(",").map((token) => token.trim());
+  if (modeTokens.includes("NO_BACKSLASH_ESCAPES")) {
+    throw new MigrationError(
+      `MySQL sql_mode "${declared}" enables NO_BACKSLASH_ESCAPES; disable it before running migrations.`,
+      VibORMErrorCode.DRIVER_NOT_SUPPORTED,
+      {
+        meta: {
+          dialect: "mysql",
+          type: "no-backslash-escapes",
+          target: estate,
+        },
+      }
+    );
+  }
+  const hasStrictMode = modeTokens.some(
+    (token) => token === "STRICT_TRANS_TABLES" || token === "STRICT_ALL_TABLES"
+  );
   if (hasStrictMode) {
     return;
   }

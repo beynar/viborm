@@ -91,7 +91,14 @@ export interface DriverErrorContext {
 const EXECUTION_META_KEYS =
   "driver model operation correlationId callsite query params".split(" ");
 const MYSQL_SQLSTATE_IN_MESSAGE_PATTERN = /\(sqlstate ([^)]+)\)/i;
-const MYSQL_KEY_IN_MESSAGE_PATTERN = /for key '([^']+)'/;
+const VITESS_QUERY_TAIL_PATTERN =
+  /\s+(?:during query:|(?:\(CallerID:[^)]*\):\s*)?Sql:)[\s\S]*$/i;
+const MYSQL_KEY_IN_MESSAGE_PATTERN =
+  /.*for key '([^']+)'(?:\s*\(errno \d+\)(?:\s*\(sqlstate [0-9A-Z]{5}\))?)?$/i;
+const MYSQL_NOT_NULL_COLUMN_PATTERN =
+  /^(?:Column|Field) '([^']+)' (?:cannot be null|doesn't have a default value)$|(?:^|; )NULL supplied to NOT NULL column '([^']+)' at row \d+/;
+const CHECK_CONSTRAINT_PATTERN =
+  /Check constraint '([^']+)' is violated\.?$|CONSTRAINT `([^`]+)` failed|CHECK constraint failed:\s*(.+)$/;
 
 export function readProperty(value: object, key: string): unknown {
   try {
@@ -430,12 +437,23 @@ export function buildMeta(
   const column = error.column ?? error.column_name;
   if (column) meta.columns = [column];
 
+  if (!meta.columns) {
+    const nn = MYSQL_NOT_NULL_COLUMN_PATTERN.exec(message);
+    const col = nn?.[1] ?? nn?.[2];
+    if (col) meta.columns = [col];
+  }
+
   if (!meta.constraint) {
-    const key = MYSQL_KEY_IN_MESSAGE_PATTERN.exec(message)?.[1];
+    const keyMessage = message.replace(VITESS_QUERY_TAIL_PATTERN, "");
+    const key = MYSQL_KEY_IN_MESSAGE_PATTERN.exec(keyMessage)?.[1];
     if (key) {
-      const dot = key.indexOf(".");
+      const dot = key.lastIndexOf(".");
       meta.constraint = dot === -1 ? key : key.slice(dot + 1);
       if (dot !== -1 && !meta.table) meta.table = key.slice(0, dot);
+    } else {
+      const chk = CHECK_CONSTRAINT_PATTERN.exec(message);
+      const name = (chk?.[1] ?? chk?.[2] ?? chk?.[3])?.trim();
+      if (name) meta.constraint = name;
     }
   }
   return meta;

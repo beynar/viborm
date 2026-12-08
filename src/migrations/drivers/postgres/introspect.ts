@@ -141,7 +141,7 @@ const BASE_TYPMOD =
 const BASE_TYPNAME = "COALESCE(bt.typname,t.typname)";
 const BASE_TYPSCHEMA = "COALESCE(btn.nspname,tn.nspname)";
 
-export const COLUMNS_SOURCE = `SELECT c.relname::text AS table_name,a.attname::text AS column_name,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' THEN 'numeric' ELSE ${BASE_TYPNAME}::text END AS data_type,${BASE_TYPSCHEMA}::text AS udt_schema,${BASE_TYPNAME}::text AS udt_name,CASE WHEN a.attnotnull OR (t.typtype='d' AND t.typnotnull) THEN 'NO' ELSE 'YES' END AS is_nullable,CASE WHEN a.attgenerated='' THEN pg_catalog.pg_get_expr(ad.adbin,ad.adrelid) END AS column_default,a.attgenerated AS generated_kind,a.attidentity AS identity_kind,pg_catalog.col_description(c.oid,a.attnum) AS column_comment,CASE WHEN (${BASE_TYPMOD})>4 AND ${BASE_TYPNAME} IN ('bpchar','varchar') AND ${BASE_TYPSCHEMA}='pg_catalog' THEN (${BASE_TYPMOD})-4 END AS character_maximum_length,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN (((${BASE_TYPMOD})-4)>>16)&65535 END AS numeric_precision,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN CASE WHEN (((${BASE_TYPMOD})-4)&65535)>=32768 THEN (((${BASE_TYPMOD})-4)&65535)-65536 ELSE ((${BASE_TYPMOD})-4)&65535 END END AS numeric_scale,pg_catalog.format_type(a.atttypid,a.atttypmod) AS formatted_type,e.extname AS type_extension,en.nspname AS type_extension_schema,a.attnum AS ordinal_position FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid=t.typnamespace LEFT JOIN pg_catalog.pg_type bt ON t.typtype='d' AND bt.oid=t.typbasetype LEFT JOIN pg_catalog.pg_namespace btn ON btn.oid=bt.typnamespace LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid=c.oid AND ad.adnum=a.attnum AND a.atthasdef LEFT JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_type'::regclass AND d.objid=CASE WHEN t.typcategory='A' THEN t.typelem ELSE t.oid END AND d.deptype='e' LEFT JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid LEFT JOIN pg_catalog.pg_namespace en ON en.oid=e.extnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p') ${notExtensionTable("c")}`;
+export const COLUMNS_SOURCE = `SELECT c.relname::text AS table_name,a.attname::text AS column_name,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' THEN 'numeric' ELSE ${BASE_TYPNAME}::text END AS data_type,${BASE_TYPSCHEMA}::text AS udt_schema,${BASE_TYPNAME}::text AS udt_name,CASE WHEN a.attnotnull OR (t.typtype='d' AND t.typnotnull) THEN 'NO' ELSE 'YES' END AS is_nullable,CASE WHEN a.attgenerated='' THEN pg_catalog.pg_get_expr(ad.adbin,ad.adrelid) END AS column_default,a.attgenerated AS generated_kind,a.attidentity AS identity_kind,EXISTS(SELECT 1 FROM pg_catalog.pg_depend sd JOIN pg_catalog.pg_class sc ON sc.oid=sd.objid AND sc.relkind='S' WHERE sd.classid='pg_catalog.pg_class'::pg_catalog.regclass AND sd.refclassid='pg_catalog.pg_class'::pg_catalog.regclass AND sd.refobjid=c.oid AND sd.refobjsubid=a.attnum AND sd.deptype='a') AS has_owned_sequence,pg_catalog.col_description(c.oid,a.attnum) AS column_comment,CASE WHEN (${BASE_TYPMOD})>4 AND ${BASE_TYPNAME} IN ('bpchar','varchar') AND ${BASE_TYPSCHEMA}='pg_catalog' THEN (${BASE_TYPMOD})-4 END AS character_maximum_length,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN (((${BASE_TYPMOD})-4)>>16)&65535 END AS numeric_precision,CASE WHEN ${BASE_TYPNAME}='numeric' AND ${BASE_TYPSCHEMA}='pg_catalog' AND (${BASE_TYPMOD})>0 THEN CASE WHEN (((${BASE_TYPMOD})-4)&65535)>=32768 THEN (((${BASE_TYPMOD})-4)&65535)-65536 ELSE ((${BASE_TYPMOD})-4)&65535 END END AS numeric_scale,pg_catalog.format_type(a.atttypid,a.atttypmod) AS formatted_type,e.extname AS type_extension,en.nspname AS type_extension_schema,a.attnum AS ordinal_position FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid=t.typnamespace LEFT JOIN pg_catalog.pg_type bt ON t.typtype='d' AND bt.oid=t.typbasetype LEFT JOIN pg_catalog.pg_namespace btn ON btn.oid=bt.typnamespace LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid=c.oid AND ad.adnum=a.attnum AND a.atthasdef LEFT JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_type'::regclass AND d.objid=CASE WHEN t.typcategory='A' THEN t.typelem ELSE t.oid END AND d.deptype='e' LEFT JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid LEFT JOIN pg_catalog.pg_namespace en ON en.oid=e.extnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p') ${notExtensionTable("c")}`;
 
 const keyConstraintSource = (kind: "p" | "u") =>
   `SELECT c.relname::text AS table_name,k.conname::text AS constraint_name,a.attname::text AS column_name,o.ordinality::int AS ordinal_position FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid=k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN LATERAL unnest(k.conkey) WITH ORDINALITY AS o(attnum,ordinality) ON TRUE JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=o.attnum WHERE n.nspname=$1 AND c.relkind IN ('r','p') AND k.contype='${kind}'`;
@@ -152,7 +152,7 @@ const VECTOR_OPCLASS_SQL =
   "(am.amname IN ('hnsw','ivfflat') AND ix.indnkeyatts=1 AND NOT ix.indisunique AND EXISTS (SELECT 1 FROM unnest(ix.indclass) AS cl(oid) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE opc.opcname ~ '^(vector|halfvec)_(cosine|l2|ip)_ops$'))";
 
 export const indexesSource = (nullsNotDistinct: string): string =>
-  `SELECT t.relname AS table_name,i.relname AS index_name,a.attname AS column_name,ix.indisunique AS is_unique,ix.indisvalid AND ix.indisready AS is_valid,(ix.indexprs IS NOT NULL OR ix.indnkeyatts<>ix.indnatts OR ${nullsNotDistinct} OR EXISTS (SELECT 1 FROM unnest(ix.indoption) AS fl(v) WHERE fl.v<>0) OR (NOT ${VECTOR_OPCLASS_SQL} AND EXISTS (SELECT 1 FROM unnest(ix.indclass) AS cl(oid) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE NOT opc.opcdefault)) OR EXISTS (SELECT 1 FROM generate_series(0,ix.indnkeyatts-1) AS k(p) LEFT JOIN pg_attribute attr ON attr.attrelid=t.oid AND attr.attnum=ix.indkey[k.p] WHERE ix.indcollation[k.p]<>COALESCE(attr.attcollation,0))) AS unsupported_structure,am.amname AS index_type,pg_get_expr(ix.indpred,ix.indrelid) AS filter_condition,pg_catalog.obj_description(ix.indexrelid,'pg_class') AS index_comment,(SELECT opc.opcname::text FROM unnest(ix.indclass) WITH ORDINALITY AS cl(oid,pos) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE cl.pos=1) AS opclass_name,i.reloptions AS index_options,pg_catalog.pg_get_indexdef(i.oid) AS index_def,array_position(ix.indkey,a.attnum) AS ordinal_position FROM pg_index ix JOIN pg_class t ON t.oid=ix.indrelid JOIN pg_class i ON i.oid=ix.indexrelid JOIN pg_am am ON am.oid=i.relam JOIN pg_namespace n ON n.oid=t.relnamespace LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=ANY(ix.indkey) LEFT JOIN pg_constraint c ON c.conindid=ix.indexrelid AND c.contype IN ('u','p') WHERE n.nspname=$1 AND NOT ix.indisprimary AND c.oid IS NULL AND t.relkind IN ('r','m')`;
+  `SELECT t.relname AS table_name,i.relname AS index_name,a.attname AS column_name,ix.indisunique AS is_unique,ix.indisvalid AND ix.indisready AS is_valid,(ix.indexprs IS NOT NULL OR ix.indnkeyatts<>ix.indnatts OR ${nullsNotDistinct} OR EXISTS (SELECT 1 FROM unnest(ix.indoption) AS fl(v) WHERE fl.v<>0) OR (NOT ${VECTOR_OPCLASS_SQL} AND EXISTS (SELECT 1 FROM unnest(ix.indclass) AS cl(oid) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE NOT opc.opcdefault)) OR EXISTS (SELECT 1 FROM generate_series(0,ix.indnkeyatts-1) AS k(p) LEFT JOIN pg_attribute attr ON attr.attrelid=t.oid AND attr.attnum=ix.indkey[k.p] WHERE ix.indcollation[k.p]<>COALESCE(attr.attcollation,0))) AS unsupported_structure,am.amname AS index_type,pg_get_expr(ix.indpred,ix.indrelid) AS filter_condition,pg_catalog.obj_description(ix.indexrelid,'pg_class') AS index_comment,(SELECT opc.opcname::text FROM unnest(ix.indclass) WITH ORDINALITY AS cl(oid,pos) JOIN pg_opclass opc ON opc.oid=cl.oid WHERE cl.pos=1) AS opclass_name,i.reloptions AS index_options,pg_catalog.pg_get_indexdef(i.oid) AS index_def,array_position(ix.indkey,a.attnum) AS ordinal_position FROM pg_index ix JOIN pg_class t ON t.oid=ix.indrelid JOIN pg_class i ON i.oid=ix.indexrelid JOIN pg_am am ON am.oid=i.relam JOIN pg_namespace n ON n.oid=t.relnamespace LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=ANY(ix.indkey) LEFT JOIN pg_constraint c ON c.conindid=ix.indexrelid AND c.contype IN ('u','p','x') WHERE n.nspname=$1 AND NOT ix.indisprimary AND c.oid IS NULL AND t.relkind IN ('r','m')`;
 const INDEXES_ORDER =
   " ORDER BY t.relname,i.relname,array_position(ix.indkey,a.attnum);";
 
@@ -204,7 +204,7 @@ const BUNDLE_ENTRIES: readonly (readonly [string, string])[] = [
     "columns",
     jsonBundle(
       "c",
-      "table_name,column_name,data_type,udt_schema,udt_name,is_nullable,column_default,generated_kind,identity_kind,column_comment,character_maximum_length,numeric_precision,numeric_scale,formatted_type,type_extension,type_extension_schema",
+      "table_name,column_name,data_type,udt_schema,udt_name,is_nullable,column_default,generated_kind,identity_kind,has_owned_sequence,column_comment,character_maximum_length,numeric_precision,numeric_scale,formatted_type,type_extension,type_extension_schema",
       "c.table_name,c.ordinal_position",
       COLUMNS_SOURCE
     ),
@@ -524,12 +524,17 @@ function requireDecimalDomain(
 
 const PG_SERIAL_UDT_TYPES = new Set(["int2", "int4", "int8"]);
 const PG_NEXTVAL_DEFAULT = /^nextval\('(?:[^']|'')+'::regclass\)$/;
+const PG_EMPTY_ARRAY_DEFAULT = /^ARRAY\[\]$/i;
+const PG_ARRAY_CTOR_DEFAULT = /^ARRAY\[/i;
 
 function isAutoIncrement(
-  col: Pick<PgColumn, "udt_name" | "column_default" | "identity_kind">
+  col: Pick<
+    PgColumn,
+    "udt_name" | "column_default" | "identity_kind" | "has_owned_sequence"
+  >
 ): boolean {
   if (col.identity_kind === "a" || col.identity_kind === "d") return true;
-  if (!col.column_default) return false;
+  if (!col.column_default || col.has_owned_sequence === false) return false;
   return (
     PG_SERIAL_UDT_TYPES.has(col.udt_name) &&
     PG_NEXTVAL_DEFAULT.test(col.column_default.trim())
@@ -603,14 +608,21 @@ function cleanDefault(
   // Skip auto-increment defaults
   if (isAutoIncrement(col)) return undefined;
 
-  // Clean up type casting (e.g., 'value'::text -> 'value')
+  // Clean up type casting (e.g., 'value'::text -> 'value').
+  // Empty ARRAY[]::type[] on an array column canonicalizes to '{}';
+  // non-empty ARRAY[...] keeps its cast so PostgreSQL never sees bare ARRAY[].
   const withoutEnumCast = stripManagedEnumCast(
     columnDefault,
     col,
     scope,
     managedEnums
   );
-  const cleaned = withoutEnumCast.replace(TYPE_CAST_REGEX, "").trim();
+  const trimmed = withoutEnumCast.trim();
+  const stripped = trimmed.replace(TYPE_CAST_REGEX, "").trim();
+  if (col.udt_name.startsWith("_") && PG_EMPTY_ARRAY_DEFAULT.test(stripped)) {
+    return "'{}'";
+  }
+  const cleaned = PG_ARRAY_CTOR_DEFAULT.test(stripped) ? trimmed : stripped;
   return renderDecimalDefault(cleaned, readDecimalDomain(col));
 }
 

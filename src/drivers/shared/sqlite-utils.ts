@@ -5,6 +5,7 @@
  */
 
 import { parseIntegerBoolean } from "@adapters/shared/result-parsing";
+import { isArrayBuffer, isDate } from "@validation/value-guards";
 import type { DriverResultParser } from "../driver";
 import { getExecutionTransactionPhases } from "../execution-context";
 import type { QueryExecutionContext } from "../types";
@@ -16,14 +17,14 @@ export type SQLiteBinaryValue = ArrayBuffer | ArrayBufferView;
 export function isSQLiteBinaryValue(
   value: unknown
 ): value is SQLiteBinaryValue {
-  return value instanceof ArrayBuffer || ArrayBuffer.isView(value);
+  return ArrayBuffer.isView(value) || isArrayBuffer(value);
 }
 
 export function sqliteBinaryToUint8Array(value: SQLiteBinaryValue): Uint8Array {
-  if (value instanceof ArrayBuffer) {
-    return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   }
-  return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  return new Uint8Array(value);
 }
 
 /**
@@ -31,7 +32,7 @@ export function sqliteBinaryToUint8Array(value: SQLiteBinaryValue): Uint8Array {
  * in their standard Web API form; each provider owns any narrower conversion.
  */
 export function convertValueForSQLite(value: unknown): unknown {
-  if (value instanceof Date) return value.toISOString();
+  if (isDate(value)) return value.toISOString();
   if (typeof value === "boolean") return value ? 1 : 0;
   if (value === undefined) return null;
   return value;

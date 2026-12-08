@@ -272,27 +272,37 @@ function snowflakeFailure(error: unknown): unknown {
   // 390xxx: authentication and session; 000606: no warehouse is running.
   if (error.code?.startsWith("390") || error.code === "000606")
     return new ClientInitializationError(
-      `Snowflake refused the session: ${error.message}`,
-      { cause: error, meta }
+      "Snowflake session initialization failed",
+      {
+        cause: error,
+        meta,
+      }
     );
   let code: QueryErrorCode = VibORMErrorCode.QUERY_FAILED;
+  let message = "Snowflake query execution failed";
   if (
     error.code === "000630" ||
     error.code === "000604" ||
     error.sqlstate === "57014"
-  )
+  ) {
     code = VibORMErrorCode.QUERY_TIMEOUT;
-  else if (
+    message = "Snowflake query timed out";
+  } else if (
     error.code === "002003" ||
     error.code === "000904" ||
     error.sqlstate === "42S02" ||
     error.sqlstate === "42S22"
-  )
+  ) {
     code = VibORMErrorCode.QUERY_SCHEMA_MISMATCH;
-  else if (error.code === "001003") code = VibORMErrorCode.QUERY_SYNTAX;
-  else if (error.sqlstate === "22003")
+    message = "Snowflake schema mismatch";
+  } else if (error.code === "001003") {
+    code = VibORMErrorCode.QUERY_SYNTAX;
+    message = "Snowflake query syntax error";
+  } else if (error.sqlstate === "22003") {
     code = VibORMErrorCode.QUERY_OUT_OF_RANGE;
-  return new QueryError(`Snowflake refused the statement: ${error.message}`, {
+    message = "Snowflake value out of range";
+  }
+  return new QueryError(message, {
     cause: error,
     code,
     meta,

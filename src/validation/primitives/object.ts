@@ -491,6 +491,7 @@ function createObjectValidator(
   let requiredByAtLeast: readonly boolean[] | null = null;
   let scratchTemplate: readonly unknown[] | undefined;
   let scratchIdx: ReadonlyMap<string, number> | undefined;
+  let protoKeys: ReadonlySet<string> | undefined;
 
   let resolve: (() => void) | undefined = () => {
     resolve = undefined;
@@ -550,9 +551,22 @@ function createObjectValidator(
       scratchTemplate = new Array(si.size).fill(UNREAD);
       scratchIdx = si;
     }
+
+    let colliding: Set<string> | undefined;
+    const noteKey = (k: string) => {
+      if (k in Object.prototype) (colliding ??= new Set()).add(k);
+    };
+    for (const k of ks) noteKey(k);
+    for (const g of oneOf ?? EMPTY) for (const k of g) noteKey(k);
+    for (const g of keySets ?? EMPTY)
+      for (const s of g) for (const k of s) noteKey(k);
+    protoKeys = colliding;
   };
 
   type Result = ValidationResult<Record<string, unknown>>;
+
+  const readSafe = (input: Record<string, unknown>, key: string): unknown =>
+    protoKeys?.has(key) && !Object.hasOwn(input, key) ? undefined : input[key];
 
   const readInput = (
     input: Record<string, unknown>,
@@ -560,9 +574,9 @@ function createObjectValidator(
     scratch: unknown[] | undefined
   ): unknown => {
     const i = scratch ? scratchIdx!.get(key) : undefined;
-    if (i === undefined) return input[key];
+    if (i === undefined) return readSafe(input, key);
     const s = scratch![i];
-    return s !== UNREAD ? s : (scratch![i] = input[key]);
+    return s !== UNREAD ? s : (scratch![i] = readSafe(input, key));
   };
 
   const checkRequirements =

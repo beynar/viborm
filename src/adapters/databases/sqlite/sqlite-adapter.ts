@@ -583,16 +583,55 @@ function sqliteJsonEquals(left: Sql, right: Sql): Sql {
   return sql`(CASE WHEN ${left} IS NULL OR ${right} IS NULL THEN NULL ELSE NOT EXISTS (${nodes(left)} EXCEPT ${nodes(right)}) AND NOT EXISTS (${nodes(right)} EXCEPT ${nodes(left)}) END)`;
 }
 
+const SQLITE_JSON_OBJECT_CHUNK = 50;
+const SQLITE_JSON_SET_CHUNK = 49;
+const SQLITE_JSON_ARRAY_CHUNK = 100;
+const SQLITE_JSON_INSERT_CHUNK = 49;
+
 const sqliteJsonObject = (pairs: [string, Sql][]): Sql => {
   if (pairs.length === 0) return sql.raw("json_object()");
-  const args = pairs.flatMap(([key, value]) => [sql`${key}`, value]);
-  return sql`json_object(${sql.join(args, ", ")})`;
+  const first =
+    pairs.length <= SQLITE_JSON_OBJECT_CHUNK
+      ? pairs
+      : pairs.slice(0, SQLITE_JSON_OBJECT_CHUNK);
+  let expr = sql`json_object(${sql.join(
+    first.flatMap(([key, value]) => [sql`${key}`, value]),
+    ", "
+  )})`;
+  for (
+    let i = SQLITE_JSON_OBJECT_CHUNK;
+    i < pairs.length;
+    i += SQLITE_JSON_SET_CHUNK
+  ) {
+    const chunk = pairs.slice(i, i + SQLITE_JSON_SET_CHUNK);
+    const args = chunk.flatMap(([key, value]) => [
+      sql`${`$.${JSON.stringify(key)}`}`,
+      value,
+    ]);
+    expr = sql`json_set(${expr}, ${sql.join(args, ", ")})`;
+  }
+  return expr;
 };
 
-const sqliteJsonArray = (items: Sql[]): Sql =>
-  items.length === 0
-    ? sql.raw("json_array()")
-    : sql`json_array(${sql.join(items, ", ")})`;
+const sqliteJsonArray = (items: Sql[]): Sql => {
+  if (items.length === 0) return sql.raw("json_array()");
+  if (items.length <= SQLITE_JSON_ARRAY_CHUNK)
+    return sql`json_array(${sql.join(items, ", ")})`;
+  let expr = sql`json_array(${sql.join(
+    items.slice(0, SQLITE_JSON_ARRAY_CHUNK),
+    ", "
+  )})`;
+  for (
+    let i = SQLITE_JSON_ARRAY_CHUNK;
+    i < items.length;
+    i += SQLITE_JSON_INSERT_CHUNK
+  ) {
+    const chunk = items.slice(i, i + SQLITE_JSON_INSERT_CHUNK);
+    const args = chunk.flatMap((value) => [sql.raw("'$[#]'"), value]);
+    expr = sql`json_insert(${expr}, ${sql.join(args, ", ")})`;
+  }
+  return expr;
+};
 
 const SQLITE_JSON = {
   equals: sqliteJsonEquals,

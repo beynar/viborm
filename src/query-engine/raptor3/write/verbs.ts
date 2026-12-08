@@ -1094,9 +1094,9 @@ export class Verbs {
     const again = (rows: Row[], verb: "createMany" | "updateMany") => {
       const returned: Input[] = [];
       if (projection && rows.length > 0)
-        this.#store.sr(model, rows, projection, verb, (read) =>
-          returned.push(...read)
-        );
+        this.#store.sr(model, rows, projection, verb, (read) => {
+          for (const item of read) returned.push(item);
+        });
       return () =>
         projection
           ? decoded(returned)

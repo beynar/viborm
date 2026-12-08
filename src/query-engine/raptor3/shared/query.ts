@@ -8,6 +8,7 @@ import type {
   EngineFacts,
   VectorSearchPlan,
 } from "@adapters/database-adapter";
+import { readArrayLiteralText } from "@adapters/shared/array-literal";
 import type { DriverResultParser } from "@drivers/exports";
 import type { Dialect } from "@drivers/types";
 import {
@@ -60,6 +61,7 @@ import {
   DEFAULT_MAX_OCCURRENCES,
   type NormalizedRecurrence,
 } from "@validation/relations/recurrence";
+import { isUint8Array } from "@validation/value-guards";
 import type { Operation } from "../../types";
 import {
   type DecimalDescriptor,
@@ -3914,9 +3916,9 @@ const decodePeriod: Reader = (value) => {
   return `${year < 0 ? "-" : ""}${String(Math.abs(year)).padStart(4, "0")}${match[2]}`;
 };
 const TIME_TEXT =
-  /^(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-](\d{2})(?::?(\d{2}))?)?$/;
-const TIME_ZONE_SUFFIX = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/;
-const TRAILING_FRACTION_ZEROS = /\.?0+$/;
+  /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:(Z)|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)?$/;
+const TRAILING_FRACTION_ZEROS = /0+$/;
+const SECONDS_PER_DAY = 86_400;
 
 function decodeString(value: unknown): unknown {
   if (typeof value === "string") return value;
@@ -4011,25 +4013,42 @@ function sumParts(value: unknown, type: string): [unknown, unknown] {
 function decodeTime(value: unknown): string {
   if (typeof value !== "string") refuseResult("time", "invalid time");
   const match = TIME_TEXT.exec(value);
-  if (
-    !(
-      match &&
-      isDateTimeClock(Number(match[1]), Number(match[2]), Number(match[3]))
-    )
-  )
+  if (!match) refuseResult("time", "invalid time");
+  let hour = Number(match[1]);
+  let minute = Number(match[2]);
+  let second = Number(match[3]);
+  if (!isDateTimeClock(hour, minute, second))
     refuseResult("time", "invalid time");
-  if (Number(match[4] ?? 0) > 23 || Number(match[5] ?? 0) > 59)
-    refuseResult("time", "invalid timezone");
-  let time = value.replace(TIME_ZONE_SUFFIX, "");
-  if (time.includes(".")) time = time.replace(TRAILING_FRACTION_ZEROS, "");
-  const fraction = time.split(".")[1];
-  if (fraction && fraction.length > 3)
-    refuseResult("time", "precision exceeds ms");
-  return time;
+  const fraction = match[4]
+    ? match[4].replace(TRAILING_FRACTION_ZEROS, "")
+    : "";
+  if (fraction.length > 3) refuseResult("time", "precision exceeds ms");
+  if (match[6]) {
+    const offsetHour = Number(match[7]);
+    const offsetMinute = Number(match[8] ?? 0);
+    const offsetSecond = Number(match[9] ?? 0);
+    if (offsetHour > 23 || offsetMinute > 59 || offsetSecond > 59)
+      refuseResult("time", "invalid timezone");
+    const offsetSeconds = offsetHour * 3600 + offsetMinute * 60 + offsetSecond;
+    if (offsetSeconds !== 0) {
+      const signed = match[6] === "-" ? -offsetSeconds : offsetSeconds;
+      const utc =
+        (((hour * 3600 + minute * 60 + second - signed) % SECONDS_PER_DAY) +
+          SECONDS_PER_DAY) %
+        SECONDS_PER_DAY;
+      hour = Math.floor(utc / 3600);
+      minute = Math.floor((utc % 3600) / 60);
+      second = utc % 60;
+      const clock = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}`;
+      return fraction ? `${clock}.${fraction}` : clock;
+    }
+  }
+  const clock = `${match[1]}:${match[2]}:${match[3]}`;
+  return fraction ? `${clock}.${fraction}` : clock;
 }
 
 function decodeBlob(value: unknown): Uint8Array {
-  if (value instanceof Uint8Array) {
+  if (isUint8Array(value)) {
     const out = new Uint8Array(value.byteLength);
     out.set(value);
     return out;
@@ -4047,32 +4066,7 @@ const SCALAR_DECODERS: Record<string, Reader> = {
 };
 
 function providerArrayMembers(text: string): unknown[] {
-  if (!(text.startsWith("{") && text.endsWith("}")))
-    refuseResult("enum", "not an array");
-  const body = text.slice(1, -1);
-  if (body.length === 0) return [];
-  const members: unknown[] = [];
-  let index = 0;
-  while (index <= body.length) {
-    if (body[index] === '"') {
-      let member = "";
-      index += 1;
-      while (index < body.length && body[index] !== '"') {
-        member += body[index] === "\\" ? body[++index] : body[index];
-        index += 1;
-      }
-      members.push(member);
-      index += 2;
-      continue;
-    }
-    const next = body.indexOf(",", index);
-    const end = next === -1 ? body.length : next;
-    const member = body.slice(index, end);
-    members.push(member === "NULL" ? null : member);
-    index = end + 1;
-    if (next === -1) break;
-  }
-  return members;
+  return readArrayLiteralText(text) ?? refuseResult("enum", "not an array");
 }
 
 function allIdentityIndicesSafe(len: number): boolean {

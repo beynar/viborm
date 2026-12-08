@@ -122,6 +122,39 @@ export function refuseEmptyDatabaseUrl(
   );
 }
 
+const EMPTY_HOST_DSN = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]*@)(\/|\?|#|$)/i;
+const EMPTY_HOST_SENTINEL = "viborm-empty-host.invalid";
+
+/**
+ * Parse a database URL, tolerating empty-host forms with userinfo
+ * (`postgres://user@/db`, `mysql://user@/db`) that WHATWG `new URL` rejects.
+ */
+export function parseDatabaseUrl(raw: string):
+  | {
+      readonly url: URL;
+      readonly emptyHost: boolean;
+      readonly format: () => string;
+    }
+  | undefined {
+  try {
+    const url = new URL(raw);
+    return { url, emptyHost: url.hostname === "", format: () => url.href };
+  } catch {
+    const patched = raw.replace(EMPTY_HOST_DSN, `$1${EMPTY_HOST_SENTINEL}$2`);
+    if (patched === raw) return undefined;
+    try {
+      const url = new URL(patched);
+      return {
+        url,
+        emptyHost: true,
+        format: () => url.href.replace(`@${EMPTY_HOST_SENTINEL}`, "@"),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 /**
  * libpq's `sslrootcert=system`, in the URLs PlanetScale and Neon hand out,
  * means TLS verified against the platform's trust store, as
@@ -130,16 +163,12 @@ export function refuseEmptyDatabaseUrl(
  * `sslmode`.
  */
 export function systemRootAsVerifyFull(connectionString: string): string {
-  let url: URL;
-  try {
-    url = new URL(connectionString);
-  } catch {
+  const parsed = parseDatabaseUrl(connectionString);
+  if (!parsed || parsed.url.searchParams.get("sslrootcert") !== "system")
     return connectionString;
-  }
-  if (url.searchParams.get("sslrootcert") !== "system") return connectionString;
-  url.searchParams.delete("sslrootcert");
-  url.searchParams.set("sslmode", "verify-full");
-  return url.href;
+  parsed.url.searchParams.delete("sslrootcert");
+  parsed.url.searchParams.set("sslmode", "verify-full");
+  return parsed.format();
 }
 
 /**
