@@ -5,6 +5,33 @@ Versioning.
 
 ## Unreleased
 
+## 1.19.1 — 2026-12-09
+
+Patch release fixing four edge-case bugs uncovered by the new property-based
+and cross-database differential oracle suite (PostgreSQL 16, MySQL 8.4,
+SQLite, and PgBouncer).
+
+### Fixed
+
+- **PostgreSQL eastern-timezone year-10000 timestamp carryover.** Accepted
+  valid wall-clock year `10000` carryover in `datetime-physical-codec` when
+  formatting near-upper-bound UTC instants (`9999-12-31T23:59:59Z`) in
+  positive-offset PostgreSQL timezones.
+- **`viborm/ordering` moves involving `NULL` `within` groups.** Fixed SQL
+  three-valued membership comparisons so moving a row between a `NULL`
+  `within` list and a non-`NULL` target list (and vice versa) resolves list
+  membership accurately instead of dropping the predicate under `col != NULL`.
+- **SQLite introspected index ordering stability.** Ordered introspected
+  SQLite indexes deterministically by name rather than `pragma_index_list`'s
+  LIFO `seq` order, eliminating alternating index-order drift across repeated
+  `pull -> push -> pull` roundtrips.
+- **Composite-PK generated M:N junction introspection.** Recognized
+  VibORM-generated many-to-many junction tables referencing models with
+  composite primary keys (`${token}_1 .. ${token}_n`) in
+  `introspect/translate`, preventing false `push refuses this table` drift on
+  PostgreSQL while preserving fallback handling for custom legacy junction
+  tables.
+
 ## 1.19.0 — 2026-12-08
 
 Minor hardening release resolving 37 cross-ORM reliability, security, migration,
