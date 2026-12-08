@@ -430,6 +430,39 @@ describe("introspectSchema on SQLite", () => {
     );
   });
 
+  it("introspects multiple indexes in deterministic name order across push/pull roundtrips", async () => {
+    const db1 = new Database(":memory:");
+    db1.pragma("foreign_keys = ON");
+    db1.exec(
+      "CREATE TABLE item (id TEXT PRIMARY KEY, alpha TEXT NOT NULL, beta TEXT NOT NULL)"
+    );
+    db1.exec("CREATE INDEX item_alpha_idx ON item (alpha)");
+    db1.exec("CREATE INDEX item_beta_idx ON item (beta)");
+    const d1 = new SQLite3Driver({ client: db1 });
+    const pull1 = await introspectSchema({ driver: d1 });
+
+    // Re-pushing the parsed document onto a fresh database must yield an
+    // identical canonical document instead of oscillating due to SQLite's
+    // LIFO `pragma_index_list.seq` order.
+    const d2 = new SQLite3Driver();
+    try {
+      const client2 = createClient({
+        schema: parseSchema(pull1.document, { validate: true }),
+        driver: d2,
+      });
+      await createMigrationClient(client2).push();
+      const pull2 = await introspectSchema({ driver: d2 });
+      expect(pull2.document).toEqual(pull1.document);
+      expect(pull1.document.models.item?.indexes?.map((i) => i.name)).toEqual([
+        "item_alpha_idx",
+        "item_beta_idx",
+      ]);
+    } finally {
+      await d1.disconnect();
+      await d2.disconnect();
+    }
+  });
+
   it("refuses, by name, a database it does not translate yet", async () => {
     await expect(
       introspectSchema({ url: "surrealdb://127.0.0.1:8000" })

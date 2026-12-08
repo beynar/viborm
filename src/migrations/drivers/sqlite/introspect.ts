@@ -600,8 +600,11 @@ export async function introspect(
       list.push(row);
     }
 
+    // Order by index name (matching PostgreSQL and MySQL) rather than `i.seq`,
+    // which SQLite assigns in reverse creation order (LIFO) and would otherwise
+    // oscillate index order across pull -> push -> pull roundtrips.
     const idxsResult = await executeRaw<SqliteIndex & { _tbl: string }>(
-      `SELECT m.name AS _tbl, i.seq, i.name, i."unique", i.origin, i.partial FROM sqlite_master m JOIN pragma_index_list(m.name) i ${detailScope.where} ORDER BY m.name, i.seq`,
+      `SELECT m.name AS _tbl, i.seq, i.name, i."unique", i.origin, i.partial FROM sqlite_master m JOIN pragma_index_list(m.name) i ${detailScope.where} ORDER BY m.name, i.name`,
       detailScope.params
     );
     let hasNonRawIndex = false;
