@@ -1,7 +1,8 @@
 import { s } from "@schema";
 import { parseSchema, serializeSchema } from "@schema/json";
-import { getModelKeyCatalog } from "@schema/model/keys";
+import { getModelKeyCatalog, getRowKey } from "@schema/model/keys";
 import { validateSchema } from "@schema/validation";
+import { idDomainOf } from "@schema/validation/id-domains";
 import { uninheritedRelationMessage } from "@schema/validation/relation-resolution";
 import { resolveSchemaOrThrow } from "@schema/validation/validator";
 import { heldField, viewFacts } from "@schema/view/facts";
@@ -97,6 +98,20 @@ describe("model index, compound key, and rawIndex validation", () => {
     });
     const catalog = getModelKeyCatalog(twoIds);
     expect(catalog.addressableKeys.length).toBe(2);
+
+    // An empty compound .id([]) must never mask a scalar primary key or claim row identity
+    const emptyOverScalar = s.model({ id: s.int().id() }).id([] as never);
+    expect(getRowKey(emptyOverScalar)).toEqual({
+      kind: "primary",
+      fields: ["id"],
+    });
+    const emptyWithoutScalar = s.model({ a: s.string() }).id([] as never);
+    expect(getRowKey(emptyWithoutScalar)).toBeUndefined();
+
+    // Missing scalar field lookup returns undefined instead of throwing
+    expect(
+      idDomainOf(s.model({ id: s.string().id() }), "missing", undefined)
+    ).toBeUndefined();
   });
 
   it("validates vector index options exhaustively", () => {
