@@ -47,9 +47,6 @@ const refuseInvalidRankArm = (
   if (keys.length !== 1) {
     return "Each '_rank.by' arm must specify exactly one ordering criterion.";
   }
-  if (keys[0] === "_rank") {
-    return "'_rank' cannot be nested inside '_rank.by'.";
-  }
   return undefined;
 };
 

@@ -634,8 +634,8 @@ function sweep(
         if (dot(entry.s.n, u.n) < -TOLERANCE) break;
         entry = entry.n[0];
       }
-    } else if (event.s.e) {
-      const e = event.s.e;
+    } else {
+      const e = event.s.e!;
       leave(e);
       const found = meeting(e.p[0]?.s?.p, e.n[0]?.s?.p);
       if (found) return { m: found };

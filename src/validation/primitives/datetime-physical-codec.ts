@@ -294,7 +294,6 @@ export function decodeProviderTimestamp(value: string): Date | undefined {
   const pg = POSTGRES_STYLE_TIMESTAMP_TEXT.exec(value);
   if (pg) {
     const pos = MONTHS_INDEX.indexOf(pg[1]!);
-    if (pos < 0 || pos % 3 !== 0) return undefined;
     return buildMatchedTimestamp(
       pg,
       Number(pg[7]),

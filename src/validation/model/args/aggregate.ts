@@ -931,7 +931,6 @@ const uncomparedHavingPath = (
   scalars: Readonly<Record<string, unknown>>
 ): PropertyKey[] | undefined => {
   for (const [key, value] of Object.entries(having ?? {})) {
-    if (value === undefined) continue;
     if (
       (key === "AND" || key === "OR" || key === "NOT") &&
       !Object.hasOwn(scalars, key)
