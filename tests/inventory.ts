@@ -149,5 +149,33 @@ export function classifyTestFile(
     };
   }
 
+  if (
+    file.startsWith("tests/oracles/") ||
+    file.startsWith("tests/oracles-docker/")
+  ) {
+    const owningLayer: TestLayer = file.includes("migrations")
+      ? "migrations"
+      : file.includes("cache")
+        ? "cache"
+        : file.includes("permissions")
+          ? "permissions"
+          : file.includes("validation")
+            ? "validation"
+            : file.includes("transactions") || file.includes("concurrency")
+              ? "drivers"
+              : file.includes("query") || file.includes("differential")
+                ? "query-engine"
+                : "client";
+    return {
+      file,
+      owningLayer,
+      tier,
+      boundary: "provider",
+      requiredCapabilities: file.includes("validation")
+        ? []
+        : ["sql-execution"],
+    };
+  }
+
   return undefined;
 }
