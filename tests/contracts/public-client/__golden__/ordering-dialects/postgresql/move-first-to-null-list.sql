@@ -98,7 +98,7 @@ UPDATE "public"."card" SET "columnId" = NULL, "rank" = ((SELECT CASE WHEN length
         THEN CAST(substr(b.hi, 2, CAST(substr(b.hi, 1, 1) AS integer)) AS bigint)
         ELSE NULL
       END
-  END AS ih FROM (SELECT (NULL) AS lo, (SELECT MIN("n"."rank") FROM "public"."card" AS n WHERE "n"."columnId" IS NULL AND NOT COALESCE(("n"."id" = $15), 1 = 0) AND "n"."rank" ~ '^[0-9]{2,}$' AND 1 = 1) AS hi OFFSET 0) AS b OFFSET 0) AS c OFFSET 0) AS d) IS NOT NULL AND (NOT ("columnId" IS NULL)) THEN "rank" END)) RETURNING "id" AS "id", "columnId" AS "columnId", "rank" AS "rank", "title" AS "title";
+  END AS ih FROM (SELECT (NULL) AS lo, (SELECT MIN("n"."rank") FROM "public"."card" AS n WHERE "n"."columnId" IS NULL AND NOT COALESCE(("n"."id" = $15), 1 = 0) AND "n"."rank" ~ '^[0-9]{2,}$' AND 1 = 1) AS hi OFFSET 0) AS b OFFSET 0) AS c OFFSET 0) AS d) IS NOT NULL AND (NOT COALESCE(("columnId" IS NULL), 1 = 0)) THEN "rank" END)) RETURNING "id" AS "id", "columnId" AS "columnId", "rank" AS "rank", "title" AS "title";
 -- ["07","07","07","07","07","07","b","b","07","07","07","07","07","07","b"]
 
 UPDATE "public"."card" SET "rank" = ((SELECT CASE WHEN length(d.k) <= 64 AND (d.lo IS NULL OR d.lo < d.k) AND (d.hi IS NULL OR d.k < d.hi) THEN d.k END FROM (SELECT c.lo, c.hi, CASE

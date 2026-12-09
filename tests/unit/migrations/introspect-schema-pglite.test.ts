@@ -4,11 +4,23 @@
  */
 
 import { PGliteDriver } from "@drivers/pglite";
-import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
+import type { PGlite } from "@electric-sql/pglite";
+import {
+  closeTestPGlite,
+  openTestPGlite,
+} from "@tests/fixtures/pglite-lifecycle";
 import { postgresIntrospectionSuite } from "./_introspect-postgres-suite";
+
+let current: PGlite | undefined;
 
 postgresIntrospectionSuite({
   async fresh() {
-    return new PGliteDriver({ client: openTestPGlite() });
+    if (current !== undefined) {
+      const previous = current;
+      current = undefined;
+      await closeTestPGlite(previous);
+    }
+    current = openTestPGlite();
+    return new PGliteDriver({ client: current });
   },
 });

@@ -114,17 +114,18 @@ export function decodePhysicalDateTime(
   return new Date(epochMilliseconds);
 }
 
+const YEAR_OPT = "(\\d{4}|10000)";
 const TZ_OPT =
   "(?: ?(?:Z|UTC|GMT)| ?([+-])(\\d{2})(?::?(\\d{2}))?(?::?(\\d{2}))?)?(?: (BC))?$";
 const HMS_OPT = "(\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,6}))?";
 const TIMESTAMP_TEXT = new RegExp(
-  `^(\\d{4})-(\\d{2})-(\\d{2})[T ]${HMS_OPT}${TZ_OPT}`
+  `^${YEAR_OPT}-(\\d{2})-(\\d{2})[T ]${HMS_OPT}${TZ_OPT}`
 );
 const GERMAN_TIMESTAMP_TEXT = new RegExp(
-  `^(\\d{2})\\.(\\d{2})\\.(\\d{4}) ${HMS_OPT}${TZ_OPT}`
+  `^(\\d{2})\\.(\\d{2})\\.${YEAR_OPT} ${HMS_OPT}${TZ_OPT}`
 );
 const POSTGRES_STYLE_TIMESTAMP_TEXT = new RegExp(
-  `^(?:[A-Z][a-z]{2} )?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\\d{2}) ${HMS_OPT} (\\d{4})${TZ_OPT}`
+  `^(?:[A-Z][a-z]{2} )?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\\d{2}) ${HMS_OPT} ${YEAR_OPT}${TZ_OPT}`
 );
 const MONTHS_INDEX = "JanFebMarAprMayJunJulAugSepOctNovDec";
 

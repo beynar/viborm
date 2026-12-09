@@ -293,6 +293,8 @@ export const EXTENDED_LOCAL_TESTS = Object.freeze(
       (file) =>
         !(
           file.endsWith(".core.test.ts") ||
+          file.startsWith("tests/oracles/") ||
+          file.startsWith("tests/oracles-docker/") ||
           file.startsWith("tests/package/") ||
           file.startsWith("tests/providers/") ||
           // Review- and unit-owned scratch suites under a milestone's
@@ -306,6 +308,22 @@ export const EXTENDED_LOCAL_TESTS = Object.freeze(
           file.startsWith("tests/raptor3/g4/review/") ||
           extendedLocalExclusions.has(file)
         )
+    )
+    .sort()
+);
+
+/**
+ * Property-based oracle suites (`@tanstack/oracles`). Kept in their own
+ * `oracles` project rather than `extended-local` so PGlite-backed oracles
+ * never pack into imported-PGlite shards and PR runs pin `ORACLE_SEED` for
+ * determinism while local `pnpm test:oracles` remains free to explore random
+ * seeds.
+ */
+export const ORACLE_TESTS = Object.freeze(
+  testFiles(testsRoot)
+    .filter(
+      (file) =>
+        file.startsWith("tests/oracles/") && file.endsWith(".oracle.test.ts")
     )
     .sort()
 );
@@ -462,7 +480,7 @@ export const EXTENDED_LOCAL_SHARED_FAMILY_SHARDS = Object.freeze(
 // `new PGliteDriver({ client })` borrows a database - it builds nothing. Only a
 // driver constructed with NO client creates an instance of its own.
 const OWN_INSTANCE =
-  /new PGlite\(|open(?:Borrowed|Test)PGlite|new \w*PGliteDriver\(\s*\)/;
+  /new PGlite\(|open(?:Borrowed|Test)PGlite|new \w*PGliteDriver\(\s*(?:\)|\{\s*dataDir\b)/;
 
 // The shared fixture builds the worker's ONE instance. Reaching it is what makes
 // a suite cheap, so it must not count as building an instance of one's own.
@@ -595,6 +613,13 @@ function providerTestFiles(directory, prefix) {
 export const PGLITE_PROVIDER_TESTS = providerTestFiles("local", "pglite");
 export const SQLITE3_PROVIDER_TESTS = providerTestFiles("local", "sqlite3");
 export const LIBSQL_PROVIDER_TESTS = providerTestFiles("local", "libsql");
+
+export const ORACLE_PGLITE_TESTS = Object.freeze(
+  ORACLE_TESTS.filter((file) => bootsLivePGlite(file))
+);
+export const ORACLE_ORDINARY_TESTS = Object.freeze(
+  ORACLE_TESTS.filter((file) => !bootsLivePGlite(file))
+);
 
 export const CI_LOCAL_SERIAL_STAGE_LABEL =
   "Raptor 3 fixed contracts, harness falsifiers and candidate comparison";

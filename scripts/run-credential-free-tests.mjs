@@ -16,6 +16,8 @@ import {
   EXTENDED_LOCAL_TEST_SHARDS,
   EXTENDED_LOCAL_TESTS,
   LIBSQL_PROVIDER_TESTS,
+  ORACLE_ORDINARY_TESTS,
+  ORACLE_PGLITE_TESTS,
   PGLITE_PROVIDER_TESTS,
   RAPTOR3_DETERMINISTIC_REMAINDER_TESTS,
   RAPTOR3_FIXED_LOCAL_TESTS,
@@ -229,6 +231,28 @@ const stages = [
   ...EXTENDED_LOCAL_PGLITE_TESTS.map((file) =>
     livePgliteProviderStage(file, "extended-local")
   ),
+  // Property-based oracle suites (`@tanstack/oracles`). Pin `ORACLE_SEED`
+  // unless the caller supplied one so credential-free PR runs are strictly
+  // deterministic; passing `ORACLE_SEED=random` unsets it so nightly fuzzing
+  // explores independent fresh seeds per property while keeping the launcher's
+  // RSS/wall bounds.
+  ...(() => {
+    const { ORACLE_SEED: requestedSeed, ...baseEnv } = process.env;
+    const oracleEnv =
+      requestedSeed === "random"
+        ? baseEnv
+        : { ...baseEnv, ORACLE_SEED: requestedSeed ?? "20261208" };
+    return [
+      ...ORACLE_ORDINARY_TESTS.map((file) => ({
+        ...vitestStage(`oracles: ${file}`, 300_000, "oracles", [file]),
+        env: oracleEnv,
+      })),
+      ...ORACLE_PGLITE_TESTS.map((file) => ({
+        ...livePgliteProviderStage(file, "oracles"),
+        env: oracleEnv,
+      })),
+    ];
+  })(),
   ...PGLITE_PROVIDER_TESTS.map((file) => livePgliteProviderStage(file)),
   ...SQLITE3_PROVIDER_TESTS.map((file) =>
     vitestStage(`provider-sqlite3: ${file}`, 300_000, "provider-sqlite3", [

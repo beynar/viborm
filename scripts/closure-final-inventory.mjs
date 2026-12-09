@@ -58,6 +58,7 @@ export const MANIFEST_MODULES = [
  * credential-free half `pnpm test:all` owns.
  */
 const CREDENTIAL_ENVIRONMENT = {
+  "oracles-docker": "PG_TEST_CONNECTION_STRING + MYSQL_TEST_CONNECTION_STRING",
   "provider-mysql2": "MYSQL_TEST_CONNECTION_STRING",
   "provider-pg": "PG_TEST_CONNECTION_STRING",
   "provider-pgbouncer": "PGBOUNCER_TEST_CONNECTION_STRING",

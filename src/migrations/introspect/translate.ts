@@ -19,6 +19,11 @@ import {
   type ModelTargetDocument,
   type SchemaDocument,
 } from "../../schema/json/document";
+import {
+  expandJunctionFieldGroups,
+  getJunctionConstraintName,
+  JunctionPhysicalNameError,
+} from "../../schema/relation/helpers";
 import type { JunctionReferentialAction } from "../../schema/relation/types";
 import type { MigrationDriver } from "../drivers/base";
 import type {
@@ -122,14 +127,73 @@ type UpdateSpelling =
   | { onUpdate?: never; onUpdateSides: JunctionSidesDocument };
 
 /**
- * The generated junction a pure join table is, named by its two key columns,
- * or `undefined` when either key has an action a junction cannot declare.
+ * Extract the junction side token that expands to `fk.columns` against
+ * `targetPk` (inverse of `junctionFieldGroup` in `src/schema/relation/helpers.ts`):
+ * - arity 1: the column name itself (`[token]`),
+ * - arity > 1: positional `${token}_1 .. ${token}_n` aligned with `targetPk`.
+ */
+function junctionSideToken(
+  fk: ForeignKeyDef,
+  targetPk: readonly string[]
+): string | undefined {
+  if (fk.columns.length === 1) {
+    const column = fk.columns[0]!;
+    return isValidSchemaIdentifier(column) ? column : undefined;
+  }
+  if (fk.columns.length === 0 || fk.columns.length !== targetPk.length) {
+    return undefined;
+  }
+  const colByRef = new Map<string, string>();
+  for (let i = 0; i < fk.columns.length; i += 1) {
+    colByRef.set(fk.referencedColumns[i]!, fk.columns[i]!);
+  }
+  const firstCol = colByRef.get(targetPk[0]!);
+  if (!firstCol?.endsWith("_1")) return undefined;
+  const token = firstCol.slice(0, -2);
+  if (!(token && isValidSchemaIdentifier(token))) return undefined;
+  for (let i = 0; i < targetPk.length; i += 1) {
+    if (colByRef.get(targetPk[i]!) !== `${token}_${i + 1}`) {
+      return undefined;
+    }
+  }
+  return token;
+}
+
+/**
+ * The generated junction a pure join table is, named by its two side tokens,
+ * or `undefined` when either side cannot be expressed as a generated junction
+ * (non-matching composite column names, equal tokens, physical naming or
+ * case-folding collisions, or unsupported actions).
  */
 function generatedJunction(
   table: string,
+  firstModelName: string,
   first: ForeignKeyDef,
-  second: ForeignKeyDef
+  firstTargetPk: readonly string[],
+  secondModelName: string,
+  second: ForeignKeyDef,
+  secondTargetPk: readonly string[]
 ): JunctionDocument | undefined {
+  const source = junctionSideToken(first, firstTargetPk);
+  const target = junctionSideToken(second, secondTargetPk);
+  if (source === undefined || target === undefined || source === target) return;
+  try {
+    const groups = expandJunctionFieldGroups(
+      firstModelName,
+      secondModelName,
+      source,
+      target,
+      firstTargetPk,
+      secondTargetPk
+    );
+    getJunctionConstraintName(table, groups.source, "fkey");
+    getJunctionConstraintName(table, groups.target, "fkey");
+    getJunctionConstraintName(table, groups.source, "idx");
+    getJunctionConstraintName(table, groups.target, "idx");
+  } catch (error) {
+    if (error instanceof JunctionPhysicalNameError) return;
+    throw error;
+  }
   const deleteSource = junctionAction(first.onDelete);
   const deleteTarget = junctionAction(second.onDelete);
   const updateSource = junctionAction(first.onUpdate);
@@ -151,8 +215,8 @@ function generatedJunction(
       : { onUpdateSides: { source: updateSource, target: updateTarget } };
   return {
     table,
-    source: first.columns[0]!,
-    target: second.columns[0]!,
+    source,
+    target,
     ...deletes,
     ...updates,
   };
@@ -622,10 +686,15 @@ export function translateSnapshot(input: TranslateInput): Translation {
     const join = joinTables.get(owner);
     if (join) {
       const [first, second] = join;
-      const junction =
-        first.fk.columns.length === 1 && second.fk.columns.length === 1
-          ? generatedJunction(owner.table.name, first.fk, second.fk)
-          : undefined;
+      const junction = generatedJunction(
+        owner.table.name,
+        first.target.key,
+        first.fk,
+        first.target.table.primaryKey?.columns ?? [],
+        second.target.key,
+        second.fk,
+        second.target.table.primaryKey?.columns ?? []
+      );
       const asGenerated =
         !input.junctionModels.has(owner.table.name) && junction !== undefined;
       if (asGenerated) {
@@ -637,10 +706,14 @@ export function translateSnapshot(input: TranslateInput): Translation {
         const a = first.target;
         const b = second.target;
         const aName = a.members.claim(
-          relationNameFromColumn(second.fk.columns[0]!) ?? b.key
+          (second.fk.columns.length === 1
+            ? relationNameFromColumn(second.fk.columns[0]!)
+            : undefined) ?? b.key
         );
         const bName = b.members.claim(
-          relationNameFromColumn(first.fk.columns[0]!) ?? a.key
+          (first.fk.columns.length === 1
+            ? relationNameFromColumn(first.fk.columns[0]!)
+            : undefined) ?? a.key
         );
         a.fields[aName] = { type: "toMany", target: b.key, junction };
         b.fields[bName] = { type: "toMany", target: a.key };

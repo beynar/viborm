@@ -653,6 +653,170 @@ describe("relations", () => {
       target: "post_tag",
     });
   });
+
+  it("writes a composite-PK generated junction as a generated junction using its side token", () => {
+    const result = translate([
+      table("parent", [column("tenantId", "text"), column("code", "text")], {
+        pk: ["tenantId", "code"],
+      }),
+      table("tag", [column("id", "text")]),
+      table(
+        "parent_tag",
+        [
+          column("parent_1", "text"),
+          column("parent_2", "text"),
+          column("tagId", "text"),
+        ],
+        {
+          pk: ["parent_1", "parent_2", "tagId"],
+          fks: [
+            fk(
+              "parent_tag",
+              ["parent_1", "parent_2"],
+              "parent",
+              ["tenantId", "code"],
+              {
+                name: "parent_tag_parent_fkey",
+                onDelete: "cascade",
+                onUpdate: "cascade",
+              }
+            ),
+            fk("parent_tag", ["tagId"], "tag", ["id"], {
+              name: "parent_tag_tagId_fkey",
+              onDelete: "cascade",
+              onUpdate: "cascade",
+            }),
+          ],
+          indexes: [
+            {
+              name: "parent_tag_tagId_idx",
+              columns: ["tagId"],
+              unique: false,
+            },
+          ],
+        }
+      ),
+    ]);
+    expect(Object.keys(result.document.models)).toEqual(["parent", "tag"]);
+    expect(result.document.models.parent!.fields.tag).toEqual({
+      type: "toMany",
+      target: "tag",
+      junction: {
+        table: "parent_tag",
+        source: "parent",
+        target: "tagId",
+        onDelete: "cascade",
+        onUpdate: "cascade",
+      },
+    });
+    expect(result.document.models.tag!.fields.parent).toEqual({
+      type: "toMany",
+      target: "parent",
+    });
+    expect([...result.generatedJunctions]).toEqual(["parent_tag"]);
+  });
+
+  it("keeps a composite-PK join table with custom column names as a junction model", () => {
+    const result = translate([
+      table("parent", [column("tenantId", "text"), column("code", "text")], {
+        pk: ["tenantId", "code"],
+      }),
+      table("tag", [column("id", "text")]),
+      table(
+        "parent_tag",
+        [
+          column("tenant_ref", "text"),
+          column("code_ref", "text"),
+          column("tagId", "text"),
+        ],
+        {
+          pk: ["tenant_ref", "code_ref", "tagId"],
+          fks: [
+            fk(
+              "parent_tag",
+              ["tenant_ref", "code_ref"],
+              "parent",
+              ["tenantId", "code"],
+              { onDelete: "cascade" }
+            ),
+            fk("parent_tag", ["tagId"], "tag", ["id"], { onDelete: "cascade" }),
+          ],
+        }
+      ),
+    ]);
+    expect(Object.keys(result.document.models)).toContain("parent_tag");
+    expect([...result.generatedJunctions]).toEqual([]);
+  });
+
+  it("keeps a composite join table as a model when a synthesized constraint name exceeds 63 bytes", () => {
+    const longTable = "organization_project_membership_association_history";
+    const result = translate([
+      table(
+        "organization",
+        [column("tenant_id", "integer"), column("code", "integer")],
+        { pk: ["tenant_id", "code"] }
+      ),
+      table("project", [column("id", "integer")]),
+      table(
+        longTable,
+        [
+          column("organization_1", "integer"),
+          column("organization_2", "integer"),
+          column("projectId", "integer"),
+        ],
+        {
+          pk: ["organization_1", "organization_2", "projectId"],
+          fks: [
+            fk(
+              longTable,
+              ["organization_1", "organization_2"],
+              "organization",
+              ["tenant_id", "code"],
+              { name: "org_proj_org_fk", onDelete: "cascade" }
+            ),
+            fk(longTable, ["projectId"], "project", ["id"], {
+              name: "org_proj_proj_fk",
+              onDelete: "cascade",
+            }),
+          ],
+        }
+      ),
+    ]);
+    expect(Object.keys(result.document.models)).toContain(longTable);
+    expect([...result.generatedJunctions]).toEqual([]);
+  });
+
+  it("keeps a composite join table as a model when expanded columns collide after case folding", () => {
+    const result = translate([
+      table("left_item", [column("a", "integer"), column("b", "integer")], {
+        pk: ["a", "b"],
+      }),
+      table("right_item", [column("id", "integer")]),
+      table(
+        "item_link",
+        [
+          column("item_1", "integer"),
+          column("item_2", "integer"),
+          column("ITEM_1", "integer"),
+        ],
+        {
+          pk: ["item_1", "item_2", "ITEM_1"],
+          fks: [
+            fk("item_link", ["item_1", "item_2"], "left_item", ["a", "b"], {
+              name: "item_link_left_fk",
+              onDelete: "cascade",
+            }),
+            fk("item_link", ["ITEM_1"], "right_item", ["id"], {
+              name: "item_link_right_fk",
+              onDelete: "cascade",
+            }),
+          ],
+        }
+      ),
+    ]);
+    expect(Object.keys(result.document.models)).toContain("item_link");
+    expect([...result.generatedJunctions]).toEqual([]);
+  });
 });
 
 describe("enums", () => {

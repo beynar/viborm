@@ -186,4 +186,60 @@ describe("coverage low value", () => {
     ).resolves.toBeUndefined();
     expect(collectors).toEqual([undefined]);
   });
+
+  test("records synchronous start() throw before a later member reports failure", async () => {
+    const first = createSlot();
+    const second = createSlot();
+    const syncFirst = new Error("sync-first");
+    const syncSecond = new Error("sync-second");
+
+    await expect(
+      admitArrayQueries([first, second], (slot, child, control) => {
+        if (slot === first) throw syncFirst;
+        control.reportAdmissionFailure?.(syncSecond);
+        return child();
+      })
+    ).resolves.toEqual([syncFirst, syncSecond]);
+    await expect(first.child.promise).rejects.toBe(syncFirst);
+  });
+
+  test("waits for rejected member handlers to finish reporting failures in member order", async () => {
+    const first = createSlot();
+    const second = createSlot();
+    const triggerErr = new Error("trigger-err");
+    const lateErr = new Error("late-cleanup-err");
+
+    await expect(
+      admitArrayQueries([first, second], (slot, child, control) => {
+        if (slot === first) {
+          return child().catch(async () => {
+            await Promise.resolve();
+            control.reportAdmissionFailure?.(lateErr);
+          });
+        }
+        return Promise.reject(triggerErr);
+      })
+    ).resolves.toEqual([lateErr, triggerErr]);
+  });
+
+  test("deduplicates repeated failures both per slot and in the reported list", async () => {
+    const first = createSlot();
+    const second = createSlot();
+    const f1 = new Error("f1");
+    const f2 = new Error("f2");
+
+    await expect(
+      admitArrayQueries([first, second], (slot, child, control) => {
+        if (slot === first) {
+          control.reportAdmissionFailure?.(f1);
+          control.reportAdmissionFailure?.(f1);
+          control.reportAdmissionFailure?.(f2);
+          return Promise.reject(f1);
+        }
+        control.reportAdmissionFailure?.(f1);
+        return child();
+      })
+    ).resolves.toEqual([f1, f2]);
+    expect(first.admissionFailures).toEqual([f1, f2]);
+  });
 });
