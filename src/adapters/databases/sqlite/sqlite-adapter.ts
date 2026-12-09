@@ -990,7 +990,7 @@ let creatingCanonicalSqlite = false;
 /** Check an own data property without invoking getters on accessor overrides. */
 function ownDataEquals(obj: object, key: string, expected: unknown): boolean {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
-  if (desc === undefined) return expected === undefined && !(key in obj);
+  if (desc === undefined) return false;
   return "value" in desc && desc.value === expected;
 }
 

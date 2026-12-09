@@ -420,7 +420,7 @@ function mysqlBooleanQuery(
     const inner = trimmed.replace(/"/g, " ").trim();
     return inner.length === 0 ? undefined : `"${inner}"`;
   }
-  const rawTokens = trimmed.match(/-?"[^"]*"|\S+/g) ?? [];
+  const rawTokens = trimmed.match(/-?"[^"]*"|\S+/g)!;
   const out: string[] = [];
   for (let i = 0; i < rawTokens.length; i++) {
     const tok = rawTokens[i]!;
@@ -440,7 +440,7 @@ function mysqlBooleanQuery(
     const term = mysqlBooleanTerm(body);
     if (term.length > 0) {
       for (const word of term.split(WHITESPACE_SPLIT)) {
-        if (word.length > 0) out.push(`${prefix}${word}`);
+        out.push(`${prefix}${word}`);
       }
     }
   }

@@ -44,7 +44,7 @@ export function buildTinQuery(query: string, mode: FulltextSearchMode): string {
   // mode === "websearch"
   const out: string[] = [];
   const tokenRe = /(-?"[^"]*"|\S+)/g;
-  const rawTokens = trimmed.match(tokenRe) ?? [];
+  const rawTokens = trimmed.match(tokenRe)!;
   for (let i = 0; i < rawTokens.length; i++) {
     const tok = rawTokens[i]!;
     if (tok === "OR") {
