@@ -18,7 +18,12 @@ vi.mock("node:child_process", () => ({
   spawn: (command: string, args: string[]) => {
     spawned.calls.push([command, args]);
     if (spawned.fail) throw new Error("no spawn");
-    return { on: () => undefined, unref: () => undefined };
+    return {
+      on: (_event: string, cb: () => void) => {
+        cb();
+      },
+      unref: () => undefined,
+    };
   },
 }));
 
@@ -317,6 +322,117 @@ export default { client };
     };
     expect(queried).toMatchObject({ result: 0 });
     expect(queried.statements[0]?.sql).toMatch(SELECT_COUNT);
+
+    // Failing query through fallback trace records the exception on the span.
+    const failing = await fetch(`${url}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "note",
+        operation: "findMany",
+        args: { where: { nonexistentField: 1 } },
+      }),
+    });
+    expect(failing.status).toBe(400);
+
+    // Fallback trace also handles statements with omitted params and operations without model/operation origin.
+    const rawViborm = Reflect.get(globalThis, "__studioViborm") as {
+      extension: unknown;
+      unit: unknown;
+      text: unknown;
+      parameters: unknown;
+      origin: unknown;
+      failure: unknown;
+    };
+    Reflect.set(globalThis, "__studioViborm", {
+      ...rawViborm,
+      origin: () => ({}),
+      parameters: () => undefined,
+    });
+    const noOrigin = await fetch(`${url}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "note", operation: "count", args: {} }),
+    });
+    expect(noOrigin.status).toBe(200);
+
+    // Non-instrumentation $extends errors are rethrown rather than swallowed.
+    Reflect.set(globalThis, "__studioInstrumentation", {
+      instrumentation: () => {
+        throw new Error("unrelated extension failure");
+      },
+    });
+    const unexpected = await fetch(`${url}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "note", operation: "count", args: {} }),
+    });
+    expect(unexpected.status).toBe(500);
+
+    stop();
+    await running;
+  });
+
+  test("counts singular and plural database views and ignores disconnect errors on reload", async () => {
+    const writeConfig = () =>
+      writeFileSync(
+        join(project.dir, "viborm.config.ts"),
+        `import { createClient } from ${JSON.stringify(SQLITE3)};
+import { schema } from "./schema";
+export const client = (() => {
+  const inner = createClient({ schema, dataDir: ":memory:" });
+  return new Proxy(inner, {
+    get(target, prop, receiver) {
+      if (prop === "$disconnect") {
+        return async () => {
+          await target.$disconnect();
+          if (!Reflect.get(globalThis, "__studioDisconnectRejected")) {
+            Reflect.set(globalThis, "__studioDisconnectRejected", true);
+            throw new Error("disconnect boom");
+          }
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+})();
+export default { client };
+`
+      );
+    writeFileSync(
+      join(project.dir, "schema.ts"),
+      `import { s } from ${JSON.stringify(SCHEMA)};
+export const note = s.model({ id: s.int().id(), text: s.string() });
+export const noteView = s.view(() => note, { select: { id: true } });
+export const schema = { note, noteView };
+`
+    );
+    writeConfig();
+    Reflect.deleteProperty(globalThis, "__studioDisconnectRejected");
+    const running = runStudio(options({ watch: true }));
+    const url = await serving();
+    expect(printed()).toContain("1 models, 1 view");
+
+    const events = await fetch(`${url}/api/events`);
+    const reader = events.body!.getReader();
+    const decoder = new TextDecoder();
+    let received = "";
+    writeFileSync(
+      join(project.dir, "schema.ts"),
+      `import { s } from ${JSON.stringify(SCHEMA)};
+export const note = s.model({ id: s.int().id(), text: s.string() });
+export const noteViewA = s.view(() => note, { select: { id: true } });
+export const noteViewB = s.view(() => note, { select: { id: true, text: true } });
+export const schema = { note, noteViewA, noteViewB };
+`
+    );
+    writeConfig();
+    while (!received.includes("event: schema")) {
+      const { value } = await reader.read();
+      received += decoder.decode(value);
+    }
+    expect(printed()).toContain("1 models, 2 views");
+    await reader.cancel();
     stop();
     await running;
   });

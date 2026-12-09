@@ -98,6 +98,21 @@ describe("loading the config", () => {
     expect(loaded.files).toEqual([config]);
     await fresh.config.client.$disconnect();
   });
+
+  test("loadProject excludes files imported from node_modules", async () => {
+    mkdirSync(join(project.dir, "node_modules", "dep-mod"), {
+      recursive: true,
+    });
+    const depFile = join(project.dir, "node_modules", "dep-mod", "index.ts");
+    writeFileSync(depFile, "export const depTag = 'x';\n");
+    const baseConfig = writeConfigFixture(project, { dialect: "sqlite3" });
+    const source = `import { depTag } from "./node_modules/dep-mod/index.ts";\nvoid depTag;\n`;
+    const { readFileSync } = await import("node:fs");
+    writeFileSync(baseConfig, source + readFileSync(baseConfig, "utf8"));
+    const loaded = await loadProject(baseConfig);
+    expect(loaded.files).not.toContain(depFile);
+    await loaded.config.client.$disconnect();
+  });
 });
 
 describe("the project's own modules", () => {

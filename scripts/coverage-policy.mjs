@@ -161,6 +161,7 @@ const definitions = [
       "tests/contracts/public-client/cli/check.test.ts",
       "tests/contracts/public-client/cli/index.test.ts",
       "tests/contracts/public-client/cli/migrate.test.ts",
+      "tests/contracts/public-client/cli/pull.test.ts",
       "tests/contracts/public-client/cli/push.test.ts",
       "tests/contracts/public-client/cli/utils.test.ts",
     ],

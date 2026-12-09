@@ -100,8 +100,7 @@ function declaredDomainOf(
   model: Model<any>,
   field: string
 ): IdDomain | undefined {
-  const scalar = stateOf(model).scalars[field];
-  return scalar ? idDomainOfState(stateOf(scalar)) : undefined;
+  return idDomainOfState(stateOf(stateOf(model).scalars[field]!));
 }
 
 function nameOf(ctx: ValidationContext | undefined, model: Model<any>): string {

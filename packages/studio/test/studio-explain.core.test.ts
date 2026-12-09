@@ -416,6 +416,23 @@ test("SQLite: the plan, the statement's own time, the catalog by pragma", async 
   });
   expect(explained!.plan!.raw.split("\n")[0]).toMatch(TAB_SEPARATED);
   expect(explained!.plan).not.toHaveProperty("advice");
+  // Composite primary key sorting in sqliteCatalog
+  const composite = client([
+    ["EXPLAIN QUERY PLAN", () => JSON.parse(fixture("sqlite-group.json"))],
+    [
+      "PRAGMA table_info",
+      () => [
+        { name: "b", pk: 2, type: "TEXT" },
+        { name: "a", pk: 1, type: "TEXT" },
+      ],
+    ],
+    ["PRAGMA index_list", () => []],
+    ["SELECT count", () => [{ rows: 5 }]],
+  ]);
+  const [compositeExplained] = await explainStatements(composite, "sqlite", [
+    { sql },
+  ]);
+  expect(compositeExplained!.plan?.columns).toEqual({ orders: ["b", "a"] });
   // No time measured, a table with no count, no table read: what is known.
   const bare = client([
     [
@@ -438,4 +455,44 @@ test("SQLite: the plan, the statement's own time, the catalog by pragma", async 
     { sql: 'SELECT * FROM "t" AS "t"' },
   ]);
   expect(counted!.plan!.tableRows).toEqual({ t: 0 });
+});
+
+test("SurrealQL: dialect detection, lastStatement splitting, Estimate and Analyze plans", async () => {
+  expect(dialectOf("surrealql")).toBe("surrealql");
+  expect(dialectOf("SurrealDB")).toBe("surrealql");
+
+  const surreal = client([
+    [
+      "EXPLAIN",
+      () => [
+        {
+          operator: "TableScan",
+          attributes: { table: "t" },
+          metrics: { elapsed_ns: 1_000_000, output_rows: 2 },
+        },
+      ],
+    ],
+  ]);
+  const script =
+    "LET $a = 'a\\'b;c'; LET $b = (SELECT [1, {k: \"v;x\"}]); SELECT * FROM `t`;";
+  const [analyzed] = await explainStatements(
+    surreal,
+    "surrealql",
+    [{ sql: script, params: [1] }],
+    true
+  );
+  expect(analyzed!.plan?.analyzed).toBe(true);
+  expect(surreal.asked[0]!.sql).toContain("EXPLAIN ANALYZE FORMAT JSON");
+  expect(surreal.asked[0]!.sql).toContain("LET $a = 'a\\'b;c';");
+
+  const [estimated] = await explainStatements(
+    surreal,
+    "surrealql",
+    [{ sql: "SELECT * FROM t" }],
+    false
+  );
+  expect(estimated!.plan?.root.operation).toBe("TableScan");
+  expect(surreal.asked[1]!.sql).toContain(
+    "EXPLAIN FORMAT JSON SELECT * FROM t"
+  );
 });

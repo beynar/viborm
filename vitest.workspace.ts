@@ -165,6 +165,12 @@ export const projects: TestProjectConfiguration[] = [
         // The `checked` hydration branch and `resolveCheckedSchemaOrThrow`
         // (createClient({ skipSchemaValidation })) are owned by this contract.
         "tests/contracts/public-client/skip-schema-validation.core.test.ts",
+        // Views, auto-views, generated columns, search/vector indexes, and decimal provider limits.
+        "tests/contracts/public-client/schema-views.core.test.ts",
+        "tests/unit/migrations/auto-views.core.test.ts",
+        "tests/unit/migrations/generated-columns.core.test.ts",
+        "tests/unit/migrations/search-review-regressions.core.test.ts",
+        "tests/unit/migrations/decimal-provider-limits.core.test.ts",
       ],
     },
   },

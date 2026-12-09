@@ -23,24 +23,18 @@ export type Schema = Record<string, Model<any>>;
 
 export function hydrateSchemaNames(schema: Schema, checked = false): void {
   if (checked) {
-    for (const modelKey in schema) {
-      if (Object.hasOwn(schema, modelKey)) {
-        bindModelNames(modelKey, schema[modelKey]!);
-      }
+    for (const modelKey of Object.keys(schema)) {
+      bindModelNames(modelKey, schema[modelKey]!);
     }
     return;
   }
   const identityIssue = preflightModelRegistrationIdentityRecord(schema);
   if (identityIssue) throw new SchemaValidationError([identityIssue]);
-  for (const modelKey in schema) {
-    if (Object.hasOwn(schema, modelKey)) {
-      preflightModelIdentifiers(modelKey, schema[modelKey]!);
-    }
+  for (const modelKey of Object.keys(schema)) {
+    preflightModelIdentifiers(modelKey, schema[modelKey]!);
   }
-  for (const modelKey in schema) {
-    if (Object.hasOwn(schema, modelKey)) {
-      bindModelNames(modelKey, schema[modelKey]!);
-    }
+  for (const modelKey of Object.keys(schema)) {
+    bindModelNames(modelKey, schema[modelKey]!);
   }
 }
 
@@ -52,14 +46,11 @@ function preflightModelIdentifiers(modelKey: string, model: Model<any>): void {
     assertValidIdentifier("Mapped table", state.tableName, modelKey);
   }
   const shape = state.shape;
-  for (const fieldKey in shape) {
-    if (Object.hasOwn(shape, fieldKey)) {
-      assertValidIdentifier("Field", fieldKey, modelKey);
-    }
+  for (const fieldKey of Object.keys(shape)) {
+    assertValidIdentifier("Field", fieldKey, modelKey);
   }
   const scalars = state.scalars as Record<string, Scalar>;
-  for (const fieldKey in scalars) {
-    if (!Object.hasOwn(scalars, fieldKey)) continue;
+  for (const fieldKey of Object.keys(scalars)) {
     const col = stateOf(scalars[fieldKey]!).columnName;
     if (col !== undefined)
       assertValidIdentifier("Mapped column", col, modelKey);
@@ -96,10 +87,8 @@ function assertValidIdentifier(
 }
 
 export function isSchemaHydrated(schema: Schema): boolean {
-  for (const key in schema) {
-    if (Object.hasOwn(schema, key)) {
-      return schema[key]!["~"].names.ts !== undefined;
-    }
+  for (const key of Object.keys(schema)) {
+    return schema[key]!["~"].names.ts !== undefined;
   }
   return true;
 }

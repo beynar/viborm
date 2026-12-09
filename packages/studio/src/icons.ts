@@ -556,11 +556,11 @@ export const MODEL_ICONS: readonly ModelIcon[] = ICON_OPTIONS.map(
   ([icon]) => icon
 );
 
-/** Each word, then the icon it calls for: the first rule that names it. */
+/** Each word, then the icon it calls for (unique across ICON_RULES). */
 const BY_WORD = new Map<string, ModelIcon>();
 for (const [icon, words] of ICON_RULES) {
   for (const word of words.split("|")) {
-    if (!BY_WORD.has(word)) BY_WORD.set(word, icon);
+    BY_WORD.set(word, icon);
   }
 }
 
