@@ -624,6 +624,7 @@ test("write coverage admits the core and audited high-signal local contracts", (
     "coverage-raptor3",
     "coverage-raptor3-rest",
     "coverage-query-engine-extensions",
+    "coverage-query-engine-features",
   ]);
 });
 
