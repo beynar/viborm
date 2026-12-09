@@ -35,6 +35,7 @@ import {
   VibORMErrorCode,
   wrapError,
 } from "@errors";
+import { errorOrigin, recordErrorSuccessor } from "@errors/logged-errors";
 
 describe("public error helpers", () => {
   it("recognizes every exported class-specific guard", () => {
@@ -320,5 +321,19 @@ describe("concrete error contracts", () => {
       model: "page",
       operation: "create",
     });
+
+    const forbiddenWithReason = new ForbiddenError("page", "update", {
+      reason: "field secret is read-only",
+    });
+    expect(forbiddenWithReason.message).toBe(
+      "The update on page is not permitted: field secret is read-only"
+    );
+
+    const root = new Error("root");
+    const successor = new Error("wrapped");
+    recordErrorSuccessor(root, successor);
+    expect(errorOrigin(successor)).toBe(root);
+    expect(errorOrigin("non-object-error")).toBe("non-object-error");
+    expect(errorOrigin(null)).toBeNull();
   });
 });

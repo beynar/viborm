@@ -5,6 +5,7 @@
  * recursive read, a native batch) run on an in-memory SQLite database.
  */
 
+import { gatedDocument } from "@extensions/gates";
 import {
   arg,
   args,
@@ -765,5 +766,27 @@ describe("unit words", () => {
       member("$raw", "$executeRawUnsafe", []),
     ]);
     await base.$disconnect();
+  });
+
+  test("gatedDocument treats a hole in a members-encoded array as undefined rather than reading Array.prototype", () => {
+    const reader = gatedDocument(
+      {
+        compileReader: () => (v: unknown) => v,
+      } as never,
+      false,
+      {
+        kind: "object",
+        fields: {},
+        gates: ["g0"],
+        gated: { title: { gate: "g0", named: false } },
+      } as never,
+      ["title"],
+      [(v: unknown) => v],
+      undefined,
+      true
+    );
+    const sparse = new Array(2);
+    sparse[1] = true;
+    expect(reader(sparse)).toEqual({ title: undefined });
   });
 });

@@ -115,8 +115,7 @@ export function appendParts(
 function matchesMade(schema: Schema, known: Made): boolean {
   const { keys, models } = known;
   let count = 0;
-  for (const name in schema) {
-    if (!Object.hasOwn(schema, name)) continue;
+  for (const name of Object.keys(schema)) {
     if (
       count >= keys.length ||
       keys[count] !== name ||
@@ -143,8 +142,7 @@ export function shared<T>(
   if (known === undefined || !matchesMade(schema, known)) {
     const keys: string[] = [];
     const models: unknown[] = [];
-    for (const name in schema) {
-      if (!Object.hasOwn(schema, name)) continue;
+    for (const name of Object.keys(schema)) {
       keys.push(name);
       models.push(schema[name]);
     }

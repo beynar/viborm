@@ -9,6 +9,8 @@
 
 import { createClient } from "@drivers/sqlite3";
 import { ClientInitializationError, ForbiddenError } from "@errors";
+import "@migrations/dialects/sqlite";
+import { pushV1 } from "@migrations/push-v1";
 import { s } from "@schema";
 import { sql } from "@src/index";
 import { permissions } from "@src/permissions";
@@ -117,6 +119,56 @@ describe("what the policy does not judge", () => {
     ]);
     // A model the policy does not list is still refused.
     await expect(governed.member.findMany({})).rejects.toThrow(ForbiddenError);
+  });
+
+  test("where.search folds field read-gate predicates so hidden fields never leak via full-text search", async () => {
+    const article = s
+      .model({
+        id: s.string().id(),
+        title: s.string(),
+        secret: s.string(),
+        ownerId: s.string(),
+      })
+      .index(["title", "secret"], { type: "fulltext" })
+      .index(["secret"], { type: "fulltext" });
+    const base = createClient({
+      schema: { article },
+      dataDir: ":memory:",
+    }) as unknown as {
+      article: Delegate;
+      $extends(def: unknown): { $as(a: unknown): { article: Delegate } };
+      $disconnect(): Promise<void>;
+    };
+    opened.push(base as unknown as Loose);
+    await pushV1(base as never);
+    await base.article.create({
+      data: { id: "a1", title: "public", secret: "classified", ownerId: "u1" },
+    });
+    const governed = base.$extends(
+      permissions({
+        actor,
+        models: {
+          article: {
+            actions: { read: [], readSecret: ["read"] },
+            read: {},
+            readSecret: { ownerId: { actor: "userId" } },
+            fields: { secret: { read: "readSecret" } },
+          },
+        },
+      } as never)
+    );
+    expect(
+      (
+        await governed.$as({ userId: "u1" }).article.findMany({
+          where: { secret: { search: "classified" } },
+        })
+      ).map((r) => r.id)
+    ).toEqual(["a1"]);
+    expect(
+      await governed.$as({ userId: "u2" }).article.findMany({
+        where: { secret: { search: "classified" } },
+      })
+    ).toEqual([]);
   });
 
   test("a declaration the compiler refuses is refused where it is applied, not where it is written", async () => {

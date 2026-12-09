@@ -1,4 +1,8 @@
 import { empty, isSql, join, raw, Sql, sql } from "@src/index";
+import { derivedIdentifierName } from "@src/sql/derived-identifier";
+
+const DERIVED_ASCII_RE = /^[a-z_]+_[0-9a-f]{8}$/;
+const DERIVED_SUFFIX_RE = /_[0-9a-f]{8}$/;
 
 describe("SQL fragment contracts", () => {
   test("rejects malformed string and value cardinalities", () => {
@@ -139,6 +143,47 @@ describe("SQL fragment contracts", () => {
     }
 
     expect(isSql(new ProjectionTrapSql(["SELECT 1"], []))).toBe(true);
+  });
+
+  test("bounds derived identifiers to 63 UTF-8 bytes with a deterministic hash suffix", () => {
+    expect(derivedIdentifierName("short_index_name")).toBe("short_index_name");
+    const exact63 = "a".repeat(63);
+    expect(derivedIdentifierName(exact63)).toBe(exact63);
+
+    const longAscii =
+      "organization_project_membership_association_history_organization_fkey";
+    const bounded = derivedIdentifierName(longAscii);
+    expect(Buffer.byteLength(bounded, "utf8")).toBe(63);
+    expect(bounded).toMatch(DERIVED_ASCII_RE);
+    expect(derivedIdentifierName(longAscii)).toBe(bounded);
+
+    const longUtf8 = "é".repeat(40);
+    const boundedUtf8 = derivedIdentifierName(longUtf8);
+    expect(Buffer.byteLength(boundedUtf8, "utf8")).toBeLessThanOrEqual(63);
+    expect(boundedUtf8).toMatch(DERIVED_SUFFIX_RE);
+  });
+
+  test("splits runs around opaque fragments with peekRuns and traverses trees with each", () => {
+    const opaqueChild = sql`secret = ${"tok"}`;
+    const nested = sql`a = ${1} AND ${opaqueChild} AND ${sql`b = ${2}`}`;
+
+    const { runs, values } = Sql.peekRuns(
+      nested,
+      (fragment) => fragment === opaqueChild
+    );
+    expect(values).toEqual([1, "tok", 2]);
+    expect(
+      runs.some((run) => run.opaque && run.text.includes("secret = "))
+    ).toBe(true);
+    expect(runs.some((run) => !run.opaque && run.text.includes("a = "))).toBe(
+      true
+    );
+
+    const visited: Sql[] = [];
+    Sql.each(nested, (node) => visited.push(node));
+    expect(visited).toHaveLength(3);
+    expect(visited[0]).toBe(nested);
+    expect(visited).toContain(opaqueChild);
   });
 });
 

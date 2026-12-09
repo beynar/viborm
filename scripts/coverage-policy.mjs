@@ -118,12 +118,12 @@ const definitions = [
     id: "errors",
     label: "errors",
     target: 100,
-    // Branches re-measured under Vitest 4 (Arnaud, 2026-11-09): its V8
-    // remapping counts arms Vitest 3 did not (three implicit `if` arms with no
-    // source position, the absent `reason` of ForbiddenError's message), so
-    // the same tests measure 99.17. Floor: that number rounded down to the
-    // half-point; the other metrics hold 100.
-    metricTargets: { branches: 99 },
+    // Branches re-measured under Vitest 4 (Arnaud, 2026-11-09; updated
+    // 2026-12-09 after F-31 diagnostics): V8 remapping counts five implicit
+    // `if` arms with no source position (`undefined:NaN`), so 100% statements,
+    // functions, and lines measure 98.77% branches. Floor rounded down to the
+    // half-point; the other three metrics hold 100.
+    metricTargets: { branches: 98.5 },
     root: "src/errors/",
     files: new Set(["src/errors.ts"]),
     projects: ["coverage-errors"],
