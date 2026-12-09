@@ -356,8 +356,8 @@ describe("SnowflakeMigrationDriver unit contracts", () => {
     const writeMethods: (() => unknown)[] = [
       () => bare.generateAcquireLock(),
       () => bare.generateReleaseLock(),
-      () => bare.generateDropTableSQL("T"),
-      () => bare.generateDropEnumSQL("E"),
+      () => bare.generateDropTableSQL(),
+      () => bare.generateDropEnumSQL(),
       () => bare.generateCreateTable(),
       () => bare.generateDropTable(),
       () => bare.generateRenameTable(),
@@ -458,8 +458,8 @@ describe("SnowflakeMigrationDriver unit contracts", () => {
           {
             name: "old_view",
             sql: "SELECT 1",
-            materialized: false,
             hash: "0".repeat(40),
+            dependsOn: [],
           },
         ],
       },

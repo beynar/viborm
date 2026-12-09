@@ -1,4 +1,5 @@
 import { getAdapterInternals } from "@adapters/adapter-internals";
+import type { DatabaseAdapter } from "@adapters/database-adapter";
 import {
   normalizeSnowflakeTime,
   normalizeSnowflakeTimestamp,
@@ -118,13 +119,13 @@ describe("SnowflakeAdapter SQL contracts", () => {
     expect(render(adapter.aggregates.decimalAvg(col, dec))).toContain("MOD(");
 
     // GeoPoint
-    const geo = adapter.geoPoint;
+    const geo = (adapter as DatabaseAdapter).geoPoint!;
     expect(render(geo.value(col, val))).toBe('ST_MAKEPOINT("c", "v")');
     expect(render(geo.longitude(col))).toBe('ST_X("c")');
     expect(render(geo.latitude(col))).toBe('ST_Y("c")');
     expect(
       render(
-        geo.withinPolygon(col, {
+        geo.withinPolygon!(col, {
           outer: [
             { longitude: 0, latitude: 0 },
             { longitude: 1, latitude: 0 },
@@ -134,7 +135,7 @@ describe("SnowflakeAdapter SQL contracts", () => {
         })
       )
     ).toContain("ST_INTERSECTS");
-    expect(render(geo.distance(col, val))).toContain("ASIN(SQRT(");
+    expect(render(geo.distance!(col, val))).toContain("ASIN(SQRT(");
   });
 
   it("renders JSON, array, orderBy, relation, set, select, vector, join, and assertion SQL", () => {
@@ -267,7 +268,9 @@ describe("SnowflakeAdapter SQL contracts", () => {
     );
 
     const internals = getAdapterInternals(adapter);
-    expect(internals.constraints.primaryKey("orders").name).toBe("orders_pkey");
+    expect(internals.constraints.primaryKey("orders", ["id"]).name).toBe(
+      "orders_pkey"
+    );
     expect(
       render(
         internals.select({
@@ -291,16 +294,16 @@ describe("SnowflakeAdapter SQL contracts", () => {
     expect(() => adapter.cte.recursive("r", col, val)).toThrow(
       UnsupportedOperationError
     );
-    expect(() => adapter.mutations.returning([col])).toThrow(
+    expect(() => adapter.mutations.returning()).toThrow(
       FeatureNotSupportedError
     );
-    expect(() => adapter.mutations.onConflict([col])).toThrow(
+    expect(() => adapter.mutations.onConflict()).toThrow(
       FeatureNotSupportedError
     );
-    expect(() => adapter.mutations.onConflictUpdate([col], [val])).toThrow(
+    expect(() => adapter.mutations.onConflictUpdate()).toThrow(
       FeatureNotSupportedError
     );
-    expect(() => adapter.mutations.insertAbsent(col, [], [])).toThrow(
+    expect(() => adapter.mutations.insertAbsent()).toThrow(
       FeatureNotSupportedError
     );
     expect(() => adapter.mutations.skipDuplicates()).toThrow(
@@ -313,10 +316,10 @@ describe("SnowflakeAdapter SQL contracts", () => {
     expect(() => internals.batchRefs.cleanup("b")).toThrow(
       FeatureNotSupportedError
     );
-    expect(() => internals.batchRefs.store("b", 0, col)).toThrow(
+    expect(() => internals.batchRefs.store("b", "k0", col)).toThrow(
       FeatureNotSupportedError
     );
-    expect(() => internals.batchRefs.read("b", 0)).toThrow(
+    expect(() => internals.batchRefs.read("b", "k0")).toThrow(
       FeatureNotSupportedError
     );
 

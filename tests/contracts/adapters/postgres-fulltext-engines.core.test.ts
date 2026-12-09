@@ -29,6 +29,7 @@ const baseMigCtx = {
 
 const col = (fieldName: string, isPrecomputedTsvector = false) => ({
   fieldName,
+  columnName: fieldName,
   column: sql.raw(`"q0"."${fieldName}"`),
   isPrecomputedTsvector,
 });
@@ -95,7 +96,7 @@ describe("tsvectorFulltext engine", () => {
       language: "french",
     });
     expect(render(multiScore.expr)).toContain("ts_rank_cd");
-    expect(render(multiScore.match)).toContain("||");
+    expect(render(multiScore.match!)).toContain("||");
 
     // createIndex single text, single tsvector, multi mixed + where
     expect(engine.migration.createIndex(baseMigCtx)).toContain(
@@ -119,32 +120,32 @@ describe("tsvectorFulltext engine", () => {
 
     // introspectIndex: wrong method, missing def, no USING gin, unclosed parens
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "btree",
         indexDef: "CREATE INDEX i ON t (a)",
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "gin",
         indexDef: undefined,
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "gin",
         indexDef: "CREATE INDEX i ON t (a)",
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "gin",
         indexDef: "CREATE INDEX i ON t USING gin (unclosed",
@@ -152,8 +153,8 @@ describe("tsvectorFulltext engine", () => {
     ).toBeUndefined();
     // Balanced non-wrapping parens + single/double escaped quotes + 3-way nested concat + bare column
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "gin",
         indexDef:
@@ -162,8 +163,8 @@ describe("tsvectorFulltext engine", () => {
     ).toEqual({ columns: ['a"b', "body", "tsv"], language: "english" });
     // Multiple terms without outer parens wrapping whole: `(a) || (b)`
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "gin",
         indexDef:
@@ -172,8 +173,8 @@ describe("tsvectorFulltext engine", () => {
     ).toEqual({ columns: ["a", "b"], language: "english" });
     // Mismatched languages, non-tsvector term, bare-only (no to_tsvector)
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "gin",
         indexDef:
@@ -181,16 +182,16 @@ describe("tsvectorFulltext engine", () => {
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "gin",
         indexDef: "CREATE INDEX i ON t USING gin (lower(body))",
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "gin",
         indexDef: 'CREATE INDEX i ON t USING gin ("body")',
@@ -277,24 +278,24 @@ describe("lakebaseFulltext engine", () => {
     ).toContain('USING lakebase_bm25 ("body") WHERE "ok" = true');
 
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "gin",
         indexDef: "x",
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "lakebase_bm25",
         indexDef: undefined,
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "lakebase_bm25",
         indexDef:
@@ -302,8 +303,8 @@ describe("lakebaseFulltext engine", () => {
       })
     ).toEqual({ columns: ['my"col'], language: "english" });
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "lakebase_bm25",
         indexDef:
@@ -311,16 +312,16 @@ describe("lakebaseFulltext engine", () => {
       })
     ).toEqual({ columns: ["body"], language: "english" });
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["tsv"],
         accessMethod: "lakebase_bm25",
         indexDef: 'CREATE INDEX i ON t USING lakebase_bm25 ("tsv")',
       })
     ).toEqual({ columns: ["tsv"] });
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["a", "b"],
         accessMethod: "lakebase_bm25",
         indexDef: "CREATE INDEX i ON t USING lakebase_bm25 (a, b)",
@@ -401,24 +402,24 @@ describe("paradeDbFulltext engine", () => {
     ).toContain('USING bm25 ("id", "body") WITH (key_field=\'id\') WHERE');
 
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["id", "body"],
         accessMethod: "gin",
         indexDef: "key_field='id'",
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["id", "body"],
         accessMethod: "bm25",
         indexDef: "CREATE INDEX i ON t USING bm25 (body)",
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["id", "body"],
         accessMethod: "bm25",
         indexDef:
@@ -426,8 +427,8 @@ describe("paradeDbFulltext engine", () => {
       })
     ).toEqual({ columns: ["body"] });
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["id"],
         accessMethod: "bm25",
         indexDef: "CREATE INDEX i ON t USING bm25 (id) WITH (key_field='id')",
@@ -505,24 +506,24 @@ describe("pgTextSearchFulltext engine", () => {
     ).toContain("k1=1.2, b=0.75) WHERE");
 
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "gin",
         indexDef: "x",
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "bm25",
         indexDef: undefined,
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "bm25",
         indexDef:
@@ -530,8 +531,8 @@ describe("pgTextSearchFulltext engine", () => {
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "bm25",
         indexDef:
@@ -539,8 +540,8 @@ describe("pgTextSearchFulltext engine", () => {
       })
     ).toEqual({ columns: ['my"col'], language: "english" });
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "bm25",
         indexDef:
@@ -548,24 +549,24 @@ describe("pgTextSearchFulltext engine", () => {
       })
     ).toEqual({ columns: ["body"], language: "french" });
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "bm25",
         indexDef: "CREATE INDEX i ON t USING bm25 (body)",
       })
     ).toEqual({ columns: ["body"] });
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "bm25",
         indexDef: "CREATE INDEX i ON t USING bm25 ((lower(body)))",
       })
     ).toEqual({ columns: ["body"] });
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["a", "b"],
         accessMethod: "bm25",
         indexDef: "CREATE INDEX i ON t USING bm25 (a, b)",
@@ -638,7 +639,7 @@ describe("tinFulltext engine", () => {
           columns: [col("title"), col("body")],
           query: "hello",
           mode: "plain",
-        }).match
+        }).match!
       )
     ).toContain(" OR ");
 
@@ -653,22 +654,22 @@ describe("tinFulltext engine", () => {
     );
 
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "gin",
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["a", "b"],
         accessMethod: "tin",
       })
     ).toBeUndefined();
     expect(
-      engine.migration.introspectIndex({
-        name: "i",
+      engine.migration.introspectIndex!({
+        indexName: "i",
         columns: ["body"],
         accessMethod: "tin",
       })
@@ -706,8 +707,8 @@ describe("tinFulltext engine", () => {
 
     const ts = tsvectorFulltext();
     expect(
-      ts.migration.introspectIndex({
-        name: "i",
+      ts.migration.introspectIndex!({
+        indexName: "i",
         columns: [],
         accessMethod: "gin",
         indexDef:

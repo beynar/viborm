@@ -35,7 +35,10 @@ import {
   VibORMErrorCode,
   wrapError,
 } from "@errors";
-import { errorOrigin, recordErrorSuccessor } from "@errors/logged-errors";
+import {
+  errorOrigin,
+  recordErrorSuccessor,
+} from "../../../../src/errors/logged-errors";
 
 describe("public error helpers", () => {
   it("recognizes every exported class-specific guard", () => {

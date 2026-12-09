@@ -1,4 +1,8 @@
-import { createClient } from "@client/client";
+import {
+  createClient,
+  type VibORMClient,
+  type VibORMConfig,
+} from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import { vector } from "@electric-sql/pglite-pgvector";
@@ -252,14 +256,17 @@ function runFtsModel(commands: readonly FtsCommand[]): unknown[] {
   return results;
 }
 
-const wordArb = fc.constantFrom(...VOCAB);
-const bodyArb = fc.array(wordArb, { minLength: 1, maxLength: 6 }).map(
-  (words) => words.join(" "),
-  (value) => {
-    if (typeof value !== "string") throw new Error("expected string");
-    return value.split(" ");
-  }
-);
+type VocabWord = (typeof VOCAB)[number];
+const wordArb = fc.constantFrom<VocabWord>(...VOCAB);
+const bodyArb: fc.Arbitrary<string> = fc
+  .array(wordArb, { minLength: 1, maxLength: 6 })
+  .map(
+    (words) => words.join(" "),
+    (value): VocabWord[] => {
+      if (typeof value !== "string") throw new Error("expected string");
+      return value.split(" ") as VocabWord[];
+    }
+  );
 const titleArb = fc.constantFrom("doc", ...VOCAB);
 const secretArb = fc.constantFrom("s1", "s2", ...VOCAB);
 const tenantArb = fc.constantFrom("t1" as const, "t2" as const);
@@ -270,9 +277,9 @@ const ftsSearchOpArb: fc.Arbitrary<FtsSearchOp> = fc.oneof(
     kind: fc.constant("plain" as const),
     query: fc.array(wordArb, { minLength: 1, maxLength: 2 }).map(
       (w) => w.join(" "),
-      (v) => {
+      (v): VocabWord[] => {
         if (typeof v !== "string") throw new Error("expected string");
-        return v.split(" ");
+        return v.split(" ") as VocabWord[];
       }
     ),
   }),
@@ -280,11 +287,11 @@ const ftsSearchOpArb: fc.Arbitrary<FtsSearchOp> = fc.oneof(
     kind: fc.constant("phrase" as const),
     query: fc.tuple(wordArb, wordArb).map(
       ([a, b]) => `${a} ${b}`,
-      (v) => {
+      (v): [VocabWord, VocabWord] => {
         if (typeof v !== "string") throw new Error("expected string");
         const parts = v.split(" ");
         if (parts.length !== 2) throw new Error("expected 2 words");
-        return [parts[0]!, parts[1]!];
+        return [parts[0] as VocabWord, parts[1] as VocabWord];
       }
     ),
   }),
@@ -343,10 +350,11 @@ const ftsHistoryArb: fc.Arbitrary<FtsCommand[]> = fc.array(
   { minLength: 1, maxLength: 12 }
 );
 
+type FtsClient = VibORMClient<VibORMConfig<typeof ftsSchema>>;
 let ftsEnvPromise:
   | Promise<{
-      pgClient: ReturnType<typeof createClient<typeof ftsSchema>>;
-      sqClient: ReturnType<typeof createClient<typeof ftsSchema>>;
+      pgClient: FtsClient;
+      sqClient: FtsClient;
       pgIdempotent: boolean;
       sqIdempotent: boolean;
     }>
@@ -382,7 +390,7 @@ async function ensureFtsEnv() {
 }
 
 async function execFtsCommands(
-  client: ReturnType<typeof createClient<typeof ftsSchema>>,
+  client: FtsClient,
   commands: readonly FtsCommand[]
 ): Promise<unknown[]> {
   await client.article.deleteMany({});
@@ -807,10 +815,12 @@ const rrfScenarioArb: fc.Arbitrary<RrfScenario> = fc.record({
   distinctFile: fc.boolean(),
 });
 
+type RrfPgClient = VibORMClient<VibORMConfig<typeof rrfPgSchema>>;
+type RrfSqClient = VibORMClient<VibORMConfig<typeof rrfSqSchema>>;
 let rrfEnvPromise:
   | Promise<{
-      pgClient: ReturnType<typeof createClient<typeof rrfPgSchema>>;
-      sqClient: ReturnType<typeof createClient<typeof rrfSqSchema>>;
+      pgClient: RrfPgClient;
+      sqClient: RrfSqClient;
     }>
   | undefined;
 
@@ -1153,10 +1163,11 @@ const genHistoryArb: fc.Arbitrary<GenCmd[]> = fc.array(
   { minLength: 1, maxLength: 12 }
 );
 
+type GenClient = VibORMClient<VibORMConfig<typeof genSchema>>;
 let genEnvPromise:
   | Promise<{
-      pgClient: ReturnType<typeof createClient<typeof genSchema>>;
-      sqClient: ReturnType<typeof createClient<typeof genSchema>>;
+      pgClient: GenClient;
+      sqClient: GenClient;
       pgIdempotent: boolean;
       sqIdempotent: boolean;
     }>
@@ -1192,7 +1203,7 @@ async function ensureGenEnv() {
 }
 
 async function execGenCommands(
-  client: ReturnType<typeof createClient<typeof genSchema>>,
+  client: GenClient,
   commands: readonly GenCmd[]
 ): Promise<unknown[]> {
   await client.invoice.deleteMany({});

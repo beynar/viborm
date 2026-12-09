@@ -53,7 +53,13 @@ describe("scalar generated() and omit() contracts", () => {
       .nullable()
       .default(null)
       .generated("a || b");
-    expect(nullDefaultThenGen["~"].state.generated?.expression).toBe("a || b");
+    expect(
+      (
+        nullDefaultThenGen["~"].state.generated as unknown as {
+          expression?: string;
+        }
+      )?.expression
+    ).toBe("a || b");
   });
 
   it("supports omit() and generated() on decimal and enum scalars", () => {
@@ -62,11 +68,17 @@ describe("scalar generated() and omit() contracts", () => {
       .omit("default")
       .generated("price * qty");
     expect(dec["~"].state.omit).toBe("default");
-    expect(dec["~"].state.generated?.expression).toBe("price * qty");
+    expect(
+      (dec["~"].state.generated as unknown as { expression?: string })
+        ?.expression
+    ).toBe("price * qty");
 
     const en = s.enum(["a", "b"]).omit("always").generated("'a'");
     expect(en["~"].state.omit).toBe("always");
-    expect(en["~"].state.generated?.expression).toBe("'a'");
+    expect(
+      (en["~"].state.generated as unknown as { expression?: string })
+        ?.expression
+    ).toBe("'a'");
   });
 });
 
@@ -92,9 +104,9 @@ describe("model index, compound key, and rawIndex validation", () => {
       id: s.string().id(),
       emb: s.vector(),
     });
-    expect(() => vec.index(["emb"], { type: "vector", unique: true })).toThrow(
-      "Vector index cannot be unique"
-    );
+    expect(() =>
+      vec.index(["emb"], { type: "vector", unique: true } as never)
+    ).toThrow("Vector index cannot be unique");
     expect(() =>
       vec.index(["emb"], {
         type: "vector",
@@ -196,9 +208,9 @@ describe("schema JSON, view, and validation edge branches", () => {
   it("reports J006 when a view source thunk throws during serializeSchema", () => {
     const user = s.model({ id: s.string().id() });
     const broken = s.view(
-      () => {
+      (() => {
         throw new Error("boom");
-      },
+      }) as unknown as () => typeof user,
       { select: { id: true } }
     );
     expect(() => serializeSchema({ user, broken })).toThrow(
@@ -277,7 +289,7 @@ describe("schema JSON, view, and validation edge branches", () => {
       })
       .id(["a", "b"])
       .index(["tag"])
-      .index(["b"], { where: { tag: "x" } });
+      .index(["b"], { where: "tag = 'x'" });
     const autoByParent = s
       .view(() => parent, { by: ["id"], _count: true })
       .materialized({ refresh: "auto" });
@@ -343,7 +355,7 @@ describe("schema JSON, view, and validation edge branches", () => {
         y: s.string(),
         target: s.toOne({ a: () => a, b: () => b }).name("target"),
       })
-      .index(["x"], { where: { y: "ok" } })
+      .index(["x"], { where: "y = 'ok'" })
       .index(["ghost" as unknown as "x"])
       .unique(["x", "y"]);
     const polyRes = validateSchema({ a, b, owner });

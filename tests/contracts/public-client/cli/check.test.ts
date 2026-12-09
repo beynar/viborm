@@ -385,7 +385,7 @@ describe("viborm check", () => {
     project = makeTempProject();
     writeConfigFixture(project, { dialect: "sqlite3", schemaBody: WITH_VIEW });
     vi.spyOn(sqlite3MigrationDriver, "viewWriter").mockReturnValueOnce(
-      undefined
+      undefined as never
     );
     expect(await run(project.configPath, [])).toContain(
       "Schema valid (1 models, 1 view)."
@@ -461,7 +461,9 @@ describe("viborm check", () => {
         const schema = { sale, paid };
       `),
     });
-    vi.spyOn(mysqlMigrationDriver, "viewWriter").mockReturnValueOnce(undefined);
+    vi.spyOn(mysqlMigrationDriver, "viewWriter").mockReturnValueOnce(
+      undefined as never
+    );
     vi.spyOn(mysqlMigrationDriver, "autoViewObjects").mockImplementationOnce(
       () => {
         throw Object.assign(new Error("unmapped cascade"), {
@@ -476,7 +478,9 @@ describe("viborm check", () => {
     process.exitCode = undefined;
 
     // Error without meta.model is rethrown and exits via failCli
-    vi.spyOn(mysqlMigrationDriver, "viewWriter").mockReturnValueOnce(undefined);
+    vi.spyOn(mysqlMigrationDriver, "viewWriter").mockReturnValueOnce(
+      undefined as never
+    );
     vi.spyOn(mysqlMigrationDriver, "autoViewObjects").mockImplementationOnce(
       () => {
         throw new Error("unexpected serialization failure");

@@ -117,7 +117,7 @@ describe("CLI entrypoint", () => {
       .spyOn(process.stdout, "write")
       .mockImplementation((_chunk, cb) => {
         flushed = true;
-        if (typeof cb === "function") cb();
+        if (typeof cb === "function") (cb as () => void)();
         return true;
       });
     const exit = vi.spyOn(process, "exit").mockImplementation((code) => {

@@ -82,7 +82,7 @@ describe("formatPullReport", () => {
     const report = formatPullReport(
       [
         {
-          kind: "trigger",
+          kind: "column",
           table: "users",
           name: "audit_ins",
           reason: "triggers are not represented",
@@ -95,7 +95,7 @@ describe("formatPullReport", () => {
       ],
       [
         {
-          kind: "narrowed-type",
+          kind: "approximated",
           table: "users",
           name: "bio",
           message: "custom SQL type mapped to string",
@@ -105,10 +105,10 @@ describe("formatPullReport", () => {
     expect(report).toBe(
       [
         "Not in the document (2):",
-        "  - trigger users.audit_ins: triggers are not represented",
+        "  - column users.audit_ins: triggers are not represented",
         "  - view active_users: unmanaged view",
         "Warnings (1):",
-        "  - [narrowed-type] users.bio: custom SQL type mapped to string",
+        "  - [approximated] users.bio: custom SQL type mapped to string",
         "",
       ].join("\n")
     );

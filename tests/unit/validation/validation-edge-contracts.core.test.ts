@@ -70,12 +70,15 @@ describe("value-guards edge contracts", () => {
 
 describe("validation primitive and codec edge contracts", () => {
   it("converts nonNullable over multi-branch anyOf and OpenAPI 3.0 nullable", () => {
-    const multi = nonNullable(v.union([v.string(), v.number(), v.boolean()]));
+    const multi = nonNullable(
+      v.union([v.string(), v.number(), v.boolean()]),
+      "must not be null"
+    );
     const multiJson = toJsonSchema(multi);
     expect(multiJson.anyOf).toHaveLength(3);
 
     const openApi = toJsonSchema(
-      nonNullable(v.nullable(v.string())),
+      nonNullable(v.nullable(v.string()), "must not be null"),
       "openapi-3.0"
     );
     expect(openApi).toMatchObject({ type: "string" });

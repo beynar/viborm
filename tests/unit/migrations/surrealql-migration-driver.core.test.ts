@@ -116,10 +116,10 @@ describe("SurrealQLMigrationDriver provider-free DDL and introspection contracts
     expect(driver.getEnumColumnType()).toBe("string");
     expect(driver.generateInventoryTables().sql).toContain("INFO FOR DB");
     expect(driver.generateInventoryEnums()).toBeNull();
-    expect(driver.generateAcquireLock("m1", 30)).toBeNull();
-    expect(driver.generateReleaseLock("m1")).toBeNull();
+    expect(driver.generateAcquireLock()).toBeNull();
+    expect(driver.generateReleaseLock()).toBeNull();
     expect(driver.generateDropTableSQL("users")).toContain("REMOVE TABLE");
-    expect(driver.generateDropEnumSQL("role")).toBeNull();
+    expect(driver.generateDropEnumSQL()).toBeNull();
     expect(driver.buildsApart(plan.operations)).toEqual(expect.any(Boolean));
   });
 
@@ -215,8 +215,8 @@ describe("SurrealQLMigrationDriver provider-free DDL and introspection contracts
         view: {
           name: "active_parents",
           sql: "SELECT id, title FROM `parents`",
-          materialized: false,
           hash: "a".repeat(40),
+          dependsOn: [],
         },
       },
       {

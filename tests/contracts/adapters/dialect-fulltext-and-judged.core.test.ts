@@ -111,7 +111,12 @@ describe("SQLite, MySQL, PostgreSQL adapter fulltext, refreshAuto, judged, and e
   it("covers SQLiteAdapter fulltext, refreshAuto, large JSON chunks, bigint casting, and canonicalAdapter", () => {
     const adapter = new SQLiteAdapter();
     const col = sql.raw('"c"');
-    const bodyCol = { fieldName: "body", column: sql.raw('"q0"."body"') };
+    const bodyCol = {
+      fieldName: "body",
+      columnName: "body",
+      column: sql.raw('"q0"."body"'),
+      isPrecomputedTsvector: false,
+    };
 
     expect(() =>
       adapter.fulltext.match({
@@ -227,7 +232,12 @@ describe("SQLite, MySQL, PostgreSQL adapter fulltext, refreshAuto, judged, and e
   it("covers MySQLAdapter fulltext, foldableStringAtPath, insertAbsent, updateFrom, and refreshAuto", () => {
     const adapter = new MySQLAdapter("mydb");
     const col = sql.raw("`c`");
-    const bodyCol = { fieldName: "body", column: sql.raw("`q0`.`body`") };
+    const bodyCol = {
+      fieldName: "body",
+      columnName: "body",
+      column: sql.raw("`q0`.`body`"),
+      isPrecomputedTsvector: false,
+    };
 
     // Plain empty & non-empty
     expect(
@@ -339,7 +349,8 @@ describe("SQLite, MySQL, PostgreSQL adapter fulltext, refreshAuto, judged, and e
           sql.raw("`t`"),
           sql.raw("`a` = 1"),
           sql.raw("`s`"),
-          sql.raw("`t`.`id` = `s`.`id`")
+          sql.raw("`t`.`id` = `s`.`id`"),
+          undefined
         )
       )
     ).not.toContain("WHERE");
@@ -372,14 +383,14 @@ describe("SQLite, MySQL, PostgreSQL adapter fulltext, refreshAuto, judged, and e
       'REFRESH MATERIALIZED VIEW CONCURRENTLY "app"."mv"'
     );
     expect(adapter.refreshAuto("v", "v_body", "src")).toHaveLength(3);
-    expect(adapter.literals.time("12:00:00", timetz).values).toEqual([
+    expect(adapter.literals.time!("12:00:00", timetz).values).toEqual([
       "12:00:00+00",
     ]);
-    expect(adapter.literals.time("12:00:00").values).toEqual(["12:00:00"]);
-    expect(render(adapter.expressions.normalizeTime(col, timetz))).toContain(
+    expect(adapter.literals.time!("12:00:00").values).toEqual(["12:00:00"]);
+    expect(render(adapter.expressions.normalizeTime!(col, timetz))).toContain(
       "AT TIME ZONE 'UTC'"
     );
-    expect(render(adapter.expressions.normalizeTime(col))).toBe('"c"');
+    expect(render(adapter.expressions.normalizeTime!(col))).toBe('"c"');
     expect(render(adapter.expressions.isNotNaN(col))).toContain("'NaN'");
     expect(
       adapter.arrays.value(["12:00:00", 1], "time", timetz).values
@@ -387,12 +398,17 @@ describe("SQLite, MySQL, PostgreSQL adapter fulltext, refreshAuto, judged, and e
     expect(adapter.arrays.value(["12:00:00"], "time").values).toEqual([
       ["12:00:00"],
     ]);
-    expect(render(adapter.arrays.ofRows(sql.raw("SELECT 1")))).toBe(
+    expect(render(adapter.arrays.ofRows!(sql.raw("SELECT 1")))).toBe(
       "ARRAY(SELECT 1)"
     );
 
     // Fulltext wrapper with & without namespace
-    const bodyCol = { fieldName: "body", column: sql.raw('"q0"."body"') };
+    const bodyCol = {
+      fieldName: "body",
+      columnName: "body",
+      column: sql.raw('"q0"."body"'),
+      isPrecomputedTsvector: false,
+    };
     expect(
       render(
         adapter.fulltext.match({
@@ -437,7 +453,7 @@ describe("SQLite, MySQL, PostgreSQL adapter fulltext, refreshAuto, judged, and e
     ).toHaveLength(1);
     expect(
       tuning.applyStatements(
-        { efSearch: 40, iterativeScan: "off" },
+        { efSearch: 40, iterativeScan: "relaxed_order" },
         { ef: "100", iter: "relaxed_order", max_tuples: "5000" }
       )
     ).toEqual([]);
@@ -451,7 +467,9 @@ describe("SQLite, MySQL, PostgreSQL adapter fulltext, refreshAuto, judged, and e
     expect(tuning.restoreStatements({})).toHaveLength(1);
 
     // Internals + updateFrom
-    expect(adapterConstraints(adapter)?.primaryKey("t").name).toBe("t_pkey");
+    expect(adapterConstraints(adapter)?.primaryKey("t", ["id"]).name).toBe(
+      "t_pkey"
+    );
     expect(adapterConstraints({} as never)).toBeUndefined();
     expect(render(adapterPinnedTable(adapter)!("users", "u"))).toBe(
       '"app"."users" AS "u"'
@@ -486,6 +504,7 @@ describe("SQLite, MySQL, PostgreSQL adapter fulltext, refreshAuto, judged, and e
     const sqlite = new SQLiteAdapter();
     const typed = {
       table: sql.raw('"t"'),
+      from: sql.raw('"t"'),
       alias: "h",
       head: sql.raw('SELECT "id", "name" FROM "t" WHERE FALSE'),
       columns: ["id", "name"],
@@ -613,7 +632,7 @@ describe("SQLite, MySQL, PostgreSQL adapter fulltext, refreshAuto, judged, and e
     });
     expect(render(pg.operators.endsWithText(col, val))).toContain("LIKE");
     expect(
-      pg.literals.time("12:00:00", { db: "pg", type: "time with time zone" })
+      pg.literals.time!("12:00:00", { db: "pg", type: "time with time zone" })
         .values
     ).toEqual(["12:00:00+00"]);
     expect(render(pg.json.extract(col, ["0"]))).toContain(
