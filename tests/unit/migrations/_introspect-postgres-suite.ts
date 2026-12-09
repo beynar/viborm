@@ -310,4 +310,39 @@ export function postgresIntrospectionSuite(estate: PostgresEstate) {
       );
     });
   });
+
+  describe("composite join tables with physical naming violations", () => {
+    it("retains join tables as explicit models when generated constraint names exceed 63 bytes or columns collide after case folding", async () => {
+      const driver = await estate.fresh();
+      const longTable = "organization_project_membership_association_history";
+      await run(driver, [
+        "CREATE TABLE organization (tenant_id integer NOT NULL, code integer NOT NULL, PRIMARY KEY (tenant_id, code))",
+        "CREATE TABLE project (id integer PRIMARY KEY)",
+        `CREATE TABLE ${longTable} (
+          organization_1 integer NOT NULL,
+          organization_2 integer NOT NULL,
+          "projectId" integer NOT NULL,
+          PRIMARY KEY (organization_1, organization_2, "projectId"),
+          CONSTRAINT org_proj_org_fk FOREIGN KEY (organization_1, organization_2) REFERENCES organization(tenant_id, code),
+          CONSTRAINT org_proj_proj_fk FOREIGN KEY ("projectId") REFERENCES project(id)
+        )`,
+        "CREATE TABLE left_item (a integer NOT NULL, b integer NOT NULL, PRIMARY KEY (a, b))",
+        "CREATE TABLE right_item (id integer PRIMARY KEY)",
+        `CREATE TABLE item_link (
+          "item_1" integer NOT NULL,
+          "item_2" integer NOT NULL,
+          "ITEM_1" integer NOT NULL,
+          PRIMARY KEY ("item_1", "item_2", "ITEM_1"),
+          CONSTRAINT item_link_left_fk FOREIGN KEY ("item_1", "item_2") REFERENCES left_item(a, b),
+          CONSTRAINT item_link_right_fk FOREIGN KEY ("ITEM_1") REFERENCES right_item(id)
+        )`,
+      ]);
+      const result = await introspectSchema({ driver });
+      expect(Object.keys(result.document.models)).toContain(longTable);
+      expect(Object.keys(result.document.models)).toContain("item_link");
+      expect(() =>
+        parseSchema(result.document, { validate: true })
+      ).not.toThrow();
+    });
+  });
 }

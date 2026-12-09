@@ -1,10 +1,10 @@
 # VibORM Oracle & Production-Hardening Plan (Rev 2 — Post Opus 5.5 Adversarial Review)
 
-**Date:** 2026-12-08  
-**Baseline:** VibORM `1.19.0` (post upstream audit `F-01`–`F-37`, PR #236)  
-**Harness:** `@tanstack/oracles@0.0.1` (`oracleProperty`, `oracle-gaps`) + `fast-check@4.11.0` + Vitest (`vitest.oracles.config.ts`)  
-**Review Record:** Adversarial architectural review by Claude Opus 5.5 (integrated below).  
-**Goal:** Build a mutation-verified, zero-runtime-overhead oracle suite that complements (never duplicates) VibORM's existing Raptor 3 G4 / Permissions / Contract test estates, delivered as small, single-concern, independently mergeable PRs.
+- **Date:** 2026-12-08
+- **Baseline:** VibORM `1.19.0` (post upstream audit `F-01`–`F-37`, PR #236)
+- **Harness:** `@tanstack/oracles@0.0.1` (`oracleProperty`, `oracle-gaps`) + `fast-check@4.11.0` + Vitest (`vitest.oracles.config.ts`)
+- **Review Record:** Adversarial architectural review by Claude Opus 5.5 (integrated below).
+- **Goal:** Build a mutation-verified, zero-runtime-overhead oracle suite that complements (never duplicates) VibORM's existing Raptor 3 G4 / Permissions / Contract test estates, delivered as small, single-concern, independently mergeable PRs.
 
 ---
 

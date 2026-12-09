@@ -19,6 +19,11 @@ import {
   type ModelTargetDocument,
   type SchemaDocument,
 } from "../../schema/json/document";
+import {
+  expandJunctionFieldGroups,
+  getJunctionConstraintName,
+  JunctionPhysicalNameError,
+} from "../../schema/relation/helpers";
 import type { JunctionReferentialAction } from "../../schema/relation/types";
 import type { MigrationDriver } from "../drivers/base";
 import type {
@@ -157,18 +162,38 @@ function junctionSideToken(
 /**
  * The generated junction a pure join table is, named by its two side tokens,
  * or `undefined` when either side cannot be expressed as a generated junction
- * (non-matching composite column names, equal tokens, or unsupported actions).
+ * (non-matching composite column names, equal tokens, physical naming or
+ * case-folding collisions, or unsupported actions).
  */
 function generatedJunction(
   table: string,
+  firstModelName: string,
   first: ForeignKeyDef,
   firstTargetPk: readonly string[],
+  secondModelName: string,
   second: ForeignKeyDef,
   secondTargetPk: readonly string[]
 ): JunctionDocument | undefined {
   const source = junctionSideToken(first, firstTargetPk);
   const target = junctionSideToken(second, secondTargetPk);
   if (source === undefined || target === undefined || source === target) return;
+  try {
+    const groups = expandJunctionFieldGroups(
+      firstModelName,
+      secondModelName,
+      source,
+      target,
+      firstTargetPk,
+      secondTargetPk
+    );
+    getJunctionConstraintName(table, groups.source, "fkey");
+    getJunctionConstraintName(table, groups.target, "fkey");
+    getJunctionConstraintName(table, groups.source, "idx");
+    getJunctionConstraintName(table, groups.target, "idx");
+  } catch (error) {
+    if (error instanceof JunctionPhysicalNameError) return;
+    throw error;
+  }
   const deleteSource = junctionAction(first.onDelete);
   const deleteTarget = junctionAction(second.onDelete);
   const updateSource = junctionAction(first.onUpdate);
@@ -663,8 +688,10 @@ export function translateSnapshot(input: TranslateInput): Translation {
       const [first, second] = join;
       const junction = generatedJunction(
         owner.table.name,
+        first.target.key,
         first.fk,
         first.target.table.primaryKey?.columns ?? [],
+        second.target.key,
         second.fk,
         second.target.table.primaryKey?.columns ?? []
       );
