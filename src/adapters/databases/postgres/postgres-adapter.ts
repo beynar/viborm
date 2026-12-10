@@ -506,17 +506,21 @@ const PG_ORDER_BY: DatabaseAdapter["orderBy"] = {
 
 const PG_CLAUSES = createStandardClauses();
 
-const PG_CATALOG_PREFIX_RE = /^"?pg_catalog"?\./;
-const PG_QUOTES_RE = /^"|"$/g;
+const pgIdent = (s: string): string =>
+  s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s.toLowerCase();
 
-const pgIntNative = (target?: ArithmeticTarget): string | undefined =>
-  target?.domain === "int"
-    ? nativeTypeFor(target.nativeType, "pg")
-        ?.type.trim()
-        .toLowerCase()
-        .replace(PG_CATALOG_PREFIX_RE, "")
-        .replace(PG_QUOTES_RE, "")
+const pgIntNative = (target?: ArithmeticTarget): string | undefined => {
+  const raw =
+    target?.domain === "int"
+      ? nativeTypeFor(target.nativeType, "pg")?.type.trim()
+      : undefined;
+  if (!raw) return undefined;
+  const dot = raw.indexOf(".");
+  if (dot < 0) return pgIdent(raw);
+  return pgIdent(raw.slice(0, dot)) === "pg_catalog"
+    ? pgIdent(raw.slice(dot + 1))
     : undefined;
+};
 
 const pgArithmeticAssign = (
   column: Sql,
@@ -525,24 +529,15 @@ const pgArithmeticAssign = (
   target?: ArithmeticTarget
 ): Sql => {
   const src = target?.source ?? column;
-  const native = pgIntNative(target);
+  const n = pgIntNative(target);
   const lhs =
-    native === "smallint" ||
-    native === "int2" ||
-    native === "smallserial" ||
-    native === "serial2"
-      ? sql`CAST(${src} AS INTEGER)`
+    n === "smallint" || n === "int2" || n === "smallserial" || n === "serial2"
+      ? sql`CAST(${src} AS INT)`
       : src;
   const rhs = sql`${lhs}${sql.raw(` ${op} `)}${by}`;
-  if (
-    native === "bigint" ||
-    native === "int8" ||
-    native === "bigserial" ||
-    native === "serial8"
-  ) {
-    return sql`${column} = CASE WHEN ${src} IS NULL THEN NULL WHEN (${rhs}) BETWEEN -9007199254740991 AND 9007199254740991 THEN (${rhs}) ELSE CAST((${rhs}) AS INTEGER) END`;
-  }
-  return sql`${column} = ${rhs}`;
+  return n === "bigint" || n === "int8" || n === "bigserial" || n === "serial8"
+    ? sql`${column} = CASE WHEN ${src} IS NULL THEN NULL WHEN (${rhs}) BETWEEN -9007199254740991 AND 9007199254740991 THEN (${rhs}) ELSE CAST((${rhs}) AS INT) END`
+    : sql`${column} = ${rhs}`;
 };
 
 const PG_SET: DatabaseAdapter["set"] = {

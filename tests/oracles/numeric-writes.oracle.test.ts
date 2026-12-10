@@ -1686,3 +1686,38 @@ test("PostgreSQL native upsert on OID refuses underflow instead of wrapping via 
     await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
   }
 });
+
+test('PostgreSQL native upsert on quoted custom domain "INT2" over BIGINT preserves 64-bit arithmetic', async () => {
+  const { pglite } = await ensureNumEnv();
+  const ns = "num_quoted_int2_domain_reg";
+  await pglite.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
+  await pglite.exec(`CREATE DOMAIN "${ns}"."INT2" AS BIGINT`);
+  const domainRow = s
+    .model({
+      id: s.string().id(),
+      val: s.int({ db: "pg", type: '"INT2"' }),
+    })
+    .map("domain_row");
+  const domainClient = createClient({
+    schema: { domainRow },
+    driver: new PGliteDriver({ client: pglite, namespace: ns }),
+  });
+  try {
+    await pglite.exec(
+      `CREATE TABLE "${ns}"."domain_row" ("id" TEXT PRIMARY KEY, "val" "${ns}"."INT2" NOT NULL)`
+    );
+    await domainClient.domainRow.create({
+      data: { id: "d1", val: 3_000_000_000 },
+    });
+
+    const upserted = await domainClient.domainRow.upsert({
+      where: { id: "d1" },
+      create: { id: "d1", val: 0 },
+      update: { val: { increment: 1 } },
+    });
+    expect(upserted.val).toBe(3_000_000_001);
+  } finally {
+    await domainClient.$disconnect();
+    await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
+  }
+});
