@@ -1,0 +1,1889 @@
+import {
+  createClient,
+  type VibORMClient,
+  type VibORMConfig,
+} from "@client/client";
+import { PGliteDriver } from "@drivers/pglite";
+import { SQLite3Driver } from "@drivers/sqlite3";
+import { QueryEngineError } from "@errors";
+import "@migrations/dialects/postgres";
+import "@migrations/dialects/sqlite";
+import { pushV1 as push } from "@migrations/push-v1";
+import { s } from "@schema";
+import { sql } from "@sql";
+import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
+import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
+import fc from "fast-check";
+import { expect, test } from "vitest";
+
+/**
+ * Oracle Suite — Raptor 3 Write Engine Nested Writes Differential
+ * (`PGlite === SQLite3 === Pure JS Reference Model`).
+ *
+ * Covers:
+ * - Compound PKs with hostile delimiter/quote/Unicode keys (`|`, `null`, `""`, `1`, `a:b`, `q"u`, `é✨`)
+ * - Required & optional FKs, self-relation, implicit M2M, explicit `through` junction, polymorphic `toOne`
+ * - `onDelete`: `cascade`, `setNull`, `restrict`
+ * - Verbs: `create`, `update`, `upsert`, `delete`, `connect`, `connectOrCreate`, `disconnect`, `set`
+ *
+ * Laws:
+ * 1. Final state of all tables on PGlite and SQLite3 matches the pure JS model.
+ * 2. Every write's returned row equals a fresh `findUnique` re-read.
+ * 3. Any failing write leaves every table strictly unchanged.
+ * 4. One nested write equals the equivalent sequence of flat writes inside `$transaction`.
+ */
+
+// =============================================================================
+// Shared PGlite lifecycle (one instance per file, < 2560 MiB)
+// =============================================================================
+
+let sharedPg: ReturnType<typeof openTestPGlite> | undefined;
+let nsSeq = 0;
+
+function getPglite() {
+  if (sharedPg === undefined) {
+    sharedPg = openTestPGlite();
+  }
+  return sharedPg;
+}
+
+function nextNs(prefix: string): string {
+  nsSeq += 1;
+  return `${prefix}_${nsSeq}`;
+}
+
+// =============================================================================
+// Schema
+// =============================================================================
+
+const org = s
+  .model({
+    id: s.string().id(),
+    title: s.string(),
+    parentOrgId: s.string().nullable(),
+    parentOrg: s
+      .toOne(() => org)
+      .name("orgTree")
+      .fields("parentOrgId")
+      .references("id")
+      .onDelete("setNull"),
+    subOrgs: s.toMany(() => org).name("orgTree"),
+    kids: s.toMany(() => kid),
+    tags: s.toMany(() => tag),
+    members: s
+      .toMany(() => person)
+      .name("orgMembers")
+      .through(() => membership)
+      .source("org")
+      .target("person"),
+    notes: s.toMany(() => note).name("noteTarget"),
+  })
+  .map("nw_orgs");
+
+const person = s
+  .model({
+    id: s.string().id(),
+    name: s.string(),
+    orgs: s.toMany(() => org).name("orgMembers"),
+    ledKids: s.toMany(() => kid),
+    guarded: s.toMany(() => guarded),
+    notes: s.toMany(() => note).name("noteTarget"),
+  })
+  .map("nw_persons");
+
+const membership = s
+  .model({
+    orgId: s.string(),
+    personId: s.string(),
+    role: s.string().default("member"),
+    org: s
+      .toOne(() => org)
+      .fields("orgId")
+      .references("id")
+      .onDelete("cascade"),
+    person: s
+      .toOne(() => person)
+      .fields("personId")
+      .references("id")
+      .onDelete("cascade"),
+  })
+  .id(["orgId", "personId"])
+  .map("nw_memberships");
+
+const kid = s
+  .model({
+    a: s.string(),
+    b: s.string(),
+    orgId: s.string(),
+    leadId: s.string().nullable(),
+    v: s.int(),
+    org: s
+      .toOne(() => org)
+      .fields("orgId")
+      .references("id")
+      .onDelete("cascade"),
+    lead: s
+      .toOne(() => person)
+      .fields("leadId")
+      .references("id")
+      .onDelete("setNull"),
+  })
+  .id(["a", "b"])
+  .map("nw_kids");
+
+const tag = s
+  .model({
+    id: s.string().id(),
+    label: s.string(),
+    orgs: s.toMany(() => org),
+  })
+  .map("nw_tags");
+
+const guarded = s
+  .model({
+    id: s.string().id(),
+    ownerId: s.string(),
+    owner: s
+      .toOne(() => person)
+      .fields("ownerId")
+      .references("id")
+      .onDelete("restrict"),
+  })
+  .map("nw_guarded");
+
+const note = s
+  .model({
+    id: s.string().id(),
+    text: s.string(),
+    target: s
+      .toOne({ org: () => org, person: () => person })
+      .name("noteTarget")
+      .optional(),
+  })
+  .map("nw_notes");
+
+const nwSchema = { org, person, membership, kid, tag, guarded, note };
+type NwClient = VibORMClient<VibORMConfig<typeof nwSchema>>;
+
+// =============================================================================
+// Hostile Key Pool & Command Grammar (100% shrinkable)
+// =============================================================================
+
+const HOSTILE_PART_A = [
+  "x|y",
+  "x",
+  "|",
+  "null",
+  "",
+  "1",
+  "a:b",
+  'q"u',
+  "é✨",
+] as const;
+const HOSTILE_PART_B = [
+  "z",
+  "y|z",
+  "|",
+  "null",
+  "",
+  "1",
+  "a:b",
+  'q"u',
+  "é✨",
+] as const;
+const ORG_IDS = ["o|1", "o2", "null", "o:3"] as const;
+const PERSON_IDS = ["p|1", "p2", "p:3"] as const;
+const TAG_IDS = ["t|1", "t2", "t:3"] as const;
+const NOTE_IDS = ["n1", "n2", "n3", "n4"] as const;
+const GUARDED_IDS = ["g1", "g2"] as const;
+
+type KidKey = { readonly a: string; readonly b: string };
+
+type NwCommand =
+  | {
+      readonly kind: "createOrgWithKids";
+      readonly id: string;
+      readonly title: string;
+      readonly parentOrgId: string | null;
+      readonly kids: readonly {
+        readonly a: string;
+        readonly b: string;
+        readonly v: number;
+      }[];
+      readonly connectTagIds: readonly string[];
+      readonly createNoteId: string | null;
+    }
+  | {
+      readonly kind: "updateOrgCompoundKids";
+      readonly orgId: string;
+      readonly title: string;
+      readonly updates: readonly {
+        readonly a: string;
+        readonly b: string;
+        readonly v: number;
+      }[];
+      readonly deletes: readonly KidKey[];
+      readonly upserts: readonly {
+        readonly a: string;
+        readonly b: string;
+        readonly createV: number;
+        readonly updateV: number;
+      }[];
+    }
+  | {
+      readonly kind: "updateOrgTags";
+      readonly orgId: string;
+      readonly mode: "connect" | "connectOrCreate" | "disconnect" | "set";
+      readonly tagIds: readonly string[];
+    }
+  | {
+      readonly kind: "updateOrgMembers";
+      readonly orgId: string;
+      readonly mode: "connect" | "disconnect" | "set";
+      readonly personIds: readonly string[];
+    }
+  | {
+      readonly kind: "upsertNotePoly";
+      readonly noteId: string;
+      readonly text: string;
+      readonly targetKind: "org" | "person" | "none";
+      readonly targetId: string;
+    }
+  | {
+      readonly kind: "updateKidLead";
+      readonly a: string;
+      readonly b: string;
+      readonly leadMode: "connect" | "disconnect" | "create";
+      readonly personId: string;
+    }
+  | {
+      readonly kind: "createGuarded";
+      readonly id: string;
+      readonly ownerId: string;
+    }
+  | {
+      readonly kind: "deleteOrg";
+      readonly id: string;
+    }
+  | {
+      readonly kind: "deletePerson";
+      readonly id: string;
+    };
+
+// =============================================================================
+// Pure JS Relational Reference Model (imports nothing from src/query-engine)
+// =============================================================================
+
+interface OrgRow {
+  readonly id: string;
+  readonly title: string;
+  readonly parentOrgId: string | null;
+}
+interface PersonRow {
+  readonly id: string;
+  readonly name: string;
+}
+interface MembershipRow {
+  readonly orgId: string;
+  readonly personId: string;
+  readonly role: string;
+}
+interface KidRow {
+  readonly a: string;
+  readonly b: string;
+  readonly orgId: string;
+  readonly leadId: string | null;
+  readonly v: number;
+}
+interface TagRow {
+  readonly id: string;
+  readonly label: string;
+}
+interface GuardedRow {
+  readonly id: string;
+  readonly ownerId: string;
+}
+interface NoteRow {
+  readonly id: string;
+  readonly text: string;
+  readonly targetKind: "org" | "person" | null;
+  readonly targetId: string | null;
+}
+
+interface DbSnapshot {
+  readonly orgs: readonly OrgRow[];
+  readonly persons: readonly PersonRow[];
+  readonly memberships: readonly MembershipRow[];
+  readonly kids: readonly KidRow[];
+  readonly tags: readonly TagRow[];
+  readonly orgTags: readonly {
+    readonly orgId: string;
+    readonly tagId: string;
+  }[];
+  readonly guarded: readonly GuardedRow[];
+  readonly notes: readonly NoteRow[];
+}
+
+interface ModelState {
+  orgs: Map<string, OrgRow>;
+  persons: Map<string, PersonRow>;
+  memberships: Map<string, MembershipRow>;
+  kids: Map<string, KidRow>;
+  tags: Map<string, TagRow>;
+  orgTags: Set<string>;
+  guarded: Map<string, GuardedRow>;
+  notes: Map<string, NoteRow>;
+}
+
+const encKey = (a: string, b: string): string => JSON.stringify([a, b]);
+const decKey = (k: string): [string, string] =>
+  JSON.parse(k) as [string, string];
+
+function cloneState(s0: ModelState): ModelState {
+  return {
+    orgs: new Map(s0.orgs),
+    persons: new Map(s0.persons),
+    memberships: new Map(s0.memberships),
+    kids: new Map(s0.kids),
+    tags: new Map(s0.tags),
+    orgTags: new Set(s0.orgTags),
+    guarded: new Map(s0.guarded),
+    notes: new Map(s0.notes),
+  };
+}
+
+function createInitialModelState(): ModelState {
+  const st: ModelState = {
+    orgs: new Map(),
+    persons: new Map(),
+    memberships: new Map(),
+    kids: new Map(),
+    tags: new Map(),
+    orgTags: new Set(),
+    guarded: new Map(),
+    notes: new Map(),
+  };
+  // Seed baseline entities so every verb succeeds often (>= 20%)
+  st.persons.set("p|1", { id: "p|1", name: "Alice" });
+  st.persons.set("p2", { id: "p2", name: "Bob" });
+  st.tags.set("t|1", { id: "t|1", label: "tag-t|1" });
+  st.tags.set("t2", { id: "t2", label: "tag-t2" });
+  st.orgs.set("o|1", { id: "o|1", title: "Root", parentOrgId: null });
+  st.orgTags.add(encKey("o|1", "t|1"));
+  st.orgTags.add(encKey("o|1", "t2"));
+  st.memberships.set(encKey("o|1", "p|1"), {
+    orgId: "o|1",
+    personId: "p|1",
+    role: "member",
+  });
+  st.memberships.set(encKey("o|1", "p2"), {
+    orgId: "o|1",
+    personId: "p2",
+    role: "member",
+  });
+  st.kids.set(encKey("x|y", "z"), {
+    a: "x|y",
+    b: "z",
+    orgId: "o|1",
+    leadId: "p|1",
+    v: 1,
+  });
+  st.kids.set(encKey("x", "y|z"), {
+    a: "x",
+    b: "y|z",
+    orgId: "o|1",
+    leadId: null,
+    v: 2,
+  });
+  return st;
+}
+
+const cmpStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+function snapshotModel(st: ModelState): DbSnapshot {
+  const orgTags = [...st.orgTags]
+    .map((k) => {
+      const [orgId, tagId] = decKey(k);
+      return { orgId, tagId };
+    })
+    .sort((x, y) => cmpStr(x.orgId, y.orgId) || cmpStr(x.tagId, y.tagId));
+
+  return {
+    orgs: [...st.orgs.values()].sort((x, y) => cmpStr(x.id, y.id)),
+    persons: [...st.persons.values()].sort((x, y) => cmpStr(x.id, y.id)),
+    memberships: [...st.memberships.values()].sort(
+      (x, y) => cmpStr(x.orgId, y.orgId) || cmpStr(x.personId, y.personId)
+    ),
+    kids: [...st.kids.values()].sort(
+      (x, y) => cmpStr(x.a, y.a) || cmpStr(x.b, y.b)
+    ),
+    tags: [...st.tags.values()].sort((x, y) => cmpStr(x.id, y.id)),
+    orgTags,
+    guarded: [...st.guarded.values()].sort((x, y) => cmpStr(x.id, y.id)),
+    notes: [...st.notes.values()].sort((x, y) => cmpStr(x.id, y.id)),
+  };
+}
+
+class ModelRefusal extends Error {}
+
+function applyCommandToModel(
+  st0: ModelState,
+  cmd: NwCommand
+): { readonly state: ModelState; readonly ok: boolean } {
+  const st = cloneState(st0);
+  try {
+    switch (cmd.kind) {
+      case "createOrgWithKids": {
+        if (st.orgs.has(cmd.id)) throw new ModelRefusal("dup org");
+        if (
+          cmd.parentOrgId !== null &&
+          (cmd.parentOrgId === cmd.id || !st.orgs.has(cmd.parentOrgId))
+        ) {
+          throw new ModelRefusal("missing parentOrg");
+        }
+        st.orgs.set(cmd.id, {
+          id: cmd.id,
+          title: cmd.title,
+          parentOrgId: cmd.parentOrgId,
+        });
+        for (const k of cmd.kids) {
+          const kk = encKey(k.a, k.b);
+          if (st.kids.has(kk)) throw new ModelRefusal("dup kid");
+          st.kids.set(kk, {
+            a: k.a,
+            b: k.b,
+            orgId: cmd.id,
+            leadId: null,
+            v: k.v,
+          });
+        }
+        for (const tid of cmd.connectTagIds) {
+          if (!st.tags.has(tid)) throw new ModelRefusal("missing tag");
+          st.orgTags.add(encKey(cmd.id, tid));
+        }
+        if (cmd.createNoteId !== null) {
+          if (st.notes.has(cmd.createNoteId))
+            throw new ModelRefusal("dup note");
+          st.notes.set(cmd.createNoteId, {
+            id: cmd.createNoteId,
+            text: `note-for-${cmd.id}`,
+            targetKind: "org",
+            targetId: cmd.id,
+          });
+        }
+        break;
+      }
+
+      case "updateOrgCompoundKids": {
+        const curOrg = st.orgs.get(cmd.orgId);
+        if (!curOrg) throw new ModelRefusal("missing org");
+        st.orgs.set(cmd.orgId, { ...curOrg, title: cmd.title });
+
+        // Documented order in src/query-engine/raptor3/write/verbs.ts:141:
+        // delete executes first, then update and upsert.
+        for (const d of cmd.deletes) {
+          const kk = encKey(d.a, d.b);
+          const curKid = st.kids.get(kk);
+          if (!curKid || curKid.orgId !== cmd.orgId) {
+            throw new ModelRefusal("missing kid for delete");
+          }
+          st.kids.delete(kk);
+        }
+        for (const u of cmd.updates) {
+          const kk = encKey(u.a, u.b);
+          const curKid = st.kids.get(kk);
+          if (!curKid || curKid.orgId !== cmd.orgId) {
+            throw new ModelRefusal("missing kid for update");
+          }
+          st.kids.set(kk, { ...curKid, v: u.v });
+        }
+        for (const up of cmd.upserts) {
+          const kk = encKey(up.a, up.b);
+          const curKid = st.kids.get(kk);
+          if (curKid) {
+            if (curKid.orgId !== cmd.orgId) {
+              // Key exists on a different org: upsert creates -> unique violation
+              throw new ModelRefusal("kid owned by other org");
+            }
+            st.kids.set(kk, { ...curKid, v: up.updateV });
+          } else {
+            st.kids.set(kk, {
+              a: up.a,
+              b: up.b,
+              orgId: cmd.orgId,
+              leadId: null,
+              v: up.createV,
+            });
+          }
+        }
+        break;
+      }
+
+      case "updateOrgTags": {
+        if (!st.orgs.has(cmd.orgId)) throw new ModelRefusal("missing org");
+        if (cmd.mode === "connect") {
+          for (const tid of cmd.tagIds) {
+            if (!st.tags.has(tid)) throw new ModelRefusal("missing tag");
+            st.orgTags.add(encKey(cmd.orgId, tid));
+          }
+        } else if (cmd.mode === "connectOrCreate") {
+          for (const tid of cmd.tagIds) {
+            if (!st.tags.has(tid)) {
+              st.tags.set(tid, { id: tid, label: `tag-${tid}` });
+            }
+            st.orgTags.add(encKey(cmd.orgId, tid));
+          }
+        } else if (cmd.mode === "disconnect") {
+          // Documented in src/query-engine/raptor3/write/verbs.ts:157:
+          // to-many disconnect requires each named member to be currently linked.
+          for (const tid of dedup(cmd.tagIds)) {
+            const lk = encKey(cmd.orgId, tid);
+            if (!st.orgTags.has(lk)) throw new ModelRefusal("unlinked tag");
+            st.orgTags.delete(lk);
+          }
+        } else {
+          // set: validate all exist, replace links for this org
+          for (const tid of cmd.tagIds) {
+            if (!st.tags.has(tid))
+              throw new ModelRefusal("missing tag for set");
+          }
+          for (const entry of [...st.orgTags]) {
+            const [oid] = decKey(entry);
+            if (oid === cmd.orgId) st.orgTags.delete(entry);
+          }
+          for (const tid of cmd.tagIds) {
+            st.orgTags.add(encKey(cmd.orgId, tid));
+          }
+        }
+        break;
+      }
+
+      case "updateOrgMembers": {
+        if (!st.orgs.has(cmd.orgId)) throw new ModelRefusal("missing org");
+        if (cmd.mode === "connect") {
+          for (const pid of cmd.personIds) {
+            if (!st.persons.has(pid)) throw new ModelRefusal("missing person");
+            const mk = encKey(cmd.orgId, pid);
+            if (!st.memberships.has(mk)) {
+              st.memberships.set(mk, {
+                orgId: cmd.orgId,
+                personId: pid,
+                role: "member",
+              });
+            }
+          }
+        } else if (cmd.mode === "disconnect") {
+          // Documented in src/query-engine/raptor3/write/verbs.ts:157:
+          // to-many disconnect requires each named member to be currently linked.
+          for (const pid of dedup(cmd.personIds)) {
+            const mk = encKey(cmd.orgId, pid);
+            if (!st.memberships.has(mk)) {
+              throw new ModelRefusal("unlinked member");
+            }
+            st.memberships.delete(mk);
+          }
+        } else {
+          for (const pid of cmd.personIds) {
+            if (!st.persons.has(pid)) {
+              throw new ModelRefusal("missing person for set");
+            }
+          }
+          const keep = new Set(cmd.personIds);
+          for (const [mk, row] of [...st.memberships.entries()]) {
+            if (row.orgId === cmd.orgId && !keep.has(row.personId)) {
+              st.memberships.delete(mk);
+            }
+          }
+          for (const pid of cmd.personIds) {
+            const mk = encKey(cmd.orgId, pid);
+            if (!st.memberships.has(mk)) {
+              st.memberships.set(mk, {
+                orgId: cmd.orgId,
+                personId: pid,
+                role: "member",
+              });
+            }
+          }
+        }
+        break;
+      }
+
+      case "upsertNotePoly": {
+        if (cmd.targetKind === "org" && !st.orgs.has(cmd.targetId)) {
+          throw new ModelRefusal("missing poly org target");
+        }
+        if (cmd.targetKind === "person" && !st.persons.has(cmd.targetId)) {
+          throw new ModelRefusal("missing poly person target");
+        }
+        const targetKind = cmd.targetKind === "none" ? null : cmd.targetKind;
+        const targetId = cmd.targetKind === "none" ? null : cmd.targetId;
+        st.notes.set(cmd.noteId, {
+          id: cmd.noteId,
+          text: cmd.text,
+          targetKind,
+          targetId,
+        });
+        break;
+      }
+
+      case "updateKidLead": {
+        const kk = encKey(cmd.a, cmd.b);
+        const curKid = st.kids.get(kk);
+        if (!curKid) throw new ModelRefusal("missing kid");
+        if (cmd.leadMode === "connect") {
+          if (!st.persons.has(cmd.personId)) {
+            throw new ModelRefusal("missing lead person");
+          }
+          st.kids.set(kk, { ...curKid, leadId: cmd.personId });
+        } else if (cmd.leadMode === "disconnect") {
+          st.kids.set(kk, { ...curKid, leadId: null });
+        } else {
+          if (st.persons.has(cmd.personId)) {
+            throw new ModelRefusal("dup person create");
+          }
+          st.persons.set(cmd.personId, {
+            id: cmd.personId,
+            name: `Person-${cmd.personId}`,
+          });
+          st.kids.set(kk, { ...curKid, leadId: cmd.personId });
+        }
+        break;
+      }
+
+      case "createGuarded": {
+        if (st.guarded.has(cmd.id)) throw new ModelRefusal("dup guarded");
+        if (!st.persons.has(cmd.ownerId)) {
+          throw new ModelRefusal("missing owner");
+        }
+        st.guarded.set(cmd.id, { id: cmd.id, ownerId: cmd.ownerId });
+        break;
+      }
+
+      case "deleteOrg": {
+        if (!st.orgs.has(cmd.id)) throw new ModelRefusal("missing org");
+        st.orgs.delete(cmd.id);
+        // Self-relation subOrgs: onDelete setNull
+        for (const [oid, row] of st.orgs) {
+          if (row.parentOrgId === cmd.id) {
+            st.orgs.set(oid, { ...row, parentOrgId: null });
+          }
+        }
+        // Kids: onDelete cascade
+        for (const [kk, row] of [...st.kids.entries()]) {
+          if (row.orgId === cmd.id) st.kids.delete(kk);
+        }
+        // Memberships: onDelete cascade
+        for (const [mk, row] of [...st.memberships.entries()]) {
+          if (row.orgId === cmd.id) st.memberships.delete(mk);
+        }
+        // Implicit M2M orgTags: cascade junction rows
+        for (const entry of [...st.orgTags]) {
+          const [oid] = decKey(entry);
+          if (oid === cmd.id) st.orgTags.delete(entry);
+        }
+        // Polymorphic toOne stores (target_type, target_id) without a SQL FK
+        // (tests/contracts/drivers/behaviors/polymorphic-relation-behavior.ts:449-461):
+        // deleting a target leaves the stored columns unchanged (and reading
+        // `select: { target }` raises QueryEngineError).
+        break;
+      }
+
+      case "deletePerson": {
+        if (!st.persons.has(cmd.id)) throw new ModelRefusal("missing person");
+        // Guarded: onDelete restrict!
+        for (const row of st.guarded.values()) {
+          if (row.ownerId === cmd.id) {
+            throw new ModelRefusal("restrict guarded owner");
+          }
+        }
+        st.persons.delete(cmd.id);
+        // Kids lead: onDelete setNull
+        for (const [kk, row] of st.kids) {
+          if (row.leadId === cmd.id) {
+            st.kids.set(kk, { ...row, leadId: null });
+          }
+        }
+        // Memberships: onDelete cascade
+        for (const [mk, row] of [...st.memberships.entries()]) {
+          if (row.personId === cmd.id) st.memberships.delete(mk);
+        }
+        break;
+      }
+      default: {
+        const exhaustive: never = cmd;
+        throw new Error(`Unhandled command: ${String(exhaustive)}`);
+      }
+    }
+    return { state: st, ok: true };
+  } catch (err) {
+    if (err instanceof ModelRefusal) {
+      return { state: st0, ok: false };
+    }
+    throw err;
+  }
+}
+
+interface ModelHistoryResult {
+  readonly outcomes: readonly boolean[];
+  readonly finalSnapshot: DbSnapshot;
+}
+
+function runModelHistory(commands: readonly NwCommand[]): ModelHistoryResult {
+  let st = createInitialModelState();
+  const outcomes: boolean[] = [];
+  for (const cmd of commands) {
+    const step = applyCommandToModel(st, cmd);
+    st = step.state;
+    outcomes.push(step.ok);
+  }
+  return { outcomes, finalSnapshot: snapshotModel(st) };
+}
+
+// =============================================================================
+// Database Snapshot & Live Driver Execution
+// =============================================================================
+
+async function resetAndSeedClient(client: NwClient): Promise<void> {
+  await client.note.deleteMany({});
+  await client.guarded.deleteMany({});
+  await client.membership.deleteMany({});
+  await client.kid.deleteMany({});
+  // Break self-references before deleting orgs
+  await client.org.updateMany({ data: { parentOrgId: null } });
+  await client.org.deleteMany({});
+  await client.tag.deleteMany({});
+  await client.person.deleteMany({});
+
+  await client.person.createMany({
+    data: [
+      { id: "p|1", name: "Alice" },
+      { id: "p2", name: "Bob" },
+    ],
+  });
+  await client.tag.createMany({
+    data: [
+      { id: "t|1", label: "tag-t|1" },
+      { id: "t2", label: "tag-t2" },
+    ],
+  });
+  await client.org.create({
+    data: {
+      id: "o|1",
+      title: "Root",
+      parentOrgId: null,
+      tags: { connect: [{ id: "t|1" }, { id: "t2" }] },
+      members: { connect: [{ id: "p|1" }, { id: "p2" }] },
+      kids: {
+        create: [
+          { a: "x|y", b: "z", leadId: "p|1", v: 1 },
+          { a: "x", b: "y|z", leadId: null, v: 2 },
+        ],
+      },
+    },
+  });
+}
+
+async function readDbSnapshot(client: NwClient): Promise<DbSnapshot> {
+  const [
+    orgsRaw,
+    personsRaw,
+    membershipsRaw,
+    kidsRaw,
+    tagsRaw,
+    guardedRaw,
+    notesRaw,
+  ] = await Promise.all([
+    client.org.findMany({
+      select: {
+        id: true,
+        title: true,
+        parentOrgId: true,
+        tags: { select: { id: true } },
+      },
+    }),
+    client.person.findMany({ select: { id: true, name: true } }),
+    client.membership.findMany({
+      select: { orgId: true, personId: true, role: true },
+    }),
+    client.kid.findMany({
+      select: { a: true, b: true, orgId: true, leadId: true, v: true },
+    }),
+    client.tag.findMany({ select: { id: true, label: true } }),
+    client.guarded.findMany({ select: { id: true, ownerId: true } }),
+    client.$queryRaw<{
+      id: string;
+      text: string;
+      target_type: string | null;
+      target_id: string | null;
+    }>(
+      sql`SELECT "id", "text", "target_type", "target_id" FROM ${client.$driver.adapter.identifiers.table("nw_notes")}`
+    ),
+  ]);
+
+  const orgTags: { orgId: string; tagId: string }[] = [];
+  const orgIdSet = new Set<string>();
+  const orgs: OrgRow[] = orgsRaw.map((o) => {
+    orgIdSet.add(o.id);
+    for (const t of o.tags) {
+      orgTags.push({ orgId: o.id, tagId: t.id });
+    }
+    return { id: o.id, title: o.title, parentOrgId: o.parentOrgId };
+  });
+  const personIdSet = new Set(personsRaw.map((p) => p.id));
+
+  const notes: NoteRow[] = [];
+  for (const n of notesRaw) {
+    const kind =
+      n.target_type === "org" || n.target_type === "person"
+        ? n.target_type
+        : null;
+    const tid = kind ? n.target_id : null;
+    notes.push({ id: n.id, text: n.text, targetKind: kind, targetId: tid });
+    // Verify polymorphic read integrity: dangling target raises QueryEngineError;
+    // valid target resolves to the exact variant & id.
+    const isDangling =
+      (kind === "org" && tid !== null && !orgIdSet.has(tid)) ||
+      (kind === "person" && tid !== null && !personIdSet.has(tid));
+    if (isDangling) {
+      let threw = false;
+      try {
+        await client.note.findUnique({
+          where: { id: n.id },
+          select: {
+            id: true,
+            target: {
+              org: { select: { id: true } },
+              person: { select: { id: true } },
+            },
+          },
+        });
+      } catch (err) {
+        threw = err instanceof QueryEngineError;
+      }
+      if (!threw) {
+        throw new Error(
+          `Expected QueryEngineError on dangling polymorphic note ${n.id}`
+        );
+      }
+    }
+  }
+
+  return {
+    orgs: orgs.sort((x, y) => cmpStr(x.id, y.id)),
+    persons: [...personsRaw].sort((x, y) => cmpStr(x.id, y.id)),
+    memberships: [...membershipsRaw].sort(
+      (x, y) => cmpStr(x.orgId, y.orgId) || cmpStr(x.personId, y.personId)
+    ),
+    kids: [...kidsRaw].sort((x, y) => cmpStr(x.a, y.a) || cmpStr(x.b, y.b)),
+    tags: [...tagsRaw].sort((x, y) => cmpStr(x.id, y.id)),
+    orgTags: orgTags.sort(
+      (x, y) => cmpStr(x.orgId, y.orgId) || cmpStr(x.tagId, y.tagId)
+    ),
+    guarded: [...guardedRaw].sort((x, y) => cmpStr(x.id, y.id)),
+    notes: notes.sort((x, y) => cmpStr(x.id, y.id)),
+  };
+}
+
+interface ExecResult {
+  readonly outcomes: readonly boolean[];
+  readonly finalSnapshot: DbSnapshot;
+  readonly returnedMismatch: string | null;
+  readonly failedMutationLeak: string | null;
+}
+
+const dedup = (arr: readonly string[]): string[] => [...new Set(arr)];
+
+async function executeCommandLive(
+  client: NwClient,
+  cmd: NwCommand
+): Promise<{ readonly returned?: unknown; readonly reread?: unknown }> {
+  switch (cmd.kind) {
+    case "createOrgWithKids": {
+      const created = await client.org.create({
+        data: {
+          id: cmd.id,
+          title: cmd.title,
+          ...(cmd.parentOrgId !== null
+            ? { parentOrg: { connect: { id: cmd.parentOrgId } } }
+            : {}),
+          ...(cmd.kids.length > 0
+            ? {
+                kids: {
+                  create: cmd.kids.map((k) => ({ a: k.a, b: k.b, v: k.v })),
+                },
+              }
+            : {}),
+          ...(cmd.connectTagIds.length > 0
+            ? {
+                tags: {
+                  connect: dedup(cmd.connectTagIds).map((id) => ({ id })),
+                },
+              }
+            : {}),
+          ...(cmd.createNoteId !== null
+            ? {
+                notes: {
+                  create: {
+                    id: cmd.createNoteId,
+                    text: `note-for-${cmd.id}`,
+                  },
+                },
+              }
+            : {}),
+        },
+        select: { id: true, title: true, parentOrgId: true },
+      });
+      const reread = await client.org.findUnique({
+        where: { id: cmd.id },
+        select: { id: true, title: true, parentOrgId: true },
+      });
+      return { returned: created, reread };
+    }
+
+    case "updateOrgCompoundKids": {
+      const updated = await client.org.update({
+        where: { id: cmd.orgId },
+        data: {
+          title: cmd.title,
+          kids: {
+            ...(cmd.updates.length > 0
+              ? {
+                  update: cmd.updates.map((u) => ({
+                    where: { a_b: { a: u.a, b: u.b } },
+                    data: { v: u.v },
+                  })),
+                }
+              : {}),
+            ...(cmd.upserts.length > 0
+              ? {
+                  upsert: cmd.upserts.map((up) => ({
+                    where: { a_b: { a: up.a, b: up.b } },
+                    create: { a: up.a, b: up.b, v: up.createV },
+                    update: { v: up.updateV },
+                  })),
+                }
+              : {}),
+            ...(cmd.deletes.length > 0
+              ? {
+                  delete: cmd.deletes.map((d) => ({
+                    a_b: { a: d.a, b: d.b },
+                  })),
+                }
+              : {}),
+          },
+        },
+        select: {
+          id: true,
+          title: true,
+          kids: {
+            select: { a: true, b: true, v: true },
+            orderBy: [{ a: "asc" }, { b: "asc" }],
+          },
+        },
+      });
+      const reread = await client.org.findUnique({
+        where: { id: cmd.orgId },
+        select: {
+          id: true,
+          title: true,
+          kids: {
+            select: { a: true, b: true, v: true },
+            orderBy: [{ a: "asc" }, { b: "asc" }],
+          },
+        },
+      });
+      return { returned: updated, reread };
+    }
+
+    case "updateOrgTags": {
+      const uniqueTags = dedup(cmd.tagIds);
+      const tagWrite =
+        cmd.mode === "connect"
+          ? { connect: uniqueTags.map((id) => ({ id })) }
+          : cmd.mode === "connectOrCreate"
+            ? {
+                connectOrCreate: uniqueTags.map((id) => ({
+                  where: { id },
+                  create: { id, label: `tag-${id}` },
+                })),
+              }
+            : cmd.mode === "disconnect"
+              ? { disconnect: uniqueTags.map((id) => ({ id })) }
+              : { set: uniqueTags.map((id) => ({ id })) };
+      const updated = await client.org.update({
+        where: { id: cmd.orgId },
+        data: { tags: tagWrite },
+        select: {
+          id: true,
+          tags: { select: { id: true }, orderBy: { id: "asc" } },
+        },
+      });
+      const reread = await client.org.findUnique({
+        where: { id: cmd.orgId },
+        select: {
+          id: true,
+          tags: { select: { id: true }, orderBy: { id: "asc" } },
+        },
+      });
+      return { returned: updated, reread };
+    }
+
+    case "updateOrgMembers": {
+      const uniquePersons = dedup(cmd.personIds);
+      const memberWrite =
+        cmd.mode === "connect"
+          ? { connect: uniquePersons.map((id) => ({ id })) }
+          : cmd.mode === "disconnect"
+            ? { disconnect: uniquePersons.map((id) => ({ id })) }
+            : { set: uniquePersons.map((id) => ({ id })) };
+      const updated = await client.org.update({
+        where: { id: cmd.orgId },
+        data: { members: memberWrite },
+        select: {
+          id: true,
+          members: { select: { id: true }, orderBy: { id: "asc" } },
+        },
+      });
+      const reread = await client.org.findUnique({
+        where: { id: cmd.orgId },
+        select: {
+          id: true,
+          members: { select: { id: true }, orderBy: { id: "asc" } },
+        },
+      });
+      return { returned: updated, reread };
+    }
+
+    case "upsertNotePoly": {
+      const targetWrite =
+        cmd.targetKind === "org"
+          ? { connect: { type: "org" as const, where: { id: cmd.targetId } } }
+          : cmd.targetKind === "person"
+            ? {
+                connect: {
+                  type: "person" as const,
+                  where: { id: cmd.targetId },
+                },
+              }
+            : { disconnect: true as const };
+      const upserted = await client.note.upsert({
+        where: { id: cmd.noteId },
+        create: {
+          id: cmd.noteId,
+          text: cmd.text,
+          ...(cmd.targetKind === "org"
+            ? {
+                target: {
+                  connect: {
+                    type: "org" as const,
+                    where: { id: cmd.targetId },
+                  },
+                },
+              }
+            : cmd.targetKind === "person"
+              ? {
+                  target: {
+                    connect: {
+                      type: "person" as const,
+                      where: { id: cmd.targetId },
+                    },
+                  },
+                }
+              : {}),
+        },
+        update: {
+          text: cmd.text,
+          target: targetWrite,
+        },
+        select: { id: true, text: true },
+      });
+      const reread = await client.note.findUnique({
+        where: { id: cmd.noteId },
+        select: { id: true, text: true },
+      });
+      return { returned: upserted, reread };
+    }
+
+    case "updateKidLead": {
+      const leadWrite =
+        cmd.leadMode === "connect"
+          ? { connect: { id: cmd.personId } }
+          : cmd.leadMode === "disconnect"
+            ? { disconnect: true as const }
+            : { create: { id: cmd.personId, name: `Person-${cmd.personId}` } };
+      const updated = await client.kid.update({
+        where: { a_b: { a: cmd.a, b: cmd.b } },
+        data: { lead: leadWrite },
+        select: { a: true, b: true, leadId: true },
+      });
+      const reread = await client.kid.findUnique({
+        where: { a_b: { a: cmd.a, b: cmd.b } },
+        select: { a: true, b: true, leadId: true },
+      });
+      return { returned: updated, reread };
+    }
+
+    case "createGuarded": {
+      const created = await client.guarded.create({
+        data: {
+          id: cmd.id,
+          owner: { connect: { id: cmd.ownerId } },
+        },
+        select: { id: true, ownerId: true },
+      });
+      const reread = await client.guarded.findUnique({
+        where: { id: cmd.id },
+        select: { id: true, ownerId: true },
+      });
+      return { returned: created, reread };
+    }
+
+    case "deleteOrg": {
+      await client.org.delete({ where: { id: cmd.id } });
+      return {};
+    }
+
+    case "deletePerson": {
+      await client.person.delete({ where: { id: cmd.id } });
+      return {};
+    }
+
+    default: {
+      const exhaustive: never = cmd;
+      throw new Error(`Unhandled command: ${String(exhaustive)}`);
+    }
+  }
+}
+
+async function runLiveHistory(
+  client: NwClient,
+  commands: readonly NwCommand[]
+): Promise<ExecResult> {
+  await resetAndSeedClient(client);
+  const outcomes: boolean[] = [];
+  let returnedMismatch: string | null = null;
+  let failedMutationLeak: string | null = null;
+
+  for (let i = 0; i < commands.length; i++) {
+    const cmd = commands[i]!;
+    const beforeSnap = await readDbSnapshot(client);
+    try {
+      const { returned, reread } = await executeCommandLive(client, cmd);
+      outcomes.push(true);
+      if (
+        returned !== undefined &&
+        JSON.stringify(returned) !== JSON.stringify(reread)
+      ) {
+        returnedMismatch ??= `step ${i} (${cmd.kind}): returned=${JSON.stringify(returned)} reread=${JSON.stringify(reread)}`;
+      }
+    } catch {
+      outcomes.push(false);
+      const afterSnap = await readDbSnapshot(client);
+      if (JSON.stringify(beforeSnap) !== JSON.stringify(afterSnap)) {
+        failedMutationLeak ??= `step ${i} (${cmd.kind}) mutated DB despite throwing`;
+      }
+    }
+  }
+
+  return {
+    outcomes,
+    finalSnapshot: await readDbSnapshot(client),
+    returnedMismatch,
+    failedMutationLeak,
+  };
+}
+
+// =============================================================================
+// Environment bootstrap (lazy, reused across runs)
+// =============================================================================
+
+let nwEnvPromise:
+  | Promise<{ readonly pgClient: NwClient; readonly sqClient: NwClient }>
+  | undefined;
+
+async function ensureNwEnv() {
+  if (nwEnvPromise === undefined) {
+    nwEnvPromise = (async () => {
+      const pg = getPglite();
+      const ns = nextNs("nw_oracle");
+      await pg.exec(`CREATE SCHEMA "${ns}";`);
+      const pgClient = createClient({
+        schema: nwSchema,
+        driver: new PGliteDriver({ client: pg, namespace: ns }),
+      });
+      const sqClient = createClient({
+        schema: nwSchema,
+        driver: new SQLite3Driver(),
+      });
+      await push(pgClient);
+      await push(sqClient);
+      return { pgClient, sqClient };
+    })();
+  }
+  return nwEnvPromise;
+}
+
+// =============================================================================
+// Shrinkable Arbitraries (zero .map without unmapper)
+// =============================================================================
+
+const orgIdArb = fc.constantFrom<string>(...ORG_IDS);
+const personIdArb = fc.constantFrom<string>(...PERSON_IDS);
+const tagIdArb = fc.constantFrom<string>(...TAG_IDS);
+const noteIdArb = fc.constantFrom<string>(...NOTE_IDS);
+const guardedIdArb = fc.constantFrom<string>(...GUARDED_IDS);
+const partAArb = fc.constantFrom<string>(...HOSTILE_PART_A);
+const partBArb = fc.constantFrom<string>(...HOSTILE_PART_B);
+const titleArb = fc.constantFrom(
+  "Alpha",
+  "Beta|Gamma",
+  'Q"u',
+  "é✨",
+  "",
+  "Updated",
+  "DeleteOneUpdateOther",
+  "ChildOrg",
+  "poly",
+  "Combined",
+  "hello"
+);
+
+// Bias compound key selection towards seeded hostile pairs + fresh pairs so
+// update/upsert/delete/lead operations have a high success rate (>= 20%).
+const kidKeyArb: fc.Arbitrary<KidKey> = fc.oneof(
+  fc.record({ a: fc.constant("x|y"), b: fc.constant("z") }),
+  fc.record({ a: fc.constant("x"), b: fc.constant("y|z") }),
+  fc.record({ a: fc.constant("|"), b: fc.constant("null") }),
+  fc.record({ a: fc.constant(""), b: fc.constant("1") }),
+  fc.record({ a: partAArb, b: partBArb })
+);
+
+const nwCommandArb: fc.Arbitrary<NwCommand> = fc.oneof(
+  fc.record({
+    kind: fc.constant("createOrgWithKids" as const),
+    id: orgIdArb,
+    title: titleArb,
+    parentOrgId: fc.constantFrom<string | null>(null, "o|1", "o2"),
+    kids: fc.array(
+      fc.record({
+        a: partAArb,
+        b: partBArb,
+        v: fc.integer({ min: -10, max: 100 }),
+      }),
+      { minLength: 0, maxLength: 2 }
+    ),
+    connectTagIds: fc.array(tagIdArb, { minLength: 0, maxLength: 2 }),
+    createNoteId: fc.constantFrom<string | null>(null, "n1", "n2", "n3"),
+  }),
+  fc.record({
+    kind: fc.constant("updateOrgCompoundKids" as const),
+    orgId: fc.constantFrom<string>("o|1", "o|1", "o2"),
+    title: titleArb,
+    updates: fc.array(
+      fc.oneof(
+        fc.record({
+          a: fc.constant("x|y"),
+          b: fc.constant("z"),
+          v: fc.integer({ min: 0, max: 50 }),
+        }),
+        fc.record({
+          a: fc.constant("x"),
+          b: fc.constant("y|z"),
+          v: fc.integer({ min: 0, max: 50 }),
+        }),
+        fc.record({
+          a: fc.constantFrom<string>("x|y", "x", "|", "null"),
+          b: fc.constantFrom<string>("z", "y|z", "null", ""),
+          v: fc.integer({ min: 0, max: 50 }),
+        })
+      ),
+      { minLength: 0, maxLength: 2 }
+    ),
+    deletes: fc.array(
+      fc.oneof(
+        fc.record({ a: fc.constant("x|y"), b: fc.constant("z") }),
+        fc.record({ a: fc.constant("x"), b: fc.constant("y|z") }),
+        kidKeyArb
+      ),
+      { minLength: 0, maxLength: 1 }
+    ),
+    upserts: fc.array(
+      fc.record({
+        a: fc.constantFrom<string>("x|y", "x", "|", "a:b", "é✨"),
+        b: fc.constantFrom<string>("z", "y|z", "1", 'q"u'),
+        createV: fc.integer({ min: 1, max: 20 }),
+        updateV: fc.integer({ min: 21, max: 60 }),
+      }),
+      { minLength: 0, maxLength: 2 }
+    ),
+  }),
+  fc.record({
+    kind: fc.constant("updateOrgTags" as const),
+    orgId: fc.constantFrom<string>("o|1", "o2"),
+    mode: fc.constantFrom(
+      "connect" as const,
+      "connectOrCreate" as const,
+      "disconnect" as const,
+      "set" as const
+    ),
+    tagIds: fc.array(tagIdArb, { minLength: 0, maxLength: 2 }),
+  }),
+  fc.record({
+    kind: fc.constant("updateOrgMembers" as const),
+    orgId: fc.constantFrom<string>("o|1", "o|1", "o2"),
+    mode: fc.constantFrom(
+      "connect" as const,
+      "disconnect" as const,
+      "set" as const
+    ),
+    personIds: fc.array(fc.constantFrom<string>("p|1", "p2", "p:3"), {
+      minLength: 0,
+      maxLength: 2,
+    }),
+  }),
+  fc.record({
+    kind: fc.constant("upsertNotePoly" as const),
+    noteId: noteIdArb,
+    text: titleArb,
+    targetKind: fc.constantFrom(
+      "org" as const,
+      "person" as const,
+      "none" as const
+    ),
+    targetId: fc.constantFrom<string>("o|1", "o2", "p|1", "p2"),
+  }),
+  fc.oneof(
+    fc.record({
+      kind: fc.constant("updateKidLead" as const),
+      a: fc.constant("x|y"),
+      b: fc.constant("z"),
+      leadMode: fc.constantFrom(
+        "connect" as const,
+        "disconnect" as const,
+        "create" as const
+      ),
+      personId: personIdArb,
+    }),
+    fc.record({
+      kind: fc.constant("updateKidLead" as const),
+      a: fc.constant("x"),
+      b: fc.constant("y|z"),
+      leadMode: fc.constantFrom(
+        "connect" as const,
+        "disconnect" as const,
+        "create" as const
+      ),
+      personId: personIdArb,
+    })
+  ),
+  fc.record({
+    kind: fc.constant("createGuarded" as const),
+    id: guardedIdArb,
+    ownerId: personIdArb,
+  }),
+  fc.record({
+    kind: fc.constant("deleteOrg" as const),
+    id: orgIdArb,
+  }),
+  fc.record({
+    kind: fc.constant("deletePerson" as const),
+    id: personIdArb,
+  })
+);
+
+const nwHistoryArb: fc.Arbitrary<NwCommand[]> = fc.array(nwCommandArb, {
+  minLength: 1,
+  maxLength: 8,
+});
+
+// =============================================================================
+// Property 1: Nested Writes Differential (PGlite === SQLite3 === JS Model)
+// =============================================================================
+
+oracleProperty<NwCommand[], ModelHistoryResult>({
+  id: "viborm.write.nested-writes-differential",
+  law: {
+    statement:
+      "For any history of nested writes over compound hostile keys, required/optional FKs, self-relations, implicit M2M, through junctions, polymorphic relations, and cascade/setNull/restrict actions, PGlite and SQLite3 produce identical final tables matching the pure JS model, every returned row matches a fresh findUnique re-read, and any failing call leaves all tables unchanged.",
+    authority:
+      "src/query-engine/raptor3/write/store.ts, verbs.ts, statements.ts — transactional write-engine state machine",
+    limits:
+      "Error classes are compared as boolean accept/refuse parity against the relational model rather than raw SQL message strings.",
+  },
+  owns: [
+    "src/query-engine/raptor3/write/store.ts",
+    "src/query-engine/raptor3/write/verbs.ts",
+    "src/query-engine/raptor3/write/statements.ts",
+  ],
+  histories: {
+    fixed: [
+      {
+        name: "bug-a-compound-key-pipe-collision-update-and-delete",
+        history: [
+          {
+            kind: "updateOrgCompoundKids",
+            orgId: "o|1",
+            title: "Updated",
+            updates: [
+              { a: "x|y", b: "z", v: 10 },
+              { a: "x", b: "y|z", v: 20 },
+            ],
+            deletes: [],
+            upserts: [],
+          },
+          {
+            kind: "updateOrgCompoundKids",
+            orgId: "o|1",
+            title: "DeleteOneUpdateOther",
+            updates: [{ a: "x", b: "y|z", v: 30 }],
+            deletes: [{ a: "x|y", b: "z" }],
+            upserts: [],
+          },
+        ],
+      },
+      {
+        name: "all-relation-topologies-and-ondelete-actions",
+        history: [
+          {
+            kind: "createOrgWithKids",
+            id: "o2",
+            title: "ChildOrg",
+            parentOrgId: "o|1",
+            kids: [{ a: "|", b: "null", v: 7 }],
+            connectTagIds: ["t|1"],
+            createNoteId: "n1",
+          },
+          {
+            kind: "updateOrgTags",
+            orgId: "o2",
+            mode: "connectOrCreate",
+            tagIds: ["t:3"],
+          },
+          {
+            kind: "updateOrgMembers",
+            orgId: "o2",
+            mode: "connect",
+            personIds: ["p|1", "p2"],
+          },
+          {
+            kind: "upsertNotePoly",
+            noteId: "n2",
+            text: "poly",
+            targetKind: "person",
+            targetId: "p|1",
+          },
+          {
+            kind: "createGuarded",
+            id: "g1",
+            ownerId: "p|1",
+          },
+          {
+            kind: "deletePerson",
+            id: "p|1",
+          },
+          {
+            kind: "deleteOrg",
+            id: "o|1",
+          },
+          {
+            kind: "deletePerson",
+            id: "p2",
+          },
+        ],
+      },
+    ],
+    arbitrary: nwHistoryArb,
+    fixedSeeds: [20_260_901],
+    runs: 25,
+  },
+  model: runModelHistory,
+  driver: async (commands, observe) => {
+    try {
+      const { pgClient, sqClient } = await ensureNwEnv();
+      const pgRes = await runLiveHistory(pgClient, commands);
+      const sqRes = await runLiveHistory(sqClient, commands);
+      observe("pglite", pgRes);
+      observe("sqlite3", sqRes);
+    } catch (error) {
+      observe(
+        "error",
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+      );
+    }
+  },
+  check: (_commands, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `nested-writes oracle failed unexpectedly: ${String(err)}`,
+        "nested writes match JS model without harness error"
+      );
+    }
+    for (const dialect of ["pglite", "sqlite3"] as const) {
+      const actual = observations.find((o) => o.checkpoint === dialect)
+        ?.value as ExecResult | undefined;
+      if (!actual) {
+        return violation(
+          dialect,
+          `missing observation for ${dialect}`,
+          `${dialect} matches pure nested-writes model`
+        );
+      }
+      if (actual.returnedMismatch !== null) {
+        return violation(
+          dialect,
+          `${dialect} returned row differs from fresh re-read: ${actual.returnedMismatch}`,
+          "returned row equals fresh findUnique re-read"
+        );
+      }
+      if (actual.failedMutationLeak !== null) {
+        return violation(
+          dialect,
+          `${dialect} failed write leaked changes: ${actual.failedMutationLeak}`,
+          "failed write leaves every table unchanged"
+        );
+      }
+      const diff = differs(
+        dialect,
+        `${dialect} matches pure nested-writes model`,
+        { outcomes: actual.outcomes, finalSnapshot: actual.finalSnapshot },
+        expected
+      );
+      if (diff) return diff;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "rejects swapped target row on compound key update",
+      law: "pglite matches pure nested-writes model",
+      history: {
+        fixed: "bug-a-compound-key-pipe-collision-update-and-delete",
+      },
+      corrupt: (trace) =>
+        trace.map((o) => {
+          if (o.checkpoint !== "pglite") return o;
+          const val = o.value as ExecResult;
+          return {
+            ...o,
+            value: {
+              ...val,
+              finalSnapshot: {
+                ...val.finalSnapshot,
+                kids: val.finalSnapshot.kids.map((k) => ({ ...k, v: 999 })),
+              },
+            },
+          };
+        }),
+    },
+    {
+      name: "rejects returned row differing from fresh re-read",
+      law: "returned row equals fresh findUnique re-read",
+      history: {
+        fixed: "bug-a-compound-key-pipe-collision-update-and-delete",
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "sqlite3"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as ExecResult),
+                  returnedMismatch: "synthetic returned != reread",
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "rejects half-applied failed write leaking mutations",
+      law: "failed write leaves every table unchanged",
+      history: {
+        fixed: "all-relation-topologies-and-ondelete-actions",
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "sqlite3"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as ExecResult),
+                  failedMutationLeak: "synthetic half-applied failure",
+                },
+              }
+            : o
+        ),
+    },
+  ],
+});
+
+// =============================================================================
+// Property 2: Nested Write === Equivalent Flat Writes in $transaction
+// =============================================================================
+
+interface FlatEquivScenario {
+  readonly orgTitle: string;
+  readonly kid1V: number;
+  readonly kid2V: number;
+  readonly upsertA: string;
+  readonly upsertB: string;
+  readonly upsertV: number;
+  readonly connectTag: string;
+  readonly connectMember: string;
+  readonly noteText: string;
+}
+
+const flatEquivArb: fc.Arbitrary<FlatEquivScenario> = fc.record({
+  orgTitle: titleArb,
+  kid1V: fc.integer({ min: 1, max: 100 }),
+  kid2V: fc.integer({ min: 1, max: 100 }),
+  upsertA: fc.constantFrom<string>("x|y", "|", "a:b", "é✨"),
+  upsertB: fc.constantFrom<string>("z", "null", "1", 'q"u'),
+  upsertV: fc.integer({ min: 101, max: 200 }),
+  connectTag: fc.constantFrom<string>("t|1", "t2"),
+  connectMember: fc.constantFrom<string>("p|1", "p2"),
+  noteText: titleArb,
+});
+
+function expectedFlatEquiv(sc: FlatEquivScenario): DbSnapshot {
+  let st = createInitialModelState();
+  const s1 = applyCommandToModel(st, {
+    kind: "updateOrgCompoundKids",
+    orgId: "o|1",
+    title: sc.orgTitle,
+    updates: [
+      { a: "x|y", b: "z", v: sc.kid1V },
+      { a: "x", b: "y|z", v: sc.kid2V },
+    ],
+    upserts: [
+      {
+        a: sc.upsertA,
+        b: sc.upsertB,
+        createV: sc.upsertV,
+        updateV: sc.upsertV,
+      },
+    ],
+    deletes: [],
+  });
+  st = s1.state;
+  st = applyCommandToModel(st, {
+    kind: "updateOrgTags",
+    orgId: "o|1",
+    mode: "set",
+    tagIds: [sc.connectTag],
+  }).state;
+  st = applyCommandToModel(st, {
+    kind: "updateOrgMembers",
+    orgId: "o|1",
+    mode: "set",
+    personIds: [sc.connectMember],
+  }).state;
+  st = applyCommandToModel(st, {
+    kind: "upsertNotePoly",
+    noteId: "n1",
+    text: sc.noteText,
+    targetKind: "org",
+    targetId: "o|1",
+  }).state;
+  return snapshotModel(st);
+}
+
+oracleProperty<FlatEquivScenario, DbSnapshot>({
+  id: "viborm.write.nested-equals-flat-tx",
+  law: {
+    statement:
+      "A single compound nested write (updating hostile compound-PK kids, upserting a kid, setting M2M tags and through members, and creating a polymorphic note) produces the exact same final database snapshot as executing the equivalent flat statements inside `$transaction` on both PGlite and SQLite3.",
+    authority:
+      "src/query-engine/raptor3/write/store.ts & verbs.ts — nested/flat transactional equivalence",
+    limits: "Deterministic seeded starting state with hostile compound keys.",
+  },
+  owns: [
+    "src/query-engine/raptor3/write/store.ts",
+    "src/query-engine/raptor3/write/verbs.ts",
+  ],
+  histories: {
+    fixed: [
+      {
+        name: "nested-vs-flat-hostile-compound-keys",
+        history: {
+          orgTitle: "Combined",
+          kid1V: 11,
+          kid2V: 22,
+          upsertA: "|",
+          upsertB: "null",
+          upsertV: 133,
+          connectTag: "t|1",
+          connectMember: "p|1",
+          noteText: "hello",
+        },
+      },
+    ],
+    arbitrary: flatEquivArb,
+    fixedSeeds: [20_260_902],
+    runs: 15,
+  },
+  model: expectedFlatEquiv,
+  driver: async (sc, observe) => {
+    try {
+      const { pgClient, sqClient } = await ensureNwEnv();
+
+      // Run nested on PG and SQLite
+      const runNested = async (client: NwClient) => {
+        await resetAndSeedClient(client);
+        await client.org.update({
+          where: { id: "o|1" },
+          data: {
+            title: sc.orgTitle,
+            kids: {
+              update: [
+                { where: { a_b: { a: "x|y", b: "z" } }, data: { v: sc.kid1V } },
+                { where: { a_b: { a: "x", b: "y|z" } }, data: { v: sc.kid2V } },
+              ],
+              upsert: [
+                {
+                  where: { a_b: { a: sc.upsertA, b: sc.upsertB } },
+                  create: { a: sc.upsertA, b: sc.upsertB, v: sc.upsertV },
+                  update: { v: sc.upsertV },
+                },
+              ],
+            },
+            tags: { set: [{ id: sc.connectTag }] },
+            members: { set: [{ id: sc.connectMember }] },
+            notes: { create: { id: "n1", text: sc.noteText } },
+          },
+        });
+        return readDbSnapshot(client);
+      };
+
+      // Run equivalent flat sequence inside $transaction on SQLite
+      const runFlat = async (client: NwClient) => {
+        await resetAndSeedClient(client);
+        await client.$transaction(async (tx) => {
+          await tx.org.update({
+            where: { id: "o|1" },
+            data: { title: sc.orgTitle },
+          });
+          await tx.kid.update({
+            where: { a_b: { a: "x|y", b: "z" } },
+            data: { v: sc.kid1V },
+          });
+          await tx.kid.update({
+            where: { a_b: { a: "x", b: "y|z" } },
+            data: { v: sc.kid2V },
+          });
+          await tx.kid.upsert({
+            where: { a_b: { a: sc.upsertA, b: sc.upsertB } },
+            create: {
+              a: sc.upsertA,
+              b: sc.upsertB,
+              orgId: "o|1",
+              v: sc.upsertV,
+            },
+            update: { v: sc.upsertV },
+          });
+          await tx.org.update({
+            where: { id: "o|1" },
+            data: { tags: { set: [{ id: sc.connectTag }] } },
+          });
+          await tx.membership.deleteMany({ where: { orgId: "o|1" } });
+          await tx.membership.create({
+            data: { orgId: "o|1", personId: sc.connectMember, role: "member" },
+          });
+          await tx.note.create({
+            data: {
+              id: "n1",
+              text: sc.noteText,
+              target: { connect: { type: "org", where: { id: "o|1" } } },
+            },
+          });
+        });
+        return readDbSnapshot(client);
+      };
+
+      observe("pgNested", await runNested(pgClient));
+      observe("sqNested", await runNested(sqClient));
+      observe("sqFlatTx", await runFlat(sqClient));
+    } catch (error) {
+      observe(
+        "error",
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+      );
+    }
+  },
+  check: (_sc, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `nested-vs-flat oracle failed: ${String(err)}`,
+        "nested write matches flat tx and JS model"
+      );
+    }
+    for (const cp of ["pgNested", "sqNested", "sqFlatTx"] as const) {
+      const actual = observations.find((o) => o.checkpoint === cp)?.value;
+      const diff = differs(
+        cp,
+        `${cp} matches pure model and flat transaction`,
+        actual,
+        expected
+      );
+      if (diff) return diff;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "rejects lost update in nested write vs flat tx",
+      law: "sqNested matches pure model and flat transaction",
+      history: { fixed: "nested-vs-flat-hostile-compound-keys" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "sqNested"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as DbSnapshot),
+                  kids: (o.value as DbSnapshot).kids.slice(1),
+                },
+              }
+            : o
+        ),
+    },
+  ],
+});
+
+test("viborm.write.nested-writes-differential: every command kind succeeds in >= 20% of generated attempts", () => {
+  const samples = fc.sample(nwHistoryArb, { seed: 20_260_901, numRuns: 200 });
+  const counts = new Map<string, { attempts: number; ok: number }>();
+  for (const history of samples) {
+    let st = createInitialModelState();
+    for (const cmd of history) {
+      const bucket =
+        cmd.kind === "updateOrgTags"
+          ? `tags:${cmd.mode}`
+          : cmd.kind === "updateOrgMembers"
+            ? `members:${cmd.mode}`
+            : cmd.kind === "updateKidLead"
+              ? `lead:${cmd.leadMode}`
+              : cmd.kind;
+      const step = applyCommandToModel(st, cmd);
+      st = step.state;
+      const cur = counts.get(bucket) ?? { attempts: 0, ok: 0 };
+      cur.attempts += 1;
+      if (step.ok) cur.ok += 1;
+      counts.set(bucket, cur);
+    }
+  }
+  for (const [verb, { attempts, ok }] of counts) {
+    expect(attempts, `verb ${verb} never sampled`).toBeGreaterThan(0);
+    expect(
+      ok / attempts,
+      `verb ${verb} success rate ${(ok / attempts).toFixed(2)} (${ok}/${attempts}) < 0.20`
+    ).toBeGreaterThanOrEqual(0.2);
+  }
+});

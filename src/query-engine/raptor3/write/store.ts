@@ -578,12 +578,26 @@ export class Store {
   #name(model: AnyModel, values: Input): string {
     const keys = this.#schema.keys(model);
     if (keys.length === 0) return `${nameOf(model)}#${++this.#made}`;
-    return `${nameOf(model)}:${keys
-      .map((field) => {
-        const value = values[field];
-        return value instanceof Date ? value.toISOString() : String(value);
-      })
-      .join("|")}`;
+    const parts = new Array<string>(keys.length + 1);
+    parts[0] = nameOf(model);
+    for (let i = 0; i < keys.length; i++) {
+      const value = values[keys[i]!];
+      parts[i + 1] =
+        value === null
+          ? "null"
+          : value === undefined
+            ? "undef"
+            : value instanceof Date
+              ? `s:${value.toISOString()}`
+              : value instanceof Uint8Array
+                ? `b:${Array.from(value, (b) => b.toString(16).padStart(2, "0")).join("")}`
+                : typeof value === "number" || typeof value === "bigint"
+                  ? `n:${value}`
+                  : typeof value === "boolean"
+                    ? `o:${value}`
+                    : `s:${String(value)}`;
+    }
+    return JSON.stringify(parts);
   }
 
   #of({ edge, of }: NonNullable<Question["member"]>): Input {
