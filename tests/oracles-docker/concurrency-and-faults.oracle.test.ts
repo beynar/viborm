@@ -1,4 +1,5 @@
 import { createClient } from "@client/client";
+import type { QueryResult } from "@drivers";
 import { MySQL2Driver } from "@drivers/mysql2";
 import { PgDriver } from "@drivers/pg";
 import {
@@ -9,6 +10,7 @@ import {
 } from "@errors";
 import { applyV1 } from "@migrations/apply-v1";
 import { generateV1 } from "@migrations/generate-v1";
+import { resolveV1, statusV1, verifyV1 } from "@migrations/operators";
 import { pushV1 as push } from "@migrations/push-v1";
 import { MemoryEstateStorage } from "@migrations/storage/memory";
 import { s } from "@schema";
@@ -1071,6 +1073,375 @@ describeDocker(
               }
               return o;
             }),
+        },
+      ],
+    });
+  }
+);
+
+// =============================================================================
+// 3. MySQL 8.4 Post-DDL Implicit-Commit Crash & Recovery Oracle
+// =============================================================================
+
+const migCrashItemV1 = s
+  .model({
+    id: s.string().id(),
+    label: s.string(),
+  })
+  .map("od_crash_item");
+
+const migCrashItemV2 = s
+  .model({
+    id: s.string().id(),
+    label: s.string(),
+    weight: s.int().default(7),
+  })
+  .map("od_crash_item");
+
+const migCrashAuditV2 = s
+  .model({
+    id: s.string().id(),
+    note: s.string(),
+  })
+  .map("od_crash_audit");
+
+const USER_DDL_RE = /^\s*(?:CREATE|ALTER|DROP)\s+(?:TABLE|INDEX)\b/i;
+
+/**
+ * Executes real MySQL DDL statements and simulates a sudden process/socket
+ * death *after* the N-th user-table implicit-commit DDL succeeds on MySQL 8.4.
+ * Once tripped, every subsequent call on this driver rejects so best-effort
+ * failure logging cannot mask the unfinished attempt.
+ */
+class PostDdlCrashMySQLDriver extends MySQL2Driver {
+  readonly #crashAfterDdl: number;
+  #ddlCount = 0;
+  #crashed = false;
+
+  constructor(
+    options: ConstructorParameters<typeof MySQL2Driver>[0] & {
+      readonly crashAfterDdl: number;
+    }
+  ) {
+    super(options);
+    this.#crashAfterDdl = options.crashAfterDdl;
+  }
+
+  protected override async executeRaw<T>(
+    client: Parameters<MySQL2Driver["executeRaw"]>[0],
+    sqlText: string,
+    params: Parameters<MySQL2Driver["executeRaw"]>[2],
+    context?: Parameters<MySQL2Driver["executeRaw"]>[3]
+  ): Promise<QueryResult<T>> {
+    if (this.#crashed) {
+      throw new Error("simulated dead MySQL session after implicit DDL commit");
+    }
+    const result = await super.executeRaw<T>(client, sqlText, params, context);
+    if (USER_DDL_RE.test(sqlText) && !sqlText.includes("_viborm_migration_")) {
+      this.#ddlCount += 1;
+      if (this.#ddlCount === this.#crashAfterDdl) {
+        this.#crashed = true;
+        throw new Error(
+          `simulated crash after MySQL implicit-commit DDL #${this.#ddlCount}`
+        );
+      }
+    }
+    return result;
+  }
+
+  get ddlCount(): number {
+    return this.#ddlCount;
+  }
+}
+
+type MysqlCrashScenario =
+  | "crash-after-partial-ddl-resume-retry"
+  | "crash-after-final-ddl-resolve-complete";
+
+const MYSQL_CRASH_SCENARIOS: readonly MysqlCrashScenario[] = [
+  "crash-after-partial-ddl-resume-retry",
+  "crash-after-final-ddl-resolve-complete",
+];
+
+interface MysqlCrashOutcome {
+  readonly scenario: MysqlCrashScenario;
+  readonly applyFailedAfterDdlCommit: boolean;
+  readonly statusReportsUnfinished: boolean;
+  readonly blindApplyRefusedWithUnfinishedCode: boolean;
+  readonly wrongResolutionRefused: boolean;
+  readonly resolutionOutcome: "retry" | "complete";
+  readonly verifyOk: boolean;
+  readonly finalUnfinished: boolean;
+  readonly finalPendingCount: number;
+  readonly postResolveApplyOutcome: string;
+  readonly preservedRows: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly weight: number;
+  }[];
+  readonly auditRowReadBack: string | null;
+}
+
+function expectedMysqlCrashOutcome(
+  scenario: MysqlCrashScenario
+): MysqlCrashOutcome {
+  return {
+    scenario,
+    applyFailedAfterDdlCommit: true,
+    statusReportsUnfinished: true,
+    blindApplyRefusedWithUnfinishedCode: true,
+    wrongResolutionRefused: true,
+    resolutionOutcome:
+      scenario === "crash-after-partial-ddl-resume-retry"
+        ? "retry"
+        : "complete",
+    verifyOk: true,
+    finalUnfinished: false,
+    finalPendingCount: 0,
+    postResolveApplyOutcome: "noop",
+    preservedRows: [
+      { id: "m1", label: "keep-1", weight: 7 },
+      { id: "m2", label: "keep-2", weight: 7 },
+    ],
+    auditRowReadBack: "post-recovery-ok",
+  };
+}
+
+describeDocker(
+  "Docker Oracle — MySQL 8.4 Post-DDL Implicit-Commit Crash & Resume",
+  () => {
+    oracleProperty<MysqlCrashScenario, MysqlCrashOutcome>({
+      id: "viborm.docker.mysql-post-ddl-crash-resume",
+      law: {
+        statement:
+          "When MySQL 8.4 crashes after executing an implicit-commit DDL statement (either mid-edge or after the final DDL before marker advancement), statusV1 exposes the unfinished attempt, blind applyV1 refuses with MIGRATION_UNFINISHED_ATTEMPT, invalid resolveV1 outcomes are refused by live schema proofs, and the valid resolveV1 ('retry' or 'complete') converges cleanly to verifyV1 ok with zero drift and all pre-existing rows intact.",
+        authority:
+          "src/migrations/apply-v1.ts & src/migrations/operators.ts (resolveV1/statusV1/verifyV1)",
+        limits:
+          "Runs against real Docker MySQL 8.4 using PostDdlCrashMySQLDriver over isolated databases.",
+      },
+      owns: [
+        "src/migrations/apply-v1.ts",
+        "src/migrations/operators.ts",
+        "src/migrations/drivers/mysql/index.ts",
+      ],
+      histories: {
+        enumerated: MYSQL_CRASH_SCENARIOS,
+        states: [
+          "mysqlPostDdlPartialCrashResumedViaRetry",
+          "mysqlPostFinalDdlCrashResolvedComplete",
+        ],
+      },
+      label: (s) => s,
+      model: expectedMysqlCrashOutcome,
+      driver: async (scenario, observe) => {
+        try {
+          const outcome = await withIsolatedMysqlDatabase(
+            async ({ connectionString, database }) => {
+              const storage = new MemoryEstateStorage();
+              const baseDriver = new MySQL2Driver({
+                databaseUrl: connectionString,
+                namespace: database,
+                migrationNamespaceAttestation: "non-redirecting",
+              });
+              try {
+                const v1Schema = { migCrashItem: migCrashItemV1 };
+                const v2Schema = {
+                  migCrashItem: migCrashItemV2,
+                  migCrashAudit: migCrashAuditV2,
+                };
+                const v1Client = createClient({
+                  schema: v1Schema,
+                  driver: baseDriver,
+                });
+                const v2Client = createClient({
+                  schema: v2Schema,
+                  driver: baseDriver,
+                });
+
+                await generateV1(v1Client, storage, { name: "v1_init" });
+                const v1Apply = await applyV1(v1Client, storage);
+                if (v1Apply.outcome !== "applied") {
+                  throw new Error(
+                    `Expected V1 applied, got ${v1Apply.outcome}`
+                  );
+                }
+                await v1Client.migCrashItem.createMany({
+                  data: [
+                    { id: "m1", label: "keep-1" },
+                    { id: "m2", label: "keep-2" },
+                  ],
+                });
+
+                // V1 -> V2 emits 2 implicit-commit MySQL DDL statements:
+                // 1) ALTER TABLE od_crash_item ADD COLUMN weight ...
+                // 2) CREATE TABLE od_crash_audit ...
+                await generateV1(v2Client, storage, {
+                  name: "v2_add_weight_and_audit",
+                });
+
+                const crashAfterDdl =
+                  scenario === "crash-after-partial-ddl-resume-retry" ? 1 : 2;
+                const crashDriver = new PostDdlCrashMySQLDriver({
+                  databaseUrl: connectionString,
+                  namespace: database,
+                  migrationNamespaceAttestation: "non-redirecting",
+                  crashAfterDdl,
+                });
+                let applyFailedAfterDdlCommit = false;
+                try {
+                  const crashClient = createClient({
+                    schema: v2Schema,
+                    driver: crashDriver,
+                  });
+                  await applyV1(crashClient, storage);
+                } catch {
+                  applyFailedAfterDdlCommit =
+                    crashDriver.ddlCount === crashAfterDdl;
+                } finally {
+                  await crashDriver.disconnect();
+                }
+
+                // Fresh clean connection observes the post-crash live MySQL state
+                const stBefore = await statusV1(v2Client, storage);
+                let blindApplyRefusedWithUnfinishedCode = false;
+                try {
+                  await applyV1(v2Client, storage);
+                } catch (err) {
+                  blindApplyRefusedWithUnfinishedCode =
+                    err instanceof MigrationError &&
+                    err.code === VibORMErrorCode.MIGRATION_UNFINISHED_ATTEMPT;
+                }
+
+                // Invalid resolve outcomes must be refused by live snapshot proof:
+                // - rolled-back is always invalid because DDL #1 already committed implicitly.
+                // - complete is invalid in the partial case because DDL #2 did not run yet.
+                let rolledBackRefused = false;
+                try {
+                  await resolveV1(v2Client, storage, {
+                    outcome: "rolled-back",
+                  });
+                } catch (err) {
+                  rolledBackRefused =
+                    err instanceof MigrationError &&
+                    err.code === VibORMErrorCode.MIGRATION_INVALID_STATE;
+                }
+
+                let completePrematurelyRefused = true;
+                if (scenario === "crash-after-partial-ddl-resume-retry") {
+                  completePrematurelyRefused = false;
+                  try {
+                    await resolveV1(v2Client, storage, {
+                      outcome: "complete",
+                    });
+                  } catch (err) {
+                    completePrematurelyRefused =
+                      err instanceof MigrationError &&
+                      err.code === VibORMErrorCode.MIGRATION_INVALID_STATE;
+                  }
+                }
+
+                const resolved =
+                  scenario === "crash-after-partial-ddl-resume-retry"
+                    ? await resolveV1(v2Client, storage, { outcome: "retry" })
+                    : await resolveV1(v2Client, storage, {
+                        outcome: "complete",
+                      });
+
+                const verified = await verifyV1(v2Client, storage);
+                const stAfter = await statusV1(v2Client, storage);
+                const reApply = await applyV1(v2Client, storage);
+
+                const preservedRows = await v2Client.migCrashItem.findMany({
+                  orderBy: { id: "asc" },
+                  select: { id: true, label: true, weight: true },
+                });
+                await v2Client.migCrashAudit.create({
+                  data: { id: "aud-1", note: "post-recovery-ok" },
+                });
+                const auditRow = await v2Client.migCrashAudit.findUnique({
+                  where: { id: "aud-1" },
+                  select: { note: true },
+                });
+
+                return {
+                  scenario,
+                  applyFailedAfterDdlCommit,
+                  statusReportsUnfinished:
+                    stBefore.control === "present" &&
+                    stBefore.unfinished === true,
+                  blindApplyRefusedWithUnfinishedCode,
+                  wrongResolutionRefused:
+                    rolledBackRefused && completePrematurelyRefused,
+                  resolutionOutcome: resolved.outcome as "retry" | "complete",
+                  verifyOk: verified.ok,
+                  finalUnfinished: stAfter.unfinished,
+                  finalPendingCount: stAfter.pending.length,
+                  postResolveApplyOutcome: reApply.outcome,
+                  preservedRows,
+                  auditRowReadBack: auditRow?.note ?? null,
+                } satisfies MysqlCrashOutcome;
+              } finally {
+                await baseDriver.disconnect();
+              }
+            },
+            { prefix: "od_mycr" }
+          );
+          observe("mysql-crash-result", outcome);
+        } catch (err) {
+          observe("error", {
+            scenario,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      },
+      check: (_scenario, observations, expected) => {
+        for (const obs of observations) {
+          if (obs.checkpoint === "error") {
+            return violation(
+              "mysql-post-ddl-crash-error",
+              `MySQL post-DDL crash oracle threw: ${JSON.stringify(obs.value)}`,
+              "MySQL post-DDL crash and recovery must converge cleanly"
+            );
+          }
+          const diff = differs(
+            obs.checkpoint,
+            "MySQL post-DDL implicit-commit crash recovery contract",
+            obs.value,
+            expected
+          );
+          if (diff) return diff;
+        }
+        return pass;
+      },
+      reached: (scenario, obs) => {
+        if (
+          obs.some((o) => o.checkpoint === "error") ||
+          !obs.some((o) => o.checkpoint === "mysql-crash-result")
+        ) {
+          return [];
+        }
+        return scenario === "crash-after-partial-ddl-resume-retry"
+          ? ["mysqlPostDdlPartialCrashResumedViaRetry"]
+          : ["mysqlPostFinalDdlCrashResolvedComplete"];
+      },
+      calibrations: [
+        {
+          name: "catches-unblocked-blind-apply-after-mysql-post-ddl-crash",
+          law: "MySQL post-DDL implicit-commit crash recovery contract",
+          history: { enumerated: "crash-after-partial-ddl-resume-retry" },
+          corrupt: (obs) =>
+            obs.map((o) =>
+              o.checkpoint === "mysql-crash-result"
+                ? {
+                    ...o,
+                    value: {
+                      ...(o.value as MysqlCrashOutcome),
+                      blindApplyRefusedWithUnfinishedCode: false,
+                    },
+                  }
+                : o
+            ),
         },
       ],
     });

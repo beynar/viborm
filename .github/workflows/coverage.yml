@@ -135,3 +135,48 @@ jobs:
             !coverage/.shards/
           if-no-files-found: error
           retention-days: 14
+
+  notify-scheduled-failure:
+    name: Notify on scheduled failure
+    needs: [coverage, merge]
+    if: >-
+      github.event_name == 'schedule' &&
+      always() &&
+      !cancelled() &&
+      (needs.coverage.result == 'failure' || needs.merge.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update scheduled failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: "[scheduled] Nightly coverage failed"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_SHA: ${{ github.sha }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+          COVERAGE_RESULT: ${{ needs.coverage.result }}
+          MERGE_RESULT: ${{ needs.merge.result }}
+        run: |
+          BODY=$(cat <<EOF
+          Scheduled **Coverage** run failed on \`$RUN_SHA\`.
+
+          - **Run**: $RUN_URL
+          - **Schedule**: \`$SCHEDULE_CRON\`
+          - **coverage**: \`$COVERAGE_RESULT\`
+          - **merge**: \`$MERGE_RESULT\`
+          EOF
+          )
+          EXISTING=$(gh issue list \
+            --repo "$GITHUB_REPOSITORY" \
+            --state open \
+            --search "in:title \"$ISSUE_TITLE\"" \
+            --json number,title \
+            --jq ".[] | select(.title == \"$ISSUE_TITLE\") | .number" \
+            | head -n 1)
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$BODY"
+          fi

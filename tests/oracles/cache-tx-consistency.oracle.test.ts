@@ -745,7 +745,11 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
     limits:
       "Covers SQLite3 + MemoryCache (clocked). Raw SQL ($executeRaw) bypasses model-write auto-invalidation by design (outside target(writes)). Multi-process KV eventual consistency is outside MemoryCache. Equivalent defensive checks in src/cache/extension.ts (L118-L119 Standard Schema validator metadata, L221 fast-path duplicate of CacheDriver[INVALIDATE]'s hasCacheInvalidationWork guard, L260 target(reads) already guarded by call(target(writes)) + key(run) === undefined) produce identical observable behavior.",
   },
-  owns: ["src/cache/extension.ts"],
+  owns: [
+    "src/cache/extension.ts",
+    "src/cache/driver.ts",
+    "src/cache/revalidate.ts",
+  ],
   histories: {
     arbitrary: historyArb,
     runs: 80,
@@ -1825,7 +1829,11 @@ oracleProperty<RaceHistory, { readonly finalValue: number }>({
     limits:
       "Single-process CacheDriver with deterministic DataScheduler interleaving on SQLite3.",
   },
-  owns: ["src/cache/extension.ts"],
+  owns: [
+    "src/cache/extension.ts",
+    "src/cache/driver.ts",
+    "src/cache/revalidate.ts",
+  ],
   histories: {
     arbitrary: raceHistoryArb,
     runs: 40,
@@ -2183,7 +2191,11 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
     limits:
       "Covers synchronous/asynchronous configuration, guard, and error-wrapping boundaries of src/cache/extension.ts.",
   },
-  owns: ["src/cache/extension.ts"],
+  owns: [
+    "src/cache/extension.ts",
+    "src/cache/driver.ts",
+    "src/cache/revalidate.ts",
+  ],
   histories: {
     enumerated: BOUNDARY_CASES,
     states: [

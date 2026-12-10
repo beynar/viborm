@@ -328,4 +328,73 @@ describe("batch guard attribution contracts", () => {
       "Underlying error details redacted"
     );
   });
+
+  test("does not blame a post-write guard whose premise was satisfied by a rolled-back earlier write", async () => {
+    const driver = postgresDriver();
+    driver.probeExists = false;
+    const error = new NestedWriteAssertionError("assertion failed");
+    const assertSql = driver.adapter.assertions
+      .exists(sql`SELECT 1`)
+      .toStatement();
+    const statements = [
+      { sql: 'INSERT INTO "author" ("id") VALUES ($1)' },
+      { sql: assertSql },
+      { sql: 'UPDATE "author" SET "name" = $1 WHERE "id" = $2' },
+      { sql: assertSql },
+      { sql: 'UPDATE "post" SET "title" = $1 WHERE "id" = $2' },
+    ];
+    const authorGuard: PreparedBatchGuard = {
+      ...cleanGuard(),
+      queryIndex: 1,
+      model: "author",
+      operation: "update",
+    };
+    const postGuard: PreparedBatchGuard = {
+      ...cleanGuard(),
+      queryIndex: 3,
+      model: "post",
+      operation: "update",
+    };
+
+    // Without statementIndex, post-write guards disagree (`author` vs `post`):
+    // post-rollback probing would falsely blame `author` because the rolled-back
+    // INSERT removed the row. Must stay unattributed with 0 misleading probes.
+    expect(
+      await attributeOperationBatchError(
+        error,
+        [authorGuard, postGuard],
+        driver,
+        statements
+      )
+    ).toBe(error);
+    expect(driver.probeCalls).toBe(0);
+
+    // With statementIndex pointing to postGuard, attribution stays exact.
+    const indexed = new NestedWriteAssertionError("assertion failed", {
+      meta: { statementIndex: 3 },
+    });
+    const exact = await attributeOperationBatchError(
+      indexed,
+      [authorGuard, postGuard],
+      driver,
+      statements
+    );
+    expect(errorName(exact)).toBe("NotFoundError");
+    expect((exact as { meta?: { model?: string } }).meta?.model).toBe("post");
+
+    // When every post-write guard in the batch agrees on attribution, attribute cleanly.
+    const agreedStatements = [
+      { sql: 'INSERT INTO "author" ("id") VALUES ($1)' },
+      { sql: assertSql },
+      { sql: 'UPDATE "post" SET "title" = $1 WHERE "id" = $2' },
+    ];
+    const agreed = await attributeOperationBatchError(
+      error,
+      [{ ...postGuard, queryIndex: 1 }],
+      driver,
+      agreedStatements
+    );
+    expect(errorName(agreed)).toBe("NotFoundError");
+    expect((agreed as { meta?: { model?: string } }).meta?.model).toBe("post");
+  });
 });

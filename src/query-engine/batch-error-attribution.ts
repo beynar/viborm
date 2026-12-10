@@ -26,34 +26,29 @@ export function createFailureError(
   model: string,
   operation: string
 ): Error {
-  if (failure.kind === "foreignKey") {
-    return new ForeignKeyError(failure.message, { meta: { model, operation } });
-  }
-  if (failure.kind === "nestedWrite") {
-    const error = new NestedWriteError(failure.message, failure.relation ?? "");
-    if (failure.raceable) {
-      error.meta.raceable = true;
-    }
-    return error;
-  }
-  if (failure.kind === "notFound") {
-    return new NotFoundError(model, operation);
-  }
-  if (failure.kind === "forbidden") {
+  const { kind, message, raceable } = failure;
+  if (kind === "notFound") return new NotFoundError(model, operation);
+  if (kind === "forbidden") {
     return new ForbiddenError(
       model,
       operation,
       failure.reason === undefined ? undefined : { reason: failure.reason }
     );
   }
-  const error = new TransactionError(failure.message, {
-    meta: { model, operation },
-  });
-  if (failure.raceable) {
-    error.meta.raceable = true;
-  }
+  const meta = { model, operation };
+  if (kind === "foreignKey") return new ForeignKeyError(message, { meta });
+  const error =
+    kind === "nestedWrite"
+      ? new NestedWriteError(message, failure.relation ?? "")
+      : new TransactionError(message, { meta });
+  if (raceable) error.meta.raceable = true;
   return error;
 }
+
+const READ_ONLY_SQL = /^\s*select\b/i;
+
+const toFailureError = (guard: PreparedBatchGuard): Error =>
+  createFailureError(guard.failure, guard.model, guard.operation);
 
 /**
  * Attribute a native-batch assertion failure to the guard that raised it (P6
@@ -64,25 +59,15 @@ export function createFailureError(
  * failure with the correct model/operation.
  *
  * The re-probe runs AFTER the atomic batch rolled back, which makes it blind to
- * one whole class: a premise broken by a SIBLING statement inside the same batch
- * is restored by that rollback and probes clean, so no guard is blamed. When
- * every guard in the batch would raise the same failure for the same
- * model/operation, that blindness costs nothing — whichever fired, the error is
- * the same one — but only once it is established that a guard fired AT ALL.
- *
- * That last part is not free. A native batch is normalized against the JOINED
- * SQL, so one assertion statement anywhere arms the detector
- * (`src/drivers/error-mapping.ts`) for every statement in the batch: an ordinary
- * statement that raises the same provider signature — `n / 0` from a literal
- * `divide: 0` on Postgres, a malformed-JSON argument on MySQL/SQLite — arrives
- * as a `NestedWriteAssertionError` no guard caused. Blaming a guard for it
- * asserts something false about the database (a `NotFoundError`/P2025 for a row
- * that is still there, which Prisma callers branch on). So the reconstruction
- * runs only when NO ordinary statement in the batch could have produced the
- * signature — viborm built every statement, so it can tell — and the raw
- * driver-mapped error stands whenever the failure cannot be tied to a guard.
- * A batch carrying guards that DISAGREE about what went wrong likewise stays
- * un-attributable.
+ * two sibling-write classes: a premise broken by a sibling write is restored by
+ * rollback and probes clean, while a premise SATISFIED by an earlier write in
+ * the same batch (e.g. `[create(x), update(x), update(missing)]`) is undone by
+ * rollback and probes violated even though it succeeded in-batch. Guards after
+ * the first mutating statement therefore cannot be blamed by post-rollback
+ * probing: when every remaining candidate guard would raise the same failure for
+ * the same model/operation, whichever fired produces the same error; when they
+ * disagree (or an ordinary statement could raise the dialect's assertion
+ * signature), the raw driver-mapped error stands unattributed.
  */
 export async function attributeOperationBatchError(
   error: unknown,
@@ -94,48 +79,40 @@ export async function attributeOperationBatchError(
   }[] = []
 ): Promise<unknown> {
   if (!(error instanceof NestedWriteAssertionError)) return error;
-  const statementIndex = error.meta.statementIndex;
+  const { statementIndex } = error.meta;
   if (typeof statementIndex === "number") {
-    const guard = guards.find(
-      (candidate) => candidate.queryIndex === statementIndex
-    );
-    if (guard) {
-      return createFailureError(guard.failure, guard.model, guard.operation);
-    }
-    return error;
+    const guard = guards.find((c) => c.queryIndex === statementIndex);
+    return guard ? toFailureError(guard) : error;
   }
+  const guardIndexes = new Set(guards.map((g) => g.queryIndex));
   if (
     guards.length > 0 &&
-    batchMayContainAssertionCollision(
-      statements,
-      driver.dialect,
-      new Set(guards.map((guard) => guard.queryIndex))
-    )
+    batchMayContainAssertionCollision(statements, driver.dialect, guardIndexes)
   ) {
-    // A failed premise after rollback does not identify which statement failed.
     return error;
   }
+  const firstWrite = statements.findIndex(
+    (s, i) => !(guardIndexes.has(i) || READ_ONLY_SQL.test(s.sql))
+  );
+  const unresolved: PreparedBatchGuard[] = [];
   for (const guard of guards) {
-    const result = await driver._execute(
+    if (firstWrite !== -1 && guard.queryIndex > firstWrite) {
+      unresolved.push(guard);
+      continue;
+    }
+    const { rows } = await driver._execute(
       guard.probe,
       statements[guard.queryIndex]?.context
     );
-    const exists = result.rows.length > 0;
-    if (guard.premise === "exists" ? !exists : exists) {
-      return createFailureError(guard.failure, guard.model, guard.operation);
+    if (rows.length > 0 !== (guard.premise === "exists")) {
+      return toFailureError(guard);
     }
   }
-  const [candidate] = guards;
+  const remaining = unresolved.length ? unresolved : guards;
+  const [candidate] = remaining;
   if (candidate) {
-    const attributable = guards.every((guard) =>
-      sameAttribution(guard, candidate)
-    );
-    return attributable
-      ? createFailureError(
-          candidate.failure,
-          candidate.model,
-          candidate.operation
-        )
+    return remaining.every((g) => sameAttribution(g, candidate))
+      ? toFailureError(candidate)
       : error;
   }
   return new NestedWriteError(NESTED_WRITE_ASSERTION_FLOOR_MESSAGE, "", {
@@ -152,13 +129,15 @@ function sameAttribution(
   guard: PreparedBatchGuard,
   other: PreparedBatchGuard
 ): boolean {
+  const a = guard.failure;
+  const b = other.failure;
   return (
     guard.model === other.model &&
     guard.operation === other.operation &&
-    guard.failure.kind === other.failure.kind &&
-    guard.failure.message === other.failure.message &&
-    guard.failure.relation === other.failure.relation &&
-    guard.failure.reason === other.failure.reason &&
-    guard.failure.raceable === other.failure.raceable
+    a.kind === b.kind &&
+    a.message === b.message &&
+    a.relation === b.relation &&
+    a.reason === b.reason &&
+    a.raceable === b.raceable
   );
 }

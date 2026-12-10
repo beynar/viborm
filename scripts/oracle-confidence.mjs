@@ -480,7 +480,11 @@ export function buildConfidenceReport({
   reachByProperty = {},
   v8ByFile = {},
   gaps = { byFile: {}, byGroup: {} },
+  expectCredentialFreeReach = false,
+  onlyFiles = [],
+  expectedGapGroups = [],
 }) {
+  const onlyFileSet = new Set(onlyFiles.map((f) => f.replace(/\\/g, "/")));
   const ownedFilesMap = new Map();
   const propertyRows = [];
 
@@ -511,6 +515,11 @@ export function buildConfidenceReport({
       }
     }
 
+    const reachExpected =
+      expectCredentialFreeReach &&
+      prop.suite === "credential-free" &&
+      (onlyFileSet.size === 0 || onlyFileSet.has(prop.file));
+
     const measuredCounts = reach
       ? Object.fromEntries(
           prop.measured.map((state) => [state, reach.totalByState[state] ?? 0])
@@ -519,6 +528,7 @@ export function buildConfidenceReport({
 
     propertyRows.push({
       ...prop,
+      reachExpected,
       reachObserved: Boolean(reach),
       reachUnits: reach?.units ?? 0,
       reachCounts: reach
@@ -545,9 +555,24 @@ export function buildConfidenceReport({
       gaps: gaps.byFile[file] ?? null,
     }));
 
+  const crashedGapFiles = Object.entries(gaps.byFile)
+    .filter(([, bucket]) => (bucket?.crashed ?? 0) > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([file, bucket]) => ({ file, crashed: bucket.crashed }));
+
+  const missingGapGroups = expectedGapGroups
+    .filter((group) => {
+      const bucket = gaps.byGroup[group];
+      return !bucket || bucket.total === 0;
+    })
+    .sort((a, b) => a.localeCompare(b));
+
   const signals = {
     blindReachProperties: propertyRows
       .filter((p) => p.states.length === 0)
+      .map((p) => p.id),
+    unobservedCredentialFreeProperties: propertyRows
+      .filter((p) => p.reachExpected && !p.reachObserved)
       .map((p) => p.id),
     unreachedDeclaredStates: propertyRows
       .filter((p) => p.unreachedStates.length > 0)
@@ -555,9 +580,8 @@ export function buildConfidenceReport({
     constructedRescuedStates: propertyRows
       .filter((p) => p.generatedOnlyMisses.length > 0)
       .map((p) => ({ id: p.id, states: p.generatedOnlyMisses })),
-    crashedGapFiles: ownedFiles
-      .filter((f) => (f.gaps?.crashed ?? 0) > 0)
-      .map((f) => ({ file: f.file, crashed: f.gaps.crashed })),
+    crashedGapFiles,
+    missingGapGroups,
     notObservedGapFiles: ownedFiles
       .filter((f) => (f.gaps?.notObserved ?? 0) > 0)
       .map((f) => ({ file: f.file, notObserved: f.gaps.notObserved })),
@@ -676,9 +700,19 @@ export function renderMarkdownReport(report) {
   lines.push("");
   lines.push("## 3. Actionable Non-Arbitrary Signals");
   lines.push("");
+  if (report.signals.unobservedCredentialFreeProperties.length > 0) {
+    lines.push(
+      `- **Credential-free properties missing \`reach\` output**: ${report.signals.unobservedCredentialFreeProperties.map((id) => `\`${id}\``).join(", ")}`
+    );
+  }
   if (report.signals.unreachedDeclaredStates.length > 0) {
     lines.push(
       `- **Unreached declared states**: ${report.signals.unreachedDeclaredStates.map((x) => `\`${x.id}\` (${x.states.join(", ")})`).join("; ")}`
+    );
+  }
+  if (report.signals.missingGapGroups.length > 0) {
+    lines.push(
+      `- **Missing expected \`oracle-gaps\` groups**: ${report.signals.missingGapGroups.map((g) => `\`${g}\``).join(", ")}`
     );
   }
   if (report.signals.constructedRescuedStates.length > 0) {
@@ -722,6 +756,7 @@ function parseArgs(argv) {
     only: [],
     gapsDirs: [],
     gapsRoot: null,
+    expectedGapGroups: [],
     jsonOut: null,
     mdOut: null,
     failOnCrashed: false,
@@ -740,6 +775,12 @@ function parseArgs(argv) {
       opts.failOnBlind = true;
     } else if (arg === "--gaps-root") {
       opts.gapsRoot = resolve(argv[++i] ?? "");
+    } else if (arg === "--expect-gaps-groups") {
+      const raw = argv[++i] ?? "";
+      for (const item of raw.split(",")) {
+        const group = item.trim();
+        if (group.length > 0) opts.expectedGapGroups.push(group);
+      }
     } else if (arg === "--gaps-dir") {
       const spec = argv[++i] ?? "";
       const eq = spec.indexOf("=");
@@ -904,6 +945,9 @@ async function main() {
     reachByProperty,
     v8ByFile,
     gaps,
+    expectCredentialFreeReach: !opts.staticOnly,
+    onlyFiles: opts.only,
+    expectedGapGroups: opts.expectedGapGroups,
   });
   const markdown = renderMarkdownReport(report);
   process.stdout.write(markdown);
@@ -917,15 +961,37 @@ async function main() {
     writeFileSync(opts.mdOut, markdown);
   }
 
-  if (opts.failOnCrashed && report.signals.crashedGapFiles.length > 0) {
-    process.stderr.write("Error: crashed mutants present in oracle-gaps.\n");
+  const checkCrashed = opts.failOnCrashed || opts.gapsRoot !== null;
+  if (checkCrashed && report.signals.crashedGapFiles.length > 0) {
+    process.stderr.write(
+      `Error: crashed mutants present in oracle-gaps: ${report.signals.crashedGapFiles.map((f) => `${f.file} (${f.crashed})`).join(", ")}\n`
+    );
+    process.exit(1);
+  }
+  if (
+    opts.expectedGapGroups.length > 0 &&
+    report.signals.missingGapGroups.length > 0
+  ) {
+    process.stderr.write(
+      `Error: expected oracle-gaps groups missing from report: ${report.signals.missingGapGroups.join(", ")}\n`
+    );
     process.exit(1);
   }
   if (
     opts.failOnUnreachedState &&
-    report.signals.unreachedDeclaredStates.length > 0
+    (report.signals.unreachedDeclaredStates.length > 0 ||
+      report.signals.unobservedCredentialFreeProperties.length > 0)
   ) {
-    process.stderr.write("Error: declared oracle states were never reached.\n");
+    if (report.signals.unobservedCredentialFreeProperties.length > 0) {
+      process.stderr.write(
+        `Error: credential-free oracle properties produced no reach output: ${report.signals.unobservedCredentialFreeProperties.join(", ")}\n`
+      );
+    }
+    if (report.signals.unreachedDeclaredStates.length > 0) {
+      process.stderr.write(
+        "Error: declared oracle states were never reached.\n"
+      );
+    }
     process.exit(1);
   }
   if (opts.failOnBlind && report.signals.blindReachProperties.length > 0) {
