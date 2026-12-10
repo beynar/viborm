@@ -122,6 +122,17 @@ export const text = (value: unknown): string =>
     typeof each === "bigint" ? `${each}n` : each
   );
 
+const keyPart = (v: unknown): unknown => {
+  if (v === null || typeof v === "boolean" || typeof v === "string") return v;
+  if (v === undefined) return ["u"];
+  if (typeof v === "number" || typeof v === "bigint") return ["n", `${v}`];
+  if (v instanceof Date) return ["d", `${v.getTime()}`];
+  if (v instanceof Uint8Array) return ["b", ...v];
+  if (isArr(v)) return ["a", v.map(keyPart)];
+  if (v instanceof Pending) return ["p", `${v}`];
+  return ["o", String(v)];
+};
+
 const pick = (row: Input, fields: Iterable<string>): Input => {
   const out: Input = {};
   for (const field of fields) out[field] = row[field];
@@ -578,12 +589,10 @@ export class Store {
   #name(model: AnyModel, values: Input): string {
     const keys = this.#schema.keys(model);
     if (keys.length === 0) return `${nameOf(model)}#${++this.#made}`;
-    return `${nameOf(model)}:${keys
-      .map((field) => {
-        const value = values[field];
-        return value instanceof Date ? value.toISOString() : String(value);
-      })
-      .join("|")}`;
+    return JSON.stringify([
+      nameOf(model),
+      ...keys.map((field) => keyPart(values[field])),
+    ]);
   }
 
   #of({ edge, of }: NonNullable<Question["member"]>): Input {

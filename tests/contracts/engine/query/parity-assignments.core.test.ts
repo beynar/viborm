@@ -134,7 +134,7 @@ describe("the update language is consumed once", () => {
     });
     await client.$disconnect();
     const update = driver.calls.find((call) => call.sql.startsWith("UPDATE"));
-    expect(update?.sql).toContain('"score" = "score" + ?');
+    expect(update?.sql).toContain('"score" + CAST(? AS INTEGER)');
     expect(update?.params).toContain(2);
   });
 
@@ -153,7 +153,7 @@ describe("the update language is consumed once", () => {
     });
     await client.$disconnect();
     const update = driver.calls.find((call) => call.sql.startsWith("UPDATE"));
-    expect(update?.sql).toContain('"score" = "score" + ?');
+    expect(update?.sql).toContain('"score" + CAST(? AS INTEGER)');
     expect(update?.params).toContain(2);
     expect(update?.params).toContainEqual(JSON.stringify(ADVERSARIAL));
   });

@@ -731,7 +731,7 @@ export class Writer {
     const { model } = question;
     return after(this.insert(model, [row]), (insert) => {
       const q = this.#q;
-      const { identifiers, mutations, set: assignments } = this.adapter;
+      const { identifiers, mutations } = this.adapter;
       const table = tableOf(model);
       const conflict = mutations.onConflict(
         listed(
@@ -742,14 +742,11 @@ export class Writer {
         mutations.onConflictUpdate(
           listed(
             objEntries(set).map(([field, value]) =>
-              assignments.assign(
-                q.column(model, field),
-                q.updateValue(
-                  model,
-                  field,
-                  value,
-                  q.column(model, field, table)
-                )
+              q.updateAssignment(
+                model,
+                field,
+                value,
+                q.column(model, field, table)
               )
             )
           )

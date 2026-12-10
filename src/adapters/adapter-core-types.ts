@@ -1,3 +1,4 @@
+import type { NativeTypeDeclaration } from "@schema/scalars/native-types";
 import type { Sql } from "@sql";
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 
@@ -14,8 +15,14 @@ import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 export interface ArithmeticTarget {
   /** An `int`/`bigInt` column: division truncates toward zero. */
   readonly integer?: boolean;
+  /** The scalar numeric domain the result must remain inside (`int` safe-int, `bigint` int64, `number` finite float). */
+  readonly domain?: "int" | "bigint" | "number";
+  /** The field's declared physical native type, if any (e.g. PG `SMALLINT` vs `OID`). */
+  readonly nativeType?: NativeTypeDeclaration;
   /** The exact decimal domain the result must land back inside. */
   readonly decimal?: DecimalDescriptor;
+  /** Qualified source column when the LHS target must stay unqualified (e.g. `ON CONFLICT DO UPDATE`). */
+  readonly source?: Sql;
 }
 
 /**

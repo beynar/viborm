@@ -803,19 +803,19 @@ export class MySQLAdapter implements DatabaseAdapter {
     increment: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
       target?.decimal
         ? mysqlDecimalDelta(column, by, target.decimal, true)
-        : sql`${column} = ${column} + ${by}`,
+        : sql`${column} = ${target?.source ?? column} + ${by}`,
 
     decrement: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
       target?.decimal
         ? mysqlDecimalDelta(column, by, target.decimal, false)
-        : sql`${column} = ${column} - ${by}`,
+        : sql`${column} = ${target?.source ?? column} - ${by}`,
 
     // A decimal target rounds the product back to the field's scale; every
     // other numeric column keeps MySQL's native multiplication.
     multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
       target?.decimal
         ? mysqlDecimalMultiply(column, by, target.decimal)
-        : sql`${column} = ${column} * ${by}`,
+        : sql`${column} = ${target?.source ?? column} * ${by}`,
 
     // MySQL `/` yields DECIMAL and rounds when assigned to an integer column.
     // Truncate explicitly so integer division matches PostgreSQL and SQLite.
@@ -826,9 +826,10 @@ export class MySQLAdapter implements DatabaseAdapter {
       if (target?.decimal) {
         return mysqlDecimalDivide(column, by, target.decimal);
       }
+      const src = target?.source ?? column;
       return target?.integer
-        ? sql`${column} = TRUNCATE(${column} / ${by}, 0)`
-        : sql`${column} = ${column} / ${by}`;
+        ? sql`${column} = TRUNCATE(${src} / ${by}, 0)`
+        : sql`${column} = ${src} / ${by}`;
     },
 
     push: (column: Sql, values: Sql): Sql =>

@@ -114,9 +114,10 @@ export const logicalDecimalMultiply = (
   integers: ExactIntegerArithmetic,
   column: Sql,
   by: Sql,
-  descriptor: DecimalDescriptor
+  descriptor: DecimalDescriptor,
+  source: Sql = column
 ): Sql => {
-  const scaled = sql`(${column} * ${by} * ${scaleFactorSql(descriptor.scale)})`;
+  const scaled = sql`(${source} * ${by} * ${scaleFactorSql(descriptor.scale)})`;
   const coefficient = halfEvenQuotient(integers, scaled, sql.raw`1`);
   return sql`${column} = ${coefficient} * ${scaleUnitSql(descriptor.scale)}`;
 };
@@ -137,11 +138,12 @@ export const logicalDecimalDivide = (
   integers: ExactIntegerArithmetic,
   column: Sql,
   by: Sql,
-  descriptor: DecimalDescriptor
+  descriptor: DecimalDescriptor,
+  source: Sql = column
 ): Sql => {
   const coefficient = halfEvenQuotient(
     integers,
-    signedNumerator(sql`(${column} * ${scaleFactorSql(descriptor.scale)})`, by),
+    signedNumerator(sql`(${source} * ${scaleFactorSql(descriptor.scale)})`, by),
     sql`ABS(${by})`
   );
   return sql`${column} = ${coefficient} * ${scaleUnitSql(descriptor.scale)}`;

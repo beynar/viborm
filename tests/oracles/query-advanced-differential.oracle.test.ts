@@ -1424,3 +1424,360 @@ oracleProperty<AdvancedQuerySpec, unknown>({
     },
   ],
 });
+
+// =============================================================================
+// 3. Per-Parent Nested Pagination (`take` / `skip` / `cursor` / `distinct` with Ties)
+// =============================================================================
+
+interface NestedTieEntry {
+  readonly id: string;
+  readonly deptId: string;
+  readonly category: string | null;
+  readonly active: boolean;
+  readonly qty: number | null;
+}
+
+const NESTED_TIE_DEPTS: readonly FixedDept[] = [
+  { id: "np1", name: "Parent-A", region: "eu" },
+  { id: "np2", name: "Parent-B", region: "us" },
+  { id: "np3", name: "Parent-Empty", region: null },
+  { id: "np4", name: "Parent-Single", region: "eu" },
+];
+
+// Rich in per-parent ties on `qty` (10, 10, 10, null, null) and `category`
+const NESTED_TIE_ENTRIES: readonly NestedTieEntry[] = [
+  { id: "ne1", deptId: "np1", category: "catA", active: true, qty: 10 },
+  { id: "ne2", deptId: "np1", category: "catA", active: false, qty: 10 },
+  { id: "ne3", deptId: "np1", category: "catB", active: true, qty: 10 },
+  { id: "ne4", deptId: "np1", category: "catB", active: true, qty: 20 },
+  { id: "ne5", deptId: "np1", category: null, active: false, qty: null },
+  { id: "ne6", deptId: "np1", category: "catC", active: false, qty: null },
+  { id: "ne7", deptId: "np2", category: "catA", active: true, qty: 10 },
+  { id: "ne8", deptId: "np2", category: "catA", active: true, qty: 10 },
+  { id: "ne9", deptId: "np2", category: "catB", active: false, qty: 5 },
+  { id: "ne10", deptId: "np2", category: null, active: true, qty: 30 },
+  { id: "ne11", deptId: "np4", category: "catA", active: true, qty: 10 },
+];
+
+let nestedEnvPromise: Promise<PairEnv> | undefined;
+async function ensureNestedPageEnv(): Promise<PairEnv> {
+  if (nestedEnvPromise === undefined) {
+    nestedEnvPromise = (async () => {
+      const pg = getPglite();
+      nsSeq += 1;
+      const ns = `qadv_nested_${nsSeq}`;
+      await pg.exec(`CREATE SCHEMA "${ns}";`);
+      const pgClient = createClient({
+        schema: advSchema,
+        driver: new PGliteDriver({ client: pg, namespace: ns }),
+      });
+      const sqClient = createClient({
+        schema: advSchema,
+        driver: new SQLite3Driver(),
+      });
+      for (const client of [pgClient, sqClient]) {
+        await push(client);
+        await client.dept.createMany({ data: [...NESTED_TIE_DEPTS] });
+        await client.entry.createMany({
+          data: NESTED_TIE_ENTRIES.map((e) => ({
+            id: e.id,
+            deptId: e.deptId,
+            category: e.category,
+            active: e.active,
+            qty: e.qty,
+            score: null,
+            amount: null,
+            label: null,
+            createdAt: null,
+            meta: DbNull,
+          })),
+        });
+      }
+      return { pgClient, sqClient };
+    })();
+  }
+  return nestedEnvPromise;
+}
+
+interface NestedPageSpec {
+  readonly qtyDir: "asc" | "desc";
+  readonly nulls: "first" | "last";
+  readonly idDir: "asc" | "desc";
+  readonly take: number | null;
+  readonly skip: 0 | 1 | 2;
+  readonly cursorId: string | null;
+  readonly distinct: null | "category" | "qty" | "category_active";
+}
+
+const nestedPageSpecArb: fc.Arbitrary<NestedPageSpec> = fc.record({
+  qtyDir: fc.constantFrom<"asc" | "desc">("asc", "desc"),
+  nulls: fc.constantFrom<"first" | "last">("first", "last"),
+  idDir: fc.constantFrom<"asc" | "desc">("asc", "desc"),
+  take: fc.constantFrom<number | null>(null, 1, 2, 3, -1, -2),
+  skip: fc.constantFrom<0 | 1 | 2>(0, 1, 2),
+  cursorId: fc.constantFrom<string | null>(
+    null,
+    "ne1",
+    "ne2",
+    "ne3",
+    "ne5",
+    "ne7",
+    "ne8",
+    "ne11"
+  ),
+  distinct: fc.constantFrom<null | "category" | "qty" | "category_active">(
+    null,
+    "category",
+    "qty",
+    "category_active"
+  ),
+});
+
+interface NestedPageResult {
+  readonly parents: ReadonlyArray<{
+    readonly id: string;
+    readonly entryIds: readonly string[];
+  }>;
+}
+
+function cmpNullableNum(
+  a: number | null,
+  b: number | null,
+  dir: "asc" | "desc",
+  nulls: "first" | "last"
+): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return nulls === "first" ? -1 : 1;
+  if (b === null) return nulls === "first" ? 1 : -1;
+  return dir === "asc" ? a - b : b - a;
+}
+
+function cmpId(a: string, b: string, dir: "asc" | "desc"): number {
+  if (a === b) return 0;
+  return dir === "asc" ? (a < b ? -1 : 1) : a < b ? 1 : -1;
+}
+
+function expectedNestedPage(spec: NestedPageSpec): NestedPageResult {
+  const cmpRow = (a: NestedTieEntry, b: NestedTieEntry): number =>
+    cmpNullableNum(a.qty, b.qty, spec.qtyDir, spec.nulls) ||
+    cmpId(a.id, b.id, spec.idDir);
+
+  const anchor =
+    spec.cursorId === null
+      ? undefined
+      : NESTED_TIE_ENTRIES.find((e) => e.id === spec.cursorId);
+
+  const parents = [...NESTED_TIE_DEPTS]
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map((dept) => {
+      let rows = NESTED_TIE_ENTRIES.filter((e) => e.deptId === dept.id);
+      rows.sort(cmpRow);
+
+      const negative = spec.take !== null && spec.take < 0;
+      const absTake = spec.take === null ? undefined : Math.abs(spec.take);
+
+      // 1. Keyset cursor filter against the cursor anchor's sort tuple
+      if (spec.cursorId !== null) {
+        if (!anchor) return { id: dept.id, entryIds: [] };
+        rows = negative
+          ? rows.filter((r) => cmpRow(r, anchor) <= 0)
+          : rows.filter((r) => cmpRow(r, anchor) >= 0);
+      }
+
+      // 2. Per-parent distinct (preserves first row per distinct key in declared orderBy order)
+      if (spec.distinct !== null) {
+        const seen = new Set<string>();
+        const deduped: NestedTieEntry[] = [];
+        for (const r of rows) {
+          const key =
+            spec.distinct === "category"
+              ? JSON.stringify([r.category])
+              : spec.distinct === "qty"
+                ? JSON.stringify([r.qty])
+                : JSON.stringify([r.category, r.active]);
+          if (!seen.has(key)) {
+            seen.add(key);
+            deduped.push(r);
+          }
+        }
+        rows = deduped;
+      }
+
+      // 3. Per-parent skip + take (positive from start, negative from end)
+      if (negative) {
+        const endExclusive = rows.length - spec.skip;
+        if (endExclusive <= 0) {
+          return { id: dept.id, entryIds: [] };
+        }
+        const start =
+          absTake === undefined ? 0 : Math.max(0, endExclusive - absTake);
+        rows = rows.slice(start, endExclusive);
+      } else {
+        const start = spec.skip;
+        rows =
+          absTake === undefined
+            ? rows.slice(start)
+            : rows.slice(start, start + absTake);
+      }
+
+      return { id: dept.id, entryIds: rows.map((r) => r.id) };
+    });
+
+  return { parents };
+}
+
+async function runNestedPageOnClient(
+  client: AdvClient,
+  spec: NestedPageSpec
+): Promise<NestedPageResult> {
+  const distinct =
+    spec.distinct === "category"
+      ? (["category"] as const)
+      : spec.distinct === "qty"
+        ? (["qty"] as const)
+        : spec.distinct === "category_active"
+          ? (["category", "active"] as const)
+          : undefined;
+
+  const rows = await client.dept.findMany({
+    orderBy: { id: "asc" },
+    select: {
+      id: true,
+      entries: {
+        orderBy: [
+          { qty: { sort: spec.qtyDir, nulls: spec.nulls } },
+          { id: spec.idDir },
+        ],
+        ...(distinct !== undefined ? { distinct: [...distinct] } : {}),
+        ...(spec.cursorId !== null ? { cursor: { id: spec.cursorId } } : {}),
+        ...(spec.skip > 0 ? { skip: spec.skip } : {}),
+        ...(spec.take !== null ? { take: spec.take } : {}),
+        select: { id: true },
+      },
+    },
+  });
+
+  return {
+    parents: rows.map((p) => ({
+      id: p.id,
+      entryIds: p.entries.map((e) => e.id),
+    })),
+  };
+}
+
+oracleProperty<NestedPageSpec, NestedPageResult>({
+  id: "viborm.query.nested-per-parent-pagination",
+  law: {
+    statement:
+      "Per-parent nested `take` (positive and negative), `skip`, `cursor`, and `distinct` over tied nullable sort keys produce identical per-parent child slices on PGlite, SQLite3, and the pure JS reference model.",
+    authority:
+      "src/query-engine/raptor3/shared/sql-queries.ts & src/query-engine/raptor3/shared/query.ts — per-parent relation windowing",
+    limits:
+      "Uses `dept -> entries` fixture with tied `qty`, `category`, and NULL sort keys.",
+  },
+  owns: [
+    "src/query-engine/raptor3/shared/sql-queries.ts",
+    "src/query-engine/raptor3/shared/query.ts",
+  ],
+  histories: {
+    fixed: [
+      {
+        name: "nested-take-skip-with-qty-ties",
+        history: {
+          qtyDir: "asc",
+          nulls: "last",
+          idDir: "asc",
+          take: 2,
+          skip: 1,
+          cursorId: null,
+          distinct: null,
+        },
+      },
+      {
+        name: "nested-cursor-negative-take-with-ties",
+        history: {
+          qtyDir: "desc",
+          nulls: "first",
+          idDir: "asc",
+          take: -2,
+          skip: 1,
+          cursorId: "ne3",
+          distinct: null,
+        },
+      },
+      {
+        name: "nested-distinct-category-with-skip-take",
+        history: {
+          qtyDir: "asc",
+          nulls: "first",
+          idDir: "desc",
+          take: 2,
+          skip: 1,
+          cursorId: null,
+          distinct: "category",
+        },
+      },
+    ],
+    arbitrary: nestedPageSpecArb,
+    fixedSeeds: [20_261_211],
+    runs: 30,
+  },
+  model: expectedNestedPage,
+  driver: async (spec, observe) => {
+    try {
+      const { pgClient, sqClient } = await ensureNestedPageEnv();
+      const pgRes = await runNestedPageOnClient(pgClient, spec);
+      const sqRes = await runNestedPageOnClient(sqClient, spec);
+      observe("pglite", pgRes);
+      observe("sqlite3", sqRes);
+    } catch (error) {
+      observe(
+        "error",
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+      );
+    }
+  },
+  check: (_spec, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `nested per-parent pagination oracle failed: ${String(err)}`,
+        "nested per-parent pagination matches pure model"
+      );
+    }
+    for (const dialect of ["pglite", "sqlite3"] as const) {
+      const actual = observations.find((o) => o.checkpoint === dialect)?.value;
+      const diff = differs(
+        dialect,
+        `${dialect} matches pure per-parent nested pagination model`,
+        actual,
+        expected
+      );
+      if (diff) return diff;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "rejects global take leaking across parents instead of per-parent slicing",
+      law: "pglite matches pure per-parent nested pagination model",
+      history: { fixed: "nested-take-skip-with-qty-ties" },
+      corrupt: (trace) =>
+        trace.map((o) => {
+          if (o.checkpoint !== "pglite") return o;
+          const res = o.value as NestedPageResult;
+          return {
+            ...o,
+            value: {
+              parents: res.parents.map((p, idx) =>
+                idx === 1 ? { ...p, entryIds: [] } : p
+              ),
+            },
+          };
+        }),
+    },
+  ],
+});

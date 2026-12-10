@@ -58,8 +58,11 @@ jobs:
       matrix:
         oracle:
           - cache-tx-consistency
+          - extensions-composed
           - migrations-pull-roundtrip
           - migrations-stateful
+          - nested-writes
+          - numeric-writes
           - on-hooks
           - ordering-keys
           - permissions-rbac
@@ -67,6 +70,8 @@ jobs:
           - query-differential
           - search-hybrid-generated
           - tx-savepoints
+          - views-auto
+          - write-transport
     steps:
       - name: Check out the exact revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,6 +136,7 @@ jobs:
       matrix:
         oracle:
           - concurrency-and-faults
+          - nested-writes-mysql
           - pg-mysql-differential
     services:
       postgres:
@@ -253,6 +259,21 @@ jobs:
             extra_args: "--sample 40"
           - group: search-and-generated
             sources: "src/adapters/databases/sqlite/storage/fts5.ts,src/adapters/databases/postgres/fulltext/tsvector.ts,src/migrations/generated-column.ts"
+            extra_args: "--sample 40"
+          - group: write-store
+            sources: "src/query-engine/raptor3/write/store.ts"
+            extra_args: "--sample 40"
+          - group: write-verbs
+            sources: "src/query-engine/raptor3/write/verbs.ts,src/query-engine/raptor3/write/statements.ts"
+            extra_args: "--sample 40"
+          - group: arithmetic
+            sources: "src/adapters/shared/decimal-arithmetic.ts,src/adapters/databases/sqlite/sqlite-adapter.ts"
+            extra_args: "--sample 40"
+          - group: write-transport
+            sources: "src/query-engine/raptor3/write/send.ts,src/query-engine/bind-budget.ts"
+            extra_args: ""
+          - group: views-auto
+            sources: "src/migrations/drivers/sql.ts,src/migrations/view.ts,src/query-engine/raptor3/kept-view.ts"
             extra_args: "--sample 40"
     steps:
       - name: Check out the exact revision
