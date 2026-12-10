@@ -1379,12 +1379,157 @@ oracleProperty<readonly NumCommand[], null>({
     arbitrary: historyArb,
     fixedSeeds: [20_260_903],
     runs: 35,
+    bases: 2,
+    states: [
+      "bigIntOverflowRefused",
+      "intSafeBoundOverflowRefused",
+      "numberInfinityOverflowRefused",
+      "nullableDivideByZeroRefused",
+      "decimalHalfEvenTieRounded",
+      "decimalPrecisionOverflowRefused",
+    ],
+    measured: ["atomicMutationViaUpdateMany"],
+    constructed: [
+      {
+        name: "bigint-and-int-overflow-with-div0-on-base",
+        enters: [
+          "bigIntOverflowRefused",
+          "intSafeBoundOverflowRefused",
+          "nullableDivideByZeroRefused",
+        ],
+        build: (base) => [
+          {
+            kind: "opBigInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "set",
+            operand: 9223372036854775807n,
+          },
+          {
+            kind: "opBigInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "increment",
+            operand: 1n,
+          },
+          {
+            kind: "opInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "set",
+            operand: 9_007_199_254_740_991,
+          },
+          {
+            kind: "opInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "increment",
+            operand: 1,
+          },
+          {
+            kind: "opInt",
+            rowId: "r1",
+            nullable: true,
+            viaUpdateMany: false,
+            op: "divide",
+            operand: 0,
+          },
+          ...base.slice(0, 15),
+        ],
+      },
+      {
+        name: "number-infinity-and-decimal-half-even-on-base",
+        enters: [
+          "numberInfinityOverflowRefused",
+          "decimalHalfEvenTieRounded",
+          "decimalPrecisionOverflowRefused",
+        ],
+        build: (base) => [
+          {
+            kind: "opNumber",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "set",
+            operand: 1e308,
+          },
+          {
+            kind: "opNumber",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: true,
+            op: "increment",
+            operand: 1e308,
+          },
+          {
+            kind: "opDecimal",
+            rowId: "r1",
+            target: "d",
+            viaUpdateMany: false,
+            op: "set",
+            operand: "0.05",
+          },
+          {
+            kind: "opDecimal",
+            rowId: "r1",
+            target: "d",
+            viaUpdateMany: false,
+            op: "multiply",
+            operand: "0.5",
+          },
+          {
+            kind: "opDecimal",
+            rowId: "r2",
+            target: "dEdge",
+            viaUpdateMany: false,
+            op: "multiply",
+            operand: "2",
+          },
+          ...base.slice(0, 15),
+        ],
+      },
+    ],
   },
   model: () => null,
   driver: async (commands, observe) => {
     const { pgClient, sqClient } = await ensureNumEnv();
     const pg = await runDialectHistory(pgClient, "postgres", commands);
     const sqlite = await runDialectHistory(sqClient, "sqlite", commands);
+    const sqModel = cloneRows(initialRows());
+    for (const cmd of commands) {
+      if (cmd.viaUpdateMany) observe("reach", "atomicMutationViaUpdateMany");
+      const res = evaluateModelStep(sqModel, cmd, "sqlite");
+      if (res.kind !== "must-refuse") {
+        if (
+          cmd.kind === "opDecimal" &&
+          cmd.target === "d" &&
+          (cmd.op === "multiply" || cmd.op === "divide") &&
+          (cmd.operand === "0.5" || cmd.operand === "8")
+        ) {
+          observe("reach", "decimalHalfEvenTieRounded");
+        }
+        sqModel[cmd.rowId] = res.value;
+      } else if (
+        cmd.op === "divide" &&
+        (cmd.operand === 0 || cmd.operand === 0n)
+      ) {
+        if (cmd.kind !== "opDecimal" && cmd.nullable) {
+          observe("reach", "nullableDivideByZeroRefused");
+        }
+      } else if (cmd.kind === "opBigInt") {
+        observe("reach", "bigIntOverflowRefused");
+      } else if (cmd.kind === "opInt") {
+        observe("reach", "intSafeBoundOverflowRefused");
+      } else if (cmd.kind === "opNumber") {
+        observe("reach", "numberInfinityOverflowRefused");
+      } else if (cmd.kind === "opDecimal") {
+        observe("reach", "decimalPrecisionOverflowRefused");
+      }
+    }
     observe("result", summarizeRun(pg, sqlite));
   },
   check: (_commands, observations) => {

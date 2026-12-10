@@ -920,6 +920,75 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
     arbitrary: vaHistoryArb,
     fixedSeeds: [20_260_906],
     runs: 25,
+    bases: 2,
+    states: [
+      "groupKeyMoveEmptiesOldGroup",
+      "grandparentRegionCascadeUpdatesView",
+      "customerSetNullUpdatesFilteredView",
+      "savepointRollbackRevertsViewTrigger",
+      "upsertCreatesAndUpdatesView",
+    ],
+    measured: ["refusedWriteLeavesViewUnchanged"],
+    constructed: [
+      {
+        name: "group-key-move-empties-group-on-base",
+        enters: ["groupKeyMoveEmptiesOldGroup", "upsertCreatesAndUpdatesView"],
+        build: (base) => [
+          {
+            kind: "updateSale",
+            id: "s1",
+            newShopId: "sh2",
+            newStatus: "paid",
+            newAmount: 10,
+            newMemo: "note-a",
+          },
+          {
+            kind: "updateSale",
+            id: "s2",
+            newShopId: "sh2",
+            newStatus: "paid",
+            newAmount: 25,
+            newMemo: null,
+          },
+          {
+            kind: "upsertSale",
+            id: "s5",
+            shopId: "sh2",
+            status: "paid",
+            amount: 100,
+          },
+          ...base.slice(0, 7),
+        ],
+      },
+      {
+        name: "cascade-setnull-and-savepoint-rollback-on-base",
+        enters: [
+          "grandparentRegionCascadeUpdatesView",
+          "customerSetNullUpdatesFilteredView",
+          "savepointRollbackRevertsViewTrigger",
+        ],
+        build: (base) => [
+          {
+            kind: "savepointRollback",
+            outerSaleId: "sp1",
+            outerShopId: "sh1",
+            innerMoveSaleId: "s1",
+            innerShopId: "sh3",
+          },
+          {
+            kind: "cascadeDelete",
+            target: "region",
+            id: "reg2",
+          },
+          {
+            kind: "cascadeDelete",
+            target: "customer",
+            id: "c1",
+          },
+          ...base.slice(0, 7),
+        ],
+      },
+    ],
   },
   model: (commands) => {
     let st = initialModelState();
@@ -945,6 +1014,39 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
         env.sqSecondPushOps,
         commands
       );
+      let st = initialModelState();
+      for (const cmd of commands) {
+        const beforeGroups = new Set(
+          computeModelViews(st).byShop.map((g) => g.shopId)
+        );
+        const step = applyVaCommandToModel(st, cmd);
+        if (!step.ok) {
+          observe("reach", "refusedWriteLeavesViewUnchanged");
+          continue;
+        }
+        const afterGroups = new Set(
+          computeModelViews(step.state).byShop.map((g) => g.shopId)
+        );
+        if (
+          cmd.kind === "updateSale" &&
+          [...beforeGroups].some((g) => !afterGroups.has(g))
+        ) {
+          observe("reach", "groupKeyMoveEmptiesOldGroup");
+        }
+        if (cmd.kind === "cascadeDelete" && cmd.target === "region") {
+          observe("reach", "grandparentRegionCascadeUpdatesView");
+        }
+        if (cmd.kind === "cascadeDelete" && cmd.target === "customer") {
+          observe("reach", "customerSetNullUpdatesFilteredView");
+        }
+        if (cmd.kind === "savepointRollback") {
+          observe("reach", "savepointRollbackRevertsViewTrigger");
+        }
+        if (cmd.kind === "upsertSale") {
+          observe("reach", "upsertCreatesAndUpdatesView");
+        }
+        st = step.state;
+      }
       observe("views", { pg, sq } satisfies DualViewTrace);
     } catch (err) {
       observe("error", err instanceof Error ? err.message : String(err));

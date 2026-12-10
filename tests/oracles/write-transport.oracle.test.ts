@@ -397,7 +397,11 @@ function ensureBudgetEnvs(): Promise<BudgetEnvs> {
           : new ConfigurableSQLite3Driver({
               maxBindParametersPerStatement: limit,
             });
-        const client = createClient({ schema: budgetSchema, driver });
+        const client = createClient({
+          schema: budgetSchema,
+          driver,
+          findUniqueBatching: true,
+        });
         await push(client);
         return client;
       };
@@ -408,7 +412,11 @@ function ensureBudgetEnvs(): Promise<BudgetEnvs> {
           namespace: ns,
           maxBindParametersPerStatement: limit,
         });
-        const client = createClient({ schema: budgetSchema, driver });
+        const client = createClient({
+          schema: budgetSchema,
+          driver,
+          findUniqueBatching: true,
+        });
         await push(client);
         return client;
       };
@@ -572,7 +580,10 @@ const transportCmdArb: fc.Arbitrary<TransportCmd> = fc.oneof(
       "set"
     ),
     tagIds: fc.oneof(
-      { weight: 2, arbitrary: fc.constant([] as string[]) },
+      {
+        weight: 2,
+        arbitrary: fc.array(tagIdArb, { minLength: 0, maxLength: 0 }),
+      },
       {
         weight: 2,
         arbitrary: fc.array(tagIdArb, { minLength: 1, maxLength: 2 }),
@@ -962,6 +973,62 @@ oracleProperty<readonly TransportCmd[], null>({
     arbitrary: transportHistoryArb,
     fixedSeeds: [20_260_904],
     runs: 25,
+    bases: 2,
+    states: [
+      "nestedAssertionErrorAttributed",
+      "restrictFkRefused",
+      "nestedMultiModelWriteSucceeded",
+      "m2mJunctionWriteSucceeded",
+    ],
+    measured: ["rootNotFoundRefused", "duplicateKeyRefused"],
+    constructed: [
+      {
+        name: "nested-notfound-and-restrict-attribution-on-base",
+        enters: ["nestedAssertionErrorAttributed", "restrictFkRefused"],
+        build: (base) => [
+          {
+            kind: "updateAuthorNested",
+            id: "a1",
+            name: "Alice",
+            createPostId: null,
+            updatePostId: "p6",
+            deletePostId: null,
+            tagMode: "connect",
+            tagIds: [],
+          },
+          {
+            kind: "deleteAuthor",
+            id: "a2",
+          },
+          ...base.slice(0, 8),
+        ],
+      },
+      {
+        name: "nested-multi-model-and-m2m-on-base",
+        enters: ["nestedMultiModelWriteSucceeded", "m2mJunctionWriteSucceeded"],
+        build: (base) => [
+          {
+            kind: "createAuthorNested",
+            id: "a3",
+            email: "a3@ex.test",
+            name: "Carol",
+            postIds: ["p3"],
+            connectTagIds: ["t1"],
+          },
+          {
+            kind: "updateAuthorNested",
+            id: "a1",
+            name: "Bob",
+            createPostId: null,
+            updatePostId: null,
+            deletePostId: null,
+            tagMode: "set",
+            tagIds: ["t2"],
+          },
+          ...base.slice(0, 8),
+        ],
+      },
+    ],
   },
   model: () => null,
   driver: async (commands, observe) => {
@@ -976,6 +1043,26 @@ oracleProperty<readonly TransportCmd[], null>({
         sqBatch: await runTxTrace(envs.sqBatch, commands),
         sqBatchNoIdx: await runTxTrace(envs.sqBatchNoIdx, commands),
       };
+      for (let i = 0; i < commands.length; i++) {
+        const cmd = commands[i]!;
+        const step = out.pgBatchNoIdx.steps[i]!;
+        if (step.ok) {
+          if (cmd.kind === "createAuthorNested" && cmd.postIds.length > 0) {
+            observe("reach", "nestedMultiModelWriteSucceeded");
+          }
+          if (cmd.kind === "updateAuthorNested" && cmd.tagIds.length > 0) {
+            observe("reach", "m2mJunctionWriteSucceeded");
+          }
+        } else if (step.errorClass === "NestedWriteError") {
+          observe("reach", "nestedAssertionErrorAttributed");
+        } else if (step.errorClass === "NotFoundError") {
+          observe("reach", "rootNotFoundRefused");
+        } else if (step.errorClass === "ForeignKeyError") {
+          observe("reach", "restrictFkRefused");
+        } else if (step.errorClass === "UniqueConstraintError") {
+          observe("reach", "duplicateKeyRefused");
+        }
+      }
       observe("traces", out);
     } catch (err) {
       observe("error", err instanceof Error ? err.message : String(err));
@@ -1315,12 +1402,52 @@ oracleProperty<BudgetScenario, null>({
     arbitrary: budgetScenarioArb,
     fixedSeeds: [20_260_905],
     runs: 25,
+    bases: 2,
+    states: [
+      "multiChunkTightBudget7",
+      "nestedChildInsertChunked",
+      "pureBinarySearchWindowSplit",
+    ],
+    measured: ["zeroPureChunkItems"],
+    constructed: [
+      {
+        name: "tight-chunking-and-binary-search-on-base",
+        enters: [
+          "multiChunkTightBudget7",
+          "nestedChildInsertChunked",
+          "pureBinarySearchWindowSplit",
+        ],
+        build: (base) => ({
+          ...base,
+          items: [
+            { id: "i01", label: "alpha", score: 10 },
+            { id: "i02", label: "beta", score: 20 },
+            { id: "i03", label: "gamma", score: 30 },
+            { id: "i04", label: "delta", score: 40 },
+            { id: "i05", label: "alpha", score: 50 },
+          ],
+          nestedEntryCount: 6,
+          pureChunkItemCount: 35,
+          pureBindsPerItem: 3,
+        }),
+      },
+    ],
   },
   model: () => null,
   driver: async (sc, observe) => {
     try {
       await rotateSharedPgIfNeeded();
       const envs = await ensureBudgetEnvs();
+      const uniqueCount = dedupItems(sc.items).length;
+      if (uniqueCount * 3 > 7) observe("reach", "multiChunkTightBudget7");
+      if (sc.nestedEntryCount * 3 > 7) {
+        observe("reach", "nestedChildInsertChunked");
+      }
+      if (sc.pureChunkItemCount === 0) {
+        observe("reach", "zeroPureChunkItems");
+      } else if (sc.pureChunkItemCount * sc.pureBindsPerItem > 100) {
+        observe("reach", "pureBinarySearchWindowSplit");
+      }
       const out: BudgetMatrix = {
         pureError: checkPureBindBudgetInvariants(
           sc.pureChunkItemCount,

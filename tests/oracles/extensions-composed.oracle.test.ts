@@ -526,11 +526,19 @@ function ensureComposedEnv(): Promise<SharedComposedEnv> {
       const ns = "ext_comp_oracle";
       await pg.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
       const pgDriver = new PGliteDriver({ client: pg, namespace: ns });
-      const pgBase = createClient({ schema: composedSchema, driver: pgDriver });
+      const pgBase = createClient({
+        schema: composedSchema,
+        driver: pgDriver,
+        findUniqueBatching: true,
+      });
       await push(pgBase);
 
       const sqDriver = new SQLite3Driver();
-      const sqBase = createClient({ schema: composedSchema, driver: sqDriver });
+      const sqBase = createClient({
+        schema: composedSchema,
+        driver: sqDriver,
+        findUniqueBatching: true,
+      });
       await push(sqBase);
 
       return {
@@ -1266,6 +1274,75 @@ oracleProperty<readonly ComposedCmd[], null>({
     arbitrary: composedHistoryArb,
     fixedSeeds: [20_260_907],
     runs: 25,
+    bases: 2,
+    states: [
+      "concurrentMultiActorBatchIsolated",
+      "appendPastTailTombstone",
+      "orderingMoveAcrossTombstone",
+      "softDeleteInvalidatesCacheAndHooks",
+      "rolledBackTxSilentOnHooksAndCache",
+    ],
+    measured: ["permissionDeniedWrite"],
+    constructed: [
+      {
+        name: "batch-append-and-move-across-tombstones-on-base",
+        enters: [
+          "concurrentMultiActorBatchIsolated",
+          "appendPastTailTombstone",
+          "orderingMoveAcrossTombstone",
+        ],
+        build: (base) => [
+          {
+            kind: "readAndBatchProbe",
+            actorA: 0,
+            scopeA: 0,
+            actorB: 4,
+            scopeB: 0,
+            probeIds: ["p0", "p1", "p2", "p4", "p6"],
+          },
+          {
+            kind: "createPost",
+            actorIdx: 4,
+            scopeIdx: 0,
+            id: "p7",
+            tenantId: "b",
+            ownerId: "bob",
+            published: true,
+            score: 77,
+          },
+          {
+            kind: "movePost",
+            actorIdx: 2,
+            id: "p3",
+            position: "first",
+            anchorId: "p0",
+          },
+          ...base.slice(0, 5),
+        ],
+      },
+      {
+        name: "soft-delete-and-rollback-tx-on-base",
+        enters: [
+          "softDeleteInvalidatesCacheAndHooks",
+          "rolledBackTxSilentOnHooksAndCache",
+        ],
+        build: (base) => [
+          {
+            kind: "softDeletePost",
+            actorIdx: 2,
+            scopeIdx: 0,
+            id: "p1",
+          },
+          {
+            kind: "rollbackTx",
+            actorIdx: 2,
+            id: "p0",
+            score: 555,
+          },
+          ...base.slice(0, 6),
+        ],
+      },
+    ],
   },
   model: () => null,
   driver: async (commands, observe) => {
@@ -1273,6 +1350,25 @@ oracleProperty<readonly ComposedCmd[], null>({
     const { pgBase, sqBase } = await ensureComposedEnv();
     const pg = await runComposedHistory(pgBase, "postgres", commands);
     const sq = await runComposedHistory(sqBase, "sqlite", commands);
+    for (let i = 0; i < commands.length; i++) {
+      const cmd = commands[i]!;
+      const ok = pg.stepOutcomes[i] === true;
+      if (!ok) {
+        observe("reach", "permissionDeniedWrite");
+        continue;
+      }
+      if (cmd.kind === "readAndBatchProbe") {
+        observe("reach", "concurrentMultiActorBatchIsolated");
+      } else if (cmd.kind === "createPost" && cmd.tenantId === "b") {
+        observe("reach", "appendPastTailTombstone");
+      } else if (cmd.kind === "movePost") {
+        observe("reach", "orderingMoveAcrossTombstone");
+      } else if (cmd.kind === "softDeletePost") {
+        observe("reach", "softDeleteInvalidatesCacheAndHooks");
+      } else if (cmd.kind === "rollbackTx") {
+        observe("reach", "rolledBackTxSilentOnHooksAndCache");
+      }
+    }
     observe("composed", { pg, sq } satisfies DualComposedResult);
   },
   check: (_commands, observations) => {

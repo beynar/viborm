@@ -1499,6 +1499,95 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
     arbitrary: nwHistoryArb,
     fixedSeeds: [20_260_901],
     runs: 25,
+    bases: 2,
+    states: [
+      "compoundKeyPipeCollision",
+      "selfRelationSetNullCascade",
+      "implicitM2mConnectOrCreate",
+      "throughJunctionWrite",
+      "polymorphicUpsert",
+      "restrictDeleteRefused",
+    ],
+    measured: ["failedWritePreservedTables"],
+    constructed: [
+      {
+        name: "compound-pipe-collision-on-base",
+        enters: ["compoundKeyPipeCollision"],
+        build: (base) => [
+          {
+            kind: "updateOrgCompoundKids",
+            orgId: "o|1",
+            title: "Updated",
+            updates: [
+              { a: "x|y", b: "z", v: 10 },
+              { a: "x", b: "y|z", v: 20 },
+            ],
+            deletes: [],
+            upserts: [],
+          },
+          ...base.slice(0, 7),
+        ],
+      },
+      {
+        name: "self-relation-setnull-and-m2m-on-base",
+        enters: [
+          "selfRelationSetNullCascade",
+          "implicitM2mConnectOrCreate",
+          "throughJunctionWrite",
+        ],
+        build: (base) => [
+          {
+            kind: "createOrgWithKids",
+            id: "o2",
+            title: "ChildOrg",
+            parentOrgId: "o|1",
+            kids: [],
+            connectTagIds: ["t|1"],
+            createNoteId: null,
+          },
+          {
+            kind: "updateOrgTags",
+            orgId: "o2",
+            mode: "connectOrCreate",
+            tagIds: ["t:3"],
+          },
+          {
+            kind: "updateOrgMembers",
+            orgId: "o2",
+            mode: "connect",
+            personIds: ["p|1"],
+          },
+          {
+            kind: "deleteOrg",
+            id: "o|1",
+          },
+          ...base.slice(0, 4),
+        ],
+      },
+      {
+        name: "polymorphic-and-restrict-refusal-on-base",
+        enters: ["polymorphicUpsert", "restrictDeleteRefused"],
+        build: (base) => [
+          {
+            kind: "upsertNotePoly",
+            noteId: "n2",
+            text: "poly",
+            targetKind: "person",
+            targetId: "p|1",
+          },
+          {
+            kind: "createGuarded",
+            id: "g1",
+            ownerId: "p|1",
+          },
+          {
+            kind: "deletePerson",
+            id: "p|1",
+          },
+          ...base.slice(0, 5),
+        ],
+      },
+    ],
   },
   model: runModelHistory,
   driver: async (commands, observe) => {
@@ -1506,6 +1595,40 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
       const { pgClient, sqClient } = await ensureNwEnv();
       const pgRes = await runLiveHistory(pgClient, commands);
       const sqRes = await runLiveHistory(sqClient, commands);
+      for (let i = 0; i < commands.length; i++) {
+        const cmd = commands[i]!;
+        const ok = pgRes.outcomes[i] === true;
+        if (!ok) {
+          observe("reach", "failedWritePreservedTables");
+        }
+        if (
+          ok &&
+          cmd.kind === "updateOrgCompoundKids" &&
+          cmd.updates.some((u) => u.a === "x|y" && u.b === "z") &&
+          cmd.updates.some((u) => u.a === "x" && u.b === "y|z")
+        ) {
+          observe("reach", "compoundKeyPipeCollision");
+        }
+        if (ok && cmd.kind === "deleteOrg" && cmd.id === "o|1") {
+          observe("reach", "selfRelationSetNullCascade");
+        }
+        if (
+          ok &&
+          cmd.kind === "updateOrgTags" &&
+          cmd.mode === "connectOrCreate"
+        ) {
+          observe("reach", "implicitM2mConnectOrCreate");
+        }
+        if (ok && cmd.kind === "updateOrgMembers") {
+          observe("reach", "throughJunctionWrite");
+        }
+        if (ok && cmd.kind === "upsertNotePoly") {
+          observe("reach", "polymorphicUpsert");
+        }
+        if (!ok && cmd.kind === "deletePerson") {
+          observe("reach", "restrictDeleteRefused");
+        }
+      }
       observe("pglite", pgRes);
       observe("sqlite3", sqRes);
     } catch (error) {
@@ -1728,11 +1851,38 @@ oracleProperty<FlatEquivScenario, DbSnapshot>({
     arbitrary: flatEquivArb,
     fixedSeeds: [20_260_902],
     runs: 15,
+    bases: 2,
+    states: ["upsertCreatesFreshHostileKid", "upsertUpdatesExistingHostileKid"],
+    constructed: [
+      {
+        name: "upsert-fresh-hostile-kid-on-base",
+        enters: ["upsertCreatesFreshHostileKid"],
+        build: (base) => ({
+          ...base,
+          upsertA: "|",
+          upsertB: "null",
+        }),
+      },
+      {
+        name: "upsert-existing-hostile-kid-on-base",
+        enters: ["upsertUpdatesExistingHostileKid"],
+        build: (base) => ({
+          ...base,
+          upsertA: "x|y",
+          upsertB: "z",
+        }),
+      },
+    ],
   },
   model: expectedFlatEquiv,
   driver: async (sc, observe) => {
     try {
       const { pgClient, sqClient } = await ensureNwEnv();
+      if (sc.upsertA === "x|y" && sc.upsertB === "z") {
+        observe("reach", "upsertUpdatesExistingHostileKid");
+      } else {
+        observe("reach", "upsertCreatesFreshHostileKid");
+      }
 
       // Run nested on PG and SQLite
       const runNested = async (client: NwClient) => {

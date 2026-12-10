@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildConfidenceReport,
+  discoverOracleProperties,
+  extractOracleMetadata,
+  PROJECT_ROOT,
+  parseReachOutput,
+  renderMarkdownReport,
+  summarizeOracleGaps,
+  summarizeV8Coverage,
+} from "./oracle-confidence.mjs";
+
+test("extractOracleMetadata parses owns, states, probes, measured, constructed, and calibrations", () => {
+  const sample = `
+    oracleProperty({
+      id: "viborm.sample.prop",
+      owns: ["src/a.ts#fn", "src/b.ts", "src/a.ts"],
+      histories: {
+        states: ["s1", { name: "s2", probe: "viborm#s2" }],
+        measured: ["m1"],
+        fixed: [{ name: "f1", history: [] }],
+        constructed: [{ name: "c1", enters: ["s1", "s2"], build: (b) => b }],
+        arbitrary: arb,
+        fixedSeeds: [1],
+        runs: 10,
+      },
+      calibrations: [{ name: "cal1" }, { name: "cal2" }],
+    });
+  `;
+  const [meta] = extractOracleMetadata(
+    sample,
+    "tests/oracles/sample.oracle.test.ts",
+    "credential-free"
+  );
+  assert.equal(meta.id, "viborm.sample.prop");
+  assert.deepEqual(meta.owns, ["src/a.ts", "src/b.ts"]);
+  assert.deepEqual(meta.states, ["s1", "s2"]);
+  assert.deepEqual(meta.measured, ["m1"]);
+  assert.deepEqual(meta.probes, [{ name: "s2", probe: "viborm#s2" }]);
+  assert.deepEqual(meta.constructed, [{ name: "c1", enters: ["s1", "s2"] }]);
+  assert.equal(meta.fixedCount, 1);
+  assert.equal(meta.calibrationCount, 2);
+});
+
+test("discoverOracleProperties covers every oracle file and enforces non-empty owns + states on new write oracles", () => {
+  const props = discoverOracleProperties(PROJECT_ROOT);
+  assert.ok(
+    props.length >= 40,
+    `expected >= 40 properties, got ${props.length}`
+  );
+  for (const prop of props) {
+    assert.ok(
+      prop.owns.length > 0,
+      `oracle property ${prop.id} in ${prop.file} must declare owns`
+    );
+  }
+  const byId = new Map(props.map((p) => [p.id, p]));
+  for (const id of [
+    "viborm.write.nested-writes-differential",
+    "viborm.write.nested-equals-flat-tx",
+    "viborm.write.numeric-arithmetic-exactness",
+    "viborm.write.transport-dialogue-vs-batch",
+    "viborm.write.bind-budget-chunking-invariance",
+    "viborm.views.auto-maintained-triggers",
+    "viborm.extensions.composed-stack-invariants",
+    "viborm.docker.nested-writes-pg-mysql-parity",
+    "viborm.docker.concurrent-auto-view-group-writes",
+  ]) {
+    const p = byId.get(id);
+    assert.ok(p, `missing oracle property ${id}`);
+    assert.ok(p.states.length > 0, `${id} must declare explicit states`);
+    assert.ok(
+      p.constructed.length > 0,
+      `${id} must declare constructed histories`
+    );
+    assert.ok(
+      p.calibrationCount > 0,
+      `${id} must declare at least one calibration`
+    );
+  }
+});
+
+test("parseReachOutput separates generated reach from constructed rescue", () => {
+  const stdout = [
+    '\u001b[32m·\u001b[39mviborm.demo.prop fixed seed 1: c1 reach {"a":2,"b":2}',
+    '··viborm.demo.prop fixed seed 1: generated reach {"a":5,"b":0}',
+    'viborm.demo.prop random seed: c1 reach {"a":2,"b":2}',
+    'viborm.demo.prop random seed: generated reach {"a":4,"b":0}',
+  ].join("\n");
+  const parsed = parseReachOutput(stdout);
+  assert.equal(parsed["viborm.demo.prop"].units, 4);
+  assert.equal(parsed["viborm.demo.prop"].totalByState.a, 13);
+  assert.equal(parsed["viborm.demo.prop"].totalByState.b, 4);
+  assert.equal(parsed["viborm.demo.prop"].generatedByState.b, 0);
+  assert.equal(parsed["viborm.demo.prop"].constructedByState.b, 4);
+});
+
+test("buildConfidenceReport combines reach, V8 oracle-only coverage, and oracle-gaps without arbitrary thresholds", () => {
+  const properties = [
+    {
+      id: "viborm.demo.prop",
+      file: "tests/oracles/demo.oracle.test.ts",
+      suite: "credential-free",
+      owns: ["src/demo.ts"],
+      states: ["sHit", "sRescued", "sMissed"],
+      measured: ["m1"],
+      probes: [],
+      constructed: [{ name: "c1", enters: ["sHit", "sRescued"] }],
+      fixedCount: 1,
+      calibrationCount: 1,
+      isEnumerated: false,
+    },
+  ];
+  const reachByProperty = parseReachOutput(
+    [
+      'viborm.demo.prop fixed seed 1: c1 reach {"sHit":2,"sRescued":2,"sMissed":0}',
+      'viborm.demo.prop fixed seed 1: generated reach {"sHit":3,"sRescued":0,"sMissed":0}',
+    ].join("\n")
+  );
+  const v8ByFile = summarizeV8Coverage(
+    {
+      [`${PROJECT_ROOT}/src/demo.ts`]: {
+        s: { 0: 5, 1: 0, 2: 3, 3: 1 },
+        f: { 0: 1, 1: 0 },
+        b: { 0: [2, 0], 1: [1, 1] },
+      },
+    },
+    PROJECT_ROOT
+  );
+  const gaps = summarizeOracleGaps([
+    {
+      group: "demo",
+      results: [
+        { source: "src/demo.ts", outcome: "killed" },
+        { source: "src/demo.ts", outcome: "killed" },
+        { source: "src/demo.ts", outcome: "unreached" },
+        {
+          source: "src/demo.ts",
+          outcome: "survived",
+          class: "not-observed",
+        },
+        { source: "src/demo.ts", outcome: "crashed" },
+        { source: "src/demo.ts", outcome: "random-only-kill" },
+      ],
+    },
+  ]);
+
+  const report = buildConfidenceReport({
+    properties,
+    reachByProperty,
+    v8ByFile,
+    gaps,
+  });
+
+  assert.equal(report.properties[0].statesHit, 2);
+  assert.deepEqual(report.properties[0].unreachedStates, ["sMissed"]);
+  assert.deepEqual(report.properties[0].generatedOnlyMisses, ["sRescued"]);
+  assert.equal(report.ownedFiles[0].v8.statements.pct, 75);
+  assert.equal(report.ownedFiles[0].v8.branches.pct, 75);
+  // 5 reached (6 total - 1 unreached), 2 killed => 40.0%
+  assert.equal(report.ownedFiles[0].gaps.effectiveKillPct, 40);
+  assert.equal(report.signals.crashedGapFiles.length, 1);
+  assert.equal(report.signals.notObservedGapFiles.length, 1);
+  assert.equal(report.signals.randomOnlyKillFiles.length, 1);
+
+  const md = renderMarkdownReport(report);
+  assert.ok(md.includes("VibORM Oracle Confidence Report"));
+  assert.ok(md.includes("`sRescued`"));
+  assert.ok(md.includes("40.0% (2/5)"));
+});
