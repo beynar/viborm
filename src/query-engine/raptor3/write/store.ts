@@ -122,6 +122,17 @@ export const text = (value: unknown): string =>
     typeof each === "bigint" ? `${each}n` : each
   );
 
+const keyPart = (v: unknown): unknown => {
+  if (v === null || typeof v === "boolean" || typeof v === "string") return v;
+  if (v === undefined) return ["u"];
+  if (typeof v === "number" || typeof v === "bigint") return ["n", `${v}`];
+  if (v instanceof Date) return ["d", `${v.getTime()}`];
+  if (v instanceof Uint8Array) return ["b", ...v];
+  if (isArr(v)) return ["a", v.map(keyPart)];
+  if (v instanceof Pending) return ["p", `${v}`];
+  return ["o", String(v)];
+};
+
 const pick = (row: Input, fields: Iterable<string>): Input => {
   const out: Input = {};
   for (const field of fields) out[field] = row[field];
@@ -580,18 +591,7 @@ export class Store {
     if (keys.length === 0) return `${nameOf(model)}#${++this.#made}`;
     return JSON.stringify([
       nameOf(model),
-      ...keys.map((field) => {
-        const v = values[field];
-        if (v === null || typeof v === "boolean" || typeof v === "string") {
-          return v;
-        }
-        if (v === undefined) return ["u"];
-        if (v instanceof Date) return v.toISOString();
-        if (v instanceof Uint8Array) return ["b", ...v];
-        if (typeof v === "number" || typeof v === "bigint")
-          return ["n", `${v}`];
-        return String(v);
-      }),
+      ...keys.map((field) => keyPart(values[field])),
     ]);
   }
 

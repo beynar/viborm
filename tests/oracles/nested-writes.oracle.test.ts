@@ -1891,3 +1891,71 @@ test("viborm.write.nested-writes-differential: every command kind succeeds in >=
     ).toBeGreaterThanOrEqual(0.2);
   }
 });
+
+test("viborm.write.nested-writes: auto-increment parent Pending ID and BigInt[]/string[] compound PKs stay injective", async () => {
+  const ns = nextNs("nw_listpk");
+  const pg = getPglite();
+  await pg.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
+
+  const batchParent = s
+    .model({
+      id: s.int().id().increment(),
+      name: s.string(),
+      items: s.toMany(() => batchItem),
+    })
+    .map("batch_parent");
+
+  const batchItem = s
+    .model({
+      label: s.string(),
+      codes: s.bigInt().array(),
+      tags: s.string().array(),
+      parentId: s.int(),
+      parent: s
+        .toOne(() => batchParent)
+        .fields("parentId")
+        .references("id")
+        .onDelete("cascade"),
+    })
+    .id(["label", "codes", "tags"])
+    .map("batch_item");
+
+  const listSchema = { batchParent, batchItem };
+  const driver = new PGliteDriver({ client: pg, namespace: ns });
+  const client = createClient({
+    driver,
+    schema: listSchema,
+  } satisfies VibORMConfig<typeof listSchema>);
+
+  try {
+    await push(client);
+
+    const created = await client.batchParent.create({
+      data: {
+        name: "root",
+        items: {
+          create: [
+            { label: "part", codes: [1n, 2n], tags: ["a,b", "c"] },
+            { label: "part", codes: [1n, 2n], tags: ["a", "b,c"] },
+          ],
+        },
+      },
+      select: {
+        id: true,
+        name: true,
+        items: {
+          select: { label: true, codes: true, tags: true },
+          orderBy: { tags: "asc" },
+        },
+      },
+    });
+
+    expect(created.id).toBeGreaterThan(0);
+    expect(created.items).toEqual([
+      { label: "part", codes: [1n, 2n], tags: ["a", "b,c"] },
+      { label: "part", codes: [1n, 2n], tags: ["a,b", "c"] },
+    ]);
+  } finally {
+    await pg.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
+  }
+});
