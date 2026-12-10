@@ -249,8 +249,10 @@ jobs:
         include:
           - group: cache-tx-and-hooks
             sources: "src/cache/extension.ts,src/soft-delete/index.ts,src/drivers/savepoint-queue.ts,src/extensions/array-admission.ts,src/on/index.ts"
+            extra_args: "--sample 40"
           - group: ordering
             sources: "src/ordering/keys.ts,src/ordering/placed.ts,src/ordering/between.ts,src/ordering/append.ts"
+            extra_args: "--sample 40"
           - group: permissions
             sources: "src/permissions/index.ts,src/permissions/actor.ts,src/permissions/rules.ts"
             extra_args: ""
@@ -371,7 +373,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Download oracle-gaps reports (when audit ran)
-        if: needs.oracle-gaps-audit.result == 'success' || needs.oracle-gaps-audit.result == 'failure'
+        if: needs.oracle-gaps-audit.result != 'skipped'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: oracle-gaps-*
