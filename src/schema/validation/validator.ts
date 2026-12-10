@@ -218,8 +218,7 @@ function buildSchemaAndContext(models: Record<string, Model<any>>): {
   const modelToName = new Map<Model<any>, string>();
   const tableToModels = new Map<string, string[]>();
 
-  for (const name in models) {
-    if (!Object.hasOwn(models, name)) continue;
+  for (const name of Object.keys(models)) {
     const model = models[name]!;
     schema.set(name, model);
     modelToName.set(model, name);

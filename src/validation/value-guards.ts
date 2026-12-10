@@ -60,7 +60,7 @@ export function isUint8Array(value: unknown): value is Uint8Array {
 const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
   "byteLength"
-)?.get;
+)!.get!;
 
 /**
  * Identifies an ArrayBuffer — including one from another realm — by its
@@ -68,7 +68,6 @@ const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
  */
 export function isArrayBuffer(value: unknown): value is ArrayBuffer {
   if (value === null || typeof value !== "object") return false;
-  if (!arrayBufferByteLength) return false;
   try {
     const proto = Object.getPrototypeOf(value);
     if (

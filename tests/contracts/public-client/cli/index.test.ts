@@ -97,4 +97,50 @@ describe("CLI entrypoint", () => {
     expect(output).toContain("push");
     expect(output).toContain("migrate");
   });
+
+  it("flushes buffered stdout/stderr streams before exiting", async () => {
+    vi.resetModules();
+    const previousCode = process.exitCode;
+    const parse = vi
+      .spyOn(Command.prototype, "parseAsync")
+      .mockResolvedValue(new Command());
+    const descriptor = Object.getOwnPropertyDescriptor(
+      process.stdout,
+      "writableLength"
+    );
+    Object.defineProperty(process.stdout, "writableLength", {
+      value: 1,
+      configurable: true,
+    });
+    let flushed = false;
+    const write = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation((_chunk, cb) => {
+        flushed = true;
+        if (typeof cb === "function") (cb as () => void)();
+        return true;
+      });
+    const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+      throw new ProcessExitError(Number(code ?? 0));
+    });
+    try {
+      await expect(import("@src/cli/index")).rejects.toBeInstanceOf(
+        ProcessExitError
+      );
+      expect(flushed).toBe(true);
+    } finally {
+      if (descriptor)
+        Object.defineProperty(process.stdout, "writableLength", descriptor);
+      else
+        Reflect.deleteProperty(
+          process.stdout as unknown as Record<string, unknown>,
+          "writableLength"
+        );
+      parse.mockRestore();
+      write.mockRestore();
+      exit.mockRestore();
+      process.exitCode = previousCode;
+      vi.resetModules();
+    }
+  });
 });

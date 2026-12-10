@@ -177,15 +177,12 @@ export class Kept extends Map<string, ResolvedKept> implements Tombstones {
 /** Map each declared junction model in `schema` to the `holder.field` slot that owns it. */
 function buildJunctionHolders(schema: Schema): Map<unknown, string> {
   const holders = new Map<unknown, string>();
-  for (const holder in schema) {
-    if (!Object.hasOwn(schema, holder)) continue;
+  for (const holder of Object.keys(schema)) {
     const relations = schema[holder]!["~"].state.relations;
-    for (const field in relations) {
-      if (!Object.hasOwn(relations, field)) continue;
+    for (const field of Object.keys(relations)) {
       const internal = (relations[field] as AnyRelation)["~"];
       if (internal.state.junction?.model !== undefined) {
-        const target = internal.settleJunctionModel!();
-        if (!holders.has(target)) holders.set(target, `${holder}.${field}`);
+        holders.set(internal.settleJunctionModel!(), `${holder}.${field}`);
       }
     }
   }

@@ -65,6 +65,7 @@ jobs:
           - permissions-rbac
           - query-advanced-differential
           - query-differential
+          - search-hybrid-generated
           - tx-savepoints
     steps:
       - name: Check out the exact revision
@@ -249,6 +250,9 @@ jobs:
             extra_args: ""
           - group: permissions-compile
             sources: "src/permissions/compile.ts"
+            extra_args: "--sample 40"
+          - group: search-and-generated
+            sources: "src/adapters/databases/sqlite/storage/fts5.ts,src/adapters/databases/postgres/fulltext/tsvector.ts,src/migrations/generated-column.ts"
             extra_args: "--sample 40"
     steps:
       - name: Check out the exact revision

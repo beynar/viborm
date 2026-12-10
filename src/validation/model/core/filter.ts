@@ -48,8 +48,7 @@ export const getUniqueFilter = <M extends AnyModel, F extends ScalarSchemas<M>>(
 ): UniqueFilterSchema<M, F> => {
   const members: Record<string, VibSchema<any, any>> = {};
   for (const key of Object.keys(model["~"].state.uniques)) {
-    const schema = fieldSchemas.scalars[key];
-    if (schema) members[key] = uniqueMember(schema.base);
+    members[key] = uniqueMember(fieldSchemas.scalars[key]!.base);
   }
   return object(members) as UniqueFilterSchema<M, F>;
 };

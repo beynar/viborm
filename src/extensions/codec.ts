@@ -96,8 +96,7 @@ const record = (
   each: (member: unknown) => unknown
 ): Record<string, unknown> => {
   const out: Record<string, unknown> = {};
-  for (const name in value) {
-    if (!Object.hasOwn(value, name)) continue;
+  for (const name of Object.keys(value)) {
     const member = (value as Record<string, unknown>)[name];
     if (member === undefined) continue;
     const mapped = each(member);

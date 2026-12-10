@@ -58,8 +58,7 @@ export function preflightModelRegistrationIdentityRecord(
   schema: Record<string, Model<any>>
 ): SchemaValidationIssue | undefined {
   const claimedInThisPass = new Map<Model<any>, string>();
-  for (const modelKey in schema) {
-    if (!Object.hasOwn(schema, modelKey)) continue;
+  for (const modelKey of Object.keys(schema)) {
     const issue = checkModelRegistrationEntry(
       modelKey,
       schema[modelKey]!,

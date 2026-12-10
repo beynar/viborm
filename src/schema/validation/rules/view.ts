@@ -110,8 +110,8 @@ export function autoViewIndexed(
   const state = stateOf(facts.source);
   const scalars: Record<string, Scalar> = state.scalars;
   const scalarNames = Object.keys(scalars);
-  const keys = (record: Record<string, { entries?: object }> | undefined) =>
-    Object.values(record ?? {}).map((key) => Object.keys(key.entries ?? {}));
+  const keys = (record: Record<string, { entries: object }> | undefined) =>
+    Object.values(record ?? {}).map((key) => Object.keys(key.entries));
   const relations: Record<string, AnyRelation> = state.relations;
   const leading: (readonly string[])[] = [
     scalarNames.filter((field) => stateOf(scalars[field]!).isId),

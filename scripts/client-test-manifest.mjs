@@ -24,6 +24,7 @@ const contracts = [
  * model's `$rows()` and `$sql`, and a `$through` hop on a governed client.
  */
 const localProviders = [
+  "tests/providers/local/sqlite3-auto-views.test.ts",
   "tests/providers/local/sqlite3-raw-rows.test.ts",
   "tests/providers/local/sqlite3-through-model-governed.test.ts",
 ];

@@ -977,17 +977,17 @@ function readFlag(
 ): void {
   const raw = member(node, key, path, issues);
   if (raw === undefined) return;
-  if (field.type === "point" && key !== "nullable") {
+  if (key === "nullable") {
+    const flag = asBoolean(raw, pointer(path, key), issues, `\`${key}\``);
+    if (flag !== undefined) field.nullable = flag;
+    return;
+  }
+  if (field.type === "point") {
     refusePointModifier(key, path, issues);
     return;
   }
   const flag = asBoolean(raw, pointer(path, key), issues, `\`${key}\``);
-  if (flag === undefined) return;
-  if (key === "nullable") {
-    field.nullable = flag;
-    return;
-  }
-  if (field.type !== "point") field[key] = flag;
+  if (flag !== undefined) field[key] = flag;
 }
 
 function refusePointModifier(

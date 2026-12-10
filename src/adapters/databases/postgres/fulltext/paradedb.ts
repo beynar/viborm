@@ -33,7 +33,7 @@ function formatParadeDbQuery(query: string, mode: FulltextSearchMode): string {
     return escapeParadeDbQuoted(trimmed);
   }
   if (mode === "websearch") {
-    const tokens = trimmed.match(/-?"[^"]*"|\S+/g) ?? [];
+    const tokens = trimmed.match(/-?"[^"]*"|\S+/g)!;
     const parts: string[] = [];
     for (let i = 0; i < tokens.length; i++) {
       const raw = tokens[i]!;

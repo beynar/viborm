@@ -95,12 +95,10 @@ export function pipe<
 
     let current: unknown = (result as { value: unknown }).value;
     for (const action of actions) {
-      if (action.type === "transform") {
-        try {
-          current = action.transform(current);
-        } catch (e) {
-          return transformFail(e);
-        }
+      try {
+        current = action.transform(current);
+      } catch (e) {
+        return transformFail(e);
       }
     }
 

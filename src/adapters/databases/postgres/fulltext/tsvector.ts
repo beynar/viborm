@@ -224,11 +224,9 @@ export function tsvectorFulltext(
         const terms = flattenConcatTerms(keyList);
         const columns: string[] = [];
         let language: string | undefined;
-        let hasTsVectorCall = false;
         for (const term of terms) {
           const fnMatch = PG_TSVECTOR_TERM_EXACT_RE.exec(term);
           if (fnMatch) {
-            hasTsVectorCall = true;
             const termLang = fnMatch[1]!;
             if (language === undefined) language = termLang;
             else if (language !== termLang) return undefined;
@@ -242,11 +240,8 @@ export function tsvectorFulltext(
           }
           return undefined;
         }
-        if (!hasTsVectorCall || columns.length === 0) return undefined;
-        return {
-          columns,
-          ...(language !== undefined ? { language } : {}),
-        };
+        if (language === undefined || columns.length === 0) return undefined;
+        return { columns, language };
       },
     },
   });

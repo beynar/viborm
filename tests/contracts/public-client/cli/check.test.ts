@@ -2,6 +2,9 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createCheckCommand } from "@src/cli/commands/check";
 import { createClient } from "@src/drivers/sqlite3";
+import { registerEveryMigrationDriver } from "@src/migrations/dialects/every";
+import { mysqlMigrationDriver } from "@src/migrations/drivers/mysql";
+import { sqlite3MigrationDriver } from "@src/migrations/drivers/sqlite";
 import { s } from "@src/schema";
 import {
   makeTempProject,
@@ -332,5 +335,165 @@ describe("viborm check", () => {
       "Storage audited: 0 column(s), 0 need repair."
     );
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it("checks views across postgresql, mysql, surrealql dialects and pluralizes summary", async () => {
+    registerEveryMigrationDriver();
+    const twoViews = `
+      const user = s.model({ id: s.string().id(), name: s.string(), active: s.boolean() }).map("users");
+      const activeUser = s.view(() => user, { where: { active: true }, select: { id: true, name: true } });
+      const inactiveUser = s.view(() => user, { where: { active: false }, select: { id: true } });
+      const schema = { user, activeUser, inactiveUser };
+    `;
+    // PostgreSQL (pglite) + plural "views"
+    project = makeTempProject();
+    writeConfigFixture(project, { dialect: "pglite", schemaBody: twoViews });
+    expect(await run(project.configPath, [])).toContain(
+      "Schema valid (1 models, 2 views)."
+    );
+    project.cleanup();
+
+    // SurrealQL view writer path
+    project = makeTempProject();
+    const schemaUrl = pathToFileURL(join(SOURCE_ROOT, "schema/index.ts")).href;
+    const surrealUrl = pathToFileURL(
+      join(SOURCE_ROOT, "drivers/surrealdb/index.ts")
+    ).href;
+    writeConfigFixture(project, {
+      rawConfigSource: `
+        import { createClient } from ${JSON.stringify(surrealUrl)};
+        import { s } from ${JSON.stringify(schemaUrl)};
+        const user = s.model({ id: s.string().id(), name: s.string() }).map("users");
+        const activeUser = s.view(() => user, { select: { id: true } });
+        const schema = { user, activeUser };
+        export default {
+          client: createClient({
+            url: "ws://127.0.0.1:8000",
+            namespace: "test",
+            database: "test",
+            schema,
+          }),
+        };
+      `,
+    });
+    expect(await run(project.configPath, [])).toContain(
+      "Schema valid (1 models, 1 view)."
+    );
+    project.cleanup();
+
+    // writer returning undefined & throwing a non-Error value
+    project = makeTempProject();
+    writeConfigFixture(project, { dialect: "sqlite3", schemaBody: WITH_VIEW });
+    vi.spyOn(sqlite3MigrationDriver, "viewWriter").mockReturnValueOnce(
+      undefined as never
+    );
+    expect(await run(project.configPath, [])).toContain(
+      "Schema valid (1 models, 1 view)."
+    );
+
+    vi.spyOn(sqlite3MigrationDriver, "viewWriter").mockImplementationOnce(
+      () => {
+        // biome-ignore lint/style/useThrowOnlyError: exercises non-Error catch branch in withViewQueries
+        throw "non-error-view-failure";
+      }
+    );
+    const nonErrorOut = await run(project.configPath, []);
+    expect(nonErrorOut).toContain("[W005] non-error-view-failure");
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+  });
+
+  it("checks MySQL auto-view cascades and reports or rethrows serialization failures", async () => {
+    const schemaUrl = pathToFileURL(join(SOURCE_ROOT, "schema/index.ts")).href;
+    const mysqlConfig = (schemaBody: string) => `
+      import { s } from ${JSON.stringify(schemaUrl)};
+      ${schemaBody}
+      export default {
+        client: {
+          $driver: { dialect: "mysql", disconnect: async () => {} },
+          $schema: schema,
+          $disconnect: async () => {},
+        },
+      };
+    `;
+
+    // Valid auto-view on MySQL
+    project = makeTempProject();
+    writeConfigFixture(project, {
+      rawConfigSource: mysqlConfig(`
+        const sale = s.model({ id: s.string().id(), paid: s.boolean() }).map("sales");
+        const paid = s.view(() => sale, { where: { paid: true }, select: { id: true } }).materialized({ refresh: "auto" });
+        const schema = { sale, paid };
+      `),
+    });
+    expect(await run(project.configPath, [])).toContain(
+      "Schema valid (1 models, 1 view)."
+    );
+    project.cleanup();
+
+    // Cascade cycle on MySQL auto-view → reported as W005 mapped to model key
+    project = makeTempProject();
+    writeConfigFixture(project, {
+      rawConfigSource: mysqlConfig(`
+        const sale = s.model({
+          id: s.string().id(),
+          parentId: s.string().nullable(),
+          parent: s.toOne(() => sale).fields("parentId").references("id").onDelete("cascade"),
+          children: s.toMany(() => sale),
+        }).map("sales");
+        const paid = s.view(() => sale, { select: { id: true } }).materialized({ refresh: "auto" });
+        const schema = { sale, paid };
+      `),
+    });
+    const cascadeOut = await run(project.configPath, []);
+    expect(cascadeOut).toContain("[W005]");
+    expect(cascadeOut).toContain("Schema invalid: 1 error(s).");
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    project.cleanup();
+
+    // Unknown meta.model falls back to meta.model directly (using valid auto-view schema)
+    project = makeTempProject();
+    writeConfigFixture(project, {
+      rawConfigSource: mysqlConfig(`
+        const sale = s.model({ id: s.string().id(), paid: s.boolean() }).map("sales");
+        const paid = s.view(() => sale, { where: { paid: true }, select: { id: true } }).materialized({ refresh: "auto" });
+        const schema = { sale, paid };
+      `),
+    });
+    vi.spyOn(mysqlMigrationDriver, "viewWriter").mockReturnValueOnce(
+      undefined as never
+    );
+    vi.spyOn(mysqlMigrationDriver, "autoViewObjects").mockImplementationOnce(
+      () => {
+        throw Object.assign(new Error("unmapped cascade"), {
+          meta: { model: "unmatched_table" },
+        });
+      }
+    );
+    const fallbackOut = await run(project.configPath, ["--json"]);
+    const parsed = JSON.parse(fallbackOut);
+    expect(parsed.errors[0].model).toBe("unmatched_table");
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+
+    // Error without meta.model is rethrown and exits via failCli
+    vi.spyOn(mysqlMigrationDriver, "viewWriter").mockReturnValueOnce(
+      undefined as never
+    );
+    vi.spyOn(mysqlMigrationDriver, "autoViewObjects").mockImplementationOnce(
+      () => {
+        throw new Error("unexpected serialization failure");
+      }
+    );
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    vi.spyOn(process, "exit").mockImplementation((code) => {
+      throw new Error(`exit ${code}`);
+    });
+    await expect(
+      createCheckCommand().parseAsync(["--config", project.configPath], {
+        from: "user",
+      })
+    ).rejects.toThrow("exit 1");
   });
 });

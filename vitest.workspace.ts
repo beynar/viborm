@@ -165,6 +165,12 @@ export const projects: TestProjectConfiguration[] = [
         // The `checked` hydration branch and `resolveCheckedSchemaOrThrow`
         // (createClient({ skipSchemaValidation })) are owned by this contract.
         "tests/contracts/public-client/skip-schema-validation.core.test.ts",
+        // Views, auto-views, generated columns, search/vector indexes, and decimal provider limits.
+        "tests/contracts/public-client/schema-views.core.test.ts",
+        "tests/unit/migrations/auto-views.core.test.ts",
+        "tests/unit/migrations/generated-columns.core.test.ts",
+        "tests/unit/migrations/search-review-regressions.core.test.ts",
+        "tests/unit/migrations/decimal-provider-limits.core.test.ts",
       ],
     },
   },
@@ -249,6 +255,32 @@ export const projects: TestProjectConfiguration[] = [
     "tests/contracts/public-client/extension-batch-atomicity.core.test.ts",
     "tests/contracts/public-client/extension-verbs.core.test.ts",
     "tests/contracts/public-client/extension-controls.core.test.ts",
+  ]),
+  // Deterministic SQLite3 and contract suites for engine features added since
+  // the original Raptor 3 baseline: findUnique batching, database/auto views,
+  // raw rows, aggregate plans, and SQLite FTS5 / hybrid _rank.
+  coverageProject("query-engine-features", [
+    "tests/contracts/public-client/schema-views.core.test.ts",
+    "tests/contracts/public-client/schema-introspection.core.test.ts",
+    "tests/contracts/public-client/typescript-renderer-boundaries.core.test.ts",
+    "tests/contracts/public-client/typescript-renderer-closure.core.test.ts",
+    "tests/contracts/public-client/typescript-renderer-groupby-period.core.test.ts",
+    "tests/contracts/public-client/typescript-renderer-nullability.core.test.ts",
+    "tests/contracts/public-client/typescript-renderer-views.core.test.ts",
+    "tests/contracts/public-client/ordering-dialects.core.test.ts",
+    "tests/contracts/public-client/extension-dialect-edges.core.test.ts",
+    "tests/unit/migrations/auto-views.core.test.ts",
+    "tests/unit/migrations/sqlite-fts5.core.test.ts",
+    "tests/unit/migrations/search-review-regressions.core.test.ts",
+    "tests/providers/local/sqlite3-find-unique-batching.test.ts",
+    "tests/providers/local/sqlite3-auto-views.test.ts",
+    "tests/providers/local/sqlite3-raw-rows.test.ts",
+    "tests/providers/local/sqlite3-views.test.ts",
+    "tests/providers/local/sqlite3-schema-views.test.ts",
+    "tests/providers/local/sqlite3-aggregate-plan.test.ts",
+    "tests/providers/local/sqlite3-aggregate-sum-overflow.test.ts",
+    "tests/providers/local/sqlite3-result-fields.test.ts",
+    "tests/providers/local/sqlite3-projection-trims.test.ts",
   ]),
   {
     extends: "./vitest.config.ts",

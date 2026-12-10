@@ -133,9 +133,7 @@ function withViewQueries(
         model:
           Object.keys(models).find(
             (key) => models[key]!["~"].names.sql === meta.model
-          ) ??
-          meta.model ??
-          "",
+          ) ?? meta.model,
       });
     }
   return { ...result, errors, valid: errors.length === 0 };

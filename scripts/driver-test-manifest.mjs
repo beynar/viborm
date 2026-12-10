@@ -95,16 +95,27 @@ export const DRIVER_COVERAGE_TESTS = Object.freeze([
   ...localProviderSuites,
 ]);
 
+const DRIVER_LOCAL_PROVIDER_CHUNK_SIZE = 8;
+
+function chunked(items, size) {
+  const groups = [];
+  for (let i = 0; i < items.length; i += size) {
+    groups.push(Object.freeze(items.slice(i, i + size)));
+  }
+  return groups;
+}
+
 /**
- * Keep provider-free contracts in bounded deterministic groups. Every contract or
- * suite that owns a coverage-safe local provider gets a fresh process so provider
- * heaps and native resources cannot accumulate. PGlite integration remains in
- * `test:all`: even a single V8-instrumented PGlite file exceeds the fixed process
- * ceiling before test execution, so focused coverage uses its deterministic core
- * contracts instead.
+ * Keep provider-free contracts in bounded deterministic groups and chunk
+ * lightweight SQLite/LibSQL local provider suites in small bounded groups
+ * (staying far below the 1536 MiB process ceiling while avoiding 80+ sequential
+ * Vitest startups that exceeded the 40-minute coverage job timeout). PGlite
+ * integration remains in `test:all`: even a single V8-instrumented PGlite file
+ * exceeds the fixed process ceiling before test execution, so focused coverage
+ * uses its deterministic core contracts instead.
  */
 export const DRIVER_COVERAGE_TEST_GROUPS = Object.freeze([
   ...coreCoverageGroups(),
   ...localProviderContracts.map((test) => Object.freeze([test])),
-  ...localProviderSuites.map((test) => Object.freeze([test])),
+  ...chunked(localProviderSuites, DRIVER_LOCAL_PROVIDER_CHUNK_SIZE),
 ]);

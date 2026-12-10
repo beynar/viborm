@@ -92,11 +92,11 @@ export function collectReservedPhysicalNames(
     for (const [name, c] of Object.entries(
       (state.compoundUniques ?? {}) as Record<
         string,
-        { entries?: Record<string, unknown> } | undefined
+        { entries: Record<string, unknown> }
       >
     )) {
       reserved.add(`${tableName}_${name}_key`);
-      if (c?.entries) covering.push(Object.keys(c.entries).map(col));
+      covering.push(Object.keys(c.entries).map(col));
     }
     const own = storedReferences.filter((fact) => fact.o === candidate);
     for (const fact of own) if (fact.u) covering.push(fact.f.map(col));

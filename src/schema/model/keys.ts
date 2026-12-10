@@ -139,7 +139,7 @@ function buildModelKeyCatalog(model: Model<any>): ModelKeyCatalog {
     const key: OrderedModelKey = { kind: "primary", name, fields };
     if (firstCompoundId) {
       firstCompoundId = false;
-      if (name && fields.length > 0) compoundRowKey = key;
+      if (fields.length > 0) compoundRowKey = key;
     }
     addressableKeys.push(key);
     for (const f of fields) overlap.add(f);

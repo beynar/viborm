@@ -264,4 +264,15 @@ describe("surrealPlan", () => {
   test("says when there is none", () => {
     expect(() => surrealPlan(undefined)).toThrow("no plan");
   });
+
+  test("falls back cleanly when operator, attributes, or metric fields are omitted", () => {
+    const tree = surrealPlan({ metrics: {} });
+    expect(tree.analyzed).toBe(true);
+    expect(tree.root).toMatchObject({
+      operation: "Unknown",
+      kind: "other",
+      detail: "",
+      actual: { rows: 0, loops: 1, time: 0, self: 0 },
+    });
+  });
 });

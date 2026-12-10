@@ -259,7 +259,7 @@ function projectTools(fromProject: (specifier: string) => Promise<unknown>) {
             readonly model?: string;
             readonly operation?: string;
           };
-          failure: (end: unknown) => unknown;
+          failure: (u: unknown) => unknown;
         };
         return extend.call(
           client,
@@ -282,7 +282,7 @@ function projectTools(fromProject: (specifier: string) => Promise<unknown>) {
                   span.setAttribute("db.statement", sqlText);
                 try {
                   const end = await next();
-                  const err = viborm.failure(end);
+                  const err = viborm.failure(u);
                   if (err instanceof Error) {
                     span.recordException(err);
                     span.setStatus({ code: 2, message: err.message });

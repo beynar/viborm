@@ -179,7 +179,7 @@ export function formatSqliteFts5Query(
     return escapeFts5Phrase(trimmed);
   }
   if (mode === "websearch") {
-    const tokens = trimmed.match(/-?"[^"]*"|\S+/g) ?? [];
+    const tokens = trimmed.match(/-?"[^"]*"|\S+/g)!;
     const positives: string[] = [];
     const negatives: string[] = [];
     let pendingOr = false;
@@ -226,9 +226,5 @@ export function formatSqliteFts5Query(
     return `${base} NOT ${negatives.join(" NOT ")}`;
   }
   // plain: quote every whitespace token so FTS5 operators (OR/NOT/NEAR/*/:/^) cannot inject
-  const terms = trimmed
-    .split(WHITESPACE_SPLIT)
-    .filter((t) => t.length > 0)
-    .map(escapeFts5Phrase);
-  return terms.length > 0 ? terms.join(" ") : undefined;
+  return trimmed.split(WHITESPACE_SPLIT).map(escapeFts5Phrase).join(" ");
 }

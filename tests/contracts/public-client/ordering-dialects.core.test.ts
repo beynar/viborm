@@ -497,6 +497,44 @@ describe("MySQL", () => {
       golden("mysql", "move-first-to-empty-list")
     );
   });
+
+  test("a move into a NULL list, a non-nullable list, and a move with where.AND preserve list guards", async () => {
+    // 1. Move to a NULL list (covers `value === null ? [{ [field]: { not: null } }]`)
+    const movedToNull = { ...b, columnId: null, rank: "1055" };
+    const nullRun = sqlClient("mysql", [
+      [],
+      [{ ...b }],
+      { rows: [], rowCount: 1 },
+      [movedToNull],
+    ]);
+    await expect(
+      nullRun.db.card.move({
+        where: { id: "b", AND: [{ title: { not: "x" } }] },
+        first: true,
+        to: { columnId: null },
+      })
+    ).resolves.toEqual(movedToNull);
+    expect(nullRun.sent[1]!.sql).toContain("NOT (`q0`.`columnId` IS NULL)");
+
+    // 2. Non-nullable `within` field (`slot.day`) covers `nullable === false` arm
+    const day1 = new Date("2026-01-01T00:00:00.000Z");
+    const day2 = new Date("2026-01-02T00:00:00.000Z");
+    const movedSlot = { board: "b1", position: 1, day: day2, rank: "1055" };
+    const strictRun = sqlClient("mysql", [
+      [],
+      [{ board: "b1", position: 1, day: day1, rank: "10" }],
+      { rows: [], rowCount: 1 },
+      [movedSlot],
+    ]);
+    await expect(
+      strictRun.db.slot.move({
+        where: { board_position: { board: "b1", position: 1 } },
+        first: true,
+        to: { day: day2 },
+      })
+    ).resolves.toEqual(movedSlot);
+    expect(strictRun.sent[1]!.sql).not.toContain("IS NULL");
+  });
 });
 
 describe("SurrealDB", () => {

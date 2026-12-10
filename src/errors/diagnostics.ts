@@ -468,7 +468,6 @@ function sanitizeUnknown(
         state
       );
     }
-    if (kind !== "object") return UNREADABLE_VALUE;
     if (state.s.has(value as object)) return CIRCULAR_VALUE;
     state.s.add(value as object);
     return isArrayValue(value)

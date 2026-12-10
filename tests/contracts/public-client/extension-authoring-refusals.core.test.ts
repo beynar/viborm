@@ -505,4 +505,10 @@ describe("an entry given lazily is checked where it is first read", () => {
       "the entry does not take lazy()"
     );
   });
+
+  test("an extension declaring the reserved argument 'named' is refused", () => {
+    expect(refusal(applying(args({ named: oneOf("a", "b") })))).toContain(
+      'declares argument "named", which VibORM reserves'
+    );
+  });
 });

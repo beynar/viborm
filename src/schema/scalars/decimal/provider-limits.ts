@@ -41,11 +41,9 @@ export function findDecimalProviderLimitRefusal(
 ): DecimalProviderLimitRefusal | undefined {
   const decimalDialect = DECIMAL_DIALECT[dialect];
   if (!decimalDialect) return;
-  for (const modelName in schema) {
-    if (!Object.hasOwn(schema, modelName)) continue;
+  for (const modelName of Object.keys(schema)) {
     const scalars: Record<string, Scalar> = stateOf(schema[modelName]!).scalars;
-    for (const fieldName in scalars) {
-      if (!Object.hasOwn(scalars, fieldName)) continue;
+    for (const fieldName of Object.keys(scalars)) {
       const state = stateOf(scalars[fieldName]!);
       if (state.type !== "decimal" || state.decimal === undefined) continue;
       const reason = describeProviderLimitRefusal(

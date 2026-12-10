@@ -388,6 +388,7 @@ test("client coverage admits the core and audited deterministic contracts", () =
     "tests/contracts/public-client/geopoint-provider-limit.test.ts",
     "tests/contracts/public-client/omit-builder-types.test.ts",
     // In-memory SQLite suites, each in a process of its own.
+    "tests/providers/local/sqlite3-auto-views.test.ts",
     "tests/providers/local/sqlite3-raw-rows.test.ts",
     "tests/providers/local/sqlite3-through-model-governed.test.ts",
   ];
@@ -469,13 +470,15 @@ test("driver coverage isolates provider resources and admits only audited local 
     if (providerFreeGroup.length === 8) flushProviderFreeGroup();
   }
   flushProviderFreeGroup();
-  const isolatedProviderTests = [
-    ...providerContracts.sort(),
-    ...localProviders,
-  ];
+  const chunkedLocalProviders = [];
+  for (let i = 0; i < localProviders.length; i += 8) {
+    chunkedLocalProviders.push(localProviders.slice(i, i + 8));
+  }
+  const isolatedProviderTests = [...providerContracts.sort()];
   assert.deepEqual(DRIVER_COVERAGE_TEST_GROUPS, [
     ...expectedCoreGroups,
     ...isolatedProviderTests.map((file) => [file]),
+    ...chunkedLocalProviders,
   ]);
   assert.deepEqual(DRIVER_COVERAGE_TEST_GROUPS.flat(), DRIVER_COVERAGE_TESTS);
   assert.deepEqual(
@@ -621,6 +624,7 @@ test("write coverage admits the core and audited high-signal local contracts", (
     "coverage-raptor3",
     "coverage-raptor3-rest",
     "coverage-query-engine-extensions",
+    "coverage-query-engine-features",
   ]);
 });
 

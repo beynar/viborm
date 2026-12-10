@@ -449,7 +449,7 @@ function getFkRequirementKeySets(
         for (const column of requiredColumns) {
           if (seenColumns.has(column)) continue;
           seenColumns.add(column);
-          const owners = relationsByColumn.get(column) ?? [];
+          const owners = relationsByColumn.get(column)!;
           const ownersKey = owners.join("\0");
           const bucket = columnsByOwnersKey.get(ownersKey);
           if (bucket) bucket.columns.push(column);
