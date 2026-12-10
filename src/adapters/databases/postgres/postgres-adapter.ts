@@ -508,14 +508,24 @@ const PG_CLAUSES = createStandardClauses();
 
 const PG_SET: DatabaseAdapter["set"] = {
   ...createNumericSetOperations(),
-  multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-    target?.decimal
-      ? logicalDecimalMultiply(POSTGRES_INTEGERS, column, by, target.decimal)
-      : sql`${column} = ${column} * ${by}`,
-  divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-    target?.decimal
-      ? logicalDecimalDivide(POSTGRES_INTEGERS, column, by, target.decimal)
-      : sql`${column} = ${column} / ${by}`,
+  multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
+    const src = target?.source ?? column;
+    return target?.decimal
+      ? logicalDecimalMultiply(
+          POSTGRES_INTEGERS,
+          column,
+          by,
+          target.decimal,
+          src
+        )
+      : sql`${column} = ${src} * ${by}`;
+  },
+  divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
+    const src = target?.source ?? column;
+    return target?.decimal
+      ? logicalDecimalDivide(POSTGRES_INTEGERS, column, by, target.decimal, src)
+      : sql`${column} = ${src} / ${by}`;
+  },
   push: (column: Sql, values: Sql): Sql =>
     sql`${column} = array_cat(COALESCE(${column}, '{}'), ${values})`,
   unshift: (column: Sql, values: Sql): Sql =>

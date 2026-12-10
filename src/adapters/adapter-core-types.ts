@@ -18,6 +18,8 @@ export interface ArithmeticTarget {
   readonly domain?: "int" | "bigint" | "number";
   /** The exact decimal domain the result must land back inside. */
   readonly decimal?: DecimalDescriptor;
+  /** Qualified source column when the LHS target must stay unqualified (e.g. `ON CONFLICT DO UPDATE`). */
+  readonly source?: Sql;
 }
 
 /**

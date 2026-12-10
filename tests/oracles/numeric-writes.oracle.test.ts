@@ -1485,3 +1485,71 @@ test("viborm.write.numeric-arithmetic-exactness: every command kind succeeds in 
     ).toBeGreaterThanOrEqual(0.2);
   }
 });
+
+test("SQLite native upsert with ID-only projection rejects BigInt/Int/Number overflow and preserves original value & storage class", async () => {
+  const { sqClient } = await ensureNumEnv();
+  await resetAndSeedNumClient(sqClient);
+
+  const seedBoundary = {
+    id: "r1",
+    i: 9_007_199_254_740_991,
+    iOpt: 1,
+    b: 9223372036854775807n,
+    bOpt: 1n,
+    n: 1e308,
+    nOpt: 1,
+    d: "1.00",
+    dOpt: "1.00",
+    dEdge: "1.00",
+  };
+  await sqClient.numRow.update({
+    where: { id: "r1" },
+    data: {
+      i: seedBoundary.i,
+      b: seedBoundary.b,
+      n: seedBoundary.n,
+    },
+  });
+
+  // Native ON CONFLICT DO UPDATE with ID-only projection must still reject overflows
+  await expect(
+    sqClient.numRow.upsert({
+      where: { id: "r1" },
+      create: seedBoundary,
+      update: { b: { increment: 1n } },
+      select: { id: true },
+    })
+  ).rejects.toThrow();
+
+  await expect(
+    sqClient.numRow.upsert({
+      where: { id: "r1" },
+      create: seedBoundary,
+      update: { i: { increment: 1 } },
+      select: { id: true },
+    })
+  ).rejects.toThrow();
+
+  await expect(
+    sqClient.numRow.upsert({
+      where: { id: "r1" },
+      create: seedBoundary,
+      update: { n: { increment: 1e308 } },
+      select: { id: true },
+    })
+  ).rejects.toThrow();
+
+  const reread = await sqClient.numRow.findUnique({ where: { id: "r1" } });
+  expect(reread?.b).toBe(9223372036854775807n);
+  expect(reread?.i).toBe(9_007_199_254_740_991);
+  expect(reread?.n).toBe(1e308);
+
+  const storage = await sqClient.$queryRaw<{
+    bt: string;
+    it: string;
+    nt: string;
+  }>(
+    sql`SELECT typeof("b") AS "bt", typeof("i") AS "it", typeof("n") AS "nt" FROM "numRow" WHERE "id" = 'r1'`
+  );
+  expect(storage).toEqual([{ bt: "integer", it: "integer", nt: "real" }]);
+});

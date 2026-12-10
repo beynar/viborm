@@ -7,7 +7,11 @@ import type { BatchQuery, QueryResult } from "@drivers";
 import { isVerbatimBatchQuery } from "@drivers/driver-batch-query-kind";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
-import { NestedWriteAssertionError, VibORMError } from "@errors";
+import {
+  NestedWriteAssertionError,
+  NestedWriteError,
+  VibORMError,
+} from "@errors";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -1443,5 +1447,59 @@ test("viborm.write.transport-dialogue-vs-batch: every command kind succeeds in >
       ok / total,
       `kind=${kind} success rate ${ok}/${total} < 20%`
     ).toBeGreaterThanOrEqual(0.2);
+  }
+});
+
+test("batch-only SQLite3 without statementIndex preserves typed NestedWriteError when mixing valid arithmetic with a missing connect target", async () => {
+  const owner = s
+    .model({
+      id: s.string().id(),
+      count: s.int(),
+      links: s.toMany(() => link),
+    })
+    .map("wt_batch_owner");
+  const link = s
+    .model({
+      id: s.string().id(),
+      ownerId: s.string(),
+      owner: s
+        .toOne(() => owner)
+        .fields("ownerId")
+        .references("id"),
+    })
+    .map("wt_batch_link");
+  const batchMixSchema = { owner, link };
+
+  const driver = new BatchOnlySQLite3Driver({ stripStatementIndex: true });
+  const client = createClient({ schema: batchMixSchema, driver });
+  try {
+    await push(client);
+    await client.owner.create({ data: { id: "o1", count: 1 } });
+
+    let caught: unknown;
+    try {
+      await client.$transaction([
+        client.owner.update({
+          where: { id: "o1" },
+          data: { count: { increment: 1 } },
+        }),
+        client.link.create({
+          data: {
+            id: "l1",
+            owner: { connect: { id: "missing-owner" } },
+          },
+        }),
+      ]);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(NestedWriteError);
+    expect(caught).not.toBeInstanceOf(NestedWriteAssertionError);
+
+    const after = await client.owner.findUnique({ where: { id: "o1" } });
+    expect(after?.count).toBe(1);
+  } finally {
+    await client.$disconnect();
   }
 });

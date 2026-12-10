@@ -171,13 +171,18 @@ const overflowCoefficient = (descriptor: DecimalDescriptor): Sql =>
  */
 const guardedCoefficientAssignment = (
   column: Sql,
+  source: Sql,
   safe: Sql,
   value: Sql,
   descriptor: DecimalDescriptor
 ): Sql =>
-  sql`${column} = CASE WHEN ${column} IS NULL OR ${safe} THEN ${value} ELSE ${overflowCoefficient(descriptor)} END`;
+  sql`${column} = CASE WHEN ${source} IS NULL OR ${safe} THEN ${value} ELSE ${overflowCoefficient(descriptor)} END`;
 
-const SQLITE_ARITHMETIC_ABORT = sql.raw("json_extract('x', '$')");
+// `zeroblob(2147483648)` exceeds SQLite's hard 2 GiB SQLITE_MAX_LENGTH limit
+// before allocating any memory, aborting atomically with SQLITE_TOOBIG. Using a
+// non-JSON core function keeps arithmetic aborts distinct from nested-write
+// existence assertions (`malformed JSON`) in batches without statement indexes.
+const SQLITE_ARITHMETIC_ABORT = sql.raw("zeroblob(2147483648)");
 
 /**
  * Guarded SQLite numeric assignment for non-decimal scalars (`int`, `bigint`,
@@ -188,6 +193,7 @@ const SQLITE_ARITHMETIC_ABORT = sql.raw("json_extract('x', '$')");
  */
 const guardedNumericAssignment = (
   column: Sql,
+  source: Sql,
   expr: Sql,
   domain: "int" | "bigint" | "number"
 ): Sql => {
@@ -197,7 +203,7 @@ const guardedNumericAssignment = (
       : domain === "int"
         ? sql`typeof(${expr}) = 'integer' AND (${expr}) BETWEEN -9007199254740991 AND 9007199254740991`
         : sql`ABS(CAST(${expr} AS REAL)) < 9e999`;
-  return sql`${column} = CASE WHEN ${column} IS NULL THEN NULL WHEN ${valid} THEN (${expr}) ELSE ${SQLITE_ARITHMETIC_ABORT} END`;
+  return sql`${column} = CASE WHEN ${source} IS NULL THEN NULL WHEN ${valid} THEN (${expr}) ELSE ${SQLITE_ARITHMETIC_ABORT} END`;
 };
 
 const sqliteOperand = (by: Sql, domain: "int" | "bigint" | "number"): Sql =>
@@ -769,21 +775,25 @@ const SQLITE_SET = {
   ...createNumericSetOperations(),
 
   increment: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
+    const src = target?.source ?? column;
     const domain = target?.domain;
-    if (!domain) return sql`${column} = ${column} + ${by}`;
+    if (!domain) return sql`${column} = ${src} + ${by}`;
     return guardedNumericAssignment(
       column,
-      sql`${column} + ${sqliteOperand(by, domain)}`,
+      src,
+      sql`${src} + ${sqliteOperand(by, domain)}`,
       domain
     );
   },
 
   decrement: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
+    const src = target?.source ?? column;
     const domain = target?.domain;
-    if (!domain) return sql`${column} = ${column} - ${by}`;
+    if (!domain) return sql`${column} = ${src} - ${by}`;
     return guardedNumericAssignment(
       column,
-      sql`${column} - ${sqliteOperand(by, domain)}`,
+      src,
+      sql`${src} - ${sqliteOperand(by, domain)}`,
       domain
     );
   },
@@ -792,24 +802,27 @@ const SQLITE_SET = {
   // the multiply's own: `x * y` is the only intermediate here that can leave
   // int64, and it does so exactly when the result cannot fit the field.
   multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
+    const src = target?.source ?? column;
     const descriptor = target?.decimal;
     if (descriptor) {
       return guardedCoefficientAssignment(
         column,
-        sql`${by} = 0 OR ABS(${column}) <= ${SQLITE_INTERMEDIATE_LIMIT} / ABS(${by})`,
+        src,
+        sql`${by} = 0 OR ABS(${src}) <= ${SQLITE_INTERMEDIATE_LIMIT} / ABS(${by})`,
         halfEvenQuotient(
           SQLITE_INTEGERS,
-          sql`(${column} * ${by})`,
+          sql`(${src} * ${by})`,
           scaleFactorSql(descriptor.scale)
         ),
         descriptor
       );
     }
     const domain = target?.domain;
-    if (!domain) return sql`${column} = ${column} * ${by}`;
+    if (!domain) return sql`${column} = ${src} * ${by}`;
     return guardedNumericAssignment(
       column,
-      sql`${column} * ${sqliteOperand(by, domain)}`,
+      src,
+      sql`${src} * ${sqliteOperand(by, domain)}`,
       domain
     );
   },
@@ -824,15 +837,17 @@ const SQLITE_SET = {
   // zero, matching Postgres) for integer columns; real columns keep real
   // division since the column itself carries REAL affinity.
   divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
+    const src = target?.source ?? column;
     const descriptor = target?.decimal;
     if (descriptor) {
       const factor = scaleFactorSql(descriptor.scale);
       return guardedCoefficientAssignment(
         column,
-        sql`ABS(${column}) <= ${SQLITE_INTERMEDIATE_LIMIT} / ${factor}`,
+        src,
+        sql`ABS(${src}) <= ${SQLITE_INTERMEDIATE_LIMIT} / ${factor}`,
         halfEvenQuotient(
           SQLITE_INTEGERS,
-          signedNumerator(sql`(${column} * ${factor})`, by),
+          signedNumerator(sql`(${src} * ${factor})`, by),
           sql`ABS(${by})`
         ),
         descriptor
@@ -842,13 +857,14 @@ const SQLITE_SET = {
     if (domain) {
       return guardedNumericAssignment(
         column,
-        sql`${column} / ${sqliteOperand(by, domain)}`,
+        src,
+        sql`${src} / ${sqliteOperand(by, domain)}`,
         domain
       );
     }
     return target?.integer
-      ? sql`${column} = ${column} / CAST(${by} AS INTEGER)`
-      : sql`${column} = ${column} / ${by}`;
+      ? sql`${column} = ${src} / CAST(${by} AS INTEGER)`
+      : sql`${column} = ${src} / ${by}`;
   },
 
   push: (column: Sql, values: Sql): Sql =>

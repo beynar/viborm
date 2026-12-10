@@ -1526,7 +1526,11 @@ export class SqlQueries extends Queries {
       engineFault(`Cannot divide decimal '${field}' by zero.`);
     return update;
   }
-  #arithmeticTarget(model: AnyModel, field: string): ArithmeticTarget {
+  #arithmeticTarget(
+    model: AnyModel,
+    field: string,
+    source?: Sql
+  ): ArithmeticTarget {
     const state = this.#ph(model, field).state;
     const type = state.type;
     return {
@@ -1536,12 +1540,14 @@ export class SqlQueries extends Queries {
           ? type
           : undefined,
       decimal: exactDecimalDomain(state),
+      ...(source ? { source } : {}),
     };
   }
   override updateAssignment(
     model: AnyModel,
     field: string,
-    value: unknown
+    value: unknown,
+    source?: Sql
   ): Sql {
     const { set } = this.#a;
     const column = this.#col(model, field);
@@ -1556,7 +1562,7 @@ export class SqlQueries extends Queries {
     return set[update.operator](
       column,
       this.#fv(model, field, update.by),
-      this.#arithmeticTarget(model, field)
+      this.#arithmeticTarget(model, field, source)
     );
   }
   updateValue(

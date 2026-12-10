@@ -3,7 +3,11 @@ import {
   createQualifiedIdentifierRenderer,
   type IdentifierQuoter,
 } from "../../sql/identifiers";
-import type { CastType, DatabaseAdapter } from "../database-adapter";
+import type {
+  ArithmeticTarget,
+  CastType,
+  DatabaseAdapter,
+} from "../database-adapter";
 
 type StandardLiterals = Pick<
   DatabaseAdapter["literals"],
@@ -111,7 +115,8 @@ const setOp =
 
 const deltaOp = (op: string) => {
   const strings = ["", " = ", op, ""];
-  return (column: Sql, by: Sql): Sql => new Sql(strings, [column, column, by]);
+  return (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
+    new Sql(strings, [column, target?.source ?? column, by]);
 };
 
 export const createComparisonOperators = (): ComparisonOperators => ({
