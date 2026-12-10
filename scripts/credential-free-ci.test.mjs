@@ -291,12 +291,21 @@ test("CI keeps every delegated check and shallow sparse checkout", () => {
 test("coverage runs nightly and on demand, split by subsystem, merged by one gate", () => {
   const workflow = readWorkflow("coverage.yml");
   const jobs = workflowJobs(workflow);
-  assert.deepEqual([...jobs.keys()], ["coverage", "merge"]);
+  assert.deepEqual(
+    [...jobs.keys()],
+    ["coverage", "merge", "notify-scheduled-failure"]
+  );
   assert.deepEqual(workflowTriggers(workflow), [
     "schedule",
     "workflow_dispatch",
   ]);
-  assertShallowSparseCheckouts(jobs);
+  assertShallowSparseCheckouts(
+    new Map([...jobs].filter(([id]) => id !== "notify-scheduled-failure"))
+  );
+  const notify = jobs.get("notify-scheduled-failure");
+  assert(notify.includes("github.event_name == 'schedule'"));
+  assert(notify.includes("issues: write"));
+  assert(!notify.includes("actions/checkout"));
 
   const legs = jobs.get("coverage");
   const groups = [...legs.matchAll(coverageGroup)].map((match) => ({
@@ -363,13 +372,20 @@ test("nightly oracles run unseeded fuzz, Docker oracles, and periodic gaps off t
       "nightly-docker-oracles",
       "oracle-gaps-audit",
       "oracle-confidence",
+      "notify-scheduled-failure",
     ]
   );
   assert.deepEqual(workflowTriggers(workflow), [
     "schedule",
     "workflow_dispatch",
   ]);
-  assertShallowSparseCheckouts(jobs);
+  assertShallowSparseCheckouts(
+    new Map([...jobs].filter(([id]) => id !== "notify-scheduled-failure"))
+  );
+  const notify = jobs.get("notify-scheduled-failure");
+  assert(notify.includes("github.event_name == 'schedule'"));
+  assert(notify.includes("issues: write"));
+  assert(!notify.includes("actions/checkout"));
 
   const fuzz = jobs.get("nightly-fuzz");
   assert(fuzz.includes("      fail-fast: false\n"));
