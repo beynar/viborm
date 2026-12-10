@@ -11,8 +11,10 @@ import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
 import { sql } from "@sql";
+import { permissions } from "@src/permissions";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
+import v from "@validation/primitives/v";
 import fc from "fast-check";
 import { expect, test } from "vitest";
 
@@ -2120,4 +2122,365 @@ test("viborm.write.nested-writes: auto-increment parent Pending ID and BigInt[]/
   } finally {
     await pg.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
   }
+});
+
+// =============================================================================
+// 3. Nested Per-Field Write Permissions Oracle (`verbs.ts` #writes propagation)
+// =============================================================================
+
+type NestedFieldPermCase =
+  | "nested-update-locked-field-enforced"
+  | "nested-upsert-locked-field-enforced"
+  | "nested-updateMany-locked-field-enforced";
+
+const NESTED_FIELD_PERM_CASES: readonly NestedFieldPermCase[] = [
+  "nested-update-locked-field-enforced",
+  "nested-upsert-locked-field-enforced",
+  "nested-updateMany-locked-field-enforced",
+];
+
+interface NestedFieldPermOutcome {
+  readonly memberLockedBlockedOrUnchanged: boolean;
+  readonly memberUnlockedAllowed?: boolean;
+  readonly adminLockedAllowed: boolean;
+  readonly finalV: number;
+}
+
+function expectedNestedFieldPerm(
+  kind: NestedFieldPermCase
+): NestedFieldPermOutcome {
+  switch (kind) {
+    case "nested-update-locked-field-enforced":
+      return {
+        memberLockedBlockedOrUnchanged: true,
+        memberUnlockedAllowed: true,
+        adminLockedAllowed: true,
+        finalV: 42,
+      };
+    case "nested-upsert-locked-field-enforced":
+      return {
+        memberLockedBlockedOrUnchanged: true,
+        adminLockedAllowed: true,
+        finalV: 77,
+      };
+    case "nested-updateMany-locked-field-enforced":
+      return {
+        memberLockedBlockedOrUnchanged: true,
+        adminLockedAllowed: true,
+        finalV: 88,
+      };
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
+}
+
+function buildNestedFieldPermExt() {
+  return permissions({
+    actor: v.object({ admin: v.boolean() }),
+    models: {
+      org: {
+        actions: { read: [], update: [], admin: ["read", "update"] },
+        read: true,
+        update: true,
+        admin: { actor: { admin: true } },
+      },
+      kid: {
+        actions: {
+          read: [],
+          create: [],
+          update: [],
+          admin: ["read", "create", "update"],
+        },
+        read: true,
+        create: true,
+        update: true,
+        admin: { actor: { admin: true } },
+        fields: {
+          v: { write: "admin" },
+        },
+      },
+      person: {
+        actions: { read: [], admin: ["read"] },
+        read: true,
+        admin: { actor: { admin: true } },
+      },
+    },
+  });
+}
+
+oracleProperty<
+  NestedFieldPermCase,
+  {
+    readonly pglite: NestedFieldPermOutcome;
+    readonly sqlite3: NestedFieldPermOutcome;
+  }
+>({
+  id: "viborm.write.nested-field-write-permissions",
+  law: {
+    statement:
+      "Nested relation update, upsert, and updateMany propagate written field lists to permission admission on both PGlite and SQLite3: non-admin attempts to modify a write-restricted child field never mutate that field, while unlocked fields and admin callers succeed.",
+    authority:
+      "src/query-engine/raptor3/write/verbs.ts (#writes) & src/permissions/compile.ts",
+    limits:
+      "Tested on live PGlite and SQLite3 over the compound-key `org -> kid` relation.",
+  },
+  owns: [
+    "src/query-engine/raptor3/write/verbs.ts",
+    "src/permissions/compile.ts",
+  ],
+  histories: {
+    enumerated: NESTED_FIELD_PERM_CASES,
+    states: [
+      "nestedUpdateFieldGate",
+      "nestedUpsertFieldGate",
+      "nestedUpdateManyFieldGate",
+    ],
+  },
+  label: (c) => c,
+  model: (kind) => {
+    const exp = expectedNestedFieldPerm(kind);
+    return { pglite: exp, sqlite3: exp };
+  },
+  driver: async (kind, observe) => {
+    try {
+      const { pgClient, sqClient } = await ensureNwEnv();
+      const runOn = async (base: NwClient): Promise<NestedFieldPermOutcome> => {
+        await resetAndSeedClient(base);
+        const ext = base.$extends(buildNestedFieldPermExt()) as unknown as {
+          $as(actor: { admin: boolean }): NwClient;
+        };
+        const member = ext.$as({ admin: false });
+        const admin = ext.$as({ admin: true });
+
+        if (kind === "nested-update-locked-field-enforced") {
+          let memberRefused = false;
+          try {
+            await member.org.update({
+              where: { id: "o|1" },
+              data: {
+                kids: {
+                  update: {
+                    where: { a_b: { a: "x|y", b: "z" } },
+                    data: { v: 999 },
+                  },
+                },
+              },
+            });
+          } catch {
+            memberRefused = true;
+          }
+          const afterMemberLocked = await base.kid.findUnique({
+            where: { a_b: { a: "x|y", b: "z" } },
+          });
+
+          await member.org.update({
+            where: { id: "o|1" },
+            data: {
+              kids: {
+                update: {
+                  where: { a_b: { a: "x|y", b: "z" } },
+                  data: { leadId: "p2" },
+                },
+              },
+            },
+          });
+          const afterMemberUnlocked = await base.kid.findUnique({
+            where: { a_b: { a: "x|y", b: "z" } },
+          });
+
+          await admin.org.update({
+            where: { id: "o|1" },
+            data: {
+              kids: {
+                update: {
+                  where: { a_b: { a: "x|y", b: "z" } },
+                  data: { v: 42 },
+                },
+              },
+            },
+          });
+          const afterAdmin = await base.kid.findUnique({
+            where: { a_b: { a: "x|y", b: "z" } },
+          });
+
+          return {
+            memberLockedBlockedOrUnchanged:
+              memberRefused && afterMemberLocked?.v === 1,
+            memberUnlockedAllowed: afterMemberUnlocked?.leadId === "p2",
+            adminLockedAllowed: afterAdmin?.v === 42,
+            finalV: afterAdmin?.v ?? -1,
+          };
+        }
+
+        if (kind === "nested-upsert-locked-field-enforced") {
+          let memberRefused = false;
+          try {
+            await member.org.update({
+              where: { id: "o|1" },
+              data: {
+                kids: {
+                  upsert: {
+                    where: { a_b: { a: "x|y", b: "z" } },
+                    create: { a: "x|y", b: "z", v: 5 },
+                    update: { v: 888 },
+                  },
+                },
+              },
+            });
+          } catch {
+            memberRefused = true;
+          }
+          const afterMember = await base.kid.findUnique({
+            where: { a_b: { a: "x|y", b: "z" } },
+          });
+
+          await admin.org.update({
+            where: { id: "o|1" },
+            data: {
+              kids: {
+                upsert: {
+                  where: { a_b: { a: "x|y", b: "z" } },
+                  create: { a: "x|y", b: "z", v: 5 },
+                  update: { v: 77 },
+                },
+              },
+            },
+          });
+          const afterAdmin = await base.kid.findUnique({
+            where: { a_b: { a: "x|y", b: "z" } },
+          });
+
+          return {
+            memberLockedBlockedOrUnchanged:
+              memberRefused && afterMember?.v === 1,
+            adminLockedAllowed: afterAdmin?.v === 77,
+            finalV: afterAdmin?.v ?? -1,
+          };
+        }
+
+        // nested-updateMany-locked-field-enforced
+        try {
+          await member.org.update({
+            where: { id: "o|1" },
+            data: {
+              kids: {
+                updateMany: {
+                  where: { a: "x|y" },
+                  data: { v: 777 },
+                },
+              },
+            },
+          });
+        } catch {
+          // refusal or 0-row filter both protect the field
+        }
+        const afterMember = await base.kid.findUnique({
+          where: { a_b: { a: "x|y", b: "z" } },
+        });
+
+        await admin.org.update({
+          where: { id: "o|1" },
+          data: {
+            kids: {
+              updateMany: {
+                where: { a: "x|y" },
+                data: { v: 88 },
+              },
+            },
+          },
+        });
+        const afterAdmin = await base.kid.findUnique({
+          where: { a_b: { a: "x|y", b: "z" } },
+        });
+
+        return {
+          memberLockedBlockedOrUnchanged: afterMember?.v === 1,
+          adminLockedAllowed: afterAdmin?.v === 88,
+          finalV: afterAdmin?.v ?? -1,
+        };
+      };
+
+      observe("pglite", await runOn(pgClient));
+      observe("sqlite3", await runOn(sqClient));
+    } catch (error) {
+      observe(
+        "error",
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+      );
+    }
+  },
+  check: (_kind, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `nested field permissions oracle threw: ${String(err)}`,
+        "nested per-field write permissions match on PGlite and SQLite3"
+      );
+    }
+    for (const dialect of ["pglite", "sqlite3"] as const) {
+      const actual = observations.find((o) => o.checkpoint === dialect)?.value;
+      const diff = differs(
+        dialect,
+        `${dialect} enforces nested per-field write permissions`,
+        actual,
+        expected[dialect]
+      );
+      if (diff) return diff;
+    }
+    return pass;
+  },
+  reached: (kind, obs) => {
+    const pg = obs.find((o) => o.checkpoint === "pglite")?.value as
+      | NestedFieldPermOutcome
+      | undefined;
+    const sq = obs.find((o) => o.checkpoint === "sqlite3")?.value as
+      | NestedFieldPermOutcome
+      | undefined;
+    if (
+      !(
+        pg?.memberLockedBlockedOrUnchanged &&
+        sq?.memberLockedBlockedOrUnchanged &&
+        pg.adminLockedAllowed &&
+        sq.adminLockedAllowed
+      )
+    ) {
+      return [];
+    }
+    switch (kind) {
+      case "nested-update-locked-field-enforced":
+        return ["nestedUpdateFieldGate"];
+      case "nested-upsert-locked-field-enforced":
+        return ["nestedUpsertFieldGate"];
+      case "nested-updateMany-locked-field-enforced":
+        return ["nestedUpdateManyFieldGate"];
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
+    }
+  },
+  calibrations: [
+    {
+      name: "rejects nested update bypassing locked field permission on pglite",
+      law: "pglite enforces nested per-field write permissions",
+      history: { enumerated: "nested-update-locked-field-enforced" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "pglite"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as NestedFieldPermOutcome),
+                  memberLockedBlockedOrUnchanged: false,
+                },
+              }
+            : o
+        ),
+    },
+  ],
 });
