@@ -1887,9 +1887,11 @@ class CrashOncePGliteDriver extends PGliteDriver {
 }
 
 interface DownAndCrashOutcome {
+  readonly dryRunPreviewNonEmpty: boolean;
   readonly downMatchesTargetSchema: boolean;
   readonly survivingRowsPreserved: boolean;
   readonly reapplyMatchesEndSchema: boolean;
+  readonly idempotentReapplyNoop: boolean;
   readonly crashResumeMatchesClean: boolean;
 }
 
@@ -1970,216 +1972,240 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
     ],
   },
   model: () => ({
+    dryRunPreviewNonEmpty: true,
     downMatchesTargetSchema: true,
     survivingRowsPreserved: true,
     reapplyMatchesEndSchema: true,
+    idempotentReapplyNoop: true,
     crashResumeMatchesClean: true,
   }),
   driver: async (spec, observe) => {
-    const chain = computeReversibleChain(spec.steps);
-    const storage = new MemoryEstateStorage();
-    schemaSeq += 1;
-    const pgNs = `mig_rev_${schemaSeq}`;
+    try {
+      const chain = computeReversibleChain(spec.steps);
+      const storage = new MemoryEstateStorage();
+      schemaSeq += 1;
+      const pgNs = `mig_rev_${schemaSeq}`;
 
-    const withTargetDb = async <T>(
-      fn: (drv: PGliteDriver | SQLite3Driver) => Promise<T>
-    ): Promise<T> => {
-      if (spec.dialect === "sqlite3") {
-        const drv = new SQLite3Driver();
+      const withTargetDb = async <T>(
+        fn: (drv: PGliteDriver | SQLite3Driver) => Promise<T>
+      ): Promise<T> => {
+        if (spec.dialect === "sqlite3") {
+          const drv = new SQLite3Driver();
+          try {
+            return await fn(drv);
+          } finally {
+            await drv.disconnect();
+          }
+        }
+        await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
+        await sharedPglite.exec(`CREATE SCHEMA "${pgNs}";`);
+        const drv = new PGliteDriver({ client: sharedPglite, namespace: pgNs });
         try {
           return await fn(drv);
         } finally {
           await drv.disconnect();
+          await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
         }
-      }
-      await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
-      await sharedPglite.exec(`CREATE SCHEMA "${pgNs}";`);
-      const drv = new PGliteDriver({ client: sharedPglite, namespace: pgNs });
-      try {
-        return await fn(drv);
-      } finally {
-        await drv.disconnect();
-        await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
-      }
-    };
+      };
 
-    // Generate migration chain bound to the target dialect & namespace
-    await withTargetDb(async (genDriver) => {
-      for (let i = 0; i < chain.length; i++) {
-        const sc = buildEvolutionSchema(chain[i]!);
-        const c = createClient({ schema: sc as never, driver: genDriver });
-        await generateV1(c, storage, {
-          name: `m${i}`,
+      // Generate migration chain bound to the target dialect & namespace
+      await withTargetDb(async (genDriver) => {
+        for (let i = 0; i < chain.length; i++) {
+          const sc = buildEvolutionSchema(chain[i]!);
+          const c = createClient({ schema: sc as never, driver: genDriver });
+          await generateV1(c, storage, {
+            name: `m${i}`,
+            resolve: resolveRename as never,
+          });
+        }
+      });
+
+      const endShape = chain.at(-1)!;
+      const endSchema = buildEvolutionSchema(endShape);
+      const actualRollback = Math.min(spec.rollbackSteps, chain.length - 1);
+      const targetShape = chain.at(-(1 + actualRollback))!;
+      const targetSchema = buildEvolutionSchema(targetShape);
+
+      // 1. Fresh reference introspections for targetShape and endShape
+      const targetFreshIntro = await withTargetDb(async (drv) => {
+        const c = createClient({ schema: targetSchema as never, driver: drv });
+        await push(c);
+        return normalizeIntrospectedSnapshot(await introspect(c));
+      });
+      const endFreshIntro = await withTargetDb(async (drv) => {
+        const c = createClient({ schema: endSchema as never, driver: drv });
+        await push(c);
+        return normalizeIntrospectedSnapshot(await introspect(c));
+      });
+
+      // 2. Clean run: applyV1 -> seed rows -> downV1(actualRollback) -> check schema & rows -> re-applyV1
+      const clean = await withTargetDb(async (drv) => {
+        const endClient = createClient({
+          schema: endSchema as never,
+          driver: drv,
+        });
+        const preview = await applyV1(endClient, storage, { dryRun: true });
+        const dryRunPreviewNonEmpty =
+          preview.outcome === "preview" && preview.statements.length > 0;
+        await applyV1(endClient, storage);
+
+        // Seed rows into endSchema
+        const seedRows = [
+          {
+            id: "r1",
+            score: 10,
+            [endShape.titleCol]: "alpha",
+            ...(endShape.hasNote ? { note: "n1" } : {}),
+            ...(endShape.hasPriority ? { priority: 1 } : {}),
+          },
+          {
+            id: "r2",
+            score: 20,
+            [endShape.titleCol]: "beta",
+            ...(endShape.hasNote ? { note: null } : {}),
+            ...(endShape.hasPriority ? { priority: 2 } : {}),
+          },
+        ];
+        for (const row of seedRows) {
+          await (
+            endClient as unknown as {
+              item: {
+                create: (a: {
+                  data: Record<string, unknown>;
+                }) => Promise<unknown>;
+              };
+            }
+          ).item.create({ data: row });
+        }
+
+        // Roll back `actualRollback` steps via downV1 (approving expected column drops)
+        await downV1(endClient, storage, {
+          steps: actualRollback,
           resolve: resolveRename as never,
         });
-      }
-    });
 
-    const endShape = chain.at(-1)!;
-    const endSchema = buildEvolutionSchema(endShape);
-    const actualRollback = Math.min(spec.rollbackSteps, chain.length - 1);
-    const targetShape = chain.at(-(1 + actualRollback))!;
-    const targetSchema = buildEvolutionSchema(targetShape);
-
-    // 1. Fresh reference introspections for targetShape and endShape
-    const targetFreshIntro = await withTargetDb(async (drv) => {
-      const c = createClient({ schema: targetSchema as never, driver: drv });
-      await push(c);
-      return normalizeIntrospectedSnapshot(await introspect(c));
-    });
-    const endFreshIntro = await withTargetDb(async (drv) => {
-      const c = createClient({ schema: endSchema as never, driver: drv });
-      await push(c);
-      return normalizeIntrospectedSnapshot(await introspect(c));
-    });
-
-    // 2. Clean run: applyV1 -> seed rows -> downV1(actualRollback) -> check schema & rows -> re-applyV1
-    const clean = await withTargetDb(async (drv) => {
-      const endClient = createClient({
-        schema: endSchema as never,
-        driver: drv,
-      });
-      await applyV1(endClient, storage);
-
-      // Seed rows into endSchema
-      const seedRows = [
-        {
-          id: "r1",
-          score: 10,
-          [endShape.titleCol]: "alpha",
-          ...(endShape.hasNote ? { note: "n1" } : {}),
-          ...(endShape.hasPriority ? { priority: 1 } : {}),
-        },
-        {
-          id: "r2",
-          score: 20,
-          [endShape.titleCol]: "beta",
-          ...(endShape.hasNote ? { note: null } : {}),
-          ...(endShape.hasPriority ? { priority: 2 } : {}),
-        },
-      ];
-      for (const row of seedRows) {
-        await (
-          endClient as unknown as {
+        const targetClient = createClient({
+          schema: targetSchema as never,
+          driver: drv,
+        });
+        const downIntro = normalizeIntrospectedSnapshot(
+          await introspect(targetClient)
+        );
+        const afterDownRows = await (
+          targetClient as unknown as {
             item: {
-              create: (a: {
-                data: Record<string, unknown>;
-              }) => Promise<unknown>;
+              findMany: (a: {
+                orderBy: { id: "asc" };
+              }) => Promise<Record<string, unknown>[]>;
             };
           }
-        ).item.create({ data: row });
-      }
+        ).item.findMany({ orderBy: { id: "asc" } });
 
-      // Roll back `actualRollback` steps via downV1 (approving expected column drops)
-      await downV1(endClient, storage, {
-        steps: actualRollback,
-        resolve: resolveRename as never,
-      });
+        const survivingRowsPreserved =
+          afterDownRows.length === 2 &&
+          afterDownRows[0]!.id === "r1" &&
+          afterDownRows[0]!.score === 10 &&
+          afterDownRows[0]![targetShape.titleCol] === "alpha" &&
+          afterDownRows[1]!.id === "r2" &&
+          afterDownRows[1]!.score === 20 &&
+          afterDownRows[1]![targetShape.titleCol] === "beta";
 
-      const targetClient = createClient({
-        schema: targetSchema as never,
-        driver: drv,
-      });
-      const downIntro = normalizeIntrospectedSnapshot(
-        await introspect(targetClient)
-      );
-      const afterDownRows = await (
-        targetClient as unknown as {
-          item: {
-            findMany: (a: {
-              orderBy: { id: "asc" };
-            }) => Promise<Record<string, unknown>[]>;
-          };
-        }
-      ).item.findMany({ orderBy: { id: "asc" } });
-
-      const survivingRowsPreserved =
-        afterDownRows.length === 2 &&
-        afterDownRows[0]!.id === "r1" &&
-        afterDownRows[0]!.score === 10 &&
-        afterDownRows[0]![targetShape.titleCol] === "alpha" &&
-        afterDownRows[1]!.id === "r2" &&
-        afterDownRows[1]!.score === 20 &&
-        afterDownRows[1]![targetShape.titleCol] === "beta";
-
-      // Re-apply forward back to endShape
-      await applyV1(endClient, storage);
-      const reapplyIntro = normalizeIntrospectedSnapshot(
-        await introspect(endClient)
-      );
-
-      return {
-        downMatchesTargetSchema:
-          JSON.stringify(downIntro) === JSON.stringify(targetFreshIntro),
-        survivingRowsPreserved,
-        reapplyMatchesEndSchema:
-          JSON.stringify(reapplyIntro) === JSON.stringify(endFreshIntro),
-      };
-    });
-
-    // 3. Crash-at-step-N + Resume equivalence
-    let crashResumeMatchesClean = false;
-    let crashTriggered = false;
-    if (spec.dialect === "sqlite3") {
-      const crashDrv = new CrashOnceSQLite3Driver(spec.crashAtStmt);
-      try {
-        const endClient = createClient({
-          schema: endSchema as never,
-          driver: crashDrv,
-        });
-        try {
-          await applyV1(endClient, storage);
-        } catch (err) {
-          if (!crashDrv.crashState.crashed) throw err;
-        }
-        crashTriggered = crashDrv.crashState.crashed;
-        // Resume cleanly after the simulated crash
+        // Re-apply forward back to endShape, then assert idempotent noop
         await applyV1(endClient, storage);
-        const resumedIntro = normalizeIntrospectedSnapshot(
+        const noopRes = await applyV1(endClient, storage);
+        const idempotentReapplyNoop =
+          noopRes.outcome === "noop" &&
+          noopRes.path.length === 0 &&
+          noopRes.statements.length === 0;
+        const reapplyIntro = normalizeIntrospectedSnapshot(
           await introspect(endClient)
         );
-        crashResumeMatchesClean =
-          JSON.stringify(resumedIntro) === JSON.stringify(endFreshIntro);
-      } finally {
-        await crashDrv.disconnect();
-      }
-    } else {
-      await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
-      await sharedPglite.exec(`CREATE SCHEMA "${pgNs}";`);
-      const crashDrv = new CrashOncePGliteDriver(
-        { client: sharedPglite, namespace: pgNs },
-        spec.crashAtStmt
-      );
-      try {
-        const endClient = createClient({
-          schema: endSchema as never,
-          driver: crashDrv,
-        });
+
+        return {
+          dryRunPreviewNonEmpty,
+          downMatchesTargetSchema:
+            JSON.stringify(downIntro) === JSON.stringify(targetFreshIntro),
+          survivingRowsPreserved,
+          reapplyMatchesEndSchema:
+            JSON.stringify(reapplyIntro) === JSON.stringify(endFreshIntro),
+          idempotentReapplyNoop,
+        };
+      });
+
+      // 3. Crash-at-step-N + Resume equivalence
+      let crashResumeMatchesClean = false;
+      let crashTriggered = false;
+      if (spec.dialect === "sqlite3") {
+        const crashDrv = new CrashOnceSQLite3Driver(spec.crashAtStmt);
         try {
+          const endClient = createClient({
+            schema: endSchema as never,
+            driver: crashDrv,
+          });
+          try {
+            await applyV1(endClient, storage);
+          } catch (err) {
+            if (!crashDrv.crashState.crashed) throw err;
+          }
+          crashTriggered = crashDrv.crashState.crashed;
+          // Resume cleanly after the simulated crash
           await applyV1(endClient, storage);
-        } catch (err) {
-          if (!crashDrv.crashState.crashed) throw err;
+          const resumedIntro = normalizeIntrospectedSnapshot(
+            await introspect(endClient)
+          );
+          crashResumeMatchesClean =
+            JSON.stringify(resumedIntro) === JSON.stringify(endFreshIntro);
+        } finally {
+          await crashDrv.disconnect();
         }
-        crashTriggered = crashDrv.crashState.crashed;
-        await applyV1(endClient, storage);
-        const resumedIntro = normalizeIntrospectedSnapshot(
-          await introspect(endClient)
-        );
-        crashResumeMatchesClean =
-          JSON.stringify(resumedIntro) === JSON.stringify(endFreshIntro);
-      } finally {
-        await crashDrv.disconnect();
+      } else {
         await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
+        await sharedPglite.exec(`CREATE SCHEMA "${pgNs}";`);
+        const crashDrv = new CrashOncePGliteDriver(
+          { client: sharedPglite, namespace: pgNs },
+          spec.crashAtStmt
+        );
+        try {
+          const endClient = createClient({
+            schema: endSchema as never,
+            driver: crashDrv,
+          });
+          try {
+            await applyV1(endClient, storage);
+          } catch (err) {
+            if (!crashDrv.crashState.crashed) throw err;
+          }
+          crashTriggered = crashDrv.crashState.crashed;
+          await applyV1(endClient, storage);
+          const resumedIntro = normalizeIntrospectedSnapshot(
+            await introspect(endClient)
+          );
+          crashResumeMatchesClean =
+            JSON.stringify(resumedIntro) === JSON.stringify(endFreshIntro);
+        } finally {
+          await crashDrv.disconnect();
+          await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
+        }
       }
-    }
 
-    observe("crashTriggered", crashTriggered);
-    observe("result", {
-      ...clean,
-      crashResumeMatchesClean,
-    } satisfies DownAndCrashOutcome);
+      observe("crashTriggered", crashTriggered);
+      observe("result", {
+        ...clean,
+        crashResumeMatchesClean,
+      } satisfies DownAndCrashOutcome);
+    } catch (err) {
+      observe("error", err instanceof Error ? err.message : String(err));
+    }
   },
   check: (_spec, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `apply-down-and-crash-resume threw: ${String(err)}`,
+        "applyV1 -> downV1 and crash/resume preserve schema and rows"
+      );
+    }
     const actual = observations.find((o) => o.checkpoint === "result")?.value;
     return (
       differs(

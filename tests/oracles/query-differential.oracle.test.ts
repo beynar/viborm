@@ -2266,7 +2266,10 @@ oracleProperty<
     limits:
       "TIMETZ non-zero offset storage and session SET TIME ZONE are PostgreSQL-specific (verified on PGlite); SQLite3 has no native TIMETZ type or session timezone.",
   },
-  owns: ["src/validation/primitives/datetime-physical-codec.ts"],
+  owns: [
+    "src/validation/primitives/datetime-physical-codec.ts",
+    "src/query-engine/raptor3/shared/query.ts",
+  ],
   histories: {
     enumerated: CODEC_CASES,
     states: [
