@@ -8,10 +8,16 @@ import { isVerbatimBatchQuery } from "@drivers/driver-batch-query-kind";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import {
+  hasCommittedRecordSeriesProgress,
   NestedWriteAssertionError,
   NestedWriteError,
   VibORMError,
 } from "@errors";
+import { call } from "@extensions/call";
+import { watch } from "@extensions/call-words";
+import { extension } from "@extensions/extension";
+import { target, writes } from "@extensions/on";
+import { settled } from "@extensions/settled";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -1647,4 +1653,346 @@ test("batch-only SQLite3 without statementIndex preserves typed NestedWriteError
   } finally {
     await client.$disconnect();
   }
+});
+
+// =============================================================================
+// 3. Loose Transport `unproven` & `unsaid` Certainty / Progress Oracle
+// =============================================================================
+
+class FaultableLooseBatchSQLite3Driver extends BatchOnlySQLite3Driver {
+  #failNextExec = false;
+  #failNextBatch = false;
+
+  armExecFault() {
+    this.#failNextExec = true;
+  }
+
+  armBatchFault() {
+    this.#failNextBatch = true;
+  }
+
+  disarm() {
+    this.#failNextExec = false;
+    this.#failNextBatch = false;
+  }
+
+  protected override async execute<T>(
+    client: Database.Database,
+    sqlText: string,
+    params: unknown[],
+    context?: Parameters<SQLite3Driver["execute"]>[3]
+  ): Promise<QueryResult<T>> {
+    if (this.#failNextExec) {
+      this.#failNextExec = false;
+      throw new Error("simulated loose transport disconnect");
+    }
+    return super.execute<T>(client, sqlText, params, context);
+  }
+
+  protected override async executeBatch<T>(
+    client: Database.Database,
+    queries: BatchQuery[]
+  ): Promise<QueryResult<T>[]> {
+    if (this.#failNextBatch) {
+      this.#failNextBatch = false;
+      throw new Error("simulated loose batch disconnect");
+    }
+    return super.executeBatch<T>(client, queries);
+  }
+}
+
+class FaultableTxSQLite3Driver extends SQLite3Driver {
+  #failOnExec: number | null = null;
+  #execCount = 0;
+
+  armFaultAtExec(atExec: number) {
+    this.#execCount = 0;
+    this.#failOnExec = atExec;
+  }
+
+  disarm() {
+    this.#failOnExec = null;
+  }
+
+  protected override async execute<T>(
+    client: Database.Database,
+    sqlText: string,
+    params: unknown[],
+    context?: Parameters<SQLite3Driver["execute"]>[3]
+  ): Promise<QueryResult<T>> {
+    if (this.#failOnExec !== null) {
+      this.#execCount += 1;
+      if (this.#execCount === this.#failOnExec) {
+        this.#failOnExec = null;
+        throw new Error("simulated transactional disconnect");
+      }
+    }
+    return super.execute<T>(client, sqlText, params, context);
+  }
+}
+
+type LooseCertaintyCase =
+  | "loose-single-statement-error-signals-may-have-committed"
+  | "loose-unique-conflict-omits-may-have-committed"
+  | "loose-unsaid-batch-failure-attaches-progress";
+
+const LOOSE_CERTAINTY_CASES: readonly LooseCertaintyCase[] = [
+  "loose-single-statement-error-signals-may-have-committed",
+  "loose-unique-conflict-omits-may-have-committed",
+  "loose-unsaid-batch-failure-attaches-progress",
+];
+
+interface LooseCertaintyOutcome {
+  readonly rejected: boolean;
+  readonly looseSettledCertainties: readonly string[];
+  readonly txSettledCertainties?: readonly string[];
+  readonly hasCommittedProgress?: boolean;
+  readonly mayHaveCommittedSegment?: boolean;
+}
+
+function expectedLooseCertainty(
+  kind: LooseCertaintyCase
+): LooseCertaintyOutcome {
+  switch (kind) {
+    case "loose-single-statement-error-signals-may-have-committed":
+      return {
+        rejected: true,
+        looseSettledCertainties: ["may-have-committed"],
+        txSettledCertainties: [],
+      };
+    case "loose-unique-conflict-omits-may-have-committed":
+      return {
+        rejected: true,
+        looseSettledCertainties: [],
+      };
+    case "loose-unsaid-batch-failure-attaches-progress":
+      return {
+        rejected: true,
+        looseSettledCertainties: ["may-have-committed"],
+        hasCommittedProgress: true,
+        mayHaveCommittedSegment: true,
+      };
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
+}
+
+oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
+  id: "viborm.write.transport-loose-certainty-and-progress",
+  law: {
+    statement:
+      "On a loose batch-only transport, a non-conflict transport error marks the failure unproven and reports certainty 'may-have-committed' to settled callbacks (while transactional nested rollbacks and first-statement UniqueConstraintError do not), and an unattributed multi-statement batch failure marks the error unsaid and attaches mayHaveCommittedSegment: true.",
+    authority:
+      "src/query-engine/raptor3/write/send.ts & src/query-engine/raptor3/write/index.ts",
+    limits:
+      "Uses FaultableLooseBatchSQLite3Driver vs FaultableTxSQLite3Driver on local SQLite3.",
+  },
+  owns: [
+    "src/query-engine/raptor3/write/send.ts",
+    "src/query-engine/raptor3/write/index.ts",
+  ],
+  histories: {
+    enumerated: LOOSE_CERTAINTY_CASES,
+    states: [
+      "looseTransportMayHaveCommitted",
+      "looseUniqueConflictNoCertainty",
+      "looseUnsaidBatchProgressAttached",
+    ],
+  },
+  label: (c) => c,
+  model: expectedLooseCertainty,
+  driver: async (kind, observe) => {
+    const looseDriver = new FaultableLooseBatchSQLite3Driver({});
+    const txDriver = new FaultableTxSQLite3Driver();
+    const looseBase = createClient({ schema: txSchema, driver: looseDriver });
+    const txBase = createClient({ schema: txSchema, driver: txDriver });
+    const looseCertainties: string[] = [];
+    const txCertainties: string[] = [];
+    const watchExt = (bucket: string[]) =>
+      extension(
+        "loose-certainty-watch",
+        call((c) => {
+          watch(c, { wants: () => true, rows: () => undefined });
+          settled(c, ({ certainty }) => {
+            bucket.push(certainty);
+          });
+        }, target(writes))
+      );
+
+    try {
+      await push(looseBase);
+      await push(txBase);
+      const looseClient = looseBase.$extends(watchExt(looseCertainties));
+      const txClient = txBase.$extends(watchExt(txCertainties));
+
+      if (kind === "loose-single-statement-error-signals-may-have-committed") {
+        // Trigger send.ts single-statement loose path via create
+        looseDriver.armExecFault();
+        let rejected = false;
+        try {
+          await looseClient.author.create({
+            data: { id: "a1", email: "a1@test.dev", name: "Alice" },
+          });
+        } catch {
+          rejected = true;
+        } finally {
+          looseDriver.disarm();
+        }
+
+        // Transactional multi-statement nested write rolling back at statement 2 must NOT fire settled
+        txDriver.armFaultAtExec(2);
+        try {
+          await txClient.author.create({
+            data: {
+              id: "a1",
+              email: "a1@test.dev",
+              name: "Alice",
+              posts: { create: [{ id: "p1", title: "First" }] },
+            },
+          });
+        } catch {
+          // expected rollback
+        } finally {
+          txDriver.disarm();
+        }
+
+        observe("result", {
+          rejected,
+          looseSettledCertainties: looseCertainties,
+          txSettledCertainties: txCertainties,
+        } satisfies LooseCertaintyOutcome);
+        return;
+      }
+
+      if (kind === "loose-unique-conflict-omits-may-have-committed") {
+        await looseBase.author.create({
+          data: { id: "a1", email: "a1@test.dev", name: "Alice" },
+        });
+        let rejected = false;
+        try {
+          await looseClient.author.create({
+            data: { id: "a1", email: "a1@test.dev", name: "Dup" },
+          });
+        } catch {
+          rejected = true;
+        }
+        observe("result", {
+          rejected,
+          looseSettledCertainties: looseCertainties,
+        } satisfies LooseCertaintyOutcome);
+        return;
+      }
+
+      // loose-unsaid-batch-failure-attaches-progress:
+      // multi-statement batch fails without statementIndex -> unsaid + unproven
+      looseDriver.armBatchFault();
+      let caught: unknown;
+      try {
+        await looseClient.author.create({
+          data: {
+            id: "a1",
+            email: "a1@test.dev",
+            name: "Alice",
+            posts: {
+              create: [{ id: "p1", title: "First" }],
+            },
+          },
+        });
+      } catch (err) {
+        caught = err;
+      } finally {
+        looseDriver.disarm();
+      }
+
+      const progress =
+        caught instanceof VibORMError
+          ? (caught.meta?.recordSeriesProgress as
+              | {
+                  mayHaveCommittedSegment?: boolean;
+                }
+              | undefined)
+          : undefined;
+
+      observe("result", {
+        rejected: caught !== undefined,
+        looseSettledCertainties: looseCertainties,
+        hasCommittedProgress: hasCommittedRecordSeriesProgress(caught),
+        mayHaveCommittedSegment: progress?.mayHaveCommittedSegment === true,
+      } satisfies LooseCertaintyOutcome);
+    } catch (err) {
+      observe("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      await looseBase.$disconnect();
+      await txBase.$disconnect();
+    }
+  },
+  check: (_kind, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `loose certainty oracle threw: ${String(err)}`,
+        "loose transport certainty and progress contract"
+      );
+    }
+    const actual = observations.find((o) => o.checkpoint === "result")?.value;
+    return (
+      differs(
+        "result",
+        "loose transport certainty and progress contract",
+        actual,
+        expected
+      ) ?? pass
+    );
+  },
+  reached: (kind, obs) => {
+    const res = obs.find((o) => o.checkpoint === "result")?.value as
+      | LooseCertaintyOutcome
+      | undefined;
+    if (!res?.rejected || obs.some((o) => o.checkpoint === "error")) return [];
+    if (
+      kind === "loose-single-statement-error-signals-may-have-committed" &&
+      res.looseSettledCertainties.includes("may-have-committed") &&
+      (res.txSettledCertainties?.length ?? -1) === 0
+    ) {
+      return ["looseTransportMayHaveCommitted"];
+    }
+    if (
+      kind === "loose-unique-conflict-omits-may-have-committed" &&
+      res.looseSettledCertainties.length === 0
+    ) {
+      return ["looseUniqueConflictNoCertainty"];
+    }
+    if (
+      kind === "loose-unsaid-batch-failure-attaches-progress" &&
+      res.hasCommittedProgress === true &&
+      res.mayHaveCommittedSegment === true
+    ) {
+      return ["looseUnsaidBatchProgressAttached"];
+    }
+    return [];
+  },
+  calibrations: [
+    {
+      name: "rejects missing may-have-committed certainty on loose transport failure",
+      law: "loose transport certainty and progress contract",
+      history: {
+        enumerated: "loose-single-statement-error-signals-may-have-committed",
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as LooseCertaintyOutcome),
+                  looseSettledCertainties: [],
+                },
+              }
+            : o
+        ),
+    },
+  ],
 });
