@@ -386,6 +386,28 @@ function evalNumberOp(
   return { kind: "ok", value: normalized };
 }
 
+function isDecimalHalfEvenTie(
+  current: string | null,
+  op: ArithOp,
+  operand: string | null,
+  scale: number
+): boolean {
+  if (current === null || operand === null) return false;
+  if (op !== "multiply" && op !== "divide") return false;
+  const curC = decimalToCoeff(current, scale);
+  const byC = decimalToCoeff(operand, scale);
+  const scaleFactor = 10n ** BigInt(scale);
+  if (op === "multiply") {
+    const absNum = curC * byC < 0n ? -(curC * byC) : curC * byC;
+    return 2n * (absNum % scaleFactor) === scaleFactor;
+  }
+  if (byC === 0n) return false;
+  const absDen = byC < 0n ? -byC : byC;
+  const prod = curC * scaleFactor;
+  const absNum = prod < 0n ? -prod : prod;
+  return 2n * (absNum % absDen) === absDen;
+}
+
 function evalDecimalOp(
   current: string | null,
   op: ArithOp,
@@ -1379,12 +1401,155 @@ oracleProperty<readonly NumCommand[], null>({
     arbitrary: historyArb,
     fixedSeeds: [20_260_903],
     runs: 35,
+    bases: 2,
+    states: [
+      "bigIntOverflowRefused",
+      "intSafeBoundOverflowRefused",
+      "numberInfinityOverflowRefused",
+      "nullableDivideByZeroRefused",
+      "decimalHalfEvenTieRounded",
+      "decimalPrecisionOverflowRefused",
+    ],
+    measured: ["atomicMutationViaUpdateMany"],
+    constructed: [
+      {
+        name: "bigint-and-int-overflow-with-div0-on-base",
+        enters: [
+          "bigIntOverflowRefused",
+          "intSafeBoundOverflowRefused",
+          "nullableDivideByZeroRefused",
+        ],
+        build: (base) => [
+          {
+            kind: "opBigInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "set",
+            operand: 9223372036854775807n,
+          },
+          {
+            kind: "opBigInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "increment",
+            operand: 1n,
+          },
+          {
+            kind: "opInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "set",
+            operand: 9_007_199_254_740_991,
+          },
+          {
+            kind: "opInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "increment",
+            operand: 1,
+          },
+          {
+            kind: "opInt",
+            rowId: "r1",
+            nullable: true,
+            viaUpdateMany: false,
+            op: "divide",
+            operand: 0,
+          },
+          ...base.slice(0, 15),
+        ],
+      },
+      {
+        name: "number-infinity-and-decimal-half-even-on-base",
+        enters: [
+          "numberInfinityOverflowRefused",
+          "decimalHalfEvenTieRounded",
+          "decimalPrecisionOverflowRefused",
+        ],
+        build: (base) => [
+          {
+            kind: "opNumber",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "set",
+            operand: 1e308,
+          },
+          {
+            kind: "opNumber",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: true,
+            op: "increment",
+            operand: 1e308,
+          },
+          {
+            kind: "opDecimal",
+            rowId: "r1",
+            target: "d",
+            viaUpdateMany: false,
+            op: "set",
+            operand: "0.05",
+          },
+          {
+            kind: "opDecimal",
+            rowId: "r1",
+            target: "d",
+            viaUpdateMany: false,
+            op: "multiply",
+            operand: "0.5",
+          },
+          {
+            kind: "opDecimal",
+            rowId: "r2",
+            target: "dEdge",
+            viaUpdateMany: false,
+            op: "multiply",
+            operand: "2",
+          },
+          ...base.slice(0, 15),
+        ],
+      },
+    ],
   },
   model: () => null,
   driver: async (commands, observe) => {
     const { pgClient, sqClient } = await ensureNumEnv();
     const pg = await runDialectHistory(pgClient, "postgres", commands);
     const sqlite = await runDialectHistory(sqClient, "sqlite", commands);
+    const sqModel = cloneRows(initialRows());
+    for (const cmd of commands) {
+      if (cmd.viaUpdateMany) observe("reach", "atomicMutationViaUpdateMany");
+      const prevRow = sqModel[cmd.rowId];
+      const res = evaluateModelStep(sqModel, cmd, "sqlite");
+      if (res.kind !== "must-refuse") {
+        if (cmd.kind === "opDecimal") {
+          const prevVal = prevRow[cmd.target];
+          if (isDecimalHalfEvenTie(prevVal, cmd.op, cmd.operand, 2)) {
+            observe("reach", "decimalHalfEvenTieRounded");
+          }
+        }
+        sqModel[cmd.rowId] = res.value;
+      } else if (res.reason.includes("division by zero")) {
+        const isNullable =
+          cmd.kind === "opDecimal" ? cmd.target === "dOpt" : cmd.nullable;
+        if (isNullable) {
+          observe("reach", "nullableDivideByZeroRefused");
+        }
+      } else if (res.reason === "bigint int64 overflow") {
+        observe("reach", "bigIntOverflowRefused");
+      } else if (res.reason === "safe integer overflow") {
+        observe("reach", "intSafeBoundOverflowRefused");
+      } else if (res.reason === "float overflow to Infinity/NaN") {
+        observe("reach", "numberInfinityOverflowRefused");
+      } else if (res.reason === "decimal precision overflow") {
+        observe("reach", "decimalPrecisionOverflowRefused");
+      }
+    }
     observe("result", summarizeRun(pg, sqlite));
   },
   check: (_commands, observations) => {

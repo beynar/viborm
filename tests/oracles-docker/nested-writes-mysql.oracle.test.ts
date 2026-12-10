@@ -1043,6 +1043,54 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
       arbitrary: dnwHistoryArb,
       fixedSeeds: [20_260_908],
       runs: 10,
+      bases: 2,
+      states: [
+        "compoundKeyPipeCollision",
+        "throughJunctionWrite",
+        "polymorphicUpsert",
+        "restrictDeleteRefused",
+      ],
+      constructed: [
+        {
+          name: "pipe-collision-and-restrict-on-base",
+          enters: ["compoundKeyPipeCollision", "restrictDeleteRefused"],
+          build: (base) => [
+            {
+              kind: "updateOrgCompoundKids",
+              orgId: "o|1",
+              title: "Alpha",
+              updates: [
+                { a: "x|y", b: "z", v: 11 },
+                { a: "x", b: "y|z", v: 22 },
+              ],
+              deletes: [],
+              upserts: [],
+            },
+            { kind: "deleteOrg", orgId: "o2" },
+            ...base.slice(0, 5),
+          ],
+        },
+        {
+          name: "through-and-polymorphic-on-base",
+          enters: ["throughJunctionWrite", "polymorphicUpsert"],
+          build: (base) => [
+            {
+              kind: "updateOrgMembers",
+              orgId: "o|1",
+              mode: "set",
+              personIds: ["p|1", "p2"],
+            },
+            {
+              kind: "upsertNotePoly",
+              noteId: "n1",
+              text: "hi",
+              targetKind: "person",
+              targetId: "p|1",
+            },
+            ...base.slice(0, 5),
+          ],
+        },
+      ],
     },
     model: (commands) => {
       let st = initialModel();
@@ -1071,6 +1119,34 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
         await push(client);
         return runDnwHistory(client, commands);
       });
+      let modelSt = initialModel();
+      for (let i = 0; i < commands.length; i++) {
+        const cmd = commands[i]!;
+        const ok = pgRes.outcomes[i] === true;
+        const isRestrictBlocked =
+          cmd.kind === "deleteOrg" &&
+          modelSt.orgs.has(cmd.orgId) &&
+          [...modelSt.guarded.values()].some((g) => g.orgId === cmd.orgId);
+        const step = applyDnwToModel(modelSt, cmd);
+        if (step.ok) modelSt = step.state;
+        if (
+          ok &&
+          cmd.kind === "updateOrgCompoundKids" &&
+          cmd.updates.some((u) => u.a === "x|y" && u.b === "z") &&
+          cmd.updates.some((u) => u.a === "x" && u.b === "y|z")
+        ) {
+          observe("reach", "compoundKeyPipeCollision");
+        }
+        if (ok && cmd.kind === "updateOrgMembers") {
+          observe("reach", "throughJunctionWrite");
+        }
+        if (ok && cmd.kind === "upsertNotePoly") {
+          observe("reach", "polymorphicUpsert");
+        }
+        if (!ok && isRestrictBlocked) {
+          observe("reach", "restrictDeleteRefused");
+        }
+      }
       observe("postgres", pgRes);
       observe("mysql", mysqlRes);
     },
@@ -1159,9 +1235,21 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
       arbitrary: concurrentViewSpecArb,
       fixedSeeds: [20_260_909],
       runs: 6,
+      bases: 2,
+      states: ["concurrentGroupCreatesAndMoves"],
+      constructed: [
+        {
+          name: "concurrent-6-writers-on-base",
+          enters: ["concurrentGroupCreatesAndMoves"],
+          build: (base) => ({ ...base, workers: 6, moveCount: 2 }),
+        },
+      ],
     },
     model: () => ({ pgOk: true, mysqlOk: true }),
     driver: async (spec, observe) => {
+      if (spec.workers >= 2 && spec.moveCount >= 1) {
+        observe("reach", "concurrentGroupCreatesAndMoves");
+      }
       const pgOk = await withIsolatedPgNamespace(
         async ({ driver }) => {
           const client = createClient({

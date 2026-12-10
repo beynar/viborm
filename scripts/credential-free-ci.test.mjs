@@ -358,7 +358,12 @@ test("nightly oracles run unseeded fuzz, Docker oracles, and periodic gaps off t
   const jobs = workflowJobs(workflow);
   assert.deepEqual(
     [...jobs.keys()],
-    ["nightly-fuzz", "nightly-docker-oracles", "oracle-gaps-audit"]
+    [
+      "nightly-fuzz",
+      "nightly-docker-oracles",
+      "oracle-gaps-audit",
+      "oracle-confidence",
+    ]
   );
   assert.deepEqual(workflowTriggers(workflow), [
     "schedule",

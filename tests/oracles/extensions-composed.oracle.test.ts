@@ -526,11 +526,19 @@ function ensureComposedEnv(): Promise<SharedComposedEnv> {
       const ns = "ext_comp_oracle";
       await pg.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
       const pgDriver = new PGliteDriver({ client: pg, namespace: ns });
-      const pgBase = createClient({ schema: composedSchema, driver: pgDriver });
+      const pgBase = createClient({
+        schema: composedSchema,
+        driver: pgDriver,
+        findUniqueBatching: true,
+      });
       await push(pgBase);
 
       const sqDriver = new SQLite3Driver();
-      const sqBase = createClient({ schema: composedSchema, driver: sqDriver });
+      const sqBase = createClient({
+        schema: composedSchema,
+        driver: sqDriver,
+        findUniqueBatching: true,
+      });
       await push(sqBase);
 
       return {
@@ -602,6 +610,7 @@ interface ComposedDialectReport {
   readonly failure: string | null;
   readonly stepOutcomes: readonly boolean[];
   readonly totalHooksFired: number;
+  readonly wroteAndRolledBackSteps?: readonly number[];
 }
 
 async function runComposedHistory(
@@ -660,6 +669,7 @@ async function runComposedHistory(
 
   const model = clonePosts(initialPosts());
   const stepOutcomes: boolean[] = [];
+  const wroteAndRolledBackSteps: number[] = [];
 
   const asActor = (client: unknown, actorIdx: number, scopeIdx: number) => {
     const actor = ACTORS[actorIdx]!;
@@ -1013,6 +1023,7 @@ async function runComposedHistory(
           !target.deleted &&
           allows(target, actor, undefined, "update");
         let rolledBack = false;
+        let updatedInsideTx = false;
         try {
           await asActor(cached, cmd.actorIdx, 0).$transaction(async (tx) => {
             if (canEdit) {
@@ -1020,11 +1031,15 @@ async function runComposedHistory(
                 where: { id: cmd.id },
                 data: { score: cmd.score },
               });
+              updatedInsideTx = true;
             }
             throw new Error("deliberate-composed-rollback");
           });
         } catch {
           rolledBack = true;
+        }
+        if (rolledBack && updatedInsideTx) {
+          wroteAndRolledBackSteps.push(i);
         }
         stepOutcomes.push(rolledBack);
         // Law 2: rolled-back transaction MUST NOT fire any `on()` hook!
@@ -1033,6 +1048,7 @@ async function runComposedHistory(
             failure: `${dialect} step ${i} (rollbackTx): on() hook leaked after transaction rollback!`,
             stepOutcomes,
             totalHooksFired: hooks.length,
+            wroteAndRolledBackSteps,
           };
         }
         break;
@@ -1164,6 +1180,7 @@ async function runComposedHistory(
     failure: null,
     stepOutcomes,
     totalHooksFired: hooks.length,
+    wroteAndRolledBackSteps,
   };
 }
 
@@ -1266,6 +1283,75 @@ oracleProperty<readonly ComposedCmd[], null>({
     arbitrary: composedHistoryArb,
     fixedSeeds: [20_260_907],
     runs: 25,
+    bases: 2,
+    states: [
+      "concurrentMultiActorBatchIsolated",
+      "appendPastTailTombstone",
+      "orderingMoveAcrossTombstone",
+      "softDeleteInvalidatesCacheAndHooks",
+      "rolledBackTxSilentOnHooksAndCache",
+    ],
+    measured: ["permissionDeniedWrite"],
+    constructed: [
+      {
+        name: "batch-append-and-move-across-tombstones-on-base",
+        enters: [
+          "concurrentMultiActorBatchIsolated",
+          "appendPastTailTombstone",
+          "orderingMoveAcrossTombstone",
+        ],
+        build: (base) => [
+          {
+            kind: "readAndBatchProbe",
+            actorA: 0,
+            scopeA: 0,
+            actorB: 4,
+            scopeB: 0,
+            probeIds: ["p0", "p1", "p2", "p4", "p6"],
+          },
+          {
+            kind: "createPost",
+            actorIdx: 4,
+            scopeIdx: 0,
+            id: "p7",
+            tenantId: "b",
+            ownerId: "bob",
+            published: true,
+            score: 77,
+          },
+          {
+            kind: "movePost",
+            actorIdx: 2,
+            id: "p3",
+            position: "first",
+            anchorId: "p0",
+          },
+          ...base.slice(0, 5),
+        ],
+      },
+      {
+        name: "soft-delete-and-rollback-tx-on-base",
+        enters: [
+          "softDeleteInvalidatesCacheAndHooks",
+          "rolledBackTxSilentOnHooksAndCache",
+        ],
+        build: (base) => [
+          {
+            kind: "softDeletePost",
+            actorIdx: 2,
+            scopeIdx: 0,
+            id: "p1",
+          },
+          {
+            kind: "rollbackTx",
+            actorIdx: 2,
+            id: "p0",
+            score: 555,
+          },
+          ...base.slice(0, 6),
+        ],
+      },
+    ],
   },
   model: () => null,
   driver: async (commands, observe) => {
@@ -1273,6 +1359,28 @@ oracleProperty<readonly ComposedCmd[], null>({
     const { pgBase, sqBase } = await ensureComposedEnv();
     const pg = await runComposedHistory(pgBase, "postgres", commands);
     const sq = await runComposedHistory(sqBase, "sqlite", commands);
+    for (let i = 0; i < commands.length; i++) {
+      const cmd = commands[i]!;
+      const ok = pg.stepOutcomes[i] === true;
+      if (!ok) {
+        observe("reach", "permissionDeniedWrite");
+        continue;
+      }
+      if (cmd.kind === "readAndBatchProbe") {
+        observe("reach", "concurrentMultiActorBatchIsolated");
+      } else if (cmd.kind === "createPost" && cmd.tenantId === "b") {
+        observe("reach", "appendPastTailTombstone");
+      } else if (cmd.kind === "movePost") {
+        observe("reach", "orderingMoveAcrossTombstone");
+      } else if (cmd.kind === "softDeletePost") {
+        observe("reach", "softDeleteInvalidatesCacheAndHooks");
+      } else if (
+        cmd.kind === "rollbackTx" &&
+        pg.wroteAndRolledBackSteps?.includes(i)
+      ) {
+        observe("reach", "rolledBackTxSilentOnHooksAndCache");
+      }
+    }
     observe("composed", { pg, sq } satisfies DualComposedResult);
   },
   check: (_commands, observations) => {
