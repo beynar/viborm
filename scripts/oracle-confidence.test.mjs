@@ -8,6 +8,7 @@ import {
   collectGapsDirsFromRoot,
   discoverOracleProperties,
   extractOracleMetadata,
+  loadOracleGapsFromDirs,
   PROJECT_ROOT,
   parseReachOutput,
   renderMarkdownReport,
@@ -208,6 +209,25 @@ test("collectGapsDirsFromRoot discovers artifact subdirectories and strips oracl
       ["arithmetic", "custom-group", "write-store"]
     );
     assert.deepEqual(collectGapsDirsFromRoot(join(root, "missing")), []);
+
+    // Single-artifact download extracts results.json directly into gapsRoot.
+    const singleRoot = mkdtempSync(join(tmpdir(), "oracle-gaps-single-"));
+    try {
+      writeFileSync(
+        join(singleRoot, "results.json"),
+        JSON.stringify([
+          { source: "src/demo.ts", outcome: "killed" },
+          { source: "src/demo.ts", outcome: "unreached" },
+        ])
+      );
+      const singleDirs = collectGapsDirsFromRoot(singleRoot);
+      assert.equal(singleDirs.length, 1);
+      const loaded = loadOracleGapsFromDirs(singleDirs);
+      assert.equal(loaded.byFile["src/demo.ts"].killed, 1);
+      assert.equal(loaded.byFile["src/demo.ts"].effectiveKillPct, 100);
+    } finally {
+      rmSync(singleRoot, { recursive: true, force: true });
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

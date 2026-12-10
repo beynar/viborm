@@ -35,7 +35,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -859,6 +859,12 @@ export function collectGapsDirsFromRoot(gapsRoot) {
         dir: join(gapsRoot, entry.name),
       });
     }
+  }
+  if (existsSync(join(gapsRoot, "results.json"))) {
+    dirs.push({
+      group: basename(gapsRoot).replace(ORACLE_GAPS_PREFIX_RE, "") || "gaps",
+      dir: gapsRoot,
+    });
   }
   return dirs.sort((a, b) => a.group.localeCompare(b.group));
 }
