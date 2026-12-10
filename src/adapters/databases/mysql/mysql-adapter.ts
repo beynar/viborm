@@ -800,28 +800,22 @@ export class MySQLAdapter implements DatabaseAdapter {
   set = {
     ...createNumericSetOperations(),
 
-    increment: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
-      const src = target?.source ?? column;
-      return target?.decimal
+    increment: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
+      target?.decimal
         ? mysqlDecimalDelta(column, by, target.decimal, true)
-        : sql`${column} = ${src} + ${by}`;
-    },
+        : sql`${column} = ${target?.source ?? column} + ${by}`,
 
-    decrement: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
-      const src = target?.source ?? column;
-      return target?.decimal
+    decrement: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
+      target?.decimal
         ? mysqlDecimalDelta(column, by, target.decimal, false)
-        : sql`${column} = ${src} - ${by}`;
-    },
+        : sql`${column} = ${target?.source ?? column} - ${by}`,
 
     // A decimal target rounds the product back to the field's scale; every
     // other numeric column keeps MySQL's native multiplication.
-    multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
-      const src = target?.source ?? column;
-      return target?.decimal
+    multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
+      target?.decimal
         ? mysqlDecimalMultiply(column, by, target.decimal)
-        : sql`${column} = ${src} * ${by}`;
-    },
+        : sql`${column} = ${target?.source ?? column} * ${by}`,
 
     // MySQL `/` yields DECIMAL and rounds when assigned to an integer column.
     // Truncate explicitly so integer division matches PostgreSQL and SQLite.

@@ -506,22 +506,6 @@ const PG_ORDER_BY: DatabaseAdapter["orderBy"] = {
 
 const PG_CLAUSES = createStandardClauses();
 
-const pgIdent = (s: string): string =>
-  s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s.toLowerCase();
-
-const pgIntNative = (target?: ArithmeticTarget): string | undefined => {
-  const raw =
-    target?.domain === "int"
-      ? nativeTypeFor(target.nativeType, "pg")?.type.trim()
-      : undefined;
-  if (!raw) return undefined;
-  const dot = raw.indexOf(".");
-  if (dot < 0) return pgIdent(raw);
-  return pgIdent(raw.slice(0, dot)) === "pg_catalog"
-    ? pgIdent(raw.slice(dot + 1))
-    : undefined;
-};
-
 const pgArithmeticAssign = (
   column: Sql,
   op: "+" | "-" | "*" | "/",
@@ -529,13 +513,11 @@ const pgArithmeticAssign = (
   target?: ArithmeticTarget
 ): Sql => {
   const src = target?.source ?? column;
-  const n = pgIntNative(target);
-  const lhs =
-    n === "smallint" || n === "int2" || n === "smallserial" || n === "serial2"
-      ? sql`CAST(${src} AS INT)`
-      : src;
-  const rhs = sql`${lhs}${sql.raw(` ${op} `)}${by}`;
-  return n === "bigint" || n === "int8" || n === "bigserial" || n === "serial8"
+  const hasPgNativeInt =
+    target?.domain === "int" &&
+    nativeTypeFor(target.nativeType, "pg") !== undefined;
+  const rhs = sql`${hasPgNativeInt ? sql`CAST(${src} AS BIGINT)` : src}${sql.raw(` ${op} `)}${by}`;
+  return hasPgNativeInt
     ? sql`${column} = CASE WHEN ${src} IS NULL THEN NULL WHEN (${rhs}) BETWEEN -9007199254740991 AND 9007199254740991 THEN (${rhs}) ELSE CAST((${rhs}) AS INT) END`
     : sql`${column} = ${rhs}`;
 };

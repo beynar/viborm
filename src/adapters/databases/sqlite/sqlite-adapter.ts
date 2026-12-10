@@ -780,20 +780,24 @@ const SQLITE_SET = {
   // `x * y / 10^s` in coefficient space, rounded half to even. The guard is
   // the multiply's own: `x * y` is the only intermediate here that can leave
   // int64, and it does so exactly when the result cannot fit the field.
-  multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-    target?.decimal
-      ? guardedCoefficientAssignment(
-          column,
-          target.source ?? column,
-          sql`${by} = 0 OR ABS(${target.source ?? column}) <= ${SQLITE_INTERMEDIATE_LIMIT} / ABS(${by})`,
-          halfEvenQuotient(
-            SQLITE_INTEGERS,
-            sql`(${target.source ?? column} * ${by})`,
-            scaleFactorSql(target.decimal.scale)
-          ),
-          target.decimal
-        )
-      : sqliteNumericAssign(column, "*", by, target),
+  multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
+    const descriptor = target?.decimal;
+    if (descriptor) {
+      const src = target.source ?? column;
+      return guardedCoefficientAssignment(
+        column,
+        src,
+        sql`${by} = 0 OR ABS(${src}) <= ${SQLITE_INTERMEDIATE_LIMIT} / ABS(${by})`,
+        halfEvenQuotient(
+          SQLITE_INTEGERS,
+          sql`(${src} * ${by})`,
+          scaleFactorSql(descriptor.scale)
+        ),
+        descriptor
+      );
+    }
+    return sqliteNumericAssign(column, "*", by, target);
+  },
 
   // `x * 10^s / y` in coefficient space, rounded half to even; the divisor's
   // sign moves onto the numerator so the rule always sees a positive divisor.

@@ -1687,15 +1687,19 @@ test("PostgreSQL native upsert on OID refuses underflow instead of wrapping via 
   }
 });
 
-test('PostgreSQL native upsert on quoted custom domain "INT2" over BIGINT preserves 64-bit arithmetic', async () => {
+test('PostgreSQL native upsert on quoted custom domains ("INT2" over SMALLINT, "INT2"/"INT8" over BIGINT) enforces exact arithmetic and safe-int bounds', async () => {
   const { pglite } = await ensureNumEnv();
-  const ns = "num_quoted_int2_domain_reg";
+  const ns = "num_quoted_domains_reg";
   await pglite.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
+  await pglite.exec(`CREATE DOMAIN "${ns}"."SMALL_D" AS SMALLINT`);
   await pglite.exec(`CREATE DOMAIN "${ns}"."INT2" AS BIGINT`);
+  await pglite.exec(`CREATE DOMAIN "${ns}"."INT8" AS BIGINT`);
   const domainRow = s
     .model({
       id: s.string().id(),
-      val: s.int({ db: "pg", type: '"INT2"' }),
+      smallD: s.int({ db: "pg", type: '"SMALL_D"' }),
+      bigInt2: s.int({ db: "pg", type: '"INT2"' }),
+      bigInt8: s.int({ db: "pg", type: '"INT8"' }),
     })
     .map("domain_row");
   const domainClient = createClient({
@@ -1704,18 +1708,46 @@ test('PostgreSQL native upsert on quoted custom domain "INT2" over BIGINT preser
   });
   try {
     await pglite.exec(
-      `CREATE TABLE "${ns}"."domain_row" ("id" TEXT PRIMARY KEY, "val" "${ns}"."INT2" NOT NULL)`
+      `CREATE TABLE "${ns}"."domain_row" ("id" TEXT PRIMARY KEY, "smallD" "${ns}"."SMALL_D" NOT NULL, "bigInt2" "${ns}"."INT2" NOT NULL, "bigInt8" "${ns}"."INT8" NOT NULL)`
     );
     await domainClient.domainRow.create({
-      data: { id: "d1", val: 3_000_000_000 },
+      data: {
+        id: "d1",
+        smallD: 20_000,
+        bigInt2: 3_000_000_000,
+        bigInt8: 2_000_000_000,
+      },
     });
 
+    // SMALLINT-backed domain accepts wider operand (40_000) when result fits SMALLINT,
+    // and BIGINT-backed "INT2" domain preserves 64-bit safe-integer arithmetic.
     const upserted = await domainClient.domainRow.upsert({
       where: { id: "d1" },
-      create: { id: "d1", val: 0 },
-      update: { val: { increment: 1 } },
+      create: { id: "d1", smallD: 0, bigInt2: 0, bigInt8: 0 },
+      update: {
+        smallD: { decrement: 40_000 },
+        bigInt2: { increment: 1 },
+      },
     });
-    expect(upserted.val).toBe(3_000_000_001);
+    expect(upserted.smallD).toBe(-20_000);
+    expect(upserted.bigInt2).toBe(3_000_000_001);
+
+    // BIGINT-backed "INT8" domain rejects unsafe-integer overflow even with ID-only projection.
+    await expect(
+      domainClient.domainRow.upsert({
+        where: { id: "d1" },
+        create: { id: "d1", smallD: 0, bigInt2: 0, bigInt8: 0 },
+        update: { bigInt8: { multiply: 5_000_000 } },
+        select: { id: true },
+      })
+    ).rejects.toThrow();
+
+    const reread = await domainClient.domainRow.findUnique({
+      where: { id: "d1" },
+    });
+    expect(reread?.smallD).toBe(-20_000);
+    expect(reread?.bigInt2).toBe(3_000_000_001);
+    expect(reread?.bigInt8).toBe(2_000_000_000);
   } finally {
     await domainClient.$disconnect();
     await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
