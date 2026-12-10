@@ -964,19 +964,31 @@ oracleProperty<readonly TransportCmd[], null>({
   },
   model: () => null,
   driver: async (commands, observe) => {
-    await rotateSharedPgIfNeeded();
-    const envs = await ensureTxEnvs();
-    const out: DualDialectTraces = {
-      pgDialogue: await runTxTrace(envs.pgDialogue, commands),
-      pgBatch: await runTxTrace(envs.pgBatch, commands),
-      pgBatchNoIdx: await runTxTrace(envs.pgBatchNoIdx, commands),
-      sqDialogue: await runTxTrace(envs.sqDialogue, commands),
-      sqBatch: await runTxTrace(envs.sqBatch, commands),
-      sqBatchNoIdx: await runTxTrace(envs.sqBatchNoIdx, commands),
-    };
-    observe("traces", out);
+    try {
+      await rotateSharedPgIfNeeded();
+      const envs = await ensureTxEnvs();
+      const out: DualDialectTraces = {
+        pgDialogue: await runTxTrace(envs.pgDialogue, commands),
+        pgBatch: await runTxTrace(envs.pgBatch, commands),
+        pgBatchNoIdx: await runTxTrace(envs.pgBatchNoIdx, commands),
+        sqDialogue: await runTxTrace(envs.sqDialogue, commands),
+        sqBatch: await runTxTrace(envs.sqBatch, commands),
+        sqBatchNoIdx: await runTxTrace(envs.sqBatchNoIdx, commands),
+      };
+      observe("traces", out);
+    } catch (err) {
+      observe("error", err instanceof Error ? err.message : String(err));
+    }
   },
   check: (_commands, observations) => {
+    const errObs = observations.find((o) => o.checkpoint === "error");
+    if (errObs !== undefined) {
+      return violation(
+        "traces.runtime",
+        `unexpected transport error: ${String(errObs.value)}`,
+        "dialogue === batch-only === batch-only-no-index"
+      );
+    }
     const out = observations.find((o) => o.checkpoint === "traces")?.value as
       | DualDialectTraces
       | undefined;
@@ -1193,20 +1205,31 @@ function checkPureBindBudgetInvariants(
   bindsPerItem: number
 ): string | null {
   for (const limit of [7, 100, undefined] as const) {
-    const chunks = compileBindBudgetChunks(itemCount, limit, (start, end) => {
-      const parts: Sql[] = [];
-      for (let i = start; i < end; i++) {
-        for (let b = 0; b < bindsPerItem; b++) {
-          parts.push(sql`${i * 10 + b}`);
+    let chunks: ReturnType<typeof compileBindBudgetChunks>;
+    try {
+      chunks = compileBindBudgetChunks(itemCount, limit, (start, end) => {
+        const parts: Sql[] = [];
+        for (let i = start; i < end; i++) {
+          for (let b = 0; b < bindsPerItem; b++) {
+            parts.push(sql`${i * 10 + b}`);
+          }
         }
-      }
-      return sql`SELECT ${sql.join(parts, ", ")}`;
-    });
+        return sql`SELECT ${sql.join(parts, ", ")}`;
+      });
+    } catch (err) {
+      return `limit=${String(limit)}: compileBindBudgetChunks threw ${err instanceof Error ? err.message : String(err)}`;
+    }
     if (itemCount === 0) {
       if (chunks.length !== 0) {
         return `limit=${String(limit)}: expected 0 chunks for 0 items, got ${chunks.length}`;
       }
       continue;
+    }
+    if (
+      (limit === undefined || itemCount * bindsPerItem <= limit) &&
+      chunks.length !== 1
+    ) {
+      return `limit=${String(limit)}: expected 1 whole chunk for ${itemCount}×${bindsPerItem} binds, got ${chunks.length}`;
     }
     let cursor = 0;
     for (const ch of chunks) {
@@ -1220,6 +1243,13 @@ function checkPureBindBudgetInvariants(
       }
       if (limit !== undefined && len > 1 && binds > limit) {
         return `limit=${limit}: multi-item chunk [${ch.start},${ch.end}) exceeded budget (${binds} > ${limit})`;
+      }
+      if (
+        limit !== undefined &&
+        ch.end < itemCount &&
+        (len + 1) * bindsPerItem <= limit
+      ) {
+        return `limit=${limit}: non-maximal chunk [${ch.start},${ch.end}) (${len + 1} items = ${(len + 1) * bindsPerItem} binds <= ${limit})`;
       }
       cursor = ch.end;
     }
@@ -1288,24 +1318,36 @@ oracleProperty<BudgetScenario, null>({
   },
   model: () => null,
   driver: async (sc, observe) => {
-    await rotateSharedPgIfNeeded();
-    const envs = await ensureBudgetEnvs();
-    const out: BudgetMatrix = {
-      pureError: checkPureBindBudgetInvariants(
-        sc.pureChunkItemCount,
-        sc.pureBindsPerItem
-      ),
-      sq7: await runBudgetScenario(envs.sq7, sc),
-      sq100: await runBudgetScenario(envs.sq100, sc),
-      sqUnlim: await runBudgetScenario(envs.sqUnlim, sc),
-      sqBatch7: await runBudgetScenario(envs.sqBatch7, sc),
-      pg7: await runBudgetScenario(envs.pg7, sc),
-      pg100: await runBudgetScenario(envs.pg100, sc),
-      pgUnlim: await runBudgetScenario(envs.pgUnlim, sc),
-    };
-    observe("budget", out);
+    try {
+      await rotateSharedPgIfNeeded();
+      const envs = await ensureBudgetEnvs();
+      const out: BudgetMatrix = {
+        pureError: checkPureBindBudgetInvariants(
+          sc.pureChunkItemCount,
+          sc.pureBindsPerItem
+        ),
+        sq7: await runBudgetScenario(envs.sq7, sc),
+        sq100: await runBudgetScenario(envs.sq100, sc),
+        sqUnlim: await runBudgetScenario(envs.sqUnlim, sc),
+        sqBatch7: await runBudgetScenario(envs.sqBatch7, sc),
+        pg7: await runBudgetScenario(envs.pg7, sc),
+        pg100: await runBudgetScenario(envs.pg100, sc),
+        pgUnlim: await runBudgetScenario(envs.pgUnlim, sc),
+      };
+      observe("budget", out);
+    } catch (err) {
+      observe("error", err instanceof Error ? err.message : String(err));
+    }
   },
   check: (_sc, observations) => {
+    const errObs = observations.find((o) => o.checkpoint === "error");
+    if (errObs !== undefined) {
+      return violation(
+        "budget.runtime",
+        `unexpected bind-budget error: ${String(errObs.value)}`,
+        "bind-budget chunk size never changes tables or results"
+      );
+    }
     const out = observations.find((o) => o.checkpoint === "budget")?.value as
       | BudgetMatrix
       | undefined;

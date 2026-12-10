@@ -129,7 +129,11 @@ async function rotatePgIfNeeded(): Promise<void> {
   if (pgHistoryCount < 150) return;
   pgHistoryCount = 0;
   if (sharedEnv !== undefined) {
-    await (await sharedEnv).cleanup();
+    try {
+      await (await sharedEnv).cleanup();
+    } catch {
+      // ignore failed setup cleanup
+    }
     sharedEnv = undefined;
   }
   if (sharedPg !== undefined) {
@@ -176,7 +180,11 @@ function ensureVaEnv(): Promise<SharedVaEnv> {
 
 afterAll(async () => {
   if (sharedEnv !== undefined) {
-    await (await sharedEnv).cleanup();
+    try {
+      await (await sharedEnv).cleanup();
+    } catch {
+      // ignore failed setup cleanup
+    }
     sharedEnv = undefined;
   }
 });
@@ -922,23 +930,35 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
     return computeModelViews(st);
   },
   driver: async (commands, observe) => {
-    await rotatePgIfNeeded();
-    const env = await ensureVaEnv();
-    const pg = await runVaDialect(
-      env.pgClient,
-      "postgres",
-      env.pgSecondPushOps,
-      commands
-    );
-    const sq = await runVaDialect(
-      env.sqClient,
-      "sqlite",
-      env.sqSecondPushOps,
-      commands
-    );
-    observe("views", { pg, sq } satisfies DualViewTrace);
+    try {
+      await rotatePgIfNeeded();
+      const env = await ensureVaEnv();
+      const pg = await runVaDialect(
+        env.pgClient,
+        "postgres",
+        env.pgSecondPushOps,
+        commands
+      );
+      const sq = await runVaDialect(
+        env.sqClient,
+        "sqlite",
+        env.sqSecondPushOps,
+        commands
+      );
+      observe("views", { pg, sq } satisfies DualViewTrace);
+    } catch (err) {
+      observe("error", err instanceof Error ? err.message : String(err));
+    }
   },
   check: (_commands, observations, expected) => {
+    const errObs = observations.find((o) => o.checkpoint === "error");
+    if (errObs !== undefined) {
+      return violation(
+        "views.runtime",
+        `unexpected runtime/DDL error: ${String(errObs.value)}`,
+        "auto view === live source query === JS model"
+      );
+    }
     const out = observations.find((o) => o.checkpoint === "views")?.value as
       | DualViewTrace
       | undefined;
