@@ -581,14 +581,16 @@ export class Store {
     return JSON.stringify([
       nameOf(model),
       ...keys.map((field) => {
-        const value = values[field];
-        if (value === undefined) return ["u"];
-        if (value instanceof Date) return value.toISOString();
-        if (value instanceof Uint8Array) return ["b", ...value];
-        if (typeof value === "number" || typeof value === "bigint") {
-          return ["n", `${value}`];
+        const v = values[field];
+        if (v === null || typeof v === "boolean" || typeof v === "string") {
+          return v;
         }
-        return value;
+        if (v === undefined) return ["u"];
+        if (v instanceof Date) return v.toISOString();
+        if (v instanceof Uint8Array) return ["b", ...v];
+        if (typeof v === "number" || typeof v === "bigint")
+          return ["n", `${v}`];
+        return String(v);
       }),
     ]);
   }
