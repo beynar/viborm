@@ -69,6 +69,7 @@ jobs:
           - query-differential
           - search-hybrid-generated
           - tx-savepoints
+          - write-transport
     steps:
       - name: Check out the exact revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -265,6 +266,9 @@ jobs:
           - group: arithmetic
             sources: "src/adapters/shared/decimal-arithmetic.ts,src/adapters/databases/sqlite/sqlite-adapter.ts"
             extra_args: "--sample 40"
+          - group: write-transport
+            sources: "src/query-engine/raptor3/write/send.ts,src/query-engine/bind-budget.ts"
+            extra_args: ""
     steps:
       - name: Check out the exact revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
