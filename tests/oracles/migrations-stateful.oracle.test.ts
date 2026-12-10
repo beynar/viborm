@@ -5,6 +5,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import { applyV1 } from "@migrations/apply-v1";
 import { generateV1 } from "@migrations/generate-v1";
 import { withoutControlTables } from "@migrations/introspect-managed";
+import { downV1 } from "@migrations/operators";
 import { introspect } from "@migrations/push/planner";
 import { pushV1 as push } from "@migrations/push-v1";
 import { MemoryEstateStorage } from "@migrations/storage/memory";
@@ -1685,4 +1686,448 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
         ),
     },
   ],
+});
+
+// =============================================================================
+// 3. Reversible Migrations (`applyV1` -> `downV1`) & Crash/Resume Equivalence
+// =============================================================================
+
+type ReversibleStepKind =
+  | "addNullableNote"
+  | "addPriorityDefault"
+  | "addIndexScore"
+  | "renameTitle";
+
+interface DownAndCrashSpec {
+  readonly dialect: "pglite" | "sqlite3";
+  readonly steps: readonly ReversibleStepKind[];
+  readonly rollbackSteps: 1 | 2;
+  readonly crashAtStmt: number;
+}
+
+const reversibleStepArb = fc.constantFrom<ReversibleStepKind>(
+  "addNullableNote",
+  "addPriorityDefault",
+  "addIndexScore",
+  "renameTitle"
+);
+
+const downAndCrashSpecArb: fc.Arbitrary<DownAndCrashSpec> = fc.record({
+  dialect: fc.constantFrom<"pglite" | "sqlite3">("pglite", "sqlite3"),
+  steps: fc.array(reversibleStepArb, { minLength: 2, maxLength: 4 }),
+  rollbackSteps: fc.constantFrom<1 | 2>(1, 2),
+  crashAtStmt: fc.integer({ min: 1, max: 6 }),
+});
+
+interface EvolutionShape {
+  readonly hasNote: boolean;
+  readonly hasPriority: boolean;
+  readonly hasScoreIndex: boolean;
+  readonly titleCol: "title" | "headline";
+}
+
+function evolveShape(
+  shape: EvolutionShape,
+  step: ReversibleStepKind
+): EvolutionShape | null {
+  switch (step) {
+    case "addNullableNote":
+      return shape.hasNote ? null : { ...shape, hasNote: true };
+    case "addPriorityDefault":
+      return shape.hasPriority ? null : { ...shape, hasPriority: true };
+    case "addIndexScore":
+      return shape.hasScoreIndex ? null : { ...shape, hasScoreIndex: true };
+    case "renameTitle":
+      return {
+        ...shape,
+        titleCol: shape.titleCol === "title" ? "headline" : "title",
+      };
+    default: {
+      const _never: never = step;
+      return _never;
+    }
+  }
+}
+
+function buildEvolutionSchema(shape: EvolutionShape) {
+  const fields: Record<string, unknown> = {
+    id: s.string().id(),
+    score: s.int(),
+    [shape.titleCol]: s.string(),
+  };
+  if (shape.hasNote) fields.note = s.string().nullable();
+  if (shape.hasPriority) fields.priority = s.int().default(5);
+  let item = s.model(fields as never).map("mig_rev_item");
+  if (shape.hasScoreIndex) {
+    item = item.index(["score"] as never);
+  }
+  return { item };
+}
+
+function computeReversibleChain(
+  steps: readonly ReversibleStepKind[]
+): readonly EvolutionShape[] {
+  const chain: EvolutionShape[] = [
+    {
+      hasNote: false,
+      hasPriority: false,
+      hasScoreIndex: false,
+      titleCol: "title",
+    },
+  ];
+  for (const step of steps) {
+    const next = evolveShape(chain.at(-1)!, step);
+    if (next !== null) chain.push(next);
+  }
+  return chain;
+}
+
+const MIGRATION_TARGET_DDL_RE = /\bmig_rev_item\b/i;
+
+interface CrashState {
+  remaining: number;
+  crashed: boolean;
+}
+
+class CrashOnceSQLite3Driver extends SQLite3Driver {
+  readonly crashState: CrashState;
+
+  constructor(crashAt: number) {
+    super({ database: ":memory:" });
+    this.crashState = { remaining: crashAt, crashed: false };
+  }
+
+  protected override async executeRaw<T>(
+    client: Parameters<SQLite3Driver["executeRaw"]>[0],
+    sqlText: string,
+    params?: unknown[],
+    context?: Parameters<SQLite3Driver["executeRaw"]>[3]
+  ) {
+    if (
+      !this.crashState.crashed &&
+      this.crashState.remaining > 0 &&
+      MIGRATION_TARGET_DDL_RE.test(sqlText)
+    ) {
+      this.crashState.remaining -= 1;
+      if (this.crashState.remaining === 0) {
+        this.crashState.crashed = true;
+        throw new Error("simulated-migration-crash");
+      }
+    }
+    return super.executeRaw<T>(client, sqlText, params, context);
+  }
+}
+
+class CrashOncePGliteDriver extends PGliteDriver {
+  readonly crashState: CrashState;
+
+  constructor(
+    options: ConstructorParameters<typeof PGliteDriver>[0],
+    crashAt: number
+  ) {
+    super(options);
+    this.crashState = { remaining: crashAt, crashed: false };
+  }
+
+  protected override async executeRaw<T>(
+    client: Parameters<PGliteDriver["executeRaw"]>[0],
+    sqlText: string,
+    params?: unknown[],
+    context?: Parameters<PGliteDriver["executeRaw"]>[3]
+  ) {
+    if (
+      !this.crashState.crashed &&
+      this.crashState.remaining > 0 &&
+      MIGRATION_TARGET_DDL_RE.test(sqlText)
+    ) {
+      this.crashState.remaining -= 1;
+      if (this.crashState.remaining === 0) {
+        this.crashState.crashed = true;
+        throw new Error("simulated-migration-crash");
+      }
+    }
+    return super.executeRaw<T>(client, sqlText, params, context);
+  }
+}
+
+interface DownAndCrashOutcome {
+  readonly downMatchesTargetSchema: boolean;
+  readonly survivingRowsPreserved: boolean;
+  readonly reapplyMatchesEndSchema: boolean;
+  readonly crashResumeMatchesClean: boolean;
+}
+
+oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
+  id: "viborm.migrations.apply-down-and-crash-resume",
+  law: {
+    statement:
+      "For every reversible schema evolution chain on PGlite and SQLite3: `applyV1` followed by `downV1` restores the exact normalized target schema and preserves surviving rows; re-applying `applyV1` converges back to the end schema; and crashing mid-`applyV1` then resuming converges to the exact schema and data of a clean run.",
+    authority:
+      "src/migrations/operators.ts (`downV1`) & src/migrations/apply-v1.ts (crash/resume idempotence)",
+    limits:
+      "Single-table reversible evolutions (`addNullableNote`, `addPriorityDefault`, `addIndexScore`, `renameTitle`) with `MemoryEstateStorage`.",
+  },
+  owns: ["src/migrations/operators.ts", "src/migrations/apply-v1.ts"],
+  histories: {
+    fixed: [
+      {
+        name: "sqlite-apply-down-and-crash-resume",
+        history: {
+          dialect: "sqlite3",
+          steps: ["addNullableNote", "renameTitle", "addIndexScore"],
+          rollbackSteps: 2,
+          crashAtStmt: 2,
+        },
+      },
+      {
+        name: "pglite-apply-down-and-crash-resume",
+        history: {
+          dialect: "pglite",
+          steps: ["addPriorityDefault", "renameTitle", "addNullableNote"],
+          rollbackSteps: 2,
+          crashAtStmt: 3,
+        },
+      },
+    ],
+    arbitrary: downAndCrashSpecArb,
+    fixedSeeds: [20_261_210],
+    runs: 10,
+  },
+  model: () => ({
+    downMatchesTargetSchema: true,
+    survivingRowsPreserved: true,
+    reapplyMatchesEndSchema: true,
+    crashResumeMatchesClean: true,
+  }),
+  driver: async (spec, observe) => {
+    const chain = computeReversibleChain(spec.steps);
+    const storage = new MemoryEstateStorage();
+    schemaSeq += 1;
+    const pgNs = `mig_rev_${schemaSeq}`;
+
+    const withTargetDb = async <T>(
+      fn: (drv: PGliteDriver | SQLite3Driver) => Promise<T>
+    ): Promise<T> => {
+      if (spec.dialect === "sqlite3") {
+        const drv = new SQLite3Driver({ database: ":memory:" });
+        try {
+          return await fn(drv);
+        } finally {
+          await drv.disconnect();
+        }
+      }
+      await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
+      await sharedPglite.exec(`CREATE SCHEMA "${pgNs}";`);
+      const drv = new PGliteDriver({ client: sharedPglite, namespace: pgNs });
+      try {
+        return await fn(drv);
+      } finally {
+        await drv.disconnect();
+        await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
+      }
+    };
+
+    // Generate migration chain bound to the target dialect & namespace
+    await withTargetDb(async (genDriver) => {
+      for (let i = 0; i < chain.length; i++) {
+        const sc = buildEvolutionSchema(chain[i]!);
+        const c = createClient({ schema: sc as never, driver: genDriver });
+        await generateV1(c, storage, {
+          name: `m${i}`,
+          resolve: resolveRename as never,
+        });
+      }
+    });
+
+    const endShape = chain.at(-1)!;
+    const endSchema = buildEvolutionSchema(endShape);
+    const actualRollback = Math.min(spec.rollbackSteps, chain.length - 1);
+    const targetShape = chain.at(-(1 + actualRollback))!;
+    const targetSchema = buildEvolutionSchema(targetShape);
+
+    // 1. Fresh reference introspections for targetShape and endShape
+    const targetFreshIntro = await withTargetDb(async (drv) => {
+      const c = createClient({ schema: targetSchema as never, driver: drv });
+      await push(c);
+      return normalizeIntrospectedSnapshot(await introspect(c));
+    });
+    const endFreshIntro = await withTargetDb(async (drv) => {
+      const c = createClient({ schema: endSchema as never, driver: drv });
+      await push(c);
+      return normalizeIntrospectedSnapshot(await introspect(c));
+    });
+
+    // 2. Clean run: applyV1 -> seed rows -> downV1(actualRollback) -> check schema & rows -> re-applyV1
+    const clean = await withTargetDb(async (drv) => {
+      const endClient = createClient({
+        schema: endSchema as never,
+        driver: drv,
+      });
+      await applyV1(endClient, storage);
+
+      // Seed rows into endSchema
+      const seedRows = [
+        {
+          id: "r1",
+          score: 10,
+          [endShape.titleCol]: "alpha",
+          ...(endShape.hasNote ? { note: "n1" } : {}),
+          ...(endShape.hasPriority ? { priority: 1 } : {}),
+        },
+        {
+          id: "r2",
+          score: 20,
+          [endShape.titleCol]: "beta",
+          ...(endShape.hasNote ? { note: null } : {}),
+          ...(endShape.hasPriority ? { priority: 2 } : {}),
+        },
+      ];
+      for (const row of seedRows) {
+        await (
+          endClient as unknown as {
+            item: {
+              create: (a: {
+                data: Record<string, unknown>;
+              }) => Promise<unknown>;
+            };
+          }
+        ).item.create({ data: row });
+      }
+
+      // Roll back `actualRollback` steps via downV1 (approving expected column drops)
+      await downV1(endClient, storage, {
+        steps: actualRollback,
+        resolve: resolveRename as never,
+      });
+
+      const targetClient = createClient({
+        schema: targetSchema as never,
+        driver: drv,
+      });
+      const downIntro = normalizeIntrospectedSnapshot(
+        await introspect(targetClient)
+      );
+      const afterDownRows = await (
+        targetClient as unknown as {
+          item: {
+            findMany: (a: {
+              orderBy: { id: "asc" };
+            }) => Promise<Record<string, unknown>[]>;
+          };
+        }
+      ).item.findMany({ orderBy: { id: "asc" } });
+
+      const survivingRowsPreserved =
+        afterDownRows.length === 2 &&
+        afterDownRows[0]!.id === "r1" &&
+        afterDownRows[0]!.score === 10 &&
+        afterDownRows[0]![targetShape.titleCol] === "alpha" &&
+        afterDownRows[1]!.id === "r2" &&
+        afterDownRows[1]!.score === 20 &&
+        afterDownRows[1]![targetShape.titleCol] === "beta";
+
+      // Re-apply forward back to endShape
+      await applyV1(endClient, storage);
+      const reapplyIntro = normalizeIntrospectedSnapshot(
+        await introspect(endClient)
+      );
+
+      return {
+        downMatchesTargetSchema:
+          JSON.stringify(downIntro) === JSON.stringify(targetFreshIntro),
+        survivingRowsPreserved,
+        reapplyMatchesEndSchema:
+          JSON.stringify(reapplyIntro) === JSON.stringify(endFreshIntro),
+      };
+    });
+
+    // 3. Crash-at-step-N + Resume equivalence
+    let crashResumeMatchesClean = false;
+    if (spec.dialect === "sqlite3") {
+      const crashDrv = new CrashOnceSQLite3Driver(spec.crashAtStmt);
+      try {
+        const endClient = createClient({
+          schema: endSchema as never,
+          driver: crashDrv,
+        });
+        try {
+          await applyV1(endClient, storage);
+        } catch (err) {
+          if (!crashDrv.crashState.crashed) throw err;
+        }
+        // Resume cleanly after the simulated crash
+        await applyV1(endClient, storage);
+        const resumedIntro = normalizeIntrospectedSnapshot(
+          await introspect(endClient)
+        );
+        crashResumeMatchesClean =
+          JSON.stringify(resumedIntro) === JSON.stringify(endFreshIntro);
+      } finally {
+        await crashDrv.disconnect();
+      }
+    } else {
+      await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
+      await sharedPglite.exec(`CREATE SCHEMA "${pgNs}";`);
+      const crashDrv = new CrashOncePGliteDriver(
+        { client: sharedPglite, namespace: pgNs },
+        spec.crashAtStmt
+      );
+      try {
+        const endClient = createClient({
+          schema: endSchema as never,
+          driver: crashDrv,
+        });
+        try {
+          await applyV1(endClient, storage);
+        } catch (err) {
+          if (!crashDrv.crashState.crashed) throw err;
+        }
+        await applyV1(endClient, storage);
+        const resumedIntro = normalizeIntrospectedSnapshot(
+          await introspect(endClient)
+        );
+        crashResumeMatchesClean =
+          JSON.stringify(resumedIntro) === JSON.stringify(endFreshIntro);
+      } finally {
+        await crashDrv.disconnect();
+        await sharedPglite.exec(`DROP SCHEMA IF EXISTS "${pgNs}" CASCADE;`);
+      }
+    }
+
+    observe("result", {
+      ...clean,
+      crashResumeMatchesClean,
+    } satisfies DownAndCrashOutcome);
+  },
+  check: (_spec, observations, expected) => {
+    const actual = observations.find((o) => o.checkpoint === "result")?.value;
+    return (
+      differs(
+        "result",
+        "applyV1 -> downV1 and crash/resume preserve schema and rows",
+        actual,
+        expected
+      ) ?? pass
+    );
+  },
+  calibrations: [
+    {
+      name: "rejects schema drift left behind after downV1",
+      law: "applyV1 -> downV1 and crash/resume preserve schema and rows",
+      history: { fixed: "sqlite-apply-down-and-crash-resume" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as DownAndCrashOutcome),
+                  downMatchesTargetSchema: false,
+                },
+              }
+            : o
+        ),
+    },
+  ],
+  determinism: true,
 });

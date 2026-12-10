@@ -18,6 +18,7 @@ import { v } from "@src/validation";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import fc from "fast-check";
+import { expect, test } from "vitest";
 
 /**
  * Oracle Suite — RBAC & Row-Level Security (`viborm/permissions`).
@@ -2141,15 +2142,633 @@ async function runWriteCaseOnDriver(
   }
 }
 
-oracleProperty<WriteCase, unknown>({
+// =============================================================================
+// 2b. Generated Shrinkable RBAC Write Histories (`gate`, `only`, `check`, `$access`)
+// =============================================================================
+
+const WRITE_ACTORS: readonly TestActor[] = [
+  ACTORS[0]!, // u-admin1 (org1, admin)
+  ACTORS[1]!, // u-mgr1 (org1, manager, clearance 2, owns p1 & p2)
+  ACTORS[3]!, // u-mem1 (org1, member, assignee of t1, t3, t8-del)
+  ACTORS[4]!, // u-guest1 (org1, guest)
+  ACTORS[6]!, // u-admin2 (org2, admin)
+];
+
+const WRITE_SCOPES: readonly (readonly string[] | undefined)[] = [
+  undefined, // unrestricted
+  ["task.create", "task.update", "task.delete", "project.read"],
+  ["task.writeSecret", "project.read"],
+  ["task.read", "project.read"],
+];
+
+type RbacWriteCmd =
+  | {
+      readonly kind: "createTask";
+      readonly actorIdx: number;
+      readonly scopeIdx: number;
+      readonly id: string;
+      readonly orgId: "org1" | "org2";
+      readonly projectId: "p1" | "p3" | "p5";
+      readonly archived: boolean;
+    }
+  | {
+      readonly kind: "updateTask";
+      readonly actorIdx: number;
+      readonly scopeIdx: number;
+      readonly taskId: "t1" | "t2" | "t3" | "t4" | "t6";
+      readonly newTitle: string;
+      readonly newArchived: boolean;
+      readonly newProjectId: "p1" | "p2" | "p3" | "p5";
+      readonly writeSecret: boolean;
+    }
+  | {
+      readonly kind: "updateManyTasks";
+      readonly actorIdx: number;
+      readonly scopeIdx: number;
+      readonly archivedFilter: boolean;
+      readonly newTitle: string;
+    }
+  | {
+      readonly kind: "deleteTask";
+      readonly actorIdx: number;
+      readonly scopeIdx: number;
+      readonly taskId: "t1" | "t2" | "t3" | "t4" | "t6";
+    }
+  | {
+      readonly kind: "probeAccess";
+      readonly actorIdx: number;
+      readonly scopeIdx: number;
+    };
+
+const writeActorIdxArb = fc.integer({ min: 0, max: WRITE_ACTORS.length - 1 });
+const writeScopeIdxArb = fc.oneof(
+  { weight: 3, arbitrary: fc.constant(0) },
+  { weight: 1, arbitrary: fc.integer({ min: 1, max: WRITE_SCOPES.length - 1 }) }
+);
+const writeTaskIdArb = fc.constantFrom<"t1" | "t2" | "t3" | "t4" | "t6">(
+  "t1",
+  "t2",
+  "t3",
+  "t4",
+  "t6"
+);
+const writeTitleArb = fc.constantFrom("Renamed-A", "Renamed-B", "Renamed-C");
+
+const rbacWriteCmdArb: fc.Arbitrary<RbacWriteCmd> = fc.oneof(
+  fc.record({
+    kind: fc.constant("createTask" as const),
+    actorIdx: writeActorIdxArb,
+    scopeIdx: writeScopeIdxArb,
+    id: fc.constantFrom("tn1", "tn2", "tn3", "tn4"),
+    orgId: fc.constantFrom<"org1" | "org2">("org1", "org2"),
+    projectId: fc.constantFrom<"p1" | "p3" | "p5">("p1", "p3", "p5"),
+    archived: fc.boolean(),
+  }),
+  fc.record({
+    kind: fc.constant("updateTask" as const),
+    actorIdx: writeActorIdxArb,
+    scopeIdx: writeScopeIdxArb,
+    taskId: writeTaskIdArb,
+    newTitle: writeTitleArb,
+    newArchived: fc.boolean(),
+    newProjectId: fc.constantFrom<"p1" | "p2" | "p3" | "p5">(
+      "p1",
+      "p2",
+      "p3",
+      "p5"
+    ),
+    writeSecret: fc.boolean(),
+  }),
+  fc.record({
+    kind: fc.constant("updateManyTasks" as const),
+    actorIdx: writeActorIdxArb,
+    scopeIdx: writeScopeIdxArb,
+    archivedFilter: fc.boolean(),
+    newTitle: writeTitleArb,
+  }),
+  fc.record({
+    kind: fc.constant("deleteTask" as const),
+    actorIdx: writeActorIdxArb,
+    scopeIdx: writeScopeIdxArb,
+    taskId: writeTaskIdArb,
+  }),
+  fc.record({
+    kind: fc.constant("probeAccess" as const),
+    actorIdx: writeActorIdxArb,
+    scopeIdx: writeScopeIdxArb,
+  })
+);
+
+const rbacWriteHistoryArb = fc.array(rbacWriteCmdArb, {
+  minLength: 1,
+  maxLength: 10,
+});
+
+interface MutableDataset {
+  orgs: OrgRow[];
+  members: MemberRow[];
+  projects: ProjectRow[];
+  tasks: Array<{
+    id: string;
+    orgId: string;
+    projectId: string;
+    assigneeId: string | null;
+    title: string;
+    secret: string;
+    priority: number;
+    archived: boolean;
+    deletedAt: Date | null;
+  }>;
+  comments: CommentRow[];
+  tags: TagRow[];
+  taskTags: Array<{ taskId: string; tagId: string }>;
+}
+
+function cloneDataset(d: Dataset): MutableDataset {
+  return {
+    orgs: d.orgs.map((r) => ({ ...r })),
+    members: d.members.map((r) => ({ ...r })),
+    projects: d.projects.map((r) => ({ ...r })),
+    tasks: d.tasks.map((r) => ({ ...r })),
+    comments: d.comments.map((r) => ({ ...r })),
+    tags: d.tags.map((r) => ({ ...r })),
+    taskTags: d.taskTags.map((r) => ({ ...r })),
+  };
+}
+
+interface RbacWriteStepResult {
+  readonly ok: boolean;
+  readonly count?: number;
+  readonly access?: ReadonlyArray<{
+    readonly id: string;
+    readonly update: boolean;
+    readonly delete: boolean;
+    readonly readSecret: boolean;
+    readonly writeSecret: boolean;
+  }>;
+}
+
+interface RbacWriteHistoryOutcome {
+  readonly steps: readonly RbacWriteStepResult[];
+  readonly finalTasks: ReadonlyArray<{
+    readonly id: string;
+    readonly orgId: string;
+    readonly projectId: string;
+    readonly title: string;
+    readonly secret: string;
+    readonly archived: boolean;
+    readonly deleted: boolean;
+  }>;
+}
+
+function rawTaskPlacementInModel(
+  data: Dataset,
+  actor: TestActor,
+  row: { orgId: string; projectId: string; archived: boolean }
+): boolean {
+  if (row.orgId !== actor.orgId) return false;
+  const proj = data.projects.find(
+    (p) => p.id === row.projectId && p.deletedAt === null
+  );
+  if (!proj) return false;
+  // `project: "update"` inlines rawProjectUpdate (no project.update scope needed)
+  const projUpdate =
+    proj.orgId === actor.orgId &&
+    (actor.role === "admin" ||
+      (actor.role === "manager" && proj.ownerId === actor.id));
+  if (!projUpdate) return false;
+  return actor.role === "admin" || (actor.role === "manager" && !row.archived);
+}
+
+function canTaskCreateInModel(
+  data: Dataset,
+  actor: TestActor,
+  scopes: readonly string[] | undefined,
+  row: { orgId: string; projectId: string; archived: boolean }
+): boolean {
+  const expanded = expandScopes(scopes);
+  if (!hasScope(expanded, "task.create")) return false;
+  return rawTaskPlacementInModel(data, actor, row);
+}
+
+function runRbacWriteHistoryOnModel(
+  commands: readonly RbacWriteCmd[]
+): RbacWriteHistoryOutcome {
+  const data = cloneDataset(SEED_DATA);
+  const steps: RbacWriteStepResult[] = [];
+
+  for (const cmd of commands) {
+    const actor = WRITE_ACTORS[cmd.actorIdx]!;
+    const scopes = WRITE_SCOPES[cmd.scopeIdx];
+    const evaluator = createPureEvaluator(data, actor, scopes, true);
+
+    switch (cmd.kind) {
+      case "createTask": {
+        const exists = data.tasks.some((t) => t.id === cmd.id);
+        const projExists = data.projects.some((p) => p.id === cmd.projectId);
+        const allowed =
+          !exists &&
+          projExists &&
+          canTaskCreateInModel(data, actor, scopes, {
+            orgId: cmd.orgId,
+            projectId: cmd.projectId,
+            archived: cmd.archived,
+          });
+        if (allowed) {
+          data.tasks.push({
+            id: cmd.id,
+            orgId: cmd.orgId,
+            projectId: cmd.projectId,
+            assigneeId: null,
+            title: "Created",
+            secret: "sec-new",
+            priority: 1,
+            archived: cmd.archived,
+            deletedAt: null,
+          });
+          steps.push({ ok: true });
+        } else {
+          steps.push({ ok: false });
+        }
+        break;
+      }
+      case "updateTask": {
+        const taskRow = data.tasks.find(
+          (t) => t.id === cmd.taskId && t.deletedAt === null
+        );
+        const targetProj = data.projects.find((p) => p.id === cmd.newProjectId);
+        if (!(taskRow && targetProj)) {
+          steps.push({ ok: false });
+          break;
+        }
+        // `only` pre-mutation check: writing `secret` replaces `update` with `writeSecret`
+        const preAllowed = cmd.writeSecret
+          ? evaluator.canTask(taskRow, "writeSecret")
+          : evaluator.canTask(taskRow, "update");
+        if (!preAllowed) {
+          steps.push({ ok: false });
+          break;
+        }
+        // Post-mutation `check` evaluates `create` rule on the produced row when
+        // archived or projectId (or orgId) changes! Wait: does task policy have
+        // `check` on `update`? Let's match exact permissions rule: when a field
+        // referenced by `create` is modified (`projectId`, `archived`, `orgId`),
+        // permissions checks the post-mutation row against `create`!
+        const candidate = {
+          ...taskRow,
+          title: cmd.newTitle,
+          archived: cmd.newArchived,
+          projectId: cmd.newProjectId,
+          secret: cmd.writeSecret ? "sec-updated" : taskRow.secret,
+        };
+        const postAllowed = rawTaskPlacementInModel(data, actor, {
+          orgId: candidate.orgId,
+          projectId: candidate.projectId,
+          archived: candidate.archived,
+        });
+        // Check: in `permissions()`, `update` re-checks `create` when `projectId`
+        // or `archived` is written (i.e. fields the `create` predicate reads).
+        // Wait: in `updateTask`, we ALWAYS write `archived` and `projectId`, so
+        // `check` ALWAYS runs on `candidate`!
+        if (!postAllowed) {
+          steps.push({ ok: false });
+          break;
+        }
+        taskRow.title = candidate.title;
+        taskRow.archived = candidate.archived;
+        taskRow.projectId = candidate.projectId;
+        taskRow.secret = candidate.secret;
+        steps.push({ ok: true });
+        break;
+      }
+      case "updateManyTasks": {
+        let count = 0;
+        for (const t of data.tasks) {
+          if (t.deletedAt !== null) continue;
+          if (t.archived !== cmd.archivedFilter) continue;
+          if (evaluator.canTask(t, "update")) {
+            t.title = cmd.newTitle;
+            count += 1;
+          }
+        }
+        steps.push({ ok: true, count });
+        break;
+      }
+      case "deleteTask": {
+        const taskRow = data.tasks.find(
+          (t) => t.id === cmd.taskId && t.deletedAt === null
+        );
+        if (!(taskRow && evaluator.canTask(taskRow, "delete"))) {
+          steps.push({ ok: false });
+          break;
+        }
+        taskRow.deletedAt = DELETED_TS;
+        steps.push({ ok: true });
+        break;
+      }
+      case "probeAccess": {
+        const visible = data.tasks
+          .filter((t) => evaluator.canTask(t, "read"))
+          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+          .map((t) => ({
+            id: t.id,
+            update: evaluator.canTask(t, "update"),
+            delete: evaluator.canTask(t, "delete"),
+            readSecret: evaluator.canTask(t, "readSecret"),
+            writeSecret: evaluator.canTask(t, "writeSecret"),
+          }));
+        steps.push({ ok: true, access: visible });
+        break;
+      }
+      default: {
+        const exhaustive: never = cmd;
+        throw new Error(String(exhaustive));
+      }
+    }
+  }
+
+  return {
+    steps,
+    finalTasks: [...data.tasks]
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map((t) => ({
+        id: t.id,
+        orgId: t.orgId,
+        projectId: t.projectId,
+        title: t.title,
+        secret: t.secret,
+        archived: t.archived,
+        deleted: t.deletedAt !== null,
+      })),
+  };
+}
+
+let sharedWriteEnv:
+  | Promise<{
+      pgDriver: PGliteDriver;
+      sqDriver: SQLite3Driver;
+      pgRaw: ReturnType<
+        typeof createClient<
+          typeof rbacSchema,
+          { schema: typeof rbacSchema; driver: PGliteDriver }
+        >
+      >;
+      sqRaw: ReturnType<
+        typeof createClient<
+          typeof rbacSchema,
+          { schema: typeof rbacSchema; driver: SQLite3Driver }
+        >
+      >;
+      pgGov: ReturnType<typeof makeGovernedClient>;
+      sqGov: ReturnType<typeof makeGovernedClient>;
+    }>
+  | undefined;
+
+function ensureRbacWriteEnv() {
+  if (sharedWriteEnv === undefined) {
+    sharedWriteEnv = (async () => {
+      const pg = getPglite();
+      const ns = "rbac_write_gen";
+      await pg.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}";`);
+      const pgDriver = new PGliteDriver({ client: pg, namespace: ns });
+      const sqDriver = new SQLite3Driver();
+      await seedRawDb(pgDriver);
+      await seedRawDb(sqDriver);
+      return {
+        pgDriver,
+        sqDriver,
+        pgRaw: createClient({ schema: rbacSchema, driver: pgDriver }),
+        sqRaw: createClient({ schema: rbacSchema, driver: sqDriver }),
+        pgGov: makeGovernedClient(pgDriver, { withSoftDelete: true }),
+        sqGov: makeGovernedClient(sqDriver, { withSoftDelete: true }),
+      };
+    })();
+  }
+  return sharedWriteEnv;
+}
+
+async function resetRbacWriteTasks(
+  raw: ReturnType<
+    typeof createClient<
+      typeof rbacSchema,
+      { schema: typeof rbacSchema; driver: PGliteDriver | SQLite3Driver }
+    >
+  >
+): Promise<void> {
+  await raw.comment.deleteMany({});
+  await raw.task.deleteMany({});
+  for (const t of SEED_DATA.tasks) {
+    await raw.task.create({ data: t });
+  }
+  for (const c of SEED_DATA.comments) {
+    await raw.comment.create({ data: c });
+  }
+}
+
+async function runRbacWriteHistoryOnClient(
+  raw: ReturnType<
+    typeof createClient<
+      typeof rbacSchema,
+      { schema: typeof rbacSchema; driver: PGliteDriver | SQLite3Driver }
+    >
+  >,
+  gov: ReturnType<typeof makeGovernedClient>,
+  commands: readonly RbacWriteCmd[]
+): Promise<RbacWriteHistoryOutcome> {
+  await resetRbacWriteTasks(raw);
+  const steps: RbacWriteStepResult[] = [];
+
+  for (const cmd of commands) {
+    const actor = WRITE_ACTORS[cmd.actorIdx]!;
+    const scopes = WRITE_SCOPES[cmd.scopeIdx];
+    const scoped = scopes ? gov.$as(actor, [...scopes]) : gov.$as(actor);
+
+    switch (cmd.kind) {
+      case "createTask": {
+        try {
+          await scoped.task.create({
+            data: {
+              id: cmd.id,
+              orgId: cmd.orgId,
+              projectId: cmd.projectId,
+              title: "Created",
+              secret: "sec-new",
+              priority: 1,
+              archived: cmd.archived,
+            },
+          });
+          steps.push({ ok: true });
+        } catch {
+          steps.push({ ok: false });
+        }
+        break;
+      }
+      case "updateTask": {
+        try {
+          await scoped.task.update({
+            where: { id: cmd.taskId },
+            data: {
+              title: cmd.newTitle,
+              archived: cmd.newArchived,
+              projectId: cmd.newProjectId,
+              ...(cmd.writeSecret ? { secret: "sec-updated" } : {}),
+            },
+          });
+          steps.push({ ok: true });
+        } catch {
+          steps.push({ ok: false });
+        }
+        break;
+      }
+      case "updateManyTasks": {
+        try {
+          const res = (await scoped.task.updateMany({
+            where: { archived: cmd.archivedFilter },
+            data: { title: cmd.newTitle },
+          })) as { count: number };
+          steps.push({ ok: true, count: res.count });
+        } catch {
+          steps.push({ ok: false });
+        }
+        break;
+      }
+      case "deleteTask": {
+        try {
+          await scoped.task.delete({ where: { id: cmd.taskId } });
+          steps.push({ ok: true });
+        } catch {
+          steps.push({ ok: false });
+        }
+        break;
+      }
+      case "probeAccess": {
+        const rows = (await scoped.task.findMany({
+          orderBy: { id: "asc" },
+          select: {
+            id: true,
+            $access: ["update", "delete", "readSecret", "writeSecret"],
+          },
+        })) as Array<{
+          id: string;
+          $access: {
+            update: boolean;
+            delete: boolean;
+            readSecret: boolean;
+            writeSecret: boolean;
+          };
+        }>;
+        steps.push({
+          ok: true,
+          access: rows.map((r) => ({
+            id: r.id,
+            update: r.$access.update,
+            delete: r.$access.delete,
+            readSecret: r.$access.readSecret,
+            writeSecret: r.$access.writeSecret,
+          })),
+        });
+        break;
+      }
+      default: {
+        const exhaustive: never = cmd;
+        throw new Error(String(exhaustive));
+      }
+    }
+  }
+
+  const rawTasks = await raw.task.findMany({ orderBy: { id: "asc" } });
+  return {
+    steps,
+    finalTasks: rawTasks.map((t) => ({
+      id: t.id,
+      orgId: t.orgId,
+      projectId: t.projectId,
+      title: t.title,
+      secret: t.secret,
+      archived: t.archived,
+      deleted: t.deletedAt !== null,
+    })),
+  };
+}
+
+const FIXED_WRITE_GATE_HISTORY: readonly RbacWriteCmd[] = [
+  // Manager creates active task under owned project p1 -> ok
+  {
+    kind: "createTask",
+    actorIdx: 1,
+    scopeIdx: 0,
+    id: "tn1",
+    orgId: "org1",
+    projectId: "p1",
+    archived: false,
+  },
+  // Manager tries to create archived task -> refused by gate
+  {
+    kind: "createTask",
+    actorIdx: 1,
+    scopeIdx: 0,
+    id: "tn2",
+    orgId: "org1",
+    projectId: "p1",
+    archived: true,
+  },
+  // Manager tries to move t1 into archived -> refused by post-mutation check
+  {
+    kind: "updateTask",
+    actorIdx: 1,
+    scopeIdx: 0,
+    taskId: "t1",
+    newTitle: "Renamed-A",
+    newArchived: true,
+    newProjectId: "p1",
+    writeSecret: false,
+  },
+  // Manager tries to write secret on t1 -> refused by fields.secret.write replacement
+  {
+    kind: "updateTask",
+    actorIdx: 1,
+    scopeIdx: 0,
+    taskId: "t1",
+    newTitle: "Renamed-A",
+    newArchived: false,
+    newProjectId: "p1",
+    writeSecret: true,
+  },
+  // Admin writes secret on t1 -> ok
+  {
+    kind: "updateTask",
+    actorIdx: 0,
+    scopeIdx: 0,
+    taskId: "t1",
+    newTitle: "Renamed-B",
+    newArchived: false,
+    newProjectId: "p1",
+    writeSecret: true,
+  },
+  // Manager updateMany touches only org1 authorized rows
+  {
+    kind: "updateManyTasks",
+    actorIdx: 1,
+    scopeIdx: 0,
+    archivedFilter: false,
+    newTitle: "Renamed-C",
+  },
+  // Member tries to delete t1 -> refused; manager deletes t1 -> ok
+  { kind: "deleteTask", actorIdx: 2, scopeIdx: 0, taskId: "t1" },
+  { kind: "deleteTask", actorIdx: 1, scopeIdx: 0, taskId: "t1" },
+  // Probe $access for manager
+  { kind: "probeAccess", actorIdx: 1, scopeIdx: 0 },
+];
+
+oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
   id: "viborm.permissions.write-gates-check-and-access",
   law: {
     statement:
-      "Every write operation (`create`, `createMany`, `update`, `updateMany`, `upsert`, `delete`, `deleteMany`, nested writes), field-level write gate, post-mutation move `check`, unlisted model / unknown mode refusal, `$access` validation boundary, and cache actor/scope isolation behave identically on PGlite and SQLite3 according to the RBAC specification.",
+      "Every generated sequence of governed writes (`create`, `update`, `updateMany`, `delete`) and `$access` probes across actors and scopes obeys `gate`, `only`, field-level write replacement, post-mutation `check`, and soft-delete tombstones identically on PGlite, SQLite3, and the pure JS RBAC model.",
     authority:
-      "src/permissions/index.ts & src/permissions/compile.ts — write gates, moves, refusals, and cache isolation",
+      "src/permissions/index.ts & src/permissions/compile.ts — write gates, moves, refusals, and $access parity",
     limits:
-      "Uses `MemoryCache` for cache isolation tests; distributed Redis cache transport is out of scope for credential-free oracles.",
+      "Static boundary cases (unlisted model, unknown mode, $access validation errors, cache isolation) are additionally verified in the companion contract test.",
   },
   owns: [
     "src/permissions/index.ts",
@@ -2158,16 +2777,22 @@ oracleProperty<WriteCase, unknown>({
     "src/permissions/rules.ts",
   ],
   histories: {
-    enumerated: WRITE_CASES,
+    fixed: [
+      {
+        name: "gates-field-write-move-check-delete-and-access",
+        history: FIXED_WRITE_GATE_HISTORY,
+      },
+    ],
+    arbitrary: rbacWriteHistoryArb,
+    fixedSeeds: [20_261_209],
+    runs: 25,
   },
-  label: (c) => c,
-  model: expectedWriteCase,
-  driver: async (kind, observe) => {
+  model: runRbacWriteHistoryOnModel,
+  driver: async (commands, observe) => {
     try {
-      const { pgRes, sqRes } = await withFreshDbPair(async (pgDrv, sqDrv) => ({
-        pgRes: await runWriteCaseOnDriver(pgDrv, kind),
-        sqRes: await runWriteCaseOnDriver(sqDrv, kind),
-      }));
+      const { pgRaw, sqRaw, pgGov, sqGov } = await ensureRbacWriteEnv();
+      const pgRes = await runRbacWriteHistoryOnClient(pgRaw, pgGov, commands);
+      const sqRes = await runRbacWriteHistoryOnClient(sqRaw, sqGov, commands);
       observe("pglite", pgRes);
       observe("sqlite3", sqRes);
     } catch (error) {
@@ -2179,7 +2804,7 @@ oracleProperty<WriteCase, unknown>({
       );
     }
   },
-  check: (_kind, observations, expected) => {
+  check: (_commands, observations, expected) => {
     const err = observations.find((o) => o.checkpoint === "error")?.value;
     if (err !== undefined) {
       return violation(
@@ -2202,25 +2827,38 @@ oracleProperty<WriteCase, unknown>({
   },
   calibrations: [
     {
-      name: "rejects cross-actor cache leakage under cache: allow",
+      name: "rejects bypassed post-mutation check or field write gate",
       law: "pglite matches RBAC write specification",
-      history: {
-        enumerated: "cache-volatile-default-and-cross-actor-scope-isolation",
-      },
+      history: { fixed: "gates-field-write-move-check-delete-and-access" },
       corrupt: (trace) =>
-        trace.map((o) =>
-          o.checkpoint === "pglite"
-            ? {
-                ...o,
-                value: {
-                  ...(o.value as Record<string, unknown>),
-                  allowCacheNeverServesAdminToMember: false,
-                },
-              }
-            : o
-        ),
+        trace.map((o) => {
+          if (o.checkpoint !== "pglite") return o;
+          const out = o.value as RbacWriteHistoryOutcome;
+          return {
+            ...o,
+            value: {
+              ...out,
+              steps: out.steps.map((s, idx) =>
+                idx === 2 ? { ...s, ok: true } : s
+              ),
+            },
+          };
+        }),
     },
   ],
+  determinism: true,
+});
+
+test("viborm.permissions.write-gates-check-and-access: companion static boundary & cache isolation contracts", async () => {
+  for (const kind of WRITE_CASES) {
+    const expected = expectedWriteCase(kind);
+    const { pgRes, sqRes } = await withFreshDbPair(async (pgDrv, sqDrv) => ({
+      pgRes: await runWriteCaseOnDriver(pgDrv, kind),
+      sqRes: await runWriteCaseOnDriver(sqDrv, kind),
+    }));
+    expect(pgRes, `pglite ${kind}`).toEqual(expected);
+    expect(sqRes, `sqlite3 ${kind}`).toEqual(expected);
+  }
 });
 
 // =============================================================================
