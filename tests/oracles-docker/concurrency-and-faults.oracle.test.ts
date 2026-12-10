@@ -1112,11 +1112,16 @@ const USER_DDL_RE = /^\s*(?:CREATE|ALTER|DROP)\s+(?:TABLE|INDEX)\b/i;
  * death *after* the N-th user-table implicit-commit DDL succeeds on MySQL 8.4.
  * Once tripped, every subsequent call on this driver rejects so best-effort
  * failure logging cannot mask the unfinished attempt.
+ *
+ * State lives in a plain prototype-reachable object (not ES `#private` fields)
+ * because `createPinnedSessionView` delegates `executeRaw` onto `Object.create(driver)`.
  */
 class PostDdlCrashMySQLDriver extends MySQL2Driver {
-  readonly #crashAfterDdl: number;
-  #ddlCount = 0;
-  #crashed = false;
+  readonly crashState: {
+    readonly crashAfterDdl: number;
+    ddlCount: number;
+    crashed: boolean;
+  };
 
   constructor(
     options: ConstructorParameters<typeof MySQL2Driver>[0] & {
@@ -1124,7 +1129,11 @@ class PostDdlCrashMySQLDriver extends MySQL2Driver {
     }
   ) {
     super(options);
-    this.#crashAfterDdl = options.crashAfterDdl;
+    this.crashState = {
+      crashAfterDdl: options.crashAfterDdl,
+      ddlCount: 0,
+      crashed: false,
+    };
   }
 
   protected override async executeRaw<T>(
@@ -1133,16 +1142,16 @@ class PostDdlCrashMySQLDriver extends MySQL2Driver {
     params: Parameters<MySQL2Driver["executeRaw"]>[2],
     context?: Parameters<MySQL2Driver["executeRaw"]>[3]
   ): Promise<QueryResult<T>> {
-    if (this.#crashed) {
+    if (this.crashState.crashed) {
       throw new Error("simulated dead MySQL session after implicit DDL commit");
     }
     const result = await super.executeRaw<T>(client, sqlText, params, context);
     if (USER_DDL_RE.test(sqlText) && !sqlText.includes("_viborm_migration_")) {
-      this.#ddlCount += 1;
-      if (this.#ddlCount === this.#crashAfterDdl) {
-        this.#crashed = true;
+      this.crashState.ddlCount += 1;
+      if (this.crashState.ddlCount === this.crashState.crashAfterDdl) {
+        this.crashState.crashed = true;
         throw new Error(
-          `simulated crash after MySQL implicit-commit DDL #${this.#ddlCount}`
+          `simulated crash after MySQL implicit-commit DDL #${this.crashState.ddlCount}`
         );
       }
     }
@@ -1150,7 +1159,7 @@ class PostDdlCrashMySQLDriver extends MySQL2Driver {
   }
 
   get ddlCount(): number {
-    return this.#ddlCount;
+    return this.crashState.ddlCount;
   }
 }
 
@@ -1289,17 +1298,24 @@ describeDocker(
                   crashAfterDdl,
                 });
                 let applyFailedAfterDdlCommit = false;
+                let crashError: unknown;
                 try {
                   const crashClient = createClient({
                     schema: v2Schema,
                     driver: crashDriver,
                   });
                   await applyV1(crashClient, storage);
-                } catch {
+                } catch (err) {
+                  crashError = err;
                   applyFailedAfterDdlCommit =
                     crashDriver.ddlCount === crashAfterDdl;
                 } finally {
                   await crashDriver.disconnect();
+                }
+                if (!applyFailedAfterDdlCommit) {
+                  throw new Error(
+                    `Expected crash after MySQL DDL #${crashAfterDdl}, observed ddlCount=${crashDriver.ddlCount}, err=${crashError instanceof Error ? crashError.message : String(crashError)}`
+                  );
                 }
 
                 // Fresh clean connection observes the post-crash live MySQL state

@@ -1263,7 +1263,7 @@ function runGenModel(commands: readonly GenCmd[]): unknown[] {
           price: cmd.price,
           qty: cmd.qty,
           label: cmd.label,
-          total: cmd.price * cmd.qty,
+          total: cmd.price * cmd.qty || 0,
           tag: cmd.label.toLowerCase(),
         });
       }
@@ -1275,7 +1275,7 @@ function runGenModel(commands: readonly GenCmd[]): unknown[] {
           price: cmd.price,
           qty: cmd.qty,
           label: cmd.label,
-          total: cmd.price * cmd.qty,
+          total: cmd.price * cmd.qty || 0,
           tag: cmd.label.toLowerCase(),
         });
       }
