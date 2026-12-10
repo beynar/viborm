@@ -1528,8 +1528,13 @@ export class SqlQueries extends Queries {
   }
   #arithmeticTarget(model: AnyModel, field: string): ArithmeticTarget {
     const state = this.#ph(model, field).state;
+    const type = state.type;
     return {
-      integer: state.type === "int" || state.type === "bigint",
+      integer: type === "int" || type === "bigint",
+      domain:
+        type === "int" || type === "bigint" || type === "number"
+          ? type
+          : undefined,
       decimal: exactDecimalDomain(state),
     };
   }

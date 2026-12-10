@@ -1,0 +1,1490 @@
+import {
+  createClient,
+  type VibORMClient,
+  type VibORMConfig,
+} from "@client/client";
+import { PGliteDriver } from "@drivers/pglite";
+import { SQLite3Driver } from "@drivers/sqlite3";
+import "@migrations/dialects/postgres";
+import "@migrations/dialects/sqlite";
+import { pushV1 as push } from "@migrations/push-v1";
+import { s } from "@schema";
+import { sql } from "@sql";
+import { oracleProperty, pass, violation } from "@tanstack/oracles";
+import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
+import fc from "fast-check";
+import { afterAll, expect, test } from "vitest";
+
+/**
+ * Oracle Suite — Atomic Numeric Writes (`BigInt`, `Int`, `Number`, `Decimal`)
+ * on PGlite and SQLite3 against a pure JS exact BigInt + rational reference model.
+ *
+ * Zero imports from `src/query-engine`.
+ *
+ * Laws:
+ * 1. Every atomic operation (`increment`, `decrement`, `multiply`, `divide`, `set`)
+ *    either stores the exact mathematical result (half-even for `Decimal`,
+ *    truncating toward zero for `Int`/`BigInt`, exact IEEE-754 finite double for
+ *    `Number`) OR refuses cleanly before mutating the table. Out-of-domain
+ *    results and division by zero MUST refuse (never store REAL/Infinity/NULL).
+ * 2. After EVERY refusal, the target row is strictly unchanged AND the entire
+ *    table remains cleanly readable via `findUnique` and `findMany` (and on
+ *    SQLite, integer/bigint/decimal columns never hold a `real` storage class).
+ */
+
+// =============================================================================
+// Shared PGlite + SQLite3 environments (one instance each per file, < 2560 MiB)
+// =============================================================================
+
+interface SharedNumEnv {
+  readonly pgClient: NumClient;
+  readonly sqClient: NumClient;
+  readonly cleanup: () => Promise<void>;
+}
+
+let sharedEnv: Promise<SharedNumEnv> | undefined;
+
+function ensureNumEnv(): Promise<SharedNumEnv> {
+  if (sharedEnv === undefined) {
+    sharedEnv = (async () => {
+      const pglite = openTestPGlite();
+      const ns = "num_oracle";
+      const pgDriver = new PGliteDriver({ client: pglite, schemaName: ns });
+      const pgClient = createClient({ schema, driver: pgDriver });
+      await push(pgClient);
+
+      const sqDriver = new SQLite3Driver({ database: ":memory:" });
+      const sqClient = createClient({ schema, driver: sqDriver });
+      await push(sqClient);
+
+      return {
+        pgClient,
+        sqClient,
+        cleanup: async () => {
+          await sqClient.$disconnect();
+          await pgClient.$disconnect();
+          await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
+        },
+      };
+    })();
+  }
+  return sharedEnv;
+}
+
+afterAll(async () => {
+  if (sharedEnv !== undefined) {
+    const env = await sharedEnv;
+    await env.cleanup();
+    sharedEnv = undefined;
+  }
+});
+
+async function resetAndSeedNumClient(client: NumClient): Promise<void> {
+  const init = initialRows();
+  // Use raw DELETE so a corrupted row from an earlier calibration/failure
+  // cannot prevent cleanup.
+  await client.$executeRaw(sql`DELETE FROM "numRow"`);
+  await client.numRow.createMany({ data: [init.r1, init.r2] });
+}
+
+// =============================================================================
+// Schema
+// =============================================================================
+
+const numRow = s.model({
+  id: s.string().id(),
+  i: s.int(),
+  iOpt: s.int().nullable(),
+  b: s.bigInt(),
+  bOpt: s.bigInt().nullable(),
+  n: s.number(),
+  nOpt: s.number().nullable(),
+  d: s.decimal({ precision: 10, scale: 2 }),
+  dOpt: s.decimal({ precision: 10, scale: 2 }).nullable(),
+  dEdge: s.decimal({ precision: 16, scale: 2 }),
+});
+
+const schema = { numRow };
+type NumClient = VibORMClient<VibORMConfig<typeof schema>>;
+
+// =============================================================================
+// Pure JS Exact Reference Arithmetic (BigInt + Rationals, Half-Even)
+// =============================================================================
+
+const INT32_MIN = -2147483648n;
+const INT32_MAX = 2147483647n;
+const SAFE_INT_MIN = -9007199254740991n;
+const SAFE_INT_MAX = 9007199254740991n;
+const INT64_MIN = -9223372036854775808n;
+const INT64_MAX = 9223372036854775807n;
+
+type ArithOp = "increment" | "decrement" | "multiply" | "divide" | "set";
+type DialectKind = "postgres" | "sqlite";
+
+/** Parse a canonical decimal literal like `"-0.05"` into an integer coefficient at `scale`. */
+function decimalToCoeff(literal: string, scale: number): bigint {
+  const neg = literal.startsWith("-");
+  const body = neg ? literal.slice(1) : literal;
+  const dot = body.indexOf(".");
+  let whole: string;
+  let frac: string;
+  if (dot === -1) {
+    whole = body;
+    frac = "";
+  } else {
+    whole = body.slice(0, dot);
+    frac = body.slice(dot + 1);
+  }
+  if (frac.length > scale) {
+    throw new Error(`Scale exceeded for ${literal} at scale ${scale}`);
+  }
+  const padded = `${whole}${frac.padEnd(scale, "0")}`;
+  const mag = BigInt(padded);
+  return neg ? -mag : mag;
+}
+
+const TRAILING_ZEROS_RE = /0+$/;
+
+/** Canonical string for a scaled integer coefficient (`-0` -> `"0"`, strip trailing frac zeros). */
+function coeffToCanonical(coeff: bigint, scale: number): string {
+  if (coeff === 0n) return "0";
+  const neg = coeff < 0n;
+  const digits = (neg ? -coeff : coeff).toString().padStart(scale + 1, "0");
+  if (scale === 0) return neg ? `-${digits}` : digits;
+  const cut = digits.length - scale;
+  const whole = digits.slice(0, cut);
+  const frac = digits.slice(cut).replace(TRAILING_ZEROS_RE, "");
+  const body = frac.length === 0 ? whole : `${whole}.${frac}`;
+  return neg ? `-${body}` : body;
+}
+
+/** Exact rational division `num / den` rounded half-to-even (den > 0). */
+function divHalfEven(num: bigint, den: bigint): bigint {
+  if (den <= 0n) throw new Error("Denominator must be positive");
+  const q = num / den; // truncates toward zero
+  const r = num % den; // carries sign of num
+  if (r === 0n) return q;
+  const absR = r < 0n ? -r : r;
+  const twiceR = absR * 2n;
+  const step = num < 0n ? -1n : 1n;
+  if (twiceR > den) return q + step;
+  if (twiceR < den) return q;
+  // Exact tie: round to even
+  return q % 2n === 0n ? q : q + step;
+}
+
+function maxDecimalCoeff(precision: number): bigint {
+  return 10n ** BigInt(precision) - 1n;
+}
+
+type ExactOutcome<T> =
+  | { readonly kind: "ok"; readonly value: T }
+  | { readonly kind: "must-refuse"; readonly reason: string }
+  | {
+      readonly kind: "may-refuse";
+      readonly value: T;
+      readonly reason: string;
+    };
+
+function evalIntOp(
+  current: number | null,
+  op: ArithOp,
+  operand: number | null,
+  dialect: DialectKind
+): ExactOutcome<number | null> {
+  if (op === "set") {
+    if (operand === null) return { kind: "ok", value: null };
+    const b = BigInt(operand);
+    if (dialect === "postgres" && (b < INT32_MIN || b > INT32_MAX)) {
+      return { kind: "must-refuse", reason: "pg int32 range" };
+    }
+    if (b < SAFE_INT_MIN || b > SAFE_INT_MAX) {
+      return { kind: "must-refuse", reason: "safe int range" };
+    }
+    return { kind: "ok", value: operand };
+  }
+  if (operand === null) {
+    return { kind: "must-refuse", reason: "null arithmetic operand" };
+  }
+  const by = BigInt(operand);
+  if (dialect === "postgres" && (by < INT32_MIN || by > INT32_MAX)) {
+    return { kind: "must-refuse", reason: "pg int32 operand range" };
+  }
+  // Division by zero MUST be refused even if current is null or non-null,
+  // EXCEPT on SQL when current IS NULL? Wait: let's check both Postgres & SQLite!
+  // On Postgres: `NULL / 0` evaluates to NULL without throwing!
+  // Wait: let's handle `current === null` accurately:
+  if (current === null) {
+    if (op === "divide" && by === 0n) {
+      return {
+        kind: "may-refuse",
+        value: null,
+        reason: "NULL / 0 may stay NULL or refuse",
+      };
+    }
+    return { kind: "ok", value: null };
+  }
+  if (op === "divide" && by === 0n) {
+    return { kind: "must-refuse", reason: "int division by zero" };
+  }
+  const cur = BigInt(current);
+  let res: bigint;
+  switch (op) {
+    case "increment":
+      res = cur + by;
+      break;
+    case "decrement":
+      res = cur - by;
+      break;
+    case "multiply":
+      res = cur * by;
+      break;
+    case "divide":
+      res = cur / by; // truncates toward zero
+      break;
+    default: {
+      const _never: never = op;
+      throw new Error(String(_never));
+    }
+  }
+  if (dialect === "postgres" && (res < INT32_MIN || res > INT32_MAX)) {
+    return { kind: "must-refuse", reason: "pg int32 overflow" };
+  }
+  if (res < SAFE_INT_MIN || res > SAFE_INT_MAX) {
+    return { kind: "must-refuse", reason: "safe integer overflow" };
+  }
+  return { kind: "ok", value: Number(res) };
+}
+
+function evalBigIntOp(
+  current: bigint | null,
+  op: ArithOp,
+  operand: bigint | null
+): ExactOutcome<bigint | null> {
+  if (op === "set") {
+    if (operand === null) return { kind: "ok", value: null };
+    if (operand < INT64_MIN || operand > INT64_MAX) {
+      return { kind: "must-refuse", reason: "int64 range" };
+    }
+    return { kind: "ok", value: operand };
+  }
+  if (operand === null) {
+    return { kind: "must-refuse", reason: "null arithmetic operand" };
+  }
+  if (operand < INT64_MIN || operand > INT64_MAX) {
+    return { kind: "must-refuse", reason: "int64 operand range" };
+  }
+  if (current === null) {
+    if (op === "divide" && operand === 0n) {
+      return {
+        kind: "may-refuse",
+        value: null,
+        reason: "NULL / 0 may stay NULL or refuse",
+      };
+    }
+    return { kind: "ok", value: null };
+  }
+  if (op === "divide" && operand === 0n) {
+    return { kind: "must-refuse", reason: "bigint division by zero" };
+  }
+  let res: bigint;
+  switch (op) {
+    case "increment":
+      res = current + operand;
+      break;
+    case "decrement":
+      res = current - operand;
+      break;
+    case "multiply":
+      res = current * operand;
+      break;
+    case "divide":
+      res = current / operand;
+      break;
+    default: {
+      const _never: never = op;
+      throw new Error(String(_never));
+    }
+  }
+  if (res < INT64_MIN || res > INT64_MAX) {
+    return { kind: "must-refuse", reason: "bigint int64 overflow" };
+  }
+  return { kind: "ok", value: res };
+}
+
+function normalizeZero(x: number): number {
+  return Object.is(x, -0) ? 0 : x;
+}
+
+function evalNumberOp(
+  current: number | null,
+  op: ArithOp,
+  operand: number | null,
+  dialect: DialectKind
+): ExactOutcome<number | null> {
+  if (op === "set") {
+    if (operand === null) return { kind: "ok", value: null };
+    if (!Number.isFinite(operand)) {
+      return { kind: "must-refuse", reason: "non-finite float" };
+    }
+    return { kind: "ok", value: normalizeZero(operand) };
+  }
+  if (operand === null || !Number.isFinite(operand)) {
+    return { kind: "must-refuse", reason: "invalid float operand" };
+  }
+  if (current === null) {
+    if (op === "divide" && operand === 0) {
+      return {
+        kind: "may-refuse",
+        value: null,
+        reason: "NULL / 0 may stay NULL or refuse",
+      };
+    }
+    return { kind: "ok", value: null };
+  }
+  if (op === "divide" && operand === 0) {
+    return { kind: "must-refuse", reason: "float division by zero" };
+  }
+  let res: number;
+  switch (op) {
+    case "increment":
+      res = current + operand;
+      break;
+    case "decrement":
+      res = current - operand;
+      break;
+    case "multiply":
+      res = current * operand;
+      break;
+    case "divide":
+      res = current / operand;
+      break;
+    default: {
+      const _never: never = op;
+      throw new Error(String(_never));
+    }
+  }
+  if (!Number.isFinite(res)) {
+    return { kind: "must-refuse", reason: "float overflow to Infinity/NaN" };
+  }
+  const normalized = normalizeZero(res);
+  // PostgreSQL rejects IEEE-754 underflow (non-zero operands producing 0) with 22003
+  if (
+    dialect === "postgres" &&
+    normalized === 0 &&
+    (op === "multiply" || op === "divide") &&
+    current !== 0 &&
+    operand !== 0
+  ) {
+    return {
+      kind: "may-refuse",
+      value: 0,
+      reason: "pg float underflow",
+    };
+  }
+  return { kind: "ok", value: normalized };
+}
+
+function evalDecimalOp(
+  current: string | null,
+  op: ArithOp,
+  operand: string | null,
+  precision: number,
+  scale: number
+): ExactOutcome<string | null> {
+  const maxC = maxDecimalCoeff(precision);
+  const scaleFactor = 10n ** BigInt(scale);
+
+  if (op === "set") {
+    if (operand === null) return { kind: "ok", value: null };
+    const c = decimalToCoeff(operand, scale);
+    if (c < -maxC || c > maxC) {
+      return { kind: "must-refuse", reason: "decimal precision range" };
+    }
+    return { kind: "ok", value: coeffToCanonical(c, scale) };
+  }
+  if (operand === null) {
+    return { kind: "must-refuse", reason: "null decimal operand" };
+  }
+  const byC = decimalToCoeff(operand, scale);
+  if (byC < -maxC || byC > maxC) {
+    return { kind: "must-refuse", reason: "decimal operand precision range" };
+  }
+  // Decimal division by zero is rejected pre-I/O even for nullable columns.
+  if (op === "divide" && byC === 0n) {
+    return { kind: "must-refuse", reason: "decimal division by zero" };
+  }
+  if (current === null) {
+    return { kind: "ok", value: null };
+  }
+  const curC = decimalToCoeff(current, scale);
+  let resC: bigint;
+  switch (op) {
+    case "increment":
+      resC = curC + byC;
+      break;
+    case "decrement":
+      resC = curC - byC;
+      break;
+    case "multiply":
+      resC = divHalfEven(curC * byC, scaleFactor);
+      break;
+    case "divide": {
+      const signedNum = byC < 0n ? -(curC * scaleFactor) : curC * scaleFactor;
+      const absDen = byC < 0n ? -byC : byC;
+      resC = divHalfEven(signedNum, absDen);
+      break;
+    }
+    default: {
+      const _never: never = op;
+      throw new Error(String(_never));
+    }
+  }
+  if (resC < -maxC || resC > maxC) {
+    return { kind: "must-refuse", reason: "decimal precision overflow" };
+  }
+  return { kind: "ok", value: coeffToCanonical(resC, scale) };
+}
+
+// =============================================================================
+// Model State & Commands
+// =============================================================================
+
+interface RowState {
+  id: string;
+  i: number;
+  iOpt: number | null;
+  b: bigint;
+  bOpt: bigint | null;
+  n: number;
+  nOpt: number | null;
+  d: string;
+  dOpt: string | null;
+  dEdge: string;
+}
+
+type NumCommand =
+  | {
+      readonly kind: "opInt";
+      readonly rowId: "r1" | "r2";
+      readonly nullable: boolean;
+      readonly viaUpdateMany: boolean;
+      readonly op: ArithOp;
+      readonly operand: number | null;
+    }
+  | {
+      readonly kind: "opBigInt";
+      readonly rowId: "r1" | "r2";
+      readonly nullable: boolean;
+      readonly viaUpdateMany: boolean;
+      readonly op: ArithOp;
+      readonly operand: bigint | null;
+    }
+  | {
+      readonly kind: "opNumber";
+      readonly rowId: "r1" | "r2";
+      readonly nullable: boolean;
+      readonly viaUpdateMany: boolean;
+      readonly op: ArithOp;
+      readonly operand: number | null;
+    }
+  | {
+      readonly kind: "opDecimal";
+      readonly rowId: "r1" | "r2";
+      readonly target: "d" | "dOpt" | "dEdge";
+      readonly viaUpdateMany: boolean;
+      readonly op: ArithOp;
+      readonly operand: string | null;
+    };
+
+function initialRows(): Record<"r1" | "r2", RowState> {
+  return {
+    r1: {
+      id: "r1",
+      i: 10,
+      iOpt: 10,
+      b: 100n,
+      bOpt: 100n,
+      n: 12.5,
+      nOpt: 12.5,
+      d: "1.25",
+      dOpt: "1.25",
+      dEdge: "100",
+    },
+    r2: {
+      id: "r2",
+      i: -7,
+      iOpt: null,
+      b: -15n,
+      bOpt: null,
+      n: -3.5,
+      nOpt: null,
+      d: "-0.05",
+      dOpt: null,
+      dEdge: "99999999999999.99",
+    },
+  };
+}
+
+function cloneRows(
+  rows: Record<"r1" | "r2", RowState>
+): Record<"r1" | "r2", RowState> {
+  return {
+    r1: { ...rows.r1 },
+    r2: { ...rows.r2 },
+  };
+}
+
+function normalizeLiveRow(raw: {
+  id: string;
+  i: number;
+  iOpt: number | null;
+  b: bigint;
+  bOpt: bigint | null;
+  n: number;
+  nOpt: number | null;
+  d: unknown;
+  dOpt: unknown;
+  dEdge: unknown;
+}): RowState {
+  return {
+    id: raw.id,
+    i: raw.i,
+    iOpt: raw.iOpt,
+    b: raw.b,
+    bOpt: raw.bOpt,
+    n: normalizeZero(raw.n),
+    nOpt: raw.nOpt === null ? null : normalizeZero(raw.nOpt),
+    d: String(raw.d),
+    dOpt: raw.dOpt === null ? null : String(raw.dOpt),
+    dEdge: String(raw.dEdge),
+  };
+}
+
+function rowsEqual(a: RowState, b: RowState): boolean {
+  return (
+    a.id === b.id &&
+    a.i === b.i &&
+    a.iOpt === b.iOpt &&
+    a.b === b.b &&
+    a.bOpt === b.bOpt &&
+    a.n === b.n &&
+    a.nOpt === b.nOpt &&
+    a.d === b.d &&
+    a.dOpt === b.dOpt &&
+    a.dEdge === b.dEdge
+  );
+}
+
+function formatRow(r: RowState): string {
+  return JSON.stringify({
+    ...r,
+    b: `${r.b}n`,
+    bOpt: r.bOpt === null ? null : `${r.bOpt}n`,
+  });
+}
+
+// =============================================================================
+// Generators (100% shrinkable without context)
+// =============================================================================
+
+const rowIdArb = fc.constantFrom<"r1" | "r2">("r1", "r2");
+const opArb = fc.constantFrom<ArithOp>(
+  "increment",
+  "decrement",
+  "multiply",
+  "divide",
+  "set"
+);
+
+const intOperandArb = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.constantFrom(-10, -3, -2, -1, 1, 2, 3, 5, 10, 42),
+  },
+  {
+    weight: 3,
+    arbitrary: fc.constantFrom(
+      0,
+      2_147_483_647,
+      -2_147_483_648,
+      1_000_000,
+      -1_000_000,
+      9_007_199_254_740_991,
+      -9_007_199_254_740_991,
+      4_503_599_627_370_496
+    ),
+  }
+);
+
+const bigintOperandArb = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.constantFrom(-10n, -3n, -2n, -1n, 1n, 2n, 3n, 5n, 10n, 100n),
+  },
+  {
+    weight: 3,
+    arbitrary: fc.constantFrom(
+      0n,
+      9223372036854775807n,
+      -9223372036854775808n,
+      4611686018427387904n,
+      -4611686018427387904n,
+      3037000500n
+    ),
+  }
+);
+
+const numberOperandArb = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.constantFrom(-10, -2.5, -1, 0.5, 1, 2, 2.5, 4, 10),
+  },
+  {
+    weight: 3,
+    arbitrary: fc.constantFrom(0, 1e308, -1e308, 1e10, -1e10, 1e-10, 1e-308),
+  }
+);
+
+const decimalOperandArb = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.constantFrom(
+      "-1.5",
+      "-0.15",
+      "-0.05",
+      "0.05",
+      "0.15",
+      "0.2",
+      "0.5",
+      "1",
+      "1.99",
+      "2",
+      "3",
+      "8",
+      "-8"
+    ),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.constantFrom(
+      "0",
+      "99999999.99",
+      "-99999999.99",
+      "1000000",
+      "-1000000"
+    ),
+  }
+);
+
+const commandArb: fc.Arbitrary<NumCommand> = fc.oneof(
+  fc.record({
+    kind: fc.constant("opInt" as const),
+    rowId: rowIdArb,
+    nullable: fc.boolean(),
+    viaUpdateMany: fc.boolean(),
+    op: opArb,
+    operand: fc.oneof(
+      { weight: 8, arbitrary: intOperandArb },
+      { weight: 1, arbitrary: fc.constant(null) }
+    ),
+  }),
+  fc.record({
+    kind: fc.constant("opBigInt" as const),
+    rowId: rowIdArb,
+    nullable: fc.boolean(),
+    viaUpdateMany: fc.boolean(),
+    op: opArb,
+    operand: fc.oneof(
+      { weight: 8, arbitrary: bigintOperandArb },
+      { weight: 1, arbitrary: fc.constant(null) }
+    ),
+  }),
+  fc.record({
+    kind: fc.constant("opNumber" as const),
+    rowId: rowIdArb,
+    nullable: fc.boolean(),
+    viaUpdateMany: fc.boolean(),
+    op: opArb,
+    operand: fc.oneof(
+      { weight: 8, arbitrary: numberOperandArb },
+      { weight: 1, arbitrary: fc.constant(null) }
+    ),
+  }),
+  fc.record({
+    kind: fc.constant("opDecimal" as const),
+    rowId: rowIdArb,
+    target: fc.constantFrom<"d" | "dOpt" | "dEdge">("d", "dOpt", "dEdge"),
+    viaUpdateMany: fc.boolean(),
+    op: opArb,
+    operand: fc.oneof(
+      { weight: 8, arbitrary: decimalOperandArb },
+      { weight: 1, arbitrary: fc.constant(null) }
+    ),
+  })
+);
+
+const historyArb = fc.array(commandArb, { minLength: 1, maxLength: 20 });
+
+// =============================================================================
+// Live Execution + Step-by-Step Law Verification
+// =============================================================================
+
+function buildUpdatePayload(cmd: NumCommand): Record<string, unknown> {
+  const makeValue = (op: ArithOp, operand: unknown) =>
+    op === "set" ? operand : { [op]: operand };
+  switch (cmd.kind) {
+    case "opInt":
+      return {
+        [cmd.nullable ? "iOpt" : "i"]: makeValue(cmd.op, cmd.operand),
+      };
+    case "opBigInt":
+      return {
+        [cmd.nullable ? "bOpt" : "b"]: makeValue(cmd.op, cmd.operand),
+      };
+    case "opNumber":
+      return {
+        [cmd.nullable ? "nOpt" : "n"]: makeValue(cmd.op, cmd.operand),
+      };
+    case "opDecimal":
+      return {
+        [cmd.target]: makeValue(cmd.op, cmd.operand),
+      };
+    default: {
+      const _never: never = cmd;
+      throw new Error(String(_never));
+    }
+  }
+}
+
+function evaluateModelStep(
+  rows: Record<"r1" | "r2", RowState>,
+  cmd: NumCommand,
+  dialect: DialectKind
+): ExactOutcome<RowState> {
+  const cur = rows[cmd.rowId];
+  switch (cmd.kind) {
+    case "opInt": {
+      if (!cmd.nullable && cmd.operand === null) {
+        return { kind: "must-refuse", reason: "null into non-null int" };
+      }
+      const prev = cmd.nullable ? cur.iOpt : cur.i;
+      const out = evalIntOp(prev, cmd.op, cmd.operand, dialect);
+      if (out.kind === "must-refuse") return out;
+      const next: RowState = cmd.nullable
+        ? { ...cur, iOpt: out.value }
+        : { ...cur, i: out.value as number };
+      return out.kind === "ok"
+        ? { kind: "ok", value: next }
+        : { kind: "may-refuse", value: next, reason: out.reason };
+    }
+    case "opBigInt": {
+      if (!cmd.nullable && cmd.operand === null) {
+        return { kind: "must-refuse", reason: "null into non-null bigint" };
+      }
+      const prev = cmd.nullable ? cur.bOpt : cur.b;
+      const out = evalBigIntOp(prev, cmd.op, cmd.operand);
+      if (out.kind === "must-refuse") return out;
+      const next: RowState = cmd.nullable
+        ? { ...cur, bOpt: out.value }
+        : { ...cur, b: out.value as bigint };
+      return out.kind === "ok"
+        ? { kind: "ok", value: next }
+        : { kind: "may-refuse", value: next, reason: out.reason };
+    }
+    case "opNumber": {
+      if (!cmd.nullable && cmd.operand === null) {
+        return { kind: "must-refuse", reason: "null into non-null number" };
+      }
+      const prev = cmd.nullable ? cur.nOpt : cur.n;
+      const out = evalNumberOp(prev, cmd.op, cmd.operand, dialect);
+      if (out.kind === "must-refuse") return out;
+      const next: RowState = cmd.nullable
+        ? { ...cur, nOpt: out.value }
+        : { ...cur, n: out.value as number };
+      return out.kind === "ok"
+        ? { kind: "ok", value: next }
+        : { kind: "may-refuse", value: next, reason: out.reason };
+    }
+    case "opDecimal": {
+      if (cmd.target !== "dOpt" && cmd.operand === null) {
+        return { kind: "must-refuse", reason: "null into non-null decimal" };
+      }
+      const precision = cmd.target === "dEdge" ? 16 : 10;
+      const prev =
+        cmd.target === "d"
+          ? cur.d
+          : cmd.target === "dOpt"
+            ? cur.dOpt
+            : cur.dEdge;
+      const out = evalDecimalOp(prev, cmd.op, cmd.operand, precision, 2);
+      if (out.kind === "must-refuse") return out;
+      const next: RowState =
+        cmd.target === "d"
+          ? { ...cur, d: out.value as string }
+          : cmd.target === "dOpt"
+            ? { ...cur, dOpt: out.value }
+            : { ...cur, dEdge: out.value as string };
+      return out.kind === "ok"
+        ? { kind: "ok", value: next }
+        : { kind: "may-refuse", value: next, reason: out.reason };
+    }
+    default: {
+      const _never: never = cmd;
+      throw new Error(String(_never));
+    }
+  }
+}
+
+interface SqliteStorageCheckRow {
+  id: string;
+  ti: string;
+  tiOpt: string;
+  tb: string;
+  tbOpt: string;
+  td: string;
+  tdOpt: string;
+  tdEdge: string;
+}
+
+async function assertSqliteExactStorageTypes(
+  client: NumClient,
+  stepIdx: number
+): Promise<string | null> {
+  const rows = await client.$queryRaw<SqliteStorageCheckRow>(
+    sql`SELECT "id", typeof("i") AS "ti", typeof("iOpt") AS "tiOpt", typeof("b") AS "tb", typeof("bOpt") AS "tbOpt", typeof("d") AS "td", typeof("dOpt") AS "tdOpt", typeof("dEdge") AS "tdEdge" FROM "numRow"`
+  );
+  for (const r of rows) {
+    for (const [col, typ] of [
+      ["i", r.ti],
+      ["iOpt", r.tiOpt],
+      ["b", r.tb],
+      ["bOpt", r.tbOpt],
+      ["d", r.td],
+      ["dOpt", r.tdOpt],
+      ["dEdge", r.tdEdge],
+    ] as const) {
+      if (typ !== "integer" && typ !== "null") {
+        return `step ${stepIdx}: SQLite column "${col}" on row "${r.id}" corrupted to storage class "${typ}"`;
+      }
+    }
+  }
+  return null;
+}
+
+interface HistoryCheckResult {
+  readonly failure: string | null;
+  readonly succeededKinds: readonly string[];
+  readonly finalRows: Record<"r1" | "r2", RowState>;
+}
+
+interface FaultInjection {
+  readonly injectSqliteRealOnBigIntOverflow?: boolean;
+  readonly injectDecimalHalfUp?: boolean;
+  readonly injectNullableDivZeroAsNull?: boolean;
+}
+
+async function runDialectHistory(
+  client: NumClient,
+  dialect: DialectKind,
+  commands: readonly NumCommand[],
+  fault: FaultInjection = {}
+): Promise<HistoryCheckResult> {
+  await resetAndSeedNumClient(client);
+  const model = cloneRows(initialRows());
+  const succeededKinds: string[] = [];
+
+  for (let idx = 0; idx < commands.length; idx++) {
+    const cmd = commands[idx]!;
+    const expected = evaluateModelStep(model, cmd, dialect);
+    const data = buildUpdatePayload(cmd);
+
+    let threw = false;
+    let returnedRow: RowState | undefined;
+
+    try {
+      // Optional calibration fault injections (only used in calibration tests)
+      if (
+        fault.injectSqliteRealOnBigIntOverflow &&
+        dialect === "sqlite" &&
+        cmd.kind === "opBigInt" &&
+        expected.kind === "must-refuse"
+      ) {
+        await client.$executeRaw(
+          sql`UPDATE "numRow" SET "b" = 9.223372036854776e18 WHERE "id" = ${cmd.rowId}`
+        );
+        threw = true; // Simulate decode throwing AFTER the REAL write landed
+      } else if (
+        fault.injectDecimalHalfUp &&
+        cmd.kind === "opDecimal" &&
+        cmd.target === "d" &&
+        cmd.op === "multiply" &&
+        model[cmd.rowId].d === "0.05" &&
+        cmd.operand === "0.5"
+      ) {
+        const updated = await client.numRow.update({
+          where: { id: cmd.rowId },
+          data: { d: "0.03" },
+        });
+        returnedRow = normalizeLiveRow(updated);
+      } else if (
+        fault.injectNullableDivZeroAsNull &&
+        cmd.kind === "opInt" &&
+        cmd.nullable &&
+        cmd.op === "divide" &&
+        cmd.operand === 0
+      ) {
+        const updated = await client.numRow.update({
+          where: { id: cmd.rowId },
+          data: { iOpt: null },
+        });
+        returnedRow = normalizeLiveRow(updated);
+      } else if (cmd.viaUpdateMany) {
+        await client.numRow.updateMany({
+          where: { id: cmd.rowId },
+          data: data as never,
+        });
+      } else {
+        const updated = await client.numRow.update({
+          where: { id: cmd.rowId },
+          data: data as never,
+        });
+        returnedRow = normalizeLiveRow(updated);
+      }
+    } catch {
+      threw = true;
+    }
+
+    if (threw) {
+      if (expected.kind === "ok") {
+        return {
+          failure: `${dialect} step ${idx} (${cmd.kind}/${cmd.op}): unexpectedly refused valid operation (row=${formatRow(model[cmd.rowId])}, operand=${String(cmd.operand)})`,
+          succeededKinds,
+          finalRows: model,
+        };
+      }
+      // Law 2: after ANY refusal, the table MUST stay readable and untouched!
+      if (dialect === "sqlite") {
+        const typeErr = await assertSqliteExactStorageTypes(client, idx);
+        if (typeErr !== null) {
+          return { failure: typeErr, succeededKinds, finalRows: model };
+        }
+      }
+      let readSingle: RowState | null = null;
+      let readAll: RowState[] = [];
+      try {
+        const one = await client.numRow.findUnique({
+          where: { id: cmd.rowId },
+        });
+        readSingle = one ? normalizeLiveRow(one) : null;
+        const all = await client.numRow.findMany({
+          orderBy: { id: "asc" },
+        });
+        readAll = all.map(normalizeLiveRow);
+      } catch (readErr) {
+        return {
+          failure: `${dialect} step ${idx} (${cmd.kind}/${cmd.op}): table became UNREADABLE after refusal: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
+          succeededKinds,
+          finalRows: model,
+        };
+      }
+      if (readSingle === null || !rowsEqual(readSingle, model[cmd.rowId])) {
+        return {
+          failure: `${dialect} step ${idx} (${cmd.kind}/${cmd.op}): row mutated after refusal: expected ${formatRow(model[cmd.rowId])}, got ${readSingle ? formatRow(readSingle) : "null"}`,
+          succeededKinds,
+          finalRows: model,
+        };
+      }
+      if (
+        readAll.length !== 2 ||
+        !rowsEqual(readAll[0]!, model.r1) ||
+        !rowsEqual(readAll[1]!, model.r2)
+      ) {
+        return {
+          failure: `${dialect} step ${idx} (${cmd.kind}/${cmd.op}): table snapshot changed after refusal`,
+          succeededKinds,
+          finalRows: model,
+        };
+      }
+    } else {
+      if (expected.kind === "must-refuse") {
+        return {
+          failure: `${dialect} step ${idx} (${cmd.kind}/${cmd.op}): MUST have refused (${expected.reason}) but succeeded!`,
+          succeededKinds,
+          finalRows: model,
+        };
+      }
+      succeededKinds.push(cmd.kind);
+      model[cmd.rowId] = expected.value;
+
+      if (dialect === "sqlite") {
+        const typeErr = await assertSqliteExactStorageTypes(client, idx);
+        if (typeErr !== null) {
+          return { failure: typeErr, succeededKinds, finalRows: model };
+        }
+      }
+
+      const one = await client.numRow.findUnique({
+        where: { id: cmd.rowId },
+      });
+      if (!one) {
+        return {
+          failure: `${dialect} step ${idx}: row disappeared after update`,
+          succeededKinds,
+          finalRows: model,
+        };
+      }
+      const liveRow = normalizeLiveRow(one);
+      if (!rowsEqual(liveRow, model[cmd.rowId])) {
+        return {
+          failure: `${dialect} step ${idx} (${cmd.kind}/${cmd.op}): stored row mismatch: expected ${formatRow(model[cmd.rowId])}, got ${formatRow(liveRow)}`,
+          succeededKinds,
+          finalRows: model,
+        };
+      }
+      if (returnedRow !== undefined && !rowsEqual(returnedRow, liveRow)) {
+        return {
+          failure: `${dialect} step ${idx} (${cmd.kind}/${cmd.op}): returned row differs from re-read: returned=${formatRow(returnedRow)}, reread=${formatRow(liveRow)}`,
+          succeededKinds,
+          finalRows: model,
+        };
+      }
+    }
+  }
+
+  // Final full-table read check
+  const all = (await client.numRow.findMany({ orderBy: { id: "asc" } })).map(
+    normalizeLiveRow
+  );
+  if (
+    all.length !== 2 ||
+    !rowsEqual(all[0]!, model.r1) ||
+    !rowsEqual(all[1]!, model.r2)
+  ) {
+    return {
+      failure: `${dialect} final findMany mismatch`,
+      succeededKinds,
+      finalRows: model,
+    };
+  }
+  return { failure: null, succeededKinds, finalRows: model };
+}
+
+// =============================================================================
+// Fixed Regression Histories
+// =============================================================================
+
+const BUG_B_OVERFLOW_HISTORY: readonly NumCommand[] = [
+  // BigInt int64 overflow: increment, decrement, multiply, divide(-2^63 / -1), div0
+  {
+    kind: "opBigInt",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "set",
+    operand: 9223372036854775807n,
+  },
+  {
+    kind: "opBigInt",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "increment",
+    operand: 1n,
+  },
+  {
+    kind: "opBigInt",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: true,
+    op: "multiply",
+    operand: 2n,
+  },
+  {
+    kind: "opBigInt",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "set",
+    operand: -9223372036854775808n,
+  },
+  {
+    kind: "opBigInt",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "decrement",
+    operand: 1n,
+  },
+  {
+    kind: "opBigInt",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "divide",
+    operand: -1n,
+  },
+  {
+    kind: "opBigInt",
+    rowId: "r1",
+    nullable: true,
+    viaUpdateMany: false,
+    op: "divide",
+    operand: 0n,
+  },
+  // Int safe-integer overflow on SQLite (and int32 on PG) + div0 on nullable
+  {
+    kind: "opInt",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "set",
+    operand: 9_007_199_254_740_991,
+  },
+  {
+    kind: "opInt",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "increment",
+    operand: 1,
+  },
+  {
+    kind: "opInt",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: true,
+    op: "multiply",
+    operand: 2,
+  },
+  {
+    kind: "opInt",
+    rowId: "r1",
+    nullable: true,
+    viaUpdateMany: false,
+    op: "divide",
+    operand: 0,
+  },
+  // Number float overflow to Infinity + div0 on nullable
+  {
+    kind: "opNumber",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "set",
+    operand: 1e308,
+  },
+  {
+    kind: "opNumber",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "multiply",
+    operand: 1e10,
+  },
+  {
+    kind: "opNumber",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: true,
+    op: "increment",
+    operand: 1e308,
+  },
+  {
+    kind: "opNumber",
+    rowId: "r1",
+    nullable: false,
+    viaUpdateMany: false,
+    op: "divide",
+    operand: 1e-10,
+  },
+  {
+    kind: "opNumber",
+    rowId: "r1",
+    nullable: true,
+    viaUpdateMany: false,
+    op: "divide",
+    operand: 0,
+  },
+];
+
+const DECIMAL_HALF_EVEN_HISTORY: readonly NumCommand[] = [
+  // Positive ties: 0.05 * 0.5 -> 0.02 (even), 0.15 * 0.5 -> 0.08 (even)
+  {
+    kind: "opDecimal",
+    rowId: "r1",
+    target: "d",
+    viaUpdateMany: false,
+    op: "set",
+    operand: "0.05",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r1",
+    target: "d",
+    viaUpdateMany: false,
+    op: "multiply",
+    operand: "0.5",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r1",
+    target: "d",
+    viaUpdateMany: false,
+    op: "set",
+    operand: "0.15",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r1",
+    target: "d",
+    viaUpdateMany: false,
+    op: "multiply",
+    operand: "0.5",
+  },
+  // Negative ties: -0.05 * 0.5 -> -0.02, -0.15 * 0.5 -> -0.08
+  {
+    kind: "opDecimal",
+    rowId: "r2",
+    target: "d",
+    viaUpdateMany: false,
+    op: "multiply",
+    operand: "0.5",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r2",
+    target: "d",
+    viaUpdateMany: false,
+    op: "set",
+    operand: "-0.15",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r2",
+    target: "d",
+    viaUpdateMany: false,
+    op: "multiply",
+    operand: "0.5",
+  },
+  // Division ties: 1/8 -> 0.12, 3/8 -> 0.38, -1/8 -> -0.12
+  {
+    kind: "opDecimal",
+    rowId: "r1",
+    target: "d",
+    viaUpdateMany: false,
+    op: "set",
+    operand: "1",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r1",
+    target: "d",
+    viaUpdateMany: false,
+    op: "divide",
+    operand: "8",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r1",
+    target: "d",
+    viaUpdateMany: false,
+    op: "set",
+    operand: "3",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r1",
+    target: "d",
+    viaUpdateMany: false,
+    op: "divide",
+    operand: "8",
+  },
+  // p+s=18 boundary edge + overflow refusal + divide by zero
+  {
+    kind: "opDecimal",
+    rowId: "r2",
+    target: "dEdge",
+    viaUpdateMany: false,
+    op: "multiply",
+    operand: "1",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r2",
+    target: "dEdge",
+    viaUpdateMany: false,
+    op: "multiply",
+    operand: "2",
+  },
+  {
+    kind: "opDecimal",
+    rowId: "r2",
+    target: "dOpt",
+    viaUpdateMany: false,
+    op: "divide",
+    operand: "0",
+  },
+];
+
+// =============================================================================
+// Oracle Property
+// =============================================================================
+
+interface DualRunSummary {
+  readonly pgFailure: string | null;
+  readonly sqliteFailure: string | null;
+  readonly pgFinal: string;
+  readonly sqliteFinal: string;
+}
+
+function summarizeRun(
+  pg: HistoryCheckResult,
+  sqlite: HistoryCheckResult
+): DualRunSummary {
+  return {
+    pgFailure: pg.failure,
+    sqliteFailure: sqlite.failure,
+    pgFinal: `${formatRow(pg.finalRows.r1)}|${formatRow(pg.finalRows.r2)}`,
+    sqliteFinal: `${formatRow(sqlite.finalRows.r1)}|${formatRow(sqlite.finalRows.r2)}`,
+  };
+}
+
+oracleProperty<readonly NumCommand[], null>({
+  id: "viborm.write.numeric-arithmetic-exactness",
+  law: {
+    statement:
+      "Atomic numeric writes (`increment`, `decrement`, `multiply`, `divide`, `set`) on `BigInt`, `Int`, `Number`, and `Decimal` either store the exact mathematical value (half-even for Decimal, truncating toward zero for Int/BigInt, finite IEEE-754 double for Number) or refuse atomically before mutating, leaving the row untouched and the entire table readable on both PGlite and SQLite3.",
+    authority:
+      "src/adapters/databases/sqlite/sqlite-adapter.ts & src/adapters/shared/decimal-arithmetic.ts",
+    limits:
+      "PostgreSQL Int is int32 and refuses subnormal float underflow; SQLite Int is JS safe integer; BigInt is signed int64 on both.",
+  },
+  owns: [
+    "src/adapters/databases/sqlite/sqlite-adapter.ts",
+    "src/adapters/shared/decimal-arithmetic.ts",
+  ],
+  histories: {
+    fixed: [
+      {
+        name: "bug-b-sqlite-bigint-int-number-overflow-and-div0",
+        history: BUG_B_OVERFLOW_HISTORY,
+      },
+      {
+        name: "decimal-half-even-ties-and-bounds",
+        history: DECIMAL_HALF_EVEN_HISTORY,
+      },
+    ],
+    arbitrary: historyArb,
+    fixedSeeds: [20_260_903],
+    runs: 35,
+  },
+  model: () => null,
+  driver: async (commands, observe) => {
+    const { pgClient, sqClient } = await ensureNumEnv();
+    const pg = await runDialectHistory(pgClient, "postgres", commands);
+    const sqlite = await runDialectHistory(sqClient, "sqlite", commands);
+    observe("result", summarizeRun(pg, sqlite));
+  },
+  check: (_commands, observations) => {
+    const out = observations.find((o) => o.checkpoint === "result")?.value as
+      | DualRunSummary
+      | undefined;
+    if (!out) {
+      return violation(
+        "result",
+        "missing dual-run observation",
+        "exact numeric writes"
+      );
+    }
+    if (out.pgFailure !== null) {
+      return violation(
+        "postgres",
+        `postgres numeric arithmetic law violated: ${out.pgFailure}`,
+        "exact result or atomic refusal with readable table"
+      );
+    }
+    if (out.sqliteFailure !== null) {
+      return violation(
+        "sqlite",
+        `sqlite numeric arithmetic law violated: ${out.sqliteFailure}`,
+        "exact result or atomic refusal with readable table"
+      );
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "rejects REAL stored in SQLite on BigInt overflow",
+      law: "exact result or atomic refusal with readable table",
+      history: { fixed: "bug-b-sqlite-bigint-int-number-overflow-and-div0" },
+      driver: async (commands, observe) => {
+        const { pgClient, sqClient } = await ensureNumEnv();
+        const pg = await runDialectHistory(pgClient, "postgres", commands);
+        const sqlite = await runDialectHistory(sqClient, "sqlite", commands, {
+          injectSqliteRealOnBigIntOverflow: true,
+        });
+        observe("result", summarizeRun(pg, sqlite));
+      },
+    },
+    {
+      name: "rejects half-up rounding instead of half-even for Decimal",
+      law: "exact result or atomic refusal with readable table",
+      history: { fixed: "decimal-half-even-ties-and-bounds" },
+      driver: async (commands, observe) => {
+        const { pgClient, sqClient } = await ensureNumEnv();
+        const pg = await runDialectHistory(pgClient, "postgres", commands, {
+          injectDecimalHalfUp: true,
+        });
+        const sqlite = await runDialectHistory(sqClient, "sqlite", commands);
+        observe("result", summarizeRun(pg, sqlite));
+      },
+    },
+    {
+      name: "rejects silent NULL written on nullable integer divide-by-zero",
+      law: "exact result or atomic refusal with readable table",
+      history: { fixed: "bug-b-sqlite-bigint-int-number-overflow-and-div0" },
+      driver: async (commands, observe) => {
+        const { pgClient, sqClient } = await ensureNumEnv();
+        const pg = await runDialectHistory(pgClient, "postgres", commands);
+        const sqlite = await runDialectHistory(sqClient, "sqlite", commands, {
+          injectNullableDivZeroAsNull: true,
+        });
+        observe("result", summarizeRun(pg, sqlite));
+      },
+    },
+  ],
+  determinism: true,
+});
+
+// =============================================================================
+// Coverage Health Check: >= 20% success rate for every command kind
+// =============================================================================
+
+test("viborm.write.numeric-arithmetic-exactness: every command kind succeeds in >= 20% of generated attempts", () => {
+  const samples = fc.sample(historyArb, { seed: 20_260_903, numRuns: 100 });
+  const attempted = new Map<string, number>();
+  const succeeded = new Map<string, number>();
+
+  for (const history of samples) {
+    const model = cloneRows(initialRows());
+    for (const cmd of history) {
+      attempted.set(cmd.kind, (attempted.get(cmd.kind) ?? 0) + 1);
+      const out = evaluateModelStep(model, cmd, "sqlite");
+      if (out.kind === "ok") {
+        model[cmd.rowId] = out.value;
+        succeeded.set(cmd.kind, (succeeded.get(cmd.kind) ?? 0) + 1);
+      }
+    }
+  }
+
+  for (const kind of ["opInt", "opBigInt", "opNumber", "opDecimal"]) {
+    const total = attempted.get(kind) ?? 0;
+    const ok = succeeded.get(kind) ?? 0;
+    expect(total, `kind=${kind} never generated`).toBeGreaterThan(0);
+    expect(
+      ok / total,
+      `kind=${kind} success rate ${ok}/${total} < 20%`
+    ).toBeGreaterThanOrEqual(0.2);
+  }
+});

@@ -61,6 +61,7 @@ jobs:
           - migrations-pull-roundtrip
           - migrations-stateful
           - nested-writes
+          - numeric-writes
           - on-hooks
           - ordering-keys
           - permissions-rbac
@@ -260,6 +261,9 @@ jobs:
             extra_args: "--sample 40"
           - group: write-verbs
             sources: "src/query-engine/raptor3/write/verbs.ts,src/query-engine/raptor3/write/statements.ts"
+            extra_args: "--sample 40"
+          - group: arithmetic
+            sources: "src/adapters/shared/decimal-arithmetic.ts,src/adapters/databases/sqlite/sqlite-adapter.ts"
             extra_args: "--sample 40"
     steps:
       - name: Check out the exact revision

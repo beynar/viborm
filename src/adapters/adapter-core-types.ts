@@ -14,6 +14,8 @@ import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 export interface ArithmeticTarget {
   /** An `int`/`bigInt` column: division truncates toward zero. */
   readonly integer?: boolean;
+  /** The scalar numeric domain the result must remain inside (`int` safe-int, `bigint` int64, `number` finite float). */
+  readonly domain?: "int" | "bigint" | "number";
   /** The exact decimal domain the result must land back inside. */
   readonly decimal?: DecimalDescriptor;
 }
