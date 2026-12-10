@@ -108,6 +108,336 @@ function decodeKeyReference(key: string): {
 // 1. Pure `src/ordering/keys.ts` Algebra & Grammar Oracle (No DB, Unclocked)
 // =============================================================================
 
+type KeyEdgeCase =
+  | "grammar-boundary-corpus"
+  | "keysBetween-refusals-and-overflow"
+  | "keysBetween-free-integers-vs-fraction-same-and-adjacent-int"
+  | "keysAfter-valid-null-negative-and-malformed-inputs";
+
+const KEY_EDGE_CASES: readonly KeyEdgeCase[] = [
+  "keysBetween-free-integers-vs-fraction-same-and-adjacent-int",
+  "grammar-boundary-corpus",
+  "keysBetween-refusals-and-overflow",
+  "keysAfter-valid-null-negative-and-malformed-inputs",
+];
+
+function expectedKeyEdge(kind: KeyEdgeCase): unknown {
+  switch (kind) {
+    case "grammar-boundary-corpus":
+      return {
+        validResults: [true, true, true, true, true, true, true, true],
+        invalidResults: [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+        ],
+      };
+    case "keysBetween-refusals-and-overflow":
+      return {
+        zeroCount: "RangeError",
+        negCount: "RangeError",
+        floatCount: "RangeError",
+        equalBounds: "RangeError",
+        invertedBounds: "RangeError",
+        badLower: "RangeError",
+        badUpper: "RangeError",
+        maxNineDigitAppendOk: true,
+        maxNineDigitPrependOk: true,
+        appendOverflow: "RangeError:appends",
+        prependOverflow: "RangeError:prepends",
+        randomSpreadAtLeast10Of20: true,
+      };
+    case "keysBetween-free-integers-vs-fraction-same-and-adjacent-int":
+      return {
+        freeIntOk: true,
+        exactBoundaryUsesFraction: true,
+        sameIntFractionOk: true,
+        adjacentIntFractionOk: true,
+        negativeFractionsOk: true,
+      };
+    case "keysAfter-valid-null-negative-and-malformed-inputs":
+      return {
+        afterNullInt: "0",
+        afterValidInt: "6",
+        afterNegativeInt: "0",
+        afterMalformedZeroHeadInt: "0",
+        afterMalformedAlphaInt: "0",
+        afterMalformedTrailingZeroValidIntPrefix: "16",
+        afterMalformedNonDigitBodyInt: "0",
+      };
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
+}
+
+oracleProperty<KeyEdgeCase, unknown>({
+  id: "viborm.ordering.keys-edge-contracts",
+  law: {
+    statement:
+      "isKeyFormat/isKey enforce the exact digit grammar and MAX_KEY_LENGTH cap, keysBetween rejects invalid counts/order/malformed bounds/10^9 overflow with RangeError and picks free integers vs fractions accurately, and keysAfter tolerates backfilled/malformed strings identically to SQL append.",
+    authority: "src/ordering/keys.ts — edge & refusal contracts",
+    limits:
+      "Equivalent/statistical mutants in src/ordering/keys.ts: L99/L106 `random()` rejection-sampling bias guards (`wanted = span.length + 6`, `byte < 250 && digits < wanted`, `<` vs `<=` on 250), L142 `fractionsBetween` strict `<` vs `<=` precision threshold (only changes spread density while preserving strict rational order), and L213 `keysAfter` `isKeyFormat` fast-path guard (equivalent for valid positive keys because `last.slice(1, 1 + length)` extracts the identical integer part).",
+  },
+  owns: ["src/ordering/keys.ts"],
+  histories: {
+    enumerated: KEY_EDGE_CASES,
+    states: [
+      "grammarBoundaryCorpus",
+      "refusalsAndOverflow",
+      "freeIntVsFractionPlacement",
+      "keysAfterMalformedTolerance",
+    ],
+  },
+  label: (c) => c,
+  model: expectedKeyEdge,
+  driver: (kind, observe) => {
+    try {
+      if (kind === "grammar-boundary-corpus") {
+        const valid = [
+          "10",
+          "19",
+          "210",
+          "1505",
+          "089",
+          "081",
+          "0790",
+          `15${"1".repeat(MAX_KEY_LENGTH - 2)}`,
+        ];
+        const invalid: unknown[] = [
+          "",
+          "1",
+          "2",
+          "21",
+          "205",
+          "150",
+          "1a",
+          "09",
+          "091",
+          "080",
+          "0700",
+          "0791",
+          `15${"1".repeat(MAX_KEY_LENGTH - 1)}`,
+          123,
+          null,
+        ];
+        observe("result", {
+          validResults: valid.map((k) => isKeyFormat(k)),
+          invalidResults: invalid.map((k) => isKeyFormat(k)),
+        });
+        return;
+      }
+
+      if (kind === "keysBetween-refusals-and-overflow") {
+        const catchErr = (fn: () => unknown): string => {
+          try {
+            fn();
+            return "no-error";
+          } catch (e) {
+            if (e instanceof RangeError) {
+              if (e.message.includes("appends")) return "RangeError:appends";
+              if (e.message.includes("prepends")) return "RangeError:prepends";
+              return "RangeError";
+            }
+            return e instanceof Error ? e.name : String(e);
+          }
+        };
+        observe("result", {
+          zeroCount: catchErr(() => keysBetween(null, null, 0)),
+          negCount: catchErr(() => keysBetween(null, null, -1)),
+          floatCount: catchErr(() => keysBetween(null, null, 1.5)),
+          equalBounds: catchErr(() => keysBetween("15", "15", 1)),
+          invertedBounds: catchErr(() => keysBetween("16", "15", 1)),
+          badLower: catchErr(() => keysBetween("bad", null, 1)),
+          badUpper: catchErr(() => keysBetween(null, "bad", 1)),
+          maxNineDigitAppendOk:
+            decodeKeyReference(keysBetween("9999999998", null, 1)[0]!)
+              ?.integer === 999_999_999n,
+          maxNineDigitPrependOk:
+            decodeKeyReference(keysBetween(null, "00000000002", 1)[0]!)
+              ?.integer === -999_999_999n,
+          appendOverflow: catchErr(() => keysBetween("9999999999", null, 1)),
+          prependOverflow: catchErr(() => keysBetween(null, "00000000001", 1)),
+          randomSpreadAtLeast10Of20:
+            new Set(Array.from({ length: 20 }, () => keyBetween(null, null)))
+              .size >= 10,
+        });
+        return;
+      }
+
+      if (
+        kind === "keysBetween-free-integers-vs-fraction-same-and-adjacent-int"
+      ) {
+        // Check same-integer tight fraction gap FIRST and fail fast before
+        // cross-integer calls so a flipped `high.value === low.value` guard
+        // terminates immediately instead of spinning in BigInt subtraction.
+        const same = keysBetween("151", "1510001", 2);
+        const sameIntFractionOk =
+          same.every((k) => isKeyFormat(k)) &&
+          same[0]! > "151" &&
+          same[0]! < same[1]! &&
+          same[1]! < "1510001";
+        if (!sameIntFractionOk) {
+          observe("result", {
+            freeIntOk: false,
+            exactBoundaryUsesFraction: false,
+            sameIntFractionOk,
+            adjacentIntFractionOk: false,
+            negativeFractionsOk: false,
+          });
+          return;
+        }
+
+        // Gap 11..15 has 3 free integers (2, 3, 4); asking for 3 uses integers
+        const free = keysBetween("11", "15", 3);
+        const freeInts = free.map((k) => decodeKeyReference(k)?.integer);
+        const freeIntOk =
+          freeInts[0] === 2n &&
+          freeInts[1] === 3n &&
+          freeInts[2] === 4n &&
+          free.every((k) => k > "11" && k < "15");
+
+        // Gap 11..13 has only 1 free integer (2); asking for 2 uses fractions under 1
+        const exact = keysBetween("11", "13", 2);
+        const exactBoundaryUsesFraction =
+          exact.every((k) => decodeKeyReference(k)?.integer === 1n) &&
+          exact[0]! > "11" &&
+          exact[0]! < exact[1]! &&
+          exact[1]! < "13";
+
+        // Adjacent integers (15..16): upper is undefined in fractionsBetween
+        const adj = keysBetween("159", "16", 2);
+        const adjacentIntFractionOk =
+          adj.every(
+            (k) => isKeyFormat(k) && decodeKeyReference(k)?.integer === 1n * 5n
+          ) &&
+          adj[0]! > "159" &&
+          adj[0]! < adj[1]! &&
+          adj[1]! < "16";
+
+        // Negative bounds adjacent (-2..-1 -> 088..089)
+        const neg = keysBetween("088", "089", 2);
+        const negativeFractionsOk =
+          neg.every(
+            (k) => isKeyFormat(k) && decodeKeyReference(k)?.integer === -2n
+          ) &&
+          neg[0]! > "088" &&
+          neg[0]! < neg[1]! &&
+          neg[1]! < "089";
+
+        observe("result", {
+          freeIntOk,
+          exactBoundaryUsesFraction,
+          sameIntFractionOk,
+          adjacentIntFractionOk,
+          negativeFractionsOk,
+        });
+        return;
+      }
+
+      // keysAfter-valid-null-negative-and-malformed-inputs
+      const firstInt = (last: string | null) => {
+        const k = keysAfter(last, 1)[0]!;
+        return decodeKeyReference(k)?.integer.toString() ?? "bad";
+      };
+      observe("result", {
+        afterNullInt: firstInt(null),
+        afterValidInt: firstInt("15"),
+        afterNegativeInt: firstInt("081"),
+        afterMalformedZeroHeadInt: firstInt("00"),
+        afterMalformedAlphaInt: firstInt("abc"),
+        // "21500" fails isKeyFormat (trailing 0 fraction), length 5 distinguishes 1+2 vs 1-2
+        afterMalformedTrailingZeroValidIntPrefix: firstInt("21500"),
+        afterMalformedNonDigitBodyInt: firstInt("2a5"),
+      });
+    } catch (error) {
+      observe(
+        "error",
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+      );
+    }
+  },
+  check: (_k, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `keys edge contract failed: ${String(err)}`,
+        "keys edge contract matches specification"
+      );
+    }
+    const actual = observations.find((o) => o.checkpoint === "result")?.value;
+    return (
+      differs(
+        "result",
+        "keys edge contract matches specification",
+        actual,
+        expected
+      ) ?? pass
+    );
+  },
+  reached: (kind, obs) => {
+    if (
+      obs.some((o) => o.checkpoint === "error") ||
+      !obs.some((o) => o.checkpoint === "result")
+    ) {
+      return [];
+    }
+    switch (kind) {
+      case "grammar-boundary-corpus":
+        return ["grammarBoundaryCorpus"];
+      case "keysBetween-refusals-and-overflow":
+        return ["refusalsAndOverflow"];
+      case "keysBetween-free-integers-vs-fraction-same-and-adjacent-int":
+        return ["freeIntVsFractionPlacement"];
+      case "keysAfter-valid-null-negative-and-malformed-inputs":
+        return ["keysAfterMalformedTolerance"];
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
+    }
+  },
+  calibrations: [
+    {
+      name: "rejects accepting a trailing-zero key in grammar corpus",
+      law: "keys edge contract matches specification",
+      history: { enumerated: "grammar-boundary-corpus" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as {
+                    validResults: boolean[];
+                    invalidResults: boolean[];
+                  }),
+                  invalidResults: [true],
+                },
+              }
+            : o
+        ),
+    },
+  ],
+});
+
 type KeyOp =
   | { readonly kind: "append"; readonly count: number }
   | { readonly kind: "prepend"; readonly count: number }
@@ -397,324 +727,6 @@ oracleProperty<KeySequenceHistory, KeySequenceReport>({
                 value: {
                   ...(o.value as KeySequenceReport),
                   allStrictlyAscendingRational: false,
-                },
-              }
-            : o
-        ),
-    },
-  ],
-});
-
-type KeyEdgeCase =
-  | "grammar-boundary-corpus"
-  | "keysBetween-refusals-and-overflow"
-  | "keysBetween-free-integers-vs-fraction-same-and-adjacent-int"
-  | "keysAfter-valid-null-negative-and-malformed-inputs";
-
-const KEY_EDGE_CASES: readonly KeyEdgeCase[] = [
-  "grammar-boundary-corpus",
-  "keysBetween-refusals-and-overflow",
-  "keysBetween-free-integers-vs-fraction-same-and-adjacent-int",
-  "keysAfter-valid-null-negative-and-malformed-inputs",
-];
-
-function expectedKeyEdge(kind: KeyEdgeCase): unknown {
-  switch (kind) {
-    case "grammar-boundary-corpus":
-      return {
-        validResults: [true, true, true, true, true, true, true, true],
-        invalidResults: [
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-          false,
-        ],
-      };
-    case "keysBetween-refusals-and-overflow":
-      return {
-        zeroCount: "RangeError",
-        negCount: "RangeError",
-        floatCount: "RangeError",
-        equalBounds: "RangeError",
-        invertedBounds: "RangeError",
-        badLower: "RangeError",
-        badUpper: "RangeError",
-        maxNineDigitAppendOk: true,
-        maxNineDigitPrependOk: true,
-        appendOverflow: "RangeError:appends",
-        prependOverflow: "RangeError:prepends",
-        randomSpreadAtLeast10Of20: true,
-      };
-    case "keysBetween-free-integers-vs-fraction-same-and-adjacent-int":
-      return {
-        freeIntOk: true,
-        exactBoundaryUsesFraction: true,
-        sameIntFractionOk: true,
-        adjacentIntFractionOk: true,
-        negativeFractionsOk: true,
-      };
-    case "keysAfter-valid-null-negative-and-malformed-inputs":
-      return {
-        afterNullInt: "0",
-        afterValidInt: "6",
-        afterNegativeInt: "0",
-        afterMalformedZeroHeadInt: "0",
-        afterMalformedAlphaInt: "0",
-        afterMalformedTrailingZeroValidIntPrefix: "16",
-        afterMalformedNonDigitBodyInt: "0",
-      };
-    default: {
-      const exhaustive: never = kind;
-      return exhaustive;
-    }
-  }
-}
-
-oracleProperty<KeyEdgeCase, unknown>({
-  id: "viborm.ordering.keys-edge-contracts",
-  law: {
-    statement:
-      "isKeyFormat/isKey enforce the exact digit grammar and MAX_KEY_LENGTH cap, keysBetween rejects invalid counts/order/malformed bounds/10^9 overflow with RangeError and picks free integers vs fractions accurately, and keysAfter tolerates backfilled/malformed strings identically to SQL append.",
-    authority: "src/ordering/keys.ts — edge & refusal contracts",
-    limits:
-      "Equivalent/statistical mutants in src/ordering/keys.ts: L99/L106 `random()` rejection-sampling bias guards (`wanted = span.length + 6`, `byte < 250 && digits < wanted`, `<` vs `<=` on 250), L142 `fractionsBetween` strict `<` vs `<=` precision threshold (only changes spread density while preserving strict rational order), and L213 `keysAfter` `isKeyFormat` fast-path guard (equivalent for valid positive keys because `last.slice(1, 1 + length)` extracts the identical integer part).",
-  },
-  owns: ["src/ordering/keys.ts"],
-  histories: {
-    enumerated: KEY_EDGE_CASES,
-    states: [
-      "grammarBoundaryCorpus",
-      "refusalsAndOverflow",
-      "freeIntVsFractionPlacement",
-      "keysAfterMalformedTolerance",
-    ],
-  },
-  label: (c) => c,
-  model: expectedKeyEdge,
-  driver: (kind, observe) => {
-    try {
-      if (kind === "grammar-boundary-corpus") {
-        const valid = [
-          "10",
-          "19",
-          "210",
-          "1505",
-          "089",
-          "081",
-          "0790",
-          `15${"1".repeat(MAX_KEY_LENGTH - 2)}`,
-        ];
-        const invalid: unknown[] = [
-          "",
-          "1",
-          "2",
-          "21",
-          "205",
-          "150",
-          "1a",
-          "09",
-          "091",
-          "080",
-          "0700",
-          "0791",
-          `15${"1".repeat(MAX_KEY_LENGTH - 1)}`,
-          123,
-          null,
-        ];
-        observe("result", {
-          validResults: valid.map((k) => isKeyFormat(k)),
-          invalidResults: invalid.map((k) => isKeyFormat(k)),
-        });
-        return;
-      }
-
-      if (kind === "keysBetween-refusals-and-overflow") {
-        const catchErr = (fn: () => unknown): string => {
-          try {
-            fn();
-            return "no-error";
-          } catch (e) {
-            if (e instanceof RangeError) {
-              if (e.message.includes("appends")) return "RangeError:appends";
-              if (e.message.includes("prepends")) return "RangeError:prepends";
-              return "RangeError";
-            }
-            return e instanceof Error ? e.name : String(e);
-          }
-        };
-        observe("result", {
-          zeroCount: catchErr(() => keysBetween(null, null, 0)),
-          negCount: catchErr(() => keysBetween(null, null, -1)),
-          floatCount: catchErr(() => keysBetween(null, null, 1.5)),
-          equalBounds: catchErr(() => keysBetween("15", "15", 1)),
-          invertedBounds: catchErr(() => keysBetween("16", "15", 1)),
-          badLower: catchErr(() => keysBetween("bad", null, 1)),
-          badUpper: catchErr(() => keysBetween(null, "bad", 1)),
-          maxNineDigitAppendOk:
-            decodeKeyReference(keysBetween("9999999998", null, 1)[0]!)
-              ?.integer === 999_999_999n,
-          maxNineDigitPrependOk:
-            decodeKeyReference(keysBetween(null, "00000000002", 1)[0]!)
-              ?.integer === -999_999_999n,
-          appendOverflow: catchErr(() => keysBetween("9999999999", null, 1)),
-          prependOverflow: catchErr(() => keysBetween(null, "00000000001", 1)),
-          randomSpreadAtLeast10Of20:
-            new Set(Array.from({ length: 20 }, () => keyBetween(null, null)))
-              .size >= 10,
-        });
-        return;
-      }
-
-      if (
-        kind === "keysBetween-free-integers-vs-fraction-same-and-adjacent-int"
-      ) {
-        // Gap 11..15 has 3 free integers (2, 3, 4); asking for 3 uses integers
-        const free = keysBetween("11", "15", 3);
-        const freeInts = free.map((k) => decodeKeyReference(k)?.integer);
-        const freeIntOk =
-          freeInts[0] === 2n &&
-          freeInts[1] === 3n &&
-          freeInts[2] === 4n &&
-          free.every((k) => k > "11" && k < "15");
-
-        // Gap 11..13 has only 1 free integer (2); asking for 2 uses fractions under 1
-        const exact = keysBetween("11", "13", 2);
-        const exactBoundaryUsesFraction =
-          exact.every((k) => decodeKeyReference(k)?.integer === 1n) &&
-          exact[0]! > "11" &&
-          exact[0]! < exact[1]! &&
-          exact[1]! < "13";
-
-        // Same integer with close fractions
-        const same = keysBetween("151", "1510001", 2);
-        const sameIntFractionOk =
-          same.every((k) => isKeyFormat(k)) &&
-          same[0]! > "151" &&
-          same[0]! < same[1]! &&
-          same[1]! < "1510001";
-
-        // Adjacent integers (15..16): upper is undefined in fractionsBetween
-        const adj = keysBetween("159", "16", 2);
-        const adjacentIntFractionOk =
-          adj.every(
-            (k) => isKeyFormat(k) && decodeKeyReference(k)?.integer === 1n * 5n
-          ) &&
-          adj[0]! > "159" &&
-          adj[0]! < adj[1]! &&
-          adj[1]! < "16";
-
-        // Negative bounds adjacent (-2..-1 -> 088..089)
-        const neg = keysBetween("088", "089", 2);
-        const negativeFractionsOk =
-          neg.every(
-            (k) => isKeyFormat(k) && decodeKeyReference(k)?.integer === -2n
-          ) &&
-          neg[0]! > "088" &&
-          neg[0]! < neg[1]! &&
-          neg[1]! < "089";
-
-        observe("result", {
-          freeIntOk,
-          exactBoundaryUsesFraction,
-          sameIntFractionOk,
-          adjacentIntFractionOk,
-          negativeFractionsOk,
-        });
-        return;
-      }
-
-      // keysAfter-valid-null-negative-and-malformed-inputs
-      const firstInt = (last: string | null) => {
-        const k = keysAfter(last, 1)[0]!;
-        return decodeKeyReference(k)?.integer.toString() ?? "bad";
-      };
-      observe("result", {
-        afterNullInt: firstInt(null),
-        afterValidInt: firstInt("15"),
-        afterNegativeInt: firstInt("081"),
-        afterMalformedZeroHeadInt: firstInt("00"),
-        afterMalformedAlphaInt: firstInt("abc"),
-        // "21500" fails isKeyFormat (trailing 0 fraction), length 5 distinguishes 1+2 vs 1-2
-        afterMalformedTrailingZeroValidIntPrefix: firstInt("21500"),
-        afterMalformedNonDigitBodyInt: firstInt("2a5"),
-      });
-    } catch (error) {
-      observe(
-        "error",
-        error instanceof Error
-          ? `${error.name}: ${error.message}`
-          : String(error)
-      );
-    }
-  },
-  check: (_k, observations, expected) => {
-    const err = observations.find((o) => o.checkpoint === "error")?.value;
-    if (err !== undefined) {
-      return violation(
-        "error",
-        `keys edge contract failed: ${String(err)}`,
-        "keys edge contract matches specification"
-      );
-    }
-    const actual = observations.find((o) => o.checkpoint === "result")?.value;
-    return (
-      differs(
-        "result",
-        "keys edge contract matches specification",
-        actual,
-        expected
-      ) ?? pass
-    );
-  },
-  reached: (kind, obs) => {
-    if (
-      obs.some((o) => o.checkpoint === "error") ||
-      !obs.some((o) => o.checkpoint === "result")
-    ) {
-      return [];
-    }
-    switch (kind) {
-      case "grammar-boundary-corpus":
-        return ["grammarBoundaryCorpus"];
-      case "keysBetween-refusals-and-overflow":
-        return ["refusalsAndOverflow"];
-      case "keysBetween-free-integers-vs-fraction-same-and-adjacent-int":
-        return ["freeIntVsFractionPlacement"];
-      case "keysAfter-valid-null-negative-and-malformed-inputs":
-        return ["keysAfterMalformedTolerance"];
-      default: {
-        const exhaustive: never = kind;
-        return exhaustive;
-      }
-    }
-  },
-  calibrations: [
-    {
-      name: "rejects accepting a trailing-zero key in grammar corpus",
-      law: "keys edge contract matches specification",
-      history: { enumerated: "grammar-boundary-corpus" },
-      corrupt: (trace) =>
-        trace.map((o) =>
-          o.checkpoint === "result"
-            ? {
-                ...o,
-                value: {
-                  ...(o.value as {
-                    validResults: boolean[];
-                    invalidResults: boolean[];
-                  }),
-                  invalidResults: [true],
                 },
               }
             : o
