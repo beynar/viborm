@@ -1557,7 +1557,7 @@ test("SQLite native upsert with ID-only projection rejects BigInt/Int/Number ove
   expect(storage).toEqual([{ bt: "integer", it: "integer", nt: "real" }]);
 });
 
-test("PostgreSQL native upsert on SMALLINT accepts wider INTEGER operand when result fits SMALLINT", async () => {
+test("PostgreSQL native upsert on SMALLINT and pg_catalog.int2 accepts wider INTEGER operand when result fits SMALLINT", async () => {
   const { pglite } = await ensureNumEnv();
   const ns = "num_smallint_upsert_reg";
   await pglite.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
@@ -1565,6 +1565,7 @@ test("PostgreSQL native upsert on SMALLINT accepts wider INTEGER operand when re
     .model({
       id: s.string().id(),
       score: s.int(PG.INT.SMALLINT),
+      alt: s.int({ db: "pg", type: "pg_catalog.int2" }),
     })
     .map("small_row");
   const smallClient = createClient({
@@ -1572,22 +1573,80 @@ test("PostgreSQL native upsert on SMALLINT accepts wider INTEGER operand when re
     driver: new PGliteDriver({ client: pglite, namespace: ns }),
   });
   try {
-    await push(smallClient);
-    await smallClient.smallRow.create({ data: { id: "s1", score: 20_000 } });
+    await pglite.exec(
+      `CREATE TABLE "${ns}"."small_row" ("id" TEXT PRIMARY KEY, "score" SMALLINT NOT NULL, "alt" pg_catalog.int2 NOT NULL)`
+    );
+    await smallClient.smallRow.create({
+      data: { id: "s1", score: 20_000, alt: 20_000 },
+    });
 
     const upserted = await smallClient.smallRow.upsert({
       where: { id: "s1" },
-      create: { id: "s1", score: 0 },
-      update: { score: { decrement: 40_000 } },
+      create: { id: "s1", score: 0, alt: 0 },
+      update: { score: { decrement: 40_000 }, alt: { decrement: 40_000 } },
     });
     expect(upserted.score).toBe(-20_000);
+    expect(upserted.alt).toBe(-20_000);
 
     const reread = await smallClient.smallRow.findUnique({
       where: { id: "s1" },
     });
     expect(reread?.score).toBe(-20_000);
+    expect(reread?.alt).toBe(-20_000);
   } finally {
     await smallClient.$disconnect();
+    await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
+  }
+});
+
+test("PostgreSQL native upsert on BIGINT-backed Int rejects unsafe-integer overflow even with ID-only projection", async () => {
+  const { pglite } = await ensureNumEnv();
+  const ns = "num_bigint_int_upsert_reg";
+  await pglite.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
+  const wideRow = s
+    .model({
+      id: s.string().id(),
+      score: s.int(PG.BIGINT.BIGINT),
+      opt: s.int(PG.BIGINT.BIGINT).nullable(),
+    })
+    .map("wide_int_row");
+  const wideClient = createClient({
+    schema: { wideRow },
+    driver: new PGliteDriver({ client: pglite, namespace: ns }),
+  });
+  try {
+    await push(wideClient);
+    await wideClient.wideRow.create({
+      data: { id: "w1", score: 2_000_000_000, opt: null },
+    });
+
+    // Safe >32-bit increment and nullable NULL arithmetic succeed cleanly.
+    const ok = await wideClient.wideRow.upsert({
+      where: { id: "w1" },
+      create: { id: "w1", score: 0, opt: null },
+      update: { score: { increment: 1_000_000_000 }, opt: { increment: 5 } },
+    });
+    expect(ok.score).toBe(3_000_000_000);
+    expect(ok.opt).toBeNull();
+
+    // Overflow past Number.MAX_SAFE_INTEGER with ID-only projection must reject
+    // before persisting so subsequent reads never fail decodeInt.
+    await expect(
+      wideClient.wideRow.upsert({
+        where: { id: "w1" },
+        create: { id: "w1", score: 0, opt: null },
+        update: { score: { multiply: 5_000_000 } },
+        select: { id: true },
+      })
+    ).rejects.toThrow();
+
+    const reread = await wideClient.wideRow.findUnique({
+      where: { id: "w1" },
+    });
+    expect(reread?.score).toBe(3_000_000_000);
+    expect(reread?.opt).toBeNull();
+  } finally {
+    await wideClient.$disconnect();
     await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
   }
 });

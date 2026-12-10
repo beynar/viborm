@@ -506,23 +506,51 @@ const PG_ORDER_BY: DatabaseAdapter["orderBy"] = {
 
 const PG_CLAUSES = createStandardClauses();
 
-const pgArithmeticSource = (column: Sql, target?: ArithmeticTarget): Sql => {
+const PG_CATALOG_PREFIX_RE = /^"?pg_catalog"?\./;
+const PG_QUOTES_RE = /^"|"$/g;
+
+const pgIntNative = (target?: ArithmeticTarget): string | undefined =>
+  target?.domain === "int"
+    ? nativeTypeFor(target.nativeType, "pg")
+        ?.type.trim()
+        .toLowerCase()
+        .replace(PG_CATALOG_PREFIX_RE, "")
+        .replace(PG_QUOTES_RE, "")
+    : undefined;
+
+const pgArithmeticAssign = (
+  column: Sql,
+  op: "+" | "-" | "*" | "/",
+  by: Sql,
+  target?: ArithmeticTarget
+): Sql => {
   const src = target?.source ?? column;
-  const native =
-    target?.source && target.domain === "int"
-      ? nativeTypeFor(target.nativeType, "pg")?.type.toLowerCase()
-      : undefined;
-  return native === "smallint" || native === "int2"
-    ? sql`CAST(${src} AS INTEGER)`
-    : src;
+  const native = pgIntNative(target);
+  const lhs =
+    native === "smallint" ||
+    native === "int2" ||
+    native === "smallserial" ||
+    native === "serial2"
+      ? sql`CAST(${src} AS INTEGER)`
+      : src;
+  const rhs = sql`${lhs}${sql.raw(` ${op} `)}${by}`;
+  if (
+    native === "bigint" ||
+    native === "int8" ||
+    native === "bigserial" ||
+    native === "serial8"
+  ) {
+    return sql`${column} = CASE WHEN ${src} IS NULL THEN NULL WHEN (${rhs}) BETWEEN -9007199254740991 AND 9007199254740991 THEN (${rhs}) ELSE CAST((${rhs}) AS INTEGER) END`;
+  }
+  return sql`${column} = ${rhs}`;
 };
 
 const PG_SET: DatabaseAdapter["set"] = {
   ...createNumericSetOperations(),
   increment: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-    sql`${column} = ${pgArithmeticSource(column, target)} + ${by}`,
+    pgArithmeticAssign(column, "+", by, target),
   decrement: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-    sql`${column} = ${pgArithmeticSource(column, target)} - ${by}`,
+    pgArithmeticAssign(column, "-", by, target),
   multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
     target?.decimal
       ? logicalDecimalMultiply(
@@ -532,7 +560,7 @@ const PG_SET: DatabaseAdapter["set"] = {
           target.decimal,
           target.source ?? column
         )
-      : sql`${column} = ${pgArithmeticSource(column, target)} * ${by}`,
+      : pgArithmeticAssign(column, "*", by, target),
   divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
     target?.decimal
       ? logicalDecimalDivide(
@@ -542,7 +570,7 @@ const PG_SET: DatabaseAdapter["set"] = {
           target.decimal,
           target.source ?? column
         )
-      : sql`${column} = ${pgArithmeticSource(column, target)} / ${by}`,
+      : pgArithmeticAssign(column, "/", by, target),
   push: (column: Sql, values: Sql): Sql =>
     sql`${column} = array_cat(COALESCE(${column}, '{}'), ${values})`,
   unshift: (column: Sql, values: Sql): Sql =>
