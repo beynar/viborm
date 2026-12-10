@@ -1531,7 +1531,7 @@ export class SqlQueries extends Queries {
     field: string,
     source?: Sql
   ): ArithmeticTarget {
-    const state = this.#ph(model, field).state;
+    const { state, nativeType } = this.#ph(model, field);
     const type = state.type;
     return {
       integer: type === "int" || type === "bigint",
@@ -1539,6 +1539,7 @@ export class SqlQueries extends Queries {
         type === "int" || type === "bigint" || type === "number"
           ? type
           : undefined,
+      ...(nativeType ? { nativeType } : {}),
       decimal: exactDecimalDomain(state),
       ...(source ? { source } : {}),
     };

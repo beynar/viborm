@@ -508,7 +508,11 @@ const PG_CLAUSES = createStandardClauses();
 
 const pgArithmeticSource = (column: Sql, target?: ArithmeticTarget): Sql => {
   const src = target?.source ?? column;
-  return target?.source && target.domain === "int"
+  const native =
+    target?.source && target.domain === "int"
+      ? nativeTypeFor(target.nativeType, "pg")?.type.toLowerCase()
+      : undefined;
+  return native === "smallint" || native === "int2"
     ? sql`CAST(${src} AS INTEGER)`
     : src;
 };

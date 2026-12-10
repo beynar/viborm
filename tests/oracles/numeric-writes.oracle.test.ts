@@ -1591,3 +1591,39 @@ test("PostgreSQL native upsert on SMALLINT accepts wider INTEGER operand when re
     await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
   }
 });
+
+test("PostgreSQL native upsert on OID refuses underflow instead of wrapping via INTEGER cast", async () => {
+  const { pglite } = await ensureNumEnv();
+  const ns = "num_oid_upsert_reg";
+  await pglite.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
+  const oidRow = s
+    .model({
+      id: s.string().id(),
+      ref: s.int(PG.INT.OID),
+    })
+    .map("oid_row");
+  const oidClient = createClient({
+    schema: { oidRow },
+    driver: new PGliteDriver({ client: pglite, namespace: ns }),
+  });
+  try {
+    await push(oidClient);
+    await oidClient.oidRow.create({ data: { id: "o1", ref: 1 } });
+
+    await expect(
+      oidClient.oidRow.upsert({
+        where: { id: "o1" },
+        create: { id: "o1", ref: 0 },
+        update: { ref: { decrement: 2 } },
+      })
+    ).rejects.toThrow();
+
+    const reread = await oidClient.oidRow.findUnique({
+      where: { id: "o1" },
+    });
+    expect(reread?.ref).toBe(1);
+  } finally {
+    await oidClient.$disconnect();
+    await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
+  }
+});
