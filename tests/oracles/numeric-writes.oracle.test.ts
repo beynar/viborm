@@ -9,6 +9,7 @@ import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
+import { PG } from "@schema/scalars/native-types";
 import { sql } from "@sql";
 import { oracleProperty, pass, violation } from "@tanstack/oracles";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
@@ -37,6 +38,7 @@ import { afterAll, expect, test } from "vitest";
 // =============================================================================
 
 interface SharedNumEnv {
+  readonly pglite: ReturnType<typeof openTestPGlite>;
   readonly pgClient: NumClient;
   readonly sqClient: NumClient;
   readonly cleanup: () => Promise<void>;
@@ -57,6 +59,7 @@ function ensureNumEnv(): Promise<SharedNumEnv> {
       await push(sqClient);
 
       return {
+        pglite,
         pgClient,
         sqClient,
         cleanup: async () => {
@@ -1552,4 +1555,39 @@ test("SQLite native upsert with ID-only projection rejects BigInt/Int/Number ove
     sql`SELECT typeof("b") AS "bt", typeof("i") AS "it", typeof("n") AS "nt" FROM "numRow" WHERE "id" = 'r1'`
   );
   expect(storage).toEqual([{ bt: "integer", it: "integer", nt: "real" }]);
+});
+
+test("PostgreSQL native upsert on SMALLINT accepts wider INTEGER operand when result fits SMALLINT", async () => {
+  const { pglite } = await ensureNumEnv();
+  const ns = "num_smallint_upsert_reg";
+  await pglite.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
+  const smallRow = s
+    .model({
+      id: s.string().id(),
+      score: s.int(PG.INT.SMALLINT),
+    })
+    .map("small_row");
+  const smallClient = createClient({
+    schema: { smallRow },
+    driver: new PGliteDriver({ client: pglite, namespace: ns }),
+  });
+  try {
+    await push(smallClient);
+    await smallClient.smallRow.create({ data: { id: "s1", score: 20_000 } });
+
+    const upserted = await smallClient.smallRow.upsert({
+      where: { id: "s1" },
+      create: { id: "s1", score: 0 },
+      update: { score: { decrement: 40_000 } },
+    });
+    expect(upserted.score).toBe(-20_000);
+
+    const reread = await smallClient.smallRow.findUnique({
+      where: { id: "s1" },
+    });
+    expect(reread?.score).toBe(-20_000);
+  } finally {
+    await smallClient.$disconnect();
+    await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
+  }
 });
