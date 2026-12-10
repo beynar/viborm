@@ -69,6 +69,7 @@ jobs:
           - query-differential
           - search-hybrid-generated
           - tx-savepoints
+          - views-auto
           - write-transport
     steps:
       - name: Check out the exact revision
@@ -269,6 +270,9 @@ jobs:
           - group: write-transport
             sources: "src/query-engine/raptor3/write/send.ts,src/query-engine/bind-budget.ts"
             extra_args: ""
+          - group: views-auto
+            sources: "src/migrations/drivers/sql.ts,src/migrations/view.ts,src/query-engine/raptor3/kept-view.ts"
+            extra_args: "--sample 40"
     steps:
       - name: Check out the exact revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
