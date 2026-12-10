@@ -511,10 +511,24 @@ export function buildConfidenceReport({
       }
     }
 
+    const measuredCounts = reach
+      ? Object.fromEntries(
+          prop.measured.map((state) => [state, reach.totalByState[state] ?? 0])
+        )
+      : null;
+
     propertyRows.push({
       ...prop,
       reachObserved: Boolean(reach),
       reachUnits: reach?.units ?? 0,
+      reachCounts: reach
+        ? {
+            totalByState: reach.totalByState,
+            generatedByState: reach.generatedByState,
+            constructedByState: reach.constructedByState,
+          }
+        : null,
+      measuredCounts,
       statesHit,
       unreachedStates,
       generatedOnlyMisses,
@@ -620,8 +634,16 @@ export function renderMarkdownReport(report) {
       p.generatedOnlyMisses.length > 0
         ? p.generatedOnlyMisses.map((x) => `\`${x}\``).join(", ")
         : "—";
+    const measuredCell =
+      p.measured.length === 0
+        ? "—"
+        : p.measuredCounts === null
+          ? `— (${p.measured.length} decl)`
+          : Object.entries(p.measuredCounts)
+              .map(([name, count]) => `\`${name}\`: ${count}`)
+              .join(", ");
     lines.push(
-      `| \`${p.id}\` | ${p.suite} | ${p.owns.length} | ${statesCell} | ${rescued} | ${p.measured.length} | ${p.constructed.length} | ${p.calibrationCount} | ${fmtPct(p.v8?.branches)} | ${fmtPct(p.v8?.statements)} |`
+      `| \`${p.id}\` | ${p.suite} | ${p.owns.length} | ${statesCell} | ${rescued} | ${measuredCell} | ${p.constructed.length} | ${p.calibrationCount} | ${fmtPct(p.v8?.branches)} | ${fmtPct(p.v8?.statements)} |`
     );
   }
 

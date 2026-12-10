@@ -926,13 +926,18 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
       "grandparentRegionCascadeUpdatesView",
       "customerSetNullUpdatesFilteredView",
       "savepointRollbackRevertsViewTrigger",
-      "upsertCreatesAndUpdatesView",
+      "upsertCreatesSaleInView",
+      "upsertUpdatesSaleInView",
     ],
     measured: ["refusedWriteLeavesViewUnchanged"],
     constructed: [
       {
         name: "group-key-move-empties-group-on-base",
-        enters: ["groupKeyMoveEmptiesOldGroup", "upsertCreatesAndUpdatesView"],
+        enters: [
+          "groupKeyMoveEmptiesOldGroup",
+          "upsertCreatesSaleInView",
+          "upsertUpdatesSaleInView",
+        ],
         build: (base) => [
           {
             kind: "updateSale",
@@ -957,7 +962,14 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
             status: "paid",
             amount: 100,
           },
-          ...base.slice(0, 7),
+          {
+            kind: "upsertSale",
+            id: "s1",
+            shopId: "sh2",
+            status: "paid",
+            amount: 25,
+          },
+          ...base.slice(0, 6),
         ],
       },
       {
@@ -1019,6 +1031,10 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
         const beforeGroups = new Set(
           computeModelViews(st).byShop.map((g) => g.shopId)
         );
+        const prevSale =
+          cmd.kind === "updateSale" || cmd.kind === "upsertSale"
+            ? st.sales.get(cmd.id)
+            : undefined;
         const step = applyVaCommandToModel(st, cmd);
         if (!step.ok) {
           observe("reach", "refusedWriteLeavesViewUnchanged");
@@ -1029,7 +1045,10 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
         );
         if (
           cmd.kind === "updateSale" &&
-          [...beforeGroups].some((g) => !afterGroups.has(g))
+          prevSale !== undefined &&
+          prevSale.shopId !== cmd.newShopId &&
+          beforeGroups.has(prevSale.shopId) &&
+          !afterGroups.has(prevSale.shopId)
         ) {
           observe("reach", "groupKeyMoveEmptiesOldGroup");
         }
@@ -1043,7 +1062,12 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
           observe("reach", "savepointRollbackRevertsViewTrigger");
         }
         if (cmd.kind === "upsertSale") {
-          observe("reach", "upsertCreatesAndUpdatesView");
+          observe(
+            "reach",
+            prevSale === undefined
+              ? "upsertCreatesSaleInView"
+              : "upsertUpdatesSaleInView"
+          );
         }
         st = step.state;
       }

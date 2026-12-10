@@ -610,6 +610,7 @@ interface ComposedDialectReport {
   readonly failure: string | null;
   readonly stepOutcomes: readonly boolean[];
   readonly totalHooksFired: number;
+  readonly wroteAndRolledBackSteps?: readonly number[];
 }
 
 async function runComposedHistory(
@@ -668,6 +669,7 @@ async function runComposedHistory(
 
   const model = clonePosts(initialPosts());
   const stepOutcomes: boolean[] = [];
+  const wroteAndRolledBackSteps: number[] = [];
 
   const asActor = (client: unknown, actorIdx: number, scopeIdx: number) => {
     const actor = ACTORS[actorIdx]!;
@@ -1021,6 +1023,7 @@ async function runComposedHistory(
           !target.deleted &&
           allows(target, actor, undefined, "update");
         let rolledBack = false;
+        let updatedInsideTx = false;
         try {
           await asActor(cached, cmd.actorIdx, 0).$transaction(async (tx) => {
             if (canEdit) {
@@ -1028,11 +1031,15 @@ async function runComposedHistory(
                 where: { id: cmd.id },
                 data: { score: cmd.score },
               });
+              updatedInsideTx = true;
             }
             throw new Error("deliberate-composed-rollback");
           });
         } catch {
           rolledBack = true;
+        }
+        if (rolledBack && updatedInsideTx) {
+          wroteAndRolledBackSteps.push(i);
         }
         stepOutcomes.push(rolledBack);
         // Law 2: rolled-back transaction MUST NOT fire any `on()` hook!
@@ -1041,6 +1048,7 @@ async function runComposedHistory(
             failure: `${dialect} step ${i} (rollbackTx): on() hook leaked after transaction rollback!`,
             stepOutcomes,
             totalHooksFired: hooks.length,
+            wroteAndRolledBackSteps,
           };
         }
         break;
@@ -1172,6 +1180,7 @@ async function runComposedHistory(
     failure: null,
     stepOutcomes,
     totalHooksFired: hooks.length,
+    wroteAndRolledBackSteps,
   };
 }
 
@@ -1365,7 +1374,10 @@ oracleProperty<readonly ComposedCmd[], null>({
         observe("reach", "orderingMoveAcrossTombstone");
       } else if (cmd.kind === "softDeletePost") {
         observe("reach", "softDeleteInvalidatesCacheAndHooks");
-      } else if (cmd.kind === "rollbackTx") {
+      } else if (
+        cmd.kind === "rollbackTx" &&
+        pg.wroteAndRolledBackSteps?.includes(i)
+      ) {
         observe("reach", "rolledBackTxSilentOnHooksAndCache");
       }
     }

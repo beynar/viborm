@@ -386,6 +386,28 @@ function evalNumberOp(
   return { kind: "ok", value: normalized };
 }
 
+function isDecimalHalfEvenTie(
+  current: string | null,
+  op: ArithOp,
+  operand: string | null,
+  scale: number
+): boolean {
+  if (current === null || operand === null) return false;
+  if (op !== "multiply" && op !== "divide") return false;
+  const curC = decimalToCoeff(current, scale);
+  const byC = decimalToCoeff(operand, scale);
+  const scaleFactor = 10n ** BigInt(scale);
+  if (op === "multiply") {
+    const absNum = curC * byC < 0n ? -(curC * byC) : curC * byC;
+    return 2n * (absNum % scaleFactor) === scaleFactor;
+  }
+  if (byC === 0n) return false;
+  const absDen = byC < 0n ? -byC : byC;
+  const prod = curC * scaleFactor;
+  const absNum = prod < 0n ? -prod : prod;
+  return 2n * (absNum % absDen) === absDen;
+}
+
 function evalDecimalOp(
   current: string | null,
   op: ArithOp,
@@ -1502,31 +1524,29 @@ oracleProperty<readonly NumCommand[], null>({
     const sqModel = cloneRows(initialRows());
     for (const cmd of commands) {
       if (cmd.viaUpdateMany) observe("reach", "atomicMutationViaUpdateMany");
+      const prevRow = sqModel[cmd.rowId];
       const res = evaluateModelStep(sqModel, cmd, "sqlite");
       if (res.kind !== "must-refuse") {
-        if (
-          cmd.kind === "opDecimal" &&
-          cmd.target === "d" &&
-          (cmd.op === "multiply" || cmd.op === "divide") &&
-          (cmd.operand === "0.5" || cmd.operand === "8")
-        ) {
-          observe("reach", "decimalHalfEvenTieRounded");
+        if (cmd.kind === "opDecimal") {
+          const prevVal = prevRow[cmd.target];
+          if (isDecimalHalfEvenTie(prevVal, cmd.op, cmd.operand, 2)) {
+            observe("reach", "decimalHalfEvenTieRounded");
+          }
         }
         sqModel[cmd.rowId] = res.value;
-      } else if (
-        cmd.op === "divide" &&
-        (cmd.operand === 0 || cmd.operand === 0n)
-      ) {
-        if (cmd.kind !== "opDecimal" && cmd.nullable) {
+      } else if (res.reason.includes("division by zero")) {
+        const isNullable =
+          cmd.kind === "opDecimal" ? cmd.target === "dOpt" : cmd.nullable;
+        if (isNullable) {
           observe("reach", "nullableDivideByZeroRefused");
         }
-      } else if (cmd.kind === "opBigInt") {
+      } else if (res.reason === "bigint int64 overflow") {
         observe("reach", "bigIntOverflowRefused");
-      } else if (cmd.kind === "opInt") {
+      } else if (res.reason === "safe integer overflow") {
         observe("reach", "intSafeBoundOverflowRefused");
-      } else if (cmd.kind === "opNumber") {
+      } else if (res.reason === "float overflow to Infinity/NaN") {
         observe("reach", "numberInfinityOverflowRefused");
-      } else if (cmd.kind === "opDecimal") {
+      } else if (res.reason === "decimal precision overflow") {
         observe("reach", "decimalPrecisionOverflowRefused");
       }
     }

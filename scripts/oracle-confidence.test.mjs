@@ -104,9 +104,22 @@ test("buildConfidenceReport combines reach, V8 oracle-only coverage, and oracle-
       suite: "credential-free",
       owns: ["src/demo.ts"],
       states: ["sHit", "sRescued", "sMissed"],
-      measured: ["m1"],
+      measured: ["mHit", "mZero"],
       probes: [],
       constructed: [{ name: "c1", enters: ["sHit", "sRescued"] }],
+      fixedCount: 1,
+      calibrationCount: 1,
+      isEnumerated: false,
+    },
+    {
+      id: "viborm.demo.unrun",
+      file: "tests/oracles-docker/demo.oracle.test.ts",
+      suite: "docker",
+      owns: ["src/demo.ts"],
+      states: ["sDocker"],
+      measured: ["mUnrun"],
+      probes: [],
+      constructed: [{ name: "cDocker", enters: ["sDocker"] }],
       fixedCount: 1,
       calibrationCount: 1,
       isEnumerated: false,
@@ -114,8 +127,8 @@ test("buildConfidenceReport combines reach, V8 oracle-only coverage, and oracle-
   ];
   const reachByProperty = parseReachOutput(
     [
-      'viborm.demo.prop fixed seed 1: c1 reach {"sHit":2,"sRescued":2,"sMissed":0}',
-      'viborm.demo.prop fixed seed 1: generated reach {"sHit":3,"sRescued":0,"sMissed":0}',
+      'viborm.demo.prop fixed seed 1: c1 reach {"sHit":2,"sRescued":2,"sMissed":0,"mHit":4,"mZero":0}',
+      'viborm.demo.prop fixed seed 1: generated reach {"sHit":3,"sRescued":0,"sMissed":0,"mHit":3,"mZero":0}',
     ].join("\n")
   );
   const v8ByFile = summarizeV8Coverage(
@@ -156,6 +169,11 @@ test("buildConfidenceReport combines reach, V8 oracle-only coverage, and oracle-
   assert.equal(report.properties[0].statesHit, 2);
   assert.deepEqual(report.properties[0].unreachedStates, ["sMissed"]);
   assert.deepEqual(report.properties[0].generatedOnlyMisses, ["sRescued"]);
+  assert.deepEqual(report.properties[0].measuredCounts, { mHit: 7, mZero: 0 });
+  assert.equal(report.properties[0].reachCounts.totalByState.mHit, 7);
+  assert.equal(report.properties[0].reachCounts.generatedByState.sHit, 3);
+  assert.equal(report.properties[1].measuredCounts, null);
+  assert.equal(report.properties[1].reachCounts, null);
   assert.equal(report.ownedFiles[0].v8.statements.pct, 75);
   assert.equal(report.ownedFiles[0].v8.branches.pct, 75);
   // 5 reached (6 total - 1 unreached), 2 killed => 40.0%
@@ -167,5 +185,7 @@ test("buildConfidenceReport combines reach, V8 oracle-only coverage, and oracle-
   const md = renderMarkdownReport(report);
   assert.ok(md.includes("VibORM Oracle Confidence Report"));
   assert.ok(md.includes("`sRescued`"));
+  assert.ok(md.includes("`mHit`: 7, `mZero`: 0"));
+  assert.ok(md.includes("— (1 decl)"));
   assert.ok(md.includes("40.0% (2/5)"));
 });

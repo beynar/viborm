@@ -1058,7 +1058,7 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
             {
               kind: "updateOrgCompoundKids",
               orgId: "o|1",
-              title: "Updated",
+              title: "Alpha",
               updates: [
                 { a: "x|y", b: "z", v: 11 },
                 { a: "x", b: "y|z", v: 22 },
@@ -1083,7 +1083,7 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
             {
               kind: "upsertNotePoly",
               noteId: "n1",
-              text: "Updated",
+              text: "hi",
               targetKind: "person",
               targetId: "p|1",
             },
@@ -1119,9 +1119,16 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
         await push(client);
         return runDnwHistory(client, commands);
       });
+      let modelSt = initialModel();
       for (let i = 0; i < commands.length; i++) {
         const cmd = commands[i]!;
         const ok = pgRes.outcomes[i] === true;
+        const isRestrictBlocked =
+          cmd.kind === "deleteOrg" &&
+          modelSt.orgs.has(cmd.orgId) &&
+          [...modelSt.guarded.values()].some((g) => g.orgId === cmd.orgId);
+        const step = applyDnwToModel(modelSt, cmd);
+        if (step.ok) modelSt = step.state;
         if (
           ok &&
           cmd.kind === "updateOrgCompoundKids" &&
@@ -1136,7 +1143,7 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
         if (ok && cmd.kind === "upsertNotePoly") {
           observe("reach", "polymorphicUpsert");
         }
-        if (!ok && cmd.kind === "deleteOrg") {
+        if (!ok && isRestrictBlocked) {
           observe("reach", "restrictDeleteRefused");
         }
       }

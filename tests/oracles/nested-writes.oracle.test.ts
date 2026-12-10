@@ -1595,9 +1595,16 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
       const { pgClient, sqClient } = await ensureNwEnv();
       const pgRes = await runLiveHistory(pgClient, commands);
       const sqRes = await runLiveHistory(sqClient, commands);
+      let modelSt = createInitialModelState();
       for (let i = 0; i < commands.length; i++) {
         const cmd = commands[i]!;
         const ok = pgRes.outcomes[i] === true;
+        const isRestrictBlocked =
+          cmd.kind === "deletePerson" &&
+          modelSt.persons.has(cmd.id) &&
+          [...modelSt.guarded.values()].some((g) => g.ownerId === cmd.id);
+        const modelStep = applyCommandToModel(modelSt, cmd);
+        modelSt = modelStep.state;
         if (!ok) {
           observe("reach", "failedWritePreservedTables");
         }
@@ -1625,7 +1632,7 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
         if (ok && cmd.kind === "upsertNotePoly") {
           observe("reach", "polymorphicUpsert");
         }
-        if (!ok && cmd.kind === "deletePerson") {
+        if (!ok && isRestrictBlocked) {
           observe("reach", "restrictDeleteRefused");
         }
       }
