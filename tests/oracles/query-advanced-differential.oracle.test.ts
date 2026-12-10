@@ -2587,8 +2587,8 @@ function expectedRichRel(spec: RichRelSpec): unknown {
           .slice(spec.memberSkip, spec.memberSkip + spec.memberTake)
           .map((p) => ({ id: p.id, name: p.name })),
         _count: {
-          members: members.length,
-          kids: RICH_KIDS.filter((k) => k.orgId === o.id).length,
+          members: members.filter((p) => p.name === spec.memberName).length,
+          kids: RICH_KIDS.filter((k) => k.orgId === o.id && k.v >= 20).length,
           notes: RICH_NOTES.filter(
             (n) => n.target?.type === "org" && n.target.id === o.id
           ).length,
@@ -2864,7 +2864,11 @@ async function runRichRelOnClient(
           select: { id: true, name: true },
         },
         _count: {
-          select: { members: true, kids: true, notes: true },
+          select: {
+            members: { where: { name: spec.memberName } },
+            kids: { where: { v: { gte: 20 } } },
+            notes: true,
+          },
         },
       },
     });

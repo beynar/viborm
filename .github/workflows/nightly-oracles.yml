@@ -277,6 +277,12 @@ jobs:
           - group: views-auto
             sources: "src/migrations/drivers/sql.ts,src/migrations/view.ts,src/query-engine/raptor3/kept-view.ts"
             extra_args: "--sample 40"
+          - group: query-read
+            sources: "src/query-engine/raptor3/shared/sql-queries.ts,src/query-engine/raptor3/shared/query.ts"
+            extra_args: "--sample 40"
+          - group: migrations-core
+            sources: "src/migrations/differ.ts,src/migrations/apply-v1.ts,src/migrations/operators.ts"
+            extra_args: "--sample 40"
     steps:
       - name: Check out the exact revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -393,7 +399,7 @@ jobs:
             fi
             GAPS_ARGS+=(--fail-on-crashed)
             if [ -z "$GAPS_DIFF_BASE" ]; then
-              GAPS_ARGS+=(--expect-gaps-groups "cache-tx-and-hooks,ordering,permissions,permissions-compile,search-and-generated,write-store,write-verbs,arithmetic,write-transport,views-auto")
+              GAPS_ARGS+=(--expect-gaps-groups "cache-tx-and-hooks,ordering,permissions,permissions-compile,search-and-generated,write-store,write-verbs,arithmetic,write-transport,views-auto,query-read,migrations-core")
             fi
           fi
           status=0
