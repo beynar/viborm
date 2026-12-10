@@ -1474,6 +1474,103 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
       arbitrary: queryParityHistoryArb,
       fixedSeeds: [20_261_208],
       runs: 8,
+      bases: 2,
+      states: [
+        "backwardCursorWithNulls",
+        "jsonDbNullAndJsonNull",
+        "multiTenantRbacScoped",
+        "decimalAndUnicodeParity",
+      ],
+      constructed: [
+        {
+          name: "backward-cursor-json-nulls-unicode-and-rbac",
+          enters: [
+            "backwardCursorWithNulls",
+            "jsonDbNullAndJsonNull",
+            "multiTenantRbacScoped",
+            "decimalAndUnicodeParity",
+          ],
+          build: () => ({
+            entries: [
+              {
+                orgId: "o1",
+                category: "rnd",
+                active: true,
+                visibility: "public",
+                ownerId: "u1",
+                qty: -10,
+                amount: "-999999999.99",
+                label: "alpha",
+                createdAtIso: "1970-01-01T00:00:00.000Z",
+                meta: {
+                  tag: "100%_exact",
+                  count: 1,
+                  nested: { label: "Éclair" },
+                  items: ["Éclair", "100%_tag"],
+                },
+              },
+              {
+                orgId: "o1",
+                category: "rnd",
+                active: true,
+                visibility: "team",
+                ownerId: "u2",
+                qty: 0,
+                amount: "0.00",
+                label: "beta",
+                createdAtIso: "2000-02-29T23:59:59.999Z",
+                meta: "JSON_NULL",
+              },
+              {
+                orgId: "o1",
+                category: null,
+                active: false,
+                visibility: "private",
+                ownerId: "u1",
+                qty: null,
+                amount: null,
+                label: null,
+                createdAtIso: null,
+                meta: null,
+              },
+              {
+                orgId: "o2",
+                category: "ops",
+                active: true,
+                visibility: "public",
+                ownerId: "u2",
+                qty: 25,
+                amount: "999999999.99",
+                label: "100%_raw\\path",
+                createdAtIso: "2038-01-19T03:14:07.001Z",
+                meta: {
+                  tag: "back\\slash",
+                  count: 7,
+                  nested: { label: "100%_raw\\x" },
+                  items: ["alpha"],
+                },
+              },
+            ],
+            notes: [
+              { entryIdx: 0, text: "café", urgent: false },
+              { entryIdx: 1, text: "urgent-note", urgent: true },
+            ],
+            cursorField: "amount",
+            cursorDir: "desc",
+            cursorNulls: "first",
+            cursorTake: -2,
+            cursorSkip: 1,
+            cursorAnchorIdx: 2,
+            distinctSkip: 1,
+            jsonNeedle: "%_",
+            jsonArrayNeedle: "100%_tag",
+            minGroupCount: 1,
+            actorRole: "member",
+            actorId: "u1",
+            actorOrgId: "o1",
+          }),
+        },
+      ],
     },
     model: referenceModel,
     driver: async (history, observe) => {
@@ -1507,6 +1604,38 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
         if (diff) return diff;
       }
       return pass;
+    },
+    reached: (history, obs) => {
+      const pg = obs.find((o) => o.checkpoint === "postgresql")?.value as
+        | ParityObservation
+        | undefined;
+      const my = obs.find((o) => o.checkpoint === "mysql8")?.value as
+        | ParityObservation
+        | undefined;
+      if (!(pg && my) || obs.some((o) => o.checkpoint === "error")) return [];
+      const hit: string[] = [];
+      if (
+        history.cursorTake < 0 &&
+        history.entries.some((e) => e.amount === null || e.qty === null)
+      ) {
+        hit.push("backwardCursorWithNulls");
+      }
+      if (
+        history.entries.some((e) => e.meta === null) &&
+        history.entries.some((e) => e.meta === "JSON_NULL")
+      ) {
+        hit.push("jsonDbNullAndJsonNull");
+      }
+      if (history.actorRole === "member") {
+        hit.push("multiTenantRbacScoped");
+      }
+      if (
+        history.entries.some((e) => e.amount !== null) &&
+        history.notes.some((n) => n.text.includes("é"))
+      ) {
+        hit.push("decimalAndUnicodeParity");
+      }
+      return hit;
     },
     calibrations: [
       {
@@ -1585,6 +1714,50 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
       arbitrary: dockerSchemaSpecArb,
       fixedSeeds: [20_261_208],
       runs: 5,
+      bases: 2,
+      states: [
+        "compositePkSetNullAndJunction",
+        "simplePkCascadeWithEnumAndUnique",
+      ],
+      constructed: [
+        {
+          name: "composite-pk-setnull-and-junction",
+          enters: ["compositePkSetNullAndJunction"],
+          build: () => ({
+            compositeParentPk: true,
+            fkOnDelete: "setNull",
+            withUniquePair: true,
+            withCompositeIndex: true,
+            withEnumField: true,
+            withJunction: true,
+            parentCols: [
+              { kind: "decimal", nullable: false },
+              { kind: "json", nullable: true },
+            ],
+            childCols: [
+              { kind: "dateTime", nullable: true },
+              { kind: "boolean", nullable: false },
+            ],
+          }),
+        },
+        {
+          name: "simple-pk-cascade-enum-and-unique",
+          enters: ["simplePkCascadeWithEnumAndUnique"],
+          build: () => ({
+            compositeParentPk: false,
+            fkOnDelete: "cascade",
+            withUniquePair: true,
+            withCompositeIndex: true,
+            withEnumField: true,
+            withJunction: false,
+            parentCols: [
+              { kind: "string", nullable: false },
+              { kind: "int", nullable: true },
+            ],
+            childCols: [{ kind: "decimal", nullable: true }],
+          }),
+        },
+      ],
     },
     model: () => EXPECTED_ROUNDTRIP,
     driver: async (spec, observe) => {
@@ -1633,6 +1806,32 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
       }
       return pass;
     },
+    reached: (spec, obs) => {
+      if (
+        obs.some((o) => o.checkpoint === "error") ||
+        !obs.some((o) => o.checkpoint === "postgresql") ||
+        !obs.some((o) => o.checkpoint === "mysql8")
+      ) {
+        return [];
+      }
+      const hit: string[] = [];
+      if (
+        spec.compositeParentPk &&
+        spec.fkOnDelete === "setNull" &&
+        spec.withJunction
+      ) {
+        hit.push("compositePkSetNullAndJunction");
+      }
+      if (
+        !spec.compositeParentPk &&
+        spec.fkOnDelete === "cascade" &&
+        spec.withEnumField &&
+        spec.withUniquePair
+      ) {
+        hit.push("simplePkCascadeWithEnumAndUnique");
+      }
+      return hit;
+    },
     calibrations: [
       {
         name: "catches-drift-warning-on-roundtrip",
@@ -1671,6 +1870,7 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
     ],
     histories: {
       enumerated: ["legacy-dirty-ddl"] as const,
+      states: ["pgAndMysqlLegacyDdlClassifiedAndReadable"],
     },
     label: (c) => c,
     model: () => EXPECTED_LEGACY_REPORT,
@@ -1844,6 +2044,15 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
         if (diff) return diff;
       }
       return pass;
+    },
+    reached: (_history, obs) => {
+      if (
+        obs.some((o) => o.checkpoint === "error") ||
+        !obs.some((o) => o.checkpoint === "legacy-introspect")
+      ) {
+        return [];
+      }
+      return ["pgAndMysqlLegacyDdlClassifiedAndReadable"];
     },
     calibrations: [
       {

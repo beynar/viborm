@@ -518,6 +518,55 @@ oracleProperty<FtsCommand[], unknown[]>({
     arbitrary: ftsHistoryArb,
     fixedSeeds: [20_261_801],
     runs: 20,
+    bases: 2,
+    states: [
+      "phraseAndWebsearchMatch",
+      "hostilePunctuationSafe",
+      "tenantScopedRbacSearch",
+      "updateAndDeleteFtsSync",
+    ],
+    constructed: [
+      {
+        name: "phrase-websearch-hostile-rbac-update-delete",
+        enters: [
+          "phraseAndWebsearchMatch",
+          "hostilePunctuationSafe",
+          "tenantScopedRbacSearch",
+          "updateAndDeleteFtsSync",
+        ],
+        build: () => [
+          {
+            kind: "create",
+            row: {
+              id: "a1",
+              tenant: "t1",
+              title: "doc",
+              body: "tomato sauce basil",
+              secret: "s1",
+            },
+          },
+          {
+            kind: "create",
+            row: {
+              id: "a2",
+              tenant: "t2",
+              title: "doc",
+              body: "tomato budget alpha",
+              secret: "s2",
+            },
+          },
+          { kind: "search", op: { kind: "phrase", query: "tomato sauce" } },
+          {
+            kind: "search",
+            op: { kind: "websearch", query: "tomato -budget" },
+          },
+          { kind: "searchScoped", tenant: "t1", word: "tomato" },
+          { kind: "update", id: "a1", body: "alpha beta gamma", tenant: "t1" },
+          { kind: "delete", id: "a2" },
+          { kind: "search", op: { kind: "hostile", query: 'a:b*c (d) "e"' } },
+        ],
+      },
+    ],
   },
   model: runFtsModel,
   driver: async (commands, observe) => {
@@ -567,6 +616,35 @@ oracleProperty<FtsCommand[], unknown[]>({
       if (diff) return diff;
     }
     return pass;
+  },
+  reached: (commands, obs) => {
+    if (
+      obs.some((o) => o.checkpoint === "error") ||
+      !obs.some((o) => o.checkpoint === "pglite") ||
+      !obs.some((o) => o.checkpoint === "sqlite3")
+    ) {
+      return [];
+    }
+    const hit: string[] = [];
+    if (
+      commands.some((c) => c.kind === "search" && c.op.kind === "phrase") &&
+      commands.some((c) => c.kind === "search" && c.op.kind === "websearch")
+    ) {
+      hit.push("phraseAndWebsearchMatch");
+    }
+    if (commands.some((c) => c.kind === "search" && c.op.kind === "hostile")) {
+      hit.push("hostilePunctuationSafe");
+    }
+    if (commands.some((c) => c.kind === "searchScoped")) {
+      hit.push("tenantScopedRbacSearch");
+    }
+    if (
+      commands.some((c) => c.kind === "update") &&
+      commands.some((c) => c.kind === "delete")
+    ) {
+      hit.push("updateAndDeleteFtsSync");
+    }
+    return hit;
   },
   calibrations: [
     {
@@ -913,6 +991,68 @@ oracleProperty<RrfScenario, RrfExpectedResult>({
     arbitrary: rrfScenarioArb,
     fixedSeeds: [20_261_802],
     runs: 18,
+    bases: 2,
+    states: [
+      "cosineZeroVectorExcluded",
+      "distinctFileDeduplication",
+      "weightedMultiTermRank",
+      "paginatedSkipTake",
+    ],
+    constructed: [
+      {
+        name: "cosine-zero-vector-distinct-weighted-and-paged",
+        enters: [
+          "cosineZeroVectorExcluded",
+          "distinctFileDeduplication",
+          "weightedMultiTermRank",
+          "paginatedSkipTake",
+        ],
+        build: () => ({
+          rows: [
+            {
+              tenantId: "t1",
+              chunkNo: 1,
+              fileId: "f1",
+              content: "alpha budget",
+              priority: 50,
+              embedding: [1, 0, 0],
+            },
+            {
+              tenantId: "t1",
+              chunkNo: 2,
+              fileId: "f1",
+              content: "beta",
+              priority: 90,
+              embedding: [0, 0, 0],
+            },
+            {
+              tenantId: "t1",
+              chunkNo: 3,
+              fileId: "f2",
+              content: "gamma",
+              priority: 30,
+              embedding: [0.8, 0.6, 0],
+            },
+            {
+              tenantId: "t1",
+              chunkNo: 4,
+              fileId: "f3",
+              content: "delta",
+              priority: 10,
+              embedding: [0, 1, 0],
+            },
+          ],
+          queryVec: [1, 0, 0],
+          metric: "cosine",
+          k: 60,
+          weights: [2, 1],
+          candidates: 3,
+          skip: 1,
+          take: 2,
+          distinctFile: true,
+        }),
+      },
+    ],
   },
   model: expectedRrf,
   driver: async (scenario, observe) => {
@@ -1014,6 +1154,30 @@ oracleProperty<RrfScenario, RrfExpectedResult>({
       expected
     );
     return diff ?? pass;
+  },
+  reached: (scenario, obs) => {
+    const res = obs.find((o) => o.checkpoint === "result")?.value as
+      | RrfExpectedResult
+      | undefined;
+    if (!res || obs.some((o) => o.checkpoint === "error")) return [];
+    const hit: string[] = [];
+    const hasZeroVec = scenario.rows.some(
+      (r) =>
+        r.embedding[0] === 0 && r.embedding[1] === 0 && r.embedding[2] === 0
+    );
+    if (scenario.metric === "cosine" && hasZeroVec) {
+      hit.push("cosineZeroVectorExcluded");
+    }
+    if (scenario.distinctFile) {
+      hit.push("distinctFileDeduplication");
+    }
+    if (scenario.weights[0] !== scenario.weights[1]) {
+      hit.push("weightedMultiTermRank");
+    }
+    if (scenario.skip > 0 && res.pgKeys.length > 0) {
+      hit.push("paginatedSkipTake");
+    }
+    return hit;
   },
   calibrations: [
     {
@@ -1304,6 +1468,33 @@ oracleProperty<GenCmd[], unknown[]>({
     arbitrary: genHistoryArb,
     fixedSeeds: [20_261_803],
     runs: 20,
+    bases: 2,
+    states: [
+      "createAndFilterComputed",
+      "updateRecomputesStored",
+      "directWriteRefused",
+      "deleteAfterComputedQuery",
+    ],
+    constructed: [
+      {
+        name: "create-filter-update-refuse-delete-generated",
+        enters: [
+          "createAndFilterComputed",
+          "updateRecomputesStored",
+          "directWriteRefused",
+          "deleteAfterComputedQuery",
+        ],
+        build: () => [
+          { kind: "create", id: "inv1", price: 25, qty: 4, label: "Alpha" },
+          { kind: "create", id: "inv2", price: -10, qty: 3, label: "BETA" },
+          { kind: "queryMinTotal", minTotal: 0 },
+          { kind: "update", id: "inv1", price: 5, qty: 2, label: "MiXeD" },
+          { kind: "refuseDirectWrite", id: "inv1" },
+          { kind: "delete", id: "inv2" },
+          { kind: "queryMinTotal", minTotal: -100 },
+        ],
+      },
+    ],
   },
   model: runGenModel,
   driver: async (commands, observe) => {
@@ -1351,6 +1542,32 @@ oracleProperty<GenCmd[], unknown[]>({
       if (diff) return diff;
     }
     return pass;
+  },
+  reached: (commands, obs) => {
+    if (
+      obs.some((o) => o.checkpoint === "error") ||
+      !obs.some((o) => o.checkpoint === "pglite") ||
+      !obs.some((o) => o.checkpoint === "sqlite3")
+    ) {
+      return [];
+    }
+    const hit: string[] = [];
+    if (
+      commands.some((c) => c.kind === "create") &&
+      commands.some((c) => c.kind === "queryMinTotal")
+    ) {
+      hit.push("createAndFilterComputed");
+    }
+    if (commands.some((c) => c.kind === "update")) {
+      hit.push("updateRecomputesStored");
+    }
+    if (commands.some((c) => c.kind === "refuseDirectWrite")) {
+      hit.push("directWriteRefused");
+    }
+    if (commands.some((c) => c.kind === "delete")) {
+      hit.push("deleteAfterComputedQuery");
+    }
+    return hit;
   },
   calibrations: [
     {

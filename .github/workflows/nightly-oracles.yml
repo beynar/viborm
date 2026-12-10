@@ -385,11 +385,17 @@ jobs:
           if [ -d oracle-gaps-artifacts ]; then
             GAPS_ARGS+=(--gaps-root oracle-gaps-artifacts)
           fi
+          status=0
           pnpm test:oracles:confidence \
+            --fail-on-unreached-state \
+            --fail-on-blind \
             --md-out oracle-confidence-out/summary.md \
             --json-out oracle-confidence-out/report.json \
-            "${GAPS_ARGS[@]}"
-          cat oracle-confidence-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+            "${GAPS_ARGS[@]}" || status=$?
+          if [ -f oracle-confidence-out/summary.md ]; then
+            cat oracle-confidence-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
 
       - name: Upload oracle confidence report
         if: always()

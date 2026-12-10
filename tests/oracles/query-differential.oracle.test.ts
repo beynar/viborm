@@ -1639,6 +1639,13 @@ oracleProperty<
   owns: ["src/permissions/compile.ts", "src/soft-delete/index.ts"],
   histories: {
     enumerated: EXTENSION_WRITE_CASES,
+    states: [
+      "createGate",
+      "fieldWriteGate",
+      "upsertUpdateGate",
+      "accessProjection",
+      "softDeleteLifecycle",
+    ],
   },
   label: (c) => c,
   model: (c) => {
@@ -2137,6 +2144,30 @@ oracleProperty<
       pass
     );
   },
+  reached: (kind, obs) => {
+    const hasBoth =
+      obs.some((o) => o.checkpoint === "pglite") &&
+      obs.some((o) => o.checkpoint === "sqlite3") &&
+      !obs.some((o) => o.checkpoint === "error");
+    if (!hasBoth) return [];
+    switch (kind) {
+      case "create-allowed-vs-forbidden-tenant":
+        return ["createGate"];
+      case "field-write-gate-refuses-non-admin-allows-admin":
+        return ["fieldWriteGate"];
+      case "upsert-existing-row-forbidden-by-update-gate":
+        return ["upsertUpdateGate"];
+      case "access-projection-root-and-nested-include":
+        return ["accessProjection"];
+      case "softdelete-tombstone-deleted-modes-restore-and-purge":
+      case "softdelete-config-guards-actorId-deletedBy-and-hard-mode":
+        return ["softDeleteLifecycle"];
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
+    }
+  },
   calibrations: [
     {
       name: "rejects forbidden upsert that silently succeeded on pglite",
@@ -2238,6 +2269,13 @@ oracleProperty<
   owns: ["src/validation/primitives/datetime-physical-codec.ts"],
   histories: {
     enumerated: CODEC_CASES,
+    states: [
+      "decimalNumericOrder",
+      "bigIntAboveSafe",
+      "dateTimeBoundaries",
+      "binaryJsonGeoRoundtrip",
+      "postgresTimetzUtc",
+    ],
   },
   label: (c) => c,
   model: (c) => {
@@ -2475,6 +2513,30 @@ oracleProperty<
       ) ??
       pass
     );
+  },
+  reached: (kind, obs) => {
+    const hasBoth =
+      obs.some((o) => o.checkpoint === "pglite") &&
+      obs.some((o) => o.checkpoint === "sqlite3") &&
+      !obs.some((o) => o.checkpoint === "error");
+    if (!hasBoth) return [];
+    switch (kind) {
+      case "decimal-numeric-order-not-lexicographic":
+        return ["decimalNumericOrder"];
+      case "bigint-above-max-safe-integer":
+        return ["bigIntAboveSafe"];
+      case "datetime-boundary-0001-to-9999":
+      case "datetime-eastern-tz-9999-boundary":
+        return ["dateTimeBoundaries"];
+      case "blob-json-geopoint-roundtrip":
+        return ["binaryJsonGeoRoundtrip"];
+      case "postgres-timetz-utc-filter-equivalence":
+        return ["postgresTimetzUtc"];
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
+    }
   },
   calibrations: [
     {

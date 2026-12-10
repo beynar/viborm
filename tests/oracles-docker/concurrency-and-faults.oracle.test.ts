@@ -678,6 +678,37 @@ describeDocker(
         arbitrary: concurrencyHistoryArb,
         fixedSeeds: [20_261_208],
         runs: 4,
+        bases: 2,
+        states: [
+          "sumConservedUnderContention",
+          "orderingStormPreserved",
+          "multiWorkerMigrationAppliedOnce",
+        ],
+        constructed: [
+          {
+            name: "opposing-deadlocks-ordering-storm-and-4-migration-workers",
+            enters: [
+              "sumConservedUnderContention",
+              "orderingStormPreserved",
+              "multiWorkerMigrationAppliedOnce",
+            ],
+            build: () => ({
+              transfers: [
+                { fromIdx: 0, offset: 1, amount: 25 },
+                { fromIdx: 1, offset: 3, amount: 15 },
+                { fromIdx: 2, offset: 1, amount: 30 },
+                { fromIdx: 3, offset: 3, amount: 10 },
+              ],
+              orderingOps: [
+                { kind: "create", tag: "alpha" },
+                { kind: "move", id: "c2", place: "first" },
+                { kind: "move", id: "c3", place: "after-c1" },
+                { kind: "delete", slot: "d1" },
+              ],
+              migrationWorkers: 4,
+            }),
+          },
+        ],
       },
       model: () => EXPECTED_CONCURRENCY_OUTCOME,
       driver: async (history, observe) => {
@@ -748,6 +779,42 @@ describeDocker(
         }
         return pass;
       },
+      reached: (history, obs) => {
+        const pg = obs.find((o) => o.checkpoint === "postgresql")?.value as
+          | ConcurrencyOutcome
+          | undefined;
+        const my = obs.find((o) => o.checkpoint === "mysql8")?.value as
+          | ConcurrencyOutcome
+          | undefined;
+        if (!(pg && my) || obs.some((o) => o.checkpoint === "error")) return [];
+        const hit: string[] = [];
+        if (
+          pg.sumConserved &&
+          my.sumConserved &&
+          history.transfers.length >= 2
+        ) {
+          hit.push("sumConservedUnderContention");
+        }
+        if (
+          pg.allKeysValid &&
+          my.allKeysValid &&
+          pg.orderStrictlyMonotonic &&
+          my.orderStrictlyMonotonic &&
+          history.orderingOps.length >= 2
+        ) {
+          hit.push("orderingStormPreserved");
+        }
+        if (
+          pg.appliedExactlyOnce &&
+          my.appliedExactlyOnce &&
+          pg.rivalMigrationOutcomesSafe &&
+          my.rivalMigrationOutcomesSafe &&
+          history.migrationWorkers >= 2
+        ) {
+          hit.push("multiWorkerMigrationAppliedOnce");
+        }
+        return hit;
+      },
       calibrations: [
         {
           name: "catches-lost-sum-or-double-migration-apply",
@@ -790,6 +857,11 @@ describeDocker(
       ],
       histories: {
         enumerated: faultScenarios,
+        states: [
+          "midTxDropRolledBackAndRecovered",
+          "ambiguousCommitReportedMayHaveCommitted",
+        ],
+        measured: ["pgbouncerBatchDropRecovered"],
       },
       label: (s) => s,
       model: expectedFaultObservation,
@@ -957,6 +1029,24 @@ describeDocker(
           if (diff) return diff;
         }
         return pass;
+      },
+      reached: (scenario, obs) => {
+        if (
+          obs.some((o) => o.checkpoint === "error") ||
+          !obs.some((o) => o.checkpoint === "fault-result")
+        ) {
+          return [];
+        }
+        if (scenario === "mid-tx-drop") {
+          return ["midTxDropRolledBackAndRecovered"];
+        }
+        if (scenario === "ambiguous-commit-drop") {
+          return ["ambiguousCommitReportedMayHaveCommitted"];
+        }
+        if (scenario === "pgbouncer-batch-drop") {
+          return ["pgbouncerBatchDropRecovered"];
+        }
+        return [];
       },
       calibrations: [
         {
