@@ -184,6 +184,34 @@ oracleProperty<KeySequenceHistory, KeySequenceReport>({
     arbitrary: keySequenceArb,
     fixedSeeds: [20_261_208],
     runs: 30,
+    bases: 2,
+    states: [
+      "prependNegativeIntegers",
+      "appendFromNegativeOrEmpty",
+      "repeatedSameGapSplits",
+      "midListBatchInsert",
+    ],
+    constructed: [
+      {
+        name: "prepend-append-repeated-splits-and-mid-batch",
+        enters: [
+          "prependNegativeIntegers",
+          "appendFromNegativeOrEmpty",
+          "repeatedSameGapSplits",
+          "midListBatchInsert",
+        ],
+        build: () => ({
+          ops: [
+            { kind: "prepend", count: 3 },
+            { kind: "append", count: 2 },
+            { kind: "splitFirstGap" },
+            { kind: "splitFirstGap" },
+            { kind: "splitFirstGap" },
+            { kind: "insertAt", posRatio: 50, count: 3 },
+          ],
+        }),
+      },
+    ],
   },
   model: (history) => {
     let len = 0;
@@ -325,6 +353,34 @@ oracleProperty<KeySequenceHistory, KeySequenceReport>({
       ) ?? pass
     );
   },
+  reached: (history, obs) => {
+    const report = obs.find((o) => o.checkpoint === "report")?.value as
+      | KeySequenceReport
+      | undefined;
+    if (
+      !(
+        report?.allValidFormat &&
+        report.allStrictlyAscendingLex &&
+        report.allStrictlyAscendingRational
+      )
+    ) {
+      return [];
+    }
+    const hit: string[] = [];
+    if (history.ops.some((op) => op.kind === "prepend")) {
+      hit.push("prependNegativeIntegers");
+    }
+    if (history.ops.some((op) => op.kind === "append")) {
+      hit.push("appendFromNegativeOrEmpty");
+    }
+    if (history.ops.filter((op) => op.kind === "splitFirstGap").length >= 2) {
+      hit.push("repeatedSameGapSplits");
+    }
+    if (history.ops.some((op) => op.kind === "insertAt" && op.count >= 2)) {
+      hit.push("midListBatchInsert");
+    }
+    return hit;
+  },
   calibrations: [
     {
       name: "rejects violated rational order isomorphism",
@@ -437,6 +493,12 @@ oracleProperty<KeyEdgeCase, unknown>({
   owns: ["src/ordering/keys.ts"],
   histories: {
     enumerated: KEY_EDGE_CASES,
+    states: [
+      "grammarBoundaryCorpus",
+      "refusalsAndOverflow",
+      "freeIntVsFractionPlacement",
+      "keysAfterMalformedTolerance",
+    ],
   },
   label: (c) => c,
   model: expectedKeyEdge,
@@ -614,6 +676,28 @@ oracleProperty<KeyEdgeCase, unknown>({
         expected
       ) ?? pass
     );
+  },
+  reached: (kind, obs) => {
+    if (
+      obs.some((o) => o.checkpoint === "error") ||
+      !obs.some((o) => o.checkpoint === "result")
+    ) {
+      return [];
+    }
+    switch (kind) {
+      case "grammar-boundary-corpus":
+        return ["grammarBoundaryCorpus"];
+      case "keysBetween-refusals-and-overflow":
+        return ["refusalsAndOverflow"];
+      case "keysBetween-free-integers-vs-fraction-same-and-adjacent-int":
+        return ["freeIntVsFractionPlacement"];
+      case "keysAfter-valid-null-negative-and-malformed-inputs":
+        return ["keysAfterMalformedTolerance"];
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
+    }
   },
   calibrations: [
     {
@@ -836,6 +920,40 @@ oracleProperty<PlacedHistory, PlacedExpectation>({
     arbitrary: placedHistoryArb,
     fixedSeeds: [20_261_208],
     runs: 30,
+    bases: 2,
+    states: [
+      "allMovableShortKeys",
+      "boundedMovablePlacement",
+      "impossibleGapEmitsNull",
+      "descWithNullOrder",
+    ],
+    constructed: [
+      {
+        name: "all-movable-desc-with-null-order",
+        enters: ["allMovableShortKeys", "descWithNullOrder"],
+        build: () => ({
+          ways: ["desc", "asc"],
+          members: [
+            { id1: "b", id2: 2, key: "12", o0: null, o1: "x", movable: true },
+            { id1: "a", id2: 1, key: "12", o0: 1, o1: "y", movable: true },
+            { id1: "a", id2: 2, key: "10", o0: 2, o1: "x", movable: true },
+          ],
+        }),
+      },
+      {
+        name: "bounded-placement-and-impossible-tied-gap",
+        enters: ["boundedMovablePlacement", "impossibleGapEmitsNull"],
+        build: () => ({
+          ways: ["asc"],
+          members: [
+            { id1: "a", id2: 1, key: "15", o0: 1, o1: null, movable: false },
+            { id1: "b", id2: 1, key: "15", o0: 2, o1: null, movable: true },
+            { id1: "c", id2: 1, key: "15", o0: 3, o1: null, movable: false },
+            { id1: "d", id2: 1, key: "19", o0: 4, o1: null, movable: true },
+          ],
+        }),
+      },
+    ],
   },
   model: modelPlaced,
   driver: (history, observe) => {
@@ -925,6 +1043,39 @@ oracleProperty<PlacedHistory, PlacedExpectation>({
         expected
       ) ?? pass
     );
+  },
+  reached: (history, obs) => {
+    const report = obs.find((o) => o.checkpoint === "report")?.value as
+      | PlacedExpectation
+      | undefined;
+    if (!(report?.fixedSlotsAllNull && report.movableOrderMatchesSpec)) {
+      return [];
+    }
+    const hit: string[] = [];
+    if (
+      report.shortKeysWhenNoBounds !== null &&
+      report.movableResultCount > 0
+    ) {
+      hit.push("allMovableShortKeys");
+    }
+    const fixedCount = history.members.filter((m) => !m.movable).length;
+    if (
+      report.shortKeysWhenNoBounds === null &&
+      report.movableResultCount > 0 &&
+      report.expectedNullSlots.length < history.members.length
+    ) {
+      hit.push("boundedMovablePlacement");
+    }
+    if (report.expectedNullSlots.length > fixedCount) {
+      hit.push("impossibleGapEmitsNull");
+    }
+    if (
+      history.ways.includes("desc") &&
+      history.members.some((m) => m.movable && (m.o0 === null || m.o1 === null))
+    ) {
+      hit.push("descWithNullOrder");
+    }
+    return hit;
   },
   calibrations: [
     {
@@ -1163,6 +1314,36 @@ oracleProperty<LiveOrderingHistory, LiveOrderingSnapshot>({
     arbitrary: liveOrderingHistoryArb,
     fixedSeeds: [20_261_208],
     runs: 15,
+    bases: 2,
+    states: [
+      "nullAndNamedGroups",
+      "crossGroupMove",
+      "anchorBeforeAndAfter",
+      "rekeyPreservesOrder",
+    ],
+    constructed: [
+      {
+        name: "null-and-named-groups-cross-move-anchors-and-rekey",
+        enters: [
+          "nullAndNamedGroups",
+          "crossGroupMove",
+          "anchorBeforeAndAfter",
+          "rekeyPreservesOrder",
+        ],
+        build: () => ({
+          actions: [
+            { kind: "append", group: "g1", label: "a" },
+            { kind: "append", group: "g1", label: "b" },
+            { kind: "append", group: null, label: "c" },
+            { kind: "moveFirst", idIdx: 1, targetGroup: "g1" },
+            { kind: "moveAfter", idIdx: 2, anchorIdx: 1 },
+            { kind: "moveBefore", idIdx: 0, anchorIdx: 2 },
+            { kind: "moveLast", idIdx: 1, targetGroup: null },
+            { kind: "rekey", group: "g1" },
+          ],
+        }),
+      },
+    ],
   },
   model: modelLiveOrdering,
   driver: async (history, observe) => {
@@ -1298,6 +1479,39 @@ oracleProperty<LiveOrderingHistory, LiveOrderingSnapshot>({
     }
     return pass;
   },
+  reached: (history, obs) => {
+    const pg = obs.find((o) => o.checkpoint === "pglite")?.value as
+      | LiveOrderingSnapshot
+      | undefined;
+    const sq = obs.find((o) => o.checkpoint === "sqlite3")?.value as
+      | LiveOrderingSnapshot
+      | undefined;
+    if (!(pg?.allKeysValid && sq?.allKeysValid)) return [];
+    const hit: string[] = [];
+    if (
+      (pg.groups.__null__?.length ?? 0) > 0 &&
+      ((pg.groups.g1?.length ?? 0) > 0 || (pg.groups.g2?.length ?? 0) > 0)
+    ) {
+      hit.push("nullAndNamedGroups");
+    }
+    if (
+      history.actions.some(
+        (a) => a.kind === "moveFirst" || a.kind === "moveLast"
+      )
+    ) {
+      hit.push("crossGroupMove");
+    }
+    if (
+      history.actions.some((a) => a.kind === "moveBefore") &&
+      history.actions.some((a) => a.kind === "moveAfter")
+    ) {
+      hit.push("anchorBeforeAndAfter");
+    }
+    if (history.actions.some((a) => a.kind === "rekey")) {
+      hit.push("rekeyPreservesOrder");
+    }
+    return hit;
+  },
   calibrations: [
     {
       name: "rejects out-of-order list on pglite",
@@ -1420,6 +1634,11 @@ oracleProperty<SqlHelperCase, unknown>({
   owns: ["src/ordering/between.ts", "src/ordering/append.ts"],
   histories: {
     enumerated: SQL_HELPER_CASES,
+    states: [
+      "liveSqlBetweenAllBranches",
+      "mysqlSpellingAndJitter",
+      "appendKeyAllDialects",
+    ],
   },
   label: (c) => c,
   model: expectedSqlHelper,
@@ -1769,6 +1988,27 @@ oracleProperty<SqlHelperCase, unknown>({
       if (diff) return diff;
     }
     return pass;
+  },
+  reached: (kind, obs) => {
+    if (
+      obs.some((o) => o.checkpoint === "error") ||
+      !obs.some((o) => o.checkpoint === "sqlite3") ||
+      !obs.some((o) => o.checkpoint === "pglite")
+    ) {
+      return [];
+    }
+    switch (kind) {
+      case "between-sql-live-pg-and-sqlite-all-branches":
+        return ["liveSqlBetweenAllBranches"];
+      case "between-mysql-spelling-and-equal-and-jitter":
+        return ["mysqlSpellingAndJitter"];
+      case "appendKey-all-dialects-grouping-bigint-and-sql-identity":
+        return ["appendKeyAllDialects"];
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
+    }
   },
   calibrations: [
     {

@@ -1229,6 +1229,14 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
   ],
   histories: {
     enumerated: LIFECYCLE_CASES,
+    states: [
+      "consentRefusal",
+      "resolverRenameVsDrop",
+      "resolverRejectGuard",
+      "multiTableFkCascade",
+      "tableReclaimAndPkChange",
+      "generateApplyMatchesPush",
+    ],
   },
   label: (c) => c,
   model: (c) => expectedLifecycle(c),
@@ -1667,6 +1675,35 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
       ) ?? pass
     );
   },
+  reached: (kind, obs) => {
+    const actual = obs.find((o) => o.checkpoint === "result")?.value as
+      | LifecycleExpected
+      | undefined;
+    if (!actual?.ok) return [];
+    const hit: string[] = [];
+    if (kind.endsWith("consent-refuses-unapproved-drop")) {
+      hit.push("consentRefusal");
+    }
+    if (kind.endsWith("resolver-drop-vs-rename")) {
+      hit.push("resolverRenameVsDrop");
+    }
+    if (kind.endsWith("resolver-reject-refuses-ambiguous-and-destructive")) {
+      hit.push("resolverRejectGuard");
+    }
+    if (kind.endsWith("multi-table-fk-composite-and-cascade")) {
+      hit.push("multiTableFkCascade");
+    }
+    if (
+      kind.endsWith("drop-table-and-rename-reclaim-name") ||
+      kind.endsWith("primary-key-column-change")
+    ) {
+      hit.push("tableReclaimAndPkChange");
+    }
+    if (kind.endsWith("generate-apply-matches-push")) {
+      hit.push("generateApplyMatchesPush");
+    }
+    return hit;
+  },
   calibrations: [
     {
       name: "rejects unapproved destructive drop that silently succeeded",
@@ -1891,6 +1928,46 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
     arbitrary: downAndCrashSpecArb,
     fixedSeeds: [20_261_210],
     runs: 10,
+    bases: 2,
+    states: [
+      "sqliteRoundtrip",
+      "pgliteRoundtrip",
+      "multiStepRollback",
+      "renameInChain",
+      "crashMidApplyResumed",
+    ],
+    constructed: [
+      {
+        name: "sqlite-multi-rollback-rename-and-crash",
+        enters: [
+          "sqliteRoundtrip",
+          "multiStepRollback",
+          "renameInChain",
+          "crashMidApplyResumed",
+        ],
+        build: () => ({
+          dialect: "sqlite3",
+          steps: ["addNullableNote", "renameTitle", "addIndexScore"],
+          rollbackSteps: 2,
+          crashAtStmt: 2,
+        }),
+      },
+      {
+        name: "pglite-multi-rollback-rename-and-crash",
+        enters: [
+          "pgliteRoundtrip",
+          "multiStepRollback",
+          "renameInChain",
+          "crashMidApplyResumed",
+        ],
+        build: () => ({
+          dialect: "pglite",
+          steps: ["addPriorityDefault", "renameTitle", "addNullableNote"],
+          rollbackSteps: 2,
+          crashAtStmt: 2,
+        }),
+      },
+    ],
   },
   model: () => ({
     downMatchesTargetSchema: true,
@@ -2042,6 +2119,7 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
 
     // 3. Crash-at-step-N + Resume equivalence
     let crashResumeMatchesClean = false;
+    let crashTriggered = false;
     if (spec.dialect === "sqlite3") {
       const crashDrv = new CrashOnceSQLite3Driver(spec.crashAtStmt);
       try {
@@ -2054,6 +2132,7 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
         } catch (err) {
           if (!crashDrv.crashState.crashed) throw err;
         }
+        crashTriggered = crashDrv.crashState.crashed;
         // Resume cleanly after the simulated crash
         await applyV1(endClient, storage);
         const resumedIntro = normalizeIntrospectedSnapshot(
@@ -2081,6 +2160,7 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
         } catch (err) {
           if (!crashDrv.crashState.crashed) throw err;
         }
+        crashTriggered = crashDrv.crashState.crashed;
         await applyV1(endClient, storage);
         const resumedIntro = normalizeIntrospectedSnapshot(
           await introspect(endClient)
@@ -2093,6 +2173,7 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
       }
     }
 
+    observe("crashTriggered", crashTriggered);
     observe("result", {
       ...clean,
       crashResumeMatchesClean,
@@ -2108,6 +2189,36 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
         expected
       ) ?? pass
     );
+  },
+  reached: (spec, obs) => {
+    const res = obs.find((o) => o.checkpoint === "result")?.value as
+      | DownAndCrashOutcome
+      | undefined;
+    if (
+      !(
+        res?.downMatchesTargetSchema &&
+        res.survivingRowsPreserved &&
+        res.reapplyMatchesEndSchema &&
+        res.crashResumeMatchesClean
+      )
+    ) {
+      return [];
+    }
+    const hit: string[] = [];
+    if (spec.dialect === "sqlite3") hit.push("sqliteRoundtrip");
+    if (spec.dialect === "pglite") hit.push("pgliteRoundtrip");
+    const chain = computeReversibleChain(spec.steps);
+    if (Math.min(spec.rollbackSteps, chain.length - 1) >= 2) {
+      hit.push("multiStepRollback");
+    }
+    if (spec.steps.includes("renameTitle")) {
+      hit.push("renameInChain");
+    }
+    const crashed = obs.find((o) => o.checkpoint === "crashTriggered")?.value;
+    if (crashed === true) {
+      hit.push("crashMidApplyResumed");
+    }
+    return hit;
   },
   calibrations: [
     {

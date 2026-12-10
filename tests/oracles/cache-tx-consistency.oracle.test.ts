@@ -2186,6 +2186,13 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
   owns: ["src/cache/extension.ts"],
   histories: {
     enumerated: BOUNDARY_CASES,
+    states: [
+      "configValidationRefusal",
+      "writeOrSwrGuardRefusal",
+      "directInvalidateContract",
+      "settledInvalidationWrap",
+      "namespaceAndSwrUnit",
+    ],
   },
   label: (c) => c,
   model: (c) => expectedBoundaryOutcome(c),
@@ -2549,6 +2556,55 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
       );
     }
     return pass;
+  },
+  reached: (kind, obs) => {
+    const actual = obs.find((o) => o.checkpoint === "outcome")?.value as
+      | BoundaryOutcome
+      | undefined;
+    if (!actual) return [];
+    const hit: string[] = [];
+    if (
+      (kind === "invalid-driver" ||
+        kind === "invalid-version-nan" ||
+        kind === "invalid-version-inf" ||
+        kind === "invalid-version-object" ||
+        kind === "invalid-waitUntil") &&
+      !actual.ok &&
+      actual.errorClass === "CacheConfigurationError"
+    ) {
+      hit.push("configValidationRefusal");
+    }
+    if (
+      (kind === "swr-without-config" || kind === "write-through-withCache") &&
+      !actual.ok
+    ) {
+      hit.push("writeOrSwrGuardRefusal");
+    }
+    if (
+      (kind === "invalidate-invalid-key-rethrows-viborm-error" ||
+        kind === "invalidate-backend-error-wraps-config-error" ||
+        kind === "invalidate-backend-non-error-omits-cause") &&
+      !actual.ok
+    ) {
+      hit.push("directInvalidateContract");
+    }
+    if (
+      (kind === "settled-write-backend-error-carries-meta" ||
+        kind === "settled-write-viborm-error-still-wraps" ||
+        kind === "settled-write-non-error-omits-cause") &&
+      !actual.ok &&
+      actual.metaCommitCertainty === "committed"
+    ) {
+      hit.push("settledInvalidationWrap");
+    }
+    if (
+      (kind === "namespace-isolates-cache-scopes" ||
+        kind === "swr-revalidation-unit-carries-operation-and-database") &&
+      actual.ok
+    ) {
+      hit.push("namespaceAndSwrUnit");
+    }
+    return hit;
   },
   calibrations: [
     {
