@@ -416,6 +416,9 @@ test("nightly oracles run unseeded fuzz, Docker oracles, and periodic gaps off t
   const confidence = jobs.get("oracle-confidence");
   assert(confidence.includes("needs: [oracle-gaps-audit]"));
   assert(confidence.includes("if: always() && !cancelled()"));
+  assert(
+    confidence.includes("if: needs.oracle-gaps-audit.result != 'skipped'")
+  );
   assert(confidence.includes("actions/download-artifact@"));
   assert(confidence.includes("--gaps-root oracle-gaps-artifacts"));
   assert(confidence.includes("--fail-on-unreached-state"));

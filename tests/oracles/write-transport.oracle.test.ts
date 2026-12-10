@@ -1417,8 +1417,8 @@ oracleProperty<BudgetScenario, null>({
       "multiChunkTightBudget7",
       "nestedChildInsertChunked",
       "pureBinarySearchWindowSplit",
+      "zeroPureChunkItems",
     ],
-    measured: ["zeroPureChunkItems"],
     constructed: [
       {
         name: "tight-chunking-and-binary-search-on-base",
@@ -1439,6 +1439,14 @@ oracleProperty<BudgetScenario, null>({
           nestedEntryCount: 6,
           pureChunkItemCount: 35,
           pureBindsPerItem: 3,
+        }),
+      },
+      {
+        name: "zero-pure-chunk-items-on-base",
+        enters: ["zeroPureChunkItems"],
+        build: (base) => ({
+          ...base,
+          pureChunkItemCount: 0,
         }),
       },
     ],
