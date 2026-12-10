@@ -245,3 +245,94 @@ test("every discovered oracle property across the repository declares at least o
     `Found oracle properties without declared histories.states: ${blind.join(", ")}`
   );
 });
+
+test("buildConfidenceReport flags unobserved credential-free properties, missing expected gap groups, and unowned crashed files", () => {
+  const properties = [
+    {
+      id: "viborm.cf.observed",
+      file: "tests/oracles/a.oracle.test.ts",
+      suite: "credential-free",
+      owns: ["src/a.ts"],
+      states: ["s1"],
+      measured: [],
+      probes: [],
+      constructed: [],
+      fixedCount: 0,
+      calibrationCount: 1,
+      isEnumerated: false,
+    },
+    {
+      id: "viborm.cf.silent",
+      file: "tests/oracles/b.oracle.test.ts",
+      suite: "credential-free",
+      owns: ["src/b.ts"],
+      states: ["s2"],
+      measured: [],
+      probes: [],
+      constructed: [],
+      fixedCount: 0,
+      calibrationCount: 1,
+      isEnumerated: false,
+    },
+    {
+      id: "viborm.docker.skipped",
+      file: "tests/oracles-docker/d.oracle.test.ts",
+      suite: "docker",
+      owns: ["src/d.ts"],
+      states: ["s3"],
+      measured: [],
+      probes: [],
+      constructed: [],
+      fixedCount: 0,
+      calibrationCount: 1,
+      isEnumerated: false,
+    },
+  ];
+  const reachByProperty = parseReachOutput(
+    'viborm.cf.observed fixed seed 1: generated reach {"s1":2}'
+  );
+  const gaps = summarizeOracleGaps([
+    {
+      group: "present-group",
+      results: [{ source: "src/unowned.ts", outcome: "crashed" }],
+    },
+    {
+      group: "empty-group",
+      results: [],
+    },
+  ]);
+
+  const fullReport = buildConfidenceReport({
+    properties,
+    reachByProperty,
+    gaps,
+    expectCredentialFreeReach: true,
+    expectedGapGroups: ["present-group", "empty-group", "missing-group"],
+  });
+
+  assert.deepEqual(fullReport.signals.unobservedCredentialFreeProperties, [
+    "viborm.cf.silent",
+  ]);
+  assert.deepEqual(fullReport.signals.missingGapGroups, [
+    "empty-group",
+    "missing-group",
+  ]);
+  assert.deepEqual(fullReport.signals.crashedGapFiles, [
+    { file: "src/unowned.ts", crashed: 1 },
+  ]);
+
+  const md = renderMarkdownReport(fullReport);
+  assert.ok(md.includes("Credential-free properties missing `reach` output"));
+  assert.ok(md.includes("`viborm.cf.silent`"));
+  assert.ok(md.includes("Missing expected `oracle-gaps` groups"));
+  assert.ok(md.includes("`missing-group`"));
+
+  // Scoped --only run only expects reach from the targeted file.
+  const scopedReport = buildConfidenceReport({
+    properties,
+    reachByProperty,
+    expectCredentialFreeReach: true,
+    onlyFiles: ["tests/oracles/a.oracle.test.ts"],
+  });
+  assert.deepEqual(scopedReport.signals.unobservedCredentialFreeProperties, []);
+});

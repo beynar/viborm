@@ -71,6 +71,7 @@ class ConfigurablePGliteDriver extends PGliteDriver {
 class ConfigurableBatchPGliteDriver extends BatchOnlyPGliteDriver {
   declare readonly maxBindParametersPerStatement: number | undefined;
   readonly #stripIndex: boolean;
+  #lastFailedIndex: number | undefined;
 
   constructor(
     options: ConstructorParameters<typeof BatchOnlyPGliteDriver>[0] & {
@@ -89,12 +90,15 @@ class ConfigurableBatchPGliteDriver extends BatchOnlyPGliteDriver {
   override async _executeBatch<T = Record<string, unknown>>(
     ...args: Parameters<BatchOnlyPGliteDriver["_executeBatch"]>
   ): Promise<QueryResult<T>[]> {
+    this.#lastFailedIndex = undefined;
     try {
       return (await super._executeBatch(...args)) as QueryResult<T>[];
     } catch (err) {
-      if (this.#stripIndex && err instanceof NestedWriteAssertionError) {
+      if (err instanceof NestedWriteAssertionError) {
         const meta = { ...err.meta };
-        meta.statementIndex = undefined;
+        meta.statementIndex = this.#stripIndex
+          ? undefined
+          : (meta.statementIndex ?? this.#lastFailedIndex);
         throw new NestedWriteAssertionError(err.message, {
           cause: err,
           meta,
@@ -102,6 +106,37 @@ class ConfigurableBatchPGliteDriver extends BatchOnlyPGliteDriver {
       }
       throw err;
     }
+  }
+
+  protected override async executeBatch<T>(
+    client: Parameters<BatchOnlyPGliteDriver["executeBatch"]>[0],
+    queries: BatchQuery[]
+  ): Promise<QueryResult<T>[]> {
+    return this.transaction(client, async (tx) => {
+      const results: QueryResult<T>[] = [];
+      for (const [statementIndex, query] of queries.entries()) {
+        try {
+          const result = isVerbatimBatchQuery(query)
+            ? await this.executeRaw<T>(
+                tx,
+                query.sql,
+                query.params,
+                query.context
+              )
+            : await this.execute<T>(
+                tx,
+                query.sql,
+                query.params ?? [],
+                query.context
+              );
+          results.push(result);
+        } catch (err) {
+          this.#lastFailedIndex = statementIndex;
+          throw err;
+        }
+      }
+      return results;
+    });
   }
 }
 
@@ -130,6 +165,7 @@ class BatchOnlySQLite3Driver extends SQLite3Driver {
   override readonly supportsBatch = true;
   declare readonly maxBindParametersPerStatement: number | undefined;
   readonly #stripIndex: boolean;
+  #lastFailedIndex: number | undefined;
 
   constructor(
     options: ConstructorParameters<typeof SQLite3Driver>[0] & {
@@ -151,16 +187,21 @@ class BatchOnlySQLite3Driver extends SQLite3Driver {
   ): Promise<QueryResult<T>[]> {
     return this.transaction(client, async (tx) => {
       const results: QueryResult<T>[] = [];
-      for (const query of queries) {
-        const result = isVerbatimBatchQuery(query)
-          ? await this.executeRaw<T>(tx, query.sql, query.params)
-          : await this.execute<T>(
-              tx,
-              query.sql,
-              query.params ?? [],
-              query.context
-            );
-        results.push(result);
+      for (const [statementIndex, query] of queries.entries()) {
+        try {
+          const result = isVerbatimBatchQuery(query)
+            ? await this.executeRaw<T>(tx, query.sql, query.params)
+            : await this.execute<T>(
+                tx,
+                query.sql,
+                query.params ?? [],
+                query.context
+              );
+          results.push(result);
+        } catch (err) {
+          this.#lastFailedIndex = statementIndex;
+          throw err;
+        }
       }
       return results;
     });
@@ -169,12 +210,15 @@ class BatchOnlySQLite3Driver extends SQLite3Driver {
   override async _executeBatch<T = Record<string, unknown>>(
     ...args: Parameters<SQLite3Driver["_executeBatch"]>
   ): Promise<QueryResult<T>[]> {
+    this.#lastFailedIndex = undefined;
     try {
       return (await super._executeBatch(...args)) as QueryResult<T>[];
     } catch (err) {
-      if (this.#stripIndex && err instanceof NestedWriteAssertionError) {
+      if (err instanceof NestedWriteAssertionError) {
         const meta = { ...err.meta };
-        meta.statementIndex = undefined;
+        meta.statementIndex = this.#stripIndex
+          ? undefined
+          : (meta.statementIndex ?? this.#lastFailedIndex);
         throw new NestedWriteAssertionError(err.message, {
           cause: err,
           meta,
@@ -518,6 +562,12 @@ type TransportCmd =
   | {
       readonly kind: "deleteGuard";
       readonly id: string;
+    }
+  | {
+      readonly kind: "arrayBatchCreateUpdatePost";
+      readonly authorId: string;
+      readonly email: string;
+      readonly postId: string;
     };
 
 const authorIdArb = fc.constantFrom("a1", "a2", "a3", "a4", "a5");
@@ -615,6 +665,12 @@ const transportCmdArb: fc.Arbitrary<TransportCmd> = fc.oneof(
   fc.record({
     kind: fc.constant("deleteGuard" as const),
     id: guardIdArb,
+  }),
+  fc.record({
+    kind: fc.constant("arrayBatchCreateUpdatePost" as const),
+    authorId: createAuthorIdArb,
+    email: createEmailArb,
+    postId: postIdArb,
   })
 );
 
@@ -870,6 +926,29 @@ async function executeTransportStep(
         where: { id: cmd.id },
         select: { id: true, authorId: true },
       });
+    case "arrayBatchCreateUpdatePost":
+      return client.$transaction([
+        client.author.create({
+          data: { id: cmd.authorId, email: cmd.email, name: "BatchNew" },
+          select: { id: true },
+        }),
+        client.author.update({
+          where: { id: cmd.authorId },
+          data: {
+            name: "BatchUpdated",
+            tags: { connect: [{ id: "t1" }] },
+          },
+          select: { id: true, name: true },
+        }),
+        client.post.update({
+          where: { id: cmd.postId },
+          data: {
+            title: "BatchPostUpdated",
+            author: { connect: { id: "a1" } },
+          },
+          select: { id: true, title: true },
+        }),
+      ]);
     default: {
       const _never: never = cmd;
       throw new Error(String(_never));
@@ -970,6 +1049,7 @@ oracleProperty<readonly TransportCmd[], null>({
   },
   owns: [
     "src/query-engine/raptor3/write/send.ts",
+    "src/query-engine/batch-error-attribution.ts",
     "src/query-engine/raptor3/shared/sql-operation-context.ts",
     "src/drivers/driver-batch-preparation.ts",
     "src/drivers/driver-batch-query-kind.ts",
@@ -994,9 +1074,22 @@ oracleProperty<readonly TransportCmd[], null>({
       "restrictFkRefused",
       "nestedMultiModelWriteSucceeded",
       "m2mJunctionWriteSucceeded",
+      "arrayBatchPostRollbackAttribution",
     ],
     measured: ["rootNotFoundRefused", "duplicateKeyRefused"],
     constructed: [
+      {
+        name: "array-batch-create-update-missing-post-attribution",
+        enters: ["arrayBatchPostRollbackAttribution"],
+        build: () => [
+          {
+            kind: "arrayBatchCreateUpdatePost",
+            authorId: "a3",
+            email: "a3@ex.test",
+            postId: "p6",
+          },
+        ],
+      },
       {
         name: "nested-notfound-and-restrict-attribution-on-base",
         enters: ["nestedAssertionErrorAttributed", "restrictFkRefused"],
@@ -1077,13 +1170,21 @@ oracleProperty<readonly TransportCmd[], null>({
         } else if (step.errorClass === "UniqueConstraintError") {
           observe("reach", "duplicateKeyRefused");
         }
+        if (
+          cmd.kind === "arrayBatchCreateUpdatePost" &&
+          !step.ok &&
+          step.errorClass === "NestedWriteAssertionError" &&
+          out.pgBatch.steps[i]?.blamedModel === "post"
+        ) {
+          observe("reach", "arrayBatchPostRollbackAttribution");
+        }
       }
       observe("traces", out);
     } catch (err) {
       observe("error", err instanceof Error ? err.message : String(err));
     }
   },
-  check: (_commands, observations) => {
+  check: (commands, observations) => {
     const errObs = observations.find((o) => o.checkpoint === "error");
     if (errObs !== undefined) {
       return violation(
@@ -1102,11 +1203,11 @@ oracleProperty<readonly TransportCmd[], null>({
         "dialogue === batch-only === batch-only-no-index"
       );
     }
+    // Indexed batches must match interactive dialogue step-for-step, including
+    // exact blamed models on array-batch assertion failures.
     for (const [label, actual, reference] of [
       ["pgBatch vs pgDialogue", out.pgBatch, out.pgDialogue],
-      ["pgBatchNoIdx vs pgDialogue", out.pgBatchNoIdx, out.pgDialogue],
       ["sqBatch vs sqDialogue", out.sqBatch, out.sqDialogue],
-      ["sqBatchNoIdx vs sqDialogue", out.sqBatchNoIdx, out.sqDialogue],
     ] as const) {
       const diff = differs(
         label,
@@ -1115,6 +1216,46 @@ oracleProperty<readonly TransportCmd[], null>({
         reference
       );
       if (diff) return diff;
+    }
+    // Unindexed batches (D1 / neon-http, no statementIndex) must match dialogue
+    // identically except on multi-operation array batches whose guards follow an
+    // earlier write and disagree: there, post-rollback probing must NEVER blame
+    // an innocent guard (such as `author` satisfied by an earlier create) and
+    // must keep the failure as an unattributed `NestedWriteAssertionError`.
+    for (const [label, actual, reference] of [
+      ["pgBatchNoIdx vs pgDialogue", out.pgBatchNoIdx, out.pgDialogue],
+      ["sqBatchNoIdx vs sqDialogue", out.sqBatchNoIdx, out.sqDialogue],
+    ] as const) {
+      const stateDiff = differs(
+        `${label}.finalState`,
+        "dialogue === batch-only === batch-only-no-index",
+        actual.finalState,
+        reference.finalState
+      );
+      if (stateDiff) return stateDiff;
+      for (let i = 0; i < commands.length; i++) {
+        const cmd = commands[i]!;
+        const act = actual.steps[i]!;
+        const ref = reference.steps[i]!;
+        if (
+          cmd.kind === "arrayBatchCreateUpdatePost" &&
+          !ref.ok &&
+          (ref.errorClass === "NotFoundError" ||
+            ref.errorClass === "NestedWriteError") &&
+          !act.ok &&
+          act.errorClass === "NestedWriteAssertionError" &&
+          act.blamedModel === undefined
+        ) {
+          continue;
+        }
+        const stepDiff = differs(
+          `${label}.steps[${i}]`,
+          "dialogue === batch-only === batch-only-no-index",
+          act,
+          ref
+        );
+        if (stepDiff) return stepDiff;
+      }
     }
     // Cross-dialect final state & success/failure parity
     const crossState = differs(
