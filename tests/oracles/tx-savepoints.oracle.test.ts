@@ -23,12 +23,14 @@ import {
   withinTurns,
 } from "@tanstack/oracles";
 import {
+  CONSTRUCTED_NESTED_TX_TREES,
   execNestedTxSteps,
   FIXED_NESTED_TX_TREES,
   type LedgerTxHandle,
   modelNestedTxTree,
   type NestedTxHistory,
   nestedTxHistoryArb,
+  reachNestedTxTree,
 } from "@tests/fixtures/nested-tx-tree";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import { afterAll, beforeAll } from "vitest";
@@ -184,12 +186,62 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
     limits:
       "In-process providers only (SQLite3, LibSQL, PGlite); network/connection-drop indeterminate commits are outside credential-free scope.",
   },
-  owns: ["src/drivers/savepoint-queue.ts"],
+  owns: [
+    "src/drivers/savepoint-queue.ts",
+    "src/drivers/driver-transaction-base.ts",
+    "src/extensions/coordination.ts",
+  ],
   histories: {
     fixed: FIXED_NESTED_TX_TREES,
     arbitrary: nestedTxHistoryArb,
     fixedSeeds: [20_261_208],
     runs: 12,
+    states: [
+      "rootCommittedWithWrites",
+      "rootRolledBack",
+      "caughtNestedSavepointRollback",
+      "concurrentSiblingsSerialized",
+      "sqlDuplicateRollback",
+    ],
+    constructed: [
+      {
+        name: "caught-inner-sql-duplicate-preserves-outer",
+        enters: [
+          "rootCommittedWithWrites",
+          "caughtNestedSavepointRollback",
+          "sqlDuplicateRollback",
+        ],
+        bases: 2,
+        build: CONSTRUCTED_NESTED_TX_TREES[0]!.build,
+      },
+      {
+        name: "uncaught-root-rollback-drops-writes",
+        enters: ["rootRolledBack"],
+        bases: 2,
+        build: CONSTRUCTED_NESTED_TX_TREES[1]!.build,
+      },
+      {
+        name: "concurrent-siblings-serialized-with-caught-abort",
+        enters: ["rootCommittedWithWrites", "concurrentSiblingsSerialized"],
+        bases: 2,
+        build: CONSTRUCTED_NESTED_TX_TREES[2]!.build,
+      },
+    ],
+  },
+  reached: (history, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | NestedTxObserved
+      | undefined;
+    return reachNestedTxTree(
+      history,
+      pg
+        ? {
+            rows: pg.rows,
+            settledCount: pg.settledKeys.length,
+            rootThrew: pg.rootThrew,
+          }
+        : undefined
+    );
   },
   model: (history) => {
     const snap = modelNestedTxTree(history);
@@ -364,9 +416,52 @@ oracleProperty<TxLifecycleCase, unknown>({
     limits:
       "Single-connection in-process providers (SQLite3, LibSQL, PGlite); multi-connection pool contention is out of scope.",
   },
-  owns: ["src/drivers/savepoint-queue.ts"],
+  owns: [
+    "src/drivers/savepoint-queue.ts",
+    "src/drivers/driver.ts",
+    "src/drivers/driver-transaction-base.ts",
+    "src/drivers/transaction-lifecycle-error.ts",
+  ],
   histories: {
     enumerated: TX_LIFECYCLE_CASES,
+    states: [
+      "rootTxSerialized",
+      "nestedArrayBatchRolledBack",
+      "staleTxRefused",
+      "abortedRootTxRolledBack",
+    ],
+  },
+  reached: (kind, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!pg) return [];
+    if (
+      kind === "concurrent-root-transactions-serialize-cleanly" &&
+      pg.maxActiveRootTx === 1
+    ) {
+      return ["rootTxSerialized"];
+    }
+    if (
+      kind === "nested-array-batch-inside-callback-commit-and-rollback" &&
+      pg.innerBatchFailed === true
+    ) {
+      return ["nestedArrayBatchRolledBack"];
+    }
+    if (
+      kind === "stale-tx-handle-after-callback-completes-is-refused" &&
+      pg.staleRejected === true
+    ) {
+      return ["staleTxRefused"];
+    }
+    if (
+      kind === "caught-root-sql-error-marks-tx-aborted-and-rolls-back" &&
+      pg.followUpRejected === true &&
+      pg.txRejected === true
+    ) {
+      return ["abortedRootTxRolledBack"];
+    }
+    return [];
   },
   label: (c) => c,
   model: expectedLifecycleCase,
@@ -635,6 +730,59 @@ oracleProperty<UnclockedQueueCase, unknown>({
   owns: ["src/drivers/savepoint-queue.ts"],
   histories: {
     enumerated: UNCLOCKED_QUEUE_CASES,
+    states: [
+      "syncIdleRunAndDeferredEnqueue",
+      "fifoBusyLifecycle",
+      "syncThrowRecovery",
+      "asyncRejectRecovery",
+      "multiWaveReset",
+      "interleavedNoOverlap",
+    ],
+  },
+  reached: (kind, trace) => {
+    const val = trace.find((o) => o.checkpoint === "result")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!val) return [];
+    if (
+      kind === "idle-run-starts-synchronously-while-enqueue-defers" &&
+      val.runStartedSync === true &&
+      val.enqueueStartedSync === false
+    ) {
+      return ["syncIdleRunAndDeferredEnqueue"];
+    }
+    if (
+      kind === "fifo-serialization-and-busy-lifecycle" &&
+      val.busyDuringRun === true &&
+      val.busyDuringQueued === true
+    ) {
+      return ["fifoBusyLifecycle"];
+    }
+    if (
+      kind === "sync-throw-in-run-releases-queue-and-runs-next" &&
+      val.secondResult === "after-sync-throw"
+    ) {
+      return ["syncThrowRecovery"];
+    }
+    if (
+      kind === "async-reject-in-run-and-enqueue-does-not-block-successor" &&
+      val.r3 === "ok:third"
+    ) {
+      return ["asyncRejectRecovery"];
+    }
+    if (
+      kind === "multi-wave-reuse-resets-queue-and-head" &&
+      val.idleBetween === false
+    ) {
+      return ["multiWaveReset"];
+    }
+    if (
+      kind === "concurrent-schedule-interleaving-never-overlaps" &&
+      val.maxActive === 1
+    ) {
+      return ["interleavedNoOverlap"];
+    }
+    return [];
   },
   label: (c) => c,
   model: expectedUnclockedQueueCase,
@@ -922,6 +1070,27 @@ oracleProperty<WaitBoundCase, unknown>({
   owns: ["src/drivers/savepoint-queue.ts"],
   histories: {
     enumerated: WAIT_BOUND_CASES,
+    states: ["waitBoundAbandoned", "waitBoundStartedInTime"],
+  },
+  reached: (kind, trace) => {
+    const val = trace.find((o) => o.checkpoint === "result")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!val) return [];
+    if (
+      kind === "wait-bound-timeout-abandons-queued-job-without-calling-fn" &&
+      val.abandonedFnCalled === false &&
+      val.successorResult === "still-ran"
+    ) {
+      return ["waitBoundAbandoned"];
+    }
+    if (
+      kind === "wait-bound-started-in-time-clears-timer-and-succeeds" &&
+      val.result === "finished-after-bound-once-started"
+    ) {
+      return ["waitBoundStartedInTime"];
+    }
+    return [];
   },
   label: (c) => c,
   model: (kind) =>
@@ -1167,9 +1336,72 @@ oracleProperty<ArrayBatchCase, unknown>({
     limits:
       "Classified survivors on src/extensions/array-admission.ts (all equivalent at the public $transaction([...]) boundary or owned by unit contract tests/contracts/public-client/extensions/array-admission.core.test.ts): L54 `stageArray` `registration === undefined` -> `false` (allocation optimization skipping executeRegisteredQuery on un-registered reads); L71 `query.catch(ignore)` -> `;` (suppresses detached rejection warning on unread trailing members); L114 `remaining === 0` (`executeArrayTransaction` short-circuits empty arrays before calling `admitArray`; unit-tested directly); L119/L159 `!failures.includes`/`!reported.includes` (equivalent through `combineArrayFailures` deduplication; unit-tested directly); L136 `readCommitCertainty` (only differs on indeterminate `may-have-committed` network failures outside in-process providers); L140-141 synchronous `start()` throw (unreachable via async `executePreparedQuery`; unit-tested directly); L150 `await Promise.resolve()` -> `await undefined` (equivalent single-microtask turn under ECMAScript Await semantics).",
   },
-  owns: ["src/extensions/array-admission.ts"],
+  owns: [
+    "src/extensions/array-admission.ts",
+    "src/extensions/settled.ts",
+    "src/extensions/watch-part.ts",
+  ],
   histories: {
     enumerated: ARRAY_BATCH_CASES,
+    states: [
+      "emptyBatchShortCircuit",
+      "plainBatchRollbackAtomicity",
+      "watchOnlyStageArray",
+      "aroundAdmitArrayCommitted",
+      "aroundRefusalZeroDriverEffects",
+      "aroundDoubleRunOrSameTurnAbort",
+    ],
+  },
+  reached: (kind, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!pg) return [];
+    if (kind === "empty-batch-returns-empty-array" && Array.isArray(pg.res)) {
+      return ["emptyBatchShortCircuit"];
+    }
+    if (
+      kind === "plain-batch-commit-and-mid-batch-rollback-atomicity" &&
+      pg.rollbackFailed === true
+    ) {
+      return ["plainBatchRollbackAtomicity"];
+    }
+    if (
+      kind ===
+        "watch-only-stageArray-mixed-reads-writes-commit-and-rollback" &&
+      pg.commitSettledCount === 2 &&
+      pg.rollbackSettledCount === 0
+    ) {
+      return ["watchOnlyStageArray"];
+    }
+    if (
+      kind === "around-admitArray-mixed-intercepted-and-unintercepted-commit" &&
+      Array.isArray(pg.settledCertainties) &&
+      pg.settledCertainties.length === 2
+    ) {
+      return ["aroundAdmitArrayCommitted"];
+    }
+    if (
+      (kind ===
+        "around-async-refusal-stops-batch-before-any-driver-statement" &&
+        pg.driverStatements === 0) ||
+      (kind ===
+        "around-multi-member-refusal-reports-first-and-zero-driver-statements" &&
+        pg.distinctDriverStatements === 0 &&
+        pg.sharedDriverStatements === 0)
+    ) {
+      return ["aroundRefusalZeroDriverEffects"];
+    }
+    if (
+      (kind === "around-double-run-refused-before-any-driver-statement" ||
+        kind ===
+          "around-same-turn-reject-after-run-aborts-before-driver-statement") &&
+      pg.refused === true &&
+      pg.driverStatements === 0
+    ) {
+      return ["aroundDoubleRunOrSameTurnAbort"];
+    }
+    return [];
   },
   label: (c) => c,
   model: expectedArrayBatchOutcome,

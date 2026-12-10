@@ -18,12 +18,14 @@ import { type OnEvent, on } from "@src/on";
 import { softDelete } from "@src/soft-delete";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import {
+  CONSTRUCTED_NESTED_TX_TREES,
   execNestedTxSteps,
   FIXED_NESTED_TX_TREES,
   type LedgerTxHandle,
   modelNestedTxTree,
   type NestedTxHistory,
   nestedTxHistoryArb,
+  reachNestedTxTree,
 } from "@tests/fixtures/nested-tx-tree";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import { afterAll, beforeAll } from "vitest";
@@ -171,12 +173,58 @@ oracleProperty<NestedTxHistory, OnTxObserved>({
     limits:
       "In-process providers only (SQLite3, PGlite); network `may-have-committed` outcomes are outside credential-free scope.",
   },
-  owns: ["src/on/index.ts"],
+  owns: ["src/on/index.ts", "src/extensions/written.ts"],
   histories: {
     fixed: FIXED_NESTED_TX_TREES,
     arbitrary: nestedTxHistoryArb,
     fixedSeeds: [20_261_208],
     runs: 12,
+    states: [
+      "rootCommittedWithWrites",
+      "rootRolledBack",
+      "caughtNestedSavepointRollback",
+      "concurrentSiblingsSerialized",
+      "sqlDuplicateRollback",
+    ],
+    constructed: [
+      {
+        name: "caught-inner-sql-duplicate-preserves-outer",
+        enters: [
+          "rootCommittedWithWrites",
+          "caughtNestedSavepointRollback",
+          "sqlDuplicateRollback",
+        ],
+        bases: 2,
+        build: CONSTRUCTED_NESTED_TX_TREES[0]!.build,
+      },
+      {
+        name: "uncaught-root-rollback-drops-writes",
+        enters: ["rootRolledBack"],
+        bases: 2,
+        build: CONSTRUCTED_NESTED_TX_TREES[1]!.build,
+      },
+      {
+        name: "concurrent-siblings-serialized-with-caught-abort",
+        enters: ["rootCommittedWithWrites", "concurrentSiblingsSerialized"],
+        bases: 2,
+        build: CONSTRUCTED_NESTED_TX_TREES[2]!.build,
+      },
+    ],
+  },
+  reached: (history, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | OnTxObserved
+      | undefined;
+    return reachNestedTxTree(
+      history,
+      pg
+        ? {
+            rows: pg.rows,
+            settledCount: pg.hooks.length,
+            rootThrew: pg.rootThrew,
+          }
+        : undefined
+    );
   },
   model: (history) => {
     const snap = modelNestedTxTree(history);
@@ -437,9 +485,65 @@ oracleProperty<OnFeatureCase, unknown>({
     limits:
       "Classified equivalent/optimization/out-of-scope mutants in src/on/index.ts (141/157 killed, 0 crashed, 0 setup-error, 0 nondeterministic): L208-212 early-return skip (`M38/M43/M47`: allocation optimization avoiding `detached(c.args)`/`watch`/`settled` when `watch.wants` already returns false); L233 `each.nested && ...` -> `||` (`M57`: only differs on self-referential nested write of the exact same model and kind as the root call); L290-291/L311 `reached` WeakMap memoization (`M91/M93/M95/M107`: pure performance cache); L306-308 `junction?.model` walk (`M102/M104`: M:N junctions do not emit delegate watch events directly and `$through` is refused when observed); L338 `refuse()` `meta: { extension: NAME }` (`M140/M141`: redacted by default sanitizeErrorMetadata); L344 `AFTER['may-have-committed']` (`M143`: network uncertainty outside in-process providers); L353 `cause` in `new QueryError(...)` (`M145`: immediately overwritten by L364 `Object.defineProperty`); L366-367 omitting `configurable`/`writable` (`M153/M155`: equivalent because Error.cause already has `{ configurable: true, writable: true }`).",
   },
-  owns: ["src/on/index.ts"],
+  owns: ["src/on/index.ts", "src/extensions/written.ts"],
   histories: {
     enumerated: ON_FEATURE_CASES,
+    states: [
+      "allWriteOpsAndSoftDelete",
+      "nestedAndPolymorphicGrouped",
+      "detachedPayloadIsolated",
+      "hookErrorContained",
+      "cacheFreshReadInHook",
+      "invalidConfigRefused",
+    ],
+  },
+  reached: (kind, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!pg) return [];
+    if (
+      kind === "all-write-operations-softdelete-and-unhooked-skip" &&
+      pg.softDeleteTriggeredUpdateHook === true &&
+      pg.unhookedEventsCount === 0
+    ) {
+      return ["allWriteOpsAndSoftDelete"];
+    }
+    if (
+      kind === "nested-writes-transitive-junction-polymorphic-and-grouping" &&
+      pg.junctionReachedTag === true &&
+      pg.polymorphicReachedAuthor === true
+    ) {
+      return ["nestedAndPolymorphicGrouped"];
+    }
+    if (
+      kind === "detached-copy-isolation-and-multiple-on-extensions" &&
+      pg.rowsFrozen === true &&
+      pg.hook2SawCleanDateIso === "2026-06-15T12:00:00.000Z"
+    ) {
+      return ["detachedPayloadIsolated"];
+    }
+    if (
+      kind === "error-containment-onError-fallback-and-non-error-throw" &&
+      pg.writeSucceededDespiteError === true &&
+      pg.secondHookStillRan === true
+    ) {
+      return ["hookErrorContained"];
+    }
+    if (
+      kind === "cache-composition-fresh-read-inside-hook" &&
+      pg.cacheBeforeOnSawFresh === 99 &&
+      pg.onBeforeCacheSawFresh === 100
+    ) {
+      return ["cacheFreshReadInHook"];
+    }
+    if (
+      kind === "config-refusals-and-empty-on" &&
+      pg.emptyOnAcceptedAndWorks === true
+    ) {
+      return ["invalidConfigRefused"];
+    }
+    return [];
   },
   label: (c) => c,
   model: expectedOnFeature,

@@ -549,6 +549,9 @@ oracleProperty<AggHistory, unknown>({
   owns: [
     "src/query-engine/raptor3/shared/sql-queries.ts",
     "src/query-engine/raptor3/shared/query.ts",
+    "src/query-engine/raptor3/shared/decimal.ts",
+    "src/query-engine/raptor3/shared/terms.ts",
+    "src/query-engine/raptor3/commands/index.ts",
   ],
   histories: {
     fixed: [
@@ -636,6 +639,140 @@ oracleProperty<AggHistory, unknown>({
     arbitrary: aggHistoryArb,
     fixedSeeds: [20_261_208],
     runs: 24,
+    states: [
+      "nullCategoryGroup",
+      "havingFiltersGroups",
+      "decimalAggregateNonNull",
+      "emptyFilteredAggregate",
+      "pagedGroupBy",
+    ],
+    constructed: [
+      {
+        name: "null-category-decimal-having",
+        enters: [
+          "nullCategoryGroup",
+          "havingFiltersGroups",
+          "decimalAggregateNonNull",
+        ],
+        bases: 2,
+        build: (base) => ({
+          rows: [
+            ...base.rows
+              .slice(0, 7)
+              .map((r) =>
+                r.category === null && r.qty !== null && r.qty < 0
+                  ? { ...r, qty: 0 }
+                  : r
+              ),
+            {
+              category: null,
+              active: true,
+              qty: 10,
+              score: 1.25,
+              amountCents: 12_345,
+              label: "apple",
+              dayOffset: 1,
+            },
+            {
+              category: "alpha",
+              active: true,
+              qty: 5,
+              score: 3.5,
+              amountCents: -250,
+              label: "Éclair",
+              dayOffset: 2,
+            },
+            {
+              category: "beta",
+              active: false,
+              qty: -10,
+              score: 0,
+              amountCents: 0,
+              label: null,
+              dayOffset: null,
+            },
+          ],
+          filterMode: "all",
+          groupMode: "byCategoryHavingSumQtyGt0",
+        }),
+      },
+      {
+        name: "empty-filtered-aggregate",
+        enters: ["emptyFilteredAggregate"],
+        bases: 2,
+        build: (base) => ({
+          ...base,
+          filterMode: "emptyMatch",
+        }),
+      },
+      {
+        name: "paged-group-by-active",
+        enters: ["pagedGroupBy"],
+        bases: 2,
+        build: (base) => ({
+          rows: [
+            ...base.rows.slice(0, 8),
+            {
+              category: "alpha",
+              active: false,
+              qty: 1,
+              score: 0,
+              amountCents: 100,
+              label: "apple",
+              dayOffset: 0,
+            },
+            {
+              category: "beta",
+              active: true,
+              qty: 2,
+              score: 1.25,
+              amountCents: 200,
+              label: "banana",
+              dayOffset: 1,
+            },
+          ],
+          filterMode: "all",
+          groupMode: "byActivePaged",
+        }),
+      },
+    ],
+  },
+  reached: (history, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | {
+          readonly agg?: {
+            readonly countAll?: number;
+            readonly sumAmount?: string | null;
+          };
+          readonly groups?: ReadonlyArray<{
+            readonly category?: string | null;
+          }>;
+        }
+      | undefined;
+    if (!pg?.agg || !Array.isArray(pg.groups)) return [];
+    const out: string[] = [];
+    if (
+      pg.groups.some((g) => "category" in g && g.category === null)
+    ) {
+      out.push("nullCategoryGroup");
+    }
+    if (
+      (history.groupMode === "byCategoryHavingCountGte2" ||
+        history.groupMode === "byCategoryHavingSumQtyGt0") &&
+      pg.groups.length > 0
+    ) {
+      out.push("havingFiltersGroups");
+    }
+    if (pg.agg.sumAmount !== null && pg.agg.sumAmount !== undefined) {
+      out.push("decimalAggregateNonNull");
+    }
+    if (pg.agg.countAll === 0 && pg.groups.length === 0) {
+      out.push("emptyFilteredAggregate");
+    }
+    if (history.groupMode === "byActivePaged" && pg.groups.length > 0) {
+      out.push("pagedGroupBy");
+    }
+    return out;
   },
   model: computePureAggSummary,
   driver: async (history, observe) => {
@@ -1298,6 +1435,9 @@ oracleProperty<AdvancedQuerySpec, unknown>({
   owns: [
     "src/query-engine/raptor3/shared/sql-queries.ts",
     "src/query-engine/raptor3/shared/query.ts",
+    "src/query-engine/raptor3/shared/decimal.ts",
+    "src/query-engine/raptor3/shared/terms.ts",
+    "src/query-engine/raptor3/commands/index.ts",
   ],
   histories: {
     fixed: [
@@ -1365,6 +1505,95 @@ oracleProperty<AdvancedQuerySpec, unknown>({
     arbitrary: advancedQueryArb,
     fixedSeeds: [20_261_208],
     runs: 28,
+    states: [
+      "forwardCursorWalk",
+      "backwardCursorWalk",
+      "distinctSkipWithoutTake",
+      "deepRelationalQuantifier",
+      "jsonPathAndArrayFilter",
+    ],
+    constructed: [
+      {
+        name: "forward-cursor-walk",
+        enters: ["forwardCursorWalk"],
+        bases: 2,
+        build: (base) => ({
+          kind: "cursorWalk",
+          direction: base.kind === "cursorWalk" ? base.direction : "desc",
+          nulls: base.kind === "cursorWalk" ? base.nulls : "first",
+          pageSize: 2,
+          backward: false,
+          extraSkip: 0,
+        }),
+      },
+      {
+        name: "backward-cursor-walk",
+        enters: ["backwardCursorWalk"],
+        bases: 2,
+        build: (base) => ({
+          kind: "cursorWalk",
+          direction: base.kind === "cursorWalk" ? base.direction : "asc",
+          nulls: base.kind === "cursorWalk" ? base.nulls : "last",
+          pageSize: 2,
+          backward: true,
+          extraSkip: 0,
+        }),
+      },
+      {
+        name: "distinct-skip-without-take",
+        enters: ["distinctSkipWithoutTake"],
+        bases: 2,
+        build: (base) => ({
+          kind: "distinctWindow",
+          by: base.kind === "distinctWindow" ? base.by : "category_active",
+          qtyDir: base.kind === "distinctWindow" ? base.qtyDir : "desc",
+          skip: 2,
+          take: null,
+        }),
+      },
+      {
+        name: "deep-relational-quantifier",
+        enters: ["deepRelationalQuantifier"],
+        bases: 2,
+        build: () => ({
+          kind: "deepRelationalAndJson",
+          probe: "dept-every-entry-every-urgent-note",
+        }),
+      },
+      {
+        name: "json-path-and-array-filter",
+        enters: ["jsonPathAndArrayFilter"],
+        bases: 2,
+        build: () => ({
+          kind: "deepRelationalAndJson",
+          probe: "json-string-and-array-filters",
+        }),
+      },
+    ],
+  },
+  reached: (spec, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value;
+    if (pg === undefined) return [];
+    if (spec.kind === "cursorWalk") {
+      return [spec.backward ? "backwardCursorWalk" : "forwardCursorWalk"];
+    }
+    if (
+      spec.kind === "distinctWindow" &&
+      spec.skip > 0 &&
+      spec.take === null
+    ) {
+      return ["distinctSkipWithoutTake"];
+    }
+    if (spec.kind === "deepRelationalAndJson") {
+      if (
+        spec.probe === "json-string-and-array-filters" ||
+        spec.probe === "combined-and-or-not-relational-and-json"
+      ) {
+        return ["jsonPathAndArrayFilter"];
+      }
+      return ["deepRelationalQuantifier"];
+    }
+    return [];
   },
   model: expectedAdvancedQuery,
   driver: async (spec, observe) => {
@@ -1678,6 +1907,9 @@ oracleProperty<NestedPageSpec, NestedPageResult>({
   owns: [
     "src/query-engine/raptor3/shared/sql-queries.ts",
     "src/query-engine/raptor3/shared/query.ts",
+    "src/query-engine/raptor3/shared/decimal.ts",
+    "src/query-engine/raptor3/shared/terms.ts",
+    "src/query-engine/raptor3/commands/index.ts",
   ],
   histories: {
     fixed: [
@@ -1721,6 +1953,60 @@ oracleProperty<NestedPageSpec, NestedPageResult>({
     arbitrary: nestedPageSpecArb,
     fixedSeeds: [20_261_211],
     runs: 30,
+    states: [
+      "positiveTakeWithSkip",
+      "negativeTakeWithCursor",
+      "distinctPerParent",
+      "nullsFirstDesc",
+    ],
+    constructed: [
+      {
+        name: "negative-take-cursor-nulls-first",
+        enters: ["negativeTakeWithCursor", "nullsFirstDesc"],
+        bases: 2,
+        build: (base) => ({
+          ...base,
+          qtyDir: "desc",
+          nulls: "first",
+          take: -2,
+          skip: 1,
+          cursorId: "ne3",
+          distinct: null,
+        }),
+      },
+      {
+        name: "positive-take-skip-distinct",
+        enters: ["positiveTakeWithSkip", "distinctPerParent"],
+        bases: 2,
+        build: (base) => ({
+          ...base,
+          take: 2,
+          skip: 1,
+          cursorId: null,
+          distinct: "category",
+        }),
+      },
+    ],
+  },
+  reached: (spec, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | NestedPageResult
+      | undefined;
+    if (!pg || pg.parents.length === 0) return [];
+    const out: string[] = [];
+    if (spec.take !== null && spec.take > 0 && spec.skip > 0) {
+      out.push("positiveTakeWithSkip");
+    }
+    if (spec.take !== null && spec.take < 0 && spec.cursorId !== null) {
+      out.push("negativeTakeWithCursor");
+    }
+    if (spec.distinct !== null) {
+      out.push("distinctPerParent");
+    }
+    if (spec.qtyDir === "desc" && spec.nulls === "first") {
+      out.push("nullsFirstDesc");
+    }
+    return out;
   },
   model: expectedNestedPage,
   driver: async (spec, observe) => {
