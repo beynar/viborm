@@ -196,6 +196,7 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
     arbitrary: nestedTxHistoryArb,
     fixedSeeds: [20_261_208],
     runs: 12,
+    bases: 2,
     states: [
       "rootCommittedWithWrites",
       "rootRolledBack",
@@ -211,19 +212,16 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
           "caughtNestedSavepointRollback",
           "sqlDuplicateRollback",
         ],
-        bases: 2,
         build: CONSTRUCTED_NESTED_TX_TREES[0]!.build,
       },
       {
         name: "uncaught-root-rollback-drops-writes",
         enters: ["rootRolledBack"],
-        bases: 2,
         build: CONSTRUCTED_NESTED_TX_TREES[1]!.build,
       },
       {
         name: "concurrent-siblings-serialized-with-caught-abort",
         enters: ["rootCommittedWithWrites", "concurrentSiblingsSerialized"],
-        bases: 2,
         build: CONSTRUCTED_NESTED_TX_TREES[2]!.build,
       },
     ],
@@ -420,7 +418,10 @@ oracleProperty<TxLifecycleCase, unknown>({
     "src/drivers/savepoint-queue.ts",
     "src/drivers/driver.ts",
     "src/drivers/driver-transaction-base.ts",
-    "src/drivers/transaction-lifecycle-error.ts",
+    "src/drivers/libsql/index.ts",
+    "src/drivers/error-mapping.ts",
+    "src/drivers/driver-instrumentation.ts",
+    "src/drivers/shared/transactions.ts",
   ],
   histories: {
     enumerated: TX_LIFECYCLE_CASES,
@@ -1367,8 +1368,7 @@ oracleProperty<ArrayBatchCase, unknown>({
       return ["plainBatchRollbackAtomicity"];
     }
     if (
-      kind ===
-        "watch-only-stageArray-mixed-reads-writes-commit-and-rollback" &&
+      kind === "watch-only-stageArray-mixed-reads-writes-commit-and-rollback" &&
       pg.commitSettledCount === 2 &&
       pg.rollbackSettledCount === 0
     ) {

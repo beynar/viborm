@@ -639,6 +639,7 @@ oracleProperty<AggHistory, unknown>({
     arbitrary: aggHistoryArb,
     fixedSeeds: [20_261_208],
     runs: 24,
+    bases: 2,
     states: [
       "nullCategoryGroup",
       "havingFiltersGroups",
@@ -654,7 +655,6 @@ oracleProperty<AggHistory, unknown>({
           "havingFiltersGroups",
           "decimalAggregateNonNull",
         ],
-        bases: 2,
         build: (base) => ({
           rows: [
             ...base.rows
@@ -699,7 +699,6 @@ oracleProperty<AggHistory, unknown>({
       {
         name: "empty-filtered-aggregate",
         enters: ["emptyFilteredAggregate"],
-        bases: 2,
         build: (base) => ({
           ...base,
           filterMode: "emptyMatch",
@@ -708,7 +707,6 @@ oracleProperty<AggHistory, unknown>({
       {
         name: "paged-group-by-active",
         enters: ["pagedGroupBy"],
-        bases: 2,
         build: (base) => ({
           rows: [
             ...base.rows.slice(0, 8),
@@ -749,11 +747,9 @@ oracleProperty<AggHistory, unknown>({
           }>;
         }
       | undefined;
-    if (!pg?.agg || !Array.isArray(pg.groups)) return [];
+    if (!(pg?.agg && Array.isArray(pg.groups))) return [];
     const out: string[] = [];
-    if (
-      pg.groups.some((g) => "category" in g && g.category === null)
-    ) {
+    if (pg.groups.some((g) => "category" in g && g.category === null)) {
       out.push("nullCategoryGroup");
     }
     if (
@@ -1505,6 +1501,7 @@ oracleProperty<AdvancedQuerySpec, unknown>({
     arbitrary: advancedQueryArb,
     fixedSeeds: [20_261_208],
     runs: 28,
+    bases: 2,
     states: [
       "forwardCursorWalk",
       "backwardCursorWalk",
@@ -1516,7 +1513,6 @@ oracleProperty<AdvancedQuerySpec, unknown>({
       {
         name: "forward-cursor-walk",
         enters: ["forwardCursorWalk"],
-        bases: 2,
         build: (base) => ({
           kind: "cursorWalk",
           direction: base.kind === "cursorWalk" ? base.direction : "desc",
@@ -1529,7 +1525,6 @@ oracleProperty<AdvancedQuerySpec, unknown>({
       {
         name: "backward-cursor-walk",
         enters: ["backwardCursorWalk"],
-        bases: 2,
         build: (base) => ({
           kind: "cursorWalk",
           direction: base.kind === "cursorWalk" ? base.direction : "asc",
@@ -1542,7 +1537,6 @@ oracleProperty<AdvancedQuerySpec, unknown>({
       {
         name: "distinct-skip-without-take",
         enters: ["distinctSkipWithoutTake"],
-        bases: 2,
         build: (base) => ({
           kind: "distinctWindow",
           by: base.kind === "distinctWindow" ? base.by : "category_active",
@@ -1554,7 +1548,6 @@ oracleProperty<AdvancedQuerySpec, unknown>({
       {
         name: "deep-relational-quantifier",
         enters: ["deepRelationalQuantifier"],
-        bases: 2,
         build: () => ({
           kind: "deepRelationalAndJson",
           probe: "dept-every-entry-every-urgent-note",
@@ -1563,7 +1556,6 @@ oracleProperty<AdvancedQuerySpec, unknown>({
       {
         name: "json-path-and-array-filter",
         enters: ["jsonPathAndArrayFilter"],
-        bases: 2,
         build: () => ({
           kind: "deepRelationalAndJson",
           probe: "json-string-and-array-filters",
@@ -1577,11 +1569,7 @@ oracleProperty<AdvancedQuerySpec, unknown>({
     if (spec.kind === "cursorWalk") {
       return [spec.backward ? "backwardCursorWalk" : "forwardCursorWalk"];
     }
-    if (
-      spec.kind === "distinctWindow" &&
-      spec.skip > 0 &&
-      spec.take === null
-    ) {
+    if (spec.kind === "distinctWindow" && spec.skip > 0 && spec.take === null) {
       return ["distinctSkipWithoutTake"];
     }
     if (spec.kind === "deepRelationalAndJson") {
@@ -1953,6 +1941,7 @@ oracleProperty<NestedPageSpec, NestedPageResult>({
     arbitrary: nestedPageSpecArb,
     fixedSeeds: [20_261_211],
     runs: 30,
+    bases: 2,
     states: [
       "positiveTakeWithSkip",
       "negativeTakeWithCursor",
@@ -1963,7 +1952,6 @@ oracleProperty<NestedPageSpec, NestedPageResult>({
       {
         name: "negative-take-cursor-nulls-first",
         enters: ["negativeTakeWithCursor", "nullsFirstDesc"],
-        bases: 2,
         build: (base) => ({
           ...base,
           qtyDir: "desc",
@@ -1977,7 +1965,6 @@ oracleProperty<NestedPageSpec, NestedPageResult>({
       {
         name: "positive-take-skip-distinct",
         enters: ["positiveTakeWithSkip", "distinctPerParent"],
-        bases: 2,
         build: (base) => ({
           ...base,
           take: 2,

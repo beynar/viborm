@@ -909,6 +909,7 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
     "src/migrations/drivers/sql.ts",
     "src/migrations/view.ts",
     "src/query-engine/raptor3/kept-view.ts",
+    "src/query-engine/raptor3/view-body.ts",
   ],
   histories: {
     fixed: [

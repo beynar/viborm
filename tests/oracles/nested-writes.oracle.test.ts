@@ -1415,9 +1415,14 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
       "Error classes are compared as boolean accept/refuse parity against the relational model rather than raw SQL message strings.",
   },
   owns: [
+    "src/query-engine/raptor3/write/index.ts",
     "src/query-engine/raptor3/write/store.ts",
     "src/query-engine/raptor3/write/verbs.ts",
     "src/query-engine/raptor3/write/statements.ts",
+    "src/query-engine/raptor3/shared/identifier.ts",
+    "src/query-engine/raptor3/shared/parse-boundary.ts",
+    "src/query-engine/raptor3/shared/schema.ts",
+    "src/query-engine/raptor3/shared/storage.ts",
   ],
   histories: {
     fixed: [

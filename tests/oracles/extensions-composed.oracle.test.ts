@@ -4,10 +4,20 @@ import { createClient } from "@client/client";
 import { defaultOmit } from "@client/default-omit-extension";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
+import { accepts, args, bound } from "@extensions/args";
+import { around, call } from "@extensions/call";
+import { defaults, omitted } from "@extensions/defaults";
+import { extension } from "@extensions/extension";
+import { fields } from "@extensions/fields";
+import { methods, modelMethods } from "@extensions/methods-part";
+import { reads, target } from "@extensions/on";
+import { unit } from "@extensions/unit";
+import { parameters, statement, text } from "@extensions/unit-words";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
+import { sql } from "@sql";
 import { on } from "@src/on";
 import { ordering, orderingKey } from "@src/ordering";
 import { permissions } from "@src/permissions";
@@ -1272,6 +1282,21 @@ oracleProperty<readonly ComposedCmd[], null>({
     "src/cache/extension.ts",
     "src/on/index.ts",
     "src/query-engine/find-unique-batch.ts",
+    "src/query-engine/raptor3/shared/insert-value.ts",
+    "src/query-engine/raptor3/shared/rows-of.ts",
+    "src/extensions/chain.ts",
+    "src/extensions/extension.ts",
+    "src/extensions/arguments.ts",
+    "src/extensions/args.ts",
+    "src/extensions/call.ts",
+    "src/extensions/defaults.ts",
+    "src/extensions/kept.ts",
+    "src/extensions/order.ts",
+    "src/extensions/rule.ts",
+    "src/extensions/judge.ts",
+    "src/extensions/produced.ts",
+    "src/extensions/admission.ts",
+    "src/extensions/entries.ts",
   ],
   histories: {
     fixed: [
@@ -1508,4 +1533,530 @@ test("viborm.extensions.composed-stack-invariants: every command kind succeeds i
       `kind=${kind} success rate ${ok}/${total} < 20%`
     ).toBeGreaterThanOrEqual(0.2);
   }
+});
+
+// =============================================================================
+// Extension Primitives & Chain Contracts Oracle
+// =============================================================================
+
+type ExtensionPrimitiveCase =
+  | "fields-computed-needs-and-projection"
+  | "unit-observation-and-statement-rewrite"
+  | "methods-modelMethods-and-bound-args"
+  | "around-inner-nesting-and-call-patch-refusals"
+  | "chain-duplicate-and-unknown-model-refusals";
+
+const EXTENSION_PRIMITIVE_CASES: readonly ExtensionPrimitiveCase[] = [
+  "fields-computed-needs-and-projection",
+  "unit-observation-and-statement-rewrite",
+  "methods-modelMethods-and-bound-args",
+  "around-inner-nesting-and-call-patch-refusals",
+  "chain-duplicate-and-unknown-model-refusals",
+];
+
+function expectedExtensionPrimitive(kind: ExtensionPrimitiveCase): unknown {
+  switch (kind) {
+    case "fields-computed-needs-and-projection":
+      return {
+        defaultSummary: "Hello[sec-1]",
+        defaultHasSecret: false,
+        selectOnlySummary: { id: "ep1", summary: "Hello[sec-1]" },
+        selectHasNoLeakedNeeds: true,
+      };
+    case "unit-observation-and-statement-rewrite":
+      return {
+        sawOperationUnit: true,
+        sawStatementUnit: true,
+        sawRewrittenMarker: true,
+        sawParamSnapshot: true,
+        returnedTitle: "Rewritten",
+      };
+    case "methods-modelMethods-and-bound-args":
+      return {
+        clientMethodOk: "pong",
+        modelMethodCount: 1,
+        boundViaMethodOk: "bound-tag",
+        directBoundArgRefused: true,
+      };
+    case "around-inner-nesting-and-call-patch-refusals":
+      return {
+        order: ["outer:before", "inner:before", "inner:after", "outer:after"],
+        patchedTitle: "Patched!",
+        shapeKeyPatchRefused: true,
+        argKeyPatchRefused: true,
+      };
+    case "chain-duplicate-and-unknown-model-refusals":
+      return {
+        duplicateExtNameRefused: true,
+        duplicateArgNameRefused: true,
+        unknownModelDefaultsRefused: true,
+      };
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
+}
+
+oracleProperty<ExtensionPrimitiveCase, unknown>({
+  id: "viborm.extensions.primitives-and-chain-contracts",
+  law: {
+    statement:
+      "Core extension primitives (`fields`, `unit` observation & `{ rewrites: true }`, `methods`/`modelMethods`, `bound` args via `$bind`, `around` `{ inner: true }` ordering, `call` `c.set` shape/arg refusals, and chain/defaults admission refusals) behave identically on PGlite and SQLite3.",
+    authority:
+      "AGENTS.md Rule 6 — extension chain, parts, fields, units, statement rewrites, methods, and argument admission",
+    limits:
+      "Covers credential-free PGlite and SQLite3 clients over the shared composed-extensions schema.",
+  },
+  owns: [
+    "src/extensions/fields.ts",
+    "src/extensions/result.ts",
+    "src/extensions/observation.ts",
+    "src/extensions/statement.ts",
+    "src/extensions/unit.ts",
+    "src/extensions/unit-words.ts",
+    "src/extensions/methods.ts",
+    "src/extensions/methods-part.ts",
+    "src/extensions/chain.ts",
+    "src/extensions/arguments.ts",
+    "src/extensions/call.ts",
+  ],
+  histories: {
+    enumerated: EXTENSION_PRIMITIVE_CASES,
+    states: [
+      "computedFieldsProjectedCleanly",
+      "unitObservedAndRewritten",
+      "methodsAndBoundArgsEnforced",
+      "aroundInnerOrderedAndPatchGuarded",
+      "chainAdmissionRefusalsEnforced",
+    ],
+  },
+  reached: (kind, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!pg) return [];
+    if (
+      kind === "fields-computed-needs-and-projection" &&
+      pg.defaultSummary === "Hello[sec-1]" &&
+      pg.selectHasNoLeakedNeeds === true
+    ) {
+      return ["computedFieldsProjectedCleanly"];
+    }
+    if (
+      kind === "unit-observation-and-statement-rewrite" &&
+      pg.sawOperationUnit === true &&
+      pg.sawRewrittenMarker === true
+    ) {
+      return ["unitObservedAndRewritten"];
+    }
+    if (
+      kind === "methods-modelMethods-and-bound-args" &&
+      pg.boundViaMethodOk === "bound-tag" &&
+      pg.directBoundArgRefused === true
+    ) {
+      return ["methodsAndBoundArgsEnforced"];
+    }
+    if (
+      kind === "around-inner-nesting-and-call-patch-refusals" &&
+      pg.shapeKeyPatchRefused === true &&
+      pg.argKeyPatchRefused === true
+    ) {
+      return ["aroundInnerOrderedAndPatchGuarded"];
+    }
+    if (
+      kind === "chain-duplicate-and-unknown-model-refusals" &&
+      pg.duplicateExtNameRefused === true &&
+      pg.duplicateArgNameRefused === true
+    ) {
+      return ["chainAdmissionRefusalsEnforced"];
+    }
+    return [];
+  },
+  label: (c) => c,
+  model: expectedExtensionPrimitive,
+  driver: async (kind, observe) => {
+    try {
+      const { pgBase, sqBase } = await ensureComposedEnv();
+      for (const [label, base] of [
+        ["pglite", pgBase],
+        ["sqlite3", sqBase],
+      ] as const) {
+        await base.post.deleteMany();
+        await base.organization.upsert({
+          where: { id: "a" },
+          create: { id: "a" },
+          update: {},
+        });
+        if (kind === "fields-computed-needs-and-projection") {
+          const ext = base.$extends(
+            extension(
+              "ext-fields-omit",
+              defaults({ post: { fields: { secret: omitted } } }),
+              fields({
+                post: {
+                  summary: {
+                    needs: { ownerId: true, secret: true },
+                    compute: (r) => `${r.ownerId}[${r.secret}]`,
+                  },
+                },
+              })
+            )
+          );
+          await base.post.create({
+            data: {
+              id: "ep1",
+              tenantId: "a",
+              ownerId: "Hello",
+              published: true,
+              score: 10,
+              secret: "sec-1",
+              editorRole: "editor",
+              rank: "11",
+              deletedAt: null,
+            },
+          });
+          const full = (await ext.post.findUnique({
+            where: { id: "ep1" },
+          })) as unknown as Record<string, unknown>;
+          const narrow = (await ext.post.findUnique({
+            where: { id: "ep1" },
+            select: { id: true, summary: true },
+          })) as unknown as Record<string, unknown>;
+          observe(label, {
+            defaultSummary: full.summary,
+            defaultHasSecret: "secret" in full,
+            selectOnlySummary: { id: narrow.id, summary: narrow.summary },
+            selectHasNoLeakedNeeds: !(
+              "ownerId" in narrow || "secret" in narrow
+            ),
+          });
+          continue;
+        }
+
+        if (kind === "unit-observation-and-statement-rewrite") {
+          let sawOperationUnit = false;
+          let sawStatementUnit = false;
+          let sawRewrittenMarker = false;
+          let sawParamSnapshot = false;
+          const ext = base
+            .$extends(
+              extension(
+                "ext-rw",
+                unit(
+                  (u, next) => next(sql`${statement(u)} /* oracle-rw */`),
+                  undefined,
+                  { rewrites: true }
+                )
+              )
+            )
+            .$extends(
+              extension(
+                "ext-obs",
+                unit(
+                  async (u, next) => {
+                    if (u.kind === "operation") sawOperationUnit = true;
+                    if (u.kind === "statement") {
+                      sawStatementUnit = true;
+                      const sqlText = text(u) ?? "";
+                      if (sqlText.includes("/* oracle-rw */")) {
+                        sawRewrittenMarker = true;
+                      }
+                      const params = parameters(u);
+                      if (Array.isArray(params) && params.includes("ep2")) {
+                        sawParamSnapshot = true;
+                      }
+                    }
+                    return next();
+                  },
+                  ["operation", "statement"]
+                )
+              )
+            );
+          await base.post.create({
+            data: {
+              id: "ep2",
+              tenantId: "a",
+              ownerId: "Rewritten",
+              published: true,
+              score: 20,
+              secret: "s",
+              editorRole: "editor",
+              rank: "11",
+              deletedAt: null,
+            },
+          });
+          const row = await ext.post.findUnique({ where: { id: "ep2" } });
+          observe(label, {
+            sawOperationUnit,
+            sawStatementUnit,
+            sawRewrittenMarker,
+            sawParamSnapshot,
+            returnedTitle: row?.ownerId ?? null,
+          });
+          continue;
+        }
+
+        if (kind === "methods-modelMethods-and-bound-args") {
+          let capturedTag: unknown = null;
+          const ext = base.$extends(
+            extension(
+              "ext-methods-bound",
+              args({ tag: bound(v.string()) }),
+              call((c) => {
+                if (c.values.tag !== undefined) capturedTag = c.values.tag;
+              }, target(reads)),
+              methods((scope) => ({
+                $ping: () => "pong",
+                $withTag: (t: string) => scope.$bind({ tag: t }),
+              })),
+              modelMethods((scope) => ({
+                post: {
+                  async countMine() {
+                    const rows = await scope.post.findMany();
+                    return rows.length;
+                  },
+                },
+              }))
+            )
+          );
+          await base.post.create({
+            data: {
+              id: "ep3",
+              tenantId: "a",
+              ownerId: "Bound",
+              published: true,
+              score: 30,
+              secret: "s",
+              editorRole: "editor",
+              rank: "11",
+              deletedAt: null,
+            },
+          });
+          const clientMethodOk = ext.$ping();
+          const boundClient = ext.$withTag("bound-tag") as typeof ext;
+          const modelMethodCount = await boundClient.post.countMine();
+          let directBoundArgRefused = false;
+          try {
+            await (
+              ext.post.findMany as unknown as (a: unknown) => Promise<unknown>
+            )({ tag: "forged" });
+          } catch {
+            directBoundArgRefused = true;
+          }
+          observe(label, {
+            clientMethodOk,
+            modelMethodCount,
+            boundViaMethodOk: capturedTag,
+            directBoundArgRefused,
+          });
+          continue;
+        }
+
+        if (kind === "around-inner-nesting-and-call-patch-refusals") {
+          const order: string[] = [];
+          const ext = base
+            .$extends(
+              extension(
+                "ext-inner-first",
+                around(
+                  () => async (run) => {
+                    order.push("inner:before");
+                    const res = await run();
+                    order.push("inner:after");
+                    return res;
+                  },
+                  target(reads),
+                  { inner: true }
+                )
+              )
+            )
+            .$extends(
+              extension(
+                "ext-outer-second",
+                around(
+                  () => async (run) => {
+                    order.push("outer:before");
+                    const res = await run();
+                    order.push("outer:after");
+                    return res;
+                  },
+                  target(reads)
+                )
+              )
+            )
+            .$extends(
+              extension(
+                "ext-patch",
+                args({ marker: accepts(v.string()) }),
+                call((c) => {
+                  if (c.operation === "create") {
+                    c.set({
+                      data: {
+                        ...(c.args.data as Record<string, unknown>),
+                        ownerId: "Patched!",
+                      },
+                    });
+                  }
+                })
+              )
+            );
+          const created = await ext.post.create({
+            data: {
+              id: "ep4",
+              tenantId: "a",
+              ownerId: "Raw",
+              published: true,
+              score: 40,
+              secret: "s",
+              editorRole: "editor",
+              rank: "11",
+              deletedAt: null,
+            },
+          });
+          await ext.post.findUnique({ where: { id: "ep4" } });
+
+          let shapeKeyPatchRefused = false;
+          try {
+            const badShape = base.$extends(
+              extension(
+                "ext-bad-shape",
+                call((c) => {
+                  c.set({ select: { id: true } } as never);
+                }, target(reads))
+              )
+            );
+            await badShape.post.findMany();
+          } catch {
+            shapeKeyPatchRefused = true;
+          }
+
+          let argKeyPatchRefused = false;
+          try {
+            const badArg = base.$extends(
+              extension(
+                "ext-bad-arg",
+                args({ tag: accepts(v.string()) }),
+                call((c) => {
+                  c.set({ tag: "hijack" });
+                }, target(reads))
+              )
+            );
+            await badArg.post.findMany();
+          } catch {
+            argKeyPatchRefused = true;
+          }
+
+          observe(label, {
+            order,
+            patchedTitle: created.ownerId,
+            shapeKeyPatchRefused,
+            argKeyPatchRefused,
+          });
+          continue;
+        }
+
+        // chain-duplicate-and-unknown-model-refusals
+        let duplicateExtNameRefused = false;
+        try {
+          base
+            .$extends(
+              extension(
+                "dup-name",
+                call(() => undefined)
+              )
+            )
+            .$extends(
+              extension(
+                "dup-name",
+                call(() => undefined)
+              )
+            );
+        } catch {
+          duplicateExtNameRefused = true;
+        }
+
+        let duplicateArgNameRefused = false;
+        try {
+          base
+            .$extends(extension("a1", args({ shared: accepts(v.string()) })))
+            .$extends(extension("a2", args({ shared: accepts(v.string()) })));
+        } catch {
+          duplicateArgNameRefused = true;
+        }
+
+        let unknownModelDefaultsRefused = false;
+        try {
+          base.$extends(
+            extension(
+              "bad-model",
+              defaults({
+                nope: { fields: { x: omitted } },
+              } as never)
+            )
+          );
+        } catch {
+          unknownModelDefaultsRefused = true;
+        }
+
+        observe(label, {
+          duplicateExtNameRefused,
+          duplicateArgNameRefused,
+          unknownModelDefaultsRefused,
+        });
+      }
+    } catch (error) {
+      observe(
+        "error",
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+      );
+    }
+  },
+  check: (_kind, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `extension primitives oracle failed: ${String(err)}`,
+        "extension primitives match contract"
+      );
+    }
+    for (const label of ["pglite", "sqlite3"] as const) {
+      const actual = observations.find((o) => o.checkpoint === label)?.value;
+      const diff = differs(
+        label,
+        `${label} extension primitives match contract`,
+        actual,
+        expected
+      );
+      if (diff) return diff;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "rejects wrong around { inner: true } execution order",
+      law: "pglite extension primitives match contract",
+      history: { enumerated: "around-inner-nesting-and-call-patch-refusals" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "pglite"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as Record<string, unknown>),
+                  order: [
+                    "inner:before",
+                    "outer:before",
+                    "outer:after",
+                    "inner:after",
+                  ],
+                },
+              }
+            : o
+        ),
+    },
+  ],
 });

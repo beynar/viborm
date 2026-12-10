@@ -547,7 +547,6 @@ export function reachNestedTxTree(
 export const CONSTRUCTED_NESTED_TX_TREES: readonly {
   readonly name: string;
   readonly enters: readonly NestedTxState[];
-  readonly bases: number;
   readonly build: (base: NestedTxHistory) => NestedTxHistory;
 }[] = [
   {
@@ -557,7 +556,6 @@ export const CONSTRUCTED_NESTED_TX_TREES: readonly {
       "caughtNestedSavepointRollback",
       "sqlDuplicateRollback",
     ],
-    bases: 2,
     build: (base) => {
       const amt = firstAmountOf(base, 10);
       return {
@@ -580,7 +578,6 @@ export const CONSTRUCTED_NESTED_TX_TREES: readonly {
   {
     name: "uncaught-root-rollback-drops-writes",
     enters: ["rootRolledBack"],
-    bases: 2,
     build: (base) => {
       const amt = firstAmountOf(base, 42);
       return {
@@ -602,7 +599,6 @@ export const CONSTRUCTED_NESTED_TX_TREES: readonly {
   {
     name: "concurrent-siblings-serialized-with-caught-abort",
     enters: ["rootCommittedWithWrites", "concurrentSiblingsSerialized"],
-    bases: 2,
     build: (base) => {
       const amt = firstAmountOf(base, 15);
       return {

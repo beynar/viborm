@@ -367,6 +367,7 @@ oracleProperty<GeneratedSchemaSpec, RoundtripReport>({
     arbitrary: schemaSpecArb,
     fixedSeeds: [20_261_208],
     runs: 8,
+    bases: 2,
     states: [
       "compositePkAndFkRoundtripped",
       "pgEnumAndJunctionRoundtripped",
@@ -383,7 +384,6 @@ oracleProperty<GeneratedSchemaSpec, RoundtripReport>({
           "uniqueAndCompositeIndexRoundtripped",
           "setNullFkRoundtripped",
         ],
-        bases: 2,
         build: (base) => ({
           ...base,
           compositeParentPk: true,
@@ -397,7 +397,6 @@ oracleProperty<GeneratedSchemaSpec, RoundtripReport>({
       {
         name: "simple-pk-cascade-fk",
         enters: ["cascadeOrRestrictFkRoundtripped"],
-        bases: 2,
         build: (base) => ({
           ...base,
           compositeParentPk: false,

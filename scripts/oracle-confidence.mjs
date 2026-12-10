@@ -847,13 +847,15 @@ async function runOraclesWithV8Coverage(ownedFiles, oracleFiles, onlyFiles) {
   }
 }
 
+const ORACLE_GAPS_PREFIX_RE = /^oracle-gaps-/;
+
 export function collectGapsDirsFromRoot(gapsRoot) {
-  if (!gapsRoot || !existsSync(gapsRoot)) return [];
+  if (!(gapsRoot && existsSync(gapsRoot))) return [];
   const dirs = [];
   for (const entry of readdirSync(gapsRoot, { withFileTypes: true })) {
     if (entry.isDirectory()) {
       dirs.push({
-        group: entry.name.replace(/^oracle-gaps-/, ""),
+        group: entry.name.replace(ORACLE_GAPS_PREFIX_RE, ""),
         dir: join(gapsRoot, entry.name),
       });
     }

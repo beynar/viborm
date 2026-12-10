@@ -1488,6 +1488,7 @@ oracleProperty<ReadQueryInput, unknown>({
     arbitrary: readQueryArb,
     fixedSeeds: [20_261_208],
     runs: 24,
+    bases: 2,
     states: [
       "threeLevelTreeWithAccess",
       "relationalWhereNoLeak",
@@ -1499,7 +1500,6 @@ oracleProperty<ReadQueryInput, unknown>({
       {
         name: "member-3level-tree-and-access",
         enters: ["threeLevelTreeWithAccess"],
-        bases: 2,
         build: (base) => ({
           ...base,
           actorIdx: 3,
@@ -1510,7 +1510,6 @@ oracleProperty<ReadQueryInput, unknown>({
       {
         name: "guest-relational-where-probe",
         enters: ["relationalWhereNoLeak"],
-        bases: 2,
         build: (base) => ({
           ...base,
           actorIdx: 4,
@@ -1521,7 +1520,6 @@ oracleProperty<ReadQueryInput, unknown>({
       {
         name: "manager-transitive-scope-modes",
         enters: ["transitiveScopeAndModes"],
-        bases: 2,
         build: (base) => ({
           ...base,
           actorIdx: 1,
@@ -1532,7 +1530,6 @@ oracleProperty<ReadQueryInput, unknown>({
       {
         name: "low-clearance-gated-fields",
         enters: ["gatedFieldRefusedOrFiltered"],
-        bases: 2,
         build: (base) => ({
           ...base,
           actorIdx: 2,
@@ -1543,7 +1540,6 @@ oracleProperty<ReadQueryInput, unknown>({
       {
         name: "empty-scopes-blocks-admin",
         enters: ["emptyScopeDeniesAll"],
-        bases: 2,
         build: (base) => ({
           ...base,
           actorIdx: 0,
@@ -2897,6 +2893,7 @@ oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
     arbitrary: rbacWriteHistoryArb,
     fixedSeeds: [20_261_209],
     runs: 25,
+    bases: 2,
     states: [
       "createAllowed",
       "createRefusedByGate",
@@ -2916,7 +2913,6 @@ oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
           "updateAllowed",
           "accessProbed",
         ],
-        bases: 2,
         build: (base) => [
           FIXED_WRITE_GATE_HISTORY[0]!,
           FIXED_WRITE_GATE_HISTORY[1]!,
@@ -2929,7 +2925,6 @@ oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
       {
         name: "updateMany-and-delete-gates",
         enters: ["updateManyScoped", "deleteAllowedAndRefused"],
-        bases: 2,
         build: (base) => [
           FIXED_WRITE_GATE_HISTORY[5]!,
           FIXED_WRITE_GATE_HISTORY[6]!,

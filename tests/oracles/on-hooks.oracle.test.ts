@@ -179,6 +179,7 @@ oracleProperty<NestedTxHistory, OnTxObserved>({
     arbitrary: nestedTxHistoryArb,
     fixedSeeds: [20_261_208],
     runs: 12,
+    bases: 2,
     states: [
       "rootCommittedWithWrites",
       "rootRolledBack",
@@ -194,19 +195,16 @@ oracleProperty<NestedTxHistory, OnTxObserved>({
           "caughtNestedSavepointRollback",
           "sqlDuplicateRollback",
         ],
-        bases: 2,
         build: CONSTRUCTED_NESTED_TX_TREES[0]!.build,
       },
       {
         name: "uncaught-root-rollback-drops-writes",
         enters: ["rootRolledBack"],
-        bases: 2,
         build: CONSTRUCTED_NESTED_TX_TREES[1]!.build,
       },
       {
         name: "concurrent-siblings-serialized-with-caught-abort",
         enters: ["rootCommittedWithWrites", "concurrentSiblingsSerialized"],
-        bases: 2,
         build: CONSTRUCTED_NESTED_TX_TREES[2]!.build,
       },
     ],
