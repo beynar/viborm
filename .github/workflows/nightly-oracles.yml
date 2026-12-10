@@ -58,6 +58,7 @@ jobs:
       matrix:
         oracle:
           - cache-tx-consistency
+          - extensions-composed
           - migrations-pull-roundtrip
           - migrations-stateful
           - nested-writes
