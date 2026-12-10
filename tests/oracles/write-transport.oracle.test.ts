@@ -43,7 +43,7 @@ import { afterAll, expect, test } from "vitest";
 // =============================================================================
 
 class ConfigurablePGliteDriver extends PGliteDriver {
-  override readonly maxBindParametersPerStatement: number | undefined;
+  declare readonly maxBindParametersPerStatement: number | undefined;
 
   constructor(
     options: ConstructorParameters<typeof PGliteDriver>[0] & {
@@ -59,7 +59,7 @@ class ConfigurablePGliteDriver extends PGliteDriver {
 }
 
 class ConfigurableBatchPGliteDriver extends BatchOnlyPGliteDriver {
-  override readonly maxBindParametersPerStatement: number | undefined;
+  declare readonly maxBindParametersPerStatement: number | undefined;
   readonly #stripIndex: boolean;
 
   constructor(
@@ -96,7 +96,7 @@ class ConfigurableBatchPGliteDriver extends BatchOnlyPGliteDriver {
 }
 
 class ConfigurableSQLite3Driver extends SQLite3Driver {
-  override readonly maxBindParametersPerStatement: number | undefined;
+  declare readonly maxBindParametersPerStatement: number | undefined;
 
   constructor(
     options: ConstructorParameters<typeof SQLite3Driver>[0] & {
@@ -118,7 +118,7 @@ class ConfigurableSQLite3Driver extends SQLite3Driver {
 class BatchOnlySQLite3Driver extends SQLite3Driver {
   override readonly supportsTransactions = false;
   override readonly supportsBatch = true;
-  override readonly maxBindParametersPerStatement: number | undefined;
+  declare readonly maxBindParametersPerStatement: number | undefined;
   readonly #stripIndex: boolean;
 
   constructor(
@@ -143,7 +143,7 @@ class BatchOnlySQLite3Driver extends SQLite3Driver {
       const results: QueryResult<T>[] = [];
       for (const query of queries) {
         const result = isVerbatimBatchQuery(query)
-          ? await this.executeRaw<T>(tx, query.sql, query.params, query.context)
+          ? await this.executeRaw<T>(tx, query.sql, query.params)
           : await this.execute<T>(
               tx,
               query.sql,
@@ -324,9 +324,8 @@ function ensureTxEnvs(): Promise<TransportEnvs> {
       const mkSq = async (mode: "dialogue" | "batch" | "batchNoIdx") => {
         const driver =
           mode === "dialogue"
-            ? new SQLite3Driver({ database: ":memory:" })
+            ? new SQLite3Driver()
             : new BatchOnlySQLite3Driver({
-                database: ":memory:",
                 stripStatementIndex: mode === "batchNoIdx",
               });
         const client = createClient({ schema: txSchema, driver });
@@ -389,11 +388,9 @@ function ensureBudgetEnvs(): Promise<BudgetEnvs> {
       const mkSq = async (limit: number | undefined, batch: boolean) => {
         const driver = batch
           ? new BatchOnlySQLite3Driver({
-              database: ":memory:",
               maxBindParametersPerStatement: limit,
             })
           : new ConfigurableSQLite3Driver({
-              database: ":memory:",
               maxBindParametersPerStatement: limit,
             });
         const client = createClient({ schema: budgetSchema, driver });
@@ -1047,7 +1044,6 @@ oracleProperty<readonly TransportCmd[], null>({
         }),
     },
   ],
-  determinism: true,
 });
 
 // =============================================================================
@@ -1406,7 +1402,6 @@ oracleProperty<BudgetScenario, null>({
         }),
     },
   ],
-  determinism: true,
 });
 
 // =============================================================================

@@ -784,6 +784,10 @@ async function resetAndSeedClient(client: NwClient): Promise<void> {
 }
 
 async function readDbSnapshot(client: NwClient): Promise<DbSnapshot> {
+  const notesTable =
+    client.$driver.dialect === "postgresql"
+      ? sql.raw(`"${nwPgNamespace}"."nw_notes"`)
+      : sql.raw('"nw_notes"');
   const [
     orgsRaw,
     personsRaw,
@@ -815,9 +819,7 @@ async function readDbSnapshot(client: NwClient): Promise<DbSnapshot> {
       text: string;
       target_type: string | null;
       target_id: string | null;
-    }>(
-      sql`SELECT "id", "text", "target_type", "target_id" FROM ${client.$driver.adapter.identifiers.table("nw_notes")}`
-    ),
+    }>(sql`SELECT "id", "text", "target_type", "target_id" FROM ${notesTable}`),
   ]);
 
   const orgTags: { orgId: string; tagId: string }[] = [];
@@ -1197,6 +1199,7 @@ async function runLiveHistory(
 // Environment bootstrap (lazy, reused across runs)
 // =============================================================================
 
+let nwPgNamespace = "";
 let nwEnvPromise:
   | Promise<{ readonly pgClient: NwClient; readonly sqClient: NwClient }>
   | undefined;
@@ -1206,6 +1209,7 @@ async function ensureNwEnv() {
     nwEnvPromise = (async () => {
       const pg = getPglite();
       const ns = nextNs("nw_oracle");
+      nwPgNamespace = ns;
       await pg.exec(`CREATE SCHEMA "${ns}";`);
       const pgClient = createClient({
         schema: nwSchema,

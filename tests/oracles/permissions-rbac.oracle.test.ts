@@ -2846,7 +2846,6 @@ oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
         }),
     },
   ],
-  determinism: true,
 });
 
 test("viborm.permissions.write-gates-check-and-access: companion static boundary & cache isolation contracts", async () => {

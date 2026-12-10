@@ -53,19 +53,21 @@ const org = s
     parentOrgId: s.string().nullable(),
     parentOrg: s
       .toOne(() => org)
+      .name("orgTree")
       .fields("parentOrgId")
       .references("id")
       .onDelete("setNull"),
-    subOrgs: s.toMany(() => org),
+    subOrgs: s.toMany(() => org).name("orgTree"),
     kids: s.toMany(() => kid),
     tags: s.toMany(() => tag),
     members: s
       .toMany(() => person)
+      .name("orgMembers")
       .through(() => membership)
-      .source("orgId")
-      .target("personId"),
+      .source("org")
+      .target("person"),
     guardedItems: s.toMany(() => guarded),
-    notes: s.toMany(() => note),
+    notes: s.toMany(() => note).name("noteTarget"),
   })
   .map("dnw_orgs");
 
@@ -73,13 +75,9 @@ const person = s
   .model({
     id: s.string().id(),
     name: s.string(),
-    orgs: s
-      .toMany(() => org)
-      .through(() => membership)
-      .source("personId")
-      .target("orgId"),
+    orgs: s.toMany(() => org).name("orgMembers"),
     ledKids: s.toMany(() => kid),
-    notes: s.toMany(() => note),
+    notes: s.toMany(() => note).name("noteTarget"),
   })
   .map("dnw_persons");
 
@@ -147,7 +145,10 @@ const note = s
   .model({
     id: s.string().id(),
     text: s.string(),
-    target: s.toOne({ org: () => org, person: () => person }).optional(),
+    target: s
+      .toOne({ org: () => org, person: () => person })
+      .name("noteTarget")
+      .optional(),
   })
   .map("dnw_notes");
 
@@ -681,10 +682,8 @@ async function readDnwSnapshot(client: DnwClient): Promise<DnwSnapshot> {
           id: true,
           text: true,
           target: {
-            select: {
-              org: { select: { id: true } },
-              person: { select: { id: true } },
-            },
+            org: { select: { id: true } },
+            person: { select: { id: true } },
           },
         },
       });
@@ -1134,7 +1133,6 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
           }),
       },
     ],
-    determinism: true,
   });
 
   oracleProperty<
@@ -1311,6 +1309,5 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
           ),
       },
     ],
-    determinism: true,
   });
 });

@@ -265,9 +265,9 @@ function clonePosts(m: Map<string, ModelPost>): Map<string, ModelPost> {
 
 function buildComposedPermissions() {
   const known = {
-    $if: { control: "actor" as const, path: "userId", exists: true },
-  };
-  const owned = { AND: [known, { ownerId: { actor: "userId" } }] };
+    $if: { control: "actor", path: "userId", exists: true },
+  } as const;
+  const owned = { AND: [known, { ownerId: { actor: "userId" } }] } as const;
   const edits = {
     OR: [
       owned,
@@ -286,7 +286,7 @@ function buildComposedPermissions() {
         ],
       },
     ],
-  };
+  } as const;
   const viewer = {
     AND: [
       known,
@@ -300,7 +300,7 @@ function buildComposedPermissions() {
         },
       },
     ],
-  };
+  } as const;
 
   return permissions({
     actor: ActorSchema,
@@ -529,7 +529,7 @@ function ensureComposedEnv(): Promise<SharedComposedEnv> {
       const pgBase = createClient({ schema: composedSchema, driver: pgDriver });
       await push(pgBase);
 
-      const sqDriver = new SQLite3Driver({ database: ":memory:" });
+      const sqDriver = new SQLite3Driver();
       const sqBase = createClient({ schema: composedSchema, driver: sqDriver });
       await push(sqBase);
 
@@ -614,63 +614,54 @@ async function runComposedHistory(
   const hooks: HookRecord[] = [];
   const memoryCache = new MemoryCache();
 
-  const buildStack = (withCache: boolean) => {
-    const step1 = base
+  const buildBaseExtended = () =>
+    base
       .$extends(softDelete({ models: { post: { deletedAt: "deletedAt" } } }))
       .$extends(defaultOmit({ post: { secret: true } }))
       .$extends(ordering({ post: { key: "rank", within: ["tenantId"] } }))
       .$extends(buildComposedPermissions());
-    const step2 = withCache
-      ? step1.$extends(cache({ driver: memoryCache }))
-      : step1;
-    return withCache
-      ? step2.$extends(
-          on({
-            post: {
-              create: (rows) => {
-                hooks.push({
-                  event: "create",
-                  ids: rows.map((r) => r.id).sort(),
-                  leakedSecret: rows.some((r) => "secret" in r),
-                  leakedDeletedOnCreate: rows.some(
-                    (r) => (r as { deletedAt?: unknown }).deletedAt !== null
-                  ),
-                });
-              },
-              update: (rows) => {
-                hooks.push({
-                  event: "update",
-                  ids: rows.map((r) => r.id).sort(),
-                  leakedSecret: rows.some((r) => "secret" in r),
-                  leakedDeletedOnCreate: false,
-                });
-              },
-              delete: (rows) => {
-                hooks.push({
-                  event: "delete",
-                  ids: rows.map((r) => r.id).sort(),
-                  leakedSecret: rows.some((r) => "secret" in r),
-                  leakedDeletedOnCreate: false,
-                });
-              },
-            },
-          })
-        )
-      : step2;
-  };
 
   // `cached` owns writes + cache + `on()` hooks; `uncached` is the ground-truth live reader
-  const cached = buildStack(true);
-  const uncached = buildStack(false);
+  const cached: unknown = buildBaseExtended()
+    .$extends(cache({ driver: memoryCache }))
+    .$extends(
+      on({
+        post: {
+          create: (rows) => {
+            hooks.push({
+              event: "create",
+              ids: rows.map((r) => r.id).sort(),
+              leakedSecret: rows.some((r) => "secret" in r),
+              leakedDeletedOnCreate: rows.some(
+                (r) => (r as { deletedAt?: unknown }).deletedAt !== null
+              ),
+            });
+          },
+          update: (rows) => {
+            hooks.push({
+              event: "update",
+              ids: rows.map((r) => r.id).sort(),
+              leakedSecret: rows.some((r) => "secret" in r),
+              leakedDeletedOnCreate: false,
+            });
+          },
+          delete: (rows) => {
+            hooks.push({
+              event: "delete",
+              ids: rows.map((r) => r.id).sort(),
+              leakedSecret: rows.some((r) => "secret" in r),
+              leakedDeletedOnCreate: false,
+            });
+          },
+        },
+      })
+    );
+  const uncached: unknown = buildBaseExtended();
 
   const model = clonePosts(initialPosts());
   const stepOutcomes: boolean[] = [];
 
-  const asActor = (
-    client: typeof cached | typeof uncached,
-    actorIdx: number,
-    scopeIdx: number
-  ) => {
+  const asActor = (client: unknown, actorIdx: number, scopeIdx: number) => {
     const actor = ACTORS[actorIdx]!;
     const scopes = SCOPE_SETS[scopeIdx];
     const scoped = scopes
@@ -1366,7 +1357,6 @@ oracleProperty<readonly ComposedCmd[], null>({
         ),
     },
   ],
-  determinism: true,
 });
 
 // =============================================================================

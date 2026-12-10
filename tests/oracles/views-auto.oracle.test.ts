@@ -157,7 +157,7 @@ function ensureVaEnv(): Promise<SharedVaEnv> {
       await push(pgClient);
       const pgSecond = await push(pgClient, { dryRun: true });
 
-      const sqDriver = new SQLite3Driver({ database: ":memory:" });
+      const sqDriver = new SQLite3Driver();
       const sqClient = createClient({ schema, driver: sqDriver });
       await push(sqClient);
       const sqSecond = await push(sqClient, { dryRun: true });
@@ -1038,7 +1038,6 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
         }),
     },
   ],
-  determinism: true,
 });
 
 // =============================================================================

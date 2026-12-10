@@ -1793,15 +1793,14 @@ class CrashOnceSQLite3Driver extends SQLite3Driver {
   readonly crashState: CrashState;
 
   constructor(crashAt: number) {
-    super({ database: ":memory:" });
+    super();
     this.crashState = { remaining: crashAt, crashed: false };
   }
 
   protected override async executeRaw<T>(
     client: Parameters<SQLite3Driver["executeRaw"]>[0],
     sqlText: string,
-    params?: unknown[],
-    context?: Parameters<SQLite3Driver["executeRaw"]>[3]
+    params?: unknown[]
   ) {
     if (
       !this.crashState.crashed &&
@@ -1814,7 +1813,7 @@ class CrashOnceSQLite3Driver extends SQLite3Driver {
         throw new Error("simulated-migration-crash");
       }
     }
-    return super.executeRaw<T>(client, sqlText, params, context);
+    return super.executeRaw<T>(client, sqlText, params);
   }
 }
 
@@ -1909,7 +1908,7 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
       fn: (drv: PGliteDriver | SQLite3Driver) => Promise<T>
     ): Promise<T> => {
       if (spec.dialect === "sqlite3") {
-        const drv = new SQLite3Driver({ database: ":memory:" });
+        const drv = new SQLite3Driver();
         try {
           return await fn(drv);
         } finally {
@@ -2129,5 +2128,4 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
         ),
     },
   ],
-  determinism: true,
 });

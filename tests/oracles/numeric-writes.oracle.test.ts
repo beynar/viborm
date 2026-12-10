@@ -48,12 +48,11 @@ function ensureNumEnv(): Promise<SharedNumEnv> {
   if (sharedEnv === undefined) {
     sharedEnv = (async () => {
       const pglite = openTestPGlite();
-      const ns = "num_oracle";
-      const pgDriver = new PGliteDriver({ client: pglite, schemaName: ns });
+      const pgDriver = new PGliteDriver({ client: pglite });
       const pgClient = createClient({ schema, driver: pgDriver });
       await push(pgClient);
 
-      const sqDriver = new SQLite3Driver({ database: ":memory:" });
+      const sqDriver = new SQLite3Driver();
       const sqClient = createClient({ schema, driver: sqDriver });
       await push(sqClient);
 
@@ -63,7 +62,6 @@ function ensureNumEnv(): Promise<SharedNumEnv> {
         cleanup: async () => {
           await sqClient.$disconnect();
           await pgClient.$disconnect();
-          await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
         },
       };
     })();
@@ -1454,7 +1452,6 @@ oracleProperty<readonly NumCommand[], null>({
       },
     },
   ],
-  determinism: true,
 });
 
 // =============================================================================
