@@ -962,7 +962,16 @@ oracleProperty<readonly TransportCmd[], null>({
     limits:
       "Deterministic single-writer histories without concurrent interleaving.",
   },
-  owns: ["src/query-engine/raptor3/write/send.ts"],
+  owns: [
+    "src/query-engine/raptor3/write/send.ts",
+    "src/query-engine/raptor3/shared/sql-operation-context.ts",
+    "src/drivers/driver-batch-preparation.ts",
+    "src/drivers/driver-batch-query-kind.ts",
+    "src/drivers/prepared-statement-provenance.ts",
+    "src/drivers/positional-result.ts",
+    "src/drivers/sqlite3/index.ts",
+    "src/drivers/pglite/index.ts",
+  ],
   histories: {
     fixed: [
       {
@@ -1391,6 +1400,7 @@ oracleProperty<BudgetScenario, null>({
   owns: [
     "src/query-engine/bind-budget.ts",
     "src/query-engine/raptor3/write/send.ts",
+    "src/drivers/bind-parameter-capacity.ts",
   ],
   histories: {
     fixed: [

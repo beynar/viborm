@@ -413,6 +413,11 @@ test("nightly oracles run unseeded fuzz, Docker oracles, and periodic gaps off t
   const gaps = jobs.get("oracle-gaps-audit");
   assert(gaps.includes("pnpm test:oracles:gaps"));
   assert(gaps.includes("--diff-base FETCH_HEAD"));
+  const confidence = jobs.get("oracle-confidence");
+  assert(confidence.includes("needs: [oracle-gaps-audit]"));
+  assert(confidence.includes("if: always() && !cancelled()"));
+  assert(confidence.includes("actions/download-artifact@"));
+  assert(confidence.includes("--gaps-root oracle-gaps-artifacts"));
   assert(!readWorkflow("ci.yml").includes("ORACLE_RUNS_MULTIPLIER"));
 });
 

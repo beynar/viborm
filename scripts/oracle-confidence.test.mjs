@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   buildConfidenceReport,
+  collectGapsDirsFromRoot,
   discoverOracleProperties,
   extractOracleMetadata,
+  loadOracleGapsFromDirs,
   PROJECT_ROOT,
   parseReachOutput,
   renderMarkdownReport,
@@ -188,4 +193,42 @@ test("buildConfidenceReport combines reach, V8 oracle-only coverage, and oracle-
   assert.ok(md.includes("`mHit`: 7, `mZero`: 0"));
   assert.ok(md.includes("— (1 decl)"));
   assert.ok(md.includes("40.0% (2/5)"));
+});
+
+test("collectGapsDirsFromRoot discovers artifact subdirectories and strips oracle-gaps- prefix", () => {
+  const root = mkdtempSync(join(tmpdir(), "oracle-gaps-root-"));
+  try {
+    mkdirSync(join(root, "oracle-gaps-write-store"));
+    mkdirSync(join(root, "oracle-gaps-arithmetic"));
+    mkdirSync(join(root, "custom-group"));
+    writeFileSync(join(root, "ignored.txt"), "not a directory");
+
+    const dirs = collectGapsDirsFromRoot(root);
+    assert.deepEqual(
+      dirs.map((d) => d.group),
+      ["arithmetic", "custom-group", "write-store"]
+    );
+    assert.deepEqual(collectGapsDirsFromRoot(join(root, "missing")), []);
+
+    // Single-artifact download extracts results.json directly into gapsRoot.
+    const singleRoot = mkdtempSync(join(tmpdir(), "oracle-gaps-single-"));
+    try {
+      writeFileSync(
+        join(singleRoot, "results.json"),
+        JSON.stringify([
+          { source: "src/demo.ts", outcome: "killed" },
+          { source: "src/demo.ts", outcome: "unreached" },
+        ])
+      );
+      const singleDirs = collectGapsDirsFromRoot(singleRoot);
+      assert.equal(singleDirs.length, 1);
+      const loaded = loadOracleGapsFromDirs(singleDirs);
+      assert.equal(loaded.byFile["src/demo.ts"].killed, 1);
+      assert.equal(loaded.byFile["src/demo.ts"].effectiveKillPct, 100);
+    } finally {
+      rmSync(singleRoot, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

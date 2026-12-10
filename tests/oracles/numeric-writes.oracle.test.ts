@@ -1385,7 +1385,9 @@ oracleProperty<readonly NumCommand[], null>({
   },
   owns: [
     "src/adapters/databases/sqlite/sqlite-adapter.ts",
+    "src/adapters/databases/postgres/postgres-adapter.ts",
     "src/adapters/shared/decimal-arithmetic.ts",
+    "src/query-engine/raptor3/shared/decimal.ts",
   ],
   histories: {
     fixed: [

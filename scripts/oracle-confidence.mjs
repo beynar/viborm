@@ -35,7 +35,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -847,6 +847,28 @@ async function runOraclesWithV8Coverage(ownedFiles, oracleFiles, onlyFiles) {
   }
 }
 
+const ORACLE_GAPS_PREFIX_RE = /^oracle-gaps-/;
+
+export function collectGapsDirsFromRoot(gapsRoot) {
+  if (!(gapsRoot && existsSync(gapsRoot))) return [];
+  const dirs = [];
+  for (const entry of readdirSync(gapsRoot, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      dirs.push({
+        group: entry.name.replace(ORACLE_GAPS_PREFIX_RE, ""),
+        dir: join(gapsRoot, entry.name),
+      });
+    }
+  }
+  if (existsSync(join(gapsRoot, "results.json"))) {
+    dirs.push({
+      group: basename(gapsRoot).replace(ORACLE_GAPS_PREFIX_RE, "") || "gaps",
+      dir: gapsRoot,
+    });
+  }
+  return dirs.sort((a, b) => a.group.localeCompare(b.group));
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const properties = discoverOracleProperties(PROJECT_ROOT);
@@ -856,17 +878,10 @@ async function main() {
   const ownedFiles = [...new Set(credentialFree.flatMap((p) => p.owns))].sort();
   const oracleFiles = [...new Set(credentialFree.map((p) => p.file))].sort();
 
-  const namedGapDirs = [...opts.gapsDirs];
-  if (opts.gapsRoot && existsSync(opts.gapsRoot)) {
-    for (const entry of readdirSync(opts.gapsRoot, { withFileTypes: true })) {
-      if (entry.isDirectory()) {
-        namedGapDirs.push({
-          group: entry.name,
-          dir: join(opts.gapsRoot, entry.name),
-        });
-      }
-    }
-  }
+  const namedGapDirs = [
+    ...opts.gapsDirs,
+    ...collectGapsDirsFromRoot(opts.gapsRoot),
+  ];
   const gaps = loadOracleGapsFromDirs(namedGapDirs);
 
   let reachByProperty = {};

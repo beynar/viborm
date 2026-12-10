@@ -445,3 +445,188 @@ export const FIXED_NESTED_TX_TREES: readonly {
     },
   },
 ];
+
+export const NESTED_TX_STATES = [
+  "rootCommittedWithWrites",
+  "rootRolledBack",
+  "caughtNestedSavepointRollback",
+  "concurrentSiblingsSerialized",
+  "sqlDuplicateRollback",
+] as const;
+
+export type NestedTxState = (typeof NESTED_TX_STATES)[number];
+
+function walkTxNodes(
+  steps: readonly TxNode[],
+  predicate: (node: TxNode) => boolean
+): boolean {
+  for (const step of steps) {
+    if (predicate(step)) return true;
+    if (step.kind === "nested" && walkTxNodes(step.steps, predicate)) {
+      return true;
+    }
+    if (step.kind === "concurrentNested") {
+      for (const b of step.branches) {
+        if (walkTxNodes(b.steps, predicate)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function firstAmountOf(history: NestedTxHistory, fallback: number): number {
+  for (const step of history.steps) {
+    if (step.kind === "set" && step.amount >= 0 && step.amount <= 100) {
+      return step.amount;
+    }
+  }
+  return fallback;
+}
+
+export function reachNestedTxTree(
+  history: NestedTxHistory,
+  observed:
+    | {
+        readonly rows: Record<string, number>;
+        readonly settledCount: number;
+        readonly rootThrew: boolean;
+      }
+    | undefined
+): NestedTxState[] {
+  if (!observed) return [];
+  const reached: NestedTxState[] = [];
+  const keys = Object.keys(observed.rows);
+  const unchangedSeed = keys.length === 1 && observed.rows.a === 1;
+  const hasFailure = walkTxNodes(
+    history.steps,
+    (n) => n.kind === "throwBusiness" || n.kind === "duplicateFail"
+  );
+  if (!observed.rootThrew && observed.settledCount > 0 && keys.length > 0) {
+    reached.push("rootCommittedWithWrites");
+  }
+  if (
+    observed.settledCount === 0 &&
+    unchangedSeed &&
+    (observed.rootThrew || hasFailure)
+  ) {
+    reached.push("rootRolledBack");
+  }
+  if (
+    !observed.rootThrew &&
+    observed.settledCount > 0 &&
+    walkTxNodes(
+      history.steps,
+      (n) =>
+        n.kind === "nested" &&
+        n.caught &&
+        walkTxNodes(
+          n.steps,
+          (inner) =>
+            inner.kind === "throwBusiness" || inner.kind === "duplicateFail"
+        )
+    )
+  ) {
+    reached.push("caughtNestedSavepointRollback");
+  }
+  if (
+    !observed.rootThrew &&
+    observed.settledCount > 0 &&
+    walkTxNodes(history.steps, (n) => n.kind === "concurrentNested")
+  ) {
+    reached.push("concurrentSiblingsSerialized");
+  }
+  if (
+    observed.rows.a === 1 &&
+    walkTxNodes(history.steps, (n) => n.kind === "duplicateFail")
+  ) {
+    reached.push("sqlDuplicateRollback");
+  }
+  return reached;
+}
+
+export const CONSTRUCTED_NESTED_TX_TREES: readonly {
+  readonly name: string;
+  readonly enters: readonly NestedTxState[];
+  readonly build: (base: NestedTxHistory) => NestedTxHistory;
+}[] = [
+  {
+    name: "caught-inner-sql-duplicate-preserves-outer",
+    enters: [
+      "rootCommittedWithWrites",
+      "caughtNestedSavepointRollback",
+      "sqlDuplicateRollback",
+    ],
+    build: (base) => {
+      const amt = firstAmountOf(base, 10);
+      return {
+        rootCaught: false,
+        steps: [
+          { kind: "set", key: "b", amount: amt },
+          {
+            kind: "nested",
+            caught: true,
+            steps: [
+              { kind: "set", key: "c", amount: 20 },
+              { kind: "duplicateFail", key: "a" },
+            ],
+          },
+          { kind: "read", key: "c" },
+        ],
+      };
+    },
+  },
+  {
+    name: "uncaught-root-rollback-drops-writes",
+    enters: ["rootRolledBack"],
+    build: (base) => {
+      const amt = firstAmountOf(base, 42);
+      return {
+        rootCaught: false,
+        steps: [
+          { kind: "set", key: "b", amount: amt },
+          {
+            kind: "nested",
+            caught: false,
+            steps: [
+              { kind: "set", key: "c", amount: 13 },
+              { kind: "throwBusiness", tag: "abort-all" },
+            ],
+          },
+        ],
+      };
+    },
+  },
+  {
+    name: "concurrent-siblings-serialized-with-caught-abort",
+    enters: ["rootCommittedWithWrites", "concurrentSiblingsSerialized"],
+    build: (base) => {
+      const amt = firstAmountOf(base, 15);
+      return {
+        rootCaught: false,
+        steps: [
+          {
+            kind: "concurrentNested",
+            choices: [1, 0, 1, 0],
+            branches: [
+              {
+                caught: true,
+                steps: [
+                  { kind: "set", key: "b", amount: amt },
+                  { kind: "throwBusiness", tag: "b0-abort" },
+                ],
+              },
+              {
+                caught: false,
+                steps: [
+                  { kind: "set", key: "c", amount: 20 },
+                  { kind: "read", key: "b" },
+                ],
+              },
+            ],
+          },
+          { kind: "read", key: "c" },
+        ],
+      };
+    },
+  },
+];

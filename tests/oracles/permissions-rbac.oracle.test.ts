@@ -1432,6 +1432,10 @@ oracleProperty<ReadQueryInput, unknown>({
     "src/permissions/actor.ts",
     "src/permissions/compile.ts",
     "src/permissions/rules.ts",
+    "src/query-engine/raptor3/shared/row-scope.ts",
+    "src/extensions/rows.ts",
+    "src/extensions/layers.ts",
+    "src/extensions/projected.ts",
   ],
   histories: {
     fixed: [
@@ -1484,6 +1488,105 @@ oracleProperty<ReadQueryInput, unknown>({
     arbitrary: readQueryArb,
     fixedSeeds: [20_261_208],
     runs: 24,
+    bases: 2,
+    states: [
+      "threeLevelTreeWithAccess",
+      "relationalWhereNoLeak",
+      "transitiveScopeAndModes",
+      "gatedFieldRefusedOrFiltered",
+      "emptyScopeDeniesAll",
+    ],
+    constructed: [
+      {
+        name: "member-3level-tree-and-access",
+        enters: ["threeLevelTreeWithAccess"],
+        build: (base) => ({
+          ...base,
+          actorIdx: 3,
+          scopeIdx: 0,
+          scenario: "project-3level-tree-and-access",
+        }),
+      },
+      {
+        name: "guest-relational-where-probe",
+        enters: ["relationalWhereNoLeak"],
+        build: (base) => ({
+          ...base,
+          actorIdx: 4,
+          scopeIdx: 0,
+          scenario: "task-relational-where-no-leak-and-count",
+        }),
+      },
+      {
+        name: "manager-transitive-scope-modes",
+        enters: ["transitiveScopeAndModes"],
+        build: (base) => ({
+          ...base,
+          actorIdx: 1,
+          scopeIdx: 2,
+          scenario: "task-modes-and-aggregate",
+        }),
+      },
+      {
+        name: "low-clearance-gated-fields",
+        enters: ["gatedFieldRefusedOrFiltered"],
+        build: (base) => ({
+          ...base,
+          actorIdx: 2,
+          scopeIdx: 0,
+          scenario: "gated-fields-and-findUnique-probes",
+        }),
+      },
+      {
+        name: "empty-scopes-blocks-admin",
+        enters: ["emptyScopeDeniesAll"],
+        build: (base) => ({
+          ...base,
+          actorIdx: 0,
+          scopeIdx: 5,
+          scenario: "project-3level-tree-and-access",
+        }),
+      },
+    ],
+  },
+  reached: (input, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!pg) return [];
+    const out: string[] = [];
+    if (input.scenario === "project-3level-tree-and-access") {
+      if (input.scopeIdx === 5) {
+        if (Array.isArray(pg.projects) && pg.projects.length === 0) {
+          out.push("emptyScopeDeniesAll");
+        }
+      } else if (Array.isArray(pg.projects) && pg.projects.length > 0) {
+        out.push("threeLevelTreeWithAccess");
+      }
+    }
+    if (input.scenario === "task-relational-where-no-leak-and-count") {
+      out.push("relationalWhereNoLeak");
+    }
+    if (
+      input.scenario === "task-modes-and-aggregate" &&
+      input.scopeIdx === 2 &&
+      typeof pg.aggCount === "number" &&
+      pg.aggCount > 0
+    ) {
+      out.push("transitiveScopeAndModes");
+    }
+    if (
+      input.scenario === "gated-fields-and-findUnique-probes" &&
+      (pg.selectSecretOutcome === "ValidationError" ||
+        pg.selectBudgetOutcome === "ValidationError" ||
+        (Array.isArray(pg.defaultSecretsPerRow) &&
+          pg.defaultSecretsPerRow.some(
+            (r) => !(r as { hasSecret?: boolean }).hasSecret
+          )))
+    ) {
+      out.push("gatedFieldRefusedOrFiltered");
+    }
+    return out;
   },
   model: expectedReadResult,
   driver: async (input, observe) => {
@@ -2775,6 +2878,10 @@ oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
     "src/permissions/actor.ts",
     "src/permissions/compile.ts",
     "src/permissions/rules.ts",
+    "src/query-engine/raptor3/shared/row-scope.ts",
+    "src/extensions/rows.ts",
+    "src/extensions/layers.ts",
+    "src/extensions/projected.ts",
   ],
   histories: {
     fixed: [
@@ -2786,6 +2893,83 @@ oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
     arbitrary: rbacWriteHistoryArb,
     fixedSeeds: [20_261_209],
     runs: 25,
+    bases: 2,
+    states: [
+      "createAllowed",
+      "createRefusedByGate",
+      "updateRefusedByCheckOrField",
+      "updateAllowed",
+      "updateManyScoped",
+      "deleteAllowedAndRefused",
+      "accessProbed",
+    ],
+    constructed: [
+      {
+        name: "create-update-gates-check-and-access",
+        enters: [
+          "createAllowed",
+          "createRefusedByGate",
+          "updateRefusedByCheckOrField",
+          "updateAllowed",
+          "accessProbed",
+        ],
+        build: (base) => [
+          FIXED_WRITE_GATE_HISTORY[0]!,
+          FIXED_WRITE_GATE_HISTORY[1]!,
+          FIXED_WRITE_GATE_HISTORY[2]!,
+          FIXED_WRITE_GATE_HISTORY[4]!,
+          FIXED_WRITE_GATE_HISTORY[8]!,
+          ...base.slice(0, 2),
+        ],
+      },
+      {
+        name: "updateMany-and-delete-gates",
+        enters: ["updateManyScoped", "deleteAllowedAndRefused"],
+        build: (base) => [
+          FIXED_WRITE_GATE_HISTORY[5]!,
+          FIXED_WRITE_GATE_HISTORY[6]!,
+          FIXED_WRITE_GATE_HISTORY[7]!,
+          ...base.slice(0, 2),
+        ],
+      },
+    ],
+  },
+  reached: (commands, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | RbacWriteHistoryOutcome
+      | undefined;
+    if (!pg || pg.steps.length !== commands.length) return [];
+    const out = new Set<string>();
+    let sawDeleteOk = false;
+    let sawDeleteRefused = false;
+    for (let i = 0; i < commands.length; i += 1) {
+      const cmd = commands[i]!;
+      const res = pg.steps[i]!;
+      if (cmd.kind === "createTask") {
+        out.add(res.ok ? "createAllowed" : "createRefusedByGate");
+      } else if (cmd.kind === "updateTask") {
+        out.add(res.ok ? "updateAllowed" : "updateRefusedByCheckOrField");
+      } else if (
+        cmd.kind === "updateManyTasks" &&
+        res.ok &&
+        (res.count ?? 0) > 0
+      ) {
+        out.add("updateManyScoped");
+      } else if (cmd.kind === "deleteTask") {
+        if (res.ok) sawDeleteOk = true;
+        else sawDeleteRefused = true;
+      } else if (
+        cmd.kind === "probeAccess" &&
+        res.ok &&
+        Array.isArray(res.access)
+      ) {
+        out.add("accessProbed");
+      }
+    }
+    if (sawDeleteOk && sawDeleteRefused) {
+      out.add("deleteAllowedAndRefused");
+    }
+    return [...out];
   },
   model: runRbacWriteHistoryOnModel,
   driver: async (commands, observe) => {
@@ -2970,9 +3154,54 @@ oracleProperty<AdmissionCase, unknown>({
     "src/permissions/actor.ts",
     "src/permissions/compile.ts",
     "src/permissions/rules.ts",
+    "src/query-engine/raptor3/shared/row-scope.ts",
+    "src/extensions/rows.ts",
+    "src/extensions/layers.ts",
+    "src/extensions/projected.ts",
   ],
   histories: {
     enumerated: ADMISSION_CASES,
+    states: [
+      "actorSchemaRefusals",
+      "configAndRetiredKeyRefusals",
+      "ruleLoweringAndCycleRefusals",
+      "tenantAndCompileContracts",
+    ],
+  },
+  reached: (kind, trace) => {
+    const val = trace.find((o) => o.checkpoint === "result")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!val) return [];
+    if (
+      kind === "actor-schema-contracts-and-refusals" &&
+      val.nonObjectActorRefused === true &&
+      val.recursiveActorRefused === true
+    ) {
+      return ["actorSchemaRefusals"];
+    }
+    if (
+      kind === "config-actions-and-retired-key-refusals" &&
+      val.retiredLevelsRefused === true &&
+      val.unknownModelRefused === true
+    ) {
+      return ["configAndRetiredKeyRefusals"];
+    }
+    if (
+      kind === "rule-lowering-and-compiler-refusals" &&
+      val.selfReferencingRuleCycleRefused === true &&
+      val.enclosingRowTooDeepRefused === true
+    ) {
+      return ["ruleLoweringAndCycleRefusals"];
+    }
+    if (
+      kind === "tenant-and-compile-inspection-contracts" &&
+      val.compileScopesHasTransitiveClosure === true &&
+      val.tenantConfinesWholeTableExists === true
+    ) {
+      return ["tenantAndCompileContracts"];
+    }
+    return [];
   },
   label: (c) => c,
   model: expectedAdmissionCase,

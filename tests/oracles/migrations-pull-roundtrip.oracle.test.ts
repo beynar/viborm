@@ -367,6 +367,72 @@ oracleProperty<GeneratedSchemaSpec, RoundtripReport>({
     arbitrary: schemaSpecArb,
     fixedSeeds: [20_261_208],
     runs: 8,
+    bases: 2,
+    states: [
+      "compositePkAndFkRoundtripped",
+      "pgEnumAndJunctionRoundtripped",
+      "uniqueAndCompositeIndexRoundtripped",
+      "setNullFkRoundtripped",
+      "cascadeOrRestrictFkRoundtripped",
+    ],
+    constructed: [
+      {
+        name: "composite-pk-enum-junction-setnull",
+        enters: [
+          "compositePkAndFkRoundtripped",
+          "pgEnumAndJunctionRoundtripped",
+          "uniqueAndCompositeIndexRoundtripped",
+          "setNullFkRoundtripped",
+        ],
+        build: (base) => ({
+          ...base,
+          compositeParentPk: true,
+          fkOnDelete: "setNull",
+          withUniquePair: true,
+          withCompositeIndex: true,
+          withEnumField: true,
+          withJunction: true,
+        }),
+      },
+      {
+        name: "simple-pk-cascade-fk",
+        enters: ["cascadeOrRestrictFkRoundtripped"],
+        build: (base) => ({
+          ...base,
+          compositeParentPk: false,
+          fkOnDelete: "cascade",
+        }),
+      },
+    ],
+  },
+  reached: (spec, trace) => {
+    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
+      | RoundtripReport
+      | undefined;
+    const sq = trace.find((o) => o.checkpoint === "sqlite3")?.value as
+      | RoundtripReport
+      | undefined;
+    const isClean = (r: RoundtripReport | undefined) =>
+      r !== undefined &&
+      r.doc1DriftCount === 0 &&
+      r.doc2DriftCount === 0 &&
+      r.doc1CanonicalIdempotent &&
+      r.doc1EqualsDoc2 &&
+      r.db2DryRunOpsCount === 0;
+    if (!(isClean(pg) && isClean(sq))) return [];
+    const out: string[] = [];
+    if (spec.compositeParentPk) out.push("compositePkAndFkRoundtripped");
+    if (spec.withEnumField && spec.withJunction) {
+      out.push("pgEnumAndJunctionRoundtripped");
+    }
+    if (spec.withUniquePair && spec.withCompositeIndex) {
+      out.push("uniqueAndCompositeIndexRoundtripped");
+    }
+    if (spec.fkOnDelete === "setNull") out.push("setNullFkRoundtripped");
+    if (spec.fkOnDelete === "cascade" || spec.fkOnDelete === "restrict") {
+      out.push("cascadeOrRestrictFkRoundtripped");
+    }
+    return out;
   },
   model: () => EXPECTED_CLEAN_ROUNDTRIP,
   driver: async (spec, observe) => {
@@ -557,6 +623,40 @@ oracleProperty<JsonSchemaEdgeCase, unknown>({
   ],
   histories: {
     enumerated: JSON_SCHEMA_EDGE_CASES,
+    states: [
+      "viewsAndEnumsCanonical",
+      "lightPushRefusedV11009",
+      "invalidShapeAndGraphRefused",
+    ],
+  },
+  reached: (kind, trace) => {
+    const val = trace.find((o) => o.checkpoint === "result")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!val) return [];
+    if (
+      kind === "views-enums-composite-fk-canonical-json-idempotence" &&
+      val.hasViews === true &&
+      val.jsonTextRoundtripIdentical === true
+    ) {
+      return ["viewsAndEnumsCanonical"];
+    }
+    if (
+      kind === "light-introspection-strips-indexes-and-push-refuses-V11009" &&
+      val.pglitePushRefusalCode === "V11009" &&
+      val.sqlitePushRefusalCode === "V11009"
+    ) {
+      return ["lightPushRefusedV11009"];
+    }
+    if (
+      kind ===
+        "invalid-shape-throws-ValidationError-and-invalid-graph-throws-SchemaValidationError" &&
+      val.badVersionErr === "ValidationError" &&
+      val.missingModelIdErr === "SchemaValidationError"
+    ) {
+      return ["invalidShapeAndGraphRefused"];
+    }
+    return [];
   },
   label: (c) => c,
   model: expectedJsonEdge,
