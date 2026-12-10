@@ -136,6 +136,7 @@ jobs:
       matrix:
         oracle:
           - concurrency-and-faults
+          - nested-writes-mysql
           - pg-mysql-differential
     services:
       postgres:
