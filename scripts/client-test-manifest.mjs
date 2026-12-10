@@ -34,11 +34,15 @@ export const CLIENT_COVERAGE_TESTS = Object.freeze([
   ...localProviders,
 ]);
 
+const contractsMidpoint = Math.ceil(contracts.length / 2);
+
 /**
- * One bounded process for the contracts (they peak near 1,300 MiB
- * instrumented), one for each local suite; the parts merge under the floors.
+ * Two bounded processes for the contracts (splitting the 116-file contract
+ * suite keeps each instrumented Vitest process well below the 1,536 MiB RSS
+ * ceiling), plus one for each local suite; the parts merge under the floors.
  */
 export const CLIENT_COVERAGE_TEST_GROUPS = Object.freeze([
-  contracts,
+  contracts.slice(0, contractsMidpoint),
+  contracts.slice(contractsMidpoint),
   ...localProviders.map((test) => [test]),
 ]);
