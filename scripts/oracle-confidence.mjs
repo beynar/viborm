@@ -726,6 +726,7 @@ function parseArgs(argv) {
     mdOut: null,
     failOnCrashed: false,
     failOnUnreachedState: false,
+    failOnBlind: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -735,6 +736,8 @@ function parseArgs(argv) {
       opts.failOnCrashed = true;
     } else if (arg === "--fail-on-unreached-state") {
       opts.failOnUnreachedState = true;
+    } else if (arg === "--fail-on-blind") {
+      opts.failOnBlind = true;
     } else if (arg === "--gaps-root") {
       opts.gapsRoot = resolve(argv[++i] ?? "");
     } else if (arg === "--gaps-dir") {
@@ -923,6 +926,12 @@ async function main() {
     report.signals.unreachedDeclaredStates.length > 0
   ) {
     process.stderr.write("Error: declared oracle states were never reached.\n");
+    process.exit(1);
+  }
+  if (opts.failOnBlind && report.signals.blindReachProperties.length > 0) {
+    process.stderr.write(
+      `Error: oracle properties without declared states: ${report.signals.blindReachProperties.join(", ")}\n`
+    );
     process.exit(1);
   }
 }

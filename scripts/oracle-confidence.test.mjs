@@ -232,3 +232,16 @@ test("collectGapsDirsFromRoot discovers artifact subdirectories and strips oracl
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("every discovered oracle property across the repository declares at least one semantic state", () => {
+  const properties = discoverOracleProperties(PROJECT_ROOT);
+  assert.ok(properties.length >= 47);
+  const blind = properties
+    .filter((p) => p.states.length === 0)
+    .map((p) => `${p.id} (${p.file})`);
+  assert.deepEqual(
+    blind,
+    [],
+    `Found oracle properties without declared histories.states: ${blind.join(", ")}`
+  );
+});
