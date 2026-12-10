@@ -12,7 +12,6 @@ import { watch } from "@extensions/call-words";
 import { extension } from "@extensions/extension";
 import { target, writes } from "@extensions/on";
 import { settled } from "@extensions/settled";
-import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
 import {
   differs,
@@ -138,24 +137,21 @@ async function ensureDbClients(): Promise<Record<Dialect, TxClient>> {
 
     const make = async (
       dialect: Dialect,
-      driver: PGliteDriver | SQLite3Driver | LibSQLDriver,
-      useRawDdl = false
+      driver: PGliteDriver | SQLite3Driver | LibSQLDriver
     ) => {
       const client = createClient({ schema: txSchema, driver });
-      if (useRawDdl) {
-        await client.$executeRawUnsafe(
-          'CREATE TABLE IF NOT EXISTS "ledger" ("id" TEXT PRIMARY KEY, "amount" INTEGER NOT NULL)'
-        );
-      } else {
-        await push(client);
-      }
+      // Use direct DDL instead of push() so table setup never touches
+      // SavepointQueue/pinnedSession timers (keeping DB tests unclocked for oracle-gaps).
+      await client.$executeRawUnsafe(
+        'CREATE TABLE IF NOT EXISTS "ledger" ("id" TEXT PRIMARY KEY, "amount" INTEGER NOT NULL)'
+      );
       installDriverSpy(dialect, driver);
       return client;
     };
 
     baseClients = {
       sqlite3: await make("sqlite3", sqliteDriver),
-      libsql: await make("libsql", libsqlDriver, true),
+      libsql: await make("libsql", libsqlDriver),
       pglite: await make("pglite", pgDriver),
     };
     return baseClients;
@@ -164,6 +160,419 @@ async function ensureDbClients(): Promise<Record<Dialect, TxClient>> {
     throw error;
   }
 }
+
+// =============================================================================
+// 3. Unclocked `SavepointQueue` Contract Oracle + Isolated WaitBound Oracle
+// =============================================================================
+
+type UnclockedQueueCase =
+  | "idle-run-starts-synchronously-while-enqueue-defers"
+  | "fifo-serialization-and-busy-lifecycle"
+  | "sync-throw-in-run-releases-queue-and-runs-next"
+  | "async-reject-in-run-and-enqueue-does-not-block-successor"
+  | "enqueue-on-idle-queue-schedules-microtask-and-drains"
+  | "multi-wave-reuse-resets-queue-and-head"
+  | "concurrent-schedule-interleaving-never-overlaps";
+
+const UNCLOCKED_QUEUE_CASES: readonly UnclockedQueueCase[] = [
+  "idle-run-starts-synchronously-while-enqueue-defers",
+  "fifo-serialization-and-busy-lifecycle",
+  "sync-throw-in-run-releases-queue-and-runs-next",
+  "async-reject-in-run-and-enqueue-does-not-block-successor",
+  "enqueue-on-idle-queue-schedules-microtask-and-drains",
+  "multi-wave-reuse-resets-queue-and-head",
+  "concurrent-schedule-interleaving-never-overlaps",
+];
+
+function expectedUnclockedQueueCase(kind: UnclockedQueueCase): unknown {
+  switch (kind) {
+    case "idle-run-starts-synchronously-while-enqueue-defers":
+      return {
+        runStartedSync: true,
+        enqueueStartedSync: false,
+        runValue: "fast",
+        enqueueValue: "deferred",
+        idleAfter: false,
+      };
+    case "fifo-serialization-and-busy-lifecycle":
+      return {
+        idleBefore: false,
+        busyDuringRun: true,
+        busyDuringQueued: true,
+        idleAfter: false,
+        events: ["start:1", "end:1", "start:2", "end:2", "start:3", "end:3"],
+        results: [10, 20, 30],
+      };
+    case "sync-throw-in-run-releases-queue-and-runs-next":
+      return {
+        firstError: "sync-boom",
+        secondResult: "after-sync-throw",
+        idleAfter: false,
+      };
+    case "async-reject-in-run-and-enqueue-does-not-block-successor":
+      return {
+        r1: "err:run-fail",
+        r2: "err:enqueue-fail",
+        r3: "ok:third",
+        idleAfter: false,
+      };
+    case "enqueue-on-idle-queue-schedules-microtask-and-drains":
+      return {
+        busyImmediatelyAfterEnqueue: true,
+        events: ["e1", "e2"],
+        results: ["v1", "v2"],
+        idleAfter: false,
+      };
+    case "multi-wave-reuse-resets-queue-and-head":
+      return {
+        wave1: [1, 2],
+        idleBetween: false,
+        wave2: [3, 4],
+        idleAfter: false,
+      };
+    case "concurrent-schedule-interleaving-never-overlaps":
+      return {
+        maxActive: 1,
+        order: ["j0", "j1", "j2", "j3"],
+        idleAfter: false,
+      };
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
+}
+
+oracleProperty<UnclockedQueueCase, unknown>({
+  id: "viborm.tx.savepoint-queue-contract",
+  law: {
+    statement:
+      "SavepointQueue executes idle run() synchronously, defers queued/enqueue() jobs strictly FIFO without overlap, maintains accurate busy state across waves, and recovers cleanly from synchronous and asynchronous failures.",
+    authority: "src/drivers/savepoint-queue.ts — SavepointQueue contract",
+    limits:
+      "Equivalent/defensive mutants in SavepointQueue: L56 `if (timer) clearTimeout(timer)` -> `if (true)` (JS `clearTimeout(undefined)` is a guaranteed no-op), L95 `#head < #queue.length` -> `<=` (reads undefined slot guarded by L97), and L97 `if (op)` -> `true` (queue only ever pushes functions).",
+  },
+  owns: ["src/drivers/savepoint-queue.ts"],
+  histories: {
+    enumerated: UNCLOCKED_QUEUE_CASES,
+    states: [
+      "syncIdleRunAndDeferredEnqueue",
+      "fifoBusyLifecycle",
+      "syncThrowRecovery",
+      "asyncRejectRecovery",
+      "multiWaveReset",
+      "interleavedNoOverlap",
+    ],
+  },
+  reached: (kind, trace) => {
+    const val = trace.find((o) => o.checkpoint === "result")?.value as
+      | Record<string, unknown>
+      | undefined;
+    if (!val) return [];
+    if (
+      kind === "idle-run-starts-synchronously-while-enqueue-defers" &&
+      val.runStartedSync === true &&
+      val.enqueueStartedSync === false
+    ) {
+      return ["syncIdleRunAndDeferredEnqueue"];
+    }
+    if (
+      kind === "fifo-serialization-and-busy-lifecycle" &&
+      val.busyDuringRun === true &&
+      val.busyDuringQueued === true
+    ) {
+      return ["fifoBusyLifecycle"];
+    }
+    if (
+      kind === "sync-throw-in-run-releases-queue-and-runs-next" &&
+      val.secondResult === "after-sync-throw"
+    ) {
+      return ["syncThrowRecovery"];
+    }
+    if (
+      kind === "async-reject-in-run-and-enqueue-does-not-block-successor" &&
+      val.r3 === "ok:third"
+    ) {
+      return ["asyncRejectRecovery"];
+    }
+    if (
+      kind === "multi-wave-reuse-resets-queue-and-head" &&
+      val.idleBetween === false
+    ) {
+      return ["multiWaveReset"];
+    }
+    if (
+      kind === "concurrent-schedule-interleaving-never-overlaps" &&
+      val.maxActive === 1
+    ) {
+      return ["interleavedNoOverlap"];
+    }
+    return [];
+  },
+  label: (c) => c,
+  model: expectedUnclockedQueueCase,
+  driver: async (kind, observe) => {
+    try {
+      const nextImmediate = () =>
+        new Promise<void>((resolve) => setImmediate(resolve));
+
+      const work = (async () => {
+        const queue = new SavepointQueue();
+
+        if (kind === "idle-run-starts-synchronously-while-enqueue-defers") {
+          let runStartedSync = false;
+          const pRun = queue.run(() => {
+            runStartedSync = true;
+            return Promise.resolve("fast");
+          });
+          // Snapshot BEFORE awaiting so a deferred enqueue mutation is caught!
+          const runStartedSyncSnapshot = runStartedSync;
+          const runValue = await pRun;
+          await Promise.resolve();
+          await Promise.resolve();
+
+          let enqueueStartedSync = false;
+          const pEnq = queue.enqueue(() => {
+            enqueueStartedSync = true;
+            return Promise.resolve("deferred");
+          });
+          const enqueueStartedSyncSnapshot = enqueueStartedSync;
+          const enqueueValue = await pEnq;
+          await Promise.resolve();
+          await Promise.resolve();
+          return {
+            runStartedSync: runStartedSyncSnapshot,
+            enqueueStartedSync: enqueueStartedSyncSnapshot,
+            runValue,
+            enqueueValue,
+            idleAfter: queue.busy,
+          };
+        }
+
+        if (kind === "fifo-serialization-and-busy-lifecycle") {
+          const idleBefore = queue.busy;
+          const events: string[] = [];
+          let busyDuringRun = false;
+          let busyDuringQueued = false;
+
+          const p1 = queue.run(async () => {
+            busyDuringRun = queue.busy;
+            events.push("start:1");
+            await nextImmediate();
+            events.push("end:1");
+            return 10;
+          });
+          const p2 = queue.run(async () => {
+            busyDuringQueued = queue.busy;
+            events.push("start:2");
+            await Promise.resolve();
+            events.push("end:2");
+            return 20;
+          });
+          const p3 = queue.enqueue(async () => {
+            events.push("start:3");
+            events.push("end:3");
+            return 30;
+          });
+
+          const results = await Promise.all([p1, p2, p3]);
+          await Promise.resolve();
+          await Promise.resolve();
+          return {
+            idleBefore,
+            busyDuringRun,
+            busyDuringQueued,
+            idleAfter: queue.busy,
+            events,
+            results,
+          };
+        }
+
+        if (kind === "sync-throw-in-run-releases-queue-and-runs-next") {
+          let firstError = "";
+          try {
+            await queue.run(() => {
+              throw new Error("sync-boom");
+            });
+          } catch (e) {
+            firstError = e instanceof Error ? e.message : String(e);
+          }
+          const secondResult = await queue.run(async () => "after-sync-throw");
+          await Promise.resolve();
+          await Promise.resolve();
+          return {
+            firstError,
+            secondResult,
+            idleAfter: queue.busy,
+          };
+        }
+
+        if (
+          kind === "async-reject-in-run-and-enqueue-does-not-block-successor"
+        ) {
+          const p1 = queue
+            .run(async () => {
+              await nextImmediate();
+              throw new Error("run-fail");
+            })
+            .then(
+              (v) => `ok:${String(v)}`,
+              (e: unknown) =>
+                `err:${e instanceof Error ? e.message : String(e)}`
+            );
+          const p2 = queue
+            .enqueue(async () => {
+              throw new Error("enqueue-fail");
+            })
+            .then(
+              (v) => `ok:${String(v)}`,
+              (e: unknown) =>
+                `err:${e instanceof Error ? e.message : String(e)}`
+            );
+          const p3 = queue
+            .run(async () => "third")
+            .then(
+              (v) => `ok:${v}`,
+              (e: unknown) =>
+                `err:${e instanceof Error ? e.message : String(e)}`
+            );
+
+          const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+          await Promise.resolve();
+          await Promise.resolve();
+          return { r1, r2, r3, idleAfter: queue.busy };
+        }
+
+        if (kind === "enqueue-on-idle-queue-schedules-microtask-and-drains") {
+          const events: string[] = [];
+          const p1 = queue.enqueue(async () => {
+            events.push("e1");
+            return "v1";
+          });
+          const busyImmediatelyAfterEnqueue = queue.busy;
+          const p2 = queue.enqueue(async () => {
+            events.push("e2");
+            return "v2";
+          });
+          const results = await Promise.all([p1, p2]);
+          await Promise.resolve();
+          await Promise.resolve();
+          return {
+            busyImmediatelyAfterEnqueue,
+            events,
+            results,
+            idleAfter: queue.busy,
+          };
+        }
+
+        if (kind === "multi-wave-reuse-resets-queue-and-head") {
+          const wave1 = await Promise.all([
+            queue.run(async () => 1),
+            queue.run(async () => 2),
+          ]);
+          await Promise.resolve();
+          await Promise.resolve();
+          const idleBetween = queue.busy;
+          const wave2 = await Promise.all([
+            queue.run(async () => 3),
+            queue.run(async () => 4),
+          ]);
+          await Promise.resolve();
+          await Promise.resolve();
+          return {
+            wave1,
+            idleBetween,
+            wave2,
+            idleAfter: queue.busy,
+          };
+        }
+
+        // concurrent-schedule-interleaving-never-overlaps
+        const scheduler = scheduleFrom([2, 0, 1, 0]);
+        let active = 0;
+        let maxActive = 0;
+        const order: string[] = [];
+        let allSettled = false;
+        const jobs = ["j0", "j1", "j2", "j3"].map((name) =>
+          queue.run(async () => {
+            active += 1;
+            if (active > maxActive) maxActive = active;
+            order.push(name);
+            await scheduler.schedule(undefined, `${name}-body`, name);
+            active -= 1;
+          })
+        );
+        const allJobs = Promise.all(jobs).finally(() => {
+          allSettled = true;
+        });
+        allJobs.catch(() => undefined);
+        for (let i = 0; !allSettled && i < 64; i += 1) {
+          await scheduler.waitIdle();
+          if (!allSettled) await nextImmediate();
+        }
+        await allJobs;
+        await Promise.resolve();
+        await Promise.resolve();
+        return { maxActive, order, idleAfter: queue.busy };
+      })();
+
+      const settledInTime = await withinTurns(work, 200);
+      if (!settledInTime) {
+        work.catch(() => undefined);
+        observe("error", "SavepointQueue stalled past 200 turns");
+        return;
+      }
+      observe("result", await work);
+    } catch (error) {
+      observe(
+        "error",
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+      );
+    }
+  },
+  check: (_kind, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `SavepointQueue threw unexpectedly: ${String(err)}`,
+        "SavepointQueue behavior matches contract"
+      );
+    }
+    const actual = observations.find((o) => o.checkpoint === "result")?.value;
+    return (
+      differs(
+        "result",
+        "SavepointQueue behavior matches contract",
+        actual,
+        expected
+      ) ?? pass
+    );
+  },
+  calibrations: [
+    {
+      name: "rejects overlapping execution (maxActive > 1)",
+      law: "SavepointQueue behavior matches contract",
+      history: {
+        enumerated: "concurrent-schedule-interleaving-never-overlaps",
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as Record<string, unknown>),
+                  maxActive: 2,
+                },
+              }
+            : o
+        ),
+    },
+  ],
+});
 
 // =============================================================================
 // 1. Nested `$transaction` Trees + Concurrent Savepoints + `settled` Oracle
@@ -638,417 +1047,8 @@ oracleProperty<TxLifecycleCase, unknown>({
 });
 
 // =============================================================================
-// 3. Unclocked `SavepointQueue` Contract Oracle + Isolated WaitBound Oracle
+// 3b. Isolated Clocked `QueueWaitBound` Oracle
 // =============================================================================
-
-type UnclockedQueueCase =
-  | "idle-run-starts-synchronously-while-enqueue-defers"
-  | "fifo-serialization-and-busy-lifecycle"
-  | "sync-throw-in-run-releases-queue-and-runs-next"
-  | "async-reject-in-run-and-enqueue-does-not-block-successor"
-  | "enqueue-on-idle-queue-schedules-microtask-and-drains"
-  | "multi-wave-reuse-resets-queue-and-head"
-  | "concurrent-schedule-interleaving-never-overlaps";
-
-const UNCLOCKED_QUEUE_CASES: readonly UnclockedQueueCase[] = [
-  "idle-run-starts-synchronously-while-enqueue-defers",
-  "fifo-serialization-and-busy-lifecycle",
-  "sync-throw-in-run-releases-queue-and-runs-next",
-  "async-reject-in-run-and-enqueue-does-not-block-successor",
-  "enqueue-on-idle-queue-schedules-microtask-and-drains",
-  "multi-wave-reuse-resets-queue-and-head",
-  "concurrent-schedule-interleaving-never-overlaps",
-];
-
-function expectedUnclockedQueueCase(kind: UnclockedQueueCase): unknown {
-  switch (kind) {
-    case "idle-run-starts-synchronously-while-enqueue-defers":
-      return {
-        runStartedSync: true,
-        enqueueStartedSync: false,
-        runValue: "fast",
-        enqueueValue: "deferred",
-        idleAfter: false,
-      };
-    case "fifo-serialization-and-busy-lifecycle":
-      return {
-        idleBefore: false,
-        busyDuringRun: true,
-        busyDuringQueued: true,
-        idleAfter: false,
-        events: ["start:1", "end:1", "start:2", "end:2", "start:3", "end:3"],
-        results: [10, 20, 30],
-      };
-    case "sync-throw-in-run-releases-queue-and-runs-next":
-      return {
-        firstError: "sync-boom",
-        secondResult: "after-sync-throw",
-        idleAfter: false,
-      };
-    case "async-reject-in-run-and-enqueue-does-not-block-successor":
-      return {
-        r1: "err:run-fail",
-        r2: "err:enqueue-fail",
-        r3: "ok:third",
-        idleAfter: false,
-      };
-    case "enqueue-on-idle-queue-schedules-microtask-and-drains":
-      return {
-        busyImmediatelyAfterEnqueue: true,
-        events: ["e1", "e2"],
-        results: ["v1", "v2"],
-        idleAfter: false,
-      };
-    case "multi-wave-reuse-resets-queue-and-head":
-      return {
-        wave1: [1, 2],
-        idleBetween: false,
-        wave2: [3, 4],
-        idleAfter: false,
-      };
-    case "concurrent-schedule-interleaving-never-overlaps":
-      return {
-        maxActive: 1,
-        order: ["j0", "j1", "j2", "j3"],
-        idleAfter: false,
-      };
-    default: {
-      const exhaustive: never = kind;
-      return exhaustive;
-    }
-  }
-}
-
-oracleProperty<UnclockedQueueCase, unknown>({
-  id: "viborm.tx.savepoint-queue-contract",
-  law: {
-    statement:
-      "SavepointQueue executes idle run() synchronously, defers queued/enqueue() jobs strictly FIFO without overlap, maintains accurate busy state across waves, and recovers cleanly from synchronous and asynchronous failures.",
-    authority: "src/drivers/savepoint-queue.ts — SavepointQueue contract",
-    limits:
-      "Equivalent/defensive mutants in SavepointQueue: L56 `if (timer) clearTimeout(timer)` -> `if (true)` (JS `clearTimeout(undefined)` is a guaranteed no-op), L95 `#head < #queue.length` -> `<=` (reads undefined slot guarded by L97), and L97 `if (op)` -> `true` (queue only ever pushes functions).",
-  },
-  owns: ["src/drivers/savepoint-queue.ts"],
-  histories: {
-    enumerated: UNCLOCKED_QUEUE_CASES,
-    states: [
-      "syncIdleRunAndDeferredEnqueue",
-      "fifoBusyLifecycle",
-      "syncThrowRecovery",
-      "asyncRejectRecovery",
-      "multiWaveReset",
-      "interleavedNoOverlap",
-    ],
-  },
-  reached: (kind, trace) => {
-    const val = trace.find((o) => o.checkpoint === "result")?.value as
-      | Record<string, unknown>
-      | undefined;
-    if (!val) return [];
-    if (
-      kind === "idle-run-starts-synchronously-while-enqueue-defers" &&
-      val.runStartedSync === true &&
-      val.enqueueStartedSync === false
-    ) {
-      return ["syncIdleRunAndDeferredEnqueue"];
-    }
-    if (
-      kind === "fifo-serialization-and-busy-lifecycle" &&
-      val.busyDuringRun === true &&
-      val.busyDuringQueued === true
-    ) {
-      return ["fifoBusyLifecycle"];
-    }
-    if (
-      kind === "sync-throw-in-run-releases-queue-and-runs-next" &&
-      val.secondResult === "after-sync-throw"
-    ) {
-      return ["syncThrowRecovery"];
-    }
-    if (
-      kind === "async-reject-in-run-and-enqueue-does-not-block-successor" &&
-      val.r3 === "ok:third"
-    ) {
-      return ["asyncRejectRecovery"];
-    }
-    if (
-      kind === "multi-wave-reuse-resets-queue-and-head" &&
-      val.idleBetween === false
-    ) {
-      return ["multiWaveReset"];
-    }
-    if (
-      kind === "concurrent-schedule-interleaving-never-overlaps" &&
-      val.maxActive === 1
-    ) {
-      return ["interleavedNoOverlap"];
-    }
-    return [];
-  },
-  label: (c) => c,
-  model: expectedUnclockedQueueCase,
-  driver: async (kind, observe) => {
-    try {
-      const nextImmediate = () =>
-        new Promise<void>((resolve) => setImmediate(resolve));
-
-      const work = (async () => {
-        const queue = new SavepointQueue();
-
-        if (kind === "idle-run-starts-synchronously-while-enqueue-defers") {
-          let runStartedSync = false;
-          const pRun = queue.run(() => {
-            runStartedSync = true;
-            return Promise.resolve("fast");
-          });
-          // Snapshot BEFORE awaiting so a deferred enqueue mutation is caught!
-          const runStartedSyncSnapshot = runStartedSync;
-          const runValue = await pRun;
-          await Promise.resolve();
-          await Promise.resolve();
-
-          let enqueueStartedSync = false;
-          const pEnq = queue.enqueue(() => {
-            enqueueStartedSync = true;
-            return Promise.resolve("deferred");
-          });
-          const enqueueStartedSyncSnapshot = enqueueStartedSync;
-          const enqueueValue = await pEnq;
-          await Promise.resolve();
-          await Promise.resolve();
-          return {
-            runStartedSync: runStartedSyncSnapshot,
-            enqueueStartedSync: enqueueStartedSyncSnapshot,
-            runValue,
-            enqueueValue,
-            idleAfter: queue.busy,
-          };
-        }
-
-        if (kind === "fifo-serialization-and-busy-lifecycle") {
-          const idleBefore = queue.busy;
-          const events: string[] = [];
-          let busyDuringRun = false;
-          let busyDuringQueued = false;
-
-          const p1 = queue.run(async () => {
-            busyDuringRun = queue.busy;
-            events.push("start:1");
-            await nextImmediate();
-            events.push("end:1");
-            return 10;
-          });
-          const p2 = queue.run(async () => {
-            busyDuringQueued = queue.busy;
-            events.push("start:2");
-            await Promise.resolve();
-            events.push("end:2");
-            return 20;
-          });
-          const p3 = queue.enqueue(async () => {
-            events.push("start:3");
-            events.push("end:3");
-            return 30;
-          });
-
-          const results = await Promise.all([p1, p2, p3]);
-          await Promise.resolve();
-          await Promise.resolve();
-          return {
-            idleBefore,
-            busyDuringRun,
-            busyDuringQueued,
-            idleAfter: queue.busy,
-            events,
-            results,
-          };
-        }
-
-        if (kind === "sync-throw-in-run-releases-queue-and-runs-next") {
-          let firstError = "";
-          try {
-            await queue.run(() => {
-              throw new Error("sync-boom");
-            });
-          } catch (e) {
-            firstError = e instanceof Error ? e.message : String(e);
-          }
-          const secondResult = await queue.run(async () => "after-sync-throw");
-          await Promise.resolve();
-          await Promise.resolve();
-          return {
-            firstError,
-            secondResult,
-            idleAfter: queue.busy,
-          };
-        }
-
-        if (
-          kind === "async-reject-in-run-and-enqueue-does-not-block-successor"
-        ) {
-          const p1 = queue
-            .run(async () => {
-              await nextImmediate();
-              throw new Error("run-fail");
-            })
-            .then(
-              (v) => `ok:${String(v)}`,
-              (e: unknown) =>
-                `err:${e instanceof Error ? e.message : String(e)}`
-            );
-          const p2 = queue
-            .enqueue(async () => {
-              throw new Error("enqueue-fail");
-            })
-            .then(
-              (v) => `ok:${String(v)}`,
-              (e: unknown) =>
-                `err:${e instanceof Error ? e.message : String(e)}`
-            );
-          const p3 = queue
-            .run(async () => "third")
-            .then(
-              (v) => `ok:${v}`,
-              (e: unknown) =>
-                `err:${e instanceof Error ? e.message : String(e)}`
-            );
-
-          const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
-          await Promise.resolve();
-          await Promise.resolve();
-          return { r1, r2, r3, idleAfter: queue.busy };
-        }
-
-        if (kind === "enqueue-on-idle-queue-schedules-microtask-and-drains") {
-          const events: string[] = [];
-          const p1 = queue.enqueue(async () => {
-            events.push("e1");
-            return "v1";
-          });
-          const busyImmediatelyAfterEnqueue = queue.busy;
-          const p2 = queue.enqueue(async () => {
-            events.push("e2");
-            return "v2";
-          });
-          const results = await Promise.all([p1, p2]);
-          await Promise.resolve();
-          await Promise.resolve();
-          return {
-            busyImmediatelyAfterEnqueue,
-            events,
-            results,
-            idleAfter: queue.busy,
-          };
-        }
-
-        if (kind === "multi-wave-reuse-resets-queue-and-head") {
-          const wave1 = await Promise.all([
-            queue.run(async () => 1),
-            queue.run(async () => 2),
-          ]);
-          await Promise.resolve();
-          await Promise.resolve();
-          const idleBetween = queue.busy;
-          const wave2 = await Promise.all([
-            queue.run(async () => 3),
-            queue.run(async () => 4),
-          ]);
-          await Promise.resolve();
-          await Promise.resolve();
-          return {
-            wave1,
-            idleBetween,
-            wave2,
-            idleAfter: queue.busy,
-          };
-        }
-
-        // concurrent-schedule-interleaving-never-overlaps
-        const scheduler = scheduleFrom([2, 0, 1, 0]);
-        let active = 0;
-        let maxActive = 0;
-        const order: string[] = [];
-        let allSettled = false;
-        const jobs = ["j0", "j1", "j2", "j3"].map((name) =>
-          queue.run(async () => {
-            active += 1;
-            if (active > maxActive) maxActive = active;
-            order.push(name);
-            await scheduler.schedule(undefined, `${name}-body`, name);
-            active -= 1;
-          })
-        );
-        const allJobs = Promise.all(jobs).finally(() => {
-          allSettled = true;
-        });
-        allJobs.catch(() => undefined);
-        for (let i = 0; !allSettled && i < 64; i += 1) {
-          await scheduler.waitIdle();
-          if (!allSettled) await nextImmediate();
-        }
-        await allJobs;
-        await Promise.resolve();
-        await Promise.resolve();
-        return { maxActive, order, idleAfter: queue.busy };
-      })();
-
-      const settledInTime = await withinTurns(work, 200);
-      if (!settledInTime) {
-        work.catch(() => undefined);
-        observe("error", "SavepointQueue stalled past 200 turns");
-        return;
-      }
-      observe("result", await work);
-    } catch (error) {
-      observe(
-        "error",
-        error instanceof Error
-          ? `${error.name}: ${error.message}`
-          : String(error)
-      );
-    }
-  },
-  check: (_kind, observations, expected) => {
-    const err = observations.find((o) => o.checkpoint === "error")?.value;
-    if (err !== undefined) {
-      return violation(
-        "error",
-        `SavepointQueue threw unexpectedly: ${String(err)}`,
-        "SavepointQueue behavior matches contract"
-      );
-    }
-    const actual = observations.find((o) => o.checkpoint === "result")?.value;
-    return (
-      differs(
-        "result",
-        "SavepointQueue behavior matches contract",
-        actual,
-        expected
-      ) ?? pass
-    );
-  },
-  calibrations: [
-    {
-      name: "rejects overlapping execution (maxActive > 1)",
-      law: "SavepointQueue behavior matches contract",
-      history: {
-        enumerated: "concurrent-schedule-interleaving-never-overlaps",
-      },
-      corrupt: (trace) =>
-        trace.map((o) =>
-          o.checkpoint === "result"
-            ? {
-                ...o,
-                value: {
-                  ...(o.value as Record<string, unknown>),
-                  maxActive: 2,
-                },
-              }
-            : o
-        ),
-    },
-  ],
-});
 
 type WaitBoundCase =
   | "wait-bound-timeout-abandons-queued-job-without-calling-fn"
@@ -1133,12 +1133,23 @@ oracleProperty<WaitBoundCase, unknown>({
         const p3 = queue.run(async () => "still-ran");
 
         let timedOutError = "";
+        let guardTimer: ReturnType<typeof setTimeout> | undefined;
         try {
-          await p2;
+          await Promise.race([
+            p2,
+            new Promise<never>((_, reject) => {
+              guardTimer = setTimeout(() => {
+                reject(new Error("wait-bound-never-timed-out"));
+              }, 250);
+            }),
+          ]);
         } catch (e) {
           timedOutError = e instanceof Error ? e.message : String(e);
+        } finally {
+          if (guardTimer) clearTimeout(guardTimer);
+          releaseFirst();
         }
-        releaseFirst();
+        p2.catch(() => undefined);
         await p1;
         const successorResult = await p3;
         await Promise.resolve();

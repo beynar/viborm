@@ -10,6 +10,7 @@ import type { DatabaseAdapter } from "@adapters/database-adapter";
 import { MySQLAdapter } from "@adapters/databases/mysql/mysql-adapter";
 import { PostgresAdapter } from "@adapters/databases/postgres/postgres-adapter";
 import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
+import { createNumericSetOperations } from "@adapters/shared/standard-sql";
 import { Sql, sql } from "@sql";
 import { recursiveTermCounts } from "@tests/fixtures/sql-shape";
 
@@ -636,6 +637,80 @@ describe("dialect physical SQL vocabulary", () => {
       sqlite.aggregates.decimalSumOperandPrecision("1".repeat(20))
     ).toBeUndefined();
     expect(sqlite.aggregates.decimalSumOperandPrecision("123")).toBe(3);
+  });
+
+  test("arithmetic assignment targets cover domain, nativeType, integer, and source options", () => {
+    const col = sql.raw`score`;
+    const src = sql.raw`prev_score`;
+    const by = sql`${2}`;
+
+    // PostgreSQL native integer guard vs plain arithmetic & explicit source
+    expectSql(
+      postgres.set.increment(col, by, {
+        domain: "int",
+        nativeType: { db: "pg", type: "smallint" },
+        source: src,
+      }),
+      "score = CASE WHEN prev_score IS NULL THEN NULL WHEN (CAST(prev_score AS BIGINT) + ?) BETWEEN -9007199254740991 AND 9007199254740991 THEN (CAST(prev_score AS BIGINT) + ?) ELSE CAST((CAST(prev_score AS BIGINT) + ?) AS INT) END",
+      [2, 2, 2]
+    );
+    expectSql(
+      postgres.set.decrement(col, by, {
+        domain: "int",
+        nativeType: { db: "mysql", type: "smallint" },
+      }),
+      "score = score - ?",
+      [2]
+    );
+    expectSql(
+      postgres.set.multiply(col, by, { domain: "bigint", source: src }),
+      "score = prev_score * ?",
+      [2]
+    );
+    expectSql(
+      postgres.set.divide(col, by, { domain: "number" }),
+      "score = score / ?",
+      [2]
+    );
+
+    // MySQL deltaOp with explicit source vs column default
+    expectSql(
+      mysql.set.increment(col, by, { source: src }),
+      "score = prev_score + ?",
+      [2]
+    );
+    expectSql(
+      mysql.set.divide(col, by, { source: src, integer: true }),
+      "score = TRUNCATE(prev_score / ?, 0)",
+      [2]
+    );
+
+    // SQLite domain-guarded arithmetic across number, int, bigint, and unguarded integer division
+    expect(
+      sqlite.set
+        .increment(col, by, { domain: "number", source: src })
+        .toStatement()
+    ).toContain("ABS(CAST(prev_score + ? AS REAL)) < 9e999");
+    expect(
+      sqlite.set.decrement(col, by, { domain: "int" }).toStatement()
+    ).toContain("BETWEEN -9007199254740991 AND 9007199254740991");
+    expect(
+      sqlite.set.multiply(col, by, { domain: "bigint" }).toStatement()
+    ).toContain("typeof(score * CAST(? AS INTEGER)) = 'integer'");
+    expectSql(
+      sqlite.set.divide(col, by, { integer: true }),
+      "score = score / CAST(? AS INTEGER)",
+      [2]
+    );
+
+    // Shared standard-sql deltaOp with and without explicit source
+    const standardNumeric = createNumericSetOperations();
+    expectSql(standardNumeric.increment(col, by), "score = score + ?", [2]);
+    expectSql(
+      standardNumeric.increment(col, by, { source: src }),
+      "score = prev_score + ?",
+      [2]
+    );
   });
 
   test("JSON builders cover empty and populated documents and portable paths", () => {
