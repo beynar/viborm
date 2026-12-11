@@ -5,6 +5,34 @@ Versioning.
 
 ## Unreleased
 
+## 1.19.2 — 2026-12-11
+
+Patch release shipping five production fixes surfaced while expanding the
+property-based oracle, mutation-auditing (`oracle-gaps`), and coverage suites
+across SQLite, PGlite, PostgreSQL 16, and MySQL 8.4 (#239–#250).
+
+### Fixed
+
+- **Injective composite-key identity in Raptor 3 nested writes (#240).**
+  Replaced delimiter-joined key names in `Store.#name` with structural encoding
+  so composite primary keys containing `"|"`, `Pending` generated-ID
+  placeholders, `BigInt`, or array components never collide or throw during
+  nested write planning.
+- **SQLite atomic numeric write guards (#240).** Guarded SQLite atomic
+  numeric operations (`increment`, `decrement`, `multiply`, `divide`) —
+  including native `upsert` conflict updates — against overflow and division
+  by zero, and prevented JSON batch-assertion collisions.
+- **PostgreSQL native integer arithmetic & quoted domains (#240).** Unified
+  native integer arithmetic across `SMALLINT`, `INTEGER`, and `BIGINT` columns
+  through safe-integer-guarded `BIGINT` expressions and preserved quoted
+  PostgreSQL domain names.
+- **Post-write batch error attribution (#246).** Fixed batch error attribution
+  in `batch-error-attribution` so post-write assertion failures map back to
+  their originating batch operation accurately.
+- **Studio fallback tracer & schema guards (#239).** Read unit failures from
+  the unit context in `@viborm/studio`'s fallback tracer, and restored empty
+  compound-ID and missing scalar-domain validation guards.
+
 ## 1.19.1 — 2026-12-09
 
 Patch release fixing four edge-case bugs uncovered by the new property-based
