@@ -1,5 +1,8 @@
 import { unsupportedVector } from "@errors";
-import type { NativeTypeDeclaration } from "@schema/scalars/native-types";
+import {
+  type NativeTypeDeclaration,
+  nativeTypeFor,
+} from "@schema/scalars/native-types";
 import { idStorageOf } from "@schema/scalars/string/id-domain";
 import { type Sql, sql } from "@sql";
 import { encodeMySqlDateTime } from "@validation/primitives/datetime-physical-codec";
@@ -124,6 +127,65 @@ const mysqlArithmeticFailure = sql`JSON_EXTRACT('x', '$')`;
 /** `CAST(<expr> AS DECIMAL(precision,scale))`, the width-declaring device. */
 const decimalCast = (expr: Sql, precision: number, scale: number): Sql =>
   sql`CAST(${expr} AS ${sql.raw(`DECIMAL(${precision},${scale})`)})`;
+
+const INTEGER_WIDTHS: Record<string, number> = {
+  TINYINT: 8,
+  SMALLINT: 16,
+  MEDIUMINT: 24,
+  BIGINT: 64,
+};
+
+// Non-strict sessions clamp out-of-range values. Guard the intersection of
+// the column's range and the logical safe integer or signed 64-bit range.
+function integerBounds(
+  domain: "int" | "bigint",
+  native?: NativeTypeDeclaration
+) {
+  const type =
+    nativeTypeFor(native, "mysql")?.type.toUpperCase() ??
+    (domain === "int" ? "INT" : "BIGINT");
+  const unsigned = type.includes("UNSIGNED");
+  const bits = INTEGER_WIDTHS[type.split(" ")[0]!] ?? 32;
+  const magnitude = Math.min(
+    bits - (unsigned ? 0 : 1),
+    domain === "int" ? 53 : 63
+  );
+  const limit = 2n ** BigInt(magnitude);
+  const min = unsigned ? 0n : magnitude === 53 ? 1n - limit : -limit;
+  return `${min} AND ${limit - 1n}`;
+}
+
+// Keep integer arithmetic exact even when mysql2 binds a number as DOUBLE.
+// ABS of signed INT64_MIN raises 1690 without promoting the CASE to DOUBLE.
+// NULLIF routes zero divisors through that same abort even in non-strict mode.
+const mysqlNumericAssign = (
+  column: Sql,
+  op: "+" | "-" | "*" | "/",
+  by: Sql,
+  target?: ArithmeticTarget
+): Sql => {
+  const src = target?.source ?? column;
+  const domain = target?.domain;
+  const operator = sql.raw(` ${op} `);
+  if (!domain)
+    return op === "/" && target?.integer
+      ? sql`${column} = TRUNCATE(${src} / ${by}, 0)`
+      : sql`${column} = ${src}${operator}${by}`;
+  const operand = domain === "number" ? by : decimalCast(by, 20, 0);
+  const divisor = sql`NULLIF(${operand}, 0)`;
+  const rhs =
+    op === "/"
+      ? domain === "number"
+        ? sql`${src} / ${divisor}`
+        : MYSQL_INTEGERS.quotient(src, divisor)
+      : sql`${src}${operator}${operand}`;
+  const bounds = sql.raw(
+    domain === "number"
+      ? "-1.7976931348623157e308 AND 1.7976931348623157e308"
+      : integerBounds(domain, target?.nativeType)
+  );
+  return sql`${column} = CASE WHEN ${src} IS NULL THEN NULL WHEN (${rhs}) BETWEEN ${bounds} THEN (${rhs}) ELSE ABS(CAST('-9223372036854775808' AS SIGNED)) END`;
+};
 
 /**
  * The signed unscaled COEFFICIENT of a logical `DECIMAL(p,s)` expression, as an
@@ -803,34 +865,22 @@ export class MySQLAdapter implements DatabaseAdapter {
     increment: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
       target?.decimal
         ? mysqlDecimalDelta(column, by, target.decimal, true)
-        : sql`${column} = ${target?.source ?? column} + ${by}`,
+        : mysqlNumericAssign(column, "+", by, target),
 
     decrement: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
       target?.decimal
         ? mysqlDecimalDelta(column, by, target.decimal, false)
-        : sql`${column} = ${target?.source ?? column} - ${by}`,
+        : mysqlNumericAssign(column, "-", by, target),
 
-    // A decimal target rounds the product back to the field's scale; every
-    // other numeric column keeps MySQL's native multiplication.
     multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
       target?.decimal
         ? mysqlDecimalMultiply(column, by, target.decimal)
-        : sql`${column} = ${target?.source ?? column} * ${by}`,
+        : mysqlNumericAssign(column, "*", by, target),
 
-    // MySQL `/` yields DECIMAL and rounds when assigned to an integer column.
-    // Truncate explicitly so integer division matches PostgreSQL and SQLite.
-    // A decimal target takes neither: `/` would round at
-    // `div_precision_increment` digits, so the exact half-even quotient rule
-    // decides the last digit instead.
-    divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql => {
-      if (target?.decimal) {
-        return mysqlDecimalDivide(column, by, target.decimal);
-      }
-      const src = target?.source ?? column;
-      return target?.integer
-        ? sql`${column} = TRUNCATE(${src} / ${by}, 0)`
-        : sql`${column} = ${src} / ${by}`;
-    },
+    divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
+      target?.decimal
+        ? mysqlDecimalDivide(column, by, target.decimal)
+        : mysqlNumericAssign(column, "/", by, target),
 
     push: (column: Sql, values: Sql): Sql =>
       sql`${column} = JSON_MERGE_PRESERVE(COALESCE(${column}, JSON_ARRAY()), ${values})`,

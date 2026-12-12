@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
-import { NestedWriteError } from "@errors";
+import { NestedWriteAssertionError, NestedWriteError } from "@errors";
 import { s } from "@schema";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import { afterEach, describe, it } from "vitest";
@@ -128,7 +128,7 @@ for (const [route, make] of [
       assert.deepEqual(await client.profile.findMany(), []);
     });
 
-    it("a lax delete of an occupied slot whose member was re-parented after the plan-time read converges to a no-op (N3, D-32)", async () => {
+    it("a lax delete after re-parenting retries only with an identified guard", async () => {
       // Only the batch-only route can observe a member between its plan-time
       // read and its batch; the live route serialises both in one transaction.
       if (route === "live") return;
@@ -140,11 +140,18 @@ for (const [route, make] of [
           .prepare('UPDATE "n2_profiles" SET "userId" = ? WHERE "id" = ?')
           .run("u2", "pr1");
       };
-      const updated = await client.user.update({
-        where: { id: "u1" },
-        data: { name: "Renamed", profile: { delete: true } },
-      });
-      assert.deepEqual(updated, { id: "u1", name: "Renamed" });
+      const update = () =>
+        client.user.update({
+          where: { id: "u1" },
+          data: { name: "Renamed", profile: { delete: true } },
+        });
+      if (route === "batch-only without a statement index") {
+        await assert.rejects(async () => update(), NestedWriteAssertionError);
+        assert.equal(
+          (await client.user.findUnique({ where: { id: "u1" } }))?.name,
+          "Owner"
+        );
+      } else assert.deepEqual(await update(), { id: "u1", name: "Renamed" });
       // The slot as the race left it is empty: nothing is deleted, in however
       // many batches the call takes.
       assert.deepEqual(await client.profile.findMany(), [
@@ -152,7 +159,7 @@ for (const [route, make] of [
       ]);
     });
 
-    it("the strict form looks again once: a member read then re-parented while another row takes its selector is the row deleted", async () => {
+    it("a strict delete after selector reassignment retries only with an identified guard", async () => {
       if (route === "live") return;
       const client = await world();
       await client.user.create({ data: { id: "u2", name: "Other" } });
@@ -173,12 +180,15 @@ for (const [route, make] of [
           .prepare('UPDATE "n2_posts" SET "slug" = ? WHERE "id" = ?')
           .run("x", "pb");
       };
-      // The row found then gone is looked for again, once: the member that
-      // answers the selector now is the one the call deletes.
-      await client.user.update({
-        where: { id: "u1" },
-        data: { posts: { delete: [{ slug: "x" }] } },
-      });
+      const update = () =>
+        client.user.update({
+          where: { id: "u1" },
+          data: { posts: { delete: [{ slug: "x" }] } },
+        });
+      const unindexed = route === "batch-only without a statement index";
+      if (unindexed)
+        await assert.rejects(async () => update(), NestedWriteAssertionError);
+      else await update();
       assert.deepEqual(
         (await client.post.findMany({ orderBy: { id: "asc" } })).map((post) => [
           post.id,
@@ -187,6 +197,7 @@ for (const [route, make] of [
         ]),
         [
           ["pa", "u2", null],
+          ...(unindexed ? [["pb", "u1", "x"]] : []),
           ["po1", null, null],
         ]
       );
@@ -212,9 +223,9 @@ for (const [route, make] of [
             posts: { disconnect: [{ id: "p1" }], connect: [{ id: "p3" }] },
           },
         });
-      });
-      // The planning reads' batch, then the unit: no recovery.
-      assert.equal(driver.batchCalls, 2, `batches: ${driver.batchCalls}`);
+      }, NestedWriteAssertionError);
+      // The failed unit is the only batch. No post-rollback probes.
+      assert.equal(driver.batchCalls, 1, `batches: ${driver.batchCalls}`);
       assert.deepEqual(await client.user.findMany(), [
         { id: "u1", name: "Owner" },
       ]);
@@ -226,7 +237,7 @@ for (const [route, make] of [
       );
     });
 
-    it("a member removed after the plan-time read, on a transport that reports no statement index: the call asks which premise stopped it and runs once more", async () => {
+    it("unindexed competing guards leave the entire call rolled back after re-parenting", async () => {
       if (route !== "batch-only without a statement index") return;
       const client = await world();
       await client.user.create({ data: { id: "u2", name: "Other" } });
@@ -239,18 +250,20 @@ for (const [route, make] of [
           .prepare('UPDATE "n2_profiles" SET "userId" = ? WHERE "id" = ?')
           .run("u2", "pr1");
       };
-      await client.user.update({
-        where: { id: "u1" },
-        data: {
-          name: "Renamed",
-          profile: { delete: true },
-          posts: { connect: [{ id: "p3" }] },
-        },
-      });
-      // The slot is empty as the race left it: nothing is deleted, and the
-      // rest of the call is written.
+      await assert.rejects(
+        async () =>
+          client.user.update({
+            where: { id: "u1" },
+            data: {
+              name: "Renamed",
+              profile: { delete: true },
+              posts: { connect: [{ id: "p3" }] },
+            },
+          }),
+        NestedWriteAssertionError
+      );
       assert.deepEqual(await client.user.findMany({ orderBy: { id: "asc" } }), [
-        { id: "u1", name: "Renamed" },
+        { id: "u1", name: "Owner" },
         { id: "u2", name: "Other" },
       ]);
       assert.deepEqual(await client.profile.findMany(), [
@@ -260,7 +273,7 @@ for (const [route, make] of [
         (await client.post.findMany({ where: { id: "p3" } })).map(
           (post) => post.userId
         ),
-        ["u1"]
+        [null]
       );
     });
 

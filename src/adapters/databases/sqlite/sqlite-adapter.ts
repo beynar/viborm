@@ -78,6 +78,7 @@ import {
   pipeConcat,
   stringifyJson,
 } from "../../shared/standard-sql";
+import { SQLITE_ABORT } from "./storage/datetime";
 import {
   defaultSqliteFts5IndexName,
   formatSqliteFts5Query,
@@ -178,11 +179,8 @@ const guardedCoefficientAssignment = (
 ): Sql =>
   sql`${column} = CASE WHEN ${source} IS NULL OR ${safe} THEN ${value} ELSE ${overflowCoefficient(descriptor)} END`;
 
-// `zeroblob(2147483648)` exceeds SQLite's hard 2 GiB SQLITE_MAX_LENGTH limit
-// before allocating any memory, aborting atomically with SQLITE_TOOBIG. Using a
-// non-JSON core function keeps arithmetic aborts distinct from nested-write
-// existence assertions (`malformed JSON`) in batches without statement indexes.
-const SQLITE_ARITHMETIC_ABORT = sql.raw("zeroblob(2147483648)");
+// SQLite's integer overflow maps to V2005, independently of JSON assertions.
+const SQLITE_ARITHMETIC_ABORT = sql.raw(SQLITE_ABORT);
 
 const sqliteNumericAssign = (
   column: Sql,

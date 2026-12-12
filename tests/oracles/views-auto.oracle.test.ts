@@ -5,6 +5,7 @@ import {
 } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
+import { ForeignKeyError } from "@errors";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -723,6 +724,11 @@ async function executeVaCommandLive(
               memo: "outer-committed",
             },
           });
+          const rollback = new Error("intentional-savepoint-abort");
+          // A preceding cascade can have removed the requested destination.
+          const destination = await tx.shop.findUnique({
+            where: { id: cmd.innerShopId },
+          });
           // Inner savepoint mutates source & views, then aborts cleanly
           try {
             await tx.$transaction(async (sp) => {
@@ -738,12 +744,27 @@ async function executeVaCommandLive(
               });
               await sp.sale.updateMany({
                 where: { id: cmd.innerMoveSaleId },
-                data: { shopId: cmd.innerShopId, status: "paid", amount: 888 },
+                data: {
+                  shopId: destination?.id ?? cmd.outerShopId,
+                  status: "paid",
+                  amount: 888,
+                },
               });
-              throw new Error("intentional-savepoint-abort");
+              const inner = await sp.paidView.findMany({
+                where: { id: "sp_rolled_back" },
+              });
+              if (
+                inner.length !== 1 ||
+                inner[0]?.shopId !== cmd.outerShopId ||
+                inner[0]?.amount !== 999
+              ) {
+                throw new Error("Savepoint insert missing from the paid view");
+              }
+              throw rollback;
             });
-          } catch {
-            // Any error inside the nested savepoint rolls back ONLY the savepoint.
+            throw new Error("Savepoint did not propagate the rollback");
+          } catch (error) {
+            if (error !== rollback) throw error;
           }
         });
         return true;
@@ -753,7 +774,9 @@ async function executeVaCommandLive(
         throw new Error(String(_never));
       }
     }
-  } catch {
+  } catch (error) {
+    if (cmd.kind === "savepointRollback" && !(error instanceof ForeignKeyError))
+      throw error;
     return false;
   }
 }
@@ -1059,7 +1082,11 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
         if (cmd.kind === "cascadeDelete" && cmd.target === "customer") {
           observe("reach", "customerSetNullUpdatesFilteredView");
         }
-        if (cmd.kind === "savepointRollback") {
+        if (
+          cmd.kind === "savepointRollback" &&
+          pg.stepMismatch === null &&
+          sq.stepMismatch === null
+        ) {
           observe("reach", "savepointRollbackRevertsViewTrigger");
         }
         if (cmd.kind === "upsertSale") {

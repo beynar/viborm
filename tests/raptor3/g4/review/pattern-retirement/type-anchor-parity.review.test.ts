@@ -35,7 +35,6 @@ import type {
   PreparedBatchGuard,
   PreparedGuardFailure,
 } from "@query-engine/types";
-import { sql } from "@sql";
 import { describe, expect, test } from "vitest";
 
 /** The base's `createFailureError`, verbatim. Nothing here imports the engine. */
@@ -65,8 +64,6 @@ function oracleFailureError(
 
 class ProbeDriver extends Driver<null, null> {
   readonly adapter: DatabaseAdapter = new PostgresAdapter();
-  /** Every guard re-probe answers "the premise still holds". */
-  probeRows: unknown[] = [{ found: 1 }];
 
   constructor(dialect: Dialect = "postgresql") {
     super(dialect, `pattern-retirement-review-${dialect}`);
@@ -81,7 +78,7 @@ class ProbeDriver extends Driver<null, null> {
   }
 
   protected async execute<T>(): Promise<{ rows: T[]; rowCount: number }> {
-    return { rows: this.probeRows as T[], rowCount: this.probeRows.length };
+    throw new Error("Unexpected guard re-probe");
   }
 
   protected async executeRaw<T>(): Promise<{ rows: T[]; rowCount: number }> {
@@ -103,8 +100,6 @@ const guardFor = (
   operation: Operation = "update"
 ): PreparedBatchGuard => ({
   queryIndex,
-  premise: "exists",
-  probe: sql`select 1`,
   failure,
   model,
   operation,
@@ -198,10 +193,8 @@ describe("D-15 type anchor: the relocated failure construction is the base's", (
       );
     });
 
-    test(`re-probe attribution matches the oracle — ${arm.label}`, async () => {
+    test(`unindexed attribution matches the oracle — ${arm.label}`, async () => {
       const driver = new ProbeDriver();
-      // An `exists` premise whose probe comes back EMPTY: the guard fired.
-      driver.probeRows = [];
       const raised = new NestedWriteAssertionError("assertion failed");
 
       const attributed = await attributeOperationBatchError(
@@ -279,7 +272,7 @@ describe("D-15 type anchor: the attribution rules the move must not have changed
     expect(attributed).toBe(raised);
   });
 
-  test("two identical guards whose probes stay clean ARE attributable", async () => {
+  test("two identical guards are attributable without a provider index", async () => {
     const driver = new ProbeDriver();
     const raised = new NestedWriteAssertionError("assertion failed");
     const failure: PreparedGuardFailure = {

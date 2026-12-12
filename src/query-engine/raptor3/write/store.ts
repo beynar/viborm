@@ -27,6 +27,7 @@ import {
   fromEntries,
   hasOwn,
   isArr,
+  keyPart,
   nameOf,
   objKeys,
   pushTo,
@@ -117,21 +118,7 @@ const UNHEARD = Symbol("unheard");
 const PASSED = Symbol("passed");
 export const SEVERAL = Symbol("several");
 
-export const text = (value: unknown): string =>
-  JSON.stringify(value, (_, each) =>
-    typeof each === "bigint" ? `${each}n` : each
-  );
-
-const keyPart = (v: unknown): unknown => {
-  if (v === null || typeof v === "boolean" || typeof v === "string") return v;
-  if (v === undefined) return ["u"];
-  if (typeof v === "number" || typeof v === "bigint") return ["n", `${v}`];
-  if (v instanceof Date) return ["d", `${v.getTime()}`];
-  if (v instanceof Uint8Array) return ["b", ...v];
-  if (isArr(v)) return ["a", v.map(keyPart)];
-  if (v instanceof Pending) return ["p", `${v}`];
-  return ["o", String(v)];
-};
+export const text = (value: unknown): string => JSON.stringify(keyPart(value));
 
 const pick = (row: Input, fields: Iterable<string>): Input => {
   const out: Input = {};
@@ -885,7 +872,7 @@ export class Store {
         member.edge.name,
         this.#name(member.edge.source, member.of),
         member.edge.kind === "reference" && [
-          ...member.edge.pairs.map((pair) => String(member.of[pair.source])),
+          ...member.edge.pairs.map((pair) => member.of[pair.source]),
           member.edge.discriminator?.side === "source" &&
             member.of[member.edge.discriminator.field],
         ],

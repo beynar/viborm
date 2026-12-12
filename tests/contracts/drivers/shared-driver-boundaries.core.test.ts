@@ -129,11 +129,11 @@ describe("batch assertion attribution", () => {
     ["mysql", "SELECT value + 1", false],
     ["sqlite", "SELECT value -> '$.id'", true],
     ["sqlite", "SELECT value + 1", false],
-    // A bound `in` list reads JSON the adapter stringified (engine-09).
+    // SQL text alone does not prove the adapter serialized the list.
     [
       "sqlite",
       "DELETE FROM t WHERE id IN (SELECT value FROM json_each(?))",
-      false,
+      true,
     ],
     ["sqlite", "SELECT 1 FROM json_each(?) AS required", true],
   ] as const)("%s classifies %s with collision=%s", (dialect, statement, expected) => {

@@ -1,5 +1,6 @@
 import { batchMayContainAssertionCollision } from "@drivers/error-mapping";
-import type { AnyDriver, QueryExecutionContext } from "@drivers/exports";
+import type { AnyDriver } from "@drivers/exports";
+import type { BatchQuery } from "@drivers/types";
 import {
   ForbiddenError,
   ForeignKeyError,
@@ -45,80 +46,51 @@ export function createFailureError(
   return error;
 }
 
-const READ_ONLY_SQL = /^\s*select\b/i;
-
 const toFailureError = (guard: PreparedBatchGuard): Error =>
   createFailureError(guard.failure, guard.model, guard.operation);
 
 /**
- * Attribute a native-batch assertion failure to the guard that raised it (P6
- * pure-leaf extraction, consumed by the client's shared-batch path): a
- * `NestedWriteAssertionError` carries the index of the offending statement when
- * the driver surfaces it, else each guard's probe is re-run to locate the
- * violated precondition. The attributed error reconstructs the guard's typed
- * failure with the correct model/operation.
- *
- * The re-probe runs AFTER the atomic batch rolled back, which makes it blind to
- * two sibling-write classes: a premise broken by a sibling write is restored by
- * rollback and probes clean, while a premise SATISFIED by an earlier write in
- * the same batch (e.g. `[create(x), update(x), update(missing)]`) is undone by
- * rollback and probes violated even though it succeeded in-batch. Guards after
- * the first mutating statement therefore cannot be blamed by post-rollback
- * probing: when every remaining candidate guard would raise the same failure for
- * the same model/operation, whichever fired produces the same error; when they
- * disagree (or an ordinary statement could raise the dialect's assertion
- * signature), the raw driver-mapped error stands unattributed.
+ * Only a provider index identifies a failing guard. Raw and rewritten statements
+ * can mutate even when they look like reads. Rollback undoes those effects and
+ * concurrent commits can change any premise before a re-probe. Without an
+ * index, attribute only when all possible owners agree.
  */
-export async function attributeOperationBatchError(
+export function batchGuard(
+  error: NestedWriteAssertionError,
+  guards: readonly PreparedBatchGuard[],
+  driver: AnyDriver,
+  statements: readonly BatchQuery[]
+): PreparedBatchGuard | Error {
+  const { statementIndex } = error.meta;
+  if (typeof statementIndex === "number")
+    return guards.find((guard) => guard.queryIndex === statementIndex) ?? error;
+  const [candidate] = guards;
+  if (!candidate)
+    return new NestedWriteError(NESTED_WRITE_ASSERTION_FLOOR_MESSAGE, "", {
+      code: VibORMErrorCode.NESTED_WRITE_ASSERTION_FAILED,
+      cause: error,
+    });
+  if (
+    guards.every((g) => sameAttribution(g, candidate)) &&
+    !batchMayContainAssertionCollision(
+      statements,
+      driver.dialect,
+      new Set(guards.map((g) => g.queryIndex))
+    )
+  )
+    return candidate;
+  return error;
+}
+
+export function attributeOperationBatchError(
   error: unknown,
   guards: readonly PreparedBatchGuard[],
   driver: AnyDriver,
-  statements: readonly {
-    readonly sql: string;
-    readonly context?: QueryExecutionContext;
-  }[] = []
-): Promise<unknown> {
+  statements: readonly BatchQuery[] = []
+): unknown {
   if (!(error instanceof NestedWriteAssertionError)) return error;
-  const { statementIndex } = error.meta;
-  if (typeof statementIndex === "number") {
-    const guard = guards.find((c) => c.queryIndex === statementIndex);
-    return guard ? toFailureError(guard) : error;
-  }
-  const guardIndexes = new Set(guards.map((g) => g.queryIndex));
-  if (
-    guards.length > 0 &&
-    batchMayContainAssertionCollision(statements, driver.dialect, guardIndexes)
-  ) {
-    return error;
-  }
-  const firstWrite = statements.findIndex(
-    (s, i) => !(guardIndexes.has(i) || READ_ONLY_SQL.test(s.sql))
-  );
-  const unresolved: PreparedBatchGuard[] = [];
-  for (const guard of guards) {
-    if (firstWrite !== -1 && guard.queryIndex > firstWrite) {
-      unresolved.push(guard);
-      continue;
-    }
-    const { rows } = await driver._execute(
-      guard.probe,
-      statements[guard.queryIndex]?.context
-    );
-    if (rows.length > 0 !== (guard.premise === "exists")) {
-      return toFailureError(guard);
-    }
-  }
-  const remaining = unresolved.length ? unresolved : guards;
-  const [candidate] = remaining;
-  if (candidate) {
-    return remaining.every((g) => sameAttribution(g, candidate))
-      ? toFailureError(candidate)
-      : error;
-  }
-  return new NestedWriteError(NESTED_WRITE_ASSERTION_FLOOR_MESSAGE, "", {
-    code: VibORMErrorCode.NESTED_WRITE_ASSERTION_FAILED,
-    cause: error,
-  });
+  const guard = batchGuard(error, guards, driver, statements);
+  return guard instanceof Error ? guard : toFailureError(guard);
 }
 
 /**

@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { createClient } from "@client/client";
-import { NestedWriteError } from "@errors";
+import { NestedWriteAssertionError, NestedWriteError } from "@errors";
 import { s } from "@schema";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import { afterEach, describe, it } from "vitest";
@@ -403,7 +403,9 @@ for (const [route, make] of [
               },
             },
           }),
-        (error: unknown) => error instanceof NestedWriteError
+        route === "batch-only without a statement index"
+          ? NestedWriteAssertionError
+          : NestedWriteError
       );
       assert.deepEqual(
         (await client.post.findMany({ orderBy: { id: "asc" } })).map((row) => [

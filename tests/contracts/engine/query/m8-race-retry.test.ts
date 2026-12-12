@@ -24,7 +24,7 @@ import { describe, expect, test } from "vitest";
  *
  *  1. Un-attributable abort surfaces HARD. A planned-mode atomic batch that
  *     aborts on an assertion the ladder cannot attribute (no statement index,
- *     no re-probeable violated premise) surfaces the typed step-4 fallback
+ *     no declared guard) surfaces the typed step-4 fallback
  *     (`NestedWriteError`, NESTED_WRITE_ASSERTION_FAILED, non-raceable) — never
  *     a silent success, never a raceable classification. Because it is
  *     non-raceable, the retry wrapper does NOT re-run it.
@@ -103,7 +103,7 @@ class CountingBatchDriver extends PGliteDriver {
 /** A batch-only PGlite driver whose FIRST atomic batch aborts with a synthetic
  *  `NestedWriteAssertionError` carrying NO statement index — the un-attributable
  *  case (§7.3 step 4). Used on a guard-free create tree, so the ladder finds no
- *  registered premise to re-probe and lands on the typed floor. Counts batches
+ *  registered guard and lands on the typed floor. Counts batches
  *  so a (wrongly authorized) retry is visible. */
 class UnattributableAbortDriver extends PGliteDriver {
   override readonly supportsTransactions = false;
@@ -117,7 +117,7 @@ class UnattributableAbortDriver extends PGliteDriver {
     this.batchCount++;
     // A generic assertion abort with no statementIndex meta — the driver could
     // not tell the query engine WHICH statement failed. The ladder cannot index-
-    // attribute it (step 2), the create tree registered no guards to re-probe
+    // attribute it (step 2), the create tree registered no guards
     // (step 3), so it must land on the typed non-raceable floor (step 4).
     return Promise.reject(
       new NestedWriteAssertionError("simulated un-attributable batch abort")
@@ -166,8 +166,7 @@ describe("M8 race-retry classification", () => {
       let error: unknown;
       try {
         // A guard-free child-holds-FK create tree (no connect, no correlated
-        // update) — the ladder has no registered premise to attribute or
-        // re-probe, so the synthetic assertion abort lands on step 4. The
+        // update) — the ladder has no registered guard, so the synthetic assertion abort lands on step 4. The
         // `include` keeps the tree on the batch route (see the file header).
         await client.user.create({
           data: {
@@ -237,8 +236,10 @@ describe("M8 race-retry classification", () => {
         error = caught;
       }
 
-      expect(error).toBeInstanceOf(NestedWriteError);
-      expect((error as NestedWriteError).meta.raceable).toBeUndefined();
+      expect(error).toBeInstanceOf(NestedWriteAssertionError);
+      expect(error).toMatchObject({ code: "V7006" });
+      if (error instanceof NestedWriteAssertionError)
+        expect(error.meta.raceable).toBeUndefined();
       // No retry on a non-raceable failure: the root is read once at most.
       expect(driver.locateProbes).toBeLessThanOrEqual(1);
     }

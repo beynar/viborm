@@ -5,6 +5,8 @@ import {
   ClientInitializationError,
   ForbiddenError,
   NestedWriteError,
+  NotFoundError,
+  UniqueConstraintError,
   ValidationError,
 } from "@errors";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -2400,6 +2402,7 @@ function cloneDataset(d: Dataset): MutableDataset {
 }
 
 interface RbacWriteStepResult {
+  readonly refusal?: "forbidden" | "hidden" | "notFound" | "duplicate";
   readonly ok: boolean;
   readonly count?: number;
   readonly access?: ReadonlyArray<{
@@ -2470,14 +2473,13 @@ function runRbacWriteHistoryOnModel(
         const exists = data.tasks.some((t) => t.id === cmd.id);
         const projExists = data.projects.some((p) => p.id === cmd.projectId);
         const allowed =
-          !exists &&
           projExists &&
           canTaskCreateInModel(data, actor, scopes, {
             orgId: cmd.orgId,
             projectId: cmd.projectId,
             archived: cmd.archived,
           });
-        if (allowed) {
+        if (allowed && !exists) {
           data.tasks.push({
             id: cmd.id,
             orgId: cmd.orgId,
@@ -2491,7 +2493,10 @@ function runRbacWriteHistoryOnModel(
           });
           steps.push({ ok: true });
         } else {
-          steps.push({ ok: false });
+          steps.push({
+            ok: false,
+            refusal: allowed ? "duplicate" : "forbidden",
+          });
         }
         break;
       }
@@ -2501,7 +2506,7 @@ function runRbacWriteHistoryOnModel(
         );
         const targetProj = data.projects.find((p) => p.id === cmd.newProjectId);
         if (!(taskRow && targetProj)) {
-          steps.push({ ok: false });
+          steps.push({ ok: false, refusal: "notFound" });
           break;
         }
         // `only` pre-mutation check: writing `secret` replaces `update` with `writeSecret`
@@ -2509,7 +2514,7 @@ function runRbacWriteHistoryOnModel(
           ? evaluator.canTask(taskRow, "writeSecret")
           : evaluator.canTask(taskRow, "update");
         if (!preAllowed) {
-          steps.push({ ok: false });
+          steps.push({ ok: false, refusal: "hidden" });
           break;
         }
         // Post-mutation `check` evaluates `create` rule on the produced row when
@@ -2534,7 +2539,7 @@ function runRbacWriteHistoryOnModel(
         // Wait: in `updateTask`, we ALWAYS write `archived` and `projectId`, so
         // `check` ALWAYS runs on `candidate`!
         if (!postAllowed) {
-          steps.push({ ok: false });
+          steps.push({ ok: false, refusal: "forbidden" });
           break;
         }
         taskRow.title = candidate.title;
@@ -2562,7 +2567,7 @@ function runRbacWriteHistoryOnModel(
           (t) => t.id === cmd.taskId && t.deletedAt === null
         );
         if (!(taskRow && evaluator.canTask(taskRow, "delete"))) {
-          steps.push({ ok: false });
+          steps.push({ ok: false, refusal: "notFound" });
           break;
         }
         taskRow.deletedAt = DELETED_TS;
@@ -2701,8 +2706,12 @@ async function runRbacWriteHistoryOnClient(
             },
           });
           steps.push({ ok: true });
-        } catch {
-          steps.push({ ok: false });
+        } catch (error) {
+          if (error instanceof ForbiddenError)
+            steps.push({ ok: false, refusal: "forbidden" });
+          else if (error instanceof UniqueConstraintError)
+            steps.push({ ok: false, refusal: "duplicate" });
+          else throw error;
         }
         break;
       }
@@ -2718,29 +2727,38 @@ async function runRbacWriteHistoryOnClient(
             },
           });
           steps.push({ ok: true });
-        } catch {
-          steps.push({ ok: false });
+        } catch (error) {
+          if (error instanceof ForbiddenError)
+            steps.push({ ok: false, refusal: "forbidden" });
+          else if (error instanceof NotFoundError) {
+            // A precondition denial hides an existing task behind NotFound.
+            const task = await raw.task.findUnique({
+              where: { id: cmd.taskId },
+              select: { deletedAt: true },
+            });
+            steps.push({
+              ok: false,
+              refusal: task?.deletedAt === null ? "hidden" : "notFound",
+            });
+          } else throw error;
         }
         break;
       }
       case "updateManyTasks": {
-        try {
-          const res = (await scoped.task.updateMany({
-            where: { archived: cmd.archivedFilter },
-            data: { title: cmd.newTitle },
-          })) as { count: number };
-          steps.push({ ok: true, count: res.count });
-        } catch {
-          steps.push({ ok: false });
-        }
+        const res = await scoped.task.updateMany({
+          where: { archived: cmd.archivedFilter },
+          data: { title: cmd.newTitle },
+        });
+        steps.push({ ok: true, count: res.count });
         break;
       }
       case "deleteTask": {
         try {
           await scoped.task.delete({ where: { id: cmd.taskId } });
           steps.push({ ok: true });
-        } catch {
-          steps.push({ ok: false });
+        } catch (error) {
+          if (!(error instanceof NotFoundError)) throw error;
+          steps.push({ ok: false, refusal: "notFound" });
         }
         break;
       }
@@ -2861,6 +2879,17 @@ const FIXED_WRITE_GATE_HISTORY: readonly RbacWriteCmd[] = [
   { kind: "deleteTask", actorIdx: 1, scopeIdx: 0, taskId: "t1" },
   // Probe $access for manager
   { kind: "probeAccess", actorIdx: 1, scopeIdx: 0 },
+  // Even an admin finds no live row after the manager's delete.
+  {
+    kind: "updateTask",
+    actorIdx: 0,
+    scopeIdx: 0,
+    taskId: "t1",
+    newTitle: "Renamed-B",
+    newArchived: false,
+    newProjectId: "p1",
+    writeSecret: true,
+  },
 ];
 
 oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
@@ -2946,9 +2975,12 @@ oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
       const cmd = commands[i]!;
       const res = pg.steps[i]!;
       if (cmd.kind === "createTask") {
-        out.add(res.ok ? "createAllowed" : "createRefusedByGate");
+        if (res.ok) out.add("createAllowed");
+        else if (res.refusal === "forbidden") out.add("createRefusedByGate");
       } else if (cmd.kind === "updateTask") {
-        out.add(res.ok ? "updateAllowed" : "updateRefusedByCheckOrField");
+        if (res.ok) out.add("updateAllowed");
+        else if (res.refusal === "forbidden" || res.refusal === "hidden")
+          out.add("updateRefusedByCheckOrField");
       } else if (
         cmd.kind === "updateManyTasks" &&
         res.ok &&

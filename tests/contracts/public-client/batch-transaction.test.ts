@@ -23,6 +23,7 @@ import {
   PendingOperation,
 } from "@query-engine/pending-operation";
 import { s } from "@schema";
+import { extension, sql, statement, unit } from "@src/index";
 import { batchPrimaryKeyDataflowSchema } from "@tests/fixtures/batch-primary-key-dataflow-schema";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import {
@@ -933,16 +934,9 @@ describe("$transaction([...]) with statement-free operations", () => {
   });
 });
 
-/**
- * On a batch-only driver an `update` / `delete` carries its root presence check
- * as an in-batch GUARD whose declared failure is `notFound`. When the guard
- * fires, the client attributes the abort by re-probing each guard's premise —
- * but the atomic batch has already rolled back by then, so a premise a SIBLING
- * operation broke inside the same batch holds again and blames nobody. The raw
- * driver-mapped `NestedWriteAssertionError` (V7006, no Prisma code, a message
- * about connect/disconnect targets) then escaped in place of the guard's own
- * `NotFoundError` / P2025 that the transaction path produces.
- */
+// A batch-only update or delete checks root presence inside the batch.
+// After rollback a single possible failure remains attributable, while
+// competing failures need a provider statement index.
 describe("$transaction([...]) guard attribution after rollback", () => {
   const bootBatchOnly = async () => {
     const family = getFamily();
@@ -957,6 +951,68 @@ describe("$transaction([...]) guard attribution after rollback", () => {
       }),
     });
   };
+
+  test("a volatile raw SELECT can satisfy an earlier guard until rollback", async () => {
+    const db = await bootBatchOnly();
+    const { database, namespace } = getFamily();
+    try {
+      await database.exec(`CREATE FUNCTION "${namespace}".put_author() RETURNS void LANGUAGE SQL VOLATILE AS $$
+        INSERT INTO "${namespace}"."user" (id, name, email) VALUES ('a', 'A', 'a@test.com')
+      $$`);
+      await expect(
+        withTransactions(db).$transaction([
+          db.$queryRawUnsafe(`SELECT "${namespace}".put_author()`),
+          db.user.update({ where: { id: "a" }, data: { name: "changed" } }),
+          db.post.update({
+            where: { id: "missing" },
+            data: { title: "changed" },
+          }),
+        ])
+      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+      expect(await db.user.findUnique({ where: { id: "a" } })).toBeNull();
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
+  test("a commit after rollback cannot exonerate the first failed guard", async () => {
+    const { database, namespace } = getFamily();
+    class RacingDriver extends BatchOnlyPGliteDriver {
+      protected override async executeBatch<T>(
+        connection: PGlite | Transaction,
+        queries: BatchQuery[]
+      ) {
+        try {
+          return await super.executeBatch<T>(connection, queries);
+        } catch (error) {
+          await database.exec(
+            `INSERT INTO "${namespace}"."user" (id, name, email) VALUES ('a', 'A', 'a@test.com')`
+          );
+          throw error;
+        }
+      }
+    }
+    const db = createClient({
+      schema,
+      driver: new RacingDriver({ client: database, namespace }),
+    });
+    try {
+      await expect(
+        withTransactions(db).$transaction([
+          db.user.update({ where: { id: "a" }, data: { name: "changed" } }),
+          db.post.update({
+            where: { id: "missing" },
+            data: { title: "changed" },
+          }),
+        ])
+      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+      expect(
+        await client.user.findUnique({ where: { id: "a" } })
+      ).toMatchObject({ name: "A" });
+    } finally {
+      await db.$disconnect();
+    }
+  });
 
   test("batch-only: a sibling delete makes the update's own NotFoundError", async () => {
     const batchOnlyClient = await bootBatchOnly();
@@ -1048,11 +1104,11 @@ describe("$transaction([...]) guard attribution after rollback", () => {
     ]);
   });
 
-  test("batch-only: a premise the rollback does NOT restore is still attributed to its own guard", async () => {
+  test("batch-only: unindexed parent and connect guards disagree, standalone connect remains typed", async () => {
     const batchOnlyClient = await bootBatchOnly();
     try {
-      // As an array member the operation rides the array's batch, and the
-      // guard that stops it is attributed the same way.
+      // The parent could have appeared after rollback. Neither guard can
+      // identify itself from the current database contents.
       await expect(
         withTransactions(batchOnlyClient).$transaction([
           batchOnlyClient.user.update({
@@ -1060,15 +1116,8 @@ describe("$transaction([...]) guard attribution after rollback", () => {
             data: { posts: { connect: { id: "never-existed" } } },
           }),
         ])
-      ).rejects.toMatchObject({
-        name: "NestedWriteError",
-        message: expect.stringContaining("target not found"),
-      });
+      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
 
-      // The attribution fact this cell owns: the SAME operation submitted on
-      // its own batches on this batch-only driver. Connecting a post that never existed: the re-probe
-      // still fails after the rollback, so this path was already attributed and
-      // must stay that way.
       await expect(
         batchOnlyClient.user.update({
           where: { id: "b" },
@@ -1260,6 +1309,114 @@ describe("$transaction([...]) attribution of a failure no guard caused", () => {
  * JSON" the moment the filter reaches it.
  */
 describe("$transaction([...]) attribution on the SQLite dialect", () => {
+  test("raw json_each cannot blame a user update guard", async () => {
+    const db = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
+    try {
+      await syncLiveSchema(db);
+      await db.user.create({
+        data: { id: "a", name: "A", email: "a@test.com" },
+      });
+      await expect(
+        withTransactions(db).$transaction([
+          db.$queryRawUnsafe(
+            "SELECT * FROM (SELECT * FROM json_each(?))",
+            "bad"
+          ),
+          db.user.update({ where: { id: "a" }, data: { name: "changed" } }),
+        ])
+      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
+  test("an adapter-serialized json_each list still permits guard attribution", async () => {
+    const db = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
+    try {
+      await syncLiveSchema(db);
+      const ids = Array.from({ length: 30 }, (_, i) => String(i));
+      await expect(
+        withTransactions(db).$transaction([
+          db.user.findMany({ where: { id: { in: ids } } }),
+          db.user.update({
+            where: { id: "missing" },
+            data: { name: "changed" },
+          }),
+        ])
+      ).rejects.toMatchObject({ name: "NotFoundError" });
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
+  test("a rewrite introducing json_each cannot blame a user update guard", async () => {
+    const base = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
+    try {
+      await syncLiveSchema(base);
+      await base.user.create({
+        data: { id: "a", name: "A", email: "a@test.com" },
+      });
+      const db = base.$extends(
+        extension(
+          "bad-json",
+          unit(
+            (u, next) =>
+              next(
+                u.operation === "findMany"
+                  ? sql`SELECT * FROM (SELECT * FROM json_each(${"bad"}))`
+                  : statement(u)
+              ),
+            ["statement"],
+            { rewrites: true }
+          )
+        )
+      );
+      await expect(
+        withTransactions(db).$transaction([
+          db.user.findMany(),
+          db.user.update({ where: { id: "a" }, data: { name: "changed" } }),
+        ])
+      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+    } finally {
+      await base.$disconnect();
+    }
+  });
+
+  test("standalone guards cannot blame missing children after a concurrent insert", async () => {
+    class RacingDriver extends BatchOnlySQLite3Driver {
+      protected override async executeBatch<T>(
+        client: Database.Database,
+        queries: BatchQuery[]
+      ) {
+        try {
+          return await super.executeBatch<T>(client, queries);
+        } catch (error) {
+          client.exec(
+            "INSERT INTO user (id, name, email) VALUES ('a', 'A', 'a@test.com')"
+          );
+          throw error;
+        }
+      }
+    }
+    const db = createClient({ schema, driver: new RacingDriver() });
+    try {
+      await syncLiveSchema(db);
+      await expect(
+        db.user.update({
+          where: { id: "a" },
+          data: {
+            posts: { connect: [{ id: "missing1" }, { id: "missing2" }] },
+          },
+        })
+      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+      expect(await db.user.findUnique({ where: { id: "a" } })).toMatchObject({
+        name: "A",
+      });
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
   const doc = s
     .model({
       id: s.string().id(),

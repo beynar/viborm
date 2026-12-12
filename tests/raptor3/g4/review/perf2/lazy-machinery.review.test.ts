@@ -90,7 +90,9 @@ describe("review/perf2 — a pure read allocates no write machinery", () => {
     // A context nobody attributed mints ONE id, because the statement it
     // dispatches needs an execution context of its own — that is the program
     // specimen's shape, not the client route's.
-    assert.match(field.correlationIdValue as string, UUID);
+    const sentId = open.driver.statements[0]!.context?.correlationId;
+    assert.match(sentId ?? "", UUID);
+    assert.equal(sentId, context.attribution.correlationId);
     // One statement, no transaction: the read's physical cost is unchanged.
     assert.equal(open.driver.statements.length, 1);
     assert.equal(open.driver.transactionCalls, 0);
@@ -124,7 +126,7 @@ describe("review/perf2 — a pure read allocates no write machinery", () => {
       undefined,
       "an attributed read minted a correlation id nothing reads"
     );
-    assert.deepEqual(open.driver.statements.at(-1)!.context, caller);
+    assert.deepEqual({ ...open.driver.statements.at(-1)!.context }, caller);
   });
 
   it("mints one stable correlation id, and only on demand", async () => {
@@ -204,7 +206,8 @@ describe("review/perf2 — a pure read allocates no write machinery", () => {
     assert.ok(removal, "the delete did not package");
     assert.ok(removal.guards, "a packaged unique delete published no guard");
     assert.equal(removal.guards.length, 1);
-    assert.equal(removal.guards[0]!.premise, "exists");
+    assert.equal(Object.hasOwn(removal.guards[0]!, "premise"), false);
+    assert.equal(Object.hasOwn(removal.guards[0]!, "probe"), false);
     assert.equal(removal.guards[0]!.queryIndex, 0);
   });
 });
