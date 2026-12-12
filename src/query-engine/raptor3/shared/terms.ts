@@ -30,6 +30,24 @@ export const tableOf = (model: AnyModel): string => model["~"].names.sql!;
 export const scalarsOf = (model: AnyModel) => model["~"].state.scalars;
 /** Parts of a statement, one after the other with a comma between. */
 export const listed = (parts: readonly Sql[]): Sql => sql.join(parts, ", ");
+/** One structural spelling for row identity and recalled selector values. */
+export const keyPart = (v: unknown): unknown => {
+  if (v === null || typeof v === "boolean" || typeof v === "string") return v;
+  if (v === undefined) return ["u"];
+  if (typeof v === "number" || typeof v === "bigint") return ["n", `${v}`];
+  if (v instanceof Date) return ["d", `${v.getTime()}`];
+  if (v instanceof Uint8Array) return ["b", Uint8Array.prototype.join.call(v)];
+  if (isArr(v)) return ["a", v.map(keyPart)];
+  if (isPlain(v))
+    return [
+      "o",
+      objKeys(v)
+        .sort()
+        .map((k) => [k, keyPart(v[k])]),
+    ];
+  return ["p", `${v}`];
+};
+
 /**
  * Whether two values a field holds are one value: an instant is one as a
  * `Date` and as its text, wherever that text places it.
@@ -37,7 +55,9 @@ export const listed = (parts: readonly Sql[]): Sql => sql.join(parts, ", ");
 export const same = (a: unknown, b: unknown): boolean =>
   a instanceof Date || b instanceof Date
     ? a != null && b != null && +new Date(a as Date) === +new Date(b as Date)
-    : String(a) === String(b);
+    : isObj(a) || isObj(b)
+      ? JSON.stringify(keyPart(a)) === JSON.stringify(keyPart(b))
+      : String(a) === String(b);
 
 /** Refuses what the engine does not support, in the caller's words. */
 export function unsupported(message: string): never {

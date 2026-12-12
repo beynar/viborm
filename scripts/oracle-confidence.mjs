@@ -110,14 +110,14 @@ function readStringArray(node) {
   return out;
 }
 
-function readDeclaredStates(node) {
+function readDeclaredStates(node, unsupported) {
   const names = [];
   const probes = [];
   if (!node) return { names, probes };
   if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) {
-    return readDeclaredStates(node.expression);
+    return readDeclaredStates(node.expression, unsupported);
   }
-  if (!ts.isArrayLiteralExpression(node)) return { names, probes };
+  if (!ts.isArrayLiteralExpression(node)) unsupported(node);
   for (const el of node.elements) {
     const str = readStringLiteral(el);
     if (str !== undefined) {
@@ -130,8 +130,10 @@ function readDeclaredStates(node) {
       if (name !== undefined) {
         names.push(name);
         if (probe !== undefined) probes.push({ name, probe });
+        continue;
       }
     }
+    unsupported(el);
   }
   return { names, probes };
 }
@@ -163,56 +165,67 @@ export function extractOracleMetadata(sourceText, relFilePath, suite) {
   );
   const properties = [];
 
+  const unsupported = (node) => {
+    const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+    throw new Error(
+      `${relFilePath}:${line + 1}: oracleProperty requires a direct call with an inline object, a literal id and static states`
+    );
+  };
   const visit = (node) => {
-    if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === "oracleProperty" &&
-      node.arguments.length >= 1 &&
-      ts.isObjectLiteralExpression(node.arguments[0])
-    ) {
-      const opts = node.arguments[0];
+    // Following an alias or a wrapper would require evaluating arbitrary code.
+    if (ts.isIdentifier(node) && node.text === "oracleProperty") {
+      const parent = node.parent;
+      if (ts.isImportSpecifier(parent) && !parent.propertyName) return;
+      if (!ts.isCallExpression(parent) || parent.expression !== node)
+        unsupported(node);
+      const opts = parent.arguments[0];
       const id = readStringLiteral(getObjectProp(opts, "id"));
-      if (id !== undefined) {
-        const rawOwns = readStringArray(getObjectProp(opts, "owns"));
-        const owns = [...new Set(rawOwns.map(normalizeOwnedPath))].sort();
-        const histories = getObjectProp(opts, "histories");
-        const statesInfo = readDeclaredStates(
-          getObjectProp(histories, "states")
-        );
-        const measuredInfo = readDeclaredStates(
-          getObjectProp(histories, "measured")
-        );
-        const constructed = readConstructed(
-          getObjectProp(histories, "constructed")
-        );
-        const fixedNode = getObjectProp(histories, "fixed");
-        const fixedCount =
-          fixedNode && ts.isArrayLiteralExpression(fixedNode)
-            ? fixedNode.elements.length
-            : 0;
-        const calNode = getObjectProp(opts, "calibrations");
-        const calibrationCount =
-          calNode && ts.isArrayLiteralExpression(calNode)
-            ? calNode.elements.length
-            : 0;
-        const isEnumerated =
-          getObjectProp(histories, "enumerated") !== undefined;
+      if (!id || opts.properties.some(ts.isSpreadAssignment)) unsupported(node);
+      const rawOwns = readStringArray(getObjectProp(opts, "owns"));
+      const owns = [...new Set(rawOwns.map(normalizeOwnedPath))].sort();
+      const histories = getObjectProp(opts, "histories");
+      if (
+        histories &&
+        (!ts.isObjectLiteralExpression(histories) ||
+          histories.properties.some(ts.isSpreadAssignment))
+      )
+        unsupported(node);
+      const statesInfo = readDeclaredStates(
+        getObjectProp(histories, "states"),
+        unsupported
+      );
+      const measuredInfo = readDeclaredStates(
+        getObjectProp(histories, "measured"),
+        unsupported
+      );
+      const constructed = readConstructed(
+        getObjectProp(histories, "constructed")
+      );
+      const fixedNode = getObjectProp(histories, "fixed");
+      const fixedCount =
+        fixedNode && ts.isArrayLiteralExpression(fixedNode)
+          ? fixedNode.elements.length
+          : 0;
+      const calNode = getObjectProp(opts, "calibrations");
+      const calibrationCount =
+        calNode && ts.isArrayLiteralExpression(calNode)
+          ? calNode.elements.length
+          : 0;
+      const isEnumerated = getObjectProp(histories, "enumerated") !== undefined;
 
-        properties.push({
-          id,
-          file: relFilePath.replace(/\\/g, "/"),
-          suite,
-          owns,
-          states: statesInfo.names,
-          measured: measuredInfo.names,
-          probes: [...statesInfo.probes, ...measuredInfo.probes],
-          constructed,
-          fixedCount,
-          calibrationCount,
-          isEnumerated,
-        });
-      }
+      properties.push({
+        id,
+        file: relFilePath.replace(/\\/g, "/"),
+        suite,
+        owns,
+        states: statesInfo.names,
+        measured: measuredInfo.names,
+        probes: [...statesInfo.probes, ...measuredInfo.probes],
+        constructed,
+        fixedCount,
+        calibrationCount,
+        isEnumerated,
+      });
     }
     ts.forEachChild(node, visit);
   };
@@ -351,6 +364,7 @@ function emptyGapBucket() {
     randomOnlyKill: 0,
     notDistinguished: 0,
     unreached: 0,
+    inconclusive: 0,
     branchNeverTaken: 0,
     indeterminate: 0,
     other: 0,
@@ -376,12 +390,13 @@ function recordMutant(bucket, mutant) {
     else if (cls === "indeterminate") bucket.indeterminate += 1;
     else bucket.other += 1;
   } else {
-    bucket.other += 1;
+    // blocked, setup-error, unowned and unknown outcomes establish no reach.
+    bucket.inconclusive += 1;
   }
 }
 
 function finalizeGapBucket(bucket) {
-  const reached = bucket.total - bucket.unreached;
+  const reached = bucket.total - bucket.unreached - bucket.inconclusive;
   return {
     ...bucket,
     reached,
@@ -402,6 +417,21 @@ export function summarizeOracleGaps(gapEntries) {
     if (!groupBucket) {
       groupBucket = emptyGapBucket();
       rawByGroup.set(group, groupBucket);
+    }
+    if (
+      results?.provisional ||
+      results?.incomplete ||
+      results?.completed === false ||
+      results?.complete === false
+    ) {
+      groupBucket.provisional = true;
+    }
+    if (
+      results?.options?.diffBase &&
+      Array.isArray(results.results) &&
+      items.length === 0
+    ) {
+      groupBucket.emptyDiff = true;
     }
     for (const m of items) {
       recordMutant(groupBucket, m);
@@ -563,7 +593,11 @@ export function buildConfidenceReport({
   const missingGapGroups = expectedGapGroups
     .filter((group) => {
       const bucket = gaps.byGroup[group];
-      return !bucket || bucket.total === 0;
+      return (
+        !bucket ||
+        bucket.provisional ||
+        (bucket.reached === 0 && !(bucket.emptyDiff && bucket.total === 0))
+      );
     })
     .sort((a, b) => a.localeCompare(b));
 
@@ -681,9 +715,9 @@ export function renderMarkdownReport(report) {
     );
     lines.push("");
     lines.push(
-      "| Source File | V8 Stmts | V8 Branches | Gaps Killed / Reached | Crashed | Not-Observed | Random-Only |"
+      "| Source File | V8 Stmts | V8 Branches | Gaps Killed / Reached | Inconclusive | Crashed | Not-Observed | Random-Only |"
     );
-    lines.push("|---|---|---|---|---:|---:|---:|");
+    lines.push("|---|---|---|---|---:|---:|---:|---:|");
     for (const f of measuredFiles) {
       const g = f.gaps;
       const killCell = g
@@ -692,7 +726,7 @@ export function renderMarkdownReport(report) {
           : `— (0/${g.total} reached)`
         : "—";
       lines.push(
-        `| \`${f.file}\` | ${fmtPct(f.v8?.statements)} | ${fmtPct(f.v8?.branches)} | ${killCell} | ${g ? g.crashed : "—"} | ${g ? g.notObserved : "—"} | ${g ? g.randomOnlyKill : "—"} |`
+        `| \`${f.file}\` | ${fmtPct(f.v8?.statements)} | ${fmtPct(f.v8?.branches)} | ${killCell} | ${g ? g.inconclusive : "—"} | ${g ? g.crashed : "—"} | ${g ? g.notObserved : "—"} | ${g ? g.randomOnlyKill : "—"} |`
       );
     }
   }
@@ -774,7 +808,10 @@ function parseArgs(argv) {
     } else if (arg === "--fail-on-blind") {
       opts.failOnBlind = true;
     } else if (arg === "--gaps-root") {
-      opts.gapsRoot = resolve(argv[++i] ?? "");
+      const root = argv[++i];
+      if (!root || root.startsWith("--"))
+        throw new Error("--gaps-root requires a directory");
+      opts.gapsRoot = resolve(root);
     } else if (arg === "--expect-gaps-groups") {
       const raw = argv[++i] ?? "";
       for (const item of raw.split(",")) {
@@ -894,7 +931,9 @@ async function runOraclesWithV8Coverage(ownedFiles, oracleFiles, onlyFiles) {
 const ORACLE_GAPS_PREFIX_RE = /^oracle-gaps-/;
 
 export function collectGapsDirsFromRoot(gapsRoot) {
-  if (!(gapsRoot && existsSync(gapsRoot))) return [];
+  if (gapsRoot == null) return [];
+  if (!existsSync(gapsRoot))
+    throw new Error(`--gaps-root does not exist: ${gapsRoot}`);
   const dirs = [];
   for (const entry of readdirSync(gapsRoot, { withFileTypes: true })) {
     if (entry.isDirectory()) {
@@ -973,7 +1012,7 @@ async function main() {
     report.signals.missingGapGroups.length > 0
   ) {
     process.stderr.write(
-      `Error: expected oracle-gaps groups missing from report: ${report.signals.missingGapGroups.join(", ")}\n`
+      `Error: expected oracle-gaps groups missing or without completed evidence: ${report.signals.missingGapGroups.join(", ")}\n`
     );
     process.exit(1);
   }

@@ -2484,3 +2484,78 @@ oracleProperty<
     },
   ],
 });
+
+test.each([
+  "postgres",
+  "sqlite",
+])("%s connects every composite JSON and byte identity", async (dialect) => {
+  const parent = s.model({
+    id: s.string().id(),
+    docs: s.toMany(() => doc),
+    blobs: s.toMany(() => blob),
+  });
+  const doc = s
+    .model({
+      key: s.json(),
+      label: s.string(),
+      parentId: s.string().nullable(),
+      parent: s
+        .toOne(() => parent)
+        .fields("parentId")
+        .references("id"),
+    })
+    .id(["key", "label"]);
+  const blob = s
+    .model({
+      key: s.blob(),
+      label: s.string(),
+      parentId: s.string().nullable(),
+      parent: s
+        .toOne(() => parent)
+        .fields("parentId")
+        .references("id"),
+    })
+    .id(["key", "label"]);
+  const ns = nextNs("nw_identity");
+  const pg = dialect === "postgres" ? getPglite() : undefined;
+  await pg?.exec(`CREATE SCHEMA "${ns}"`);
+  const driver = pg
+    ? new PGliteDriver({ client: pg, namespace: ns })
+    : new SQLite3Driver();
+  const client = createClient({ schema: { parent, doc, blob }, driver });
+  try {
+    await push(client);
+    const docs = [
+      { a: 1 },
+      { a: 2 },
+      { toString: 42 },
+      Object.assign(Object.create(null), { a: 3 }),
+    ].map((key) => ({ key, label: "x" }));
+    const blobs = [1, 2].map((n) => ({ key: new Uint8Array([n]), label: "x" }));
+    await client.doc.createMany({ data: docs });
+    await client.blob.createMany({ data: blobs });
+    for (const { key } of blobs) {
+      Object.defineProperty(key, Symbol.iterator, {
+        value: () => {
+          throw new Error("custom iterator");
+        },
+      });
+    }
+    await client.parent.create({
+      data: {
+        id: "p",
+        docs: { connect: docs.map((key_label) => ({ key_label })) },
+        blobs: { connect: blobs.map((key_label) => ({ key_label })) },
+      },
+    });
+    expect(await client.doc.count({ where: { parentId: "p" } })).toBe(
+      docs.length
+    );
+    expect(await client.blob.count({ where: { parentId: "p" } })).toBe(
+      blobs.length
+    );
+  } finally {
+    await client.$disconnect();
+    await pg?.exec(`DROP SCHEMA "${ns}" CASCADE`);
+  }
+});

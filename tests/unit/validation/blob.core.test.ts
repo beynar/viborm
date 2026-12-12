@@ -74,6 +74,7 @@ describe("blob schema", () => {
       "buffer",
       "byteOffset",
       "byteLength",
+      Symbol.iterator,
     ])("normalizes a local view with an own %s shadow", (property) => {
       const backing = new Uint8Array([0, 1, 2, 3]);
       const view = backing.subarray(1, 3);

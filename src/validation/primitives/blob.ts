@@ -52,6 +52,8 @@ const trustedBufferPrototype = localBufferPrototype();
 
 function hasOwnViewMetadata(value: Uint8Array): boolean {
   return (
+    // Providers may serialize bytes by iteration (e.g. PGlite).
+    Object.hasOwn(value, Symbol.iterator) ||
     Object.getOwnPropertyDescriptor(value, "buffer") !== undefined ||
     Object.getOwnPropertyDescriptor(value, "byteOffset") !== undefined ||
     Object.getOwnPropertyDescriptor(value, "byteLength") !== undefined

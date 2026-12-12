@@ -16,6 +16,9 @@ import {
   summarizeV8Coverage,
 } from "./oracle-confidence.mjs";
 
+const MISSING_ROOT = /--gaps-root does not exist/;
+const DYNAMIC_PROPERTY = /demo.ts:1: oracleProperty/;
+
 test("extractOracleMetadata parses owns, states, probes, measured, constructed, and calibrations", () => {
   const sample = `
     oracleProperty({
@@ -208,7 +211,10 @@ test("collectGapsDirsFromRoot discovers artifact subdirectories and strips oracl
       dirs.map((d) => d.group),
       ["arithmetic", "custom-group", "write-store"]
     );
-    assert.deepEqual(collectGapsDirsFromRoot(join(root, "missing")), []);
+    assert.throws(
+      () => collectGapsDirsFromRoot(join(root, "missing")),
+      MISSING_ROOT
+    );
 
     // Single-artifact download extracts results.json directly into gapsRoot.
     const singleRoot = mkdtempSync(join(tmpdir(), "oracle-gaps-single-"));
@@ -335,4 +341,76 @@ test("buildConfidenceReport flags unobserved credential-free properties, missing
     onlyFiles: ["tests/oracles/a.oracle.test.ts"],
   });
   assert.deepEqual(scopedReport.signals.unobservedCredentialFreeProperties, []);
+});
+
+test("dynamic oracle registrations cannot escape discovery", () => {
+  for (const arg of [
+    "options",
+    "{id: dynamic}",
+    "{id: 'one', histories: {states: ['hit', dynamic]}}",
+    "{id: 'one', histories: config}",
+    "",
+    "{id: 'one', ...options}",
+  ]) {
+    assert.throws(
+      () =>
+        extractOracleMetadata(
+          `oracleProperty(${arg})`,
+          "demo.ts",
+          "credential-free"
+        ),
+      DYNAMIC_PROPERTY
+    );
+  }
+});
+
+test("indirect oracle registrations are diagnosed at their source", () => {
+  for (const source of [
+    "const register = oracleProperty",
+    "oracles.oracleProperty({id: 'x'})",
+    "import {oracleProperty as register} from '@tanstack/oracles'",
+  ]) {
+    assert.throws(
+      () => extractOracleMetadata(source, "demo.ts", "credential-free"),
+      DYNAMIC_PROPERTY
+    );
+  }
+});
+
+test("inconclusive outcomes never count as reached or satisfy expected audits", () => {
+  const unknown = ["blocked", "setup-error", "unowned"].map((outcome) => ({
+    source: "a.ts",
+    outcome,
+  }));
+  const killed = { source: "a.ts", outcome: "killed" };
+  const gaps = summarizeOracleGaps([
+    { group: "mixed", results: [...unknown, killed] },
+    { group: "blocked", results: unknown },
+    { group: "provisional", results: { provisional: true, results: [killed] } },
+    { group: "incomplete", results: { completed: false, results: [killed] } },
+    {
+      group: "empty-diff",
+      results: {
+        options: { diffBase: "HEAD" },
+        provisional: false,
+        results: [],
+      },
+    },
+    { group: "lost-diff", results: { options: { diffBase: "HEAD" } } },
+  ]);
+  assert.equal(gaps.byGroup.mixed.reached, 1);
+  assert.equal(gaps.byGroup.mixed.inconclusive, 3);
+  assert.equal(gaps.byGroup.mixed.effectiveKillPct, 100);
+  assert.equal(gaps.byGroup.blocked.effectiveKillPct, null);
+  const report = buildConfidenceReport({
+    properties: [],
+    gaps,
+    expectedGapGroups: Object.keys(gaps.byGroup),
+  });
+  assert.deepEqual(report.signals.missingGapGroups, [
+    "blocked",
+    "incomplete",
+    "lost-diff",
+    "provisional",
+  ]);
 });

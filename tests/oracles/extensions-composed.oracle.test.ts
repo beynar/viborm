@@ -42,8 +42,8 @@ import { afterAll, expect, test } from "vitest";
  *
  * Laws:
  * 1. Cached === uncached per actor & scope (and both match the pure JS model).
- * 2. No hidden, soft-deleted, or default-omitted field/row ever appears in any
- *    read result or `on()` hook, and `on()` fires strictly on durable commits
+ * 2. Reads hide tombstones and default omissions. Hooks receive permitted
+ *    scalars and soft-delete updates, strictly on durable commits
  *    (never on rollbacks or refused writes).
  * 3. Concurrent multi-actor batched `findUnique` (`Promise.all`) === sequential
  *    unbatched `findUnique` === pure JS model.
@@ -332,7 +332,10 @@ function buildComposedPermissions() {
           create: [],
           update: ["read"],
           delete: ["read"],
+          readSecret: [],
         },
+        fields: { secret: { read: "readSecret" } },
+        readSecret: { actor: { admin: true } },
         read: {
           OR: [{ published: true }, edits, { actor: { admin: true } }, viewer],
         },
@@ -611,9 +614,11 @@ async function resetAndSeedBase(
 
 interface HookRecord {
   readonly event: "create" | "update" | "delete";
-  readonly ids: readonly string[];
-  readonly leakedSecret: boolean;
-  readonly leakedDeletedOnCreate: boolean;
+  readonly rows: readonly {
+    id: string;
+    secret?: string;
+    deletedAt: Date | null;
+  }[];
 }
 
 interface ComposedDialectReport {
@@ -647,30 +652,13 @@ async function runComposedHistory(
       on({
         post: {
           create: (rows) => {
-            hooks.push({
-              event: "create",
-              ids: rows.map((r) => r.id).sort(),
-              leakedSecret: rows.some((r) => "secret" in r),
-              leakedDeletedOnCreate: rows.some(
-                (r) => (r as { deletedAt?: unknown }).deletedAt !== null
-              ),
-            });
+            hooks.push({ event: "create", rows });
           },
           update: (rows) => {
-            hooks.push({
-              event: "update",
-              ids: rows.map((r) => r.id).sort(),
-              leakedSecret: rows.some((r) => "secret" in r),
-              leakedDeletedOnCreate: false,
-            });
+            hooks.push({ event: "update", rows });
           },
           delete: (rows) => {
-            hooks.push({
-              event: "delete",
-              ids: rows.map((r) => r.id).sort(),
-              leakedSecret: rows.some((r) => "secret" in r),
-              leakedDeletedOnCreate: false,
-            });
+            hooks.push({ event: "delete", rows });
           },
         },
       })
@@ -849,17 +837,6 @@ async function runComposedHistory(
           if (hooks.length !== hooksBefore + 1) {
             return {
               failure: `${dialect} step ${i} (createPost): expected 1 on() hook, got ${hooks.length - hooksBefore}`,
-              stepOutcomes,
-              totalHooksFired: hooks.length,
-            };
-          }
-          const h = hooks.at(-1)!;
-          if (
-            h.event !== "create" ||
-            JSON.stringify(h.ids) !== JSON.stringify([cmd.id])
-          ) {
-            return {
-              failure: `${dialect} step ${i} (createPost): unexpected hook payload ${JSON.stringify(h)}`,
               stepOutcomes,
               totalHooksFired: hooks.length,
             };
@@ -1173,6 +1150,32 @@ async function runComposedHistory(
       }
     }
 
+    for (const hook of hooks.slice(hooksBefore)) {
+      const [row] = hook.rows;
+      const mayReadSecret =
+        "actorIdx" in cmd &&
+        ACTORS[cmd.actorIdx]!.admin &&
+        (!("scopeIdx" in cmd) || cmd.scopeIdx === 0);
+      if (
+        !("id" in cmd) ||
+        hook.event !== (cmd.kind === "createPost" ? "create" : "update") ||
+        hook.rows.length !== 1 ||
+        !row ||
+        row.id !== cmd.id ||
+        (cmd.kind === "softDeletePost"
+          ? !(row.deletedAt instanceof Date)
+          : row.deletedAt !== null) ||
+        "secret" in row !== mayReadSecret ||
+        (mayReadSecret && row.secret !== model.get(cmd.id)?.secret)
+      ) {
+        return {
+          failure: `${dialect} step ${i} (${cmd.kind}): unexpected hook payload ${JSON.stringify(hook)}`,
+          stepOutcomes,
+          totalHooksFired: hooks.length,
+        };
+      }
+    }
+
     // Verify all 4 laws after every step
     const invariantErr = await checkVisibleRanksAndOmit(
       `step ${i} (${cmd.kind})`
@@ -1269,7 +1272,7 @@ oracleProperty<readonly ComposedCmd[], null>({
   id: "viborm.extensions.composed-stack-invariants",
   law: {
     statement:
-      "Under the composed stack (`permissions` + `softDelete` + `defaultOmit` + `ordering` + `cache` + `on` + multi-actor `findUnique` batching) on PGlite and SQLite3: cached === uncached per actor; no hidden, omitted, or deleted row/field leaks into reads or hooks; hooks fire strictly on durable commits; batched `findUnique` === unbatched; and soft-delete tombstones never break `ordering` (`append` / `move`).",
+      "Under the composed stack (`permissions` + `softDelete` + `defaultOmit` + `ordering` + `cache` + `on` + multi-actor `findUnique` batching) on PGlite and SQLite3: cached === uncached per actor; caller results omit secrets and tombstones, hooks include only permitted secrets and report soft deletes as tombstone updates; hooks fire strictly on durable commits; batched `findUnique` === unbatched; and soft-delete tombstones never break `ordering` (`append` / `move`).",
     authority:
       "src/permissions/, src/soft-delete/, src/ordering/, src/cache/, src/on/ & src/query-engine/find-unique-batch.ts",
     limits: "Uses MemoryCache and deterministic single-process execution.",

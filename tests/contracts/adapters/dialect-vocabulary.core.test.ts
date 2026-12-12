@@ -685,6 +685,35 @@ describe("dialect physical SQL vocabulary", () => {
       [2]
     );
 
+    for (const op of [
+      "increment",
+      "decrement",
+      "multiply",
+      "divide",
+    ] as const) {
+      for (const domain of ["int", "bigint", "number"] as const) {
+        const statement = mysql.set[op](col, by, {
+          domain,
+          source: src,
+        }).toStatement();
+        expect(statement).toContain("CASE WHEN prev_score IS NULL THEN NULL");
+        expect(statement).toContain(
+          "ELSE ABS(CAST('-9223372036854775808' AS SIGNED)) END"
+        );
+        expect(statement).toContain(
+          {
+            int: "BETWEEN -9007199254740991 AND 9007199254740991",
+            bigint: "BETWEEN -9223372036854775808 AND 9223372036854775807",
+            number:
+              "BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308",
+          }[domain]
+        );
+        if (domain !== "number")
+          expect(statement).toContain("CAST(? AS DECIMAL(20,0))");
+        if (op === "divide") expect(statement).toContain("NULLIF(");
+      }
+    }
+
     // SQLite domain-guarded arithmetic across number, int, bigint, and unguarded integer division
     expect(
       sqlite.set
