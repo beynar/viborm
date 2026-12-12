@@ -69,8 +69,6 @@ export interface PreparedGuardFailure {
 /** Declarative ownership for one assertion query in a prepared operation. */
 export interface PreparedBatchGuard {
   readonly queryIndex: number;
-  readonly premise: "exists" | "notExists";
-  readonly probe: import("@sql").Sql;
   readonly failure: PreparedGuardFailure;
   readonly model: string;
   readonly operation: Operation;

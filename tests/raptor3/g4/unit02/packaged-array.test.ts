@@ -145,7 +145,6 @@ describe("G4-02 packaged root cardinality", () => {
     assert.deepEqual(
       (packaged.guards ?? []).map((guard) => ({
         queryIndex: guard.queryIndex,
-        premise: guard.premise,
         model: guard.model,
         operation: guard.operation,
         kind: guard.failure.kind,
@@ -153,7 +152,6 @@ describe("G4-02 packaged root cardinality", () => {
       [
         {
           queryIndex: 0,
-          premise: "exists",
           model: "author",
           operation: "delete",
           kind: "notFound",

@@ -28,7 +28,7 @@ import {
   readProperty,
   transferSuppressedFailureEvidence,
 } from "./driver-error-context";
-import type { Dialect } from "./types";
+import type { BatchQuery, Dialect } from "./types";
 
 // Stop at ":" so D1's "users.email: SQLITE_CONSTRAINT" suffix isn't captured
 const BUN_SQL_STATE_PATTERN = /^[0-9A-Z]{5}$/;
@@ -74,9 +74,15 @@ const MYSQL_INVALID_JSON_PATH = 3143;
 const POSTGRES_DIVISION_BY_ZERO = "22012";
 const MYSQL_INVALID_JSON_TEXT = 3141;
 
-// `json_each(?))` closes a bound member list (SQLite's `literals.list`): JSON
-// text the adapter stringified, which cannot raise "malformed JSON".
-const JSON_ACCESS_SIGNATURE = /json(?!_each\(\?\)\))|->/i;
+// Keep only the rendered SQL and its origin for the lifetime of a failed
+// batch. Prepared SQL may differ from what the provider actually received.
+export const failedBatchSql = new WeakMap<
+  readonly BatchQuery[],
+  { sql: string; generated: boolean }[]
+>();
+const JSON_ACCESS_SIGNATURE = /json|->/i;
+// Only the adapter's own `json_each(?))` is a pre-serialized member list.
+const SQLITE_GENERATED_ACCESS = /json(?!_each\(\?\)\))|->/i;
 
 /**
  * The dialects nothing collides with: SurrealDB raises no batch assertion,
@@ -102,12 +108,16 @@ const FOREIGN_ASSERTION_SIGNATURE: Readonly<Partial<Record<Dialect, RegExp>>> =
  * A conservative match leaves the raw provider error unattributed.
  */
 export function batchMayContainAssertionCollision(
-  statements: readonly { readonly sql: string }[],
+  statements: readonly BatchQuery[],
   dialect: Dialect,
   ownedAssertions?: ReadonlySet<number>
 ): boolean {
-  const signature = FOREIGN_ASSERTION_SIGNATURE[dialect];
-  for (const [index, statement] of statements.entries()) {
+  const dispatched = failedBatchSql.get(statements);
+  for (const [index, statement] of (dispatched ?? statements).entries()) {
+    const signature =
+      dialect === "sqlite" && dispatched?.[index]?.generated
+        ? SQLITE_GENERATED_ACCESS
+        : FOREIGN_ASSERTION_SIGNATURE[dialect];
     if (
       statement.sql.includes(ASSERTION_MARKER) ||
       statement.sql.includes(JUDGEMENT_MARKER)

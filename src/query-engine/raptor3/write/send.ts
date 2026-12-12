@@ -8,21 +8,17 @@ import type { AnyDriver } from "@drivers";
 import { deriveStatementExecutionContext } from "@drivers/execution-context";
 import { transferPreparedStatement } from "@drivers/prepared-statement-provenance";
 import type { QueryExecutionContext } from "@drivers/types";
-import {
-  NESTED_WRITE_ASSERTION_FLOOR_MESSAGE,
-  NestedWriteAssertionError,
-  NestedWriteError,
-  VibORMErrorCode,
-} from "@errors";
+import { NestedWriteAssertionError } from "@errors";
 import type { AnyModel } from "@schema/model";
 import type { Sql } from "@sql";
+import { batchGuard } from "../../batch-error-attribution";
 import type { PreparedGuardFailure } from "../../types";
 import type { Input } from "../shared/schema";
 import type {
   MemberRollback,
   SqlOperationContext,
 } from "../shared/sql-operation-context";
-import { nameOf } from "../shared/terms";
+import { isObj, nameOf } from "../shared/terms";
 
 /** What the database says of one statement. */
 export interface Sent {
@@ -43,7 +39,7 @@ export interface Statement {
    * is then run again on what the database says.
    */
   readonly believed?: "presumed" | "read";
-  /** Its question by itself, where a provider does not say which statement stopped a batch. */
+  /** Its question by itself, for a dialogue that hears the answer. */
   readonly probe?: Sql;
   /** The answer a question asked for its own sake needs. */
   readonly premise?: "exists" | "notExists";
@@ -245,6 +241,24 @@ export const prepared = (
   });
 };
 
+/** The same guard declarations serve standalone and array batches. */
+export const guardsOf = (
+  operation: SqlOperationContext,
+  statements: readonly Statement[]
+) =>
+  statements.flatMap(({ stops, model }, queryIndex) =>
+    stops
+      ? [
+          {
+            queryIndex,
+            failure: stops,
+            model: nameOf(model),
+            operation: operation.operation,
+          },
+        ]
+      : []
+  );
+
 /** Atomic batches: the statements that go together are one batch, durable once it answers. */
 export function batches(
   operation: SqlOperationContext,
@@ -257,6 +271,10 @@ export function batches(
     const [alone] = statements;
     // What is more than one statement is one unit, or is not sent.
     if (statements.length > 1 || !last) operation.reqAtom();
+    const queries =
+      statements.length === 1
+        ? []
+        : statements.map((statement) => prepared(operation, driver, statement));
     try {
       return statements.length === 1
         ? [
@@ -266,9 +284,7 @@ export function batches(
             ),
           ]
         : await driver._executeBatch<Input>(
-            statements.map((statement) =>
-              prepared(operation, driver, statement)
-            ),
+            queries,
             undefined,
             operation.attribution
           );
@@ -278,63 +294,21 @@ export function batches(
         if (
           statements.length > 1 &&
           !driver.supportsOrderedCommittedSegments &&
-          typeof error === "object" &&
-          error &&
-          (error as { meta?: { statementIndex?: number } }).meta
-            ?.statementIndex === undefined
+          isObj(error) &&
+          !(isObj(error.meta) && error.meta.statementIndex !== undefined)
         )
           unsaid.add(error);
-        loose(error);
+        return loose(error);
       }
-      // The statement that stopped the batch is the one the provider points
-      // at. Where it points at none, what was asked for its own sake is
-      // asked again together, then each judgement; where all still hold, it
-      // is the first that judged its rows amid the batch's writes.
-      const index = (error as NestedWriteAssertionError).meta.statementIndex;
-      const stopping = statements.filter((statement) => statement.stops);
-      // The one statement that may stop the batch is the one that did.
-      let stopped =
-        typeof index === "number"
-          ? statements[index]
-          : stopping.length === 1
-            ? stopping[0]
-            : undefined;
-      if (!stopped) {
-        const asked = statements.filter((statement) => statement.premise);
-        const answers =
-          asked.length > 0
-            ? await send(
-                asked.map(({ probe, model }) => ({ sql: probe!, model }))
-              )
-            : [];
-        stopped = asked.find(
-          ({ premise }, at) =>
-            answers[at]!.rows.length > 0 !== (premise === "exists")
-        );
-        for (const statement of stopped ? [] : statements) {
-          if (statement.premise || !statement.probe) continue;
-          stopped = await send([
-            { sql: statement.probe, model: statement.model },
-          ]).then(
-            () => undefined,
-            () => statement
-          );
-          if (stopped) break;
-        }
-      }
-      stopped ??= statements.find(
-        (statement) => statement.stops && !statement.probe
+      const guard = batchGuard(
+        error,
+        guardsOf(operation, statements),
+        driver,
+        queries
       );
-      // Every premise holds again once asked alone: what the call believed is what it runs again on; where it believed nothing, the unit's stop is all there is to say.
-      stopped ??= statements.find(
-        (statement) => statement.stops && statement.believed
-      );
-      throw stopped?.stops
-        ? new Stopped(stopped)
-        : new NestedWriteError(NESTED_WRITE_ASSERTION_FLOOR_MESSAGE, "", {
-            code: VibORMErrorCode.NESTED_WRITE_ASSERTION_FAILED,
-            cause: error as Error,
-          });
+      throw guard instanceof Error
+        ? guard
+        : new Stopped(statements[guard.queryIndex]!);
     }
   };
   return { holds: false, loose: true, send, end: () => undefined };

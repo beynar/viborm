@@ -54,9 +54,10 @@ function hasOwnViewMetadata(value: Uint8Array): boolean {
   return (
     // Providers may serialize bytes by iteration (e.g. PGlite).
     Object.hasOwn(value, Symbol.iterator) ||
-    Object.getOwnPropertyDescriptor(value, "buffer") !== undefined ||
-    Object.getOwnPropertyDescriptor(value, "byteOffset") !== undefined ||
-    Object.getOwnPropertyDescriptor(value, "byteLength") !== undefined
+    Object.hasOwn(value, "toJSON") ||
+    Object.hasOwn(value, "buffer") ||
+    Object.hasOwn(value, "byteOffset") ||
+    Object.hasOwn(value, "byteLength")
   );
 }
 

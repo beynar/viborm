@@ -48,16 +48,18 @@ export const keyPart = (v: unknown): unknown => {
   return ["p", `${v}`];
 };
 
-/**
- * Whether two values a field holds are one value: an instant is one as a
- * `Date` and as its text, wherever that text places it.
- */
+const instant = (value: unknown) =>
+  value instanceof Date
+    ? +value
+    : typeof value === "string"
+      ? Date.parse(value)
+      : Number.NaN;
+
+/** Instants can travel as text. Everything else uses the row key's typed equality. */
 export const same = (a: unknown, b: unknown): boolean =>
   a instanceof Date || b instanceof Date
-    ? a != null && b != null && +new Date(a as Date) === +new Date(b as Date)
-    : isObj(a) || isObj(b)
-      ? JSON.stringify(keyPart(a)) === JSON.stringify(keyPart(b))
-      : String(a) === String(b);
+    ? instant(a) === instant(b)
+    : a === b || JSON.stringify(keyPart(a)) === JSON.stringify(keyPart(b));
 
 /** Refuses what the engine does not support, in the caller's words. */
 export function unsupported(message: string): never {

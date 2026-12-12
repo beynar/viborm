@@ -1404,61 +1404,69 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
 test.skipIf(!MYSQL_DOCKER_URL)(
   "MySQL atomic writes abort before storing an out-of-domain row",
   async () => {
-    await withIsolatedMysqlDatabase(async ({ driver }) => {
-      const counter = s.model({
-        id: s.string().id(),
-        i: s.int(MYSQL.BIGINT.BIGINT),
-        b: s.bigInt(),
-        n: s.number(),
-      });
-      const db = createClient({ schema: { counter }, driver });
-      await push(db);
-      const seed = {
-        id: "b",
-        i: Number.MAX_SAFE_INTEGER,
-        b: -9223372036854775808n,
-        n: 1e308,
-      };
-      const data = [{ id: "a", i: 0, b: 0n, n: 0 }, seed];
-      await db.counter.createMany({ data });
-      const where = { id: "b" };
-      // Integer division must truncate exactly, even just below an integer.
-      await db.counter.update({
-        where,
-        data: { i: { divide: 3 }, b: { divide: 3n }, n: { divide: 2 } },
-      });
-      expect(await db.counter.findUnique({ where })).toEqual({
-        id: "b",
-        i: Math.trunc(seed.i / 3),
-        b: seed.b / 3n,
-        n: seed.n / 2,
-      });
-      await db.counter.update({
-        where,
-        data: { i: seed.i, b: seed.b, n: seed.n },
-      });
-      const select = { id: true } as const;
-      for (const change of [
-        { i: { increment: 1 } },
-        { i: { multiply: 2 } },
-        { b: { decrement: 1n } },
-        { b: { divide: -1n } },
-        { n: { multiply: 2 } },
-        { n: { divide: 0 } },
-      ]) {
-        for (const operation of [
-          db.counter.updateMany({ data: change }),
-          db.counter.update({ where, data: change, select }),
-          db.counter.upsert({ where, create: seed, update: change, select }),
+    await withIsolatedMysqlDatabase(
+      async ({ driver }) => {
+        const counter = s.model({
+          id: s.string().id(),
+          regular: s.int(),
+          i: s.int(MYSQL.BIGINT.BIGINT),
+          b: s.bigInt(),
+          n: s.number(),
+        });
+        const db = createClient({ schema: { counter }, driver });
+        await push(db);
+        await db.$executeRawUnsafe("SET SESSION sql_mode = ''");
+        const seed = {
+          id: "b",
+          regular: 2_147_483_647,
+          i: Number.MAX_SAFE_INTEGER,
+          b: -9223372036854775808n,
+          n: 1e308,
+        };
+        const data = [{ id: "a", regular: 0, i: 0, b: 0n, n: 0 }, seed];
+        await db.counter.createMany({ data });
+        const where = { id: "b" };
+        // Integer division must truncate exactly, even just below an integer.
+        await db.counter.update({
+          where,
+          data: { i: { divide: 3 }, b: { divide: 3n }, n: { divide: 2 } },
+        });
+        expect(await db.counter.findUnique({ where })).toEqual({
+          id: "b",
+          regular: 2_147_483_647,
+          i: Math.trunc(seed.i / 3),
+          b: seed.b / 3n,
+          n: seed.n / 2,
+        });
+        await db.counter.update({
+          where,
+          data: { i: seed.i, b: seed.b, n: seed.n },
+        });
+        const select = { id: true } as const;
+        for (const change of [
+          { regular: { increment: 1 } },
+          { i: { increment: 1 } },
+          { i: { multiply: 2 } },
+          { b: { decrement: 1n } },
+          { b: { divide: -1n } },
+          { n: { multiply: 2 } },
+          { n: { divide: 0 } },
         ]) {
-          await expect(operation).rejects.toMatchObject({
-            code: change.n?.divide === 0 ? "V4001" : "V2005",
-          });
-          expect(await db.counter.findMany({ orderBy: { id: "asc" } })).toEqual(
-            data
-          );
+          for (const operation of [
+            db.counter.updateMany({ data: change }),
+            db.counter.update({ where, data: change, select }),
+            db.counter.upsert({ where, create: seed, update: change, select }),
+          ]) {
+            await expect(operation).rejects.toMatchObject({
+              code: change.n?.divide === 0 ? "V4001" : "V2005",
+            });
+            expect(
+              await db.counter.findMany({ orderBy: { id: "asc" } })
+            ).toEqual(data);
+          }
         }
-      }
-    });
+      },
+      { connectionLimit: 1 }
+    );
   }
 );

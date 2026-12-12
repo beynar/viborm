@@ -12,18 +12,17 @@ import {
   UniqueConstraintError,
 } from "@errors";
 import type { AnyModel } from "@schema/model";
-import { sql } from "@sql";
 import type { PreparedBatchOperation } from "../../types";
 import type { Arguments, Input } from "../shared/schema";
 import type {
   ExecutionBinding,
   SqlOperationContext,
 } from "../shared/sql-operation-context";
-import { nameOf } from "../shared/terms";
 import {
   batches,
   contextOf,
   dialogue,
+  guardsOf,
   prepared,
   type Transport,
   unproven,
@@ -223,23 +222,7 @@ export async function prepareCall(
     const { statements, answer } = await store.pr(
       call(store, model, args, raw)
     );
-    const guards = statements.flatMap((statement, queryIndex) =>
-      statement.stops
-        ? [
-            {
-              queryIndex,
-              premise: statement.premise ?? ("exists" as const),
-              // A statement that judges its own rows is pointed at by its place.
-              probe: statement.premise
-                ? statement.probe!
-                : operation.driver.adapter.clauses.select(sql`1`),
-              failure: statement.stops,
-              model: nameOf(statement.model),
-              operation: operation.operation,
-            },
-          ]
-        : []
-    );
+    const guards = guardsOf(operation, statements);
     return {
       queries: statements.map((statement) =>
         prepared(operation, driver, statement)

@@ -110,6 +110,10 @@ function readStringArray(node) {
   return out;
 }
 
+function dynamicKey(prop) {
+  return ts.isSpreadAssignment(prop) || ts.isComputedPropertyName(prop.name);
+}
+
 function readDeclaredStates(node, unsupported) {
   const names = [];
   const probes = [];
@@ -124,7 +128,7 @@ function readDeclaredStates(node, unsupported) {
       names.push(str);
       continue;
     }
-    if (ts.isObjectLiteralExpression(el)) {
+    if (ts.isObjectLiteralExpression(el) && !el.properties.some(dynamicKey)) {
       const name = readStringLiteral(getObjectProp(el, "name"));
       const probe = readStringLiteral(getObjectProp(el, "probe"));
       if (name !== undefined) {
@@ -172,6 +176,13 @@ export function extractOracleMetadata(sourceText, relFilePath, suite) {
     );
   };
   const visit = (node) => {
+    if (
+      ts.isImportDeclaration(node) &&
+      node.moduleSpecifier.text === "@tanstack/oracles" &&
+      node.importClause?.namedBindings &&
+      ts.isNamespaceImport(node.importClause.namedBindings)
+    )
+      unsupported(node);
     // Following an alias or a wrapper would require evaluating arbitrary code.
     if (ts.isIdentifier(node) && node.text === "oracleProperty") {
       const parent = node.parent;
@@ -180,14 +191,14 @@ export function extractOracleMetadata(sourceText, relFilePath, suite) {
         unsupported(node);
       const opts = parent.arguments[0];
       const id = readStringLiteral(getObjectProp(opts, "id"));
-      if (!id || opts.properties.some(ts.isSpreadAssignment)) unsupported(node);
+      if (!id || opts.properties.some(dynamicKey)) unsupported(node);
       const rawOwns = readStringArray(getObjectProp(opts, "owns"));
       const owns = [...new Set(rawOwns.map(normalizeOwnedPath))].sort();
       const histories = getObjectProp(opts, "histories");
       if (
         histories &&
         (!ts.isObjectLiteralExpression(histories) ||
-          histories.properties.some(ts.isSpreadAssignment))
+          histories.properties.some(dynamicKey))
       )
         unsupported(node);
       const statesInfo = readDeclaredStates(
@@ -249,7 +260,10 @@ export function discoverOracleProperties(rootDir = PROJECT_ROOT) {
     for (const file of files) {
       const relPath = `${dir}/${file}`;
       const text = readFileSync(join(absDir, file), "utf8");
-      out.push(...extractOracleMetadata(text, relPath, suite));
+      const properties = extractOracleMetadata(text, relPath, suite);
+      if (!properties.length)
+        throw new Error(`${relPath}: no static oracleProperty registration`);
+      out.push(...properties);
     }
   }
   return out;
@@ -362,6 +376,7 @@ function emptyGapBucket() {
     crashed: 0,
     notObserved: 0,
     randomOnlyKill: 0,
+    agreementOnlyKill: 0,
     notDistinguished: 0,
     unreached: 0,
     inconclusive: 0,
@@ -383,6 +398,8 @@ function recordMutant(bucket, mutant) {
     bucket.unreached += 1;
   } else if (outcome === "random-only-kill") {
     bucket.randomOnlyKill += 1;
+  } else if (outcome === "agreement-only-kill") {
+    bucket.agreementOnlyKill += 1;
   } else if (outcome === "survived") {
     if (cls === "not-observed") bucket.notObserved += 1;
     else if (cls === "not-distinguished") bucket.notDistinguished += 1;

@@ -17,6 +17,7 @@ import {
 } from "./oracle-confidence.mjs";
 
 const MISSING_ROOT = /--gaps-root does not exist/;
+const EMPTY_FILE = /empty\.oracle\.test\.ts.*oracleProperty/;
 const DYNAMIC_PROPERTY = /demo.ts:1: oracleProperty/;
 
 test("extractOracleMetadata parses owns, states, probes, measured, constructed, and calibrations", () => {
@@ -351,6 +352,9 @@ test("dynamic oracle registrations cannot escape discovery", () => {
     "{id: 'one', histories: config}",
     "",
     "{id: 'one', ...options}",
+    "{id: 'one', histories: {states: [{name: 'x', ...override}]}}",
+    "{id: 'one', histories: {measured: [{name: 'x', [key]: 'y'}]}}",
+    "{id: 'one', histories: {states: ['hit'], [key]: []}}",
   ]) {
     assert.throws(
       () =>
@@ -366,6 +370,8 @@ test("dynamic oracle registrations cannot escape discovery", () => {
 
 test("indirect oracle registrations are diagnosed at their source", () => {
   for (const source of [
+    "import * as o from '@tanstack/oracles'; o['oracleProperty']({id:'x'})",
+    "import * as o from '@tanstack/oracles'; o.oracleProperty({id:'x'})",
     "const register = oracleProperty",
     "oracles.oracleProperty({id: 'x'})",
     "import {oracleProperty as register} from '@tanstack/oracles'",
@@ -375,6 +381,35 @@ test("indirect oracle registrations are diagnosed at their source", () => {
       DYNAMIC_PROPERTY
     );
   }
+});
+
+test("discovered oracle files must register a property", () => {
+  const root = mkdtempSync(join(tmpdir(), "empty-oracle-"));
+  try {
+    const dir = join(root, "tests/oracles");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "empty.oracle.test.ts"), "export {};");
+    assert.throws(() => discoverOracleProperties(root), EMPTY_FILE);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("agreement-only kills count as reached without a behavioral kill", () => {
+  const gaps = summarizeOracleGaps([
+    {
+      group: "mixed",
+      results: ["killed", "agreement-only-kill"].map((outcome) => ({
+        source: "a.ts",
+        outcome,
+      })),
+    },
+  ]);
+  const { reached, inconclusive, effectiveKillPct } = gaps.byGroup.mixed;
+  assert.deepEqual(
+    { reached, inconclusive, effectiveKillPct },
+    { reached: 2, inconclusive: 0, effectiveKillPct: 50 }
+  );
 });
 
 test("inconclusive outcomes never count as reached or satisfy expected audits", () => {

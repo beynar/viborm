@@ -2402,7 +2402,7 @@ function cloneDataset(d: Dataset): MutableDataset {
 }
 
 interface RbacWriteStepResult {
-  readonly refusal?: "forbidden" | "notFound" | "duplicate";
+  readonly refusal?: "forbidden" | "hidden" | "notFound" | "duplicate";
   readonly ok: boolean;
   readonly count?: number;
   readonly access?: ReadonlyArray<{
@@ -2514,7 +2514,7 @@ function runRbacWriteHistoryOnModel(
           ? evaluator.canTask(taskRow, "writeSecret")
           : evaluator.canTask(taskRow, "update");
         if (!preAllowed) {
-          steps.push({ ok: false, refusal: "notFound" });
+          steps.push({ ok: false, refusal: "hidden" });
           break;
         }
         // Post-mutation `check` evaluates `create` rule on the produced row when
@@ -2730,9 +2730,17 @@ async function runRbacWriteHistoryOnClient(
         } catch (error) {
           if (error instanceof ForbiddenError)
             steps.push({ ok: false, refusal: "forbidden" });
-          else if (error instanceof NotFoundError)
-            steps.push({ ok: false, refusal: "notFound" });
-          else throw error;
+          else if (error instanceof NotFoundError) {
+            // A precondition denial hides an existing task behind NotFound.
+            const task = await raw.task.findUnique({
+              where: { id: cmd.taskId },
+              select: { deletedAt: true },
+            });
+            steps.push({
+              ok: false,
+              refusal: task?.deletedAt === null ? "hidden" : "notFound",
+            });
+          } else throw error;
         }
         break;
       }
@@ -2871,6 +2879,17 @@ const FIXED_WRITE_GATE_HISTORY: readonly RbacWriteCmd[] = [
   { kind: "deleteTask", actorIdx: 1, scopeIdx: 0, taskId: "t1" },
   // Probe $access for manager
   { kind: "probeAccess", actorIdx: 1, scopeIdx: 0 },
+  // Even an admin finds no live row after the manager's delete.
+  {
+    kind: "updateTask",
+    actorIdx: 0,
+    scopeIdx: 0,
+    taskId: "t1",
+    newTitle: "Renamed-B",
+    newArchived: false,
+    newProjectId: "p1",
+    writeSecret: true,
+  },
 ];
 
 oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
@@ -2959,7 +2978,9 @@ oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
         if (res.ok) out.add("createAllowed");
         else if (res.refusal === "forbidden") out.add("createRefusedByGate");
       } else if (cmd.kind === "updateTask") {
-        out.add(res.ok ? "updateAllowed" : "updateRefusedByCheckOrField");
+        if (res.ok) out.add("updateAllowed");
+        else if (res.refusal === "forbidden" || res.refusal === "hidden")
+          out.add("updateRefusedByCheckOrField");
       } else if (
         cmd.kind === "updateManyTasks" &&
         res.ok &&

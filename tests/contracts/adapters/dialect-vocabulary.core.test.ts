@@ -702,7 +702,7 @@ describe("dialect physical SQL vocabulary", () => {
         );
         expect(statement).toContain(
           {
-            int: "BETWEEN -9007199254740991 AND 9007199254740991",
+            int: "BETWEEN -2147483648 AND 2147483647",
             bigint: "BETWEEN -9223372036854775808 AND 9223372036854775807",
             number:
               "BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308",
@@ -713,6 +713,35 @@ describe("dialect physical SQL vocabulary", () => {
         if (op === "divide") expect(statement).toContain("NULLIF(");
       }
     }
+
+    for (const [type, bounds] of [
+      ["TINYINT", "-128 AND 127"],
+      ["TINYINT UNSIGNED", "0 AND 255"],
+      ["SMALLINT", "-32768 AND 32767"],
+      ["SMALLINT UNSIGNED", "0 AND 65535"],
+      ["MEDIUMINT", "-8388608 AND 8388607"],
+      ["MEDIUMINT UNSIGNED", "0 AND 16777215"],
+      ["INT UNSIGNED", "0 AND 4294967295"],
+      ["BIGINT", "-9007199254740991 AND 9007199254740991"],
+      ["BIGINT UNSIGNED", "0 AND 9007199254740991"],
+    ] as const) {
+      expect(
+        mysql.set
+          .increment(col, by, {
+            domain: "int",
+            nativeType: { db: "mysql", type },
+          })
+          .toStatement()
+      ).toContain(`BETWEEN ${bounds}`);
+    }
+    expect(
+      mysql.set
+        .increment(col, by, {
+          domain: "bigint",
+          nativeType: { mysql: { db: "mysql", type: "BIGINT UNSIGNED" } },
+        })
+        .toStatement()
+    ).toContain("BETWEEN 0 AND 9223372036854775807");
 
     // SQLite domain-guarded arithmetic across number, int, bigint, and unguarded integer division
     expect(

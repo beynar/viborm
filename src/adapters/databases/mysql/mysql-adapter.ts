@@ -1,5 +1,8 @@
 import { unsupportedVector } from "@errors";
-import type { NativeTypeDeclaration } from "@schema/scalars/native-types";
+import {
+  type NativeTypeDeclaration,
+  nativeTypeFor,
+} from "@schema/scalars/native-types";
 import { idStorageOf } from "@schema/scalars/string/id-domain";
 import { type Sql, sql } from "@sql";
 import { encodeMySqlDateTime } from "@validation/primitives/datetime-physical-codec";
@@ -125,6 +128,33 @@ const mysqlArithmeticFailure = sql`JSON_EXTRACT('x', '$')`;
 const decimalCast = (expr: Sql, precision: number, scale: number): Sql =>
   sql`CAST(${expr} AS ${sql.raw(`DECIMAL(${precision},${scale})`)})`;
 
+const INTEGER_WIDTHS: Record<string, number> = {
+  TINYINT: 8,
+  SMALLINT: 16,
+  MEDIUMINT: 24,
+  BIGINT: 64,
+};
+
+// Non-strict sessions clamp out-of-range values. Guard the intersection of
+// the column's range and the logical safe integer or signed 64-bit range.
+function integerBounds(
+  domain: "int" | "bigint",
+  native?: NativeTypeDeclaration
+) {
+  const type =
+    nativeTypeFor(native, "mysql")?.type.toUpperCase() ??
+    (domain === "int" ? "INT" : "BIGINT");
+  const unsigned = type.includes("UNSIGNED");
+  const bits = INTEGER_WIDTHS[type.split(" ")[0]!] ?? 32;
+  const magnitude = Math.min(
+    bits - (unsigned ? 0 : 1),
+    domain === "int" ? 53 : 63
+  );
+  const limit = 2n ** BigInt(magnitude);
+  const min = unsigned ? 0n : magnitude === 53 ? 1n - limit : -limit;
+  return `${min} AND ${limit - 1n}`;
+}
+
 // Keep integer arithmetic exact even when mysql2 binds a number as DOUBLE.
 // ABS of signed INT64_MIN raises 1690 without promoting the CASE to DOUBLE.
 // NULLIF routes zero divisors through that same abort even in non-strict mode.
@@ -150,11 +180,9 @@ const mysqlNumericAssign = (
         : MYSQL_INTEGERS.quotient(src, divisor)
       : sql`${src}${operator}${operand}`;
   const bounds = sql.raw(
-    domain === "int"
-      ? "-9007199254740991 AND 9007199254740991"
-      : domain === "bigint"
-        ? "-9223372036854775808 AND 9223372036854775807"
-        : "-1.7976931348623157e308 AND 1.7976931348623157e308"
+    domain === "number"
+      ? "-1.7976931348623157e308 AND 1.7976931348623157e308"
+      : integerBounds(domain, target?.nativeType)
   );
   return sql`${column} = CASE WHEN ${src} IS NULL THEN NULL WHEN (${rhs}) BETWEEN ${bounds} THEN (${rhs}) ELSE ABS(CAST('-9223372036854775808' AS SIGNED)) END`;
 };

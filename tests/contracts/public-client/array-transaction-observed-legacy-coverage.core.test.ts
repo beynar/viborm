@@ -7,7 +7,6 @@ import { getExecutionTransactionPhases } from "@drivers/execution-context";
 import { runTransactionLifecycle } from "@drivers/shared/transactions";
 import { NestedWriteAssertionError, NotFoundError } from "@errors";
 import { s } from "@schema";
-import { sql } from "@sql";
 import { extension, unit } from "@src/index";
 import {
   overrideTransactionOperation,
@@ -148,8 +147,6 @@ describe("legacy native array composition", () => {
         guards: [
           {
             queryIndex: 1,
-            premise: "exists",
-            probe: sql`SELECT 1`,
             failure: {
               kind: "notFound",
               message: "second create premise changed",

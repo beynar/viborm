@@ -11,9 +11,9 @@ import { writeFileSync } from "node:fs";
 import { createClient } from "@client/client";
 import type { BatchQuery, QueryExecutionContext, QueryResult } from "@drivers";
 import { SQLite3Driver } from "@drivers/sqlite3";
-import { createTestCommandEngine } from "@tests/raptor3/harness/command-engine";
 import { s } from "@schema";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
+import { createTestCommandEngine } from "@tests/raptor3/harness/command-engine";
 import Database from "better-sqlite3";
 import { describe, it } from "vitest";
 
@@ -32,10 +32,9 @@ class Recorder extends SQLite3Driver {
     client: Database.Database,
     statement: string,
     parameters: unknown[],
-    context?: QueryExecutionContext
+    _context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
     this.statements.push({ sql: statement, params: parameters });
-    void context;
     return super.execute<T>(client, statement, parameters);
   }
   protected override async executeBatch<T>(
@@ -82,7 +81,10 @@ const entry = s
     title: s.string(),
     rank: s.int(),
     accountId: s.int().nullable(),
-    account: s.toOne(() => account).fields("accountId").references("id"),
+    account: s
+      .toOne(() => account)
+      .fields("accountId")
+      .references("id"),
   })
   .map("g4rp2_entries");
 
@@ -112,7 +114,10 @@ function describeError(error: unknown): unknown {
     meta: meta === undefined ? undefined : scrub(meta),
     cause:
       error.cause instanceof Error
-        ? { class: error.cause.constructor.name, message: scrub(error.cause.message) }
+        ? {
+            class: error.cause.constructor.name,
+            message: scrub(error.cause.message),
+          }
         : undefined,
   };
 }
@@ -160,7 +165,9 @@ describe("review digest", () => {
       });
     };
 
-    await run("read.default", () => client.account.findUnique({ where: { id: 1 } }));
+    await run("read.default", () =>
+      client.account.findUnique({ where: { id: 1 } })
+    );
     await run("read.default.again", () =>
       client.account.findUnique({ where: { id: 1 } })
     );
@@ -168,7 +175,10 @@ describe("review digest", () => {
       client.account.findUnique({ where: { id: 2 } })
     );
     await run("read.select", () =>
-      client.account.findUnique({ where: { id: 1 }, select: { id: true, name: true } })
+      client.account.findUnique({
+        where: { id: 1 },
+        select: { id: true, name: true },
+      })
     );
     await run("read.omit", () =>
       client.account.findUnique({ where: { id: 1 }, omit: { age: true } })
@@ -192,12 +202,18 @@ describe("review digest", () => {
     await run("read.orThrow.missing", () =>
       client.account.findUniqueOrThrow({ where: { id: 99 } })
     );
-    await run("read.count", () => client.entry.count({ where: { rank: { gte: 2 } } }));
+    await run("read.count", () =>
+      client.entry.count({ where: { rank: { gte: 2 } } })
+    );
     await run("read.aggregate", () =>
       client.entry.aggregate({ _sum: { rank: true }, _count: true })
     );
     await run("read.groupBy", () =>
-      client.entry.groupBy({ by: ["accountId"], _count: { id: true }, orderBy: { accountId: "asc" } })
+      client.entry.groupBy({
+        by: ["accountId"],
+        _count: { id: true },
+        orderBy: { accountId: "asc" },
+      })
     );
     await run("write.update", () =>
       client.account.update({ where: { id: 1 }, data: { name: "Ada2" } })
@@ -223,7 +239,12 @@ describe("review digest", () => {
           id: 4,
           email: "cy@x",
           name: "Cy",
-          posts: { create: [{ id: 20, title: "n1", rank: 1 }, { id: 21, title: "n2", rank: 2 }] },
+          posts: {
+            create: [
+              { id: 20, title: "n1", rank: 1 },
+              { id: 21, title: "n2", rank: 2 },
+            ],
+          },
         },
       })
     );
@@ -233,7 +254,12 @@ describe("review digest", () => {
           id: 5,
           email: "dee@x",
           name: "Dee",
-          posts: { create: [{ id: 30, title: "ok", rank: 1 }, { id: 20, title: "clash", rank: 2 }] },
+          posts: {
+            create: [
+              { id: 30, title: "ok", rank: 1 },
+              { id: 20, title: "clash", rank: 2 },
+            ],
+          },
         },
       })
     );
@@ -292,13 +318,7 @@ describe("review digest", () => {
                 sql: query.sql,
                 params: query.params,
               })),
-              guards: prepared.guards?.map((guard) => ({
-                queryIndex: guard.queryIndex,
-                premise: guard.premise,
-                model: guard.model,
-                operation: guard.operation,
-                failure: guard.failure,
-              })),
+              guards: prepared.guards,
             }
           : undefined;
       } catch (error) {
@@ -307,9 +327,15 @@ describe("review digest", () => {
       dump[name] = scrub({ value, failure });
     };
 
-    await packaged("pkg.findUnique", "account", "findUnique", { where: { id: 1 } });
-    await packaged("pkg.findUnique.again", "account", "findUnique", { where: { id: 1 } });
-    await packaged("pkg.findUnique.value", "account", "findUnique", { where: { id: 2 } });
+    await packaged("pkg.findUnique", "account", "findUnique", {
+      where: { id: 1 },
+    });
+    await packaged("pkg.findUnique.again", "account", "findUnique", {
+      where: { id: 1 },
+    });
+    await packaged("pkg.findUnique.value", "account", "findUnique", {
+      where: { id: 2 },
+    });
     await packaged("pkg.findMany.select", "account", "findMany", {
       select: { id: true, posts: { select: { title: true } } },
       orderBy: { id: "asc" },
@@ -323,7 +349,12 @@ describe("review digest", () => {
 
     // Every scenario again, this time THROUGH THE CANDIDATE: the client above
     // routes to the shipped engine by default, so that half is a control.
-    const direct = async (name: string, model: string, operation: string, args: unknown) => {
+    const direct = async (
+      name: string,
+      model: string,
+      operation: string,
+      args: unknown
+    ) => {
       driver.reset();
       let value: unknown;
       let failure: unknown;
@@ -347,8 +378,12 @@ describe("review digest", () => {
     };
 
     await direct("read.default", "account", "findUnique", { where: { id: 1 } });
-    await direct("read.default.again", "account", "findUnique", { where: { id: 1 } });
-    await direct("read.default.other", "account", "findUnique", { where: { id: 2 } });
+    await direct("read.default.again", "account", "findUnique", {
+      where: { id: 1 },
+    });
+    await direct("read.default.other", "account", "findUnique", {
+      where: { id: 2 },
+    });
     await direct("read.select", "account", "findUnique", {
       where: { id: 1 },
       select: { id: true, name: true },
@@ -357,7 +392,9 @@ describe("review digest", () => {
       where: { id: 1 },
       omit: { age: true },
     });
-    await direct("read.default.after.omit", "account", "findUnique", { where: { id: 1 } });
+    await direct("read.default.after.omit", "account", "findUnique", {
+      where: { id: 1 },
+    });
     await direct("read.include", "account", "findMany", {
       where: { name: { startsWith: "A" } },
       include: { posts: true },
@@ -367,13 +404,20 @@ describe("review digest", () => {
       select: { id: true, posts: { select: { title: true }, take: 2 } },
       orderBy: { id: "asc" },
     });
-    await direct("read.orThrow.missing", "account", "findUniqueOrThrow", { where: { id: 99 } });
+    await direct("read.orThrow.missing", "account", "findUniqueOrThrow", {
+      where: { id: 99 },
+    });
     await direct("read.findFirst.desc", "entry", "findFirst", {
       where: { rank: { gte: 1 } },
       orderBy: { rank: "desc" },
     });
-    await direct("read.count", "entry", "count", { where: { rank: { gte: 2 } } });
-    await direct("read.aggregate", "entry", "aggregate", { _sum: { rank: true }, _count: true });
+    await direct("read.count", "entry", "count", {
+      where: { rank: { gte: 2 } },
+    });
+    await direct("read.aggregate", "entry", "aggregate", {
+      _sum: { rank: true },
+      _count: true,
+    });
     await direct("read.groupBy", "entry", "groupBy", {
       by: ["accountId"],
       _count: { id: true },
@@ -391,7 +435,9 @@ describe("review digest", () => {
       where: { id: 99 },
       data: { name: "x" },
     });
-    await direct("write.delete.missing", "account", "delete", { where: { id: 99 } });
+    await direct("write.delete.missing", "account", "delete", {
+      where: { id: 99 },
+    });
     await direct("write.create.unique.conflict", "account", "create", {
       data: { id: 60, email: "ada@x", name: "DupR3" },
     });
@@ -400,7 +446,12 @@ describe("review digest", () => {
         id: 61,
         email: "r3a@x",
         name: "R3a",
-        posts: { create: [{ id: 70, title: "n1", rank: 1 }, { id: 71, title: "n2", rank: 2 }] },
+        posts: {
+          create: [
+            { id: 70, title: "n1", rank: 1 },
+            { id: 71, title: "n2", rank: 2 },
+          ],
+        },
       },
     });
     await direct("write.create.nested.conflict", "account", "create", {
@@ -408,7 +459,12 @@ describe("review digest", () => {
         id: 62,
         email: "r3b@x",
         name: "R3b",
-        posts: { create: [{ id: 72, title: "ok", rank: 1 }, { id: 70, title: "clash", rank: 2 }] },
+        posts: {
+          create: [
+            { id: 72, title: "ok", rank: 1 },
+            { id: 70, title: "clash", rank: 2 },
+          ],
+        },
       },
     });
     await direct("write.upsert.update", "account", "upsert", {
@@ -427,18 +483,24 @@ describe("review digest", () => {
         { id: 81, title: "b", rank: 2, accountId: 2 },
       ],
     });
-    await direct("write.deleteMany", "entry", "deleteMany", { where: { id: { in: [80, 81] } } });
+    await direct("write.deleteMany", "entry", "deleteMany", {
+      where: { id: { in: [80, 81] } },
+    });
     await direct("write.connect", "account", "update", {
       where: { id: 1 },
       data: { posts: { connect: [{ id: 12 }] } },
     });
     await direct("write.nested.update", "account", "update", {
       where: { id: 1 },
-      data: { posts: { update: [{ where: { id: 10 }, data: { title: "nested" } }] } },
+      data: {
+        posts: { update: [{ where: { id: 10 }, data: { title: "nested" } }] },
+      },
     });
     await direct("write.nested.update.missing", "account", "update", {
       where: { id: 1 },
-      data: { posts: { update: [{ where: { id: 999 }, data: { title: "nope" } }] } },
+      data: {
+        posts: { update: [{ where: { id: 999 }, data: { title: "nope" } }] },
+      },
     });
 
     await client.$disconnect();

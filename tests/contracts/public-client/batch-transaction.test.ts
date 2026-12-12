@@ -23,6 +23,7 @@ import {
   PendingOperation,
 } from "@query-engine/pending-operation";
 import { s } from "@schema";
+import { extension, sql, statement, unit } from "@src/index";
 import { batchPrimaryKeyDataflowSchema } from "@tests/fixtures/batch-primary-key-dataflow-schema";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import {
@@ -1308,6 +1309,114 @@ describe("$transaction([...]) attribution of a failure no guard caused", () => {
  * JSON" the moment the filter reaches it.
  */
 describe("$transaction([...]) attribution on the SQLite dialect", () => {
+  test("raw json_each cannot blame a user update guard", async () => {
+    const db = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
+    try {
+      await syncLiveSchema(db);
+      await db.user.create({
+        data: { id: "a", name: "A", email: "a@test.com" },
+      });
+      await expect(
+        withTransactions(db).$transaction([
+          db.$queryRawUnsafe(
+            "SELECT * FROM (SELECT * FROM json_each(?))",
+            "bad"
+          ),
+          db.user.update({ where: { id: "a" }, data: { name: "changed" } }),
+        ])
+      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
+  test("an adapter-serialized json_each list still permits guard attribution", async () => {
+    const db = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
+    try {
+      await syncLiveSchema(db);
+      const ids = Array.from({ length: 30 }, (_, i) => String(i));
+      await expect(
+        withTransactions(db).$transaction([
+          db.user.findMany({ where: { id: { in: ids } } }),
+          db.user.update({
+            where: { id: "missing" },
+            data: { name: "changed" },
+          }),
+        ])
+      ).rejects.toMatchObject({ name: "NotFoundError" });
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
+  test("a rewrite introducing json_each cannot blame a user update guard", async () => {
+    const base = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
+    try {
+      await syncLiveSchema(base);
+      await base.user.create({
+        data: { id: "a", name: "A", email: "a@test.com" },
+      });
+      const db = base.$extends(
+        extension(
+          "bad-json",
+          unit(
+            (u, next) =>
+              next(
+                u.operation === "findMany"
+                  ? sql`SELECT * FROM (SELECT * FROM json_each(${"bad"}))`
+                  : statement(u)
+              ),
+            ["statement"],
+            { rewrites: true }
+          )
+        )
+      );
+      await expect(
+        withTransactions(db).$transaction([
+          db.user.findMany(),
+          db.user.update({ where: { id: "a" }, data: { name: "changed" } }),
+        ])
+      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+    } finally {
+      await base.$disconnect();
+    }
+  });
+
+  test("standalone guards cannot blame missing children after a concurrent insert", async () => {
+    class RacingDriver extends BatchOnlySQLite3Driver {
+      protected override async executeBatch<T>(
+        client: Database.Database,
+        queries: BatchQuery[]
+      ) {
+        try {
+          return await super.executeBatch<T>(client, queries);
+        } catch (error) {
+          client.exec(
+            "INSERT INTO user (id, name, email) VALUES ('a', 'A', 'a@test.com')"
+          );
+          throw error;
+        }
+      }
+    }
+    const db = createClient({ schema, driver: new RacingDriver() });
+    try {
+      await syncLiveSchema(db);
+      await expect(
+        db.user.update({
+          where: { id: "a" },
+          data: {
+            posts: { connect: [{ id: "missing1" }, { id: "missing2" }] },
+          },
+        })
+      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+      expect(await db.user.findUnique({ where: { id: "a" } })).toMatchObject({
+        name: "A",
+      });
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
   const doc = s
     .model({
       id: s.string().id(),

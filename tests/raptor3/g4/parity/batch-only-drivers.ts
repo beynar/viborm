@@ -6,8 +6,7 @@
  * database right before the first batch after it is set — a change between
  * the plan-time read and the batch — and a variant that maps an aborted batch
  * to the assertion class without saying WHICH statement failed (D1 and Neon
- * reject the whole request), so the ladder must attribute the premise by
- * re-probing it (N3), and a variant that pins NO session and discards its
+ * reject the whole request), and a variant that pins NO session and discards its
  * temporaries between batches (D-53).
  */
 
@@ -85,8 +84,7 @@ export class BatchOnlyDriver extends RecordingSQLiteDriver {
 /**
  * A batch-only transport that maps an aborted batch to the assertion class
  * but cannot say WHICH statement failed (D1's batch and Neon's transaction
- * reject the whole request): the ladder must attribute the premise by
- * re-probing it and take its position from the attribution (N3).
+ * reject the whole request). Competing guard failures stay unattributed.
  */
 export class NoIndexBatchOnlyDriver extends BatchOnlyDriver {
   protected override async executeBatch<T>(

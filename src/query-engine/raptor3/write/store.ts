@@ -118,10 +118,7 @@ const UNHEARD = Symbol("unheard");
 const PASSED = Symbol("passed");
 export const SEVERAL = Symbol("several");
 
-export const text = (value: unknown): string =>
-  JSON.stringify(value, (_, each) =>
-    typeof each === "bigint" ? `${each}n` : each
-  );
+export const text = (value: unknown): string => JSON.stringify(keyPart(value));
 
 const pick = (row: Input, fields: Iterable<string>): Input => {
   const out: Input = {};
@@ -875,7 +872,7 @@ export class Store {
         member.edge.name,
         this.#name(member.edge.source, member.of),
         member.edge.kind === "reference" && [
-          ...member.edge.pairs.map((pair) => String(member.of[pair.source])),
+          ...member.edge.pairs.map((pair) => member.of[pair.source]),
           member.edge.discriminator?.side === "source" &&
             member.of[member.edge.discriminator.field],
         ],

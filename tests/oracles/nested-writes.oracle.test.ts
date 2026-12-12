@@ -2526,21 +2526,32 @@ test.each([
   try {
     await push(client);
     const docs = [
+      1,
+      "1",
+      false,
+      "false",
       { a: 1 },
       { a: 2 },
       { toString: 42 },
       Object.assign(Object.create(null), { a: 3 }),
     ].map((key) => ({ key, label: "x" }));
-    const blobs = [1, 2].map((n) => ({ key: new Uint8Array([n]), label: "x" }));
+    const blobs = [
+      new Uint8Array([1]),
+      new Uint8Array([2]),
+      new Uint8Array([5]),
+      Buffer.from([3]),
+      Buffer.from([4]),
+    ].map((key) => ({ key, label: "x" }));
     await client.doc.createMany({ data: docs });
     await client.blob.createMany({ data: blobs });
-    for (const { key } of blobs) {
-      Object.defineProperty(key, Symbol.iterator, {
-        value: () => {
-          throw new Error("custom iterator");
-        },
-      });
+    for (const { key } of blobs.slice(1)) {
+      Object.defineProperty(key, "toJSON", { value: () => "collision" });
     }
+    Object.defineProperty(blobs[0]!.key, Symbol.iterator, {
+      value: () => {
+        throw new Error("custom iterator");
+      },
+    });
     await client.parent.create({
       data: {
         id: "p",

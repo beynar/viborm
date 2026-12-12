@@ -42,7 +42,7 @@ import { afterAll, expect, test } from "vitest";
  * Laws:
  * 1. Interactive (dialogue), batch-only, and batch-only-without-statementIndex
  *    transports produce identical final tables, identical returned results, and
- *    identical error classes/codes/attributed models on both PGlite and SQLite3.
+ *    exact errors except for ambiguous unindexed failures.
  * 2. Varying `maxBindParametersPerStatement` (`7`, `100`, `undefined`) never
  *    changes returned rows, counts, or final database state, and every multi-item
  *    `compileBindBudgetChunks` chunk stays within budget and partitions `[0, N)`.
@@ -785,9 +785,8 @@ function classifyError(err: unknown): {
   blamedModel?: string;
 } {
   if (err instanceof VibORMError) {
-    // Exact statement/model attribution is guaranteed by `send.ts` for nested
-    // write assertion failures (NotFoundError / NestedWriteError); provider-level
-    // unique/FK violations inside an atomic batch report the batch's operation model.
+    // A provider-level failure can carry the batch model as context. Only
+    // NotFoundError attributes a missing row to that model.
     const model =
       err.constructor.name === "NotFoundError" &&
       typeof err.meta?.model === "string"
@@ -1042,7 +1041,7 @@ oracleProperty<readonly TransportCmd[], null>({
   id: "viborm.write.transport-dialogue-vs-batch",
   law: {
     statement:
-      "Interactive (dialogue), batch-only, and batch-only-without-statementIndex transports produce identical step outcomes, returned values, error classes/codes/attributed models, and final database tables on both PGlite and SQLite3.",
+      "Interactive (dialogue), batch-only, and batch-only-without-statementIndex transports agree on outcomes, results and final tables on PGlite and SQLite3. Indexed errors match dialogue exactly. Competing guards without an index may only report an unattributed assertion failure.",
     authority: "src/query-engine/raptor3/write/send.ts",
     limits:
       "Deterministic single-writer histories without concurrent interleaving.",
@@ -1161,7 +1160,7 @@ oracleProperty<readonly TransportCmd[], null>({
           if (cmd.kind === "updateAuthorNested" && cmd.tagIds.length > 0) {
             observe("reach", "m2mJunctionWriteSucceeded");
           }
-        } else if (step.errorClass === "NestedWriteError") {
+        } else if (out.pgBatch.steps[i]?.errorClass === "NestedWriteError") {
           observe("reach", "nestedAssertionErrorAttributed");
         } else if (step.errorClass === "NotFoundError") {
           observe("reach", "rootNotFoundRefused");
@@ -1217,11 +1216,9 @@ oracleProperty<readonly TransportCmd[], null>({
       );
       if (diff) return diff;
     }
-    // Unindexed batches (D1 / neon-http, no statementIndex) must match dialogue
-    // identically except on multi-operation array batches whose guards follow an
-    // earlier write and disagree: there, post-rollback probing must NEVER blame
-    // an innocent guard (such as `author` satisfied by an earlier create) and
-    // must keep the failure as an unattributed `NestedWriteAssertionError`.
+    // A nested mutation can compete with its root guard just as two array
+    // members can. SQLite's nested return projection also uses JSON functions
+    // that can raise the assertion signature. Indexed failures stay exact.
     for (const [label, actual, reference] of [
       ["pgBatchNoIdx vs pgDialogue", out.pgBatchNoIdx, out.pgDialogue],
       ["sqBatchNoIdx vs sqDialogue", out.sqBatchNoIdx, out.sqDialogue],
@@ -1238,12 +1235,21 @@ oracleProperty<readonly TransportCmd[], null>({
         const act = actual.steps[i]!;
         const ref = reference.steps[i]!;
         if (
-          cmd.kind === "arrayBatchCreateUpdatePost" &&
+          (cmd.kind === "arrayBatchCreateUpdatePost" ||
+            (actual === out.sqBatchNoIdx &&
+              cmd.kind === "createAuthorNested" &&
+              cmd.connectTagIds.length > 0) ||
+            (cmd.kind === "updateAuthorNested" &&
+              (actual === out.sqBatchNoIdx ||
+                cmd.updatePostId !== null ||
+                cmd.deletePostId !== null ||
+                cmd.tagIds.length > 0))) &&
           !ref.ok &&
           (ref.errorClass === "NotFoundError" ||
             ref.errorClass === "NestedWriteError") &&
           !act.ok &&
           act.errorClass === "NestedWriteAssertionError" &&
+          act.errorCode === "V7006" &&
           act.blamedModel === undefined
         ) {
           continue;

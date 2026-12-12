@@ -149,8 +149,6 @@ interface ModelPost {
   secret: string;
   editorRole: "editor" | "viewer" | "none";
   deleted: boolean;
-  /** Visible order sequence within tenant (independent of internal rank string). */
-  orderPos: number;
 }
 
 type Action = "create" | "read" | "update" | "delete";
@@ -193,7 +191,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-0",
       editorRole: "editor",
       deleted: false,
-      orderPos: 0,
     },
     {
       id: "p1",
@@ -204,7 +201,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-1",
       editorRole: "none",
       deleted: false,
-      orderPos: 1,
     },
     {
       id: "p2",
@@ -215,7 +211,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-2",
       editorRole: "editor",
       deleted: true, // Tombstone sitting between p1 and p3!
-      orderPos: 2,
     },
     {
       id: "p3",
@@ -226,7 +221,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-3",
       editorRole: "editor",
       deleted: false,
-      orderPos: 3,
     },
     {
       id: "p4",
@@ -237,7 +231,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-4",
       editorRole: "editor",
       deleted: false,
-      orderPos: 0,
     },
     {
       id: "p5",
@@ -248,7 +241,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-5",
       editorRole: "none",
       deleted: false,
-      orderPos: 1,
     },
     {
       id: "p6",
@@ -259,14 +251,9 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-6",
       editorRole: "editor",
       deleted: true, // Tombstone at the tail of tenant b!
-      orderPos: 2,
     },
   ];
   return new Map(rows.map((r) => [r.id, r]));
-}
-
-function clonePosts(m: Map<string, ModelPost>): Map<string, ModelPost> {
-  return new Map([...m.entries()].map(([k, v]) => [k, { ...v }]));
 }
 
 // =============================================================================
@@ -625,6 +612,7 @@ interface ComposedDialectReport {
   readonly failure: string | null;
   readonly stepOutcomes: readonly boolean[];
   readonly totalHooksFired: number;
+  readonly crossedTombstone?: readonly number[];
   readonly wroteAndRolledBackSteps?: readonly number[];
 }
 
@@ -665,7 +653,11 @@ async function runComposedHistory(
     );
   const uncached: unknown = buildBaseExtended();
 
-  const model = clonePosts(initialPosts());
+  const model = initialPosts();
+  // Follow the seed insertion order and authored placements, independent of rank.
+  const order: Record<ModelPost["tenantId"], string[]> = { a: [], b: [] };
+  for (const row of model.values()) order[row.tenantId].push(row.id);
+  const crossedTombstone: number[] = [];
   const stepOutcomes: boolean[] = [];
   const wroteAndRolledBackSteps: number[] = [];
 
@@ -750,12 +742,10 @@ async function runComposedHistory(
         }
       }
 
-      // Model parity on visible IDs & scores
-      const expectedIds = [...model.values()]
-        .filter((p) => !p.deleted && p.tenantId === actor.tenantId)
-        .map((p) => p.id)
-        .sort();
-      const actualIds = uncachedRows.map((r) => String(r.id)).sort();
+      const expectedIds = order[actor.tenantId].filter(
+        (id) => !model.get(id)!.deleted
+      );
+      const actualIds = uncachedRows.map((r) => String(r.id));
       if (JSON.stringify(actualIds) !== JSON.stringify(expectedIds)) {
         return `${dialect} ${stepLabel}: visible IDs mismatch for tenant ${actor.tenantId} (expected=${JSON.stringify(expectedIds)}, got=${JSON.stringify(actualIds)})`;
       }
@@ -766,6 +756,7 @@ async function runComposedHistory(
   for (let i = 0; i < commands.length; i++) {
     const cmd = commands[i]!;
     const hooksBefore = hooks.length;
+    let expectedHooks = 0;
 
     switch (cmd.kind) {
       case "createPost": {
@@ -831,22 +822,9 @@ async function runComposedHistory(
             secret: `sec-${cmd.id}`,
             editorRole: "editor",
             deleted: false,
-            orderPos: model.size,
           });
-          // Hook must have fired exactly once with this ID
-          if (hooks.length !== hooksBefore + 1) {
-            return {
-              failure: `${dialect} step ${i} (createPost): expected 1 on() hook, got ${hooks.length - hooksBefore}`,
-              stepOutcomes,
-              totalHooksFired: hooks.length,
-            };
-          }
-        } else if (hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (createPost): on() hook fired on refused create!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-          };
+          expectedHooks = 1;
+          order[cmd.tenantId].push(cmd.id);
         }
         break;
       }
@@ -890,21 +868,9 @@ async function runComposedHistory(
               totalHooksFired: hooks.length,
             };
           }
+          expectedHooks = 1;
           existing.score = cmd.score;
           existing.published = cmd.published;
-          if (hooks.length !== hooksBefore + 1) {
-            return {
-              failure: `${dialect} step ${i} (updatePost): expected 1 on() hook, got ${hooks.length - hooksBefore}`,
-              stepOutcomes,
-              totalHooksFired: hooks.length,
-            };
-          }
-        } else if (hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (updatePost): on() hook fired on refused update!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-          };
         }
         break;
       }
@@ -935,20 +901,8 @@ async function runComposedHistory(
           };
         }
         if (liveOk && existing) {
+          expectedHooks = 1;
           existing.deleted = true;
-          if (hooks.length !== hooksBefore + 1) {
-            return {
-              failure: `${dialect} step ${i} (softDeletePost): expected 1 on() hook, got ${hooks.length - hooksBefore}`,
-              stepOutcomes,
-              totalHooksFired: hooks.length,
-            };
-          }
-        } else if (hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (softDeletePost): on() hook fired on refused delete!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-          };
         }
         break;
       }
@@ -992,12 +946,28 @@ async function runComposedHistory(
             totalHooksFired: hooks.length,
           };
         }
-        if (!liveOk && hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (movePost): on() hook fired on refused move!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-          };
+        if (expectedOk && target) {
+          const ids = order[target.tenantId];
+          const from = ids.indexOf(cmd.id);
+          ids.splice(from, 1);
+          const to =
+            cmd.position === "first"
+              ? 0
+              : cmd.position === "last"
+                ? ids.length
+                : ids.indexOf(cmd.anchorId) + 1;
+          const passed = ids.slice(Math.min(from, to), Math.max(from, to));
+          // A row already in place in the actor's view is read without a write.
+          const moved = passed.some((id) => {
+            const row = model.get(id)!;
+            return !row.deleted && allows(row, actor, undefined, "read");
+          });
+          if (moved) {
+            expectedHooks = 1;
+            if (passed.some((id) => model.get(id)!.deleted))
+              crossedTombstone.push(i);
+          }
+          ids.splice(moved ? to : from, 0, cmd.id);
         }
         break;
       }
@@ -1029,15 +999,6 @@ async function runComposedHistory(
           wroteAndRolledBackSteps.push(i);
         }
         stepOutcomes.push(rolledBack);
-        // Law 2: rolled-back transaction MUST NOT fire any `on()` hook!
-        if (hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (rollbackTx): on() hook leaked after transaction rollback!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-            wroteAndRolledBackSteps,
-          };
-        }
         break;
       }
 
@@ -1150,6 +1111,13 @@ async function runComposedHistory(
       }
     }
 
+    if (hooks.length - hooksBefore !== expectedHooks) {
+      return {
+        failure: `${dialect} step ${i} (${cmd.kind}): expected ${expectedHooks} on() hooks, got ${hooks.length - hooksBefore}`,
+        stepOutcomes,
+        totalHooksFired: hooks.length,
+      };
+    }
     for (const hook of hooks.slice(hooksBefore)) {
       const [row] = hook.rows;
       const mayReadSecret =
@@ -1194,6 +1162,7 @@ async function runComposedHistory(
     stepOutcomes,
     totalHooksFired: hooks.length,
     wroteAndRolledBackSteps,
+    crossedTombstone,
   };
 }
 
@@ -1398,7 +1367,11 @@ oracleProperty<readonly ComposedCmd[], null>({
         observe("reach", "concurrentMultiActorBatchIsolated");
       } else if (cmd.kind === "createPost" && cmd.tenantId === "b") {
         observe("reach", "appendPastTailTombstone");
-      } else if (cmd.kind === "movePost") {
+      } else if (
+        cmd.kind === "movePost" &&
+        pg.crossedTombstone?.includes(i) &&
+        sq.crossedTombstone?.includes(i)
+      ) {
         observe("reach", "orderingMoveAcrossTombstone");
       } else if (cmd.kind === "softDeletePost") {
         observe("reach", "softDeleteInvalidatesCacheAndHooks");
