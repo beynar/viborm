@@ -5,6 +5,52 @@ Versioning.
 
 ## Unreleased
 
+## 1.19.3 — 2026-12-14
+
+Patch release shipping adversarial review fixes across Raptor 3 write
+identities, MySQL native numeric bounds & delegated DDL, SQLite named-path
+batch assertions, conservative `$transaction([...])` attribution, and expanded
+behavioral oracle and migration test coverage (#252, #254).
+
+### Fixed
+
+- **Canonical write identities & `keyPart` for `Sql`, `FieldRef`, JSON, and `Uint8Array` (#252).**
+  Unified structural keying across `Queries.text`, `Store`, and `Verbs` so
+  distinct `Sql` fragments, circular `toJSON()` bind objects (keyed by
+  per-operation reference without recursion), `FieldRef` operands, JSON keys
+  (respecting dialect `jsonTextKeys` order), and `Uint8Array` instances with
+  custom `join()` properties never collide or fail during nested write planning.
+- **MySQL native integer bounds & non-strict overflow guards (#252).** Guarded
+  atomic MySQL integer arithmetic (`increment`, `decrement`, `multiply`,
+  `divide`) against silent non-strict clamping across all native integer widths
+  (`TINYINT`–`BIGINT`, `INT1`–`INT8`, `SERIAL`, `UNSIGNED`/`ZEROFILL`), `YEAR`,
+  `BIT(M)`, `DECIMAL`/`NUMERIC`/`FIXED`, and precision-limited
+  `FLOAT[48]?`/`DOUBLE`/`DOUBLE PRECISION`/`REAL(M, D)` columns, while keeping
+  a conservative 32/64-bit fallback for unrecognized custom types.
+- **MySQL delegated migration driver compatibility (#252).** Removed JS `#`
+  private members from `MySQLMigrationDriver` so `Object.create()`-delegated
+  planning and command drivers work without `TypeError`, and normalized MySQL 8
+  integer/YEAR display widths in column finalization.
+- **SQLite named-path batch assertions & conservative `$transaction([...])` attribution (#252).**
+  Switched SQLite batch assertions to `json_extract('{}', '__viborm_assert__')`
+  so malformed JSON in views, triggers, or raw queries cannot impersonate a
+  write guard; kept `$transaction([...])` post-rollback error attribution
+  conservative when guards disagree while preserving standalone batch-only
+  attribution.
+- **Single-read schema snapshots & blob validation (#252).** Snapshotted
+  compound keys, raw indexes, and materialized view options once at schema
+  definition time, and hardened `blob` / `find` validation boundaries.
+
+### Testing
+
+- **Expanded behavioral oracle, Docker, migration, and driver coverage (#254).**
+  Added 293/293 verified semantic oracle states (270 credential-free + 23
+  PostgreSQL 16 / MySQL 8.4 Docker states), including FIFO sibling savepoint
+  serialization, exact `TTL + SWR` cache expiration, PostgreSQL prepared
+  statement reuse (`generic_plans + custom_plans`), dual-layer permission
+  projections, complete UUID aggregate operand checks, and migration/driver
+  unit contracts.
+
 ## 1.19.2 — 2026-12-11
 
 Patch release shipping five production fixes surfaced while expanding the
