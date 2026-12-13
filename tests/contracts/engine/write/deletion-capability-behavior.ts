@@ -1,6 +1,11 @@
 import { createClient } from "@client/client";
 import type { AnyDriver } from "@drivers";
-import { ForeignKeyError, NestedWriteError, NotFoundError } from "@errors";
+import {
+  ForeignKeyError,
+  NestedWriteAssertionError,
+  NestedWriteError,
+  NotFoundError,
+} from "@errors";
 import { s } from "@schema";
 import {
   arg,
@@ -396,7 +401,7 @@ export async function openDeletionFixture(driver: AnyDriver) {
     )
     .$extends(softDelete);
   ledger.length = 0;
-  return { base, db, ledger, statements };
+  return { base, db, driver, ledger, statements };
 }
 
 export interface DeletionCapabilityProvider {
@@ -885,7 +890,7 @@ export function runDeletionCapabilityBehavior(
     });
 
     test("an array transaction carries soft deletes atomically; a restricted member rolls every member back", async () => {
-      const { base, db } = context;
+      const { base, db, driver } = context;
       expect(
         await db.$transaction([
           db.post.delete({
@@ -903,11 +908,25 @@ export function runDeletionCapabilityBehavior(
           db.post.deleteMany({ where: { id: { in: [13] } } }),
         ])
       );
-      expect(refused).toBeInstanceOf(ForeignKeyError);
-      expect((refused as ForeignKeyError).meta).toMatchObject({
-        model: "post",
-        operation: "deleteMany",
-      });
+      if (driver.supportsTransactions) {
+        expect(refused).toBeInstanceOf(ForeignKeyError);
+        expect((refused as ForeignKeyError).meta).toMatchObject({
+          model: "post",
+          operation: "deleteMany",
+        });
+      } else {
+        // Unindexed batch-only drivers never re-probe across disagreeing
+        // member guards after rollback; a single agreeing guard still types.
+        expect(refused).toBeInstanceOf(NestedWriteAssertionError);
+        const single = await failure(
+          db.$transaction([db.post.deleteMany({ where: { id: { in: [13] } } })])
+        );
+        expect(single).toBeInstanceOf(ForeignKeyError);
+        expect((single as ForeignKeyError).meta).toMatchObject({
+          model: "post",
+          operation: "deleteMany",
+        });
+      }
       expect(
         (await base.post.findMany({ where: { deletedAt: { not: null } } }))
           .map((row) => row.id)
