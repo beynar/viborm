@@ -103,16 +103,17 @@ import {
   engineFault,
   fromEntries,
   hasOwn,
+  instant,
   isArr,
   isObj,
   isPlain,
+  keyPart,
   listed,
   nameOf,
   objEntries,
   objKeys,
   objValues,
   pushTo,
-  same,
   scalarsOf,
   tableOf,
   unsupported,
@@ -1900,7 +1901,7 @@ export abstract class Queries {
   ): PreparedPredicate {
     return conjunction(
       objEntries(identity).map(([field, value]) =>
-        this.#prepareScalarPredicate(model, field, value, facts)
+        this.#prepareScalarPredicate(model, field, value, facts, true)
       )
     );
   }
@@ -1970,6 +1971,7 @@ export abstract class Queries {
     const field = keys.length === 1 ? keys[0] : undefined;
     if (
       field &&
+      this.#lf(model, field).type !== "json" &&
       identities.length > 0 &&
       identities.every(
         (identity) => objKeys(identity).length === 1 && hasOwn(identity, field)
@@ -2209,9 +2211,13 @@ export abstract class Queries {
     positive = true
   ): PreparedPredicate {
     const scalar = this.#sc(model, field);
+    // A JSON key is a literal even if its members spell filter operators.
+    const literalJsonKey =
+      key && scalar.physical.state.type === "json" && isObj(value);
     if (facts) {
       facts.fields.add(field);
       const filter =
+        !literalJsonKey &&
         isObj(value) &&
         !(value instanceof Sql) &&
         !(value instanceof Parameter) &&
@@ -2229,7 +2235,10 @@ export abstract class Queries {
       ) {
         facts.equals.set(field, equality);
         if (key) facts.keys.set(field, equality);
-      } else if (!(hasEquality && equality instanceof Parameter))
+      } else if (
+        literalJsonKey ||
+        !(hasEquality && equality instanceof Parameter)
+      )
         facts.exact = false;
     }
     return this.prepOps(
@@ -2247,6 +2256,7 @@ export abstract class Queries {
   ): PreparedPredicate {
     const state = target.scalar?.physical.state;
     const shorthand =
+      (target.kind === "column" && target.key && state?.type === "json") ||
       !isObj(value) ||
       value instanceof Sql ||
       isFieldRef(value) ||
@@ -2625,6 +2635,15 @@ export abstract class Queries {
       this.#scopes = scopes;
     }
   }
+  /** Row identities, recalled selectors and nested connect use one equality. */
+  text(value: unknown): string {
+    return JSON.stringify(keyPart(value, this.#a.capabilities.jsonTextKeys));
+  }
+  same(a: unknown, b: unknown): boolean {
+    return a instanceof Date || b instanceof Date
+      ? instant(a) === instant(b)
+      : a === b || this.text(a) === this.text(b);
+  }
   /**
    * Whether a row that holds `held` of `field` holds the value `asked`:
    * `undefined` where the two are spelled apart and may still be one value to
@@ -2637,7 +2656,7 @@ export abstract class Queries {
     held: unknown,
     asked: unknown
   ): boolean | undefined {
-    if (same(held, asked)) return true;
+    if (this.same(held, asked)) return true;
     const leaf = this.#lf(model, field);
     return leaf.list || leaf.id || !SPELLED_ONCE.has(leaf.type)
       ? undefined

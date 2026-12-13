@@ -7,8 +7,8 @@ SELECT `q0`.`board`, `q0`.`position`, `q0`.`day`, `q0`.`rank` FROM `slot` AS `q0
 SELECT `q0`.`board`, `q0`.`position`, `q0`.`day`, `q0`.`rank` FROM `slot` AS `q0` WHERE ((`q0`.`board` = ? AND `q0`.`position` = ?) AND `q0`.`day` = ?) ORDER BY `q0`.`board` ASC, `q0`.`position` ASC FOR UPDATE;
 -- ["k",2,"2026-11-15 00:00:00.000"]
 
-UPDATE `slot` SET `rank` = ? WHERE ((`slot`.`board` = ? AND BINARY `slot`.`board` = ?) AND `slot`.`position` = ?);
--- ["12963074","k","k",2]
+UPDATE `slot` SET `rank` = ? WHERE (`slot`.`board` = ? AND `slot`.`position` = ?);
+-- ["12963074","k",2]
 
 SELECT `q0`.`board`, `q0`.`position`, `q0`.`day`, `q0`.`rank` FROM `slot` AS `q0` WHERE (`q0`.`board` = ? AND `q0`.`position` = ?) ORDER BY CASE WHEN (`q0`.`board` = ? AND `q0`.`position` = ?) THEN 0 ELSE 1 END;
 -- ["k",2,"k",2]

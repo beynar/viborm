@@ -57,8 +57,9 @@ const SQLITE_LOCKED_BASE_CODE = 6;
 const MYSQL_ERRNO_IN_MESSAGE_PATTERN = /\(errno (\d+)\)/;
 // Batch-plan assertions (adapter.assertions) fail on purpose with a
 // dialect-specific trick: division by zero on PG (SQLSTATE 22012), invalid
-// JSON via JSON_EXTRACT/json_extract on MySQL (errno 3141) and SQLite
-// ("malformed JSON"). The statements are identifiable by their column alias.
+// JSON on MySQL (errno 3141), and an invalid path naming the assertion on
+// SQLite. A view or trigger can raise "malformed JSON" with no visible
+// JSON expression in the dispatched SQL. Only the named path is evidence.
 export const ASSERTION_MARKER = "__viborm_assert__";
 /**
  * A write judging the row it produces (`adapter.assertions.holds`) carries
@@ -74,21 +75,18 @@ const MYSQL_INVALID_JSON_PATH = 3143;
 const POSTGRES_DIVISION_BY_ZERO = "22012";
 const MYSQL_INVALID_JSON_TEXT = 3141;
 
-// Keep only the rendered SQL and its origin for the lifetime of a failed
+// Keep only the rendered SQL for the lifetime of a failed
 // batch. Prepared SQL may differ from what the provider actually received.
 export const failedBatchSql = new WeakMap<
   readonly BatchQuery[],
-  { sql: string; generated: boolean }[]
+  { sql: string }[]
 >();
-const JSON_ACCESS_SIGNATURE = /json|->/i;
-// Only the adapter's own `json_each(?))` is a pre-serialized member list.
-const SQLITE_GENERATED_ACCESS = /json(?!_each\(\?\)\))|->/i;
 
 /**
- * The dialects nothing collides with: SurrealDB raises no batch assertion,
+ * SQLite's invalid path names its assertion, SurrealDB raises no batch assertion,
  * and Snowflake runs no batch.
  */
-type NoAssertionCollision = "surrealql" | "snowflake";
+type NoAssertionCollision = "surrealql" | "snowflake" | "sqlite";
 
 // Every other dialect states its signature: one added to `Dialect` does not
 // compile until it is here or above. Checked by the type only, so the
@@ -96,8 +94,7 @@ type NoAssertionCollision = "surrealql" | "snowflake";
 const FOREIGN_ASSERTION_SIGNATURE: Readonly<Partial<Record<Dialect, RegExp>>> =
   {
     postgresql: /[/%]/,
-    mysql: JSON_ACCESS_SIGNATURE,
-    sqlite: JSON_ACCESS_SIGNATURE,
+    mysql: /json|->/i,
   } satisfies Record<Exclude<Dialect, NoAssertionCollision>, RegExp>;
 
 /**
@@ -112,12 +109,10 @@ export function batchMayContainAssertionCollision(
   dialect: Dialect,
   ownedAssertions?: ReadonlySet<number>
 ): boolean {
-  const dispatched = failedBatchSql.get(statements);
-  for (const [index, statement] of (dispatched ?? statements).entries()) {
-    const signature =
-      dialect === "sqlite" && dispatched?.[index]?.generated
-        ? SQLITE_GENERATED_ACCESS
-        : FOREIGN_ASSERTION_SIGNATURE[dialect];
+  const signature = FOREIGN_ASSERTION_SIGNATURE[dialect];
+  for (const [index, statement] of (
+    failedBatchSql.get(statements) ?? statements
+  ).entries()) {
     if (
       statement.sql.includes(ASSERTION_MARKER) ||
       statement.sql.includes(JUDGEMENT_MARKER)
@@ -130,8 +125,9 @@ export function batchMayContainAssertionCollision(
   return false;
 }
 
-const ASSERTION_MESSAGE_PATTERN =
-  /division by zero|malformed JSON|Invalid JSON text/;
+const ASSERTION_MESSAGE_PATTERN = /division by zero|Invalid JSON text/;
+const SQLITE_ASSERTION_PATH =
+  /(?:bad JSON path:|JSON path error near) '__viborm_assert__'/;
 
 function isSQLiteContentionResultCode(
   value: string | number | undefined
@@ -542,10 +538,12 @@ function recognizeProviderFailure(
         errno === MYSQL_INVALID_JSON_PATH ||
         code === "ER_INVALID_JSON_PATH")) ||
     (context.query?.includes(ASSERTION_MARKER) &&
-      (code === POSTGRES_DIVISION_BY_ZERO ||
-        code === "ER_INVALID_JSON_TEXT_IN_PARAM" ||
-        errno === MYSQL_INVALID_JSON_TEXT ||
-        ASSERTION_MESSAGE_PATTERN.test(message)))
+      (context.dialect === "sqlite"
+        ? SQLITE_ASSERTION_PATH.test(message)
+        : code === POSTGRES_DIVISION_BY_ZERO ||
+          code === "ER_INVALID_JSON_TEXT_IN_PARAM" ||
+          errno === MYSQL_INVALID_JSON_TEXT ||
+          ASSERTION_MESSAGE_PATTERN.test(message)))
   ) {
     return ASSERTION_FAILURE;
   }

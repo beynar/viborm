@@ -55,33 +55,6 @@ const toFailureError = (guard: PreparedBatchGuard): Error =>
  * concurrent commits can change any premise before a re-probe. Without an
  * index, attribute only when all possible owners agree.
  */
-export function batchGuard(
-  error: NestedWriteAssertionError,
-  guards: readonly PreparedBatchGuard[],
-  driver: AnyDriver,
-  statements: readonly BatchQuery[]
-): PreparedBatchGuard | Error {
-  const { statementIndex } = error.meta;
-  if (typeof statementIndex === "number")
-    return guards.find((guard) => guard.queryIndex === statementIndex) ?? error;
-  const [candidate] = guards;
-  if (!candidate)
-    return new NestedWriteError(NESTED_WRITE_ASSERTION_FLOOR_MESSAGE, "", {
-      code: VibORMErrorCode.NESTED_WRITE_ASSERTION_FAILED,
-      cause: error,
-    });
-  if (
-    guards.every((g) => sameAttribution(g, candidate)) &&
-    !batchMayContainAssertionCollision(
-      statements,
-      driver.dialect,
-      new Set(guards.map((g) => g.queryIndex))
-    )
-  )
-    return candidate;
-  return error;
-}
-
 export function attributeOperationBatchError(
   error: unknown,
   guards: readonly PreparedBatchGuard[],
@@ -89,8 +62,25 @@ export function attributeOperationBatchError(
   statements: readonly BatchQuery[] = []
 ): unknown {
   if (!(error instanceof NestedWriteAssertionError)) return error;
-  const guard = batchGuard(error, guards, driver, statements);
-  return guard instanceof Error ? guard : toFailureError(guard);
+  const { statementIndex } = error.meta;
+  if (typeof statementIndex === "number") {
+    const guard = guards.find((g) => g.queryIndex === statementIndex);
+    return guard ? toFailureError(guard) : error;
+  }
+  const [candidate] = guards;
+  if (!candidate)
+    return new NestedWriteError(NESTED_WRITE_ASSERTION_FLOOR_MESSAGE, "", {
+      code: VibORMErrorCode.NESTED_WRITE_ASSERTION_FAILED,
+      cause: error,
+    });
+  return guards.every((g) => sameAttribution(g, candidate)) &&
+    !batchMayContainAssertionCollision(
+      statements,
+      driver.dialect,
+      new Set(guards.map((g) => g.queryIndex))
+    )
+    ? toFailureError(candidate)
+    : error;
 }
 
 /**

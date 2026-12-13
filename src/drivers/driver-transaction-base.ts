@@ -757,14 +757,7 @@ export abstract class DriverTransactionBase<
           } catch (error) {
             failedBatchSql.set(
               queries,
-              batchQueries.map(({ sql, context }, i) => ({
-                sql,
-                generated:
-                  !!context?.model &&
-                  context.model !== "$raw" &&
-                  !!rewritten[i] &&
-                  !getExecutionExtensionChain(executionContext)?.rewrites,
-              }))
+              batchQueries.map(({ sql }) => ({ sql }))
             );
             const index = findUniqueExecutionContextIndex(error, batchQueries);
             const statement =

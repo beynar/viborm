@@ -66,6 +66,41 @@ const noteWith = (body: Scalar) => ({
 });
 
 describe("one declaration, three columns", () => {
+  test.each([
+    ["BIGINT(20)", "BIGINT"],
+    ["tinyint (3) unsigned", "TINYINT UNSIGNED"],
+    ["TINYINT(1) UNSIGNED", "TINYINT UNSIGNED"],
+    ["TINYINT(1)", "TINYINT(1)"],
+    ["TINYINT(01) SIGNED", "TINYINT(1)"],
+    ["INT(11)", "INT"],
+    ["SMALLINT(5)", "SMALLINT"],
+    ["MEDIUMINT(8)", "MEDIUMINT"],
+    ["YEAR(4)", "YEAR"],
+    ["INT(256)", "INT(256)"],
+    ["INT(7) UNSIGNED ZEROFILL", "INT(7) UNSIGNED ZEROFILL"],
+    ["DECIMAL(20,0)", "DECIMAL(20,0)"],
+  ])("MySQL serializes %s as %s", async (type, catalog) => {
+    const schema = noteWith(s.int({ db: "mysql", type }));
+    const reported = noteWith(s.int({ db: "mysql", type: catalog }));
+    expect(columnsOf(schema, "mysql", "ntm_notes").body?.type).toBe(catalog);
+    const plan = await diff(
+      snapshot(reported, "mysql"),
+      snapshot(schema, "mysql")
+    );
+    expect(plan.operations).toEqual([]);
+  });
+
+  test.each([
+    ["TINYINT(1)", "TINYINT"],
+    ["INT(11)", "INT UNSIGNED"],
+    ["INT(7) UNSIGNED ZEROFILL", "INT(8) UNSIGNED ZEROFILL"],
+  ])("MySQL distinguishes %s from %s", async (from, to) => {
+    const column = (type: string) =>
+      snapshot(noteWith(s.int({ db: "mysql", type })), "mysql");
+    const plan = await diff(column(from), column(to));
+    expect(plan.operations).toMatchObject([{ type: "alterColumn" }]);
+  });
+
   test("the issue's map selects citext, LONGTEXT and TEXT", () => {
     const schema = noteWith(
       s.string({

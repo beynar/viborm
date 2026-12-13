@@ -2,21 +2,26 @@ import { createClient, type VibORMClient } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import type { BatchQuery, QueryResult } from "@drivers/types";
 import type { PGlite, Transaction } from "@electric-sql/pglite";
-import {
-  NestedWriteAssertionError,
-  NestedWriteError,
-  UniqueConstraintError,
-} from "@errors";
+import { NestedWriteError, UniqueConstraintError } from "@errors";
 import { usePGliteSchemaFamily } from "@tests/fixtures/drivers/pglite";
 import { nestedWriteBehaviorSchema } from "@tests/fixtures/nested-write-behavior-schema";
 import { describe, expect, test } from "vitest";
 
 /**
- * M7 gate (§11 M7, §7.3): guard attribution and atomicity.
+ * M7 gate (§11 M7, §7.3): one error surface. When a planned-mode atomic batch
+ * aborts on a premise assertion, the abort-attribution ladder maps the failure
+ * back to the SAME typed error live mode throws — no more per-substrate message
+ * split. These FK trees are interpreted since M5/M6, so both modes reach the
+ * interpreter and its guards.
  *
- *  1. A sole orphan guard produces the same typed error on both transports.
- *  2. A correlated child update can fail its root or membership guard.
- *     An unindexed batch cannot identify which one stopped the unit.
+ * Gates:
+ *  1. Orphan (set on required-FK children) — the departing-rows `notExists`
+ *     guard aborts the batch; the ladder re-probes the premise and surfaces the
+ *     orphan message byte-identically to live mode (was: the generic
+ *     "Nested write assertion failed", the deleted supportsTransactions branch).
+ *  2. Correlated update (stealing another parent's child) — the
+ *     `requireAffected` exists-assert aborts; the ladder surfaces the correlated
+ *     not-found message, identical to live mode.
  *  3. Write-race signal pass-through — a `UniqueConstraintError` raised by an
  *     INSERT inside the atomic unit is NOT rewrapped by the ladder (§7.3 step 1,
  *     Pin Rule 2): the retryable signal must survive so the retry wrapper
@@ -162,7 +167,7 @@ describe("M7 one error surface", () => {
   );
 
   test(
-    "correlated update identifies the child only when the failing guard is known",
+    "correlated update of another parent's child surfaces the same typed message",
     { timeout: 30_000 },
     async () => {
       const { live, planned } = await bothModes<{
@@ -213,8 +218,11 @@ describe("M7 one error surface", () => {
       });
 
       expect(live.error).toBeInstanceOf(NestedWriteError);
+      expect(planned.error).toBeInstanceOf(NestedWriteError);
       expect((live.error as Error).message).toContain("Cannot update 'posts'");
-      expect(planned.error).toBeInstanceOf(NestedWriteAssertionError);
+      expect((planned.error as Error).message).toBe(
+        (live.error as Error).message
+      );
 
       // Fail-closed: nothing committed in either mode.
       expect(live.state).toEqual({

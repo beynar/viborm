@@ -110,7 +110,7 @@ async function recordDisputedLoss(engine: "legacy" | "commands") {
   const primary = events.find((event) => event.kind === "dispatch-failure");
   assert(primary, "A real provider assertion must fail before diagnostics");
   assert.equal(primary.failure.code, "SQLITE_ERROR");
-  assert.equal(primary.failure.message, "malformed JSON");
+  assert.equal(primary.failure.message, "bad JSON path: '__viborm_assert__'");
   const rollbackIndex = events.findIndex(
     (event) => event.kind === "transaction" && event.phase === "rollback"
   );

@@ -8,10 +8,14 @@ import type { AnyDriver } from "@drivers";
 import { deriveStatementExecutionContext } from "@drivers/execution-context";
 import { transferPreparedStatement } from "@drivers/prepared-statement-provenance";
 import type { QueryExecutionContext } from "@drivers/types";
-import { NestedWriteAssertionError } from "@errors";
+import {
+  NESTED_WRITE_ASSERTION_FLOOR_MESSAGE,
+  NestedWriteAssertionError,
+  NestedWriteError,
+  VibORMErrorCode,
+} from "@errors";
 import type { AnyModel } from "@schema/model";
 import type { Sql } from "@sql";
-import { batchGuard } from "../../batch-error-attribution";
 import type { PreparedGuardFailure } from "../../types";
 import type { Input } from "../shared/schema";
 import type {
@@ -241,25 +245,6 @@ export const prepared = (
   });
 };
 
-/** The same guard declarations serve standalone and array batches. */
-export const guardsOf = (
-  operation: SqlOperationContext,
-  statements: readonly Statement[]
-) =>
-  statements.flatMap(({ stops, model }, queryIndex) =>
-    stops
-      ? [
-          {
-            queryIndex,
-            failure: stops,
-            model: nameOf(model),
-            operation: operation.operation,
-          },
-        ]
-      : []
-  );
-
-/** Atomic batches: the statements that go together are one batch, durable once it answers. */
 export function batches(
   operation: SqlOperationContext,
   driver: AnyDriver
@@ -271,10 +256,6 @@ export function batches(
     const [alone] = statements;
     // What is more than one statement is one unit, or is not sent.
     if (statements.length > 1 || !last) operation.reqAtom();
-    const queries =
-      statements.length === 1
-        ? []
-        : statements.map((statement) => prepared(operation, driver, statement));
     try {
       return statements.length === 1
         ? [
@@ -284,7 +265,9 @@ export function batches(
             ),
           ]
         : await driver._executeBatch<Input>(
-            queries,
+            statements.map((statement) =>
+              prepared(operation, driver, statement)
+            ),
             undefined,
             operation.attribution
           );
@@ -300,15 +283,42 @@ export function batches(
           unsaid.add(error);
         return loose(error);
       }
-      const guard = batchGuard(
-        error,
-        guardsOf(operation, statements),
-        driver,
-        queries
-      );
-      throw guard instanceof Error
-        ? guard
-        : new Stopped(statements[guard.queryIndex]!);
+      const index = error.meta.statementIndex;
+      const stopping = statements.filter((s) => s.stops);
+      let stopped =
+        typeof index === "number"
+          ? statements[index]
+          : stopping.length === 1
+            ? stopping[0]
+            : undefined;
+      if (!stopped) {
+        const asked = statements.filter((s) => s.premise);
+        const answers = asked.length
+          ? await send(
+              asked.map(({ probe, model }) => ({ sql: probe!, model }))
+            )
+          : [];
+        stopped = asked.find(
+          ({ premise }, at) =>
+            answers[at]!.rows.length > 0 !== (premise === "exists")
+        );
+        for (const s of stopped ? [] : statements) {
+          if (s.premise || !s.probe) continue;
+          stopped = await send([{ sql: s.probe, model: s.model }]).then(
+            () => undefined,
+            () => s
+          );
+          if (stopped) break;
+        }
+      }
+      stopped ??=
+        stopping.find((s) => !s.probe) ?? stopping.find((s) => s.believed);
+      throw stopped?.stops
+        ? new Stopped(stopped)
+        : new NestedWriteError(NESTED_WRITE_ASSERTION_FLOOR_MESSAGE, "", {
+            code: VibORMErrorCode.NESTED_WRITE_ASSERTION_FAILED,
+            cause: error,
+          });
     }
   };
   return { holds: false, loose: true, send, end: () => undefined };

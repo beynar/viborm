@@ -717,12 +717,23 @@ describe("dialect physical SQL vocabulary", () => {
     for (const [type, bounds] of [
       ["TINYINT", "-128 AND 127"],
       ["TINYINT UNSIGNED", "0 AND 255"],
+      ["tinyint(3) unsigned", "0 AND 255"],
+      [" TINYINT (3)\tZEROFILL", "0 AND 255"],
+      ["INT1", "-128 AND 127"],
+      ["BOOLEAN", "-128 AND 127"],
+      ["BOOL", "-128 AND 127"],
       ["SMALLINT", "-32768 AND 32767"],
+      ["INT2(5)", "-32768 AND 32767"],
       ["SMALLINT UNSIGNED", "0 AND 65535"],
       ["MEDIUMINT", "-8388608 AND 8388607"],
       ["MEDIUMINT UNSIGNED", "0 AND 16777215"],
+      ["INT3", "-8388608 AND 8388607"],
+      ["MIDDLEINT", "-8388608 AND 8388607"],
       ["INT UNSIGNED", "0 AND 4294967295"],
       ["BIGINT", "-9007199254740991 AND 9007199254740991"],
+      ["BIGINT(20)", "-9007199254740991 AND 9007199254740991"],
+      ["INT8(20)", "-9007199254740991 AND 9007199254740991"],
+      ["SERIAL", "0 AND 9007199254740991"],
       ["BIGINT UNSIGNED", "0 AND 9007199254740991"],
     ] as const) {
       expect(
@@ -733,6 +744,17 @@ describe("dialect physical SQL vocabulary", () => {
           })
           .toStatement()
       ).toContain(`BETWEEN ${bounds}`);
+    }
+    for (const type of ["YEAR", "year(4)"]) {
+      expectSql(
+        mysql.set.increment(col, by, {
+          domain: "int",
+          source: src,
+          nativeType: { mysql: { db: "mysql", type } },
+        }),
+        "score = CASE WHEN prev_score IS NULL THEN NULL WHEN (prev_score + CAST(? AS DECIMAL(20,0))) = 0 OR (prev_score + CAST(? AS DECIMAL(20,0))) BETWEEN 1901 AND 2155 THEN (prev_score + CAST(? AS DECIMAL(20,0))) ELSE ABS(CAST('-9223372036854775808' AS SIGNED)) END",
+        [2, 2, 2]
+      );
     }
     expect(
       mysql.set
@@ -1051,6 +1073,7 @@ describe("dialect physical SQL vocabulary", () => {
       carriesDocumentsAsArrays: true,
     });
     expect(sqlite.capabilities).toEqual({
+      jsonTextKeys: true,
       supportsReturning: true,
       supportsCteWithMutations: false,
       supportsFullOuterJoin: false,

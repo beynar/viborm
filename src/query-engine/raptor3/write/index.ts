@@ -18,11 +18,11 @@ import type {
   ExecutionBinding,
   SqlOperationContext,
 } from "../shared/sql-operation-context";
+import { nameOf } from "../shared/terms";
 import {
   batches,
   contextOf,
   dialogue,
-  guardsOf,
   prepared,
   type Transport,
   unproven,
@@ -222,7 +222,18 @@ export async function prepareCall(
     const { statements, answer } = await store.pr(
       call(store, model, args, raw)
     );
-    const guards = guardsOf(operation, statements);
+    const guards = statements.flatMap(({ stops, model }, queryIndex) =>
+      stops
+        ? [
+            {
+              queryIndex,
+              failure: stops,
+              model: nameOf(model),
+              operation: operation.operation,
+            },
+          ]
+        : []
+    );
     return {
       queries: statements.map((statement) =>
         prepared(operation, driver, statement)

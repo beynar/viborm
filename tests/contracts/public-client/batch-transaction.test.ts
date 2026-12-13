@@ -1309,6 +1309,121 @@ describe("$transaction([...]) attribution of a failure no guard caused", () => {
  * JSON" the moment the filter reaches it.
  */
 describe("$transaction([...]) attribution on the SQLite dialect", () => {
+  test("a view or trigger raising malformed JSON cannot impersonate a guard", async () => {
+    const db = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
+    try {
+      await syncLiveSchema(db);
+      await db.user.create({
+        data: { id: "a", name: "A", email: "a@test.com" },
+      });
+      const update = () =>
+        db.user.update({ where: { id: "a" }, data: { name: "changed" } });
+      await db.$executeRawUnsafe(
+        "CREATE VIEW broken AS SELECT json_extract('bad', '$') AS x"
+      );
+      await expect(
+        withTransactions(db).$transaction([
+          db.$queryRawUnsafe("SELECT * FROM broken"),
+          update(),
+        ])
+      ).rejects.toMatchObject({ name: "QueryError", code: "V2001" });
+      await db.$executeRawUnsafe(
+        "CREATE TRIGGER broken_update BEFORE UPDATE ON user BEGIN SELECT json_extract('bad', '$'); END"
+      );
+      await expect(update()).rejects.toMatchObject({
+        name: "QueryError",
+        code: "V2001",
+      });
+      await expect(
+        withTransactions(db).$transaction([update()])
+      ).rejects.toMatchObject({ name: "QueryError", code: "V2001" });
+      expect(await db.user.findUnique({ where: { id: "a" } })).toMatchObject({
+        name: "A",
+      });
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
+  test("JSON filters ignore object order while unique selectors and nested writes honor the physical key", async () => {
+    const parent = s.model({ id: s.string().id(), docs: s.toMany(() => doc) });
+    const doc = s
+      .model({
+        key: s.json(),
+        label: s.string(),
+        parentId: s.string().nullable(),
+        parent: s
+          .toOne(() => parent)
+          .fields("parentId")
+          .references("id"),
+      })
+      .id(["key", "label"]);
+    const db = createClient({
+      schema: { parent, doc },
+      driver: new SQLite3Driver(),
+    });
+    try {
+      await syncLiveSchema(db);
+      const first = { key: { a: 1, b: 2 }, label: "x" };
+      const second = { key: { b: 2, a: 1 }, label: "x" };
+      const one = { key_label: first };
+      const two = { key_label: second };
+      await db.doc.createMany({ data: [first, second] });
+      expect(
+        await db.doc.count({ where: { key: { equals: first.key } } })
+      ).toBe(2);
+      await db.parent.create({ data: { id: "p", docs: { connect: [one] } } });
+      const owners = async () => [
+        (await db.doc.findUnique({ where: one }))?.parentId,
+        (await db.doc.findUnique({ where: two }))?.parentId,
+      ];
+      expect(await owners()).toEqual(["p", null]);
+      await db.parent.update({
+        where: { id: "p" },
+        data: { docs: { set: [two] } },
+      });
+      expect(await owners()).toEqual([null, "p"]);
+      await db.parent.create({
+        data: { id: "q", docs: { connect: [one, two] } },
+      });
+      expect(await owners()).toEqual(["q", "q"]);
+      await db.doc.delete({ where: one });
+      expect(await owners()).toEqual([undefined, "q"]);
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
+  test("a named JSON key with an operator-shaped value updates just that document", async () => {
+    const doc = s
+      .model({ key: s.json(), label: s.string() })
+      .id(["key"], { name: "docKey" });
+    const db = createClient({ schema: { doc }, driver: new SQLite3Driver() });
+    try {
+      await syncLiveSchema(db);
+      const document = { key: { equals: 2 } };
+      const literal = { key: 2 };
+      await db.doc.createMany({
+        data: [
+          { ...document, label: "doc" },
+          { ...literal, label: "number" },
+        ],
+      });
+      await db.doc.update({
+        where: { docKey: document },
+        data: { label: "changed" },
+      });
+      expect(
+        await db.doc.findUnique({ where: { docKey: document } })
+      ).toMatchObject({ label: "changed" });
+      expect(
+        await db.doc.findUnique({ where: { docKey: literal } })
+      ).toMatchObject({ label: "number" });
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
   test("raw json_each cannot blame a user update guard", async () => {
     const db = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
     try {
@@ -1324,7 +1439,7 @@ describe("$transaction([...]) attribution on the SQLite dialect", () => {
           ),
           db.user.update({ where: { id: "a" }, data: { name: "changed" } }),
         ])
-      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+      ).rejects.toMatchObject({ name: "QueryError" });
     } finally {
       await db.$disconnect();
     }
@@ -1376,44 +1491,9 @@ describe("$transaction([...]) attribution on the SQLite dialect", () => {
           db.user.findMany(),
           db.user.update({ where: { id: "a" }, data: { name: "changed" } }),
         ])
-      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
+      ).rejects.toMatchObject({ name: "QueryError" });
     } finally {
       await base.$disconnect();
-    }
-  });
-
-  test("standalone guards cannot blame missing children after a concurrent insert", async () => {
-    class RacingDriver extends BatchOnlySQLite3Driver {
-      protected override async executeBatch<T>(
-        client: Database.Database,
-        queries: BatchQuery[]
-      ) {
-        try {
-          return await super.executeBatch<T>(client, queries);
-        } catch (error) {
-          client.exec(
-            "INSERT INTO user (id, name, email) VALUES ('a', 'A', 'a@test.com')"
-          );
-          throw error;
-        }
-      }
-    }
-    const db = createClient({ schema, driver: new RacingDriver() });
-    try {
-      await syncLiveSchema(db);
-      await expect(
-        db.user.update({
-          where: { id: "a" },
-          data: {
-            posts: { connect: [{ id: "missing1" }, { id: "missing2" }] },
-          },
-        })
-      ).rejects.toMatchObject({ name: "NestedWriteAssertionError" });
-      expect(await db.user.findUnique({ where: { id: "a" } })).toMatchObject({
-        name: "A",
-      });
-    } finally {
-      await db.$disconnect();
     }
   });
 

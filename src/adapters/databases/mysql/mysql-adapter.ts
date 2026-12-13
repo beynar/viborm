@@ -128,32 +128,43 @@ const mysqlArithmeticFailure = sql`JSON_EXTRACT('x', '$')`;
 const decimalCast = (expr: Sql, precision: number, scale: number): Sql =>
   sql`CAST(${expr} AS ${sql.raw(`DECIMAL(${precision},${scale})`)})`;
 
+const UNSIGNED_TYPE = /UNSIGNED|ZEROFILL/;
+const TYPE_BASE_SEP = /[\s(]/;
 const INTEGER_WIDTHS: Record<string, number> = {
   TINYINT: 8,
+  INT1: 8,
+  BOOL: 8,
+  BOOLEAN: 8,
   SMALLINT: 16,
+  INT2: 16,
   MEDIUMINT: 24,
+  MIDDLEINT: 24,
+  INT3: 24,
   BIGINT: 64,
+  INT8: 64,
+  SERIAL: 64,
 };
 
 // Non-strict sessions clamp out-of-range values. Guard the intersection of
 // the column's range and the logical safe integer or signed 64-bit range.
-function integerBounds(
+const integerBounds = (
   domain: "int" | "bigint",
   native?: NativeTypeDeclaration
-) {
+): string | undefined => {
   const type =
-    nativeTypeFor(native, "mysql")?.type.toUpperCase() ??
+    nativeTypeFor(native, "mysql")?.type.trimStart().toUpperCase() ??
     (domain === "int" ? "INT" : "BIGINT");
-  const unsigned = type.includes("UNSIGNED");
-  const bits = INTEGER_WIDTHS[type.split(" ")[0]!] ?? 32;
+  const base = type.split(TYPE_BASE_SEP, 1)[0]!;
+  if (base === "YEAR") return undefined;
+  const unsigned = UNSIGNED_TYPE.test(type) || base === "SERIAL";
   const magnitude = Math.min(
-    bits - (unsigned ? 0 : 1),
+    (INTEGER_WIDTHS[base] ?? 32) - (unsigned ? 0 : 1),
     domain === "int" ? 53 : 63
   );
   const limit = 2n ** BigInt(magnitude);
   const min = unsigned ? 0n : magnitude === 53 ? 1n - limit : -limit;
   return `${min} AND ${limit - 1n}`;
-}
+};
 
 // Keep integer arithmetic exact even when mysql2 binds a number as DOUBLE.
 // ABS of signed INT64_MIN raises 1690 without promoting the CASE to DOUBLE.
@@ -164,6 +175,13 @@ const mysqlNumericAssign = (
   by: Sql,
   target?: ArithmeticTarget
 ): Sql => {
+  const dec = target?.decimal;
+  if (dec)
+    return op === "*"
+      ? mysqlDecimalMultiply(column, by, dec)
+      : op === "/"
+        ? mysqlDecimalDivide(column, by, dec)
+        : mysqlDecimalDelta(column, by, dec, op === "+");
   const src = target?.source ?? column;
   const domain = target?.domain;
   const operator = sql.raw(` ${op} `);
@@ -172,19 +190,20 @@ const mysqlNumericAssign = (
       ? sql`${column} = TRUNCATE(${src} / ${by}, 0)`
       : sql`${column} = ${src}${operator}${by}`;
   const operand = domain === "number" ? by : decimalCast(by, 20, 0);
-  const divisor = sql`NULLIF(${operand}, 0)`;
   const rhs =
     op === "/"
       ? domain === "number"
-        ? sql`${src} / ${divisor}`
-        : MYSQL_INTEGERS.quotient(src, divisor)
+        ? sql`${src} / NULLIF(${operand}, 0)`
+        : MYSQL_INTEGERS.quotient(src, sql`NULLIF(${operand}, 0)`)
       : sql`${src}${operator}${operand}`;
-  const bounds = sql.raw(
+  const bounds =
     domain === "number"
       ? "-1.7976931348623157e308 AND 1.7976931348623157e308"
-      : integerBounds(domain, target?.nativeType)
-  );
-  return sql`${column} = CASE WHEN ${src} IS NULL THEN NULL WHEN (${rhs}) BETWEEN ${bounds} THEN (${rhs}) ELSE ABS(CAST('-9223372036854775808' AS SIGNED)) END`;
+      : integerBounds(domain, target?.nativeType);
+  const fits = bounds
+    ? sql`(${rhs}) BETWEEN ${sql.raw(bounds)}`
+    : sql`(${rhs}) = 0 OR (${rhs}) BETWEEN 1901 AND 2155`;
+  return sql`${column} = CASE WHEN ${src} IS NULL THEN NULL WHEN ${fits} THEN (${rhs}) ELSE ABS(CAST('-9223372036854775808' AS SIGNED)) END`;
 };
 
 /**
@@ -277,12 +296,13 @@ const mysqlDecimalDelta = (
   const current = mysqlCoefficient(column, descriptor);
   const operand = mysqlCoefficient(by, descriptor);
   const maximum = mysqlMaximumCoefficient(descriptor.precision);
-  const fits = add
-    ? sql`CASE WHEN ${operand} > 0 THEN ${current} <= ${maximum} - ${operand} WHEN ${operand} < 0 THEN ${current} >= -${maximum} - ${operand} ELSE TRUE END`
-    : sql`CASE WHEN ${operand} > 0 THEN ${current} >= -${maximum} + ${operand} WHEN ${operand} < 0 THEN ${current} <= ${maximum} + ${operand} ELSE TRUE END`;
+  const neg = sql.raw(add ? "-" : "+");
+  const lo = sql`${current} >= -${maximum} ${neg} ${operand}`;
+  const hi = sql`${current} <= ${maximum} ${neg} ${operand}`;
+  const fits = sql`CASE WHEN ${operand} > 0 THEN ${add ? hi : lo} WHEN ${operand} < 0 THEN ${add ? lo : hi} ELSE TRUE END`;
   return mysqlGuardedDecimalAssignment(
     column,
-    add ? sql`(${current} + ${operand})` : sql`(${current} - ${operand})`,
+    sql`(${current} ${sql.raw(add ? "+" : "-")} ${operand})`,
     descriptor,
     fits
   );
@@ -863,24 +883,16 @@ export class MySQLAdapter implements DatabaseAdapter {
     ...createNumericSetOperations(),
 
     increment: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-      target?.decimal
-        ? mysqlDecimalDelta(column, by, target.decimal, true)
-        : mysqlNumericAssign(column, "+", by, target),
+      mysqlNumericAssign(column, "+", by, target),
 
     decrement: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-      target?.decimal
-        ? mysqlDecimalDelta(column, by, target.decimal, false)
-        : mysqlNumericAssign(column, "-", by, target),
+      mysqlNumericAssign(column, "-", by, target),
 
     multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-      target?.decimal
-        ? mysqlDecimalMultiply(column, by, target.decimal)
-        : mysqlNumericAssign(column, "*", by, target),
+      mysqlNumericAssign(column, "*", by, target),
 
     divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-      target?.decimal
-        ? mysqlDecimalDivide(column, by, target.decimal)
-        : mysqlNumericAssign(column, "/", by, target),
+      mysqlNumericAssign(column, "/", by, target),
 
     push: (column: Sql, values: Sql): Sql =>
       sql`${column} = JSON_MERGE_PRESERVE(COALESCE(${column}, JSON_ARRAY()), ${values})`,

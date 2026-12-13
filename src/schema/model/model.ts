@@ -370,12 +370,13 @@ function withCompound(
   options: CompoundKeyOptions | undefined
 ): Model<any> {
   const storedFields = snapshotModelKeyMembers(fields, label);
-  if (options?.name !== undefined && !isValidSchemaIdentifier(options.name)) {
+  const declared = options?.name;
+  if (declared !== undefined && !isValidSchemaIdentifier(declared)) {
     throw new Error(
-      `${label} name '${String(options.name)}' is not a valid identifier`
+      `${label} name '${String(declared)}' is not a valid identifier`
     );
   }
-  const name = getNameFromKeys(options?.name, storedFields);
+  const name = getNameFromKeys(declared, storedFields);
   if (Object.hasOwn(state[slot] ?? {}, name)) {
     throw new Error(`${label} name '${name}' already used`);
   }
@@ -400,9 +401,10 @@ function snapshotModelKeyMembers(fields: unknown, label: string): string[] {
   }
   if (!Array.isArray(fields)) fail();
   const members = new Array<string>(fields.length);
-  for (let i = 0; i < fields.length; i++) {
-    if (!Object.hasOwn(fields, i) || typeof fields[i] !== "string") fail();
-    members[i] = fields[i];
+  for (let i = 0; i < members.length; i++) {
+    const member = Object.hasOwn(fields, i) ? fields[i] : undefined;
+    if (typeof member !== "string") fail();
+    members[i] = member;
   }
   return members;
 }
@@ -633,30 +635,22 @@ export class Model<State extends ModelState> {
     // The migration that renders a template is what checks it. The list rides
     // the state object, so every builder's spread carries it, but not its type:
     // every state type maps over ModelState's keys, per model.
-    const clonedPg = Array.isArray(templates.pg)
-      ? templates.pg.map((alt) => ({
-          ...(alt.requires === undefined
-            ? {}
-            : {
-                requires: Array.isArray(alt.requires)
-                  ? [...alt.requires]
-                  : alt.requires,
-              }),
-          text: alt.text,
-        }))
-      : templates.pg;
+    const { pg, ...rest } = templates;
+    const captured: RawIndexTemplates = rest;
+    if (pg !== undefined)
+      captured.pg = Array.isArray(pg)
+        ? pg.map(({ requires, text }) => ({
+            ...(requires === undefined
+              ? {}
+              : {
+                  requires: Array.isArray(requires) ? [...requires] : requires,
+                }),
+            text,
+          }))
+        : pg;
     const state = {
       ...this.#state,
-      rawIndexes: [
-        ...this["~"].rawIndexes,
-        {
-          name,
-          templates: {
-            ...templates,
-            ...(clonedPg === undefined ? {} : { pg: clonedPg }),
-          },
-        },
-      ],
+      rawIndexes: [...this["~"].rawIndexes, { name, templates: captured }],
     };
     return new Model<State>(state);
   }
@@ -695,19 +689,19 @@ export class Model<State extends ModelState> {
   ): Model<S & MaterializedViewState> {
     const view = viewFacts(this);
     if (view === undefined) throw new Error("Only views are materialized");
-    if (
-      options !== undefined &&
-      (!isRecord(options) ||
-        Object.keys(options).some((key) => key !== "refresh") ||
-        (options.refresh !== undefined && options.refresh !== "auto"))
-    )
+    const valid =
+      options === undefined ||
+      (isRecord(options) &&
+        Object.keys(options).every((key) => key === "refresh"));
+    const refresh = valid ? options?.refresh : undefined;
+    if (!valid || (refresh !== undefined && refresh !== "auto"))
       throw new Error('materialized() takes { refresh?: "auto" }');
     return new Model({
       ...this.#state,
       view: {
         ...view,
         materialized: true,
-        refresh: options?.refresh,
+        refresh,
       },
     }) as never;
   }

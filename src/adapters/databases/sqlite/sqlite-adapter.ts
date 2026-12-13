@@ -851,7 +851,7 @@ const SQLITE_MUTATIONS = {
 const sqliteAssert =
   (not: string) =>
   (query: Sql): Sql =>
-    sql`SELECT CASE WHEN ${sql.raw(not)}EXISTS (${query}) THEN 1 ELSE json_extract('x', '$') END AS "__viborm_assert__"`;
+    sql`SELECT CASE WHEN ${sql.raw(not)}EXISTS (${query}) THEN 1 ELSE json_extract('{}', '__viborm_assert__') END AS "__viborm_assert__"`;
 
 const SQLITE_ASSERTIONS = {
   exists: sqliteAssert(""),
@@ -873,6 +873,7 @@ const SQLITE_JOINS = {
 };
 
 const SQLITE_CAPABILITIES = {
+  jsonTextKeys: true,
   carriesDocumentsAsArrays: true,
   supportsReturning: true, // SQLite 3.35+
   // FALSE IN FACT, and it read `true` until the Phase 8 fold gave the flag its
