@@ -1597,7 +1597,7 @@ describe("$transaction([...]) attribution on the SQLite dialect", () => {
     });
     const db = createClient({
       schema: { parent, child, note },
-      driver: new SQLite3Driver({ database: ":memory:" }),
+      driver: new SQLite3Driver(),
     });
     try {
       await syncLiveSchema(db);
