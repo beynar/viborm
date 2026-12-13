@@ -175,9 +175,9 @@ const integerBounds = (
   } else {
     const dec = DECIMAL_NATIVE.exec(type);
     if (dec) {
-      const digits = Number(dec[1] ?? 10) - Number(dec[2] ?? 0);
-      if (digits < 20) {
-        hi = digits > 0 ? 10n ** BigInt(digits) - 1n : 0n;
+      const digits = BigInt(dec[1] ?? 10) - BigInt(dec[2] ?? 0);
+      if (digits < 20n) {
+        hi = digits > 0n ? 10n ** digits - 1n : 0n;
         lo = -hi;
       }
     }
