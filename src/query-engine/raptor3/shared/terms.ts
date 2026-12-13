@@ -42,7 +42,7 @@ export const keyPart = (
   if (v === undefined) return ["u"];
   if (typeof v === "number" || typeof v === "bigint") return ["n", `${v}`];
   if (v instanceof Date) return ["d", `${v.getTime()}`];
-  if (v instanceof Uint8Array) return ["b", v.join()];
+  if (v instanceof Uint8Array) return ["b", Uint8Array.prototype.join.call(v)];
   if (v instanceof Sql) {
     const { strings, values } = Sql.peek(v);
     return [

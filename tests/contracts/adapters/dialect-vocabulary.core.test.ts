@@ -740,6 +740,8 @@ describe("dialect physical SQL vocabulary", () => {
       ["DOUBLE(10,0)", "-9999999999 AND 9999999999"],
       ["DOUBLE PRECISION(8, 2) UNSIGNED", "0 AND 999999"],
       ["FLOAT(6, 2)", "-9999 AND 9999"],
+      ["FLOAT4(6, 2)", "-9999 AND 9999"],
+      ["FLOAT8", "-9007199254740991 AND 9007199254740991"],
       ["DOUBLE", "-9007199254740991 AND 9007199254740991"],
       ["BIT(8)", "0 AND 255"],
       ["BIT", "0 AND 1"],

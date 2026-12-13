@@ -132,7 +132,7 @@ const UNSIGNED_TYPE = /UNSIGNED|ZEROFILL/;
 const TYPE_BASE_SEP = /[\s(]/;
 const BIT_WIDTH_RE = /\d+/;
 const SCALED_NATIVE =
-  /^(?:(DEC(?:IMAL)?|NUMERIC|FIXED)|FLOAT|DOUBLE(?:\s+PRECISION)?|REAL)(?:\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\))?/;
+  /^(?:(DEC(?:IMAL)?|NUMERIC|FIXED)|FLOAT[48]?|DOUBLE(?:\s+PRECISION)?|REAL)\b(?:\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\))?/;
 const INTEGER_WIDTHS: Record<string, bigint> = {
   TINYINT: 8n,
   INT1: 8n,

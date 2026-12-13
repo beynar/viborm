@@ -1571,6 +1571,77 @@ describe("$transaction([...]) attribution on the SQLite dialect", () => {
     ]);
   });
 
+  test("nested updateMany distinguishes Uint8Array filters with custom join()", async () => {
+    const parent = s.model({
+      id: s.string().id(),
+      children: s.toMany(() => child),
+    });
+    const child = s.model({
+      id: s.string().id(),
+      tag: s.blob(),
+      parentId: s.string(),
+      parent: s
+        .toOne(() => parent)
+        .fields("parentId")
+        .references("id"),
+      notes: s.toMany(() => note),
+    });
+    const note = s.model({
+      id: s.string().id(),
+      label: s.string(),
+      childId: s.string(),
+      child: s
+        .toOne(() => child)
+        .fields("childId")
+        .references("id"),
+    });
+    const db = createClient({
+      schema: { parent, child, note },
+      driver: new SQLite3Driver({ database: ":memory:" }),
+    });
+    try {
+      await syncLiveSchema(db);
+      await db.parent.create({
+        data: {
+          id: "p1",
+          children: {
+            create: [
+              { id: "c1", tag: new Uint8Array([1]) },
+              { id: "c2", tag: new Uint8Array([2]) },
+            ],
+          },
+        },
+      });
+      const tag1 = new Uint8Array([1]);
+      const tag2 = new Uint8Array([2]);
+      tag1.join = () => "<bytes>";
+      tag2.join = () => "<bytes>";
+      await db.parent.update({
+        where: { id: "p1" },
+        data: {
+          children: {
+            updateMany: [
+              {
+                where: { tag: tag1 },
+                data: { notes: { create: [{ id: "n1", label: "one" }] } },
+              },
+              {
+                where: { tag: tag2 },
+                data: { notes: { create: [{ id: "n2", label: "two" }] } },
+              },
+            ],
+          },
+        },
+      });
+      expect(await db.note.findMany({ orderBy: { id: "asc" } })).toEqual([
+        { id: "n1", label: "one", childId: "c1" },
+        { id: "n2", label: "two", childId: "c2" },
+      ]);
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
   test("raw json_each cannot blame a user update guard", async () => {
     const db = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
     try {
