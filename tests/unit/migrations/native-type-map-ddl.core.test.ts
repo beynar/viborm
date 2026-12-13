@@ -481,4 +481,39 @@ describe("a snapshot holds its own dialect's choice only", () => {
       expect(await alteredColumns(dialect, "first", "first")).toEqual([]);
     }
   });
+
+  test("MySQL DDL generation runs on Object.create()-delegated planning receivers", async () => {
+    const parent = s.model({
+      id: s.int().id().increment(),
+      code: s.string().unique(),
+      children: s.toMany(() => child),
+    });
+    const child = s
+      .model({
+        id: s.int().id().increment(),
+        parentId: s.int(),
+        parent: s
+          .toOne(() => parent)
+          .fields("parentId")
+          .references("id"),
+      })
+      .index(["parentId"]);
+    const { operations } = await diff(
+      { tables: [] },
+      snapshot({ parent, child }, "mysql")
+    );
+    const delegated = Object.create(mysqlMigrationDriver) as MigrationDriver;
+    const statements = operations.flatMap((operation) =>
+      delegated.compileStatements(operation, ddlContext("artifact"))
+    );
+    expect(
+      statements.some((stmt) => stmt.includes("CREATE TABLE `parent`"))
+    ).toBe(true);
+    expect(statements.some((stmt) => stmt.includes("PRIMARY KEY (`id`)"))).toBe(
+      true
+    );
+    expect(
+      statements.some((stmt) => stmt.includes("FOREIGN KEY (`parentId`)"))
+    ).toBe(true);
+  });
 });

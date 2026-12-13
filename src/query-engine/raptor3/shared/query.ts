@@ -2228,11 +2228,7 @@ export abstract class Queries {
         filter === undefined ||
         (objKeys(filter).length === 1 && "equals" in filter);
       const equality = filter && hasEquality ? filter.equals : value;
-      if (
-        hasEquality &&
-        (equality === null ||
-          (typeof equality !== "object" && !(equality instanceof Sql)))
-      ) {
+      if (hasEquality && (equality === null || typeof equality !== "object")) {
         facts.equals.set(field, equality);
         if (key) facts.keys.set(field, equality);
       } else if (

@@ -130,6 +130,8 @@ const decimalCast = (expr: Sql, precision: number, scale: number): Sql =>
 
 const UNSIGNED_TYPE = /UNSIGNED|ZEROFILL/;
 const TYPE_BASE_SEP = /[\s(]/;
+const DECIMAL_NATIVE =
+  /^(?:DEC(?:IMAL)?|NUMERIC|FIXED)(?:\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\))?/;
 const INTEGER_WIDTHS: Record<string, number> = {
   TINYINT: 8,
   INT1: 8,
@@ -140,6 +142,9 @@ const INTEGER_WIDTHS: Record<string, number> = {
   MEDIUMINT: 24,
   MIDDLEINT: 24,
   INT3: 24,
+  INT: 32,
+  INTEGER: 32,
+  INT4: 32,
   BIGINT: 64,
   INT8: 64,
   SERIAL: 64,
@@ -157,13 +162,29 @@ const integerBounds = (
   const base = type.split(TYPE_BASE_SEP, 1)[0]!;
   if (base === "YEAR") return undefined;
   const unsigned = UNSIGNED_TYPE.test(type) || base === "SERIAL";
-  const magnitude = Math.min(
-    (INTEGER_WIDTHS[base] ?? 32) - (unsigned ? 0 : 1),
-    domain === "int" ? 53 : 63
-  );
-  const limit = 2n ** BigInt(magnitude);
-  const min = unsigned ? 0n : magnitude === 53 ? 1n - limit : -limit;
-  return `${min} AND ${limit - 1n}`;
+  const logicalLimit = 2n ** BigInt(domain === "int" ? 53 : 63);
+  let max = logicalLimit - 1n;
+  let min = unsigned ? 0n : domain === "int" ? -max : -logicalLimit;
+  const bits = INTEGER_WIDTHS[base];
+  let lo: bigint | undefined;
+  let hi: bigint | undefined;
+  if (bits !== undefined) {
+    hi = 2n ** BigInt(bits - (unsigned ? 0 : 1));
+    lo = -hi;
+    hi -= 1n;
+  } else {
+    const dec = DECIMAL_NATIVE.exec(type);
+    if (dec) {
+      const digits = Number(dec[1] ?? 10) - Number(dec[2] ?? 0);
+      if (digits < 20) {
+        hi = digits > 0 ? 10n ** BigInt(digits) - 1n : 0n;
+        lo = -hi;
+      }
+    }
+  }
+  if (lo !== undefined && !unsigned && lo > min) min = lo;
+  if (hi !== undefined && hi < max) max = hi;
+  return `${min} AND ${max}`;
 };
 
 // Keep integer arithmetic exact even when mysql2 binds a number as DOUBLE.
@@ -190,11 +211,12 @@ const mysqlNumericAssign = (
       ? sql`${column} = TRUNCATE(${src} / ${by}, 0)`
       : sql`${column} = ${src}${operator}${by}`;
   const operand = domain === "number" ? by : decimalCast(by, 20, 0);
+  const divisor = op === "/" ? sql`NULLIF(${operand}, 0)` : operand;
   const rhs =
     op === "/"
       ? domain === "number"
-        ? sql`${src} / NULLIF(${operand}, 0)`
-        : MYSQL_INTEGERS.quotient(src, sql`NULLIF(${operand}, 0)`)
+        ? sql`${src} / ${divisor}`
+        : MYSQL_INTEGERS.quotient(src, divisor)
       : sql`${src}${operator}${operand}`;
   const bounds =
     domain === "number"

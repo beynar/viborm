@@ -1424,6 +1424,73 @@ describe("$transaction([...]) attribution on the SQLite dialect", () => {
     }
   });
 
+  test("nested updateMany clauses with distinct SQL operands each persist their writes", async () => {
+    const parent = s.model({
+      id: s.string().id(),
+      children: s.toMany(() => child),
+    });
+    const child = s.model({
+      id: s.string().id(),
+      score: s.int(),
+      parentId: s.string(),
+      parent: s
+        .toOne(() => parent)
+        .fields("parentId")
+        .references("id"),
+      notes: s.toMany(() => note),
+    });
+    const note = s.model({
+      id: s.string().id(),
+      label: s.string(),
+      childId: s.string(),
+      child: s
+        .toOne(() => child)
+        .fields("childId")
+        .references("id"),
+    });
+    const db = createClient({
+      schema: { parent, child, note },
+      driver: new SQLite3Driver(),
+    });
+    try {
+      await syncLiveSchema(db);
+      await db.parent.create({
+        data: {
+          id: "p1",
+          children: {
+            create: [
+              { id: "c10", score: 10 },
+              { id: "c20", score: 20 },
+            ],
+          },
+        },
+      });
+      await db.parent.update({
+        where: { id: "p1" },
+        data: {
+          children: {
+            updateMany: [
+              {
+                where: { score: { equals: sql`10` } },
+                data: { notes: { create: [{ id: "n10", label: "ten" }] } },
+              },
+              {
+                where: { score: { equals: sql`20` } },
+                data: { notes: { create: [{ id: "n20", label: "twenty" }] } },
+              },
+            ],
+          },
+        },
+      });
+      expect(await db.note.findMany({ orderBy: { id: "asc" } })).toEqual([
+        { id: "n10", label: "ten", childId: "c10" },
+        { id: "n20", label: "twenty", childId: "c20" },
+      ]);
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
   test("raw json_each cannot blame a user update guard", async () => {
     const db = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
     try {

@@ -127,15 +127,15 @@ describe("batch assertion attribution", () => {
     ["postgresql", "SELECT total + divisor", false],
     ["mysql", "SELECT JSON_EXTRACT(value, '$.id')", true],
     ["mysql", "SELECT value + 1", false],
-    ["sqlite", "SELECT value -> '$.id'", true],
+    ["sqlite", "SELECT value -> '$.id'", false],
     ["sqlite", "SELECT value + 1", false],
-    // SQL text alone does not prove the adapter serialized the list.
+    // Malformed documents cannot raise the named path failure.
     [
       "sqlite",
       "DELETE FROM t WHERE id IN (SELECT value FROM json_each(?))",
-      true,
+      false,
     ],
-    ["sqlite", "SELECT 1 FROM json_each(?) AS required", true],
+    ["sqlite", "SELECT 1 FROM json_each(?) AS required", false],
   ] as const)("%s classifies %s with collision=%s", (dialect, statement, expected) => {
     expect(
       batchMayContainAssertionCollision([{ sql: statement }], dialect)

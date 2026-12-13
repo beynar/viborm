@@ -1,6 +1,7 @@
 import { QueryEngineError, UnsupportedOperationError } from "@errors";
+import { FIELD_REF_BRAND, isFieldRef } from "@schema/field-ref";
 import type { AnyModel } from "@schema/model";
-import { type Sql, sql } from "@sql";
+import { Sql, sql } from "@sql";
 
 export const objKeys = Object.keys;
 export const objEntries = Object.entries;
@@ -37,13 +38,21 @@ export const keyPart = (v: unknown, ordered?: boolean): unknown => {
   if (typeof v === "number" || typeof v === "bigint") return ["n", `${v}`];
   if (v instanceof Date) return ["d", `${v.getTime()}`];
   if (v instanceof Uint8Array) return ["b", Uint8Array.prototype.join.call(v)];
+  if (v instanceof Sql) {
+    const { strings, values } = Sql.peek(v);
+    return ["s", strings, keyPart(values, ordered)];
+  }
+  if (isFieldRef(v)) {
+    const ref = v[FIELD_REF_BRAND];
+    return ["r", ref.model, ref.field];
+  }
   if (isArr(v)) return ["a", v.map((item) => keyPart(item, ordered))];
   if (isPlain(v)) {
     const keys = objKeys(v);
     if (!ordered) keys.sort();
     return ["o", keys.map((k) => [k, keyPart(v[k], ordered)])];
   }
-  return ["p", `${v}`];
+  return ["p", String(v)];
 };
 
 export const instant = (value: unknown) =>
