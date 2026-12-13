@@ -784,7 +784,7 @@ interface PlacedExpectation {
   readonly nonNullKeysValidAndBetweenBounds: boolean;
 }
 
-function modelPlaced(history: PlacedHistory): PlacedExpectation {
+function placementSlots(history: PlacedHistory) {
   const indexed = history.members.map((m, at) => ({ m, at }));
   const sorted = [...indexed].sort((a, b) => {
     const k = refCmp(a.m.key, b.m.key);
@@ -799,19 +799,29 @@ function modelPlaced(history: PlacedHistory): PlacedExpectation {
 
   // Determine which movable slots can or cannot receive keys (impossible gaps
   // occur when two fixed bounds have equal/unordered/malformed keys).
-  const slotValid: boolean[] = [];
+  const slots: {
+    lower: string | null;
+    upper: string | null;
+    feasible: boolean;
+  }[] = [];
   const shortKeys: string[] = [];
   let lower: string | null = null;
   let count = 0;
   const close = (upper: string | null) => {
     if (count === 0) return;
-    let ok = true;
-    try {
-      keysBetween(lower, upper, count);
-    } catch {
-      ok = false;
-    }
-    for (let i = 0; i < count; i += 1) slotValid.push(ok);
+    const low = lower === null ? null : decodeKeyReference(lower);
+    const high = upper === null ? null : decodeKeyReference(upper);
+    // Closed gaps admit arbitrarily fine fractions. Open ends must fit the
+    // requested run of whole integers in the nine-digit domain.
+    const feasible =
+      (lower === null || low !== null) &&
+      (upper === null || high !== null) &&
+      (low && high
+        ? compareRational(low.rational, high.rational) < 0
+        : high
+          ? high.integer - BigInt(count) > -1_000_000_000n
+          : (low?.integer ?? -1n) + BigInt(count) < 1_000_000_000n);
+    for (let i = 0; i < count; i += 1) slots.push({ lower, upper, feasible });
   };
   for (const e of sorted) {
     if (isBound(e.m)) {
@@ -823,7 +833,7 @@ function modelPlaced(history: PlacedHistory): PlacedExpectation {
       if (!anyBound) {
         const idx = shortKeys.length;
         shortKeys.push(`${String(idx).length}${idx}`);
-        slotValid.push(true);
+        slots.push({ lower: null, upper: null, feasible: true });
       }
     }
   }
@@ -841,12 +851,17 @@ function modelPlaced(history: PlacedHistory): PlacedExpectation {
       return 0;
     });
 
+  return { picked, slots, shortKeys, anyBound };
+}
+
+function modelPlaced(history: PlacedHistory): PlacedExpectation {
+  const { picked, slots, shortKeys, anyBound } = placementSlots(history);
   const expectedNullSlots: number[] = [];
   for (let i = 0; i < history.members.length; i += 1) {
     if (!history.members[i]!.movable) expectedNullSlots.push(i);
   }
   for (let slot = 0; slot < picked.length; slot += 1) {
-    if (!slotValid[slot]) expectedNullSlots.push(picked[slot]!.at);
+    if (!slots[slot]!.feasible) expectedNullSlots.push(picked[slot]!.at);
   }
   expectedNullSlots.sort((a, b) => a - b);
 
@@ -977,10 +992,7 @@ oracleProperty<PlacedHistory, PlacedExpectation>({
         movable: m.movable,
       }));
       const result = placed(members, history.ways);
-      const isBound = (m: PlacedHistory["members"][number]) =>
-        !m.movable && typeof m.key === "string" && TWO_PLUS_DIGITS.test(m.key);
-      const anyBound = history.members.some(isBound);
-
+      const { picked, slots, anyBound } = placementSlots(history);
       const fixedSlotsAllNull = history.members.every(
         (m, i) => m.movable || result[i] === null
       );
@@ -988,37 +1000,24 @@ oracleProperty<PlacedHistory, PlacedExpectation>({
         .map((k, i) => (k === null ? i : -1))
         .filter((i) => i >= 0);
 
-      // Reconstruct expected movable order
-      const sorted = history.members
-        .map((m, at) => ({ m, at }))
-        .sort((a, b) => {
-          const k = refCmp(a.m.key, b.m.key);
-          if (k !== 0) return k;
-          const i1 = refCmp(a.m.id1, b.m.id1);
-          if (i1 !== 0) return i1;
-          return refCmp(a.m.id2, b.m.id2);
-        });
-      const picked = sorted
-        .filter((e) => e.m.movable)
-        .sort((a, b) => {
-          const aOrd = [a.m.o0, a.m.o1];
-          const bOrd = [b.m.o0, b.m.o1];
-          for (let i = 0; i < history.ways.length; i += 1) {
-            const c = refCmp(aOrd[i], bOrd[i]);
-            if (c !== 0) return history.ways[i] === "desc" ? -c : c;
-          }
-          return 0;
-        });
-
       const assignedInOrder = picked
         .map((e) => result[e.at]!)
         .filter((k): k is string => k !== null);
       const movableOrderMatchesSpec = assignedInOrder.every(
         (k, i) => i === 0 || assignedInOrder[i - 1]! < k
       );
-      const nonNullKeysValidAndBetweenBounds = assignedInOrder.every((k) =>
-        isKeyFormat(k)
-      );
+      const nonNullKeysValidAndBetweenBounds = picked.every(({ at }, slot) => {
+        const key = result[at];
+        const { lower, upper } = slots[slot]!;
+        return (
+          key === null ||
+          (typeof key === "string" &&
+            key.length <= 64 &&
+            decodeKeyReference(key) !== null &&
+            (lower === null || lower < key) &&
+            (upper === null || key < upper))
+        );
+      });
 
       observe("report", {
         fixedSlotsAllNull,
@@ -1379,6 +1378,7 @@ oracleProperty<LiveOrderingHistory, LiveOrderingSnapshot>({
         };
 
         const createdIds: string[] = [];
+        const groups = new Map<string, string | null>();
         let allAppendIntsMatchMaxPlusOne = true;
 
         for (const act of history.actions) {
@@ -1395,6 +1395,7 @@ oracleProperty<LiveOrderingHistory, LiveOrderingSnapshot>({
 
             const id = `r${createdIds.length}`;
             createdIds.push(id);
+            groups.set(id, act.group);
             const created = await db.item.create({
               data: { id, groupId: act.group, label: act.label },
             });
@@ -1410,29 +1411,26 @@ oracleProperty<LiveOrderingHistory, LiveOrderingSnapshot>({
           }
           if (createdIds.length === 0) continue;
           const id = createdIds[act.idIdx % createdIds.length]!;
-          if (act.kind === "moveFirst") {
+          let destination: string | null;
+          if (act.kind === "moveFirst" || act.kind === "moveLast") {
+            destination = act.targetGroup;
             await db.item.move({
               where: { id },
-              first: true,
-              to: { groupId: act.targetGroup },
+              [act.kind === "moveFirst" ? "first" : "last"]: true,
+              to: { groupId: destination },
             });
-            continue;
-          }
-          if (act.kind === "moveLast") {
-            await db.item.move({
-              where: { id },
-              last: true,
-              to: { groupId: act.targetGroup },
-            });
-            continue;
-          }
-          const anchor = createdIds[act.anchorIdx % createdIds.length]!;
-          if (anchor === id) continue;
-          if (act.kind === "moveBefore") {
-            await db.item.move({ where: { id }, before: { id: anchor } });
           } else {
-            await db.item.move({ where: { id }, after: { id: anchor } });
+            const anchor = createdIds[act.anchorIdx % createdIds.length]!;
+            if (anchor === id) continue;
+            destination = groups.get(anchor)!;
+            await db.item.move({
+              where: { id },
+              [act.kind === "moveBefore" ? "before" : "after"]: { id: anchor },
+            });
+            observe("move", act.kind);
           }
+          if (groups.get(id) !== destination) observe("move", "crossGroupMove");
+          groups.set(id, destination);
         }
 
         const groupsOut: Record<string, string[]> = {
@@ -1506,17 +1504,11 @@ oracleProperty<LiveOrderingHistory, LiveOrderingSnapshot>({
     ) {
       hit.push("nullAndNamedGroups");
     }
-    if (
-      history.actions.some(
-        (a) => a.kind === "moveFirst" || a.kind === "moveLast"
-      )
-    ) {
-      hit.push("crossGroupMove");
-    }
-    if (
-      history.actions.some((a) => a.kind === "moveBefore") &&
-      history.actions.some((a) => a.kind === "moveAfter")
-    ) {
+    const moves = new Set(
+      obs.filter((o) => o.checkpoint === "move").map((o) => o.value)
+    );
+    if (moves.has("crossGroupMove")) hit.push("crossGroupMove");
+    if (moves.has("moveBefore") && moves.has("moveAfter")) {
       hit.push("anchorBeforeAndAfter");
     }
     if (history.actions.some((a) => a.kind === "rekey")) {

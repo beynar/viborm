@@ -141,11 +141,11 @@
   ],
   "nested update": [
     {
-      "sql": "SELECT CASE WHEN EXISTS (SELECT \"q0\".\"id\" AS \"id\" FROM \"author\" AS \"q0\" WHERE (\"q0\".\"id\" = ? AND (\"q0\".\"tenantId\" COLLATE BINARY = ? AND \"q0\".\"deletedAt\" IS NULL)) ORDER BY \"q0\".\"id\" ASC LIMIT ?) THEN 1 ELSE json_extract('x', '$') END AS \"__viborm_assert__\"",
+      "sql": "SELECT CASE WHEN EXISTS (SELECT \"q0\".\"id\" AS \"id\" FROM \"author\" AS \"q0\" WHERE (\"q0\".\"id\" = ? AND (\"q0\".\"tenantId\" COLLATE BINARY = ? AND \"q0\".\"deletedAt\" IS NULL)) ORDER BY \"q0\".\"id\" ASC LIMIT ?) THEN 1 ELSE json_extract('{}', '__viborm_assert__') END AS \"__viborm_assert__\"",
       "params": [1, "acme", 1]
     },
     {
-      "sql": "SELECT CASE WHEN NOT EXISTS (SELECT \"q0\".\"id\" AS \"id\" FROM \"post\" AS \"q0\" WHERE ((\"q0\".\"id\" = ? AND (\"q0\".\"tenantId\" COLLATE BINARY = ? AND \"q0\".\"deletedAt\" IS NULL)) AND EXISTS (SELECT 1 FROM \"comment\" AS \"q1\" WHERE (\"q0\".\"id\" = \"q1\".\"postId\" AND (\"q1\".\"tenantId\" COLLATE BINARY = ? AND \"q1\".\"deletedAt\" IS NULL)))) ORDER BY \"q0\".\"id\" ASC LIMIT ?) THEN 1 ELSE json_extract('x', '$') END AS \"__viborm_assert__\"",
+      "sql": "SELECT CASE WHEN NOT EXISTS (SELECT \"q0\".\"id\" AS \"id\" FROM \"post\" AS \"q0\" WHERE ((\"q0\".\"id\" = ? AND (\"q0\".\"tenantId\" COLLATE BINARY = ? AND \"q0\".\"deletedAt\" IS NULL)) AND EXISTS (SELECT 1 FROM \"comment\" AS \"q1\" WHERE (\"q0\".\"id\" = \"q1\".\"postId\" AND (\"q1\".\"tenantId\" COLLATE BINARY = ? AND \"q1\".\"deletedAt\" IS NULL)))) ORDER BY \"q0\".\"id\" ASC LIMIT ?) THEN 1 ELSE json_extract('{}', '__viborm_assert__') END AS \"__viborm_assert__\"",
       "params": [13, "acme", "acme", 1]
     },
     {
@@ -163,7 +163,7 @@
   ],
   "delete tombstone": [
     {
-      "sql": "SELECT CASE WHEN NOT EXISTS (SELECT \"q0\".\"id\" AS \"id\" FROM \"post\" AS \"q0\" WHERE ((\"q0\".\"id\" = ? AND (\"q0\".\"tenantId\" COLLATE BINARY = ? AND \"q0\".\"deletedAt\" IS NULL)) AND EXISTS (SELECT 1 FROM \"comment\" AS \"q1\" WHERE (\"q0\".\"id\" = \"q1\".\"postId\" AND (\"q1\".\"tenantId\" COLLATE BINARY = ? AND \"q1\".\"deletedAt\" IS NULL)))) ORDER BY \"q0\".\"id\" ASC LIMIT ?) THEN 1 ELSE json_extract('x', '$') END AS \"__viborm_assert__\"",
+      "sql": "SELECT CASE WHEN NOT EXISTS (SELECT \"q0\".\"id\" AS \"id\" FROM \"post\" AS \"q0\" WHERE ((\"q0\".\"id\" = ? AND (\"q0\".\"tenantId\" COLLATE BINARY = ? AND \"q0\".\"deletedAt\" IS NULL)) AND EXISTS (SELECT 1 FROM \"comment\" AS \"q1\" WHERE (\"q0\".\"id\" = \"q1\".\"postId\" AND (\"q1\".\"tenantId\" COLLATE BINARY = ? AND \"q1\".\"deletedAt\" IS NULL)))) ORDER BY \"q0\".\"id\" ASC LIMIT ?) THEN 1 ELSE json_extract('{}', '__viborm_assert__') END AS \"__viborm_assert__\"",
       "params": [12, "acme", "acme", 1]
     },
     {

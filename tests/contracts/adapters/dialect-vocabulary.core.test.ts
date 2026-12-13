@@ -685,6 +685,102 @@ describe("dialect physical SQL vocabulary", () => {
       [2]
     );
 
+    for (const op of [
+      "increment",
+      "decrement",
+      "multiply",
+      "divide",
+    ] as const) {
+      for (const domain of ["int", "bigint", "number"] as const) {
+        const statement = mysql.set[op](col, by, {
+          domain,
+          source: src,
+        }).toStatement();
+        expect(statement).toContain("CASE WHEN prev_score IS NULL THEN NULL");
+        expect(statement).toContain(
+          "ELSE ABS(CAST('-9223372036854775808' AS SIGNED)) END"
+        );
+        expect(statement).toContain(
+          {
+            int: "BETWEEN -2147483648 AND 2147483647",
+            bigint: "BETWEEN -9223372036854775808 AND 9223372036854775807",
+            number:
+              "BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308",
+          }[domain]
+        );
+        if (domain !== "number")
+          expect(statement).toContain("CAST(? AS DECIMAL(20,0))");
+        if (op === "divide") expect(statement).toContain("NULLIF(");
+      }
+    }
+
+    for (const [type, bounds] of [
+      ["TINYINT", "-128 AND 127"],
+      ["TINYINT UNSIGNED", "0 AND 255"],
+      ["tinyint(3) unsigned", "0 AND 255"],
+      [" TINYINT (3)\tZEROFILL", "0 AND 255"],
+      ["INT1", "-128 AND 127"],
+      ["BOOLEAN", "-128 AND 127"],
+      ["BOOL", "-128 AND 127"],
+      ["SMALLINT", "-32768 AND 32767"],
+      ["INT2(5)", "-32768 AND 32767"],
+      ["SMALLINT UNSIGNED", "0 AND 65535"],
+      ["MEDIUMINT", "-8388608 AND 8388607"],
+      ["MEDIUMINT UNSIGNED", "0 AND 16777215"],
+      ["INT3", "-8388608 AND 8388607"],
+      ["MIDDLEINT", "-8388608 AND 8388607"],
+      ["INT UNSIGNED", "0 AND 4294967295"],
+      ["INT", "-2147483648 AND 2147483647"],
+      ["INTEGER", "-2147483648 AND 2147483647"],
+      ["INT4", "-2147483648 AND 2147483647"],
+      ["DECIMAL(20,0)", "-9007199254740991 AND 9007199254740991"],
+      ["DECIMAL(5, 2)", "-999 AND 999"],
+      ["DECIMAL(5, 0) UNSIGNED", "0 AND 99999"],
+      ["NUMERIC", "-9999999999 AND 9999999999"],
+      ["DOUBLE(10,0)", "-9999999999 AND 9999999999"],
+      ["DOUBLE PRECISION(8, 2) UNSIGNED", "0 AND 999999"],
+      ["FLOAT(6, 2)", "-9999 AND 9999"],
+      ["FLOAT4(6, 2)", "-9999 AND 9999"],
+      ["FLOAT8", "-9007199254740991 AND 9007199254740991"],
+      ["DOUBLE", "-9007199254740991 AND 9007199254740991"],
+      ["BIT(8)", "0 AND 255"],
+      ["BIT", "0 AND 1"],
+      ["CUSTOM_INT", "-2147483648 AND 2147483647"],
+      ["BIGINT", "-9007199254740991 AND 9007199254740991"],
+      ["BIGINT(20)", "-9007199254740991 AND 9007199254740991"],
+      ["INT8(20)", "-9007199254740991 AND 9007199254740991"],
+      ["SERIAL", "0 AND 9007199254740991"],
+      ["BIGINT UNSIGNED", "0 AND 9007199254740991"],
+    ] as const) {
+      expect(
+        mysql.set
+          .increment(col, by, {
+            domain: "int",
+            nativeType: { db: "mysql", type },
+          })
+          .toStatement()
+      ).toContain(`BETWEEN ${bounds}`);
+    }
+    for (const type of ["YEAR", "year(4)"]) {
+      expectSql(
+        mysql.set.increment(col, by, {
+          domain: "int",
+          source: src,
+          nativeType: { mysql: { db: "mysql", type } },
+        }),
+        "score = CASE WHEN prev_score IS NULL THEN NULL WHEN (prev_score + CAST(? AS DECIMAL(20,0))) = 0 OR (prev_score + CAST(? AS DECIMAL(20,0))) BETWEEN 1901 AND 2155 THEN (prev_score + CAST(? AS DECIMAL(20,0))) ELSE ABS(CAST('-9223372036854775808' AS SIGNED)) END",
+        [2, 2, 2]
+      );
+    }
+    expect(
+      mysql.set
+        .increment(col, by, {
+          domain: "bigint",
+          nativeType: { mysql: { db: "mysql", type: "BIGINT UNSIGNED" } },
+        })
+        .toStatement()
+    ).toContain("BETWEEN 0 AND 9223372036854775807");
+
     // SQLite domain-guarded arithmetic across number, int, bigint, and unguarded integer division
     expect(
       sqlite.set
@@ -993,6 +1089,7 @@ describe("dialect physical SQL vocabulary", () => {
       carriesDocumentsAsArrays: true,
     });
     expect(sqlite.capabilities).toEqual({
+      jsonTextKeys: true,
       supportsReturning: true,
       supportsCteWithMutations: false,
       supportsFullOuterJoin: false,

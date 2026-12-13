@@ -1,6 +1,7 @@
 import { QueryEngineError, UnsupportedOperationError } from "@errors";
+import { FIELD_REF_BRAND, isFieldRef } from "@schema/field-ref";
 import type { AnyModel } from "@schema/model";
-import { type Sql, sql } from "@sql";
+import { Sql, sql } from "@sql";
 
 export const objKeys = Object.keys;
 export const objEntries = Object.entries;
@@ -30,14 +31,50 @@ export const tableOf = (model: AnyModel): string => model["~"].names.sql!;
 export const scalarsOf = (model: AnyModel) => model["~"].state.scalars;
 /** Parts of a statement, one after the other with a comma between. */
 export const listed = (parts: readonly Sql[]): Sql => sql.join(parts, ", ");
-/**
- * Whether two values a field holds are one value: an instant is one as a
- * `Date` and as its text, wherever that text places it.
- */
-export const same = (a: unknown, b: unknown): boolean =>
-  a instanceof Date || b instanceof Date
-    ? a != null && b != null && +new Date(a as Date) === +new Date(b as Date)
-    : String(a) === String(b);
+/** One structural spelling for row identity and recalled selector values. */
+export const keyPart = (
+  v: unknown,
+  ordered?: boolean,
+  refs?: Map<object, number>,
+  opaque?: boolean
+): unknown => {
+  if (v === null || typeof v === "boolean" || typeof v === "string") return v;
+  if (v === undefined) return ["u"];
+  if (typeof v === "number" || typeof v === "bigint") return ["n", `${v}`];
+  if (v instanceof Date) return ["d", `${v.getTime()}`];
+  if (v instanceof Uint8Array) return ["b", Uint8Array.prototype.join.call(v)];
+  if (v instanceof Sql) {
+    const { strings, values } = Sql.peek(v);
+    return [
+      "s",
+      strings,
+      values.map((item) => keyPart(item, ordered, refs, true)),
+    ];
+  }
+  if (isFieldRef(v)) {
+    const f = v[FIELD_REF_BRAND];
+    return ["r", f.model, f.field];
+  }
+  if (opaque && isObj(v) && refs) {
+    const id = refs.get(v) ?? refs.size;
+    refs.set(v, id);
+    return ["x", id];
+  }
+  if (isArr(v)) return ["a", v.map((item) => keyPart(item, ordered, refs))];
+  if (isPlain(v)) {
+    const keys = objKeys(v);
+    if (!ordered) keys.sort();
+    return ["o", keys.map((k) => [k, keyPart(v[k], ordered, refs)])];
+  }
+  return ["p", String(v)];
+};
+
+export const instant = (value: unknown) =>
+  value instanceof Date
+    ? +value
+    : typeof value === "string"
+      ? Date.parse(value)
+      : Number.NaN;
 
 /** Refuses what the engine does not support, in the caller's words. */
 export function unsupported(message: string): never {

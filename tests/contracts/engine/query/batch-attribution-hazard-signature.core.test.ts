@@ -43,7 +43,6 @@ import { beforeAll, describe, expect, test } from "vitest";
 
 class SqlOnlyDriver extends Driver<null, null> {
   readonly adapter: DatabaseAdapter;
-  probeExists = true;
   probeCalls = 0;
 
   constructor(adapter: DatabaseAdapter, dialect: Dialect) {
@@ -59,12 +58,9 @@ class SqlOnlyDriver extends Driver<null, null> {
     // No external client is allocated by this SQL-only driver.
   }
 
-  /** Each case controls whether a guard re-probe finds its row. */
   protected async execute<T>(): Promise<{ rows: T[]; rowCount: number }> {
     this.probeCalls++;
-    return this.probeExists
-      ? { rows: [{ found: 1 } as T], rowCount: 1 }
-      : { rows: [], rowCount: 0 };
+    return { rows: [], rowCount: 0 };
   }
 
   protected async executeRaw<T>(): Promise<{ rows: T[]; rowCount: number }> {
@@ -147,11 +143,8 @@ function createEngine(dialectCase: DialectCase): {
   return { engine: new TestQueryEngine(driver, registry), driver, adapter };
 }
 
-/** One guard whose premise HOLDS on re-probe — the post-rollback shape. */
 const cleanGuard = (): PreparedBatchGuard => ({
   queryIndex: 0,
-  premise: "exists",
-  probe: sql`SELECT 1`,
   failure: {
     kind: "notFound",
     message: "No Doc record found for update",
@@ -202,26 +195,6 @@ describe("batch guard attribution contracts", () => {
     expect(errorName(attributed)).toBe("NotFoundError");
   });
 
-  test("attributes both violated probe premise forms", async () => {
-    const missing = postgresDriver();
-    missing.probeExists = false;
-    const existsFailure = await attributeOperationBatchError(
-      new NestedWriteAssertionError("assertion failed"),
-      [cleanGuard()],
-      missing
-    );
-
-    const present = postgresDriver();
-    const notExistsFailure = await attributeOperationBatchError(
-      new NestedWriteAssertionError("assertion failed"),
-      [{ ...cleanGuard(), premise: "notExists" }],
-      present
-    );
-
-    expect(errorName(existsFailure)).toBe("NotFoundError");
-    expect(errorName(notExistsFailure)).toBe("NotFoundError");
-  });
-
   test("does not invent one attribution when guards disagree", async () => {
     const driver = postgresDriver();
     const error = new NestedWriteAssertionError("assertion failed");
@@ -270,12 +243,8 @@ describe("batch guard attribution contracts", () => {
     ).toBe("NotFoundError");
   });
 
-  test.each([
-    "exists",
-    "notExists",
-  ] as const)("a violated %s premise cannot identify an earlier foreign assertion", async (premise) => {
+  test("only a provider index identifies a guard alongside a foreign assertion", async () => {
     const driver = postgresDriver();
-    driver.probeExists = premise === "notExists";
     const error = new NestedWriteAssertionError("assertion failed");
     const statement = {
       sql: driver.adapter.assertions.exists(sql`SELECT 1`).toStatement(),
@@ -283,7 +252,6 @@ describe("batch guard attribution contracts", () => {
     const guard: PreparedBatchGuard = {
       ...cleanGuard(),
       queryIndex: 1,
-      premise,
     };
     expect(
       await attributeOperationBatchError(error, [guard], driver, [
@@ -331,7 +299,6 @@ describe("batch guard attribution contracts", () => {
 
   test("does not blame a post-write guard whose premise was satisfied by a rolled-back earlier write", async () => {
     const driver = postgresDriver();
-    driver.probeExists = false;
     const error = new NestedWriteAssertionError("assertion failed");
     const assertSql = driver.adapter.assertions
       .exists(sql`SELECT 1`)

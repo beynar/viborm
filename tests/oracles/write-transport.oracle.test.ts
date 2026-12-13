@@ -1742,7 +1742,10 @@ test("viborm.write.transport-dialogue-vs-batch: every command kind succeeds in >
   }
 });
 
-test("batch-only SQLite3 without statementIndex preserves typed NestedWriteError when mixing valid arithmetic with a missing connect target", async () => {
+test.each([
+  "update",
+  "updateMany",
+] as const)("batch-only SQLite3 with unindexed %s arithmetic and missing connect attributes only a sole guard", async (operation) => {
   const owner = s
     .model({
       id: s.string().id(),
@@ -1770,11 +1773,11 @@ test("batch-only SQLite3 without statementIndex preserves typed NestedWriteError
 
     let caught: unknown;
     try {
+      const change = { where: { id: "o1" }, data: { count: { increment: 1 } } };
       await client.$transaction([
-        client.owner.update({
-          where: { id: "o1" },
-          data: { count: { increment: 1 } },
-        }),
+        operation === "update"
+          ? client.owner.update(change)
+          : client.owner.updateMany(change),
         client.link.create({
           data: {
             id: "l1",
@@ -1786,8 +1789,11 @@ test("batch-only SQLite3 without statementIndex preserves typed NestedWriteError
       caught = err;
     }
 
-    expect(caught).toBeInstanceOf(NestedWriteError);
-    expect(caught).not.toBeInstanceOf(NestedWriteAssertionError);
+    // Only update has a competing root presence guard. The arithmetic
+    // itself cannot raise the JSON assertion signature in either case.
+    expect(caught).toBeInstanceOf(
+      operation === "update" ? NestedWriteAssertionError : NestedWriteError
+    );
 
     const after = await client.owner.findUnique({ where: { id: "o1" } });
     expect(after?.count).toBe(1);

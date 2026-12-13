@@ -29,7 +29,7 @@ import {
   resolveExecutionContext,
   rewriteBatch,
 } from "./driver-instrumentation";
-import { normalizeDriverError } from "./error-mapping";
+import { failedBatchSql, normalizeDriverError } from "./error-mapping";
 import {
   appendExecutionTransactionPhases,
   getExecutionExtensionChain,
@@ -755,6 +755,10 @@ export abstract class DriverTransactionBase<
             );
             return results;
           } catch (error) {
+            failedBatchSql.set(
+              queries,
+              batchQueries.map(({ sql }) => ({ sql }))
+            );
             const index = findUniqueExecutionContextIndex(error, batchQueries);
             const statement =
               index === undefined ? undefined : batchQueries[index];

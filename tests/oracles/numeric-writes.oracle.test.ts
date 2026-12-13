@@ -1672,7 +1672,7 @@ test("SQLite native upsert with ID-only projection rejects BigInt/Int/Number ove
     i: 9_007_199_254_740_991,
     iOpt: 1,
     b: 9223372036854775807n,
-    bOpt: 1n,
+    bOpt: INT64_MIN,
     n: 1e308,
     nOpt: 1,
     d: "1.00",
@@ -1684,6 +1684,7 @@ test("SQLite native upsert with ID-only projection rejects BigInt/Int/Number ove
     data: {
       i: seedBoundary.i,
       b: seedBoundary.b,
+      bOpt: INT64_MIN,
       n: seedBoundary.n,
     },
   });
@@ -1696,7 +1697,7 @@ test("SQLite native upsert with ID-only projection rejects BigInt/Int/Number ove
       update: { b: { increment: 1n } },
       select: { id: true },
     })
-  ).rejects.toThrow();
+  ).rejects.toMatchObject({ code: "V2005" });
 
   await expect(
     sqClient.numRow.upsert({
@@ -1705,7 +1706,7 @@ test("SQLite native upsert with ID-only projection rejects BigInt/Int/Number ove
       update: { i: { increment: 1 } },
       select: { id: true },
     })
-  ).rejects.toThrow();
+  ).rejects.toMatchObject({ code: "V2005" });
 
   await expect(
     sqClient.numRow.upsert({
@@ -1714,9 +1715,19 @@ test("SQLite native upsert with ID-only projection rejects BigInt/Int/Number ove
       update: { n: { increment: 1e308 } },
       select: { id: true },
     })
-  ).rejects.toThrow();
+  ).rejects.toMatchObject({ code: "V2005" });
+
+  await expect(
+    sqClient.numRow.upsert({
+      where: { id: "r1" },
+      create: seedBoundary,
+      update: { bOpt: { divide: -1n } },
+      select: { id: true },
+    })
+  ).rejects.toMatchObject({ code: "V2005" });
 
   const reread = await sqClient.numRow.findUnique({ where: { id: "r1" } });
+  expect(reread?.bOpt).toBe(INT64_MIN);
   expect(reread?.b).toBe(9223372036854775807n);
   expect(reread?.i).toBe(9_007_199_254_740_991);
   expect(reread?.n).toBe(1e308);

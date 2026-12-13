@@ -12,7 +12,6 @@ import {
   UniqueConstraintError,
 } from "@errors";
 import type { AnyModel } from "@schema/model";
-import { sql } from "@sql";
 import type { PreparedBatchOperation } from "../../types";
 import type { Arguments, Input } from "../shared/schema";
 import type {
@@ -223,18 +222,13 @@ export async function prepareCall(
     const { statements, answer } = await store.pr(
       call(store, model, args, raw)
     );
-    const guards = statements.flatMap((statement, queryIndex) =>
-      statement.stops
+    const guards = statements.flatMap(({ stops, model }, queryIndex) =>
+      stops
         ? [
             {
               queryIndex,
-              premise: statement.premise ?? ("exists" as const),
-              // A statement that judges its own rows is pointed at by its place.
-              probe: statement.premise
-                ? statement.probe!
-                : operation.driver.adapter.clauses.select(sql`1`),
-              failure: statement.stops,
-              model: nameOf(statement.model),
+              failure: stops,
+              model: nameOf(model),
               operation: operation.operation,
             },
           ]

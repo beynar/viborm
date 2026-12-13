@@ -1438,8 +1438,6 @@ describe("native array query execution", () => {
         guards: [
           {
             queryIndex: 1,
-            premise: "exists",
-            probe: sql`SELECT 1`,
             failure: {
               kind: "notFound",
               message: "middle guard",

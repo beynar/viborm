@@ -28,6 +28,21 @@ describe("blob schema", () => {
       expect(successfulValue(schema, buf)).toBe(buf);
     });
 
+    test.each([
+      new Uint8Array([1, 2]),
+      Buffer.from([1, 2]),
+    ])("normalizes a blob with own toJSON without reading it (%#)", (bytes) => {
+      Object.defineProperty(bytes, "toJSON", {
+        get() {
+          throw new Error("unexpected access");
+        },
+      });
+      const value = successfulValue(schema, bytes);
+      expect(value).not.toBe(bytes);
+      expect(value).toEqual(new Uint8Array([1, 2]));
+      expect(Object.hasOwn(value, "toJSON")).toBe(false);
+    });
+
     test("rejects other types", () => {
       expect(parse(schema, [1, 2, 3]).issues).toBeDefined();
       expect(parse(schema, "buffer").issues).toBeDefined();
@@ -74,6 +89,7 @@ describe("blob schema", () => {
       "buffer",
       "byteOffset",
       "byteLength",
+      Symbol.iterator,
     ])("normalizes a local view with an own %s shadow", (property) => {
       const backing = new Uint8Array([0, 1, 2, 3]);
       const view = backing.subarray(1, 3);

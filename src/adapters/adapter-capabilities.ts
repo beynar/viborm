@@ -1,5 +1,7 @@
 /** Database feature flags consulted by query construction. */
 export interface DatabaseAdapterCapabilities {
+  /** Unique constraints compare serialized JSON, including object member order. */
+  jsonTextKeys?: boolean;
   /** Whether database supports RETURNING clause (PG, SQLite 3.35+). */
   supportsReturning: boolean;
   /** Whether database supports CTEs with data-modifying statements. */

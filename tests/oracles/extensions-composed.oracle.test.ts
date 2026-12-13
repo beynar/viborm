@@ -42,8 +42,8 @@ import { afterAll, expect, test } from "vitest";
  *
  * Laws:
  * 1. Cached === uncached per actor & scope (and both match the pure JS model).
- * 2. No hidden, soft-deleted, or default-omitted field/row ever appears in any
- *    read result or `on()` hook, and `on()` fires strictly on durable commits
+ * 2. Reads hide tombstones and default omissions. Hooks receive permitted
+ *    scalars and soft-delete updates, strictly on durable commits
  *    (never on rollbacks or refused writes).
  * 3. Concurrent multi-actor batched `findUnique` (`Promise.all`) === sequential
  *    unbatched `findUnique` === pure JS model.
@@ -149,8 +149,6 @@ interface ModelPost {
   secret: string;
   editorRole: "editor" | "viewer" | "none";
   deleted: boolean;
-  /** Visible order sequence within tenant (independent of internal rank string). */
-  orderPos: number;
 }
 
 type Action = "create" | "read" | "update" | "delete";
@@ -193,7 +191,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-0",
       editorRole: "editor",
       deleted: false,
-      orderPos: 0,
     },
     {
       id: "p1",
@@ -204,7 +201,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-1",
       editorRole: "none",
       deleted: false,
-      orderPos: 1,
     },
     {
       id: "p2",
@@ -215,7 +211,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-2",
       editorRole: "editor",
       deleted: true, // Tombstone sitting between p1 and p3!
-      orderPos: 2,
     },
     {
       id: "p3",
@@ -226,7 +221,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-3",
       editorRole: "editor",
       deleted: false,
-      orderPos: 3,
     },
     {
       id: "p4",
@@ -237,7 +231,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-4",
       editorRole: "editor",
       deleted: false,
-      orderPos: 0,
     },
     {
       id: "p5",
@@ -248,7 +241,6 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-5",
       editorRole: "none",
       deleted: false,
-      orderPos: 1,
     },
     {
       id: "p6",
@@ -259,14 +251,9 @@ function initialPosts(): Map<string, ModelPost> {
       secret: "sec-6",
       editorRole: "editor",
       deleted: true, // Tombstone at the tail of tenant b!
-      orderPos: 2,
     },
   ];
   return new Map(rows.map((r) => [r.id, r]));
-}
-
-function clonePosts(m: Map<string, ModelPost>): Map<string, ModelPost> {
-  return new Map([...m.entries()].map(([k, v]) => [k, { ...v }]));
 }
 
 // =============================================================================
@@ -332,7 +319,10 @@ function buildComposedPermissions() {
           create: [],
           update: ["read"],
           delete: ["read"],
+          readSecret: [],
         },
+        fields: { secret: { read: "readSecret" } },
+        readSecret: { actor: { admin: true } },
         read: {
           OR: [{ published: true }, edits, { actor: { admin: true } }, viewer],
         },
@@ -611,15 +601,18 @@ async function resetAndSeedBase(
 
 interface HookRecord {
   readonly event: "create" | "update" | "delete";
-  readonly ids: readonly string[];
-  readonly leakedSecret: boolean;
-  readonly leakedDeletedOnCreate: boolean;
+  readonly rows: readonly {
+    id: string;
+    secret?: string;
+    deletedAt: Date | null;
+  }[];
 }
 
 interface ComposedDialectReport {
   readonly failure: string | null;
   readonly stepOutcomes: readonly boolean[];
   readonly totalHooksFired: number;
+  readonly crossedTombstone?: readonly number[];
   readonly wroteAndRolledBackSteps?: readonly number[];
 }
 
@@ -647,37 +640,24 @@ async function runComposedHistory(
       on({
         post: {
           create: (rows) => {
-            hooks.push({
-              event: "create",
-              ids: rows.map((r) => r.id).sort(),
-              leakedSecret: rows.some((r) => "secret" in r),
-              leakedDeletedOnCreate: rows.some(
-                (r) => (r as { deletedAt?: unknown }).deletedAt !== null
-              ),
-            });
+            hooks.push({ event: "create", rows });
           },
           update: (rows) => {
-            hooks.push({
-              event: "update",
-              ids: rows.map((r) => r.id).sort(),
-              leakedSecret: rows.some((r) => "secret" in r),
-              leakedDeletedOnCreate: false,
-            });
+            hooks.push({ event: "update", rows });
           },
           delete: (rows) => {
-            hooks.push({
-              event: "delete",
-              ids: rows.map((r) => r.id).sort(),
-              leakedSecret: rows.some((r) => "secret" in r),
-              leakedDeletedOnCreate: false,
-            });
+            hooks.push({ event: "delete", rows });
           },
         },
       })
     );
   const uncached: unknown = buildBaseExtended();
 
-  const model = clonePosts(initialPosts());
+  const model = initialPosts();
+  // Follow the seed insertion order and authored placements, independent of rank.
+  const order: Record<ModelPost["tenantId"], string[]> = { a: [], b: [] };
+  for (const row of model.values()) order[row.tenantId].push(row.id);
+  const crossedTombstone: number[] = [];
   const stepOutcomes: boolean[] = [];
   const wroteAndRolledBackSteps: number[] = [];
 
@@ -762,12 +742,10 @@ async function runComposedHistory(
         }
       }
 
-      // Model parity on visible IDs & scores
-      const expectedIds = [...model.values()]
-        .filter((p) => !p.deleted && p.tenantId === actor.tenantId)
-        .map((p) => p.id)
-        .sort();
-      const actualIds = uncachedRows.map((r) => String(r.id)).sort();
+      const expectedIds = order[actor.tenantId].filter(
+        (id) => !model.get(id)!.deleted
+      );
+      const actualIds = uncachedRows.map((r) => String(r.id));
       if (JSON.stringify(actualIds) !== JSON.stringify(expectedIds)) {
         return `${dialect} ${stepLabel}: visible IDs mismatch for tenant ${actor.tenantId} (expected=${JSON.stringify(expectedIds)}, got=${JSON.stringify(actualIds)})`;
       }
@@ -778,6 +756,7 @@ async function runComposedHistory(
   for (let i = 0; i < commands.length; i++) {
     const cmd = commands[i]!;
     const hooksBefore = hooks.length;
+    let expectedHooks = 0;
 
     switch (cmd.kind) {
       case "createPost": {
@@ -843,33 +822,9 @@ async function runComposedHistory(
             secret: `sec-${cmd.id}`,
             editorRole: "editor",
             deleted: false,
-            orderPos: model.size,
           });
-          // Hook must have fired exactly once with this ID
-          if (hooks.length !== hooksBefore + 1) {
-            return {
-              failure: `${dialect} step ${i} (createPost): expected 1 on() hook, got ${hooks.length - hooksBefore}`,
-              stepOutcomes,
-              totalHooksFired: hooks.length,
-            };
-          }
-          const h = hooks.at(-1)!;
-          if (
-            h.event !== "create" ||
-            JSON.stringify(h.ids) !== JSON.stringify([cmd.id])
-          ) {
-            return {
-              failure: `${dialect} step ${i} (createPost): unexpected hook payload ${JSON.stringify(h)}`,
-              stepOutcomes,
-              totalHooksFired: hooks.length,
-            };
-          }
-        } else if (hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (createPost): on() hook fired on refused create!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-          };
+          expectedHooks = 1;
+          order[cmd.tenantId].push(cmd.id);
         }
         break;
       }
@@ -913,21 +868,9 @@ async function runComposedHistory(
               totalHooksFired: hooks.length,
             };
           }
+          expectedHooks = 1;
           existing.score = cmd.score;
           existing.published = cmd.published;
-          if (hooks.length !== hooksBefore + 1) {
-            return {
-              failure: `${dialect} step ${i} (updatePost): expected 1 on() hook, got ${hooks.length - hooksBefore}`,
-              stepOutcomes,
-              totalHooksFired: hooks.length,
-            };
-          }
-        } else if (hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (updatePost): on() hook fired on refused update!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-          };
         }
         break;
       }
@@ -958,20 +901,8 @@ async function runComposedHistory(
           };
         }
         if (liveOk && existing) {
+          expectedHooks = 1;
           existing.deleted = true;
-          if (hooks.length !== hooksBefore + 1) {
-            return {
-              failure: `${dialect} step ${i} (softDeletePost): expected 1 on() hook, got ${hooks.length - hooksBefore}`,
-              stepOutcomes,
-              totalHooksFired: hooks.length,
-            };
-          }
-        } else if (hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (softDeletePost): on() hook fired on refused delete!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-          };
         }
         break;
       }
@@ -1015,12 +946,28 @@ async function runComposedHistory(
             totalHooksFired: hooks.length,
           };
         }
-        if (!liveOk && hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (movePost): on() hook fired on refused move!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-          };
+        if (expectedOk && target) {
+          const ids = order[target.tenantId];
+          const from = ids.indexOf(cmd.id);
+          ids.splice(from, 1);
+          const to =
+            cmd.position === "first"
+              ? 0
+              : cmd.position === "last"
+                ? ids.length
+                : ids.indexOf(cmd.anchorId) + 1;
+          const passed = ids.slice(Math.min(from, to), Math.max(from, to));
+          // A row already in place in the actor's view is read without a write.
+          const moved = passed.some((id) => {
+            const row = model.get(id)!;
+            return !row.deleted && allows(row, actor, undefined, "read");
+          });
+          if (moved) {
+            expectedHooks = 1;
+            if (passed.some((id) => model.get(id)!.deleted))
+              crossedTombstone.push(i);
+          }
+          ids.splice(moved ? to : from, 0, cmd.id);
         }
         break;
       }
@@ -1052,15 +999,6 @@ async function runComposedHistory(
           wroteAndRolledBackSteps.push(i);
         }
         stepOutcomes.push(rolledBack);
-        // Law 2: rolled-back transaction MUST NOT fire any `on()` hook!
-        if (hooks.length !== hooksBefore) {
-          return {
-            failure: `${dialect} step ${i} (rollbackTx): on() hook leaked after transaction rollback!`,
-            stepOutcomes,
-            totalHooksFired: hooks.length,
-            wroteAndRolledBackSteps,
-          };
-        }
         break;
       }
 
@@ -1173,6 +1111,39 @@ async function runComposedHistory(
       }
     }
 
+    if (hooks.length - hooksBefore !== expectedHooks) {
+      return {
+        failure: `${dialect} step ${i} (${cmd.kind}): expected ${expectedHooks} on() hooks, got ${hooks.length - hooksBefore}`,
+        stepOutcomes,
+        totalHooksFired: hooks.length,
+      };
+    }
+    for (const hook of hooks.slice(hooksBefore)) {
+      const [row] = hook.rows;
+      const mayReadSecret =
+        "actorIdx" in cmd &&
+        ACTORS[cmd.actorIdx]!.admin &&
+        (!("scopeIdx" in cmd) || cmd.scopeIdx === 0);
+      if (
+        !("id" in cmd) ||
+        hook.event !== (cmd.kind === "createPost" ? "create" : "update") ||
+        hook.rows.length !== 1 ||
+        !row ||
+        row.id !== cmd.id ||
+        (cmd.kind === "softDeletePost"
+          ? !(row.deletedAt instanceof Date)
+          : row.deletedAt !== null) ||
+        "secret" in row !== mayReadSecret ||
+        (mayReadSecret && row.secret !== model.get(cmd.id)?.secret)
+      ) {
+        return {
+          failure: `${dialect} step ${i} (${cmd.kind}): unexpected hook payload ${JSON.stringify(hook)}`,
+          stepOutcomes,
+          totalHooksFired: hooks.length,
+        };
+      }
+    }
+
     // Verify all 4 laws after every step
     const invariantErr = await checkVisibleRanksAndOmit(
       `step ${i} (${cmd.kind})`
@@ -1191,6 +1162,7 @@ async function runComposedHistory(
     stepOutcomes,
     totalHooksFired: hooks.length,
     wroteAndRolledBackSteps,
+    crossedTombstone,
   };
 }
 
@@ -1269,7 +1241,7 @@ oracleProperty<readonly ComposedCmd[], null>({
   id: "viborm.extensions.composed-stack-invariants",
   law: {
     statement:
-      "Under the composed stack (`permissions` + `softDelete` + `defaultOmit` + `ordering` + `cache` + `on` + multi-actor `findUnique` batching) on PGlite and SQLite3: cached === uncached per actor; no hidden, omitted, or deleted row/field leaks into reads or hooks; hooks fire strictly on durable commits; batched `findUnique` === unbatched; and soft-delete tombstones never break `ordering` (`append` / `move`).",
+      "Under the composed stack (`permissions` + `softDelete` + `defaultOmit` + `ordering` + `cache` + `on` + multi-actor `findUnique` batching) on PGlite and SQLite3: cached === uncached per actor; caller results omit secrets and tombstones, hooks include only permitted secrets and report soft deletes as tombstone updates; hooks fire strictly on durable commits; batched `findUnique` === unbatched; and soft-delete tombstones never break `ordering` (`append` / `move`).",
     authority:
       "src/permissions/, src/soft-delete/, src/ordering/, src/cache/, src/on/ & src/query-engine/find-unique-batch.ts",
     limits: "Uses MemoryCache and deterministic single-process execution.",
@@ -1395,7 +1367,11 @@ oracleProperty<readonly ComposedCmd[], null>({
         observe("reach", "concurrentMultiActorBatchIsolated");
       } else if (cmd.kind === "createPost" && cmd.tenantId === "b") {
         observe("reach", "appendPastTailTombstone");
-      } else if (cmd.kind === "movePost") {
+      } else if (
+        cmd.kind === "movePost" &&
+        pg.crossedTombstone?.includes(i) &&
+        sq.crossedTombstone?.includes(i)
+      ) {
         observe("reach", "orderingMoveAcrossTombstone");
       } else if (cmd.kind === "softDeletePost") {
         observe("reach", "softDeleteInvalidatesCacheAndHooks");

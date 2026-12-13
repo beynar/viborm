@@ -113,7 +113,8 @@ const extractRankSpec = (
 const countDistanceTerms = (entries: readonly unknown[]): number => {
   let count = 0;
   for (const entry of entries) {
-    for (const val of Object.values(entry as Record<string, unknown>)) {
+    if (!isRecord(entry)) continue;
+    for (const val of Object.values(entry)) {
       if (isRecord(val) && val._distance !== undefined) count++;
     }
   }

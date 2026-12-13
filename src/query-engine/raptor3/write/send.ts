@@ -22,7 +22,7 @@ import type {
   MemberRollback,
   SqlOperationContext,
 } from "../shared/sql-operation-context";
-import { nameOf } from "../shared/terms";
+import { isObj, nameOf } from "../shared/terms";
 
 /** What the database says of one statement. */
 export interface Sent {
@@ -43,7 +43,7 @@ export interface Statement {
    * is then run again on what the database says.
    */
   readonly believed?: "presumed" | "read";
-  /** Its question by itself, where a provider does not say which statement stopped a batch. */
+  /** Its question by itself, for a dialogue that hears the answer. */
   readonly probe?: Sql;
   /** The answer a question asked for its own sake needs. */
   readonly premise?: "exists" | "notExists";
@@ -245,7 +245,6 @@ export const prepared = (
   });
 };
 
-/** Atomic batches: the statements that go together are one batch, durable once it answers. */
 export function batches(
   operation: SqlOperationContext,
   driver: AnyDriver
@@ -278,21 +277,14 @@ export function batches(
         if (
           statements.length > 1 &&
           !driver.supportsOrderedCommittedSegments &&
-          typeof error === "object" &&
-          error &&
-          (error as { meta?: { statementIndex?: number } }).meta
-            ?.statementIndex === undefined
+          isObj(error) &&
+          !(isObj(error.meta) && error.meta.statementIndex !== undefined)
         )
           unsaid.add(error);
-        loose(error);
+        return loose(error);
       }
-      // The statement that stopped the batch is the one the provider points
-      // at. Where it points at none, what was asked for its own sake is
-      // asked again together, then each judgement; where all still hold, it
-      // is the first that judged its rows amid the batch's writes.
-      const index = (error as NestedWriteAssertionError).meta.statementIndex;
-      const stopping = statements.filter((statement) => statement.stops);
-      // The one statement that may stop the batch is the one that did.
+      const index = error.meta.statementIndex;
+      const stopping = statements.filter((s) => s.stops);
       let stopped =
         typeof index === "number"
           ? statements[index]
@@ -300,40 +292,32 @@ export function batches(
             ? stopping[0]
             : undefined;
       if (!stopped) {
-        const asked = statements.filter((statement) => statement.premise);
-        const answers =
-          asked.length > 0
-            ? await send(
-                asked.map(({ probe, model }) => ({ sql: probe!, model }))
-              )
-            : [];
+        const asked = statements.filter((s) => s.premise);
+        const answers = asked.length
+          ? await send(
+              asked.map(({ probe, model }) => ({ sql: probe!, model }))
+            )
+          : [];
         stopped = asked.find(
           ({ premise }, at) =>
             answers[at]!.rows.length > 0 !== (premise === "exists")
         );
-        for (const statement of stopped ? [] : statements) {
-          if (statement.premise || !statement.probe) continue;
-          stopped = await send([
-            { sql: statement.probe, model: statement.model },
-          ]).then(
+        for (const s of stopped ? [] : statements) {
+          if (s.premise || !s.probe) continue;
+          stopped = await send([{ sql: s.probe, model: s.model }]).then(
             () => undefined,
-            () => statement
+            () => s
           );
           if (stopped) break;
         }
       }
-      stopped ??= statements.find(
-        (statement) => statement.stops && !statement.probe
-      );
-      // Every premise holds again once asked alone: what the call believed is what it runs again on; where it believed nothing, the unit's stop is all there is to say.
-      stopped ??= statements.find(
-        (statement) => statement.stops && statement.believed
-      );
+      stopped ??=
+        stopping.find((s) => !s.probe) ?? stopping.find((s) => s.believed);
       throw stopped?.stops
         ? new Stopped(stopped)
         : new NestedWriteError(NESTED_WRITE_ASSERTION_FLOOR_MESSAGE, "", {
             code: VibORMErrorCode.NESTED_WRITE_ASSERTION_FAILED,
-            cause: error as Error,
+            cause: error,
           });
     }
   };

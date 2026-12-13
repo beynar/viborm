@@ -1870,7 +1870,11 @@ export class SqlQueries extends Queries {
     const state = counted ? undefined : scalar?.physical.state;
     const isList = Boolean(state?.array);
     const column = this.#lowerTarget(target, alias);
-    if (state?.type === "json" && !isList)
+    if (
+      state?.type === "json" &&
+      !isList &&
+      !(isCol && target.key && this.#cap.jsonTextKeys)
+    )
       return this.#lowerJsonOperation(predicate, column);
     const insensitive = Boolean(predicate.insensitive);
     const id =

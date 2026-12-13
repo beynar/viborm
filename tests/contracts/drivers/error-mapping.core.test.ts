@@ -2,7 +2,10 @@ import { getAdapterInternals } from "@adapters/adapter-internals";
 import type { DatabaseAdapter } from "@adapters/database-adapter";
 import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
 import { Driver } from "@drivers/driver";
-import { attachExecutionContext } from "@drivers/driver-error-context";
+import {
+  attachExecutionContext,
+  type DriverErrorContext,
+} from "@drivers/driver-error-context";
 import {
   normalizeDriverConnectionError,
   normalizeDriverError,
@@ -940,12 +943,31 @@ describe("normalizeDriverError fixtures", () => {
     );
     expect(mysql).toBeInstanceOf(NestedWriteAssertionError);
 
-    // SQLite: malformed JSON
-    const sqlite = normalizeDriverError(new Error("malformed JSON"), {
+    // A SQLite view or trigger can produce an arbitrary error, including
+    // another adapter's signature, without appearing in the dispatched SQL.
+    const context: DriverErrorContext = {
       driverName: "sqlite3",
+      dialect: "sqlite",
       query: assertQuery,
-    });
-    expect(sqlite).toBeInstanceOf(NestedWriteAssertionError);
+    };
+    for (const message of [
+      "malformed JSON",
+      "division by zero",
+      "Invalid JSON text",
+      `provider echoed SQL: ${assertQuery}`,
+    ]) {
+      expect(normalizeDriverError(new Error(message), context)).toBeInstanceOf(
+        QueryError
+      );
+    }
+    for (const message of [
+      "bad JSON path: '__viborm_assert__'",
+      "D1_ERROR: JSON path error near '__viborm_assert__': SQLITE_ERROR",
+    ]) {
+      expect(normalizeDriverError(new Error(message), context)).toBeInstanceOf(
+        NestedWriteAssertionError
+      );
+    }
 
     // A user query dividing by zero is NOT an assertion failure
     const userError = normalizeDriverError(

@@ -362,6 +362,9 @@ test("absolute timing budgets are asserted only in the nightly timing run", () =
   assert.deepEqual(named.toSorted(), gated);
 });
 
+const AUDIT_GROUPS = /AUDIT_GROUPS: "([^"]+)"/;
+const AUDIT_LEG = /- group: (.+)/g;
+
 test("nightly oracles run unseeded fuzz, Docker oracles, and periodic gaps off the pull-request path", () => {
   const workflow = readWorkflow("nightly-oracles.yml");
   const jobs = workflowJobs(workflow);
@@ -437,6 +440,19 @@ test("nightly oracles run unseeded fuzz, Docker oracles, and periodic gaps off t
   );
   assert(confidence.includes("actions/download-artifact@"));
   assert(confidence.includes("--gaps-root oracle-gaps-artifacts"));
+  assert(gaps.includes("touch oracle-gaps-out/audit-complete"));
+  assert(gaps.includes("if-no-files-found: error"));
+  assert(!confidence.includes("continue-on-error: true"));
+  assert(
+    confidence.includes(
+      "oracle-gaps-artifacts/oracle-gaps-$group/audit-complete"
+    )
+  );
+  assert(confidence.includes('--expect-gaps-groups "$AUDIT_GROUPS"'));
+  assert.equal(
+    confidence.match(AUDIT_GROUPS)?.[1],
+    [...gaps.matchAll(AUDIT_LEG)].map((m) => m[1]).join(",")
+  );
   assert(confidence.includes("--fail-on-unreached-state"));
   assert(confidence.includes("--fail-on-blind"));
   assert(!readWorkflow("ci.yml").includes("ORACLE_RUNS_MULTIPLIER"));

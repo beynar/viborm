@@ -334,6 +334,8 @@ jobs:
             --test-timeout 20000 \
             --hang-limit 25000 \
             "${EXTRA_ARGS[@]}"
+          test -f oracle-gaps-out/results.json
+          touch oracle-gaps-out/audit-complete
           if [ -f oracle-gaps-out/summary.md ]; then
             cat oracle-gaps-out/summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -345,7 +347,7 @@ jobs:
           name: oracle-gaps-${{ matrix.group }}
           path: oracle-gaps-out/
           retention-days: 30
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   oracle-confidence:
     name: Nightly oracle confidence report (reach × V8 × kill-rate)
@@ -384,23 +386,22 @@ jobs:
         with:
           pattern: oracle-gaps-*
           path: oracle-gaps-artifacts
-        continue-on-error: true
 
       - name: Run oracle confidence report
         env:
           GAPS_AUDIT_RESULT: ${{ needs.oracle-gaps-audit.result }}
-          GAPS_DIFF_BASE: ${{ inputs.gaps_diff_base }}
+          AUDIT_GROUPS: "cache-tx-and-hooks,ordering,permissions,permissions-compile,search-and-generated,write-store,write-verbs,arithmetic,write-transport,views-auto,query-read,migrations-core"
         run: |
           mkdir -p oracle-confidence-out
           GAPS_ARGS=()
           if [ "$GAPS_AUDIT_RESULT" != "skipped" ]; then
-            if [ -d oracle-gaps-artifacts ]; then
-              GAPS_ARGS+=(--gaps-root oracle-gaps-artifacts)
-            fi
-            GAPS_ARGS+=(--fail-on-crashed)
-            if [ -z "$GAPS_DIFF_BASE" ]; then
-              GAPS_ARGS+=(--expect-gaps-groups "cache-tx-and-hooks,ordering,permissions,permissions-compile,search-and-generated,write-store,write-verbs,arithmetic,write-transport,views-auto,query-read,migrations-core")
-            fi
+            for group in ${AUDIT_GROUPS//,/ }; do
+              test -f "oracle-gaps-artifacts/oracle-gaps-$group/audit-complete" || {
+                echo "Missing completed audit for $group" >&2
+                exit 1
+              }
+            done
+            GAPS_ARGS+=(--gaps-root oracle-gaps-artifacts --fail-on-crashed --expect-gaps-groups "$AUDIT_GROUPS")
           fi
           status=0
           pnpm test:oracles:confidence \

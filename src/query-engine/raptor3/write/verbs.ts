@@ -22,11 +22,10 @@ import {
   nameOf,
   objEntries,
   objKeys,
-  same,
   unsupported,
 } from "../shared/terms";
 import type { Question } from "./statements";
-import { type Later, type Row, type Store, text } from "./store";
+import type { Later, Row, Store } from "./store";
 
 const plainObject = (value: unknown): value is Input => {
   if (!isObj(value)) return false;
@@ -62,19 +61,6 @@ const depends = (
     `Nested '${operation}' on '${relation}' depends on '${earlier}' (${kind}).`,
     relation,
     { meta: { operation, conflictsWith: earlier } }
-  );
-};
-
-const moves = (held: unknown, written: unknown): boolean => {
-  if (written === undefined) return false;
-  if (!isObj(written)) return !same(written, held);
-  const { set, increment, decrement, multiply, divide } = written;
-  if (set !== undefined) return !same(set, held);
-  return !(
-    Number(increment ?? 0) === 0 &&
-    Number(decrement ?? 0) === 0 &&
-    Number(multiply ?? 1) === 1 &&
-    Number(divide ?? 1) === 1
   );
 };
 
@@ -119,6 +105,19 @@ export class Verbs {
     this.#operation = store.op;
     this.#schema = this.#operation.schema;
     this.#q = this.#operation.queries;
+  }
+
+  #moves(held: unknown, written: unknown): boolean {
+    if (written === undefined) return false;
+    if (!isObj(written)) return !this.#q.same(written, held);
+    const { set, increment, decrement, multiply, divide } = written;
+    if (set !== undefined) return !this.#q.same(set, held);
+    return !(
+      Number(increment ?? 0) === 0 &&
+      Number(decrement ?? 0) === 0 &&
+      Number(multiply ?? 1) === 1 &&
+      Number(divide ?? 1) === 1
+    );
   }
 
   #createNested(
@@ -418,7 +417,7 @@ export class Verbs {
         (value === null ||
           value instanceof Date ||
           typeof value !== "object") &&
-        same(plain, value)
+        this.#q.same(plain, value)
       )
         continue;
       unsupported(
@@ -554,7 +553,8 @@ export class Verbs {
       uniqueKey?.fields.every((field) => {
         const proposed = data[field];
         return (
-          proposed !== undefined && same(proposed, uniqueValues?.get(field))
+          proposed !== undefined &&
+          this.#q.same(proposed, uniqueValues?.get(field))
         );
       }) === true
     );
@@ -754,10 +754,10 @@ export class Verbs {
         )
           throw computedKey(source, edge);
       const moved = edge.pairs.filter((pair) =>
-        moves(row[pair.source], said[pair.source])
+        this.#moves(row[pair.source], said[pair.source])
       );
       for (const { source } of moved)
-        if (!moves(null, said[source]))
+        if (!this.#moves(null, said[source]))
           throw new NestedWriteError(
             `Cannot null key '${source}' during '${edge.name}'.`,
             edge.name,
@@ -801,7 +801,7 @@ export class Verbs {
           return (
             next !== undefined &&
             ((isObj(next) && !(next instanceof Date)) ||
-              moves(row[pair.source], next))
+              this.#moves(row[pair.source], next))
           );
         })
       )
@@ -1025,7 +1025,7 @@ export class Verbs {
           ? new Map(
               entries.map((entry) => {
                 const { $through: _, ...where } = entry;
-                return [text(where), entry];
+                return [this.#q.text(where), entry];
               })
             ).values()
           : entries;

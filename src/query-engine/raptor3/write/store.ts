@@ -30,7 +30,6 @@ import {
   nameOf,
   objKeys,
   pushTo,
-  same,
   scalarsOf,
 } from "../shared/terms";
 import {
@@ -116,22 +115,6 @@ class Pending {
 const UNHEARD = Symbol("unheard");
 const PASSED = Symbol("passed");
 export const SEVERAL = Symbol("several");
-
-export const text = (value: unknown): string =>
-  JSON.stringify(value, (_, each) =>
-    typeof each === "bigint" ? `${each}n` : each
-  );
-
-const keyPart = (v: unknown): unknown => {
-  if (v === null || typeof v === "boolean" || typeof v === "string") return v;
-  if (v === undefined) return ["u"];
-  if (typeof v === "number" || typeof v === "bigint") return ["n", `${v}`];
-  if (v instanceof Date) return ["d", `${v.getTime()}`];
-  if (v instanceof Uint8Array) return ["b", ...v];
-  if (isArr(v)) return ["a", v.map(keyPart)];
-  if (v instanceof Pending) return ["p", `${v}`];
-  return ["o", String(v)];
-};
 
 const pick = (row: Input, fields: Iterable<string>): Input => {
   const out: Input = {};
@@ -306,6 +289,7 @@ function decidable(schema: EngineSchema, model: AnyModel): readonly string[] {
 
 export class Store {
   readonly op: SqlOperationContext;
+  readonly #q: SqlOperationContext["queries"];
   readonly w: Writer;
   readonly wt: WriteWatch | undefined;
   readonly #schema: EngineSchema;
@@ -344,6 +328,7 @@ export class Store {
 
   constructor(operation: SqlOperationContext, transport: Transport) {
     this.op = operation;
+    this.#q = operation.queries;
     this.#schema = operation.schema;
     this.#transport = transport;
     this.w = new (operation.backend?.writer ?? Writer)(
@@ -509,7 +494,13 @@ export class Store {
         : undefined;
     const group = (q: Question) =>
       pins(q) &&
-      text([nameOf(q.model), q.through?.name, q.intent, q.writes, q.makes]);
+      this.#q.text([
+        nameOf(q.model),
+        q.through?.name,
+        q.intent,
+        q.writes,
+        q.makes,
+      ]);
     for (const [id, [q, a]] of this.#missed ?? []) {
       if (a !== afterAt || !q) continue;
       pushTo(groups, group(q) || id, [id, q]);
@@ -524,7 +515,7 @@ export class Store {
       let query: Query;
       let found: [string, Question, Input[]][] | undefined;
       const take = ([sent]: Sent[]) => {
-        const rows = this.op.queries.decodeQuery(query, sent!.rows);
+        const rows = this.#q.decodeQuery(query, sent!.rows);
         const raw = (this.#raw ??= new WeakMap());
         for (const [at, row] of rows.entries()) raw.set(row, sent!.rows[at]!);
         const before = found;
@@ -534,7 +525,9 @@ export class Store {
           asked.length === 1
             ? rows
             : rows.filter((row) =>
-                [...pins(q)!].every(([field, value]) => same(row[field], value))
+                [...pins(q)!].every(([field, value]) =>
+                  this.#q.same(row[field], value)
+                )
               ),
         ]);
         const answers = (this.#answers ??= new Map());
@@ -589,10 +582,7 @@ export class Store {
   #name(model: AnyModel, values: Input): string {
     const keys = this.#schema.keys(model);
     if (keys.length === 0) return `${nameOf(model)}#${++this.#made}`;
-    return JSON.stringify([
-      nameOf(model),
-      ...keys.map((field) => keyPart(values[field])),
-    ]);
+    return this.#q.text([nameOf(model), ...keys.map((field) => values[field])]);
   }
 
   #of({ edge, of }: NonNullable<Question["member"]>): Input {
@@ -662,7 +652,7 @@ export class Store {
     let unsure = false;
     for (const [field, value] of facts.equals) {
       if (!hasOwn(row, field) || row[field] instanceof Pending) continue;
-      const holds = this.op.queries.tld(meta.m, field, row[field], value);
+      const holds = this.#q.tld(meta.m, field, row[field], value);
       if (holds === false) return false;
       unsure ||= holds === undefined;
     }
@@ -681,7 +671,7 @@ export class Store {
           (holds instanceof Pending || held instanceof Pending)
         )
           return undefined;
-        if (!same(holds, held)) return false;
+        if (!this.#q.same(holds, held)) return false;
       }
     } else if (member) {
       const linked = this.#linked(member.edge as Junction, member.of, row);
@@ -790,7 +780,7 @@ export class Store {
       if (
         this.#about(row).m !== question.model ||
         ![...pins].every(
-          ([field, value]) => field in row && same(row[field], value)
+          ([field, value]) => field in row && this.#q.same(row[field], value)
         )
       )
         continue;
@@ -877,7 +867,7 @@ export class Store {
         if (member.of[pair.source] === undefined) return [];
     if (member && !linksReady(member)) return [];
     const afterAt = late ? this.#log.length : 0;
-    const id = text([
+    const id = this.#q.text([
       nameOf(model),
       question.where,
       question.unique,
@@ -885,7 +875,7 @@ export class Store {
         member.edge.name,
         this.#name(member.edge.source, member.of),
         member.edge.kind === "reference" && [
-          ...member.edge.pairs.map((pair) => String(member.of[pair.source])),
+          ...member.edge.pairs.map((pair) => member.of[pair.source]),
           member.edge.discriminator?.side === "source" &&
             member.of[member.edge.discriminator.field],
         ],
@@ -1044,7 +1034,7 @@ export class Store {
     const name = nameOf(m);
     const { wt } = this;
     if (!wt?.wants(name, kind)) return;
-    const q = this.op.queries;
+    const q = this.#q;
     const projection = q.prepareProjection(m, {});
     this.r(row, projection, (rows) =>
       wt.shows(name, kind, q.decodeProjection(projection.shape, rows))
@@ -1087,7 +1077,7 @@ export class Store {
           !edge.pairs.every(
             (pair) =>
               hasOwn(child, pair.target) &&
-              same(child[pair.target], before[pair.source])
+              this.#q.same(child[pair.target], before[pair.source])
           )
         )
           continue;
@@ -1133,7 +1123,7 @@ export class Store {
     const hears: string[] = [];
     const before = { ...row };
     let computed = false;
-    const q = this.op.queries;
+    const q = this.#q;
     for (const field of setKeys) {
       const value = set[field];
       const update =
@@ -1183,7 +1173,10 @@ export class Store {
     for (const field of keys)
       if (field in set) {
         keyMoved = true;
-        if (row[field] instanceof Pending || !same(row[field], before[field]))
+        if (
+          row[field] instanceof Pending ||
+          !this.#q.same(row[field], before[field])
+        )
           keyChanged = true;
       }
     if (keyChanged) meta.s ??= before;
@@ -1266,7 +1259,7 @@ export class Store {
   a(question: Question, set?: Input, projection?: PreparedProjection): Later {
     const { model, member } = question;
     if (member) linksReady(member);
-    const q = this.op.queries;
+    const q = this.#q;
     const name = nameOf(model);
     const kind = set ? "update" : "delete";
     const watched =
@@ -1384,7 +1377,7 @@ export class Store {
     projection: PreparedProjection
   ): Later | undefined {
     const { model } = question;
-    const q = this.op.queries;
+    const q = this.#q;
     const { capabilities } = this.w.adapter;
     const selector = this.w.selector(question);
     const pins = selector.uniqueValues;
@@ -1463,7 +1456,7 @@ export class Store {
         a !== undefined &&
         b !== undefined &&
         !(a instanceof Pending || b instanceof Pending) &&
-        !same(a, b)
+        !this.#q.same(a, b)
       )
         throw new NestedWriteError(
           `Cannot link '${edge.name}': rows disagree on '${pair.junctionField}'.`,
@@ -1774,7 +1767,7 @@ export class Store {
       place?: number,
       held = holds || q.intent === "join"
     ) => {
-      const group = text([
+      const group = this.#q.text([
         believed,
         nameOf(q.model),
         q.member ? ownId : q.through?.name,
@@ -2025,9 +2018,9 @@ export class Store {
       if (made(answer.q, at))
         later.push([
           at,
-          () => ask(answer.q, text(where), "read", key, at, held),
+          () => ask(answer.q, this.#q.text(where), "read", key, at, held),
         ]);
-      else ask(answer.q, text(where), "read", key, undefined, held);
+      else ask(answer.q, this.#q.text(where), "read", key, undefined, held);
     }
     const settled = (row: Row): Input => {
       const computes = about(row).b;
