@@ -1,7 +1,7 @@
 import { createClient } from "@client/client";
 import { s } from "@schema";
 import { sql } from "@sql";
-import { VibORMErrorCode } from "@src/errors";
+import { MigrationError, VibORMErrorCode } from "@src/errors";
 // biome-ignore lint/performance/noNamespaceImport: vi.spyOn needs the module object
 import * as applyModule from "@src/migrations/apply-v1";
 import { applyV1 } from "@src/migrations/apply-v1";
@@ -11,6 +11,7 @@ import {
 } from "@src/migrations/canonical-json";
 import { createMigrationClient } from "@src/migrations/client";
 import {
+  attemptEvents,
   createControlTableSQL,
   markerFromPath,
   unfinishedAttempts,
@@ -31,6 +32,7 @@ import {
   encodeStateManifest,
   encodeTransitionHash,
   eventIdFor,
+  parseLedgerEvent,
 } from "@src/migrations/v1-parse";
 import type {
   LedgerEventV1,
@@ -547,6 +549,18 @@ function opaqueDispatchAt(
   };
 }
 
+function rootAttempt(root: Awaited<ReturnType<typeof publishRoot>>) {
+  return attemptEvents({
+    estateHash: root.estateHash,
+    snapshotHash: root.snapshotHash,
+    sqlHash: root.sqlHash,
+    fromState: null,
+    toState: root.stateId,
+    transitionHash: root.transitionHash,
+    direction: "forward",
+  });
+}
+
 function startedEvent(toState: string, estateHash: string): LedgerEventV1 {
   const event = {
     format: "1" as const,
@@ -677,6 +691,34 @@ describe("migration v1 resolve and reset shapes", () => {
     >();
   });
 
+  test.each<ResolveV1Options["outcome"]>([
+    "complete",
+    "rolled-back",
+    "retry",
+  ])("resolve %s closes the original attempt with its transition and SQL hashes", async (outcome) => {
+    const published = await publishRoot();
+    const started = rootAttempt(published).event("started", "none");
+    const driver = sqliteEstateDriver();
+    driver.respond = controlRespond({ ledger: [started] });
+    await resolveV1(clientFor(driver), published.storage, { outcome });
+    const writes = driver.parameters.filter(
+      (params) => params[2] === "resolved"
+    );
+    expect(writes).toHaveLength(1);
+    const payload = writes[0]?.[3];
+    if (typeof payload !== "string") throw new Error("Missing ledger payload");
+    const event: unknown = JSON.parse(payload);
+    expect(event).toMatchObject({
+      kind: "resolved",
+      direction: "resolve",
+      attemptId: started.attemptId,
+      transitionHash: published.transitionHash,
+      sqlHash: published.sqlHash,
+      toState: outcome === "rolled-back" ? null : published.stateId,
+    });
+    expect(unfinishedAttempts([started, parseLedgerEvent(event)])).toEqual([]);
+  });
+
   test("resolve completes a generated structural opaque step from a fingerprint", async () => {
     const storage = new MemoryEstateStorage();
     const estate = encodeEstateDescriptor({ dialect: "sqlite" });
@@ -717,6 +759,42 @@ describe("migration v1 resolve and reset shapes", () => {
     expect(
       await resolveV1(clientFor(driver), storage, { outcome: "complete" })
     ).toEqual({ outcome: "complete" });
+  });
+
+  test("resolve attributes a refused rollback to the opaque operation and dispatch", async () => {
+    const published = await publishRoot({ opaque: true });
+    const attempt = rootAttempt(published);
+    const step = {
+      operationId: "manual:forward:0",
+      dispatchId: published.dispatch!.dispatchId,
+    };
+    const announced = attempt.event("step-confirmed", "none", step);
+    for (const committed of [false, true]) {
+      const ledger = [attempt.event("started", "none"), announced];
+      if (committed)
+        ledger.push(attempt.event("step-confirmed", "committed", step));
+      const driver = sqliteEstateDriver();
+      driver.respond = controlRespond({ ledger });
+      const resolution = resolveV1(clientFor(driver), published.storage, {
+        outcome: "rolled-back",
+      });
+      await expect(resolution).rejects.toBeInstanceOf(MigrationError);
+      await expect(resolution).rejects.toMatchObject({
+        code: committed
+          ? VibORMErrorCode.MIGRATION_PARTIAL_EFFECT
+          : VibORMErrorCode.MIGRATION_AMBIGUOUS_COMMIT,
+        meta: {
+          ...step,
+          toState: published.stateId,
+          lastConfirmedStep: step.dispatchId,
+          effectState: committed ? "committed" : "may-have-committed",
+          partial: true,
+        },
+      });
+      expect(
+        driver.statements.some((sql) => sql.startsWith("INSERT INTO"))
+      ).toBe(false);
+    }
   });
 
   test("resolve refuses opaque data without the required state checks", async () => {

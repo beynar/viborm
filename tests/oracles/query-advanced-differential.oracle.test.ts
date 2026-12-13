@@ -1,3 +1,4 @@
+import { PostgresAdapter } from "@adapters/databases/postgres/postgres-adapter";
 import {
   createClient,
   type VibORMClient,
@@ -6,9 +7,26 @@ import {
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import { pushV1 as push } from "@migrations/push-v1";
+import {
+  callerText,
+  memberRead,
+  relations,
+} from "@query-engine/raptor3/shared/query";
 import { DbNull, s } from "@schema";
-import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
+import { sql } from "@sql";
+import {
+  differs,
+  type Observation,
+  oracleProperty,
+  pass,
+  violation,
+} from "@tanstack/oracles";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
+import {
+  createModelRegistry,
+  TestQueryEngine,
+} from "@tests/fixtures/query-engine";
+import { createSchemaRegistry } from "@validation";
 import fc from "fast-check";
 
 /**
@@ -113,6 +131,236 @@ async function ensureAggEnv(): Promise<PairEnv> {
   }
   return aggEnvPromise;
 }
+
+// One department source, one entry source and three reads of its matching
+// key set cost five FROM items. Joining the set saves one relation.
+const relationPlans = {
+  qualified: 1,
+  "self-join": 2,
+  shared: 3,
+  "exact-fit": "three reads",
+  "one-over": "joined",
+};
+oracleProperty<keyof typeof relationPlans, string | number>({
+  id: "viborm.query.relation-budget",
+  law: {
+    statement:
+      "Each FROM item consumes one relation, including a shared member's own source and each use. A shared key set stays in place at the limit and is joined when one relation over. Column references and caller-supplied SQL consume none of the engine's budget.",
+    authority:
+      "src/query-engine/raptor3/AGENTS.md — relationsPerStatement and Neki",
+    limits:
+      "Quoted aliases and one shared member. A compiled PGlite read crosses a synthetic four/five relation threshold. No hosted provider or runtime speed claim.",
+  },
+  owns: [
+    "src/query-engine/raptor3/shared/query.ts",
+    "src/query-engine/raptor3/shared/sql-queries.ts",
+  ],
+  histories: {
+    enumerated: ["exact-fit", "one-over", "qualified", "self-join", "shared"],
+    states: ["exact-fit", "one-over", "qualified", "self-join", "shared"],
+  },
+  label: (shape) => shape,
+  model: (shape) => relationPlans[shape],
+  driver: (shape, observe) => {
+    if (shape === "exact-fit" || shape === "one-over") {
+      const engine = new TestQueryEngine(
+        new PGliteDriver({
+          client: getPglite(),
+          relationsPerStatement: shape === "exact-fit" ? 5 : 4,
+        }),
+        createModelRegistry(advSchema, createSchemaRegistry(advSchema))
+      );
+      const statement = engine
+        .build(dept, "findMany", {
+          where: {
+            OR: ["A", "B", "C"].map((name) => ({
+              name,
+              entries: { some: { active: true } },
+            })),
+          },
+          select: { id: true },
+        })
+        .toStatement();
+      observe(
+        "plan",
+        statement.includes('CROSS JOIN "__shared_')
+          ? "joined"
+          : statement.split('FROM "__shared_').length === 4
+            ? "three reads"
+            : "other"
+      );
+      return;
+    }
+    const adapter = new PostgresAdapter();
+    const statement =
+      shape === "qualified"
+        ? sql`SELECT "q19"."id", "q19"."name" FROM employee "q19" WHERE "q19"."name" = ${callerText(sql`'"q777"'`)}`
+        : shape === "self-join"
+          ? sql`SELECT \`q0\`.id FROM employee \`q0\` JOIN employee \`q12\` ON \`q0\`.manager = \`q12\`.id`
+          : sql`WITH staff AS (SELECT "q0".id FROM employee "q0") SELECT * FROM ${memberRead(adapter, "staff")} UNION ALL SELECT * FROM ${memberRead(adapter, "staff")}`;
+    observe("cost", relations(statement));
+  },
+  check: (_, trace, expected) =>
+    differs(
+      typeof expected === "number" ? "cost" : "plan",
+      "FROM item budget",
+      trace[0]?.value,
+      expected
+    ) ?? pass,
+  reached: (shape, trace, expected) =>
+    trace[0]?.value === expected ? [shape] : [],
+  calibrations: [
+    {
+      name: "joins prematurely at the exact limit",
+      law: "FROM item budget",
+      history: { enumerated: "exact-fit" },
+      corrupt: (trace) => trace.map((o) => ({ ...o, value: "joined" })),
+    },
+    {
+      name: "charges the extra qualified references",
+      law: "FROM item budget",
+      history: { enumerated: "qualified" },
+      corrupt: (trace) => trace.map((o) => ({ ...o, value: 4 })),
+    },
+  ],
+});
+
+const uuidMin = "usr-00234567-89ab-4def-8123-456789abcdef";
+const uuidMax = "usr-f1234567-89ab-4def-8123-456789abcdef";
+const uuidColumn = '(?:"[^"]+"\\.)?"ref"';
+const uuidOperands = new RegExp(
+  `\\b(MIN|MAX)\\(\\s*(?:CAST\\(\\s*${uuidColumn}\\s+AS\\s+TEXT\\s*\\)|${uuidColumn}(?:::[a-z0-9_]+)?|CASE\\s+WHEN\\s+${uuidColumn}\\s+IS\\s+NULL\\s+THEN\\s+NULL\\s+ELSE\\s+LOWER\\(\\s*HEX\\(\\s*${uuidColumn}\\s*\\)\\s*\\)\\s+END)\\s*\\)`,
+  "gi"
+);
+const uuidSchema = {
+  sample: s.model({ id: s.int().id(), ref: s.string().uuid("usr").nullable() }),
+};
+
+function extremaDifference(
+  trace: readonly Observation[],
+  expected: readonly string[]
+) {
+  return (
+    differs(
+      "operands",
+      "identifier aggregate reads only the column",
+      trace.find((o) => o.checkpoint === "operands")?.value,
+      ["MAX", "MIN"]
+    ) ??
+    differs(
+      "extrema",
+      "UUID text order",
+      trace.find((o) => o.checkpoint === "extrema")?.value,
+      expected
+    )
+  );
+}
+
+oracleProperty<"postgres" | "sqlite", readonly string[]>({
+  id: "viborm.query.uuid-extrema",
+  law: {
+    statement:
+      "MIN and MAX aggregate the identifier column with no external operands. They ignore nulls and preserve the canonical UUID prefix and byte order.",
+    authority: "src/query-engine/raptor3/AGENTS.md — identifier storage",
+    limits:
+      "One nullable prefixed UUID, native on PostgreSQL and compact bytes on SQLite. Checks a prepared aggregate and executes it through the public client.",
+  },
+  owns: [
+    "src/query-engine/raptor3/shared/identifier.ts",
+    "src/query-engine/raptor3/shared/sql-queries.ts",
+  ],
+  histories: {
+    enumerated: ["postgres", "sqlite"],
+    states: ["postgres", "sqlite"],
+  },
+  label: (dialect) => dialect,
+  model: () => [uuidMin, uuidMax],
+  driver: async (dialect, observe) => {
+    const makePostgres = async () => {
+      const pg = getPglite();
+      const namespace = `qadv_uuid_${++nsSeq}`;
+      await pg.exec(`CREATE SCHEMA "${namespace}"`);
+      return new PGliteDriver({ client: pg, namespace });
+    };
+    const driver =
+      dialect === "postgres" ? await makePostgres() : new SQLite3Driver();
+    const client = createClient({ schema: uuidSchema, driver });
+    try {
+      const registry = createModelRegistry(
+        uuidSchema,
+        createSchemaRegistry(uuidSchema)
+      );
+      const engine = new TestQueryEngine(driver, registry);
+      const args = {
+        _min: { ref: true },
+        _max: { ref: true },
+      } satisfies Parameters<typeof client.sample.aggregate>[0];
+      const statement = engine.build(uuidSchema.sample, "aggregate", args);
+      // Carrier keys may themselves be parameters. Check just the operand
+      // of each aggregate before sending the prepared shape to a provider.
+      const operands = Array.from(
+        statement.toStatement().matchAll(uuidOperands),
+        (match) => match[1]?.toUpperCase()
+      ).sort();
+      observe("operands", operands);
+      if (operands.length !== 2) return;
+      await push(client);
+      await client.sample.createMany({
+        data: [
+          { id: 1, ref: uuidMax },
+          { id: 2, ref: null },
+          { id: 3, ref: uuidMin },
+        ],
+      });
+      const result = await client.sample.aggregate(args);
+      observe("extrema", [result._min.ref, result._max.ref]);
+    } finally {
+      if (dialect === "sqlite") await client.$disconnect();
+    }
+  },
+  check: (_, trace, expected) => extremaDifference(trace, expected) ?? pass,
+  reached: (shape, trace, expected) =>
+    extremaDifference(trace, expected) ? [] : [shape],
+  calibrations: [
+    {
+      name: "binds constants in place of both column operands",
+      law: "identifier aggregate reads only the column",
+      history: { enumerated: "postgres" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "operands" ? { ...o, value: [] } : o
+        ),
+    },
+    {
+      name: "mixes a bound parameter into an aggregate operand",
+      law: "identifier aggregate reads only the column",
+      history: { enumerated: "postgres" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "operands"
+            ? {
+                ...o,
+                value: Array.from(
+                  'SELECT MIN(COALESCE("t0"."ref", $1)), MAX("t0"."ref") FROM "sample"'.matchAll(
+                    uuidOperands
+                  ),
+                  (match) => match[1]?.toUpperCase()
+                ).sort(),
+              }
+            : o
+        ),
+    },
+    {
+      name: "loses the lower bound",
+      law: "UUID text order",
+      history: { enumerated: "sqlite" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "extrema" ? { ...o, value: [null, uuidMax] } : o
+        ),
+    },
+  ],
+});
 
 // =============================================================================
 // 1. Aggregate & GroupBy Differential Oracle
@@ -540,11 +788,11 @@ oracleProperty<AggHistory, unknown>({
   id: "viborm.query.aggregate-and-groupby-differential",
   law: {
     statement:
-      "For any dataset containing NULLs, negatives, zeros, fixed-scale Decimal(12,2), dates, and Unicode strings, `aggregate` and `groupBy` (with `where`, `having`, `orderBy`, `take`/`skip`, and NULL group keys) return identical results on PGlite, SQLite3, and the pure JS reference model.",
+      "On the generated PGlite and SQLite3 datasets, aggregate and groupBy results match the reference model for the selected filters, grouping, ordering and pagination, including null groups, exact Decimal(12,2) sums and numeric averages rounded to six decimal places.",
     authority:
-      "src/query-engine/raptor3/shared/query.ts & src/query-engine/result/groupby-fields.ts — cross-dialect aggregate/groupBy parity",
+      "docs/content/docs/client/(read)/aggregate.mdx — Functions; docs/content/docs/client/(read)/group-by.mdx — With filtering, Options; src/query-engine/AGENTS.md — Fixed-decimal semantics",
     limits:
-      "IEEE-754 floating-point `_avg` is compared rounded to 6 decimal places; `_count`, `_sum`, `_min`, `_max`, and fixed-scale `Decimal(12,2)` are compared strictly.",
+      "Cross-provider equality is limited to the generated ranges and sort keys. IEEE-754 floating-point `_avg` is compared rounded to 6 decimal places; `_count`, `_sum`, `_min`, `_max`, and fixed-scale `Decimal(12,2)` are compared strictly.",
   },
   owns: [
     "src/query-engine/raptor3/shared/sql-queries.ts",
@@ -1424,9 +1672,9 @@ oracleProperty<AdvancedQuerySpec, unknown>({
     statement:
       "Forward and backward cursor pagination (with nullable sort keys and nulls first/last), `distinct` windows (including `skip` without `take`), 3-level relational quantifiers (`some`/`every`/`none`/`is`/`isNot`), and JSON path/string/array filters return identical results on PGlite, SQLite3, and the pure JS reference model.",
     authority:
-      "src/query-engine/raptor3/shared/query.ts & src/query-engine/raptor3/shared/terms.ts — cross-dialect cursor, distinct, relational, and JSON filter parity",
+      "docs/content/docs/client/pagination.mdx — Cursor queries are deterministic, Bi-directional Cursor, distinct; docs/content/docs/client/filtering/relations-to-many.mdx — some, every, none; docs/content/docs/client/filtering/relations-to-one.mdx — is, isNot; docs/content/docs/client/filtering/json.mdx — Path Queries, String Operations, Array Operations",
     limits:
-      "Sampled mutation testing (`--sample 15`) applies to the large Raptor 3 `query.ts`/`terms.ts` modules to stay within credential-free budget.",
+      "Provider parity covers the generated JSON paths and values. The public distinct examples leave the choice among tied representatives unspecified.",
   },
   owns: [
     "src/query-engine/raptor3/shared/sql-queries.ts",
@@ -1888,7 +2136,7 @@ oracleProperty<NestedPageSpec, NestedPageResult>({
     statement:
       "Per-parent nested `take` (positive and negative), `skip`, `cursor`, and `distinct` over tied nullable sort keys produce identical per-parent child slices on PGlite, SQLite3, and the pure JS reference model.",
     authority:
-      "src/query-engine/raptor3/shared/sql-queries.ts & src/query-engine/raptor3/shared/query.ts — per-parent relation windowing",
+      "docs/content/docs/client/pagination.mdx — Cursor queries are deterministic, Bi-directional Cursor; docs/architecture/prisma-parity-v2-plan.md — W3 — Read surface",
     limits:
       "Uses `dept -> entries` fixture with tied `qty`, `category`, and NULL sort keys.",
   },
@@ -3043,7 +3291,7 @@ oracleProperty<RichRelSpec, unknown>({
     statement:
       "Reads over composite PKs (with hostile delimiter keys), explicit `through` junctions, self-relations, implicit M2M, polymorphic `toOne`, and polymorphic `toMany` (including quantifiers, `_count`, variant envelopes, and compound cursors) agree identically across PGlite, SQLite3, and the pure JS reference model.",
     authority:
-      "src/query-engine/raptor3/shared/sql-queries.ts & src/query-engine/raptor3/shared/query.ts",
+      "docs/content/docs/schema/relations/polymorphic.mdx — Read the direct relation, Read a collection slot; docs/content/docs/schema/relations/many-to-many.mdx — Querying Many-to-Many, Self-Referential Many-to-Many; docs/content/docs/client/pagination.mdx — Cursor queries are deterministic",
     limits:
       "Read-only differential over a seeded rich-topology dataset (no concurrent writes).",
   },

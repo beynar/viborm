@@ -1,4 +1,5 @@
 import { VibORMErrorCode } from "@src/errors";
+import { mysqlMigrationDriver } from "@src/migrations/drivers/mysql";
 import { postgresMigrationDriver } from "@src/migrations/drivers/postgres";
 import {
   applyForceEnumResolutions,
@@ -405,6 +406,77 @@ function roleRemoval(): DiffOperation {
 }
 
 describe("enum value removal planning", () => {
+  test("a reorder or a replacement rebuilds after dependent drops, while an addition stays early", () => {
+    const drop: DiffOperation = {
+      type: "dropTable",
+      tableName: "retired_accounts",
+    };
+    const addition: DiffOperation = {
+      type: "alterEnum",
+      enumName: "Mood",
+      addValues: ["HAPPY"],
+      newValues: ["NEUTRAL", "HAPPY"],
+    };
+    const reorder: DiffOperation = {
+      type: "alterEnum",
+      enumName: "Role",
+      newValues: ["ADMIN", "USER"],
+    };
+    const replacement: DiffOperation = {
+      type: "alterEnum",
+      enumName: "Status",
+      removeValues: ["DRAFT"],
+      addValues: ["PENDING"],
+      newValues: ["ACTIVE", "PENDING"],
+    };
+    expect(sortOperations([reorder, replacement, drop, addition])).toEqual([
+      addition,
+      drop,
+      reorder,
+      replacement,
+    ]);
+  });
+
+  test("MySQL keeps SQL NULL and surviving enum labels, and drops removed and unproved defaults", () => {
+    const columns = [
+      { name: "absent", default: "NULL" },
+      { name: "literal", default: "'NULL'" },
+      { name: "removed", default: "'retired'" },
+      { name: "computed", default: "(LOWER('ACTIVE'))" },
+    ].map((column) => ({
+      ...column,
+      type: "ENUM('active', 'NULL', 'retired')",
+      nullable: true,
+    }));
+    const accounts = {
+      name: "accounts",
+      columns,
+      indexes: [],
+      foreignKeys: [],
+      uniqueConstraints: [],
+    };
+    const statements = mysqlMigrationDriver.compileStatements(
+      {
+        type: "alterEnum",
+        enumName: "Status",
+        addValues: ["pending"],
+        removeValues: ["retired"],
+        newValues: ["active", "NULL", "pending"],
+        dependentColumns: columns.map(({ name }) => ({
+          tableName: accounts.name,
+          columnName: name,
+        })),
+      },
+      ddlContext("artifact", { currentSchema: { tables: [accounts] } })
+    );
+    expect(statements).toEqual([
+      "ALTER TABLE `accounts` MODIFY COLUMN `absent` ENUM('active', 'NULL', 'pending') DEFAULT NULL",
+      "ALTER TABLE `accounts` MODIFY COLUMN `literal` ENUM('active', 'NULL', 'pending') DEFAULT 'NULL'",
+      "ALTER TABLE `accounts` MODIFY COLUMN `removed` ENUM('active', 'NULL', 'pending')",
+      "ALTER TABLE `accounts` MODIFY COLUMN `computed` ENUM('active', 'NULL', 'pending')",
+    ]);
+  });
+
   test("detects only unresolved values for every dependent column", () => {
     const operations: DiffOperation[] = [
       { type: "dropTable", tableName: "obsolete" },

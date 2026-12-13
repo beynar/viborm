@@ -17,15 +17,16 @@ import { Decimal } from "@src/index";
 import { type OnEvent, on } from "@src/on";
 import { softDelete } from "@src/soft-delete";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
+import { BatchOnlyPGliteDriver } from "@tests/fixtures/drivers/pglite";
 import {
   CONSTRUCTED_NESTED_TX_TREES,
   execNestedTxSteps,
   FIXED_NESTED_TX_TREES,
-  type LedgerTxHandle,
   modelNestedTxTree,
   type NestedTxHistory,
+  type NestedTxState,
   nestedTxHistoryArb,
-  reachNestedTxTree,
+  observeNestedTx,
 } from "@tests/fixtures/nested-tx-tree";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import { afterAll, beforeAll } from "vitest";
@@ -161,6 +162,7 @@ interface OnTxObserved {
     readonly model: string;
   }[];
   readonly rootThrew: boolean;
+  readonly events: readonly NestedTxState[];
 }
 
 oracleProperty<NestedTxHistory, OnTxObserved>({
@@ -168,8 +170,7 @@ oracleProperty<NestedTxHistory, OnTxObserved>({
   law: {
     statement:
       "viborm/on hooks fire strictly after durable root commit with exact committed rows, firing zero times for rolled-back root transactions or rolled-back inner savepoints across SQLite3 and PGlite.",
-    authority:
-      "src/on/index.ts — after-commit durability and savepoint rollback contract",
+    authority: "docs/content/docs/extensions/on.mdx — When a hook runs",
     limits:
       "In-process providers only (SQLite3, PGlite); network `may-have-committed` outcomes are outside credential-free scope.",
   },
@@ -209,21 +210,6 @@ oracleProperty<NestedTxHistory, OnTxObserved>({
       },
     ],
   },
-  reached: (history, trace) => {
-    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
-      | OnTxObserved
-      | undefined;
-    return reachNestedTxTree(
-      history,
-      pg
-        ? {
-            rows: pg.rows,
-            settledCount: pg.hooks.length,
-            rootThrew: pg.rootThrew,
-          }
-        : undefined
-    );
-  },
   model: (history) => {
     const snap = modelNestedTxTree(history);
     return {
@@ -237,6 +223,7 @@ oracleProperty<NestedTxHistory, OnTxObserved>({
         model: "ledger",
       })),
       rootThrew: snap.rootThrew,
+      events: snap.events,
     };
   },
   driver: async (history, observe) => {
@@ -278,19 +265,14 @@ oracleProperty<NestedTxHistory, OnTxObserved>({
           })
         );
 
-        const reads: (number | null)[] = [];
-        let rootThrew = false;
-        try {
-          await db.$transaction(async (tx) => {
-            await execNestedTxSteps(
-              tx as unknown as LedgerTxHandle,
-              history.steps,
-              reads
-            );
-          });
-        } catch {
-          rootThrew = !history.rootCaught;
-        }
+        const outcome = await observeNestedTx(
+          history,
+          (reads, events) =>
+            db.$transaction(async (tx) => {
+              await execNestedTxSteps(tx, history.steps, reads, events);
+            }),
+          hooks
+        );
 
         const finalRows = await base.ledger.findMany({
           orderBy: { id: "asc" },
@@ -298,11 +280,13 @@ oracleProperty<NestedTxHistory, OnTxObserved>({
         const rows: Record<string, number> = {};
         for (const r of finalRows) rows[r.id] = r.amount;
 
+        if (dialect === "pglite") {
+          for (const event of outcome.events) observe("reach", event);
+        }
         observe(dialect, {
           rows,
-          reads,
           hooks,
-          rootThrew,
+          ...outcome,
         } satisfies OnTxObserved);
       }
     } catch (error) {
@@ -373,6 +357,7 @@ oracleProperty<NestedTxHistory, OnTxObserved>({
 // =============================================================================
 
 type OnFeatureCase =
+  | "array-hooks-retain-both-row-images"
   | "all-write-operations-softdelete-and-unhooked-skip"
   | "nested-writes-transitive-junction-polymorphic-and-grouping"
   | "detached-copy-isolation-and-multiple-on-extensions"
@@ -381,6 +366,7 @@ type OnFeatureCase =
   | "config-refusals-and-empty-on";
 
 const ON_FEATURE_CASES: readonly OnFeatureCase[] = [
+  "array-hooks-retain-both-row-images",
   "all-write-operations-softdelete-and-unhooked-skip",
   "nested-writes-transitive-junction-polymorphic-and-grouping",
   "detached-copy-isolation-and-multiple-on-extensions",
@@ -391,6 +377,23 @@ const ON_FEATURE_CASES: readonly OnFeatureCase[] = [
 
 function expectedOnFeature(kind: OnFeatureCase): unknown {
   switch (kind) {
+    case "array-hooks-retain-both-row-images":
+      return {
+        events: [
+          {
+            kind: "create",
+            certainty: "committed",
+            rows: [{ id: "entry", amount: 1 }],
+          },
+          {
+            kind: "update",
+            certainty: "committed",
+            rows: [{ id: "entry", amount: 2 }],
+          },
+        ],
+        results: [{ id: "entry" }, { id: "entry" }],
+        stored: [{ id: "entry", amount: 2 }],
+      };
     case "all-write-operations-softdelete-and-unhooked-skip":
       return {
         events: [
@@ -478,8 +481,9 @@ oracleProperty<OnFeatureCase, unknown>({
   id: "viborm.on.features-and-contracts",
   law: {
     statement:
-      "viborm/on captures exact rows across all direct/nested/soft-delete writes while skipping unhooked models, detaches mutable payloads between caller and multiple on() extensions, contains all hook/onError failures without undoing committed writes, composes with cache without stale reads inside hooks, and refuses invalid configurations at initialization.",
-    authority: "src/on/index.ts — write hooks contract",
+      "viborm/on captures exact rows across array, direct, nested and soft-delete writes while skipping unhooked models, detaches mutable payloads between caller and multiple on() extensions, contains all hook/onError failures without undoing committed writes, composes with cache without stale reads inside hooks, and refuses invalid configurations at initialization.",
+    authority:
+      "docs/content/docs/extensions/on.mdx — What a hook receives and Which hook a write calls",
     limits:
       "Classified equivalent/optimization/out-of-scope mutants in src/on/index.ts (141/157 killed, 0 crashed, 0 setup-error, 0 nondeterministic): L208-212 early-return skip (`M38/M43/M47`: allocation optimization avoiding `detached(c.args)`/`watch`/`settled` when `watch.wants` already returns false); L233 `each.nested && ...` -> `||` (`M57`: only differs on self-referential nested write of the exact same model and kind as the root call); L290-291/L311 `reached` WeakMap memoization (`M91/M93/M95/M107`: pure performance cache); L306-308 `junction?.model` walk (`M102/M104`: M:N junctions do not emit delegate watch events directly and `$through` is refused when observed); L338 `refuse()` `meta: { extension: NAME }` (`M140/M141`: redacted by default sanitizeErrorMetadata); L344 `AFTER['may-have-committed']` (`M143`: network uncertainty outside in-process providers); L353 `cause` in `new QueryError(...)` (`M145`: immediately overwritten by L364 `Object.defineProperty`); L366-367 omitting `configurable`/`writable` (`M153/M155`: equivalent because Error.cause already has `{ configurable: true, writable: true }`).",
   },
@@ -557,6 +561,61 @@ oracleProperty<OnFeatureCase, unknown>({
         await base.author.deleteMany();
         await base.ledger.deleteMany();
         await base.unhooked.deleteMany();
+
+        if (kind === "array-hooks-retain-both-row-images") {
+          // A native batch can confirm the commit before it returns parsed
+          // rows. The hook still needs each write's own full row in order.
+          // SQLite exercises the sibling sequential transaction path.
+          const batch =
+            dialect === "pglite"
+              ? new BatchOnlyPGliteDriver({ client: pgliteInstance })
+              : undefined;
+          try {
+            const writer: OnClient = batch
+              ? createClient({ schema: onSchema, driver: batch })
+              : base;
+            const events: unknown[] = [];
+            const db = writer.$extends(
+              on({
+                ledger: {
+                  create: (rows, event) => {
+                    events.push({
+                      kind: "create",
+                      certainty: event.certainty,
+                      rows,
+                    });
+                  },
+                  update: (rows, event) => {
+                    events.push({
+                      kind: "update",
+                      certainty: event.certainty,
+                      rows,
+                    });
+                  },
+                },
+              })
+            );
+            const results = await db.$transaction([
+              db.ledger.create({
+                data: { id: "entry", amount: 1 },
+                select: { id: true },
+              }),
+              db.ledger.update({
+                where: { id: "entry" },
+                data: { amount: 2 },
+                select: { id: true },
+              }),
+            ]);
+            observe(dialect, {
+              events,
+              results,
+              stored: await base.ledger.findMany(),
+            });
+          } finally {
+            await batch?.disconnect();
+          }
+          continue;
+        }
 
         if (kind === "all-write-operations-softdelete-and-unhooked-skip") {
           const events: string[] = [];
@@ -1154,7 +1213,14 @@ oracleProperty<OnFeatureCase, unknown>({
               doesNotExist: { create: () => undefined },
             } as never)
           );
-        } catch {
+        } catch (error) {
+          if (
+            !(
+              error instanceof ClientInitializationError &&
+              error.message.includes("doesNotExist")
+            )
+          )
+            throw error;
           unknownModelRefused = true;
         }
         const emptyDb = base.$extends(on({}));
@@ -1206,6 +1272,17 @@ oracleProperty<OnFeatureCase, unknown>({
     return pass;
   },
   calibrations: [
+    {
+      name: "rejects missing native batch hooks despite committed data",
+      law: "pglite viborm/on features match contract",
+      history: { enumerated: "array-hooks-retain-both-row-images" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "pglite" && o.value && typeof o.value === "object"
+            ? { ...o, value: { ...o.value, events: [] } }
+            : o
+        ),
+    },
     {
       name: "rejects failing the committed write when a hook throws",
       law: "sqlite3 viborm/on features match contract",

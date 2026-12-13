@@ -1319,31 +1319,36 @@ async function runSchemaRoundtripOnPair(
   };
 }
 
-interface LegacyIntrospectReport {
-  readonly pgSkippedNoPk: boolean;
-  readonly pgHasWarningsOrSkippedCheck: boolean;
-  readonly pgParsedAndReadRows: readonly { id: number; label: string }[];
-  readonly pgLightParsed: boolean;
-  readonly mysqlSkippedNoPk: boolean;
-  readonly mysqlHasWarningsOrSkippedCheck: boolean;
-  readonly mysqlParsedAndReadRows: readonly { id: number; label: string }[];
-  readonly mysqlLightParsed: boolean;
+function legacyHazards(full: Awaited<ReturnType<typeof introspectSchema>>) {
+  const relevant = full.warnings.filter(
+    (w) => w.table === "legacy_orders" && w.kind === "unstated"
+  );
+  return {
+    skippedNoPk: full.skipped.some(
+      (o) => o.kind === "table" && o.name === "legacy_no_pk"
+    ),
+    trigger: relevant.some((w) => w.message.toLowerCase().includes("trigger")),
+    collation: relevant.some(
+      (w) =>
+        w.message.toLowerCase().includes("collation") &&
+        w.message.includes("label")
+    ),
+  };
 }
 
-const EXPECTED_LEGACY_REPORT: LegacyIntrospectReport = {
-  pgSkippedNoPk: true,
-  pgHasWarningsOrSkippedCheck: true,
-  pgParsedAndReadRows: [
-    { id: 1, label: "legacy-a" },
-    { id: 2, label: "Éclair" },
-  ],
+const legacyRows = [
+  { id: 1, label: "legacy-a" },
+  { id: 2, label: "Éclair" },
+];
+const expectedHazards = { skippedNoPk: true, trigger: true, collation: true };
+const EXPECTED_LEGACY_REPORT = {
+  pgHazards: expectedHazards,
+  pgCheck: true,
+  pgPartialIndex: true,
+  pgParsedAndReadRows: legacyRows,
   pgLightParsed: true,
-  mysqlSkippedNoPk: true,
-  mysqlHasWarningsOrSkippedCheck: true,
-  mysqlParsedAndReadRows: [
-    { id: 1, label: "legacy-a" },
-    { id: 2, label: "Éclair" },
-  ],
+  mysqlHazards: expectedHazards,
+  mysqlParsedAndReadRows: legacyRows,
   mysqlLightParsed: true,
 };
 
@@ -1358,9 +1363,9 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
       statement:
         "Real PostgreSQL 16 (PgDriver) and real MySQL 8.4 (MySQL2Driver) agree identically with each other and with an independent pure JS reference model across Decimal(12,2), DateTime(ms), Unicode strings, JSON path/array/DbNull/JsonNull filters, aggregate, groupBy/having/orderBy, forward/backward cursor + nulls first/last, distinct + skip, 3-level relational quantifiers, and multi-tenant RBAC permissions.",
       authority:
-        "src/adapters/databases/mysql/mysql-adapter.ts & src/adapters/databases/postgres/postgres-adapter.ts",
+        "docs/content/docs/client/pagination.mdx — Cursor queries are deterministic, Bi-directional Cursor, distinct; docs/content/docs/client/(read)/aggregate.mdx — Functions; docs/content/docs/client/(read)/group-by.mdx — With filtering, Options; docs/content/docs/client/filtering/json.mdx — The two nulls, Array Operations; docs/content/docs/client/filtering/relations-to-many.mdx — some, every, none; docs/content/docs/extensions/permissions.mdx — Reads, in detail, The formula; src/query-engine/AGENTS.md — DateTime semantics, Fixed-decimal semantics",
       limits:
-        "Requires live PostgreSQL 16 and MySQL 8.4 servers via PG_TEST_CONNECTION_STRING and MYSQL_TEST_CONNECTION_STRING.",
+        "Differential checks use generated values and explicit ordering. Arbitrary collations and numeric ranges are outside this comparison. Requires live PostgreSQL 16 and MySQL 8.4 servers via PG_TEST_CONNECTION_STRING and MYSQL_TEST_CONNECTION_STRING.",
     },
     owns: [
       "src/adapters/databases/mysql/mysql-adapter.ts",
@@ -1664,9 +1669,9 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
       statement:
         "For any rich generated schema (scalars, nullables, composite PK/FK/uniques/indexes, referential actions, native enums, M:N junction), pushV1 -> introspectSchema -> parseSchema({ validate: true }) -> pushV1 (DB2) -> introspectSchema (DB2) yields 0 drift, canonical JSON idempotence, identical documents, and noop dryRun on BOTH real PostgreSQL 16 and real MySQL 8.4.",
       authority:
-        "src/migrations/drivers/postgres/index.ts, src/migrations/drivers/mysql/index.ts & src/migrations/introspect/index.ts",
+        "docs/content/docs/schema/introspect.mdx — What it returns, Names, PostgreSQL, MySQL; docs/content/docs/schema/json.mdx — The canonical form",
       limits:
-        "Requires live PostgreSQL 16 and MySQL 8.4 servers via PG_TEST_CONNECTION_STRING and MYSQL_TEST_CONNECTION_STRING.",
+        "Drift-free push is conditional on a representable catalog. Identical documents across fresh databases are a differential check within each dialect. Requires live PostgreSQL 16 and MySQL 8.4 servers via PG_TEST_CONNECTION_STRING and MYSQL_TEST_CONNECTION_STRING.",
     },
     owns: [
       "src/migrations/drivers/postgres/index.ts",
@@ -1853,15 +1858,15 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
     ],
   });
 
-  oracleProperty<"legacy-dirty-ddl", LegacyIntrospectReport>({
+  oracleProperty<"legacy-dirty-ddl", typeof EXPECTED_LEGACY_REPORT>({
     id: "viborm.docker.pg-mysql-legacy-introspect",
     law: {
       statement:
         "Hand-written legacy DDL containing tables without primary keys, non-default collations, CHECK constraints, partial indexes, triggers, VARCHAR(50), and TINYINT(1) never crashes introspectSchema on PostgreSQL 16 or MySQL 8.4; unsupported objects are reported in skipped/warnings and the resulting document parses and reads live rows cleanly.",
       authority:
-        "src/migrations/introspect/index.ts & src/migrations/introspect/read.ts",
+        "docs/content/docs/schema/introspect.mdx — What it returns, What is skipped, MySQL, A light document",
       limits:
-        "Requires live PostgreSQL 16 and MySQL 8.4 servers via PG_TEST_CONNECTION_STRING and MYSQL_TEST_CONNECTION_STRING.",
+        "Only the selected legacy objects and projected rows are probed. The documented CHECK skip applies to PostgreSQL. Requires live PostgreSQL 16 and MySQL 8.4 servers via PG_TEST_CONNECTION_STRING and MYSQL_TEST_CONNECTION_STRING.",
     },
     owns: [
       "src/migrations/introspect/index.ts",
@@ -1928,18 +1933,19 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
             });
 
             return {
-              pgSkippedNoPk: full.skipped.some(
-                (sObj) =>
-                  sObj.name.includes("legacy_no_pk") || sObj.kind === "table"
+              pgHazards: legacyHazards(full),
+              pgCheck: full.skipped.some(
+                (o) =>
+                  o.kind === "check" &&
+                  o.table === "legacy_orders" &&
+                  o.name === "ck_amount_pos"
               ),
-              pgHasWarningsOrSkippedCheck:
-                full.warnings.length > 0 ||
-                full.skipped.some(
-                  (sObj) =>
-                    sObj.kind === "check" ||
-                    sObj.kind === "index" ||
-                    sObj.name.includes("ck_amount_pos")
-                ),
+              pgPartialIndex: full.skipped.some(
+                (o) =>
+                  o.kind === "index" &&
+                  o.table === "legacy_orders" &&
+                  o.name === "idx_legacy_active_only"
+              ),
               pgParsedAndReadRows: rows.map((r) => ({
                 id: r.id,
                 label: r.label,
@@ -1999,16 +2005,7 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
             });
 
             return {
-              mysqlSkippedNoPk: full.skipped.some(
-                (sObj) =>
-                  sObj.name.includes("legacy_no_pk") || sObj.kind === "table"
-              ),
-              mysqlHasWarningsOrSkippedCheck:
-                full.warnings.length > 0 ||
-                full.skipped.some(
-                  (sObj) =>
-                    sObj.kind === "check" || sObj.name.includes("ck_amount_pos")
-                ),
+              mysqlHazards: legacyHazards(full),
               mysqlParsedAndReadRows: rows.map((r) => ({
                 id: r.id,
                 label: r.label,
@@ -2065,8 +2062,8 @@ describeDocker("Docker Oracles — Real PostgreSQL 16 vs MySQL 8.4", () => {
               ? {
                   ...o,
                   value: {
-                    ...(o.value as LegacyIntrospectReport),
-                    mysqlSkippedNoPk: false,
+                    ...EXPECTED_LEGACY_REPORT,
+                    mysqlHazards: { ...expectedHazards, skippedNoPk: false },
                   },
                 }
               : o

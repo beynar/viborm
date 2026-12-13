@@ -2,6 +2,11 @@ import { createClient } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import type { PGlite } from "@electric-sql/pglite";
+import {
+  MigrationError,
+  UniqueConstraintError,
+  VibORMErrorCode,
+} from "@errors";
 import { applyV1 } from "@migrations/apply-v1";
 import { generateV1 } from "@migrations/generate-v1";
 import { withoutControlTables } from "@migrations/introspect-managed";
@@ -1116,6 +1121,8 @@ oracleProperty<MigrationHistory, ModelPlan>({
 // =============================================================================
 
 type LifecycleCase =
+  | "sqlite-decimal-destructive-reasons"
+  | "sqlite-orphaned-auto-view"
   | "pglite-consent-refuses-unapproved-drop"
   | "sqlite-consent-refuses-unapproved-drop"
   | "pglite-resolver-drop-vs-rename"
@@ -1132,6 +1139,8 @@ type LifecycleCase =
   | "sqlite-primary-key-column-change";
 
 const LIFECYCLE_CASES: readonly LifecycleCase[] = [
+  "sqlite-decimal-destructive-reasons",
+  "sqlite-orphaned-auto-view",
   "pglite-consent-refuses-unapproved-drop",
   "sqlite-consent-refuses-unapproved-drop",
   "pglite-resolver-drop-vs-rename",
@@ -1154,6 +1163,26 @@ interface LifecycleExpected {
 }
 
 function expectedLifecycle(c: LifecycleCase): LifecycleExpected {
+  if (c === "sqlite-decimal-destructive-reasons") {
+    return {
+      ok: true,
+      detail: [
+        { column: "price", required: true, narrowing: false },
+        { column: "price", required: false, narrowing: true },
+      ],
+    };
+  }
+  if (c === "sqlite-orphaned-auto-view") {
+    return {
+      ok: true,
+      detail: {
+        leftovers: ["report"],
+        repaired: "applied",
+        ids: [1, 2],
+        driftOps: 0,
+      },
+    };
+  }
   if (c.endsWith("consent-refuses-unapproved-drop")) {
     return { ok: true, detail: { refused: true, survivingValues: [10, 20] } };
   }
@@ -1215,14 +1244,15 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
   id: "viborm.migrations.fk-consent-and-lifecycle",
   law: {
     statement:
-      "Unapproved destructive push refuses without mutating data, resolver rename vs drop produces distinct data outcomes, multi-table FK + composite-unique schemas enforce cascade and match fresh-DB introspection, and generateV1 -> applyV1 converges to the exact pushV1 introspection on PGlite and SQLite3.",
+      "Unapproved destructive push refuses without mutating data, resolver rename vs drop produces distinct data outcomes, multi-table FK + composite-unique schemas enforce cascade and match fresh-DB introspection, and generateV1 -> applyV1 converges to the exact pushV1 introspection on PGlite and SQLite3. The next SQLite push repairs a single orphaned auto view, restoring old rows and maintaining new ones.",
     authority:
-      "src/migrations/AGENTS.md — Domain model, push consent, generateV1/applyV1 estate execution",
+      "src/migrations/AGENTS.md — Domain model, push consent, generateV1/applyV1 estate execution. docs/content/docs/schema/views.mdx — Kept current by triggers.",
     limits:
-      "Covers PGlite and SQLite3 with MemoryEstateStorage; rollback/down transitions are not tested because generateV1 produces forward transitions only.",
+      "PGlite and SQLite3 with MemoryEstateStorage. Orphan recovery exercises SQLite3 after both the table and body view are dropped, leaving the source triggers in place.",
   },
   timeout: 300_000,
   owns: [
+    "src/migrations/view.ts",
     "src/migrations/resolver.ts",
     "src/migrations/differ.ts",
     "src/migrations/utils.ts",
@@ -1230,6 +1260,8 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
   histories: {
     enumerated: LIFECYCLE_CASES,
     states: [
+      "decimalDestructiveReasons",
+      "orphanedAutoViewRepaired",
       "consentRefusal",
       "resolverRenameVsDrop",
       "resolverRejectGuard",
@@ -1243,6 +1275,79 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
   driver: async (kind, observe) => {
     const dialect = kind.startsWith("pglite-") ? "pglite" : "sqlite3";
     try {
+      if (kind === "sqlite-decimal-destructive-reasons") {
+        const detail = await withDialectDb(dialect, async (driver) => {
+          const price = s.decimal({ precision: 8, scale: 2 });
+          const narrower = s.decimal({ precision: 6, scale: 2 });
+          const open = (
+            field:
+              | typeof price
+              | ReturnType<typeof price.nullable>
+              | ReturnType<typeof narrower.nullable>
+          ) =>
+            createClient({
+              schema: { item: s.model({ id: s.int().id(), price: field }) },
+              driver,
+            });
+          await push(open(price.nullable()));
+          const reasons: {
+            column: string | undefined;
+            required: boolean;
+            narrowing: boolean;
+          }[] = [];
+          // Both previews start from the same nullable DECIMAL(8,2).
+          for (const field of [price, narrower.nullable()]) {
+            await push(open(field), {
+              dryRun: true,
+              resolve: (change) => {
+                if (change.type !== "destructive") return change.reject();
+                reasons.push({
+                  column: change.column,
+                  required: change.description
+                    .toUpperCase()
+                    .includes("NOT NULL"),
+                  narrowing: change.description
+                    .toLowerCase()
+                    .includes("narrow"),
+                });
+                return change.proceed();
+              },
+            });
+          }
+          return reasons;
+        });
+        observe("result", { ok: true, detail });
+        return;
+      }
+      if (kind === "sqlite-orphaned-auto-view") {
+        const detail = await withDialectDb(dialect, async (driver) => {
+          const item = s.model({ id: s.int().id() });
+          const report = s
+            .view(() => item, { select: { id: true } })
+            .materialized({ refresh: "auto" });
+          const client = createClient({ schema: { item, report }, driver });
+          await push(client);
+          await client.item.create({ data: { id: 1 } });
+          await client.$executeRawUnsafe('DROP TABLE "report"');
+          await client.$executeRawUnsafe('DROP VIEW "report_viborm_body"');
+          // Several orphan triggers still denote just one view.
+          const snapshot = await introspect(client);
+          const leftovers = snapshot.views?.map((view) => view.name);
+          const preview = await push(client, { dryRun: true });
+          const repaired = await push(client, { consent: preview.consent });
+          await client.item.create({ data: { id: 2 } });
+          const rows = await client.report.findMany({ orderBy: { id: "asc" } });
+          const after = await push(client, { dryRun: true });
+          return {
+            leftovers,
+            repaired: repaired.outcome,
+            ids: rows.map((row) => row.id),
+            driftOps: after.operations.length,
+          };
+        });
+        observe("result", { ok: true, detail });
+        return;
+      }
       if (kind.endsWith("consent-refuses-unapproved-drop")) {
         const detail = await withDialectDb(dialect, async (driver) => {
           const v1 = {
@@ -1261,7 +1366,14 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
           try {
             // Deliberately omit consent on destructive column drop.
             await push(c2);
-          } catch {
+          } catch (error) {
+            if (
+              !(
+                error instanceof MigrationError &&
+                error.code === VibORMErrorCode.MIGRATION_CONSENT_REQUIRED
+              )
+            )
+              throw error;
             refused = true;
           }
           const rows = await c1.box.findMany({ orderBy: { id: "asc" } });
@@ -1404,7 +1516,8 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
                 role: "admin",
               },
             });
-          } catch {
+          } catch (error) {
+            if (!(error instanceof UniqueConstraintError)) throw error;
             duplicateCompositeRefused = true;
           }
 
@@ -1450,7 +1563,14 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
               resolve: ((change: { reject: () => unknown }) =>
                 change.reject()) as never,
             });
-          } catch {
+          } catch (error) {
+            if (
+              !(
+                error instanceof MigrationError &&
+                error.code === VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED
+              )
+            )
+              throw error;
             ambiguousRejected = true;
           }
 
@@ -1469,7 +1589,14 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
                 return change.reject();
               }) as never,
             });
-          } catch {
+          } catch (error) {
+            if (
+              !(
+                error instanceof MigrationError &&
+                error.code === VibORMErrorCode.MIGRATION_DESTRUCTIVE_REJECTED
+              )
+            )
+              throw error;
             destructiveRejected = true;
           }
 
@@ -1681,6 +1808,27 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
       | undefined;
     if (!actual?.ok) return [];
     const hit: string[] = [];
+    if (
+      kind === "sqlite-decimal-destructive-reasons" &&
+      !differs(
+        "result",
+        "migration lifecycle contract holds",
+        actual,
+        expectedLifecycle(kind)
+      )
+    )
+      hit.push("decimalDestructiveReasons");
+    if (
+      kind === "sqlite-orphaned-auto-view" &&
+      !differs(
+        "result",
+        "migration lifecycle contract holds",
+        actual,
+        expectedLifecycle(kind)
+      )
+    ) {
+      hit.push("orphanedAutoViewRepaired");
+    }
     if (kind.endsWith("consent-refuses-unapproved-drop")) {
       hit.push("consentRefusal");
     }
@@ -1705,6 +1853,28 @@ oracleProperty<LifecycleCase, LifecycleExpected>({
     return hit;
   },
   calibrations: [
+    {
+      name: "rejects missing backfill after orphan repair",
+      law: "migration lifecycle contract holds",
+      history: { enumerated: "sqlite-orphaned-auto-view" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ok: true,
+                  detail: {
+                    leftovers: ["report"],
+                    repaired: "applied",
+                    ids: [2],
+                    driftOps: 0,
+                  },
+                },
+              }
+            : o
+        ),
+    },
     {
       name: "rejects unapproved destructive drop that silently succeeded",
       law: "migration lifecycle contract holds",
@@ -1899,11 +2069,11 @@ oracleProperty<DownAndCrashSpec, DownAndCrashOutcome>({
   id: "viborm.migrations.apply-down-and-crash-resume",
   law: {
     statement:
-      "For every reversible schema evolution chain on PGlite and SQLite3: `applyV1` followed by `downV1` restores the exact normalized target schema and preserves surviving rows; re-applying `applyV1` converges back to the end schema; and crashing mid-`applyV1` then resuming converges to the exact schema and data of a clean run.",
+      "On PGlite and SQLite3, downV1 restores the normalized target schema and preserves the two seeded rows' IDs, scores and titles. Reapplying restores the end schema and the next apply is a no-op. In a separate run, retrying after an injected statement failure yields the same normalized schema as a clean apply.",
     authority:
-      "src/migrations/operators.ts (`downV1`) & src/migrations/apply-v1.ts (crash/resume idempotence)",
+      "docs/content/docs/migration/migrate.mdx — Apply, Roll Back, Recover an Unfinished Attempt; src/migrations/AGENTS.md — Live control and execution",
     limits:
-      "Single-table reversible evolutions (`addNullableNote`, `addPriorityDefault`, `addIndexScore`, `renameTitle`) with `MemoryEstateStorage`.",
+      "The crash is an injected statement failure on a transactional path. An unfinished ledger attempt requires explicit recovery. Single-table reversible evolutions (`addNullableNote`, `addPriorityDefault`, `addIndexScore`, `renameTitle`) with `MemoryEstateStorage`.",
   },
   owns: ["src/migrations/operators.ts", "src/migrations/apply-v1.ts"],
   histories: {

@@ -8,16 +8,19 @@ import {
   CacheConfigurationError,
   CacheInvalidKeyError,
   CacheOperationNotCacheableError,
+  UniqueConstraintError,
+  VibORMErrorCode,
 } from "@errors";
 import { accepts, args } from "@extensions/args";
 import { around } from "@extensions/call";
 import { extension } from "@extensions/extension";
 import { reads, target } from "@extensions/on";
 import { unit } from "@extensions/unit";
-import { notes } from "@extensions/unit-words";
+import { failure, notes } from "@extensions/unit-words";
 import type { InstrumentationNote } from "@instrumentation/types";
 import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
+import { sql } from "@sql";
 import {
   type DataScheduler,
   differs,
@@ -27,6 +30,7 @@ import {
   violation,
 } from "@tanstack/oracles";
 import { createTestClock } from "@tests/fixtures/test-clock";
+import { createBatchOnlySQLite3Driver } from "@tests/providers/local/sqlite3-fixtures";
 import v from "@validation/primitives/v";
 import fc from "fast-check";
 
@@ -281,7 +285,10 @@ type CacheAction =
       readonly forceFailure: boolean;
     }
   | { readonly kind: "invalidate"; readonly target: "all" | "notes" }
-  | { readonly kind: "advanceClock"; readonly ms: 15_000 | 70_000 }
+  | {
+      readonly kind: "advanceClock";
+      readonly ms: 10_000 | 15_000 | 25_000 | 30_000 | 70_000;
+    }
   | { readonly kind: "otherVersionRead" }
   | {
       readonly kind: "otherVersionWrite";
@@ -294,7 +301,13 @@ interface CacheHistory {
   readonly actions: readonly CacheAction[];
 }
 
+interface SwrEvents {
+  readonly staleHits: number;
+  readonly refreshes: number;
+}
+
 interface ObservedStep {
+  readonly swr?: SwrEvents;
   readonly kind: string;
   readonly rows: unknown;
   readonly dbStatements: number;
@@ -302,6 +315,7 @@ interface ObservedStep {
 }
 
 interface ExpectedStep {
+  readonly swr?: SwrEvents;
   readonly kind: string;
   readonly rows: unknown;
   /** Exact expected DB query count for read steps (0 = cache hit, 1 = DB read). */
@@ -373,13 +387,13 @@ function runReferenceModel(history: CacheHistory): readonly ExpectedStep[] {
         const age = existing
           ? now - existing.createdAt
           : Number.POSITIVE_INFINITY;
-        const fresh = existing !== undefined && age <= existing.ttlMs;
+        const fresh = existing !== undefined && age < existing.ttlMs;
         const staleServed =
           !fresh &&
           action.swr &&
           existing !== undefined &&
-          age < existing.swrWindowMs &&
-          now < existing.createdAt + existing.ttlMs + existing.swrWindowMs;
+          existing.swrWindowMs > 0 &&
+          age < existing.ttlMs + existing.swrWindowMs;
 
         if (fresh) {
           steps.push({
@@ -402,6 +416,7 @@ function runReferenceModel(history: CacheHistory): readonly ExpectedStep[] {
           steps.push({
             kind: "readAll",
             rows: existing.rows,
+            swr: { staleHits: 1, refreshes: 1 },
             expectedDbStatements: 1,
             expectedOuterAroundDelta: 1,
           });
@@ -427,7 +442,7 @@ function runReferenceModel(history: CacheHistory): readonly ExpectedStep[] {
         const cacheKey = `note:findUnique:${action.id}:${action.suffix}`;
         const existing = cacheV1.get(cacheKey);
         const fresh =
-          existing !== undefined && now - existing.createdAt <= existing.ttlMs;
+          existing !== undefined && now - existing.createdAt < existing.ttlMs;
         if (fresh) {
           steps.push({
             kind: "readOne",
@@ -457,7 +472,7 @@ function runReferenceModel(history: CacheHistory): readonly ExpectedStep[] {
         const cacheKey = "author:findMany";
         const existing = cacheV1.get(cacheKey);
         const fresh =
-          existing !== undefined && now - existing.createdAt <= existing.ttlMs;
+          existing !== undefined && now - existing.createdAt < existing.ttlMs;
         if (fresh) {
           steps.push({
             kind: "readAuthor",
@@ -598,7 +613,7 @@ function runReferenceModel(history: CacheHistory): readonly ExpectedStep[] {
         const cacheKey = "note:findMany:none";
         const existing = cacheV2.get(cacheKey);
         const fresh =
-          existing !== undefined && now - existing.createdAt <= existing.ttlMs;
+          existing !== undefined && now - existing.createdAt < existing.ttlMs;
         if (fresh) {
           steps.push({
             kind: "otherVersionRead",
@@ -720,7 +735,13 @@ const actionArb: fc.Arbitrary<CacheAction> = fc.oneof(
   }),
   fc.record({
     kind: fc.constant("advanceClock" as const),
-    ms: fc.constantFrom<15_000 | 70_000>(15_000, 70_000),
+    ms: fc.constantFrom<10_000 | 15_000 | 25_000 | 30_000 | 70_000>(
+      10_000,
+      15_000,
+      25_000,
+      30_000,
+      70_000
+    ),
   }),
   fc.record({ kind: fc.constant("otherVersionRead" as const) }),
   fc.record({
@@ -739,7 +760,7 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
   id: "viborm.cache.tx-consistency",
   law: {
     statement:
-      "Every read under cache(MemoryCache) matches the exact committed database state (including codec roundtrips for BigInt, Decimal, Date, Blob, JSON, and GeoPoint), serves fresh hits with 0 DB statements, bypasses cache inside transactions / arrays / volatile reads, respects version scopes and autoInvalidate: false, and exposes every hit and miss to outer around hooks.",
+      "Every read under cache(MemoryCache) matches the reference cache and committed database history (including codec roundtrips for BigInt, Decimal, Date, Blob, JSON, and GeoPoint), serves fresh hits with 0 DB statements, reports each stale hit and completes one refresh, bypasses cache inside transactions / arrays / volatile reads, respects version scopes and autoInvalidate: false, and exposes every hit and miss to outer around hooks.",
     authority:
       "src/cache/AGENTS.md — Key identity and scope, Stored rows, SWR, Invalidation, Deliberate read bypass",
     limits:
@@ -977,6 +998,50 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
     ],
     fixed: [
       {
+        name: "swr-ttl-plus-window-boundary-25s-hit-30s-miss",
+        history: {
+          actions: [
+            {
+              kind: "upsert",
+              id: "k1",
+              authorId: "a1",
+              value: 1,
+              invalidation: "auto",
+            },
+            {
+              kind: "readAll",
+              client: "A",
+              suffix: "none",
+              swr: true,
+              bypass: false,
+            },
+            {
+              kind: "upsert",
+              id: "k1",
+              authorId: "a1",
+              value: 2,
+              invalidation: "none",
+            },
+            { kind: "advanceClock", ms: 25_000 },
+            {
+              kind: "readAll",
+              client: "A",
+              suffix: "none",
+              swr: true,
+              bypass: false,
+            },
+            { kind: "advanceClock", ms: 30_000 },
+            {
+              kind: "readAll",
+              client: "A",
+              suffix: "none",
+              swr: true,
+              bypass: false,
+            },
+          ],
+        },
+      },
+      {
         name: "read-then-tx-commit-then-read-then-tx-rollback-then-read",
         history: {
           actions: [
@@ -1066,16 +1131,43 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
       }
     };
 
+    let staleHits = 0;
+    let refreshes = 0;
     let stmtCount = 0;
     let outerAroundCount = 0;
     const stmtCounterExt = extension(
       "test.stmtCounter",
       unit(
-        async (_u, next) => {
-          stmtCount += 1;
-          return next();
+        async (u, next) => {
+          if (u.kind === "statement") stmtCount += 1;
+          const outcome = await next();
+          if (u.kind === "operation") {
+            for (const entry of notes(u)) {
+              if (
+                entry &&
+                typeof entry === "object" &&
+                "log" in entry &&
+                entry.log === "cache" &&
+                "meta" in entry &&
+                entry.meta &&
+                typeof entry.meta === "object" &&
+                "event" in entry.meta &&
+                entry.meta.event === "hit" &&
+                "status" in entry.meta &&
+                entry.meta.status === "stale"
+              )
+                staleHits++;
+            }
+          }
+          if (
+            u.kind === "cache" &&
+            u.operation === "revalidate" &&
+            outcome.status === "success"
+          )
+            refreshes++;
+          return outcome;
         },
-        ["statement"]
+        ["statement", "operation", "cache"]
       )
     );
     const outerAroundExt = extension(
@@ -1139,6 +1231,8 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
         switch (action.kind) {
           case "readAll": {
             const client = pickClient(action.client);
+            staleHits = 0;
+            refreshes = 0;
             const beforeStmt = stmtCount;
             const beforeAround = outerAroundCount;
             const rows = (await client
@@ -1168,15 +1262,17 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
               if (sawV2WriteAfterV1Read) {
                 observe("reach", "versionIsolation");
               }
-            } else {
+            } else if (staleHits === 1 && refreshes === 1) {
+              observe("reach", "swrStaleHitAndRefresh");
+            } else if (!action.bypass && staleHits === 0 && refreshes === 0) {
               observe("reach", "cacheMiss");
-              if (action.swr && clock.now() > TTL_MS) {
-                observe("reach", "swrStaleHitAndRefresh");
-              }
             }
             lastReadAllClient = action.client;
             steps.push({
               kind: "readAll",
+              ...(staleHits || refreshes
+                ? { swr: { staleHits, refreshes } }
+                : {}),
               rows: normalized,
               dbStatements: deltaStmt,
               outerAroundDelta: deltaAround,
@@ -1509,7 +1605,8 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
                   // Deliberate PK collision to force atomic rollback of the array batch.
                   dbA.author.create({ data: { id: "a1", name: "duplicate" } }),
                 ]);
-              } catch {
+              } catch (error) {
+                if (!(error instanceof UniqueConstraintError)) throw error;
                 failed = true;
               }
               if (!failed) {
@@ -1650,6 +1747,14 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
       );
       if (rowDiff) return rowDiff;
 
+      const swrDiff = differs(
+        "steps",
+        "stale hit and refresh",
+        got.swr,
+        exp.swr,
+        `step ${i} (${exp.kind}) stale hits or completed refreshes differed`
+      );
+      if (swrDiff) return swrDiff;
       if (exp.expectedDbStatements === "atLeast1") {
         if (got.dbStatements < 1) {
           return violation(
@@ -1682,6 +1787,24 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
     return pass;
   },
   calibrations: [
+    {
+      name: "rejects a completed refresh with no stale hit reported",
+      law: "stale hit and refresh",
+      history: { constructed: "swr-stale-hit-and-refresh" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "steps" && Array.isArray(o.value)
+            ? {
+                ...o,
+                value: o.value.map((step: ObservedStep) =>
+                  step.swr
+                    ? { ...step, swr: { ...step.swr, staleHits: 0 } }
+                    : step
+                ),
+              }
+            : o
+        ),
+    },
     {
       name: "rejects stale read after committed write",
       law: "cached reads match committed state",
@@ -2027,6 +2150,8 @@ oracleProperty<RaceHistory, { readonly finalValue: number }>({
 // =============================================================================
 
 type BoundaryCase =
+  | "raw-batch-refusal-parity"
+  | "raw-bypasses-model-cache"
   | "invalid-driver"
   | "invalid-version-nan"
   | "invalid-version-inf"
@@ -2042,9 +2167,12 @@ type BoundaryCase =
   | "settled-write-viborm-error-still-wraps"
   | "settled-write-non-error-omits-cause"
   | "namespace-isolates-cache-scopes"
+  | "swr-dual-failure"
   | "swr-revalidation-unit-carries-operation-and-database";
 
 const BOUNDARY_CASES: readonly BoundaryCase[] = [
+  "raw-batch-refusal-parity",
+  "raw-bypasses-model-cache",
   "invalid-driver",
   "invalid-version-nan",
   "invalid-version-inf",
@@ -2060,10 +2188,19 @@ const BOUNDARY_CASES: readonly BoundaryCase[] = [
   "settled-write-viborm-error-still-wraps",
   "settled-write-non-error-omits-cause",
   "namespace-isolates-cache-scopes",
+  "swr-dual-failure",
   "swr-revalidation-unit-carries-operation-and-database",
 ];
 
 interface BoundaryOutcome {
+  readonly rawBypass?: unknown;
+  readonly swr?: {
+    readonly staleRows: unknown;
+    readonly scheduled: number;
+    readonly status: unknown;
+    readonly workerPrimary: boolean;
+    readonly retainedBoth: boolean;
+  };
   readonly ok: boolean;
   readonly errorClass?: string;
   readonly messageContains?: string;
@@ -2076,6 +2213,31 @@ interface BoundaryOutcome {
 
 function expectedBoundaryOutcome(kind: BoundaryCase): BoundaryOutcome {
   switch (kind) {
+    case "raw-batch-refusal-parity":
+      return {
+        ok: true,
+        rawBypass: {
+          refusals: [
+            VibORMErrorCode.UNIQUE_CONSTRAINT,
+            VibORMErrorCode.UNIQUE_CONSTRAINT,
+          ],
+          rows: [],
+        },
+      };
+    case "raw-bypasses-model-cache":
+      return {
+        ok: true,
+        rawBypass: {
+          cold: [{ name: "old" }],
+          warm: [{ name: "old" }],
+          modelSends: 1,
+          before: [{ name: "old" }],
+          after: [{ name: "new" }],
+          affected: 1,
+          rawSends: 3,
+          rawCacheUnits: 0,
+        },
+      };
     case "invalid-driver":
       return {
         ok: false,
@@ -2169,8 +2331,16 @@ function expectedBoundaryOutcome(kind: BoundaryCase): BoundaryOutcome {
         ok: true,
         metaMethod: "namespace-isolated",
       };
+    case "swr-dual-failure":
     case "swr-revalidation-unit-carries-operation-and-database":
       return {
+        swr: {
+          staleRows: [{ id: "a1", name: "old" }],
+          scheduled: 1,
+          status: kind === "swr-dual-failure" ? "failure" : "success",
+          workerPrimary: kind === "swr-dual-failure",
+          retainedBoth: kind === "swr-dual-failure",
+        },
         ok: true,
         metaOperation: "findMany",
         metaModel: "sqlite:sqlite3",
@@ -2186,10 +2356,10 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
   id: "viborm.cache.contract-boundaries",
   law: {
     statement:
-      "cache(config) validates driver/version/waitUntil, refuses unconfigured SWR and writes through $withCache, rethrows VibORMError from direct $invalidate, and wraps backend invalidation faults in CacheConfigurationError with accurate cause and commitCertainty metadata.",
+      "Raw SQL bypasses the model cache. Adding the cache preserves a rejected raw batch's public attribution and commit certainty. cache(config) validates driver/version/waitUntil, refuses unconfigured SWR and writes through $withCache, rethrows VibORMError from direct $invalidate, and wraps backend invalidation faults in CacheConfigurationError with accurate cause and commitCertainty metadata. SWR preserves the stale result and exposes both revalidation faults with the worker as primary cause.",
     authority: "src/cache/AGENTS.md — Owners, SWR, Invalidation",
     limits:
-      "Covers synchronous/asynchronous configuration, guard, and error-wrapping boundaries of src/cache/extension.ts.",
+      "SQLite3 and clocked MemoryCache. The dual fault exercises a failing cache set unit and a failing backend cleanup, without assuming distributed marker exclusivity.",
   },
   owns: [
     "src/cache/extension.ts",
@@ -2199,6 +2369,8 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
   histories: {
     enumerated: BOUNDARY_CASES,
     states: [
+      "rawBatchRefusalUnchanged",
+      "rawReadsSeeUncachedWrite",
       "configValidationRefusal",
       "writeOrSwrGuardRefusal",
       "directInvalidateContract",
@@ -2209,7 +2381,10 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
   label: (c) => c,
   model: (c) => expectedBoundaryOutcome(c),
   driver: async (kind, observe) => {
-    const sqlDriver = new SQLite3Driver();
+    const sqlDriver =
+      kind === "raw-batch-refusal-parity"
+        ? createBatchOnlySQLite3Driver()
+        : new SQLite3Driver();
     const clock = createTestClock(0);
     const cacheDriver = new ClockedMemoryCache(clock);
     const base = createClient({ schema, driver: sqlDriver });
@@ -2252,6 +2427,96 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
     try {
       await push(base);
       switch (kind) {
+        case "raw-batch-refusal-parity": {
+          // A unit observer would itself intercept the batch. Compare the
+          // errors at the caller, on the same connection with and without cache.
+          const db = base.$extends(cache({ driver: cacheDriver }));
+          const insert = sql`INSERT INTO author (id, name) VALUES ('a1', 'first')`;
+          const duplicate = sql`INSERT INTO author (id, name) VALUES ('a1', 'second')`;
+          const refusal = async (batch: Promise<unknown>) => {
+            try {
+              await batch;
+              return null;
+            } catch (error) {
+              if (
+                !(
+                  error instanceof UniqueConstraintError &&
+                  error.code === VibORMErrorCode.UNIQUE_CONSTRAINT
+                )
+              )
+                throw error;
+              return {
+                code: error.code,
+                operation: error.meta.operation,
+                statementIndex: error.meta.statementIndex,
+                commitCertainty: error.meta.commitCertainty,
+              };
+            }
+          };
+          const plain = await refusal(
+            base.$transaction([
+              base.$executeRaw(insert),
+              base.$executeRaw(duplicate),
+            ])
+          );
+          const cached = await refusal(
+            db.$transaction([db.$executeRaw(insert), db.$executeRaw(duplicate)])
+          );
+          observe("raw-control", plain);
+          observe("raw-with-cache", cached);
+          observe("outcome", {
+            ok: true,
+            rawBypass: {
+              refusals: [plain?.code, cached?.code],
+              rows: await base.author.findMany(),
+            },
+          });
+          break;
+        }
+        case "raw-bypasses-model-cache": {
+          await base.author.create({ data: { id: "a1", name: "old" } });
+          let sends = 0;
+          let cacheUnits = 0;
+          const db = base.$extends(cache({ driver: cacheDriver })).$extends(
+            extension(
+              "raw-observer",
+              unit(
+                (u, next) => {
+                  if (u.kind === "statement") sends++;
+                  if (u.kind === "cache") cacheUnits++;
+                  return next();
+                },
+                ["statement", "cache"]
+              )
+            )
+          );
+          const view = db.$withCache({ ttl: "10s" });
+          const model = () => view.author.findMany({ select: { name: true } });
+          const cold = await model();
+          const warm = await model();
+          const modelSends = sends;
+          cacheUnits = 0;
+          const raw = () =>
+            db.$queryRaw`SELECT name FROM author WHERE id = ${"a1"}`;
+          const before = await raw();
+          const affected =
+            await db.$executeRaw`UPDATE author SET name = ${"new"} WHERE id = ${"a1"}`;
+          const after = await raw();
+          observe("outcome", {
+            ok: true,
+            rawBypass: {
+              cold,
+              warm,
+              modelSends,
+              before,
+              after,
+              affected,
+              rawSends: sends - modelSends,
+              rawCacheUnits: cacheUnits,
+            },
+          });
+          break;
+        }
         case "invalid-driver": {
           try {
             cache({ driver: {} as never });
@@ -2440,17 +2705,26 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
           }
           break;
         }
+        case "swr-dual-failure":
         case "swr-revalidation-unit-carries-operation-and-database": {
           try {
             const pendingReval: Promise<unknown>[] = [];
+            const worker = new Error("refresh storage failed");
+            const cleanup = new Error("cleanup failed");
+            let failStore = false;
+            let status: unknown;
+            let fault: unknown;
             let revalOp: unknown;
             let revalDb: unknown;
             const unitObserver = extension(
               "test.cacheUnitObserver",
               unit(
                 async (u, next) => {
+                  if (u.operation === "set" && failStore) throw worker;
                   const outcome = await next();
                   if (u.kind === "cache" && u.operation === "revalidate") {
+                    status = outcome.status;
+                    fault = failure(u);
                     for (const entry of notes(u)) {
                       const n = entry as InstrumentationNote;
                       if (n.span === "viborm.operation") {
@@ -2476,12 +2750,34 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
                 },
               })
             );
-            await db.$withCache({ ttl: TTL_MS, swr: SWR_MS }).author.findMany();
-            await Promise.allSettled(pendingReval.splice(0));
+            const view = db.$withCache({ ttl: TTL_MS, swr: SWR_MS });
+            await base.author.create({ data: { id: "a1", name: "old" } });
+            await view.author.findMany();
+            await Promise.all(pendingReval.splice(0));
+            await base.author.update({
+              where: { id: "a1" },
+              data: { name: "new" },
+            });
             clock.advance(15_000);
-            await db.$withCache({ ttl: TTL_MS, swr: SWR_MS }).author.findMany();
-            await Promise.allSettled(pendingReval.splice(0));
+            if (kind === "swr-dual-failure") {
+              failStore = true;
+              cacheDriver.failNextDelete = cleanup;
+            }
+            const staleRows = await view.author.findMany();
+            const scheduled = pendingReval.length;
+            await Promise.all(pendingReval);
             observe("outcome", {
+              swr: {
+                staleRows,
+                scheduled,
+                status,
+                workerPrimary: fault instanceof Error && fault.cause === worker,
+                retainedBoth:
+                  fault instanceof AggregateError &&
+                  fault.errors.length === 2 &&
+                  fault.errors.includes(worker) &&
+                  fault.errors.includes(cleanup),
+              },
               ok: true,
               metaOperation: revalOp,
               metaModel: revalDb,
@@ -2503,6 +2799,25 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
     }
   },
   check: (_kind, observations, expected) => {
+    if (_kind === "raw-batch-refusal-parity") {
+      const control = observations.find((o) => o.checkpoint === "raw-control");
+      const cached = observations.find(
+        (o) => o.checkpoint === "raw-with-cache"
+      );
+      if (!(control?.value && cached?.value))
+        return violation(
+          "raw-with-cache",
+          "both raw batches must refuse",
+          "cache boundary contract"
+        );
+      const parity = differs(
+        "raw-with-cache",
+        "cache boundary contract",
+        cached.value,
+        control.value
+      );
+      if (parity) return parity;
+    }
     const actual = observations.find((o) => o.checkpoint === "outcome")
       ?.value as BoundaryOutcome | undefined;
     if (!actual) {
@@ -2517,6 +2832,8 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
       "cache boundary contract",
       {
         ok: actual.ok,
+        swr: actual.swr,
+        rawBypass: actual.rawBypass,
         errorClass: actual.errorClass,
         ...(expected.hasCause !== undefined
           ? { hasCause: actual.hasCause }
@@ -2536,6 +2853,8 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
       },
       {
         ok: expected.ok,
+        swr: expected.swr,
+        rawBypass: expected.rawBypass,
         errorClass: expected.errorClass,
         ...(expected.hasCause !== undefined
           ? { hasCause: expected.hasCause }
@@ -2575,6 +2894,38 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
       | undefined;
     if (!actual) return [];
     const hit: string[] = [];
+    if (
+      kind === "raw-batch-refusal-parity" &&
+      obs.some(
+        (o) => o.checkpoint === "raw-control" && o.value !== undefined
+      ) &&
+      obs.some(
+        (o) => o.checkpoint === "raw-with-cache" && o.value !== undefined
+      ) &&
+      !differs(
+        "outcome",
+        "cache boundary contract",
+        actual,
+        expectedBoundaryOutcome(kind)
+      ) &&
+      !differs(
+        "raw-with-cache",
+        "cache boundary contract",
+        obs.find((o) => o.checkpoint === "raw-with-cache")?.value,
+        obs.find((o) => o.checkpoint === "raw-control")?.value
+      )
+    )
+      hit.push("rawBatchRefusalUnchanged");
+    if (
+      kind === "raw-bypasses-model-cache" &&
+      !differs(
+        "outcome",
+        "cache boundary contract",
+        actual,
+        expectedBoundaryOutcome(kind)
+      )
+    )
+      hit.push("rawReadsSeeUncachedWrite");
     if (
       (kind === "invalid-driver" ||
         kind === "invalid-version-nan" ||
@@ -2619,6 +2970,63 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
     return hit;
   },
   calibrations: [
+    {
+      name: "adding cache cannot change a raw batch's commit certainty",
+      law: "cache boundary contract",
+      history: { enumerated: "raw-batch-refusal-parity" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "raw-with-cache" && typeof o.value === "object"
+            ? { ...o, value: { ...o.value, commitCertainty: "committed" } }
+            : o
+        ),
+    },
+    {
+      name: "a repeated raw read must see the intervening update",
+      law: "cache boundary contract",
+      history: { enumerated: "raw-bypasses-model-cache" },
+      corrupt: (trace) =>
+        trace.map((o) => {
+          const value = o.value;
+          if (
+            !value ||
+            typeof value !== "object" ||
+            !("rawBypass" in value) ||
+            !value.rawBypass ||
+            typeof value.rawBypass !== "object"
+          )
+            return o;
+          return {
+            ...o,
+            value: {
+              ...value,
+              rawBypass: { ...value.rawBypass, after: [{ name: "old" }] },
+            },
+          };
+        }),
+    },
+    {
+      name: "rejects a missing primary cause when refresh and cleanup both fail",
+      law: "cache boundary contract",
+      history: { enumerated: "swr-dual-failure" },
+      corrupt: (trace) =>
+        trace.map((o) => {
+          if (o.checkpoint !== "outcome") return o;
+          const actual = o.value;
+          if (
+            !actual ||
+            typeof actual !== "object" ||
+            !("swr" in actual) ||
+            !actual.swr ||
+            typeof actual.swr !== "object"
+          )
+            return o;
+          return {
+            ...o,
+            value: { ...actual, swr: { ...actual.swr, workerPrimary: false } },
+          };
+        }),
+    },
     {
       name: "rejects unwrapped backend error on settled invalidation",
       law: "cache boundary contract",

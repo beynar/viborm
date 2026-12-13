@@ -8,16 +8,24 @@ import { isVerbatimBatchQuery } from "@drivers/driver-batch-query-kind";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import {
+  ForeignKeyError,
   hasCommittedRecordSeriesProgress,
   NestedWriteAssertionError,
   NestedWriteError,
+  NotFoundError,
+  QueryError,
+  TransactionError,
+  UniqueConstraintError,
+  UnsupportedOperationError,
   VibORMError,
+  VibORMErrorCode,
 } from "@errors";
 import { call } from "@extensions/call";
 import { watch } from "@extensions/call-words";
 import { extension } from "@extensions/extension";
 import { target, writes } from "@extensions/on";
 import { settled } from "@extensions/settled";
+import { unit } from "@extensions/unit";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -26,6 +34,10 @@ import { s } from "@schema";
 import { type Sql, sql } from "@sql";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import { BatchOnlyPGliteDriver } from "@tests/fixtures/drivers/pglite";
+import {
+  missingCombinations,
+  type Witness,
+} from "@tests/fixtures/oracle-matrix";
 import {
   closeTestPGlite,
   openTestPGlite,
@@ -42,7 +54,7 @@ import { afterAll, expect, test } from "vitest";
  * Laws:
  * 1. Interactive (dialogue), batch-only, and batch-only-without-statementIndex
  *    transports produce identical final tables, identical returned results, and
- *    identical error classes/codes/attributed models on both PGlite and SQLite3.
+ *    exact errors except for ambiguous unindexed array transactions.
  * 2. Varying `maxBindParametersPerStatement` (`7`, `100`, `undefined`) never
  *    changes returned rows, counts, or final database state, and every multi-item
  *    `compileBindBudgetChunks` chunk stays within budget and partitions `[0, N)`.
@@ -65,78 +77,6 @@ class ConfigurablePGliteDriver extends PGliteDriver {
       this.maxBindParametersPerStatement =
         options.maxBindParametersPerStatement;
     }
-  }
-}
-
-class ConfigurableBatchPGliteDriver extends BatchOnlyPGliteDriver {
-  declare readonly maxBindParametersPerStatement: number | undefined;
-  readonly #stripIndex: boolean;
-  #lastFailedIndex: number | undefined;
-
-  constructor(
-    options: ConstructorParameters<typeof BatchOnlyPGliteDriver>[0] & {
-      readonly maxBindParametersPerStatement?: number | undefined;
-      readonly stripStatementIndex?: boolean;
-    }
-  ) {
-    super(options);
-    if ("maxBindParametersPerStatement" in options) {
-      this.maxBindParametersPerStatement =
-        options.maxBindParametersPerStatement;
-    }
-    this.#stripIndex = options.stripStatementIndex === true;
-  }
-
-  override async _executeBatch<T = Record<string, unknown>>(
-    ...args: Parameters<BatchOnlyPGliteDriver["_executeBatch"]>
-  ): Promise<QueryResult<T>[]> {
-    this.#lastFailedIndex = undefined;
-    try {
-      return (await super._executeBatch(...args)) as QueryResult<T>[];
-    } catch (err) {
-      if (err instanceof NestedWriteAssertionError) {
-        const meta = { ...err.meta };
-        meta.statementIndex = this.#stripIndex
-          ? undefined
-          : (meta.statementIndex ?? this.#lastFailedIndex);
-        throw new NestedWriteAssertionError(err.message, {
-          cause: err,
-          meta,
-        });
-      }
-      throw err;
-    }
-  }
-
-  protected override async executeBatch<T>(
-    client: Parameters<BatchOnlyPGliteDriver["executeBatch"]>[0],
-    queries: BatchQuery[]
-  ): Promise<QueryResult<T>[]> {
-    return this.transaction(client, async (tx) => {
-      const results: QueryResult<T>[] = [];
-      for (const [statementIndex, query] of queries.entries()) {
-        try {
-          const result = isVerbatimBatchQuery(query)
-            ? await this.executeRaw<T>(
-                tx,
-                query.sql,
-                query.params,
-                query.context
-              )
-            : await this.execute<T>(
-                tx,
-                query.sql,
-                query.params ?? [],
-                query.context
-              );
-          results.push(result);
-        } catch (err) {
-          this.#lastFailedIndex = statementIndex;
-          throw err;
-        }
-      }
-      return results;
-    });
   }
 }
 
@@ -366,11 +306,10 @@ function ensureTxEnvs(): Promise<TransportEnvs> {
         const driver =
           mode === "dialogue"
             ? new PGliteDriver({ client: pg, namespace: ns })
-            : new ConfigurableBatchPGliteDriver({
-                client: pg,
-                namespace: ns,
-                stripStatementIndex: mode === "batchNoIdx",
-              });
+            : new BatchOnlyPGliteDriver(
+                { client: pg, namespace: ns },
+                mode === "batch" ? "indexed" : "unindexed"
+              );
         const client = createClient({ schema: txSchema, driver });
         await push(client);
         return client;
@@ -779,29 +718,46 @@ async function readTxSnapshot(client: TxClient): Promise<TransportSnapshot> {
   };
 }
 
-function classifyError(err: unknown): {
+class UnexpectedStepRefusal extends Error {}
+
+function classifyError(
+  err: unknown,
+  command: TransportCmd
+): {
   errorClass: string;
   errorCode: string;
   blamedModel?: string;
 } {
-  if (err instanceof VibORMError) {
-    // Exact statement/model attribution is guaranteed by `send.ts` for nested
-    // write assertion failures (NotFoundError / NestedWriteError); provider-level
-    // unique/FK violations inside an atomic batch report the batch's operation model.
-    const model =
-      err.constructor.name === "NotFoundError" &&
-      typeof err.meta?.model === "string"
-        ? err.meta.model
-        : undefined;
-    return {
-      errorClass: err.constructor.name,
-      errorCode: err.code,
-      ...(model !== undefined ? { blamedModel: model } : {}),
-    };
+  // Transport agreement cannot legitimize a programming error shared by all drivers.
+  if (
+    !(
+      err instanceof NotFoundError ||
+      err instanceof ForeignKeyError ||
+      err instanceof UniqueConstraintError ||
+      err instanceof NestedWriteAssertionError ||
+      (err instanceof NestedWriteError &&
+        err.code === VibORMErrorCode.NESTED_WRITE_FAILED)
+    )
+  ) {
+    throw new UnexpectedStepRefusal(String(err), { cause: err });
   }
+  // An unattributed assertion may retain the outer execution context.
+  // An array naming one of its members instead would imply a false owner.
+  const context =
+    command.kind === "arrayBatchCreateUpdatePost"
+      ? "$transaction"
+      : command.kind === "createGuard" || command.kind === "deleteGuard"
+        ? "guard"
+        : "author";
+  const namesOwner =
+    err instanceof NotFoundError ||
+    (err instanceof NestedWriteAssertionError && err.meta?.model !== context);
   return {
-    errorClass: err instanceof Error ? err.constructor.name : typeof err,
-    errorCode: "UNKNOWN",
+    errorClass: err.constructor.name,
+    errorCode: err.code,
+    ...(namesOwner && typeof err.meta?.model === "string"
+      ? { blamedModel: err.meta.model }
+      : {}),
   };
 }
 
@@ -958,16 +914,23 @@ async function executeTransportStep(
 
 async function runTxTrace(
   client: TxClient,
-  commands: readonly TransportCmd[]
+  commands: readonly TransportCmd[],
+  observe?: (checkpoint: string, value: unknown) => void
 ): Promise<TransportTrace> {
   await resetAndSeedTxClient(client);
   const steps: StepOutcome[] = [];
   for (const cmd of commands) {
+    const before =
+      observe && cmd.kind === "arrayBatchCreateUpdatePost"
+        ? await readTxSnapshot(client)
+        : undefined;
     try {
       const result = await executeTransportStep(client, cmd);
       steps.push({ ok: true, result });
     } catch (err) {
-      const classified = classifyError(err);
+      const classified = classifyError(err, cmd);
+      if (before)
+        observe?.("arrayRollback", [before, await readTxSnapshot(client)]);
       steps.push({ ok: false, ...classified });
     }
   }
@@ -1029,6 +992,13 @@ const FIXED_ATTRIBUTION_HISTORY: readonly TransportCmd[] = [
   },
 ];
 
+const missingPostBatch: TransportCmd = {
+  kind: "arrayBatchCreateUpdatePost",
+  authorId: "a3",
+  email: "a3@ex.test",
+  postId: "p6",
+};
+
 interface DualDialectTraces {
   readonly pgDialogue: TransportTrace;
   readonly pgBatch: TransportTrace;
@@ -1038,12 +1008,85 @@ interface DualDialectTraces {
   readonly sqBatchNoIdx: TransportTrace;
 }
 
+test("a missing critical triple can leave every pair covered", () => {
+  const cases: Witness[] = [
+    ["a", "1", "x"],
+    ["a", "2", "y"],
+    ["b", "1", "y"],
+    ["b", "2", "x"],
+  ];
+  const domains = [
+    ["a", "b"],
+    ["1", "2"],
+    ["x", "y"],
+  ] as const;
+  expect(missingCombinations(domains, cases, [["a", "1", "y"]])).toEqual([
+    "a × 1 × y",
+  ]);
+  expect(missingCombinations(domains, cases.slice(0, 3), [])).toEqual([
+    "b × 2",
+    "b × x",
+    "2 × x",
+  ]);
+});
+
+// A trace earns a witness from the actual outcome, never the requested command alone.
+function transportCoverage(
+  commands: readonly TransportCmd[],
+  out: DualDialectTraces
+) {
+  const observed: Witness[] = [];
+  for (const [dialect, dialogue, indexed, unindexed] of [
+    ["pg", out.pgDialogue, out.pgBatch, out.pgBatchNoIdx],
+    ["sqlite", out.sqDialogue, out.sqBatch, out.sqBatchNoIdx],
+  ] as const) {
+    for (const [mode, trace] of [
+      ["dialogue", dialogue],
+      ["indexed", indexed],
+      ["unindexed", unindexed],
+    ] as const) {
+      for (const [index, step] of trace.steps.entries()) {
+        const cmd = commands[index];
+        if (cmd?.kind === "upsertAuthorNested" && step.ok)
+          observed.push([dialect, mode, "upsert"]);
+        if (
+          cmd?.kind === "deleteAuthor" &&
+          step.errorClass === "ForeignKeyError"
+        )
+          observed.push([dialect, mode, "restrict"]);
+        if (
+          cmd?.kind === "arrayBatchCreateUpdatePost" &&
+          (mode === "unindexed"
+            ? step.errorCode ===
+                VibORMErrorCode.NESTED_WRITE_ASSERTION_FAILED &&
+              step.blamedModel === undefined
+            : step.blamedModel === "post")
+        )
+          observed.push([dialect, mode, "array"]);
+      }
+    }
+  }
+  return missingCombinations(
+    [
+      ["pg", "sqlite"],
+      ["dialogue", "indexed", "unindexed"],
+      ["upsert", "restrict", "array"],
+    ],
+    observed,
+    [
+      ["sqlite", "unindexed", "array"],
+      ["pg", "unindexed", "array"],
+    ]
+  );
+}
+
 oracleProperty<readonly TransportCmd[], null>({
   id: "viborm.write.transport-dialogue-vs-batch",
   law: {
     statement:
-      "Interactive (dialogue), batch-only, and batch-only-without-statementIndex transports produce identical step outcomes, returned values, error classes/codes/attributed models, and final database tables on both PGlite and SQLite3.",
-    authority: "src/query-engine/raptor3/write/send.ts",
+      "Interactive (dialogue), batch-only, and batch-only-without-statementIndex transports agree on outcomes, results and final tables on PGlite and SQLite3. Standalone writes and indexed arrays match dialogue exactly. An unindexed array with competing guards reports an unattributed assertion failure.",
+    authority:
+      "src/query-engine/raptor3/AGENTS.md — failure attribution and commit certainty. docs/content/docs/client/transactions.mdx — array transactions.",
     limits:
       "Deterministic single-writer histories without concurrent interleaving.",
   },
@@ -1064,6 +1107,7 @@ oracleProperty<readonly TransportCmd[], null>({
         name: "nested-error-attribution-and-restrict-cascade",
         history: FIXED_ATTRIBUTION_HISTORY,
       },
+      { name: "rollback-after-missing-post", history: [missingPostBatch] },
     ],
     arbitrary: transportHistoryArb,
     fixedSeeds: [20_260_904],
@@ -1075,18 +1119,25 @@ oracleProperty<readonly TransportCmd[], null>({
       "nestedMultiModelWriteSucceeded",
       "m2mJunctionWriteSucceeded",
       "arrayBatchPostRollbackAttribution",
+      "transportPairsAndUnindexedArrays",
     ],
     measured: ["rootNotFoundRefused", "duplicateKeyRefused"],
     constructed: [
       {
         name: "array-batch-create-update-missing-post-attribution",
-        enters: ["arrayBatchPostRollbackAttribution"],
+        enters: [
+          "arrayBatchPostRollbackAttribution",
+          "transportPairsAndUnindexedArrays",
+        ],
         build: () => [
+          missingPostBatch,
+          { kind: "deleteAuthor", id: "a2" },
           {
-            kind: "arrayBatchCreateUpdatePost",
-            authorId: "a3",
-            email: "a3@ex.test",
-            postId: "p6",
+            kind: "upsertAuthorNested",
+            id: "a1",
+            email: "a1@ex.test",
+            name: "Dave",
+            postId: "p1",
           },
         ],
       },
@@ -1143,13 +1194,14 @@ oracleProperty<readonly TransportCmd[], null>({
     try {
       await rotateSharedPgIfNeeded();
       const envs = await ensureTxEnvs();
+      const run = (client: TxClient) => runTxTrace(client, commands, observe);
       const out: DualDialectTraces = {
-        pgDialogue: await runTxTrace(envs.pgDialogue, commands),
-        pgBatch: await runTxTrace(envs.pgBatch, commands),
-        pgBatchNoIdx: await runTxTrace(envs.pgBatchNoIdx, commands),
-        sqDialogue: await runTxTrace(envs.sqDialogue, commands),
-        sqBatch: await runTxTrace(envs.sqBatch, commands),
-        sqBatchNoIdx: await runTxTrace(envs.sqBatchNoIdx, commands),
+        pgDialogue: await run(envs.pgDialogue),
+        pgBatch: await run(envs.pgBatch),
+        pgBatchNoIdx: await run(envs.pgBatchNoIdx),
+        sqDialogue: await run(envs.sqDialogue),
+        sqBatch: await run(envs.sqBatch),
+        sqBatchNoIdx: await run(envs.sqBatchNoIdx),
       };
       for (let i = 0; i < commands.length; i++) {
         const cmd = commands[i]!;
@@ -1179,9 +1231,12 @@ oracleProperty<readonly TransportCmd[], null>({
           observe("reach", "arrayBatchPostRollbackAttribution");
         }
       }
+      if (!transportCoverage(commands, out).length)
+        observe("reach", "transportPairsAndUnindexedArrays");
       observe("traces", out);
     } catch (err) {
-      observe("error", err instanceof Error ? err.message : String(err));
+      if (!(err instanceof UnexpectedStepRefusal)) throw err;
+      observe("error", err.message);
     }
   },
   check: (commands, observations) => {
@@ -1190,7 +1245,7 @@ oracleProperty<readonly TransportCmd[], null>({
       return violation(
         "traces.runtime",
         `unexpected transport error: ${String(errObs.value)}`,
-        "dialogue === batch-only === batch-only-no-index"
+        "transport only returns declared refusals"
       );
     }
     const out = observations.find((o) => o.checkpoint === "traces")?.value as
@@ -1202,6 +1257,18 @@ oracleProperty<readonly TransportCmd[], null>({
         "missing transport trace observation",
         "dialogue === batch-only === batch-only-no-index"
       );
+    }
+    for (const { checkpoint, value } of observations) {
+      if (checkpoint !== "arrayRollback") continue;
+      if (!Array.isArray(value) || value.length !== 2)
+        throw new Error("Missing rollback snapshots");
+      const diff = differs(
+        checkpoint,
+        "rejected array leaves every table unchanged",
+        value[1],
+        value[0]
+      );
+      if (diff) return diff;
     }
     // Indexed batches must match interactive dialogue step-for-step, including
     // exact blamed models on array-batch assertion failures.
@@ -1217,11 +1284,8 @@ oracleProperty<readonly TransportCmd[], null>({
       );
       if (diff) return diff;
     }
-    // Unindexed batches (D1 / neon-http, no statementIndex) must match dialogue
-    // identically except on multi-operation array batches whose guards follow an
-    // earlier write and disagree: there, post-rollback probing must NEVER blame
-    // an innocent guard (such as `author` satisfied by an earlier create) and
-    // must keep the failure as an unattributed `NestedWriteAssertionError`.
+    // Standalone writes recheck their premises after rollback. In an array,
+    // rollback can undo the earlier create that satisfied the author guard.
     for (const [label, actual, reference] of [
       ["pgBatchNoIdx vs pgDialogue", out.pgBatchNoIdx, out.pgDialogue],
       ["sqBatchNoIdx vs sqDialogue", out.sqBatchNoIdx, out.sqDialogue],
@@ -1241,11 +1305,19 @@ oracleProperty<readonly TransportCmd[], null>({
           cmd.kind === "arrayBatchCreateUpdatePost" &&
           !ref.ok &&
           (ref.errorClass === "NotFoundError" ||
-            ref.errorClass === "NestedWriteError") &&
-          !act.ok &&
-          act.errorClass === "NestedWriteAssertionError" &&
-          act.blamedModel === undefined
+            ref.errorClass === "NestedWriteError")
         ) {
+          const refusal = differs(
+            `${label}.steps[${i}]`,
+            "ambiguous array guards cannot identify an owner",
+            act,
+            {
+              ok: false,
+              errorClass: "NestedWriteAssertionError",
+              errorCode: VibORMErrorCode.NESTED_WRITE_ASSERTION_FAILED,
+            }
+          );
+          if (refusal) return refusal;
           continue;
         }
         const stepDiff = differs(
@@ -1258,6 +1330,13 @@ oracleProperty<readonly TransportCmd[], null>({
       }
     }
     // Cross-dialect final state & success/failure parity
+    const crossOutcome = differs(
+      "sqlite vs postgres step outcomes",
+      "dialogue === batch-only === batch-only-no-index",
+      out.sqDialogue.steps.map((step) => step.ok),
+      out.pgDialogue.steps.map((step) => step.ok)
+    );
+    if (crossOutcome) return crossOutcome;
     const crossState = differs(
       "sqDialogue.finalState vs pgDialogue.finalState",
       "dialogue === batch-only === batch-only-no-index",
@@ -1268,6 +1347,26 @@ oracleProperty<readonly TransportCmd[], null>({
     return pass;
   },
   calibrations: [
+    {
+      name: "rejects identical partial commits across every transport",
+      law: "rejected array leaves every table unchanged",
+      history: { fixed: "rollback-after-missing-post" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "arrayRollback" && Array.isArray(o.value)
+            ? {
+                ...o,
+                value: [
+                  o.value[0],
+                  {
+                    ...o.value[1],
+                    authors: [...o.value[1].authors, { id: "a3" }],
+                  },
+                ],
+              }
+            : o
+        ),
+    },
     {
       name: "rejects wrong statement blamed in batch error attribution",
       law: "dialogue === batch-only === batch-only-no-index",
@@ -1539,10 +1638,11 @@ oracleProperty<BudgetScenario, null>({
   id: "viborm.write.bind-budget-chunking-invariance",
   law: {
     statement:
-      "Bind-budget chunking (`limit = 7`, `limit = 100`, `unlimited`) produces identical returned rows, mutation counts, batched lookups, and final tables on SQLite3 (interactive and batch-only) and PGlite, and `compileBindBudgetChunks` partitions `[0, N)` without exceeding the budget.",
+      "Returned rows, delete counts, batched lookups, nested entries and final items agree across bind limits of 7, 100 and unlimited on SQLite3 and PGlite, including batch-only SQLite3 at 7. compileBindBudgetChunks partitions [0, N) contiguously within each tested budget.",
     authority:
-      "src/query-engine/bind-budget.ts & src/query-engine/raptor3/write/send.ts",
-    limits: "Single-item bind counts stay <= 7.",
+      "docs/content/docs/internals/performance.mdx — findUnique, createMany and createManyAndReturn; ELEGANCE.md — 7. Semantics do not follow physical packaging",
+    limits:
+      "Partition boundaries are internal. No single oversized item is exercised. Single-item bind counts stay <= 7.",
   },
   owns: [
     "src/query-engine/bind-budget.ts",
@@ -1803,8 +1903,29 @@ test.each([
 });
 
 // =============================================================================
-// 3. Loose Transport `unproven` & `unsaid` Certainty / Progress Oracle
+// Loose Transport `unproven` & `unsaid` Certainty / Progress Oracle
 // =============================================================================
+
+// A provider error is normalized and its message is redacted. Give each
+// injected failure a distinct SQLSTATE that survives that boundary.
+type FaultCode = "TX001" | "TX002" | "TX003";
+class TransportFault extends Error {
+  readonly code: FaultCode;
+  constructor(code: FaultCode) {
+    super("simulated transport disconnect");
+    this.code = code;
+  }
+}
+
+function isTransportFault(error: unknown, code: FaultCode) {
+  return (
+    error instanceof QueryError &&
+    error.code === VibORMErrorCode.QUERY_FAILED &&
+    error.cause instanceof Error &&
+    "code" in error.cause &&
+    error.cause.code === code
+  );
+}
 
 class FaultableLooseBatchSQLite3Driver extends BatchOnlySQLite3Driver {
   #failNextExec = false;
@@ -1831,7 +1952,7 @@ class FaultableLooseBatchSQLite3Driver extends BatchOnlySQLite3Driver {
   ): Promise<QueryResult<T>> {
     if (this.#failNextExec) {
       this.#failNextExec = false;
-      throw new Error("simulated loose transport disconnect");
+      throw new TransportFault("TX001");
     }
     return super.execute<T>(client, sqlText, params, context);
   }
@@ -1842,7 +1963,7 @@ class FaultableLooseBatchSQLite3Driver extends BatchOnlySQLite3Driver {
   ): Promise<QueryResult<T>[]> {
     if (this.#failNextBatch) {
       this.#failNextBatch = false;
-      throw new Error("simulated loose batch disconnect");
+      throw new TransportFault("TX003");
     }
     return super.executeBatch<T>(client, queries);
   }
@@ -1871,7 +1992,7 @@ class FaultableTxSQLite3Driver extends SQLite3Driver {
       this.#execCount += 1;
       if (this.#execCount === this.#failOnExec) {
         this.#failOnExec = null;
-        throw new Error("simulated transactional disconnect");
+        throw new TransportFault("TX002");
       }
     }
     return super.execute<T>(client, sqlText, params, context);
@@ -1892,6 +2013,9 @@ const LOOSE_CERTAINTY_CASES: readonly LooseCertaintyCase[] = [
 interface LooseCertaintyOutcome {
   readonly rejected: boolean;
   readonly looseSettledCertainties: readonly string[];
+  readonly txRejected?: boolean;
+  readonly txRows?: number;
+  readonly looseRows?: number;
   readonly txSettledCertainties?: readonly string[];
   readonly hasCommittedProgress?: boolean;
   readonly mayHaveCommittedSegment?: boolean;
@@ -1905,6 +2029,9 @@ function expectedLooseCertainty(
       return {
         rejected: true,
         looseSettledCertainties: ["may-have-committed"],
+        txRejected: true,
+        txRows: 0,
+        looseRows: 0,
         txSettledCertainties: [],
       };
     case "loose-unique-conflict-omits-may-have-committed":
@@ -1930,15 +2057,16 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
   id: "viborm.write.transport-loose-certainty-and-progress",
   law: {
     statement:
-      "On a loose batch-only transport, a non-conflict transport error marks the failure unproven and reports certainty 'may-have-committed' to settled callbacks (while transactional nested rollbacks and first-statement UniqueConstraintError do not), and an unattributed multi-statement batch failure marks the error unsaid and attaches mayHaveCommittedSegment: true.",
+      "Injected loose transport failures reject and notify settled with may-have-committed. The unattributed batch failure also reports record series progress with mayHaveCommittedSegment set to true. A duplicate-key refusal and a transactional rollback leave settled silent.",
     authority:
-      "src/query-engine/raptor3/write/send.ts & src/query-engine/raptor3/write/index.ts",
+      "docs/content/docs/extensions/create.mdx — Act after the commit: settled; docs/content/docs/client/errors.mdx — Retrying",
     limits:
-      "Uses FaultableLooseBatchSQLite3Driver vs FaultableTxSQLite3Driver on local SQLite3.",
+      "The public outcome concerns durability. Exact segment metadata is exploratory. Internal markers are inferred only through visible effects. Uses FaultableLooseBatchSQLite3Driver vs FaultableTxSQLite3Driver on local SQLite3.",
   },
   owns: [
     "src/query-engine/raptor3/write/send.ts",
     "src/query-engine/raptor3/write/index.ts",
+    "src/query-engine/raptor3/shared/sql-operation-context.ts",
   ],
   histories: {
     enumerated: LOOSE_CERTAINTY_CASES,
@@ -1982,13 +2110,15 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
           await looseClient.author.create({
             data: { id: "a1", email: "a1@test.dev", name: "Alice" },
           });
-        } catch {
+        } catch (error) {
+          if (!isTransportFault(error, "TX001")) throw error;
           rejected = true;
         } finally {
           looseDriver.disarm();
         }
 
         // Transactional multi-statement nested write rolling back at statement 2 must NOT fire settled
+        let txRejected = false;
         txDriver.armFaultAtExec(2);
         try {
           await txClient.author.create({
@@ -1999,8 +2129,9 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
               posts: { create: [{ id: "p1", title: "First" }] },
             },
           });
-        } catch {
-          // expected rollback
+        } catch (error) {
+          if (!isTransportFault(error, "TX002")) throw error;
+          txRejected = true;
         } finally {
           txDriver.disarm();
         }
@@ -2008,6 +2139,9 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
         observe("result", {
           rejected,
           looseSettledCertainties: looseCertainties,
+          txRejected,
+          txRows: await txBase.author.count(),
+          looseRows: await looseBase.author.count(),
           txSettledCertainties: txCertainties,
         } satisfies LooseCertaintyOutcome);
         return;
@@ -2022,7 +2156,8 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
           await looseClient.author.create({
             data: { id: "a1", email: "a1@test.dev", name: "Dup" },
           });
-        } catch {
+        } catch (error) {
+          if (!(error instanceof UniqueConstraintError)) throw error;
           rejected = true;
         }
         observe("result", {
@@ -2048,6 +2183,7 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
           },
         });
       } catch (err) {
+        if (!isTransportFault(err, "TX003")) throw err;
         caught = err;
       } finally {
         looseDriver.disarm();
@@ -2081,7 +2217,7 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
       return violation(
         "error",
         `loose certainty oracle threw: ${String(err)}`,
-        "loose transport certainty and progress contract"
+        "loose transport only returns expected faults"
       );
     }
     const actual = observations.find((o) => o.checkpoint === "result")?.value;
@@ -2101,6 +2237,9 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
     if (!res?.rejected || obs.some((o) => o.checkpoint === "error")) return [];
     if (
       kind === "loose-single-statement-error-signals-may-have-committed" &&
+      res.txRejected &&
+      res.txRows === 0 &&
+      res.looseRows === 0 &&
       res.looseSettledCertainties.includes("may-have-committed") &&
       (res.txSettledCertainties?.length ?? -1) === 0
     ) {
@@ -2123,6 +2262,27 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
   },
   calibrations: [
     {
+      name: "rejects replay after a one-shot failure",
+      law: "loose transport certainty and progress contract",
+      history: {
+        enumerated: "loose-single-statement-error-signals-may-have-committed",
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...expectedLooseCertainty(
+                    "loose-single-statement-error-signals-may-have-committed"
+                  ),
+                  looseRows: 1,
+                },
+              }
+            : o
+        ),
+    },
+    {
       name: "rejects missing may-have-committed certainty on loose transport failure",
       law: "loose transport certainty and progress contract",
       history: {
@@ -2140,6 +2300,459 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
               }
             : o
         ),
+    },
+  ],
+});
+
+type Capacity = "exact" | "overflow" | "fractional" | "zero";
+
+const capacities: Record<Capacity, number> = {
+  exact: 2,
+  overflow: 1,
+  fractional: 1.5,
+  zero: 0,
+};
+
+class CountedSQLite extends ConfigurableSQLite3Driver {
+  sends = 0;
+  inserts = 0;
+  protected override execute<T>(...args: Parameters<SQLite3Driver["execute"]>) {
+    this.sends++;
+    if (args[1].trimStart().startsWith("INSERT")) this.inserts++;
+    return super.execute<T>(...args);
+  }
+}
+
+// A BEFORE trigger makes the collision deterministic on every attempt.
+// The provider reports the columns actually refused, even for a trigger's
+// write. Its inner insert is not another VibORM dispatch.
+type Refusal = "selected" | "other-table" | "other-column";
+oracleProperty<Refusal, unknown>({
+  id: "viborm.write.sqlite-conflict-attribution",
+  law: {
+    statement:
+      "A standalone upsert that observed an absent key can retry once after rollback only for a conflict on that table and that selected key. A second refusal leaves no new row.",
+    authority:
+      "src/query-engine/raptor3/AGENTS.md — exact failed-INSERT attribution and the one-recovery allowance",
+    limits:
+      "SQLite3 with real uniqueness errors from a BEFORE trigger or a second unique column. Exercises SQLite's installed constraint identities. No fallback adapter, concurrent scheduling, native upsert or borrowed transaction.",
+  },
+  owns: [
+    "src/query-engine/raptor3/write/statements.ts",
+    "src/query-engine/raptor3/write/store.ts",
+    "src/query-engine/raptor3/write/index.ts",
+  ],
+  histories: {
+    enumerated: ["other-table", "other-column", "selected"],
+    states: ["other-table", "other-column", "selected"],
+  },
+  label: (shape) => shape,
+  model: (shape) => ({
+    attempts: shape === "selected" ? 2 : 1,
+    table: shape === "other-table" ? "tag" : "author",
+    columns: [shape === "other-column" ? "email" : "id"],
+    inserted: null,
+  }),
+  driver: async (shape, observe) => {
+    const driver = new CountedSQLite({});
+    const client = createClient({ schema: txSchema, driver });
+    try {
+      await push(client);
+      if (shape === "other-table") {
+        await client.tag.create({ data: { id: "taken", label: "existing" } });
+        await client.$executeRaw(sql`CREATE TRIGGER foreign_conflict BEFORE INSERT ON author
+          BEGIN INSERT INTO tag(id, label) VALUES ('taken', 'other'); END`);
+      } else if (shape === "selected") {
+        await client.$executeRaw(sql`CREATE TRIGGER selected_conflict BEFORE INSERT ON author
+          WHEN NEW.name = 'candidate'
+          BEGIN INSERT INTO author(id, email, name) VALUES (NEW.id, 'winner@example.org', 'winner'); END`);
+      } else {
+        await client.author.create({
+          data: { id: "other", email: "taken@example.org", name: "existing" },
+        });
+      }
+      driver.inserts = 0;
+      try {
+        await client.author.upsert({
+          where: { id: "new" },
+          create: { id: "new", name: "candidate", email: "taken@example.org" },
+          update: {},
+        });
+        observe("conflict", "unexpected success");
+      } catch (error) {
+        if (
+          !(
+            error instanceof UniqueConstraintError &&
+            error.code === VibORMErrorCode.UNIQUE_CONSTRAINT
+          )
+        )
+          throw error;
+        observe("conflict", {
+          attempts: driver.inserts,
+          table: error.meta.table,
+          columns: error.meta.columns,
+          inserted: await client.author.findUnique({ where: { id: "new" } }),
+        });
+      }
+    } finally {
+      await client.$disconnect();
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(
+      "conflict",
+      "only the selected key retries",
+      trace[0]?.value,
+      expected
+    ) ?? pass,
+  reached: (shape, trace, expected) =>
+    differs(
+      "conflict",
+      "only the selected key retries",
+      trace[0]?.value,
+      expected
+    )
+      ? []
+      : [shape],
+  calibrations: [
+    {
+      name: "retries a collision on another table",
+      law: "only the selected key retries",
+      history: { enumerated: "other-table" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: { attempts: 2, table: "tag", columns: ["id"], inserted: null },
+        })),
+    },
+  ],
+});
+
+const seriesNode = s.model({
+  id: s.int().id().increment(),
+  code: s.string().unique(),
+  parentId: s.int().nullable(),
+  parent: s
+    .toOne(() => seriesNode)
+    .name("line")
+    .fields("parentId")
+    .references("id"),
+  children: s.toMany(() => seriesNode).name("line"),
+});
+type SeriesCase = "independent" | "dependent" | "split";
+
+oracleProperty<SeriesCase, unknown>({
+  id: "viborm.write.generated-series-keys",
+  law: {
+    statement:
+      "A later createMany member can connect to an earlier member by its unique code. The returned subset preserves input order and the stored link uses that member's generated primary key even when both inserts fit in one statement.",
+    authority:
+      "docs/content/docs/client/(create)/create-many.mdx — relation-bearing rows and scalar select",
+    limits:
+      "A two-row recursive SQLite3 insertion with one generated key per row. The dependent pair runs in an atomic array batch. Interactive controls have four binds for both independent rows or three for a forced split.",
+  },
+  owns: [
+    "src/query-engine/raptor3/write/store.ts",
+    "src/query-engine/raptor3/write/verbs.ts",
+  ],
+  histories: {
+    enumerated: ["dependent", "independent", "split"],
+    states: ["dependent", "independent", "split"],
+  },
+  label: (shape) => shape,
+  model: (shape) => ({
+    returned: [{ code: "z" }, { code: "a" }],
+    links: [
+      { code: "z", parentId: 1 },
+      { code: "a", parentId: shape === "independent" ? 1 : 2 },
+    ],
+  }),
+  driver: async (shape, observe) => {
+    const driver =
+      shape === "dependent"
+        ? new BatchOnlySQLite3Driver({})
+        : new ConfigurableSQLite3Driver({
+            maxBindParametersPerStatement: shape === "split" ? 3 : 4,
+          });
+    const client = createClient({ schema: { seriesNode }, driver });
+    try {
+      await push(client);
+      await client.seriesNode.create({ data: { code: "root" } });
+      const create = client.seriesNode.createMany({
+        data: [
+          { code: "z", parentId: 1 },
+          {
+            code: "a",
+            parent: {
+              connect: { code: shape === "independent" ? "root" : "z" },
+            },
+          },
+        ],
+        select: { code: true },
+      });
+      // The generated key can be carried between the two statements of
+      // an atomic SQLite batch. Losing that plan is a typed array refusal.
+      const returned =
+        shape === "dependent"
+          ? await client.$transaction([create]).then(
+              ([rows]) => rows,
+              (error: unknown) => {
+                if (
+                  !(
+                    error instanceof TransactionError &&
+                    error.code === VibORMErrorCode.TRANSACTION_FAILED &&
+                    error.meta.method === "$transaction([...])" &&
+                    error.message.includes(
+                      "cannot batch atomically without transactions"
+                    )
+                  )
+                )
+                  throw error;
+                return "unbatchable";
+              }
+            )
+          : await create;
+      const links = await client.seriesNode.findMany({
+        where: { id: { gt: 1 } },
+        orderBy: { id: "asc" },
+        select: { code: true, parentId: true },
+      });
+      observe("series", { returned, links });
+    } finally {
+      await client.$disconnect();
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(
+      "series",
+      "generated keys feed later members",
+      trace[0]?.value,
+      expected
+    ) ?? pass,
+  reached: (shape, trace, expected) =>
+    differs(
+      "series",
+      "generated keys feed later members",
+      trace[0]?.value,
+      expected
+    )
+      ? []
+      : [shape],
+  calibrations: [
+    {
+      name: "reuses the root id in the second row",
+      law: "generated keys feed later members",
+      history: { enumerated: "dependent" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            returned: [{ code: "z" }, { code: "a" }],
+            links: [
+              { code: "z", parentId: 1 },
+              { code: "a", parentId: 1 },
+            ],
+          },
+        })),
+    },
+  ],
+});
+
+oracleProperty<Capacity, unknown>({
+  id: "viborm.write.statement-capacity",
+  law: {
+    statement:
+      "Only a positive integer declares a bind limit. Two distinct values fit a two-slot statement. One slot refuses it before provider execution, with no row inserted.",
+    authority:
+      "docs/content/docs/internals/drivers.mdx — maxBindParametersPerStatement requires splitting or refusing an oversized statement before dispatch. Invalid limits are probed against the normalization contract in src/drivers/bind-parameter-capacity.ts.",
+    limits:
+      "Typed SQLite3 statement with two distinct binds. Placeholder reuse and multi-row splitting are independent.",
+  },
+  owns: [
+    "src/drivers/bind-parameter-capacity.ts",
+    "src/drivers/driver-instrumentation.ts",
+  ],
+  histories: {
+    enumerated: ["exact", "overflow", "fractional", "zero"],
+    states: ["overflowBeforeSend", "nonIntegerIgnored"],
+  },
+  reached: (kind, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "insert")?.value;
+    if (differs("insert", "statement capacity", actual, expected)) return [];
+    if (kind === "overflow") return ["overflowBeforeSend"];
+    if (kind === "fractional") return ["nonIntegerIgnored"];
+    return [];
+  },
+  label: (kind) => kind,
+  model: (kind) =>
+    kind === "overflow"
+      ? { refused: true, sends: 0, rows: [] }
+      : { refused: false, sends: 1, rows: [{ id: "a", label: "b" }] },
+  driver: async (kind, observe) => {
+    const driver = new CountedSQLite({
+      maxBindParametersPerStatement: capacities[kind],
+    });
+    try {
+      await driver._executeRaw(
+        "CREATE TABLE entry (id TEXT PRIMARY KEY, label TEXT)"
+      );
+      let refused = false;
+      try {
+        await driver._execute(sql`INSERT INTO entry VALUES (${"a"}, ${"b"})`);
+      } catch (error) {
+        if (
+          !(
+            error instanceof UnsupportedOperationError &&
+            error.code === VibORMErrorCode.UNSUPPORTED_OPERATION &&
+            error.message.includes("statement needs 2 bind params")
+          )
+        )
+          throw error;
+        refused = true;
+      }
+      const { rows } = await driver._executeRaw("SELECT id, label FROM entry");
+      observe("insert", { refused, sends: driver.sends, rows });
+    } finally {
+      await driver.disconnect();
+    }
+  },
+  check: (_kind, trace, expected) =>
+    differs(
+      "insert",
+      "statement capacity",
+      trace.find((o) => o.checkpoint === "insert")?.value,
+      expected
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "refusal after a provider send is too late",
+      law: "statement capacity",
+      history: { enumerated: "overflow" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: { refused: true, sends: 1, rows: [] },
+        })),
+    },
+  ],
+});
+
+type BatchOrder = "typed first" | "verbatim first";
+
+function expectedBatch(order: BatchOrder) {
+  const typed = [{ label: "rewritten" }];
+  const verbatim = [{ label: "literal" }];
+  const model = [{ id: "i", label: "original", score: 7 }];
+  return {
+    rewrites: ["$queryRaw", "findMany"],
+    rawSlots:
+      order === "typed first" ? [false, true, false] : [true, false, false],
+    copiedRawSlots: [false, false, false],
+    results:
+      order === "typed first"
+        ? [typed, verbatim, model]
+        : [verbatim, typed, model],
+  };
+}
+
+oracleProperty<BatchOrder, unknown>({
+  id: "viborm.write.batch-provenance",
+  law: {
+    statement:
+      "A native batch rewrites safe SQL and the model read once each, leaves verbatim SQL alone and returns each result in the corresponding slot. Only the original verbatim member carries raw execution authority. Object spread cannot transfer it.",
+    authority:
+      "AGENTS.md rules 5 and 6, prepared statement provenance and logical statement rewrites",
+    limits:
+      "SQLite3 batch-only fixture, two raw reads and one model collection. No network retries.",
+  },
+  owns: [
+    "src/drivers/prepared-statement-provenance.ts",
+    "src/drivers/driver-batch-query-kind.ts",
+    "src/query-engine/raptor3/shared/sql-operation-context.ts",
+  ],
+  histories: {
+    enumerated: ["typed first", "verbatim first"],
+    states: ["typedAfterVerbatim"],
+  },
+  reached: (kind, trace, expected) =>
+    kind === "verbatim first" &&
+    trace.some(
+      (o) =>
+        o.checkpoint === "batch" &&
+        !differs("batch", "typed batch provenance", o.value, expected)
+    )
+      ? ["typedAfterVerbatim"]
+      : [],
+  label: (kind) => kind,
+  model: expectedBatch,
+  driver: async (order, observe) => {
+    const rawSlots: boolean[] = [];
+    const copiedRawSlots: boolean[] = [];
+    class ObservedBatch extends BatchOnlySQLite3Driver {
+      protected override executeBatch<T>(
+        client: Database.Database,
+        queries: BatchQuery[]
+      ) {
+        for (const query of queries) {
+          rawSlots.push(isVerbatimBatchQuery(query));
+          copiedRawSlots.push(isVerbatimBatchQuery({ ...query }));
+        }
+        return super.executeBatch<T>(client, queries);
+      }
+    }
+    const driver = new ObservedBatch({});
+    const rewrites: (string | undefined)[] = [];
+    const client = createClient({ schema: budgetSchema, driver }).$extends(
+      extension(
+        "track-typed-members",
+        unit(
+          (u, next) => {
+            rewrites.push(u.operation);
+            return u.operation === "$queryRaw"
+              ? next(sql`SELECT ${"rewritten"} AS label`)
+              : next();
+          },
+          ["statement"],
+          { rewrites: true }
+        )
+      )
+    );
+    try {
+      await driver._executeRaw(
+        'CREATE TABLE "chunkItem" (id TEXT PRIMARY KEY, label TEXT, score INTEGER)'
+      );
+      await driver._executeRaw(
+        "INSERT INTO chunkItem VALUES ('i', 'original', 7)"
+      );
+      const typed = client.$queryRaw(sql`SELECT ${"original"} AS label`);
+      const verbatim = client.$queryRawUnsafe("SELECT 'literal' AS label");
+      const model = client.chunkItem.findMany();
+      const results =
+        order === "typed first"
+          ? await client.$transaction([typed, verbatim, model])
+          : await client.$transaction([verbatim, typed, model]);
+      observe("batch", { rewrites, results, rawSlots, copiedRawSlots });
+    } finally {
+      await driver.disconnect();
+    }
+  },
+  check: (_kind, trace, expected) =>
+    differs(
+      "batch",
+      "typed batch provenance",
+      trace.find((o) => o.checkpoint === "batch")?.value,
+      expected
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "a copied typed statement must still be rewritten",
+      law: "typed batch provenance",
+      history: { enumerated: "typed first" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: { ...expectedBatch("typed first"), rewrites: ["findMany"] },
+        })),
     },
   ],
 });

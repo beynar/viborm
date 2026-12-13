@@ -1,3 +1,4 @@
+import { UniqueConstraintError } from "@errors";
 import { scheduleFrom } from "@tanstack/oracles";
 import fc from "fast-check";
 
@@ -43,22 +44,23 @@ export interface TxSnapshot {
     readonly amount: number;
   }[];
   readonly rootThrew: boolean;
+  readonly events: readonly NestedTxState[];
 }
 
 export interface LedgerTxHandle {
   readonly ledger: {
     findUnique: (args: {
       where: { id: string };
-    }) => Promise<{ id: string; amount: number } | null>;
+    }) => PromiseLike<{ id: string; amount: number } | null>;
     create: (args: {
       data: { id: string; amount: number };
-    }) => Promise<{ id: string; amount: number }>;
+    }) => PromiseLike<{ id: string; amount: number }>;
     update: (args: {
       where: { id: string };
       data: { amount: number };
-    }) => Promise<{ id: string; amount: number }>;
+    }) => PromiseLike<{ id: string; amount: number }>;
   };
-  $transaction: <T>(fn: (tx: unknown) => Promise<T>) => Promise<T>;
+  $transaction: <T>(fn: (tx: LedgerTxHandle) => Promise<T>) => Promise<T>;
 }
 
 export class BusinessRollbackError extends Error {
@@ -66,6 +68,25 @@ export class BusinessRollbackError extends Error {
     super(`business:${tag}`);
     this.name = "BusinessRollbackError";
   }
+}
+
+const expectedDuplicateRollbacks = new WeakSet<object>();
+
+function isExpectedTxRollback(error: unknown) {
+  return (
+    error instanceof BusinessRollbackError ||
+    (error instanceof UniqueConstraintError &&
+      expectedDuplicateRollbacks.has(error))
+  );
+}
+
+class ModelDuplicate extends Error {}
+
+function checkModelRollback(error: unknown) {
+  if (
+    !(error instanceof BusinessRollbackError || error instanceof ModelDuplicate)
+  )
+    throw error;
 }
 
 export const LEDGER_KEYS = ["a", "b", "c", "d"] as const;
@@ -80,7 +101,8 @@ function modelRunSteps(
   steps: readonly TxNode[],
   state: Map<string, number>,
   reads: (number | null)[],
-  pendingWrites: WriteRecord[]
+  pendingWrites: WriteRecord[],
+  events: Set<NestedTxState>
 ): void {
   for (const step of steps) {
     switch (step.kind) {
@@ -100,7 +122,8 @@ function modelRunSteps(
       }
       case "duplicateFail": {
         if (state.has(step.key)) {
-          throw new Error(`duplicate:${step.key}`);
+          events.add("sqlDuplicateRollback");
+          throw new ModelDuplicate(`duplicate:${step.key}`);
         }
         state.set(step.key, 999);
         pendingWrites.push({ kind: "create", key: step.key, amount: 999 });
@@ -113,12 +136,14 @@ function modelRunSteps(
         const saved = new Map(state);
         const childWrites: WriteRecord[] = [];
         try {
-          modelRunSteps(step.steps, state, reads, childWrites);
+          modelRunSteps(step.steps, state, reads, childWrites, events);
           pendingWrites.push(...childWrites);
         } catch (error) {
+          checkModelRollback(error);
           state.clear();
           for (const [k, v] of saved) state.set(k, v);
           if (!step.caught) throw error;
+          events.add("caughtNestedSavepointRollback");
         }
         break;
       }
@@ -132,11 +157,13 @@ function modelRunSteps(
           const saved = new Map(state);
           const childWrites: WriteRecord[] = [];
           try {
-            modelRunSteps(branch.steps, state, reads, childWrites);
+            modelRunSteps(branch.steps, state, reads, childWrites, events);
             pendingWrites.push(...childWrites);
           } catch (error) {
+            checkModelRollback(error);
             state.clear();
             for (const [k, v] of saved) state.set(k, v);
+            if (branch.caught) events.add("caughtNestedSavepointRollback");
             if (!(branch.caught || hasUncaught)) {
               firstUncaught = error;
               hasUncaught = true;
@@ -144,6 +171,8 @@ function modelRunSteps(
           }
         }
         if (hasUncaught) throw firstUncaught;
+        if (step.branches.length > 1)
+          events.add("concurrentSiblingsSerialized");
         break;
       }
       default: {
@@ -159,13 +188,17 @@ export function modelNestedTxTree(history: NestedTxHistory): TxSnapshot {
   const state = new Map(initial);
   const reads: (number | null)[] = [];
   const pendingWrites: WriteRecord[] = [];
+  const events = new Set<NestedTxState>();
   let rootThrew = false;
   try {
-    modelRunSteps(history.steps, state, reads, pendingWrites);
-  } catch {
+    modelRunSteps(history.steps, state, reads, pendingWrites, events);
+    if (pendingWrites.length) events.add("rootCommittedWithWrites");
+  } catch (error) {
+    checkModelRollback(error);
     state.clear();
     for (const [k, v] of initial) state.set(k, v);
     pendingWrites.length = 0;
+    events.add("rootRolledBack");
     rootThrew = !history.rootCaught;
   }
   const rows: Record<string, number> = {};
@@ -178,14 +211,37 @@ export function modelNestedTxTree(history: NestedTxHistory): TxSnapshot {
     rows,
     reads,
     committedWrites: pendingWrites,
+    events: [...events].sort(),
     rootThrew,
   };
+}
+
+// A caught root rejection still rolled back. Only enter states observed by
+// executed commands, including branches that ran before a later rollback.
+export async function observeNestedTx(
+  history: NestedTxHistory,
+  run: (reads: (number | null)[], events: Set<NestedTxState>) => Promise<void>,
+  committed: readonly unknown[]
+) {
+  const reads: (number | null)[] = [];
+  const events = new Set<NestedTxState>();
+  let rootThrew = false;
+  try {
+    await run(reads, events);
+    if (committed.length) events.add("rootCommittedWithWrites");
+  } catch (error) {
+    if (!isExpectedTxRollback(error)) throw error;
+    events.add("rootRolledBack");
+    rootThrew = !history.rootCaught;
+  }
+  return { reads, rootThrew, events: [...events].sort() };
 }
 
 export async function execNestedTxSteps(
   tx: LedgerTxHandle,
   steps: readonly TxNode[],
-  reads: (number | null)[]
+  reads: (number | null)[],
+  events: Set<NestedTxState>
 ): Promise<void> {
   for (const step of steps) {
     switch (step.kind) {
@@ -213,9 +269,15 @@ export async function execNestedTxSteps(
         break;
       }
       case "duplicateFail": {
-        await tx.ledger.create({
-          data: { id: step.key, amount: 999 },
-        });
+        try {
+          await tx.ledger.create({ data: { id: step.key, amount: 999 } });
+        } catch (error) {
+          if (error instanceof UniqueConstraintError) {
+            expectedDuplicateRollbacks.add(error);
+            events.add("sqlDuplicateRollback");
+          }
+          throw error;
+        }
         break;
       }
       case "throwBusiness": {
@@ -224,28 +286,38 @@ export async function execNestedTxSteps(
       case "nested": {
         try {
           await tx.$transaction(async (child) => {
-            await execNestedTxSteps(child as LedgerTxHandle, step.steps, reads);
+            await execNestedTxSteps(child, step.steps, reads, events);
           });
         } catch (error) {
-          if (!step.caught) throw error;
+          if (!(step.caught && isExpectedTxRollback(error))) throw error;
+          events.add("caughtNestedSavepointRollback");
         }
         break;
       }
       case "concurrentNested": {
         const scheduler = scheduleFrom(step.choices);
         let settled = false;
+        let activeSiblings = 0;
+        let overlapped = false;
+        const entryOrder: number[] = [];
+        const exitOrder: number[] = [];
         const branchPromises = step.branches.map((branch, idx) =>
           tx
             .$transaction(async (child) => {
-              await scheduler.schedule(undefined, `b${idx}-start`, `b${idx}`);
-              await execNestedTxSteps(
-                child as LedgerTxHandle,
-                branch.steps,
-                reads
-              );
+              if (activeSiblings > 0) overlapped = true;
+              activeSiblings += 1;
+              entryOrder.push(idx);
+              try {
+                await scheduler.schedule(undefined, `b${idx}-start`, `b${idx}`);
+                await execNestedTxSteps(child, branch.steps, reads, events);
+              } finally {
+                exitOrder.push(idx);
+                activeSiblings -= 1;
+              }
             })
             .catch((error: unknown) => {
-              if (!branch.caught) throw error;
+              if (!(branch.caught && isExpectedTxRollback(error))) throw error;
+              events.add("caughtNestedSavepointRollback");
             })
         );
         const waitAll = Promise.allSettled(branchPromises).finally(() => {
@@ -259,10 +331,27 @@ export async function execNestedTxSteps(
           if (!settled) await nextImmediate();
         }
         const outcomes = await waitAll;
+        const fifoOrder =
+          entryOrder.length === step.branches.length &&
+          exitOrder.length === step.branches.length &&
+          entryOrder.every((id, pos) => id === pos && exitOrder[pos] === pos);
+        if (overlapped || !fifoOrder) {
+          throw new Error(
+            `concurrent nested siblings violated serialization: overlapped=${overlapped}, entry=${JSON.stringify(entryOrder)}, exit=${JSON.stringify(exitOrder)}`
+          );
+        }
+        for (const outcome of outcomes) {
+          if (
+            outcome.status === "rejected" &&
+            !isExpectedTxRollback(outcome.reason)
+          )
+            throw outcome.reason;
+        }
         const firstRejected = outcomes.find((o) => o.status === "rejected");
         if (firstRejected && firstRejected.status === "rejected") {
           throw firstRejected.reason;
         }
+        if (outcomes.length > 1) events.add("concurrentSiblingsSerialized");
         break;
       }
       default: {
@@ -337,6 +426,42 @@ export const FIXED_NESTED_TX_TREES: readonly {
   readonly name: string;
   readonly history: NestedTxHistory;
 }[] = [
+  {
+    name: "a-duplicate-attempt-on-a-fresh-key-commits",
+    history: {
+      rootCaught: false,
+      steps: [
+        {
+          kind: "nested",
+          caught: true,
+          steps: [{ kind: "duplicateFail", key: "b" }],
+        },
+      ],
+    },
+  },
+  {
+    name: "a-caught-child-abort-with-no-outer-writes-still-commits",
+    history: {
+      rootCaught: false,
+      steps: [
+        {
+          kind: "nested",
+          caught: true,
+          steps: [{ kind: "throwBusiness", tag: "mid" }],
+        },
+      ],
+    },
+  },
+  {
+    name: "a-caught-root-abort-skips-the-unexecuted-duplicate",
+    history: {
+      rootCaught: true,
+      steps: [
+        { kind: "throwBusiness", tag: "abort-all" },
+        { kind: "duplicateFail", key: "a" },
+      ],
+    },
+  },
   {
     name: "depth-4-caught-inner-rollback-preserves-outer-and-drops-inner-settled",
     history: {
@@ -456,24 +581,6 @@ export const NESTED_TX_STATES = [
 
 export type NestedTxState = (typeof NESTED_TX_STATES)[number];
 
-function walkTxNodes(
-  steps: readonly TxNode[],
-  predicate: (node: TxNode) => boolean
-): boolean {
-  for (const step of steps) {
-    if (predicate(step)) return true;
-    if (step.kind === "nested" && walkTxNodes(step.steps, predicate)) {
-      return true;
-    }
-    if (step.kind === "concurrentNested") {
-      for (const b of step.branches) {
-        if (walkTxNodes(b.steps, predicate)) return true;
-      }
-    }
-  }
-  return false;
-}
-
 function firstAmountOf(history: NestedTxHistory, fallback: number): number {
   for (const step of history.steps) {
     if (step.kind === "set" && step.amount >= 0 && step.amount <= 100) {
@@ -481,67 +588,6 @@ function firstAmountOf(history: NestedTxHistory, fallback: number): number {
     }
   }
   return fallback;
-}
-
-export function reachNestedTxTree(
-  history: NestedTxHistory,
-  observed:
-    | {
-        readonly rows: Record<string, number>;
-        readonly settledCount: number;
-        readonly rootThrew: boolean;
-      }
-    | undefined
-): NestedTxState[] {
-  if (!observed) return [];
-  const reached: NestedTxState[] = [];
-  const keys = Object.keys(observed.rows);
-  const unchangedSeed = keys.length === 1 && observed.rows.a === 1;
-  const hasFailure = walkTxNodes(
-    history.steps,
-    (n) => n.kind === "throwBusiness" || n.kind === "duplicateFail"
-  );
-  if (!observed.rootThrew && observed.settledCount > 0 && keys.length > 0) {
-    reached.push("rootCommittedWithWrites");
-  }
-  if (
-    observed.settledCount === 0 &&
-    unchangedSeed &&
-    (observed.rootThrew || hasFailure)
-  ) {
-    reached.push("rootRolledBack");
-  }
-  if (
-    !observed.rootThrew &&
-    observed.settledCount > 0 &&
-    walkTxNodes(
-      history.steps,
-      (n) =>
-        n.kind === "nested" &&
-        n.caught &&
-        walkTxNodes(
-          n.steps,
-          (inner) =>
-            inner.kind === "throwBusiness" || inner.kind === "duplicateFail"
-        )
-    )
-  ) {
-    reached.push("caughtNestedSavepointRollback");
-  }
-  if (
-    !observed.rootThrew &&
-    observed.settledCount > 0 &&
-    walkTxNodes(history.steps, (n) => n.kind === "concurrentNested")
-  ) {
-    reached.push("concurrentSiblingsSerialized");
-  }
-  if (
-    observed.rows.a === 1 &&
-    walkTxNodes(history.steps, (n) => n.kind === "duplicateFail")
-  ) {
-    reached.push("sqlDuplicateRollback");
-  }
-  return reached;
 }
 
 export const CONSTRUCTED_NESTED_TX_TREES: readonly {

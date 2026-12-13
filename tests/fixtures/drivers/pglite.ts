@@ -2,7 +2,11 @@ import { createClient } from "@client/client";
 import type { Schema } from "@client/types";
 import type { AnyDriver, BatchQuery, QueryResult } from "@drivers";
 import { isVerbatimBatchQuery } from "@drivers/driver-batch-query-kind";
-import { PGliteDriver } from "@drivers/pglite";
+import {
+  getBatchDiagnosticParameters,
+  normalizeStatementFailure,
+} from "@drivers/driver-instrumentation";
+import { PGliteDriver, type PGliteDriverOptions } from "@drivers/pglite";
 import type { PGlite, Transaction } from "@electric-sql/pglite";
 
 import type { ProviderFixture } from "@tests/contracts/contract";
@@ -20,26 +24,53 @@ export class BatchOnlyPGliteDriver extends PGliteDriver {
   override readonly supportsTransactions = false;
   override readonly supportsBatch = true;
 
+  // A native batch may report only a batch failure. Strict parity tests opt
+  // into the exact index known to this loop. In either mode, execute the same
+  // already prepared statements once, without re-running batch rewrites.
+  private readonly batchAttribution: "unindexed" | "indexed";
+
+  constructor(
+    options: PGliteDriverOptions = {},
+    attribution: "unindexed" | "indexed" = "unindexed"
+  ) {
+    super(options);
+    this.batchAttribution = attribution;
+  }
+
   protected override async executeBatch<T>(
     client: PGlite | Transaction,
     queries: BatchQuery[]
   ): Promise<QueryResult<T>[]> {
     return this.transaction(client, async (transaction) => {
       const results: QueryResult<T>[] = [];
-      for (const query of queries) {
-        const result = isVerbatimBatchQuery(query)
-          ? await this.executeRaw<T>(
-              transaction,
-              query.sql,
-              query.params,
-              query.context
-            )
-          : await this.execute<T>(
-              transaction,
-              query.sql,
-              query.params ?? [],
-              query.context
-            );
+      for (const [index, query] of queries.entries()) {
+        let result: QueryResult<T>;
+        try {
+          result = isVerbatimBatchQuery(query)
+            ? await this.executeRaw<T>(
+                transaction,
+                query.sql,
+                query.params,
+                query.context
+              )
+            : await this.execute<T>(
+                transaction,
+                query.sql,
+                query.params ?? [],
+                query.context
+              );
+        } catch (error) {
+          if (this.batchAttribution === "unindexed") throw error;
+          throw normalizeStatementFailure(
+            this,
+            error,
+            query.sql,
+            getBatchDiagnosticParameters(query),
+            query.context ?? { operation: "executeBatch" },
+            true,
+            index
+          );
+        }
         results.push(result);
       }
       return results;

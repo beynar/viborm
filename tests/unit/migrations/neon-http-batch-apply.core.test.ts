@@ -19,7 +19,7 @@ import type {
   CommittedBatchNotification,
   QueryResult,
 } from "@drivers/types";
-import { VibORMErrorCode } from "@errors";
+import { MigrationError, VibORMErrorCode } from "@errors";
 import { createMigrationClient } from "@migrations";
 import { canonicalizeJsonText } from "@migrations/canonical-json";
 import { markerFromPath } from "@migrations/control";
@@ -352,16 +352,26 @@ describe("apply over a sessionless batch transport (plan D7)", () => {
   });
 
   it("reports V11020 for a lost reply while the lock is held, as the request may still run", async () => {
-    const { storage, target, atRoot, digest } = await estate();
+    const { storage, root, target, atRoot, digest } = await estate();
     const driver = driverOver({ marker: atRoot, digest });
     driver.reply = "lost";
     driver.afterRequest = { lockHeld: true };
 
-    await expect(
-      migrationsOver(driver, storage).apply({ to: { id: target } })
-    ).rejects.toMatchObject({
+    const apply = migrationsOver(driver, storage).apply({ to: { id: target } });
+    await expect(apply).rejects.toBeInstanceOf(MigrationError);
+    await expect(apply).rejects.toMatchObject({
       code: VibORMErrorCode.MIGRATION_AMBIGUOUS_COMMIT,
+      meta: {
+        fromState: root,
+        toState: target,
+        effectState: "may-have-committed",
+        commitCertainty: "may-have-committed",
+      },
     });
+    expect(driver.requests).toHaveLength(1);
+    expect(driver.statements.some((sql) => sql.startsWith("INSERT INTO"))).toBe(
+      false
+    );
   });
 
   it("asserts a manual transition's checks inside the request", async () => {

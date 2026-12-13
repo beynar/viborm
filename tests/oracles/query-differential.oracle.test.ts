@@ -16,10 +16,21 @@ import {
 import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
 import { PG } from "@schema/scalars/native-types";
+import { sql } from "@sql";
 import { permissions } from "@src/permissions";
 import { softDelete } from "@src/soft-delete";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
+import {
+  adversarialBytes,
+  adversarialDocument,
+} from "@tests/fixtures/adversarial-values";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
+import {
+  createModelRegistry,
+  TestQueryEngine,
+} from "@tests/fixtures/query-engine";
+import { createSchemaRegistry } from "@validation";
+import { decodeProviderTimestamp } from "@validation/primitives/datetime-physical-codec";
 import v from "@validation/primitives/v";
 import fc from "fast-check";
 import { afterAll, beforeAll } from "vitest";
@@ -189,6 +200,7 @@ let pgDriver: PGliteDriver;
 let sqliteDriver: SQLite3Driver;
 let suites: Record<Dialect, SuiteClients>;
 let codecClients: Record<Dialect, CodecClient>;
+let codecEngine: TestQueryEngine;
 let pgTimetzClient: TimetzClient;
 
 beforeAll(async () => {
@@ -221,6 +233,13 @@ beforeAll(async () => {
   });
   await push(pgCodec);
   await push(sqliteCodec);
+  codecEngine = new TestQueryEngine(
+    pgCodecDriver,
+    createModelRegistry(codecSchema, createSchemaRegistry(codecSchema))
+  );
+  await pgCodec.$executeRaw(
+    sql`CREATE INDEX oracle_loc_gist ON "codec_oracle"."codecRow" USING gist ("loc")`
+  );
   codecClients = { pglite: pgCodec, sqlite3: sqliteCodec };
 
   const pgTzDriver = new PGliteDriver({
@@ -2121,7 +2140,7 @@ oracleProperty<
       return violation(
         "error",
         `unexpected error during permissions/softDelete check: ${String(err)}`,
-        "pglite extension write gate matches contract"
+        "permission scenarios complete on both providers"
       );
     }
     const pgObs = observations.find((o) => o.checkpoint === "pglite")?.value;
@@ -2193,6 +2212,116 @@ oracleProperty<
 // 3. Physical-Codec Differential Oracle (PGlite PostGIS vs SQLite3 + TIMETZ)
 // =============================================================================
 
+oracleProperty<"ordinary" | "dateline", boolean>({
+  id: "viborm.query.postgis-bounds-plan",
+  law: {
+    statement:
+      "A PostgreSQL viewport away from the poles and dateline admits a spatial index condition. An antimeridian crossing uses the exact coordinate arms alone.",
+    authority:
+      "docs/content/docs/schema/scalars/point.mdx — Bounds, src/adapters/AGENTS.md — GeoPoint index prefilters",
+    limits:
+      "PGlite with PostGIS and one GiST index. Disabling sequential scans establishes plan eligibility independently of table statistics. The codec oracle checks returned rows.",
+  },
+  owns: [
+    "src/adapters/databases/postgres/postgres-adapter.ts",
+    "src/adapters/shared/geo-point.ts",
+  ],
+  histories: {
+    enumerated: ["ordinary", "dateline"],
+    states: ["indexedViewport", "exactDateline"],
+  },
+  label: (shape) => shape,
+  model: (shape) => shape === "ordinary",
+  driver: async (shape, observe) => {
+    const bounds =
+      shape === "ordinary"
+        ? { west: 2, east: 3, south: 48, north: 49 }
+        : { west: 170, east: -170, south: 48, north: 49 };
+    const statement = codecEngine.build(codecModel, "findMany", {
+      where: { loc: { within: { bounds } } },
+      select: { id: true },
+    });
+    const plan = await codecClients.pglite.$transaction(async (tx) => {
+      await tx.$executeRaw(sql`SET LOCAL enable_seqscan = off`);
+      return tx.$queryRaw<Record<string, unknown>>(
+        sql`EXPLAIN (FORMAT JSON) ${statement}`
+      );
+    });
+    const details = JSON.stringify(plan);
+    if (!details.includes("Node Type"))
+      throw new Error("Missing PostGIS query plan");
+    observe(
+      "plan",
+      details.includes("oracle_loc_gist") && details.includes("Index Cond")
+    );
+  },
+  check: (_, trace, expected) =>
+    differs("plan", "spatial index eligibility", trace[0]?.value, expected) ??
+    pass,
+  reached: (shape, trace) =>
+    trace[0]?.value !== (shape === "ordinary")
+      ? []
+      : shape === "ordinary"
+        ? ["indexedViewport"]
+        : ["exactDateline"],
+  calibrations: [
+    {
+      name: "drops the ordinary viewport prefilter",
+      law: "spatial index eligibility",
+      history: { enumerated: "ordinary" },
+      corrupt: (trace) => trace.map((o) => ({ ...o, value: false })),
+    },
+  ],
+});
+
+const offsets = {
+  "+05:30": "2024-02-29T18:45:00.000Z",
+  "-0330": "2024-03-01T03:45:00.000Z",
+  "+05:3": null,
+  "-03:": null,
+  "+05:60": null,
+};
+oracleProperty<keyof typeof offsets, string | null>({
+  id: "viborm.codecs.provider-timestamp-offset",
+  law: {
+    statement:
+      "Complete numeric offsets are subtracted from local time. Truncated and out-of-range minutes are rejected.",
+    authority: "src/validation/AGENTS.md — physical DateTime decoding",
+    limits:
+      "Provider text at the codec boundary. No database or host time zone involved.",
+  },
+  owns: ["src/validation/primitives/datetime-physical-codec.ts"],
+  histories: {
+    enumerated: ["+05:30", "-0330", "+05:3", "-03:", "+05:60"],
+    states: ["crossDateOffset", "invalidOffsetRefused"],
+  },
+  label: (offset) => offset,
+  model: (offset) => offsets[offset],
+  driver: (offset, observe) => {
+    const date = decodeProviderTimestamp(`2024-03-01 00:15:00${offset}`);
+    observe("utc", date?.toISOString() ?? null);
+  },
+  check: (_, trace, expected) =>
+    differs("utc", "provider offset", trace[0]?.value, expected) ?? pass,
+  reached: (offset, trace) =>
+    trace[0]?.value !== offsets[offset]
+      ? []
+      : offset === "+05:30"
+        ? ["crossDateOffset"]
+        : offsets[offset] === null
+          ? ["invalidOffsetRefused"]
+          : [],
+  calibrations: [
+    {
+      name: "ignores the offset",
+      law: "provider offset",
+      history: { enumerated: "+05:30" },
+      corrupt: (trace) =>
+        trace.map((o) => ({ ...o, value: "2024-03-01T00:15:00.000Z" })),
+    },
+  ],
+});
+
 type CodecCase =
   | "decimal-numeric-order-not-lexicographic"
   | "bigint-above-max-safe-integer"
@@ -2239,7 +2368,9 @@ function expectedCodecOutcome(kind: CodecCase): unknown {
     case "blob-json-geopoint-roundtrip":
       return {
         bytes: [0, 1, 127, 255],
-        meta: { nested: [1, true, null], k: "v" },
+        inside: ["r1"],
+        outside: [],
+        meta: adversarialDocument(),
         loc: { longitude: 2.3522, latitude: 48.8566 },
       };
     case "postgres-timetz-utc-filter-equivalence":
@@ -2260,13 +2391,14 @@ oracleProperty<
   id: "viborm.codecs.differential-pg-sqlite",
   law: {
     statement:
-      "Physical scalar codecs (Decimal numeric ordering, BigInt > MAX_SAFE_INTEGER, boundary DateTime 0001..9999, Blob, JSON, PostGIS/SQLite GeoPoint, and PostgreSQL TIMETZ UTC filter equivalence) roundtrip and filter identically across live PGlite and SQLite3.",
+      "Physical scalar codecs (Decimal numeric ordering, BigInt > MAX_SAFE_INTEGER, boundary DateTime 0001..9999, Blob, JSON, PostGIS/SQLite GeoPoint, and UTC dates) retain their values on PGlite and SQLite3. PGlite also supports TIMETZ UTC equality and session timezone changes.",
     authority:
       "src/schema/scalars/AGENTS.md — Decimal, GeoPoint, DateTime & BigInt contracts",
     limits:
       "TIMETZ non-zero offset storage and session SET TIME ZONE are PostgreSQL-specific (verified on PGlite); SQLite3 has no native TIMETZ type or session timezone.",
   },
   owns: [
+    "src/adapters/databases/postgres/postgres-adapter.ts",
     "src/validation/primitives/datetime-physical-codec.ts",
     "src/query-engine/raptor3/shared/query.ts",
   ],
@@ -2283,7 +2415,13 @@ oracleProperty<
   label: (c) => c,
   model: (c) => {
     const exp = expectedCodecOutcome(c);
-    return { pglite: exp, sqlite3: exp };
+    const sqlite3 =
+      c === "postgres-timetz-utc-filter-equivalence"
+        ? undefined
+        : c === "datetime-eastern-tz-9999-boundary"
+          ? ["9999-12-31T23:59:59.000Z", "9999-12-31T23:59:59.999Z"]
+          : exp;
+    return { pglite: exp, sqlite3 };
   },
   driver: async (kind, observe) => {
     const seedBase = async (c: CodecClient) => {
@@ -2292,9 +2430,6 @@ oracleProperty<
 
     const runOnCodecClient = async (dialect: Dialect): Promise<unknown> => {
       if (kind === "postgres-timetz-utc-filter-equivalence") {
-        if (dialect === "sqlite3") {
-          return { matchedByUtcEquals: ["tz_plus2"] };
-        }
         await pgTimetzClient.timetzRow.deleteMany();
         // Legacy PG TIMETZ column holding non-zero offset (+02:00) == 08:00:00 UTC.
         await pgTimetzClient.$executeRawUnsafe(
@@ -2314,8 +2449,8 @@ oracleProperty<
       const client = codecClients[dialect];
       await seedBase(client);
       const baseLoc = { longitude: 2.3522, latitude: 48.8566 };
-      const baseRaw = new Uint8Array([0, 1, 127, 255]);
-      const baseMeta = { nested: [1, true, null], k: "v" };
+      const baseRaw = adversarialBytes();
+      const baseMeta = adversarialDocument();
       const baseAt = new Date("2026-06-15T12:30:45.123Z");
 
       if (kind === "decimal-numeric-order-not-lexicographic") {
@@ -2432,7 +2567,7 @@ oracleProperty<
             orderBy: { at: "asc" },
           });
           const isos = rows.map((r) => r.at.toISOString());
-          return { paris: isos, tokyo: isos };
+          return isos;
         }
         try {
           await client.$executeRawUnsafe("SET TIME ZONE 'Europe/Paris'");
@@ -2464,7 +2599,18 @@ oracleProperty<
         },
       });
       const row = await client.codecRow.findUnique({ where: { id: "r1" } });
+      const inside = async (west: number, east: number) =>
+        (
+          await client.codecRow.findMany({
+            where: {
+              loc: { within: { bounds: { west, east, south: 48, north: 49 } } },
+            },
+            select: { id: true },
+          })
+        ).map((r) => r.id);
       return {
+        inside: await inside(2, 3),
+        outside: await inside(-3, -2),
         bytes: row ? [...row.raw] : [],
         meta: row?.meta,
         loc: row
@@ -2478,7 +2624,8 @@ oracleProperty<
 
     try {
       observe("pglite", await runOnCodecClient("pglite"));
-      observe("sqlite3", await runOnCodecClient("sqlite3"));
+      if (kind !== "postgres-timetz-utc-filter-equivalence")
+        observe("sqlite3", await runOnCodecClient("sqlite3"));
     } catch (error) {
       observe(
         "error",
@@ -2518,11 +2665,12 @@ oracleProperty<
     );
   },
   reached: (kind, obs) => {
-    const hasBoth =
+    const observed =
       obs.some((o) => o.checkpoint === "pglite") &&
-      obs.some((o) => o.checkpoint === "sqlite3") &&
+      (kind === "postgres-timetz-utc-filter-equivalence" ||
+        obs.some((o) => o.checkpoint === "sqlite3")) &&
       !obs.some((o) => o.checkpoint === "error");
-    if (!hasBoth) return [];
+    if (!observed) return [];
     switch (kind) {
       case "decimal-numeric-order-not-lexicographic":
         return ["decimalNumericOrder"];
@@ -2542,6 +2690,23 @@ oracleProperty<
     }
   },
   calibrations: [
+    {
+      name: "rejects a blob view widened to its backing buffer",
+      law: "sqlite3 codec matches contract",
+      history: { enumerated: "blob-json-geopoint-roundtrip" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "sqlite3" && o.value && typeof o.value === "object"
+            ? {
+                ...o,
+                value: {
+                  ...o.value,
+                  bytes: [...new Uint8Array(adversarialBytes().buffer)],
+                },
+              }
+            : o
+        ),
+    },
     {
       name: "rejects lexicographic decimal ordering (10 before 9)",
       law: "sqlite3 codec matches contract",

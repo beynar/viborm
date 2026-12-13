@@ -5,7 +5,16 @@ import {
 } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
-import { ForeignKeyError } from "@errors";
+import { vector } from "@electric-sql/pglite-pgvector";
+import {
+  ForeignKeyError,
+  NotFoundError,
+  UniqueConstraintError,
+  UnsupportedOperationError,
+  ValidationError,
+  VibORMErrorCode,
+} from "@errors";
+import { extension, unit } from "@extensions";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -16,7 +25,7 @@ import {
   openTestPGlite,
 } from "@tests/fixtures/pglite-lifecycle";
 import fc from "fast-check";
-import { afterAll, expect, test } from "vitest";
+import { afterAll, beforeAll, expect, test } from "vitest";
 
 /**
  * Oracle Suite — Auto-Maintained Materialized Views (`.materialized({ refresh: "auto" })`)
@@ -125,18 +134,17 @@ let sharedPg: ReturnType<typeof openTestPGlite> | undefined;
 let sharedEnv: Promise<SharedVaEnv> | undefined;
 let pgHistoryCount = 0;
 
+async function cleanupSharedEnv(): Promise<void> {
+  const env = sharedEnv;
+  sharedEnv = undefined;
+  if (env) await (await env).cleanup();
+}
+
 async function rotatePgIfNeeded(): Promise<void> {
   pgHistoryCount += 1;
   if (pgHistoryCount < 150) return;
   pgHistoryCount = 0;
-  if (sharedEnv !== undefined) {
-    try {
-      await (await sharedEnv).cleanup();
-    } catch {
-      // ignore failed setup cleanup
-    }
-    sharedEnv = undefined;
-  }
+  await cleanupSharedEnv();
   if (sharedPg !== undefined) {
     const old = sharedPg;
     sharedPg = undefined;
@@ -148,7 +156,7 @@ function ensureVaEnv(): Promise<SharedVaEnv> {
   if (sharedEnv === undefined) {
     sharedEnv = (async () => {
       if (sharedPg === undefined) {
-        sharedPg = openTestPGlite();
+        sharedPg = openTestPGlite({ extensions: { vector } });
       }
       const pg = sharedPg;
       const ns = "va_oracle";
@@ -179,15 +187,210 @@ function ensureVaEnv(): Promise<SharedVaEnv> {
   return sharedEnv;
 }
 
-afterAll(async () => {
-  if (sharedEnv !== undefined) {
-    try {
-      await (await sharedEnv).cleanup();
-    } catch {
-      // ignore failed setup cleanup
-    }
-    sharedEnv = undefined;
+// Keep the cold Wasm start outside the individual mutation histories.
+beforeAll(async () => {
+  sharedPg ??= openTestPGlite({ extensions: { vector } });
+  await sharedPg.exec("CREATE EXTENSION IF NOT EXISTS vector");
+});
+afterAll(cleanupSharedEnv);
+
+type ViewDefinitionCase =
+  | "write"
+  | "keylessUnique"
+  | "ordinaryWindow"
+  | "autoWindow"
+  | "distanceOrder"
+  | "distanceSelection";
+
+function definitionSchema(
+  kind: Exclude<ViewDefinitionCase, "write" | "keylessUnique">
+) {
+  if (kind === "ordinaryWindow" || kind === "autoWindow") {
+    const source = s.model({ id: s.int().id() });
+    const report = s.view(() => source, { select: { id: true }, take: 2 });
+    return {
+      source,
+      report:
+        kind === "autoWindow"
+          ? report.materialized({ refresh: "auto" })
+          : report,
+    };
   }
+  const source = s.model({
+    id: s.int().id(),
+    embedding: s.vector().dimension(2),
+  });
+  const of = () => source;
+  switch (kind) {
+    case "distanceOrder":
+      return {
+        source,
+        report: s.view(of, {
+          select: { id: true },
+          take: 2,
+          orderBy: { embedding: { _distance: { to: [1, 0], metric: "l2" } } },
+        }),
+      };
+    default:
+      return {
+        source,
+        report: s.view(of, {
+          select: {
+            id: true,
+            embedding: { _distance: { to: [1, 0], metric: "l2" } },
+          },
+        }),
+      };
+  }
+}
+
+async function viewOperation(kind: "write" | "keylessUnique") {
+  const driver = new SQLite3Driver();
+  try {
+    const source = s.model({ id: s.int().id(), title: s.string() });
+    const report = s.view(() => source, { select: { title: true } });
+    const client = createClient({ schema: { source, report }, driver });
+    await push(client);
+    await client.source.create({ data: { id: 1, title: "alpha" } });
+    let sends = 0;
+    let checkingRefusal = false;
+    const unexpectedSend = new UnsupportedOperationError(
+      "View reached dispatch"
+    );
+    const db = client.$extends(
+      extension(
+        "view-admission",
+        unit(
+          (_u, next) => {
+            sends++;
+            if (checkingRefusal) throw unexpectedSend;
+            return next();
+          },
+          ["statement"]
+        )
+      )
+    );
+    const rows = await db.report.findMany();
+    if (sends === 0 || rows.length !== 1 || rows[0]?.title !== "alpha")
+      return "failed control";
+    sends = 0;
+    checkingRefusal = true;
+    const operation = kind === "write" ? "deleteMany" : "findUnique";
+    const args = kind === "write" ? {} : { where: { title: "alpha" } };
+    try {
+      await Reflect.apply(Reflect.get(db.report, operation), db.report, [args]);
+      return "accepted";
+    } catch (error) {
+      if (error === unexpectedSend && sends > 0) return "sent";
+      if (
+        error instanceof ValidationError &&
+        error.code === VibORMErrorCode.VALIDATION_FAILED
+      )
+        return "validated instead of refused";
+      if (
+        !(error instanceof UnsupportedOperationError) ||
+        error.code !== VibORMErrorCode.UNSUPPORTED_OPERATION ||
+        error.meta.model !== "report" ||
+        error.meta.operation !== operation
+      )
+        throw error;
+      return sends === 0 ? "refused" : "sent";
+    }
+  } finally {
+    await driver.disconnect();
+  }
+}
+
+oracleProperty<ViewDefinitionCase, string>({
+  id: "viborm.views.definition-admission",
+  law: {
+    statement:
+      "An ordinary view may take a window. A trigger-maintained view cannot take one, and neither an order nor a selection by distance can bind a per-call vector in a view. Writes and keyless unique reads are refused before dispatch.",
+    authority:
+      "docs/content/docs/schema/views.mdx — root query clauses and restrictions for automatic refresh.",
+    limits:
+      "Definition checks use PGlite migration previews. Runtime checks exercise deleteMany and findUnique on a keyless SQLite view after a successful read.",
+  },
+  owns: [
+    "src/query-engine/raptor3/kept-view.ts",
+    "src/query-engine/raptor3/view-body.ts",
+    "src/query-engine/raptor3/shared/schema.ts",
+  ],
+  histories: {
+    enumerated: [
+      "write",
+      "keylessUnique",
+      "ordinaryWindow",
+      "autoWindow",
+      "distanceOrder",
+      "distanceSelection",
+    ],
+    states: [
+      "write",
+      "keylessUnique",
+      "ordinaryWindow",
+      "autoWindow",
+      "distanceOrder",
+      "distanceSelection",
+    ],
+  },
+  label: (kind) => kind,
+  model: (kind) => (kind === "ordinaryWindow" ? "planned" : "refused"),
+  driver: async (kind, observe) => {
+    if (kind === "write" || kind === "keylessUnique") {
+      observe("definition", await viewOperation(kind));
+      return;
+    }
+    const driver = new PGliteDriver({ client: sharedPg, pgvector: true });
+    const client = createClient({ schema: definitionSchema(kind), driver });
+    try {
+      const preview = await push(client, { dryRun: true });
+      observe("definition", preview.outcome);
+    } catch (error) {
+      if (
+        !(error instanceof UnsupportedOperationError) ||
+        error.code !== VibORMErrorCode.UNSUPPORTED_OPERATION ||
+        error.meta.model !== "report"
+      )
+        throw error;
+      observe("definition", "refused");
+    }
+  },
+  reached: (kind, trace) =>
+    trace.some(
+      (o) =>
+        o.checkpoint === "definition" &&
+        o.value === (kind === "ordinaryWindow" ? "planned" : "refused")
+    )
+      ? [kind]
+      : [],
+  check: (_kind, trace, expected) =>
+    differs(
+      "definition",
+      "view definition admission",
+      trace.find((o) => o.checkpoint === "definition")?.value,
+      expected
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "rejects a write refused after dispatch",
+      law: "view definition admission",
+      history: { enumerated: "write" },
+      corrupt: (trace) => trace.map((o) => ({ ...o, value: "sent" })),
+    },
+    {
+      name: "rejects accidental acceptance of a window in a trigger-maintained view",
+      law: "view definition admission",
+      history: { enumerated: "autoWindow" },
+      corrupt: (trace) => trace.map((o) => ({ ...o, value: "planned" })),
+    },
+    {
+      name: "rejects a blanket refusal of windows",
+      law: "view definition admission",
+      history: { enumerated: "ordinaryWindow" },
+      corrupt: (trace) => trace.map((o) => ({ ...o, value: "refused" })),
+    },
+  ],
 });
 
 // =============================================================================
@@ -775,9 +978,22 @@ async function executeVaCommandLive(
       }
     }
   } catch (error) {
-    if (cmd.kind === "savepointRollback" && !(error instanceof ForeignKeyError))
-      throw error;
-    return false;
+    if (cmd.kind === "createSale" && error instanceof UniqueConstraintError)
+      return false;
+    if (
+      (cmd.kind === "updateSale" ||
+        cmd.kind === "deleteSale" ||
+        cmd.kind === "cascadeDelete") &&
+      error instanceof NotFoundError
+    )
+      return false;
+    if (
+      cmd.kind !== "deleteSale" &&
+      cmd.kind !== "cascadeDelete" &&
+      error instanceof ForeignKeyError
+    )
+      return false;
+    throw error;
   }
 }
 
@@ -925,8 +1141,9 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
     statement:
       "After every write (`create`, `update` including group-key moves, `upsert`, `delete`, FK cascades/setNull, and savepoint rollbacks), reading filtered and grouped `refresh: 'auto'` materialized views equals the live source query and pure JS model; `$refresh()` changes nothing; and a second `push` plans 0 operations on PGlite and SQLite3.",
     authority:
-      "src/migrations/drivers/sql.ts, src/migrations/view.ts & src/query-engine/raptor3/kept-view.ts",
-    limits: "Non-nullable group key (`shopId`) on PGlite and SQLite3.",
+      "docs/content/docs/schema/views.mdx — Kept current by triggers, Migrations; docs/content/docs/client/transactions.mdx — Error handling",
+    limits:
+      "Refresh equality assumes unchanged sources. Grouped auto maintenance is unsupported on MySQL. Non-nullable group key (`shopId`) on PGlite and SQLite3.",
   },
   owns: [
     "src/migrations/drivers/sql.ts",
@@ -1061,7 +1278,8 @@ oracleProperty<readonly VaCommand[], ViewSnapshot>({
             : undefined;
         const step = applyVaCommandToModel(st, cmd);
         if (!step.ok) {
-          observe("reach", "refusedWriteLeavesViewUnchanged");
+          if (pg.stepMismatch === null && sq.stepMismatch === null)
+            observe("reach", "refusedWriteLeavesViewUnchanged");
           continue;
         }
         const afterGroups = new Set(

@@ -46,6 +46,13 @@ describe("prepared driver batch state", () => {
     expect(isVerbatimBatchQuery(marked)).toBe(true);
     expect(isVerbatimBatchQuery({})).toBe(false);
     expect(Object.keys(marked)).toEqual(["sql", "params"]);
+    // A wrapper can remove its own symbol annotation before forwarding a
+    // batch. That must not turn a verbatim entry into a typed statement.
+    const annotation = Symbol("wrapper");
+    Object.defineProperty(marked, annotation, { configurable: true, value: 1 });
+    Reflect.deleteProperty(marked, annotation);
+    expect(Reflect.has(marked, annotation)).toBe(false);
+    expect(isVerbatimBatchQuery(marked)).toBe(true);
     expect(readPreparedStatement(transferred)).toBe(statement);
     expect(readPreparedStatement(untouched)).toBeUndefined();
     expect(readPreparedStatement(snapped)?.strings).toEqual(statement.strings);
@@ -114,6 +121,10 @@ describe("prepared driver batch state", () => {
     expect(
       Reflect.get(prepared.queries[0] ?? {}, BATCH_DIAGNOSTIC_PARAMS)
     ).toBe(diagnosticSnapshots[0]);
+    // Spreading a frozen object still copies its enumerable symbols.
+    for (const entry of prepared.queries) {
+      expect(Reflect.has({ ...entry }, BATCH_DIAGNOSTIC_PARAMS)).toBe(false);
+    }
   });
 });
 

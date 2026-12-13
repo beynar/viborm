@@ -7,8 +7,11 @@ import {
   NestedWriteError,
   NotFoundError,
   UniqueConstraintError,
+  UnsupportedOperationError,
   ValidationError,
+  VibORMErrorCode,
 } from "@errors";
+import { extension, rule } from "@extensions";
 import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
 import { MemoryCache } from "@src/cache/drivers/memory";
@@ -17,7 +20,13 @@ import { permissions } from "@src/permissions";
 import { actorContract } from "@src/permissions/actor";
 import { softDelete } from "@src/soft-delete/index";
 import { v } from "@src/validation";
-import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
+import {
+  differs,
+  type Observation,
+  oracleProperty,
+  pass,
+  violation,
+} from "@tanstack/oracles";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import fc from "fast-check";
 import { expect, test } from "vitest";
@@ -950,6 +959,8 @@ async function seedRawDb(driver: PGliteDriver | SQLite3Driver) {
 interface ReadEnv {
   readonly pgClient: ReturnType<typeof makeGovernedClient>;
   readonly sqClient: ReturnType<typeof makeGovernedClient>;
+  readonly pgRaw: Awaited<ReturnType<typeof seedRawDb>>;
+  readonly sqRaw: Awaited<ReturnType<typeof seedRawDb>>;
 }
 
 function makeGovernedClient(
@@ -1000,9 +1011,11 @@ async function ensureReadEnv(): Promise<ReadEnv> {
       await pg.exec(`CREATE SCHEMA "${ns}";`);
       const pgDriver = new PGliteDriver({ client: pg, namespace: ns });
       const sqDriver = new SQLite3Driver();
-      await seedRawDb(pgDriver);
-      await seedRawDb(sqDriver);
+      const pgRaw = await seedRawDb(pgDriver);
+      const sqRaw = await seedRawDb(sqDriver);
       return {
+        pgRaw,
+        sqRaw,
         pgClient: makeGovernedClient(pgDriver, { withSoftDelete: true }),
         sqClient: makeGovernedClient(sqDriver, { withSoftDelete: true }),
       };
@@ -1010,6 +1023,121 @@ async function ensureReadEnv(): Promise<ReadEnv> {
   }
   return readEnvPromise;
 }
+
+// A layer's traversal omits itself, while the independent archive rule
+// still applies. The explicit projection is outside both traversal scopes.
+type LayerCase = "plain" | "positive" | "negative";
+function layerDifference(trace: readonly Observation[], expected: unknown) {
+  return (
+    differs(
+      "postgres",
+      "relation traversal excludes only its own layer",
+      trace.find((o) => o.checkpoint === "postgres")?.value,
+      expected
+    ) ??
+    differs(
+      "sqlite",
+      "relation traversal excludes only its own layer",
+      trace.find((o) => o.checkpoint === "sqlite")?.value,
+      expected
+    )
+  );
+}
+
+oracleProperty<LayerCase, unknown>({
+  id: "viborm.permissions.relation-layer-exclusion",
+  law: {
+    statement:
+      "A relation read inside a rule sees the other layer's restrictions in both polarities. The same relation in a projection observes both layers.",
+    authority:
+      "src/query-engine/raptor3/AGENTS.md — row domains and the exclusion stack",
+    limits:
+      "One positive or negated to-many predicate on PGlite and SQLite3, with an unscoped control. No independent layer is injected into an unscoped query.",
+  },
+  owns: [
+    "src/query-engine/raptor3/shared/sql-queries.ts",
+    "src/extensions/row-domain.ts",
+  ],
+  histories: {
+    enumerated: ["plain", "positive", "negative"],
+    states: ["plain", "positive", "negative"],
+  },
+  label: (shape) => shape,
+  model: (shape) =>
+    SEED_DATA.projects
+      .filter(
+        (p) =>
+          SEED_DATA.tasks.some(
+            (t) =>
+              t.projectId === p.id &&
+              t.priority === 1 &&
+              (shape === "plain" || !t.archived)
+          ) !==
+          (shape === "negative")
+      )
+      .map((p) => ({
+        id: p.id,
+        tasks: SEED_DATA.tasks
+          .filter(
+            (t) =>
+              t.projectId === p.id &&
+              (shape === "plain" ||
+                (!t.archived && (t.id === "t1" || t.id === "t3")))
+          )
+          .map((t) => ({ id: t.id })),
+      })),
+  driver: async (shape, observe) => {
+    const { pgRaw, sqRaw } = await ensureReadEnv();
+    const probe = { tasks: { some: { priority: 1 } } };
+    const run = async (raw: ReadEnv["pgRaw"]) => {
+      if (shape === "plain")
+        return raw.project.findMany({
+          where: probe,
+          orderBy: { id: "asc" },
+          select: {
+            id: true,
+            tasks: { orderBy: { id: "asc" }, select: { id: true } },
+          },
+        });
+      const scoped = raw
+        .$extends(
+          extension("archive", rule({ task: { related: { archived: false } } }))
+        )
+        .$extends(
+          extension(
+            "project-view",
+            rule({
+              project: { root: shape === "positive" ? probe : { NOT: probe } },
+              task: { related: { id: { in: ["t1", "t3"] } } },
+            })
+          )
+        );
+      return scoped.project.findMany({
+        orderBy: { id: "asc" },
+        select: {
+          id: true,
+          tasks: { orderBy: { id: "asc" }, select: { id: true } },
+        },
+      });
+    };
+    observe("postgres", await run(pgRaw));
+    observe("sqlite", await run(sqRaw));
+  },
+  check: (_, trace, expected) => layerDifference(trace, expected) ?? pass,
+  reached: (shape, trace, expected) =>
+    layerDifference(trace, expected) ? [] : [shape],
+  calibrations: [
+    {
+      name: "the task denial masks the project's own positive predicate",
+      law: "relation traversal excludes only its own layer",
+      history: { enumerated: "positive" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "postgres" ? { ...o, value: [] } : o
+        ),
+    },
+  ],
+});
 
 async function withFreshDbPair<T>(
   fn: (pgDriver: PGliteDriver, sqDriver: SQLite3Driver) => Promise<T>
@@ -1425,9 +1553,9 @@ oracleProperty<ReadQueryInput, unknown>({
     statement:
       "For any actor (admin/manager/member/guest/anonymous), credential scope set (including transitive implications), `as` mode, relational `where` probe, read-gated field, and `$access` projection, PGlite and SQLite3 return the exact same rows, relations, aggregates, field visibility, and access flags as the independent pure JS reference model — with zero cross-tenant, soft-deleted, or forbidden-relation leakage.",
     authority:
-      "src/permissions/index.ts & src/permissions/compile.ts — row-level read, relation inlining, scopes, modes, gated fields, and `$access`",
+      "docs/content/docs/extensions/permissions.mdx — Reads, in detail, The formula; docs/content/docs/extensions/permissions.mdx — 9. Asking: $access, 10. API keys and service principals, 11. With soft delete and other extensions",
     limits:
-      "Evaluates against the multi-tenant 7-model graph (1:N, N:1, M:N, softDelete tombstones). Write gates and cache isolation are tested in the companion property.",
+      "The fixture supplies role meanings and tenant rules. Evaluates against the multi-tenant 7-model graph (1:N, N:1, M:N, softDelete tombstones). Write gates and cache isolation are tested in the companion property.",
   },
   owns: [
     "src/permissions/index.ts",
@@ -2898,9 +3026,9 @@ oracleProperty<readonly RbacWriteCmd[], RbacWriteHistoryOutcome>({
     statement:
       "Every generated sequence of governed writes (`create`, `update`, `updateMany`, `delete`) and `$access` probes across actors and scopes obeys `gate`, `only`, field-level write replacement, post-mutation `check`, and soft-delete tombstones identically on PGlite, SQLite3, and the pure JS RBAC model.",
     authority:
-      "src/permissions/index.ts & src/permissions/compile.ts — write gates, moves, refusals, and $access parity",
+      "docs/content/docs/extensions/permissions.mdx — Writes, in detail, 5. Protecting fields, 9. Asking: $access, 11. With soft delete and other extensions",
     limits:
-      "Static boundary cases (unlisted model, unknown mode, $access validation errors, cache isolation) are additionally verified in the companion contract test.",
+      "The fixture defines the permitted moves and field predicates. Static boundary cases (unlisted model, unknown mode, $access validation errors, cache isolation) are additionally verified in the companion contract test.",
   },
   owns: [
     "src/permissions/index.ts",
@@ -3081,12 +3209,18 @@ test("viborm.permissions.write-gates-check-and-access: companion static boundary
 // =============================================================================
 
 type AdmissionCase =
+  | "recursive-and-junction-write-guards"
+  | "actor-and-denied-relation-reads"
+  | "create-only-upsert-and-deletion"
   | "actor-schema-contracts-and-refusals"
   | "config-actions-and-retired-key-refusals"
   | "rule-lowering-and-compiler-refusals"
   | "tenant-and-compile-inspection-contracts";
 
 const ADMISSION_CASES: readonly AdmissionCase[] = [
+  "recursive-and-junction-write-guards",
+  "actor-and-denied-relation-reads",
+  "create-only-upsert-and-deletion",
   "actor-schema-contracts-and-refusals",
   "config-actions-and-retired-key-refusals",
   "rule-lowering-and-compiler-refusals",
@@ -3095,6 +3229,32 @@ const ADMISSION_CASES: readonly AdmissionCase[] = [
 
 function expectedAdmissionCase(kind: AdmissionCase): unknown {
   switch (kind) {
+    case "recursive-and-junction-write-guards":
+      return {
+        cycleRefused: true,
+        throughRefused: true,
+        parents: [
+          { id: "child", parentId: "root" },
+          { id: "root", parentId: null },
+        ],
+        grants: [],
+      };
+    case "actor-and-denied-relation-reads":
+      return {
+        visible: [{ id: "own", $access: { read: true, update: false } }],
+        absentOwner: [],
+        scalarRole: [],
+        listRole: [{ id: "own" }],
+      };
+    case "create-only-upsert-and-deletion":
+      return {
+        refusedExisting: true,
+        created: "new",
+        stored: [
+          { id: "existing", title: "original", deleted: false },
+          { id: "soft", title: "kept", deleted: true },
+        ],
+      };
     case "actor-schema-contracts-and-refusals":
       return {
         nonObjectActorRefused: true,
@@ -3106,6 +3266,7 @@ function expectedAdmissionCase(kind: AdmissionCase): unknown {
         nestedRequiredMemberRefused: true,
         nullablePipeUnionOptionalAccepted: true,
         sparseOptionalPruned: true,
+        denseOptionalPreserved: true,
         missingPathReturnsStrictFalse: true,
         errorMetaAndCausePreserved: true,
         nonErrorCauseWrapped: true,
@@ -3167,7 +3328,256 @@ function throwsInit(fn: () => unknown): boolean {
     fn();
     return false;
   } catch (e) {
-    return e instanceof ClientInitializationError;
+    if (!(e instanceof ClientInitializationError)) throw e;
+    return true;
+  }
+}
+
+// A denied relation must not widen the owner alternative. Both rows have a
+// parent, so checking only the existence of the link would leak the decoy.
+async function actorAndRelationReads() {
+  const folder = s.model({ id: s.string().id(), files: s.toMany(() => file) });
+  const file = s.model({
+    id: s.string().id(),
+    ownerId: s.string(),
+    folderId: s.string(),
+    folder: s
+      .toOne(() => folder)
+      .fields("folderId")
+      .references("id"),
+  });
+  const base = createClient({
+    schema: { folder, file },
+    driver: new SQLite3Driver(),
+  });
+  try {
+    await push(base);
+    await base.folder.create({ data: { id: "f" } });
+    await base.file.createMany({
+      data: [
+        { id: "own", ownerId: "alice", folderId: "f" },
+        { id: "other", ownerId: "bob", folderId: "f" },
+      ],
+    });
+    const policy = base.$extends(
+      permissions({
+        actor: v.object({
+          profile: v.optional(v.object({ id: v.string() })),
+          roles: v.union([v.string(), v.array(v.string())]),
+        }),
+        models: {
+          folder: { read: false },
+          file: {
+            read: {
+              OR: [
+                { ownerId: { control: "actor", path: "profile.id" } },
+                { folder: "read" },
+              ],
+            },
+            update: false,
+            domains: {
+              reviewers: {
+                $if: { control: "actor", path: "roles", has: "review" },
+              },
+            },
+          },
+        },
+      })
+    );
+    const profile = { id: "alice" };
+    const list = policy.$as({ profile, roles: ["review"] });
+    const scalar = policy.$as({ profile, roles: "review" });
+    const anonymous = policy.$as({ roles: ["review"] });
+    return {
+      visible: await list.file.findMany({
+        select: { id: true, $access: ["read", "update"] },
+      }),
+      absentOwner: await anonymous.file.findMany({ select: { id: true } }),
+      scalarRole: await scalar.file.findMany({
+        as: "reviewers",
+        select: { id: true },
+      }),
+      listRole: await list.file.findMany({
+        as: "reviewers",
+        select: { id: true },
+      }),
+    };
+  } finally {
+    await base.$disconnect();
+  }
+}
+
+// A recursive policy protects the parent chain. A governed junction must
+// also reject attempts to grant a role through an otherwise writable team.
+async function recursiveAndJunctionWrites() {
+  const grant = s
+    .model({
+      teamId: s.string(),
+      userId: s.string(),
+      role: s.string(),
+      team: s
+        .toOne(() => team)
+        .fields("teamId")
+        .references("id"),
+      user: s
+        .toOne(() => user)
+        .fields("userId")
+        .references("id"),
+    })
+    .id(["teamId", "userId"]);
+  const user = s.model({ id: s.string().id(), teams: s.toMany(() => team) });
+  const team = s.model({
+    id: s.string().id(),
+    parentId: s.string().nullable(),
+    parent: s
+      .toOne(() => team)
+      .fields("parentId")
+      .references("id"),
+    children: s.toMany(() => team),
+    members: s
+      .toMany(() => user)
+      .through(() => grant)
+      .source("team")
+      .target("user"),
+  });
+  const base = createClient({
+    schema: { team, user, grant },
+    driver: new SQLite3Driver(),
+  });
+  try {
+    await push(base);
+    await base.team.create({ data: { id: "root" } });
+    await base.team.create({ data: { id: "child" } });
+    await base.user.create({ data: { id: "alice" } });
+    const db = base
+      .$extends(
+        permissions({
+          actor: v.object({ teamId: v.string() }),
+          models: {
+            team: {
+              read: true,
+              update: true,
+              domains: {
+                subtree: {
+                  parent: {
+                    recurse: { depth: false },
+                    self: true,
+                    some: { id: { actor: "teamId" } },
+                  },
+                },
+              },
+            },
+            user: { read: true },
+            grant: { read: true, create: { role: "member" } },
+          },
+        })
+      )
+      .$as({ teamId: "root" });
+    await db.team.update({
+      where: { id: "child" },
+      data: { parentId: "root" },
+    });
+    let cycleRefused = false;
+    try {
+      await db.team.update({
+        where: { id: "root" },
+        data: { parentId: "child" },
+      });
+    } catch (error) {
+      if (!(error instanceof ForbiddenError)) throw error;
+      cycleRefused = true;
+    }
+    let throughRefused = false;
+    try {
+      await db.team.update({
+        where: { id: "root" },
+        data: {
+          members: { connect: { id: "alice", $through: { role: "owner" } } },
+        },
+      });
+    } catch (error) {
+      if (
+        !(
+          error instanceof UnsupportedOperationError &&
+          error.message.includes("$through") &&
+          error.message.includes("grant")
+        )
+      )
+        throw error;
+      throughRefused = true;
+    }
+    return {
+      cycleRefused,
+      throughRefused,
+      parents: await base.team.findMany({ orderBy: { id: "asc" } }),
+      grants: await base.grant.findMany(),
+    };
+  } finally {
+    await base.$disconnect();
+  }
+}
+
+async function createOnlyUpsertAndDeletion() {
+  const note = s.model({
+    id: s.string().id(),
+    title: s.string(),
+    deletedAt: s.dateTime().nullable(),
+  });
+  const base = createClient({ schema: { note }, driver: new SQLite3Driver() });
+  try {
+    await push(base);
+    await base.note.createMany({
+      data: [
+        { id: "existing", title: "original" },
+        { id: "soft", title: "kept" },
+      ],
+    });
+    const db = base
+      .$extends(softDelete({ models: { note: { deletedAt: "deletedAt" } } }))
+      .$extends(
+        permissions({
+          actor: v.object({ id: v.string() }),
+          models: { note: { read: true, create: true, delete: true } },
+        })
+      )
+      .$as({ id: "alice" });
+    const upsert = (id: string) =>
+      db.note.upsert({
+        where: { id },
+        update: { title: "forbidden" },
+        create: { id, title: "new" },
+      });
+    let refusedExisting = false;
+    try {
+      await upsert("existing");
+    } catch (error) {
+      if (
+        !(
+          error instanceof ForbiddenError &&
+          error.meta?.operation === "update" &&
+          error.cause instanceof Error &&
+          "code" in error.cause &&
+          error.cause.code === VibORMErrorCode.UNIQUE_CONSTRAINT
+        )
+      )
+        throw error;
+      refusedExisting = true;
+    }
+    const created = await upsert("hard");
+    await db.note.delete({ where: { id: "soft" } });
+    await db.note.delete({ where: { id: "hard" }, mode: "hard" });
+    const rows = await base.note.findMany({ orderBy: { id: "asc" } });
+    return {
+      refusedExisting,
+      created: created.title,
+      stored: rows.map(({ id, title, deletedAt }) => ({
+        id,
+        title,
+        deleted: deletedAt instanceof Date,
+      })),
+    };
+  } finally {
+    await base.$disconnect();
   }
 }
 
@@ -3175,13 +3585,17 @@ oracleProperty<AdmissionCase, unknown>({
   id: "viborm.permissions.admission-and-compiler-contracts",
   law: {
     statement:
-      "permissions() and policy.compile(schema) enforce strict fail-closed admission on actor contracts, config keys, retired keys, action graphs, rule lowering, enclosing rows, cycles, and tenant declarations.",
+      "Permissions reject invalid actors, declarations, graphs and predicates. Admitted policies preserve owner and role restrictions, denied relation actions, create-only upserts and soft versus physical deletion. Recursive policies prevent cycles and judged junctions refuse $through writes.",
     authority:
-      "src/permissions/actor.ts & src/permissions/compile.ts — fail-closed policy admission",
+      "docs/content/docs/extensions/permissions.mdx — The actor, Actions, Errors, The formula, Writes, in detail, One tenant per call: tenant, Removed in this version; docs/content/docs/extensions/create.mdx — Values a rule reads; docs/content/docs/extensions/soft-delete.mdx — Deleting, Purging: purge and purgeMany; docs/content/docs/schema/relations/many-to-many.mdx — Extensions",
     limits:
-      "Pure synchronous compilation & binding checks; live SQL enforcement is covered by the companion PGlite/SQLite3 properties.",
+      "Direct compiler calls, intermediate object shape and dense transform inputs are exploratory. Public admission may be lazy. The focused live cases use SQLite3.",
   },
   owns: [
+    "src/extensions/arguments.ts",
+    "src/extensions/judge.ts",
+    "src/extensions/entries.ts",
+    "src/soft-delete/index.ts",
     "src/permissions/index.ts",
     "src/permissions/actor.ts",
     "src/permissions/compile.ts",
@@ -3194,6 +3608,9 @@ oracleProperty<AdmissionCase, unknown>({
   histories: {
     enumerated: ADMISSION_CASES,
     states: [
+      "recursiveAndJunctionWritesRefused",
+      "actorAndRelationDenialsObserved",
+      "upsertRefusedAndDeletionModesPersisted",
       "actorSchemaRefusals",
       "configAndRetiredKeyRefusals",
       "ruleLoweringAndCycleRefusals",
@@ -3201,44 +3618,54 @@ oracleProperty<AdmissionCase, unknown>({
     ],
   },
   reached: (kind, trace) => {
-    const val = trace.find((o) => o.checkpoint === "result")?.value as
-      | Record<string, unknown>
-      | undefined;
-    if (!val) return [];
+    const result = trace.find((o) => o.checkpoint === "result");
     if (
-      kind === "actor-schema-contracts-and-refusals" &&
-      val.nonObjectActorRefused === true &&
-      val.recursiveActorRefused === true
-    ) {
-      return ["actorSchemaRefusals"];
+      !result ||
+      differs(
+        "result",
+        "permissions admission matches specification",
+        result.value,
+        expectedAdmissionCase(kind)
+      )
+    )
+      return [];
+    switch (kind) {
+      case "recursive-and-junction-write-guards":
+        return ["recursiveAndJunctionWritesRefused"];
+      case "actor-and-denied-relation-reads":
+        return ["actorAndRelationDenialsObserved"];
+      case "create-only-upsert-and-deletion":
+        return ["upsertRefusedAndDeletionModesPersisted"];
+      case "actor-schema-contracts-and-refusals":
+        return ["actorSchemaRefusals"];
+      case "config-actions-and-retired-key-refusals":
+        return ["configAndRetiredKeyRefusals"];
+      case "rule-lowering-and-compiler-refusals":
+        return ["ruleLoweringAndCycleRefusals"];
+      case "tenant-and-compile-inspection-contracts":
+        return ["tenantAndCompileContracts"];
+      default: {
+        const exhaustive: never = kind;
+        throw new Error(`Unhandled admission history ${exhaustive}`);
+      }
     }
-    if (
-      kind === "config-actions-and-retired-key-refusals" &&
-      val.retiredLevelsRefused === true &&
-      val.unknownModelRefused === true
-    ) {
-      return ["configAndRetiredKeyRefusals"];
-    }
-    if (
-      kind === "rule-lowering-and-compiler-refusals" &&
-      val.selfReferencingRuleCycleRefused === true &&
-      val.enclosingRowTooDeepRefused === true
-    ) {
-      return ["ruleLoweringAndCycleRefusals"];
-    }
-    if (
-      kind === "tenant-and-compile-inspection-contracts" &&
-      val.compileScopesHasTransitiveClosure === true &&
-      val.tenantConfinesWholeTableExists === true
-    ) {
-      return ["tenantAndCompileContracts"];
-    }
-    return [];
   },
   label: (c) => c,
   model: expectedAdmissionCase,
   driver: async (kind, observe) => {
     try {
+      if (kind === "recursive-and-junction-write-guards") {
+        observe("result", await recursiveAndJunctionWrites());
+        return;
+      }
+      if (kind === "actor-and-denied-relation-reads") {
+        observe("result", await actorAndRelationReads());
+        return;
+      }
+      if (kind === "create-only-upsert-and-deletion") {
+        observe("result", await createOnlyUpsertAndDeletion());
+        return;
+      }
       const tinyModel = s.model({
         id: s.string().id(),
         orgId: s.string(),
@@ -3360,6 +3787,25 @@ oracleProperty<AdmissionCase, unknown>({
           !Object.hasOwn(richOk.value as object, "opt") &&
           !refuseSawKeys.includes("opt") &&
           !transformSawKeys.includes("opt");
+        let denseOptionalPreserved = false;
+        const dense = actorContract(
+          v.object(
+            { id: v.string(), extra: v.optional(v.string()) },
+            {
+              partial: false,
+              transform(value) {
+                denseOptionalPreserved =
+                  typeof value === "object" &&
+                  value !== null &&
+                  "extra" in value &&
+                  Object.hasOwn(value, "extra") &&
+                  value.extra === undefined;
+                return value;
+              },
+            }
+          )
+        );
+        await dense.schema["~standard"].validate({ id: "u1" });
         const missingPathReturnsStrictFalse =
           richActor.hasPath("nonexistent") === false &&
           richActor.hasPath("a.nonexistent") === false &&
@@ -3416,6 +3862,7 @@ oracleProperty<AdmissionCase, unknown>({
           nestedRequiredMemberRefused: badNested.every((r) => "issues" in r),
           nullablePipeUnionOptionalAccepted: "value" in richOk,
           sparseOptionalPruned,
+          denseOptionalPreserved,
           missingPathReturnsStrictFalse,
           errorMetaAndCausePreserved,
           nonErrorCauseWrapped,
@@ -3719,7 +4166,7 @@ oracleProperty<AdmissionCase, unknown>({
       return violation(
         "error",
         `permissions admission oracle failed: ${String(err)}`,
-        "permissions admission matches specification"
+        "permissions admission scenario completes"
       );
     }
     const actual = observations.find((o) => o.checkpoint === "result")?.value;
@@ -3733,6 +4180,44 @@ oracleProperty<AdmissionCase, unknown>({
     );
   },
   calibrations: [
+    {
+      name: "rejects a scalar role mistaken for a membership list",
+      law: "permissions admission matches specification",
+      history: { enumerated: "actor-and-denied-relation-reads" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result" &&
+          typeof o.value === "object" &&
+          o.value !== null
+            ? { ...o, value: { ...o.value, scalarRole: [{ id: "own" }] } }
+            : o
+        ),
+    },
+    {
+      name: "rejects a tombstone substituted for physical deletion",
+      law: "permissions admission matches specification",
+      history: { enumerated: "create-only-upsert-and-deletion" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result" &&
+          typeof o.value === "object" &&
+          o.value !== null &&
+          "stored" in o.value &&
+          Array.isArray(o.value.stored)
+            ? {
+                ...o,
+                value: {
+                  ...o.value,
+                  stored: [
+                    o.value.stored[0],
+                    { id: "hard", title: "new", deleted: true },
+                    o.value.stored[1],
+                  ],
+                },
+              }
+            : o
+        ),
+    },
     {
       name: "rejects accepting an unknown actor path at compile time",
       law: "permissions admission matches specification",
