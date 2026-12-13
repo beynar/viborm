@@ -285,7 +285,10 @@ type CacheAction =
       readonly forceFailure: boolean;
     }
   | { readonly kind: "invalidate"; readonly target: "all" | "notes" }
-  | { readonly kind: "advanceClock"; readonly ms: 15_000 | 70_000 }
+  | {
+      readonly kind: "advanceClock";
+      readonly ms: 10_000 | 15_000 | 25_000 | 30_000 | 70_000;
+    }
   | { readonly kind: "otherVersionRead" }
   | {
       readonly kind: "otherVersionWrite";
@@ -389,7 +392,8 @@ function runReferenceModel(history: CacheHistory): readonly ExpectedStep[] {
           !fresh &&
           action.swr &&
           existing !== undefined &&
-          age < existing.swrWindowMs;
+          existing.swrWindowMs > 0 &&
+          age < existing.ttlMs + existing.swrWindowMs;
 
         if (fresh) {
           steps.push({
@@ -731,7 +735,13 @@ const actionArb: fc.Arbitrary<CacheAction> = fc.oneof(
   }),
   fc.record({
     kind: fc.constant("advanceClock" as const),
-    ms: fc.constantFrom<15_000 | 70_000>(15_000, 70_000),
+    ms: fc.constantFrom<10_000 | 15_000 | 25_000 | 30_000 | 70_000>(
+      10_000,
+      15_000,
+      25_000,
+      30_000,
+      70_000
+    ),
   }),
   fc.record({ kind: fc.constant("otherVersionRead" as const) }),
   fc.record({
@@ -987,6 +997,50 @@ oracleProperty<CacheHistory, readonly ExpectedStep[]>({
       },
     ],
     fixed: [
+      {
+        name: "swr-ttl-plus-window-boundary-25s-hit-30s-miss",
+        history: {
+          actions: [
+            {
+              kind: "upsert",
+              id: "k1",
+              authorId: "a1",
+              value: 1,
+              invalidation: "auto",
+            },
+            {
+              kind: "readAll",
+              client: "A",
+              suffix: "none",
+              swr: true,
+              bypass: false,
+            },
+            {
+              kind: "upsert",
+              id: "k1",
+              authorId: "a1",
+              value: 2,
+              invalidation: "none",
+            },
+            { kind: "advanceClock", ms: 25_000 },
+            {
+              kind: "readAll",
+              client: "A",
+              suffix: "none",
+              swr: true,
+              bypass: false,
+            },
+            { kind: "advanceClock", ms: 30_000 },
+            {
+              kind: "readAll",
+              client: "A",
+              suffix: "none",
+              swr: true,
+              bypass: false,
+            },
+          ],
+        },
+      },
       {
         name: "read-then-tx-commit-then-read-then-tx-rollback-then-read",
         history: {

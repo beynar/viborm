@@ -1077,12 +1077,14 @@ oracleProperty<LayerCase, unknown>({
       )
       .map((p) => ({
         id: p.id,
-        tasks:
-          shape === "plain"
-            ? SEED_DATA.tasks
-                .filter((t) => t.projectId === p.id)
-                .map((t) => ({ id: t.id }))
-            : [],
+        tasks: SEED_DATA.tasks
+          .filter(
+            (t) =>
+              t.projectId === p.id &&
+              (shape === "plain" ||
+                (!t.archived && (t.id === "t1" || t.id === "t3")))
+          )
+          .map((t) => ({ id: t.id })),
       })),
   driver: async (shape, observe) => {
     const { pgRaw, sqRaw } = await ensureReadEnv();
@@ -1106,7 +1108,7 @@ oracleProperty<LayerCase, unknown>({
             "project-view",
             rule({
               project: { root: shape === "positive" ? probe : { NOT: probe } },
-              task: { related: { id: "absent" } },
+              task: { related: { id: { in: ["t1", "t3"] } } },
             })
           )
         );

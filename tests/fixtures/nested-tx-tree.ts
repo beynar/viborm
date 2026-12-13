@@ -70,10 +70,13 @@ export class BusinessRollbackError extends Error {
   }
 }
 
+const expectedDuplicateRollbacks = new WeakSet<object>();
+
 function isExpectedTxRollback(error: unknown) {
   return (
     error instanceof BusinessRollbackError ||
-    error instanceof UniqueConstraintError
+    (error instanceof UniqueConstraintError &&
+      expectedDuplicateRollbacks.has(error))
   );
 }
 
@@ -269,8 +272,10 @@ export async function execNestedTxSteps(
         try {
           await tx.ledger.create({ data: { id: step.key, amount: 999 } });
         } catch (error) {
-          if (error instanceof UniqueConstraintError)
+          if (error instanceof UniqueConstraintError) {
+            expectedDuplicateRollbacks.add(error);
             events.add("sqlDuplicateRollback");
+          }
           throw error;
         }
         break;
@@ -292,11 +297,23 @@ export async function execNestedTxSteps(
       case "concurrentNested": {
         const scheduler = scheduleFrom(step.choices);
         let settled = false;
+        let activeSiblings = 0;
+        let overlapped = false;
+        const entryOrder: number[] = [];
+        const exitOrder: number[] = [];
         const branchPromises = step.branches.map((branch, idx) =>
           tx
             .$transaction(async (child) => {
-              await scheduler.schedule(undefined, `b${idx}-start`, `b${idx}`);
-              await execNestedTxSteps(child, branch.steps, reads, events);
+              if (activeSiblings > 0) overlapped = true;
+              activeSiblings += 1;
+              entryOrder.push(idx);
+              try {
+                await scheduler.schedule(undefined, `b${idx}-start`, `b${idx}`);
+                await execNestedTxSteps(child, branch.steps, reads, events);
+              } finally {
+                exitOrder.push(idx);
+                activeSiblings -= 1;
+              }
             })
             .catch((error: unknown) => {
               if (!(branch.caught && isExpectedTxRollback(error))) throw error;
@@ -314,6 +331,15 @@ export async function execNestedTxSteps(
           if (!settled) await nextImmediate();
         }
         const outcomes = await waitAll;
+        const fifoOrder =
+          entryOrder.length === step.branches.length &&
+          exitOrder.length === step.branches.length &&
+          entryOrder.every((id, pos) => id === pos && exitOrder[pos] === pos);
+        if (overlapped || !fifoOrder) {
+          throw new Error(
+            `concurrent nested siblings violated serialization: overlapped=${overlapped}, entry=${JSON.stringify(entryOrder)}, exit=${JSON.stringify(exitOrder)}`
+          );
+        }
         for (const outcome of outcomes) {
           if (
             outcome.status === "rejected" &&

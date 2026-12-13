@@ -227,7 +227,11 @@ oracleProperty<keyof typeof relationPlans, string | number>({
 
 const uuidMin = "usr-00234567-89ab-4def-8123-456789abcdef";
 const uuidMax = "usr-f1234567-89ab-4def-8123-456789abcdef";
-const uuidOperands = /\b(MIN|MAX)\([^)]*"ref"/gi;
+const uuidColumn = '(?:"[^"]+"\\.)?"ref"';
+const uuidOperands = new RegExp(
+  `\\b(MIN|MAX)\\(\\s*(?:CAST\\(\\s*${uuidColumn}\\s+AS\\s+TEXT\\s*\\)|${uuidColumn}(?:::[a-z0-9_]+)?|CASE\\s+WHEN\\s+${uuidColumn}\\s+IS\\s+NULL\\s+THEN\\s+NULL\\s+ELSE\\s+LOWER\\(\\s*HEX\\(\\s*${uuidColumn}\\s*\\)\\s*\\)\\s+END)\\s*\\)`,
+  "gi"
+);
 const uuidSchema = {
   sample: s.model({ id: s.int().id(), ref: s.string().uuid("usr").nullable() }),
 };
@@ -325,6 +329,25 @@ oracleProperty<"postgres" | "sqlite", readonly string[]>({
       corrupt: (trace) =>
         trace.map((o) =>
           o.checkpoint === "operands" ? { ...o, value: [] } : o
+        ),
+    },
+    {
+      name: "mixes a bound parameter into an aggregate operand",
+      law: "identifier aggregate reads only the column",
+      history: { enumerated: "postgres" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "operands"
+            ? {
+                ...o,
+                value: Array.from(
+                  'SELECT MIN(COALESCE("t0"."ref", $1)), MAX("t0"."ref") FROM "sample"'.matchAll(
+                    uuidOperands
+                  ),
+                  (match) => match[1]?.toUpperCase()
+                ).sort(),
+              }
+            : o
         ),
     },
     {

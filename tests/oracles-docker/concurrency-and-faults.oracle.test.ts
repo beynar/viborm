@@ -307,7 +307,12 @@ describeDocker("MySQL interleavings and order", () => {
 describeDocker("PostgreSQL session state", () => {
   oracleProperty<
     "default" | "named",
-    { tags: (string | null)[]; counts: number[]; stable: boolean }
+    {
+      tags: (string | null)[];
+      counts: number[];
+      execs: number[];
+      stable: boolean;
+    }
   >({
     id: "viborm.docker.pg-prepared-statements",
     law: {
@@ -326,6 +331,7 @@ describeDocker("PostgreSQL session state", () => {
     model: (mode) => ({
       tags: ["A", "B", "A"],
       counts: mode === "named" ? [0, 1, 1] : [0, 0, 0],
+      execs: mode === "named" ? [0, 1, 2] : [0, 0, 0],
       stable: true,
     }),
     driver: async (mode, observe) => {
@@ -350,17 +356,27 @@ describeDocker("PostgreSQL session state", () => {
             const db = createClient({ schema: faultSchema, driver: session });
             const tags: (string | null)[] = [];
             const counts: number[] = [];
+            const execs: number[] = [];
             const names = new Set<string>();
             for (const id of ["1", "2", "1"]) {
               const row = await db.faultItem.findUnique({ where: { id } });
               tags.push(row?.tag ?? null);
-              const plans = await db.$queryRawUnsafe<{ name: string }>(
-                "SELECT name FROM pg_prepared_statements WHERE statement LIKE 'SELECT %' AND statement NOT LIKE '%pg_prepared_statements%'"
+              const plans = await db.$queryRawUnsafe<{
+                name: string;
+                execs: number;
+              }>(
+                "SELECT name, (generic_plans + custom_plans)::int AS execs FROM pg_prepared_statements WHERE statement LIKE 'SELECT %' AND statement NOT LIKE '%pg_prepared_statements%'"
               );
               counts.push(plans.length);
+              execs.push(plans[0]?.execs ?? 0);
               for (const plan of plans) names.add(plan.name);
             }
-            observe("session", { tags, counts, stable: names.size <= 1 });
+            observe("session", {
+              tags,
+              counts,
+              execs,
+              stable: names.size <= 1,
+            });
           } finally {
             await session.disconnect();
           }
@@ -382,7 +398,27 @@ describeDocker("PostgreSQL session state", () => {
         corrupt: (obs) =>
           obs.map((o) => ({
             ...o,
-            value: { tags: ["A", "B", "A"], counts: [0, 0, 0], stable: true },
+            value: {
+              tags: ["A", "B", "A"],
+              counts: [0, 0, 0],
+              execs: [0, 0, 0],
+              stable: true,
+            },
+          })),
+      },
+      {
+        name: "third-read-sent-unnamed-without-reusing-plan",
+        law: "prepared statement reuse",
+        history: { enumerated: "named" },
+        corrupt: (obs) =>
+          obs.map((o) => ({
+            ...o,
+            value: {
+              tags: ["A", "B", "A"],
+              counts: [0, 1, 1],
+              execs: [0, 1, 1],
+              stable: true,
+            },
           })),
       },
     ],
@@ -1325,34 +1361,37 @@ describeDocker(
             myUrl.hostname,
             Number(myUrl.port || "3306")
           );
-          const myDbName = `od_tcp_${Date.now().toString(36)}_${Math.floor(Math.random() * 10_000)}`;
-          await mysqlAdminExec(
-            MYSQL_DOCKER_URL,
-            `CREATE DATABASE \`${myDbName}\``
-          );
-          const myProxiedUrl = replaceHostPort(
-            withMysqlDatabase(MYSQL_DOCKER_URL, myDbName),
-            myProxy.host,
-            myProxy.port
-          );
-          const myDriver = new MySQL2Driver({
-            databaseUrl: myProxiedUrl,
-            migrationNamespaceAttestation: "non-redirecting",
-            options: { connectionLimit: 4 },
-          });
           let mysqlLeg: FaultObservation["mysql"];
           try {
-            mysqlLeg = await runTcpFaultLeg(myDriver, myProxy, scenario);
-          } finally {
+            const myDbName = `od_tcp_${Date.now().toString(36)}_${Math.floor(Math.random() * 10_000)}`;
+            await mysqlAdminExec(
+              MYSQL_DOCKER_URL,
+              `CREATE DATABASE \`${myDbName}\``
+            );
             try {
-              await myDriver.disconnect();
+              const myProxiedUrl = replaceHostPort(
+                withMysqlDatabase(MYSQL_DOCKER_URL, myDbName),
+                myProxy.host,
+                myProxy.port
+              );
+              const myDriver = new MySQL2Driver({
+                databaseUrl: myProxiedUrl,
+                migrationNamespaceAttestation: "non-redirecting",
+                options: { connectionLimit: 4 },
+              });
+              try {
+                mysqlLeg = await runTcpFaultLeg(myDriver, myProxy, scenario);
+              } finally {
+                await myDriver.disconnect();
+              }
             } finally {
-              await myProxy.close();
               await mysqlAdminExec(
                 MYSQL_DOCKER_URL,
                 `DROP DATABASE IF EXISTS \`${myDbName}\``
               );
             }
+          } finally {
+            await myProxy.close();
           }
 
           observe("fault-result", { scenario, pg: pgLeg, mysql: mysqlLeg });
