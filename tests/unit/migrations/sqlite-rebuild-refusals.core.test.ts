@@ -15,12 +15,19 @@ import { isMigrationError, lenientResolver } from "@migrations";
 import { createMigrationClient } from "@migrations/client";
 import { appendLedger, attemptIdFor, ledgerEvent } from "@migrations/control";
 import { getMigrationDriver } from "@migrations/drivers";
-import { SQLite3MigrationDriver } from "@migrations/drivers/sqlite";
+import {
+  SQLite3MigrationDriver,
+  sqlite3MigrationDriver,
+} from "@migrations/drivers/sqlite";
 import { loadMigrationGraph, parentTransition } from "@migrations/graph";
 import { MemoryEstateStorage } from "@migrations/storage/memory";
+import type { TableDef } from "@migrations/types";
+import { sortOperations } from "@migrations/utils";
 import { s } from "@schema";
 import { createInMemorySQLite3Driver } from "@tests/fixtures/drivers/sqlite3";
+import Database from "better-sqlite3";
 import { describe, expect, test } from "vitest";
+import { ddlContext } from "./_estate";
 
 const ROWS = 10_000;
 const NAMES_ITEM_AUDIT = /"item_audit"/;
@@ -404,4 +411,116 @@ describe("SQLite recreation type conversion", () => {
       { storage: "integer", count: ROWS },
     ]);
   });
+});
+
+test("a second rebuild rejects retired values in both columns and preserves mapped rows and indexes", () => {
+  const status = `TEXT CHECK("status" IN ('active', 'retired'))`;
+  const table: TableDef = {
+    name: "account",
+    foreignKeys: [],
+    uniqueConstraints: [],
+    columns: [
+      { name: "id", type: "INTEGER", nullable: false },
+      { name: "status", type: status, nullable: true },
+      {
+        name: "prior",
+        type: status.replace('"status"', '"prior"'),
+        nullable: true,
+      },
+      { name: "note", type: "TEXT", nullable: true },
+    ],
+    indexes: [{ name: "by_status", columns: ["status"], unique: false }],
+  };
+  const currentSchema = { tables: [table] };
+  const operations = sortOperations([
+    {
+      type: "createIndex",
+      tableName: "account",
+      index: {
+        name: "by_status",
+        columns: ["status", "prior"],
+        unique: false,
+      },
+    },
+    {
+      type: "addPrimaryKey",
+      tableName: "account",
+      primaryKey: { columns: ["id"] },
+    },
+    {
+      type: "alterEnum",
+      enumName: "resolution_status",
+      addValues: ["pending"],
+      removeValues: ["retired"],
+      newValues: ["active", "pending"],
+      valueReplacements: { retired: "active" },
+      dependentColumns: [
+        { tableName: "account", columnName: "status" },
+        { tableName: "account", columnName: "prior" },
+      ],
+    },
+    { type: "dropIndex", tableName: "account", indexName: "by_status" },
+  ]);
+  expect(operations.map((op) => op.type)).toEqual([
+    "dropIndex",
+    "alterEnum",
+    "addPrimaryKey",
+    "createIndex",
+  ]);
+  const program = operations.flatMap((op, i) =>
+    sqlite3MigrationDriver.compileStatements(
+      op,
+      ddlContext("live", {
+        currentSchema,
+        precedingOperations: operations.slice(0, i),
+        followingOperations: operations.slice(i + 1),
+      })
+    )
+  );
+  const creates = program.filter((sql) =>
+    sql.startsWith('CREATE TABLE "__new_account"')
+  );
+  expect(creates).toHaveLength(2);
+  for (const create of creates) {
+    expect(create).toContain(
+      `"status" TEXT CHECK("status" IN ('active', 'pending'))`
+    );
+    expect(create).toContain(
+      `"prior" TEXT CHECK("prior" IN ('active', 'pending'))`
+    );
+  }
+  const db = new Database(":memory:");
+  try {
+    db.exec(`CREATE TABLE account(id INTEGER NOT NULL, status ${status}, prior TEXT CHECK(prior IN ('active','retired')), note TEXT);
+        CREATE INDEX by_status ON account(status);
+        INSERT INTO account VALUES (1,'retired','active','retired'), (2,'active','retired','other')`);
+    for (const statement of program) db.exec(statement);
+    expect(db.prepare("SELECT * FROM account ORDER BY id").all()).toEqual([
+      { id: 1, status: "active", prior: "active", note: "retired" },
+      { id: 2, status: "active", prior: "active", note: "other" },
+    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT name FROM pragma_index_info('by_status') ORDER BY seqno"
+        )
+        .pluck()
+        .all()
+    ).toEqual(["status", "prior"]);
+    const insert = db.prepare("INSERT INTO account(status,prior) VALUES (?,?)");
+    expect(insert.run("pending", "pending").changes).toBe(1);
+    for (const row of [
+      ["retired", "pending"],
+      ["pending", "retired"],
+    ]) {
+      expect(() => insert.run(...row)).toThrowError(
+        expect.objectContaining({
+          name: "SqliteError",
+          code: "SQLITE_CONSTRAINT_CHECK",
+        })
+      );
+    }
+  } finally {
+    db.close();
+  }
 });

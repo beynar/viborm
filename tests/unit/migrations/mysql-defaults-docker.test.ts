@@ -30,6 +30,7 @@ import { createClient } from "@client/client";
 import { MySQL2Driver } from "@drivers/mysql2";
 import { introspect } from "@migrations/push/planner";
 import { s, TYPES } from "@src/schema";
+import { withIsolatedMysqlDatabase } from "@tests/fixtures/docker-oracles";
 import { syncLiveSchema as push } from "@tests/fixtures/sync-schema";
 import { describe, expect, it } from "vitest";
 
@@ -194,6 +195,57 @@ function widenedEnumSchema() {
 }
 
 describeIfMySQL("MySQL declared defaults, at the database's own oracle", () => {
+  it("moves AUTO_INCREMENT to the new key and preserves enum defaults on raw inserts", async () => {
+    await withIsolatedMysqlDatabase(async ({ driver }) => {
+      const before = createClient({
+        driver,
+        schema: {
+          accounts: s.model({
+            id: s.int().id().increment(),
+            seq: s.int(),
+            kept: s.enum(["active", "retired"]).default("active"),
+            removed: s
+              .enum(["active", "retired"])
+              .nullable()
+              .default("retired"),
+            absent: s.enum(["active", "retired"]).nullable().default(null),
+          }),
+        },
+      });
+      await push(before);
+      await driver._executeRaw("INSERT INTO accounts (seq) VALUES (31)");
+      const after = createClient({
+        driver,
+        schema: {
+          accounts: s.model({
+            legacy: s.int().unique(),
+            seq: s.int().id().increment(),
+            kept: s.enum(["active", "pending"]).default("active"),
+            removed: s.enum(["active", "pending"]).nullable(),
+            absent: s.enum(["active", "pending"]).nullable().default(null),
+          }),
+        },
+      });
+      await push(after, {
+        resolve: (change) => {
+          if (change.type === "ambiguous") return change.rename();
+          if (change.type === "enumValueRemoval")
+            return change.mapValues({ retired: "active" });
+          return change.proceed();
+        },
+      });
+      await driver._executeRaw("INSERT INTO accounts (legacy) VALUES (2)");
+      const { rows } = await driver._executeRaw(
+        "SELECT legacy, seq, kept, removed, absent FROM accounts ORDER BY legacy"
+      );
+      expect(rows).toEqual([
+        { legacy: 1, seq: 31, kept: "active", removed: "active", absent: null },
+        { legacy: 2, seq: 32, kept: "active", removed: null, absent: null },
+      ]);
+      expect((await push(after, { dryRun: true })).operations).toEqual([]);
+    });
+  });
+
   it("round-trips a backslash, a newline and a CRLF through DDL, catalog and a raw insert", async () => {
     const driver = mysqlDriver();
     const client = createClient({

@@ -94,6 +94,25 @@ function richDatabase(): Database.Database {
 }
 
 describe("introspectSchema on SQLite", () => {
+  it("reports views only from the main catalog when another database is attached", async () => {
+    const db = new Database(":memory:");
+    try {
+      db.exec(`
+        CREATE VIEW local_view AS SELECT 1 AS id;
+        ATTACH ':memory:' AS archive;
+        CREATE VIEW archive.foreign_view AS SELECT 2 AS id;
+      `);
+      const { skipped } = await introspectSchema({
+        driver: new SQLite3Driver({ client: db }),
+      });
+      expect(
+        skipped.filter((item) => item.kind === "view").map((item) => item.name)
+      ).toEqual(["local_view"]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("round-trips a hand-written database to an EMPTY push plan, and serves relation queries", async () => {
     const driver = new SQLite3Driver({ client: richDatabase() });
     const { result, client } = await expectEmptyRoundTrip(driver, RICH_TABLES);

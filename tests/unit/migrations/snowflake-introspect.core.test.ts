@@ -213,9 +213,9 @@ function answer({ statement }: FakeStatement) {
   return rows([], []);
 }
 
-function driver() {
+function driver(path = "SALES/PUBLIC") {
   return new SnowflakeDriver({
-    databaseUrl: `snowflake://READER@myorg-acct/SALES/PUBLIC?warehouse=WH&host=${encodeURIComponent(server.host)}`,
+    databaseUrl: `snowflake://READER@myorg-acct/${path}?warehouse=WH&host=${encodeURIComponent(server.host)}`,
     fetch: server.fetch,
     token: "t",
   });
@@ -230,6 +230,30 @@ afterEach(async () => {
 });
 
 describe("introspectSchema on Snowflake", () => {
+  it.each([
+    "SALES",
+    "SALES/PUBLIC",
+  ])("scopes the view inventory to the schema of %s", async (path) => {
+    const { skipped } = await introspectSchema({ driver: driver(path) });
+    expect(skipped).toContainEqual(
+      expect.objectContaining({ kind: "view", name: "CUSTOMER_TOTALS" })
+    );
+    const inventory = server
+      .statements()
+      .filter(({ statement }) =>
+        statement.includes("INFORMATION_SCHEMA.VIEWS")
+      );
+    expect(inventory).toHaveLength(1);
+    const [view] = inventory;
+    if (path === "SALES") {
+      expect(view!.statement).toContain("TABLE_SCHEMA = CURRENT_SCHEMA()");
+      expect(view!.bindings ?? {}).toEqual({});
+    } else {
+      expect(view!.statement).toContain("TABLE_SCHEMA = ?");
+      expect(view!.bindings).toEqual({ 1: { type: "TEXT", value: "PUBLIC" } });
+    }
+  });
+
   it("reads declared keys as keys and relations, each type as its exact scalar, and says what it leaves out", async () => {
     const result = await introspectSchema({ driver: driver() });
     expect(result.dialect).toBe("snowflake");

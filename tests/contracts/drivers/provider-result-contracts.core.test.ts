@@ -830,6 +830,10 @@ describe("provider row-count normalization", () => {
       ])._executeRaw("UPDATE events SET active = true")
     );
 
+    // A generic execution failure also carries the driver and operation.
+    expect(error.message).toContain(
+      "mutation results require undefined field metadata"
+    );
     expect(error.meta).toMatchObject({
       driver: "mysql2",
       operation: "executeRaw",

@@ -1453,6 +1453,37 @@ describe("compound key serialization", () => {
     ]);
   });
 
+  it("keeps the declared key and index columns when callers reuse their tuples", () => {
+    const id: ["org" | "other", "member"] = ["org", "member"];
+    const unique: ["org" | "other", "email"] = ["org", "email"];
+    const index: ["org" | "other", "rank"] = ["org", "rank"];
+    const membership = s
+      .model({
+        org: s.int().map("org_id"),
+        other: s.int(),
+        member: s.int(),
+        email: s.string(),
+        rank: s.int(),
+      })
+      .id(id)
+      .unique(unique)
+      .index(index);
+
+    for (const fields of [id, unique, index]) fields[0] = "other";
+    const schema = { membership };
+    hydrateSchemaNames(schema);
+    const [table] = serializeModels(schema, {
+      migrationDriver: sqlite3MigrationDriver,
+    }).tables;
+    expect(table?.primaryKey?.columns).toEqual(["org_id", "member"]);
+    expect(table?.uniqueConstraints?.map((key) => key.columns)).toEqual([
+      ["org_id", "email"],
+    ]);
+    expect(table?.indexes.map((key) => key.columns)).toEqual([
+      ["org_id", "rank"],
+    ]);
+  });
+
   it("resolves compound key fields to their mapped column names", () => {
     const Membership = s
       .model({

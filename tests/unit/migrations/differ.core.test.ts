@@ -1214,6 +1214,28 @@ describe("isDestructiveOperation", () => {
     ).toBe(false);
   });
 
+  it("does not describe adopting or leaving a decimal domain as narrowing", () => {
+    const raw = makeColumn("amount", "INTEGER");
+    const fixed = makeColumn("amount", "INTEGER", {
+      decimal: { precision: 10, scale: 2 },
+    });
+    for (const from of [raw, fixed]) {
+      for (const to of [raw, fixed]) {
+        expect(
+          getDestructiveOperationDescriptions([
+            {
+              type: "alterColumn",
+              tableName: "ledger",
+              columnName: "amount",
+              from: { ...from, nullable: true },
+              to,
+            },
+          ])
+        ).toEqual(['Make "ledger"."amount" NOT NULL (fails if NULLs exist)']);
+      }
+    }
+  });
+
   it("describes the narrowing with both domains in the sentence", () => {
     // `precision` and `scale` are not error-metadata keys, so a refusal that
     // put them in `meta` would drop them silently.

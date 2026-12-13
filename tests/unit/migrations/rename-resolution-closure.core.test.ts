@@ -186,7 +186,10 @@ it("re-diffs outer and inner renames through native PK/index/UQ/FK effects", asy
   ).toEqual([]);
 });
 
-it("canonicalizes a renamed PostgreSQL table against its live old name", async () => {
+it.each([
+  false,
+  true,
+])("canonicalizes a renamed PostgreSQL table against its live old name (column rename=%s)", async (renameColumn) => {
   const current: SchemaSnapshot = {
     tables: [
       table(
@@ -194,6 +197,9 @@ it("canonicalizes a renamed PostgreSQL table against its live old name", async (
         [
           { name: "id", type: "TEXT", nullable: false },
           { name: "active", type: "BOOLEAN", nullable: false },
+          ...(renameColumn
+            ? [{ name: "memo", type: "TEXT", nullable: true }]
+            : []),
         ],
         {
           indexes: [
@@ -210,16 +216,22 @@ it("canonicalizes a renamed PostgreSQL table against its live old name", async (
   };
   const desired: SchemaSnapshot = {
     tables: [
-      table("ledger_after", current.tables[0]!.columns, {
-        indexes: [
-          {
-            name: "active_ledger",
-            columns: ["id"],
-            unique: false,
-            where: "active = true",
-          },
-        ],
-      }),
+      table(
+        "ledger_after",
+        current.tables[0]!.columns.map((column) =>
+          column.name === "memo" ? { ...column, name: "note" } : column
+        ),
+        {
+          indexes: [
+            {
+              name: "active_ledger",
+              columns: ["id"],
+              unique: false,
+              where: "active = true",
+            },
+          ],
+        }
+      ),
     ],
   };
   const canonicalizedTables: string[] = [];
@@ -230,18 +242,30 @@ it("canonicalizes a renamed PostgreSQL table against its live old name", async (
     },
   };
 
-  expect(
-    await resolveAmbiguousChanges(
-      await diff(current, desired, options),
-      current,
-      desired,
-      renameEveryChange,
-      options
-    )
-  ).toEqual([
+  const operations = await resolveAmbiguousChanges(
+    await diff(current, desired, options),
+    current,
+    desired,
+    renameEveryChange,
+    options
+  );
+  if (!renameColumn) {
+    expect(operations).toEqual([
+      { type: "renameTable", from: "ledger_before", to: "ledger_after" },
+    ]);
+    expect(canonicalizedTables).toEqual(["ledger_before"]);
+    return;
+  }
+  expect(operations).toEqual([
     { type: "renameTable", from: "ledger_before", to: "ledger_after" },
+    {
+      type: "renameColumn",
+      tableName: "ledger_after",
+      from: "memo",
+      to: "note",
+    },
   ]);
-  expect(canonicalizedTables).toEqual(["ledger_before"]);
+  expect(canonicalizedTables).toEqual(["ledger_before", "ledger_before"]);
 });
 
 it("normalizes a restored self-FK only while the forward rename is active", () => {

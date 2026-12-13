@@ -1,11 +1,16 @@
 import { VibORMErrorCode } from "@errors";
+import { diff } from "@migrations/differ";
 import { mysqlMigrationDriver } from "@migrations/drivers/mysql";
 import { proveMySQLExactValueSession } from "@migrations/drivers/mysql/pinned-session";
 import { postgresMigrationDriver } from "@migrations/drivers/postgres";
 import { ADOPTION_HAZARDS_QUERY } from "@migrations/drivers/postgres/runtime";
 import { translatePostgresColumn } from "@migrations/introspect/columns";
 import { detectEnumValueRemovals } from "@migrations/push/enum-removals";
-import { resolveAmbiguousChanges } from "@migrations/resolver";
+import {
+  callbackAsResolver,
+  lenientResolver,
+  resolveAmbiguousChanges,
+} from "@migrations/resolver";
 import {
   createEnumValueRemovalChange,
   type DiffOperation,
@@ -281,6 +286,59 @@ describe("upstream ORM audit — pure migration, DDL & introspection contracts (
     expect(renames).toEqual([
       { type: "renameColumn", tableName: "t", from: "b", to: "c" },
       { type: "renameColumn", tableName: "t", from: "a", to: "b" },
+    ]);
+  });
+
+  test("a renamed AUTO_INCREMENT column releases its temporary key once, with its own replacement", async () => {
+    const column = (name: string, autoIncrement: boolean) => ({
+      name,
+      type: "INT",
+      nullable: false,
+      autoIncrement,
+    });
+    const users = {
+      name: "users",
+      columns: [column("id", true), column("seq", false)],
+      primaryKey: { columns: ["id"] },
+      uniqueConstraints: [],
+      indexes: [],
+      foreignKeys: [],
+    };
+    const currentSchema = { tables: [users] };
+    const desired = {
+      tables: [
+        {
+          ...users,
+          columns: [column("legacy", false), column("seq", true)],
+          primaryKey: { columns: ["seq"] },
+          uniqueConstraints: [
+            { name: "users_legacy_key", columns: ["legacy"] },
+          ],
+        },
+      ],
+    };
+    const operations = await resolveAmbiguousChanges(
+      await diff(currentSchema, desired),
+      currentSchema,
+      desired,
+      callbackAsResolver(lenientResolver)
+    );
+    const ddl = operations.flatMap((op, i) =>
+      mysqlMigrationDriver.compileStatements(
+        op,
+        ddlContext({
+          currentSchema,
+          precedingOperations: operations.slice(0, i),
+          followingOperations: operations.slice(i + 1),
+        })
+      )
+    );
+    expect(ddl).toEqual([
+      "ALTER TABLE `users` ADD KEY `__viborm_ai_id` (`id`), DROP PRIMARY KEY",
+      "ALTER TABLE `users` RENAME COLUMN `id` TO `legacy`",
+      "ALTER TABLE `users` MODIFY COLUMN `legacy` INT NOT NULL",
+      "ALTER TABLE `users` MODIFY COLUMN `seq` INT AUTO_INCREMENT NOT NULL, ADD PRIMARY KEY (`seq`)",
+      "ALTER TABLE `users` ADD CONSTRAINT `users_legacy_key` UNIQUE (`legacy`), DROP KEY `__viborm_ai_id`",
     ]);
   });
 

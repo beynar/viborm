@@ -103,6 +103,38 @@ const enumReplacementCases: readonly EnumReplacementCase[] = [
 ];
 
 describe("SQLite enum compilation edges", () => {
+  test("a recreated FTS index supplies one provider statement per virtual table, trigger and rebuild", () => {
+    const table: TableDef = {
+      ...accountTable,
+      indexes: [
+        {
+          name: "status_search",
+          columns: ["status"],
+          unique: false,
+          type: "fulltext",
+        },
+      ],
+    };
+    const statements = compile(
+      {
+        type: "addPrimaryKey",
+        tableName: "account",
+        primaryKey: { columns: ["id"] },
+      },
+      { tables: [table] }
+    );
+    expect(statements.slice(-6)).toEqual([
+      expect.stringContaining(
+        'CREATE VIRTUAL TABLE "__viborm_fts_status_search" USING fts5("status"'
+      ),
+      expect.stringContaining('AFTER INSERT ON "account"'),
+      expect.stringContaining('AFTER DELETE ON "account"'),
+      expect.stringContaining('AFTER UPDATE ON "account"'),
+      expect.stringContaining("VALUES('rebuild')"),
+      "PRAGMA foreign_keys=ON",
+    ]);
+  });
+
   test("dropping an enum rewrites its dependent CHECK column to plain TEXT", () => {
     const statements = compile({
       type: "dropEnum",
