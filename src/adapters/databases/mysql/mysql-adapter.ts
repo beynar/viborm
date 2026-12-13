@@ -130,24 +130,25 @@ const decimalCast = (expr: Sql, precision: number, scale: number): Sql =>
 
 const UNSIGNED_TYPE = /UNSIGNED|ZEROFILL/;
 const TYPE_BASE_SEP = /[\s(]/;
-const DECIMAL_NATIVE =
-  /^(?:DEC(?:IMAL)?|NUMERIC|FIXED)(?:\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\))?/;
-const INTEGER_WIDTHS: Record<string, number> = {
-  TINYINT: 8,
-  INT1: 8,
-  BOOL: 8,
-  BOOLEAN: 8,
-  SMALLINT: 16,
-  INT2: 16,
-  MEDIUMINT: 24,
-  MIDDLEINT: 24,
-  INT3: 24,
-  INT: 32,
-  INTEGER: 32,
-  INT4: 32,
-  BIGINT: 64,
-  INT8: 64,
-  SERIAL: 64,
+const BIT_WIDTH_RE = /\d+/;
+const SCALED_NATIVE =
+  /^(?:(DEC(?:IMAL)?|NUMERIC|FIXED)|FLOAT|DOUBLE(?:\s+PRECISION)?|REAL)(?:\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\))?/;
+const INTEGER_WIDTHS: Record<string, bigint> = {
+  TINYINT: 8n,
+  INT1: 8n,
+  BOOL: 8n,
+  BOOLEAN: 8n,
+  SMALLINT: 16n,
+  INT2: 16n,
+  MEDIUMINT: 24n,
+  MIDDLEINT: 24n,
+  INT3: 24n,
+  INT: 32n,
+  INTEGER: 32n,
+  INT4: 32n,
+  BIGINT: 64n,
+  INT8: 64n,
+  SERIAL: 64n,
 };
 
 // Non-strict sessions clamp out-of-range values. Guard the intersection of
@@ -161,29 +162,36 @@ const integerBounds = (
     (domain === "int" ? "INT" : "BIGINT");
   const base = type.split(TYPE_BASE_SEP, 1)[0]!;
   if (base === "YEAR") return undefined;
-  const unsigned = UNSIGNED_TYPE.test(type) || base === "SERIAL";
+  const isBit = base === "BIT";
+  const dec =
+    !isBit && INTEGER_WIDTHS[base] === undefined
+      ? SCALED_NATIVE.exec(type)
+      : null;
+  const unsigned = UNSIGNED_TYPE.test(type) || base === "SERIAL" || isBit;
   const logicalLimit = 2n ** BigInt(domain === "int" ? 53 : 63);
   let max = logicalLimit - 1n;
   let min = unsigned ? 0n : domain === "int" ? -max : -logicalLimit;
-  const bits = INTEGER_WIDTHS[base];
-  let lo: bigint | undefined;
-  let hi: bigint | undefined;
+  const bits =
+    INTEGER_WIDTHS[base] ??
+    (isBit
+      ? BigInt(BIT_WIDTH_RE.exec(type)?.[0] ?? 1)
+      : dec
+        ? undefined
+        : domain === "int"
+          ? 32n
+          : 64n);
   if (bits !== undefined) {
-    hi = 2n ** BigInt(bits - (unsigned ? 0 : 1));
-    lo = -hi;
-    hi -= 1n;
-  } else {
-    const dec = DECIMAL_NATIVE.exec(type);
-    if (dec) {
-      const digits = BigInt(dec[1] ?? 10) - BigInt(dec[2] ?? 0);
-      if (digits < 20n) {
-        hi = digits > 0n ? 10n ** digits - 1n : 0n;
-        lo = -hi;
-      }
+    const bound = 2n ** (bits - (unsigned ? 0n : 1n));
+    if (!unsigned && -bound > min) min = -bound;
+    if (bound - 1n < max) max = bound - 1n;
+  } else if (dec && (dec[1] || dec[3] !== undefined)) {
+    const digits = BigInt(dec[2] ?? 10) - BigInt(dec[3] ?? 0);
+    if (digits < 20n) {
+      const bound = digits > 0n ? 10n ** digits - 1n : 0n;
+      if (!unsigned && -bound > min) min = -bound;
+      if (bound < max) max = bound;
     }
   }
-  if (lo !== undefined && !unsigned && lo > min) min = lo;
-  if (hi !== undefined && hi < max) max = hi;
   return `${min} AND ${max}`;
 };
 

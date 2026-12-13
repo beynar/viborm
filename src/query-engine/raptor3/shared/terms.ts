@@ -32,25 +32,39 @@ export const scalarsOf = (model: AnyModel) => model["~"].state.scalars;
 /** Parts of a statement, one after the other with a comma between. */
 export const listed = (parts: readonly Sql[]): Sql => sql.join(parts, ", ");
 /** One structural spelling for row identity and recalled selector values. */
-export const keyPart = (v: unknown, ordered?: boolean): unknown => {
+export const keyPart = (
+  v: unknown,
+  ordered?: boolean,
+  refs?: Map<object, number>,
+  opaque?: boolean
+): unknown => {
   if (v === null || typeof v === "boolean" || typeof v === "string") return v;
   if (v === undefined) return ["u"];
   if (typeof v === "number" || typeof v === "bigint") return ["n", `${v}`];
   if (v instanceof Date) return ["d", `${v.getTime()}`];
-  if (v instanceof Uint8Array) return ["b", Uint8Array.prototype.join.call(v)];
+  if (v instanceof Uint8Array) return ["b", v.join()];
   if (v instanceof Sql) {
     const { strings, values } = Sql.peek(v);
-    return ["s", strings, keyPart(values, ordered)];
+    return [
+      "s",
+      strings,
+      values.map((item) => keyPart(item, ordered, refs, true)),
+    ];
   }
   if (isFieldRef(v)) {
-    const ref = v[FIELD_REF_BRAND];
-    return ["r", ref.model, ref.field];
+    const f = v[FIELD_REF_BRAND];
+    return ["r", f.model, f.field];
   }
-  if (isArr(v)) return ["a", v.map((item) => keyPart(item, ordered))];
+  if (opaque && isObj(v) && refs) {
+    const id = refs.get(v) ?? refs.size;
+    refs.set(v, id);
+    return ["x", id];
+  }
+  if (isArr(v)) return ["a", v.map((item) => keyPart(item, ordered, refs))];
   if (isPlain(v)) {
     const keys = objKeys(v);
     if (!ordered) keys.sort();
-    return ["o", keys.map((k) => [k, keyPart(v[k], ordered)])];
+    return ["o", keys.map((k) => [k, keyPart(v[k], ordered, refs)])];
   }
   return ["p", String(v)];
 };

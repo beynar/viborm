@@ -159,77 +159,36 @@ const MYSQL_POINT_SRID_ATTRIBUTE = MYSQL_TYPE_DEFAULTS.point.slice(
  * the one spelling for all four.
  */
 const LITERAL_DEFAULT_REFUSED = /TEXT|BLOB|JSON/i;
-
-function mysqlRefusesLiteralDefault(columnType: string): boolean {
-  const upper = columnType.toUpperCase();
-  return (
-    LITERAL_DEFAULT_REFUSED.test(upper) ||
-    SPATIAL_TYPE_PATTERNS.some((pattern) => pattern.test(upper))
-  );
-}
-
-/**
- * A MySQL temporal type, with the fractional-seconds precision it declares.
- */
 const MYSQL_TIMESTAMP_TYPE = /^(?:DATETIME|TIMESTAMP)\s*(?:\((\d+)\))?$/i;
-
-/**
- * `CURRENT_TIMESTAMP` as the RESOLVED column type takes it, or `undefined` for
- * a type that takes no such default at all.
- *
- * MySQL requires the expression's precision to AGREE with the column's:
- * `DATETIME(3) DEFAULT CURRENT_TIMESTAMP` is errno 1067, ER_INVALID_DEFAULT
- * (measured on 8.4.11), and `DATETIME(3)` is what `.dateTime()` resolves to
- * unless a native type says otherwise — so a declared `.now()` could not be
- * pushed to MySQL at all. The precision is READ OFF the type this driver just
- * mapped instead of being restated as a constant here, which is the same
- * reason a resolved DATE or TIME carries no database default rather than an
- * expression MySQL refuses.
- */
-function mysqlNowExpression(columnType: string): string | undefined {
-  const precision = MYSQL_TIMESTAMP_TYPE.exec(columnType.trim());
-  if (precision === null) {
-    return undefined;
-  }
-  return precision[1] === undefined
-    ? "CURRENT_TIMESTAMP"
-    : `CURRENT_TIMESTAMP(${precision[1]})`;
-}
-
-// MySQL 8 discards integer display widths except for signed TINYINT(1)
-// and ZEROFILL. Keep invalid widths intact so the server rejects them.
 const INTEGER_DISPLAY =
   /^(TINYINT|SMALLINT|MEDIUMINT|INT|BIGINT)\s*\(\s*(\d+)\s*\)\s*(UNSIGNED|SIGNED)?$/;
 const YEAR_DISPLAY = /^YEAR\s*\(\s*4\s*\)$/;
 
-function mysqlDisplayType(type: string): string {
-  const upper = type.trim().toUpperCase();
-  if (YEAR_DISPLAY.test(upper)) return "YEAR";
-  const match = INTEGER_DISPLAY.exec(upper);
-  if (!match || Number(match[2]) > 255) return type;
-  const base = match[1]!;
-  if (match[3] === "UNSIGNED") return `${base} UNSIGNED`;
-  return base === "TINYINT" && Number(match[2]) === 1 ? "TINYINT(1)" : base;
-}
-
-/**
- * One column, as MySQL will hold and report it.
- *
- * These rewrites belong to the same moment — after this, the desired snapshot
- * and the live one are comparable — and they are MySQL facts, not schema
- * decisions: a keyed TEXT column has to carry a key length, and a default on a
- * storage class that refuses a literal is carried as an expression. Leaving
- * the second one to the DDL emitter is what silently DROPPED the declared
- * default: the estate asked for one, the emitter wrote none, and the final
- * push attestation reported the column it did not get.
- */
 function finalizeMySQLColumn(column: ColumnDef, keyed: boolean): ColumnDef {
-  const type =
-    column.type.toUpperCase() === "TEXT" && keyed
-      ? "VARCHAR(191)"
-      : mysqlDisplayType(column.type);
+  const upper = column.type.trim().toUpperCase();
+  let type = column.type;
+  if (upper === "TEXT" && keyed) {
+    type = "VARCHAR(191)";
+  } else if (YEAR_DISPLAY.test(upper)) {
+    type = "YEAR";
+  } else {
+    const match = INTEGER_DISPLAY.exec(upper);
+    if (match && Number(match[2]) <= 255) {
+      const base = match[1]!;
+      type =
+        match[3] === "UNSIGNED"
+          ? `${base} UNSIGNED`
+          : base === "TINYINT" && Number(match[2]) === 1
+            ? "TINYINT(1)"
+            : base;
+    }
+  }
+  const typeUpper = type.toUpperCase();
+  const refusesLiteral =
+    LITERAL_DEFAULT_REFUSED.test(typeUpper) ||
+    SPATIAL_TYPE_PATTERNS.some((pattern) => pattern.test(typeUpper));
   const spelled =
-    column.default !== undefined && mysqlRefusesLiteralDefault(type)
+    column.default !== undefined && refusesLiteral
       ? `(${column.default})`
       : column.default;
   return type === column.type && spelled === column.default
@@ -245,12 +204,6 @@ const AUTO_INCREMENT_TYPES = new Set([
   "integer",
   "bigint",
 ]);
-
-/** Exact integer storage that can be adopted without inventing a source scale. */
-function isMySQLExactIntegerType(type: string): boolean {
-  const base = type.trim().toUpperCase().split(BASE_TYPE_PATTERN, 1)[0];
-  return base === "INT" || base === "INTEGER" || base === "BIGINT";
-}
 
 export class MySQLMigrationDriver
   extends SqlMigrationDriver
@@ -435,8 +388,8 @@ export class MySQLMigrationDriver
       `INSERT INTO ${table} (${columns}) SELECT ${columns} FROM ${body} WHERE ${match(ref)} ON DUPLICATE KEY UPDATE ${updated}`;
     const remove = (ref: "OLD" | "NEW") =>
       `DELETE FROM ${table} WHERE ${match(ref)}`;
-    const block = (statements: readonly string[], indent: string) =>
-      statements.map((statement) => `${indent}${statement};\n`).join("");
+    const block = (statements: readonly string[]) =>
+      statements.map((statement) => `  ${statement};\n`).join("");
     const trigger = (
       name: string,
       timing: string,
@@ -473,8 +426,7 @@ export class MySQLMigrationDriver
                     ? `DELETE FROM ${at(child)} WHERE ${join}`
                     : `UPDATE ${at(child)} SET ${cols.map((column) => `${quote(column)} = NULL`).join(", ")} WHERE ${join}`;
                 }
-              ),
-              "  "
+              )
             )
           )
       ),
@@ -482,7 +434,7 @@ export class MySQLMigrationDriver
         autoViewObjectName(view.name, "_d"),
         "AFTER DELETE",
         storage.source,
-        block([remove("OLD")], "  ")
+        block([remove("OLD")])
       ),
       trigger(
         autoViewObjectName(view.name, "_u"),
@@ -505,7 +457,7 @@ export class MySQLMigrationDriver
         autoViewObjectName(view.name, "_i"),
         "AFTER INSERT",
         storage.source,
-        block([upsert("NEW")], "  ")
+        block([upsert("NEW")])
       ),
     ];
   }
@@ -735,7 +687,14 @@ export class MySQLMigrationDriver
     // (`uuid` stays application-level: MySQL 8 has `UUID()`, but not as a
     // column default.)
     if (scalarState.autoGenerate?.kind === "now") {
-      return mysqlNowExpression(this.mapScalarType(scalar, scalarState));
+      const precision = MYSQL_TIMESTAMP_TYPE.exec(
+        this.mapScalarType(scalar, scalarState).trim()
+      );
+      return precision === null
+        ? undefined
+        : precision[1] === undefined
+          ? "CURRENT_TIMESTAMP"
+          : `CURRENT_TIMESTAMP(${precision[1]})`;
     }
     return super.getDefaultExpression(scalar, scalarState);
   }
@@ -889,13 +848,22 @@ export class MySQLMigrationDriver
     const parts: string[] = [this.escapeIdentifier(column.name)];
     const isGeoPoint = column.type.toUpperCase() === MYSQL_TYPE_DEFAULTS.point;
 
-    // Handle auto-increment (MySQL uses AUTO_INCREMENT keyword)
     if (column.autoIncrement) {
-      // Validate that the column type supports AUTO_INCREMENT
-      validateAutoIncrementType(column);
-      // Preserve the original type (including modifiers like UNSIGNED)
-      parts.push(column.type);
-      parts.push("AUTO_INCREMENT");
+      const baseType = column.type.toLowerCase().split(BASE_TYPE_PATTERN)[0]!;
+      if (!AUTO_INCREMENT_TYPES.has(baseType)) {
+        throw new MigrationError(
+          `MySQL AUTO_INCREMENT requires an integer type; column "${column.name}" has "${column.type}".`,
+          VibORMErrorCode.INVALID_INPUT,
+          {
+            meta: {
+              column: column.name,
+              type: column.type,
+              autoIncrement: true,
+            },
+          }
+        );
+      }
+      parts.push(column.type, "AUTO_INCREMENT");
     } else {
       parts.push(isGeoPoint ? MYSQL_POINT_BASE_TYPE : column.type);
     }
@@ -972,20 +940,18 @@ export class MySQLMigrationDriver
         : undefined;
     if (inlineIndex)
       columnDefs.push(
-        `${inlineIndex.unique ? "UNIQUE " : ""}KEY ${this.escapeIdentifier(inlineIndex.name)} (${mysqlCols(this, inlineIndex.columns)})`
+        `${inlineIndex.unique ? "UNIQUE " : ""}KEY ${this.escapeIdentifier(inlineIndex.name)} (${this.cols(inlineIndex.columns)})`
       );
 
     // Primary key
     if (table.primaryKey) {
-      columnDefs.push(
-        `PRIMARY KEY (${mysqlCols(this, table.primaryKey.columns)})`
-      );
+      columnDefs.push(`PRIMARY KEY (${this.cols(table.primaryKey.columns)})`);
     }
 
     // Unique constraints
     for (const uq of table.uniqueConstraints) {
       columnDefs.push(
-        `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${mysqlCols(this, uq.columns)})`
+        `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${this.cols(uq.columns)})`
       );
     }
 
@@ -994,26 +960,12 @@ export class MySQLMigrationDriver
       columnDefs.push(this.foreignKeyClause(fk, context));
     }
 
-    const sql = `CREATE TABLE ${this.tableRef(table.name, context.destination)} (\n  ${columnDefs.join(",\n  ")}\n) ENGINE=${MYSQL_TABLE_ENGINE} DEFAULT CHARSET=utf8mb4 COLLATE=${MYSQL_TABLE_COLLATION}`;
-
-    const statements = [sql];
-
-    // Indexes are created separately
-    for (const idx of table.indexes) {
-      if (idx === inlineIndex) continue;
-      statements.push(
-        this.renderCreateIndex(
-          {
-            type: "createIndex",
-            tableName: table.name,
-            index: idx,
-          },
-          context
-        )
-      );
-    }
-
-    return statements;
+    return [
+      `CREATE TABLE ${this.tableRef(table.name, context.destination)} (\n  ${columnDefs.join(",\n  ")}\n) ENGINE=${MYSQL_TABLE_ENGINE} DEFAULT CHARSET=utf8mb4 COLLATE=${MYSQL_TABLE_COLLATION}`,
+      ...table.indexes
+        .filter((idx) => idx !== inlineIndex)
+        .map((idx) => this.renderCreateIndex(table.name, idx, context)),
+    ];
   }
 
   generateDropTable(op: DropTableOperation, context: DDLContext): string {
@@ -1044,9 +996,7 @@ export class MySQLMigrationDriver
         ? `DROP FOREIGN KEY ${this.escapeIdentifier(from)}, ADD ${this.foreignKeyClause({ ...key, name: to }, context)}`
         : `RENAME INDEX ${this.escapeIdentifier(from)} TO ${this.escapeIdentifier(to)}`;
     });
-    return [
-      `ALTER TABLE ${this.tableRef(owner, context.destination)} ${clauses.join(", ")}`,
-    ];
+    return [this.alterTable(owner, context, clauses.join(", "))];
   }
 
   // ===========================================================================
@@ -1281,7 +1231,7 @@ export class MySQLMigrationDriver
 
     const q = (id: string) => this.escapeIdentifier(id);
     const alter = (clause: string) =>
-      `ALTER TABLE ${this.tableRef(tableName, context.destination)} ${clause}`;
+      this.alterTable(tableName, context, clause);
     const modify = (op: AlterColumnOperation) => {
       const colDef = this.generateColumnDef(op.to, context);
       return op.columnName === op.to.name
@@ -1309,7 +1259,7 @@ export class MySQLMigrationDriver
           `ADD COLUMN ${this.generateColumnDef(deferAddAuto.column, context)}`
         );
       if (deferAlterAutoOn) clauses.push(modify(deferAlterAutoOn));
-      clauses.push(`ADD PRIMARY KEY (${mysqlCols(this, pkColumns)})`);
+      clauses.push(`ADD PRIMARY KEY (${this.cols(pkColumns)})`);
       if (tempKeyDropAt === addPkIdx && tempKeyName)
         clauses.push(`DROP KEY ${q(tempKeyName)}`);
       return [alter(clauses.join(", "))];
@@ -1354,13 +1304,13 @@ export class MySQLMigrationDriver
       if (current.type === "addUniqueConstraint") {
         return [
           alter(
-            `ADD CONSTRAINT ${q(current.constraint.name)} UNIQUE (${mysqlCols(this, current.constraint.columns)}), DROP KEY ${q(tempKeyName)}`
+            `ADD CONSTRAINT ${q(current.constraint.name)} UNIQUE (${this.cols(current.constraint.columns)}), DROP KEY ${q(tempKeyName)}`
           ),
         ];
       }
       if (current.type === "createIndex") {
         return [
-          this.renderCreateIndex(current, context),
+          this.renderCreateIndex(tableName, current.index, context),
           alter(`DROP KEY ${q(tempKeyName)}`),
         ];
       }
@@ -1375,7 +1325,11 @@ export class MySQLMigrationDriver
   ): string | readonly string[] {
     return (
       this.pkRewrite(op, context) ??
-      `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} ADD COLUMN ${this.generateColumnDef(op.column, context)}`
+      this.alterTable(
+        op.tableName,
+        context,
+        `ADD COLUMN ${this.generateColumnDef(op.column, context)}`
+      )
     );
   }
 
@@ -1385,7 +1339,11 @@ export class MySQLMigrationDriver
   ): string | readonly string[] {
     return (
       this.pkRewrite(op, context) ??
-      `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} DROP COLUMN ${this.escapeIdentifier(op.columnName)}`
+      this.alterTable(
+        op.tableName,
+        context,
+        `DROP COLUMN ${this.escapeIdentifier(op.columnName)}`
+      )
     );
   }
 
@@ -1393,20 +1351,12 @@ export class MySQLMigrationDriver
     op: RenameColumnOperation,
     context: DDLContext
   ): string[] {
-    // MySQL 8.0+ supports RENAME COLUMN. Column names stay ONE identifier —
-    // only the table position carries the database (§5.1).
+    const table = this.tableRef(op.tableName, context.destination);
     return [
-      `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} RENAME COLUMN ${this.escapeIdentifier(op.from)} TO ${this.escapeIdentifier(op.to)}`,
-      // An index's comment is changed only by re-creating it.
+      `ALTER TABLE ${table} RENAME COLUMN ${this.escapeIdentifier(op.from)} TO ${this.escapeIdentifier(op.to)}`,
       ...this.rawIndexesRenamedBy(op, context).flatMap((index) => [
-        this.generateDropIndex(
-          { type: "dropIndex", tableName: op.tableName, indexName: index.name },
-          context
-        ),
-        this.renderCreateIndex(
-          { type: "createIndex", tableName: op.tableName, index },
-          context
-        ),
+        `DROP INDEX ${this.escapeIdentifier(index.name)} ON ${table}`,
+        this.renderCreateIndex(op.tableName, index, context),
       ]),
     ];
   }
@@ -1435,24 +1385,21 @@ export class MySQLMigrationDriver
           )?.indexes ?? []
         ).map((idx) => [idx.name, idx])
       );
-      for (const prior of context.precedingOperations ?? []) {
-        if ("tableName" in prior && prior.tableName === tableName) {
-          if (prior.type === "dropIndex") active.delete(prior.indexName);
-          else if (prior.type === "createIndex")
-            active.set(prior.index.name, prior.index);
+      const track = (
+        list: readonly DiffOperation[] | undefined,
+        keep: boolean
+      ) => {
+        for (const item of list ?? []) {
+          if (!("tableName" in item) || item.tableName !== tableName) continue;
+          if (item.type === "dropIndex") active.delete(item.indexName);
+          else if (item.type === "createIndex")
+            keep
+              ? active.set(item.index.name, item.index)
+              : active.delete(item.index.name);
         }
-      }
-      for (const next of context.followingOperations ?? []) {
-        if (
-          "tableName" in next &&
-          next.tableName === tableName &&
-          (next.type === "dropIndex" || next.type === "createIndex")
-        ) {
-          active.delete(
-            next.type === "dropIndex" ? next.indexName : next.index.name
-          );
-        }
-      }
+      };
+      track(context.precedingOperations, true);
+      track(context.followingOperations, false);
       const surviving = [...active.values()].filter((idx) =>
         idx.columns.includes(columnName)
       );
@@ -1460,33 +1407,133 @@ export class MySQLMigrationDriver
       // survive with the dropped column removed and would fail CREATE INDEX
       // with ER_DUP_KEYNAME (1061). Drop surviving indexes explicitly first.
       return [
-        ...surviving.map((idx) =>
-          this.generateDropIndex(
-            { type: "dropIndex", tableName, indexName: idx.name },
-            context
-          )
+        ...surviving.map(
+          (idx) => `DROP INDEX ${this.escapeIdentifier(idx.name)} ON ${table}`
         ),
         `ALTER TABLE ${table} DROP COLUMN ${this.escapeIdentifier(columnName)}`,
         `ALTER TABLE ${table} ADD COLUMN ${colDef}`,
         ...surviving.map((index) =>
-          this.renderCreateIndex(
-            { type: "createIndex", tableName, index },
-            context
-          )
+          this.renderCreateIndex(tableName, index, context)
         ),
       ];
     }
 
-    const alter =
-      // If column name changed, use CHANGE COLUMN (which handles rename + alter)
+    const alter = `ALTER TABLE ${table} ${
       columnName === to.name
-        ? `ALTER TABLE ${table} MODIFY COLUMN ${colDef}`
-        : `ALTER TABLE ${table} CHANGE COLUMN ${this.escapeIdentifier(columnName)} ${colDef}`;
+        ? `MODIFY COLUMN ${colDef}`
+        : `CHANGE COLUMN ${this.escapeIdentifier(columnName)} ${colDef}`
+    }`;
 
-    const bracket = decimalConversionBracket(this, op, table, context);
+    const bracket = this.decimalConversionBracket(op, table, context);
     return bracket === null
       ? [alter]
       : [bracket.validate, alter, bracket.release];
+  }
+
+  private alterTable(
+    tableName: string,
+    context: DDLContext,
+    clause: string
+  ): string {
+    return `ALTER TABLE ${this.tableRef(tableName, context.destination)} ${clause}`;
+  }
+
+  private cols(cols: readonly string[]): string {
+    return cols.map((c) => this.escapeIdentifier(c)).join(", ");
+  }
+
+  private decimalConversionBracket(
+    op: AlterColumnOperation,
+    table: string,
+    context: DDLContext
+  ): { validate: string; release: string } | null {
+    const { tableName, columnName, from, to } = op;
+    const source = from.decimal;
+    const target = to.decimal;
+    if (target === undefined || !decimalConversionRequired(from, to))
+      return null;
+    const where = `"${tableName}"."${columnName}"`;
+    if (columnName !== to.name) {
+      throw new MigrationError(
+        `MySQL decimal conversion on ${where} cannot also rename to "${to.name}"; rename first.`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE,
+        {
+          meta: {
+            dialect: "mysql",
+            table: tableName,
+            column: columnName,
+            type: "decimal-conversion-with-rename",
+          },
+        }
+      );
+    }
+    const refuse = (message: string, feature: string): never => {
+      throw new MigrationError(message, VibORMErrorCode.FEATURE_NOT_SUPPORTED, {
+        meta: {
+          table: tableName,
+          column: columnName,
+          feature,
+          dialect: "mysql",
+          target: context.destination,
+        },
+      });
+    };
+    const refuseConv = (reason: string): never =>
+      refuse(
+        `Cannot ${reason} on ${where}: requires rewrite under MySQL implicit DDL commits.`,
+        "decimal descriptor conversion"
+      );
+    const bracket = (
+      kind: "scalar" | "list",
+      descriptor: NonNullable<ColumnDef["decimal"]>,
+      check: (col: string) => string
+    ) => {
+      const constraint = this.escapeIdentifier(
+        decimalConversionConstraintName(kind, descriptor)
+      );
+      return {
+        validate: `ALTER TABLE ${table} ADD CONSTRAINT ${constraint} CHECK (${check(this.escapeIdentifier(columnName))})`,
+        release: `ALTER TABLE ${table} DROP CHECK ${constraint}`,
+      };
+    };
+
+    const targetKind = mysqlDecimalStorageKind(to);
+    if (source === undefined) {
+      const base = from.type
+        .trim()
+        .toUpperCase()
+        .split(BASE_TYPE_PATTERN, 1)[0];
+      if (
+        targetKind !== "scalar" ||
+        (base !== "INT" && base !== "INTEGER" && base !== "BIGINT")
+      ) {
+        refuse(
+          `Cannot adopt ${from.type} on ${where} as fixed-decimal ${describeDecimalStorageKind(targetKind)}; only INT/BIGINT adopts automatically.`,
+          "decimal storage adoption"
+        );
+      }
+    } else {
+      const sourceKind = mysqlDecimalStorageKind(from);
+      if (targetKind === undefined || sourceKind !== targetKind) {
+        refuseConv(
+          `changes ${describeDecimalStorageKind(sourceKind)} -> ${describeDecimalStorageKind(targetKind)}`
+        );
+      }
+      if (targetKind === "list") {
+        const change = classifyDecimalListDescriptorChange(source, target);
+        if (change === "rescaling" || change === "narrowing") {
+          refuseConv(
+            `${change === "rescaling" ? "rescales" : "narrows"} JSON list ${describeDecimalDomain(source)} -> ${describeDecimalDomain(target)}`
+          );
+        }
+        return bracket("list", source, (col) =>
+          mysqlDecimalListFitsCheck(col, source)
+        );
+      }
+    }
+    return bracket("scalar", target, (col) =>
+      mysqlDecimalFitsCheck(col, to.type)
+    );
   }
 
   /**
@@ -1517,14 +1564,17 @@ export class MySQLMigrationDriver
     op: CreateIndexOperation,
     context: DDLContext
   ): string | readonly string[] {
-    return this.pkRewrite(op, context) ?? this.renderCreateIndex(op, context);
+    return (
+      this.pkRewrite(op, context) ??
+      this.renderCreateIndex(op.tableName, op.index, context)
+    );
   }
 
   private renderCreateIndex(
-    op: CreateIndexOperation,
+    tableName: string,
+    index: CreateIndexOperation["index"],
     context: DDLContext
   ): string {
-    const { tableName, index } = op;
     const name = this.escapeIdentifier(index.name);
     const table = this.tableRef(tableName, context.destination);
     if (index.raw) {
@@ -1584,7 +1634,7 @@ export class MySQLMigrationDriver
 
     // The index NAME stays one identifier; the table it is built on carries the
     // database (§5.1).
-    return `CREATE ${index.unique ? "UNIQUE " : ""}${indexPrefix}INDEX ${name} ON ${table} (${mysqlCols(this, index.columns)})`;
+    return `CREATE ${index.unique ? "UNIQUE " : ""}${indexPrefix}INDEX ${name} ON ${table} (${this.cols(index.columns)})`;
   }
 
   generateDropIndex(op: DropIndexOperation, context: DDLContext): string {
@@ -1601,26 +1651,34 @@ export class MySQLMigrationDriver
     op: AddForeignKeyOperation,
     context: DDLContext
   ): string {
-    return `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} ADD ${this.foreignKeyClause(op.fk, context)}`;
+    return this.alterTable(
+      op.tableName,
+      context,
+      `ADD ${this.foreignKeyClause(op.fk, context)}`
+    );
   }
 
   private foreignKeyClause(fk: ForeignKeyDef, context: DDLContext): string {
-    const onDelete =
+    return `CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${this.cols(fk.columns)}) REFERENCES ${this.tableRef(fk.referencedTable, context.destination)} (${this.cols(fk.referencedColumns)})${
       fk.onDelete && fk.onDelete !== "noAction"
         ? ` ON DELETE ${this.formatReferentialAction(fk.onDelete)}`
-        : "";
-    const onUpdate =
+        : ""
+    }${
       fk.onUpdate && fk.onUpdate !== "noAction"
         ? ` ON UPDATE ${this.formatReferentialAction(fk.onUpdate)}`
-        : "";
-    return `CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${mysqlCols(this, fk.columns)}) REFERENCES ${this.tableRef(fk.referencedTable, context.destination)} (${mysqlCols(this, fk.referencedColumns)})${onDelete}${onUpdate}`;
+        : ""
+    }`;
   }
 
   generateDropForeignKey(
     op: DropForeignKeyOperation,
     context: DDLContext
   ): string {
-    return `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} DROP FOREIGN KEY ${this.escapeIdentifier(op.fkName)}`;
+    return this.alterTable(
+      op.tableName,
+      context,
+      `DROP FOREIGN KEY ${this.escapeIdentifier(op.fkName)}`
+    );
   }
 
   // ===========================================================================
@@ -1633,7 +1691,11 @@ export class MySQLMigrationDriver
   ): string | readonly string[] {
     return (
       this.pkRewrite(op, context) ??
-      `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} ADD CONSTRAINT ${this.escapeIdentifier(op.constraint.name)} UNIQUE (${mysqlCols(this, op.constraint.columns)})`
+      this.alterTable(
+        op.tableName,
+        context,
+        `ADD CONSTRAINT ${this.escapeIdentifier(op.constraint.name)} UNIQUE (${this.cols(op.constraint.columns)})`
+      )
     );
   }
 
@@ -1642,7 +1704,11 @@ export class MySQLMigrationDriver
     context: DDLContext
   ): string {
     // MySQL uses DROP INDEX for unique constraints
-    return `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} DROP INDEX ${this.escapeIdentifier(op.constraintName)}`;
+    return this.alterTable(
+      op.tableName,
+      context,
+      `DROP INDEX ${this.escapeIdentifier(op.constraintName)}`
+    );
   }
 
   // ===========================================================================
@@ -1655,7 +1721,11 @@ export class MySQLMigrationDriver
   ): string | readonly string[] {
     return (
       this.pkRewrite(op, context) ??
-      `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} ADD PRIMARY KEY (${mysqlCols(this, op.primaryKey.columns)})`
+      this.alterTable(
+        op.tableName,
+        context,
+        `ADD PRIMARY KEY (${this.cols(op.primaryKey.columns)})`
+      )
     );
   }
 
@@ -1665,7 +1735,7 @@ export class MySQLMigrationDriver
   ): string | readonly string[] {
     return (
       this.pkRewrite(op, context) ??
-      `ALTER TABLE ${this.tableRef(op.tableName, context.destination)} DROP PRIMARY KEY`
+      this.alterTable(op.tableName, context, "DROP PRIMARY KEY")
     );
   }
 
@@ -1725,7 +1795,11 @@ export class MySQLMigrationDriver
         (column.default.toUpperCase() === "NULL" ||
           allowedDefaults.has(column.default));
       statements.push(
-        `ALTER TABLE ${this.tableRef(dep.tableName, context.destination)} MODIFY COLUMN ${this.escapeIdentifier(dep.columnName)} ${enumType}${column.nullable ? "" : " NOT NULL"}${keepDefault ? ` DEFAULT ${column.default}` : ""}`
+        this.alterTable(
+          dep.tableName,
+          context,
+          `MODIFY COLUMN ${this.escapeIdentifier(dep.columnName)} ${enumType}${column.nullable ? "" : " NOT NULL"}${keepDefault ? ` DEFAULT ${column.default}` : ""}`
+        )
       );
     }
 
@@ -1856,113 +1930,6 @@ export class MySQLMigrationDriver
     // MySQL doesn't have standalone enum types
     return null;
   }
-}
-
-function validateAutoIncrementType(column: ColumnDef): void {
-  const baseType = column.type.toLowerCase().split(BASE_TYPE_PATTERN)[0]!;
-  if (!AUTO_INCREMENT_TYPES.has(baseType)) {
-    throw new MigrationError(
-      `MySQL AUTO_INCREMENT requires an integer type; column "${column.name}" has "${column.type}".`,
-      VibORMErrorCode.INVALID_INPUT,
-      {
-        meta: { column: column.name, type: column.type, autoIncrement: true },
-      }
-    );
-  }
-}
-
-function mysqlCols(
-  driver: MySQLMigrationDriver,
-  cols: readonly string[]
-): string {
-  return cols.map((c) => driver.escapeIdentifier(c)).join(", ");
-}
-
-function decimalConversionBracket(
-  driver: MySQLMigrationDriver,
-  op: AlterColumnOperation,
-  table: string,
-  context: DDLContext
-): { validate: string; release: string } | null {
-  const { from, to } = op;
-  const source = from.decimal;
-  const target = to.decimal;
-  if (target === undefined || !decimalConversionRequired(from, to)) return null;
-  const where = `"${op.tableName}"."${op.columnName}"`;
-  if (op.columnName !== to.name) {
-    throw new MigrationError(
-      `MySQL decimal conversion on ${where} cannot also rename to "${to.name}"; rename first.`,
-      VibORMErrorCode.MIGRATION_INVALID_STATE,
-      {
-        meta: {
-          dialect: "mysql",
-          table: op.tableName,
-          column: op.columnName,
-          type: "decimal-conversion-with-rename",
-        },
-      }
-    );
-  }
-  const refuse = (message: string, feature: string): never => {
-    throw new MigrationError(message, VibORMErrorCode.FEATURE_NOT_SUPPORTED, {
-      meta: {
-        table: op.tableName,
-        column: op.columnName,
-        feature,
-        dialect: "mysql",
-        target: context.destination,
-      },
-    });
-  };
-  const refuseConv = (reason: string): never =>
-    refuse(
-      `Cannot ${reason} on ${where}: requires rewrite under MySQL implicit DDL commits.`,
-      "decimal descriptor conversion"
-    );
-  const bracket = (
-    kind: "scalar" | "list",
-    descriptor: NonNullable<ColumnDef["decimal"]>,
-    check: (col: string) => string
-  ) => {
-    const constraint = driver.escapeIdentifier(
-      decimalConversionConstraintName(kind, descriptor)
-    );
-    return {
-      validate: `ALTER TABLE ${table} ADD CONSTRAINT ${constraint} CHECK (${check(driver.escapeIdentifier(op.columnName))})`,
-      release: `ALTER TABLE ${table} DROP CHECK ${constraint}`,
-    };
-  };
-
-  const targetKind = mysqlDecimalStorageKind(to);
-  if (source === undefined) {
-    if (targetKind !== "scalar" || !isMySQLExactIntegerType(from.type)) {
-      refuse(
-        `Cannot adopt ${from.type} on ${where} as fixed-decimal ${describeDecimalStorageKind(targetKind)}; only INT/BIGINT adopts automatically.`,
-        "decimal storage adoption"
-      );
-    }
-  } else {
-    const sourceKind = mysqlDecimalStorageKind(from);
-    if (targetKind === undefined || sourceKind !== targetKind) {
-      refuseConv(
-        `changes ${describeDecimalStorageKind(sourceKind)} -> ${describeDecimalStorageKind(targetKind)}`
-      );
-    }
-    if (targetKind === "list") {
-      const change = classifyDecimalListDescriptorChange(source, target);
-      if (change === "rescaling" || change === "narrowing") {
-        refuseConv(
-          `${change === "rescaling" ? "rescales" : "narrows"} JSON list ${describeDecimalDomain(source)} -> ${describeDecimalDomain(target)}`
-        );
-      }
-      return bracket("list", source, (col) =>
-        mysqlDecimalListFitsCheck(col, source)
-      );
-    }
-  }
-  return bracket("scalar", target, (col) =>
-    mysqlDecimalFitsCheck(col, to.type)
-  );
 }
 
 // Export singleton instance

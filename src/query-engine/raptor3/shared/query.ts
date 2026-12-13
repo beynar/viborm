@@ -2631,9 +2631,16 @@ export abstract class Queries {
       this.#scopes = scopes;
     }
   }
+  #refs?: Map<object, number>;
   /** Row identities, recalled selectors and nested connect use one equality. */
   text(value: unknown): string {
-    return JSON.stringify(keyPart(value, this.#a.capabilities.jsonTextKeys));
+    return JSON.stringify(
+      keyPart(
+        value,
+        this.#a.capabilities.jsonTextKeys,
+        (this.#refs ??= new Map())
+      )
+    );
   }
   same(a: unknown, b: unknown): boolean {
     return a instanceof Date || b instanceof Date

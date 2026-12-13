@@ -1491,6 +1491,86 @@ describe("$transaction([...]) attribution on the SQLite dialect", () => {
     }
   });
 
+  const cyclicParent = s.model({
+    id: s.string().id(),
+    children: s.toMany(() => cyclicChild),
+  });
+  const cyclicChild = s.model({
+    id: s.string().id(),
+    score: s.int(),
+    parentId: s.string(),
+    parent: s
+      .toOne(() => cyclicParent)
+      .fields("parentId")
+      .references("id"),
+    notes: s.toMany(() => cyclicNote),
+  });
+  const cyclicNote = s.model({
+    id: s.string().id(),
+    label: s.string(),
+    childId: s.string(),
+    child: s
+      .toOne(() => cyclicChild)
+      .fields("childId")
+      .references("id"),
+  });
+  const getCyclicSqlFamily = usePGliteSchemaFamily({
+    parent: cyclicParent,
+    child: cyclicChild,
+    note: cyclicNote,
+  });
+
+  test("nested updateMany handles circular SQL bind objects with toJSON", async () => {
+    const { client: db } = getCyclicSqlFamily();
+    await db.parent.create({
+      data: {
+        id: "p1",
+        children: {
+          create: [
+            { id: "c10", score: 10 },
+            { id: "c20", score: 20 },
+          ],
+        },
+      },
+    });
+    const makeCriteria = (score: number) => {
+      const value: { owner?: unknown; toJSON: () => { score: number } } = {
+        toJSON: () => ({ score }),
+      };
+      value.owner = value;
+      return value;
+    };
+    const ten = makeCriteria(10);
+    const twenty = makeCriteria(20);
+    await db.parent.update({
+      where: { id: "p1" },
+      data: {
+        children: {
+          updateMany: [
+            {
+              where: {
+                score: { equals: sql`(${ten}::jsonb ->> 'score')::integer` },
+              },
+              data: { notes: { create: [{ id: "n10", label: "ten" }] } },
+            },
+            {
+              where: {
+                score: {
+                  equals: sql`(${twenty}::jsonb ->> 'score')::integer`,
+                },
+              },
+              data: { notes: { create: [{ id: "n20", label: "twenty" }] } },
+            },
+          ],
+        },
+      },
+    });
+    expect(await db.note.findMany({ orderBy: { id: "asc" } })).toEqual([
+      { id: "n10", label: "ten", childId: "c10" },
+      { id: "n20", label: "twenty", childId: "c20" },
+    ]);
+  });
+
   test("raw json_each cannot blame a user update guard", async () => {
     const db = createClient({ schema, driver: new BatchOnlySQLite3Driver() });
     try {
