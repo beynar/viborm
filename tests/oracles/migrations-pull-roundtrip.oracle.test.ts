@@ -53,14 +53,15 @@ async function withIsolatedPair<T>(
   dialect: Dialect,
   fn: (
     db1: PGliteDriver | SQLite3Driver,
-    db2: PGliteDriver | SQLite3Driver
+    db2: PGliteDriver | SQLite3Driver,
+    namespace: string
   ) => Promise<T>
 ): Promise<T> {
   if (dialect === "sqlite3") {
     const d1 = new SQLite3Driver();
     const d2 = new SQLite3Driver();
     try {
-      return await fn(d1, d2);
+      return await fn(d1, d2, "main");
     } finally {
       await d1.disconnect();
       await d2.disconnect();
@@ -73,7 +74,7 @@ async function withIsolatedPair<T>(
   const d1 = new PGliteDriver({ client: pgliteInstance, namespace: ns1 });
   const d2 = new PGliteDriver({ client: pgliteInstance, namespace: ns2 });
   try {
-    return await fn(d1, d2);
+    return await fn(d1, d2, ns1);
   } finally {
     await pgliteInstance.exec(
       `DROP SCHEMA IF EXISTS "${ns1}" CASCADE; DROP SCHEMA IF EXISTS "${ns2}" CASCADE;`
@@ -283,7 +284,12 @@ function materializeSchema(
       title: s.string().unique(),
       children: s.toMany(() => childModel),
     });
-    return { parent: parentModel, child: childModel, label: labelModel };
+    // Both endpoints need their exact mixed-case physical names in junction FKs.
+    return {
+      parent: parentModel,
+      childItem: childModel,
+      itemLabel: labelModel,
+    };
   }
 
   return { parent: parentModel, child: childModel };
@@ -315,11 +321,12 @@ oracleProperty<GeneratedSchemaSpec, RoundtripReport>({
     statement:
       "For any rich generated schema (scalars, nullables, defaults, composite PKs/uniques/indexes/FKs, referential actions, and PG enums), pushV1 -> introspectSchema -> parseSchema({ validate: true }) -> pushV1 onto a fresh database yields zero drift warnings, canonical JSON idempotence, identical re-introspected documents, and a noop dryRun push across both PGlite and SQLite3.",
     authority:
-      "src/migrations/introspect/index.ts & src/schema/json/index.ts — canonical schema document roundtrip contract",
+      "docs/content/docs/schema/introspect.mdx — What it returns, PostgreSQL, SQLite; docs/content/docs/schema/json.mdx — The canonical form",
     limits:
-      "Enums are exercised on PGlite (PostgreSQL native CREATE TYPE); SQLite3 has no native enum catalog type. Views are verified in the companion pure canonical roundtrip oracle.",
+      "Drift-free push is conditional on a representable catalog. Identical documents across fresh databases are a differential check within each dialect. Enums are exercised on PGlite (PostgreSQL native CREATE TYPE); SQLite3 has no native enum catalog type. Views are verified in the companion pure canonical roundtrip oracle.",
   },
   owns: [
+    "src/migrations/serializer.ts",
     "src/migrations/introspect/translate.ts",
     "src/schema/json/interpret.ts",
     "src/schema/json/serialize.ts",
@@ -548,11 +555,13 @@ oracleProperty<GeneratedSchemaSpec, RoundtripReport>({
 // =============================================================================
 
 type JsonSchemaEdgeCase =
+  | "postgres-physical-defaults-and-skipped-column"
   | "views-enums-composite-fk-canonical-json-idempotence"
   | "light-introspection-strips-indexes-and-push-refuses-V11009"
   | "invalid-shape-throws-ValidationError-and-invalid-graph-throws-SchemaValidationError";
 
 const JSON_SCHEMA_EDGE_CASES: readonly JsonSchemaEdgeCase[] = [
+  "postgres-physical-defaults-and-skipped-column",
   "views-enums-composite-fk-canonical-json-idempotence",
   "light-introspection-strips-indexes-and-push-refuses-V11009",
   "invalid-shape-throws-ValidationError-and-invalid-graph-throws-SchemaValidationError",
@@ -560,12 +569,27 @@ const JSON_SCHEMA_EDGE_CASES: readonly JsonSchemaEdgeCase[] = [
 
 function expectedJsonEdge(kind: JsonSchemaEdgeCase): unknown {
   switch (kind) {
+    case "postgres-physical-defaults-and-skipped-column":
+      return {
+        rows: [
+          { id: 1, qty: 7, ratio: 1.5 },
+          { id: 2, qty: 7, ratio: 1.5 },
+        ],
+        generated: "increment",
+        qty: 7,
+        ratio: 1.5,
+        columns: ["id", "qty", "ratio"],
+        skipped: [["invoice", "duration"]],
+        driftOps: 0,
+      };
     case "views-enums-composite-fk-canonical-json-idempotence":
       return {
         docVersion: SCHEMA_DOCUMENT_VERSION,
         hasModels: true,
         hasViews: true,
         hasEnums: true,
+        prefix: "tag",
+        documentNull: { $jsonNull: "JsonNull" },
         preservesOmitAndMap: true,
         preservesViewMap: true,
         preservesJunctionAndVariants: true,
@@ -610,13 +634,15 @@ oracleProperty<JsonSchemaEdgeCase, unknown>({
   id: "viborm.migrations.pull-json-views-light-and-refusals",
   law: {
     statement:
-      "serializeSchema/parseSchema are canonically idempotent across models, enums, composite FKs, and views; light introspection omits indexes, marks light: true, and is refused by migration push with V11009 on both PGlite and SQLite3; malformed shapes fail with ValidationError while invalid graphs fail with SchemaValidationError under { validate: true }.",
+      "Canonical JSON retains identifier prefixes and JSON null defaults. PostgreSQL generates incrementing keys and numeric defaults even on raw inserts, a partial index converges, and pull identifies the table and name of a skipped column while retaining its siblings. Light introspection omits indexes and push refuses it with V11009. Malformed shapes fail with ValidationError and invalid graphs with SchemaValidationError.",
     authority:
-      "src/schema/json/index.ts & src/migrations/introspect/index.ts — views, light documents, and refusal boundaries",
+      "docs/content/docs/schema/json.mdx — The canonical form, Validating the graph, Errors. docs/content/docs/schema/introspect.mdx — PostgreSQL, What is skipped, A light document. docs/content/docs/schema/scalars/number.mdx — Auto-increment.",
     limits:
-      "Sampled mutation testing (`--sample 20`) applies to the large `interpret.ts`/`serialize.ts`/`translate.ts` modules to stay within credential-free budget.",
+      "The physical default and partial index checks use a fresh PGlite namespace. The unrepresentable column is added after checking convergence. View round trips use the document API.",
   },
   owns: [
+    "src/migrations/differ.ts",
+    "src/migrations/drivers/sql.ts",
     "src/migrations/introspect/translate.ts",
     "src/schema/json/interpret.ts",
     "src/schema/json/serialize.ts",
@@ -624,6 +650,7 @@ oracleProperty<JsonSchemaEdgeCase, unknown>({
   histories: {
     enumerated: JSON_SCHEMA_EDGE_CASES,
     states: [
+      "physicalDefaultsAndSkippedColumn",
       "viewsAndEnumsCanonical",
       "lightPushRefusedV11009",
       "invalidShapeAndGraphRefused",
@@ -634,6 +661,17 @@ oracleProperty<JsonSchemaEdgeCase, unknown>({
       | Record<string, unknown>
       | undefined;
     if (!val) return [];
+    if (
+      kind === "postgres-physical-defaults-and-skipped-column" &&
+      !differs(
+        "result",
+        "json schema edges match specification",
+        val,
+        expectedJsonEdge(kind)
+      )
+    ) {
+      return ["physicalDefaultsAndSkippedColumn"];
+    }
     if (
       kind === "views-enums-composite-fk-canonical-json-idempotence" &&
       val.hasViews === true &&
@@ -662,12 +700,62 @@ oracleProperty<JsonSchemaEdgeCase, unknown>({
   model: expectedJsonEdge,
   driver: async (kind, observe) => {
     try {
+      if (kind === "postgres-physical-defaults-and-skipped-column") {
+        const result = await withIsolatedPair(
+          "pglite",
+          async (driver, _, ns) => {
+            const invoice = s
+              .model({
+                id: s.int().id().increment(),
+                qty: s.int().default(7),
+                ratio: s.number().default(1.5),
+              })
+              .index(["qty"], {
+                name: "qty_range",
+                where: '"qty" BETWEEN 2 AND 9',
+              });
+            const client = createClient({ schema: { invoice }, driver });
+            await push(client);
+            const preview = await push(client, { dryRun: true });
+            // Bypass application defaults. An ORM write could hide a missing DDL default.
+            const table = `"${ns}"."invoice"`;
+            await pgliteInstance.exec(
+              `INSERT INTO ${table} DEFAULT VALUES;
+             INSERT INTO ${table} DEFAULT VALUES;
+             ALTER TABLE ${table} ADD COLUMN duration interval;`
+            );
+            const { rows } = await pgliteInstance.query(
+              `SELECT id, qty, ratio FROM ${table} ORDER BY id`
+            );
+            const pull = await introspectSchema({ driver });
+            const fields = pull.document.models.invoice?.fields;
+            const id = fields?.id;
+            const qty = fields?.qty;
+            const ratio = fields?.ratio;
+            return {
+              rows,
+              generated: id?.type === "int" && id.generate?.kind,
+              qty: qty?.type === "int" && qty.default,
+              ratio: ratio?.type === "number" && ratio.default,
+              columns: Object.keys(fields ?? {}).sort(),
+              skipped: pull.skipped
+                .filter((item) => item.kind === "column")
+                .map((item) => [item.table, item.name]),
+              driftOps: preview.operations.length,
+            };
+          }
+        );
+        observe("result", result);
+        return;
+      }
       if (kind === "views-enums-composite-fk-canonical-json-idempotence") {
         const roleEnum = s
           .enum(["owner", "editor", "viewer"])
           .name("account_role");
         const tag = s.model({
           id: s.string().id().nanoid(12),
+          publicCode: s.string().uuid({ prefix: "tag", generate: true }),
+          metadata: s.json().default(null),
           label: s.string().unique(),
           articles: s.toMany(() => article),
         });
@@ -749,12 +837,16 @@ oracleProperty<JsonSchemaEdgeCase, unknown>({
             e instanceof ValidationError ? "ValidationError" : String(e);
         }
         const tagsField = doc1.models.article?.fields.tags;
+        const code = fromJson.models.tag?.fields.publicCode;
+        const metadata = fromObj.models.tag?.fields.metadata;
         const subjectField = doc1.models.comment?.fields.subject;
         observe("result", {
           docVersion: doc1.version,
           hasModels: Object.keys(doc1.models).length === 4,
           hasViews: Object.keys(doc1.views ?? {}).length === 1,
           hasEnums: Object.keys(doc1.enums ?? {}).length === 1,
+          prefix: code?.type === "string" && code.generate?.prefix,
+          documentNull: metadata?.type === "json" && metadata.default,
           preservesOmitAndMap:
             doc1.models.account?.table === "accounts" &&
             doc1.models.account?.omit?.includes("secretHash") === true,
@@ -987,6 +1079,34 @@ oracleProperty<JsonSchemaEdgeCase, unknown>({
     );
   },
   calibrations: [
+    {
+      name: "rejects a skipped column attributed to another table",
+      law: "json schema edges match specification",
+      history: { enumerated: "postgres-physical-defaults-and-skipped-column" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result" &&
+          typeof o.value === "object" &&
+          o.value !== null
+            ? { ...o, value: { ...o.value, skipped: [["other", "duration"]] } }
+            : o
+        ),
+    },
+    {
+      name: "rejects a lost generator prefix after JSON parsing",
+      law: "json schema edges match specification",
+      history: {
+        enumerated: "views-enums-composite-fk-canonical-json-idempotence",
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result" &&
+          typeof o.value === "object" &&
+          o.value !== null
+            ? { ...o, value: { ...o.value, prefix: undefined } }
+            : o
+        ),
+    },
     {
       name: "rejects accepting a light document during migration push",
       law: "json schema edges match specification",

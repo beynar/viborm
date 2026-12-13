@@ -5,7 +5,15 @@ import {
 } from "@client/client";
 import type { MySQL2Driver } from "@drivers/mysql2";
 import type { PgDriver } from "@drivers/pg";
-import { QueryEngineError } from "@errors";
+import {
+  ForeignKeyError,
+  NestedWriteError,
+  NotFoundError,
+  QueryEngineError,
+  QueryError,
+  ValidationError,
+  VibORMErrorCode,
+} from "@errors";
 import "@migrations/dialects/mysql";
 import "@migrations/dialects/postgres";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -18,6 +26,10 @@ import {
   withIsolatedMysqlDatabase,
   withIsolatedPgNamespace,
 } from "@tests/fixtures/docker-oracles";
+import {
+  missingCombinations,
+  type Witness,
+} from "@tests/fixtures/oracle-matrix";
 import fc from "fast-check";
 import { describe, expect, test } from "vitest";
 
@@ -891,6 +903,25 @@ interface DockerDnwRun {
   readonly failedMutationLeak: string | null;
 }
 
+function expectedRefusal(error: unknown, cmd: DnwCmd, before: DnwSnapshot) {
+  if (
+    cmd.kind === "deleteGuarded" ||
+    ("orgId" in cmd && !before.orgs.some((org) => org.id === cmd.orgId))
+  ) {
+    return error instanceof NotFoundError;
+  }
+  if (cmd.kind === "deleteOrg") {
+    return (
+      error instanceof ForeignKeyError &&
+      before.guarded.some((row) => row.orgId === cmd.orgId)
+    );
+  }
+  return (
+    error instanceof NestedWriteError &&
+    error.code === VibORMErrorCode.NESTED_WRITE_FAILED
+  );
+}
+
 async function runDnwHistory(
   client: DnwClient,
   commands: readonly DnwCmd[]
@@ -914,7 +945,8 @@ async function runDnwHistory(
       ) {
         returnedMismatch = `step ${i} (${cmd.kind}): returned !== findUnique`;
       }
-    } catch {
+    } catch (error) {
+      if (!expectedRefusal(error, cmd, before)) throw error;
       outcomes.push(false);
       const after = await readDnwSnapshot(client);
       if (
@@ -1003,6 +1035,11 @@ interface ConcurrentViewSpec {
   readonly baseAmount: number;
 }
 
+interface ViewResult {
+  readonly ok: boolean;
+  readonly rows: readonly { id: string; shopId: string; amount: number }[];
+}
+
 const concurrentViewSpecArb: fc.Arbitrary<ConcurrentViewSpec> = fc.record({
   workers: fc.integer({ min: 2, max: 6 }),
   moveCount: fc.integer({ min: 1, max: 3 }),
@@ -1026,7 +1063,7 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
       statement:
         "Nested writes with hostile composite PKs, M2M, explicit through junctions, polymorphic relations, and onDelete actions produce identical outcomes, returned rows === findUnique re-reads, and final tables on real PostgreSQL 16 (with RETURNING), MySQL 8.4 (without RETURNING), and the pure JS reference model.",
       authority:
-        "src/query-engine/raptor3/write/store.ts & verbs.ts — MySQL no-RETURNING parity",
+        "docs/content/docs/client/nested-writes.mdx — atomic nested writes and connection management",
       limits:
         "Requires PG_TEST_CONNECTION_STRING and MYSQL_TEST_CONNECTION_STRING.",
     },
@@ -1214,14 +1251,14 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
 
   oracleProperty<
     ConcurrentViewSpec,
-    { readonly pgOk: boolean; readonly mysqlOk: boolean }
+    { readonly pg: ViewResult; readonly mysql: ViewResult }
   >({
     id: "viborm.docker.concurrent-auto-view-group-writes",
     law: {
       statement:
-        "Concurrent multi-connection writes targeting one shared `refresh: 'auto'` materialized view group converge so reading the auto view equals the live source query and `$refresh()` changes zero rows on PostgreSQL and MySQL.",
+        "Concurrent creates and moves persist the expected sales. The auto view matches the source and recomputation preserves its contents on PostgreSQL and MySQL.",
       authority:
-        "src/migrations/drivers/sql.ts — concurrent auto-view trigger maintenance",
+        "docs/content/docs/schema/views.mdx — Kept current by triggers and Refreshing",
       limits:
         "MySQL supports row-level auto views; PostgreSQL supports both grouped and filtered auto views.",
     },
@@ -1246,12 +1283,16 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
         },
       ],
     },
-    model: () => ({ pgOk: true, mysqlOk: true }),
+    model: (spec) => {
+      const rows = Array.from({ length: spec.workers }, (_, i) => ({
+        id: `w${i}`,
+        shopId: i < spec.moveCount ? "g-other" : "g-shared",
+        amount: spec.baseAmount * (i < spec.moveCount ? 2 : 1) + i,
+      }));
+      return { pg: { ok: true, rows }, mysql: { ok: true, rows } };
+    },
     driver: async (spec, observe) => {
-      if (spec.workers >= 2 && spec.moveCount >= 1) {
-        observe("reach", "concurrentGroupCreatesAndMoves");
-      }
-      const pgOk = await withIsolatedPgNamespace(
+      const pg = await withIsolatedPgNamespace(
         async ({ driver }) => {
           const client = createClient({
             schema: pgViewSchema,
@@ -1313,15 +1354,22 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
             count: Number(g.count),
             sumAmount: g.sumAmount === null ? null : Number(g.sumAmount),
           }));
-          return (
-            JSON.stringify(normAuto) === JSON.stringify(liveGroups) &&
-            JSON.stringify(afterRefresh) === JSON.stringify(normAuto)
-          );
+          const rows = await client.sale.findMany({
+            where: { status: "paid" },
+            orderBy: { id: "asc" },
+            select: { id: true, shopId: true, amount: true },
+          });
+          return {
+            rows,
+            ok:
+              JSON.stringify(normAuto) === JSON.stringify(liveGroups) &&
+              JSON.stringify(afterRefresh) === JSON.stringify(normAuto),
+          };
         },
         { maxConnections: 8 }
       );
 
-      const mysqlOk = await withIsolatedMysqlDatabase(
+      const mysql = await withIsolatedMysqlDatabase(
         async ({ driver }) => {
           const client = createClient({
             schema: mysqlViewSchema,
@@ -1364,15 +1412,27 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
           const afterRefresh = await client.paid.findMany({
             orderBy: { id: "asc" },
           });
-          return (
-            JSON.stringify(autoPaid) === JSON.stringify(livePaid) &&
-            JSON.stringify(afterRefresh) === JSON.stringify(autoPaid)
-          );
+          return {
+            rows: livePaid,
+            ok:
+              JSON.stringify(autoPaid) === JSON.stringify(livePaid) &&
+              JSON.stringify(afterRefresh) === JSON.stringify(autoPaid),
+          };
         },
         { connectionLimit: 8 }
       );
 
-      observe("result", { pgOk, mysqlOk });
+      if (
+        [pg, mysql].every(
+          ({ ok, rows }) =>
+            ok &&
+            rows.length === spec.workers &&
+            rows.length >= 2 &&
+            rows.some((row) => row.shopId === "g-other")
+        )
+      )
+        observe("reach", "concurrentGroupCreatesAndMoves");
+      observe("result", { pg, mysql });
     },
     check: (_spec, observations, expected) => {
       const actual = observations.find((o) => o.checkpoint === "result")?.value;
@@ -1387,13 +1447,19 @@ describeDocker("docker: nested-writes-mysql & concurrent auto-views", () => {
     },
     calibrations: [
       {
-        name: "rejects lost concurrent update on shared grouped auto-view",
+        name: "rejects lost sales even when both auto-views agree with their sources",
         law: "concurrent auto-view group writes match live source",
         history: { fixed: "concurrent-6-writers-shared-group" },
         corrupt: (trace) =>
           trace.map((o) =>
             o.checkpoint === "result"
-              ? { ...o, value: { pgOk: false, mysqlOk: true } }
+              ? {
+                  ...o,
+                  value: {
+                    pg: { ok: true, rows: [] },
+                    mysql: { ok: true, rows: [] },
+                  },
+                }
               : o
           ),
       },
@@ -1409,62 +1475,140 @@ test.skipIf(!MYSQL_DOCKER_URL)(
         const counter = s.model({
           id: s.string().id(),
           regular: s.int(),
+          wide: s.int({ db: "mysql", type: "BIGINT(20)" }),
+          tiny: s.int({ db: "mysql", type: "TINYINT(3) UNSIGNED" }),
+          yr: s.int(MYSQL.INT.YEAR),
           i: s.int(MYSQL.BIGINT.BIGINT),
           b: s.bigInt(),
           n: s.number(),
         });
         const db = createClient({ schema: { counter }, driver });
         await push(db);
-        await db.$executeRawUnsafe("SET SESSION sql_mode = ''");
         const seed = {
           id: "b",
           regular: 2_147_483_647,
+          wide: 2_147_483_647,
+          tiny: 255,
+          yr: 2155,
           i: Number.MAX_SAFE_INTEGER,
           b: -9223372036854775808n,
           n: 1e308,
         };
-        const data = [{ id: "a", regular: 0, i: 0, b: 0n, n: 0 }, seed];
+        const data = [
+          {
+            id: "a",
+            regular: 0,
+            wide: 0,
+            tiny: 0,
+            yr: 2000,
+            i: 0,
+            b: 0n,
+            n: 0,
+          },
+          seed,
+        ];
         await db.counter.createMany({ data });
         const where = { id: "b" };
-        // Integer division must truncate exactly, even just below an integer.
-        await db.counter.update({
-          where,
-          data: { i: { divide: 3 }, b: { divide: 3n }, n: { divide: 2 } },
-        });
-        expect(await db.counter.findUnique({ where })).toEqual({
-          id: "b",
-          regular: 2_147_483_647,
-          i: Math.trunc(seed.i / 3),
-          b: seed.b / 3n,
-          n: seed.n / 2,
-        });
-        await db.counter.update({
-          where,
-          data: { i: seed.i, b: seed.b, n: seed.n },
-        });
-        const select = { id: true } as const;
-        for (const change of [
-          { regular: { increment: 1 } },
-          { i: { increment: 1 } },
-          { i: { multiply: 2 } },
-          { b: { decrement: 1n } },
-          { b: { divide: -1n } },
-          { n: { multiply: 2 } },
-          { n: { divide: 0 } },
-        ]) {
-          for (const operation of [
-            db.counter.updateMany({ data: change }),
-            db.counter.update({ where, data: change, select }),
-            db.counter.upsert({ where, create: seed, update: change, select }),
-          ]) {
-            await expect(operation).rejects.toMatchObject({
-              code: change.n?.divide === 0 ? "V4001" : "V2005",
-            });
-            expect(
-              await db.counter.findMany({ orderBy: { id: "asc" } })
-            ).toEqual(data);
+        const completed: Witness[] = [];
+        for (const mode of ["", "STRICT_TRANS_TABLES"]) {
+          await db.$executeRawUnsafe(`SET SESSION sql_mode = '${mode}'`);
+          const [session] = await db.$queryRawUnsafe<{ activeMode: string }>(
+            "SELECT @@SESSION.sql_mode AS activeMode"
+          );
+          expect(session?.activeMode).toBe(mode);
+          const policy = session?.activeMode ? "strict" : "permissive";
+          // Integer division must truncate exactly, even just below an integer.
+          await db.counter.update({
+            where,
+            data: {
+              wide: { increment: 1 },
+              i: { divide: 3 },
+              b: { divide: 3n },
+              n: { divide: 2 },
+            },
+          });
+          expect(await db.counter.findUnique({ where })).toEqual({
+            ...seed,
+            wide: 2_147_483_648,
+            i: Math.trunc(seed.i / 3),
+            b: seed.b / 3n,
+            n: seed.n / 2,
+          });
+          await db.counter.update({
+            where,
+            data: { wide: seed.wide, i: seed.i, b: seed.b, n: seed.n },
+          });
+          const select = { id: true } as const;
+          for (const [fault, change] of Object.entries({
+            intIncrement: { regular: { increment: 1 } },
+            tinyIncrement: { tiny: { increment: 1 } },
+            yearIncrement: { yr: { increment: 1 } },
+            yearGap: { yr: { decrement: 2154 } },
+            unsafeIncrement: { i: { increment: 1 } },
+            unsafeProduct: { i: { multiply: 2 } },
+            bigintUnderflow: { b: { decrement: 1n } },
+            bigintDivision: { b: { divide: -1n } },
+            infinity: { n: { multiply: 2 } },
+            zeroDivisor: { n: { divide: 0 } },
+          })) {
+            for (const [verb, write] of Object.entries({
+              updateMany: () => db.counter.updateMany({ data: change }),
+              update: () => db.counter.update({ where, data: change, select }),
+              upsert: () =>
+                db.counter.upsert({
+                  where,
+                  create: seed,
+                  update: change,
+                  select,
+                }),
+            })) {
+              const operation = write();
+              if (fault === "zeroDivisor") {
+                await expect(operation).rejects.toSatisfy(
+                  (error: unknown) =>
+                    error instanceof ValidationError &&
+                    error.code === VibORMErrorCode.VALIDATION_FAILED
+                );
+              } else {
+                await expect(operation).rejects.toSatisfy(
+                  (error: unknown) =>
+                    error instanceof QueryError &&
+                    error.code === VibORMErrorCode.QUERY_OUT_OF_RANGE
+                );
+              }
+              expect(
+                await db.counter.findMany({ orderBy: { id: "asc" } })
+              ).toEqual(data);
+              completed.push([policy, verb, fault]);
+            }
           }
         }
+        expect(
+          missingCombinations(
+            [
+              ["strict", "permissive"],
+              ["update", "updateMany", "upsert"],
+              [
+                "intIncrement",
+                "tinyIncrement",
+                "yearIncrement",
+                "yearGap",
+                "unsafeIncrement",
+                "unsafeProduct",
+                "bigintUnderflow",
+                "bigintDivision",
+                "infinity",
+                "zeroDivisor",
+              ],
+            ],
+            completed,
+            [
+              ["permissive", "updateMany", "tinyIncrement"],
+              ["permissive", "upsert", "yearIncrement"],
+              ["permissive", "update", "unsafeIncrement"],
+            ]
+          )
+        ).toEqual([]);
       },
       { connectionLimit: 1 }
     );

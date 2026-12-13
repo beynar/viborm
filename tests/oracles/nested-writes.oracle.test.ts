@@ -1,3 +1,4 @@
+import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
 import {
   createClient,
   type VibORMClient,
@@ -5,14 +6,35 @@ import {
 } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
-import { QueryEngineError } from "@errors";
+import {
+  ForeignKeyError,
+  NestedWriteError,
+  NotFoundError,
+  QueryEngineError,
+  UniqueConstraintError,
+  ValidationError,
+  VibORMErrorCode,
+} from "@errors";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
+import { EngineSchema } from "@query-engine/raptor3/shared/schema";
+import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
+import { bindMembership } from "@query-engine/raptor3/shared/storage";
 import { s } from "@schema";
 import { sql } from "@sql";
 import { permissions } from "@src/permissions";
-import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
+import {
+  differs,
+  type Observation,
+  oracleProperty,
+  pass,
+  violation,
+} from "@tanstack/oracles";
+import {
+  adversarialBytes,
+  adversarialDocument,
+} from "@tests/fixtures/adversarial-values";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import v from "@validation/primitives/v";
 import fc from "fast-check";
@@ -1180,7 +1202,28 @@ async function runLiveHistory(
       ) {
         returnedMismatch ??= `step ${i} (${cmd.kind}): returned=${JSON.stringify(returned)} reread=${JSON.stringify(reread)}`;
       }
-    } catch {
+    } catch (error) {
+      if (cmd.kind === "deletePerson") {
+        const guarded = beforeSnap.guarded.some(
+          (row) => row.ownerId === cmd.id
+        );
+        if (
+          guarded
+            ? !(error instanceof ForeignKeyError)
+            : beforeSnap.persons.some((row) => row.id === cmd.id) ||
+              !(error instanceof NotFoundError)
+        )
+          throw error;
+      } else if (
+        !(
+          error instanceof ForeignKeyError ||
+          error instanceof UniqueConstraintError ||
+          error instanceof NotFoundError ||
+          (error instanceof NestedWriteError &&
+            error.code === VibORMErrorCode.NESTED_WRITE_FAILED)
+        )
+      )
+        throw error;
       outcomes.push(false);
       const afterSnap = await readDbSnapshot(client);
       if (JSON.stringify(beforeSnap) !== JSON.stringify(afterSnap)) {
@@ -1412,7 +1455,7 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
     statement:
       "For any history of nested writes over compound hostile keys, required/optional FKs, self-relations, implicit M2M, through junctions, polymorphic relations, and cascade/setNull/restrict actions, PGlite and SQLite3 produce identical final tables matching the pure JS model, every returned row matches a fresh findUnique re-read, and any failing call leaves all tables unchanged.",
     authority:
-      "src/query-engine/raptor3/write/store.ts, verbs.ts, statements.ts — transactional write-engine state machine",
+      "docs/content/docs/client/nested-writes.mdx — atomic nested writes and connection management",
     limits:
       "Error classes are compared as boolean accept/refuse parity against the relational model rather than raw SQL message strings.",
   },
@@ -1612,6 +1655,13 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
           [...modelSt.guarded.values()].some((g) => g.ownerId === cmd.id);
         const modelStep = applyCommandToModel(modelSt, cmd);
         modelSt = modelStep.state;
+        if (
+          ok !== modelStep.ok ||
+          sqRes.outcomes[i] !== ok ||
+          pgRes.failedMutationLeak !== null ||
+          sqRes.failedMutationLeak !== null
+        )
+          continue;
         if (!ok) {
           observe("reach", "failedWritePreservedTables");
         }
@@ -1838,7 +1888,7 @@ oracleProperty<FlatEquivScenario, DbSnapshot>({
     statement:
       "A single compound nested write (updating hostile compound-PK kids, upserting a kid, setting M2M tags and through members, and creating a polymorphic note) produces the exact same final database snapshot as executing the equivalent flat statements inside `$transaction` on both PGlite and SQLite3.",
     authority:
-      "src/query-engine/raptor3/write/store.ts & verbs.ts — nested/flat transactional equivalence",
+      "docs/content/docs/client/nested-writes.mdx — Create Operations, Update Operations and Connection Management",
     limits: "Deterministic seeded starting state with hostile compound keys.",
   },
   owns: [
@@ -2222,7 +2272,7 @@ oracleProperty<
     statement:
       "Nested relation update, upsert, and updateMany propagate written field lists to permission admission on both PGlite and SQLite3: non-admin attempts to modify a write-restricted child field never mutate that field, while unlocked fields and admin callers succeed.",
     authority:
-      "src/query-engine/raptor3/write/verbs.ts (#writes) & src/permissions/compile.ts",
+      "docs/content/docs/extensions/permissions.mdx — Protecting fields and Writes, in detail",
     limits:
       "Tested on live PGlite and SQLite3 over the compound-key `org -> kid` relation.",
   },
@@ -2268,7 +2318,15 @@ oracleProperty<
                 },
               },
             });
-          } catch {
+          } catch (error) {
+            if (
+              !(
+                error instanceof NestedWriteError &&
+                error.code === VibORMErrorCode.NESTED_WRITE_FAILED &&
+                error.meta.relation === "kids"
+              )
+            )
+              throw error;
             memberRefused = true;
           }
           const afterMemberLocked = await base.kid.findUnique({
@@ -2329,7 +2387,8 @@ oracleProperty<
                 },
               },
             });
-          } catch {
+          } catch (error) {
+            if (!(error instanceof UniqueConstraintError)) throw error;
             memberRefused = true;
           }
           const afterMember = await base.kid.findUnique({
@@ -2360,22 +2419,18 @@ oracleProperty<
           };
         }
 
-        // nested-updateMany-locked-field-enforced
-        try {
-          await member.org.update({
-            where: { id: "o|1" },
-            data: {
-              kids: {
-                updateMany: {
-                  where: { a: "x|y" },
-                  data: { v: 777 },
-                },
+        // updateMany filters out the protected row and must succeed.
+        await member.org.update({
+          where: { id: "o|1" },
+          data: {
+            kids: {
+              updateMany: {
+                where: { a: "x|y" },
+                data: { v: 777 },
               },
             },
-          });
-        } catch {
-          // refusal or 0-row filter both protect the field
-        }
+          },
+        });
         const afterMember = await base.kid.findUnique({
           where: { a_b: { a: "x|y", b: "z" } },
         });
@@ -2485,10 +2540,395 @@ oracleProperty<
   ],
 });
 
-test.each([
-  "postgres",
-  "sqlite",
-])("%s connects every composite JSON and byte identity", async (dialect) => {
+const invalidChild = {
+  operation: "update",
+  model: "kid",
+  paths: ["data.v"],
+  changed: false,
+};
+oracleProperty<"sqlite" | "postgres", typeof invalidChild>({
+  id: "viborm.write.invalid-child-attribution",
+  law: {
+    statement:
+      "An invalid update on a child reports the operation, model and offending input path, leaving the row unchanged.",
+    authority:
+      "src/errors/validation.ts — ValidationError. src/query-engine/raptor3/AGENTS.md — validation.",
+    limits: "One invalid integer on a compound-key child, PGlite and SQLite3.",
+  },
+  owns: ["src/query-engine/raptor3/shared/parse-boundary.ts"],
+  histories: {
+    enumerated: ["sqlite", "postgres"],
+    states: ["invalidChildRefused"],
+  },
+  label: (dialect) => dialect,
+  model: () => invalidChild,
+  driver: async (dialect, observe) => {
+    const { pgClient, sqClient } = await ensureNwEnv();
+    const db = dialect === "sqlite" ? sqClient : pgClient;
+    await resetAndSeedClient(db);
+    const where = { a_b: { a: "x|y", b: "z" } };
+    const read = () => db.kid.findUniqueOrThrow({ where, select: { v: true } });
+    const before = await read();
+    try {
+      await db.kid.update({ where, data: { v: 1.5 } });
+    } catch (error) {
+      if (
+        !(
+          error instanceof ValidationError &&
+          error.code === VibORMErrorCode.VALIDATION_FAILED
+        )
+      )
+        throw error;
+      observe("refusal", {
+        operation: error.operation,
+        model: error.meta.model,
+        paths: error.issues.map((issue) => issue.path),
+        changed: before.v !== (await read()).v,
+      });
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(
+      "refusal",
+      "invalid update attribution",
+      trace[0]?.value,
+      expected
+    ) ?? pass,
+  reached: (_, trace) =>
+    differs(
+      "refusal",
+      "invalid update attribution",
+      trace[0]?.value,
+      invalidChild
+    )
+      ? []
+      : ["invalidChildRefused"],
+  calibrations: [
+    {
+      name: "missing validation path",
+      law: "invalid update attribution",
+      history: { enumerated: "sqlite" },
+      corrupt: (trace) =>
+        trace.map((o) => ({ ...o, value: { ...invalidChild, paths: [] } })),
+    },
+  ],
+});
+
+// The write store invalidates a prepared lookup when an earlier link touched
+// the physical table in its read set. Neither endpoint has to change.
+const memberPlans = {
+  child: { target: "org", kind: "reference", reads: ["org"] },
+  members: {
+    target: "person",
+    kind: "junction",
+    reads: ["nw_memberships", "person"],
+  },
+  inverse: {
+    target: "org",
+    kind: "junction",
+    reads: ["nw_memberships", "org"],
+  },
+  nested: {
+    target: "org",
+    kind: "reference",
+    reads: ["nw_memberships", "org", "person"],
+  },
+};
+
+function membershipDifference(
+  trace: readonly Observation[],
+  expected: typeof memberPlans.child
+) {
+  return (
+    differs(
+      "membership",
+      "canonical oriented membership",
+      trace.find((o) => o.checkpoint === "membership")?.value,
+      {
+        canonical: true,
+        source: true,
+        target: expected.target,
+        kind: expected.kind,
+      }
+    ) ??
+    differs(
+      "reads",
+      "junction lookup dependencies",
+      trace.find((o) => o.checkpoint === "reads")?.value,
+      expected.reads
+    )
+  );
+}
+
+oracleProperty<keyof typeof memberPlans, typeof memberPlans.child>({
+  id: "viborm.write.membership-plan",
+  law: {
+    statement:
+      "A prepared write lookup binds the schema's oriented membership and depends on every other model and physical junction table that its filter reads, including inside a negation.",
+    authority:
+      "AGENTS.md — one contextual ResolvedSlot, src/query-engine/raptor3/AGENTS.md — lookup placement after an earlier link",
+    limits:
+      "Observes the plan supplied to the write store on a required reference and both directions of a declared junction. No provider dispatch or client cache.",
+  },
+  owns: [
+    "src/query-engine/raptor3/shared/storage.ts",
+    "src/query-engine/raptor3/shared/query.ts",
+  ],
+  histories: {
+    enumerated: ["child", "members", "inverse", "nested"],
+    states: ["child", "members", "inverse", "nested"],
+  },
+  label: (shape) => shape,
+  model: (shape) => memberPlans[shape],
+  driver: (shape, observe) => {
+    const schema = new EngineSchema(nwSchema);
+    const queries = new SqlQueries(schema, new SQLiteAdapter());
+    const source =
+      shape === "members" ? org : shape === "inverse" ? person : kid;
+    const relation =
+      shape === "members" ? "members" : shape === "inverse" ? "orgs" : "org";
+    const edge = bindMembership(schema, source, relation);
+    observe("membership", {
+      canonical: edge === schema.membership(source, relation),
+      source: edge?.source === source,
+      target: edge?.target["~"].names.ts,
+      kind: edge?.kind,
+    });
+    const filter =
+      shape === "nested"
+        ? { NOT: { org: { is: { members: { some: { id: "p2" } } } } } }
+        : shape === "child"
+          ? { org: { is: { id: "o|1" } } }
+          : {
+              [relation]: { some: { id: shape === "members" ? "p2" : "o|1" } },
+            };
+    const { facts } = queries.prepareSelector(source, filter);
+    observe(
+      "reads",
+      Array.from(facts.reads, (read) =>
+        typeof read === "string" ? read : read["~"].names.ts
+      ).sort()
+    );
+  },
+  check: (_, trace, expected) => membershipDifference(trace, expected) ?? pass,
+  reached: (shape, trace, expected) =>
+    membershipDifference(trace, expected) ? [] : [shape],
+  calibrations: [
+    {
+      name: "reverses the referenced endpoint",
+      law: "canonical oriented membership",
+      history: { enumerated: "child" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "membership"
+            ? {
+                ...o,
+                value: {
+                  canonical: true,
+                  source: true,
+                  target: "kid",
+                  kind: "reference",
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "forgets the link table under NOT",
+      law: "junction lookup dependencies",
+      history: { enumerated: "nested" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "reads" ? { ...o, value: ["org", "person"] } : o
+        ),
+    },
+  ],
+});
+
+// Connecting from the list or from the child writes the same foreign key.
+// The two children collide if their compound keys are joined with "|".
+async function linkMoves(base: NwClient) {
+  await resetAndSeedClient(base);
+  await base.org.create({ data: { id: "0-other", title: "Other" } });
+  const guarded = base.$extends(
+    permissions({
+      actor: v.object({ parent: v.boolean(), child: v.boolean() }),
+      models: {
+        org: { read: true, update: { actor: { parent: true } } },
+        kid: { read: true, update: { actor: { child: true } } },
+      },
+    })
+  );
+  const rows = () =>
+    base.kid.findMany({
+      orderBy: [{ org: { id: "asc" } }, { a: "asc" }],
+      select: { a: true, b: true, orgId: true },
+    });
+  const where = { a_b: { a: "x|y", b: "z" } };
+  const connect = (child: boolean) =>
+    guarded.$as({ parent: true, child }).org.update({
+      where: { id: "0-other" },
+      data: { kids: { connect: where } },
+      select: { id: true },
+    });
+  const missingKid = (error: unknown) =>
+    error instanceof NotFoundError &&
+    error.code === VibORMErrorCode.RECORD_NOT_FOUND &&
+    error.meta.model === "kid" &&
+    error.meta.operation === "update";
+  let refused = false;
+  try {
+    await connect(false);
+  } catch (error) {
+    if (missingKid(error)) return { wrongRefusal: "missing child" };
+    if (
+      !(
+        error instanceof NestedWriteError &&
+        error.code === VibORMErrorCode.NESTED_WRITE_FAILED
+      )
+    )
+      throw error;
+    refused = true;
+  }
+  const afterRefusal = await rows();
+  try {
+    await connect(true);
+  } catch (error) {
+    if (missingKid(error)) return { failedParentLink: "missing child" };
+    throw error;
+  }
+  const fromParent = await rows();
+  let childLinked = false;
+  try {
+    await guarded.$as({ parent: false, child: true }).kid.update({
+      where,
+      data: { org: { connect: { id: "o|1" } } },
+      select: { a: true },
+    });
+    childLinked = true;
+  } catch (error) {
+    if (missingKid(error)) return { failedChildLink: "missing child" };
+    if (
+      !(
+        error instanceof NestedWriteError &&
+        error.code === VibORMErrorCode.NESTED_WRITE_FAILED
+      )
+    )
+      throw error;
+  }
+  return {
+    refused,
+    afterRefusal,
+    fromParent,
+    childLinked,
+    fromChild: await rows(),
+  };
+}
+
+const originalLinks = [
+  { a: "x", b: "y|z", orgId: "o|1" },
+  { a: "x|y", b: "z", orgId: "o|1" },
+];
+const expectedLinks = {
+  refused: true,
+  childLinked: true,
+  afterRefusal: originalLinks,
+  fromParent: [{ a: "x|y", b: "z", orgId: "0-other" }, originalLinks[0]],
+  fromChild: originalLinks,
+};
+oracleProperty<"sqlite" | "postgres", typeof expectedLinks>({
+  id: "viborm.write.connection-key-holder",
+  law: {
+    statement:
+      "Connecting through a parent requires permission to change the child's foreign key. Connecting from the child requires only read access on the destination.",
+    authority:
+      "src/query-engine/raptor3/AGENTS.md — linkJudgement and write lookups. docs/content/docs/extensions/permissions.mdx — Writes.",
+    limits:
+      "One required to-one foreign key on a compound-key child, SQLite3 and PGlite.",
+  },
+  owns: [
+    "src/query-engine/raptor3/shared/storage.ts",
+    "src/query-engine/raptor3/write/verbs.ts",
+  ],
+  histories: { enumerated: ["sqlite", "postgres"], states: ["childKeyGate"] },
+  label: (dialect) => dialect,
+  model: () => expectedLinks,
+  driver: async (dialect, observe) => {
+    const { pgClient, sqClient } = await ensureNwEnv();
+    observe(
+      "links",
+      await linkMoves(dialect === "sqlite" ? sqClient : pgClient)
+    );
+  },
+  check: (_, trace, expected) =>
+    differs(
+      "links",
+      "only authorized foreign keys move",
+      trace[0]?.value,
+      expected
+    ) ?? pass,
+  reached: (_, trace) =>
+    differs(
+      "links",
+      "only authorized foreign keys move",
+      trace[0]?.value,
+      expectedLinks
+    )
+      ? []
+      : ["childKeyGate"],
+  calibrations: [
+    {
+      name: "detects a link moved despite the refusal",
+      law: "only authorized foreign keys move",
+      history: { enumerated: "sqlite" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: { ...expectedLinks, afterRefusal: expectedLinks.fromParent },
+        })),
+    },
+  ],
+});
+
+type IdentityDialect = "postgres" | "sqlite";
+
+function selectors(dialect: IdentityDialect) {
+  const keys = [
+    1,
+    "1",
+    false,
+    "false",
+    { a: 1 },
+    { a: 2 },
+    { toString: 42 },
+    Object.assign(Object.create(null), { a: 3 }),
+    { equals: 2 },
+    adversarialDocument(),
+    "é",
+    "e\u0301",
+    // The following two physical TEXT keys coincide under PostgreSQL JSONB.
+    ...(dialect === "sqlite"
+      ? [
+          { a: 1, b: 2 },
+          { b: 2, a: 1 },
+        ]
+      : []),
+  ];
+  const bytes = [
+    adversarialBytes(),
+    new Uint8Array([1]),
+    new Uint8Array([2]),
+    new Uint8Array([5]),
+    Buffer.from([3]),
+    Buffer.from([4]),
+  ];
+  return {
+    docs: keys.map((key, slot) => ({ key, label: "x", slot })),
+    blobs: bytes.map((key, slot) => ({ key, label: "x", slot })),
+  };
+}
+
+async function connectIdentities(dialect: IdentityDialect) {
   const parent = s.model({
     id: s.string().id(),
     docs: s.toMany(() => doc),
@@ -2498,6 +2938,7 @@ test.each([
     .model({
       key: s.json(),
       label: s.string(),
+      slot: s.int(),
       parentId: s.string().nullable(),
       parent: s
         .toOne(() => parent)
@@ -2509,6 +2950,7 @@ test.each([
     .model({
       key: s.blob(),
       label: s.string(),
+      slot: s.int(),
       parentId: s.string().nullable(),
       parent: s
         .toOne(() => parent)
@@ -2525,25 +2967,14 @@ test.each([
   const client = createClient({ schema: { parent, doc, blob }, driver });
   try {
     await push(client);
-    const docs = [
-      1,
-      "1",
-      false,
-      "false",
-      { a: 1 },
-      { a: 2 },
-      { toString: 42 },
-      Object.assign(Object.create(null), { a: 3 }),
-    ].map((key) => ({ key, label: "x" }));
-    const blobs = [
-      new Uint8Array([1]),
-      new Uint8Array([2]),
-      new Uint8Array([5]),
-      Buffer.from([3]),
-      Buffer.from([4]),
-    ].map((key) => ({ key, label: "x" }));
-    await client.doc.createMany({ data: docs });
-    await client.blob.createMany({ data: blobs });
+    const { docs, blobs } = selectors(dialect);
+    // A row sharing the first key part must never be picked up by either verb.
+    await client.doc.createMany({
+      data: [...docs, { ...docs[0]!, label: "other", slot: -1 }],
+    });
+    await client.blob.createMany({
+      data: [...blobs, { ...blobs[0]!, label: "other", slot: -1 }],
+    });
     for (const { key } of blobs.slice(1)) {
       Object.defineProperty(key, "toJSON", { value: () => "collision" });
     }
@@ -2552,21 +2983,114 @@ test.each([
         throw new Error("custom iterator");
       },
     });
+    const docSelectors = docs.map(({ key, label }) => ({
+      key_label: { key, label },
+    }));
+    const blobSelectors = blobs.map(({ key, label }) => ({
+      key_label: { key, label },
+    }));
+    const read = async () => {
+      const bySlot = {
+        where: { parentId: "p" },
+        orderBy: { slot: "asc" },
+        select: { slot: true },
+      } satisfies Parameters<typeof client.doc.findMany>[0];
+      return {
+        docs: (await client.doc.findMany(bySlot)).map((r) => r.slot),
+        blobs: (await client.blob.findMany(bySlot)).map((r) => r.slot),
+      };
+    };
     await client.parent.create({
       data: {
         id: "p",
-        docs: { connect: docs.map((key_label) => ({ key_label })) },
-        blobs: { connect: blobs.map((key_label) => ({ key_label })) },
+        docs: { connect: docSelectors },
+        blobs: { connect: blobSelectors },
       },
     });
-    expect(await client.doc.count({ where: { parentId: "p" } })).toBe(
-      docs.length
-    );
-    expect(await client.blob.count({ where: { parentId: "p" } })).toBe(
-      blobs.length
-    );
+    const connected = await read();
+    await client.parent.update({
+      where: { id: "p" },
+      data: {
+        docs: { set: docSelectors.slice(-1) },
+        blobs: { set: blobSelectors.slice(-1) },
+      },
+    });
+    return { connected, retained: await read() };
   } finally {
     await client.$disconnect();
     await pg?.exec(`DROP SCHEMA "${ns}" CASCADE`);
   }
+}
+
+oracleProperty<IdentityDialect, Awaited<ReturnType<typeof connectIdentities>>>({
+  id: "viborm.write.composite-key-membership",
+  law: {
+    statement:
+      "Connecting typed composite keys links exactly the selected rows. Replacing the links with one key retains only that physical row.",
+    authority:
+      "docs/content/docs/client/nested-writes.mdx — connect and set. AGENTS.md — admission of byte views.",
+    limits:
+      "SQLite TEXT preserves JSON member order. PGlite JSONB treats reordered objects as the same key. Single writer, nullable foreign keys.",
+  },
+  owns: [
+    "src/query-engine/raptor3/write/verbs.ts",
+    "src/query-engine/raptor3/write/store.ts",
+    "src/query-engine/raptor3/shared/query.ts",
+  ],
+  histories: {
+    enumerated: ["postgres", "sqlite"],
+    states: ["pgKeys", "sqliteTextKeys"],
+  },
+  label: (dialect) => dialect,
+  model: (dialect) => {
+    const { docs, blobs } = selectors(dialect);
+    return {
+      connected: {
+        docs: docs.map((row) => row.slot),
+        blobs: blobs.map((row) => row.slot),
+      },
+      retained: { docs: [docs.length - 1], blobs: [blobs.length - 1] },
+    };
+  },
+  driver: async (dialect, observe) => {
+    observe("links", await connectIdentities(dialect));
+  },
+  check: (_, trace, expected) =>
+    differs("links", "exact composite membership", trace[0]?.value, expected) ??
+    pass,
+  reached: (dialect, trace) =>
+    trace[0]?.checkpoint === "links"
+      ? [dialect === "postgres" ? "pgKeys" : "sqliteTextKeys"]
+      : [],
+  calibrations: [
+    {
+      name: "rejects selecting both orderings of a SQLite JSON key",
+      law: "exact composite membership",
+      history: { enumerated: "sqlite" },
+      corrupt: (trace) =>
+        trace.map((o) => {
+          const { docs } = selectors("sqlite");
+          if (
+            !(
+              o.value &&
+              typeof o.value === "object" &&
+              "retained" in o.value &&
+              o.value.retained &&
+              typeof o.value.retained === "object"
+            )
+          )
+            return o;
+          return {
+            ...o,
+            value: {
+              ...o.value,
+              retained: {
+                ...o.value.retained,
+                docs: [docs.length - 2, docs.length - 1],
+              },
+            },
+          };
+        }),
+    },
+  ],
 });

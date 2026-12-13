@@ -6,32 +6,34 @@ import {
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import { vector } from "@electric-sql/pglite-pgvector";
-import { ValidationError } from "@errors";
+import { MigrationError, ValidationError, VibORMErrorCode } from "@errors";
 import { accepts, arg, args, extension, gate, rule } from "@extensions";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
+import type { ResolveCallback } from "@migrations/types";
 import { s } from "@schema";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import v from "@validation/primitives/v";
 import fc from "fast-check";
+import { beforeAll } from "vitest";
 
 /**
  * Oracle Suite — 1.18 Features Differential
- * (`PGlite === SQLite3 === Pure JS Reference Model`):
+ * PGlite and SQLite3 compared with independent JavaScript expectations.
  *
  * 1. Full-Text Search (`where.<col>.search` in `plain`, `phrase`, `websearch`)
  *    + SQLite FTS5 trigger synchronization across randomized `create`/`update`/`delete`
- *    + hostile syntax characters + read-gated RBAC non-leakage.
- * 2. Hybrid RRF (`orderBy._rank` with vector + full-text arms on PGlite, and
- *    full-text + scalar arms on SQLite3): exact float8 RRF score agreement,
- *    deterministic tie-breaking, weighted arms, `skip`/`take`, `distinct`,
- *    and zero-vector cosine `NaN` exclusion.
+ *    + hostile input handling and tenant filtering.
+ * 2. Weighted RRF (`orderBy._rank`) with vector distance and priority on
+ *    PGlite and two scalar orders on SQLite3. Each compares paginated IDs
+ *    and rounded scores. PGlite also exercises file deduplication and
+ *    zero-vector exclusion from cosine ranking.
  * 3. Database-Generated Columns (`.generated(..., { stored: true })`):
  *    push idempotency (`dryRun` plans 0 operations), exact value agreement
  *    across mutations, filtering/sorting on generated columns, and strict
- *    write-refusal on create/update.
+ *    refusal of an explicit generated total on create.
  */
 
 // =============================================================================
@@ -54,6 +56,12 @@ async function getPgliteWithVector() {
   await pgVectorReady;
   return sharedPglite;
 }
+
+// Keep Wasm and extension startup out of the measured histories. Otherwise
+// a slow cold start can be attributed to an unrelated SQLite mutation.
+beforeAll(async () => {
+  await getPgliteWithVector();
+});
 
 const nextNs = (prefix: string): string => {
   nsSeq += 1;
@@ -88,6 +96,183 @@ const ftsArticle = s
   .map("o18_fts_articles");
 
 const ftsSchema = { article: ftsArticle };
+
+type SearchMigration = "sqliteRebuild" | "postgresRename" | "selfReference";
+
+async function migratedSearch(
+  kind: Exclude<SearchMigration, "selfReference">,
+  driver: SQLite3Driver | PGliteDriver
+) {
+  const article = (next: boolean) =>
+    s
+      .model({
+        id: s.int().id().increment(),
+        body: s.string(),
+        priority:
+          next && kind === "sqliteRebuild" ? s.int().nullable() : s.int(),
+      })
+      .index(["body"], { type: "fulltext", language: "simple" })
+      .map(next && kind === "postgresRename" ? "stories" : "articles");
+  const before = createClient({ schema: { article: article(false) }, driver });
+  await push(before);
+  await before.article.create({ data: { body: "alpha", priority: 1 } });
+  const after = createClient({ schema: { article: article(true) }, driver });
+  const resolve: ResolveCallback = (decision) =>
+    decision.type === "ambiguous" ? decision.rename() : undefined;
+  const plan = await push(after, { dryRun: true, resolve });
+  const change = await push(
+    after,
+    plan.consent ? { consent: plan.consent } : { resolve }
+  );
+  const matches = async (term: string) =>
+    (
+      await after.article.findMany({
+        where: { body: { search: term } },
+        select: { id: true },
+        orderBy: { id: "asc" },
+      })
+    ).map((row) => row.id);
+  const preserved = await matches("alpha");
+  await after.article.update({ where: { id: 1 }, data: { body: "beta" } });
+  await after.article.create({ data: { body: "alpha", priority: 2 } });
+  const preview = await push(after, { dryRun: true });
+  return {
+    migration: change.outcome,
+    preserved,
+    alpha: await matches("alpha"),
+    beta: await matches("beta"),
+    drift: preview.operations.length,
+  };
+}
+
+oracleProperty<SearchMigration, unknown>({
+  id: "viborm.search.migration-continuity",
+  law: {
+    statement:
+      "A full-text index retains existing hits across a SQLite table rebuild or a PostgreSQL table rename, reflects later writes with distinct generated keys, and converges on the next push. A generated column referring to itself is refused with its field identified.",
+    authority:
+      "docs/content/docs/client/search.mdx — Full-text search. docs/content/docs/migration/push.mdx — Ambiguous changes. docs/content/docs/schema/scalars/index.mdx — Generated columns. docs/content/docs/schema/scalars/number.mdx — Auto-increment.",
+    limits:
+      "SQLite3 widens nullability, PGlite renames a table. Only simple ASCII terms are compared. The self-reference case checks migration admission on SQLite3.",
+  },
+  owns: [
+    "src/migrations/drivers/postgres/index.ts",
+    "src/migrations/drivers/sqlite/index.ts",
+    "src/migrations/generated-column.ts",
+  ],
+  histories: {
+    enumerated: ["sqliteRebuild", "postgresRename", "selfReference"],
+    states: ["sqliteRebuild", "postgresRename", "selfReference"],
+  },
+  label: (kind) => kind,
+  model: (kind) =>
+    kind === "selfReference"
+      ? { field: "total", code: VibORMErrorCode.INVALID_INPUT }
+      : {
+          migration: "applied",
+          preserved: [1],
+          alpha: [2],
+          beta: [1],
+          drift: 0,
+        },
+  driver: async (kind, observe) => {
+    if (kind === "postgresRename") {
+      const pg = await getPgliteWithVector();
+      const ns = nextNs("fts_change");
+      await pg.exec(`CREATE SCHEMA "${ns}"`);
+      try {
+        observe(
+          "result",
+          await migratedSearch(
+            kind,
+            new PGliteDriver({ client: pg, namespace: ns })
+          )
+        );
+      } catch (error) {
+        // A live fingerprint disagreement is an observable failure to converge.
+        // Infrastructure and unclassified driver exceptions must still surface.
+        if (
+          !(
+            error instanceof MigrationError &&
+            error.code === VibORMErrorCode.MIGRATION_DRIFT
+          )
+        )
+          throw error;
+        observe("result", { migration: "drift", code: error.code });
+      } finally {
+        await pg.exec(`DROP SCHEMA "${ns}" CASCADE`);
+      }
+      return;
+    }
+    const driver = new SQLite3Driver();
+    try {
+      if (kind === "sqliteRebuild") {
+        observe("result", await migratedSearch(kind, driver));
+        return;
+      }
+      const invoice = s.model({
+        id: s.int().id(),
+        total: s.int().generated("{total} + 1", { stored: true }),
+      });
+      const client = createClient({ schema: { invoice }, driver });
+      try {
+        await push(client, { dryRun: true });
+        observe("result", "accepted");
+      } catch (error) {
+        if (
+          !(error instanceof MigrationError) ||
+          error.code !== VibORMErrorCode.INVALID_INPUT
+        )
+          throw error;
+        observe("result", { field: error.meta.field, code: error.code });
+      }
+    } finally {
+      await driver.disconnect();
+    }
+  },
+  reached: (kind, trace) =>
+    trace.some(
+      (o) =>
+        o.checkpoint === "result" &&
+        typeof o.value === "object" &&
+        o.value !== null &&
+        (kind === "selfReference"
+          ? "field" in o.value && o.value.field === "total"
+          : "migration" in o.value && o.value.migration === "applied")
+    )
+      ? [kind]
+      : [],
+  check: (_kind, trace, expected) =>
+    differs(
+      "result",
+      "search migration continuity",
+      trace.find((o) => o.checkpoint === "result")?.value,
+      expected
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "rejects stale pre-update hits after rebuilding the table",
+      law: "search migration continuity",
+      history: { enumerated: "sqliteRebuild" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          typeof o.value === "object" && o.value !== null
+            ? { ...o, value: { ...o.value, alpha: [1, 2] } }
+            : o
+        ),
+    },
+    {
+      name: "rejects a refusal attributed to another field",
+      law: "search migration continuity",
+      history: { enumerated: "selfReference" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: { field: "id", code: VibORMErrorCode.INVALID_INPUT },
+        })),
+    },
+  ],
+});
 
 const tenantReadExt = extension(
   "o18.fts.rbac",
@@ -454,11 +639,11 @@ oracleProperty<FtsCommand[], unknown[]>({
   id: "viborm.search.fts-differential",
   law: {
     statement:
-      "For any create/update/delete/search history across plain, phrase, websearch, hostile punctuation, and tenant-scoped permission reads, PGlite tsvector and SQLite3 FTS5 return identical ordered IDs matching the pure JS reference model.",
+      "After creates, updates and deletes, PGlite and SQLite3 return the reference model's ordered IDs for plain, phrase, websearch and tenant-scoped searches. Hostile websearch inputs execute without throwing. A second full-text index push plans zero operations.",
     authority:
-      "src/adapters/databases/sqlite/storage/fts5.ts & src/adapters/databases/postgres/fulltext/tsvector.ts",
+      "docs/content/docs/client/search.mdx — Full-Text Search, Permissions & Non-Oracle Guarantees; docs/content/docs/extensions/create.mdx — Where rules apply; docs/content/docs/migration/push.mdx — Defaults on existing rows",
     limits:
-      "Queries use distinct ASCII words so stemmer/tokenizer behavior matches identically between PostgreSQL simple/english and SQLite FTS5 unicode61.",
+      "Tokenizer agreement is exploratory on the selected ASCII vocabulary. Hostile inputs have no expected ID set. Tenant filtering uses an extension row rule.",
   },
   owns: [
     "src/adapters/databases/sqlite/storage/fts5.ts",
@@ -834,7 +1019,7 @@ function expectedRrf(scenario: RrfScenario): RrfExpectedResult {
 
   const paged = fused.slice(skip, skip + take);
 
-  // SQLite 2-arm RRF: priority DESC + chunkNo ASC (pure exact ranks)
+  // SQLite ranks by priority DESC and by ID ASC.
   const sqRows = rows.map((r) => ({
     id: keyOf(r),
     content: r.content,
@@ -928,15 +1113,15 @@ oracleProperty<RrfScenario, RrfExpectedResult>({
   id: "viborm.search.hybrid-rrf-pgvector",
   law: {
     statement:
-      "For any weighted vector+scalar or FTS+scalar hybrid `orderBy._rank` query (with cosine zero-vector exclusion, `distinct`, `skip`/`take`, and compound PKs), PGlite pgvector and SQLite3 FTS5 compute exact float8 Reciprocal Rank Fusion scores and row order matching the pure JS reference model.",
+      "Weighted reciprocal rank fusion matches the reference page of IDs and scores rounded to seven decimal places. PGlite combines vector distance and priority with compound keys, cosine zero-vector exclusion from the distance arm and optional file deduplication. SQLite3 combines descending priority and ascending ID.",
     authority:
-      "src/query-engine/raptor3/shared/sql-queries.ts & src/query-engine/raptor3/shared/query.ts",
-    limits: "Float8 `_rank` scores are compared rounded to 12 decimal places.",
+      "docs/content/docs/client/search.mdx — Hybrid RRF Ranking (orderBy._rank); docs/architecture/search-and-hybrid-ranking-plan.md — 3. Hard SQL & Raptor 3 Invariants (Hybrid RRF + Permissions)",
+    limits:
+      "Each provider has its own expected ranking. Neither ranking query uses a full-text signal.",
   },
   owns: [
     "src/query-engine/raptor3/shared/sql-queries.ts",
     "src/query-engine/raptor3/shared/query.ts",
-    "src/adapters/databases/sqlite/storage/fts5.ts",
   ],
   histories: {
     fixed: [
@@ -1437,9 +1622,9 @@ oracleProperty<GenCmd[], unknown[]>({
   id: "viborm.generated.columns-differential",
   law: {
     statement:
-      "For any create/update/delete/query history over models with `.generated()` stored columns, push is idempotent, direct writes to generated columns are refused with ValidationError, and PGlite and SQLite3 return identical computed values matching the pure JS reference model.",
+      "On PGlite and SQLite3, a dry run after the initial push plans zero operations for stored generated columns. Queries filtering and ordering by total match the reference rows across invoice mutations, and create refuses an explicit generated total with ValidationError.",
     authority:
-      "src/migrations/generated-column.ts & src/migrations/serializer.ts",
+      "docs/content/docs/schema/scalars/index.mdx — Generated Columns; docs/content/docs/migration/push.mdx — Defaults on existing rows; docs/content/docs/client/errors.mdx — The code table",
     limits:
       "Tested with deterministic integer arithmetic and ASCII `LOWER(...)` expressions stored across PostgreSQL and SQLite.",
   },

@@ -5,6 +5,13 @@ import {
 } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
+import {
+  CheckConstraintError,
+  QueryEngineError,
+  QueryError,
+  ValidationError,
+  VibORMErrorCode,
+} from "@errors";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -211,23 +218,11 @@ function evalIntOp(
   if (dialect === "postgres" && (by < INT32_MIN || by > INT32_MAX)) {
     return { kind: "must-refuse", reason: "pg int32 operand range" };
   }
-  // Division by zero MUST be refused even if current is null or non-null,
-  // EXCEPT on SQL when current IS NULL? Wait: let's check both Postgres & SQLite!
-  // On Postgres: `NULL / 0` evaluates to NULL without throwing!
-  // Wait: let's handle `current === null` accurately:
-  if (current === null) {
-    if (op === "divide" && by === 0n) {
-      return {
-        kind: "may-refuse",
-        value: null,
-        reason: "NULL / 0 may stay NULL or refuse",
-      };
-    }
-    return { kind: "ok", value: null };
-  }
+  // The operation schema rejects a zero divisor before reading the column.
   if (op === "divide" && by === 0n) {
     return { kind: "must-refuse", reason: "int division by zero" };
   }
+  if (current === null) return { kind: "ok", value: null };
   const cur = BigInt(current);
   let res: bigint;
   switch (op) {
@@ -275,19 +270,10 @@ function evalBigIntOp(
   if (operand < INT64_MIN || operand > INT64_MAX) {
     return { kind: "must-refuse", reason: "int64 operand range" };
   }
-  if (current === null) {
-    if (op === "divide" && operand === 0n) {
-      return {
-        kind: "may-refuse",
-        value: null,
-        reason: "NULL / 0 may stay NULL or refuse",
-      };
-    }
-    return { kind: "ok", value: null };
-  }
   if (op === "divide" && operand === 0n) {
     return { kind: "must-refuse", reason: "bigint division by zero" };
   }
+  if (current === null) return { kind: "ok", value: null };
   let res: bigint;
   switch (op) {
     case "increment":
@@ -333,19 +319,10 @@ function evalNumberOp(
   if (operand === null || !Number.isFinite(operand)) {
     return { kind: "must-refuse", reason: "invalid float operand" };
   }
-  if (current === null) {
-    if (op === "divide" && operand === 0) {
-      return {
-        kind: "may-refuse",
-        value: null,
-        reason: "NULL / 0 may stay NULL or refuse",
-      };
-    }
-    return { kind: "ok", value: null };
-  }
   if (op === "divide" && operand === 0) {
     return { kind: "must-refuse", reason: "float division by zero" };
   }
+  if (current === null) return { kind: "ok", value: null };
   let res: number;
   switch (op) {
     case "increment":
@@ -907,18 +884,29 @@ interface FaultInjection {
   readonly injectNullableDivZeroAsNull?: boolean;
 }
 
+type NumericHistory = readonly NumCommand[] | "sqlite-upsert" | "oid-upsert";
+
+function updateCommands(history: NumericHistory) {
+  if (typeof history === "string")
+    throw new Error("Expected an update command history");
+  return history;
+}
+
 async function runDialectHistory(
   client: NumClient,
   dialect: DialectKind,
-  commands: readonly NumCommand[],
-  fault: FaultInjection = {}
+  history: NumericHistory,
+  fault: FaultInjection = {},
+  reached?: (state: string) => void
 ): Promise<HistoryCheckResult> {
+  const commands = updateCommands(history);
   await resetAndSeedNumClient(client);
   const model = cloneRows(initialRows());
   const succeededKinds: string[] = [];
 
   for (let idx = 0; idx < commands.length; idx++) {
     const cmd = commands[idx]!;
+    const previous = model[cmd.rowId];
     const expected = evaluateModelStep(model, cmd, dialect);
     const data = buildUpdatePayload(cmd);
 
@@ -963,10 +951,16 @@ async function runDialectHistory(
         });
         returnedRow = normalizeLiveRow(updated);
       } else if (cmd.viaUpdateMany) {
-        await client.numRow.updateMany({
+        const { count } = await client.numRow.updateMany({
           where: { id: cmd.rowId },
           data: data as never,
         });
+        if (count !== 1)
+          return {
+            failure: `${dialect} step ${idx}: updateMany matched ${count} rows for one id`,
+            succeededKinds,
+            finalRows: model,
+          };
       } else {
         const updated = await client.numRow.update({
           where: { id: cmd.rowId },
@@ -974,7 +968,27 @@ async function runDialectHistory(
         });
         returnedRow = normalizeLiveRow(updated);
       }
-    } catch {
+    } catch (error) {
+      const zeroDivisor =
+        cmd.op === "divide" && (cmd.operand === 0 || cmd.operand === 0n);
+      if (zeroDivisor && !(error instanceof ValidationError)) throw error;
+      if (
+        !(
+          (error instanceof ValidationError &&
+            error.code === VibORMErrorCode.VALIDATION_FAILED) ||
+          (error instanceof QueryError &&
+            error.code === VibORMErrorCode.QUERY_OUT_OF_RANGE) ||
+          (dialect === "sqlite" &&
+            cmd.kind === "opDecimal" &&
+            error instanceof CheckConstraintError) ||
+          (cmd.kind === "opDecimal" &&
+            cmd.op === "divide" &&
+            error instanceof QueryEngineError &&
+            error.code === VibORMErrorCode.INTERNAL_ERROR &&
+            error.message === `Cannot divide decimal '${cmd.target}' by zero.`)
+        )
+      )
+        throw error;
       threw = true;
     }
 
@@ -1073,6 +1087,31 @@ async function runDialectHistory(
         };
       }
     }
+
+    // Only the live, checked SQLite step contributes reach. A permitted refusal
+    // must not advance a second speculative model of the remaining commands.
+    if (!reached) continue;
+    if (!threw && cmd.viaUpdateMany) reached("atomicMutationViaUpdateMany");
+    if (threw && expected.kind === "must-refuse") {
+      const nullable =
+        cmd.kind === "opDecimal" ? cmd.target === "dOpt" : cmd.nullable;
+      if (nullable && expected.reason.includes("division by zero"))
+        reached("nullableDivideByZeroRefused");
+      if (expected.reason === "bigint int64 overflow")
+        reached("bigIntOverflowRefused");
+      if (expected.reason === "safe integer overflow")
+        reached("intSafeBoundOverflowRefused");
+      if (expected.reason === "float overflow to Infinity/NaN")
+        reached("numberInfinityOverflowRefused");
+      if (expected.reason === "decimal precision overflow")
+        reached("decimalPrecisionOverflowRefused");
+    } else if (
+      !threw &&
+      cmd.kind === "opDecimal" &&
+      isDecimalHalfEvenTie(previous[cmd.target], cmd.op, cmd.operand, 2)
+    ) {
+      reached("decimalHalfEvenTieRounded");
+    }
   }
 
   // Final full-table read check
@@ -1098,6 +1137,30 @@ async function runDialectHistory(
 // =============================================================================
 
 const BUG_B_OVERFLOW_HISTORY: readonly NumCommand[] = [
+  {
+    kind: "opInt",
+    rowId: "r2",
+    nullable: true,
+    viaUpdateMany: true,
+    op: "divide",
+    operand: 0,
+  },
+  {
+    kind: "opBigInt",
+    rowId: "r2",
+    nullable: true,
+    viaUpdateMany: false,
+    op: "divide",
+    operand: 0n,
+  },
+  {
+    kind: "opNumber",
+    rowId: "r2",
+    nullable: true,
+    viaUpdateMany: true,
+    op: "divide",
+    operand: 0,
+  },
   // BigInt int64 overflow: increment, decrement, multiply, divide(-2^63 / -1), div0
   {
     kind: "opBigInt",
@@ -1373,17 +1436,19 @@ function summarizeRun(
   };
 }
 
-oracleProperty<readonly NumCommand[], null>({
+oracleProperty<NumericHistory, null>({
   id: "viborm.write.numeric-arithmetic-exactness",
   law: {
     statement:
-      "Atomic numeric writes (`increment`, `decrement`, `multiply`, `divide`, `set`) on `BigInt`, `Int`, `Number`, and `Decimal` either store the exact mathematical value (half-even for Decimal, truncating toward zero for Int/BigInt, finite IEEE-754 double for Number) or refuse atomically before mutating, leaving the row untouched and the entire table readable on both PGlite and SQLite3.",
+      "Atomic numeric writes (`increment`, `decrement`, `multiply`, `divide`, `set`) on `BigInt`, `Int`, `Number`, and `Decimal` either store the exact mathematical value (half-even for Decimal, truncating toward zero for Int/BigInt, finite IEEE-754 double for Number) or refuse atomically before mutating, leaving the row untouched and the entire table readable on both PGlite and SQLite3. Existing-row upserts must reject out-of-range updates with QueryError V2005 even when only the ID is selected.",
     authority:
-      "src/adapters/databases/sqlite/sqlite-adapter.ts & src/adapters/shared/decimal-arithmetic.ts",
+      "src/adapters/AGENTS.md — physical domains. docs/content/docs/client/(update)/update-many.mdx — count of matching rows. docs/content/docs/client/(update)/upsert.mdx — existing rows take the update branch.",
     limits:
-      "PostgreSQL Int is int32 and refuses subnormal float underflow; SQLite Int is JS safe integer; BigInt is signed int64 on both.",
+      "PostgreSQL Int is int32 and refuses subnormal float underflow; SQLite Int is JS safe integer; BigInt is signed int64 on both. Fixed upserts exercise SQLite ID-only selection and PGlite OID underflow with full selection.",
   },
   owns: [
+    "src/query-engine/raptor3/write/verbs.ts#Verbs.updateMany",
+    "src/query-engine/raptor3/write/verbs.ts#Verbs.upsert",
     "src/adapters/databases/sqlite/sqlite-adapter.ts#sqliteIntegerPrecision",
     "src/adapters/databases/sqlite/sqlite-adapter.ts#overflowCoefficient",
     "src/adapters/databases/sqlite/sqlite-adapter.ts#guardedCoefficientAssignment",
@@ -1398,6 +1463,8 @@ oracleProperty<readonly NumCommand[], null>({
   ],
   histories: {
     fixed: [
+      { name: "sqlite-id-only-upsert-overflow", history: "sqlite-upsert" },
+      { name: "postgres-oid-upsert-underflow", history: "oid-upsert" },
       {
         name: "bug-b-sqlite-bigint-int-number-overflow-and-div0",
         history: BUG_B_OVERFLOW_HISTORY,
@@ -1407,7 +1474,10 @@ oracleProperty<readonly NumCommand[], null>({
         history: DECIMAL_HALF_EVEN_HISTORY,
       },
     ],
-    arbitrary: historyArb,
+    arbitrary: fc.oneof(
+      { weight: 35, arbitrary: historyArb },
+      { weight: 1, arbitrary: fc.constantFrom("sqlite-upsert", "oid-upsert") }
+    ),
     fixedSeeds: [20_260_903],
     runs: 35,
     bases: 2,
@@ -1429,6 +1499,14 @@ oracleProperty<readonly NumCommand[], null>({
           "nullableDivideByZeroRefused",
         ],
         build: (base) => [
+          {
+            kind: "opInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: true,
+            op: "set",
+            operand: 42,
+          },
           {
             kind: "opBigInt",
             rowId: "r1",
@@ -1469,7 +1547,7 @@ oracleProperty<readonly NumCommand[], null>({
             op: "divide",
             operand: 0,
           },
-          ...base.slice(0, 15),
+          ...(typeof base === "string" ? [] : base.slice(0, 14)),
         ],
       },
       {
@@ -1520,48 +1598,47 @@ oracleProperty<readonly NumCommand[], null>({
             op: "multiply",
             operand: "2",
           },
-          ...base.slice(0, 15),
+          ...(typeof base === "string" ? [] : base.slice(0, 15)),
         ],
       },
     ],
   },
   model: () => null,
   driver: async (commands, observe) => {
+    if (typeof commands === "string") {
+      const outcomes =
+        commands === "sqlite-upsert"
+          ? await sqliteUpsertBoundaries()
+          : await oidUpsertBoundary();
+      for (const result of outcomes) observe("attempt", result);
+      return;
+    }
     const { pgClient, sqClient } = await ensureNumEnv();
     const pg = await runDialectHistory(pgClient, "postgres", commands);
-    const sqlite = await runDialectHistory(sqClient, "sqlite", commands);
-    const sqModel = cloneRows(initialRows());
-    for (const cmd of commands) {
-      if (cmd.viaUpdateMany) observe("reach", "atomicMutationViaUpdateMany");
-      const prevRow = sqModel[cmd.rowId];
-      const res = evaluateModelStep(sqModel, cmd, "sqlite");
-      if (res.kind !== "must-refuse") {
-        if (cmd.kind === "opDecimal") {
-          const prevVal = prevRow[cmd.target];
-          if (isDecimalHalfEvenTie(prevVal, cmd.op, cmd.operand, 2)) {
-            observe("reach", "decimalHalfEvenTieRounded");
-          }
-        }
-        sqModel[cmd.rowId] = res.value;
-      } else if (res.reason.includes("division by zero")) {
-        const isNullable =
-          cmd.kind === "opDecimal" ? cmd.target === "dOpt" : cmd.nullable;
-        if (isNullable) {
-          observe("reach", "nullableDivideByZeroRefused");
-        }
-      } else if (res.reason === "bigint int64 overflow") {
-        observe("reach", "bigIntOverflowRefused");
-      } else if (res.reason === "safe integer overflow") {
-        observe("reach", "intSafeBoundOverflowRefused");
-      } else if (res.reason === "float overflow to Infinity/NaN") {
-        observe("reach", "numberInfinityOverflowRefused");
-      } else if (res.reason === "decimal precision overflow") {
-        observe("reach", "decimalPrecisionOverflowRefused");
-      }
-    }
+    const sqlite = await runDialectHistory(
+      sqClient,
+      "sqlite",
+      commands,
+      {},
+      (state) => observe("reach", state)
+    );
     observe("result", summarizeRun(pg, sqlite));
   },
-  check: (_commands, observations) => {
+  check: (history, observations) => {
+    if (typeof history === "string") {
+      const count = history === "sqlite-upsert" ? 4 : 1;
+      if (
+        observations.length !== count ||
+        observations.some((o) => o.value !== "refused")
+      ) {
+        return violation(
+          history,
+          `Expected ${count} atomic V2005 refusals, observed ${JSON.stringify(observations)}`,
+          "exact result or atomic refusal with readable table"
+        );
+      }
+      return pass;
+    }
     const out = observations.find((o) => o.checkpoint === "result")?.value as
       | DualRunSummary
       | undefined;
@@ -1589,6 +1666,15 @@ oracleProperty<readonly NumCommand[], null>({
     return pass;
   },
   calibrations: [
+    {
+      name: "rejects skipping the update on an existing row despite unchanged storage",
+      history: { fixed: "sqlite-id-only-upsert-overflow" },
+      law: "exact result or atomic refusal with readable table",
+      corrupt: (trace) =>
+        trace.map((o, index) =>
+          index === 0 ? { ...o, value: "accepted" } : o
+        ),
+    },
     {
       name: "rejects REAL stored in SQLite on BigInt overflow",
       law: "exact result or atomic refusal with readable table",
@@ -1663,84 +1749,121 @@ test("viborm.write.numeric-arithmetic-exactness: every command kind succeeds in 
   }
 });
 
-test("SQLite native upsert with ID-only projection rejects BigInt/Int/Number overflow and preserves original value & storage class", async () => {
+// Observe the targeted write alone. Setup and readback errors must escape;
+// a successful no-op and a wrong exception both violate the refusal law.
+async function rangeOutcome(
+  write: () => PromiseLike<unknown>
+): Promise<string> {
+  try {
+    await write();
+    return "accepted";
+  } catch (error) {
+    if (
+      error instanceof QueryError &&
+      error.code === VibORMErrorCode.QUERY_OUT_OF_RANGE
+    )
+      return "refused";
+    throw error;
+  }
+}
+
+async function sqliteUpsertBoundaries() {
   const { sqClient } = await ensureNumEnv();
   await resetAndSeedNumClient(sqClient);
-
-  const seedBoundary = {
-    id: "r1",
-    i: 9_007_199_254_740_991,
-    iOpt: 1,
-    b: 9223372036854775807n,
+  const boundary = {
+    i: Number.MAX_SAFE_INTEGER,
+    b: INT64_MAX,
     bOpt: INT64_MIN,
     n: 1e308,
-    nOpt: 1,
-    d: "1.00",
-    dOpt: "1.00",
-    dEdge: "1.00",
   };
-  await sqClient.numRow.update({
-    where: { id: "r1" },
-    data: {
-      i: seedBoundary.i,
-      b: seedBoundary.b,
-      bOpt: INT64_MIN,
-      n: seedBoundary.n,
-    },
+  const where = { id: "r1" };
+  await sqClient.numRow.update({ where, data: boundary });
+  const seed = initialRows();
+  const expected = { ...seed.r1, ...boundary };
+  const outcomes: string[] = [];
+  for (const update of [
+    { b: { increment: 1n } },
+    { i: { increment: 1 } },
+    { n: { increment: 1e308 } },
+    { bOpt: { divide: -1n } },
+  ]) {
+    const result = await rangeOutcome(() =>
+      sqClient.numRow.upsert({
+        where,
+        create: {
+          ...expected,
+          iOpt: 1,
+          nOpt: 1,
+          d: "1.00",
+          dOpt: "1.00",
+          dEdge: "1.00",
+        },
+        update,
+        select: { id: true },
+      })
+    );
+    const row = await sqClient.numRow.findUnique({ where });
+    const all = await sqClient.numRow.findMany({ orderBy: { id: "asc" } });
+    const storage = await sqClient.$queryRaw<{
+      bt: string;
+      it: string;
+      nt: string;
+      opt: string;
+    }>(
+      sql`SELECT typeof("b") AS "bt", typeof("i") AS "it", typeof("n") AS "nt", typeof("bOpt") AS "opt" FROM "numRow" WHERE "id" = 'r1'`
+    );
+    const unchanged =
+      row &&
+      rowsEqual(normalizeLiveRow(row), expected) &&
+      all.length === 2 &&
+      all[0] &&
+      rowsEqual(normalizeLiveRow(all[0]), expected) &&
+      all[1] &&
+      rowsEqual(normalizeLiveRow(all[1]), seed.r2) &&
+      storage.length === 1 &&
+      storage[0]?.bt === "integer" &&
+      storage[0].it === "integer" &&
+      storage[0].nt === "real" &&
+      storage[0].opt === "integer";
+    outcomes.push(unchanged ? result : "row or storage changed");
+  }
+  return outcomes;
+}
+
+async function oidUpsertBoundary() {
+  const { pglite } = await ensureNumEnv();
+  const ns = "num_oid_upsert_reg";
+  await pglite.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
+  const oidRow = s
+    .model({
+      id: s.string().id(),
+      ref: s.int(PG.INT.OID),
+    })
+    .map("oid_row");
+  const oidClient = createClient({
+    schema: { oidRow },
+    driver: new PGliteDriver({ client: pglite, namespace: ns }),
   });
+  try {
+    await push(oidClient);
+    await oidClient.oidRow.create({ data: { id: "o1", ref: 1 } });
 
-  // Native ON CONFLICT DO UPDATE with ID-only projection must still reject overflows
-  await expect(
-    sqClient.numRow.upsert({
-      where: { id: "r1" },
-      create: seedBoundary,
-      update: { b: { increment: 1n } },
-      select: { id: true },
-    })
-  ).rejects.toMatchObject({ code: "V2005" });
-
-  await expect(
-    sqClient.numRow.upsert({
-      where: { id: "r1" },
-      create: seedBoundary,
-      update: { i: { increment: 1 } },
-      select: { id: true },
-    })
-  ).rejects.toMatchObject({ code: "V2005" });
-
-  await expect(
-    sqClient.numRow.upsert({
-      where: { id: "r1" },
-      create: seedBoundary,
-      update: { n: { increment: 1e308 } },
-      select: { id: true },
-    })
-  ).rejects.toMatchObject({ code: "V2005" });
-
-  await expect(
-    sqClient.numRow.upsert({
-      where: { id: "r1" },
-      create: seedBoundary,
-      update: { bOpt: { divide: -1n } },
-      select: { id: true },
-    })
-  ).rejects.toMatchObject({ code: "V2005" });
-
-  const reread = await sqClient.numRow.findUnique({ where: { id: "r1" } });
-  expect(reread?.bOpt).toBe(INT64_MIN);
-  expect(reread?.b).toBe(9223372036854775807n);
-  expect(reread?.i).toBe(9_007_199_254_740_991);
-  expect(reread?.n).toBe(1e308);
-
-  const storage = await sqClient.$queryRaw<{
-    bt: string;
-    it: string;
-    nt: string;
-  }>(
-    sql`SELECT typeof("b") AS "bt", typeof("i") AS "it", typeof("n") AS "nt" FROM "numRow" WHERE "id" = 'r1'`
-  );
-  expect(storage).toEqual([{ bt: "integer", it: "integer", nt: "real" }]);
-});
+    const result = await rangeOutcome(() =>
+      oidClient.oidRow.upsert({
+        where: { id: "o1" },
+        create: { id: "o1", ref: 0 },
+        update: { ref: { decrement: 2 } },
+      })
+    );
+    const reread = await oidClient.oidRow.findUnique({
+      where: { id: "o1" },
+    });
+    return [reread?.ref === 1 ? result : "OID changed"];
+  } finally {
+    await oidClient.$disconnect();
+    await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
+  }
+}
 
 test("PostgreSQL native upsert on SMALLINT and pg_catalog.int2 accepts wider INTEGER operand when result fits SMALLINT", async () => {
   const { pglite } = await ensureNumEnv();
@@ -1823,7 +1946,7 @@ test("PostgreSQL native upsert on BIGINT-backed Int rejects unsafe-integer overf
         update: { score: { multiply: 5_000_000 } },
         select: { id: true },
       })
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ code: VibORMErrorCode.QUERY_OUT_OF_RANGE });
 
     const reread = await wideClient.wideRow.findUnique({
       where: { id: "w1" },
@@ -1832,42 +1955,6 @@ test("PostgreSQL native upsert on BIGINT-backed Int rejects unsafe-integer overf
     expect(reread?.opt).toBeNull();
   } finally {
     await wideClient.$disconnect();
-    await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
-  }
-});
-
-test("PostgreSQL native upsert on OID refuses underflow instead of wrapping via INTEGER cast", async () => {
-  const { pglite } = await ensureNumEnv();
-  const ns = "num_oid_upsert_reg";
-  await pglite.exec(`CREATE SCHEMA IF NOT EXISTS "${ns}"`);
-  const oidRow = s
-    .model({
-      id: s.string().id(),
-      ref: s.int(PG.INT.OID),
-    })
-    .map("oid_row");
-  const oidClient = createClient({
-    schema: { oidRow },
-    driver: new PGliteDriver({ client: pglite, namespace: ns }),
-  });
-  try {
-    await push(oidClient);
-    await oidClient.oidRow.create({ data: { id: "o1", ref: 1 } });
-
-    await expect(
-      oidClient.oidRow.upsert({
-        where: { id: "o1" },
-        create: { id: "o1", ref: 0 },
-        update: { ref: { decrement: 2 } },
-      })
-    ).rejects.toThrow();
-
-    const reread = await oidClient.oidRow.findUnique({
-      where: { id: "o1" },
-    });
-    expect(reread?.ref).toBe(1);
-  } finally {
-    await oidClient.$disconnect();
     await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
   }
 });
@@ -1925,7 +2012,7 @@ test('PostgreSQL native upsert on quoted custom domains ("INT2" over SMALLINT, "
         update: { bigInt8: { multiply: 5_000_000 } },
         select: { id: true },
       })
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ code: VibORMErrorCode.QUERY_OUT_OF_RANGE });
 
     const reread = await domainClient.domainRow.findUnique({
       where: { id: "d1" },

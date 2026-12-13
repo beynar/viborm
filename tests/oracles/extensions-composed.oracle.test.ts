@@ -1,9 +1,20 @@
+import { setImmediate } from "node:timers/promises";
 import { MemoryCache } from "@cache/drivers/memory";
 import { cache } from "@cache/extension";
 import { createClient } from "@client/client";
 import { defaultOmit } from "@client/default-omit-extension";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
+import {
+  ClientInitializationError,
+  ForbiddenError,
+  ForeignKeyError,
+  NotFoundError,
+  QueryError,
+  UniqueConstraintError,
+  ValidationError,
+  VibORMErrorCode,
+} from "@errors";
 import { accepts, args, bound } from "@extensions/args";
 import { around, call } from "@extensions/call";
 import { defaults, omitted } from "@extensions/defaults";
@@ -12,7 +23,15 @@ import { fields } from "@extensions/fields";
 import { methods, modelMethods } from "@extensions/methods-part";
 import { reads, target } from "@extensions/on";
 import { unit } from "@extensions/unit";
-import { parameters, statement, text } from "@extensions/unit-words";
+import {
+  note,
+  notes,
+  parameters,
+  run as runInTransaction,
+  statement,
+  statements,
+  text,
+} from "@extensions/unit-words";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -24,10 +43,16 @@ import { permissions } from "@src/permissions";
 import { softDelete } from "@src/soft-delete";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import {
+  missingCombinations,
+  type Witness,
+} from "@tests/fixtures/oracle-matrix";
+import {
   closeTestPGlite,
   openTestPGlite,
 } from "@tests/fixtures/pglite-lifecycle";
+import { createBatchOnlySQLite3Driver } from "@tests/providers/local/sqlite3-fixtures";
 import { v } from "@validation";
+import Database from "better-sqlite3";
 import fc from "fast-check";
 import { afterAll, expect, test } from "vitest";
 
@@ -56,6 +81,7 @@ import { afterAll, expect, test } from "vitest";
 // =============================================================================
 
 const organization = s.model({
+  deletedAt: s.dateTime().nullable(),
   id: s.string().id(),
   posts: s.toMany(() => post),
 });
@@ -66,7 +92,8 @@ const post = s.model({
   organization: s
     .toOne(() => organization)
     .fields("tenantId")
-    .references("id"),
+    .references("id")
+    .onDelete("restrict"),
   ownerId: s.string(),
   published: s.boolean(),
   score: s.int(),
@@ -84,6 +111,189 @@ const member = s.model({
 });
 
 const composedSchema = { organization, post, member };
+
+type SettlementCase = "transaction-refusal-before-body" | "missing-text-key";
+
+function expectedSettlement(kind: SettlementCase) {
+  return kind === "transaction-refusal-before-body"
+    ? {
+        outcome: "refused",
+        opened: [{ id: "attempt" }],
+        entered: false,
+        transactionOpen: false,
+        rows: [{ id: "control" }],
+      }
+    : {
+        outcome: "settled",
+        members: ["control", null, "control"],
+        sends: [["control", "missing"], ["missing"]],
+      };
+}
+
+/**
+ * The warm, private SQLite handle has no async I/O. After the control
+ * commit, a batch flush (nextTick), the synchronous statements and their
+ * promise continuations all drain before the next check phase. Look at
+ * what actually finished there, independently of elapsed time. Inspect
+ * the handle directly so an open transaction cannot queue our own check.
+ */
+async function localSettlement(kind: SettlementCase) {
+  const client = new Database(":memory:");
+  try {
+    client.exec(
+      "PRAGMA foreign_keys = ON; CREATE TABLE item (id TEXT PRIMARY KEY)"
+    );
+    const base = createClient({
+      schema: { item: s.model({ id: s.string().id() }) },
+      driver: new SQLite3Driver({ client }),
+      findUniqueBatching: true,
+    });
+    await base.$transaction(async (tx) => {
+      await tx.item.create({ data: { id: "control" } });
+    });
+    if (kind === "transaction-refusal-before-body") {
+      let entered = false;
+      let opened: unknown;
+      const refusal = new Error("refuse after insert");
+      const db = base.$extends(
+        extension(
+          "refuse-after-insert",
+          unit(
+            async (u) => {
+              opened = await runInTransaction(
+                u,
+                sql`INSERT INTO item (id) VALUES ('attempt') RETURNING id`
+              );
+              throw refusal;
+            },
+            ["transaction"]
+          )
+        )
+      );
+      const attempt = db
+        .$transaction(async () => {
+          entered = true;
+        })
+        .then(
+          () => "committed",
+          (error: unknown) => {
+            if (error !== refusal) throw error;
+            return "refused";
+          }
+        );
+      const outcome = await Promise.race([attempt, setImmediate("pending")]);
+      return {
+        outcome,
+        opened,
+        entered,
+        transactionOpen: client.inTransaction,
+        rows: client.prepare("SELECT id FROM item ORDER BY id").all(),
+      };
+    }
+
+    const sends: string[][] = [];
+    const db = base.$extends(
+      extension(
+        "read-sends",
+        unit(
+          (u, next) => {
+            const params = parameters(u);
+            sends.push(
+              ["control", "missing"].filter((id) => params?.includes(id))
+            );
+            return next();
+          },
+          ["statement"]
+        )
+      )
+    );
+    const members: (string | null)[] = ["pending", "pending", "pending"];
+    const batch = Promise.all(
+      ["control", "missing", "control"].map(async (id, index) => {
+        const row = await db.item.findUnique({ where: { id } });
+        members[index] = row === null ? null : row.id;
+      })
+    ).then(() => "settled");
+    const outcome = await Promise.race([batch, setImmediate("pending")]);
+    return { outcome, members, sends };
+  } finally {
+    // The test owns this handle even if a failed gate never released it.
+    client.close();
+  }
+}
+
+oracleProperty<SettlementCase, unknown>({
+  id: "viborm.extensions.local-settlement",
+  law: {
+    statement:
+      "A transaction unit refusing after its insert rejects with the original error, rolls back and never enters the body. Batched text lookups settle each caller, retrying a missing key individually.",
+    authority:
+      "docs/content/docs/extensions/create.mdx (transaction units), docs/content/docs/internals/performance.mdx (findUnique), AGENTS.md Rule 6",
+    limits:
+      "One warmed synchronous in-memory SQLite connection with only nextTick and promise continuations. The checkpoint makes no timing claim about asynchronous providers.",
+  },
+  owns: [
+    "src/extensions/observation.ts",
+    "src/query-engine/find-unique-batch.ts",
+  ],
+  histories: {
+    enumerated: ["transaction-refusal-before-body", "missing-text-key"],
+    states: ["insertRolledBack", "missRetried"],
+  },
+  reached: (kind, trace) =>
+    trace.some(
+      (o) =>
+        o.checkpoint === "sqlite3" &&
+        !differs(
+          "sqlite3",
+          "local settlement",
+          o.value,
+          expectedSettlement(kind)
+        )
+    )
+      ? [kind === "missing-text-key" ? "missRetried" : "insertRolledBack"]
+      : [],
+  label: (kind) => kind,
+  model: expectedSettlement,
+  driver: async (kind, observe) => {
+    observe("sqlite3", await localSettlement(kind));
+  },
+  check: (_kind, trace, expected) =>
+    differs(
+      "sqlite3",
+      "local settlement",
+      trace.find((o) => o.checkpoint === "sqlite3")?.value,
+      expected
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "the inserted row must be gone and the transaction closed",
+      law: "local settlement",
+      history: { enumerated: "transaction-refusal-before-body" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            ...expectedSettlement("transaction-refusal-before-body"),
+            transactionOpen: true,
+          },
+        })),
+    },
+    {
+      name: "both hits cannot stand in for the missing member",
+      law: "local settlement",
+      history: { enumerated: "missing-text-key" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            ...expectedSettlement("missing-text-key"),
+            members: ["control", "pending", "control"],
+          },
+        })),
+    },
+  ],
+});
 
 interface Actor {
   readonly tenantId: "a" | "b";
@@ -612,6 +822,7 @@ interface ComposedDialectReport {
   readonly failure: string | null;
   readonly stepOutcomes: readonly boolean[];
   readonly totalHooksFired: number;
+  readonly denied?: readonly number[];
   readonly crossedTombstone?: readonly number[];
   readonly wroteAndRolledBackSteps?: readonly number[];
 }
@@ -657,6 +868,7 @@ async function runComposedHistory(
   // Follow the seed insertion order and authored placements, independent of rank.
   const order: Record<ModelPost["tenantId"], string[]> = { a: [], b: [] };
   for (const row of model.values()) order[row.tenantId].push(row.id);
+  const denied: number[] = [];
   const crossedTombstone: number[] = [];
   const stepOutcomes: boolean[] = [];
   const wroteAndRolledBackSteps: number[] = [];
@@ -794,8 +1006,15 @@ async function runComposedHistory(
             },
           });
           liveOk = true;
-        } catch {
-          liveOk = false;
+        } catch (error) {
+          if (
+            !(
+              error instanceof ForbiddenError ||
+              (model.has(cmd.id) && error instanceof UniqueConstraintError)
+            )
+          )
+            throw error;
+          if (error instanceof ForbiddenError) denied.push(i);
         }
         stepOutcomes.push(liveOk);
         if (liveOk !== expectedOk) {
@@ -849,8 +1068,16 @@ async function runComposedHistory(
             data: { score: cmd.score, published: cmd.published },
           });
           liveOk = true;
-        } catch {
-          liveOk = false;
+        } catch (error) {
+          if (
+            !(
+              error instanceof ForbiddenError ||
+              (error instanceof NotFoundError &&
+                error.meta.model === "post" &&
+                error.meta.operation === "update")
+            )
+          )
+            throw error;
         }
         stepOutcomes.push(liveOk);
         if (liveOk !== expectedOk) {
@@ -860,6 +1087,7 @@ async function runComposedHistory(
             totalHooksFired: hooks.length,
           };
         }
+        if (!liveOk && existing && !existing.deleted) denied.push(i);
         if (liveOk && existing) {
           if (updatedRow && "secret" in updatedRow) {
             return {
@@ -889,8 +1117,16 @@ async function runComposedHistory(
             where: { id: cmd.id },
           });
           liveOk = true;
-        } catch {
-          liveOk = false;
+        } catch (error) {
+          if (
+            !(
+              error instanceof ForbiddenError ||
+              (error instanceof NotFoundError &&
+                error.meta.model === "post" &&
+                error.meta.operation === "delete")
+            )
+          )
+            throw error;
         }
         stepOutcomes.push(liveOk);
         if (liveOk !== expectedOk) {
@@ -900,6 +1136,7 @@ async function runComposedHistory(
             totalHooksFired: hooks.length,
           };
         }
+        if (!liveOk && existing && !existing.deleted) denied.push(i);
         if (liveOk && existing) {
           expectedHooks = 1;
           existing.deleted = true;
@@ -935,8 +1172,29 @@ async function runComposedHistory(
         try {
           await asActor(cached, cmd.actorIdx, 0).post.move(moveArg);
           liveOk = true;
-        } catch {
-          liveOk = false;
+        } catch (error) {
+          // A hidden anchor is missing even when its ID equals the target's.
+          if (
+            cmd.position === "after" &&
+            cmd.id === cmd.anchorId &&
+            anchor &&
+            !anchor.deleted &&
+            allows(anchor, actor, undefined, "read")
+          ) {
+            if (
+              !(error instanceof ValidationError) ||
+              error.code !== VibORMErrorCode.VALIDATION_FAILED ||
+              !error.message.includes("a row cannot be placed next to itself")
+            )
+              throw error;
+          } else if (
+            !(error instanceof NotFoundError) ||
+            error.meta.model !== "post" ||
+            (error.meta.operation !== "move" &&
+              error.meta.operation !== "move anchor")
+          ) {
+            throw error;
+          }
         }
         stepOutcomes.push(liveOk);
         if (liveOk !== expectedOk) {
@@ -979,26 +1237,35 @@ async function runComposedHistory(
           target !== undefined &&
           !target.deleted &&
           allows(target, actor, undefined, "update");
-        let rolledBack = false;
+        const rollback = new Error("deliberate-composed-rollback");
         let updatedInsideTx = false;
         try {
           await asActor(cached, cmd.actorIdx, 0).$transaction(async (tx) => {
             if (canEdit) {
-              await tx.post.update({
+              const written = await tx.post.update({
                 where: { id: cmd.id },
                 data: { score: cmd.score },
               });
-              updatedInsideTx = true;
+              if (written.score !== cmd.score)
+                throw new Error("rollback write missed");
+              updatedInsideTx = target.score !== written.score;
             }
-            throw new Error("deliberate-composed-rollback");
+            throw rollback;
           });
-        } catch {
-          rolledBack = true;
+          throw new Error("transaction swallowed the rollback");
+        } catch (error) {
+          if (error !== rollback) throw error;
+          if (
+            canEdit &&
+            (await base.post.findUnique({ where: { id: cmd.id } }))?.score !==
+              target.score
+          )
+            throw new Error("score survived rollback");
         }
-        if (rolledBack && updatedInsideTx) {
+        if (updatedInsideTx) {
           wroteAndRolledBackSteps.push(i);
         }
-        stepOutcomes.push(rolledBack);
+        stepOutcomes.push(true);
         break;
       }
 
@@ -1161,6 +1428,7 @@ async function runComposedHistory(
     failure: null,
     stepOutcomes,
     totalHooksFired: hooks.length,
+    denied,
     wroteAndRolledBackSteps,
     crossedTombstone,
   };
@@ -1241,10 +1509,11 @@ oracleProperty<readonly ComposedCmd[], null>({
   id: "viborm.extensions.composed-stack-invariants",
   law: {
     statement:
-      "Under the composed stack (`permissions` + `softDelete` + `defaultOmit` + `ordering` + `cache` + `on` + multi-actor `findUnique` batching) on PGlite and SQLite3: cached === uncached per actor; caller results omit secrets and tombstones, hooks include only permitted secrets and report soft deletes as tombstone updates; hooks fire strictly on durable commits; batched `findUnique` === unbatched; and soft-delete tombstones never break `ordering` (`append` / `move`).",
+      "On PGlite and SQLite3, cached and concurrent multi-actor findUnique reads match sequential reads under the composed extensions. Default projections hide secrets and tombstones. Committed writes produce the expected hooks with permitted secrets and tombstone updates, while rolled-back writes produce none. Visible ranks remain ordered across appends, moves and soft deletes.",
     authority:
-      "src/permissions/, src/soft-delete/, src/ordering/, src/cache/, src/on/ & src/query-engine/find-unique-batch.ts",
-    limits: "Uses MemoryCache and deterministic single-process execution.",
+      "docs/content/docs/extensions/on.mdx — The rows a hook receives, When a hook runs, Which hook a write calls; docs/content/docs/extensions/ordering.mdx — Applying it with other extensions; src/cache/AGENTS.md — Key identity and scope; docs/content/docs/internals/performance.mdx — findUnique",
+    limits:
+      "Ambiguous commits can also notify hooks and are outside this history. Uses MemoryCache and deterministic single-process execution.",
   },
   owns: [
     "src/permissions/index.ts",
@@ -1358,9 +1627,11 @@ oracleProperty<readonly ComposedCmd[], null>({
     const sq = await runComposedHistory(sqBase, "sqlite", commands);
     for (let i = 0; i < commands.length; i++) {
       const cmd = commands[i]!;
-      const ok = pg.stepOutcomes[i] === true;
-      if (!ok) {
-        observe("reach", "permissionDeniedWrite");
+      if (pg.failure || sq.failure || pg.stepOutcomes[i] !== sq.stepOutcomes[i])
+        continue;
+      if (!pg.stepOutcomes[i]) {
+        if (pg.denied?.includes(i) && sq.denied?.includes(i))
+          observe("reach", "permissionDeniedWrite");
         continue;
       }
       if (cmd.kind === "readAndBatchProbe") {
@@ -1377,7 +1648,8 @@ oracleProperty<readonly ComposedCmd[], null>({
         observe("reach", "softDeleteInvalidatesCacheAndHooks");
       } else if (
         cmd.kind === "rollbackTx" &&
-        pg.wroteAndRolledBackSteps?.includes(i)
+        pg.wroteAndRolledBackSteps?.includes(i) &&
+        sq.wroteAndRolledBackSteps?.includes(i)
       ) {
         observe("reach", "rolledBackTxSilentOnHooksAndCache");
       }
@@ -1516,6 +1788,8 @@ test("viborm.extensions.composed-stack-invariants: every command kind succeeds i
 // =============================================================================
 
 type ExtensionPrimitiveCase =
+  | "soft-delete-restricts-live-children"
+  | "transaction-refusal-before-body"
   | "fields-computed-needs-and-projection"
   | "unit-observation-and-statement-rewrite"
   | "methods-modelMethods-and-bound-args"
@@ -1523,6 +1797,8 @@ type ExtensionPrimitiveCase =
   | "chain-duplicate-and-unknown-model-refusals";
 
 const EXTENSION_PRIMITIVE_CASES: readonly ExtensionPrimitiveCase[] = [
+  "soft-delete-restricts-live-children",
+  "transaction-refusal-before-body",
   "fields-computed-needs-and-projection",
   "unit-observation-and-statement-rewrite",
   "methods-modelMethods-and-bound-args",
@@ -1532,8 +1808,26 @@ const EXTENSION_PRIMITIVE_CASES: readonly ExtensionPrimitiveCase[] = [
 
 function expectedExtensionPrimitive(kind: ExtensionPrimitiveCase): unknown {
   switch (kind) {
+    case "soft-delete-restricts-live-children":
+      return {
+        refusals: ["delete", "deleteMany"],
+        liveAfterRefusal: ["a", "free"],
+        liveAfterDelete: ["free"],
+        retained: true,
+      };
+    case "transaction-refusal-before-body":
+      return { refused: true, entered: false, ran: [{ one: 1 }] };
     case "fields-computed-needs-and-projection":
       return {
+        nested: {
+          posts: [{ id: "ep1", summary: "Hello[sec-1]", leaked: false }],
+        },
+        reads: 2,
+        concurrent: [
+          { summary: "Hello[sec-1]" },
+          null,
+          { summary: "Hello[sec-1]" },
+        ],
         defaultSummary: "Hello[sec-1]",
         defaultHasSecret: false,
         selectOnlySummary: { id: "ep1", summary: "Hello[sec-1]" },
@@ -1541,6 +1835,8 @@ function expectedExtensionPrimitive(kind: ExtensionPrimitiveCase): unknown {
       };
     case "unit-observation-and-statement-rewrite":
       return {
+        noted: [true, true, false],
+        facts: ["start", "findUnique"],
         sawOperationUnit: true,
         sawStatementUnit: true,
         sawRewrittenMarker: true,
@@ -1563,6 +1859,9 @@ function expectedExtensionPrimitive(kind: ExtensionPrimitiveCase): unknown {
       };
     case "chain-duplicate-and-unknown-model-refusals":
       return {
+        invalidMarkerRefused: true,
+        invalidDeclarationRefused: true,
+        callableRefused: true,
         duplicateExtNameRefused: true,
         duplicateArgNameRefused: true,
         unknownModelDefaultsRefused: true,
@@ -1578,13 +1877,18 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
   id: "viborm.extensions.primitives-and-chain-contracts",
   law: {
     statement:
-      "Core extension primitives (`fields`, `unit` observation & `{ rewrites: true }`, `methods`/`modelMethods`, `bound` args via `$bind`, `around` `{ inner: true }` ordering, `call` `c.set` shape/arg refusals, and chain/defaults admission refusals) behave identically on PGlite and SQLite3.",
+      "Soft deletion refuses live restricting children atomically and allows tombstoned children. Transaction units can refuse after running SQL and before entering the body. Core extension primitives (`fields` in root, concurrent and nested reads, ordered notes, `unit` observation & `{ rewrites: true }`, `methods`/`modelMethods`, `bound` args via `$bind`, `around` `{ inner: true }` ordering, `call` `c.set` shape/arg refusals, and chain/defaults admission refusals) behave identically on PGlite and SQLite3.",
     authority:
-      "AGENTS.md Rule 6 — extension chain, parts, fields, units, statement rewrites, methods, and argument admission",
+      "AGENTS.md Rule 6, docs/content/docs/extensions/create.mdx (unit and notes), docs/content/docs/extensions/soft-delete.mdx (marker and restrict), docs/content/docs/internals/performance.mdx (findUnique)",
     limits:
       "Covers credential-free PGlite and SQLite3 clients over the shared composed-extensions schema.",
   },
   owns: [
+    "src/soft-delete/index.ts",
+    "src/extensions/kept.ts",
+    "src/extensions/args.ts",
+    "src/extensions/extension.ts",
+    "src/query-engine/find-unique-batch.ts",
     "src/extensions/fields.ts",
     "src/extensions/result.ts",
     "src/extensions/observation.ts",
@@ -1600,6 +1904,8 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
   histories: {
     enumerated: EXTENSION_PRIMITIVE_CASES,
     states: [
+      "restrictHonorsLiveChildren",
+      "transactionBodyPrevented",
       "computedFieldsProjectedCleanly",
       "unitObservedAndRewritten",
       "methodsAndBoundArgsEnforced",
@@ -1612,6 +1918,19 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
       | Record<string, unknown>
       | undefined;
     if (!pg) return [];
+    if (
+      kind === "soft-delete-restricts-live-children" &&
+      pg.retained === true &&
+      Array.isArray(pg.refusals) &&
+      pg.refusals.length === 2
+    )
+      return ["restrictHonorsLiveChildren"];
+    if (
+      kind === "transaction-refusal-before-body" &&
+      pg.refused === true &&
+      pg.entered === false
+    )
+      return ["transactionBodyPrevented"];
     if (
       kind === "fields-computed-needs-and-projection" &&
       pg.defaultSummary === "Hello[sec-1]" &&
@@ -1643,7 +1962,10 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
     if (
       kind === "chain-duplicate-and-unknown-model-refusals" &&
       pg.duplicateExtNameRefused === true &&
-      pg.duplicateArgNameRefused === true
+      pg.duplicateArgNameRefused === true &&
+      pg.invalidMarkerRefused === true &&
+      pg.invalidDeclarationRefused === true &&
+      pg.callableRefused === true
     ) {
       return ["chainAdmissionRefusalsEnforced"];
     }
@@ -1653,6 +1975,20 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
   model: expectedExtensionPrimitive,
   driver: async (kind, observe) => {
     try {
+      // Start the same protocol on an isolated synchronous connection.
+      // A stalled call on the shared PGlite handle would also stall cleanup.
+      if (
+        kind === "transaction-refusal-before-body" ||
+        kind === "fields-computed-needs-and-projection"
+      ) {
+        const probe = await localSettlement(
+          kind === "transaction-refusal-before-body" ? kind : "missing-text-key"
+        );
+        if (probe.outcome === "pending") {
+          observe("pending", probe);
+          return;
+        }
+      }
       const { pgBase, sqBase } = await ensureComposedEnv();
       for (const [label, base] of [
         ["pglite", pgBase],
@@ -1664,6 +2000,107 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
           create: { id: "a" },
           update: {},
         });
+        if (kind === "transaction-refusal-before-body") {
+          const refusal = new Error("stop after opening");
+          let entered = false;
+          let refused = false;
+          let ran: unknown;
+          const guarded = base.$extends(
+            extension(
+              "transaction-gate",
+              unit(
+                async (u) => {
+                  ran = await runInTransaction(u, sql`SELECT 1 AS one`);
+                  throw refusal;
+                },
+                ["transaction"]
+              )
+            )
+          );
+          try {
+            await guarded.$transaction(async () => {
+              entered = true;
+            });
+          } catch (error) {
+            if (error !== refusal) throw error;
+            refused = true;
+          }
+          observe(label, { refused, entered, ran });
+          continue;
+        }
+        if (kind === "soft-delete-restricts-live-children") {
+          await base.organization.deleteMany();
+          await base.organization.createMany({
+            data: [{ id: "a" }, { id: "free" }],
+          });
+          await base.post.create({
+            data: {
+              id: "live",
+              tenantId: "a",
+              ownerId: "alice",
+              published: true,
+              score: 1,
+              secret: "s",
+              editorRole: "editor",
+              rank: "11",
+            },
+          });
+          const parentOnly = base.$extends(
+            softDelete({ models: { organization: { deletedAt: "deletedAt" } } })
+          );
+          const both = base.$extends(
+            softDelete({
+              models: {
+                organization: { deletedAt: "deletedAt" },
+                post: { deletedAt: "deletedAt" },
+              },
+            })
+          );
+          const refusals: string[] = [];
+          for (const operation of ["delete", "deleteMany"]) {
+            try {
+              if (operation === "delete")
+                await parentOnly.organization.delete({ where: { id: "a" } });
+              else await both.organization.deleteMany({});
+            } catch (error) {
+              if (
+                !(
+                  error instanceof ForeignKeyError &&
+                  error.code === VibORMErrorCode.FOREIGN_KEY_CONSTRAINT &&
+                  error.meta.model === "organization" &&
+                  error.meta.operation === operation
+                )
+              )
+                throw error;
+              refusals.push(operation);
+            }
+          }
+          const live = async () =>
+            (await both.organization.findMany({ orderBy: { id: "asc" } })).map(
+              (row) => row.id
+            );
+          const liveAfterRefusal = await live();
+          if (refusals.length !== 2) {
+            observe(label, { refusals, liveAfterRefusal });
+            continue;
+          }
+          await both.post.delete({ where: { id: "live" } });
+          await both.organization.delete({ where: { id: "a" } });
+          const retained = await base.organization.findUnique({
+            where: { id: "a" },
+            include: { posts: true },
+          });
+          observe(label, {
+            refusals,
+            liveAfterRefusal,
+            liveAfterDelete: await live(),
+            retained:
+              retained?.deletedAt instanceof Date &&
+              retained.posts.length === 1 &&
+              retained.posts[0]?.deletedAt instanceof Date,
+          });
+          continue;
+        }
         if (kind === "fields-computed-needs-and-projection") {
           const ext = base.$extends(
             extension(
@@ -1699,7 +2136,43 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
             where: { id: "ep1" },
             select: { id: true, summary: true },
           })) as unknown as Record<string, unknown>;
+          const nested = await ext.organization.findUnique({
+            where: { id: "a" },
+            select: { posts: true },
+          });
+          let statementCount = 0;
+          const counted = ext.$extends(
+            extension(
+              "read-counter",
+              unit(
+                (_u, next) => {
+                  statementCount++;
+                  return next();
+                },
+                ["statement"]
+              )
+            )
+          );
+          const concurrent = await Promise.all(
+            ["ep1", "missing", "ep1"].map((id) =>
+              counted.post.findUnique({
+                where: { id },
+                select: { summary: true },
+              })
+            )
+          );
           observe(label, {
+            nested: {
+              posts: nested?.posts.map((row) => ({
+                id: row.id,
+                summary: "summary" in row ? row.summary : undefined,
+                leaked: "secret" in row,
+              })),
+            },
+            concurrent: concurrent.map((row) =>
+              row === null ? null : { ...row }
+            ),
+            reads: statementCount,
             defaultSummary: full.summary,
             defaultHasSecret: "secret" in full,
             selectOnlySummary: { id: narrow.id, summary: narrow.summary },
@@ -1711,6 +2184,8 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
         }
 
         if (kind === "unit-observation-and-statement-rewrite") {
+          const noted: boolean[] = [];
+          let facts: readonly unknown[] = [];
           let sawOperationUnit = false;
           let sawStatementUnit = false;
           let sawRewrittenMarker = false;
@@ -1731,7 +2206,14 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
                 "ext-obs",
                 unit(
                   async (u, next) => {
-                    if (u.kind === "operation") sawOperationUnit = true;
+                    if (u.kind === "operation") {
+                      sawOperationUnit = true;
+                      noted.push(note(u, "start"), note(u, u.operation));
+                      const end = await next();
+                      noted.push(note(u, "late"));
+                      facts = [...notes(u)];
+                      return end;
+                    }
                     if (u.kind === "statement") {
                       sawStatementUnit = true;
                       const sqlText = text(u) ?? "";
@@ -1764,6 +2246,8 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
           });
           const row = await ext.post.findUnique({ where: { id: "ep2" } });
           observe(label, {
+            noted,
+            facts,
             sawOperationUnit,
             sawStatementUnit,
             sawRewrittenMarker,
@@ -1817,7 +2301,15 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
             await (
               ext.post.findMany as unknown as (a: unknown) => Promise<unknown>
             )({ tag: "forged" });
-          } catch {
+          } catch (error) {
+            if (
+              !(
+                error instanceof ValidationError &&
+                error.code === VibORMErrorCode.VALIDATION_FAILED &&
+                error.issues.some((issue) => issue.path === "tag")
+              )
+            )
+              throw error;
             directBoundArgRefused = true;
           }
           observe(label, {
@@ -1903,7 +2395,15 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
               )
             );
             await badShape.post.findMany();
-          } catch {
+          } catch (error) {
+            if (
+              !(
+                error instanceof QueryError &&
+                error.code === VibORMErrorCode.QUERY_FAILED &&
+                error.message.includes('set "select"')
+              )
+            )
+              throw error;
             shapeKeyPatchRefused = true;
           }
 
@@ -1919,7 +2419,15 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
               )
             );
             await badArg.post.findMany();
-          } catch {
+          } catch (error) {
+            if (
+              !(
+                error instanceof QueryError &&
+                error.code === VibORMErrorCode.QUERY_FAILED &&
+                error.message.includes('set argument "tag"')
+              )
+            )
+              throw error;
             argKeyPatchRefused = true;
           }
 
@@ -1933,6 +2441,56 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
         }
 
         // chain-duplicate-and-unknown-model-refusals
+        let invalidMarkerRefused = false;
+        try {
+          Reflect.apply(base.$extends, base, [
+            Reflect.apply(softDelete, undefined, [
+              { models: { post: { deletedAt: "secret" } } },
+            ]),
+          ]);
+        } catch (error) {
+          if (
+            !(
+              error instanceof ClientInitializationError &&
+              error.code === VibORMErrorCode.CLIENT_INITIALIZATION
+            )
+          )
+            throw error;
+          invalidMarkerRefused = error.message.includes(
+            "post.secret must be a nullable DateTime field"
+          );
+        }
+        let invalidDeclarationRefused = false;
+        try {
+          Reflect.apply(args, undefined, [{ tenant: null }]);
+        } catch (error) {
+          if (
+            !(
+              error instanceof TypeError &&
+              error.message.includes('Argument "tenant" is declared with oneOf')
+            )
+          )
+            throw error;
+          invalidDeclarationRefused = true;
+        }
+        let callableRefused = false;
+        try {
+          const callable = Object.setPrototypeOf(
+            () => undefined,
+            extension("callable")
+          );
+          Reflect.apply(base.$extends, base, [callable]);
+        } catch (error) {
+          if (
+            !(
+              error instanceof ClientInitializationError &&
+              error.code === VibORMErrorCode.CLIENT_INITIALIZATION &&
+              error.message === "$extends requires an extension."
+            )
+          )
+            throw error;
+          callableRefused = true;
+        }
         let duplicateExtNameRefused = false;
         try {
           base
@@ -1948,7 +2506,14 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
                 call(() => undefined)
               )
             );
-        } catch {
+        } catch (error) {
+          if (
+            !(
+              error instanceof ClientInitializationError &&
+              error.message.includes('"dup-name" is already present')
+            )
+          )
+            throw error;
           duplicateExtNameRefused = true;
         }
 
@@ -1957,7 +2522,14 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
           base
             .$extends(extension("a1", args({ shared: accepts(v.string()) })))
             .$extends(extension("a2", args({ shared: accepts(v.string()) })));
-        } catch {
+        } catch (error) {
+          if (
+            !(
+              error instanceof ClientInitializationError &&
+              error.message.includes('declares argument "shared"')
+            )
+          )
+            throw error;
           duplicateArgNameRefused = true;
         }
 
@@ -1971,11 +2543,21 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
               } as never)
             )
           );
-        } catch {
+        } catch (error) {
+          if (
+            !(
+              error instanceof ClientInitializationError &&
+              error.message.includes('unknown model "nope"')
+            )
+          )
+            throw error;
           unknownModelDefaultsRefused = true;
         }
 
         observe(label, {
+          invalidMarkerRefused,
+          invalidDeclarationRefused,
+          callableRefused,
           duplicateExtNameRefused,
           duplicateArgNameRefused,
           unknownModelDefaultsRefused,
@@ -1991,6 +2573,14 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
     }
   },
   check: (_kind, observations, expected) => {
+    const pending = observations.find((o) => o.checkpoint === "pending");
+    if (pending) {
+      return violation(
+        "pending",
+        `unfinished local operation ${JSON.stringify(pending.value)}`,
+        "extension primitives match contract"
+      );
+    }
     const err = observations.find((o) => o.checkpoint === "error")?.value;
     if (err !== undefined) {
       return violation(
@@ -2012,6 +2602,23 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
     return pass;
   },
   calibrations: [
+    {
+      name: "a restricted bulk delete must keep the unreferenced sibling live",
+      law: "pglite extension primitives match contract",
+      history: { enumerated: "soft-delete-restricts-live-children" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "pglite"
+            ? {
+                ...o,
+                value: {
+                  ...(typeof o.value === "object" ? o.value : {}),
+                  liveAfterRefusal: ["a"],
+                },
+              }
+            : o
+        ),
+    },
     {
       name: "rejects wrong around { inner: true } execution order",
       law: "pglite extension primitives match contract",
@@ -2035,4 +2642,350 @@ oracleProperty<ExtensionPrimitiveCase, unknown>({
         ),
     },
   ],
+});
+
+oracleProperty<"forward" | "refuse", unknown>({
+  id: "viborm.extensions.native-batch-attribution",
+  law: {
+    statement:
+      "A native batch presents each member's model and operation in order. A rewrite that skips next() names the responsible extension and prevents every send.",
+    authority:
+      "AGENTS.md Rule 6, The life of a call. docs/content/docs/extensions/create.mdx, unit and statements.",
+    limits:
+      "Two logical operations on a batch-only SQLite3 fixture. No remote transport or ambiguous commit.",
+  },
+  owns: [
+    "src/extensions/observation.ts",
+    "src/extensions/statement.ts",
+    "src/extensions/unit-words.ts",
+  ],
+  histories: {
+    enumerated: ["forward", "refuse"],
+    states: ["membersAttributed", "rewriteRefused"],
+  },
+  reached: (kind, trace) =>
+    trace.some(
+      (o) =>
+        o.checkpoint === "batch" &&
+        !differs(
+          "batch",
+          "native batch attribution",
+          o.value,
+          batchExpected(kind)
+        )
+    )
+      ? [kind === "forward" ? "membersAttributed" : "rewriteRefused"]
+      : [],
+  label: (kind) => kind,
+  model: batchExpected,
+  driver: async (kind, observe) => {
+    const item = s.model({ id: s.int().id() });
+    const base = createClient({
+      schema: { item },
+      driver: createBatchOnlySQLite3Driver(),
+    });
+    try {
+      await push(base);
+      const sends: unknown[] = [];
+      const db = base.$extends(
+        extension(
+          "batch-guard",
+          unit(
+            (u, next) =>
+              kind === "refuse" && u.operation === "count"
+                ? undefined
+                : next(statement(u)),
+            ["statement"],
+            { rewrites: true }
+          ),
+          unit(
+            (u, next) => {
+              sends.push(
+                statements(u)?.map((member) => [member.model, member.operation])
+              );
+              return next();
+            },
+            ["statement"]
+          )
+        )
+      );
+      let refusal: string | null = null;
+      try {
+        await db.$transaction([
+          db.item.create({ data: { id: 1 } }),
+          db.item.count(),
+        ]);
+      } catch (error) {
+        if (
+          !(
+            error instanceof QueryError &&
+            error.code === VibORMErrorCode.QUERY_FAILED
+          )
+        )
+          throw error;
+        refusal = error.message;
+      }
+      observe("batch", { sends, refusal, rows: await base.item.count() });
+    } finally {
+      await base.$disconnect();
+    }
+  },
+  check: (_kind, trace, expected) =>
+    differs(
+      "batch",
+      "native batch attribution",
+      trace.find((o) => o.checkpoint === "batch")?.value,
+      expected
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "the refusing rewrite must be named",
+      law: "native batch attribution",
+      history: { enumerated: "refuse" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            ...(typeof o.value === "object" ? o.value : {}),
+            refusal: "wrong extension",
+          },
+        })),
+    },
+  ],
+});
+
+function batchExpected(kind: "forward" | "refuse") {
+  return kind === "forward"
+    ? {
+        sends: [
+          [
+            ["item", "create"],
+            ["item", "count"],
+          ],
+        ],
+        refusal: null,
+        rows: 1,
+      }
+    : {
+        sends: [],
+        refusal:
+          'Extension "batch-guard" unit() for statement settled without calling next().',
+        rows: 0,
+      };
+}
+
+// Both targets have the same key. Swapping the discriminator or reusing the
+// previous actor's cache entry changes one visible arm and one hidden arm.
+const visibleToAlice = [
+  { id: "a", subject: { type: "author", data: { id: "same" } } },
+  { id: "p", subject: null },
+];
+const visibleToBob = [
+  { id: "a", subject: null },
+  { id: "p", subject: { type: "post", data: { id: "same" } } },
+];
+
+function variantMismatch(
+  actor: string,
+  tombstoned: boolean,
+  onlyDeleted: boolean,
+  rows: unknown
+) {
+  const visible = actor === "alice" ? visibleToAlice : visibleToBob;
+  return differs(
+    "notes",
+    "note visibility and variant identity",
+    rows,
+    tombstoned === onlyDeleted ? visible : []
+  );
+}
+
+test("variant oracle rejects excess access, another actor's hit, a swapped arm and a stale live result", () => {
+  expect(
+    variantMismatch("alice", false, false, visibleToAlice)
+  ).toBeUndefined();
+  for (const fault of [
+    // Keep every granted row and disclose the other owner's subject too.
+    variantMismatch("alice", false, false, [
+      visibleToAlice[0],
+      visibleToBob[1],
+    ]),
+    variantMismatch("alice", false, false, visibleToBob),
+    variantMismatch("alice", false, false, [
+      { id: "a", subject: visibleToBob[1]!.subject },
+      { id: "p", subject: null },
+    ]),
+    variantMismatch("alice", true, false, visibleToAlice),
+  ])
+    expect(fault).toBeDefined();
+});
+
+test.each([
+  "sqlite",
+  "pg",
+])("%s preserves actor-specific variants across cached soft-delete transactions", async (dialect) => {
+  const author = s.model({ id: s.string().id(), owner: s.string() });
+  const article = s.model({ id: s.string().id(), owner: s.string() });
+  const note = s.model({
+    id: s.string().id(),
+    deletedAt: s.dateTime().nullable(),
+    subject: s.toOne({ author: () => author, post: () => article }),
+  });
+  const schema = { author, post: article, note };
+  const pg = dialect === "pg" ? (sharedPg ??= openTestPGlite()) : undefined;
+  const namespace = "variant_matrix";
+  await pg?.exec(`CREATE SCHEMA "${namespace}"`);
+  const driver = pg
+    ? new PGliteDriver({ client: pg, namespace })
+    : new SQLite3Driver();
+  const base = createClient({ schema, driver });
+  const memory = new MemoryCache();
+  try {
+    await push(base);
+    await base.note.create({
+      data: {
+        id: "a",
+        subject: {
+          create: { type: "author", data: { id: "same", owner: "alice" } },
+        },
+      },
+    });
+    await base.note.create({
+      data: {
+        id: "p",
+        subject: {
+          create: { type: "post", data: { id: "same", owner: "bob" } },
+        },
+      },
+    });
+    let statements = 0;
+    const db = base
+      .$extends(softDelete({ models: { note: { deletedAt: "deletedAt" } } }))
+      .$extends(
+        permissions({
+          actor: v.object({ user: v.string() }),
+          cache: "allow",
+          models: {
+            note: { read: true, delete: true },
+            author: { read: { owner: { actor: "user" } } },
+            post: { read: { owner: { actor: "user" } } },
+          },
+        })
+      )
+      .$extends(
+        extension(
+          "meter",
+          unit(
+            async (_u, next) => {
+              statements += 1;
+              return next();
+            },
+            ["statement"]
+          )
+        )
+      )
+      .$extends(cache({ driver: memory }));
+    const shape = {
+      orderBy: { id: "asc" },
+      select: {
+        id: true,
+        subject: {
+          author: { select: { id: true } },
+          post: { select: { id: true } },
+        },
+      },
+    } as const;
+    const ttl = 60_000;
+    const actors = ["alice", "bob"];
+    const variants: Witness[] = [];
+    const transactions: Witness[] = [];
+    const probe = async (phase: "warm" | "commit" | "rollback") => {
+      for (const user of actors) {
+        const reader = db.$as({ user });
+        for (const view of ["live", "only"]) {
+          const args =
+            view === "only" ? { ...shape, deleted: "only" as const } : shape;
+          // Rollback preserves the warm entry. A commit must evict it.
+          for (const path of [
+            "direct",
+            phase === "rollback" ? "hit" : "miss",
+            "hit",
+          ]) {
+            const before = statements;
+            const rows =
+              path === "direct"
+                ? await reader.note.findMany(args)
+                : await reader.$withCache({ ttl }).note.findMany(args);
+            const label = [phase, user, view, path].join("/");
+            expect(
+              variantMismatch(user, phase === "commit", view === "only", rows),
+              label
+            ).toBeUndefined();
+            expect(statements === before, label).toBe(path === "hit");
+            if (phase === "warm") continue;
+            if (path !== "miss") transactions.push([phase, view, path]);
+            if (path === "direct" || path === "hit") {
+              for (const row of rows) variants.push([user, row.id, path]);
+            }
+          }
+        }
+      }
+    };
+    await probe("warm");
+    for (const outcome of ["rollback", "commit"] as const) {
+      const rollback = new Error("rollback after checking tombstones");
+      let aborted = false;
+      try {
+        await db.$as({ user: "alice" }).$transaction(async (tx) => {
+          expect(await tx.note.deleteMany({})).toEqual({ count: 2 });
+          const before = statements;
+          const rows = await tx.note.findMany({ ...shape, deleted: "only" });
+          expect(variantMismatch("alice", true, true, rows)).toBeUndefined();
+          expect(statements).toBeGreaterThan(before);
+          if (outcome === "rollback") throw rollback;
+        });
+      } catch (error) {
+        if (error !== rollback) throw error;
+        aborted = true;
+      }
+      expect(aborted).toBe(outcome === "rollback");
+      expect(
+        await base.note.findMany({
+          orderBy: { id: "asc" },
+          select: { id: true, deletedAt: true },
+        })
+      ).toEqual(
+        ["a", "p"].map((id) => ({
+          id,
+          deletedAt: aborted ? null : expect.any(Date),
+        }))
+      );
+      await probe(outcome);
+      expect(
+        missingCombinations([actors, ["a", "p"], ["direct", "hit"]], variants, [
+          ["alice", "p", "hit"],
+          ["bob", "a", "hit"],
+        ])
+      ).toEqual([]);
+      variants.length = 0;
+    }
+    expect(
+      missingCombinations(
+        [
+          ["rollback", "commit"],
+          ["live", "only"],
+          ["direct", "hit"],
+        ],
+        transactions,
+        [
+          ["rollback", "only", "hit"],
+          ["commit", "live", "hit"],
+        ]
+      )
+    ).toEqual([]);
+  } finally {
+    await memory.disconnect();
+    await base.$disconnect();
+    await pg?.exec(`DROP SCHEMA "${namespace}" CASCADE`);
+  }
 });

@@ -3,15 +3,31 @@ import {
   type VibORMClient,
   type VibORMConfig,
 } from "@client/client";
+import { createExecutionContext } from "@drivers/execution-context";
 import { LibSQLDriver } from "@drivers/libsql";
 import { PGliteDriver } from "@drivers/pglite";
 import { type QueueWaitBound, SavepointQueue } from "@drivers/savepoint-queue";
+import {
+  ProviderTransactionContractError,
+  runProviderManagedTransaction,
+} from "@drivers/shared/transactions";
 import { SQLite3Driver } from "@drivers/sqlite3";
+import {
+  ConnectionError,
+  QueryError,
+  TransactionError,
+  UniqueConstraintError,
+  UnsupportedOperationError,
+  VibORMErrorCode,
+} from "@errors";
 import { around, call } from "@extensions/call";
 import { watch } from "@extensions/call-words";
 import { extension } from "@extensions/extension";
+import { methods } from "@extensions/methods-part";
 import { target, writes } from "@extensions/on";
 import { settled } from "@extensions/settled";
+import { instrumentation } from "@instrumentation/extension";
+import { createClient as openLibSQL } from "@libsql/client";
 import { s } from "@schema";
 import {
   differs,
@@ -21,18 +37,19 @@ import {
   violation,
   withinTurns,
 } from "@tanstack/oracles";
+import { appendExtension } from "@tests/fixtures/extension-chain";
 import {
   CONSTRUCTED_NESTED_TX_TREES,
   execNestedTxSteps,
   FIXED_NESTED_TX_TREES,
-  type LedgerTxHandle,
   modelNestedTxTree,
   type NestedTxHistory,
+  type NestedTxState,
   nestedTxHistoryArb,
-  reachNestedTxTree,
+  observeNestedTx,
 } from "@tests/fixtures/nested-tx-tree";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
-import { afterAll, beforeAll } from "vitest";
+import { afterAll, beforeAll, vi } from "vitest";
 
 /**
  * Oracle Suite — Transactions, Nested Savepoints, SavepointQueue & Array Batches.
@@ -583,6 +600,7 @@ interface NestedTxObserved {
   readonly reads: readonly (number | null)[];
   readonly settledKeys: readonly string[];
   readonly rootThrew: boolean;
+  readonly events: readonly NestedTxState[];
 }
 
 oracleProperty<NestedTxHistory, NestedTxObserved>({
@@ -591,11 +609,12 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
     statement:
       "Arbitrary nested $transaction trees (depth 1..4), caught/uncaught business and SQL errors, concurrent sibling savepoints, and settled durability callbacks match a pure snapshot-stack reference model identically across SQLite3, LibSQL, and PGlite.",
     authority:
-      "src/drivers/savepoint-queue.ts & src/extensions/coordination.ts — nested savepoint stack & transaction durability contracts",
+      "docs/content/docs/client/transactions.mdx — nested savepoints and rollback. AGENTS.md — settled work after commit.",
     limits:
       "In-process providers only (SQLite3, LibSQL, PGlite); network/connection-drop indeterminate commits are outside credential-free scope.",
   },
   owns: [
+    "src/drivers/shared/transactions.ts#runSavepoint",
     "src/drivers/savepoint-queue.ts",
     "src/drivers/driver-transaction-base.ts",
     "src/extensions/coordination.ts",
@@ -635,21 +654,6 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
       },
     ],
   },
-  reached: (history, trace) => {
-    const pg = trace.find((o) => o.checkpoint === "pglite")?.value as
-      | NestedTxObserved
-      | undefined;
-    return reachNestedTxTree(
-      history,
-      pg
-        ? {
-            rows: pg.rows,
-            settledCount: pg.settledKeys.length,
-            rootThrew: pg.rootThrew,
-          }
-        : undefined
-    );
-  },
   model: (history) => {
     const snap = modelNestedTxTree(history);
     return {
@@ -657,6 +661,7 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
       reads: snap.reads,
       settledKeys: snap.committedWrites.map((w) => w.key),
       rootThrew: snap.rootThrew,
+      events: snap.events,
     };
   },
   driver: async (history, observe) => {
@@ -683,19 +688,14 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
         );
         const client = base.$extends(tracker) as unknown as TxClient;
 
-        const reads: (number | null)[] = [];
-        let rootThrew = false;
-        try {
-          await client.$transaction(async (tx) => {
-            await execNestedTxSteps(
-              tx as unknown as LedgerTxHandle,
-              history.steps,
-              reads
-            );
-          });
-        } catch {
-          rootThrew = !history.rootCaught;
-        }
+        const outcome = await observeNestedTx(
+          history,
+          (reads, events) =>
+            client.$transaction(async (tx) => {
+              await execNestedTxSteps(tx, history.steps, reads, events);
+            }),
+          settledKeys
+        );
 
         const finalRows = await base.ledger.findMany({
           orderBy: { id: "asc" },
@@ -703,11 +703,13 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
         const rows: Record<string, number> = {};
         for (const r of finalRows) rows[r.id] = r.amount;
 
+        if (dialect === "pglite") {
+          for (const event of outcome.events) observe("reach", event);
+        }
         observe(dialect, {
           rows,
-          reads,
           settledKeys,
-          rootThrew,
+          ...outcome,
         } satisfies NestedTxObserved);
       }
     } catch (error) {
@@ -720,16 +722,18 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
     }
   },
   check: (_history, observations, expected) => {
-    const err = observations.find((o) => o.checkpoint === "error")?.value;
-    if (err !== undefined) {
-      return violation(
-        "error",
-        `unexpected transaction failure: ${String(err)}`,
-        "nested savepoints match reference stack"
-      );
-    }
+    // Compare completed providers first. A later provider error must not mask
+    // the first observable divergence from the reference stack.
     for (const dialect of ["sqlite3", "libsql", "pglite"] as const) {
       const actual = observations.find((o) => o.checkpoint === dialect)?.value;
+      if (actual === undefined) {
+        const err = observations.find((o) => o.checkpoint === "error")?.value;
+        return violation(
+          "error",
+          `missing ${dialect} transaction outcome: ${String(err)}`,
+          "nested savepoints complete"
+        );
+      }
       const diff = differs(
         dialect,
         `${dialect} nested savepoints match reference stack`,
@@ -768,13 +772,29 @@ oracleProperty<NestedTxHistory, NestedTxObserved>({
 // 2. Root Concurrency, Nested Batch, Closed `tx`, and Rollback-Only Oracle
 // =============================================================================
 
+// SQLite names this exact physical key. A generic uniqueness refusal from
+// another statement must not qualify as the expected duplicate.
+function requireLedgerDuplicate(error: unknown, dialect: Dialect): void {
+  if (
+    !(error instanceof UniqueConstraintError) ||
+    error.code !== VibORMErrorCode.UNIQUE_CONSTRAINT ||
+    (dialect === "sqlite3" &&
+      (error.meta.table !== "ledger" ||
+        error.meta.columns?.length !== 1 ||
+        error.meta.columns[0] !== "id"))
+  )
+    throw error;
+}
+
 type TxLifecycleCase =
+  | "raw-and-method-settled-after-commit-only"
   | "concurrent-root-transactions-serialize-cleanly"
   | "nested-array-batch-inside-callback-commit-and-rollback"
   | "stale-tx-handle-after-callback-completes-is-refused"
   | "caught-root-sql-error-marks-tx-aborted-and-rolls-back";
 
 const TX_LIFECYCLE_CASES: readonly TxLifecycleCase[] = [
+  "raw-and-method-settled-after-commit-only",
   "concurrent-root-transactions-serialize-cleanly",
   "nested-array-batch-inside-callback-commit-and-rollback",
   "stale-tx-handle-after-callback-completes-is-refused",
@@ -783,6 +803,12 @@ const TX_LIFECYCLE_CASES: readonly TxLifecycleCase[] = [
 
 function expectedLifecycleCase(kind: TxLifecycleCase): unknown {
   switch (kind) {
+    case "raw-and-method-settled-after-commit-only":
+      return {
+        events: ["body-end", "raw:committed", "method:committed", "resolved"],
+        duplicateRefused: true,
+        rows: { a: 2 },
+      };
     case "concurrent-root-transactions-serialize-cleanly":
       return {
         maxActiveRootTx: 1,
@@ -817,11 +843,11 @@ oracleProperty<TxLifecycleCase, unknown>({
   id: "viborm.tx.lifecycle-and-concurrency",
   law: {
     statement:
-      "Concurrent root $transaction calls serialize without interleaving via connectionQueue, array batches inside interactive transactions preserve savepoint atomicity, stale tx handles are refused after callback exit, and a caught root SQL error transitions the transaction to rollback-only across SQLite3, LibSQL, and PGlite.",
+      "On SQLite3, LibSQL and PGlite, two concurrent root callbacks run without overlap and nested arrays commit or roll back as a unit. Raw write and method listeners fire in order after the successful callback and stay silent on rollback. A stale handle refuses a write and catching a duplicate key at the root leaves the transaction rollback-only.",
     authority:
-      "src/drivers/driver.ts & src/drivers/savepoint-queue.ts — root connection queue, tx lifecycle, and rollback-only invariants",
+      "docs/content/docs/client/transactions.mdx — Nested transactions, Use only the supplied transaction client, Error handling; docs/architecture/v1-remediation/drivers.md — Last concrete transport followthrough; docs/content/docs/extensions/create.mdx — Act after the commit: settled",
     limits:
-      "Single-connection in-process providers (SQLite3, LibSQL, PGlite); multi-connection pool contention is out of scope.",
+      "Root scheduling and stale-handle diagnostics are provider probes. Calls through the originating client inside a callback fall outside the portable contract. Single-connection in-process providers (SQLite3, LibSQL, PGlite); multi-connection pool contention is out of scope.",
   },
   owns: [
     "src/drivers/savepoint-queue.ts",
@@ -829,6 +855,7 @@ oracleProperty<TxLifecycleCase, unknown>({
     "src/drivers/driver-transaction-base.ts",
     "src/drivers/libsql/index.ts",
     "src/drivers/error-mapping.ts",
+    "src/extensions/settled.ts",
     "src/drivers/driver-instrumentation.ts",
     "src/drivers/shared/transactions.ts",
   ],
@@ -893,6 +920,46 @@ oracleProperty<TxLifecycleCase, unknown>({
             return out;
           };
 
+          if (kind === "raw-and-method-settled-after-commit-only") {
+            const events: string[] = [];
+            const client = base.$extends(
+              extension(
+                "transaction-listeners",
+                around((c) => {
+                  if (c.kind !== "raw") return;
+                  settled(c, ({ certainty }) => {
+                    events.push(`raw:${certainty}`);
+                  });
+                }),
+                methods((scope) => ({
+                  $notify: () =>
+                    settled(scope, ({ certainty }) => {
+                      events.push(`method:${certainty}`);
+                    }),
+                }))
+              )
+            );
+            const increment = 'UPDATE "ledger" SET "amount" = "amount" + 1';
+            await client.$transaction(async (tx) => {
+              await tx.$executeRawUnsafe(increment);
+              await tx.$notify();
+              events.push("body-end");
+            });
+            events.push("resolved");
+            let duplicateRefused = false;
+            try {
+              await client.$transaction(async (tx) => {
+                await tx.$executeRawUnsafe(increment);
+                await tx.$notify();
+                await tx.ledger.create({ data: { id: "a", amount: 99 } });
+              });
+            } catch (error) {
+              requireLedgerDuplicate(error, dialect);
+              duplicateRefused = true;
+            }
+            return { events, duplicateRefused, rows: await readMap() };
+          }
+
           if (kind === "concurrent-root-transactions-serialize-cleanly") {
             let active = 0;
             let maxActiveRootTx = 0;
@@ -935,7 +1002,8 @@ oracleProperty<TxLifecycleCase, unknown>({
                   tx.ledger.create({ data: { id: "rolled", amount: 9 } }),
                   tx.ledger.create({ data: { id: "a", amount: 99 } }),
                 ]);
-              } catch {
+              } catch (error) {
+                requireLedgerDuplicate(error, dialect);
                 innerBatchFailed = true;
               }
             });
@@ -957,7 +1025,15 @@ oracleProperty<TxLifecycleCase, unknown>({
               await (leakedTx as TxClient).ledger.create({
                 data: { id: "late", amount: 99 },
               });
-            } catch {
+            } catch (error) {
+              if (
+                !(
+                  error instanceof TransactionError &&
+                  error.code === VibORMErrorCode.TRANSACTION_FAILED &&
+                  error.message.endsWith("transaction is closed.")
+                )
+              )
+                throw error;
               staleRejected = true;
             }
             return { staleRejected, rows: await readMap() };
@@ -972,16 +1048,26 @@ oracleProperty<TxLifecycleCase, unknown>({
               await tx.ledger.create({ data: { id: "before", amount: 2 } });
               try {
                 await tx.ledger.create({ data: { id: "a", amount: 99 } });
-              } catch {
+              } catch (error) {
+                requireLedgerDuplicate(error, dialect);
                 firstSqlFailed = true;
               }
               try {
                 await tx.ledger.create({ data: { id: "after", amount: 3 } });
-              } catch {
+              } catch (error) {
+                if (
+                  !(
+                    error instanceof TransactionError &&
+                    error.code === VibORMErrorCode.TRANSACTION_FAILED &&
+                    error.message.endsWith("transaction is rollback-only.")
+                  )
+                )
+                  throw error;
                 followUpRejected = true;
               }
             });
-          } catch {
+          } catch (error) {
+            requireLedgerDuplicate(error, dialect);
             txRejected = true;
           }
           return {
@@ -1046,15 +1132,301 @@ oracleProperty<TxLifecycleCase, unknown>({
   ],
 });
 
+class RefusingConnection extends SQLite3Driver {
+  protected override async initClient(): Promise<never> {
+    throw new Error("controlled initialization failure");
+  }
+}
+
+oracleProperty<"private" | "disclosed", unknown>({
+  id: "viborm.tx.provider-failure-boundaries",
+  law: {
+    statement:
+      "Connection failures expose the trusted callsite and failed statements expose parameters only when selected. A local libSQL BUSY quarantines a borrowed client across disconnect. Its owner retains the open handle and later attempts are refused before dispatch with the driver named.",
+    authority:
+      "AGENTS.md driver ownership, tests/providers/local/libsql-busy-transaction.test.ts and src/instrumentation/AGENTS.md diagnostic disclosure",
+    limits:
+      "A controlled initialization failure and one injected SQLITE_BUSY on an in-memory client. No real lock contention, remote transport or timeout.",
+  },
+  owns: [
+    "src/drivers/driver-instrumentation.ts",
+    "src/drivers/libsql/index.ts",
+  ],
+  histories: {
+    enumerated: ["private", "disclosed"],
+    states: ["borrowedClientQuarantined"],
+  },
+  reached: (_kind, trace, expected) =>
+    trace.some(
+      (o) =>
+        o.checkpoint === "failures" &&
+        !differs("failures", "provider failure boundaries", o.value, expected)
+    )
+      ? ["borrowedClientQuarantined"]
+      : [],
+  label: (kind) => kind,
+  model: (kind) => ({
+    connection: kind === "disclosed" ? "fixture frame" : null,
+    contention: kind === "disclosed" ? ["probe"] : null,
+    closed: false,
+    refusedBy: "libsql",
+    sends: 1,
+  }),
+  driver: async (kind, observe) => {
+    const disclose = kind === "disclosed";
+    const chain = appendExtension(
+      undefined,
+      instrumentation({
+        diagnostics: {
+          includeCallsite: disclose,
+          includeParams: disclose,
+        },
+      }),
+      {}
+    );
+    const context = createExecutionContext(
+      { operation: "execute" },
+      () => "fixture",
+      chain,
+      "fixture frame"
+    );
+    const unavailable = new RefusingConnection();
+    let connection: unknown = "unexpected success";
+    try {
+      await unavailable._connect(context);
+    } catch (error) {
+      if (
+        !(
+          error instanceof ConnectionError &&
+          error.code === VibORMErrorCode.CONNECTION_FAILED
+        )
+      )
+        throw error;
+      connection = error.meta.callsite ?? null;
+    } finally {
+      await unavailable.disconnect();
+    }
+
+    const transport = openLibSQL({ url: "file::memory:" });
+    const driver = new LibSQLDriver({ client: transport });
+    const execute = vi
+      .spyOn(transport, "execute")
+      .mockRejectedValueOnce(
+        Object.assign(new Error("locked"), { code: "SQLITE_BUSY" })
+      );
+    try {
+      let contention: unknown = "unexpected success";
+      try {
+        await driver._executeRaw("SELECT ?", ["probe"], context);
+      } catch (error) {
+        if (
+          !(
+            error instanceof TransactionError &&
+            error.code === VibORMErrorCode.TRANSACTION_CONTENTION &&
+            error.meta.providerCode === "SQLITE_BUSY"
+          )
+        )
+          throw error;
+        contention = error.meta.params ?? null;
+      }
+      await driver.disconnect();
+      let refusedBy: unknown = "unexpected success";
+      if (!transport.closed) {
+        try {
+          await driver._executeRaw("SELECT 1");
+        } catch (error) {
+          if (
+            !(
+              error instanceof ConnectionError &&
+              error.code === VibORMErrorCode.CONNECTION_CLOSED
+            )
+          )
+            throw error;
+          refusedBy = error.meta.driver ?? null;
+        }
+      }
+      observe("failures", {
+        connection,
+        contention,
+        closed: transport.closed,
+        refusedBy,
+        sends: execute.mock.calls.length,
+      });
+    } finally {
+      execute.mockRestore();
+      await driver.disconnect();
+      if (!transport.closed) transport.close();
+    }
+  },
+  check: (_kind, trace, expected) =>
+    differs(
+      "failures",
+      "provider failure boundaries",
+      trace.find((o) => o.checkpoint === "failures")?.value,
+      expected
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "private parameters remain hidden even after a provider failure",
+      law: "provider failure boundaries",
+      history: { enumerated: "private" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            connection: null,
+            contention: ["probe"],
+            closed: false,
+            refusedBy: "libsql",
+            sends: 1,
+          },
+        })),
+    },
+  ],
+});
+
+type ProviderCase = "committed" | "rejected" | "provider returned early";
+
+const providerEvents: Record<ProviderCase, readonly string[]> = {
+  committed: ["start", "finish", "ready", "commit", "application value"],
+  rejected: ["start", "finish", "callback failure"],
+  "provider returned early": [
+    "start",
+    "close",
+    "finish",
+    "callback failure with both provider violations",
+  ],
+};
+
+oracleProperty<ProviderCase, readonly string[]>({
+  id: "viborm.tx.provider-managed-lifecycle",
+  law: {
+    statement:
+      "A managed provider publishes the callback result only after commitment. A faithful rejection preserves identity without closing. Early resolution closes once, drains the callback and retains its failure as primary with both violations attached (premature completion and success despite rejection).",
+    authority:
+      "tests/contracts/drivers/provider-managed-transaction.core.test.ts and ELEGANCE.md §8",
+    limits:
+      "Controlled provider with one callback, successful close and no provider retry.",
+  },
+  owns: ["src/drivers/shared/transactions.ts"],
+  histories: {
+    enumerated: ["committed", "rejected", "provider returned early"],
+    states: ["drainedAfterClose"],
+  },
+  reached: (kind, trace) =>
+    kind === "provider returned early" &&
+    trace.some(
+      (o) =>
+        o.checkpoint === "events" &&
+        !differs(
+          "events",
+          "provider callback lifetime",
+          o.value,
+          providerEvents[kind]
+        )
+    )
+      ? ["drainedAfterClose"]
+      : [],
+  label: (kind) => kind,
+  model: (kind) => providerEvents[kind],
+  driver: async (kind, observe) => {
+    const events: string[] = [];
+    const failure = new Error("callback failure");
+    let release!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      const value = await runProviderManagedTransaction<string, null>({
+        run: async (invoke) => {
+          const pending = invoke(null);
+          if (kind !== "provider returned early") await pending;
+          return "provider value";
+        },
+        callback: async () => {
+          events.push("start");
+          if (kind === "provider returned early") await closed;
+          events.push("finish");
+          if (kind !== "committed") throw failure;
+          return "application value";
+        },
+        close: () => {
+          events.push("close");
+          release();
+        },
+        phases: {
+          readyToCommit: () => events.push("ready"),
+          committed: () => events.push("commit"),
+        },
+      });
+      events.push(value);
+    } catch (error) {
+      if (error === failure) events.push("callback failure");
+      else if (
+        error instanceof AggregateError &&
+        error.cause === failure &&
+        error.errors.length > 1 &&
+        error.errors[0] === failure &&
+        error.errors
+          .slice(1)
+          .every(
+            (secondary: unknown) =>
+              secondary instanceof ProviderTransactionContractError &&
+              secondary.code === VibORMErrorCode.TRANSACTION_FAILED
+          )
+      ) {
+        events.push(
+          error.errors.length === 3 &&
+            error.errors[1].message.includes(
+              "completed before callback settled"
+            ) &&
+            error.errors[2].message.includes("resolved after callback rejected")
+            ? "callback failure with both provider violations"
+            : "unexpected provider violations"
+        );
+      } else if (
+        error instanceof ProviderTransactionContractError &&
+        error.code === VibORMErrorCode.TRANSACTION_FAILED
+      ) {
+        events.push("provider violation alone");
+      } else throw error;
+    } finally {
+      release();
+    }
+    observe("events", [...events]);
+  },
+  check: (_kind, trace, expected) =>
+    differs(
+      "events",
+      "provider callback lifetime",
+      trace.find((o) => o.checkpoint === "events")?.value,
+      expected
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "detects a lost callback failure after premature provider success",
+      law: "provider callback lifetime",
+      history: { enumerated: "provider returned early" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: ["start", "close", "finish", "provider violation alone"],
+        })),
+    },
+  ],
+});
+
 // =============================================================================
 // 3b. Isolated Clocked `QueueWaitBound` Oracle
 // =============================================================================
 
 type WaitBoundCase =
+  | "driver-max-wait-and-nested-timeout"
   | "wait-bound-timeout-abandons-queued-job-without-calling-fn"
   | "wait-bound-started-in-time-clears-timer-and-succeeds";
 
 const WAIT_BOUND_CASES: readonly WaitBoundCase[] = [
+  "driver-max-wait-and-nested-timeout",
   "wait-bound-timeout-abandons-queued-job-without-calling-fn",
   "wait-bound-started-in-time-clears-timer-and-succeeds",
 ];
@@ -1063,12 +1435,17 @@ oracleProperty<WaitBoundCase, unknown>({
   id: "viborm.tx.savepoint-queue-wait-bound",
   law: {
     statement:
-      "SavepointQueue QueueWaitBound abandons a queued job that waits past maxWaitMs without invoking fn, while clearing the timer as soon as a job starts so on-time jobs never suffer spurious timeouts.",
-    authority: "src/drivers/savepoint-queue.ts — QueueWaitBound contract",
+      "A job still queued when maxWaitMs expires rejects without running and later work proceeds. A job that starts within the bound can finish after the deadline without timing out. SQLite3 forwards maxWait to the root queue and allows a nested callback to finish within its own timeout.",
+    authority:
+      "docs/content/docs/client/transactions.mdx — maxWait, Nested transactions",
     limits:
-      "Clocked property isolated from the rest of the file so non-timer oracles retain oracle-gaps work bounds.",
+      "The test observes job outcomes without inspecting timer cleanup. Public maxWait bounds acquisition before BEGIN and is refused for nested transactions. Clocked property isolated from the rest of the file so non-timer oracles retain oracle-gaps work bounds.",
   },
-  owns: ["src/drivers/savepoint-queue.ts"],
+  owns: [
+    "src/drivers/savepoint-queue.ts",
+    "src/drivers/driver-transaction-base.ts",
+    "src/drivers/driver.ts",
+  ],
   histories: {
     enumerated: WAIT_BOUND_CASES,
     states: ["waitBoundAbandoned", "waitBoundStartedInTime"],
@@ -1095,19 +1472,78 @@ oracleProperty<WaitBoundCase, unknown>({
   },
   label: (c) => c,
   model: (kind) =>
-    kind === "wait-bound-timeout-abandons-queued-job-without-calling-fn"
-      ? {
-          timedOutError: "waited-too-long",
-          abandonedFnCalled: false,
-          successorResult: "still-ran",
-          idleAfter: false,
-        }
-      : {
-          result: "finished-after-bound-once-started",
-          idleAfter: false,
-        },
+    kind === "driver-max-wait-and-nested-timeout"
+      ? { timedOut: true, starts: 0, nested: "finished" }
+      : kind === "wait-bound-timeout-abandons-queued-job-without-calling-fn"
+        ? {
+            timedOutError: "waited-too-long",
+            abandonedFnCalled: false,
+            successorResult: "still-ran",
+            idleAfter: false,
+          }
+        : {
+            result: "finished-after-bound-once-started",
+            idleAfter: false,
+          },
   driver: async (kind, observe) => {
     try {
+      if (kind === "driver-max-wait-and-nested-timeout") {
+        const driver = new SQLite3Driver();
+        try {
+          let starts = 0;
+          let timedOut = false;
+          let release!: () => void;
+          const gate = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          const holder = driver._transaction(() => gate);
+          const queued = driver._transaction(
+            async () => {
+              starts++;
+            },
+            { maxWait: 5 }
+          );
+          // A missing wait bound must produce evidence, never hang the test.
+          const fallback = setTimeout(release, 100);
+          try {
+            await queued;
+          } catch (error) {
+            if (
+              !(
+                error instanceof TransactionError &&
+                error.code === VibORMErrorCode.TRANSACTION_TIMEOUT &&
+                error.message.includes("maxWait")
+              )
+            )
+              throw error;
+            timedOut = true;
+          } finally {
+            clearTimeout(fallback);
+            release();
+            await holder;
+          }
+          const nested = await driver.withTransaction(async (tx) => {
+            try {
+              return await tx.withTransaction(async () => "finished", {
+                timeout: 5000,
+              });
+            } catch (error) {
+              if (
+                !(
+                  error instanceof UnsupportedOperationError &&
+                  error.code === VibORMErrorCode.UNSUPPORTED_OPERATION
+                )
+              )
+                throw error;
+              return "unsupported";
+            }
+          });
+          observe("result", { timedOut, starts, nested });
+        } finally {
+          await driver.disconnect();
+        }
+        return;
+      }
       const queue = new SavepointQueue();
       if (
         kind === "wait-bound-timeout-abandons-queued-job-without-calling-fn"
@@ -1448,7 +1884,8 @@ oracleProperty<ArrayBatchCase, unknown>({
                 base.ledger.create({ data: { id: "d", amount: 4 } }),
                 base.ledger.create({ data: { id: "a", amount: 99 } }),
               ]);
-            } catch {
+            } catch (error) {
+              requireLedgerDuplicate(error, dialect);
               rollbackFailed = true;
             }
             const afterRollback = await readIds();
@@ -1493,7 +1930,8 @@ oracleProperty<ArrayBatchCase, unknown>({
                 client.ledger.create({ data: { id: "a", amount: 99 } }),
                 client.ledger.create({ data: { id: "d", amount: 4 } }),
               ]);
-            } catch {
+            } catch (error) {
+              requireLedgerDuplicate(error, dialect);
               rollbackFailed = true;
             } finally {
               await new Promise<void>((r) => setImmediate(r));
@@ -1741,7 +2179,20 @@ oracleProperty<ArrayBatchCase, unknown>({
                 client.ledger.create({ data: { id: "w1", amount: 10 } }),
                 client.ledger.create({ data: { id: "w2", amount: 20 } }),
               ]);
-            } catch {
+            } catch (error) {
+              if (
+                !(
+                  error instanceof AggregateError &&
+                  error.errors.length === 2 &&
+                  error.errors.every(
+                    (cause: unknown) =>
+                      cause instanceof QueryError &&
+                      cause.code === VibORMErrorCode.QUERY_FAILED &&
+                      cause.message.includes("called run() more than once")
+                  )
+                )
+              )
+                throw error;
               refused = true;
             }
             const driverStatements = driverExecuteCounts[dialect] - countBefore;
