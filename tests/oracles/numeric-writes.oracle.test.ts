@@ -5,13 +5,7 @@ import {
 } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
-import {
-  CheckConstraintError,
-  QueryEngineError,
-  QueryError,
-  ValidationError,
-  VibORMErrorCode,
-} from "@errors";
+import { QueryEngineError, VibORMErrorCode } from "@errors";
 import "@migrations/dialects/postgres";
 import "@migrations/dialects/sqlite";
 import { pushV1 as push } from "@migrations/push-v1";
@@ -19,6 +13,13 @@ import { s } from "@schema";
 import { PG } from "@schema/scalars/native-types";
 import { sql } from "@sql";
 import { oracleProperty, pass, violation } from "@tanstack/oracles";
+import {
+  formatObservedProductionError,
+  hasErrorIdentity,
+  isObservedProductionError,
+  type ObservedProductionError,
+  observeProductionError,
+} from "@tests/fixtures/oracle-error-observation";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import fc from "fast-check";
 import { afterAll, expect, test } from "vitest";
@@ -677,54 +678,171 @@ const decimalOperandArb = fc.oneof(
   }
 );
 
-const commandArb: fc.Arbitrary<NumCommand> = fc.oneof(
+const nullableDivZeroCommandArb: fc.Arbitrary<NumCommand> = fc.oneof(
   fc.record({
     kind: fc.constant("opInt" as const),
     rowId: rowIdArb,
-    nullable: fc.boolean(),
+    nullable: fc.constant(true),
     viaUpdateMany: fc.boolean(),
-    op: opArb,
-    operand: fc.oneof(
-      { weight: 8, arbitrary: intOperandArb },
-      { weight: 1, arbitrary: fc.constant(null) }
-    ),
+    op: fc.constant("divide" as const),
+    operand: fc.constant(0),
   }),
   fc.record({
     kind: fc.constant("opBigInt" as const),
     rowId: rowIdArb,
-    nullable: fc.boolean(),
+    nullable: fc.constant(true),
     viaUpdateMany: fc.boolean(),
-    op: opArb,
-    operand: fc.oneof(
-      { weight: 8, arbitrary: bigintOperandArb },
-      { weight: 1, arbitrary: fc.constant(null) }
-    ),
-  }),
-  fc.record({
-    kind: fc.constant("opNumber" as const),
-    rowId: rowIdArb,
-    nullable: fc.boolean(),
-    viaUpdateMany: fc.boolean(),
-    op: opArb,
-    operand: fc.oneof(
-      { weight: 8, arbitrary: numberOperandArb },
-      { weight: 1, arbitrary: fc.constant(null) }
-    ),
+    op: fc.constant("divide" as const),
+    operand: fc.constant(0n),
   }),
   fc.record({
     kind: fc.constant("opDecimal" as const),
     rowId: rowIdArb,
-    target: fc.constantFrom<"d" | "dOpt" | "dEdge">("d", "dOpt", "dEdge"),
+    target: fc.constant("dOpt" as const),
     viaUpdateMany: fc.boolean(),
-    op: opArb,
-    operand: fc.oneof(
-      { weight: 8, arbitrary: decimalOperandArb },
-      { weight: 1, arbitrary: fc.constant(null) }
-    ),
+    op: fc.constant("divide" as const),
+    operand: fc.constant("0"),
   })
 );
 
-const historyArb = fc.array(commandArb, { minLength: 1, maxLength: 20 });
+const commandArb: fc.Arbitrary<NumCommand> = fc.oneof(
+  {
+    weight: 4,
+    arbitrary: fc.record({
+      kind: fc.constant("opInt" as const),
+      rowId: rowIdArb,
+      nullable: fc.boolean(),
+      viaUpdateMany: fc.boolean(),
+      op: opArb,
+      operand: fc.oneof(
+        { weight: 8, arbitrary: intOperandArb },
+        { weight: 1, arbitrary: fc.constant(null) }
+      ),
+    }),
+  },
+  {
+    weight: 4,
+    arbitrary: fc.record({
+      kind: fc.constant("opBigInt" as const),
+      rowId: rowIdArb,
+      nullable: fc.boolean(),
+      viaUpdateMany: fc.boolean(),
+      op: opArb,
+      operand: fc.oneof(
+        { weight: 8, arbitrary: bigintOperandArb },
+        { weight: 1, arbitrary: fc.constant(null) }
+      ),
+    }),
+  },
+  {
+    weight: 4,
+    arbitrary: fc.record({
+      kind: fc.constant("opNumber" as const),
+      rowId: rowIdArb,
+      nullable: fc.boolean(),
+      viaUpdateMany: fc.boolean(),
+      op: opArb,
+      operand: fc.oneof(
+        { weight: 8, arbitrary: numberOperandArb },
+        { weight: 1, arbitrary: fc.constant(null) }
+      ),
+    }),
+  },
+  {
+    weight: 4,
+    arbitrary: fc.record({
+      kind: fc.constant("opDecimal" as const),
+      rowId: rowIdArb,
+      target: fc.constantFrom<"d" | "dOpt" | "dEdge">("d", "dOpt", "dEdge"),
+      viaUpdateMany: fc.boolean(),
+      op: opArb,
+      operand: fc.oneof(
+        { weight: 8, arbitrary: decimalOperandArb },
+        { weight: 1, arbitrary: fc.constant(null) }
+      ),
+    }),
+  },
+  { weight: 1, arbitrary: nullableDivZeroCommandArb }
+);
+
+const numberInfinityPairArb: fc.Arbitrary<readonly NumCommand[]> = fc
+  .tuple(
+    rowIdArb,
+    fc.boolean(),
+    fc.boolean(),
+    fc.constantFrom(1, -1),
+    fc.constantFrom<"increment" | "multiply" | "divide">(
+      "increment",
+      "multiply",
+      "divide"
+    )
+  )
+  .map(([rowId, nullable, viaUpdateMany, sign, overflowOp]) => [
+    {
+      kind: "opNumber" as const,
+      rowId,
+      nullable,
+      viaUpdateMany: false,
+      op: "set" as const,
+      operand: sign * 1e308,
+    },
+    {
+      kind: "opNumber" as const,
+      rowId,
+      nullable,
+      viaUpdateMany,
+      op: overflowOp,
+      operand:
+        overflowOp === "increment"
+          ? sign * 1e308
+          : overflowOp === "multiply"
+            ? 1e10
+            : 1e-10,
+    },
+  ]);
+
+const decimalHalfEvenPairArb: fc.Arbitrary<readonly NumCommand[]> = fc
+  .tuple(
+    rowIdArb,
+    fc.constantFrom<"d" | "dOpt" | "dEdge">("d", "dOpt", "dEdge"),
+    fc.boolean(),
+    fc.constantFrom("0.05", "0.15", "-0.05", "-0.15")
+  )
+  .map(([rowId, target, viaUpdateMany, start]) => [
+    {
+      kind: "opDecimal" as const,
+      rowId,
+      target,
+      viaUpdateMany: false,
+      op: "set" as const,
+      operand: start,
+    },
+    {
+      kind: "opDecimal" as const,
+      rowId,
+      target,
+      viaUpdateMany,
+      op: "multiply" as const,
+      operand: "0.5",
+    },
+  ]);
+
+const historyArb: fc.Arbitrary<readonly NumCommand[]> = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.array(commandArb, { minLength: 1, maxLength: 20 }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(
+        fc.array(commandArb, { minLength: 0, maxLength: 10 }),
+        fc.oneof(numberInfinityPairArb, decimalHalfEvenPairArb),
+        fc.array(commandArb, { minLength: 0, maxLength: 8 })
+      )
+      .map(([pre, pair, post]) => [...pre, ...pair, ...post]),
+  }
+);
 
 // =============================================================================
 // Live Execution + Step-by-Step Law Verification
@@ -874,6 +992,7 @@ async function assertSqliteExactStorageTypes(
 
 interface HistoryCheckResult {
   readonly failure: string | null;
+  readonly unexpectedError?: ObservedProductionError;
   readonly succeededKinds: readonly string[];
   readonly finalRows: Record<"r1" | "r2", RowState>;
 }
@@ -903,6 +1022,7 @@ async function runDialectHistory(
   await resetAndSeedNumClient(client);
   const model = cloneRows(initialRows());
   const succeededKinds: string[] = [];
+  const pendingReach: string[] = [];
 
   for (let idx = 0; idx < commands.length; idx++) {
     const cmd = commands[idx]!;
@@ -971,24 +1091,46 @@ async function runDialectHistory(
     } catch (error) {
       const zeroDivisor =
         cmd.op === "divide" && (cmd.operand === 0 || cmd.operand === 0n);
-      if (zeroDivisor && !(error instanceof ValidationError)) throw error;
-      if (
-        !(
-          (error instanceof ValidationError &&
-            error.code === VibORMErrorCode.VALIDATION_FAILED) ||
-          (error instanceof QueryError &&
-            error.code === VibORMErrorCode.QUERY_OUT_OF_RANGE) ||
+      const isExpectedRefusal =
+        (!zeroDivisor ||
+          hasErrorIdentity(error, {
+            name: "ValidationError",
+            code: VibORMErrorCode.VALIDATION_FAILED,
+          }) ||
+          (cmd.kind === "opDecimal" &&
+            hasErrorIdentity(error, {
+              name: "QueryEngineError",
+              code: VibORMErrorCode.INTERNAL_ERROR,
+            }))) &&
+        (hasErrorIdentity(error, {
+          name: "ValidationError",
+          code: VibORMErrorCode.VALIDATION_FAILED,
+        }) ||
+          hasErrorIdentity(error, {
+            name: "QueryError",
+            code: VibORMErrorCode.QUERY_OUT_OF_RANGE,
+          }) ||
           (dialect === "sqlite" &&
             cmd.kind === "opDecimal" &&
-            error instanceof CheckConstraintError) ||
+            hasErrorIdentity(error, { name: "CheckConstraintError" })) ||
           (cmd.kind === "opDecimal" &&
             cmd.op === "divide" &&
+            hasErrorIdentity(error, {
+              name: "QueryEngineError",
+              code: VibORMErrorCode.INTERNAL_ERROR,
+            }) &&
             error instanceof QueryEngineError &&
-            error.code === VibORMErrorCode.INTERNAL_ERROR &&
-            error.message === `Cannot divide decimal '${cmd.target}' by zero.`)
-        )
-      )
-        throw error;
+            error.message ===
+              `Cannot divide decimal '${cmd.target}' by zero.`));
+      if (!isExpectedRefusal) {
+        const observed = observeProductionError(error);
+        return {
+          failure: `${dialect} step ${idx} (${cmd.kind}/${cmd.op}): ${formatObservedProductionError(observed)}`,
+          unexpectedError: observed,
+          succeededKinds,
+          finalRows: model,
+        };
+      }
       threw = true;
     }
 
@@ -1091,26 +1233,27 @@ async function runDialectHistory(
     // Only the live, checked SQLite step contributes reach. A permitted refusal
     // must not advance a second speculative model of the remaining commands.
     if (!reached) continue;
-    if (!threw && cmd.viaUpdateMany) reached("atomicMutationViaUpdateMany");
+    if (!threw && cmd.viaUpdateMany)
+      pendingReach.push("atomicMutationViaUpdateMany");
     if (threw && expected.kind === "must-refuse") {
       const nullable =
         cmd.kind === "opDecimal" ? cmd.target === "dOpt" : cmd.nullable;
       if (nullable && expected.reason.includes("division by zero"))
-        reached("nullableDivideByZeroRefused");
+        pendingReach.push("nullableDivideByZeroRefused");
       if (expected.reason === "bigint int64 overflow")
-        reached("bigIntOverflowRefused");
+        pendingReach.push("bigIntOverflowRefused");
       if (expected.reason === "safe integer overflow")
-        reached("intSafeBoundOverflowRefused");
+        pendingReach.push("intSafeBoundOverflowRefused");
       if (expected.reason === "float overflow to Infinity/NaN")
-        reached("numberInfinityOverflowRefused");
+        pendingReach.push("numberInfinityOverflowRefused");
       if (expected.reason === "decimal precision overflow")
-        reached("decimalPrecisionOverflowRefused");
+        pendingReach.push("decimalPrecisionOverflowRefused");
     } else if (
       !threw &&
       cmd.kind === "opDecimal" &&
       isDecimalHalfEvenTie(previous[cmd.target], cmd.op, cmd.operand, 2)
     ) {
-      reached("decimalHalfEvenTieRounded");
+      pendingReach.push("decimalHalfEvenTieRounded");
     }
   }
 
@@ -1128,6 +1271,9 @@ async function runDialectHistory(
       succeededKinds,
       finalRows: model,
     };
+  }
+  if (reached) {
+    for (const state of pendingReach) reached(state);
   }
   return { failure: null, succeededKinds, finalRows: model };
 }
@@ -1418,6 +1564,8 @@ const DECIMAL_HALF_EVEN_HISTORY: readonly NumCommand[] = [
 // =============================================================================
 
 interface DualRunSummary {
+  readonly pgUnexpectedError: ObservedProductionError | null;
+  readonly sqliteUnexpectedError: ObservedProductionError | null;
   readonly pgFailure: string | null;
   readonly sqliteFailure: string | null;
   readonly pgFinal: string;
@@ -1429,6 +1577,8 @@ function summarizeRun(
   sqlite: HistoryCheckResult
 ): DualRunSummary {
   return {
+    pgUnexpectedError: pg.unexpectedError ?? null,
+    sqliteUnexpectedError: sqlite.unexpectedError ?? null,
     pgFailure: pg.failure,
     sqliteFailure: sqlite.failure,
     pgFinal: `${formatRow(pg.finalRows.r1)}|${formatRow(pg.finalRows.r2)}`,
@@ -1506,6 +1656,14 @@ oracleProperty<NumericHistory, null>({
             viaUpdateMany: true,
             op: "set",
             operand: 42,
+          },
+          {
+            kind: "opInt",
+            rowId: "r1",
+            nullable: false,
+            viaUpdateMany: false,
+            op: "increment",
+            operand: 5,
           },
           {
             kind: "opBigInt",
@@ -1626,6 +1784,16 @@ oracleProperty<NumericHistory, null>({
   },
   check: (history, observations) => {
     if (typeof history === "string") {
+      const unexpected = observations.find((o) =>
+        isObservedProductionError(o.value)
+      );
+      if (unexpected && isObservedProductionError(unexpected.value)) {
+        return violation(
+          history,
+          formatObservedProductionError(unexpected.value),
+          "exact result or atomic refusal with readable table"
+        );
+      }
       const count = history === "sqlite-upsert" ? 4 : 1;
       if (
         observations.length !== count ||
@@ -1649,6 +1817,20 @@ oracleProperty<NumericHistory, null>({
         "exact numeric writes"
       );
     }
+    if (out.pgUnexpectedError !== null) {
+      return violation(
+        "postgres",
+        `postgres ${formatObservedProductionError(out.pgUnexpectedError)}`,
+        "exact result or atomic refusal with readable table"
+      );
+    }
+    if (out.sqliteUnexpectedError !== null) {
+      return violation(
+        "sqlite",
+        `sqlite ${formatObservedProductionError(out.sqliteUnexpectedError)}`,
+        "exact result or atomic refusal with readable table"
+      );
+    }
     if (out.pgFailure !== null) {
       return violation(
         "postgres",
@@ -1666,6 +1848,30 @@ oracleProperty<NumericHistory, null>({
     return pass;
   },
   calibrations: [
+    {
+      name: "rejects unexpected production error instead of treating it as a valid refusal",
+      history: { fixed: "bug-b-sqlite-bigint-int-number-overflow-and-div0" },
+      law: "exact result or atomic refusal with readable table",
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result" &&
+          typeof o.value === "object" &&
+          o.value !== null
+            ? {
+                ...o,
+                value: {
+                  ...o.value,
+                  sqliteUnexpectedError: {
+                    kind: "unexpected-error",
+                    name: "QueryError",
+                    code: VibORMErrorCode.QUERY_FAILED,
+                    statementIndex: null,
+                  },
+                },
+              }
+            : o
+        ),
+    },
     {
       name: "rejects skipping the update on an existing row despite unchanged storage",
       history: { fixed: "sqlite-id-only-upsert-overflow" },
@@ -1753,17 +1959,19 @@ test("viborm.write.numeric-arithmetic-exactness: every command kind succeeds in 
 // a successful no-op and a wrong exception both violate the refusal law.
 async function rangeOutcome(
   write: () => PromiseLike<unknown>
-): Promise<string> {
+): Promise<string | ObservedProductionError> {
   try {
     await write();
     return "accepted";
   } catch (error) {
     if (
-      error instanceof QueryError &&
-      error.code === VibORMErrorCode.QUERY_OUT_OF_RANGE
+      hasErrorIdentity(error, {
+        name: "QueryError",
+        code: VibORMErrorCode.QUERY_OUT_OF_RANGE,
+      })
     )
       return "refused";
-    throw error;
+    return observeProductionError(error);
   }
 }
 
@@ -1780,7 +1988,7 @@ async function sqliteUpsertBoundaries() {
   await sqClient.numRow.update({ where, data: boundary });
   const seed = initialRows();
   const expected = { ...seed.r1, ...boundary };
-  const outcomes: string[] = [];
+  const outcomes: (string | ObservedProductionError)[] = [];
   for (const update of [
     { b: { increment: 1n } },
     { i: { increment: 1 } },
@@ -1825,7 +2033,13 @@ async function sqliteUpsertBoundaries() {
       storage[0].it === "integer" &&
       storage[0].nt === "real" &&
       storage[0].opt === "integer";
-    outcomes.push(unchanged ? result : "row or storage changed");
+    outcomes.push(
+      isObservedProductionError(result)
+        ? result
+        : unchanged
+          ? result
+          : "row or storage changed"
+    );
   }
   return outcomes;
 }
@@ -1858,7 +2072,13 @@ async function oidUpsertBoundary() {
     const reread = await oidClient.oidRow.findUnique({
       where: { id: "o1" },
     });
-    return [reread?.ref === 1 ? result : "OID changed"];
+    return [
+      isObservedProductionError(result)
+        ? result
+        : reread?.ref === 1
+          ? result
+          : "OID changed",
+    ];
   } finally {
     await oidClient.$disconnect();
     await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);

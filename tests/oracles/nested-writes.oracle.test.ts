@@ -7,7 +7,6 @@ import {
 import { PGliteDriver } from "@drivers/pglite";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import {
-  ForeignKeyError,
   NestedWriteError,
   NotFoundError,
   QueryEngineError,
@@ -35,6 +34,14 @@ import {
   adversarialBytes,
   adversarialDocument,
 } from "@tests/fixtures/adversarial-values";
+import {
+  formatObservedProductionError,
+  hasErrorIdentity,
+  isObservedProductionError,
+  type ObservedProductionError,
+  observeProductionError,
+  runObserved,
+} from "@tests/fixtures/oracle-error-observation";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import v from "@validation/primitives/v";
 import fc from "fast-check";
@@ -915,6 +922,7 @@ interface ExecResult {
   readonly finalSnapshot: DbSnapshot;
   readonly returnedMismatch: string | null;
   readonly failedMutationLeak: string | null;
+  readonly unexpectedError?: ObservedProductionError;
 }
 
 const dedup = (arr: readonly string[]): string[] => [...new Set(arr)];
@@ -1203,27 +1211,34 @@ async function runLiveHistory(
         returnedMismatch ??= `step ${i} (${cmd.kind}): returned=${JSON.stringify(returned)} reread=${JSON.stringify(reread)}`;
       }
     } catch (error) {
+      let isExpected = false;
       if (cmd.kind === "deletePerson") {
         const guarded = beforeSnap.guarded.some(
           (row) => row.ownerId === cmd.id
         );
-        if (
-          guarded
-            ? !(error instanceof ForeignKeyError)
-            : beforeSnap.persons.some((row) => row.id === cmd.id) ||
-              !(error instanceof NotFoundError)
-        )
-          throw error;
-      } else if (
-        !(
-          error instanceof ForeignKeyError ||
-          error instanceof UniqueConstraintError ||
-          error instanceof NotFoundError ||
-          (error instanceof NestedWriteError &&
-            error.code === VibORMErrorCode.NESTED_WRITE_FAILED)
-        )
-      )
-        throw error;
+        isExpected = guarded
+          ? hasErrorIdentity(error, { name: "ForeignKeyError" })
+          : !beforeSnap.persons.some((row) => row.id === cmd.id) &&
+            hasErrorIdentity(error, { name: "NotFoundError" });
+      } else {
+        isExpected =
+          hasErrorIdentity(error, { name: "ForeignKeyError" }) ||
+          hasErrorIdentity(error, { name: "UniqueConstraintError" }) ||
+          hasErrorIdentity(error, { name: "NotFoundError" }) ||
+          hasErrorIdentity(error, {
+            name: "NestedWriteError",
+            code: VibORMErrorCode.NESTED_WRITE_FAILED,
+          });
+      }
+      if (!isExpected) {
+        return {
+          outcomes,
+          finalSnapshot: await readDbSnapshot(client),
+          returnedMismatch,
+          failedMutationLeak,
+          unexpectedError: observeProductionError(error),
+        };
+      }
       outcomes.push(false);
       const afterSnap = await readDbSnapshot(client);
       if (JSON.stringify(beforeSnap) !== JSON.stringify(afterSnap)) {
@@ -1440,10 +1455,29 @@ const nwCommandArb: fc.Arbitrary<NwCommand> = fc.oneof(
   })
 );
 
-const nwHistoryArb: fc.Arbitrary<NwCommand[]> = fc.array(nwCommandArb, {
-  minLength: 1,
-  maxLength: 8,
-});
+const restrictDeletePairArb: fc.Arbitrary<NwCommand[]> = fc
+  .tuple(guardedIdArb, fc.constantFrom<string>("p|1", "p2"))
+  .map(([id, ownerId]) => [
+    { kind: "createGuarded" as const, id, ownerId },
+    { kind: "deletePerson" as const, id: ownerId },
+  ]);
+
+const nwHistoryArb: fc.Arbitrary<NwCommand[]> = fc.oneof(
+  {
+    weight: 4,
+    arbitrary: fc.array(nwCommandArb, { minLength: 1, maxLength: 8 }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(
+        fc.array(nwCommandArb, { minLength: 0, maxLength: 3 }),
+        restrictDeletePairArb,
+        fc.array(nwCommandArb, { minLength: 0, maxLength: 3 })
+      )
+      .map(([pre, pair, post]) => [...pre, ...pair, ...post].slice(0, 8)),
+  }
+);
 
 // =============================================================================
 // Property 1: Nested Writes Differential (PGlite === SQLite3 === JS Model)
@@ -1592,7 +1626,7 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
             title: "ChildOrg",
             parentOrgId: "o|1",
             kids: [],
-            connectTagIds: ["t|1"],
+            connectTagIds: ["t|1", "t2"],
             createNoteId: null,
           },
           {
@@ -1605,7 +1639,7 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
             kind: "updateOrgMembers",
             orgId: "o2",
             mode: "connect",
-            personIds: ["p|1"],
+            personIds: ["p|1", "p2"],
           },
           {
             kind: "deleteOrg",
@@ -1641,10 +1675,10 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
   },
   model: runModelHistory,
   driver: async (commands, observe) => {
-    try {
-      const { pgClient, sqClient } = await ensureNwEnv();
-      const pgRes = await runLiveHistory(pgClient, commands);
-      const sqRes = await runLiveHistory(sqClient, commands);
+    const { pgClient, sqClient } = await ensureNwEnv();
+    const pgRes = await runLiveHistory(pgClient, commands);
+    const sqRes = await runLiveHistory(sqClient, commands);
+    if (!(pgRes.unexpectedError || sqRes.unexpectedError)) {
       let modelSt = createInitialModelState();
       for (let i = 0; i < commands.length; i++) {
         const cmd = commands[i]!;
@@ -1693,26 +1727,11 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
           observe("reach", "restrictDeleteRefused");
         }
       }
-      observe("pglite", pgRes);
-      observe("sqlite3", sqRes);
-    } catch (error) {
-      observe(
-        "error",
-        error instanceof Error
-          ? `${error.name}: ${error.message}`
-          : String(error)
-      );
     }
+    observe("pglite", pgRes);
+    observe("sqlite3", sqRes);
   },
   check: (_commands, observations, expected) => {
-    const err = observations.find((o) => o.checkpoint === "error")?.value;
-    if (err !== undefined) {
-      return violation(
-        "error",
-        `nested-writes oracle failed unexpectedly: ${String(err)}`,
-        "nested writes match JS model without harness error"
-      );
-    }
     for (const dialect of ["pglite", "sqlite3"] as const) {
       const actual = observations.find((o) => o.checkpoint === dialect)
         ?.value as ExecResult | undefined;
@@ -1721,6 +1740,13 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
           dialect,
           `missing observation for ${dialect}`,
           `${dialect} matches pure nested-writes model`
+        );
+      }
+      if (actual.unexpectedError !== undefined) {
+        return violation(
+          dialect,
+          `${dialect} ${formatObservedProductionError(actual.unexpectedError)}`,
+          "nested writes match JS model without unexpected error"
         );
       }
       if (actual.returnedMismatch !== null) {
@@ -1748,6 +1774,30 @@ oracleProperty<NwCommand[], ModelHistoryResult>({
     return pass;
   },
   calibrations: [
+    {
+      name: "rejects unexpected production error during nested writes",
+      law: "nested writes match JS model without unexpected error",
+      history: {
+        fixed: "bug-a-compound-key-pipe-collision-update-and-delete",
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "pglite"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as ExecResult),
+                  unexpectedError: {
+                    kind: "unexpected-error",
+                    name: "QueryError",
+                    code: VibORMErrorCode.QUERY_FAILED,
+                    statementIndex: null,
+                  },
+                },
+              }
+            : o
+        ),
+    },
     {
       name: "rejects swapped target row on compound key update",
       law: "pglite matches pure nested-writes model",
@@ -2571,14 +2621,17 @@ oracleProperty<"sqlite" | "postgres", typeof invalidChild>({
     const before = await read();
     try {
       await db.kid.update({ where, data: { v: 1.5 } });
+      observe("refusal", "unexpected success");
     } catch (error) {
       if (
         !(
           error instanceof ValidationError &&
           error.code === VibORMErrorCode.VALIDATION_FAILED
         )
-      )
-        throw error;
+      ) {
+        observe("refusal", observeProductionError(error));
+        return;
+      }
       observe("refusal", {
         operation: error.operation,
         model: error.meta.model,
@@ -2587,14 +2640,21 @@ oracleProperty<"sqlite" | "postgres", typeof invalidChild>({
       });
     }
   },
-  check: (_, trace, expected) =>
-    differs(
-      "refusal",
-      "invalid update attribution",
-      trace[0]?.value,
-      expected
-    ) ?? pass,
+  check: (_, trace, expected) => {
+    const actual = trace[0]?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "refusal",
+        formatObservedProductionError(actual),
+        "invalid update attribution"
+      );
+    }
+    return (
+      differs("refusal", "invalid update attribution", actual, expected) ?? pass
+    );
+  },
   reached: (_, trace) =>
+    isObservedProductionError(trace[0]?.value) ||
     differs(
       "refusal",
       "invalid update attribution",
@@ -2610,6 +2670,21 @@ oracleProperty<"sqlite" | "postgres", typeof invalidChild>({
       history: { enumerated: "sqlite" },
       corrupt: (trace) =>
         trace.map((o) => ({ ...o, value: { ...invalidChild, paths: [] } })),
+    },
+    {
+      name: "rejects unexpected production error on invalid child update",
+      law: "invalid update attribution",
+      history: { enumerated: "sqlite" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            kind: "unexpected-error",
+            name: "QueryError",
+            code: VibORMErrorCode.QUERY_FAILED,
+            statementIndex: null,
+          },
+        })),
     },
   ],
 });
@@ -2782,12 +2857,12 @@ async function linkMoves(base: NwClient) {
   } catch (error) {
     if (missingKid(error)) return { wrongRefusal: "missing child" };
     if (
-      !(
-        error instanceof NestedWriteError &&
-        error.code === VibORMErrorCode.NESTED_WRITE_FAILED
-      )
+      !hasErrorIdentity(error, {
+        name: "NestedWriteError",
+        code: VibORMErrorCode.NESTED_WRITE_FAILED,
+      })
     )
-      throw error;
+      return observeProductionError(error);
     refused = true;
   }
   const afterRefusal = await rows();
@@ -2795,7 +2870,7 @@ async function linkMoves(base: NwClient) {
     await connect(true);
   } catch (error) {
     if (missingKid(error)) return { failedParentLink: "missing child" };
-    throw error;
+    return observeProductionError(error);
   }
   const fromParent = await rows();
   let childLinked = false;
@@ -2809,12 +2884,12 @@ async function linkMoves(base: NwClient) {
   } catch (error) {
     if (missingKid(error)) return { failedChildLink: "missing child" };
     if (
-      !(
-        error instanceof NestedWriteError &&
-        error.code === VibORMErrorCode.NESTED_WRITE_FAILED
-      )
+      !hasErrorIdentity(error, {
+        name: "NestedWriteError",
+        code: VibORMErrorCode.NESTED_WRITE_FAILED,
+      })
     )
-      throw error;
+      return observeProductionError(error);
   }
   return {
     refused,
@@ -2860,14 +2935,22 @@ oracleProperty<"sqlite" | "postgres", typeof expectedLinks>({
       await linkMoves(dialect === "sqlite" ? sqClient : pgClient)
     );
   },
-  check: (_, trace, expected) =>
-    differs(
-      "links",
-      "only authorized foreign keys move",
-      trace[0]?.value,
-      expected
-    ) ?? pass,
+  check: (_, trace, expected) => {
+    const actual = trace[0]?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "links",
+        formatObservedProductionError(actual),
+        "only authorized foreign keys move"
+      );
+    }
+    return (
+      differs("links", "only authorized foreign keys move", actual, expected) ??
+      pass
+    );
+  },
   reached: (_, trace) =>
+    isObservedProductionError(trace[0]?.value) ||
     differs(
       "links",
       "only authorized foreign keys move",
@@ -2885,6 +2968,21 @@ oracleProperty<"sqlite" | "postgres", typeof expectedLinks>({
         trace.map((o) => ({
           ...o,
           value: { ...expectedLinks, afterRefusal: expectedLinks.fromParent },
+        })),
+    },
+    {
+      name: "rejects unexpected production error on key-holder check",
+      law: "only authorized foreign keys move",
+      history: { enumerated: "sqlite" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            kind: "unexpected-error",
+            name: "QueryError",
+            code: VibORMErrorCode.QUERY_FAILED,
+            statementIndex: null,
+          },
         })),
     },
   ],
@@ -3000,21 +3098,27 @@ async function connectIdentities(dialect: IdentityDialect) {
         blobs: (await client.blob.findMany(bySlot)).map((r) => r.slot),
       };
     };
-    await client.parent.create({
-      data: {
-        id: "p",
-        docs: { connect: docSelectors },
-        blobs: { connect: blobSelectors },
-      },
-    });
+    const created = await runObserved(() =>
+      client.parent.create({
+        data: {
+          id: "p",
+          docs: { connect: docSelectors },
+          blobs: { connect: blobSelectors },
+        },
+      })
+    );
+    if (!created.ok) return created.error;
     const connected = await read();
-    await client.parent.update({
-      where: { id: "p" },
-      data: {
-        docs: { set: docSelectors.slice(-1) },
-        blobs: { set: blobSelectors.slice(-1) },
-      },
-    });
+    const updated = await runObserved(() =>
+      client.parent.update({
+        where: { id: "p" },
+        data: {
+          docs: { set: docSelectors.slice(-1) },
+          blobs: { set: blobSelectors.slice(-1) },
+        },
+      })
+    );
+    if (!updated.ok) return updated.error;
     return { connected, retained: await read() };
   } finally {
     await client.$disconnect();
@@ -3022,7 +3126,7 @@ async function connectIdentities(dialect: IdentityDialect) {
   }
 }
 
-oracleProperty<IdentityDialect, Awaited<ReturnType<typeof connectIdentities>>>({
+oracleProperty<IdentityDialect, unknown>({
   id: "viborm.write.composite-key-membership",
   law: {
     statement:
@@ -3055,11 +3159,22 @@ oracleProperty<IdentityDialect, Awaited<ReturnType<typeof connectIdentities>>>({
   driver: async (dialect, observe) => {
     observe("links", await connectIdentities(dialect));
   },
-  check: (_, trace, expected) =>
-    differs("links", "exact composite membership", trace[0]?.value, expected) ??
-    pass,
+  check: (_, trace, expected) => {
+    const actual = trace[0]?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "links",
+        formatObservedProductionError(actual),
+        "exact composite membership"
+      );
+    }
+    return (
+      differs("links", "exact composite membership", actual, expected) ?? pass
+    );
+  },
   reached: (dialect, trace) =>
-    trace[0]?.checkpoint === "links"
+    trace[0]?.checkpoint === "links" &&
+    !isObservedProductionError(trace[0]?.value)
       ? [dialect === "postgres" ? "pgKeys" : "sqliteTextKeys"]
       : [],
   calibrations: [
@@ -3091,6 +3206,21 @@ oracleProperty<IdentityDialect, Awaited<ReturnType<typeof connectIdentities>>>({
             },
           };
         }),
+    },
+    {
+      name: "rejects unexpected production error on composite-key connect/set",
+      law: "exact composite membership",
+      history: { enumerated: "sqlite" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            kind: "unexpected-error",
+            name: "NestedWriteError",
+            code: VibORMErrorCode.RECORD_NOT_FOUND,
+            statementIndex: null,
+          },
+        })),
     },
   ],
 });

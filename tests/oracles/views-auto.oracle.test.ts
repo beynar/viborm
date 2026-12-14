@@ -21,6 +21,13 @@ import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import {
+  formatObservedProductionError,
+  isObservedProductionError,
+  type ObservedProductionError,
+  observeProductionError,
+  runObserved,
+} from "@tests/fixtures/oracle-error-observation";
+import {
   closeTestPGlite,
   openTestPGlite,
 } from "@tests/fixtures/pglite-lifecycle";
@@ -244,13 +251,16 @@ function definitionSchema(
   }
 }
 
-async function viewOperation(kind: "write" | "keylessUnique") {
+async function viewOperation(
+  kind: "write" | "keylessUnique"
+): Promise<string | ObservedProductionError> {
   const driver = new SQLite3Driver();
   try {
     const source = s.model({ id: s.int().id(), title: s.string() });
     const report = s.view(() => source, { select: { title: true } });
     const client = createClient({ schema: { source, report }, driver });
-    await push(client);
+    const pushed = await runObserved(() => push(client));
+    if (!pushed.ok) return pushed.error;
     await client.source.create({ data: { id: 1, title: "alpha" } });
     let sends = 0;
     let checkingRefusal = false;
@@ -270,7 +280,9 @@ async function viewOperation(kind: "write" | "keylessUnique") {
         )
       )
     );
-    const rows = await db.report.findMany();
+    const readControl = await runObserved(() => db.report.findMany());
+    if (!readControl.ok) return readControl.error;
+    const rows = readControl.value;
     if (sends === 0 || rows.length !== 1 || rows[0]?.title !== "alpha")
       return "failed control";
     sends = 0;
@@ -293,7 +305,7 @@ async function viewOperation(kind: "write" | "keylessUnique") {
         error.meta.model !== "report" ||
         error.meta.operation !== operation
       )
-        throw error;
+        return observeProductionError(error);
       return sends === 0 ? "refused" : "sent";
     }
   } finally {
@@ -351,8 +363,10 @@ oracleProperty<ViewDefinitionCase, string>({
         !(error instanceof UnsupportedOperationError) ||
         error.code !== VibORMErrorCode.UNSUPPORTED_OPERATION ||
         error.meta.model !== "report"
-      )
-        throw error;
+      ) {
+        observe("definition", observeProductionError(error));
+        return;
+      }
       observe("definition", "refused");
     }
   },
@@ -360,18 +374,41 @@ oracleProperty<ViewDefinitionCase, string>({
     trace.some(
       (o) =>
         o.checkpoint === "definition" &&
+        !isObservedProductionError(o.value) &&
         o.value === (kind === "ordinaryWindow" ? "planned" : "refused")
     )
       ? [kind]
       : [],
-  check: (_kind, trace, expected) =>
-    differs(
-      "definition",
-      "view definition admission",
-      trace.find((o) => o.checkpoint === "definition")?.value,
-      expected
-    ) ?? pass,
+  check: (_kind, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "definition")?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "definition",
+        formatObservedProductionError(actual),
+        "view definition admission"
+      );
+    }
+    return (
+      differs("definition", "view definition admission", actual, expected) ??
+      pass
+    );
+  },
   calibrations: [
+    {
+      name: "rejects unexpected error during view definition admission",
+      law: "view definition admission",
+      history: { enumerated: "write" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            kind: "unexpected-error",
+            name: "MigrationError",
+            code: VibORMErrorCode.MIGRATION_DRIFT,
+            statementIndex: null,
+          },
+        })),
+    },
     {
       name: "rejects a write refused after dispatch",
       law: "view definition admission",

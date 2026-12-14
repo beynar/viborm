@@ -14,6 +14,13 @@ import { pushV1 as push } from "@migrations/push-v1";
 import type { ResolveCallback } from "@migrations/types";
 import { s } from "@schema";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
+import {
+  formatObservedProductionError,
+  hasErrorIdentity,
+  isObservedProductionError,
+  observeProductionError,
+  runObserved,
+} from "@tests/fixtures/oracle-error-observation";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import v from "@validation/primitives/v";
 import fc from "fast-check";
@@ -119,30 +126,45 @@ async function migratedSearch(
   const after = createClient({ schema: { article: article(true) }, driver });
   const resolve: ResolveCallback = (decision) =>
     decision.type === "ambiguous" ? decision.rename() : undefined;
-  const plan = await push(after, { dryRun: true, resolve });
-  const change = await push(
-    after,
-    plan.consent ? { consent: plan.consent } : { resolve }
-  );
-  const matches = async (term: string) =>
-    (
-      await after.article.findMany({
-        where: { body: { search: term } },
-        select: { id: true },
-        orderBy: { id: "asc" },
+  const judged = await runObserved(async () => {
+    const plan = await push(after, { dryRun: true, resolve });
+    const change = await push(
+      after,
+      plan.consent ? { consent: plan.consent } : { resolve }
+    );
+    const matches = async (term: string) =>
+      (
+        await after.article.findMany({
+          where: { body: { search: term } },
+          select: { id: true },
+          orderBy: { id: "asc" },
+        })
+      ).map((row) => row.id);
+    const preserved = await matches("alpha");
+    await after.article.update({ where: { id: 1 }, data: { body: "beta" } });
+    await after.article.create({ data: { body: "alpha", priority: 2 } });
+    const preview = await push(after, { dryRun: true });
+    return {
+      migration: change.outcome,
+      preserved,
+      alpha: await matches("alpha"),
+      beta: await matches("beta"),
+      drift: preview.operations.length,
+    };
+  });
+  if (!judged.ok) {
+    if (
+      kind === "postgresRename" &&
+      hasErrorIdentity(judged.raw, {
+        name: "MigrationError",
+        code: VibORMErrorCode.MIGRATION_DRIFT,
       })
-    ).map((row) => row.id);
-  const preserved = await matches("alpha");
-  await after.article.update({ where: { id: 1 }, data: { body: "beta" } });
-  await after.article.create({ data: { body: "alpha", priority: 2 } });
-  const preview = await push(after, { dryRun: true });
-  return {
-    migration: change.outcome,
-    preserved,
-    alpha: await matches("alpha"),
-    beta: await matches("beta"),
-    drift: preview.operations.length,
-  };
+    ) {
+      return { migration: "drift", code: VibORMErrorCode.MIGRATION_DRIFT };
+    }
+    return judged.error;
+  }
+  return judged.value;
 }
 
 oracleProperty<SearchMigration, unknown>({
@@ -188,17 +210,6 @@ oracleProperty<SearchMigration, unknown>({
             new PGliteDriver({ client: pg, namespace: ns })
           )
         );
-      } catch (error) {
-        // A live fingerprint disagreement is an observable failure to converge.
-        // Infrastructure and unclassified driver exceptions must still surface.
-        if (
-          !(
-            error instanceof MigrationError &&
-            error.code === VibORMErrorCode.MIGRATION_DRIFT
-          )
-        )
-          throw error;
-        observe("result", { migration: "drift", code: error.code });
       } finally {
         await pg.exec(`DROP SCHEMA "${ns}" CASCADE`);
       }
@@ -222,8 +233,10 @@ oracleProperty<SearchMigration, unknown>({
         if (
           !(error instanceof MigrationError) ||
           error.code !== VibORMErrorCode.INVALID_INPUT
-        )
-          throw error;
+        ) {
+          observe("result", observeProductionError(error));
+          return;
+        }
         observe("result", { field: error.meta.field, code: error.code });
       }
     } finally {
@@ -234,6 +247,7 @@ oracleProperty<SearchMigration, unknown>({
     trace.some(
       (o) =>
         o.checkpoint === "result" &&
+        !isObservedProductionError(o.value) &&
         typeof o.value === "object" &&
         o.value !== null &&
         (kind === "selfReference"
@@ -242,14 +256,39 @@ oracleProperty<SearchMigration, unknown>({
     )
       ? [kind]
       : [],
-  check: (_kind, trace, expected) =>
-    differs(
-      "result",
-      "search migration continuity",
-      trace.find((o) => o.checkpoint === "result")?.value,
-      expected
-    ) ?? pass,
+  check: (_kind, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "result",
+        formatObservedProductionError(actual),
+        "search migration continuity"
+      );
+    }
+    return (
+      differs("result", "search migration continuity", actual, expected) ?? pass
+    );
+  },
   calibrations: [
+    {
+      name: "rejects unexpected migration error during search continuity",
+      law: "search migration continuity",
+      history: { enumerated: "sqliteRebuild" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  kind: "unexpected-error",
+                  name: "MigrationError",
+                  code: VibORMErrorCode.MIGRATION_FAILED,
+                  statementIndex: null,
+                },
+              }
+            : o
+        ),
+    },
     {
       name: "rejects stale pre-update hits after rebuilding the table",
       law: "search migration continuity",
@@ -1059,7 +1098,13 @@ const rrfRowArb: fc.Arbitrary<RrfSeedRow> = fc.record({
   fileId: fc.constantFrom("f1", "f2", "f3", "f4"),
   content: fc.constantFrom("alpha budget", "beta", "gamma", "delta"),
   priority: fc.integer({ min: 1, max: 100 }),
-  embedding: fc.tuple(coordArb, coordArb, coordArb),
+  embedding: fc.oneof(
+    { weight: 4, arbitrary: fc.tuple(coordArb, coordArb, coordArb) },
+    {
+      weight: 1,
+      arbitrary: fc.tuple(fc.constant(0), fc.constant(0), fc.constant(0)),
+    }
+  ),
 });
 
 const rrfScenarioArb: fc.Arbitrary<RrfScenario> = fc.record({

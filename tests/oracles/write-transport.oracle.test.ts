@@ -35,6 +35,14 @@ import { type Sql, sql } from "@sql";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import { BatchOnlyPGliteDriver } from "@tests/fixtures/drivers/pglite";
 import {
+  formatObservedProductionError,
+  hasErrorIdentity,
+  isObservedProductionError,
+  type ObservedProductionError,
+  observeProductionError,
+  runObserved,
+} from "@tests/fixtures/oracle-error-observation";
+import {
   missingCombinations,
   type Witness,
 } from "@tests/fixtures/oracle-matrix";
@@ -594,7 +602,10 @@ const transportCmdArb: fc.Arbitrary<TransportCmd> = fc.oneof(
   }),
   fc.record({
     kind: fc.constant("deleteAuthor" as const),
-    id: authorIdArb,
+    id: fc.oneof(
+      { weight: 2, arbitrary: fc.constant("a1") },
+      { weight: 3, arbitrary: authorIdArb }
+    ),
   }),
   fc.record({
     kind: fc.constant("createGuard" as const),
@@ -613,10 +624,51 @@ const transportCmdArb: fc.Arbitrary<TransportCmd> = fc.oneof(
   })
 );
 
-const transportHistoryArb = fc.array(transportCmdArb, {
-  minLength: 1,
-  maxLength: 10,
-});
+const transportCoverageTripletArb: fc.Arbitrary<readonly TransportCmd[]> = fc
+  .tuple(
+    fc.constantFrom("a3", "a4", "a5"),
+    fc.constantFrom("a3@ex.test", "a4@ex.test", "a5@ex.test"),
+    fc.constantFrom("p5", "p6"),
+    nameArb
+  )
+  .map(([authorId, email, postId, name]) => [
+    { kind: "deleteAuthor" as const, id: "a2" },
+    {
+      kind: "upsertAuthorNested" as const,
+      id: "a1",
+      email: "a1@ex.test",
+      name,
+      postId: "p1",
+    },
+    {
+      kind: "arrayBatchCreateUpdatePost" as const,
+      authorId,
+      email,
+      postId,
+    },
+  ]);
+
+const transportHistoryArb: fc.Arbitrary<readonly TransportCmd[]> = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.array(transportCmdArb, {
+      minLength: 1,
+      maxLength: 10,
+    }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(
+        fc.array(transportCmdArb, { minLength: 0, maxLength: 3 }),
+        transportCoverageTripletArb,
+        fc.array(transportCmdArb, { minLength: 0, maxLength: 4 })
+      )
+      .map(([pre, triplet, post]) =>
+        [...pre, ...triplet, ...post].slice(0, 10)
+      ),
+  }
+);
 
 interface StepOutcome {
   readonly ok: boolean;
@@ -658,24 +710,30 @@ async function resetAndSeedTxClient(client: TxClient): Promise<void> {
       { id: "t3", label: "tag-3" },
     ],
   });
-  await client.author.create({
-    data: {
-      id: "a1",
-      email: "a1@ex.test",
-      name: "Alice",
-      posts: { create: [{ id: "p1", title: "post-p1" }] },
-      tags: { connect: [{ id: "t1" }] },
-    },
-  });
-  await client.author.create({
-    data: {
-      id: "a2",
-      email: "a2@ex.test",
-      name: "Bob",
-      posts: { create: [{ id: "p2", title: "post-p2" }] },
-      tags: { connect: [{ id: "t2" }] },
-    },
-  });
+  const seedA1 = await runObserved(() =>
+    client.author.create({
+      data: {
+        id: "a1",
+        email: "a1@ex.test",
+        name: "Alice",
+        posts: { create: [{ id: "p1", title: "post-p1" }] },
+        tags: { connect: [{ id: "t1" }] },
+      },
+    })
+  );
+  if (!seedA1.ok) throw new UnexpectedStepRefusal(seedA1.error);
+  const seedA2 = await runObserved(() =>
+    client.author.create({
+      data: {
+        id: "a2",
+        email: "a2@ex.test",
+        name: "Bob",
+        posts: { create: [{ id: "p2", title: "post-p2" }] },
+        tags: { connect: [{ id: "t2" }] },
+      },
+    })
+  );
+  if (!seedA2.ok) throw new UnexpectedStepRefusal(seedA2.error);
   await client.guard.create({
     data: { id: "g1", authorId: "a2" },
   });
@@ -718,7 +776,17 @@ async function readTxSnapshot(client: TxClient): Promise<TransportSnapshot> {
   };
 }
 
-class UnexpectedStepRefusal extends Error {}
+class UnexpectedStepRefusal extends Error {
+  readonly observed: ObservedProductionError;
+
+  constructor(observed: ObservedProductionError, cause?: unknown) {
+    super(
+      formatObservedProductionError(observed),
+      cause ? { cause } : undefined
+    );
+    this.observed = observed;
+  }
+}
 
 function classifyError(
   err: unknown,
@@ -739,7 +807,7 @@ function classifyError(
         err.code === VibORMErrorCode.NESTED_WRITE_FAILED)
     )
   ) {
-    throw new UnexpectedStepRefusal(String(err), { cause: err });
+    throw new UnexpectedStepRefusal(observeProductionError(err), err);
   }
   // An unattributed assertion may retain the outer execution context.
   // An array naming one of its members instead would imply a false owner.
@@ -1179,12 +1247,22 @@ oracleProperty<readonly TransportCmd[], null>({
             id: "a1",
             name: "Bob",
             createPostId: null,
-            updatePostId: null,
+            updatePostId: "p1",
             deletePostId: null,
             tagMode: "set",
             tagIds: ["t2"],
           },
-          ...base.slice(0, 8),
+          {
+            kind: "updateAuthorNested",
+            id: "a1",
+            name: "Alice",
+            createPostId: null,
+            updatePostId: null,
+            deletePostId: "p1",
+            tagMode: "disconnect",
+            tagIds: ["t2"],
+          },
+          ...base.slice(0, 7),
         ],
       },
     ],
@@ -1236,15 +1314,18 @@ oracleProperty<readonly TransportCmd[], null>({
       observe("traces", out);
     } catch (err) {
       if (!(err instanceof UnexpectedStepRefusal)) throw err;
-      observe("error", err.message);
+      observe("error", err.observed);
     }
   },
   check: (commands, observations) => {
     const errObs = observations.find((o) => o.checkpoint === "error");
     if (errObs !== undefined) {
+      const detail = isObservedProductionError(errObs.value)
+        ? formatObservedProductionError(errObs.value)
+        : String(errObs.value);
       return violation(
         "traces.runtime",
-        `unexpected transport error: ${String(errObs.value)}`,
+        `unexpected transport error: ${detail}`,
         "transport only returns declared refusals"
       );
     }
@@ -1348,6 +1429,23 @@ oracleProperty<readonly TransportCmd[], null>({
   },
   calibrations: [
     {
+      name: "rejects unexpected transport production error",
+      law: "transport only returns declared refusals",
+      history: { fixed: "rollback-after-missing-post" },
+      corrupt: (trace) => [
+        ...trace,
+        {
+          checkpoint: "error",
+          value: {
+            kind: "unexpected-error",
+            name: "NestedWriteError",
+            code: VibORMErrorCode.RECORD_NOT_FOUND,
+            statementIndex: null,
+          },
+        },
+      ],
+    },
+    {
       name: "rejects identical partial commits across every transport",
       law: "rejected array leaves every table unchanged",
       history: { fixed: "rollback-after-missing-post" },
@@ -1434,7 +1532,10 @@ const budgetScenarioArb: fc.Arbitrary<BudgetScenario> = fc.record({
   deleteMaxScore: fc.integer({ min: 0, max: 40 }),
   lookupIds: fc.array(budgetItemIdArb, { minLength: 1, maxLength: 12 }),
   nestedEntryCount: fc.integer({ min: 0, max: 10 }),
-  pureChunkItemCount: fc.integer({ min: 0, max: 45 }),
+  pureChunkItemCount: fc.oneof(
+    { weight: 5, arbitrary: fc.integer({ min: 1, max: 45 }) },
+    { weight: 1, arbitrary: fc.constant(0) }
+  ),
   pureBindsPerItem: fc.integer({ min: 1, max: 5 }),
 });
 
@@ -2111,7 +2212,10 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
             data: { id: "a1", email: "a1@test.dev", name: "Alice" },
           });
         } catch (error) {
-          if (!isTransportFault(error, "TX001")) throw error;
+          if (!isTransportFault(error, "TX001")) {
+            observe("error", observeProductionError(error));
+            return;
+          }
           rejected = true;
         } finally {
           looseDriver.disarm();
@@ -2130,7 +2234,10 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
             },
           });
         } catch (error) {
-          if (!isTransportFault(error, "TX002")) throw error;
+          if (!isTransportFault(error, "TX002")) {
+            observe("error", observeProductionError(error));
+            return;
+          }
           txRejected = true;
         } finally {
           txDriver.disarm();
@@ -2157,7 +2264,10 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
             data: { id: "a1", email: "a1@test.dev", name: "Dup" },
           });
         } catch (error) {
-          if (!(error instanceof UniqueConstraintError)) throw error;
+          if (!hasErrorIdentity(error, { name: "UniqueConstraintError" })) {
+            observe("error", observeProductionError(error));
+            return;
+          }
           rejected = true;
         }
         observe("result", {
@@ -2183,7 +2293,10 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
           },
         });
       } catch (err) {
-        if (!isTransportFault(err, "TX003")) throw err;
+        if (!isTransportFault(err, "TX003")) {
+          observe("error", observeProductionError(err));
+          return;
+        }
         caught = err;
       } finally {
         looseDriver.disarm();
@@ -2204,8 +2317,6 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
         hasCommittedProgress: hasCommittedRecordSeriesProgress(caught),
         mayHaveCommittedSegment: progress?.mayHaveCommittedSegment === true,
       } satisfies LooseCertaintyOutcome);
-    } catch (err) {
-      observe("error", err instanceof Error ? err.message : String(err));
     } finally {
       await looseBase.$disconnect();
       await txBase.$disconnect();
@@ -2214,9 +2325,12 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
   check: (_kind, observations, expected) => {
     const err = observations.find((o) => o.checkpoint === "error")?.value;
     if (err !== undefined) {
+      const detail = isObservedProductionError(err)
+        ? formatObservedProductionError(err)
+        : String(err);
       return violation(
         "error",
-        `loose certainty oracle threw: ${String(err)}`,
+        `loose certainty oracle threw: ${detail}`,
         "loose transport only returns expected faults"
       );
     }
@@ -2261,6 +2375,25 @@ oracleProperty<LooseCertaintyCase, LooseCertaintyOutcome>({
     return [];
   },
   calibrations: [
+    {
+      name: "rejects unexpected production error on loose transport",
+      law: "loose transport only returns expected faults",
+      history: {
+        enumerated: "loose-single-statement-error-signals-may-have-committed",
+      },
+      corrupt: (trace) => [
+        ...trace,
+        {
+          checkpoint: "error",
+          value: {
+            kind: "unexpected-error",
+            name: "QueryError",
+            code: VibORMErrorCode.QUERY_FAILED,
+            statementIndex: null,
+          },
+        },
+      ],
+    },
     {
       name: "rejects replay after a one-shot failure",
       law: "loose transport certainty and progress contract",
@@ -2385,8 +2518,10 @@ oracleProperty<Refusal, unknown>({
             error instanceof UniqueConstraintError &&
             error.code === VibORMErrorCode.UNIQUE_CONSTRAINT
           )
-        )
-          throw error;
+        ) {
+          observe("conflict", observeProductionError(error));
+          return;
+        }
         observe("conflict", {
           attempts: driver.inserts,
           table: error.meta.table,
@@ -2398,14 +2533,22 @@ oracleProperty<Refusal, unknown>({
       await client.$disconnect();
     }
   },
-  check: (_, trace, expected) =>
-    differs(
-      "conflict",
-      "only the selected key retries",
-      trace[0]?.value,
-      expected
-    ) ?? pass,
+  check: (_, trace, expected) => {
+    const actual = trace[0]?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "conflict",
+        formatObservedProductionError(actual),
+        "only the selected key retries"
+      );
+    }
+    return (
+      differs("conflict", "only the selected key retries", actual, expected) ??
+      pass
+    );
+  },
   reached: (shape, trace, expected) =>
+    isObservedProductionError(trace[0]?.value) ||
     differs(
       "conflict",
       "only the selected key retries",
@@ -2423,6 +2566,21 @@ oracleProperty<Refusal, unknown>({
         trace.map((o) => ({
           ...o,
           value: { attempts: 2, table: "tag", columns: ["id"], inserted: null },
+        })),
+    },
+    {
+      name: "rejects unexpected production error on conflict",
+      law: "only the selected key retries",
+      history: { enumerated: "selected" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            kind: "unexpected-error",
+            name: "TypeError",
+            code: null,
+            statementIndex: null,
+          },
         })),
     },
   ],
@@ -2492,26 +2650,28 @@ oracleProperty<SeriesCase, unknown>({
       });
       // The generated key can be carried between the two statements of
       // an atomic SQLite batch. Losing that plan is a typed array refusal.
-      const returned =
+      const executed = await runObserved(() =>
         shape === "dependent"
-          ? await client.$transaction([create]).then(
-              ([rows]) => rows,
-              (error: unknown) => {
-                if (
-                  !(
-                    error instanceof TransactionError &&
-                    error.code === VibORMErrorCode.TRANSACTION_FAILED &&
-                    error.meta.method === "$transaction([...])" &&
-                    error.message.includes(
-                      "cannot batch atomically without transactions"
-                    )
-                  )
-                )
-                  throw error;
-                return "unbatchable";
-              }
-            )
-          : await create;
+          ? client.$transaction([create]).then(([rows]) => rows)
+          : create
+      );
+      let returned: unknown;
+      if (executed.ok) {
+        returned = executed.value;
+      } else if (
+        shape === "dependent" &&
+        executed.raw instanceof TransactionError &&
+        executed.raw.code === VibORMErrorCode.TRANSACTION_FAILED &&
+        executed.raw.meta.method === "$transaction([...])" &&
+        executed.raw.message.includes(
+          "cannot batch atomically without transactions"
+        )
+      ) {
+        returned = "unbatchable";
+      } else {
+        observe("series", executed.error);
+        return;
+      }
       const links = await client.seriesNode.findMany({
         where: { id: { gt: 1 } },
         orderBy: { id: "asc" },
@@ -2522,14 +2682,26 @@ oracleProperty<SeriesCase, unknown>({
       await client.$disconnect();
     }
   },
-  check: (_, trace, expected) =>
-    differs(
-      "series",
-      "generated keys feed later members",
-      trace[0]?.value,
-      expected
-    ) ?? pass,
+  check: (_, trace, expected) => {
+    const actual = trace[0]?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "series",
+        formatObservedProductionError(actual),
+        "generated keys feed later members"
+      );
+    }
+    return (
+      differs(
+        "series",
+        "generated keys feed later members",
+        actual,
+        expected
+      ) ?? pass
+    );
+  },
   reached: (shape, trace, expected) =>
+    isObservedProductionError(trace[0]?.value) ||
     differs(
       "series",
       "generated keys feed later members",
@@ -2552,6 +2724,21 @@ oracleProperty<SeriesCase, unknown>({
               { code: "z", parentId: 1 },
               { code: "a", parentId: 1 },
             ],
+          },
+        })),
+    },
+    {
+      name: "rejects unexpected production error during series createMany",
+      law: "generated keys feed later members",
+      history: { enumerated: "split" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            kind: "unexpected-error",
+            name: "QueryError",
+            code: VibORMErrorCode.QUERY_FAILED,
+            statementIndex: null,
           },
         })),
     },
@@ -2606,8 +2793,10 @@ oracleProperty<Capacity, unknown>({
             error.code === VibORMErrorCode.UNSUPPORTED_OPERATION &&
             error.message.includes("statement needs 2 bind params")
           )
-        )
-          throw error;
+        ) {
+          observe("insert", observeProductionError(error));
+          return;
+        }
         refused = true;
       }
       const { rows } = await driver._executeRaw("SELECT id, label FROM entry");
@@ -2616,13 +2805,17 @@ oracleProperty<Capacity, unknown>({
       await driver.disconnect();
     }
   },
-  check: (_kind, trace, expected) =>
-    differs(
-      "insert",
-      "statement capacity",
-      trace.find((o) => o.checkpoint === "insert")?.value,
-      expected
-    ) ?? pass,
+  check: (_kind, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "insert")?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "insert",
+        formatObservedProductionError(actual),
+        "statement capacity"
+      );
+    }
+    return differs("insert", "statement capacity", actual, expected) ?? pass;
+  },
   calibrations: [
     {
       name: "refusal after a provider send is too late",
@@ -2632,6 +2825,21 @@ oracleProperty<Capacity, unknown>({
         trace.map((o) => ({
           ...o,
           value: { refused: true, sends: 1, rows: [] },
+        })),
+    },
+    {
+      name: "rejects unexpected production error on statement capacity check",
+      law: "statement capacity",
+      history: { enumerated: "exact" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            kind: "unexpected-error",
+            name: "QueryError",
+            code: VibORMErrorCode.QUERY_FAILED,
+            statementIndex: null,
+          },
         })),
     },
   ],
