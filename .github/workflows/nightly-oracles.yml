@@ -59,6 +59,7 @@ jobs:
         oracle:
           - cache-tx-consistency
           - extensions-composed
+          - migrations-operators
           - migrations-pull-roundtrip
           - migrations-stateful
           - nested-writes
