@@ -11,6 +11,11 @@ import { ordering, orderingKey } from "@src/ordering";
 import { permissions } from "@src/permissions";
 import { softDelete } from "@src/soft-delete";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
+import {
+  formatObservedProductionError,
+  isObservedProductionError,
+  observeProductionError,
+} from "@tests/fixtures/oracle-error-observation";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
 import v from "@validation/primitives/v";
 import fc from "fast-check";
@@ -179,6 +184,7 @@ let rtSqliteDriver: SQLite3Driver;
 let rtPgTightDriver: PGliteDriver;
 let rtSqliteTightDriver: SQLite3Driver;
 let explainPgDriver: PGliteDriver;
+let explainSqliteDriver: SQLite3Driver;
 
 const TIGHT_BIND_BUDGET = 24;
 const COMMENT_BINDS_PER_ROW = 4;
@@ -383,10 +389,35 @@ beforeAll(async () => {
 
   await explainClient.task.createMany({ data: seedRows });
   await pgliteInstance.exec('ANALYZE "perf_explain"."task";');
+
+  explainSqliteDriver = new SQLite3Driver();
+  const explainSqClient = createClient({
+    schema: perfSchema,
+    driver: explainSqliteDriver,
+  });
+  await push(explainSqClient);
+  await explainSqClient.org.createMany({
+    data: EXPLAIN_TENANTS.map((tenantId, idx) => ({
+      id: `exp-org-${idx}`,
+      tenantId,
+      name: `Org ${idx}`,
+    })),
+  });
+  await explainSqClient.project.createMany({
+    data: EXPLAIN_PROJECTS.map((id, idx) => ({
+      id,
+      orgId: `exp-org-${idx % EXPLAIN_TENANTS.length}`,
+      tenantId: EXPLAIN_TENANTS[idx % EXPLAIN_TENANTS.length]!,
+      name: `Project ${idx}`,
+    })),
+  });
+  await explainSqClient.task.createMany({ data: seedRows });
+  await explainSqliteDriver._executeRaw("ANALYZE;");
 }, 60_000);
 
 afterAll(async () => {
   await rtSqliteDriver?.disconnect();
+  await explainSqliteDriver?.disconnect();
 });
 
 async function resetRoundtripTables(): Promise<void> {
@@ -1170,13 +1201,35 @@ oracleProperty<RoundtripHistory, RoundtripExpected>({
   model: expectedRoundtripBudget,
   driver: async (h, observe) => {
     await resetRoundtripTables();
-    const pgResult = await runRoundtripOnDialect("pglite", h);
-    const sqResult = await runRoundtripOnDialect("sqlite3", h);
-    observe("pglite", pgResult);
-    observe("sqlite3", sqResult);
+    try {
+      observe("pglite", await runRoundtripOnDialect("pglite", h));
+    } catch (error) {
+      observe("pglite", observeProductionError(error));
+    }
+    try {
+      observe("sqlite3", await runRoundtripOnDialect("sqlite3", h));
+    } catch (error) {
+      observe("sqlite3", observeProductionError(error));
+    }
   },
-  check: (h, trace, expected) => checkRoundtripTrace(h, trace, expected),
-  reached: (h) => [roundtripStateOf(h)],
+  check: (h, trace, expected) => {
+    const law = roundtripLawName(h);
+    for (const dialect of ["pglite", "sqlite3"] as const) {
+      const obs = trace.find((o) => o.checkpoint === dialect);
+      if (obs && isObservedProductionError(obs.value)) {
+        return violation(
+          dialect,
+          `unexpected production error on ${dialect}: ${formatObservedProductionError(obs.value)}`,
+          law
+        );
+      }
+    }
+    return checkRoundtripTrace(h, trace, expected);
+  },
+  reached: (h, trace) =>
+    trace.some((o) => isObservedProductionError(o.value))
+      ? []
+      : [roundtripStateOf(h)],
   calibrations: [
     {
       name: "rejects N+1 query explosion on deep include",
@@ -1418,9 +1471,13 @@ function expectedPlanFor(h: PlanQueryHistory): PlanExpected {
   }
 }
 
-async function runPlanEligibilityCheck(
+async function executeExplainWorkload(
+  driver: PGliteDriver | SQLite3Driver,
   h: PlanQueryHistory
-): Promise<PlanObservation> {
+): Promise<{
+  readonly captured: readonly Sql[];
+  readonly returnedRows: number;
+}> {
   const sample = explainTasks[h.seedIndex]!;
   const captured: Sql[] = [];
   const captureExt = extension(
@@ -1435,16 +1492,16 @@ async function runPlanEligibilityCheck(
       { rewrites: true }
     )
   );
-  const basePg = createClient({
+  const baseClient = createClient({
     schema: perfSchema,
-    driver: explainPgDriver,
+    driver,
   });
 
   let returnedRows = 0;
 
   switch (h.kind) {
     case "pkFindUnique": {
-      const c = basePg.$extends(captureExt);
+      const c = baseClient.$extends(captureExt);
       const row = await c.task.findUnique({
         where: { id: sample.id },
         select: { id: true, slug: true },
@@ -1453,7 +1510,7 @@ async function runPlanEligibilityCheck(
       break;
     }
     case "uniqueSlugFindUnique": {
-      const c = basePg.$extends(captureExt);
+      const c = baseClient.$extends(captureExt);
       const row = await c.task.findUnique({
         where: { slug: sample.slug },
         select: { id: true, slug: true },
@@ -1462,7 +1519,7 @@ async function runPlanEligibilityCheck(
       break;
     }
     case "fkProjectFilter": {
-      const c = basePg.$extends(captureExt);
+      const c = baseClient.$extends(captureExt);
       const rows = await c.task.findMany({
         where: { projectId: sample.projectId },
         select: { id: true },
@@ -1471,7 +1528,7 @@ async function runPlanEligibilityCheck(
       break;
     }
     case "compoundRangeFilter": {
-      const c = basePg.$extends(captureExt);
+      const c = baseClient.$extends(captureExt);
       const rows = await c.task.findMany({
         where: {
           tenantId: sample.tenantId,
@@ -1486,7 +1543,7 @@ async function runPlanEligibilityCheck(
       break;
     }
     case "cursorPagination": {
-      const c = basePg.$extends(captureExt);
+      const c = baseClient.$extends(captureExt);
       const rows = await c.task.findMany({
         cursor: { id: sample.id },
         skip: 1,
@@ -1498,7 +1555,7 @@ async function runPlanEligibilityCheck(
       break;
     }
     case "softDeleteIndexedFilter": {
-      const c = basePg.$extends(perfSoftDelete).$extends(captureExt);
+      const c = baseClient.$extends(perfSoftDelete).$extends(captureExt);
       const rows = await c.task.findMany({
         where: { tenantId: sample.tenantId },
         select: { id: true },
@@ -1507,7 +1564,7 @@ async function runPlanEligibilityCheck(
       break;
     }
     case "permissionsIndexedRule": {
-      const c = basePg
+      const c = baseClient
         .$extends(perfPermissions)
         .$extends(captureExt)
         .$as({ tenantId: sample.tenantId, userId: sample.ownerId });
@@ -1518,7 +1575,7 @@ async function runPlanEligibilityCheck(
       break;
     }
     case "orderingIndexedSort": {
-      const c = basePg.$extends(perfOrdering).$extends(captureExt);
+      const c = baseClient.$extends(perfOrdering).$extends(captureExt);
       const rows = await c.task.findMany({
         where: { projectId: sample.projectId },
         take: 10,
@@ -1528,7 +1585,7 @@ async function runPlanEligibilityCheck(
       break;
     }
     case "nestedIncludeIndexedJoin": {
-      const c = basePg.$extends(captureExt);
+      const c = baseClient.$extends(captureExt);
       const row = await c.project.findUnique({
         where: { id: sample.projectId },
         select: {
@@ -1544,7 +1601,7 @@ async function runPlanEligibilityCheck(
       break;
     }
     case "composedExtensionsIndexedFilter": {
-      const c = basePg
+      const c = baseClient
         .$extends(perfSoftDelete)
         .$extends(perfPermissions)
         .$extends(perfOrdering)
@@ -1563,6 +1620,21 @@ async function runPlanEligibilityCheck(
       throw new Error(`Unexpected plan query kind: ${String(_exhaustive)}`);
     }
   }
+
+  return { captured, returnedRows };
+}
+
+async function runPlanEligibilityCheck(
+  h: PlanQueryHistory
+): Promise<PlanObservation> {
+  const { captured, returnedRows } = await executeExplainWorkload(
+    explainPgDriver,
+    h
+  );
+  const basePg = createClient({
+    schema: perfSchema,
+    driver: explainPgDriver,
+  });
 
   if (captured.length !== 1) {
     return {
@@ -1654,11 +1726,23 @@ oracleProperty<PlanQueryHistory, PlanExpected>({
   label: (h) => `${h.kind}[${h.seedIndex}]`,
   model: expectedPlanFor,
   driver: async (h, observe) => {
-    const obs = await runPlanEligibilityCheck(h);
-    observe("plan", obs);
+    try {
+      const obs = await runPlanEligibilityCheck(h);
+      observe("plan", obs);
+    } catch (error) {
+      observe("plan", observeProductionError(error));
+    }
   },
   check: (h, trace, expected) => {
-    const obs = trace[0]?.value as PlanObservation | undefined;
+    const raw = trace[0]?.value;
+    if (isObservedProductionError(raw)) {
+      return violation(
+        "plan",
+        `${h.kind}: unexpected production error: ${formatObservedProductionError(raw)}`,
+        "sargable index eligibility (zero Seq Scan on target table)"
+      );
+    }
+    const obs = raw as PlanObservation | undefined;
     if (!obs)
       return violation(
         "plan",
@@ -1709,7 +1793,8 @@ oracleProperty<PlanQueryHistory, PlanExpected>({
     }
     return pass;
   },
-  reached: (h) => [h.kind],
+  reached: (h, trace) =>
+    trace.some((o) => isObservedProductionError(o.value)) ? [] : [h.kind],
   calibrations: [
     {
       name: "rejects Seq Scan fallback on indexed predicate",
@@ -1750,6 +1835,320 @@ oracleProperty<PlanQueryHistory, PlanExpected>({
             taskHasIndexCond: false,
           },
         })),
+    },
+  ],
+});
+
+// =============================================================================
+// Property 3: SQLite EXPLAIN QUERY PLAN Index-Eligibility Oracle
+// =============================================================================
+
+// SQLite EXPLAIN QUERY PLAN emits the table alias (e.g. `q0`, `task`), not always the raw table name.
+const SQLITE_DERIVED_ALIAS_RE =
+  /\b(?:CO-ROUTINE|MATERIALIZE)\s+([A-Za-z0-9_"]+)/i;
+const SQLITE_SCAN_ALIAS_RE =
+  /\bSCAN\s+(?:TABLE\s+)?(?!(?:SUBQUERY|CO-ROUTINE|CONSTANT|MATERIALIZE)\b)([A-Za-z0-9_"]+)/i;
+const SQLITE_USING_INDEX_RE =
+  /\bUSING\s+(?:COVERING\s+)?INDEX\s+([A-Za-z0-9_]+)/i;
+const SQLITE_USING_PK_RE = /\bUSING\s+(?:INTEGER\s+)?PRIMARY\s+KEY\b/i;
+const SQLITE_SEARCH_TABLE_RE =
+  /\bSEARCH\s+(?:TABLE\s+)?(?!(?:SUBQUERY|CO-ROUTINE|CONSTANT|MATERIALIZE)\b)[A-Za-z0-9_"]+/i;
+
+interface SqlitePlanObservation {
+  readonly statementCount: number;
+  readonly returnedRows: number;
+  readonly taskFullScans: number;
+  readonly taskIndexNames: readonly string[];
+  readonly details: readonly string[];
+}
+
+interface SqlitePlanExpected {
+  readonly expectedIndexPatterns: readonly string[];
+  readonly minRows: number;
+}
+
+function expectedSqlitePlanFor(h: PlanQueryHistory): SqlitePlanExpected {
+  switch (h.kind) {
+    case "pkFindUnique":
+      return {
+        expectedIndexPatterns: ["sqlite_autoindex_task_", "PRIMARY_KEY"],
+        minRows: 1,
+      };
+    case "uniqueSlugFindUnique":
+      return {
+        expectedIndexPatterns: ["sqlite_autoindex_task_", "slug"],
+        minRows: 1,
+      };
+    case "fkProjectFilter":
+      return {
+        expectedIndexPatterns: [
+          "perf_task_project_idx",
+          "perf_task_project_rank_idx",
+        ],
+        minRows: 1,
+      };
+    case "compoundRangeFilter":
+      return {
+        expectedIndexPatterns: ["perf_task_tenant_status_score_idx"],
+        minRows: 1,
+      };
+    case "cursorPagination":
+      return {
+        expectedIndexPatterns: ["perf_task_cursor_idx"],
+        minRows: 1,
+      };
+    case "softDeleteIndexedFilter":
+      return {
+        expectedIndexPatterns: ["perf_task_tenant_deleted_idx"],
+        minRows: 1,
+      };
+    case "permissionsIndexedRule":
+      return {
+        expectedIndexPatterns: ["perf_task_tenant_owner_idx"],
+        minRows: 1,
+      };
+    case "orderingIndexedSort":
+      return {
+        expectedIndexPatterns: ["perf_task_project_rank_idx"],
+        minRows: 1,
+      };
+    case "nestedIncludeIndexedJoin":
+      return {
+        expectedIndexPatterns: [
+          "perf_task_project_idx",
+          "perf_task_project_rank_idx",
+        ],
+        minRows: 1,
+      };
+    case "composedExtensionsIndexedFilter":
+      return {
+        expectedIndexPatterns: [
+          "perf_task_project_idx",
+          "perf_task_project_rank_idx",
+          "perf_task_tenant_owner_idx",
+          "perf_task_tenant_deleted_idx",
+        ],
+        minRows: 1,
+      };
+    default: {
+      const _exhaustive: never = h.kind;
+      throw new Error(`Unexpected SQLite plan kind: ${String(_exhaustive)}`);
+    }
+  }
+}
+
+async function runSqlitePlanEligibilityCheck(
+  h: PlanQueryHistory
+): Promise<SqlitePlanObservation> {
+  const { captured, returnedRows } = await executeExplainWorkload(
+    explainSqliteDriver,
+    h
+  );
+  if (captured.length !== 1) {
+    return {
+      statementCount: captured.length,
+      returnedRows,
+      taskFullScans: 0,
+      taskIndexNames: [],
+      details: [],
+    };
+  }
+
+  const baseSq = createClient({
+    schema: perfSchema,
+    driver: explainSqliteDriver,
+  });
+  const capturedStmt = captured[0]!;
+  const rows = await baseSq.$queryRaw<{ detail?: string }>(
+    sql`EXPLAIN QUERY PLAN ${capturedStmt}`
+  );
+  const details = rows
+    .map((r) => (typeof r.detail === "string" ? r.detail : ""))
+    .filter((d) => d.length > 0);
+  if (details.length === 0) {
+    throw new Error(`Missing SQLite EXPLAIN QUERY PLAN for ${h.kind}`);
+  }
+
+  const derivedAliases = new Set<string>();
+  for (const detail of details) {
+    const derived = SQLITE_DERIVED_ALIAS_RE.exec(detail);
+    if (derived?.[1]) derivedAliases.add(derived[1]);
+  }
+
+  let taskFullScans = 0;
+  const taskIndexNames: string[] = [];
+
+  for (const detail of details) {
+    const idxMatch = SQLITE_USING_INDEX_RE.exec(detail);
+    const scanMatch = SQLITE_SCAN_ALIAS_RE.exec(detail);
+    const isRealTableScan =
+      scanMatch?.[1] !== undefined && !derivedAliases.has(scanMatch[1]);
+    const isTableSearch = SQLITE_SEARCH_TABLE_RE.test(detail);
+
+    if (isRealTableScan && !idxMatch && !SQLITE_USING_PK_RE.test(detail)) {
+      taskFullScans += 1;
+    }
+    if (isTableSearch || (isRealTableScan && idxMatch)) {
+      if (idxMatch?.[1]) {
+        taskIndexNames.push(idxMatch[1]);
+      } else if (SQLITE_USING_PK_RE.test(detail)) {
+        taskIndexNames.push("PRIMARY_KEY");
+      }
+    }
+  }
+
+  return {
+    statementCount: captured.length,
+    returnedRows,
+    taskFullScans,
+    taskIndexNames: [...new Set(taskIndexNames)],
+    details,
+  };
+}
+
+oracleProperty<PlanQueryHistory, SqlitePlanExpected>({
+  id: "viborm.perf.sqlite-index-eligibility",
+  law: {
+    statement:
+      "SQLite EXPLAIN QUERY PLAN selects an indexed lookup or index scan (with zero full SCAN on task) for PK, unique, FK, compound range, cursor pagination, softDelete, permissions, ordering, nested include, and composed extension queries.",
+    authority:
+      "src/adapters/AGENTS.md — sargable SQLite predicates; src/query-engine/AGENTS.md — cursor pagination & extension lowering",
+    limits:
+      "Verified on live SQLite3 with 400 analyzed rows via EXPLAIN QUERY PLAN.",
+  },
+  owns: [
+    "src/adapters/databases/sqlite/sqlite-adapter.ts",
+    "src/query-engine/raptor3/shared/sql-queries.ts",
+    "src/soft-delete/index.ts",
+    "src/permissions/compile.ts",
+    "src/ordering/index.ts",
+  ],
+  histories: {
+    arbitrary: planHistoryArb,
+    runs: 60,
+    fixedSeeds: [20_261_218],
+    constructed: PLAN_QUERY_KINDS.map((kind, idx) => ({
+      name: `sqlite-plan-${kind}`,
+      enters: [kind],
+      build: () => ({
+        kind,
+        seedIndex: idx * 13 + 5,
+      }),
+    })),
+    states: [
+      "pkFindUnique",
+      "uniqueSlugFindUnique",
+      "fkProjectFilter",
+      "compoundRangeFilter",
+      "cursorPagination",
+      "softDeleteIndexedFilter",
+      "permissionsIndexedRule",
+      "orderingIndexedSort",
+      "nestedIncludeIndexedJoin",
+      "composedExtensionsIndexedFilter",
+    ],
+  },
+  label: (h) => `sqlite:${h.kind}[${h.seedIndex}]`,
+  model: expectedSqlitePlanFor,
+  driver: async (h, observe) => {
+    try {
+      observe("plan", await runSqlitePlanEligibilityCheck(h));
+    } catch (error) {
+      observe("plan", observeProductionError(error));
+    }
+  },
+  check: (h, trace, expected) => {
+    const raw = trace[0]?.value;
+    if (isObservedProductionError(raw)) {
+      return violation(
+        "plan",
+        `sqlite ${h.kind}: unexpected production error: ${formatObservedProductionError(raw)}`,
+        "sargable SQLite index eligibility (zero full SCAN on task)"
+      );
+    }
+    const obs = raw as SqlitePlanObservation | undefined;
+    if (!obs) {
+      return violation(
+        "plan",
+        "missing SQLite plan observation",
+        "sargable SQLite index eligibility (zero full SCAN on task)"
+      );
+    }
+    if (obs.statementCount !== 1) {
+      return violation(
+        "plan",
+        `sqlite ${h.kind}: expected 1 SQL statement, emitted ${obs.statementCount}`,
+        "single-statement query emission"
+      );
+    }
+    if (obs.returnedRows < expected.minRows) {
+      return violation(
+        "plan",
+        `sqlite ${h.kind}: expected >= ${expected.minRows} returned rows, got ${obs.returnedRows}`,
+        "non-vacuous indexed result set"
+      );
+    }
+    if (obs.taskFullScans > 0) {
+      return violation(
+        "plan",
+        `sqlite ${h.kind}: SQLite fell back to full table SCAN on task (plan: ${JSON.stringify(obs.details)})`,
+        "sargable SQLite index eligibility (zero full SCAN on task)"
+      );
+    }
+    const matched = obs.taskIndexNames.some((name) =>
+      expected.expectedIndexPatterns.some(
+        (pat) => name === pat || name.includes(pat)
+      )
+    );
+    if (!matched) {
+      return violation(
+        "plan",
+        `sqlite ${h.kind}: expected index matching ${JSON.stringify(expected.expectedIndexPatterns)}, got ${JSON.stringify(obs.taskIndexNames)} (plan: ${JSON.stringify(obs.details)})`,
+        "expected SQLite index selection"
+      );
+    }
+    return pass;
+  },
+  reached: (h, trace) =>
+    trace.some((o) => isObservedProductionError(o.value)) ? [] : [h.kind],
+  calibrations: [
+    {
+      name: "rejects full SCAN fallback on SQLite indexed predicate",
+      law: "sargable SQLite index eligibility (zero full SCAN on task)",
+      history: { constructed: "sqlite-plan-compoundRangeFilter" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            ...(o.value as SqlitePlanObservation),
+            taskFullScans: 1,
+            taskIndexNames: [],
+          },
+        })),
+    },
+    {
+      name: "rejects unrelated SQLite index on softDelete query",
+      law: "expected SQLite index selection",
+      history: { constructed: "sqlite-plan-softDeleteIndexedFilter" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            ...(o.value as SqlitePlanObservation),
+            taskIndexNames: ["unrelated_idx"],
+          },
+        })),
+    },
+    {
+      name: "rejects unexpected production error in SQLite plan check",
+      law: "sargable SQLite index eligibility (zero full SCAN on task)",
+      history: { constructed: "sqlite-plan-pkFindUnique" },
+      corrupt: () => [
+        {
+          checkpoint: "plan",
+          value: observeProductionError(new Error("simulated-sqlite-plan-err")),
+        },
+      ],
     },
   ],
 });
