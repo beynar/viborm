@@ -102,6 +102,8 @@ async function runPgSoak(options: {
     "seed-card-3",
   ]);
 
+  let disconnected = false;
+  let poolEnded = false;
   try {
     // Push schema through direct admin connection if running behind PgBouncer,
     // since PgBouncer transaction-mode poolers are not pinned sessions for DDL.
@@ -193,9 +195,12 @@ async function runPgSoak(options: {
         probeConn.release();
       }
     }
-  } finally {
+
     await base.$disconnect();
+    disconnected = true;
     await pool.end();
+    poolEnded = true;
+
     if (!options.isPgBouncer) {
       // After pool.end(), all backends for our application_name must vanish
       await pollUntil(async () => {
@@ -210,10 +215,19 @@ async function runPgSoak(options: {
         };
       });
     }
-    await pgAdminExec(
-      options.adminConnectionString,
-      `DROP SCHEMA IF EXISTS "${namespace}" CASCADE`
-    );
+  } finally {
+    try {
+      if (!disconnected) await base.$disconnect();
+    } finally {
+      try {
+        if (!poolEnded) await pool.end();
+      } finally {
+        await pgAdminExec(
+          options.adminConnectionString,
+          `DROP SCHEMA IF EXISTS "${namespace}" CASCADE`
+        );
+      }
+    }
   }
 }
 

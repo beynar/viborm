@@ -73,8 +73,15 @@ export async function drainScheduled<T>(
     done = true;
   });
   tracked.catch(() => undefined);
+  let idleTurns = 0;
   while (!done) {
     await scheduler.waitIdle();
+    await Promise.resolve();
+    if (!done && ++idleTurns > 10_000) {
+      throw new Error(
+        "drainScheduled: work did not settle after 10000 idle scheduler turns"
+      );
+    }
   }
   return work;
 }

@@ -89,6 +89,8 @@ describe.skipIf(!MYSQL_DOCKER_URL)("MySQL 8.4 concurrency soak", () => {
       "seed-card-3",
     ]);
 
+    let disconnected = false;
+    let poolEnded = false;
     try {
       await push(base);
       await seedSoakBaseline(soakClient);
@@ -158,9 +160,12 @@ describe.skipIf(!MYSQL_DOCKER_URL)("MySQL 8.4 concurrency soak", () => {
       }>(MYSQL_DOCKER_URL, `SHOW GLOBAL STATUS LIKE 'Prepared_stmt_count'`);
       const prepCount = Number(prepRows[0]?.Value ?? "0");
       expect(prepCount).toBeLessThanOrEqual(POOL_MAX * 64);
-    } finally {
+
       await base.$disconnect();
+      disconnected = true;
       await pool.end();
+      poolEnded = true;
+
       await pollUntil(async () => {
         const rows = await queryMysqlAdmin<{ ID: number }>(
           MYSQL_DOCKER_URL,
@@ -172,10 +177,19 @@ describe.skipIf(!MYSQL_DOCKER_URL)("MySQL 8.4 concurrency soak", () => {
           detail: `mysql processlist remaining after pool.end()=${rows.length}`,
         };
       });
-      await mysqlAdminExec(
-        MYSQL_DOCKER_URL,
-        `DROP DATABASE IF EXISTS \`${database}\``
-      );
+    } finally {
+      try {
+        if (!disconnected) await base.$disconnect();
+      } finally {
+        try {
+          if (!poolEnded) await pool.end();
+        } finally {
+          await mysqlAdminExec(
+            MYSQL_DOCKER_URL,
+            `DROP DATABASE IF EXISTS \`${database}\``
+          );
+        }
+      }
     }
   });
 });
