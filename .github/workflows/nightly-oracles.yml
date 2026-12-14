@@ -67,6 +67,7 @@ jobs:
           - ordering-keys
           - permissions-rbac
           - query-advanced-differential
+          - query-cost-and-plans
           - query-differential
           - search-hybrid-generated
           - tx-savepoints
