@@ -57,8 +57,6 @@ interface Meta {
   readonly q?: Question;
   /** made */
   c?: true;
-  /** at */
-  a?: number;
   /** partial */
   p?: true;
   /** named */
@@ -85,25 +83,21 @@ export interface Later {
   c?: boolean;
 }
 
+const UNHEARD = Symbol("unheard");
+const PASSED = Symbol("passed");
+export const SEVERAL = Symbol("several");
+
 class Pending {
   readonly r: Row;
   readonly f: string;
-  readonly a: number;
   readonly s?: () => unknown;
   readonly n: boolean;
   readonly #n: string;
-  constructor(
-    r: Row,
-    f: string,
-    name: string,
-    a: number,
-    s?: () => unknown,
-    n = false
-  ) {
+  v: unknown = UNHEARD;
+  constructor(r: Row, f: string, name: string, s?: () => unknown, n = false) {
     this.r = r;
     this.f = f;
     this.#n = name;
-    this.a = a;
     this.s = s;
     this.n = n;
   }
@@ -111,10 +105,6 @@ class Pending {
     return this.#n;
   }
 }
-
-const UNHEARD = Symbol("unheard");
-const PASSED = Symbol("passed");
-export const SEVERAL = Symbol("several");
 
 const pick = (row: Input, fields: Iterable<string>): Input => {
   const out: Input = {};
@@ -145,13 +135,14 @@ type InsertEntry = {
   readonly r: Row;
   readonly l?: string;
   readonly d: readonly string[];
+  readonly p: readonly (readonly [string, Pending])[];
 };
 type UpdateEntry = {
   readonly k: "u";
   readonly r: Row;
   readonly y: Input;
   readonly s: Input;
-  readonly h: readonly string[];
+  readonly h: readonly (readonly [string, Pending])[];
   readonly q: Question;
 };
 type DeleteEntry = {
@@ -264,21 +255,17 @@ function dependentsOf(schema: EngineSchema, model: AnyModel): Set<AnyModel> {
   return found;
 }
 
+const isInc = (model: AnyModel, field: string) =>
+  scalarsOf(model)[field]?.["~"].state.autoGenerate?.kind === "increment";
 const STILL: Step = { w: () => [] };
 const decidables = new WeakMap<AnyModel, readonly string[]>();
 function decidable(schema: EngineSchema, model: AnyModel): readonly string[] {
   let fields = decidables.get(model);
   if (!fields) {
-    const scalars = scalarsOf(model);
     fields = [
       ...new Set([
         ...schema.keys(model),
-        ...schema
-          .storedFields(model)
-          .filter(
-            (field) =>
-              scalars[field]?.["~"].state.autoGenerate?.kind === "increment"
-          ),
+        ...schema.storedFields(model).filter((field) => isInc(model, field)),
       ]),
     ];
     decidables.set(model, fields);
@@ -298,8 +285,6 @@ export class Store {
   #copies: Map<string, unknown> | undefined;
   #sent = 0;
   #delivered = 0;
-  #p: boolean[] | undefined;
-  #f: boolean[] | undefined;
   #heard: Map<number, Sent[]> | undefined;
   #asserted: Set<string> | undefined;
   sg = 0;
@@ -343,14 +328,7 @@ export class Store {
     (await this.#transport.send([statement], false))[0]!.rows;
 
   #pend(row: Row, field: string, spell?: () => unknown, named = false) {
-    return new Pending(
-      row,
-      field,
-      `@${++this.#made}`,
-      this.#log.length,
-      spell,
-      named
-    );
+    return new Pending(row, field, `@${++this.#made}`, spell, named);
   }
 
   #putKnown(name: string, row: Row) {
@@ -376,7 +354,6 @@ export class Store {
       this.#presumed =
       this.#used =
       this.#left =
-      this.#f =
         undefined;
     this.#log = [];
     this.#stale = new Map();
@@ -449,7 +426,7 @@ export class Store {
         else if (++races > 3)
           throw new NotFoundError(nameOf(model), this.op.operation);
         else this.#answers = undefined;
-        this.#asserted = this.#outcomes = this.#p = undefined;
+        this.#asserted = this.#outcomes = undefined;
         this.#sent = 0;
       }
     }
@@ -578,7 +555,6 @@ export class Store {
         });
     }
     await this.#deliver(steps, false);
-    if (this.#sent > this.#delivered) this.#p = this.#f;
     this.#delivered = this.#sent;
   }
 
@@ -624,7 +600,12 @@ export class Store {
     const heard: Input = {};
     for (const field in values) {
       const value = values[field];
-      const said = value instanceof Pending ? value.r[value.f] : value;
+      const said =
+        value instanceof Pending
+          ? value.v !== UNHEARD
+            ? value.v
+            : value
+          : value;
       if (said instanceof Pending) {
         if (!said.n && (this.#transport.holds || !said.s)) {
           this.#waited = said;
@@ -1004,26 +985,38 @@ export class Store {
         (computed ??= {})[field] = row[field];
         decided.push(field);
       }
-    for (const field of decided) row[field] = this.#pend(row, field);
+    const pends: [string, Pending][] = [];
+    for (const field of decided) {
+      const p = this.#pend(row, field);
+      row[field] = p;
+      pends.push([field, p]);
+    }
     const name = this.#name(model, row);
     if (!this.#known?.has(name)) this.#putKnown(name, row);
-    const meta: Meta = { m: model, c: true, a: this.#log.length, b: computed };
+    const meta: Meta = { m: model, c: true, b: computed };
     this.#putMeta(row, meta);
     this.#note({
       k: "i",
       r: row,
       l: relation,
       d: decided,
+      p: pends,
       tk: ([sent]) => {
         meta.i = sent!.rowCount;
         const [rawRow] = sent!.rows;
-        const [said] =
-          rawRow && decided.every((field) => field in rawRow)
-            ? this.w.tld(model, decided, sent!.rows)
-            : [];
-        for (const field of decided)
-          if (row[field] instanceof Pending && (said || sent!.insertId))
-            row[field] = said?.[field] ?? sent!.insertId;
+        const got = rawRow ? decided.filter((field) => field in rawRow) : [];
+        const [said] = got.length > 0 ? this.w.tld(model, got, sent!.rows) : [];
+        for (const [field, p] of pends) {
+          const value =
+            said && field in said
+              ? said[field]
+              : sent!.insertId !== undefined && isInc(model, field)
+                ? sent!.insertId
+                : undefined;
+          if (value === undefined) continue;
+          p.v = value;
+          if (row[field] === p) row[field] = value;
+        }
       },
     });
     if (relation !== undefined) this.#seen(row, "create");
@@ -1058,7 +1051,7 @@ export class Store {
     for (const other of dependentsOf(this.#schema, model)) this.#spoil(other);
   }
 
-  #follow(row: Row, before: Row, save?: boolean): void {
+  #follow(row: Row, before: Row): void {
     const schema = this.#schema;
     const { m } = this.#about(row);
     for (const edge of holders(schema, m)) {
@@ -1084,7 +1077,7 @@ export class Store {
           continue;
         const was = { ...child };
         for (const pair of edge.pairs) {
-          if (save && meta.c && !(pair.target in (meta.b ??= {})))
+          if (meta.c && !(pair.target in (meta.b ??= {})))
             meta.b[pair.target] = was[pair.target];
           child[pair.target] = row[pair.source];
           (meta.w ??= new Set()).add(pair.target);
@@ -1093,7 +1086,7 @@ export class Store {
           this.#putKnown(this.#name(meta.m, child), child);
           meta.v = true;
         }
-        this.#follow(child, was, save);
+        this.#follow(child, was);
       }
     }
   }
@@ -1103,15 +1096,15 @@ export class Store {
     set: Input,
     writes?: readonly string[],
     joined?: Membership,
-    removes = false,
-    of?: Row
+    removes = false
   ): void {
     const setKeys = objKeys(set);
     if (setKeys.length === 0) return;
     const meta = this.#about(row);
     const model = meta.m;
+    const schema = this.#schema;
     const key = this.#key(row);
-    const keys = this.#schema.keys(model);
+    const keys = schema.keys(model);
     if (
       meta.n !== undefined &&
       setKeys.some(
@@ -1123,28 +1116,17 @@ export class Store {
       this.#markConcrete(meta.n);
       this.#again = true;
     }
-    const hears: string[] = [];
+    const hears: [string, Pending][] = [];
     const before = { ...row };
     const q = this.#q;
-    const made = meta.a;
-    let computed = Boolean(
-      meta.c &&
-        (this.#missed?.size || (of && (this.#about(of)?.a ?? -1) > made!))
-    );
     for (const field of setKeys) {
       const value = set[field];
       const update = readUpdate(value);
       (meta.w ??= new Set()).add(field);
-      if (
-        (meta.b && field in meta.b) ||
-        update.kind !== "value" ||
-        (meta.c && update.value instanceof Pending && update.value.a > made!)
-      )
-        computed = true;
       if (update.kind === "value") row[field] = update.value;
       else {
         const stood = before[field];
-        row[field] = this.#pend(
+        const p = this.#pend(
           row,
           field,
           stood === undefined || stood instanceof Pending
@@ -1157,29 +1139,30 @@ export class Store {
                   q.fieldValue(model, field, stood)
                 )
         );
-        if (keys.includes(field)) hears.push(field);
+        row[field] = p;
+        if (keys.includes(field)) hears.push([field, p]);
       }
     }
     let keyMoved = false;
-    for (const field of keys)
-      if (field in set) {
-        keyMoved = true;
-        if (row[field] instanceof Pending || !q.same(row[field], before[field]))
-          meta.s ??= before;
-      }
+    let refMoved = false;
+    const moved = (field: string) => {
+      if (!(field in set)) return false;
+      if (row[field] instanceof Pending || !q.same(row[field], before[field]))
+        meta.s ??= before;
+      return true;
+    };
+    for (const field of keys) if (moved(field)) keyMoved = refMoved = true;
+    for (const edge of holders(schema, model))
+      for (const pair of edge.pairs) if (moved(pair.source)) refMoved = true;
     if (keyMoved) {
       (this.#left ??= new Set()).add(this.#name(model, before));
       this.#putKnown(this.#name(model, row), row);
+    }
+    if (refMoved) {
       meta.v = true;
       this.#cascades(model);
     }
-    let fold = false;
-    if (meta.c && !computed) {
-      const cur = (this.#f ??= []);
-      cur.push((fold = this.#p?.[cur.length] ?? made! >= this.#sent));
-    }
-    this.#follow(row, before, !fold);
-    if (fold) return;
+    this.#follow(row, before);
     if (meta.c) {
       const b = (meta.b ??= {});
       for (const field of setKeys) if (!(field in b)) b[field] = before[field];
@@ -1202,7 +1185,10 @@ export class Store {
         if (hears.length === 0) return;
         const [said] = this.w.keys(model, sent!.rows);
         if (!said) throw this.#absent(meta.q ?? { model });
-        for (const field of hears) row[field] = said[field];
+        for (const [field, p] of hears) {
+          p.v = said[field];
+          if (row[field] === p) row[field] = said[field];
+        }
       },
     });
     if (meta.q?.verb) this.#seen(row, "update");
@@ -1236,13 +1222,6 @@ export class Store {
       return;
     }
     meta.g = true;
-    const made = this.#log.findIndex(
-      (entry) => entry.k === "i" && entry.r === row
-    );
-    if (made >= this.#sent) {
-      this.#log.splice(made, 1);
-      return;
-    }
     this.#note({
       k: "d",
       r: row,
@@ -1319,7 +1298,8 @@ export class Store {
         this.#transport.holds &&
         this.w.adapter.capabilities.supportsRowLocks &&
         !noStmt("update", marks)
-      )
+      ) {
+        const locked = this.#snap(question);
         this.#note({
           k: "r",
           m: model,
@@ -1327,10 +1307,11 @@ export class Store {
           qs: () => [
             this.op.scope!.rows.tombstones!.lock(
               q,
-              this.w.selector({ ...question, intent: "delete" })
+              this.w.selector({ ...locked, intent: "delete" })
             ),
           ],
         });
+      }
       if (stops)
         this.n(
           { ...question, must: undefined, intent: "delete", referenced },
@@ -1347,7 +1328,7 @@ export class Store {
       ]);
     this.#note({
       k: "a",
-      q: question,
+      q: this.#snap(question),
       s: set,
       p: returns,
       tk: ([sent]) => {
@@ -1740,13 +1721,17 @@ export class Store {
       return values;
     };
     const needed = new Map<Row, number>();
+    const demanded = new Map<Row, string[]>();
     const needs = (values: readonly (Input | undefined)[]) => {
       const rows = new Set<Row>();
       for (const each of values)
         if (each)
           for (const field in each) {
             const value = each[field];
-            if (value instanceof Pending) rows.add(value.r);
+            if (value instanceof Pending) {
+              rows.add(value.r);
+              pushTo(demanded, value.r, value.f);
+            }
           }
       for (const row of rows) needed.set(row, (needed.get(row) ?? 0) + 1);
     };
@@ -1761,9 +1746,13 @@ export class Store {
       if (k === "i") needs([settled(e.r)]);
       else if (k === "u") needs([e.y, e.s]);
       else if (k === "d") needs([e.y]);
+      else if (k === "a") needs([e.q.member?.of, e.s]);
+      else if (k === "n") needs([e.q.member?.of]);
       else if (k === "l" || k === "x") needs(e.ks.flat());
       else if (k === "r") needs(e.rs.map((row) => this.#key(row)));
     }
+    for (const [q] of this.#missed?.values() ?? []) needs([q?.member?.of]);
+    for (const [q] of this.#presumed?.values() ?? []) needs([q.member?.of]);
     const passed = (row: Row | undefined) =>
       sentFrom > 0 && row && this.#changed(row);
     const confirms = new Map<Entry, Question>();
@@ -2104,8 +2093,17 @@ export class Store {
             return true;
           });
         }
-        const hears = (both || !read) && needed.has(entry.r);
-        if (hears && decided.length > 1 && !w.sy)
+        const askFields = demanded.get(entry.r);
+        const needFields = askFields
+          ? decided.filter((field) => askFields.includes(field))
+          : decided;
+        const hears =
+          (both || !read) && needFields.length > 0 && needed.has(entry.r);
+        if (
+          hears &&
+          !w.sy &&
+          (needFields.length > 1 || !isInc(model, needFields[0]!))
+        )
           throw new Error("Generated values need RETURNING or one increment.");
         if (hears && last && !holds) scratch ??= [crypto.randomUUID(), model];
         push({
@@ -2116,21 +2114,23 @@ export class Store {
                 rows.map((row) => said(settled(row))),
                 entry.l,
                 returns,
-                read && hears ? decided : undefined,
+                read && hears ? needFields : undefined,
                 entry.rt && w.passes
               );
             const kept =
               scratch &&
               hears &&
               !read &&
-              w.kpt(scratch[0], `${place}`, decided, await insert());
+              w.kpt(scratch[0], `${place}`, needFields, await insert());
             if (!kept)
               return [
                 await insert(
-                  read?.p ?? (hears ? w.fields(model, decided) : undefined)
+                  read?.p ?? (hears ? w.fields(model, needFields) : undefined)
                 ),
               ];
-            entry.r[decided[0]!] = kept.value;
+            const [field, p] = entry.p.find(([f]) => f === needFields[0])!;
+            p.v = kept.value;
+            if (entry.r[field] === p) entry.r[field] = kept.value;
             return kept.statements;
           },
           t: (sent) => {
@@ -2415,7 +2415,8 @@ export class Store {
               [
                 this.w.stl(this.#about(waited.r).m, {
                   ...this.#key(waited.r),
-                  [waited.f]: waited.r[waited.f],
+                  [waited.f]:
+                    waited.v !== UNHEARD ? waited.v : waited.r[waited.f],
                 }),
               ],
               STILL,
