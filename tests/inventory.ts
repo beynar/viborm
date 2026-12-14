@@ -177,5 +177,15 @@ export function classifyTestFile(
     };
   }
 
+  if (file.startsWith("tests/soak/")) {
+    return {
+      file,
+      owningLayer: "drivers",
+      tier: "extended",
+      boundary: "provider",
+      requiredCapabilities: ["sql-execution"],
+    };
+  }
+
   return undefined;
 }

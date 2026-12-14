@@ -29,6 +29,15 @@ import {
   scheduleFrom,
   violation,
 } from "@tanstack/oracles";
+import {
+  drainScheduled,
+  GatingSQLiteDriver,
+} from "@tests/fixtures/gating-sqlite-driver";
+import {
+  formatObservedProductionError,
+  isObservedProductionError,
+  runObserved,
+} from "@tests/fixtures/oracle-error-observation";
 import { createTestClock } from "@tests/fixtures/test-clock";
 import { createBatchOnlySQLite3Driver } from "@tests/providers/local/sqlite3-fixtures";
 import v from "@validation/primitives/v";
@@ -3178,6 +3187,340 @@ oracleProperty<BoundaryCase, BoundaryOutcome>({
                   ok: false,
                   errorClass: "Error",
                   messageContains: "backend offline",
+                },
+              }
+            : o
+        ),
+    },
+  ],
+});
+
+// =============================================================================
+// 4. Deterministic Gating DB + Cache Interleaving Oracle (SWR x Invalidation)
+// =============================================================================
+
+/**
+ * MemoryCache that suspends BEFORE and AFTER every backing Map operation on a
+ * shared DataScheduler when armed, so an in-flight `set` can genuinely pause
+ * before mutating storage while a concurrent `clear`/`delete` runs to
+ * completion, exercising `CacheDriver`'s post-set revision suppression.
+ */
+class GatingMemoryCache extends MemoryCache {
+  protected override readonly clock: CacheClock;
+  readonly #scheduler: DataScheduler;
+  #armed = false;
+  #seq = 0;
+
+  constructor(clock: CacheClock, scheduler: DataScheduler) {
+    super({ maxEntries: 128 });
+    this.clock = clock;
+    this.#scheduler = scheduler;
+  }
+
+  arm(): void {
+    this.#armed = true;
+  }
+
+  disarm(): void {
+    this.#armed = false;
+  }
+
+  async #gate<T>(kind: string, fn: () => Promise<T>): Promise<T> {
+    if (!this.#armed) return fn();
+    const id = ++this.#seq;
+    await this.#scheduler.schedule(
+      Promise.resolve(),
+      `cache:${id}:before:${kind}`,
+      `cache:${kind}`
+    );
+    const result = await fn();
+    await this.#scheduler.schedule(
+      Promise.resolve(),
+      `cache:${id}:after:${kind}`,
+      `cache:${kind}`
+    );
+    return result;
+  }
+
+  protected override async get<T>(key: string): Promise<CacheEntry<T> | null> {
+    return this.#gate("get", () => super.get<T>(key));
+  }
+
+  protected override async set<T>(
+    key: string,
+    storageTtl: number,
+    entry: CacheEntry<T>
+  ): Promise<void> {
+    return this.#gate("set", () => super.set(key, storageTtl, entry));
+  }
+
+  protected override async delete(keys: string[]): Promise<void> {
+    return this.#gate("delete", () => super.delete(keys));
+  }
+
+  protected override async clear(prefix: string): Promise<void> {
+    return this.#gate("clear", () => super.clear(prefix));
+  }
+}
+
+type GatingSwrScenario =
+  | "swrDbReadBeforeWriteSetAfterInvalidate"
+  | "swrConcurrentReaderDuringSetDeleteWindow"
+  | "doubleSwrRevalidationRaceWithWrite";
+
+interface GatingSwrHistory {
+  readonly scenario: GatingSwrScenario;
+  readonly initialValue: number;
+  readonly updatedValue: number;
+  readonly choices: readonly number[];
+}
+
+const gatingSwrHistoryArb: fc.Arbitrary<GatingSwrHistory> = fc.record({
+  scenario: fc.constantFrom<GatingSwrScenario>(
+    "swrDbReadBeforeWriteSetAfterInvalidate",
+    "swrConcurrentReaderDuringSetDeleteWindow",
+    "doubleSwrRevalidationRaceWithWrite"
+  ),
+  initialValue: fc.integer({ min: 1, max: 20 }),
+  updatedValue: fc.integer({ min: 21, max: 60 }),
+  choices: fc.array(fc.integer({ min: 0, max: 7 }), {
+    minLength: 8,
+    maxLength: 24,
+  }),
+});
+
+oracleProperty<GatingSwrHistory, { readonly postQuiescenceValue: number }>({
+  id: "viborm.cache.gating-swr-invalidation-interleaving",
+  law: {
+    statement:
+      "Under any deterministic interleaving of BOTH database statement execution (GatingSQLiteDriver) and cache backend operations (get/set/delete/clear), an SWR background DB replay that started before or during a committing write never leaves stale pre-write data cached after quiescence, even under concurrent SWR revalidations or concurrent readers.",
+    authority:
+      "src/cache/AGENTS.md — Backend rules (invalidation suppresses earlier fills); src/cache/revalidate.ts",
+    limits:
+      "Uses @tanstack/oracles scheduleFrom(choices) (plain-data replayable equivalent of fc.scheduler()) driving GatingSQLiteDriver + ScheduledMemoryCache in a single process.",
+  },
+  owns: [
+    "src/cache/driver.ts",
+    "src/cache/revalidate.ts",
+    "src/cache/extension.ts",
+  ],
+  histories: {
+    arbitrary: gatingSwrHistoryArb,
+    runs: 30,
+    fixedSeeds: [20_261_214],
+    states: [
+      "swrDbReadBeforeWriteSetAfterInvalidate",
+      "swrConcurrentReaderDuringSetDeleteWindow",
+      "doubleSwrRevalidationRaceWithWrite",
+    ],
+    fixed: [
+      {
+        name: "swr-db-replay-suspended-across-write-and-invalidate",
+        history: {
+          scenario: "swrDbReadBeforeWriteSetAfterInvalidate",
+          initialValue: 5,
+          updatedValue: 45,
+          choices: [0, 1, 2, 0, 3, 1, 0, 2, 1, 0],
+        },
+      },
+    ],
+    constructed: [
+      {
+        name: "swr-db-read-before-write",
+        enters: ["swrDbReadBeforeWriteSetAfterInvalidate"],
+        build: () => ({
+          scenario: "swrDbReadBeforeWriteSetAfterInvalidate",
+          initialValue: 3,
+          updatedValue: 33,
+          choices: [0, 1, 0, 2, 1, 0, 1, 0],
+        }),
+      },
+      {
+        name: "swr-concurrent-reader-in-window",
+        enters: ["swrConcurrentReaderDuringSetDeleteWindow"],
+        build: () => ({
+          scenario: "swrConcurrentReaderDuringSetDeleteWindow",
+          initialValue: 4,
+          updatedValue: 44,
+          choices: [1, 0, 2, 1, 3, 0, 2, 1],
+        }),
+      },
+      {
+        name: "double-swr-race-with-write",
+        enters: ["doubleSwrRevalidationRaceWithWrite"],
+        build: () => ({
+          scenario: "doubleSwrRevalidationRaceWithWrite",
+          initialValue: 6,
+          updatedValue: 56,
+          choices: [2, 0, 1, 3, 0, 2, 1, 0],
+        }),
+      },
+    ],
+  },
+  model: (history) => ({ postQuiescenceValue: history.updatedValue }),
+  driver: async (history, observe) => {
+    const scheduler = scheduleFrom(history.choices);
+    const sqlDriver = new GatingSQLiteDriver(scheduler);
+    const clock = createTestClock(0);
+    const cacheDriver = new GatingMemoryCache(clock, scheduler);
+    const pending: Promise<unknown>[] = [];
+    const base = createClient({ schema, driver: sqlDriver });
+    try {
+      const db = base.$extends(
+        cache({
+          driver: cacheDriver,
+          version: "gating-swr-v1",
+          swr: staleWhileRevalidate,
+          waitUntil: (promise) => {
+            pending.push(promise);
+          },
+        })
+      );
+      await push(base);
+      await base.author.create({ data: { id: "a1", name: "Author 1" } });
+      await base.note.create({
+        data: makeNoteData("k1", "a1", history.initialValue),
+      });
+
+      // Warm the cache cleanly before arming DB + cache gating.
+      await db
+        .$withCache({ ttl: TTL_MS, swr: SWR_MS })
+        .note.findUnique({ where: { id: "k1" } });
+      while (pending.length > 0) {
+        await Promise.allSettled(pending.splice(0));
+      }
+
+      // Advance into SWR stale window and arm both DB and cache gating.
+      clock.advance(15_000);
+      sqlDriver.arm();
+      cacheDriver.arm();
+
+      const updated = makeNoteData("k1", "a1", history.updatedValue);
+      const writeUpdate = () =>
+        db.note.update({
+          where: { id: "k1" },
+          data: {
+            value: updated.value,
+            big: updated.big,
+            amount: updated.amount,
+            at: updated.at,
+            raw: updated.raw,
+            meta: updated.meta,
+            loc: updated.loc,
+          },
+        });
+
+      const tasks: Promise<unknown>[] = [
+        db
+          .$withCache({ ttl: TTL_MS, swr: SWR_MS })
+          .note.findUnique({ where: { id: "k1" } }),
+        writeUpdate(),
+      ];
+      if (history.scenario === "swrConcurrentReaderDuringSetDeleteWindow") {
+        tasks.push(
+          db
+            .$withCache({ ttl: TTL_MS })
+            .note.findUnique({ where: { id: "k1" } })
+        );
+      } else if (history.scenario === "doubleSwrRevalidationRaceWithWrite") {
+        tasks.push(
+          db
+            .$withCache({ ttl: TTL_MS, swr: SWR_MS })
+            .note.findUnique({ where: { id: "k1" } })
+        );
+      }
+
+      const race = await runObserved(() =>
+        drainScheduled(scheduler, Promise.all(tasks))
+      );
+      if (!race.ok) {
+        observe("result", race.error);
+        return;
+      }
+      while (pending.length > 0) {
+        await drainScheduled(scheduler, Promise.allSettled(pending.splice(0)));
+      }
+
+      sqlDriver.disarm();
+      cacheDriver.disarm();
+
+      // After all scheduled DB + cache background work settles, a cached read
+      // MUST observe updatedValue (never stale initialValue).
+      const finalRead = await runObserved(() =>
+        db.$withCache({ ttl: TTL_MS }).note.findUnique({ where: { id: "k1" } })
+      );
+      if (!finalRead.ok) {
+        observe("result", finalRead.error);
+        return;
+      }
+      const row = finalRead.value as unknown as NoteData | null;
+      observe("result", { postQuiescenceValue: row?.value ?? null });
+    } finally {
+      sqlDriver.disarm();
+      cacheDriver.disarm();
+      await cacheDriver.disconnect();
+      await base.$disconnect();
+      await sqlDriver.disconnect();
+    }
+  },
+  check: (_history, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "result",
+        formatObservedProductionError(actual),
+        "gating SWR x invalidation never leaves stale cache"
+      );
+    }
+    return (
+      differs(
+        "result",
+        "gating SWR x invalidation never leaves stale cache",
+        actual,
+        expected
+      ) ?? pass
+    );
+  },
+  reached: (history, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (
+      isObservedProductionError(actual) ||
+      differs(
+        "result",
+        "gating SWR x invalidation never leaves stale cache",
+        actual,
+        expected
+      )
+    )
+      return [];
+    return [history.scenario];
+  },
+  calibrations: [
+    {
+      name: "rejects stale pre-write value surviving after gated SWR race",
+      law: "gating SWR x invalidation never leaves stale cache",
+      history: { fixed: "swr-db-replay-suspended-across-write-and-invalidate" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? { ...o, value: { postQuiescenceValue: 5 } }
+            : o
+        ),
+    },
+    {
+      name: "rejects unexpected production error during gated SWR race",
+      law: "gating SWR x invalidation never leaves stale cache",
+      history: { fixed: "swr-db-replay-suspended-across-write-and-invalidate" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  kind: "unexpected-error",
+                  name: "QueryError",
+                  code: VibORMErrorCode.QUERY_FAILED,
+                  statementIndex: null,
                 },
               }
             : o

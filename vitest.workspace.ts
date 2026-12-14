@@ -315,6 +315,22 @@ export const projects: TestProjectConfiguration[] = [
       testTimeout: 120_000,
     },
   },
+  {
+    extends: "./vitest.config.ts",
+    test: {
+      name: "soak-pg",
+      include: ["tests/soak/pg-concurrency.soak.test.ts"],
+      testTimeout: 600_000,
+    },
+  },
+  {
+    extends: "./vitest.config.ts",
+    test: {
+      name: "soak-mysql",
+      include: ["tests/soak/mysql-concurrency.soak.test.ts"],
+      testTimeout: 600_000,
+    },
+  },
   // Every provider project globs its own prefix. Exact paths silently dropped
   // the pieces when the heavy suites were split for the 1280 MB shard heap.
   providerProject("pglite", ["tests/providers/local/pglite*.test.ts"]),
