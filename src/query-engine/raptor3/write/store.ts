@@ -57,8 +57,6 @@ interface Meta {
   readonly q?: Question;
   /** made */
   c?: true;
-  /** at */
-  a?: number;
   /** partial */
   p?: true;
   /** named */
@@ -88,22 +86,13 @@ export interface Later {
 class Pending {
   readonly r: Row;
   readonly f: string;
-  readonly a: number;
   readonly s?: () => unknown;
   readonly n: boolean;
   readonly #n: string;
-  constructor(
-    r: Row,
-    f: string,
-    name: string,
-    a: number,
-    s?: () => unknown,
-    n = false
-  ) {
+  constructor(r: Row, f: string, name: string, s?: () => unknown, n = false) {
     this.r = r;
     this.f = f;
     this.#n = name;
-    this.a = a;
     this.s = s;
     this.n = n;
   }
@@ -298,8 +287,6 @@ export class Store {
   #copies: Map<string, unknown> | undefined;
   #sent = 0;
   #delivered = 0;
-  #p: boolean[] | undefined;
-  #f: boolean[] | undefined;
   #heard: Map<number, Sent[]> | undefined;
   #asserted: Set<string> | undefined;
   sg = 0;
@@ -343,14 +330,7 @@ export class Store {
     (await this.#transport.send([statement], false))[0]!.rows;
 
   #pend(row: Row, field: string, spell?: () => unknown, named = false) {
-    return new Pending(
-      row,
-      field,
-      `@${++this.#made}`,
-      this.#log.length,
-      spell,
-      named
-    );
+    return new Pending(row, field, `@${++this.#made}`, spell, named);
   }
 
   #putKnown(name: string, row: Row) {
@@ -376,7 +356,6 @@ export class Store {
       this.#presumed =
       this.#used =
       this.#left =
-      this.#f =
         undefined;
     this.#log = [];
     this.#stale = new Map();
@@ -449,7 +428,7 @@ export class Store {
         else if (++races > 3)
           throw new NotFoundError(nameOf(model), this.op.operation);
         else this.#answers = undefined;
-        this.#asserted = this.#outcomes = this.#p = undefined;
+        this.#asserted = this.#outcomes = undefined;
         this.#sent = 0;
       }
     }
@@ -578,7 +557,6 @@ export class Store {
         });
     }
     await this.#deliver(steps, false);
-    if (this.#sent > this.#delivered) this.#p = this.#f;
     this.#delivered = this.#sent;
   }
 
@@ -1007,7 +985,7 @@ export class Store {
     for (const field of decided) row[field] = this.#pend(row, field);
     const name = this.#name(model, row);
     if (!this.#known?.has(name)) this.#putKnown(name, row);
-    const meta: Meta = { m: model, c: true, a: this.#log.length, b: computed };
+    const meta: Meta = { m: model, c: true, b: computed };
     this.#putMeta(row, meta);
     this.#note({
       k: "i",
@@ -1058,7 +1036,7 @@ export class Store {
     for (const other of dependentsOf(this.#schema, model)) this.#spoil(other);
   }
 
-  #follow(row: Row, before: Row, save?: boolean): void {
+  #follow(row: Row, before: Row): void {
     const schema = this.#schema;
     const { m } = this.#about(row);
     for (const edge of holders(schema, m)) {
@@ -1084,7 +1062,7 @@ export class Store {
           continue;
         const was = { ...child };
         for (const pair of edge.pairs) {
-          if (save && meta.c && !(pair.target in (meta.b ??= {})))
+          if (meta.c && !(pair.target in (meta.b ??= {})))
             meta.b[pair.target] = was[pair.target];
           child[pair.target] = row[pair.source];
           (meta.w ??= new Set()).add(pair.target);
@@ -1093,7 +1071,7 @@ export class Store {
           this.#putKnown(this.#name(meta.m, child), child);
           meta.v = true;
         }
-        this.#follow(child, was, save);
+        this.#follow(child, was);
       }
     }
   }
@@ -1103,15 +1081,15 @@ export class Store {
     set: Input,
     writes?: readonly string[],
     joined?: Membership,
-    removes = false,
-    of?: Row
+    removes = false
   ): void {
     const setKeys = objKeys(set);
     if (setKeys.length === 0) return;
     const meta = this.#about(row);
     const model = meta.m;
+    const schema = this.#schema;
     const key = this.#key(row);
-    const keys = this.#schema.keys(model);
+    const keys = schema.keys(model);
     if (
       meta.n !== undefined &&
       setKeys.some(
@@ -1126,21 +1104,10 @@ export class Store {
     const hears: string[] = [];
     const before = { ...row };
     const q = this.#q;
-    const made = meta.a;
-    let computed = Boolean(
-      meta.c &&
-        (this.#missed?.size || (of && (this.#about(of)?.a ?? -1) > made!))
-    );
     for (const field of setKeys) {
       const value = set[field];
       const update = readUpdate(value);
       (meta.w ??= new Set()).add(field);
-      if (
-        (meta.b && field in meta.b) ||
-        update.kind !== "value" ||
-        (meta.c && update.value instanceof Pending && update.value.a > made!)
-      )
-        computed = true;
       if (update.kind === "value") row[field] = update.value;
       else {
         const stood = before[field];
@@ -1161,25 +1128,25 @@ export class Store {
       }
     }
     let keyMoved = false;
-    for (const field of keys)
-      if (field in set) {
-        keyMoved = true;
-        if (row[field] instanceof Pending || !q.same(row[field], before[field]))
-          meta.s ??= before;
-      }
+    let refMoved = false;
+    const moved = (field: string) => {
+      if (!(field in set)) return false;
+      if (row[field] instanceof Pending || !q.same(row[field], before[field]))
+        meta.s ??= before;
+      return true;
+    };
+    for (const field of keys) if (moved(field)) keyMoved = refMoved = true;
+    for (const edge of holders(schema, model))
+      for (const pair of edge.pairs) if (moved(pair.source)) refMoved = true;
     if (keyMoved) {
       (this.#left ??= new Set()).add(this.#name(model, before));
       this.#putKnown(this.#name(model, row), row);
+    }
+    if (refMoved) {
       meta.v = true;
       this.#cascades(model);
     }
-    let fold = false;
-    if (meta.c && !computed) {
-      const cur = (this.#f ??= []);
-      cur.push((fold = this.#p?.[cur.length] ?? made! >= this.#sent));
-    }
-    this.#follow(row, before, !fold);
-    if (fold) return;
+    this.#follow(row, before);
     if (meta.c) {
       const b = (meta.b ??= {});
       for (const field of setKeys) if (!(field in b)) b[field] = before[field];
@@ -1236,13 +1203,6 @@ export class Store {
       return;
     }
     meta.g = true;
-    const made = this.#log.findIndex(
-      (entry) => entry.k === "i" && entry.r === row
-    );
-    if (made >= this.#sent) {
-      this.#log.splice(made, 1);
-      return;
-    }
     this.#note({
       k: "d",
       r: row,

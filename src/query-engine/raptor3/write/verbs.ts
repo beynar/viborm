@@ -614,14 +614,7 @@ export class Verbs {
       const by = mine?.get(field);
       if (by) depends(by[1], by[0], verb, "membership");
     }
-    this.#store.u(
-      row,
-      this.#moved(row, edge, takes),
-      undefined,
-      edge,
-      false,
-      parent
-    );
+    this.#store.u(row, this.#moved(row, edge, takes), undefined, edge);
   }
 
   #leave(parent: Row, edge: Membership, row: Row) {
