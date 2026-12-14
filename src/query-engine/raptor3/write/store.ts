@@ -1725,15 +1725,28 @@ export class Store {
     const last = to === log.length;
     let scratch: [string, AnyModel] | undefined;
     const span = log.slice(sentFrom, to);
+    const settled = (row: Row): Input => {
+      const computes = about(row).b;
+      const values: Input = {};
+      for (const field in row) {
+        const value =
+          computes && field in computes ? computes[field] : row[field];
+        if (
+          value !== undefined &&
+          !(value instanceof Pending && value.r === row)
+        )
+          values[field] = value;
+      }
+      return values;
+    };
     const needed = new Map<Row, number>();
-    const needs = (values: readonly (Input | undefined)[], ownRow?: Row) => {
+    const needs = (values: readonly (Input | undefined)[]) => {
       const rows = new Set<Row>();
       for (const each of values)
         if (each)
           for (const field in each) {
             const value = each[field];
-            if (value instanceof Pending && value.r !== ownRow)
-              rows.add(value.r);
+            if (value instanceof Pending) rows.add(value.r);
           }
       for (const row of rows) needed.set(row, (needed.get(row) ?? 0) + 1);
     };
@@ -1745,7 +1758,7 @@ export class Store {
       const e = log[at]!;
       const { k } = e;
       if (at < to && k !== "n" && k !== "r") writes++;
-      if (k === "i") needs([e.r], e.r);
+      if (k === "i") needs([settled(e.r)]);
       else if (k === "u") needs([e.y, e.s]);
       else if (k === "d") needs([e.y]);
       else if (k === "l" || k === "x") needs(e.ks.flat());
@@ -2018,20 +2031,6 @@ export class Store {
         ]);
       else ask(answer.q, this.#q.text(where), "read", key, undefined, held);
     }
-    const settled = (row: Row): Input => {
-      const computes = about(row).b;
-      const values: Input = {};
-      for (const field in row) {
-        const value =
-          computes && field in computes ? computes[field] : row[field];
-        if (
-          value !== undefined &&
-          !(value instanceof Pending && value.r === row)
-        )
-          values[field] = value;
-      }
-      return values;
-    };
     later.sort(([a], [b]) => a - b);
     for (let at = sentFrom; at < to; at++) {
       const entry = log[at]!;
