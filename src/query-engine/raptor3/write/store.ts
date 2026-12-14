@@ -1137,8 +1137,9 @@ export class Store {
           update.value instanceof Pending &&
           update.value.a > made) ||
         (of !== undefined && (this.#meta?.get(of)?.a ?? -1) > made);
+      let stood: unknown;
       if (update.kind !== "value" || later) {
-        const stood = row[field];
+        stood = row[field];
         if (
           meta.c &&
           !(
@@ -1151,7 +1152,6 @@ export class Store {
       }
       if (update.kind === "value") row[field] = update.value;
       else {
-        const stood = row[field];
         row[field] = this.#pend(
           row,
           field,
@@ -1173,10 +1173,7 @@ export class Store {
     for (const field of keys)
       if (field in set) {
         keyMoved = true;
-        if (
-          row[field] instanceof Pending ||
-          !this.#q.same(row[field], before[field])
-        )
+        if (row[field] instanceof Pending || !q.same(row[field], before[field]))
           keyChanged = true;
       }
     if (keyChanged) meta.s ??= before;
@@ -1187,7 +1184,12 @@ export class Store {
       this.#cascades(model);
     }
     this.#follow(row, before);
-    if (meta.c && !computed) return;
+    if (
+      meta.c &&
+      !computed &&
+      (meta.a! >= this.#sent || this.#log.length < this.#sent)
+    )
+      return;
     this.#note({
       k: "u",
       r: row,
