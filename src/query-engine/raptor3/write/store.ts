@@ -1057,7 +1057,7 @@ export class Store {
     for (const other of dependentsOf(this.#schema, model)) this.#spoil(other);
   }
 
-  #follow(row: Row, before: Row): void {
+  #follow(row: Row, before: Row, save?: boolean): void {
     const schema = this.#schema;
     const { m } = this.#about(row);
     for (const edge of holders(schema, m)) {
@@ -1083,6 +1083,8 @@ export class Store {
           continue;
         const was = { ...child };
         for (const pair of edge.pairs) {
+          if (save && meta.c && !(meta.b && pair.target in meta.b))
+            (meta.b ??= {})[pair.target] = was[pair.target];
           child[pair.target] = row[pair.source];
           (meta.w ??= new Set()).add(pair.target);
         }
@@ -1090,7 +1092,7 @@ export class Store {
           this.#putKnown(this.#name(meta.m, child), child);
           meta.v = true;
         }
-        this.#follow(child, was);
+        this.#follow(child, was, save);
       }
     }
   }
@@ -1124,10 +1126,10 @@ export class Store {
     const before = { ...row };
     let computed = false;
     const q = this.#q;
-    const made = meta.a ?? Number.POSITIVE_INFINITY;
+    const made = meta.a;
     const after =
-      (of && (this.#about(of)?.a ?? -1) > made) ||
-      (meta.c && this.#missed?.size);
+      meta.c &&
+      (this.#missed?.size || (of && (this.#about(of)?.a ?? -1) > made!));
     for (const field of setKeys) {
       const value = set[field];
       const update = readUpdate(value);
@@ -1136,7 +1138,7 @@ export class Store {
       if (
         after ||
         update.kind !== "value" ||
-        (update.value instanceof Pending && update.value.a > made)
+        (meta.c && update.value instanceof Pending && update.value.a > made!)
       ) {
         stood = row[field];
         if (
@@ -1180,13 +1182,13 @@ export class Store {
       meta.v = true;
       this.#cascades(model);
     }
-    this.#follow(row, before);
+    let fold = false;
     if (meta.c && !computed) {
       const cur = (this.#f ??= []);
-      const fold = this.#p?.[cur.length] ?? made >= this.#sent;
-      cur.push(fold);
-      if (fold) return;
+      cur.push((fold = this.#p?.[cur.length] ?? made! >= this.#sent));
     }
+    this.#follow(row, before, !fold);
+    if (fold) return;
     this.#note({
       k: "u",
       r: row,
