@@ -3337,6 +3337,10 @@ function expectedStoreLifecycle(kind: StoreLifecycleCase): unknown {
             subs: [{ rowId: "r_renamed", label: "sub-cascaded" }],
           },
         },
+        cascadeThenReassignChild: {
+          parent1Code: 11,
+          childParentCode: 30,
+        },
       };
     default: {
       const _never: never = kind;
@@ -4366,6 +4370,117 @@ async function runStoreLifecycleCase(
       },
     });
 
+    // 4h: Queued cascade on a newly created parent (`code: 10` -> `{ increment: 1 }`)
+    // followed by a literal reassignment of the newly created child's cascading FK
+    // to another parent (`code: 30`). Because `child.parentCode` was saved in `meta.b`
+    // for the prefix INSERT (`10`), the later literal write (`30`) must NOT fold away
+    // into the INSERT — it must queue an UPDATE after the cascade so `30` persists.
+    const cBoard = s.model({
+      id: s.string().id(),
+      pCreate: s.toMany(() => cParent).name("pCreate"),
+      kCreate: s.toMany(() => cKid).name("kCreate"),
+      pBump: s.toMany(() => cParent).name("pBump"),
+      kMove: s.toMany(() => cKid).name("kMove"),
+    });
+    const cParent = s.model({
+      id: s.string().id(),
+      code: s.int().unique(),
+      createBoardId: s.string(),
+      bumpBoardId: s.string(),
+      createBoard: s
+        .toOne(() => cBoard)
+        .name("pCreate")
+        .fields("createBoardId")
+        .references("id")
+        .onDelete("cascade"),
+      bumpBoard: s
+        .toOne(() => cBoard)
+        .name("pBump")
+        .fields("bumpBoardId")
+        .references("id")
+        .onDelete("cascade"),
+      kids: s.toMany(() => cKid),
+    });
+    const cKid = s.model({
+      id: s.string().id(),
+      parentCode: s.int(),
+      createBoardId: s.string(),
+      moveBoardId: s.string(),
+      createBoard: s
+        .toOne(() => cBoard)
+        .name("kCreate")
+        .fields("createBoardId")
+        .references("id")
+        .onDelete("cascade"),
+      moveBoard: s
+        .toOne(() => cBoard)
+        .name("kMove")
+        .fields("moveBoardId")
+        .references("id")
+        .onDelete("cascade"),
+      parent: s
+        .toOne(() => cParent)
+        .fields("parentCode")
+        .references("code")
+        .onUpdate("cascade")
+        .onDelete("cascade"),
+    });
+    const cClient = createClient({
+      schema: { cBoard, cParent, cKid },
+      driver: new SQLite3Driver(),
+    });
+    let cascadeThenReassignChild: {
+      parent1Code: number | null;
+      childParentCode: number | null;
+    };
+    try {
+      await push(cClient);
+      await cClient.cBoard.create({
+        data: {
+          id: "cb1",
+          pCreate: {
+            create: [{ id: "cp-existing", code: 30, bumpBoardId: "cb1" }],
+          },
+        },
+      });
+      const cascadeReassign = await runObserved(() =>
+        cClient.cBoard.update({
+          where: { id: "cb1" },
+          data: {
+            pCreate: {
+              create: [{ id: "cp-new", code: 10, bumpBoardId: "cb1" }],
+            },
+            kCreate: {
+              create: [{ id: "ck-new", parentCode: 10, moveBoardId: "cb1" }],
+            },
+            pBump: {
+              update: [
+                { where: { id: "cp-new" }, data: { code: { increment: 1 } } },
+              ],
+            },
+            kMove: {
+              update: [{ where: { id: "ck-new" }, data: { parentCode: 30 } }],
+            },
+          },
+        })
+      );
+      if (!cascadeReassign.ok) return cascadeReassign.error;
+      const freshParent = await cClient.cParent.findUnique({
+        where: { id: "cp-new" },
+        select: { code: true },
+      });
+      const freshKid = await cClient.cKid.findUnique({
+        where: { id: "ck-new" },
+        select: { parentCode: true },
+      });
+      cascadeThenReassignChild = {
+        parent1Code: freshParent?.code ?? null,
+        childParentCode: freshKid?.parentCode ?? null,
+      };
+    } finally {
+      await cClient.$disconnect();
+    }
+
     return {
       pushSpliceTags: pushSplice.value.first.map((r) => ({
         id: r.id,
@@ -4405,6 +4520,7 @@ async function runStoreLifecycleCase(
         oldPresent: oldNewRow !== null,
         renamed: renamedRow,
       },
+      cascadeThenReassignChild,
     };
   } finally {
     await client.$disconnect();
