@@ -111,7 +111,7 @@ jobs:
         run: |
           mkdir -p soak-artifacts
           if [ -f soak-artifacts/soak-pg.log ]; then
-            grep -E '\[soak:.*Replay:|\[soak:rss\]|Error:' soak-artifacts/soak-pg.log \
+            grep -E '\[soak:.*Replay:|\[soak:rss\]|\[soak:latency|Error:' soak-artifacts/soak-pg.log \
               > soak-artifacts/soak-pg-replay.txt || true
           fi
 
@@ -185,7 +185,7 @@ jobs:
         run: |
           mkdir -p soak-artifacts
           if [ -f soak-artifacts/soak-mysql.log ]; then
-            grep -E '\[soak:.*Replay:|\[soak:rss\]|Error:' soak-artifacts/soak-mysql.log \
+            grep -E '\[soak:.*Replay:|\[soak:rss\]|\[soak:latency|Error:' soak-artifacts/soak-mysql.log \
               > soak-artifacts/soak-mysql-replay.txt || true
           fi
 

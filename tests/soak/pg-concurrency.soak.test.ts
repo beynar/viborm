@@ -13,7 +13,9 @@ import { describe, test } from "vitest";
 import {
   createPgSoakSchema,
   createSeededRng,
+  createSoakLatencyTracker,
   logRss,
+  logSoakLatencies,
   pollUntil,
   type RetryStats,
   resolveSoakConfig,
@@ -95,6 +97,7 @@ async function runPgSoak(options: {
     deadlocks: 0,
     timeoutsOrContention: 0,
   };
+  const latencies = createSoakLatencyTracker();
   const committedCardIds = new Set<string>([
     "seed-card-0",
     "seed-card-1",
@@ -133,6 +136,7 @@ async function runPgSoak(options: {
         rng,
         stats,
         committedCardIds,
+        latencies,
         enableSavepoints: true,
       });
 
@@ -144,6 +148,7 @@ async function runPgSoak(options: {
     }
 
     logRss(`${options.label}:after-rounds`);
+    logSoakLatencies(options.label, latencies);
     console.log(
       `[soak:${options.label}] Completed ${config.rounds} rounds x ${config.workers} workers (retries=${stats.transientRetries}, deadlocks=${stats.deadlocks}, timeouts=${stats.timeoutsOrContention})`
     );

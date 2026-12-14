@@ -19,7 +19,8 @@ import { isKey, ordering, orderingKey } from "@src/ordering";
  *   auto-maintained materialized views == live recomputed queries on `sale`).
  * - Typed concurrency error retries ONLY (`VibORMError`: deadlock, serialization, contention,
  *   lock/statement timeout); any untyped/unknown crash fails immediately.
- * - ZERO assertions on memory, latency, or throughput (RSS is logged for trend visibility only).
+ * - ZERO assertions on memory, latency, or throughput (RSS and p50/p95/p99
+ *   operation latencies are logged for trend visibility only).
  */
 
 export interface SoakConfig {
@@ -225,6 +226,113 @@ export function logRss(label: string): void {
   console.log(`[soak:rss] ${label}: ${rssMiB} MiB`);
 }
 
+export type SoakOpKind =
+  | "transfer"
+  | "orderingAppend"
+  | "orderingMove"
+  | "saleMutation";
+
+export const SOAK_OP_KINDS: readonly SoakOpKind[] = [
+  "transfer",
+  "orderingAppend",
+  "orderingMove",
+  "saleMutation",
+];
+
+export interface SoakLatencyTracker {
+  readonly samples: Record<SoakOpKind, number[]>;
+}
+
+export interface SoakLatencySummary {
+  readonly count: number;
+  readonly p50Ms: number;
+  readonly p95Ms: number;
+  readonly p99Ms: number;
+  readonly maxMs: number;
+  readonly tailRatio: number;
+}
+
+export function createSoakLatencyTracker(): SoakLatencyTracker {
+  return {
+    samples: {
+      transfer: [],
+      orderingAppend: [],
+      orderingMove: [],
+      saleMutation: [],
+    },
+  };
+}
+
+export function recordSoakLatency(
+  tracker: SoakLatencyTracker | undefined,
+  op: SoakOpKind,
+  durationMs: number
+): void {
+  if (!tracker) return;
+  tracker.samples[op].push(
+    Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0
+  );
+}
+
+export function computePercentile(
+  sorted: readonly number[],
+  percentile: number
+): number {
+  if (sorted.length === 0) return 0;
+  const clamped = Math.min(100, Math.max(0, percentile));
+  const rank = Math.ceil((clamped / 100) * sorted.length);
+  const idx = Math.min(sorted.length - 1, Math.max(0, rank - 1));
+  return sorted[idx]!;
+}
+
+export function summarizeSoakLatencies(
+  tracker: SoakLatencyTracker
+): Record<SoakOpKind, SoakLatencySummary> {
+  const out = {} as Record<SoakOpKind, SoakLatencySummary>;
+  for (const op of SOAK_OP_KINDS) {
+    const sorted = [...tracker.samples[op]].sort((a, b) => a - b);
+    const count = sorted.length;
+    if (count === 0) {
+      out[op] = {
+        count: 0,
+        p50Ms: 0,
+        p95Ms: 0,
+        p99Ms: 0,
+        maxMs: 0,
+        tailRatio: 0,
+      };
+      continue;
+    }
+    const p50Ms = computePercentile(sorted, 50);
+    const p95Ms = computePercentile(sorted, 95);
+    const p99Ms = computePercentile(sorted, 99);
+    const maxMs = sorted[count - 1]!;
+    const tailRatio = p99Ms / Math.max(p50Ms, 0.1);
+    out[op] = { count, p50Ms, p95Ms, p99Ms, maxMs, tailRatio };
+  }
+  return out;
+}
+
+export function logSoakLatencies(
+  label: string,
+  tracker: SoakLatencyTracker
+): Record<SoakOpKind, SoakLatencySummary> {
+  const summary = summarizeSoakLatencies(tracker);
+  for (const op of SOAK_OP_KINDS) {
+    const s = summary[op];
+    if (s.count === 0) continue;
+    console.log(
+      `[soak:latency] ${label} ${op}: n=${s.count} p50=${s.p50Ms.toFixed(1)}ms p95=${s.p95Ms.toFixed(1)}ms p99=${s.p99Ms.toFixed(1)}ms max=${s.maxMs.toFixed(1)}ms tail=${s.tailRatio.toFixed(1)}x`
+    );
+    if (s.count >= 20 && s.p99Ms > 2000 && s.tailRatio > 25) {
+      console.warn(
+        `[soak:latency:warning] ${label} ${op}: extreme tail spike (p99=${s.p99Ms.toFixed(1)}ms, p50=${s.p50Ms.toFixed(1)}ms, tail=${s.tailRatio.toFixed(1)}x)`
+      );
+    }
+  }
+  return summary;
+}
+
 // =============================================================================
 // Shared Soak Schema (Accounts + Ordered Cards + Auto-Maintained Views)
 // =============================================================================
@@ -409,9 +517,11 @@ export async function runSoakRound(options: {
   readonly rng: SeededRng;
   readonly stats: RetryStats;
   readonly committedCardIds: Set<string>;
+  readonly latencies?: SoakLatencyTracker;
   readonly enableSavepoints?: boolean;
 }): Promise<void> {
-  const { client, round, workers, rng, stats, committedCardIds } = options;
+  const { client, round, workers, rng, stats, committedCardIds, latencies } =
+    options;
   const enableSavepoints = options.enableSavepoints ?? true;
 
   await Promise.all(
@@ -436,6 +546,7 @@ export async function runSoakRound(options: {
           const abortOuter = wRng.int(0, 4) === 0;
           const trySavepointRollback = enableSavepoints && wRng.int(0, 2) === 0;
 
+          const startedAt = performance.now();
           await withBoundedConcurrencyRetry(
             async () => {
               try {
@@ -487,6 +598,11 @@ export async function runSoakRound(options: {
             wRng,
             stats
           );
+          recordSoakLatency(
+            latencies,
+            "transfer",
+            performance.now() - startedAt
+          );
           continue;
         }
 
@@ -496,6 +612,7 @@ export async function runSoakRound(options: {
           if (doAppend) {
             const cardId = `r${round}-w${workerIdx}-s${step}`;
             const board = wRng.pick(BOARD_IDS);
+            const startedAt = performance.now();
             await withBoundedConcurrencyRetry(
               async () => {
                 // Idempotent retry: only create if not already created before a timeout.
@@ -506,11 +623,17 @@ export async function runSoakRound(options: {
               wRng,
               stats
             );
+            recordSoakLatency(
+              latencies,
+              "orderingAppend",
+              performance.now() - startedAt
+            );
             committedCardIds.add(cardId);
           } else {
             const targetId = `seed-card-${wRng.int(0, 3)}`;
             const targetBoard = wRng.pick(BOARD_IDS);
             const pos = wRng.int(0, 1) === 0 ? "first" : "last";
+            const startedAt = performance.now();
             await withBoundedConcurrencyRetry(
               async () => {
                 try {
@@ -527,6 +650,11 @@ export async function runSoakRound(options: {
               wRng,
               stats
             );
+            recordSoakLatency(
+              latencies,
+              "orderingMove",
+              performance.now() - startedAt
+            );
           }
           continue;
         }
@@ -539,6 +667,7 @@ export async function runSoakRound(options: {
         const status = wRng.int(0, 2) === 0 ? "draft" : "paid";
         const amount = wRng.int(5, 250);
         const mutationKind = wRng.int(0, 3);
+        const startedAt = performance.now();
 
         await withBoundedConcurrencyRetry(
           async () => {
@@ -583,6 +712,11 @@ export async function runSoakRound(options: {
           },
           wRng,
           stats
+        );
+        recordSoakLatency(
+          latencies,
+          "saleMutation",
+          performance.now() - startedAt
         );
       }
     })

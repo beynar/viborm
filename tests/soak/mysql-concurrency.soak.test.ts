@@ -13,7 +13,9 @@ import { describe, expect, test } from "vitest";
 import {
   createMysqlSoakSchema,
   createSeededRng,
+  createSoakLatencyTracker,
   logRss,
+  logSoakLatencies,
   pollUntil,
   type RetryStats,
   resolveSoakConfig,
@@ -82,6 +84,7 @@ describe.skipIf(!MYSQL_DOCKER_URL)("MySQL 8.4 concurrency soak", () => {
       deadlocks: 0,
       timeoutsOrContention: 0,
     };
+    const latencies = createSoakLatencyTracker();
     const committedCardIds = new Set<string>([
       "seed-card-0",
       "seed-card-1",
@@ -104,6 +107,7 @@ describe.skipIf(!MYSQL_DOCKER_URL)("MySQL 8.4 concurrency soak", () => {
           rng,
           stats,
           committedCardIds,
+          latencies,
           enableSavepoints: true,
         });
 
@@ -115,6 +119,7 @@ describe.skipIf(!MYSQL_DOCKER_URL)("MySQL 8.4 concurrency soak", () => {
       }
 
       logRss("mysql84:after-rounds");
+      logSoakLatencies("mysql84", latencies);
       console.log(
         `[soak:mysql84] Completed ${config.rounds} rounds x ${config.workers} workers (retries=${stats.transientRetries}, deadlocks=${stats.deadlocks}, timeouts=${stats.timeoutsOrContention})`
       );
