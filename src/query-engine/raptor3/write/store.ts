@@ -1008,7 +1008,7 @@ export class Store {
         const [said] = got.length > 0 ? this.w.tld(model, got, sent!.rows) : [];
         for (const [field, p] of pends) {
           const value =
-            said !== undefined && field in said
+            said && field in said
               ? said[field]
               : sent!.insertId !== undefined && isInc(model, field)
                 ? sent!.insertId
@@ -1721,7 +1721,7 @@ export class Store {
       return values;
     };
     const needed = new Map<Row, number>();
-    const demanded = new Map<Row, Set<string>>();
+    const demanded = new Map<Row, string[]>();
     const needs = (values: readonly (Input | undefined)[]) => {
       const rows = new Set<Row>();
       for (const each of values)
@@ -1730,9 +1730,7 @@ export class Store {
             const value = each[field];
             if (value instanceof Pending) {
               rows.add(value.r);
-              let fs = demanded.get(value.r);
-              if (!fs) demanded.set(value.r, (fs = new Set()));
-              fs.add(value.f);
+              pushTo(demanded, value.r, value.f);
             }
           }
       for (const row of rows) needed.set(row, (needed.get(row) ?? 0) + 1);
@@ -1753,6 +1751,8 @@ export class Store {
       else if (k === "l" || k === "x") needs(e.ks.flat());
       else if (k === "r") needs(e.rs.map((row) => this.#key(row)));
     }
+    for (const [q] of this.#missed?.values() ?? []) needs([q?.member?.of]);
+    for (const [q] of this.#presumed?.values() ?? []) needs([q.member?.of]);
     const passed = (row: Row | undefined) =>
       sentFrom > 0 && row && this.#changed(row);
     const confirms = new Map<Entry, Question>();
@@ -2095,7 +2095,7 @@ export class Store {
         }
         const askFields = demanded.get(entry.r);
         const needFields = askFields
-          ? decided.filter((field) => askFields.has(field))
+          ? decided.filter((field) => askFields.includes(field))
           : decided;
         const hears =
           (both || !read) && needFields.length > 0 && needed.has(entry.r);
