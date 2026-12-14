@@ -3342,6 +3342,11 @@ function expectedStoreLifecycle(kind: StoreLifecycleCase): unknown {
           childParentCode: 30,
           mixedParent: { code: 21, counter: 6, note: "after" },
           mixedChildParentCode: 21,
+          autoParentReassignPg: {
+            boardId: "ab1",
+            kidCounter: 1,
+            movedToExisting: true,
+          },
         },
       };
     default: {
@@ -4450,6 +4455,11 @@ async function runStoreLifecycleCase(
         note: string | null;
       } | null;
       mixedChildParentCode: number | null;
+      autoParentReassignPg: {
+        boardId: string;
+        kidCounter: number | null;
+        movedToExisting: boolean;
+      };
     };
     try {
       await push(cClient);
@@ -4542,11 +4552,112 @@ async function runStoreLifecycleCase(
         where: { id: "ck-mixed" },
         select: { parentCode: true },
       });
+      // 4i. PostgreSQL (PGlite): auto-increment parent created with a child
+      //     whose mixed queued update increments a counter and reassigns
+      //     parentId to an existing parent while selecting ONLY the root key.
+      //     Dependency scanning must see the saved Pending parentId in
+      //     settled(child) so PostgreSQL emits RETURNING id on the parent INSERT.
+      const aBoard = s.model({
+        id: s.string().id(),
+        parents: s.toMany(() => aParent),
+        kids: s.toMany(() => aKid),
+      });
+      const aParent = s.model({
+        id: s.int().id().increment(),
+        boardId: s.string(),
+        board: s
+          .toOne(() => aBoard)
+          .fields("boardId")
+          .references("id")
+          .onDelete("cascade"),
+        kids: s.toMany(() => aKid),
+      });
+      const aKid = s.model({
+        id: s.string().id(),
+        counter: s.int().default(0),
+        parentId: s.int(),
+        boardId: s.string(),
+        parent: s
+          .toOne(() => aParent)
+          .fields("parentId")
+          .references("id")
+          .onDelete("cascade"),
+        board: s
+          .toOne(() => aBoard)
+          .fields("boardId")
+          .references("id")
+          .onDelete("cascade"),
+      });
+      const pg = getPglite();
+      const autoNs = nextNs("store_autoparent");
+      await pg.exec(`CREATE SCHEMA "${autoNs}";`);
+      const pgAutoClient = createClient({
+        schema: { aBoard, aParent, aKid },
+        driver: new PGliteDriver({ client: pg, namespace: autoNs }),
+      });
+      let autoParentReassignPg: {
+        boardId: string;
+        kidCounter: number | null;
+        movedToExisting: boolean;
+      };
+      try {
+        await push(pgAutoClient);
+        await pgAutoClient.aBoard.create({
+          data: { id: "ab1" },
+        });
+        const existingParent = await pgAutoClient.aParent.create({
+          data: { boardId: "ab1" },
+          select: { id: true },
+        });
+        const updatedBoard = await runObserved(() =>
+          pgAutoClient.aBoard.update({
+            where: { id: "ab1" },
+            select: { id: true },
+            data: {
+              parents: {
+                create: [
+                  {
+                    kids: {
+                      create: [{ id: "ak-auto", counter: 0, boardId: "ab1" }],
+                    },
+                  },
+                ],
+              },
+              kids: {
+                update: [
+                  {
+                    where: { id: "ak-auto" },
+                    data: {
+                      counter: { increment: 1 },
+                      parentId: existingParent.id,
+                    },
+                  },
+                ],
+              },
+            },
+          })
+        );
+        if (!updatedBoard.ok) return updatedBoard.error;
+        const freshAutoKid = await pgAutoClient.aKid.findUnique({
+          where: { id: "ak-auto" },
+          select: { counter: true, parentId: true },
+        });
+        autoParentReassignPg = {
+          boardId: updatedBoard.value.id,
+          kidCounter: freshAutoKid?.counter ?? null,
+          movedToExisting: freshAutoKid?.parentId === existingParent.id,
+        };
+      } finally {
+        await pgAutoClient.$disconnect();
+        await pg.exec(`DROP SCHEMA IF EXISTS "${autoNs}" CASCADE;`);
+      }
+
       cascadeThenReassignChild = {
         parent1Code: freshParent?.code ?? null,
         childParentCode: freshKid?.parentCode ?? null,
         mixedParent: freshMixedParent,
         mixedChildParentCode: freshMixedKid?.parentCode ?? null,
+        autoParentReassignPg,
       };
     } finally {
       await cClient.$disconnect();
