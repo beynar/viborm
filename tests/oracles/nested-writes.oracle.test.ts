@@ -3310,6 +3310,25 @@ function expectedStoreLifecycle(kind: StoreLifecycleCase): unknown {
           { id: "t1", label: "untouched" },
           { id: "t2", label: "linked-updated" },
         ],
+        twoLateReadFlushes: {
+          id: "r4",
+          tag: "after-flush-1",
+          v: 777,
+          subs: ["sub-flush-1", "sub-flush-2"],
+        },
+        boundaryFoldAudit: {
+          preFlushOnlyAudit: ["INSERT:r_fold:folded-before-flush"],
+          preFlushOnlyStoredTag: "folded-before-flush",
+          bothSidesAudit: [
+            "INSERT:r_both:pre-flush",
+            "UPDATE:r_both:post-flush",
+          ],
+          bothSidesStored: {
+            id: "r_both",
+            tag: "post-flush",
+            subs: ["sub-both"],
+          },
+        },
       };
     default: {
       const _never: never = kind;
@@ -3908,12 +3927,14 @@ async function runStoreLifecycleCase(
     code: s.string(),
     first: s.toMany(() => row).name("first"),
     second: s.toMany(() => row).name("second"),
+    third: s.toMany(() => row).name("third"),
     tags: s.toMany(() => jtag),
   });
   const row = s.model({
     id: s.string().id(),
     firstBoardId: s.string(),
     secondBoardId: s.string(),
+    thirdBoardId: s.string().nullable(),
     v: s.int(),
     tag: s.string(),
     firstBoard: s
@@ -3928,6 +3949,12 @@ async function runStoreLifecycleCase(
       .fields("secondBoardId")
       .references("id")
       .onDelete("cascade"),
+    thirdBoard: s
+      .toOne(() => board)
+      .name("third")
+      .fields("thirdBoardId")
+      .references("id")
+      .onDelete("setNull"),
     subs: s.toMany(() => rowSub),
   });
   const rowSub = s.model({
@@ -3977,8 +4004,20 @@ async function runStoreLifecycleCase(
         tags: { connect: [{ id: "t1" }, { id: "t2" }] },
         first: {
           create: [
-            { id: "r1", secondBoardId: "b1", v: 1, tag: "orig" },
-            { id: "r2", secondBoardId: "b1", v: 100, tag: "orig" },
+            {
+              id: "r1",
+              secondBoardId: "b1",
+              thirdBoardId: "b1",
+              v: 1,
+              tag: "orig",
+            },
+            {
+              id: "r2",
+              secondBoardId: "b1",
+              thirdBoardId: "b1",
+              v: 100,
+              tag: "orig",
+            },
           ],
         },
       },
@@ -4107,6 +4146,166 @@ async function runStoreLifecycleCase(
       orderBy: { id: "asc" },
     });
 
+    // 4e: Two late-read flushes in a single nested write on a newly created row:
+    // First late read flushes [board update, r4 insert]; second late read flushes
+    // [r4 tag update, sub-flush-1 insert]; replay must preserve log slots so the
+    // second post-flush scalar update (`v: 777`) and `sub-flush-2` both execute.
+    const twoFlush = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          title: "TwoFlush",
+          first: {
+            create: [{ id: "r4", secondBoardId: "b1", v: 1, tag: "init" }],
+          },
+          second: {
+            updateMany: [
+              {
+                where: {
+                  id: "r4",
+                  firstBoard: { title: "TwoFlush" },
+                },
+                data: {
+                  tag: "after-flush-1",
+                  subs: { create: [{ label: "sub-flush-1" }] },
+                },
+              },
+              {
+                where: {
+                  id: "r4",
+                  firstBoard: { title: "TwoFlush" },
+                  subs: { some: { label: "sub-flush-1" } },
+                },
+                data: {
+                  v: 777,
+                  subs: { create: [{ label: "sub-flush-2" }] },
+                },
+              },
+            ],
+          },
+        },
+      })
+    );
+    if (!twoFlush.ok) return twoFlush.error;
+    const r4Fresh = await client.row.findUnique({
+      where: { id: "r4" },
+      select: {
+        id: true,
+        tag: true,
+        v: true,
+        subs: { select: { label: true }, orderBy: { label: "asc" } },
+      },
+    });
+
+    // 4f: Folded scalar write sitting at the flush boundary vs genuine post-flush
+    // update, verified with SQLite AFTER INSERT / AFTER UPDATE audit triggers.
+    await client.$executeRawUnsafe(
+      'CREATE TABLE "_row_audit" ("seq" INTEGER PRIMARY KEY AUTOINCREMENT, "entry" TEXT NOT NULL)'
+    );
+    await client.$executeRawUnsafe(
+      `CREATE TRIGGER "_row_audit_ins" AFTER INSERT ON "row" BEGIN INSERT INTO "_row_audit"("entry") VALUES ('INSERT:' || NEW."id" || ':' || NEW."tag"); END`
+    );
+    await client.$executeRawUnsafe(
+      `CREATE TRIGGER "_row_audit_upd" AFTER UPDATE ON "row" BEGIN INSERT INTO "_row_audit"("entry") VALUES ('UPDATE:' || NEW."id" || ':' || NEW."tag"); END`
+    );
+    const readAuditFor = async (rowId: string) => {
+      const rows = await client.$queryRawUnsafe<{ entry: string }>(
+        `SELECT "entry" FROM "_row_audit" WHERE "entry" LIKE '%:${rowId}:%' ORDER BY "seq" ASC`
+      );
+      return rows.map((r) => r.entry);
+    };
+
+    // Part 1: Pre-flush folded write only (`second.update` runs BEFORE `third.updateMany`
+    // late read) — followed by a late read that touches another row (`r1`). Replay must
+    // NOT emit a spurious UPDATE on `r_fold`.
+    const preFlushOnly = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          title: "BoundaryPreOnly",
+          first: {
+            create: [
+              {
+                id: "r_fold",
+                secondBoardId: "b1",
+                thirdBoardId: "b1",
+                v: 1,
+                tag: "init",
+              },
+            ],
+          },
+          second: {
+            update: [
+              {
+                where: { id: "r_fold" },
+                data: { tag: "folded-before-flush" },
+              },
+            ],
+          },
+          third: {
+            updateMany: {
+              where: { id: "r1", firstBoard: { title: "BoundaryPreOnly" } },
+              data: {
+                tag: "r1-boundary",
+                subs: { create: [{ label: "sub-r1-boundary" }] },
+              },
+            },
+          },
+        },
+      })
+    );
+    if (!preFlushOnly.ok) return preFlushOnly.error;
+    const preFlushOnlyAudit = await readAuditFor("r_fold");
+    const rFoldFresh = await client.row.findUnique({
+      where: { id: "r_fold" },
+      select: { tag: true },
+    });
+
+    // Part 2: Both sides of the flush boundary on one newly created row —
+    // `second.update` folds `pre-flush` into INSERT, then `third.updateMany`
+    // forces a late read and applies `post-flush` in exactly one UPDATE.
+    const bothSides = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          title: "BoundaryBoth",
+          first: {
+            create: [
+              {
+                id: "r_both",
+                secondBoardId: "b1",
+                thirdBoardId: "b1",
+                v: 1,
+                tag: "init",
+              },
+            ],
+          },
+          second: {
+            update: [{ where: { id: "r_both" }, data: { tag: "pre-flush" } }],
+          },
+          third: {
+            updateMany: {
+              where: { id: "r_both", firstBoard: { title: "BoundaryBoth" } },
+              data: {
+                tag: "post-flush",
+                subs: { create: [{ label: "sub-both" }] },
+              },
+            },
+          },
+        },
+      })
+    );
+    if (!bothSides.ok) return bothSides.error;
+    const bothSidesAudit = await readAuditFor("r_both");
+    const rBothFresh = await client.row.findUnique({
+      where: { id: "r_both" },
+      select: {
+        id: true,
+        tag: true,
+        subs: { select: { label: true }, orderBy: { label: "asc" } },
+      },
+    });
+
     return {
       pushSpliceTags: pushSplice.value.first.map((r) => ({
         id: r.id,
@@ -4122,6 +4321,26 @@ async function runStoreLifecycleCase(
         itemTags: presumed.value.first.map((r) => r.tag),
       },
       junctionLinkedUpdate: allTags,
+      twoLateReadFlushes: r4Fresh
+        ? {
+            id: r4Fresh.id,
+            tag: r4Fresh.tag,
+            v: r4Fresh.v,
+            subs: r4Fresh.subs.map((s) => s.label),
+          }
+        : null,
+      boundaryFoldAudit: {
+        preFlushOnlyAudit,
+        preFlushOnlyStoredTag: rFoldFresh?.tag ?? null,
+        bothSidesAudit,
+        bothSidesStored: rBothFresh
+          ? {
+              id: rBothFresh.id,
+              tag: rBothFresh.tag,
+              subs: rBothFresh.subs.map((s) => s.label),
+            }
+          : null,
+      },
     };
   } finally {
     await client.$disconnect();
