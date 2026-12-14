@@ -3329,6 +3329,14 @@ function expectedStoreLifecycle(kind: StoreLifecycleCase): unknown {
             subs: ["sub-both"],
           },
         },
+        deferredRenameCascadesChild: {
+          oldPresent: false,
+          renamed: {
+            id: "r_renamed",
+            tag: "new-child",
+            subs: [{ rowId: "r_renamed", label: "sub-cascaded" }],
+          },
+        },
       };
     default: {
       const _never: never = kind;
@@ -3965,6 +3973,7 @@ async function runStoreLifecycleCase(
       .toOne(() => row)
       .fields("rowId")
       .references("id")
+      .onUpdate("cascade")
       .onDelete("cascade"),
   });
   const jtag = s.model({
@@ -4306,6 +4315,57 @@ async function runStoreLifecycleCase(
       },
     });
 
+    // 4g: Deferred PK rename on a newly created row with a cascading child after
+    // a late read (`first` creates `r_new` + `sub-cascaded`, `second.updateMany`
+    // triggers a late read on `r1`, `third.update` renames `r_new` -> `r_renamed`).
+    // Both prefix INSERTs must carry `r_new` so FK validation succeeds, then the
+    // queued UPDATE renames `r_new` and cascades `rowSub.rowId` to `r_renamed`.
+    const deferredRename = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          title: "DeferredCascade",
+          first: {
+            create: [
+              {
+                id: "r_new",
+                secondBoardId: "b1",
+                thirdBoardId: "b1",
+                v: 1,
+                tag: "new-child",
+                subs: { create: [{ label: "sub-cascaded" }] },
+              },
+            ],
+          },
+          second: {
+            updateMany: {
+              where: { id: "r1", firstBoard: { title: "DeferredCascade" } },
+              data: {
+                tag: "r1-deferred-cascade",
+                subs: { create: [{ label: "sub-r1-deferred" }] },
+              },
+            },
+          },
+          third: {
+            update: [{ where: { id: "r_new" }, data: { id: "r_renamed" } }],
+          },
+        },
+      })
+    );
+    if (!deferredRename.ok) return deferredRename.error;
+    const oldNewRow = await client.row.findUnique({ where: { id: "r_new" } });
+    const renamedRow = await client.row.findUnique({
+      where: { id: "r_renamed" },
+      select: {
+        id: true,
+        tag: true,
+        subs: {
+          select: { rowId: true, label: true },
+          orderBy: { label: "asc" },
+        },
+      },
+    });
+
     return {
       pushSpliceTags: pushSplice.value.first.map((r) => ({
         id: r.id,
@@ -4340,6 +4400,10 @@ async function runStoreLifecycleCase(
               subs: rBothFresh.subs.map((s) => s.label),
             }
           : null,
+      },
+      deferredRenameCascadesChild: {
+        oldPresent: oldNewRow !== null,
+        renamed: renamedRow,
       },
     };
   } finally {
