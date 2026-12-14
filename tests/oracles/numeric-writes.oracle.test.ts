@@ -12,7 +12,7 @@ import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
 import { PG } from "@schema/scalars/native-types";
 import { sql } from "@sql";
-import { oracleProperty, pass, violation } from "@tanstack/oracles";
+import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import {
   formatObservedProductionError,
   hasErrorIdentity,
@@ -2244,4 +2244,763 @@ test('PostgreSQL native upsert on quoted custom domains ("INT2" over SMALLINT, "
     await domainClient.$disconnect();
     await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
   }
+});
+
+// =============================================================================
+// 2. Advanced Decimal Seam Oracle (`src/query-engine/raptor3/shared/decimal.ts`)
+//    Covers decimal arrays (`decimalMembers`, `decodeDecimalList`), column-ref
+//    domain checks (`sameDecimalDomain`), exact divide-by-zero (`dividesByZero`),
+//    widened `_sum` + `having` (`decimalSumOperand`, `decodeDecimalScalar`),
+//    and internal decimal decoding on live PGlite + SQLite3.
+// =============================================================================
+
+const decLedgerModel = s
+  .model({
+    id: s.string().id(),
+    bucket: s.string(),
+    amount: s.decimal({ precision: 6, scale: 2 }),
+    budget: s.decimal({ precision: 6, scale: 2 }),
+    wideAmount: s.decimal({ precision: 10, scale: 4 }),
+    amounts: s.decimal({ precision: 6, scale: 2 }).array(),
+    tagKey: s.decimal({ precision: 6, scale: 2 }).unique(),
+  })
+  .map("dec_seam_ledger");
+
+const decSeamSchema = { ledger: decLedgerModel };
+
+interface DecSeamRowSpec {
+  readonly bucket: "a" | "b";
+  readonly amountCents: number; // -999999..999999 (precision 6, scale 2 -> -9999.99..9999.99)
+  readonly budgetCents: number;
+  readonly listCents: readonly number[];
+}
+
+type DecSeamScenario =
+  | {
+      readonly kind: "decimalArraysAndFilters";
+      readonly rows: readonly DecSeamRowSpec[];
+      readonly targetCents: number;
+    }
+  | {
+      readonly kind: "widenedSumAndHaving";
+      readonly rows: readonly DecSeamRowSpec[];
+      readonly thresholdCents: number;
+      readonly op: "gt" | "gte" | "equals" | "lt";
+    }
+  | {
+      readonly kind: "columnRefSameAndMismatchedDomain";
+      readonly rows: readonly DecSeamRowSpec[];
+    }
+  | {
+      readonly kind: "divideByZeroSpellings";
+      readonly rows: readonly DecSeamRowSpec[];
+      readonly zeroSpelling: "0" | "0.00" | "-0.00";
+      readonly viaUpdateMany: boolean;
+    }
+  | {
+      readonly kind: "uniqueDecimalCursorAndInternalDecode";
+      readonly rows: readonly DecSeamRowSpec[];
+    };
+
+function centsToDecimalString(cents: number): string {
+  const neg = cents < 0;
+  const abs = Math.abs(cents);
+  const whole = Math.floor(abs / 100);
+  const frac = String(abs % 100).padStart(2, "0");
+  return `${neg ? "-" : ""}${whole}.${frac}`;
+}
+
+function centsToBigIntSumString(totalCents: bigint): string {
+  const neg = totalCents < 0n;
+  const abs = neg ? -totalCents : totalCents;
+  const whole = abs / 100n;
+  const frac = String(abs % 100n).padStart(2, "0");
+  return `${neg ? "-" : ""}${whole}.${frac}`;
+}
+
+const LEADING_ZEROS_RE = /^0+(?=\d)/;
+
+function normalizeDecValue(v: unknown): string {
+  if (v === null || v === undefined) return "null";
+  const raw = String(v);
+  // Canonicalize trailing fractional zeros to fixed scale 2 for parity comparison.
+  const neg = raw.startsWith("-");
+  const body = neg ? raw.slice(1) : raw;
+  const [w = "0", f = ""] = body.split(".");
+  const normW = w.replace(LEADING_ZEROS_RE, "") || "0";
+  const normF = f.padEnd(2, "0").slice(0, 2);
+  if (normW === "0" && normF === "00") return "0.00";
+  return `${neg ? "-" : ""}${normW}.${normF}`;
+}
+
+const decRowSpecArb: fc.Arbitrary<DecSeamRowSpec> = fc.record({
+  bucket: fc.constantFrom<"a" | "b">("a", "b"),
+  // Include high magnitudes (> 5000.00) so sums of 3+ rows overflow precision 6 (9999.99)
+  amountCents: fc.oneof(
+    fc.integer({ min: -999_999, max: 999_999 }),
+    fc.integer({ min: 600_000, max: 999_999 }),
+    fc.integer({ min: -999_999, max: -600_000 })
+  ),
+  budgetCents: fc.integer({ min: -999_999, max: 999_999 }),
+  listCents: fc.array(fc.constantFrom(-1250, 0, 100, 1250, 999_999), {
+    minLength: 0,
+    maxLength: 4,
+  }),
+});
+
+const decRowSpecsArb: fc.Arbitrary<readonly DecSeamRowSpec[]> = fc.array(
+  decRowSpecArb,
+  { minLength: 3, maxLength: 5 }
+);
+
+const EMPTY_CENTS: readonly number[] = [];
+
+const widenedRowsArb: fc.Arbitrary<readonly DecSeamRowSpec[]> = fc.tuple(
+  fc.record({
+    bucket: fc.constant<"a" | "b">("a"),
+    amountCents: fc.integer({ min: 550_000, max: 999_999 }),
+    budgetCents: fc.constant(0),
+    listCents: fc.constant(EMPTY_CENTS),
+  }),
+  fc.record({
+    bucket: fc.constant<"a" | "b">("a"),
+    amountCents: fc.integer({ min: 550_000, max: 999_999 }),
+    budgetCents: fc.constant(0),
+    listCents: fc.constant(EMPTY_CENTS),
+  }),
+  fc.record({
+    bucket: fc.constant<"a" | "b">("a"),
+    amountCents: fc.integer({ min: 550_000, max: 999_999 }),
+    budgetCents: fc.constant(0),
+    listCents: fc.constant(EMPTY_CENTS),
+  }),
+  fc.record({
+    bucket: fc.constant<"a" | "b">("b"),
+    amountCents: fc.integer({ min: -500_000, max: 500_000 }),
+    budgetCents: fc.constant(0),
+    listCents: fc.constant(EMPTY_CENTS),
+  })
+);
+
+const decSeamHistoryArb: fc.Arbitrary<DecSeamScenario> = fc.oneof(
+  fc.record({
+    kind: fc.constant("decimalArraysAndFilters" as const),
+    rows: decRowSpecsArb,
+    targetCents: fc.constantFrom(-1250, 0, 100, 1250, 999_999),
+  }),
+  fc.record({
+    kind: fc.constant("widenedSumAndHaving" as const),
+    rows: widenedRowsArb,
+    thresholdCents: fc.oneof(
+      fc.integer({ min: -100_000, max: 2_500_000 }),
+      fc.constant(1_500_000)
+    ),
+    op: fc.constantFrom<"gt" | "gte" | "equals" | "lt">(
+      "gt",
+      "gte",
+      "equals",
+      "lt"
+    ),
+  }),
+  fc.record({
+    kind: fc.constant("columnRefSameAndMismatchedDomain" as const),
+    rows: decRowSpecsArb,
+  }),
+  fc.record({
+    kind: fc.constant("divideByZeroSpellings" as const),
+    rows: decRowSpecsArb,
+    zeroSpelling: fc.constantFrom<"0" | "0.00" | "-0.00">("0", "0.00", "-0.00"),
+    viaUpdateMany: fc.boolean(),
+  }),
+  fc.record({
+    kind: fc.constant("uniqueDecimalCursorAndInternalDecode" as const),
+    rows: decRowSpecsArb,
+  })
+);
+
+let decSeamEnvPromise: Promise<{
+  pgClient: VibORMClient<VibORMConfig<typeof decSeamSchema>>;
+  sqClient: VibORMClient<VibORMConfig<typeof decSeamSchema>>;
+  sqDriver: SQLite3Driver;
+}> | null = null;
+
+function ensureDecSeamEnv() {
+  if (!decSeamEnvPromise) {
+    decSeamEnvPromise = (async () => {
+      const { pglite } = await ensureNumEnv();
+      const ns = "num_dec_seam";
+      await pglite.exec(`DROP SCHEMA IF EXISTS "${ns}" CASCADE`);
+      await pglite.exec(`CREATE SCHEMA "${ns}"`);
+      const pgDriver = new PGliteDriver({ client: pglite, namespace: ns });
+      const sqDriver = new SQLite3Driver();
+      const pgClient = createClient({
+        schema: decSeamSchema,
+        driver: pgDriver,
+      });
+      const sqClient = createClient({
+        schema: decSeamSchema,
+        driver: sqDriver,
+      });
+      await push(pgClient);
+      await push(sqClient);
+      return { pgClient, sqClient, sqDriver };
+    })();
+  }
+  return decSeamEnvPromise;
+}
+
+afterAll(async () => {
+  if (decSeamEnvPromise) {
+    const env = await decSeamEnvPromise;
+    await env.sqDriver.disconnect();
+  }
+});
+
+function decRowId(idx: number): string {
+  return `dl-${idx}`;
+}
+
+function expectedDecSeamOutcome(h: DecSeamScenario): Record<string, unknown> {
+  const indexed = h.rows.map((r, idx) => ({ ...r, id: decRowId(idx) }));
+  switch (h.kind) {
+    case "decimalArraysAndFilters": {
+      const targetStr = centsToDecimalString(h.targetCents);
+      const hasIds = indexed
+        .filter((r) => r.listCents.includes(h.targetCents))
+        .map((r) => r.id)
+        .sort();
+      const hasEveryIds = indexed
+        .filter(
+          (r) =>
+            r.listCents.includes(h.targetCents) && r.listCents.includes(100)
+        )
+        .map((r) => r.id)
+        .sort();
+      const hasSomeIds = indexed
+        .filter(
+          (r) =>
+            r.listCents.includes(h.targetCents) || r.listCents.includes(-1250)
+        )
+        .map((r) => r.id)
+        .sort();
+      const roundtripLists = [...indexed]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((r) => ({
+          id: r.id,
+          amounts: r.listCents.map(centsToDecimalString),
+        }));
+      return {
+        targetStr,
+        roundtripLists,
+        hasIds,
+        hasEveryIds,
+        hasSomeIds,
+      };
+    }
+    case "widenedSumAndHaving": {
+      const byBucket = new Map<"a" | "b", bigint>();
+      for (const r of indexed) {
+        byBucket.set(
+          r.bucket,
+          (byBucket.get(r.bucket) ?? 0n) + BigInt(r.amountCents)
+        );
+      }
+      const totalAll = indexed.reduce(
+        (sum, r) => sum + BigInt(r.amountCents),
+        0n
+      );
+      const thr = BigInt(h.thresholdCents);
+      const bucketsPassing = [...byBucket.entries()]
+        .filter(([, sum]) => {
+          if (h.op === "gt") return sum > thr;
+          if (h.op === "gte") return sum >= thr;
+          if (h.op === "lt") return sum < thr;
+          return sum === thr;
+        })
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([bucket, sum]) => ({
+          bucket,
+          sum: centsToBigIntSumString(sum),
+        }));
+      return {
+        aggregateSum: centsToBigIntSumString(totalAll),
+        bucketsPassing,
+      };
+    }
+    case "columnRefSameAndMismatchedDomain": {
+      const matchingIds = indexed
+        .filter((r) => r.amountCents > r.budgetCents)
+        .map((r) => r.id)
+        .sort();
+      return {
+        matchingIds,
+        mismatchedRefused: true,
+      };
+    }
+    case "divideByZeroSpellings": {
+      return {
+        refused: true,
+        unchangedAmount: centsToDecimalString(indexed[0]!.amountCents),
+      };
+    }
+    case "uniqueDecimalCursorAndInternalDecode": {
+      const sortedIds = indexed.map((r) => r.id);
+      return {
+        afterCursorIds: sortedIds.slice(1),
+        directTagLookupId: indexed[1]!.id,
+        updatedAmount: centsToDecimalString(
+          indexed[0]!.amountCents > 0
+            ? indexed[0]!.amountCents - 100
+            : indexed[0]!.amountCents + 100
+        ),
+      };
+    }
+    default: {
+      const _exhaustive: never = h;
+      throw new Error(
+        `Unexpected decimal seam scenario: ${String(_exhaustive)}`
+      );
+    }
+  }
+}
+
+async function runDecSeamOnClient(
+  client: VibORMClient<VibORMConfig<typeof decSeamSchema>>,
+  h: DecSeamScenario
+): Promise<Record<string, unknown>> {
+  await client.ledger.deleteMany();
+  for (let i = 0; i < h.rows.length; i += 1) {
+    const r = h.rows[i]!;
+    await client.ledger.create({
+      data: {
+        id: decRowId(i),
+        bucket: r.bucket,
+        amount: centsToDecimalString(r.amountCents),
+        budget: centsToDecimalString(r.budgetCents),
+        wideAmount: `${centsToDecimalString(r.amountCents)}00`,
+        amounts: r.listCents.map(centsToDecimalString),
+        tagKey: centsToDecimalString((i + 1) * 100 + 25),
+      },
+    });
+  }
+
+  if (h.kind === "decimalArraysAndFilters") {
+    const targetStr = centsToDecimalString(h.targetCents);
+    const allRows = await client.ledger.findMany({
+      orderBy: { id: "asc" },
+      select: { id: true, amounts: true },
+    });
+    const hasRows = await client.ledger.findMany({
+      where: { amounts: { has: targetStr } },
+      orderBy: { id: "asc" },
+      select: { id: true },
+    });
+    const hasEveryRows = await client.ledger.findMany({
+      where: { amounts: { hasEvery: [targetStr, "1.00"] } },
+      orderBy: { id: "asc" },
+      select: { id: true },
+    });
+    const hasSomeRows = await client.ledger.findMany({
+      where: { amounts: { hasSome: [targetStr, "-12.50"] } },
+      orderBy: { id: "asc" },
+      select: { id: true },
+    });
+    return {
+      targetStr,
+      roundtripLists: allRows.map((r) => ({
+        id: r.id,
+        amounts: r.amounts.map(normalizeDecValue),
+      })),
+      hasIds: hasRows.map((r) => r.id),
+      hasEveryIds: hasEveryRows.map((r) => r.id),
+      hasSomeIds: hasSomeRows.map((r) => r.id),
+    };
+  }
+
+  if (h.kind === "widenedSumAndHaving") {
+    const agg = await client.ledger.aggregate({
+      _sum: { amount: true },
+    });
+    const thrStr = centsToDecimalString(h.thresholdCents);
+    const grouped = await client.ledger.groupBy({
+      by: ["bucket"],
+      _sum: { amount: true },
+      having: {
+        amount: {
+          _sum: { [h.op]: thrStr },
+        },
+      },
+      orderBy: { bucket: "asc" },
+    });
+    return {
+      aggregateSum: normalizeDecValue(agg._sum.amount),
+      bucketsPassing: grouped.map((g) => ({
+        bucket: g.bucket,
+        sum: normalizeDecValue(g._sum.amount),
+      })),
+    };
+  }
+
+  if (h.kind === "columnRefSameAndMismatchedDomain") {
+    const matching = await client.ledger.findMany({
+      where: {
+        amount: { gt: ({ fields }) => fields.budget },
+      },
+      orderBy: { id: "asc" },
+      select: { id: true },
+    });
+    let mismatchedRefused = false;
+    try {
+      await client.ledger.findMany({
+        where: {
+          amount: { gt: ({ fields }) => fields.wideAmount },
+        },
+        select: { id: true },
+      });
+    } catch {
+      mismatchedRefused = true;
+    }
+    return {
+      matchingIds: matching.map((r) => r.id),
+      mismatchedRefused,
+    };
+  }
+
+  if (h.kind === "divideByZeroSpellings") {
+    const targetId = decRowId(0);
+    let refused = false;
+    try {
+      if (h.viaUpdateMany) {
+        await client.ledger.updateMany({
+          where: { id: targetId },
+          data: { amount: { divide: h.zeroSpelling } },
+        });
+      } else {
+        await client.ledger.update({
+          where: { id: targetId },
+          data: { amount: { divide: h.zeroSpelling } },
+        });
+      }
+    } catch {
+      refused = true;
+    }
+    const reread = await client.ledger.findUnique({
+      where: { id: targetId },
+      select: { amount: true },
+    });
+    return {
+      refused,
+      unchangedAmount: normalizeDecValue(reread?.amount),
+    };
+  }
+
+  // uniqueDecimalCursorAndInternalDecode
+  const afterCursor = await client.ledger.findMany({
+    cursor: { tagKey: centsToDecimalString(125) },
+    skip: 1,
+    orderBy: { tagKey: "asc" },
+    select: { id: true },
+  });
+  const direct = await client.ledger.findUnique({
+    where: { tagKey: centsToDecimalString(225) },
+    select: { id: true },
+  });
+  const delta = h.rows[0]!.amountCents > 0 ? "-1.00" : "1.00";
+  const updated = await client.ledger.update({
+    where: { tagKey: centsToDecimalString(125) },
+    data: { amount: { increment: delta } },
+    select: { amount: true },
+  });
+  return {
+    afterCursorIds: afterCursor.map((r) => r.id),
+    directTagLookupId: direct?.id ?? null,
+    updatedAmount: normalizeDecValue(updated.amount),
+  };
+}
+
+oracleProperty<DecSeamScenario, Record<string, unknown>>({
+  id: "viborm.decimals.lists-refs-and-widened-aggregates",
+  law: {
+    statement:
+      "On PGlite and SQLite3, exact decimal arrays, cross-column domain checks, widened _sum aggregates with having filters, divide-by-zero refusals, and unique decimal cursors/updates match an exact BigInt reference model.",
+    authority:
+      "src/validation/AGENTS.md — fixed-decimal codec; src/query-engine/raptor3/shared/decimal.ts",
+    limits:
+      "Covers precision 6 scale 2 scalar/array columns and precision 10 scale 4 mismatch column on live PGlite and SQLite3.",
+  },
+  owns: [
+    "src/query-engine/raptor3/shared/decimal.ts",
+    "src/validation/primitives/decimal-codec.ts",
+  ],
+  histories: {
+    arbitrary: decSeamHistoryArb,
+    runs: 40,
+    fixedSeeds: [20_261_217],
+    states: [
+      "decimalArraysAndFilters",
+      "widenedSumAndHaving",
+      "columnRefSameAndMismatchedDomain",
+      "divideByZeroSpellings",
+      "uniqueDecimalCursorAndInternalDecode",
+    ],
+    constructed: [
+      {
+        name: "dec-arrays-and-filters",
+        enters: ["decimalArraysAndFilters"],
+        build: () => ({
+          kind: "decimalArraysAndFilters" as const,
+          rows: [
+            {
+              bucket: "a" as const,
+              amountCents: 100,
+              budgetCents: 50,
+              listCents: [100, 1250],
+            },
+            {
+              bucket: "b" as const,
+              amountCents: -200,
+              budgetCents: 0,
+              listCents: [-1250, 0],
+            },
+            {
+              bucket: "a" as const,
+              amountCents: 300,
+              budgetCents: 300,
+              listCents: [999_999, 100],
+            },
+          ],
+          targetCents: 1250,
+        }),
+      },
+      {
+        name: "dec-widened-sum-and-having",
+        enters: ["widenedSumAndHaving"],
+        build: () => ({
+          kind: "widenedSumAndHaving" as const,
+          rows: [
+            {
+              bucket: "a" as const,
+              amountCents: 900_055,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+            {
+              bucket: "a" as const,
+              amountCents: 900_055,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+            {
+              bucket: "a" as const,
+              amountCents: 900_055,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+            {
+              bucket: "b" as const,
+              amountCents: 10_000,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+          ],
+          thresholdCents: 2_000_000,
+          op: "gt" as const,
+        }),
+      },
+      {
+        name: "dec-column-ref-domain-check",
+        enters: ["columnRefSameAndMismatchedDomain"],
+        build: () => ({
+          kind: "columnRefSameAndMismatchedDomain" as const,
+          rows: [
+            {
+              bucket: "a" as const,
+              amountCents: 500,
+              budgetCents: 400,
+              listCents: EMPTY_CENTS,
+            },
+            {
+              bucket: "a" as const,
+              amountCents: 300,
+              budgetCents: 300,
+              listCents: EMPTY_CENTS,
+            },
+            {
+              bucket: "b" as const,
+              amountCents: -100,
+              budgetCents: -200,
+              listCents: EMPTY_CENTS,
+            },
+          ],
+        }),
+      },
+      {
+        name: "dec-divide-by-zero-spellings",
+        enters: ["divideByZeroSpellings"],
+        build: () => ({
+          kind: "divideByZeroSpellings" as const,
+          rows: [
+            {
+              bucket: "a" as const,
+              amountCents: 12_345,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+            {
+              bucket: "b" as const,
+              amountCents: 0,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+            {
+              bucket: "a" as const,
+              amountCents: -500,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+          ],
+          zeroSpelling: "0.00" as const,
+          viaUpdateMany: false,
+        }),
+      },
+      {
+        name: "dec-unique-cursor-and-internal-decode",
+        enters: ["uniqueDecimalCursorAndInternalDecode"],
+        build: () => ({
+          kind: "uniqueDecimalCursorAndInternalDecode" as const,
+          rows: [
+            {
+              bucket: "a" as const,
+              amountCents: 500,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+            {
+              bucket: "b" as const,
+              amountCents: 600,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+            {
+              bucket: "a" as const,
+              amountCents: 700,
+              budgetCents: 0,
+              listCents: EMPTY_CENTS,
+            },
+          ],
+        }),
+      },
+    ],
+  },
+  label: (h) => h.kind,
+  model: expectedDecSeamOutcome,
+  driver: async (h, observe) => {
+    const { pgClient, sqClient } = await ensureDecSeamEnv();
+    try {
+      observe("pglite", await runDecSeamOnClient(pgClient, h));
+    } catch (error) {
+      observe("pglite", observeProductionError(error));
+    }
+    try {
+      observe("sqlite3", await runDecSeamOnClient(sqClient, h));
+    } catch (error) {
+      observe("sqlite3", observeProductionError(error));
+    }
+  },
+  check: (_h, trace, expected) => {
+    for (const dialect of ["pglite", "sqlite3"] as const) {
+      const obs = trace.find((o) => o.checkpoint === dialect);
+      if (!obs) {
+        return violation(
+          dialect,
+          `missing observation for ${dialect}`,
+          "decimal seam exactness holds"
+        );
+      }
+      if (isObservedProductionError(obs.value)) {
+        return violation(
+          dialect,
+          `unexpected production error on ${dialect}: ${formatObservedProductionError(obs.value)}`,
+          "decimal seam exactness holds"
+        );
+      }
+      const d = differs(
+        dialect,
+        "decimal seam exactness holds",
+        obs.value,
+        expected
+      );
+      if (d) return d;
+    }
+    return pass;
+  },
+  reached: (h, trace) =>
+    trace.some((o) => isObservedProductionError(o.value)) ? [] : [h.kind],
+  calibrations: [
+    {
+      name: "rejects widened _sum overflow truncation",
+      law: "decimal seam exactness holds",
+      history: { constructed: "dec-widened-sum-and-having" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "pglite"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as Record<string, unknown>),
+                  aggregateSum: "9999.99",
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "rejects silent acceptance of mismatched decimal domain comparison",
+      law: "decimal seam exactness holds",
+      history: { constructed: "dec-column-ref-domain-check" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "sqlite3"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as Record<string, unknown>),
+                  mismatchedRefused: false,
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "rejects missing decimal array element in filter result",
+      law: "decimal seam exactness holds",
+      history: { constructed: "dec-arrays-and-filters" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "pglite"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as Record<string, unknown>),
+                  hasIds: [],
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "rejects unexpected production error on decimal seam",
+      law: "decimal seam exactness holds",
+      history: { constructed: "dec-arrays-and-filters" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "pglite"
+            ? {
+                ...o,
+                value: observeProductionError(new Error("simulated-dec-fault")),
+              }
+            : o
+        ),
+    },
+  ],
 });
