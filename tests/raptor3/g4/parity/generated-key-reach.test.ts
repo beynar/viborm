@@ -30,6 +30,9 @@ import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import type { QueryResult } from "@drivers";
 import { s } from "@schema";
+import { sql } from "@sql";
+import { defaults, extension } from "@src/extensions";
+import { computed } from "@src/extensions/values";
 import { ordering } from "@src/ordering";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import type Database from "better-sqlite3";
@@ -405,6 +408,147 @@ describe("M1: the key a non-RETURNING provider must already know", () => {
       assert.equal(stored[0]?.slug, "todo");
       assert.equal(typeof stored[0]?.rank, "string");
       assert.notEqual(stored[0]?.rank, "1");
+    } finally {
+      await base.$disconnect();
+    }
+  });
+
+  it("RETURNING prefix includes computed foreign keys demanded only by a deferred #learn lookup", async () => {
+    const board = s
+      .model({
+        id: s.string().id(),
+        createLists: s.toMany(() => list).name("gkLateCreate"),
+        bulkItems: s.toMany(() => item).name("gkLateBulk"),
+        revisitLists: s.toMany(() => list).name("gkLateRevisit"),
+      })
+      .map("m1gk_late_boards");
+    const item = s
+      .model({
+        id: s.string().id(),
+        title: s.string(),
+        boardId: s.string(),
+        board: s
+          .toOne(() => board)
+          .name("gkLateBulk")
+          .fields("boardId")
+          .references("id")
+          .onDelete("cascade"),
+        featuredIn: s.toMany(() => list),
+      })
+      .map("m1gk_late_items");
+    const list = s
+      .model({
+        id: s.int().id().increment(),
+        slug: s.string().unique(),
+        featuredItemId: s.string().nullable(),
+        createBoardId: s.string(),
+        revisitBoardId: s.string(),
+        createBoard: s
+          .toOne(() => board)
+          .name("gkLateCreate")
+          .fields("createBoardId")
+          .references("id")
+          .onDelete("cascade"),
+        revisitBoard: s
+          .toOne(() => board)
+          .name("gkLateRevisit")
+          .fields("revisitBoardId")
+          .references("id")
+          .onDelete("cascade"),
+        featuredItem: s
+          .toOne(() => item)
+          .fields("featuredItemId")
+          .references("id")
+          .onDelete("setNull"),
+        children: s.toMany(() => child),
+      })
+      .map("m1gk_late_lists");
+    const child = s
+      .model({
+        id: s.string().id(),
+        listId: s.int(),
+        list: s
+          .toOne(() => list)
+          .fields("listId")
+          .references("id")
+          .onDelete("cascade"),
+      })
+      .map("m1gk_late_children");
+
+    const driver = new RecordingSQLiteDriver();
+    const base = createClient({
+      schema: { board, item, list, child },
+      driver,
+    });
+    const client = base.$extends(
+      extension(
+        "stamp-featured",
+        defaults({
+          list: {
+            create: {
+              featuredItemId: computed<string>((_ctx, indexes) =>
+                indexes.map(() => sql`'feat-1'`)
+              ),
+            },
+          },
+        })
+      )
+    );
+    try {
+      await syncLiveSchema(base);
+      await client.board.create({
+        data: {
+          id: "b1",
+          bulkItems: { create: [{ id: "feat-1", title: "initial" }] },
+        },
+      });
+
+      const res = await client.board.update({
+        where: { id: "b1" },
+        select: { id: true },
+        data: {
+          createLists: {
+            create: [
+              {
+                slug: "l1",
+                revisitBoardId: "b1",
+                children: { create: [{ id: "c1" }] },
+              },
+            ],
+          },
+          bulkItems: {
+            updateMany: {
+              where: {},
+              data: { title: "ready" },
+            },
+          },
+          revisitLists: {
+            update: [
+              {
+                where: { slug: "l1" },
+                data: {
+                  featuredItem: {
+                    update: {
+                      where: { title: "ready" },
+                      data: { title: "featured-updated" },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      });
+      assert.deepEqual(res, { id: "b1" });
+
+      const updatedItem = await client.item.findUnique({
+        where: { id: "feat-1" },
+        select: { id: true, title: true },
+      });
+      assert.deepEqual(updatedItem, {
+        id: "feat-1",
+        title: "featured-updated",
+      });
     } finally {
       await base.$disconnect();
     }
