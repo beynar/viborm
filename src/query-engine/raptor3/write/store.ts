@@ -1084,8 +1084,8 @@ export class Store {
           continue;
         const was = { ...child };
         for (const pair of edge.pairs) {
-          if (save && meta.c && !(meta.b && pair.target in meta.b))
-            (meta.b ??= {})[pair.target] = was[pair.target];
+          if (save && meta.c && !(pair.target in (meta.b ??= {})))
+            meta.b[pair.target] = was[pair.target];
           child[pair.target] = row[pair.source];
           (meta.w ??= new Set()).add(pair.target);
         }
@@ -1125,36 +1125,25 @@ export class Store {
     }
     const hears: string[] = [];
     const before = { ...row };
-    let computed = false;
     const q = this.#q;
     const made = meta.a;
-    const after =
+    let computed = Boolean(
       meta.c &&
-      (this.#missed?.size || (of && (this.#about(of)?.a ?? -1) > made!));
+        (this.#missed?.size || (of && (this.#about(of)?.a ?? -1) > made!))
+    );
     for (const field of setKeys) {
       const value = set[field];
       const update = readUpdate(value);
       (meta.w ??= new Set()).add(field);
-      let stood: unknown;
       if (
-        after ||
         (meta.b && field in meta.b) ||
         update.kind !== "value" ||
         (meta.c && update.value instanceof Pending && update.value.a > made!)
-      ) {
-        stood = row[field];
-        if (
-          meta.c &&
-          !(
-            (meta.b && field in meta.b) ||
-            (stood instanceof Pending && stood.r === row)
-          )
-        )
-          (meta.b ??= {})[field] = stood;
+      )
         computed = true;
-      }
       if (update.kind === "value") row[field] = update.value;
       else {
+        const stood = before[field];
         row[field] = this.#pend(
           row,
           field,
@@ -1191,6 +1180,10 @@ export class Store {
     }
     this.#follow(row, before, !fold);
     if (fold) return;
+    if (meta.c) {
+      const b = (meta.b ??= {});
+      for (const field of setKeys) if (!(field in b)) b[field] = before[field];
+    }
     this.#note({
       k: "u",
       r: row,
@@ -2029,7 +2022,8 @@ export class Store {
       const computes = about(row).b;
       const values: Input = {};
       for (const field in row) {
-        const value = computes?.[field] ?? row[field];
+        const value =
+          computes && field in computes ? computes[field] : row[field];
         if (
           value !== undefined &&
           !(value instanceof Pending && value.r === row)
