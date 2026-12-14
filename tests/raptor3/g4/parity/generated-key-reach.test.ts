@@ -30,6 +30,7 @@ import assert from "node:assert/strict";
 import { createClient } from "@client/client";
 import type { QueryResult } from "@drivers";
 import { s } from "@schema";
+import { ordering } from "@src/ordering";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import type Database from "better-sqlite3";
 import { afterEach, describe, it } from "vitest";
@@ -318,5 +319,94 @@ describe("M1: the key a non-RETURNING provider must already know", () => {
       }),
       [{ left: 8, right: 10, label: "also spelled" }]
     );
+  });
+
+  it("an undemanded computed InsertValue (ordering key) beside an auto-increment ID does not block non-RETURNING nested bulk updates", async () => {
+    const board = s
+      .model({
+        id: s.string().id(),
+        createLists: s.toMany(() => list).name("gkOrdCreate"),
+        updateLists: s.toMany(() => list).name("gkOrdUpdate"),
+      })
+      .map("m1gk_ord_boards");
+    const list = s
+      .model({
+        id: s.int().id().increment(),
+        slug: s.string().unique(),
+        rank: s.string(),
+        createBoardId: s.string(),
+        updateBoardId: s.string(),
+        createBoard: s
+          .toOne(() => board)
+          .name("gkOrdCreate")
+          .fields("createBoardId")
+          .references("id")
+          .onDelete("cascade"),
+        updateBoard: s
+          .toOne(() => board)
+          .name("gkOrdUpdate")
+          .fields("updateBoardId")
+          .references("id")
+          .onDelete("cascade"),
+        items: s.toMany(() => item),
+      })
+      .map("m1gk_ord_lists");
+    const item = s
+      .model({
+        id: s.string().id(),
+        listId: s.int(),
+        title: s.string(),
+        list: s
+          .toOne(() => list)
+          .fields("listId")
+          .references("id")
+          .onDelete("cascade"),
+      })
+      .map("m1gk_ord_items");
+
+    const driver = new InteractiveNonReturningDriver();
+    const base = createClient({ schema: { board, list, item }, driver });
+    const client = base.$extends(ordering({ list: { key: "rank" } }));
+    try {
+      await syncLiveSchema(base);
+      await client.board.create({ data: { id: "b1" } });
+
+      const result = await client.board.update({
+        where: { id: "b1" },
+        select: { id: true },
+        data: {
+          createLists: {
+            create: [{ slug: "todo", updateBoardId: "b1" }],
+          },
+          updateLists: {
+            update: [
+              {
+                where: { slug: "todo" },
+                data: {
+                  items: {
+                    updateMany: {
+                      where: {},
+                      data: { title: "touched" },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      });
+      assert.deepEqual(result, { id: "b1" });
+
+      const stored = await client.list.findMany({
+        select: { id: true, slug: true, rank: true },
+      });
+      assert.equal(stored.length, 1);
+      assert.equal(stored[0]?.id, 1);
+      assert.equal(stored[0]?.slug, "todo");
+      assert.equal(typeof stored[0]?.rank, "string");
+      assert.notEqual(stored[0]?.rank, "1");
+    } finally {
+      await base.$disconnect();
+    }
   });
 });
