@@ -996,13 +996,14 @@ export class Store {
     const row: Row = this.w.values(model, "create", admitted, raw, takes);
     if (takes) Object.assign(row, takes);
     let computed: Input | undefined;
-    for (const field in row)
-      if (row[field] instanceof InsertValue)
-        (computed ??= {})[field] = row[field];
     const decided = decidable(this.#schema, model).filter(
       (field) => row[field] === undefined
     );
-    if (computed) decided.push(...objKeys(computed));
+    for (const field in row)
+      if (row[field] instanceof InsertValue) {
+        (computed ??= {})[field] = row[field];
+        decided.push(field);
+      }
     for (const field of decided) row[field] = this.#pend(row, field);
     const name = this.#name(model, row);
     if (!this.#known?.has(name)) this.#putKnown(name, row);
@@ -1137,6 +1138,7 @@ export class Store {
       let stood: unknown;
       if (
         after ||
+        (meta.b && field in meta.b) ||
         update.kind !== "value" ||
         (meta.c && update.value instanceof Pending && update.value.a > made!)
       ) {
