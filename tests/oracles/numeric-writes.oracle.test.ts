@@ -1705,7 +1705,7 @@ oracleProperty<NumericHistory, null>({
             op: "divide",
             operand: 0,
           },
-          ...(typeof base === "string" ? [] : base.slice(0, 14)),
+          ...(typeof base === "string" ? [] : base.slice(0, 13)),
         ],
       },
       {

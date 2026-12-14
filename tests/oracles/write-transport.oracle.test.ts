@@ -2964,3 +2964,718 @@ oracleProperty<BatchOrder, unknown>({
     },
   ],
 });
+
+// =============================================================================
+// Property 8: Transport Send Contracts (Attribution, Unit Failures, Atomicity,
+// Batch Segment Certainty, and Savepoint Retry Attempt)
+// =============================================================================
+
+type SendContractCase =
+  | "statement-attribution-dialogue-and-batch"
+  | "begin-refused-and-rollback-failure"
+  | "non-atomic-driver-refuses-multi-and-multi-round"
+  | "batch-failure-certainty-and-ordered-segments"
+  | "dialogue-attempt-retry-standalone-and-in-tx";
+
+const SEND_CONTRACT_CASES: readonly SendContractCase[] = [
+  "statement-attribution-dialogue-and-batch",
+  "begin-refused-and-rollback-failure",
+  "non-atomic-driver-refuses-multi-and-multi-round",
+  "batch-failure-certainty-and-ordered-segments",
+  "dialogue-attempt-retry-standalone-and-in-tx",
+];
+
+function expectedSendContract(kind: SendContractCase): unknown {
+  switch (kind) {
+    case "statement-attribution-dialogue-and-batch":
+      return {
+        dialogueModels: ["author", "post", "tag"],
+        batchSingleModels: ["author"],
+        batchNestedModels: ["author", "post", "tag"],
+        batchEntriesWellFormed: true,
+      };
+    case "begin-refused-and-rollback-failure":
+      return {
+        beginOutcome: "QueryError",
+        beginRows: 0,
+        beginSettled: 0,
+        rollbackOutcome: "TransactionError",
+        rollbackRows: 0,
+        rollbackSettled: 0,
+      };
+    case "non-atomic-driver-refuses-multi-and-multi-round":
+      return {
+        singleOk: true,
+        singleSends: 1,
+        multiError: "TransactionError",
+        multiSends: 0,
+        multiRoundError: "TransactionError",
+        multiRoundSends: 0,
+        authorCount: 1,
+      };
+    case "batch-failure-certainty-and-ordered-segments":
+      return {
+        singleProgress: false,
+        singleMayHaveCommittedSegment: false,
+        singleSettled: ["may-have-committed"],
+        orderedProgress: false,
+        orderedMayHaveCommittedSegment: false,
+        indexedProgress: false,
+        indexedMayHaveCommittedSegment: false,
+      };
+    case "dialogue-attempt-retry-standalone-and-in-tx":
+      return {
+        standaloneTagIds: ["t1", "t2"],
+        inTxGuardPresent: true,
+        inTxTagIds: ["t1", "t2", "t3"],
+      };
+    default: {
+      const _never: never = kind;
+      throw new Error(String(_never));
+    }
+  }
+}
+
+class AttributionDialogueSQLite extends SQLite3Driver {
+  readonly models: (string | undefined)[] = [];
+
+  protected override async execute<T = Record<string, unknown>>(
+    client: Database.Database,
+    sqlText: string,
+    params: unknown[],
+    context?: Parameters<SQLite3Driver["execute"]>[3]
+  ): Promise<QueryResult<T>> {
+    this.models.push(context?.model);
+    return super.execute<T>(client, sqlText, params, context);
+  }
+}
+
+class AttributionBatchSQLite extends BatchOnlySQLite3Driver {
+  readonly singleModels: (string | undefined)[] = [];
+  readonly batchModels: (string | undefined)[] = [];
+  batchEntriesWellFormed = true;
+
+  override async _execute<T = Record<string, unknown>>(
+    ...args: Parameters<SQLite3Driver["_execute"]>
+  ): Promise<QueryResult<T>> {
+    this.singleModels.push(args[1]?.model);
+    return (await super._execute(...args)) as QueryResult<T>;
+  }
+
+  override async _executeBatch<T = Record<string, unknown>>(
+    ...args: Parameters<SQLite3Driver["_executeBatch"]>
+  ): Promise<QueryResult<T>[]> {
+    for (const q of args[0]) {
+      this.batchModels.push(q.context?.model);
+      if (
+        typeof q.sql !== "string" ||
+        q.sql.length === 0 ||
+        !Array.isArray(q.params)
+      ) {
+        this.batchEntriesWellFormed = false;
+      }
+    }
+    return (await super._executeBatch(...args)) as QueryResult<T>[];
+  }
+}
+
+class BeginRefusingSQLite extends SQLite3Driver {
+  refuseBegin = false;
+
+  override withTransaction<T>(
+    ...args: Parameters<SQLite3Driver["withTransaction"]>
+  ): Promise<T> {
+    if (this.refuseBegin) {
+      return Promise.reject(new QueryError("begin-refused"));
+    }
+    return super.withTransaction(...args) as Promise<T>;
+  }
+}
+
+class RollbackFailingSQLite extends SQLite3Driver {
+  failRollback = false;
+
+  override async withTransaction<T>(
+    ...args: Parameters<SQLite3Driver["withTransaction"]>
+  ): Promise<T> {
+    if (!this.failRollback) {
+      return (await super.withTransaction(...args)) as T;
+    }
+    try {
+      return (await super.withTransaction(...args)) as T;
+    } catch {
+      throw new TransactionError("rollback-failed");
+    }
+  }
+}
+
+class NonAtomicSQLite extends SQLite3Driver {
+  override readonly supportsTransactions = false;
+  override readonly supportsBatch = false;
+  sends = 0;
+
+  override async _execute<T = Record<string, unknown>>(
+    ...args: Parameters<SQLite3Driver["_execute"]>
+  ): Promise<QueryResult<T>> {
+    this.sends++;
+    return (await super._execute(...args)) as QueryResult<T>;
+  }
+}
+
+class FaultableSegmentBatchSQLite extends BatchOnlySQLite3Driver {
+  override readonly supportsOrderedCommittedSegments: boolean;
+  failNextMode: "none" | "single" | "indexed-batch" | "ordered-batch" = "none";
+
+  constructor(supportsOrdered: boolean) {
+    super({});
+    this.supportsOrderedCommittedSegments = supportsOrdered;
+  }
+
+  override async _execute<T = Record<string, unknown>>(
+    ...args: Parameters<SQLite3Driver["_execute"]>
+  ): Promise<QueryResult<T>> {
+    if (this.failNextMode === "single") {
+      this.failNextMode = "none";
+      throw new QueryError("single-fault");
+    }
+    return (await super._execute(...args)) as QueryResult<T>;
+  }
+
+  override async _executeBatch<T = Record<string, unknown>>(
+    ...args: Parameters<SQLite3Driver["_executeBatch"]>
+  ): Promise<QueryResult<T>[]> {
+    if (this.failNextMode === "indexed-batch") {
+      this.failNextMode = "none";
+      throw new QueryError("indexed-batch-fault", {
+        meta: { statementIndex: 1 },
+      });
+    }
+    if (this.failNextMode === "ordered-batch") {
+      this.failNextMode = "none";
+      throw new QueryError("ordered-batch-fault");
+    }
+    return (await super._executeBatch(...args)) as QueryResult<T>[];
+  }
+}
+
+oracleProperty<SendContractCase, unknown>({
+  id: "viborm.write.transport-send-contracts",
+  law: {
+    statement:
+      "Write transport attributes every dialogue and batch statement to its target model with well-formed prepared entries, surfaces BEGIN and ROLLBACK failures promptly without hanging, enforces atomicity before dispatch on non-atomic drivers, attaches ambiguous batch segment progress only to unindexed multi-statement failures without ordered segments, and skips duplicate nested junction rows via attempt both standalone and inside an outer transaction.",
+    authority:
+      "src/query-engine/raptor3/AGENTS.md — statement attribution, failure certainty, atomicity refusal, and savepoint retry.",
+    limits:
+      "SQLite3 controlled drivers without Docker. SurrealDB-only `operation.together` batch-in-dialogue grouping and internal memo/equivalent guards are outside this suite.",
+  },
+  owns: ["src/query-engine/raptor3/write/send.ts"],
+  histories: {
+    enumerated: SEND_CONTRACT_CASES,
+    states: [
+      "statementAttributionDialogueAndBatch",
+      "beginRefusedAndRollbackFailure",
+      "nonAtomicRefusesMultiAndMultiRound",
+      "batchSegmentCertaintyBoundaries",
+      "dialogueAttemptRetryStandaloneAndInTx",
+    ],
+  },
+  label: (kind) => kind,
+  model: expectedSendContract,
+  driver: async (kind, observe) => {
+    if (kind === "statement-attribution-dialogue-and-batch") {
+      const dlgDriver = new AttributionDialogueSQLite({});
+      const batDriver = new AttributionBatchSQLite({});
+      const dlgClient = createClient({ schema: txSchema, driver: dlgDriver });
+      const batClient = createClient({ schema: txSchema, driver: batDriver });
+      try {
+        await push(dlgClient);
+        await push(batClient);
+        await dlgClient.tag.create({ data: { id: "t1", label: "tag-1" } });
+        await batClient.tag.create({ data: { id: "t1", label: "tag-1" } });
+
+        dlgDriver.models.length = 0;
+        const dlgWrite = await runObserved(() =>
+          dlgClient.author.create({
+            data: {
+              id: "a1",
+              email: "a1@ex.test",
+              name: "Alice",
+              posts: { create: [{ id: "p1", title: "Hello" }] },
+              tags: { connect: [{ id: "t1" }] },
+            },
+          })
+        );
+        if (!dlgWrite.ok) {
+          observe("result", dlgWrite.error);
+          return;
+        }
+
+        batDriver.singleModels.length = 0;
+        const batSingle = await runObserved(() =>
+          batClient.author.create({
+            data: { id: "a0", email: "a0@ex.test", name: "Zero" },
+          })
+        );
+        if (!batSingle.ok) {
+          observe("result", batSingle.error);
+          return;
+        }
+
+        batDriver.batchModels.length = 0;
+        const batNested = await runObserved(() =>
+          batClient.author.create({
+            data: {
+              id: "a1",
+              email: "a1@ex.test",
+              name: "Alice",
+              posts: { create: [{ id: "p1", title: "Hello" }] },
+              tags: { connect: [{ id: "t1" }] },
+            },
+          })
+        );
+        if (!batNested.ok) {
+          observe("result", batNested.error);
+          return;
+        }
+
+        observe("result", {
+          dialogueModels: [...new Set(dlgDriver.models)].sort(),
+          batchSingleModels: [...new Set(batDriver.singleModels)].sort(),
+          batchNestedModels: [...new Set(batDriver.batchModels)].sort(),
+          batchEntriesWellFormed: batDriver.batchEntriesWellFormed,
+        });
+      } finally {
+        await dlgClient.$disconnect();
+        await batClient.$disconnect();
+      }
+      return;
+    }
+
+    if (kind === "begin-refused-and-rollback-failure") {
+      const beginDriver = new BeginRefusingSQLite({});
+      const rollbackDriver = new RollbackFailingSQLite({});
+      const beginSettled: string[] = [];
+      const rollbackSettled: string[] = [];
+      const watchExt = (bucket: string[]) =>
+        extension(
+          "send-unit-watch",
+          call((c) => {
+            watch(c, { wants: () => true, rows: () => undefined });
+            settled(c, ({ certainty }) => {
+              bucket.push(certainty);
+            });
+          }, target(writes))
+        );
+      const beginBase = createClient({
+        schema: txSchema,
+        driver: beginDriver,
+      });
+      const rollbackBase = createClient({
+        schema: txSchema,
+        driver: rollbackDriver,
+      });
+      try {
+        await push(beginBase);
+        await push(rollbackBase);
+        await rollbackBase.post.create({
+          data: {
+            id: "p-dup",
+            title: "existing",
+            author: {
+              create: { id: "a0", email: "a0@ex.test", name: "Existing" },
+            },
+          },
+        });
+        const beginClient = beginBase.$extends(watchExt(beginSettled));
+        const rollbackClient = rollbackBase.$extends(watchExt(rollbackSettled));
+
+        beginDriver.refuseBegin = true;
+        let beginOutcome = "accepted";
+        const beginAttempt = beginClient.author
+          .create({
+            data: {
+              id: "a1",
+              email: "a1@ex.test",
+              name: "Alice",
+              posts: { create: [{ id: "p1", title: "First" }] },
+            },
+          })
+          .then(
+            () => "accepted",
+            (err: unknown) => observeProductionError(err).name
+          );
+        const timer = new Promise<string>((resolve) =>
+          setTimeout(() => resolve("hung"), 500)
+        );
+        beginOutcome = await Promise.race([beginAttempt, timer]);
+        beginDriver.refuseBegin = false;
+
+        rollbackDriver.failRollback = true;
+        const rbRes = await runObserved(() =>
+          rollbackClient.author.create({
+            data: {
+              id: "a1",
+              email: "a1@ex.test",
+              name: "Alice",
+              posts: { create: [{ id: "p-dup", title: "Dup" }] },
+            },
+          })
+        );
+        rollbackDriver.failRollback = false;
+        const rollbackOutcome = rbRes.ok ? "accepted" : rbRes.error.name;
+
+        observe("result", {
+          beginOutcome,
+          beginRows: await beginBase.author.count(),
+          beginSettled: beginSettled.length,
+          rollbackOutcome,
+          rollbackRows: await rollbackBase.author.count({
+            where: { id: "a1" },
+          }),
+          rollbackSettled: rollbackSettled.length,
+        });
+      } finally {
+        await beginBase.$disconnect();
+        await rollbackBase.$disconnect();
+      }
+      return;
+    }
+
+    if (kind === "non-atomic-driver-refuses-multi-and-multi-round") {
+      const driver = new NonAtomicSQLite({});
+      const client = createClient({ schema: txSchema, driver });
+      try {
+        await push(client);
+        driver.sends = 0;
+        const single = await runObserved(() =>
+          client.author.create({
+            data: { id: "a1", email: "a1@ex.test", name: "Alice" },
+          })
+        );
+        if (!single.ok) {
+          observe("result", single.error);
+          return;
+        }
+        const singleSends = driver.sends;
+
+        driver.sends = 0;
+        const multi = await runObserved(() =>
+          client.author.create({
+            data: {
+              id: "a2",
+              email: "a2@ex.test",
+              name: "Bob",
+              posts: { create: [{ id: "p2", title: "Post2" }] },
+            },
+          })
+        );
+        const multiSends = driver.sends;
+
+        driver.sends = 0;
+        const multiRound = await runObserved(() =>
+          client.author.upsert({
+            where: { id: "a1" },
+            create: {
+              id: "a1",
+              email: "a1@ex.test",
+              name: "Alice",
+              posts: { create: [{ id: "p-mr", title: "MR" }] },
+            },
+            update: { name: "Alice2" },
+          })
+        );
+        const multiRoundSends = driver.sends;
+
+        observe("result", {
+          singleOk: single.ok,
+          singleSends,
+          multiError: multi.ok ? "accepted" : multi.error.name,
+          multiSends,
+          multiRoundError: multiRound.ok ? "accepted" : multiRound.error.name,
+          multiRoundSends,
+          authorCount: await client.author.count(),
+        });
+      } finally {
+        await client.$disconnect();
+      }
+      return;
+    }
+
+    if (kind === "batch-failure-certainty-and-ordered-segments") {
+      const plainDriver = new FaultableSegmentBatchSQLite(false);
+      const orderedDriver = new FaultableSegmentBatchSQLite(true);
+      const singleSettled: string[] = [];
+      const watchExt = extension(
+        "segment-watch",
+        call((c) => {
+          watch(c, { wants: () => true, rows: () => undefined });
+          settled(c, ({ certainty }) => {
+            singleSettled.push(certainty);
+          });
+        }, target(writes))
+      );
+      const plainBase = createClient({
+        schema: txSchema,
+        driver: plainDriver,
+      });
+      const orderedBase = createClient({
+        schema: txSchema,
+        driver: orderedDriver,
+      });
+      try {
+        await push(plainBase);
+        await push(orderedBase);
+        const plainClient = plainBase.$extends(watchExt);
+
+        const readSegment = (err: unknown) => {
+          const progress =
+            err instanceof VibORMError
+              ? (err.meta?.recordSeriesProgress as
+                  | { mayHaveCommittedSegment?: boolean }
+                  | undefined)
+              : undefined;
+          return {
+            has: hasCommittedRecordSeriesProgress(err),
+            may: progress?.mayHaveCommittedSegment === true,
+          };
+        };
+
+        plainDriver.failNextMode = "single";
+        const singleRes = await runObserved(() =>
+          plainClient.author.create({
+            data: { id: "a1", email: "a1@ex.test", name: "Alice" },
+          })
+        );
+        if (singleRes.ok) {
+          observe("result", "single unexpectedly succeeded");
+          return;
+        }
+        const singleSeg = readSegment(singleRes.raw);
+
+        orderedDriver.failNextMode = "ordered-batch";
+        const orderedRes = await runObserved(() =>
+          orderedBase.author.create({
+            data: {
+              id: "a1",
+              email: "a1@ex.test",
+              name: "Alice",
+              posts: { create: [{ id: "p1", title: "P1" }] },
+            },
+          })
+        );
+        if (orderedRes.ok) {
+          observe("result", "ordered unexpectedly succeeded");
+          return;
+        }
+        const orderedSeg = readSegment(orderedRes.raw);
+
+        plainDriver.failNextMode = "indexed-batch";
+        const indexedRes = await runObserved(() =>
+          plainBase.author.create({
+            data: {
+              id: "a2",
+              email: "a2@ex.test",
+              name: "Bob",
+              posts: { create: [{ id: "p2", title: "P2" }] },
+            },
+          })
+        );
+        if (indexedRes.ok) {
+          observe("result", "indexed unexpectedly succeeded");
+          return;
+        }
+        const indexedSeg = readSegment(indexedRes.raw);
+
+        observe("result", {
+          singleProgress: singleSeg.has,
+          singleMayHaveCommittedSegment: singleSeg.may,
+          singleSettled,
+          orderedProgress: orderedSeg.has,
+          orderedMayHaveCommittedSegment: orderedSeg.may,
+          indexedProgress: indexedSeg.has,
+          indexedMayHaveCommittedSegment: indexedSeg.may,
+        });
+      } finally {
+        await plainBase.$disconnect();
+        await orderedBase.$disconnect();
+      }
+      return;
+    }
+
+    // dialogue-attempt-retry-standalone-and-in-tx
+    const driver = new SQLite3Driver();
+    const client = createClient({ schema: txSchema, driver });
+    try {
+      await push(client);
+      await client.author.create({
+        data: {
+          id: "u1",
+          email: "u1@ex.test",
+          name: "AttemptOwner",
+          tags: { create: [{ id: "t1", label: "existing" }] },
+        },
+      });
+
+      // M2M nested createMany with skipDuplicates runs each row via `transport.attempt`:
+      // standalone uses `open ? (await enter()).withTransaction(...)`, while inside
+      // an outer `$transaction` it uses `rollback!(within, ...)`.
+      const standalone = await runObserved(() =>
+        client.author.update({
+          where: { id: "u1" },
+          data: {
+            tags: {
+              createMany: {
+                data: [
+                  { id: "t1", label: "dup-ignored" },
+                  { id: "t2", label: "fresh-standalone" },
+                ],
+                skipDuplicates: true,
+              },
+            },
+          },
+          select: {
+            tags: { select: { id: true }, orderBy: { id: "asc" } },
+          },
+        })
+      );
+      if (!standalone.ok) {
+        observe("result", standalone.error);
+        return;
+      }
+
+      const inTx = await runObserved(() =>
+        client.$transaction(async (tx) => {
+          await tx.author.create({
+            data: { id: "tx-keep", email: "keep@ex.test", name: "Kept" },
+          });
+          return tx.author.update({
+            where: { id: "u1" },
+            data: {
+              tags: {
+                createMany: {
+                  data: [
+                    { id: "t2", label: "dup-in-tx" },
+                    { id: "t3", label: "fresh-in-tx" },
+                  ],
+                  skipDuplicates: true,
+                },
+              },
+            },
+            select: {
+              tags: { select: { id: true }, orderBy: { id: "asc" } },
+            },
+          });
+        })
+      );
+      if (!inTx.ok) {
+        observe("result", inTx.error);
+        return;
+      }
+
+      const keptAuthor = await client.author.findUnique({
+        where: { id: "tx-keep" },
+      });
+      observe("result", {
+        standaloneTagIds: standalone.value.tags.map((t) => t.id),
+        inTxGuardPresent: keptAuthor !== null,
+        inTxTagIds: inTx.value.tags.map((t) => t.id),
+      });
+    } finally {
+      await client.$disconnect();
+    }
+  },
+  check: (_kind, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "result",
+        formatObservedProductionError(actual),
+        "send transport contract"
+      );
+    }
+    return (
+      differs("result", "send transport contract", actual, expected) ?? pass
+    );
+  },
+  reached: (kind, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (
+      isObservedProductionError(actual) ||
+      differs("result", "send transport contract", actual, expected)
+    )
+      return [];
+    switch (kind) {
+      case "statement-attribution-dialogue-and-batch":
+        return ["statementAttributionDialogueAndBatch"];
+      case "begin-refused-and-rollback-failure":
+        return ["beginRefusedAndRollbackFailure"];
+      case "non-atomic-driver-refuses-multi-and-multi-round":
+        return ["nonAtomicRefusesMultiAndMultiRound"];
+      case "batch-failure-certainty-and-ordered-segments":
+        return ["batchSegmentCertaintyBoundaries"];
+      case "dialogue-attempt-retry-standalone-and-in-tx":
+        return ["dialogueAttemptRetryStandaloneAndInTx"];
+      default:
+        return [];
+    }
+  },
+  calibrations: [
+    {
+      name: "rejects missing model attribution on nested statement",
+      law: "send transport contract",
+      history: { enumerated: "statement-attribution-dialogue-and-batch" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...(expectedSendContract(
+                    "statement-attribution-dialogue-and-batch"
+                  ) as Record<string, unknown>),
+                  batchNestedModels: ["author"],
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "rejects hung BEGIN refusal",
+      law: "send transport contract",
+      history: { enumerated: "begin-refused-and-rollback-failure" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...(expectedSendContract(
+                    "begin-refused-and-rollback-failure"
+                  ) as Record<string, unknown>),
+                  beginOutcome: "hung",
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "rejects unexpected production error on send contract",
+      law: "send transport contract",
+      history: { enumerated: "dialogue-attempt-retry-standalone-and-in-tx" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  kind: "unexpected-error",
+                  name: "QueryError",
+                  code: VibORMErrorCode.QUERY_FAILED,
+                  statementIndex: null,
+                },
+              }
+            : o
+        ),
+    },
+  ],
+});
