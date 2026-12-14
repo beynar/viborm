@@ -255,21 +255,17 @@ function dependentsOf(schema: EngineSchema, model: AnyModel): Set<AnyModel> {
   return found;
 }
 
+const isInc = (model: AnyModel, field: string) =>
+  scalarsOf(model)[field]?.["~"].state.autoGenerate?.kind === "increment";
 const STILL: Step = { w: () => [] };
 const decidables = new WeakMap<AnyModel, readonly string[]>();
 function decidable(schema: EngineSchema, model: AnyModel): readonly string[] {
   let fields = decidables.get(model);
   if (!fields) {
-    const scalars = scalarsOf(model);
     fields = [
       ...new Set([
         ...schema.keys(model),
-        ...schema
-          .storedFields(model)
-          .filter(
-            (field) =>
-              scalars[field]?.["~"].state.autoGenerate?.kind === "increment"
-          ),
+        ...schema.storedFields(model).filter((field) => isInc(model, field)),
       ]),
     ];
     decidables.set(model, fields);
@@ -1008,13 +1004,16 @@ export class Store {
       tk: ([sent]) => {
         meta.i = sent!.rowCount;
         const [rawRow] = sent!.rows;
-        const [said] =
-          rawRow && decided.every((field) => field in rawRow)
-            ? this.w.tld(model, decided, sent!.rows)
-            : [];
+        const got = rawRow ? decided.filter((field) => field in rawRow) : [];
+        const [said] = got.length > 0 ? this.w.tld(model, got, sent!.rows) : [];
         for (const [field, p] of pends) {
-          if (!(said || sent!.insertId)) continue;
-          const value = said?.[field] ?? sent!.insertId;
+          const value =
+            said !== undefined && field in said
+              ? said[field]
+              : sent!.insertId !== undefined && isInc(model, field)
+                ? sent!.insertId
+                : undefined;
+          if (value === undefined) continue;
           p.v = value;
           if (row[field] === p) row[field] = value;
         }
@@ -1722,13 +1721,19 @@ export class Store {
       return values;
     };
     const needed = new Map<Row, number>();
+    const demanded = new Map<Row, Set<string>>();
     const needs = (values: readonly (Input | undefined)[]) => {
       const rows = new Set<Row>();
       for (const each of values)
         if (each)
           for (const field in each) {
             const value = each[field];
-            if (value instanceof Pending) rows.add(value.r);
+            if (value instanceof Pending) {
+              rows.add(value.r);
+              let fs = demanded.get(value.r);
+              if (!fs) demanded.set(value.r, (fs = new Set()));
+              fs.add(value.f);
+            }
           }
       for (const row of rows) needed.set(row, (needed.get(row) ?? 0) + 1);
     };
@@ -2088,8 +2093,17 @@ export class Store {
             return true;
           });
         }
-        const hears = (both || !read) && needed.has(entry.r);
-        if (hears && decided.length > 1 && !w.sy)
+        const askFields = demanded.get(entry.r);
+        const needFields = askFields
+          ? decided.filter((field) => askFields.has(field))
+          : decided;
+        const hears =
+          (both || !read) && needFields.length > 0 && needed.has(entry.r);
+        if (
+          hears &&
+          !w.sy &&
+          (needFields.length > 1 || !isInc(model, needFields[0]!))
+        )
           throw new Error("Generated values need RETURNING or one increment.");
         if (hears && last && !holds) scratch ??= [crypto.randomUUID(), model];
         push({
@@ -2100,21 +2114,21 @@ export class Store {
                 rows.map((row) => said(settled(row))),
                 entry.l,
                 returns,
-                read && hears ? decided : undefined,
+                read && hears ? needFields : undefined,
                 entry.rt && w.passes
               );
             const kept =
               scratch &&
               hears &&
               !read &&
-              w.kpt(scratch[0], `${place}`, decided, await insert());
+              w.kpt(scratch[0], `${place}`, needFields, await insert());
             if (!kept)
               return [
                 await insert(
-                  read?.p ?? (hears ? w.fields(model, decided) : undefined)
+                  read?.p ?? (hears ? w.fields(model, needFields) : undefined)
                 ),
               ];
-            const [field, p] = entry.p[0]!;
+            const [field, p] = entry.p.find(([f]) => f === needFields[0])!;
             p.v = kept.value;
             if (entry.r[field] === p) entry.r[field] = kept.value;
             return kept.statements;
