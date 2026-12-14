@@ -3231,13 +3231,13 @@ oracleProperty<IdentityDialect, unknown>({
 
 type StoreLifecycleCase =
   | "parent-pk-rename-and-child-key-move"
-  | "create-and-delete-same-child-cancels-insert"
+  | "create-and-delete-same-child-executes-both"
   | "same-call-spoiled-stale-and-relation-reads"
   | "same-call-rows-push-splice-late-and-presumed";
 
 const STORE_LIFECYCLE_CASES: readonly StoreLifecycleCase[] = [
   "parent-pk-rename-and-child-key-move",
-  "create-and-delete-same-child-cancels-insert",
+  "create-and-delete-same-child-executes-both",
   "same-call-spoiled-stale-and-relation-reads",
   "same-call-rows-push-splice-late-and-presumed",
 ];
@@ -3268,11 +3268,11 @@ function expectedStoreLifecycle(kind: StoreLifecycleCase): unknown {
           childV: 1,
         },
       };
-    case "create-and-delete-same-child-cancels-insert":
+    case "create-and-delete-same-child-executes-both":
       return {
-        soloCancelledAuditInserts: 0,
+        soloAuditInserts: 1,
         soloRemainingIds: [],
-        pairAuditInserts: 1,
+        pairAuditInserts: 3,
         pairRemainingIds: ["k-keep"],
         deletedCascadeSubs: 0,
       };
@@ -3317,10 +3317,14 @@ function expectedStoreLifecycle(kind: StoreLifecycleCase): unknown {
           subs: ["sub-flush-1", "sub-flush-2"],
         },
         boundaryFoldAudit: {
-          preFlushOnlyAudit: ["INSERT:r_fold:folded-before-flush"],
+          preFlushOnlyAudit: [
+            "INSERT:r_fold:init",
+            "UPDATE:r_fold:folded-before-flush",
+          ],
           preFlushOnlyStoredTag: "folded-before-flush",
           bothSidesAudit: [
-            "INSERT:r_both:pre-flush",
+            "INSERT:r_both:init",
+            "UPDATE:r_both:pre-flush",
             "UPDATE:r_both:post-flush",
           ],
           bothSidesStored: {
@@ -3617,7 +3621,7 @@ async function runStoreLifecycleCase(
     }
   }
 
-  if (kind === "create-and-delete-same-child-cancels-insert") {
+  if (kind === "create-and-delete-same-child-executes-both") {
     const holder = s
       .model({
         id: s.string().id(),
@@ -3681,7 +3685,7 @@ async function runStoreLifecycleCase(
         return Number(res[0]?.c ?? 0);
       };
 
-      // 2a: Single row created at #log[0] (made === 0 === #sent) then deleted in the same call
+      // 2a: Single row created then deleted in the same call still executes physical INSERT + DELETE
       const solo = await runObserved(() =>
         client.holder.update({
           where: { id: "h1" },
@@ -3696,12 +3700,12 @@ async function runStoreLifecycleCase(
         })
       );
       if (!solo.ok) return solo.error;
-      const soloCancelledAuditInserts = await countAudits();
+      const soloAuditInserts = await countAudits();
       const soloRemainingIds = (
         await client.ephem.findMany({ orderBy: { id: "asc" } })
       ).map((r) => r.id);
 
-      // 2b: Create two rows and delete only the second; first must persist and trigger exactly 1 INSERT
+      // 2b: Create two rows and delete only the second; both physically insert, only first persists
       const pair = await runObserved(() =>
         client.holder.update({
           where: { id: "h1" },
@@ -3742,7 +3746,7 @@ async function runStoreLifecycleCase(
       const deletedCascadeSubs = await client.ephemSub.count();
 
       return {
-        soloCancelledAuditInserts,
+        soloAuditInserts,
         soloRemainingIds,
         pairAuditInserts,
         pairRemainingIds,
@@ -4713,7 +4717,7 @@ oracleProperty<StoreLifecycleCase, unknown>({
   id: "viborm.write.store-nested-lifecycle",
   law: {
     statement:
-      "Within a single nested write, primary-key updates propagate through cascade and non-cascade lookups and retire moved keys, creating and deleting the same unsent child cancels the insert, spoiled fields/relations invalidate earlier snapshots for subsequent nested predicates, and in-memory row changes (including pending arithmetic, presumed root merges, and junction membership changes) stay coherent with subsequent nested filters.",
+      "Within a single nested write, primary-key updates propagate through cascade and non-cascade lookups and retire moved keys, creating and deleting the same child executes both statements in order without bypassing constraints or triggers, spoiled fields/relations invalidate earlier snapshots for subsequent nested predicates, and in-memory row changes (including pending arithmetic, presumed root merges, and junction membership changes) stay coherent with subsequent nested filters.",
     authority:
       "docs/content/docs/client/nested-writes.mdx and src/query-engine/raptor3/AGENTS.md — store write lifecycle.",
     limits:
@@ -4727,7 +4731,7 @@ oracleProperty<StoreLifecycleCase, unknown>({
     enumerated: STORE_LIFECYCLE_CASES,
     states: [
       "parentPkRenameAndChildKeyMove",
-      "createAndDeleteSameChildCancelsInsert",
+      "createAndDeleteSameChildExecutesBoth",
       "sameCallSpoiledStaleAndRelationReads",
       "sameCallRowsPushSpliceLateAndPresumed",
     ],
@@ -4761,8 +4765,8 @@ oracleProperty<StoreLifecycleCase, unknown>({
     switch (kind) {
       case "parent-pk-rename-and-child-key-move":
         return ["parentPkRenameAndChildKeyMove"];
-      case "create-and-delete-same-child-cancels-insert":
-        return ["createAndDeleteSameChildCancelsInsert"];
+      case "create-and-delete-same-child-executes-both":
+        return ["createAndDeleteSameChildExecutesBoth"];
       case "same-call-spoiled-stale-and-relation-reads":
         return ["sameCallSpoiledStaleAndRelationReads"];
       case "same-call-rows-push-splice-late-and-presumed":
@@ -4773,9 +4777,9 @@ oracleProperty<StoreLifecycleCase, unknown>({
   },
   calibrations: [
     {
-      name: "rejects uncancelled physical insert on create-then-delete",
+      name: "rejects skipped physical insert on create-then-delete",
       law: "store nested lifecycle contract",
-      history: { enumerated: "create-and-delete-same-child-cancels-insert" },
+      history: { enumerated: "create-and-delete-same-child-executes-both" },
       corrupt: (trace) =>
         trace.map((o) =>
           o.checkpoint === "result"
@@ -4783,9 +4787,9 @@ oracleProperty<StoreLifecycleCase, unknown>({
                 ...o,
                 value: {
                   ...(expectedStoreLifecycle(
-                    "create-and-delete-same-child-cancels-insert"
+                    "create-and-delete-same-child-executes-both"
                   ) as Record<string, unknown>),
-                  soloCancelledAuditInserts: 1,
+                  soloAuditInserts: 0,
                 },
               }
             : o
@@ -4831,6 +4835,2404 @@ oracleProperty<StoreLifecycleCase, unknown>({
               }
             : o
         ),
+    },
+  ],
+});
+
+// =============================================================================
+// 10. Single-Call Nested Write Graph Fuzzer
+//     (`PGlite === SQLite3 === Flat Sequential $transaction`)
+//
+// Fuzzes deep (3-level) single-call `fgBoard.update(...)` graphs combining
+// ordered sibling stages over the same rows:
+// - Stage 1 (`s1Parents`): creates/upserts parents with nested kids & grandkids
+// - Stage 2 (`s2Kids`):    updates (literal, increment, mixed, FK reassign,
+//                          null toggle), updateMany (1st late-read flush),
+//                          deletes, and nested grandkid writes
+// - Stage 3 (`s3Parents`): revisits newly created or seeded parents AFTER
+//                          Stage 2 with cascading code renames, increments,
+//                          mixed updates, updateMany (2nd flush), or deletes
+//                          (create-then-delete + cascading child deletion)
+// - Stage 4 (`s4Kids`):    final kid FK reassignment / PK rename / update / delete
+//                          after Stage 3 cascades & flushes
+// - Stage 5 (`s5Grandkids`): level-3 grandkid sibling stage with cascading PK
+//                          renames into level-4 leaves, kidId reassignments,
+//                          updateMany flushes, deletes, and nested level-4 leaf ops
+// - Stages 6-7 (`s5AutoParents` / `s6AutoKids`): auto-increment parent created
+//                          with a child whose mixed update reassigns `parentId`
+//                          under `select: { id: true }` (PostgreSQL RETURNING)
+// =============================================================================
+
+const fgBoard = s.model({
+  id: s.string().id(),
+  s1Parents: s.toMany(() => fgParent).name("fgS1p"),
+  s2Kids: s.toMany(() => fgKid).name("fgS2k"),
+  s3Parents: s.toMany(() => fgParent).name("fgS3p"),
+  s4Kids: s.toMany(() => fgKid).name("fgS4k"),
+  s5Grandkids: s.toMany(() => fgGrandkid).name("fgS5gk"),
+  s5AutoParents: s.toMany(() => fgAutoParent).name("fgS5ap"),
+  s6AutoKids: s.toMany(() => fgAutoKid).name("fgS6ak"),
+});
+
+const fgParent = s.model({
+  id: s.string().id(),
+  code: s.int().unique(),
+  counter: s.int().default(0),
+  note: s.string().nullable(),
+  s1BoardId: s.string(),
+  s3BoardId: s.string(),
+  s1Board: s
+    .toOne(() => fgBoard)
+    .name("fgS1p")
+    .fields("s1BoardId")
+    .references("id")
+    .onDelete("cascade"),
+  s3Board: s
+    .toOne(() => fgBoard)
+    .name("fgS3p")
+    .fields("s3BoardId")
+    .references("id")
+    .onDelete("cascade"),
+  kids: s.toMany(() => fgKid),
+});
+
+const fgKid = s.model({
+  id: s.string().id(),
+  parentCode: s.int(),
+  counter: s.int().default(0),
+  note: s.string().nullable(),
+  s2BoardId: s.string(),
+  s4BoardId: s.string(),
+  parent: s
+    .toOne(() => fgParent)
+    .fields("parentCode")
+    .references("code")
+    .onUpdate("cascade")
+    .onDelete("cascade"),
+  s2Board: s
+    .toOne(() => fgBoard)
+    .name("fgS2k")
+    .fields("s2BoardId")
+    .references("id")
+    .onDelete("cascade"),
+  s4Board: s
+    .toOne(() => fgBoard)
+    .name("fgS4k")
+    .fields("s4BoardId")
+    .references("id")
+    .onDelete("cascade"),
+  grandkids: s.toMany(() => fgGrandkid),
+});
+
+const fgGrandkid = s.model({
+  id: s.string().id(),
+  kidId: s.string(),
+  label: s.string(),
+  s5BoardId: s.string(),
+  kid: s
+    .toOne(() => fgKid)
+    .fields("kidId")
+    .references("id")
+    .onUpdate("cascade")
+    .onDelete("cascade"),
+  s5Board: s
+    .toOne(() => fgBoard)
+    .name("fgS5gk")
+    .fields("s5BoardId")
+    .references("id")
+    .onDelete("cascade"),
+  leaves: s.toMany(() => fgLeaf),
+});
+
+const fgLeaf = s.model({
+  id: s.string().id(),
+  grandkidId: s.string(),
+  score: s.int().default(0),
+  tag: s.string().nullable(),
+  grandkid: s
+    .toOne(() => fgGrandkid)
+    .fields("grandkidId")
+    .references("id")
+    .onUpdate("cascade")
+    .onDelete("cascade"),
+});
+
+const fgAutoParent = s.model({
+  id: s.int().id().increment(),
+  tag: s.string(),
+  boardId: s.string(),
+  board: s
+    .toOne(() => fgBoard)
+    .name("fgS5ap")
+    .fields("boardId")
+    .references("id")
+    .onDelete("cascade"),
+  autoKids: s.toMany(() => fgAutoKid),
+});
+
+const fgAutoKid = s.model({
+  id: s.string().id(),
+  parentId: s.int(),
+  counter: s.int().default(0),
+  note: s.string().nullable(),
+  boardId: s.string(),
+  parent: s
+    .toOne(() => fgAutoParent)
+    .fields("parentId")
+    .references("id")
+    .onDelete("cascade"),
+  board: s
+    .toOne(() => fgBoard)
+    .name("fgS6ak")
+    .fields("boardId")
+    .references("id")
+    .onDelete("cascade"),
+});
+
+const fgSchema = {
+  fgBoard,
+  fgParent,
+  fgKid,
+  fgGrandkid,
+  fgLeaf,
+  fgAutoParent,
+  fgAutoKid,
+};
+
+type FgClient = VibORMClient<VibORMConfig<typeof fgSchema>>;
+
+type NoteChoice = "omit" | "null" | "a" | "b";
+
+interface FgCreateLeafSpec {
+  readonly id: string;
+  readonly score: number;
+  readonly tag: NoteChoice;
+}
+
+interface FgCreateGrandkidSpec {
+  readonly id: string;
+  readonly label: string;
+  readonly leaves: readonly FgCreateLeafSpec[];
+}
+
+interface FgCreateKidSpec {
+  readonly id: string;
+  readonly counter: number;
+  readonly note: NoteChoice;
+  readonly grandkids: readonly FgCreateGrandkidSpec[];
+}
+
+interface FgCreateParentSpec {
+  readonly id: string;
+  readonly code: number;
+  readonly counter: number;
+  readonly note: NoteChoice;
+  readonly kids: readonly FgCreateKidSpec[];
+}
+
+type FgKidStageOp =
+  | {
+      readonly verb: "update";
+      readonly id: string;
+      readonly renameId: string | null;
+      readonly counterMode: "omit" | "set" | "inc";
+      readonly counterVal: number;
+      readonly note: NoteChoice;
+      readonly reassignCode: number | null;
+      readonly addGrandkid: FgCreateGrandkidSpec | null;
+      readonly deleteGrandkidId: string | null;
+    }
+  | {
+      readonly verb: "updateMany";
+      readonly minCounter: number;
+      readonly incCounter: number;
+      readonly setNote: "keep" | "null" | "flushed";
+    }
+  | {
+      readonly verb: "delete";
+      readonly id: string;
+    }
+  | {
+      readonly verb: "deleteMany";
+      readonly minCounter: number;
+    }
+  | {
+      readonly verb: "create";
+      readonly id: string;
+      readonly parentCode: number;
+      readonly counter: number;
+      readonly note: NoteChoice;
+    };
+
+interface FgNestedKidUpdateSpec {
+  readonly id: string;
+  readonly counterInc: number;
+  readonly addGrandkid: FgCreateGrandkidSpec | null;
+}
+
+type FgParentStageOp =
+  | {
+      readonly verb: "update";
+      readonly id: string;
+      readonly counterMode: "omit" | "set" | "inc";
+      readonly counterVal: number;
+      readonly codeMode: "omit" | "set" | "inc";
+      readonly codeVal: number;
+      readonly note: NoteChoice;
+      readonly addKid: FgCreateKidSpec | null;
+      readonly updateKid: FgNestedKidUpdateSpec | null;
+    }
+  | {
+      readonly verb: "updateMany";
+      readonly minCounter: number;
+      readonly incCounter: number;
+      readonly setNote: "keep" | "null" | "pflush";
+    }
+  | {
+      readonly verb: "upsert";
+      readonly id: string;
+      readonly createCode: number;
+      readonly createCounter: number;
+      readonly updateCounterInc: number;
+      readonly updateNote: "null" | "upserted";
+    }
+  | {
+      readonly verb: "delete";
+      readonly id: string;
+    };
+
+type FgGrandkidStageOp =
+  | {
+      readonly verb: "update";
+      readonly id: string;
+      readonly renameId: string | null;
+      readonly reassignKidId: string | null;
+      readonly label: "keep" | "gkUpdA" | "gkUpdB";
+      readonly addLeaf: FgCreateLeafSpec | null;
+      readonly updateLeafScoreInc: {
+        readonly id: string;
+        readonly inc: number;
+      } | null;
+      readonly deleteLeafId: string | null;
+    }
+  | {
+      readonly verb: "updateMany";
+      readonly matchLabel: "deep1" | "gseed0" | "gl1";
+      readonly newLabel: "gkFlushed";
+    }
+  | {
+      readonly verb: "delete";
+      readonly id: string;
+    };
+
+interface FgAutoStagePlan {
+  readonly enabled: boolean;
+  readonly kidOp:
+    | "none"
+    | "mixedReassign"
+    | "literalReassign"
+    | "incrementOnly"
+    | "delete";
+}
+
+interface FuzzGraphPlan {
+  readonly rootSelectMode: "idOnly" | "withRelations";
+  readonly stage1Parents: readonly FgCreateParentSpec[];
+  readonly stage2Kids: readonly FgKidStageOp[];
+  readonly stage3Parents: readonly FgParentStageOp[];
+  readonly stage4Kids: readonly FgKidStageOp[];
+  readonly stage5Grandkids: readonly FgGrandkidStageOp[];
+  readonly autoStage: FgAutoStagePlan;
+}
+
+interface FgDbSnapshot {
+  readonly boards: readonly { readonly id: string }[];
+  readonly parents: readonly {
+    readonly id: string;
+    readonly code: number;
+    readonly counter: number;
+    readonly note: string | null;
+  }[];
+  readonly kids: readonly {
+    readonly id: string;
+    readonly parentCode: number;
+    readonly counter: number;
+    readonly note: string | null;
+  }[];
+  readonly grandkids: readonly {
+    readonly id: string;
+    readonly kidId: string;
+    readonly label: string;
+  }[];
+  readonly leaves: readonly {
+    readonly id: string;
+    readonly grandkidId: string;
+    readonly score: number;
+    readonly tag: string | null;
+  }[];
+  readonly autoParents: readonly {
+    readonly normId: number;
+    readonly tag: string;
+  }[];
+  readonly autoKids: readonly {
+    readonly id: string;
+    readonly parentNormId: number;
+    readonly counter: number;
+    readonly note: string | null;
+  }[];
+}
+
+interface FgRunOutcome {
+  readonly ok: boolean;
+  readonly expectedErrorName: string | null;
+  readonly unexpectedError: ObservedProductionError | null;
+  readonly returned: unknown;
+  readonly snapshot: FgDbSnapshot;
+  readonly rolledBackCleanly: boolean;
+}
+
+const FG_EXPECTED_ERROR_NAMES = new Set([
+  "UniqueConstraintError",
+  "ForeignKeyError",
+  "NotFoundError",
+  "NestedWriteError",
+]);
+
+function noteToCreateField(note: NoteChoice): { note?: string | null } {
+  if (note === "omit") return {};
+  if (note === "null") return { note: null };
+  return { note };
+}
+
+function noteToUpdateField(note: NoteChoice): { note?: string | null } {
+  if (note === "omit") return {};
+  if (note === "null") return { note: null };
+  return { note };
+}
+
+function isExpectedFgError(error: ObservedProductionError): boolean {
+  return FG_EXPECTED_ERROR_NAMES.has(error.name);
+}
+
+let fgEnvPromise:
+  | Promise<{
+      readonly pgClient: FgClient;
+      readonly sqClient: FgClient;
+      readonly flatClient: FgClient;
+    }>
+  | undefined;
+
+async function ensureFgEnv() {
+  if (fgEnvPromise === undefined) {
+    fgEnvPromise = (async () => {
+      const pg = getPglite();
+      const ns = nextNs("fg_oracle");
+      await pg.exec(`CREATE SCHEMA "${ns}";`);
+      const pgClient = createClient({
+        schema: fgSchema,
+        driver: new PGliteDriver({ client: pg, namespace: ns }),
+      });
+      const sqClient = createClient({
+        schema: fgSchema,
+        driver: new SQLite3Driver(),
+      });
+      const flatClient = createClient({
+        schema: fgSchema,
+        driver: new SQLite3Driver(),
+      });
+      await push(pgClient);
+      await push(sqClient);
+      await push(flatClient);
+      return { pgClient, sqClient, flatClient };
+    })();
+  }
+  return fgEnvPromise;
+}
+
+async function resetAndSeedFg(client: FgClient): Promise<number> {
+  await client.fgLeaf.deleteMany();
+  await client.fgGrandkid.deleteMany();
+  await client.fgKid.deleteMany();
+  await client.fgParent.deleteMany();
+  await client.fgAutoKid.deleteMany();
+  await client.fgAutoParent.deleteMany();
+  await client.fgBoard.deleteMany();
+
+  await client.fgBoard.create({ data: { id: "b1" } });
+  await client.fgParent.create({
+    data: {
+      id: "p0",
+      code: 100,
+      counter: 10,
+      note: "seed0",
+      s1BoardId: "b1",
+      s3BoardId: "b1",
+    },
+  });
+  await client.fgParent.create({
+    data: {
+      id: "p1",
+      code: 200,
+      counter: 20,
+      note: null,
+      s1BoardId: "b1",
+      s3BoardId: "b1",
+    },
+  });
+  await client.fgKid.create({
+    data: {
+      id: "k0",
+      parentCode: 100,
+      counter: 1,
+      note: "kseed0",
+      s2BoardId: "b1",
+      s4BoardId: "b1",
+    },
+  });
+  await client.fgKid.create({
+    data: {
+      id: "k1",
+      parentCode: 200,
+      counter: 2,
+      note: null,
+      s2BoardId: "b1",
+      s4BoardId: "b1",
+    },
+  });
+  await client.fgGrandkid.create({
+    data: {
+      id: "g0",
+      kidId: "k0",
+      label: "gseed0",
+      s5BoardId: "b1",
+    },
+  });
+  await client.fgLeaf.create({
+    data: {
+      id: "l0",
+      grandkidId: "g0",
+      score: 5,
+      tag: "lseed0",
+    },
+  });
+  const existingAuto = await client.fgAutoParent.create({
+    data: { tag: "existing", boardId: "b1" },
+    select: { id: true },
+  });
+  return existingAuto.id;
+}
+
+async function dumpFgSnapshot(
+  client: FgClient,
+  existingAutoId: number
+): Promise<FgDbSnapshot> {
+  const [
+    boards,
+    parents,
+    kids,
+    grandkids,
+    leaves,
+    autoParentsRaw,
+    autoKidsRaw,
+  ] = await Promise.all([
+    client.fgBoard.findMany({
+      select: { id: true },
+      orderBy: { id: "asc" },
+    }),
+    client.fgParent.findMany({
+      select: { id: true, code: true, counter: true, note: true },
+      orderBy: { id: "asc" },
+    }),
+    client.fgKid.findMany({
+      select: { id: true, parentCode: true, counter: true, note: true },
+      orderBy: { id: "asc" },
+    }),
+    client.fgGrandkid.findMany({
+      select: { id: true, kidId: true, label: true },
+      orderBy: { id: "asc" },
+    }),
+    client.fgLeaf.findMany({
+      select: { id: true, grandkidId: true, score: true, tag: true },
+      orderBy: { id: "asc" },
+    }),
+    client.fgAutoParent.findMany({
+      select: { id: true, tag: true },
+      orderBy: { id: "asc" },
+    }),
+    client.fgAutoKid.findMany({
+      select: { id: true, parentId: true, counter: true, note: true },
+      orderBy: { id: "asc" },
+    }),
+  ]);
+
+  const idMap = new Map<number, number>();
+  idMap.set(existingAutoId, 0);
+  let nextNorm = 1;
+  for (const ap of autoParentsRaw) {
+    if (!idMap.has(ap.id)) {
+      idMap.set(ap.id, nextNorm++);
+    }
+  }
+  const autoParents = autoParentsRaw
+    .map((ap) => ({ normId: idMap.get(ap.id) ?? -1, tag: ap.tag }))
+    .sort((a, b) => a.normId - b.normId);
+  const autoKids = autoKidsRaw.map((ak) => ({
+    id: ak.id,
+    parentNormId: idMap.get(ak.parentId) ?? -1,
+    counter: ak.counter,
+    note: ak.note,
+  }));
+
+  return { boards, parents, kids, grandkids, leaves, autoParents, autoKids };
+}
+
+function tagToCreateField(tag: NoteChoice): { tag?: string | null } {
+  if (tag === "omit") return {};
+  if (tag === "null") return { tag: null };
+  return { tag };
+}
+
+function buildGrandkidCreatePayload(
+  g: FgCreateGrandkidSpec
+): Record<string, unknown> {
+  return {
+    id: g.id,
+    label: g.label,
+    s5BoardId: "b1",
+    ...(g.leaves.length > 0
+      ? {
+          leaves: {
+            create: g.leaves.map((l) => ({
+              id: l.id,
+              score: l.score,
+              ...tagToCreateField(l.tag),
+            })),
+          },
+        }
+      : {}),
+  };
+}
+
+function buildKidStageNestedPayload(
+  ops: readonly FgKidStageOp[],
+  otherBoardKey: "s4BoardId" | "s2BoardId"
+): Record<string, unknown> | undefined {
+  if (ops.length === 0) return undefined;
+  const deletes: Array<{ id: string }> = [];
+  const updateManys: Array<{
+    where: { counter: { gte: number } };
+    data: Record<string, unknown>;
+  }> = [];
+  const deleteManys: Array<{ counter: { gte: number } }> = [];
+  const updates: Array<{
+    where: { id: string };
+    data: Record<string, unknown>;
+  }> = [];
+  const creates: Record<string, unknown>[] = [];
+
+  for (const op of ops) {
+    if (op.verb === "delete") {
+      deletes.push({ id: op.id });
+    } else if (op.verb === "updateMany") {
+      const data: Record<string, unknown> = {
+        counter: { increment: op.incCounter },
+      };
+      if (op.setNote === "null") data.note = null;
+      else if (op.setNote === "flushed") data.note = "flushed";
+      updateManys.push({
+        where: { counter: { gte: op.minCounter } },
+        data,
+      });
+    } else if (op.verb === "deleteMany") {
+      deleteManys.push({ counter: { gte: op.minCounter } });
+    } else if (op.verb === "update") {
+      const data: Record<string, unknown> = {
+        ...noteToUpdateField(op.note),
+      };
+      if (op.renameId !== null) data.id = op.renameId;
+      if (op.counterMode === "set") data.counter = op.counterVal;
+      else if (op.counterMode === "inc")
+        data.counter = { increment: op.counterVal };
+      if (op.reassignCode !== null) data.parentCode = op.reassignCode;
+      if (op.addGrandkid !== null || op.deleteGrandkidId !== null) {
+        const gk: Record<string, unknown> = {};
+        if (op.deleteGrandkidId !== null)
+          gk.delete = [{ id: op.deleteGrandkidId }];
+        if (op.addGrandkid !== null)
+          gk.create = [buildGrandkidCreatePayload(op.addGrandkid)];
+        data.grandkids = gk;
+      }
+      if (Object.keys(data).length > 0) {
+        updates.push({ where: { id: op.id }, data });
+      }
+    } else if (op.verb === "create") {
+      creates.push({
+        id: op.id,
+        parentCode: op.parentCode,
+        counter: op.counter,
+        ...noteToCreateField(op.note),
+        [otherBoardKey]: "b1",
+      });
+    }
+  }
+
+  const payload: Record<string, unknown> = {};
+  if (deletes.length > 0) payload.delete = deletes;
+  if (updateManys.length > 0) payload.updateMany = updateManys;
+  if (deleteManys.length > 0) payload.deleteMany = deleteManys;
+  if (updates.length > 0) payload.update = updates;
+  if (creates.length > 0) payload.create = creates;
+  return Object.keys(payload).length > 0 ? payload : undefined;
+}
+
+function buildParentStage3NestedPayload(
+  ops: readonly FgParentStageOp[]
+): Record<string, unknown> | undefined {
+  if (ops.length === 0) return undefined;
+  const deletes: Array<{ id: string }> = [];
+  const updateManys: Array<{
+    where: { counter: { gte: number } };
+    data: Record<string, unknown>;
+  }> = [];
+  const updates: Array<{
+    where: { id: string };
+    data: Record<string, unknown>;
+  }> = [];
+  const upserts: Array<{
+    where: { id: string };
+    create: Record<string, unknown>;
+    update: Record<string, unknown>;
+  }> = [];
+
+  for (const op of ops) {
+    if (op.verb === "delete") {
+      deletes.push({ id: op.id });
+    } else if (op.verb === "updateMany") {
+      const data: Record<string, unknown> = {
+        counter: { increment: op.incCounter },
+      };
+      if (op.setNote === "null") data.note = null;
+      else if (op.setNote === "pflush") data.note = "pflush";
+      updateManys.push({
+        where: { counter: { gte: op.minCounter } },
+        data,
+      });
+    } else if (op.verb === "update") {
+      const data: Record<string, unknown> = {
+        ...noteToUpdateField(op.note),
+      };
+      if (op.counterMode === "set") data.counter = op.counterVal;
+      else if (op.counterMode === "inc")
+        data.counter = { increment: op.counterVal };
+      if (op.codeMode === "set") data.code = op.codeVal;
+      else if (op.codeMode === "inc") data.code = { increment: op.codeVal };
+      if (op.addKid !== null || op.updateKid !== null) {
+        const kidsPayload: Record<string, unknown> = {};
+        if (op.updateKid !== null) {
+          const kidUpdData: Record<string, unknown> = {
+            counter: { increment: op.updateKid.counterInc },
+          };
+          if (op.updateKid.addGrandkid !== null) {
+            kidUpdData.grandkids = {
+              create: [buildGrandkidCreatePayload(op.updateKid.addGrandkid)],
+            };
+          }
+          kidsPayload.update = [
+            { where: { id: op.updateKid.id }, data: kidUpdData },
+          ];
+        }
+        if (op.addKid !== null) {
+          kidsPayload.create = [
+            {
+              id: op.addKid.id,
+              counter: op.addKid.counter,
+              ...noteToCreateField(op.addKid.note),
+              s2BoardId: "b1",
+              s4BoardId: "b1",
+              ...(op.addKid.grandkids.length > 0
+                ? {
+                    grandkids: {
+                      create: op.addKid.grandkids.map(
+                        buildGrandkidCreatePayload
+                      ),
+                    },
+                  }
+                : {}),
+            },
+          ];
+        }
+        data.kids = kidsPayload;
+      }
+      if (Object.keys(data).length > 0) {
+        updates.push({ where: { id: op.id }, data });
+      }
+    } else if (op.verb === "upsert") {
+      upserts.push({
+        where: { id: op.id },
+        create: {
+          id: op.id,
+          code: op.createCode,
+          counter: op.createCounter,
+          note: "upserted-new",
+          s1BoardId: "b1",
+        },
+        update: {
+          counter: { increment: op.updateCounterInc },
+          note: op.updateNote === "null" ? null : "upserted",
+        },
+      });
+    }
+  }
+
+  const payload: Record<string, unknown> = {};
+  if (deletes.length > 0) payload.delete = deletes;
+  if (updateManys.length > 0) payload.updateMany = updateManys;
+  if (updates.length > 0) payload.update = updates;
+  if (upserts.length > 0) payload.upsert = upserts;
+  return Object.keys(payload).length > 0 ? payload : undefined;
+}
+
+function buildGrandkidStage5NestedPayload(
+  ops: readonly FgGrandkidStageOp[]
+): Record<string, unknown> | undefined {
+  if (ops.length === 0) return undefined;
+  const deletes: { id: string }[] = [];
+  const updateManys: {
+    where: { label: string };
+    data: { label: string };
+  }[] = [];
+  const updates: {
+    where: { id: string };
+    data: Record<string, unknown>;
+  }[] = [];
+
+  for (const op of ops) {
+    if (op.verb === "delete") {
+      deletes.push({ id: op.id });
+    } else if (op.verb === "updateMany") {
+      updateManys.push({
+        where: { label: op.matchLabel },
+        data: { label: op.newLabel },
+      });
+    } else if (op.verb === "update") {
+      const data: Record<string, unknown> = {};
+      if (op.renameId !== null) data.id = op.renameId;
+      if (op.reassignKidId !== null) data.kidId = op.reassignKidId;
+      if (op.label !== "keep") data.label = op.label;
+      if (
+        op.addLeaf !== null ||
+        op.updateLeafScoreInc !== null ||
+        op.deleteLeafId !== null
+      ) {
+        const leavesPayload: Record<string, unknown> = {};
+        if (op.deleteLeafId !== null)
+          leavesPayload.delete = [{ id: op.deleteLeafId }];
+        if (op.updateLeafScoreInc !== null) {
+          leavesPayload.update = [
+            {
+              where: { id: op.updateLeafScoreInc.id },
+              data: { score: { increment: op.updateLeafScoreInc.inc } },
+            },
+          ];
+        }
+        if (op.addLeaf !== null) {
+          leavesPayload.create = [
+            {
+              id: op.addLeaf.id,
+              score: op.addLeaf.score,
+              ...tagToCreateField(op.addLeaf.tag),
+            },
+          ];
+        }
+        data.leaves = leavesPayload;
+      }
+      if (Object.keys(data).length > 0) {
+        updates.push({ where: { id: op.id }, data });
+      }
+    }
+  }
+
+  const payload: Record<string, unknown> = {};
+  if (deletes.length > 0) payload.delete = deletes;
+  if (updateManys.length > 0) payload.updateMany = updateManys;
+  if (updates.length > 0) payload.update = updates;
+  return Object.keys(payload).length > 0 ? payload : undefined;
+}
+
+function buildFgBoardUpdateData(
+  plan: FuzzGraphPlan,
+  existingAutoId: number
+): Record<string, unknown> {
+  const data: Record<string, unknown> = {};
+
+  if (plan.stage1Parents.length > 0) {
+    data.s1Parents = {
+      create: plan.stage1Parents.map((p) => ({
+        id: p.id,
+        code: p.code,
+        counter: p.counter,
+        ...noteToCreateField(p.note),
+        s3BoardId: "b1",
+        ...(p.kids.length > 0
+          ? {
+              kids: {
+                create: p.kids.map((k) => ({
+                  id: k.id,
+                  counter: k.counter,
+                  ...noteToCreateField(k.note),
+                  s2BoardId: "b1",
+                  s4BoardId: "b1",
+                  ...(k.grandkids.length > 0
+                    ? {
+                        grandkids: {
+                          create: k.grandkids.map(buildGrandkidCreatePayload),
+                        },
+                      }
+                    : {}),
+                })),
+              },
+            }
+          : {}),
+      })),
+    };
+  }
+
+  const s2 = buildKidStageNestedPayload(plan.stage2Kids, "s4BoardId");
+  if (s2) data.s2Kids = s2;
+
+  const s3 = buildParentStage3NestedPayload(plan.stage3Parents);
+  if (s3) data.s3Parents = s3;
+
+  const s4 = buildKidStageNestedPayload(plan.stage4Kids, "s2BoardId");
+  if (s4) data.s4Kids = s4;
+
+  const s5 = buildGrandkidStage5NestedPayload(plan.stage5Grandkids);
+  if (s5) data.s5Grandkids = s5;
+
+  if (plan.autoStage.enabled) {
+    data.s5AutoParents = {
+      create: [
+        {
+          tag: "created",
+          autoKids: {
+            create: [
+              {
+                id: "akNew",
+                counter: 0,
+                note: null,
+                boardId: "b1",
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    if (plan.autoStage.kidOp === "mixedReassign") {
+      data.s6AutoKids = {
+        update: [
+          {
+            where: { id: "akNew" },
+            data: {
+              counter: { increment: 1 },
+              parentId: existingAutoId,
+              note: "moved",
+            },
+          },
+        ],
+      };
+    } else if (plan.autoStage.kidOp === "literalReassign") {
+      data.s6AutoKids = {
+        update: [
+          {
+            where: { id: "akNew" },
+            data: {
+              parentId: existingAutoId,
+              note: "moved-lit",
+            },
+          },
+        ],
+      };
+    } else if (plan.autoStage.kidOp === "incrementOnly") {
+      data.s6AutoKids = {
+        update: [
+          {
+            where: { id: "akNew" },
+            data: { counter: { increment: 2 } },
+          },
+        ],
+      };
+    } else if (plan.autoStage.kidOp === "delete") {
+      data.s6AutoKids = {
+        delete: [{ id: "akNew" }],
+      };
+    }
+  }
+
+  return data;
+}
+
+const FG_RELATIONS_SELECT = {
+  id: true,
+  s1Parents: {
+    orderBy: { id: "asc" as const },
+    select: {
+      id: true,
+      code: true,
+      counter: true,
+      note: true,
+      kids: {
+        orderBy: { id: "asc" as const },
+        select: {
+          id: true,
+          parentCode: true,
+          counter: true,
+          note: true,
+          grandkids: {
+            orderBy: { id: "asc" as const },
+            select: {
+              id: true,
+              kidId: true,
+              label: true,
+              leaves: {
+                orderBy: { id: "asc" as const },
+                select: { id: true, grandkidId: true, score: true, tag: true },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+} as const;
+
+async function runFgNested(
+  client: FgClient,
+  plan: FuzzGraphPlan
+): Promise<FgRunOutcome> {
+  const existingAutoId = await resetAndSeedFg(client);
+  const preSnapshot = await dumpFgSnapshot(client, existingAutoId);
+  const data = buildFgBoardUpdateData(plan, existingAutoId);
+
+  const call = await runObserved(() =>
+    client.fgBoard.update({
+      where: { id: "b1" },
+      select:
+        plan.rootSelectMode === "idOnly" ? { id: true } : FG_RELATIONS_SELECT,
+      data: data as never,
+    })
+  );
+  const postSnapshot = await dumpFgSnapshot(client, existingAutoId);
+  if (call.ok) {
+    return {
+      ok: true,
+      expectedErrorName: null,
+      unexpectedError: null,
+      returned: call.value,
+      snapshot: postSnapshot,
+      rolledBackCleanly: true,
+    };
+  }
+  const expected = isExpectedFgError(call.error);
+  return {
+    ok: false,
+    expectedErrorName: expected ? call.error.name : null,
+    unexpectedError: expected ? null : call.error,
+    returned: null,
+    snapshot: postSnapshot,
+    rolledBackCleanly:
+      JSON.stringify(postSnapshot) === JSON.stringify(preSnapshot),
+  };
+}
+
+/**
+ * Authoritative sequential flat `$transaction` executor mirroring the exact
+ * schema stage order (`s1Parents` → `s2Kids` → `s3Parents` → `s4Kids` →
+ * `s5AutoParents` → `s6AutoKids`) and `Verbs.#nested` verb order within each
+ * stage (`delete` → `updateMany` → `deleteMany` → `update` → `upsert` → `create`).
+ */
+async function runFgFlatReference(
+  client: FgClient,
+  plan: FuzzGraphPlan
+): Promise<FgRunOutcome> {
+  const existingAutoId = await resetAndSeedFg(client);
+  const preSnapshot = await dumpFgSnapshot(client, existingAutoId);
+
+  const createGrandkidFlat = async (
+    tx: FgClient,
+    kidId: string,
+    g: FgCreateGrandkidSpec
+  ) => {
+    await tx.fgGrandkid.create({
+      data: { id: g.id, kidId, label: g.label, s5BoardId: "b1" },
+    });
+    for (const l of g.leaves) {
+      await tx.fgLeaf.create({
+        data: {
+          id: l.id,
+          grandkidId: g.id,
+          score: l.score,
+          ...tagToCreateField(l.tag),
+        },
+      });
+    }
+  };
+
+  const runKidStageFlat = async (
+    tx: FgClient,
+    ops: readonly FgKidStageOp[]
+  ) => {
+    // 1. delete
+    for (const op of ops) {
+      if (op.verb === "delete") {
+        await tx.fgKid.delete({ where: { id: op.id } });
+      }
+    }
+    // 2. updateMany
+    for (const op of ops) {
+      if (op.verb === "updateMany") {
+        const data: Record<string, unknown> = {
+          counter: { increment: op.incCounter },
+        };
+        if (op.setNote === "null") data.note = null;
+        else if (op.setNote === "flushed") data.note = "flushed";
+        await tx.fgKid.updateMany({
+          where: { counter: { gte: op.minCounter } },
+          data: data as never,
+        });
+      }
+    }
+    // 3. deleteMany
+    for (const op of ops) {
+      if (op.verb === "deleteMany") {
+        await tx.fgKid.deleteMany({
+          where: { counter: { gte: op.minCounter } },
+        });
+      }
+    }
+    // 4. update
+    for (const op of ops) {
+      if (op.verb !== "update") continue;
+      const data: Record<string, unknown> = {
+        ...noteToUpdateField(op.note),
+      };
+      if (op.renameId !== null) data.id = op.renameId;
+      if (op.counterMode === "set") data.counter = op.counterVal;
+      else if (op.counterMode === "inc")
+        data.counter = { increment: op.counterVal };
+      if (op.reassignCode !== null) data.parentCode = op.reassignCode;
+      if (
+        Object.keys(data).length === 0 &&
+        op.addGrandkid === null &&
+        op.deleteGrandkidId === null
+      ) {
+        continue;
+      }
+      if (Object.keys(data).length > 0) {
+        await tx.fgKid.update({
+          where: { id: op.id },
+          data: data as never,
+        });
+      } else {
+        // Verify kid exists before nested grandkid ops, matching nested update
+        const found = await tx.fgKid.findUnique({ where: { id: op.id } });
+        if (!found) {
+          throw new NotFoundError("fgKid", "update");
+        }
+      }
+      const currentKidId = op.renameId ?? op.id;
+      if (op.deleteGrandkidId !== null) {
+        const gk = await tx.fgGrandkid.findUnique({
+          where: { id: op.deleteGrandkidId },
+        });
+        if (!gk || gk.kidId !== currentKidId) {
+          throw new NotFoundError("fgGrandkid", "delete");
+        }
+        await tx.fgGrandkid.delete({ where: { id: op.deleteGrandkidId } });
+      }
+      if (op.addGrandkid !== null) {
+        await createGrandkidFlat(tx, currentKidId, op.addGrandkid);
+      }
+    }
+    // 5. create
+    for (const op of ops) {
+      if (op.verb === "create") {
+        await tx.fgKid.create({
+          data: {
+            id: op.id,
+            parentCode: op.parentCode,
+            counter: op.counter,
+            ...noteToCreateField(op.note),
+            s2BoardId: "b1",
+            s4BoardId: "b1",
+          },
+        });
+      }
+    }
+  };
+
+  const call = await runObserved(() =>
+    client.$transaction(async (tx) => {
+      const ftx = tx as unknown as FgClient;
+      // Stage 1: s1Parents.create
+      for (const p of plan.stage1Parents) {
+        await ftx.fgParent.create({
+          data: {
+            id: p.id,
+            code: p.code,
+            counter: p.counter,
+            ...noteToCreateField(p.note),
+            s1BoardId: "b1",
+            s3BoardId: "b1",
+          },
+        });
+        for (const k of p.kids) {
+          await ftx.fgKid.create({
+            data: {
+              id: k.id,
+              parentCode: p.code,
+              counter: k.counter,
+              ...noteToCreateField(k.note),
+              s2BoardId: "b1",
+              s4BoardId: "b1",
+            },
+          });
+          for (const g of k.grandkids) {
+            await createGrandkidFlat(ftx, k.id, g);
+          }
+        }
+      }
+
+      // Stage 2: s2Kids
+      await runKidStageFlat(ftx, plan.stage2Kids);
+
+      // Stage 3: s3Parents (delete → updateMany → update → upsert)
+      for (const op of plan.stage3Parents) {
+        if (op.verb === "delete") {
+          await ftx.fgParent.delete({ where: { id: op.id } });
+        }
+      }
+      for (const op of plan.stage3Parents) {
+        if (op.verb === "updateMany") {
+          const data: Record<string, unknown> = {
+            counter: { increment: op.incCounter },
+          };
+          if (op.setNote === "null") data.note = null;
+          else if (op.setNote === "pflush") data.note = "pflush";
+          await ftx.fgParent.updateMany({
+            where: { counter: { gte: op.minCounter } },
+            data: data as never,
+          });
+        }
+      }
+      for (const op of plan.stage3Parents) {
+        if (op.verb !== "update") continue;
+        const data: Record<string, unknown> = {
+          ...noteToUpdateField(op.note),
+        };
+        if (op.counterMode === "set") data.counter = op.counterVal;
+        else if (op.counterMode === "inc")
+          data.counter = { increment: op.counterVal };
+        if (op.codeMode === "set") data.code = op.codeVal;
+        else if (op.codeMode === "inc") data.code = { increment: op.codeVal };
+        if (
+          Object.keys(data).length === 0 &&
+          op.addKid === null &&
+          op.updateKid === null
+        )
+          continue;
+        // Mirrors VibORM's documented computedKey refusal (`verbs.ts:755`):
+        // non-literal update on a referenced key alongside a nested write on
+        // that relation is refused with NestedWriteError.
+        if (
+          op.codeMode === "inc" &&
+          (op.addKid !== null || op.updateKid !== null)
+        ) {
+          throw new NestedWriteError(
+            "Non-literal key 'code' update during 'fgParent.kids'.",
+            "fgParent.kids"
+          );
+        }
+        const updatedParent =
+          Object.keys(data).length > 0
+            ? await ftx.fgParent.update({
+                where: { id: op.id },
+                data: data as never,
+                select: { code: true },
+              })
+            : await ftx.fgParent.findUnique({
+                where: { id: op.id },
+                select: { code: true },
+              });
+        if (!updatedParent) {
+          throw new NotFoundError("fgParent", "update");
+        }
+        // Verbs.#nested order inside kids: update -> create
+        if (op.updateKid !== null) {
+          const foundKid = await ftx.fgKid.findUnique({
+            where: { id: op.updateKid.id },
+            select: { id: true, parentCode: true },
+          });
+          if (!foundKid || foundKid.parentCode !== updatedParent.code) {
+            throw new NotFoundError("fgKid", "update");
+          }
+          await ftx.fgKid.update({
+            where: { id: op.updateKid.id },
+            data: { counter: { increment: op.updateKid.counterInc } },
+          });
+          if (op.updateKid.addGrandkid !== null) {
+            await createGrandkidFlat(
+              ftx,
+              op.updateKid.id,
+              op.updateKid.addGrandkid
+            );
+          }
+        }
+        if (op.addKid !== null) {
+          await ftx.fgKid.create({
+            data: {
+              id: op.addKid.id,
+              parentCode: updatedParent.code,
+              counter: op.addKid.counter,
+              ...noteToCreateField(op.addKid.note),
+              s2BoardId: "b1",
+              s4BoardId: "b1",
+            },
+          });
+          for (const g of op.addKid.grandkids) {
+            await createGrandkidFlat(ftx, op.addKid.id, g);
+          }
+        }
+      }
+      for (const op of plan.stage3Parents) {
+        if (op.verb === "upsert") {
+          const found = await ftx.fgParent.findUnique({
+            where: { id: op.id },
+          });
+          if (found) {
+            await ftx.fgParent.update({
+              where: { id: op.id },
+              data: {
+                counter: { increment: op.updateCounterInc },
+                note: op.updateNote === "null" ? null : "upserted",
+              },
+            });
+          } else {
+            await ftx.fgParent.create({
+              data: {
+                id: op.id,
+                code: op.createCode,
+                counter: op.createCounter,
+                note: "upserted-new",
+                s1BoardId: "b1",
+                s3BoardId: "b1",
+              },
+            });
+          }
+        }
+      }
+
+      // Stage 4: s4Kids
+      await runKidStageFlat(ftx, plan.stage4Kids);
+
+      // Stage 5: s5Grandkids (delete -> updateMany -> update)
+      for (const op of plan.stage5Grandkids) {
+        if (op.verb === "delete") {
+          await ftx.fgGrandkid.delete({ where: { id: op.id } });
+        }
+      }
+      for (const op of plan.stage5Grandkids) {
+        if (op.verb === "updateMany") {
+          await ftx.fgGrandkid.updateMany({
+            where: { label: op.matchLabel },
+            data: { label: op.newLabel },
+          });
+        }
+      }
+      for (const op of plan.stage5Grandkids) {
+        if (op.verb !== "update") continue;
+        const data: Record<string, unknown> = {};
+        if (op.renameId !== null) data.id = op.renameId;
+        if (op.reassignKidId !== null) data.kidId = op.reassignKidId;
+        if (op.label !== "keep") data.label = op.label;
+        if (
+          Object.keys(data).length === 0 &&
+          op.addLeaf === null &&
+          op.updateLeafScoreInc === null &&
+          op.deleteLeafId === null
+        ) {
+          continue;
+        }
+        if (Object.keys(data).length > 0) {
+          await ftx.fgGrandkid.update({
+            where: { id: op.id },
+            data: data as never,
+          });
+        } else {
+          const foundGk = await ftx.fgGrandkid.findUnique({
+            where: { id: op.id },
+          });
+          if (!foundGk) {
+            throw new NotFoundError("fgGrandkid", "update");
+          }
+        }
+        const currentGkId = op.renameId ?? op.id;
+        // Verbs.#nested order inside leaves: delete -> update -> create
+        if (op.deleteLeafId !== null) {
+          const leaf = await ftx.fgLeaf.findUnique({
+            where: { id: op.deleteLeafId },
+          });
+          if (!leaf || leaf.grandkidId !== currentGkId) {
+            throw new NotFoundError("fgLeaf", "delete");
+          }
+          await ftx.fgLeaf.delete({ where: { id: op.deleteLeafId } });
+        }
+        if (op.updateLeafScoreInc !== null) {
+          const leaf = await ftx.fgLeaf.findUnique({
+            where: { id: op.updateLeafScoreInc.id },
+          });
+          if (!leaf || leaf.grandkidId !== currentGkId) {
+            throw new NotFoundError("fgLeaf", "update");
+          }
+          await ftx.fgLeaf.update({
+            where: { id: op.updateLeafScoreInc.id },
+            data: { score: { increment: op.updateLeafScoreInc.inc } },
+          });
+        }
+        if (op.addLeaf !== null) {
+          await ftx.fgLeaf.create({
+            data: {
+              id: op.addLeaf.id,
+              grandkidId: currentGkId,
+              score: op.addLeaf.score,
+              ...tagToCreateField(op.addLeaf.tag),
+            },
+          });
+        }
+      }
+
+      // Stages 5 & 6: auto-increment parent + autoKid
+      if (plan.autoStage.enabled) {
+        const createdAuto = await ftx.fgAutoParent.create({
+          data: { tag: "created", boardId: "b1" },
+          select: { id: true },
+        });
+        await ftx.fgAutoKid.create({
+          data: {
+            id: "akNew",
+            parentId: createdAuto.id,
+            counter: 0,
+            note: null,
+            boardId: "b1",
+          },
+        });
+        if (plan.autoStage.kidOp === "mixedReassign") {
+          await ftx.fgAutoKid.update({
+            where: { id: "akNew" },
+            data: {
+              counter: { increment: 1 },
+              parentId: existingAutoId,
+              note: "moved",
+            },
+          });
+        } else if (plan.autoStage.kidOp === "literalReassign") {
+          await ftx.fgAutoKid.update({
+            where: { id: "akNew" },
+            data: {
+              parentId: existingAutoId,
+              note: "moved-lit",
+            },
+          });
+        } else if (plan.autoStage.kidOp === "incrementOnly") {
+          await ftx.fgAutoKid.update({
+            where: { id: "akNew" },
+            data: { counter: { increment: 2 } },
+          });
+        } else if (plan.autoStage.kidOp === "delete") {
+          await ftx.fgAutoKid.delete({ where: { id: "akNew" } });
+        }
+      }
+
+      return true;
+    })
+  );
+
+  const postSnapshot = await dumpFgSnapshot(client, existingAutoId);
+  if (call.ok) {
+    return {
+      ok: true,
+      expectedErrorName: null,
+      unexpectedError: null,
+      returned: null,
+      snapshot: postSnapshot,
+      rolledBackCleanly: true,
+    };
+  }
+  const expected = isExpectedFgError(call.error);
+  return {
+    ok: false,
+    expectedErrorName: expected ? call.error.name : null,
+    unexpectedError: expected ? null : call.error,
+    returned: null,
+    snapshot: postSnapshot,
+    rolledBackCleanly:
+      JSON.stringify(postSnapshot) === JSON.stringify(preSnapshot),
+  };
+}
+
+const fgNoteArb: fc.Arbitrary<NoteChoice> = fc.constantFrom(
+  "omit",
+  "null",
+  "a",
+  "b"
+);
+
+const fgLeafIdArb = fc.constantFrom("lNewA", "lNewB", "lNewC");
+
+const fgCreateLeafArb = (id?: string): fc.Arbitrary<FgCreateLeafSpec> =>
+  fc.record({
+    id: id !== undefined ? fc.constant(id) : fgLeafIdArb,
+    score: fc.integer({ min: 0, max: 10 }),
+    tag: fgNoteArb,
+  });
+
+const fgGrandkidIdArb = fc.constantFrom("gNewA", "gNewB", "gNewC");
+
+const fgCreateGrandkidArb: fc.Arbitrary<FgCreateGrandkidSpec> = fc.record({
+  id: fgGrandkidIdArb,
+  label: fc.constantFrom("gl1", "gl2", "gl3"),
+  leaves: fc.oneof(
+    { weight: 2, arbitrary: fc.tuple() },
+    { weight: 2, arbitrary: fc.tuple(fgCreateLeafArb("l_gk_1")) }
+  ),
+});
+
+const fgCreateKidSpecArb = (id: string): fc.Arbitrary<FgCreateKidSpec> =>
+  fc.record({
+    id: fc.constant(id),
+    counter: fc.integer({ min: 0, max: 6 }),
+    note: fgNoteArb,
+    grandkids: fc.oneof(
+      { weight: 1, arbitrary: fc.tuple() },
+      {
+        weight: 3,
+        arbitrary: fc.tuple(
+          fc.record({
+            id: fc.constant(`g_${id}_1`),
+            label: fc.constant("deep1"),
+            leaves: fc.oneof(
+              { weight: 1, arbitrary: fc.tuple() },
+              {
+                weight: 2,
+                arbitrary: fc.tuple(fgCreateLeafArb(`l_${id}_1`)),
+              }
+            ),
+          })
+        ),
+      },
+      {
+        weight: 1,
+        arbitrary: fc.tuple(
+          fc.record({
+            id: fc.constant(`g_${id}_1`),
+            label: fc.constant("deep1"),
+            leaves: fc.tuple(fgCreateLeafArb(`l_${id}_1`)),
+          }),
+          fc.record({
+            id: fc.constant(`g_${id}_2`),
+            label: fc.constant("deep2"),
+            leaves: fc.tuple(),
+          })
+        ),
+      }
+    ),
+  });
+
+const fgStage1ParentsArb: fc.Arbitrary<readonly FgCreateParentSpec[]> =
+  fc.oneof(
+    {
+      weight: 5,
+      arbitrary: fc.tuple(
+        fc.record({
+          id: fc.constant("pNewA"),
+          code: fc.constantFrom(10, 10, 15, 20, 100),
+          counter: fc.integer({ min: 0, max: 6 }),
+          note: fgNoteArb,
+          kids: fc.oneof(
+            { weight: 1, arbitrary: fc.tuple() },
+            { weight: 4, arbitrary: fc.tuple(fgCreateKidSpecArb("kNewA")) }
+          ),
+        })
+      ),
+    },
+    {
+      weight: 4,
+      arbitrary: fc.tuple(
+        fc.record({
+          id: fc.constant("pNewA"),
+          code: fc.constantFrom(10, 15),
+          counter: fc.integer({ min: 0, max: 6 }),
+          note: fgNoteArb,
+          kids: fc.oneof(
+            { weight: 1, arbitrary: fc.tuple() },
+            { weight: 4, arbitrary: fc.tuple(fgCreateKidSpecArb("kNewA")) }
+          ),
+        }),
+        fc.record({
+          id: fc.constant("pNewB"),
+          code: fc.constantFrom(20, 25, 20, 10),
+          counter: fc.integer({ min: 0, max: 6 }),
+          note: fgNoteArb,
+          kids: fc.tuple(fgCreateKidSpecArb("kNewB")),
+        })
+      ),
+    },
+    { weight: 1, arbitrary: fc.tuple() }
+  );
+
+const fgKidOpArb: fc.Arbitrary<FgKidStageOp> = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.record({
+      verb: fc.constant("update" as const),
+      id: fc.constantFrom("k0", "k1", "kNewA", "kNewA", "kNewB"),
+      renameId: fc.constantFrom<string | null>(
+        null,
+        null,
+        null,
+        null,
+        null,
+        "kRenamedA",
+        "kRenamedB"
+      ),
+      counterMode: fc.constantFrom<"omit" | "set" | "inc">(
+        "omit",
+        "set",
+        "inc"
+      ),
+      counterVal: fc.integer({ min: 1, max: 5 }),
+      note: fgNoteArb,
+      reassignCode: fc.constantFrom<number | null>(
+        null,
+        null,
+        null,
+        100,
+        200,
+        10,
+        20
+      ),
+      addGrandkid: fc.oneof(
+        {
+          weight: 3,
+          arbitrary: fc.constant<FgCreateGrandkidSpec | null>(null),
+        },
+        { weight: 1, arbitrary: fgCreateGrandkidArb }
+      ),
+      deleteGrandkidId: fc.constantFrom<string | null>(
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        "g0",
+        "g_kNewA_1"
+      ),
+    }),
+  },
+  {
+    weight: 3,
+    arbitrary: fc.record({
+      verb: fc.constant("updateMany" as const),
+      minCounter: fc.integer({ min: 0, max: 5 }),
+      incCounter: fc.integer({ min: 1, max: 3 }),
+      setNote: fc.constantFrom<"keep" | "null" | "flushed">(
+        "keep",
+        "null",
+        "flushed"
+      ),
+    }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      verb: fc.constant("delete" as const),
+      id: fc.constantFrom("k0", "k1", "kNewA", "kNewB"),
+    }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      verb: fc.constant("deleteMany" as const),
+      minCounter: fc.integer({ min: 4, max: 10 }),
+    }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      verb: fc.constant("create" as const),
+      id: fc.constantFrom("kStageA", "kStageB"),
+      parentCode: fc.constantFrom(100, 200, 10, 20, 999),
+      counter: fc.integer({ min: 0, max: 5 }),
+      note: fgNoteArb,
+    }),
+  }
+);
+
+const fgParentStage3OpArb: fc.Arbitrary<FgParentStageOp> = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.record({
+      verb: fc.constant("update" as const),
+      id: fc.constantFrom("p0", "p1", "pNewA", "pNewA", "pNewB"),
+      counterMode: fc.constantFrom<"omit" | "set" | "inc">(
+        "omit",
+        "set",
+        "inc"
+      ),
+      counterVal: fc.integer({ min: 1, max: 10 }),
+      codeMode: fc.constantFrom<"omit" | "set" | "inc">(
+        "omit",
+        "omit",
+        "set",
+        "set",
+        "inc"
+      ),
+      codeVal: fc.constantFrom(1, 2, 11, 12, 21, 31, 100),
+      note: fgNoteArb,
+      addKid: fc.oneof(
+        { weight: 4, arbitrary: fc.constant<FgCreateKidSpec | null>(null) },
+        { weight: 1, arbitrary: fgCreateKidSpecArb("kFromS3") }
+      ),
+      updateKid: fc.oneof(
+        {
+          weight: 5,
+          arbitrary: fc.constant<FgNestedKidUpdateSpec | null>(null),
+        },
+        {
+          weight: 1,
+          arbitrary: fc.record({
+            id: fc.constantFrom("k0", "k1", "kNewA"),
+            counterInc: fc.integer({ min: 1, max: 3 }),
+            addGrandkid: fc.oneof(
+              {
+                weight: 1,
+                arbitrary: fc.constant<FgCreateGrandkidSpec | null>(null),
+              },
+              { weight: 2, arbitrary: fgCreateGrandkidArb }
+            ),
+          }),
+        }
+      ),
+    }),
+  },
+  {
+    weight: 3,
+    arbitrary: fc.record({
+      verb: fc.constant("updateMany" as const),
+      minCounter: fc.integer({ min: 0, max: 15 }),
+      incCounter: fc.integer({ min: 1, max: 3 }),
+      setNote: fc.constantFrom<"keep" | "null" | "pflush">(
+        "keep",
+        "null",
+        "pflush"
+      ),
+    }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      verb: fc.constant("upsert" as const),
+      id: fc.constantFrom("p0", "pNewA", "pUpsert"),
+      createCode: fc.constantFrom(55, 65, 100),
+      createCounter: fc.integer({ min: 0, max: 5 }),
+      updateCounterInc: fc.integer({ min: 1, max: 3 }),
+      updateNote: fc.constantFrom<"null" | "upserted">("null", "upserted"),
+    }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      verb: fc.constant("delete" as const),
+      id: fc.constantFrom("p0", "p1", "pNewA", "pNewB"),
+    }),
+  }
+);
+
+const fgAutoStageArb: fc.Arbitrary<FgAutoStagePlan> = fc.oneof(
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      enabled: fc.constant(false),
+      kidOp: fc.constant<FgAutoStagePlan["kidOp"]>("none"),
+    }),
+  },
+  {
+    weight: 3,
+    arbitrary: fc.record({
+      enabled: fc.constant(true),
+      kidOp: fc.constantFrom<FgAutoStagePlan["kidOp"]>(
+        "none",
+        "mixedReassign",
+        "literalReassign",
+        "incrementOnly",
+        "delete"
+      ),
+    }),
+  }
+);
+
+const fgGrandkidStage5OpArb: fc.Arbitrary<FgGrandkidStageOp> = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.record({
+      verb: fc.constant("update" as const),
+      id: fc.constantFrom("g0", "g_kNewA_1", "g_kNewA_1", "g_kNewB_1"),
+      renameId: fc.constantFrom<string | null>(
+        null,
+        null,
+        null,
+        "gRenamedA",
+        "gRenamedB"
+      ),
+      reassignKidId: fc.constantFrom<string | null>(
+        null,
+        null,
+        null,
+        null,
+        "k0",
+        "k1",
+        "kNewA",
+        "kRenamedA"
+      ),
+      label: fc.constantFrom<"keep" | "gkUpdA" | "gkUpdB">(
+        "keep",
+        "gkUpdA",
+        "gkUpdB"
+      ),
+      addLeaf: fc.oneof(
+        { weight: 2, arbitrary: fc.constant<FgCreateLeafSpec | null>(null) },
+        { weight: 2, arbitrary: fgCreateLeafArb() }
+      ),
+      updateLeafScoreInc: fc.oneof(
+        {
+          weight: 5,
+          arbitrary: fc.constant<{
+            readonly id: string;
+            readonly inc: number;
+          } | null>(null),
+        },
+        {
+          weight: 1,
+          arbitrary: fc.record({
+            id: fc.constantFrom("l0", "l_kNewA_1"),
+            inc: fc.integer({ min: 1, max: 4 }),
+          }),
+        }
+      ),
+      deleteLeafId: fc.constantFrom<string | null>(
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        "l0",
+        "l_kNewA_1"
+      ),
+    }),
+  },
+  {
+    weight: 3,
+    arbitrary: fc.record({
+      verb: fc.constant("updateMany" as const),
+      matchLabel: fc.constantFrom<"deep1" | "gseed0" | "gl1">(
+        "deep1",
+        "gseed0",
+        "gl1"
+      ),
+      newLabel: fc.constant("gkFlushed" as const),
+    }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      verb: fc.constant("delete" as const),
+      id: fc.constantFrom("g0", "g_kNewA_1"),
+    }),
+  }
+);
+
+const fuzzGraphPlanArb: fc.Arbitrary<FuzzGraphPlan> = fc.record({
+  rootSelectMode: fc.constantFrom<"idOnly" | "withRelations">(
+    "idOnly",
+    "withRelations"
+  ),
+  stage1Parents: fgStage1ParentsArb,
+  stage2Kids: fc.array(fgKidOpArb, { minLength: 0, maxLength: 2 }),
+  stage3Parents: fc.array(fgParentStage3OpArb, { minLength: 0, maxLength: 2 }),
+  stage4Kids: fc.array(fgKidOpArb, { minLength: 0, maxLength: 1 }),
+  stage5Grandkids: fc.array(fgGrandkidStage5OpArb, {
+    minLength: 0,
+    maxLength: 2,
+  }),
+  autoStage: fgAutoStageArb,
+});
+
+const CONSTRUCTED_FUZZ_GRAPH_CASCADE_AND_FLUSH: FuzzGraphPlan = {
+  rootSelectMode: "idOnly",
+  stage1Parents: [
+    {
+      id: "pNewA",
+      code: 10,
+      counter: 2,
+      note: "omit",
+      kids: [
+        {
+          id: "kNewA",
+          counter: 1,
+          note: "null",
+          grandkids: [
+            {
+              id: "g_kNewA_1",
+              label: "deep1",
+              leaves: [{ id: "l_kNewA_1", score: 3, tag: "a" }],
+            },
+          ],
+        },
+      ],
+    },
+  ],
+  stage2Kids: [
+    {
+      verb: "updateMany",
+      minCounter: 0,
+      incCounter: 1,
+      setNote: "flushed",
+    },
+  ],
+  stage3Parents: [
+    {
+      verb: "update",
+      id: "pNewA",
+      counterMode: "inc",
+      counterVal: 1,
+      codeMode: "set",
+      codeVal: 11,
+      note: "a",
+      addKid: null,
+      updateKid: null,
+    },
+    {
+      verb: "update",
+      id: "pNewA",
+      counterMode: "set",
+      counterVal: 9,
+      codeMode: "set",
+      codeVal: 12,
+      note: "b",
+      addKid: null,
+      updateKid: null,
+    },
+  ],
+  stage4Kids: [
+    {
+      verb: "update",
+      id: "kNewA",
+      renameId: "kRenamedA",
+      counterMode: "set",
+      counterVal: 4,
+      note: "a",
+      reassignCode: 100,
+      addGrandkid: {
+        id: "gNewB",
+        label: "gl2",
+        leaves: [{ id: "l_gk_1", score: 7, tag: "b" }],
+      },
+      deleteGrandkidId: null,
+    },
+  ],
+  stage5Grandkids: [
+    {
+      verb: "update",
+      id: "g_kNewA_1",
+      renameId: "gRenamedA",
+      reassignKidId: null,
+      label: "gkUpdA",
+      addLeaf: { id: "lNewA", score: 2, tag: "null" },
+      updateLeafScoreInc: { id: "l_kNewA_1", inc: 4 },
+      deleteLeafId: null,
+    },
+  ],
+  autoStage: { enabled: true, kidOp: "mixedReassign" },
+};
+
+const CONSTRUCTED_FUZZ_GRAPH_CREATE_DELETE_AND_CONFLICT: FuzzGraphPlan = {
+  rootSelectMode: "withRelations",
+  stage1Parents: [
+    {
+      id: "pNewA",
+      code: 10,
+      counter: 1,
+      note: "a",
+      kids: [
+        {
+          id: "kNewA",
+          counter: 1,
+          note: "a",
+          grandkids: [
+            {
+              id: "g_kNewA_1",
+              label: "deep1",
+              leaves: [{ id: "l_kNewA_1", score: 1, tag: "a" }],
+            },
+          ],
+        },
+      ],
+    },
+  ],
+  stage2Kids: [
+    {
+      verb: "update",
+      id: "kNewA",
+      renameId: null,
+      counterMode: "inc",
+      counterVal: 2,
+      note: "null",
+      reassignCode: null,
+      addGrandkid: null,
+      deleteGrandkidId: null,
+    },
+  ],
+  stage3Parents: [{ verb: "delete", id: "pNewA" }],
+  stage4Kids: [],
+  stage5Grandkids: [],
+  autoStage: { enabled: true, kidOp: "delete" },
+};
+
+const CONSTRUCTED_FUZZ_GRAPH_CONFLICT_ROLLBACK: FuzzGraphPlan = {
+  rootSelectMode: "idOnly",
+  stage1Parents: [
+    {
+      id: "pNewA",
+      code: 100, // collides with seeded p0.code = 100; later rename must NOT hide it
+      counter: 1,
+      note: "a",
+      kids: [],
+    },
+  ],
+  stage2Kids: [],
+  stage3Parents: [
+    {
+      verb: "update",
+      id: "pNewA",
+      counterMode: "omit",
+      counterVal: 1,
+      codeMode: "set",
+      codeVal: 1,
+      note: "omit",
+      addKid: null,
+      updateKid: null,
+    },
+  ],
+  stage4Kids: [],
+  stage5Grandkids: [],
+  autoStage: { enabled: false, kidOp: "none" },
+};
+
+const CONSTRUCTED_FUZZ_GRAPH_REASSIGN_TO_LATER_SIBLING_PARENT: FuzzGraphPlan = {
+  rootSelectMode: "idOnly",
+  stage1Parents: [
+    {
+      id: "pNewA",
+      code: 15,
+      counter: 0,
+      note: "omit",
+      kids: [
+        {
+          id: "kNewA",
+          counter: 0,
+          note: "omit",
+          grandkids: [
+            {
+              id: "g_kNewA_1",
+              label: "deep1",
+              leaves: [{ id: "l_kNewA_1", score: 2, tag: "omit" }],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: "pNewB",
+      code: 10,
+      counter: 0,
+      note: "omit",
+      kids: [
+        {
+          id: "kNewB",
+          counter: 0,
+          note: "omit",
+          grandkids: [{ id: "g_kNewB_1", label: "deep1", leaves: [] }],
+        },
+      ],
+    },
+  ],
+  stage2Kids: [
+    {
+      verb: "update",
+      id: "kNewA",
+      renameId: null,
+      counterMode: "omit",
+      counterVal: 1,
+      note: "omit",
+      reassignCode: 10,
+      addGrandkid: { id: "gNewA", label: "gl1", leaves: [] },
+      deleteGrandkidId: null,
+    },
+  ],
+  stage3Parents: [],
+  stage4Kids: [],
+  stage5Grandkids: [],
+  autoStage: { enabled: false, kidOp: "none" },
+};
+
+interface FgOracleObservation {
+  readonly pg: FgRunOutcome;
+  readonly sq: FgRunOutcome;
+  readonly flat: FgRunOutcome;
+}
+
+oracleProperty<FuzzGraphPlan, undefined>({
+  id: "viborm.write.nested-graph-fuzzer",
+  law: {
+    statement:
+      "For any single-call 4-level nested write graph combining ordered sibling stages across 5 hierarchy models (board -> parent -> kid -> grandkid -> leaf), cascading PK/unique renames at levels 1-3, arithmetic and mixed updates, late-read flushes, create-then-delete lifecycles, and auto-increment parent/child reassignments, PGlite, SQLite3, and an equivalent flat sequential $transaction agree on outcome, final database state across all 7 tables, rollback atomicity, and returned 4-level root projections.",
+    authority:
+      "docs/content/docs/client/nested-writes.mdx and src/query-engine/raptor3/AGENTS.md — single-call write-store equivalence.",
+    limits:
+      "Uses shared PGlite and in-memory SQLite3 with a 7-model 4-level schema and canonicalized auto-increment IDs.",
+  },
+  owns: [
+    "src/query-engine/raptor3/write/store.ts",
+    "src/query-engine/raptor3/write/verbs.ts",
+    "src/query-engine/raptor3/write/statements.ts",
+    "src/query-engine/raptor3/write/send.ts",
+  ],
+  histories: {
+    arbitrary: fuzzGraphPlanArb,
+    runs: 40,
+    bases: 1,
+    fixedSeeds: [20_261_220],
+    states: [
+      "depth3GraphCommitted",
+      "depth4CascadeAndLeafWrite",
+      "deferredCascadeAndReassign",
+      "lateReadFlushAndPostFlushWrite",
+      "createThenDeleteInOneCall",
+      "autoIncrementParentWithChildReassign",
+      "expectedConstraintOrNotFoundRollback",
+    ],
+    constructed: [
+      {
+        name: "cascade-rename-flush-mixed-and-auto-reassign",
+        build: () => CONSTRUCTED_FUZZ_GRAPH_CASCADE_AND_FLUSH,
+        enters: [
+          "depth3GraphCommitted",
+          "depth4CascadeAndLeafWrite",
+          "deferredCascadeAndReassign",
+          "lateReadFlushAndPostFlushWrite",
+          "autoIncrementParentWithChildReassign",
+        ],
+      },
+      {
+        name: "create-then-delete-depth3-and-auto-kid",
+        build: () => CONSTRUCTED_FUZZ_GRAPH_CREATE_DELETE_AND_CONFLICT,
+        enters: ["depth3GraphCommitted", "createThenDeleteInOneCall"],
+      },
+      {
+        name: "unique-code-conflict-rollback",
+        build: () => CONSTRUCTED_FUZZ_GRAPH_CONFLICT_ROLLBACK,
+        enters: ["expectedConstraintOrNotFoundRollback"],
+      },
+      {
+        name: "reassign-kid-to-later-sibling-parent",
+        build: () => CONSTRUCTED_FUZZ_GRAPH_REASSIGN_TO_LATER_SIBLING_PARENT,
+        enters: [
+          "depth3GraphCommitted",
+          "depth4CascadeAndLeafWrite",
+          "deferredCascadeAndReassign",
+        ],
+      },
+    ],
+  },
+  label: (plan) =>
+    `${plan.rootSelectMode}:s1=${plan.stage1Parents.length}:s2=${plan.stage2Kids.length}:s3=${plan.stage3Parents.length}:s4=${plan.stage4Kids.length}:s5=${plan.stage5Grandkids.length}:auto=${plan.autoStage.enabled ? plan.autoStage.kidOp : "off"}`,
+  model: () => undefined,
+  driver: async (plan, observe) => {
+    const { pgClient, sqClient, flatClient } = await ensureFgEnv();
+    const pg = await runFgNested(pgClient, plan);
+    const sq = await runFgNested(sqClient, plan);
+    const flat = await runFgFlatReference(flatClient, plan);
+    observe("graph", { pg, sq, flat } satisfies FgOracleObservation);
+  },
+  check: (_plan, trace) => {
+    const obs = trace.find((o) => o.checkpoint === "graph")?.value as
+      | FgOracleObservation
+      | undefined;
+    if (!obs) {
+      return violation("graph", "missing graph observation", "nested-graph");
+    }
+    const { pg, sq, flat } = obs;
+    if (pg.unexpectedError) {
+      return violation(
+        "graph",
+        `PGlite unexpected error: ${formatObservedProductionError(pg.unexpectedError)}`,
+        "no unexpected production errors"
+      );
+    }
+    if (sq.unexpectedError) {
+      return violation(
+        "graph",
+        `SQLite3 unexpected error: ${formatObservedProductionError(sq.unexpectedError)}`,
+        "no unexpected production errors"
+      );
+    }
+    if (flat.unexpectedError) {
+      return violation(
+        "graph",
+        `Flat reference unexpected error: ${formatObservedProductionError(flat.unexpectedError)}`,
+        "no unexpected production errors"
+      );
+    }
+    if (pg.ok !== sq.ok || pg.ok !== flat.ok) {
+      return violation(
+        "graph",
+        `Outcome mismatch: pg.ok=${String(pg.ok)} (${pg.expectedErrorName}), sq.ok=${String(sq.ok)} (${sq.expectedErrorName}), flat.ok=${String(flat.ok)} (${flat.expectedErrorName})`,
+        "outcome parity across PGlite, SQLite3, and flat tx"
+      );
+    }
+    if (!pg.ok) {
+      if (!(pg.rolledBackCleanly && sq.rolledBackCleanly)) {
+        return violation(
+          "graph",
+          `Rollback atomicity violated: pg=${String(pg.rolledBackCleanly)}, sq=${String(sq.rolledBackCleanly)}`,
+          "failed write leaves all tables unchanged"
+        );
+      }
+      return pass;
+    }
+    const pgVsFlat = differs(
+      "graph",
+      "PGlite post-state equals flat sequential tx",
+      pg.snapshot,
+      flat.snapshot
+    );
+    if (pgVsFlat) return pgVsFlat;
+    const sqVsFlat = differs(
+      "graph",
+      "SQLite3 post-state equals flat sequential tx",
+      sq.snapshot,
+      flat.snapshot
+    );
+    if (sqVsFlat) return sqVsFlat;
+    const retDiff = differs(
+      "graph",
+      "PGlite returned root equals SQLite3 returned root",
+      pg.returned,
+      sq.returned
+    );
+    if (retDiff) return retDiff;
+    return pass;
+  },
+  reached: (plan, trace) => {
+    const obs = trace.find((o) => o.checkpoint === "graph")?.value as
+      | FgOracleObservation
+      | undefined;
+    if (!obs) return [];
+    const { pg, sq, flat } = obs;
+    if (
+      pg.unexpectedError ||
+      sq.unexpectedError ||
+      flat.unexpectedError ||
+      pg.ok !== sq.ok ||
+      pg.ok !== flat.ok
+    ) {
+      return [];
+    }
+    if (!pg.ok) {
+      return pg.rolledBackCleanly && sq.rolledBackCleanly
+        ? ["expectedConstraintOrNotFoundRollback"]
+        : [];
+    }
+    const hit: string[] = [];
+    const createdParentIds = new Set(plan.stage1Parents.map((p) => p.id));
+    const createdKidIds = new Set(
+      plan.stage1Parents.flatMap((p) => p.kids.map((k) => k.id))
+    );
+    const hasDepth3 =
+      plan.stage1Parents.some((p) =>
+        p.kids.some((k) => k.grandkids.length > 0)
+      ) ||
+      plan.stage2Kids.some(
+        (op) => op.verb === "update" && op.addGrandkid !== null
+      ) ||
+      plan.stage4Kids.some(
+        (op) => op.verb === "update" && op.addGrandkid !== null
+      );
+    if (hasDepth3 && pg.snapshot.grandkids.length > 0) {
+      hit.push("depth3GraphCommitted");
+    }
+
+    const hasDepth4OrDeepCascade =
+      plan.stage1Parents.some((p) =>
+        p.kids.some((k) => k.grandkids.some((g) => g.leaves.length > 0))
+      ) ||
+      plan.stage2Kids.some(
+        (op) =>
+          op.verb === "update" &&
+          (op.renameId !== null ||
+            (op.addGrandkid !== null && op.addGrandkid.leaves.length > 0))
+      ) ||
+      plan.stage4Kids.some(
+        (op) =>
+          op.verb === "update" &&
+          (op.renameId !== null ||
+            (op.addGrandkid !== null && op.addGrandkid.leaves.length > 0))
+      ) ||
+      plan.stage5Grandkids.some(
+        (op) =>
+          op.verb === "update" &&
+          (op.renameId !== null ||
+            op.addLeaf !== null ||
+            op.updateLeafScoreInc !== null ||
+            op.deleteLeafId !== null)
+      );
+    if (hasDepth4OrDeepCascade && pg.snapshot.leaves.length > 0) {
+      hit.push("depth4CascadeAndLeafWrite");
+    }
+
+    const hasCascadeOrReassign =
+      plan.stage3Parents.some(
+        (op) => op.verb === "update" && op.codeMode !== "omit"
+      ) ||
+      plan.stage2Kids.some(
+        (op) =>
+          op.verb === "update" &&
+          (op.reassignCode !== null || op.renameId !== null)
+      ) ||
+      plan.stage4Kids.some(
+        (op) =>
+          op.verb === "update" &&
+          (op.reassignCode !== null || op.renameId !== null)
+      ) ||
+      plan.stage5Grandkids.some(
+        (op) =>
+          op.verb === "update" &&
+          (op.reassignKidId !== null || op.renameId !== null)
+      );
+    if (hasCascadeOrReassign) {
+      hit.push("deferredCascadeAndReassign");
+    }
+
+    const hasFlushAndFollowup =
+      (plan.stage2Kids.some((op) => op.verb === "updateMany") &&
+        (plan.stage3Parents.length > 0 ||
+          plan.stage4Kids.length > 0 ||
+          plan.stage5Grandkids.length > 0)) ||
+      (plan.stage3Parents.some((op) => op.verb === "updateMany") &&
+        (plan.stage4Kids.length > 0 || plan.stage5Grandkids.length > 0)) ||
+      (plan.stage4Kids.some((op) => op.verb === "updateMany") &&
+        plan.stage5Grandkids.length > 0);
+    if (hasFlushAndFollowup) {
+      hit.push("lateReadFlushAndPostFlushWrite");
+    }
+
+    const createdGrandkidIds = new Set(
+      plan.stage1Parents.flatMap((p) =>
+        p.kids.flatMap((k) => k.grandkids.map((g) => g.id))
+      )
+    );
+    const createdThenDeleted =
+      plan.stage3Parents.some(
+        (op) => op.verb === "delete" && createdParentIds.has(op.id)
+      ) ||
+      plan.stage2Kids.some(
+        (op) => op.verb === "delete" && createdKidIds.has(op.id)
+      ) ||
+      plan.stage4Kids.some(
+        (op) => op.verb === "delete" && createdKidIds.has(op.id)
+      ) ||
+      plan.stage5Grandkids.some(
+        (op) => op.verb === "delete" && createdGrandkidIds.has(op.id)
+      ) ||
+      (plan.autoStage.enabled && plan.autoStage.kidOp === "delete");
+    if (createdThenDeleted) {
+      hit.push("createThenDeleteInOneCall");
+    }
+
+    if (
+      plan.autoStage.enabled &&
+      (plan.autoStage.kidOp === "mixedReassign" ||
+        plan.autoStage.kidOp === "literalReassign")
+    ) {
+      hit.push("autoIncrementParentWithChildReassign");
+    }
+    return hit;
+  },
+  calibrations: [
+    {
+      name: "rejects PGlite vs flat sequential tx post-state divergence",
+      law: "PGlite post-state equals flat sequential tx",
+      history: { constructed: "cascade-rename-flush-mixed-and-auto-reassign" },
+      corrupt: (trace) =>
+        trace.map((o) => {
+          if (o.checkpoint !== "graph") return o;
+          const obs = o.value as FgOracleObservation;
+          return {
+            ...o,
+            value: {
+              ...obs,
+              pg: {
+                ...obs.pg,
+                snapshot: {
+                  ...obs.pg.snapshot,
+                  kids: obs.pg.snapshot.kids.map((k) => ({
+                    ...k,
+                    counter: k.counter + 999,
+                  })),
+                },
+              },
+            } satisfies FgOracleObservation,
+          };
+        }),
+    },
+    {
+      name: "rejects unexpected production error in nested graph fuzzer",
+      law: "no unexpected production errors",
+      history: { constructed: "cascade-rename-flush-mixed-and-auto-reassign" },
+      corrupt: (trace) =>
+        trace.map((o) => {
+          if (o.checkpoint !== "graph") return o;
+          const obs = o.value as FgOracleObservation;
+          return {
+            ...o,
+            value: {
+              ...obs,
+              pg: {
+                ...obs.pg,
+                ok: false,
+                expectedErrorName: null,
+                unexpectedError: {
+                  kind: "unexpected-error",
+                  name: "QueryError",
+                  code: VibORMErrorCode.QUERY_FAILED,
+                  statementIndex: null,
+                },
+              },
+            } satisfies FgOracleObservation,
+          };
+        }),
     },
   ],
 });
