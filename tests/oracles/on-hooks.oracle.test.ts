@@ -15,9 +15,20 @@ import { MemoryCache } from "@src/cache/drivers/memory";
 import { cache } from "@src/cache/exports";
 import { Decimal } from "@src/index";
 import { type OnEvent, on } from "@src/on";
+import { isKey, ordering, orderingKey } from "@src/ordering";
 import { softDelete } from "@src/soft-delete";
-import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
+import {
+  differs,
+  oracleProperty,
+  pass,
+  scheduleFrom,
+  violation,
+} from "@tanstack/oracles";
 import { BatchOnlyPGliteDriver } from "@tests/fixtures/drivers/pglite";
+import {
+  drainScheduled,
+  GatingSQLiteDriver,
+} from "@tests/fixtures/gating-sqlite-driver";
 import {
   CONSTRUCTED_NESTED_TX_TREES,
   execNestedTxSteps,
@@ -28,7 +39,13 @@ import {
   nestedTxHistoryArb,
   observeNestedTx,
 } from "@tests/fixtures/nested-tx-tree";
+import {
+  formatObservedProductionError,
+  isObservedProductionError,
+  runObserved,
+} from "@tests/fixtures/oracle-error-observation";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
+import fc from "fast-check";
 import { afterAll, beforeAll } from "vitest";
 
 /**
@@ -1297,6 +1314,260 @@ oracleProperty<OnFeatureCase, unknown>({
                 value: {
                   ...(o.value as Record<string, unknown>),
                   writeSucceededDespiteError: false,
+                },
+              }
+            : o
+        ),
+    },
+  ],
+});
+
+// =============================================================================
+// 3. Deterministic Gating Interleaving Oracle (viborm/on + viborm/ordering)
+// =============================================================================
+
+type GatingHookScenario =
+  | "concurrentAppendAndRollbackHooks"
+  | "interleavedMultiTxAfterCommit";
+
+interface GatingHookHistory {
+  readonly scenario: GatingHookScenario;
+  readonly choices: readonly number[];
+}
+
+const gatingHookArb: fc.Arbitrary<GatingHookHistory> = fc.record({
+  scenario: fc.constantFrom<GatingHookScenario>(
+    "concurrentAppendAndRollbackHooks",
+    "interleavedMultiTxAfterCommit"
+  ),
+  choices: fc.array(fc.integer({ min: 0, max: 7 }), {
+    minLength: 8,
+    maxLength: 20,
+  }),
+});
+
+oracleProperty<GatingHookHistory, unknown>({
+  id: "viborm.on.gating-after-commit-and-ordering-interleaving",
+  law: {
+    statement:
+      "Under any deterministic interleaving of DB executions (GatingSQLiteDriver + scheduleFrom), concurrent ordering appends and interleaved committing/rolling-back transactions fire viborm/on after-commit hooks strictly once per committed row, never for rolled-back rows, and leave every committed row present with a valid ordering key.",
+    authority:
+      "docs/content/docs/extensions/on.mdx — When a hook runs; docs/content/docs/extensions/ordering.mdx",
+    limits:
+      "Single-process SQLite3 with GatingSQLiteDriver and @tanstack/oracles scheduleFrom(choices).",
+  },
+  owns: ["src/on/index.ts", "src/ordering/append.ts"],
+  histories: {
+    arbitrary: gatingHookArb,
+    runs: 25,
+    fixedSeeds: [20_261_216],
+    states: [
+      "concurrentAppendAndRollbackHooks",
+      "interleavedMultiTxAfterCommit",
+    ],
+    fixed: [
+      {
+        name: "concurrent-append-and-rollback-hooks",
+        history: {
+          scenario: "concurrentAppendAndRollbackHooks",
+          choices: [1, 0, 2, 0, 3, 1, 2, 0, 1, 0],
+        },
+      },
+    ],
+    constructed: [
+      {
+        name: "append-and-rollback-interleaving",
+        enters: ["concurrentAppendAndRollbackHooks"],
+        build: () => ({
+          scenario: "concurrentAppendAndRollbackHooks",
+          choices: [0, 2, 1, 0, 3, 1, 0, 2],
+        }),
+      },
+      {
+        name: "interleaved-multi-tx-after-commit",
+        enters: ["interleavedMultiTxAfterCommit"],
+        build: () => ({
+          scenario: "interleavedMultiTxAfterCommit",
+          choices: [2, 0, 1, 2, 0, 1, 0, 1],
+        }),
+      },
+    ],
+  },
+  model: (history) =>
+    history.scenario === "concurrentAppendAndRollbackHooks"
+      ? {
+          dbIds: ["c1", "c2", "c3"],
+          allKeysValid: true,
+          hookedIds: ["c1", "c2", "c3"],
+          hookSawCommittedRow: true,
+          rolledBackAbsent: true,
+        }
+      : {
+          dbIds: ["m1", "m2"],
+          hookedIds: ["m1", "m2"],
+          hookSawCommittedRow: true,
+          rolledBackAbsent: true,
+        },
+  driver: async (history, observe) => {
+    const scheduler = scheduleFrom(history.choices);
+    const driver = new GatingSQLiteDriver(scheduler);
+    const card = s.model({
+      id: s.string().id(),
+      board: s.string(),
+      rank: s.string().schema(orderingKey),
+    });
+    const base = createClient({ schema: { card }, driver });
+    try {
+      await push(base);
+      const hookedIds: string[] = [];
+      let hookSawCommittedRow = true;
+      const client = base
+        .$extends(
+          ordering({
+            card: { key: "rank", within: ["board"] },
+          })
+        )
+        .$extends(
+          on({
+            card: {
+              create: async (rows) => {
+                for (const row of rows) {
+                  hookedIds.push(row.id);
+                  const live = await base.card.findUnique({
+                    where: { id: row.id },
+                  });
+                  if (!live) hookSawCommittedRow = false;
+                }
+              },
+            },
+          })
+        );
+
+      driver.arm();
+
+      if (history.scenario === "concurrentAppendAndRollbackHooks") {
+        const res = await runObserved(() =>
+          drainScheduled(
+            scheduler,
+            Promise.all([
+              client.card.create({ data: { id: "c1", board: "b1" } }),
+              client.card.create({ data: { id: "c2", board: "b1" } }),
+              client
+                .$transaction(async (tx) => {
+                  await tx.card.create({
+                    data: { id: "c-rollback", board: "b1" },
+                  });
+                  throw new Error("abort-card-tx");
+                })
+                .catch(() => "aborted"),
+              client.card.create({ data: { id: "c3", board: "b1" } }),
+            ])
+          )
+        );
+        driver.disarm();
+        if (!res.ok) {
+          observe("result", res.error);
+          return;
+        }
+        const rows = await base.card.findMany({ orderBy: { id: "asc" } });
+        observe("result", {
+          dbIds: rows.map((r) => r.id),
+          allKeysValid: rows.every((r) => isKey(r.rank)),
+          hookedIds: [...hookedIds].sort(),
+          hookSawCommittedRow,
+          rolledBackAbsent: !(
+            rows.some((r) => r.id === "c-rollback") ||
+            hookedIds.includes("c-rollback")
+          ),
+        });
+        return;
+      }
+
+      // interleavedMultiTxAfterCommit
+      const res = await runObserved(() =>
+        drainScheduled(
+          scheduler,
+          Promise.all([
+            client.$transaction(async (tx) => {
+              await tx.card.create({ data: { id: "m1", board: "b1" } });
+            }),
+            client
+              .$transaction(async (tx) => {
+                await tx.card.create({ data: { id: "m-abort", board: "b1" } });
+                throw new Error("abort-m");
+              })
+              .catch(() => "aborted"),
+            client.$transaction(async (tx) => {
+              await tx.card.create({ data: { id: "m2", board: "b1" } });
+            }),
+          ])
+        )
+      );
+      driver.disarm();
+      if (!res.ok) {
+        observe("result", res.error);
+        return;
+      }
+      const rows = await base.card.findMany({ orderBy: { id: "asc" } });
+      observe("result", {
+        dbIds: rows.map((r) => r.id),
+        hookedIds: [...hookedIds].sort(),
+        hookSawCommittedRow,
+        rolledBackAbsent: !(
+          rows.some((r) => r.id === "m-abort") || hookedIds.includes("m-abort")
+        ),
+      });
+    } finally {
+      driver.disarm();
+      await base.$disconnect();
+    }
+  },
+  check: (_history, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "result",
+        formatObservedProductionError(actual),
+        "gating after-commit hooks and ordering append consistency"
+      );
+    }
+    return (
+      differs(
+        "result",
+        "gating after-commit hooks and ordering append consistency",
+        actual,
+        expected
+      ) ?? pass
+    );
+  },
+  reached: (history, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (
+      isObservedProductionError(actual) ||
+      differs(
+        "result",
+        "gating after-commit hooks and ordering append consistency",
+        actual,
+        expected
+      )
+    )
+      return [];
+    return [history.scenario];
+  },
+  calibrations: [
+    {
+      name: "rejects hook firing for rolled-back concurrent transaction",
+      law: "gating after-commit hooks and ordering append consistency",
+      history: { fixed: "concurrent-append-and-rollback-hooks" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result" && o.value && typeof o.value === "object"
+            ? {
+                ...o,
+                value: {
+                  ...o.value,
+                  hookedIds: ["c-rollback", "c1", "c2", "c3"],
+                  rolledBackAbsent: false,
                 },
               }
             : o

@@ -39,6 +39,10 @@ import {
 } from "@tanstack/oracles";
 import { appendExtension } from "@tests/fixtures/extension-chain";
 import {
+  drainScheduled,
+  GatingSQLiteDriver,
+} from "@tests/fixtures/gating-sqlite-driver";
+import {
   CONSTRUCTED_NESTED_TX_TREES,
   execNestedTxSteps,
   FIXED_NESTED_TX_TREES,
@@ -48,7 +52,13 @@ import {
   nestedTxHistoryArb,
   observeNestedTx,
 } from "@tests/fixtures/nested-tx-tree";
+import {
+  formatObservedProductionError,
+  isObservedProductionError,
+  runObserved,
+} from "@tests/fixtures/oracle-error-observation";
 import { openTestPGlite } from "@tests/fixtures/pglite-lifecycle";
+import fc from "fast-check";
 import { afterAll, beforeAll, vi } from "vitest";
 
 /**
@@ -2307,6 +2317,395 @@ oracleProperty<ArrayBatchCase, unknown>({
                   afterRollback: ["a", "b", "c", "d"],
                 },
               }
+            : o
+        ),
+    },
+  ],
+});
+
+// =============================================================================
+// 5. Gating SavepointQueue Adversarial Scheduling Oracle (Live SQLite3 + Queue)
+// =============================================================================
+
+type GatingSavepointScenario =
+  | "liveConcurrentSavepointsCommitAndRollback"
+  | "nestedConcurrentSavepoints"
+  | "savepointQueueAdversarialWaves";
+
+interface GatingSavepointHistory {
+  readonly scenario: GatingSavepointScenario;
+  readonly baseAmount: number;
+  readonly choices: readonly number[];
+}
+
+const gatingSavepointArb: fc.Arbitrary<GatingSavepointHistory> = fc.record({
+  scenario: fc.constantFrom<GatingSavepointScenario>(
+    "liveConcurrentSavepointsCommitAndRollback",
+    "nestedConcurrentSavepoints",
+    "savepointQueueAdversarialWaves"
+  ),
+  baseAmount: fc.integer({ min: 1, max: 50 }),
+  choices: fc.array(fc.integer({ min: 0, max: 7 }), {
+    minLength: 8,
+    maxLength: 24,
+  }),
+});
+
+oracleProperty<GatingSavepointHistory, unknown>({
+  id: "viborm.tx.gating-savepoint-queue-adversarial",
+  law: {
+    statement:
+      "Under any deterministic interleaving of DB executions (GatingSQLiteDriver) and queued callbacks via scheduleFrom(choices), concurrent savepoints inside a live transaction never overlap, roll back failing siblings without leaking writes or poisoning committed siblings, and SavepointQueue drains multi-wave sync-throw and async-rejection sequences in strict FIFO order without leaving busy stuck.",
+    authority:
+      "src/drivers/savepoint-queue.ts and docs/content/docs/client/transactions.mdx — nested savepoints",
+    limits:
+      "Single-process SQLite3 with GatingSQLiteDriver and @tanstack/oracles scheduleFrom(choices) (plain-data replayable equivalent of fc.scheduler()).",
+  },
+  owns: ["src/drivers/savepoint-queue.ts", "src/drivers/sqlite3/index.ts"],
+  histories: {
+    arbitrary: gatingSavepointArb,
+    runs: 30,
+    fixedSeeds: [20_261_215],
+    states: [
+      "liveConcurrentSavepointsCommitAndRollback",
+      "nestedConcurrentSavepoints",
+      "savepointQueueAdversarialWaves",
+    ],
+    fixed: [
+      {
+        name: "live-concurrent-savepoints-interleaved",
+        history: {
+          scenario: "liveConcurrentSavepointsCommitAndRollback",
+          baseAmount: 10,
+          choices: [2, 0, 1, 3, 1, 0, 2, 0, 1, 0],
+        },
+      },
+    ],
+    constructed: [
+      {
+        name: "live-concurrent-commit-and-rollback",
+        enters: ["liveConcurrentSavepointsCommitAndRollback"],
+        build: () => ({
+          scenario: "liveConcurrentSavepointsCommitAndRollback",
+          baseAmount: 10,
+          choices: [1, 0, 2, 1, 0, 1, 2, 0],
+        }),
+      },
+      {
+        name: "nested-concurrent-savepoints",
+        enters: ["nestedConcurrentSavepoints"],
+        build: () => ({
+          scenario: "nestedConcurrentSavepoints",
+          baseAmount: 15,
+          choices: [2, 1, 0, 3, 0, 1, 2, 0],
+        }),
+      },
+      {
+        name: "queue-adversarial-waves",
+        enters: ["savepointQueueAdversarialWaves"],
+        build: () => ({
+          scenario: "savepointQueueAdversarialWaves",
+          baseAmount: 20,
+          choices: [3, 0, 2, 1, 0, 2, 1, 0],
+        }),
+      },
+    ],
+  },
+  model: (history) => {
+    if (history.scenario === "liveConcurrentSavepointsCommitAndRollback") {
+      return {
+        maxConcurrentActive: 1,
+        finalAmounts: {
+          a: history.baseAmount + 30,
+        },
+        rolledBackRowAbsent: true,
+        settledCleanly: true,
+      };
+    }
+    if (history.scenario === "nestedConcurrentSavepoints") {
+      return {
+        maxConcurrentActive: 1,
+        finalIds: ["a", "inner-ok", "outer-ok"],
+        finalSum: history.baseAmount + 25,
+      };
+    }
+    return {
+      maxConcurrentActive: 1,
+      wave1Outcomes: ["ok:0", "sync-err", "async-err", "ok:3"],
+      wave2Outcomes: ["ok:4", "ok:5"],
+      busyAtEnd: false,
+      strictFifo: true,
+    };
+  },
+  driver: async (history, observe) => {
+    const scheduler = scheduleFrom(history.choices);
+
+    if (history.scenario === "savepointQueueAdversarialWaves") {
+      const queue = new SavepointQueue();
+      let active = 0;
+      let maxConcurrentActive = 0;
+      const enterOrder: string[] = [];
+      const exitOrder: string[] = [];
+
+      const runTask = (label: string, mode: "ok" | "sync" | "async") => {
+        if (mode === "sync") {
+          return queue.run<string>(() => {
+            active += 1;
+            maxConcurrentActive = Math.max(maxConcurrentActive, active);
+            enterOrder.push(label);
+            exitOrder.push(label);
+            active -= 1;
+            throw new Error("sync-boom");
+          });
+        }
+        return queue.run<string>(async () => {
+          active += 1;
+          maxConcurrentActive = Math.max(maxConcurrentActive, active);
+          enterOrder.push(label);
+          await scheduler.schedule(Promise.resolve(), `q:${label}`, label);
+          exitOrder.push(label);
+          active -= 1;
+          if (mode === "async") throw new Error("async-boom");
+          return `ok:${label}`;
+        });
+      };
+
+      const settleLabel = (p: Promise<string>) =>
+        p.then(
+          (v) => v,
+          (e: unknown) =>
+            e instanceof Error && e.message === "sync-boom"
+              ? "sync-err"
+              : "async-err"
+        );
+
+      const wave1 = await drainScheduled(
+        scheduler,
+        Promise.all([
+          settleLabel(runTask("0", "ok")),
+          settleLabel(runTask("1", "sync")),
+          settleLabel(runTask("2", "async")),
+          settleLabel(runTask("3", "ok")),
+        ])
+      );
+      const wave2 = await drainScheduled(
+        scheduler,
+        Promise.all([
+          settleLabel(runTask("4", "ok")),
+          settleLabel(runTask("5", "ok")),
+        ])
+      );
+      observe("result", {
+        maxConcurrentActive,
+        wave1Outcomes: wave1,
+        wave2Outcomes: wave2,
+        busyAtEnd: queue.busy,
+        strictFifo:
+          enterOrder.join(",") === "0,1,2,3,4,5" &&
+          exitOrder.join(",") === "0,1,2,3,4,5",
+      });
+      return;
+    }
+
+    const driver = new GatingSQLiteDriver(scheduler);
+    const client = createClient({ schema: txSchema, driver });
+    try {
+      await client.$executeRawUnsafe(
+        'CREATE TABLE IF NOT EXISTS "ledger" ("id" TEXT PRIMARY KEY NOT NULL, "amount" INTEGER NOT NULL)'
+      );
+      await client.ledger.create({
+        data: { id: "a", amount: history.baseAmount },
+      });
+
+      driver.arm();
+      let active = 0;
+      let maxConcurrentActive = 0;
+
+      if (history.scenario === "liveConcurrentSavepointsCommitAndRollback") {
+        const res = await runObserved(() =>
+          drainScheduled(
+            scheduler,
+            client.$transaction(async (tx) => {
+              const s1 = tx.$transaction(async (sp) => {
+                active += 1;
+                maxConcurrentActive = Math.max(maxConcurrentActive, active);
+                try {
+                  await sp.ledger.update({
+                    where: { id: "a" },
+                    data: { amount: { increment: 10 } },
+                  });
+                } finally {
+                  active -= 1;
+                }
+              });
+              const s2 = tx
+                .$transaction(async (sp) => {
+                  active += 1;
+                  maxConcurrentActive = Math.max(maxConcurrentActive, active);
+                  try {
+                    await sp.ledger.create({
+                      data: { id: "rolled-back", amount: 999 },
+                    });
+                    await sp.ledger.update({
+                      where: { id: "a" },
+                      data: { amount: { increment: 100 } },
+                    });
+                    throw new Error("intentional-savepoint-abort");
+                  } finally {
+                    active -= 1;
+                  }
+                })
+                .catch(() => "aborted");
+              const s3 = tx.$transaction(async (sp) => {
+                active += 1;
+                maxConcurrentActive = Math.max(maxConcurrentActive, active);
+                try {
+                  await sp.ledger.update({
+                    where: { id: "a" },
+                    data: { amount: { increment: 20 } },
+                  });
+                } finally {
+                  active -= 1;
+                }
+              });
+              await Promise.all([s1, s2, s3]);
+            })
+          )
+        );
+        driver.disarm();
+        if (!res.ok) {
+          observe("result", res.error);
+          return;
+        }
+        const rows = await client.ledger.findMany({ orderBy: { id: "asc" } });
+        const aRow = rows.find((r) => r.id === "a");
+        observe("result", {
+          maxConcurrentActive,
+          finalAmounts: { a: aRow?.amount ?? null },
+          rolledBackRowAbsent: !rows.some((r) => r.id === "rolled-back"),
+          settledCleanly: true,
+        });
+        return;
+      }
+
+      // nestedConcurrentSavepoints
+      const res = await runObserved(() =>
+        drainScheduled(
+          scheduler,
+          client.$transaction(async (tx) => {
+            const p1 = tx.$transaction(async (sp1) => {
+              active += 1;
+              maxConcurrentActive = Math.max(maxConcurrentActive, active);
+              try {
+                await sp1.ledger.create({
+                  data: { id: "outer-ok", amount: 10 },
+                });
+                // Nested inner savepoint pair: one commits, one rolls back
+                await Promise.all([
+                  sp1.$transaction(async (inner) => {
+                    await inner.ledger.create({
+                      data: { id: "inner-ok", amount: 15 },
+                    });
+                  }),
+                  sp1
+                    .$transaction(async (inner) => {
+                      await inner.ledger.create({
+                        data: { id: "inner-fail", amount: 500 },
+                      });
+                      throw new Error("inner-abort");
+                    })
+                    .catch(() => "inner-aborted"),
+                ]);
+              } finally {
+                active -= 1;
+              }
+            });
+            const p2 = tx
+              .$transaction(async (sp2) => {
+                active += 1;
+                maxConcurrentActive = Math.max(maxConcurrentActive, active);
+                try {
+                  await sp2.ledger.create({
+                    data: { id: "outer-fail", amount: 777 },
+                  });
+                  throw new Error("outer-abort");
+                } finally {
+                  active -= 1;
+                }
+              })
+              .catch(() => "outer-aborted");
+            await Promise.all([p1, p2]);
+          })
+        )
+      );
+      driver.disarm();
+      if (!res.ok) {
+        observe("result", res.error);
+        return;
+      }
+      const rows = await client.ledger.findMany({ orderBy: { id: "asc" } });
+      observe("result", {
+        maxConcurrentActive,
+        finalIds: rows.map((r) => r.id),
+        finalSum: rows.reduce((sum, r) => sum + r.amount, 0),
+      });
+    } finally {
+      driver.disarm();
+      await client.$disconnect();
+    }
+  },
+  check: (_history, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "result",
+        formatObservedProductionError(actual),
+        "gating savepoint-queue serialization and rollback isolation"
+      );
+    }
+    return (
+      differs(
+        "result",
+        "gating savepoint-queue serialization and rollback isolation",
+        actual,
+        expected
+      ) ?? pass
+    );
+  },
+  reached: (history, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (
+      isObservedProductionError(actual) ||
+      differs(
+        "result",
+        "gating savepoint-queue serialization and rollback isolation",
+        actual,
+        expected
+      )
+    )
+      return [];
+    return [history.scenario];
+  },
+  calibrations: [
+    {
+      name: "rejects overlapping concurrent savepoints",
+      law: "gating savepoint-queue serialization and rollback isolation",
+      history: { fixed: "live-concurrent-savepoints-interleaved" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result" && o.value && typeof o.value === "object"
+            ? { ...o, value: { ...o.value, maxConcurrentActive: 2 } }
+            : o
+        ),
+    },
+    {
+      name: "rejects aborted savepoint write leaking into committed ledger",
+      law: "gating savepoint-queue serialization and rollback isolation",
+      history: { fixed: "live-concurrent-savepoints-interleaved" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result" && o.value && typeof o.value === "object"
+            ? { ...o, value: { ...o.value, rolledBackRowAbsent: false } }
             : o
         ),
     },
