@@ -752,9 +752,147 @@ const actionArb: fc.Arbitrary<CacheAction> = fc.oneof(
   })
 );
 
-const historyArb: fc.Arbitrary<CacheHistory> = fc.record({
-  actions: fc.array(actionArb, { minLength: 2, maxLength: 12 }),
-});
+const replayReadSequenceArb: fc.Arbitrary<readonly CacheAction[]> = fc
+  .tuple(
+    keyArb,
+    authorKeyArb,
+    valArb,
+    suffixArb,
+    clientSlotArb,
+    fc.constantFrom<"shared" | "autoInvalidateFalse" | "versionIsolation">(
+      "shared",
+      "autoInvalidateFalse",
+      "versionIsolation"
+    ),
+    valArb
+  )
+  .map(([id, authorId, val1, suffix, firstClient, mode, val2]) => {
+    const secondClient: ClientSlot = firstClient === "A" ? "B" : "A";
+    const read1: CacheAction = {
+      kind: "readAll",
+      client: firstClient,
+      suffix,
+      swr: false,
+      bypass: false,
+    };
+    const read2: CacheAction = {
+      kind: "readAll",
+      client: secondClient,
+      suffix,
+      swr: false,
+      bypass: false,
+    };
+    const seed: CacheAction = {
+      kind: "upsert",
+      id,
+      authorId,
+      value: val1,
+      invalidation: "auto",
+    };
+    if (mode === "shared") return [seed, read1, read2];
+    if (mode === "autoInvalidateFalse") {
+      return [
+        seed,
+        read1,
+        {
+          kind: "upsert",
+          id,
+          authorId,
+          value: val2,
+          invalidation: "none",
+        },
+        read2,
+      ];
+    }
+    return [
+      seed,
+      read1,
+      { kind: "otherVersionRead" },
+      { kind: "otherVersionWrite", id, authorId, value: val2 },
+      read2,
+    ];
+  });
+
+const swrWindowSequenceArb: fc.Arbitrary<readonly CacheAction[]> = fc
+  .tuple(
+    keyArb,
+    authorKeyArb,
+    valArb,
+    suffixArb,
+    clientSlotArb,
+    clientSlotArb,
+    fc.constantFrom<15_000 | 25_000>(15_000, 25_000),
+    fc.boolean(),
+    valArb
+  )
+  .map(([id, authorId, val1, suffix, c1, c2, deltaMs, writeBetween, val2]) => [
+    {
+      kind: "upsert" as const,
+      id,
+      authorId,
+      value: val1,
+      invalidation: "auto" as const,
+    },
+    {
+      kind: "readAll" as const,
+      client: c1,
+      suffix,
+      swr: true,
+      bypass: false,
+    },
+    ...(writeBetween
+      ? [
+          {
+            kind: "upsert" as const,
+            id,
+            authorId,
+            value: val2,
+            invalidation: "none" as const,
+          },
+        ]
+      : []),
+    { kind: "advanceClock" as const, ms: deltaMs },
+    {
+      kind: "readAll" as const,
+      client: c2,
+      suffix,
+      swr: true,
+      bypass: false,
+    },
+  ]);
+
+const historyArb: fc.Arbitrary<CacheHistory> = fc.oneof(
+  {
+    weight: 4,
+    arbitrary: fc.record({
+      actions: fc.array(actionArb, { minLength: 2, maxLength: 12 }),
+    }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(
+        fc.array(actionArb, { minLength: 0, maxLength: 4 }),
+        replayReadSequenceArb,
+        fc.array(actionArb, { minLength: 0, maxLength: 4 })
+      )
+      .map(([pre, seq, post]) => ({
+        actions: [...pre, ...seq, ...post].slice(0, 12),
+      })),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(
+        fc.array(actionArb, { minLength: 0, maxLength: 3 }),
+        swrWindowSequenceArb,
+        fc.array(actionArb, { minLength: 0, maxLength: 4 })
+      )
+      .map(([pre, seq, post]) => ({
+        actions: [...pre, ...seq, ...post].slice(0, 12),
+      })),
+  }
+);
 
 oracleProperty<CacheHistory, readonly ExpectedStep[]>({
   id: "viborm.cache.tx-consistency",
