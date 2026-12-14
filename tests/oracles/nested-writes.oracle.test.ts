@@ -3340,6 +3340,8 @@ function expectedStoreLifecycle(kind: StoreLifecycleCase): unknown {
         cascadeThenReassignChild: {
           parent1Code: 11,
           childParentCode: 30,
+          mixedParent: { code: 21, counter: 6, note: "after" },
+          mixedChildParentCode: 21,
         },
       };
     default: {
@@ -4381,12 +4383,16 @@ async function runStoreLifecycleCase(
       kCreate: s.toMany(() => cKid).name("kCreate"),
       pBump: s.toMany(() => cParent).name("pBump"),
       kMove: s.toMany(() => cKid).name("kMove"),
+      pMixed: s.toMany(() => cParent).name("pMixed"),
     });
     const cParent = s.model({
       id: s.string().id(),
       code: s.int().unique(),
+      counter: s.int().default(0),
+      note: s.string().nullable(),
       createBoardId: s.string(),
       bumpBoardId: s.string(),
+      mixedBoardId: s.string().nullable(),
       createBoard: s
         .toOne(() => cBoard)
         .name("pCreate")
@@ -4399,6 +4405,12 @@ async function runStoreLifecycleCase(
         .fields("bumpBoardId")
         .references("id")
         .onDelete("cascade"),
+      mixedBoard: s
+        .toOne(() => cBoard)
+        .name("pMixed")
+        .fields("mixedBoardId")
+        .references("id")
+        .onDelete("setNull"),
       kids: s.toMany(() => cKid),
     });
     const cKid = s.model({
@@ -4432,6 +4444,12 @@ async function runStoreLifecycleCase(
     let cascadeThenReassignChild: {
       parent1Code: number | null;
       childParentCode: number | null;
+      mixedParent: {
+        code: number;
+        counter: number;
+        note: string | null;
+      } | null;
+      mixedChildParentCode: number | null;
     };
     try {
       await push(cClient);
@@ -4439,7 +4457,15 @@ async function runStoreLifecycleCase(
         data: {
           id: "cb1",
           pCreate: {
-            create: [{ id: "cp-existing", code: 30, bumpBoardId: "cb1" }],
+            create: [
+              {
+                id: "cp-existing",
+                code: 30,
+                counter: 0,
+                note: null,
+                bumpBoardId: "cb1",
+              },
+            ],
           },
         },
       });
@@ -4448,18 +4474,53 @@ async function runStoreLifecycleCase(
           where: { id: "cb1" },
           data: {
             pCreate: {
-              create: [{ id: "cp-new", code: 10, bumpBoardId: "cb1" }],
+              create: [
+                {
+                  id: "cp-new",
+                  code: 10,
+                  counter: 0,
+                  note: null,
+                  bumpBoardId: "cb1",
+                },
+                {
+                  id: "cp-mixed",
+                  code: 20,
+                  counter: 5,
+                  note: null,
+                  bumpBoardId: "cb1",
+                  mixedBoardId: "cb1",
+                },
+              ],
             },
             kCreate: {
-              create: [{ id: "ck-new", parentCode: 10, moveBoardId: "cb1" }],
+              create: [
+                { id: "ck-new", parentCode: 10, moveBoardId: "cb1" },
+                { id: "ck-mixed", parentCode: 20, moveBoardId: "cb1" },
+              ],
             },
             pBump: {
               update: [
                 { where: { id: "cp-new" }, data: { code: { increment: 1 } } },
+                {
+                  where: { id: "cp-mixed" },
+                  data: { counter: { increment: 1 } },
+                },
               ],
             },
             kMove: {
               update: [{ where: { id: "ck-new" }, data: { parentCode: 30 } }],
+            },
+            // Mixed queued update on cp-mixed: sets already-saved `counter` AND
+            // renames cascading key `code` (20 -> 21) AND updates nullable `note`
+            // (null -> "after"). Both cp-mixed and ck-mixed INSERTs must use 20,
+            // then the queued UPDATE moves both to 21 cleanly.
+            pMixed: {
+              update: [
+                {
+                  where: { id: "cp-mixed" },
+                  data: { counter: 6, code: 21, note: "after" },
+                },
+              ],
             },
           },
         })
@@ -4473,9 +4534,19 @@ async function runStoreLifecycleCase(
         where: { id: "ck-new" },
         select: { parentCode: true },
       });
+      const freshMixedParent = await cClient.cParent.findUnique({
+        where: { id: "cp-mixed" },
+        select: { code: true, counter: true, note: true },
+      });
+      const freshMixedKid = await cClient.cKid.findUnique({
+        where: { id: "ck-mixed" },
+        select: { parentCode: true },
+      });
       cascadeThenReassignChild = {
         parent1Code: freshParent?.code ?? null,
         childParentCode: freshKid?.parentCode ?? null,
+        mixedParent: freshMixedParent,
+        mixedChildParentCode: freshMixedKid?.parentCode ?? null,
       };
     } finally {
       await cClient.$disconnect();
