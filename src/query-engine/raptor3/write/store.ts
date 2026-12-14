@@ -83,12 +83,17 @@ export interface Later {
   c?: boolean;
 }
 
+const UNHEARD = Symbol("unheard");
+const PASSED = Symbol("passed");
+export const SEVERAL = Symbol("several");
+
 class Pending {
   readonly r: Row;
   readonly f: string;
   readonly s?: () => unknown;
   readonly n: boolean;
   readonly #n: string;
+  v: unknown = UNHEARD;
   constructor(r: Row, f: string, name: string, s?: () => unknown, n = false) {
     this.r = r;
     this.f = f;
@@ -100,10 +105,6 @@ class Pending {
     return this.#n;
   }
 }
-
-const UNHEARD = Symbol("unheard");
-const PASSED = Symbol("passed");
-export const SEVERAL = Symbol("several");
 
 const pick = (row: Input, fields: Iterable<string>): Input => {
   const out: Input = {};
@@ -134,13 +135,14 @@ type InsertEntry = {
   readonly r: Row;
   readonly l?: string;
   readonly d: readonly string[];
+  readonly p: readonly (readonly [string, Pending])[];
 };
 type UpdateEntry = {
   readonly k: "u";
   readonly r: Row;
   readonly y: Input;
   readonly s: Input;
-  readonly h: readonly string[];
+  readonly h: readonly (readonly [string, Pending])[];
   readonly q: Question;
 };
 type DeleteEntry = {
@@ -602,7 +604,12 @@ export class Store {
     const heard: Input = {};
     for (const field in values) {
       const value = values[field];
-      const said = value instanceof Pending ? value.r[value.f] : value;
+      const said =
+        value instanceof Pending
+          ? value.v !== UNHEARD
+            ? value.v
+            : value
+          : value;
       if (said instanceof Pending) {
         if (!said.n && (this.#transport.holds || !said.s)) {
           this.#waited = said;
@@ -982,7 +989,12 @@ export class Store {
         (computed ??= {})[field] = row[field];
         decided.push(field);
       }
-    for (const field of decided) row[field] = this.#pend(row, field);
+    const pends: [string, Pending][] = [];
+    for (const field of decided) {
+      const p = this.#pend(row, field);
+      row[field] = p;
+      pends.push([field, p]);
+    }
     const name = this.#name(model, row);
     if (!this.#known?.has(name)) this.#putKnown(name, row);
     const meta: Meta = { m: model, c: true, b: computed };
@@ -992,6 +1004,7 @@ export class Store {
       r: row,
       l: relation,
       d: decided,
+      p: pends,
       tk: ([sent]) => {
         meta.i = sent!.rowCount;
         const [rawRow] = sent!.rows;
@@ -999,9 +1012,12 @@ export class Store {
           rawRow && decided.every((field) => field in rawRow)
             ? this.w.tld(model, decided, sent!.rows)
             : [];
-        for (const field of decided)
-          if (row[field] instanceof Pending && (said || sent!.insertId))
-            row[field] = said?.[field] ?? sent!.insertId;
+        for (const [field, p] of pends) {
+          if (!(said || sent!.insertId)) continue;
+          const value = said?.[field] ?? sent!.insertId;
+          p.v = value;
+          if (row[field] === p) row[field] = value;
+        }
       },
     });
     if (relation !== undefined) this.#seen(row, "create");
@@ -1101,7 +1117,7 @@ export class Store {
       this.#markConcrete(meta.n);
       this.#again = true;
     }
-    const hears: string[] = [];
+    const hears: [string, Pending][] = [];
     const before = { ...row };
     const q = this.#q;
     for (const field of setKeys) {
@@ -1111,7 +1127,7 @@ export class Store {
       if (update.kind === "value") row[field] = update.value;
       else {
         const stood = before[field];
-        row[field] = this.#pend(
+        const p = this.#pend(
           row,
           field,
           stood === undefined || stood instanceof Pending
@@ -1124,7 +1140,8 @@ export class Store {
                   q.fieldValue(model, field, stood)
                 )
         );
-        if (keys.includes(field)) hears.push(field);
+        row[field] = p;
+        if (keys.includes(field)) hears.push([field, p]);
       }
     }
     let keyMoved = false;
@@ -1169,7 +1186,10 @@ export class Store {
         if (hears.length === 0) return;
         const [said] = this.w.keys(model, sent!.rows);
         if (!said) throw this.#absent(meta.q ?? { model });
-        for (const field of hears) row[field] = said[field];
+        for (const [field, p] of hears) {
+          p.v = said[field];
+          if (row[field] === p) row[field] = said[field];
+        }
       },
     });
     if (meta.q?.verb) this.#seen(row, "update");
@@ -1279,7 +1299,8 @@ export class Store {
         this.#transport.holds &&
         this.w.adapter.capabilities.supportsRowLocks &&
         !noStmt("update", marks)
-      )
+      ) {
+        const locked = this.#snap(question);
         this.#note({
           k: "r",
           m: model,
@@ -1287,10 +1308,11 @@ export class Store {
           qs: () => [
             this.op.scope!.rows.tombstones!.lock(
               q,
-              this.w.selector({ ...question, intent: "delete" })
+              this.w.selector({ ...locked, intent: "delete" })
             ),
           ],
         });
+      }
       if (stops)
         this.n(
           { ...question, must: undefined, intent: "delete", referenced },
@@ -1307,7 +1329,7 @@ export class Store {
       ]);
     this.#note({
       k: "a",
-      q: question,
+      q: this.#snap(question),
       s: set,
       p: returns,
       tk: ([sent]) => {
@@ -1721,6 +1743,8 @@ export class Store {
       if (k === "i") needs([settled(e.r)]);
       else if (k === "u") needs([e.y, e.s]);
       else if (k === "d") needs([e.y]);
+      else if (k === "a") needs([e.q.member?.of, e.s]);
+      else if (k === "n") needs([e.q.member?.of]);
       else if (k === "l" || k === "x") needs(e.ks.flat());
       else if (k === "r") needs(e.rs.map((row) => this.#key(row)));
     }
@@ -2090,7 +2114,9 @@ export class Store {
                   read?.p ?? (hears ? w.fields(model, decided) : undefined)
                 ),
               ];
-            entry.r[decided[0]!] = kept.value;
+            const [field, p] = entry.p[0]!;
+            p.v = kept.value;
+            if (entry.r[field] === p) entry.r[field] = kept.value;
             return kept.statements;
           },
           t: (sent) => {
@@ -2375,7 +2401,8 @@ export class Store {
               [
                 this.w.stl(this.#about(waited.r).m, {
                   ...this.#key(waited.r),
-                  [waited.f]: waited.r[waited.f],
+                  [waited.f]:
+                    waited.v !== UNHEARD ? waited.v : waited.r[waited.f],
                 }),
               ],
               STILL,
