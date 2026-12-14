@@ -3351,6 +3351,11 @@ function expectedStoreLifecycle(kind: StoreLifecycleCase): unknown {
             kidCounter: 1,
             movedToExisting: true,
           },
+          bulkBeforeRenameKid: { parentCode: 41, counter: 1 },
+          autoRenameByUniqueSlug: {
+            pg: [{ id: 50, slug: "new", note: "renamed" }],
+            sqlite: [{ id: 50, slug: "new", note: "renamed" }],
+          },
         },
       };
     default: {
@@ -4425,6 +4430,7 @@ async function runStoreLifecycleCase(
     const cKid = s.model({
       id: s.string().id(),
       parentCode: s.int(),
+      counter: s.int().default(0),
       createBoardId: s.string(),
       moveBoardId: s.string(),
       createBoard: s
@@ -4463,6 +4469,14 @@ async function runStoreLifecycleCase(
         boardId: string;
         kidCounter: number | null;
         movedToExisting: boolean;
+      };
+      bulkBeforeRenameKid: {
+        parentCode: number;
+        counter: number;
+      } | null;
+      autoRenameByUniqueSlug: {
+        pg: { id: number; slug: string; note: string | null }[];
+        sqlite: { id: number; slug: string; note: string | null }[];
       };
     };
     try {
@@ -4556,15 +4570,75 @@ async function runStoreLifecycleCase(
         where: { id: "ck-mixed" },
         select: { parentCode: true },
       });
-      // 4i. PostgreSQL (PGlite): auto-increment parent created with a child
-      //     whose mixed queued update increments a counter and reassigns
-      //     parentId to an existing parent while selecting ONLY the root key.
-      //     Dependency scanning must see the saved Pending parentId in
-      //     settled(child) so PostgreSQL emits RETURNING id on the parent INSERT.
+      // 4j. Bulk updateMany on a newly created parent's children followed by a
+      //     cascading rename of the parent's referenced key in the same call:
+      //     Store.a must snapshot the membership key (`40`) before the rename (`41`)
+      //     mutates the live parent row so the bulk update hits the child first.
+      const bulkBeforeRename = await runObserved(() =>
+        cClient.cBoard.update({
+          where: { id: "cb1" },
+          data: {
+            pCreate: {
+              create: [
+                {
+                  id: "cp-bulk",
+                  code: 40,
+                  bumpBoardId: "cb1",
+                  kids: {
+                    create: [
+                      {
+                        id: "ck-bulk",
+                        counter: 0,
+                        createBoardId: "cb1",
+                        moveBoardId: "cb1",
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            pBump: {
+              update: [
+                {
+                  where: { id: "cp-bulk" },
+                  data: {
+                    kids: {
+                      updateMany: {
+                        where: {},
+                        data: { counter: { increment: 1 } },
+                      },
+                    },
+                  },
+                },
+                {
+                  where: { id: "cp-bulk" },
+                  data: { code: 41 },
+                },
+              ],
+            },
+          },
+        })
+      );
+      if (!bulkBeforeRename.ok) return bulkBeforeRename.error;
+      const freshBulkKid = await cClient.cKid.findUnique({
+        where: { id: "ck-bulk" },
+        select: { parentCode: true, counter: true },
+      });
+
+      // 4i & 4k. PostgreSQL (PGlite) & SQLite3:
+      //     4i: auto-increment parent created with a child whose mixed queued
+      //         update increments a counter and reassigns parentId to an existing
+      //         parent while selecting ONLY the root key.
+      //     4k: auto-increment child created with unique `slug: "new"`, then
+      //         renamed (`id: 50`) in a sibling relation selected by `slug: "new"`.
+      //         The captured Pending key must resolve to the generated INSERT ID
+      //         even after Store.u overwrites live `row.id = 50`.
       const aBoard = s.model({
         id: s.string().id(),
         parents: s.toMany(() => aParent),
         kids: s.toMany(() => aKid),
+        nCreate: s.toMany(() => aNamed).name("aNamedCreate"),
+        nRename: s.toMany(() => aNamed).name("aNamedRename"),
       });
       const aParent = s.model({
         id: s.int().id().increment(),
@@ -4592,21 +4666,52 @@ async function runStoreLifecycleCase(
           .references("id")
           .onDelete("cascade"),
       });
+      const aNamed = s.model({
+        id: s.int().id().increment(),
+        slug: s.string().unique(),
+        note: s.string().nullable(),
+        createBoardId: s.string(),
+        renameBoardId: s.string(),
+        createBoard: s
+          .toOne(() => aBoard)
+          .name("aNamedCreate")
+          .fields("createBoardId")
+          .references("id")
+          .onDelete("cascade"),
+        renameBoard: s
+          .toOne(() => aBoard)
+          .name("aNamedRename")
+          .fields("renameBoardId")
+          .references("id")
+          .onDelete("cascade"),
+      });
       const pg = getPglite();
       const autoNs = nextNs("store_autoparent");
       await pg.exec(`CREATE SCHEMA "${autoNs}";`);
       const pgAutoClient = createClient({
-        schema: { aBoard, aParent, aKid },
+        schema: { aBoard, aParent, aKid, aNamed },
         driver: new PGliteDriver({ client: pg, namespace: autoNs }),
+      });
+      const sqAutoClient = createClient({
+        schema: { aBoard, aParent, aKid, aNamed },
+        driver: new SQLite3Driver(),
       });
       let autoParentReassignPg: {
         boardId: string;
         kidCounter: number | null;
         movedToExisting: boolean;
       };
+      let autoRenameByUniqueSlug: {
+        pg: { id: number; slug: string; note: string | null }[];
+        sqlite: { id: number; slug: string; note: string | null }[];
+      };
       try {
         await push(pgAutoClient);
+        await push(sqAutoClient);
         await pgAutoClient.aBoard.create({
+          data: { id: "ab1" },
+        });
+        await sqAutoClient.aBoard.create({
           data: { id: "ab1" },
         });
         const existingParent = await pgAutoClient.aParent.create({
@@ -4638,10 +4743,41 @@ async function runStoreLifecycleCase(
                   },
                 ],
               },
+              nCreate: {
+                create: [{ slug: "new", note: "init", renameBoardId: "ab1" }],
+              },
+              nRename: {
+                update: [
+                  {
+                    where: { slug: "new" },
+                    data: { id: 50, note: "renamed" },
+                  },
+                ],
+              },
             },
           })
         );
         if (!updatedBoard.ok) return updatedBoard.error;
+        const sqRenamed = await runObserved(() =>
+          sqAutoClient.aBoard.update({
+            where: { id: "ab1" },
+            select: { id: true },
+            data: {
+              nCreate: {
+                create: [{ slug: "new", note: "init", renameBoardId: "ab1" }],
+              },
+              nRename: {
+                update: [
+                  {
+                    where: { slug: "new" },
+                    data: { id: 50, note: "renamed" },
+                  },
+                ],
+              },
+            },
+          })
+        );
+        if (!sqRenamed.ok) return sqRenamed.error;
         const freshAutoKid = await pgAutoClient.aKid.findUnique({
           where: { id: "ak-auto" },
           select: { counter: true, parentId: true },
@@ -4651,8 +4787,19 @@ async function runStoreLifecycleCase(
           kidCounter: freshAutoKid?.counter ?? null,
           movedToExisting: freshAutoKid?.parentId === existingParent.id,
         };
+        autoRenameByUniqueSlug = {
+          pg: await pgAutoClient.aNamed.findMany({
+            select: { id: true, slug: true, note: true },
+            orderBy: { id: "asc" },
+          }),
+          sqlite: await sqAutoClient.aNamed.findMany({
+            select: { id: true, slug: true, note: true },
+            orderBy: { id: "asc" },
+          }),
+        };
       } finally {
         await pgAutoClient.$disconnect();
+        await sqAutoClient.$disconnect();
         await pg.exec(`DROP SCHEMA IF EXISTS "${autoNs}" CASCADE;`);
       }
 
@@ -4662,6 +4809,8 @@ async function runStoreLifecycleCase(
         mixedParent: freshMixedParent,
         mixedChildParentCode: freshMixedKid?.parentCode ?? null,
         autoParentReassignPg,
+        bulkBeforeRenameKid: freshBulkKid,
+        autoRenameByUniqueSlug,
       };
     } finally {
       await cClient.$disconnect();
