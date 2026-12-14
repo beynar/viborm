@@ -976,19 +976,30 @@ function roundScore(v: number): number {
 function normalizeRrfRows(rows: readonly RrfSeedRow[]): RrfSeedRow[] {
   const seen = new Set<string>();
   const out: RrfSeedRow[] = [];
+  let hasZero = false;
   for (const r of rows) {
     const key = `${r.tenantId}:${r.chunkNo}`;
     if (seen.has(key)) continue;
     seen.add(key);
     const [e0, e1, e2] = r.embedding;
     const isZero = e0 === 0 && e1 === 0 && e2 === 0;
+    const keepZero = isZero && !hasZero;
+    if (keepZero) hasZero = true;
     const idx = out.length;
     out.push({
       ...r,
-      // Perturb non-zero vectors & priorities slightly by index so raw arm
-      // LIMIT cutoffs never depend on arbitrary SQL tie order.
+      // Perturb non-zero (and extra zero) vectors & priorities slightly by
+      // index with distinct offsets so raw arm LIMIT cutoffs never depend on
+      // arbitrary SQL tie order (at most one exact [0, 0, 0] row is retained
+      // for cosine zero-vector exclusion).
       priority: r.priority * 10 + idx,
-      embedding: isZero ? [0, 0, 0] : [e0 + idx * 0.03, e1 + idx * 0.01, e2],
+      embedding: keepZero
+        ? [0, 0, 0]
+        : [
+            e0 + (idx + 1) * 0.037,
+            e1 + (idx + 1) * (idx + 1) * 0.013,
+            e2 + (idx + 1) * 0.011 + 0.07,
+          ],
     });
   }
   return out;

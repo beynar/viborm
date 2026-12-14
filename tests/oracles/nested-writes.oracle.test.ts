@@ -3224,3 +3224,1613 @@ oracleProperty<IdentityDialect, unknown>({
     },
   ],
 });
+
+// =============================================================================
+// 6. Store Nested Lifecycle Oracle (`keyChanged`, `#spoiled`, `d` create+delete, `#rows`)
+// =============================================================================
+
+type StoreLifecycleCase =
+  | "parent-pk-rename-and-child-key-move"
+  | "create-and-delete-same-child-cancels-insert"
+  | "same-call-spoiled-stale-and-relation-reads"
+  | "same-call-rows-push-splice-late-and-presumed";
+
+const STORE_LIFECYCLE_CASES: readonly StoreLifecycleCase[] = [
+  "parent-pk-rename-and-child-key-move",
+  "create-and-delete-same-child-cancels-insert",
+  "same-call-spoiled-stale-and-relation-reads",
+  "same-call-rows-push-splice-late-and-presumed",
+];
+
+function expectedStoreLifecycle(kind: StoreLifecycleCase): unknown {
+  switch (kind) {
+    case "parent-pk-rename-and-child-key-move":
+      return {
+        renamedId: "p1-new",
+        cascadedChildren: [
+          { id: "c1", parentId: "p1-new", v: 99, subCount: 1 },
+          { id: "c2", parentId: "p1-new", v: 5, subCount: 0 },
+        ],
+        sameKeyStillMatches: [{ id: "c1", v: 100 }],
+        noCascadeOccupiedRefused: true,
+        noCascadeAfterClearRenamed: {
+          parentId: "p2-new",
+          createdPinnedParentId: "p2-new",
+        },
+        movedChildAndRecreatedOldKey: [
+          { id: "c1", v: 55 },
+          { id: "c1-moved", v: 100 },
+          { id: "c2", v: 5 },
+        ],
+        intParentIncremented: {
+          id: 11,
+          childParentId: 11,
+          childV: 1,
+        },
+      };
+    case "create-and-delete-same-child-cancels-insert":
+      return {
+        soloCancelledAuditInserts: 0,
+        soloRemainingIds: [],
+        pairAuditInserts: 1,
+        pairRemainingIds: ["k-keep"],
+        deletedCascadeSubs: 0,
+      };
+    case "same-call-spoiled-stale-and-relation-reads":
+      return {
+        staleFieldUpdatedThenDeleted: [{ id: "i2", v: 60 }],
+        relationFilterSeesNewParentTitle: [
+          { id: "i1", v: 77 },
+          { id: "i2", v: 77 },
+        ],
+        fkSpoiledThenRead: {
+          srcRemaining: [],
+          dstItems: ["m1"],
+        },
+        deletedAllSpoilsSubsequentUpsert: [{ id: "i1", v: 500 }],
+      };
+    case "same-call-rows-push-splice-late-and-presumed":
+      return {
+        pushSpliceTags: [
+          { id: "r1", v: 100, tag: "high", subCount: 1 },
+          { id: "r2", v: 1, tag: "orig", subCount: 0 },
+          { id: "r3", v: 80, tag: "high", subCount: 1 },
+        ],
+        latePendingFilterTags: [
+          { id: "r1", v: 60, tag: "promoted" },
+          { id: "r2", v: 15, tag: "orig" },
+        ],
+        presumedRowKeepsLocalWrite: {
+          id: "b1",
+          title: "LocalTitle",
+          code: "CODE-1",
+          itemTags: ["seen-local"],
+        },
+        junctionLinkedUpdate: [
+          { id: "t1", label: "untouched" },
+          { id: "t2", label: "linked-updated" },
+        ],
+        twoLateReadFlushes: {
+          id: "r4",
+          tag: "after-flush-1",
+          v: 777,
+          subs: ["sub-flush-1", "sub-flush-2"],
+        },
+        boundaryFoldAudit: {
+          preFlushOnlyAudit: ["INSERT:r_fold:folded-before-flush"],
+          preFlushOnlyStoredTag: "folded-before-flush",
+          bothSidesAudit: [
+            "INSERT:r_both:pre-flush",
+            "UPDATE:r_both:post-flush",
+          ],
+          bothSidesStored: {
+            id: "r_both",
+            tag: "post-flush",
+            subs: ["sub-both"],
+          },
+        },
+        deferredRenameCascadesChild: {
+          oldPresent: false,
+          renamed: {
+            id: "r_renamed",
+            tag: "new-child",
+            subs: [{ rowId: "r_renamed", label: "sub-cascaded" }],
+          },
+        },
+        cascadeThenReassignChild: {
+          parent1Code: 11,
+          childParentCode: 30,
+          mixedParent: { code: 21, counter: 6, note: "after" },
+          mixedChildParentCode: 21,
+          autoParentReassignPg: {
+            boardId: "ab1",
+            kidCounter: 1,
+            movedToExisting: true,
+          },
+        },
+      };
+    default: {
+      const _never: never = kind;
+      throw new Error(String(_never));
+    }
+  }
+}
+
+async function runStoreLifecycleCase(
+  kind: StoreLifecycleCase
+): Promise<unknown> {
+  if (kind === "parent-pk-rename-and-child-key-move") {
+    const parent = s.model({
+      id: s.string().id(),
+      title: s.string(),
+      cascaded: s.toMany(() => cascadedChild),
+      pinned: s.toMany(() => pinnedChild),
+    });
+    const cascadedChild = s.model({
+      id: s.string().id(),
+      parentId: s.string(),
+      v: s.int(),
+      parent: s
+        .toOne(() => parent)
+        .fields("parentId")
+        .references("id")
+        .onUpdate("cascade")
+        .onDelete("cascade"),
+      subs: s.toMany(() => cascadedSub),
+    });
+    const cascadedSub = s.model({
+      id: s.string().id(),
+      childId: s.string(),
+      child: s
+        .toOne(() => cascadedChild)
+        .fields("childId")
+        .references("id")
+        .onUpdate("cascade")
+        .onDelete("cascade"),
+    });
+    const pinnedChild = s.model({
+      id: s.string().id(),
+      parentId: s.string(),
+      v: s.int(),
+      parent: s
+        .toOne(() => parent)
+        .fields("parentId")
+        .references("id")
+        .onUpdate("noAction")
+        .onDelete("cascade"),
+    });
+    const intParent = s.model({
+      id: s.int().id(),
+      label: s.string(),
+      kids: s.toMany(() => intKid),
+    });
+    const intKid = s.model({
+      id: s.string().id(),
+      parentId: s.int(),
+      v: s.int(),
+      parent: s
+        .toOne(() => intParent)
+        .fields("parentId")
+        .references("id")
+        .onUpdate("cascade")
+        .onDelete("cascade"),
+    });
+
+    const driver = new SQLite3Driver();
+    const client = createClient({
+      schema: {
+        parent,
+        cascadedChild,
+        cascadedSub,
+        pinnedChild,
+        intParent,
+        intKid,
+      },
+      driver,
+    });
+    try {
+      await push(client);
+      await client.parent.create({
+        data: {
+          id: "p1",
+          title: "One",
+          cascaded: {
+            create: [
+              { id: "c1", v: 10 },
+              { id: "c2", v: 5 },
+            ],
+          },
+        },
+      });
+      await client.parent.create({
+        data: {
+          id: "p2",
+          title: "Two",
+          pinned: { create: [{ id: "pk1", v: 10 }] },
+        },
+      });
+      await client.intParent.create({
+        data: {
+          id: 1,
+          label: "One",
+          kids: { create: [{ id: "ik1", v: 1 }] },
+        },
+      });
+
+      // 1a: Parent PK rename with onUpdate("cascade") + non-plain nested updateMany on children
+      // (non-plain forces `rs()` -> `#spoiled()` -> `meta.v` at store.ts L801)
+      const renamed = await runObserved(() =>
+        client.parent.update({
+          where: { id: "p1" },
+          data: {
+            id: "p1-new",
+            cascaded: {
+              updateMany: {
+                where: { v: { gte: 10 } },
+                data: { v: 99, subs: { create: [{ id: "cs1" }] } },
+              },
+            },
+          },
+          select: {
+            id: true,
+            cascaded: {
+              select: {
+                id: true,
+                parentId: true,
+                v: true,
+                subs: { select: { id: true } },
+              },
+              orderBy: { id: "asc" },
+            },
+          },
+        })
+      );
+      if (!renamed.ok) return renamed.error;
+
+      // 1b: Parent PK same-value write (keyMoved && !keyChanged)
+      const sameKey = await runObserved(() =>
+        client.parent.update({
+          where: { id: "p1-new" },
+          data: {
+            id: "p1-new",
+            cascaded: {
+              updateMany: {
+                where: { v: { gte: 50 } },
+                data: { v: 100 },
+              },
+            },
+          },
+          select: {
+            cascaded: {
+              where: { v: { gte: 50 } },
+              select: { id: true, v: true },
+              orderBy: { id: "asc" },
+            },
+          },
+        })
+      );
+      if (!sameKey.ok) return sameKey.error;
+
+      // 1c: Parent PK rename with non-cascading child is refused while occupied,
+      // then succeeds once vacant (exercising `meta.s` lookup on non-cascading edge)
+      const occupiedRefusal = await runObserved(() =>
+        client.parent.update({
+          where: { id: "p2" },
+          data: {
+            id: "p2-new",
+            pinned: { updateMany: { where: { v: 10 }, data: { v: 20 } } },
+          },
+        })
+      );
+      if (
+        occupiedRefusal.ok ||
+        !hasErrorIdentity(occupiedRefusal.raw, { name: "NestedWriteError" })
+      ) {
+        return occupiedRefusal.ok
+          ? "occupied-no-cascade-unexpectedly-succeeded"
+          : occupiedRefusal.error;
+      }
+      await client.pinnedChild.delete({ where: { id: "pk1" } });
+      const noCascade = await runObserved(() =>
+        client.parent.update({
+          where: { id: "p2" },
+          data: {
+            id: "p2-new",
+            pinned: {
+              updateMany: { where: { v: 10 }, data: { v: 20 } },
+              create: [{ id: "pk2", v: 7 }],
+            },
+          },
+          select: {
+            id: true,
+            pinned: { select: { parentId: true } },
+          },
+        })
+      );
+      if (!noCascade.ok) return noCascade.error;
+
+      // 1d: Child PK rename + upsert targeting the OLD key in the same call (#left)
+      const movedChild = await runObserved(() =>
+        client.parent.update({
+          where: { id: "p1-new" },
+          data: {
+            cascaded: {
+              update: {
+                where: { id: "c1" },
+                data: { id: "c1-moved" },
+              },
+              upsert: {
+                where: { id: "c1" },
+                create: { id: "c1", v: 55 },
+                update: { v: 999 },
+              },
+            },
+          },
+          select: {
+            cascaded: {
+              select: { id: true, v: true },
+              orderBy: { id: "asc" },
+            },
+          },
+        })
+      );
+      if (!movedChild.ok) return movedChild.error;
+
+      // 1e: Arithmetic (Pending) PK update on intParent with cascaded child
+      const incParent = await runObserved(() =>
+        client.intParent.update({
+          where: { id: 1 },
+          data: {
+            id: { increment: 10 },
+          },
+          select: {
+            id: true,
+            kids: { select: { parentId: true, v: true } },
+          },
+        })
+      );
+      if (!incParent.ok) return incParent.error;
+
+      return {
+        renamedId: renamed.value.id,
+        cascadedChildren: renamed.value.cascaded.map((c) => ({
+          id: c.id,
+          parentId: c.parentId,
+          v: c.v,
+          subCount: c.subs.length,
+        })),
+        sameKeyStillMatches: sameKey.value.cascaded,
+        noCascadeOccupiedRefused: !occupiedRefusal.ok,
+        noCascadeAfterClearRenamed: {
+          parentId: noCascade.value.id,
+          createdPinnedParentId: noCascade.value.pinned[0]?.parentId ?? null,
+        },
+        movedChildAndRecreatedOldKey: movedChild.value.cascaded,
+        intParentIncremented: {
+          id: incParent.value.id,
+          childParentId: incParent.value.kids[0]?.parentId ?? null,
+          childV: incParent.value.kids[0]?.v ?? null,
+        },
+      };
+    } finally {
+      await client.$disconnect();
+    }
+  }
+
+  if (kind === "create-and-delete-same-child-cancels-insert") {
+    const holder = s
+      .model({
+        id: s.string().id(),
+        name: s.string(),
+        drafts: s.toMany(() => ephem).name("drafts"),
+        cleanup: s.toMany(() => ephem).name("cleanup"),
+      })
+      .map("sl_holder");
+    const ephem = s
+      .model({
+        id: s.string().id(),
+        draftHolderId: s.string(),
+        cleanHolderId: s.string(),
+        label: s.string(),
+        draftHolder: s
+          .toOne(() => holder)
+          .name("drafts")
+          .fields("draftHolderId")
+          .references("id")
+          .onDelete("cascade"),
+        cleanHolder: s
+          .toOne(() => holder)
+          .name("cleanup")
+          .fields("cleanHolderId")
+          .references("id")
+          .onDelete("cascade"),
+        subs: s.toMany(() => ephemSub),
+      })
+      .map("sl_ephem");
+    const ephemSub = s
+      .model({
+        id: s.string().id(),
+        ephemId: s.string(),
+        ephem: s
+          .toOne(() => ephem)
+          .fields("ephemId")
+          .references("id")
+          .onDelete("cascade"),
+      })
+      .map("sl_ephem_sub");
+
+    const driver = new SQLite3Driver();
+    const client = createClient({
+      schema: { holder, ephem, ephemSub },
+      driver,
+    });
+    try {
+      await push(client);
+      await client.$executeRaw(
+        sql`CREATE TABLE sl_insert_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ephem_id TEXT NOT NULL)`
+      );
+      await client.$executeRaw(
+        sql`CREATE TRIGGER sl_ephem_audit AFTER INSERT ON sl_ephem BEGIN INSERT INTO sl_insert_audit(ephem_id) VALUES (NEW.id); END`
+      );
+      await client.holder.create({ data: { id: "h1", name: "Holder" } });
+
+      const countAudits = async () => {
+        const res = await client.$queryRaw<{ c: number }>(
+          sql`SELECT COUNT(*) AS c FROM sl_insert_audit`
+        );
+        return Number(res[0]?.c ?? 0);
+      };
+
+      // 2a: Single row created at #log[0] (made === 0 === #sent) then deleted in the same call
+      const solo = await runObserved(() =>
+        client.holder.update({
+          where: { id: "h1" },
+          data: {
+            drafts: {
+              create: [{ id: "e-temp", cleanHolderId: "h1", label: "tmp" }],
+            },
+            cleanup: {
+              delete: [{ id: "e-temp" }],
+            },
+          },
+        })
+      );
+      if (!solo.ok) return solo.error;
+      const soloCancelledAuditInserts = await countAudits();
+      const soloRemainingIds = (
+        await client.ephem.findMany({ orderBy: { id: "asc" } })
+      ).map((r) => r.id);
+
+      // 2b: Create two rows and delete only the second; first must persist and trigger exactly 1 INSERT
+      const pair = await runObserved(() =>
+        client.holder.update({
+          where: { id: "h1" },
+          data: {
+            drafts: {
+              create: [
+                {
+                  id: "k-keep",
+                  cleanHolderId: "h1",
+                  label: "keep",
+                  subs: { create: [{ id: "sub1" }] },
+                },
+                { id: "k-drop", cleanHolderId: "h1", label: "drop" },
+              ],
+            },
+            cleanup: {
+              delete: [{ id: "k-drop" }],
+            },
+          },
+        })
+      );
+      if (!pair.ok) return pair.error;
+      const pairAuditInserts = await countAudits();
+      const pairRemainingIds = (
+        await client.ephem.findMany({ orderBy: { id: "asc" } })
+      ).map((r) => r.id);
+
+      // 2c: Deleting a persisted ephem cascades its sub and spoils dependent reads (#cascades)
+      const del = await runObserved(() =>
+        client.holder.update({
+          where: { id: "h1" },
+          data: {
+            drafts: { delete: [{ id: "k-keep" }] },
+          },
+        })
+      );
+      if (!del.ok) return del.error;
+      const deletedCascadeSubs = await client.ephemSub.count();
+
+      return {
+        soloCancelledAuditInserts,
+        soloRemainingIds,
+        pairAuditInserts,
+        pairRemainingIds,
+        deletedCascadeSubs,
+      };
+    } finally {
+      await client.$disconnect();
+    }
+  }
+
+  if (kind === "same-call-spoiled-stale-and-relation-reads") {
+    const bucket = s.model({
+      id: s.string().id(),
+      title: s.string(),
+      items: s.toMany(() => item),
+      asDst: s.toMany(() => hub),
+    });
+    const grp = s.model({
+      id: s.string().id(),
+      items: s.toMany(() => item),
+      hubs: s.toMany(() => hub),
+    });
+    const item = s.model({
+      id: s.string().id(),
+      bucketId: s.string(),
+      grpId: s.string().nullable(),
+      v: s.int(),
+      bucket: s
+        .toOne(() => bucket)
+        .fields("bucketId")
+        .references("id")
+        .onDelete("cascade"),
+      grp: s
+        .toOne(() => grp)
+        .fields("grpId")
+        .references("id")
+        .onDelete("setNull"),
+    });
+    const hub = s.model({
+      id: s.string().id(),
+      grpId: s.string(),
+      dstId: s.string(),
+      grp: s
+        .toOne(() => grp)
+        .fields("grpId")
+        .references("id"),
+      dst: s
+        .toOne(() => bucket)
+        .fields("dstId")
+        .references("id"),
+    });
+
+    const driver = new SQLite3Driver();
+    const client = createClient({ schema: { bucket, grp, item, hub }, driver });
+    try {
+      await push(client);
+      await client.bucket.create({
+        data: {
+          id: "b1",
+          title: "Old",
+          items: {
+            create: [
+              { id: "i1", v: 10 },
+              { id: "i2", v: 60 },
+            ],
+          },
+        },
+      });
+
+      // 3a: updateMany spoils `v` (stale Set{"v"}), then deleteMany filters on `v >= 100`
+      const staleField = await runObserved(() =>
+        client.bucket.update({
+          where: { id: "b1" },
+          data: {
+            items: {
+              updateMany: { where: { v: { lt: 50 } }, data: { v: 100 } },
+              deleteMany: { v: { gte: 100 } },
+            },
+          },
+          select: {
+            items: { select: { id: true, v: true }, orderBy: { id: "asc" } },
+          },
+        })
+      );
+      if (!staleField.ok) return staleField.error;
+
+      // 3b: Parent title mutated + relation filter `bucket: { title: "Fresh" }` in same call
+      await client.item.create({ data: { id: "i1", bucketId: "b1", v: 10 } });
+      const relFilter = await runObserved(() =>
+        client.bucket.update({
+          where: { id: "b1" },
+          data: {
+            title: "Fresh",
+            items: {
+              updateMany: {
+                where: { bucket: { title: "Fresh" } },
+                data: { v: 77 },
+              },
+            },
+          },
+          select: {
+            items: { select: { id: true, v: true }, orderBy: { id: "asc" } },
+          },
+        })
+      );
+      if (!relFilter.ok) return relFilter.error;
+
+      // 3c: updateMany via `grp` moves FK `bucketId` on item (stale has reference pair target),
+      // then sibling relation `dst` reads dst's items in the same call
+      await client.grp.create({ data: { id: "g1" } });
+      await client.bucket.create({
+        data: {
+          id: "src",
+          title: "Src",
+          items: { create: [{ id: "m1", grpId: "g1", v: 1 }] },
+        },
+      });
+      await client.bucket.create({ data: { id: "dst", title: "Dst" } });
+      await client.hub.create({
+        data: { id: "h1", grpId: "g1", dstId: "dst" },
+      });
+      const fkMove = await runObserved(() =>
+        client.hub.update({
+          where: { id: "h1" },
+          data: {
+            grp: {
+              update: {
+                items: {
+                  updateMany: {
+                    where: { id: "m1" },
+                    data: { bucketId: "dst" },
+                  },
+                },
+              },
+            },
+            dst: {
+              update: {
+                items: {
+                  updateMany: { where: { v: 1 }, data: { v: 2 } },
+                },
+              },
+            },
+          },
+          select: {
+            dst: {
+              select: {
+                items: {
+                  where: { v: 2 },
+                  select: { id: true },
+                  orderBy: { id: "asc" },
+                },
+              },
+            },
+          },
+        })
+      );
+      if (!fkMove.ok) return fkMove.error;
+      const srcRemaining = (
+        await client.item.findMany({ where: { bucketId: "src" } })
+      ).map((r) => r.id);
+
+      // 3d: deleteMany spoils whole model (stale === true), then upsert in same call must create fresh row
+      const delAllUpsert = await runObserved(() =>
+        client.bucket.update({
+          where: { id: "b1" },
+          data: {
+            items: {
+              deleteMany: {},
+              upsert: {
+                where: { id: "i1" },
+                create: { id: "i1", v: 500 },
+                update: { v: 999 },
+              },
+            },
+          },
+          select: {
+            items: { select: { id: true, v: true }, orderBy: { id: "asc" } },
+          },
+        })
+      );
+      if (!delAllUpsert.ok) return delAllUpsert.error;
+
+      return {
+        staleFieldUpdatedThenDeleted: staleField.value.items,
+        relationFilterSeesNewParentTitle: relFilter.value.items,
+        fkSpoiledThenRead: {
+          srcRemaining,
+          dstItems: fkMove.value.dst.items.map((r) => r.id),
+        },
+        deletedAllSpoilsSubsequentUpsert: delAllUpsert.value.items,
+      };
+    } finally {
+      await client.$disconnect();
+    }
+  }
+
+  // same-call-rows-push-splice-late-and-presumed
+  const board = s.model({
+    id: s.string().id(),
+    title: s.string(),
+    code: s.string(),
+    first: s.toMany(() => row).name("first"),
+    second: s.toMany(() => row).name("second"),
+    third: s.toMany(() => row).name("third"),
+    tags: s.toMany(() => jtag),
+  });
+  const row = s.model({
+    id: s.string().id(),
+    firstBoardId: s.string(),
+    secondBoardId: s.string(),
+    thirdBoardId: s.string().nullable(),
+    v: s.int(),
+    tag: s.string(),
+    firstBoard: s
+      .toOne(() => board)
+      .name("first")
+      .fields("firstBoardId")
+      .references("id")
+      .onDelete("cascade"),
+    secondBoard: s
+      .toOne(() => board)
+      .name("second")
+      .fields("secondBoardId")
+      .references("id")
+      .onDelete("cascade"),
+    thirdBoard: s
+      .toOne(() => board)
+      .name("third")
+      .fields("thirdBoardId")
+      .references("id")
+      .onDelete("setNull"),
+    subs: s.toMany(() => rowSub),
+  });
+  const rowSub = s.model({
+    id: s.int().id().increment(),
+    label: s.string(),
+    rowId: s.string(),
+    row: s
+      .toOne(() => row)
+      .fields("rowId")
+      .references("id")
+      .onUpdate("cascade")
+      .onDelete("cascade"),
+  });
+  const jtag = s.model({
+    id: s.string().id(),
+    label: s.string(),
+    boards: s.toMany(() => board),
+    notes: s.toMany(() => jtagNote),
+  });
+  const jtagNote = s.model({
+    id: s.string().id(),
+    jtagId: s.string(),
+    jtag: s
+      .toOne(() => jtag)
+      .fields("jtagId")
+      .references("id")
+      .onDelete("cascade"),
+  });
+
+  const driver = new SQLite3Driver();
+  const client = createClient({
+    schema: { board, row, rowSub, jtag, jtagNote },
+    driver,
+  });
+  try {
+    await push(client);
+    await client.jtag.createMany({
+      data: [
+        { id: "t1", label: "untouched" },
+        { id: "t2", label: "before" },
+      ],
+    });
+    await client.board.create({
+      data: {
+        id: "b1",
+        title: "Initial",
+        code: "CODE-1",
+        tags: { connect: [{ id: "t1" }, { id: "t2" }] },
+        first: {
+          create: [
+            {
+              id: "r1",
+              secondBoardId: "b1",
+              thirdBoardId: "b1",
+              v: 1,
+              tag: "orig",
+            },
+            {
+              id: "r2",
+              secondBoardId: "b1",
+              thirdBoardId: "b1",
+              v: 100,
+              tag: "orig",
+            },
+          ],
+        },
+      },
+    });
+
+    // 4a: First relation creates r3 with `v: 80` (not in DB -> `rows.push` L943!),
+    // updates r1 into `v >= 50`, and moves r2 out of `v >= 50` (`rows.splice` L944!),
+    // then second relation runs a nested (non-plain) updateMany with `where: { v: { gte: 50 } }`.
+    const pushSplice = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          first: {
+            create: [{ id: "r3", secondBoardId: "b1", v: 80, tag: "orig" }],
+            update: [
+              { where: { id: "r1" }, data: { v: 100 } },
+              { where: { id: "r2" }, data: { v: 1 } },
+            ],
+          },
+          second: {
+            updateMany: {
+              where: { v: { gte: 50 } },
+              data: {
+                tag: "high",
+                subs: { create: [{ label: "sub-high" }] },
+              },
+            },
+          },
+        },
+        select: {
+          first: {
+            select: {
+              id: true,
+              v: true,
+              tag: true,
+              subs: { select: { id: true } },
+            },
+            orderBy: { id: "asc" },
+          },
+        },
+      })
+    );
+    if (!pushSplice.ok) return pushSplice.error;
+
+    // 4b: Pending arithmetic increment in first relation forces `#holds === undefined` -> `#rows(q, true)` (late)
+    await client.row.delete({ where: { id: "r3" } });
+    await client.row.update({
+      where: { id: "r1" },
+      data: { v: 10, tag: "orig" },
+    });
+    await client.row.update({
+      where: { id: "r2" },
+      data: { v: 15, tag: "orig" },
+    });
+    const latePending = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          first: {
+            update: { where: { id: "r1" }, data: { v: { increment: 50 } } },
+          },
+          second: {
+            updateMany: {
+              where: { v: { gte: 50 } },
+              data: {
+                tag: "promoted",
+                subs: { create: [{ label: "sub-promoted" }] },
+              },
+            },
+          },
+        },
+        select: {
+          first: {
+            select: { id: true, v: true, tag: true },
+            orderBy: { id: "asc" },
+          },
+        },
+      })
+    );
+    if (!latePending.ok) return latePending.error;
+
+    // 4c: Presumed root row (`meta.p`) updated locally, then read back via nested relation filter
+    const presumed = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          title: "LocalTitle",
+          first: {
+            updateMany: {
+              where: { firstBoard: { title: "LocalTitle" } },
+              data: { tag: "seen-local" },
+            },
+          },
+        },
+        select: {
+          id: true,
+          title: true,
+          code: true,
+          first: { select: { tag: true }, take: 1 },
+        },
+      })
+    );
+    if (!presumed.ok) return presumed.error;
+
+    // 4d: Junction disconnect combined with nested non-plain updateMany (#linked in #rows)
+    const junc = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          tags: {
+            disconnect: [{ id: "t1" }],
+            updateMany: {
+              where: { label: { not: "" } },
+              data: {
+                label: "linked-updated",
+                notes: { create: [{ id: "jn1" }] },
+              },
+            },
+          },
+        },
+      })
+    );
+    if (!junc.ok) return junc.error;
+    const allTags = await client.jtag.findMany({
+      select: { id: true, label: true },
+      orderBy: { id: "asc" },
+    });
+
+    // 4e: Two late-read flushes in a single nested write on a newly created row:
+    // First late read flushes [board update, r4 insert]; second late read flushes
+    // [r4 tag update, sub-flush-1 insert]; replay must preserve log slots so the
+    // second post-flush scalar update (`v: 777`) and `sub-flush-2` both execute.
+    const twoFlush = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          title: "TwoFlush",
+          first: {
+            create: [{ id: "r4", secondBoardId: "b1", v: 1, tag: "init" }],
+          },
+          second: {
+            updateMany: [
+              {
+                where: {
+                  id: "r4",
+                  firstBoard: { title: "TwoFlush" },
+                },
+                data: {
+                  tag: "after-flush-1",
+                  subs: { create: [{ label: "sub-flush-1" }] },
+                },
+              },
+              {
+                where: {
+                  id: "r4",
+                  firstBoard: { title: "TwoFlush" },
+                  subs: { some: { label: "sub-flush-1" } },
+                },
+                data: {
+                  v: 777,
+                  subs: { create: [{ label: "sub-flush-2" }] },
+                },
+              },
+            ],
+          },
+        },
+      })
+    );
+    if (!twoFlush.ok) return twoFlush.error;
+    const r4Fresh = await client.row.findUnique({
+      where: { id: "r4" },
+      select: {
+        id: true,
+        tag: true,
+        v: true,
+        subs: { select: { label: true }, orderBy: { label: "asc" } },
+      },
+    });
+
+    // 4f: Folded scalar write sitting at the flush boundary vs genuine post-flush
+    // update, verified with SQLite AFTER INSERT / AFTER UPDATE audit triggers.
+    await client.$executeRawUnsafe(
+      'CREATE TABLE "_row_audit" ("seq" INTEGER PRIMARY KEY AUTOINCREMENT, "entry" TEXT NOT NULL)'
+    );
+    await client.$executeRawUnsafe(
+      `CREATE TRIGGER "_row_audit_ins" AFTER INSERT ON "row" BEGIN INSERT INTO "_row_audit"("entry") VALUES ('INSERT:' || NEW."id" || ':' || NEW."tag"); END`
+    );
+    await client.$executeRawUnsafe(
+      `CREATE TRIGGER "_row_audit_upd" AFTER UPDATE ON "row" BEGIN INSERT INTO "_row_audit"("entry") VALUES ('UPDATE:' || NEW."id" || ':' || NEW."tag"); END`
+    );
+    const readAuditFor = async (rowId: string) => {
+      const rows = await client.$queryRawUnsafe<{ entry: string }>(
+        `SELECT "entry" FROM "_row_audit" WHERE "entry" LIKE '%:${rowId}:%' ORDER BY "seq" ASC`
+      );
+      return rows.map((r) => r.entry);
+    };
+
+    // Part 1: Pre-flush folded write only (`second.update` runs BEFORE `third.updateMany`
+    // late read) — followed by a late read that touches another row (`r1`). Replay must
+    // NOT emit a spurious UPDATE on `r_fold`.
+    const preFlushOnly = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          title: "BoundaryPreOnly",
+          first: {
+            create: [
+              {
+                id: "r_fold",
+                secondBoardId: "b1",
+                thirdBoardId: "b1",
+                v: 1,
+                tag: "init",
+              },
+            ],
+          },
+          second: {
+            update: [
+              {
+                where: { id: "r_fold" },
+                data: { tag: "folded-before-flush" },
+              },
+            ],
+          },
+          third: {
+            updateMany: {
+              where: { id: "r1", firstBoard: { title: "BoundaryPreOnly" } },
+              data: {
+                tag: "r1-boundary",
+                subs: { create: [{ label: "sub-r1-boundary" }] },
+              },
+            },
+          },
+        },
+      })
+    );
+    if (!preFlushOnly.ok) return preFlushOnly.error;
+    const preFlushOnlyAudit = await readAuditFor("r_fold");
+    const rFoldFresh = await client.row.findUnique({
+      where: { id: "r_fold" },
+      select: { tag: true },
+    });
+
+    // Part 2: Both sides of the flush boundary on one newly created row —
+    // `second.update` folds `pre-flush` into INSERT, then `third.updateMany`
+    // forces a late read and applies `post-flush` in exactly one UPDATE.
+    const bothSides = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          title: "BoundaryBoth",
+          first: {
+            create: [
+              {
+                id: "r_both",
+                secondBoardId: "b1",
+                thirdBoardId: "b1",
+                v: 1,
+                tag: "init",
+              },
+            ],
+          },
+          second: {
+            update: [{ where: { id: "r_both" }, data: { tag: "pre-flush" } }],
+          },
+          third: {
+            updateMany: {
+              where: { id: "r_both", firstBoard: { title: "BoundaryBoth" } },
+              data: {
+                tag: "post-flush",
+                subs: { create: [{ label: "sub-both" }] },
+              },
+            },
+          },
+        },
+      })
+    );
+    if (!bothSides.ok) return bothSides.error;
+    const bothSidesAudit = await readAuditFor("r_both");
+    const rBothFresh = await client.row.findUnique({
+      where: { id: "r_both" },
+      select: {
+        id: true,
+        tag: true,
+        subs: { select: { label: true }, orderBy: { label: "asc" } },
+      },
+    });
+
+    // 4g: Deferred PK rename on a newly created row with a cascading child after
+    // a late read (`first` creates `r_new` + `sub-cascaded`, `second.updateMany`
+    // triggers a late read on `r1`, `third.update` renames `r_new` -> `r_renamed`).
+    // Both prefix INSERTs must carry `r_new` so FK validation succeeds, then the
+    // queued UPDATE renames `r_new` and cascades `rowSub.rowId` to `r_renamed`.
+    const deferredRename = await runObserved(() =>
+      client.board.update({
+        where: { id: "b1" },
+        data: {
+          title: "DeferredCascade",
+          first: {
+            create: [
+              {
+                id: "r_new",
+                secondBoardId: "b1",
+                thirdBoardId: "b1",
+                v: 1,
+                tag: "new-child",
+                subs: { create: [{ label: "sub-cascaded" }] },
+              },
+            ],
+          },
+          second: {
+            updateMany: {
+              where: { id: "r1", firstBoard: { title: "DeferredCascade" } },
+              data: {
+                tag: "r1-deferred-cascade",
+                subs: { create: [{ label: "sub-r1-deferred" }] },
+              },
+            },
+          },
+          third: {
+            update: [{ where: { id: "r_new" }, data: { id: "r_renamed" } }],
+          },
+        },
+      })
+    );
+    if (!deferredRename.ok) return deferredRename.error;
+    const oldNewRow = await client.row.findUnique({ where: { id: "r_new" } });
+    const renamedRow = await client.row.findUnique({
+      where: { id: "r_renamed" },
+      select: {
+        id: true,
+        tag: true,
+        subs: {
+          select: { rowId: true, label: true },
+          orderBy: { label: "asc" },
+        },
+      },
+    });
+
+    // 4h: Queued cascade on a newly created parent (`code: 10` -> `{ increment: 1 }`)
+    // followed by a literal reassignment of the newly created child's cascading FK
+    // to another parent (`code: 30`). Because `child.parentCode` was saved in `meta.b`
+    // for the prefix INSERT (`10`), the later literal write (`30`) must NOT fold away
+    // into the INSERT — it must queue an UPDATE after the cascade so `30` persists.
+    const cBoard = s.model({
+      id: s.string().id(),
+      pCreate: s.toMany(() => cParent).name("pCreate"),
+      kCreate: s.toMany(() => cKid).name("kCreate"),
+      pBump: s.toMany(() => cParent).name("pBump"),
+      kMove: s.toMany(() => cKid).name("kMove"),
+      pMixed: s.toMany(() => cParent).name("pMixed"),
+    });
+    const cParent = s.model({
+      id: s.string().id(),
+      code: s.int().unique(),
+      counter: s.int().default(0),
+      note: s.string().nullable(),
+      createBoardId: s.string(),
+      bumpBoardId: s.string(),
+      mixedBoardId: s.string().nullable(),
+      createBoard: s
+        .toOne(() => cBoard)
+        .name("pCreate")
+        .fields("createBoardId")
+        .references("id")
+        .onDelete("cascade"),
+      bumpBoard: s
+        .toOne(() => cBoard)
+        .name("pBump")
+        .fields("bumpBoardId")
+        .references("id")
+        .onDelete("cascade"),
+      mixedBoard: s
+        .toOne(() => cBoard)
+        .name("pMixed")
+        .fields("mixedBoardId")
+        .references("id")
+        .onDelete("setNull"),
+      kids: s.toMany(() => cKid),
+    });
+    const cKid = s.model({
+      id: s.string().id(),
+      parentCode: s.int(),
+      createBoardId: s.string(),
+      moveBoardId: s.string(),
+      createBoard: s
+        .toOne(() => cBoard)
+        .name("kCreate")
+        .fields("createBoardId")
+        .references("id")
+        .onDelete("cascade"),
+      moveBoard: s
+        .toOne(() => cBoard)
+        .name("kMove")
+        .fields("moveBoardId")
+        .references("id")
+        .onDelete("cascade"),
+      parent: s
+        .toOne(() => cParent)
+        .fields("parentCode")
+        .references("code")
+        .onUpdate("cascade")
+        .onDelete("cascade"),
+    });
+    const cClient = createClient({
+      schema: { cBoard, cParent, cKid },
+      driver: new SQLite3Driver(),
+    });
+    let cascadeThenReassignChild: {
+      parent1Code: number | null;
+      childParentCode: number | null;
+      mixedParent: {
+        code: number;
+        counter: number;
+        note: string | null;
+      } | null;
+      mixedChildParentCode: number | null;
+      autoParentReassignPg: {
+        boardId: string;
+        kidCounter: number | null;
+        movedToExisting: boolean;
+      };
+    };
+    try {
+      await push(cClient);
+      await cClient.cBoard.create({
+        data: {
+          id: "cb1",
+          pCreate: {
+            create: [
+              {
+                id: "cp-existing",
+                code: 30,
+                counter: 0,
+                note: null,
+                bumpBoardId: "cb1",
+              },
+            ],
+          },
+        },
+      });
+      const cascadeReassign = await runObserved(() =>
+        cClient.cBoard.update({
+          where: { id: "cb1" },
+          data: {
+            pCreate: {
+              create: [
+                {
+                  id: "cp-new",
+                  code: 10,
+                  counter: 0,
+                  note: null,
+                  bumpBoardId: "cb1",
+                },
+                {
+                  id: "cp-mixed",
+                  code: 20,
+                  counter: 5,
+                  note: null,
+                  bumpBoardId: "cb1",
+                  mixedBoardId: "cb1",
+                },
+              ],
+            },
+            kCreate: {
+              create: [
+                { id: "ck-new", parentCode: 10, moveBoardId: "cb1" },
+                { id: "ck-mixed", parentCode: 20, moveBoardId: "cb1" },
+              ],
+            },
+            pBump: {
+              update: [
+                { where: { id: "cp-new" }, data: { code: { increment: 1 } } },
+                {
+                  where: { id: "cp-mixed" },
+                  data: { counter: { increment: 1 } },
+                },
+              ],
+            },
+            kMove: {
+              update: [{ where: { id: "ck-new" }, data: { parentCode: 30 } }],
+            },
+            // Mixed queued update on cp-mixed: sets already-saved `counter` AND
+            // renames cascading key `code` (20 -> 21) AND updates nullable `note`
+            // (null -> "after"). Both cp-mixed and ck-mixed INSERTs must use 20,
+            // then the queued UPDATE moves both to 21 cleanly.
+            pMixed: {
+              update: [
+                {
+                  where: { id: "cp-mixed" },
+                  data: { counter: 6, code: 21, note: "after" },
+                },
+              ],
+            },
+          },
+        })
+      );
+      if (!cascadeReassign.ok) return cascadeReassign.error;
+      const freshParent = await cClient.cParent.findUnique({
+        where: { id: "cp-new" },
+        select: { code: true },
+      });
+      const freshKid = await cClient.cKid.findUnique({
+        where: { id: "ck-new" },
+        select: { parentCode: true },
+      });
+      const freshMixedParent = await cClient.cParent.findUnique({
+        where: { id: "cp-mixed" },
+        select: { code: true, counter: true, note: true },
+      });
+      const freshMixedKid = await cClient.cKid.findUnique({
+        where: { id: "ck-mixed" },
+        select: { parentCode: true },
+      });
+      // 4i. PostgreSQL (PGlite): auto-increment parent created with a child
+      //     whose mixed queued update increments a counter and reassigns
+      //     parentId to an existing parent while selecting ONLY the root key.
+      //     Dependency scanning must see the saved Pending parentId in
+      //     settled(child) so PostgreSQL emits RETURNING id on the parent INSERT.
+      const aBoard = s.model({
+        id: s.string().id(),
+        parents: s.toMany(() => aParent),
+        kids: s.toMany(() => aKid),
+      });
+      const aParent = s.model({
+        id: s.int().id().increment(),
+        boardId: s.string(),
+        board: s
+          .toOne(() => aBoard)
+          .fields("boardId")
+          .references("id")
+          .onDelete("cascade"),
+        kids: s.toMany(() => aKid),
+      });
+      const aKid = s.model({
+        id: s.string().id(),
+        counter: s.int().default(0),
+        parentId: s.int(),
+        boardId: s.string(),
+        parent: s
+          .toOne(() => aParent)
+          .fields("parentId")
+          .references("id")
+          .onDelete("cascade"),
+        board: s
+          .toOne(() => aBoard)
+          .fields("boardId")
+          .references("id")
+          .onDelete("cascade"),
+      });
+      const pg = getPglite();
+      const autoNs = nextNs("store_autoparent");
+      await pg.exec(`CREATE SCHEMA "${autoNs}";`);
+      const pgAutoClient = createClient({
+        schema: { aBoard, aParent, aKid },
+        driver: new PGliteDriver({ client: pg, namespace: autoNs }),
+      });
+      let autoParentReassignPg: {
+        boardId: string;
+        kidCounter: number | null;
+        movedToExisting: boolean;
+      };
+      try {
+        await push(pgAutoClient);
+        await pgAutoClient.aBoard.create({
+          data: { id: "ab1" },
+        });
+        const existingParent = await pgAutoClient.aParent.create({
+          data: { boardId: "ab1" },
+          select: { id: true },
+        });
+        const updatedBoard = await runObserved(() =>
+          pgAutoClient.aBoard.update({
+            where: { id: "ab1" },
+            select: { id: true },
+            data: {
+              parents: {
+                create: [
+                  {
+                    kids: {
+                      create: [{ id: "ak-auto", counter: 0, boardId: "ab1" }],
+                    },
+                  },
+                ],
+              },
+              kids: {
+                update: [
+                  {
+                    where: { id: "ak-auto" },
+                    data: {
+                      counter: { increment: 1 },
+                      parentId: existingParent.id,
+                    },
+                  },
+                ],
+              },
+            },
+          })
+        );
+        if (!updatedBoard.ok) return updatedBoard.error;
+        const freshAutoKid = await pgAutoClient.aKid.findUnique({
+          where: { id: "ak-auto" },
+          select: { counter: true, parentId: true },
+        });
+        autoParentReassignPg = {
+          boardId: updatedBoard.value.id,
+          kidCounter: freshAutoKid?.counter ?? null,
+          movedToExisting: freshAutoKid?.parentId === existingParent.id,
+        };
+      } finally {
+        await pgAutoClient.$disconnect();
+        await pg.exec(`DROP SCHEMA IF EXISTS "${autoNs}" CASCADE;`);
+      }
+
+      cascadeThenReassignChild = {
+        parent1Code: freshParent?.code ?? null,
+        childParentCode: freshKid?.parentCode ?? null,
+        mixedParent: freshMixedParent,
+        mixedChildParentCode: freshMixedKid?.parentCode ?? null,
+        autoParentReassignPg,
+      };
+    } finally {
+      await cClient.$disconnect();
+    }
+
+    return {
+      pushSpliceTags: pushSplice.value.first.map((r) => ({
+        id: r.id,
+        v: r.v,
+        tag: r.tag,
+        subCount: r.subs.length,
+      })),
+      latePendingFilterTags: latePending.value.first,
+      presumedRowKeepsLocalWrite: {
+        id: presumed.value.id,
+        title: presumed.value.title,
+        code: presumed.value.code,
+        itemTags: presumed.value.first.map((r) => r.tag),
+      },
+      junctionLinkedUpdate: allTags,
+      twoLateReadFlushes: r4Fresh
+        ? {
+            id: r4Fresh.id,
+            tag: r4Fresh.tag,
+            v: r4Fresh.v,
+            subs: r4Fresh.subs.map((s) => s.label),
+          }
+        : null,
+      boundaryFoldAudit: {
+        preFlushOnlyAudit,
+        preFlushOnlyStoredTag: rFoldFresh?.tag ?? null,
+        bothSidesAudit,
+        bothSidesStored: rBothFresh
+          ? {
+              id: rBothFresh.id,
+              tag: rBothFresh.tag,
+              subs: rBothFresh.subs.map((s) => s.label),
+            }
+          : null,
+      },
+      deferredRenameCascadesChild: {
+        oldPresent: oldNewRow !== null,
+        renamed: renamedRow,
+      },
+      cascadeThenReassignChild,
+    };
+  } finally {
+    await client.$disconnect();
+  }
+}
+
+oracleProperty<StoreLifecycleCase, unknown>({
+  id: "viborm.write.store-nested-lifecycle",
+  law: {
+    statement:
+      "Within a single nested write, primary-key updates propagate through cascade and non-cascade lookups and retire moved keys, creating and deleting the same unsent child cancels the insert, spoiled fields/relations invalidate earlier snapshots for subsequent nested predicates, and in-memory row changes (including pending arithmetic, presumed root merges, and junction membership changes) stay coherent with subsequent nested filters.",
+    authority:
+      "docs/content/docs/client/nested-writes.mdx and src/query-engine/raptor3/AGENTS.md — store write lifecycle.",
+    limits:
+      "SQLite3 controlled scenarios exercising multi-step single-call nested writes.",
+  },
+  owns: [
+    "src/query-engine/raptor3/write/store.ts",
+    "src/query-engine/raptor3/write/verbs.ts",
+  ],
+  histories: {
+    enumerated: STORE_LIFECYCLE_CASES,
+    states: [
+      "parentPkRenameAndChildKeyMove",
+      "createAndDeleteSameChildCancelsInsert",
+      "sameCallSpoiledStaleAndRelationReads",
+      "sameCallRowsPushSpliceLateAndPresumed",
+    ],
+  },
+  label: (kind) => kind,
+  model: expectedStoreLifecycle,
+  driver: async (kind, observe) => {
+    observe("result", await runStoreLifecycleCase(kind));
+  },
+  check: (_kind, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (isObservedProductionError(actual)) {
+      return violation(
+        "result",
+        formatObservedProductionError(actual),
+        "store nested lifecycle contract"
+      );
+    }
+    return (
+      differs("result", "store nested lifecycle contract", actual, expected) ??
+      pass
+    );
+  },
+  reached: (kind, trace, expected) => {
+    const actual = trace.find((o) => o.checkpoint === "result")?.value;
+    if (
+      isObservedProductionError(actual) ||
+      differs("result", "store nested lifecycle contract", actual, expected)
+    )
+      return [];
+    switch (kind) {
+      case "parent-pk-rename-and-child-key-move":
+        return ["parentPkRenameAndChildKeyMove"];
+      case "create-and-delete-same-child-cancels-insert":
+        return ["createAndDeleteSameChildCancelsInsert"];
+      case "same-call-spoiled-stale-and-relation-reads":
+        return ["sameCallSpoiledStaleAndRelationReads"];
+      case "same-call-rows-push-splice-late-and-presumed":
+        return ["sameCallRowsPushSpliceLateAndPresumed"];
+      default:
+        return [];
+    }
+  },
+  calibrations: [
+    {
+      name: "rejects uncancelled physical insert on create-then-delete",
+      law: "store nested lifecycle contract",
+      history: { enumerated: "create-and-delete-same-child-cancels-insert" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...(expectedStoreLifecycle(
+                    "create-and-delete-same-child-cancels-insert"
+                  ) as Record<string, unknown>),
+                  soloCancelledAuditInserts: 1,
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "rejects stale nested filter missing in-call push/splice",
+      law: "store nested lifecycle contract",
+      history: { enumerated: "same-call-rows-push-splice-late-and-presumed" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...(expectedStoreLifecycle(
+                    "same-call-rows-push-splice-late-and-presumed"
+                  ) as Record<string, unknown>),
+                  pushSpliceTags: [
+                    { id: "r1", v: 100, tag: "orig", subCount: 0 },
+                    { id: "r2", v: 1, tag: "high", subCount: 1 },
+                  ],
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "rejects unexpected production error on store lifecycle",
+      law: "store nested lifecycle contract",
+      history: { enumerated: "parent-pk-rename-and-child-key-move" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  kind: "unexpected-error",
+                  name: "QueryError",
+                  code: VibORMErrorCode.QUERY_FAILED,
+                  statementIndex: null,
+                },
+              }
+            : o
+        ),
+    },
+  ],
+});

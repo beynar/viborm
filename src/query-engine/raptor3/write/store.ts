@@ -264,7 +264,6 @@ function dependentsOf(schema: EngineSchema, model: AnyModel): Set<AnyModel> {
   return found;
 }
 
-const NONE: string[] = [];
 const STILL: Step = { w: () => [] };
 const decidables = new WeakMap<AnyModel, readonly string[]>();
 function decidable(schema: EngineSchema, model: AnyModel): readonly string[] {
@@ -299,6 +298,8 @@ export class Store {
   #copies: Map<string, unknown> | undefined;
   #sent = 0;
   #delivered = 0;
+  #p: boolean[] | undefined;
+  #f: boolean[] | undefined;
   #heard: Map<number, Sent[]> | undefined;
   #asserted: Set<string> | undefined;
   sg = 0;
@@ -375,6 +376,7 @@ export class Store {
       this.#presumed =
       this.#used =
       this.#left =
+      this.#f =
         undefined;
     this.#log = [];
     this.#stale = new Map();
@@ -447,7 +449,7 @@ export class Store {
         else if (++races > 3)
           throw new NotFoundError(nameOf(model), this.op.operation);
         else this.#answers = undefined;
-        this.#asserted = this.#outcomes = undefined;
+        this.#asserted = this.#outcomes = this.#p = undefined;
         this.#sent = 0;
       }
     }
@@ -576,6 +578,7 @@ export class Store {
         });
     }
     await this.#deliver(steps, false);
+    if (this.#sent > this.#delivered) this.#p = this.#f;
     this.#delivered = this.#sent;
   }
 
@@ -993,16 +996,14 @@ export class Store {
     const row: Row = this.w.values(model, "create", admitted, raw, takes);
     if (takes) Object.assign(row, takes);
     let computed: Input | undefined;
+    const decided = decidable(this.#schema, model).filter(
+      (field) => row[field] === undefined
+    );
     for (const field in row)
-      if (row[field] instanceof InsertValue)
+      if (row[field] instanceof InsertValue) {
         (computed ??= {})[field] = row[field];
-    let decided = NONE;
-    for (const field of decidable(this.#schema, model))
-      if (row[field] === undefined)
-        (decided === NONE ? (decided = []) : decided).push(field);
-    if (computed)
-      for (const field in computed)
-        (decided === NONE ? (decided = []) : decided).push(field);
+        decided.push(field);
+      }
     for (const field of decided) row[field] = this.#pend(row, field);
     const name = this.#name(model, row);
     if (!this.#known?.has(name)) this.#putKnown(name, row);
@@ -1057,7 +1058,7 @@ export class Store {
     for (const other of dependentsOf(this.#schema, model)) this.#spoil(other);
   }
 
-  #follow(row: Row, before: Row): void {
+  #follow(row: Row, before: Row, save?: boolean): void {
     const schema = this.#schema;
     const { m } = this.#about(row);
     for (const edge of holders(schema, m)) {
@@ -1083,6 +1084,8 @@ export class Store {
           continue;
         const was = { ...child };
         for (const pair of edge.pairs) {
+          if (save && meta.c && !(pair.target in (meta.b ??= {})))
+            meta.b[pair.target] = was[pair.target];
           child[pair.target] = row[pair.source];
           (meta.w ??= new Set()).add(pair.target);
         }
@@ -1090,7 +1093,7 @@ export class Store {
           this.#putKnown(this.#name(meta.m, child), child);
           meta.v = true;
         }
-        this.#follow(child, was);
+        this.#follow(child, was, save);
       }
     }
   }
@@ -1122,36 +1125,25 @@ export class Store {
     }
     const hears: string[] = [];
     const before = { ...row };
-    let computed = false;
     const q = this.#q;
+    const made = meta.a;
+    let computed = Boolean(
+      meta.c &&
+        (this.#missed?.size || (of && (this.#about(of)?.a ?? -1) > made!))
+    );
     for (const field of setKeys) {
       const value = set[field];
-      const update =
-        value instanceof Pending
-          ? { kind: "value" as const, value }
-          : readUpdate(value);
+      const update = readUpdate(value);
       (meta.w ??= new Set()).add(field);
-      const made = meta.a ?? Number.POSITIVE_INFINITY;
-      const later =
-        (update.kind === "value" &&
-          update.value instanceof Pending &&
-          update.value.a > made) ||
-        (of !== undefined && (this.#meta?.get(of)?.a ?? -1) > made);
-      if (update.kind !== "value" || later) {
-        const stood = row[field];
-        if (
-          meta.c &&
-          !(
-            (meta.b && field in meta.b) ||
-            (stood instanceof Pending && stood.r === row)
-          )
-        )
-          (meta.b ??= {})[field] = stood;
+      if (
+        (meta.b && field in meta.b) ||
+        update.kind !== "value" ||
+        (meta.c && update.value instanceof Pending && update.value.a > made!)
+      )
         computed = true;
-      }
       if (update.kind === "value") row[field] = update.value;
       else {
-        const stood = row[field];
+        const stood = before[field];
         row[field] = this.#pend(
           row,
           field,
@@ -1169,25 +1161,29 @@ export class Store {
       }
     }
     let keyMoved = false;
-    let keyChanged = false;
     for (const field of keys)
       if (field in set) {
         keyMoved = true;
-        if (
-          row[field] instanceof Pending ||
-          !this.#q.same(row[field], before[field])
-        )
-          keyChanged = true;
+        if (row[field] instanceof Pending || !q.same(row[field], before[field]))
+          meta.s ??= before;
       }
-    if (keyChanged) meta.s ??= before;
     if (keyMoved) {
       (this.#left ??= new Set()).add(this.#name(model, before));
       this.#putKnown(this.#name(model, row), row);
       meta.v = true;
       this.#cascades(model);
     }
-    this.#follow(row, before);
-    if (meta.c && !computed) return;
+    let fold = false;
+    if (meta.c && !computed) {
+      const cur = (this.#f ??= []);
+      cur.push((fold = this.#p?.[cur.length] ?? made! >= this.#sent));
+    }
+    this.#follow(row, before, !fold);
+    if (fold) return;
+    if (meta.c) {
+      const b = (meta.b ??= {});
+      for (const field of setKeys) if (!(field in b)) b[field] = before[field];
+    }
     this.#note({
       k: "u",
       r: row,
@@ -1729,15 +1725,28 @@ export class Store {
     const last = to === log.length;
     let scratch: [string, AnyModel] | undefined;
     const span = log.slice(sentFrom, to);
+    const settled = (row: Row): Input => {
+      const computes = about(row).b;
+      const values: Input = {};
+      for (const field in row) {
+        const value =
+          computes && field in computes ? computes[field] : row[field];
+        if (
+          value !== undefined &&
+          !(value instanceof Pending && value.r === row)
+        )
+          values[field] = value;
+      }
+      return values;
+    };
     const needed = new Map<Row, number>();
-    const needs = (values: readonly (Input | undefined)[], ownRow?: Row) => {
+    const needs = (values: readonly (Input | undefined)[]) => {
       const rows = new Set<Row>();
       for (const each of values)
         if (each)
           for (const field in each) {
             const value = each[field];
-            if (value instanceof Pending && value.r !== ownRow)
-              rows.add(value.r);
+            if (value instanceof Pending) rows.add(value.r);
           }
       for (const row of rows) needed.set(row, (needed.get(row) ?? 0) + 1);
     };
@@ -1749,7 +1758,7 @@ export class Store {
       const e = log[at]!;
       const { k } = e;
       if (at < to && k !== "n" && k !== "r") writes++;
-      if (k === "i") needs([e.r], e.r);
+      if (k === "i") needs([settled(e.r)]);
       else if (k === "u") needs([e.y, e.s]);
       else if (k === "d") needs([e.y]);
       else if (k === "l" || k === "x") needs(e.ks.flat());
@@ -2022,19 +2031,6 @@ export class Store {
         ]);
       else ask(answer.q, this.#q.text(where), "read", key, undefined, held);
     }
-    const settled = (row: Row): Input => {
-      const computes = about(row).b;
-      const values: Input = {};
-      for (const field in row) {
-        const value = computes?.[field] ?? row[field];
-        if (
-          value !== undefined &&
-          !(value instanceof Pending && value.r === row)
-        )
-          values[field] = value;
-      }
-      return values;
-    };
     later.sort(([a], [b]) => a - b);
     for (let at = sentFrom; at < to; at++) {
       const entry = log[at]!;
