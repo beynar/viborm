@@ -499,7 +499,7 @@ export class SurrealWriter extends Writer {
     const limit = keys || member ? undefined : question.limit;
     if (limit !== undefined) {
       // The first rows of it in key order.
-      const { extras, order } = low.order(model, undefined);
+      const { extras, order } = low.order(model);
       const taken = sql`ORDER BY ${order} LIMIT ${sql.raw(String(Number(limit)))}`;
       return {
         before: NOTHING,

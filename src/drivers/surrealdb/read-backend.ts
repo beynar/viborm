@@ -1402,7 +1402,7 @@ export class SurrealReadBackend implements ReadBackend {
    */
   order(
     model: AnyModel,
-    input: Arguments["orderBy"]
+    input: Arguments["orderBy"] = []
   ): { readonly extras: Sql[]; readonly order: Sql } {
     const { extras, order } = this.#ordered(this.#orderTerms(model, input));
     return { extras, order: sql.join(order, ", ") };
@@ -2301,7 +2301,7 @@ export class SurrealReadBackend implements ReadBackend {
       first?.field === undefined ||
       !first.descending ||
       first.nullable ||
-      rest.every((term) => term.descending) ||
+      rest.length === 0 ||
       !this.#indexed(model, first.field)
     )
       return undefined;

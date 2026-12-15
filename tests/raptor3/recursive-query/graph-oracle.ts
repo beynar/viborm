@@ -90,17 +90,22 @@ interface NormalizedRecurrence {
 }
 
 class ForeignKeyCycle extends Error {
-  constructor(
-    readonly relation: "parent" | "children",
-    readonly path: readonly string[]
-  ) {
+  readonly relation: "parent" | "children";
+  readonly path: readonly string[];
+
+  constructor(relation: "parent" | "children", path: readonly string[]) {
     super(`Foreign-key cycle through '${relation}'`);
+    this.relation = relation;
+    this.path = path;
   }
 }
 
 class RequiredSingularMissing extends Error {
-  constructor(readonly source: string) {
+  readonly source: string;
+
+  constructor(source: string) {
     super(`Required singular target missing from '${source}'`);
+    this.source = source;
   }
 }
 
