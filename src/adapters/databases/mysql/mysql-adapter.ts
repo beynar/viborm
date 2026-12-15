@@ -1095,6 +1095,7 @@ export class MySQLAdapter implements DatabaseAdapter {
     // concurrent misses share and their INSERTs wait on (`ER_LOCK_DEADLOCK`).
     locksMissingKeys: true,
     boundsRecursionIterations: true,
+    boundsCursor: true,
   };
 
   lastInsertId = (): Sql => sql.raw`LAST_INSERT_ID()`;

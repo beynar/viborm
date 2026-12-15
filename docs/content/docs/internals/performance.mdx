@@ -98,7 +98,7 @@ One statement on every database, relations included.
 | Optimization | PostgreSQL | Neon HTTP | MySQL | SQLite | D1 |
 |---|---|---|---|---|---|
 | Ordering by a to-one relation: one `LEFT JOIN` per path | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Cursor as one row-value comparison an index can use | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Cursor as one row-value comparison an index can use | ✅ | ✅ | With leading-key bound (`boundsCursor`) | ✅ | ✅ |
 | Mixed-direction cursor bounded on its leading key | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `distinct` as one window | With `orderBy` (else `DISTINCT ON`) | With `orderBy` (else `DISTINCT ON`) | ✅ | ✅ | ✅ |
 | `_count` ordering as a correlated count | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -107,9 +107,12 @@ One statement on every database, relations included.
   instead of a correlated subquery per order term. 100k rows: SQLite 38 →
   11 ms, PGlite 413 → 79 ms.
 - **Cursors.** When every order term runs the same direction over non-nullable
-  columns, the cursor is one row-value comparison. With mixed directions, a
-  range bound on the leading key is added so the index still narrows the scan.
-  At row 75k: SQLite 90 → 0.24 ms, PGlite 143 → 1.1 ms.
+  columns, the cursor is one row-value comparison — on MySQL, paired with a
+  range bound on the leading key (`boundsCursor`) because MySQL cannot
+  range-seek a row-value subquery on its own and would otherwise walk the whole
+  index from the start. With mixed directions, a range bound on the leading key
+  is added on every dialect so the index still narrows the scan. At row 75k:
+  SQLite 90 → 0.24 ms, PGlite 143 → 1.1 ms.
 - **`distinct`** keeps the first row of each group with one window function,
   about 2× faster at 200k rows. PostgreSQL uses native `DISTINCT ON` when no
   `orderBy` is given.

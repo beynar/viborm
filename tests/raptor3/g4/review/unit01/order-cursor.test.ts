@@ -1,14 +1,28 @@
 import assert from "node:assert/strict";
+import { MySQLAdapter } from "@adapters/databases/mysql/mysql-adapter";
+import { PostgresAdapter } from "@adapters/databases/postgres/postgres-adapter";
+import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
+import { EngineSchema } from "@query-engine/raptor3/shared/schema";
+import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
 import { describe, it } from "vitest";
 import {
   closeWorld,
   createWorld,
+  note,
+  schema,
   seedNote,
   seedPerson,
   type World,
 } from "./world";
 
 const UNSUPPORTED_RELATION_CURSOR = /Cursor requires scalar orderBy\./;
+const MYSQL_MULTI_ASC_CURSOR_RE =
+  /WHERE \(`q0`\.`rank` >= \(SELECT `q1`\.`rank` FROM `rv_notes` AS `q1` WHERE `q1`\.`id` = \? LIMIT 1\) AND \(`q0`\.`rank`, `q0`\.`id`\) >= \(SELECT `q1`\.`rank`, `q1`\.`id` FROM `rv_notes` AS `q1` WHERE `q1`\.`id` = \? LIMIT 1\)\)/;
+const MYSQL_MULTI_DESC_CURSOR_RE =
+  /WHERE \(`q0`\.`rank` <= \(SELECT `q1`\.`rank` FROM `rv_notes` AS `q1` WHERE `q1`\.`id` = \? LIMIT 1\) AND \(`q0`\.`rank`, `q0`\.`id`\) <= \(SELECT `q1`\.`rank`, `q1`\.`id` FROM `rv_notes` AS `q1` WHERE `q1`\.`id` = \? LIMIT 1\)\)/;
+const SQL_AND_RE = /AND/;
+const ROW_VALUE_ONLY_ASC_CURSOR_RE =
+  /WHERE \("q0"\."rank", "q0"\."id"\) >= \(SELECT "q1"\."rank", "q1"\."id"/;
 
 /** Q-O01..Q-O04 / Q-P01..Q-P02 probes at the boundaries the author did not take. */
 function world(): World {
@@ -197,5 +211,48 @@ describe("G4-01 review — ordering and cursor boundaries", () => {
     } finally {
       await closeWorld(created);
     }
+  });
+
+  it("adds a leading-key range bound to multi-term row-value cursors only when boundsCursor is set", () => {
+    const engineSchema = new EngineSchema(schema);
+    const mysql = new SqlQueries(engineSchema, new MySQLAdapter());
+    const pg = new SqlQueries(engineSchema, new PostgresAdapter());
+    const sqlite = new SqlQueries(engineSchema, new SQLiteAdapter());
+
+    const multiAsc = {
+      orderBy: [{ rank: "asc" as const }, { id: "asc" as const }],
+      cursor: { id: 2 },
+      take: 5,
+      select: { id: true, rank: true },
+    };
+    const multiDesc = {
+      orderBy: [{ rank: "desc" as const }, { id: "desc" as const }],
+      cursor: { id: 2 },
+      take: 5,
+      select: { id: true, rank: true },
+    };
+    const singleAsc = {
+      orderBy: [{ id: "asc" as const }],
+      cursor: { id: 2 },
+      take: 5,
+      select: { id: true },
+    };
+
+    const mysqlAscSql = mysql.select(note, multiAsc).sql.strings.join("?");
+    assert.match(mysqlAscSql, MYSQL_MULTI_ASC_CURSOR_RE);
+
+    const mysqlDescSql = mysql.select(note, multiDesc).sql.strings.join("?");
+    assert.match(mysqlDescSql, MYSQL_MULTI_DESC_CURSOR_RE);
+
+    const mysqlSingleSql = mysql.select(note, singleAsc).sql.strings.join("?");
+    assert.doesNotMatch(mysqlSingleSql, SQL_AND_RE);
+
+    const pgAscSql = pg.select(note, multiAsc).sql.strings.join("?");
+    assert.doesNotMatch(pgAscSql, SQL_AND_RE);
+    assert.match(pgAscSql, ROW_VALUE_ONLY_ASC_CURSOR_RE);
+
+    const sqliteAscSql = sqlite.select(note, multiAsc).sql.strings.join("?");
+    assert.doesNotMatch(sqliteAscSql, SQL_AND_RE);
+    assert.match(sqliteAscSql, ROW_VALUE_ONLY_ASC_CURSOR_RE);
   });
 });
