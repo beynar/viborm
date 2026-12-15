@@ -82,6 +82,17 @@ describe("SurrealDB implicit PK tie-break direction", () => {
     expect(sent[0]).toMatch(DESC_TIE_RE);
   });
 
+  it("skips the table-wide descending cutoff on direct primary-key lookups", async () => {
+    const { db, sent } = scriptedSurreal();
+
+    await db.post.findFirst({
+      select: { id: true },
+      where: { id: 1 },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(sent[0]).not.toContain("START");
+  });
+
   it("keeps ascending key order on limited writes even under a descending read default", async () => {
     const { db, sent } = scriptedSurreal();
     const withDefaultDesc = db.$extends(

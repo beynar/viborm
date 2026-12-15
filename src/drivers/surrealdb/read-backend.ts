@@ -2266,9 +2266,10 @@ export class SurrealReadBackend implements ReadBackend {
       );
     } else {
       const where = onceEach([...located, ...cursor]);
-      const bound = args.fromTable
-        ? this.#pageBound(model, args, terms, where)
-        : undefined;
+      const bound =
+        args.fromTable && !args.named
+          ? this.#pageBound(model, args, terms, where)
+          : undefined;
       const all = bound ? [...where, bound] : where;
       if (all.length > 0) clauses.push(sql`WHERE ${sql.join(all, " AND ")}`);
     }
