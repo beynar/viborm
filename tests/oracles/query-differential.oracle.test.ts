@@ -13,6 +13,7 @@ import {
   NotFoundError,
   UniqueConstraintError,
 } from "@errors";
+import { defaults, extension } from "@extensions";
 import { pushV1 as push } from "@migrations/push-v1";
 import { s } from "@schema";
 import { PG } from "@schema/scalars/native-types";
@@ -134,7 +135,9 @@ const tieGroupModel = s.model({
 
 const tieItemModel = s.model({
   id: s.int().id(),
+  code: s.string().unique(),
   groupId: s.int(),
+  sortOrder: s.int(),
   rank: s.int().nullable(),
   bucket: s.string().nullable(),
   secretRank: s.int().nullable(),
@@ -2811,6 +2814,8 @@ type TieOrderKind =
   | "rank_asc"
   | "rank_desc"
   | "rank_desc_nulls_last"
+  | "non_null_desc"
+  | "default_desc"
   | "mixed_desc_asc"
   | "mixed_asc_desc"
   | "gated_desc";
@@ -2850,6 +2855,7 @@ interface TieObservedResult {
   readonly primary: readonly string[];
   readonly forwardConcat?: readonly string[];
   readonly backwardConcat?: readonly string[];
+  readonly limitedDeleteRemaining?: readonly string[];
 }
 
 function cmpNullable(
@@ -2874,6 +2880,8 @@ function tieDirectionFor(orderKind: TieOrderKind): "asc" | "desc" {
       return "asc";
     case "rank_desc":
     case "rank_desc_nulls_last":
+    case "non_null_desc":
+    case "default_desc":
     case "mixed_asc_desc":
     case "gated_desc":
       return "desc";
@@ -2901,6 +2909,10 @@ function compareTieItems(
       break;
     case "rank_desc_nulls_last":
       c = cmpNullable(a.rank, b.rank, "desc", "last");
+      break;
+    case "non_null_desc":
+    case "default_desc":
+      c = cmpNullable(a.rank ?? 0, b.rank ?? 0, "desc", "first");
       break;
     case "mixed_desc_asc":
       c =
@@ -2938,6 +2950,10 @@ function buildItemOrderBy(orderKind: TieOrderKind): unknown {
       return { rank: "desc" };
     case "rank_desc_nulls_last":
       return { rank: { sort: "desc", nulls: "last" } };
+    case "non_null_desc":
+      return { sortOrder: "desc" };
+    case "default_desc":
+      return undefined;
     case "mixed_desc_asc":
       return [{ rank: "desc" }, { bucket: "asc" }];
     case "mixed_asc_desc":
@@ -3028,6 +3044,13 @@ function expectedImplicitTieBreak(
       primary: page.map((r) => String(r.id)),
       forwardConcat: fullIds,
       backwardConcat: fullIds,
+      ...(history.orderKind === "default_desc"
+        ? {
+            limitedDeleteRemaining: items
+              .filter((r) => r.id !== 1)
+              .map((r) => String(r.id)),
+          }
+        : {}),
     };
   }
 
@@ -3035,9 +3058,18 @@ function expectedImplicitTieBreak(
     const sorted = [...items].sort((a, b) =>
       compareTieItems(a, b, history.orderKind)
     );
+    const useCursor = history.cursorIndex % 2 === 1;
+    const candidate = useCursor
+      ? (() => {
+          const cursorIdx = history.cursorIndex % sorted.length;
+          return history.backward
+            ? sorted.slice(0, cursorIdx + 1)
+            : sorted.slice(cursorIdx);
+        })()
+      : sorted;
     const seenBuckets = new Set<string | null>();
     const distinctRows: TieSeedItem[] = [];
-    for (const row of sorted) {
+    for (const row of candidate) {
       if (seenBuckets.has(row.bucket)) continue;
       seenBuckets.add(row.bucket);
       distinctRows.push(row);
@@ -3103,6 +3135,7 @@ const implicitTieBreakHistoryArb: fc.Arbitrary<ImplicitTieBreakHistory> =
       "paged_root",
       "paged_root",
       "distinct_root",
+      "distinct_root",
       "nested_include",
       "compound_pk"
     ),
@@ -3111,6 +3144,10 @@ const implicitTieBreakHistoryArb: fc.Arbitrary<ImplicitTieBreakHistory> =
       "rank_asc",
       "rank_desc",
       "rank_desc_nulls_last",
+      "non_null_desc",
+      "non_null_desc",
+      "default_desc",
+      "default_desc",
       "mixed_desc_asc",
       "mixed_asc_desc",
       "gated_desc",
@@ -3137,21 +3174,122 @@ oracleProperty<ImplicitTieBreakHistory, TieObservedResult>({
   owns: ["src/query-engine/raptor3/shared/sql-queries.ts"],
   histories: {
     arbitrary: implicitTieBreakHistoryArb,
-    runs: 70,
+    runs: 85,
     fixedSeeds: [20_261_215],
     states: [
       "implicitDescTieBreak",
+      "nonNullRowValueDescCursor",
+      "alternateUniqueCursorDesc",
+      "defaultOrderDescAndLimitedWrite",
       "implicitMixedLastAsc",
       "implicitMixedLastDesc",
       "cursorForwardAndConcat",
       "cursorBackwardNegativeTake",
       "distinctWithImplicitTie",
+      "distinctWithCursorImplicitTie",
       "nestedIncludeImplicitTie",
       "compoundPkImplicitDesc",
       "readGatedCursorImplicitDesc",
       "duplicateAndNullSortKeys",
     ],
     constructed: [
+      {
+        name: "non-null-row-value-desc-alternate-cursor",
+        enters: [
+          "nonNullRowValueDescCursor",
+          "alternateUniqueCursorDesc",
+          "cursorForwardAndConcat",
+        ],
+        build: () => ({
+          queryKind: "paged_root",
+          orderKind: "non_null_desc",
+          items: [
+            { id: 0, groupIndex: 0, rank: 2, bucket: "open", secretRank: 5 },
+            { id: 0, groupIndex: 0, rank: 2, bucket: "closed", secretRank: 5 },
+            { id: 0, groupIndex: 1, rank: 1, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 1, bucket: "open", secretRank: 9 },
+            {
+              id: 0,
+              groupIndex: 0,
+              rank: null,
+              bucket: null,
+              secretRank: null,
+            },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: 10 },
+            { tenant: "b", seq: 1, priority: null },
+          ],
+          cursorIndex: 1,
+          skip: 0,
+          take: 2,
+          backward: false,
+        }),
+      },
+      {
+        name: "default-order-desc-and-limited-write",
+        enters: ["defaultOrderDescAndLimitedWrite"],
+        build: () => ({
+          queryKind: "paged_root",
+          orderKind: "default_desc",
+          items: [
+            { id: 0, groupIndex: 0, rank: 2, bucket: "open", secretRank: 5 },
+            { id: 0, groupIndex: 0, rank: 2, bucket: "closed", secretRank: 5 },
+            { id: 0, groupIndex: 1, rank: 1, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 1, bucket: "open", secretRank: 9 },
+            {
+              id: 0,
+              groupIndex: 0,
+              rank: null,
+              bucket: null,
+              secretRank: null,
+            },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: 10 },
+            { tenant: "b", seq: 1, priority: null },
+          ],
+          cursorIndex: 1,
+          skip: 0,
+          take: 2,
+          backward: false,
+        }),
+      },
+      {
+        name: "distinct-with-cursor-and-implicit-desc-tie",
+        enters: ["distinctWithCursorImplicitTie"],
+        build: () => ({
+          queryKind: "distinct_root",
+          orderKind: "rank_desc",
+          items: [
+            { id: 0, groupIndex: 0, rank: 2, bucket: "open", secretRank: 5 },
+            { id: 0, groupIndex: 0, rank: 2, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "closed", secretRank: 5 },
+            {
+              id: 0,
+              groupIndex: 1,
+              rank: null,
+              bucket: null,
+              secretRank: null,
+            },
+            { id: 0, groupIndex: 0, rank: 1, bucket: "closed", secretRank: 5 },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: 10 },
+            { tenant: "b", seq: 1, priority: null },
+          ],
+          cursorIndex: 1,
+          skip: 0,
+          take: 2,
+          backward: false,
+        }),
+      },
       {
         name: "desc-paged-backward-with-dups-and-nulls",
         enters: [
@@ -3387,7 +3525,9 @@ oracleProperty<ImplicitTieBreakHistory, TieObservedResult>({
       await plain.tieItem.createMany({
         data: items.map((item) => ({
           id: item.id,
+          code: `code-${item.id}`,
           groupId: item.groupIndex + 1,
+          sortOrder: item.rank ?? 0,
           rank: item.rank,
           bucket: item.bucket,
           secretRank: item.secretRank,
@@ -3408,11 +3548,19 @@ oracleProperty<ImplicitTieBreakHistory, TieObservedResult>({
               $as: (actor: { allowSecret: boolean }) => TieBreakClient;
             }
           ).$as({ allowSecret: false })
-        : plain) as unknown as {
+        : history.orderKind === "default_desc"
+          ? plain.$extends(
+              extension(
+                "tie-default-desc",
+                defaults({ tieItem: { orderBy: { sortOrder: "desc" } } })
+              )
+            )
+          : plain) as unknown as {
         tieItem: {
           findMany: (
             a: Record<string, unknown>
           ) => Promise<Array<{ id: number }>>;
+          deleteMany: (a: Record<string, unknown>) => Promise<unknown>;
         };
         tieGroup: {
           findMany: (
@@ -3432,11 +3580,15 @@ oracleProperty<ImplicitTieBreakHistory, TieObservedResult>({
         );
         const cursorRow = sortedRef[history.cursorIndex % sortedRef.length]!;
         const baseOrder = orderBy === undefined ? {} : { orderBy };
+        const makeCursor = (id: number) =>
+          history.orderKind === "non_null_desc"
+            ? { code: `code-${id}` }
+            : { id };
 
         const page = await reader.tieItem.findMany({
           select: { id: true },
           ...baseOrder,
-          cursor: { id: cursorRow.id },
+          cursor: makeCursor(cursorRow.id),
           ...(history.skip > 0 ? { skip: history.skip } : {}),
           take: signedTake,
         });
@@ -3450,7 +3602,7 @@ oracleProperty<ImplicitTieBreakHistory, TieObservedResult>({
             ...baseOrder,
             ...(nextCursor === undefined
               ? {}
-              : { cursor: { id: nextCursor }, skip: 1 }),
+              : { cursor: makeCursor(nextCursor), skip: 1 }),
             take: 2,
           });
           for (const row of chunk) forwardConcat.push(String(row.id));
@@ -3467,7 +3619,7 @@ oracleProperty<ImplicitTieBreakHistory, TieObservedResult>({
             ...baseOrder,
             ...(prevCursor === undefined
               ? {}
-              : { cursor: { id: prevCursor }, skip: 1 }),
+              : { cursor: makeCursor(prevCursor), skip: 1 }),
             take: -2,
           });
           if (chunk.length === 0) break;
@@ -3476,18 +3628,37 @@ oracleProperty<ImplicitTieBreakHistory, TieObservedResult>({
           prevCursor = chunk[0]!.id;
         }
 
+        let limitedDeleteRemaining: string[] | undefined;
+        if (history.orderKind === "default_desc") {
+          await reader.tieItem.deleteMany({ limit: 1 });
+          const left = await plain.tieItem.findMany({
+            select: { id: true },
+            orderBy: { id: "asc" },
+          });
+          limitedDeleteRemaining = left.map((r) => String(r.id));
+        }
+
         return {
           primary: page.map((r) => String(r.id)),
           forwardConcat,
           backwardConcat: backwardChunks.flat(),
+          ...(limitedDeleteRemaining === undefined
+            ? {}
+            : { limitedDeleteRemaining }),
         };
       }
 
       if (history.queryKind === "distinct_root") {
+        const useCursor = history.cursorIndex % 2 === 1;
+        const sortedRef = [...items].sort((a, b) =>
+          compareTieItems(a, b, history.orderKind)
+        );
+        const cursorRow = sortedRef[history.cursorIndex % sortedRef.length]!;
         const rows = await reader.tieItem.findMany({
           select: { id: true },
           ...(orderBy === undefined ? {} : { orderBy }),
           distinct: ["bucket"],
+          ...(useCursor ? { cursor: { id: cursorRow.id } } : {}),
           ...(history.skip > 0 ? { skip: history.skip } : {}),
           take: signedTake,
         });
@@ -3609,12 +3780,21 @@ oracleProperty<ImplicitTieBreakHistory, TieObservedResult>({
     if (history.queryKind === "paged_root") {
       if (!history.backward) hit.push("cursorForwardAndConcat");
       if (history.backward) hit.push("cursorBackwardNegativeTake");
+      if (history.orderKind === "non_null_desc") {
+        hit.push("nonNullRowValueDescCursor", "alternateUniqueCursorDesc");
+      }
+      if (history.orderKind === "default_desc") {
+        hit.push("defaultOrderDescAndLimitedWrite");
+      }
       if (history.orderKind === "gated_desc") {
         hit.push("readGatedCursorImplicitDesc");
       }
     }
     if (history.queryKind === "distinct_root") {
       hit.push("distinctWithImplicitTie");
+      if (history.cursorIndex % 2 === 1) {
+        hit.push("distinctWithCursorImplicitTie");
+      }
     }
     if (history.queryKind === "nested_include") {
       hit.push("nestedIncludeImplicitTie");

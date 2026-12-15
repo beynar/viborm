@@ -1563,6 +1563,18 @@ describe.skipIf(!surrealUrl)("a page's reach", () => {
     try {
       await syncLiveSchema(db);
       await db.entry.findMany({ orderBy: { rank: "desc" }, take: 2, skip: 3 });
+      expect(statements.at(-1)).not.toContain("LIMIT 1 START 4");
+      await db.entry.findMany({
+        orderBy: [{ rank: "desc" }, { id: "asc" }],
+        take: 2,
+        skip: 3,
+      });
+      expect(statements.at(-1)).toContain("LIMIT 1 START 4");
+      await db.entry.findMany({
+        orderBy: { bookId: "desc" },
+        take: 2,
+        skip: 3,
+      });
       expect(statements.at(-1)).toContain("LIMIT 1 START 4");
       await db.entry.findMany({ orderBy: { at: "desc" }, take: 2 });
       expect(statements.at(-1)).not.toContain("START");

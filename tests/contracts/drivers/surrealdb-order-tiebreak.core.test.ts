@@ -7,10 +7,12 @@ import { describe, expect, it } from "vitest";
 const post = s
   .model({
     id: s.int().id(),
+    group: s.string(),
     title: s.string(),
     createdAt: s.dateTime(),
   })
-  .index(["createdAt"]);
+  .index(["createdAt"])
+  .index(["group", "createdAt"]);
 
 function scriptedSurreal() {
   const sent: string[] = [];
@@ -69,17 +71,37 @@ describe("SurrealDB implicit PK tie-break direction", () => {
     expect(sent[3]).toMatch(BACKWARD_ASC_TIE_RE);
   });
 
-  it("keeps the indexed range cutoff on descending pages over a single-column index", async () => {
+  it("walks a single-column descending index directly and keeps the cutoff for mixed or compound-index orders", async () => {
     const { db, sent } = scriptedSurreal();
 
+    // Single-column index on createdAt: implicit createdAt DESC, id DESC walks
+    // the index backward directly without a redundant cutoff pre-query.
     await db.post.findMany({
       select: { id: true },
       orderBy: { createdAt: "desc" },
       take: 2,
       skip: 3,
     });
-    expect(sent[0]).toContain("LIMIT 1 START 4");
+    expect(sent[0]).not.toContain("LIMIT 1 START 4");
     expect(sent[0]).toMatch(DESC_TIE_RE);
+
+    // Explicit mixed direction still needs the cutoff.
+    await db.post.findMany({
+      select: { id: true },
+      orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+      take: 2,
+      skip: 3,
+    });
+    expect(sent[1]).toContain("LIMIT 1 START 4");
+
+    // Field covered only by a compound index (group, createdAt) keeps the cutoff.
+    await db.post.findMany({
+      select: { id: true },
+      orderBy: { group: "desc" },
+      take: 2,
+      skip: 3,
+    });
+    expect(sent[2]).toContain("LIMIT 1 START 4");
   });
 
   it("skips the table-wide descending cutoff on direct primary-key lookups", async () => {
@@ -88,9 +110,16 @@ describe("SurrealDB implicit PK tie-break direction", () => {
     await db.post.findFirst({
       select: { id: true },
       where: { id: 1 },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "asc" }],
     });
     expect(sent[0]).not.toContain("START");
+
+    await db.post.findFirst({
+      select: { id: true },
+      where: { id: 1 },
+      orderBy: { group: "desc" },
+    });
+    expect(sent[1]).not.toContain("START");
   });
 
   it("keeps ascending key order on limited writes even under a descending read default", async () => {

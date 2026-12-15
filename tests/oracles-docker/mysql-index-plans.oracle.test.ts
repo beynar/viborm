@@ -440,7 +440,8 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
   });
 
   async function runMysqlPlanCheck(
-    h: MysqlPlanHistory
+    h: MysqlPlanHistory,
+    implicitDescCursor = false
   ): Promise<MysqlPlanObservation> {
     const sample = seededTasks[h.seedIndex]!;
     const captured: Sql[] = [];
@@ -523,7 +524,9 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
           cursor: { id: sample.id },
           skip: 1,
           take: 10,
-          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          orderBy: implicitDescCursor
+            ? { createdAt: "desc" }
+            : [{ createdAt: "desc" }, { id: "desc" }],
           select: { id: true, createdAt: true },
         });
         returnedRows = rows.length;
@@ -888,5 +891,23 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
     expect(obs.fullTableScans).toBe(0);
     expect(obs.hasFilesort).toBe(false);
     expect(obs.usedKeys).toContain("perf_task_cursor_idx");
+  });
+
+  it("uses access_type=range and zero filesort on descending cursors with implicit PK tie-break", async () => {
+    for (const [label, seedIndex] of [
+      ["middle implicit DESC", 200],
+      ["deep implicit DESC", 20],
+    ] as const) {
+      const obs = await runMysqlPlanCheck(
+        { kind: "cursorPaginationDesc", seedIndex },
+        true
+      );
+      expect(obs.statementCount, label).toBe(1);
+      expect(obs.returnedRows, label).toBe(10);
+      expect(obs.fullTableScans, label).toBe(0);
+      expect(obs.hasFilesort, label).toBe(false);
+      expect(obs.outerTaskAccessType, label).toBe("range");
+      expect(obs.usedKeys, label).toContain("perf_task_cursor_idx");
+    }
   });
 });
