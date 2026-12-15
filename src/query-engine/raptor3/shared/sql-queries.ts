@@ -3416,6 +3416,7 @@ export class SqlQueries extends Queries {
     const identity = this.keyOrder(model);
     const completion =
       cursorFields.length === 0 ? identity : [...identity, ...cursorFields];
+    const tieDescending = requested.at(-1)?.d ?? false;
     for (const field of completion) {
       if (ordered.has(field)) continue;
       ordered.add(field);
@@ -3423,8 +3424,8 @@ export class SqlQueries extends Queries {
       terms.push(
         sortKey(
           this.#operand(model, field, alias),
-          false,
-          "last",
+          tieDescending,
+          undefined,
           physical.nullable || this.#gatedHere(model, field),
           field
         )

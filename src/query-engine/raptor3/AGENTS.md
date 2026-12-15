@@ -432,7 +432,10 @@ restricting slot, `updateMany`, and the per-row capture of a relation-bearing
 keyed subquery (`Queries.capped`, which `Queries.window` lowers to as well),
 or `ORDER BY keys LIMIT n` on the statement itself where the provider has
 `UPDATE … LIMIT` (MySQL, which refuses a `LIMIT` inside `IN`). Key order is
-`Queries.keyOrder`, the tie-break a read's `take` completes with: a bare
+`Queries.keyOrder`, the tie-break a read's `#completeOrder` appends (following
+the direction of the last requested `orderBy` term, or ascending when no
+`orderBy` is requested, while `ascendingKeys`, limited writes, and `FOR UPDATE`
+locks remain ascending): a bare
 scalar id, else the row key's fields in DECLARATION order, which is not the
 constraint's order when `.id([...])` lists them otherwise; `Queries.through`
 compares in it too. Nested `deleteMany` takes no `limit`. The requirement's

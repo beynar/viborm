@@ -107,7 +107,7 @@
   ],
   "relation count order": [
     {
-      "sql": "SELECT \"q0\".\"id\" AS \"id\", json_array((SELECT COUNT(*) FROM \"post\" AS \"q2\" WHERE (\"q0\".\"id\" = \"q2\".\"authorId\" AND (\"q2\".\"tenantId\" COLLATE BINARY = ? AND \"q2\".\"deletedAt\" IS NULL)))) AS \"_count\" FROM \"author\" AS \"q0\" WHERE (\"q0\".\"tenantId\" COLLATE BINARY = ? AND \"q0\".\"deletedAt\" IS NULL) ORDER BY (SELECT COUNT(*) FROM \"post\" AS \"q1\" WHERE (\"q0\".\"id\" = \"q1\".\"authorId\" AND (\"q1\".\"tenantId\" COLLATE BINARY = ? AND \"q1\".\"deletedAt\" IS NULL))) DESC, \"q0\".\"id\" ASC",
+      "sql": "SELECT \"q0\".\"id\" AS \"id\", json_array((SELECT COUNT(*) FROM \"post\" AS \"q2\" WHERE (\"q0\".\"id\" = \"q2\".\"authorId\" AND (\"q2\".\"tenantId\" COLLATE BINARY = ? AND \"q2\".\"deletedAt\" IS NULL)))) AS \"_count\" FROM \"author\" AS \"q0\" WHERE (\"q0\".\"tenantId\" COLLATE BINARY = ? AND \"q0\".\"deletedAt\" IS NULL) ORDER BY (SELECT COUNT(*) FROM \"post\" AS \"q1\" WHERE (\"q0\".\"id\" = \"q1\".\"authorId\" AND (\"q1\".\"tenantId\" COLLATE BINARY = ? AND \"q1\".\"deletedAt\" IS NULL))) DESC, \"q0\".\"id\" DESC",
       "params": ["acme", "acme", "acme"]
     }
   ],

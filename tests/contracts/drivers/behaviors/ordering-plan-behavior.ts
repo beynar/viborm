@@ -399,16 +399,14 @@ export function runOrderingPlanBehavior({
     test("a descending cursor pages in the order an independent sort gives", async () => {
       const { c } = await connect();
 
-      // `normalizeCursorOrder` appends the identity tie-breaker ascending, so
-      // this is `bucket DESC, id ASC` — a mixed order, which no row value can
-      // spell. The oracle is an independent JS sort of the same seed data, so
-      // a gate that let the row-value spelling through here would be caught by
-      // wrong rows rather than by a plan shape.
+      // The identity tie-breaker follows the last requested sort direction, so
+      // `orderBy: { bucket: "desc" }` completes as `bucket DESC, id DESC` — a
+      // homogeneous descending order eligible for the row-value cursor path.
       const expected = Array.from({ length: ROW_COUNT }, (_, i) => ({
         id: `r${String(i).padStart(5, "0")}`,
         bucket: Math.floor(i / GROUP_SIZE),
       }))
-        .sort((a, b) => b.bucket - a.bucket || a.id.localeCompare(b.id))
+        .sort((a, b) => b.bucket - a.bucket || b.id.localeCompare(a.id))
         .slice(0, 30)
         .map((row) => row.id);
 
@@ -425,6 +423,30 @@ export function runOrderingPlanBehavior({
       }
 
       expect(seen).toEqual(expected);
+
+      // Explicit mixed order (`bucket DESC, id ASC`) takes the guarded cursor
+      // path and matches an independent JS sort with ascending tie-break.
+      const mixedExpected = Array.from({ length: ROW_COUNT }, (_, i) => ({
+        id: `r${String(i).padStart(5, "0")}`,
+        bucket: Math.floor(i / GROUP_SIZE),
+      }))
+        .sort((a, b) => b.bucket - a.bucket || a.id.localeCompare(b.id))
+        .slice(0, 30)
+        .map((row) => row.id);
+
+      const mixedSeen: string[] = [];
+      let mixedCursor: string | undefined;
+      for (let i = 0; i < 6; i++) {
+        const page = await c.orderRow.findMany({
+          orderBy: [{ bucket: "desc" }, { id: "asc" }],
+          take: 5,
+          ...(mixedCursor ? { cursor: { id: mixedCursor }, skip: 1 } : {}),
+        });
+        mixedSeen.push(...page.map((row: any) => row.id));
+        mixedCursor = page.at(-1).id;
+      }
+
+      expect(mixedSeen).toEqual(mixedExpected);
     }, 120_000);
 
     test("a cursor over a column holding nulls pages through them", async () => {

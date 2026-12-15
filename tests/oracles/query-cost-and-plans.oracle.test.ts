@@ -1312,6 +1312,7 @@ type PlanQueryKind =
   | "fkProjectFilter"
   | "compoundRangeFilter"
   | "cursorPagination"
+  | "descendingIndexedTopN"
   | "softDeleteIndexedFilter"
   | "permissionsIndexedRule"
   | "orderingIndexedSort"
@@ -1334,6 +1335,7 @@ interface PlanObservation {
   readonly statementCount: number;
   readonly returnedRows: number;
   readonly taskSeqScans: number;
+  readonly taskHasSortNode: boolean;
   readonly taskIndexNames: readonly string[];
   readonly taskHasIndexCond: boolean;
 }
@@ -1341,6 +1343,7 @@ interface PlanObservation {
 interface PlanExpected {
   readonly expectedIndexNames: readonly string[];
   readonly requireIndexCond: boolean;
+  readonly forbidSortNode?: boolean;
   readonly minRows: number;
 }
 
@@ -1350,6 +1353,7 @@ const PLAN_QUERY_KINDS: readonly PlanQueryKind[] = [
   "fkProjectFilter",
   "compoundRangeFilter",
   "cursorPagination",
+  "descendingIndexedTopN",
   "softDeleteIndexedFilter",
   "permissionsIndexedRule",
   "orderingIndexedSort",
@@ -1425,6 +1429,13 @@ function expectedPlanFor(h: PlanQueryHistory): PlanExpected {
         expectedIndexNames: ["perf_task_cursor_idx"],
         requireIndexCond: false,
         minRows: 1,
+      };
+    case "descendingIndexedTopN":
+      return {
+        expectedIndexNames: ["perf_task_cursor_idx"],
+        requireIndexCond: false,
+        forbidSortNode: true,
+        minRows: 20,
       };
     case "softDeleteIndexedFilter":
       return {
@@ -1554,6 +1565,19 @@ async function executeExplainWorkload(
       returnedRows = rows.length;
       break;
     }
+    case "descendingIndexedTopN": {
+      // Leave the PK tie-breaker IMPLICIT: with tie-break following the last
+      // requested direction (`createdAt DESC, id DESC`), the planner walks
+      // `(createdAt, id)` backward with zero Sort / Temp B-Tree node.
+      const c = baseClient.$extends(captureExt);
+      const rows = await c.task.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 20,
+        select: { id: true, createdAt: true },
+      });
+      returnedRows = rows.length;
+      break;
+    }
     case "softDeleteIndexedFilter": {
       const c = baseClient.$extends(perfSoftDelete).$extends(captureExt);
       const rows = await c.task.findMany({
@@ -1641,6 +1665,7 @@ async function runPlanEligibilityCheck(
       statementCount: captured.length,
       returnedRows,
       taskSeqScans: 0,
+      taskHasSortNode: false,
       taskIndexNames: [],
       taskHasIndexCond: false,
     };
@@ -1663,6 +1688,9 @@ async function runPlanEligibilityCheck(
   const taskSeqScans = nodes.filter(
     (n) => n.nodeType === "Seq Scan" && n.relationName === "task"
   ).length;
+  const taskHasSortNode = nodes.some(
+    (n) => n.nodeType === "Sort" || n.nodeType === "Incremental Sort"
+  );
   const taskIndexNodes = nodes.filter(
     (n) =>
       INDEX_SCAN_NODE_TYPES.has(n.nodeType) &&
@@ -1676,6 +1704,7 @@ async function runPlanEligibilityCheck(
     statementCount: captured.length,
     returnedRows,
     taskSeqScans,
+    taskHasSortNode,
     taskIndexNames,
     taskHasIndexCond,
   };
@@ -1716,6 +1745,7 @@ oracleProperty<PlanQueryHistory, PlanExpected>({
       "fkProjectFilter",
       "compoundRangeFilter",
       "cursorPagination",
+      "descendingIndexedTopN",
       "softDeleteIndexedFilter",
       "permissionsIndexedRule",
       "orderingIndexedSort",
@@ -1791,6 +1821,13 @@ oracleProperty<PlanQueryHistory, PlanExpected>({
         "sargable index condition (Index Cond present)"
       );
     }
+    if (expected.forbidSortNode && obs.taskHasSortNode) {
+      return violation(
+        "plan",
+        `${h.kind}: PostgreSQL inserted a Sort / Incremental Sort node despite matching index ${JSON.stringify(obs.taskIndexNames)}`,
+        "index-ordered descending top-N (zero Sort node)"
+      );
+    }
     return pass;
   },
   reached: (h, trace) =>
@@ -1836,6 +1873,19 @@ oracleProperty<PlanQueryHistory, PlanExpected>({
           },
         })),
     },
+    {
+      name: "rejects Sort node on descending indexed top-N",
+      law: "index-ordered descending top-N (zero Sort node)",
+      history: { constructed: "plan-descendingIndexedTopN" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            ...(o.value as PlanObservation),
+            taskHasSortNode: true,
+          },
+        })),
+    },
   ],
 });
 
@@ -1853,17 +1903,20 @@ const SQLITE_USING_INDEX_RE =
 const SQLITE_USING_PK_RE = /\bUSING\s+(?:INTEGER\s+)?PRIMARY\s+KEY\b/i;
 const SQLITE_SEARCH_TABLE_RE =
   /\bSEARCH\s+(?:TABLE\s+)?(?!(?:SUBQUERY|CO-ROUTINE|CONSTANT|MATERIALIZE)\b)[A-Za-z0-9_"]+/i;
+const SQLITE_TEMP_BTREE_ORDER_RE = /USE TEMP B-TREE FOR .*ORDER BY/i;
 
 interface SqlitePlanObservation {
   readonly statementCount: number;
   readonly returnedRows: number;
   readonly taskFullScans: number;
+  readonly hasTempBTreeSort: boolean;
   readonly taskIndexNames: readonly string[];
   readonly details: readonly string[];
 }
 
 interface SqlitePlanExpected {
   readonly expectedIndexPatterns: readonly string[];
+  readonly forbidTempBTree?: boolean;
   readonly minRows: number;
 }
 
@@ -1896,6 +1949,12 @@ function expectedSqlitePlanFor(h: PlanQueryHistory): SqlitePlanExpected {
       return {
         expectedIndexPatterns: ["perf_task_cursor_idx"],
         minRows: 1,
+      };
+    case "descendingIndexedTopN":
+      return {
+        expectedIndexPatterns: ["perf_task_cursor_idx"],
+        forbidTempBTree: true,
+        minRows: 20,
       };
     case "softDeleteIndexedFilter":
       return {
@@ -1949,6 +2008,7 @@ async function runSqlitePlanEligibilityCheck(
       statementCount: captured.length,
       returnedRows,
       taskFullScans: 0,
+      hasTempBTreeSort: false,
       taskIndexNames: [],
       details: [],
     };
@@ -1997,10 +2057,15 @@ async function runSqlitePlanEligibilityCheck(
     }
   }
 
+  const hasTempBTreeSort = details.some((d) =>
+    SQLITE_TEMP_BTREE_ORDER_RE.test(d)
+  );
+
   return {
     statementCount: captured.length,
     returnedRows,
     taskFullScans,
+    hasTempBTreeSort,
     taskIndexNames: [...new Set(taskIndexNames)],
     details,
   };
@@ -2041,6 +2106,7 @@ oracleProperty<PlanQueryHistory, SqlitePlanExpected>({
       "fkProjectFilter",
       "compoundRangeFilter",
       "cursorPagination",
+      "descendingIndexedTopN",
       "softDeleteIndexedFilter",
       "permissionsIndexedRule",
       "orderingIndexedSort",
@@ -2107,6 +2173,13 @@ oracleProperty<PlanQueryHistory, SqlitePlanExpected>({
         "expected SQLite index selection"
       );
     }
+    if (expected.forbidTempBTree && obs.hasTempBTreeSort) {
+      return violation(
+        "plan",
+        `sqlite ${h.kind}: SQLite inserted USE TEMP B-TREE FOR ORDER BY (plan: ${JSON.stringify(obs.details)})`,
+        "index-ordered descending top-N on SQLite (zero temp B-tree)"
+      );
+    }
     return pass;
   },
   reached: (h, trace) =>
@@ -2149,6 +2222,19 @@ oracleProperty<PlanQueryHistory, SqlitePlanExpected>({
           value: observeProductionError(new Error("simulated-sqlite-plan-err")),
         },
       ],
+    },
+    {
+      name: "rejects temp B-tree sort on SQLite descending indexed top-N",
+      law: "index-ordered descending top-N on SQLite (zero temp B-tree)",
+      history: { constructed: "sqlite-plan-descendingIndexedTopN" },
+      corrupt: (trace) =>
+        trace.map((o) => ({
+          ...o,
+          value: {
+            ...(o.value as SqlitePlanObservation),
+            hasTempBTreeSort: true,
+          },
+        })),
     },
   ],
 });

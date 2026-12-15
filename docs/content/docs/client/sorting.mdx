@@ -304,3 +304,17 @@ const users = await client.user.findMany({
 |-------|-------------|
 | `"asc"` | Ascending (A-Z, 0-9, oldest-newest) |
 | `"desc"` | Descending (Z-A, 9-0, newest-oldest) |
+
+:::info
+On keyed models, ordered or paginated reads append the model's primary key as a
+final tie-breaker following the direction of the last requested `orderBy` term
+(ascending when no `orderBy` is given; keyless views have no key tie-breaker,
+hybrid `_rank` fusion keeps its ascending key tie-break, and `_relevance`
+follows the backend's physical score direction — `ASC` on negative-distance BM25
+backends such as `pg_textsearch` and Lakebase, `DESC` otherwise). This keeps
+descending sorts like `orderBy: { createdAt: "desc" }` eligible for a single
+backward scan of an index on `(createdAt, id)` while preserving one
+deterministic total order. If you maintain a raw mixed-direction index such as
+`(createdAt DESC, id ASC)` or need the previous tie order, pass
+`orderBy: [{ createdAt: "desc" }, { id: "asc" }]` explicitly.
+:::

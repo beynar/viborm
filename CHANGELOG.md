@@ -5,6 +5,39 @@ Versioning.
 
 ## Unreleased
 
+### Changed
+
+- **Primary-key tie-breaker follows the last `orderBy` direction.** When
+  completing `orderBy` with the model's primary key for deterministic ordering
+  and pagination (Raptor 3 SQL, Snowflake, and SurrealDB), appended key fields
+  now inherit the direction (`asc`/`desc`) of the last requested `orderBy` term
+  (remaining `asc` when no `orderBy` is given, and keeping `FOR UPDATE` lock
+  order and limited writes ascending). Only tied rows in descending reads change
+  relative order; descending reads such as `orderBy: { createdAt: "desc" }, take: 20`
+  now walk a single `(createdAt, id)` index backward without a filesort / temp
+  B-tree / `Sort` node (and on SurrealDB, walk a single-column non-unique
+  `(createdAt)` index backward directly without a cutoff pre-query). Applications relying on a
+  raw mixed-direction index such as `(createdAt DESC, id ASC)` can either
+  switch to a uniform `(createdAt, id)` index or pass
+  `orderBy: [{ createdAt: "desc" }, { id: "asc" }]` explicitly.
+
+### Fixed
+
+- **SurrealDB direct primary-key lookup with descending `orderBy`.** `findFirst`
+  with a primary-key equality and a descending sort on an indexed column no
+  longer applies a table-wide descending range cutoff (`#pageBound`), which
+  could return `null` even when the named record matched.
+- **SurrealDB limited writes under descending `defaults` order.** `updateMany`
+  and `deleteMany` with `limit` now always target rows in ascending primary-key
+  order regardless of a model's default read `orderBy`, matching Raptor 3 SQL.
+
+### Performance
+
+- **MySQL multi-term row-value cursor seek (#264).** Added the `boundsCursor`
+  adapter capability (enabled on MySQL) so multi-term row-value cursors pair
+  with an explicit leading-key range bound, enabling MySQL 8.4 to use an index
+  `range` seek instead of a full `index` scan.
+
 ## 1.19.3 — 2026-12-14
 
 Patch release shipping adversarial review fixes across Raptor 3 write

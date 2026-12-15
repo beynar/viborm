@@ -361,6 +361,8 @@ export class SnowflakeQueries extends SqlQueries {
     const keys: OrderKey[] = [];
     const ordered = new Set<string>();
     const terms = Array.isArray(input) ? input : input ? [input] : [];
+    let tieDescending = false;
+    const project = this.domain?.project;
     for (const term of terms) {
       // Admitted by the orderBy schema already: a record of field terms.
       if (!isRecord(term)) continue;
@@ -383,15 +385,15 @@ export class SnowflakeQueries extends SqlQueries {
         // An operand the caller wrote, as the backend's own order spells it:
         // a read-gated field reads NULL on a row that does not carry it.
         const column = this.column(model, field, alias);
+        tieDescending = descending;
         keys.push({
           expression:
-            this.domain?.project?.guarded(this, model, field, column, alias) ??
-            column,
+            project?.guarded(this, model, field, column, alias) ?? column,
           descending,
           nulls: nulls ?? (descending ? "first" : "last"),
           nullable:
             physicalField(this.schema, model, field).nullable ||
-            this.domain?.project?.projected(model)?.gates.has(field) === true,
+            project?.projected(model)?.gates.has(field) === true,
         });
       }
     }
@@ -399,8 +401,8 @@ export class SnowflakeQueries extends SqlQueries {
       if (ordered.has(field)) continue;
       keys.push({
         expression: this.column(model, field, alias),
-        descending: false,
-        nulls: "last",
+        descending: tieDescending,
+        nulls: tieDescending ? "first" : "last",
         nullable: physicalField(this.schema, model, field).nullable,
       });
     }
@@ -414,9 +416,10 @@ export class SnowflakeQueries extends SqlQueries {
       keys.map((key) => {
         const direction = key.descending ? "desc" : "asc";
         if (!key.nullable) return a.orderBy[direction](key.expression);
-        return key.nulls === "first"
-          ? a.orderBy.nullsFirst(key.expression, direction)
-          : a.orderBy.nullsLast(key.expression, direction);
+        return a.orderBy[key.nulls === "first" ? "nullsFirst" : "nullsLast"](
+          key.expression,
+          direction
+        );
       }),
       ", "
     );

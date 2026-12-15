@@ -1102,8 +1102,16 @@ export class SurrealReadBackend implements ReadBackend {
   }
 
   /** Whether an index holds the field: one declared, or a foreign key's. */
-  #indexed(model: AnyModel, field: string): boolean {
+  #indexed(model: AnyModel, field: string, alone = false): boolean {
     const { indexes, relations } = model["~"].state;
+    if (alone)
+      return indexes.some(
+        ({ fields, options }) =>
+          !(options.unique || options.where) &&
+          (!options.type || options.type === "btree") &&
+          fields.length === 1 &&
+          fields[0] === field
+      );
     return (
       indexes.some((index) =>
         (index.fields as readonly string[]).includes(field)
@@ -1400,11 +1408,8 @@ export class SurrealReadBackend implements ReadBackend {
    * (`ORDER BY` reads only a field, so an expression is read by its alias), and
    * the order.
    */
-  order(
-    model: AnyModel,
-    input: Arguments["orderBy"]
-  ): { readonly extras: Sql[]; readonly order: Sql } {
-    const { extras, order } = this.#ordered(this.#orderTerms(model, input));
+  order(model: AnyModel): { readonly extras: Sql[]; readonly order: Sql } {
+    const { extras, order } = this.#ordered(this.#orderTerms(model, []));
     return { extras, order: sql.join(order, ", ") };
   }
 
@@ -2266,9 +2271,10 @@ export class SurrealReadBackend implements ReadBackend {
       );
     } else {
       const where = onceEach([...located, ...cursor]);
-      const bound = args.fromTable
-        ? this.#pageBound(model, args, terms, where)
-        : undefined;
+      const bound =
+        args.fromTable && !args.named
+          ? this.#pageBound(model, args, terms, where)
+          : undefined;
       const all = bound ? [...where, bound] : where;
       if (all.length > 0) clauses.push(sql`WHERE ${sql.join(all, " AND ")}`);
     }
@@ -2283,10 +2289,12 @@ export class SurrealReadBackend implements ReadBackend {
   }
 
   /**
-   * A descending page over an ascending key has an order no index holds, so it sorts
-   * every row. The first term's value at the page's last row bounds what it sorts,
-   * and an index finds that value walking no further than the page. Short of that
-   * many rows there is no value, and every row is at least NONE.
+   * A descending page whose order no single-column index holds sorts every row
+   * (mixed directions, extra sort terms, or a compound index on `(first, other)`).
+   * The first term's value at the page's last row bounds what it sorts, and an
+   * index finds that value walking no further than the page. When a single-column
+   * index covers `first` and the only trailing term is a single non-decimal
+   * descending key, SurrealDB walks that index backward directly with no cutoff.
    */
   #pageBound(
     model: AnyModel,
@@ -2296,12 +2304,18 @@ export class SurrealReadBackend implements ReadBackend {
   ): Sql | undefined {
     const [first, ...rest] = terms;
     const take = Math.abs(Number(args.take ?? 0));
+    const keys = this.#queries.keyOrder(model);
     if (
       take === 0 ||
       first?.field === undefined ||
       !first.descending ||
       first.nullable ||
-      rest.every((term) => term.descending) ||
+      rest.length === 0 ||
+      (keys.length === 1 &&
+        rest.length === 1 &&
+        rest[0]!.descending &&
+        rest[0]!.field === keys[0] &&
+        this.#indexed(model, first.field, true)) ||
       !this.#indexed(model, first.field)
     )
       return undefined;
@@ -2514,6 +2528,7 @@ export class SurrealReadBackend implements ReadBackend {
         terms.push(this.#scalarOrder(model, field, spec, ""));
       }
     }
+    const tieDescending = terms.at(-1)?.descending ?? false;
     for (const field of q.keyOrder(model)) {
       if (ordered.has(field)) continue;
       const plain = !this.#namesDecimal(model, field);
@@ -2525,7 +2540,8 @@ export class SurrealReadBackend implements ReadBackend {
               !this.#gatedHere(model, field)
             ),
         named: plain,
-        descending: false,
+        field: plain ? field : undefined,
+        descending: tieDescending,
         nullable: false,
       });
     }

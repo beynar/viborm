@@ -58,7 +58,7 @@ describe("G4-01 repair — default null placement (Q-O01, Q-P01)", () => {
         candidate,
         direction === "asc"
           ? [{ id: 3 }, { id: 5 }, { id: 1 }, { id: 2 }, { id: 4 }]
-          : [{ id: 2 }, { id: 4 }, { id: 1 }, { id: 5 }, { id: 3 }]
+          : [{ id: 4 }, { id: 2 }, { id: 1 }, { id: 5 }, { id: 3 }]
       );
     }
   });

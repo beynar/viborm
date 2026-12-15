@@ -90,30 +90,37 @@ interface NormalizedRecurrence {
 }
 
 class ForeignKeyCycle extends Error {
-  constructor(
-    readonly relation: "parent" | "children",
-    readonly path: readonly string[]
-  ) {
+  readonly relation: "parent" | "children";
+  readonly path: readonly string[];
+
+  constructor(relation: "parent" | "children", path: readonly string[]) {
     super(`Foreign-key cycle through '${relation}'`);
+    this.relation = relation;
+    this.path = path;
   }
 }
 
 class RequiredSingularMissing extends Error {
-  constructor(readonly source: string) {
+  readonly source: string;
+
+  constructor(source: string) {
     super(`Required singular target missing from '${source}'`);
+    this.source = source;
   }
 }
 
-function normalizeRecurrence(testCase: RecursiveGraphCase): NormalizedRecurrence {
+function normalizeRecurrence(
+  testCase: RecursiveGraphCase
+): NormalizedRecurrence {
   if (testCase.recurse === true)
     return { depth: 100, preventCycles: testCase.profile === "junction" };
   return {
     depth: testCase.recurse.depth ?? 100,
     preventCycles:
       testCase.profile === "junction"
-        ? ("preventCycles" in testCase.recurse
-            ? (testCase.recurse.preventCycles ?? true)
-            : true)
+        ? "preventCycles" in testCase.recurse
+          ? (testCase.recurse.preventCycles ?? true)
+          : true
         : false,
   };
 }
@@ -126,7 +133,8 @@ function compareNodes(
   const ordered = left.order - right.order;
   if (ordered !== 0) return direction === "asc" ? ordered : -ordered;
   if (left.id === right.id) return 0;
-  return left.id < right.id ? -1 : 1;
+  const tied = left.id < right.id ? -1 : 1;
+  return direction === "asc" ? tied : -tied;
 }
 
 /** Pure expected result for one provider-neutral fixed case. */
@@ -141,25 +149,30 @@ export function evaluateRecursiveCase(
     testCase.profile === "singular-fk" &&
     typeof testCase.singularMayBeEmpty !== "boolean"
   ) {
-    throw new Error("A singular oracle case must state whether it may be empty");
+    throw new Error(
+      "A singular oracle case must state whether it may be empty"
+    );
   }
 
   for (const node of testCase.nodes) {
-    if (nodes.has(node.id)) throw new Error(`Duplicate oracle node '${node.id}'`);
+    if (nodes.has(node.id))
+      throw new Error(`Duplicate oracle node '${node.id}'`);
     nodes.set(node.id, node);
     outgoing.set(node.id, []);
   }
   for (const edge of testCase.edges) {
     const target = nodes.get(edge.to);
     const successors = outgoing.get(edge.from);
-    if (!target || !successors)
+    if (!(target && successors))
       throw new Error(`Dangling oracle edge '${edge.from}' -> '${edge.to}'`);
     successors.push(target);
   }
   if (testCase.profile === "singular-fk") {
     for (const [source, successors] of outgoing) {
       if (successors.length > 1)
-        throw new Error(`Singular oracle node '${source}' has multiple targets`);
+        throw new Error(
+          `Singular oracle node '${source}' has multiple targets`
+        );
     }
   }
   for (const successors of outgoing.values())
@@ -178,7 +191,9 @@ export function evaluateRecursiveCase(
       testCase.profile === "singular-fk"
         ? successors
         : successors.filter((target) => target.included);
-    const descend = (target: RecursiveGraphNode): RecursivePublicNode | undefined => {
+    const descend = (
+      target: RecursiveGraphNode
+    ): RecursivePublicNode | undefined => {
       if (activePath.includes(target.id)) {
         if (testCase.profile !== "junction") {
           const relation =

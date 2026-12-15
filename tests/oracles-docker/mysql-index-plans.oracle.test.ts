@@ -170,6 +170,7 @@ type MysqlPlanQueryKind =
   | "compoundRangeFilter"
   | "cursorPagination"
   | "cursorPaginationDesc"
+  | "descendingIndexedTopN"
   | "softDeleteIndexedFilter"
   | "permissionsIndexedRule"
   | "orderingIndexedSort"
@@ -183,6 +184,7 @@ const MYSQL_PLAN_QUERY_KINDS: readonly MysqlPlanQueryKind[] = [
   "compoundRangeFilter",
   "cursorPagination",
   "cursorPaginationDesc",
+  "descendingIndexedTopN",
   "softDeleteIndexedFilter",
   "permissionsIndexedRule",
   "orderingIndexedSort",
@@ -210,6 +212,7 @@ interface MysqlPlanObservation {
   readonly statementCount: number;
   readonly returnedRows: number;
   readonly fullTableScans: number;
+  readonly hasFilesort: boolean;
   readonly outerTaskAccessType: string | null;
   readonly usedKeys: readonly string[];
   readonly accessNodes: readonly MysqlTableAccessNode[];
@@ -218,6 +221,7 @@ interface MysqlPlanObservation {
 interface MysqlPlanExpected {
   readonly expectedKeyPatterns: readonly string[];
   readonly requireRangeOnOuterTask?: boolean;
+  readonly forbidFilesort?: boolean;
   readonly minRows: number;
 }
 
@@ -230,6 +234,18 @@ const INDEXED_MYSQL_ACCESS_TYPES = new Set([
   "index",
   "index_merge",
 ]);
+
+function detectMysqlFilesort(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) {
+    return node.some((item) => detectMysqlFilesort(item));
+  }
+  const rec = node as Record<string, unknown>;
+  if (rec.using_filesort === true) return true;
+  return Object.values(rec).some(
+    (value) => value && typeof value === "object" && detectMysqlFilesort(value)
+  );
+}
 
 function collectMysqlTableNodes(
   node: unknown,
@@ -288,6 +304,12 @@ function expectedMysqlPlanFor(h: MysqlPlanHistory): MysqlPlanExpected {
         expectedKeyPatterns: ["perf_task_cursor_idx"],
         requireRangeOnOuterTask: true,
         minRows: 1,
+      };
+    case "descendingIndexedTopN":
+      return {
+        expectedKeyPatterns: ["perf_task_cursor_idx"],
+        forbidFilesort: true,
+        minRows: 20,
       };
     case "softDeleteIndexedFilter":
       return {
@@ -418,7 +440,8 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
   });
 
   async function runMysqlPlanCheck(
-    h: MysqlPlanHistory
+    h: MysqlPlanHistory,
+    implicitDescCursor = false
   ): Promise<MysqlPlanObservation> {
     const sample = seededTasks[h.seedIndex]!;
     const captured: Sql[] = [];
@@ -501,7 +524,21 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
           cursor: { id: sample.id },
           skip: 1,
           take: 10,
-          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          orderBy: implicitDescCursor
+            ? { createdAt: "desc" }
+            : [{ createdAt: "desc" }, { id: "desc" }],
+          select: { id: true, createdAt: true },
+        });
+        returnedRows = rows.length;
+        break;
+      }
+      case "descendingIndexedTopN": {
+        // Leave PK tie-breaker IMPLICIT: completes as `createdAt DESC, id DESC`,
+        // matching `(createdAt, id)` backward with zero filesort.
+        const c = baseClient.$extends(captureExt);
+        const rows = await c.task.findMany({
+          orderBy: { createdAt: "desc" },
+          take: 20,
           select: { id: true, createdAt: true },
         });
         returnedRows = rows.length;
@@ -579,6 +616,7 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
         statementCount: captured.length,
         returnedRows,
         fullTableScans: 0,
+        hasFilesort: false,
         outerTaskAccessType: null,
         usedKeys: [],
         accessNodes: [],
@@ -600,6 +638,7 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
     const fullTableScans = accessNodes.filter(
       (n) => n.accessType === "ALL"
     ).length;
+    const hasFilesort = detectMysqlFilesort(parsedPlan);
     const outerTaskNode = accessNodes.find((n) => n.tableName === "q0");
     const outerTaskAccessType = outerTaskNode?.accessType ?? null;
     const usedKeys = [
@@ -617,6 +656,7 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
       statementCount: captured.length,
       returnedRows,
       fullTableScans,
+      hasFilesort,
       outerTaskAccessType,
       usedKeys,
       accessNodes,
@@ -659,6 +699,7 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
         "compoundRangeFilter",
         "cursorPagination",
         "cursorPaginationDesc",
+        "descendingIndexedTopN",
         "softDeleteIndexedFilter",
         "permissionsIndexedRule",
         "orderingIndexedSort",
@@ -723,6 +764,13 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
           "MySQL cursor range seek (never full index scan)"
         );
       }
+      if (expected.forbidFilesort && obs.hasFilesort) {
+        return violation(
+          "plan",
+          `mysql ${h.kind}: MySQL inserted using_filesort=true despite matching index ${JSON.stringify(obs.usedKeys)}`,
+          "index-ordered descending top-N on MySQL (zero filesort)"
+        );
+      }
       const matched = obs.usedKeys.some((key) =>
         expected.expectedKeyPatterns.some(
           (pat) => key === pat || key.toLowerCase().includes(pat.toLowerCase())
@@ -781,6 +829,19 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
           })),
       },
       {
+        name: "rejects using_filesort on MySQL descending indexed top-N",
+        law: "index-ordered descending top-N on MySQL (zero filesort)",
+        history: { constructed: "mysql-plan-descendingIndexedTopN" },
+        corrupt: (trace) =>
+          trace.map((o) => ({
+            ...o,
+            value: {
+              ...(o.value as MysqlPlanObservation),
+              hasFilesort: true,
+            },
+          })),
+      },
+      {
         name: "rejects unexpected production error in MySQL plan check",
         law: "sargable MySQL index eligibility (never ALL full table scan)",
         history: { constructed: "mysql-plan-pkFindUnique" },
@@ -817,6 +878,36 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
       expect(obs.fullTableScans, c.label).toBe(0);
       expect(obs.outerTaskAccessType, c.label).toBe("range");
       expect(obs.usedKeys, c.label).toContain("perf_task_cursor_idx");
+    }
+  });
+
+  it("avoids filesort on descending top-N with implicit PK tie-break", async () => {
+    const obs = await runMysqlPlanCheck({
+      kind: "descendingIndexedTopN",
+      seedIndex: 20,
+    });
+    expect(obs.statementCount).toBe(1);
+    expect(obs.returnedRows).toBe(20);
+    expect(obs.fullTableScans).toBe(0);
+    expect(obs.hasFilesort).toBe(false);
+    expect(obs.usedKeys).toContain("perf_task_cursor_idx");
+  });
+
+  it("uses access_type=range and zero filesort on descending cursors with implicit PK tie-break", async () => {
+    for (const [label, seedIndex] of [
+      ["middle implicit DESC", 200],
+      ["deep implicit DESC", 20],
+    ] as const) {
+      const obs = await runMysqlPlanCheck(
+        { kind: "cursorPaginationDesc", seedIndex },
+        true
+      );
+      expect(obs.statementCount, label).toBe(1);
+      expect(obs.returnedRows, label).toBe(10);
+      expect(obs.fullTableScans, label).toBe(0);
+      expect(obs.hasFilesort, label).toBe(false);
+      expect(obs.outerTaskAccessType, label).toBe("range");
+      expect(obs.usedKeys, label).toContain("perf_task_cursor_idx");
     }
   });
 });
