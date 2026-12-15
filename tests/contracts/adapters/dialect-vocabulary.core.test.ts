@@ -1086,6 +1086,7 @@ describe("dialect physical SQL vocabulary", () => {
       supportsRowLocks: true,
       locksMissingKeys: true,
       boundsRecursionIterations: true,
+      boundsCursor: true,
       carriesDocumentsAsArrays: true,
     });
     expect(sqlite.capabilities).toEqual({

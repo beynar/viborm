@@ -466,10 +466,9 @@ export class SqlQueries extends Queries {
     return this.#cap.carriesDocumentsAsArrays === true;
   }
   #cd(members: [string, Sql][]): Sql {
-    if (!this.#arrDocs) return this.#object(members);
-    const values: Sql[] = [];
-    for (const member of members) values.push(member[1]);
-    return this.#jArr(values);
+    return this.#arrDocs
+      ? this.#jArr(members.map(([, value]) => value))
+      : this.#object(members);
   }
   carriedDocument(members: [string, Sql][]): Sql {
     return this.#cd(members);
@@ -3454,7 +3453,8 @@ export class SqlQueries extends Queries {
         );
       })
     );
-    const descending = order[0]!.d;
+    const lead = order[0]!;
+    const descending = lead.d;
     const cursorRow = (columns: Sql[]) =>
       this.#selectSql({
         columns: listed(columns),
@@ -3465,54 +3465,55 @@ export class SqlQueries extends Queries {
     const keyColumns = order.map((term) =>
       this.#operand(model, term.f!, sourceAlias)
     );
-    const cmp = (desc: boolean, l: Sql, r: Sql) =>
-      op[desc ? "lte" : "gte"](l, this.#sq.scalar(r));
-    if (order.every((term) => !term.b && term.d === descending))
-      return cmp(
-        descending,
-        rowValue(order.map((term) => term.e)),
-        cursorRow(keyColumns)
+    const bound = (left: Sql, columns: Sql[]) =>
+      op[descending ? "lte" : "gte"](left, this.#sq.scalar(cursorRow(columns)));
+    let predicate: Sql;
+    let narrow: boolean;
+    if (order.every((term) => !term.b && term.d === descending)) {
+      predicate = bound(rowValue(order.map((term) => term.e)), keyColumns);
+      narrow = order.length > 1 && !!this.#cap.boundsCursor;
+    } else {
+      const cursorAlias = this.#al();
+      const carrier = (index: number) => `${CURSOR_CARRIER_PREFIX}${index}`;
+      const derived = cursorRow(
+        keyColumns.map((column, index) => this.#named(column, carrier(index)))
       );
-    const cursorAlias = this.#al();
-    const carrier = (index: number) => `${CURSOR_CARRIER_PREFIX}${index}`;
-    const derived = cursorRow(
-      keyColumns.map((column, index) => this.#named(column, carrier(index)))
-    );
-    const equalities: Sql[] = [];
-    const afterTerms: Sql[] = [];
-    for (let index = 0; index < order.length; index++) {
-      const term = order[index]!;
-      const row = term.e;
-      const key = this.#at(cursorAlias, carrier(index));
-      const rn = this.#isNull(row);
-      const rnn = this.#isNotNull(row);
-      const kn = this.#isNull(key);
-      const knn = this.#isNotNull(key);
-      const strict = this.#and(rnn, op[term.d ? "lt" : "gt"](row, key));
-      afterTerms.push(
-        this.#and(
-          ...equalities,
-          term.n === "first"
-            ? this.#or(this.#and(kn, rnn), this.#and(knn, strict))
-            : this.#and(knn, this.#or(rn, strict))
-        )
+      const equalities: Sql[] = [];
+      const afterTerms: Sql[] = [];
+      for (let index = 0; index < order.length; index++) {
+        const term = order[index]!;
+        const row = term.e;
+        const key = this.#at(cursorAlias, carrier(index));
+        const rn = this.#isNull(row);
+        const rnn = this.#isNotNull(row);
+        const kn = this.#isNull(key);
+        const knn = this.#isNotNull(key);
+        const strict = this.#and(rnn, op[term.d ? "lt" : "gt"](row, key));
+        afterTerms.push(
+          this.#and(
+            ...equalities,
+            term.n === "first"
+              ? this.#or(this.#and(kn, rnn), this.#and(knn, strict))
+              : this.#and(knn, this.#or(rn, strict))
+          )
+        );
+        equalities.push(
+          this.#or(this.#and(rn, kn), this.#and(rnn, knn, this.#eq(row, key)))
+        );
+      }
+      afterTerms.push(this.#and(...equalities));
+      predicate = op.exists(
+        this.#selectSql({
+          columns: this.#true,
+          from: this.#aside(derived, cursorAlias),
+          where: this.#or(...afterTerms),
+        })
       );
-      equalities.push(
-        this.#or(this.#and(rn, kn), this.#and(rnn, knn, this.#eq(row, key)))
-      );
+      narrow = !lead.b;
     }
-    afterTerms.push(this.#and(...equalities));
-    const window = op.exists(
-      this.#selectSql({
-        columns: this.#true,
-        from: this.#aside(derived, cursorAlias),
-        where: this.#or(...afterTerms),
-      })
-    );
-    const [lead] = order;
-    return lead!.b
-      ? window
-      : this.#and(cmp(lead!.d, lead!.e, cursorRow([keyColumns[0]!])), window);
+    return narrow
+      ? this.#and(bound(lead.e, [keyColumns[0]!]), predicate)
+      : predicate;
   }
   /**
    * One `SELECT`, its statement sharing its relation bodies where the adapter

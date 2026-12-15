@@ -154,6 +154,14 @@ export interface DatabaseAdapterCapabilities {
    */
   relationsPerStatement?: number;
   /**
+   * Whether a multi-term row-value cursor comparison
+   * (`(a, b) >= (SELECT a, b …)`) must also carry an explicit range bound on
+   * its leading key (`a >= (SELECT a …)`) so the planner can perform an index
+   * range seek instead of scanning the full index from its start (MySQL 8.x).
+   * Absent: false.
+   */
+  boundsCursor?: boolean;
+  /**
    * Whether the transport's affected-row count of an `UPDATE` or `DELETE`
    * also counts the rows a foreign key's cascade changed: Cloudflare D1's
    * `meta.changes` reports 3 for one post deleted with its two junction rows,

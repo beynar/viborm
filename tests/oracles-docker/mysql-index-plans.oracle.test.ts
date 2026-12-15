@@ -22,7 +22,7 @@ import {
 } from "@tests/fixtures/oracle-error-observation";
 import v from "@validation/primitives/v";
 import fc from "fast-check";
-import { afterAll, beforeAll, describe } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 /**
  * Docker Oracle Suite — MySQL 8.4 `EXPLAIN FORMAT=JSON` Index Eligibility.
@@ -89,7 +89,7 @@ const taskModel = s
   .index(["createdAt", "id"], { name: "perf_task_cursor_idx" })
   .index(["tenantId", "deletedAt"], { name: "perf_task_tenant_deleted_idx" })
   .index(["tenantId", "ownerId"], { name: "perf_task_tenant_owner_idx" })
-  .index(["projectId", "rank"], { name: "perf_task_project_rank_idx" });
+  .index(["projectId", "rank", "id"], { name: "perf_task_project_rank_idx" });
 
 const mysqlPerfSchema = {
   org: orgModel,
@@ -169,6 +169,7 @@ type MysqlPlanQueryKind =
   | "fkProjectFilter"
   | "compoundRangeFilter"
   | "cursorPagination"
+  | "cursorPaginationDesc"
   | "softDeleteIndexedFilter"
   | "permissionsIndexedRule"
   | "orderingIndexedSort"
@@ -181,6 +182,7 @@ const MYSQL_PLAN_QUERY_KINDS: readonly MysqlPlanQueryKind[] = [
   "fkProjectFilter",
   "compoundRangeFilter",
   "cursorPagination",
+  "cursorPaginationDesc",
   "softDeleteIndexedFilter",
   "permissionsIndexedRule",
   "orderingIndexedSort",
@@ -195,7 +197,7 @@ interface MysqlPlanHistory {
 
 const mysqlPlanHistoryArb: fc.Arbitrary<MysqlPlanHistory> = fc.record({
   kind: fc.constantFrom(...MYSQL_PLAN_QUERY_KINDS),
-  seedIndex: fc.integer({ min: 0, max: EXPLAIN_ROW_COUNT - 20 }),
+  seedIndex: fc.integer({ min: 20, max: EXPLAIN_ROW_COUNT - 20 }),
 });
 
 interface MysqlTableAccessNode {
@@ -208,12 +210,14 @@ interface MysqlPlanObservation {
   readonly statementCount: number;
   readonly returnedRows: number;
   readonly fullTableScans: number;
+  readonly outerTaskAccessType: string | null;
   readonly usedKeys: readonly string[];
   readonly accessNodes: readonly MysqlTableAccessNode[];
 }
 
 interface MysqlPlanExpected {
   readonly expectedKeyPatterns: readonly string[];
+  readonly requireRangeOnOuterTask?: boolean;
   readonly minRows: number;
 }
 
@@ -279,8 +283,10 @@ function expectedMysqlPlanFor(h: MysqlPlanHistory): MysqlPlanExpected {
         minRows: 1,
       };
     case "cursorPagination":
+    case "cursorPaginationDesc":
       return {
         expectedKeyPatterns: ["perf_task_cursor_idx"],
+        requireRangeOnOuterTask: true,
         minRows: 1,
       };
     case "softDeleteIndexedFilter":
@@ -489,6 +495,18 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
         returnedRows = rows.length;
         break;
       }
+      case "cursorPaginationDesc": {
+        const c = baseClient.$extends(captureExt);
+        const rows = await c.task.findMany({
+          cursor: { id: sample.id },
+          skip: 1,
+          take: 10,
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          select: { id: true, createdAt: true },
+        });
+        returnedRows = rows.length;
+        break;
+      }
       case "softDeleteIndexedFilter": {
         const c = baseClient.$extends(perfSoftDelete).$extends(captureExt);
         const rows = await c.task.findMany({
@@ -561,6 +579,7 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
         statementCount: captured.length,
         returnedRows,
         fullTableScans: 0,
+        outerTaskAccessType: null,
         usedKeys: [],
         accessNodes: [],
       };
@@ -581,6 +600,8 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
     const fullTableScans = accessNodes.filter(
       (n) => n.accessType === "ALL"
     ).length;
+    const outerTaskNode = accessNodes.find((n) => n.tableName === "q0");
+    const outerTaskAccessType = outerTaskNode?.accessType ?? null;
     const usedKeys = [
       ...new Set(
         accessNodes
@@ -596,6 +617,7 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
       statementCount: captured.length,
       returnedRows,
       fullTableScans,
+      outerTaskAccessType,
       usedKeys,
       accessNodes,
     };
@@ -627,7 +649,7 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
         enters: [kind],
         build: () => ({
           kind,
-          seedIndex: idx * 13 + 5,
+          seedIndex: kind === "cursorPaginationDesc" ? 200 : idx * 13 + 25,
         }),
       })),
       states: [
@@ -636,6 +658,7 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
         "fkProjectFilter",
         "compoundRangeFilter",
         "cursorPagination",
+        "cursorPaginationDesc",
         "softDeleteIndexedFilter",
         "permissionsIndexedRule",
         "orderingIndexedSort",
@@ -690,6 +713,16 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
           "sargable MySQL index eligibility (never ALL full table scan)"
         );
       }
+      if (
+        expected.requireRangeOnOuterTask &&
+        obs.outerTaskAccessType !== "range"
+      ) {
+        return violation(
+          "plan",
+          `mysql ${h.kind}: expected outer task access_type="range" for cursor seek, got ${JSON.stringify(obs.outerTaskAccessType)} (nodes: ${JSON.stringify(obs.accessNodes)})`,
+          "MySQL cursor range seek (never full index scan)"
+        );
+      }
       const matched = obs.usedKeys.some((key) =>
         expected.expectedKeyPatterns.some(
           (pat) => key === pat || key.toLowerCase().includes(pat.toLowerCase())
@@ -735,6 +768,19 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
           })),
       },
       {
+        name: "rejects full index scan (access_type=index) on MySQL cursor",
+        law: "MySQL cursor range seek (never full index scan)",
+        history: { constructed: "mysql-plan-cursorPagination" },
+        corrupt: (trace) =>
+          trace.map((o) => ({
+            ...o,
+            value: {
+              ...(o.value as MysqlPlanObservation),
+              outerTaskAccessType: "index",
+            },
+          })),
+      },
+      {
         name: "rejects unexpected production error in MySQL plan check",
         law: "sargable MySQL index eligibility (never ALL full table scan)",
         history: { constructed: "mysql-plan-pkFindUnique" },
@@ -748,5 +794,29 @@ describeMysql("Docker Oracles — MySQL 8.4 EXPLAIN FORMAT=JSON Plans", () => {
         ],
       },
     ],
+  });
+
+  it("uses access_type=range (never index or ALL) on middle and deep ASC/DESC cursors", async () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly kind: "cursorPagination" | "cursorPaginationDesc";
+      readonly seedIndex: number;
+    }[] = [
+      { label: "middle ASC", kind: "cursorPagination", seedIndex: 200 },
+      { label: "deep ASC", kind: "cursorPagination", seedIndex: 380 },
+      { label: "middle DESC", kind: "cursorPaginationDesc", seedIndex: 200 },
+      { label: "deep DESC", kind: "cursorPaginationDesc", seedIndex: 20 },
+    ];
+    for (const c of cases) {
+      const obs = await runMysqlPlanCheck({
+        kind: c.kind,
+        seedIndex: c.seedIndex,
+      });
+      expect(obs.statementCount, c.label).toBe(1);
+      expect(obs.returnedRows, c.label).toBe(10);
+      expect(obs.fullTableScans, c.label).toBe(0);
+      expect(obs.outerTaskAccessType, c.label).toBe("range");
+      expect(obs.usedKeys, c.label).toContain("perf_task_cursor_idx");
+    }
   });
 });

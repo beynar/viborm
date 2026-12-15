@@ -99,7 +99,7 @@ const taskModel = s
   .index(["createdAt", "id"], { name: "perf_task_cursor_idx" })
   .index(["tenantId", "deletedAt"], { name: "perf_task_tenant_deleted_idx" })
   .index(["tenantId", "ownerId"], { name: "perf_task_tenant_owner_idx" })
-  .index(["projectId", "rank"], { name: "perf_task_project_rank_idx" });
+  .index(["projectId", "rank", "id"], { name: "perf_task_project_rank_idx" });
 
 const commentModel = s
   .model({
