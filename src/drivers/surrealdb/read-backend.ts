@@ -2514,6 +2514,7 @@ export class SurrealReadBackend implements ReadBackend {
         terms.push(this.#scalarOrder(model, field, spec, ""));
       }
     }
+    const tieDescending = terms.at(-1)?.descending ?? false;
     for (const field of q.keyOrder(model)) {
       if (ordered.has(field)) continue;
       const plain = !this.#namesDecimal(model, field);
@@ -2525,7 +2526,7 @@ export class SurrealReadBackend implements ReadBackend {
               !this.#gatedHere(model, field)
             ),
         named: plain,
-        descending: false,
+        descending: tieDescending,
         nullable: false,
       });
     }

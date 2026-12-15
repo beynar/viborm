@@ -184,12 +184,12 @@ export function runCursorPaginationBehavior({
         "b",
       ]);
       expect(descending.map(({ id }) => id)).toEqual([
-        "a",
         "b",
-        "e",
+        "a",
         "f",
-        "c",
+        "e",
         "d",
+        "c",
       ]);
     });
 
@@ -244,7 +244,7 @@ export function runCursorPaginationBehavior({
         take: 3,
       });
 
-      expect(result.map(({ id }) => id)).toEqual(["a", "b", "e"]);
+      expect(result.map(({ id }) => id)).toEqual(["c", "b", "a"]);
     });
 
     test("compound alternate cursor keeps canonical compound-ID precedence", async () => {
@@ -347,7 +347,7 @@ export function runCursorPaginationBehavior({
         orderBy: [
           { bucket: "asc" },
           { rank: { sort: "desc", nulls: "last" } },
-          { id: "asc" },
+          { id: "desc" },
         ],
       });
       const visited: string[] = [];

@@ -217,6 +217,36 @@ describe("Snowflake reads", () => {
     expect(found!.posts.map((row) => row.id)).toEqual([3, 4]);
   });
 
+  it("aligns the implicit PK tie-breaker with the last orderBy term on root and nested reads", async () => {
+    await client().author.findMany({
+      select: {
+        id: true,
+        posts: {
+          select: { id: true },
+          orderBy: { createdAt: "desc" },
+          take: 2,
+        },
+      },
+      orderBy: { name: "desc" },
+      take: 5,
+    });
+    const descStmt = server.statements()[0]!.statement;
+    expect(descStmt).toContain(
+      'ORDER BY "q1"."createdAt" DESC, "q1"."id" DESC'
+    );
+    expect(descStmt).toContain('ORDER BY "q0"."name" DESC, "q0"."id" DESC');
+
+    await client().post.findMany({
+      select: { id: true },
+      orderBy: [{ createdAt: "desc" }, { title: "asc" }],
+      take: 5,
+    });
+    const mixedStmt = server.statements()[1]!.statement;
+    expect(mixedStmt).toContain(
+      'ORDER BY "q0"."createdAt" DESC, "q0"."title" ASC, "q0"."id" ASC'
+    );
+  });
+
   it("filters with a correlated EXISTS and counts, aggregates and groups", async () => {
     respond = (statement) => {
       if (statement.statement.startsWith('SELECT COUNT(*) AS "_count"'))

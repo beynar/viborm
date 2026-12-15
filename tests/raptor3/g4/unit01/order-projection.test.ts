@@ -132,7 +132,7 @@ describe("G4-01 ordering (Q-O01..Q-O04)", () => {
             select: { id: true },
           })
         ).map((row) => row.id),
-        [1, 2, 3]
+        [1, 3, 2]
       );
       assert.deepEqual(
         (

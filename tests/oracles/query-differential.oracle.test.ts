@@ -126,9 +126,67 @@ const timetzModel = s.model({
   atTime: s.time(PG.DATETIME.TIMETZ(3)),
 });
 
+const tieGroupModel = s.model({
+  id: s.int().id(),
+  title: s.string(),
+  items: s.toMany(() => tieItemModel),
+});
+
+const tieItemModel = s.model({
+  id: s.int().id(),
+  groupId: s.int(),
+  rank: s.int().nullable(),
+  bucket: s.string().nullable(),
+  secretRank: s.int().nullable(),
+  group: s
+    .toOne(() => tieGroupModel)
+    .fields("groupId")
+    .references("id"),
+});
+
+const tieCompoundModel = s
+  .model({
+    tenant: s.string(),
+    seq: s.int(),
+    priority: s.int().nullable(),
+    label: s.string(),
+  })
+  .id(["tenant", "seq"]);
+
 const mainSchema = { author: authorModel, post: postModel };
 const codecSchema = { codecRow: codecModel };
 const timetzSchema = { timetzRow: timetzModel };
+const tieBreakSchema = {
+  tieGroup: tieGroupModel,
+  tieItem: tieItemModel,
+  tieCompound: tieCompoundModel,
+};
+
+const tieBreakPermissions = permissions({
+  actor: v.object({ allowSecret: v.boolean() }),
+  models: {
+    tieGroup: {
+      actions: { read: [] },
+      read: true,
+    },
+    tieItem: {
+      actions: { read: [], readSecret: [] },
+      read: true,
+      readSecret: {
+        OR: [{ actor: { allowSecret: true } }, { bucket: "open" }],
+      },
+      fields: {
+        secretRank: {
+          read: "readSecret",
+        },
+      },
+    },
+    tieCompound: {
+      actions: { read: [] },
+      read: true,
+    },
+  },
+});
 
 const actorSchema = v.object({
   tenantId: v.string(),
@@ -191,6 +249,7 @@ type QueryMode = "plain" | "softDelete" | "permissions_t1" | "composed_t1";
 type MainClient = VibORMClient<VibORMConfig<typeof mainSchema>>;
 type CodecClient = VibORMClient<VibORMConfig<typeof codecSchema>>;
 type TimetzClient = VibORMClient<VibORMConfig<typeof timetzSchema>>;
+type TieBreakClient = VibORMClient<VibORMConfig<typeof tieBreakSchema>>;
 
 interface SuiteClients {
   readonly plain: MainClient;
@@ -202,6 +261,7 @@ let suites: Record<Dialect, SuiteClients>;
 let codecClients: Record<Dialect, CodecClient>;
 let codecEngine: TestQueryEngine;
 let pgTimetzClient: TimetzClient;
+let tieBreakClients: Record<Dialect, TieBreakClient>;
 
 beforeAll(async () => {
   const pglite = openTestPGlite({ extensions: { postgis } });
@@ -249,9 +309,24 @@ beforeAll(async () => {
   await pglite.query('CREATE SCHEMA IF NOT EXISTS "timetz_oracle"');
   pgTimetzClient = createClient({ schema: timetzSchema, driver: pgTzDriver });
   await push(pgTimetzClient);
+
+  const pgTieDriver = new PGliteDriver({
+    client: pglite,
+    namespace: "tiebreak_oracle",
+  });
+  await pglite.query('CREATE SCHEMA IF NOT EXISTS "tiebreak_oracle"');
+  const pgTie = createClient({ schema: tieBreakSchema, driver: pgTieDriver });
+  const sqliteTie = createClient({
+    schema: tieBreakSchema,
+    driver: new SQLite3Driver(),
+  });
+  await push(pgTie);
+  await push(sqliteTie);
+  tieBreakClients = { pglite: pgTie, sqlite3: sqliteTie };
 });
 
 afterAll(async () => {
+  await tieBreakClients?.sqlite3.$disconnect();
   await codecClients?.sqlite3.$disconnect();
   await pgDriver?.disconnect();
   await sqliteDriver?.disconnect();
@@ -2719,6 +2794,869 @@ oracleProperty<
                 value: {
                   orderedIds: ["neg", "tenth", "ten", "nine"],
                   gtNineIds: ["ten"],
+                },
+              }
+            : o
+        ),
+    },
+  ],
+});
+
+// =============================================================================
+// 6. Implicit PK Tie-Breaker Direction Differential Oracle (PG + SQLite)
+// =============================================================================
+
+type TieOrderKind =
+  | "none"
+  | "rank_asc"
+  | "rank_desc"
+  | "rank_desc_nulls_last"
+  | "mixed_desc_asc"
+  | "mixed_asc_desc"
+  | "gated_desc";
+
+type TieQueryKind =
+  | "paged_root"
+  | "distinct_root"
+  | "nested_include"
+  | "compound_pk";
+
+interface TieSeedItem {
+  readonly id: number;
+  readonly groupIndex: number;
+  readonly rank: number | null;
+  readonly bucket: string | null;
+  readonly secretRank: number | null;
+}
+
+interface TieSeedCompound {
+  readonly tenant: "a" | "b";
+  readonly seq: number;
+  readonly priority: number | null;
+}
+
+interface ImplicitTieBreakHistory {
+  readonly queryKind: TieQueryKind;
+  readonly orderKind: TieOrderKind;
+  readonly items: readonly TieSeedItem[];
+  readonly compounds: readonly TieSeedCompound[];
+  readonly cursorIndex: number;
+  readonly skip: number;
+  readonly take: number;
+  readonly backward: boolean;
+}
+
+interface TieObservedResult {
+  readonly primary: readonly string[];
+  readonly forwardConcat?: readonly string[];
+  readonly backwardConcat?: readonly string[];
+}
+
+function cmpNullable(
+  a: string | number | null,
+  b: string | number | null,
+  dir: "asc" | "desc",
+  nulls: "first" | "last"
+): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return nulls === "first" ? -1 : 1;
+  if (b === null) return nulls === "first" ? 1 : -1;
+  if (a === b) return 0;
+  const raw = a < b ? -1 : 1;
+  return dir === "desc" ? -raw : raw;
+}
+
+function tieDirectionFor(orderKind: TieOrderKind): "asc" | "desc" {
+  switch (orderKind) {
+    case "none":
+    case "rank_asc":
+    case "mixed_desc_asc":
+      return "asc";
+    case "rank_desc":
+    case "rank_desc_nulls_last":
+    case "mixed_asc_desc":
+    case "gated_desc":
+      return "desc";
+    default: {
+      const exhaustive: never = orderKind;
+      return exhaustive;
+    }
+  }
+}
+
+function compareTieItems(
+  a: TieSeedItem,
+  b: TieSeedItem,
+  orderKind: TieOrderKind
+): number {
+  let c = 0;
+  switch (orderKind) {
+    case "none":
+      break;
+    case "rank_asc":
+      c = cmpNullable(a.rank, b.rank, "asc", "last");
+      break;
+    case "rank_desc":
+      c = cmpNullable(a.rank, b.rank, "desc", "first");
+      break;
+    case "rank_desc_nulls_last":
+      c = cmpNullable(a.rank, b.rank, "desc", "last");
+      break;
+    case "mixed_desc_asc":
+      c =
+        cmpNullable(a.rank, b.rank, "desc", "first") ||
+        cmpNullable(a.bucket, b.bucket, "asc", "last");
+      break;
+    case "mixed_asc_desc":
+      c =
+        cmpNullable(a.bucket, b.bucket, "asc", "last") ||
+        cmpNullable(a.rank, b.rank, "desc", "first");
+      break;
+    case "gated_desc": {
+      const aSec = a.bucket === "open" ? a.secretRank : null;
+      const bSec = b.bucket === "open" ? b.secretRank : null;
+      c = cmpNullable(aSec, bSec, "desc", "first");
+      break;
+    }
+    default: {
+      const exhaustive: never = orderKind;
+      return exhaustive;
+    }
+  }
+  if (c !== 0) return c;
+  const tieDir = tieDirectionFor(orderKind);
+  return tieDir === "desc" ? b.id - a.id : a.id - b.id;
+}
+
+function buildItemOrderBy(orderKind: TieOrderKind): unknown {
+  switch (orderKind) {
+    case "none":
+      return undefined;
+    case "rank_asc":
+      return { rank: "asc" };
+    case "rank_desc":
+      return { rank: "desc" };
+    case "rank_desc_nulls_last":
+      return { rank: { sort: "desc", nulls: "last" } };
+    case "mixed_desc_asc":
+      return [{ rank: "desc" }, { bucket: "asc" }];
+    case "mixed_asc_desc":
+      return [{ bucket: "asc" }, { rank: "desc" }];
+    case "gated_desc":
+      return { secretRank: "desc" };
+    default: {
+      const exhaustive: never = orderKind;
+      return exhaustive;
+    }
+  }
+}
+
+function sliceWindow<T>(
+  ordered: readonly T[],
+  cursorIdx: number | null,
+  skip: number,
+  signedTake: number
+): T[] {
+  const count = Math.abs(signedTake);
+  if (cursorIdx === null) {
+    if (signedTake >= 0) return ordered.slice(skip, skip + count);
+    const end = Math.max(0, ordered.length - skip);
+    const start = Math.max(0, end - count);
+    return ordered.slice(start, end);
+  }
+  if (signedTake >= 0) {
+    return ordered.slice(cursorIdx + skip, cursorIdx + skip + count);
+  }
+  const end = Math.max(0, cursorIdx - skip + 1);
+  const start = Math.max(0, end - count);
+  return ordered.slice(start, end);
+}
+
+function normalizeTieItems(items: readonly TieSeedItem[]): TieSeedItem[] {
+  return items.map((item, idx) => ({
+    ...item,
+    id: idx + 1,
+    groupIndex: item.groupIndex % 2,
+  }));
+}
+
+function normalizeTieCompounds(
+  compounds: readonly TieSeedCompound[]
+): TieSeedCompound[] {
+  const seen = new Set<string>();
+  const out: TieSeedCompound[] = [];
+  for (let i = 0; i < compounds.length; i++) {
+    const c = compounds[i]!;
+    const tenant: "a" | "b" =
+      i % 2 === 0 ? c.tenant : c.tenant === "a" ? "b" : "a";
+    const seq = (c.seq % 4) + 1;
+    const key = `${tenant}:${seq}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ tenant, seq, priority: c.priority });
+  }
+  if (out.length < 2) {
+    for (const fallback of [
+      { tenant: "a" as const, seq: 1, priority: 10 },
+      { tenant: "a" as const, seq: 2, priority: 10 },
+      { tenant: "b" as const, seq: 1, priority: null },
+    ]) {
+      const key = `${fallback.tenant}:${fallback.seq}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(fallback);
+      }
+    }
+  }
+  return out;
+}
+
+function expectedImplicitTieBreak(
+  history: ImplicitTieBreakHistory
+): TieObservedResult {
+  const items = normalizeTieItems(history.items);
+  const signedTake = history.backward ? -history.take : history.take;
+
+  if (history.queryKind === "paged_root") {
+    const sorted = [...items].sort((a, b) =>
+      compareTieItems(a, b, history.orderKind)
+    );
+    const cursorIdx = history.cursorIndex % sorted.length;
+    const page = sliceWindow(sorted, cursorIdx, history.skip, signedTake);
+    const fullIds = sorted.map((r) => String(r.id));
+    return {
+      primary: page.map((r) => String(r.id)),
+      forwardConcat: fullIds,
+      backwardConcat: fullIds,
+    };
+  }
+
+  if (history.queryKind === "distinct_root") {
+    const sorted = [...items].sort((a, b) =>
+      compareTieItems(a, b, history.orderKind)
+    );
+    const seenBuckets = new Set<string | null>();
+    const distinctRows: TieSeedItem[] = [];
+    for (const row of sorted) {
+      if (seenBuckets.has(row.bucket)) continue;
+      seenBuckets.add(row.bucket);
+      distinctRows.push(row);
+    }
+    const page = sliceWindow(distinctRows, null, history.skip, signedTake);
+    return { primary: page.map((r) => String(r.id)) };
+  }
+
+  if (history.queryKind === "nested_include") {
+    // Groups have tied titles ("same") so `orderBy: { title: "desc" }` also
+    // tests implicit descending PK tie-break at the parent level: group 2 then 1.
+    const groupOrder = [2, 1];
+    const out: string[] = [];
+    for (const gid of groupOrder) {
+      const children = items
+        .filter((r) => r.groupIndex + 1 === gid)
+        .sort((a, b) => compareTieItems(a, b, history.orderKind));
+      const paged = sliceWindow(children, null, history.skip, signedTake);
+      out.push(`g${gid}:[${paged.map((r) => r.id).join(",")}]`);
+    }
+    return { primary: out };
+  }
+
+  // compound_pk
+  const compounds = normalizeTieCompounds(history.compounds);
+  const dir = tieDirectionFor(history.orderKind);
+  const sorted = [...compounds].sort((a, b) => {
+    const p = cmpNullable(
+      a.priority,
+      b.priority,
+      dir,
+      dir === "desc" ? "first" : "last"
+    );
+    if (p !== 0) return p;
+    const t = a.tenant < b.tenant ? -1 : a.tenant > b.tenant ? 1 : 0;
+    if (t !== 0) return dir === "desc" ? -t : t;
+    return dir === "desc" ? b.seq - a.seq : a.seq - b.seq;
+  });
+  const cursorIdx = history.cursorIndex % sorted.length;
+  const page = sliceWindow(sorted, cursorIdx, history.skip, signedTake);
+  return {
+    primary: page.map((r) => `${r.tenant}:${r.seq}`),
+  };
+}
+
+const tieItemArb: fc.Arbitrary<TieSeedItem> = fc.record({
+  id: fc.constant(0),
+  groupIndex: fc.integer({ min: 0, max: 1 }),
+  rank: fc.constantFrom<number | null>(null, 1, 2, 2),
+  bucket: fc.constantFrom<string | null>(null, "open", "closed", "open"),
+  secretRank: fc.constantFrom<number | null>(null, 5, 5, 9),
+});
+
+const tieCompoundArb: fc.Arbitrary<TieSeedCompound> = fc.record({
+  tenant: fc.constantFrom<"a" | "b">("a", "b"),
+  seq: fc.integer({ min: 0, max: 3 }),
+  priority: fc.constantFrom<number | null>(null, 10, 10, 20),
+});
+
+const implicitTieBreakHistoryArb: fc.Arbitrary<ImplicitTieBreakHistory> =
+  fc.record({
+    queryKind: fc.constantFrom<TieQueryKind>(
+      "paged_root",
+      "paged_root",
+      "distinct_root",
+      "nested_include",
+      "compound_pk"
+    ),
+    orderKind: fc.constantFrom<TieOrderKind>(
+      "none",
+      "rank_asc",
+      "rank_desc",
+      "rank_desc_nulls_last",
+      "mixed_desc_asc",
+      "mixed_asc_desc",
+      "gated_desc",
+      "gated_desc"
+    ),
+    items: fc.array(tieItemArb, { minLength: 5, maxLength: 8 }),
+    compounds: fc.array(tieCompoundArb, { minLength: 4, maxLength: 7 }),
+    cursorIndex: fc.integer({ min: 0, max: 7 }),
+    skip: fc.integer({ min: 0, max: 1 }),
+    take: fc.integer({ min: 1, max: 3 }),
+    backward: fc.boolean(),
+  });
+
+oracleProperty<ImplicitTieBreakHistory, TieObservedResult>({
+  id: "viborm.query.implicit-tiebreak-differential",
+  law: {
+    statement:
+      "When PK tie-breaker columns are omitted from orderBy, live PGlite and SQLite3 append them in the direction of the last requested orderBy term (or ASC when unordered) across forward/backward cursors, offset pagination, page concatenation, distinct, nested include, compound PKs, duplicate/NULL sort keys, and read-gated sort fields.",
+    authority:
+      "src/query-engine/raptor3/AGENTS.md (Canonical total order), docs/content/docs/client/sorting.mdx, docs/content/docs/client/pagination.mdx",
+    limits:
+      "PGlite & SQLite3 on 3-model schema (single PK, parent/child relation, compound PK) with row-dependent permissions field gate.",
+  },
+  owns: ["src/query-engine/raptor3/shared/sql-queries.ts"],
+  histories: {
+    arbitrary: implicitTieBreakHistoryArb,
+    runs: 70,
+    fixedSeeds: [20_261_215],
+    states: [
+      "implicitDescTieBreak",
+      "implicitMixedLastAsc",
+      "implicitMixedLastDesc",
+      "cursorForwardAndConcat",
+      "cursorBackwardNegativeTake",
+      "distinctWithImplicitTie",
+      "nestedIncludeImplicitTie",
+      "compoundPkImplicitDesc",
+      "readGatedCursorImplicitDesc",
+      "duplicateAndNullSortKeys",
+    ],
+    constructed: [
+      {
+        name: "desc-paged-backward-with-dups-and-nulls",
+        enters: [
+          "implicitDescTieBreak",
+          "cursorBackwardNegativeTake",
+          "duplicateAndNullSortKeys",
+        ],
+        build: () => ({
+          queryKind: "paged_root",
+          orderKind: "rank_desc",
+          items: [
+            { id: 0, groupIndex: 0, rank: null, bucket: "open", secretRank: 5 },
+            {
+              id: 0,
+              groupIndex: 0,
+              rank: null,
+              bucket: "closed",
+              secretRank: 5,
+            },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 0, rank: 1, bucket: null, secretRank: null },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: 10 },
+            { tenant: "b", seq: 1, priority: null },
+          ],
+          cursorIndex: 3,
+          skip: 0,
+          take: 2,
+          backward: true,
+        }),
+      },
+      {
+        name: "gated-desc-forward-cursor-concat",
+        enters: ["cursorForwardAndConcat", "readGatedCursorImplicitDesc"],
+        build: () => ({
+          queryKind: "paged_root",
+          orderKind: "gated_desc",
+          items: [
+            { id: 0, groupIndex: 0, rank: 1, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 0, rank: 1, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "closed", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "closed", secretRank: 5 },
+            { id: 0, groupIndex: 0, rank: null, bucket: null, secretRank: 9 },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: 10 },
+            { tenant: "b", seq: 1, priority: null },
+          ],
+          cursorIndex: 1,
+          skip: 0,
+          take: 2,
+          backward: false,
+        }),
+      },
+      {
+        name: "distinct-mixed-last-asc",
+        enters: ["implicitMixedLastAsc", "distinctWithImplicitTie"],
+        build: () => ({
+          queryKind: "distinct_root",
+          orderKind: "mixed_desc_asc",
+          items: [
+            { id: 0, groupIndex: 0, rank: 2, bucket: "open", secretRank: 5 },
+            { id: 0, groupIndex: 0, rank: 2, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "closed", secretRank: 5 },
+            {
+              id: 0,
+              groupIndex: 1,
+              rank: null,
+              bucket: null,
+              secretRank: null,
+            },
+            { id: 0, groupIndex: 0, rank: 1, bucket: "closed", secretRank: 5 },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: 10 },
+            { tenant: "b", seq: 1, priority: null },
+          ],
+          cursorIndex: 0,
+          skip: 0,
+          take: 3,
+          backward: false,
+        }),
+      },
+      {
+        name: "nested-include-mixed-last-desc",
+        enters: ["implicitMixedLastDesc", "nestedIncludeImplicitTie"],
+        build: () => ({
+          queryKind: "nested_include",
+          orderKind: "mixed_asc_desc",
+          items: [
+            { id: 0, groupIndex: 0, rank: 2, bucket: "open", secretRank: 5 },
+            { id: 0, groupIndex: 0, rank: 2, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "open", secretRank: 5 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "open", secretRank: 9 },
+            {
+              id: 0,
+              groupIndex: 0,
+              rank: null,
+              bucket: null,
+              secretRank: null,
+            },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: 10 },
+            { tenant: "b", seq: 1, priority: null },
+          ],
+          cursorIndex: 0,
+          skip: 0,
+          take: 2,
+          backward: true,
+        }),
+      },
+      {
+        name: "compound-pk-desc-ties",
+        enters: ["compoundPkImplicitDesc"],
+        build: () => ({
+          queryKind: "compound_pk",
+          orderKind: "rank_desc",
+          items: [
+            { id: 0, groupIndex: 0, rank: 1, bucket: "open", secretRank: 5 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "closed", secretRank: 9 },
+            { id: 0, groupIndex: 0, rank: 2, bucket: "open", secretRank: 5 },
+            {
+              id: 0,
+              groupIndex: 1,
+              rank: null,
+              bucket: null,
+              secretRank: null,
+            },
+            { id: 0, groupIndex: 0, rank: 1, bucket: "open", secretRank: 5 },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: 10 },
+            { tenant: "b", seq: 1, priority: null },
+          ],
+          cursorIndex: 1,
+          skip: 0,
+          take: 2,
+          backward: false,
+        }),
+      },
+    ],
+    fixed: [
+      {
+        name: "desc-ties-cursor-backward-and-concat",
+        history: {
+          queryKind: "paged_root",
+          orderKind: "rank_desc",
+          items: [
+            { id: 0, groupIndex: 0, rank: null, bucket: "open", secretRank: 5 },
+            {
+              id: 0,
+              groupIndex: 0,
+              rank: null,
+              bucket: "closed",
+              secretRank: 5,
+            },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 0, rank: 1, bucket: null, secretRank: null },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: null },
+            { tenant: "b", seq: 1, priority: 10 },
+          ],
+          cursorIndex: 3,
+          skip: 0,
+          take: 2,
+          backward: true,
+        },
+      },
+      {
+        name: "gated-desc-cursor-with-hidden-and-visible-ties",
+        history: {
+          queryKind: "paged_root",
+          orderKind: "gated_desc",
+          items: [
+            { id: 0, groupIndex: 0, rank: 1, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 0, rank: 1, bucket: "open", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "closed", secretRank: 9 },
+            { id: 0, groupIndex: 1, rank: 2, bucket: "closed", secretRank: 5 },
+            { id: 0, groupIndex: 0, rank: null, bucket: null, secretRank: 9 },
+          ],
+          compounds: [
+            { tenant: "a", seq: 0, priority: 10 },
+            { tenant: "a", seq: 1, priority: 10 },
+            { tenant: "b", seq: 0, priority: 10 },
+            { tenant: "b", seq: 1, priority: null },
+          ],
+          cursorIndex: 2,
+          skip: 0,
+          take: 2,
+          backward: false,
+        },
+      },
+    ],
+  },
+  model: (history) => expectedImplicitTieBreak(history),
+  driver: async (history, observe) => {
+    const items = normalizeTieItems(history.items);
+    const compounds = normalizeTieCompounds(history.compounds);
+    const orderBy = buildItemOrderBy(history.orderKind);
+    const signedTake = history.backward ? -history.take : history.take;
+
+    const runOnDialect = async (
+      dialect: Dialect
+    ): Promise<TieObservedResult> => {
+      const plain = tieBreakClients[dialect];
+      await plain.tieItem.deleteMany({});
+      await plain.tieGroup.deleteMany({});
+      await plain.tieCompound.deleteMany({});
+
+      await plain.tieGroup.createMany({
+        data: [
+          { id: 1, title: "same" },
+          { id: 2, title: "same" },
+        ],
+      });
+      await plain.tieItem.createMany({
+        data: items.map((item) => ({
+          id: item.id,
+          groupId: item.groupIndex + 1,
+          rank: item.rank,
+          bucket: item.bucket,
+          secretRank: item.secretRank,
+        })),
+      });
+      await plain.tieCompound.createMany({
+        data: compounds.map((c) => ({
+          tenant: c.tenant,
+          seq: c.seq,
+          priority: c.priority,
+          label: `${c.tenant}-${c.seq}`,
+        })),
+      });
+
+      const reader = (history.orderKind === "gated_desc"
+        ? (
+            plain.$extends(tieBreakPermissions) as unknown as {
+              $as: (actor: { allowSecret: boolean }) => TieBreakClient;
+            }
+          ).$as({ allowSecret: false })
+        : plain) as unknown as {
+        tieItem: {
+          findMany: (
+            a: Record<string, unknown>
+          ) => Promise<Array<{ id: number }>>;
+        };
+        tieGroup: {
+          findMany: (
+            a: Record<string, unknown>
+          ) => Promise<Array<{ id: number; items: Array<{ id: number }> }>>;
+        };
+        tieCompound: {
+          findMany: (
+            a: Record<string, unknown>
+          ) => Promise<Array<{ tenant: string; seq: number }>>;
+        };
+      };
+
+      if (history.queryKind === "paged_root") {
+        const sortedRef = [...items].sort((a, b) =>
+          compareTieItems(a, b, history.orderKind)
+        );
+        const cursorRow = sortedRef[history.cursorIndex % sortedRef.length]!;
+        const baseOrder = orderBy === undefined ? {} : { orderBy };
+
+        const page = await reader.tieItem.findMany({
+          select: { id: true },
+          ...baseOrder,
+          cursor: { id: cursorRow.id },
+          ...(history.skip > 0 ? { skip: history.skip } : {}),
+          take: signedTake,
+        });
+
+        // Step forward across the entire dataset with cursor pagination
+        const forwardConcat: string[] = [];
+        let nextCursor: number | undefined;
+        for (let guard = 0; guard <= items.length + 2; guard++) {
+          const chunk = await reader.tieItem.findMany({
+            select: { id: true },
+            ...baseOrder,
+            ...(nextCursor === undefined
+              ? {}
+              : { cursor: { id: nextCursor }, skip: 1 }),
+            take: 2,
+          });
+          for (const row of chunk) forwardConcat.push(String(row.id));
+          if (chunk.length < 2) break;
+          nextCursor = chunk.at(-1)!.id;
+        }
+
+        // Step backward across the entire dataset with negative take
+        const backwardChunks: string[][] = [];
+        let prevCursor: number | undefined;
+        for (let guard = 0; guard <= items.length + 2; guard++) {
+          const chunk = await reader.tieItem.findMany({
+            select: { id: true },
+            ...baseOrder,
+            ...(prevCursor === undefined
+              ? {}
+              : { cursor: { id: prevCursor }, skip: 1 }),
+            take: -2,
+          });
+          if (chunk.length === 0) break;
+          backwardChunks.unshift(chunk.map((row) => String(row.id)));
+          if (chunk.length < 2) break;
+          prevCursor = chunk[0]!.id;
+        }
+
+        return {
+          primary: page.map((r) => String(r.id)),
+          forwardConcat,
+          backwardConcat: backwardChunks.flat(),
+        };
+      }
+
+      if (history.queryKind === "distinct_root") {
+        const rows = await reader.tieItem.findMany({
+          select: { id: true },
+          ...(orderBy === undefined ? {} : { orderBy }),
+          distinct: ["bucket"],
+          ...(history.skip > 0 ? { skip: history.skip } : {}),
+          take: signedTake,
+        });
+        return { primary: rows.map((r) => String(r.id)) };
+      }
+
+      if (history.queryKind === "nested_include") {
+        const groups = await reader.tieGroup.findMany({
+          select: {
+            id: true,
+            items: {
+              select: { id: true },
+              ...(orderBy === undefined ? {} : { orderBy }),
+              ...(history.skip > 0 ? { skip: history.skip } : {}),
+              take: signedTake,
+            },
+          },
+          orderBy: { title: "desc" },
+        });
+        return {
+          primary: groups.map(
+            (g) => `g${g.id}:[${g.items.map((r) => r.id).join(",")}]`
+          ),
+        };
+      }
+
+      const dir = tieDirectionFor(history.orderKind);
+      const sortedRef = [...compounds].sort((a, b) => {
+        const p = cmpNullable(
+          a.priority,
+          b.priority,
+          dir,
+          dir === "desc" ? "first" : "last"
+        );
+        if (p !== 0) return p;
+        const t = a.tenant < b.tenant ? -1 : a.tenant > b.tenant ? 1 : 0;
+        if (t !== 0) return dir === "desc" ? -t : t;
+        return dir === "desc" ? b.seq - a.seq : a.seq - b.seq;
+      });
+      const cursorRow = sortedRef[history.cursorIndex % sortedRef.length]!;
+      const rows = await reader.tieCompound.findMany({
+        select: { tenant: true, seq: true },
+        orderBy: { priority: dir },
+        cursor: {
+          tenant_seq: { tenant: cursorRow.tenant, seq: cursorRow.seq },
+        },
+        ...(history.skip > 0 ? { skip: history.skip } : {}),
+        take: signedTake,
+      });
+      return { primary: rows.map((r) => `${r.tenant}:${r.seq}`) };
+    };
+
+    try {
+      const pgResult = await runOnDialect("pglite");
+      const sqliteResult = await runOnDialect("sqlite3");
+      observe("pglite", pgResult);
+      observe("sqlite3", sqliteResult);
+    } catch (error) {
+      observe(
+        "error",
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+      );
+    }
+  },
+  check: (_history, observations, expected) => {
+    const err = observations.find((o) => o.checkpoint === "error")?.value;
+    if (err !== undefined) {
+      return violation(
+        "error",
+        `unexpected error during implicit tie-break query: ${String(err)}`,
+        "pglite matches implicit tie-break model"
+      );
+    }
+    const pgObs = observations.find((o) => o.checkpoint === "pglite")?.value;
+    const sqliteObs = observations.find(
+      (o) => o.checkpoint === "sqlite3"
+    )?.value;
+    return (
+      differs(
+        "pglite",
+        "pglite matches implicit tie-break model",
+        pgObs,
+        expected
+      ) ??
+      differs(
+        "sqlite3",
+        "sqlite3 matches implicit tie-break model",
+        sqliteObs,
+        expected
+      ) ??
+      pass
+    );
+  },
+  reached: (history, obs) => {
+    if (obs.some((o) => o.checkpoint === "error")) return [];
+    const hit: string[] = [];
+    const items = normalizeTieItems(history.items);
+    const ranks = items.map((i) => i.rank);
+    const hasNullRank = ranks.includes(null);
+    const hasDupRank =
+      new Set(ranks.filter((r) => r !== null)).size <
+      ranks.filter((r) => r !== null).length;
+    if (hasNullRank && hasDupRank) hit.push("duplicateAndNullSortKeys");
+
+    if (
+      history.orderKind === "rank_desc" ||
+      history.orderKind === "rank_desc_nulls_last"
+    ) {
+      hit.push("implicitDescTieBreak");
+    }
+    if (history.orderKind === "mixed_desc_asc") {
+      hit.push("implicitMixedLastAsc");
+    }
+    if (history.orderKind === "mixed_asc_desc") {
+      hit.push("implicitMixedLastDesc");
+    }
+    if (history.queryKind === "paged_root") {
+      if (!history.backward) hit.push("cursorForwardAndConcat");
+      if (history.backward) hit.push("cursorBackwardNegativeTake");
+      if (history.orderKind === "gated_desc") {
+        hit.push("readGatedCursorImplicitDesc");
+      }
+    }
+    if (history.queryKind === "distinct_root") {
+      hit.push("distinctWithImplicitTie");
+    }
+    if (history.queryKind === "nested_include") {
+      hit.push("nestedIncludeImplicitTie");
+    }
+    if (
+      history.queryKind === "compound_pk" &&
+      tieDirectionFor(history.orderKind) === "desc"
+    ) {
+      hit.push("compoundPkImplicitDesc");
+    }
+    return hit;
+  },
+  calibrations: [
+    {
+      name: "rejects ascending PK tie-break on descending sort in pglite",
+      law: "pglite matches implicit tie-break model",
+      history: { fixed: "desc-ties-cursor-backward-and-concat" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "pglite" && o.value && typeof o.value === "object"
+            ? {
+                ...o,
+                value: {
+                  ...o.value,
+                  forwardConcat: ["1", "2", "3", "4", "5"],
+                },
+              }
+            : o
+        ),
+    },
+    {
+      name: "rejects wrong read-gated descending cursor page on sqlite3",
+      law: "sqlite3 matches implicit tie-break model",
+      history: { fixed: "gated-desc-cursor-with-hidden-and-visible-ties" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "sqlite3" && o.value && typeof o.value === "object"
+            ? {
+                ...o,
+                value: {
+                  ...o.value,
+                  primary: ["1", "2"],
                 },
               }
             : o

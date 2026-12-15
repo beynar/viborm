@@ -5,6 +5,25 @@ Versioning.
 
 ## Unreleased
 
+### Changed
+
+- **Primary-key tie-breaker follows the last `orderBy` direction.** When
+  completing `orderBy` with the model's primary key for deterministic ordering
+  and pagination (Raptor 3 SQL, Snowflake, and SurrealDB), appended key fields
+  now inherit the direction (`asc`/`desc`) of the last requested `orderBy` term
+  (remaining `asc` when no `orderBy` is given, and keeping limited writes and
+  `FOR UPDATE` lock order ascending). Only tied rows in descending reads change
+  relative order; descending reads such as `orderBy: { createdAt: "desc" }, take: 20`
+  now walk a single `(createdAt, id)` index backward without a filesort / temp
+  B-tree / `Sort` node.
+
+### Performance
+
+- **MySQL multi-term row-value cursor seek (#264).** Added the `boundsCursor`
+  adapter capability (enabled on MySQL) so multi-term row-value cursors pair
+  with an explicit leading-key range bound, enabling MySQL 8.4 to use an index
+  `range` seek instead of a full `index` scan.
+
 ## 1.19.3 — 2026-12-14
 
 Patch release shipping adversarial review fixes across Raptor 3 write

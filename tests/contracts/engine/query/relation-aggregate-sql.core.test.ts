@@ -91,13 +91,13 @@ describe("one correlated subquery per relation, one per sort key", () => {
         `SELECT "q0"."id", json_build_array((SELECT json_build_array(COUNT(*), json_build_array(SUM("q2"."quantity")), json_build_array(MAX("q2"."placedAt")))`,
         ` FROM "public"."order" AS "q2" WHERE ("q0"."id" = "q2"."shopId" AND "q2"."published" = $1))) AS "_aggregate"`,
         ` FROM "public"."shop" AS "q0"`,
-        ` ORDER BY (SELECT MAX("q1"."placedAt") FROM "public"."order" AS "q1" WHERE "q0"."id" = "q1"."shopId") DESC NULLS LAST, "q0"."id" ASC`,
+        ` ORDER BY (SELECT MAX("q1"."placedAt") FROM "public"."order" AS "q1" WHERE "q0"."id" = "q1"."shopId") DESC NULLS LAST, "q0"."id" DESC`,
       ].join(""),
       values: [true],
     });
     // An unspelled placement is PostgreSQL's own: NULL first when descending.
     expect(build(new PostgresAdapter(), "postgresql", SUMMED).statement).toBe(
-      `SELECT "q0"."id" FROM "public"."shop" AS "q0" ORDER BY (SELECT SUM("q1"."quantity") FROM "public"."order" AS "q1" WHERE "q0"."id" = "q1"."shopId") DESC NULLS FIRST, "q0"."id" ASC`
+      `SELECT "q0"."id" FROM "public"."shop" AS "q0" ORDER BY (SELECT SUM("q1"."quantity") FROM "public"."order" AS "q1" WHERE "q0"."id" = "q1"."shopId") DESC NULLS FIRST, "q0"."id" DESC`
     );
   });
 
@@ -108,7 +108,7 @@ describe("one correlated subquery per relation, one per sort key", () => {
         " FROM `order` AS `q2` WHERE (`q0`.`id` = `q2`.`shopId` AND `q2`.`published` = $1))) AS `_aggregate`",
         " FROM `shop` AS `q0`",
         " ORDER BY ((SELECT MAX(`q1`.`placedAt`) FROM `order` AS `q1` WHERE `q0`.`id` = `q1`.`shopId`) IS NULL) ASC,",
-        " (SELECT MAX(`q1`.`placedAt`) FROM `order` AS `q1` WHERE `q0`.`id` = `q1`.`shopId`) DESC, `q0`.`id` ASC",
+        " (SELECT MAX(`q1`.`placedAt`) FROM `order` AS `q1` WHERE `q0`.`id` = `q1`.`shopId`) DESC, `q0`.`id` DESC",
       ].join(""),
       values: [true],
     });
@@ -122,7 +122,7 @@ describe("one correlated subquery per relation, one per sort key", () => {
         ` json_array(MAX("q2"."placedAt")))`,
         ` FROM "order" AS "q2" WHERE ("q0"."id" = "q2"."shopId" AND "q2"."published" = $1)))) AS "_aggregate"`,
         ` FROM "shop" AS "q0"`,
-        ` ORDER BY (SELECT MAX("q1"."placedAt") FROM "order" AS "q1" WHERE "q0"."id" = "q1"."shopId") DESC NULLS LAST, "q0"."id" ASC`,
+        ` ORDER BY (SELECT MAX("q1"."placedAt") FROM "order" AS "q1" WHERE "q0"."id" = "q1"."shopId") DESC NULLS LAST, "q0"."id" DESC`,
       ].join(""),
       values: [true],
     });
@@ -131,7 +131,7 @@ describe("one correlated subquery per relation, one per sort key", () => {
         `SELECT "q0"."id" AS "id" FROM "shop" AS "q0" ORDER BY`,
         ` (SELECT (SUM("q1"."quantity" >> 32) + (SUM("q1"."quantity" - (("q1"."quantity" >> 32) << 32)) >> 32)) FROM "order" AS "q1" WHERE "q0"."id" = "q1"."shopId") DESC NULLS FIRST,`,
         ` (SELECT (SUM("q1"."quantity" - (("q1"."quantity" >> 32) << 32)) & 4294967295) FROM "order" AS "q1" WHERE "q0"."id" = "q1"."shopId") DESC NULLS FIRST,`,
-        ` "q0"."id" ASC`,
+        ` "q0"."id" DESC`,
       ].join("")
     );
   });

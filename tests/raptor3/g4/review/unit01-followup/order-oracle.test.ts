@@ -56,8 +56,8 @@ describe("G4-01 follow-up — null placement, every windowing shape", () => {
       { id: 4 },
     ]);
     assert.deepEqual(descending, [
-      { id: 2 },
       { id: 4 },
+      { id: 2 },
       { id: 5 },
       { id: 1 },
       { id: 3 },

@@ -361,9 +361,10 @@ export function runDistinctSkipWindowBehavior({
       });
 
       const compare = (left: Row, right: Row, terms: readonly Term[]) => {
+        const tieDir = terms.at(-1)?.dir ?? "asc";
         for (const { key, dir, nulls } of [
           ...terms,
-          { key: "id", dir: "asc" } as const,
+          { key: "id", dir: tieDir } as const,
         ]) {
           const a = left[key];
           const b = right[key];

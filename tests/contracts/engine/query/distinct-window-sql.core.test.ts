@@ -48,7 +48,7 @@ describe("distinct is emulated with one window", () => {
       backwardRelationPage
     );
     expect(statement.toStatement("$n")).toBe(
-      'SELECT "id" FROM (SELECT "q0"."id", "q1"."name" AS "_ord0", "q0"."views" AS "_ord1", "q0"."id" AS "_ord2", ROW_NUMBER() OVER (PARTITION BY "q0"."authorId", "q0"."published" ORDER BY "q1"."name" ASC NULLS LAST, "q0"."views" DESC, "q0"."id" ASC) AS "_rn" FROM "public"."post" AS "q0" LEFT JOIN "public"."author" AS "q1" ON "q0"."authorId" = "q1"."id") AS "_distinct_subquery" WHERE "_rn" = 1 ORDER BY "_ord0" DESC NULLS FIRST, "_ord1" ASC, "_ord2" DESC LIMIT $1'
+      'SELECT "id" FROM (SELECT "q0"."id", "q1"."name" AS "_ord0", "q0"."views" AS "_ord1", "q0"."id" AS "_ord2", ROW_NUMBER() OVER (PARTITION BY "q0"."authorId", "q0"."published" ORDER BY "q1"."name" ASC NULLS LAST, "q0"."views" DESC, "q0"."id" DESC) AS "_rn" FROM "public"."post" AS "q0" LEFT JOIN "public"."author" AS "q1" ON "q0"."authorId" = "q1"."id") AS "_distinct_subquery" WHERE "_rn" = 1 ORDER BY "_ord0" DESC NULLS FIRST, "_ord1" ASC, "_ord2" ASC LIMIT $1'
     );
     expect(statement.values).toEqual([2]);
   });
@@ -59,7 +59,7 @@ describe("distinct is emulated with one window", () => {
         .build(post, "findMany", backwardRelationPage)
         .toStatement("?")
     ).toBe(
-      "SELECT `id` FROM (SELECT `q0`.`id`, `q1`.`name` AS `_ord0`, `q0`.`views` AS `_ord1`, `q0`.`id` AS `_ord2`, ROW_NUMBER() OVER (PARTITION BY `q0`.`authorId`, `q0`.`published` ORDER BY (`q1`.`name` IS NULL) ASC, `q1`.`name` ASC, `q0`.`views` DESC, `q0`.`id` ASC) AS `_rn` FROM `post` AS `q0` LEFT JOIN `author` AS `q1` ON `q0`.`authorId` = `q1`.`id`) AS `_distinct_subquery` WHERE `_rn` = 1 ORDER BY (`_ord0` IS NULL) DESC, `_ord0` DESC, `_ord1` ASC, `_ord2` DESC LIMIT 2"
+      "SELECT `id` FROM (SELECT `q0`.`id`, `q1`.`name` AS `_ord0`, `q0`.`views` AS `_ord1`, `q0`.`id` AS `_ord2`, ROW_NUMBER() OVER (PARTITION BY `q0`.`authorId`, `q0`.`published` ORDER BY (`q1`.`name` IS NULL) ASC, `q1`.`name` ASC, `q0`.`views` DESC, `q0`.`id` DESC) AS `_rn` FROM `post` AS `q0` LEFT JOIN `author` AS `q1` ON `q0`.`authorId` = `q1`.`id`) AS `_distinct_subquery` WHERE `_rn` = 1 ORDER BY (`_ord0` IS NULL) DESC, `_ord0` DESC, `_ord1` ASC, `_ord2` ASC LIMIT 2"
     );
   });
 
@@ -76,7 +76,7 @@ describe("distinct is emulated with one window", () => {
       },
     });
     expect(statement.toStatement("?")).toBe(
-      'SELECT "q0"."id" AS "id", (SELECT json_group_array(json_array("q2"."id")) FROM (SELECT "id" FROM (SELECT "q1"."id" AS "id", "q1"."views" AS "_ord0", "q1"."id" AS "_ord1", ROW_NUMBER() OVER (PARTITION BY "q1"."published" ORDER BY "q1"."views" DESC, "q1"."id" ASC) AS "_rn" FROM "post" AS "q1" WHERE "q0"."id" = "q1"."authorId") AS "_distinct_subquery" WHERE "_rn" = 1 ORDER BY "_ord0" DESC, "_ord1" ASC LIMIT ?) AS "q2") AS "posts" FROM "author" AS "q0" ORDER BY "q0"."id" ASC'
+      'SELECT "q0"."id" AS "id", (SELECT json_group_array(json_array("q2"."id")) FROM (SELECT "id" FROM (SELECT "q1"."id" AS "id", "q1"."views" AS "_ord0", "q1"."id" AS "_ord1", ROW_NUMBER() OVER (PARTITION BY "q1"."published" ORDER BY "q1"."views" DESC, "q1"."id" DESC) AS "_rn" FROM "post" AS "q1" WHERE "q0"."id" = "q1"."authorId") AS "_distinct_subquery" WHERE "_rn" = 1 ORDER BY "_ord0" DESC, "_ord1" DESC LIMIT ?) AS "q2") AS "posts" FROM "author" AS "q0" ORDER BY "q0"."id" ASC'
     );
     expect(statement.values).toEqual([1]);
   });

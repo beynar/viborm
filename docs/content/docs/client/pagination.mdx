@@ -74,9 +74,12 @@ const page2 = await client.user.findMany({
 ### Cursor queries are deterministic
 
 - Your `orderBy` keys apply in the order you declare them, and VibORM appends
-  the primary key as a final ascending tie-breaker — so every cursor query has
-  one deterministic order, and tied or null values never cause duplicated or
-  skipped records between pages.
+  the primary key as a final tie-breaker in the direction of your last `orderBy`
+  term (ascending when no `orderBy` is given) — so every cursor query has one
+  deterministic total order, tied or null values never cause duplicated or
+  skipped records between pages, and descending reads like
+  `orderBy: { createdAt: "desc" }` stay aligned with a single `(createdAt, id)`
+  index instead of forcing a sort.
 - A bare ascending order places `null` last; a bare descending order places
   `null` first. Use `{ sort, nulls }` to choose explicitly.
 - A cursor that doesn't match an existing row returns an empty page.
