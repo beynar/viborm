@@ -106,11 +106,12 @@ and says so.
 - **A partial unique index** is a computed field. Its predicate may hold comparisons, `IN`,
   `IS [NOT] NULL`, `AND`, `OR` and `NOT` over columns and values; anything else is refused by name.
 - **A page in an order** walks an index on its first field, as on SQL. When a single-column
-  index covers that field and the completed order is uniform descending with a single
+  non-unique index covers that field and the completed order is uniform descending with a single
   non-decimal key (such as `orderBy: { rank: "desc" }`), SurrealDB walks that index backward
   directly. When the completed order mixes directions, adds extra sort columns, or relies on a
-  compound index, a descending page first reads, in the same statement, that field's value at
-  the page's last row to bound the sort. Without an index on that field the page sorts every row.
+  unique, foreign-key, or compound index, a descending page first reads, in the same statement,
+  that field's value at the page's last row to bound the sort. Without an index on that field
+  the page sorts every row.
 - **An `include` with a `take`** walks an index in its order only under a root page of at most 20 rows
   (or a `findUnique`), whose children are then read one row at a time, in the same statement, and only
   if the filters on both hold no subquery. Otherwise each row reads all its children and sorts them, as

@@ -15,8 +15,8 @@ Versioning.
   order and limited writes ascending). Only tied rows in descending reads change
   relative order; descending reads such as `orderBy: { createdAt: "desc" }, take: 20`
   now walk a single `(createdAt, id)` index backward without a filesort / temp
-  B-tree / `Sort` node (and on SurrealDB, walk a single-column `(createdAt)`
-  index backward directly without a cutoff pre-query). Applications relying on a
+  B-tree / `Sort` node (and on SurrealDB, walk a single-column non-unique
+  `(createdAt)` index backward directly without a cutoff pre-query). Applications relying on a
   raw mixed-direction index such as `(createdAt DESC, id ASC)` can either
   switch to a uniform `(createdAt, id)` index or pass
   `orderBy: [{ createdAt: "desc" }, { id: "asc" }]` explicitly.

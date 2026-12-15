@@ -1104,19 +1104,26 @@ export class SurrealReadBackend implements ReadBackend {
   /** Whether an index holds the field: one declared, or a foreign key's. */
   #indexed(model: AnyModel, field: string, alone = false): boolean {
     const { indexes, relations } = model["~"].state;
-    const match = (fields?: readonly string[]) =>
-      fields !== undefined &&
-      (alone
-        ? fields.length === 1 && fields[0] === field
-        : fields.includes(field));
+    if (alone)
+      return indexes.some(
+        ({ fields, options }) =>
+          !(options.unique || options.where) &&
+          (!options.type || options.type === "btree") &&
+          fields.length === 1 &&
+          fields[0] === field
+      );
     return (
-      indexes.some((index) => match(index.fields as readonly string[])) ||
+      indexes.some((index) =>
+        (index.fields as readonly string[]).includes(field)
+      ) ||
       Object.values(
         relations as Record<
           string,
           { "~": { state: { foreignKey?: { fields: readonly string[] } } } }
         >
-      ).some((relation) => match(relation["~"].state.foreignKey?.fields))
+      ).some((relation) =>
+        relation["~"].state.foreignKey?.fields.includes(field)
+      )
     );
   }
 

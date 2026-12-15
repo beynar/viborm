@@ -4,15 +4,35 @@ import { defaults, extension } from "@extensions";
 import { s } from "@schema";
 import { describe, expect, it } from "vitest";
 
+const owner = s.model({
+  id: s.int().id(),
+  profile: s.toOne(() => post),
+  posts: s.toMany(() => post).name("authorPosts"),
+});
+
 const post = s
   .model({
     id: s.int().id(),
     group: s.string(),
     title: s.string(),
+    slug: s.string(),
+    ownerId: s.int(),
+    authorId: s.int(),
     createdAt: s.dateTime(),
+    owner: s
+      .toOne(() => owner)
+      .fields("ownerId")
+      .references("id"),
+    author: s
+      .toOne(() => owner)
+      .name("authorPosts")
+      .fields("authorId")
+      .references("id"),
   })
   .index(["createdAt"])
-  .index(["group", "createdAt"]);
+  .index(["slug"], { unique: true })
+  .index(["group", "createdAt"])
+  .index(["authorId", "createdAt"]);
 
 function scriptedSurreal() {
   const sent: string[] = [];
@@ -29,7 +49,7 @@ function scriptedSurreal() {
     }),
   };
   const driver = new SurrealDriver({ client: sdk as never });
-  return { db: createClient({ schema: { post }, driver }), sent };
+  return { db: createClient({ schema: { owner, post }, driver }), sent };
 }
 
 const DESC_TIE_RE = /ORDER BY\s+`?createdAt`?\s+DESC,\s+`?id`?\s+DESC/i;
@@ -102,6 +122,34 @@ describe("SurrealDB implicit PK tie-break direction", () => {
       skip: 3,
     });
     expect(sent[2]).toContain("LIMIT 1 START 4");
+
+    // Single-column UNIQUE index keeps the cutoff (SurrealDB 4.0.0 does not
+    // walk a UNIQUE index directly for `slug DESC, id DESC`).
+    await db.post.findMany({
+      select: { id: true },
+      orderBy: { slug: "desc" },
+      take: 2,
+      skip: 3,
+    });
+    expect(sent[3]).toContain("LIMIT 1 START 4");
+
+    // 1:1 FK (unique index only) keeps the cutoff.
+    await db.post.findMany({
+      select: { id: true },
+      orderBy: { ownerId: "desc" },
+      take: 2,
+      skip: 3,
+    });
+    expect(sent[4]).toContain("LIMIT 1 START 4");
+
+    // FK covered by a compound index (authorId, createdAt) keeps the cutoff.
+    await db.post.findMany({
+      select: { id: true },
+      orderBy: { authorId: "desc" },
+      take: 2,
+      skip: 3,
+    });
+    expect(sent[5]).toContain("LIMIT 1 START 4");
   });
 
   it("skips the table-wide descending cutoff on direct primary-key lookups", async () => {

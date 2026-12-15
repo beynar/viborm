@@ -1556,8 +1556,32 @@ describe.skipIf(!surrealUrl)("a page's reach", () => {
       statements.push(args[1] as string);
       return execute.apply(this, args);
     };
+    const owner = s.model({
+      id: s.string().id(),
+      badge: s.toOne(() => boundTarget),
+      targets: s.toMany(() => boundTarget).name("ownerTargets"),
+    });
+    const boundTarget = s
+      .model({
+        id: s.string().id(),
+        code: s.string(),
+        ownerId: s.string(),
+        authorId: s.string(),
+        rank: s.int(),
+        owner: s
+          .toOne(() => owner)
+          .fields("ownerId")
+          .references("id"),
+        author: s
+          .toOne(() => owner)
+          .name("ownerTargets")
+          .fields("authorId")
+          .references("id"),
+      })
+      .index(["code"], { unique: true })
+      .index(["authorId", "rank"]);
     const db: any = createClient({
-      schema: { entry, empty, shelf, volume },
+      schema: { entry, empty, shelf, volume, owner, boundTarget },
       driver: driver as never,
     });
     try {
@@ -1572,6 +1596,24 @@ describe.skipIf(!surrealUrl)("a page's reach", () => {
       expect(statements.at(-1)).toContain("LIMIT 1 START 4");
       await db.entry.findMany({
         orderBy: { bookId: "desc" },
+        take: 2,
+        skip: 3,
+      });
+      expect(statements.at(-1)).toContain("LIMIT 1 START 4");
+      await db.boundTarget.findMany({
+        orderBy: { code: "desc" },
+        take: 2,
+        skip: 3,
+      });
+      expect(statements.at(-1)).toContain("LIMIT 1 START 4");
+      await db.boundTarget.findMany({
+        orderBy: { ownerId: "desc" },
+        take: 2,
+        skip: 3,
+      });
+      expect(statements.at(-1)).toContain("LIMIT 1 START 4");
+      await db.boundTarget.findMany({
+        orderBy: { authorId: "desc" },
         take: 2,
         skip: 3,
       });
