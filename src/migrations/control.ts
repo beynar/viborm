@@ -626,15 +626,35 @@ export function markerFromPath(
 export function ledgerEvent({
   open = false,
   failure = null,
+  operationId = null,
+  dispatchId = null,
+  effectState = "none",
   ...fields
 }: Omit<
   LedgerEventV1,
-  "format" | "eventId" | "toolVersion" | "startedAt" | "finishedAt" | "failure"
-> & { failure?: string | null; open?: boolean }): LedgerEventV1 {
+  | "format"
+  | "eventId"
+  | "toolVersion"
+  | "startedAt"
+  | "finishedAt"
+  | "failure"
+  | "operationId"
+  | "dispatchId"
+  | "effectState"
+> & {
+  failure?: string | null;
+  operationId?: string | null;
+  dispatchId?: Sha256 | null;
+  effectState?: LedgerEventV1["effectState"];
+  open?: boolean;
+}): LedgerEventV1 {
   const startedAt = new Date().toISOString();
   const event = {
     format: "1" as const,
     ...fields,
+    operationId,
+    dispatchId,
+    effectState,
     startedAt,
     finishedAt: open ? null : startedAt,
     toolVersion: "v1",
@@ -660,9 +680,6 @@ export function attemptIdFor(seed: AttemptSeed): Sha256 {
     ...seed,
     attemptId: "0".repeat(64),
     kind: "started",
-    operationId: null,
-    dispatchId: null,
-    effectState: "none",
     open: true,
   }).eventId;
 }

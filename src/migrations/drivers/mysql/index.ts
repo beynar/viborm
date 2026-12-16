@@ -569,15 +569,7 @@ export class MySQLMigrationDriver
     return value == null ? "NULL" : mysqlStringLiteral(String(value));
   }
 
-  override escapeIdentifier(name: string): string {
-    if (name == null) {
-      throw new MigrationError(
-        "Cannot escape null or undefined identifier",
-        VibORMErrorCode.INVALID_INPUT
-      );
-    }
-    return `\`${String(name).replace(/`/g, "``")}\``;
-  }
+  protected override readonly identifierQuote = "`";
 
   /**
    * THE table-position renderer (§5.1).
@@ -868,41 +860,13 @@ export class MySQLMigrationDriver
       parts.push(isGeoPoint ? MYSQL_POINT_BASE_TYPE : column.type);
     }
 
-    if (column.generated) {
-      if (!column.generated.expression) {
-        throw new MigrationError(
-          `Generated column "${column.name}" has no SQL expression to emit.`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE,
-          { meta: { column: column.name } }
-        );
-      }
-      parts.push(
-        `GENERATED ALWAYS AS (${column.generated.expression}) ${column.generated.stored ? "STORED" : "VIRTUAL"}`
-      );
-    }
-
-    // NOT NULL constraint
-    if (!column.nullable) {
-      parts.push("NOT NULL");
-    }
-
     // MySQL's grammar places the SRID attribute after nullability:
     // `POINT NOT NULL SRID 4326`, not `POINT SRID 4326 NOT NULL`.
-    if (isGeoPoint) {
-      parts.push(MYSQL_POINT_SRID_ATTRIBUTE);
-    }
-
-    // DEFAULT clause (an auto-increment or generated column has no default to spell).
-    // `finalizeMySQLColumn` already spelled a default whose storage class
-    // refuses a literal as MySQL's expression default, so every default that
-    // reaches here is one MySQL can take.
-    if (
-      column.default !== undefined &&
-      !column.autoIncrement &&
-      !column.generated
-    ) {
-      parts.push(`DEFAULT ${column.default}`);
-    }
+    this.appendColumnConstraints(
+      parts,
+      column,
+      isGeoPoint ? MYSQL_POINT_SRID_ATTRIBUTE : undefined
+    );
 
     const comment = column.generated
       ? formatGeneratedColumnMarker(column.generated)
@@ -1436,10 +1400,6 @@ export class MySQLMigrationDriver
     clause: string
   ): string {
     return `ALTER TABLE ${this.tableRef(tableName, context.destination)} ${clause}`;
-  }
-
-  private cols(cols: readonly string[]): string {
-    return cols.map((c) => this.escapeIdentifier(c)).join(", ");
   }
 
   private decimalConversionBracket(

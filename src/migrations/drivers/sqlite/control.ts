@@ -3,14 +3,13 @@
  */
 
 import type { AnyDriver } from "../../../drivers/driver";
-import { qualifiedName } from "../../catalog-runtime";
+import { qualifiedName, SQLITE_TABLE_EXISTS_SQL } from "../../catalog-runtime";
 import {
   CONTROL_TABLES,
   type ControlDialect,
-  invalidControlState,
+  probeControlTablePresent,
   sqlControlDefinition,
 } from "../../control-types";
-import { readFlag } from "../../v1-parse-shared";
 import { assertSqlControlAuthentic } from "../sql-control";
 
 function sqliteDefinitionBody(sql: string): string {
@@ -31,19 +30,8 @@ export function isSqliteStateControlDefinition(
   );
 }
 
-async function sqliteTablePresent(
-  producer: AnyDriver,
-  tableName: string
-): Promise<boolean> {
-  const result = await producer._executeRaw<Record<string, unknown>>(
-    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
-    [tableName]
-  );
-  if (result.rows.length !== 1) {
-    throw invalidControlState("Control catalog probe must return 1 row");
-  }
-  return readFlag(Object.values(result.rows[0]!)[0]) === true;
-}
+const sqliteTablePresent = (producer: AnyDriver, tableName: string) =>
+  probeControlTablePresent(producer, SQLITE_TABLE_EXISTS_SQL, [tableName]);
 
 export const sqliteControlDialect: ControlDialect = {
   placeholder: () => "?",

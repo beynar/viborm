@@ -1,5 +1,29 @@
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 import { MigrationError, VibORMErrorCode } from "../../errors";
+import { readStoredDecimalDescriptor } from "../decimal";
+
+export function requireCatalogDecimalDomain(
+  dialect: "pg" | "mysql",
+  table: string,
+  column: string,
+  precision: unknown,
+  scale: unknown
+): DecimalDescriptor {
+  const descriptor = readStoredDecimalDescriptor(precision, scale, dialect);
+  if (descriptor !== undefined) return descriptor;
+  const message =
+    dialect === "mysql"
+      ? `MySQL "${table}"."${column}" DECIMAL(${String(precision)},${String(scale)}) is outside VibORM's fixed-decimal domain.`
+      : `Column "${table}"."${column}" has NUMERIC(${String(precision)},${String(scale)}) outside VibORM's fixed-decimal domain.`;
+  throw new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_STATE, {
+    meta: {
+      dialect: dialect === "pg" ? "postgresql" : "mysql",
+      table,
+      column,
+      type: "invalid-catalog-decimal-domain",
+    },
+  });
+}
 
 export interface ScalarTypeContext {
   type: string;

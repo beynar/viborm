@@ -26,6 +26,7 @@ import {
   when,
 } from "../extensions/rule-words";
 import type { ArgTest, VibORMConfig } from "../index";
+import { isPlainRecord } from "../schema/relation/terminal";
 import { type ActorContract, actorContract, refuse } from "./actor";
 import { FALSE, type PolicyModel, type Rule, type Where } from "./rules";
 
@@ -213,14 +214,8 @@ const QUANTIFIERS = new Set(["is", "isNot", "some", "every", "none"]);
  * symbol: read as a record it would be `{}`, true everywhere, so an object
  * with a symbol key is a value.
  */
-export const isRecord = (value: unknown): value is Record<string, unknown> => {
-  if (typeof value !== "object" || value === null) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return (
-    (prototype === Object.prototype || prototype === null) &&
-    Object.getOwnPropertySymbols(value).length === 0
-  );
-};
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  isPlainRecord(value) && Object.getOwnPropertySymbols(value).length === 0;
 const isActorField = (value: unknown): value is { actor: string } =>
   isRecord(value) &&
   typeof value.actor === "string" &&
@@ -526,22 +521,6 @@ export function policyCompiler(
     if (typeof value === "string") return `s${JSON.stringify(value)}`;
     if (typeof value === "bigint") return `b${value}`;
     if (value == null || typeof value === "boolean") return `p${value}`;
-    // A date is read at each comparison; an invalid one equals only itself.
-    if (typeof value === "object") {
-      try {
-        const proto = Object.getPrototypeOf(value);
-        if (
-          proto !== Object.prototype &&
-          proto !== null &&
-          !Array.isArray(value)
-        ) {
-          const ms = Date.prototype.getTime.call(value);
-          if (!Number.isNaN(ms)) return `d${ms}`;
-        }
-      } catch {
-        // Not a Date; fall through to structural or opaque handling.
-      }
-    }
     if (typeof value !== "object") {
       let key = opaque.get(value);
       if (key === undefined) opaque.set(value, (key = `o${next++}`));
@@ -561,7 +540,17 @@ export function policyCompiler(
             .join(",")}}`;
       key = shapes.get(shape);
       if (key === undefined) shapes.set(shape, (key = `#${next++}`));
-    } else key = `o${next++}`;
+    } else {
+      // A valid date is read at each comparison (never cached in `known`);
+      // an invalid date or any other opaque object equals only itself.
+      try {
+        const ms = Date.prototype.getTime.call(value);
+        if (!Number.isNaN(ms)) return `d${ms}`;
+      } catch {
+        // Not a Date; fall through to opaque handling.
+      }
+      key = `o${next++}`;
+    }
     known.set(value, key);
     return key;
   };

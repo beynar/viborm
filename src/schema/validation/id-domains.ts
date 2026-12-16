@@ -42,7 +42,7 @@ import {
   NATIVE_DIALECTS,
   type NativeTypeDeclaration,
   nativeTypeFor,
-} from "../scalars/native-types";
+} from "../scalars/native-types-core";
 import {
   describeIdNativeTypes,
   idDomainOfState,

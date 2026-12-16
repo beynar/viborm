@@ -10,6 +10,13 @@ import type { BatchReferenceSqlAdapter } from "../adapter-core-types";
 export const BATCH_REFS_TABLE = "__viborm_batch_refs";
 
 interface OnConflictBatchRefsConfig {
+  temporaryObjects?: boolean;
+  lastInsertId?: () => Sql;
+  /** The dialect's data-modifying CTE around an INSERT, storing its RETURNING. */
+  storeReturning?: BatchReferenceSqlAdapter["storeReturning"];
+}
+
+interface BatchRefsConfig {
   table: Sql;
   batchIdColumn: Sql;
   keyColumn: Sql;
@@ -17,22 +24,37 @@ interface OnConflictBatchRefsConfig {
   createTable: Sql;
   castValue: (valueSql: Sql) => Sql;
   lastInsertId?: () => Sql;
-  /** The dialect's data-modifying CTE around an INSERT, storing its RETURNING. */
   storeReturning?: BatchReferenceSqlAdapter["storeReturning"];
 }
 
-interface MySqlBatchRefsConfig extends OnConflictBatchRefsConfig {
+interface MySqlBatchRefsConfig extends BatchRefsConfig {
   duplicateValue: Sql;
 }
 
 export function createOnConflictBatchRefs(
   config: OnConflictBatchRefsConfig
 ): BatchReferenceSqlAdapter {
+  const table = sql.raw(`"${BATCH_REFS_TABLE}"`);
+  const create =
+    config.temporaryObjects === false ? "CREATE TABLE" : "CREATE TEMP TABLE";
+  const batchIdColumn = sql.raw('"batch_id"');
+  const keyColumn = sql.raw('"ref_key"');
+  const valueColumn = sql.raw('"ref_value"');
+  const castValue = (valueSql: Sql) => sql`CAST((${valueSql}) AS TEXT)`;
   return createBatchRefs({
-    ...config,
+    table,
+    batchIdColumn,
+    keyColumn,
+    valueColumn,
+    createTable: sql.raw(
+      `${create} IF NOT EXISTS "${BATCH_REFS_TABLE}" ("batch_id" TEXT NOT NULL, "ref_key" TEXT NOT NULL, "ref_value" TEXT, PRIMARY KEY ("batch_id", "ref_key"))`
+    ),
+    castValue,
+    lastInsertId: config.lastInsertId,
+    storeReturning: config.storeReturning,
     store: (batchId, key, valueSql) => {
-      const value = config.castValue(valueSql);
-      return sql`INSERT INTO ${config.table} (${config.batchIdColumn}, ${config.keyColumn}, ${config.valueColumn}) VALUES (${batchId}, ${key}, ${value}) ${sql.raw`ON CONFLICT`} (${config.batchIdColumn}, ${config.keyColumn}) DO UPDATE SET ${config.valueColumn} = EXCLUDED.${config.valueColumn}`;
+      const value = castValue(valueSql);
+      return sql`INSERT INTO ${table} (${batchIdColumn}, ${keyColumn}, ${valueColumn}) VALUES (${batchId}, ${key}, ${value}) ${sql.raw`ON CONFLICT`} (${batchIdColumn}, ${keyColumn}) DO UPDATE SET ${valueColumn} = EXCLUDED.${valueColumn}`;
     },
   });
 }
@@ -50,7 +72,7 @@ export function createMySqlBatchRefs(
 }
 
 function createBatchRefs(
-  config: OnConflictBatchRefsConfig & {
+  config: BatchRefsConfig & {
     store: (batchId: string, key: string, valueSql: Sql) => Sql;
   }
 ): BatchReferenceSqlAdapter {

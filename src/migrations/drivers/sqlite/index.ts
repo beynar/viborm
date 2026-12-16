@@ -589,26 +589,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
 
     const parts: string[] = [this.escapeIdentifier(column.name), column.type];
 
-    if (column.generated) {
-      if (!column.generated.expression) {
-        throw new MigrationError(
-          `Generated column "${column.name}" has no SQL expression to emit.`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE,
-          { meta: { column: column.name } }
-        );
-      }
-      parts.push(
-        `GENERATED ALWAYS AS (${column.generated.expression}) ${column.generated.stored ? "STORED" : "VIRTUAL"}`
-      );
-    }
-
-    if (!column.nullable) {
-      parts.push("NOT NULL");
-    }
-
-    if (column.default !== undefined && !column.generated) {
-      parts.push(`DEFAULT ${column.default}`);
-    }
+    this.appendColumnConstraints(parts, column);
 
     if (column.generated) {
       parts.push(`/* ${formatGeneratedColumnMarker(column.generated)} */`);
@@ -779,12 +760,13 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     // 4. Drop existing FTS5 virtual tables (DROP TABLE drops triggers, not virtual tables)
     for (const idx of currentTable.indexes) {
       if (idx.type === "fulltext") {
-        const dropped = this.generateDropIndex(
-          { type: "dropIndex", tableName, indexName: idx.name },
-          context
+        this.pushStatements(
+          statements,
+          this.generateDropIndex(
+            { type: "dropIndex", tableName, indexName: idx.name },
+            context
+          )
         );
-        if (typeof dropped === "string") statements.push(dropped);
-        else statements.push(...dropped);
       }
     }
 
@@ -798,12 +780,13 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
 
     // 6. Recreate indexes (they were dropped with the old table)
     for (const idx of newTable.indexes) {
-      const created = this.generateCreateIndex(
-        { type: "createIndex", tableName, index: idx },
-        context
+      this.pushStatements(
+        statements,
+        this.generateCreateIndex(
+          { type: "createIndex", tableName, index: idx },
+          context
+        )
       );
-      if (typeof created === "string") statements.push(created);
-      else statements.push(...created);
     }
 
     // 7. Re-enable foreign keys
@@ -1120,10 +1103,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
         );
 
       if (!isSingleIntegerPK) {
-        const pkCols = table.primaryKey.columns
-          .map((c) => this.escapeIdentifier(c))
-          .join(", ");
-        parts.push(`PRIMARY KEY (${pkCols})`);
+        parts.push(`PRIMARY KEY (${this.cols(table.primaryKey.columns)})`);
       }
     }
 
@@ -1131,7 +1111,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     // `sqlite_autoindex_<table>_<n>` for a name, which a recreation must not
     // carry into the new table: it is written unnamed, as SQLite reports it.
     for (const uq of table.uniqueConstraints) {
-      const uqCols = uq.columns.map((c) => this.escapeIdentifier(c)).join(", ");
+      const uqCols = this.cols(uq.columns);
       parts.push(
         uq.name.startsWith(SQLITE_AUTOINDEX_PREFIX)
           ? `UNIQUE (${uqCols})`
@@ -1141,14 +1121,9 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
 
     // Foreign keys
     for (const fk of table.foreignKeys) {
-      const fkCols = fk.columns.map((c) => this.escapeIdentifier(c)).join(", ");
-      const refCols = fk.referencedColumns
-        .map((c) => this.escapeIdentifier(c))
-        .join(", ");
-
       let fkDef = `CONSTRAINT ${this.escapeIdentifier(fk.name)} `;
-      fkDef += `FOREIGN KEY (${fkCols}) `;
-      fkDef += `REFERENCES ${this.escapeIdentifier(fk.referencedTable)} (${refCols})`;
+      fkDef += `FOREIGN KEY (${this.cols(fk.columns)}) `;
+      fkDef += `REFERENCES ${this.escapeIdentifier(fk.referencedTable)} (${this.cols(fk.referencedColumns)})`;
 
       if (fk.onDelete && fk.onDelete !== "noAction") {
         fkDef += ` ON DELETE ${this.formatReferentialAction(fk.onDelete)}`;
@@ -1252,8 +1227,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
         },
         context
       );
-      if (typeof created === "string") statements.push(created);
-      else statements.push(...created);
+      this.pushStatements(statements, created);
     }
 
     return statements;
@@ -1582,7 +1556,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     this.validateIndexType(index.type, index.name);
 
     const unique = index.unique ? "UNIQUE " : "";
-    const cols = index.columns.map((c) => this.escapeIdentifier(c)).join(", ");
+    const cols = this.cols(index.columns);
     // SQLite has supported partial indexes since 3.8.0. Dropping the predicate
     // silently would build a different index from the declared one, and the
     // differ would re-create it on every push forever, because introspection
@@ -1827,15 +1801,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
       return `-- SQLite: no dependent columns for enum "${enumName}"`;
     }
 
-    const byTable = new Map<string, Set<string>>();
-    for (const dep of dependentColumns) {
-      let cols = byTable.get(dep.tableName);
-      if (!cols) {
-        cols = new Set();
-        byTable.set(dep.tableName, cols);
-      }
-      cols.add(dep.columnName);
-    }
+    const byTable = groupDependentColumns(dependentColumns);
 
     const statements: string[] = [];
 
@@ -1889,15 +1855,7 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
 
     // Apply mappings in the reconstruction SELECT. A replacement belongs to
     // the destination CHECK, including a value introduced in this change.
-    const byTable = new Map<string, Set<string>>();
-    for (const dep of dependentColumns) {
-      let cols = byTable.get(dep.tableName);
-      if (!cols) {
-        cols = new Set();
-        byTable.set(dep.tableName, cols);
-      }
-      cols.add(dep.columnName);
-    }
+    const byTable = groupDependentColumns(dependentColumns);
 
     for (const [tableName, columnNames] of byTable) {
       const currentTable = this.getCurrentTable(tableName, context);
@@ -2004,6 +1962,24 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     // SQLite doesn't support enums
     return null;
   }
+}
+
+function groupDependentColumns(
+  dependentColumns: readonly {
+    readonly tableName: string;
+    readonly columnName: string;
+  }[]
+): Map<string, Set<string>> {
+  const byTable = new Map<string, Set<string>>();
+  for (const dep of dependentColumns) {
+    let cols = byTable.get(dep.tableName);
+    if (!cols) {
+      cols = new Set();
+      byTable.set(dep.tableName, cols);
+    }
+    cols.add(dep.columnName);
+  }
+  return byTable;
 }
 
 // Export singleton instance

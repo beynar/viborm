@@ -15,7 +15,7 @@ import {
   type UpdateState,
   untypedListScalarChain,
 } from "../common";
-import { admitNativeType } from "../native-catalog";
+import { admitNativeType } from "../native-admission";
 import type {
   ExactNativeTypeMap,
   NativeDialect,

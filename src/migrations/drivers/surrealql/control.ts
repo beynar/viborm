@@ -9,10 +9,10 @@ import {
   type ControlDialect,
   type ControlTable,
   invalidControlState,
+  probeControlTablePresent,
   unauthControlMessage,
   unreadableControl,
 } from "../../control-types";
-import { readFlag } from "../../v1-parse-shared";
 import type { BoundMigrationDriver } from "..";
 
 function surrealControlDefinition(
@@ -40,19 +40,12 @@ function surrealControlDefinition(
   ].join(" ");
 }
 
-async function surrealTablePresent(
-  producer: AnyDriver,
-  tableName: string
-): Promise<boolean> {
-  const result = await producer._executeRaw<Record<string, unknown>>(
+const surrealTablePresent = (producer: AnyDriver, tableName: string) =>
+  probeControlTablePresent(
+    producer,
     "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.name CONTAINS $p1 }]",
     [tableName]
   );
-  if (result.rows.length !== 1) {
-    throw invalidControlState("Control catalog probe must return 1 row");
-  }
-  return readFlag(Object.values(result.rows[0]!)[0]) === true;
-}
 
 export const surrealControlDialect: ControlDialect = {
   placeholder: (index) => `$p${index}`,

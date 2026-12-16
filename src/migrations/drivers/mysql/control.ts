@@ -3,32 +3,30 @@
  */
 
 import type { AnyDriver } from "../../../drivers/driver";
-import { boundCatalogNamespace, qualifiedName } from "../../catalog-runtime";
+import {
+  boundCatalogNamespace,
+  MYSQL_TABLE_EXISTS_SQL,
+  qualifiedName,
+} from "../../catalog-runtime";
 import {
   CONTROL_TABLES,
   type ControlDialect,
-  invalidControlState,
   normalizeSingletonCheck,
+  probeControlTablePresent,
   sqlControlDefinition,
 } from "../../control-types";
-import { readFlag } from "../../v1-parse-shared";
 import type { BoundMigrationDriver } from "..";
 import { assertSqlControlAuthentic } from "../sql-control";
 
-async function mysqlTablePresent(
+const mysqlTablePresent = (
   producer: AnyDriver,
   driver: BoundMigrationDriver,
   tableName: string
-): Promise<boolean> {
-  const result = await producer._executeRaw<Record<string, unknown>>(
-    "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = ?)",
-    [boundCatalogNamespace(driver), tableName]
-  );
-  if (result.rows.length !== 1) {
-    throw invalidControlState("Control catalog probe must return 1 row");
-  }
-  return readFlag(Object.values(result.rows[0]!)[0]) === true;
-}
+) =>
+  probeControlTablePresent(producer, MYSQL_TABLE_EXISTS_SQL, [
+    boundCatalogNamespace(driver),
+    tableName,
+  ]);
 
 export const mysqlControlDialect: ControlDialect = {
   placeholder: () => "?",

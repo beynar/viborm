@@ -45,6 +45,8 @@
  * `CREATE INDEX`, so this widens nothing.
  */
 
+import { PG_CLASS_NS } from "../../catalog-runtime";
+
 const SCRATCH_VIEW_PREFIX = "viborm_index_predicate_";
 const TRAILING_SEMICOLON = /;\s*$/;
 const UUID_DASHES = /-/g;
@@ -119,7 +121,7 @@ export async function canonicalizeIndexPredicates(
         (position, index) =>
           `CREATE VIEW ${views[index]} AS ${queries[position]}`
       ),
-      `SELECT c.relname AS name, pg_catalog.pg_get_viewdef(c.oid) AS definition FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${quoteLiteral(namespace)} AND c.relname IN (${names.map(quoteLiteral).join(", ")})`,
+      `SELECT c.relname AS name, pg_catalog.pg_get_viewdef(c.oid) AS definition FROM ${PG_CLASS_NS} WHERE n.nspname = ${quoteLiteral(namespace)} AND c.relname IN (${names.map(quoteLiteral).join(", ")})`,
       `DROP VIEW ${views.join(", ")}`,
     ]);
     const answers = new Map(

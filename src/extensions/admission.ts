@@ -17,10 +17,12 @@ import type {
 import type { Input } from "@query-engine/raptor3/shared/schema";
 import { memo } from "@query-engine/raptor3/shared/schema";
 import type { ModelState } from "@schema/model";
+import { isPlainRecord } from "@schema/relation/terminal";
 import { createSchemaRegistry } from "@validation/builder";
 import { validateSchema } from "@validation/primitives/helpers";
 import {
   type AdmittedFilters,
+  admitNodes,
   admittingDomainPredicate,
   type FilterWord,
 } from "@validation/primitives/parameter";
@@ -228,14 +230,93 @@ export interface Admission {
   reads?: CallReads;
 }
 
+/** Own data property descriptor (rejecting accessors and missing keys). */
+const dataDesc = (obj: object, key: PropertyKey) => {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc && desc.get === undefined ? desc : undefined;
+};
+
+/**
+ * Admit a simple scalar-only predicate directly without materializing the
+ * model's full `where` schema, producing the exact normalized `Input` shape
+ * (`{ field: { equals } }`, `{ field: { not: { equals: null } } }`, `AND`,
+ * `when`/`unless`). Returns `undefined` for any other shape so standard schema
+ * validation owns all remaining cases and refusals.
+ */
+function admitFast(
+  scalars: ModelState["scalars"],
+  root: unknown,
+  at: Admitting,
+  vals: object[],
+  conds: object[]
+): unknown {
+  const walk = (node: unknown): unknown => {
+    if (node instanceof PredicateWord) {
+      const { kind } = node;
+      if (kind !== "when" && kind !== "unless") return undefined;
+      const inner = walk(node.then);
+      if (inner === undefined) return undefined;
+      const word = node.filter!(at);
+      if ("message" in word) return undefined;
+      const [condition] = word.nodes;
+      conds.push(condition!);
+      return { OR: [kind === "when" ? { NOT: condition } : condition, inner] };
+    }
+    if (!isPlainRecord(node)) return undefined;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(node)) {
+      const desc = dataDesc(node, key);
+      if (!desc) return undefined;
+      const val = desc.value;
+      if (Object.hasOwn(scalars, key)) {
+        const state = scalars[key]!["~"].state;
+        const { type } = state;
+        if (state.schema !== undefined || state.array || type === "json")
+          return undefined;
+        if (val === null) {
+          if (!state.nullable) return undefined;
+          out[key] = { equals: null };
+        } else if (val instanceof PredicateWord && val.stamp !== undefined) {
+          if (type === "blob" || type === "vector" || type === "point")
+            return undefined;
+          const param = val.value!(at);
+          vals.push(param);
+          out[key] = { equals: param };
+        } else if (
+          state.nullable &&
+          isPlainRecord(val) &&
+          Object.keys(val).length === 1 &&
+          dataDesc(val, "not")?.value === null
+        ) {
+          out[key] = { not: { equals: null } };
+        } else {
+          return undefined;
+        }
+        continue;
+      }
+      if (key !== "AND" || !Array.isArray(val)) return undefined;
+      const items: unknown[] = [];
+      for (let i = 0; i < val.length; i++) {
+        const itemDesc = dataDesc(val, i);
+        const item = itemDesc && walk(itemDesc.value);
+        if (item === undefined) return undefined;
+        items.push(item);
+      }
+      out.AND = items;
+    }
+    return out;
+  };
+  return walk(root);
+}
+
 /** Whether every scalar of the schema reads its value with the engine's own schema. */
 export function nativeSchema(schema: Schema): boolean {
-  return Object.values(schema).every((model) => {
-    const state: ModelState = model["~"].state;
-    return Object.values(state.scalars).every(
-      (scalar) => scalar["~"].state.schema === undefined
-    );
-  });
+  for (const name of Object.keys(schema)) {
+    const scalars = schema[name]!["~"].state.scalars;
+    for (const field in scalars)
+      if (scalars[field]!["~"].state.schema !== undefined) return false;
+  }
+  return true;
 }
 
 /** A filter list as one `where`. */
@@ -275,26 +356,57 @@ export function admitLayer(
     references: References,
     of = ""
   ): Input => {
-    const where = registry.getModelSchemas(schema[name]!).core.where;
-    const at: Admitting = { references, schema, registry };
-    const value = (word: unknown): object | undefined =>
-      word instanceof PredicateWord ? word.value?.(at) : undefined;
-    const filter = (word: object): FilterWord | undefined =>
-      word instanceof PredicateWord ? word.filter?.(at) : undefined;
-    const result = admittingDomainPredicate(
-      { value, filter },
-      () => validateSchema(where, predicate),
-      memo(parsed, of, () => new WeakMap())
-    );
-    admitting.reads ??= at.reads;
-    // The model's where schema admitted the predicate: an Input.
-    if (!result.issues) return result.value as Input;
-    const [issue] = result.issues;
-    return refuse(
-      name,
-      place,
-      `at "${issue!.path?.map(String).join(".") || "root"}": ${issue!.message}`
-    );
+    const model = schema[name]!;
+    const seen = memo(parsed, of, () => new WeakMap());
+    let admitted: unknown;
+    if (typeof predicate === "object" && predicate !== null) {
+      let byModel = seen.get(model);
+      admitted = byModel?.get(predicate);
+      if (admitted === undefined) {
+        const probe: Admitting = { references: new Set(), schema, registry };
+        const vals: object[] = [];
+        const conds: object[] = [];
+        admitted = admitFast(
+          model["~"].state.scalars,
+          predicate,
+          probe,
+          vals,
+          conds
+        );
+        if (admitted !== undefined) {
+          if (byModel === undefined) seen.set(model, (byModel = new WeakMap()));
+          byModel.set(predicate, admitted);
+          for (const ref of probe.references) references.add(ref);
+          admitting.reads ??= probe.reads;
+          admitNodes(vals, conds);
+        }
+      }
+    }
+    if (admitted === undefined) {
+      const where = registry.getModelSchemas(model).core.where;
+      const at: Admitting = { references, schema, registry };
+      const value = (word: unknown): object | undefined =>
+        word instanceof PredicateWord ? word.value?.(at) : undefined;
+      const filter = (word: object): FilterWord | undefined =>
+        word instanceof PredicateWord ? word.filter?.(at) : undefined;
+      const result = admittingDomainPredicate(
+        { value, filter },
+        () => validateSchema(where, predicate),
+        seen
+      );
+      admitting.reads ??= at.reads;
+      if (result.issues) {
+        const [issue] = result.issues;
+        return refuse(
+          name,
+          place,
+          `at "${issue!.path?.map(String).join(".") || "root"}": ${issue!.message}`
+        );
+      }
+      admitted = result.value;
+    }
+    // The model's where schema (or the scalar fast path) admitted the predicate: an Input.
+    return admitted as Input;
   };
   const admitting: Admission = { schema, admit, refuse };
   const references: References = new Set();

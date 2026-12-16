@@ -40,6 +40,15 @@ export interface DomainMarkers {
 const values = new WeakSet<object>();
 const conditions = new WeakSet<object>();
 
+/** Register value and condition nodes admitted by the scalar fast path. */
+export const admitNodes = (
+  vals: readonly object[],
+  conds: readonly object[]
+): void => {
+  for (const node of vals) values.add(node);
+  for (const node of conds) conditions.add(node);
+};
+
 /** The admission in progress, while a domain predicate is parsed. */
 let admitting: DomainMarkers | undefined;
 

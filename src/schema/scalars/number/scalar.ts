@@ -14,7 +14,7 @@ import {
   type ScalarState,
   type UpdateState,
 } from "../common";
-import { admitNativeType } from "../native-catalog";
+import { admitNativeType } from "../native-admission";
 import type {
   ExactNativeTypeMap,
   NativeDialect,

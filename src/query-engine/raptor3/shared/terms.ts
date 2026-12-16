@@ -1,6 +1,7 @@
 import { QueryEngineError, UnsupportedOperationError } from "@errors";
 import { FIELD_REF_BRAND, isFieldRef } from "@schema/field-ref";
 import type { AnyModel } from "@schema/model";
+import { isPlainRecord } from "@schema/relation/terminal";
 import { Sql, sql } from "@sql";
 
 export const objKeys = Object.keys;
@@ -12,11 +13,7 @@ export const assign = Object.assign;
 export const isArr = Array.isArray;
 export const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null;
-export const isPlain = (v: unknown): v is Record<string, unknown> => {
-  if (!isObj(v)) return false;
-  const p = Object.getPrototypeOf(v);
-  return p === Object.prototype || p === null;
-};
+export const isPlain = isPlainRecord;
 export const pushTo = <K, V>(map: Map<K, V[]>, key: K, value: V): void => {
   const list = map.get(key);
   if (list) list.push(value);

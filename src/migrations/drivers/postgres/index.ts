@@ -47,6 +47,7 @@ import {
   autoViewBodyName,
   autoViewObjectName,
 } from "../../../schema/view/auto-names";
+import { PG_CLASS_NS } from "../../catalog-runtime";
 import type { LowLockContext } from "../../compile";
 import {
   decimalConversionConstraintName,
@@ -318,11 +319,6 @@ function pgRenderTypeToken(
   const qualified = pgQualify(driver, baseType);
   return isArray ? `${qualified}[]` : qualified;
 }
-
-const pgColList = (
-  driver: PostgresMigrationDriver,
-  columns: readonly string[]
-): string => columns.map((c) => driver.escapeIdentifier(c)).join(", ");
 
 const pgDropConstraint = (
   driver: PostgresMigrationDriver,
@@ -1020,15 +1016,11 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   /**
    * PostgreSQL integer types that support SERIAL auto-increment.
    */
-  private static readonly SERIAL_TYPE_MAP: Record<string, string> = {
+  private static readonly SERIAL_TYPE_MAP = {
     integer: "SERIAL",
-    int4: "SERIAL",
-    int: "SERIAL",
     bigint: "BIGSERIAL",
-    int8: "BIGSERIAL",
     smallint: "SMALLSERIAL",
-    int2: "SMALLSERIAL",
-  };
+  } as const;
 
   /**
    * Formats the column type for PostgreSQL.
@@ -1040,25 +1032,9 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   ): string {
     // Handle auto-increment with SERIAL types
     if (column.autoIncrement) {
-      const normalizedType = column.type.toLowerCase();
-      const serialType =
-        PostgresMigrationDriver.SERIAL_TYPE_MAP[normalizedType];
-
-      if (!serialType) {
-        throw new MigrationError(
-          `PostgreSQL SERIAL requires INTEGER/BIGINT/SMALLINT; column "${column.name}" has type "${column.type}".`,
-          VibORMErrorCode.INVALID_INPUT,
-          {
-            meta: {
-              column: column.name,
-              type: column.type,
-              autoIncrement: true,
-            },
-          }
-        );
-      }
-
-      return serialType;
+      return PostgresMigrationDriver.SERIAL_TYPE_MAP[
+        pgSequenceIntegerType(column)
+      ];
     }
 
     // A managed enum is a persistent object of this estate and is qualified
@@ -1080,13 +1056,13 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     if (table.primaryKey) {
       const pkName = `CONSTRAINT ${this.escapeIdentifier(this.generatedPrimaryKeyName(table.name, table.primaryKey.name))} `;
       columnDefs.push(
-        `${pkName}PRIMARY KEY (${pgColList(this, table.primaryKey.columns)})`
+        `${pkName}PRIMARY KEY (${this.cols(table.primaryKey.columns)})`
       );
     }
 
     for (const uq of table.uniqueConstraints) {
       columnDefs.push(
-        `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${pgColList(this, uq.columns)})`
+        `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${this.cols(uq.columns)})`
       );
     }
 
@@ -1116,12 +1092,13 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         precedingOperations: undefined,
       };
       for (const idx of table.indexes) {
-        const created = this.generateCreateIndex(
-          { type: "createIndex", tableName: table.name, index: idx },
-          tableContext
+        this.pushStatements(
+          statements,
+          this.generateCreateIndex(
+            { type: "createIndex", tableName: table.name, index: idx },
+            tableContext
+          )
         );
-        if (typeof created === "string") statements.push(created);
-        else statements.push(...created);
       }
     }
 
@@ -1274,12 +1251,13 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
             uq.columns.includes(columnName) && !handledUniques.has(uq.name)
         );
         statements.push(`ALTER TABLE ${table} DROP COLUMN ${col}`);
-        const added = this.generateAddColumn(
-          { type: "addColumn", tableName, column: to },
-          context
+        this.pushStatements(
+          statements,
+          this.generateAddColumn(
+            { type: "addColumn", tableName, column: to },
+            context
+          )
         );
-        if (typeof added === "string") statements.push(added);
-        else statements.push(...added);
         const postAlterContext: DDLContext =
           snapshotBefore !== undefined
             ? {
@@ -1309,12 +1287,13 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
           );
         }
         for (const idx of survivingIndexes) {
-          const recreated = this.generateCreateIndex(
-            { type: "createIndex", tableName, index: idx },
-            postAlterContext
+          this.pushStatements(
+            statements,
+            this.generateCreateIndex(
+              { type: "createIndex", tableName, index: idx },
+              postAlterContext
+            )
           );
-          if (typeof recreated === "string") statements.push(recreated);
-          else statements.push(...recreated);
         }
         return statements;
       }
@@ -1500,12 +1479,13 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
 
     if (recreatedGenerated) {
       for (const dep of recreatedGenerated.columns) {
-        const added = this.generateAddColumn(
-          { type: "addColumn", tableName, column: dep },
-          context
+        this.pushStatements(
+          statements,
+          this.generateAddColumn(
+            { type: "addColumn", tableName, column: dep },
+            context
+          )
         );
-        if (typeof added === "string") statements.push(added);
-        else statements.push(...added);
       }
       for (const uq of recreatedGenerated.uniques) {
         statements.push(
@@ -1516,47 +1496,50 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         );
       }
       for (const idx of recreatedGenerated.indexes) {
-        const created = this.generateCreateIndex(
-          { type: "createIndex", tableName, index: idx },
-          context
+        this.pushStatements(
+          statements,
+          this.generateCreateIndex(
+            { type: "createIndex", tableName, index: idx },
+            context
+          )
         );
-        if (typeof created === "string") statements.push(created);
-        else statements.push(...created);
       }
     }
 
-    if (enablingAutoIncrement) {
+    if (enablingAutoIncrement || makingAutoIncrementNullable) {
       const tableLiteral = this.escapeValue(table);
       const columnNameLiteral = this.escapeValue(columnName);
-      if (to.nullable) {
-        // PostgreSQL forbids nullable IDENTITY columns, so attach a
-        // collision-free sequence owned by the table's actual owner under
-        // ACCESS EXCLUSIVE lock.
-        const seqType = pgSequenceIntegerType(to);
+      const attachNullableSeq = () => {
         const seqHash = domainHash(
           HASH_DOMAIN.plan,
           new TextEncoder().encode(`${tableName}\0${columnName}`)
         ).slice(0, 16);
-        const baseSeqNameLiteral = this.escapeValue(`viborm_seq_${seqHash}`);
-        const tableNameLiteral = this.escapeValue(tableName);
-        const attach = pgSequenceAttachBody({
-          baseSeqNameLiteral,
-          tableNameLiteral,
+        return pgSequenceAttachBody({
+          baseSeqNameLiteral: this.escapeValue(`viborm_seq_${seqHash}`),
+          tableNameLiteral: this.escapeValue(tableName),
           columnNameLiteral,
-          seqType,
+          seqType: pgSequenceIntegerType(to),
         });
+      };
+      const lockAndClass = `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; SELECT `;
+      const fromTableClass = `FROM ${PG_CLASS_NS} `;
+      const whereTableOid = `WHERE c.oid = ${tableLiteral}::pg_catalog.regclass; `;
+      if (enablingAutoIncrement && to.nullable) {
+        // PostgreSQL forbids nullable IDENTITY columns, so attach a
+        // collision-free sequence owned by the table's actual owner under
+        // ACCESS EXCLUSIVE lock.
         statements.push(
           pgDollarBlock(
             "DECLARE _viborm_tbl_schema name; _viborm_tbl_owner name; _viborm_next_val bigint; _viborm_seq_name text; _viborm_seq_n integer := 0; BEGIN " +
-              `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; ` +
-              "SELECT n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO _viborm_tbl_schema, _viborm_tbl_owner " +
-              "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
-              `WHERE c.oid = ${tableLiteral}::pg_catalog.regclass; ` +
+              lockAndClass +
+              "n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO _viborm_tbl_schema, _viborm_tbl_owner " +
+              fromTableClass +
+              whereTableOid +
               `SELECT GREATEST(COALESCE(MAX(_viborm_src.${col}), 0), 0) + 1 INTO _viborm_next_val FROM ${table} AS _viborm_src; ` +
-              `${attach} END`
+              `${attachNullableSeq()} END`
           )
         );
-      } else {
+      } else if (enablingAutoIncrement) {
         // Non-null additions use native IDENTITY DDL: PostgreSQL assigns a
         // collision-free sequence owned by the table's owner (supporting
         // delegated ownership), requires no separate sequence USAGE grant for
@@ -1574,54 +1557,38 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
           `${alter} ADD GENERATED BY DEFAULT AS IDENTITY`,
           `SELECT pg_catalog.setval((${identitySeq}), ${nextSeed}, false)`
         );
+      } else {
+        // A SERIAL column only needs DROP NOT NULL (preserving its sequence and
+        // any role USAGE grants). An IDENTITY column cannot be nullable in
+        // PostgreSQL, so convert it under ACCESS EXCLUSIVE lock while preserving
+        // the counter and matching the table's owner.
+        const identitySeqFormatted = pgIdentitySequenceSubquery(
+          tableLiteral,
+          columnNameLiteral,
+          "pg_catalog.format('%I.%I', sn.nspname, s.relname)"
+        );
+        statements.push(
+          pgDollarBlock(
+            `DECLARE _viborm_id_kind "char"; _viborm_tbl_schema name; _viborm_tbl_owner name; _viborm_old_seq text; _viborm_max_val bigint; _viborm_seq_val bigint; _viborm_seq_called boolean; _viborm_next_val bigint; _viborm_seq_name text; _viborm_seq_n integer := 0; BEGIN ` +
+              lockAndClass +
+              "a.attidentity, n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO _viborm_id_kind, _viborm_tbl_schema, _viborm_tbl_owner " +
+              fromTableClass +
+              `JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = ${columnNameLiteral} AND NOT a.attisdropped ` +
+              whereTableOid +
+              `IF _viborm_id_kind IN ('a', 'd') THEN ` +
+              `_viborm_old_seq := (${identitySeqFormatted}); ` +
+              `SELECT MAX(_viborm_src.${col}) INTO _viborm_max_val FROM ${table} AS _viborm_src; ` +
+              "IF _viborm_old_seq IS NOT NULL THEN " +
+              "EXECUTE pg_catalog.format('SELECT last_value, is_called FROM %s', _viborm_old_seq) INTO _viborm_seq_val, _viborm_seq_called; " +
+              "END IF; " +
+              "_viborm_next_val := GREATEST(COALESCE(_viborm_max_val, 0) + 1, CASE WHEN _viborm_seq_val IS NULL THEN 1 WHEN _viborm_seq_called THEN _viborm_seq_val + 1 ELSE _viborm_seq_val END, 1); " +
+              `${alter} DROP IDENTITY; ` +
+              `${alter} DROP NOT NULL; ` +
+              `${attachNullableSeq()} ` +
+              `ELSE ${alter} DROP NOT NULL; END IF; END`
+          )
+        );
       }
-    } else if (makingAutoIncrementNullable) {
-      // A SERIAL column only needs DROP NOT NULL (preserving its sequence and
-      // any role USAGE grants). An IDENTITY column cannot be nullable in
-      // PostgreSQL, so convert it under ACCESS EXCLUSIVE lock while preserving
-      // the counter and matching the table's owner.
-      const seqType = pgSequenceIntegerType(to);
-      const seqHash = domainHash(
-        HASH_DOMAIN.plan,
-        new TextEncoder().encode(`${tableName}\0${columnName}`)
-      ).slice(0, 16);
-      const baseSeqNameLiteral = this.escapeValue(`viborm_seq_${seqHash}`);
-      const tableLiteral = this.escapeValue(table);
-      const tableNameLiteral = this.escapeValue(tableName);
-      const columnNameLiteral = this.escapeValue(columnName);
-      const attach = pgSequenceAttachBody({
-        baseSeqNameLiteral,
-        tableNameLiteral,
-        columnNameLiteral,
-        seqType,
-      });
-      const identitySeqFormatted = pgIdentitySequenceSubquery(
-        tableLiteral,
-        columnNameLiteral,
-        "pg_catalog.format('%I.%I', sn.nspname, s.relname)"
-      );
-      statements.push(
-        pgDollarBlock(
-          `DECLARE _viborm_id_kind "char"; _viborm_tbl_schema name; _viborm_tbl_owner name; _viborm_old_seq text; _viborm_max_val bigint; _viborm_seq_val bigint; _viborm_seq_called boolean; _viborm_next_val bigint; _viborm_seq_name text; _viborm_seq_n integer := 0; BEGIN ` +
-            `LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; ` +
-            "SELECT a.attidentity, n.nspname, pg_catalog.pg_get_userbyid(c.relowner) INTO _viborm_id_kind, _viborm_tbl_schema, _viborm_tbl_owner " +
-            "FROM pg_catalog.pg_class c " +
-            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
-            `JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = ${columnNameLiteral} AND NOT a.attisdropped ` +
-            `WHERE c.oid = ${tableLiteral}::pg_catalog.regclass; ` +
-            `IF _viborm_id_kind IN ('a', 'd') THEN ` +
-            `_viborm_old_seq := (${identitySeqFormatted}); ` +
-            `SELECT MAX(_viborm_src.${col}) INTO _viborm_max_val FROM ${table} AS _viborm_src; ` +
-            "IF _viborm_old_seq IS NOT NULL THEN " +
-            "EXECUTE pg_catalog.format('SELECT last_value, is_called FROM %s', _viborm_old_seq) INTO _viborm_seq_val, _viborm_seq_called; " +
-            "END IF; " +
-            "_viborm_next_val := GREATEST(COALESCE(_viborm_max_val, 0) + 1, CASE WHEN _viborm_seq_val IS NULL THEN 1 WHEN _viborm_seq_called THEN _viborm_seq_val + 1 ELSE _viborm_seq_val END, 1); " +
-            `${alter} DROP IDENTITY; ` +
-            `${alter} DROP NOT NULL; ` +
-            `${attach} ` +
-            `ELSE ${alter} DROP NOT NULL; END IF; END`
-        )
-      );
     }
 
     if (decimalConstraint) {
@@ -1693,7 +1660,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     const indexType = physicalType ? `USING ${physicalType} ` : "";
     const where = index.where ? ` WHERE ${index.where}` : "";
     const concurrently = context.lowLock === "add" ? " CONCURRENTLY" : "";
-    return `CREATE ${unique}INDEX${concurrently} ${this.escapeIdentifier(index.name)} ON ${pgQualify(this, tableName)} ${indexType}(${pgColList(this, index.columns)})${where}`;
+    return `CREATE ${unique}INDEX${concurrently} ${this.escapeIdentifier(index.name)} ON ${pgQualify(this, tableName)} ${indexType}(${this.cols(index.columns)})${where}`;
   }
 
   generateDropIndex(op: DropIndexOperation, _context: DDLContext): string {
@@ -1715,7 +1682,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
       ? ` ON UPDATE ${this.formatReferentialAction(fk.onUpdate)}`
       : "";
     const notValid = context.lowLock === "add" ? " NOT VALID" : "";
-    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${pgColList(this, fk.columns)}) REFERENCES ${pgQualify(this, fk.referencedTable)} (${pgColList(this, fk.referencedColumns)})${onDelete}${onUpdate}${notValid}`;
+    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${this.cols(fk.columns)}) REFERENCES ${pgQualify(this, fk.referencedTable)} (${this.cols(fk.referencedColumns)})${onDelete}${onUpdate}${notValid}`;
   }
 
   generateDropForeignKey(
@@ -1730,7 +1697,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     _context: DDLContext
   ): string {
     const { tableName, constraint } = op;
-    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${this.escapeIdentifier(constraint.name)} UNIQUE (${pgColList(this, constraint.columns)})`;
+    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${this.escapeIdentifier(constraint.name)} UNIQUE (${this.cols(constraint.columns)})`;
   }
 
   generateDropUniqueConstraint(
@@ -1748,7 +1715,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     const name = this.escapeIdentifier(
       this.generatedPrimaryKeyName(tableName, primaryKey.name)
     );
-    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${name} PRIMARY KEY (${pgColList(this, primaryKey.columns)})`;
+    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${name} PRIMARY KEY (${this.cols(primaryKey.columns)})`;
   }
 
   generateDropPrimaryKey(

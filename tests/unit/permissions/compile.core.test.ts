@@ -144,6 +144,11 @@ describe("the acceptance policy (§1.1)", () => {
     expect(createHash("sha256").update(bytes).digest("hex")).toBe(
       "7a3d8cbf3ab1e2ce80a15eeba723bd37df749f82d5a1b79e1e512d469c609763"
     );
+    const publicBytes = JSON.stringify(policy.compile(schema));
+    expect(publicBytes.length).toBe(702_770);
+    expect(createHash("sha256").update(publicBytes).digest("hex")).toBe(
+      "e4f41ade21e38d5910956b5c678bd2ce9cf815d0d55ddfa58293506ba6cbb3ae"
+    );
   });
 
   test("compiles to the same plain data every time", () => {

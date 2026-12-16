@@ -20,7 +20,7 @@ import {
   type UpdateState,
   updateState,
 } from "../common";
-import { admitNativeType } from "../native-catalog";
+import { admitNativeType } from "../native-admission";
 import type {
   ExactNativeTypeMap,
   NativeDialect,

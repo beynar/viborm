@@ -195,6 +195,8 @@ export abstract class SqlMigrationDriver
    * Escapes an identifier (table name, column name, etc.).
    * Default uses double quotes with proper escaping.
    */
+  protected readonly identifierQuote: string = '"';
+
   override escapeIdentifier(name: string): string {
     if (name == null) {
       throw new MigrationError(
@@ -202,7 +204,20 @@ export abstract class SqlMigrationDriver
         VibORMErrorCode.INVALID_INPUT
       );
     }
-    return `"${String(name).replace(/"/g, '""')}"`;
+    const q = this.identifierQuote;
+    return `${q}${String(name).replaceAll(q, q + q)}${q}`;
+  }
+
+  protected cols(columns: readonly string[]): string {
+    return columns.map((c) => this.escapeIdentifier(c)).join(", ");
+  }
+
+  protected pushStatements(
+    target: string[],
+    item: string | readonly string[]
+  ): void {
+    if (typeof item === "string") target.push(item);
+    else target.push(...item);
   }
 
   /**
@@ -425,13 +440,11 @@ export abstract class SqlMigrationDriver
    * @param column - The column definition
    * @returns SQL column definition string
    */
-  protected generateColumnDef(column: ColumnDef, context: DDLContext): string {
-    const parts: string[] = [this.escapeIdentifier(column.name)];
-
-    // Handle type (may be overridden for auto-increment handling)
-    const columnType = this.formatColumnType(column, context);
-    parts.push(columnType);
-
+  protected appendColumnConstraints(
+    parts: string[],
+    column: ColumnDef,
+    afterNotNull?: string
+  ): void {
     if (column.generated) {
       if (!column.generated.expression) {
         throw new MigrationError(
@@ -444,13 +457,12 @@ export abstract class SqlMigrationDriver
         `GENERATED ALWAYS AS (${column.generated.expression}) ${column.generated.stored ? "STORED" : "VIRTUAL"}`
       );
     }
-
-    // NOT NULL constraint
     if (!column.nullable) {
       parts.push("NOT NULL");
     }
-
-    // DEFAULT clause (skip for auto-increment and generated columns)
+    if (afterNotNull) {
+      parts.push(afterNotNull);
+    }
     if (
       column.default !== undefined &&
       !column.autoIncrement &&
@@ -458,7 +470,14 @@ export abstract class SqlMigrationDriver
     ) {
       parts.push(`DEFAULT ${column.default}`);
     }
+  }
 
+  protected generateColumnDef(column: ColumnDef, context: DDLContext): string {
+    const parts: string[] = [
+      this.escapeIdentifier(column.name),
+      this.formatColumnType(column, context),
+    ];
+    this.appendColumnConstraints(parts, column);
     return parts.join(" ");
   }
 
@@ -619,9 +638,7 @@ export abstract class SqlMigrationDriver
 
   /** A view kept by triggers' columns, as an `INSERT` lists them. */
   protected autoViewColumns(storage: AutoViewStorage): string {
-    return storage.columns
-      .map((column) => this.escapeIdentifier(column.name))
-      .join(", ");
+    return this.cols(storage.columns.map((column) => column.name));
   }
 
   /**

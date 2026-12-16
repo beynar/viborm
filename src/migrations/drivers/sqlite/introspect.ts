@@ -746,22 +746,28 @@ export async function introspect(
         hasUnmanagedGenerated = true;
       }
     }
-    if (selected && hasUnmanagedGenerated)
+    const refuseUnsupported = (message: string, feature: string): never => {
       throw new MigrationError(
-        `SQLite table "${tableName}" has unsupported generated columns.`,
+        message,
         VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { table: tableName, feature: "generated columns" } }
+        { meta: { table: tableName, feature } }
       );
+    };
+    const refuseGenerated = () =>
+      refuseUnsupported(
+        `SQLite table "${tableName}" has unsupported generated columns.`,
+        "generated columns"
+      );
+    if (selected && hasUnmanagedGenerated) refuseGenerated();
     if (
       selected &&
       sqliteDefinitionKeywords((tableRow.sql ?? "").split("(")[0]!).includes(
         "VIRTUAL"
       )
     )
-      throw new MigrationError(
+      refuseUnsupported(
         `SQLite virtual table "${tableName}" is unsupported.`,
-        VibORMErrorCode.MIGRATION_INVALID_STATE,
-        { meta: { table: tableName, feature: "virtual table" } }
+        "virtual table"
       );
 
     const tableSql = tableRow.sql;
@@ -795,11 +801,7 @@ export async function introspect(
         (hidden === 2 || hidden === 3) &&
         (!generatedMarker || generatedMarker.stored !== (hidden === 3))
       ) {
-        throw new MigrationError(
-          `SQLite table "${tableName}" has unsupported generated columns.`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE,
-          { meta: { table: tableName, feature: "generated columns" } }
-        );
+        refuseGenerated();
       }
       const type = col.type || "TEXT";
       const nullable = sqliteColumnNullable(int(col.notnull), pk, keyIndexed);

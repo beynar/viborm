@@ -1,5 +1,8 @@
 import type { DateTimePhysicalForm } from "@validation/primitives/datetime-physical-codec";
-import { type NativeTypeDeclaration, nativeTypeFor } from "../native-types";
+import {
+  type NativeTypeDeclaration,
+  nativeTypeFor,
+} from "../native-types-core";
 
 /**
  * The physical vocabulary SQLite assigns to one DateTime native declaration.

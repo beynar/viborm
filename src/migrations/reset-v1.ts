@@ -715,7 +715,6 @@ async function confirmResetDispatch(
       toState: null,
       transitionHash: null,
       direction: "reset",
-      operationId: null,
       dispatchId: dispatch.dispatchId,
       effectState: "committed",
     })

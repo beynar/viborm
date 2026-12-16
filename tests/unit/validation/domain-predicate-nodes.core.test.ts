@@ -3,6 +3,7 @@ import { createSchemaRegistry } from "@validation";
 import { validateSchema } from "@validation/primitives/helpers";
 import {
   type AdmittedFilters,
+  admitNodes,
   admittingDomainPredicate,
   type DomainMarkers,
   valueNodeOr,
@@ -165,5 +166,23 @@ describe("domain predicate nodes in the where schemas", () => {
     expect(once({ AND: [refused] }).issues).toEqual(
       admit({ AND: [refused] }).issues
     );
+  });
+
+  it("registers fast-path value and condition nodes with admitNodes so where schemas keep them by identity", () => {
+    const fastVal = { node: "fast-val" };
+    const fastCond = { node: "fast-cond" };
+    expect(parse({ id: { equals: fastVal } }).issues).toBeDefined();
+    expect(parse({ OR: [fastCond] }).issues).toBeDefined();
+
+    admitNodes([fastVal], [fastCond]);
+
+    const valResult = parse({ id: { equals: fastVal } });
+    expect(valResult.issues).toBeUndefined();
+    expect((valResult.value as { id: { equals: unknown } }).id.equals).toBe(
+      fastVal
+    );
+    const condResult = parse({ OR: [fastCond] });
+    expect(condResult.issues).toBeUndefined();
+    expect((condResult.value as { OR: unknown[] }).OR[0]).toBe(fastCond);
   });
 });

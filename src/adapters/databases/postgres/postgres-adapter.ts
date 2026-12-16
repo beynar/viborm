@@ -6,7 +6,7 @@ import {
 import {
   type NativeTypeDeclaration,
   nativeTypeFor,
-} from "@schema/scalars/native-types";
+} from "@schema/scalars/native-types-core";
 import { idStorageOf } from "@schema/scalars/string/id-domain";
 import { Sql, sql } from "@sql";
 import type { TimeStep } from "@validation/model/args/time-step";
@@ -73,15 +73,12 @@ import {
   createDirectionOrderBy,
   createExistenceOperators,
   createIdentifiers,
-  createInsertAbsent,
-  createInsertStatement,
   createLateralJoins,
   createLogicalOperators,
-  createMutationCommands,
   createNativeNullsOrderBy,
   createNullOperators,
   createNumericSetOperations,
-  createOnConflictBuilders,
+  createOnConflictMutations,
   createRangeOperators,
   createRawSql,
   createRelationFilters,
@@ -563,14 +560,8 @@ const PG_CTE = createCteBuilders(quoteIdent, {
 });
 
 const PG_MUTATIONS: DatabaseAdapter["mutations"] = {
-  skipDuplicatesStrategy: "sql" as const,
-  insert: createInsertStatement(quoteIdent),
-  insertAbsent: createInsertAbsent(quoteIdent),
-  insertDefault: (table: Sql): Sql => sql`INSERT INTO ${table} DEFAULT VALUES`,
-  ...createMutationCommands(),
-  returning: (columns: Sql): Sql => sql`RETURNING ${columns}`,
+  ...createOnConflictMutations(quoteIdent),
   upserted: sql.raw("(xmax = 0)"),
-  ...createOnConflictBuilders(),
 };
 
 const PG_ASSERTIONS: DatabaseAdapter["assertions"] = {
@@ -610,12 +601,6 @@ const PG_LAST_INSERT_ID = (): Sql => sql.raw`lastval()`;
 let pgCteBatchRefs: BatchReferenceSqlAdapter | undefined;
 function getPgCteBatchRefs(): BatchReferenceSqlAdapter {
   pgCteBatchRefs ??= createOnConflictBatchRefs({
-    table: sql.raw`"__viborm_batch_refs"`,
-    batchIdColumn: sql.raw`"batch_id"`,
-    keyColumn: sql.raw`"ref_key"`,
-    valueColumn: sql.raw`"ref_value"`,
-    createTable: sql.raw`CREATE TEMP TABLE IF NOT EXISTS "__viborm_batch_refs" ("batch_id" TEXT NOT NULL, "ref_key" TEXT NOT NULL, "ref_value" TEXT, PRIMARY KEY ("batch_id", "ref_key"))`,
-    castValue: (valueSql) => sql`CAST((${valueSql}) AS TEXT)`,
     storeReturning: (batchId, key, insert, column) =>
       sql`WITH "__viborm_inserted" AS (${insert} RETURNING ${column}) INSERT INTO "__viborm_batch_refs" ("batch_id", "ref_key", "ref_value") SELECT ${batchId}, ${key}, CAST(${column} AS TEXT) FROM "__viborm_inserted"`,
   });
@@ -742,13 +727,6 @@ function createPgGeoPoint(adapter: PostgresAdapter): GeoPointSql {
   const geojson = (json: string): Sql =>
     sql`ST_SetSRID(ST_GeomFromGeoJSON(${json}), 4326)::geography`;
   const rad = (coord: Sql): Sql => sql`RADIANS(${coord})`;
-  const ops = {
-    and: (...conditions: Sql[]) => adapter.operators.and(...conditions),
-    or: (...conditions: Sql[]) => adapter.operators.or(...conditions),
-    eq: (left: Sql, right: Sql) => adapter.operators.eq(left, right),
-    gte: (left: Sql, right: Sql) => adapter.operators.gte(left, right),
-    lte: (left: Sql, right: Sql) => adapter.operators.lte(left, right),
-  };
   return {
     value: (pointLongitude, pointLatitude) =>
       sql`ST_SetSRID(ST_MakePoint(${pointLongitude}, ${pointLatitude}), 4326)::geography`,
@@ -757,7 +735,7 @@ function createPgGeoPoint(adapter: PostgresAdapter): GeoPointSql {
     ...createGeoPointCoordinatePredicates(
       longitude,
       latitude,
-      ops,
+      () => adapter.operators,
       (point, bounds) => {
         const polygons = geoBoundsIndexPolygons(bounds);
         if (polygons.length === 0) return;
