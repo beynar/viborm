@@ -32,7 +32,7 @@ import {
   viewRelationNames,
 } from "../../view";
 import { type AdoptionHazard, RuntimeMigrationDriver } from "../runtime-base";
-import type { MigrationCapabilities } from "../types";
+import { defineCapabilities, type MigrationCapabilities } from "../types";
 import { sqliteControlDialect } from "./control";
 import { autoTableComment, introspect, sqliteTableHazards } from "./introspect";
 import { sqliteLockBridge } from "./lock-bridge";
@@ -162,14 +162,12 @@ export function lostSqliteDependents(
   return lost;
 }
 
-export const SQLITE_CAPABILITIES: MigrationCapabilities = {
-  supportsNativeEnums: false,
+export const SQLITE_CAPABILITIES: MigrationCapabilities = defineCapabilities({
   supportsAddEnumValueInTransaction: true,
   supportsIndexTypes: ["btree", "fulltext"],
-  supportsNativeArrays: false,
   supportsAddForeignKeyViaAlter: false,
   introspectionReadsConstraintNames: false,
-};
+});
 
 /** A trigger on the table, and what its stored definition declares beyond the snapshot. */
 export async function sqliteAdoptionHazards(

@@ -34,7 +34,7 @@ import {
 } from "../../view";
 import type { BoundMigrationDriver } from "..";
 import { type AdoptionHazard, RuntimeMigrationDriver } from "../runtime-base";
-import type { MigrationCapabilities } from "../types";
+import { defineCapabilities, type MigrationCapabilities } from "../types";
 import {
   type BatchExecutor,
   canonicalizeIndexPredicates,
@@ -220,14 +220,12 @@ export function pgProvesLockFlag(
   );
 }
 
-export const PG_CAPABILITIES: MigrationCapabilities = {
+export const PG_CAPABILITIES: MigrationCapabilities = defineCapabilities({
   supportsNativeEnums: true,
   supportsAddEnumValueInTransaction: true,
   supportsIndexTypes: ["btree", "hash", "gin", "gist"],
   supportsNativeArrays: true,
-  supportsAddForeignKeyViaAlter: true,
-  introspectionReadsConstraintNames: true,
-};
+});
 
 export async function pgAdoptionHazards(
   driver: RuntimeMigrationDriver,

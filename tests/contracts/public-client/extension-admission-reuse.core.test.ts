@@ -5,6 +5,7 @@ import { admitLayer, type RuleLayer } from "@extensions/admission";
 import { PredicateWord } from "@extensions/rule-words";
 import { s } from "@schema";
 import { createModelFieldRefs } from "@schema/field-ref";
+import { sql } from "@sql";
 import {
   arg,
   args,
@@ -778,7 +779,170 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
   expect(proxyLayer?.references).toEqual(["tenant"]);
   expect(proxyLayer?.models.all?.root).toEqual(admitFull(proxyPred).value);
 
-  // 8. Branded operands (`{ ...fields.id, not: null }`) and non-enumerable `not: null` fall back cleanly.
+  // One-shot Proxy returning `arg("tenant")` on first read and `undefined` thereafter
+  // preserves the tenant restriction (never double-reads on fallback).
+  const makeOneShotArgProxy = () => {
+    let seen = 0;
+    return new Proxy(
+      { strN: null as unknown },
+      {
+        get(target, prop, receiver) {
+          if (prop === "strN") return seen++ === 0 ? tenantArg : undefined;
+          return Reflect.get(target, prop, receiver);
+        },
+      }
+    );
+  };
+  const [oneShotArgLayer] = rulesOf(
+    extension(
+      "one-shot-arg-proxy",
+      args({ tenant: bound(v.string()) }),
+      rule({ all: { root: makeOneShotArgProxy() as never } })
+    ),
+    schema
+  );
+  expect(oneShotArgLayer?.references).toEqual(["tenant"]);
+  expect(oneShotArgLayer?.models.all?.root).toEqual(
+    admitFull(makeOneShotArgProxy()).value
+  );
+
+  // One-shot Proxy returning a non-fast-path literal (and a Date) on first read
+  // and `undefined` thereafter replays read #1 cleanly on fallback.
+  const makeOneShotLitProxy = () => {
+    let seen = 0;
+    let seenR = 0;
+    return {
+      AND: [
+        new Proxy(
+          { strN: null as unknown, strR: null as unknown },
+          {
+            get(target, prop, receiver) {
+              if (prop === "strN") return seen++ === 0 ? "visible" : undefined;
+              if (prop === "strR") return seenR++ === 0 ? "kept" : undefined;
+              return Reflect.get(target, prop, receiver);
+            },
+          }
+        ),
+        { strR: "other" },
+      ],
+    };
+  };
+  const [oneShotLitLayer] = rulesOf(
+    extension(
+      "one-shot-lit-proxy",
+      rule({ all: { root: makeOneShotLitProxy() as never } })
+    ),
+    schema
+  );
+  expect(oneShotLitLayer?.models.all?.root).toEqual(
+    admitFull(makeOneShotLitProxy()).value
+  );
+
+  // One-shot Proxy returning a Date (non-plain object with internal slot) on fallback.
+  const dateSchema = {
+    ev: s.model({ id: s.string().id(), at: s.dateTime().nullable() }),
+  };
+  const makeDateProxy = () => {
+    let seen = 0;
+    return new Proxy(
+      { at: null as unknown },
+      {
+        get(target, prop, receiver) {
+          if (prop === "at") return seen++ === 0 ? new Date(0) : undefined;
+          return Reflect.get(target, prop, receiver);
+        },
+      }
+    );
+  };
+  const [dateProxyLayer] = rulesOf(
+    extension("date-proxy", rule({ ev: { root: makeDateProxy() as never } })),
+    dateSchema
+  );
+  expect(dateProxyLayer?.models.ev?.root).toEqual({
+    at: { equals: "1970-01-01T00:00:00.000Z" },
+  });
+
+  // One-shot Proxy whose first read matches `desc.value` (`null`) inside frozen `AND` + `when`,
+  // plus one-shot Proxy array and shared DAG fallback identity reuse.
+  const makeFrozenOneShot = () => {
+    let seenNull = 0;
+    const oneShotNull = new Proxy(
+      { strN: null as unknown },
+      {
+        get(target, prop, receiver) {
+          if (prop === "strN") return seenNull++ === 0 ? null : undefined;
+          return Reflect.get(target, prop, receiver);
+        },
+      }
+    );
+    const sharedSub = { strR: "shared" };
+    return Object.freeze({
+      AND: Object.freeze([
+        when(arg("mode"), "a", oneShotNull),
+        sharedSub,
+        sharedSub,
+      ]),
+    });
+  };
+  const [frozenOneShotLayer] = rulesOf(
+    extension(
+      "frozen-one-shot",
+      args({ mode: oneOf("a", "b").default("a") }),
+      rule({ all: { root: makeFrozenOneShot() as never } })
+    ),
+    schema
+  );
+  expect(frozenOneShotLayer?.models.all?.root).toEqual(
+    admitFull(makeFrozenOneShot()).value
+  );
+  const frozenAnd = (frozenOneShotLayer?.models.all?.root as { AND: unknown[] })
+    .AND;
+  expect(frozenAnd[1]).toBe(frozenAnd[2]);
+
+  // One-shot Proxy array as `AND` value.
+  const makeOneShotArr = () => {
+    let seen0 = 0;
+    return {
+      AND: new Proxy([{ strR: "kept" }] as unknown[], {
+        get(target, prop, receiver) {
+          if (prop === "0")
+            return seen0++ === 0 ? { strR: "kept" } : { strR: "lost" };
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+  };
+  const [arrProxyLayer] = rulesOf(
+    extension("arr-proxy", rule({ all: { root: makeOneShotArr() as never } })),
+    schema
+  );
+  expect(arrProxyLayer?.models.all?.root).toEqual(
+    admitFull(makeOneShotArr()).value
+  );
+
+  // Proxy-wrapped `Sql` operand hiding `strings`/`values` via `ownKeys`.
+  const sqlFragment = sql`1`;
+  const proxiedSql = new Proxy(
+    {
+      strings: sqlFragment.strings,
+      values: sqlFragment.values,
+      not: null,
+    },
+    { ownKeys: () => ["not"] }
+  );
+  const [proxiedSqlLayer] = rulesOf(
+    extension(
+      "proxied-sql-not",
+      rule({ all: { root: { strN: proxiedSql } as never } })
+    ),
+    schema
+  );
+  expect(proxiedSqlLayer?.models.all?.root).toEqual(
+    admitFull({ strN: proxiedSql }).value
+  );
+
+  // 8. Branded operands (`{ ...fields.id, not: null }`), including Proxy with `ownKeys: Object.keys`,
+  // and non-enumerable `not: null` fall back cleanly.
   const fields = createModelFieldRefs("all", schema.all);
   const branded = { ...fields.id, not: null };
   const [brandedLayer] = rulesOf(
@@ -790,6 +954,19 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
   );
   expect(brandedLayer?.models.all?.root).toEqual(
     admitFull({ strN: branded }).value
+  );
+  const proxiedBranded = new Proxy(branded, {
+    ownKeys: (target) => Object.keys(target),
+  });
+  const [proxiedBrandedLayer] = rulesOf(
+    extension(
+      "proxied-branded-not",
+      rule({ all: { root: { strN: proxiedBranded } as never } })
+    ),
+    schema
+  );
+  expect(proxiedBrandedLayer?.models.all?.root).toEqual(
+    admitFull({ strN: proxiedBranded }).value
   );
   const nonEnumNot = Object.defineProperty({}, "not", { value: null });
   expect(() =>

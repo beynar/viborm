@@ -381,6 +381,15 @@ function pgSequenceIntegerType(
   );
 }
 
+const PG_SERIAL_TYPE_MAP: Record<
+  ReturnType<typeof pgSequenceIntegerType>,
+  string
+> = {
+  integer: "SERIAL",
+  bigint: "BIGSERIAL",
+  smallint: "SMALLSERIAL",
+};
+
 function pgDollarBlock(body: string): string {
   let tag = "$viborm$";
   for (let n = 1; body.includes(tag); n++) {
@@ -1013,31 +1022,13 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   // OVERRIDES: Column Definition Helpers
   // ===========================================================================
 
-  /**
-   * PostgreSQL integer types that support SERIAL auto-increment.
-   */
-  private static readonly SERIAL_TYPE_MAP: Record<
-    ReturnType<typeof pgSequenceIntegerType>,
-    string
-  > = {
-    integer: "SERIAL",
-    bigint: "BIGSERIAL",
-    smallint: "SMALLSERIAL",
-  };
-
-  /**
-   * Formats the column type for PostgreSQL.
-   * Handles SERIAL types for auto-increment and managed-enum qualification.
-   */
   protected override formatColumnType(
     column: ColumnDef,
     context: DDLContext
   ): string {
     // Handle auto-increment with SERIAL types
     if (column.autoIncrement) {
-      return PostgresMigrationDriver.SERIAL_TYPE_MAP[
-        pgSequenceIntegerType(column)
-      ];
+      return PG_SERIAL_TYPE_MAP[pgSequenceIntegerType(column)];
     }
 
     // A managed enum is a persistent object of this estate and is qualified
@@ -1178,30 +1169,31 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     const col = this.escapeIdentifier(columnName);
     const alter = `ALTER TABLE ${table} ALTER COLUMN ${col}`;
 
+    const recreateKeys = (
+      uniques: readonly UniqueConstraintDef[],
+      indexes: readonly IndexDef[],
+      ctx: DDLContext
+    ) => {
+      for (const uq of uniques) {
+        statements.push(
+          this.generateAddUniqueConstraint(
+            { type: "addUniqueConstraint", tableName, constraint: uq },
+            ctx
+          )
+        );
+      }
+      for (const idx of indexes) {
+        this.pushStatements(
+          statements,
+          this.generateCreateIndex(
+            { type: "createIndex", tableName, index: idx },
+            ctx
+          )
+        );
+      }
+    };
+
     if (this.generatedColumnChanged(from, to)) {
-      const recreateKeys = (
-        uniques: readonly UniqueConstraintDef[],
-        indexes: readonly IndexDef[],
-        ctx: DDLContext
-      ) => {
-        for (const uq of uniques) {
-          statements.push(
-            this.generateAddUniqueConstraint(
-              { type: "addUniqueConstraint", tableName, constraint: uq },
-              ctx
-            )
-          );
-        }
-        for (const idx of indexes) {
-          this.pushStatements(
-            statements,
-            this.generateCreateIndex(
-              { type: "createIndex", tableName, index: idx },
-              ctx
-            )
-          );
-        }
-      };
       if (from.generated?.stored && !to.generated) {
         // PostgreSQL 13+ supports DROP EXPRESSION in place for STORED columns,
         // preserving existing column data and dependent indexes. VIRTUAL columns
@@ -1435,23 +1427,11 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
           )
         );
       }
-      for (const uq of recreatedGenerated.uniques) {
-        statements.push(
-          this.generateAddUniqueConstraint(
-            { type: "addUniqueConstraint", tableName, constraint: uq },
-            context
-          )
-        );
-      }
-      for (const idx of recreatedGenerated.indexes) {
-        this.pushStatements(
-          statements,
-          this.generateCreateIndex(
-            { type: "createIndex", tableName, index: idx },
-            context
-          )
-        );
-      }
+      recreateKeys(
+        recreatedGenerated.uniques,
+        recreatedGenerated.indexes,
+        context
+      );
     }
 
     if (enablingAutoIncrement || makingAutoIncrementNullable) {

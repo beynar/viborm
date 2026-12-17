@@ -11,16 +11,8 @@
  */
 
 import { sqliteDateTimeTargetRequiresRecreation } from "../../../adapters/databases/sqlite/storage/datetime";
-import { sqliteDecimalCheck } from "../../../adapters/databases/sqlite/storage/decimal";
-import {
-  SQLITE_GEO_POINT_TYPE,
-  sqliteGeoPointCheck,
-  sqliteGeoPointEncoding,
-} from "../../../adapters/databases/sqlite/storage/geo-point";
-import {
-  decimalConversionRequired,
-  sqliteDecimalStorageKind,
-} from "../../decimal";
+import { sqliteGeoPointEncoding } from "../../../adapters/databases/sqlite/storage/geo-point";
+import { decimalConversionRequired } from "../../decimal";
 import type { ColumnDef, ReferentialAction } from "../../types";
 import type {
   AddForeignKeyOperation,
@@ -29,24 +21,47 @@ import type {
   DropForeignKeyOperation,
 } from "../base";
 import { SQLite3MigrationDriver, sqliteConvertingAffinity } from "../sqlite";
+import { SQLITE_CAPABILITIES } from "../sqlite/runtime";
 import type { MigrationCapabilities } from "../types";
+
+const isSinglePk = (
+  table: { readonly primaryKey?: { readonly columns: readonly string[] } },
+  columnName: string
+): boolean =>
+  table.primaryKey?.columns.length === 1 &&
+  table.primaryKey.columns[0] === columnName;
+
+const hasSingleFk = (
+  table: {
+    readonly foreignKeys: readonly {
+      readonly name: string;
+      readonly columns: readonly string[];
+    }[];
+  },
+  columnName: string,
+  ignoreName?: string
+): boolean =>
+  table.foreignKeys.some(
+    (fk) =>
+      fk.name !== ignoreName &&
+      fk.columns.length === 1 &&
+      fk.columns[0] === columnName
+  );
+
+const alterColTo = (
+  driver: LibSQLMigrationDriver,
+  tableName: string,
+  columnName: string,
+  colDef: string
+): string =>
+  `ALTER TABLE ${driver.escapeIdentifier(tableName)} ALTER COLUMN ${driver.escapeIdentifier(columnName)} TO ${colDef}`;
 
 export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
   override readonly driverName: string = "libsql";
 
-  // Same capabilities as SQLite3 (no native enums, no arrays, btree only)
   override readonly capabilities: MigrationCapabilities = {
-    supportsNativeEnums: false,
-    supportsAddEnumValueInTransaction: true,
+    ...SQLITE_CAPABILITIES,
     supportsIndexTypes: ["btree"],
-    supportsNativeArrays: false,
-    // Adds FKs by rewriting the column (`ALTER COLUMN ... TO`), which needs the
-    // existing column def — not a standalone add. Keep FKs inline in CREATE
-    // TABLE and rely on lazy reference resolution (forward refs are fine).
-    supportsAddForeignKeyViaAlter: false,
-    // Inherits SQLite's introspection verbatim, so the same two names are
-    // unreadable here.
-    introspectionReadsConstraintNames: false,
   };
 
   // ===========================================================================
@@ -76,13 +91,6 @@ export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
     // falsifier ("LibSQL cannot take a native ALTER route that skips
     // conversion").
     const currentTable = this.getCurrentTable(op.tableName, context);
-    const hasInlineForeignKey =
-      currentTable?.foreignKeys.some(
-        (fk) => fk.columns.length === 1 && fk.columns[0] === op.columnName
-      ) ?? false;
-    const isSinglePrimaryKey =
-      currentTable?.primaryKey?.columns.length === 1 &&
-      currentTable.primaryKey.columns[0] === op.columnName;
     const geoPointUpgrades =
       op.to.geoPointEncoding === "binary64" &&
       sqliteGeoPointEncoding(op.from) === "legacy";
@@ -100,21 +108,21 @@ export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
       sqliteConvertingAffinity(op.from, op.to) !== undefined ||
       op.from.autoIncrement ||
       op.to.autoIncrement ||
-      hasInlineForeignKey ||
-      isSinglePrimaryKey
+      (currentTable &&
+        (hasSingleFk(currentTable, op.columnName) ||
+          isSinglePk(currentTable, op.columnName)))
     ) {
       return this.compileAlterColumnByRecreation(op, context, false);
     }
 
     const { tableName, columnName, to } = op;
-    const table = this.escapeIdentifier(tableName);
-    const col = this.escapeIdentifier(columnName);
-
-    // Build new column definition
-    const colDef = this.generateColumnDef(to, context);
-
     // LibSQL syntax: ALTER TABLE t ALTER COLUMN old_name TO new_def
-    return `ALTER TABLE ${table} ALTER COLUMN ${col} TO ${colDef}`;
+    return alterColTo(
+      this,
+      tableName,
+      columnName,
+      this.generateColumnDef(to, context)
+    );
   }
 
   // ===========================================================================
@@ -131,6 +139,7 @@ export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
    */
   private buildColumnDefWithReferences(
     column: ColumnDef,
+    context: DDLContext,
     fkRef?: {
       refTable: string;
       refCol: string;
@@ -138,40 +147,7 @@ export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
       onUpdate?: ReferentialAction;
     }
   ): string {
-    const parts: string[] = [this.escapeIdentifier(column.name), column.type];
-
-    if (!column.nullable) {
-      parts.push("NOT NULL");
-    }
-
-    if (column.default !== undefined) {
-      parts.push(`DEFAULT ${column.default}`);
-    }
-
-    if (column.type.toUpperCase() === SQLITE_GEO_POINT_TYPE) {
-      parts.push(
-        sqliteGeoPointCheck(
-          column,
-          (name) => this.escapeIdentifier(name),
-          sqliteGeoPointEncoding(column)
-        )
-      );
-    }
-
-    // The reserved decimal CHECK travels with the rewritten declaration.
-    // `ALTER COLUMN ... TO` replaces the WHOLE column definition, so a
-    // constraint this rebuild left out would be gone from the stored
-    // `CREATE TABLE` — and with it the only carrier of the column's declared
-    // domain, which introspection would then read as a descriptor change on
-    // every push afterwards.
-    const kind = sqliteDecimalStorageKind(column);
-    if (column.decimal && kind) {
-      parts.push(
-        sqliteDecimalCheck(column, column.decimal, kind, (name) =>
-          this.escapeIdentifier(name)
-        )
-      );
-    }
+    const parts: string[] = [this.generateColumnDef(column, context)];
 
     if (fkRef) {
       parts.push(
@@ -237,33 +213,26 @@ export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
     // `ALTER COLUMN ... TO` replaces the whole column definition and emits at
     // most one REFERENCES clause without PRIMARY KEY / AUTOINCREMENT, so fall
     // back to table recreation when the column already carries any of those.
-    const isSinglePrimaryKey =
-      currentTable.primaryKey?.columns.length === 1 &&
-      currentTable.primaryKey.columns[0] === fkColumn;
-    const hasExistingSingleColumnFk = currentTable.foreignKeys.some(
-      (existing) =>
-        existing.columns.length === 1 && existing.columns[0] === fkColumn
-    );
     if (
       column.autoIncrement ||
-      isSinglePrimaryKey ||
-      hasExistingSingleColumnFk
+      isSinglePk(currentTable, fkColumn) ||
+      hasSingleFk(currentTable, fkColumn)
     ) {
       return super.generateAddForeignKey(op, context);
     }
 
-    const table = this.escapeIdentifier(tableName);
-    const col = this.escapeIdentifier(fkColumn);
-
     // Build column definition with REFERENCES using helper
-    const colDef = this.buildColumnDefWithReferences(column, {
-      refTable: fk.referencedTable,
-      refCol: refColumn,
-      onDelete: fk.onDelete,
-      onUpdate: fk.onUpdate,
-    });
-
-    return `ALTER TABLE ${table} ALTER COLUMN ${col} TO ${colDef}`;
+    return alterColTo(
+      this,
+      tableName,
+      fkColumn,
+      this.buildColumnDefWithReferences(column, context, {
+        refTable: fk.referencedTable,
+        refCol: refColumn,
+        onDelete: fk.onDelete,
+        onUpdate: fk.onUpdate,
+      })
+    );
   }
 
   /**
@@ -313,26 +282,21 @@ export class LibSQLMigrationDriver extends SQLite3MigrationDriver {
     // Fall back to table recreation when rewriting the column without
     // REFERENCES would strip AUTOINCREMENT, a single-column PK, or another
     // single-column FK on the same column.
-    const isSinglePrimaryKey =
-      currentTable.primaryKey?.columns.length === 1 &&
-      currentTable.primaryKey.columns[0] === fkColumn;
-    const hasOtherSingleColumnFk = currentTable.foreignKeys.some(
-      (existing) =>
-        existing.name !== fk.name &&
-        existing.columns.length === 1 &&
-        existing.columns[0] === fkColumn
-    );
-    if (column.autoIncrement || isSinglePrimaryKey || hasOtherSingleColumnFk) {
+    if (
+      column.autoIncrement ||
+      isSinglePk(currentTable, fkColumn) ||
+      hasSingleFk(currentTable, fkColumn, fk.name)
+    ) {
       return super.generateDropForeignKey(op, context);
     }
 
-    const table = this.escapeIdentifier(op.tableName);
-    const col = this.escapeIdentifier(fkColumn);
-
     // Rebuild column definition WITHOUT REFERENCES using helper
-    const colDef = this.buildColumnDefWithReferences(column);
-
-    return `ALTER TABLE ${table} ALTER COLUMN ${col} TO ${colDef}`;
+    return alterColTo(
+      this,
+      op.tableName,
+      fkColumn,
+      this.buildColumnDefWithReferences(column, context)
+    );
   }
 
   // ===========================================================================

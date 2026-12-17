@@ -16,8 +16,10 @@ import type {
 } from "@query-engine/raptor3/shared/row-scope";
 import type { Input } from "@query-engine/raptor3/shared/schema";
 import { memo } from "@query-engine/raptor3/shared/schema";
+import { isFieldRef } from "@schema/field-ref";
 import type { ModelState } from "@schema/model";
 import { isPlainRecord } from "@schema/relation/terminal";
+import { isSql } from "@sql";
 import { createSchemaRegistry } from "@validation/builder";
 import { validateSchema } from "@validation/primitives/helpers";
 import {
@@ -234,24 +236,105 @@ export interface Admission {
 const isPlainObj = (value: unknown): value is Record<string, unknown> =>
   isPlainRecord(value) && !Array.isArray(value);
 
-/** Own enumerable data property consistent with ordinary property access. */
-const ownData = (obj: object, key: PropertyKey) => {
-  const desc = Object.getOwnPropertyDescriptor(obj, key);
-  return desc?.enumerable &&
-    desc.get === undefined &&
-    Object.is(Reflect.get(obj, key), desc.value)
-    ? desc
-    : undefined;
+const getDesc = Object.getOwnPropertyDescriptor;
+
+type ReadEntry = readonly [object, PropertyKey, unknown, boolean];
+
+/** Own enumerable data property; records the read for fallback replay. */
+const ownData = (
+  obj: object,
+  key: PropertyKey,
+  log: ReadEntry[]
+): { readonly value: unknown } | undefined => {
+  const desc = getDesc(obj, key);
+  if (!(desc?.enumerable && desc.get === undefined)) return undefined;
+  const value = Reflect.get(obj, key);
+  log.push([obj, key, value, !(desc.configurable || desc.writable)]);
+  return { value };
+};
+
+/** WeakMap view that maps replay proxies back to their original predicate nodes. */
+class AliasMap<V> extends WeakMap<object, V> {
+  readonly #i: WeakMap<object, V>;
+  readonly #o: WeakMap<object, object>;
+  constructor(inner: WeakMap<object, V>, origins: WeakMap<object, object>) {
+    super();
+    this.#i = inner;
+    this.#o = origins;
+  }
+  override get(key: object): V | undefined {
+    return this.#i.get(this.#o.get(key) ?? key);
+  }
+  override set(key: object, value: V): this {
+    this.#i.set(this.#o.get(key) ?? key, value);
+    return this;
+  }
+}
+
+/** Replay properties read by `admitFast` once on fallback so stateful proxies are never read twice. */
+const replayReads = (
+  root: unknown,
+  log: readonly ReadEntry[]
+): {
+  readonly input: unknown;
+  readonly origins: WeakMap<object, object>;
+} => {
+  const reads = new Map<
+    object,
+    { readonly m: Map<PropertyKey, unknown>; f: boolean }
+  >();
+  for (const [obj, key, val, isFixed] of log) {
+    let slot = reads.get(obj);
+    if (!slot) reads.set(obj, (slot = { m: new Map(), f: false }));
+    slot.m.set(key, val);
+    if (isFixed) slot.f = true;
+  }
+  const wrapped = new WeakMap<object, object>();
+  const origins = new WeakMap<object, object>();
+  const wrap = (v: unknown): unknown => {
+    if (typeof v !== "object" || v === null) return v;
+    const slot = reads.get(v);
+    if (!slot) return v;
+    let out = wrapped.get(v);
+    if (out) return out;
+    let base: object = v;
+    if (slot.f) {
+      const isArr = Array.isArray(v);
+      base = isArr
+        ? new Array(v.length)
+        : Object.create(Object.getPrototypeOf(v));
+      for (const key of Reflect.ownKeys(v)) {
+        if (isArr && key === "length") continue;
+        Object.defineProperty(base, key, {
+          ...getDesc(v, key)!,
+          configurable: true,
+        });
+      }
+    }
+    out = new Proxy(base, {
+      get(_target, key, receiver) {
+        if (slot.m.has(key)) {
+          const held = slot.m.get(key);
+          slot.m.delete(key);
+          return wrap(held);
+        }
+        return wrap(Reflect.get(v, key, receiver));
+      },
+    });
+    wrapped.set(v, out);
+    origins.set(out, v);
+    return out;
+  };
+  return { input: wrap(root), origins };
 };
 
 /**
  * Admit a simple scalar-only predicate directly without materializing the
  * model's full `where` schema, producing the exact normalized `Input` shape
  * (`{ field: { equals } }`, `{ field: { not: { equals: null } } }`, `AND`,
- * `when`/`unless`). Checks accessors before reading any value or calling
- * `filter`, evaluates conditions in schema traversal order, and memoizes
- * shared sub-predicates so DAGs remain O(unique nodes) with preserved
- * reference identity.
+ * `when`/`unless`). Checks accessors before reading any value, evaluates
+ * conditions in schema traversal order, and memoizes shared sub-predicates so
+ * DAGs remain O(unique nodes) with preserved reference identity.
  */
 function admitFast(
   state: ModelState,
@@ -260,7 +343,8 @@ function admitFast(
   vals: object[],
   conds: object[],
   byModel: WeakMap<object, { readonly value?: unknown }> | undefined,
-  built: Map<object, unknown>
+  built: Map<object, unknown>,
+  log: ReadEntry[]
 ): unknown {
   const { scalars, relations } = state;
   const hasField = (name: string) =>
@@ -280,21 +364,19 @@ function admitFast(
         (kind !== "when" && kind !== "unless") ||
         hasField("OR") ||
         (kind === "when" && hasField("NOT")) ||
-        (isPlainRecord(test) &&
-          Reflect.ownKeys(test).some((k) => !ownData(test, k)))
+        isPlainRecord(test)
       )
         return undefined;
-      const word = node.filter!(at);
-      if ("message" in word) return undefined;
-      const [condition] = word.nodes;
-      conds.push(condition!);
+      const condition = node.condition!(at);
+      conds.push(condition);
+      log.push([node, "then", node.then, Object.isFrozen(node)]);
       const inner = walk(node.then);
       if (inner === undefined) return undefined;
       out = { OR: [kind === "when" ? { NOT: condition } : condition, inner] };
     } else if (isPlainObj(node)) {
       const record: Record<string, unknown> = {};
       for (const key of Object.keys(node)) {
-        const desc = ownData(node, key);
+        const desc = ownData(node, key, log);
         if (!desc) return undefined;
         const val = desc.value;
         if (Object.hasOwn(scalars, key)) {
@@ -311,12 +393,17 @@ function admitFast(
             const param = val.value!(at);
             vals.push(param);
             record[key] = { equals: param };
-          } else if (scalar.nullable && isPlainObj(val)) {
+          } else if (
+            scalar.nullable &&
+            isPlainObj(val) &&
+            !isFieldRef(val) &&
+            !isSql(val)
+          ) {
             const keys = Reflect.ownKeys(val);
             if (
               keys.length !== 1 ||
               keys[0] !== "not" ||
-              ownData(val, "not")?.value !== null
+              ownData(val, "not", log)?.value !== null
             )
               return undefined;
             record[key] = { not: { equals: null } };
@@ -333,7 +420,7 @@ function admitFast(
           return undefined;
         const items: unknown[] = [];
         for (let i = 0; i < val.length; i++) {
-          const itemDesc = ownData(val, i);
+          const itemDesc = ownData(val, String(i), log);
           const item = itemDesc && walk(itemDesc.value);
           if (item === undefined) return undefined;
           items.push(item);
@@ -403,6 +490,7 @@ export function admitLayer(
     const seen = memo(parsed, of, () => new WeakMap());
     let byModel = seen.get(model);
     let admitted: unknown;
+    const log: ReadEntry[] = [];
     if (typeof predicate === "object" && predicate !== null) {
       admitted = byModel?.get(predicate)?.value;
       if (admitted === undefined) {
@@ -417,7 +505,8 @@ export function admitLayer(
           vals,
           conds,
           byModel,
-          built
+          built,
+          log
         );
         if (admitted !== undefined) {
           if (byModel === undefined) seen.set(model, (byModel = new WeakMap()));
@@ -430,16 +519,27 @@ export function admitLayer(
     }
     if (admitted === undefined) {
       const where = registry.getModelSchemas(model).core.where;
+      const replayed = log.length > 0 ? replayReads(predicate, log) : undefined;
       const at: Admitting = { references, schema, registry };
       const value = (word: unknown): object | undefined =>
         word instanceof PredicateWord ? word.value?.(at) : undefined;
       const filter = (word: object): FilterWord | undefined =>
         word instanceof PredicateWord ? word.filter?.(at) : undefined;
-      const result = admittingDomainPredicate(
-        { value, filter },
-        () => validateSchema(where, predicate),
-        seen
-      );
+      let restore: WeakMap<object, { readonly value?: unknown }> | undefined;
+      if (replayed) {
+        restore = byModel ?? new WeakMap();
+        seen.set(model, new AliasMap(restore, replayed.origins));
+      }
+      let result: ReturnType<typeof validateSchema>;
+      try {
+        result = admittingDomainPredicate(
+          { value, filter },
+          () => validateSchema(where, replayed ? replayed.input : predicate),
+          seen
+        );
+      } finally {
+        if (restore) seen.set(model, restore);
+      }
       admitting.reads ??= at.reads;
       if (result.issues) {
         const [issue] = result.issues;

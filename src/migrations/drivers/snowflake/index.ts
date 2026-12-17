@@ -35,7 +35,7 @@ import type {
   TableDef,
 } from "../../types";
 import { MigrationDriver } from "../base";
-import type { MigrationCapabilities } from "../types";
+import { defineCapabilities, type MigrationCapabilities } from "../types";
 
 type ExecuteRaw = <T>(
   sql: string,
@@ -141,16 +141,11 @@ function byConstraint<R extends { key_sequence: number }>(
 export class SnowflakeMigrationDriver extends MigrationDriver {
   readonly dialect = "snowflake";
   readonly driverName = "snowflake";
-  readonly capabilities: MigrationCapabilities = {
-    supportsNativeEnums: false,
-    supportsAddEnumValueInTransaction: false,
-    supportsIndexTypes: [],
-    supportsNativeArrays: false,
-    supportsAddForeignKeyViaAlter: true,
+  readonly capabilities: MigrationCapabilities = defineCapabilities({
     // Snowflake reads its constraint names back, but they are whatever its
     // DDL said: VibORM never wrote them, so a key is recognized by its shape.
     introspectionReadsConstraintNames: false,
-  };
+  });
 
   /** The database and schema read: the bound namespace, else the session's. */
   private async location(
