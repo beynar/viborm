@@ -16,10 +16,7 @@ import type {
 } from "@query-engine/raptor3/shared/row-scope";
 import type { Input } from "@query-engine/raptor3/shared/schema";
 import { memo } from "@query-engine/raptor3/shared/schema";
-import { isFieldRef } from "@schema/field-ref";
 import type { AnyModel, ModelState } from "@schema/model";
-import { isPlainRecord } from "@schema/relation/terminal";
-import { isSql } from "@sql";
 import { createSchemaRegistry } from "@validation/builder";
 import type { ModelSchemas } from "@validation/model";
 import {
@@ -37,6 +34,7 @@ import {
   type FilterWord,
   valueNodeOf,
 } from "@validation/primitives/parameter";
+import { getScalarSchemas } from "@validation/scalars";
 import type { SchemaRegistryLookup, ValidationResult } from "@validation/types";
 import { isRecord } from "@validation/value-guards";
 import type { AdmittedArgs } from "./arguments";
@@ -257,12 +255,14 @@ const isKnownWhereKey = (
  * Admit one model's `where` predicate in a single authoritative traversal.
  *
  * Mirrors `scopeOperands(conditionNodeOr(whereSchema, model), model)` while
- * avoiding `registry.getModelSchemas(model)` whenever every visited field is a
- * simple scalar predicate (`null`, `{ not: null }`, `arg(...)`, `now`, `Sql`)
- * or logical combinator (`AND`, `OR`, `NOT`, `when`/`unless`/`provided`).
- * Any complex scalar filter, relation filter, or invalid input delegates only
- * that field's schema lazily, so no object, proxy, getter, or array length is
- * ever inspected twice.
+ * avoiding `registry.getModelSchemas(model)` whenever visited fields are
+ * simple scalar values (`null`, `arg(...)`, `now`, `row(...)`), non-string
+ * scalar filters (which delegate directly to the globally interned L1 scalar
+ * filter schema), or logical combinators (`AND`, `OR`, `NOT`,
+ * `when`/`unless`/`provided`). String filters with potential inherited
+ * identifier domains and relation/polymorphic filters delegate lazily per
+ * field, preserving the exact enumeration order and single-read semantics of
+ * `object.ts`.
  */
 function admitModelWhere(
   model: AnyModel,
@@ -301,55 +301,28 @@ function admitModelWhere(
     const { type } = scalar;
     if (scalar.schema === undefined && !scalar.array && type !== "json") {
       if (inputValue === null && scalar.nullable) return ok({ equals: null });
-      const canCompare =
-        type !== "blob" && type !== "vector" && type !== "point";
-      if (canCompare && typeof inputValue === "object" && inputValue !== null) {
+      if (
+        type !== "blob" &&
+        type !== "vector" &&
+        type !== "point" &&
+        typeof inputValue === "object" &&
+        inputValue !== null
+      ) {
         const param = valueNodeOf(inputValue);
         if (param !== undefined) return ok({ equals: param });
       }
-      if (
-        scalar.nullable &&
-        isPlainRecord(inputValue) &&
-        !Array.isArray(inputValue)
-      ) {
-        if (canCompare && isFieldRef(inputValue))
-          return validateSchema(getSchemas().scalars[key]!.filter, inputValue);
-        if (canCompare && isSql(inputValue)) return ok({ equals: inputValue });
-        const keys: string[] = [];
-        for (const k in inputValue) keys.push(k);
-        if (keys.length === 1 && keys[0] === "not") {
-          const notVal = inputValue.not;
-          return notVal === null
-            ? ok({ not: { equals: null } })
-            : validateSchema(getSchemas().scalars[key]!.filter, {
-                not: notVal,
-              });
-        }
-        const copy: Record<string, unknown> = Object.create(
-          Object.getPrototypeOf(inputValue)
-        );
-        for (const k of keys) {
-          Object.defineProperty(
-            copy,
-            k,
-            k === "strings"
-              ? { enumerable: true, value: undefined }
-              : { enumerable: true, get: () => inputValue[k] }
-          );
-        }
-        return validateSchema(getSchemas().scalars[key]!.filter, copy);
-      }
     }
-    return validateSchema(getSchemas().scalars[key]!.filter, inputValue);
+    const filter =
+      type === "string"
+        ? getSchemas().scalars[key]!.filter
+        : getScalarSchemas(scalar).filter;
+    return validateSchema(filter, inputValue);
   };
 
   const validateObject = (value: unknown): ValidationResult<unknown> => {
     if (!isRecord(value)) return validateSchema(getSchemas().core.where, value);
-    const keys: string[] = [];
-    for (const key in value) keys.push(key);
     const output: Record<string, unknown> = {};
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i]!;
+    for (const key in value) {
       const isScalar = Object.hasOwn(scalars, key);
       const isRel = !isScalar && Object.hasOwn(relations, key);
       const isLogical =
@@ -370,8 +343,7 @@ function admitModelWhere(
               inputValue
             );
       if (res.issues) {
-        for (let j = i + 1; j < keys.length; j++) {
-          const later = keys[j]!;
+        for (const later in value) {
           if (!isKnownWhereKey(scalars, relations, later)) {
             return {
               issues: [{ message: `Unknown key: ${later}`, path: [later] }],

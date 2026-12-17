@@ -213,7 +213,7 @@ test("scalar fast-path admission skips core.where, matches full schema admission
       rules: {},
     };
     const layer = admitLayer(rawLayer, schema, `null-${field}`, spy);
-    expect(getLookups()).toBe(0);
+    expect(getLookups()).toBe(field === "strN" ? 1 : 0);
     expect(layer.references).toContain("mode");
     expect(layer.reads).toBeDefined();
     expect(layer.models.all?.root).toEqual(admitFull({ AND: predicates }));
@@ -1208,6 +1208,153 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
   expect(polyLayer?.models.polyNote?.root).toEqual({
     subject: { type: "a", is: { id: { equals: "a1" } } },
   });
+
+  // 10. Interleaved enumeration/read Proxy (Round 5 #1), forbidden Sql on nullable decimal (#2),
+  // non-enumerable point coordinates (#3), exact 2-read FieldRef brand budget (#4), and
+  // interleaved scalar-filter Proxy all match full validation exactly.
+  const r5Schema = {
+    item: s.model({
+      id: s.string().id(),
+      strR: s.string(),
+      strN: s.string().nullable(),
+      intN: s.int().nullable(),
+      decN: s.decimal({ precision: 10, scale: 2 }).nullable(),
+      ptN: s.point().nullable(),
+    }),
+  };
+  const r5Registry = createSchemaRegistry(r5Schema);
+  const r5Where = r5Registry.getModelSchemas(r5Schema.item).core.where;
+  const admitR5Full = (predicate: unknown) => {
+    const references = new Set<string | undefined>();
+    const at = { references, schema: r5Schema, registry: r5Registry };
+    const value = (word: unknown): object | undefined =>
+      word instanceof PredicateWord ? word.value?.(at) : undefined;
+    const filter = (word: object): FilterWord | undefined =>
+      word instanceof PredicateWord ? word.filter?.(at) : undefined;
+    const res = admittingDomainPredicate({ value, filter }, () =>
+      validateSchema(r5Where, predicate)
+    );
+    if (res.issues) throw new Error(JSON.stringify(res.issues));
+    return res.value;
+  };
+
+  const makeInterleavedRoot = () => {
+    let entered = false;
+    return new Proxy(
+      { strR: "live", strN: tenantArg },
+      {
+        get(target, key, receiver) {
+          if (key === "strR") entered = true;
+          return Reflect.get(target, key, receiver);
+        },
+        getOwnPropertyDescriptor(target, key) {
+          if (key === "strN" && !entered) return undefined;
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      }
+    );
+  };
+  const [interleavedLayer] = rulesOf(
+    extension(
+      "interleaved-root",
+      args({ tenant: bound(v.string()) }),
+      rule({ item: { root: makeInterleavedRoot() as never } })
+    ),
+    r5Schema
+  );
+  expect(interleavedLayer?.references).toEqual(["tenant"]);
+  expect(interleavedLayer?.models.item?.root).toEqual(
+    admitR5Full(makeInterleavedRoot())
+  );
+
+  // Interleaved enumeration/read inside a nullable scalar filter object.
+  const makeInterleavedFilter = () => {
+    let entered = false;
+    return {
+      intN: new Proxy(
+        { gte: 1, lte: 10 },
+        {
+          get(target, key, receiver) {
+            if (key === "gte") entered = true;
+            return Reflect.get(target, key, receiver);
+          },
+          getOwnPropertyDescriptor(target, key) {
+            if (key === "lte" && !entered) return undefined;
+            return Reflect.getOwnPropertyDescriptor(target, key);
+          },
+        }
+      ),
+    };
+  };
+  const [interleavedFilterLayer] = rulesOf(
+    extension(
+      "interleaved-filter",
+      rule({ item: { root: makeInterleavedFilter() as never } })
+    ),
+    r5Schema
+  );
+  expect(interleavedFilterLayer?.models.item?.root).toEqual(
+    admitR5Full(makeInterleavedFilter())
+  );
+
+  // Structural Sql on nullable decimal is rejected (decimal closes SQL fragments).
+  const decSql = {
+    strings: sqlFragment.strings,
+    values: sqlFragment.values,
+    toStatement: sqlFragment.toStatement.bind(sqlFragment),
+  };
+  expect(() =>
+    rulesOf(
+      extension(
+        "decimal-sql-forbidden",
+        rule({ item: { root: { decN: decSql } as never } })
+      ),
+      r5Schema
+    )
+  ).toThrow(ClientInitializationError);
+
+  // Non-enumerable point coordinates on nullable point are admitted.
+  const nonEnumPoint = Object.defineProperties(
+    {},
+    { longitude: { value: 1 }, latitude: { value: 2 } }
+  );
+  const [nonEnumPointLayer] = rulesOf(
+    extension(
+      "non-enum-point",
+      rule({ item: { root: { ptN: nonEnumPoint } as never } })
+    ),
+    r5Schema
+  );
+  expect(nonEnumPointLayer?.models.item?.root).toEqual(
+    admitR5Full({ ptN: nonEnumPoint })
+  );
+
+  // Branded FieldRef operand is observed at most twice (matching `operand.ts`).
+  const r5Fields = createModelFieldRefs("item", r5Schema.item);
+  const makeTwoReadBrand = () => {
+    let brandReads = 0;
+    return new Proxy(
+      { ...r5Fields.id, not: null },
+      {
+        get(target, key, receiver) {
+          if (typeof key === "symbol" && ++brandReads > 2) return undefined;
+          return Reflect.get(target, key, receiver);
+        },
+      }
+    );
+  };
+  const twoReadProxy = makeTwoReadBrand();
+  const [twoReadBrandLayer] = rulesOf(
+    extension(
+      "two-read-brand",
+      rule({ item: { root: { strN: twoReadProxy } as never } })
+    ),
+    r5Schema
+  );
+  expect(
+    (twoReadBrandLayer?.models.item?.root as { strN: { equals: unknown } }).strN
+      .equals
+  ).toBe(twoReadProxy);
 
   // 8. Branded operands (`{ ...fields.id, not: null }`), including Proxy with `ownKeys: Object.keys`,
   // and non-enumerable `not: null` fall back cleanly.
