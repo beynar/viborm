@@ -38,8 +38,14 @@ export function boundCatalogNamespace(driver: MigrationDriver): string {
   );
 }
 
-const PG_CLASS_NS =
+export const PG_CLASS_NS =
   "pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace";
+export const SURREAL_TABLE_EXISTS_SQL =
+  "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.name CONTAINS $p1 }]";
+export const MYSQL_TABLE_EXISTS_SQL =
+  "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = ?)";
+export const SQLITE_TABLE_EXISTS_SQL =
+  "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)";
 
 export function tableExistsProbe(
   driver: MigrationDriver,
@@ -54,10 +60,7 @@ export function tableExistsProbe(
   });
   const [sql, parameters]: [string, MigrationParameterV1[]] =
     d === "surrealql"
-      ? [
-          "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.name CONTAINS $p1 }]",
-          [str(tableName)],
-        ]
+      ? [SURREAL_TABLE_EXISTS_SQL, [str(tableName)]]
       : d === "postgresql"
         ? [
             `SELECT EXISTS (SELECT 1 FROM ${PG_CLASS_NS} WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p'))`,
@@ -65,7 +68,7 @@ export function tableExistsProbe(
           ]
         : d === "mysql"
           ? [
-              "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = ?)",
+              MYSQL_TABLE_EXISTS_SQL,
               [
                 lifetime === "stored-artifact"
                   ? { kind: "target-namespace" }
@@ -73,10 +76,7 @@ export function tableExistsProbe(
                 str(tableName),
               ],
             ]
-          : [
-              "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
-              [str(tableName)],
-            ];
+          : [SQLITE_TABLE_EXISTS_SQL, [str(tableName)]];
   return {
     id: `table:${exists ? "exists" : "absent"}:${tableName}`,
     sql,

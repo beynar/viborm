@@ -9,7 +9,6 @@ import {
   boundCatalogNamespace,
   boundNamespace,
   type InvalidIndex,
-  qualifiedName,
 } from "../../catalog-runtime";
 import {
   CONTROL_TABLES,
@@ -18,7 +17,7 @@ import {
   controlColumns,
   invalidControlState,
   normalizeSingletonCheck,
-  sqlControlDefinition,
+  sqlControlCreateTable,
   unauthControlMessage,
   unreadableControl,
 } from "../../control-types";
@@ -171,8 +170,7 @@ export const postgresControlDialect: ControlDialect = {
     sql: `(payload::json->>'revision')::bigint = $${first} AND payload::json->>'pathHash' = $${first + 1}`,
     params: [revision, pathHash],
   }),
-  createTableSql: (driver, table) =>
-    `CREATE TABLE IF NOT EXISTS ${qualifiedName(driver, CONTROL_TABLES[table])} ${sqlControlDefinition("postgresql", table)}`,
+  createTableSql: sqlControlCreateTable("postgresql"),
   async readCatalog(producer, driver) {
     const catalog = await readPostgresControlCatalog(producer, driver);
     return {

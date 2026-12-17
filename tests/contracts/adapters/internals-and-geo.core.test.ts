@@ -317,14 +317,7 @@ describe("private adapter seam", () => {
     expect(refs.storeInsertedKey).toBeDefined();
     // A dialect with neither exact mechanism states no key store: the engine
     // then refuses or segments RETURNING, never guesses a session value.
-    const neither = createOnConflictBatchRefs({
-      table: sql.raw`"refs"`,
-      batchIdColumn: sql.raw`"batch_id"`,
-      keyColumn: sql.raw`"ref_key"`,
-      valueColumn: sql.raw`"ref_value"`,
-      createTable: sql.raw`CREATE TEMP TABLE IF NOT EXISTS "refs" ("batch_id" TEXT, "ref_key" TEXT, "ref_value" TEXT)`,
-      castValue: (value) => sql`CAST((${value}) AS TEXT)`,
-    });
+    const neither = createOnConflictBatchRefs({});
     expect(neither.storeLastInsertId).toBeUndefined();
     expect(neither.storeReturning).toBeUndefined();
     expect(neither.storeInsertedKey).toBeUndefined();

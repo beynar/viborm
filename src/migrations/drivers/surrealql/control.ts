@@ -3,7 +3,7 @@
  */
 
 import type { AnyDriver } from "../../../drivers/driver";
-import { qualifiedName } from "../../catalog-runtime";
+import { qualifiedName, SURREAL_TABLE_EXISTS_SQL } from "../../catalog-runtime";
 import {
   CONTROL_TABLES,
   type ControlDialect,
@@ -45,7 +45,7 @@ async function surrealTablePresent(
   tableName: string
 ): Promise<boolean> {
   const result = await producer._executeRaw<Record<string, unknown>>(
-    "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.name CONTAINS $p1 }]",
+    SURREAL_TABLE_EXISTS_SQL,
     [tableName]
   );
   if (result.rows.length !== 1) {

@@ -2,7 +2,7 @@ import { unsupportedVector } from "@errors";
 import {
   type NativeTypeDeclaration,
   nativeTypeFor,
-} from "@schema/scalars/native-types";
+} from "@schema/scalars/native-types-core";
 import { idStorageOf } from "@schema/scalars/string/id-domain";
 import { type Sql, sql } from "@sql";
 import { encodeMySqlDateTime } from "@validation/primitives/datetime-physical-codec";

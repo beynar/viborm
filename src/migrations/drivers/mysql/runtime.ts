@@ -20,7 +20,7 @@ import {
   viewRelationNames,
 } from "../../view";
 import { type AdoptionHazard, RuntimeMigrationDriver } from "../runtime-base";
-import type { MigrationCapabilities } from "../types";
+import { defineCapabilities, type MigrationCapabilities } from "../types";
 import { type CatalogReader, resolveCatalogNamespace } from "./catalog";
 import { mysqlControlDialect } from "./control";
 import { planInterruptedMySQLDecimalRecovery } from "./decimal-recovery";
@@ -38,14 +38,10 @@ export const MYSQL_TABLE_ENGINE = "InnoDB";
 export const MYSQL_TABLE_COLLATION = "utf8mb4_0900_bin";
 export const MYSQL_LOCK_TIMEOUT_SECONDS = 30;
 
-export const MYSQL_CAPABILITIES: MigrationCapabilities = {
+export const MYSQL_CAPABILITIES: MigrationCapabilities = defineCapabilities({
   supportsNativeEnums: true,
-  supportsAddEnumValueInTransaction: false,
   supportsIndexTypes: ["btree", "fulltext", "spatial"],
-  supportsNativeArrays: false,
-  supportsAddForeignKeyViaAlter: true,
-  introspectionReadsConstraintNames: true,
-};
+});
 
 export function mysqlRequireLockScope(
   driver: Pick<RuntimeMigrationDriver, "namespace">
@@ -270,13 +266,14 @@ export class MySQLRuntimeMigrationDriver
     return mysqlAcquireLockStatement(
       mysqlRequireLockScope(this),
       MYSQL_LOCK_TIMEOUT_SECONDS,
-      (value) => mysqlStringLiteral(value)
+      mysqlStringLiteral
     );
   }
 
   generateReleaseLock(_lockId: number): string | null {
-    return mysqlReleaseLockStatement(mysqlRequireLockScope(this), (value) =>
-      mysqlStringLiteral(value)
+    return mysqlReleaseLockStatement(
+      mysqlRequireLockScope(this),
+      mysqlStringLiteral
     );
   }
 

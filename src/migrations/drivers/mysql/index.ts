@@ -35,7 +35,6 @@ import type {
   AutoViewStorage,
   ColumnDef,
   DiffOperation,
-  ForeignKeyDef,
   SchemaSnapshot,
   TableDef,
   ViewDef,
@@ -569,15 +568,7 @@ export class MySQLMigrationDriver
     return value == null ? "NULL" : mysqlStringLiteral(String(value));
   }
 
-  override escapeIdentifier(name: string): string {
-    if (name == null) {
-      throw new MigrationError(
-        "Cannot escape null or undefined identifier",
-        VibORMErrorCode.INVALID_INPUT
-      );
-    }
-    return `\`${String(name).replace(/`/g, "``")}\``;
-  }
+  protected override readonly identifierQuote = "`";
 
   /**
    * THE table-position renderer (§5.1).
@@ -868,41 +859,13 @@ export class MySQLMigrationDriver
       parts.push(isGeoPoint ? MYSQL_POINT_BASE_TYPE : column.type);
     }
 
-    if (column.generated) {
-      if (!column.generated.expression) {
-        throw new MigrationError(
-          `Generated column "${column.name}" has no SQL expression to emit.`,
-          VibORMErrorCode.MIGRATION_INVALID_STATE,
-          { meta: { column: column.name } }
-        );
-      }
-      parts.push(
-        `GENERATED ALWAYS AS (${column.generated.expression}) ${column.generated.stored ? "STORED" : "VIRTUAL"}`
-      );
-    }
-
-    // NOT NULL constraint
-    if (!column.nullable) {
-      parts.push("NOT NULL");
-    }
-
     // MySQL's grammar places the SRID attribute after nullability:
     // `POINT NOT NULL SRID 4326`, not `POINT SRID 4326 NOT NULL`.
-    if (isGeoPoint) {
-      parts.push(MYSQL_POINT_SRID_ATTRIBUTE);
-    }
-
-    // DEFAULT clause (an auto-increment or generated column has no default to spell).
-    // `finalizeMySQLColumn` already spelled a default whose storage class
-    // refuses a literal as MySQL's expression default, so every default that
-    // reaches here is one MySQL can take.
-    if (
-      column.default !== undefined &&
-      !column.autoIncrement &&
-      !column.generated
-    ) {
-      parts.push(`DEFAULT ${column.default}`);
-    }
+    this.appendColumnConstraints(
+      parts,
+      column,
+      isGeoPoint ? MYSQL_POINT_SRID_ATTRIBUTE : undefined
+    );
 
     const comment = column.generated
       ? formatGeneratedColumnMarker(column.generated)
@@ -950,9 +913,7 @@ export class MySQLMigrationDriver
 
     // Unique constraints
     for (const uq of table.uniqueConstraints) {
-      columnDefs.push(
-        `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${this.cols(uq.columns)})`
-      );
+      columnDefs.push(this.uniqueConstraintClause(uq));
     }
 
     // Foreign keys (inline in CREATE TABLE for MySQL)
@@ -1304,7 +1265,7 @@ export class MySQLMigrationDriver
       if (current.type === "addUniqueConstraint") {
         return [
           alter(
-            `ADD CONSTRAINT ${q(current.constraint.name)} UNIQUE (${this.cols(current.constraint.columns)}), DROP KEY ${q(tempKeyName)}`
+            `ADD ${this.uniqueConstraintClause(current.constraint)}, DROP KEY ${q(tempKeyName)}`
           ),
         ];
       }
@@ -1373,35 +1334,11 @@ export class MySQLMigrationDriver
     // Build the new column definition
     const colDef = this.generateColumnDef(to, context);
 
-    const generatedChanged =
-      Boolean(from.generated) !== Boolean(to.generated) ||
-      from.generated?.stored !== to.generated?.stored ||
-      from.generated?.hash !== to.generated?.hash;
-    if (generatedChanged) {
-      const active = new Map(
-        (
-          this.schemaAtOperation(context)?.tables.find(
-            (t) => t.name === tableName
-          )?.indexes ?? []
-        ).map((idx) => [idx.name, idx])
-      );
-      const track = (
-        list: readonly DiffOperation[] | undefined,
-        keep: boolean
-      ) => {
-        for (const item of list ?? []) {
-          if (!("tableName" in item) || item.tableName !== tableName) continue;
-          if (item.type === "dropIndex") active.delete(item.indexName);
-          else if (item.type === "createIndex")
-            keep
-              ? active.set(item.index.name, item.index)
-              : active.delete(item.index.name);
-        }
-      };
-      track(context.precedingOperations, true);
-      track(context.followingOperations, false);
-      const surviving = [...active.values()].filter((idx) =>
-        idx.columns.includes(columnName)
+    if (this.generatedColumnChanged(from, to)) {
+      const { indexes: surviving } = this.survivingTableKeys(
+        tableName,
+        columnName,
+        context
       );
       // MySQL DROP COLUMN only drops single-column indexes; composite indexes
       // survive with the dropped column removed and would fail CREATE INDEX
@@ -1436,10 +1373,6 @@ export class MySQLMigrationDriver
     clause: string
   ): string {
     return `ALTER TABLE ${this.tableRef(tableName, context.destination)} ${clause}`;
-  }
-
-  private cols(cols: readonly string[]): string {
-    return cols.map((c) => this.escapeIdentifier(c)).join(", ");
   }
 
   private decimalConversionBracket(
@@ -1658,18 +1591,6 @@ export class MySQLMigrationDriver
     );
   }
 
-  private foreignKeyClause(fk: ForeignKeyDef, context: DDLContext): string {
-    return `CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${this.cols(fk.columns)}) REFERENCES ${this.tableRef(fk.referencedTable, context.destination)} (${this.cols(fk.referencedColumns)})${
-      fk.onDelete && fk.onDelete !== "noAction"
-        ? ` ON DELETE ${this.formatReferentialAction(fk.onDelete)}`
-        : ""
-    }${
-      fk.onUpdate && fk.onUpdate !== "noAction"
-        ? ` ON UPDATE ${this.formatReferentialAction(fk.onUpdate)}`
-        : ""
-    }`;
-  }
-
   generateDropForeignKey(
     op: DropForeignKeyOperation,
     context: DDLContext
@@ -1694,7 +1615,7 @@ export class MySQLMigrationDriver
       this.alterTable(
         op.tableName,
         context,
-        `ADD CONSTRAINT ${this.escapeIdentifier(op.constraint.name)} UNIQUE (${this.cols(op.constraint.columns)})`
+        `ADD ${this.uniqueConstraintClause(op.constraint)}`
       )
     );
   }

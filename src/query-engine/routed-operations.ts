@@ -1,4 +1,8 @@
-import type { Operations } from "@client/types";
+import type {
+  CacheableOperations,
+  MutationOperations,
+  Operations,
+} from "@client/types";
 
 /**
  * The client operation vocabulary, retained at the C-01 cutover.
@@ -11,7 +15,7 @@ import type { Operations } from "@client/types";
  * so no operation changes classification at the cutover.
  */
 
-const READ_OPERATIONS: ReadonlySet<string> = new Set([
+export const READ_OPERATION_LIST: readonly CacheableOperations[] = [
   "findMany",
   "findUnique",
   "findFirst",
@@ -21,7 +25,19 @@ const READ_OPERATIONS: ReadonlySet<string> = new Set([
   "aggregate",
   "groupBy",
   "exist",
-]);
+];
+
+export const WRITE_OPERATION_LIST: readonly MutationOperations[] = [
+  "create",
+  "update",
+  "delete",
+  "upsert",
+  "createMany",
+  "updateMany",
+  "deleteMany",
+];
+
+const READ_OPERATIONS: ReadonlySet<string> = new Set(READ_OPERATION_LIST);
 
 /** Whether a public operation routes through the engine's read owner. */
 export function isReadOperation(operation: string): boolean {
@@ -34,14 +50,8 @@ export function isReadOperation(operation: string): boolean {
  * resolves to `undefined`.
  */
 export const ROUTED_OPERATIONS: ReadonlySet<string> = new Set([
-  ...READ_OPERATIONS,
-  "create",
-  "update",
-  "delete",
-  "upsert",
-  "createMany",
-  "updateMany",
-  "deleteMany",
+  ...READ_OPERATION_LIST,
+  ...WRITE_OPERATION_LIST,
 ]);
 
 /** Whether a public operation routes through the engine's write owner. */

@@ -18,6 +18,23 @@ import type { SchemaSnapshot, TableDef } from "../types";
 import { readFlag } from "../v1-parse-shared";
 import type { BoundMigrationDriver } from ".";
 
+/** Probe whether one control table is present via a single-column flag query. */
+export async function probeControlTablePresent(
+  producer: AnyDriver,
+  sql: string,
+  params: readonly unknown[]
+): Promise<boolean> {
+  const result = await producer._executeRaw(sql, [...params]);
+  if (result.rows.length !== 1) {
+    throw invalidControlState("Control presence probe must return 1 row");
+  }
+  const flag = readFlag(Object.values(result.rows[0]!)[0]);
+  if (flag === undefined) {
+    throw invalidControlState("Control presence probe returned invalid flag");
+  }
+  return flag;
+}
+
 const SINGLETON_INT_TYPE = /^(?:int|integer|int4)(?:\(\d+\))?$/i;
 
 function hasExpectedShape(

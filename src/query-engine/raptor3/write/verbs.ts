@@ -19,6 +19,7 @@ import {
   fromEntries,
   isArr,
   isObj,
+  isPlain,
   nameOf,
   objEntries,
   objKeys,
@@ -26,12 +27,6 @@ import {
 } from "../shared/terms";
 import type { Question } from "./statements";
 import type { Later, Row, Store } from "./store";
-
-const plainObject = (value: unknown): value is Input => {
-  if (!isObj(value)) return false;
-  const kind = Object.getPrototypeOf(value);
-  return kind === Object.prototype || kind === null;
-};
 
 const list = (value: unknown): unknown[] =>
   value === undefined || value === false ? [] : isArr(value) ? value : [value];
@@ -356,7 +351,7 @@ export class Verbs {
         const next = (raw as unknown[] | undefined)?.[at];
         this.#paired(child, next === undefined && at === 0 ? raw : next);
       }
-    } else if (plainObject(admitted)) {
+    } else if (isPlain(admitted)) {
       this.#said.set(admitted, raw);
       let whole = true;
       for (const key in admitted) whole &&= key === "data" || key === "where";

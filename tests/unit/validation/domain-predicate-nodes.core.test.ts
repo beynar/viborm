@@ -1,8 +1,9 @@
 import { s } from "@schema";
 import { createSchemaRegistry } from "@validation";
-import { validateSchema } from "@validation/primitives/helpers";
+import { ok, validateSchema } from "@validation/primitives/helpers";
 import {
   type AdmittedFilters,
+  admitConditionNode,
   admittingDomainPredicate,
   type DomainMarkers,
   valueNodeOr,
@@ -164,6 +165,28 @@ describe("domain predicate nodes in the where schemas", () => {
     expect(once(filter).issues).toEqual(admit(filter).issues);
     expect(once({ AND: [refused] }).issues).toEqual(
       admit({ AND: [refused] }).issues
+    );
+  });
+
+  it("shares the condition registry and seen cache between admitConditionNode and core.where", () => {
+    const shared = { $if: "ok" };
+    const seen: AdmittedFilters = new WeakMap();
+    const viaHelper = admittingDomainPredicate(
+      markers,
+      () => admitConditionNode(node, shared, (v) => ok(v)),
+      seen
+    );
+    expect(viaHelper.issues).toBeUndefined();
+    if (!viaHelper.issues) expect(viaHelper.value).toBe(condition);
+    // `core.where` reuses the exact cached condition node and keeps it by identity after.
+    const viaWhere = admittingDomainPredicate(
+      markers,
+      () => parse({ OR: [shared] }),
+      seen
+    );
+    expect((viaWhere.value as { OR: unknown[] }).OR[0]).toBe(condition);
+    expect((parse({ OR: [condition] }).value as { OR: unknown[] }).OR[0]).toBe(
+      condition
     );
   });
 });

@@ -10,7 +10,11 @@ import type {
   MutationOperations,
   Operations,
 } from "@client/types";
-import { ROUTED_OPERATIONS } from "@query-engine/routed-operations";
+import {
+  READ_OPERATION_LIST,
+  ROUTED_OPERATIONS,
+  WRITE_OPERATION_LIST,
+} from "@query-engine/routed-operations";
 import type {
   AnyTarget,
   DeleteOperations,
@@ -43,28 +47,11 @@ function set(operations: readonly Operations[], watch?: WatchPart): unknown {
 export const MODEL_OPERATIONS: ReadonlySet<string> = ROUTED_OPERATIONS;
 
 /** Every read. */
-export const reads = /* @__PURE__ */ set<CacheableOperations>([
-  "findMany",
-  "findUnique",
-  "findFirst",
-  "findUniqueOrThrow",
-  "findFirstOrThrow",
-  "count",
-  "aggregate",
-  "groupBy",
-  "exist",
-]);
+export const reads =
+  /* @__PURE__ */ set<CacheableOperations>(READ_OPERATION_LIST);
 /** Every write: a `call` or an `around` on them may `watch` its rows and be `settled`. */
 export const writes = /* @__PURE__ */ set<MutationOperations>(
-  [
-    "create",
-    "update",
-    "delete",
-    "upsert",
-    "createMany",
-    "updateMany",
-    "deleteMany",
-  ],
+  WRITE_OPERATION_LIST,
   watchPart
 );
 /** `delete` and `deleteMany`. */
@@ -74,15 +61,7 @@ export const deletes = /* @__PURE__ */ set<DeleteOperations>(
 );
 /** Every operation that selects rows: all but `create` and `createMany`. */
 export const selecting = /* @__PURE__ */ set<SelectingOperations>([
-  "findMany",
-  "findUnique",
-  "findFirst",
-  "findUniqueOrThrow",
-  "findFirstOrThrow",
-  "count",
-  "aggregate",
-  "groupBy",
-  "exist",
+  ...READ_OPERATION_LIST,
   "update",
   "delete",
   "upsert",
@@ -91,22 +70,8 @@ export const selecting = /* @__PURE__ */ set<SelectingOperations>([
 ]);
 /** Every model operation, and no raw statement. */
 export const models = /* @__PURE__ */ set<Operations>([
-  "findMany",
-  "findUnique",
-  "findFirst",
-  "findUniqueOrThrow",
-  "findFirstOrThrow",
-  "count",
-  "aggregate",
-  "groupBy",
-  "exist",
-  "create",
-  "update",
-  "delete",
-  "upsert",
-  "createMany",
-  "updateMany",
-  "deleteMany",
+  ...READ_OPERATION_LIST,
+  ...WRITE_OPERATION_LIST,
 ]);
 
 /**

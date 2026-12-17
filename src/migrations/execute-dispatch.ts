@@ -436,16 +436,7 @@ async function executeStep(
   options?: ExecuteOperationsOptions
 ): Promise<void> {
   const { operationId } = site;
-  if (boundary === "atomic") {
-    await runDispatch(producer, blob, site, step.execute, targetNamespace);
-    // Recorded, when asked, in the transaction the step ran in: with it.
-    await onProgress?.(
-      { operationId, dispatchId: step.execute.dispatchId, skipped: false },
-      "committed"
-    );
-    return;
-  }
-  if (step.retry === "proven") {
+  if (boundary !== "atomic" && step.retry === "proven") {
     const skipPreProbes =
       options?.provenOrigin === true &&
       step.precheck.kind === "driver" &&

@@ -23,8 +23,12 @@ import type {
   AutoViewObject,
   AutoViewStorage,
   ColumnDef,
+  DiffOperation,
+  ForeignKeyDef,
+  IndexDef,
   ReferentialAction,
   TableDef,
+  UniqueConstraintDef,
   ViewDef,
 } from "../types";
 import {
@@ -195,6 +199,8 @@ export abstract class SqlMigrationDriver
    * Escapes an identifier (table name, column name, etc.).
    * Default uses double quotes with proper escaping.
    */
+  protected readonly identifierQuote: string = '"';
+
   override escapeIdentifier(name: string): string {
     if (name == null) {
       throw new MigrationError(
@@ -202,7 +208,20 @@ export abstract class SqlMigrationDriver
         VibORMErrorCode.INVALID_INPUT
       );
     }
-    return `"${String(name).replace(/"/g, '""')}"`;
+    const q = this.identifierQuote;
+    return `${q}${String(name).replaceAll(q, q + q)}${q}`;
+  }
+
+  protected cols(columns: readonly string[]): string {
+    return columns.map((c) => this.escapeIdentifier(c)).join(", ");
+  }
+
+  protected pushStatements(
+    target: string[],
+    item: string | readonly string[]
+  ): void {
+    if (typeof item === "string") target.push(item);
+    else target.push(...item);
   }
 
   /**
@@ -233,6 +252,76 @@ export abstract class SqlMigrationDriver
    */
   formatReferentialAction(action: ReferentialAction): string {
     return REFERENTIAL_ACTION_SQL[action] ?? "NO ACTION";
+  }
+
+  protected foreignKeyClause(
+    fk: ForeignKeyDef,
+    context: DDLContext,
+    omitNoAction = true
+  ): string {
+    const action = (
+      kind: "DELETE" | "UPDATE",
+      value: ReferentialAction | undefined
+    ) =>
+      value && (!omitNoAction || value !== "noAction")
+        ? ` ON ${kind} ${this.formatReferentialAction(value)}`
+        : "";
+    return `CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${this.cols(fk.columns)}) REFERENCES ${this.tableRef(fk.referencedTable, context.destination)} (${this.cols(fk.referencedColumns)})${action("DELETE", fk.onDelete)}${action("UPDATE", fk.onUpdate)}`;
+  }
+
+  protected uniqueConstraintClause(uq: UniqueConstraintDef): string {
+    return `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${this.cols(uq.columns)})`;
+  }
+
+  protected generatedColumnChanged(from: ColumnDef, to: ColumnDef): boolean {
+    return (
+      Boolean(from.generated) !== Boolean(to.generated) ||
+      from.generated?.stored !== to.generated?.stored ||
+      from.generated?.hash !== to.generated?.hash
+    );
+  }
+
+  protected survivingTableKeys(
+    tableName: string,
+    columnName: string,
+    context: DDLContext
+  ): { indexes: IndexDef[]; uniques: UniqueConstraintDef[] } {
+    const table = this.schemaAtOperation(context)?.tables.find(
+      (t) => t.name === tableName
+    );
+    const indexes = new Map((table?.indexes ?? []).map((i) => [i.name, i]));
+    const uniques = new Map(
+      (table?.uniqueConstraints ?? []).map((u) => [u.name, u])
+    );
+    const track = (
+      list: readonly DiffOperation[] | undefined,
+      keep: boolean
+    ) => {
+      for (const item of list ?? []) {
+        if (!("tableName" in item) || item.tableName !== tableName) continue;
+        if (item.type === "dropIndex") indexes.delete(item.indexName);
+        else if (item.type === "createIndex")
+          keep
+            ? indexes.set(item.index.name, item.index)
+            : indexes.delete(item.index.name);
+        else if (item.type === "dropUniqueConstraint")
+          uniques.delete(item.constraintName);
+        else if (item.type === "addUniqueConstraint")
+          keep
+            ? uniques.set(item.constraint.name, item.constraint)
+            : uniques.delete(item.constraint.name);
+      }
+    };
+    track(context.precedingOperations, true);
+    track(context.followingOperations, false);
+    return {
+      indexes: [...indexes.values()].filter((i) =>
+        i.columns.includes(columnName)
+      ),
+      uniques: [...uniques.values()].filter((u) =>
+        u.columns.includes(columnName)
+      ),
+    };
   }
 
   // ===========================================================================
@@ -425,13 +514,11 @@ export abstract class SqlMigrationDriver
    * @param column - The column definition
    * @returns SQL column definition string
    */
-  protected generateColumnDef(column: ColumnDef, context: DDLContext): string {
-    const parts: string[] = [this.escapeIdentifier(column.name)];
-
-    // Handle type (may be overridden for auto-increment handling)
-    const columnType = this.formatColumnType(column, context);
-    parts.push(columnType);
-
+  protected appendColumnConstraints(
+    parts: string[],
+    column: ColumnDef,
+    afterNotNull?: string
+  ): void {
     if (column.generated) {
       if (!column.generated.expression) {
         throw new MigrationError(
@@ -444,13 +531,12 @@ export abstract class SqlMigrationDriver
         `GENERATED ALWAYS AS (${column.generated.expression}) ${column.generated.stored ? "STORED" : "VIRTUAL"}`
       );
     }
-
-    // NOT NULL constraint
     if (!column.nullable) {
       parts.push("NOT NULL");
     }
-
-    // DEFAULT clause (skip for auto-increment and generated columns)
+    if (afterNotNull) {
+      parts.push(afterNotNull);
+    }
     if (
       column.default !== undefined &&
       !column.autoIncrement &&
@@ -458,7 +544,14 @@ export abstract class SqlMigrationDriver
     ) {
       parts.push(`DEFAULT ${column.default}`);
     }
+  }
 
+  protected generateColumnDef(column: ColumnDef, context: DDLContext): string {
+    const parts: string[] = [
+      this.escapeIdentifier(column.name),
+      this.formatColumnType(column, context),
+    ];
+    this.appendColumnConstraints(parts, column);
     return parts.join(" ");
   }
 
@@ -619,9 +712,7 @@ export abstract class SqlMigrationDriver
 
   /** A view kept by triggers' columns, as an `INSERT` lists them. */
   protected autoViewColumns(storage: AutoViewStorage): string {
-    return storage.columns
-      .map((column) => this.escapeIdentifier(column.name))
-      .join(", ");
+    return this.cols(storage.columns.map((column) => column.name));
   }
 
   /**

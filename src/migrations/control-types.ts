@@ -6,7 +6,7 @@
 import type { AnyDriver } from "../drivers/driver";
 import { isRetryableError, MigrationError, VibORMErrorCode } from "../errors";
 import { errorCause } from "../errors/diagnostic-safety";
-import type { InvalidIndex } from "./catalog-runtime";
+import { type InvalidIndex, qualifiedName } from "./catalog-runtime";
 import type { BoundMigrationDriver } from "./drivers";
 import { providerFacts } from "./execute-dispatch";
 import type { MigrationMarkerV1 } from "./v1-types";
@@ -55,6 +55,13 @@ export function sqlControlDefinition(
   );
   return `(\n      ${columns.join(",\n      ")}\n    )`;
 }
+
+export const sqlControlCreateTable =
+  (
+    dialect: "postgresql" | "mysql" | "sqlite"
+  ): ControlDialect["createTableSql"] =>
+  (driver, table) =>
+    `CREATE TABLE IF NOT EXISTS ${qualifiedName(driver, CONTROL_TABLES[table])} ${sqlControlDefinition(dialect, table)}`;
 
 export function normalizeSingletonCheck(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;

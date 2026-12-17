@@ -16,20 +16,39 @@ import type {
 } from "@query-engine/raptor3/shared/row-scope";
 import type { Input } from "@query-engine/raptor3/shared/schema";
 import { memo } from "@query-engine/raptor3/shared/schema";
-import type { ModelState } from "@schema/model";
+import type { AnyModel, ModelState } from "@schema/model";
 import { createSchemaRegistry } from "@validation/builder";
-import { validateSchema } from "@validation/primitives/helpers";
+import type { ModelSchemas } from "@validation/model";
+import { array } from "@validation/primitives/array";
+import {
+  createSchema,
+  fail,
+  issuesUnder,
+  ok,
+  validateArray,
+  validateSchema,
+} from "@validation/primitives/helpers";
+import { runInOperandScope } from "@validation/primitives/operand";
 import {
   type AdmittedFilters,
+  admitConditionNode,
   admittingDomainPredicate,
   type FilterWord,
+  valueNodeOf,
 } from "@validation/primitives/parameter";
-import type { SchemaRegistryLookup } from "@validation/types";
+import { union } from "@validation/primitives/union";
+import { getScalarSchemas } from "@validation/scalars";
+import type {
+  SchemaRegistryLookup,
+  ValidationResult,
+  VibSchema,
+} from "@validation/types";
+import { isRecord } from "@validation/value-guards";
 import type { AdmittedArgs } from "./arguments";
 import type { ResolvedExtensionChain } from "./chain-state";
 import type { Projection } from "./projection";
 import type { PreparedDomain } from "./row-domain";
-import { type Admitting, PredicateWord } from "./rule-words";
+import { type Admitting, PredicateWord, ValueWord } from "./rule-words";
 
 /**
  * What predicates read of their call, as admission makes their parameters:
@@ -228,14 +247,155 @@ export interface Admission {
   reads?: CallReads;
 }
 
+const isKnownWhereKey = (
+  scalars: ModelState["scalars"],
+  relations: ModelState["relations"],
+  key: string
+): boolean =>
+  Object.hasOwn(scalars, key) ||
+  Object.hasOwn(relations, key) ||
+  key === "AND" ||
+  key === "OR" ||
+  key === "NOT";
+
+/**
+ * Admit one model's `where` predicate in a single authoritative traversal.
+ *
+ * Mirrors `scopeOperands(conditionNodeOr(whereSchema, model), model)` while
+ * avoiding `registry.getModelSchemas(model)` whenever visited fields are
+ * simple scalar values (`null`, `arg(...)`, `now`, `row(...)`), non-string
+ * scalar filters (which delegate directly to the globally interned L1 scalar
+ * filter schema), or logical combinators (`AND`, `OR`, `NOT`,
+ * `when`/`unless`/`provided`). String filters with potential inherited
+ * identifier domains and relation/polymorphic filters delegate lazily per
+ * field, preserving the exact enumeration order and single-read semantics of
+ * `object.ts`.
+ */
+function admitModelWhere(
+  model: AnyModel,
+  predicate: unknown,
+  registry: SchemaRegistryLookup<Schema>,
+  at: Admitting,
+  seen: AdmittedFilters
+): ValidationResult<unknown> {
+  const { scalars, relations } = model["~"].state;
+  let modelSchemas: ModelSchemas<AnyModel> | undefined;
+  const getSchemas = () => (modelSchemas ??= registry.getModelSchemas(model));
+  let skipValue: object | undefined;
+
+  let logicalUnion: VibSchema<unknown, unknown> | undefined;
+  const getLogicalUnion = () => {
+    if (!logicalUnion) {
+      const self = createSchema("object", walk);
+      logicalUnion = union([self, array(self)]);
+    }
+    return logicalUnion;
+  };
+
+  const admitLogical = (
+    key: string,
+    inputValue: unknown
+  ): ValidationResult<unknown> =>
+    key === "OR"
+      ? validateArray(inputValue, walk)
+      : validateSchema(getLogicalUnion(), inputValue);
+
+  const admitScalar = (
+    key: string,
+    inputValue: unknown
+  ): ValidationResult<unknown> => {
+    const scalar = scalars[key]!["~"].state;
+    const { type } = scalar;
+    const filterOf = () =>
+      type === "string"
+        ? getSchemas().scalars[key]!.filter
+        : getScalarSchemas(scalar).filter;
+    if (scalar.schema === undefined && !scalar.array && type !== "json") {
+      if (inputValue === null && scalar.nullable) return ok({ equals: null });
+      if (
+        type !== "blob" &&
+        type !== "vector" &&
+        type !== "point" &&
+        type !== "decimal" &&
+        typeof inputValue === "object" &&
+        inputValue !== null &&
+        ValueWord.is(inputValue)
+      ) {
+        const param = valueNodeOf(inputValue);
+        if (param !== undefined) return ok({ equals: param });
+        skipValue = inputValue;
+        try {
+          return validateSchema(filterOf(), inputValue);
+        } finally {
+          skipValue = undefined;
+        }
+      }
+    }
+    return validateSchema(filterOf(), inputValue);
+  };
+
+  const validateObject = (value: unknown): ValidationResult<unknown> => {
+    if (!isRecord(value)) return fail("Expected object");
+    const output: Record<string, unknown> = {};
+    for (const key in value) {
+      const isScalar = Object.hasOwn(scalars, key);
+      const isRel = !isScalar && Object.hasOwn(relations, key);
+      const isLogical =
+        !(isScalar || isRel) &&
+        (key === "AND" || key === "OR" || key === "NOT");
+      if (!(isScalar || isRel || isLogical)) {
+        return { issues: [{ message: `Unknown key: ${key}`, path: [key] }] };
+      }
+      const inputValue = value[key];
+      if (inputValue === undefined) continue;
+      const res = isScalar
+        ? admitScalar(key, inputValue)
+        : isLogical
+          ? admitLogical(key, inputValue)
+          : validateSchema(
+              (getSchemas().relations[key] ?? getSchemas().polymorphic[key])!
+                .filter,
+              inputValue
+            );
+      if (res.issues) {
+        for (const later in value) {
+          if (!isKnownWhereKey(scalars, relations, later)) {
+            return {
+              issues: [{ message: `Unknown key: ${later}`, path: [later] }],
+            };
+          }
+        }
+        return { issues: issuesUnder(key, res.issues) };
+      }
+      output[key] = res.value;
+    }
+    return ok(output);
+  };
+
+  const walk = (node: unknown): ValidationResult<unknown> =>
+    admitConditionNode(model, node, validateObject);
+
+  const value = (word: unknown): object | undefined =>
+    word !== skipValue && word instanceof PredicateWord
+      ? word.value?.(at)
+      : undefined;
+  const filter = (word: object): FilterWord | undefined =>
+    word instanceof PredicateWord ? word.filter?.(at) : undefined;
+  return admittingDomainPredicate(
+    { value, filter },
+    () => runInOperandScope(model, () => walk(predicate)),
+    seen
+  );
+}
+
 /** Whether every scalar of the schema reads its value with the engine's own schema. */
 export function nativeSchema(schema: Schema): boolean {
-  return Object.values(schema).every((model) => {
-    const state: ModelState = model["~"].state;
-    return Object.values(state.scalars).every(
-      (scalar) => scalar["~"].state.schema === undefined
-    );
-  });
+  for (const name of Object.keys(schema)) {
+    const scalars = schema[name]!["~"].state.scalars;
+    for (const field in scalars)
+      if (scalars[field]!["~"].state.schema !== undefined) return false;
+  }
+  return true;
 }
 
 /** A filter list as one `where`. */
@@ -275,26 +435,21 @@ export function admitLayer(
     references: References,
     of = ""
   ): Input => {
-    const where = registry.getModelSchemas(schema[name]!).core.where;
+    const model = schema[name]!;
+    const seen = memo(parsed, of, () => new WeakMap());
     const at: Admitting = { references, schema, registry };
-    const value = (word: unknown): object | undefined =>
-      word instanceof PredicateWord ? word.value?.(at) : undefined;
-    const filter = (word: object): FilterWord | undefined =>
-      word instanceof PredicateWord ? word.filter?.(at) : undefined;
-    const result = admittingDomainPredicate(
-      { value, filter },
-      () => validateSchema(where, predicate),
-      memo(parsed, of, () => new WeakMap())
-    );
+    const result = admitModelWhere(model, predicate, registry, at, seen);
     admitting.reads ??= at.reads;
-    // The model's where schema admitted the predicate: an Input.
-    if (!result.issues) return result.value as Input;
-    const [issue] = result.issues;
-    return refuse(
-      name,
-      place,
-      `at "${issue!.path?.map(String).join(".") || "root"}": ${issue!.message}`
-    );
+    if (result.issues) {
+      const [issue] = result.issues;
+      return refuse(
+        name,
+        place,
+        `at "${issue!.path?.map(String).join(".") || "root"}": ${issue!.message}`
+      );
+    }
+    // The model's where schema (or the scalar fast path) admitted the predicate: an Input.
+    return result.value as Input;
   };
   const admitting: Admission = { schema, admit, refuse };
   const references: References = new Set();

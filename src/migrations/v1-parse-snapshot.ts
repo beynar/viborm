@@ -578,16 +578,25 @@ function parseView(value: unknown, label: string): ViewDef {
   return view;
 }
 
-function parseToOneMember(
-  value: unknown,
+function parsePolymorphicMemberBase(
+  record: Record<string, unknown>,
   label: string
 ): PolymorphicToOneSnapshotMember {
-  const record = exactKeys(value, POLYMORPHIC_TO_ONE_MEMBER_KEYS, label);
   return {
     publicType: reqStr(record, "publicType", label),
     storedType: reqStr(record, "storedType", label),
     targetTable: reqStr(record, "targetTable", label),
   };
+}
+
+function parseToOneMember(
+  value: unknown,
+  label: string
+): PolymorphicToOneSnapshotMember {
+  return parsePolymorphicMemberBase(
+    exactKeys(value, POLYMORPHIC_TO_ONE_MEMBER_KEYS, label),
+    label
+  );
 }
 
 function parseToManyMember(
@@ -601,9 +610,7 @@ function parseToManyMember(
   )
     refuse(`${label}.inverseCardinality invalid`);
   return {
-    publicType: reqStr(record, "publicType", label),
-    storedType: reqStr(record, "storedType", label),
-    targetTable: reqStr(record, "targetTable", label),
+    ...parsePolymorphicMemberBase(record, label),
     memberJunctionTable: reqStr(record, "memberJunctionTable", label),
     inverseCardinality: record.inverseCardinality,
   };

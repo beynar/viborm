@@ -22,13 +22,15 @@ type IndexableBounds = (point: Sql, bounds: GeoBounds) => Sql | undefined;
 export function createGeoPointCoordinatePredicates(
   longitude: GeoPointSql["longitude"],
   latitude: GeoPointSql["latitude"],
-  operators: CoordinateOperations,
+  operators: CoordinateOperations | (() => CoordinateOperations),
   indexableBounds?: IndexableBounds
 ): Pick<GeoPointSql, "equals" | "withinBounds"> {
+  const ops = () => (typeof operators === "function" ? operators() : operators);
   return {
     equals(point, expected) {
+      const op = ops();
       const pointLongitude = longitude(point);
-      let longitudeCondition = operators.eq(
+      let longitudeCondition = op.eq(
         pointLongitude,
         sql`${expected.longitude}`
       );
@@ -36,55 +38,56 @@ export function createGeoPointCoordinatePredicates(
       // ORM may still contain the physical -180 spelling that the value codec
       // presents as +180.
       if (expected.longitude === 180) {
-        longitudeCondition = operators.or(
+        longitudeCondition = op.or(
           longitudeCondition,
-          operators.eq(pointLongitude, sql`${-180}`)
+          op.eq(pointLongitude, sql`${-180}`)
         );
       }
-      return operators.and(
+      return op.and(
         longitudeCondition,
-        operators.eq(latitude(point), sql`${expected.latitude}`)
+        op.eq(latitude(point), sql`${expected.latitude}`)
       );
     },
     withinBounds(point, bounds) {
+      const op = ops();
       const pointLongitude = longitude(point);
-      const latitudeCondition = operators.and(
-        operators.gte(latitude(point), sql`${bounds.south}`),
-        operators.lte(latitude(point), sql`${bounds.north}`)
+      const latitudeCondition = op.and(
+        op.gte(latitude(point), sql`${bounds.south}`),
+        op.lte(latitude(point), sql`${bounds.north}`)
       );
 
       let exactCondition: Sql;
       if (bounds.west === -180 && bounds.east === 180) {
         exactCondition = latitudeCondition;
       } else {
-        const westArm = operators.gte(pointLongitude, sql`${bounds.west}`);
-        const eastArm = operators.lte(pointLongitude, sql`${bounds.east}`);
+        const westArm = op.gte(pointLongitude, sql`${bounds.west}`);
+        const eastArm = op.lte(pointLongitude, sql`${bounds.east}`);
         let longitudeCondition =
           bounds.west > bounds.east
-            ? operators.or(westArm, eastArm)
-            : operators.and(westArm, eastArm);
+            ? op.or(westArm, eastArm)
+            : op.and(westArm, eastArm);
 
         // GeoPoint canonicalizes -180 to +180. A normal interval whose western
         // boundary is -180 still contains that one physical meridian.
         if (bounds.west === -180 && bounds.east < 180) {
-          longitudeCondition = operators.or(
+          longitudeCondition = op.or(
             longitudeCondition,
-            operators.eq(pointLongitude, sql`${180}`)
+            op.eq(pointLongitude, sql`${180}`)
           );
         }
         // The inverse endpoint is the same canonical meridian: an external
         // writer may have stored -180 while the logical interval ends at +180.
         if (bounds.east === 180 && bounds.west > -180) {
-          longitudeCondition = operators.or(
+          longitudeCondition = op.or(
             longitudeCondition,
-            operators.eq(pointLongitude, sql`${-180}`)
+            op.eq(pointLongitude, sql`${-180}`)
           );
         }
-        exactCondition = operators.and(latitudeCondition, longitudeCondition);
+        exactCondition = op.and(latitudeCondition, longitudeCondition);
       }
       const indexCondition = indexableBounds?.(point, bounds);
       return indexCondition
-        ? operators.and(indexCondition, exactCondition)
+        ? op.and(indexCondition, exactCondition)
         : exactCondition;
     },
   };

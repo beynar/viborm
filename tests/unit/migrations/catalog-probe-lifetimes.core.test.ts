@@ -437,6 +437,45 @@ describe("catalog probes for foreign keys and enums", () => {
     );
     expect(dropped?.pre.equals).toBe(true);
     expect(dropped?.post.equals).toBe(false);
+
+    // A table-creation FK whose quoted identifier contains "validate constraint"
+    // must still be classified as a creation (pre: absent), never VALIDATE CONSTRAINT.
+    const fkNamedValidate: DiffOperation = {
+      type: "createTable",
+      table: {
+        name: "post",
+        columns: [
+          { name: "id", type: "TEXT", nullable: false },
+          { name: "authorId", type: "TEXT", nullable: false },
+        ],
+        primaryKey: { name: "post_pkey", columns: ["id"] },
+        indexes: [],
+        uniqueConstraints: [],
+        foreignKeys: [
+          {
+            name: "validate constraint",
+            columns: ["authorId"],
+            referencedTable: "user",
+            referencedColumns: ["id"],
+            onDelete: "cascade",
+            onUpdate: "cascade",
+          },
+        ],
+      },
+    };
+    const createdFk = probeForGeneratedStatement(
+      pg,
+      fkNamedValidate,
+      'ALTER TABLE "reporting"."post" ADD CONSTRAINT "validate constraint" FOREIGN KEY ("authorId") REFERENCES "reporting"."user" ("id")'
+    );
+    expect(createdFk?.pre).toMatchObject({
+      id: "foreign-key:absent:post.validate constraint",
+      equals: false,
+    });
+    expect(createdFk?.post).toMatchObject({
+      id: "foreign-key:validated:exists:post.validate constraint",
+      equals: true,
+    });
   });
 
   test("MySQL foreign key probes carry symbolic namespace and SQLite table rebuilds stay null", () => {

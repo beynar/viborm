@@ -77,4 +77,18 @@ export interface MigrationCapabilities {
   introspectionReadsConstraintNames: boolean;
 }
 
+export function defineCapabilities(
+  overrides: Partial<MigrationCapabilities>
+): MigrationCapabilities {
+  return {
+    supportsNativeEnums: false,
+    supportsAddEnumValueInTransaction: false,
+    supportsIndexTypes: [],
+    supportsNativeArrays: false,
+    supportsAddForeignKeyViaAlter: true,
+    introspectionReadsConstraintNames: true,
+    ...overrides,
+  };
+}
+
 export type { Dialect } from "../../drivers/types";

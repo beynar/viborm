@@ -135,13 +135,14 @@ export async function baselineV1(
           "baseline requires unmarked DB with no open attempt"
         );
       refuseIncompatibleHistory(marker, ledger);
-      assertStructuralRoute(graph, path, "baseline");
-      await command.preflightSchemaRequirements(
-        [requireStateSnapshot(graph, target)],
-        (sql, params) => pinned._executeRaw(sql, params),
-        []
+      await prepareStructuralAdoption(
+        pinned,
+        command,
+        graph,
+        target,
+        path,
+        "baseline"
       );
-      await assertAdoptable(pinned, command, graph, null, path);
       if (control.presence.kind !== "present") {
         await ensureControlTables(pinned, command);
         await commitLockedTransaction(pinned, command);
@@ -243,17 +244,35 @@ export async function reanchorV1(
           `reanchor refuses ${target}: already on marker path.`
         );
       const path = selectRoute(graph, null, target, options.via);
-      assertStructuralRoute(graph, path, "reanchor");
-      await command.preflightSchemaRequirements(
-        [requireStateSnapshot(graph, target)],
-        (sql, params) => pinned._executeRaw(sql, params),
-        []
+      await prepareStructuralAdoption(
+        pinned,
+        command,
+        graph,
+        target,
+        path,
+        "reanchor"
       );
-      await assertAdoptable(pinned, command, graph, null, path);
       await adoptRoute(pinned, command, graph, path, marker);
       return { stateId: target };
     }
   );
+}
+
+async function prepareStructuralAdoption(
+  pinned: AnyDriver,
+  command: Parameters<typeof appendLedger>[1],
+  graph: MigrationGraph,
+  target: Sha256,
+  path: readonly Sha256[],
+  label: "baseline" | "reanchor"
+): Promise<void> {
+  assertStructuralRoute(graph, path, label);
+  await command.preflightSchemaRequirements(
+    [requireStateSnapshot(graph, target)],
+    (sql, params) => pinned._executeRaw(sql, params),
+    []
+  );
+  await assertAdoptable(pinned, command, graph, null, path);
 }
 
 /** Baseline's proof of a root route: no manual, opaque or data-only edge. */
@@ -324,9 +343,6 @@ async function adoptRoute(
         toState: target,
         transitionHash: null,
         direction: "baseline",
-        operationId: null,
-        dispatchId: null,
-        effectState: "none",
       })
     );
   };
@@ -931,9 +947,6 @@ async function finishResolve(
       toState: to,
       transitionHash: attempt.transitionHash,
       direction: "resolve",
-      operationId: null,
-      dispatchId: null,
-      effectState: "none",
     })
   );
 }

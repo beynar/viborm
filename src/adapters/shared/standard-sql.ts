@@ -598,6 +598,19 @@ export const createOnConflictBuilders = (): Pick<
   }),
 });
 
+/** Standard `DEFAULT VALUES` + `RETURNING` + `ON CONFLICT` mutations shared by PostgreSQL and SQLite. */
+export const createOnConflictMutations = (
+  quoteIdent: IdentifierQuoter
+): DatabaseAdapter["mutations"] => ({
+  skipDuplicatesStrategy: "sql",
+  insert: createInsertStatement(quoteIdent),
+  insertAbsent: createInsertAbsent(quoteIdent),
+  insertDefault: (table: Sql): Sql => sql`INSERT INTO ${table} DEFAULT VALUES`,
+  ...createMutationCommands(),
+  returning: (columns: Sql): Sql => sql`RETURNING ${columns}`,
+  ...createOnConflictBuilders(),
+});
+
 export const createMembershipOperators = (): Pick<
   DatabaseAdapter["operators"],
   "in" | "notIn"

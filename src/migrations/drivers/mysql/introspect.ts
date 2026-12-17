@@ -8,10 +8,7 @@
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 import { mysqlStringLiteral } from "../../../adapters/databases/mysql/string-literal";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
-import {
-  readMysqlDecimalListMarker,
-  readStoredDecimalDescriptor,
-} from "../../decimal";
+import { readMysqlDecimalListMarker } from "../../decimal";
 import { parseGeneratedColumnMarker } from "../../generated-column";
 import { decodeUtf8 } from "../../identity";
 import { RAW_INDEX_MARKER_PREFIX, readRawIndexMarker } from "../../raw-index";
@@ -35,6 +32,7 @@ import {
   readViewComment,
   readViewMarker,
 } from "../../view";
+import { requireCatalogDecimalDomain } from "../type-mapping-shared";
 import { groupBy, groupByNested, mapReferentialAction } from "../utils";
 import { type CatalogReader, resolveCatalogNamespace } from "./catalog";
 import {
@@ -193,23 +191,12 @@ function isAutoIncrement(extra: string): boolean {
  */
 function readDecimalDomain(col: MySQLColumn): DecimalDescriptor | undefined {
   if (col.DATA_TYPE === "decimal" && col.NUMERIC_PRECISION !== null) {
-    const descriptor = readStoredDecimalDescriptor(
+    return requireCatalogDecimalDomain(
+      "mysql",
+      col.TABLE_NAME,
+      col.COLUMN_NAME,
       col.NUMERIC_PRECISION,
-      col.NUMERIC_SCALE ?? 0,
-      "mysql"
-    );
-    if (descriptor !== undefined) return descriptor;
-    throw new MigrationError(
-      `MySQL "${col.TABLE_NAME}"."${col.COLUMN_NAME}" DECIMAL(${String(col.NUMERIC_PRECISION)},${String(col.NUMERIC_SCALE ?? 0)}) is outside VibORM's fixed-decimal domain.`,
-      VibORMErrorCode.MIGRATION_INVALID_STATE,
-      {
-        meta: {
-          dialect: "mysql",
-          table: col.TABLE_NAME,
-          column: col.COLUMN_NAME,
-          type: "invalid-catalog-decimal-domain",
-        },
-      }
+      col.NUMERIC_SCALE ?? 0
     );
   }
   if (col.DATA_TYPE !== "json") return undefined;

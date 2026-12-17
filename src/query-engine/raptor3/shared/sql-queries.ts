@@ -41,7 +41,7 @@ import type { ScalarState } from "@schema/scalars/common";
 import {
   type NativeTypeDeclaration,
   nativeTypeFor,
-} from "@schema/scalars/native-types";
+} from "@schema/scalars/native-types-core";
 import { viewFacts } from "@schema/view/facts";
 import { Sql, sql } from "@sql";
 import {
@@ -2313,6 +2313,38 @@ export class SqlQueries extends Queries {
       isView: viewFacts(model) !== undefined,
     };
   }
+  #resolveSelector(
+    model: AnyModel,
+    args: Partial<Arguments>,
+    controls: SqlSelectControls
+  ) {
+    const given =
+      controls.selector ??
+      (args.where === undefined ? undefined : this.#ps(model, args.where));
+    return controls.purpose === undefined
+      ? given
+      : this.#within(model, given, controls.purpose);
+  }
+  #relevanceScore(
+    ft: NonNullable<DatabaseAdapter["fulltext"]>,
+    model: AnyModel,
+    fields: readonly string[],
+    alias: string | undefined,
+    rel: Input
+  ) {
+    return ft.score(
+      this.#fulltextCtx(
+        model,
+        fields,
+        alias,
+        fields.map((f) => this.#col(model, f, alias)),
+        rel.search as string,
+        (rel.mode as FulltextSearchMode | undefined) ?? "plain",
+        rel.language as string | undefined,
+        rel.index as string | undefined
+      )
+    );
+  }
   #relevanceCondition(
     model: AnyModel,
     orderBy: Arguments["orderBy"],
@@ -2334,19 +2366,7 @@ export class SqlQueries extends Queries {
         const gate = this.#fieldGate(model, field, alias);
         if (gate !== undefined) conditions.push(gate);
       }
-      const cols = fields.map((f) => this.#col(model, f, alias));
-      const scored = ft.score(
-        this.#fulltextCtx(
-          model,
-          fields,
-          alias,
-          cols,
-          rel.search as string,
-          (rel.mode as FulltextSearchMode | undefined) ?? "plain",
-          rel.language as string | undefined,
-          rel.index as string | undefined
-        )
-      );
+      const scored = this.#relevanceScore(ft, model, fields, alias, rel);
       if (scored.match) conditions.push(scored.match);
     }
     return conditions.length === 0 ? undefined : this.#and(...conditions);
@@ -3200,19 +3220,7 @@ export class SqlQueries extends Queries {
       const rel = direction as Input;
       const fields = rel.fields as string[];
       const ft = this.#fulltext("orderBy._relevance");
-      const cols = fields.map((f) => this.#col(model, f, alias));
-      const scored = ft.score(
-        this.#fulltextCtx(
-          model,
-          fields,
-          alias,
-          cols,
-          rel.search as string,
-          (rel.mode as FulltextSearchMode | undefined) ?? "plain",
-          rel.language as string | undefined,
-          rel.index as string | undefined
-        )
-      );
+      const scored = this.#relevanceScore(ft, model, fields, alias, rel);
       const orderExpr = scored.orderExpr ?? scored.expr;
       const bestFirst = rel.sort !== "asc";
       const desc = scored.orderDirection === "asc" ? !bestFirst : bestFirst;
@@ -3579,13 +3587,7 @@ export class SqlQueries extends Queries {
     const weights = (rank.weights as number[] | undefined) ?? arms.map(() => 1);
     const keyAliases = keyFields.map((_, idx) => `_k${idx}`);
 
-    const given =
-      controls.selector ??
-      (args.where === undefined ? undefined : this.#ps(model, args.where));
-    const selector =
-      controls.purpose === undefined
-        ? given
-        : this.#within(model, given, controls.purpose);
+    const selector = this.#resolveSelector(model, args, controls);
 
     const ctes: CteEntry[] = [];
     const armRankNames: string[] = [];
@@ -3623,19 +3625,7 @@ export class SqlQueries extends Queries {
           const g = this.#fieldGate(model, f, armAlias);
           if (g !== undefined) gates.push(g);
         }
-        const cols = fields.map((f) => this.#col(model, f, armAlias));
-        const scored = ft.score(
-          this.#fulltextCtx(
-            model,
-            fields,
-            armAlias,
-            cols,
-            rel.search as string,
-            (rel.mode as FulltextSearchMode | undefined) ?? "plain",
-            rel.language as string | undefined,
-            rel.index as string | undefined
-          )
-        );
+        const scored = this.#relevanceScore(ft, model, fields, armAlias, rel);
         if (scored.match) gates.push(scored.match);
         armWhereExtra = gates.length > 0 ? this.#and(...gates) : undefined;
         valExpr = scored.expr;
@@ -3990,13 +3980,7 @@ export class SqlQueries extends Queries {
       this.#readAlias = outerAlias;
       this.#readColumns = outerColumns;
     }
-    const given =
-      controls.selector ??
-      (args.where === undefined ? undefined : this.#ps(model, args.where));
-    const selector =
-      controls.purpose === undefined
-        ? given
-        : this.#within(model, given, controls.purpose);
+    const selector = this.#resolveSelector(model, args, controls);
     const filter = selector ? this.#ls(selector, alias) : undefined;
     const unless =
       controls.unless &&
@@ -4500,18 +4484,12 @@ export class SqlQueries extends Queries {
         const g = this.#fieldGate(projection.model, f, alias);
         if (g !== undefined) gates.push(g);
       }
-      const cols = fields.map((f) => this.#col(projection.model, f, alias));
-      const scoreExpr = ft.score(
-        this.#fulltextCtx(
-          projection.model,
-          fields,
-          alias,
-          cols,
-          rel.search as string,
-          (rel.mode as FulltextSearchMode | undefined) ?? "plain",
-          rel.language as string | undefined,
-          rel.index as string | undefined
-        )
+      const scoreExpr = this.#relevanceScore(
+        ft,
+        projection.model,
+        fields,
+        alias,
+        rel
       ).expr;
       const gatedFallback =
         gates.length > 0

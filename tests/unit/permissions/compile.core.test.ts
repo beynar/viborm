@@ -144,6 +144,11 @@ describe("the acceptance policy (§1.1)", () => {
     expect(createHash("sha256").update(bytes).digest("hex")).toBe(
       "7a3d8cbf3ab1e2ce80a15eeba723bd37df749f82d5a1b79e1e512d469c609763"
     );
+    const publicBytes = JSON.stringify(policy.compile(schema));
+    expect(publicBytes.length).toBe(702_770);
+    expect(createHash("sha256").update(publicBytes).digest("hex")).toBe(
+      "e4f41ade21e38d5910956b5c678bd2ce9cf815d0d55ddfa58293506ba6cbb3ae"
+    );
   });
 
   test("compiles to the same plain data every time", () => {
@@ -2703,5 +2708,26 @@ describe("a model at a time, and a rule checked where it compiles", () => {
       { folder, note }
     );
     expect(() => compiler.acyclic("folder")).toThrow(failure);
+  });
+
+  test("an invalid Date repaired later via setTime matches a fresh compiler without stale caching", () => {
+    const a = s.model({ id: s.string().id(), at: s.dateTime() });
+    const b = s.model({ id: s.string().id(), at: s.dateTime() });
+    const d = new Date(Number.NaN);
+    const config = {
+      actor: v.object({}),
+      models: {
+        a: { read: { at: d } },
+        b: { read: { AND: [{ at: d }, { at: new Date(0) }] } },
+      },
+    };
+    const lazy = policyCompiler(config, { a, b });
+    lazy.model("a");
+    d.setTime(0);
+    const reusedB = JSON.stringify(plain(lazy.model("b")));
+    const freshB = JSON.stringify(
+      plain(policyCompiler(config, { a, b }).model("b"))
+    );
+    expect(reusedB).toBe(freshB);
   });
 });

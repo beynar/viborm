@@ -4,6 +4,7 @@ import {
   type CatalogProbe,
   type CatalogProbeLifetime,
   driverNamespace as namespace,
+  PG_CLASS_NS,
   tableExistsProbe,
 } from "./catalog-runtime";
 import type { MigrationDriver } from "./drivers";
@@ -38,8 +39,6 @@ function mysqlNamespaceParam(
     : stringParam(boundCatalogNamespace(driver));
 }
 
-const PG_CLASS_NS =
-  "pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace";
 const existsSql = (from: string, where: string) =>
   `SELECT EXISTS (SELECT 1 FROM ${from} WHERE ${where})`;
 const strParams = (...values: string[]) => values.map(stringParam);
@@ -415,6 +414,34 @@ function unquoteHeaderIdentifier(token: string): string {
   return token;
 }
 
+function foreignKeyAddProbes(
+  driver: MigrationDriver,
+  tableName: string,
+  fkName: string,
+  upperText: string,
+  mayValidate: boolean
+): { pre: CatalogProbe; post: CatalogProbe } {
+  const fk = (exists: boolean, validation?: "validated" | "unvalidated") =>
+    foreignKeyExistsProbe(
+      driver,
+      tableName,
+      fkName,
+      exists,
+      "stored-artifact",
+      validation
+    );
+  if (driver.dialect === "postgresql") {
+    if (mayValidate && upperText.includes("VALIDATE CONSTRAINT")) {
+      return { pre: fk(true, "unvalidated"), post: fk(true, "validated") };
+    }
+    return {
+      pre: fk(false),
+      post: fk(true, upperText.endsWith("NOT VALID") ? undefined : "validated"),
+    };
+  }
+  return probePair(true, (exists) => fk(exists));
+}
+
 function createdForeignKeyProbes(
   driver: MigrationDriver,
   tableName: string,
@@ -429,28 +456,12 @@ function createdForeignKeyProbes(
   const name = unquoteHeaderIdentifier(match[1]!);
   const fk = foreignKeys.find((item) => item.name === name);
   if (!fk) return null;
-  if (driver.dialect === "postgresql") {
-    const notValid = statement.trim().toUpperCase().endsWith("NOT VALID");
-    return {
-      pre: foreignKeyExistsProbe(
-        driver,
-        tableName,
-        fk.name,
-        false,
-        "stored-artifact"
-      ),
-      post: foreignKeyExistsProbe(
-        driver,
-        tableName,
-        fk.name,
-        true,
-        "stored-artifact",
-        notValid ? undefined : "validated"
-      ),
-    };
-  }
-  return probePair(true, (exists) =>
-    foreignKeyExistsProbe(driver, tableName, fk.name, exists, "stored-artifact")
+  return foreignKeyAddProbes(
+    driver,
+    tableName,
+    fk.name,
+    statement.trim().toUpperCase(),
+    false
   );
 }
 
@@ -597,62 +608,20 @@ export function probeForGeneratedStatement(
           "stored-artifact"
         )
       );
-    case "addForeignKey": {
+    case "addForeignKey":
       if (
         (driver.dialect !== "postgresql" && driver.dialect !== "mysql") ||
         !text.startsWith("ALTER TABLE")
       ) {
         return null;
       }
-      if (driver.dialect === "postgresql") {
-        if (text.includes("VALIDATE CONSTRAINT")) {
-          return {
-            pre: foreignKeyExistsProbe(
-              driver,
-              operation.tableName,
-              operation.fk.name,
-              true,
-              "stored-artifact",
-              "unvalidated"
-            ),
-            post: foreignKeyExistsProbe(
-              driver,
-              operation.tableName,
-              operation.fk.name,
-              true,
-              "stored-artifact",
-              "validated"
-            ),
-          };
-        }
-        return {
-          pre: foreignKeyExistsProbe(
-            driver,
-            operation.tableName,
-            operation.fk.name,
-            false,
-            "stored-artifact"
-          ),
-          post: foreignKeyExistsProbe(
-            driver,
-            operation.tableName,
-            operation.fk.name,
-            true,
-            "stored-artifact",
-            text.endsWith("NOT VALID") ? undefined : "validated"
-          ),
-        };
-      }
-      return probePair(true, (exists) =>
-        foreignKeyExistsProbe(
-          driver,
-          operation.tableName,
-          operation.fk.name,
-          exists,
-          "stored-artifact"
-        )
+      return foreignKeyAddProbes(
+        driver,
+        operation.tableName,
+        operation.fk.name,
+        text,
+        true
       );
-    }
     case "dropForeignKey":
       if (
         (driver.dialect !== "postgresql" && driver.dialect !== "mysql") ||

@@ -66,7 +66,7 @@ import {
   type RenameTableOperation,
   type ViewBodyWriter,
 } from "../base";
-import type { MigrationCapabilities } from "../types";
+import { defineCapabilities, type MigrationCapabilities } from "../types";
 import { surrealControlDialect } from "./control";
 import { surrealViewWriter } from "./view";
 
@@ -275,15 +275,10 @@ export class SurrealMigrationDriver extends MigrationDriver {
   readonly dialect = "surrealql";
   readonly driverName = "surrealql";
   override readonly controlDialect = surrealControlDialect;
-  readonly capabilities: MigrationCapabilities = {
-    supportsNativeEnums: false,
-    supportsAddEnumValueInTransaction: false,
+  readonly capabilities: MigrationCapabilities = defineCapabilities({
     supportsIndexTypes: ["btree", "hash", "gin", "gist", "fulltext", "spatial"],
     supportsNativeArrays: true,
-    // A forward reference is added once its table exists, which a field needs.
-    supportsAddForeignKeyViaAlter: true,
-    introspectionReadsConstraintNames: true,
-  };
+  });
 
   /**
    * An index is built from committed rows, so it cannot share a transaction with

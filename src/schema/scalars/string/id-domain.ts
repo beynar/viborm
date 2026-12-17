@@ -26,7 +26,7 @@ import {
   type NativeDialect,
   type NativeTypeDeclaration,
   nativeTypeFor,
-} from "../native-types";
+} from "../native-types-core";
 
 // =============================================================================
 // THE DECLARED DOMAIN

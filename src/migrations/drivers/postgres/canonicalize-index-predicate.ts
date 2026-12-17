@@ -45,6 +45,9 @@
  * `CREATE INDEX`, so this widens nothing.
  */
 
+import { PG_CLASS_NS } from "../../catalog-runtime";
+import { pgEscapeIdentifier } from "./runtime";
+
 const SCRATCH_VIEW_PREFIX = "viborm_index_predicate_";
 const TRAILING_SEMICOLON = /;\s*$/;
 const UUID_DASHES = /-/g;
@@ -58,10 +61,6 @@ type RawExecutor = <T>(
 export type BatchExecutor = <T>(
   statements: readonly string[]
 ) => Promise<ReadonlyArray<{ rows: T[] }>>;
-
-function quoteIdentifier(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
-}
 
 function quoteLiteral(text: string): string {
   return `'${text.replace(/'/g, "''")}'`;
@@ -112,14 +111,14 @@ export async function canonicalizeIndexPredicates(
     const scratch = `${SCRATCH_VIEW_PREFIX}${crypto.randomUUID().replace(UUID_DASHES, "")}_`;
     const names = live.map((position) => `${scratch}${position}`);
     const views = names.map(
-      (name) => `${quoteIdentifier(namespace)}.${quoteIdentifier(name)}`
+      (name) => `${pgEscapeIdentifier(namespace)}.${pgEscapeIdentifier(name)}`
     );
     const results = await run<{ name: string; definition: string | null }>([
       ...live.map(
         (position, index) =>
           `CREATE VIEW ${views[index]} AS ${queries[position]}`
       ),
-      `SELECT c.relname AS name, pg_catalog.pg_get_viewdef(c.oid) AS definition FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${quoteLiteral(namespace)} AND c.relname IN (${names.map(quoteLiteral).join(", ")})`,
+      `SELECT c.relname AS name, pg_catalog.pg_get_viewdef(c.oid) AS definition FROM ${PG_CLASS_NS} WHERE n.nspname = ${quoteLiteral(namespace)} AND c.relname IN (${names.map(quoteLiteral).join(", ")})`,
       `DROP VIEW ${views.join(", ")}`,
     ]);
     const answers = new Map(

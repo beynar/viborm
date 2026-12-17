@@ -31,10 +31,7 @@ import {
   installGeoPointSql,
   type TextMatch,
 } from "../../database-adapter";
-import {
-  BATCH_REFS_TABLE,
-  createOnConflictBatchRefs,
-} from "../../shared/batch-refs";
+import { createOnConflictBatchRefs } from "../../shared/batch-refs";
 import {
   type ExactIntegerArithmetic,
   halfEvenQuotient,
@@ -57,15 +54,12 @@ import {
   createDirectionOrderBy,
   createExistenceOperators,
   createIdentifiers,
-  createInsertAbsent,
-  createInsertStatement,
   createLogicalOperators,
   createMembershipOperators,
-  createMutationCommands,
   createNativeNullsOrderBy,
   createNullOperators,
   createNumericSetOperations,
-  createOnConflictBuilders,
+  createOnConflictMutations,
   createRangeOperators,
   createRawSql,
   createRelationFilters,
@@ -833,20 +827,7 @@ const SQLITE_SET = {
     )}`,
 };
 
-const SQLITE_MUTATIONS = {
-  skipDuplicatesStrategy: "sql" as const,
-  insert: createInsertStatement(quoteIdent),
-  insertAbsent: createInsertAbsent(quoteIdent),
-  insertDefault: (table: Sql): Sql => sql`INSERT INTO ${table} DEFAULT VALUES`,
-
-  ...createMutationCommands(),
-
-  // SQLite 3.35+ supports RETURNING
-  returning: (columns: Sql): Sql => sql`RETURNING ${columns}`,
-
-  // SQLite uses same ON CONFLICT syntax as PostgreSQL (3.24+/3.35+)
-  ...createOnConflictBuilders(),
-};
+const SQLITE_MUTATIONS = createOnConflictMutations(quoteIdent);
 
 const sqliteAssert =
   (not: string) =>
@@ -978,19 +959,16 @@ function createSqliteGeoPoint(adapter: SQLiteAdapter): GeoPointSql {
     adapter.json.numberAtPath(point, ["longitude"]);
   const latitude = (point: Sql): Sql =>
     adapter.json.numberAtPath(point, ["latitude"]);
-  const ops = {
-    and: (...conditions: Sql[]) => adapter.operators.and(...conditions),
-    or: (...conditions: Sql[]) => adapter.operators.or(...conditions),
-    eq: (left: Sql, right: Sql) => adapter.operators.eq(left, right),
-    gte: (left: Sql, right: Sql) => adapter.operators.gte(left, right),
-    lte: (left: Sql, right: Sql) => adapter.operators.lte(left, right),
-  };
   return {
     value: (pointLongitude, pointLatitude) =>
       sql`json_object('longitude', ${adapter.json.document(adapter.json.number(pointLongitude))}, 'latitude', ${adapter.json.document(adapter.json.number(pointLatitude))})`,
     longitude,
     latitude,
-    ...createGeoPointCoordinatePredicates(longitude, latitude, ops),
+    ...createGeoPointCoordinatePredicates(
+      longitude,
+      latitude,
+      () => adapter.operators
+    ),
   };
 }
 
@@ -998,19 +976,8 @@ function createSqliteBatchRefs(
   adapter: SQLiteAdapter,
   temporaryObjects: boolean
 ): BatchReferenceSqlAdapter {
-  const table = sql.raw(quoteIdent(BATCH_REFS_TABLE));
-  const create = sql.raw(
-    temporaryObjects
-      ? "CREATE TEMP TABLE IF NOT EXISTS"
-      : "CREATE TABLE IF NOT EXISTS"
-  );
   return createOnConflictBatchRefs({
-    table,
-    batchIdColumn: sql.raw('"batch_id"'),
-    keyColumn: sql.raw('"ref_key"'),
-    valueColumn: sql.raw('"ref_value"'),
-    createTable: sql`${create} ${table} ("batch_id" TEXT NOT NULL, "ref_key" TEXT NOT NULL, "ref_value" TEXT, PRIMARY KEY ("batch_id", "ref_key"))`,
-    castValue: (valueSql) => sql`CAST((${valueSql}) AS TEXT)`,
+    temporaryObjects,
     lastInsertId: () => adapter.lastInsertId(),
   });
 }
