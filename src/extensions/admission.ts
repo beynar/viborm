@@ -316,6 +316,7 @@ function admitModelWhere(
         type !== "blob" &&
         type !== "vector" &&
         type !== "point" &&
+        type !== "decimal" &&
         typeof inputValue === "object" &&
         inputValue !== null &&
         ValueWord.is(inputValue)

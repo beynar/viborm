@@ -1307,7 +1307,8 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
     admitR5Full(makeInterleavedFilter())
   );
 
-  // Structural Sql on nullable decimal is rejected (decimal closes SQL fragments).
+  // Structural Sql on nullable decimal AND a ValueWord whose `value()` returns a Sql
+  // fragment are both rejected by `decimalComparisonOperand`.
   const decSql = {
     strings: sqlFragment.strings,
     values: sqlFragment.values,
@@ -1318,6 +1319,22 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
       extension(
         "decimal-sql-forbidden",
         rule({ item: { root: { decN: decSql } as never } })
+      ),
+      r5Schema
+    )
+  ).toThrow(ClientInitializationError);
+  const sqlReturningWord = arg("tenant") as unknown as {
+    value: () => unknown;
+  };
+  Object.defineProperty(sqlReturningWord, "value", {
+    value: () => sqlFragment,
+  });
+  expect(() =>
+    rulesOf(
+      extension(
+        "decimal-sql-word-forbidden",
+        args({ tenant: bound(v.string()) }),
+        rule({ item: { root: { decN: sqlReturningWord } as never } })
       ),
       r5Schema
     )
