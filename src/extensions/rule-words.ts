@@ -83,8 +83,6 @@ export abstract class PredicateWord {
   value?(at: Admitting): object;
   /** What admission puts where the word stands as a filter. */
   filter?(at: Admitting): FilterWord;
-  /** What a non-record `when`/`unless` builds directly for the scalar fast path. */
-  condition?(at: Admitting): object;
   /** What a field of default or kept data writes for the word. */
   stamp?(): unknown;
   /** A `when`, an `unless` or a `provided`: which, its argument, its test and what it applies. */
@@ -212,9 +210,6 @@ export class ArgTestFilter extends PredicateWord {
     this.arg = tested;
     this.test = test;
     this.then = then;
-  }
-  override condition(at: Admitting): object {
-    return new Choice(this.arg.value(at), { equals: this.test });
   }
   override filter(at: Admitting): FilterWord {
     const test = testOf(this.test);

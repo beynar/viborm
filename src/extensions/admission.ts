@@ -17,18 +17,28 @@ import type {
 import type { Input } from "@query-engine/raptor3/shared/schema";
 import { memo } from "@query-engine/raptor3/shared/schema";
 import { isFieldRef } from "@schema/field-ref";
-import type { ModelState } from "@schema/model";
+import type { AnyModel, ModelState } from "@schema/model";
 import { isPlainRecord } from "@schema/relation/terminal";
 import { isSql } from "@sql";
 import { createSchemaRegistry } from "@validation/builder";
-import { validateSchema } from "@validation/primitives/helpers";
+import type { ModelSchemas } from "@validation/model";
+import {
+  fail,
+  issuesUnder,
+  ok,
+  validateArray,
+  validateSchema,
+} from "@validation/primitives/helpers";
+import { runInOperandScope } from "@validation/primitives/operand";
 import {
   type AdmittedFilters,
-  admitNodes,
+  admitConditionNode,
   admittingDomainPredicate,
   type FilterWord,
+  valueNodeOf,
 } from "@validation/primitives/parameter";
-import type { SchemaRegistryLookup } from "@validation/types";
+import type { SchemaRegistryLookup, ValidationResult } from "@validation/types";
+import { isRecord } from "@validation/value-guards";
 import type { AdmittedArgs } from "./arguments";
 import type { ResolvedExtensionChain } from "./chain-state";
 import type { Projection } from "./projection";
@@ -232,211 +242,161 @@ export interface Admission {
   reads?: CallReads;
 }
 
-/** Plain non-array object record. */
-const isPlainObj = (value: unknown): value is Record<string, unknown> =>
-  isPlainRecord(value) && !Array.isArray(value);
-
-const getDesc = Object.getOwnPropertyDescriptor;
-
-type ReadEntry = readonly [object, PropertyKey, unknown, boolean];
-
-/** Own enumerable data property; records the read for fallback replay. */
-const ownData = (
-  obj: object,
-  key: PropertyKey,
-  log: ReadEntry[]
-): { readonly value: unknown } | undefined => {
-  const desc = getDesc(obj, key);
-  if (!(desc?.enumerable && desc.get === undefined)) return undefined;
-  const value = Reflect.get(obj, key);
-  log.push([obj, key, value, !(desc.configurable || desc.writable)]);
-  return { value };
-};
-
-/** WeakMap view that maps replay proxies back to their original predicate nodes. */
-class AliasMap<V> extends WeakMap<object, V> {
-  readonly #i: WeakMap<object, V>;
-  readonly #o: WeakMap<object, object>;
-  constructor(inner: WeakMap<object, V>, origins: WeakMap<object, object>) {
-    super();
-    this.#i = inner;
-    this.#o = origins;
-  }
-  override get(key: object): V | undefined {
-    return this.#i.get(this.#o.get(key) ?? key);
-  }
-  override set(key: object, value: V): this {
-    this.#i.set(this.#o.get(key) ?? key, value);
-    return this;
-  }
-}
-
-/** Replay properties read by `admitFast` once on fallback so stateful proxies are never read twice. */
-const replayReads = (
-  root: unknown,
-  log: readonly ReadEntry[]
-): {
-  readonly input: unknown;
-  readonly origins: WeakMap<object, object>;
-} => {
-  const reads = new Map<
-    object,
-    { readonly m: Map<PropertyKey, unknown>; f: boolean }
-  >();
-  for (const [obj, key, val, isFixed] of log) {
-    let slot = reads.get(obj);
-    if (!slot) reads.set(obj, (slot = { m: new Map(), f: false }));
-    slot.m.set(key, val);
-    if (isFixed) slot.f = true;
-  }
-  const wrapped = new WeakMap<object, object>();
-  const origins = new WeakMap<object, object>();
-  const wrap = (v: unknown): unknown => {
-    if (typeof v !== "object" || v === null) return v;
-    const slot = reads.get(v);
-    if (!slot) return v;
-    let out = wrapped.get(v);
-    if (out) return out;
-    let base: object = v;
-    if (slot.f) {
-      const isArr = Array.isArray(v);
-      base = isArr
-        ? new Array(v.length)
-        : Object.create(Object.getPrototypeOf(v));
-      for (const key of Reflect.ownKeys(v)) {
-        if (isArr && key === "length") continue;
-        Object.defineProperty(base, key, {
-          ...getDesc(v, key)!,
-          configurable: true,
-        });
-      }
-    }
-    out = new Proxy(base, {
-      get(_target, key, receiver) {
-        if (slot.m.has(key)) {
-          const held = slot.m.get(key);
-          slot.m.delete(key);
-          return wrap(held);
-        }
-        return wrap(Reflect.get(v, key, receiver));
-      },
-    });
-    wrapped.set(v, out);
-    origins.set(out, v);
-    return out;
-  };
-  return { input: wrap(root), origins };
-};
+const isKnownWhereKey = (
+  scalars: ModelState["scalars"],
+  relations: ModelState["relations"],
+  key: string
+): boolean =>
+  Object.hasOwn(scalars, key) ||
+  Object.hasOwn(relations, key) ||
+  key === "AND" ||
+  key === "OR" ||
+  key === "NOT";
 
 /**
- * Admit a simple scalar-only predicate directly without materializing the
- * model's full `where` schema, producing the exact normalized `Input` shape
- * (`{ field: { equals } }`, `{ field: { not: { equals: null } } }`, `AND`,
- * `when`/`unless`). Checks accessors before reading any value, evaluates
- * conditions in schema traversal order, and memoizes shared sub-predicates so
- * DAGs remain O(unique nodes) with preserved reference identity.
+ * Admit one model's `where` predicate in a single authoritative traversal.
+ *
+ * Mirrors `scopeOperands(conditionNodeOr(whereSchema, model), model)` while
+ * avoiding `registry.getModelSchemas(model)` whenever every visited field is a
+ * simple scalar predicate (`null`, `{ not: null }`, `arg(...)`, `now`, `Sql`)
+ * or logical combinator (`AND`, `OR`, `NOT`, `when`/`unless`/`provided`).
+ * Any complex scalar filter, relation filter, or invalid input delegates only
+ * that field's schema lazily, so no object, proxy, getter, or array length is
+ * ever inspected twice.
  */
-function admitFast(
-  state: ModelState,
-  root: object,
+function admitModelWhere(
+  model: AnyModel,
+  predicate: unknown,
+  registry: SchemaRegistryLookup<Schema>,
   at: Admitting,
-  vals: object[],
-  conds: object[],
-  byModel: WeakMap<object, { readonly value?: unknown }> | undefined,
-  built: Map<object, unknown>,
-  log: ReadEntry[]
-): unknown {
-  const { scalars, relations } = state;
-  const hasField = (name: string) =>
-    Object.hasOwn(scalars, name) || Object.hasOwn(relations, name);
-  const visiting = new Set<object>();
+  seen: AdmittedFilters
+): ValidationResult<unknown> {
+  const { scalars, relations } = model["~"].state;
+  let modelSchemas: ModelSchemas<AnyModel> | undefined;
+  const getSchemas = () => (modelSchemas ??= registry.getModelSchemas(model));
 
-  const walk = (node: unknown): unknown => {
-    if (typeof node !== "object" || node === null) return undefined;
-    const hit = byModel?.get(node)?.value ?? built.get(node);
-    if (hit !== undefined) return hit;
-    if (visiting.has(node)) return undefined;
-    visiting.add(node);
-    let out: unknown;
-    if (node instanceof PredicateWord) {
-      const { kind, test } = node;
-      if (
-        (kind !== "when" && kind !== "unless") ||
-        hasField("OR") ||
-        (kind === "when" && hasField("NOT")) ||
-        isPlainRecord(test)
-      )
-        return undefined;
-      const condition = node.condition!(at);
-      conds.push(condition);
-      log.push([node, "then", node.then, Object.isFrozen(node)]);
-      const inner = walk(node.then);
-      if (inner === undefined) return undefined;
-      out = { OR: [kind === "when" ? { NOT: condition } : condition, inner] };
-    } else if (isPlainObj(node)) {
-      const record: Record<string, unknown> = {};
-      for (const key of Object.keys(node)) {
-        const desc = ownData(node, key, log);
-        if (!desc) return undefined;
-        const val = desc.value;
-        if (Object.hasOwn(scalars, key)) {
-          const scalar = scalars[key]!["~"].state;
-          const { type } = scalar;
-          if (scalar.schema !== undefined || scalar.array || type === "json")
-            return undefined;
-          if (val === null) {
-            if (!scalar.nullable) return undefined;
-            record[key] = { equals: null };
-          } else if (val instanceof PredicateWord && val.stamp !== undefined) {
-            if (type === "blob" || type === "vector" || type === "point")
-              return undefined;
-            const param = val.value!(at);
-            vals.push(param);
-            record[key] = { equals: param };
-          } else if (
-            scalar.nullable &&
-            isPlainObj(val) &&
-            !isFieldRef(val) &&
-            !isSql(val)
-          ) {
-            const keys = Reflect.ownKeys(val);
-            if (
-              keys.length !== 1 ||
-              keys[0] !== "not" ||
-              ownData(val, "not", log)?.value !== null
-            )
-              return undefined;
-            record[key] = { not: { equals: null } };
-          } else {
-            return undefined;
-          }
-          continue;
-        }
-        if (
-          key !== "AND" ||
-          Object.hasOwn(relations, "AND") ||
-          !Array.isArray(val)
-        )
-          return undefined;
-        const items: unknown[] = [];
-        for (let i = 0; i < val.length; i++) {
-          const itemDesc = ownData(val, String(i), log);
-          const item = itemDesc && walk(itemDesc.value);
-          if (item === undefined) return undefined;
-          items.push(item);
-        }
-        record.AND = items;
-      }
-      out = record;
-    } else {
-      return undefined;
+  const admitLogical = (
+    key: string,
+    inputValue: unknown
+  ): ValidationResult<unknown> => {
+    if (key === "OR") return validateArray(inputValue, walk);
+    let isArr: boolean;
+    try {
+      isArr = Array.isArray(inputValue);
+    } catch {
+      return fail("Could not inspect array");
     }
-    visiting.delete(node);
-    built.set(node, out);
-    return out;
+    return isArr
+      ? validateArray(inputValue, walk)
+      : isRecord(inputValue)
+        ? walk(inputValue)
+        : fail("Expected object, or Expected array");
   };
 
-  return walk(root);
+  const admitScalar = (
+    key: string,
+    inputValue: unknown
+  ): ValidationResult<unknown> => {
+    const scalar = scalars[key]!["~"].state;
+    const { type } = scalar;
+    if (scalar.schema === undefined && !scalar.array && type !== "json") {
+      if (inputValue === null && scalar.nullable) return ok({ equals: null });
+      const canCompare =
+        type !== "blob" && type !== "vector" && type !== "point";
+      if (canCompare && typeof inputValue === "object" && inputValue !== null) {
+        const param = valueNodeOf(inputValue);
+        if (param !== undefined) return ok({ equals: param });
+      }
+      if (
+        scalar.nullable &&
+        isPlainRecord(inputValue) &&
+        !Array.isArray(inputValue)
+      ) {
+        if (canCompare && isFieldRef(inputValue))
+          return validateSchema(getSchemas().scalars[key]!.filter, inputValue);
+        if (canCompare && isSql(inputValue)) return ok({ equals: inputValue });
+        const keys: string[] = [];
+        for (const k in inputValue) keys.push(k);
+        if (keys.length === 1 && keys[0] === "not") {
+          const notVal = inputValue.not;
+          return notVal === null
+            ? ok({ not: { equals: null } })
+            : validateSchema(getSchemas().scalars[key]!.filter, {
+                not: notVal,
+              });
+        }
+        const copy: Record<string, unknown> = Object.create(
+          Object.getPrototypeOf(inputValue)
+        );
+        for (const k of keys) {
+          Object.defineProperty(
+            copy,
+            k,
+            k === "strings"
+              ? { enumerable: true, value: undefined }
+              : { enumerable: true, get: () => inputValue[k] }
+          );
+        }
+        return validateSchema(getSchemas().scalars[key]!.filter, copy);
+      }
+    }
+    return validateSchema(getSchemas().scalars[key]!.filter, inputValue);
+  };
+
+  const validateObject = (value: unknown): ValidationResult<unknown> => {
+    if (!isRecord(value)) return validateSchema(getSchemas().core.where, value);
+    const keys: string[] = [];
+    for (const key in value) keys.push(key);
+    const output: Record<string, unknown> = {};
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      const isScalar = Object.hasOwn(scalars, key);
+      const isRel = !isScalar && Object.hasOwn(relations, key);
+      const isLogical =
+        !(isScalar || isRel) &&
+        (key === "AND" || key === "OR" || key === "NOT");
+      if (!(isScalar || isRel || isLogical)) {
+        return { issues: [{ message: `Unknown key: ${key}`, path: [key] }] };
+      }
+      const inputValue = value[key];
+      if (inputValue === undefined) continue;
+      const res = isScalar
+        ? admitScalar(key, inputValue)
+        : isLogical
+          ? admitLogical(key, inputValue)
+          : validateSchema(
+              (getSchemas().relations[key] ?? getSchemas().polymorphic[key])!
+                .filter,
+              inputValue
+            );
+      if (res.issues) {
+        for (let j = i + 1; j < keys.length; j++) {
+          const later = keys[j]!;
+          if (!isKnownWhereKey(scalars, relations, later)) {
+            return {
+              issues: [{ message: `Unknown key: ${later}`, path: [later] }],
+            };
+          }
+        }
+        return { issues: issuesUnder(key, res.issues) };
+      }
+      output[key] = res.value;
+    }
+    return ok(output);
+  };
+
+  const walk = (node: unknown): ValidationResult<unknown> =>
+    admitConditionNode(model, node, validateObject);
+
+  const value = (word: unknown): object | undefined =>
+    word instanceof PredicateWord ? word.value?.(at) : undefined;
+  const filter = (word: object): FilterWord | undefined =>
+    word instanceof PredicateWord ? word.filter?.(at) : undefined;
+  return admittingDomainPredicate(
+    { value, filter },
+    () => runInOperandScope(model, () => walk(predicate)),
+    seen
+  );
 }
 
 /** Whether every scalar of the schema reads its value with the engine's own schema. */
@@ -488,71 +448,19 @@ export function admitLayer(
   ): Input => {
     const model = schema[name]!;
     const seen = memo(parsed, of, () => new WeakMap());
-    let byModel = seen.get(model);
-    let admitted: unknown;
-    const log: ReadEntry[] = [];
-    if (typeof predicate === "object" && predicate !== null) {
-      admitted = byModel?.get(predicate)?.value;
-      if (admitted === undefined) {
-        const probe: Admitting = { references: new Set(), schema, registry };
-        const vals: object[] = [];
-        const conds: object[] = [];
-        const built = new Map<object, unknown>();
-        admitted = admitFast(
-          model["~"].state,
-          predicate,
-          probe,
-          vals,
-          conds,
-          byModel,
-          built,
-          log
-        );
-        if (admitted !== undefined) {
-          if (byModel === undefined) seen.set(model, (byModel = new WeakMap()));
-          for (const [k, v] of built) byModel.set(k, { value: v });
-          for (const ref of probe.references) references.add(ref);
-          admitting.reads ??= probe.reads;
-          admitNodes(vals, conds);
-        }
-      }
-    }
-    if (admitted === undefined) {
-      const where = registry.getModelSchemas(model).core.where;
-      const replayed = log.length > 0 ? replayReads(predicate, log) : undefined;
-      const at: Admitting = { references, schema, registry };
-      const value = (word: unknown): object | undefined =>
-        word instanceof PredicateWord ? word.value?.(at) : undefined;
-      const filter = (word: object): FilterWord | undefined =>
-        word instanceof PredicateWord ? word.filter?.(at) : undefined;
-      let restore: WeakMap<object, { readonly value?: unknown }> | undefined;
-      if (replayed) {
-        restore = byModel ?? new WeakMap();
-        seen.set(model, new AliasMap(restore, replayed.origins));
-      }
-      let result: ReturnType<typeof validateSchema>;
-      try {
-        result = admittingDomainPredicate(
-          { value, filter },
-          () => validateSchema(where, replayed ? replayed.input : predicate),
-          seen
-        );
-      } finally {
-        if (restore) seen.set(model, restore);
-      }
-      admitting.reads ??= at.reads;
-      if (result.issues) {
-        const [issue] = result.issues;
-        return refuse(
-          name,
-          place,
-          `at "${issue!.path?.map(String).join(".") || "root"}": ${issue!.message}`
-        );
-      }
-      admitted = result.value;
+    const at: Admitting = { references, schema, registry };
+    const result = admitModelWhere(model, predicate, registry, at, seen);
+    admitting.reads ??= at.reads;
+    if (result.issues) {
+      const [issue] = result.issues;
+      return refuse(
+        name,
+        place,
+        `at "${issue!.path?.map(String).join(".") || "root"}": ${issue!.message}`
+      );
     }
     // The model's where schema (or the scalar fast path) admitted the predicate: an Input.
-    return admitted as Input;
+    return result.value as Input;
   };
   const admitting: Admission = { schema, admit, refuse };
   const references: References = new Set();

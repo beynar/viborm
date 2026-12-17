@@ -920,26 +920,294 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
     admitFull(makeOneShotArr()).value
   );
 
-  // Proxy-wrapped `Sql` operand hiding `strings`/`values` via `ownKeys`.
+  // Proxy-wrapped structural `Sql` operand (including `toStatement` and one-shot `strings`)
+  // hiding `strings`/`values` via `ownKeys`.
   const sqlFragment = sql`1`;
-  const proxiedSql = new Proxy(
-    {
-      strings: sqlFragment.strings,
-      values: sqlFragment.values,
-      not: null,
-    },
-    { ownKeys: () => ["not"] }
-  );
+  const makeProxiedSql = () => {
+    let seenStrings = 0;
+    return new Proxy(
+      {
+        strings: sqlFragment.strings,
+        values: sqlFragment.values,
+        toStatement: sqlFragment.toStatement.bind(sqlFragment),
+        not: null,
+      },
+      {
+        ownKeys: () => ["not"],
+        get(target, prop, receiver) {
+          if (prop === "strings")
+            return seenStrings++ === 0 ? target.strings : undefined;
+          return Reflect.get(target, prop, receiver);
+        },
+      }
+    );
+  };
   const [proxiedSqlLayer] = rulesOf(
     extension(
       "proxied-sql-not",
-      rule({ all: { root: { strN: proxiedSql } as never } })
+      rule({ all: { root: { strN: makeProxiedSql() } as never } })
     ),
     schema
   );
-  expect(proxiedSqlLayer?.models.all?.root).toEqual(
-    admitFull({ strN: proxiedSql }).value
+  const proxiedSqlResult = proxiedSqlLayer?.models.all?.root as {
+    strN: { equals: unknown };
+  };
+  expect(proxiedSqlResult.strN.equals).toBeDefined();
+  expect((proxiedSqlResult.strN as { not?: unknown }).not).toBeUndefined();
+
+  // Fake structural Sql whose `strings` returns non-array on read #1 and array on read #2
+  // stays rejected instead of turning into a valid Sql on a second read.
+  const makeFakeSql = () => {
+    let seenStrings = 0;
+    return {
+      get strings() {
+        return seenStrings++ === 0 ? "not-array" : ["1"];
+      },
+      values: [],
+      toStatement: sqlFragment.toStatement.bind(sqlFragment),
+    };
+  };
+  expect(() =>
+    rulesOf(
+      extension(
+        "fake-sql-oneshot",
+        rule({ all: { root: { strN: makeFakeSql() } as never } })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+
+  // One-shot `AND` array length Proxy (`2` then `0`), one-shot `ownKeys` Proxy,
+  // and one-shot Proxy around `when(...).then` preserve tenant restrictions.
+  const makeOneShotLen = () => {
+    let reads = 0;
+    return {
+      AND: new Proxy([{ id: "lit" }, { strN: tenantArg }] as unknown[], {
+        get(target, key, receiver) {
+          return key === "length"
+            ? reads++ === 0
+              ? 2
+              : 0
+            : Reflect.get(target, key, receiver);
+        },
+      }),
+    };
+  };
+  const [oneShotLenLayer] = rulesOf(
+    extension(
+      "one-shot-len",
+      args({ tenant: bound(v.string()) }),
+      rule({ all: { root: makeOneShotLen() as never } })
+    ),
+    schema
   );
+  expect(oneShotLenLayer?.references).toEqual(["tenant"]);
+  expect(oneShotLenLayer?.models.all?.root).toEqual(
+    admitFull(makeOneShotLen()).value
+  );
+
+  const makeOneShotKeys = () => {
+    let reads = 0;
+    return new Proxy(
+      { strN: tenantArg, id: "lit" },
+      { ownKeys: () => (reads++ === 0 ? ["strN", "id"] : []) }
+    );
+  };
+  const [oneShotKeysLayer] = rulesOf(
+    extension(
+      "one-shot-keys",
+      args({ tenant: bound(v.string()) }),
+      rule({ all: { root: makeOneShotKeys() as never } })
+    ),
+    schema
+  );
+  expect(oneShotKeysLayer?.references).toEqual(["tenant"]);
+  expect(oneShotKeysLayer?.models.all?.root).toEqual(
+    admitFull(makeOneShotKeys()).value
+  );
+
+  const makeOneShotWhen = () => {
+    let reads = 0;
+    return new Proxy(when(arg("mode"), "a", { strN: tenantArg }), {
+      get(target, prop, receiver) {
+        if (prop === "then")
+          return reads++ === 0 ? Reflect.get(target, prop, receiver) : {};
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+  };
+  const [oneShotWhenLayer] = rulesOf(
+    extension(
+      "one-shot-when",
+      args({
+        mode: oneOf("a", "b").default("a"),
+        tenant: bound(v.string()),
+      }),
+      rule({ all: { root: makeOneShotWhen() as never } })
+    ),
+    schema
+  );
+  expect(oneShotWhenLayer?.references).toEqual(["mode", "tenant"]);
+  expect(oneShotWhenLayer?.models.all?.root).toEqual(
+    admitFull(makeOneShotWhen()).value
+  );
+
+  // Ordinary getter reading `this` from a WeakMap preserves exact receiver identity.
+  const makeWeakMapGetter = () => {
+    const values = new WeakMap<object, unknown>();
+    const pred = {
+      id: "lit",
+      get strN() {
+        return values.get(this);
+      },
+    };
+    values.set(pred, tenantArg);
+    return pred;
+  };
+  const [weakMapLayer] = rulesOf(
+    extension(
+      "weakmap-getter",
+      args({ tenant: bound(v.string()) }),
+      rule({ all: { root: makeWeakMapGetter() as never } })
+    ),
+    schema
+  );
+  expect(weakMapLayer?.references).toEqual(["tenant"]);
+  expect(weakMapLayer?.models.all?.root).toEqual(
+    admitFull(makeWeakMapGetter()).value
+  );
+
+  // Shared `{ not: null }` Proxy reused across two nullable fields preserves distinct reads.
+  const sharedNotSchema = {
+    pair: s.model({
+      id: s.string().id(),
+      a: s.string().nullable(),
+      b: s.string().nullable(),
+    }),
+  };
+  const makeSharedNotPair = () => {
+    let reads = 0;
+    const shared = new Proxy(
+      { not: null as unknown },
+      {
+        get(target, prop, receiver) {
+          if (prop === "not") return reads++ === 0 ? null : "other";
+          return Reflect.get(target, prop, receiver);
+        },
+      }
+    );
+    return { a: shared, b: shared };
+  };
+  const [sharedNotLayer] = rulesOf(
+    extension(
+      "shared-not-proxy",
+      rule({ pair: { root: makeSharedNotPair() as never } })
+    ),
+    sharedNotSchema
+  );
+  expect(sharedNotLayer?.models.pair?.root).toEqual({
+    a: { not: { equals: null } },
+    b: { not: { equals: "other" } },
+  });
+
+  // Non-writable, non-configurable `when(...).then` without `Object.freeze` works on literal fallback.
+  const lockedWhen = when(arg("mode"), "a", { id: "lit" });
+  Object.defineProperty(lockedWhen, "then", {
+    value: { id: "lit" },
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  });
+  const [lockedWhenLayer] = rulesOf(
+    extension(
+      "locked-when",
+      args({ mode: oneOf("a", "b").default("a") }),
+      rule({ all: { root: lockedWhen } })
+    ),
+    schema
+  );
+  expect(lockedWhenLayer?.models.all?.root).toEqual(
+    admitFull(lockedWhen).value
+  );
+
+  // Revoked Proxy in `AND`, non-object/non-array `AND`, inherited Object.prototype key,
+  // and later unknown-key precedence match full validation.
+  const revocable = Proxy.revocable([] as unknown[], {});
+  revocable.revoke();
+  expect(() =>
+    rulesOf(
+      extension(
+        "revoked-and",
+        rule({ all: { root: { AND: revocable.proxy } as never } })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+  expect(() =>
+    rulesOf(
+      extension(
+        "primitive-and",
+        rule({ all: { root: { AND: 123 } as never } })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+  expect(() =>
+    rulesOf(
+      extension(
+        "later-unknown-key",
+        rule({ all: { root: { strR: 123, bogus: 1 } as never } })
+      ),
+      schema
+    )
+  ).toThrow("Unknown key: bogus");
+  expect(() =>
+    rulesOf(
+      extension(
+        "later-known-key",
+        rule({ all: { root: { strR: 123, strN: null } as never } })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+  // Inherited enumerable field on custom-prototype record matches `for..in` validation,
+  // explicit `undefined` field is omitted, and polymorphic relation filters validate cleanly.
+  const inheritedField = Object.create({ strN: null });
+  const [protoLayer] = rulesOf(
+    extension(
+      "inherited-proto-key",
+      rule({ all: { root: inheritedField as never } })
+    ),
+    schema
+  );
+  expect(protoLayer?.models.all?.root).toEqual(admitFull(inheritedField).value);
+
+  const [undefLayer] = rulesOf(
+    extension(
+      "explicit-undefined-field",
+      rule({ all: { root: { strN: undefined } as never } })
+    ),
+    schema
+  );
+  expect(undefLayer?.models.all?.root).toEqual({});
+
+  const polyA = s.model({ id: s.string().id() });
+  const polyB = s.model({ id: s.string().id() });
+  const polyNote = s.model({
+    id: s.string().id(),
+    subject: s.toOne({ a: () => polyA, b: () => polyB }),
+  });
+  const polySchema = { polyA, polyB, polyNote };
+  const [polyLayer] = rulesOf(
+    extension(
+      "poly-rule-rel",
+      rule({ polyNote: { root: { subject: { type: "a", is: { id: "a1" } } } } })
+    ),
+    polySchema
+  );
+  expect(polyLayer?.models.polyNote?.root).toEqual({
+    subject: { type: "a", is: { id: { equals: "a1" } } },
+  });
 
   // 8. Branded operands (`{ ...fields.id, not: null }`), including Proxy with `ownKeys: Object.keys`,
   // and non-enumerable `not: null` fall back cleanly.

@@ -1,9 +1,9 @@
 import { s } from "@schema";
 import { createSchemaRegistry } from "@validation";
-import { validateSchema } from "@validation/primitives/helpers";
+import { ok, validateSchema } from "@validation/primitives/helpers";
 import {
   type AdmittedFilters,
-  admitNodes,
+  admitConditionNode,
   admittingDomainPredicate,
   type DomainMarkers,
   valueNodeOr,
@@ -168,21 +168,25 @@ describe("domain predicate nodes in the where schemas", () => {
     );
   });
 
-  it("registers fast-path value and condition nodes with admitNodes so where schemas keep them by identity", () => {
-    const fastVal = { node: "fast-val" };
-    const fastCond = { node: "fast-cond" };
-    expect(parse({ id: { equals: fastVal } }).issues).toBeDefined();
-    expect(parse({ OR: [fastCond] }).issues).toBeDefined();
-
-    admitNodes([fastVal], [fastCond]);
-
-    const valResult = parse({ id: { equals: fastVal } });
-    expect(valResult.issues).toBeUndefined();
-    expect((valResult.value as { id: { equals: unknown } }).id.equals).toBe(
-      fastVal
+  it("shares the condition registry and seen cache between admitConditionNode and core.where", () => {
+    const shared = { $if: "ok" };
+    const seen: AdmittedFilters = new WeakMap();
+    const viaHelper = admittingDomainPredicate(
+      markers,
+      () => admitConditionNode(node, shared, (v) => ok(v)),
+      seen
     );
-    const condResult = parse({ OR: [fastCond] });
-    expect(condResult.issues).toBeUndefined();
-    expect((condResult.value as { OR: unknown[] }).OR[0]).toBe(fastCond);
+    expect(viaHelper.issues).toBeUndefined();
+    if (!viaHelper.issues) expect(viaHelper.value).toBe(condition);
+    // `core.where` reuses the exact cached condition node and keeps it by identity after.
+    const viaWhere = admittingDomainPredicate(
+      markers,
+      () => parse({ OR: [shared] }),
+      seen
+    );
+    expect((viaWhere.value as { OR: unknown[] }).OR[0]).toBe(condition);
+    expect((parse({ OR: [condition] }).value as { OR: unknown[] }).OR[0]).toBe(
+      condition
+    );
   });
 });
