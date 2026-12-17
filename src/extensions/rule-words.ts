@@ -79,6 +79,11 @@ export abstract class CarriedValue {
  * it writes.
  */
 export abstract class PredicateWord {
+  readonly #word = true;
+  /** Unobservable own-brand check: detects genuine un-proxied value words without triggering Proxy traps. */
+  static isValueWord(value: object): value is PredicateWord {
+    return #word in value && value.value !== undefined;
+  }
   /** What admission puts where the word stands as a value. */
   value?(at: Admitting): object;
   /** What admission puts where the word stands as a filter. */

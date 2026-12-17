@@ -12,6 +12,7 @@ import {
   bound,
   exists,
   extension,
+  methods,
   now,
   oneOf,
   row,
@@ -1428,4 +1429,69 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
   );
   expect(symFast.getReads()).toBe(symFull.getReads());
   expect(symLayer?.models.all?.root).toEqual(symFullResult.value);
+
+  // 11. Filter word (`exists`) in scalar value position is refused cleanly (covers non-value PredicateWord).
+  expect(() =>
+    rulesOf(
+      extension(
+        "filter-word-in-scalar",
+        rule({
+          all: { root: { strN: exists({ all: { strN: null } }) } as never },
+        })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+});
+
+test("scalar admission preserves tenant equality on a Proxy sensitive to getPrototypeOf count end-to-end on SQLite", async () => {
+  const item = s.model({
+    id: s.string().id(),
+    tenant: s.string().nullable(),
+  });
+  const schema = { item };
+  const makePredicate = () => {
+    let reads = 0;
+    let started = false;
+    return {
+      tenant: new Proxy(
+        { not: null, equals: arg("tenant") },
+        {
+          getPrototypeOf(target) {
+            if (!started) reads++;
+            return Reflect.getPrototypeOf(target);
+          },
+          get(target, key, receiver) {
+            started = true;
+            if (key === "equals" && reads > 1) return undefined;
+            return Reflect.get(target, key, receiver);
+          },
+        }
+      ),
+    };
+  };
+
+  const base = createClient({ schema, dataDir: ":memory:" });
+  try {
+    await syncLiveSchema(base);
+    await base.item.create({ data: { id: "a", tenant: "A" } });
+    await base.item.create({ data: { id: "b", tenant: "B" } });
+
+    const governed = base.$extends(
+      extension(
+        "proto-sensitive-tenant",
+        args({ tenant: bound(v.string()) }),
+        rule({ item: { root: makePredicate() as never } }),
+        methods((scope) => ({
+          $forTenant: (tenant: string) => scope.$bind({ tenant }),
+        }))
+      )
+    );
+    const rows = await (
+      governed.$forTenant("A") as typeof base
+    ).item.findMany();
+    expect(rows.map((r) => r.tenant)).toEqual(["A"]);
+  } finally {
+    await base.$disconnect();
+  }
 });

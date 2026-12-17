@@ -306,10 +306,10 @@ function admitModelWhere(
         type !== "vector" &&
         type !== "point" &&
         typeof inputValue === "object" &&
-        inputValue !== null
+        inputValue !== null &&
+        PredicateWord.isValueWord(inputValue)
       ) {
-        const param = valueNodeOf(inputValue);
-        if (param !== undefined) return ok({ equals: param });
+        return ok({ equals: valueNodeOf(inputValue)! });
       }
     }
     const filter =
