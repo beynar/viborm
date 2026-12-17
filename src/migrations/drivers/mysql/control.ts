@@ -6,17 +6,18 @@ import type { AnyDriver } from "../../../drivers/driver";
 import {
   boundCatalogNamespace,
   MYSQL_TABLE_EXISTS_SQL,
-  qualifiedName,
 } from "../../catalog-runtime";
 import {
   CONTROL_TABLES,
   type ControlDialect,
   normalizeSingletonCheck,
-  probeControlTablePresent,
-  sqlControlDefinition,
+  sqlControlCreateTable,
 } from "../../control-types";
 import type { BoundMigrationDriver } from "..";
-import { assertSqlControlAuthentic } from "../sql-control";
+import {
+  assertSqlControlAuthentic,
+  probeControlTablePresent,
+} from "../sql-control";
 
 const mysqlTablePresent = (
   producer: AnyDriver,
@@ -35,8 +36,7 @@ export const mysqlControlDialect: ControlDialect = {
     sql: "CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.revision')) AS UNSIGNED) = ? AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pathHash')) = ?",
     params: [revision, pathHash],
   }),
-  createTableSql: (driver, table) =>
-    `CREATE TABLE IF NOT EXISTS ${qualifiedName(driver, CONTROL_TABLES[table])} ${sqlControlDefinition("mysql", table)}`,
+  createTableSql: sqlControlCreateTable("mysql"),
   async inspectPresence(producer, driver) {
     const statePresent = await mysqlTablePresent(
       producer,

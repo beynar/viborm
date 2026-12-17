@@ -3,16 +3,16 @@
  */
 
 import type { AnyDriver } from "../../../drivers/driver";
-import { qualifiedName } from "../../catalog-runtime";
+import { qualifiedName, SURREAL_TABLE_EXISTS_SQL } from "../../catalog-runtime";
 import {
   CONTROL_TABLES,
   type ControlDialect,
   type ControlTable,
   invalidControlState,
-  probeControlTablePresent,
   unauthControlMessage,
   unreadableControl,
 } from "../../control-types";
+import { readFlag } from "../../v1-parse-shared";
 import type { BoundMigrationDriver } from "..";
 
 function surrealControlDefinition(
@@ -40,12 +40,19 @@ function surrealControlDefinition(
   ].join(" ");
 }
 
-const surrealTablePresent = (producer: AnyDriver, tableName: string) =>
-  probeControlTablePresent(
-    producer,
-    "RETURN [{ present: (INFO FOR DB STRUCTURE).tables.name CONTAINS $p1 }]",
+async function surrealTablePresent(
+  producer: AnyDriver,
+  tableName: string
+): Promise<boolean> {
+  const result = await producer._executeRaw<Record<string, unknown>>(
+    SURREAL_TABLE_EXISTS_SQL,
     [tableName]
   );
+  if (result.rows.length !== 1) {
+    throw invalidControlState("Control catalog probe must return 1 row");
+  }
+  return readFlag(Object.values(result.rows[0]!)[0]) === true;
+}
 
 export const surrealControlDialect: ControlDialect = {
   placeholder: (index) => `$p${index}`,

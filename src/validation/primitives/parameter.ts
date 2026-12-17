@@ -59,7 +59,10 @@ let admitting: DomainMarkers | undefined;
  * schema and its admitted value shared alike. Only successes are kept: a
  * refusal is always reported from the place that reached it.
  */
-export type AdmittedFilters = WeakMap<object, WeakMap<object, unknown>>;
+export type AdmittedFilters = WeakMap<
+  object,
+  WeakMap<object, { readonly value?: unknown }>
+>;
 let parsed: AdmittedFilters | undefined;
 
 /**
@@ -89,8 +92,10 @@ export function valueNodeOr<S extends VibSchema<any, any>>(wrapped: S): S {
  * Wrapped in place: a `where` reaches itself through `AND`/`OR`/`NOT`, so
  * every nested position keeps one.
  */
-export function conditionNodeOr<S extends VibSchema<any, any>>(where: S): S {
-  const standard = where["~standard"];
+export function conditionNodeOr<S extends VibSchema<any, any>>(
+  where: S,
+  key: object
+): S {
   return patchValidate(where, (validate) => {
     const admit = (value: object) => {
       const word = admitting?.filter(value);
@@ -106,11 +111,11 @@ export function conditionNodeOr<S extends VibSchema<any, any>>(where: S): S {
       if (conditions.has(value)) return ok(value);
       const seen = admitting && parsed;
       if (!seen) return admit(value);
-      let byValue = seen.get(standard);
-      if (byValue === undefined) seen.set(standard, (byValue = new WeakMap()));
+      let byValue = seen.get(key);
+      if (byValue === undefined) seen.set(key, (byValue = new WeakMap()));
       const known = byValue.get(value);
       if (known !== undefined) return known;
-      const result = admit(value) as { issues?: unknown };
+      const result = admit(value) as { value?: unknown; issues?: unknown };
       if (result.issues === undefined) byValue.set(value, result);
       return result;
     };

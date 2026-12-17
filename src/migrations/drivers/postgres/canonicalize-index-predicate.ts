@@ -46,6 +46,7 @@
  */
 
 import { PG_CLASS_NS } from "../../catalog-runtime";
+import { pgEscapeIdentifier } from "./runtime";
 
 const SCRATCH_VIEW_PREFIX = "viborm_index_predicate_";
 const TRAILING_SEMICOLON = /;\s*$/;
@@ -60,10 +61,6 @@ type RawExecutor = <T>(
 export type BatchExecutor = <T>(
   statements: readonly string[]
 ) => Promise<ReadonlyArray<{ rows: T[] }>>;
-
-function quoteIdentifier(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
-}
 
 function quoteLiteral(text: string): string {
   return `'${text.replace(/'/g, "''")}'`;
@@ -114,7 +111,7 @@ export async function canonicalizeIndexPredicates(
     const scratch = `${SCRATCH_VIEW_PREFIX}${crypto.randomUUID().replace(UUID_DASHES, "")}_`;
     const names = live.map((position) => `${scratch}${position}`);
     const views = names.map(
-      (name) => `${quoteIdentifier(namespace)}.${quoteIdentifier(name)}`
+      (name) => `${pgEscapeIdentifier(namespace)}.${pgEscapeIdentifier(name)}`
     );
     const results = await run<{ name: string; definition: string | null }>([
       ...live.map(

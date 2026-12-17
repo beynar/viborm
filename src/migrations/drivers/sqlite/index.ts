@@ -1111,28 +1111,16 @@ export class SQLite3MigrationDriver extends SqlMigrationDriver {
     // `sqlite_autoindex_<table>_<n>` for a name, which a recreation must not
     // carry into the new table: it is written unnamed, as SQLite reports it.
     for (const uq of table.uniqueConstraints) {
-      const uqCols = this.cols(uq.columns);
       parts.push(
         uq.name.startsWith(SQLITE_AUTOINDEX_PREFIX)
-          ? `UNIQUE (${uqCols})`
-          : `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${uqCols})`
+          ? `UNIQUE (${this.cols(uq.columns)})`
+          : this.uniqueConstraintClause(uq)
       );
     }
 
     // Foreign keys
     for (const fk of table.foreignKeys) {
-      let fkDef = `CONSTRAINT ${this.escapeIdentifier(fk.name)} `;
-      fkDef += `FOREIGN KEY (${this.cols(fk.columns)}) `;
-      fkDef += `REFERENCES ${this.escapeIdentifier(fk.referencedTable)} (${this.cols(fk.referencedColumns)})`;
-
-      if (fk.onDelete && fk.onDelete !== "noAction") {
-        fkDef += ` ON DELETE ${this.formatReferentialAction(fk.onDelete)}`;
-      }
-      if (fk.onUpdate && fk.onUpdate !== "noAction") {
-        fkDef += ` ON UPDATE ${this.formatReferentialAction(fk.onUpdate)}`;
-      }
-
-      parts.push(fkDef);
+      parts.push(this.foreignKeyClause(fk, context));
     }
 
     // A recreation builds from this definition too, so it keeps the option.

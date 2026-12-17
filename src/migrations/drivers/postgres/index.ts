@@ -1016,11 +1016,14 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
   /**
    * PostgreSQL integer types that support SERIAL auto-increment.
    */
-  private static readonly SERIAL_TYPE_MAP = {
+  private static readonly SERIAL_TYPE_MAP: Record<
+    ReturnType<typeof pgSequenceIntegerType>,
+    string
+  > = {
     integer: "SERIAL",
     bigint: "BIGSERIAL",
     smallint: "SMALLSERIAL",
-  } as const;
+  };
 
   /**
    * Formats the column type for PostgreSQL.
@@ -1061,9 +1064,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     }
 
     for (const uq of table.uniqueConstraints) {
-      columnDefs.push(
-        `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${this.cols(uq.columns)})`
-      );
+      columnDefs.push(this.uniqueConstraintClause(uq));
     }
 
     const statements = [
@@ -1177,13 +1178,30 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     const col = this.escapeIdentifier(columnName);
     const alter = `ALTER TABLE ${table} ALTER COLUMN ${col}`;
 
-    const generatedChanged =
-      Boolean(from.generated) !== Boolean(to.generated) ||
-      (from.generated !== undefined &&
-        to.generated !== undefined &&
-        (from.generated.stored !== to.generated.stored ||
-          from.generated.hash !== to.generated.hash));
-    if (generatedChanged) {
+    if (this.generatedColumnChanged(from, to)) {
+      const recreateKeys = (
+        uniques: readonly UniqueConstraintDef[],
+        indexes: readonly IndexDef[],
+        ctx: DDLContext
+      ) => {
+        for (const uq of uniques) {
+          statements.push(
+            this.generateAddUniqueConstraint(
+              { type: "addUniqueConstraint", tableName, constraint: uq },
+              ctx
+            )
+          );
+        }
+        for (const idx of indexes) {
+          this.pushStatements(
+            statements,
+            this.generateCreateIndex(
+              { type: "createIndex", tableName, index: idx },
+              ctx
+            )
+          );
+        }
+      };
       if (from.generated?.stored && !to.generated) {
         // PostgreSQL 13+ supports DROP EXPRESSION in place for STORED columns,
         // preserving existing column data and dependent indexes. VIRTUAL columns
@@ -1194,62 +1212,8 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
         );
       } else {
         const snapshotBefore = this.schemaAtOperation(context);
-        const currentTable = snapshotBefore?.tables.find(
-          (t) => t.name === tableName
-        );
-        let activeIndexes = currentTable?.indexes ?? [];
-        let activeUniques = currentTable?.uniqueConstraints ?? [];
-        for (const prior of context.precedingOperations ?? []) {
-          if (prior.type === "dropIndex" && prior.tableName === tableName) {
-            activeIndexes = activeIndexes.filter(
-              (idx) => idx.name !== prior.indexName
-            );
-          } else if (
-            prior.type === "createIndex" &&
-            prior.tableName === tableName
-          ) {
-            activeIndexes = [...activeIndexes, prior.index];
-          } else if (
-            prior.type === "dropUniqueConstraint" &&
-            prior.tableName === tableName
-          ) {
-            activeUniques = activeUniques.filter(
-              (uq) => uq.name !== prior.constraintName
-            );
-          } else if (
-            prior.type === "addUniqueConstraint" &&
-            prior.tableName === tableName
-          ) {
-            activeUniques = [...activeUniques, prior.constraint];
-          }
-        }
-        const handledIndexes = new Set(
-          (context.followingOperations ?? []).flatMap((next) =>
-            next.type === "dropIndex" && next.tableName === tableName
-              ? [next.indexName]
-              : next.type === "createIndex" && next.tableName === tableName
-                ? [next.index.name]
-                : []
-          )
-        );
-        const handledUniques = new Set(
-          (context.followingOperations ?? []).flatMap((next) =>
-            next.type === "dropUniqueConstraint" && next.tableName === tableName
-              ? [next.constraintName]
-              : next.type === "addUniqueConstraint" &&
-                  next.tableName === tableName
-                ? [next.constraint.name]
-                : []
-          )
-        );
-        const survivingIndexes = activeIndexes.filter(
-          (idx) =>
-            idx.columns.includes(columnName) && !handledIndexes.has(idx.name)
-        );
-        const survivingUniques = activeUniques.filter(
-          (uq) =>
-            uq.columns.includes(columnName) && !handledUniques.has(uq.name)
-        );
+        const { indexes: survivingIndexes, uniques: survivingUniques } =
+          this.survivingTableKeys(tableName, columnName, context);
         statements.push(`ALTER TABLE ${table} DROP COLUMN ${col}`);
         this.pushStatements(
           statements,
@@ -1278,23 +1242,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
                 precedingOperations: undefined,
               }
             : context;
-        for (const uq of survivingUniques) {
-          statements.push(
-            this.generateAddUniqueConstraint(
-              { type: "addUniqueConstraint", tableName, constraint: uq },
-              postAlterContext
-            )
-          );
-        }
-        for (const idx of survivingIndexes) {
-          this.pushStatements(
-            statements,
-            this.generateCreateIndex(
-              { type: "createIndex", tableName, index: idx },
-              postAlterContext
-            )
-          );
-        }
+        recreateKeys(survivingUniques, survivingIndexes, postAlterContext);
         return statements;
       }
     }
@@ -1675,14 +1623,8 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     if (context.lowLock === "validate") {
       return `ALTER TABLE ${pgQualify(this, tableName)} VALIDATE CONSTRAINT ${this.escapeIdentifier(fk.name)}`;
     }
-    const onDelete = fk.onDelete
-      ? ` ON DELETE ${this.formatReferentialAction(fk.onDelete)}`
-      : "";
-    const onUpdate = fk.onUpdate
-      ? ` ON UPDATE ${this.formatReferentialAction(fk.onUpdate)}`
-      : "";
     const notValid = context.lowLock === "add" ? " NOT VALID" : "";
-    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${this.cols(fk.columns)}) REFERENCES ${pgQualify(this, fk.referencedTable)} (${this.cols(fk.referencedColumns)})${onDelete}${onUpdate}${notValid}`;
+    return `ALTER TABLE ${pgQualify(this, tableName)} ADD ${this.foreignKeyClause(fk, context, false)}${notValid}`;
   }
 
   generateDropForeignKey(
@@ -1697,7 +1639,7 @@ export class PostgresMigrationDriver extends SqlMigrationDriver {
     _context: DDLContext
   ): string {
     const { tableName, constraint } = op;
-    return `ALTER TABLE ${pgQualify(this, tableName)} ADD CONSTRAINT ${this.escapeIdentifier(constraint.name)} UNIQUE (${this.cols(constraint.columns)})`;
+    return `ALTER TABLE ${pgQualify(this, tableName)} ADD ${this.uniqueConstraintClause(constraint)}`;
   }
 
   generateDropUniqueConstraint(

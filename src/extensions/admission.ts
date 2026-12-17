@@ -230,6 +230,10 @@ export interface Admission {
   reads?: CallReads;
 }
 
+/** Plain non-array object record. */
+const isPlainObj = (value: unknown): value is Record<string, unknown> =>
+  isPlainRecord(value) && !Array.isArray(value);
+
 /** Own data property descriptor (rejecting accessors and missing keys). */
 const dataDesc = (obj: object, key: PropertyKey) => {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
@@ -240,72 +244,107 @@ const dataDesc = (obj: object, key: PropertyKey) => {
  * Admit a simple scalar-only predicate directly without materializing the
  * model's full `where` schema, producing the exact normalized `Input` shape
  * (`{ field: { equals } }`, `{ field: { not: { equals: null } } }`, `AND`,
- * `when`/`unless`). Returns `undefined` for any other shape so standard schema
- * validation owns all remaining cases and refusals.
+ * `when`/`unless`). Checks accessors before reading any value or calling
+ * `filter`, evaluates conditions in schema traversal order, and memoizes
+ * shared sub-predicates so DAGs remain O(unique nodes) with preserved
+ * reference identity.
  */
 function admitFast(
-  scalars: ModelState["scalars"],
-  root: unknown,
+  state: ModelState,
+  root: object,
   at: Admitting,
   vals: object[],
-  conds: object[]
+  conds: object[],
+  byModel: WeakMap<object, { readonly value?: unknown }> | undefined,
+  built: Map<object, unknown>
 ): unknown {
+  const { scalars, relations } = state;
+  const hasField = (name: string) =>
+    Object.hasOwn(scalars, name) || Object.hasOwn(relations, name);
+  const visiting = new Set<object>();
+
   const walk = (node: unknown): unknown => {
+    if (typeof node !== "object" || node === null) return undefined;
+    const hit = byModel?.get(node)?.value ?? built.get(node);
+    if (hit !== undefined) return hit;
+    if (visiting.has(node)) return undefined;
+    visiting.add(node);
+    let out: unknown;
     if (node instanceof PredicateWord) {
-      const { kind } = node;
-      if (kind !== "when" && kind !== "unless") return undefined;
-      const inner = walk(node.then);
-      if (inner === undefined) return undefined;
+      const { kind, test } = node;
+      if (
+        (kind !== "when" && kind !== "unless") ||
+        hasField("OR") ||
+        (kind === "when" && hasField("NOT")) ||
+        (isPlainRecord(test) &&
+          Object.keys(test).some((k) => !dataDesc(test, k)))
+      )
+        return undefined;
       const word = node.filter!(at);
       if ("message" in word) return undefined;
       const [condition] = word.nodes;
       conds.push(condition!);
-      return { OR: [kind === "when" ? { NOT: condition } : condition, inner] };
-    }
-    if (!isPlainRecord(node)) return undefined;
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(node)) {
-      const desc = dataDesc(node, key);
-      if (!desc) return undefined;
-      const val = desc.value;
-      if (Object.hasOwn(scalars, key)) {
-        const state = scalars[key]!["~"].state;
-        const { type } = state;
-        if (state.schema !== undefined || state.array || type === "json")
-          return undefined;
-        if (val === null) {
-          if (!state.nullable) return undefined;
-          out[key] = { equals: null };
-        } else if (val instanceof PredicateWord && val.stamp !== undefined) {
-          if (type === "blob" || type === "vector" || type === "point")
+      const inner = walk(node.then);
+      if (inner === undefined) return undefined;
+      out = { OR: [kind === "when" ? { NOT: condition } : condition, inner] };
+    } else if (isPlainObj(node)) {
+      const record: Record<string, unknown> = {};
+      for (const key of Object.keys(node)) {
+        const desc = dataDesc(node, key);
+        if (!desc) return undefined;
+        const val = desc.value;
+        if (Object.hasOwn(scalars, key)) {
+          const scalar = scalars[key]!["~"].state;
+          const { type } = scalar;
+          if (scalar.schema !== undefined || scalar.array || type === "json")
             return undefined;
-          const param = val.value!(at);
-          vals.push(param);
-          out[key] = { equals: param };
-        } else if (
-          state.nullable &&
-          isPlainRecord(val) &&
-          Object.keys(val).length === 1 &&
-          dataDesc(val, "not")?.value === null
-        ) {
-          out[key] = { not: { equals: null } };
-        } else {
-          return undefined;
+          if (val === null) {
+            if (!scalar.nullable) return undefined;
+            record[key] = { equals: null };
+          } else if (val instanceof PredicateWord && val.stamp !== undefined) {
+            if (type === "blob" || type === "vector" || type === "point")
+              return undefined;
+            const param = val.value!(at);
+            vals.push(param);
+            record[key] = { equals: param };
+          } else if (scalar.nullable && isPlainObj(val)) {
+            const keys = Object.keys(val);
+            if (
+              keys.length !== 1 ||
+              keys[0] !== "not" ||
+              dataDesc(val, "not")?.value !== null
+            )
+              return undefined;
+            record[key] = { not: { equals: null } };
+          } else {
+            return undefined;
+          }
+          continue;
         }
-        continue;
+        if (
+          key !== "AND" ||
+          Object.hasOwn(relations, "AND") ||
+          !Array.isArray(val)
+        )
+          return undefined;
+        const items: unknown[] = [];
+        for (let i = 0; i < val.length; i++) {
+          const itemDesc = dataDesc(val, i);
+          const item = itemDesc && walk(itemDesc.value);
+          if (item === undefined) return undefined;
+          items.push(item);
+        }
+        record.AND = items;
       }
-      if (key !== "AND" || !Array.isArray(val)) return undefined;
-      const items: unknown[] = [];
-      for (let i = 0; i < val.length; i++) {
-        const itemDesc = dataDesc(val, i);
-        const item = itemDesc && walk(itemDesc.value);
-        if (item === undefined) return undefined;
-        items.push(item);
-      }
-      out.AND = items;
+      out = record;
+    } else {
+      return undefined;
     }
+    visiting.delete(node);
+    built.set(node, out);
     return out;
   };
+
   return walk(root);
 }
 
@@ -358,24 +397,27 @@ export function admitLayer(
   ): Input => {
     const model = schema[name]!;
     const seen = memo(parsed, of, () => new WeakMap());
+    let byModel = seen.get(model);
     let admitted: unknown;
     if (typeof predicate === "object" && predicate !== null) {
-      let byModel = seen.get(model);
-      admitted = byModel?.get(predicate);
+      admitted = byModel?.get(predicate)?.value;
       if (admitted === undefined) {
         const probe: Admitting = { references: new Set(), schema, registry };
         const vals: object[] = [];
         const conds: object[] = [];
+        const built = new Map<object, unknown>();
         admitted = admitFast(
-          model["~"].state.scalars,
+          model["~"].state,
           predicate,
           probe,
           vals,
-          conds
+          conds,
+          byModel,
+          built
         );
         if (admitted !== undefined) {
           if (byModel === undefined) seen.set(model, (byModel = new WeakMap()));
-          byModel.set(predicate, admitted);
+          for (const [k, v] of built) byModel.set(k, { value: v });
           for (const ref of probe.references) references.add(ref);
           admitting.reads ??= probe.reads;
           admitNodes(vals, conds);

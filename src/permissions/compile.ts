@@ -26,7 +26,6 @@ import {
   when,
 } from "../extensions/rule-words";
 import type { ArgTest, VibORMConfig } from "../index";
-import { isPlainRecord } from "../schema/relation/terminal";
 import { type ActorContract, actorContract, refuse } from "./actor";
 import { FALSE, type PolicyModel, type Rule, type Where } from "./rules";
 
@@ -214,8 +213,14 @@ const QUANTIFIERS = new Set(["is", "isNot", "some", "every", "none"]);
  * symbol: read as a record it would be `{}`, true everywhere, so an object
  * with a symbol key is a value.
  */
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
-  isPlainRecord(value) && Object.getOwnPropertySymbols(value).length === 0;
+export const isRecord = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return (
+    (prototype === Object.prototype || prototype === null) &&
+    Object.getOwnPropertySymbols(value).length === 0
+  );
+};
 const isActorField = (value: unknown): value is { actor: string } =>
   isRecord(value) &&
   typeof value.actor === "string" &&
@@ -512,20 +517,21 @@ export function policyCompiler(
    */
   const shapes = new Map<string, string>();
   const known = new WeakMap<object, string>();
-  // Opaque values (a Decimal, bytes, a symbol) are equal only to themselves.
+  // Opaque values (a Decimal, bytes, a symbol, an invalid Date) equal only themselves.
   const opaque = new Map<unknown, string>();
   let next = 0;
+  const opaqueKey = (value: unknown): string => {
+    let key = opaque.get(value);
+    if (key === undefined) opaque.set(value, (key = `o${next++}`));
+    return key;
+  };
   const keyOf = (value: unknown): string => {
     if (typeof value === "number")
       return Object.is(value, -0) ? "n-0" : `n${value}`;
     if (typeof value === "string") return `s${JSON.stringify(value)}`;
     if (typeof value === "bigint") return `b${value}`;
     if (value == null || typeof value === "boolean") return `p${value}`;
-    if (typeof value !== "object") {
-      let key = opaque.get(value);
-      if (key === undefined) opaque.set(value, (key = `o${next++}`));
-      return key;
-    }
+    if (typeof value !== "object") return opaqueKey(value);
     let key = known.get(value);
     if (key !== undefined) return key;
     // A word is what it stands for; another value equals only itself.
@@ -541,11 +547,11 @@ export function policyCompiler(
       key = shapes.get(shape);
       if (key === undefined) shapes.set(shape, (key = `#${next++}`));
     } else {
-      // A valid date is read at each comparison (never cached in `known`);
-      // an invalid date or any other opaque object equals only itself.
+      // A date is read at each comparison (never cached in `known`): a valid
+      // date's instant may mutate, and an invalid date may later be repaired.
       try {
         const ms = Date.prototype.getTime.call(value);
-        if (!Number.isNaN(ms)) return `d${ms}`;
+        return Number.isNaN(ms) ? opaqueKey(value) : `d${ms}`;
       } catch {
         // Not a Date; fall through to opaque handling.
       }

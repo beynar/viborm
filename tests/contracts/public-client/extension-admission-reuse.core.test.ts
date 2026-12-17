@@ -451,3 +451,306 @@ test("softDelete alone preserves without, with, and only filtering with fast-pat
     await base.$disconnect();
   }
 });
+
+test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, bidirectional cache, getter count, reference order, and null-proto arrays", () => {
+  const schema = {
+    all: s.model({
+      id: s.string().id(),
+      strN: s.string().nullable(),
+      strR: s.string(),
+    }),
+  };
+  const fullRegistry = createSchemaRegistry(schema);
+  const fullWhere = fullRegistry.getModelSchemas(schema.all).core.where;
+  const admitFull = (predicate: unknown) => {
+    const references = new Set<string | undefined>();
+    const at = { references, schema, registry: fullRegistry };
+    const value = (word: unknown): object | undefined =>
+      word instanceof PredicateWord ? word.value?.(at) : undefined;
+    const filter = (word: object): FilterWord | undefined =>
+      word instanceof PredicateWord ? word.filter?.(at) : undefined;
+    const res = admittingDomainPredicate({ value, filter }, () =>
+      validateSchema(fullWhere, predicate)
+    );
+    if (res.issues) throw new Error(JSON.stringify(res.issues));
+    return { value: res.value, references: [...references] };
+  };
+
+  // 1. Field-name collisions with synthesized OR / NOT and relation named AND fall back to full admission.
+  const collisionNot = {
+    item: s.model({
+      id: s.string().id(),
+      NOT: s.string(),
+      x: s.string().nullable(),
+    }),
+  };
+  expect(() =>
+    rulesOf(
+      extension(
+        "collide-not",
+        args({ mode: oneOf("a").default("a") }),
+        rule({ item: { root: when(arg("mode"), "a", { x: null }) } })
+      ),
+      collisionNot
+    )
+  ).toThrow(ClientInitializationError);
+  // `unless` only synthesizes `OR`, so a `NOT` field does not collide with `unless`.
+  expect(
+    rulesOf(
+      extension(
+        "unless-no-collide-not",
+        args({ mode: oneOf("a").default("a") }),
+        rule({ item: { root: unless(arg("mode"), "a", { x: null }) } })
+      ),
+      collisionNot
+    )[0]?.models.item?.root
+  ).toBeDefined();
+
+  const collisionOr = {
+    item: s.model({
+      id: s.string().id(),
+      OR: s.string(),
+      x: s.string().nullable(),
+    }),
+  };
+  expect(() =>
+    rulesOf(
+      extension(
+        "collide-or",
+        args({ mode: oneOf("a").default("a") }),
+        rule({ item: { root: unless(arg("mode"), "a", { x: null }) } })
+      ),
+      collisionOr
+    )
+  ).toThrow(ClientInitializationError);
+
+  const otherModel = s.model({
+    id: s.string().id(),
+    items: s.toMany(() => itemAndModel),
+  });
+  const itemAndModel = s.model({
+    id: s.string().id(),
+    otherId: s.string().nullable(),
+    AND: s
+      .toOne(() => otherModel)
+      .fields("otherId")
+      .references("id"),
+    x: s.string().nullable(),
+  });
+  const collisionAndRel = { other: otherModel, item: itemAndModel };
+  expect(() =>
+    rulesOf(
+      extension(
+        "collide-and-rel",
+        rule({ item: { root: { AND: [{ x: null }] } as never } })
+      ),
+      collisionAndRel
+    )
+  ).toThrow(ClientInitializationError);
+
+  // 2. Hidden non-enumerable `not: null` does not masquerade as `{ not: null }`.
+  const hiddenNotValid = Object.defineProperty({ equals: "visible" }, "not", {
+    value: null,
+  });
+  const [hiddenLayer] = rulesOf(
+    extension("hidden-not", rule({ all: { root: { strN: hiddenNotValid } } })),
+    schema
+  );
+  expect(hiddenLayer?.models.all?.root).toEqual(
+    admitFull({ strN: hiddenNotValid }).value
+  );
+  const hiddenNotBogus = Object.defineProperty({ bogus: "x" }, "not", {
+    value: null,
+  });
+  expect(() =>
+    rulesOf(
+      extension(
+        "hidden-not-bogus",
+        rule({ all: { root: { strN: hiddenNotBogus } } as never })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+
+  // 3. Shared DAG sub-predicates stay O(unique nodes) and preserve reference identity across fast <-> full.
+  let dag: Record<string, unknown> = { strR: arg("tenant") };
+  for (let i = 0; i < 14; i++) dag = { AND: [dag, dag] };
+  const [dagLayer] = rulesOf(
+    extension(
+      "dag",
+      args({ tenant: bound(v.string()) }),
+      rule({ all: { root: dag } })
+    ),
+    schema
+  );
+  const distinctNodes = new Set<object>();
+  const walkAnd = (node: unknown): void => {
+    if (!node || typeof node !== "object" || distinctNodes.has(node)) return;
+    distinctNodes.add(node);
+    const and = (node as { AND?: unknown[] }).AND;
+    if (Array.isArray(and)) for (const item of and) walkAnd(item);
+  };
+  walkAnd(dagLayer?.models.all?.root);
+  expect(distinctNodes.size).toBe(15);
+
+  // Cyclic AND falls back cleanly instead of infinite-looping.
+  const cyclic: Record<string, unknown> = {};
+  cyclic.AND = [cyclic];
+  expect(() =>
+    rulesOf(
+      extension("cyclic", rule({ all: { root: cyclic as never } })),
+      schema
+    )
+  ).toThrow();
+
+  // Bidirectional sharing: fast -> full AND full -> fast -> full.
+  const sharedA = { strR: arg("tenant") };
+  const [fastToFull] = rulesOf(
+    extension(
+      "fast-to-full",
+      args({ tenant: bound(v.string()) }),
+      rule({
+        all: {
+          root: sharedA,
+          related: { OR: [sharedA, { strR: "literal" }] },
+        },
+      })
+    ),
+    schema
+  );
+  expect((fastToFull?.models.all?.related as { OR: unknown[] }).OR[0]).toBe(
+    fastToFull?.models.all?.root
+  );
+
+  const sharedB = { strR: arg("tenant") };
+  const sharedC = { strN: null };
+  const [fullToFast] = rulesOf(
+    extension(
+      "full-to-fast",
+      args({ tenant: bound(v.string()) }),
+      rule({
+        all: {
+          root: { OR: [sharedB, { strR: "literal" }] },
+          related: sharedB,
+          confine: within(sharedC),
+        },
+      })
+    ),
+    schema
+  );
+  expect(fullToFast?.models.all?.related).toBe(
+    (fullToFast?.models.all?.root as { OR: unknown[] }).OR[0]
+  );
+  // Also test full -> fast -> full under the same `of` via `admitLayer` directly.
+  const fullFastFull = admitLayer(
+    {
+      root: { all: [{ OR: [sharedB, { strR: "lit" }] }] },
+      related: { all: [sharedC, { OR: [sharedC, { strR: "lit2" }] }] },
+      rules: {},
+    },
+    schema,
+    "full-fast-full"
+  );
+  const relAnd = (fullFastFull.models.all?.related as { AND: unknown[] }).AND;
+  expect((relAnd[1] as { OR: unknown[] }).OR[0]).toBe(relAnd[0]);
+
+  // 4. Getter-bearing `when` test on fallback runs the same count as full admission (zero speculative reads).
+  const makeGetterPred = () => {
+    let reads = 0;
+    const testObj = {
+      get equals() {
+        reads++;
+        return "a";
+      },
+    };
+    const pred = {
+      AND: [
+        when(arg("mode"), testObj as never, { strN: null }),
+        { strR: "lit" },
+      ],
+    };
+    return { pred, getReads: () => reads };
+  };
+  const gFull = makeGetterPred();
+  admitFull(gFull.pred);
+  const gFast = makeGetterPred();
+  rulesOf(
+    extension(
+      "getter-test",
+      args({ mode: oneOf("a").default("a") }),
+      rule({ all: { root: gFast.pred } })
+    ),
+    schema
+  );
+  expect(gFast.getReads()).toBe(gFull.getReads());
+
+  // 5. Reference order matches full admission (`["mode", "tenant"]`, outer before inner).
+  const orderedPred = when(arg("mode"), true, { strR: arg("tenant") });
+  const [orderedLayer] = rulesOf(
+    extension(
+      "ref-order",
+      args({ mode: oneOf(true).default(true), tenant: bound(v.string()) }),
+      rule({ all: { root: orderedPred } })
+    ),
+    schema
+  );
+  expect(orderedLayer?.references).toEqual(admitFull(orderedPred).references);
+
+  // Nested invalid `when` test inside `when` and inside `AND` falls back cleanly and refuses.
+  expect(() =>
+    rulesOf(
+      extension(
+        "nested-bad-when",
+        args({ m: oneOf("a").default("a") }),
+        rule({
+          all: {
+            root: when(
+              arg("m"),
+              "a",
+              when(arg("m"), { bogus: true } as never, { strN: null }) as never
+            ),
+          },
+        })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+  expect(() =>
+    rulesOf(
+      extension(
+        "and-bad-when",
+        args({ m: oneOf("a").default("a") }),
+        rule({
+          all: {
+            root: {
+              AND: [when(arg("m"), { bogus: true } as never, { strN: null })],
+            },
+          },
+        })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+
+  // 6. Null-prototype arrays and non-object `when.then` are refused identically to full admission.
+  const nullProtoArr = Object.setPrototypeOf([], null);
+  expect(() =>
+    rulesOf(
+      extension(
+        "null-proto-arr",
+        rule({ all: { root: { AND: [nullProtoArr] } as never } })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+  expect(() =>
+    rulesOf(
+      extension(
+        "when-non-obj-then",
+        args({ m: oneOf("a").default("a") }),
+        rule({ all: { root: when(arg("m"), "a", null as never) } })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+});

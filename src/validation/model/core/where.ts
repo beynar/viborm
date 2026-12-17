@@ -83,7 +83,7 @@ export const getWhereSchema = <M extends AnyModel, F extends ScalarSchemas<M>>(
   // names THIS model's columns. A nested relation filter embeds the TARGET
   // model's `where`, which carries its own boundary, so depth re-scopes for
   // free and pops back on the way out (see `primitives/operand.ts`).
-  return scopeOperands(conditionNodeOr(whereSchema), model);
+  return scopeOperands(conditionNodeOr(whereSchema, model), model);
 };
 
 // =============================================================================

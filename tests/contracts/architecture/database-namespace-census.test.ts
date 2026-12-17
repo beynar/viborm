@@ -105,7 +105,7 @@ const ADMITTED_LIVE_EXECUTION_OWNERS = [
   // moved onto each dialect's `control.ts` and shared `sql-control.ts`; every
   // call still executes on the producer handed by `control.ts`.
   "src/migrations/control.ts executeRaw 11",
-  "src/migrations/drivers/mysql/control.ts executeRaw 3",
+  "src/migrations/drivers/mysql/control.ts executeRaw 2",
   // Consolidation (1.2.0): MySQL's interrupted exact-decimal recovery plan is
   // the dialect's own `programPreamble`, reading on the producer the
   // sequential program hands it (the pinned session). It lives on the MySQL
@@ -117,13 +117,13 @@ const ADMITTED_LIVE_EXECUTION_OWNERS = [
   // proof's own read).
   "src/migrations/drivers/postgres/catalog-digest.ts executeRaw 1",
   "src/migrations/drivers/postgres/control.ts executeRaw 2",
-  "src/migrations/drivers/sql-control.ts executeRaw 1",
+  "src/migrations/drivers/sql-control.ts executeRaw 2",
   // The SurrealQL driver takes and lets go of its lock record on the producer
   // `holdLock` was handed, and reads the builds a program left running
   // (`awaitIndexBuilds`) on the producer `runProgram` ran it on, the lock
   // still held. No other statement of its command runs here.
   "src/migrations/drivers/sql.ts executeRaw 2",
-  "src/migrations/drivers/sqlite/control.ts executeRaw 3",
+  "src/migrations/drivers/sqlite/control.ts executeRaw 2",
   "src/migrations/drivers/surrealql/control.ts executeRaw 2",
   "src/migrations/drivers/surrealql/index.ts executeRaw 5",
   "src/migrations/execute-dispatch.ts executeRaw 2",
@@ -151,7 +151,7 @@ const ADMITTED_LIVE_EXECUTION_OWNERS = [
   // T3 (1.2.0): reanchor runs the chosen state's schema preflight on
   // `pinned`, under the lock, as baseline does.
   // `verify-v1.ts` owns verify's read-only invalid-index/introspection site.
-  "src/migrations/operators.ts executeRaw 7",
+  "src/migrations/operators.ts executeRaw 6",
   // §3.5's pinned-session owner: target selection, the command-view catalog
   // read, and the session limits / transaction lifecycle on the pinned view.
   "src/migrations/pinned-session.ts executeRaw 6",

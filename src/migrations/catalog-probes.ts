@@ -418,7 +418,8 @@ function foreignKeyAddProbes(
   driver: MigrationDriver,
   tableName: string,
   fkName: string,
-  upperText: string
+  upperText: string,
+  mayValidate: boolean
 ): { pre: CatalogProbe; post: CatalogProbe } {
   const fk = (exists: boolean, validation?: "validated" | "unvalidated") =>
     foreignKeyExistsProbe(
@@ -430,7 +431,7 @@ function foreignKeyAddProbes(
       validation
     );
   if (driver.dialect === "postgresql") {
-    if (upperText.includes("VALIDATE CONSTRAINT")) {
+    if (mayValidate && upperText.includes("VALIDATE CONSTRAINT")) {
       return { pre: fk(true, "unvalidated"), post: fk(true, "validated") };
     }
     return {
@@ -459,7 +460,8 @@ function createdForeignKeyProbes(
     driver,
     tableName,
     fk.name,
-    statement.trim().toUpperCase()
+    statement.trim().toUpperCase(),
+    false
   );
 }
 
@@ -617,7 +619,8 @@ export function probeForGeneratedStatement(
         driver,
         operation.tableName,
         operation.fk.name,
-        text
+        text,
+        true
       );
     case "dropForeignKey":
       if (

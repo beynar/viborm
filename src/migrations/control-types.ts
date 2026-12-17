@@ -6,10 +6,9 @@
 import type { AnyDriver } from "../drivers/driver";
 import { isRetryableError, MigrationError, VibORMErrorCode } from "../errors";
 import { errorCause } from "../errors/diagnostic-safety";
-import type { InvalidIndex } from "./catalog-runtime";
+import { type InvalidIndex, qualifiedName } from "./catalog-runtime";
 import type { BoundMigrationDriver } from "./drivers";
 import { providerFacts } from "./execute-dispatch";
-import { readFlag } from "./v1-parse-shared";
 import type { MigrationMarkerV1 } from "./v1-types";
 
 /** The reserved control pair: the marker's table and the ledger's. */
@@ -57,6 +56,13 @@ export function sqlControlDefinition(
   return `(\n      ${columns.join(",\n      ")}\n    )`;
 }
 
+export const sqlControlCreateTable =
+  (
+    dialect: "postgresql" | "mysql" | "sqlite"
+  ): ControlDialect["createTableSql"] =>
+  (driver, table) =>
+    `CREATE TABLE IF NOT EXISTS ${qualifiedName(driver, CONTROL_TABLES[table])} ${sqlControlDefinition(dialect, table)}`;
+
 export function normalizeSingletonCheck(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   return value
@@ -67,21 +73,6 @@ export function normalizeSingletonCheck(value: unknown): string | undefined {
 
 export function invalidControlState(message: string): MigrationError {
   return new MigrationError(message, VibORMErrorCode.MIGRATION_INVALID_STATE);
-}
-
-export async function probeControlTablePresent(
-  producer: AnyDriver,
-  sql: string,
-  params: unknown[]
-): Promise<boolean> {
-  const result = await producer._executeRaw<Record<string, unknown>>(
-    sql,
-    params
-  );
-  if (result.rows.length !== 1) {
-    throw invalidControlState("Control catalog probe must return 1 row");
-  }
-  return readFlag(Object.values(result.rows[0]!)[0]) === true;
 }
 
 export function unauthControlMessage(

@@ -2709,4 +2709,25 @@ describe("a model at a time, and a rule checked where it compiles", () => {
     );
     expect(() => compiler.acyclic("folder")).toThrow(failure);
   });
+
+  test("an invalid Date repaired later via setTime matches a fresh compiler without stale caching", () => {
+    const a = s.model({ id: s.string().id(), at: s.dateTime() });
+    const b = s.model({ id: s.string().id(), at: s.dateTime() });
+    const d = new Date(Number.NaN);
+    const config = {
+      actor: v.object({}),
+      models: {
+        a: { read: { at: d } },
+        b: { read: { AND: [{ at: d }, { at: new Date(0) }] } },
+      },
+    };
+    const lazy = policyCompiler(config, { a, b });
+    lazy.model("a");
+    d.setTime(0);
+    const reusedB = JSON.stringify(plain(lazy.model("b")));
+    const freshB = JSON.stringify(
+      plain(policyCompiler(config, { a, b }).model("b"))
+    );
+    expect(reusedB).toBe(freshB);
+  });
 });

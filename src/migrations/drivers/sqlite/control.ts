@@ -3,14 +3,17 @@
  */
 
 import type { AnyDriver } from "../../../drivers/driver";
-import { qualifiedName, SQLITE_TABLE_EXISTS_SQL } from "../../catalog-runtime";
+import { SQLITE_TABLE_EXISTS_SQL } from "../../catalog-runtime";
 import {
   CONTROL_TABLES,
   type ControlDialect,
-  probeControlTablePresent,
+  sqlControlCreateTable,
   sqlControlDefinition,
 } from "../../control-types";
-import { assertSqlControlAuthentic } from "../sql-control";
+import {
+  assertSqlControlAuthentic,
+  probeControlTablePresent,
+} from "../sql-control";
 
 function sqliteDefinitionBody(sql: string): string {
   const body = sql.slice(sql.indexOf("("));
@@ -40,8 +43,7 @@ export const sqliteControlDialect: ControlDialect = {
     sql: "CAST(json_extract(payload, '$.revision') AS INTEGER) = ? AND json_extract(payload, '$.pathHash') = ?",
     params: [revision, pathHash],
   }),
-  createTableSql: (driver, table) =>
-    `CREATE TABLE IF NOT EXISTS ${qualifiedName(driver, CONTROL_TABLES[table])} ${sqlControlDefinition("sqlite", table)}`,
+  createTableSql: sqlControlCreateTable("sqlite"),
   async inspectPresence(producer) {
     const statePresent = await sqliteTablePresent(
       producer,

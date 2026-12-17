@@ -23,8 +23,12 @@ import type {
   AutoViewObject,
   AutoViewStorage,
   ColumnDef,
+  DiffOperation,
+  ForeignKeyDef,
+  IndexDef,
   ReferentialAction,
   TableDef,
+  UniqueConstraintDef,
   ViewDef,
 } from "../types";
 import {
@@ -248,6 +252,76 @@ export abstract class SqlMigrationDriver
    */
   formatReferentialAction(action: ReferentialAction): string {
     return REFERENTIAL_ACTION_SQL[action] ?? "NO ACTION";
+  }
+
+  protected foreignKeyClause(
+    fk: ForeignKeyDef,
+    context: DDLContext,
+    omitNoAction = true
+  ): string {
+    const action = (
+      kind: "DELETE" | "UPDATE",
+      value: ReferentialAction | undefined
+    ) =>
+      value && (!omitNoAction || value !== "noAction")
+        ? ` ON ${kind} ${this.formatReferentialAction(value)}`
+        : "";
+    return `CONSTRAINT ${this.escapeIdentifier(fk.name)} FOREIGN KEY (${this.cols(fk.columns)}) REFERENCES ${this.tableRef(fk.referencedTable, context.destination)} (${this.cols(fk.referencedColumns)})${action("DELETE", fk.onDelete)}${action("UPDATE", fk.onUpdate)}`;
+  }
+
+  protected uniqueConstraintClause(uq: UniqueConstraintDef): string {
+    return `CONSTRAINT ${this.escapeIdentifier(uq.name)} UNIQUE (${this.cols(uq.columns)})`;
+  }
+
+  protected generatedColumnChanged(from: ColumnDef, to: ColumnDef): boolean {
+    return (
+      Boolean(from.generated) !== Boolean(to.generated) ||
+      from.generated?.stored !== to.generated?.stored ||
+      from.generated?.hash !== to.generated?.hash
+    );
+  }
+
+  protected survivingTableKeys(
+    tableName: string,
+    columnName: string,
+    context: DDLContext
+  ): { indexes: IndexDef[]; uniques: UniqueConstraintDef[] } {
+    const table = this.schemaAtOperation(context)?.tables.find(
+      (t) => t.name === tableName
+    );
+    const indexes = new Map((table?.indexes ?? []).map((i) => [i.name, i]));
+    const uniques = new Map(
+      (table?.uniqueConstraints ?? []).map((u) => [u.name, u])
+    );
+    const track = (
+      list: readonly DiffOperation[] | undefined,
+      keep: boolean
+    ) => {
+      for (const item of list ?? []) {
+        if (!("tableName" in item) || item.tableName !== tableName) continue;
+        if (item.type === "dropIndex") indexes.delete(item.indexName);
+        else if (item.type === "createIndex")
+          keep
+            ? indexes.set(item.index.name, item.index)
+            : indexes.delete(item.index.name);
+        else if (item.type === "dropUniqueConstraint")
+          uniques.delete(item.constraintName);
+        else if (item.type === "addUniqueConstraint")
+          keep
+            ? uniques.set(item.constraint.name, item.constraint)
+            : uniques.delete(item.constraint.name);
+      }
+    };
+    track(context.precedingOperations, true);
+    track(context.followingOperations, false);
+    return {
+      indexes: [...indexes.values()].filter((i) =>
+        i.columns.includes(columnName)
+      ),
+      uniques: [...uniques.values()].filter((u) =>
+        u.columns.includes(columnName)
+      ),
+    };
   }
 
   // ===========================================================================
