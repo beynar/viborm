@@ -5,9 +5,29 @@ Versioning.
 
 ## Unreleased
 
+## 1.19.4 — 2026-12-17
+
+Patch release shipping cold-startup and SQL query-plan performance
+improvements, Raptor 3 nested write-store fixes, SurrealDB ordering fixes,
+and expanded behavioral, concurrency, performance, and migration oracle
+coverage (#256, #257, #258, #259, #261, #262, #263, #264, #265, #268).
+
+### Performance
+
+- **28.8% faster cold startup & smaller runtime bundles (#268).** Replaced
+  redundant validation work during extension `where` admission with a
+  single-pass authoritative admission path sharing `admitConditionNode` and L1
+  scalar/logical validators, eliminated throw-on-init overhead in Date default
+  parsing, and split migration-only native type catalogs out of runtime scalar
+  bundles.
+- **MySQL multi-term row-value cursor seek (#264).** Added the `boundsCursor`
+  adapter capability (enabled on MySQL) so multi-term row-value cursors pair
+  with an explicit leading-key range bound, enabling MySQL 8.4 to use an index
+  `range` seek instead of a full `index` scan.
+
 ### Changed
 
-- **Primary-key tie-breaker follows the last `orderBy` direction.** When
+- **Primary-key tie-breaker follows the last `orderBy` direction (#265).** When
   completing `orderBy` with the model's primary key for deterministic ordering
   and pagination (Raptor 3 SQL, Snowflake, and SurrealDB), appended key fields
   now inherit the direction (`asc`/`desc`) of the last requested `orderBy` term
@@ -23,20 +43,36 @@ Versioning.
 
 ### Fixed
 
-- **SurrealDB direct primary-key lookup with descending `orderBy`.** `findFirst`
-  with a primary-key equality and a descending sort on an indexed column no
-  longer applies a table-wide descending range cutoff (`#pageBound`), which
-  could return `null` even when the named record matched.
-- **SurrealDB limited writes under descending `defaults` order.** `updateMany`
-  and `deleteMany` with `limit` now always target rows in ascending primary-key
-  order regardless of a model's default read `orderBy`, matching Raptor 3 SQL.
+- **Raptor 3 nested write `Store` sequential & replay semantics (#257, #259).**
+  Fixed post-flush updates on newly created rows, retained created-row fold
+  decisions across multiple late-read replays without firing spurious updates,
+  preserved pre-rename child foreign keys and per-statement `Pending`
+  resolutions during deferred cascading parent key renames and mixed updates,
+  snapshotted nested bulk membership keys before cascade renames, scoped
+  non-`RETURNING` `insertId` requirements to demanded generated columns, and
+  included deferred `#missed`/`#presumed` lookups in `RETURNING` dependency
+  discovery.
+- **SurrealDB direct primary-key lookup with descending `orderBy` (#265).**
+  `findFirst` with a primary-key equality and a descending sort on an indexed
+  column no longer applies a table-wide descending range cutoff (`#pageBound`),
+  which could return `null` even when the named record matched.
+- **SurrealDB limited writes under descending `defaults` order (#265).**
+  `updateMany` and `deleteMany` with `limit` now always target rows in
+  ascending primary-key order regardless of a model's default read `orderBy`,
+  matching Raptor 3 SQL.
+- **Security dependency override (#268).** Pinned `vite` 8.3.x overrides to
+  `8.3.7` in `pnpm-workspace.yaml` to address `GHSA-p4f5-76q4-ffq7`.
 
-### Performance
+### Testing
 
-- **MySQL multi-term row-value cursor seek (#264).** Added the `boundsCursor`
-  adapter capability (enabled on MySQL) so multi-term row-value cursors pair
-  with an explicit leading-key range bound, enabling MySQL 8.4 to use an index
-  `range` seek instead of a full `index` scan.
+- **Deeper behavioral, nested-write, concurrency, performance, and migration oracles (#256, #257, #258, #259, #261, #262, #263).**
+  Eliminated crashed oracle mutants and random-only kills with shaped
+  generators, added a 4-level single-call nested write graph fuzzer,
+  deterministic concurrency interleaving oracles plus PostgreSQL/PgBouncer and
+  MySQL Docker soak suites with latency telemetry, cross-dialect SQL
+  round-trip budget and `EXPLAIN` index-eligibility plan oracles (PostgreSQL,
+  SQLite, MySQL 8.4), live migration lifecycle operator oracles, and advanced
+  exact decimal seam coverage.
 
 ## 1.19.3 — 2026-12-14
 
