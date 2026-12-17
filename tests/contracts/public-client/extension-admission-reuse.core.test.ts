@@ -1131,8 +1131,8 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
     admitFull(lockedWhen).value
   );
 
-  // Revoked Proxy in `AND`, non-object/non-array `AND`, inherited Object.prototype key,
-  // and later unknown-key precedence match full validation.
+  // Revoked Proxy in `AND` throws `TypeError` (matching `union`), `{ AND: exists({}) }`
+  // keeps union diagnostics, and non-object/non-array `AND` + unknown-key precedence match full validation.
   const revocable = Proxy.revocable([] as unknown[], {});
   revocable.revoke();
   expect(() =>
@@ -1143,7 +1143,16 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
       ),
       schema
     )
-  ).toThrow(ClientInitializationError);
+  ).toThrow(TypeError);
+  expect(() =>
+    rulesOf(
+      extension(
+        "and-empty-exists",
+        rule({ all: { root: { AND: exists({} as never) } as never } })
+      ),
+      schema
+    )
+  ).toThrow("Expected array");
   expect(() =>
     rulesOf(
       extension(
@@ -1430,7 +1439,8 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
   expect(symFast.getReads()).toBe(symFull.getReads());
   expect(symLayer?.models.all?.root).toEqual(symFullResult.value);
 
-  // 11. Filter word (`exists`) in scalar value position is refused cleanly (covers non-value PredicateWord).
+  // 11. Filter word (`exists`) in scalar value position is refused cleanly, and a genuine
+  // `arg("tenant")` with a one-shot `value` getter is read only once (while `value: undefined` falls through).
   expect(() =>
     rulesOf(
       extension(
@@ -1438,6 +1448,43 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
         rule({
           all: { root: { strN: exists({ all: { strN: null } }) } as never },
         })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+
+  const makeOneShotValueWord = () => {
+    const word = arg("tenant") as unknown as { value?: unknown };
+    const orig = Object.getPrototypeOf(word).value;
+    let reads = 0;
+    Object.defineProperty(word, "value", {
+      get() {
+        return reads++ === 0 ? orig : undefined;
+      },
+    });
+    return word;
+  };
+  const [oneShotValLayer] = rulesOf(
+    extension(
+      "one-shot-value-word",
+      args({ tenant: bound(v.string()) }),
+      rule({ all: { root: { strN: makeOneShotValueWord() } as never } })
+    ),
+    schema
+  );
+  expect(oneShotValLayer?.references).toEqual(["tenant"]);
+  expect(oneShotValLayer?.models.all?.root).toEqual(
+    admitFull({ strN: makeOneShotValueWord() }).value
+  );
+
+  const disabledWord = arg("tenant") as unknown as { value?: unknown };
+  Object.defineProperty(disabledWord, "value", { value: undefined });
+  expect(() =>
+    rulesOf(
+      extension(
+        "disabled-value-word",
+        args({ tenant: bound(v.string()) }),
+        rule({ all: { root: { strN: disabledWord } as never } })
       ),
       schema
     )

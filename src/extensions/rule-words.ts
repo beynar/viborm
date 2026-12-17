@@ -79,11 +79,6 @@ export abstract class CarriedValue {
  * it writes.
  */
 export abstract class PredicateWord {
-  readonly #word = true;
-  /** Unobservable own-brand check: detects genuine un-proxied value words without triggering Proxy traps. */
-  static isValueWord(value: object): value is PredicateWord {
-    return #word in value && value.value !== undefined;
-  }
   /** What admission puts where the word stands as a value. */
   value?(at: Admitting): object;
   /** What admission puts where the word stands as a filter. */
@@ -95,6 +90,15 @@ export abstract class PredicateWord {
   declare readonly arg?: ArgValue;
   declare readonly test?: ArgTest;
   declare readonly then?: unknown;
+}
+
+/** A predicate word that stands in a scalar value slot (`arg`, `now`, `row`). */
+export abstract class ValueWord extends PredicateWord {
+  readonly #valueWord = true;
+  /** Unobservable own-brand check: detects genuine un-proxied value words without property or prototype reads. */
+  static is(value: object): value is ValueWord {
+    return #valueWord in value;
+  }
 }
 
 /** What admission hands a word: what records its call values, and the schema. */
@@ -110,7 +114,7 @@ export interface Admitting {
  * `arg(name, path?)`'s value: the call's value for one argument, or a field
  * of it; without a name, `now`'s: the call's one instant.
  */
-export class ArgValue extends PredicateWord {
+export class ArgValue extends ValueWord {
   readonly name: string | undefined;
   readonly path: string | undefined;
   constructor(name?: string, path?: string) {
@@ -129,7 +133,7 @@ export class ArgValue extends PredicateWord {
 }
 
 /** `row(column, up?)`'s value: a column of the row `up` relation bodies above. */
-export class RowValue extends PredicateWord {
+export class RowValue extends ValueWord {
   readonly column: string;
   readonly up: number;
   constructor(column: string, up: number) {

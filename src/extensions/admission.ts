@@ -19,8 +19,9 @@ import { memo } from "@query-engine/raptor3/shared/schema";
 import type { AnyModel, ModelState } from "@schema/model";
 import { createSchemaRegistry } from "@validation/builder";
 import type { ModelSchemas } from "@validation/model";
+import { array } from "@validation/primitives/array";
 import {
-  fail,
+  createSchema,
   issuesUnder,
   ok,
   validateArray,
@@ -34,14 +35,19 @@ import {
   type FilterWord,
   valueNodeOf,
 } from "@validation/primitives/parameter";
+import { union } from "@validation/primitives/union";
 import { getScalarSchemas } from "@validation/scalars";
-import type { SchemaRegistryLookup, ValidationResult } from "@validation/types";
+import type {
+  SchemaRegistryLookup,
+  ValidationResult,
+  VibSchema,
+} from "@validation/types";
 import { isRecord } from "@validation/value-guards";
 import type { AdmittedArgs } from "./arguments";
 import type { ResolvedExtensionChain } from "./chain-state";
 import type { Projection } from "./projection";
 import type { PreparedDomain } from "./row-domain";
-import { type Admitting, PredicateWord } from "./rule-words";
+import { type Admitting, PredicateWord, ValueWord } from "./rule-words";
 
 /**
  * What predicates read of their call, as admission makes their parameters:
@@ -275,23 +281,22 @@ function admitModelWhere(
   let modelSchemas: ModelSchemas<AnyModel> | undefined;
   const getSchemas = () => (modelSchemas ??= registry.getModelSchemas(model));
 
+  let logicalUnion: VibSchema<unknown, unknown> | undefined;
+  const getLogicalUnion = () => {
+    if (!logicalUnion) {
+      const self = createSchema("object", walk);
+      logicalUnion = union([self, array(self)]);
+    }
+    return logicalUnion;
+  };
+
   const admitLogical = (
     key: string,
     inputValue: unknown
-  ): ValidationResult<unknown> => {
-    if (key === "OR") return validateArray(inputValue, walk);
-    let isArr: boolean;
-    try {
-      isArr = Array.isArray(inputValue);
-    } catch {
-      return fail("Could not inspect array");
-    }
-    return isArr
+  ): ValidationResult<unknown> =>
+    key === "OR"
       ? validateArray(inputValue, walk)
-      : isRecord(inputValue)
-        ? walk(inputValue)
-        : fail("Expected object, or Expected array");
-  };
+      : validateSchema(getLogicalUnion(), inputValue);
 
   const admitScalar = (
     key: string,
@@ -307,9 +312,10 @@ function admitModelWhere(
         type !== "point" &&
         typeof inputValue === "object" &&
         inputValue !== null &&
-        PredicateWord.isValueWord(inputValue)
+        ValueWord.is(inputValue)
       ) {
-        return ok({ equals: valueNodeOf(inputValue)! });
+        const param = valueNodeOf(inputValue);
+        if (param !== undefined) return ok({ equals: param });
       }
     }
     const filter =
