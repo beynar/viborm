@@ -1477,18 +1477,47 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
     admitFull({ strN: makeOneShotValueWord() }).value
   );
 
-  const disabledWord = arg("tenant") as unknown as { value?: unknown };
-  Object.defineProperty(disabledWord, "value", { value: undefined });
+  // `arg("tenant")` whose `value` getter returns `undefined` on read #1 and the original
+  // method on read #2 stays rejected (never re-reads `value` during scalar fallback).
+  const flippingWord = arg("tenant") as unknown as { value?: unknown };
+  const origValueMethod = Object.getPrototypeOf(flippingWord).value;
+  let flipReads = 0;
+  Object.defineProperty(flippingWord, "value", {
+    get() {
+      return flipReads++ === 0 ? undefined : origValueMethod;
+    },
+  });
   expect(() =>
     rulesOf(
       extension(
-        "disabled-value-word",
+        "flipping-value-word",
         args({ tenant: bound(v.string()) }),
-        rule({ all: { root: { strN: disabledWord } as never } })
+        rule({ all: { root: { strN: flippingWord } as never } })
       ),
       schema
     )
   ).toThrow(ClientInitializationError);
+  expect(flipReads).toBe(1);
+
+  // Non-record array Proxy inside `{ OR: [proxy] }` whose second `getPrototypeOf` throws
+  // refuses with `ClientInitializationError` at `OR.0` without re-entering condition admission.
+  let arrProtoReads = 0;
+  const arrayProtoTrap = new Proxy([] as unknown[], {
+    getPrototypeOf(target) {
+      if (++arrProtoReads > 1) throw new Error("unexpected second proto read");
+      return Reflect.getPrototypeOf(target);
+    },
+  });
+  expect(() =>
+    rulesOf(
+      extension(
+        "or-array-proto-trap",
+        rule({ all: { root: { OR: [arrayProtoTrap] } as never } })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+  expect(arrProtoReads).toBe(1);
 });
 
 test("scalar admission preserves tenant equality on a Proxy sensitive to getPrototypeOf count end-to-end on SQLite", async () => {

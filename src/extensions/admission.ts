@@ -22,6 +22,7 @@ import type { ModelSchemas } from "@validation/model";
 import { array } from "@validation/primitives/array";
 import {
   createSchema,
+  fail,
   issuesUnder,
   ok,
   validateArray,
@@ -280,6 +281,7 @@ function admitModelWhere(
   const { scalars, relations } = model["~"].state;
   let modelSchemas: ModelSchemas<AnyModel> | undefined;
   const getSchemas = () => (modelSchemas ??= registry.getModelSchemas(model));
+  let skipValue: object | undefined;
 
   let logicalUnion: VibSchema<unknown, unknown> | undefined;
   const getLogicalUnion = () => {
@@ -304,6 +306,10 @@ function admitModelWhere(
   ): ValidationResult<unknown> => {
     const scalar = scalars[key]!["~"].state;
     const { type } = scalar;
+    const filterOf = () =>
+      type === "string"
+        ? getSchemas().scalars[key]!.filter
+        : getScalarSchemas(scalar).filter;
     if (scalar.schema === undefined && !scalar.array && type !== "json") {
       if (inputValue === null && scalar.nullable) return ok({ equals: null });
       if (
@@ -316,17 +322,19 @@ function admitModelWhere(
       ) {
         const param = valueNodeOf(inputValue);
         if (param !== undefined) return ok({ equals: param });
+        skipValue = inputValue;
+        try {
+          return validateSchema(filterOf(), inputValue);
+        } finally {
+          skipValue = undefined;
+        }
       }
     }
-    const filter =
-      type === "string"
-        ? getSchemas().scalars[key]!.filter
-        : getScalarSchemas(scalar).filter;
-    return validateSchema(filter, inputValue);
+    return validateSchema(filterOf(), inputValue);
   };
 
   const validateObject = (value: unknown): ValidationResult<unknown> => {
-    if (!isRecord(value)) return validateSchema(getSchemas().core.where, value);
+    if (!isRecord(value)) return fail("Expected object");
     const output: Record<string, unknown> = {};
     for (const key in value) {
       const isScalar = Object.hasOwn(scalars, key);
@@ -367,7 +375,9 @@ function admitModelWhere(
     admitConditionNode(model, node, validateObject);
 
   const value = (word: unknown): object | undefined =>
-    word instanceof PredicateWord ? word.value?.(at) : undefined;
+    word !== skipValue && word instanceof PredicateWord
+      ? word.value?.(at)
+      : undefined;
   const filter = (word: object): FilterWord | undefined =>
     word instanceof PredicateWord ? word.filter?.(at) : undefined;
   return admittingDomainPredicate(
