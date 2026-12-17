@@ -4,6 +4,7 @@ import { ClientInitializationError } from "@errors";
 import { admitLayer, type RuleLayer } from "@extensions/admission";
 import { PredicateWord } from "@extensions/rule-words";
 import { s } from "@schema";
+import { createModelFieldRefs } from "@schema/field-ref";
 import {
   arg,
   args,
@@ -753,4 +754,86 @@ test("scalar fast-path handles field collisions, hidden not keys, DAG sharing, b
       schema
     )
   ).toThrow(ClientInitializationError);
+
+  // 7. Proxy predicates whose `get` disagrees with `getOwnPropertyDescriptor` fall back cleanly.
+  const tenantArg = arg("tenant");
+  const proxyPred = new Proxy(
+    { strN: null as unknown },
+    {
+      get(target, prop, receiver) {
+        return prop === "strN"
+          ? tenantArg
+          : Reflect.get(target, prop, receiver);
+      },
+    }
+  );
+  const [proxyLayer] = rulesOf(
+    extension(
+      "proxy-pred",
+      args({ tenant: bound(v.string()) }),
+      rule({ all: { root: proxyPred as never } })
+    ),
+    schema
+  );
+  expect(proxyLayer?.references).toEqual(["tenant"]);
+  expect(proxyLayer?.models.all?.root).toEqual(admitFull(proxyPred).value);
+
+  // 8. Branded operands (`{ ...fields.id, not: null }`) and non-enumerable `not: null` fall back cleanly.
+  const fields = createModelFieldRefs("all", schema.all);
+  const branded = { ...fields.id, not: null };
+  const [brandedLayer] = rulesOf(
+    extension(
+      "branded-not",
+      rule({ all: { root: { strN: branded } as never } })
+    ),
+    schema
+  );
+  expect(brandedLayer?.models.all?.root).toEqual(
+    admitFull({ strN: branded }).value
+  );
+  const nonEnumNot = Object.defineProperty({}, "not", { value: null });
+  expect(() =>
+    rulesOf(
+      extension(
+        "non-enum-not",
+        rule({ all: { root: { strN: nonEnumNot } as never } })
+      ),
+      schema
+    )
+  ).toThrow(ClientInitializationError);
+
+  // 9. Enumerable symbol getter on `when` test does not execute speculatively on fallback.
+  const sym = Symbol("side");
+  const makeSymTestPred = () => {
+    let reads = 0;
+    const testObj: Record<PropertyKey, unknown> = { equals: "a" };
+    Object.defineProperty(testObj, sym, {
+      enumerable: true,
+      get() {
+        reads++;
+        testObj.equals = "b";
+        return 1;
+      },
+    });
+    const pred = {
+      AND: [
+        when(arg("mode"), testObj as never, { strN: null }),
+        { strR: "lit" },
+      ],
+    };
+    return { pred, getReads: () => reads };
+  };
+  const symFull = makeSymTestPred();
+  const symFullResult = admitFull(symFull.pred);
+  const symFast = makeSymTestPred();
+  const [symLayer] = rulesOf(
+    extension(
+      "sym-getter-test",
+      args({ mode: oneOf("a", "b").default("a") }),
+      rule({ all: { root: symFast.pred } })
+    ),
+    schema
+  );
+  expect(symFast.getReads()).toBe(symFull.getReads());
+  expect(symLayer?.models.all?.root).toEqual(symFullResult.value);
 });

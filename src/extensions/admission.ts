@@ -234,10 +234,14 @@ export interface Admission {
 const isPlainObj = (value: unknown): value is Record<string, unknown> =>
   isPlainRecord(value) && !Array.isArray(value);
 
-/** Own data property descriptor (rejecting accessors and missing keys). */
-const dataDesc = (obj: object, key: PropertyKey) => {
+/** Own enumerable data property consistent with ordinary property access. */
+const ownData = (obj: object, key: PropertyKey) => {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
-  return desc && desc.get === undefined ? desc : undefined;
+  return desc?.enumerable &&
+    desc.get === undefined &&
+    Object.is(Reflect.get(obj, key), desc.value)
+    ? desc
+    : undefined;
 };
 
 /**
@@ -277,7 +281,7 @@ function admitFast(
         hasField("OR") ||
         (kind === "when" && hasField("NOT")) ||
         (isPlainRecord(test) &&
-          Object.keys(test).some((k) => !dataDesc(test, k)))
+          Reflect.ownKeys(test).some((k) => !ownData(test, k)))
       )
         return undefined;
       const word = node.filter!(at);
@@ -290,7 +294,7 @@ function admitFast(
     } else if (isPlainObj(node)) {
       const record: Record<string, unknown> = {};
       for (const key of Object.keys(node)) {
-        const desc = dataDesc(node, key);
+        const desc = ownData(node, key);
         if (!desc) return undefined;
         const val = desc.value;
         if (Object.hasOwn(scalars, key)) {
@@ -308,11 +312,11 @@ function admitFast(
             vals.push(param);
             record[key] = { equals: param };
           } else if (scalar.nullable && isPlainObj(val)) {
-            const keys = Object.keys(val);
+            const keys = Reflect.ownKeys(val);
             if (
               keys.length !== 1 ||
               keys[0] !== "not" ||
-              dataDesc(val, "not")?.value !== null
+              ownData(val, "not")?.value !== null
             )
               return undefined;
             record[key] = { not: { equals: null } };
@@ -329,7 +333,7 @@ function admitFast(
           return undefined;
         const items: unknown[] = [];
         for (let i = 0; i < val.length; i++) {
-          const itemDesc = dataDesc(val, i);
+          const itemDesc = ownData(val, i);
           const item = itemDesc && walk(itemDesc.value);
           if (item === undefined) return undefined;
           items.push(item);
