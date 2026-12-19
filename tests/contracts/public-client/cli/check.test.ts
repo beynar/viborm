@@ -417,17 +417,24 @@ describe("viborm check", () => {
       };
     `;
 
-    // Valid auto-view on MySQL
+    // External tables are outside the MySQL auto-view cascade check.
     project = makeTempProject();
     writeConfigFixture(project, {
       rawConfigSource: mysqlConfig(`
         const sale = s.model({ id: s.string().id(), paid: s.boolean() }).map("sales");
         const paid = s.view(() => sale, { where: { paid: true }, select: { id: true } }).materialized({ refresh: "auto" });
-        const schema = { sale, paid };
+        const external = s.model({ kind: s.string() }).readOnly();
+        const schema = { sale, paid, external };
       `),
     });
     expect(await run(project.configPath, [])).toContain(
-      "Schema valid (1 models, 1 view)."
+      "Schema valid (2 models, 1 view)."
+    );
+    expect(JSON.parse(await run(project.configPath, ["--json"]))).toMatchObject(
+      {
+        valid: true,
+        errors: [],
+      }
     );
     project.cleanup();
 

@@ -114,14 +114,17 @@ function withViewQueries(
     }
   }
   // What a view kept by triggers needs of the schema's other tables (MySQL's
-  // cascades) is read off the whole schema, as a migration serializes it.
+  // cascades) is read off the managed tables. External models stay in the query schema.
   const cascades = errors.length === 0 && AUTO_CASCADES[driver.dialect];
   if (
     cascades &&
     Object.values(models).some((model) => viewFacts(model)?.refresh === "auto")
   )
     try {
-      serializeModels(models, { migrationDriver: cascades() });
+      const managed = Object.fromEntries(
+        Object.entries(models).filter(([, model]) => !model["~"].state.readOnly)
+      );
+      serializeModels(managed, { migrationDriver: cascades() });
     } catch (cause) {
       const meta = (cause as { meta?: { feature?: string; model?: string } })
         .meta;

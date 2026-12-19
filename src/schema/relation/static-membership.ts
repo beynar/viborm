@@ -331,18 +331,26 @@ type ProvenPartner<SourceModel, FieldKey, R> =
 /**
  * The declared model holding a slot's junction, read from whichever endpoint
  * declared it: `never` for a string `.through()`, no junction at all, and
- * anything but a to-many slot. It stands apart from the membership because only
- * a node that names `$through` needs it, and it reads the getter it finds, which
- * is what the state keeping it unresolved until now is for.
+ * anything but a to-many slot. Only reads and writes involving a link need it.
  */
 export type JunctionModelOf<SourceModel, FieldKey, R> =
   Cardinality<R> extends "many"
     ? DeclaredJunctionModel<R> extends infer Declared
       ? [Declared] extends [never]
-        ? DeclaredJunctionModel<ProvenPartner<SourceModel, FieldKey, R>>
+        ? PartnerJunctionModel<SourceModel, FieldKey, R>
         : Declared
       : never
     : never;
+
+// Only prove the partner when a target slot can actually declare a link.
+type PartnerJunctionModel<
+  SourceModel,
+  FieldKey,
+  R,
+  Relations = RelationsOf<TargetModelOf<R>>,
+> = [DeclaredJunctionModel<Relations[keyof Relations]>] extends [never]
+  ? never
+  : DeclaredJunctionModel<ProvenPartner<SourceModel, FieldKey, R>>;
 
 type DeclaredJunctionModel<R> = R extends {
   readonly "~": {

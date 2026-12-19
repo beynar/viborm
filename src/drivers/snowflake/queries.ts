@@ -59,7 +59,7 @@ import type {
 } from "@query-engine/raptor3/shared/schema";
 import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
 import { physicalField } from "@query-engine/raptor3/shared/storage";
-import type { AnyModel } from "@schema/model";
+import { type AnyModel, findAddressableKey } from "@schema/model";
 import { viewFacts } from "@schema/view/facts";
 import { type Sql, sql } from "@sql";
 import { isRecord } from "@validation/value-guards";
@@ -160,14 +160,23 @@ export class SnowflakeQueries extends SqlQueries {
     model: AnyModel,
     { cursor, orderBy }: Pick<Arguments, "cursor" | "orderBy">
   ): boolean {
-    const [key, ...more] = this.schema.keys(model);
-    if (key === undefined || more.length > 0) return false;
+    const keys = this.schema.keys(model);
+    if (!cursor || keys.length > 1) return false;
+    const [key, ...more] = Object.keys(cursor);
+    if (!key || more.length) return false;
+    if (
+      keys.length
+        ? keys[0] !== key
+        : findAddressableKey(model, key)?.kind !== "unique" ||
+          physicalField(this.schema, model, key).nullable
+    )
+      return false;
     const order = orderBy ?? this.defaultOrder(model);
     const terms = Array.isArray(order) ? order : order ? [order] : [];
     // One term at most: the key twice is two comparisons, a row again.
     return (
       terms.length <= 1 &&
-      [cursor, ...terms].every(
+      terms.every(
         (term) =>
           isRecord(term) && Object.keys(term).every((field) => field === key)
       )

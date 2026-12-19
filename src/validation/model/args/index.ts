@@ -1,7 +1,10 @@
 // Args schema factories - re-exports
 
-import type { AnyModel } from "@schema/model";
+import { ValidationError } from "@errors";
+import { type AnyModel, getModelKeyCatalog } from "@schema/model";
+import { viewFacts } from "@schema/view/facts";
 import { lazyRecord } from "../../lazy";
+import type { SchemaRegistryOperation } from "../../types";
 import type { CoreSchemas } from "../core";
 import type { ScalarSchemas } from "../index";
 import {
@@ -79,6 +82,56 @@ export type ArgsSchemas<M extends AnyModel, F extends ScalarSchemas<M>> = {
   groupBy: GroupByArgs<M, F>;
 };
 
+export type ReadOperation =
+  | "findMany"
+  | "findUnique"
+  | "findFirst"
+  | "count"
+  | "exist"
+  | "aggregate"
+  | "groupBy";
+
+const READ_OPERATIONS: ReadonlySet<string> = new Set<ReadOperation>([
+  "findMany",
+  "findUnique",
+  "findFirst",
+  "count",
+  "exist",
+  "aggregate",
+  "groupBy",
+]);
+
+/** One classification of an admitted operation; a read allocates no write work. */
+export function isReadOperation(
+  operation: SchemaRegistryOperation
+): operation is ReadOperation {
+  return READ_OPERATIONS.has(operation);
+}
+
+/** The engine reports an unavailable schema as an unsupported operation. */
+export class UnavailableOperation extends ValidationError {}
+
+function admitReadOnly(
+  model: AnyModel,
+  operation: SchemaRegistryOperation
+): void {
+  if (
+    isReadOperation(operation) &&
+    (operation !== "findUnique" ||
+      getModelKeyCatalog(model).addressableKeys.length)
+  )
+    return;
+  const name = model["~"].names.ts;
+  const subject = `${model["~"].state.readOnly ? "Model" : "View"} '${name}'`;
+  const message =
+    operation === "findUnique"
+      ? `${subject} has no key for ${operation}.`
+      : `${subject} is read-only (${operation}).`;
+  throw new UnavailableOperation(operation, [{ path: "operation", message }], {
+    meta: { model: name },
+  });
+}
+
 export const getArgsSchemas = <M extends AnyModel, F extends ScalarSchemas<M>>(
   model: M,
   _fieldSchemas: F,
@@ -88,20 +141,25 @@ export const getArgsSchemas = <M extends AnyModel, F extends ScalarSchemas<M>>(
   // validator only reads a single `args[operation]` per query, so unused
   // operations are never constructed — and because each builder pulls from the
   // lazy `core` object, only the core schemas that operation needs get built.
-  return lazyRecord<ArgsSchemas<M, F>>({
-    findUnique: () => getFindUniqueArgs(model, core),
-    findFirst: () => getFindFirstArgs(model, core),
-    findMany: () => getFindManyArgs(model, core),
-    create: () => getCreateArgs(model, core),
-    createMany: () => getCreateManyArgs(model, core),
-    update: () => getUpdateArgs(model, core),
-    updateMany: () => getUpdateManyArgs(model, core),
-    delete: () => getDeleteArgs(model, core),
-    deleteMany: () => getDeleteManyArgs(model, core),
-    upsert: () => getUpsertArgs(model, core),
-    count: () => getCountArgs(model, core),
-    exist: () => getExistArgs(core),
-    aggregate: () => getAggregateArgs(model, core),
-    groupBy: () => getGroupByArgs(model, _fieldSchemas, core),
-  });
+  return lazyRecord<ArgsSchemas<M, F>>(
+    {
+      findUnique: () => getFindUniqueArgs(model, core),
+      findFirst: () => getFindFirstArgs(model, core),
+      findMany: () => getFindManyArgs(model, core),
+      create: () => getCreateArgs(model, core),
+      createMany: () => getCreateManyArgs(model, core),
+      update: () => getUpdateArgs(model, core),
+      updateMany: () => getUpdateManyArgs(model, core),
+      delete: () => getDeleteArgs(model, core),
+      deleteMany: () => getDeleteManyArgs(model, core),
+      upsert: () => getUpsertArgs(model, core),
+      count: () => getCountArgs(model, core),
+      exist: () => getExistArgs(core),
+      aggregate: () => getAggregateArgs(model, core),
+      groupBy: () => getGroupByArgs(model, _fieldSchemas, core),
+    },
+    model["~"].state.readOnly || viewFacts(model)
+      ? (operation) => admitReadOnly(model, operation)
+      : undefined
+  );
 };

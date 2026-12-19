@@ -13,8 +13,11 @@ import {
   junctionOnDelete,
   type ResolvedSlot,
 } from "@schema/validation/relation-resolution";
-import { viewFacts } from "@schema/view/facts";
 import { createResolvedSchemaRegistry } from "@validation/builder";
+import {
+  type ReadOperation,
+  UnavailableOperation,
+} from "@validation/model/args";
 import type { GroupByMember } from "@validation/model/args/time-step";
 import type { NormalizedRecurrence } from "@validation/relations/recurrence";
 import type { VibSchema } from "@validation/types";
@@ -44,14 +47,7 @@ import {
 } from "./terms";
 
 export type Input = Record<string, unknown>;
-export type ReadOperation =
-  | "findMany"
-  | "findUnique"
-  | "findFirst"
-  | "count"
-  | "exist"
-  | "aggregate"
-  | "groupBy";
+export { isReadOperation, type ReadOperation } from "@validation/model/args";
 export type Operation =
   | "create"
   | "createMany"
@@ -62,39 +58,6 @@ export type Operation =
   | "deleteMany"
   | ReadOperation;
 
-const READ_OPERATIONS: ReadonlySet<string> = new Set<ReadOperation>([
-  "findMany",
-  "findUnique",
-  "findFirst",
-  "count",
-  "exist",
-  "aggregate",
-  "groupBy",
-]);
-
-/** One classification of an admitted operation; a read allocates no write work. */
-export function isReadOperation(
-  operation: Operation
-): operation is ReadOperation {
-  return READ_OPERATIONS.has(operation);
-}
-
-function admitReadOnly(model: AnyModel, operation: Operation): void {
-  if (
-    isReadOperation(operation) &&
-    (operation !== "findUnique" ||
-      getModelKeyCatalog(model).addressableKeys.length)
-  )
-    return;
-  const name = nameOf(model);
-  const subject = `${model["~"].state.readOnly ? "Model" : "View"} '${name}'`;
-  throw new UnsupportedOperationError(
-    operation === "findUnique"
-      ? `${subject} has no key for ${operation}.`
-      : `${subject} is read-only (${operation}).`,
-    { meta: { model: name, operation } }
-  );
-}
 /**
  * The client's already-resolved schema views. A client that composed them once
  * hands them over by identity; the candidate never re-hydrates or re-validates
@@ -273,8 +236,6 @@ export class EngineSchema {
     this.registry = createResolvedSchemaRegistry(schema, this.index);
   }
   admit(model: AnyModel, operation: Operation, raw: unknown): Arguments {
-    if (model["~"].state.readOnly || viewFacts(model))
-      admitReadOnly(model, operation);
     const admitted = this.#admitArguments(model, operation, raw);
     // What a key may be rewritten with is judged where an update is admitted;
     // an upsert's update arm is judged where it runs, on the row found.
@@ -289,7 +250,16 @@ export class EngineSchema {
     operation: Operation,
     raw: unknown
   ): Arguments {
-    const schema = this.registry.getModelSchemas(model).args[operation];
+    const args = this.registry.getModelSchemas(model).args;
+    let schema: (typeof args)[Operation];
+    try {
+      schema = args[operation];
+    } catch (error) {
+      if (!(error instanceof UnavailableOperation)) throw error;
+      throw new UnsupportedOperationError(error.issues[0]!.message, {
+        meta: { model: nameOf(model), operation },
+      });
+    }
     // A value the statement computes (`InsertValue`)
     // is no payload: it is set aside here and written as it is. A field kept
     // as stored (`Stored`) is set aside too, so no generated update value

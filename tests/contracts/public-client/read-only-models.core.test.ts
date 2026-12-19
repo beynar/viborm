@@ -1,5 +1,9 @@
 import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
 import { createClient } from "@client/client";
+import {
+  getOperationPayloadSchema,
+  validateOperationPayload,
+} from "@client/schema-introspection";
 import { SurrealDriver } from "@drivers/surrealdb";
 import { UnsupportedOperationError, ValidationError } from "@errors";
 import { s } from "@schema";
@@ -73,6 +77,46 @@ test("no write reaches the driver, including dynamic delegates and nested mutati
   execute.mockRestore();
 });
 
+test("operation schemas refuse unavailable writes and unique reads before parsing", () => {
+  const ids = s.view(() => owner, { select: { id: true } });
+  const models = { ...schema, ids };
+  for (const model of ["events", "report", "ids"] as const) {
+    for (const operation of [
+      "create",
+      "createMany",
+      "update",
+      "updateMany",
+      "upsert",
+      "delete",
+      "deleteMany",
+    ] as const) {
+      expect(() => getOperationPayloadSchema(models, model, operation)).toThrow(
+        ValidationError
+      );
+      expect(() =>
+        validateOperationPayload(models, model, operation, {})
+      ).toThrow("read-only");
+    }
+    expect(validateOperationPayload(models, model, "findMany", {})).toEqual({});
+  }
+  for (const operation of ["findUnique", "findUniqueOrThrow"] as const) {
+    expect(() =>
+      getOperationPayloadSchema(models, "events", operation)
+    ).toThrow("has no key");
+    expect(() =>
+      validateOperationPayload(models, "events", operation, { where: {} })
+    ).toThrow(ValidationError);
+    const payload = { where: { id: 1 } };
+    expect(
+      validateOperationPayload(models, "report", operation, payload)
+    ).toEqual(payload);
+    expect(
+      parse(getOperationPayloadSchema(models, "report", operation), payload)
+        .issues
+    ).toBeUndefined();
+  }
+});
+
 test("keyless selectors fail through direct and cached delegates", async () => {
   const cached = db.$extends(cache({ driver: new MemoryCache() })).$withCache();
   for (const delegate of [db.events, cached.events]) {
@@ -134,6 +178,15 @@ test("SurrealDB reads ordinary columns without inferring an empty record id", ()
     },
     driver: new SurrealDriver({ client: {} as never }),
   });
+  for (const read of [
+    client.events.findFirst(),
+    client.events.findMany(),
+    client.events.findMany({ distinct: ["kind"] }),
+  ]) {
+    const sql = read.buildStatement()?.toStatement();
+    expect(sql).toContain("SELECT");
+    expect(sql).not.toContain("ORDER BY");
+  }
   const statement = client.events
     .findMany({ where: { kind: "book" }, orderBy: { kind: "asc" }, take: 1 })
     .buildStatement()

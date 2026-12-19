@@ -83,9 +83,9 @@ import {
 // TYPE INFERENCE
 // =============================================================================
 
-type NestedWrite<Source, Key, S extends RelationState, Schema> =
+type NestedWrite<S extends RelationState, Schema, Link = never> =
   | TargetModel<S>
-  | JunctionModelOf<Source, Key, { "~": { state: S } }> extends WritableModel
+  | Link extends WritableModel
   ? Schema
   : VibSchema<never, never>;
 
@@ -95,8 +95,8 @@ export type ToOneSchemas<
   S extends RelationState,
 > = {
   filter: ToOneFilterSchema<Source, Key, S>;
-  create: NestedWrite<Source, Key, S, ToOneCreateSchema<Source, Key, S>>;
-  update: NestedWrite<Source, Key, S, ToOneUpdateSchema<Source, Key, S>>;
+  create: NestedWrite<S, ToOneCreateSchema<Source, Key, S>>;
+  update: NestedWrite<S, ToOneUpdateSchema<Source, Key, S>>;
   select: ToOneSelectSchema<Source, Key, S>;
   include: ToOneIncludeSchema<Source, Key, S>;
   orderBy: ToOneOrderBySchema<S>;
@@ -104,14 +104,28 @@ export type ToOneSchemas<
   aggregate: VibSchema<never, never>;
 };
 
+type LinkModel<Source, Key, S> = JunctionModelOf<
+  Source,
+  Key,
+  { readonly "~": { readonly state: S } }
+>;
+
 export type ToManySchemas<
   Source extends AnyModel,
   Key,
   S extends RelationState,
 > = {
   filter: ToManyFilterSchema<Source, Key, S>;
-  create: NestedWrite<Source, Key, S, ToManyCreateSchema<Source, Key, S>>;
-  update: NestedWrite<Source, Key, S, ToManyUpdateSchema<Source, Key, S>>;
+  create: NestedWrite<
+    S,
+    ToManyCreateSchema<Source, Key, S>,
+    LinkModel<Source, Key, S>
+  >;
+  update: NestedWrite<
+    S,
+    ToManyUpdateSchema<Source, Key, S>,
+    LinkModel<Source, Key, S>
+  >;
   select: ToManySelectSchema<Source, Key, S>;
   include: ToManyIncludeSchema<Source, Key, S>;
   orderBy: ToManyOrderBySchema<S>;

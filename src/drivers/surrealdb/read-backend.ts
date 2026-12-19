@@ -2280,7 +2280,8 @@ export class SurrealReadBackend implements ReadBackend {
       const all = bound ? [...where, bound] : where;
       if (all.length > 0) clauses.push(sql`WHERE ${sql.join(all, " AND ")}`);
     }
-    if (!args.unordered) clauses.push(sql`ORDER BY ${sql.join(order, ", ")}`);
+    if (!args.unordered && order.length)
+      clauses.push(sql`ORDER BY ${sql.join(order, ", ")}`);
     // A bound LIMIT is what a nested read's index needs written, so both inline
     // an integer admission has already checked.
     if (args.take !== undefined)
@@ -2403,7 +2404,10 @@ export class SurrealReadBackend implements ReadBackend {
     const filter = where.length
       ? sql`WHERE ${sql.join(where, " AND ")} `
       : sql.raw("");
-    const ordered = sql`SELECT ${sql.join([sql.raw("*"), ...extras], ", ")} FROM ${table} ${filter}ORDER BY ${sql.join(order, ", ")}`;
+    const sort = order.length
+      ? sql`ORDER BY ${sql.join(order, ", ")}`
+      : sql.raw("");
+    const ordered = sql`SELECT ${sql.join([sql.raw("*"), ...extras], ", ")} FROM ${table} ${filter}${sort}`;
     const tuple = sql.join(
       columns.map(({ read }) => read),
       ", "
