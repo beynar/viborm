@@ -15,8 +15,8 @@ import {
 } from "@schema/validation/relation-resolution";
 import { createResolvedSchemaRegistry } from "@validation/builder";
 import {
+  isUnavailableOperation,
   type ReadOperation,
-  UnavailableOperation,
 } from "@validation/model/args";
 import type { GroupByMember } from "@validation/model/args/time-step";
 import type { NormalizedRecurrence } from "@validation/relations/recurrence";
@@ -255,7 +255,7 @@ export class EngineSchema {
     try {
       schema = args[operation];
     } catch (error) {
-      if (!(error instanceof UnavailableOperation)) throw error;
+      if (!isUnavailableOperation(error)) throw error;
       throw new UnsupportedOperationError(error.issues[0]!.message, {
         meta: { model: nameOf(model), operation },
       });

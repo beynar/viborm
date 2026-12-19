@@ -108,8 +108,14 @@ export function isReadOperation(
   return READ_OPERATIONS.has(operation);
 }
 
+const unavailableOperations = new WeakSet<ValidationError>();
+
 /** The engine reports an unavailable schema as an unsupported operation. */
-export class UnavailableOperation extends ValidationError {}
+export function isUnavailableOperation(
+  error: unknown
+): error is ValidationError {
+  return error instanceof ValidationError && unavailableOperations.has(error);
+}
 
 function admitReadOnly(
   model: AnyModel,
@@ -127,9 +133,13 @@ function admitReadOnly(
     operation === "findUnique"
       ? `${subject} has no key for ${operation}.`
       : `${subject} is read-only (${operation}).`;
-  throw new UnavailableOperation(operation, [{ path: "operation", message }], {
-    meta: { model: name },
-  });
+  const error = new ValidationError(
+    operation,
+    [{ path: "operation", message }],
+    { meta: { model: name } }
+  );
+  unavailableOperations.add(error);
+  throw error;
 }
 
 export const getArgsSchemas = <M extends AnyModel, F extends ScalarSchemas<M>>(
