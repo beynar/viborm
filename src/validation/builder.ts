@@ -115,18 +115,7 @@ class SchemaRegistry<S extends Record<string, AnyModel>>
       slots,
       uninherited
     );
-    const { args, core } = getModelSchemas(
-      model,
-      { scalars, relations, polymorphic },
-      slots
-    );
-    return {
-      scalars,
-      relations,
-      polymorphic,
-      args,
-      core,
-    } as unknown as ModelSchemas<AnyModel>;
+    return getModelSchemas(model, { scalars, relations, polymorphic }, slots);
   };
 
   getModelSchemas = (model: AnyModel): ModelSchemas<AnyModel> => {

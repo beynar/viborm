@@ -25,6 +25,7 @@ import {
   JunctionPhysicalNameError,
 } from "../../schema/relation/helpers";
 import type { JunctionReferentialAction } from "../../schema/relation/types";
+import { readOnlyDialect } from "../admission";
 import type { MigrationDriver } from "../drivers/base";
 import type {
   EnumDef,
@@ -241,6 +242,7 @@ export function translateSnapshot(input: TranslateInput): Translation {
   const { snapshot, dialect, migrationDriver } = input;
   const skipped: SkippedObject[] = [];
   const warnings: IntrospectionWarning[] = [];
+  const external = readOnlyDialect(dialect);
   const readsNames =
     migrationDriver.capabilities.introspectionReadsConstraintNames;
   const enums = new Map<string, EnumDef>(
@@ -302,8 +304,10 @@ export function translateSnapshot(input: TranslateInput): Translation {
   // Tables → models with their scalar fields
   // ---------------------------------------------------------------------------
   for (const table of snapshot.tables) {
-    const primaryKey = table.primaryKey;
-    if (!primaryKey || primaryKey.columns.length === 0) {
+    const primaryKey = table.primaryKey?.columns.length
+      ? table.primaryKey
+      : undefined;
+    if (!(primaryKey || external)) {
       skipped.push({
         kind: "table",
         name: table.name,
@@ -339,7 +343,7 @@ export function translateSnapshot(input: TranslateInput): Translation {
         })
       );
     }
-    const lostKey = primaryKey.columns.find((column) => {
+    const lostKey = primaryKey?.columns.find((column) => {
       const result = translated.get(column);
       return result === undefined || "skip" in result;
     });
@@ -403,6 +407,18 @@ export function translateSnapshot(input: TranslateInput): Translation {
         });
     }
 
+    if (!build.fieldOf.size) {
+      skipped.push({
+        kind: "table",
+        name: table.name,
+        reason: "no readable columns",
+      });
+      continue;
+    }
+    if (external) document.readOnly = true;
+    builds.set(table.name, build);
+    if (!primaryKey) continue;
+
     // The primary key
     const pkFields = primaryKey.columns.map(
       (column) => build.fieldOf.get(column)!
@@ -437,7 +453,6 @@ export function translateSnapshot(input: TranslateInput): Translation {
     // SQLite's `WITHOUT ROWID`: the rows are clustered by this key.
     if (primaryKey.withoutRowid) document.withoutRowid = true;
     build.keys.push(sorted(primaryKey.columns));
-    builds.set(table.name, build);
   }
 
   // ---------------------------------------------------------------------------
@@ -578,6 +593,15 @@ export function translateSnapshot(input: TranslateInput): Translation {
         });
       if (target === undefined) {
         skip(`references undeclared "${fk.referencedTable}"`);
+        continue;
+      }
+      if (
+        !(
+          owner.table.primaryKey?.columns.length &&
+          target.table.primaryKey?.columns.length
+        )
+      ) {
+        skip("Keyless models cannot have relations");
         continue;
       }
       const lostOwn = fk.columns.find((column) => !owner.fieldOf.has(column));

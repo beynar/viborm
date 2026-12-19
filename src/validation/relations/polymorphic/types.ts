@@ -1,9 +1,11 @@
+import type { AnyModel } from "@schema/model";
 import type { VariantRelationState } from "@schema/relation";
 import type { VariantEntries } from "@schema/relation/static-membership";
 import { literal } from "@validation/primitives/literal";
 import { object } from "@validation/primitives/object";
 import { union } from "@validation/primitives/union";
 import type { InferInput, InferOutput, VibSchema } from "@validation/types";
+import { nestedWriteRefusal } from "../helpers";
 
 /**
  * The slice of a target model's `ModelSchemas` a polymorphic family reaches
@@ -23,6 +25,7 @@ import type { InferInput, InferOutput, VibSchema } from "@validation/types";
  * target, a collection member does not.
  */
 interface PolymorphicTargetSchemas {
+  readonly model?: AnyModel;
   readonly core: {
     readonly create: VibSchema;
     readonly update: VibSchema;
@@ -155,16 +158,19 @@ export const taggedVerbs = <
   state: State,
   schemaGetters: PolymorphicTargetSchemaGetters<State>
 ) => {
-  const publicTypes = polymorphicPublicTypes(state);
+  const variants = polymorphicPublicTypes(state).map((name) => ({
+    name,
+    type: nestedWriteRefusal(schemaGetters[name]().model) ?? literal(name),
+  }));
   const custom = (
     fields: (
-      publicType: (typeof publicTypes)[number]
+      publicType: (typeof variants)[number]["name"]
     ) => Record<string, unknown>,
     options: TaggedOptions = { partial: false }
   ): VibSchema =>
     union(
-      publicTypes.map((publicType) =>
-        object({ type: literal(publicType), ...fields(publicType) }, options)
+      variants.map(({ name, type }) =>
+        object({ type, ...fields(name) }, options)
       )
     ) as unknown as VibSchema;
   const core = <

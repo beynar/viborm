@@ -126,7 +126,9 @@ type SoftDeleteFacts<T extends AnyTarget, Models> = Facts<
     readonly [K in keyof Models &
       keyof ClientSchema<T["config"]> as ClientSchema<
       T["config"]
-    >[K]["~"]["state"] extends { readonly view: object }
+    >[K]["~"]["state"] extends
+      | { readonly view: object }
+      | { readonly readOnly: true }
       ? never
       : K]: SoftDeleteMethods<T["config"], K>;
   },

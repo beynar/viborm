@@ -138,6 +138,11 @@ export type WhereWithLinkFilter<
   Where[" vibInferred"]["1"]
 >;
 
+export const nestedWriteRefusal = (model: AnyModel | undefined) =>
+  model?.["~"].state.readOnly
+    ? refused("Nested write to read-only model")
+    : undefined;
+
 /**
  * The schemas of a relation a database view names but has not inherited
  * (`uninheritedRelationMessage`): every use of it, a filter, a selection, an

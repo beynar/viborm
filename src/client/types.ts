@@ -10,6 +10,7 @@ import type { ClientSchema } from "@client/schema-links";
 import type { PendingOperation } from "@query-engine/pending-operation";
 import type { Model, ModelState } from "@schema/model";
 import type { ModelShape } from "@schema/model/helper";
+import type { WritableModel } from "@schema/model/model";
 import type { AnyRelation } from "@schema/relation";
 import type {
   Cardinality,
@@ -115,22 +116,7 @@ export type CacheableOperations =
   | "groupBy"
   | "exist";
 
-/**
- * What a table's model is and a view's (`s.view`) is not: a view is read and
- * never written, so its delegate has the reads alone. A delegate asks it once
- * per schema key, in its value: a key set that depends on it (`[O in …]`), or
- * a delegate alias around it, makes every generic client signature compare
- * the whole delegate (TS2589 in `createClient`'s own body). Asked as "is a
- * table", a model of `any` state (a loose schema's) keeps every operation.
- */
-export interface DeclaredTable {
-  readonly "~": {
-    readonly state: { readonly shape: unknown; readonly view?: undefined };
-  };
-}
-
-/** A view whose query projects no key of its source: no key names a row. */
-interface KeylessView {
+interface KeylessModel {
   readonly "~": {
     readonly state: {
       readonly uniques: Record<string, never>;
@@ -140,12 +126,8 @@ interface KeylessView {
   };
 }
 
-/**
- * A view's operations: its reads, the unique ones only where it has a key.
- * The key set of a view's delegate, asked in the view arm of the per-key
- * {@link DeclaredTable} test, so a table never asks it.
- */
-export type ViewOperations<M> = M extends KeylessView
+/** Views and external models have unique reads only with an addressable key. */
+export type ReadOnlyOperations<M> = M extends KeylessModel
   ? Exclude<CacheableOperations, "findUnique" | "findUniqueOrThrow">
   : CacheableOperations;
 
@@ -566,13 +548,15 @@ export type ContextualOperationResult<
 /**
  * Client type - provides fully typed access to all model operations
  * Each operation returns a Promise with the properly inferred result type
+ * Test writability once per schema key. Inside the operation map it makes
+ * generic client signatures compare the entire delegate (TS2589).
  */
 export type Client<
   C extends VibORMConfig,
   ClientDefaults = ClientRelationOmitContext<C>,
   Arguments extends object = NoArguments,
 > = {
-  [K in keyof ClientSchema<C>]: ClientSchema<C>[K] extends DeclaredTable
+  [K in keyof ClientSchema<C>]: ClientSchema<C>[K] extends WritableModel
     ? {
         [O in Operations]: Operation<
           O,
@@ -583,7 +567,7 @@ export type Client<
         >;
       }
     : {
-        [O in ViewOperations<ClientSchema<C>[K]>]: Operation<
+        [O in ReadOnlyOperations<ClientSchema<C>[K]>]: Operation<
           O,
           ClientSchema<C>[K],
           ClientDefaultOmit<C, K>,
@@ -2526,7 +2510,7 @@ export type CachedClient<
   Arguments extends object = NoArguments,
   Models extends object = Record<never, never>,
 > = {
-  [K in keyof ClientSchema<C>]: (ClientSchema<C>[K] extends DeclaredTable
+  [K in keyof ClientSchema<C>]: (ClientSchema<C>[K] extends WritableModel
     ? {
         [O in CacheableOperations]: CachedOperation<
           O,
@@ -2537,7 +2521,7 @@ export type CachedClient<
         >;
       }
     : {
-        [O in ViewOperations<ClientSchema<C>[K]>]: CachedOperation<
+        [O in ReadOnlyOperations<ClientSchema<C>[K]>]: CachedOperation<
           O,
           ClientSchema<C>[K],
           ClientDefaultOmit<C, K>,

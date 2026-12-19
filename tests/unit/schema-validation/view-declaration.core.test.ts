@@ -289,6 +289,7 @@ const DECLARED_ON_A_VIEW: Record<string, readonly Declaration[]> = {
       verdict: "W002",
     },
   ],
+  readOnly: [{ declare: (model) => model.readOnly(), verdict: "W002" }],
   withoutRowid: [{ declare: (model) => model.withoutRowid(), verdict: "W002" }],
   omit: [{ declare: (model) => model.omit({ title: true }), verdict: "W002" }],
 };
@@ -355,7 +356,7 @@ describe("what a model can be told, classified for a view", () => {
       Object.keys(told["~"].state)
         .filter((key) => !derived.has(key))
         .sort()
-    ).toEqual(refusedFacts.sort());
+    ).toEqual([...refusedFacts, "readOnly"].sort());
   });
 
   it.each(

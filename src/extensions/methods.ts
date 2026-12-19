@@ -10,14 +10,14 @@ import type {
   ClientRowsContext,
   ComputedOperation,
   ComputedOperations,
-  DeclaredTable,
+  ReadOnlyOperations,
   Schema,
   StampedOperation,
   StampedOperations,
-  ViewOperations,
 } from "@client/types";
 import type { ModelSql } from "@query-engine/raptor3/shared/insert-value";
 import { ROUTED_OPERATIONS } from "@query-engine/routed-operations";
+import type { WritableModel } from "@schema/model/model";
 import { isFunction, isRecord } from "@validation/value-guards";
 import { type AdmittedArgs, notBound } from "./arguments";
 import type { ExtensionPart } from "./chain";
@@ -128,8 +128,8 @@ export type ExtensionModelDelegate<
       Client<C, ClientRowsContext<C, X["filtered"]>, X["args"]>[ModelName],
       StampedOperation
     > &
-      // A view is never written, so a chain's create data gives it no write.
-      (ClientSchema<C>[ModelName] extends DeclaredTable
+      // A chain's create data cannot add writes to a read-only delegate.
+      (ClientSchema<C>[ModelName] extends WritableModel
         ? StampedOperations<
             C,
             ClientRowsContext<C, X["filtered"]>,
@@ -177,7 +177,7 @@ type ComputedModelDelegate<
   X extends ExtensionStateConstraint,
   ModelName extends keyof ClientSchema<C>,
 > = Omit<ExtensionModelDelegate<C, X, ModelName>, ComputedOperation> &
-  (ClientSchema<C>[ModelName] extends DeclaredTable
+  (ClientSchema<C>[ModelName] extends WritableModel
     ? ComputedOperations<
         C,
         ClientRowsContext<C, X["filtered"]>,
@@ -195,7 +195,10 @@ type ComputedModelDelegate<
           ModelName,
           X["fields"]
         >,
-        Extract<ComputedOperation, ViewOperations<ClientSchema<C>[ModelName]>>
+        Extract<
+          ComputedOperation,
+          ReadOnlyOperations<ClientSchema<C>[ModelName]>
+        >
       >);
 
 /**

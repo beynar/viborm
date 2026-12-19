@@ -27,6 +27,7 @@ export type ModelSchemas<
   M extends AnyModel,
   F extends ScalarSchemas<M> = ScalarSchemas<M>,
 > = {
+  readonly model: M;
   core: CoreSchemas<M, F>;
   args: ArgsSchemas<M, F>;
   scalars: F["scalars"];
@@ -74,6 +75,7 @@ export const getModelSchemas = <
   const core = getCoreSchemas(model, schemas, slots);
   const args = getArgsSchemas(model, schemas, core);
   return {
+    model,
     core,
     args,
     scalars: schemas.scalars,

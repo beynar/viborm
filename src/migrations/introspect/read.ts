@@ -197,6 +197,7 @@ export async function readCatalog(
         });
   } else if (dialect === "snowflake") {
     const schema = migrationDriver.namespace;
+    const readable = new Set(snapshot.tables.map((table) => table.name));
     for (const row of await rows<{ name: string }>(
       driver,
       schema === undefined
@@ -204,12 +205,13 @@ export async function readCatalog(
         : 'SELECT TABLE_NAME AS "name" FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME',
       schema === undefined ? [] : [schema]
     ))
-      skipped.push({
-        kind: "view",
-        name: row.name,
-        reason: VIEW_SKIP_REASON,
-      });
-  } else {
+      if (selected(row.name) && !readable.has(row.name))
+        skipped.push({
+          kind: "view",
+          name: row.name,
+          reason: "no catalog columns",
+        });
+  } else if (dialect === "sqlite") {
     for (const row of await rows<{ name: string }>(
       driver,
       "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name",
@@ -220,6 +222,8 @@ export async function readCatalog(
         name: row.name,
         reason: VIEW_SKIP_REASON,
       });
+  } else {
+    throw new Error(`Unsupported catalog: ${dialect satisfies never}`);
   }
 
   const kept = snapshot.tables.filter((table) => selected(table.name));

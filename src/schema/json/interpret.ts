@@ -196,6 +196,7 @@ function buildModel(
     for (const name of document.omit) hidden[name] = true;
     model = call(pointer(path, "omit"), () => model.omit(hidden));
   }
+  if (document.readOnly) model = model.readOnly();
   if (document.withoutRowid === true) {
     model = call(pointer(path, "withoutRowid"), () => model.withoutRowid());
   }

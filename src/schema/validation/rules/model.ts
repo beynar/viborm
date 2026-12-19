@@ -187,8 +187,11 @@ export function validateFieldsSinglePass(
   const compoundIdCount = Object.keys(stateOf(model).compoundId ?? {}).length;
   const hasCompoundId = compoundIdCount > 0;
 
-  if (idCount === 0 && !hasCompoundId && !viewFacts(model))
-    push("M001", `'${name}' needs an ID field`);
+  if (idCount === 0 && !hasCompoundId && !viewFacts(model)) {
+    if (!stateOf(model).readOnly) push("M001", `'${name}' needs an ID field`);
+    else if (model["~"].withoutRowid)
+      push("M001", `'${name}' needs an ID for withoutRowid()`);
+  }
 
   if (idCount > 1 || (idCount > 0 && hasCompoundId) || compoundIdCount > 1)
     push("F002", `'${name}' has conflicting IDs`);

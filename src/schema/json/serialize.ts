@@ -204,6 +204,7 @@ function serializeView(
   const chained = [
     model["~"].rawIndexes.length > 0 && "raw index",
     model["~"].withoutRowid && "withoutRowid",
+    state.readOnly === true && "readOnly",
     state.omit !== undefined && "omit",
   ].filter((declared) => declared !== false);
   if (chained.length > 0) {
@@ -269,6 +270,7 @@ function serializeModel(
   if (state.omit !== undefined) {
     document.omit = Object.keys(state.omit).sort();
   }
+  if (state.readOnly) document.readOnly = true;
   if (model["~"].withoutRowid) document.withoutRowid = true;
   return document;
 }

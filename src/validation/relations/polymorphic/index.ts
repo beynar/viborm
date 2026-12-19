@@ -1,4 +1,5 @@
 import type { AnyModel } from "@schema/model";
+import type { WritableModel } from "@schema/model/model";
 import {
   type AnyRelation,
   isVariantRelationState,
@@ -137,15 +138,24 @@ export type RegisteredPolymorphicTargetSchemas<
 /** A family that exists so it can EXPLAIN itself, and accepts nothing. */
 type RefusedFamily = VibSchema<never, never>;
 
+/** Only writable arms can be the target of a tagged mutation. */
+type WritableTargets<Getters> = {
+  [K in keyof Getters as Getters[K] extends () => { model: infer M }
+    ? M extends WritableModel
+      ? K
+      : never
+    : K]: Getters[K];
+};
+
 /** The eight families a polymorphic TO-ONE slot offers. */
 export interface PolymorphicToOneRelationSchemas<
   State extends VariantRelationState,
   Getters extends PolymorphicTargetSchemaGetters<State>,
 > {
   readonly filter: PolymorphicFilterSchema<State, Getters>;
-  readonly create: PolymorphicCreateSchema<Getters>;
-  readonly createMany: PolymorphicCreateManySchema<Getters>;
-  readonly update: PolymorphicUpdateSchema<State, Getters>;
+  readonly create: PolymorphicCreateSchema<WritableTargets<Getters>>;
+  readonly createMany: PolymorphicCreateManySchema<WritableTargets<Getters>>;
+  readonly update: PolymorphicUpdateSchema<State, WritableTargets<Getters>>;
   readonly select: PolymorphicSelectSchema<Getters>;
   readonly include: PolymorphicIncludeSchema<Getters>;
   readonly orderBy: RefusedFamily;
@@ -158,7 +168,7 @@ export interface PolymorphicCollectionRelationSchemas<
   Getters extends PolymorphicTargetSchemaGetters<State>,
 > {
   readonly filter: PolymorphicCollectionFilterSchema<Getters>;
-  readonly create: PolymorphicCollectionCreateSchema<Getters>;
+  readonly create: PolymorphicCollectionCreateSchema<WritableTargets<Getters>>;
   /**
    * The ROOT-`createMany` ROW context. It is not the `createMany` VERB — that
    * lives inside the two bags above — it is the shape a bulk ROW may spell for
@@ -171,8 +181,10 @@ export interface PolymorphicCollectionRelationSchemas<
    * owner root. The direct polymorphic TO-ONE row keeps its narrower
    * connect-only union and its grouped INSERT.
    */
-  readonly createMany: PolymorphicCollectionCreateSchema<Getters>;
-  readonly update: PolymorphicCollectionUpdateSchema<Getters>;
+  readonly createMany: PolymorphicCollectionCreateSchema<
+    WritableTargets<Getters>
+  >;
+  readonly update: PolymorphicCollectionUpdateSchema<WritableTargets<Getters>>;
   readonly select: PolymorphicCollectionSelectSchema<Getters>;
   readonly include: PolymorphicCollectionSelectSchema<Getters>;
   readonly orderBy: PolymorphicCollectionOrderBySchema;

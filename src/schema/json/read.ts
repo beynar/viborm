@@ -150,6 +150,7 @@ const MODEL_KEYS = [
   "ids",
   "uniques",
   "omit",
+  "readOnly",
   "withoutRowid",
 ];
 const INDEX_KEYS = ["fields", "name", "unique", "type", "where", "language"];
@@ -645,6 +646,15 @@ function readModelNode(
   if (uniques !== undefined) model.uniques = uniques;
   const omit = readOmit(node, path, issues);
   if (omit !== undefined) model.omit = omit;
+  const readOnly = member(node, "readOnly", path, issues);
+  if (readOnly === true) model.readOnly = true;
+  else if (readOnly !== undefined)
+    addIssue(
+      issues,
+      pointer(path, "readOnly"),
+      "J004",
+      "readOnly must be true"
+    );
   if (optBool(node, "withoutRowid", path, issues)) model.withoutRowid = true;
   return model;
 }

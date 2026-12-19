@@ -109,6 +109,8 @@ export interface ModelDocument {
   uniques?: CompoundKeyDocument[];
   /** `.omit({ ... })` as a sorted array of scalar field keys. */
   omit?: string[];
+  /** An external table or view declared with `.readOnly()`. */
+  readOnly?: true;
   /** `.withoutRowid()`: present only as `true`. */
   withoutRowid?: true;
 }

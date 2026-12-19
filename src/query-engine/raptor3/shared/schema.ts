@@ -79,22 +79,21 @@ export function isReadOperation(
   return READ_OPERATIONS.has(operation);
 }
 
-/**
- * What a view admits of the operations: its reads, and a unique read only
- * when its query projects a key of its source.
- */
-function admitViewOperation(model: AnyModel, operation: Operation): void {
+function admitReadOnly(model: AnyModel, operation: Operation): void {
+  if (
+    isReadOperation(operation) &&
+    (operation !== "findUnique" ||
+      getModelKeyCatalog(model).addressableKeys.length)
+  )
+    return;
   const name = nameOf(model);
-  const msg = isReadOperation(operation)
-    ? operation === "findUnique" &&
-      getModelKeyCatalog(model).addressableKeys.length === 0
-      ? `View '${name}' has no key for ${operation}.`
-      : undefined
-    : `View '${name}' is read-only (${operation}).`;
-  if (msg)
-    throw new UnsupportedOperationError(msg, {
-      meta: { model: name, operation },
-    });
+  const subject = `${model["~"].state.readOnly ? "Model" : "View"} '${name}'`;
+  throw new UnsupportedOperationError(
+    operation === "findUnique"
+      ? `${subject} has no key for ${operation}.`
+      : `${subject} is read-only (${operation}).`,
+    { meta: { model: name, operation } }
+  );
 }
 /**
  * The client's already-resolved schema views. A client that composed them once
@@ -274,10 +273,8 @@ export class EngineSchema {
     this.registry = createResolvedSchemaRegistry(schema, this.index);
   }
   admit(model: AnyModel, operation: Operation, raw: unknown): Arguments {
-    // A view's rows are its query's: every root call is admitted here, so a
-    // write is refused before any statement, whoever made the call, and so is
-    // a unique read of a view that has no key to name a row by.
-    if (viewFacts(model) !== undefined) admitViewOperation(model, operation);
+    if (model["~"].state.readOnly || viewFacts(model))
+      admitReadOnly(model, operation);
     const admitted = this.#admitArguments(model, operation, raw);
     // What a key may be rewritten with is judged where an update is admitted;
     // an upsert's update arm is judged where it runs, on the row found.

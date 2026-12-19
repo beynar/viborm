@@ -313,6 +313,8 @@ describe("SnowflakeMigrationDriver unit contracts", () => {
       { namespace: "ANALYTICS" }
     );
 
+    for (const driver of [bare, scoped])
+      expect(driver.generateInventoryTables().sql).toContain("'VIEW'");
     expect(bare.generateInventoryTables().params).toEqual([]);
     expect(scoped.generateInventoryTables().params).toEqual(["ANALYTICS"]);
     expect(bare.generateInventoryEnums()).toBeNull();

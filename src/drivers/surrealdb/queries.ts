@@ -50,7 +50,10 @@ export class SurrealQueries extends Queries {
    */
   override keyOrder(model: AnyModel): readonly string[] {
     const facts = viewFacts(model);
-    if (facts === undefined) return super.keyOrder(model);
+    if (facts === undefined)
+      return model["~"].state.readOnly && !this.schema.keys(model).length
+        ? []
+        : super.keyOrder(model);
     return facts.aggregated?.by ?? this.keyOrder(facts.source);
   }
 
@@ -254,10 +257,11 @@ export class SurrealQueries extends Queries {
         : undefined;
     // A whole key stated as values is the record itself, read without a filter.
     const identity = controls.identity;
+    const keys = identity && !path ? this.keyOrder(model) : [];
     const record =
       identity &&
-      !path &&
-      this.keyOrder(model).every(
+      keys.length > 0 &&
+      keys.every(
         (key) => identity[key] != null && !(identity[key] instanceof Sql)
       )
         ? this.lowering.recordOfRow(model, identity)

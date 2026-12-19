@@ -7,6 +7,7 @@
 
 import { mysqlMigrationDriver } from "@migrations/drivers/mysql";
 import { postgresMigrationDriver } from "@migrations/drivers/postgres";
+import { snowflakeMigrationDriver } from "@migrations/drivers/snowflake";
 import { sqlite3MigrationDriver } from "@migrations/drivers/sqlite";
 import { relationNameFromColumn } from "@migrations/introspect/names";
 import { translateSnapshot } from "@migrations/introspect/translate";
@@ -67,7 +68,7 @@ const fk = (
 function translate(
   tables: TableDef[],
   options: {
-    dialect?: "postgresql" | "sqlite" | "mysql";
+    dialect?: "postgresql" | "sqlite" | "mysql" | "snowflake";
     enums?: EnumDef[];
     identity?: string[];
     junctionModels?: string[];
@@ -81,6 +82,7 @@ function translate(
       postgresql: postgresMigrationDriver,
       sqlite: sqlite3MigrationDriver,
       mysql: mysqlMigrationDriver,
+      snowflake: snowflakeMigrationDriver,
     }[dialect],
     identityColumns: new Set(options.identity ?? []),
     junctionModels: new Set(options.junctionModels ?? []),
@@ -101,6 +103,38 @@ function pgField(def: ColumnDef, enums?: EnumDef[]) {
     document: result.document,
   };
 }
+
+it.each([
+  "postgresql",
+  "sqlite",
+  "mysql",
+] as const)("still skips keyless tables on %s", (dialect) => {
+  const result = translate(
+    [table("events", [column("amount", "integer")], { pk: null })],
+    { dialect }
+  );
+  expect(result.document.models).toEqual({});
+  expect(result.skipped[0]?.reason).toContain("no primary key");
+});
+
+it("keeps a keyless catalog object scalar-only and reports lost constraints and empty objects", () => {
+  const result = translate(
+    [
+      table("owners", [column("id", "varchar")]),
+      table("events", [column("owner", "varchar")], {
+        pk: null,
+        fks: [fk("events", ["owner"], "owners")],
+      }),
+      table("empty", [column("unknown", "geometry")], { pk: null }),
+    ],
+    { dialect: "snowflake" }
+  );
+  expect(Object.keys(result.document.models.events!.fields)).toEqual(["owner"]);
+  expect(result.document.models.empty).toBeUndefined();
+  expect(result.skipped).toContainEqual(
+    expect.objectContaining({ kind: "foreignKey", table: "events" })
+  );
+});
 
 describe("PostgreSQL types", () => {
   it.each([

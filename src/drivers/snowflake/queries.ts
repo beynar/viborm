@@ -160,7 +160,7 @@ export class SnowflakeQueries extends SqlQueries {
     model: AnyModel,
     { cursor, orderBy }: Pick<Arguments, "cursor" | "orderBy">
   ): boolean {
-    const [key, ...more] = this.keyOrder(model);
+    const [key, ...more] = this.schema.keys(model);
     if (key === undefined || more.length > 0) return false;
     const order = orderBy ?? this.defaultOrder(model);
     const terms = Array.isArray(order) ? order : order ? [order] : [];

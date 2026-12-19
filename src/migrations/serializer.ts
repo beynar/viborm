@@ -530,6 +530,11 @@ export function serializeResolvedModels(
         VibORMErrorCode.MIGRATION_INVALID_STATE
       );
     const modelState = model["~"].state;
+    if (modelState.readOnly)
+      throw new MigrationError(
+        `Cannot migrate read-only model "${modelName}".`,
+        VibORMErrorCode.MIGRATION_INVALID_STATE
+      );
     const tableName =
       model["~"].names.sql || modelState.tableName || modelName.toLowerCase();
     if (viewFacts(model) !== undefined) {

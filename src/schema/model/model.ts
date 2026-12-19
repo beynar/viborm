@@ -56,10 +56,23 @@ export interface ModelState {
   uniques: Record<string, Scalar>;
 }
 
+/** The writable delegate surface. A loose schema's `any` keeps every operation. */
+export interface WritableModel {
+  readonly "~": {
+    readonly state: {
+      readonly shape: unknown;
+      readonly view?: undefined;
+      readonly readOnly?: undefined;
+    };
+  };
+}
+
 /** Initial model projections stay named when a consumer emits recursive graphs. */
 export interface InitialModelState<Shape extends ModelShape>
   extends ModelState {
   shape: Shape;
+  compoundId: undefined;
+  compoundUniques: undefined;
   scalars: ScalarMap<Shape>;
   relations: RelationMap<Shape>;
   uniques: UniqueScalarMap<Shape>;
@@ -516,6 +529,13 @@ export class Model<State extends ModelState> {
 
   constructor(state: State) {
     this.#state = state;
+  }
+
+  /** An external table or view. Its rows can be read without declaring a key. */
+  readOnly<S extends State & { readonly view?: undefined }>(
+    this: Model<S>
+  ): Model<S & { readonly readOnly: true }> {
+    return new Model({ ...this.#state, readOnly: true });
   }
 
   // Materialize each completed modifier state inline before a recursive getter

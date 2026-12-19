@@ -77,6 +77,8 @@ interface ImportedKeyRow {
 }
 
 const quote = createIdentifierQuoter('"');
+const READABLE = "TABLE_TYPE IN ('BASE TABLE', 'VIEW', 'MATERIALIZED VIEW')";
+
 const GENERATED_DEFAULT = /\.NEXTVAL$|^IDENTITY|^AUTOINCREMENT/i;
 
 function refusal(what: string): MigrationError {
@@ -170,7 +172,7 @@ export class SnowflakeMigrationDriver extends MigrationDriver {
     const { database, schema } = await this.location(executeRaw);
     const scope = renderQualifiedIdentifier(quote, database, schema);
     const tables = await executeRaw<{ TABLE_NAME: string }>(
-      "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+      `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND ${READABLE} ORDER BY TABLE_NAME`,
       [schema]
     );
     const columns = await executeRaw<ColumnRow>(
@@ -315,15 +317,11 @@ export class SnowflakeMigrationDriver extends MigrationDriver {
   }
 
   generateInventoryTables(): { sql: string; params: unknown[] } {
-    return this.namespace === undefined
-      ? {
-          sql: "SELECT TABLE_NAME AS \"name\" FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = CURRENT_SCHEMA() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
-          params: [],
-        }
-      : {
-          sql: "SELECT TABLE_NAME AS \"name\" FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
-          params: [this.namespace],
-        };
+    const schema = this.namespace;
+    return {
+      sql: `SELECT TABLE_NAME AS "name" FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ${schema === undefined ? "CURRENT_SCHEMA()" : "?"} AND ${READABLE} ORDER BY TABLE_NAME`,
+      params: schema === undefined ? [] : [schema],
+    };
   }
 
   generateInventoryEnums(): null {
