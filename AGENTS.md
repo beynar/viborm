@@ -123,6 +123,13 @@ ctx.adapter.json.agg(subquery)
 
 **See:** [query-engine/AGENTS.md](src/query-engine/AGENTS.md), [adapters/AGENTS.md](src/adapters/AGENTS.md)
 
+Snowflake and BigQuery are read-only. Their SQL adapters render a shared
+windowed relation plan. The driver context refuses writes before planning,
+and the transport refuses raw execute verbs. Only introspection and the CLI
+register both catalog drivers alongside the writable migration drivers.
+BigQuery renders named parameters directly from `Sql.strings`. Keep REST
+and JWT keys protected in `SERIALIZED_BOUNDARY_FILES`.
+
 ### Rule 2: Natural Type Inference (No Assertions)
 
 Never use type assertions. Types flow from validation schemas:

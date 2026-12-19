@@ -260,6 +260,7 @@ const PACKAGE_FIXTURES = [
   ["pg-cache", "pg-cache.mjs"],
   ["pg-instrumentation", "pg-instrumentation.mjs"],
   ["pg-default-omit", "pg-default-omit.mjs"],
+  ["bigquery-worker", "bigquery-worker.mjs", WORKER_OPTIONS],
   ["d1-worker", "d1-worker.mjs", WORKER_OPTIONS],
   ["pg-migrations-worker", "pg-migrations-worker.mjs", WORKER_OPTIONS],
   [

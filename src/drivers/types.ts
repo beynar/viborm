@@ -12,13 +12,17 @@ export type Dialect =
   | "mysql"
   | "sqlite"
   | "surrealql"
-  | "snowflake";
+  | "snowflake"
+  | "bigquery";
 
 /**
- * The dialects with migrations and a write path: every SQL one but Snowflake,
- * which VibORM only reads (`viborm/snowflake`).
+ * The dialects with migrations and a write path: every SQL one but Snowflake and BigQuery,
+ * which VibORM only reads (`viborm/snowflake`, `viborm/bigquery`).
  */
-export type SqlDialect = Exclude<Dialect, "surrealql" | "snowflake">;
+export type SqlDialect = Exclude<
+  Dialect,
+  "surrealql" | "snowflake" | "bigquery"
+>;
 
 /** Immutable attribution captured for one driver execution. */
 export interface QueryExecutionContext {

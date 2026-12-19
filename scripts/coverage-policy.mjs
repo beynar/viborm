@@ -218,7 +218,8 @@ const definitions = [
     // `src/drivers/surrealdb/`'s 5,600-line read/write backend), Cloudflare
     // Workers bindings, Bun drivers, hosted providers (Neon, PlanetScale,
     // Snowflake), and PGlite (exceeds 1536 MiB V8 ceiling) remain in the
-    // denominator and run in their dedicated provider lanes.
+    // denominator and run in their dedicated provider lanes. BigQuery runs
+    // against scripted REST responses in the driver lane with no waiver.
     target: 98,
     metricTargets: {
       statements: 62.5,

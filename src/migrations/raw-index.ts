@@ -42,7 +42,10 @@ export const RAW_INDEX_TEMPLATE_KEY: Readonly<
   mysql: "mysql",
   sqlite: "sqlite",
   surrealql: "surrealdb",
-} satisfies Record<Exclude<Dialect, "snowflake">, keyof RawIndexTemplates>;
+} satisfies Record<
+  Exclude<Dialect, "snowflake" | "bigquery">,
+  keyof RawIndexTemplates
+>;
 
 /** What a SQL database's catalog comment starts with when VibORM wrote it. */
 export const RAW_INDEX_MARKER_PREFIX = "viborm:raw:";

@@ -26,7 +26,7 @@ export interface DecimalProviderLimitRefusal {
   readonly reason: string;
 }
 
-type NoDecimalLimit = "surrealql" | "snowflake";
+type NoDecimalLimit = "surrealql" | "snowflake" | "bigquery";
 
 const DECIMAL_DIALECT: Readonly<Partial<Record<Dialect, DecimalDialect>>> = {
   postgresql: "pg",

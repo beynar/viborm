@@ -10,30 +10,21 @@
  * Every operation the engine runs gets its context before its first
  * statement — to execute it, to prepare it for a batch, or to publish it as
  * one statement — so a write verb is refused here, by its name, before
- * anything is built or sent. Raw writes have no context: `refuseRawWrite`
+ * anything is built or sent. Raw writes have no context: `isRawWrite`
  * answers for `$executeRaw`, which the driver asks before it sends one.
  */
 
-import { FeatureNotSupportedError } from "@errors";
-import { SqlOperationContext } from "@query-engine/raptor3/shared/sql-operation-context";
-import { isReadOperation } from "@query-engine/routed-operations";
+import {
+  readOnlyOperationContext,
+  readOnlyRefusal as refuse,
+} from "../shared/read-only";
+
+export { isRawWrite } from "../shared/read-only";
 
 const REASON =
   "VibORM only reads Snowflake: it enforces no primary, unique or foreign key, has no savepoint and no RETURNING, so a write's guarantees would not hold there. Write with Snowflake's own tools.";
 
-export function readOnlyRefusal(operation: string): FeatureNotSupportedError {
-  return new FeatureNotSupportedError("snowflake", operation, REASON);
-}
-
-export class SnowflakeOperationContext extends SqlOperationContext {
-  constructor(...args: ConstructorParameters<typeof SqlOperationContext>) {
-    const operation = args[3];
-    if (!isReadOperation(operation)) throw readOnlyRefusal(operation);
-    super(...args);
-  }
-}
-
-/** `$executeRaw` and `$executeRawUnsafe`, which state a write by their name. */
-export function isRawWrite(operation: string | undefined): boolean {
-  return operation === "$executeRaw" || operation === "$executeRawUnsafe";
-}
+export const readOnlyRefusal = (operation: string) =>
+  refuse("snowflake", operation, REASON);
+export const SnowflakeOperationContext =
+  readOnlyOperationContext(readOnlyRefusal);

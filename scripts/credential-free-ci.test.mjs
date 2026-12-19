@@ -13,6 +13,26 @@ import {
 import { RAPTOR3_DETERMINISTIC_TESTS } from "./raptor3-manifest.mjs";
 import { RELEASE_CI_JOBS } from "./release-ci.mjs";
 
+test("BigQuery transport, client and catalog contracts run without provider credentials", () => {
+  for (const [id, directory] of [
+    ["drivers", "tests/contracts/drivers"],
+    ["migrations", "tests/unit/migrations"],
+  ]) {
+    const files = readdirSync(join(repositoryRoot, directory)).filter(
+      (file) => file.startsWith("bigquery-") && file.endsWith(".core.test.ts")
+    );
+    assert(files.length > 0);
+    const groups = coverageSubsystems
+      .find((group) => group.id === id)
+      .testGroups.flat();
+    for (const file of files)
+      assert.equal(
+        groups.filter((path) => path === `${directory}/${file}`).length,
+        1
+      );
+  }
+});
+
 const runner = new URL("./run-credential-free-tests.mjs", import.meta.url);
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 const selectionError = /needs a substring|matched no stage/;

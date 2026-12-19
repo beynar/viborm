@@ -32,6 +32,8 @@ const localExtendedMigrationTests = Object.freeze([
   "tenant-migrator.test.ts",
 ]);
 
+// Catalog contracts for read-only drivers (BigQuery and Snowflake) are core
+// tests too. They run against in-memory catalog responses.
 export const MIGRATION_COVERAGE_TESTS = Object.freeze(
   [
     ...readdirSync(migrationTestRoot).filter(

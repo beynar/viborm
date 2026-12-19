@@ -1,0 +1,257 @@
+import { BigQueryDriver } from "@drivers/bigquery";
+import { BigQueryAuthenticator, type Send } from "@drivers/bigquery/auth";
+import { BigQueryTransport } from "@drivers/bigquery/transport";
+import { ClientInitializationError, VibORMErrorCode } from "@errors";
+import { expect, it, vi } from "vitest";
+
+const options = {
+  projectId: "my-project",
+  dataset: "sales",
+  location: "EU",
+  token: "t",
+};
+function transport(send: Send, timeout: number | false = false) {
+  return new BigQueryTransport({
+    ...options,
+    endpoint: "https://example.test",
+    authenticator: new BigQueryAuthenticator(options.token, undefined, send),
+    fetch: send,
+    timeout,
+    maximumBytesBilled: "0",
+    useQueryCache: false,
+  });
+}
+const job = { jobId: "job/1", location: "europe-west1" };
+const pending = { jobComplete: false, jobReference: job };
+const complete = {
+  jobComplete: true,
+  schema: { fields: [{ name: "id", type: "INT64" }] },
+  rows: [{ f: [{ v: "1" }] }],
+};
+
+it("polls and pages the same regional job and reuses the initial schema", async () => {
+  const answers = [
+    { jobReference: job },
+    { jobComplete: false },
+    { ...complete, pageToken: "a+b/=" },
+    { jobComplete: true, rows: [{ f: [{ v: "2" }] }] },
+  ];
+  const calls: { url: string; init: RequestInit }[] = [];
+  const client = transport(async (url, init) => {
+    calls.push({ url, init });
+    return Response.json(answers.shift());
+  }, 10_000);
+  expect(await client.run("SELECT @p0", [1])).toEqual([{ id: 1n }, { id: 2n }]);
+  expect(calls[0]!.url).toBe(
+    "https://example.test/bigquery/v2/projects/my-project/queries"
+  );
+  const body = JSON.parse(String(calls[0]!.init.body));
+  expect(body).toMatchObject({
+    useLegacySql: false,
+    location: "EU",
+    defaultDataset: { projectId: "my-project", datasetId: "sales" },
+    maximumBytesBilled: "0",
+    useQueryCache: false,
+    parameterMode: "NAMED",
+    formatOptions: { useInt64Timestamp: true },
+    queryParameters: [
+      {
+        name: "p0",
+        parameterType: { type: "INT64" },
+        parameterValue: { value: "1" },
+      },
+    ],
+  });
+  expect(body.timeoutMs).toBeLessThanOrEqual(10_000);
+  expect(calls).toHaveLength(4);
+  for (const { url, init } of calls.slice(1)) {
+    const parsed = new URL(url);
+    expect(init.method).toBe("GET");
+    expect(parsed.pathname).toBe(
+      "/bigquery/v2/projects/my-project/queries/job%2F1"
+    );
+    expect(parsed.searchParams.get("location")).toBe("europe-west1");
+    expect(parsed.searchParams.get("formatOptions.useInt64Timestamp")).toBe(
+      "true"
+    );
+  }
+  expect(new URL(calls[3]!.url).searchParams.get("pageToken")).toBe("a+b/=");
+});
+it("cancels a stalled page on timeout without waiting on cancellation", async () => {
+  vi.useFakeTimers();
+  try {
+    const urls: string[] = [];
+    const client = transport(async (url) => {
+      urls.push(url);
+      if (url.endsWith("/queries"))
+        return Response.json({
+          ...complete,
+          jobReference: { jobId: "abc" },
+          pageToken: "next",
+        });
+      if (url.includes("cancel")) throw new Error("cancel failed");
+      return new Promise<Response>(() => {
+        /* simulate stalled I/O */
+      });
+    }, 30);
+    const result = client.run("SELECT 1", []).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(31);
+    expect(await result).toMatchObject({ code: VibORMErrorCode.QUERY_TIMEOUT });
+    expect(urls.at(-1)).toBe(
+      "https://example.test/bigquery/v2/projects/my-project/jobs/abc/cancel?location=EU"
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it.each([
+  "timeout",
+  "abort",
+])("handles a late fetch rejection after %s", async (mode) => {
+  const unhandled: unknown[] = [];
+  const record = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", record);
+  vi.useFakeTimers();
+  try {
+    const caller = new AbortController();
+    const reason = new Error("cancelled by caller");
+    const failed = vi.fn();
+    const client = transport(
+      (_, { signal }) =>
+        new Promise<Response>((_, reject) => {
+          signal!.addEventListener("abort", () => {
+            setTimeout(() => {
+              failed();
+              reject(new Error("fetch aborted"));
+            }, 1);
+          });
+        }),
+      30
+    );
+    const result = client
+      .run("SELECT 1", [], caller.signal)
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(0);
+    if (mode === "abort") caller.abort(reason);
+    else await vi.advanceTimersByTimeAsync(30);
+    if (mode === "abort") expect(await result).toBe(reason);
+    else
+      expect(await result).toMatchObject({
+        code: VibORMErrorCode.QUERY_TIMEOUT,
+      });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(failed).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(unhandled).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+    process.off("unhandledRejection", record);
+  }
+});
+it("preserves the caller's abort reason and the job location", async () => {
+  const abort = new AbortController();
+  const reason = new Error("stopped");
+  const calls: string[] = [];
+  const client = transport(async (url) => {
+    calls.push(url);
+    if (url.endsWith("/queries")) return Response.json(pending);
+    abort.abort(reason);
+    throw new Error("fetch failed");
+  });
+  await expect(client.run("x", [], abort.signal)).rejects.toBe(reason);
+  expect(calls.at(-1)).toContain("/jobs/job%2F1/cancel?location=europe-west1");
+  await expect(client.run("x", [], abort.signal)).rejects.toBe(reason);
+  expect(calls).toHaveLength(3);
+});
+it("maps REST reasons, including errors returned with HTTP success", async () => {
+  const codes = VibORMErrorCode;
+  for (const [reason, code] of Object.entries({
+    notFound: codes.QUERY_SCHEMA_MISMATCH,
+    duplicate: codes.UNIQUE_CONSTRAINT,
+    invalidQuery: codes.QUERY_SYNTAX,
+    billingTierLimitExceeded: codes.QUERY_OUT_OF_RANGE,
+    bytesBilledLimitExceeded: codes.QUERY_OUT_OF_RANGE,
+    rateLimitExceeded: codes.CONNECTION_CAPACITY,
+    backendError: codes.CONNECTION_FAILED,
+    timeout: codes.QUERY_TIMEOUT,
+    unknown: codes.QUERY_FAILED,
+  })) {
+    const errors = [{ reason, message: "test" }];
+    for (const response of [
+      Response.json({ error: { message: "test", errors } }, { status: 400 }),
+      Response.json({ errors }),
+    ])
+      await expect(
+        transport(async () => response).run("x", [])
+      ).rejects.toMatchObject({ code, meta: { driver: "bigquery" } });
+  }
+  await expect(
+    transport(async () =>
+      Response.json({ errors: [{ reason: "accessDenied" }] })
+    ).run("x", [])
+  ).rejects.toThrow(ClientInitializationError);
+  await expect(
+    transport(async () => new Response("bad", { status: 502 })).run("x", [])
+  ).rejects.toMatchObject({ code: codes.CONNECTION_FAILED });
+});
+it("rejects malformed or incomplete responses", async () => {
+  for (const data of [
+    {},
+    null,
+    { jobComplete: false },
+    { jobComplete: true, rows: [{ f: [] }] },
+    { ...complete, rows: {} },
+    { ...complete, schema: null },
+    { ...complete, pageToken: "p" },
+    { ...complete, jobReference: job, pageToken: "loop" },
+  ]) {
+    await expect(
+      transport(async () => Response.json(data)).run("x", [])
+    ).rejects.toMatchObject({ code: VibORMErrorCode.QUERY_RESULT_INVALID });
+  }
+});
+it("validates options before sending, preserving exact byte limits", async () => {
+  for (const overrides of [
+    { projectId: " " },
+    { dataset: "" },
+    { location: "" },
+    { timeout: 0 },
+    { timeout: 1.5 },
+    { timeout: 2_147_483_648 },
+    { endpoint: "http://example.test" },
+    { token: undefined },
+    { token: "" },
+    { credentials: { client_email: "a", private_key: "b" } },
+    { unknown: true },
+    ...[
+      -1,
+      -1n,
+      1.1,
+      Number.MAX_SAFE_INTEGER + 1,
+      "",
+      "-1",
+      "1.0",
+      "1e10",
+      " 1",
+    ].map((maximumBytesBilled) => ({ maximumBytesBilled })),
+  ])
+    expect(() => new BigQueryDriver({ ...options, ...overrides })).toThrow(
+      ClientInitializationError
+    );
+  for (const maximumBytesBilled of [0, 1234567890123456789n, "0123"]) {
+    const driver = new BigQueryDriver({
+      ...options,
+      maximumBytesBilled,
+      timeout: false,
+      fetch: async (_, init) => {
+        const body = JSON.parse(String(init.body));
+        expect(body.maximumBytesBilled).toBe(String(maximumBytesBilled));
+        expect(body).not.toHaveProperty("timeoutMs");
+        expect(body).not.toHaveProperty("parameterMode");
+        return Response.json(complete);
+      },
+    });
+    await driver._executeRaw("SELECT 1");
+  }
+});

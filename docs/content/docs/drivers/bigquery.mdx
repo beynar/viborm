@@ -1,0 +1,83 @@
+---
+title: BigQuery
+description: Read a BigQuery dataset with VibORM in Node, Bun, Workers and Durable Objects
+---
+
+`viborm/bigquery` uses [jobs.query](https://cloud.google.com/bigquery/docs/reference/rest/v2/jobs/query),
+Web Crypto and `fetch`. No Google SDK is required.
+
+**Use read-only IAM credentials.** Grant the [job user role](https://cloud.google.com/bigquery/docs/running-queries#required_permissions) on the project
+(`roles/bigquery.jobUser`) and data viewer on the dataset
+(`roles/bigquery.dataViewer`). VibORM refuses model writes, raw execute
+methods, transactions and migrations. Both `$queryRaw` and `$queryRawUnsafe`
+send the SQL you supply. IAM controls what that SQL can do.
+
+```ts
+import { createClient } from "viborm/bigquery";
+import { schema } from "./schema";
+
+const db = createClient({
+  schema,
+  projectId: "my-project",
+  dataset: "sales",
+  location: "EU",
+  credentials: JSON.parse(env.GCP_SA_JSON),
+  maximumBytesBilled: 1_000_000_000n,
+  timeout: 30_000,
+});
+
+const buyers = await db.buyer.findMany({
+  take: 20,
+  include: { orders: { orderBy: { placedAt: "desc" }, take: 5 } },
+});
+```
+
+## Options
+
+Supply a `projectId`, a `dataset` and exactly one credential.
+
+- `token` accepts a bearer token or a sync or async function that supplies one per request.
+- `credentials` accepts a service account with `client_email`, `private_key`
+  and optional `token_uri`. Use an unencrypted RSA PEM (PKCS#8 or PKCS#1)
+  or a signing `CryptoKey`. Each driver refreshes its own token with the
+  `https://www.googleapis.com/auth/bigquery.readonly` scope.
+
+Set `location` to the dataset's region. `timeout` covers the full query in
+milliseconds, including polling and pagination. It defaults to 30 minutes.
+Use `false` to disable the local deadline. Cancellation is best effort.
+`maximumBytesBilled` accepts a nonnegative safe integer, bigint or decimal
+digits. `useQueryCache` controls BigQuery's query cache. You can supply
+`fetch` and an HTTPS `endpoint`. Only use trusted endpoints and token URLs.
+
+## Reading existing tables and views
+
+```ts
+import { BigQueryDriver } from "viborm/bigquery";
+import { introspectSchema } from "viborm/schema/introspect";
+import { parseSchema } from "viborm/schema/json";
+
+const driver = new BigQueryDriver({ projectId, dataset, token });
+const { document, warnings, skipped } = await introspectSchema({ driver });
+const schema = parseSchema(document);
+```
+
+Introspection creates read-only models, including keyless tables and views.
+Review the warnings before relying on [declared keys](https://cloud.google.com/bigquery/docs/primary-foreign-keys).
+BigQuery does not enforce them. Use a read-only model for an existing view.
+Schema-defined `s.view()` queries are unsupported.
+
+Reads support filters, relation projections, counts, existence checks,
+aggregates and grouping. A root cursor requires a single key ordered by that
+key alone. Use a separate query for nested cursors, nested distinct,
+ordering by a related row, recursion, polymorphic projections, junction
+payloads or nested aggregates.
+
+## Values
+
+Tagged SQL binds interpolations as `@p0`, `@p1` and so on. Use
+`CAST(NULL AS INT64)` or `ARRAY<STRING>[]` in the SQL for values with
+no inferable type. Raw `INT64` values are bigints. Fixed decimals remain
+exact strings until model decoding. Raw timestamps retain all six
+fractional digits. A model DateTime keeps the containing UTC millisecond,
+including before 1970. A civil `DATETIME` has no zone and is interpreted
+as UTC in a model. A model Time refuses nonzero sub-millisecond digits.

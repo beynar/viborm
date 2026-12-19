@@ -135,6 +135,7 @@ const TALLY_COLUMN: Record<AnyDriver["dialect"], RegExp> = {
   sqlite: /"_count" INTEGER NOT NULL/,
   surrealql: /(?!)/,
   snowflake: /(?!)/,
+  bigquery: /(?!)/,
 };
 
 type RelationReadAggregateClientConfig = VibORMConfig<typeof schema>;
