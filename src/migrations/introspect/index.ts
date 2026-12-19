@@ -91,12 +91,16 @@ const DIALECTS: readonly IntrospectionDialect[] = [
   "sqlite",
   "mysql",
   "snowflake",
+  "bigquery",
 ];
 
-/**
- * Snowflake is read, never pushed to: a drift against it has no push to
- * describe, and what the document cannot promise is that its keys hold.
- */
+/** Read-only catalogs have no push drift, but their keys are unenforced. */
+const BIGQUERY_KEYS: IntrospectionWarning = {
+  kind: "approximated",
+  message:
+    "BigQuery does not enforce PRIMARY KEY or FOREIGN KEY constraints. Declared keys and relations may not hold for every row.",
+};
+
 const SNOWFLAKE_KEYS: IntrospectionWarning = {
   kind: "approximated",
   message:
@@ -167,7 +171,7 @@ async function introspectDriver(
   const introspectionDialect = driver.dialect;
   if (!isIntrospectionDialect(introspectionDialect))
     throw new MigrationError(
-      `introspectSchema does not translate ${introspectionDialect} yet; PostgreSQL, SQLite, MySQL and Snowflake are supported.`,
+      `introspectSchema does not translate ${introspectionDialect} yet; PostgreSQL, SQLite, MySQL, Snowflake and BigQuery are supported.`,
       VibORMErrorCode.FEATURE_NOT_SUPPORTED,
       { meta: { dialect: introspectionDialect, feature: "introspect-schema" } }
     );
@@ -188,7 +192,9 @@ async function introspectDriver(
     const verification = readOnlyDialect(introspectionDialect)
       ? {
           warnings:
-            introspectionDialect === "snowflake" ? [SNOWFLAKE_KEYS] : [],
+            introspectionDialect === "snowflake"
+              ? [SNOWFLAKE_KEYS]
+              : [BIGQUERY_KEYS],
           drifted: new Set<string>(),
         }
       : await verifyDocument(

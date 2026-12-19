@@ -774,3 +774,95 @@ export function translateSnowflakeColumn(
   }
   return finish(base, context, false, "snowflake", undefined, approximated);
 }
+
+const BIGQUERY_DECIMAL =
+  /^(big)?(?:numeric|decimal)(?:\((\d+)(?:,\s*(\d+))?\))?$/;
+
+export function translateBigQueryColumn(
+  context: ColumnContext
+): ColumnTranslation {
+  const type = context.column.type.toLowerCase();
+  const array = type.startsWith("array<") && type.endsWith(">");
+  const element = array ? type.slice(6, -1) : type;
+  if (element.startsWith("struct<") || element === "json")
+    return finish(
+      { type: "json" },
+      context,
+      false,
+      "bigquery",
+      undefined,
+      element === "json" && !array
+        ? undefined
+        : "A nested BigQuery value is read as JSON."
+    );
+  const decimal = BIGQUERY_DECIMAL.exec(element);
+  if (decimal) {
+    // Unparameterized BIGNUMERIC has a partial 77th digit.
+    const precision = decimal[2]
+      ? Number.parseInt(decimal[2], 10)
+      : decimal[1]
+        ? 77
+        : 38;
+    const scale = decimal[2]
+      ? Number.parseInt(decimal[3] ?? "0", 10)
+      : decimal[1]
+        ? 38
+        : 9;
+    return finish(
+      { type: "decimal", precision, scale },
+      context,
+      array,
+      "bigquery"
+    );
+  }
+  let draft: FieldDraft;
+  let approximation: string | undefined;
+  switch (element.replace(TYPE_PARAMETERS, "")) {
+    case "int64":
+    case "integer":
+      draft = { type: "bigint" };
+      break;
+    case "float64":
+    case "float":
+      draft = { type: "number" };
+      break;
+    case "bool":
+    case "boolean":
+      draft = { type: "boolean" };
+      break;
+    case "string":
+      draft = { type: "string" };
+      break;
+    case "bytes":
+      if (array) return { skip: "a list of bytes has no VibORM blob scalar" };
+      draft = { type: "blob" };
+      break;
+    case "date":
+      draft = { type: "date" };
+      break;
+    case "time":
+      draft = { type: "time" };
+      break;
+    case "timestamp":
+      draft = { type: "datetime" };
+      break;
+    case "datetime":
+      draft = {
+        type: "datetime",
+        native: { db: "bigquery", type: "DATETIME" },
+      };
+      approximation = "A civil DATETIME is interpreted as UTC.";
+      break;
+    case "geography":
+      if (array)
+        return {
+          skip: "a list of geography values has no VibORM point scalar",
+        };
+      draft = { type: "point" };
+      approximation = "Only points in a GEOGRAPHY can be read as a GeoPoint.";
+      break;
+    default:
+      return { skip: `no scalar for ${context.column.type}` };
+  }
+  return finish(draft, context, array, "bigquery", undefined, approximation);
+}

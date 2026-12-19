@@ -83,8 +83,19 @@ export const halfEvenQuotient = (
   const q = integers.quotient(n, d);
   const r = integers.remainder(n, d);
   const parity = integers.remainder(q, sql.raw`2`);
-  return sql`(${q} + (CASE WHEN ABS(${r}) > ${d} - ABS(${r}) OR (ABS(${r}) = ${d} - ABS(${r}) AND ${parity} <> 0) THEN (CASE WHEN ${r} < 0 THEN -1 ELSE 1 END) ELSE 0 END))`;
+  return roundHalfEven(q, r, d, parity, sql.raw("1"));
 };
+
+/** The same decision in coefficient units or in the field's logical units. */
+export function roundHalfEven(
+  q: Sql,
+  r: Sql,
+  d: Sql,
+  parity: Sql,
+  unit: Sql
+): Sql {
+  return sql`(${q} + (CASE WHEN ABS(${r}) > ${d} - ABS(${r}) OR (ABS(${r}) = ${d} - ABS(${r}) AND ${parity} <> 0) THEN (CASE WHEN ${r} < 0 THEN -${unit} ELSE ${unit} END) ELSE 0 END))`;
+}
 
 /**
  * `n` with the divisor's sign folded in, so the half-even rule always sees a

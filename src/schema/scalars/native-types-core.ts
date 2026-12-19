@@ -3,11 +3,11 @@
 // modules that only resolve or admit native types never pull dialect catalogs.
 
 export interface NativeType {
-  readonly db: "pg" | "mysql" | "sqlite";
+  readonly db: "pg" | "mysql" | "sqlite" | "bigquery";
   readonly type: string;
 }
 
-/** The three dialects a native type can name. */
+/** The dialects a native type can name. */
 export type NativeDialect = NativeType["db"];
 
 /**
@@ -31,6 +31,7 @@ export interface NativeTypeMap {
   readonly pg?: DialectNativeType<"pg">;
   readonly mysql?: DialectNativeType<"mysql">;
   readonly sqlite?: DialectNativeType<"sqlite">;
+  readonly bigquery?: DialectNativeType<"bigquery">;
 }
 
 /**
@@ -47,6 +48,7 @@ export const NATIVE_DIALECTS: readonly NativeDialect[] = [
   "pg",
   "mysql",
   "sqlite",
+  "bigquery",
 ];
 
 /** Whether a declaration is the tagged shorthand rather than a map. */

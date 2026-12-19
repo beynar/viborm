@@ -39,6 +39,7 @@ for (const entry of [
   "viborm/migrations/sqlite/runtime",
   "viborm/migrations/mysql/runtime",
   "viborm/migrations/surrealdb",
+  "viborm/migrations/bigquery",
   "viborm/migrations/snowflake",
 ]) {
   const bare = await bundle(`import "${entry}";`, {

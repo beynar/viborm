@@ -38,6 +38,7 @@ import { derivedMigrationName } from "../utils";
 import {
   type ColumnContext,
   type ColumnTranslation,
+  translateBigQueryColumn,
   translateMysqlColumn,
   translatePostgresColumn,
   translateSnowflakeColumn,
@@ -91,6 +92,7 @@ const TRANSLATORS: Record<
   sqlite: translateSqliteColumn,
   mysql: translateMysqlColumn,
   snowflake: translateSnowflakeColumn,
+  bigquery: translateBigQueryColumn,
 };
 
 const BINARY_KEY_TYPES: Record<IntrospectionDialect, string | undefined> = {
@@ -98,6 +100,7 @@ const BINARY_KEY_TYPES: Record<IntrospectionDialect, string | undefined> = {
   sqlite: "BLOB",
   mysql: "BINARY(16)",
   snowflake: undefined,
+  bigquery: undefined,
 };
 
 /** `.map()` takes identifiers only, so a name outside them has no spelling. */

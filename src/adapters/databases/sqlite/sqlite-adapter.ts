@@ -424,8 +424,13 @@ const SQLITE_LITERALS = {
   // undeclared field keeps the ISO spelling byte for byte. The string is a
   // validated ISO timestamp — the ISO boundary owns that — and every
   // four-digit public instant round-trips through the Julian-day double.
-  dateTime: (iso: string, nativeType?: NativeTypeDeclaration): Sql =>
-    sql`${encodePhysicalDateTime(iso, sqliteDateTimePhysicalForm(nativeType))}`,
+  // Array elements are ISO strings in JSON regardless of scalar storage.
+  dateTime: (
+    iso: string,
+    nativeType?: NativeTypeDeclaration,
+    member?: boolean
+  ): Sql =>
+    sql`${member ? iso : encodePhysicalDateTime(iso, sqliteDateTimePhysicalForm(nativeType))}`,
 
   // SQLite has no exact decimal type, so a decimal column stores the UNSCALED
   // INTEGER COEFFICIENT and an operand becomes that same coefficient. Integer

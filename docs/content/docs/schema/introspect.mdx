@@ -1,6 +1,6 @@
 ---
 title: From an existing database
-description: "Read a PostgreSQL, MySQL, SQLite or Snowflake database into a JSON schema document, and query it at once"
+description: "Read a PostgreSQL, MySQL, SQLite, BigQuery or Snowflake database into a JSON schema document, and query it at once"
 icon: database-zap
 ---
 
@@ -194,6 +194,14 @@ database then plans a destructive `alterColumn` per column, a rebuild of the
 table that adds `NOT NULL` (a `drift` warning says so). The rebuild fails while
 a row's key is NULL, and cannot keep what the table carries beyond the document
 (its `unstated` warnings: a collation, `STRICT`, a trigger).
+
+## BigQuery
+
+Pass a [BigQueryDriver](/docs/drivers/bigquery#reading-existing-tables-and-views)
+to read one dataset. Tables and views become read-only models. Declared keys
+are unenforced and produce an approximation warning. Nested records become
+JSON, with integer and byte members kept as decimal and base64 strings.
+Unsupported columns appear in `skipped`.
 
 ## Snowflake
 

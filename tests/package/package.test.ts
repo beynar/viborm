@@ -36,6 +36,10 @@ const scripts = [
     "matches the reviewed packed public surface golden",
     "./public-surface-golden-smoke.mjs",
   ],
+  [
+    "reads BigQuery in Node and workerd without compatibility flags",
+    "./bigquery-consumer-smoke.mjs",
+  ],
   ["preserves packaged error names", "./error-names-smoke.mjs"],
   ["works without the optional OpenTelemetry peer", "./otel-absent-smoke.mjs"],
   [

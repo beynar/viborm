@@ -86,7 +86,7 @@ export const failedBatchSql = new WeakMap<
  * SQLite's invalid path names its assertion, SurrealDB raises no batch assertion,
  * and Snowflake runs no batch.
  */
-type NoAssertionCollision = "surrealql" | "snowflake" | "sqlite";
+type NoAssertionCollision = "surrealql" | "snowflake" | "bigquery" | "sqlite";
 
 // Every other dialect states its signature: one added to `Dialect` does not
 // compile until it is here or above. Checked by the type only, so the
@@ -726,4 +726,62 @@ function attachSQLiteColumns(message: string, meta: VibORMErrorMeta): void {
   }
   meta.columns = columns;
   if (tables.size === 1) meta.table = tables.values().next().value;
+}
+
+/** GoogleSQL REST reasons. Only the BigQuery entry imports this mapper. */
+export function bigQueryFailure(
+  status: number,
+  reason: string | undefined,
+  detail: string
+): VibORMError {
+  const options = {
+    meta: { driver: "bigquery", providerCode: reason, status },
+    cause: new Error(detail),
+  };
+  switch (reason) {
+    case "notFound":
+      return new QueryError("BigQuery object not found", {
+        ...options,
+        code: VibORMErrorCode.QUERY_SCHEMA_MISMATCH,
+      });
+    case "duplicate":
+      return new UniqueConstraintError("Duplicate BigQuery resource", options);
+    case "accessDenied":
+    case "invalidCredentials":
+      return new ClientInitializationError("BigQuery access denied", options);
+    case "invalidQuery":
+      return new QueryError("Invalid BigQuery query", {
+        ...options,
+        code: VibORMErrorCode.QUERY_SYNTAX,
+      });
+    case "billingTierLimitExceeded":
+    case "bytesBilledLimitExceeded":
+    case "resourcesExceeded":
+      return new QueryError("BigQuery billing or resource limit exceeded", {
+        ...options,
+        code: VibORMErrorCode.QUERY_OUT_OF_RANGE,
+      });
+    case "jobTimeout":
+    case "timeout":
+      return new QueryError("BigQuery query timed out", {
+        ...options,
+        code: VibORMErrorCode.QUERY_TIMEOUT,
+      });
+    case "rateLimitExceeded":
+    case "jobRateLimitExceeded":
+    case "quotaExceeded":
+      return new ConnectionError("BigQuery capacity exceeded", {
+        ...options,
+        code: VibORMErrorCode.CONNECTION_CAPACITY,
+      });
+    case "backendError":
+    case "internalError":
+    case "jobBackendError":
+    case "jobInternalError":
+      return new ConnectionError("BigQuery service unavailable", options);
+    default:
+      if (status >= 500 || status === 429)
+        return new ConnectionError("BigQuery service unavailable", options);
+      return new QueryError("BigQuery query failed", options);
+  }
 }

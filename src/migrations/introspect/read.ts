@@ -16,6 +16,7 @@ import { isVibORMError } from "../../errors";
 import { CONTROL_TABLES } from "../control";
 import { type BoundMigrationDriver, getMigrationDriver } from "../drivers";
 import type { AdoptionHazard, MigrationDriver } from "../drivers/base";
+import { bigQueryViews } from "../drivers/bigquery";
 import type { SchemaSnapshot } from "../types";
 import type { IntrospectionDialect, SkippedObject } from "./types";
 
@@ -107,8 +108,9 @@ export async function readCatalog(
   for (const [table, reason] of refused)
     skipped.push({ kind: "table", name: table, reason });
 
+  const skippedViews = new Set<string>();
   const selected = (name: string) =>
-    !(refused.has(name) || CONTROL.has(name)) &&
+    !(refused.has(name) || skippedViews.has(name) || CONTROL.has(name)) &&
     (tables === undefined || tables.includes(name));
   const VIEW_SKIP_REASON = "document declares tables only";
   const checkSkipReason = (definition: string) =>
@@ -195,6 +197,21 @@ export async function readCatalog(
           name: row.name,
           reason: checkSkipReason(row.definition),
         });
+  } else if (dialect === "bigquery") {
+    const readable = new Set(
+      snapshot.tables
+        .filter((table) => table.columns.length)
+        .map((table) => table.name)
+    );
+    for (const { name } of await rows<{ name: string }>(
+      driver,
+      bigQueryViews(migrationDriver),
+      []
+    ))
+      if (selected(name) && !readable.has(name)) {
+        skippedViews.add(name);
+        skipped.push({ kind: "view", name, reason: "no catalog columns" });
+      }
   } else if (dialect === "snowflake") {
     const schema = migrationDriver.namespace;
     const readable = new Set(snapshot.tables.map((table) => table.name));

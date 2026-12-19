@@ -18,7 +18,6 @@
  * the name introspection reports reads that table.
  */
 
-import type { AnyDriver } from "../../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
 import type { Scalar } from "../../../schema/scalars/base";
 import type { ScalarState } from "../../../schema/scalars/common";
@@ -34,7 +33,7 @@ import type {
   SchemaSnapshot,
   TableDef,
 } from "../../types";
-import { MigrationDriver } from "../base";
+import { ReadOnlyMigrationDriver } from "../read-only-base";
 import { defineCapabilities, type MigrationCapabilities } from "../types";
 
 type ExecuteRaw = <T>(
@@ -140,7 +139,7 @@ function byConstraint<R extends { key_sequence: number }>(
   return groups;
 }
 
-export class SnowflakeMigrationDriver extends MigrationDriver {
+export class SnowflakeMigrationDriver extends ReadOnlyMigrationDriver {
   readonly dialect = "snowflake";
   readonly driverName = "snowflake";
   readonly capabilities: MigrationCapabilities = defineCapabilities({
@@ -377,90 +376,7 @@ export class SnowflakeMigrationDriver extends MigrationDriver {
     return "varchar";
   }
 
-  tableHoldsRows(_producer: AnyDriver, _table: string): Promise<boolean> {
-    return Promise.reject(refusal("push"));
-  }
-
-  undeclaredValue(): Promise<undefined> {
-    return Promise.reject(refusal("push"));
-  }
-
-  generateAcquireLock(): never {
-    throw refusal("take a migration lock");
-  }
-
-  generateReleaseLock(): never {
-    throw refusal("take a migration lock");
-  }
-
-  generateDropTableSQL(): never {
-    throw refusal("drop a table");
-  }
-
-  generateDropEnumSQL(): never {
-    throw refusal("drop an enum");
-  }
-
-  generateCreateTable(): never {
-    throw refusal("create a table");
-  }
-  generateDropTable(): never {
-    throw refusal("drop a table");
-  }
-  generateRenameTable(): never {
-    throw refusal("rename a table");
-  }
-  generateAddColumn(): never {
-    throw refusal("add a column");
-  }
-  generateDropColumn(): never {
-    throw refusal("drop a column");
-  }
-  generateRenameColumn(): never {
-    throw refusal("rename a column");
-  }
-  generateAlterColumn(): never {
-    throw refusal("alter a column");
-  }
-  generateCreateIndex(): never {
-    throw refusal("create an index");
-  }
-  generateDropIndex(): never {
-    throw refusal("drop an index");
-  }
-  generateAddForeignKey(): never {
-    throw refusal("add a foreign key");
-  }
-  generateDropForeignKey(): never {
-    throw refusal("drop a foreign key");
-  }
-  generateAddUniqueConstraint(): never {
-    throw refusal("add a unique constraint");
-  }
-  generateDropUniqueConstraint(): never {
-    throw refusal("drop a unique constraint");
-  }
-  generateAddPrimaryKey(): never {
-    throw refusal("add a primary key");
-  }
-  generateDropPrimaryKey(): never {
-    throw refusal("drop a primary key");
-  }
-  generateCreateView(): never {
-    throw refusal("create a view");
-  }
-  generateDropView(): never {
-    throw refusal("drop a view");
-  }
-  generateCreateEnum(): never {
-    throw refusal("create an enum");
-  }
-  generateDropEnum(): never {
-    throw refusal("drop an enum");
-  }
-  generateAlterEnum(): never {
-    throw refusal("alter an enum");
-  }
+  protected refusal = refusal;
 }
 
 export const snowflakeMigrationDriver = new SnowflakeMigrationDriver();

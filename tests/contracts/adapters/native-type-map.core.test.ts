@@ -59,6 +59,7 @@ describe("SQLite DateTime from one map", () => {
     expect(sqlite.literals.dateTime(iso, epoch).values).toEqual([
       Date.parse(iso),
     ]);
+    expect(sqlite.literals.dateTime(iso, epoch, true).values).toEqual([iso]);
     const julian = s.dateTime({ sqlite: SQLITE.DATETIME.REAL })["~"].nativeType;
     expect(sqlite.result.dateTimeRepresentation?.(julian)).toBe("julianDay");
   });

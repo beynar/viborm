@@ -244,10 +244,12 @@ All value normalization stays in the validation GeoPoint codec, not the scalar.
 
 A scalar factory's native-type argument is either the tagged shorthand
 (`PG.STRING.CITEXT`, one dialect) or a map by dialect
-(`{ pg?, mysql?, sqlite? }`). `native-catalog.ts` `admitNativeType` is the
+(`{ pg?, mysql?, sqlite?, bigquery? }`). BigQuery's document catalog admits
+civil `DATETIME` for scalar and list reads. Only the three writable dialects
+define compact identifier storage. `native-admission.ts` `admitNativeType` is the
 factory boundary: the shorthand is stored AS GIVEN (its open historical
 contract, custom TypeScript spellings and extra keys included, is not
-tightened) once its `db` is one of the three dialects and its `type` a string —
+tightened) once its `db` is a known dialect and its `type` a string —
 exactly what every reader relies on — and a dialect key beside its `db` is
 refused; a map is held to its whole contract
 there — exact keys, at least one, each an own entry of its own key's dialect
@@ -258,7 +260,7 @@ the declaration in `_nativeType`, outside `State`, and every modifier carries
 it by identity.
 
 `native-types.ts` `nativeTypeFor(declaration, dialect)` is the ONE bound-dialect
-resolver. Every physical reader — the three `mapScalarType`s, `idStorageOf`,
+resolver. Every physical reader — the `mapScalarType` methods, `idStorageOf`,
 `sqliteDateTimePhysicalForm`, the adapters' `idRepresentation` /
 `dateTimeRepresentation` / `literals.dateTime`, and the L5 storage rules (F013,
 FK012, the SQLite DateTime FK form), which ask every dialect because none is

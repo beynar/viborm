@@ -1057,6 +1057,7 @@ function readNativeByDialectNode(
     pg?: DialectNativeType<"pg">;
     mysql?: DialectNativeType<"mysql">;
     sqlite?: DialectNativeType<"sqlite">;
+    bigquery?: DialectNativeType<"bigquery">;
   } = {};
   const pg = readDialectEntry(node, "pg", path, issues);
   if (pg !== undefined) map.pg = pg;
@@ -1064,6 +1065,8 @@ function readNativeByDialectNode(
   if (mysql !== undefined) map.mysql = mysql;
   const sqlite = readDialectEntry(node, "sqlite", path, issues);
   if (sqlite !== undefined) map.sqlite = sqlite;
+  const bigquery = readDialectEntry(node, "bigquery", path, issues);
+  if (bigquery !== undefined) map.bigquery = bigquery;
   return map;
 }
 

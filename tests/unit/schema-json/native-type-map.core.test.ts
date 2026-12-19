@@ -52,6 +52,18 @@ const perDialect = (declaration: NativeTypeDeclaration | undefined) => ({
 });
 
 describe("round trips", () => {
+  it("preserves BigQuery civil DATETIME alongside other native types", () => {
+    const nativeByDialect = {
+      bigquery: { db: "bigquery", type: "DATETIME" },
+      sqlite: SQLITE.DATETIME.INTEGER,
+    };
+    const field = { type: "datetime", nativeByDialect, array: true };
+    const schema = parseSchema(withProbe(field));
+    expect(serializeSchema(schema).models.user?.fields.probe).toEqual(field);
+    expect(nativeTypeFor(declarationOf(withProbe(field)), "bigquery")).toEqual(
+      nativeByDialect.bigquery
+    );
+  });
   const schema = () => ({
     user: s.model({
       id: s.string().id(),

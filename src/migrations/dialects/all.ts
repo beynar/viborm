@@ -1,11 +1,11 @@
 /**
- * `viborm/migrations`: the migrations API with every dialect's migration
+ * `viborm/migrations`: the migrations API with every writable dialect's migration
  * driver registered. The registration is this entry's own statement, so a
  * bundler keeps it (package.json `sideEffects`).
  */
 
-import { registerEveryMigrationDriver } from "./every";
+import { registerWritableMigrationDrivers } from "./every";
 
-registerEveryMigrationDriver();
+registerWritableMigrationDrivers();
 
 export * from "../index";

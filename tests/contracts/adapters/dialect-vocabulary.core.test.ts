@@ -734,6 +734,8 @@ describe("dialect physical SQL vocabulary", () => {
       ["INTEGER", "-2147483648 AND 2147483647"],
       ["INT4", "-2147483648 AND 2147483647"],
       ["DECIMAL(20,0)", "-9007199254740991 AND 9007199254740991"],
+      ["DECIMAL(5, 5)", "0 AND 0"],
+      ["DECIMAL(19, 0)", "-9007199254740991 AND 9007199254740991"],
       ["DECIMAL(5, 2)", "-999 AND 999"],
       ["DECIMAL(5, 0) UNSIGNED", "0 AND 99999"],
       ["NUMERIC", "-9999999999 AND 9999999999"],
@@ -780,6 +782,15 @@ describe("dialect physical SQL vocabulary", () => {
         })
         .toStatement()
     ).toContain("BETWEEN 0 AND 9223372036854775807");
+
+    expect(
+      mysql.set
+        .increment(col, by, {
+          domain: "bigint",
+          nativeType: { db: "mysql", type: "CUSTOM_INT" },
+        })
+        .toStatement()
+    ).toContain("BETWEEN -9223372036854775808 AND 9223372036854775807");
 
     // SQLite domain-guarded arithmetic across number, int, bigint, and unguarded integer division
     expect(

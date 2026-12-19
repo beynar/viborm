@@ -59,6 +59,12 @@ export async function openDriver(url: string): Promise<OpenedDriver> {
     const { MySQL2Driver } = await import("../../drivers/mysql2");
     return { driver: new MySQL2Driver({ databaseUrl: url }), dialect: "mysql" };
   }
+  if (scheme === "bigquery")
+    throw new MigrationError(
+      'For bigquery:// pass introspectSchema({ driver: new BigQueryDriver({ projectId, dataset, credentials }) }) with BigQueryDriver from "viborm/bigquery".',
+      VibORMErrorCode.INVALID_INPUT,
+      { meta: { feature: "introspect-url" } }
+    );
   if (scheme === "snowflake")
     throw new MigrationError(
       'A snowflake:// URL carries no key or token. Pass the driver instead: introspectSchema({ driver: new SnowflakeDriver({ databaseUrl, privateKey }) }) with SnowflakeDriver from "viborm/snowflake".',

@@ -115,6 +115,8 @@ assertWorkerSafeBuiltGraph([
   ".",
   "./schema",
   "./d1",
+  "./bigquery",
+  "./migrations/bigquery",
   "./durable-object",
   "./permissions",
   "./on",

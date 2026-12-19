@@ -815,7 +815,8 @@ export type Dialect =
   | "sqlite"
   | "mysql"
   | "surrealql"
-  | "snowflake";
+  | "snowflake"
+  | "bigquery";
 
 /**
  * The durable estate target a migration history is generated for.
@@ -836,4 +837,5 @@ export type MigrationTarget = (
   | { readonly dialect: "sqlite" }
   | { readonly dialect: "surrealql" }
   | { readonly dialect: "snowflake" }
+  | { readonly dialect: "bigquery" }
 ) & { readonly tables?: readonly string[] };

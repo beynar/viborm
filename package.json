@@ -99,6 +99,11 @@
       "import": "./dist/surrealdb.mjs",
       "default": "./dist/surrealdb.mjs"
     },
+    "./bigquery": {
+      "types": "./dist/bigquery.d.mts",
+      "import": "./dist/bigquery.mjs",
+      "default": "./dist/bigquery.mjs"
+    },
     "./snowflake": {
       "types": "./dist/snowflake.d.mts",
       "import": "./dist/snowflake.mjs",
@@ -183,6 +188,11 @@
       "types": "./dist/migrations/surrealdb.d.mts",
       "import": "./dist/migrations/surrealdb.mjs",
       "default": "./dist/migrations/surrealdb.mjs"
+    },
+    "./migrations/bigquery": {
+      "types": "./dist/migrations/bigquery.d.mts",
+      "import": "./dist/migrations/bigquery.mjs",
+      "default": "./dist/migrations/bigquery.mjs"
     },
     "./migrations/snowflake": {
       "types": "./dist/migrations/snowflake.d.mts",
@@ -299,6 +309,7 @@
     "./dist/migrations/mysql.mjs",
     "./dist/migrations/mysql/runtime.mjs",
     "./dist/migrations/surrealdb.mjs",
+    "./dist/migrations/bigquery.mjs",
     "./dist/migrations/snowflake.mjs"
   ],
   "scripts": {

@@ -83,7 +83,8 @@ export function idMemberDomainOfState(
 // =============================================================================
 
 /** The three dialects a column spelling is asked for. */
-export type IdDialect = NativeDialect;
+export type IdDialect = Exclude<NativeDialect, "bigquery">;
+export const ID_DIALECTS: readonly IdDialect[] = ["pg", "mysql", "sqlite"];
 
 /** What one domain is physically, on one dialect. */
 export interface IdStorage {

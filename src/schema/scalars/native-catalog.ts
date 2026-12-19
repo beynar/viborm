@@ -62,6 +62,7 @@ const CONSTANT_NAMES: Record<Dialect, string> = {
   pg: "PG",
   mysql: "MYSQL",
   sqlite: "SQLITE",
+  bigquery: "BigQuery",
 };
 
 let catalogs: Record<Dialect, DialectCatalog> | undefined;
@@ -92,7 +93,12 @@ function buildCatalogs(): Record<Dialect, DialectCatalog> {
     walk(tree, catalog);
     return catalog;
   };
-  return { pg: build(PG), mysql: build(MYSQL), sqlite: build(SQLITE) };
+  return {
+    pg: build(PG),
+    mysql: build(MYSQL),
+    sqlite: build(SQLITE),
+    bigquery: build({ type: "DATETIME" }),
+  };
 }
 
 function walk(node: any, catalog: DialectCatalog): void {

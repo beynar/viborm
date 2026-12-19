@@ -201,7 +201,7 @@ interface NativeScalarFieldModifiers extends ScalarFieldModifiers {
   native?: NativeType;
   /**
    * The factory's argument when it is a map by dialect —
-   * `{ pg?: { db: "pg", type }, mysql?: …, sqlite?: … }`, the same value a
+   * `{ pg?: { db: "pg", type }, mysql?: …, sqlite?: …, bigquery?: … }`, the same value a
    * coded schema passes, each entry spelled like `native`. Every entry is in
    * its own dialect's catalog (`J011`), and a field carries at most one of
    * `native` and `nativeByDialect`: they are two spellings of one declaration.
