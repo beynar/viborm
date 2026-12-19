@@ -55,6 +55,7 @@ export function viewIsItsRead(
     state.omit
   )
     refused.push(["W002", "declares extra fields, keys, raw indexes, or omit"]);
+  if (state.readOnly) refused.push(["W002", "cannot be declared external"]);
   if (state.indexes.length > 0 && !facts.materialized)
     refused.push(["W002", "needs .materialized() for indexes"]);
   if (state.indexes.some((index) => index.options.unique))

@@ -1233,7 +1233,9 @@ type OrderingFacts<T extends AnyTarget, Config extends OrderingConfig> = Facts<
     readonly [K in Names<Config> &
       keyof ClientSchema<T["config"]> as ClientSchema<
       T["config"]
-    >[K]["~"]["state"] extends { readonly view: object }
+    >[K]["~"]["state"] extends
+      | { readonly view: object }
+      | { readonly readOnly: true }
       ? never
       : K]: OrderingMethods<
       VibORMClient<T["config"], T["state"]>,

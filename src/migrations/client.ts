@@ -3,6 +3,7 @@
 import { CLIENT_DIAGNOSTICS } from "../drivers/execution-context";
 import { MigrationError, VibORMErrorCode } from "../errors";
 import { errorCause } from "../errors/diagnostic-safety";
+import { requireMigrations } from "./admission";
 import { type ApplyV1Result, applyV1 } from "./apply-v1";
 import { type CheckResult, checkEstate } from "./check";
 import { annotateMigrationFailure } from "./execute-dispatch";
@@ -166,16 +167,7 @@ export function createMigrationClient(
   client: MigrationClient,
   options?: MigrationClientOptions | LiveMigrationClientOptions
 ): LiveMigrations | ReadableMigrations | WritableMigrations {
-  // VibORM only reads Snowflake: no estate, no control table, no DDL. Every
-  // command is refused here, before it reads storage or sends a statement.
-  if (client.$driver.dialect === "snowflake")
-    throw new MigrationError(
-      // Short: this text ships in every migrations bundle. The Snowflake page
-      // says why.
-      "Snowflake has no migrations: VibORM only reads it (introspectSchema() reads its schema).",
-      VibORMErrorCode.FEATURE_NOT_SUPPORTED,
-      { meta: { dialect: "snowflake" } }
-    );
+  requireMigrations(client.$driver.dialect);
   const record =
     options === undefined
       ? undefined

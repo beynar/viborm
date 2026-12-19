@@ -32,6 +32,7 @@ import type {
 } from "@query-engine/raptor3/shared/schema";
 import type { Membership } from "@query-engine/raptor3/shared/storage";
 import { jsonNullKindOf } from "@schema/json-null";
+import { findAddressableKey } from "@schema/model/keys";
 import { viewFacts, viewTable } from "@schema/view/facts";
 import { Sql, sql } from "@sql";
 import { timeStepUnsupported } from "@validation/model/args/time-step";
@@ -728,7 +729,8 @@ export class SurrealReadBackend implements ReadBackend {
         named.add(node.target.scalar.field);
     };
     collect(predicate);
-    return this.#queries.keyOrder(model).every((key) => named.has(key));
+    const keys = this.#queries.keyOrder(model);
+    return keys.length > 0 && keys.every((key) => named.has(key));
   }
 
   /** A filter's conditions: one that names a row follows its links from that row. */
@@ -793,7 +795,7 @@ export class SurrealReadBackend implements ReadBackend {
         named.set(field, value);
       else others.push(arm);
     }
-    if (!keys.every((key) => named.has(key))) return undefined;
+    if (!(keys.length && keys.every((key) => named.has(key)))) return undefined;
     // A group's double is a float in its id, which an integral value of the
     // call names as an int: that group is found by its fields, not fetched.
     if (
@@ -2278,7 +2280,8 @@ export class SurrealReadBackend implements ReadBackend {
       const all = bound ? [...where, bound] : where;
       if (all.length > 0) clauses.push(sql`WHERE ${sql.join(all, " AND ")}`);
     }
-    if (!args.unordered) clauses.push(sql`ORDER BY ${sql.join(order, ", ")}`);
+    if (!args.unordered && order.length)
+      clauses.push(sql`ORDER BY ${sql.join(order, ", ")}`);
     // A bound LIMIT is what a nested read's index needs written, so both inline
     // an integer admission has already checked.
     if (args.take !== undefined)
@@ -2333,9 +2336,9 @@ export class SurrealReadBackend implements ReadBackend {
   /** The terms a read walks, and those of the caller's own order. */
   #ordering(
     model: AnyModel,
-    args: Pick<Partial<Arguments>, "orderBy" | "take">
+    args: Pick<Partial<Arguments>, "orderBy" | "take" | "cursor">
   ): { readonly terms: OrderTerm[]; readonly forward: OrderTerm[] } {
-    const forward = this.#orderTerms(model, args.orderBy);
+    const forward = this.#orderTerms(model, args.orderBy, args.cursor);
     return {
       forward,
       terms:
@@ -2401,7 +2404,10 @@ export class SurrealReadBackend implements ReadBackend {
     const filter = where.length
       ? sql`WHERE ${sql.join(where, " AND ")} `
       : sql.raw("");
-    const ordered = sql`SELECT ${sql.join([sql.raw("*"), ...extras], ", ")} FROM ${table} ${filter}ORDER BY ${sql.join(order, ", ")}`;
+    const sort = order.length
+      ? sql`ORDER BY ${sql.join(order, ", ")}`
+      : sql.raw("");
+    const ordered = sql`SELECT ${sql.join([sql.raw("*"), ...extras], ", ")} FROM ${table} ${filter}${sort}`;
     const tuple = sql.join(
       columns.map(({ read }) => read),
       ", "
@@ -2470,7 +2476,11 @@ export class SurrealReadBackend implements ReadBackend {
   }
 
   /** The caller's order, completed by the key: every page has one total order. */
-  #orderTerms(model: AnyModel, input: Arguments["orderBy"]): OrderTerm[] {
+  #orderTerms(
+    model: AnyModel,
+    input: Arguments["orderBy"],
+    cursor?: Input
+  ): OrderTerm[] {
     const q = this.#queries;
     const terms: OrderTerm[] = [];
     const ordered = new Set<string>();
@@ -2529,7 +2539,16 @@ export class SurrealReadBackend implements ReadBackend {
       }
     }
     const tieDescending = terms.at(-1)?.descending ?? false;
-    for (const field of q.keyOrder(model)) {
+    const keys = q.keyOrder(model);
+    const completion =
+      keys.length || !cursor
+        ? keys
+        : Object.entries(cursor).flatMap(([name, value]) =>
+            value === undefined
+              ? []
+              : (findAddressableKey(model, name)?.fields ?? [])
+          );
+    for (const field of completion) {
       if (ordered.has(field)) continue;
       const plain = !this.#namesDecimal(model, field);
       terms.push({
@@ -3230,11 +3249,9 @@ export class SurrealReadBackend implements ReadBackend {
 
   /** Whether a `distinct` narrows at all: one holding the whole key does not. */
   #distinctly(model: AnyModel, fields: readonly string[] | undefined): boolean {
-    return (
-      fields !== undefined &&
-      fields.length > 0 &&
-      !this.#queries.keyOrder(model).every((key) => fields.includes(key))
-    );
+    if (!fields?.length) return false;
+    const keys = this.#queries.keyOrder(model);
+    return !keys.length || keys.some((key) => !fields.includes(key));
   }
 
   /**

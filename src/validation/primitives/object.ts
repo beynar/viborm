@@ -344,9 +344,18 @@ type UnionToIntersection<T> = (
   ? I
   : never;
 
+// T already supplies the full shape. Requiring a group only needs its own
+// alternatives, otherwise each foreign key expands every nested create.
 type RequireEveryKeySetGroup<T, Group> =
   UnionToIntersection<
-    Group extends unknown ? { value: RequireOneKeySet<T, Group> } : never
+    Group extends readonly (readonly string[])[]
+      ? {
+          value: RequireOneKeySet<
+            Pick<T, Extract<Group[number][number], keyof T>>,
+            Group
+          >;
+        }
+      : never
   > extends { value: infer I }
     ? I & T
     : T;

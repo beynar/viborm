@@ -334,7 +334,21 @@ export function resolveSchemaRelations(
 ): RelationResolution {
   const issues: SchemaValidationIssue[] = [];
   const byIdentity = new Map<unknown, RegisteredModel>();
-  for (const [n, m] of schema) byIdentity.set(m, { m, n });
+  for (const [n, m] of schema) {
+    byIdentity.set(m, { m, n });
+    if (
+      stateOf(m).readOnly &&
+      m["~"].relationNames.length &&
+      !getModelKeyCatalog(m).rowKey
+    )
+      issues.push(
+        err(
+          "M009",
+          `Read-only model '${n}' needs a primary key for relations`,
+          { model: n }
+        )
+      );
+  }
 
   const nodes = collectSlotNodes(schema);
   const [endpoints, targetCause] = settleTargets(nodes, byIdentity, issues);

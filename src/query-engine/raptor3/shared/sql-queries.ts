@@ -29,11 +29,7 @@ import {
   periodColumnKey,
 } from "@query-engine/result-aliases";
 import { jsonNullKindOf } from "@schema/json-null";
-import {
-  type AnyModel,
-  findAddressableKey,
-  getModelKeyCatalog,
-} from "@schema/model";
+import { type AnyModel, findAddressableKey } from "@schema/model";
 import { slotMayBeEmpty } from "@schema/relation/clearability";
 import type { ResolvedJunctionSide } from "@schema/relation/junction-topology";
 import type { Scalar } from "@schema/scalars/base";
@@ -3356,15 +3352,12 @@ export class SqlQueries extends Queries {
       joins,
       approximate
     );
-    const terms =
-      getModelKeyCatalog(model).rowKey === undefined && !args.cursor
-        ? [...requested]
-        : this.#completeOrder(
-            model,
-            requested,
-            alias,
-            args.cursor ? objKeys(identityEntries(model, args.cursor)) : []
-          );
+    const terms = this.#completeOrder(
+      model,
+      requested,
+      alias,
+      args.cursor ? objKeys(identityEntries(model, args.cursor)) : []
+    );
     if (cursored && requested.some((term) => term.f === undefined))
       unsupported(CURSOR_ORDER_REFUSAL);
     const presented = backward ? reverseOrder(terms) : terms;
@@ -3419,9 +3412,11 @@ export class SqlQueries extends Queries {
     cursorFields: readonly string[] = []
   ): OrderTerm[] {
     const terms = [...requested];
+    // Without a primary key, only an explicit unique cursor completes the order.
+    const identity = this.#ks(model).length ? this.keyOrder(model) : [];
+    if (!(identity.length || cursorFields.length)) return terms;
     const ordered = new Set<string>();
     for (const term of terms) if (term.f !== undefined) ordered.add(term.f);
-    const identity = this.keyOrder(model);
     const completion =
       cursorFields.length === 0 ? identity : [...identity, ...cursorFields];
     const tieDescending = requested.at(-1)?.d ?? false;

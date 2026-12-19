@@ -18,7 +18,7 @@ import { mysqlMigrationDriver } from "../../migrations/drivers/mysql";
 import { postgresMigrationDriver } from "../../migrations/drivers/postgres";
 import { sqlite3MigrationDriver } from "../../migrations/drivers/sqlite";
 import type { Dialect } from "../../migrations/drivers/types";
-import { serializeModels } from "../../migrations/serializer";
+import { serializeResolvedModels } from "../../migrations/serializer";
 import {
   auditStorage,
   type StorageColumnAudit,
@@ -29,7 +29,10 @@ import type {
   SchemaValidationIssue,
   ValidationResult,
 } from "../../schema/validation/types";
-import { validateSchema } from "../../schema/validation/validator";
+import {
+  resolveSchemaOrThrow,
+  validateSchema,
+} from "../../schema/validation/validator";
 import { viewFacts } from "../../schema/view/facts";
 import { type LoadedConfig, runCli } from "../utils";
 
@@ -114,14 +117,20 @@ function withViewQueries(
     }
   }
   // What a view kept by triggers needs of the schema's other tables (MySQL's
-  // cascades) is read off the whole schema, as a migration serializes it.
+  // cascades) is read off the managed tables. External models stay in the query schema.
   const cascades = errors.length === 0 && AUTO_CASCADES[driver.dialect];
   if (
     cascades &&
     Object.values(models).some((model) => viewFacts(model)?.refresh === "auto")
   )
     try {
-      serializeModels(models, { migrationDriver: cascades() });
+      serializeResolvedModels(
+        models,
+        cascades(),
+        resolveSchemaOrThrow(models),
+        undefined,
+        true
+      );
     } catch (cause) {
       const meta = (cause as { meta?: { feature?: string; model?: string } })
         .meta;

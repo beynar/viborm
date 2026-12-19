@@ -11,6 +11,21 @@ import type { BoundMigrationDriver } from "./drivers";
 import { canPinSession, runsMigrationBatches } from "./pinned-session";
 import { formatMigrationTarget, readNamespaceAttestation } from "./target";
 
+/** Catalogs that VibORM can inspect but never migrate. */
+export function readOnlyDialect(dialect: string) {
+  return dialect === "snowflake" ? "Snowflake" : undefined;
+}
+
+export function requireMigrations(dialect: string): void {
+  const name = readOnlyDialect(dialect);
+  if (name)
+    throw new MigrationError(
+      `${name} has no migrations: VibORM only reads it (introspectSchema() reads its schema).`,
+      VibORMErrorCode.FEATURE_NOT_SUPPORTED,
+      { meta: { dialect } }
+    );
+}
+
 /**
  * What a command asks of live state.
  *

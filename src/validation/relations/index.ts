@@ -21,8 +21,12 @@ export {
 
 import { ValidationError } from "@errors";
 import type { AnyModel } from "@schema/model";
+import type { WritableModel } from "@schema/model/model";
 import { type AnyRelation, isVariantRelationState } from "@schema/relation";
-import type { Cardinality } from "@schema/relation/static-membership";
+import type {
+  Cardinality,
+  JunctionModelOf,
+} from "@schema/relation/static-membership";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
 import { lazyRecord } from "../lazy";
 import { lazyRef } from "../primitives/lazy";
@@ -48,8 +52,10 @@ import {
 import {
   type JunctionSchemas,
   junctionModelOf,
+  nestedWriteRefusal,
   refusedRelationSchemas,
   type SchemaGetter,
+  type TargetModel,
 } from "./helpers";
 import {
   type ToManyOrderBySchema,
@@ -77,14 +83,20 @@ import {
 // TYPE INFERENCE
 // =============================================================================
 
+type NestedWrite<S extends RelationState, Schema, Link = never> =
+  | TargetModel<S>
+  | Link extends WritableModel
+  ? Schema
+  : VibSchema<never, never>;
+
 export type ToOneSchemas<
   Source extends AnyModel,
   Key,
   S extends RelationState,
 > = {
   filter: ToOneFilterSchema<Source, Key, S>;
-  create: ToOneCreateSchema<Source, Key, S>;
-  update: ToOneUpdateSchema<Source, Key, S>;
+  create: NestedWrite<S, ToOneCreateSchema<Source, Key, S>>;
+  update: NestedWrite<S, ToOneUpdateSchema<Source, Key, S>>;
   select: ToOneSelectSchema<Source, Key, S>;
   include: ToOneIncludeSchema<Source, Key, S>;
   orderBy: ToOneOrderBySchema<S>;
@@ -92,14 +104,28 @@ export type ToOneSchemas<
   aggregate: VibSchema<never, never>;
 };
 
+type LinkModel<Source, Key, S> = JunctionModelOf<
+  Source,
+  Key,
+  { readonly "~": { readonly state: S } }
+>;
+
 export type ToManySchemas<
   Source extends AnyModel,
   Key,
   S extends RelationState,
 > = {
   filter: ToManyFilterSchema<Source, Key, S>;
-  create: ToManyCreateSchema<Source, Key, S>;
-  update: ToManyUpdateSchema<Source, Key, S>;
+  create: NestedWrite<
+    S,
+    ToManyCreateSchema<Source, Key, S>,
+    LinkModel<Source, Key, S>
+  >;
+  update: NestedWrite<
+    S,
+    ToManyUpdateSchema<Source, Key, S>,
+    LinkModel<Source, Key, S>
+  >;
   select: ToManySelectSchema<Source, Key, S>;
   include: ToManyIncludeSchema<Source, Key, S>;
   orderBy: ToManyOrderBySchema<S>;
@@ -134,6 +160,13 @@ export const getRelationSchemas = <
 ) => {
   const state = relation["~"].state as S;
   const isMany = state.cardinality === "many";
+  const write = (build: () => VibSchema) =>
+    lazyRef(
+      () =>
+        nestedWriteRefusal(targetSchemas().model) ??
+        nestedWriteRefusal(junctionModelOf(resolved)) ??
+        build()
+    );
   const projection = () =>
     isMany
       ? toManyIncludeFactory<Source, Key, S, T>(
@@ -160,7 +193,7 @@ export const getRelationSchemas = <
           )
         : toOneFilterFactory<Source, Key, S, T>(resolved, reader, targetSchemas)
     ),
-    create: lazyRef(() =>
+    create: write(() =>
       isMany
         ? toManyCreateFactory<Source, Key, S, T>(
             resolved,
@@ -169,7 +202,7 @@ export const getRelationSchemas = <
           )
         : toOneCreateFactory<Source, Key, S, T>(resolved, targetSchemas)
     ),
-    update: lazyRef(() =>
+    update: write(() =>
       isMany
         ? toManyUpdateFactory<Source, Key, S, T>(
             resolved,

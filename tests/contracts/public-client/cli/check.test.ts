@@ -405,8 +405,12 @@ describe("viborm check", () => {
 
   it("checks MySQL auto-view cascades and reports or rethrows serialization failures", async () => {
     const schemaUrl = pathToFileURL(join(SOURCE_ROOT, "schema/index.ts")).href;
+    const jsonUrl = pathToFileURL(
+      join(SOURCE_ROOT, "schema/json/index.ts")
+    ).href;
     const mysqlConfig = (schemaBody: string) => `
       import { s } from ${JSON.stringify(schemaUrl)};
+      import { parseSchema } from ${JSON.stringify(jsonUrl)};
       ${schemaBody}
       export default {
         client: {
@@ -417,17 +421,45 @@ describe("viborm check", () => {
       };
     `;
 
-    // Valid auto-view on MySQL
+    // External tables — including keyed read-only models related to managed
+    // models and light-JSON read-only models — stay in the resolved schema
+    // while remaining outside migration table emission for the MySQL auto-view
+    // cascade check.
     project = makeTempProject();
     writeConfigFixture(project, {
       rawConfigSource: mysqlConfig(`
-        const sale = s.model({ id: s.string().id(), paid: s.boolean() }).map("sales");
+        const sale = s.model({
+          id: s.string().id(),
+          paid: s.boolean(),
+          reports: s.toMany(() => report),
+        }).map("sales");
+        const report = s.model({
+          id: s.string().id(),
+          saleId: s.string(),
+          sale: s.toOne(() => sale).fields("saleId").references("id"),
+        }).readOnly();
         const paid = s.view(() => sale, { where: { paid: true }, select: { id: true } }).materialized({ refresh: "auto" });
-        const schema = { sale, paid };
+        const { external } = parseSchema({
+          version: 1,
+          light: true,
+          models: {
+            external: {
+              readOnly: true,
+              fields: { kind: { type: "string" } },
+            },
+          },
+        });
+        const schema = { sale, report, paid, external };
       `),
     });
     expect(await run(project.configPath, [])).toContain(
-      "Schema valid (1 models, 1 view)."
+      "Schema valid (3 models, 1 view)."
+    );
+    expect(JSON.parse(await run(project.configPath, ["--json"]))).toMatchObject(
+      {
+        valid: true,
+        errors: [],
+      }
     );
     project.cleanup();
 

@@ -29,6 +29,7 @@ import type { AnyDriver } from "../../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../../errors";
 import { parseSchema, serializeSchema } from "../../schema/json";
 import type { SchemaDocument } from "../../schema/json/document";
+import { readOnlyDialect } from "../admission";
 import { registerEveryMigrationDriver } from "../dialects/every";
 import type { SchemaSnapshot } from "../types";
 import { openDriver } from "./connect";
@@ -184,14 +185,17 @@ async function introspectDriver(
       identityColumns: catalog.identityColumns,
       junctionModels,
     });
-    const verification =
-      introspectionDialect === "snowflake"
-        ? { warnings: [SNOWFLAKE_KEYS], drifted: new Set<string>() }
-        : await verifyDocument(
-            translation.document,
-            declaredSnapshot(catalog.snapshot, translation.tables),
-            catalog.migrationDriver
-          );
+    const verification = readOnlyDialect(introspectionDialect)
+      ? {
+          warnings:
+            introspectionDialect === "snowflake" ? [SNOWFLAKE_KEYS] : [],
+          drifted: new Set<string>(),
+        }
+      : await verifyDocument(
+          translation.document,
+          declaredSnapshot(catalog.snapshot, translation.tables),
+          catalog.migrationDriver
+        );
     const demote = [...translation.generatedJunctions].filter((table) =>
       verification.drifted.has(table)
     );

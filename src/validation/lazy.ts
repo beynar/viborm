@@ -17,7 +17,8 @@
 export function lazyRecord<T extends object>(
   builders: {
     [K in keyof T]: () => T[K];
-  }
+  },
+  beforeBuild?: (key: keyof T) => void
 ): T {
   const target = {} as T;
   for (const key of Object.keys(builders) as (keyof T)[]) {
@@ -28,6 +29,7 @@ export function lazyRecord<T extends object>(
       configurable: true,
       get() {
         if (build) {
+          beforeBuild?.(key);
           value = build();
           build = undefined;
         }

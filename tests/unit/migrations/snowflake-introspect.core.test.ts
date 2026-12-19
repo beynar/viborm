@@ -6,8 +6,8 @@
  *
  * What it proves: a foreign key the catalog DECLARES — Snowflake enforces none
  * — becomes the document's relation; each Snowflake type becomes the scalar
- * that reads it exactly; a view and a type with no scalar are said, not
- * dropped silently; a key out of the schema is said, not read as a local
+ * that reads it exactly. Views with columns and tables without a key are
+ * readable. A missing view or unsupported type is reported, as is a nonlocal
  * relation; and every migration command is refused before it sends anything.
  */
 
@@ -76,6 +76,8 @@ const column = (
 ];
 
 const CATALOG: Row[] = [
+  column("EVENTS", "KIND", "TEXT", false),
+  column("SALES_TOTALS", "TOTAL", "NUMBER", false, { precision: 8, scale: 0 }),
   column("CUSTOMERS", "ID", "NUMBER", false, { precision: 38, scale: 0 }),
   column("CUSTOMERS", "EMAIL", "TEXT", false, { length: 16_777_216 }),
   column("CUSTOMERS", "SEGMENT", "TEXT", true, {
@@ -134,17 +136,30 @@ function answer({ statement }: FakeStatement) {
   // A client's read of CUSTOMERS, as a TIME(9) column answers it.
   if (statement.startsWith('SELECT "q0"."OPENS_AT"'))
     return rows([{ name: "OPENS_AT", type: "time" }], [["45296.120000000"]]);
+  if (
+    statement.startsWith('SELECT "q0"."TOTAL"') &&
+    statement.includes('"SALES_TOTALS"')
+  )
+    return rows([fixed("TOTAL")], [["15"], ["15"]]);
   if (statement.includes("CURRENT_DATABASE()"))
     return rows([text("database"), text("schema")], [["SALES", "PUBLIC"]]);
   if (statement.includes("INFORMATION_SCHEMA.TABLES"))
-    return rows([text("TABLE_NAME")], [["CUSTOMERS"], ["ORDERS"]]);
+    return rows(
+      [text("TABLE_NAME")],
+      [
+        ["CUSTOMERS"],
+        ["ORDERS"],
+        ["EVENTS"],
+        ...(statement.includes("'VIEW'") ? [["SALES_TOTALS"]] : []),
+      ]
+    );
   if (statement.includes("INFORMATION_SCHEMA.COLUMNS"))
     return rows(
       COLUMNS.map((name) => (NUMERIC.has(name) ? fixed(name) : text(name))),
       CATALOG
     );
   if (statement.includes("INFORMATION_SCHEMA.VIEWS"))
-    return rows([text("name")], [["CUSTOMER_TOTALS"]]);
+    return rows([text("name")], [["CUSTOMER_TOTALS"], ["SALES_TOTALS"]]);
   if (statement.startsWith("SHOW COLUMNS"))
     return rows(
       [text("table_name"), text("column_name"), text("data_type")],
@@ -359,6 +374,42 @@ describe("introspectSchema on Snowflake", () => {
       // One table holds vectors: SHOW COLUMNS caps a whole schema at 10,000.
       'SHOW COLUMNS IN TABLE "SALES"."PUBLIC"."ORDERS"',
     ]);
+  });
+
+  it.each([
+    true,
+    false,
+  ])("reads keyless tables and existing views with columns (light %s)", async (light) => {
+    const { document, skipped, warnings } = await introspectSchema({
+      driver: driver(),
+      light,
+    });
+    expect(document.models.EVENTS).toMatchObject({
+      readOnly: true,
+      fields: { KIND: { type: "string" } },
+    });
+    expect(document.models.SALES_TOTALS).toMatchObject({
+      readOnly: true,
+      fields: { TOTAL: { type: "int" } },
+    });
+    expect(document.models.CUSTOMERS?.readOnly).toBe(true);
+    expect(document.views).toBeUndefined();
+    expect(skipped.some((item) => item.name === "SALES_TOTALS")).toBe(false);
+    expect(warnings.some((w) => w.kind === "drift")).toBe(false);
+    const db = createClient({
+      schema: parseSchema(document, { validate: true }),
+      databaseUrl: `snowflake://READER@myorg-acct/SALES/PUBLIC?host=${encodeURIComponent(server.host)}`,
+      token: "t",
+      fetch: server.fetch,
+    });
+    try {
+      expect(await db.SALES_TOTALS!.findMany()).toEqual([
+        { TOTAL: 15 },
+        { TOTAL: 15 },
+      ]);
+    } finally {
+      await db.$disconnect();
+    }
   });
 
   it("writes a TIME column as a time field the client then reads", async () => {

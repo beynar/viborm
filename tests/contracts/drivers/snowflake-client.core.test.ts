@@ -768,6 +768,43 @@ describe("Snowflake root pages and filters", () => {
     expect(server.requests).toEqual([]);
   });
 
+  it("pages a read-only model without a primary key by a single non-null unique scalar", async () => {
+    const codes = s
+      .model({
+        code: s.string().unique(),
+        alias: s.string().nullable().unique(),
+        kind: s.string(),
+      })
+      .unique(["kind", "code"])
+      .readOnly();
+    const db = createClient({
+      schema: { codes },
+      account: "myorg-acct",
+      token: "t",
+      host: server.host,
+      fetch: server.fetch,
+    });
+    const cursor = { code: "b" };
+    await db.codes.findMany({ cursor, orderBy: { code: "asc" }, skip: 1 });
+    await db.codes.findMany({ cursor });
+    expect(server.statements()).toHaveLength(2);
+    for (const { statement } of server.statements()) {
+      expect(statement).toContain('"q0"."code" >= (SELECT "q1"."code"');
+    }
+    server.requests.length = 0;
+    for (const read of [
+      db.codes.findMany({
+        cursor,
+        orderBy: [{ code: "asc" }, { kind: "asc" }],
+      }),
+      db.codes.findMany({ cursor, orderBy: { kind: "asc" } }),
+      db.codes.findMany({ cursor: { kind_code: { kind: "book", code: "b" } } }),
+      db.codes.findMany({ cursor: { alias: "b" } }),
+    ])
+      await expect(read).rejects.toBeInstanceOf(UnsupportedOperationError);
+    expect(server.requests).toEqual([]);
+  });
+
   it("pages with a cursor in the order of the single-field key, and refuses any other order before sending anything", async () => {
     const db = docs();
     await db.doc.findMany({ cursor: { id: 2 }, orderBy: { id: "desc" } });

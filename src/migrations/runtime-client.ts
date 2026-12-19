@@ -9,6 +9,7 @@
 import { CLIENT_DIAGNOSTICS } from "../drivers/execution-context";
 import { MigrationError, VibORMErrorCode } from "../errors";
 import { errorCause } from "../errors/diagnostic-safety";
+import { requireMigrations } from "./admission";
 import { type ApplyV1Result, applyV1 } from "./apply-v1";
 import type { MigrationClient } from "./client-driver";
 import { annotateMigrationFailure } from "./execute-dispatch";
@@ -48,16 +49,6 @@ export interface RuntimeMigrations {
 
 function refuseRuntimeOptions(message: string, cause?: Error): never {
   throw new MigrationError(message, VibORMErrorCode.INVALID_INPUT, { cause });
-}
-
-function refuseSnowflake(client: MigrationClient): void {
-  if (client.$driver.dialect === "snowflake") {
-    throw new MigrationError(
-      "Snowflake has no migrations: VibORM only reads it (introspectSchema() reads its schema).",
-      VibORMErrorCode.FEATURE_NOT_SUPPORTED,
-      { meta: { dialect: "snowflake" } }
-    );
-  }
 }
 
 function readStorage(storage: unknown): MigrationStorageReader {
@@ -114,7 +105,7 @@ function parseRuntimeOptions(
   readonly storage: MigrationStorageReader;
   readonly record: Readonly<Record<string, unknown>>;
 } {
-  refuseSnowflake(client);
+  requireMigrations(client.$driver.dialect);
   const record = snapshotExactRecord(
     options,
     allowed,
@@ -188,7 +179,7 @@ export function getMigrationLog(
   client: MigrationClient,
   options?: RuntimeMigrationLogOptions
 ): Promise<readonly LedgerEventV1[]> {
-  refuseSnowflake(client);
+  requireMigrations(client.$driver.dialect);
   const record =
     options === undefined
       ? undefined
