@@ -405,8 +405,12 @@ describe("viborm check", () => {
 
   it("checks MySQL auto-view cascades and reports or rethrows serialization failures", async () => {
     const schemaUrl = pathToFileURL(join(SOURCE_ROOT, "schema/index.ts")).href;
+    const jsonUrl = pathToFileURL(
+      join(SOURCE_ROOT, "schema/json/index.ts")
+    ).href;
     const mysqlConfig = (schemaBody: string) => `
       import { s } from ${JSON.stringify(schemaUrl)};
+      import { parseSchema } from ${JSON.stringify(jsonUrl)};
       ${schemaBody}
       export default {
         client: {
@@ -418,8 +422,9 @@ describe("viborm check", () => {
     `;
 
     // External tables — including keyed read-only models related to managed
-    // models — stay in the resolved schema while remaining outside migration
-    // table emission for the MySQL auto-view cascade check.
+    // models and light-JSON read-only models — stay in the resolved schema
+    // while remaining outside migration table emission for the MySQL auto-view
+    // cascade check.
     project = makeTempProject();
     writeConfigFixture(project, {
       rawConfigSource: mysqlConfig(`
@@ -434,7 +439,16 @@ describe("viborm check", () => {
           sale: s.toOne(() => sale).fields("saleId").references("id"),
         }).readOnly();
         const paid = s.view(() => sale, { where: { paid: true }, select: { id: true } }).materialized({ refresh: "auto" });
-        const external = s.model({ kind: s.string() }).readOnly();
+        const { external } = parseSchema({
+          version: 1,
+          light: true,
+          models: {
+            external: {
+              readOnly: true,
+              fields: { kind: { type: "string" } },
+            },
+          },
+        });
         const schema = { sale, report, paid, external };
       `),
     });

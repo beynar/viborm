@@ -524,20 +524,19 @@ export function serializeResolvedModels(
   };
 
   for (const [modelName, model] of Object.entries(models)) {
+    const modelState = model["~"].state;
+    if (skipReadOnly && modelState.readOnly) continue;
     // Every migration path states its schema here, so this is the one refusal.
     if (lightModels.has(model))
       throw new MigrationError(
         `Model "${modelName}" is from a light schema; introspect without light to migrate.`,
         VibORMErrorCode.MIGRATION_INVALID_STATE
       );
-    const modelState = model["~"].state;
-    if (modelState.readOnly) {
-      if (skipReadOnly) continue;
+    if (modelState.readOnly)
       throw new MigrationError(
         `Cannot migrate read-only model "${modelName}".`,
         VibORMErrorCode.MIGRATION_INVALID_STATE
       );
-    }
     const tableName =
       model["~"].names.sql || modelState.tableName || modelName.toLowerCase();
     if (viewFacts(model) !== undefined) {
