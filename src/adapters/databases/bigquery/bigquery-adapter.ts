@@ -94,19 +94,25 @@ const civil = (native: NativeTypeDeclaration | undefined) =>
   nativeTypeFor(native, "bigquery")?.type === "DATETIME";
 const TEMPORAL = { date: "DATE", datetime: "TIMESTAMP", time: "TIME" };
 const sum = (column: Sql) => sql`SUM(CAST(${column} AS BIGNUMERIC))`;
+const RADIX = sql.raw("BIGNUMERIC '10000000000000000000'");
 
-// Scaling the sum to an integer coefficient can overflow BIGNUMERIC.
-// Remove the signed remainder first, so division is exact even at scale 38.
+// Split each value at 10^19 before summing so neither the high sum
+// (<= n * 5.79e19) nor the combined remainder (< 2n * 10^19) overflows
+// BIGNUMERIC for any INT64 row count, then divide out the exact remainder
+// so rounding half-to-even is exact at every scale up to 38.
 const decimalAvg: DatabaseAdapter["aggregates"]["decimalAvg"] = (
   column,
   { scale }
 ) => {
+  const value = sql`CAST(${column} AS BIGNUMERIC)`;
   const unit = sql`BIGNUMERIC '${scaleUnitSql(scale)}'`;
-  const total = sum(column);
+  const high = sql`SUM(DIV(${value}, ${RADIX}))`;
+  const low = sql`SUM(MOD(${value}, ${RADIX}))`;
   const count = sql`NULLIF(COUNT(${column}), 0)`;
+  const mixed = sql`(MOD(${high}, ${count}) * ${RADIX} + ${low})`;
   const step = sql`(${count} * ${unit})`;
-  const remainder = sql`MOD(${total}, ${step})`;
-  const truncated = sql`((${total} - ${remainder}) / ${count})`;
+  const remainder = sql`MOD(${mixed}, ${step})`;
+  const truncated = sql`(DIV(${high}, ${count}) * ${RADIX} + (${mixed} - ${remainder}) / ${count})`;
   return roundHalfEven(
     truncated,
     remainder,
@@ -304,9 +310,12 @@ export class BigQueryAdapter implements DatabaseAdapter {
     qualify: (page: Sql, condition: Sql) =>
       sql`SELECT * FROM (${page}) WHERE ${condition}`,
     // Keep nested schema.fields intact through the REST boundary.
+    // Typeless GoogleSQL STRUCT drops field names without an explicit AS alias.
     row: (members: [string, Sql][]) =>
       sql`STRUCT(${sql.join(
-        members.map(([name, value]) => this.identifiers.aliased(value, name)),
+        members.map(
+          ([name, value]) => sql`${value} AS ${this.identifiers.escape(name)}`
+        ),
         ", "
       )})`,
     emptyArray: () => sql.raw("[]"),

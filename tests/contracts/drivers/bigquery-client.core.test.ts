@@ -427,6 +427,8 @@ it("preserves native records through includes and deeper singular relations", as
     { ...direct, bytes: new Uint8Array([0, 255]), place, author: { id: 1 } },
   ]);
   expect(statements[1]?.match(/ARRAY_AGG\(STRUCT\(/g)).toHaveLength(2);
+  expect(statements[1]).toContain(".`data` AS `data`");
+  expect(statements[1]).toContain(".`id` AS `id`");
   expect(statements[1]).toContain("TO_HEX(");
   expect(statements[1]).toContain("[SAFE_OFFSET(0)]");
   expect(statements[1]).toContain(", [])");
@@ -518,14 +520,19 @@ it("widens exact sums while floating sums stay on their split path", async () =>
   expect(statements[0]).not.toContain("`rating` AS BIGNUMERIC");
 });
 
-it("keeps the scale-37 average above a false half tie", async () => {
+it("keeps the scale-37 average above a false half tie without overflowing BIGNUMERIC sums", async () => {
   const { db, statements, answers } = client();
   // Six 1e-37 values and five zeros round up. AVG would first round to 5e-38.
   const tiny = `0.${"0".repeat(36)}1`;
   answers.push(answer({ _avg: "JSON" }, JSON.stringify({ tiny })));
   const result = await db.post.aggregate({ _avg: { tiny: true } });
   expect(String(result._avg.tiny)).toBe(tiny);
-  expect(statements[0]).toContain("MOD(SUM(CAST(`q0`.`tiny` AS BIGNUMERIC))");
+  expect(statements[0]).toContain(
+    "SUM(DIV(CAST(`q0`.`tiny` AS BIGNUMERIC), BIGNUMERIC '10000000000000000000'))"
+  );
+  expect(statements[0]).toContain(
+    "SUM(MOD(CAST(`q0`.`tiny` AS BIGNUMERIC), BIGNUMERIC '10000000000000000000'))"
+  );
   expect(statements[0]).toContain(`BIGNUMERIC '${tiny}'`);
   expect(statements[0]).not.toContain("AVG(");
 });
