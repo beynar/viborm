@@ -64,6 +64,8 @@ async function read(BigQueryDriver, createClient, createMigrationClient, s) {
         !q.query.includes("@p0") ||
         q.defaultDataset.datasetId !== "sales" ||
         !q.formatOptions.useInt64Timestamp ||
+        !q.timeoutMs ||
+        q.jobTimeoutMs !== String(q.timeoutMs) ||
         q.queryParameters[0].parameterType.type !== "INT64" ||
         q.maximumBytesBilled !== "12"
       )

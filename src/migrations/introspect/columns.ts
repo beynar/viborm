@@ -847,7 +847,10 @@ export function translateBigQueryColumn(
       draft = { type: "datetime" };
       break;
     case "datetime":
-      draft = { type: "datetime" };
+      draft = {
+        type: "datetime",
+        native: { db: "bigquery", type: "DATETIME" },
+      };
       approximation = "A civil DATETIME is interpreted as UTC.";
       break;
     case "geography":

@@ -337,6 +337,35 @@ describe("Snowflake vectors and points", () => {
     );
   });
 
+  it("guards points and vectors before their coordinate and array conversions", async () => {
+    const gated = places()
+      .$extends(
+        permissions({
+          actor: v.object({ userId: v.number() }),
+          models: {
+            place: {
+              actions: { read: [], full: ["read"] },
+              operations: { read: "read" },
+              read: true,
+              full: { id: { actor: "userId" } },
+              fields: {
+                location: { read: "full" },
+                embedding: { read: "full" },
+              },
+            },
+          },
+        })
+      )
+      .$as({ userId: 1 });
+    await gated.place.findMany({ select: { location: true, embedding: true } });
+    const sql = server.statements()[0]!.statement;
+    expect(sql).toContain("ST_X(CASE WHEN");
+    expect(sql).toContain("ST_Y(CASE WHEN");
+    expect(sql).toContain('."location" ELSE NULL END');
+    expect(sql).toContain("TRANSFORM(CAST(CASE WHEN");
+    expect(sql).toContain('."embedding" ELSE NULL END AS ARRAY)');
+  });
+
   it("reads the projected point and vector back", async () => {
     respond = () =>
       rows(

@@ -2,6 +2,7 @@ import { getAdapterInternals } from "@adapters/adapter-internals";
 import type { DatabaseAdapter } from "@adapters/database-adapter";
 import { BigQueryAdapter } from "@adapters/databases/bigquery/bigquery-adapter";
 import { FeatureNotSupportedError, UnsupportedOperationError } from "@errors";
+import type { NativeType } from "@schema/scalars/native-types";
 import { type Sql, sql } from "@sql";
 import { expect, it } from "vitest";
 
@@ -76,7 +77,7 @@ it("binds typed values and renders GoogleSQL comparisons and expressions", () =>
       e.idCast(c, "bytes"),
       e.idCast(c, "text"),
       e.blobToHex(c),
-      a.decimalAvg(c, { precision: 10, scale: 3 }),
+      a.sum(c),
     ].map(render)
   ).toEqual([
     "LOWER(c)",
@@ -89,8 +90,25 @@ it("binds typed values and renders GoogleSQL comparisons and expressions", () =>
     "FROM_HEX(c)",
     "CAST(c AS STRING)",
     "TO_HEX(c)",
-    "ROUND(AVG(CAST(c AS BIGNUMERIC)), ?, 'ROUND_HALF_EVEN')",
+    "SUM(CAST(c AS BIGNUMERIC))",
   ]);
+});
+
+it.each([0, 2, 37, 38])("rounds the exact sum once at scale %i", (scale) => {
+  const unit = scale
+    ? `BIGNUMERIC '0.${"0".repeat(scale - 1)}1'`
+    : "BIGNUMERIC '1'";
+  const total = "SUM(CAST(c AS BIGNUMERIC))";
+  const count = "NULLIF(COUNT(c), 0)";
+  const step = `(${count} * ${unit})`;
+  const r = `MOD(${total}, ${step})`;
+  const q = `((${total} - ${r}) / ${count})`;
+  const avg = render(
+    adapter.aggregates.decimalAvg(c, { precision: 76, scale })
+  );
+  expect(avg).toBe(
+    `(${q} + (CASE WHEN ABS(${r}) > ${step} - ABS(${r}) OR (ABS(${r}) = ${step} - ABS(${r}) AND MOD(${q}, 2 * ${unit}) <> 0) THEN (CASE WHEN ${r} < 0 THEN -${unit} ELSE ${unit} END) ELSE 0 END))`
+  );
 });
 
 it("keeps JSON paths parameterized, including numeric array offsets", () => {
@@ -117,7 +135,7 @@ it("keeps JSON paths parameterized, including numeric array offsets", () => {
     "JSON_ARRAY(c, v)",
     "JSON_ARRAY()",
     "IF(COUNT(*) = 0, JSON_ARRAY(), TO_JSON(ARRAY_AGG(c)))",
-    "JSON_QUERY(c)",
+    "c",
     "JSON_VALUE((c)[?])",
     "SAFE.FLOAT64(c)",
     "SAFE.STRING(c)",
@@ -128,6 +146,18 @@ it("keeps JSON paths parameterized, including numeric array offsets", () => {
 
 it("uses native arrays with typed temporal members and preserves list order", () => {
   const a = adapter.arrays;
+  const civil = {
+    db: "bigquery",
+    type: "DATETIME",
+  } satisfies NativeType;
+  const iso = "2024-01-02T03:04:05.000Z";
+  expect(render(adapter.literals.dateTime(iso, civil))).toBe(
+    "DATETIME(?, 'UTC')"
+  );
+  expect(render(a.value([iso], "datetime", civil))).toContain(
+    "DATETIME(CAST(x AS TIMESTAMP), 'UTC')"
+  );
+  expect(render(a.value([iso], "datetime"))).toContain("CAST(x AS TIMESTAMP)");
   expect(
     [
       a.literal([c, v]),
@@ -206,11 +236,11 @@ it("renders windowed relation pages, distinct, set operations and explicit refus
   expect(render(r.rank([c], v))).toContain("PARTITION BY c ORDER BY v");
   expect(render(r.rank([c], undefined))).toContain("ORDER BY 1");
   expect(render(r.qualify(c, v))).toBe("SELECT * FROM (c) WHERE v");
-  expect(render(r.arrayAgg(c, v))).toBe(
-    "IF(COUNT(*) = 0, JSON_ARRAY(), TO_JSON(ARRAY_AGG(c ORDER BY v)))"
-  );
+  expect(render(r.row([["value", c]]))).toBe("STRUCT(c AS `value`)");
+  expect(render(r.emptyArray())).toBe("[]");
+  expect(render(r.arrayAgg(c, v))).toBe("ARRAY_AGG(c ORDER BY v)");
   expect(render(r.first(r.arrayAgg(c, undefined)))).toBe(
-    "(IF(COUNT(*) = 0, JSON_ARRAY(), TO_JSON(ARRAY_AGG(c))))[0]"
+    "(ARRAY_AGG(c))[SAFE_OFFSET(0)]"
   );
   expect(
     render(adapter.operators.eq(c, adapter.arrays.value(["one"])))

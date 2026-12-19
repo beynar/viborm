@@ -44,7 +44,12 @@ Supply a `projectId`, a `dataset` and exactly one credential.
 
 Set `location` to the dataset's region. `timeout` covers the full query in
 milliseconds, including polling and pagination. It defaults to 30 minutes.
-Use `false` to disable the local deadline. Cancellation is best effort.
+VibORM sends the remaining time as [`jobTimeoutMs`](https://cloud.google.com/bigquery/docs/reference/rest/v2/jobs/query)
+so BigQuery can attempt to stop the job. With a caller-supplied `token`,
+VibORM also attempts [`jobs.cancel`](https://cloud.google.com/bigquery/docs/reference/rest/v2/jobs/cancel)
+on timeout or abort if it has a job ID. The service account's read-only
+scope cannot cancel jobs. Aborting locally may leave a job running until
+its server deadline. Set `timeout: false` to disable both deadlines.
 `maximumBytesBilled` accepts a nonnegative safe integer, bigint or decimal
 digits. `useQueryCache` controls BigQuery's query cache. You can supply
 `fetch` and an HTTPS `endpoint`. Only use trusted endpoints and token URLs.
@@ -70,7 +75,7 @@ Reads support filters, relation projections, counts, existence checks,
 aggregates and grouping. A root cursor requires a single key ordered by that
 key alone. Use a separate query for nested cursors, nested distinct,
 ordering by a related row, recursion, polymorphic projections, junction
-payloads or nested aggregates.
+payloads or nested aggregates. A root `distinct` cannot use a `FLOAT64` key.
 
 ## Values
 
@@ -80,4 +85,6 @@ no inferable type. Raw `INT64` values are bigints. Fixed decimals remain
 exact strings until model decoding. Raw timestamps retain all six
 fractional digits. A model DateTime keeps the containing UTC millisecond,
 including before 1970. A civil `DATETIME` has no zone and is interpreted
-as UTC in a model. A model Time refuses nonzero sub-millisecond digits.
+as UTC in a model. Introspection preserves this distinction. For a hand-written
+schema use `s.dateTime({ db: "bigquery", type: "DATETIME" })` for civil
+columns and append `.array()` for a list. A model Time refuses nonzero sub-millisecond digits.

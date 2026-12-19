@@ -2,6 +2,7 @@ import { quoteBigQuery } from "../../../adapters/databases/bigquery/identifiers"
 import { MigrationError, VibORMErrorCode } from "../../../errors";
 import type { Scalar } from "../../../schema/scalars/base";
 import type { ScalarState } from "../../../schema/scalars/common";
+import { nativeTypeFor } from "../../../schema/scalars/native-types-core";
 import type { ColumnDef, SchemaSnapshot, TableDef } from "../../types";
 import { ReadOnlyMigrationDriver } from "../read-only-base";
 import { defineCapabilities } from "../types";
@@ -86,8 +87,10 @@ export class BigQueryMigrationDriver extends ReadOnlyMigrationDriver {
     return undefined;
   }
 
-  mapScalarType(_scalar: Scalar, state: ScalarState): string {
-    const type = scalarType(state);
+  mapScalarType(scalar: Scalar, state: ScalarState): string {
+    const type =
+      nativeTypeFor(scalar["~"].nativeType, "bigquery")?.type ??
+      scalarType(state);
     return state.array ? `ARRAY<${type}>` : type;
   }
 

@@ -1363,9 +1363,7 @@ export class SqlQueries extends Queries {
         return typeof wire === "string"
           ? lit.dateTime(
               wire,
-              member || state.type === "date"
-                ? undefined
-                : this.natType(scalar),
+              state.type === "date" ? undefined : scalar["~"].nativeType,
               member
             )
           : this.#literal(wire);

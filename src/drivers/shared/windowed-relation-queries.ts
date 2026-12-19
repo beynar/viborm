@@ -39,6 +39,8 @@ interface WindowedAdapter extends DatabaseAdapter {
   readonly relations: {
     rank(partition: readonly Sql[], order: Sql | undefined): Sql;
     qualify(page: Sql, condition: Sql): Sql;
+    row(members: [string, Sql][]): Sql;
+    emptyArray(): Sql;
     arrayAgg(value: Sql, order: Sql | undefined): Sql;
     first(array: Sql): Sql;
     vectorText(column: Sql): Sql;
@@ -139,6 +141,13 @@ export abstract class WindowedRelationQueries extends SqlQueries {
     );
   }
 
+  #guardedColumn(model: AnyModel, field: string, alias?: string): Sql {
+    const column = this.column(model, field, alias);
+    return (
+      this.domain?.project?.guarded(this, model, field, column, alias) ?? column
+    );
+  }
+
   override lowerProjection(
     projection: PreparedProjection,
     alias?: string,
@@ -164,7 +173,7 @@ export abstract class WindowedRelationQueries extends SqlQueries {
               .state.type
           : undefined;
       if (type === "vector" || type === "point") {
-        const column = this.column(projection.model, field.name, alias);
+        const column = this.#guardedColumn(projection.model, field.name, alias);
         return a.identifiers.aliased(
           type === "vector"
             ? a.relations.vectorText(column)
@@ -294,7 +303,7 @@ export abstract class WindowedRelationQueries extends SqlQueries {
     ]);
     for (const gate of projection.shape.gates ?? [])
       members.push([gate, a.identifiers.column(pageAlias, gate)]);
-    const object = a.json.object(members);
+    const object = a.relations.row(members);
     const within = windowed
       ? a.orderBy.asc(a.identifiers.column(pageAlias, RANK))
       : this.#orderList(
@@ -319,7 +328,9 @@ export abstract class WindowedRelationQueries extends SqlQueries {
     // row has no group and reads NULL, whatever the aggregate would answer
     // over zero rows: the empty list is stated outside it (measured on a real
     // account, 2026-11-11).
-    return edge.many ? a.expressions.coalesce(read, a.json.emptyArray()) : read;
+    return edge.many
+      ? a.expressions.coalesce(read, a.relations.emptyArray())
+      : read;
   }
 
   /**
@@ -355,11 +366,9 @@ export abstract class WindowedRelationQueries extends SqlQueries {
         ordered.add(field);
         // An operand the caller wrote, as the backend's own order spells it:
         // a read-gated field reads NULL on a row that does not carry it.
-        const column = this.column(model, field, alias);
         tieDescending = descending;
         keys.push({
-          expression:
-            project?.guarded(this, model, field, column, alias) ?? column,
+          expression: this.#guardedColumn(model, field, alias),
           descending,
           nulls: nulls ?? (descending ? "first" : "last"),
           nullable:

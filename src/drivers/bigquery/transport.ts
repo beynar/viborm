@@ -18,14 +18,26 @@ interface Options {
 
 async function answer(response: Response) {
   const data: unknown = await response.json().catch(() => undefined);
-  const envelope = isRecord(data) && isRecord(data.error) ? data.error : data;
+  const failure =
+    isRecord(data) && isRecord(data.status) && isRecord(data.status.errorResult)
+      ? data.status.errorResult
+      : undefined;
+  const envelope =
+    failure ?? (isRecord(data) && isRecord(data.error) ? data.error : data);
   const errors = isRecord(envelope) ? envelope.errors : undefined;
   if (
     !response.ok ||
     envelope !== data ||
-    (Array.isArray(errors) && errors.length)
+    // A standalone error list has no query result. On a valid response
+    // errors[] may instead report non-fatal warnings, even while polling.
+    (Array.isArray(errors) &&
+      errors.length &&
+      isRecord(data) &&
+      data.jobComplete === undefined &&
+      !data.jobReference)
   ) {
-    const first: unknown = Array.isArray(errors) ? errors[0] : undefined;
+    const first: unknown =
+      failure ?? (Array.isArray(errors) ? errors[0] : envelope);
     const message =
       isRecord(envelope) && nonEmpty(envelope.message)
         ? envelope.message
@@ -146,6 +158,7 @@ export class BigQueryTransport {
               maximumBytesBilled,
               useQueryCache,
               timeoutMs: remaining,
+              jobTimeoutMs: remaining?.toString(),
               formatOptions: { useInt64Timestamp: true },
               ...(queryParameters.length
                 ? { parameterMode: "NAMED", queryParameters }
@@ -191,7 +204,12 @@ export class BigQueryTransport {
       pending.catch(() => undefined);
       return await Promise.race([pending, cancelled]);
     } catch (error) {
-      if (controller.signal.aborted && jobId && bearer) {
+      if (
+        controller.signal.aborted &&
+        jobId &&
+        bearer &&
+        authenticator.canCancel
+      ) {
         const suffix = location
           ? `?location=${encodeURIComponent(location)}`
           : "";

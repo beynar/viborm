@@ -62,6 +62,7 @@ function admitNativeTypeMap(
     pg?: DialectNativeType<"pg">;
     mysql?: DialectNativeType<"mysql">;
     sqlite?: DialectNativeType<"sqlite">;
+    bigquery?: DialectNativeType<"bigquery">;
   } = {};
   const keys = Object.keys(map);
   if (keys.length === 0) {
@@ -73,6 +74,8 @@ function admitNativeTypeMap(
       snapshot.mysql = admitEntry(builder, key, map.mysql);
     else if (key === "sqlite")
       snapshot.sqlite = admitEntry(builder, key, map.sqlite);
+    else if (key === "bigquery")
+      snapshot.bigquery = admitEntry(builder, key, map.bigquery);
     else
       refuseBuilder(
         builder,

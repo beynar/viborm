@@ -126,7 +126,7 @@ describe("every native-typed factory takes the map", () => {
       builder: name,
       path: "nativeType.oracle",
       message: expect.stringContaining(
-        "Unknown dialect 'oracle' (expected pg/mysql/sqlite)"
+        "Unknown dialect 'oracle' (expected pg/mysql/sqlite/bigquery)"
       ),
     });
   });
@@ -214,31 +214,31 @@ describe("a map entry", () => {
       "a tagged native type of an unknown dialect",
       { db: "oracle", type: "text" },
       "nativeType",
-      "Tagged native type needs `db` (pg/mysql/sqlite) and string `type`",
+      "Tagged native type needs `db` (pg/mysql/sqlite/bigquery) and string `type`",
     ],
     [
       "a tagged native type without a type",
       { db: "pg" },
       "nativeType",
-      "Tagged native type needs `db` (pg/mysql/sqlite) and string `type`",
+      "Tagged native type needs `db` (pg/mysql/sqlite/bigquery) and string `type`",
     ],
     [
       "a tagged native type with a misspelled type",
       { db: "pg", typ: "citext" },
       "nativeType",
-      "Tagged native type needs `db` (pg/mysql/sqlite) and string `type`",
+      "Tagged native type needs `db` (pg/mysql/sqlite/bigquery) and string `type`",
     ],
     [
       "a tagged native type whose type is not a string",
       { db: "pg", type: 5 },
       "nativeType",
-      "Tagged native type needs `db` (pg/mysql/sqlite) and string `type`",
+      "Tagged native type needs `db` (pg/mysql/sqlite/bigquery) and string `type`",
     ],
     [
       "a type without a dialect tag",
       { type: "text" },
       "nativeType.type",
-      "Unknown dialect 'type' (expected pg/mysql/sqlite)",
+      "Unknown dialect 'type' (expected pg/mysql/sqlite/bigquery)",
     ],
     [
       "a declaration that is not an object",

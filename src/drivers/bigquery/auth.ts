@@ -77,6 +77,11 @@ export class BigQueryAuthenticator {
     else throw configuration("BigQuery needs a non-empty token.");
   }
 
+  // The service account exchange requests only bigquery.readonly.
+  get canCancel() {
+    return this.#token !== undefined;
+  }
+
   async authorization(): Promise<string> {
     if (this.#token !== undefined) {
       const value =

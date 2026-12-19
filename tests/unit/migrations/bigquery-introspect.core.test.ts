@@ -5,7 +5,7 @@ import { getMigrationDriver } from "@migrations/drivers";
 import { bigqueryMigrationDriver } from "@migrations/drivers/bigquery";
 import { introspectSchema } from "@migrations/introspect";
 import { s } from "@schema";
-import { parseSchema } from "@schema/json";
+import { parseSchema, serializeSchema } from "@schema/json";
 import { expect, it } from "vitest";
 
 const options = { projectId: "my-project", dataset: "sales", token: "t" };
@@ -51,6 +51,7 @@ function catalog(noKeys = false) {
           ["Orders", "span", "RANGE<DATE>", "YES", null],
           ["Orders", "created", "TIMESTAMP", "NO", null],
           ["Orders", "local", "DATETIME", "YES", null],
+          ["Orders", "locals", "ARRAY<DATETIME>", "NO", null],
           ["Orders", "start", "TIME", "YES", null],
           ["Orders", "day", "DATE", "YES", null],
           ["Orders", "cost", "NUMERIC", "YES", null],
@@ -122,9 +123,15 @@ it("translates declared keys, skipped types, nested schemas and keyless views an
       name: { type: "string", default: "new" },
     },
   });
+  const civil = {
+    type: "datetime",
+    native: { db: "bigquery", type: "DATETIME" },
+  };
   expect(document.models.Orders).toMatchObject({
     readOnly: true,
     fields: {
+      local: { ...civil, nullable: true },
+      locals: { ...civil, array: true },
       amount: { type: "decimal", precision: 15, scale: 2, nullable: true },
       maxAmount: { type: "decimal", precision: 77, scale: 38 },
       amounts: { type: "decimal", array: true, precision: 50, scale: 20 },
@@ -140,11 +147,12 @@ it("translates declared keys, skipped types, nested schemas and keyless views an
     readOnly: true,
     fields: { total: { type: "bigint" } },
   });
-  const db = createClient({
-    ...options,
-    fetch,
-    schema: parseSchema(document, { validate: true }),
+  const schema = parseSchema(document, { validate: true });
+  expect(serializeSchema(schema).models.Orders?.fields).toMatchObject({
+    local: civil,
+    locals: { ...civil, array: true },
   });
+  const db = createClient({ ...options, fetch, schema });
   expect(await db.Totals!.findMany()).toEqual([{ total: 9007199254740993n }]);
 });
 it("accepts empty constraints and emits a scoped light document", async () => {
@@ -201,6 +209,7 @@ it("describes catalog scalar types without enabling DDL", () => {
     s.decimal({ precision: 44, scale: 10 }),
     s.decimal({ precision: 77, scale: 38 }),
     s.dateTime(),
+    s.dateTime({ db: "bigquery", type: "DATETIME" }).array(),
     s.date(),
     s.time(),
     s.json(),
@@ -219,6 +228,7 @@ it("describes catalog scalar types without enabling DDL", () => {
     "BIGNUMERIC(44, 10)",
     "BIGNUMERIC",
     "TIMESTAMP",
+    "ARRAY<DATETIME>",
     "DATE",
     "TIME",
     "JSON",

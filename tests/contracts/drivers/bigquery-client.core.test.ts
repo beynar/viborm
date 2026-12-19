@@ -5,7 +5,9 @@ import {
   VibORMErrorCode,
 } from "@errors";
 import { s } from "@schema";
+import { permissions } from "@src/permissions";
 import { softDelete } from "@src/soft-delete";
+import { v } from "@src/validation";
 import { expect, it } from "vitest";
 
 const author = s.model({
@@ -26,6 +28,14 @@ const post = s.model({
   deletedAt: s.dateTime().nullable(),
   tags: s.string().array(),
   bytes: s.blob().nullable(),
+  data: s.json(),
+  details: s.json(),
+  place: s.point(),
+  rating: s.number(),
+  local: s.dateTime({ db: "bigquery", type: "DATETIME" }),
+  locals: s.dateTime({ db: "bigquery", type: "DATETIME" }).array(),
+  tiny: s.decimal({ precision: 38, scale: 37 }),
+  amount: s.decimal({ precision: 38, scale: 9 }),
 });
 const options = {
   projectId: "my-project",
@@ -45,13 +55,22 @@ function client() {
   });
   return { db, statements, answers };
 }
-function answer(fields: Record<string, string>, ...values: unknown[]) {
+type Fields = {
+  [name: string]: string | { type: string; mode?: string; fields?: Fields };
+};
+function columns(fields: Fields): unknown[] {
+  return Object.entries(fields).map(([name, field]) =>
+    typeof field === "string"
+      ? { name, type: field }
+      : { name, ...field, fields: field.fields && columns(field.fields) }
+  );
+}
+const row = (...values: unknown[]) => ({ f: values.map((v) => ({ v })) });
+function answer(fields: Fields, ...values: unknown[]) {
   return {
     jobComplete: true,
-    schema: {
-      fields: Object.entries(fields).map(([name, type]) => ({ name, type })),
-    },
-    rows: [{ f: values.map((v) => ({ v })) }],
+    schema: { fields: columns(fields) },
+    rows: [row(...values)],
   };
 }
 
@@ -62,10 +81,18 @@ it("reads exact nested projections and applies extension domains inside the page
   );
   answers.push(
     answer(
-      { id: "INT64", name: "STRING", posts: "JSON" },
+      {
+        id: "INT64",
+        name: "STRING",
+        posts: {
+          type: "RECORD",
+          mode: "REPEATED",
+          fields: { views: "STRING", price: "STRING", created: "TIMESTAMP" },
+        },
+      },
       "1",
       "Ada",
-      '[{"views":"9007199254740993","price":"1.20","created":"2024-01-02T03:04:05.123456Z"}]'
+      [{ v: row("9007199254740993", "1.20", "1704164645123456") }]
     )
   );
   const [found] = await extended.author.findMany({
@@ -88,7 +115,7 @@ it("reads exact nested projections and applies extension domains inside the page
     "`my-project`.`sales`.`author`",
     "ROW_NUMBER() OVER (PARTITION BY",
     "SELECT * FROM (",
-    "ARRAY_AGG(JSON_OBJECT(",
+    "ARRAY_AGG(STRUCT(",
     "`deletedAt` IS NULL",
     "ORDER BY",
     "@p0",
@@ -96,7 +123,11 @@ it("reads exact nested projections and applies extension domains inside the page
     expect(text).toContain(sql);
   expect(text).not.toContain("QUALIFY");
   answers.push(
-    answer({ id: "INTEGER", author: "JSON" }, "4", '{"name":"Ada"}')
+    answer(
+      { id: "INTEGER", author: { type: "RECORD", fields: { name: "STRING" } } },
+      "4",
+      row("Ada")
+    )
   );
   expect(
     await db.post.findUnique({
@@ -104,7 +135,7 @@ it("reads exact nested projections and applies extension domains inside the page
       select: { id: true, author: { select: { name: true } } },
     })
   ).toEqual({ id: 4, author: { name: "Ada" } });
-  expect(statements[1]).toContain(")[0]");
+  expect(statements[1]).toContain(")[SAFE_OFFSET(0)]");
 });
 it("reads relation predicates, cursors, counts, existence, groups and aggregates", async () => {
   const { db, statements, answers } = client();
@@ -299,4 +330,202 @@ it("decodes raw microseconds and civil time through the model's DateTime codec",
     pic: new Uint8Array([0, 255]),
   });
   expect(String(found?.cost)).toBe(maximum);
+});
+
+it("compares JSON values and arrays directly at the selected path", async () => {
+  const { db, statements } = client();
+  await db.post.findMany({
+    where: { data: { path: ["items", "0"], equals: { code: 1 } } },
+  });
+  await db.post.findMany({
+    where: { data: { path: ["tags"], array_contains: ["blue"] } },
+  });
+  expect(statements[0]).toContain(
+    "TO_JSON_STRING(((`q0`.`data`)[@p0])[@p1]) = TO_JSON_STRING(PARSE_JSON(@p2))"
+  );
+  expect(statements[1]).toContain("JSON_TYPE((`q0`.`data`)[@p0]) = 'array'");
+  expect(statements[1]).toContain("JSON_QUERY_ARRAY((`q0`.`data`)");
+  for (const statement of statements)
+    expect(statement).not.toContain("JSON_QUERY(");
+});
+
+it("uses UTC civil operands for DATETIME and its list members only", async () => {
+  const { db, statements } = client();
+  const at = new Date("2026-03-04T05:06:07Z");
+  await db.post.findMany({
+    where: { local: { gte: at }, created: { lt: at }, locals: { has: at } },
+  });
+  expect(statements[0]).toContain("`local` >= DATETIME(@p0, 'UTC')");
+  expect(statements[0]).toContain("`created` < @p1");
+  expect(statements[0]).toContain("CAST(DATETIME(@p2, 'UTC') AS STRING)");
+  for (const locals of [
+    { equals: [at] },
+    { hasSome: [at] },
+    { hasEvery: [at] },
+  ]) {
+    await db.post.findMany({ where: { locals } });
+    expect(statements.at(-1)).toContain(
+      "ARRAY(SELECT DATETIME(CAST(x AS TIMESTAMP), 'UTC') FROM UNNEST(@p0)"
+    );
+  }
+});
+
+it("preserves native records through includes and deeper singular relations", async () => {
+  const { db, statements, answers } = client();
+  const fields = {
+    small: "INT64",
+    id: "INT64",
+    cost: "NUMERIC",
+    total: "BIGNUMERIC",
+    raw: "BYTES",
+  };
+  const data = { type: "RECORD", fields };
+  const postFields = {
+    data,
+    details: { ...data, mode: "REPEATED" },
+    bytes: "STRING",
+    place: "JSON",
+    author: { type: "RECORD", fields: { id: "INTEGER" } },
+  };
+  const expected = {
+    small: "1",
+    id: "9007199254740993",
+    cost: "12.30",
+    total: "123456789012345678901234567890.1",
+    raw: "AP8=",
+  };
+  const record = row(...Object.values(expected));
+  const values = [record, [{ v: record }]];
+  const place = { longitude: 1.5, latitude: -2.25 };
+  const posts = { type: "RECORD", mode: "REPEATED", fields: postFields };
+  answers.push(
+    answer({ data, details: postFields.details }, ...values),
+    answer({ id: "INT64", name: "STRING", posts }, "1", "Ada", [
+      { v: row(...values, "00ff", JSON.stringify(place), row("1")) },
+    ]),
+    answer({ posts }, []),
+    answer({ author: postFields.author }, null)
+  );
+  const direct = await db.post.findFirst({
+    select: { data: true, details: true },
+  });
+  expect(direct).toEqual({ data: expected, details: [expected] });
+  const [found] = await db.author.findMany({
+    include: {
+      posts: {
+        select: {
+          data: true,
+          details: true,
+          bytes: true,
+          place: true,
+          author: { select: { id: true } },
+        },
+      },
+    },
+  });
+  expect(found?.posts).toEqual([
+    { ...direct, bytes: new Uint8Array([0, 255]), place, author: { id: 1 } },
+  ]);
+  expect(statements[1]?.match(/ARRAY_AGG\(STRUCT\(/g)).toHaveLength(2);
+  expect(statements[1]).toContain("TO_HEX(");
+  expect(statements[1]).toContain("[SAFE_OFFSET(0)]");
+  expect(statements[1]).toContain(", [])");
+  expect(
+    await db.author.findMany({ select: { posts: { select: { data: true } } } })
+  ).toEqual([{ posts: [] }]);
+  expect(
+    await db.post.findMany({ select: { author: { select: { id: true } } } })
+  ).toEqual([{ author: null }]);
+});
+
+it("guards point coordinates at the root and inside a page before extracting them", async () => {
+  const { db, statements, answers } = client();
+  const gated = db
+    .$extends(
+      permissions({
+        actor: v.object({ userId: v.number() }),
+        models: {
+          author: { read: true },
+          post: {
+            actions: { read: [], full: ["read"] },
+            operations: { read: "read" },
+            read: true,
+            full: { authorId: { actor: "userId" } },
+            fields: { place: { read: "full" } },
+          },
+        },
+      })
+    )
+    .$as({ userId: 1 });
+  await gated.post.findMany({ select: { place: true } });
+  const fields = { place: "JSON", "0viborm_gate:0": "BOOL" };
+  answers.push(
+    answer({ posts: { type: "RECORD", mode: "REPEATED", fields } }, [
+      { v: row('{"longitude":1,"latitude":2}', "true") },
+    ])
+  );
+  expect(
+    await gated.author.findMany({
+      select: { posts: { select: { place: true } } },
+    })
+  ).toEqual([{ posts: [{ place: { longitude: 1, latitude: 2 } }] }]);
+  answers.push(
+    answer({ posts: { type: "RECORD", mode: "REPEATED", fields } }, [
+      { v: row(null, "false") },
+    ])
+  );
+  await expect(
+    gated.author.findMany({ select: { posts: { select: { place: true } } } })
+  ).rejects.toThrow("is not readable on a returned row");
+  for (const statement of statements) {
+    expect(statement).toContain("ST_X(CASE WHEN");
+    expect(statement).toContain("ST_Y(CASE WHEN");
+    expect(statement).toContain(".`place` ELSE NULL END");
+  }
+  expect(statements[1]).toContain("AS `0viborm_gate:0`");
+});
+
+it("refuses a FLOAT64 distinct key before dispatch, including mixed keys", async () => {
+  const { db, statements } = client();
+  await expect(
+    db.post.findMany({ distinct: ["authorId", "rating"], select: { id: true } })
+  ).rejects.toThrow(UnsupportedOperationError);
+  expect(statements).toEqual([]);
+});
+
+it("widens exact sums while floating sums stay on their split path", async () => {
+  const { db, statements, answers } = client();
+  const amount = "100000000000000000000000000000";
+  answers.push(
+    answer(
+      { _sum: "JSON" },
+      JSON.stringify({
+        views: "10000000000000000000",
+        amount,
+        rating: [null, 1e-300],
+      })
+    )
+  );
+  const result = await db.post.aggregate({
+    _sum: { views: true, amount: true, rating: true },
+  });
+  expect(result._sum.views).toBe(10_000_000_000_000_000_000n);
+  expect(String(result._sum.amount)).toBe(amount);
+  expect(result._sum.rating).toBe(1e-300);
+  expect(statements[0]).toContain("SUM(CAST(`q0`.`views` AS BIGNUMERIC))");
+  expect(statements[0]).toContain("SUM(CAST(`q0`.`amount` AS BIGNUMERIC))");
+  expect(statements[0]).toContain("ABS(`q0`.`rating`)");
+  expect(statements[0]).not.toContain("`rating` AS BIGNUMERIC");
+});
+
+it("keeps the scale-37 average above a false half tie", async () => {
+  const { db, statements, answers } = client();
+  // Six 1e-37 values and five zeros round up. AVG would first round to 5e-38.
+  const tiny = `0.${"0".repeat(36)}1`;
+  answers.push(answer({ _avg: "JSON" }, JSON.stringify({ tiny })));
+  const result = await db.post.aggregate({ _avg: { tiny: true } });
+  expect(String(result._avg.tiny)).toBe(tiny);
+  expect(statements[0]).toContain("MOD(SUM(CAST(`q0`.`tiny` AS BIGNUMERIC))");
+  expect(statements[0]).toContain(`BIGNUMERIC '${tiny}'`);
+  expect(statements[0]).not.toContain("AVG(");
 });

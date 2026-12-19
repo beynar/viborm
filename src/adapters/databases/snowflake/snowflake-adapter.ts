@@ -498,6 +498,8 @@ export class SnowflakeAdapter implements DatabaseAdapter {
    * timestamp or a date travels as inside a document.
    */
   relations = {
+    row: jsonObject,
+    emptyArray: this.json.emptyArray,
     rank: (partition: readonly Sql[], order: Sql | undefined): Sql =>
       sql`ROW_NUMBER() OVER (PARTITION BY ${sql.join(partition, ", ")} ORDER BY ${order ?? sql.raw("1")})`,
     qualify: (select: Sql, condition: Sql): Sql =>

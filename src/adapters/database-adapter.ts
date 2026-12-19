@@ -294,8 +294,8 @@ export interface DatabaseAdapter {
      * no temporal type: a `s.dateTime(SQLITE.DATETIME.INTEGER)` column holds
      * epoch milliseconds and a `REAL` one holds a Julian day, so an ISO string
      * bound into either compares against nothing and stores text the typed read
-     * then refuses. The dialects that DO have a temporal type ignore it — their
-     * own native types all name a column that accepts this same spelling.
+     * then refuses. A list member carries the same declaration so adapters
+     * can distinguish native temporal arrays from JSON storage.
      */
     dateTime: (
       iso: string,

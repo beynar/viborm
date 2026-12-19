@@ -1,5 +1,9 @@
 /** GoogleSQL for reads. The driver owns the job and REST representation. */
 import { FeatureNotSupportedError, UnsupportedOperationError } from "@errors";
+import {
+  type NativeTypeDeclaration,
+  nativeTypeFor,
+} from "@schema/scalars/native-types-core";
 import { Sql, sql } from "@sql";
 import { toDecimal } from "@validation/primitives/decimal-codec";
 import { installAdapterInternals } from "../../adapter-internals";
@@ -15,6 +19,7 @@ import {
   installGeoPointSql,
   type TextMatch,
 } from "../../database-adapter";
+import { roundHalfEven, scaleUnitSql } from "../../shared/decimal-arithmetic";
 import {
   createGeoPointCoordinatePredicates,
   geoPolygonJson,
@@ -85,18 +90,47 @@ const matches: Record<TextMatch, (column: Sql, value: Sql) => Sql> = {
 };
 const longitude = (point: Sql) => sql`ST_X(${point})`;
 const latitude = (point: Sql) => sql`ST_Y(${point})`;
+const civil = (native: NativeTypeDeclaration | undefined) =>
+  nativeTypeFor(native, "bigquery")?.type === "DATETIME";
 const TEMPORAL = { date: "DATE", datetime: "TIMESTAMP", time: "TIME" };
+const sum = (column: Sql) => sql`SUM(CAST(${column} AS BIGNUMERIC))`;
+
+// Scaling the sum to an integer coefficient can overflow BIGNUMERIC.
+// Remove the signed remainder first, so division is exact even at scale 38.
+const decimalAvg: DatabaseAdapter["aggregates"]["decimalAvg"] = (
+  column,
+  { scale }
+) => {
+  const unit = sql`BIGNUMERIC '${scaleUnitSql(scale)}'`;
+  const total = sum(column);
+  const count = sql`NULLIF(COUNT(${column}), 0)`;
+  const step = sql`(${count} * ${unit})`;
+  const remainder = sql`MOD(${total}, ${step})`;
+  const truncated = sql`((${total} - ${remainder}) / ${count})`;
+  return roundHalfEven(
+    truncated,
+    remainder,
+    step,
+    sql`MOD(${truncated}, 2 * ${unit})`,
+    unit
+  );
+};
 // GoogleSQL has no array equality operator. Preserve the list operand
 // until comparison so scalar equality keeps its native type and semantics.
 class ListOperand extends Sql {}
-const listValue: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
+const listValue: DatabaseAdapter["arrays"]["value"] = (
+  values,
+  temporal,
+  native
+) => {
   if (!values.length) return new ListOperand(["ARRAY<STRING>[]"], []);
   if (!temporal) return new ListOperand(["", ""], [values]);
+  const converted =
+    temporal === "datetime" && civil(native)
+      ? "DATETIME(CAST(x AS TIMESTAMP), 'UTC')"
+      : `CAST(x AS ${TEMPORAL[temporal]})`;
   return new ListOperand(
-    [
-      `ARRAY(SELECT CAST(x AS ${TEMPORAL[temporal]}) FROM UNNEST(`,
-      ") x WITH OFFSET i ORDER BY i)",
-    ],
+    [`ARRAY(SELECT ${converted} FROM UNNEST(`, ") x WITH OFFSET i ORDER BY i)"],
     [values]
   );
 };
@@ -109,8 +143,8 @@ const exactList = (column: Sql) =>
   sql`IF(${column} IS NULL, NULL, ${stringList(column)})`;
 
 // TO_JSON encodes SQL NULL as JSON null, which IFNULL cannot replace.
-const arrayAgg = (value: Sql, order?: Sql) =>
-  sql`IF(COUNT(*) = 0, JSON_ARRAY(), TO_JSON(ARRAY_AGG(${value}${order ? sql` ORDER BY ${order}` : sql.empty})))`;
+const arrayAgg = (value: Sql) =>
+  sql`IF(COUNT(*) = 0, JSON_ARRAY(), TO_JSON(ARRAY_AGG(${value})))`;
 
 export class BigQueryAdapter implements DatabaseAdapter {
   declare readonly namespace: string;
@@ -156,8 +190,12 @@ export class BigQueryAdapter implements DatabaseAdapter {
     ...createStandardLiterals(),
     true: () => sql.raw("TRUE"),
     false: () => sql.raw("FALSE"),
-    dateTime: (iso) =>
-      iso.length === 10 ? sql`DATE(${iso})` : sql`${new Date(iso)}`,
+    dateTime: (iso, native) =>
+      iso.length === 10
+        ? sql`DATE(${iso})`
+        : civil(native)
+          ? sql`DATETIME(${new Date(iso)}, 'UTC')`
+          : sql`${new Date(iso)}`,
     time: (iso) => sql`CAST(${iso} AS TIME)`,
     decimal: (canonical) => sql`${toDecimal(canonical)}`,
     id: (physical) => sql`${physical}`,
@@ -212,8 +250,9 @@ export class BigQueryAdapter implements DatabaseAdapter {
   };
   aggregates: DatabaseAdapter["aggregates"] = {
     ...createAggregateFunctions("CAST('inf' AS FLOAT64)"),
-    decimalAvg: (column, { scale }) =>
-      sql`ROUND(AVG(CAST(${column} AS BIGNUMERIC)), ${scale}, 'ROUND_HALF_EVEN')`,
+    // Floating sums use numberSum, including in HAVING and ORDER BY.
+    sum,
+    decimalAvg,
     decimalSumOperandPrecision: createDecimalSumOperandPrecision(77),
   };
   json: DatabaseAdapter["json"] = {
@@ -227,7 +266,7 @@ export class BigQueryAdapter implements DatabaseAdapter {
     array: (items) => sql`JSON_ARRAY(${sql.join(items, ", ")})`,
     emptyArray: () => sql.raw("JSON_ARRAY()"),
     agg: arrayAgg,
-    extract: (column, segments) => sql`JSON_QUERY(${path(column, segments)})`,
+    extract: path,
     extractText: (column, segments) =>
       sql`JSON_VALUE(${path(column, segments)})`,
     numberAtPath: (column, segments) =>
@@ -264,8 +303,16 @@ export class BigQueryAdapter implements DatabaseAdapter {
       sql`ROW_NUMBER() OVER (PARTITION BY ${sql.join(partition, ", ")} ORDER BY ${order ?? sql.raw("1")})`,
     qualify: (page: Sql, condition: Sql) =>
       sql`SELECT * FROM (${page}) WHERE ${condition}`,
-    arrayAgg,
-    first: (array: Sql) => sql`(${array})[0]`,
+    // Keep nested schema.fields intact through the REST boundary.
+    row: (members: [string, Sql][]) =>
+      sql`STRUCT(${sql.join(
+        members.map(([name, value]) => this.identifiers.aliased(value, name)),
+        ", "
+      )})`,
+    emptyArray: () => sql.raw("[]"),
+    arrayAgg: (value: Sql, order?: Sql) =>
+      sql`ARRAY_AGG(${value}${order ? sql` ORDER BY ${order}` : sql.empty})`,
+    first: (array: Sql) => sql`(${array})[SAFE_OFFSET(0)]`,
     vectorText: unsupported,
     pointObject: (point: Sql) =>
       sql`IF(${point} IS NULL, NULL, JSON_OBJECT('longitude', ST_X(${point}), 'latitude', ST_Y(${point})))`,

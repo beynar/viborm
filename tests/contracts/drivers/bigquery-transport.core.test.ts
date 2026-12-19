@@ -63,6 +63,7 @@ it("polls and pages the same regional job and reuses the initial schema", async 
     ],
   });
   expect(body.timeoutMs).toBeLessThanOrEqual(10_000);
+  expect(body.jobTimeoutMs).toBe(String(body.timeoutMs));
   expect(calls).toHaveLength(4);
   for (const { url, init } of calls.slice(1)) {
     const parsed = new URL(url);
@@ -164,6 +165,63 @@ it("preserves the caller's abort reason and the job location", async () => {
   await expect(client.run("x", [], abort.signal)).rejects.toBe(reason);
   expect(calls).toHaveLength(3);
 });
+it("retains completed rows with advisory errors on submission and polling", async () => {
+  const errors = [{ reason: "warning", message: "advisory" }];
+  for (const answers of [
+    [{ ...complete, errors }],
+    [
+      { ...pending, errors },
+      { ...complete, errors },
+    ],
+  ]) {
+    const client = transport(async () => Response.json(answers.shift()));
+    expect(await client.run("x", [])).toEqual([{ id: 1n }]);
+  }
+});
+
+it("uses the remaining server deadline without attempting jobs.cancel for read-only credentials", async () => {
+  const authenticator = new BigQueryAuthenticator(
+    undefined,
+    { client_email: "reader@example.com", private_key: "test" },
+    fetch
+  );
+  vi.useFakeTimers();
+  try {
+    vi.spyOn(authenticator, "authorization")
+      .mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return "readonly";
+      })
+      .mockResolvedValue("readonly");
+    const calls: string[] = [];
+    const client = new BigQueryTransport({
+      ...options,
+      endpoint: "https://example.test",
+      authenticator,
+      timeout: 30,
+      fetch: async (url, init) => {
+        calls.push(url);
+        if (url.endsWith("/queries")) {
+          expect(JSON.parse(String(init.body))).toMatchObject({
+            timeoutMs: 25,
+            jobTimeoutMs: "25",
+          });
+          return Response.json(pending);
+        }
+        return new Promise<Response>(() => {
+          /* stalled poll */
+        });
+      },
+    });
+    const result = client.run("x", []).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(31);
+    expect(await result).toMatchObject({ code: VibORMErrorCode.QUERY_TIMEOUT });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toContain("/queries/job%2F1?");
+  } finally {
+    vi.useRealTimers();
+  }
+});
 it("maps REST reasons, including errors returned with HTTP success", async () => {
   const codes = VibORMErrorCode;
   for (const [reason, code] of Object.entries({
@@ -181,6 +239,8 @@ it("maps REST reasons, including errors returned with HTTP success", async () =>
     for (const response of [
       Response.json({ error: { message: "test", errors } }, { status: 400 }),
       Response.json({ errors }),
+      Response.json({ ...complete, error: { message: "test", errors } }),
+      Response.json({ ...complete, status: { errorResult: errors[0] } }),
     ])
       await expect(
         transport(async () => response).run("x", [])
@@ -248,6 +308,7 @@ it("validates options before sending, preserving exact byte limits", async () =>
         const body = JSON.parse(String(init.body));
         expect(body.maximumBytesBilled).toBe(String(maximumBytesBilled));
         expect(body).not.toHaveProperty("timeoutMs");
+        expect(body).not.toHaveProperty("jobTimeoutMs");
         expect(body).not.toHaveProperty("parameterMode");
         return Response.json(complete);
       },

@@ -39,12 +39,12 @@ import {
 import type { Model } from "../model";
 import { mapGet, pushMap, stateOf } from "../record";
 import {
-  NATIVE_DIALECTS,
   type NativeTypeDeclaration,
   nativeTypeFor,
 } from "../scalars/native-types-core";
 import {
   describeIdNativeTypes,
+  ID_DIALECTS,
   idDomainOfState,
   idStorageOf,
 } from "../scalars/string/id-domain";
@@ -349,7 +349,7 @@ function deriveDeclaredIdDomains(
       if (domain === undefined) continue;
       const declaration = scalars[field]?.["~"].nativeType;
       if (declaration === undefined) continue;
-      for (const dialect of NATIVE_DIALECTS) {
+      for (const dialect of ID_DIALECTS) {
         const nativeType = nativeTypeFor(declaration, dialect);
         if (
           nativeType === undefined ||
@@ -382,7 +382,7 @@ function storageDisagreement(
   theirs: NativeTypeDeclaration | undefined
 ): readonly [string, string, string] | undefined {
   if (own === theirs) return;
-  for (const dialect of NATIVE_DIALECTS) {
+  for (const dialect of ID_DIALECTS) {
     const a = idStorageOf(domain, own, dialect);
     const b = idStorageOf(domain, theirs, dialect);
     if (

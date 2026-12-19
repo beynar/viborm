@@ -443,6 +443,7 @@ function nativeTypeMapDocument(map: NativeTypeMap): NativeTypeMap {
     pg?: DialectNativeType<"pg">;
     mysql?: DialectNativeType<"mysql">;
     sqlite?: DialectNativeType<"sqlite">;
+    bigquery?: DialectNativeType<"bigquery">;
   } = {};
   if (map.pg !== undefined) document.pg = { db: "pg", type: map.pg.type };
   if (map.mysql !== undefined) {
@@ -450,6 +451,9 @@ function nativeTypeMapDocument(map: NativeTypeMap): NativeTypeMap {
   }
   if (map.sqlite !== undefined) {
     document.sqlite = { db: "sqlite", type: map.sqlite.type };
+  }
+  if (map.bigquery !== undefined) {
+    document.bigquery = { db: "bigquery", type: map.bigquery.type };
   }
   return document;
 }
