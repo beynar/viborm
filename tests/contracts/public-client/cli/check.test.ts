@@ -417,18 +417,29 @@ describe("viborm check", () => {
       };
     `;
 
-    // External tables are outside the MySQL auto-view cascade check.
+    // External tables — including keyed read-only models related to managed
+    // models — stay in the resolved schema while remaining outside migration
+    // table emission for the MySQL auto-view cascade check.
     project = makeTempProject();
     writeConfigFixture(project, {
       rawConfigSource: mysqlConfig(`
-        const sale = s.model({ id: s.string().id(), paid: s.boolean() }).map("sales");
+        const sale = s.model({
+          id: s.string().id(),
+          paid: s.boolean(),
+          reports: s.toMany(() => report),
+        }).map("sales");
+        const report = s.model({
+          id: s.string().id(),
+          saleId: s.string(),
+          sale: s.toOne(() => sale).fields("saleId").references("id"),
+        }).readOnly();
         const paid = s.view(() => sale, { where: { paid: true }, select: { id: true } }).materialized({ refresh: "auto" });
         const external = s.model({ kind: s.string() }).readOnly();
-        const schema = { sale, paid, external };
+        const schema = { sale, report, paid, external };
       `),
     });
     expect(await run(project.configPath, [])).toContain(
-      "Schema valid (2 models, 1 view)."
+      "Schema valid (3 models, 1 view)."
     );
     expect(JSON.parse(await run(project.configPath, ["--json"]))).toMatchObject(
       {

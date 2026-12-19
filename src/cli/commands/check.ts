@@ -18,7 +18,7 @@ import { mysqlMigrationDriver } from "../../migrations/drivers/mysql";
 import { postgresMigrationDriver } from "../../migrations/drivers/postgres";
 import { sqlite3MigrationDriver } from "../../migrations/drivers/sqlite";
 import type { Dialect } from "../../migrations/drivers/types";
-import { serializeModels } from "../../migrations/serializer";
+import { serializeResolvedModels } from "../../migrations/serializer";
 import {
   auditStorage,
   type StorageColumnAudit,
@@ -29,7 +29,10 @@ import type {
   SchemaValidationIssue,
   ValidationResult,
 } from "../../schema/validation/types";
-import { validateSchema } from "../../schema/validation/validator";
+import {
+  resolveSchemaOrThrow,
+  validateSchema,
+} from "../../schema/validation/validator";
 import { viewFacts } from "../../schema/view/facts";
 import { type LoadedConfig, runCli } from "../utils";
 
@@ -121,10 +124,13 @@ function withViewQueries(
     Object.values(models).some((model) => viewFacts(model)?.refresh === "auto")
   )
     try {
-      const managed = Object.fromEntries(
-        Object.entries(models).filter(([, model]) => !model["~"].state.readOnly)
+      serializeResolvedModels(
+        models,
+        cascades(),
+        resolveSchemaOrThrow(models),
+        undefined,
+        true
       );
-      serializeModels(managed, { migrationDriver: cascades() });
     } catch (cause) {
       const meta = (cause as { meta?: { feature?: string; model?: string } })
         .meta;
