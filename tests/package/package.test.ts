@@ -44,6 +44,10 @@ const scripts = [
     "reads ClickHouse in Node and workerd without compatibility flags",
     "./clickhouse-consumer-smoke.mjs",
   ],
+  [
+    "reads Snowflake in Node and workerd without compatibility flags",
+    "./snowflake-consumer-smoke.mjs",
+  ],
   ["preserves packaged error names", "./error-names-smoke.mjs"],
   ["works without the optional OpenTelemetry peer", "./otel-absent-smoke.mjs"],
   [

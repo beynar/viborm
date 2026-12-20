@@ -3,7 +3,7 @@ title: Database Drivers
 description: Overview of available database drivers for VibORM
 ---
 
-VibORM supports multiple database drivers across four dialects: SurrealQL, PostgreSQL, MySQL, and SQLite.
+VibORM supports multiple database drivers across four read/write dialects (SurrealQL, PostgreSQL, MySQL, and SQLite) plus three read-only analytical drivers (Snowflake, BigQuery, and ClickHouse).
 
 Every PostgreSQL and MySQL driver takes one optional `namespace` — the
 PostgreSQL schema or MySQL database its objects live in. See
@@ -43,6 +43,16 @@ timeouts and recovery are covered in [Production connections](/docs/drivers/prod
 | [d1](/docs/drivers/sqlite/d1) | Cloudflare Workers | Cloudflare D1 in Workers |
 | [durable-object](/docs/drivers/sqlite/durable-object) | Cloudflare Workers | A Durable Object's own SQLite storage |
 
+## Read-Only Analytical Drivers
+
+These drivers use Web `fetch` and Web Crypto with no native SDK, run in Node.js, Bun, Cloudflare Workers, and Durable Objects, refuse writes and migrations before dispatch, and support live schema introspection via `introspectSchema()`.
+
+| Driver | Transport | Best For |
+|--------|-----------|----------|
+| [snowflake](/docs/drivers/snowflake) | Snowflake SQL API v2 (`fetch` + Web Crypto JWT) | Read-only analytical queries with windowed relations |
+| [bigquery](/docs/drivers/bigquery) | BigQuery REST `jobs.query` (`fetch` + Web Crypto JWT) | Read-only analytical queries with non-correlated `LEFT JOIN` relations |
+| [clickhouse](/docs/drivers/clickhouse) | ClickHouse HTTP `JSONCompact` (`fetch` + `FormData`) | High-throughput flat analytical reads and aggregates |
+
 ## Feature Matrix
 
 | Driver | Dynamic Transactions | Batch Mode | Migration Atomicity | Environment |
@@ -59,6 +69,9 @@ timeouts and recovery are covered in [Production connections](/docs/drivers/prod
 | bun-sqlite | ✅ Full | ✅ Full | ✅ Full | Bun |
 | d1 | ❌ Unsupported | ✅ Full | ❌ Effectful V1 commands refused | Workers |
 | durable-object | ✅ Full | ✅ Full | ✅ Full | Durable Objects |
+| snowflake | ❌ Read-only | ❌ Read-only | ❌ Read-only (introspection only) | Node / Bun / Workers / Durable Objects |
+| bigquery | ❌ Read-only | ❌ Read-only | ❌ Read-only (introspection only) | Node / Bun / Workers / Durable Objects |
+| clickhouse | ❌ Read-only | ❌ Read-only | ❌ Read-only (introspection only) | Node / Bun / Workers / Durable Objects |
 
 :::info
 **Dynamic Transactions** use the callback API: `$transaction(async (tx) => { ... })`

@@ -26,6 +26,10 @@ import {
   VibORMErrorCode,
 } from "@errors";
 import { isRecord } from "@validation/value-guards";
+import {
+  cancelResponseBody,
+  isRedirectResponse,
+} from "../shared/http-response";
 import type { SnowflakeAuthenticator } from "./auth";
 import type { SnowflakeBinding, SnowflakeColumn } from "./values";
 
@@ -308,11 +312,12 @@ export class SnowflakeTransport {
    */
   async cancel(handle: string): Promise<void> {
     try {
-      await this.#request(
+      const response = await this.#request(
         `/api/v2/statements/${encodeURIComponent(handle)}/cancel`,
         { method: "POST" },
         AbortSignal.timeout(CANCEL_MS)
       );
+      cancelResponseBody(response);
     } catch {
       // The statement's own timeout ends it anyway.
     }
@@ -382,25 +387,33 @@ export class SnowflakeTransport {
         await pause(attempt);
         continue;
       }
+      if (isRedirectResponse(response)) {
+        const error = new ConnectionError("Snowflake unexpected redirect.", {
+          meta: { driver: "snowflake", status: response.status },
+        });
+        cancelResponseBody(response, error);
+        throw error;
+      }
       const unanswered =
         response.status >= 500 ||
         // A 429 while polling means "still running", not "send again".
         (response.status === 429 && init.method !== "GET");
       if (unanswered && attempt + 1 < attempts) {
-        await response.body?.cancel();
+        cancelResponseBody(response);
         await pause(attempt);
         continue;
       }
       if (response.status >= 500) {
-        await response.body?.cancel();
         // A 5xx can follow the start of the statement (a gateway's 504):
         // its outcome is not known, and a submission's has no handle.
-        throw new ConnectionError(
+        const error = new ConnectionError(
           init.method === "POST"
             ? `Snowflake answered HTTP ${response.status} to ${attempts} sends of the statement: its outcome is not known, and it may have started, with no handle to cancel it by; only Snowflake's limit for it (a timeout sent with it, else STATEMENT_TIMEOUT_IN_SECONDS) bounds it.`
             : `Snowflake answered HTTP ${response.status} to ${attempts} reads of the statement.`,
           { meta: { driver: "snowflake", status: response.status } }
         );
+        cancelResponseBody(response, error);
+        throw error;
       }
       if (response.status === 401 || response.status === 403) {
         const body = await readBody(response);
@@ -448,6 +461,7 @@ export class SnowflakeTransport {
     try {
       return await this.#options.fetch(`${this.#options.baseUrl}${path}`, {
         method: init.method,
+        redirect: "manual",
         headers: {
           Authorization: `Bearer ${token}`,
           "X-Snowflake-Authorization-Token-Type": type,

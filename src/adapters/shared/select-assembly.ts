@@ -148,8 +148,14 @@ export const assembleDistinctOnEmulation = (
   if (order) {
     selectColumns.push(order.keys);
   }
+  const used = new Set(
+    parts.distinctColumnAliases!.map((name) => name.toLowerCase())
+  );
+  let rnAlias = "_rn";
+  for (let suffix = 0; used.has(rnAlias); suffix++) rnAlias = `_rn_${suffix}`;
+  const rn = escapeIdentifier(rnAlias);
   selectColumns.push(
-    sql`ROW_NUMBER() OVER (PARTITION BY ${distinct} ORDER BY ${rowNumberOrder}) AS ${escapeIdentifier("_rn")}`
+    sql`ROW_NUMBER() OVER (PARTITION BY ${distinct} ORDER BY ${rowNumberOrder}) AS ${rn}`
   );
 
   // Inner query with ROW_NUMBER()
@@ -169,7 +175,7 @@ export const assembleDistinctOnEmulation = (
   const outer: Clauses = {
     strings: [""],
     values: [
-      sql`SELECT ${sql.join(aliasColumns, ", ")} FROM (${innerQuery}) AS ${escapeIdentifier("_distinct_subquery")} WHERE ${escapeIdentifier("_rn")} = 1`,
+      sql`SELECT ${sql.join(aliasColumns, ", ")} FROM (${innerQuery}) AS ${escapeIdentifier("_distinct_subquery")} WHERE ${rn} = 1`,
     ],
   };
 

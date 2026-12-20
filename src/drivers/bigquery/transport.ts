@@ -1,6 +1,10 @@
 import { ConnectionError, QueryError, VibORMErrorCode } from "@errors";
 import { isRecord } from "@validation/value-guards";
 import { bigQueryFailure } from "../error-mapping";
+import {
+  cancelResponseBody,
+  isRedirectResponse,
+} from "../shared/http-response";
 import { type BigQueryAuthenticator, nonEmpty, type Send } from "./auth";
 import { encodeParameters, malformed, rowDecoder } from "./values";
 
@@ -17,13 +21,13 @@ interface Options {
 }
 
 async function answer(response: Response) {
-  if (
-    response.type === "opaqueredirect" ||
-    (response.status >= 300 && response.status < 400)
-  )
-    throw new ConnectionError("BigQuery unexpected redirect.", {
+  if (isRedirectResponse(response)) {
+    const error = new ConnectionError("BigQuery unexpected redirect.", {
       meta: { driver: "bigquery", status: response.status },
     });
+    cancelResponseBody(response, error);
+    throw error;
+  }
   const data: unknown = await response.json().catch(() => undefined);
   const failure =
     isRecord(data) && isRecord(data.status) && isRecord(data.status.errorResult)
@@ -226,7 +230,10 @@ export class BigQueryTransport {
             method: "POST",
             redirect: "manual",
             headers: { Authorization: bearer },
-          }).catch(() => undefined);
+          }).then(
+            (response) => cancelResponseBody(response),
+            () => undefined
+          );
         } catch {
           /* A caller's fetch may also throw synchronously. */
         }

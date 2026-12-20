@@ -6,28 +6,20 @@ import {
 } from "@errors";
 import { isRecord } from "@validation/value-guards";
 import { clickHouseFailure } from "../error-mapping";
-import { withSuppressedFailure } from "../shared/suppressed-failure";
+import {
+  cancelResponseBody,
+  isRedirectResponse,
+} from "../shared/http-response";
 import type { ClickHouseDriverOptions } from "./index";
 import { malformed, parameter, rowDecoder } from "./values";
 
 const exception = /Code:\s*(\d+)\.\s*DB::Exception/;
 async function answer<T>(response: Response) {
-  if (
-    response.type === "opaqueredirect" ||
-    (response.status >= 300 && response.status < 400)
-  ) {
+  if (isRedirectResponse(response)) {
     const error = new ConnectionError("ClickHouse unexpected redirect.", {
       meta: { driver: "clickhouse", status: response.status },
     });
-    try {
-      // Start canceling without awaiting so an unread cloned redirect branch
-      // cannot stall rejection or turn the redirect error into a timeout.
-      response.body?.cancel().catch((cancelError) => {
-        withSuppressedFailure(error, cancelError);
-      });
-    } catch (cancelError) {
-      withSuppressedFailure(error, cancelError);
-    }
+    cancelResponseBody(response, error);
     throw error;
   }
   const body = await response.text().catch((cause: Error) => {

@@ -7,9 +7,11 @@
  * nothing at all.
  */
 
+import { readSuppressedFailures } from "@drivers/shared/suppressed-failure";
 import { createClient } from "@drivers/snowflake";
 import {
   ClientInitializationError,
+  ConnectionError,
   FeatureNotSupportedError,
   QueryError,
   UnsupportedOperationError,
@@ -1206,5 +1208,72 @@ describe("Snowflake failures", () => {
       .author.findMany()
       .catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ClientInitializationError);
+  });
+
+  it("refuses redirects with manual redirect mode and cancels bodies without blocking unread clones", async () => {
+    let canceled = false;
+    const streaming = createClient({
+      schema,
+      account: "myorg-acct",
+      token: "t",
+      host: server.host,
+      fetch: async (_input, init) => {
+        expect(init?.redirect).toBe("manual");
+        return new Response(
+          new ReadableStream({
+            cancel() {
+              canceled = true;
+            },
+          }),
+          { status: 302, headers: { Location: "https://other.invalid" } }
+        );
+      },
+    });
+    await expect(streaming.$queryRaw`SELECT 1`).rejects.toThrow(
+      ConnectionError
+    );
+    expect(canceled).toBe(true);
+
+    const clonedSource = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1]));
+          controller.close();
+        },
+      }),
+      { status: 302, headers: { Location: "https://other.invalid" } }
+    );
+    const unreadClone = clonedSource.clone();
+    const cloned = createClient({
+      schema,
+      account: "myorg-acct",
+      token: "t",
+      host: server.host,
+      fetch: async () => clonedSource,
+    });
+    await expect(cloned.$queryRaw`SELECT 1`).rejects.toThrow(ConnectionError);
+    expect(unreadClone.bodyUsed).toBe(false);
+    await unreadClone.body?.cancel();
+
+    const cancelFailure = new Error("cancel failed");
+    const failing = createClient({
+      schema,
+      account: "myorg-acct",
+      token: "t",
+      host: server.host,
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              return Promise.reject(cancelFailure);
+            },
+          }),
+          { status: 302, headers: { Location: "https://other.invalid" } }
+        ),
+    });
+    const rejected = await failing.$queryRaw`SELECT 1`.catch((error) => error);
+    await Promise.resolve();
+    expect(rejected).toBeInstanceOf(ConnectionError);
+    expect(readSuppressedFailures(rejected)).toEqual([cancelFailure]);
   });
 });
