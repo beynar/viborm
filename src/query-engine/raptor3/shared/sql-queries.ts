@@ -3379,7 +3379,7 @@ export class SqlQueries extends Queries {
       do: backward && distinct ? this.#lowerOrder(terms) : undefined,
       dr:
         distinct && terms.length > 0
-          ? this.#distinctOrder(terms, presented)
+          ? this.#distinctOrder(terms, presented, model)
           : undefined,
       l: args.take === undefined ? undefined : this.#val(Math.abs(args.take)),
       f: args.skip === undefined ? undefined : this.#val(args.skip),
@@ -3402,16 +3402,33 @@ export class SqlQueries extends Queries {
   }
   #distinctOrder(
     terms: readonly OrderTerm[],
-    presented: readonly OrderTerm[]
+    presented: readonly OrderTerm[],
+    model?: AnyModel
   ): QueryParts["distinctOrder"] {
+    const taken = new Set<string>();
+    if (model) {
+      for (const field of model["~"].scalarFieldNames) {
+        taken.add(field.toLowerCase());
+        taken.add(this.#cn(model, field).toLowerCase());
+      }
+      for (const relation of objKeys(model["~"].state.relations))
+        taken.add(relation.toLowerCase());
+    }
+    const names = terms.map((_, index) => {
+      let name = `_ord${index}`;
+      for (let suffix = 0; taken.has(name.toLowerCase()); suffix++)
+        name = `_ord${index}_${suffix}`;
+      taken.add(name.toLowerCase());
+      return name;
+    });
     return {
       keys: listed(
-        terms.map((term, index) => this.#named(term.e, `_ord${index}`))
+        terms.map((term, index) => this.#named(term.e, names[index]!))
       ),
       orderBy: this.#lowerOrder(
         presented.map((term, index) => ({
           ...term,
-          e: this.#escaped(`_ord${index}`),
+          e: this.#escaped(names[index]!),
         }))
       )!,
     };

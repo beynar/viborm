@@ -80,4 +80,30 @@ describe("distinct is emulated with one window", () => {
     );
     expect(statement.values).toEqual([1]);
   });
+
+  test("avoids colliding with user columns named _rn or _ord0", () => {
+    const reserved = s.model({
+      id: s.string().id(),
+      grp: s.string(),
+      _rn: s.int(),
+      _ord0: s.int(),
+    });
+    const reservedSchema = { reserved };
+    hydrateSchemaNames(reservedSchema);
+    const engine = new TestQueryEngine(
+      new PlanningDriver("sqlite"),
+      createModelRegistry(reservedSchema, createSchemaRegistry(reservedSchema))
+    );
+    const statement = engine
+      .build(reserved, "findMany", {
+        distinct: ["grp"],
+        orderBy: { id: "asc" },
+        select: { id: true, _rn: true, _ord0: true },
+      })
+      .toStatement("?");
+    expect(statement).toContain('AS "_ord0_0"');
+    expect(statement).toContain('AS "_rn_0"');
+    expect(statement).toContain('WHERE "_rn_0" = 1 ORDER BY "_ord0_0" ASC');
+    expect(statement).toContain('SELECT "id", "_rn", "_ord0" FROM');
+  });
 });

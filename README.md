@@ -1,7 +1,9 @@
 # VibORM
 
-A TypeScript ORM for PostgreSQL, MySQL, SQLite and SurrealDB. Define models in TypeScript;
-query inputs and results are inferred without a code generation step.
+A TypeScript ORM for PostgreSQL, MySQL, SQLite, and SurrealDB, with read-only
+analytical drivers and schema introspection for Snowflake, BigQuery, and
+ClickHouse. Define models in TypeScript; query inputs and results are inferred
+without a code generation step.
 
 V1 requires Node.js 22+ and TypeScript 5.9+. Bun support depends on the selected
 driver. Read the [upgrade guide](docs/content/docs/getting-started/upgrading-to-v1.mdx)
@@ -79,7 +81,9 @@ separate [migration workflow](docs/content/docs/migration/index.mdx).
 
 - Inferred CRUD, filters, relations, aggregates, pagination and nested writes.
 - Immutable scalar declarations and Standard Schema validation.
-- PostgreSQL, MySQL and SQLite adapters with eleven transport drivers.
+- PostgreSQL, MySQL, SQLite and SurrealDB drivers, plus zero-SDK read-only
+  analytical drivers for Snowflake, BigQuery and ClickHouse (Node, Bun,
+  Cloudflare Workers and Durable Objects).
 - Callback transactions where the provider supports them, and atomic array
   transactions on the supported batch transports.
 - Extensions written `extension(name, ...parts)` and applied with

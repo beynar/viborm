@@ -1,7 +1,12 @@
 import { BigQueryDriver } from "@drivers/bigquery";
 import { BigQueryAuthenticator, type Send } from "@drivers/bigquery/auth";
 import { BigQueryTransport } from "@drivers/bigquery/transport";
-import { ClientInitializationError, VibORMErrorCode } from "@errors";
+import { readSuppressedFailures } from "@drivers/shared/suppressed-failure";
+import {
+  ClientInitializationError,
+  ConnectionError,
+  VibORMErrorCode,
+} from "@errors";
 import { expect, it, vi } from "vitest";
 
 const options = {
@@ -254,12 +259,53 @@ it("maps REST reasons, including errors returned with HTTP success", async () =>
   await expect(
     transport(async () => new Response("bad", { status: 502 })).run("x", [])
   ).rejects.toMatchObject({ code: codes.CONNECTION_FAILED });
+  let canceled = false;
   await expect(
     transport(async (_url, init) => {
       expect(init.redirect).toBe("manual");
-      return Response.redirect("https://other.invalid", 302);
+      return new Response(
+        new ReadableStream({
+          cancel() {
+            canceled = true;
+          },
+        }),
+        { status: 302, headers: { Location: "https://other.invalid" } }
+      );
     }).run("x", [])
   ).rejects.toMatchObject({ code: codes.CONNECTION_FAILED });
+  expect(canceled).toBe(true);
+  const clonedRedirect = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.close();
+      },
+    }),
+    { status: 302, headers: { Location: "https://other.invalid" } }
+  );
+  const unreadClone = clonedRedirect.clone();
+  await expect(
+    transport(async () => clonedRedirect).run("x", [])
+  ).rejects.toThrow(ConnectionError);
+  expect(unreadClone.bodyUsed).toBe(false);
+  await unreadClone.body?.cancel();
+  const cancelFailure = new Error("cancel failed");
+  const rejected = await transport(
+    async () =>
+      new Response(
+        new ReadableStream({
+          cancel() {
+            return Promise.reject(cancelFailure);
+          },
+        }),
+        { status: 302, headers: { Location: "https://other.invalid" } }
+      )
+  )
+    .run("x", [])
+    .catch((error) => error);
+  await Promise.resolve();
+  expect(rejected).toBeInstanceOf(ConnectionError);
+  expect(readSuppressedFailures(rejected)).toEqual([cancelFailure]);
 });
 it("rejects malformed or incomplete responses", async () => {
   for (const data of [

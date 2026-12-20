@@ -1,5 +1,6 @@
 import { ClientInitializationError } from "@errors";
 import { isRecord } from "@validation/value-guards";
+import { cancelResponseBody } from "../shared/http-response";
 import { importRsaPrivateKey, signRs256Jwt } from "../shared/webcrypto-jwt";
 
 export interface BigQueryServiceAccount {
@@ -124,9 +125,14 @@ export class BigQueryAuthenticator {
         assertion,
       }).toString(),
     });
-    const data: unknown = response.ok
-      ? await response.json().catch(() => undefined)
-      : undefined;
+    if (!response.ok) {
+      const error = configuration(
+        `BigQuery OAuth exchange failed (HTTP ${response.status}).`
+      );
+      cancelResponseBody(response, error);
+      throw error;
+    }
+    const data: unknown = await response.json().catch(() => undefined);
     if (
       !(isRecord(data) && nonEmpty(data.access_token)) ||
       typeof data.expires_in !== "number" ||

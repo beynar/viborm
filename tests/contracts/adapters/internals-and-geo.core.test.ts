@@ -162,6 +162,16 @@ describe("adapter SELECT assembly", () => {
     expect(sqlite.toStatement()).toContain('SELECT "id", "name" FROM');
     expect(sqlite.toStatement()).toContain('WHERE "_rn" = 1 LIMIT ?');
     expect(sqlite.values).toEqual([5]);
+
+    const colliding = assembleAdapterSelect(new SQLiteAdapter(), {
+      columns: sql.raw`id, _rn, _RN_0`,
+      from: sql.raw`users`,
+      distinct: sql.raw`id`,
+      distinctColumnAliases: ["id", "_rn", "_RN_0"],
+    });
+    expect(colliding.toStatement()).toContain(
+      'AS "_rn_1" FROM users) AS "_distinct_subquery" WHERE "_rn_1" = 1'
+    );
   });
 
   test("empty and absent joins do not add empty SQL", () => {
