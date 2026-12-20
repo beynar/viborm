@@ -164,10 +164,12 @@ const list: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
       [values]
     );
   }
-  return new TextList(
-    ["arrayMap(x -> concat(x, ''), ", ")"],
-    [typeof first === "bigint" ? values.map(String) : values]
-  );
+  if (typeof first === "bigint") {
+    const items = [String(first)];
+    for (let i = 1; i < values.length; i++) items.push(String(values[i]));
+    return new TextList(["arrayMap(x -> concat(x, ''), ", ")"], [items]);
+  }
+  return new TextList(["arrayMap(x -> concat(x, ''), ", ")"], [values]);
 };
 const stringList = (expr: Sql) => sql`arrayMap(x -> concat(x, ''), ${expr})`;
 const floatList = (expr: Sql) => sql`arrayMap(x -> toFloat64(x), ${expr})`;
