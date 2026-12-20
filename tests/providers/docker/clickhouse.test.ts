@@ -343,6 +343,48 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
       expect(await client.floats.count({ where: { f: row!.f } })).toBe(1);
     });
 
+    it("preserves trailing NUL bytes when filtering padded FixedString columns", async () => {
+      await admin(
+        `CREATE TABLE ${database}.padded (code FixedString(4), codes Array(FixedString(4))) ENGINE=Memory`
+      );
+      await admin(`INSERT INTO ${database}.padded VALUES ('x', ['x'])`);
+      const padded = s
+        .model({ code: s.string(), codes: s.string().array() })
+        .readOnly();
+      const client = createClient({ ...options, schema: { padded } });
+      const [row] = await client.padded.findMany();
+      expect(row).toEqual({ code: "x\0\0\0", codes: ["x\0\0\0"] });
+      expect(
+        await client.padded.count({
+          where: { code: { startsWith: row!.code } },
+        })
+      ).toBe(1);
+      expect(
+        await client.padded.count({ where: { code: { endsWith: "x" } } })
+      ).toBe(0);
+      expect(
+        await client.padded.count({ where: { code: { endsWith: "\0" } } })
+      ).toBe(1);
+      expect(
+        await client.padded.count({
+          where: { code: { startsWith: "X\0\0\0", mode: "insensitive" } },
+        })
+      ).toBe(1);
+      expect(
+        await client.padded.count({ where: { codes: { has: row!.code } } })
+      ).toBe(1);
+      expect(
+        await client.padded.count({ where: { codes: { has: "x" } } })
+      ).toBe(0);
+      const { operators } = new ClickHouseAdapter(database);
+      expect(
+        await client.$queryRaw`SELECT count() AS n FROM padded WHERE ${operators.regexpContains(sql.raw("code"), sql`${"^x\\0{3}$"}`)}`
+      ).toEqual([{ n: 1n }]);
+      expect(
+        await client.$queryRaw`SELECT count() AS n FROM padded WHERE ${operators.regexpContains(sql.raw("code"), sql`${"x$"}`)}`
+      ).toEqual([{ n: 0n }]);
+    });
+
     it("rejects out-of-range dates and instants before HTTP can clamp them", async () => {
       await admin(
         `CREATE TABLE ${database}.dates (day Date32, days Array(Date32), instant DateTime64(3,'UTC'), times Array(DateTime64(3,'UTC'))) ENGINE=Memory`

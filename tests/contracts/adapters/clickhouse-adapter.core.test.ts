@@ -60,14 +60,14 @@ it("renders exact literals, UTF-8 predicates, casts and numeric expressions", ()
       o.regexpContains(c, v),
     ].map(render)
   ).toEqual([
-    "positionUTF8(toString(c), toString(v)) > 0",
-    "startsWith(toString(c), toString(v))",
-    "endsWith(toString(c), toString(v))",
-    "startsWith(toString(c), toString(?))",
-    "positionCaseInsensitiveUTF8(toString(c), toString(v)) > 0",
-    "startsWith(lowerUTF8(toString(c)), lowerUTF8(toString(v)))",
-    "endsWith(lowerUTF8(toString(c)), lowerUTF8(toString(v)))",
-    "match(toString(c), toString(v))",
+    "positionUTF8(concat(c, ''), concat(v, '')) > 0",
+    "startsWith(concat(c, ''), concat(v, ''))",
+    "endsWith(concat(c, ''), concat(v, ''))",
+    "startsWith(concat(c, ''), concat(?, ''))",
+    "positionCaseInsensitiveUTF8(concat(c, ''), concat(v, '')) > 0",
+    "startsWith(lowerUTF8(concat(c, '')), lowerUTF8(concat(v, '')))",
+    "endsWith(lowerUTF8(concat(c, '')), lowerUTF8(concat(v, '')))",
+    "match(concat(c, ''), concat(v, ''))",
   ]);
   expect(
     [o.exactTextEq(c, v), o.exactTextIn(c, v), o.lt(c, v), o.gt(c, v)].map(
@@ -131,16 +131,16 @@ it("uses nullable aggregates and an exact coefficient quotient for averages", ()
 });
 it("renders arrays, sets and joins", () => {
   const { arrays: a, setOperations: set } = adapter;
-  const x = "arrayMap(x -> toString(x), c)";
+  const x = "arrayMap(x -> concat(x, ''), c)";
   expect(render(adapter.operators.eq(c, a.value(["1.2"])))).toBe(
-    `${x} = arrayMap(x -> toString(x), ?)`
+    `${x} = arrayMap(x -> concat(x, ''), ?)`
   );
   expect(render(adapter.operators.eq(c, v))).toBe("c = v");
   expect(a.value([1n]).values).toEqual([["1"]]);
   expect(render(adapter.json.array([adapter.json.array([c, v])]))).toBe(
     "toJSONString(tuple(tuple(c, v)))"
   );
-  expect(render(a.has(c, sql`${"x"}`))).toBe(`has(${x}, toString(?))`);
+  expect(render(a.has(c, sql`${"x"}`))).toBe(`has(${x}, concat(?, ''))`);
   expect(render(a.value(["2024-01-01T00:00:00Z"], "datetime"))).toContain(
     "parseDateTime64BestEffort"
   );
@@ -160,7 +160,7 @@ it("renders arrays, sets and joins", () => {
   ).toEqual([
     "[v]",
     "[]",
-    "arrayMap(x -> toString(x), ?)",
+    "arrayMap(x -> concat(x, ''), ?)",
     "arrayMap(x -> toDate32(x), ?)",
     "has(c, v)",
     "hasAll(c, v)",

@@ -60,15 +60,18 @@ function unsupported(): never {
   );
 }
 
+// `concat(x, '')` stringifies UUID and Enum values without stripping trailing
+// NUL bytes from FixedString, matching what JSONCompact reads return.
 const asText = (expr: Sql) => sql`toString(${expr})`;
-const fold = (x: Sql) => sql`lowerUTF8(${asText(x)})`;
+const text = (expr: Sql) => sql`concat(${expr}, '')`;
+const fold = (x: Sql) => sql`lowerUTF8(${text(x)})`;
 const matches = {
   contains: (column: Sql, value: Sql) =>
-    sql`positionUTF8(${asText(column)}, ${asText(value)}) > 0`,
-  startsWith: (column: Sql, value: Sql, text = asText) =>
-    sql`startsWith(${text(column)}, ${text(value)})`,
-  endsWith: (column: Sql, value: Sql, text = asText) =>
-    sql`endsWith(${text(column)}, ${text(value)})`,
+    sql`positionUTF8(${text(column)}, ${text(value)}) > 0`,
+  startsWith: (column: Sql, value: Sql, coerce = text) =>
+    sql`startsWith(${coerce(column)}, ${coerce(value)})`,
+  endsWith: (column: Sql, value: Sql, coerce = text) =>
+    sql`endsWith(${coerce(column)}, ${coerce(value)})`,
 };
 
 // Date32 and DateTime64 silently clamp out-of-range ISO input.
@@ -146,11 +149,11 @@ const list: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
       : sql`arrayMap(x -> parseDateTime64BestEffort(x, 3, 'UTC'), ${values})`;
   }
   return new TextList(
-    ["arrayMap(x -> toString(x), ", ")"],
+    ["arrayMap(x -> concat(x, ''), ", ")"],
     [typeof values[0] === "bigint" ? values.map(String) : values]
   );
 };
-const stringList = (expr: Sql) => sql`arrayMap(x -> toString(x), ${expr})`;
+const stringList = (expr: Sql) => sql`arrayMap(x -> concat(x, ''), ${expr})`;
 const listColumn = (column: Sql, values: Sql) =>
   values instanceof TextList ? stringList(column) : column;
 const cast = createCastExpression({
@@ -210,12 +213,12 @@ export class ClickHouseAdapter implements DatabaseAdapter {
       matches.startsWith(column, sql`${value}`),
     insensitiveText: (kind: TextMatch, column: Sql, value: Sql) =>
       kind === "contains"
-        ? sql`positionCaseInsensitiveUTF8(${asText(column)}, ${asText(value)}) > 0`
+        ? sql`positionCaseInsensitiveUTF8(${text(column)}, ${text(value)}) > 0`
         : matches[kind](column, value, fold),
     exactTextEq: createComparisonOperators().eq,
     exactTextIn: createMembershipOperators().in,
     regexpContains: (column: Sql, pattern: Sql) =>
-      sql`match(${asText(column)}, ${asText(pattern)})`,
+      sql`match(${text(column)}, ${text(pattern)})`,
   };
   expressions: DatabaseAdapter["expressions"] = {
     ...createCommonExpressions(),
@@ -266,7 +269,7 @@ export class ClickHouseAdapter implements DatabaseAdapter {
     enumValue: list,
     has: (column, value) =>
       typeof value.values[0] === "string"
-        ? sql`has(${stringList(column)}, ${asText(value)})`
+        ? sql`has(${stringList(column)}, ${text(value)})`
         : sql`has(${column}, ${value})`,
     hasEvery: (column, values) =>
       sql`hasAll(${listColumn(column, values)}, ${values})`,
