@@ -1,3 +1,4 @@
+import { encodeBigQueryAlias } from "@adapters/databases/bigquery/identifiers";
 import { createClient } from "@drivers/bigquery";
 import {
   FeatureNotSupportedError,
@@ -10,6 +11,7 @@ import { softDelete } from "@src/soft-delete";
 import { v } from "@src/validation";
 import { expect, it } from "vitest";
 
+const INVALID_BQ_ALIAS = /`\$(?:rn|k\d+|o\d+|access)`/;
 const author = s.model({
   id: s.int().id(),
   name: s.string(),
@@ -459,8 +461,9 @@ it("guards point coordinates at the root and inside a page before extracting the
       })
     )
     .$as({ userId: 1 });
+  const encodedGate = encodeBigQueryAlias("0viborm_gate:0");
   await gated.post.findMany({ select: { place: true } });
-  const fields = { place: "JSON", "0viborm_gate:0": "BOOL" };
+  const fields = { place: "JSON", [encodedGate]: "BOOL" };
   answers.push(
     answer({ posts: { type: "RECORD", mode: "REPEATED", fields } }, [
       { v: row('{"longitude":1,"latitude":2}', "true") },
@@ -484,7 +487,292 @@ it("guards point coordinates at the root and inside a page before extracting the
     expect(statement).toContain("ST_Y(CASE WHEN");
     expect(statement).toContain(".`place` ELSE NULL END");
   }
-  expect(statements[1]).toContain("AS `0viborm_gate:0`");
+  expect(statements[1]).toContain(`AS \`${encodedGate}\``);
+  expect(statements[1]).toContain("LEFT JOIN (SELECT ");
+  expect(statements[1]).toContain("GROUP BY ");
+  expect(statements[1]).not.toMatch(INVALID_BQ_ALIAS);
+});
+
+it("encodes $access and uses non-correlated LEFT JOINs for nested relations", async () => {
+  const { db, statements, answers } = client();
+  const encodedAccess = encodeBigQueryAlias("$access");
+  const scoped = db
+    .$extends(
+      permissions({
+        actor: v.object({ userId: v.number() }),
+        models: {
+          author: { read: true },
+          post: {
+            read: true,
+            update: { authorId: { actor: "userId" } },
+          },
+        },
+      })
+    )
+    .$as({ userId: 1 });
+  answers.push(
+    answer(
+      { id: "INT64", [encodedAccess]: "JSON" },
+      "1",
+      '{"read":true,"update":true}'
+    )
+  );
+  expect(
+    await scoped.post.findMany({ select: { id: true, $access: true } })
+  ).toEqual([{ id: 1, $access: { read: true, update: true } }]);
+  expect(statements[0]).toContain(`AS \`${encodedAccess}\``);
+  expect(statements[0]).not.toContain("AS `$access`");
+  answers.push(
+    answer(
+      {
+        id: "INT64",
+        posts: {
+          type: "RECORD",
+          mode: "REPEATED",
+          fields: { id: "INT64", [encodedAccess]: "JSON" },
+        },
+      },
+      "1",
+      [{ v: row("2", '{"read":true,"update":false}') }]
+    )
+  );
+  expect(
+    await scoped.author.findMany({
+      select: {
+        id: true,
+        posts: {
+          orderBy: { id: "desc" },
+          take: 1,
+          select: { id: true, $access: true },
+        },
+      },
+    })
+  ).toEqual([
+    { id: 1, posts: [{ id: 2, $access: { read: true, update: false } }] },
+  ]);
+  expect(statements[1]).toContain("LEFT JOIN (SELECT ");
+  expect(statements[1]).toContain("`__vba_rn`");
+  expect(statements[1]).toContain(`AS \`${encodedAccess}\``);
+  expect(statements[1]).not.toMatch(INVALID_BQ_ALIAS);
+  answers.push(
+    answer(
+      {
+        id: "INT64",
+        [encodedAccess]: "JSON",
+        author: { type: "RECORD", fields: { name: "STRING" } },
+      },
+      "1",
+      '{"read":true,"update":true}',
+      row("Ada")
+    )
+  );
+  expect(
+    await scoped.post.findMany({
+      distinct: ["authorId"],
+      orderBy: [{ author: { name: "asc" } }, { id: "asc" }],
+      select: { id: true, $access: true, author: { select: { name: true } } },
+    })
+  ).toEqual([
+    {
+      id: 1,
+      $access: { read: true, update: true },
+      author: { name: "Ada" },
+    },
+  ]);
+  expect(statements[2]).toContain(
+    `SELECT \`id\`, \`${encodedAccess}\`, \`author\` FROM (`
+  );
+  expect(statements[2]).not.toContain("`$access`");
+});
+
+it("preserves stored STRUCT __vba_* members and avoids case-insensitive and paging alias collisions", async () => {
+  const encodedAccess = encodeBigQueryAlias("$access");
+  const mixedAccess = "__VBA_24616363657373";
+  expect(encodedAccess.toUpperCase()).toBe(mixedAccess);
+  const encodedMixed = encodeBigQueryAlias(mixedAccess);
+  const encodedK0 = encodeBigQueryAlias("__vba_k0");
+  const encodedRn = encodeBigQueryAlias("__vba_rn");
+  const encodedO0 = encodeBigQueryAlias("__vba_o0");
+  const encodedIdAlias = encodeBigQueryAlias("__vba_6964");
+  const owner = s.model({
+    id: s.int().id(),
+    meta: s.json(),
+    items: s.toMany(() => item),
+  });
+  const item = s.model({
+    id: s.int().id(),
+    ownerId: s.int(),
+    __vba_k0: s.string(),
+    __vba_rn: s.string(),
+    __vba_o0: s.string(),
+    __VBA_24616363657373: s.string(),
+    __vba_6964: s.json(),
+    meta: s.json(),
+    owner: s
+      .toOne(() => owner)
+      .fields("ownerId")
+      .references("id"),
+  });
+  const statements: string[] = [];
+  const answers: unknown[] = [];
+  const db = createClient({
+    projectId: "proj",
+    dataset: "ds",
+    token: "tok",
+    schema: { owner, item },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      statements.push(body.query);
+      return Response.json(answers.shift() ?? answer({ id: "INT64" }));
+    },
+  })
+    .$extends(
+      permissions({
+        actor: v.object({ id: v.number() }),
+        models: {
+          owner: { read: true },
+          item: {
+            read: true,
+            update: { ownerId: { actor: "id" } },
+          },
+        },
+      })
+    )
+    .$as({ id: 1 });
+
+  const storedStructFields = {
+    id: "INT64",
+    __vba_6964: "INT64",
+    raw: "BYTES",
+    nested: {
+      type: "RECORD",
+      fields: { id: "STRING", __vba_6964: "STRING" },
+    },
+  };
+  const storedStructRow = row("1", "9007199254740993", "AP8=", row("a", "b"));
+  const expectedStruct = {
+    id: "1",
+    __vba_6964: "9007199254740993",
+    raw: "AP8=",
+    nested: { id: "a", __vba_6964: "b" },
+  };
+  answers.push(
+    answer(
+      {
+        id: "INT64",
+        meta: { type: "RECORD", fields: storedStructFields },
+        items: {
+          type: "RECORD",
+          mode: "REPEATED",
+          fields: {
+            [encodedK0]: "STRING",
+            [encodedRn]: "STRING",
+            [encodedO0]: "STRING",
+            [encodedMixed]: "STRING",
+            [encodedIdAlias]: { type: "RECORD", fields: storedStructFields },
+            meta: { type: "RECORD", fields: storedStructFields },
+            [encodedAccess]: "JSON",
+          },
+        },
+      },
+      "1",
+      storedStructRow,
+      [
+        {
+          v: row(
+            "k0-val",
+            "rn-val",
+            "o0-val",
+            "mixed-val",
+            storedStructRow,
+            storedStructRow,
+            '{"read":true,"update":true}'
+          ),
+        },
+      ]
+    )
+  );
+  const rows = await db.owner.findMany({
+    select: {
+      id: true,
+      meta: true,
+      items: {
+        orderBy: { id: "asc" },
+        take: 1,
+        select: {
+          __vba_k0: true,
+          __vba_rn: true,
+          __vba_o0: true,
+          __VBA_24616363657373: true,
+          __vba_6964: true,
+          meta: true,
+          $access: true,
+        },
+      },
+    },
+  });
+  expect(rows).toEqual([
+    {
+      id: 1,
+      meta: expectedStruct,
+      items: [
+        {
+          __vba_k0: "k0-val",
+          __vba_rn: "rn-val",
+          __vba_o0: "o0-val",
+          [mixedAccess]: "mixed-val",
+          __vba_6964: expectedStruct,
+          meta: expectedStruct,
+          $access: { read: true, update: true },
+        },
+      ],
+    },
+  ]);
+  expect(statements[0]).toContain(`AS \`${encodedK0}\``);
+  expect(statements[0]).toContain(`AS \`${encodedRn}\``);
+  expect(statements[0]).toContain(`AS \`${encodedO0}\``);
+  expect(statements[0]).toContain(`AS \`${encodedMixed}\``);
+  expect(statements[0]).toContain(`AS \`${encodedAccess}\``);
+  expect(statements[0]).toContain("AS `__vba_k0`");
+  expect(statements[0]).toContain("AS `__vba_rn`");
+  answers.push(
+    answer(
+      { id: "INT64", meta: { type: "RECORD", fields: storedStructFields } },
+      "1",
+      storedStructRow
+    ),
+    answer(
+      {
+        id: "INT64",
+        owner: {
+          type: "RECORD",
+          fields: {
+            id: "INT64",
+            meta: { type: "RECORD", fields: storedStructFields },
+            [encodedAccess]: "JSON",
+          },
+        },
+      },
+      "2",
+      row("1", storedStructRow, '{"read":true}')
+    )
+  );
+  expect(await db.owner.findMany({ select: { id: true, meta: true } })).toEqual(
+    [{ id: 1, meta: expectedStruct }]
+  );
+  expect(
+    await db.item.findMany({
+      select: {
+        id: true,
+        owner: { select: { id: true, meta: true, $access: true } },
+      },
+    })
+  ).toEqual([
+    {
+      id: 2,
+      owner: { id: 1, meta: expectedStruct, $access: { read: true } },
+    },
+  ]);
 });
 
 it("refuses a FLOAT64 distinct key before dispatch, including mixed keys", async () => {

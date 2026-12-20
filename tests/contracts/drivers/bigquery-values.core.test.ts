@@ -212,3 +212,42 @@ it("refuses malformed cells, duplicate names and bad nested shapes", () => {
     QueryError
   );
 });
+
+it("preserves literal __vba_* member names in stored STRUCTs recursively in model and raw modes", () => {
+  const fields = [
+    {
+      name: "meta",
+      type: "RECORD",
+      fields: [
+        { name: "id", type: "INT64" },
+        { name: "__vba_6964", type: "INT64" },
+        { name: "raw", type: "BYTES" },
+        {
+          name: "nested",
+          type: "RECORD",
+          fields: [
+            { name: "id", type: "STRING" },
+            { name: "__vba_6964", type: "STRING" },
+          ],
+        },
+      ],
+    },
+  ];
+  const sample = row(row("1", "9007199254740993", "AP8=", row("a", "b")));
+  expect(rowDecoder(fields, "model")(sample)).toEqual({
+    meta: {
+      id: "1",
+      __vba_6964: "9007199254740993",
+      raw: "AP8=",
+      nested: { id: "a", __vba_6964: "b" },
+    },
+  });
+  expect(rowDecoder(fields, "raw")(sample)).toEqual({
+    meta: {
+      id: 1n,
+      __vba_6964: 9007199254740993n,
+      raw: new Uint8Array([0, 255]),
+      nested: { id: "a", __vba_6964: "b" },
+    },
+  });
+});

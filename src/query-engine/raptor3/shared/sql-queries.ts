@@ -626,12 +626,24 @@ export class SqlQueries extends Queries {
         (entry as Input)._relevance !== undefined
     );
   }
+  protected readonly usesProjectionJoins: boolean = false;
+  protected projectAlias(name: string): string {
+    return name;
+  }
+  protected addProjectionJoin(join: Sql): void {
+    this.#laterals!.push(join);
+  }
+  protected collectProjectionJoins<T>(lower: () => T): [T, Sql[]] {
+    return this.#lateralScope(true, lower);
+  }
   #lateralScope<T>(open: boolean, lower: () => T): [T, Sql[]] {
     const outer = this.#laterals;
     const joins: Sql[] = [];
     const { joinsToOneLaterally, relationsPerStatement } = this.#cap;
     this.#laterals =
-      open && joinsToOneLaterally && relationsPerStatement === undefined
+      open &&
+      (this.usesProjectionJoins ||
+        (joinsToOneLaterally && relationsPerStatement === undefined))
         ? joins
         : undefined;
     try {
@@ -1427,9 +1439,10 @@ export class SqlQueries extends Queries {
       this.#lf(model, field),
       column
     );
-    return own && expression === column && physical.name === field
+    const aliasName = this.projectAlias(field);
+    return own && expression === column && physical.name === aliasName
       ? column
-      : this.#named(expression, field);
+      : this.#named(expression, aliasName);
   }
   #spelled(state: ScalarStateOf, leaf: Leaf, column: Sql): Sql {
     if (state.array)
@@ -3966,8 +3979,10 @@ export class SqlQueries extends Queries {
         !(gated && page.j) &&
         !this.#hasCtidRelevanceOrder(args.orderBy);
       this.#readColumns = projected;
-      [projection, laterals] = this.#lateralScope(canWrap, () =>
-        this.lowerProjection(prepared, alias, controls.purpose !== undefined)
+      [projection, laterals] = this.#lateralScope(
+        canWrap || this.usesProjectionJoins,
+        () =>
+          this.lowerProjection(prepared, alias, controls.purpose !== undefined)
       );
     } finally {
       this.#readAlias = outerAlias;
@@ -4049,7 +4064,7 @@ export class SqlQueries extends Queries {
           forUpdate: controls.forUpdate,
           ...distinctParts(
             page,
-            prepared.fields.map((field) => field.name)
+            prepared.fields.map((field) => this.projectAlias(field.name))
           ),
         });
     const rootHorizon = (args.skip ?? 0) + (args.take ?? 20);
@@ -4229,7 +4244,7 @@ export class SqlQueries extends Queries {
       sql: this.#selectSql({
         columns: listed(
           columns(alias).map(([name, expression]) =>
-            this.#named(expression, name)
+            this.#named(expression, this.projectAlias(name))
           )
         ),
         from,
@@ -4398,7 +4413,7 @@ export class SqlQueries extends Queries {
           ? this.#projectedAs(projection.model, field.name, alias, own)
           : this.#named(
               this.#lowerProjectionField(projection, field, alias, visible),
-              field.name
+              this.projectAlias(field.name)
             )
       );
     return columns;
@@ -5362,12 +5377,12 @@ export class SqlQueries extends Queries {
         step === undefined
           ? this.pC(model, field, alias)
           : this.#a.period!.text(key(field)),
-        field
+        this.projectAlias(field)
       );
     });
     for (const [name, expression] of aggCols(alias)) {
       fields[name] = aggShape[name]!;
-      columns.push(this.#named(expression, name));
+      columns.push(this.#named(expression, this.projectAlias(name)));
     }
     return {
       sql: this.#selectSql({

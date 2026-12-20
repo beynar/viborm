@@ -1,6 +1,7 @@
 import { getAdapterInternals } from "@adapters/adapter-internals";
 import type { DatabaseAdapter } from "@adapters/database-adapter";
 import { BigQueryAdapter } from "@adapters/databases/bigquery/bigquery-adapter";
+import { encodeBigQueryAlias } from "@adapters/databases/bigquery/identifiers";
 import { FeatureNotSupportedError, UnsupportedOperationError } from "@errors";
 import type { NativeType } from "@schema/scalars/native-types";
 import { type Sql, sql } from "@sql";
@@ -373,4 +374,33 @@ it("renders windowed relation pages, distinct, set operations and explicit refus
     FeatureNotSupportedError
   );
   expect(() => adapter.vector.l2()).toThrow(UnsupportedOperationError);
+});
+
+const ENCODED_ALIAS = /^__vba_[0-9a-f]+$/;
+it("encodes non-GoogleSQL and prefix-colliding aliases case-insensitively without colliding with internal names", () => {
+  expect(encodeBigQueryAlias("plain_1")).toBe("plain_1");
+  const access = encodeBigQueryAlias("$access");
+  const mixed = encodeBigQueryAlias(access.toUpperCase());
+  const samples = [
+    "$access",
+    "0viborm_gate:0",
+    "__vba_custom",
+    "__vba_k0",
+    "__vba_o0",
+    "__vba_rn",
+    "__VBA_RN",
+    access.toUpperCase(),
+    "é",
+  ];
+  const encoded = samples.map(encodeBigQueryAlias);
+  for (const alias of encoded) expect(alias).toMatch(ENCODED_ALIAS);
+  expect(mixed.toLowerCase()).not.toBe(access.toLowerCase());
+  const lower = new Set([
+    ...encoded.map((alias) => alias.toLowerCase()),
+    "__vba_k0",
+    "__vba_o0",
+    "__vba_rn",
+    "__vba_v",
+  ]);
+  expect(lower.size).toBe(encoded.length + 4);
 });

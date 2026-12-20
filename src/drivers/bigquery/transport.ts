@@ -1,4 +1,4 @@
-import { QueryError, VibORMErrorCode } from "@errors";
+import { ConnectionError, QueryError, VibORMErrorCode } from "@errors";
 import { isRecord } from "@validation/value-guards";
 import { bigQueryFailure } from "../error-mapping";
 import { type BigQueryAuthenticator, nonEmpty, type Send } from "./auth";
@@ -17,6 +17,13 @@ interface Options {
 }
 
 async function answer(response: Response) {
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  )
+    throw new ConnectionError("BigQuery unexpected redirect.", {
+      meta: { driver: "bigquery", status: response.status },
+    });
   const data: unknown = await response.json().catch(() => undefined);
   const failure =
     isRecord(data) && isRecord(data.status) && isRecord(data.status.errorResult)
@@ -131,7 +138,7 @@ export class BigQueryTransport {
         const init = {
           headers,
           signal: controller.signal,
-          redirect: "error",
+          redirect: "manual",
         } satisfies RequestInit;
         let response: Response;
         if (jobId) {
@@ -217,7 +224,7 @@ export class BigQueryTransport {
         try {
           send(`${this.#base}/jobs/${jobId}/cancel${suffix}`, {
             method: "POST",
-            redirect: "error",
+            redirect: "manual",
             headers: { Authorization: bearer },
           }).catch(() => undefined);
         } catch {
