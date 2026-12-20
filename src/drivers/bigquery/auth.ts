@@ -129,10 +129,11 @@ export class BigQueryAuthenticator {
       if (released) return;
       released = true;
       entry.waiters--;
-      if (entry.waiters === 0) {
-        if (this.#pending === entry) this.#pending = undefined;
-        entry.controller.abort(signal.reason);
-      }
+      // Detach immediately so subsequent callers start a fresh exchange even
+      // under overlapping traffic, while keeping the in-flight request alive
+      // until its last concurrent waiter settles or aborts.
+      if (this.#pending === entry) this.#pending = undefined;
+      if (entry.waiters === 0) entry.controller.abort(signal.reason);
     };
     return await new Promise<string>((resolve, reject) => {
       const onAbort = () => {
@@ -216,10 +217,13 @@ export class BigQueryAuthenticator {
       throw configuration(
         `BigQuery OAuth exchange failed (HTTP ${response.status}).`
       );
-    this.#cached = {
-      token: data.access_token,
-      renewAt: (iat + data.expires_in - 60) * 1000,
-    };
+    const renewAt = (iat + data.expires_in - 60) * 1000;
+    if (
+      !this.#cached ||
+      this.#cached.renewAt <= Date.now() ||
+      renewAt > this.#cached.renewAt
+    )
+      this.#cached = { token: data.access_token, renewAt };
     return data.access_token;
   }
 }

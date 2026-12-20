@@ -75,7 +75,9 @@ Reads support filters, relation projections, counts, existence checks,
 aggregates and grouping. A root cursor requires a single key ordered by that
 key alone. Use a separate query for nested cursors, nested distinct,
 ordering by a related row, recursion, polymorphic projections, junction
-payloads or nested aggregates. A root `distinct` cannot use a `FLOAT64` key.
+payloads or nested aggregates. A root `distinct` cannot use a `FLOAT64`, `JSON`
+or `ARRAY` key; `groupBy` supports `FLOAT64` keys but refuses `JSON` and `ARRAY`
+keys.
 
 ## Values
 

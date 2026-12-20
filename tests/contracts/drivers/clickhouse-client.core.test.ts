@@ -102,6 +102,7 @@ it("refuses SQL-guarded array field expressions before HTTP while allowing gated
       tags: s.string().array(),
       f32s: s.number().array(),
       views: s.bigInt(),
+      score: s.number(),
     })
     .readOnly();
   const queries: string[] = [];
@@ -123,7 +124,7 @@ it("refuses SQL-guarded array field expressions before HTTP while allowing gated
     },
     {
       meta: [{ name: "_avg", type: "String" }],
-      data: [["[1.7e18]"]],
+      data: [["[0.5,1.25]"]],
     },
   ];
   const db = createClient({
@@ -153,17 +154,20 @@ it("refuses SQL-guarded array field expressions before HTTP while allowing gated
 
   expect(
     await gated.item.findMany({
-      omit: { ownerId: true, f32s: true, views: true },
+      omit: { ownerId: true, f32s: true, views: true, score: true },
     })
   ).toEqual([{ id: 1, tags: ["a"] }, { id: 2 }]);
   expect(await db.item.findMany({ select: { f32s: true } })).toEqual([
     { f32s: [Math.fround(0.1)] },
   ]);
   expect(queries[1]).not.toContain("arrayMap(x -> concat");
-  expect(await db.item.aggregate({ _avg: { views: true } })).toEqual({
-    _avg: { views: 1.7e18 },
+  expect(
+    await db.item.aggregate({ _avg: { views: true, score: true } })
+  ).toEqual({
+    _avg: { views: 0.5, score: 1.25 },
   });
-  expect(queries[2]).toContain("avgOrNull(toFloat64(");
+  expect(queries[2]).toContain("avgOrNull(toInt256(`q0`.`views`))");
+  expect(queries[2]).toContain("avgOrNull(`q0`.`score`)");
 
   const beforeRefusals = queries.length;
   for (const op of [

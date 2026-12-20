@@ -352,12 +352,12 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
       expect(await client.floats.count({ where: { f: row!.f } })).toBe(1);
     });
 
-    it("computes _avg on Int64 and UInt64 without 64-bit integer wrap", async () => {
+    it("computes _avg on Int64 and UInt64 without 64-bit wrap or cancellation loss", async () => {
       await admin(
-        `CREATE TABLE ${database}.bigavg (grp String, i64 Int64, opt Nullable(Int64), u64 UInt64) ENGINE=Memory`
+        `CREATE TABLE ${database}.bigavg (grp String, i64 Int64, opt Nullable(Int64), u64 UInt64, flt Float64) ENGINE=Memory`
       );
       await admin(
-        `INSERT INTO ${database}.bigavg VALUES ('a', 1700000000000000000, 1700000000000000000, 18446744073709551615), ('a', 1700000000000000000, NULL, 5), ('a', 1700000000000000000, 1700000000000000000, 5), ('a', 1700000000000000000, 1700000000000000000, 0), ('a', 1700000000000000000, 1700000000000000000, 0), ('a', 1700000000000000000, 1700000000000000000, 0)`
+        `INSERT INTO ${database}.bigavg VALUES ('a', 1700000000000000000, 1700000000000000000, 18446744073709551615, 1.5), ('a', 1700000000000000000, NULL, 5, 2.5), ('a', 1700000000000000000, 1700000000000000000, 5, 1.5), ('a', 1700000000000000000, 1700000000000000000, 0, 2.5), ('a', 1700000000000000000, 1700000000000000000, 0, 1.5), ('a', 1700000000000000000, 1700000000000000000, 0, 2.5), ('cancel', 9223372036854775807, 9223372036854775807, 0, 1.0), ('cancel', -9223372036854775806, -9223372036854775806, 0, 3.0)`
       );
       const bigavg = s
         .model({
@@ -365,11 +365,13 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
           i64: s.bigInt(),
           opt: s.bigInt().nullable(),
           u64: s.bigInt(),
+          flt: s.number(),
         })
         .readOnly();
       const client = createClient({ ...options, schema: { bigavg } });
       const agg = await client.bigavg.aggregate({
-        _avg: { i64: true, opt: true, u64: true },
+        where: { grp: "a" },
+        _avg: { i64: true, opt: true, u64: true, flt: true },
       });
       expect(agg._avg.i64).toBe(1.7e18);
       expect(agg._avg.opt).toBe(1.7e18);
@@ -377,24 +379,37 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
         Number(18_446_744_073_709_551_625n) / 6,
         -10
       );
+      expect(agg._avg.flt).toBe(2);
+      const cancelled = await client.bigavg.aggregate({
+        where: { grp: "cancel" },
+        _avg: { i64: true, opt: true, flt: true },
+      });
+      expect(cancelled._avg.i64).toBe(0.5);
+      expect(cancelled._avg.opt).toBe(0.5);
+      expect(cancelled._avg.flt).toBe(2);
       const grouped = await client.bigavg.groupBy({
         by: ["grp"],
         _avg: { i64: true },
-        having: { i64: { _avg: { gt: 1e18 } } },
+        having: { i64: { _avg: { gt: 0 } } },
+        orderBy: { grp: "asc" },
       });
-      expect(grouped).toEqual([{ grp: "a", _avg: { i64: 1.7e18 } }]);
+      expect(grouped).toEqual([
+        { grp: "a", _avg: { i64: 1.7e18 } },
+        { grp: "cancel", _avg: { i64: 0.5 } },
+      ]);
     });
 
-    it("preserves Float32 precision in Array(Float32) alongside exact integer and decimal arrays", async () => {
+    it("preserves Float32 precision in Array(Float32) reads and filters alongside exact integer and decimal arrays", async () => {
       await admin(
-        `CREATE TABLE ${database}.numarr (f32s Array(Float32), i64s Array(Int64), decs Array(Decimal(20,2))) ENGINE=Memory`
+        `CREATE TABLE ${database}.numarr (f32s Array(Float32), u32s Array(UInt32), i64s Array(Int64), decs Array(Decimal(20,2))) ENGINE=Memory`
       );
       await admin(
-        `INSERT INTO ${database}.numarr VALUES ([0.1, 0.2], [9223372036854775807, -9223372036854775808], [123456789012345678.90])`
+        `INSERT INTO ${database}.numarr VALUES ([0.1, 0.2], [1, 2], [9223372036854775807, -9223372036854775808], [123456789012345678.90])`
       );
       const numarr = s
         .model({
           f32s: s.number().array(),
+          u32s: s.int().array(),
           i64s: s.bigInt().array(),
           decs: s.decimal({ precision: 20, scale: 2 }).array(),
         })
@@ -402,8 +417,26 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
       const client = createClient({ ...options, schema: { numarr } });
       const [row] = await client.numarr.findMany();
       expect(row?.f32s).toEqual([Math.fround(0.1), Math.fround(0.2)]);
+      expect(row?.u32s).toEqual([1, 2]);
       expect(row?.i64s).toEqual([9223372036854775807n, -9223372036854775808n]);
       expect(row?.decs.map(String)).toEqual(["123456789012345678.9"]);
+      expect(
+        await client.numarr.count({ where: { f32s: { equals: row!.f32s } } })
+      ).toBe(1);
+      expect(
+        await client.numarr.count({ where: { f32s: { hasEvery: row!.f32s } } })
+      ).toBe(1);
+      expect(
+        await client.numarr.count({
+          where: { f32s: { hasSome: [row!.f32s[0]!] } },
+        })
+      ).toBe(1);
+      expect(
+        await client.numarr.count({ where: { f32s: { has: row!.f32s[0]! } } })
+      ).toBe(1);
+      expect(
+        await client.numarr.count({ where: { u32s: { equals: [-1] } } })
+      ).toBe(0);
     });
 
     it("skips EPHEMERAL columns during introspection while keeping MATERIALIZED and ALIAS columns", async () => {

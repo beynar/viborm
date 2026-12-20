@@ -333,7 +333,7 @@ it("recovers on subsequent queries after a stalled OAuth exchange times out", as
       });
     }
     queryCalls++;
-    expect((init.headers as Record<string, string>).Authorization).toBe(
+    expect(new Headers(init.headers).get("Authorization")).toBe(
       "Bearer recovered-token"
     );
     return Response.json({ ...complete, totalRows: "1" });
@@ -352,16 +352,19 @@ it("recovers on subsequent queries after a stalled OAuth exchange times out", as
     endpoint: "https://example.test",
     authenticator,
     fetch: send,
-    timeout: 40,
+    timeout: 60,
   });
-  await expect(client.run("SELECT 1", [])).rejects.toMatchObject({
-    code: VibORMErrorCode.QUERY_TIMEOUT,
-  });
-  expect(oauthCalls).toBe(1);
-  expect(queryCalls).toBe(0);
-  expect(await client.run("SELECT 1", [])).toEqual([{ id: 1n }]);
+  // Fire overlapping requests every 25ms (no idle gap longer than the 60ms timeout).
+  const launched: Promise<unknown>[] = [];
+  for (let i = 0; i < 6; i++) {
+    launched.push(client.run("SELECT 1", []).catch((error: unknown) => error));
+    if (i < 5) await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const outcomes = await Promise.all(launched);
+  expect(outcomes[0]).toMatchObject({ code: VibORMErrorCode.QUERY_TIMEOUT });
+  expect(outcomes.at(-1)).toEqual([{ id: 1n }]);
   expect(oauthCalls).toBe(2);
-  expect(queryCalls).toBe(1);
+  expect(queryCalls).toBeGreaterThanOrEqual(2);
 });
 
 it("rejects malformed or incomplete responses", async () => {

@@ -84,7 +84,11 @@ relation aggregates and ordering, recursive reads and schema-defined
 
 Integer and decimal sums widen to Decimal256. Decimal averages round once
 at the field's scale, with ties going to the even digit. Raw reads preserve
-exact decimal text and ISO timestamps including fractional seconds.
+exact decimal text and ISO timestamps including fractional seconds. Field-level
+read gates on array columns still mask projected rows, but SQL expressions over
+a gated array field (including `where`, `orderBy`, `distinct`,
+`count({ select })`, and `groupBy` on that model) are refused before HTTP
+because ClickHouse forbids `Nullable(Array(...))`.
 
 ## Introspection
 

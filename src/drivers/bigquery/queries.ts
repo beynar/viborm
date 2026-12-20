@@ -18,6 +18,7 @@ import type { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
 import { physicalField } from "@query-engine/raptor3/shared/storage";
 import type { AnyModel } from "@schema/model";
 import type { Sql } from "@sql";
+import { groupedColumn } from "@validation/model/args/time-step";
 import { isRecord } from "@validation/value-guards";
 import { WindowedRelationQueries } from "../shared/windowed-relation-queries";
 
@@ -26,7 +27,16 @@ type AliasEncoder = (name: string) => string;
 
 const STRUCT_SHAPES = new WeakSet<ProjectionShape>();
 const SCHEMA_COLLISIONS = new WeakMap<object, ReadonlySet<string>>();
-const AGGREGATE_KEYS = ["_all", "_count", "_sum", "_avg", "_min", "_max"];
+const AGGREGATE_KEYS = [
+  "_all",
+  "_count",
+  "_aggregate",
+  "_sum",
+  "_avg",
+  "_min",
+  "_max",
+  "_distance",
+];
 
 function caseCollisionsOf(schema: ConstructorParameters<typeof SqlQueries>[0]) {
   let cached = SCHEMA_COLLISIONS.get(schema);
@@ -113,12 +123,23 @@ function restoreRow(
   return out;
 }
 
-function unsupportedKeyKind(
+// GoogleSQL PARTITION BY (used by distinct emulation) forbids FLOAT64, JSON and
+// ARRAY. GROUP BY allows FLOAT64, forbids JSON, and VibORM orders grouped rows
+// by every grouped key — which GoogleSQL ORDER BY forbids on ARRAY.
+function distinctUnsupportedKind(
   state: ReturnType<typeof physicalField>["state"]
 ): string | undefined {
   if (state.array) return "ARRAY";
   if (state.type === "number") return "FLOAT64";
   if (state.type === "json") return "JSON";
+  return undefined;
+}
+
+function groupByUnsupportedReason(
+  state: ReturnType<typeof physicalField>["state"]
+): string | undefined {
+  if (state.type === "json") return "BigQuery cannot group rows by JSON.";
+  if (state.array) return "BigQuery cannot order grouped rows by ARRAY.";
   return undefined;
 }
 
@@ -141,32 +162,31 @@ export class BigQueryQueries extends WindowedRelationQueries {
     );
   }
 
-  #assertGroupable(
-    model: AnyModel,
-    feature: "distinct" | "groupBy",
-    field: string
-  ): void {
-    const kind = unsupportedKeyKind(
-      physicalField(this.schema, model, field).state
-    );
-    if (kind)
-      throw new UnsupportedOperationError(
-        `BigQuery cannot ${feature === "distinct" ? "partition a distinct read" : "group rows"} by ${kind}.`,
-        { meta: { dialect: "bigquery", feature, field } }
-      );
-  }
-
   override read(
     model: AnyModel,
     operation: ReadOperation,
     args: Arguments
   ): Read {
-    for (const field of args.distinct ?? [])
-      this.#assertGroupable(model, "distinct", field);
+    for (const field of args.distinct ?? []) {
+      const kind = distinctUnsupportedKind(
+        physicalField(this.schema, model, field).state
+      );
+      if (kind)
+        throw new UnsupportedOperationError(
+          `BigQuery cannot partition a distinct read by ${kind}.`,
+          { meta: { dialect: "bigquery", feature: "distinct", field } }
+        );
+    }
     if (operation === "groupBy")
       for (const entry of args.by ?? []) {
-        const field = typeof entry === "string" ? entry : Object.keys(entry)[0];
-        if (field) this.#assertGroupable(model, "groupBy", field);
+        const { field } = groupedColumn(entry);
+        const message = groupByUnsupportedReason(
+          physicalField(this.schema, model, field).state
+        );
+        if (message)
+          throw new UnsupportedOperationError(message, {
+            meta: { dialect: "bigquery", feature: "groupBy", field },
+          });
       }
     return super.read(model, operation, args);
   }

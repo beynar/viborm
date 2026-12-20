@@ -775,8 +775,8 @@ it("preserves stored STRUCT __vba_* members and avoids case-insensitive and pagi
   ]);
 });
 
-it("refuses un-groupable FLOAT64, JSON and ARRAY keys in distinct and groupBy before dispatch", async () => {
-  const { db, statements } = client();
+it("refuses un-partitionable distinct keys and un-groupable or un-orderable groupBy keys while allowing FLOAT64 groupBy", async () => {
+  const { db, statements, answers } = client();
   for (const field of ["rating", "data", "tags"] as const) {
     await expect(
       db.post.findMany({
@@ -784,14 +784,23 @@ it("refuses un-groupable FLOAT64, JSON and ARRAY keys in distinct and groupBy be
         select: { id: true },
       })
     ).rejects.toThrow(UnsupportedOperationError);
+  }
+  for (const field of ["data", "tags"] as const) {
     await expect(
       db.post.groupBy({ by: ["authorId", field], _count: true })
     ).rejects.toThrow(UnsupportedOperationError);
   }
   expect(statements).toEqual([]);
+
+  // GoogleSQL permits GROUP BY and ORDER BY on FLOAT64.
+  answers.push(answer({ rating: "FLOAT64", _count: "INT64" }, "4.5", "2"));
+  expect(await db.post.groupBy({ by: ["rating"], _count: true })).toEqual([
+    { rating: 4.5, _count: 2 },
+  ]);
+  expect(statements[0]).toContain("GROUP BY `q0`.`rating`");
 });
 
-it("encodes case-colliding aliases across flat reads, distinct, groupBy, count and nested includes", async () => {
+it("encodes case-colliding aliases across flat reads, exist, distinct, groupBy, count and nested includes", async () => {
   const parent = s.model({
     id: s.int().id(),
     items: s.toMany(() => item),
@@ -806,11 +815,13 @@ it("encodes case-colliding aliases across flat reads, distinct, groupBy, count a
     b: s.string(),
     B: s.string().map("capital_b"),
     _SUM: s.string().map("sum_label"),
+    _COUNT: s.string().map("count_label"),
   });
   const lowerB = encodeBigQueryAlias("b", true);
   const upperB = encodeBigQueryAlias("B", true);
   const upperSum = encodeBigQueryAlias("_SUM", true);
   const aggSum = encodeBigQueryAlias("_sum", true);
+  const aggCount = encodeBigQueryAlias("_count", true);
   expect(lowerB.toLowerCase()).not.toBe(upperB.toLowerCase());
   expect(upperSum.toLowerCase()).not.toBe(aggSum.toLowerCase());
 
@@ -832,6 +843,8 @@ it("encodes case-colliding aliases across flat reads, distinct, groupBy, count a
       "1",
       [{ v: row("lo", "HI") }]
     ),
+    answer({ [aggCount]: "BOOL" }, "true"),
+    answer({ [aggCount]: "BOOL" }, "false"),
   ];
   const db = createClient({
     ...options,
@@ -863,6 +876,8 @@ it("encodes case-colliding aliases across flat reads, distinct, groupBy, count a
       select: { id: true, items: { select: { b: true, B: true } } },
     })
   ).toEqual([{ id: 1, items: [{ b: "lo", B: "HI" }] }]);
+  expect(await db.item.exist()).toBe(true);
+  expect(await db.parent.exist()).toBe(false);
   for (const sql of [
     statements[0]!,
     statements[1]!,
@@ -874,6 +889,8 @@ it("encodes case-colliding aliases across flat reads, distinct, groupBy, count a
   }
   expect(statements[2]).toContain(`AS \`${upperSum}\``);
   expect(statements[2]).toContain(`AS \`${aggSum}\``);
+  expect(statements[5]).toContain(`AS \`${aggCount}\``);
+  expect(statements[6]).toContain(`AS \`${aggCount}\``);
 });
 
 it("widens exact sums while floating sums stay on their split path", async () => {

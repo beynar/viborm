@@ -154,7 +154,9 @@ it("recovers after a stalled OAuth refresh without aborting concurrent waiters o
     }
   );
 
-  // Two concurrent callers share one exchange; aborting only the first must not abort the second.
+  // Two concurrent callers share one exchange; aborting the first detaches #pending
+  // immediately so a third caller starts a fresh exchange without an idle gap, while
+  // keeping the first exchange alive until its last remaining waiter aborts.
   const first = new AbortController();
   const second = new AbortController();
   const p1 = auth.authorization(first.signal);
@@ -163,14 +165,17 @@ it("recovers after a stalled OAuth refresh without aborting concurrent waiters o
   first.abort(new Error("caller-1-timeout"));
   await expect(p1).rejects.toThrow("caller-1-timeout");
   expect(firstAborted).toBe(false);
+  expect(calls).toBe(1);
+
+  // Overlapping caller arrives while caller-2 is still waiting on the stalled exchange.
+  expect(await auth.authorization()).toBe("fresh-2");
+  expect(calls).toBe(2);
+  expect(firstAborted).toBe(false);
+
+  // Once the last waiter on the stalled exchange aborts, its AbortController fires.
   second.abort(new Error("caller-2-timeout"));
   await expect(p2).rejects.toThrow("caller-2-timeout");
   expect(firstAborted).toBe(true);
-  expect(calls).toBe(1);
-
-  // A subsequent caller starts a fresh exchange immediately and succeeds.
-  expect(await auth.authorization()).toBe("fresh-2");
-  expect(calls).toBe(2);
 
   // Even if the stalled first fetch ignores its abort signal and resolves late,
   // it must not overwrite the newer cached token.

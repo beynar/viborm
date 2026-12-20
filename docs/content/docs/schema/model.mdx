@@ -328,12 +328,13 @@ const events = s
   `updateMany`, `upsert`, `delete`, `deleteMany`) is omitted from the client's
   TypeScript surface and refused at runtime before SQL generation.
 - **No nested writes or `connect`:** A writable model may hold a foreign key
-  referencing a keyed read-only model, but nested relation writes targeting a
-  read-only model — including `connect`, `create`, `update`, and `delete` — are
-  refused. Set the scalar foreign-key field directly when linking rows.
-- **Outside migrations:** Migration commands (`push`, `migrate`, `diff`) refuse
-  schemas that attempt to manage read-only tables, while `viborm check` skips
-  read-only models when validating writable tables.
+  referencing a read-only model that declares a primary key, but nested relation
+  writes targeting a read-only model — including `connect`, `create`, `update`,
+  and `delete` — are refused. Set the scalar foreign-key field directly when
+  linking rows.
+- **Outside migrations:** Migration commands (`push`, `migrate generate`) refuse
+  any schema containing a read-only model; `viborm check` validates read-only
+  models alongside writable models.
 
 ## Index Options
 
