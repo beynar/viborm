@@ -39,6 +39,7 @@ import {
   type ColumnContext,
   type ColumnTranslation,
   translateBigQueryColumn,
+  translateClickHouseColumn,
   translateMysqlColumn,
   translatePostgresColumn,
   translateSnowflakeColumn,
@@ -93,6 +94,7 @@ const TRANSLATORS: Record<
   mysql: translateMysqlColumn,
   snowflake: translateSnowflakeColumn,
   bigquery: translateBigQueryColumn,
+  clickhouse: translateClickHouseColumn,
 };
 
 const BINARY_KEY_TYPES: Record<IntrospectionDialect, string | undefined> = {
@@ -101,6 +103,7 @@ const BINARY_KEY_TYPES: Record<IntrospectionDialect, string | undefined> = {
   mysql: "BINARY(16)",
   snowflake: undefined,
   bigquery: undefined,
+  clickhouse: undefined,
 };
 
 /** `.map()` takes identifiers only, so a name outside them has no spelling. */

@@ -10,6 +10,7 @@
  */
 
 import { readArrayLiteralText } from "../../adapters/databases/postgres/array-literal";
+import { physicalType } from "../../drivers/clickhouse/types";
 import type {
   DecimalFieldDocument,
   EnumFieldDocument,
@@ -865,4 +866,37 @@ export function translateBigQueryColumn(
       return { skip: `no scalar for ${context.column.type}` };
   }
   return finish(draft, context, array, "bigquery", undefined, approximation);
+}
+
+export function translateClickHouseColumn({
+  column,
+}: ColumnContext): ColumnTranslation {
+  const physical = physicalType(column.type);
+  const nullable = physical.type === "nullable";
+  const array = physical.type === "array";
+  const element = nullable || array ? physical.element : physical;
+  if (
+    element.type === "array" ||
+    element.type === "nullable" ||
+    element.type === "unsupported" ||
+    element.type === "nothing" ||
+    element.type === "wide"
+  )
+    return { skip: `no lossless scalar for ${column.type}` };
+  const field: FieldDraft =
+    element.type === "datetime" ? { type: "datetime" } : element;
+  if (array) field.array = true;
+  if (nullable) field.nullable = true;
+  return {
+    field,
+    skippedDefault:
+      column.default === undefined
+        ? undefined
+        : "ClickHouse computes this expression on the server.",
+    approximated:
+      element.type === "datetime" &&
+      (element.precision > 3 || (element.zone && element.zone !== "UTC"))
+        ? "ClickHouse timestamps are read as UTC instants at millisecond precision."
+        : undefined,
+  };
 }

@@ -1,6 +1,6 @@
 ---
 title: From an existing database
-description: "Read a PostgreSQL, MySQL, SQLite, BigQuery or Snowflake database into a JSON schema document, and query it at once"
+description: "Read a PostgreSQL, MySQL, SQLite, BigQuery, ClickHouse or Snowflake database into a JSON schema document, and query it at once"
 icon: database-zap
 ---
 
@@ -202,6 +202,15 @@ to read one dataset. Tables and views become read-only models. Declared keys
 are unenforced and produce an approximation warning. Nested records become
 JSON, with integer and byte members kept as decimal and base64 strings.
 Unsupported columns appear in `skipped`.
+
+## ClickHouse
+
+Pass a [ClickHouseDriver](/docs/drivers/clickhouse#introspection) with an
+HTTP(S) URL. The driver reads the selected database's tables, views and
+materialized views as keyless, read-only models. A ClickHouse primary index
+describes sorted data and permits duplicate keys. Unsupported columns and
+server expressions appear in `skipped`. Review `warnings` for timestamp
+precision and time zone conversions.
 
 ## Snowflake
 

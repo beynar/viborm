@@ -104,6 +104,11 @@
       "import": "./dist/bigquery.mjs",
       "default": "./dist/bigquery.mjs"
     },
+    "./clickhouse": {
+      "types": "./dist/clickhouse.d.mts",
+      "import": "./dist/clickhouse.mjs",
+      "default": "./dist/clickhouse.mjs"
+    },
     "./snowflake": {
       "types": "./dist/snowflake.d.mts",
       "import": "./dist/snowflake.mjs",
@@ -193,6 +198,11 @@
       "types": "./dist/migrations/bigquery.d.mts",
       "import": "./dist/migrations/bigquery.mjs",
       "default": "./dist/migrations/bigquery.mjs"
+    },
+    "./migrations/clickhouse": {
+      "types": "./dist/migrations/clickhouse.d.mts",
+      "import": "./dist/migrations/clickhouse.mjs",
+      "default": "./dist/migrations/clickhouse.mjs"
     },
     "./migrations/snowflake": {
       "types": "./dist/migrations/snowflake.d.mts",
@@ -310,6 +320,7 @@
     "./dist/migrations/mysql/runtime.mjs",
     "./dist/migrations/surrealdb.mjs",
     "./dist/migrations/bigquery.mjs",
+    "./dist/migrations/clickhouse.mjs",
     "./dist/migrations/snowflake.mjs"
   ],
   "scripts": {

@@ -56,6 +56,8 @@ const runtime = {
     surrealdb: "./src/drivers/surrealdb/index.ts",
     // BigQuery, read-only (viborm/bigquery)
     bigquery: "./src/drivers/bigquery/index.ts",
+    // ClickHouse, read-only (viborm/clickhouse)
+    clickhouse: "./src/drivers/clickhouse/index.ts",
     // Snowflake, read-only (viborm/snowflake)
     snowflake: "./src/drivers/snowflake/index.ts",
     planetscale: "./src/drivers/planetscale/index.ts",
@@ -81,6 +83,7 @@ const runtime = {
       "./src/migrations/dialects/postgres-runtime.ts",
     "migrations/surrealdb": "./src/migrations/dialects/surrealql.ts",
     "migrations/bigquery": "./src/migrations/dialects/bigquery.ts",
+    "migrations/clickhouse": "./src/migrations/dialects/clickhouse.ts",
     "migrations/snowflake": "./src/migrations/dialects/snowflake.ts",
     "migrations/sqlite": "./src/migrations/dialects/sqlite.ts",
     "migrations/sqlite/runtime": "./src/migrations/dialects/sqlite-runtime.ts",
@@ -637,10 +640,14 @@ const SERIALIZED_BOUNDARY_FILES = new Set([
   "src/migrations/control.ts",
   "src/query-engine/raptor3/view-body.ts",
   "src/migrations/drivers/bigquery/index.ts",
+  "src/migrations/drivers/clickhouse/index.ts",
   "src/drivers/shared/webcrypto-jwt.ts",
   "src/drivers/bigquery/values.ts",
+  "src/drivers/clickhouse/values.ts",
   "src/drivers/bigquery/index.ts",
+  "src/drivers/clickhouse/index.ts",
   "src/drivers/bigquery/transport.ts",
+  "src/drivers/clickhouse/transport.ts",
   "src/drivers/snowflake/transport.ts",
   "src/drivers/bigquery/auth.ts",
   "src/drivers/snowflake/auth.ts",

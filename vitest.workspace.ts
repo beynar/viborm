@@ -334,6 +334,7 @@ export const projects: TestProjectConfiguration[] = [
   // Every provider project globs its own prefix. Exact paths silently dropped
   // the pieces when the heavy suites were split for the 1280 MB shard heap.
   providerProject("pglite", ["tests/providers/local/pglite*.test.ts"]),
+  providerProject("clickhouse", ["tests/providers/docker/clickhouse*.test.ts"]),
   providerProject("surrealdb", ["tests/providers/docker/surrealdb*.test.ts"]),
   // A real Snowflake account, when SNOWFLAKE_TEST_CREDENTIALS names one.
   providerProject("snowflake", ["tests/providers/snowflake/*.test.ts"]),

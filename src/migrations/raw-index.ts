@@ -43,7 +43,7 @@ export const RAW_INDEX_TEMPLATE_KEY: Readonly<
   sqlite: "sqlite",
   surrealql: "surrealdb",
 } satisfies Record<
-  Exclude<Dialect, "snowflake" | "bigquery">,
+  Exclude<Dialect, "snowflake" | "bigquery" | "clickhouse">,
   keyof RawIndexTemplates
 >;
 

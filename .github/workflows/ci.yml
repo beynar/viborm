@@ -88,7 +88,9 @@ jobs:
         run: pnpm test:coverage:policy
 
       - name: Check CI stage ownership
-        run: node scripts/run-node-safe.mjs 512 60000 scripts/credential-free-ci.test.mjs
+        run: |
+          node scripts/run-node-safe.mjs 512 60000 scripts/credential-free-ci.test.mjs
+          node scripts/run-node-safe.mjs 512 60000 scripts/release-ci.test.mjs
 
       - name: Check changed formatting and lint rules
         run: |
@@ -376,6 +378,52 @@ jobs:
           node scripts/run-vitest-safe.mjs run
           --config vitest.workspace.ts
           --project=provider-pgbouncer
+
+  clickhouse-provider:
+    name: ClickHouse provider
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      clickhouse:
+        # 25.8.33.6 LTS, linux/amd64 and linux/arm64
+        image: clickhouse/clickhouse-server@sha256:0152dd511befe6a2c2ef53e930726179669b08116da78500b37c51c96ff5ee77
+        env:
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+          CLICKHOUSE_PASSWORD: localtest
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "clickhouse-client --password localtest --query 'SELECT 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      CLICKHOUSE_TEST_URL: http://127.0.0.1:8123
+    steps:
+      - name: Check out the exact revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/docs/architecture/raptor3-evidence/
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run ClickHouse contracts
+        run: node scripts/run-vitest-safe.mjs run --config vitest.workspace.ts --project=provider-clickhouse
 
   surrealdb-provider:
     name: SurrealDB provider

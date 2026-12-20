@@ -92,6 +92,7 @@ const DIALECTS: readonly IntrospectionDialect[] = [
   "mysql",
   "snowflake",
   "bigquery",
+  "clickhouse",
 ];
 
 /** Read-only catalogs have no push drift, but their keys are unenforced. */
@@ -171,7 +172,7 @@ async function introspectDriver(
   const introspectionDialect = driver.dialect;
   if (!isIntrospectionDialect(introspectionDialect))
     throw new MigrationError(
-      `introspectSchema does not translate ${introspectionDialect} yet; PostgreSQL, SQLite, MySQL, Snowflake and BigQuery are supported.`,
+      `introspectSchema does not translate ${introspectionDialect} yet; PostgreSQL, SQLite, MySQL, Snowflake, BigQuery and ClickHouse are supported.`,
       VibORMErrorCode.FEATURE_NOT_SUPPORTED,
       { meta: { dialect: introspectionDialect, feature: "introspect-schema" } }
     );
@@ -194,7 +195,9 @@ async function introspectDriver(
           warnings:
             introspectionDialect === "snowflake"
               ? [SNOWFLAKE_KEYS]
-              : [BIGQUERY_KEYS],
+              : introspectionDialect === "bigquery"
+                ? [BIGQUERY_KEYS]
+                : [],
           drifted: new Set<string>(),
         }
       : await verifyDocument(

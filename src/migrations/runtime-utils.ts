@@ -22,7 +22,8 @@ export function normalizeDialect(dialect: string): Dialect {
     dialect === "mysql" ||
     dialect === "surrealql" ||
     dialect === "snowflake" ||
-    dialect === "bigquery"
+    dialect === "bigquery" ||
+    dialect === "clickhouse"
   ) {
     return dialect;
   }

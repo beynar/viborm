@@ -40,6 +40,10 @@ const scripts = [
     "reads BigQuery in Node and workerd without compatibility flags",
     "./bigquery-consumer-smoke.mjs",
   ],
+  [
+    "reads ClickHouse in Node and workerd without compatibility flags",
+    "./clickhouse-consumer-smoke.mjs",
+  ],
   ["preserves packaged error names", "./error-names-smoke.mjs"],
   ["works without the optional OpenTelemetry peer", "./otel-absent-smoke.mjs"],
   [
