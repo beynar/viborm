@@ -1,11 +1,7 @@
 import { quoteBigQuery } from "../../../adapters/databases/bigquery/identifiers";
 import { MigrationError, VibORMErrorCode } from "../../../errors";
-import type { Scalar } from "../../../schema/scalars/base";
-import type { ScalarState } from "../../../schema/scalars/common";
-import { nativeTypeFor } from "../../../schema/scalars/native-types-core";
 import type { ColumnDef, SchemaSnapshot, TableDef } from "../../types";
 import { ReadOnlyMigrationDriver } from "../read-only-base";
-import { defineCapabilities } from "../types";
 
 type ExecuteRaw = <T>(
   sql: string,
@@ -56,17 +52,7 @@ function bigQueryCatalog(driver: CatalogBinding) {
 export class BigQueryMigrationDriver extends ReadOnlyMigrationDriver {
   readonly dialect = "bigquery";
   readonly driverName = "bigquery";
-  readonly capabilities = defineCapabilities({
-    introspectionReadsConstraintNames: false,
-  });
-
-  protected refusal(what: string) {
-    return new MigrationError(
-      `BigQuery cannot ${what} here. VibORM only reads BigQuery.`,
-      VibORMErrorCode.FEATURE_NOT_SUPPORTED,
-      { meta: { dialect: this.dialect, operation: what } }
-    );
-  }
+  protected readonly label = "BigQuery";
 
   generateInventoryTables() {
     return {
@@ -74,24 +60,8 @@ export class BigQueryMigrationDriver extends ReadOnlyMigrationDriver {
       params: [],
     };
   }
-  generateInventoryEnums() {
-    return null;
-  }
   escapeIdentifier(name: string) {
     return quoteBigQuery(name);
-  }
-  getEnumColumnType() {
-    return "STRING";
-  }
-  getDefaultExpression() {
-    return undefined;
-  }
-
-  mapScalarType(scalar: Scalar, state: ScalarState): string {
-    const type =
-      nativeTypeFor(scalar["~"].nativeType, "bigquery")?.type ??
-      scalarType(state);
-    return state.array ? `ARRAY<${type}>` : type;
   }
 
   async introspect(executeRaw: ExecuteRaw): Promise<SchemaSnapshot> {
@@ -174,36 +144,4 @@ export class BigQueryMigrationDriver extends ReadOnlyMigrationDriver {
   }
 }
 
-function scalarType(state: ScalarState) {
-  switch (state.type) {
-    case "int":
-    case "bigint":
-      return "INT64";
-    case "number":
-      return "FLOAT64";
-    case "boolean":
-      return "BOOL";
-    case "decimal": {
-      if (!state.decimal) return "NUMERIC";
-      const { precision, scale } = state.decimal;
-      const name =
-        scale > 9 || precision - scale > 29 ? "BIGNUMERIC" : "NUMERIC";
-      return precision > 76 ? name : `${name}(${precision}, ${scale})`;
-    }
-    case "datetime":
-      return "TIMESTAMP";
-    case "time":
-      return "TIME";
-    case "date":
-      return "DATE";
-    case "blob":
-      return "BYTES";
-    case "point":
-      return "GEOGRAPHY";
-    case "json":
-      return "JSON";
-    default:
-      return "STRING";
-  }
-}
 export const bigqueryMigrationDriver = new BigQueryMigrationDriver();

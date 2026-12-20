@@ -6,9 +6,8 @@
  * `aggregate`, `groupBy` and `$queryRaw` run; every write — `create`,
  * `update`, `delete`, `upsert`, the `Many` forms, nested writes,
  * `$executeRaw` — and every migration command is refused with a
- * `FeatureNotSupportedError` before anything is sent (`read-only.ts` says
- * why). There is no transaction either: the SQL API runs each statement on
- * its own.
+ * `FeatureNotSupportedError` before anything is sent. There is no transaction
+ * either: the SQL API runs each statement on its own.
  *
  * The transport is `fetch` and the signature WebCrypto, so the driver runs in
  * Node, Bun, Cloudflare Workers and Durable Objects without `snowflake-sdk`.
@@ -39,15 +38,16 @@ import {
   defineImmutableDriverFact,
   refuseUnknownDriverConfigKeys,
 } from "../shared/driver-options";
+import {
+  isRawWrite,
+  readOnlyOperationContext,
+  readOnlyTransactionOptionSupport,
+  readOnlyRefusal as refuseReadOnly,
+} from "../shared/read-only";
 import { unsupportedCallbackTransactionError } from "../shared/transactions";
 import type { QueryResult } from "../types";
 import { SnowflakeAuthenticator, type SnowflakeTokenType } from "./auth";
 import { SnowflakeQueries } from "./queries";
-import {
-  isRawWrite,
-  readOnlyRefusal,
-  SnowflakeOperationContext,
-} from "./read-only";
 import {
   SnowflakeApiError,
   type SnowflakeContext,
@@ -309,6 +309,14 @@ function snowflakeFailure(error: unknown): unknown {
   });
 }
 
+const readOnlyRefusal = (operation: string) =>
+  refuseReadOnly(
+    "snowflake",
+    operation,
+    "VibORM only reads Snowflake: it enforces no primary, unique or foreign key, has no savepoint and no RETURNING, so a write's guarantees would not hold there. Write with Snowflake's own tools."
+  );
+const SnowflakeOperationContext = readOnlyOperationContext(readOnlyRefusal);
+
 export class SnowflakeDriver extends Driver<
   SnowflakeTransport,
   SnowflakeTransport
@@ -451,15 +459,9 @@ export class SnowflakeDriver extends Driver<
   }
 
   protected override transactionOptionSupport(): TransactionOptionSupport {
-    return {
-      isolationLevel: "unsupported",
-      isolationLevelReason:
-        "the Snowflake SQL API runs each statement on its own",
-      timeout: false,
-      timeoutReason: "the Snowflake SQL API runs each statement on its own",
-      maxWait: "unsupported",
-      maxWaitReason: "the Snowflake SQL API runs each statement on its own",
-    };
+    return readOnlyTransactionOptionSupport(
+      "the Snowflake SQL API runs each statement on its own"
+    );
   }
 
   protected transaction<T>(): Promise<T> {

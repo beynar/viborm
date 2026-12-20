@@ -24,6 +24,7 @@ import {
   isRawWrite,
   readOnlyOperationContext,
   readOnlyRefusal,
+  readOnlyTransactionOptionSupport,
 } from "../shared/read-only";
 import { unsupportedCallbackTransactionError } from "../shared/transactions";
 import type { QueryResult } from "../types";
@@ -118,16 +119,9 @@ export class ClickHouseDriver extends Driver<
     return { rows, rowCount: rows.length };
   }
   protected override transactionOptionSupport(): TransactionOptionSupport {
-    const reason =
-      "ClickHouse runs each statement as an independent HTTP request";
-    return {
-      isolationLevel: "unsupported",
-      isolationLevelReason: reason,
-      timeout: false,
-      timeoutReason: reason,
-      maxWait: "unsupported",
-      maxWaitReason: reason,
-    };
+    return readOnlyTransactionOptionSupport(
+      "ClickHouse runs each statement as an independent HTTP request"
+    );
   }
   protected transaction<T>(): Promise<T> {
     return Promise.reject(unsupportedCallbackTransactionError(this.driverName));

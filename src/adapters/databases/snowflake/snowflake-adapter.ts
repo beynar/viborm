@@ -30,15 +30,10 @@ import {
 import { GEO_POINT_EARTH_RADIUS_METERS } from "@validation/primitives/geo-area-codec";
 import type { IdRepresentation } from "@validation/primitives/id-codec";
 import { createIdentifierQuoter } from "../../../sql/identifiers";
-import type {
-  ArithmeticTarget,
-  BatchReferenceSqlAdapter,
-  CastType,
-} from "../../adapter-core-types";
+import type { CastType } from "../../adapter-core-types";
 import { installAdapterInternals } from "../../adapter-internals";
 import type { QueryParts } from "../../adapter-query-parts";
 import { passThroughParseResult } from "../../adapter-result-parser";
-import { createNamedConstraintIdentities } from "../../constraint-identity";
 import {
   type DatabaseAdapter,
   type GeoPointSql,
@@ -48,13 +43,12 @@ import {
 import {
   type ExactIntegerArithmetic,
   logicalDecimalAverage,
-  logicalDecimalDivide,
-  logicalDecimalMultiply,
 } from "../../shared/decimal-arithmetic";
 import {
   createGeoPointCoordinatePredicates,
   geoPolygonJson,
 } from "../../shared/geo-point";
+import { createReadOnlyWriteParts } from "../../shared/read-only";
 import {
   assembleDistinctOnEmulation,
   assembleSelectQuery,
@@ -69,12 +63,9 @@ import {
   createDirectionOrderBy,
   createExistenceOperators,
   createIdentifiers,
-  createInsertStatement,
-  createLateralJoins,
   createLogicalOperators,
-  createMutationCommands,
+  createNativeNullsOrderBy,
   createNullOperators,
-  createNumericSetOperations,
   createRangeOperators,
   createRawSql,
   createRelationFilters,
@@ -185,12 +176,21 @@ function noRecursion(): never {
   );
 }
 
-/** A statement Snowflake has no spelling for, asked only of a write. */
-function noSpelling(statement: string): never {
+/** A write spelling: VibORM only reads Snowflake. */
+function write(): never {
   throw new FeatureNotSupportedError(
     "snowflake",
-    statement,
-    "VibORM only reads Snowflake, which has no such statement here."
+    "write",
+    "VibORM only reads Snowflake."
+  );
+}
+const readOnly = createReadOnlyWriteParts(write);
+
+/** Snowflake refuses most correlated inline views; nothing reads through one. */
+function noLateral(): never {
+  throw new UnsupportedOperationError(
+    "Snowflake reads do not support lateral joins.",
+    { meta: { dialect: "snowflake", feature: "lateral" } }
   );
 }
 
@@ -285,10 +285,8 @@ export class SnowflakeAdapter implements DatabaseAdapter {
     // A GeoPoint is a GEOGRAPHY point: WGS 84, VibORM's own EPSG:4326.
     installGeoPointSql(this, createSnowflakeGeoPointSql(this.operators));
     installAdapterInternals(this, {
-      batchRefs: SNOWFLAKE_BATCH_REFS,
-      constraints: createNamedConstraintIdentities(
-        (tableName) => `${tableName}_pkey`
-      ),
+      batchRefs: readOnly.batchRefs,
+      constraints: readOnly.constraints,
       select: this.#select,
     });
   }
@@ -451,7 +449,7 @@ export class SnowflakeAdapter implements DatabaseAdapter {
     value: parsedJson,
   };
 
-  arrays = {
+  arrays: DatabaseAdapter["arrays"] = {
     literal: (items: Sql[]): Sql =>
       sql`ARRAY_CONSTRUCT(${sql.join(items.map(jsonMember), ", ")})`,
     value: (values: unknown[]): Sql => sql`${parsedJson(values)}::ARRAY`,
@@ -473,22 +471,13 @@ export class SnowflakeAdapter implements DatabaseAdapter {
       sql`TRANSFORM(${column}, member VARIANT -> TO_VARCHAR(member))`,
     length: (column: Sql): Sql => sql`ARRAY_SIZE(${column})`,
     get: (column: Sql, index: Sql): Sql => sql`GET(${column}, ${index})`,
-    push: (column: Sql, value: Sql): Sql =>
-      sql`ARRAY_APPEND(${column}, ${value})`,
-    set: (column: Sql, index: Sql, value: Sql): Sql =>
-      sql`ARRAY_CAT(ARRAY_APPEND(ARRAY_SLICE(${column}, 0, ${index}), ${value}), ARRAY_SLICE(${column}, ${index} + 1, ARRAY_SIZE(${column})))`,
+    push: write,
+    set: write,
   };
 
   orderBy = {
     ...createDirectionOrderBy(),
-    nullsFirst: (column: Sql, direction: "asc" | "desc"): Sql =>
-      direction === "desc"
-        ? sql`${column} DESC NULLS FIRST`
-        : sql`${column} ASC NULLS FIRST`,
-    nullsLast: (column: Sql, direction: "asc" | "desc"): Sql =>
-      direction === "desc"
-        ? sql`${column} DESC NULLS LAST`
-        : sql`${column} ASC NULLS LAST`,
+    ...createNativeNullsOrderBy(),
   };
 
   /**
@@ -540,23 +529,7 @@ export class SnowflakeAdapter implements DatabaseAdapter {
 
   clauses = createStandardClauses();
 
-  set = {
-    ...createNumericSetOperations(),
-    multiply: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-      target?.decimal
-        ? logicalDecimalMultiply(SNOWFLAKE_INTEGERS, column, by, target.decimal)
-        : sql`${column} = ${column} * ${by}`,
-    divide: (column: Sql, by: Sql, target?: ArithmeticTarget): Sql =>
-      target?.decimal
-        ? logicalDecimalDivide(SNOWFLAKE_INTEGERS, column, by, target.decimal)
-        : target?.integer
-          ? sql`${column} = ${SNOWFLAKE_INTEGERS.quotient(column, by)}`
-          : sql`${column} = ${column} / ${by}`,
-    push: (column: Sql, values: Sql): Sql =>
-      sql`${column} = ARRAY_CAT(COALESCE(${column}, ARRAY_CONSTRUCT()), ${values})`,
-    unshift: (column: Sql, values: Sql): Sql =>
-      sql`${column} = ARRAY_CAT(${values}, COALESCE(${column}, ARRAY_CONSTRUCT()))`,
-  };
+  set = readOnly.set;
 
   filters = createRelationFilters();
 
@@ -585,27 +558,9 @@ export class SnowflakeAdapter implements DatabaseAdapter {
     recursive: noRecursion,
   };
 
-  mutations = {
-    // Snowflake enforces no unique key, so there is no duplicate to skip.
-    skipDuplicatesStrategy: "recoverableUniqueError" as const,
-    insert: createInsertStatement(quoteIdent),
-    insertDefault: (table: Sql): Sql =>
-      sql`INSERT INTO ${table} SELECT NULL WHERE FALSE`,
-    ...createMutationCommands(),
-    returning: (): Sql => noSpelling("RETURNING"),
-    onConflict: (): Sql => noSpelling("ON CONFLICT"),
-    onConflictUpdate: (): Sql => noSpelling("ON CONFLICT"),
-    insertAbsent: (): Sql[] => noSpelling("ON CONFLICT"),
-    skipDuplicates: (): { prefix: Sql; suffix: Sql } =>
-      noSpelling("ON CONFLICT"),
-  };
+  mutations = readOnly.mutations;
 
-  assertions = {
-    exists: (query: Sql): Sql =>
-      sql`SELECT 1 / IFF(EXISTS (${query}), 1, 0) AS "__viborm_assert__"`,
-    notExists: (query: Sql): Sql =>
-      sql`SELECT 1 / IFF(NOT EXISTS (${query}), 1, 0) AS "__viborm_assert__"`,
-  };
+  assertions = readOnly.assertions;
 
   capabilities: DatabaseAdapter["capabilities"] = {
     namesQualifiedColumns: true,
@@ -617,18 +572,19 @@ export class SnowflakeAdapter implements DatabaseAdapter {
     supportsVector: true,
     supportsUpsertWhere: false,
     supportsTargetedUpsert: false,
-    supportsMutationTargetInSubquery: true,
+    supportsMutationTargetInSubquery: false,
     supportsMutationRowLimit: false,
     supportsRowLocks: false,
   };
 
-  lastInsertId = (): Sql => noSpelling("LAST_INSERT_ID");
+  lastInsertId = readOnly.lastInsertId;
 
-  joins = {
+  joins: DatabaseAdapter["joins"] = {
     ...createCoreJoins(),
     full: (table: Sql, condition: Sql): Sql =>
       sql`FULL OUTER JOIN ${table} ON ${condition}`,
-    ...createLateralJoins(quoteIdent),
+    lateral: noLateral,
+    lateralLeft: noLateral,
   };
 
   setOperations = createSetOperations();
@@ -679,12 +635,4 @@ const CAST_TYPES: Readonly<Record<CastType, string>> = {
   boolean: "BOOLEAN",
   numeric: "NUMBER(38,10)",
   float: "DOUBLE",
-};
-
-/** Snowflake keeps no batch scratch: VibORM writes nothing there. */
-const SNOWFLAKE_BATCH_REFS: BatchReferenceSqlAdapter = {
-  setup: () => noSpelling("batch references"),
-  cleanup: () => noSpelling("batch references"),
-  store: () => noSpelling("batch references"),
-  read: () => noSpelling("batch references"),
 };

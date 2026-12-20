@@ -30,81 +30,69 @@ function escaped(value: string) {
 // ClickHouse's decimal text parser can shift bound Float64 parameters by 1 ULP
 // (and underflow subnormals like Number.MIN_VALUE to 0). Send IEEE-754 bit
 // patterns as Int64 and reconstruct them with reinterpretAsFloat64.
-const FLOAT_BITS = new DataView(new ArrayBuffer(8));
 function float64Bits(value: number): string {
-  FLOAT_BITS.setFloat64(0, value, true);
-  return String(FLOAT_BITS.getBigInt64(0, true));
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, value, true);
+  return String(view.getBigInt64(0, true));
 }
-function scalar(
-  value: unknown,
-  exactFloatBits = false
-): { type: string; text: string; floatBits?: string } {
+function scalarType(value: unknown): {
+  type: string;
+  number?: true;
+  decimal?: string;
+} {
   switch (typeof value) {
     case "string":
-      return { type: "String", text: escaped(value) };
+      return { type: "String" };
     case "boolean":
-      return { type: "Bool", text: String(value) };
-    case "number": {
+      return { type: "Bool" };
+    case "number":
       if (!Number.isFinite(value))
         invalid("ClickHouse requires a finite number.");
-      const bits = float64Bits(value);
-      return Number.isSafeInteger(value)
-        ? { type: "Int64", text: String(value), floatBits: bits }
-        : {
-            type: "Float64",
-            text: exactFloatBits ? bits : String(value),
-            floatBits: bits,
-          };
-    }
+      return {
+        type: Number.isSafeInteger(value) ? "Int64" : "Float64",
+        number: true,
+      };
     case "bigint":
-      if (BigInt.asIntN(64, value) === value)
-        return { type: "Int64", text: String(value) };
-      if (BigInt.asUintN(64, value) === value)
-        return { type: "UInt64", text: String(value) };
+      if (BigInt.asIntN(64, value) === value) return { type: "Int64" };
+      if (BigInt.asUintN(64, value) === value) return { type: "UInt64" };
       return invalid("ClickHouse integer outside Int64/UInt64.");
     default:
       break;
   }
-  if (value instanceof Date && Number.isFinite(value.getTime()))
-    return {
-      type: "DateTime64(3, 'UTC')",
-      text: clickHouseDate(value.toISOString()).slice(0, -1).replace("T", " "),
-    };
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    clickHouseDate(value.toISOString());
+    return { type: "DateTime64(3, 'UTC')" };
+  }
   const decimal = canonicalDecimalText(value);
   if (decimal !== undefined) {
     const [whole, fraction = ""] = decimal.replace("-", "").split(".");
     const digits = whole === "0" ? 0 : whole!.length;
     const precision = Math.max(1, digits + fraction.length);
     if (precision > 76) invalid("ClickHouse decimal exceeds 76 digits.");
-    return { type: `Decimal(${precision}, ${fraction.length})`, text: decimal };
+    return { type: `Decimal(${precision}, ${fraction.length})`, decimal };
   }
   return invalid(
     "ClickHouse cannot infer this parameter. Write typed NULLs and empty arrays directly in SQL."
   );
 }
-
-export function parameter(
-  value: unknown,
-  exactFloatBits = false
-): { type: string; text: string } {
-  if (!Array.isArray(value)) {
-    const { type, text } = scalar(value, exactFloatBits);
-    return { type, text };
-  }
+function arrayElementType(value: readonly unknown[]): string {
   if (!value.length) invalid("ClickHouse requires a typed empty array in SQL.");
   let type: string | undefined;
   let maxWhole = 0;
   let maxScale = 0;
-  const members = Array.from(value, (x: unknown) => {
-    const member = scalar(x, exactFloatBits);
-    if (member.type.startsWith("Decimal(")) {
+  let allNumbers = true;
+  // biome-ignore lint/style/useForOf: index access ignores shadowed [Symbol.iterator] on caller arrays.
+  for (let i = 0; i < value.length; i++) {
+    const member = scalarType(value[i]);
+    if (!member.number) allNumbers = false;
+    if (member.decimal !== undefined) {
       if (type && type !== "Decimal")
         invalid("ClickHouse requires a homogeneous array.");
       type = "Decimal";
-      const [whole, fraction = ""] = member.text.replace("-", "").split(".");
+      const [whole, fraction = ""] = member.decimal.replace("-", "").split(".");
       maxWhole = Math.max(maxWhole, whole === "0" ? 0 : whole!.length);
       maxScale = Math.max(maxScale, fraction.length);
-      return member;
+      continue;
     }
     if (type === "Decimal") invalid("ClickHouse requires a homogeneous array.");
     if (!type) type = member.type;
@@ -122,30 +110,59 @@ export function parameter(
       if (!pair) invalid("ClickHouse requires a homogeneous array.");
       type = pair;
     }
-    return member;
-  });
+  }
   // Keep mixed JS numbers (Int64 + Float64) distinct from mixed bigint + number.
-  if (
-    type === "Float64" &&
-    members.some((member) => member.floatBits === undefined)
-  )
+  if (type === "Float64" && !allNumbers)
     invalid("ClickHouse requires a homogeneous array.");
   if (type === "Decimal") {
     const precision = Math.max(1, maxWhole + maxScale);
     if (precision > 76) invalid("ClickHouse decimal exceeds 76 digits.");
-    type = `Decimal(${precision}, ${maxScale})`;
+    return `Decimal(${precision}, ${maxScale})`;
   }
-  const quoted = type === "String" || type!.startsWith("DateTime");
-  const items =
-    type === "Float64" && exactFloatBits
-      ? members.map((member) => member.floatBits!)
-      : members.map((member) =>
-          quoted ? `'${member.text.replaceAll("'", "\\'")}'` : member.text
-        );
-  return { type: `Array(${type})`, text: `[${items.join(",")}]` };
+  return type!;
+}
+function formatScalar(
+  value: unknown,
+  elementType: string,
+  exactFloatBits: boolean,
+  decimal?: string
+): string {
+  if (typeof value === "string") return escaped(value);
+  if (typeof value === "number")
+    return elementType === "Float64" && exactFloatBits
+      ? float64Bits(value)
+      : String(value);
+  if (value instanceof Date)
+    return value.toISOString().slice(0, -1).replace("T", " ");
+  return decimal ?? canonicalDecimalText(value) ?? String(value);
+}
+
+export function parameter(
+  value: unknown,
+  exactFloatBits = false
+): { type: string; text: string } {
+  if (!Array.isArray(value)) {
+    const { type, decimal } = scalarType(value);
+    return { type, text: formatScalar(value, type, exactFloatBits, decimal) };
+  }
+  const elements: unknown[] = new Array(value.length);
+  for (let i = 0; i < value.length; i++) elements[i] = value[i];
+  const element = arrayElementType(elements);
+  const quoted = element === "String" || element.startsWith("DateTime");
+  const items: string[] = [];
+  for (const item of elements) {
+    const formatted = formatScalar(item, element, exactFloatBits);
+    items.push(quoted ? `'${formatted.replaceAll("'", "\\'")}'` : formatted);
+  }
+  return { type: `Array(${element})`, text: `[${items.join(",")}]` };
+}
+export function parameterText(value: unknown, exactFloatBits = false): string {
+  return parameter(value, exactFloatBits).text;
 }
 export function parameterSql(name: string, value: unknown): string {
-  const { type } = parameter(value);
+  const type = Array.isArray(value)
+    ? `Array(${arrayElementType(value)})`
+    : scalarType(value).type;
   if (type === "Float64") return `reinterpretAsFloat64({${name}:Int64})`;
   if (type === "Array(Float64)")
     return `arrayMap(x -> reinterpretAsFloat64(x), {${name}:Array(Int64)})`;

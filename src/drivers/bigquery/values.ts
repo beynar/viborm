@@ -70,12 +70,25 @@ export function encodeParameters(values: readonly unknown[]) {
     }
     let type: string | undefined;
     // A JS number list can include whole and fractional elements. Never
-    // promote a bigint into a floating-point array.
-    const floats =
-      input.every((item) => item === null || typeof item === "number") &&
-      input.some((item) => item !== null && !Number.isSafeInteger(item));
-    const arrayValues = Array.from(input, (item: unknown) => {
-      if (item === null) return { value: null };
+    // promote a bigint into a floating-point array. Read each slot once by
+    // index so shadowed array methods or getters cannot alter encoding.
+    const elements: unknown[] = new Array(input.length);
+    let allNumberOrNull = true;
+    let hasFloat = false;
+    for (let i = 0; i < input.length; i++) {
+      const item: unknown = input[i];
+      elements[i] = item;
+      if (item === null) continue;
+      if (typeof item !== "number") allNumberOrNull = false;
+      else if (!Number.isSafeInteger(item)) hasFloat = true;
+    }
+    const floats = allNumberOrNull && hasFloat;
+    const arrayValues: { value: string | null }[] = [];
+    for (const item of elements) {
+      if (item === null) {
+        arrayValues.push({ value: null });
+        continue;
+      }
       const member = scalar(item);
       const next = floats ? "FLOAT64" : member.type;
       if (
@@ -88,8 +101,8 @@ export function encodeParameters(values: readonly unknown[]) {
           invalid("BigQuery requires a homogeneous parameter array.");
         type = next;
       }
-      return { value: member.value };
-    });
+      arrayValues.push({ value: member.value });
+    }
     if (!type)
       invalid(
         "BigQuery cannot infer an empty or all-null array type. Write ARRAY<T>[] directly in SQL."

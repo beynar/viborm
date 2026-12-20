@@ -72,9 +72,9 @@ const quote = createIdentifierQuoter('"');
 function storageColumns(models: Record<string, AnyModel>): StorageColumn[] {
   const columns: StorageColumn[] = [];
   for (const [name, model] of Object.entries(models)) {
-    // A view stores nothing: what its columns read is its source's, audited
-    // there, and an aggregated view's totals are computed when it is read.
-    if (viewFacts(model)) continue;
+    // Views and read-only models are not managed by SQLite storage checks or
+    // canonicalization rewrites.
+    if (viewFacts(model) || model["~"].state.readOnly) continue;
     const state: ModelState = model["~"].state;
     const table = model["~"].names.sql ?? state.tableName ?? name;
     for (const [field, scalar] of Object.entries(state.scalars)) {

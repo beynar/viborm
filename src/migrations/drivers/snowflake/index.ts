@@ -19,8 +19,6 @@
  */
 
 import { MigrationError, VibORMErrorCode } from "../../../errors";
-import type { Scalar } from "../../../schema/scalars/base";
-import type { ScalarState } from "../../../schema/scalars/common";
 import {
   createIdentifierQuoter,
   renderQualifiedIdentifier,
@@ -34,7 +32,6 @@ import type {
   TableDef,
 } from "../../types";
 import { ReadOnlyMigrationDriver } from "../read-only-base";
-import { defineCapabilities, type MigrationCapabilities } from "../types";
 
 type ExecuteRaw = <T>(
   sql: string,
@@ -79,14 +76,6 @@ const quote = createIdentifierQuoter('"');
 const READABLE = "TABLE_TYPE IN ('BASE TABLE', 'VIEW', 'MATERIALIZED VIEW')";
 
 const GENERATED_DEFAULT = /\.NEXTVAL$|^IDENTITY|^AUTOINCREMENT/i;
-
-function refusal(what: string): MigrationError {
-  return new MigrationError(
-    `Snowflake cannot ${what} here: VibORM only reads a Snowflake warehouse.`,
-    VibORMErrorCode.FEATURE_NOT_SUPPORTED,
-    { meta: { dialect: "snowflake", operation: what } }
-  );
-}
 
 const RULES: Readonly<Record<string, ReferentialAction>> = {
   CASCADE: "cascade",
@@ -142,11 +131,7 @@ function byConstraint<R extends { key_sequence: number }>(
 export class SnowflakeMigrationDriver extends ReadOnlyMigrationDriver {
   readonly dialect = "snowflake";
   readonly driverName = "snowflake";
-  readonly capabilities: MigrationCapabilities = defineCapabilities({
-    // Snowflake reads its constraint names back, but they are whatever its
-    // DDL said: VibORM never wrote them, so a key is recognized by its shape.
-    introspectionReadsConstraintNames: false,
-  });
+  protected readonly label = "Snowflake";
 
   /** The database and schema read: the bound namespace, else the session's. */
   private async location(
@@ -323,60 +308,9 @@ export class SnowflakeMigrationDriver extends ReadOnlyMigrationDriver {
     };
   }
 
-  generateInventoryEnums(): null {
-    return null;
-  }
-
   escapeIdentifier(name: string): string {
     return quote(name);
   }
-
-  /** The column a scalar reads from, as introspection would report it. */
-  mapScalarType(_scalar: Scalar, state: ScalarState): string {
-    if (state.array === true) return "array";
-    switch (state.type) {
-      case "string":
-      case "enum":
-        return "varchar";
-      case "int":
-      case "bigint":
-        return "number(38,0)";
-      case "number":
-        return "float";
-      case "decimal":
-        return state.decimal
-          ? `number(${state.decimal.precision},${state.decimal.scale})`
-          : "number(38,0)";
-      case "boolean":
-        return "boolean";
-      case "datetime":
-        return "timestamp_ntz(9)";
-      case "date":
-        return "date";
-      case "time":
-        return "time(9)";
-      case "json":
-        return "variant";
-      case "vector":
-        return `vector(float, ${state.dimension ?? 0})`;
-      case "point":
-        return "geography";
-      case "blob":
-        return "binary";
-      default:
-        return "variant";
-    }
-  }
-
-  getDefaultExpression(): undefined {
-    return undefined;
-  }
-
-  getEnumColumnType(): string {
-    return "varchar";
-  }
-
-  protected refusal = refusal;
 }
 
 export const snowflakeMigrationDriver = new SnowflakeMigrationDriver();

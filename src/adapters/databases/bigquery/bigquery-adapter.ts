@@ -13,7 +13,6 @@ import {
   passThroughParseRelation,
   passThroughParseResult,
 } from "../../adapter-result-parser";
-import { createNamedConstraintIdentities } from "../../constraint-identity";
 import {
   type DatabaseAdapter,
   installGeoPointSql,
@@ -24,6 +23,7 @@ import {
   createGeoPointCoordinatePredicates,
   geoPolygonJson,
 } from "../../shared/geo-point";
+import { createReadOnlyWriteParts } from "../../shared/read-only";
 import {
   assembleDistinctOnEmulation,
   assembleSelectQuery,
@@ -61,6 +61,7 @@ function write(): never {
     "VibORM only reads BigQuery."
   );
 }
+const readOnly = createReadOnlyWriteParts(write);
 function unsupported(): never {
   throw new UnsupportedOperationError(
     "BigQuery reads do not support lateral joins, recursive walks or vector distance.",
@@ -185,8 +186,8 @@ export class BigQueryAdapter implements DatabaseAdapter {
       distance: (left, right) => sql`ST_DISTANCE(${left}, ${right})`,
     });
     installAdapterInternals(this, {
-      batchRefs: { setup: write, cleanup: write, store: write, read: write },
-      constraints: createNamedConstraintIdentities(write),
+      batchRefs: readOnly.batchRefs,
+      constraints: readOnly.constraints,
       select: this.#select,
     });
   }
@@ -351,30 +352,10 @@ export class BigQueryAdapter implements DatabaseAdapter {
         });
   };
   cte = { ...createCteBuilders(quoteBigQuery), recursive: unsupported };
-  set = {
-    assign: write,
-    increment: write,
-    decrement: write,
-    multiply: write,
-    divide: write,
-    push: write,
-    unshift: write,
-  };
-  mutations: DatabaseAdapter["mutations"] = {
-    skipDuplicatesStrategy: "recoverableUniqueError",
-    insert: write,
-    insertAbsent: write,
-    insertDefault: write,
-    update: write,
-    updateFrom: write,
-    delete: write,
-    returning: write,
-    onConflict: write,
-    onConflictUpdate: write,
-    skipDuplicates: write,
-  };
-  assertions = { exists: write, notExists: write };
-  lastInsertId = write;
+  set = readOnly.set;
+  mutations = readOnly.mutations;
+  assertions = readOnly.assertions;
+  lastInsertId = readOnly.lastInsertId;
   capabilities: DatabaseAdapter["capabilities"] = {
     namesQualifiedColumns: true,
     supportsReturning: false,

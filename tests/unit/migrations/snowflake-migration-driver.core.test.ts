@@ -306,7 +306,7 @@ describe("SnowflakeMigrationDriver unit contracts", () => {
     );
   });
 
-  it("maps scalar types, inventory queries, and refuses all write/DDL methods", async () => {
+  it("provides inventory queries and refuses all write/DDL methods", async () => {
     const bare = new SnowflakeMigrationDriver();
     const scoped: SnowflakeMigrationDriver = Object.assign(
       Object.create(bare),
@@ -320,35 +320,8 @@ describe("SnowflakeMigrationDriver unit contracts", () => {
     expect(bare.generateInventoryEnums()).toBeNull();
     expect(bare.escapeIdentifier('a"b')).toBe('"a""b"');
     expect(bare.getDefaultExpression()).toBeUndefined();
-    expect(bare.getEnumColumnType()).toBe("varchar");
-
-    const scalars = [
-      s.string(),
-      s.string().array(),
-      s.enum(["a"]),
-      s.int(),
-      s.bigInt(),
-      s.number(),
-      s.decimal({ precision: 10, scale: 2 }),
-      s.boolean(),
-      s.dateTime(),
-      s.date(),
-      s.time(),
-      s.json(),
-      s.vector().dimension(3),
-      s.vector(),
-      s.point(),
-      s.blob(),
-    ];
-    for (const sc of scalars) {
-      expect(bare.mapScalarType(sc, sc["~"].state)).toBeTruthy();
-    }
-    expect(bare.mapScalarType(s.string(), { type: "decimal" } as never)).toBe(
-      "number(38,0)"
-    );
-    expect(bare.mapScalarType(s.string(), { type: "unknown" } as never)).toBe(
-      "variant"
-    );
+    expect(() => bare.getEnumColumnType()).toThrow(MigrationError);
+    expect(() => bare.mapScalarType()).toThrow(MigrationError);
 
     await expect(bare.tableHoldsRows({} as never, "T")).rejects.toThrow(
       MigrationError

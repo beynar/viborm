@@ -108,38 +108,22 @@ export function isReadOperation(
   return READ_OPERATIONS.has(operation);
 }
 
-const unavailableOperations = new WeakSet<ValidationError>();
-
-/** The engine reports an unavailable schema as an unsupported operation. */
-export function isUnavailableOperation(
-  error: unknown
-): error is ValidationError {
-  return error instanceof ValidationError && unavailableOperations.has(error);
-}
-
-function admitReadOnly(
+/** Why `operation` cannot run on `model`, or `undefined` when it is admitted. */
+export function unavailableOperationReason(
   model: AnyModel,
   operation: SchemaRegistryOperation
-): void {
+): string | undefined {
+  if (!(model["~"].state.readOnly || viewFacts(model))) return undefined;
   if (
     isReadOperation(operation) &&
     (operation !== "findUnique" ||
       getModelKeyCatalog(model).addressableKeys.length)
   )
-    return;
-  const name = model["~"].names.ts;
-  const subject = `${model["~"].state.readOnly ? "Model" : "View"} '${name}'`;
-  const message =
-    operation === "findUnique"
-      ? `${subject} has no key for ${operation}.`
-      : `${subject} is read-only (${operation}).`;
-  const error = new ValidationError(
-    operation,
-    [{ path: "operation", message }],
-    { meta: { model: name } }
-  );
-  unavailableOperations.add(error);
-  throw error;
+    return undefined;
+  const subject = `${model["~"].state.readOnly ? "Model" : "View"} '${model["~"].names.ts}'`;
+  return operation === "findUnique"
+    ? `${subject} has no key for ${operation}.`
+    : `${subject} is read-only (${operation}).`;
 }
 
 export const getArgsSchemas = <M extends AnyModel, F extends ScalarSchemas<M>>(
@@ -169,7 +153,15 @@ export const getArgsSchemas = <M extends AnyModel, F extends ScalarSchemas<M>>(
       groupBy: () => getGroupByArgs(model, _fieldSchemas, core),
     },
     model["~"].state.readOnly || viewFacts(model)
-      ? (operation) => admitReadOnly(model, operation)
+      ? (operation) => {
+          const message = unavailableOperationReason(model, operation);
+          if (message !== undefined)
+            throw new ValidationError(
+              operation,
+              [{ path: "operation", message }],
+              { meta: { model: model["~"].names.ts } }
+            );
+        }
       : undefined
   );
 };

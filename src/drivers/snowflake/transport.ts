@@ -28,7 +28,8 @@ import {
 import { isRecord } from "@validation/value-guards";
 import {
   cancelResponseBody,
-  isRedirectResponse,
+  createDeadlineScope,
+  rejectRedirectResponse,
 } from "../shared/http-response";
 import type { SnowflakeAuthenticator } from "./auth";
 import type { SnowflakeBinding, SnowflakeColumn } from "./values";
@@ -197,25 +198,18 @@ export class SnowflakeTransport {
   ): Promise<StatementResult> {
     const { timeout } = this.#options;
     const limit = timeout ?? this.#options.deadline;
-    const deadline = new AbortController();
-    const timer =
-      limit === undefined
-        ? undefined
-        : setTimeout(
-            () =>
-              deadline.abort(
-                new QueryError(
-                  `The Snowflake statement ran past its ${limit} s timeout and was cancelled.`,
-                  {
-                    code: VibORMErrorCode.QUERY_TIMEOUT,
-                    meta: { driver: "snowflake" },
-                  }
-                )
-              ),
-            limit * 1000
-          );
-    const onAbort = () => deadline.abort(signal?.reason);
-    signal?.addEventListener("abort", onAbort, { once: true });
+    const deadline = createDeadlineScope(
+      limit === undefined ? undefined : limit * 1000,
+      signal,
+      () =>
+        new QueryError(
+          `The Snowflake statement ran past its ${limit} s timeout and was cancelled.`,
+          {
+            code: VibORMErrorCode.QUERY_TIMEOUT,
+            meta: { driver: "snowflake" },
+          }
+        )
+    );
     let handle: string | undefined;
     // Until Snowflake answers the statement's outcome, a failure here leaves
     // it running: it is cancelled then, whatever the failure.
@@ -300,8 +294,7 @@ export class SnowflakeTransport {
         ? deadline.signal.reason
         : error;
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
+      deadline.dispose();
     }
   }
 
@@ -387,13 +380,7 @@ export class SnowflakeTransport {
         await pause(attempt);
         continue;
       }
-      if (isRedirectResponse(response)) {
-        const error = new ConnectionError("Snowflake unexpected redirect.", {
-          meta: { driver: "snowflake", status: response.status },
-        });
-        cancelResponseBody(response, error);
-        throw error;
-      }
+      rejectRedirectResponse(response, "Snowflake");
       const unanswered =
         response.status >= 500 ||
         // A 429 while polling means "still running", not "send again".

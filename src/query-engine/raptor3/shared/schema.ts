@@ -15,8 +15,8 @@ import {
 } from "@schema/validation/relation-resolution";
 import { createResolvedSchemaRegistry } from "@validation/builder";
 import {
-  isUnavailableOperation,
   type ReadOperation,
+  unavailableOperationReason,
 } from "@validation/model/args";
 import type { GroupByMember } from "@validation/model/args/time-step";
 import type { NormalizedRecurrence } from "@validation/relations/recurrence";
@@ -250,16 +250,12 @@ export class EngineSchema {
     operation: Operation,
     raw: unknown
   ): Arguments {
-    const args = this.registry.getModelSchemas(model).args;
-    let schema: (typeof args)[Operation];
-    try {
-      schema = args[operation];
-    } catch (error) {
-      if (!isUnavailableOperation(error)) throw error;
-      throw new UnsupportedOperationError(error.issues[0]!.message, {
+    const unavailable = unavailableOperationReason(model, operation);
+    if (unavailable !== undefined)
+      throw new UnsupportedOperationError(unavailable, {
         meta: { model: nameOf(model), operation },
       });
-    }
+    const schema = this.registry.getModelSchemas(model).args[operation];
     // A value the statement computes (`InsertValue`)
     // is no payload: it is set aside here and written as it is. A field kept
     // as stored (`Stored`) is set aside too, so no generated update value

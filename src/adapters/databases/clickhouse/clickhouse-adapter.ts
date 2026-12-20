@@ -14,9 +14,9 @@ import {
   passThroughParseRelation,
   passThroughParseResult,
 } from "../../adapter-result-parser";
-import { createNamedConstraintIdentities } from "../../constraint-identity";
 import type { DatabaseAdapter, TextMatch } from "../../database-adapter";
 import { halfEvenQuotient } from "../../shared/decimal-arithmetic";
+import { createReadOnlyWriteParts } from "../../shared/read-only";
 import {
   assembleDistinctOnEmulation,
   assembleSelectQuery,
@@ -53,6 +53,7 @@ function write(): never {
     "VibORM only reads ClickHouse."
   );
 }
+const readOnly = createReadOnlyWriteParts(write);
 function unsupported(): never {
   throw new UnsupportedOperationError(
     "ClickHouse reads do not support this operation.",
@@ -143,6 +144,11 @@ function array(items: Sql[]) {
 // scalar comparisons. Temporal lists compare as instants.
 class TextList extends Sql {}
 class NumberList extends Sql {}
+function allSafeIntegers(values: readonly unknown[]): boolean {
+  for (let i = 0; i < values.length; i++)
+    if (!Number.isSafeInteger(values[i])) return false;
+  return true;
+}
 const list: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
   if (!values.length) return sql.raw("[]");
   if (temporal === "date" || temporal === "datetime") {
@@ -152,7 +158,14 @@ const list: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
       : sql`arrayMap(x -> parseDateTime64BestEffort(x, 3, 'UTC'), ${values})`;
   }
   if (typeof values[0] === "number")
-    return new NumberList(["arrayMap(x -> toFloat64(x), ", ")"], [values]);
+    // Non-integer arrays bind through reinterpretAsFloat64, already Array(Float64).
+    // Safe-integer arrays bind as Array(Int64) and need widening to Float64.
+    return new NumberList(
+      allSafeIntegers(values)
+        ? ["arrayMap(x -> toFloat64(x), ", ")"]
+        : ["", ""],
+      [values]
+    );
   return new TextList(
     ["arrayMap(x -> concat(x, ''), ", ")"],
     [typeof values[0] === "bigint" ? values.map(String) : values]
@@ -188,8 +201,8 @@ export class ClickHouseAdapter implements DatabaseAdapter {
       this.capabilities.namesQualifiedColumns
     );
     installAdapterInternals(this, {
-      batchRefs: { setup: write, cleanup: write, store: write, read: write },
-      constraints: createNamedConstraintIdentities(write),
+      batchRefs: readOnly.batchRefs,
+      constraints: readOnly.constraints,
       select: this.#select,
     });
   }
@@ -313,30 +326,10 @@ export class ClickHouseAdapter implements DatabaseAdapter {
         });
   };
   cte = { ...createCteBuilders(quoteClickHouse), recursive: unsupported };
-  set = {
-    assign: write,
-    increment: write,
-    decrement: write,
-    multiply: write,
-    divide: write,
-    push: write,
-    unshift: write,
-  };
-  mutations: DatabaseAdapter["mutations"] = {
-    skipDuplicatesStrategy: "recoverableUniqueError",
-    insert: write,
-    insertAbsent: write,
-    insertDefault: write,
-    update: write,
-    updateFrom: write,
-    delete: write,
-    returning: write,
-    onConflict: write,
-    onConflictUpdate: write,
-    skipDuplicates: write,
-  };
-  assertions = { exists: write, notExists: write };
-  lastInsertId = write;
+  set = readOnly.set;
+  mutations = readOnly.mutations;
+  assertions = readOnly.assertions;
+  lastInsertId = readOnly.lastInsertId;
   capabilities: DatabaseAdapter["capabilities"] = {
     namesQualifiedColumns: true,
     carriesDocumentsAsArrays: true,

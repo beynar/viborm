@@ -1,6 +1,7 @@
 import { FeatureNotSupportedError } from "@errors";
 import { SqlOperationContext } from "@query-engine/raptor3/shared/sql-operation-context";
 import { isReadOperation } from "@query-engine/routed-operations";
+import type { TransactionOptionSupport } from "./index";
 
 export function readOnlyRefusal(
   dialect: string,
@@ -20,6 +21,20 @@ export function readOnlyOperationContext(
       if (!isReadOperation(operation)) throw refuse(operation);
       super(...args);
     }
+  };
+}
+
+/** Uniform transaction-option refusal for stateless read-only HTTP drivers. */
+export function readOnlyTransactionOptionSupport(
+  reason: string
+): TransactionOptionSupport {
+  return {
+    isolationLevel: "unsupported",
+    isolationLevelReason: reason,
+    timeout: false,
+    timeoutReason: reason,
+    maxWait: "unsupported",
+    maxWaitReason: reason,
   };
 }
 

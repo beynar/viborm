@@ -142,6 +142,9 @@ it("renders arrays, sets and joins", () => {
     `${x} = arrayMap(x -> concat(x, ''), ?)`
   );
   expect(render(adapter.operators.eq(c, a.value([0.1])))).toBe(
+    "arrayMap(x -> toFloat64(x), c) = ?"
+  );
+  expect(render(adapter.operators.eq(c, a.value([1, 2])))).toBe(
     "arrayMap(x -> toFloat64(x), c) = arrayMap(x -> toFloat64(x), ?)"
   );
   expect(render(adapter.operators.eq(c, v))).toBe("c = v");

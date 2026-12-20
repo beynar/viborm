@@ -70,12 +70,21 @@ it("binds exact values and refuses ambiguous or lossy inputs", () => {
     type: "Float64",
     text: "1",
   });
-  // Shadowed array methods (map/some) on a caller array must not break encoding.
+  // Shadowed array methods and single-read element getters must not break encoding.
+  let reads = 0;
   const shadowed = Object.assign([1, 1.5], { map: "label", some: "label" });
+  Object.defineProperty(shadowed, 0, {
+    enumerable: true,
+    get: () => {
+      reads++;
+      return 1;
+    },
+  });
   expect(parameter(shadowed, true)).toEqual({
     type: "Array(Float64)",
     text: "[4607182418800017408,4609434218613702656]",
   });
+  expect(reads).toBe(1);
   expect(parameterSql("p0", Number.MIN_VALUE)).toBe(
     "reinterpretAsFloat64({p0:Int64})"
   );

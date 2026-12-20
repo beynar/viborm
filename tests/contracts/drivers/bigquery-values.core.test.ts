@@ -58,6 +58,24 @@ it("encodes named parameters including the partial 77th digit of BIGNUMERIC", ()
     { type: "ARRAY", arrayType: { type: "FLOAT64" } },
     { type: "ARRAY", arrayType: { type: "BIGNUMERIC" } },
   ]);
+  // Shadowed array methods and single-read element getters must not break encoding.
+  let reads = 0;
+  const guarded = Object.assign([1, 1.25], { every: "x", some: "y" });
+  Object.defineProperty(guarded, 0, {
+    enumerable: true,
+    get: () => {
+      reads++;
+      return 1;
+    },
+  });
+  expect(encodeParameters([guarded])).toEqual([
+    {
+      name: "p0",
+      parameterType: { type: "ARRAY", arrayType: { type: "FLOAT64" } },
+      parameterValue: { arrayValues: [{ value: "1" }, { value: "1.25" }] },
+    },
+  ]);
+  expect(reads).toBe(1);
   for (const value of [
     null,
     undefined,
