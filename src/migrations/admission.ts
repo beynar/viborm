@@ -13,6 +13,7 @@ import { formatMigrationTarget, readNamespaceAttestation } from "./target";
 
 /** Catalogs that VibORM can inspect but never migrate. */
 export function readOnlyDialect(dialect: string) {
+  if (dialect === "clickhouse") return "ClickHouse";
   return dialect === "snowflake"
     ? "Snowflake"
     : dialect === "bigquery"

@@ -59,6 +59,12 @@ export async function openDriver(url: string): Promise<OpenedDriver> {
     const { MySQL2Driver } = await import("../../drivers/mysql2");
     return { driver: new MySQL2Driver({ databaseUrl: url }), dialect: "mysql" };
   }
+  if (scheme === "clickhouse")
+    throw new MigrationError(
+      'For clickhouse:// pass introspectSchema({ driver: new ClickHouseDriver({ url }) }) with an HTTP(S) url and ClickHouseDriver from "viborm/clickhouse".',
+      VibORMErrorCode.INVALID_INPUT,
+      { meta: { feature: "introspect-url" } }
+    );
   if (scheme === "bigquery")
     throw new MigrationError(
       'For bigquery:// pass introspectSchema({ driver: new BigQueryDriver({ projectId, dataset, credentials }) }) with BigQueryDriver from "viborm/bigquery".',

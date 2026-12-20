@@ -239,7 +239,7 @@ export async function readCatalog(
         name: row.name,
         reason: VIEW_SKIP_REASON,
       });
-  } else {
+  } else if (dialect !== "clickhouse") {
     throw new Error(`Unsupported catalog: ${dialect satisfies never}`);
   }
 

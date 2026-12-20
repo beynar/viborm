@@ -1,0 +1,197 @@
+import { clickHouseDate } from "@adapters/databases/clickhouse/clickhouse-adapter";
+import { QueryError, VibORMErrorCode } from "@errors";
+import { canonicalDecimalText } from "@validation/primitives/decimal-value";
+import { isRecord } from "@validation/value-guards";
+import { type PhysicalType, physicalType } from "./types";
+
+function invalid(message: string): never {
+  throw new QueryError(message, {
+    code: VibORMErrorCode.INVALID_INPUT,
+    meta: { driver: "clickhouse" },
+  });
+}
+export function malformed(what: string): never {
+  throw new QueryError(`Invalid ClickHouse result (${what}).`, {
+    code: VibORMErrorCode.QUERY_RESULT_INVALID,
+    meta: { driver: "clickhouse" },
+  });
+}
+
+// ClickHouse reads HTTP fields in escaped text format. Escape before the
+// multipart encoder can normalize newlines. Array members use quoted text.
+function escaped(value: string) {
+  return value
+    .replaceAll("\\", "\\\\")
+    .replaceAll("\n", "\\n")
+    .replaceAll("\r", "\\r")
+    .replaceAll("\t", "\\t")
+    .replaceAll("\0", "\\0");
+}
+function scalar(value: unknown): { type: string; text: string } {
+  switch (typeof value) {
+    case "string":
+      return { type: "String", text: escaped(value) };
+    case "boolean":
+      return { type: "Bool", text: String(value) };
+    case "number":
+      if (!Number.isFinite(value))
+        invalid("ClickHouse requires a finite number.");
+      return {
+        type: Number.isSafeInteger(value) ? "Int64" : "Float64",
+        text: String(value),
+      };
+    case "bigint":
+      if (BigInt.asIntN(64, value) === value)
+        return { type: "Int64", text: String(value) };
+      if (BigInt.asUintN(64, value) === value)
+        return { type: "UInt64", text: String(value) };
+      return invalid("ClickHouse integer outside Int64/UInt64.");
+    default:
+      break;
+  }
+  if (value instanceof Date && Number.isFinite(value.getTime()))
+    return {
+      type: "DateTime64(3, 'UTC')",
+      text: clickHouseDate(value.toISOString()).slice(0, -1).replace("T", " "),
+    };
+  const decimal = canonicalDecimalText(value);
+  if (decimal !== undefined) {
+    const [whole, fraction = ""] = decimal.replace("-", "").split(".");
+    const digits = whole === "0" ? 0 : whole!.length;
+    const precision = Math.max(1, digits + fraction.length);
+    if (precision > 76) invalid("ClickHouse decimal exceeds 76 digits.");
+    return { type: `Decimal(${precision}, ${fraction.length})`, text: decimal };
+  }
+  return invalid(
+    "ClickHouse cannot infer this parameter. Write typed NULLs and empty arrays directly in SQL."
+  );
+}
+
+export function parameter(value: unknown) {
+  if (!Array.isArray(value)) return scalar(value);
+  if (!value.length) invalid("ClickHouse requires a typed empty array in SQL.");
+  let type: string | undefined;
+  let maxWhole = 0;
+  let maxScale = 0;
+  const members = Array.from(value, (x: unknown) => {
+    const member = scalar(x);
+    if (member.type.startsWith("Decimal(")) {
+      if (type && type !== "Decimal")
+        invalid("ClickHouse requires a homogeneous array.");
+      type = "Decimal";
+      const [whole, fraction = ""] = member.text.replace("-", "").split(".");
+      maxWhole = Math.max(maxWhole, whole === "0" ? 0 : whole!.length);
+      maxScale = Math.max(maxScale, fraction.length);
+      return member;
+    }
+    if (type === "Decimal") invalid("ClickHouse requires a homogeneous array.");
+    if (!type) type = member.type;
+    else if (type !== member.type) {
+      const pair =
+        (type === "Int64" && member.type === "Float64") ||
+        (type === "Float64" && member.type === "Int64")
+          ? "Float64"
+          : (type === "Int64" && member.type === "UInt64") ||
+              (type === "UInt64" && member.type === "Int64") ||
+              (type === "Int128" &&
+                (member.type === "Int64" || member.type === "UInt64"))
+            ? "Int128"
+            : undefined;
+      if (!pair) invalid("ClickHouse requires a homogeneous array.");
+      // Keep mixed JS numbers (Int64 + Float64) distinct from mixed bigint + number.
+      if (pair === "Float64" && value.some((item) => typeof item !== "number"))
+        invalid("ClickHouse requires a homogeneous array.");
+      type = pair;
+    }
+    return member;
+  });
+  if (type === "Decimal") {
+    const precision = Math.max(1, maxWhole + maxScale);
+    if (precision > 76) invalid("ClickHouse decimal exceeds 76 digits.");
+    type = `Decimal(${precision}, ${maxScale})`;
+  }
+  const quoted = type === "String" || type!.startsWith("DateTime");
+  const items = members.map((member) =>
+    quoted ? `'${member.text.replaceAll("'", "\\'")}'` : member.text
+  );
+  return { type: `Array(${type})`, text: `[${items.join(",")}]` };
+}
+const integer = /^-?\d+$/;
+const decimal = /^-?\d+(?:\.\d+)?$/;
+function decoder(column: PhysicalType): (v: unknown) => unknown {
+  switch (column.type) {
+    case "nullable": {
+      const read = decoder(column.element);
+      return (v) => (v === null ? null : read(v));
+    }
+    case "array": {
+      const read = decoder(column.element);
+      return (v) => (Array.isArray(v) ? v.map(read) : malformed("array"));
+    }
+    case "bigint":
+    case "wide":
+      return (v) =>
+        (typeof v === "string" && integer.test(v)) ||
+        (typeof v === "number" && Number.isSafeInteger(v))
+          ? BigInt(v)
+          : malformed("integer");
+    case "decimal":
+      return (v) =>
+        typeof v === "string" && decimal.test(v) ? v : malformed("decimal");
+    case "int":
+      return (v) => (Number.isSafeInteger(v) ? v : malformed("int"));
+    case "float32":
+      // JSONCompact prints the shortest decimal that round-trips at 32 bits.
+      return (v) =>
+        typeof v === "number" && Number.isFinite(v)
+          ? Math.fround(v)
+          : malformed("number");
+    case "number":
+      return (v) => (Number.isFinite(v) ? v : malformed("number"));
+    case "boolean":
+      return (v) => (typeof v === "boolean" ? v : malformed("boolean"));
+    case "nothing":
+      return () => malformed("nothing");
+    case "unsupported":
+      return malformed("unsupported physical type");
+    default:
+      // ISO timestamps keep all source digits for raw reads. The model's
+      // datetime codec truncates to JavaScript milliseconds.
+      return (v) => (typeof v === "string" ? v : malformed(column.type));
+  }
+}
+
+export function rowDecoder<T>(meta: unknown) {
+  if (!(Array.isArray(meta) && meta.length)) malformed("meta");
+  const names = new Set<string>();
+  const columns = meta.map((field: unknown) => {
+    if (
+      !isRecord(field) ||
+      typeof field.name !== "string" ||
+      !field.name.trim() ||
+      names.has(field.name) ||
+      typeof field.type !== "string"
+    )
+      malformed("column");
+    names.add(field.name);
+    return { name: field.name, read: decoder(physicalType(field.type)) };
+  });
+  return (row: unknown): T => {
+    if (!Array.isArray(row) || row.length !== columns.length)
+      malformed("row width");
+    const result: T & Record<string, unknown> = Object.create(Object.prototype);
+    const record: Record<string, unknown> = result;
+    for (const [index, { name, read }] of columns.entries()) {
+      const value = read(row[index]);
+      if (name === "__proto__")
+        Object.defineProperty(result, name, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      else record[name] = value;
+    }
+    return result;
+  };
+}

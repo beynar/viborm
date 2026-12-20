@@ -88,7 +88,7 @@ of a relation read's). `sql.join` takes the list's own ends; a name is
 quoted into the fragment's strings.
 
 `capabilities.namesQualifiedColumns` is the one statement of the fact
-`createIdentifiers` takes (PostgreSQL, MySQL, Snowflake, BigQuery: an unaliased
+`createIdentifiers` takes (PostgreSQL, MySQL, Snowflake, BigQuery, ClickHouse: an unaliased
 `"t"."c"` result column is named `c`): `identifiers.aliased` leaves out an
 alias that only repeats the column's name, and the engine, which knows a
 column it projects as stored under its stored name as it builds it, does not
@@ -105,6 +105,13 @@ BigQuery binds the dataset as its immutable namespace and qualifies tables
 with the project as well. Its relation adapter filters a derived table by
 rank and orders inside `ARRAY_AGG`. Snowflake uses `QUALIFY` and `WITHIN GROUP`.
 Both consume the plan in `src/drivers/shared/windowed-relation-queries.ts`.
+
+ClickHouse binds its database as the immutable namespace. Its adapter
+widens exact sums before aggregation and computes decimal averages on
+split coefficients. `ClickHouseQueries` extends `SqlQueries` directly and
+refuses relation filters, projections, ordering and cursors. The physical
+type parser in `src/drivers/clickhouse/types.ts` serves both the HTTP
+decoder and schema introspection.
 
 The other half holds too: the query engine states no SQL word. `tests/contracts/adapters/engine-sql-words.core.test.ts` reads every template, raw string and `sql.join` separator of `src/query-engine` from the AST and refuses a keyword. Punctuation and operands such as `*`, `1` or `1 = 1` are not words and stay out of its scope; see `docs/architecture/query-backend-frontier.md`.
 

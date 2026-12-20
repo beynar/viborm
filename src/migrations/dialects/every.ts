@@ -7,6 +7,7 @@
 
 import { registerMigrationDriver } from "../drivers";
 import { bigqueryMigrationDriver } from "../drivers/bigquery";
+import { clickhouseMigrationDriver } from "../drivers/clickhouse";
 import { libsqlMigrationDriver } from "../drivers/libsql";
 import { mysqlMigrationDriver } from "../drivers/mysql";
 import { postgresMigrationDriver } from "../drivers/postgres";
@@ -25,5 +26,6 @@ export function registerWritableMigrationDrivers(): void {
 export function registerEveryMigrationDriver(): void {
   registerWritableMigrationDrivers();
   registerMigrationDriver(bigqueryMigrationDriver);
+  registerMigrationDriver(clickhouseMigrationDriver);
   registerMigrationDriver(snowflakeMigrationDriver);
 }

@@ -1,0 +1,121 @@
+---
+title: ClickHouse
+description: Query ClickHouse tables and views over HTTP from Node and Workers
+---
+
+`viborm/clickhouse` uses Web `fetch` and `FormData`. Give the application a
+dedicated ClickHouse account with `SELECT` on just the data it needs.
+
+```ts
+import { createClient } from "viborm/clickhouse";
+import { s } from "viborm/schema";
+
+const events = s.model({
+  city: s.string(),
+  amount: s.decimal({ precision: 20, scale: 2 }),
+  occurred: s.dateTime(),
+}).readOnly();
+
+const options = {
+  url: "https://clickhouse.example.com:8443",
+  database: "analytics",
+  username: "reporting",
+  password: env.CLICKHOUSE_PASSWORD,
+};
+
+const db = createClient({ ...options, schema: { events } });
+const recent = await db.events.findMany({
+  where: { city: { startsWith: "San" } },
+  orderBy: { occurred: "desc" },
+  take: 20,
+});
+```
+
+Declare existing tables, views and materialized views with `.readOnly()`.
+ClickHouse permits duplicate values in a primary index. Omit `.id()` and
+`.unique()` unless your application independently guarantees uniqueness.
+
+## Connection and access
+
+Use a plain HTTP(S) base URL without credentials, query parameters or a
+fragment. Use HTTPS for remote connections. The database defaults to
+`default`. The driver sends the database, username and password in headers
+and sends SQL and typed parameters in a multipart POST body.
+
+The default `timeout` is 30,000 milliseconds. The driver also sets
+`max_execution_time` to the deadline rounded up to whole seconds. Set
+`timeout: false` to omit both client and request deadlines. Server policy
+still applies. You can supply a `fetch` function and set `max_result_rows`,
+`max_result_bytes` and `max_memory_usage` through `settings`.
+
+**Use a read-only server user.** VibORM refuses model writes, raw execute
+methods, transactions and migrations. Both `$queryRaw` and `$queryRawUnsafe`
+send your SQL verbatim. Each request sets `readonly=1` to block writes and
+setting changes. Server grants determine what the account can access even
+outside the driver.
+
+ClickHouse 25.8 refuses a setting change for users already in read-only
+mode. Configure the user's profile to match the request. For example, an
+administrator can configure the existing reporting user for the defaults.
+
+```sql
+ALTER USER reporting SETTINGS
+  readonly = 1,
+  session_timezone = 'UTC',
+  date_time_output_format = 'iso',
+  output_format_json_quote_64bit_integers = 1,
+  output_format_json_quote_decimals = 1,
+  max_execution_time = 30;
+```
+
+Match any custom limits in the profile too. Leave the response format at
+`JSONCompact`. Bind JavaScript dates as UTC timestamps and use `toDate` or
+`toUUID` around string parameters for those types. For a null or empty list
+write the typed expression directly in SQL, such as `CAST([], 'Array(String)')`.
+
+## Reads
+
+Flat reads support filtering, sorting, distinct rows, offset pagination,
+counts, aggregates, grouping and having. Use `skip` and `take` with a
+deterministic order. Cursor pagination, relation filters, nested selections,
+relation aggregates and ordering, recursive reads and schema-defined
+`s.view()` are unsupported. Use a database view or explicit SQL for joins.
+
+Integer and decimal sums widen to Decimal256. Decimal averages round once
+at the field's scale, with ties going to the even digit. Raw reads preserve
+exact decimal text and ISO timestamps including fractional seconds.
+
+## Introspection
+
+```ts
+import { ClickHouseDriver, createClient } from "viborm/clickhouse";
+import { introspectSchema } from "viborm/schema/introspect";
+import { parseSchema } from "viborm/schema/json";
+
+const driver = new ClickHouseDriver(options);
+const { document, skipped, warnings } = await introspectSchema({ driver });
+const db = createClient({ ...options, schema: parseSchema(document) });
+```
+
+The catalog reads `system.tables` and `system.columns` in the configured
+database. Every model is keyless and read-only. Server-computed columns
+remain readable. Their expressions appear in `skipped`. The
+`viborm/migrations/clickhouse` entry registers only the catalog driver.
+
+| ClickHouse | VibORM |
+| --- | --- |
+| Int8/16/32, UInt8/16 | int |
+| UInt32, Int64, UInt64 | bigint |
+| Float32/64, Bool | number, boolean |
+| String, UUID, FixedString | string, including trailing NUL padding |
+| Date, Date32 | date |
+| DateTime, DateTime64 | datetime in UTC, truncated to milliseconds |
+| Decimal, Decimal32/64/128/256 | decimal with catalog precision and scale |
+| Enum8/16 | enum with the original labels |
+
+`LowCardinality` is transparent. `Nullable` and one-dimensional arrays of
+supported non-null elements map to nullable scalars and lists. Review
+`warnings` for timestamp conversions. Wider integers are available as
+`bigint` through raw reads. Introspection skips them along with nested
+arrays, nullable array elements, maps, tuples, JSON and other unsupported
+types. For example, JSON object output can lose duplicate map keys.

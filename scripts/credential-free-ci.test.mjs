@@ -13,25 +13,27 @@ import {
 import { RAPTOR3_DETERMINISTIC_TESTS } from "./raptor3-manifest.mjs";
 import { RELEASE_CI_JOBS } from "./release-ci.mjs";
 
-test("BigQuery transport, client and catalog contracts run without provider credentials", () => {
-  for (const [id, directory] of [
-    ["drivers", "tests/contracts/drivers"],
-    ["migrations", "tests/unit/migrations"],
-  ]) {
-    const files = readdirSync(join(repositoryRoot, directory)).filter(
-      (file) => file.startsWith("bigquery-") && file.endsWith(".core.test.ts")
-    );
-    assert(files.length > 0);
-    const groups = coverageSubsystems
-      .find((group) => group.id === id)
-      .testGroups.flat();
-    for (const file of files)
-      assert.equal(
-        groups.filter((path) => path === `${directory}/${file}`).length,
-        1
+for (const provider of ["clickhouse", "bigquery"])
+  test(`${provider} transport, client and catalog contracts run without provider credentials`, () => {
+    for (const [id, directory] of [
+      ["drivers", "tests/contracts/drivers"],
+      ["migrations", "tests/unit/migrations"],
+    ]) {
+      const files = readdirSync(join(repositoryRoot, directory)).filter(
+        (file) =>
+          file.startsWith(`${provider}-`) && file.endsWith(".core.test.ts")
       );
-  }
-});
+      assert(files.length > 0);
+      const groups = coverageSubsystems
+        .find((group) => group.id === id)
+        .testGroups.flat();
+      for (const file of files)
+        assert.equal(
+          groups.filter((path) => path === `${directory}/${file}`).length,
+          1
+        );
+    }
+  });
 
 const runner = new URL("./run-credential-free-tests.mjs", import.meta.url);
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -232,6 +234,7 @@ test("CI keeps every delegated check and shallow sparse checkout", () => {
       "package",
       "local-providers",
       "docker-providers",
+      "clickhouse-provider",
       "surrealdb-provider",
       "snowflake-provider",
       "platform-providers",
@@ -249,6 +252,7 @@ test("CI keeps every delegated check and shallow sparse checkout", () => {
     ["package", "run: pnpm test:package"],
     ["docker-providers", "--project=provider-pg\n"],
     ["docker-providers", "--project=provider-pgbouncer\n"],
+    ["clickhouse-provider", "--project=provider-clickhouse"],
     ["surrealdb-provider", "--project provider-surrealdb"],
     ["snowflake-provider", "--project provider-snowflake"],
     ["platform-providers", "--project=provider-bun"],

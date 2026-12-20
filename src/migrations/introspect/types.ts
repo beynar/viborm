@@ -63,7 +63,8 @@ export type IntrospectionDialect =
   | "sqlite"
   | "mysql"
   | "snowflake"
-  | "bigquery";
+  | "bigquery"
+  | "clickhouse";
 
 export interface IntrospectSchemaResult {
   /** The schema, in canonical form (`serializeSchema(parseSchema(document))`). */

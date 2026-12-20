@@ -13,15 +13,16 @@ export type Dialect =
   | "sqlite"
   | "surrealql"
   | "snowflake"
-  | "bigquery";
+  | "bigquery"
+  | "clickhouse";
 
 /**
- * The dialects with migrations and a write path: every SQL one but Snowflake and BigQuery,
- * which VibORM only reads (`viborm/snowflake`, `viborm/bigquery`).
+ * The dialects with migrations and a write path: every SQL one but Snowflake, BigQuery and ClickHouse,
+ * which VibORM only reads (`viborm/snowflake`, `viborm/bigquery`, `viborm/clickhouse`).
  */
 export type SqlDialect = Exclude<
   Dialect,
-  "surrealql" | "snowflake" | "bigquery"
+  "surrealql" | "snowflake" | "bigquery" | "clickhouse"
 >;
 
 /** Immutable attribution captured for one driver execution. */

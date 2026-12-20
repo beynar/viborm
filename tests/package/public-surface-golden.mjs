@@ -677,6 +677,11 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
     ["BigQueryClientConfig", "BigQueryDriverOptions", "BigQueryServiceAccount"],
     ["BigQueryDriver"]
   ),
+  "./clickhouse": surface(
+    ["ClickHouseDriver", "createClient"],
+    ["ClickHouseClientConfig", "ClickHouseDriverOptions"],
+    ["ClickHouseDriver"]
+  ),
   "./snowflake": surface(
     ["SnowflakeDriver", "createClient"],
     ["SnowflakeClientConfig", "SnowflakeDriverOptions"],
@@ -769,6 +774,7 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
   "./migrations/sqlite/runtime": MIGRATIONS_RUNTIME_SURFACE,
   "./migrations/surrealdb": MIGRATIONS_SURFACE,
   "./migrations/bigquery": MIGRATIONS_SURFACE,
+  "./migrations/clickhouse": MIGRATIONS_SURFACE,
   "./migrations/snowflake": MIGRATIONS_SURFACE,
   "./migrations/mysql": MIGRATIONS_SURFACE,
   "./migrations/mysql/runtime": MIGRATIONS_RUNTIME_SURFACE,

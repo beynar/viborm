@@ -13,5 +13,6 @@ export default defineMeta({
     "surrealdb",
     "snowflake",
     "bigquery",
+    "clickhouse",
   ],
 });

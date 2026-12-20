@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 const projectRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const driverContractRoot = resolve(projectRoot, "tests/contracts/drivers");
 
-// REST contracts, including the BigQuery jobs and OAuth exchanges, inject
+// REST contracts, including ClickHouse multipart requests, BigQuery jobs and OAuth exchanges, inject
 // fetch and run here without hosted credentials.
 export const DRIVER_CORE_TESTS = Object.freeze(
   readdirSync(driverContractRoot)
