@@ -459,3 +459,36 @@ it("validates options before sending, preserving exact byte limits", async () =>
     await driver._executeRaw("SELECT 1");
   }
 });
+
+it("does not report a later caller abort after a poll failure settles", async () => {
+  let rejectPoll!: (error: Error) => void;
+  let calls = 0;
+  let cancels = 0;
+  const controller = new AbortController();
+  const runner = transport((url) => {
+    calls++;
+    if (url.includes("/cancel")) {
+      cancels++;
+      return Promise.resolve(new Response(null, { status: 200 }));
+    }
+    if (calls === 1)
+      return Promise.resolve(
+        Response.json({
+          jobComplete: false,
+          jobReference: { jobId: "job-race", location: "US" },
+        })
+      );
+    return new Promise<Response>((_, reject) => {
+      rejectPoll = reject;
+    });
+  });
+  const pending = runner.run("SELECT 1", [], controller.signal);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  rejectPoll(new Error("network"));
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  controller.abort("stop");
+  await expect(pending).rejects.toThrow("network");
+  expect(cancels).toBe(0);
+});

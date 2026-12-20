@@ -221,23 +221,18 @@ export class ClickHouseTransport {
             code: VibORMErrorCode.QUERY_TIMEOUT,
           }),
       },
-      async (deadline) => {
-        let response: Response;
-        try {
-          response = await send(this.#url, {
-            method: "POST",
-            headers: { ...this.#headers },
-            redirect: "manual",
-            body,
-            signal: deadline.signal,
-          });
-        } catch (cause) {
+      (deadline) =>
+        send(this.#url, {
+          method: "POST",
+          headers: { ...this.#headers },
+          redirect: "manual",
+          body,
+          signal: deadline.signal,
+        }).then(answer<T>, (cause: unknown) => {
           throw new ConnectionError("ClickHouse request failed", {
             cause: cause instanceof Error ? cause : undefined,
           });
-        }
-        return answer<T>(response);
-      }
+        })
     );
   }
 }

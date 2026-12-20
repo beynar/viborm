@@ -70,28 +70,29 @@ export function encodeParameters(values: readonly unknown[]) {
     }
     let type: string | undefined;
     // A JS number list can include whole and fractional elements. Never
-    // promote a bigint into a floating-point array. Read each slot once by
-    // index so shadowed array methods or getters cannot alter encoding.
-    const elements: unknown[] = new Array(input.length);
-    let allNumberOrNull = true;
-    let hasFloat = false;
+    // promote a bigint into a floating-point array. Validate each slot once by
+    // index so sparse arrays fail immediately and shadowed array methods or
+    // getters cannot alter encoding.
+    let hasBigInt = false;
+    const arrayValues: { value: string | null }[] = [];
+    // biome-ignore lint/style/useForOf: index access ignores shadowed [Symbol.iterator] on caller arrays.
     for (let i = 0; i < input.length; i++) {
       const item: unknown = input[i];
-      elements[i] = item;
-      if (item === null) continue;
-      if (typeof item !== "number") allNumberOrNull = false;
-      else if (!Number.isSafeInteger(item)) hasFloat = true;
-    }
-    const floats = allNumberOrNull && hasFloat;
-    const arrayValues: { value: string | null }[] = [];
-    for (const item of elements) {
       if (item === null) {
         arrayValues.push({ value: null });
         continue;
       }
+      if (typeof item === "bigint") hasBigInt = true;
       const member = scalar(item);
-      const next = floats ? "FLOAT64" : member.type;
+      const next = member.type;
       if (
+        (type === "INT64" && next === "FLOAT64") ||
+        (type === "FLOAT64" && next === "INT64")
+      ) {
+        if (hasBigInt)
+          invalid("BigQuery requires a homogeneous parameter array.");
+        type = "FLOAT64";
+      } else if (
         (type === "NUMERIC" || type === "BIGNUMERIC") &&
         (next === "NUMERIC" || next === "BIGNUMERIC")
       ) {

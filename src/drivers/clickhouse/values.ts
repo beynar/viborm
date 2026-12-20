@@ -38,7 +38,7 @@ function float64Bits(value: number): string {
 function scalarType(value: unknown): {
   type: string;
   number?: true;
-  decimal?: string;
+  text?: string;
 } {
   switch (typeof value) {
     case "string":
@@ -60,8 +60,11 @@ function scalarType(value: unknown): {
       break;
   }
   if (value instanceof Date && Number.isFinite(value.getTime())) {
-    clickHouseDate(value.toISOString());
-    return { type: "DateTime64(3, 'UTC')" };
+    const iso = clickHouseDate(value.toISOString());
+    return {
+      type: "DateTime64(3, 'UTC')",
+      text: iso.slice(0, -1).replace("T", " "),
+    };
   }
   const decimal = canonicalDecimalText(value);
   if (decimal !== undefined) {
@@ -69,47 +72,58 @@ function scalarType(value: unknown): {
     const digits = whole === "0" ? 0 : whole!.length;
     const precision = Math.max(1, digits + fraction.length);
     if (precision > 76) invalid("ClickHouse decimal exceeds 76 digits.");
-    return { type: `Decimal(${precision}, ${fraction.length})`, decimal };
+    return { type: `Decimal(${precision}, ${fraction.length})`, text: decimal };
   }
   return invalid(
     "ClickHouse cannot infer this parameter. Write typed NULLs and empty arrays directly in SQL."
   );
 }
-function arrayElementType(value: readonly unknown[]): string {
+interface CapturedElement {
+  readonly value: unknown;
+  readonly text: string | undefined;
+}
+function analyzeArray(
+  value: readonly unknown[],
+  capture: boolean
+): { element: string; entries: CapturedElement[] } {
   if (!value.length) invalid("ClickHouse requires a typed empty array in SQL.");
   let type: string | undefined;
   let maxWhole = 0;
   let maxScale = 0;
   let allNumbers = true;
+  const entries: CapturedElement[] = [];
   // biome-ignore lint/style/useForOf: index access ignores shadowed [Symbol.iterator] on caller arrays.
   for (let i = 0; i < value.length; i++) {
-    const member = scalarType(value[i]);
+    const item: unknown = value[i];
+    const member = scalarType(item);
     if (!member.number) allNumbers = false;
-    if (member.decimal !== undefined) {
+    if (member.type.startsWith("Decimal(")) {
       if (type && type !== "Decimal")
         invalid("ClickHouse requires a homogeneous array.");
       type = "Decimal";
-      const [whole, fraction = ""] = member.decimal.replace("-", "").split(".");
+      const [whole, fraction = ""] = member.text!.replace("-", "").split(".");
       maxWhole = Math.max(maxWhole, whole === "0" ? 0 : whole!.length);
       maxScale = Math.max(maxScale, fraction.length);
-      continue;
+    } else {
+      if (type === "Decimal")
+        invalid("ClickHouse requires a homogeneous array.");
+      if (!type) type = member.type;
+      else if (type !== member.type) {
+        const pair =
+          (type === "Int64" && member.type === "Float64") ||
+          (type === "Float64" && member.type === "Int64")
+            ? "Float64"
+            : (type === "Int64" && member.type === "UInt64") ||
+                (type === "UInt64" && member.type === "Int64") ||
+                (type === "Int128" &&
+                  (member.type === "Int64" || member.type === "UInt64"))
+              ? "Int128"
+              : undefined;
+        if (!pair) invalid("ClickHouse requires a homogeneous array.");
+        type = pair;
+      }
     }
-    if (type === "Decimal") invalid("ClickHouse requires a homogeneous array.");
-    if (!type) type = member.type;
-    else if (type !== member.type) {
-      const pair =
-        (type === "Int64" && member.type === "Float64") ||
-        (type === "Float64" && member.type === "Int64")
-          ? "Float64"
-          : (type === "Int64" && member.type === "UInt64") ||
-              (type === "UInt64" && member.type === "Int64") ||
-              (type === "Int128" &&
-                (member.type === "Int64" || member.type === "UInt64"))
-            ? "Int128"
-            : undefined;
-      if (!pair) invalid("ClickHouse requires a homogeneous array.");
-      type = pair;
-    }
+    if (capture) entries.push({ value: item, text: member.text });
   }
   // Keep mixed JS numbers (Int64 + Float64) distinct from mixed bigint + number.
   if (type === "Float64" && !allNumbers)
@@ -117,24 +131,23 @@ function arrayElementType(value: readonly unknown[]): string {
   if (type === "Decimal") {
     const precision = Math.max(1, maxWhole + maxScale);
     if (precision > 76) invalid("ClickHouse decimal exceeds 76 digits.");
-    return `Decimal(${precision}, ${maxScale})`;
+    return { element: `Decimal(${precision}, ${maxScale})`, entries };
   }
-  return type!;
+  return { element: type!, entries };
 }
 function formatScalar(
   value: unknown,
   elementType: string,
   exactFloatBits: boolean,
-  decimal?: string
+  validated?: string
 ): string {
+  if (validated !== undefined) return validated;
   if (typeof value === "string") return escaped(value);
   if (typeof value === "number")
     return elementType === "Float64" && exactFloatBits
       ? float64Bits(value)
       : String(value);
-  if (value instanceof Date)
-    return value.toISOString().slice(0, -1).replace("T", " ");
-  return decimal ?? canonicalDecimalText(value) ?? String(value);
+  return String(value);
 }
 
 export function parameter(
@@ -142,16 +155,19 @@ export function parameter(
   exactFloatBits = false
 ): { type: string; text: string } {
   if (!Array.isArray(value)) {
-    const { type, decimal } = scalarType(value);
-    return { type, text: formatScalar(value, type, exactFloatBits, decimal) };
+    const { type, text } = scalarType(value);
+    return { type, text: formatScalar(value, type, exactFloatBits, text) };
   }
-  const elements: unknown[] = new Array(value.length);
-  for (let i = 0; i < value.length; i++) elements[i] = value[i];
-  const element = arrayElementType(elements);
+  const { element, entries } = analyzeArray(value, true);
   const quoted = element === "String" || element.startsWith("DateTime");
   const items: string[] = [];
-  for (const item of elements) {
-    const formatted = formatScalar(item, element, exactFloatBits);
+  for (const entry of entries) {
+    const formatted = formatScalar(
+      entry.value,
+      element,
+      exactFloatBits,
+      entry.text
+    );
     items.push(quoted ? `'${formatted.replaceAll("'", "\\'")}'` : formatted);
   }
   return { type: `Array(${element})`, text: `[${items.join(",")}]` };
@@ -161,7 +177,7 @@ export function parameterText(value: unknown, exactFloatBits = false): string {
 }
 export function parameterSql(name: string, value: unknown): string {
   const type = Array.isArray(value)
-    ? `Array(${arrayElementType(value)})`
+    ? `Array(${analyzeArray(value, false).element})`
     : scalarType(value).type;
   if (type === "Float64") return `reinterpretAsFloat64({${name}:Int64})`;
   if (type === "Array(Float64)")

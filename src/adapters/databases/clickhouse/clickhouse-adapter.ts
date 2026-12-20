@@ -144,11 +144,6 @@ function array(items: Sql[]) {
 // scalar comparisons. Temporal lists compare as instants.
 class TextList extends Sql {}
 class NumberList extends Sql {}
-function allSafeIntegers(values: readonly unknown[]): boolean {
-  for (let i = 0; i < values.length; i++)
-    if (!Number.isSafeInteger(values[i])) return false;
-  return true;
-}
 const list: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
   if (!values.length) return sql.raw("[]");
   if (temporal === "date" || temporal === "datetime") {
@@ -157,18 +152,21 @@ const list: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
       ? sql`arrayMap(x -> toDate32(x), ${values})`
       : sql`arrayMap(x -> parseDateTime64BestEffort(x, 3, 'UTC'), ${values})`;
   }
-  if (typeof values[0] === "number")
+  const first: unknown = values[0];
+  if (typeof first === "number") {
     // Non-integer arrays bind through reinterpretAsFloat64, already Array(Float64).
     // Safe-integer arrays bind as Array(Int64) and need widening to Float64.
+    let safe = Number.isSafeInteger(first);
+    for (let i = 1; safe && i < values.length; i++)
+      if (!Number.isSafeInteger(values[i])) safe = false;
     return new NumberList(
-      allSafeIntegers(values)
-        ? ["arrayMap(x -> toFloat64(x), ", ")"]
-        : ["", ""],
+      safe ? ["arrayMap(x -> toFloat64(x), ", ")"] : ["", ""],
       [values]
     );
+  }
   return new TextList(
     ["arrayMap(x -> concat(x, ''), ", ")"],
-    [typeof values[0] === "bigint" ? values.map(String) : values]
+    [typeof first === "bigint" ? values.map(String) : values]
   );
 };
 const stringList = (expr: Sql) => sql`arrayMap(x -> concat(x, ''), ${expr})`;

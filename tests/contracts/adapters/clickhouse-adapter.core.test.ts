@@ -144,9 +144,21 @@ it("renders arrays, sets and joins", () => {
   expect(render(adapter.operators.eq(c, a.value([0.1])))).toBe(
     "arrayMap(x -> toFloat64(x), c) = ?"
   );
+  expect(render(adapter.operators.eq(c, a.value([1, 1.5])))).toBe(
+    "arrayMap(x -> toFloat64(x), c) = ?"
+  );
   expect(render(adapter.operators.eq(c, a.value([1, 2])))).toBe(
     "arrayMap(x -> toFloat64(x), c) = arrayMap(x -> toFloat64(x), ?)"
   );
+  // First element of a numeric array is inspected once.
+  let firstReads = 0;
+  const oneShot: number[] = [1];
+  Object.defineProperty(oneShot, 0, {
+    enumerable: true,
+    get: () => (++firstReads === 1 ? 1 : Number.NaN),
+  });
+  expect(render(a.value(oneShot))).toBe("arrayMap(x -> toFloat64(x), ?)");
+  expect(firstReads).toBe(1);
   expect(render(adapter.operators.eq(c, v))).toBe("c = v");
   expect(a.value([1n]).values).toEqual([["1"]]);
   expect(render(adapter.json.array([adapter.json.array([c, v])]))).toBe(

@@ -86,10 +86,7 @@ export async function runWithDeadline<T>(
     readonly timeoutMs: number | false | undefined;
     readonly signal?: AbortSignal;
     readonly onTimeout: () => Error;
-    readonly onFailure?: (
-      error: unknown,
-      aborted: boolean
-    ) => void | Promise<void>;
+    readonly onFailure?: (error: unknown, aborted: boolean) => void;
   },
   work: (scope: DeadlineScope) => Promise<T>
 ): Promise<T> {
@@ -109,8 +106,9 @@ export async function runWithDeadline<T>(
     pending.catch(() => undefined);
     return await Promise.race([pending, aborted]);
   } catch (error) {
-    await options.onFailure?.(error, scope.signal.aborted);
-    throw scope.signal.aborted ? scope.signal.reason : error;
+    const isAborted = scope.signal.aborted;
+    options.onFailure?.(error, isAborted);
+    throw isAborted ? scope.signal.reason : error;
   } finally {
     scope.dispose();
   }
