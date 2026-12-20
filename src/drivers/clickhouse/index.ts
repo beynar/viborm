@@ -29,7 +29,7 @@ import { unsupportedCallbackTransactionError } from "../shared/transactions";
 import type { QueryResult } from "../types";
 import { ClickHouseQueries } from "./queries";
 import { ClickHouseTransport } from "./transport";
-import { parameter } from "./values";
+import { parameterSql } from "./values";
 
 export interface ClickHouseDriverOptions {
   readonly url: string;
@@ -88,7 +88,7 @@ export class ClickHouseDriver extends Driver<
     const { strings, values } = query;
     let text = strings[0]!;
     for (let i = 1; i < strings.length; i++)
-      text += `{p${i - 1}:${parameter(values[i - 1]).type}}${strings[i]}`;
+      text += `${parameterSql(`p${i - 1}`, values[i - 1])}${strings[i]}`;
     return text;
   }
   protected async initClient() {
@@ -104,16 +104,18 @@ export class ClickHouseDriver extends Driver<
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
     if (isRawWrite(context?.operation)) throw refuse(context!.operation!);
-    const rows = await client.run<T>(statement, params);
+    const rows = await client.run<T>(statement, params, undefined, true);
     return { rows, rowCount: rows.length };
   }
-  protected executeRaw<T>(
+  protected async executeRaw<T>(
     client: ClickHouseTransport,
     statement: string,
     params?: unknown[],
     context?: QueryExecutionContext
-  ) {
-    return this.execute<T>(client, statement, params ?? [], context);
+  ): Promise<QueryResult<T>> {
+    if (isRawWrite(context?.operation)) throw refuse(context!.operation!);
+    const rows = await client.run<T>(statement, params ?? []);
+    return { rows, rowCount: rows.length };
   }
   protected override transactionOptionSupport(): TransactionOptionSupport {
     const reason =

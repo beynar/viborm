@@ -171,4 +171,11 @@ export interface DatabaseAdapterCapabilities {
    * Absent: false.
    */
   countsCascadedChanges?: boolean;
+  /**
+   * Whether array expressions may evaluate to `NULL` (for example in
+   * `CASE WHEN … THEN array_col ELSE NULL END` for a read-gated field).
+   * ClickHouse forbids `Nullable(Array(…))` at type-check time and sets this
+   * to `false`. Absent: true.
+   */
+  supportsNullableArrays?: boolean;
 }

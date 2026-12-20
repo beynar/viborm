@@ -599,7 +599,7 @@ export interface DatabaseAdapter {
      * numerics.
      */
     integerSum?: DatabaseAdapter["aggregates"]["numberSum"];
-    avg: (expr: Sql) => Sql;
+    avg: (expr: Sql, integer?: boolean) => Sql;
     min: (expr: Sql, boolean?: boolean) => Sql;
     max: (expr: Sql, boolean?: boolean) => Sql;
     /**

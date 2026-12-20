@@ -111,3 +111,76 @@ it("refuses encrypted PEM, insecure token exchange and empty provider tokens", a
     new BigQueryAuthenticator(() => " ", undefined, fetch).authorization()
   ).rejects.toThrow(ClientInitializationError);
 });
+
+it("recovers after a stalled OAuth refresh without aborting concurrent waiters or caching stale late tokens", async () => {
+  const pair = await crypto.subtle.generateKey(
+    { ...RSA, modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) },
+    true,
+    ["sign", "verify"]
+  );
+  const credentials = {
+    client_email: "account@example.com",
+    private_key: pair.privateKey,
+    token_uri: "https://oauth.example/token",
+  };
+  let calls = 0;
+  let firstAborted = false;
+  let sendStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    sendStarted = resolve;
+  });
+  let resolveIgnored!: (response: Response) => void;
+  const auth = new BigQueryAuthenticator(
+    undefined,
+    credentials,
+    (_url, init) => {
+      calls++;
+      if (calls === 1) {
+        init.signal?.addEventListener(
+          "abort",
+          () => {
+            firstAborted = true;
+          },
+          { once: true }
+        );
+        sendStarted();
+        return new Promise<Response>((resolve) => {
+          resolveIgnored = resolve;
+        });
+      }
+      return Promise.resolve(
+        Response.json({ access_token: `fresh-${calls}`, expires_in: 3600 })
+      );
+    }
+  );
+
+  // Two concurrent callers share one exchange; aborting the first detaches #pending
+  // immediately so a third caller starts a fresh exchange without an idle gap, while
+  // keeping the first exchange alive until its last remaining waiter aborts.
+  const first = new AbortController();
+  const second = new AbortController();
+  const p1 = auth.authorization(first.signal);
+  const p2 = auth.authorization(second.signal);
+  await started;
+  first.abort(new Error("caller-1-timeout"));
+  await expect(p1).rejects.toThrow("caller-1-timeout");
+  expect(firstAborted).toBe(false);
+  expect(calls).toBe(1);
+
+  // Overlapping caller arrives while caller-2 is still waiting on the stalled exchange.
+  expect(await auth.authorization()).toBe("fresh-2");
+  expect(calls).toBe(2);
+  expect(firstAborted).toBe(false);
+
+  // Once the last waiter on the stalled exchange aborts, its AbortController fires.
+  second.abort(new Error("caller-2-timeout"));
+  await expect(p2).rejects.toThrow("caller-2-timeout");
+  expect(firstAborted).toBe(true);
+
+  // Even if the stalled first fetch ignores its abort signal and resolves late,
+  // it must not overwrite the newer cached token.
+  resolveIgnored(Response.json({ access_token: "stale-1", expires_in: 3600 }));
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(await auth.authorization()).toBe("fresh-2");
+});

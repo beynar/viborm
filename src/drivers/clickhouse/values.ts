@@ -27,19 +27,35 @@ function escaped(value: string) {
     .replaceAll("\t", "\\t")
     .replaceAll("\0", "\\0");
 }
-function scalar(value: unknown): { type: string; text: string } {
+// ClickHouse's decimal text parser can shift bound Float64 parameters by 1 ULP
+// (and underflow subnormals like Number.MIN_VALUE to 0). Send IEEE-754 bit
+// patterns as Int64 and reconstruct them with reinterpretAsFloat64.
+const FLOAT_BITS = new DataView(new ArrayBuffer(8));
+function float64Bits(value: number): string {
+  FLOAT_BITS.setFloat64(0, value, true);
+  return String(FLOAT_BITS.getBigInt64(0, true));
+}
+function scalar(
+  value: unknown,
+  exactFloatBits = false
+): { type: string; text: string; floatBits?: string } {
   switch (typeof value) {
     case "string":
       return { type: "String", text: escaped(value) };
     case "boolean":
       return { type: "Bool", text: String(value) };
-    case "number":
+    case "number": {
       if (!Number.isFinite(value))
         invalid("ClickHouse requires a finite number.");
-      return {
-        type: Number.isSafeInteger(value) ? "Int64" : "Float64",
-        text: String(value),
-      };
+      const bits = float64Bits(value);
+      return Number.isSafeInteger(value)
+        ? { type: "Int64", text: String(value), floatBits: bits }
+        : {
+            type: "Float64",
+            text: exactFloatBits ? bits : String(value),
+            floatBits: bits,
+          };
+    }
     case "bigint":
       if (BigInt.asIntN(64, value) === value)
         return { type: "Int64", text: String(value) };
@@ -67,14 +83,20 @@ function scalar(value: unknown): { type: string; text: string } {
   );
 }
 
-export function parameter(value: unknown) {
-  if (!Array.isArray(value)) return scalar(value);
+export function parameter(
+  value: unknown,
+  exactFloatBits = false
+): { type: string; text: string } {
+  if (!Array.isArray(value)) {
+    const { type, text } = scalar(value, exactFloatBits);
+    return { type, text };
+  }
   if (!value.length) invalid("ClickHouse requires a typed empty array in SQL.");
   let type: string | undefined;
   let maxWhole = 0;
   let maxScale = 0;
   const members = Array.from(value, (x: unknown) => {
-    const member = scalar(x);
+    const member = scalar(x, exactFloatBits);
     if (member.type.startsWith("Decimal(")) {
       if (type && type !== "Decimal")
         invalid("ClickHouse requires a homogeneous array.");
@@ -98,34 +120,78 @@ export function parameter(value: unknown) {
             ? "Int128"
             : undefined;
       if (!pair) invalid("ClickHouse requires a homogeneous array.");
-      // Keep mixed JS numbers (Int64 + Float64) distinct from mixed bigint + number.
-      if (pair === "Float64" && value.some((item) => typeof item !== "number"))
-        invalid("ClickHouse requires a homogeneous array.");
       type = pair;
     }
     return member;
   });
+  // Keep mixed JS numbers (Int64 + Float64) distinct from mixed bigint + number.
+  if (
+    type === "Float64" &&
+    members.some((member) => member.floatBits === undefined)
+  )
+    invalid("ClickHouse requires a homogeneous array.");
   if (type === "Decimal") {
     const precision = Math.max(1, maxWhole + maxScale);
     if (precision > 76) invalid("ClickHouse decimal exceeds 76 digits.");
     type = `Decimal(${precision}, ${maxScale})`;
   }
   const quoted = type === "String" || type!.startsWith("DateTime");
-  const items = members.map((member) =>
-    quoted ? `'${member.text.replaceAll("'", "\\'")}'` : member.text
-  );
+  const items =
+    type === "Float64" && exactFloatBits
+      ? members.map((member) => member.floatBits!)
+      : members.map((member) =>
+          quoted ? `'${member.text.replaceAll("'", "\\'")}'` : member.text
+        );
   return { type: `Array(${type})`, text: `[${items.join(",")}]` };
+}
+export function parameterSql(name: string, value: unknown): string {
+  const { type } = parameter(value);
+  if (type === "Float64") return `reinterpretAsFloat64({${name}:Int64})`;
+  if (type === "Array(Float64)")
+    return `arrayMap(x -> reinterpretAsFloat64(x), {${name}:Array(Int64)})`;
+  return `{${name}:${type}}`;
 }
 const integer = /^-?\d+$/;
 const decimal = /^-?\d+(?:\.\d+)?$/;
-function decoder(column: PhysicalType): (v: unknown) => unknown {
+function decodeFloat(v: unknown, f32: boolean): number {
+  if (typeof v === "number")
+    return Number.isFinite(v)
+      ? f32
+        ? Math.fround(v)
+        : v
+      : malformed("number");
+  if (typeof v === "string") {
+    switch (v.toLowerCase()) {
+      case "nan":
+      case "-nan":
+      case "+nan":
+        return Number.NaN;
+      case "inf":
+      case "+inf":
+      case "infinity":
+      case "+infinity":
+        return Number.POSITIVE_INFINITY;
+      case "-inf":
+      case "-infinity":
+        return Number.NEGATIVE_INFINITY;
+      default:
+        return malformed("number");
+    }
+  }
+  return malformed("number");
+}
+function decoder(
+  column: PhysicalType,
+  name: string,
+  rawType: string
+): (v: unknown) => unknown {
   switch (column.type) {
     case "nullable": {
-      const read = decoder(column.element);
+      const read = decoder(column.element, name, rawType);
       return (v) => (v === null ? null : read(v));
     }
     case "array": {
-      const read = decoder(column.element);
+      const read = decoder(column.element, name, rawType);
       return (v) => (Array.isArray(v) ? v.map(read) : malformed("array"));
     }
     case "bigint":
@@ -142,18 +208,17 @@ function decoder(column: PhysicalType): (v: unknown) => unknown {
       return (v) => (Number.isSafeInteger(v) ? v : malformed("int"));
     case "float32":
       // JSONCompact prints the shortest decimal that round-trips at 32 bits.
-      return (v) =>
-        typeof v === "number" && Number.isFinite(v)
-          ? Math.fround(v)
-          : malformed("number");
+      return (v) => decodeFloat(v, true);
     case "number":
-      return (v) => (Number.isFinite(v) ? v : malformed("number"));
+      return (v) => decodeFloat(v, false);
     case "boolean":
       return (v) => (typeof v === "boolean" ? v : malformed("boolean"));
     case "nothing":
       return () => malformed("nothing");
     case "unsupported":
-      return malformed("unsupported physical type");
+      return malformed(
+        `unsupported physical type ${rawType} for column ${name}`
+      );
     default:
       // ISO timestamps keep all source digits for raw reads. The model's
       // datetime codec truncates to JavaScript milliseconds.
@@ -174,7 +239,10 @@ export function rowDecoder<T>(meta: unknown) {
     )
       malformed("column");
     names.add(field.name);
-    return { name: field.name, read: decoder(physicalType(field.type)) };
+    return {
+      name: field.name,
+      read: decoder(physicalType(field.type), field.name, field.type),
+    };
   });
   return (row: unknown): T => {
     if (!Array.isArray(row) || row.length !== columns.length)

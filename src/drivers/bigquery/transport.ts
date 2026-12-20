@@ -20,6 +20,8 @@ interface Options {
   readonly authenticator: BigQueryAuthenticator;
 }
 
+const TOTAL_ROWS = /^\d+$/;
+
 async function answer(response: Response) {
   if (isRedirectResponse(response)) {
     const error = new ConnectionError("BigQuery unexpected redirect.", {
@@ -128,9 +130,10 @@ export class BigQueryTransport {
       const rows: T[] = [];
       let decode: ((row: unknown) => T) | undefined;
       let pageToken: string | undefined;
+      let expectedTotal: bigint | undefined;
       const seen = new Set<string>();
       for (;;) {
-        bearer = `Bearer ${await authenticator.authorization()}`;
+        bearer = `Bearer ${await authenticator.authorization(controller.signal)}`;
         const remaining =
           deadline === undefined ? undefined : deadline - Date.now();
         if (remaining !== undefined && remaining <= 0) timedOut();
@@ -196,6 +199,17 @@ export class BigQueryTransport {
             model && model !== "$raw" ? "model" : "raw"
           );
         }
+        if (data.totalRows !== undefined) {
+          if (
+            typeof data.totalRows !== "string" ||
+            !TOTAL_ROWS.test(data.totalRows)
+          )
+            malformed("totalRows");
+          const total = BigInt(data.totalRows);
+          if (expectedTotal !== undefined && expectedTotal !== total)
+            malformed("totalRows");
+          expectedTotal = total;
+        }
         if (data.rows !== undefined) {
           if (!Array.isArray(data.rows)) malformed("rows");
           for (const row of data.rows) {
@@ -203,7 +217,14 @@ export class BigQueryTransport {
             rows.push(decode(row));
           }
         }
-        if (data.pageToken === undefined || data.pageToken === "") return rows;
+        if (data.pageToken === undefined || data.pageToken === "") {
+          if (
+            expectedTotal !== undefined &&
+            BigInt(rows.length) !== expectedTotal
+          )
+            malformed("incomplete rows");
+          return rows;
+        }
         if (!(jobId && nonEmpty(data.pageToken)) || seen.has(data.pageToken))
           malformed("pagination");
         pageToken = data.pageToken;

@@ -28,6 +28,9 @@ it("sends a single multipart POST without interpolating parameters or credential
         max_result_rows: "100",
         session_timezone: "UTC",
         date_time_output_format: "iso",
+        output_format_json_quote_64bit_integers: "1",
+        output_format_json_quote_decimals: "1",
+        output_format_json_quote_denormals: "1",
         readonly: "1",
         default_format: "JSONCompact",
       });
@@ -90,6 +93,7 @@ it("rejects unsafe configuration before connecting", () => {
     "default_format",
     "date_time_output_format",
     "output_format_json_quote_decimals",
+    "output_format_json_quote_denormals",
   ])
     expect(() => new ClickHouseDriver({ url, settings: { [key]: 0 } })).toThrow(
       ClientInitializationError

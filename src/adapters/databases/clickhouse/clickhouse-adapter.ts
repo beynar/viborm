@@ -137,9 +137,12 @@ function array(items: Sql[]) {
   return new CarriedTuple(sql`tuple(${sql.join(members, ", ")})`);
 }
 // The engine supplies exact decimal list members as canonical text.
-// Compare list elements in the text domain to avoid signed/unsigned and
-// decimal/string coercions. Temporal lists compare as instants.
+// Compare string/bigint/decimal lists in the text domain to avoid
+// signed/unsigned and decimal/string coercions, while comparing floating and
+// JS number lists in Float64 so Float32 values round-trip identically to
+// scalar comparisons. Temporal lists compare as instants.
 class TextList extends Sql {}
+class NumberList extends Sql {}
 const list: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
   if (!values.length) return sql.raw("[]");
   if (temporal === "date" || temporal === "datetime") {
@@ -148,14 +151,21 @@ const list: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
       ? sql`arrayMap(x -> toDate32(x), ${values})`
       : sql`arrayMap(x -> parseDateTime64BestEffort(x, 3, 'UTC'), ${values})`;
   }
+  if (typeof values[0] === "number")
+    return new NumberList(["arrayMap(x -> toFloat64(x), ", ")"], [values]);
   return new TextList(
     ["arrayMap(x -> concat(x, ''), ", ")"],
     [typeof values[0] === "bigint" ? values.map(String) : values]
   );
 };
 const stringList = (expr: Sql) => sql`arrayMap(x -> concat(x, ''), ${expr})`;
+const floatList = (expr: Sql) => sql`arrayMap(x -> toFloat64(x), ${expr})`;
 const listColumn = (column: Sql, values: Sql) =>
-  values instanceof TextList ? stringList(column) : column;
+  values instanceof TextList
+    ? stringList(column)
+    : values instanceof NumberList
+      ? floatList(column)
+      : column;
 const cast = createCastExpression({
   text: "String",
   integer: "Int32",
@@ -238,7 +248,8 @@ export class ClickHouseAdapter implements DatabaseAdapter {
   aggregates: DatabaseAdapter["aggregates"] = {
     ...createAggregateFunctions("inf"),
     sum: exactSum,
-    avg: (column) => sql`avgOrNull(${column})`,
+    avg: (column, integer) =>
+      integer ? sql`avgOrNull(toInt256(${column}))` : sql`avgOrNull(${column})`,
     min: (column) => sql`minOrNull(${column})`,
     max: (column) => sql`maxOrNull(${column})`,
     decimalAvg,
@@ -276,7 +287,7 @@ export class ClickHouseAdapter implements DatabaseAdapter {
     hasSome: (column, values) =>
       sql`hasAny(${listColumn(column, values)}, ${values})`,
     isEmpty: (column) => sql`empty(${column})`,
-    exactNumericProjection: stringList,
+    exactNumericProjection: identitySql,
     length: (column) => sql`length(${column})`,
     get: (column, index) => sql`arrayElementOrNull(${column}, ${index} + 1)`,
     push: write,
@@ -329,6 +340,7 @@ export class ClickHouseAdapter implements DatabaseAdapter {
   capabilities: DatabaseAdapter["capabilities"] = {
     namesQualifiedColumns: true,
     carriesDocumentsAsArrays: true,
+    supportsNullableArrays: false,
     supportsReturning: false,
     supportsCteWithMutations: false,
     supportsFullOuterJoin: true,

@@ -392,7 +392,7 @@ it("encodes non-GoogleSQL and prefix-colliding aliases case-insensitively withou
     access.toUpperCase(),
     "é",
   ];
-  const encoded = samples.map(encodeBigQueryAlias);
+  const encoded = samples.map((name) => encodeBigQueryAlias(name));
   for (const alias of encoded) expect(alias).toMatch(ENCODED_ALIAS);
   expect(mixed.toLowerCase()).not.toBe(access.toLowerCase());
   const lower = new Set([

@@ -307,6 +307,66 @@ it("maps REST reasons, including errors returned with HTTP success", async () =>
   expect(rejected).toBeInstanceOf(ConnectionError);
   expect(readSuppressedFailures(rejected)).toEqual([cancelFailure]);
 });
+it("recovers on subsequent queries after a stalled OAuth exchange times out", async () => {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      hash: "SHA-256",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+    },
+    true,
+    ["sign", "verify"]
+  );
+  let oauthCalls = 0;
+  let queryCalls = 0;
+  const send: Send = async (url, init) => {
+    if (url === "https://oauth.example/token") {
+      oauthCalls++;
+      if (oauthCalls === 1)
+        return new Promise<Response>(() => {
+          /* stall first OAuth exchange */
+        });
+      return Response.json({
+        access_token: "recovered-token",
+        expires_in: 3600,
+      });
+    }
+    queryCalls++;
+    expect(new Headers(init.headers).get("Authorization")).toBe(
+      "Bearer recovered-token"
+    );
+    return Response.json({ ...complete, totalRows: "1" });
+  };
+  const authenticator = new BigQueryAuthenticator(
+    undefined,
+    {
+      client_email: "reader@example.com",
+      private_key: pair.privateKey,
+      token_uri: "https://oauth.example/token",
+    },
+    send
+  );
+  const client = new BigQueryTransport({
+    ...options,
+    endpoint: "https://example.test",
+    authenticator,
+    fetch: send,
+    timeout: 60,
+  });
+  // Fire overlapping requests every 25ms (no idle gap longer than the 60ms timeout).
+  const launched: Promise<unknown>[] = [];
+  for (let i = 0; i < 6; i++) {
+    launched.push(client.run("SELECT 1", []).catch((error: unknown) => error));
+    if (i < 5) await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const outcomes = await Promise.all(launched);
+  expect(outcomes[0]).toMatchObject({ code: VibORMErrorCode.QUERY_TIMEOUT });
+  expect(outcomes.at(-1)).toEqual([{ id: 1n }]);
+  expect(oauthCalls).toBeGreaterThanOrEqual(2);
+  expect(queryCalls).toBeGreaterThanOrEqual(2);
+});
+
 it("rejects malformed or incomplete responses", async () => {
   for (const data of [
     {},
@@ -317,11 +377,42 @@ it("rejects malformed or incomplete responses", async () => {
     { ...complete, schema: null },
     { ...complete, pageToken: "p" },
     { ...complete, jobReference: job, pageToken: "loop" },
+    { ...complete, totalRows: "2" },
+    { ...complete, totalRows: "0" },
+    { ...complete, totalRows: "-1" },
+    { ...complete, totalRows: "bad" },
+    { ...complete, totalRows: 1 },
+    { jobComplete: true, totalRows: "1", schema: complete.schema },
   ]) {
     await expect(
       transport(async () => Response.json(data)).run("x", [])
     ).rejects.toMatchObject({ code: VibORMErrorCode.QUERY_RESULT_INVALID });
   }
+  // Multi-page totalRows disagreement must be rejected.
+  const mismatch = [
+    { ...complete, jobReference: job, totalRows: "2", pageToken: "p1" },
+    { jobComplete: true, totalRows: "3", rows: [{ f: [{ v: "2" }] }] },
+  ];
+  await expect(
+    transport(async () => Response.json(mismatch.shift())).run("x", [])
+  ).rejects.toMatchObject({ code: VibORMErrorCode.QUERY_RESULT_INVALID });
+  // Consistent multi-page totalRows and zero-row completed responses succeed.
+  const validPages = [
+    { ...complete, jobReference: job, totalRows: "2", pageToken: "p1" },
+    { jobComplete: true, totalRows: "2", rows: [{ f: [{ v: "2" }] }] },
+  ];
+  expect(
+    await transport(async () => Response.json(validPages.shift())).run("x", [])
+  ).toEqual([{ id: 1n }, { id: 2n }]);
+  expect(
+    await transport(async () =>
+      Response.json({
+        jobComplete: true,
+        totalRows: "0",
+        schema: complete.schema,
+      })
+    ).run("x", [])
+  ).toEqual([]);
 });
 it("validates options before sending, preserving exact byte limits", async () => {
   for (const overrides of [

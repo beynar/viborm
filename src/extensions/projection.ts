@@ -203,12 +203,18 @@ export const projectionOf = (domain: PreparedDomain) => {
       const gate = gatesOf(model)?.get(field);
       const holds = gate && gateHolds(q, model, gate, alias, true);
       const a = q.adapter;
-      return holds === undefined
-        ? column
-        : a.expressions.caseWhen(
-            [{ when: holds, then: column }],
-            a.literals.null()
-          );
+      if (holds === undefined) return column;
+      if (
+        a.capabilities.supportsNullableArrays === false &&
+        q.schema.physicalField(model, field).state.array
+      )
+        throw new UnsupportedOperationError(
+          `Cannot guard array field '${model["~"].names.ts}.${field}' in a SQL expression on this adapter.`
+        );
+      return a.expressions.caseWhen(
+        [{ when: holds, then: column }],
+        a.literals.null()
+      );
     },
     /**
      * The folded read-gate predicate for `field` on `model` at `alias`:

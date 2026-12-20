@@ -1,5 +1,9 @@
 import { physicalType } from "@drivers/clickhouse/types";
-import { parameter, rowDecoder } from "@drivers/clickhouse/values";
+import {
+  parameter,
+  parameterSql,
+  rowDecoder,
+} from "@drivers/clickhouse/values";
 import { QueryError, VibORMErrorCode } from "@errors";
 import { Decimal } from "@validation/primitives/decimal-value";
 import { expect, it } from "vitest";
@@ -54,6 +58,31 @@ it("binds exact values and refuses ambiguous or lossy inputs", () => {
     type: "Array(Float64)",
     text: "[1,1.5]",
   });
+  expect(parameter(1.25)).toEqual({
+    type: "Float64",
+    text: "1.25",
+  });
+  expect(parameter([1, 1.5], true)).toEqual({
+    type: "Array(Float64)",
+    text: "[4607182418800017408,4609434218613702656]",
+  });
+  expect(parameter(Number.MIN_VALUE, true)).toEqual({
+    type: "Float64",
+    text: "1",
+  });
+  // Shadowed array methods (map/some) on a caller array must not break encoding.
+  const shadowed = Object.assign([1, 1.5], { map: "label", some: "label" });
+  expect(parameter(shadowed, true)).toEqual({
+    type: "Array(Float64)",
+    text: "[4607182418800017408,4609434218613702656]",
+  });
+  expect(parameterSql("p0", Number.MIN_VALUE)).toBe(
+    "reinterpretAsFloat64({p0:Int64})"
+  );
+  expect(parameterSql("p1", [1, 1.5])).toBe(
+    "arrayMap(x -> reinterpretAsFloat64(x), {p1:Array(Int64)})"
+  );
+  expect(parameterSql("p2", 42)).toBe("{p2:Int64}");
   expect(parameter([new Decimal("1.2"), new Decimal("12.34")])).toEqual({
     type: "Array(Decimal(4, 2))",
     text: "[1.2,12.34]",
@@ -102,6 +131,50 @@ it("restores Float32 precision from JSON without rounding Float64", () => {
     f: [Math.fround(0.1), null],
     g: 0.1,
   });
+});
+it("decodes ClickHouse quoted denormal floats across Float32, Float64, Nullable and Array", () => {
+  const read = rowDecoder<{
+    f32: number[];
+    f64: number[];
+    opt: (number | null)[];
+  }>([
+    { name: "f32", type: "Array(Float32)" },
+    { name: "f64", type: "Array(Float64)" },
+    { name: "opt", type: "Array(Nullable(Float64))" },
+  ]);
+  const row = read([
+    ["nan", "-nan", "+nan", "inf", "+inf", "-inf"],
+    ["NaN", "Infinity", "+Infinity", "-Infinity"],
+    [null, "nan", "inf", "-inf"],
+  ]);
+  expect(Number.isNaN(row.f32[0])).toBe(true);
+  expect(Number.isNaN(row.f32[1])).toBe(true);
+  expect(Number.isNaN(row.f32[2])).toBe(true);
+  expect(row.f32.slice(3)).toEqual([
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]);
+  expect(Number.isNaN(row.f64[0])).toBe(true);
+  expect(row.f64.slice(1)).toEqual([
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]);
+  expect(row.opt[0]).toBeNull();
+  expect(Number.isNaN(row.opt[1])).toBe(true);
+  expect(row.opt.slice(2)).toEqual([
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]);
+  expect(() => rowDecoder([{ name: "x", type: "Float64" }])(["1.5"])).toThrow(
+    QueryError
+  );
+});
+it("names the physical type and column when rejecting unsupported result columns", () => {
+  expect(() =>
+    rowDecoder([{ name: "bad_col", type: "Map(String, String)" }])
+  ).toThrow("unsupported physical type Map(String, String) for column bad_col");
 });
 it("compiles one decoder for every row, including a literal __proto__ column", () => {
   const read = rowDecoder([

@@ -4,6 +4,9 @@ import { introspectSchema } from "@migrations/introspect";
 import { parseSchema } from "@schema/json";
 import { expect, it } from "vitest";
 
+const SCOPED_COLUMNS =
+  /default_kind != 'EPHEMERAL'.*has\(\{p1:Array\(String\)\}, table\)/;
+
 it("introspects escaped enums and exact scalar arrays without a key", async () => {
   const queries: string[] = [];
   const driver = new ClickHouseDriver({
@@ -44,6 +47,7 @@ it("introspects escaped enums and exact scalar arrays without a key", async () =
   });
   const { document, skipped, warnings } = await introspectSchema({ driver });
   expect(queries).toHaveLength(2);
+  expect(queries[1]).toContain("default_kind != 'EPHEMERAL'");
   expect(document.models.event).toMatchObject({
     readOnly: true,
     fields: {
@@ -83,7 +87,7 @@ it("binds table names in both catalog queries and skips columns for missing tabl
   await introspectSchema({ driver, tables: ["event", "other"] });
   expect(requests.map((form) => form.get("query"))).toEqual([
     expect.stringContaining("has({p1:Array(String)}, name)"),
-    expect.stringContaining("has({p1:Array(String)}, table)"),
+    expect.stringMatching(SCOPED_COLUMNS),
   ]);
   for (const form of requests) {
     expect(form.get("param_p0")).toBe("sales");

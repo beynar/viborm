@@ -115,12 +115,18 @@ it("refuses dates and temporal list members that ClickHouse would clamp", () => 
 it("uses nullable aggregates and an exact coefficient quotient for averages", () => {
   const a = adapter.aggregates;
   expect(
-    [a.sum(c), a.avg(c), a.min(c), a.max(c), adapter.json.array([c, v])].map(
-      render
-    )
+    [
+      a.sum(c),
+      a.avg(c),
+      a.avg(c, true),
+      a.min(c),
+      a.max(c),
+      adapter.json.array([c, v]),
+    ].map(render)
   ).toEqual([
     expect.stringContaining("sumOrNull((c * toDecimal256(1, 0))) + throwIf("),
     "avgOrNull(c)",
+    "avgOrNull(toInt256(c))",
     "minOrNull(c)",
     "maxOrNull(c)",
     "toJSONString(tuple(c, v))",
@@ -134,6 +140,9 @@ it("renders arrays, sets and joins", () => {
   const x = "arrayMap(x -> concat(x, ''), c)";
   expect(render(adapter.operators.eq(c, a.value(["1.2"])))).toBe(
     `${x} = arrayMap(x -> concat(x, ''), ?)`
+  );
+  expect(render(adapter.operators.eq(c, a.value([0.1])))).toBe(
+    "arrayMap(x -> toFloat64(x), c) = arrayMap(x -> toFloat64(x), ?)"
   );
   expect(render(adapter.operators.eq(c, v))).toBe("c = v");
   expect(a.value([1n]).values).toEqual([["1"]]);
@@ -154,6 +163,7 @@ it("renders arrays, sets and joins", () => {
       a.hasEvery(c, v),
       a.hasSome(c, v),
       a.isEmpty(c),
+      a.exactNumericProjection(c),
       a.length(c),
       a.get(c, v),
     ].map(render)
@@ -166,9 +176,11 @@ it("renders arrays, sets and joins", () => {
     "hasAll(c, v)",
     "hasAny(c, v)",
     "empty(c)",
+    "c",
     "length(c)",
     "arrayElementOrNull(c, v + 1)",
   ]);
+  expect(adapter.capabilities.supportsNullableArrays).toBe(false);
   expect(
     [
       set.union(c, v),

@@ -4176,7 +4176,9 @@ export class SqlQueries extends Queries {
           where: this.lowerWhere(model, args.where, alias),
         });
         const query: Query = {
-          sql: this.#selClause(this.#named(this.#op.exists(rows), "_count")),
+          sql: this.#selClause(
+            this.#named(this.#op.exists(rows), this.projectAlias("_count"))
+          ),
           shape: { kind: "object", fields: { _count: BOOLEAN_LEAF } },
           expectedRows: oneRow(),
         };
@@ -4377,7 +4379,7 @@ export class SqlQueries extends Queries {
       case "_avg":
         return state?.type === "decimal" && state.decimal
           ? ag.decimalAvg(column!, state.decimal)
-          : ag.avg(column!);
+          : ag.avg(column!, state?.type === "int" || state?.type === "bigint");
     }
   }
   override selectSeries(

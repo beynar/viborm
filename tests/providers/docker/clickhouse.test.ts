@@ -85,7 +85,7 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
         `INSERT INTO ${database}.post VALUES (1,1,'Alpha',NULL,['one','two'],1.24,9223372036854775807,true,NULL),(2,1,'BETA','b',[],1.25,9223372036854775807,false,NULL),(3,2,'other','a',['two'],1.26,1,true,'2020-01-01 01:02:03.123')`
       );
       await admin(
-        `CREATE USER ${username} IDENTIFIED BY 'test' SETTINGS readonly=1, session_timezone='UTC',date_time_output_format='iso',max_execution_time=30,output_format_json_quote_64bit_integers=1,output_format_json_quote_decimals=1`
+        `CREATE USER ${username} IDENTIFIED BY 'test' SETTINGS readonly=1, session_timezone='UTC',date_time_output_format='iso',max_execution_time=30,output_format_json_quote_64bit_integers=1,output_format_json_quote_decimals=1,output_format_json_quote_denormals=1`
       );
       await admin(`GRANT SELECT ON ${database}.* TO ${username}`);
     });
@@ -342,14 +342,267 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
       }
     });
 
-    it("matches a Float32 using the value returned by the driver", async () => {
-      await admin(`CREATE TABLE ${database}.floats (f Float32) ENGINE=Memory`);
-      await admin(`INSERT INTO ${database}.floats VALUES (0.1)`);
-      const floats = s.model({ f: s.number() }).readOnly();
+    it("matches Float32 and Float64 scalars without decimal ULP drift", async () => {
+      await admin(
+        `CREATE TABLE ${database}.floats (f Float32, g Float64) ENGINE=Memory`
+      );
+      await admin(`INSERT INTO ${database}.floats VALUES (0.1, 0), (1e-18, 0)`);
+      const floats = s.model({ f: s.number(), g: s.number() }).readOnly();
       const client = createClient({ ...options, schema: { floats } });
-      const [row] = await client.floats.findMany();
-      expect(row?.f).toBe(Math.fround(0.1));
-      expect(await client.floats.count({ where: { f: row!.f } })).toBe(1);
+      const rows = await client.floats.findMany({ orderBy: { f: "asc" } });
+      expect(rows.map((r) => r.f)).toEqual([
+        Math.fround(1e-18),
+        Math.fround(0.1),
+      ]);
+      expect(await client.floats.count({ where: { f: rows[0]!.f } })).toBe(1);
+      expect(await client.floats.count({ where: { f: rows[1]!.f } })).toBe(1);
+      expect(
+        await client.floats.count({ where: { g: Number.MIN_VALUE } })
+      ).toBe(0);
+      // Verbatim $queryRawUnsafe binds decimal Float64 parameters directly.
+      expect(
+        await client.$queryRawUnsafe<{ f: number; a: number[] }>(
+          "SELECT {p0:Float64} AS f, {p1:Array(Float64)} AS a",
+          1.25,
+          [1, 1.5]
+        )
+      ).toEqual([{ f: 1.25, a: [1, 1.5] }]);
+    });
+
+    it("computes _avg on Int64 and UInt64 without 64-bit wrap or cancellation loss", async () => {
+      await admin(
+        `CREATE TABLE ${database}.bigavg (grp String, i64 Int64, opt Nullable(Int64), u64 UInt64, flt Float64) ENGINE=Memory`
+      );
+      await admin(
+        `INSERT INTO ${database}.bigavg VALUES ('a', 1700000000000000000, 1700000000000000000, 18446744073709551615, 1.5), ('a', 1700000000000000000, NULL, 5, 2.5), ('a', 1700000000000000000, 1700000000000000000, 5, 1.5), ('a', 1700000000000000000, 1700000000000000000, 0, 2.5), ('a', 1700000000000000000, 1700000000000000000, 0, 1.5), ('a', 1700000000000000000, 1700000000000000000, 0, 2.5), ('cancel', 9223372036854775807, 9223372036854775807, 0, 1.0), ('cancel', -9223372036854775806, -9223372036854775806, 0, 3.0)`
+      );
+      const bigavg = s
+        .model({
+          grp: s.string(),
+          i64: s.bigInt(),
+          opt: s.bigInt().nullable(),
+          u64: s.bigInt(),
+          flt: s.number(),
+        })
+        .readOnly();
+      const client = createClient({ ...options, schema: { bigavg } });
+      const agg = await client.bigavg.aggregate({
+        where: { grp: "a" },
+        _avg: { i64: true, opt: true, u64: true, flt: true },
+      });
+      expect(agg._avg.i64).toBe(1.7e18);
+      expect(agg._avg.opt).toBe(1.7e18);
+      expect(agg._avg.u64).toBeCloseTo(
+        Number(18_446_744_073_709_551_625n) / 6,
+        -10
+      );
+      expect(agg._avg.flt).toBe(2);
+      const cancelled = await client.bigavg.aggregate({
+        where: { grp: "cancel" },
+        _avg: { i64: true, opt: true, flt: true },
+      });
+      expect(cancelled._avg.i64).toBe(0.5);
+      expect(cancelled._avg.opt).toBe(0.5);
+      expect(cancelled._avg.flt).toBe(2);
+      const grouped = await client.bigavg.groupBy({
+        by: ["grp"],
+        _avg: { i64: true },
+        having: { i64: { _avg: { gt: 0 } } },
+        orderBy: { grp: "asc" },
+      });
+      expect(grouped).toEqual([
+        { grp: "a", _avg: { i64: 1.7e18 } },
+        { grp: "cancel", _avg: { i64: 0.5 } },
+      ]);
+    });
+
+    it("preserves Float32 precision in Array(Float32) reads and filters alongside exact integer and decimal arrays", async () => {
+      await admin(
+        `CREATE TABLE ${database}.numarr (f32s Array(Float32), f64s Array(Float64), u32s Array(UInt32), i64s Array(Int64), decs Array(Decimal(20,2))) ENGINE=Memory`
+      );
+      await admin(
+        `INSERT INTO ${database}.numarr VALUES ([0.1, 0.2, 1e-18], [0], [1, 2], [9223372036854775807, -9223372036854775808], [123456789012345678.90])`
+      );
+      const numarr = s
+        .model({
+          f32s: s.number().array(),
+          f64s: s.number().array(),
+          u32s: s.int().array(),
+          i64s: s.bigInt().array(),
+          decs: s.decimal({ precision: 20, scale: 2 }).array(),
+        })
+        .readOnly();
+      const client = createClient({ ...options, schema: { numarr } });
+      const [row] = await client.numarr.findMany();
+      const tiny = Math.fround(1e-18);
+      expect(row?.f32s).toEqual([Math.fround(0.1), Math.fround(0.2), tiny]);
+      expect(row?.f64s).toEqual([0]);
+      expect(row?.u32s).toEqual([1, 2]);
+      expect(row?.i64s).toEqual([9223372036854775807n, -9223372036854775808n]);
+      expect(row?.decs.map(String)).toEqual(["123456789012345678.9"]);
+      for (const where of [
+        { f32s: { equals: row!.f32s } },
+        { f32s: { hasEvery: row!.f32s } },
+        { f32s: { hasEvery: [tiny] } },
+        { f32s: { hasSome: [row!.f32s[0]!] } },
+        { f32s: { hasSome: [tiny] } },
+        { f32s: { has: row!.f32s[0]! } },
+        { f32s: { has: tiny } },
+      ])
+        expect(await client.numarr.count({ where })).toBe(1);
+      // Subnormal Number.MIN_VALUE must never underflow to 0 on ClickHouse.
+      for (const where of [
+        { f64s: { equals: [Number.MIN_VALUE] } },
+        { f64s: { hasEvery: [Number.MIN_VALUE] } },
+        { f64s: { hasSome: [Number.MIN_VALUE] } },
+        { f64s: { has: Number.MIN_VALUE } },
+        { u32s: { equals: [-1] } },
+      ])
+        expect(await client.numarr.count({ where })).toBe(0);
+    });
+
+    it("skips EPHEMERAL columns during introspection while keeping MATERIALIZED and ALIAS columns", async () => {
+      await admin(
+        `CREATE TABLE ${database}.ephemeral_demo (id Int32, raw_in String EPHEMERAL '', upper_val String DEFAULT upper(raw_in), mat Int64 MATERIALIZED toInt64(id) * 10, aliased String ALIAS concat('k:', upper_val)) ENGINE=MergeTree ORDER BY id`
+      );
+      await admin(
+        `INSERT INTO ${database}.ephemeral_demo (id, raw_in) VALUES (7, 'hi')`
+      );
+      const { document } = await introspectSchema({
+        driver: new ClickHouseDriver(options),
+        tables: ["ephemeral_demo"],
+      });
+      const fields = document.models.ephemeral_demo?.fields;
+      expect(fields).toBeDefined();
+      expect(fields).not.toHaveProperty("raw_in");
+      expect(Object.keys(fields!).sort()).toEqual([
+        "aliased",
+        "id",
+        "mat",
+        "upper_val",
+      ]);
+      const client = createClient({
+        ...options,
+        schema: parseSchema(document, { validate: true }),
+      });
+      expect(await client.ephemeral_demo!.findMany()).toEqual([
+        { id: 7, upper_val: "HI", mat: 70n, aliased: "k:HI" },
+      ]);
+    });
+
+    it("returns denormal floats in raw queries and rejects them cleanly in model reads including Nullable(Float64)", async () => {
+      await admin(
+        `CREATE TABLE ${database}.denormals (id Int32, f Float64, opt Nullable(Float64), f32 Float32, arr Array(Float64)) ENGINE=Memory`
+      );
+      await admin(
+        `INSERT INTO ${database}.denormals VALUES (1, 1.5, NULL, 0.5, [1.5]), (2, nan, nan, nan, [nan]), (3, inf, inf, inf, [inf]), (4, -inf, -inf, -inf, [-inf])`
+      );
+      const denormals = s
+        .model({
+          id: s.int(),
+          f: s.number(),
+          opt: s.number().nullable(),
+          f32: s.number(),
+          arr: s.number().array(),
+        })
+        .readOnly();
+      const client = createClient({ ...options, schema: { denormals } });
+      const raw = await client.$queryRaw<{
+        id: number;
+        f: number;
+        opt: number | null;
+        f32: number;
+        arr: number[];
+      }>`SELECT id, f, opt, f32, arr FROM denormals ORDER BY id`;
+      expect(raw[0]).toEqual({
+        id: 1,
+        f: 1.5,
+        opt: null,
+        f32: 0.5,
+        arr: [1.5],
+      });
+      expect(Number.isNaN(raw[1]!.f)).toBe(true);
+      expect(Number.isNaN(raw[1]!.opt)).toBe(true);
+      expect(Number.isNaN(raw[1]!.f32)).toBe(true);
+      expect(Number.isNaN(raw[1]!.arr[0])).toBe(true);
+      expect(raw[2]).toEqual({
+        id: 3,
+        f: Number.POSITIVE_INFINITY,
+        opt: Number.POSITIVE_INFINITY,
+        f32: Number.POSITIVE_INFINITY,
+        arr: [Number.POSITIVE_INFINITY],
+      });
+      expect(raw[3]).toEqual({
+        id: 4,
+        f: Number.NEGATIVE_INFINITY,
+        opt: Number.NEGATIVE_INFINITY,
+        f32: Number.NEGATIVE_INFINITY,
+        arr: [Number.NEGATIVE_INFINITY],
+      });
+
+      // Genuine NULL in Nullable(Float64) still reads cleanly.
+      expect(await client.denormals.findMany({ where: { id: 1 } })).toEqual([
+        { id: 1, f: 1.5, opt: null, f32: 0.5, arr: [1.5] },
+      ]);
+
+      // Non-finite floats in Float64, Nullable(Float64), Float32, and Array(Float64)
+      // must fail cleanly instead of silently becoming null.
+      for (const id of [2, 3, 4]) {
+        for (const select of [
+          { opt: true },
+          { f: true },
+          { f32: true },
+          { arr: true },
+        ] as const) {
+          await expect(
+            client.denormals.findMany({ where: { id }, select })
+          ).rejects.toMatchObject({
+            code: VibORMErrorCode.QUERY_RESULT_INVALID,
+          });
+        }
+      }
+    });
+
+    it("gates array fields on projection and refuses SQL-guarded array expressions before HTTP", async () => {
+      const gated = db
+        .$extends(
+          permissions({
+            actor: v.object({ id: v.number() }),
+            models: {
+              post: {
+                read: true,
+                seeTags: { authorId: { actor: "id" } },
+                fields: { tags: { read: "seeTags" } },
+                actions: { read: [], seeTags: [] },
+              },
+            },
+          })
+        )
+        .$as({ id: 1 });
+      const rows = await gated.post.findMany({ orderBy: { id: "asc" } });
+      expect(rows.map((r) => ({ id: r.id, tags: r.tags }))).toEqual([
+        { id: 1, tags: ["one", "two"] },
+        { id: 2, tags: [] },
+        { id: 3, tags: undefined },
+      ]);
+      await expect(
+        gated.post.findMany({
+          where: { id: 3 },
+          select: { id: true, tags: true },
+        })
+      ).rejects.toThrow(ValidationError);
+
+      const start = requests.length;
+      for (const pending of [
+        gated.post.findMany({ where: { tags: { has: "two" } } }),
+        gated.post.findMany({ where: { tags: { isEmpty: true } } }),
+        gated.post.findMany({ orderBy: { tags: "asc" } }),
+        gated.post.findMany({ distinct: ["tags"] }),
+        gated.post.count({ select: { tags: true } }),
+        gated.post.groupBy({ by: ["authorId"], _count: true }),
+      ])
+        await expect(pending).rejects.toBeInstanceOf(UnsupportedOperationError);
+      expect(requests).toHaveLength(start);
     });
 
     it("preserves trailing NUL bytes when filtering padded FixedString columns", async () => {
