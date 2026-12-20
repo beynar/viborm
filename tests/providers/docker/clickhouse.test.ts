@@ -342,14 +342,23 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
       }
     });
 
-    it("matches a Float32 using the value returned by the driver", async () => {
-      await admin(`CREATE TABLE ${database}.floats (f Float32) ENGINE=Memory`);
-      await admin(`INSERT INTO ${database}.floats VALUES (0.1)`);
-      const floats = s.model({ f: s.number() }).readOnly();
+    it("matches Float32 and Float64 scalars without decimal ULP drift", async () => {
+      await admin(
+        `CREATE TABLE ${database}.floats (f Float32, g Float64) ENGINE=Memory`
+      );
+      await admin(`INSERT INTO ${database}.floats VALUES (0.1, 0), (1e-18, 0)`);
+      const floats = s.model({ f: s.number(), g: s.number() }).readOnly();
       const client = createClient({ ...options, schema: { floats } });
-      const [row] = await client.floats.findMany();
-      expect(row?.f).toBe(Math.fround(0.1));
-      expect(await client.floats.count({ where: { f: row!.f } })).toBe(1);
+      const rows = await client.floats.findMany({ orderBy: { f: "asc" } });
+      expect(rows.map((r) => r.f)).toEqual([
+        Math.fround(1e-18),
+        Math.fround(0.1),
+      ]);
+      expect(await client.floats.count({ where: { f: rows[0]!.f } })).toBe(1);
+      expect(await client.floats.count({ where: { f: rows[1]!.f } })).toBe(1);
+      expect(
+        await client.floats.count({ where: { g: Number.MIN_VALUE } })
+      ).toBe(0);
     });
 
     it("computes _avg on Int64 and UInt64 without 64-bit wrap or cancellation loss", async () => {
@@ -401,14 +410,15 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
 
     it("preserves Float32 precision in Array(Float32) reads and filters alongside exact integer and decimal arrays", async () => {
       await admin(
-        `CREATE TABLE ${database}.numarr (f32s Array(Float32), u32s Array(UInt32), i64s Array(Int64), decs Array(Decimal(20,2))) ENGINE=Memory`
+        `CREATE TABLE ${database}.numarr (f32s Array(Float32), f64s Array(Float64), u32s Array(UInt32), i64s Array(Int64), decs Array(Decimal(20,2))) ENGINE=Memory`
       );
       await admin(
-        `INSERT INTO ${database}.numarr VALUES ([0.1, 0.2], [1, 2], [9223372036854775807, -9223372036854775808], [123456789012345678.90])`
+        `INSERT INTO ${database}.numarr VALUES ([0.1, 0.2, 1e-18], [0], [1, 2], [9223372036854775807, -9223372036854775808], [123456789012345678.90])`
       );
       const numarr = s
         .model({
           f32s: s.number().array(),
+          f64s: s.number().array(),
           u32s: s.int().array(),
           i64s: s.bigInt().array(),
           decs: s.decimal({ precision: 20, scale: 2 }).array(),
@@ -416,27 +426,31 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
         .readOnly();
       const client = createClient({ ...options, schema: { numarr } });
       const [row] = await client.numarr.findMany();
-      expect(row?.f32s).toEqual([Math.fround(0.1), Math.fround(0.2)]);
+      const tiny = Math.fround(1e-18);
+      expect(row?.f32s).toEqual([Math.fround(0.1), Math.fround(0.2), tiny]);
+      expect(row?.f64s).toEqual([0]);
       expect(row?.u32s).toEqual([1, 2]);
       expect(row?.i64s).toEqual([9223372036854775807n, -9223372036854775808n]);
       expect(row?.decs.map(String)).toEqual(["123456789012345678.9"]);
-      expect(
-        await client.numarr.count({ where: { f32s: { equals: row!.f32s } } })
-      ).toBe(1);
-      expect(
-        await client.numarr.count({ where: { f32s: { hasEvery: row!.f32s } } })
-      ).toBe(1);
-      expect(
-        await client.numarr.count({
-          where: { f32s: { hasSome: [row!.f32s[0]!] } },
-        })
-      ).toBe(1);
-      expect(
-        await client.numarr.count({ where: { f32s: { has: row!.f32s[0]! } } })
-      ).toBe(1);
-      expect(
-        await client.numarr.count({ where: { u32s: { equals: [-1] } } })
-      ).toBe(0);
+      for (const where of [
+        { f32s: { equals: row!.f32s } },
+        { f32s: { hasEvery: row!.f32s } },
+        { f32s: { hasEvery: [tiny] } },
+        { f32s: { hasSome: [row!.f32s[0]!] } },
+        { f32s: { hasSome: [tiny] } },
+        { f32s: { has: row!.f32s[0]! } },
+        { f32s: { has: tiny } },
+      ])
+        expect(await client.numarr.count({ where })).toBe(1);
+      // Subnormal Number.MIN_VALUE must never underflow to 0 on ClickHouse.
+      for (const where of [
+        { f64s: { equals: [Number.MIN_VALUE] } },
+        { f64s: { hasEvery: [Number.MIN_VALUE] } },
+        { f64s: { hasSome: [Number.MIN_VALUE] } },
+        { f64s: { has: Number.MIN_VALUE } },
+        { u32s: { equals: [-1] } },
+      ])
+        expect(await client.numarr.count({ where })).toBe(0);
     });
 
     it("skips EPHEMERAL columns during introspection while keeping MATERIALIZED and ALIAS columns", async () => {

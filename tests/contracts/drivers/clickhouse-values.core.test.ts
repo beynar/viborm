@@ -1,5 +1,9 @@
 import { physicalType } from "@drivers/clickhouse/types";
-import { parameter, rowDecoder } from "@drivers/clickhouse/values";
+import {
+  parameter,
+  parameterSql,
+  rowDecoder,
+} from "@drivers/clickhouse/values";
 import { QueryError, VibORMErrorCode } from "@errors";
 import { Decimal } from "@validation/primitives/decimal-value";
 import { expect, it } from "vitest";
@@ -52,8 +56,19 @@ it("binds exact values and refuses ambiguous or lossy inputs", () => {
   });
   expect(parameter([1, 1.5])).toEqual({
     type: "Array(Float64)",
-    text: "[1,1.5]",
+    text: "[4607182418800017408,4609434218613702656]",
   });
+  expect(parameter(Number.MIN_VALUE)).toEqual({
+    type: "Float64",
+    text: "1",
+  });
+  expect(parameterSql("p0", Number.MIN_VALUE)).toBe(
+    "reinterpretAsFloat64({p0:Int64})"
+  );
+  expect(parameterSql("p1", [1, 1.5])).toBe(
+    "arrayMap(x -> reinterpretAsFloat64(x), {p1:Array(Int64)})"
+  );
+  expect(parameterSql("p2", 42)).toBe("{p2:Int64}");
   expect(parameter([new Decimal("1.2"), new Decimal("12.34")])).toEqual({
     type: "Array(Decimal(4, 2))",
     text: "[1.2,12.34]",

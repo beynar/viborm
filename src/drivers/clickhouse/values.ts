@@ -27,6 +27,14 @@ function escaped(value: string) {
     .replaceAll("\t", "\\t")
     .replaceAll("\0", "\\0");
 }
+// ClickHouse's decimal text parser can shift bound Float64 parameters by 1 ULP
+// (and underflow subnormals like Number.MIN_VALUE to 0). Send IEEE-754 bit
+// patterns as Int64 and reconstruct them with reinterpretAsFloat64.
+const FLOAT_BITS = new DataView(new ArrayBuffer(8));
+function float64Bits(value: number): string {
+  FLOAT_BITS.setFloat64(0, value, true);
+  return String(FLOAT_BITS.getBigInt64(0, true));
+}
 function scalar(value: unknown): { type: string; text: string } {
   switch (typeof value) {
     case "string":
@@ -36,10 +44,9 @@ function scalar(value: unknown): { type: string; text: string } {
     case "number":
       if (!Number.isFinite(value))
         invalid("ClickHouse requires a finite number.");
-      return {
-        type: Number.isSafeInteger(value) ? "Int64" : "Float64",
-        text: String(value),
-      };
+      return Number.isSafeInteger(value)
+        ? { type: "Int64", text: String(value) }
+        : { type: "Float64", text: float64Bits(value) };
     case "bigint":
       if (BigInt.asIntN(64, value) === value)
         return { type: "Int64", text: String(value) };
@@ -111,10 +118,20 @@ export function parameter(value: unknown) {
     type = `Decimal(${precision}, ${maxScale})`;
   }
   const quoted = type === "String" || type!.startsWith("DateTime");
-  const items = members.map((member) =>
-    quoted ? `'${member.text.replaceAll("'", "\\'")}'` : member.text
-  );
+  const items =
+    type === "Float64"
+      ? value.map((item) => float64Bits(Number(item)))
+      : members.map((member) =>
+          quoted ? `'${member.text.replaceAll("'", "\\'")}'` : member.text
+        );
   return { type: `Array(${type})`, text: `[${items.join(",")}]` };
+}
+export function parameterSql(name: string, value: unknown): string {
+  const { type } = parameter(value);
+  if (type === "Float64") return `reinterpretAsFloat64({${name}:Int64})`;
+  if (type === "Array(Float64)")
+    return `arrayMap(x -> reinterpretAsFloat64(x), {${name}:Array(Int64)})`;
+  return `{${name}:${type}}`;
 }
 const integer = /^-?\d+$/;
 const decimal = /^-?\d+(?:\.\d+)?$/;

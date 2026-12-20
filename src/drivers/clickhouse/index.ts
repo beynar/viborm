@@ -29,7 +29,7 @@ import { unsupportedCallbackTransactionError } from "../shared/transactions";
 import type { QueryResult } from "../types";
 import { ClickHouseQueries } from "./queries";
 import { ClickHouseTransport } from "./transport";
-import { parameter } from "./values";
+import { parameterSql } from "./values";
 
 export interface ClickHouseDriverOptions {
   readonly url: string;
@@ -88,7 +88,7 @@ export class ClickHouseDriver extends Driver<
     const { strings, values } = query;
     let text = strings[0]!;
     for (let i = 1; i < strings.length; i++)
-      text += `{p${i - 1}:${parameter(values[i - 1]).type}}${strings[i]}`;
+      text += `${parameterSql(`p${i - 1}`, values[i - 1])}${strings[i]}`;
     return text;
   }
   protected async initClient() {

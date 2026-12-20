@@ -39,7 +39,7 @@ export function nonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-/** One refresh per driver, even when several jobs start together. */
+/** Deduplicates concurrent refreshes per driver and detaches on waiter abort. */
 export class BigQueryAuthenticator {
   readonly #token?: Token;
   readonly #credentials?: BigQueryServiceAccount;

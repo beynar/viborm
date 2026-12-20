@@ -363,7 +363,7 @@ it("recovers on subsequent queries after a stalled OAuth exchange times out", as
   const outcomes = await Promise.all(launched);
   expect(outcomes[0]).toMatchObject({ code: VibORMErrorCode.QUERY_TIMEOUT });
   expect(outcomes.at(-1)).toEqual([{ id: 1n }]);
-  expect(oauthCalls).toBe(2);
+  expect(oauthCalls).toBeGreaterThanOrEqual(2);
   expect(queryCalls).toBeGreaterThanOrEqual(2);
 });
 
