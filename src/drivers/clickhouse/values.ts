@@ -35,18 +35,27 @@ function float64Bits(value: number): string {
   FLOAT_BITS.setFloat64(0, value, true);
   return String(FLOAT_BITS.getBigInt64(0, true));
 }
-function scalar(value: unknown): { type: string; text: string } {
+function scalar(
+  value: unknown,
+  exactFloatBits = false
+): { type: string; text: string; floatBits?: string } {
   switch (typeof value) {
     case "string":
       return { type: "String", text: escaped(value) };
     case "boolean":
       return { type: "Bool", text: String(value) };
-    case "number":
+    case "number": {
       if (!Number.isFinite(value))
         invalid("ClickHouse requires a finite number.");
+      const bits = float64Bits(value);
       return Number.isSafeInteger(value)
-        ? { type: "Int64", text: String(value) }
-        : { type: "Float64", text: float64Bits(value) };
+        ? { type: "Int64", text: String(value), floatBits: bits }
+        : {
+            type: "Float64",
+            text: exactFloatBits ? bits : String(value),
+            floatBits: bits,
+          };
+    }
     case "bigint":
       if (BigInt.asIntN(64, value) === value)
         return { type: "Int64", text: String(value) };
@@ -74,14 +83,20 @@ function scalar(value: unknown): { type: string; text: string } {
   );
 }
 
-export function parameter(value: unknown) {
-  if (!Array.isArray(value)) return scalar(value);
+export function parameter(
+  value: unknown,
+  exactFloatBits = false
+): { type: string; text: string } {
+  if (!Array.isArray(value)) {
+    const { type, text } = scalar(value, exactFloatBits);
+    return { type, text };
+  }
   if (!value.length) invalid("ClickHouse requires a typed empty array in SQL.");
   let type: string | undefined;
   let maxWhole = 0;
   let maxScale = 0;
   const members = Array.from(value, (x: unknown) => {
-    const member = scalar(x);
+    const member = scalar(x, exactFloatBits);
     if (member.type.startsWith("Decimal(")) {
       if (type && type !== "Decimal")
         invalid("ClickHouse requires a homogeneous array.");
@@ -105,13 +120,16 @@ export function parameter(value: unknown) {
             ? "Int128"
             : undefined;
       if (!pair) invalid("ClickHouse requires a homogeneous array.");
-      // Keep mixed JS numbers (Int64 + Float64) distinct from mixed bigint + number.
-      if (pair === "Float64" && value.some((item) => typeof item !== "number"))
-        invalid("ClickHouse requires a homogeneous array.");
       type = pair;
     }
     return member;
   });
+  // Keep mixed JS numbers (Int64 + Float64) distinct from mixed bigint + number.
+  if (
+    type === "Float64" &&
+    members.some((member) => member.floatBits === undefined)
+  )
+    invalid("ClickHouse requires a homogeneous array.");
   if (type === "Decimal") {
     const precision = Math.max(1, maxWhole + maxScale);
     if (precision > 76) invalid("ClickHouse decimal exceeds 76 digits.");
@@ -119,8 +137,8 @@ export function parameter(value: unknown) {
   }
   const quoted = type === "String" || type!.startsWith("DateTime");
   const items =
-    type === "Float64"
-      ? value.map((item) => float64Bits(Number(item)))
+    type === "Float64" && exactFloatBits
+      ? members.map((member) => member.floatBits!)
       : members.map((member) =>
           quoted ? `'${member.text.replaceAll("'", "\\'")}'` : member.text
         );

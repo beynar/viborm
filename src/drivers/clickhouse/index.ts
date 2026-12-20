@@ -104,16 +104,18 @@ export class ClickHouseDriver extends Driver<
     context?: QueryExecutionContext
   ): Promise<QueryResult<T>> {
     if (isRawWrite(context?.operation)) throw refuse(context!.operation!);
-    const rows = await client.run<T>(statement, params);
+    const rows = await client.run<T>(statement, params, undefined, true);
     return { rows, rowCount: rows.length };
   }
-  protected executeRaw<T>(
+  protected async executeRaw<T>(
     client: ClickHouseTransport,
     statement: string,
     params?: unknown[],
     context?: QueryExecutionContext
-  ) {
-    return this.execute<T>(client, statement, params ?? [], context);
+  ): Promise<QueryResult<T>> {
+    if (isRawWrite(context?.operation)) throw refuse(context!.operation!);
+    const rows = await client.run<T>(statement, params ?? []);
+    return { rows, rowCount: rows.length };
   }
   protected override transactionOptionSupport(): TransactionOptionSupport {
     const reason =

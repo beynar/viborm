@@ -56,11 +56,25 @@ it("binds exact values and refuses ambiguous or lossy inputs", () => {
   });
   expect(parameter([1, 1.5])).toEqual({
     type: "Array(Float64)",
+    text: "[1,1.5]",
+  });
+  expect(parameter(1.25)).toEqual({
+    type: "Float64",
+    text: "1.25",
+  });
+  expect(parameter([1, 1.5], true)).toEqual({
+    type: "Array(Float64)",
     text: "[4607182418800017408,4609434218613702656]",
   });
-  expect(parameter(Number.MIN_VALUE)).toEqual({
+  expect(parameter(Number.MIN_VALUE, true)).toEqual({
     type: "Float64",
     text: "1",
+  });
+  // Shadowed array methods (map/some) on a caller array must not break encoding.
+  const shadowed = Object.assign([1, 1.5], { map: "label", some: "label" });
+  expect(parameter(shadowed, true)).toEqual({
+    type: "Array(Float64)",
+    text: "[4607182418800017408,4609434218613702656]",
   });
   expect(parameterSql("p0", Number.MIN_VALUE)).toBe(
     "reinterpretAsFloat64({p0:Int64})"

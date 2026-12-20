@@ -152,13 +152,14 @@ export class ClickHouseTransport {
   async run<T>(
     statement: string,
     params: unknown[],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    exactFloatBits = false
   ): Promise<T[]> {
     signal?.throwIfAborted();
     const body = new FormData();
     body.set("query", statement);
     for (const [i, value] of params.entries())
-      body.set(`param_p${i}`, parameter(value).text);
+      body.set(`param_p${i}`, parameter(value, exactFloatBits).text);
     const controller = new AbortController();
     const cancel = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", cancel, { once: true });

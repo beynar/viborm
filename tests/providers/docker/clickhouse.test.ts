@@ -359,6 +359,14 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
       expect(
         await client.floats.count({ where: { g: Number.MIN_VALUE } })
       ).toBe(0);
+      // Verbatim $queryRawUnsafe binds decimal Float64 parameters directly.
+      expect(
+        await client.$queryRawUnsafe<{ f: number; a: number[] }>(
+          "SELECT {p0:Float64} AS f, {p1:Array(Float64)} AS a",
+          1.25,
+          [1, 1.5]
+        )
+      ).toEqual([{ f: 1.25, a: [1, 1.5] }]);
     });
 
     it("computes _avg on Int64 and UInt64 without 64-bit wrap or cancellation loss", async () => {
