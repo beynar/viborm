@@ -6,6 +6,7 @@ import {
 } from "@errors";
 import { isRecord } from "@validation/value-guards";
 import { clickHouseFailure } from "../error-mapping";
+import { withSuppressedFailure } from "../shared/suppressed-failure";
 import type { ClickHouseDriverOptions } from "./index";
 import { malformed, parameter, rowDecoder } from "./values";
 
@@ -14,10 +15,17 @@ async function answer<T>(response: Response) {
   if (
     response.type === "opaqueredirect" ||
     (response.status >= 300 && response.status < 400)
-  )
-    throw new ConnectionError("ClickHouse unexpected redirect.", {
+  ) {
+    const error = new ConnectionError("ClickHouse unexpected redirect.", {
       meta: { driver: "clickhouse", status: response.status },
     });
+    try {
+      await response.body?.cancel();
+    } catch (cancelError) {
+      throw withSuppressedFailure(error, cancelError);
+    }
+    throw error;
+  }
   const body = await response.text().catch((cause: Error) => {
     throw new ConnectionError("ClickHouse response interrupted", { cause });
   });

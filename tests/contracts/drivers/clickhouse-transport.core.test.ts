@@ -1,5 +1,6 @@
 import { ClickHouseDriver, createClient } from "@drivers/clickhouse";
 import { ClickHouseTransport } from "@drivers/clickhouse/transport";
+import { readSuppressedFailures } from "@drivers/shared/suppressed-failure";
 import {
   ClientInitializationError,
   ConnectionError,
@@ -131,9 +132,29 @@ it("rejects late failures, truncated payloads and HTTP errors even when a partia
   await expect(request(new Response("", { status: 403 }))).rejects.toThrow(
     ClientInitializationError
   );
-  await expect(
-    request(Response.redirect("https://evil.invalid", 302))
-  ).rejects.toThrow(ConnectionError);
+  let canceled = false;
+  const streamingRedirect = new Response(
+    new ReadableStream({
+      cancel() {
+        canceled = true;
+      },
+    }),
+    { status: 302, headers: { Location: "https://evil.invalid" } }
+  );
+  await expect(request(streamingRedirect)).rejects.toThrow(ConnectionError);
+  expect(canceled).toBe(true);
+  const cancelFailure = new Error("cancel failed");
+  const failingRedirect = new Response(
+    new ReadableStream({
+      cancel() {
+        return Promise.reject(cancelFailure);
+      },
+    }),
+    { status: 302, headers: { Location: "https://evil.invalid" } }
+  );
+  const rejected = await request(failingRedirect).catch((error) => error);
+  expect(rejected).toBeInstanceOf(ConnectionError);
+  expect(readSuppressedFailures(rejected)).toEqual([cancelFailure]);
   await expect(request(new Response("", { status: 503 }))).rejects.toThrow(
     ConnectionError
   );
