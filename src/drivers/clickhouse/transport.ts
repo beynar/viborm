@@ -11,6 +11,13 @@ import { malformed, parameter, rowDecoder } from "./values";
 
 const exception = /Code:\s*(\d+)\.\s*DB::Exception/;
 async function answer<T>(response: Response) {
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  )
+    throw new ConnectionError("ClickHouse unexpected redirect.", {
+      meta: { driver: "clickhouse", status: response.status },
+    });
   const body = await response.text().catch((cause: Error) => {
     throw new ConnectionError("ClickHouse response interrupted", { cause });
   });

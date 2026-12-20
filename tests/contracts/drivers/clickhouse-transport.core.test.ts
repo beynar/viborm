@@ -131,6 +131,9 @@ it("rejects late failures, truncated payloads and HTTP errors even when a partia
   await expect(request(new Response("", { status: 403 }))).rejects.toThrow(
     ClientInitializationError
   );
+  await expect(
+    request(Response.redirect("https://evil.invalid", 302))
+  ).rejects.toThrow(ConnectionError);
   await expect(request(new Response("", { status: 503 }))).rejects.toThrow(
     ConnectionError
   );

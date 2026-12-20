@@ -1,6 +1,15 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ClickHouseAdapter } from "@adapters/databases/clickhouse/clickhouse-adapter";
+import { defaultOmit } from "@client/exports";
 import { ClickHouseDriver, createClient } from "@drivers/clickhouse";
-import { UnsupportedOperationError, VibORMErrorCode } from "@errors";
+import {
+  UnsupportedOperationError,
+  ValidationError,
+  VibORMErrorCode,
+} from "@errors";
 import { introspectSchema } from "@migrations/introspect";
 import { s } from "@schema";
 import { parseSchema } from "@schema/json";
@@ -709,6 +718,458 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
       ])
         await expect(pending).rejects.toBeInstanceOf(UnsupportedOperationError);
       expect(requests).toHaveLength(start);
+    });
+
+    it("enforces field-level read gates across findMany, distinct, groupBy, aggregate and count", async () => {
+      await admin(
+        `CREATE TABLE ${database}.gated (id Int32, authorId Int32, title String, note Nullable(String), secret Nullable(Int64), amount Nullable(Decimal(20, 2)), deletedAt Nullable(DateTime64(3, 'UTC'))) ENGINE=MergeTree ORDER BY id`
+      );
+      await admin(
+        `INSERT INTO ${database}.gated VALUES (1, 1, 'Alpha', 'a-note', 100, 10.50, NULL), (2, 1, 'BETA', NULL, 200, 20.50, NULL), (3, 2, 'Gamma', 'secret-note', 900, 99.00, NULL), (4, 2, 'Deleted', 'gone', 500, 50.00, '2025-01-01 00:00:00.000')`
+      );
+      const gated = s
+        .model({
+          id: s.int().id(),
+          authorId: s.int(),
+          title: s.string(),
+          note: s.string().nullable(),
+          secret: s.bigInt().nullable(),
+          amount: s.decimal({ precision: 20, scale: 2 }).nullable(),
+          deletedAt: s.dateTime().nullable(),
+        })
+        .readOnly();
+      const scoped = createClient({ ...options, schema: { gated } })
+        .$extends(softDelete({ models: { gated: { deletedAt: "deletedAt" } } }))
+        .$extends(
+          permissions({
+            actor: v.object({ id: v.number() }),
+            models: {
+              gated: {
+                read: true,
+                seePrivate: { authorId: { actor: "id" } },
+                fields: {
+                  note: { read: "seePrivate" },
+                  secret: { read: "seePrivate" },
+                  amount: { read: "seePrivate" },
+                },
+                actions: { read: [], seePrivate: [] },
+              },
+            },
+          })
+        )
+        .$as({ id: 1 });
+
+      const implicit = await scoped.gated.findMany({ orderBy: { id: "asc" } });
+      expect(implicit).toHaveLength(3);
+      expect(implicit[0]).toMatchObject({ note: "a-note", secret: 100n });
+      expect(implicit[1]).toMatchObject({ note: null, secret: 200n });
+      expect("note" in implicit[2]!).toBe(false);
+      expect("secret" in implicit[2]!).toBe(false);
+      expect("amount" in implicit[2]!).toBe(false);
+      expect(implicit[2]!.title).toBe("Gamma");
+
+      expect(
+        await scoped.gated.findMany({
+          where: { authorId: 1 },
+          select: { id: true, note: true, $access: true },
+          orderBy: { id: "asc" },
+        })
+      ).toEqual([
+        { id: 1, note: "a-note", $access: { read: true, seePrivate: true } },
+        { id: 2, note: null, $access: { read: true, seePrivate: true } },
+      ]);
+      await expect(
+        scoped.gated.findMany({ select: { id: true, note: true } })
+      ).rejects.toThrow(ValidationError);
+
+      expect(
+        await scoped.gated.findMany({
+          where: { note: { not: null } },
+          select: { id: true },
+        })
+      ).toEqual([{ id: 1 }]);
+      expect(
+        await scoped.gated.findMany({
+          select: { id: true },
+          orderBy: [{ note: { sort: "asc", nulls: "last" } }, { id: "asc" }],
+        })
+      ).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+
+      expect(
+        await scoped.gated.findMany({
+          distinct: ["authorId"],
+          orderBy: [{ authorId: "asc" }, { id: "asc" }],
+          select: { id: true, authorId: true, $access: true },
+        })
+      ).toEqual([
+        { id: 1, authorId: 1, $access: { read: true, seePrivate: true } },
+        { id: 3, authorId: 2, $access: { read: true, seePrivate: false } },
+      ]);
+      const distinctImplicit = await scoped.gated.findMany({
+        distinct: ["authorId"],
+        orderBy: [{ authorId: "asc" }, { id: "asc" }],
+      });
+      expect(distinctImplicit[0]?.note).toBe("a-note");
+      expect("note" in distinctImplicit[1]!).toBe(false);
+
+      const byAuthor = await scoped.gated.groupBy({
+        by: ["authorId"],
+        orderBy: { authorId: "asc" },
+        _count: { _all: true, note: true, secret: true },
+        _sum: { secret: true, amount: true },
+        _avg: { amount: true },
+      });
+      expect(byAuthor[0]).toMatchObject({
+        authorId: 1,
+        _count: { _all: 2, note: 1, secret: 2 },
+        _sum: { secret: 300n },
+      });
+      expect(String(byAuthor[0]?._sum.amount)).toBe("31");
+      expect(String(byAuthor[0]?._avg.amount)).toBe("15.5");
+      expect(byAuthor[1]).toEqual({
+        authorId: 2,
+        _count: { _all: 1, note: 0, secret: 0 },
+        _sum: { secret: null, amount: null },
+        _avg: { amount: null },
+      });
+      expect(
+        await scoped.gated.groupBy({
+          by: ["note"],
+          orderBy: { note: { sort: "asc", nulls: "last" } },
+          _count: true,
+        })
+      ).toEqual([
+        { note: "a-note", _count: 1 },
+        { note: null, _count: 2 },
+      ]);
+
+      const agg = await scoped.gated.aggregate({
+        _count: { _all: true, note: true },
+        _sum: { secret: true, amount: true },
+        _avg: { amount: true },
+        _min: { secret: true },
+        _max: { secret: true },
+      });
+      expect(agg._count).toEqual({ _all: 3, note: 1 });
+      expect(agg._sum.secret).toBe(300n);
+      expect(String(agg._sum.amount)).toBe("31");
+      expect(String(agg._avg.amount)).toBe("15.5");
+      expect(agg._min.secret).toBe(100n);
+      expect(agg._max.secret).toBe(200n);
+      expect(
+        await scoped.gated.aggregate({
+          take: 2,
+          orderBy: { id: "asc" },
+          _count: { _all: true, note: true },
+          _sum: { secret: true },
+        })
+      ).toEqual({
+        _count: { _all: 2, note: 1 },
+        _sum: { secret: 300n },
+      });
+      expect(await scoped.gated.count()).toBe(3);
+      expect(await scoped.gated.count({ take: 2 })).toBe(2);
+      expect(
+        await scoped.gated.count({ select: { _all: true, note: true } })
+      ).toEqual({ _all: 3, note: 1 });
+    });
+
+    it("handles negative take, unbounded skip, take: 0, defaultOmit, UTF-8 escapes and all-NULL aggregates", async () => {
+      await admin(
+        `CREATE TABLE ${database}.edges (id Int32, grp String, nInt Nullable(Int64), nFloat Nullable(Float64), nDec Nullable(Decimal(20, 2)), nBool Nullable(Bool), nDate Nullable(Date32), nAt Nullable(DateTime64(3, 'UTC')), txt String) ENGINE=MergeTree ORDER BY id`
+      );
+      await admin(
+        `INSERT INTO ${database}.edges VALUES (1, 'all_null', NULL, NULL, NULL, NULL, NULL, NULL, 'rocket 🚀 café %_\\\\''"'), (2, 'all_null', NULL, NULL, NULL, NULL, NULL, NULL, 'CAFÉ 🚀'), (3, 'mixed', -9007199254740993, -1.5, -10.25, false, '2024-01-01', '2024-01-01 00:00:00.000', 'x'), (4, 'mixed', 9007199254740995, 3.5, 20.75, true, '2024-06-15', '2024-06-15 12:30:00.500', 'y'), (5, 'mixed', NULL, NULL, NULL, NULL, NULL, NULL, 'z')`
+      );
+      const edges = s
+        .model({
+          id: s.int().id(),
+          grp: s.string(),
+          nInt: s.bigInt().nullable(),
+          nFloat: s.number().nullable(),
+          nDec: s.decimal({ precision: 20, scale: 2 }).nullable(),
+          nBool: s.boolean().nullable(),
+          nDate: s.date().nullable(),
+          nAt: s.dateTime().nullable(),
+          txt: s.string(),
+        })
+        .readOnly();
+      const client = createClient({ ...options, schema: { edges } });
+
+      expect(
+        await client.edges.findMany({
+          take: -2,
+          orderBy: { id: "asc" },
+          select: { id: true },
+        })
+      ).toEqual([{ id: 4 }, { id: 5 }]);
+      expect(
+        await client.edges.findMany({
+          take: -2,
+          skip: 1,
+          orderBy: { id: "asc" },
+          select: { id: true },
+        })
+      ).toEqual([{ id: 3 }, { id: 4 }]);
+      expect(
+        await client.edges.findFirst({
+          take: -1,
+          orderBy: { id: "asc" },
+          select: { id: true },
+        })
+      ).toEqual({ id: 5 });
+      expect(
+        await client.edges.findMany({
+          distinct: ["grp"],
+          take: -1,
+          orderBy: [{ grp: "asc" }, { id: "asc" }],
+          select: { id: true },
+        })
+      ).toEqual([{ id: 3 }]);
+      expect(
+        await client.edges.findMany({
+          skip: 3,
+          orderBy: { id: "asc" },
+          select: { id: true },
+        })
+      ).toEqual([{ id: 4 }, { id: 5 }]);
+      expect(await client.edges.findMany({ take: 0 })).toEqual([]);
+      expect(await client.edges.count({ take: 0 })).toBe(0);
+      expect(await client.edges.count({ take: 2 })).toBe(2);
+      expect(
+        await client.edges.groupBy({
+          by: ["grp"],
+          orderBy: { grp: "asc" },
+          skip: 1,
+          _count: true,
+        })
+      ).toEqual([{ grp: "mixed", _count: 3 }]);
+
+      expect(
+        await client.edges.findMany({
+          where: {
+            txt: {
+              contains: "café",
+              mode: "insensitive",
+            },
+          },
+          orderBy: { id: "asc" },
+          select: { id: true },
+        })
+      ).toEqual([{ id: 1 }, { id: 2 }]);
+      expect(
+        await client.edges.count({
+          where: {
+            txt: { contains: "%_\\'", endsWith: "'\"", mode: "insensitive" },
+          },
+        })
+      ).toBe(1);
+      expect(await client.edges.count({ where: { id: { in: [] } } })).toBe(0);
+      expect(await client.edges.count({ where: { id: { notIn: [] } } })).toBe(
+        5
+      );
+
+      const omitted = client.$extends(
+        defaultOmit({ edges: { nInt: true, nDec: true } })
+      );
+      const [row] = await omitted.edges.findMany({ where: { id: 3 } });
+      expect("nInt" in row!).toBe(false);
+      expect("nDec" in row!).toBe(false);
+      expect(row?.nFloat).toBe(-1.5);
+
+      const allNull = await client.edges.aggregate({
+        where: { grp: "all_null" },
+        _count: {
+          _all: true,
+          nInt: true,
+          nFloat: true,
+          nDec: true,
+          nBool: true,
+          nDate: true,
+          nAt: true,
+        },
+        _sum: { nInt: true, nFloat: true, nDec: true },
+        _avg: { nInt: true, nFloat: true, nDec: true },
+        _min: {
+          nInt: true,
+          nFloat: true,
+          nDec: true,
+          nBool: true,
+          nDate: true,
+          nAt: true,
+        },
+        _max: {
+          nInt: true,
+          nFloat: true,
+          nDec: true,
+          nBool: true,
+          nDate: true,
+          nAt: true,
+        },
+      });
+      expect(allNull).toEqual({
+        _count: {
+          _all: 2,
+          nInt: 0,
+          nFloat: 0,
+          nDec: 0,
+          nBool: 0,
+          nDate: 0,
+          nAt: 0,
+        },
+        _sum: { nInt: null, nFloat: null, nDec: null },
+        _avg: { nInt: null, nFloat: null, nDec: null },
+        _min: {
+          nInt: null,
+          nFloat: null,
+          nDec: null,
+          nBool: null,
+          nDate: null,
+          nAt: null,
+        },
+        _max: {
+          nInt: null,
+          nFloat: null,
+          nDec: null,
+          nBool: null,
+          nDate: null,
+          nAt: null,
+        },
+      });
+
+      const grouped = await client.edges.groupBy({
+        by: ["grp"],
+        _avg: { nDec: true, nFloat: true },
+        _sum: { nInt: true, nFloat: true, nDec: true },
+        having: { nDec: { _avg: { gt: "5" } }, nFloat: { _sum: { gte: 2 } } },
+      });
+      expect(grouped).toHaveLength(1);
+      expect(grouped[0]?.grp).toBe("mixed");
+      expect(grouped[0]?._sum.nInt).toBe(2n);
+      expect(grouped[0]?._sum.nFloat).toBe(2);
+      expect(String(grouped[0]?._sum.nDec)).toBe("10.5");
+      expect(String(grouped[0]?._avg.nDec)).toBe("5.25");
+    });
+
+    it("executes a live ClickHouse query from Miniflare workerd without compatibility flags", async () => {
+      const repoRoot = join(import.meta.dirname, "../../..");
+      const fromWrangler = createRequire(
+        createRequire(join(repoRoot, "package.json")).resolve(
+          "wrangler/package.json"
+        )
+      );
+      const esbuild = fromWrangler("esbuild");
+      const { Miniflare } = fromWrangler("miniflare");
+      const root = mkdtempSync(join(tmpdir(), "viborm-ch-workerd-"));
+      let miniflare: {
+        dispatchFetch: (input: string) => Promise<Response>;
+        dispose: () => Promise<void>;
+      } | null = null;
+      try {
+        const entry = join(root, "worker.ts");
+        writeFileSync(
+          entry,
+          `
+import { createClient } from ${JSON.stringify(join(repoRoot, "src/drivers/clickhouse/index.ts"))};
+import { permissions } from ${JSON.stringify(join(repoRoot, "src/permissions/index.ts"))};
+import { s } from ${JSON.stringify(join(repoRoot, "src/schema/exports.ts"))};
+import { v } from ${JSON.stringify(join(repoRoot, "src/validation/index.ts"))};
+
+const post = s.model({
+  id: s.int().id(),
+  authorId: s.int(),
+  title: s.string(),
+  note: s.string().nullable(),
+  amount: s.decimal({ precision: 20, scale: 2 }),
+  views: s.bigInt(),
+}).readOnly();
+
+export default {
+  async fetch() {
+    const db = createClient({
+      url: ${JSON.stringify(url)},
+      database: ${JSON.stringify(database)},
+      username: "default",
+      password: "localtest",
+      schema: { post },
+    })
+      .$extends(
+        permissions({
+          actor: v.object({ id: v.number() }),
+          models: {
+            post: {
+              read: true,
+              seeNote: { authorId: { actor: "id" } },
+              fields: { note: { read: "seeNote" } },
+              actions: { read: [], seeNote: [] },
+            },
+          },
+        })
+      )
+      .$as({ id: 1 });
+    const rows = await db.post.findMany({
+      distinct: ["authorId"],
+      orderBy: [{ authorId: "asc" }, { id: "asc" }],
+      select: { id: true, views: true, amount: true, $access: true },
+    });
+    return Response.json(
+      rows.map((r) => ({
+        id: r.id,
+        views: String(r.views),
+        amount: String(r.amount),
+        $access: r.$access,
+      }))
+    );
+  },
+};
+`
+        );
+        const built = await esbuild.build({
+          entryPoints: [entry],
+          bundle: true,
+          format: "esm",
+          platform: "neutral",
+          conditions: ["workerd", "worker", "browser"],
+          tsconfig: join(repoRoot, "tsconfig.json"),
+          external: ["node:*", "cloudflare:*"],
+          write: false,
+        });
+        miniflare = new Miniflare({
+          modules: [
+            {
+              type: "ESModule",
+              path: join(root, "worker.mjs"),
+              contents: built.outputFiles[0].text,
+            },
+          ],
+          modulesRoot: root,
+          compatibilityDate: "2024-01-01",
+          compatibilityFlags: [],
+        });
+        const response = await miniflare!.dispatchFetch(
+          "http://ch-live.invalid/"
+        );
+        const text = await response.text();
+        expect(response.status, text).toBe(200);
+        expect(JSON.parse(text)).toEqual([
+          {
+            id: 1,
+            views: "9223372036854775807",
+            amount: "1.24",
+            $access: { read: true, seeNote: true },
+          },
+          {
+            id: 3,
+            views: "1",
+            amount: "1.26",
+            $access: { read: true, seeNote: false },
+          },
+        ]);
+      } finally {
+        await miniflare?.dispose();
+        esbuild.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
     });
   }
 );
