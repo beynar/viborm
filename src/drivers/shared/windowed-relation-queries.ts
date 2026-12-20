@@ -56,6 +56,9 @@ export abstract class WindowedRelationQueries extends SqlQueries {
 
   protected readonly rankNullableOrder: boolean = false;
   protected readonly internalPrefix: string = "$";
+  protected recordRelationShape(_shape: ProjectionShape): void {
+    /* Overridden by dialects whose STRUCT aliases are restored per shape. */
+  }
   protected abstract carried(leaf: ProjectionShape | Leaf, column: Sql): Sql;
 
   #refused(what: string): never {
@@ -204,6 +207,7 @@ export abstract class WindowedRelationQueries extends SqlQueries {
     if (edge.discriminator) this.#refused("a polymorphic slot");
     if (nested.cursor !== undefined) this.#refused("a cursor");
     if (nested.distinct?.length) this.#refused("distinct");
+    this.recordRelationShape(projection.shape);
 
     const a = this.adapter;
     const prefix = this.internalPrefix;

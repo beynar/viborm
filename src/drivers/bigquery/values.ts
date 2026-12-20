@@ -1,4 +1,3 @@
-import { decodeBigQueryAlias } from "@adapters/databases/bigquery/identifiers";
 import { QueryError, VibORMErrorCode } from "@errors";
 import { canonicalDecimalText } from "@validation/primitives/decimal-value";
 import { isRecord } from "@validation/value-guards";
@@ -200,13 +199,11 @@ export function rowDecoder<T>(
       !isRecord(field) ||
       typeof field.name !== "string" ||
       !field.name ||
-      typeof field.type !== "string"
+      typeof field.type !== "string" ||
+      names.has(field.name)
     )
       malformed("schema field");
-    const name =
-      target === "raw" ? field.name : decodeBigQueryAlias(field.name);
-    if (names.has(name)) malformed("schema field");
-    names.add(name);
+    names.add(field.name);
     const type = field.type.toUpperCase();
     const read =
       type === "RECORD" || type === "STRUCT"
@@ -230,7 +227,7 @@ export function rowDecoder<T>(
       return value == null ? null : read(value);
     };
     return {
-      name,
+      name: field.name,
       read:
         field.mode === "REPEATED"
           ? (cell: unknown) => {
