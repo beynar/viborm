@@ -186,11 +186,7 @@ export abstract class WindowedRelationQueries extends SqlQueries {
           this.projectAlias(field.name)
         );
       }
-      return super.lowerProjection(
-        { ...projection, fields: [field] },
-        alias,
-        visible
-      )[0]!;
+      return this.lowerProjectionEntry(projection, field, alias, visible);
     });
   }
 

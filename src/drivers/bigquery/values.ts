@@ -70,15 +70,29 @@ export function encodeParameters(values: readonly unknown[]) {
     }
     let type: string | undefined;
     // A JS number list can include whole and fractional elements. Never
-    // promote a bigint into a floating-point array.
-    const floats =
-      input.every((item) => item === null || typeof item === "number") &&
-      input.some((item) => item !== null && !Number.isSafeInteger(item));
-    const arrayValues = Array.from(input, (item: unknown) => {
-      if (item === null) return { value: null };
+    // promote a bigint into a floating-point array. Validate each slot once by
+    // index so sparse arrays fail immediately and shadowed array methods or
+    // getters cannot alter encoding.
+    let hasBigInt = false;
+    const arrayValues: { value: string | null }[] = [];
+    // biome-ignore lint/style/useForOf: index access ignores shadowed [Symbol.iterator] on caller arrays.
+    for (let i = 0; i < input.length; i++) {
+      const item: unknown = input[i];
+      if (item === null) {
+        arrayValues.push({ value: null });
+        continue;
+      }
+      if (typeof item === "bigint") hasBigInt = true;
       const member = scalar(item);
-      const next = floats ? "FLOAT64" : member.type;
+      const next = member.type;
       if (
+        (type === "INT64" && next === "FLOAT64") ||
+        (type === "FLOAT64" && next === "INT64")
+      ) {
+        if (hasBigInt)
+          invalid("BigQuery requires a homogeneous parameter array.");
+        type = "FLOAT64";
+      } else if (
         (type === "NUMERIC" || type === "BIGNUMERIC") &&
         (next === "NUMERIC" || next === "BIGNUMERIC")
       ) {
@@ -88,8 +102,8 @@ export function encodeParameters(values: readonly unknown[]) {
           invalid("BigQuery requires a homogeneous parameter array.");
         type = next;
       }
-      return { value: member.value };
-    });
+      arrayValues.push({ value: member.value });
+    }
     if (!type)
       invalid(
         "BigQuery cannot infer an empty or all-null array type. Write ARRAY<T>[] directly in SQL."

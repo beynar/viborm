@@ -10,6 +10,7 @@
 import { s } from "@schema";
 import { JsonNull } from "@schema/json-null";
 import type { AnyModel, Model } from "@schema/model";
+import { resolveSchemaOrThrow } from "@schema/validation";
 import { diff } from "@src/migrations/differ";
 import type { MigrationDriver } from "@src/migrations/drivers/base";
 import { mysqlMigrationDriver } from "@src/migrations/drivers/mysql";
@@ -19,6 +20,7 @@ import { sqlite3MigrationDriver } from "@src/migrations/drivers/sqlite";
 import { surrealMigrationDriver } from "@src/migrations/drivers/surrealql";
 import { serializeModels } from "@src/migrations/serializer";
 import { prepareSchemaProgram } from "@src/migrations/utils";
+import { viewDefinition } from "@src/migrations/view-definition";
 import { describe, expect, it } from "vitest";
 
 const VIEW_HASH = /^[0-9a-f]{40}$/;
@@ -181,11 +183,15 @@ describe("a declared view in a snapshot", () => {
   });
 
   it("is refused where VibORM creates no view", () => {
+    const tables = models();
+    const feed = view(() => tables.post, QUERY);
+    const schema: Record<string, AnyModel> = { ...tables, feed };
     expect(() =>
-      serialized(
-        ({ post }) => ({ feed: view(() => post, QUERY) }),
-        snowflakeMigrationDriver
-      )
+      viewDefinition(feed, {
+        models: schema,
+        relations: resolveSchemaOrThrow(schema),
+        migrationDriver: snowflakeMigrationDriver,
+      })
     ).toThrow("VibORM creates no view on snowflake");
   });
 

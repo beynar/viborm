@@ -22,6 +22,12 @@ import {
   defineImmutableDriverFact,
   refuseUnknownDriverConfigKeys,
 } from "../shared/driver-options";
+import {
+  isRawWrite,
+  readOnlyOperationContext,
+  readOnlyTransactionOptionSupport,
+  readOnlyRefusal as refuseReadOnly,
+} from "../shared/read-only";
 import { unsupportedCallbackTransactionError } from "../shared/transactions";
 import type { QueryResult } from "../types";
 import {
@@ -34,11 +40,6 @@ import {
   type Token,
 } from "./auth";
 import { BigQueryQueries } from "./queries";
-import {
-  BigQueryOperationContext,
-  isRawWrite,
-  readOnlyRefusal,
-} from "./read-only";
 import { BigQueryTransport } from "./transport";
 
 export type { BigQueryServiceAccount } from "./auth";
@@ -85,6 +86,14 @@ function byteLimit(value: BigQueryDriverOptions["maximumBytesBilled"]) {
     "maximumBytesBilled must be a non-negative integer. Use bigint or decimal digits for large limits."
   );
 }
+
+const readOnlyRefusal = (operation: string) =>
+  refuseReadOnly(
+    "bigquery",
+    operation,
+    "VibORM only reads BigQuery. BigQuery does not enforce primary or foreign keys. Use BigQuery directly for writes."
+  );
+const BigQueryOperationContext = readOnlyOperationContext(readOnlyRefusal);
 
 export class BigQueryDriver extends Driver<
   BigQueryTransport,
@@ -194,15 +203,9 @@ export class BigQueryDriver extends Driver<
     return this.execute<T>(client, statement, params ?? [], context);
   }
   protected override transactionOptionSupport(): TransactionOptionSupport {
-    const reason = "BigQuery runs each statement as an independent job";
-    return {
-      isolationLevel: "unsupported",
-      isolationLevelReason: reason,
-      timeout: false,
-      timeoutReason: reason,
-      maxWait: "unsupported",
-      maxWaitReason: reason,
-    };
+    return readOnlyTransactionOptionSupport(
+      "BigQuery runs each statement as an independent job"
+    );
   }
   protected transaction<T>(): Promise<T> {
     return Promise.reject(unsupportedCallbackTransactionError(this.driverName));

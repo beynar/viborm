@@ -1,5 +1,11 @@
 import { createClient } from "@drivers/clickhouse";
-import { FeatureNotSupportedError, UnsupportedOperationError } from "@errors";
+import {
+  FeatureNotSupportedError,
+  isRetryableError,
+  QueryError,
+  UnsupportedOperationError,
+  VibORMErrorCode,
+} from "@errors";
 import { s } from "@schema";
 import { permissions } from "@src/permissions";
 import { v } from "@validation";
@@ -179,4 +185,18 @@ it("refuses SQL-guarded array field expressions before HTTP while allowing gated
   ])
     await expect(op).rejects.toThrow(UnsupportedOperationError);
   expect(queries).toHaveLength(beforeRefusals);
+});
+
+it("keeps synchronous fetch exceptions non-retryable instead of wrapping them as connection failures", async () => {
+  const db = createClient({
+    ...options,
+    schema: { author, post },
+    fetch: () => {
+      throw new Error("bad setup");
+    },
+  });
+  const failure = await db.author.findMany().catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(QueryError);
+  expect(failure).toMatchObject({ code: VibORMErrorCode.QUERY_FAILED });
+  expect(isRetryableError(failure)).toBe(false);
 });

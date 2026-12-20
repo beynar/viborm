@@ -79,7 +79,7 @@ export async function openDriver(url: string): Promise<OpenedDriver> {
     );
   if (scheme === "surrealdb" || scheme === "surreal")
     throw new MigrationError(
-      "introspectSchema does not translate SurrealDB yet; PostgreSQL, SQLite and MySQL are supported.",
+      "introspectSchema does not translate SurrealDB yet; PostgreSQL, SQLite, MySQL, Snowflake, BigQuery and ClickHouse are supported.",
       VibORMErrorCode.FEATURE_NOT_SUPPORTED,
       { meta: { feature: "introspect-schema" } }
     );

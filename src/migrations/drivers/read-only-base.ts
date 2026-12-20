@@ -1,10 +1,38 @@
 import type { AnyDriver } from "../../drivers/driver";
-import type { MigrationError } from "../../errors";
+import { MigrationError, VibORMErrorCode } from "../../errors";
 import { MigrationDriver } from "./base";
+import { defineCapabilities, type MigrationCapabilities } from "./types";
 
 /** Catalog-only drivers cannot lower migration operations or probe a push. */
 export abstract class ReadOnlyMigrationDriver extends MigrationDriver {
-  protected abstract refusal(what: string): MigrationError;
+  protected abstract readonly label: string;
+  readonly capabilities: MigrationCapabilities = defineCapabilities({
+    introspectionReadsConstraintNames: false,
+  });
+
+  protected refusal(what: string): MigrationError {
+    return new MigrationError(
+      `${this.label} cannot ${what} here. VibORM only reads ${this.label}.`,
+      VibORMErrorCode.FEATURE_NOT_SUPPORTED,
+      { meta: { dialect: this.dialect, operation: what } }
+    );
+  }
+
+  generateInventoryEnums(): null {
+    return null;
+  }
+
+  getDefaultExpression(): undefined {
+    return undefined;
+  }
+
+  getEnumColumnType(): never {
+    throw this.refusal("generate enums");
+  }
+
+  mapScalarType(): never {
+    throw this.refusal("generate column types");
+  }
 
   tableHoldsRows(_producer: AnyDriver, _table: string): Promise<boolean> {
     return Promise.reject(this.refusal("push"));

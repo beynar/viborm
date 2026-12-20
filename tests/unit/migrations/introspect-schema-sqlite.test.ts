@@ -485,7 +485,9 @@ describe("introspectSchema on SQLite", () => {
   it("refuses, by name, a database it does not translate yet", async () => {
     await expect(
       introspectSchema({ url: "surrealdb://127.0.0.1:8000" })
-    ).rejects.toThrow("does not translate SurrealDB yet");
+    ).rejects.toThrow(
+      "introspectSchema does not translate SurrealDB yet; PostgreSQL, SQLite, MySQL, Snowflake, BigQuery and ClickHouse are supported."
+    );
     await expect(
       introspectSchema({ url: "redis://127.0.0.1" })
     ).rejects.toThrow("cannot tell which database");

@@ -565,4 +565,22 @@ describe("auditStorage before and outside SQLite storage", () => {
     await expect(auditStorage(client)).resolves.toEqual([]);
     expect(driver.statements).toEqual([]);
   });
+
+  it("skips read-only models during SQLite storage audits", async () => {
+    const driver = createInMemorySQLite3Driver();
+    const client = createClient({
+      schema: {
+        external: s
+          .model({
+            amount: s.decimal({ precision: 10, scale: 2 }),
+            occurredAt: s.dateTime(),
+          })
+          .readOnly()
+          .map("external_events"),
+      },
+      driver,
+    });
+
+    await expect(auditStorage(client)).resolves.toEqual([]);
+  });
 });

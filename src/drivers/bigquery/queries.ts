@@ -25,8 +25,13 @@ import { WindowedRelationQueries } from "../shared/windowed-relation-queries";
 type ObjectProjectionShape = Extract<ProjectionShape, { kind: "object" }>;
 type AliasEncoder = (name: string) => string;
 
+interface SchemaAliasFacts {
+  readonly collisions: ReadonlyMap<string, string>;
+  readonly restore: WeakMap<ObjectProjectionShape, boolean>;
+}
+
 const STRUCT_SHAPES = new WeakSet<ProjectionShape>();
-const SCHEMA_COLLISIONS = new WeakMap<object, ReadonlyMap<string, string>>();
+const SCHEMA_ALIASES = new WeakMap<object, SchemaAliasFacts>();
 const AGGREGATE_KEYS = [
   "_all",
   "_count",
@@ -42,10 +47,10 @@ const AGGREGATE_KEYS = [
 // schema. `x` is non-hex so these stay disjoint from hex-encoded `__vba_<hex>`
 // aliases and internal paging keys (`k`, `o`, `rn`, `v`), and stay well below
 // BigQuery's 300-character column alias limit regardless of field name length.
-function caseCollisionsOf(
+function aliasFactsOf(
   schema: ConstructorParameters<typeof SqlQueries>[0]
-): ReadonlyMap<string, string> {
-  const cached = SCHEMA_COLLISIONS.get(schema);
+): SchemaAliasFacts {
+  const cached = SCHEMA_ALIASES.get(schema);
   if (cached) return cached;
   const byLower = new Map<string, Set<string>>();
   const add = (name: string) => {
@@ -62,37 +67,52 @@ function caseCollisionsOf(
     for (const name of model["~"].scalarFieldNames) add(name);
     for (const name of Object.keys(model["~"].state.relations)) add(name);
   }
-  const map = new Map<string, string>();
+  const collisions = new Map<string, string>();
   let index = 0;
   for (const names of byLower.values()) {
     if (names.size < 2) continue;
-    for (const name of [...names].sort()) map.set(name, `__vba_x${index++}`);
+    for (const name of [...names].sort())
+      collisions.set(name, `__vba_x${index++}`);
   }
-  SCHEMA_COLLISIONS.set(schema, map);
-  return map;
+  const facts: SchemaAliasFacts = { collisions, restore: new WeakMap() };
+  SCHEMA_ALIASES.set(schema, facts);
+  return facts;
 }
 
 function needsAliasRestore(
   shape: ObjectProjectionShape,
-  project: AliasEncoder
+  project: AliasEncoder,
+  cache: WeakMap<ObjectProjectionShape, boolean>
 ): boolean {
-  if (shape.gates?.some((gate) => project(gate) !== gate)) return true;
-  for (const [name, nested] of Object.entries(shape.fields)) {
-    if (project(name) !== name) return true;
-    if (nested.kind === "collection") {
-      if (
-        nested.row.kind === "object" &&
-        needsAliasRestore(nested.row, project)
-      )
-        return true;
-    } else if (
-      nested.kind === "object" &&
-      STRUCT_SHAPES.has(nested) &&
-      needsAliasRestore(nested, project)
-    )
-      return true;
-  }
-  return false;
+  const cached = cache.get(shape);
+  if (cached !== undefined) return cached;
+  let restore = false;
+  if (shape.gates?.some((gate) => project(gate) !== gate)) restore = true;
+  else
+    for (const [name, nested] of Object.entries(shape.fields)) {
+      if (project(name) !== name) {
+        restore = true;
+        break;
+      }
+      if (nested.kind === "collection") {
+        if (
+          nested.row.kind === "object" &&
+          needsAliasRestore(nested.row, project, cache)
+        ) {
+          restore = true;
+          break;
+        }
+      } else if (
+        nested.kind === "object" &&
+        STRUCT_SHAPES.has(nested) &&
+        needsAliasRestore(nested, project, cache)
+      ) {
+        restore = true;
+        break;
+      }
+    }
+  cache.set(shape, restore);
+  return restore;
 }
 
 function restoreRow(
@@ -159,11 +179,11 @@ function groupByUnsupportedReason(
 
 export class BigQueryQueries extends WindowedRelationQueries {
   declare readonly adapter: BigQueryAdapter;
-  readonly #caseCollisions: ReadonlyMap<string, string>;
+  readonly #aliases: SchemaAliasFacts;
 
   constructor(...args: ConstructorParameters<typeof SqlQueries>) {
     super("BigQuery", ...args);
-    this.#caseCollisions = caseCollisionsOf(args[0]);
+    this.#aliases = aliasFactsOf(args[0]);
   }
 
   override under(domain: PreparedDomain, call?: CallScope): Queries {
@@ -212,7 +232,7 @@ export class BigQueryQueries extends WindowedRelationQueries {
   protected override readonly usesProjectionJoins = true;
   protected override readonly internalPrefix = "__vba_";
   protected override projectAlias(name: string): string {
-    return this.#caseCollisions.get(name) ?? encodeBigQueryAlias(name);
+    return this.#aliases.collisions.get(name) ?? encodeBigQueryAlias(name);
   }
   protected override recordRelationShape(shape: ProjectionShape): void {
     STRUCT_SHAPES.add(shape);
@@ -229,7 +249,7 @@ export class BigQueryQueries extends WindowedRelationQueries {
       columns === undefined &&
       shape.kind === "object" &&
       rows.length > 0 &&
-      needsAliasRestore(shape, project)
+      needsAliasRestore(shape, project, this.#aliases.restore)
     ) {
       const restored: Input[] = [];
       for (const row of rows) {

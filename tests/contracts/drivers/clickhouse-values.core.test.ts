@@ -70,12 +70,41 @@ it("binds exact values and refuses ambiguous or lossy inputs", () => {
     type: "Float64",
     text: "1",
   });
-  // Shadowed array methods (map/some) on a caller array must not break encoding.
+  // Shadowed array methods and single-read element getters must not break encoding.
+  let reads = 0;
   const shadowed = Object.assign([1, 1.5], { map: "label", some: "label" });
+  Object.defineProperty(shadowed, 0, {
+    enumerable: true,
+    get: () => {
+      reads++;
+      return 1;
+    },
+  });
   expect(parameter(shadowed, true)).toEqual({
     type: "Array(Float64)",
     text: "[4607182418800017408,4609434218613702656]",
   });
+  expect(reads).toBe(1);
+  // A sparse array fails on its first invalid slot without reading the rest.
+  let sparseReads = 0;
+  const sparse = new Proxy(new Array<number>(10_000), {
+    get(target, prop, receiver) {
+      if (prop === "0" || prop === "1") sparseReads++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  expect(() => parameter(sparse)).toThrow(QueryError);
+  expect(sparseReads).toBe(1);
+  // Date.toISOString() is validated and formatted from a single call.
+  let isoCalls = 0;
+  const trickyDate = new Date(0);
+  trickyDate.toISOString = () =>
+    ++isoCalls === 1 ? "1970-01-01T00:00:00.000Z" : "2300-01-01T00:00:00.000Z";
+  expect(parameter(trickyDate)).toEqual({
+    type: "DateTime64(3, 'UTC')",
+    text: "1970-01-01 00:00:00.000",
+  });
+  expect(isoCalls).toBe(1);
   expect(parameterSql("p0", Number.MIN_VALUE)).toBe(
     "reinterpretAsFloat64({p0:Int64})"
   );

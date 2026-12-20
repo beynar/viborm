@@ -138,11 +138,10 @@ describe("SnowflakeAdapter SQL contracts", () => {
     expect(render(geo.distance!(col, val))).toContain("ASIN(SQRT(");
   });
 
-  it("renders JSON, array, orderBy, relation, set, select, vector, join, and assertion SQL", () => {
+  it("renders JSON, array, orderBy, relation, select, vector, and join SQL and refuses writes", () => {
     const adapter = new SnowflakeAdapter();
     const col = sql.raw('"c"');
     const val = sql.raw('"v"');
-    const dec = { precision: 10, scale: 2 };
 
     // JSON
     expect(render(adapter.json.equals(col, val))).toBe('("c") = ("v")');
@@ -186,10 +185,12 @@ describe("SnowflakeAdapter SQL contracts", () => {
     );
     expect(render(adapter.arrays.length(col))).toBe('ARRAY_SIZE("c")');
     expect(render(adapter.arrays.get(col, val))).toBe('GET("c", "v")');
-    expect(render(adapter.arrays.push(col, val))).toBe(
-      'ARRAY_APPEND("c", "v")'
+    expect(() => adapter.arrays.push(col, val)).toThrow(
+      FeatureNotSupportedError
     );
-    expect(render(adapter.arrays.set(col, val, col))).toContain("ARRAY_SLICE");
+    expect(() => adapter.arrays.set(col, val, col)).toThrow(
+      FeatureNotSupportedError
+    );
 
     // OrderBy
     expect(render(adapter.orderBy.nullsFirst(col, "asc"))).toBe(
@@ -230,24 +231,15 @@ describe("SnowflakeAdapter SQL contracts", () => {
     );
     expect(render(adapter.relations.pointObject(col))).toContain("ST_X(");
 
-    // Set operations
-    expect(render(adapter.set.multiply(col, val))).toBe('"c" = "c" * "v"');
-    expect(render(adapter.set.multiply(col, val, { decimal: dec }))).toContain(
-      "MOD("
-    );
-    expect(render(adapter.set.divide(col, val))).toBe('"c" = "c" / "v"');
-    expect(render(adapter.set.divide(col, val, { integer: true }))).toContain(
-      "MOD("
-    );
-    expect(render(adapter.set.divide(col, val, { decimal: dec }))).toContain(
-      "MOD("
-    );
-    expect(render(adapter.set.push(col, val))).toContain("ARRAY_CAT");
-    expect(render(adapter.set.unshift(col, val))).toContain("ARRAY_CAT");
-
-    // Joins, vectors, assertions, mutations, internals
+    // Joins and vectors
     expect(render(adapter.joins.full(col, val))).toBe(
       'FULL OUTER JOIN "c" ON "v"'
+    );
+    expect(() => adapter.joins.lateral(col, "x")).toThrow(
+      UnsupportedOperationError
+    );
+    expect(() => adapter.joins.lateralLeft(col, "x")).toThrow(
+      UnsupportedOperationError
     );
     expect(render(adapter.vector.literal([1, 2]))).toContain(
       "::VECTOR(FLOAT, 2)"
@@ -261,15 +253,10 @@ describe("SnowflakeAdapter SQL contracts", () => {
     expect(render(adapter.vector.ip(col, val))).toBe(
       '-VECTOR_INNER_PRODUCT("c", "v")'
     );
-    expect(render(adapter.assertions.exists(col))).toContain("EXISTS");
-    expect(render(adapter.assertions.notExists(col))).toContain("NOT EXISTS");
-    expect(render(adapter.mutations.insertDefault(col))).toContain(
-      "WHERE FALSE"
-    );
 
     const internals = getAdapterInternals(adapter);
-    expect(internals.constraints.primaryKey("orders", ["id"]).name).toBe(
-      "orders_pkey"
+    expect(() => internals.constraints.primaryKey("orders", ["id"])).toThrow(
+      FeatureNotSupportedError
     );
     expect(
       render(
@@ -294,19 +281,50 @@ describe("SnowflakeAdapter SQL contracts", () => {
     expect(() => adapter.cte.recursive("r", col, val)).toThrow(
       UnsupportedOperationError
     );
-    expect(() => adapter.mutations.returning()).toThrow(
+    expect(() => adapter.set.assign(col, val)).toThrow(
       FeatureNotSupportedError
     );
-    expect(() => adapter.mutations.onConflict()).toThrow(
+    expect(() => adapter.set.multiply(col, val)).toThrow(
       FeatureNotSupportedError
     );
-    expect(() => adapter.mutations.onConflictUpdate()).toThrow(
+    expect(() => adapter.set.divide(col, val)).toThrow(
       FeatureNotSupportedError
     );
-    expect(() => adapter.mutations.insertAbsent()).toThrow(
+    expect(() => adapter.set.push(col, val)).toThrow(FeatureNotSupportedError);
+    expect(() => adapter.set.unshift(col, val)).toThrow(
       FeatureNotSupportedError
     );
-    expect(() => adapter.mutations.skipDuplicates()).toThrow(
+    expect(() => adapter.assertions.exists(col)).toThrow(
+      FeatureNotSupportedError
+    );
+    expect(() => adapter.assertions.notExists(col)).toThrow(
+      FeatureNotSupportedError
+    );
+    expect(() => adapter.mutations.insert(col, ["c"], [[val]])).toThrow(
+      FeatureNotSupportedError
+    );
+    expect(() => adapter.mutations.insertDefault(col)).toThrow(
+      FeatureNotSupportedError
+    );
+    expect(() => adapter.mutations.update(col, val)).toThrow(
+      FeatureNotSupportedError
+    );
+    expect(() => adapter.mutations.delete(col)).toThrow(
+      FeatureNotSupportedError
+    );
+    expect(() => adapter.mutations.returning(col)).toThrow(
+      FeatureNotSupportedError
+    );
+    expect(() => adapter.mutations.onConflict(col, val)).toThrow(
+      FeatureNotSupportedError
+    );
+    expect(() => adapter.mutations.onConflictUpdate(val)).toThrow(
+      FeatureNotSupportedError
+    );
+    expect(() =>
+      adapter.mutations.insertAbsent(col, ["c"], [[val]], ["c"])
+    ).toThrow(FeatureNotSupportedError);
+    expect(() => adapter.mutations.skipDuplicates("c")).toThrow(
       FeatureNotSupportedError
     );
     expect(() => adapter.lastInsertId()).toThrow(FeatureNotSupportedError);

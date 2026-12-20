@@ -1,8 +1,6 @@
 import { quoteClickHouse } from "../../../adapters/databases/clickhouse/identifiers";
-import { MigrationError, VibORMErrorCode } from "../../../errors";
 import type { SchemaSnapshot, TableDef } from "../../types";
 import { ReadOnlyMigrationDriver } from "../read-only-base";
-import { defineCapabilities } from "../types";
 
 interface ColumnRow {
   table: string;
@@ -15,16 +13,7 @@ interface ColumnRow {
 export class ClickHouseMigrationDriver extends ReadOnlyMigrationDriver {
   readonly dialect = "clickhouse";
   readonly driverName = "clickhouse";
-  readonly capabilities = defineCapabilities({
-    introspectionReadsConstraintNames: false,
-  });
-  protected refusal(what: string) {
-    return new MigrationError(
-      `ClickHouse cannot ${what} here. VibORM only reads ClickHouse.`,
-      VibORMErrorCode.FEATURE_NOT_SUPPORTED,
-      { meta: { dialect: this.dialect, operation: what } }
-    );
-  }
+  protected readonly label = "ClickHouse";
   generateInventoryTables() {
     if (!this.namespace)
       throw this.refusal("introspect without a bound database");
@@ -43,20 +32,8 @@ export class ClickHouseMigrationDriver extends ReadOnlyMigrationDriver {
       params: tables?.length ? [this.namespace, tables] : [this.namespace],
     };
   }
-  generateInventoryEnums() {
-    return null;
-  }
   escapeIdentifier(name: string) {
     return quoteClickHouse(name);
-  }
-  getEnumColumnType(): never {
-    throw this.refusal("generate enums");
-  }
-  getDefaultExpression() {
-    return undefined;
-  }
-  mapScalarType(): never {
-    throw this.refusal("generate column types");
   }
   async introspect(
     executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>

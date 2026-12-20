@@ -4428,14 +4428,23 @@ export class SqlQueries extends Queries {
     const own = alias ? this.#cap.namesQualifiedColumns === true : false;
     for (const field of projection.fields)
       columns.push(
-        field.kind === "scalar"
-          ? this.#projectedAs(projection.model, field.name, alias, own)
-          : this.#named(
-              this.#lowerProjectionField(projection, field, alias, visible),
-              this.projectAlias(field.name)
-            )
+        this.lowerProjectionEntry(projection, field, alias, visible, own)
       );
     return columns;
+  }
+  protected lowerProjectionEntry(
+    projection: PreparedProjection,
+    field: PreparedProjectionField,
+    alias?: string,
+    visible = false,
+    own = alias ? this.#cap.namesQualifiedColumns === true : false
+  ): Sql {
+    return field.kind === "scalar"
+      ? this.#projectedAs(projection.model, field.name, alias, own)
+      : this.#named(
+          this.#lowerProjectionField(projection, field, alias, visible),
+          this.projectAlias(field.name)
+        );
   }
   #lowerSpecialProjectionField(
     projection: PreparedProjection,

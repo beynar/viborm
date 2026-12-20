@@ -193,46 +193,11 @@ it("refuses URL-only access, migration commands, locks and pushes", async () => 
   expect(queries).toEqual([]);
 });
 
-it("describes catalog scalar types without enabling DDL", () => {
+it("refuses DDL type and enum helpers on the read-only migration driver", () => {
   const driver = bigqueryMigrationDriver;
   expect(driver.generateInventoryEnums()).toBeNull();
-  expect(driver.getEnumColumnType()).toBe("STRING");
   expect(driver.getDefaultExpression()).toBeUndefined();
   expect(driver.escapeIdentifier("key")).toBe("`key`");
-  const scalars = [
-    s.int(),
-    s.bigInt(),
-    s.number(),
-    s.string().array(),
-    s.boolean(),
-    s.decimal({ precision: 20, scale: 3 }),
-    s.decimal({ precision: 44, scale: 10 }),
-    s.decimal({ precision: 77, scale: 38 }),
-    s.dateTime(),
-    s.dateTime({ db: "bigquery", type: "DATETIME" }).array(),
-    s.date(),
-    s.time(),
-    s.json(),
-    s.point(),
-    s.blob(),
-  ];
-  expect(
-    scalars.map((scalar) => driver.mapScalarType(scalar, scalar["~"].state))
-  ).toEqual([
-    "INT64",
-    "INT64",
-    "FLOAT64",
-    "ARRAY<STRING>",
-    "BOOL",
-    "NUMERIC(20, 3)",
-    "BIGNUMERIC(44, 10)",
-    "BIGNUMERIC",
-    "TIMESTAMP",
-    "ARRAY<DATETIME>",
-    "DATE",
-    "TIME",
-    "JSON",
-    "GEOGRAPHY",
-    "BYTES",
-  ]);
+  expect(() => driver.getEnumColumnType()).toThrow(MigrationError);
+  expect(() => driver.mapScalarType()).toThrow(MigrationError);
 });

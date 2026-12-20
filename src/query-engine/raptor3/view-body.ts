@@ -192,7 +192,7 @@ class ViewBodyQueries extends SqlQueries {
               this.column(model, field.name, alias),
               this.columnName(model, field.name)
             )
-          : super.lowerProjection({ ...projection, fields: [field] }, alias)[0]!
+          : this.lowerProjectionEntry(projection, field, alias)
       );
     }
     return columns;

@@ -1,27 +1,78 @@
 import {
   ClientInitializationError,
   ConnectionError,
+  FeatureNotSupportedError,
   QueryError,
+  type QueryErrorCode,
+  type VibORMError,
   VibORMErrorCode,
 } from "@errors";
 import { isRecord } from "@validation/value-guards";
-import { clickHouseFailure } from "../error-mapping";
 import {
-  cancelResponseBody,
-  isRedirectResponse,
+  rejectRedirectResponse,
+  runWithDeadline,
 } from "../shared/http-response";
 import type { ClickHouseDriverOptions } from "./index";
-import { malformed, parameter, rowDecoder } from "./values";
+import { malformed, parameterText, rowDecoder } from "./values";
+
+function clickHouseFailure(
+  status: number,
+  providerCode: string | undefined,
+  detail: string
+): VibORMError {
+  const options = {
+    meta: { driver: "clickhouse", providerCode, status },
+    cause: new Error(detail),
+  };
+  const query = (message: string, code: QueryErrorCode) =>
+    new QueryError(`ClickHouse ${message}`, { ...options, code });
+  switch (providerCode) {
+    case "192":
+    case "193":
+    case "194":
+    case "497":
+    case "516":
+      return new ClientInitializationError("ClickHouse access denied", options);
+    case "16":
+    case "47":
+    case "60":
+    case "81":
+      return query("object not found", VibORMErrorCode.QUERY_SCHEMA_MISMATCH);
+    case "62":
+      return query("syntax error", VibORMErrorCode.QUERY_SYNTAX);
+    case "159":
+    case "209":
+      return query("query timed out", VibORMErrorCode.QUERY_TIMEOUT);
+    case "201":
+    case "202":
+    case "241":
+    case "395":
+    case "396":
+      return query(
+        "resource limit exceeded",
+        VibORMErrorCode.QUERY_OUT_OF_RANGE
+      );
+    case "164":
+      return new FeatureNotSupportedError(
+        "clickhouse",
+        "readonly",
+        "ClickHouse refused a write or a setting change in readonly mode."
+      );
+    default:
+      if (status === 401 || status === 403)
+        return new ClientInitializationError(
+          "ClickHouse access denied",
+          options
+        );
+      if (status >= 500 || status === 429)
+        return new ConnectionError("ClickHouse service unavailable", options);
+      return new QueryError("ClickHouse query failed", options);
+  }
+}
 
 const exception = /Code:\s*(\d+)\.\s*DB::Exception/;
 async function answer<T>(response: Response) {
-  if (isRedirectResponse(response)) {
-    const error = new ConnectionError("ClickHouse unexpected redirect.", {
-      meta: { driver: "clickhouse", status: response.status },
-    });
-    cancelResponseBody(response, error);
-    throw error;
-  }
+  rejectRedirectResponse(response, "ClickHouse");
   const body = await response.text().catch((cause: Error) => {
     throw new ConnectionError("ClickHouse response interrupted", { cause });
   });
@@ -159,48 +210,29 @@ export class ClickHouseTransport {
     const body = new FormData();
     body.set("query", statement);
     for (const [i, value] of params.entries())
-      body.set(`param_p${i}`, parameter(value, exactFloatBits).text);
-    const controller = new AbortController();
-    const cancel = () => controller.abort(signal?.reason);
-    signal?.addEventListener("abort", cancel, { once: true });
-    const timer =
-      this.#timeout === false
-        ? undefined
-        : setTimeout(
-            () =>
-              controller.abort(
-                new QueryError("ClickHouse deadline exceeded", {
-                  code: VibORMErrorCode.QUERY_TIMEOUT,
-                })
-              ),
-            this.#timeout
-          );
-    const aborted = new Promise<never>((_, reject) =>
-      controller.signal.addEventListener(
-        "abort",
-        () => reject(controller.signal.reason),
-        { once: true }
-      )
+      body.set(`param_p${i}`, parameterText(value, exactFloatBits));
+    const send = this.#send;
+    return runWithDeadline(
+      {
+        timeoutMs: this.#timeout,
+        signal,
+        onTimeout: () =>
+          new QueryError("ClickHouse deadline exceeded", {
+            code: VibORMErrorCode.QUERY_TIMEOUT,
+          }),
+      },
+      (deadline) =>
+        send(this.#url, {
+          method: "POST",
+          headers: { ...this.#headers },
+          redirect: "manual",
+          body,
+          signal: deadline.signal,
+        }).then(answer<T>, (cause: unknown) => {
+          throw new ConnectionError("ClickHouse request failed", {
+            cause: cause instanceof Error ? cause : undefined,
+          });
+        })
     );
-    aborted.catch(() => undefined);
-    try {
-      const send = this.#send;
-      const request = send(this.#url, {
-        method: "POST",
-        headers: { ...this.#headers },
-        redirect: "manual",
-        body,
-        signal: controller.signal,
-      }).then(answer<T>, (cause: Error) => {
-        throw new ConnectionError("ClickHouse request failed", { cause });
-      });
-      request.catch(() => undefined);
-      return await Promise.race([request, aborted]);
-    } catch (error) {
-      throw controller.signal.aborted ? controller.signal.reason : error;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", cancel);
-    }
   }
 }

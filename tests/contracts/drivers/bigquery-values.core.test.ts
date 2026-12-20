@@ -58,6 +58,34 @@ it("encodes named parameters including the partial 77th digit of BIGNUMERIC", ()
     { type: "ARRAY", arrayType: { type: "FLOAT64" } },
     { type: "ARRAY", arrayType: { type: "BIGNUMERIC" } },
   ]);
+  // Shadowed array methods and single-read element getters must not break encoding.
+  let reads = 0;
+  const guarded = Object.assign([1, 1.25], { every: "x", some: "y" });
+  Object.defineProperty(guarded, 0, {
+    enumerable: true,
+    get: () => {
+      reads++;
+      return 1;
+    },
+  });
+  expect(encodeParameters([guarded])).toEqual([
+    {
+      name: "p0",
+      parameterType: { type: "ARRAY", arrayType: { type: "FLOAT64" } },
+      parameterValue: { arrayValues: [{ value: "1" }, { value: "1.25" }] },
+    },
+  ]);
+  expect(reads).toBe(1);
+  // A sparse array fails on its first invalid slot without reading the rest.
+  let sparseReads = 0;
+  const sparse = new Proxy(new Array<number>(10_000), {
+    get(target, prop, receiver) {
+      if (prop === "0" || prop === "1") sparseReads++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  expect(() => encodeParameters([sparse])).toThrow(QueryError);
+  expect(sparseReads).toBe(1);
   for (const value of [
     null,
     undefined,
