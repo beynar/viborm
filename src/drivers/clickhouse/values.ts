@@ -1,3 +1,4 @@
+import { clickHouseDate } from "@adapters/databases/clickhouse/clickhouse-adapter";
 import { QueryError, VibORMErrorCode } from "@errors";
 import { canonicalDecimalText } from "@validation/primitives/decimal-value";
 import { isRecord } from "@validation/value-guards";
@@ -51,7 +52,7 @@ function scalar(value: unknown): { type: string; text: string } {
   if (value instanceof Date && Number.isFinite(value.getTime()))
     return {
       type: "DateTime64(3, 'UTC')",
-      text: value.toISOString().slice(0, -1).replace("T", " "),
+      text: clickHouseDate(value.toISOString()).slice(0, -1).replace("T", " "),
     };
   const decimal = canonicalDecimalText(value);
   if (decimal !== undefined) {
@@ -139,6 +140,12 @@ function decoder(column: PhysicalType): (v: unknown) => unknown {
         typeof v === "string" && decimal.test(v) ? v : malformed("decimal");
     case "int":
       return (v) => (Number.isSafeInteger(v) ? v : malformed("int"));
+    case "float32":
+      // JSONCompact prints the shortest decimal that round-trips at 32 bits.
+      return (v) =>
+        typeof v === "number" && Number.isFinite(v)
+          ? Math.fround(v)
+          : malformed("number");
     case "number":
       return (v) => (Number.isFinite(v) ? v : malformed("number"));
     case "boolean":

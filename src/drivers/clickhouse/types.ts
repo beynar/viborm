@@ -6,6 +6,7 @@ export type PhysicalType =
   | { type: "decimal"; precision: number; scale: number }
   | { type: "datetime"; precision: number; zone?: string }
   | { type: "string" | "date" | "boolean" | "int" | "number" | "bigint" }
+  | { type: "float32" }
   | { type: "wide" }
   | { type: "nothing" }
   | { type: "unsupported" };
@@ -81,6 +82,7 @@ export function physicalType(name: string): PhysicalType {
     case "UInt256":
       return { type: "wide" };
     case "Float32":
+      return { type: "float32" };
     case "Float64":
       return { type: "number" };
     case "String":

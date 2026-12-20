@@ -1,6 +1,10 @@
 import { getAdapterInternals } from "@adapters/adapter-internals";
 import { ClickHouseAdapter } from "@adapters/databases/clickhouse/clickhouse-adapter";
-import { FeatureNotSupportedError, UnsupportedOperationError } from "@errors";
+import {
+  FeatureNotSupportedError,
+  UnsupportedOperationError,
+  VibORMErrorCode,
+} from "@errors";
 import { type Sql, sql } from "@sql";
 import { expect, it } from "vitest";
 
@@ -56,15 +60,20 @@ it("renders exact literals, UTF-8 predicates, casts and numeric expressions", ()
       o.regexpContains(c, v),
     ].map(render)
   ).toEqual([
-    "positionUTF8(c, v) > 0",
-    "startsWith(c, v)",
-    "endsWith(c, v)",
-    "startsWith(c, ?)",
-    "positionCaseInsensitiveUTF8(c, v) > 0",
-    "startsWith(lowerUTF8(c), lowerUTF8(v))",
-    "endsWith(lowerUTF8(c), lowerUTF8(v))",
-    "match(c, v)",
+    "positionUTF8(toString(c), toString(v)) > 0",
+    "startsWith(toString(c), toString(v))",
+    "endsWith(toString(c), toString(v))",
+    "startsWith(toString(c), toString(?))",
+    "positionCaseInsensitiveUTF8(toString(c), toString(v)) > 0",
+    "startsWith(lowerUTF8(toString(c)), lowerUTF8(toString(v)))",
+    "endsWith(lowerUTF8(toString(c)), lowerUTF8(toString(v)))",
+    "match(toString(c), toString(v))",
   ]);
+  expect(
+    [o.exactTextEq(c, v), o.exactTextIn(c, v), o.lt(c, v), o.gt(c, v)].map(
+      render
+    )
+  ).toEqual(["c = v", "c IN v", "c < v", "c > v"]);
   expect(
     [
       e.concat(),
@@ -86,6 +95,22 @@ it("renders exact literals, UTF-8 predicates, casts and numeric expressions", ()
     "toString(c)",
     "CAST(c AS Int32)",
   ]);
+});
+it("refuses dates and temporal list members that ClickHouse would clamp", () => {
+  const { literals, arrays } = adapter;
+  for (const day of ["1900-01-01", "2299-12-31"])
+    expect(literals.dateTime(day).values).toEqual([day]);
+  for (const day of ["1800-01-01", "2300-01-01"]) {
+    const error = expect.objectContaining({
+      code: VibORMErrorCode.QUERY_OUT_OF_RANGE,
+      meta: { dialect: "clickhouse" },
+    });
+    expect(() => literals.dateTime(day)).toThrow(error);
+    expect(() => arrays.value(["1900-01-01", day], "date")).toThrow(error);
+    expect(() => arrays.value([`${day}T00:00:00.000Z`], "datetime")).toThrow(
+      error
+    );
+  }
 });
 it("uses nullable aggregates and an exact coefficient quotient for averages", () => {
   const a = adapter.aggregates;

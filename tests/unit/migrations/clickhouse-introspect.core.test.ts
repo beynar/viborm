@@ -1,4 +1,5 @@
 import { ClickHouseDriver } from "@drivers/clickhouse";
+import { getMigrationDriver } from "@migrations/drivers";
 import { introspectSchema } from "@migrations/introspect";
 import { parseSchema } from "@schema/json";
 import { expect, it } from "vitest";
@@ -14,6 +15,8 @@ it("introspects escaped enums and exact scalar arrays without a key", async () =
       queries.push(sql);
       expect(sql).toContain("database = {p0:String}");
       expect(init.body.get("param_p0")).toBe("sales");
+      expect(init.body.has("param_p1")).toBe(false);
+      expect(sql).not.toContain("{p1:");
       const table = sql.includes("system.tables");
       const names = table
         ? ["name"]
@@ -24,6 +27,8 @@ it("introspects escaped enums and exact scalar arrays without a key", async () =
           ? [["event"]]
           : Object.entries({
               id: "UInt32",
+              f: "Float32",
+              g: "Float64",
               amount: "Decimal128(4)",
               labels: "Array(String)",
               comment: "LowCardinality(Nullable(String))",
@@ -43,6 +48,8 @@ it("introspects escaped enums and exact scalar arrays without a key", async () =
     readOnly: true,
     fields: {
       id: { type: "bigint" },
+      f: { type: "number" },
+      g: { type: "number" },
       amount: { type: "decimal", precision: 38, scale: 4 },
       labels: { type: "string", array: true },
       comment: { type: "string", nullable: true },
@@ -54,6 +61,51 @@ it("introspects escaped enums and exact scalar arrays without a key", async () =
   expect(skipped.filter((x) => x.kind === "column")).toHaveLength(4);
   expect(warnings.some((x) => x.kind === "approximated")).toBe(true);
   expect(() => parseSchema(document, { validate: true })).not.toThrow();
+});
+it("binds table names in both catalog queries and skips columns for missing tables", async () => {
+  const requests: FormData[] = [];
+  const driver = new ClickHouseDriver({
+    url: "https://db.invalid",
+    database: "sales",
+    fetch: async (_, init) => {
+      if (!(init.body instanceof FormData)) throw new Error("missing form");
+      requests.push(init.body);
+      const found = init.body.get("param_p1") === "['event','other']";
+      const inventory = String(init.body.get("query")).includes(
+        "system.tables"
+      );
+      return Response.json({
+        meta: [{ name: "name", type: "String" }],
+        data: inventory && found ? [["event"]] : [],
+      });
+    },
+  });
+  await introspectSchema({ driver, tables: ["event", "other"] });
+  expect(requests.map((form) => form.get("query"))).toEqual([
+    expect.stringContaining("has({p1:Array(String)}, name)"),
+    expect.stringContaining("has({p1:Array(String)}, table)"),
+  ]);
+  for (const form of requests) {
+    expect(form.get("param_p0")).toBe("sales");
+    expect(form.get("param_p1")).toBe("['event','other']");
+  }
+  await introspectSchema({ driver, tables: ["missing"] });
+  expect(requests).toHaveLength(3);
+});
+it("makes no requests for an empty table scope", async () => {
+  const driver = new ClickHouseDriver({
+    url: "https://db.invalid",
+    database: "sales",
+    fetch: async () => {
+      throw new Error("unexpected request");
+    },
+  });
+  expect(getMigrationDriver(driver, []).generateInventoryTables()).toEqual({
+    sql: expect.stringContaining("AND 1 = 0"),
+    params: ["sales"],
+  });
+  const { document } = await introspectSchema({ driver, tables: [] });
+  expect(document.models).toEqual({});
 });
 it("requires a configured driver", async () => {
   await expect(

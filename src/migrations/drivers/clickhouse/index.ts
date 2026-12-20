@@ -28,12 +28,19 @@ export class ClickHouseMigrationDriver extends ReadOnlyMigrationDriver {
   generateInventoryTables() {
     if (!this.namespace)
       throw this.refusal("introspect without a bound database");
+    const tables = this.target?.tables;
+    const filter =
+      tables === undefined
+        ? ""
+        : tables.length
+          ? " AND has({p1:Array(String)}, name)"
+          : " AND 1 = 0";
     return {
       sql: `SELECT name FROM system.tables
             WHERE database = {p0:String} AND is_temporary = 0 AND engine != 'Dictionary'
-              AND NOT startsWith(name, '.inner.') AND NOT startsWith(name, '.inner_id.')
+              AND NOT startsWith(name, '.inner.') AND NOT startsWith(name, '.inner_id.')${filter}
             ORDER BY name`,
-      params: [this.namespace],
+      params: tables?.length ? [this.namespace, tables] : [this.namespace],
     };
   }
   generateInventoryEnums() {
@@ -54,8 +61,11 @@ export class ClickHouseMigrationDriver extends ReadOnlyMigrationDriver {
   async introspect(
     executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
   ): Promise<SchemaSnapshot> {
+    const scope = this.target?.tables;
+    if (scope?.length === 0) return { tables: [] };
     const { sql, params } = this.generateInventoryTables();
     const tables = await executeRaw<{ name: string }>(sql, params);
+    if (!tables.rows.length) return { tables: [] };
     const byName = new Map<string, TableDef>();
     // A sparse primary index describes ordering. It never proves uniqueness.
     for (const { name } of tables.rows)
@@ -68,7 +78,7 @@ export class ClickHouseMigrationDriver extends ReadOnlyMigrationDriver {
       });
     const columns = await executeRaw<ColumnRow>(
       `SELECT table, name, type, default_kind, default_expression
-       FROM system.columns WHERE database = {p0:String} ORDER BY table, position`,
+       FROM system.columns WHERE database = {p0:String}${scope ? " AND has({p1:Array(String)}, table)" : ""} ORDER BY table, position`,
       params
     );
     for (const row of columns.rows)

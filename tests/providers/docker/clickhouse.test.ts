@@ -1,6 +1,6 @@
 import { ClickHouseAdapter } from "@adapters/databases/clickhouse/clickhouse-adapter";
 import { ClickHouseDriver, createClient } from "@drivers/clickhouse";
-import { UnsupportedOperationError } from "@errors";
+import { UnsupportedOperationError, VibORMErrorCode } from "@errors";
 import { introspectSchema } from "@migrations/introspect";
 import { s } from "@schema";
 import { parseSchema } from "@schema/json";
@@ -264,6 +264,128 @@ describe.skipIf(!process.env.CLICKHOUSE_TEST_URL)(
       expect(await client.post!.count()).toBe(3);
       expect(await client.titles!.count()).toBe(3);
       expect(await client.stored!.findMany()).toHaveLength(3);
+    });
+
+    it("limits both catalog reads to the requested tables", async () => {
+      const driver = new ClickHouseDriver({
+        ...options,
+        settings: { max_result_rows: 1 },
+      });
+      await expect(introspectSchema({ driver })).rejects.toThrow(
+        "resource limit"
+      );
+      const { document } = await introspectSchema({
+        driver,
+        tables: ["author"],
+      });
+      expect(Object.keys(document.models)).toEqual(["author"]);
+      expect(document.models.author?.fields).toEqual({ id: { type: "int" } });
+    });
+
+    it("matches UUID and nullable UUID text while keeping native equality and membership", async () => {
+      const uid = "abcdef01-2345-6789-abcd-012345abcdef";
+      await admin(
+        `CREATE TABLE ${database}.ids (uid UUID, optional Nullable(UUID)) ENGINE=Memory`
+      );
+      await admin(
+        `INSERT INTO ${database}.ids VALUES ('${uid}', '${uid}'), ('00000000-0000-0000-0000-000000000000', NULL)`
+      );
+      const ids = s
+        .model({ uid: s.string(), optional: s.string().nullable() })
+        .readOnly();
+      const client = createClient({ ...options, schema: { ids } });
+      const { operators } = new ClickHouseAdapter(database);
+      for (const name of ["uid", "optional"]) {
+        expect(
+          await client.ids.count({
+            where: {
+              [name]: {
+                startsWith: "abc",
+                contains: "-abcd-",
+                endsWith: "def",
+              },
+            },
+          })
+        ).toBe(1);
+        expect(
+          await client.ids.count({
+            where: {
+              [name]: {
+                startsWith: "ABC",
+                contains: "-ABCD-",
+                endsWith: "DEF",
+                mode: "insensitive",
+                equals: uid.toUpperCase(),
+              },
+            },
+          })
+        ).toBe(1);
+        expect(
+          await client.ids.count({
+            where: { [name]: { equals: uid, in: [uid] } },
+          })
+        ).toBe(1);
+        const column = sql.raw(name);
+        for (const pattern of ["^abc", "(?i)^ABC"])
+          expect(
+            await client.$queryRaw`SELECT uid FROM ids WHERE ${operators.regexpContains(column, sql`${pattern}`)}`
+          ).toEqual([{ uid }]);
+      }
+    });
+
+    it("matches a Float32 using the value returned by the driver", async () => {
+      await admin(`CREATE TABLE ${database}.floats (f Float32) ENGINE=Memory`);
+      await admin(`INSERT INTO ${database}.floats VALUES (0.1)`);
+      const floats = s.model({ f: s.number() }).readOnly();
+      const client = createClient({ ...options, schema: { floats } });
+      const [row] = await client.floats.findMany();
+      expect(row?.f).toBe(Math.fround(0.1));
+      expect(await client.floats.count({ where: { f: row!.f } })).toBe(1);
+    });
+
+    it("rejects out-of-range dates and instants before HTTP can clamp them", async () => {
+      await admin(
+        `CREATE TABLE ${database}.dates (day Date32, days Array(Date32), instant DateTime64(3,'UTC'), times Array(DateTime64(3,'UTC'))) ENGINE=Memory`
+      );
+      await admin(
+        `INSERT INTO ${database}.dates VALUES ('1900-01-01', ['1900-01-01'], '1900-01-01 00:00:00', ['1900-01-01 00:00:00'])`
+      );
+      const dates = s
+        .model({
+          day: s.date(),
+          days: s.date().array(),
+          instant: s.dateTime(),
+          times: s.dateTime().array(),
+        })
+        .readOnly();
+      const client = createClient({
+        ...options,
+        schema: { dates },
+        fetch: send,
+      });
+      const first = new Date("1900-01-01T00:00:00.000Z");
+      expect(
+        await client.dates.count({
+          where: {
+            day: "1900-01-01",
+            days: { hasEvery: ["1900-01-01"] },
+            instant: first,
+            times: { equals: [first] },
+          },
+        })
+      ).toBe(1);
+      const start = requests.length;
+      for (const where of [
+        { day: { equals: "1800-01-01" } },
+        { days: { hasEvery: ["1800-01-01"] } },
+        { days: { equals: ["2300-01-01"] } },
+        { instant: { equals: new Date("1800-01-01T00:00:00.000Z") } },
+        { times: { hasSome: [new Date("2400-01-01T00:00:00.000Z")] } },
+      ])
+        await expect(client.dates.count({ where })).rejects.toMatchObject({
+          code: VibORMErrorCode.QUERY_OUT_OF_RANGE,
+        });
+      expect(requests).toHaveLength(start);
     });
 
     it("reads exact physical types and computed columns through the live catalog", async () => {

@@ -1,5 +1,10 @@
 /** ClickHouse SQL for read operations. */
-import { FeatureNotSupportedError, UnsupportedOperationError } from "@errors";
+import {
+  FeatureNotSupportedError,
+  QueryError,
+  UnsupportedOperationError,
+  VibORMErrorCode,
+} from "@errors";
 import { Sql, sql } from "@sql";
 import { toDecimal } from "@validation/primitives/decimal-codec";
 import { installAdapterInternals } from "../../adapter-internals";
@@ -55,12 +60,26 @@ function unsupported(): never {
   );
 }
 
-const matches: Record<TextMatch, (column: Sql, value: Sql) => Sql> = {
-  contains: (column, value) => sql`positionUTF8(${column}, ${value}) > 0`,
-  startsWith: (column, value) => sql`startsWith(${column}, ${value})`,
-  endsWith: (column, value) => sql`endsWith(${column}, ${value})`,
+const asText = (expr: Sql) => sql`toString(${expr})`;
+const fold = (x: Sql) => sql`lowerUTF8(${asText(x)})`;
+const matches = {
+  contains: (column: Sql, value: Sql) =>
+    sql`positionUTF8(${asText(column)}, ${asText(value)}) > 0`,
+  startsWith: (column: Sql, value: Sql, text = asText) =>
+    sql`startsWith(${text(column)}, ${text(value)})`,
+  endsWith: (column: Sql, value: Sql, text = asText) =>
+    sql`endsWith(${text(column)}, ${text(value)})`,
 };
-const fold = (x: Sql) => sql`lowerUTF8(${x})`;
+
+// Date32 and DateTime64 silently clamp out-of-range ISO input.
+export function clickHouseDate(iso: string) {
+  if (iso < "1900-01-01" || iso >= "2300-01-01")
+    throw new QueryError("ClickHouse dates must be in years 1900–2299.", {
+      code: VibORMErrorCode.QUERY_OUT_OF_RANGE,
+      meta: { dialect: "clickhouse" },
+    });
+  return iso;
+}
 
 // A Decimal256 coefficient can fill 76 digits. Split it before summing:
 // each limb plus a UInt64 row count fits in 58 digits. Divide the high
@@ -120,15 +139,17 @@ function array(items: Sql[]) {
 class TextList extends Sql {}
 const list: DatabaseAdapter["arrays"]["value"] = (values, temporal) => {
   if (!values.length) return sql.raw("[]");
-  if (temporal === "date") return sql`arrayMap(x -> toDate32(x), ${values})`;
-  if (temporal === "datetime")
-    return sql`arrayMap(x -> parseDateTime64BestEffort(x, 3, 'UTC'), ${values})`;
+  if (temporal === "date" || temporal === "datetime") {
+    for (const value of values) clickHouseDate(String(value));
+    return temporal === "date"
+      ? sql`arrayMap(x -> toDate32(x), ${values})`
+      : sql`arrayMap(x -> parseDateTime64BestEffort(x, 3, 'UTC'), ${values})`;
+  }
   return new TextList(
     ["arrayMap(x -> toString(x), ", ")"],
     [typeof values[0] === "bigint" ? values.map(String) : values]
   );
 };
-const asText = (expr: Sql) => sql`toString(${expr})`;
 const stringList = (expr: Sql) => sql`arrayMap(x -> toString(x), ${expr})`;
 const listColumn = (column: Sql, values: Sql) =>
   values instanceof TextList ? stringList(column) : column;
@@ -166,7 +187,9 @@ export class ClickHouseAdapter implements DatabaseAdapter {
     true: () => sql.raw("TRUE"),
     false: () => sql.raw("FALSE"),
     dateTime: (iso) =>
-      iso.length === 10 ? sql`toDate32(${iso})` : sql`${new Date(iso)}`,
+      iso.length === 10
+        ? sql`toDate32(${clickHouseDate(iso)})`
+        : sql`${new Date(iso)}`,
     time: unsupported,
     decimal: (canonical) => sql`${toDecimal(canonical)}`,
     id: (physical) => sql`${physical}`,
@@ -187,12 +210,12 @@ export class ClickHouseAdapter implements DatabaseAdapter {
       matches.startsWith(column, sql`${value}`),
     insensitiveText: (kind: TextMatch, column: Sql, value: Sql) =>
       kind === "contains"
-        ? sql`positionCaseInsensitiveUTF8(${column}, ${value}) > 0`
-        : matches[kind](fold(column), fold(value)),
+        ? sql`positionCaseInsensitiveUTF8(${asText(column)}, ${asText(value)}) > 0`
+        : matches[kind](column, value, fold),
     exactTextEq: createComparisonOperators().eq,
     exactTextIn: createMembershipOperators().in,
     regexpContains: (column: Sql, pattern: Sql) =>
-      sql`match(${column}, ${pattern})`,
+      sql`match(${asText(column)}, ${asText(pattern)})`,
   };
   expressions: DatabaseAdapter["expressions"] = {
     ...createCommonExpressions(),

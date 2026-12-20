@@ -1,6 +1,6 @@
 import { physicalType } from "@drivers/clickhouse/types";
 import { parameter, rowDecoder } from "@drivers/clickhouse/values";
-import { QueryError } from "@errors";
+import { QueryError, VibORMErrorCode } from "@errors";
 import { Decimal } from "@validation/primitives/decimal-value";
 import { expect, it } from "vitest";
 
@@ -80,6 +80,29 @@ it("binds exact values and refuses ambiguous or lossy inputs", () => {
   ])
     expect(() => parameter(value)).toThrow(QueryError);
 });
+it("binds only instants in the DateTime64 millisecond range", () => {
+  for (const iso of ["1900-01-01T00:00:00.000Z", "2299-12-31T23:59:59.999Z"])
+    expect(parameter(new Date(iso)).text).toBe(
+      iso.slice(0, -1).replace("T", " ")
+    );
+  for (const iso of ["1899-12-31T23:59:59.999Z", "2300-01-01T00:00:00.000Z"]) {
+    const date = new Date(iso);
+    for (const value of [date, [new Date(0), date]])
+      expect(() => parameter(value)).toThrow(
+        expect.objectContaining({ code: VibORMErrorCode.QUERY_OUT_OF_RANGE })
+      );
+  }
+});
+it("restores Float32 precision from JSON without rounding Float64", () => {
+  const read = rowDecoder([
+    { name: "f", type: "Array(Nullable(Float32))" },
+    { name: "g", type: "Float64" },
+  ]);
+  expect(read([[0.1, null], 0.1])).toEqual({
+    f: [Math.fround(0.1), null],
+    g: 0.1,
+  });
+});
 it("compiles one decoder for every row, including a literal __proto__ column", () => {
   const read = rowDecoder([
     { name: "__proto__", type: "UInt64" },
@@ -123,6 +146,8 @@ it("rejects malformed schemas and cell representations", () => {
     ["Int32", "1"],
     ["Bool", 1],
     ["String", null],
+    ["Float32", null],
+    ["Float32", Number.POSITIVE_INFINITY],
     ["Float64", null],
     ["Array(Int8)", 1],
     ["Nothing", null],

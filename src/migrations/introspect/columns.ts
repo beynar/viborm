@@ -884,7 +884,11 @@ export function translateClickHouseColumn({
   )
     return { skip: `no lossless scalar for ${column.type}` };
   const field: FieldDraft =
-    element.type === "datetime" ? { type: "datetime" } : element;
+    element.type === "datetime"
+      ? { type: "datetime" }
+      : element.type === "float32"
+        ? { type: "number" }
+        : element;
   if (array) field.array = true;
   if (nullable) field.nullable = true;
   return {
