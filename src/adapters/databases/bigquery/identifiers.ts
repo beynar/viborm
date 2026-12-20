@@ -19,12 +19,8 @@ export function quoteBigQuery(name: string): string {
  * insensitive prefix collisions into `__vba_<hex>`, keeping `__vba_<non-hex>`
  * (`__vba_k0`, `__vba_o0`, `__vba_rn`, `__vba_v`) disjoint for internal keys.
  */
-export function encodeBigQueryAlias(name: string, force = false): string {
-  if (
-    !force &&
-    SIMPLE_ALIAS.test(name) &&
-    !name.toLowerCase().startsWith(ALIAS_PREFIX)
-  )
+export function encodeBigQueryAlias(name: string): string {
+  if (SIMPLE_ALIAS.test(name) && !name.toLowerCase().startsWith(ALIAS_PREFIX))
     return name;
   let hex = "";
   for (const byte of textEncoder.encode(name))

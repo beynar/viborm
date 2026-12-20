@@ -26,7 +26,7 @@ type ObjectProjectionShape = Extract<ProjectionShape, { kind: "object" }>;
 type AliasEncoder = (name: string) => string;
 
 const STRUCT_SHAPES = new WeakSet<ProjectionShape>();
-const SCHEMA_COLLISIONS = new WeakMap<object, ReadonlySet<string>>();
+const SCHEMA_COLLISIONS = new WeakMap<object, ReadonlyMap<string, string>>();
 const AGGREGATE_KEYS = [
   "_all",
   "_count",
@@ -38,24 +38,38 @@ const AGGREGATE_KEYS = [
   "_distance",
 ];
 
-function caseCollisionsOf(schema: ConstructorParameters<typeof SqlQueries>[0]) {
-  let cached = SCHEMA_COLLISIONS.get(schema);
+// Assign bounded `__vba_x<n>` aliases to case-colliding member names across the
+// schema. `x` is non-hex so these stay disjoint from hex-encoded `__vba_<hex>`
+// aliases and internal paging keys (`k`, `o`, `rn`, `v`), and stay well below
+// BigQuery's 300-character column alias limit regardless of field name length.
+function caseCollisionsOf(
+  schema: ConstructorParameters<typeof SqlQueries>[0]
+): ReadonlyMap<string, string> {
+  const cached = SCHEMA_COLLISIONS.get(schema);
   if (cached) return cached;
-  const collisions = new Set<string>();
-  for (const model of Object.values(schema.schema)) {
-    const seen = new Set<string>(AGGREGATE_KEYS);
-    for (const name of [
-      ...model["~"].scalarFieldNames,
-      ...Object.keys(model["~"].state.relations),
-    ]) {
-      const lower = name.toLowerCase();
-      if (seen.has(lower)) collisions.add(lower);
-      else seen.add(lower);
+  const byLower = new Map<string, Set<string>>();
+  const add = (name: string) => {
+    const lower = name.toLowerCase();
+    let names = byLower.get(lower);
+    if (!names) {
+      names = new Set();
+      byLower.set(lower, names);
     }
+    names.add(name);
+  };
+  for (const key of AGGREGATE_KEYS) add(key);
+  for (const model of Object.values(schema.schema)) {
+    for (const name of model["~"].scalarFieldNames) add(name);
+    for (const name of Object.keys(model["~"].state.relations)) add(name);
   }
-  cached = collisions;
-  SCHEMA_COLLISIONS.set(schema, cached);
-  return cached;
+  const map = new Map<string, string>();
+  let index = 0;
+  for (const names of byLower.values()) {
+    if (names.size < 2) continue;
+    for (const name of [...names].sort()) map.set(name, `__vba_x${index++}`);
+  }
+  SCHEMA_COLLISIONS.set(schema, map);
+  return map;
 }
 
 function needsAliasRestore(
@@ -145,7 +159,7 @@ function groupByUnsupportedReason(
 
 export class BigQueryQueries extends WindowedRelationQueries {
   declare readonly adapter: BigQueryAdapter;
-  readonly #caseCollisions: ReadonlySet<string>;
+  readonly #caseCollisions: ReadonlyMap<string, string>;
 
   constructor(...args: ConstructorParameters<typeof SqlQueries>) {
     super("BigQuery", ...args);
@@ -198,10 +212,7 @@ export class BigQueryQueries extends WindowedRelationQueries {
   protected override readonly usesProjectionJoins = true;
   protected override readonly internalPrefix = "__vba_";
   protected override projectAlias(name: string): string {
-    return encodeBigQueryAlias(
-      name,
-      this.#caseCollisions.has(name.toLowerCase())
-    );
+    return this.#caseCollisions.get(name) ?? encodeBigQueryAlias(name);
   }
   protected override recordRelationShape(shape: ProjectionShape): void {
     STRUCT_SHAPES.add(shape);

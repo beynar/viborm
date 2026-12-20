@@ -12,6 +12,9 @@ import { v } from "@src/validation";
 import { expect, it } from "vitest";
 
 const INVALID_BQ_ALIAS = /`\$(?:rn|k\d+|o\d+|access)`/;
+const BOUNDED_ALIAS = /^__vba_x\d+$/;
+const JSON_AGG_ALIAS = /JSON_OBJECT\(.+\) AS `(__vba_x\d+)`/;
+const TRAILING_BOUNDED_ALIAS = /AS `(__vba_x\d+)`$/;
 const author = s.model({
   id: s.int().id(),
   name: s.string(),
@@ -800,7 +803,11 @@ it("refuses un-partitionable distinct keys and un-groupable or un-orderable grou
   expect(statements[0]).toContain("GROUP BY `q0`.`rating`");
 });
 
-it("encodes case-colliding aliases across flat reads, exist, distinct, groupBy, count and nested includes", async () => {
+it("encodes case-colliding aliases with bounded identifiers across flat reads, exist, distinct, groupBy, count and nested includes", async () => {
+  const longLower =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const longUpper =
+    "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const parent = s.model({
     id: s.int().id(),
     items: s.toMany(() => item),
@@ -816,47 +823,141 @@ it("encodes case-colliding aliases across flat reads, exist, distinct, groupBy, 
     B: s.string().map("capital_b"),
     _SUM: s.string().map("sum_label"),
     _COUNT: s.string().map("count_label"),
+    [longLower]: s.string().map("long_lower"),
+    [longUpper]: s.string().map("long_upper"),
   });
-  const lowerB = encodeBigQueryAlias("b", true);
-  const upperB = encodeBigQueryAlias("B", true);
-  const upperSum = encodeBigQueryAlias("_SUM", true);
-  const aggSum = encodeBigQueryAlias("_sum", true);
-  const aggCount = encodeBigQueryAlias("_count", true);
-  expect(lowerB.toLowerCase()).not.toBe(upperB.toLowerCase());
-  expect(upperSum.toLowerCase()).not.toBe(aggSum.toLowerCase());
 
   const statements: string[] = [];
-  const answers: unknown[] = [
-    answer({ [lowerB]: "STRING", [upperB]: "STRING" }, "lo", "HI"),
-    answer({ [lowerB]: "STRING", [upperB]: "STRING" }, "lo", "HI"),
-    answer({ [upperSum]: "STRING", [aggSum]: "JSON" }, "lbl", '{"id":3}'),
-    answer({ [lowerB]: "INT64", [upperB]: "INT64" }, "2", "4"),
-    answer(
-      {
-        id: "INT64",
-        items: {
-          type: "RECORD",
-          mode: "REPEATED",
-          fields: { [lowerB]: "STRING", [upperB]: "STRING" },
-        },
-      },
-      "1",
-      [{ v: row("lo", "HI") }]
-    ),
-    answer({ [aggCount]: "BOOL" }, "true"),
-    answer({ [aggCount]: "BOOL" }, "false"),
-  ];
+  const nextAlias = (sql: string, col: string) => {
+    const match = sql.match(new RegExp(`\`${col}\` AS \`(__vba_x\\d+)\``));
+    expect(match?.[1]).toBeDefined();
+    return match![1]!;
+  };
+  let aliases: {
+    lowerB: string;
+    upperB: string;
+    upperSum: string;
+    aggSum: string;
+    aggCount: string;
+    longLower: string;
+    longUpper: string;
+  } | null = null;
+
   const db = createClient({
     ...options,
     schema: { parent, item },
     fetch: async (_, init) => {
-      statements.push(JSON.parse(String(init.body)).query);
-      return Response.json(answers.shift() ?? { jobComplete: true });
+      const query = String(JSON.parse(String(init.body)).query);
+      statements.push(query);
+      if (statements.length === 1) {
+        const lowerB = nextAlias(query, "b");
+        const upperB = nextAlias(query, "capital_b");
+        const longLo = nextAlias(query, "long_lower");
+        const longHi = nextAlias(query, "long_upper");
+        expect(lowerB).not.toBe(upperB);
+        expect(longLo.length).toBeLessThanOrEqual(300);
+        expect(longHi.length).toBeLessThanOrEqual(300);
+        aliases = {
+          lowerB,
+          upperB,
+          upperSum: "",
+          aggSum: "",
+          aggCount: "",
+          longLower: longLo,
+          longUpper: longHi,
+        };
+        return Response.json(
+          answer(
+            {
+              [lowerB]: "STRING",
+              [upperB]: "STRING",
+              [longLo]: "STRING",
+              [longHi]: "STRING",
+            },
+            "lo",
+            "HI",
+            "long-lo",
+            "long-hi"
+          )
+        );
+      }
+      if (statements.length === 2) {
+        return Response.json(
+          answer({ [aliases!.longLower]: "STRING" }, "long-only")
+        );
+      }
+      if (statements.length === 3) {
+        return Response.json(
+          answer(
+            { [aliases!.lowerB]: "STRING", [aliases!.upperB]: "STRING" },
+            "lo",
+            "HI"
+          )
+        );
+      }
+      if (statements.length === 4) {
+        const upperSum = nextAlias(query, "sum_label");
+        const aggMatch = JSON_AGG_ALIAS.exec(query);
+        expect(aggMatch?.[1]).toBeDefined();
+        aliases!.upperSum = upperSum;
+        aliases!.aggSum = aggMatch![1]!;
+        return Response.json(
+          answer(
+            { [upperSum]: "STRING", [aliases!.aggSum]: "JSON" },
+            "lbl",
+            '{"id":3}'
+          )
+        );
+      }
+      if (statements.length === 5) {
+        return Response.json(
+          answer(
+            { [aliases!.lowerB]: "INT64", [aliases!.upperB]: "INT64" },
+            "2",
+            "4"
+          )
+        );
+      }
+      if (statements.length === 6) {
+        return Response.json(
+          answer(
+            {
+              id: "INT64",
+              items: {
+                type: "RECORD",
+                mode: "REPEATED",
+                fields: {
+                  [aliases!.lowerB]: "STRING",
+                  [aliases!.upperB]: "STRING",
+                },
+              },
+            },
+            "1",
+            [{ v: row("lo", "HI") }]
+          )
+        );
+      }
+      const countMatch = TRAILING_BOUNDED_ALIAS.exec(query);
+      expect(countMatch?.[1]).toBeDefined();
+      aliases!.aggCount = countMatch![1]!;
+      return Response.json(
+        answer(
+          { [aliases!.aggCount]: "BOOL" },
+          statements.length === 7 ? "true" : "false"
+        )
+      );
     },
   });
 
-  expect(await db.item.findMany({ select: { b: true, B: true } })).toEqual([
-    { b: "lo", B: "HI" },
+  expect(
+    await db.item.findMany({
+      select: { b: true, B: true, [longLower]: true, [longUpper]: true },
+    })
+  ).toEqual([
+    { b: "lo", B: "HI", [longLower]: "long-lo", [longUpper]: "long-hi" },
+  ]);
+  expect(await db.item.findMany({ select: { [longLower]: true } })).toEqual([
+    { [longLower]: "long-only" },
   ]);
   expect(
     await db.item.findMany({
@@ -878,19 +979,7 @@ it("encodes case-colliding aliases across flat reads, exist, distinct, groupBy, 
   ).toEqual([{ id: 1, items: [{ b: "lo", B: "HI" }] }]);
   expect(await db.item.exist()).toBe(true);
   expect(await db.parent.exist()).toBe(false);
-  for (const sql of [
-    statements[0]!,
-    statements[1]!,
-    statements[3]!,
-    statements[4]!,
-  ]) {
-    expect(sql).toContain(`AS \`${lowerB}\``);
-    expect(sql).toContain(`AS \`${upperB}\``);
-  }
-  expect(statements[2]).toContain(`AS \`${upperSum}\``);
-  expect(statements[2]).toContain(`AS \`${aggSum}\``);
-  expect(statements[5]).toContain(`AS \`${aggCount}\``);
-  expect(statements[6]).toContain(`AS \`${aggCount}\``);
+  expect(aliases!.aggCount).toMatch(BOUNDED_ALIAS);
 });
 
 it("widens exact sums while floating sums stay on their split path", async () => {
