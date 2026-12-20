@@ -39,6 +39,9 @@ async function read(BigQueryDriver, createClient, createMigrationClient, s) {
       private_key: keys.privateKey,
     },
     async fetch(url, init) {
+      // Construct a real Request in both Node and workerd so runtime-invalid
+      // RequestInit values (such as redirect: "error" on Cloudflare Workers) fail here.
+      new Request(url, init);
       if (url === "https://oauth2.googleapis.com/token") {
         const assertion = new URLSearchParams(init.body).get("assertion");
         const [header, payload, signature] = assertion.split(".");

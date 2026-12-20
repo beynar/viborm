@@ -1,3 +1,4 @@
+import { encodeBigQueryAlias } from "@adapters/databases/bigquery/identifiers";
 import { encodeParameters, rowDecoder } from "@drivers/bigquery/values";
 import { QueryError } from "@errors";
 import { Decimal } from "@validation/primitives/decimal-value";
@@ -211,4 +212,34 @@ it("refuses malformed cells, duplicate names and bad nested shapes", () => {
   expect(() => rowDecoder([{ ...field, mode: "REPEATED" }])(row("1"))).toThrow(
     QueryError
   );
+});
+
+it("decodes encoded output aliases in model rows and nested structs while keeping raw names verbatim", () => {
+  const accessAlias = encodeBigQueryAlias("$access");
+  const gateAlias = encodeBigQueryAlias("0viborm_gate:0");
+  const fields = [
+    { name: accessAlias, type: "JSON" },
+    {
+      name: "posts",
+      type: "RECORD",
+      mode: "REPEATED",
+      fields: [
+        { name: accessAlias, type: "JSON" },
+        { name: gateAlias, type: "BOOL" },
+      ],
+    },
+  ];
+  const sample = row('{"read":true}', [
+    cell(row('{"read":true,"update":false}', "true")),
+  ]);
+  expect(rowDecoder(fields, "model")(sample)).toEqual({
+    $access: { read: true },
+    posts: [{ $access: { read: true, update: false }, "0viborm_gate:0": true }],
+  });
+  expect(rowDecoder(fields, "raw")(sample)).toEqual({
+    [accessAlias]: { read: true },
+    posts: [
+      { [accessAlias]: { read: true, update: false }, [gateAlias]: true },
+    ],
+  });
 });

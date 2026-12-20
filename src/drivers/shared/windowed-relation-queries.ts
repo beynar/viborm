@@ -31,9 +31,10 @@ interface OrderKey {
   readonly nullable: boolean;
 }
 
-const KEY = (index: number) => `$k${index}`;
-const ORDER = (index: number) => `$o${index}`;
-const RANK = "$rn";
+const KEY = (prefix: string, index: number) => `${prefix}k${index}`;
+const ORDER = (prefix: string, index: number) => `${prefix}o${index}`;
+const RANK = (prefix: string) => `${prefix}rn`;
+const VALUE = (prefix: string) => `${prefix}v`;
 
 interface WindowedAdapter extends DatabaseAdapter {
   readonly relations: {
@@ -54,6 +55,7 @@ export abstract class WindowedRelationQueries extends SqlQueries {
   readonly #dialect: string;
 
   protected readonly rankNullableOrder: boolean = false;
+  protected readonly internalPrefix: string = "$";
   protected abstract carried(leaf: ProjectionShape | Leaf, column: Sql): Sql;
 
   #refused(what: string): never {
@@ -158,7 +160,7 @@ export abstract class WindowedRelationQueries extends SqlQueries {
       if (field.kind === "relation")
         return a.identifiers.aliased(
           this.#relation(field, alias ?? ""),
-          field.name
+          this.projectAlias(field.name)
         );
       if (field.kind === "variants") this.#refused("a polymorphic slot");
       // Snowflake answers a correlated aggregate over no row with NULL, not
@@ -178,7 +180,7 @@ export abstract class WindowedRelationQueries extends SqlQueries {
           type === "vector"
             ? a.relations.vectorText(column)
             : a.relations.pointObject(column),
-          field.name
+          this.projectAlias(field.name)
         );
       }
       return super.lowerProjection(
@@ -204,8 +206,13 @@ export abstract class WindowedRelationQueries extends SqlQueries {
     if (nested.distinct?.length) this.#refused("distinct");
 
     const a = this.adapter;
+    const prefix = this.internalPrefix;
     const childAlias = this.alias();
-    const columns = this.lowerProjection(projection, childAlias, true);
+    const [columns, childJoins] = this.usesProjectionJoins
+      ? this.collectProjectionJoins(() =>
+          this.lowerProjection(projection, childAlias, true)
+        )
+      : [this.lowerProjection(projection, childAlias, true), []];
     const where: Sql[] = [];
     let from: Sql;
     let joins: Sql[] | undefined;
@@ -235,6 +242,9 @@ export abstract class WindowedRelationQueries extends SqlQueries {
           this.column(edge.source, pair.referencedField, parentAlias),
         ]);
     }
+    if (childJoins.length) joins = [...(joins ?? []), ...childJoins];
+    if (this.usesProjectionJoins)
+      for (const [child] of keys) where.push(a.operators.isNotNull(child));
     // The related domain enters where the SQL backend's `correlation` puts
     // it: on the target row, outside any quantifier.
     const domain = this.domainOf(edge.target, "related");
@@ -259,8 +269,9 @@ export abstract class WindowedRelationQueries extends SqlQueries {
       (this.rankNullableOrder && presented.some((term) => term.nullable));
     const pageColumns = [...columns];
     for (const [index, [child]] of keys.entries())
-      pageColumns.push(a.identifiers.aliased(child, KEY(index)));
+      pageColumns.push(a.identifiers.aliased(child, KEY(prefix, index)));
     const qualify: Sql[] = [];
+    const rankName = RANK(prefix);
     if (windowed) {
       pageColumns.push(
         a.identifiers.aliased(
@@ -268,10 +279,10 @@ export abstract class WindowedRelationQueries extends SqlQueries {
             keys.map(([child]) => child),
             this.#orderList(presented)
           ),
-          RANK
+          rankName
         )
       );
-      const rank = a.identifiers.escape(RANK);
+      const rank = a.identifiers.escape(rankName);
       const skip = nested.skip ?? 0;
       if (skip > 0) qualify.push(a.operators.gt(rank, this.value(skip)));
       if (!edge.many) qualify.push(a.operators.eq(rank, this.value(1)));
@@ -281,7 +292,9 @@ export abstract class WindowedRelationQueries extends SqlQueries {
         );
     } else {
       for (const [index, key] of presented.entries())
-        pageColumns.push(a.identifiers.aliased(key.expression, ORDER(index)));
+        pageColumns.push(
+          a.identifiers.aliased(key.expression, ORDER(prefix, index))
+        );
     }
     const page = assembleAdapterSelect(a, {
       columns: sql.join(pageColumns, ", "),
@@ -297,29 +310,70 @@ export abstract class WindowedRelationQueries extends SqlQueries {
 
     const members: [string, Sql][] = Object.entries(
       projection.shape.fields
-    ).map(([name, leaf]) => [
-      name,
-      this.carried(leaf, a.identifiers.column(pageAlias, name)),
-    ]);
-    for (const gate of projection.shape.gates ?? [])
-      members.push([gate, a.identifiers.column(pageAlias, gate)]);
+    ).map(([name, leaf]) => {
+      const sqlName = this.projectAlias(name);
+      return [
+        sqlName,
+        this.carried(leaf, a.identifiers.column(pageAlias, sqlName)),
+      ];
+    });
+    for (const gate of projection.shape.gates ?? []) {
+      const sqlName = this.projectAlias(gate);
+      members.push([sqlName, a.identifiers.column(pageAlias, sqlName)]);
+    }
     const object = a.relations.row(members);
     const within = windowed
-      ? a.orderBy.asc(a.identifiers.column(pageAlias, RANK))
+      ? a.orderBy.asc(a.identifiers.column(pageAlias, rankName))
       : this.#orderList(
           presented.map((key, index) => ({
             ...key,
-            expression: a.identifiers.column(pageAlias, ORDER(index)),
+            expression: a.identifiers.column(pageAlias, ORDER(prefix, index)),
           }))
         );
     const aggregated = a.relations.arrayAgg(object, within);
+    const valueExpr = edge.many ? aggregated : a.relations.first(aggregated);
+    if (this.usesProjectionJoins) {
+      const joinAlias = this.alias();
+      const valueName = VALUE(prefix);
+      const groupKeys = keys.map((_, index) =>
+        a.identifiers.column(pageAlias, KEY(prefix, index))
+      );
+      const grouped = assembleAdapterSelect(a, {
+        columns: sql.join(
+          [...groupKeys, a.identifiers.aliased(valueExpr, valueName)],
+          ", "
+        ),
+        from: a.subqueries.correlate(qualified, pageAlias),
+        groupBy: sql.join(groupKeys, ", "),
+      });
+      this.addProjectionJoin(
+        a.joins.left(
+          a.subqueries.correlate(grouped, joinAlias),
+          a.operators.and(
+            ...keys.map(([, parent], index) =>
+              a.operators.eq(
+                a.identifiers.column(joinAlias, KEY(prefix, index)),
+                parent
+              )
+            )
+          )
+        )
+      );
+      const joinedValue = a.identifiers.column(joinAlias, valueName);
+      return edge.many
+        ? a.expressions.coalesce(joinedValue, a.relations.emptyArray())
+        : joinedValue;
+    }
     const read = a.subqueries.scalar(
       assembleAdapterSelect(a, {
-        columns: edge.many ? aggregated : a.relations.first(aggregated),
+        columns: valueExpr,
         from: a.subqueries.correlate(qualified, pageAlias),
         where: a.operators.and(
           ...keys.map(([, parent], index) =>
-            a.operators.eq(a.identifiers.column(pageAlias, KEY(index)), parent)
+            a.operators.eq(
+              a.identifiers.column(pageAlias, KEY(prefix, index)),
+              parent
+            )
           )
         ),
       })

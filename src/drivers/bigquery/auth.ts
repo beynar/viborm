@@ -117,7 +117,7 @@ export class BigQueryAuthenticator {
     );
     const response = await this.#send(token_uri, {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",

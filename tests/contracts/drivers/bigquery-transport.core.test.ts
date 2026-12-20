@@ -254,6 +254,12 @@ it("maps REST reasons, including errors returned with HTTP success", async () =>
   await expect(
     transport(async () => new Response("bad", { status: 502 })).run("x", [])
   ).rejects.toMatchObject({ code: codes.CONNECTION_FAILED });
+  await expect(
+    transport(async (_url, init) => {
+      expect(init.redirect).toBe("manual");
+      return Response.redirect("https://other.invalid", 302);
+    }).run("x", [])
+  ).rejects.toMatchObject({ code: codes.CONNECTION_FAILED });
 });
 it("rejects malformed or incomplete responses", async () => {
   for (const data of [

@@ -1,3 +1,4 @@
+import { encodeBigQueryAlias } from "@adapters/databases/bigquery/identifiers";
 import { createClient } from "@drivers/bigquery";
 import {
   FeatureNotSupportedError,
@@ -10,6 +11,7 @@ import { softDelete } from "@src/soft-delete";
 import { v } from "@src/validation";
 import { expect, it } from "vitest";
 
+const INVALID_BQ_ALIAS = /`\$(?:rn|k\d+|o\d+|access)`/;
 const author = s.model({
   id: s.int().id(),
   name: s.string(),
@@ -459,8 +461,9 @@ it("guards point coordinates at the root and inside a page before extracting the
       })
     )
     .$as({ userId: 1 });
+  const encodedGate = encodeBigQueryAlias("0viborm_gate:0");
   await gated.post.findMany({ select: { place: true } });
-  const fields = { place: "JSON", "0viborm_gate:0": "BOOL" };
+  const fields = { place: "JSON", [encodedGate]: "BOOL" };
   answers.push(
     answer({ posts: { type: "RECORD", mode: "REPEATED", fields } }, [
       { v: row('{"longitude":1,"latitude":2}', "true") },
@@ -484,7 +487,102 @@ it("guards point coordinates at the root and inside a page before extracting the
     expect(statement).toContain("ST_Y(CASE WHEN");
     expect(statement).toContain(".`place` ELSE NULL END");
   }
-  expect(statements[1]).toContain("AS `0viborm_gate:0`");
+  expect(statements[1]).toContain(`AS \`${encodedGate}\``);
+  expect(statements[1]).toContain("LEFT JOIN (SELECT ");
+  expect(statements[1]).toContain("GROUP BY ");
+  expect(statements[1]).not.toMatch(INVALID_BQ_ALIAS);
+});
+
+it("encodes $access and uses non-correlated LEFT JOINs for nested relations", async () => {
+  const { db, statements, answers } = client();
+  const encodedAccess = encodeBigQueryAlias("$access");
+  const scoped = db
+    .$extends(
+      permissions({
+        actor: v.object({ userId: v.number() }),
+        models: {
+          author: { read: true },
+          post: {
+            read: true,
+            update: { authorId: { actor: "userId" } },
+          },
+        },
+      })
+    )
+    .$as({ userId: 1 });
+  answers.push(
+    answer(
+      { id: "INT64", [encodedAccess]: "JSON" },
+      "1",
+      '{"read":true,"update":true}'
+    )
+  );
+  expect(
+    await scoped.post.findMany({ select: { id: true, $access: true } })
+  ).toEqual([{ id: 1, $access: { read: true, update: true } }]);
+  expect(statements[0]).toContain(`AS \`${encodedAccess}\``);
+  expect(statements[0]).not.toContain("AS `$access`");
+  answers.push(
+    answer(
+      {
+        id: "INT64",
+        posts: {
+          type: "RECORD",
+          mode: "REPEATED",
+          fields: { id: "INT64", [encodedAccess]: "JSON" },
+        },
+      },
+      "1",
+      [{ v: row("2", '{"read":true,"update":false}') }]
+    )
+  );
+  expect(
+    await scoped.author.findMany({
+      select: {
+        id: true,
+        posts: {
+          orderBy: { id: "desc" },
+          take: 1,
+          select: { id: true, $access: true },
+        },
+      },
+    })
+  ).toEqual([
+    { id: 1, posts: [{ id: 2, $access: { read: true, update: false } }] },
+  ]);
+  expect(statements[1]).toContain("LEFT JOIN (SELECT ");
+  expect(statements[1]).toContain("`__bq_rn`");
+  expect(statements[1]).toContain(`AS \`${encodedAccess}\``);
+  expect(statements[1]).not.toMatch(INVALID_BQ_ALIAS);
+  answers.push(
+    answer(
+      {
+        id: "INT64",
+        [encodedAccess]: "JSON",
+        author: { type: "RECORD", fields: { name: "STRING" } },
+      },
+      "1",
+      '{"read":true,"update":true}',
+      row("Ada")
+    )
+  );
+  expect(
+    await scoped.post.findMany({
+      distinct: ["authorId"],
+      orderBy: [{ author: { name: "asc" } }, { id: "asc" }],
+      select: { id: true, $access: true, author: { select: { name: true } } },
+    })
+  ).toEqual([
+    {
+      id: 1,
+      $access: { read: true, update: true },
+      author: { name: "Ada" },
+    },
+  ]);
+  expect(statements[2]).toContain(
+    `SELECT \`id\`, \`${encodedAccess}\`, \`author\` FROM (`
+  );
+  expect(statements[2]).not.toContain("`$access`");
 });
 
 it("refuses a FLOAT64 distinct key before dispatch, including mixed keys", async () => {

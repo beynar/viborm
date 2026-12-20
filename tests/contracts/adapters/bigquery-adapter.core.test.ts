@@ -1,6 +1,10 @@
 import { getAdapterInternals } from "@adapters/adapter-internals";
 import type { DatabaseAdapter } from "@adapters/database-adapter";
 import { BigQueryAdapter } from "@adapters/databases/bigquery/bigquery-adapter";
+import {
+  decodeBigQueryAlias,
+  encodeBigQueryAlias,
+} from "@adapters/databases/bigquery/identifiers";
 import { FeatureNotSupportedError, UnsupportedOperationError } from "@errors";
 import type { NativeType } from "@schema/scalars/native-types";
 import { type Sql, sql } from "@sql";
@@ -373,4 +377,17 @@ it("renders windowed relation pages, distinct, set operations and explicit refus
     FeatureNotSupportedError
   );
   expect(() => adapter.vector.l2()).toThrow(UnsupportedOperationError);
+});
+
+const ENCODED_ALIAS = /^__vba_[0-9a-f]+$/;
+it("reversibly encodes non-GoogleSQL output aliases without colliding with plain names", () => {
+  expect(encodeBigQueryAlias("plain_1")).toBe("plain_1");
+  expect(decodeBigQueryAlias("plain_1")).toBe("plain_1");
+  for (const name of ["$access", "0viborm_gate:0", "__vba_custom", "é"]) {
+    const encoded = encodeBigQueryAlias(name);
+    expect(encoded).toMatch(ENCODED_ALIAS);
+    expect(decodeBigQueryAlias(encoded)).toBe(name);
+  }
+  for (const malformed of ["__vba_", "__vba_a", "__vba_zz"])
+    expect(decodeBigQueryAlias(malformed)).toBe(malformed);
 });

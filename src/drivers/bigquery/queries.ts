@@ -1,4 +1,5 @@
 import type { BigQueryAdapter } from "@adapters/databases/bigquery/bigquery-adapter";
+import { encodeBigQueryAlias } from "@adapters/databases/bigquery/identifiers";
 import { UnsupportedOperationError } from "@errors";
 import type {
   Leaf,
@@ -47,6 +48,14 @@ export class BigQueryQueries extends WindowedRelationQueries {
           { meta: { dialect: "bigquery", feature: "distinct", field } }
         );
     return super.read(model, operation, args);
+  }
+
+  // BigQuery cannot de-correlate scalar subqueries that return ARRAY or STRUCT,
+  // and rewrites output column/STRUCT aliases containing `$` or `:` to `f0_`.
+  protected override readonly usesProjectionJoins = true;
+  protected override readonly internalPrefix = "__bq_";
+  protected override projectAlias(name: string): string {
+    return encodeBigQueryAlias(name);
   }
 
   // ARRAY_AGG accepts ASC/DESC alone. Rank nullable terms in the window,
