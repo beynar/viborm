@@ -20,9 +20,13 @@ async function answer<T>(response: Response) {
       meta: { driver: "clickhouse", status: response.status },
     });
     try {
-      await response.body?.cancel();
+      // Start canceling without awaiting so an unread cloned redirect branch
+      // cannot stall rejection or turn the redirect error into a timeout.
+      response.body?.cancel().catch((cancelError) => {
+        withSuppressedFailure(error, cancelError);
+      });
     } catch (cancelError) {
-      throw withSuppressedFailure(error, cancelError);
+      withSuppressedFailure(error, cancelError);
     }
     throw error;
   }

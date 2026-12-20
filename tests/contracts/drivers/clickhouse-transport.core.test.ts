@@ -143,6 +143,19 @@ it("rejects late failures, truncated payloads and HTTP errors even when a partia
   );
   await expect(request(streamingRedirect)).rejects.toThrow(ConnectionError);
   expect(canceled).toBe(true);
+  const clonedSource = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.close();
+      },
+    }),
+    { status: 302, headers: { Location: "https://evil.invalid" } }
+  );
+  const unreadClone = clonedSource.clone();
+  await expect(request(clonedSource)).rejects.toThrow(ConnectionError);
+  expect(unreadClone.bodyUsed).toBe(false);
+  await unreadClone.body?.cancel();
   const cancelFailure = new Error("cancel failed");
   const failingRedirect = new Response(
     new ReadableStream({
@@ -153,6 +166,7 @@ it("rejects late failures, truncated payloads and HTTP errors even when a partia
     { status: 302, headers: { Location: "https://evil.invalid" } }
   );
   const rejected = await request(failingRedirect).catch((error) => error);
+  await Promise.resolve();
   expect(rejected).toBeInstanceOf(ConnectionError);
   expect(readSuppressedFailures(rejected)).toEqual([cancelFailure]);
   await expect(request(new Response("", { status: 503 }))).rejects.toThrow(
