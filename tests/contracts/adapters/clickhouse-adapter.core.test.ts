@@ -120,7 +120,7 @@ it("uses nullable aggregates and an exact coefficient quotient for averages", ()
     )
   ).toEqual([
     expect.stringContaining("sumOrNull((c * toDecimal256(1, 0))) + throwIf("),
-    "avgOrNull(c)",
+    "avgOrNull(toFloat64(c))",
     "minOrNull(c)",
     "maxOrNull(c)",
     "toJSONString(tuple(c, v))",
@@ -154,6 +154,7 @@ it("renders arrays, sets and joins", () => {
       a.hasEvery(c, v),
       a.hasSome(c, v),
       a.isEmpty(c),
+      a.exactNumericProjection(c),
       a.length(c),
       a.get(c, v),
     ].map(render)
@@ -166,9 +167,11 @@ it("renders arrays, sets and joins", () => {
     "hasAll(c, v)",
     "hasAny(c, v)",
     "empty(c)",
+    "c",
     "length(c)",
     "arrayElementOrNull(c, v + 1)",
   ]);
+  expect(adapter.capabilities.supportsNullableArrays).toBe(false);
   expect(
     [
       set.union(c, v),

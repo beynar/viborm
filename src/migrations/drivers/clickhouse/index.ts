@@ -78,7 +78,7 @@ export class ClickHouseMigrationDriver extends ReadOnlyMigrationDriver {
       });
     const columns = await executeRaw<ColumnRow>(
       `SELECT table, name, type, default_kind, default_expression
-       FROM system.columns WHERE database = {p0:String}${scope ? " AND has({p1:Array(String)}, table)" : ""} ORDER BY table, position`,
+       FROM system.columns WHERE database = {p0:String} AND default_kind != 'EPHEMERAL'${scope ? " AND has({p1:Array(String)}, table)" : ""} ORDER BY table, position`,
       params
     );
     for (const row of columns.rows)

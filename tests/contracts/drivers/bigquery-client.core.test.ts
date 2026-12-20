@@ -775,12 +775,105 @@ it("preserves stored STRUCT __vba_* members and avoids case-insensitive and pagi
   ]);
 });
 
-it("refuses a FLOAT64 distinct key before dispatch, including mixed keys", async () => {
+it("refuses un-groupable FLOAT64, JSON and ARRAY keys in distinct and groupBy before dispatch", async () => {
   const { db, statements } = client();
-  await expect(
-    db.post.findMany({ distinct: ["authorId", "rating"], select: { id: true } })
-  ).rejects.toThrow(UnsupportedOperationError);
+  for (const field of ["rating", "data", "tags"] as const) {
+    await expect(
+      db.post.findMany({
+        distinct: ["authorId", field],
+        select: { id: true },
+      })
+    ).rejects.toThrow(UnsupportedOperationError);
+    await expect(
+      db.post.groupBy({ by: ["authorId", field], _count: true })
+    ).rejects.toThrow(UnsupportedOperationError);
+  }
   expect(statements).toEqual([]);
+});
+
+it("encodes case-colliding aliases across flat reads, distinct, groupBy, count and nested includes", async () => {
+  const parent = s.model({
+    id: s.int().id(),
+    items: s.toMany(() => item),
+  });
+  const item = s.model({
+    id: s.int().id(),
+    parentId: s.int(),
+    parent: s
+      .toOne(() => parent)
+      .fields("parentId")
+      .references("id"),
+    b: s.string(),
+    B: s.string().map("capital_b"),
+    _SUM: s.string().map("sum_label"),
+  });
+  const lowerB = encodeBigQueryAlias("b", true);
+  const upperB = encodeBigQueryAlias("B", true);
+  const upperSum = encodeBigQueryAlias("_SUM", true);
+  const aggSum = encodeBigQueryAlias("_sum", true);
+  expect(lowerB.toLowerCase()).not.toBe(upperB.toLowerCase());
+  expect(upperSum.toLowerCase()).not.toBe(aggSum.toLowerCase());
+
+  const statements: string[] = [];
+  const answers: unknown[] = [
+    answer({ [lowerB]: "STRING", [upperB]: "STRING" }, "lo", "HI"),
+    answer({ [lowerB]: "STRING", [upperB]: "STRING" }, "lo", "HI"),
+    answer({ [upperSum]: "STRING", [aggSum]: "JSON" }, "lbl", '{"id":3}'),
+    answer({ [lowerB]: "INT64", [upperB]: "INT64" }, "2", "4"),
+    answer(
+      {
+        id: "INT64",
+        items: {
+          type: "RECORD",
+          mode: "REPEATED",
+          fields: { [lowerB]: "STRING", [upperB]: "STRING" },
+        },
+      },
+      "1",
+      [{ v: row("lo", "HI") }]
+    ),
+  ];
+  const db = createClient({
+    ...options,
+    schema: { parent, item },
+    fetch: async (_, init) => {
+      statements.push(JSON.parse(String(init.body)).query);
+      return Response.json(answers.shift() ?? { jobComplete: true });
+    },
+  });
+
+  expect(await db.item.findMany({ select: { b: true, B: true } })).toEqual([
+    { b: "lo", B: "HI" },
+  ]);
+  expect(
+    await db.item.findMany({
+      distinct: ["b", "B"],
+      select: { b: true, B: true },
+    })
+  ).toEqual([{ b: "lo", B: "HI" }]);
+  expect(await db.item.groupBy({ by: ["_SUM"], _sum: { id: true } })).toEqual([
+    { _SUM: "lbl", _sum: { id: 3 } },
+  ]);
+  expect(await db.item.count({ select: { b: true, B: true } })).toEqual({
+    b: 2,
+    B: 4,
+  });
+  expect(
+    await db.parent.findMany({
+      select: { id: true, items: { select: { b: true, B: true } } },
+    })
+  ).toEqual([{ id: 1, items: [{ b: "lo", B: "HI" }] }]);
+  for (const sql of [
+    statements[0]!,
+    statements[1]!,
+    statements[3]!,
+    statements[4]!,
+  ]) {
+    expect(sql).toContain(`AS \`${lowerB}\``);
+    expect(sql).toContain(`AS \`${upperB}\``);
+  }
+  expect(statements[2]).toContain(`AS \`${upperSum}\``);
+  expect(statements[2]).toContain(`AS \`${aggSum}\``);
 });
 
 it("widens exact sums while floating sums stay on their split path", async () => {

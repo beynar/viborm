@@ -379,6 +379,11 @@ it("renders windowed relation pages, distinct, set operations and explicit refus
 const ENCODED_ALIAS = /^__vba_[0-9a-f]+$/;
 it("encodes non-GoogleSQL and prefix-colliding aliases case-insensitively without colliding with internal names", () => {
   expect(encodeBigQueryAlias("plain_1")).toBe("plain_1");
+  const forcedLower = encodeBigQueryAlias("b", true);
+  const forcedUpper = encodeBigQueryAlias("B", true);
+  expect(forcedLower).toMatch(ENCODED_ALIAS);
+  expect(forcedUpper).toMatch(ENCODED_ALIAS);
+  expect(forcedLower.toLowerCase()).not.toBe(forcedUpper.toLowerCase());
   const access = encodeBigQueryAlias("$access");
   const mixed = encodeBigQueryAlias(access.toUpperCase());
   const samples = [
@@ -392,7 +397,7 @@ it("encodes non-GoogleSQL and prefix-colliding aliases case-insensitively withou
     access.toUpperCase(),
     "é",
   ];
-  const encoded = samples.map(encodeBigQueryAlias);
+  const encoded = samples.map((name) => encodeBigQueryAlias(name));
   for (const alias of encoded) expect(alias).toMatch(ENCODED_ALIAS);
   expect(mixed.toLowerCase()).not.toBe(access.toLowerCase());
   const lower = new Set([

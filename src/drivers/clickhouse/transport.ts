@@ -122,6 +122,7 @@ export class ClickHouseTransport {
     params.set("date_time_output_format", "iso");
     params.set("output_format_json_quote_64bit_integers", "1");
     params.set("output_format_json_quote_decimals", "1");
+    params.set("output_format_json_quote_denormals", "1");
     if (timeout !== false)
       params.set("max_execution_time", String(Math.ceil(timeout / 1000)));
     if (settings !== undefined) {

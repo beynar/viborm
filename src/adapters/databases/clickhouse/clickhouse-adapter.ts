@@ -238,7 +238,7 @@ export class ClickHouseAdapter implements DatabaseAdapter {
   aggregates: DatabaseAdapter["aggregates"] = {
     ...createAggregateFunctions("inf"),
     sum: exactSum,
-    avg: (column) => sql`avgOrNull(${column})`,
+    avg: (column) => sql`avgOrNull(toFloat64(${column}))`,
     min: (column) => sql`minOrNull(${column})`,
     max: (column) => sql`maxOrNull(${column})`,
     decimalAvg,
@@ -276,7 +276,7 @@ export class ClickHouseAdapter implements DatabaseAdapter {
     hasSome: (column, values) =>
       sql`hasAny(${listColumn(column, values)}, ${values})`,
     isEmpty: (column) => sql`empty(${column})`,
-    exactNumericProjection: stringList,
+    exactNumericProjection: identitySql,
     length: (column) => sql`length(${column})`,
     get: (column, index) => sql`arrayElementOrNull(${column}, ${index} + 1)`,
     push: write,
@@ -329,6 +329,7 @@ export class ClickHouseAdapter implements DatabaseAdapter {
   capabilities: DatabaseAdapter["capabilities"] = {
     namesQualifiedColumns: true,
     carriesDocumentsAsArrays: true,
+    supportsNullableArrays: false,
     supportsReturning: false,
     supportsCteWithMutations: false,
     supportsFullOuterJoin: true,

@@ -22,45 +22,77 @@ import { isRecord } from "@validation/value-guards";
 import { WindowedRelationQueries } from "../shared/windowed-relation-queries";
 
 type ObjectProjectionShape = Extract<ProjectionShape, { kind: "object" }>;
+type AliasEncoder = (name: string) => string;
 
 const STRUCT_SHAPES = new WeakSet<ProjectionShape>();
+const SCHEMA_COLLISIONS = new WeakMap<object, ReadonlySet<string>>();
+const AGGREGATE_KEYS = ["_all", "_count", "_sum", "_avg", "_min", "_max"];
 
-function needsAliasRestore(shape: ObjectProjectionShape): boolean {
-  if (shape.gates?.some((gate) => encodeBigQueryAlias(gate) !== gate))
-    return true;
+function caseCollisionsOf(schema: ConstructorParameters<typeof SqlQueries>[0]) {
+  let cached = SCHEMA_COLLISIONS.get(schema);
+  if (cached) return cached;
+  const collisions = new Set<string>();
+  for (const model of Object.values(schema.schema)) {
+    const seen = new Set<string>(AGGREGATE_KEYS);
+    for (const name of [
+      ...model["~"].scalarFieldNames,
+      ...Object.keys(model["~"].state.relations),
+    ]) {
+      const lower = name.toLowerCase();
+      if (seen.has(lower)) collisions.add(lower);
+      else seen.add(lower);
+    }
+  }
+  cached = collisions;
+  SCHEMA_COLLISIONS.set(schema, cached);
+  return cached;
+}
+
+function needsAliasRestore(
+  shape: ObjectProjectionShape,
+  project: AliasEncoder
+): boolean {
+  if (shape.gates?.some((gate) => project(gate) !== gate)) return true;
   for (const [name, nested] of Object.entries(shape.fields)) {
-    if (encodeBigQueryAlias(name) !== name) return true;
+    if (project(name) !== name) return true;
     if (nested.kind === "collection") {
-      if (nested.row.kind === "object" && needsAliasRestore(nested.row))
+      if (
+        nested.row.kind === "object" &&
+        needsAliasRestore(nested.row, project)
+      )
         return true;
     } else if (
       nested.kind === "object" &&
       STRUCT_SHAPES.has(nested) &&
-      needsAliasRestore(nested)
+      needsAliasRestore(nested, project)
     )
       return true;
   }
   return false;
 }
 
-function restoreRow(shape: ObjectProjectionShape, row: Input): Input {
+function restoreRow(
+  shape: ObjectProjectionShape,
+  row: Input,
+  project: AliasEncoder
+): Input {
   const out: Input = {};
   for (const [name, nested] of Object.entries(shape.fields)) {
-    const wire = encodeBigQueryAlias(name);
+    const wire = project(name);
     if (!Object.hasOwn(row, wire)) continue;
     let member = row[wire];
     if (nested.kind === "collection") {
       const rowShape = nested.row;
       if (rowShape.kind === "object" && Array.isArray(member))
         member = member.map((item) =>
-          isRecord(item) ? restoreRow(rowShape, item) : item
+          isRecord(item) ? restoreRow(rowShape, item, project) : item
         );
     } else if (
       nested.kind === "object" &&
       STRUCT_SHAPES.has(nested) &&
       isRecord(member)
     )
-      member = restoreRow(nested, member);
+      member = restoreRow(nested, member, project);
     Object.defineProperty(out, name, {
       value: member,
       enumerable: true,
@@ -69,7 +101,7 @@ function restoreRow(shape: ObjectProjectionShape, row: Input): Input {
     });
   }
   for (const gate of shape.gates ?? []) {
-    const wire = encodeBigQueryAlias(gate);
+    const wire = project(gate);
     if (!Object.hasOwn(row, wire)) continue;
     Object.defineProperty(out, gate, {
       value: row[wire],
@@ -81,11 +113,22 @@ function restoreRow(shape: ObjectProjectionShape, row: Input): Input {
   return out;
 }
 
+function unsupportedKeyKind(
+  state: ReturnType<typeof physicalField>["state"]
+): string | undefined {
+  if (state.array) return "ARRAY";
+  if (state.type === "number") return "FLOAT64";
+  if (state.type === "json") return "JSON";
+  return undefined;
+}
+
 export class BigQueryQueries extends WindowedRelationQueries {
   declare readonly adapter: BigQueryAdapter;
+  readonly #caseCollisions: ReadonlySet<string>;
 
   constructor(...args: ConstructorParameters<typeof SqlQueries>) {
     super("BigQuery", ...args);
+    this.#caseCollisions = caseCollisionsOf(args[0]);
   }
 
   override under(domain: PreparedDomain, call?: CallScope): Queries {
@@ -98,17 +141,33 @@ export class BigQueryQueries extends WindowedRelationQueries {
     );
   }
 
+  #assertGroupable(
+    model: AnyModel,
+    feature: "distinct" | "groupBy",
+    field: string
+  ): void {
+    const kind = unsupportedKeyKind(
+      physicalField(this.schema, model, field).state
+    );
+    if (kind)
+      throw new UnsupportedOperationError(
+        `BigQuery cannot ${feature === "distinct" ? "partition a distinct read" : "group rows"} by ${kind}.`,
+        { meta: { dialect: "bigquery", feature, field } }
+      );
+  }
+
   override read(
     model: AnyModel,
     operation: ReadOperation,
     args: Arguments
   ): Read {
     for (const field of args.distinct ?? [])
-      if (physicalField(this.schema, model, field).state.type === "number")
-        throw new UnsupportedOperationError(
-          "BigQuery cannot partition a distinct read by FLOAT64.",
-          { meta: { dialect: "bigquery", feature: "distinct", field } }
-        );
+      this.#assertGroupable(model, "distinct", field);
+    if (operation === "groupBy")
+      for (const entry of args.by ?? []) {
+        const field = typeof entry === "string" ? entry : Object.keys(entry)[0];
+        if (field) this.#assertGroupable(model, "groupBy", field);
+      }
     return super.read(model, operation, args);
   }
 
@@ -119,7 +178,10 @@ export class BigQueryQueries extends WindowedRelationQueries {
   protected override readonly usesProjectionJoins = true;
   protected override readonly internalPrefix = "__vba_";
   protected override projectAlias(name: string): string {
-    return encodeBigQueryAlias(name);
+    return encodeBigQueryAlias(
+      name,
+      this.#caseCollisions.has(name.toLowerCase())
+    );
   }
   protected override recordRelationShape(shape: ProjectionShape): void {
     STRUCT_SHAPES.add(shape);
@@ -131,17 +193,18 @@ export class BigQueryQueries extends WindowedRelationQueries {
     internal = false,
     columns?: readonly string[]
   ): Input[] {
+    const project = (name: string) => this.projectAlias(name);
     if (
       columns === undefined &&
       shape.kind === "object" &&
       rows.length > 0 &&
-      needsAliasRestore(shape)
+      needsAliasRestore(shape, project)
     ) {
       const restored: Input[] = [];
       for (const row of rows) {
         if (!isRecord(row))
           return super.decodeProjection(shape, rows, internal, columns);
-        restored.push(restoreRow(shape, row));
+        restored.push(restoreRow(shape, row, project));
       }
       return super.decodeProjection(shape, restored, internal, columns);
     }

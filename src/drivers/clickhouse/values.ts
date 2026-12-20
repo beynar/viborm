@@ -118,14 +118,45 @@ export function parameter(value: unknown) {
 }
 const integer = /^-?\d+$/;
 const decimal = /^-?\d+(?:\.\d+)?$/;
-function decoder(column: PhysicalType): (v: unknown) => unknown {
+function decodeFloat(v: unknown, f32: boolean): number {
+  if (typeof v === "number")
+    return Number.isFinite(v)
+      ? f32
+        ? Math.fround(v)
+        : v
+      : malformed("number");
+  if (typeof v === "string") {
+    switch (v.toLowerCase()) {
+      case "nan":
+      case "-nan":
+      case "+nan":
+        return Number.NaN;
+      case "inf":
+      case "+inf":
+      case "infinity":
+      case "+infinity":
+        return Number.POSITIVE_INFINITY;
+      case "-inf":
+      case "-infinity":
+        return Number.NEGATIVE_INFINITY;
+      default:
+        return malformed("number");
+    }
+  }
+  return malformed("number");
+}
+function decoder(
+  column: PhysicalType,
+  name: string,
+  rawType: string
+): (v: unknown) => unknown {
   switch (column.type) {
     case "nullable": {
-      const read = decoder(column.element);
+      const read = decoder(column.element, name, rawType);
       return (v) => (v === null ? null : read(v));
     }
     case "array": {
-      const read = decoder(column.element);
+      const read = decoder(column.element, name, rawType);
       return (v) => (Array.isArray(v) ? v.map(read) : malformed("array"));
     }
     case "bigint":
@@ -142,18 +173,17 @@ function decoder(column: PhysicalType): (v: unknown) => unknown {
       return (v) => (Number.isSafeInteger(v) ? v : malformed("int"));
     case "float32":
       // JSONCompact prints the shortest decimal that round-trips at 32 bits.
-      return (v) =>
-        typeof v === "number" && Number.isFinite(v)
-          ? Math.fround(v)
-          : malformed("number");
+      return (v) => decodeFloat(v, true);
     case "number":
-      return (v) => (Number.isFinite(v) ? v : malformed("number"));
+      return (v) => decodeFloat(v, false);
     case "boolean":
       return (v) => (typeof v === "boolean" ? v : malformed("boolean"));
     case "nothing":
       return () => malformed("nothing");
     case "unsupported":
-      return malformed("unsupported physical type");
+      return malformed(
+        `unsupported physical type ${rawType} for column ${name}`
+      );
     default:
       // ISO timestamps keep all source digits for raw reads. The model's
       // datetime codec truncates to JavaScript milliseconds.
@@ -174,7 +204,10 @@ export function rowDecoder<T>(meta: unknown) {
     )
       malformed("column");
     names.add(field.name);
-    return { name: field.name, read: decoder(physicalType(field.type)) };
+    return {
+      name: field.name,
+      read: decoder(physicalType(field.type), field.name, field.type),
+    };
   });
   return (row: unknown): T => {
     if (!Array.isArray(row) || row.length !== columns.length)

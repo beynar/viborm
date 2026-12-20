@@ -103,6 +103,50 @@ it("restores Float32 precision from JSON without rounding Float64", () => {
     g: 0.1,
   });
 });
+it("decodes ClickHouse quoted denormal floats across Float32, Float64, Nullable and Array", () => {
+  const read = rowDecoder<{
+    f32: number[];
+    f64: number[];
+    opt: (number | null)[];
+  }>([
+    { name: "f32", type: "Array(Float32)" },
+    { name: "f64", type: "Array(Float64)" },
+    { name: "opt", type: "Array(Nullable(Float64))" },
+  ]);
+  const row = read([
+    ["nan", "-nan", "+nan", "inf", "+inf", "-inf"],
+    ["NaN", "Infinity", "+Infinity", "-Infinity"],
+    [null, "nan", "inf", "-inf"],
+  ]);
+  expect(Number.isNaN(row.f32[0])).toBe(true);
+  expect(Number.isNaN(row.f32[1])).toBe(true);
+  expect(Number.isNaN(row.f32[2])).toBe(true);
+  expect(row.f32.slice(3)).toEqual([
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]);
+  expect(Number.isNaN(row.f64[0])).toBe(true);
+  expect(row.f64.slice(1)).toEqual([
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]);
+  expect(row.opt[0]).toBeNull();
+  expect(Number.isNaN(row.opt[1])).toBe(true);
+  expect(row.opt.slice(2)).toEqual([
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]);
+  expect(() => rowDecoder([{ name: "x", type: "Float64" }])(["1.5"])).toThrow(
+    QueryError
+  );
+});
+it("names the physical type and column when rejecting unsupported result columns", () => {
+  expect(() =>
+    rowDecoder([{ name: "bad_col", type: "Map(String, String)" }])
+  ).toThrow("unsupported physical type Map(String, String) for column bad_col");
+});
 it("compiles one decoder for every row, including a literal __proto__ column", () => {
   const read = rowDecoder([
     { name: "__proto__", type: "UInt64" },

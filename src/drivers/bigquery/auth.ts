@@ -45,7 +45,11 @@ export class BigQueryAuthenticator {
   readonly #credentials?: BigQueryServiceAccount;
   readonly #send: Send;
   #key?: CryptoKey;
-  #pending: Promise<string> | undefined;
+  #pending?: {
+    promise: Promise<string>;
+    controller: AbortController;
+    waiters: number;
+  };
   #cached?: { token: string; renewAt: number };
 
   constructor(
@@ -83,7 +87,8 @@ export class BigQueryAuthenticator {
     return this.#token !== undefined;
   }
 
-  async authorization(): Promise<string> {
+  async authorization(signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     if (this.#token !== undefined) {
       const value =
         typeof this.#token === "function" ? await this.#token() : this.#token;
@@ -93,17 +98,79 @@ export class BigQueryAuthenticator {
     }
     if (this.#cached && this.#cached.renewAt > Date.now())
       return this.#cached.token;
-    return (this.#pending ??= this.#exchange(this.#credentials!).finally(() => {
-      this.#pending = undefined;
-    }));
+    let entry = this.#pending;
+    if (!entry) {
+      const controller = new AbortController();
+      const created = {
+        controller,
+        waiters: 0,
+        promise: Promise.resolve(""),
+      };
+      created.promise = this.#exchange(
+        this.#credentials!,
+        controller.signal
+      ).finally(() => {
+        if (this.#pending === created) this.#pending = undefined;
+      });
+      created.promise.catch(() => undefined);
+      this.#pending = created;
+      entry = created;
+    }
+    entry.waiters++;
+    if (!signal) {
+      try {
+        return await entry.promise;
+      } finally {
+        entry.waiters--;
+      }
+    }
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      entry.waiters--;
+      if (entry.waiters === 0) {
+        if (this.#pending === entry) this.#pending = undefined;
+        entry.controller.abort(signal.reason);
+      }
+    };
+    return await new Promise<string>((resolve, reject) => {
+      const onAbort = () => {
+        release();
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      entry.promise.then(
+        (token) => {
+          signal.removeEventListener("abort", onAbort);
+          if (!released) {
+            released = true;
+            entry.waiters--;
+            resolve(token);
+          }
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          if (!released) {
+            released = true;
+            entry.waiters--;
+            reject(error);
+          }
+        }
+      );
+    });
   }
 
-  async #exchange({
-    client_email,
-    private_key,
-    token_uri = "https://oauth2.googleapis.com/token",
-  }: BigQueryServiceAccount) {
+  async #exchange(
+    {
+      client_email,
+      private_key,
+      token_uri = "https://oauth2.googleapis.com/token",
+    }: BigQueryServiceAccount,
+    signal: AbortSignal
+  ) {
     this.#key ??= await importRsaPrivateKey(private_key, "BigQuery");
+    signal.throwIfAborted();
     const iat = Math.floor(Date.now() / 1000);
     const assertion = await signRs256Jwt(
       { alg: "RS256", typ: "JWT" },
@@ -116,15 +183,21 @@ export class BigQueryAuthenticator {
       },
       this.#key
     );
+    signal.throwIfAborted();
     const response = await this.#send(token_uri, {
       method: "POST",
       redirect: "manual",
+      signal,
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
         assertion,
       }).toString(),
     });
+    if (signal.aborted) {
+      cancelResponseBody(response, signal.reason);
+      throw signal.reason;
+    }
     if (!response.ok) {
       const error = configuration(
         `BigQuery OAuth exchange failed (HTTP ${response.status}).`
@@ -133,6 +206,7 @@ export class BigQueryAuthenticator {
       throw error;
     }
     const data: unknown = await response.json().catch(() => undefined);
+    signal.throwIfAborted();
     if (
       !(isRecord(data) && nonEmpty(data.access_token)) ||
       typeof data.expires_in !== "number" ||
