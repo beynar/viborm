@@ -5,6 +5,15 @@ Versioning.
 
 ## Unreleased
 
+### Fixed
+
+- **Migration files can be written on Windows.** The filesystem estate writer
+  compared paths with `/` only, so on Windows it refused every write with
+  "Estate path escapes the storage root" (`V11012`), and it then asked for a
+  directory fsync, which Windows refuses with `EPERM`. It now compares with the
+  platform's separator and skips that one fsync on Windows. Other platforms are
+  unchanged.
+
 ## 1.19.4 — 2026-12-17
 
 Patch release shipping cold-startup and SQL query-plan performance

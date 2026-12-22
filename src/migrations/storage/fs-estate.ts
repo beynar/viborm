@@ -20,7 +20,7 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { MigrationError, VibORMErrorCode } from "../../errors";
 import { isSha256, type Sha256, sha256Hex } from "../identity";
 import type { MigrationStorageWriter, PublishResult } from "./contract";
@@ -208,7 +208,12 @@ function refuseSymlink(path: string): void {
   }
 }
 
+/**
+ * Windows has no directory fsync: the directory opens, then its flush is
+ * refused with EPERM. The published bytes are already synced by then.
+ */
 function fsyncDirectory(directory: string): void {
+  if (process.platform === "win32") return;
   const fd = openSync(
     directory,
     // biome-ignore lint/suspicious/noBitwiseOperators: POSIX open flags are one mask
@@ -241,7 +246,7 @@ function randomSuffix(): string {
 
 function assertInsideBase(baseDir: string, path: string): void {
   const resolved = resolve(path);
-  const root = baseDir.endsWith("/") ? baseDir : `${baseDir}/`;
+  const root = baseDir.endsWith(sep) ? baseDir : `${baseDir}${sep}`;
   if (resolved !== resolve(baseDir) && !resolved.startsWith(root)) {
     throw new MigrationError(
       "Estate path escapes the storage root",
