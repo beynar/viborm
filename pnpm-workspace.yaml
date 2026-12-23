@@ -22,8 +22,9 @@ overrides:
   dompurify@3.4.16: 3.4.17
   body-parser@2.3.0: 2.4.0
   zod@4.1.11: 4.6.7
-  mysql2@3.15.3: 3.24.5
-  mysql2@3.16.1: 3.24.5
+  mysql2@3.15.3: 3.27.0
+  mysql2@3.16.1: 3.27.0
+  mysql2@3.24.5: 3.27.0
   '@prisma/config>deepmerge-ts': 8.0.0
   undici@7.18.2: 7.30.1
   undici@7.29.1: 7.30.1
@@ -31,6 +32,7 @@ overrides:
   undici@8.11.2: 8.12.3
   vite@8.3.3: 8.3.7
   vite@8.3.5: 8.3.7
+  es-toolkit@1.52.0: 1.54.0
 patchedDependencies:
   http-cache-semantics@4.3.0: patches/http-cache-semantics@4.3.0.patch
   deepmerge-ts@8.0.0: patches/deepmerge-ts@8.0.0.patch
@@ -92,3 +94,9 @@ auditConfig:
     # blume/vercel upgrade these transitive dependencies.
     - GHSA-5qxq-cgm8-6j7r
     - GHSA-343g-5v7x-x325
+    # Docs-site-only advisories (published 2026-12-22) reachable solely through
+    # docs > blume (astro > svgo > css-select > domutils 3.2.2 and
+    # epub-gen-memory > domutils 2.8.0; patched only in ESM-only domutils >= 4.1.0).
+    # Never shipped in viborm or @viborm/studio. Drop once blume/svgo upgrade.
+    - GHSA-42h4-gpjh-8xhf
+    - GHSA-67qx-9g9r-35qr
