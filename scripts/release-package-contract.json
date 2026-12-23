@@ -40,6 +40,6 @@
     ],
     "maximumCompressedBytes": 3200000,
     "maximumUnpackedBytes": 11800000,
-    "maximumFileCount": 430
+    "maximumFileCount": 460
   }
 }

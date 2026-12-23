@@ -5,6 +5,58 @@ Versioning.
 
 ## Unreleased
 
+## 1.20.0 — 2026-12-23
+
+Minor release adding `.readOnly()` keyless models and external-view
+introspection, read-only BigQuery and ClickHouse drivers with zero-SDK
+HTTP/WebCrypto transports and schema introspection, and shared read-only
+warehouse hardening and simplification (#270, #271, #272, #273, #274, #275,
+#276, #277, #280).
+
+### Added
+
+- **Read-only keyless models & external view introspection (#270).** Added
+  immutable `.readOnly()` on `s.model(...)` for scalar-only keyless models with
+  typed read-only client delegates, cached reads, canonical and light JSON
+  schema round-trips, runtime write and nested-mutation refusal, migration
+  refusal, and schema introspection of keyless Snowflake tables and external
+  views without altering PostgreSQL, MySQL, or SQLite defaults.
+- **BigQuery read-only driver, adapter, and introspection (#271, #273, #275, #276).**
+  Added `viborm/bigquery` and `viborm/migrations/bigquery` backed by pure
+  `fetch` and WebCrypto RS256 JWT OAuth2 (Node, Bun, Cloudflare Workers, and
+  Durable Objects; zero native SDK), with non-correlated windowed `LEFT JOIN`
+  relation reads carrying native `STRUCT`/`RECORD` values, reversible output
+  aliases within BigQuery's identifier limits, distinct civil `DATETIME` vs
+  `TIMESTAMP` handling, exact half-even fixed-decimal `AVG` and widened `SUM`,
+  explicit pre-dispatch refusals for unsupported `JSON`/`ARRAY`/`FLOAT64`
+  grouping/distinct operands, bounded OAuth token refresh recovery, and
+  workerd-safe redirect refusal.
+- **ClickHouse read-only driver, adapter, and introspection (#272, #274, #275, #276).**
+  Added `viborm/clickhouse` and `viborm/migrations/clickhouse` over the
+  ClickHouse HTTP interface (Node, Bun, Cloudflare Workers, and Durable
+  Objects; zero native SDK) with Docker-backed CI coverage, flat read support
+  and explicit pre-HTTP relation refusal, exact IEEE-754 float parameter
+  encoding for typed queries alongside decimal encoding for `$queryRawUnsafe`,
+  exact integer `SUM`/`AVG`, `UUID` text filter handling, range-guarded
+  `Date`/`DateTime` filters, table-scoped introspection, and workerd-safe
+  redirect refusal.
+
+### Changed
+
+- **Shared read-only warehouse plumbing & release package budget (#275, #277).**
+  Extracted shared WebCrypto JWT signing, read-only driver/migration admission,
+  windowed relation query planning, and bounded HTTP response helpers across
+  Snowflake, BigQuery, and ClickHouse, added Snowflake `workerd` smoke
+  coverage, and raised `maximumFileCount` in `scripts/release-package-contract.json`
+  from 430 to 460 for the new BigQuery and ClickHouse public entrypoints.
+
+### Security
+
+- **Dependency audit updates (#280).** Updated `mysql2` (`3.27.0`,
+  `GHSA-f763-mv98-7rv9`) and `es-toolkit` (`1.54.0`, `GHSA-mc5p-3gj7-h877`)
+  workspace overrides and recorded docs-site-only `domutils` advisories
+  (`GHSA-42h4-gpjh-8xhf`, `GHSA-67qx-9g9r-35qr`) in `auditConfig.ignoreGhsas`.
+
 ## 1.19.4 — 2026-12-17
 
 Patch release shipping cold-startup and SQL query-plan performance
