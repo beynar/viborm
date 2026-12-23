@@ -524,7 +524,7 @@ unique sibling temp
   → hard-link no-replace publication
   → exact-byte verification on EEXIST
   → temp unlink
-  → parent-directory fsync
+  → parent-directory fsync (skipped on Windows, which refuses it)
 ```
 
 Check-then-rename is not an atomic no-replace publication. A filesystem that
