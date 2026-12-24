@@ -52,6 +52,12 @@ itselfWithACondition.AND = [itselfWithACondition];
 itselfWithACondition.id = 1;
 const cyclicNot: Record<string, unknown> = {};
 cyclicNot.not = cyclicNot;
+class FilterDto {
+  constructor(fields: Record<string, unknown>) {
+    Object.assign(this, fields);
+  }
+}
+const dto = (fields: Record<string, unknown>) => new FilterDto(fields);
 
 describe("isUnconditionedWhere", () => {
   test.each<[string, unknown, typeof user | typeof post | typeof board]>([
@@ -157,9 +163,41 @@ describe("isUnconditionedWhere", () => {
       post,
     ],
     ["scalar notIn empty list", { id: { notIn: [] } }, user],
+    [
+      "scalar notIn empty list with mode: insensitive",
+      { name: { notIn: [], mode: "insensitive" } },
+      user,
+    ],
+    [
+      "scalar mode: insensitive with not: { in: [] }",
+      { name: { mode: "insensitive", not: { in: [] } } },
+      user,
+    ],
     ["NOT over scalar in empty list", { NOT: { id: { in: [] } } }, user],
+    [
+      "NOT over array hasSome empty list",
+      { NOT: { id: { hasSome: [] } } },
+      user,
+    ],
     ["scalar not over in empty list", { id: { not: { in: [] } } }, user],
     ["cyclic scalar not filter", { id: cyclicNot }, user],
+    ["DTO instance scalar notIn empty list", { id: dto({ notIn: [] }) }, user],
+    ["DTO instance to-many every: {}", { posts: dto({ every: {} }) }, user],
+    [
+      "DTO instance to-one undefined shorthand",
+      { author: dto({ name: undefined }) },
+      post,
+    ],
+    [
+      "$through body with notIn empty list under every",
+      { posts: { every: { $through: { level: { notIn: [] } } } } },
+      user,
+    ],
+    [
+      "$through body with in empty list under none",
+      { posts: { none: { $through: { level: { in: [] } } } } },
+      user,
+    ],
     [
       "to-one is over undefined field",
       { author: { is: { name: undefined } } },
@@ -196,6 +234,11 @@ describe("isUnconditionedWhere", () => {
       board,
     ],
     [
+      "NOT over polymorphic to-one with vacant isNot",
+      { NOT: { cover: { type: "post", isNot: { title: undefined } } } },
+      board,
+    ],
+    [
       "polymorphic to-many every over empty object",
       { items: { every: {} } },
       board,
@@ -206,13 +249,28 @@ describe("isUnconditionedWhere", () => {
       board,
     ],
     [
+      "polymorphic to-many none over vacant isNot",
+      { items: { none: { type: "post", isNot: { title: undefined } } } },
+      board,
+    ],
+    [
       "NOT over polymorphic to-many some over constant FALSE",
       { NOT: { items: { some: { type: "post", is: { OR: [] } } } } },
       board,
     ],
     [
+      "NOT over polymorphic to-many some over vacant isNot",
+      { NOT: { items: { some: { type: "post", isNot: {} } } } },
+      board,
+    ],
+    [
       "single-variant polymorphic to-many every over empty is",
       { pinned: { every: { type: "post", is: {} } } },
+      board,
+    ],
+    [
+      "single-variant polymorphic to-many every over constant-FALSE isNot",
+      { pinned: { every: { type: "post", isNot: { OR: [] } } } },
       board,
     ],
     ["a where that contains itself", itself, user],
@@ -272,6 +330,16 @@ describe("isUnconditionedWhere", () => {
     [
       "polymorphic to-many with undefined quantifier and non-plain is",
       { items: { some: undefined, none: { type: "post", is: 5 } } },
+      board,
+    ],
+    [
+      "polymorphic to-many with conditioned isNot and non-filter isNot",
+      {
+        items: {
+          some: { type: "post", isNot: { title: "x" } },
+          none: { type: "post", isNot: 5 },
+        },
+      },
       board,
     ],
     [

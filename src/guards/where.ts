@@ -20,6 +20,10 @@ export function isPlainObject(
   return proto === Object.prototype || proto === null;
 }
 
+/** True for plain objects (including `{}`) and class instances with own keys (excludes `Date`, empty typed arrays, etc.). */
+const isFilterObject = (value: unknown): value is Record<string, unknown> =>
+  isRecord(value) && (isPlainObject(value) || Object.keys(value).length > 0);
+
 /** No stated predicate; a stated constant TRUE; a real condition; constant FALSE. */
 const VACANT = 0;
 const TRUE = 1;
@@ -103,11 +107,13 @@ function truthOf(
       ? combinatorTruth(key, value, model, schema, inside)
       : relations && Object.hasOwn(relations, key)
         ? relationTruth(relations[key]!, value, schema, inside)
-        : scalarTruth(
-            value,
-            model?.["~"].state.scalars[key]?.["~"].state.type === "json",
-            inside
-          );
+        : key === "$through" && isFilterObject(value)
+          ? truthOf(value, undefined, schema, inside)
+          : scalarTruth(
+              value,
+              model?.["~"].state.scalars[key]?.["~"].state.type === "json",
+              inside
+            );
     if (next > truth) truth = next;
   }
   return truth;
@@ -170,6 +176,22 @@ function toOneTruth(
   return body === FALSE ? FALSE : matchesEveryRow(body) ? TRUE : CONDITION;
 }
 
+function variantBody(
+  operand: Record<string, unknown>,
+  target: AnyModel | undefined,
+  schema: Readonly<Record<string, AnyModel>>,
+  within: readonly unknown[]
+): Truth {
+  if (operand.isNot !== undefined) {
+    if (!isFilterObject(operand.isNot)) return CONDITION;
+    const inner = truthOf(operand.isNot, target, schema, within);
+    return matchesEveryRow(inner) ? FALSE : inner === FALSE ? TRUE : CONDITION;
+  }
+  if (operand.is === undefined) return VACANT;
+  if (!isFilterObject(operand.is)) return CONDITION;
+  return truthOf(operand.is, target, schema, within);
+}
+
 function variantRelationTruth(
   relation: AnyRelation,
   cardinality: "one" | "many",
@@ -181,12 +203,9 @@ function variantRelationTruth(
   if (cardinality === "one") {
     if (value.type !== undefined) {
       const target = resolveTargetModel(schema, relation, value.type);
-      if (
-        isPlainObject(value.is) &&
-        truthOf(value.is, target, schema, within) === FALSE
-      )
-        return FALSE;
-      return CONDITION;
+      return variantBody(value, target, schema, within) === FALSE
+        ? FALSE
+        : CONDITION;
     }
     if (value.is === null || value.isNot !== undefined) return CONDITION;
     return Object.values(value).every((operand) => operand === undefined)
@@ -199,15 +218,11 @@ function variantRelationTruth(
     if (operand === undefined) continue;
     if (
       (operator === "some" || operator === "none" || operator === "every") &&
-      isPlainObject(operand) &&
+      isFilterObject(operand) &&
       operand.type !== undefined
     ) {
       const target = resolveTargetModel(schema, relation, operand.type);
-      const body = isPlainObject(operand.is)
-        ? truthOf(operand.is, target, schema, within)
-        : operand.is === undefined
-          ? VACANT
-          : CONDITION;
+      const body = variantBody(operand, target, schema, within);
       if (operator === "some") arms.push(body === FALSE ? FALSE : CONDITION);
       else if (operator === "none")
         arms.push(body === FALSE ? TRUE : CONDITION);
@@ -227,7 +242,7 @@ function relationTruth(
   schema: Readonly<Record<string, AnyModel>>,
   within: readonly unknown[]
 ): Truth {
-  if (!isPlainObject(value)) return CONDITION;
+  if (!isFilterObject(value)) return CONDITION;
   const { cardinality, target: domain } = relation["~"].state;
   if (domain.kind === "variants")
     return variantRelationTruth(
@@ -294,14 +309,14 @@ function scalarTruth(
   within: readonly unknown[]
 ): Truth {
   if (within.includes(value)) return VACANT;
-  if (!isPlainObject(value)) return CONDITION;
+  if (!isFilterObject(value)) return CONDITION;
   const inside = [...within, value];
   const arms: Truth[] = [];
   for (const [operator, operand] of Object.entries(value)) {
-    if (operand === undefined) continue;
+    if (operand === undefined || (!isJson && operator === "mode")) continue;
     if (
       !isJson &&
-      operator === "in" &&
+      (operator === "in" || operator === "hasSome") &&
       Array.isArray(operand) &&
       operand.length === 0
     )
@@ -313,7 +328,7 @@ function scalarTruth(
       operand.length === 0
     )
       arms.push(TRUE);
-    else if (!isJson && operator === "not" && isPlainObject(operand))
+    else if (!isJson && operator === "not" && isFilterObject(operand))
       arms.push(negation(scalarTruth(operand, false, inside)));
     else arms.push(CONDITION);
   }

@@ -243,7 +243,52 @@ describe("root calls", () => {
       db.post.deleteMany({ where: { id: { notIn: [] } } })
     );
     await refusal(requireWhere, (db) =>
+      db.post.deleteMany({
+        where: { title: { notIn: [], mode: "insensitive" } },
+      })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({
+        where: { title: { mode: "insensitive", not: { in: [] } } },
+      })
+    );
+    await refusal(requireWhere, (db) =>
       db.post.deleteMany({ where: { NOT: { id: { in: [] } } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.board.deleteMany({
+        where: {
+          items: { none: { type: "post", isNot: { title: undefined } } },
+        },
+      })
+    );
+    await refusal(requireWhere, (db) =>
+      db.board.deleteMany({
+        where: { NOT: { items: { some: { type: "post", isNot: {} } } } },
+      })
+    );
+    await refusal(requireWhere, (db) =>
+      db.board.deleteMany({
+        where: {
+          NOT: { cover: { type: "post", isNot: { title: undefined } } },
+        },
+      })
+    );
+    class Dto {}
+    await refusal(requireWhere, (db) =>
+      db.user.deleteMany({
+        where: { posts: Object.assign(new Dto(), { every: {} }) },
+      })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({
+        where: { id: Object.assign(new Dto(), { notIn: [] }) },
+      })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({
+        where: { author: Object.assign(new Dto(), { name: undefined }) },
+      })
     );
     await passes(requireWhere, (db) =>
       db.board.deleteMany({ where: { cover: { type: "post", is: {} } } })
@@ -639,6 +684,22 @@ describe("nested writes", () => {
           },
         }),
       "data.author.update.data.posts.updateMany.where",
+    ],
+    [
+      "inside a bare to-one update setting a field named data to a primitive",
+      (db) =>
+        db.post.update({
+          where: { id: "p1" },
+          data: {
+            author: {
+              update: {
+                data: "hello",
+                posts: { updateMany: { data: { title: "x" } } },
+              },
+            },
+          },
+        }),
+      "data.author.update.posts.updateMany.where",
     ],
     [
       "inside a nested upsert",
