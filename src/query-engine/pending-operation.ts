@@ -240,6 +240,8 @@ export class PendingOperation<T>
       // to synchronously publishes the one query and the parser for its one
       // result. A verb that needs the asynchronous fold publishes no single
       // query, and the array owner asks it for the package instead.
+      driver: (operation) => operation.#engine.driver,
+      admittedArgs: (operation) => operation.#resolveRouted().args,
       finishResult: (operation, value) =>
         operation.#finishResult ? operation.#finishResult(value) : value,
       prepare: (operation) => operation.#resolveSinglePackage()?.queries[0],
