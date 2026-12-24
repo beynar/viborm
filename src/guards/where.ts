@@ -20,9 +20,11 @@ export function isPlainObject(
   return proto === Object.prototype || proto === null;
 }
 
-/** True for plain objects (including `{}`) and class instances with own keys (excludes `Date`, empty typed arrays, etc.). */
+/** True for plain objects (including `{}`) and non-typed-array class instances with own keys (excludes `Date`, `Uint8Array`, etc.). */
 const isFilterObject = (value: unknown): value is Record<string, unknown> =>
-  isRecord(value) && (isPlainObject(value) || Object.keys(value).length > 0);
+  isRecord(value) &&
+  !ArrayBuffer.isView(value) &&
+  (isPlainObject(value) || Object.keys(value).length > 0);
 
 /** No stated predicate; a stated constant TRUE; a real condition; constant FALSE. */
 const VACANT = 0;
@@ -107,7 +109,7 @@ function truthOf(
       ? combinatorTruth(key, value, model, schema, inside)
       : relations && Object.hasOwn(relations, key)
         ? relationTruth(relations[key]!, value, schema, inside)
-        : key === "$through" && isFilterObject(value)
+        : key === "$through" && isRecord(value)
           ? truthOf(value, undefined, schema, inside)
           : scalarTruth(
               value,
@@ -183,12 +185,12 @@ function variantBody(
   within: readonly unknown[]
 ): Truth {
   if (operand.isNot !== undefined) {
-    if (!isFilterObject(operand.isNot)) return CONDITION;
+    if (!isRecord(operand.isNot)) return CONDITION;
     const inner = truthOf(operand.isNot, target, schema, within);
     return matchesEveryRow(inner) ? FALSE : inner === FALSE ? TRUE : CONDITION;
   }
   if (operand.is === undefined) return VACANT;
-  if (!isFilterObject(operand.is)) return CONDITION;
+  if (!isRecord(operand.is)) return CONDITION;
   return truthOf(operand.is, target, schema, within);
 }
 

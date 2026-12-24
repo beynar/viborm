@@ -199,6 +199,11 @@ describe("isUnconditionedWhere", () => {
       user,
     ],
     [
+      "empty DTO instance as $through body under every",
+      { posts: { every: { $through: dto({}) } } },
+      user,
+    ],
+    [
       "to-one is over undefined field",
       { author: { is: { name: undefined } } },
       post,
@@ -239,6 +244,11 @@ describe("isUnconditionedWhere", () => {
       board,
     ],
     [
+      "NOT over polymorphic to-one with empty DTO isNot",
+      { NOT: { cover: { type: "post", isNot: dto({}) } } },
+      board,
+    ],
+    [
       "polymorphic to-many every over empty object",
       { items: { every: {} } },
       board,
@@ -254,6 +264,11 @@ describe("isUnconditionedWhere", () => {
       board,
     ],
     [
+      "polymorphic to-many none over empty DTO isNot",
+      { items: { none: { type: "post", isNot: dto({}) } } },
+      board,
+    ],
+    [
       "NOT over polymorphic to-many some over constant FALSE",
       { NOT: { items: { some: { type: "post", is: { OR: [] } } } } },
       board,
@@ -264,8 +279,18 @@ describe("isUnconditionedWhere", () => {
       board,
     ],
     [
+      "NOT over polymorphic to-many some over empty DTO isNot",
+      { NOT: { items: { some: { type: "post", isNot: dto({}) } } } },
+      board,
+    ],
+    [
       "single-variant polymorphic to-many every over empty is",
       { pinned: { every: { type: "post", is: {} } } },
+      board,
+    ],
+    [
+      "single-variant polymorphic to-many every over empty DTO is",
+      { pinned: { every: { type: "post", is: dto({}) } } },
       board,
     ],
     [
@@ -360,6 +385,7 @@ describe("isUnconditionedWhere", () => {
     ["a Date", { name: new Date(0) }, user],
     ["a Decimal", { name: new Decimal("1.5") }, user],
     ["bytes", { name: new Uint8Array() }, user],
+    ["non-empty bytes", { name: new Uint8Array([1, 2, 3]) }, user],
     ["a list", { name: [] }, user],
     ["one arm of AND", { AND: [{ name: "a" }] }, user],
     ["a condition followed by an empty arm", { AND: [{ id: "1" }, {}] }, user],
