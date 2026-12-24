@@ -652,6 +652,11 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
     ["ParadeDbFulltextOptions"],
     []
   ),
+  "./postgres/stream": surface(
+    ["stream", "streamBatches"],
+    ["StreamOptions"],
+    []
+  ),
   "./pglite": surface(
     ["PGliteDriver", "createClient"],
     ["PGliteConfig", "PGliteDriverOptions", "PGliteOptions"],
@@ -958,6 +963,11 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
   "./soft-delete": surface(
     ["softDelete"],
     ["SoftDeleteConfig", "SoftDeleteMethods", "SoftDeleteModel"],
+    []
+  ),
+  "./guards": surface(
+    ["guards", "slowQueries"],
+    ["GuardsConfig", "SlowQueriesConfig", "SlowQueryEvent"],
     []
   ),
   "./permissions": surface(

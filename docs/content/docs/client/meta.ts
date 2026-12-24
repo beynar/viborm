@@ -18,6 +18,7 @@ export default defineMeta({
     "sorting",
     "search",
     "pagination",
+    "streaming",
     "opt-ins",
     "transactions",
     "raw-sql",

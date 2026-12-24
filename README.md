@@ -89,8 +89,9 @@ separate [migration workflow](docs/content/docs/migration/index.mdx).
 - Extensions written `extension(name, ...parts)` and applied with
   `$extends()`, built from parts and words that each pay only for themselves
   (`call`, `around`, `unit`, `args`, `rule`, `defaults`, `methods`, `fields`,
-  `disclosure`); official cache, instrumentation, omit, soft-delete,
-  permissions, write-hook and ordering extensions, each applied in one step.
+  `disclosure`); official cache, instrumentation, omit, soft-delete, guards,
+  permissions, write-hook and ordering extensions, each applied in one step,
+  plus PostgreSQL cursor streaming (`viborm/postgres/stream`).
 - Fixed-decimal values, millisecond DateTime values, GeoPoint and PostgreSQL vector
   operations with explicit provider requirements.
 - [VibORM Studio](docs/content/docs/studio.mdx) (`npx @viborm/studio`): the schema
@@ -134,6 +135,10 @@ Start with [installation](docs/content/docs/getting-started/index.mdx),
 [queries](docs/content/docs/client/index.mdx),
 [schemas](docs/content/docs/schema/index.mdx) and
 [extensions](docs/content/docs/extensions/index.mdx).
+
+The package ships an agent skill at `node_modules/viborm/skills/viborm/SKILL.md`.
+Link or copy that folder into your agent's skills directory (for Claude Code,
+`.claude/skills/viborm`) so it writes VibORM rather than Prisma or Drizzle.
 
 Development commands and test lanes are in [CONTRIBUTING.md](CONTRIBUTING.md).
 Release provenance and publishing are governed by [RELEASING.md](RELEASING.md).

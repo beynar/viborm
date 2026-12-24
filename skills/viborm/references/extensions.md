@@ -19,6 +19,7 @@ nothing.
 | Extension | Entry | Adds |
 | --- | --- | --- |
 | `softDelete` | `viborm/soft-delete` | tombstones, `deleted`, `restore`, `purge` |
+| `guards` / `slowQueries` | `viborm/guards` | refuse unbounded reads or unconditioned bulk writes; report slow statements |
 | `permissions` | `viborm/permissions` | row and field policy, `$as(actor)`, `$access` |
 | `cache` | `viborm/cache` | `$withCache()`, `$invalidate()` |
 | `defaultOmit` | `viborm/client` | fields left out of every result |
@@ -149,6 +150,32 @@ await app.$invalidate("post:*");
 - A hook of `on` runs after the commit and cannot cancel the write. Its failure goes
   to `onError`. A hook is lost if the process dies, so work that must happen belongs
   in the transaction.
+
+### Guards and slow queries
+
+```ts
+import { guards, slowQueries } from "viborm/guards";
+
+const safe = base
+  .$extends(
+    slowQueries({
+      over: 200,
+      report: (event) => console.warn(event.durationMs, event.sql),
+    })
+  )
+  .$extends(
+    guards({ requireTake: true, maxTake: 500, requireWhere: true })
+  );
+
+await safe.post.findMany({ take: 20 });
+```
+
+- Apply `guards(...)` last so it inspects patches from earlier extensions. It
+  refuses (never clamps) unbounded reads and unconditioned `updateMany` /
+  `deleteMany`, including nested relations.
+- `guards` is a safety rail, not authorization: use `viborm/permissions` for
+  access control. Raw SQL is not checked by `guards` (it is observed by
+  `slowQueries`).
 
 ## Your own extension
 

@@ -87,11 +87,16 @@ so an extension declares what it wants instead of rewriting queries.
 ## Official extensions
 
 Official extensions are built from the same public parts and applied in one
-step, `client.$extends(softDelete(config))`. All seven import only names any
-author can import: the instrumentation presents a failure through
+step, `client.$extends(softDelete(config))`. Each extension shares the same
+public extension vocabulary — instrumentation presents failures through
 `disclosed`, as any logging extension does:
 
 <CardGroup>
+  <Card
+    title="Guards & slow queries"
+    href="/docs/extensions/guards">
+    Refuse unbounded reads and unconditioned bulk writes, and report slow statements
+  </Card>
   <Card
     title="Cache"
     href="/docs/extensions/cache">

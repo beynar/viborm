@@ -3,8 +3,9 @@
  *
  * The contracts below run over a scripted PGlite: what a stream refuses, when
  * it refuses it, and the exact statements it sends. {@link runStreamBehavior}
- * is what a real server has to answer; `tests/providers/postgres-stream.*`
- * runs it on PGlite, node-postgres and postgres.js.
+ * is what a real server has to answer; `tests/providers/local/pglite-stream.test.ts`
+ * and `tests/providers/docker/{pg,postgres}-stream.test.ts` run it on PGlite,
+ * node-postgres and postgres.js.
  */
 
 import { MemoryCache } from "@cache/drivers/memory";

@@ -130,6 +130,33 @@ const busiest = await db.user.findMany({
 `limit` and `offset` do not exist on reads: use `take` and `skip`. A cursor that
 matches no row gives an empty page. The primary key is added as the last order.
 
+## Streaming on PostgreSQL
+
+Pass an unawaited `findMany()` to `stream` or `streamBatches` from
+`viborm/postgres/stream` to read through a PostgreSQL cursor instead of buffering
+every row at once:
+
+```ts
+import { stream, streamBatches } from "viborm/postgres/stream";
+
+for await (const post of stream(
+  db.post.findMany({ where: { published: true }, orderBy: { id: "asc" } }),
+  { batch: 500 }
+)) {
+  void post.title;
+}
+
+for await (const batch of streamBatches(db.post.findMany(), { batch: 500 })) {
+  void batch.length;
+}
+```
+
+- Works on PostgreSQL drivers with interactive transactions (`viborm/pg`,
+  `viborm/postgres`, `viborm/pglite`, `viborm/bun-sql`). Refuses `viborm/neon-http`,
+  negative `take`, and clients with `around` extensions (such as `cache`).
+- Holds one connection and transaction until iteration finishes or breaks. Do not
+  await the same operation after passing it to `stream`.
+
 ## Aggregates
 
 ```ts
