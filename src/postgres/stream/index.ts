@@ -31,7 +31,8 @@ export function stream<Row>(
   operation: PendingOperation<Row[]>,
   options?: StreamOptions
 ): AsyncIterableIterator<Row> {
-  return eachRow(open(operation, options), options?.signal);
+  const admitted = admitOptions(options);
+  return eachRow(open(operation, admitted), admitted.signal);
 }
 
 /** The rows of `operation`, an unawaited `findMany()`, a batch at a time. */
@@ -39,7 +40,7 @@ export function streamBatches<Row>(
   operation: PendingOperation<Row[]>,
   options?: StreamOptions
 ): AsyncIterableIterator<Row[]> {
-  return open(operation, options);
+  return open(operation, admitOptions(options));
 }
 
 async function* eachRow<Row>(
@@ -79,10 +80,11 @@ function admitOptions(options: unknown): {
 
 function open<Row>(
   operation: PendingOperation<Row[]>,
-  options: StreamOptions | undefined
+  {
+    batch,
+    signal,
+  }: { readonly batch: number; readonly signal: AbortSignal | undefined }
 ): AsyncGenerator<Row[], void, undefined> {
-  const { batch, signal } = admitOptions(options);
-
   // JavaScript callers pass an awaited result, or a promise, by mistake.
   const owner = isRecord(operation)
     ? readTransactionOperation(operation)

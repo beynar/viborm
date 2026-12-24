@@ -512,6 +512,7 @@ test("driver coverage isolates provider resources and admits only audited local 
     "tests/contracts/drivers/transaction-scope-scheduler.provider.test.ts",
     "tests/providers/local/pglite-postgis-owned.test.ts",
     "tests/providers/local/pglite-postgis.test.ts",
+    "tests/providers/local/pglite-stream.test.ts",
     "tests/providers/local/pglite-vector.test.ts",
     "tests/providers/local/pglite.test.ts",
   ];

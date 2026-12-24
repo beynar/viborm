@@ -198,6 +198,11 @@ describe("a reporter never fails or holds the query", () => {
 test.each<[string, unknown, string]>([
   ["nothing", undefined, "takes an object"],
   ["an unknown option", { over: 1, report: ignore, sql: true }, '"sql"'],
+  [
+    "a symbol option",
+    { over: 1, report: ignore, [Symbol("extra")]: true },
+    "unknown option",
+  ],
   ["no over", { report: ignore }, "over must be"],
   ["a negative over", { over: -1, report: ignore }, "over must be"],
   ["an infinite over", { over: 1 / 0, report: ignore }, "over must be"],

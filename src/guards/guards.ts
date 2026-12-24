@@ -4,9 +4,8 @@
 // before validation, and refuses the call by throwing. It never changes one:
 // a clamped `take` would answer a page the caller believes complete.
 
-import { QueryError } from "../errors";
+import { ClientInitializationError, QueryError } from "../errors";
 import { call } from "../extensions/call";
-import { extensionError } from "../extensions/chain";
 import { extension } from "../extensions/extension";
 import { models, target } from "../extensions/on";
 // Types only from the root: a value imported from it would make this entry
@@ -18,19 +17,31 @@ import type {
   EmptyFacts,
   Extension,
 } from "../index";
-import { readToOneUpdateForm } from "../validation/relations/to-one-update-form";
-import { isRecord } from "../validation/value-guards";
-import { isEmptyWhere } from "./where";
+import {
+  isPlainObject,
+  isRecord,
+  isUnconditionedWhere,
+  resolveTargetModel,
+} from "./where";
 
 const NAME = "viborm.guards";
+
+/** Operations that accept a root `take` argument. */
+const TAKE_OPERATIONS = new Set([
+  "findMany",
+  "findFirst",
+  "groupBy",
+  "count",
+  "aggregate",
+]);
 
 /** What `guards(...)` refuses. At least one guard is on. */
 export interface GuardsConfig {
   /** Refuse a list read with no `take`: `findMany`, and every to-many relation read. */
   readonly requireTake?: boolean;
-  /** Refuse a list read whose `take` is over this many rows, in either direction. */
+  /** Refuse a `take` over this many rows in either direction, root or nested. */
   readonly maxTake?: number;
-  /** Refuse an `updateMany` or `deleteMany` whose `where` states no condition, nested ones included. */
+  /** Refuse an `updateMany` or `deleteMany` whose `where` matches every row, nested ones included. */
   readonly requireWhere?: boolean;
 }
 
@@ -66,7 +77,8 @@ export function guards(config: GuardsConfig): Extension<AnyTarget, EmptyFacts> {
     call((c) => {
       const { model, operation, schema } = c;
       // Arguments that are no object are validation's to refuse.
-      const args = isRecord(c.args) ? c.args : {};
+      if (!isRecord(c.args)) return;
+      const args = c.args;
       const walk: Walk = {
         config: own,
         schema,
@@ -91,11 +103,17 @@ export function guards(config: GuardsConfig): Extension<AnyTarget, EmptyFacts> {
       const root = schema[model]!;
       if (own.requireWhere) {
         if (operation === "updateMany" || operation === "deleteMany")
-          conditioned(walk, args.where, "where", "row");
+          conditioned(walk, root, args.where, "where", "row");
         writes(walk, root, args, "");
       }
       if (boundsLists) {
-        if (operation === "findMany") bounded(walk, args.take, "take");
+        if (operation === "findMany") bounded(walk, args.take, "take", true);
+        else if (
+          own.maxTake !== undefined &&
+          args.take !== undefined &&
+          TAKE_OPERATIONS.has(operation)
+        )
+          bounded(walk, args.take, "take", false);
         selections(walk, root, args, "");
       }
     }, target(models))
@@ -104,35 +122,40 @@ export function guards(config: GuardsConfig): Extension<AnyTarget, EmptyFacts> {
 
 const GUARDS: readonly string[] = ["requireTake", "maxTake", "requireWhere"];
 
+function initError(message: string): never {
+  throw new ClientInitializationError(message, { meta: { extension: NAME } });
+}
+
 /** Refuse a configuration that is not one, when the extension is made. */
 function admit(config: GuardsConfig): void {
   const given: unknown = config;
-  if (!isRecord(given)) extensionError("guards: takes an object.", NAME);
-  for (const [guard, value] of Object.entries(given)) {
-    if (!GUARDS.includes(guard))
-      extensionError(
-        `guards: unknown guard "${guard}"; the guards are ${GUARDS.join(", ")}.`,
-        NAME
+  if (!isRecord(given)) initError("guards: takes an object.");
+  for (const key of Reflect.ownKeys(given)) {
+    if (typeof key !== "string" || !GUARDS.includes(key))
+      initError(
+        `guards: unknown guard "${String(key)}"; the guards are ${GUARDS.join(", ")}.`
       );
+    const value = given[key];
     if (value === undefined) continue;
-    if (guard === "maxTake") {
+    if (key === "maxTake") {
       if (!(Number.isSafeInteger(value) && Number(value) > 0))
-        extensionError("guards: maxTake must be a positive integer.", NAME);
+        initError("guards: maxTake must be a positive integer.");
     } else if (typeof value !== "boolean")
-      extensionError(`guards: ${guard} must be a boolean.`, NAME);
+      initError(`guards: ${key} must be a boolean.`);
   }
   if (Object.values(given).every((value) => !value))
-    extensionError(`guards: turn on one of ${GUARDS.join(", ")}.`, NAME);
+    initError(`guards: turn on one of ${GUARDS.join(", ")}.`);
 }
 
-/** Refuse the bound of one list read when it is missing or too large. */
+/** Refuse the bound of one read when required and missing, or over `maxTake`. */
 function bounded(
   { config: { requireTake, maxTake }, refuse }: Walk,
   bound: unknown,
-  path: string
+  path: string,
+  required: boolean
 ): void {
   if (bound === undefined) {
-    if (requireTake) refuse("requireTake", path, "is missing");
+    if (required && requireTake) refuse("requireTake", path, "is missing");
   } else if (
     maxTake !== undefined &&
     typeof bound === "number" &&
@@ -141,14 +164,15 @@ function bounded(
     refuse("maxTake", path, `is ${bound}, over the ${maxTake} allowed`);
 }
 
-/** Refuse a bulk write whose `where` states no condition. */
+/** Refuse a bulk write whose `where` matches every row. */
 function conditioned(
   walk: Walk,
+  model: AnyModel | undefined,
   where: unknown,
   path: string,
   rows: string
 ): void {
-  if (isEmptyWhere(where))
+  if (isUnconditionedWhere(where, model, walk.schema))
     walk.refuse(
       "requireWhere",
       path,
@@ -180,26 +204,13 @@ function related(
   walk.within.delete(value);
 }
 
-/**
- * `read` with the model a relation reads or writes: its one target, or the
- * one of a named variant. A name that is no variant is validation's to refuse.
- */
-function targeted(
-  { schema }: Walk,
-  relation: AnyRelation,
-  variant: unknown,
-  read: (model: AnyModel) => void
-): void {
-  const { target: domain } = relation["~"].state;
-  let name: string | undefined;
-  if (domain.kind === "variants") {
-    if (typeof variant !== "string" || !Object.hasOwn(domain.entries, variant))
-      return;
-    name = variant;
-  }
-  const settled = relation["~"].settleTarget(name);
-  for (const model of Object.values(schema)) if (model === settled) read(model);
-}
+/** Whether a to-one nested `update` payload uses bare data rather than `{ where?, data }`. */
+const isBareToOneUpdate = (value: Record<string, unknown>): boolean =>
+  !(
+    isPlainObject(value) &&
+    Object.hasOwn(value, "data") &&
+    isPlainObject(value.data)
+  );
 
 /** Every relation read an operation's `select` and `include` make. */
 function selections(
@@ -221,26 +232,32 @@ function selected(
   value: unknown,
   path: string
 ): void {
-  if (value === false) return;
+  // Non-boolean non-object garbage (e.g. `posts: 5`) belongs to validation.
+  if (value === false || (value !== true && !isRecord(value))) return;
   const { cardinality, target: domain } = relation["~"].state;
   const many = cardinality === "many";
   const node = isRecord(value) ? value : {};
-  const read = (variant: string | undefined, own: unknown, at: string) =>
-    targeted(walk, relation, variant, (model) => {
-      const args = isRecord(own) ? own : {};
-      if (many) {
-        // A recursive read takes no `take`: its own budget bounds it.
-        const { recurse } = args;
-        if (recurse === undefined) bounded(walk, args.take, `${at}.take`);
-        else
-          bounded(
-            walk,
-            isRecord(recurse) ? recurse.maxOccurrences : undefined,
-            `${at}.recurse.maxOccurrences`
-          );
-      }
-      selections(walk, model, args, `${at}.`);
-    });
+  const read = (variant: string | undefined, own: unknown, at: string) => {
+    // Non-object variant payload (other than `true` or omitted) belongs to validation.
+    if (own === false || (own !== undefined && own !== true && !isRecord(own)))
+      return;
+    const model = resolveTargetModel(walk.schema, relation, variant);
+    if (model === undefined) return;
+    const args = isRecord(own) ? own : {};
+    if (many) {
+      // A recursive read takes no `take`: its own budget bounds it.
+      const { recurse } = args;
+      if (recurse === undefined) bounded(walk, args.take, `${at}.take`, true);
+      else
+        bounded(
+          walk,
+          isRecord(recurse) ? recurse.maxOccurrences : undefined,
+          `${at}.recurse.maxOccurrences`,
+          true
+        );
+    }
+    selections(walk, model, args, `${at}.`);
+  };
   if (domain.kind === "model") {
     read(undefined, node, path);
     return;
@@ -298,23 +315,27 @@ function nested(
   const { cardinality, target: domain } = relation["~"].state;
   // A polymorphic relation's payload is an envelope that names its variant.
   const tagged = domain.kind === "variants";
-  const envelope = isRecord(payload) ? payload : {};
-  if (verb === "updateMany" || (verb === "deleteMany" && tagged))
-    conditioned(walk, envelope.where, `${path}.where`, "related row");
-  else if (verb === "deleteMany")
-    conditioned(walk, payload, path, "related row");
-  targeted(walk, relation, envelope.type, (model) => {
-    const { scalars, relations } = model["~"].state;
-    const bare =
-      !tagged &&
-      (verb === "create" ||
-        (verb === "update" &&
-          cardinality === "one" &&
-          readToOneUpdateForm(
-            payload,
-            Object.hasOwn(scalars, "data") || Object.hasOwn(relations, "data")
-          ) === "bare"));
-    if (bare) written(walk, model, payload, path);
-    else writes(walk, model, envelope, `${path}.`);
-  });
+  const recordPayload = isRecord(payload) ? payload : undefined;
+  const model = resolveTargetModel(walk.schema, relation, recordPayload?.type);
+  if (verb === "updateMany" || (verb === "deleteMany" && tagged)) {
+    // Non-object payload (e.g. `updateMany: 5`) belongs to validation.
+    if (recordPayload === undefined) return;
+    conditioned(
+      walk,
+      model,
+      recordPayload.where,
+      `${path}.where`,
+      "related row"
+    );
+  } else if (verb === "deleteMany")
+    conditioned(walk, model, payload, path, "related row");
+  if (model === undefined || recordPayload === undefined) return;
+  const bare =
+    !tagged &&
+    (verb === "create" ||
+      (verb === "update" &&
+        cardinality === "one" &&
+        isBareToOneUpdate(recordPayload)));
+  if (bare) written(walk, model, recordPayload, path);
+  else writes(walk, model, recordPayload, `${path}.`);
 }

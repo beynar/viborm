@@ -135,3 +135,28 @@ test("each block type-checks after the first block of its file", () => {
     "references/b.md:2 TS1109",
   ]);
 });
+
+test("diagnostics emitted only inside a follow-up block's assembled preamble are reported", () => {
+  const files = {
+    "SKILL.md": [
+      block(
+        "const getY = () => y;",
+        "const y = x;",
+        "const x = 1;",
+        "void getY();"
+      ),
+      // Redeclaring `x` causes `preambleFor` to drop `y` and `x` while keeping
+      // `getY`, producing a TS2304 diagnostic inside lines 1..offset that does
+      // not occur when compiling block 0 on its own.
+      block("const x = 2;", "void x;"),
+    ].join("\n"),
+  };
+  const found = withSkill(files, (root) => checkSkill(root).findings);
+  assert.ok(
+    found.some(
+      ({ message }) =>
+        message.startsWith("(preamble) ") && message.includes("TS2304")
+    ),
+    `expected preamble TS2304 finding, got ${JSON.stringify(found)}`
+  );
+});

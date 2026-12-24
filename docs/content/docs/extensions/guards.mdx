@@ -45,9 +45,10 @@ The error's `meta` carries the same facts: `model` and `operation` (the call's
 own), `reason` (the guard) and `field` (the path of the argument).
 
 The guards are independent. `maxTake` alone lets a read without `take`
-through: turn on `requireTake` to bound every list. `findFirst`, `findUnique`,
-`count`, `aggregate` and `groupBy` need no `take` at the root, but their
-relations do.
+through, and caps `take` on any read that passes one (`findMany`, `findFirst`,
+`groupBy`, `count`, `aggregate`, and nested relations). Turn on `requireTake`
+to require a `take` on every `findMany` and nested to-many relation read (such
+as inside `findFirst` or `findUnique`).
 
 ### Relations
 
@@ -77,10 +78,12 @@ await db.post.findFirst({ include: { author: true } }); // one row: no take need
 
 ### Bulk writes
 
-`requireWhere` reads what the `where` says, not whether it is there. `{}`,
-`{ AND: [] }`, `{ OR: [{ id: undefined }] }` and `{ id: { equals: undefined } }`
-state no condition; `{ deletedAt: null }` states one. Nested `updateMany` and
-`deleteMany` follow the same rule at any depth of `data`, `create` and
+`requireWhere` refuses any `where` that evaluates vacuously to every row:
+`{}`, `{ AND: [] }`, `{ NOT: { OR: [] } }`, `{ id: { equals: undefined } }`,
+and tautological relation filters such as `{ OR: [{ posts: { every: {} } }, { id: "u1" }] }`
+or `{ author: { is: {} } }`. `{ deletedAt: null }` and `{ OR: [] }` (which
+matches zero rows, like `{ id: { in: [] } }`) are allowed. Nested `updateMany`
+and `deleteMany` follow the same rule at any depth of `data`, `create` and
 `update`:
 
 ```ts
@@ -112,8 +115,13 @@ first. The rows a rule keeps
 
 ### Work that needs every row
 
-An export or a backfill reads a whole table on purpose. Keep the client
-without the guards beside the guarded one, and page through it:
+An export, a backfill, or a whole-list [`ordering`](/docs/extensions/ordering)
+`rekey()` / `move()` respace runs across every row on purpose. Because
+`guards()` runs in first moments, `requireTake` also refuses an unbounded
+[`stream(guarded.post.findMany())`](/docs/client/streaming), and `requireWhere`
+refuses internal unconditioned `updateMany` calls from `ordering`. Keep the
+client without `guards()` beside the guarded one, and stream (on PostgreSQL) or
+page through it:
 
 ```ts
 import { client } from "./client";
@@ -168,7 +176,7 @@ const db = client.$extends(
 
 | On the event | Meaning |
 |---|---|
-| `durationMs` | Whole milliseconds from the send to the answer |
+| `durationMs` | Whole milliseconds from dispatch to the answer (includes connection-pool wait on pooled drivers) |
 | `sql` | The text sent. A native batch is one event, its texts joined by `"; "` |
 | `driver` | The driver's name |
 | `model`, `operation` | The call that sent it; a raw query's model is `"$raw"` |

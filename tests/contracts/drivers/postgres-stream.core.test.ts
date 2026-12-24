@@ -606,6 +606,61 @@ describe("viborm/postgres/stream: AbortSignal", () => {
     }
     expect(log.at(-1)).toBe("ROLLBACK");
   });
+
+  test("aborted while waiting for a connection: rejects immediately and sends no DECLARE", async () => {
+    const { db, driver, log } = scripted(3);
+    let releaseConnection!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseConnection = resolve;
+    });
+    const original = driver.withTransaction.bind(driver);
+    driver.withTransaction = async (fn, options, context) => {
+      await gate;
+      return original(fn, options, context);
+    };
+    const controller = new AbortController();
+    const reason = new Error("pool-wait-abort");
+    const rows = stream(db.event.findMany(), {
+      batch: 2,
+      signal: controller.signal,
+    });
+    const pending = rows.next();
+    await settleTimers();
+    controller.abort(reason);
+    // Rejects immediately even while the pool gate is still held.
+    await expect(pending).rejects.toBe(reason);
+    releaseConnection();
+    await settleTimers();
+    expect(log.some((entry) => entry.startsWith("DECLARE"))).toBe(false);
+  });
+
+  test("aborted after the last short batch: next() rejects with signal.reason", async () => {
+    const { db } = scripted(2);
+    const controller = new AbortController();
+    const batches = streamBatches(db.event.findMany(), {
+      batch: 5,
+      signal: controller.signal,
+    });
+    const first = await batches.next();
+    expect(first.done).toBe(false);
+    controller.abort(new Error("after-last"));
+    await expect(batches.next()).rejects.toThrow("after-last");
+  });
+
+  test("options.signal is read once during admission", async () => {
+    const { db } = scripted(1);
+    const controller = new AbortController();
+    let reads = 0;
+    const options: StreamOptions = {
+      batch: 2,
+      get signal() {
+        reads += 1;
+        return controller.signal;
+      },
+    };
+    expect(await collect(stream(db.event.findMany(), options))).toHaveLength(1);
+    expect(reads).toBe(1);
+  });
 });
 
 test("viborm/postgres/stream: a row is typed as findMany's own", () => {

@@ -36,6 +36,7 @@ export interface CursorRead<Row> {
 interface Consumer<Row> {
   /** Resolves once more rows are wanted (`true`) or the loop is over. */
   readonly asked: () => Promise<boolean>;
+  readonly entered: () => void;
   readonly give: (rows: Row[]) => void;
 }
 
@@ -57,8 +58,12 @@ export async function* readBatches<Row>(
   let given = deferred<Row[] | undefined>();
   let asked = deferred<boolean>();
   let ended = false;
+  let entered = false;
   const done = runCursor(read, {
     asked: () => asked.promise,
+    entered: () => {
+      entered = true;
+    },
     give: (rows) => given.resolve(rows),
   });
   // Followed once, not raced against each batch: every race would keep its
@@ -68,18 +73,27 @@ export async function* readBatches<Row>(
     given.resolve(undefined);
   };
   done.then(end, end);
-  // Wakes a scan that waits for a slow consumer; the scan reads the signal.
-  const wake = () => asked.resolve(true);
+  // Wakes both sides: a scan waiting on a slow consumer (which hits
+  // `signal.throwIfAborted()` and rolls back), and a consumer waiting on an
+  // exhausted connection pool before `scan()` begins.
+  const wake = () => {
+    asked.resolve(true);
+    if (!entered) given.resolve(undefined);
+  };
   signal?.addEventListener("abort", wake, { once: true });
 
   let left = true;
   try {
     for (;;) {
       const rows = await given.promise;
-      if (rows === undefined) break;
+      if (rows === undefined) {
+        if (signal?.aborted) signal.throwIfAborted();
+        break;
+      }
       given = deferred();
       if (ended) given.resolve(undefined);
       yield rows;
+      signal?.throwIfAborted();
       const next = asked;
       asked = deferred();
       next.resolve(true);
@@ -92,9 +106,13 @@ export async function* readBatches<Row>(
   } finally {
     signal?.removeEventListener("abort", wake);
     asked.resolve(false);
+    // If aborted before `scan()` even acquired a connection from a busy pool,
+    // do not block rejection on pool acquisition: `scan()` checks the signal
+    // first thing when the connection arrives and releases it cleanly.
+    if (signal?.aborted && !entered) done.catch(ignore);
     // The consumer left on its own: what closing met is still told, except
     // the abort it made. Otherwise the failure already on its way is.
-    await (left && !signal?.aborted ? done : done.catch(ignore));
+    else await (left && !signal?.aborted ? done : done.catch(ignore));
   }
 }
 
@@ -123,10 +141,12 @@ let opened = 0;
 
 async function scan<Row>(
   { batch, context, decode, signal, statement }: CursorRead<Row>,
-  { asked, give }: Consumer<Row>,
+  { asked, entered, give }: Consumer<Row>,
   tx: AnyDriver,
   borrowed: boolean
 ): Promise<void> {
+  entered();
+  signal?.throwIfAborted();
   const cursor = sql.raw(`"viborm_stream_${++opened}"`);
   const fetch = sql`FETCH FORWARD ${sql.raw(String(batch))} FROM ${cursor}`;
   const sent = cursorContext(context);
@@ -156,8 +176,10 @@ async function scan<Row>(
     } while (await asked());
   } finally {
     // The end of its own transaction closes the cursor. In the caller's it
-    // would stay open until that ends. A CLOSE that fails is no news: either
-    // the transaction already failed, or it does now and says so itself.
+    // would stay open until that ends, so send CLOSE. A CLOSE that fails is
+    // swallowed: either the transaction failed, or a nested savepoint is
+    // currently active on `tx` (in which case PostgreSQL frees the cursor when
+    // the outer transaction ends).
     if (borrowed) await tx._execute(sql`CLOSE ${cursor}`, sent).catch(ignore);
   }
 }

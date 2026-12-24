@@ -114,6 +114,7 @@ function assertWorkerSafeBuiltGraph(exportNames) {
 assertWorkerSafeBuiltGraph([
   ".",
   "./schema",
+  "./guards",
   "./d1",
   "./bigquery",
   "./clickhouse",

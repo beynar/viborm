@@ -1,85 +1,234 @@
 /**
- * `guards()` apart from a database: which `where` states no condition, and
+ * `guards()` apart from a database: which `where` matches every row, and
  * which configuration is refused when the extension is made.
  */
 
 import { ClientInitializationError } from "@errors";
+import { s } from "@schema";
 import { guards } from "@src/guards";
-import { isEmptyWhere } from "@src/guards/where";
+import { isUnconditionedWhere } from "@src/guards/where";
 import { Decimal } from "@src/index";
 import { describe, expect, test } from "vitest";
+
+const user = s.model({
+  id: s.string().id(),
+  name: s.string(),
+  meta: s.json().nullable(),
+  posts: s.toMany(() => post),
+});
+const post = s.model({
+  id: s.string().id(),
+  title: s.string(),
+  authorId: s.string(),
+  author: s
+    .toOne(() => user)
+    .fields("authorId")
+    .references("id"),
+  parentId: s.string().nullable(),
+  parent: s
+    .toOne(() => post)
+    .fields("parentId")
+    .references("id"),
+  children: s.toMany(() => post),
+});
+const board = s.model({
+  id: s.string().id(),
+  cover: s.toOne({ post: () => post, user: () => user }).optional(),
+  items: s.toMany({ post: () => post, user: () => user }),
+});
+const namedCombinator = s.model({
+  id: s.string().id(),
+  NOT: s.string().nullable(),
+});
+const schema = { user, post, board, namedCombinator };
 
 const itself: Record<string, unknown> = {};
 itself.AND = itself;
 const itselfInAList: Record<string, unknown> = { NOT: [] };
-itselfInAList.OR = [itselfInAList, {}];
+itselfInAList.AND = [itselfInAList, {}];
 const itselfWithACondition: Record<string, unknown> = {};
 itselfWithACondition.AND = [itselfWithACondition];
 itselfWithACondition.id = 1;
 
-describe("isEmptyWhere", () => {
-  test.each<[string, unknown]>([
-    ["undefined", undefined],
-    ["null", null],
-    ["{}", {}],
-    ["an object without a prototype", Object.create(null)],
-    ["an undefined field", { id: undefined }],
-    ["several undefined fields", { id: undefined, name: undefined }],
-    ["AND: []", { AND: [] }],
-    ["OR: []", { OR: [] }],
-    ["NOT: []", { NOT: [] }],
-    ["AND: {}", { AND: {} }],
-    ["OR: {}", { OR: {} }],
-    ["NOT: {}", { NOT: {} }],
-    ["AND: undefined", { AND: undefined }],
-    ["an undefined arm", { AND: [undefined, null] }],
-    ["every combinator, empty", { AND: [], OR: [{}], NOT: { AND: {} } }],
-    ["nested arms", { AND: [{}, { OR: [{ id: undefined }] }] }],
-    ["a filter of undefined operators", { id: { equals: undefined } }],
-    ["a filter without operators", { id: {} }],
-    ["a nested undefined filter", { NOT: { id: { gt: undefined } } }],
-    ["every, over nothing", { posts: { every: {} } }],
-    ["every, over undefined", { posts: { every: { id: undefined } } }],
-    ["a where that contains itself", itself],
-    ["a where that contains itself in a list", itselfInAList],
-  ])("%s states no condition", (_, where) => {
-    expect(isEmptyWhere(where)).toBe(true);
+describe("isUnconditionedWhere", () => {
+  test.each<[string, unknown, typeof user | typeof post | typeof board]>([
+    ["undefined", undefined, user],
+    ["null", null, user],
+    ["{}", {}, user],
+    ["an object without a prototype", Object.create(null), user],
+    ["an undefined field", { id: undefined }, user],
+    ["several undefined fields", { id: undefined, name: undefined }, user],
+    ["AND: []", { AND: [] }, user],
+    ["NOT: []", { NOT: [] }, user],
+    ["AND: {}", { AND: {} }, user],
+    ["NOT: {}", { NOT: {} }, user],
+    ["AND: undefined", { AND: undefined }, user],
+    ["an undefined arm", { AND: [undefined, null] }, user],
+    ["NOT: { OR: [] } (NOT FALSE = TRUE)", { NOT: { OR: [] } }, user],
+    ["NOT: { OR: [{}] }", { NOT: { OR: [{}] } }, user],
+    ["a filter of undefined operators", { id: { equals: undefined } }, user],
+    ["a filter without operators", { id: {} }, user],
+    ["a nested undefined filter", { NOT: { id: { gt: undefined } } }, user],
+    ["every, over nothing", { posts: { every: {} } }, user],
+    ["every, over undefined", { posts: { every: { id: undefined } } }, user],
+    ["empty to-many relation filter", { posts: {} }, user],
+    ["only recurse modifier on to-many", { posts: { recurse: true } }, user],
+    [
+      "recurse + every over nothing",
+      { children: { recurse: true, every: {} } },
+      post,
+    ],
+    [
+      "recurse + self + every over nothing",
+      { children: { recurse: { depth: 3 }, self: true, every: {} } },
+      post,
+    ],
+    [
+      "OR mixing a real condition with every: {}",
+      { OR: [{ posts: { every: {} } }, { id: "u1" }] },
+      user,
+    ],
+    [
+      "OR mixing a real condition with NOT: { OR: [] }",
+      { OR: [{ id: "u1" }, { NOT: { OR: [] } }] },
+      user,
+    ],
+    [
+      "to-one is over undefined field",
+      { author: { is: { name: undefined } } },
+      post,
+    ],
+    ["to-one is over empty object", { author: { is: {} } }, post],
+    ["to-one shorthand over undefined", { author: { name: undefined } }, post],
+    ["to-one shorthand over AND: []", { author: { AND: [] } }, post],
+    [
+      "to-one shorthand over nested every: {}",
+      { author: { posts: { every: {} } } },
+      post,
+    ],
+    [
+      "to-one explicit undefined is/isNot",
+      { author: { is: undefined, isNot: undefined } },
+      post,
+    ],
+    ["NOT over empty to-one shorthand", { NOT: { author: {} } }, post],
+    ["empty polymorphic to-one filter", { cover: {} }, board],
+    [
+      "polymorphic to-one filter with undefined fields",
+      { cover: { type: undefined, is: undefined } },
+      board,
+    ],
+    [
+      "polymorphic to-many every over empty object",
+      { items: { every: {} } },
+      board,
+    ],
+    ["a where that contains itself", itself, user],
+    ["a where that contains itself in a list", itselfInAList, user],
+  ])("%s matches every row", (_, where, model) => {
+    expect(isUnconditionedWhere(where, model, schema)).toBe(true);
   });
 
-  test.each<[string, unknown]>([
-    ["a value", { status: "active" }],
-    ["null", { id: null }],
-    ["false", { active: false }],
-    ["zero", { views: 0 }],
-    ["an empty string", { name: "" }],
-    ["equals: null", { deletedAt: { equals: null } }],
-    ["an empty in", { id: { in: [] } }],
-    ["one operator of two", { id: { gt: undefined, lt: 3 } }],
-    ["a Date", { createdAt: new Date(0) }],
-    ["a Decimal", { price: new Decimal("1.5") }],
-    ["bytes", { payload: new Uint8Array() }],
-    ["a list", { tags: [] }],
-    ["one arm of AND", { AND: [{ active: true }] }],
-    ["one arm among empty ones", { AND: [{}, { OR: [{}, { id: 1 }] }] }],
-    ["NOT over a condition", { NOT: { id: 1 } }],
-    ["a condition beside an empty combinator", { AND: [], id: 1 }],
-    ["some, over nothing", { posts: { some: {} } }],
-    ["none, over nothing", { posts: { none: {} } }],
-    ["is: null", { author: { is: null } }],
-    ["every, over a condition", { posts: { every: { id: 1 } } }],
-    ["a where that contains itself, and a condition", itselfWithACondition],
-    ["what is no object", true],
-  ])("%s is a condition", (_, where) => {
-    expect(isEmptyWhere(where)).toBe(false);
+  test.each<
+    [
+      string,
+      unknown,
+      typeof user | typeof post | typeof board | typeof namedCombinator,
+    ]
+  >([
+    ["a value", { name: "active" }, user],
+    ["null", { id: null }, user],
+    ["false", { name: false }, user],
+    ["zero", { name: 0 }, user],
+    ["an empty string", { name: "" }, user],
+    ["equals: null", { meta: { equals: null } }, user],
+    ["JSON equals: {}", { meta: { equals: {} } }, user],
+    ["an empty in", { id: { in: [] } }, user],
+    ["OR: [] (vacuously false, matches 0 rows)", { OR: [] }, user],
+    ["OR: [{}] (vacuously false, matches 0 rows)", { OR: [{}] }, user],
+    ["AND with OR: []", { AND: [{}, { OR: [{ id: undefined }] }] }, user],
+    [
+      "NOT: { posts: { every: {} } } (FALSE)",
+      { NOT: { posts: { every: {} } } },
+      user,
+    ],
+    ["one operator of two", { id: { gt: undefined, lt: "z" } }, user],
+    ["a Date", { name: new Date(0) }, user],
+    ["a Decimal", { name: new Decimal("1.5") }, user],
+    ["bytes", { name: new Uint8Array() }, user],
+    ["a list", { name: [] }, user],
+    ["one arm of AND", { AND: [{ name: "a" }] }, user],
+    ["a condition followed by an empty arm", { AND: [{ id: "1" }, {}] }, user],
+    [
+      "one arm among empty ones",
+      { AND: [{}, { OR: [{}, { id: "1" }] }] },
+      user,
+    ],
+    ["NOT over a condition", { NOT: { id: "1" } }, user],
+    ["a condition beside an empty combinator", { AND: [], id: "1" }, user],
+    ["some, over nothing", { posts: { some: {} } }, user],
+    ["none, over nothing", { posts: { none: {} } }, user],
+    ["is: null", { author: { is: null } }, post],
+    ["isNot: null", { author: { isNot: null } }, post],
+    ["to-one null", { author: null }, post],
+    [
+      "to-one is with real condition",
+      { author: { is: { name: "Ada" } } },
+      post,
+    ],
+    ["to-one shorthand with condition", { author: { name: "Ada" } }, post],
+    ["to-one non-plain value", { author: new Date(0) }, post],
+    ["to-one non-record is", { author: { is: 5 } }, post],
+    [
+      "to-one extra key beside undefined is",
+      { author: { is: undefined, extra: 1 } },
+      post,
+    ],
+    ["to-many non-record value", { posts: 5 }, user],
+    ["every, over a condition", { posts: { every: { id: "1" } } }, user],
+    ["model field literally named NOT", { NOT: null }, namedCombinator],
+    ["non-record clause inside AND", { AND: [5] }, user],
+    [
+      "polymorphic to-one with type discriminator",
+      { cover: { type: "post", is: {} } },
+      board,
+    ],
+    ["polymorphic to-one is: null", { cover: { is: null } }, board],
+    ["polymorphic to-one isNot: null", { cover: { isNot: null } }, board],
+    ["polymorphic to-one unknown defined key", { cover: { extra: 1 } }, board],
+    [
+      "polymorphic to-many every naming a variant",
+      { items: { every: { type: "post", is: {} } } },
+      board,
+    ],
+    [
+      "a where that contains itself, and a condition",
+      itselfWithACondition,
+      user,
+    ],
+    ["what is no object", true, user],
+  ])("%s is a condition or zero-row filter", (_, where, model) => {
+    expect(isUnconditionedWhere(where, model, schema)).toBe(false);
+  });
+
+  test("handles undefined model fallback cleanly", () => {
+    expect(isUnconditionedWhere({ AND: [] }, undefined, schema)).toBe(true);
+    expect(isUnconditionedWhere({ id: "1" }, undefined, schema)).toBe(false);
   });
 
   test("one object used in two places is read in both", () => {
     const nothing = {};
-    const something = { id: 1 };
-    expect(isEmptyWhere({ AND: [nothing, nothing] })).toBe(true);
-    expect(isEmptyWhere({ AND: nothing, OR: [nothing, something] })).toBe(
-      false
-    );
+    const something = { id: "1" };
+    expect(
+      isUnconditionedWhere({ AND: [nothing, nothing] }, user, schema)
+    ).toBe(true);
+    expect(
+      isUnconditionedWhere(
+        { AND: nothing, OR: [nothing, something] },
+        user,
+        schema
+      )
+    ).toBe(false);
   });
 });
 
@@ -95,6 +244,11 @@ describe("guards() refuses a wrong configuration when it is made", () => {
       "turn on one of",
     ],
     ["an unknown guard", { maxtake: 5 }, 'unknown guard "maxtake"'],
+    [
+      "a symbol key",
+      { [Symbol("extra")]: true, requireTake: true },
+      "unknown guard",
+    ],
     ["requireTake: 1", { requireTake: 1 }, "requireTake must be a boolean"],
     [
       "requireWhere: 'yes'",

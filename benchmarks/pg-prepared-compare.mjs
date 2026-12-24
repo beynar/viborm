@@ -142,7 +142,8 @@ async function measure(arm, namespace) {
     for (const workload of WORKLOADS) {
       const query = queries[workload];
       const answer = JSON.stringify(sorted(await query(1)));
-      for (let at = 0; at < ITERATIONS / 4; at++) await query(at);
+      const warmup = Math.max(2, Math.floor(ITERATIONS / 4));
+      for (let at = 0; at < warmup; at++) await query(at);
       const begin = performance.now();
       for (let at = 0; at < ITERATIONS; at++) await query(at);
       results[workload] = {

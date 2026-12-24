@@ -192,6 +192,29 @@ describe("root calls", () => {
     await refusal(requireWhere, (db) =>
       db.post.updateMany({ data: { title: "x" } })
     );
+    await refusal(requireWhere, (db) =>
+      db.user.deleteMany({
+        where: { OR: [{ posts: { every: {} } }, { id: "u1" }] },
+      })
+    );
+    await refusal(requireWhere, (db) =>
+      db.user.deleteMany({ where: { NOT: { OR: [] } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({ where: { author: { is: { name: undefined } } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({ where: { author: { AND: [] } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({ where: { author: { posts: { every: {} } } } })
+    );
+    await passes(requireWhere, (db) =>
+      db.board.deleteMany({ where: { cover: { type: "post", is: {} } } })
+    );
+    await passes(requireWhere, (db) =>
+      db.post.deleteMany({ where: { OR: [] } })
+    );
     await passes(requireWhere, (db) =>
       db.post.deleteMany({ where: { authorId: null } })
     );
@@ -199,6 +222,21 @@ describe("root calls", () => {
       db.post.updateMany({ where: { id: "p1" }, data: { title: "x" } })
     );
     await passes(requireWhere, (db) => db.post.findMany());
+  });
+
+  test("maxTake caps take on groupBy, findFirst, count, and aggregate", async () => {
+    await refusal({ maxTake: 5 }, (db) =>
+      db.post.groupBy({ by: ["authorId"], take: 10 })
+    );
+    await refusal({ maxTake: 5 }, (db) => db.post.findFirst({ take: 10 }));
+    await refusal({ maxTake: 5 }, (db) => db.post.count({ take: 10 }));
+    await refusal({ maxTake: 5 }, (db) =>
+      db.post.aggregate({ _count: true, take: 10 })
+    );
+    await passes({ maxTake: 5 }, (db) =>
+      db.post.groupBy({ by: ["authorId"], take: 5 })
+    );
+    await passes({ maxTake: 5 }, (db) => db.post.findFirst({ take: 5 }));
   });
 
   test("a guard left off refuses nothing", async () => {
@@ -216,22 +254,34 @@ describe("root calls", () => {
   });
 
   test("what is no argument at all is validation's to refuse", async () => {
-    const db = base.$extends(guards({ maxTake: 500, requireWhere: true }));
+    const db = base.$extends(
+      guards({ requireTake: true, maxTake: 500, requireWhere: true })
+    );
     const untyped = (
-      operation: "findMany" | "update" | "create",
+      operation: "findMany" | "deleteMany" | "update" | "create",
       args: unknown
     ) => failure(Reflect.apply(db.user[operation], db.user, [args]));
     for (const error of [
       await untyped("findMany", 5),
+      await untyped("deleteMany", 5),
       await untyped("findMany", { take: "1000" }),
-      await untyped("findMany", { include: { posts: 5 } }),
-      await untyped("findMany", { include: 5 }),
+      await untyped("findMany", { take: 5, include: { posts: 5 } }),
+      await untyped("findMany", { take: 5, include: 5 }),
       await untyped("create", { data: 5 }),
       await untyped("update", { where: { id: "u1" }, data: { posts: 5 } }),
       await untyped("update", {
         where: { id: "u1" },
         data: { posts: { deleteMany: 5 } },
       }),
+      await untyped("update", {
+        where: { id: "u1" },
+        data: { posts: { updateMany: 5 } },
+      }),
+      await failure(
+        Reflect.apply(db.board.findMany, db.board, [
+          { take: 5, include: { cover: { post: 5 } } },
+        ])
+      ),
     ])
       expect(error).toMatchObject({ name: "ValidationError" });
   });

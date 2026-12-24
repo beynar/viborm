@@ -25,8 +25,10 @@ import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -42,7 +44,7 @@ import {
 } from "./docs-extension-examples.mjs";
 
 const SKILL = join(ROOT, "skills", "viborm");
-const OUT = join(ROOT, "node_modules", ".cache", "skill-check");
+const CACHE_ROOT = join(ROOT, "node_modules", ".cache");
 const TSC = join(ROOT, "node_modules", "typescript-native", "bin", "tsc");
 
 const FENCE = /^\s*```/;
@@ -129,58 +131,74 @@ export function checkImports(code) {
   return findings;
 }
 
-/** The compiler's findings on `modules`, a map of file path → module text. */
+/** The compiler's findings on `modules`, a map of relative file name → module text. */
 function compile(modules) {
-  mkdirSync(OUT, { recursive: true });
-  for (const [path, text] of modules) writeFileSync(path, text);
-  const base = join(ROOT, "tsconfig.json");
-  const { paths } = JSON.parse(readFileSync(base, "utf8")).compilerOptions;
-  const aliases = Object.fromEntries(
-    Object.entries(paths).map(([alias, targets]) => [
-      alias,
-      targets.map((target) => join(ROOT, target)),
-    ])
-  );
-  writeFileSync(
-    join(OUT, "tsconfig.json"),
-    JSON.stringify({
-      extends: base,
-      compilerOptions: {
-        types: ["node"],
-        paths: { ...aliases, ...entryPaths() },
-      },
-      include: [],
-      files: [...modules.keys()],
-    })
-  );
-  const result = spawnSync(
-    process.execPath,
-    // One checker: four pass the memory ceiling `run-node-safe.mjs` enforces.
-    [
-      TSC,
-      "-p",
-      join(OUT, "tsconfig.json"),
-      "--pretty",
-      "false",
-      "--checkers",
-      "1",
-    ],
-    { cwd: OUT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }
-  );
-  const output = `${result.stdout}${result.stderr}`;
-  const found = [];
-  for (const text of output.split("\n")) {
-    const match = DIAGNOSTIC.exec(text);
-    if (match === null) continue;
-    const [, path, line, message] = match;
-    found.push({ path: resolve(OUT, path), line: Number(line), message });
-  }
-  // A compiler that failed without naming a block's error checked nothing.
-  if (result.status !== 0 && !found.some(({ path }) => modules.has(path)))
-    throw new Error(
-      `The compiler failed outside the skill's blocks:\n${output}`
+  mkdirSync(CACHE_ROOT, { recursive: true });
+  const dir = mkdtempSync(join(CACHE_ROOT, "skill-check-"));
+  try {
+    const absoluteToName = new Map();
+    for (const [name, text] of modules) {
+      const full = join(dir, name);
+      absoluteToName.set(full, name);
+      writeFileSync(full, text);
+    }
+    const base = join(ROOT, "tsconfig.json");
+    const { paths } = JSON.parse(readFileSync(base, "utf8")).compilerOptions;
+    const aliases = Object.fromEntries(
+      Object.entries(paths).map(([alias, targets]) => [
+        alias,
+        targets.map((target) => join(ROOT, target)),
+      ])
     );
-  return found;
+    writeFileSync(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({
+        extends: base,
+        compilerOptions: {
+          types: ["node"],
+          paths: { ...aliases, ...entryPaths() },
+        },
+        include: [],
+        files: [...absoluteToName.keys()],
+      })
+    );
+    const result = spawnSync(
+      process.execPath,
+      // One checker: four pass the memory ceiling `run-node-safe.mjs` enforces.
+      [
+        TSC,
+        "-p",
+        join(dir, "tsconfig.json"),
+        "--pretty",
+        "false",
+        "--checkers",
+        "1",
+      ],
+      { cwd: dir, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }
+    );
+    const output = `${result.stdout}${result.stderr}`;
+    const found = [];
+    for (const text of output.split("\n")) {
+      const match = DIAGNOSTIC.exec(text);
+      if (match === null) continue;
+      const [, path, line, message] = match;
+      const name = absoluteToName.get(resolve(dir, path));
+      found.push({
+        name,
+        path: resolve(dir, path),
+        line: Number(line),
+        message,
+      });
+    }
+    // A compiler that failed without naming a block's error checked nothing.
+    if (result.status !== 0 && !found.some(({ name }) => name !== undefined))
+      throw new Error(
+        `The compiler failed outside the skill's blocks:\n${output}`
+      );
+    return found;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** Every finding on the skill at `root`, and how much of it was read. */
@@ -212,22 +230,41 @@ export function checkSkill(root = SKILL) {
         if (index === 0) break;
         continue;
       }
-      placed.set(join(OUT, `${files.indexOf(file)}_${index}.ts`), {
+      placed.set(`${files.indexOf(file)}_${index}.ts`, {
+        file,
+        index,
         text,
         offset,
         at,
       });
     }
   }
-  if (placed.size > 0)
-    for (const { path, line, message } of compile(
-      new Map([...placed].map(([path, { text }]) => [path, text]))
-    )) {
-      const block = placed.get(path);
-      // Lines up to the offset are the first block's, reported on its own.
-      if (block !== undefined && line > block.offset)
-        block.at({ line: line - block.offset, message });
+  if (placed.size > 0) {
+    const diagnostics = compile(
+      new Map([...placed].map(([name, { text }]) => [name, text]))
+    );
+    // Track errors already reported on each file's preamble (block 0) so we
+    // don't duplicate them on follow-up blocks, while NEVER silently dropping
+    // a diagnostic that only appears inside an assembled follow-up preamble.
+    const blockZeroMessages = new Map();
+    for (const { name, message } of diagnostics) {
+      const block = name !== undefined ? placed.get(name) : undefined;
+      if (block?.index === 0) {
+        const set = blockZeroMessages.get(block.file) ?? new Set();
+        set.add(message);
+        blockZeroMessages.set(block.file, set);
+      }
     }
+    for (const { name, line, message } of diagnostics) {
+      const block = name !== undefined ? placed.get(name) : undefined;
+      if (block === undefined) continue;
+      if (line > block.offset) {
+        block.at({ line: line - block.offset, message });
+      } else if (!blockZeroMessages.get(block.file)?.has(message)) {
+        block.at({ line: 1, message: `(preamble) ${message}` });
+      }
+    }
+  }
   return { findings, files: files.length, blocks: count };
 }
 

@@ -152,7 +152,7 @@ for await (const batch of streamBatches(db.post.findMany(), { batch: 500 })) {
 ```
 
 - Works on PostgreSQL drivers with interactive transactions (`viborm/pg`,
-  `viborm/postgres`, `viborm/pglite`, `viborm/bun-sql`). Refuses `viborm/neon-http`,
+  `viborm/postgres`, `viborm/pglite`). Refuses `viborm/neon-http`,
   negative `take`, and clients with `around` extensions (such as `cache`).
 - Holds one connection and transaction until iteration finishes or breaks. Do not
   await the same operation after passing it to `stream`.

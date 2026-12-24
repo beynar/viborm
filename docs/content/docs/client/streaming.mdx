@@ -52,8 +52,10 @@ for until the loop ends.
 - **One snapshot.** Every row is as it was when the stream began. Writes
   committed during the loop are not seen.
 - **One connection.** It is given back when the rows run out, and as soon as you
-  `break`, `return`, throw or abort. An abort waits for the batch being read. If
-  you call `next()` yourself, call `return()` when you stop early.
+  `break`, `return`, throw or abort. Aborting while waiting on an exhausted
+  pool rejects immediately without sending `DECLARE`; aborting mid-fetch waits
+  for the active batch to settle. If you call `next()` yourself, call `return()`
+  when you stop early.
 - **A long transaction.** While it is open, PostgreSQL cannot vacuum rows deleted
   since it began, and `idle_in_transaction_session_timeout` counts the time your
   loop spends between batches. Keep slow work out of the loop.
@@ -75,7 +77,9 @@ await client.$transaction(async (tx) => {
 ```
 
 Several streams may be open at once. Finish them inside the callback: the
-transaction's end closes them.
+transaction's end closes them. Avoid aborting or closing an outer-transaction
+stream while a nested `tx.$transaction` savepoint is active (the outer
+transaction still frees the cursor when it ends).
 
 ### PgBouncer
 
@@ -102,6 +106,8 @@ A stream that cannot work is refused by the call, before anything is sent, with 
 - an approximate vector search that needs its own index settings
 - a client whose extensions wrap the whole result with `around()`, which includes
   [`cache()`](/docs/extensions/cache): stream from the client without it
+- a client with [`guards({ requireTake: true })`](/docs/extensions/guards) when
+  the `findMany()` has no `take`: stream from the unguarded client instead
 - a driver without PostgreSQL transactions
 
 An operation runs once. Awaiting one you streamed, or streaming it twice, is a

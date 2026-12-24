@@ -4,20 +4,20 @@
 // times the statement, and the handler reads its text and its driver only
 // for one it reports.
 
-import { extensionError } from "../extensions/chain";
+import { ClientInitializationError } from "../errors";
 import { extension } from "../extensions/extension";
 import { unit } from "../extensions/unit";
 import { driver, text } from "../extensions/unit-words";
 // Types only from the root: a value imported from it would make this entry
 // reach every module the root reaches.
 import type { AnyTarget, EmptyFacts, Extension } from "../index";
-import { isRecord } from "../validation/value-guards";
+import { isRecord } from "./where";
 
 const NAME = "viborm.slowQueries";
 
 /** One slow statement. */
 export interface SlowQueryEvent {
-  /** Milliseconds from the send to the driver's answer. */
+  /** Milliseconds from request dispatch to the driver's answer (includes connection-pool wait on pooled drivers). */
   readonly durationMs: number;
   /** The text sent, with placeholders: never the parameters. A native batch's texts are joined by `"; "`. */
   readonly sql: string | undefined;
@@ -91,21 +91,22 @@ async function tell(
 
 const MEMBERS: readonly string[] = ["over", "report", "onError"];
 
+function initError(message: string): never {
+  throw new ClientInitializationError(message, { meta: { extension: NAME } });
+}
+
 /** Refuse a configuration that is not one, when the extension is made. */
 function admit(config: SlowQueriesConfig): void {
   const given: unknown = config;
-  if (!isRecord(given)) extensionError("slowQueries: takes an object.", NAME);
-  for (const member of Object.keys(given))
-    if (!MEMBERS.includes(member))
-      extensionError(`slowQueries: unknown option "${member}".`, NAME);
+  if (!isRecord(given)) initError("slowQueries: takes an object.");
+  for (const member of Reflect.ownKeys(given))
+    if (typeof member !== "string" || !MEMBERS.includes(member))
+      initError(`slowQueries: unknown option "${String(member)}".`);
   const { over, report, onError } = given;
   if (!(Number.isFinite(over) && Number(over) >= 0))
-    extensionError(
-      "slowQueries: over must be a number of milliseconds, 0 or more.",
-      NAME
-    );
+    initError("slowQueries: over must be a number of milliseconds, 0 or more.");
   if (typeof report !== "function")
-    extensionError("slowQueries: report must be a function.", NAME);
+    initError("slowQueries: report must be a function.");
   if (onError !== undefined && typeof onError !== "function")
-    extensionError("slowQueries: onError must be a function.", NAME);
+    initError("slowQueries: onError must be a function.");
 }
