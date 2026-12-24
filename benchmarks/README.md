@@ -59,6 +59,9 @@ diagnostics. Historical measurements and new PR checks are labeled separately.
   package, then run `node benchmarks/drizzle-memory-cpu.mjs`. This legacy
   same-process script is exploratory and invalid for keep decisions; use the
   fresh-process operation-pipeline coordinator for evidence.
+- **`pg-prepared-compare.mjs`** — viborm vs drizzle on a real PostgreSQL, each
+  with and without prepared statements. See
+  [PostgreSQL and prepared statements](#postgresql-and-prepared-statements).
 - **`operation-pipeline-catalog.mjs`** — the immutable single owner of the
   Phase 0 workload/stage matrix.
 - **`operation-pipeline-fixtures.mjs`** — fresh databases and immutable seed
@@ -146,6 +149,55 @@ any e2e pair as a blocker; micro-benches are noisier, look at the trend.
 
 Run on AC power, close heavy apps; rme > ~5% means re-run before trusting a
 small delta.
+
+## PostgreSQL and prepared statements
+
+`viborm/pg` and `viborm/postgres` send every statement unnamed by default, so
+PostgreSQL parses and plans it at each call. A query another ORM prepared
+(Drizzle's `.prepare(name)`, Prisma 8's `db.prepare()`) skips that work. Timing
+one against the other measures the server's planner, not the ORMs. Compare like
+with like:
+
+| VibORM client | Compare with |
+| --- | --- |
+| default | the other ORM's ordinary, unprepared query |
+| `namedStatements: true` | the other ORM's prepared query |
+
+```sh
+pnpm package:build
+PG_URL=postgresql://postgres:password@127.0.0.1:5434/viborm \
+  node scripts/run-node-safe.mjs 768 600000 benchmarks/pg-prepared-compare.mjs
+```
+
+`pg-prepared-compare.mjs` runs the four arms (`viborm`, `viborm-named`,
+`drizzle`, `drizzle-prepared`) in fresh processes with one connection each, in
+an order that rotates. It checks that every arm returns the same rows, and reads
+`pg_prepared_statements` on the measured connection to prove that a prepared
+arm named its statements and that an unprepared arm named none. `ROUNDS` and
+`ITERATIONS` lengthen a run.
+
+When you write another PostgreSQL comparison:
+
+- Pass `namedStatements: true` to `createClient` and keep the calls as they are.
+  VibORM names a statement the second time it is sent, so warm up on the
+  connection you measure: at least two calls per query shape and per
+  connection. `named: true` on a call names it at its first sending.
+- Keep the number of query shapes under `max` (100 by default). Later shapes
+  are sent unnamed.
+- The two prepared arms still differ in one way. A query prepared by the
+  application is built once, while a VibORM call validates its arguments and
+  writes its SQL each time. That difference is the ORM's own cost, and belongs
+  in the result.
+- postgres.js prepares differently: an unnamed statement with values costs
+  `viborm/postgres` two round trips, a named one costs one. State the driver
+  beside every number.
+
+The other suites that name an ORM (`drizzle.bench.ts`,
+`drizzle-pglite.bench.ts`, `drizzle-memory-cpu.mjs`, `better-drizzle-compare.mjs`)
+run on SQLite or PGlite, whose drivers have no `namedStatements`. The
+operation-pipeline `pg` and `postgres.js` providers use the default client on
+purpose: their pinned baseline predates the option, so naming the candidate alone
+would report the planner's work as a code change.
 
 ## Reproducible operation-pipeline comparison
 

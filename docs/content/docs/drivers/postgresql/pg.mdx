@@ -245,12 +245,21 @@ and 50 of them at once about 25 % less; a read of 1,000 rows gains less, as the
 plan is a smaller part of it. node-postgres sends a statement in one round trip
 named or not, so the number of round trips does not change.
 
+Turn it on where a connection keeps what was prepared on it: a pool connected
+directly to PostgreSQL, or PgBouncer in session mode. It is off by default
+because a transaction-mode pooler may not keep prepared statements (see
+[PgBouncer](#pgbouncer-in-transaction-mode)), and because each one costs
+server memory on every connection. [Performance opt-ins](/docs/client/opt-ins#when-to-turn-it-on)
+has the choice for each kind of deployment.
+
 What it does:
 
 - With `true` (`{ max: 100, auto: true }`), a statement is named the second
   time VibORM sends it, under a name derived from its text, so a shape sent
   once never takes a place. Two clients sharing one pool give the same
   statement the same name.
+- The first `max` texts to repeat take the places for the client's life. Later
+  ones are sent unnamed, as without the option.
 - Only statements VibORM writes, with values, are named. Raw SQL and
   statements without values are sent as before.
 - A connection holds at most `max` named statements (100 with `true`). Each
@@ -304,8 +313,8 @@ With `namedStatements: "explicit"` (or `{ max, auto: false }`), only the calls
 that pass `named: true` are named: every place goes to what you chose, rather
 than to the first shapes seen twice. A `named: true` call that finds every
 place taken is sent unnamed, and VibORM writes a warning once per statement
-(`console.warn`, starting `VibORM (pg): a call passed named: true`): raise
-`max`, or name fewer calls.
+(`console.warn`, starting `VibORM (pg): namedStatements.max (100) reached`):
+raise `max`, or name fewer calls.
 
 Some statements are slower named. After five executions PostgreSQL may switch
 a named statement to a generic plan, which cannot use the value it is bound
@@ -335,11 +344,12 @@ to name there:
 On Workers, prefer `viborm/pg`: postgres.js sends an unprepared statement with
 values in two round trips (see [postgres.js prepared statements](/docs/drivers/postgresql/postgres#prepared-statements)).
 
-**Behind PgBouncer in transaction mode**, named statements need
-`max_prepared_statements` set (PgBouncer 1.21 or later; its default is 200
-since 1.24). Set it to at least `max`. Without it, a transaction that lands on
-another server connection does not find the name: each such statement fails
-once, then runs unnamed. Other poolers have their own policy; leave the option
+### PgBouncer in transaction mode
+
+Named statements need `max_prepared_statements` set (PgBouncer 1.21 or later;
+its default is 200 since 1.24). Set it to at least `max`. Without it, a
+transaction that lands on another server connection does not find the name:
+each such statement fails once, then runs unnamed. Other poolers have their own policy; leave the option
 off unless yours keeps prepared statements.
 
 ## Transactions

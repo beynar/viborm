@@ -81,6 +81,118 @@ Fixed decimals are the deliberate exception. `s.decimal({ precision, scale })`
 derives its physical type from that one portable descriptor and accepts no
 native-type override.
 
+## Native type, `.schema()` or a computed field
+
+Three features can look like "a custom type". Each owns one thing:
+
+| You want to change | Use | When it runs | TypeScript type you read |
+| --- | --- | --- | --- |
+| the database column | a native type | never: it is data, read by migrations and the driver | unchanged |
+| what a write accepts | [`.schema(standardSchema)`](/docs/schema/scalars) | on writes only | unchanged, except on `s.json()` |
+| the object your code reads | [`s.json().schema(…)`](/docs/schema/scalars/json#typed-json), or a [computed field](/docs/extensions/create#fields-computed-fields) | `compute` runs when you first read the field | yours |
+
+### A native type changes the column
+
+A native type is a plain `{ db, type }` value. It decides the column's DDL, and
+which of the storage forms VibORM knows the values take: an `INTEGER` DateTime
+on SQLite, a ULID in `BINARY(16)` on MySQL. VibORM converts those built-in forms
+itself, so the value you write and read has the scalar's own type either way:
+
+```ts
+import { s } from "viborm";
+import { PG, SQLITE } from "viborm/schema";
+
+s.string({ db: "pg", type: "ltree" }); // an ltree column, still a string
+s.string(PG.STRING.CITEXT); // a citext column, still a string
+s.dateTime({ sqlite: SQLITE.DATETIME.INTEGER }); // an INTEGER column, still a Date
+```
+
+The scalar's operators do not change with the column either, and the database
+has the last word on them: an `ltree` column answers `equals`, but PostgreSQL
+has no `LIKE` for `ltree`, so `startsWith` fails there. Use
+[raw SQL](/docs/client/raw-sql) for the type's own operators (`path <@ 'a.b'`).
+
+### `.schema()` validates writes
+
+`.schema()` takes any [Standard Schema](https://standardschema.dev/) and runs it
+on the values a write stores. It may normalize a value, but its output must
+still be a value of the scalar, because that is what the column holds:
+
+```ts
+import { s } from "viborm";
+import { pipe, string, toLowerCase } from "valibot";
+
+s.string().schema(pipe(string(), toLowerCase())); // "Ann" is stored as "ann"
+```
+
+A schema that turns the value into something else is a type error, and a
+`ValidationError` on every write that gets past the types:
+
+```ts expect-error
+import { s } from "viborm";
+import { pipe, string, transform } from "valibot";
+
+s.string().schema(pipe(string(), transform((value) => value.length))); // a string column holds no number
+```
+
+It never runs on a read. A row written before the schema existed, by raw SQL or
+by another service comes back as it was stored. It shapes the TypeScript type
+you read only on `s.json()`, whose own type is `unknown`: a string with a schema
+that admits two values is still read as `string` (declare
+[`s.enum([...])`](/docs/schema/scalars/enum) for a union).
+
+### Domain objects on read
+
+For a structured value stored as one document, type a JSON column. For an
+object derived from ordinary columns, add a computed field, which reads its
+`needs` and builds the value when your code first reads it:
+
+```ts
+import { extension, fields, s } from "viborm";
+import { createClient } from "viborm/pg";
+import { number, object } from "valibot";
+
+const place = s.model({
+  id: s.string().id(),
+  path: s.string({ db: "pg", type: "ltree" }),
+  size: s.json().schema(object({ width: number(), height: number() })),
+});
+
+const db = createClient({
+  databaseUrl: process.env.DATABASE_URL,
+  schema: { place },
+}).$extends(
+  extension(
+    "places",
+    fields({
+      place: {
+        segments: {
+          needs: { path: true },
+          compute: (row) => row.path.split("."),
+        },
+      },
+    })
+  )
+);
+
+const found = await db.place.findFirst();
+// { id: string; path: string; size: { width: number; height: number }; segments: string[] } | null
+```
+
+### Why a native type has no encode or decode
+
+A native type takes no conversion callbacks, on purpose:
+
+- **Migrations need data.** A snapshot stores the column's type as text and
+  compares it with the next one. A function can be neither stored nor compared,
+  so changing one would change what the column holds without any migration.
+- **The database compares what is stored.** `where`, `orderBy`, `groupBy`,
+  `_min` and `_max` run in SQL on the column's own value. If reads returned
+  another value, a filter or a sort could disagree with the rows it returns.
+- **Reads have no hidden cost.** No callback runs for every row and column behind
+  a `findMany`. A computed field is declared where you extend the client, and
+  runs only on the rows whose field you read.
+
 ## Default Type Mapping
 
 Without a native type override, scalars map to these column types:
@@ -163,6 +275,8 @@ Decimal native-type constants do not exist. The required descriptor is the one
 source of truth for validation, DDL, query lowering, results, and migrations:
 
 ```ts
+import { s } from "viborm";
+
 s.decimal({ precision: 10, scale: 2 });
 ```
 
