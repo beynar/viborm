@@ -103,7 +103,11 @@ function truthOf(
       ? combinatorTruth(key, value, model, schema, inside)
       : relations && Object.hasOwn(relations, key)
         ? relationTruth(relations[key]!, value, schema, inside)
-        : scalarTruth(value);
+        : scalarTruth(
+            value,
+            model?.["~"].state.scalars[key]?.["~"].state.type === "json",
+            inside
+          );
     if (next > truth) truth = next;
   }
   return truth;
@@ -123,21 +127,122 @@ function combinatorTruth(
   return conjunction(arms.map(negation));
 }
 
+function quantifierTruth(
+  operator: string,
+  operand: unknown,
+  target: AnyModel | undefined,
+  hasSelf: boolean,
+  schema: Readonly<Record<string, AnyModel>>,
+  within: readonly unknown[]
+): Truth {
+  if (operator !== "every" && operator !== "some" && operator !== "none")
+    return CONDITION;
+  const body = truthOf(operand, target, schema, within);
+  if (operator === "every")
+    return matchesEveryRow(body)
+      ? TRUE
+      : hasSelf && body === FALSE
+        ? FALSE
+        : CONDITION;
+  if (operator === "some")
+    return body === FALSE
+      ? FALSE
+      : hasSelf && matchesEveryRow(body)
+        ? TRUE
+        : CONDITION;
+  return body === FALSE
+    ? TRUE
+    : hasSelf && matchesEveryRow(body)
+      ? FALSE
+      : CONDITION;
+}
+
+function toOneTruth(
+  operator: "is" | "isNot",
+  operand: unknown,
+  target: AnyModel | undefined,
+  schema: Readonly<Record<string, AnyModel>>,
+  within: readonly unknown[]
+): Truth {
+  if (operand === null || !isRecord(operand)) return CONDITION;
+  const body = truthOf(operand, target, schema, within);
+  if (operator === "isNot") return body === FALSE ? TRUE : CONDITION;
+  return body === FALSE ? FALSE : matchesEveryRow(body) ? TRUE : CONDITION;
+}
+
+function variantRelationTruth(
+  relation: AnyRelation,
+  cardinality: "one" | "many",
+  entries: Readonly<Record<string, unknown>>,
+  value: Record<string, unknown>,
+  schema: Readonly<Record<string, AnyModel>>,
+  within: readonly unknown[]
+): Truth {
+  if (cardinality === "one") {
+    if (value.type !== undefined) {
+      const target = resolveTargetModel(schema, relation, value.type);
+      if (
+        isPlainObject(value.is) &&
+        truthOf(value.is, target, schema, within) === FALSE
+      )
+        return FALSE;
+      return CONDITION;
+    }
+    if (value.is === null || value.isNot !== undefined) return CONDITION;
+    return Object.values(value).every((operand) => operand === undefined)
+      ? VACANT
+      : CONDITION;
+  }
+  const singleVariant = Object.keys(entries).length === 1;
+  const arms: Truth[] = [];
+  for (const [operator, operand] of Object.entries(value)) {
+    if (operand === undefined) continue;
+    if (
+      (operator === "some" || operator === "none" || operator === "every") &&
+      isPlainObject(operand) &&
+      operand.type !== undefined
+    ) {
+      const target = resolveTargetModel(schema, relation, operand.type);
+      const body = isPlainObject(operand.is)
+        ? truthOf(operand.is, target, schema, within)
+        : operand.is === undefined
+          ? VACANT
+          : CONDITION;
+      if (operator === "some") arms.push(body === FALSE ? FALSE : CONDITION);
+      else if (operator === "none")
+        arms.push(body === FALSE ? TRUE : CONDITION);
+      else arms.push(singleVariant && matchesEveryRow(body) ? TRUE : CONDITION);
+    } else {
+      arms.push(
+        quantifierTruth(operator, operand, undefined, false, schema, within)
+      );
+    }
+  }
+  return conjunction(arms);
+}
+
 function relationTruth(
   relation: AnyRelation,
   value: unknown,
   schema: Readonly<Record<string, AnyModel>>,
   within: readonly unknown[]
 ): Truth {
-  if (value === null || !isRecord(value)) return CONDITION;
+  if (!isPlainObject(value)) return CONDITION;
   const { cardinality, target: domain } = relation["~"].state;
-  const target =
-    domain.kind === "model" ? resolveTargetModel(schema, relation) : undefined;
-  if (cardinality === "many") {
-    // To-many: ignore `undefined` entries and `recurse`/`self` modifiers.
-    // `some`/`none` (or any unknown key) is a real condition; `every` over an
-    // unconditioned body lowers to TRUE in SQL even alongside `recurse`/`self`.
-    let hasEvery = false;
+  if (domain.kind === "variants")
+    return variantRelationTruth(
+      relation,
+      cardinality,
+      domain.entries,
+      value,
+      schema,
+      within
+    );
+  const target = resolveTargetModel(schema, relation);
+  // Quantifier form: every to-many filter, and any recursive to-one filter.
+  if (cardinality === "many" || value.recurse !== undefined) {
+    const hasSelf = Boolean(value.recurse) && value.self === true;
+    const arms: Truth[] = [];
     for (const [operator, operand] of Object.entries(value)) {
       if (
         operand === undefined ||
@@ -145,64 +250,72 @@ function relationTruth(
         operator === "self"
       )
         continue;
-      if (operator === "every") {
-        hasEvery = true;
-        continue;
-      }
-      return CONDITION;
+      arms.push(
+        quantifierTruth(operator, operand, target, hasSelf, schema, within)
+      );
     }
-    if (!hasEvery) return VACANT;
-    return matchesEveryRow(truthOf(value.every, target, schema, within))
-      ? TRUE
-      : CONDITION;
+    return conjunction(arms);
   }
-  // Polymorphic to-one: naming a `type` discriminator filters to that variant,
-  // and `is: null` / `isNot` filter by presence; only an all-undefined object is vacant.
-  if (domain.kind === "variants") {
-    if (
-      value.type !== undefined ||
-      value.is === null ||
-      value.isNot !== undefined
-    )
-      return CONDITION;
-    return Object.values(value).every((operand) => operand === undefined)
-      ? VACANT
-      : CONDITION;
-  }
-  // Ordinary to-one: `{ is: X }` and non-empty shorthand `X` both emit an
-  // `EXISTS` check; an empty or all-undefined shorthand `{}` is vacant (dropped
-  // by the engine, so `NOT: { author: {} }` also matches every row).
-  if (Object.hasOwn(value, "is") || Object.hasOwn(value, "isNot")) {
-    if (value.isNot !== undefined) return CONDITION;
-    const body = value.is;
-    if (body === undefined) {
-      for (const [operator, operand] of Object.entries(value))
-        if (operator !== "is" && operator !== "isNot" && operand !== undefined)
-          return CONDITION;
-      return VACANT;
+  // Ordinary to-one: explicit when every remaining key is `is` or `isNot`
+  // (including `{}`), shorthand otherwise (which the engine lowers to `is`).
+  const keys = Object.keys(value).filter(
+    (key) =>
+      !((key === "recurse" || key === "self") && value[key] === undefined)
+  );
+  if (keys.every((key) => key === "is" || key === "isNot")) {
+    const arms: Truth[] = [];
+    for (const key of keys) {
+      const operand = value[key];
+      if (operand !== undefined)
+        arms.push(
+          toOneTruth(
+            key === "is" ? "is" : "isNot",
+            operand,
+            target,
+            schema,
+            within
+          )
+        );
     }
-    if (body === null || !isRecord(body)) return CONDITION;
-    return matchesEveryRow(truthOf(body, target, schema, within))
-      ? TRUE
-      : CONDITION;
+    return conjunction(arms);
   }
-  if (!isPlainObject(value)) return CONDITION;
-  if (Object.values(value).every((operand) => operand === undefined))
-    return VACANT;
-  return matchesEveryRow(truthOf(value, target, schema, within))
-    ? TRUE
-    : CONDITION;
+  return toOneTruth("is", value, target, schema, within);
 }
 
 /**
- * A scalar filter is vacant only when it is a plain operator object whose
- * entries are all `undefined` (e.g. `{}` or `{ equals: undefined }`). A defined
- * operand such as JSON `{ equals: {} }` or a non-plain value (`Date`, `Decimal`)
- * is a real condition.
+ * A scalar filter is vacant when every operator is `undefined`, constant TRUE
+ * on `notIn: []` / `not: { in: [] }`, and constant FALSE on `in: []` /
+ * `not: { notIn: [] }`. JSON filters treat `{ equals: {} }` and `{ not: {} }`
+ * as real value comparisons.
  */
-function scalarTruth(value: unknown): Truth {
+function scalarTruth(
+  value: unknown,
+  isJson: boolean,
+  within: readonly unknown[]
+): Truth {
+  if (within.includes(value)) return VACANT;
   if (!isPlainObject(value)) return CONDITION;
-  return Object.values(value).every((operand) => operand === undefined)
-    ? VACANT
-    : CONDITION;
+  const inside = [...within, value];
+  const arms: Truth[] = [];
+  for (const [operator, operand] of Object.entries(value)) {
+    if (operand === undefined) continue;
+    if (
+      !isJson &&
+      operator === "in" &&
+      Array.isArray(operand) &&
+      operand.length === 0
+    )
+      arms.push(FALSE);
+    else if (
+      !isJson &&
+      operator === "notIn" &&
+      Array.isArray(operand) &&
+      operand.length === 0
+    )
+      arms.push(TRUE);
+    else if (!isJson && operator === "not" && isPlainObject(operand))
+      arms.push(negation(scalarTruth(operand, false, inside)));
+    else arms.push(CONDITION);
+  }
+  return conjunction(arms);
 }

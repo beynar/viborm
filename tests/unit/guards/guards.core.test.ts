@@ -35,6 +35,7 @@ const board = s.model({
   id: s.string().id(),
   cover: s.toOne({ post: () => post, user: () => user }).optional(),
   items: s.toMany({ post: () => post, user: () => user }),
+  pinned: s.toMany({ post: () => post }),
 });
 const namedCombinator = s.model({
   id: s.string().id(),
@@ -49,6 +50,8 @@ itselfInAList.AND = [itselfInAList, {}];
 const itselfWithACondition: Record<string, unknown> = {};
 itselfWithACondition.AND = [itselfWithACondition];
 itselfWithACondition.id = 1;
+const cyclicNot: Record<string, unknown> = {};
+cyclicNot.not = cyclicNot;
 
 describe("isUnconditionedWhere", () => {
   test.each<[string, unknown, typeof user | typeof post | typeof board]>([
@@ -94,6 +97,70 @@ describe("isUnconditionedWhere", () => {
       user,
     ],
     [
+      "OR mixing a real condition with to-one undefined shorthand",
+      { OR: [{ author: { name: undefined } }, { id: "p1" }] },
+      post,
+    ],
+    [
+      "recursive to-one every: {}",
+      { parent: { recurse: true, every: {} } },
+      post,
+    ],
+    [
+      "recursive to-one every over undefined field",
+      { parent: { recurse: true, every: { title: undefined } } },
+      post,
+    ],
+    [
+      "recursive to-many with self: true and some: {}",
+      { children: { recurse: true, self: true, some: {} } },
+      post,
+    ],
+    [
+      "recursive to-one with self: true and some: {}",
+      { parent: { recurse: true, self: true, some: {} } },
+      post,
+    ],
+    [
+      "NOT over recursive self: true none: {}",
+      { NOT: { children: { recurse: true, self: true, none: {} } } },
+      post,
+    ],
+    [
+      "NOT over recursive self: true every: { OR: [] }",
+      { NOT: { children: { recurse: true, self: true, every: { OR: [] } } } },
+      post,
+    ],
+    [
+      "to-many none over constant FALSE (OR: [])",
+      { posts: { none: { OR: [] } } },
+      user,
+    ],
+    [
+      "NOT over to-many some over constant FALSE",
+      { NOT: { posts: { some: { OR: [] } } } },
+      user,
+    ],
+    [
+      "to-one isNot over constant FALSE",
+      { author: { isNot: { OR: [] } } },
+      post,
+    ],
+    [
+      "NOT over to-one is over constant FALSE",
+      { NOT: { author: { is: { OR: [] } } } },
+      post,
+    ],
+    [
+      "NOT over to-one shorthand over constant FALSE",
+      { NOT: { author: { OR: [] } } },
+      post,
+    ],
+    ["scalar notIn empty list", { id: { notIn: [] } }, user],
+    ["NOT over scalar in empty list", { NOT: { id: { in: [] } } }, user],
+    ["scalar not over in empty list", { id: { not: { in: [] } } }, user],
+    ["cyclic scalar not filter", { id: cyclicNot }, user],
+    [
       "to-one is over undefined field",
       { author: { is: { name: undefined } } },
       post,
@@ -111,6 +178,11 @@ describe("isUnconditionedWhere", () => {
       { author: { is: undefined, isNot: undefined } },
       post,
     ],
+    [
+      "to-one undefined recurse/self only",
+      { author: { recurse: undefined, self: undefined } },
+      post,
+    ],
     ["NOT over empty to-one shorthand", { NOT: { author: {} } }, post],
     ["empty polymorphic to-one filter", { cover: {} }, board],
     [
@@ -119,8 +191,28 @@ describe("isUnconditionedWhere", () => {
       board,
     ],
     [
+      "NOT over polymorphic to-one with constant-FALSE is",
+      { NOT: { cover: { type: "post", is: { OR: [] } } } },
+      board,
+    ],
+    [
       "polymorphic to-many every over empty object",
       { items: { every: {} } },
+      board,
+    ],
+    [
+      "polymorphic to-many none over constant FALSE",
+      { items: { none: { type: "post", is: { OR: [] } } } },
+      board,
+    ],
+    [
+      "NOT over polymorphic to-many some over constant FALSE",
+      { NOT: { items: { some: { type: "post", is: { OR: [] } } } } },
+      board,
+    ],
+    [
+      "single-variant polymorphic to-many every over empty is",
+      { pinned: { every: { type: "post", is: {} } } },
       board,
     ],
     ["a where that contains itself", itself, user],
@@ -143,7 +235,51 @@ describe("isUnconditionedWhere", () => {
     ["an empty string", { name: "" }, user],
     ["equals: null", { meta: { equals: null } }, user],
     ["JSON equals: {}", { meta: { equals: {} } }, user],
+    ["JSON not: {}", { meta: { not: {} } }, user],
     ["an empty in", { id: { in: [] } }, user],
+    ["scalar not over notIn empty list", { id: { not: { notIn: [] } } }, user],
+    [
+      "scalar notIn empty list beside real condition",
+      { id: { notIn: [], gt: "a" } },
+      user,
+    ],
+    [
+      "recursive to-many self: true with conditioned some",
+      { children: { recurse: true, self: true, some: { title: "x" } } },
+      post,
+    ],
+    [
+      "recursive to-many self: true with conditioned none",
+      { children: { recurse: true, self: true, none: { title: "x" } } },
+      post,
+    ],
+    [
+      "recursive to-many self: true with conditioned every",
+      { children: { recurse: true, self: true, every: { title: "x" } } },
+      post,
+    ],
+    ["to-many unknown operator key", { posts: { bogus: 1 } }, user],
+    [
+      "polymorphic to-many some with variant condition",
+      { items: { some: { type: "post", is: { title: "x" } } } },
+      board,
+    ],
+    [
+      "polymorphic to-many none with variant condition",
+      { items: { none: { type: "post", is: { title: "x" } } } },
+      board,
+    ],
+    [
+      "polymorphic to-many with undefined quantifier and non-plain is",
+      { items: { some: undefined, none: { type: "post", is: 5 } } },
+      board,
+    ],
+    [
+      "polymorphic to-many some with undefined is",
+      { items: { some: { type: "post" } } },
+      board,
+    ],
+    ["polymorphic to-many unknown key", { items: { bogus: 1 } }, board],
     ["OR: [] (vacuously false, matches 0 rows)", { OR: [] }, user],
     ["OR: [{}] (vacuously false, matches 0 rows)", { OR: [{}] }, user],
     ["AND with OR: []", { AND: [{}, { OR: [{ id: undefined }] }] }, user],
@@ -170,6 +306,11 @@ describe("isUnconditionedWhere", () => {
     ["none, over nothing", { posts: { none: {} } }, user],
     ["is: null", { author: { is: null } }, post],
     ["isNot: null", { author: { isNot: null } }, post],
+    [
+      "to-one isNot with real condition",
+      { author: { isNot: { name: "Ada" } } },
+      post,
+    ],
     ["to-one null", { author: null }, post],
     [
       "to-one is with real condition",

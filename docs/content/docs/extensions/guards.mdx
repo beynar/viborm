@@ -80,11 +80,13 @@ await db.post.findFirst({ include: { author: true } }); // one row: no take need
 
 `requireWhere` refuses any `where` that evaluates vacuously to every row:
 `{}`, `{ AND: [] }`, `{ NOT: { OR: [] } }`, `{ id: { equals: undefined } }`,
-and tautological relation filters such as `{ OR: [{ posts: { every: {} } }, { id: "u1" }] }`
-or `{ author: { is: {} } }`. `{ deletedAt: null }` and `{ OR: [] }` (which
-matches zero rows, like `{ id: { in: [] } }`) are allowed. Nested `updateMany`
-and `deleteMany` follow the same rule at any depth of `data`, `create` and
-`update`:
+`{ id: { notIn: [] } }`, `{ NOT: { id: { in: [] } } }`, and tautological
+relation filters such as `{ OR: [{ posts: { every: {} } }, { id: "u1" }] }`,
+`{ posts: { none: { OR: [] } } }`, `{ author: { is: {} } }`, or recursive
+`{ parent: { recurse: true, self: true, some: {} } }`. `{ deletedAt: null }`
+and `{ OR: [] }` (which matches zero rows, like `{ id: { in: [] } }`) are
+allowed. Nested `updateMany` and `deleteMany` follow the same rule at any depth
+of `data`, `create` and `update`:
 
 ```ts
 import { guards } from "viborm/guards";

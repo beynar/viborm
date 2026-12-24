@@ -209,6 +209,42 @@ describe("root calls", () => {
     await refusal(requireWhere, (db) =>
       db.post.deleteMany({ where: { author: { posts: { every: {} } } } })
     );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({
+        where: { OR: [{ author: { name: undefined } }, { id: "p1" }] },
+      })
+    );
+    await refusal(requireWhere, (db) =>
+      db.folder.deleteMany({ where: { parent: { recurse: true, every: {} } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.folder.deleteMany({
+        where: { children: { recurse: true, self: true, some: {} } },
+      })
+    );
+    await refusal(requireWhere, (db) =>
+      db.folder.deleteMany({
+        where: { parent: { recurse: true, self: true, some: {} } },
+      })
+    );
+    await refusal(requireWhere, (db) =>
+      db.user.deleteMany({ where: { posts: { none: { OR: [] } } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({ where: { author: { isNot: { OR: [] } } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({ where: { NOT: { author: { is: { OR: [] } } } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.user.deleteMany({ where: { NOT: { posts: { some: { OR: [] } } } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({ where: { id: { notIn: [] } } })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({ where: { NOT: { id: { in: [] } } } })
+    );
     await passes(requireWhere, (db) =>
       db.board.deleteMany({ where: { cover: { type: "post", is: {} } } })
     );

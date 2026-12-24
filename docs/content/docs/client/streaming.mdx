@@ -106,9 +106,12 @@ A stream that cannot work is refused by the call, before anything is sent, with 
 - an approximate vector search that needs its own index settings
 - a client whose extensions wrap the whole result with `around()`, which includes
   [`cache()`](/docs/extensions/cache): stream from the client without it
-- a client with [`guards({ requireTake: true })`](/docs/extensions/guards) when
-  the `findMany()` has no `take`: stream from the unguarded client instead
 - a driver without PostgreSQL transactions
+
+Extension `call()` moments still run during admission before any connection is
+taken, so a client with [`guards({ requireTake: true })`](/docs/extensions/guards)
+refuses an unbounded `findMany()` with a `QueryError`: stream from the unguarded
+client instead.
 
 An operation runs once. Awaiting one you streamed, or streaming it twice, is a
 `PendingOperationError`.
