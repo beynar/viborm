@@ -1,0 +1,196 @@
+---
+title: Guards
+description: Refuse unbounded reads and unconditional bulk writes, and report slow statements
+icon: shield-alert
+---
+
+`viborm/guards` holds two official extensions for production. `guards()`
+refuses a call that could read or write a whole table before it reaches the
+database. `slowQueries()` reports the statements that took long. Each is its
+own import: an application pays only for the one it uses.
+
+```ts
+import { guards, slowQueries } from "viborm/guards";
+import { client } from "./client";
+
+export const db = client
+  .$extends(
+    slowQueries({ over: 200, report: (event) => console.warn(event) })
+  )
+  .$extends(guards({ requireTake: true, maxTake: 500, requireWhere: true }));
+
+await db.user.findMany({ take: 50 });
+await db.user.findMany(); // QueryError: take is missing
+await db.post.deleteMany(); // QueryError: where states no condition
+```
+
+## `guards`: refuse a call without a bound
+
+| Guard | Refuses |
+|---|---|
+| `requireTake: true` | A `findMany` without `take`, and every to-many relation read without its own |
+| `maxTake: 500` | A `take` over 500 rows in either direction (`take: -1000` too), root or nested |
+| `requireWhere: true` | An `updateMany` or a `deleteMany` whose `where` states no condition, root or nested |
+
+A guard **refuses; it never clamps**. A `take` cut down in silence would answer
+a page the caller believes complete. The call fails with a `QueryError`
+before validation, and nothing is sent. The message names the call, the guard
+and the argument:
+
+```text
+guards: user.findMany refused by requireTake: include.posts.take is missing.
+```
+
+The error's `meta` carries the same facts: `model` and `operation` (the call's
+own), `reason` (the guard) and `field` (the path of the argument).
+
+The guards are independent. `maxTake` alone lets a read without `take`
+through: turn on `requireTake` to bound every list. `findFirst`, `findUnique`,
+`count`, `aggregate` and `groupBy` need no `take` at the root, but their
+relations do.
+
+### Relations
+
+A bound on the root alone bounds little: one user can have a million posts.
+`guards()` follows the schema through `select` and `include`, to-one and
+to-many, polymorphic relations included, and in what a write returns:
+
+```ts
+import { guards } from "viborm/guards";
+import { client } from "./client";
+
+const db = client.$extends(guards({ requireTake: true, maxTake: 500 }));
+
+await db.user.findFirst({ include: { posts: { take: 20 } } });
+await db.user.findFirst({ include: { posts: true } }); // refused: include.posts.take
+await db.post.findFirst({ include: { author: true } }); // one row: no take needed
+```
+
+- A `take` on a relation is per parent row: `take: 100` with
+  `posts: { take: 20 }` reads up to 2,000 posts.
+- A polymorphic collection needs a `take` for each variant it reads: those of
+  `only`, or all of them.
+- A recursive relation read takes no `take`. Its own budget stands for it:
+  `requireTake` asks for `recurse: { maxOccurrences: 200 }`, and `maxTake`
+  bounds that number.
+- `_count` and `_aggregate` read no list and are not refused.
+
+### Bulk writes
+
+`requireWhere` reads what the `where` says, not whether it is there. `{}`,
+`{ AND: [] }`, `{ OR: [{ id: undefined }] }` and `{ id: { equals: undefined } }`
+state no condition; `{ deletedAt: null }` states one. Nested `updateMany` and
+`deleteMany` follow the same rule at any depth of `data`, `create` and
+`update`:
+
+```ts
+import { guards } from "viborm/guards";
+import { client } from "./client";
+
+const db = client.$extends(guards({ requireWhere: true }));
+
+await db.user.update({
+  where: { id: "u1" },
+  data: { posts: { deleteMany: {} } }, // refused: data.posts.deleteMany
+});
+```
+
+- A filter that holds nothing is refused even where the engine would read it
+  as a condition: write `author: { isNot: null }`, not `author: {}`.
+- A `limit` is not a condition: `deleteMany({ limit: 10 })` is refused.
+- A `where` written to match every row (`{ id: { not: "" } }`) passes: that is
+  how to say every row on purpose.
+
+### Apply it last
+
+`guards()` reads the arguments as the extensions applied before it left them,
+so a `call` that fills in a `take` satisfies the guard only when it is applied
+first. The rows a rule keeps
+([soft delete](/docs/extensions/soft-delete),
+[permissions](/docs/extensions/permissions)) are not in the arguments:
+`deleteMany()` is refused whatever the rules around it.
+
+### Work that needs every row
+
+An export or a backfill reads a whole table on purpose. Keep the client
+without the guards beside the guarded one, and page through it:
+
+```ts
+import { client } from "./client";
+
+export async function* everyPost() {
+  let cursor: { id: string } | undefined;
+  while (true) {
+    const page = await client.post.findMany({
+      take: 1000,
+      orderBy: { id: "asc" },
+      ...(cursor && { cursor, skip: 1 }),
+    });
+    yield* page;
+    const last = page.at(-1);
+    if (last === undefined) return;
+    cursor = { id: last.id };
+  }
+}
+```
+
+`$extends()` changes nothing on the client it extends: both share one
+connection pool.
+
+### A safety rail, not a permission
+
+`guards()` catches mistakes. It decides nothing about who may read or write
+what, and its two limits are easy to state:
+
+- Raw SQL (`$queryRaw`, `$executeRaw` and the unsafe forms) is not read.
+- A bounded call may still read rows its caller must not see.
+
+Use [`permissions()`](/docs/extensions/permissions) for authorization.
+
+## `slowQueries`: report what took long
+
+`slowQueries()` times every statement sent to the database, a query's or a raw
+one's, and hands those that took `over` milliseconds or more to `report`:
+
+```ts
+import { slowQueries } from "viborm/guards";
+import { client } from "./client";
+
+const db = client.$extends(
+  slowQueries({
+    over: 200,
+    report: ({ durationMs, sql, model, operation }) =>
+      console.warn(`${durationMs} ms: ${model}.${operation}`, sql),
+    onError: (error) => console.error("slow query report failed", error),
+  })
+);
+```
+
+| On the event | Meaning |
+|---|---|
+| `durationMs` | Whole milliseconds from the send to the answer |
+| `sql` | The text sent. A native batch is one event, its texts joined by `"; "` |
+| `driver` | The driver's name |
+| `model`, `operation` | The call that sent it; a raw query's model is `"$raw"` |
+| `failed` | Whether the statement failed |
+
+- The event never carries parameters. A text you wrote with values inside
+  (`$queryRawUnsafe`) is reported as you wrote it.
+- **A reporter cannot fail a query, nor hold it.** What `report` throws, or
+  rejects with, goes to `onError`, and nowhere without one. The query does not
+  wait for the promise `report` returns: on Workers, hand it to
+  `ctx.waitUntil()`.
+- A `report` that writes through the client it watches is reported too when
+  that write is slow. Give it the client without the extension.
+- `over: 0` reports every statement.
+
+For traces, structured logs of every operation, or parameters, use
+[instrumentation](/docs/extensions/instrumentation).
+
+## Configuration
+
+Both are checked when they are called, before any client has them: an unknown
+key, a `maxTake` that is no positive integer, a `guards()` with no guard on, a
+negative `over` or a `report` that is no function is a
+`ClientInitializationError`. Each has a fixed name (`viborm.guards`,
+`viborm.slowQueries`), so a client applies each once.
