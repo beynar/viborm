@@ -45,6 +45,7 @@ import {
   type VectorSearchPlan,
   type VectorSearchTuning,
 } from "../../database-adapter";
+import { arrayLiteralText } from "../../shared/array-literal";
 import { createOnConflictBatchRefs } from "../../shared/batch-refs";
 import {
   type ExactIntegerArithmetic,
@@ -62,7 +63,6 @@ import {
   assembleSelectQuery,
 } from "../../shared/select-assembly";
 import {
-  bytesToHex,
   createAggregateFunctions,
   createCastExpression,
   createCommonExpressions,
@@ -91,7 +91,7 @@ import {
   JSON_PATH_ARRAY_INDEX,
   pipeConcat,
 } from "../../shared/standard-sql";
-import { arrayLiteralText } from "./array-literal";
+import { postgresTime } from "../../shared/wire-encode";
 import { tsvectorFulltext } from "./fulltext/tsvector";
 import type { PostgresFulltextEngine } from "./fulltext/types";
 
@@ -197,7 +197,7 @@ function arrayParameter(members: readonly Sql[]): ArrayParameter | undefined {
   const first = members[0];
   if (first === undefined) return;
   const type = first instanceof CastParameter ? first.type : undefined;
-  const elements: string[] = [];
+  const elements: unknown[] = [];
   for (const member of members) {
     const cast = member instanceof CastParameter ? member : undefined;
     const [head, tail, extra] = member.strings;
@@ -207,14 +207,14 @@ function arrayParameter(members: readonly Sql[]): ArrayParameter | undefined {
     )
       return;
     const value = member.values[0];
-    if (value instanceof Uint8Array) elements.push(`\\x${bytesToHex(value)}`);
-    else if (
+    if (
+      value instanceof Uint8Array ||
       typeof value === "string" ||
       typeof value === "number" ||
       typeof value === "bigint" ||
       typeof value === "boolean"
     )
-      elements.push(String(value));
+      elements.push(value);
     else return;
   }
   const text = arrayLiteralText(elements);
@@ -254,18 +254,6 @@ const storesInstant = ({ withTimezone, nativeType }: PeriodSource): boolean => {
     ? withTimezone
     : native.includes("timestamptz") || native.includes("with time zone");
 };
-
-/** The two characters PostgreSQL reads structurally inside a quoted member. */
-
-/**
- * PostgreSQL's own text spelling of one list, for a column whose element type
- * the driver cannot serialize.
- *
- * Every member is quoted, so a member that is empty, spells `NULL`, or holds a
- * brace, comma, quote or backslash is still exactly one member: those are the
- * only characters the server reads structurally, and quoting makes the reading
- * unambiguous without a per-member decision.
- */
 
 const NON_TEXT_STRING_TYPE =
   /^(?:inet|cidr|macaddr8?|uuid|xml|tsvector|tsquery|bit|varbit)(?:\(|$)/i;
@@ -309,7 +297,7 @@ const PG_LITERALS: DatabaseAdapter["literals"] = {
   ...createStandardLiterals(),
   dateTime: (iso: string): Sql => sql`${encodePostgresTemporal(iso)}`,
   time: (iso: string, nativeType?: NativeTypeDeclaration): Sql =>
-    sql`${isTimeWithZone(nativeType) ? `${iso}+00` : iso}`,
+    sql`${postgresTime(iso, isTimeWithZone(nativeType))}`,
   true: (): Sql => sql.raw`TRUE`,
   false: (): Sql => sql.raw`FALSE`,
   json: (v: unknown): Sql => sql`${JsonParameter.from(v)}`,
@@ -473,12 +461,13 @@ const PG_ARRAYS: DatabaseAdapter["arrays"] = {
     temporal?: "date" | "datetime" | "time",
     nativeType?: NativeTypeDeclaration
   ): Sql => {
-    if (temporal === "time") {
-      return isTimeWithZone(nativeType)
-        ? sql`${values.map((value) => (typeof value === "string" ? `${value}+00` : value))}`
-        : sql`${values}`;
-    }
-    return sql`${temporal ? values.map((value) => (typeof value === "string" ? encodePostgresTemporal(value) : value)) : values}`;
+    if (temporal === undefined) return sql`${values}`;
+    const zoned = temporal === "time" && isTimeWithZone(nativeType);
+    const spelled = (iso: string): string =>
+      temporal === "time"
+        ? postgresTime(iso, zoned)
+        : encodePostgresTemporal(iso);
+    return sql`${values.map((value) => (typeof value === "string" ? spelled(value) : value))}`;
   },
   enumValue: (values: unknown[]): Sql => sql`${arrayLiteralText(values)}`,
   ofRows: (query: Sql): Sql => sql`ARRAY(${query})`,

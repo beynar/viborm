@@ -3,6 +3,7 @@ import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
 import { UnsupportedOperationError } from "@errors";
 import { RecursiveOutputOverBudget } from "@query-engine/raptor3/shared/query";
 import { EngineSchema } from "@query-engine/raptor3/shared/schema";
+import { SqlOperationContext } from "@query-engine/raptor3/shared/sql-operation-context";
 import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
 import { s } from "@schema";
 import type { NormalizedRecurrence } from "@validation/relations/recurrence";
@@ -278,8 +279,16 @@ describe("recursive carrier boundary", () => {
     assert.deepEqual(prevent(selfLoop), []);
 
     const reject = treeDecoder({ depth: false, cycles: "reject" });
+    // The decoder names the cycle; the operation that ran it says so publicly.
+    const { failure } = SqlOperationContext.prototype;
     assert.throws(
-      () => reject(selfLoop),
+      () => {
+        try {
+          reject(selfLoop);
+        } catch (error) {
+          throw failure.call({} as SqlOperationContext, error);
+        }
+      },
       (error: unknown) =>
         error instanceof UnsupportedOperationError &&
         error.code === "V8003" &&

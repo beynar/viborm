@@ -1,31 +1,21 @@
 /**
- * The engine's decimal seam: every place Raptor 3 hands a value to the
- * central decimal codec, in one decimal-named module.
+ * The engine's decimal seam: every place Raptor 3 BINDS a value through the
+ * central decimal codec, in one decimal-named module. Results are read by the
+ * one decoder, through its own seam (`decimal-result.ts`).
  *
  * The codec owns what an exact decimal is. This module owns what the engine
  * adds when it asks: which codec entry a traversal takes (a bound literal, a
- * list member, a widened `_sum`, an internal or a public result), the
- * provider's representation with its one default, and the engine's sentence
- * for a value the codec refuses. The query owner reaches the codec only
- * through here, so the census that reads every decimal module in full reads
- * this one, and the owner's integer, date and JSON readers stay outside a
- * decimal region — the shape the retired engine kept with its
- * `decimal-result-decode` and `decimal-field` modules.
+ * list member, a `having` operand), the provider's list representation with
+ * its one default, and the engine's sentence for a value the codec refuses.
  */
 import type { DatabaseAdapter } from "@adapters/database-adapter";
 import type { ScalarState } from "@schema/scalars/common";
 import {
   canonicalizeDecimal,
   type DecimalDescriptor,
-  decodePhysicalDecimal,
-  decodePhysicalDecimalList,
-  decodePhysicalWidenedSum,
   encodePhysicalDecimalListMembers,
   logicalToCoefficient,
-  materializePhysicalDecimal,
-  materializePhysicalWidenedSum,
   sameDecimalDescriptor,
-  toDecimal,
 } from "@validation/primitives/decimal-codec";
 import { engineFault } from "./terms";
 
@@ -107,42 +97,4 @@ export function decimalSumOperand(
     canonical,
     coefficient: logicalToCoefficient(canonical, domain.scale),
   };
-}
-
-/**
- * One decimal result cell: a widened `_sum` keeps the field scale and drops
- * its precision; an internal read keeps the codec's form, a public one
- * materializes the Decimal. `undefined` is the codec's refusal.
- */
-export function decodeDecimalScalar(
-  value: unknown,
-  descriptor: DecimalDescriptor,
-  widened: boolean,
-  internal: boolean,
-  result: ResultContract
-): unknown {
-  const representation = result.decimalRepresentation ?? "text";
-  if (widened)
-    return internal
-      ? decodePhysicalWidenedSum(value, descriptor, representation)
-      : materializePhysicalWidenedSum(value, descriptor, representation);
-  return internal
-    ? decodePhysicalDecimal(value, descriptor, representation)
-    : materializePhysicalDecimal(value, descriptor, representation);
-}
-
-/** One decimal list result cell; `undefined` is the codec's refusal. */
-export function decodeDecimalList(
-  value: unknown,
-  descriptor: DecimalDescriptor,
-  internal: boolean,
-  result: ResultContract
-): unknown[] | undefined {
-  const members = decodePhysicalDecimalList(
-    value,
-    descriptor,
-    result.decimalListRepresentation ?? "text"
-  );
-  if (members === undefined) return undefined;
-  return internal ? members : members.map((member) => toDecimal(member));
 }

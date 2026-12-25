@@ -85,6 +85,15 @@ export function isArrayBuffer(value: unknown): value is ArrayBuffer {
   }
 }
 
+/** An object of this realm whose prototype is `Object.prototype` or null. */
+export function isPlainRecord(
+  value: unknown
+): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
 /** Whether `value`'s prototype is null or any realm's `Object.prototype`. */
 export function isPlainPrototype(value: object): boolean {
   let prototype: object | null;

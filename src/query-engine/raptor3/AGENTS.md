@@ -363,7 +363,7 @@ second evidence or field-gating contract. `prepareProjection` lowers a key as th
 `evidence` field (a document of booleans) and a gated field beside one `gate` member per distinct gate
 (`0viborm_gate:<n>`, never published); a projection the engine reads for
 itself is `internal` and carries neither, and an internal decode reads every
-member it asked for. The decoder (`#compileGatedDocument`) writes a gated
+member it asked for. The decoder (`shared/gated-decoder.ts`) writes a gated
 member only where its gate holds; where it does not, a member the caller
 named fails the operation with `ValidationError` at its path
 (`GatedFieldRefusal`, after the statement, OD-5) and any other is left out.
@@ -586,7 +586,7 @@ awaits configured outcome notifications and preserves their publication order.
 `Queries.fieldValue` is the single destination-aware operand owner for filters,
 cursors, identities and assignments, and `compileScalar` — reached only through
 the readers `compileReader` builds for `decodeQuery`/`decodeProjection` — is
-the single leaf decoder. Both reuse the existing validation codecs; neither may be duplicated
+the single leaf decoder (`shared/decoder.ts`). Both reuse the existing validation codecs; neither may be duplicated
 per verb or per storage.
 
 *Addendum (R2b, 2026-09-21).* A single value bound against a LIST field is one
@@ -1507,7 +1507,7 @@ tables, where its walk and readers hash the table (1,000-row pages of a
 SQLite it lost everywhere (1.1–1.4×), MySQL reorders its grouped facts, and
 it cost 0.9 kB gzip on the application bundle. Do not bring it back without
 a shape it wins.
-`Queries.decodeRecursiveCarrier` validates that carrier — every bounded edge
+`decodeRecursiveCarrier` (`shared/decoder.ts`) validates that carrier — every bounded edge
 reachable at its recorded level, every bounded hop below the cutoff carrying
 the parent's one set of children at the next level, every fact consumed, every
 node reached — and unfolds fresh public occurrences iteratively along one
@@ -1517,7 +1517,8 @@ through `recursiveRelationCodec`. Its carrier checks refuse through
 (`recursive depth`, `recursive edge endpoint`, …), so a carrier refused
 there reaches the caller as the operation's non-retryable
 `QueryError` V2006 (`QUERY_RESULT_INVALID`), as a malformed ordinary row does.
-The FK-cycle invariant refusal remains its own `QueryEngineError`. The output key
+The FK-cycle refusal is the decoder's `InvalidRelationResult`, which
+`SqlOperationContext.failure` publishes as its own `UnsupportedOperationError`. The output key
 `_distance` has one producer, the selected distance: schema validation refuses
 a member of that name (F010, as for `_count`), so neither `prepareProjection`
 nor `relationShape` checks for a scalar, relation or recursive slot competing
@@ -1821,11 +1822,25 @@ shape BUILDERS take. Rebuilding the list per row through `Object.entries` +
 `Object.fromEntries` carried 49 % of the D-28 cell's CPU and 2.5x the shipped
 engine's bytes per row (`docs/architecture/raptor3-evidence/g4/release/p1/note.md`).
 Do not put it back.
+**The decoder is a leaf.** `shared/decoder.ts` holds the shapes, their readers
+and nothing of the engine: it is driven by a shape, a `DecodeProfile` (how the
+dialect spells what it returns, once per `QueryViews`) and a `DecodeRuntime`,
+which `Queries` is, so an executor that carries a serialized shape and no
+schema reads rows through the same code. It imports codecs only: no `@errors`,
+schema, driver or adapter (`tests/contracts/engine/query/decoder.core.test.ts`
+lists every file it runs). So it raises plain errors (`InvalidScalarResult`,
+`InvalidRelationResult`, `RecursiveOutputOverBudget`), and
+`SqlOperationContext.failure` alone gives them their public class, code and
+meta: a caller that decodes outside `run` sees the plain ones. Whether a `_sum`
+travels in two parts is on its leaf (`splitSum`, `aggregateLeaf`); a view's
+stored shape leaves it out (`asData`, `view-body.ts`), or every pushed view's
+hash would move.
+
 **The decoder is compiled once per decoded batch, and lives no longer**
 (`docs/architecture/raptor3-compiled-decoder-report.md`). `decodeProjection` —
 the entry of every read, RETURNING answer, terminal window, reference
 projection, prepared array member and recursive read, below `decodeResult` —
-calls `Queries.compileReader` once over the prepared shape and maps the rows
+calls `compileReader` once over the prepared shape and maps the rows
 through the reader it returns. That ONE visitor takes every invariant decision
 of a placement before the first row: an object's member list and each member's
 carried/physical placement, a variant slot's arms, a collection's and a
@@ -1947,7 +1962,7 @@ before the one that matches (1.2 kB).
 
 **A list leaf's element descriptor has the same lifetime**
 (`docs/architecture/raptor3-compiled-list-decoder-report.md`). `compileReader`
-compiles a list leaf's container reader, `Queries.compileList`, beside the
+compiles a list leaf's container reader, `compileList`, beside the
 physical slot's provider continuation: the decimal whole-list codec or the one
 container, chosen once, and the member's non-null leaf (`list: undefined`,
 `nullable: false`), derived once per list placement of a decoded batch. It
@@ -2472,7 +2487,7 @@ paragraph above.** The TEXT-stored residual is repaired and is no longer a
 measured limit; the sentence "still NOT addressable from a capture … not a
 repair" is superseded. A capture of a TEXT-stored `dateTime` never produces a
 `Date` for the engine to re-spell: the row decoder already separates an
-INTERNAL read from a PUBLIC one — `shared/decimal.ts`'s `decodeDecimalScalar`
+INTERNAL read from a PUBLIC one — `shared/decimal-result.ts`'s `decimalReader`
 keeps the codec's physical form internally and materializes the `Decimal`
 publicly — and `Queries.decodeScalar`'s `datetime` arm now takes that same
 seam, because a TEXT column's PHYSICAL value IS the spelling

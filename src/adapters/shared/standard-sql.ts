@@ -38,6 +38,9 @@ type NumericSetOperations = Pick<
   "assign" | "increment" | "decrement"
 >;
 
+export { bytesToHex } from "./array-literal";
+export { stringifyJson } from "./wire-encode";
+
 type MutationCommands = Pick<
   DatabaseAdapter["mutations"],
   "update" | "updateFrom" | "delete"
@@ -46,16 +49,6 @@ type MutationCommands = Pick<
 export const createRawSql = (): DatabaseAdapter["raw"] => {
   return (sqlString: string): Sql => sql.raw(sqlString);
 };
-
-/**
- * JSON-serialize a value for dialects that store lists/JSON as JSON text
- * (MySQL, SQLite). BigInt has no JSON representation, so it serializes as a
- * string; the result parser converts it back via the scalar's bigint type.
- */
-export const stringifyJson = (value: unknown): string =>
-  JSON.stringify(value, (_key, v) =>
-    typeof v === "bigint" ? v.toString() : v
-  );
 
 export const JSON_PATH_ARRAY_INDEX = /^\d+$/;
 
@@ -272,9 +265,6 @@ export const createRelationFilters = (): DatabaseAdapter["filters"] => ({
 });
 
 export const identitySql = (expression: Sql): Sql => expression;
-
-export const bytesToHex = (value: Uint8Array): string =>
-  Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
 export const pipeConcat = (...parts: Sql[]): Sql =>
   parts.length === 0

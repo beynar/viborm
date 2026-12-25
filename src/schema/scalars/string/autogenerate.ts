@@ -20,9 +20,6 @@
 
 import {
   applyIdPrefix,
-  bytesToKsuid,
-  bytesToUlid,
-  bytesToUuid,
   KSUID_PAYLOAD_LENGTH,
   ksuidBytes,
   MAX_RANDOM_BYTES,
@@ -37,6 +34,12 @@ import {
   uuidV4Bytes,
   uuidV7Bytes,
 } from "@validation/primitives/id-formats";
+// Read from the core: every byte string below was built at its format's width.
+import {
+  bytesToKsuid,
+  bytesToUlid,
+  bytesToUuid,
+} from "@validation/primitives/id-formats-core";
 import { sha3_512 } from "@validation/primitives/sha3";
 
 const MILLISECONDS_PER_SECOND = 1000;

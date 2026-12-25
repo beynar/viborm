@@ -7,6 +7,7 @@
 // which endpoint owns the foreign key, does the pair exist — belong to the
 // full-schema relation resolver and are deliberately absent.
 
+import { isPlainRecord } from "@validation/value-guards";
 import { isValidSchemaIdentifier } from "../identifier";
 import { refuseBuilder } from "../scalars/common";
 import type {
@@ -37,13 +38,7 @@ export function refuseRelationInput(
  * record: a hostile prototype would otherwise smuggle inherited entries past
  * own-key enumeration into schema truth.
  */
-export function isPlainRecord(
-  value: unknown
-): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
+export { isPlainRecord } from "@validation/value-guards";
 
 /**
  * Own ENUMERABLE string keys — the declaration surface of a record. Symbol keys

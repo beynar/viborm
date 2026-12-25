@@ -220,6 +220,23 @@ describe("a view's body", () => {
     ]);
   });
 
+  test("leaves how a sum travels out of the shape, whose hash is stored", () => {
+    const summed = s
+      .view(() => author, {
+        select: {
+          id: true,
+          _aggregate: { posts: { _sum: { views: true } } },
+        },
+      })
+      .map("summed_authors");
+    const { shape } = viewBody(
+      { schema: { author, post, summed }, ...writer("sqlite") },
+      summed
+    );
+    expect(JSON.stringify(shape)).toContain('"widened":true');
+    expect(JSON.stringify(shape)).not.toContain("splitSum");
+  });
+
   test("refuses each root clause a view cannot hold, naming the view", () => {
     expect(refused({ cursor: { id: 1 }, take: 2 })).toThrow(
       "View 'bad' cannot page from cursor: not a row set."

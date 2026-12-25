@@ -3,7 +3,6 @@ import { sqliteDateTimePhysicalForm } from "@schema/scalars/datetime/physical";
 import type { NativeTypeDeclaration } from "@schema/scalars/native-types";
 import { idStorageOf } from "@schema/scalars/string/id-domain";
 import { Sql, sql } from "@sql";
-import { encodePhysicalDateTime } from "@validation/primitives/datetime-physical-codec";
 import {
   type DecimalDescriptor,
   encodePhysicalDecimal,
@@ -72,6 +71,11 @@ import {
   pipeConcat,
   stringifyJson,
 } from "../../shared/standard-sql";
+import {
+  INT64_REFUSAL,
+  isInt64,
+  sqliteDateTime,
+} from "../../shared/wire-encode";
 import { SQLITE_ABORT } from "./storage/datetime";
 import {
   defaultSqliteFts5IndexName,
@@ -377,6 +381,11 @@ export interface SQLiteAdapterOptions {
   readonly castBigIntLiterals?: boolean;
 }
 
+const sqliteInt64 = (value: bigint): bigint => {
+  if (!isInt64(value)) throw new UnsupportedOperationError(INT64_REFUSAL);
+  return value;
+};
+
 /**
  * The dialect's stateless SQL builders, built once per module. Each adapter
  * takes its own shallow copy of every group, so a driver that overrides one
@@ -385,12 +394,7 @@ export interface SQLiteAdapterOptions {
  */
 const SQLITE_CAST_BIGINT_VALUE = (value: unknown): Sql => {
   if (typeof value === "bigint") {
-    const digits = String(value);
-    if (sqliteIntegerPrecision(digits) === undefined)
-      throw new UnsupportedOperationError(
-        "SQLite bigint values must fit signed 64-bit integers."
-      );
-    return new Sql(COEFFICIENT, [digits]);
+    return new Sql(COEFFICIENT, [String(sqliteInt64(value))]);
   }
   return sql`${value}`;
 };
@@ -398,16 +402,8 @@ const SQLITE_CAST_BIGINT_VALUE = (value: unknown): Sql => {
 const SQLITE_LITERALS = {
   ...createStandardLiterals(),
 
-  value: (value: unknown): Sql => {
-    if (
-      typeof value === "bigint" &&
-      sqliteIntegerPrecision(String(value)) === undefined
-    )
-      throw new UnsupportedOperationError(
-        "SQLite bigint values must fit signed 64-bit integers."
-      );
-    return sql`${value}`;
-  },
+  value: (value: unknown): Sql =>
+    sql`${typeof value === "bigint" ? sqliteInt64(value) : value}`,
 
   // SQLite uses 1/0 for booleans
   true: (): Sql => sql.raw("1"),
@@ -430,7 +426,7 @@ const SQLITE_LITERALS = {
     nativeType?: NativeTypeDeclaration,
     member?: boolean
   ): Sql =>
-    sql`${member ? iso : encodePhysicalDateTime(iso, sqliteDateTimePhysicalForm(nativeType))}`,
+    sql`${sqliteDateTime(iso, sqliteDateTimePhysicalForm(nativeType), member)}`,
 
   // SQLite has no exact decimal type, so a decimal column stores the UNSCALED
   // INTEGER COEFFICIENT and an operand becomes that same coefficient. Integer

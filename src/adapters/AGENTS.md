@@ -115,6 +115,10 @@ decoder and schema introspection.
 
 The other half holds too: the query engine states no SQL word. `tests/contracts/adapters/engine-sql-words.core.test.ts` reads every template, raw string and `sql.join` separator of `src/query-engine` from the AST and refuses a keyword. Punctuation and operands such as `*`, `1` or `1 = 1` are not words and stay out of its scope; see `docs/architecture/query-backend-frontier.md`.
 
+The parameter itself, apart from its SQL, is `src/adapters/shared/wire-encode.ts`:
+the rules an adapter spells in several places, and the encoder of an executor
+that carries no adapter. It imports codecs only.
+
 ### Rule 4: Test Across All Databases
 A change that works in PostgreSQL might break MySQL or SQLite. Always run the full test suite.
 

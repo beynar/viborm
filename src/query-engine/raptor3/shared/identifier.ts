@@ -23,21 +23,15 @@ import { idDomainOf } from "@schema/validation/id-domains";
 import type { ResolvedRelationIndex } from "@schema/validation/relation-resolution";
 import type { Sql } from "@sql";
 import {
-  decodePhysicalId,
   describeIdDomain,
   encodePhysicalId,
-  type IdDomain,
-  type IdRepresentation,
+  type IdentifierColumn,
   sameIdDomain,
 } from "@validation/primitives/id-codec";
 import type { PhysicalField } from "./storage";
 import { scalarsOf } from "./terms";
 
-/** One identifier column: what it admits, and what it physically holds. */
-export interface IdentifierColumn {
-  readonly domain: IdDomain;
-  readonly representation: IdRepresentation;
-}
+export type { IdentifierColumn } from "@validation/primitives/id-codec";
 
 /**
  * The domain and representation of one stored column, or `undefined` when it
@@ -105,14 +99,6 @@ export function encodeIdentifier(
     column.domain,
     column.representation
   )!;
-}
-
-/** The public string one physical identifier value stands for, or `undefined`. */
-export function decodeIdentifier(
-  column: IdentifierColumn,
-  value: unknown
-): string | undefined {
-  return decodePhysicalId(value, column.domain, column.representation);
 }
 
 /**

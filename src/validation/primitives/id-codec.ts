@@ -44,7 +44,7 @@ import {
   UUID_TEXT,
   ulidToBytes,
   uuidToBytes,
-} from "./id-formats";
+} from "./id-formats-core";
 
 // =============================================================================
 // THE DOMAIN
@@ -279,6 +279,12 @@ export function canonicalizeId(
  * `"bytes"` are not identity paths for a prefixed field.
  */
 export type IdRepresentation = "text" | "uuid" | "bytes";
+
+/** One identifier column: what it admits, and what it physically holds. */
+export interface IdentifierColumn {
+  readonly domain: IdDomain;
+  readonly representation: IdRepresentation;
+}
 
 export function idByteLength(format: IdFormat): number | undefined {
   return format === "ksuid"

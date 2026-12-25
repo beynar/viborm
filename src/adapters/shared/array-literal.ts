@@ -1,3 +1,25 @@
+export const bytesToHex = (value: Uint8Array): string =>
+  Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+const ARRAY_LITERAL_ESCAPES = /(["\\])/g;
+
+/**
+ * The physical text of a PostgreSQL array; the destination supplies its type.
+ *
+ * Every member is quoted, so one that is empty, spells `NULL`, or holds a
+ * brace, comma, quote or backslash is still exactly one member: those are the
+ * only characters the server reads structurally. Bytes are spelled as `bytea`
+ * reads them.
+ */
+export function arrayLiteralText(values: readonly unknown[]): string {
+  const members = values.map((value) => {
+    const text =
+      value instanceof Uint8Array ? `\\x${bytesToHex(value)}` : String(value);
+    return `"${text.replace(ARRAY_LITERAL_ESCAPES, "\\$1")}"`;
+  });
+  return `{${members.join(",")}}`;
+}
+
 /** Read the one-dimensional `{a,b,"c"}` text spelling emitted for scalar arrays. */
 export function readArrayLiteralText(
   text: string

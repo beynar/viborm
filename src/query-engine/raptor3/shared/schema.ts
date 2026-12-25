@@ -22,14 +22,10 @@ import type { GroupByMember } from "@validation/model/args/time-step";
 import type { NormalizedRecurrence } from "@validation/relations/recurrence";
 import type { VibSchema } from "@validation/types";
 import { isRecord } from "@validation/value-guards";
+import type { DecodeProfile, Leaf, Shape } from "./decoder";
 import { InsertValue, Stored } from "./insert-value";
 import { parseValidated } from "./parse-boundary";
-import type {
-  Leaf,
-  PreparedProjection,
-  PreparedProjectionField,
-  Shape,
-} from "./query";
+import type { PreparedProjection, PreparedProjectionField } from "./query";
 import {
   buildMembershipView,
   buildPhysicalFieldView,
@@ -167,6 +163,8 @@ export function memo<K, V>(
  * runtime import of this file and this file keeps none of it.
  */
 export type QueryViews = {
+  /** How the dialect spells what it returns, as the decoder reads it. */
+  readonly profile: DecodeProfile;
   readonly leaves: WeakMap<AnyModel, Map<string, Leaf>>;
   readonly defaultProjections: WeakMap<AnyModel, PreparedProjection>;
   /**
@@ -190,7 +188,16 @@ export type DefaultRelation = {
   readonly shape: Shape;
 };
 
-const createQueryViews = (): QueryViews => ({
+const createQueryViews = ({
+  capabilities,
+  result,
+}: EngineFacts): QueryViews => ({
+  profile: {
+    arrayDocs: capabilities.carriesDocumentsAsArrays,
+    dec: result.decimalRepresentation,
+    decList: result.decimalListRepresentation,
+    arrayText: result.enumListRepresentation === "arrayText",
+  },
   leaves: new WeakMap(),
   defaultProjections: new WeakMap(),
   defaultRelations: new WeakMap(),
@@ -480,7 +487,9 @@ export class EngineSchema {
    */
   readonly #queryViewsByAdapter = new WeakMap<EngineFacts, QueryViews>();
   qViews(adapter: EngineFacts): QueryViews {
-    return memo(this.#queryViewsByAdapter, adapter, createQueryViews);
+    return memo(this.#queryViewsByAdapter, adapter, () =>
+      createQueryViews(adapter)
+    );
   }
   storedFields(model: AnyModel): readonly string[] {
     return memo(this.#storedFieldLists, model, () =>

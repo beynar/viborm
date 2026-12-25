@@ -4333,9 +4333,9 @@ export class SqlQueries extends Queries {
               field,
               split
                 ? this.#jArr(
-                    split
-                      .sql(this.#preparedColumn(scalar!, alias))
-                      .parts.map((part) => this.#carriedValue(leaf, part))
+                    split(this.#preparedColumn(scalar!, alias)).parts.map(
+                      (part) => this.#carriedValue(leaf, part)
+                    )
                   )
                 : this.#carriedValue(
                     leaf,
@@ -4348,9 +4348,9 @@ export class SqlQueries extends Queries {
     });
   }
   #splitSumSql(scalar: PreparedScalar, column: Sql): SplitSumSql | undefined {
-    return this.spSum(
-      this.aggregateLeaf(scalar.model, "_sum", scalar.field)
-    )?.sql(column);
+    return this.spSum(this.aggregateLeaf(scalar.model, "_sum", scalar.field))?.(
+      column
+    );
   }
   #aggregateExpression(
     aggregate: Aggregate,

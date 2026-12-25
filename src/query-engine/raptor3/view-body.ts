@@ -339,10 +339,16 @@ function refuseAuto(
 
 /**
  * Leaves as JSON data: a scalar object is the leaf's declaring scalar, which
- * the leaf's other members already state; a set of enum values is listed.
+ * the leaf's other members already state; a set of enum values is listed. How
+ * a sum is carried is left out: `widened` states it on one dialect, and the
+ * hash of every view already pushed was taken without it.
  */
 function asData(this: unknown, key: string, value: unknown): unknown {
-  if (key === "scalar" && isRecord(this) && this.kind === "scalar")
+  if (
+    (key === "scalar" || key === "splitSum") &&
+    isRecord(this) &&
+    this.kind === "scalar"
+  )
     return undefined;
   return value instanceof Set ? [...value] : value;
 }
