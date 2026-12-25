@@ -5,7 +5,8 @@ import type {
   VibSchema,
 } from "../types";
 import { isString } from "../value-guards";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema } from "./helpers";
+import { ok } from "./result";
 
 // =============================================================================
 // Enum Schema

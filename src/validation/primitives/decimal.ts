@@ -14,7 +14,8 @@ import {
   type Decimal,
   domainRefusal,
 } from "./decimal-value";
-import { buildSchema, fail, frozenFail, ok, runValidate } from "./helpers";
+import { buildSchema, fail, runValidate } from "./helpers";
+import { frozenFail, ok } from "./result";
 
 // =============================================================================
 // Decimal Schema

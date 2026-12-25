@@ -4,7 +4,8 @@ import type {
   ScalarOptions,
   VibSchema,
 } from "../types";
-import { buildSchema, ok } from "./helpers";
+import { buildSchema } from "./helpers";
+import { ok } from "./result";
 
 // =============================================================================
 // Literal Schema

@@ -117,7 +117,10 @@ The other half holds too: the query engine states no SQL word. `tests/contracts/
 
 The parameter itself, apart from its SQL, is `src/adapters/shared/wire-encode.ts`:
 the rules an adapter spells in several places, and the encoder of an executor
-that carries no adapter. It imports codecs only.
+that carries no adapter. It imports codecs only. What a provider's client is
+asked to leave as text (PostgreSQL temporals, MySQL's exact numbers) is
+`src/adapters/shared/wire-text.ts`, read by the drivers and by the program
+runner's `send` helpers.
 
 ### Rule 4: Test Across All Databases
 A change that works in PostgreSQL might break MySQL or SQLite. Always run the full test suite.

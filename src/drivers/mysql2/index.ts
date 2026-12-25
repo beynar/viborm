@@ -7,6 +7,7 @@
 import { Buffer } from "node:buffer";
 import type { DatabaseAdapter } from "@adapters/database-adapter";
 import { MySQLAdapter } from "@adapters/databases/mysql/mysql-adapter";
+import { mysqlTextCast } from "@adapters/shared/wire-text";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -349,12 +350,7 @@ export class MySQL2Driver extends Driver<Pool, PoolConnection> {
       values: convertValuesForMySQL(params),
       // Per-statement decoding also covers borrowed pools without mutating
       // their connection options. Text protocol avoids a statement per IN size.
-      typeCast: (field, next) =>
-        ["DATE", "DATETIME", "TIMESTAMP", "LONGLONG", "NEWDECIMAL"].includes(
-          field.type
-        )
-          ? field.string()
-          : next(),
+      typeCast: mysqlTextCast,
     });
     return toQueryResult<T>(result, fields, operation);
   }

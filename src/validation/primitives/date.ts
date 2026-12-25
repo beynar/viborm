@@ -5,7 +5,8 @@ import type {
   VibSchema,
 } from "../types";
 import { isDate } from "../value-guards";
-import { buildSchema, frozenFail, ok } from "./helpers";
+import { buildSchema } from "./helpers";
+import { frozenFail, ok } from "./result";
 
 // =============================================================================
 // Date Schema (JavaScript Date objects)

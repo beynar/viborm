@@ -20,6 +20,7 @@ import {
   type DecimalDescriptor,
   encodePhysicalDecimal,
 } from "@validation/primitives/decimal-codec";
+import { domainRefusal } from "@validation/primitives/decimal-value";
 import {
   encodePhysicalId,
   type IdentifierColumn,
@@ -135,4 +136,26 @@ export function encodeWireList(
   return spec.id || ["enum", "decimal", "blob"].includes(spec.type)
     ? arrayLiteralText(members)
     : members;
+}
+
+/** The members of a list, each encoded as a column's own value and not a stored list's. */
+export function encodeWireMembers(
+  values: readonly unknown[],
+  spec: WireScalarSpec,
+  dialect: WireDialect
+): unknown[] {
+  const item: WireScalarSpec = { ...spec, list: false };
+  return values.map((value) => encodeWireScalar(value, item, dialect));
+}
+
+/** The canonical text of an exact decimal in `descriptor`'s domain, or `undefined`. */
+export function admitWireDecimal(
+  value: unknown,
+  { precision, scale }: DecimalDescriptor
+): string | undefined {
+  const canonical = canonicalizeDecimal(value);
+  return canonical !== undefined &&
+    domainRefusal(canonical, precision, scale) === undefined
+    ? canonical
+    : undefined;
 }

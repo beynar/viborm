@@ -14,7 +14,7 @@ import type { Scalar, ScalarState } from "@schema/scalars";
 import { sqliteDateTimePhysicalForm } from "@schema/scalars/datetime/physical";
 import { encodePhysicalDateTime } from "@validation/primitives/datetime-physical-codec";
 import { sameDecimalDescriptor } from "@validation/primitives/decimal-codec";
-import { validateIsoTime } from "@validation/primitives/iso";
+import { validateIsoTime } from "@validation/primitives/iso-core";
 import {
   SQLITE_ABORT,
   sqliteDateTimeCopyExpression,

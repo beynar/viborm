@@ -1,8 +1,9 @@
-import { frozenFail, wrapObjectSchema } from "@validation/primitives/helpers";
+import { wrapObjectSchema } from "@validation/primitives/helpers";
 import type {
   ObjectOptions,
   ObjectSchema,
 } from "@validation/primitives/object";
+import { frozenFail } from "@validation/primitives/result";
 import { isRecord } from "@validation/value-guards";
 
 const SELECT_INCLUDE_EXCLUSIVITY_ERROR = /* @__PURE__ */ frozenFail(

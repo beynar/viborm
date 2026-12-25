@@ -8,7 +8,9 @@ import { PostgresAdapter } from "@adapters/databases/postgres/postgres-adapter";
 import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
 import { readArrayLiteralText } from "@adapters/shared/array-literal";
 import {
+  admitWireDecimal,
   encodeWireList,
+  encodeWireMembers,
   encodeWireScalar,
   type WireDialect,
   type WireScalarSpec,
@@ -192,4 +194,26 @@ describe("encodeWireList", () => {
     expect(encodeWireScalar([1], spec, "sqlite")).toBe("[1]");
     expect(encodeWireScalar(null, spec, "sqlite")).toBeNull();
   });
+});
+
+test("a member bound by itself is a column's value, not a stored list's", () => {
+  const held = (values: unknown[], spec: WireScalarSpec) =>
+    DIALECTS.map((dialect) => encodeWireMembers(values, spec, dialect));
+  const booleans = [true, false];
+  expect(held(booleans, { type: "boolean", list: true })).toEqual([
+    booleans,
+    booleans,
+    [1, 0],
+  ]);
+  expect(held(["1.5"], { type: "decimal", decimal: money })).toEqual([
+    ["1.5"],
+    ["1.5"],
+    ["150"],
+  ]);
+});
+
+test("a decimal is admitted in its canonical text where its column holds it", () => {
+  expect(admitWireDecimal("1.50", money)).toBe("1.5");
+  expect(admitWireDecimal("1.505", money)).toBeUndefined();
+  expect(admitWireDecimal(1.5, money)).toBeUndefined();
 });

@@ -13,11 +13,11 @@ import { withoutFilterDepthBound } from "./filter-depth";
 import {
   createSchema,
   fail,
-  ok,
   patchValidate,
   validateSchema,
   withWrapped,
 } from "./helpers";
+import { ok } from "./result";
 
 /**
  * What a filter word stands for: `nodes`, kept as they are, and the filter

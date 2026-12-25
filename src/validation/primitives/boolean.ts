@@ -5,7 +5,8 @@ import type {
   VibSchema,
 } from "../types";
 import { isBoolean } from "../value-guards";
-import { buildSchema, frozenFail, ok } from "./helpers";
+import { buildSchema } from "./helpers";
+import { frozenFail, ok } from "./result";
 
 // =============================================================================
 // Boolean Schema

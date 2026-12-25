@@ -7,15 +7,10 @@ import {
   type GeoPoint,
   type GeoPolygon,
 } from "./geo-values";
-import {
-  createSchema,
-  fail,
-  ok,
-  validateArray,
-  validateSchema,
-} from "./helpers";
+import { createSchema, fail, validateArray, validateSchema } from "./helpers";
 import { object } from "./object";
 import { optional } from "./optional";
+import { ok } from "./result";
 
 export type { GeoArea, GeoBounds, GeoPolygon } from "./geo-values";
 

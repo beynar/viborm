@@ -1,0 +1,324 @@
+/**
+ * The `send` helpers: what each asks of its client and how it groups several
+ * statements. better-sqlite3 is the real one; the others are run against their
+ * databases in `tests/providers`.
+ */
+import { EventEmitter } from "node:events";
+import {
+  d1Send,
+  mysqlSend,
+  neonHttpSend,
+  pgSend,
+  run,
+  type SendQuery,
+  sqliteSend,
+} from "@src/program/run-entry";
+import Database from "better-sqlite3";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { leaf, plan } from "./plans";
+
+const read: SendQuery = { sql: "SELECT 1", params: [] };
+const write: SendQuery = { sql: "UPDATE t", params: [1] };
+
+describe("better-sqlite3", () => {
+  let db: Database.Database;
+  beforeEach(() => {
+    db = new Database(":memory:");
+    db.exec(
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, big INTEGER, body BLOB, at TEXT) STRICT"
+    );
+  });
+  afterEach(() => {
+    db.close();
+  });
+  const insert = (id: number): SendQuery => ({
+    sql: "INSERT INTO t (id) VALUES (?)",
+    params: [id],
+  });
+
+  test("runs a sqlite plan with positional parameters", async () => {
+    db.prepare("INSERT INTO t VALUES (1, ?, ?, ?)").run(
+      2n ** 60n,
+      Buffer.from([1, 2]),
+      "2024-01-02T03:04:05.000Z"
+    );
+    const found = plan({
+      dialect: "sqlite",
+      target: "sqlite",
+      inputs: [
+        { name: "id", kind: "int" },
+        { name: "body", kind: "blob" },
+      ],
+      binds: [
+        { k: "in", i: 0 },
+        { k: "in", i: 1 },
+      ],
+      statements: [
+        {
+          parts: [
+            "SELECT * FROM t WHERE id >= ",
+            { p: 0 },
+            " AND id <= ",
+            { p: 0 },
+            " AND body = ",
+            { p: 1 },
+          ],
+        },
+      ],
+      answer: {
+        step: 0,
+        as: "first",
+        shape: {
+          kind: "object",
+          fields: {
+            id: leaf("int"),
+            big: leaf("bigint"),
+            body: leaf("blob"),
+            at: leaf("datetime"),
+          },
+        },
+      },
+    });
+    const inputs = { id: 1, body: Uint8Array.of(1, 2) };
+    expect(await run(sqliteSend(db), found, inputs)).toEqual({
+      id: 1,
+      big: 2n ** 60n,
+      body: Uint8Array.of(1, 2),
+      at: new Date("2024-01-02T03:04:05.000Z"),
+    });
+  });
+
+  test("makes several statements one transaction", async () => {
+    const send = sqliteSend(db);
+    const count = { sql: "SELECT count(*) AS n FROM t", params: [] };
+    expect(await send([insert(1), count])).toEqual([
+      { rows: [], rowCount: 1 },
+      { rows: [{ n: 1n }] },
+    ]);
+    await expect(send([insert(2), insert(1)])).rejects.toThrow("UNIQUE");
+    expect(await send([count])).toEqual([{ rows: [{ n: 1n }] }]);
+  });
+});
+
+test("D1 answers one statement alone and several as one batch", async () => {
+  const calls: unknown[] = [];
+  const statement = (sql: string, params: unknown[] = []) => ({
+    sql,
+    params,
+    bind: (...bound: unknown[]) => statement(sql, bound),
+    all: async () => {
+      calls.push([sql, params]);
+      return { results: [{ n: 1 }], meta: { changes: 0 } };
+    },
+  });
+  type Statement = ReturnType<typeof statement>;
+  const send = d1Send({
+    prepare: (sql) => statement(sql),
+    batch: async (statements) => {
+      calls.push(
+        (statements as Statement[]).map(({ sql, params }) => [sql, params])
+      );
+      return [{ results: [{ n: 2 }] }, { meta: { changes: 3 } }];
+    },
+  });
+  expect(await send([read])).toEqual([{ rows: [{ n: 1 }], rowCount: 0 }]);
+  expect(await send([read, write])).toEqual([
+    { rows: [{ n: 2 }], rowCount: undefined },
+    { rows: [], rowCount: 3 },
+  ]);
+  expect(calls).toEqual([
+    ["SELECT 1", []],
+    [
+      ["SELECT 1", []],
+      ["UPDATE t", [1]],
+    ],
+  ]);
+});
+
+/** A connection that records its statements and fails those named. */
+function connection(failing: readonly string[] = []) {
+  const log: string[] = [];
+  return {
+    log,
+    async query(query: string | { text?: string; sql?: string }) {
+      const text =
+        typeof query === "string" ? query : (query.text ?? query.sql)!;
+      log.push(text);
+      if (failing.includes(text)) throw new Error(`${text} failed`);
+      return { rows: [], rowCount: null };
+    },
+  };
+}
+
+describe("a lent connection", () => {
+  const pg = (failing?: string[]) => {
+    const { log, query } = connection(failing);
+    const events = new EventEmitter();
+    const lent = {
+      query: (asked: string | { text: string }) => {
+        // What a dropped connection does beside failing its query: with no
+        // listener, the emitter throws.
+        events.emit("error", new Error("dropped"));
+        return query(asked);
+      },
+      getTypeParser: () => String,
+      on: events.on.bind(events),
+      off: events.off.bind(events),
+      release: (destroy: boolean) => {
+        const heard = events.listenerCount("error") > 0;
+        log.push(heard ? "release while heard" : `release ${destroy}`);
+      },
+    };
+    return { log, send: pgSend({ connect: async () => lent }) };
+  };
+  const mysql = (failing?: string[]) => {
+    const { log, query } = connection(failing);
+    const lent = {
+      query: async (asked: string | { sql: string }) => {
+        await query(asked);
+        return [{ affectedRows: 0 }] as [unknown];
+      },
+      release: () => log.push("release false"),
+      destroy: () => log.push("release true"),
+    };
+    return { log, send: mysqlSend({ getConnection: async () => lent }) };
+  };
+
+  test.each([
+    ["pg", pg],
+    ["mysql2", mysql],
+  ] as const)("of %s is given back, or destroyed when its rollback fails", async (_, lend) => {
+    const alone = lend();
+    await alone.send([read]);
+    expect(alone.log).toEqual(["SELECT 1", "release false"]);
+
+    const both = lend();
+    await both.send([read, write]);
+    expect(both.log).toEqual([
+      "BEGIN",
+      "SELECT 1",
+      "UPDATE t",
+      "COMMIT",
+      "release false",
+    ]);
+
+    const refused = lend(["UPDATE t"]);
+    await expect(refused.send([read, write])).rejects.toThrow(
+      "UPDATE t failed"
+    );
+    expect(refused.log.slice(-2)).toEqual(["ROLLBACK", "release false"]);
+
+    const lost = lend(["UPDATE t", "ROLLBACK"]);
+    await expect(lost.send([read, write])).rejects.toThrow("UPDATE t failed");
+    expect(lost.log.at(-1)).toBe("release true");
+  });
+});
+
+describe("a client that is its own connection", () => {
+  test("of pg is asked for text instants, and is not given back", async () => {
+    const asked: unknown[] = [];
+    const send = pgSend({
+      getTypeParser: () => Number,
+      query: async (query) => {
+        if (typeof query === "string") asked.push(query);
+        else
+          asked.push([
+            query.text,
+            query.values,
+            query.types.getTypeParser(1184)("5"),
+            query.types.getTypeParser(20)("5"),
+          ]);
+        return { rows: [{ n: 1 }], rowCount: 1 };
+      },
+    });
+    const answered = { rows: [{ n: 1 }], rowCount: 1 };
+    expect(await send([read, write])).toEqual([answered, answered]);
+    expect(asked).toEqual([
+      "BEGIN",
+      ["SELECT 1", [], "5", 5],
+      ["UPDATE t", [1], "5", 5],
+      "COMMIT",
+    ]);
+  });
+
+  test("of PGlite runs several statements in its own transaction", async () => {
+    const asked: unknown[] = [];
+    const on =
+      (where: string) =>
+      async (
+        sql: string,
+        _params: unknown[],
+        { parsers }: { parsers: Record<number, (text: string) => string> }
+      ) => {
+        asked.push([where, sql, parsers[1114]!("x")]);
+        return { rows: [{ n: 1 }], affectedRows: 0 };
+      };
+    const send = pgSend({
+      query: on("alone"),
+      transaction: (body) => body({ query: on("together") }),
+    });
+    const answered = { rows: [{ n: 1 }], rowCount: 0 };
+    expect(await send([read])).toEqual([answered]);
+    expect(await send([read, write])).toEqual([answered, answered]);
+    expect(asked).toEqual([
+      ["alone", "SELECT 1", "x"],
+      ["together", "SELECT 1", "x"],
+      ["together", "UPDATE t", "x"],
+    ]);
+  });
+
+  test("of mysql2 is sent bytes as a Buffer and answers rows or a count", async () => {
+    const values: unknown[] = [];
+    const answers: unknown[] = [[{ n: 1 }], { affectedRows: 2 }];
+    const send = mysqlSend({
+      query: async (query: string | { values: unknown[] }) => {
+        if (typeof query === "string") return [undefined] as [unknown];
+        values.push(query.values);
+        return [answers.shift()] as [unknown];
+      },
+    });
+    const bytes = { sql: "SELECT ?", params: [Uint8Array.of(1), "a"] };
+    expect(await send([bytes, write])).toEqual([
+      { rows: [{ n: 1 }] },
+      { rows: [], rowCount: 2 },
+    ]);
+    expect(values).toEqual([[Buffer.from([1]), "a"], [1]]);
+  });
+});
+
+test("Neon answers one statement alone and several as one transaction", async () => {
+  const asked: unknown[] = [];
+  const types = { getTypeParser: () => (text: string) => `parsed ${text}` };
+  const send = neonHttpSend(
+    {
+      query: (sql, params, options) => {
+        const parse = (oid: number, format?: string) =>
+          options.types.getTypeParser(oid, format)("x");
+        asked.push([
+          sql,
+          params,
+          parse(1114),
+          parse(23),
+          parse(1114, "binary"),
+        ]);
+        return Promise.resolve({ rows: [{ n: 1 }], rowCount: 1 });
+      },
+      transaction: async (queries) => {
+        asked.push(queries.length);
+        return [
+          { rows: [], rowCount: null },
+          { rows: [], rowCount: 2 },
+        ];
+      },
+    },
+    types
+  );
+  expect(await send([read])).toEqual([{ rows: [{ n: 1 }], rowCount: 1 }]);
+  // The instant stays text; every other value is the client's to parse.
+  expect(asked).toEqual([["SELECT 1", [], "x", "parsed x", "parsed x"]]);
+  expect(await send([read, write])).toEqual([
+    { rows: [], rowCount: undefined },
+    { rows: [], rowCount: 2 },
+  ]);
+  expect(asked.at(-1)).toBe(2);
+});

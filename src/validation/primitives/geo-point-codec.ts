@@ -5,7 +5,8 @@ import {
   coordinateProblem,
 } from "./geo-point-core";
 import type { GeoPoint } from "./geo-values";
-import { collectingAllIssues, createSchema, fail, ok } from "./helpers";
+import { collectingAllIssues, createSchema, fail } from "./helpers";
+import { ok } from "./result";
 
 export type { GeoPoint } from "./geo-values";
 

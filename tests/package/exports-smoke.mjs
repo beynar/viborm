@@ -124,6 +124,7 @@ assertWorkerSafeBuiltGraph([
   "./on",
   "./ordering",
   "./better-auth",
+  "./program/run",
 ]);
 
 function requireRuntimeFunction(exportName, member) {

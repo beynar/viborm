@@ -711,6 +711,7 @@ Client uses types:     orm.user.findMany({ where: { name: ... }})  // Fully type
 | Add tracing span/attribute | [instrumentation/](src/instrumentation/AGENTS.md) | Update `spans.ts`, `presentation.ts`; core only publishes neutral facts |
 | Add logging level | [instrumentation/](src/instrumentation/AGENTS.md) | Update `types.ts`, `logger.ts` |
 | Change list ordering | `src/ordering/` (`keys.ts` decimal keys, `append.ts` per-dialect appends, `index.ts` config, `move`, `rekey`); the default order in `src/extensions/order.ts` (a `defaults` part's `orderBy`), applied by `Queries.#ordered`; `InsertValue` seam in `raptor3/shared/insert-value.ts` | Keys stay digits only (collation-proof); appends go through `InsertValue`, never a read in `Commands`; `tests/contracts/public-client/ordering*.ts`, `extension-order.core.test.ts`, provider `*-ordering.test.ts` |
+| Change how a compiled plan runs | `src/program/` (`types.ts` the JSON plan, `run.ts` the runner, `send.ts` the client helpers; entry `viborm/program/run`) | Imports codec leaves only, never the engine, a schema, an adapter, a driver or `@errors`, and stays under 15 kB gzip (`tests/unit/program/run-boundaries.core.test.ts`); a plan's keys are a wire format, protected from the build's mangling (`tests/package/program-run-smoke.mjs`) |
 | Change VibORM Studio | `packages/studio/` (`@viborm/studio`: `src/` server, API, config discovery and watching; `ui/` Svelte app) | Reads and writes only through the loaded client; bundles VibORM internals from `src/`, so its version follows `viborm`'s; no `viborm` source imports it (`packages/studio/test/studio-boundary.core.test.ts`) |
 
 Studio's project store keeps `views`, `queries`, and `layout` independently in
@@ -954,7 +955,7 @@ pnpm test:all --ci-local # CI partition: extended-local and local providers; sib
 pnpm test:coverage       # Sequential subsystem shards, merged global report, and working-tree metadata
 # CI splits the same work: run-coverage.mjs shard <id,...> per runner, then run-coverage.mjs merge
 
-# Nine subsystems hold 100% statements, branches, functions and lines.
+# Ten subsystems hold 100% statements, branches, functions and lines.
 pnpm test:coverage:public # Public root surface; 100% in all four metrics
 pnpm test:coverage:schema # Whole schema subsystem; 100% in all four metrics
 pnpm test:coverage:validation # Validation subsystem; 100% in all four metrics
@@ -964,6 +965,7 @@ pnpm test:coverage:extensions # Extension subsystem; 100% in all four metrics
 pnpm test:coverage:adapters # Adapter subsystem; 100% in all four metrics
 pnpm test:coverage:cli   # CLI subsystem; 100% in all four metrics
 pnpm test:coverage:better-auth # Better Auth adapter (`viborm/better-auth`); 100% in all four metrics
+pnpm test:coverage:program # Program runner (`viborm/program/run`); 100% in all four metrics
 
 # The other six are APPROVED EXCEPTIONS below 100 and do NOT share one number.
 # The floors below are statements / branches / functions / lines exactly as
@@ -1012,6 +1014,7 @@ pnpm test:layer:instrumentation
 pnpm test:layer:migrations
 pnpm test:layer:permissions
 pnpm test:layer:better-auth
+pnpm test:layer:program
 
 # Operation-pipeline performance evidence
 pnpm bench:operation-pipeline

@@ -51,7 +51,7 @@ import {
   validateIsoDate,
   validateIsoTime,
   validateIsoTimestamp,
-} from "@validation/primitives/iso";
+} from "@validation/primitives/iso-core";
 import type { NormalizedRecurrence } from "@validation/relations/recurrence";
 import { SqlSlot } from "../../../sql/slot";
 import {

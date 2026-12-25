@@ -11,6 +11,7 @@ import type {
   PgVectorOptions,
 } from "@adapters/database-adapter";
 import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
+import { pgliteTextTemporals } from "@adapters/shared/wire-text";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -52,15 +53,6 @@ import {
 } from "../shared/pinned-session";
 import { installPostgresAdapter } from "../shared/postgres-adapter";
 import type { QueryResult } from "../types";
-
-const temporalParsers = Object.freeze(
-  Object.fromEntries(
-    [1082, 1114, 1184, 1115, 1182, 1185].map((oid) => [
-      oid,
-      (value: string) => value,
-    ])
-  )
-);
 
 // ============================================================
 // EXPORTED OPTIONS
@@ -230,7 +222,7 @@ export class PGliteDriver extends Driver<PGlite, Transaction> {
   ): Promise<QueryResult<T>> {
     const operation = context?.operation ?? fallbackOperation;
     const result = await client.query<T>(sql, params, {
-      parsers: temporalParsers,
+      parsers: pgliteTextTemporals,
     });
     const affectedRows = normalizeProviderRowCount(result.affectedRows, {
       provider: "pglite",
@@ -275,7 +267,7 @@ export class PGliteDriver extends Driver<PGlite, Transaction> {
           return { kind: "borrowed", result };
         }
         const result = await client.query<unknown[]>(sql, params, {
-          parsers: temporalParsers,
+          parsers: pgliteTextTemporals,
           rowMode: "array",
         });
         const affectedRows = normalizeProviderRowCount(

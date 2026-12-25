@@ -123,6 +123,7 @@ const runtimeOwners: ReadonlyArray<{
   { prefix: "tests/unit/migrations/", layer: "migrations" },
   { prefix: "tests/unit/permissions/", layer: "permissions" },
   { prefix: "tests/unit/better-auth/", layer: "better-auth" },
+  { prefix: "tests/unit/program/", layer: "program" },
 ];
 
 describe("contract and provider matrix", () => {

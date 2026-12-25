@@ -1,6 +1,6 @@
 import { s } from "@schema";
 import { createSchemaRegistry } from "@validation";
-import { ok, validateSchema } from "@validation/primitives/helpers";
+import { validateSchema } from "@validation/primitives/helpers";
 import {
   type AdmittedFilters,
   admitConditionNode,
@@ -8,6 +8,7 @@ import {
   type DomainMarkers,
   valueNodeOr,
 } from "@validation/primitives/parameter";
+import { ok } from "@validation/primitives/result";
 import v from "@validation/primitives/v";
 import { describe, expect, it } from "vitest";
 

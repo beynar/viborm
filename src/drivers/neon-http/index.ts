@@ -14,6 +14,7 @@ import type {
   PgVectorOptions,
 } from "@adapters/database-adapter";
 import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
+import { pgTextTemporals } from "@adapters/shared/wire-text";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -173,23 +174,10 @@ export class NeonHTTPDriver extends Driver<NeonQuery, NeonQuery> {
       );
     }
 
-    // DATE (1082) / TIMESTAMP WITHOUT TIME ZONE (1114): the default parsers
-    // build process-local Dates, shifting the stored value by the process
-    // timezone. Return raw strings — the shared result parser builds UTC
-    // Dates from them, matching every other driver.
-    const identityParser = (value: string) => value;
-    // pg-types declares getTypeParser with per-format overloads that a single
-    // wrapper function can't express — the cast is unavoidable here
-    const getTypeParser = ((oid: number, format?: string) => {
-      if (
-        [1082, 1114, 1184, 1115, 1182, 1185].includes(oid) &&
-        format !== "binary"
-      ) {
-        return identityParser;
-      }
-      return types.getTypeParser(oid as never, format as never);
-    }) as typeof types.getTypeParser;
-    this.queryTypes = { getTypeParser };
+    // The default parsers build process-local Dates, shifting the stored value
+    // by the process timezone. The shared result parser builds UTC Dates from
+    // the raw strings, matching every other driver.
+    this.queryTypes = pgTextTemporals(types);
 
     // Always use arrayMode=false (object rows) and fullResults=true (includes rowCount)
     const client = neon(this.driverOptions.databaseUrl, {

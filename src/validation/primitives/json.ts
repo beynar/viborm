@@ -6,14 +6,8 @@ import type {
   ValidationResult,
   VibSchema,
 } from "../types";
-import {
-  isBoolean,
-  isNumber,
-  isPlainPrototype,
-  isRecord,
-  isString,
-} from "../value-guards";
-import { buildSchema, frozenFail, ok } from "./helpers";
+import { buildSchema } from "./helpers";
+import { validateJsonDocument } from "./json-core";
 
 // =============================================================================
 // JSON Schema
@@ -63,65 +57,11 @@ export interface JsonSchema<TInput = JsonInput, TOutput = JsonValue>
   readonly type: "json";
 }
 
-// Pre-computed errors for fast path
-const NOT_JSON_ERROR = /* @__PURE__ */ frozenFail(
-  "Expected JSON-compatible value"
-);
-
-/**
- * Check if a value is JSON-compatible (can be serialized without loss).
- * Rejects: undefined, functions, symbols, bigint, circular references.
- */
-const INVALID_JSON = Symbol("invalid JSON");
-
-function normalizeJson(
-  value: unknown,
-  seen = new WeakMap<object, JsonValue | typeof INVALID_JSON>()
-): JsonValue | typeof INVALID_JSON {
-  if (value === null || isString(value) || isBoolean(value)) return value;
-  if (isNumber(value)) return Number.isFinite(value) ? value : INVALID_JSON;
-  if (!(isRecord(value) || Array.isArray(value))) return INVALID_JSON;
-  if (isFieldRef(value)) return INVALID_JSON;
-  const previous = seen.get(value);
-  if (previous !== undefined) return previous;
-  seen.set(value, INVALID_JSON); // A back-edge is a cycle; completed aliases are reusable.
-  if (Array.isArray(value)) {
-    const result: JsonValue[] = [];
-    for (const original of value) {
-      const member =
-        original === undefined ? null : normalizeJson(original, seen);
-      if (member === INVALID_JSON) return INVALID_JSON;
-      result.push(member);
-    }
-    seen.set(value, result);
-    return result;
-  }
-  if (!isPlainPrototype(value)) return INVALID_JSON;
-  const result: Record<string, JsonValue> = {};
-  for (const key of Object.keys(value)) {
-    const original = value[key];
-    if (original === undefined) {
-      continue;
-    }
-    const member = normalizeJson(original, seen);
-    if (member === INVALID_JSON) return INVALID_JSON;
-    Object.defineProperty(result, key, {
-      value: member,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
-  }
-  seen.set(value, result);
-  return result;
-}
-
 /**
  * Validate that a value is JSON-compatible.
  */
 function validateJson(value: unknown): ValidationResult<JsonValue> {
-  const normalized = normalizeJson(value);
-  return normalized === INVALID_JSON ? NOT_JSON_ERROR : ok(normalized);
+  return validateJsonDocument(value, isFieldRef);
 }
 
 /**

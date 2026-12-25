@@ -1026,6 +1026,40 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
     ],
     []
   ),
+  "./program/run": surface(
+    [
+      "ProgramError",
+      "d1Send",
+      "isProgramError",
+      "mysqlSend",
+      "neonHttpSend",
+      "pgSend",
+      "run",
+      "sqliteSend",
+    ],
+    [
+      "CompiledPlan",
+      "DecodeProfile",
+      "Fragment",
+      "InputKind",
+      "InputSlot",
+      "Leaf",
+      "PlanAnswer",
+      "PlanBind",
+      "PlanChoice",
+      "PlanConst",
+      "PlanStatement",
+      "ProgramErrorCode",
+      "ProgramTarget",
+      "Send",
+      "SendQuery",
+      "SendResult",
+      "Shape",
+      "WireDialect",
+      "WireScalarSpec",
+    ],
+    ["ProgramError"]
+  ),
   "./adapters": surface(
     [
       "MySQLAdapter",

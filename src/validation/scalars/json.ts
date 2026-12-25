@@ -7,7 +7,6 @@ import {
   createSchema,
   fail,
   issuesUnder,
-  ok,
   patchValidate,
   validateSchema,
 } from "../primitives/helpers";
@@ -17,6 +16,7 @@ import { number } from "../primitives/number";
 import { object } from "../primitives/object";
 import { noFieldRef } from "../primitives/operand";
 import { valueNodeOr } from "../primitives/parameter";
+import { ok } from "../primitives/result";
 import { shorthandUpdate } from "../primitives/shorthand";
 import { string } from "../primitives/string";
 import { union } from "../primitives/union";

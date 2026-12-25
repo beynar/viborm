@@ -7,12 +7,13 @@ import type {
 import type { RelationState } from "@schema/relation/types";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
 import { boolean } from "../primitives/boolean";
-import { createSchema, fail, ok } from "../primitives/helpers";
+import { createSchema, fail } from "../primitives/helpers";
 import { literal } from "../primitives/literal";
 import { validateInteger } from "../primitives/number";
 import { object } from "../primitives/object";
 import { optional } from "../primitives/optional";
 import { refused } from "../primitives/refused";
+import { ok } from "../primitives/result";
 import { coerce } from "../primitives/transform";
 import { union } from "../primitives/union";
 import type { V } from "../primitives/v";

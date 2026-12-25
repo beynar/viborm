@@ -1,11 +1,12 @@
 import type { ScalarState, ScalarType } from "@schema/scalars/common";
 import { lazyScalarSchemas, type ScalarVariantSchemas } from "../lazy";
 import { boolean } from "../primitives/boolean";
-import { createSchema, fail, ok, validateSchema } from "../primitives/helpers";
+import { createSchema, fail, validateSchema } from "../primitives/helpers";
 import { object } from "../primitives/object";
 import { comparisonOperand } from "../primitives/operand";
 import { valueNodeOr } from "../primitives/parameter";
 import { refused } from "../primitives/refused";
+import { ok } from "../primitives/result";
 import { shorthandArray, shorthandUpdate } from "../primitives/shorthand";
 import { type UnionSchema, union } from "../primitives/union";
 import type { V } from "../primitives/v";

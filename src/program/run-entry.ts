@@ -1,0 +1,38 @@
+/**
+ * `viborm/program/run`: runs a compiled plan with no client, schema, driver or
+ * adapter in the bundle.
+ */
+export type { WireDialect, WireScalarSpec } from "@adapters/shared/wire-encode";
+export type {
+  DecodeProfile,
+  Leaf,
+  Shape,
+} from "@query-engine/raptor3/shared/decoder";
+export {
+  isProgramError,
+  ProgramError,
+  type ProgramErrorCode,
+} from "./error";
+export { run } from "./run";
+export {
+  d1Send,
+  mysqlSend,
+  neonHttpSend,
+  pgSend,
+  sqliteSend,
+} from "./send";
+export type {
+  CompiledPlan,
+  Fragment,
+  InputKind,
+  InputSlot,
+  PlanAnswer,
+  PlanBind,
+  PlanChoice,
+  PlanConst,
+  PlanStatement,
+  ProgramTarget,
+  Send,
+  SendQuery,
+  SendResult,
+} from "./types";

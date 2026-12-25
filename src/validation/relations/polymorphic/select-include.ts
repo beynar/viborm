@@ -5,7 +5,6 @@ import { enum_ } from "@validation/primitives/enum";
 import {
   createSchema,
   fail,
-  ok,
   validateSchema,
   wrapObjectSchema,
 } from "@validation/primitives/helpers";
@@ -16,6 +15,7 @@ import {
   type ObjectSchema,
   object,
 } from "@validation/primitives/object";
+import { ok } from "@validation/primitives/result";
 import { coerce } from "@validation/primitives/transform";
 import { union } from "@validation/primitives/union";
 import type { InferInput, InferOutput, VibSchema } from "@validation/types";

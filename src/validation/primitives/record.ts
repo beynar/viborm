@@ -6,8 +6,9 @@ import type {
   VibSchema,
 } from "../types";
 import { isRecord } from "../value-guards";
-import { createSchema, fail, ok, validateSchema } from "./helpers";
+import { createSchema, fail, validateSchema } from "./helpers";
 import { type ObjectOptions, type ObjectSchema, object } from "./object";
+import { ok } from "./result";
 
 // =============================================================================
 // Record Schema (dynamic keys)

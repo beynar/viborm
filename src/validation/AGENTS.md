@@ -485,6 +485,12 @@ column type.
 alphabets, lengths, entropy. It imports nothing and raises through the caller's
 `RefuseId`; `id-formats.ts` binds the schema builder's `ValidationError` to it.
 
+`primitives/iso-core.ts` and `primitives/json-core.ts` own which ISO texts and
+JSON documents are admitted, and their canonical form; `iso.ts` and `json.ts`
+build the schemas on them. Both leaves, and `result.ts` under them, import no
+error class and no schema, so `viborm/program/run` admits an input by the same
+rule.
+
 Admission is chained in ONE place, `buildValidator`, from the internal
 `ScalarOptions.idDomain` (a sibling of `disallowZero`), and the domain is both
 the first and the last word on the value: base type check → domain → a

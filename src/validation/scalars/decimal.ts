@@ -8,7 +8,6 @@ import {
   createSchema,
   fail,
   issuesUnder,
-  ok,
   runValidate,
   validateSchema,
 } from "../primitives/helpers";
@@ -21,6 +20,7 @@ import { comparisonOperand } from "../primitives/operand";
 import { optional } from "../primitives/optional";
 import { valueNodeOr } from "../primitives/parameter";
 import { refused } from "../primitives/refused";
+import { ok } from "../primitives/result";
 import { shorthandArray, shorthandUpdate } from "../primitives/shorthand";
 import { union } from "../primitives/union";
 import type { V } from "../primitives/v";
