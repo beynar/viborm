@@ -235,12 +235,14 @@ export type GatedDocumentCompiler = (
 
 /** The empty document an outer join leaves where an arm's record is missing. */
 function orphanedArm(carrier: unknown, arm: ProjectionShape): boolean {
-  if (arm.kind !== "object") return false;
+  if (arm.kind !== "object" || carrier == null) return false;
   const document = providerJson(carrier);
   return (
     typeof document === "object" &&
     document !== null &&
-    Object.keys(document).length === 0 &&
+    (isArr(document)
+      ? document.length === 0
+      : Object.keys(document).length === 0) &&
     Object.keys(arm.fields).length > 0
   );
 }

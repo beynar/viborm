@@ -222,7 +222,14 @@ test("a guard's refusal is the library's, of the model it names", () => {
     asLibraryError(new ProgramError(code, "why", facts), asked);
   const guard = { model: "post", operation: "connect" };
 
-  expect(of("NOT_FOUND", guard)).toEqual(new NotFoundError("post", "connect"));
+  const missing = of("NOT_FOUND", guard);
+  const expectedMissing = new NotFoundError("post", "connect");
+  expect(missing).toBeInstanceOf(NotFoundError);
+  expect(missing.message).toBe(expectedMissing.message);
+  expect(missing).toMatchObject({
+    code: expectedMissing.code,
+    meta: expectedMissing.meta,
+  });
   for (const kind of ["nestedWrite", "query"] as const) {
     const error = of("ASSERTION_FAILED", {
       ...guard,
