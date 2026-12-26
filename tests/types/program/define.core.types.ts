@@ -179,4 +179,122 @@ export const refused = () => [
   ),
   // @ts-expect-error an answer that is no operation
   define(db, {}, () => Promise.resolve([])),
+  // @ts-expect-error an answer that is no operation
+  define(db, {}, () => ({ a: 1 })),
+  define(db, {}, (_, step) => {
+    // @ts-expect-error a step that is no operation
+    step(Promise.resolve([]));
+  }),
+  define(db, {}, (_, step) => {
+    const found = step(db.user.findUnique({ where: { id: "a" } }));
+    // @ts-expect-error a row that may not be there
+    step(db.post.deleteMany({ where: { authorId: found.id } }));
+  }),
+  define(db, {}, (_, step) => {
+    const made = step(db.user.findFirstOrThrow({ select: { id: true } }));
+    // @ts-expect-error a field that is not selected
+    step(db.post.deleteMany({ where: { title: made.name } }));
+  }),
+  define(db, {}, (_, step) => {
+    const made = step(db.user.findFirstOrThrow());
+    // @ts-expect-error a text where the column holds a number
+    step(db.user.updateMany({ data: { age: made.name } }));
+  }),
+  define(db, {}, (_, step) => {
+    const several = step(db.user.findMany());
+    // @ts-expect-error rows, none of which it names
+    step(db.post.deleteMany({ where: { authorId: several.id } }));
+  }),
 ];
+
+const account = s.model({
+  id: s.string().id().ulid(),
+  ownerId: s.string(),
+  balance: s.int(),
+});
+const transfers = s.model({
+  id: s.string().id().ulid(),
+  amount: s.int(),
+  actorId: s.string(),
+  madeAt: s.dateTime().now(),
+});
+const bank = createClient({
+  driver,
+  schema: { account, transfer: transfers },
+});
+
+export const transfer = define(
+  bank,
+  { from: input.string(), to: input.string(), amount: input.int() },
+  ({ from, to, amount }, step) => {
+    const debit = step(
+      bank.account.update({
+        where: { id: from, balance: { gte: amount } },
+        data: { balance: { decrement: amount } },
+      })
+    );
+    const owner: Equal<typeof debit.ownerId, string> = true;
+    const left: Equal<typeof debit.balance, number> = true;
+    step(
+      bank.account.update({
+        where: { id: owner && left ? to : to },
+        data: { balance: { increment: amount } },
+      })
+    );
+    return step(
+      bank.transfer.create({ data: { amount, actorId: debit.ownerId } })
+    );
+  }
+);
+interface TransferInput {
+  from: string;
+  to: string;
+  amount: number;
+}
+type Transfer = { id: string; amount: number; actorId: string; madeAt: Date };
+
+export function aProgramAnswersWithWhatItReturns() {
+  const takes: Equal<
+    Parameters<typeof transfer>,
+    [inputs: TransferInput]
+  > = true;
+  const answers: Equal<Awaited<ReturnType<typeof transfer>>, Transfer> = true;
+  const plan = transfer.compile();
+  const typed: Equal<typeof plan, CompiledPlan<TransferInput, Transfer>> = true;
+
+  type Account = { id: string; ownerId: string; balance: number };
+  const earlier = define(bank, { id: input.string() }, ({ id }, step) => {
+    const gone = step(bank.account.delete({ where: { id } }));
+    step(bank.transfer.deleteMany({ where: { actorId: gone.ownerId } }));
+    return gone;
+  });
+  const first: Equal<Awaited<ReturnType<typeof earlier>>, Account> = true;
+
+  const trailing = define(bank, { id: input.string() }, ({ id }, step) => {
+    const gone = step(bank.account.delete({ where: { id } }));
+    return bank.transfer.findMany({ where: { actorId: gone.ownerId } });
+  });
+  const last: Equal<Awaited<ReturnType<typeof trailing>>, Transfer[]> = true;
+
+  const nothing = define(bank, { id: input.string() }, ({ id }, step) => {
+    step(bank.account.delete({ where: { id } }));
+  });
+  const silent: Equal<Awaited<ReturnType<typeof nothing>>, void> = true;
+
+  const maybe = define(bank, { id: input.string() }, ({ id }, step) =>
+    step(bank.account.findUnique({ where: { id } }))
+  );
+  const nullable: Equal<
+    Awaited<ReturnType<typeof maybe>>,
+    Account | null
+  > = true;
+
+  const counted = define(bank, {}, (_, step) =>
+    step(bank.account.updateMany({ data: { balance: 0 } }))
+  );
+  const count: Equal<
+    Awaited<ReturnType<typeof counted>>,
+    { count: number }
+  > = true;
+  return [takes, answers, typed, first, last, silent, nullable, count];
+}

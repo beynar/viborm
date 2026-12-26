@@ -9,7 +9,7 @@ import {
   UnsupportedOperationError,
 } from "@errors";
 import { type AnyModel, getModelKeyCatalog } from "@schema/model";
-import type { Sql } from "@sql";
+import { isSql, type Sql } from "@sql";
 import { createFailureError } from "../../batch-error-attribution";
 import type { PreparedGuardFailure } from "../../types";
 import { type WriteKind, type WriteWatch, writeSinks } from "../../write-sinks";
@@ -83,9 +83,9 @@ export interface Later {
   c?: boolean;
 }
 
-const UNHEARD = Symbol("unheard");
+/** What a statement needs that the database has not said yet: a call handed over whole is then none. */
+export const UNHEARD = Symbol("unheard");
 const PASSED = Symbol("passed");
-export const SEVERAL = Symbol("several");
 
 class Pending {
   readonly r: Row;
@@ -226,6 +226,12 @@ interface Step {
   r?: boolean;
   wr?: boolean;
   c?: boolean;
+}
+
+/** A call's statements, and what it answers once they are sent. */
+interface Handed<T> {
+  readonly statements: Statement[];
+  answer(sent: readonly Sent[]): T;
 }
 
 interface Answer {
@@ -432,27 +438,31 @@ export class Store {
     }
   }
 
-  async pr<T>(work: () => () => T) {
+  /** The call as one unit: at once, unless it must read or an extension computes. */
+  pr<T>(work: () => () => T) {
     this.#handed = true;
-    const answer = this.#settle(work) ?? (await this.#learnt(work));
-    const written: [Statement[], Step][] = [];
-    try {
-      for (const step of this.#steps(this.#log.length))
-        written.push([await step.w(), step]);
-    } catch (error) {
-      throw error === UNHEARD ? SEVERAL : error;
-    }
-    return {
-      statements: written.flatMap(([s]) => s),
-      answer: (sent: readonly Sent[]) => {
-        let at = 0;
-        for (const [statements, step] of written) {
-          step.t?.(sent.slice(at, at + statements.length));
-          at += statements.length;
-        }
-        return answer();
-      },
-    };
+    return after(this.#settle(work) ?? this.#learnt(work), (answer) => {
+      const steps = this.#steps(this.#log.length);
+      const written: Statement[][] = [];
+      const write = (): Handed<T> | Promise<Handed<T>> =>
+        written.length < steps.length
+          ? after(steps[written.length]!.w(), (statements) => {
+              written.push(statements);
+              return write();
+            })
+          : {
+              statements: written.flat(),
+              answer: (sent) => {
+                let at = 0;
+                for (const [place, own] of written.entries()) {
+                  steps[place]!.t?.(sent.slice(at, at + own.length));
+                  at += own.length;
+                }
+                return answer();
+              },
+            };
+      return write();
+    });
   }
 
   async #learn(): Promise<void> {
@@ -464,7 +474,7 @@ export class Store {
         ([q, a]) => a > 0 || !q?.unique || q.must || q.through || q.member
       )
     )
-      throw SEVERAL;
+      throw UNHEARD;
     const steps = afterAt > this.#sent ? this.#steps(afterAt) : [];
     const groups = new Map<string, [string, Question][]>();
     const pins = (q: Question) =>
@@ -1372,9 +1382,7 @@ export class Store {
       fields.length === 0 ||
       this.#schema.keys(model).some((key) => key in set) ||
       !selector.uniqueKey.fields.every(
-        (field) =>
-          (row[field] === null || typeof row[field] !== "object") &&
-          Object.is(row[field], pins.get(field))
+        (field) => !isSql(row[field]) && q.same(row[field], pins.get(field))
       ) ||
       !fields.every((field) => q.namesUpdate(model, field, set[field])) ||
       !this.op.answersInStatement(model, projection, "update", set)
@@ -1591,7 +1599,7 @@ export class Store {
   }
 
   ats(rows: string): void {
-    if (this.#handed) throw SEVERAL;
+    if (this.#handed) throw UNHEARD;
     if (!this.#transport.attempt)
       throw new UnsupportedOperationError(
         `skipDuplicates on ${rows} requires a savepoint on '${this.op.driver.driverName}'.`,
@@ -2107,7 +2115,7 @@ export class Store {
           throw new Error("Generated values need RETURNING or one increment.");
         if (hears && last && !holds) scratch ??= [crypto.randomUUID(), model];
         push({
-          w: async () => {
+          w: () => {
             const insert = (returns?: PreparedProjection) =>
               w.insert(
                 model,
@@ -2117,21 +2125,22 @@ export class Store {
                 read && hears ? needFields : undefined,
                 entry.rt && w.passes
               );
-            const kept =
-              scratch &&
-              hears &&
-              !read &&
-              w.kpt(scratch[0], `${place}`, needFields, await insert());
-            if (!kept)
-              return [
-                await insert(
+            const whole = () =>
+              oneStatement(
+                insert(
                   read?.p ?? (hears ? w.fields(model, needFields) : undefined)
-                ),
-              ];
-            const [field, p] = entry.p.find(([f]) => f === needFields[0])!;
-            p.v = kept.value;
-            if (entry.r[field] === p) entry.r[field] = kept.value;
-            return kept.statements;
+                )
+              );
+            if (!(scratch && hears) || read) return whole();
+            const [id] = scratch;
+            return after(insert(), (bare) => {
+              const kept = w.kpt(id, `${place}`, needFields, bare);
+              if (!kept) return whole();
+              const [field, p] = entry.p.find(([f]) => f === needFields[0])!;
+              p.v = kept.value;
+              if (entry.r[field] === p) entry.r[field] = kept.value;
+              return kept.statements;
+            });
           },
           t: (sent) => {
             if (entry.rt && w.passes && sent[0]!.rows.length === 0)
@@ -2168,23 +2177,25 @@ export class Store {
         let named: Question | undefined;
         push({
           c: confirms.has(entry),
-          w: async () => {
+          w: () => {
             const set = said(entry.s);
             const first =
               hears.length > 0 &&
               w.cmp(under(entry, [entry], place), said(entry.y), set);
             askedComp = Boolean(first);
             named = under(entry, run, place);
-            const stmt = await w.update(
-              named,
-              set,
-              keyed(run),
-              read?.p ??
-                kept?.p ??
-                (hears.length > 0 && !first ? w.key(model) : undefined),
-              confirms.has(entry) || named.again
+            return after(
+              w.update(
+                named,
+                set,
+                keyed(run),
+                read?.p ??
+                  kept?.p ??
+                  (hears.length > 0 && !first ? w.key(model) : undefined),
+                confirms.has(entry) || named.again
+              ),
+              (stmt) => (first ? [first, stmt] : [stmt])
             );
-            return first ? [first, stmt] : [stmt];
           },
           t: read
             ? tells(read, mine![1])

@@ -35,7 +35,15 @@ import { Sql, sql } from "@sql";
 import type { IdentifierColumn } from "@validation/primitives/id-codec";
 import { COUNTED, type Column, columnOf, samplesOf, travels } from "./samples";
 import { Bound, Branch, marked, type PlanState } from "./statement";
-import { LEFT_OUT, rewrite, Token, tokensIn } from "./token";
+import {
+  GenToken,
+  LEFT_OUT,
+  Made,
+  Ref,
+  rewrite,
+  Token,
+  tokensIn,
+} from "./token";
 
 type Input = Record<string, unknown>;
 
@@ -180,6 +188,8 @@ export class ProgramQueries extends SqlQueries {
   ): PreparedPredicate {
     const { optional, nullable, list } = token.facts;
     const emptied = EMPTIED.has(operator);
+    if (nullable && token instanceof Made)
+      token.refuse("may be null, which a filter asks for apart");
     if (emptied && !list) token.refuse("must be declared a `.list()`");
     if (nullable && ORDERED.has(operator))
       token.refuse("cannot be nullable: nothing is ordered against a null");
@@ -252,6 +262,21 @@ export class ProgramQueries extends SqlQueries {
         alias
       );
     const [members] = operands ?? [];
+    // The one key of a row the engine names among a set of them.
+    if (
+      members?.kind === "value" &&
+      members.value instanceof Token &&
+      !members.value.facts.list
+    )
+      return this.lowerOperation(
+        {
+          ...predicate,
+          operator: "equals",
+          operand: members,
+          operands: undefined,
+        },
+        alias
+      );
     const column = this.#operandColumn(target);
     return this.#sampled(new Set(tokens), column, (sample) => {
       const put = (value: unknown): BoundOperand =>
@@ -310,13 +335,29 @@ export class ProgramQueries extends SqlQueries {
     return 18;
   }
 
-  /** A cursor's value and a relation key's, which no operator compares. */
+  /** The identifier `field` holds, as its column stores one. */
+  identifier(model: AnyModel, field: string): IdentifierColumn | undefined {
+    return this.leaf(model, field).id;
+  }
+
+  /** A plain column's value is written past `scalarValue`, which reads tokens. */
+  override fieldValueEncoder(
+    model: AnyModel,
+    field: string
+  ): (value: unknown) => Sql {
+    return (value) => this.fieldValue(model, field, value);
+  }
+
+  /** A value written, a cursor's and a relation key's, which no operator compares. */
   protected override scalarValue(
     scalar: Scalar,
-    value: unknown,
+    given: unknown,
     field: string,
     id?: IdentifierColumn
   ): Sql {
+    // The members a list takes, which are the one input.
+    const value: unknown =
+      Array.isArray(given) && given[0] instanceof Token ? given[0] : given;
     if (!(value instanceof Token))
       return super.scalarValue(scalar, value, field, id);
     return this.#sampled(new Set([value]), columnOf(scalar, id), (sample) =>
@@ -335,7 +376,7 @@ export class ProgramQueries extends SqlQueries {
     lower: (sample: (value: unknown) => unknown) => Sql
   ): Sql {
     const [first, second] = samplesOf(column.spec);
-    for (const token of tokens) this.#admitColumn(token, column);
+    for (const token of tokens) this.#plan.admit(token, column);
     const samples = (varied?: Token) => (value: unknown) => {
       if (!(value instanceof Token)) return value;
       const pair = value === varied ? [second, first] : [first, second];
@@ -366,23 +407,6 @@ export class ProgramQueries extends SqlQueries {
     return new Sql(strings, values);
   }
 
-  /** The input's kind and facts, held to the column it meets. */
-  #admitColumn(
-    token: Token,
-    { kinds, spec, enumValues: declared }: Column
-  ): void {
-    const { kind, enumValues } = token.facts;
-    if (!kinds.includes(kind))
-      token.refuse(`is ${kind}, and its column takes ${kinds.join(" or ")}`);
-    if (declared) {
-      const unknown = enumValues!.find((value) => !declared.includes(value));
-      if (unknown !== undefined)
-        token.refuse(`declares '${unknown}', which its enum does not have`);
-    }
-    if (kind === "string") this.#plan.state(token, "id", spec.id);
-    if (kind === "decimal") this.#plan.state(token, "decimal", spec.decimal!);
-  }
-
   /** `values` with the ones that `differ` bound to `token`, where each can be sent. */
   #bound(
     token: Token,
@@ -396,7 +420,8 @@ export class ProgramQueries extends SqlQueries {
     const written: unknown[] = [];
     for (let index = 0; index < values.length; index++) {
       let after = strings[index + 1]!;
-      if (differ[index]) {
+      if (differ[index] && token instanceof Ref) written.push(token.read);
+      else if (differ[index]) {
         const sent = this.#sent(token, spec, samples, [
           values[index],
           values[index + 1],
@@ -451,6 +476,17 @@ export class ProgramQueries extends SqlQueries {
     const writes = (sample: unknown, given: unknown) => (way: WireScalarSpec) =>
       this.#plan.same(given, encodeWireScalar(sample, way, dialect));
     const [first, second] = pair;
+    if (token instanceof GenToken) {
+      // What the schemas generate, the column takes: one way sends it.
+      const way = ways.find(writes(first, value))!;
+      const { g } = token.gen;
+      // An identifier's own kind is no scalar's, and it is sent as its text.
+      const own = { type: g === "now" ? "datetime" : g };
+      const said = pair.every((one) =>
+        writes(one, encodeWireScalar(one, own, dialect))(way)
+      );
+      return { p: this.#plan.generated(token, said ? undefined : way) };
+    }
     if (!token.facts.list) {
       const way = ways.find(writes(first, value));
       return way && { p: bind(way) };

@@ -17,6 +17,9 @@ import {
   batchRefValueExpr,
   castBatchRefRead,
   indexedAssertion,
+  mysqlRefRead,
+  mysqlRefStore,
+  mysqlRefStoreLastInsertId,
   pgCteCapture,
 } from "@adapters/shared/program-batch";
 import type { WireDialect } from "@adapters/shared/wire-encode";
@@ -94,6 +97,18 @@ describe("batch references", () => {
   });
 });
 
+test("on MySQL a reference is a variable of its session, by its number", () => {
+  const value = sql`SELECT ${7}`;
+  expect(mysqlRefStore(3, value).toStatement()).toBe(
+    "SET @__viborm_ref_3 := (SELECT ?)"
+  );
+  expect(mysqlRefStore(3, value).values).toEqual([7]);
+  expect(mysqlRefStoreLastInsertId(0).toStatement()).toBe(
+    "SET @__viborm_ref_0 := (LAST_INSERT_ID())"
+  );
+  expect(mysqlRefRead(3).toStatement()).toBe("@__viborm_ref_3");
+});
+
 describe("indexedAssertion", () => {
   const probe = sql`SELECT 1 FROM t WHERE id = ${9}`;
   const PROBE = "SELECT 1 FROM t WHERE id = ?";
@@ -104,18 +119,14 @@ describe("indexedAssertion", () => {
   };
 
   test.each(["postgresql", "sqlite", "mysql"] as const)("%s", (dialect) => {
-    const write = (premise: "exists" | "notExists", lock?: boolean) =>
-      indexedAssertion(ADAPTERS[dialect], dialect, probe, premise, 12, lock);
+    const write = (premise: "exists" | "notExists") =>
+      indexedAssertion(ADAPTERS[dialect], dialect, probe, premise, 12);
     const quote = dialect === "mysql" ? "`" : '"';
     const spelled = (not: string, checked: string) =>
       `SELECT CASE WHEN ${not}EXISTS (${checked}) THEN 1 ELSE ${failure[dialect]} END AS ${quote}__viborm_assert__${quote}`;
-    const locked = dialect === "sqlite" ? PROBE : `${PROBE} FOR UPDATE`;
 
     expect(write("exists").toStatement()).toBe(spelled("", PROBE));
     expect(write("notExists").toStatement()).toBe(spelled("NOT ", PROBE));
-    expect(write("exists", true).toStatement()).toBe(spelled("", locked));
-    // No row found is none to lock.
-    expect(write("notExists", true).toStatement()).toBe(spelled("NOT ", PROBE));
     expect(write("exists").values).toEqual([9]);
   });
 });
@@ -168,7 +179,7 @@ const TEXT: IdentifierColumn = {
 
 describe("what a reference keeps, and is read back as", () => {
   const written = (
-    dialect: WireDialect,
+    dialect: "postgresql" | "sqlite",
     scalar: Scalar,
     id?: IdentifierColumn
   ) =>
@@ -180,7 +191,7 @@ describe("what a reference keeps, and is read back as", () => {
       id
     ).toStatement();
   const readBack = (
-    dialect: WireDialect,
+    dialect: "postgresql" | "sqlite",
     scalar: Scalar,
     id?: IdentifierColumn
   ) =>
@@ -257,46 +268,10 @@ describe("what a reference keeps, and is read back as", () => {
     );
   });
 
-  test.each([
-    ["string", s.string(), "r", "c"],
-    ["enum", s.enum(["a"]), "r", "c"],
-    ["int", s.int(), "CAST(r AS SIGNED)", "c"],
-    ["bigint", s.bigInt(), "CAST(r AS SIGNED)", "c"],
-    [
-      "unsigned bigint",
-      s.bigInt(MYSQL.BIGINT.BIGINT_UNSIGNED),
-      "CAST(r AS UNSIGNED)",
-      "c",
-    ],
-    ["number", s.number(), "CAST(r AS DOUBLE)", "CAST(c AS DOUBLE)"],
-    ["boolean", s.boolean(), "CAST(r AS UNSIGNED)", "c"],
-    [
-      "decimal",
-      s.decimal({ precision: 9, scale: 2 }),
-      "CAST(r AS DECIMAL(9,2))",
-      "c",
-    ],
-    ["datetime", s.dateTime(), "CAST(r AS DATETIME(6))", "c"],
-    ["date", s.date(), "CAST(r AS DATE)", "c"],
-    ["time", s.time(), "CAST(r AS TIME(6))", "c"],
-    ["json", s.json(), "CAST(r AS JSON)", "c"],
-    ["blob", s.blob(), "UNHEX(r)", "LOWER(HEX(c))"],
-  ] as [
-    string,
-    Scalar,
-    string,
-    string,
-  ][])("mysql: %s", (_name, scalar, read, kept) => {
-    expect(readBack("mysql", scalar)).toBe(read);
-    expect(written("mysql", scalar)).toBe(kept);
-  });
-
   test("an identifier goes as its bytes' digits where bytes are stored", () => {
     const key = s.string();
     expect(written("postgresql", key, BYTES)).toBe("encode(c, 'hex')");
     expect(readBack("postgresql", key, BYTES)).toBe("decode(r, 'hex')");
-    expect(written("mysql", key, BYTES)).toBe("LOWER(HEX(c))");
-    expect(readBack("mysql", key, BYTES)).toBe("UNHEX(r)");
     expect(written("postgresql", key, UUID)).toBe("c");
     expect(readBack("postgresql", key, UUID)).toBe("CAST(r AS UUID)");
     expect(readBack("postgresql", key, TEXT)).toBe("CAST(r AS text)");

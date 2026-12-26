@@ -5,7 +5,7 @@
  * the plan between them is JSON: a key one of them shortened answers otherwise
  * than the client does.
  */
-import { deepStrictEqual, throws } from "node:assert/strict";
+import { deepStrictEqual, rejects, throws } from "node:assert/strict";
 import Database from "better-sqlite3";
 import { s } from "../../dist/index.mjs";
 import { run, sqliteSend } from "../../dist/program/run.mjs";
@@ -36,13 +36,34 @@ const post = s
   })
   .map("posts");
 
+const account = s
+  .model({
+    id: s.string().id(),
+    ownerId: s.string(),
+    balance: s.int(),
+    touchedAt: s.dateTime().updatedAt(),
+  })
+  .map("accounts");
+const transfer = s
+  .model({
+    id: s.string().id().ulid(),
+    amount: s.int(),
+    actorId: s.string(),
+  })
+  .map("transfers");
+
 const raw = new Database(":memory:");
 raw.exec(`
   CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, price INTEGER, big INTEGER, at TEXT, meta TEXT, role TEXT);
   CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, authorId INTEGER);
+  CREATE TABLE accounts (id TEXT PRIMARY KEY, ownerId TEXT, balance INTEGER, touchedAt TEXT);
+  CREATE TABLE transfers (id BLOB PRIMARY KEY, amount INTEGER, actorId TEXT);
   INSERT INTO posts VALUES (1, 'a', 1), (2, 'b', 1), (3, 'c', 2);
 `);
-const db = createClient({ schema: { author, post }, client: raw });
+const db = createClient({
+  schema: { author, post, account, transfer },
+  client: raw,
+});
 for (const [id, name] of [
   [1, "Ada"],
   [2, "Bob"],
@@ -134,4 +155,54 @@ throws(
     ),
   /Input 'x' at 'where\.id' is string, and its column takes int/
 );
+
+// Three writes, the last of what the first left: all of them, or none.
+await db.account.createMany({
+  data: [
+    { id: "a", ownerId: "ada", balance: 100 },
+    { id: "b", ownerId: "bob", balance: 0 },
+  ],
+});
+const transferred = define(
+  db,
+  { from: input.string(), to: input.string(), amount: input.int() },
+  ({ from, to, amount }, step) => {
+    const debit = step(
+      db.account.update({
+        where: { id: from, balance: { gte: amount } },
+        data: { balance: { decrement: amount } },
+      })
+    );
+    step(
+      db.account.update({
+        where: { id: to },
+        data: { balance: { increment: amount } },
+      })
+    );
+    return step(
+      db.transfer.create({ data: { amount, actorId: debit.ownerId } })
+    );
+  }
+);
+const wired = JSON.parse(JSON.stringify(transferred.compile()));
+const inputs = { from: "a", to: "b", amount: 50 };
+const ways = [
+  () => transferred(inputs),
+  () => run(sqliteSend(raw), wired, inputs),
+];
+for (const call of ways) {
+  const { id, ...row } = await call();
+  deepStrictEqual(row, { amount: 50, actorId: "ada" });
+  deepStrictEqual(id.length, 26);
+}
+for (const [index, call] of ways.entries())
+  await rejects(call, {
+    name: index === 0 ? "NotFoundError" : "ProgramError",
+  });
+const balances = await db.account.findMany({ orderBy: { id: "asc" } });
+deepStrictEqual(
+  balances.map(({ balance }) => balance),
+  [0, 100]
+);
+deepStrictEqual(await db.transfer.count(), 2);
 raw.close();

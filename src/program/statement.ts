@@ -1,12 +1,13 @@
 /** A statement being compiled: what it binds, what it decides, and its text as plan fragments. */
 import { arrayLiteralText, bytesToHex } from "@adapters/shared/array-literal";
-import type { WireDialect } from "@adapters/shared/wire-encode";
+import type { WireDialect, WireScalarSpec } from "@adapters/shared/wire-encode";
 import { Sql, sql } from "@sql";
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 import { isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";
 import { Hole, type InputDef } from "./input";
-import { NO_VALUE, refuse, Token } from "./token";
+import type { Column } from "./samples";
+import { type GenToken, Made, NO_VALUE, refuse, Token } from "./token";
 import type {
   Fragment,
   InputSlot,
@@ -78,21 +79,55 @@ export class PlanState {
   bind(entry: PlanBind): number {
     return this.#index(this.binds, entry, "b");
   }
+  /**
+   * What `token` generates, one value however many places bind it: every
+   * column an identifier may go to stores it alike, so it has one bind, and
+   * those of an instant all read the call's.
+   */
+  generated(token: GenToken, spec: WireScalarSpec | undefined): number {
+    const { binds, gen } = token;
+    const way = JSON.stringify(spec) ?? "";
+    let index = binds.get(way);
+    if (index === undefined) {
+      index = this.binds.push({ k: "gen", ...gen, ...(spec && { spec }) }) - 1;
+      binds.set(way, index);
+    }
+    return index;
+  }
+  /** An identifier of the call's own, the same wherever this is written. */
+  fresh(): Sql {
+    return marked(
+      new Bound({ p: this.binds.push({ k: "gen", g: "uuid" }) - 1 })
+    );
+  }
   choice(entry: PlanChoice): number {
     return this.#index(this.choices, entry, "c");
   }
   place(token: Token): void {
     this.#placed.add(token.path);
   }
-  /** No place may be left unwritten: the plan would drop what it says. */
+  /** No place of a step may be left unwritten: the plan would drop what it says. */
   requirePlaced(tokens: readonly Token[]): void {
     for (const token of tokens)
       if (!this.#placed.has(token.path)) token.refuse(NO_VALUE);
+    this.#placed.clear();
+  }
+  /** The kind and facts of what `token` stands for, held to the column it meets. */
+  admit(token: Token, column: Column): void {
+    if (token instanceof Made) {
+      token.meets(column);
+      return;
+    }
+    const { kind, enumValues } = token.facts;
+    const { spec } = column;
+    token.fits(column, kind, enumValues);
+    if (kind === "string") this.state(token, "id", spec.id);
+    if (kind === "decimal") this.state(token, "decimal", spec.decimal!);
   }
   /** `fact` of `token`'s input, one for the whole plan. */
   state(
     token: Token,
-    fact: "id" | "decimal" | "nonNegative",
+    fact: "id" | "decimal" | "nonNegative" | "nonZero",
     value: InputSlot["id"] | DecimalDescriptor | true
   ): void {
     const key = `${token.input}.${fact}`;
@@ -152,6 +187,7 @@ export class PlanState {
   /** A `LIMIT` or an `OFFSET`, and what says there is none. */
   window(token: Token, signed = false): Sql {
     const { kind, list, nullable, optional } = token.facts;
+    if (token instanceof Made) token.refuse(NO_VALUE);
     if (kind !== "int" || list || nullable)
       token.refuse("must be declared `input.int()`");
     const skip = token.key === "skip";

@@ -524,23 +524,16 @@ describe("refused when the program is defined", () => {
       "'x' at 'take' cannot stand there",
     ],
     [
-      "a write",
-      { x: text },
-      ({ x }, client) =>
-        client.comment.create({ data: { id: 99, text: x, postId: 1 } }),
-      "A program cannot create yet",
-    ],
-    [
       "a raw query",
       {},
       (_, client) => client.$queryRaw`SELECT 1`,
-      "one operation of a model",
+      "A program describes operations of a model",
     ],
     [
       "an answer that is no operation",
       {},
       () => Promise.resolve([]),
-      "one operation of a model",
+      "A program describes operations of a model",
     ],
     [
       "an operation the client itself refuses",

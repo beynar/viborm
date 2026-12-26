@@ -16,4 +16,5 @@ export {
   input,
   type ProgramInput,
 } from "./input";
+export type { ProgramStep, StepHandle } from "./step";
 export type { CompiledPlan } from "./types";

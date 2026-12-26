@@ -1035,6 +1035,8 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
       "Program",
       "ProgramErrorCode",
       "ProgramInput",
+      "ProgramStep",
+      "StepHandle",
     ],
     ["ProgramError"]
   ),

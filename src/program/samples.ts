@@ -15,6 +15,8 @@ export interface Column {
   readonly kinds: readonly InputKind[];
   readonly spec: WireScalarSpec;
   readonly enumValues?: readonly string[];
+  /** The database's own type, where the model declares one or it keeps a zone. */
+  readonly native?: string;
 }
 
 /** The kinds a column of each type is compared with. */
@@ -24,12 +26,16 @@ const KINDS: Readonly<Record<string, readonly InputKind[]>> = {
 };
 
 export function columnOf(scalar: Scalar, id?: IdentifierColumn): Column {
-  const { type, decimal } = scalar["~"].state;
+  const { type, decimal, withTimezone } = scalar["~"].state;
+  const { nativeType } = scalar["~"];
   return {
     kinds: id ? ["string"] : (KINDS[type] ?? [type as InputKind]),
     spec: { type, decimal, id },
     ...("enumValues" in scalar && {
       enumValues: scalar.enumValues as readonly string[],
+    }),
+    ...((nativeType || withTimezone) && {
+      native: JSON.stringify([nativeType, withTimezone]),
     }),
   };
 }

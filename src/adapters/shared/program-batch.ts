@@ -33,7 +33,7 @@ export const batchRefsStore = (
   value: Sql
 ): Sql => getAdapterInternals(adapter).batchRefs.store(batchId, key, value);
 
-/** SQLite and MySQL: the key the INSERT just before generated. */
+/** SQLite: the key the INSERT just before generated. */
 export const batchRefsStoreLastInsertId = (
   adapter: DatabaseAdapter,
   batchId: Sql,
@@ -47,34 +47,43 @@ export const batchRefsRead = (
   key: string
 ): Sql => getAdapterInternals(adapter).batchRefs.read(batchId, key);
 
+// MySQL opens a temporary table once a statement, and a later step may read
+// several references: there each is a variable of its session, which holds the
+// value in its own type and collation. `index` numbers it in its program.
+
+const mysqlRef = (index: number): Sql => sql.raw(`@__viborm_ref_${index}`);
+
+export const mysqlRefStore = (index: number, value: Sql): Sql =>
+  sql`SET ${mysqlRef(index)} := (${value})`;
+
+/** The key the INSERT just before generated. */
+export const mysqlRefStoreLastInsertId = (index: number): Sql =>
+  mysqlRefStore(index, sql.raw("LAST_INSERT_ID()"));
+
+export const mysqlRefRead = mysqlRef;
+
 /**
  * The statement that fails its batch unless `probe` finds a row, or finds none.
  *
  * PostgreSQL and SQLite put the guard's number in their failure, where the
  * runner reads it. MySQL's words are its own, so its assertion is the adapter's
- * and the runner goes by the statement that failed. `lock` holds the found rows
- * until the end of the transaction.
+ * and the runner goes by the statement that failed.
  */
 export function indexedAssertion(
   adapter: DatabaseAdapter,
   dialect: WireDialect,
   probe: Sql,
   premise: "exists" | "notExists",
-  guard: number,
-  lock = false
+  guard: number
 ): Sql {
-  const checked =
-    lock && premise === "exists" && adapter.capabilities.supportsRowLocks
-      ? sql`${probe} FOR UPDATE`
-      : probe;
-  if (dialect === "mysql") return adapter.assertions[premise](checked);
+  if (dialect === "mysql") return adapter.assertions[premise](probe);
   const not = sql.raw(premise === "exists" ? "" : "NOT ");
   const failure = sql.raw(
     dialect === "sqlite"
       ? `json_extract('{}', '__viborm_assert__${guard}')`
       : `CAST((SELECT '__viborm_assert__${guard}') AS integer)`
   );
-  return sql`SELECT CASE WHEN ${not}EXISTS (${checked}) THEN 1 ELSE ${failure} END AS "__viborm_assert__"`;
+  return sql`SELECT CASE WHEN ${not}EXISTS (${probe}) THEN 1 ELSE ${failure} END AS "__viborm_assert__"`;
 }
 
 /** One reference a mutation leaves, from a column of the rows it returns. */
@@ -124,7 +133,7 @@ export function pgCteCapture(
  */
 export function batchRefValueExpr(
   adapter: DatabaseAdapter,
-  dialect: WireDialect,
+  dialect: "postgresql" | "sqlite",
   column: Sql,
   scalar: Scalar,
   id?: IdentifierColumn
@@ -141,9 +150,6 @@ export function batchRefValueExpr(
   if (dialect === "sqlite" && isSqliteReal(scalar))
     // A cast to text keeps 15 digits, and a double needs 17.
     return present(sql`printf('%!.17g', ${column})`);
-  // MySQL writes a FLOAT with 6 digits, and the double it is with them all.
-  if (dialect === "mysql" && type === "number")
-    return expressions.cast(column, "float");
   return column;
 }
 
@@ -154,7 +160,7 @@ export function batchRefValueExpr(
  */
 export function castBatchRefRead(
   adapter: DatabaseAdapter,
-  dialect: WireDialect,
+  dialect: "postgresql" | "sqlite",
   read: Sql,
   scalar: Scalar,
   id?: IdentifierColumn
@@ -172,11 +178,8 @@ export function castBatchRefRead(
       ? expressions.cast(read, "bigint")
       : read;
   }
-  const target =
-    dialect === "mysql" ? mysqlTarget(scalar) : postgresType(adapter, scalar);
-  return target === undefined
-    ? read
-    : sql`CAST(${read} AS ${typeof target === "string" ? sql.raw(target) : target})`;
+  const target = postgresType(adapter, scalar);
+  return sql`CAST(${read} AS ${typeof target === "string" ? sql.raw(target) : target})`;
 }
 
 type ScalarType = Scalar["~"]["state"]["type"];
@@ -197,30 +200,6 @@ const isSqliteReal = (scalar: Scalar): boolean => {
     (type === "datetime" && sqliteForm(scalar) === "julianDay")
   );
 };
-
-const MYSQL_UNSIGNED = /UNSIGNED/;
-/** MySQL's cast targets; every other type is compared as the text it is. */
-const MYSQL_TARGETS: Readonly<Partial<Record<ScalarType, string>>> = {
-  int: "SIGNED",
-  bigint: "SIGNED",
-  boolean: "UNSIGNED",
-  number: "DOUBLE",
-  datetime: "DATETIME(6)",
-  date: "DATE",
-  time: "TIME(6)",
-  json: "JSON",
-};
-
-function mysqlTarget(scalar: Scalar): string | undefined {
-  const target = MYSQL_TARGETS[scalar["~"].state.type];
-  // Past 2^63 a signed cast wraps.
-  return target === "SIGNED" &&
-    MYSQL_UNSIGNED.test(
-      nativeTypeFor(scalar["~"].nativeType, "mysql")?.type ?? ""
-    )
-    ? "UNSIGNED"
-    : target;
-}
 
 /** The types PostgreSQL's columns have where the model declares none. */
 const POSTGRES_TYPES: Readonly<Partial<Record<ScalarType, string>>> = {
