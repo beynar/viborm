@@ -6,7 +6,7 @@ import { bytesToHex } from "@validation/primitives/binary-shapes";
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 import { isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";
-import { Hole, type InputDef, type InputFacts } from "./input";
+import { Hole, type InputFacts } from "./input";
 import type { Column } from "./samples";
 import { type GenToken, Given, Made, NO_VALUE, refuse, Token } from "./token";
 import type {
@@ -42,10 +42,7 @@ export const marked = (marker: Bound | Branch): Sql =>
   new Sql(["", ""], [marker]);
 
 /** The inputs a program declares, as they are numbered: its server's last. */
-export type Declared = readonly (readonly [
-  name: string,
-  definition: InputDef<unknown, boolean, boolean>,
-])[];
+export type Declared = readonly (readonly [name: string, facts: InputFacts])[];
 
 const CLOCKS: ReadonlySet<string> = new Set(["now", "date", "time"]);
 
@@ -76,10 +73,10 @@ export class PlanState {
     target: ProgramTarget,
     noLimit = sql.raw("NULL")
   ) {
-    this.slots = inputs.map(([name, definition]) => {
-      const { bound: _, ...facts } = definition["~"];
-      return { name, ...facts };
-    });
+    this.slots = inputs.map(([name, { bound: _, ...facts }]) => ({
+      name,
+      ...facts,
+    }));
     this.#noLimit = noLimit;
     this.dialect = dialect;
     this.target = target;
@@ -230,7 +227,7 @@ export class PlanState {
     const { kind, list, nullable, optional } = token.facts;
     if (token instanceof Made) token.refuse(NO_VALUE);
     if (kind !== "int" || list || nullable)
-      token.refuse("must be declared `input.int()`");
+      token.refuse('must be declared "int"');
     const skip = token.key === "skip";
     if (skip) this.state(token, "nonNegative", true);
     this.place(token);

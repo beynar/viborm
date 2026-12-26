@@ -10,7 +10,6 @@ import {
   type CompiledPlan,
   define,
   type InputShape,
-  input,
   type ProgramInput,
   type ProgramStep,
 } from "@src/program";
@@ -316,7 +315,7 @@ export async function settleWrites({ db, reset, send }: WriteDatabase) {
 export const transferProgram = (db: ProgramWriteClient) =>
   define(
     db,
-    { from: input.string(), to: input.string(), amount: input.int() },
+    { from: "string", to: "string", amount: "int" },
     ({ from, to, amount }, step) => {
       const debit = step(
         db.account.update({
@@ -342,7 +341,7 @@ export const transferProgram = (db: ProgramWriteClient) =>
 export const spendProgram = (db: ProgramWriteClient) =>
   define(
     db,
-    { policy: input.int(), from: input.string(), to: input.string() },
+    { policy: "int", from: "string", to: "string" },
     ({ policy: policyId, from, to }, step) => {
       const debit = { balance: { decrement: 30 } };
       step(db.account.update({ where: { id: from }, data: debit }));
@@ -367,7 +366,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
     direct: (tx: Client, args: ProgramInput<TShape>) => Promise<unknown>,
     refused = false
   ) => {
-    const program = define(db, shape, build as never);
+    const program = define(db, shape as InputShape, build as never);
     add(name, program as never, calls as never, direct as never, refused);
   };
   const add = (
@@ -434,9 +433,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
 
   // --- guards ----------------------------------------------------------------
-  const guarded = [
-    { policyId: input.int(), id: input.string(), noteId: input.int() },
-  ] as const;
+  const guarded = [{ policyId: "int", id: "string", noteId: "int" }] as const;
   const guardedDirect = async (
     tx: Client,
     { policyId, id, noteId }: { policyId: number; id: string; noteId: number }
@@ -479,14 +476,14 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   // --- one operation each ----------------------------------------------------
   write(
     "create",
-    { text: input.string() },
+    { text: "string" },
     ({ text }) => db.note.create({ data: { text } }),
     [{ text: "one" }],
     (tx, { text }) => tx.note.create({ data: { text } })
   );
   write(
     "create, with an answer of its relations",
-    { text: input.string(), body: input.string() },
+    { text: "string", body: "string" },
     ({ text, body }) =>
       db.note.create({
         data: { text, comments: { create: [{ body }, { body: "fixed" }] } },
@@ -501,7 +498,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "create, under the row it references",
-    { text: input.string(), body: input.string() },
+    { text: "string", body: "string" },
     ({ text, body }) =>
       db.comment.create({
         data: { body, note: { create: { text } } },
@@ -516,7 +513,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "create, connected by a key",
-    { id: input.int(), body: input.string() },
+    { id: "int", body: "string" },
     ({ id, body }) =>
       db.comment.create({ data: { body, note: { connect: { id } } } }),
     [{ id: 1, body: "x" }],
@@ -525,7 +522,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "createMany",
-    { a: input.string(), b: input.string() },
+    { a: "string", b: "string" },
     ({ a, b }) =>
       db.note.createMany({ data: [{ text: a }, { text: b }, { text: "c" }] }),
     [{ a: "x", b: "y" }],
@@ -534,7 +531,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update",
-    { id: input.int(), pinned: input.boolean() },
+    { id: "int", pinned: "boolean" },
     ({ id, pinned }) =>
       db.note.update({
         where: { id },
@@ -551,7 +548,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, of no such row",
-    { id: input.int() },
+    { id: "int" },
     ({ id }) => db.note.update({ where: { id }, data: { text: "x" } }),
     [{ id: 99 }],
     (tx, { id }) => tx.note.update({ where: { id }, data: { text: "x" } }),
@@ -559,7 +556,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, of its key",
-    { id: input.string(), next: input.string() },
+    { id: "string", next: "string" },
     ({ id, next }) => db.account.update({ where: { id }, data: { id: next } }),
     [{ id: "a", next: "z" }],
     (tx, { id, next }) =>
@@ -567,7 +564,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, of the key it is named by",
-    { email: input.string(), next: input.string() },
+    { email: "string", next: "string" },
     ({ email, next }, step) => {
       const moved = step(
         db.account.update({ where: { email }, data: { email: next } })
@@ -587,7 +584,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, of its related rows",
-    { id: input.int(), body: input.string() },
+    { id: "int", body: "string" },
     ({ id, body }) =>
       db.note.update({
         where: { id },
@@ -604,7 +601,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, of the rows it is linked to",
-    { id: input.int(), comment: input.int(), tag: input.int() },
+    { id: "int", comment: "int", tag: "int" },
     ({ id, comment, tag }) =>
       db.note.update({
         where: { id },
@@ -627,7 +624,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, moved under another row",
-    { id: input.int(), note: input.int() },
+    { id: "int", note: "int" },
     ({ id, note }) =>
       db.comment.update({
         where: { id },
@@ -642,7 +639,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, of one of its rows",
-    { id: input.int(), comment: input.int(), body: input.string() },
+    { id: "int", comment: "int", body: "string" },
     ({ id, comment, body }) =>
       db.note.update({
         where: { id },
@@ -663,7 +660,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, without one of its rows",
-    { id: input.int(), comment: input.int(), tag: input.int() },
+    { id: "int", comment: "int", tag: "int" },
     ({ id, comment, tag }) =>
       db.note.update({
         where: { id },
@@ -686,7 +683,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "create, linked to rows by the key it generates",
-    { text: input.string(), tag: input.int(), word: input.string() },
+    { text: "string", tag: "int", word: "string" },
     ({ text, tag, word }) =>
       db.note.create({
         data: {
@@ -715,7 +712,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, of a row that is not under it",
-    { id: input.int(), comment: input.int() },
+    { id: "int", comment: "int" },
     ({ id, comment }) =>
       db.note.update({
         where: { id },
@@ -731,7 +728,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "create, answered through a recursion",
-    { text: input.string(), under: input.int() },
+    { text: "string", under: "int" },
     ({ text, under }) =>
       db.note.create({
         data: { text, parent: { connect: { id: under } } },
@@ -759,7 +756,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   } as const;
   write(
     "update, passed on and answered beside rows a recursion finds",
-    { id: input.int(), text: input.string() },
+    { id: "int", text: "string" },
     ({ id, text }, step) => {
       const seen = step(
         db.note.update({
@@ -784,14 +781,14 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, that says nothing",
-    { id: input.int() },
+    { id: "int" },
     ({ id }) => db.note.update({ where: { id }, data: {} }),
     [{ id: 2 }],
     (tx, { id }) => tx.note.update({ where: { id }, data: {} })
   );
   write(
     "update, of its related rows alone",
-    { id: input.int(), body: input.string() },
+    { id: "int", body: "string" },
     ({ id, body }) =>
       db.note.update({
         where: { id },
@@ -808,7 +805,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "update, of the unique value that names a compound key",
-    { code: input.string(), next: input.string() },
+    { code: "string", next: "string" },
     ({ code, next }, step) => {
       const one = step(
         db.fact.update({ where: { code }, data: { code: next } })
@@ -828,7 +825,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "the first of rows whose keys are stored as bytes",
-    { label: input.string() },
+    { label: "string" },
     ({ label }, step) => {
       step(db.ticket.create({ data: { label } }));
       const first = step(db.ticket.findFirstOrThrow({ where: { label } }));
@@ -850,9 +847,9 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   write(
     "update, of lists set whole and added to",
     {
-      words: input.string().list(),
-      hours: input.int().list(),
-      more: input.int().list(),
+      words: "string[]",
+      hours: "int[]",
+      more: "int[]",
     },
     ({ words, hours, more }, step) => {
       step(db.policy.update({ where: { id: 1 }, data: { words, hours } }));
@@ -875,7 +872,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "updateMany",
-    { at: input.int(), by: input.int() },
+    { at: "int", by: "int" },
     ({ at, by }) =>
       db.account.updateMany({
         where: { balance: { gte: at } },
@@ -893,7 +890,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "updateMany, where a filter is left out",
-    { least: input.int().optional() },
+    { least: "int?" },
     ({ least }) =>
       db.account.updateMany({
         where: { balance: { gte: least }, id: { not: "z" } },
@@ -911,7 +908,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "delete",
-    { id: input.int() },
+    { id: "int" },
     ({ id }) => db.note.delete({ where: { id }, include: { comments: true } }),
     [{ id: 1 }],
     (tx, { id }) =>
@@ -919,14 +916,14 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "deleteMany",
-    { texts: input.string().list() },
+    { texts: "string[]" },
     ({ texts }) => db.note.deleteMany({ where: { text: { in: texts } } }),
     [{ texts: ["first", "second"] }, { texts: ["second"] }, { texts: [] }],
     (tx, { texts }) => tx.note.deleteMany({ where: { text: { in: texts } } })
   );
   write(
     "nothing answered",
-    { id: input.int() },
+    { id: "int" },
     ({ id }, step) => {
       step(db.note.deleteMany({ where: { id } }));
     },
@@ -939,7 +936,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   // --- what one step leaves for the next -------------------------------------
   write(
     "a generated key, passed on",
-    { text: input.string() },
+    { text: "string" },
     ({ text }, step) => {
       const parent = step(db.note.create({ data: { text } }));
       step(db.comment.create({ data: { body: "1", noteId: parent.id } }));
@@ -970,7 +967,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "the first of several, held by its key",
-    { least: input.int(), open: input.boolean() },
+    { least: "int", open: "boolean" },
     ({ least, open }, step) => {
       const first = step(
         db.account.findFirstOrThrow({
@@ -1006,7 +1003,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "a deleted row, put elsewhere",
-    { id: input.string() },
+    { id: "string" },
     ({ id }, step) => {
       const gone = step(db.account.delete({ where: { id } }));
       step(
@@ -1033,7 +1030,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "a value of every type, passed on",
-    { code: input.string() },
+    { code: "string" },
     ({ code }, step) => {
       const one = step(db.fact.findUniqueOrThrow({ where: { code: "c-1" } }));
       return db.fact.create({
@@ -1063,7 +1060,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "a value of every type, compared",
-    { word: input.string() },
+    { word: "string" },
     ({ word }, step) => {
       const one = step(
         db.fact.update({ where: { code: "c-1" }, data: { word } })
@@ -1092,7 +1089,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "a compound key, updated and read back",
-    { region: input.string(), slug: input.string(), by: input.decimal() },
+    { region: "string", slug: "string", by: "decimal" },
     ({ region, slug, by }, step) => {
       const one = step(
         db.fact.update({
@@ -1121,7 +1118,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "what the call generates, passed on",
-    { label: input.string() },
+    { label: "string" },
     ({ label }, step) => {
       const first = step(db.ticket.create({ data: { label } }));
       const sent = step(
@@ -1147,7 +1144,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   if (db.$driver.dialect === "mysql") return cases;
   write(
     "createMany and updateMany, with what they wrote",
-    { text: input.string() },
+    { text: "string" },
     ({ text }, step) => {
       step(db.note.createMany({ data: [{ text }], select: { id: true } }));
       return db.note.updateMany({
@@ -1168,7 +1165,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   );
   write(
     "upsert, passed on",
-    { id: input.string(), sum: input.int() },
+    { id: "string", sum: "int" },
     ({ id, sum }, step) => {
       const kept = step(
         db.account.upsert({

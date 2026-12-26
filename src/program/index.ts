@@ -15,12 +15,14 @@ export {
   ProgramError,
   type ProgramErrorCode,
 } from "./error";
-export {
-  type InputDef,
-  type InputShape,
-  input,
-  type ProgramBound,
-  type ProgramInput,
+export type {
+  InputObject,
+  InputShape,
+  InputSpec,
+  InputString,
+  ProgramBound,
+  ProgramInput,
+  ScalarInputType,
 } from "./input";
 export type { ProgramStep, StepHandle } from "./step";
 export type { CompiledPlan, PlanFingerprint, PlanTables } from "./types";

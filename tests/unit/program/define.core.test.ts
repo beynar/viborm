@@ -20,16 +20,20 @@ import {
 import { createFailureError } from "@query-engine/batch-error-attribution";
 import { s } from "@schema";
 import { sql } from "@sql";
+import { permissions } from "@src/permissions";
 import {
   define,
+  type InputObject,
   type InputShape,
-  input,
+  type InputSpec,
+  type InputString,
   ProgramError,
   type ProgramErrorCode,
 } from "@src/program";
 import { asLibraryError } from "@src/program/define";
 import { driverSend } from "@src/program/driver-send";
 import type { ProgramErrorFacts } from "@src/program/error";
+import { parseInputSpec } from "@src/program/input";
 import { d1Send, run, sqliteSend } from "@src/program/run-entry";
 import {
   type ProgramReadClient,
@@ -39,6 +43,7 @@ import {
   settleReads,
 } from "@tests/fixtures/program-read/corpus";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
+import { v } from "@validation/primitives/v";
 import Database from "better-sqlite3";
 import { beforeAll, describe, expect, test } from "vitest";
 import { plan as handWritten } from "./plans";
@@ -65,17 +70,17 @@ test("every read of the corpus answers alike by the client, the program and its 
 
 test("ten optional filters are ten choices, not 1024 statements", async () => {
   const shape = {
-    name: input.string().optional(),
-    nick: input.string().nullable().optional(),
-    age: input.int().optional(),
-    score: input.number().optional(),
-    active: input.boolean().optional(),
-    big: input.bigint().optional(),
-    price: input.decimal().optional(),
-    bornOn: input.date().optional(),
-    since: input.dateTime().optional(),
-    role: input.enum(["admin", "editor"]).optional(),
-  };
+    name: "string?",
+    nick: "string | null?",
+    age: "int?",
+    score: "number?",
+    active: "boolean?",
+    big: "bigint?",
+    price: "decimal?",
+    bornOn: "date?",
+    since: "dateTime?",
+    role: { type: "enum", values: ["admin", "editor"], optional: true },
+  } as const;
   const filtered = define(db, shape, ({ since, ...equal }) =>
     db.author.findMany({
       where: { ...equal, createdAt: { gte: since } },
@@ -110,13 +115,13 @@ test("an identifier of any format is found as its column stores it", async () =>
   const found = define(
     db,
     {
-      id: input.string(),
-      ksuid: input.string(),
-      cuid: input.string(),
-      nano: input.string(),
-      short: input.string(),
-      prefixed: input.string(),
-      units: input.decimal(),
+      id: "string",
+      ksuid: "string",
+      cuid: "string",
+      nano: "string",
+      short: "string",
+      prefixed: "string",
+      units: "decimal",
     },
     (where) => db.tag.findMany({ where })
   );
@@ -132,24 +137,253 @@ test("a plan is frozen JSON data, one object however often it is asked for", () 
   expect(Object.isFrozen(plan.statements[0]!.parts)).toBe(true);
 });
 
-test("a definition never changes under who shares it", () => {
-  const name = input.string();
-  expect(name.optional()["~"]).toEqual({ kind: "string", optional: true });
-  expect(name["~"]).toEqual({ kind: "string" });
-  expect(Object.isFrozen(name)).toBe(true);
+describe("an input is declared", () => {
+  /** What a program of `spec` takes, and gives its server to give. */
+  const slot = (spec: InputSpec) => {
+    const { inputs, bound = [] } = compiled(spec);
+    return { inputs, bound };
+  };
+  const compiled = (spec: InputSpec) =>
+    define(db, { x: spec }, ({ x }) =>
+      db.author.findMany({ where: { name: { in: x as string[] } } })
+    ).compile();
+
+  test.each<[InputString, InputObject, object]>([
+    ["string[]", { type: "string", list: true }, { list: true }],
+    [
+      "string[]?",
+      { type: "string", list: true, optional: true },
+      { list: true, optional: true },
+    ],
+  ])("as %s or as an object, alike", (text, object, facts) => {
+    const [one, other] = [compiled(text), compiled(object)];
+    expect(one.inputs).toEqual([{ name: "x", kind: "string", ...facts }]);
+    expect(other.id).toBe(one.id);
+    expect(other).toEqual(one);
+  });
+  test("bound, apart from what a caller gives", () => {
+    expect(slot("bound:string[]")).toEqual({
+      inputs: [],
+      bound: [{ name: "x", kind: "string", list: true }],
+    });
+    expect(compiled({ type: "string", list: true, bound: true })).toEqual(
+      compiled("bound:string[]")
+    );
+  });
+
+  const MODIFIED = [
+    ["", {}],
+    ["?", { optional: true }],
+    ["[]", { list: true }],
+    ["[]?", { list: true, optional: true }],
+    [" | null", { nullable: true }],
+    [" | null?", { nullable: true, optional: true }],
+    ["[] | null", { list: true, nullable: true }],
+    ["[] | null?", { list: true, nullable: true, optional: true }],
+  ] as const;
+  test.each([
+    ["string", "string"],
+    ["int", "int"],
+    ["number", "number"],
+    ["boolean", "boolean"],
+    ["bigint", "bigint"],
+    ["decimal", "decimal"],
+    ["dateTime", "datetime"],
+    ["date", "date"],
+    ["time", "time"],
+    ["blob", "blob"],
+    ["json", "json"],
+  ] as const)("%s, with each modifier", (type, kind) => {
+    for (const [marks, facts] of MODIFIED)
+      for (const bound of [{}, { bound: true }]) {
+        const text = `${"bound" in bound ? "bound:" : ""}${type}${marks}`;
+        const said = { kind, ...facts, ...bound };
+        expect(parseInputSpec("x", text)).toEqual(said);
+        expect(parseInputSpec("x", { type, ...facts, ...bound })).toEqual(said);
+      }
+  });
+  test("an order, and an enum of its values", () => {
+    expect(parseInputSpec("x", "order")).toEqual({ kind: "order" });
+    const maybe = { kind: "order", optional: true };
+    expect(parseInputSpec("x", "order?")).toEqual(maybe);
+    const object = { type: "order", optional: true };
+    expect(parseInputSpec("x", object)).toEqual(maybe);
+
+    const values = ["draft", "live"];
+    const status = { kind: "enum", enumValues: ["draft", "live"] };
+    const facts = parseInputSpec("x", values);
+    expect(facts).toEqual(status);
+    expect(parseInputSpec("x", { type: "enum", values })).toEqual(status);
+    // Its own copy, which who declared it cannot change.
+    values.push("gone");
+    expect(facts).toEqual(status);
+    const mine = { list: true, optional: true, nullable: true, bound: true };
+    expect(
+      parseInputSpec("x", { type: "enum", values: ["a"], ...mine })
+    ).toEqual({ kind: "enum", enumValues: ["a"], ...mine });
+  });
+  test("by `true` alone: `false` and `undefined` say nothing", () => {
+    const facts = parseInputSpec("x", {
+      type: "int",
+      optional: false,
+      nullable: false,
+      list: undefined,
+      bound: false,
+    });
+    expect(facts).toStrictEqual({ kind: "int" });
+    expect(Object.isFrozen(facts)).toBe(true);
+    const bare = Object.assign(Object.create(null), { type: "int" });
+    expect(parseInputSpec("x", bare)).toEqual({ kind: "int" });
+  });
+
+  test.each([
+    "",
+    "str",
+    "datetime",
+    "object",
+    "toString",
+    "String",
+    "string|null",
+    "string??",
+    "string?[]",
+    "string[][]",
+    "string | null[]",
+    " string",
+    "string\n",
+    "bound:",
+    "bound:bound:string",
+    "string:bound",
+  ])("never as the text '%s'", (spec) => {
+    expect(refused(spec)).toMatch(
+      `UnsupportedOperationError: Input 'x' ('${spec}') has no known type: write one of string, int`
+    );
+  });
+  test.each<[string, unknown, string]>([
+    ["a list of orders", "order[]", "('order[]') takes no 'list'"],
+    ["an order or null", "order | null", "takes no 'nullable'"],
+    ["a bound order", "bound:order", "('bound:order') takes no 'bound'"],
+    ["an order object's list", { type: "order", list: false }, "no 'list'"],
+    ["an enum by its name", "enum", "('enum') must list the values"],
+    ["an enum of nothing", [], "must list the values of its enum"],
+    ["an enum of numbers", ["a", 1], "each a string"],
+    // biome-ignore lint/suspicious/noSparseArray: a hole is no value.
+    ["an enum with a hole", ["a", , "b"], "each a string"],
+    ["an enum object without values", { type: "enum" }, "must list the values"],
+    [
+      "an enum object of one text",
+      { type: "enum", values: "draft" },
+      "must list the values",
+    ],
+    [
+      "values of what is no enum",
+      { type: "string", values: ["a"] },
+      "takes no 'values'",
+    ],
+    [
+      "a key no input has",
+      { type: "string", minLength: 1 },
+      "Input 'x' takes no 'minLength'.",
+    ],
+    ["a symbol", { type: "string", [Symbol("s")]: 1 }, "takes no 'Symbol(s)'"],
+    [
+      "a modifier in text",
+      { type: "string", optional: "true" },
+      "must say 'optional' with a boolean",
+    ],
+    [
+      "a modifier that is null",
+      { type: "string", nullable: null },
+      "must say 'nullable' with a boolean",
+    ],
+    [
+      "a modifier in a number",
+      { type: "string", list: 1 },
+      "must say 'list' with a boolean",
+    ],
+    ["an unknown type", { type: "datetime" }, "has no known type"],
+    ["a text for a type", { type: "string?" }, "has no known type"],
+    ["no type", {}, "has no known type"],
+    ["null", null, "has no known type"],
+    ["undefined", undefined, "has no known type"],
+    ["a number", 1, "has no known type"],
+    ["a function", () => "string", "has no known type"],
+    [
+      "a class",
+      new (class {
+        type = "string";
+      })(),
+      "has no known type",
+    ],
+    ["an inherited type", Object.create({ type: "string" }), "no known type"],
+  ])("never as %s", (_name, spec, message) => {
+    expect(refused(spec)).toMatch(message);
+    expect(refused(spec)).toMatch("UnsupportedOperationError: Input 'x'");
+  });
+  const refused = (spec: unknown) =>
+    refusal({ x: spec } as InputShape, (_, client) => client.author.count());
+
+  test.each<[string, unknown]>([
+    ["a list", ["string"]],
+    ["null", null],
+    ["undefined", undefined],
+    ["a text", "string"],
+    ["a function", () => db.author.count()],
+    ["a map", new Map([["x", "string"]])],
+  ])("in a plain object, not %s", (_name, shape) => {
+    expect(
+      refusal(shape as InputShape, (_, client) => client.author.count())
+    ).toMatch(
+      "UnsupportedOperationError: A program names its inputs in a plain object"
+    );
+  });
+});
+
+describe("a program without inputs is described alone", () => {
+  test("as one operation", async () => {
+    const counted = define(db, () => db.author.count());
+    expect(await counted()).toBe(await db.author.count());
+    expect(counted.compile()).toEqual(
+      define(db, {}, () => db.author.count()).compile()
+    );
+  });
+  test("as several steps", async () => {
+    const raised = define(db, (step) => {
+      const first = step(
+        db.author.findFirstOrThrow({ orderBy: { id: "asc" } })
+      );
+      return step(db.author.findMany({ where: { id: first.id } }));
+    });
+    expect(await raised()).toEqual([
+      await db.author.findFirst({ orderBy: { id: "asc" } }),
+    ]);
+  });
+  test("on a client whose actor its server gives", async () => {
+    const governed = db.$extends(
+      permissions({
+        actor: v.object({ name: v.string() }),
+        models: { author: { read: { name: { actor: "name" } } } },
+      })
+    );
+    const mine = define(governed, () => governed.author.count());
+    expect(await mine({}, { actor: { name: "Ada" } })).toBe(
+      await db.author.count({ where: { name: "Ada" } })
+    );
+    // @ts-expect-error -- its actor is the server's to give
+    await expect(mine({})).rejects.toThrow("actor");
+  });
 });
 
 const same = (error: any) => error;
 
 describe("a call raises what the operation raises", () => {
   test("for a row that is not there", async () => {
-    const one = define(db, { name: input.string() }, ({ name }) =>
+    const one = define(db, { name: "string" }, ({ name }) =>
       db.author.findFirstOrThrow({ where: { name } })
     );
     await expect(one({ name: "none" })).rejects.toThrow(NotFoundError);
   });
   test("for an input its column does not take", async () => {
-    const one = define(db, { id: input.string() }, ({ id }) =>
+    const one = define(db, { id: "string" }, ({ id }) =>
       db.author.findUnique({ where: { id } })
     );
     const refused = one({ id: "no ulid" });
@@ -264,7 +498,6 @@ const refusal = (
   return "accepted";
 };
 const id = "01HV0000000000000000000100";
-const [text, int, order] = [input.string(), input.int(), input.order()];
 
 const CUSTOM_PARSER =
   "UnsupportedOperationError: A program cannot run on a driver with a custom result parser.";
@@ -279,31 +512,31 @@ describe("refused when the program is defined", () => {
   test.each<[string, InputShape, (inputs: Anything) => unknown, string]>([
     [
       "a selected field",
-      { x: input.boolean() },
+      { x: "boolean" },
       ({ x }) => ({ select: { id: x } }),
       "'x' at 'select.id' cannot stand there",
     ],
     [
       "an included relation",
-      { x: input.boolean() },
+      { x: "boolean" },
       ({ x }) => ({ include: { posts: x } }),
       "'x' at 'include.posts' cannot stand there",
     ],
     [
       "an omitted field",
-      { x: input.boolean() },
+      { x: "boolean" },
       ({ x }) => ({ omit: { id: x } }),
       "'x' at 'omit.id' cannot stand there",
     ],
     [
       "a distinct",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ distinct: [x] }),
       "'x' at 'distinct.0' cannot stand there",
     ],
     [
       "a depth of recursion",
-      { x: int },
+      { x: "int" },
       ({ x }) => ({
         select: { id: true, reports: { recurse: { depth: x } } },
       }),
@@ -311,7 +544,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "an order its schema refuses in a sentence",
-      { x: order },
+      { x: "order" },
       ({ x }) => ({
         include: { posts: { orderBy: { _rank: { by: [{ title: x }] } } } },
       }),
@@ -319,25 +552,25 @@ describe("refused when the program is defined", () => {
     ],
     [
       "a whole where",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: x }),
       "'x' at 'where' cannot stand there",
     ],
     [
       "a JSON path",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: { meta: { path: [x], equals: 1 } } }),
       "'x' at 'where.meta.path.0' cannot stand there",
     ],
     [
       "a list compared insensitively",
-      { x: text.list() },
+      { x: "string[]" },
       ({ x }) => ({ where: { name: { in: x, mode: "insensitive" } } }),
       "cannot be a list compared insensitively",
     ],
     [
       "one, under a not",
-      { x: text.list() },
+      { x: "string[]" },
       ({ x }) => ({
         where: { name: { mode: "insensitive", not: { notIn: x } } },
       }),
@@ -345,49 +578,49 @@ describe("refused when the program is defined", () => {
     ],
     [
       "one value for a list operator",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: { name: { in: x } } }),
-      "must be declared a `.list()`",
+      "must be declared a list (`[]`)",
     ],
     [
       "a list for one value",
-      { x: text.list() },
+      { x: "string[]" },
       ({ x }) => ({ where: { name: x } }),
       "cannot be sent to this database there",
     ],
     [
       "a variable order beside a cursor",
-      { x: order },
+      { x: "order" },
       ({ x }) => ({ orderBy: { age: x }, cursor: { id } }),
       "cannot vary beside a cursor or a distinct",
     ],
     [
       "a variable order beside a distinct",
-      { x: order },
+      { x: "order" },
       ({ x }) => ({ orderBy: { age: x }, distinct: ["age"] }),
       "cannot vary beside a cursor or a distinct",
     ],
     [
       "a variable take beside a cursor",
-      { x: int },
+      { x: "int" },
       ({ x }) => ({ take: x, cursor: { id } }),
       "cannot vary beside a cursor or a distinct",
     ],
     [
       "a variable take beside a distinct",
-      { x: int },
+      { x: "int" },
       ({ x }) => ({ take: x, distinct: ["age"] }),
       "cannot vary beside a cursor or a distinct",
     ],
     [
       "an order that may be left out of a relation's term",
-      { x: order.optional() },
+      { x: "order?" },
       ({ x }) => ({ orderBy: { posts: { _count: x } } }),
       "cannot be optional inside a term of an order",
     ],
     [
       "more orders of one list than are written",
-      Object.fromEntries([..."abcdefg"].map((name) => [name, order])),
+      Object.fromEntries([..."abcdefg"].map((name) => [name, "order"])),
       (inputs) => ({
         orderBy: ["age", "name", "nick", "score", "big", "price", "rate"].map(
           (field, index) => ({ [field]: inputs["abcdefg"[index]!] })
@@ -397,49 +630,49 @@ describe("refused when the program is defined", () => {
     ],
     [
       "a direction that is no order",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ orderBy: { age: x } }),
-      "must be declared `input.order()`",
+      'must be declared "order"',
     ],
     [
       "a take that is no int",
-      { x: input.number() },
+      { x: "number" },
       ({ x }) => ({ take: x }),
-      "must be declared `input.int()`",
+      'must be declared "int"',
     ],
     [
       "a null take",
-      { x: int.nullable() },
+      { x: "int | null" },
       ({ x }) => ({ take: x }),
       "cannot be nullable",
     ],
     [
       "another kind than the column's",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: { age: x } }),
       "is string, and its column takes int",
     ],
     [
       "enum values the column does not have",
-      { x: input.enum(["admin", "god"]) },
+      { x: ["admin", "god"] },
       ({ x }) => ({ where: { role: x } }),
       "declares 'god', which its enum does not have",
     ],
     [
       "one decimal for two scales",
-      { x: input.decimal() },
+      { x: "decimal" },
       ({ x }) => ({ where: { price: x, rate: x } }),
       "different domains (decimal)",
     ],
     [
       "one identifier of two formats",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: { id: x, external: x } }),
       "different domains (id)",
     ],
     [
       "one text for an identifier and a plain column",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: { id: x, name: x } }),
       "different domains (id)",
     ],
@@ -448,38 +681,38 @@ describe("refused when the program is defined", () => {
         operator
       ): [string, InputShape, (inputs: Anything) => unknown, string] => [
         `a null for ${operator}`,
-        { x: text.nullable() },
+        { x: "string | null" },
         ({ x }) => ({ where: { nick: { [operator]: x } } }),
         "cannot be nullable",
       ]
     ),
     [
       "a null for a required column",
-      { x: text.nullable() },
+      { x: "string | null" },
       ({ x }) => ({ where: { name: x } }),
       "cannot be nullable",
     ],
     [
       "a computed number",
-      { x: int },
+      { x: "int" },
       ({ x }) => ({ take: x + 1 }),
       "TypeError: Input 'x' has no value while a program is defined",
     ],
     [
       "a composed text",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: { name: `%${x}` } }),
       "TypeError: Input 'x' has no value while a program is defined",
     ],
     [
       "a text made JSON",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: { name: JSON.stringify({ x }) } }),
       "TypeError: Input 'x' has no value while a program is defined",
     ],
     [
       "a filtered field",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: { [x]: 1 } }),
       "TypeError: Input 'x' has no value while a program is defined",
     ],
@@ -499,19 +732,19 @@ describe("refused when the program is defined", () => {
   >([
     [
       "a grouped field",
-      { x: text },
+      { x: "string" },
       ({ x }, client) => client.author.groupBy({ by: [x] }),
       "'x' at 'by.0' cannot stand there",
     ],
     [
       "a unique row that may be unnamed",
-      { x: text.optional() },
+      { x: "string?" },
       ({ x }, client) => client.author.findUnique({ where: { id: x } }),
       "cannot be optional",
     ],
     [
       "a take of one row",
-      { x: int },
+      { x: "int" },
       ({ x }, client) => client.author.findFirst({ take: x }),
       "'x' at 'take' cannot stand there",
     ],
@@ -539,7 +772,7 @@ describe("refused when the program is defined", () => {
 
   test("an input no place names", () => {
     expect(
-      refusal({ name: text, price: input.decimal() }, ({ name }, client) =>
+      refusal({ name: "string", price: "decimal" }, ({ name }, client) =>
         client.author.count({ where: { name } })
       )
     ).toBe(
@@ -608,7 +841,7 @@ describe("refused when the program is defined", () => {
     });
     expect(
       refusal(
-        { x: text },
+        { x: "string" },
         ({ x }, { titles }) => titles.findUnique({ where: { title: x } }),
         client as never
       )
@@ -651,9 +884,9 @@ describe("each database is sent its own form", () => {
       define(
         client,
         {
-          names: input.string().list(),
-          take: int.optional(),
-          skip: int.optional(),
+          names: "string[]",
+          take: "int?",
+          skip: "int?",
         },
         ({ names, take, skip }) =>
           client.author.findMany({
@@ -701,31 +934,31 @@ describe("PostgreSQL alone", () => {
   test.each<[string, InputShape, (inputs: Anything) => unknown, string]>([
     [
       "a fused order",
-      { x: int },
+      { x: "int" },
       ({ x }) => ({ take: 2, skip: x, orderBy: { _rank: { by: [titled] } } }),
       "'x' at 'skip' cannot vary beside `orderBy._rank`.",
     ],
     [
       "the depth of a fused order",
-      { x: int },
+      { x: "int" },
       ({ x }) => ({ orderBy: { _rank: { by: [titled], candidates: x } } }),
       "'x' at 'orderBy._rank.candidates' cannot stand there",
     ],
     [
       "the count of an approximate search",
-      { x: int },
+      { x: "int" },
       ({ x }) => ({ take: x, orderBy: near({ approximate: true }) }),
       "'x' at 'take' cannot vary an approximate vector search.",
     ],
     [
       "a searched text",
-      { x: text },
+      { x: "string" },
       ({ x }) => ({ where: { title: { search: { query: x } } } }),
       "'x' at 'where.title.search.query' cannot stand there",
     ],
     [
       "a searched vector",
-      { x: input.number().list() },
+      { x: "number[]" },
       ({ x }) => ({ orderBy: near({ to: x }) }),
       "'x' at 'orderBy.at._distance.to' cannot stand there",
     ],
@@ -739,13 +972,13 @@ describe("PostgreSQL alone", () => {
     ).toMatch(message);
   });
   test("a list nothing else orders is unordered without its order", () => {
-    const { statements } = define(client, { x: order.optional() }, ({ x }) =>
+    const { statements } = define(client, { x: "order?" }, ({ x }) =>
       client.loose.findMany({ select: { code: true }, orderBy: { title: x } })
     ).compile();
     expect(JSON.stringify(statements)).toContain(`"absent":["(SELECT NULL)"]`);
   });
   test("skip may vary on an approximate vector search when take and order are fixed", () => {
-    const plan = define(client, { x: int }, ({ x }) =>
+    const plan = define(client, { x: "int" }, ({ x }) =>
       client.doc.findMany({
         select: { code: true },
         take: 5,
@@ -796,7 +1029,7 @@ describe("the parameters of an SQL fragment", () => {
     expect(binds).toEqual([{ k: "const", v: "2" }]);
   });
   test("are no input, and nothing JSON cannot hold", () => {
-    expect(filtered(undefined, { x: int })).toMatch(
+    expect(filtered(undefined, { x: "int" })).toMatch(
       "Input 'x' cannot stand inside an SQL fragment"
     );
     expect(filtered({ a: 1 })).toMatch("a parameter that JSON cannot hold");
@@ -808,7 +1041,7 @@ describe("Cloudflare D1", () => {
   test("a statement that references more relations than it reads is refused when the program is defined", () => {
     expect(
       refusal(
-        { x: text.optional() },
+        { x: "string?" },
         ({ x }, client) =>
           client.author.findMany({
             where: {
@@ -824,7 +1057,7 @@ describe("Cloudflare D1", () => {
   test("a statement that may outgrow it is refused when the program is defined", () => {
     expect(
       refusal(
-        { x: text },
+        { x: "string" },
         ({ x }, client) =>
           client.author.findMany({
             where: { OR: Array.from({ length: 3000 }, () => ({ nick: x })) },
@@ -834,7 +1067,7 @@ describe("Cloudflare D1", () => {
     ).toMatch("may exceed the 100000 bytes D1 takes");
   });
   test("more members than it binds are refused by name", async () => {
-    const some = define(d1, { ages: int.list() }, ({ ages }) =>
+    const some = define(d1, { ages: "int[]" }, ({ ages }) =>
       d1.author.findMany({ where: { age: { in: ages } } })
     );
     await expect(some({ ages: [1, 2] })).resolves.toEqual([]);
@@ -847,7 +1080,7 @@ describe("Cloudflare D1", () => {
 describe("a statement of more places than its client binds", () => {
   const sixty = Array.from({ length: 60 }, (_, index) => index);
   const twice = <TClient extends ProgramReadClient>(client: TClient) =>
-    define(client, { list: int.list() }, ({ list }) =>
+    define(client, { list: "int[]" }, ({ list }) =>
       client.author.findMany({
         where: { OR: [{ age: { in: list } }, { NOT: { age: { in: list } } }] },
       })
@@ -886,7 +1119,7 @@ describe("a statement of more places than its client binds", () => {
       client.author.findMany({
         where: { OR: Array.from({ length: 101 }, () => ({ nick: name })) },
       });
-    const program = define(client, { name: text }, everywhere);
+    const program = define(client, { name: "string" }, everywhere);
     await program({ name: "a" });
     await everywhere({ name: "a" });
     const [[sql, params], [, direct]] = sent as [

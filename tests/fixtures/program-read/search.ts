@@ -2,7 +2,6 @@
 import { createClient } from "@client/client";
 import type { AnyDriver } from "@drivers/exports";
 import { s } from "@schema";
-import { input } from "@src/program";
 import { type ProgramReads, readsOf } from "./corpus";
 
 const TEXTS = [
@@ -41,7 +40,7 @@ export const textReads: ProgramReads<ReturnType<typeof articles>> = {
     const kinds = [{ kind: "memo" }, { kind: "note" }];
     read(
       "a full-text filter",
-      { kind: input.string().optional(), take: input.int() },
+      { kind: "string?", take: "int" },
       ({ kind, take }) =>
         db.article.findMany({
           where: { kind, body: { search: "budget" } },
@@ -52,7 +51,7 @@ export const textReads: ProgramReads<ReturnType<typeof articles>> = {
     );
     read(
       "an order by relevance",
-      { kind: input.string(), skip: input.int().optional() },
+      { kind: "string", skip: "int?" },
       ({ kind, skip }) =>
         db.article.findMany({
           select: { id: true, _relevance: true },
@@ -64,7 +63,7 @@ export const textReads: ProgramReads<ReturnType<typeof articles>> = {
     );
     read(
       "an order that fuses rankings, in a fixed window",
-      { kind: input.string() },
+      { kind: "string" },
       ({ kind }) =>
         db.article.findMany({
           select: { id: true, _score: true, _relevance: true },
@@ -116,7 +115,7 @@ export const vectorReads: ProgramReads<ReturnType<typeof chunks>> = {
     const near = { to: [1, 0, 0], metric: "cosine" as const };
     read(
       "the vectors nearest a fixed one",
-      { kind: input.string().optional(), take: input.int() },
+      { kind: "string?", take: "int" },
       ({ kind, take }) =>
         db.chunk.findMany({
           select: { id: true, body: true, embedding: { _distance: near } },
@@ -128,7 +127,7 @@ export const vectorReads: ProgramReads<ReturnType<typeof chunks>> = {
     );
     read(
       "whole vectors, found approximately",
-      { skip: input.int() },
+      { skip: "int" },
       ({ skip }) =>
         db.chunk.findMany({
           orderBy: { embedding: { _distance: { ...near, approximate: true } } },
@@ -139,7 +138,7 @@ export const vectorReads: ProgramReads<ReturnType<typeof chunks>> = {
     );
     read(
       "text and vector fused, in a fixed window",
-      { kind: input.string() },
+      { kind: "string" },
       ({ kind }) =>
         db.chunk.findMany({
           select: { id: true, _score: true, _distance: true, _relevance: true },

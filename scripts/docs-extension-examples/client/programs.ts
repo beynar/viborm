@@ -3,13 +3,14 @@
 import { s } from "viborm";
 import { permissions } from "viborm/permissions";
 import { createClient } from "viborm/pg";
-import { define, input, type PlanFingerprint } from "viborm/program";
+import { define, type PlanFingerprint } from "viborm/program";
 import { v } from "viborm/validation";
 
 const post = s.model({
   id: s.string().id().ulid(),
   title: s.string(),
   published: s.boolean().default(false),
+  status: s.enum(["draft", "live"]).default("draft"),
   authorId: s.string(),
   createdAt: s.dateTime().now(),
 });
@@ -30,7 +31,7 @@ const db = createClient({ schema: { post, account, ledger, policyVersion } });
 
 const transfer = define(
   db,
-  { from: input.string(), to: input.string(), amount: input.int() },
+  { from: "string", to: "string", amount: "int" },
   ({ from }) => db.account.findMany({ where: { id: from } })
 );
 declare const session: { userId: string };

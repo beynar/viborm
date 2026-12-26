@@ -266,7 +266,7 @@ export class ProgramQueries extends SqlQueries {
     const emptied = EMPTIED.has(operator);
     if (nullable && token instanceof Made)
       token.refuse("may be null, which a filter asks for apart");
-    if (emptied && !list) token.refuse("must be declared a `.list()`");
+    if (emptied && !list) token.refuse("must be declared a list (`[]`)");
     if (nullable && ORDERED.has(operator))
       token.refuse("cannot be nullable: nothing is ordered against a null");
     const given = prepare(token.settled());
@@ -736,7 +736,7 @@ export class ProgramQueries extends SqlQueries {
         token.facts.list ||
         token.facts.nullable
       )
-        token.refuse("must be declared `input.order()`");
+        token.refuse('must be declared "order"');
       vary(token, "order", ["asc", "desc"]);
     }
     if (take) vary(take, "sign", ["neg", "pos"]);

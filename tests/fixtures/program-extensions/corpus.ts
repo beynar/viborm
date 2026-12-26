@@ -10,7 +10,7 @@ import type { AnyDriver } from "@drivers/exports";
 import { arg, defaults, extension } from "@extensions";
 import { s } from "@schema";
 import { permissions } from "@src/permissions";
-import { define, input, type Program } from "@src/program";
+import { define, type Program } from "@src/program";
 import type { Send } from "@src/program/run-entry";
 import { softDelete } from "@src/soft-delete";
 import { portable } from "@tests/fixtures/program-read/portable.mjs";
@@ -336,11 +336,10 @@ const REFUSED = true;
 
 export function extensionCases(clients: ExtendedClients): Case[] {
   const { governed, soft, whole } = clients;
-  const id = input.string();
   const cases: Case[] = [];
 
   // --- permissions: what an actor reads ---
-  const listed = define(governed, { text: input.string() }, ({ text }) =>
+  const listed = define(governed, { text: "string" }, ({ text }) =>
     governed.project.findMany({
       where: { name: { contains: text } },
       orderBy: { id: "asc" },
@@ -404,7 +403,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
       );
   }
   // --- a field its actor may not read ---
-  const selected = define(governed, { id }, (where) =>
+  const selected = define(governed, { id: "string" }, (where) =>
     governed.project.findUnique({
       where,
       select: { id: true, budget: true, $access: ["full"] },
@@ -425,7 +424,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         actor === ann
       )
     );
-  const compared = define(governed, { least: input.int() }, ({ least }) =>
+  const compared = define(governed, { least: "int" }, ({ least }) =>
     governed.project.aggregate({
       where: { OR: [{ budget: { gte: least } }, { name: "alpha" }] },
       _count: true,
@@ -448,7 +447,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
       )
     );
 
-  const ranked = define(governed, { least: input.int() }, ({ least }) =>
+  const ranked = define(governed, { least: "int" }, ({ least }) =>
     governed.task.findMany({
       where: { rank: { gte: least } },
       orderBy: [{ rank: "desc" }, { id: "asc" }],
@@ -467,7 +466,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
   // --- permissions: what an actor writes ---
   const opened = define(
     governed,
-    { id, name: input.string(), ownerId: input.string() },
+    { id: "string", name: "string", ownerId: "string" },
     (data) =>
       governed.project.create({ data: { ...data, orgId: "o1", budget: 3 } })
   );
@@ -493,7 +492,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
   }
   const renamed = define(
     governed,
-    { id, name: input.string() },
+    { id: "string", name: "string" },
     ({ id: of, name }) =>
       governed.project.update({ where: { id: of }, data: { name } })
   );
@@ -528,7 +527,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
     );
   const given = define(
     governed,
-    { id, ownerId: input.string() },
+    { id: "string", ownerId: "string" },
     ({ id: of, ownerId }) =>
       governed.project.update({
         where: { id: of },
@@ -557,7 +556,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
     );
   const moved = define(
     governed,
-    { id, parentId: input.string() },
+    { id: "string", parentId: "string" },
     ({ id: of, parentId }) =>
       governed.project.update({ where: { id: of }, data: { parentId } })
   );
@@ -581,14 +580,11 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         refused
       )
     );
-  const tasked = define(
-    governed,
-    { projectId: input.string() },
-    ({ projectId }) =>
-      governed.task.create({
-        data: { title: "new", projectId },
-        include: { project: true },
-      })
+  const tasked = define(governed, { projectId: "string" }, ({ projectId }) =>
+    governed.task.create({
+      data: { title: "new", projectId },
+      include: { project: true },
+    })
   );
   for (const [name, projectId, refused] of [
     ["its own project", "p1", false],
@@ -609,7 +605,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         refused
       )
     );
-  const all = define(governed, { name: input.string() }, ({ name }) =>
+  const all = define(governed, { name: "string" }, ({ name }) =>
     governed.project.updateMany({ where: {}, data: { name } })
   );
   for (const [who, actor] of Object.entries({ ann, root, guest }))
@@ -620,7 +616,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
           .project.updateMany({ where: {}, data: { name: "z" } })
       )
     );
-  const told = define(governed, { open: input.boolean() }, ({ open }) =>
+  const told = define(governed, { open: "boolean" }, ({ open }) =>
     governed.notice.update({ where: { id: 1 }, data: { open } })
   );
   for (const open of [true, false])
@@ -634,7 +630,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
           governed.$as(ann).notice.update({ where: { id: 1 }, data: { open } })
       )
     );
-  const held = define(governed, { title: input.string() }, ({ title }) =>
+  const held = define(governed, { title: "string" }, ({ title }) =>
     governed.project.updateMany({
       where: { tasks: { some: { title } } },
       data: { name: "held" },
@@ -665,7 +661,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
             })
       )
     );
-  const removed = define(governed, { title: input.string() }, ({ title }) =>
+  const removed = define(governed, { title: "string" }, ({ title }) =>
     governed.task.deleteMany({ where: { title } })
   );
   for (const title of ["a", "c"])
@@ -677,7 +673,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
   // --- several steps, all of them or none ---
   const planned = define(
     governed,
-    { id, title: input.string(), ownerId: input.string().bound() },
+    { id: "string", title: "string", ownerId: "bound:string" },
     ({ id: of, title, ownerId }, step) => {
       const owned = step(
         governed.project.findFirstOrThrow({ where: { id: of, ownerId } })
@@ -735,7 +731,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
     cases.push(
       made(
         `projects, ${name}`,
-        define(soft, { org: input.string() }, ({ org }) =>
+        define(soft, { org: "string" }, ({ org }) =>
           soft.project.findMany({ ...query, where: { orgId: org } })
         ),
         { org: "o1" },
@@ -753,7 +749,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
       )
     );
   }
-  const dropped = define(soft, { id }, (where) =>
+  const dropped = define(soft, { id: "string" }, (where) =>
     soft.project.delete({ where })
   );
   for (const [name, of, refused] of [
@@ -774,10 +770,10 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         refused
       )
     );
-  const swept = define(soft, { title: input.string() }, ({ title }) =>
+  const swept = define(soft, { title: "string" }, ({ title }) =>
     soft.task.deleteMany({ where: { title: { gte: title } } })
   );
-  const sweptProjects = define(soft, { ids: id.list() }, ({ ids }) =>
+  const sweptProjects = define(soft, { ids: "string[]" }, ({ ids }) =>
     soft.project.deleteMany({ where: { id: { in: ids } } })
   );
   cases.push(
@@ -801,11 +797,13 @@ export function extensionCases(clients: ExtendedClients): Case[] {
       REFUSED
     )
   );
-  const back = define(soft, { id }, (where) => soft.project.restore({ where }));
-  const purged = define(soft, { id }, (where) =>
+  const back = define(soft, { id: "string" }, (where) =>
+    soft.project.restore({ where })
+  );
+  const purged = define(soft, { id: "string" }, (where) =>
     soft.project.purge({ where, select: { id: true, name: true } })
   );
-  const hard = define(soft, { id }, (where) =>
+  const hard = define(soft, { id: "string" }, (where) =>
     soft.project.delete({ where, mode: "hard" })
   );
   for (const [of, refused] of [
@@ -834,10 +832,10 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         refused
       )
     );
-  const backAll = define(soft, { since: input.dateTime() }, ({ since }) =>
+  const backAll = define(soft, { since: "dateTime" }, ({ since }) =>
     soft.task.restoreMany({ where: { deletedAt: { gte: since } } })
   );
-  const purgedAll = define(soft, { title: input.string() }, ({ title }) =>
+  const purgedAll = define(soft, { title: "string" }, ({ title }) =>
     soft.task.purgeMany({ where: { title: { gte: title } } })
   );
   cases.push(
@@ -853,20 +851,23 @@ export function extensionCases(clients: ExtendedClients): Case[] {
   );
 
   // --- all of them ---
-  const page = define(whole, { take: input.int() }, ({ take }) =>
+  const page = define(whole, { take: "int" }, ({ take }) =>
     whole.project.findMany({
       take,
       include: { tasks: true, $access: ["update"] },
     })
   );
-  const removal = define(whole, { id }, (where) =>
+  const removal = define(whole, { id: "string" }, (where) =>
     whole.project.delete({ where })
   );
-  const entry = define(whole, { id, name: input.string() }, (data) =>
+  const entry = define(whole, { id: "string", name: "string" }, (data) =>
     whole.project.create({ data: { ...data, orgId: "o1", ownerId: "ann" } })
   );
-  const edit = define(whole, { id, name: input.string() }, ({ id: of, name }) =>
-    whole.project.update({ where: { id: of }, data: { name } })
+  const edit = define(
+    whole,
+    { id: "string", name: "string" },
+    ({ id: of, name }) =>
+      whole.project.update({ where: { id: of }, data: { name } })
   );
   for (const [who, actor] of Object.entries({ ann, root }))
     cases.push(
@@ -905,7 +906,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
             .project.update({ where: { id: "p1" }, data: { name: "n" } })
       )
     );
-  const work = define(whole, { projectId: input.string() }, ({ projectId }) =>
+  const work = define(whole, { projectId: "string" }, ({ projectId }) =>
     whole.task.create({ data: { title: "n", projectId } })
   );
   cases.push(

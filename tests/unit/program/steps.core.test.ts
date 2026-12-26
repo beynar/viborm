@@ -10,12 +10,7 @@ import { PgDriver } from "@drivers/pg";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import { ValidationError } from "@errors";
 import { s } from "@schema";
-import {
-  type CompiledPlan,
-  define,
-  type InputShape,
-  input,
-} from "@src/program";
+import { type CompiledPlan, define, type InputShape } from "@src/program";
 import { sqliteSend } from "@src/program/run-entry";
 import {
   programWriteClient,
@@ -27,9 +22,6 @@ import {
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import Database from "better-sqlite3";
 import { beforeAll, describe, expect, test, vi } from "vitest";
-
-const text = input.string();
-const int = input.int();
 
 const owner = s
   .model({
@@ -174,7 +166,7 @@ describe("a plan", () => {
 
   test("a value known when it is defined is written where it is read", () => {
     const passed = (client: typeof db) =>
-      define(client, { text }, ({ text: id }, step) => {
+      define(client, { text: "string" }, ({ text: id }, step) => {
         const made = step(
           client.account.create({
             data: { id, ownerId: "o", email: "e", balance: 1 },
@@ -223,7 +215,7 @@ describe("the row a program goes on from", () => {
   /** What finds a fact by none of its keys, on the client's database. */
   const first = (client: typeof db) =>
     written(
-      define(client, { word: text }, ({ word }, step) => {
+      define(client, { word: "string" }, ({ word }, step) => {
         const { slug } = step(
           client.fact.findFirstOrThrow({
             where: { word },
@@ -321,7 +313,7 @@ describe("the row a program goes on from", () => {
 
 test("a row created that nobody reads is one statement", () => {
   const three = (client: typeof db) =>
-    define(client, { x: text }, ({ x }, step) => {
+    define(client, { x: "string" }, ({ x }, step) => {
       step(client.note.create({ data: { text: x } }));
       step(client.note.create({ data: { text: x } }));
       step(client.note.create({ data: { text: "z" } }));
@@ -418,7 +410,7 @@ test("a client's upsert named by a Date writes one statement either way", async 
 });
 
 test("each call generates its own identifiers and instants", async () => {
-  const made = define(db, { label: text }, ({ label }) =>
+  const made = define(db, { label: "string" }, ({ label }) =>
     db.ticket.create({ data: { label } })
   );
   const first = await made({ label: "a" });
@@ -429,7 +421,7 @@ test("each call generates its own identifiers and instants", async () => {
   expect(second.openedAt.getTime()).toBeGreaterThan(first.openedAt.getTime());
   expect(second.touchedAt.getTime()).toBeGreaterThan(first.touchedAt.getTime());
   const { id } = first;
-  const touched = define(db, { id: text }, (where) =>
+  const touched = define(db, { id: "string" }, (where) =>
     db.ticket.update({ where, data: { label: "b" } })
   );
   const after = await touched({ id });
@@ -439,7 +431,7 @@ test("each call generates its own identifiers and instants", async () => {
 
 test("rows written at once each generate their own", async () => {
   await db.ticket.deleteMany();
-  const made = define(db, { label: text }, ({ label }) =>
+  const made = define(db, { label: "string" }, ({ label }) =>
     db.ticket.createMany({ data: [{ label }, { label }, { label: "z" }] })
   );
   expect(await made({ label: "a" })).toEqual({ count: 3 });
@@ -454,7 +446,7 @@ test("a day and an hour are generated as their columns hold them", async () => {
     driver: new SQLite3Driver({ client: new Database(":memory:") }),
   });
   await syncLiveSchema(dated);
-  const made = define(dated, { id: int }, ({ id }) =>
+  const made = define(dated, { id: "int" }, ({ id }) =>
     dated.days.create({ data: { id } })
   );
   const direct = await dated.days.create({ data: { id: 1 } });
@@ -468,13 +460,13 @@ test("a day and an hour are generated as their columns hold them", async () => {
 });
 
 test("a zero that divides, or that MySQL would generate a key for, is refused by the call", async () => {
-  const divided = define(db, { by: int }, ({ by }) =>
+  const divided = define(db, { by: "int" }, ({ by }) =>
     db.account.updateMany({ data: { balance: { divide: by } } })
   );
   const refused = divided({ by: 0 });
   await expect(refused).rejects.toThrow(ValidationError);
   await expect(refused).rejects.toMatchObject({ issues: [{ path: "by" }] });
-  const numbered = define(db, { id: int }, ({ id }) =>
+  const numbered = define(db, { id: "int" }, ({ id }) =>
     db.note.create({ data: { id, text: "n" } })
   );
   await expect(numbered({ id: 0 })).rejects.toThrow(ValidationError);
@@ -667,7 +659,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "an input no step names",
-      { x: text, y: int },
+      { x: "string", y: "int" },
       ({ x }, step, c) => {
         step(c.owner.create({ data: { ...A, nick: x } }));
         step(c.owner.deleteMany());
@@ -696,7 +688,7 @@ describe("refused when the program is defined", () => {
     // --- what must read first
     [
       "a connect by another key",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) =>
         c.thing.create({
           data: { label: "l", owner: { connect: { email: x } } },
@@ -705,7 +697,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "a connectOrCreate",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) =>
         c.thing.create({
           data: {
@@ -722,7 +714,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "an upsert of related rows",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) =>
         c.owner.upsert({
           where: { id: x },
@@ -733,7 +725,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "an upsert that updates related rows",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) =>
         c.owner.upsert({
           where: { id: x },
@@ -744,7 +736,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "an upsert of another key than it creates",
-      { x: text, y: text },
+      { x: "string", y: "string" },
       ({ x, y }, _, c) =>
         c.owner.upsert({
           where: { id: x },
@@ -755,7 +747,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "an update of the row it references",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) =>
         c.thing.update({
           where: { id: 1 },
@@ -780,7 +772,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "related rows updated by a filter",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) =>
         c.owner.update({
           where: { id: x },
@@ -796,19 +788,19 @@ describe("refused when the program is defined", () => {
     // --- what is written
     [
       "a CUID it would generate",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) => c.cuids.create({ data: { label: x } }),
       "Field 'id' uses auto-generated CUID2, which is not supported in compiled programs; pass the id as an input or use uuid/uuidv7/ulid/ksuid/nanoid.",
     ],
     [
       "a default of its own function",
-      { x: int },
+      { x: "int" },
       ({ x }, _, c) => c.custom.create({ data: { id: x } }),
       "Field 'label' uses a custom function default, which cannot be compiled into a program; pass it as an input.",
     ],
     [
       "an input judged by a schema of its own",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) => c.odd.create({ data: { id: "a", checked: x } }),
       "'x' at 'data.checked' cannot target a field with a custom `.schema()`.",
     ],
@@ -823,63 +815,63 @@ describe("refused when the program is defined", () => {
     ],
     [
       "a value that may be left out",
-      { x: text.optional() },
+      { x: "string?" },
       ({ x }, _, c) => c.owner.create({ data: { ...A, nick: x } }),
       "'x' at 'data.nick' cannot be optional in write data.",
     ],
     [
       "one, of a related row",
-      { x: text.optional() },
+      { x: "string?" },
       ({ x }, _, c) =>
         c.owner.create({ data: { ...A, things: { create: [{ label: x }] } } }),
       "'x' at 'data.things.create.0.label' cannot be optional in write data.",
     ],
     [
       "a null its field does not take",
-      { x: text.nullable() },
+      { x: "string | null" },
       ({ x }, _, c) => c.owner.create({ data: { id: x, email: "e" } }),
       "'x' at 'data.id' may be null, which its field does not take there.",
     ],
     [
       "a null to add",
-      { x: int.nullable() },
+      { x: "int | null" },
       ({ x }, _, c) =>
         c.odd.update({ where: { id: "a" }, data: { count: { increment: x } } }),
       "'x' at 'data.count.increment' may be null",
     ],
     [
       "a list for one value",
-      { x: text.list() },
+      { x: "string[]" },
       ({ x }, _, c) => c.owner.create({ data: { ...A, nick: x } }),
       "is a list, and its field holds one value",
     ],
     [
       "one value for a list",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) => c.odd.create({ data: { id: "a", tags: x } }),
-      "must be declared a `.list()`",
+      "must be declared a list (`[]`)",
     ],
     [
       "another kind than the column's",
-      { x: int },
+      { x: "int" },
       ({ x }, _, c) => c.owner.create({ data: { ...A, nick: x } }),
       "is int, and its column takes string",
     ],
     [
       "an enum value its column does not have",
-      { x: input.enum(["low", "top"]) },
+      { x: ["low", "top"] },
       ({ x }, _, c) => c.odd.create({ data: { id: "a", level: x } }),
       "declares 'top', which its enum does not have",
     ],
     [
       "a whole payload",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) => c.owner.create({ data: x }),
       "'x' at 'data' cannot stand there",
     ],
     [
       "a whole related row",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) =>
         c.owner.create({ data: { ...A, things: { create: x } } }),
       "'x' at 'data.things.create' cannot stand there",
@@ -939,7 +931,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "a key an update writes over",
-      { x: text },
+      { x: "string" },
       ({ x }, step, c) => {
         const row = step(
           c.owner.update({ where: { id: x }, data: { id: "z" } })
@@ -961,7 +953,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "a row of a model without a key",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) => c.loose.create({ data: { code: x, size: 1 } }),
       "Step 0 ('loose.create') cannot compile into a program: its model has no key.",
     ],
@@ -985,7 +977,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "rows of different fields, counted",
-      { x: text },
+      { x: "string" },
       ({ x }, _, c) =>
         c.owner.createMany({
           data: [{ ...A, things: { create: { label: x } } }],
@@ -1006,7 +998,7 @@ describe("refused when the program is defined", () => {
     const { pg: driver } = drivers();
     expect(
       refusal(
-        { x: text },
+        { x: "string" },
         ({ x }, _, c) =>
           c.remark.create({
             data: { id: 1, about: { post: { create: { id: 1, title: x } } } },
@@ -1037,7 +1029,7 @@ describe("refused when the program is defined", () => {
     const { pg: driver } = drivers();
     expect(
       refusal(
-        { id: int },
+        { id: "int" },
         ({ id }, _, c) => c.twin.create({ data: { kids: { create: { id } } } }),
         createClient({ schema: { twin, kid }, driver })
       )
@@ -1064,7 +1056,7 @@ describe("refused when the program is defined", () => {
   test("on MySQL, a computed key that is read back", () => {
     expect(
       refusal(
-        { by: int },
+        { by: "int" },
         ({ by }, _, c) =>
           c.thing.update({ where: { id: 1 }, data: { id: { increment: by } } }),
         oddly.mysql
@@ -1090,7 +1082,7 @@ describe("refused when the program is defined", () => {
   test("on MySQL, an upsert", () => {
     expect(
       refusal(
-        { x: text },
+        { x: "string" },
         ({ x }, _, c) =>
           c.owner.upsert({
             where: { id: x },

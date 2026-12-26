@@ -17,15 +17,15 @@ That gives you two things:
 ## Defining a program
 
 ```ts
-import { define, input } from "viborm/program";
+import { define } from "viborm/program";
 
 const feed = define(
   db,
   {
-    authorId: input.string(),
-    search: input.string().optional(),
-    by: input.order(),
-    take: input.int(),
+    authorId: "string",
+    search: "string?",
+    by: "order",
+    take: "int",
   },
   ({ authorId, search, by, take }) =>
     db.post.findMany({
@@ -41,35 +41,74 @@ const posts = await feed({ authorId: "u1", by: "desc", take: 20 });
 The inputs of a call and its answer are typed from the definition. What a
 program cannot hold is refused by `define`, never by a call.
 
-| Input | Takes |
+### Inputs
+
+An input is declared by the name of its type:
+
+| Type | Takes |
 | --- | --- |
-| `string()`, `int()`, `number()`, `boolean()`, `bigint()` | the value |
-| `decimal()` | a `Decimal` or its text |
-| `dateTime()`, `date()`, `time()` | a `Date` or its text |
-| `blob()`, `json()` | bytes, a JSON value |
-| `enum(["draft", "live"])` | one of the values |
-| `order()` | `"asc"` or `"desc"`, for an `orderBy` |
+| `"string"`, `"int"`, `"number"`, `"boolean"`, `"bigint"` | the value |
+| `"decimal"` | a `Decimal` or its text |
+| `"dateTime"`, `"date"`, `"time"` | a `Date` or its text |
+| `"blob"`, `"json"` | bytes, a JSON value |
+| `["draft", "live"]` | one of the values |
+| `"order"` | `"asc"` or `"desc"`, for an `orderBy` |
 
-An input is required unless you say otherwise:
+An input is required unless you say otherwise. Marks around the name change
+that, always in the order `bound:type[] | null?`:
 
-- `.optional()`: may be left out. The condition it stands in then says nothing, as `undefined` does in a normal call.
-- `.nullable()`: may be `null`.
-- `.list()`: a list, for `in`, `hasSome` and the like.
-- `.bound()`: given by your server, apart from the caller's inputs. See [server-bound values](#extensions-and-server-bound-values).
+| Mark | Example | Meaning |
+| --- | --- | --- |
+| `?` | `"string?"` | may be left out. The condition it stands in then says nothing, as `undefined` does in a normal call |
+| `\| null` | `"string \| null"` | may be `null` |
+| `[]` | `"string[]"` | a list, for `in`, `hasSome` and the like |
+| `bound:` | `"bound:string"` | given by your server, apart from the caller's inputs. See [server-bound values](#extensions-and-server-bound-values) |
 
-An optional or nullable input, a list that may be empty and an `order()` each
+`"order"` takes only `?`. A name or a mark that does not exist is a type error,
+and `define` refuses it as well.
+
+An input can also be an object, with one key for each mark. Use it for an enum
+that is optional or a list, and in code that generates programs:
+
+```ts
+const byStatus = define(
+  db,
+  {
+    authorId: { type: "string" },
+    statuses: { type: "enum", values: ["draft", "live"], list: true, optional: true },
+  },
+  ({ authorId, statuses }) =>
+    db.post.findMany({ where: { authorId, status: { in: statuses } } })
+);
+```
+
+The keys are `type`, `optional`, `nullable`, `list` and `bound`, and `values`
+for an enum. Any other key is refused. Every form is plain JSON, so the inputs
+of a program can come from a file or a database. Write `as const` after inputs
+you keep in a variable, to keep their types.
+
+A program that takes nothing leaves its inputs out:
+
+```ts
+const countPosts = define(db, () => db.post.count());
+
+const total = await countPosts();
+```
+
+An optional or nullable input, a list that may be empty and an `"order"` each
 change the SQL. The plan holds one fragment for each form, side by side, so
 its size grows with the number of such inputs and not with their combinations.
 
 ## Dependent steps
 
-`define` hands your function a second argument, `step`. Each operation passed
-to it runs in order, and its row can be used by the ones after:
+`define` hands your function `step` after the inputs, or alone when there are
+none. Each operation passed to it runs in order, and its row can be used by the
+ones after:
 
 ```ts
 const transfer = define(
   db,
-  { from: input.string(), to: input.string(), amount: input.int() },
+  { from: "string", to: "string", amount: "int" },
   ({ from, to, amount }, step) => {
     const debit = step(
       db.account.update({
@@ -185,7 +224,7 @@ const governed = db.$extends(
 
 const rename = define(
   governed,
-  { id: input.string(), title: input.string() },
+  { id: "string", title: "string" },
   ({ id, title }) => governed.post.update({ where: { id }, data: { title } })
 );
 
@@ -195,13 +234,13 @@ await rename({ id: "p1", title: "New" }, { actor: { userId: "u1" } });
 `run` takes the same second object after the inputs:
 `run(send, plan, inputs, { actor })`.
 
-For a value of your own that a caller must not choose, declare the input
-`.bound()`. It moves to that second argument, and is refused among the inputs:
+For a value of your own that a caller must not choose, mark the input
+`bound:`. It moves to that second argument, and is refused among the inputs:
 
 ```ts
 const mine = define(
   db,
-  { search: input.string(), ownerId: input.string().bound() },
+  { search: "string", ownerId: "bound:string" },
   ({ search, ownerId }) =>
     db.post.findMany({
       where: { authorId: ownerId, title: { contains: search } },
@@ -246,10 +285,10 @@ import { checkPrograms } from "viborm/program";
 
 const catalog = {
   published: (on: typeof db) =>
-    define(on, { authorId: input.string() }, ({ authorId }) =>
+    define(on, { authorId: "string" }, ({ authorId }) =>
       on.post.findMany({ where: { authorId, published: true } })
     ),
-  count: (on: typeof db) => define(on, {}, () => on.post.count()),
+  count: (on: typeof db) => define(on, () => on.post.count()),
 };
 
 const report = checkPrograms(db, catalog, previous);
@@ -285,7 +324,7 @@ const POLICY_VERSION = 1;
 
 const guarded = define(
   db,
-  { from: input.string(), amount: input.int() },
+  { from: "string", amount: "int" },
   ({ from, amount }, step) => {
     step(
       db.policyVersion.findUniqueOrThrow({

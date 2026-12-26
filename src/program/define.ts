@@ -16,15 +16,18 @@ import type { QueryEngine } from "@query-engine/query-engine";
 import type { Operation } from "@query-engine/raptor3/shared/schema";
 import { scalarsOf } from "@query-engine/raptor3/shared/terms";
 import { readTransactionOperation } from "@query-engine/transaction-operation";
+import { isPlainRecord } from "@validation/value-guards";
 import { type Asked, compileProgram } from "./compile";
 import { driverSend } from "./driver-send";
 import { isProgramError, type ProgramError } from "./error";
 import {
+  type ExactShape,
   Hole,
   type InputShape,
   type ProgramBound,
   type ProgramInput,
   type ProgramValues,
+  parseInputSpec,
 } from "./input";
 import { run } from "./run";
 import type { Declared } from "./statement";
@@ -93,33 +96,57 @@ type BoundOfClient<TDb> = ActorOfClient<TDb> &
     ? BoundArguments<X["args"]>
     : Record<never, never>);
 
-/** Everything the server gives: what the client binds, and the `.bound()` inputs. */
+/** Everything the server gives: what the client binds, and the `bound` inputs. */
 type ServerValues<TDb, TShape extends InputShape> = BoundOfClient<TDb> &
   ProgramBound<TShape> extends infer TBound
   ? { [K in keyof TBound]: TBound[K] }
   : never;
 
 /**
- * Compiles what `build` describes over `inputs`: the operation it returns, or
- * the ones it hands to `step`, which run in order, all of them or none. What a
- * program cannot hold is refused here, never at a call.
+ * Compiles what `build` describes over `inputs`, where it takes any: the
+ * operation it returns, or the ones it hands to `step`, which run in order, all
+ * of them or none. What a program cannot hold is refused here, never at a call.
  */
 export function define<
   TDb extends { readonly $driver: AnyDriver },
-  TShape extends InputShape,
   TAnswer extends ProgramAnswer,
 >(
   db: TDb,
-  inputs: TShape,
+  build: (step: ProgramStep) => TAnswer
+): Program<
+  Record<never, never>,
+  AnswerOf<TAnswer>,
+  ServerValues<TDb, Record<never, never>>
+>;
+export function define<
+  TDb extends { readonly $driver: AnyDriver },
+  const TShape extends InputShape,
+  TAnswer extends ProgramAnswer,
+>(
+  db: TDb,
+  inputs: TShape & ExactShape<TShape>,
   build: (args: ProgramValues<TShape>, step: ProgramStep) => TAnswer
-): Program<ProgramInput<TShape>, AnswerOf<TAnswer>, ServerValues<TDb, TShape>> {
-  type TResult = AnswerOf<TAnswer>;
-  type TBound = ServerValues<TDb, TShape>;
-  const isBound = ([, definition]: Declared[number]) =>
-    definition["~"].bound === true;
-  const declared: Declared = Object.entries(inputs).sort(
-    (one, other) => Number(isBound(one)) - Number(isBound(other))
-  );
+): Program<ProgramInput<TShape>, AnswerOf<TAnswer>, ServerValues<TDb, TShape>>;
+export function define(
+  db: object,
+  ...described:
+    | [build: (step: ProgramStep) => unknown]
+    | [inputs: InputShape, build: (args: never, step: ProgramStep) => unknown]
+): unknown {
+  const [inputs, build] =
+    described.length === 1
+      ? [{}, (_: never, step: ProgramStep) => described[0](step)]
+      : described;
+  if (!isPlainRecord(inputs))
+    return refuse(
+      'A program names its inputs in a plain object: `define(db, { id: "string" }, (args) => ...)`.'
+    );
+  const declared: Declared = Object.entries(inputs)
+    .map(([name, spec]) => [name, parseInputSpec(name, spec)] as const)
+    .sort(
+      ([, one], [, other]) =>
+        Number(one.bound === true) - Number(other.bound === true)
+    );
   const holes = Object.fromEntries(
     declared.map(([name], index) => [name, new Hole(index, name)])
   );
@@ -132,7 +159,7 @@ export function define<
   };
   // A hole stands where a value of its input will: `build` only places it.
   const answer: unknown = build(
-    holes as ProgramValues<TShape>,
+    holes as never,
     ((operation) => {
       const index = add(operation);
       return stepHandle(index, steps[index]!);
@@ -143,16 +170,17 @@ export function define<
     answer === undefined && steps.length > 0
       ? undefined
       : (stepOf(answer) ?? add(answer));
-  const { body, compile } = compileProgram<
-    ProgramInput<TShape>,
-    TResult,
-    TBound
-  >(engine!, declared, steps, answering);
+  const { body, compile } = compileProgram<unknown, unknown, unknown>(
+    engine!,
+    declared,
+    steps,
+    answering
+  );
   const asked = steps[answering ?? 0]!;
   const send = driverSend(engine!.driver, asked);
   const call = async (
-    ...given: ProgramArguments<ProgramInput<TShape>, TBound>
-  ): Promise<TResult> => {
+    ...given: ProgramArguments<unknown, unknown>
+  ): Promise<unknown> => {
     try {
       return await run(send, body, ...given);
     } catch (error) {

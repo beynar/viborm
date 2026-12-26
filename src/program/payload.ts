@@ -200,7 +200,7 @@ export function requireWritable(
   if (Boolean(list) !== Boolean(state.array))
     token.refuse(
       state.array
-        ? "must be declared a `.list()`"
+        ? "must be declared a list (`[]`)"
         : "is a list, and its field holds one value"
     );
   // Zero has no quotient, and it is what MySQL generates a key for.

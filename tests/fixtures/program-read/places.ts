@@ -2,7 +2,6 @@
 import { createClient } from "@client/client";
 import type { AnyDriver } from "@drivers/exports";
 import { s } from "@schema";
-import { input } from "@src/program";
 import { type ProgramReads, readsOf } from "./corpus";
 
 const place = s
@@ -56,7 +55,7 @@ export const placeReads: ProgramReads<ReturnType<typeof client>> = {
     const orderBy = { id: "asc" } as const;
     read(
       "points, their own and a relation's",
-      { name: input.string().optional(), take: input.int() },
+      { name: "string?", take: "int" },
       ({ name, take }) =>
         db.place.findMany({
           where: { name },
@@ -67,7 +66,7 @@ export const placeReads: ProgramReads<ReturnType<typeof client>> = {
     );
     read(
       "points compared with fixed ones",
-      { floor: input.int(), name: input.string() },
+      { floor: "int", name: "string" },
       ({ floor, name }) =>
         db.place.findMany({
           where: {
@@ -95,7 +94,7 @@ export const placeReads: ProgramReads<ReturnType<typeof client>> = {
     if (db.$driver.dialect === "sqlite") return cases;
     read(
       "points by their distance to a fixed one",
-      { name: input.string(), skip: input.int() },
+      { name: "string", skip: "int" },
       ({ name, skip }) =>
         db.place.findMany({
           select: { id: true, at: { _distance: { to: LONDON } } },

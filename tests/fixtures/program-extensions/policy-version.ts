@@ -7,7 +7,7 @@ import type { AnyDriver } from "@drivers/exports";
 import { NotFoundError } from "@errors";
 import { s } from "@schema";
 import { permissions } from "@src/permissions";
-import { type CompiledPlan, checkPrograms, define, input } from "@src/program";
+import { type CompiledPlan, checkPrograms, define } from "@src/program";
 import type { Outcome } from "@tests/fixtures/program-write/settle";
 import { v } from "@validation/primitives/v";
 import { beforeAll, describe, expect, test } from "vitest";
@@ -52,12 +52,11 @@ const governedBy = (db: Base, least: number) =>
   );
 type Governed = ReturnType<typeof governedBy>;
 
-const text = input.string();
 const catalog = {
   transfer: (db: Governed) =>
     define(
       db,
-      { id: text, from: text, to: text, amount: input.int() },
+      { id: "string", from: "string", to: "string", amount: "int" },
       ({ id, from, to, amount }, step) => {
         step(
           db.policyVersion.findUniqueOrThrow({

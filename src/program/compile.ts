@@ -195,7 +195,7 @@ export function compileProgram<TInput, TResult, TBound>(
         if (member instanceof Hole) {
           const { input, name } = member;
           used.add(input);
-          return new Token(input, name, inputs[input]![1]["~"], path);
+          return new Token(input, name, inputs[input]![1], path);
         }
         if (member instanceof StepRef) return script.read(member, path);
         const step = stepOf(member);
@@ -245,7 +245,7 @@ export function compileProgram<TInput, TResult, TBound>(
 
   const { plan, reader, script, answer } = lowered;
   const { statements, before } = script.finish();
-  const taken = inputs.filter(([, definition]) => !definition["~"].bound);
+  const taken = inputs.filter(([, facts]) => !facts.bound);
   const bound = plan.slots.slice(taken.length);
   const compiled: PlanBody<TInput, TResult, TBound> = {
     v: 1,
@@ -299,7 +299,7 @@ export function compileProgram<TInput, TResult, TBound>(
         ...body,
         id: hashOf(body),
         schemaHash: schemaHash(schema, touched),
-        // Its own `.bound()` inputs are the program's, and no rule's.
+        // Its own `bound` inputs are the program's, and no rule's.
         rulesHash: rulesHash(
           extensionChain,
           touched,

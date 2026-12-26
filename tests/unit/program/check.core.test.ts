@@ -15,14 +15,13 @@ import { PG } from "@schema/scalars/native-types";
 import { sql } from "@sql";
 import { ordering } from "@src/ordering";
 import { permissions } from "@src/permissions";
-import { checkPrograms, define, input } from "@src/program";
+import { checkPrograms, define } from "@src/program";
 import { asData, hashOf } from "@src/program/fingerprint";
 import { softDelete } from "@src/soft-delete";
 import { v } from "@validation/primitives/v";
 import Database from "better-sqlite3";
 import { describe, expect, test } from "vitest";
 
-const text = input.string();
 const HASH = /^[0-9a-f]{64}$/;
 const Actor = v.object({ userId: v.string() });
 const mine = { id: { actor: "userId" } } as const;
@@ -130,7 +129,7 @@ describe.each([
     })
   );
   const soft = db.$extends(softDelete({ models: hide }));
-  const id = { id: text };
+  const id = { id: "string" } as const;
 
   test.each([
     [
@@ -149,7 +148,7 @@ describe.each([
     ],
     [
       "a relation filtered by",
-      define(db, { nick: text }, (user) =>
+      define(db, { nick: "string" }, (user) =>
         db.post.findMany({ where: { user } })
       ),
       ["posts", "users"],
@@ -157,7 +156,7 @@ describe.each([
     ],
     [
       "a junction",
-      define(db, { name: text }, (some) =>
+      define(db, { name: "string" }, (some) =>
         db.user.findMany({ where: { teams: { some } } })
       ),
       ["team_user", "teams", "users"],
@@ -171,7 +170,7 @@ describe.each([
     ],
     [
       "a table a rule asks",
-      define(governed, { title: text }, (where) =>
+      define(governed, { title: "string" }, (where) =>
         governed.post.findMany({ where })
       ),
       ["posts", "teams"],
@@ -284,7 +283,7 @@ test("what reads back a row that nobody asks for is no table read", () => {
   const driver = new MySQL2Driver({ databaseUrl: "mysql://127.0.0.1:1/none" });
   const db = worldOf({}, driver);
   const team = { create: { id: "t", name: "a" } };
-  const { tables } = define(db, { id: text }, ({ id }, step) => {
+  const { tables } = define(db, { id: "string" }, ({ id }, step) => {
     step(db.user.create({ data: { ...person, id, teams: team } }));
   }).compile();
   expect(tables).toEqual({ read: [], write: ["team_user", "teams", "users"] });
@@ -292,17 +291,17 @@ test("what reads back a row that nobody asks for is no table read", () => {
 
 /** Programs of one table, of a relation, of a view, and of another model. */
 const people = (db: World) =>
-  define(db, { nick: text }, (where) => db.user.findMany({ where }));
+  define(db, { nick: "string" }, (where) => db.user.findMany({ where }));
 const posts = (db: World) =>
-  define(db, { title: text }, (where) =>
+  define(db, { title: "string" }, (where) =>
     db.post.findMany({ where, include: { user: true } })
   );
 const staff = (db: World) =>
-  define(db, { email: text }, (where) => db.staff.findMany({ where }));
+  define(db, { email: "string" }, (where) => db.staff.findMany({ where }));
 const notes = (db: World) =>
-  define(db, { body: text }, (where) => db.note.findMany({ where }));
+  define(db, { body: "string" }, (where) => db.note.findMany({ where }));
 const seats = (db: World) =>
-  define(db, { row: input.int() }, (where) => db.seat.findMany({ where }));
+  define(db, { row: "int" }, (where) => db.seat.findMany({ where }));
 const catalog = { people, posts, staff, notes, seats };
 type Name = keyof typeof catalog;
 const NAMES = Object.keys(catalog) as Name[];
@@ -649,11 +648,13 @@ describe("what a fingerprint takes in", () => {
 
   test("a program's own bound input is no rule of its client", () => {
     const db = says({ user: { create: { code: "a" } } })(worldOf());
-    const one = define(db, { nick: text.bound() }, (where) =>
+    const one = define(db, { nick: "bound:string" }, (where) =>
       db.user.findMany({ where })
     ).compile();
-    const other = define(db, { nick: input.enum(["a"]).bound() }, (where) =>
-      db.user.findMany({ where })
+    const other = define(
+      db,
+      { nick: { type: "enum", values: ["a"], bound: true } },
+      (where) => db.user.findMany({ where })
     ).compile();
     expect(other.id).not.toBe(one.id);
     expect(other.rulesHash).toBe(one.rulesHash);
@@ -677,7 +678,7 @@ describe("what a fingerprint takes in", () => {
 describe("a check", () => {
   /** Of a field an edit gives another type. */
   const mailed = (db: World) =>
-    define(db, { email: text }, (where) => db.user.findMany({ where }));
+    define(db, { email: "string" }, (where) => db.user.findMany({ where }));
   const numbered: Edit = { email: () => s.int().unique() };
 
   test("with nothing before, says what compiles", () => {

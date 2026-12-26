@@ -1,5 +1,5 @@
 import { UniqueConstraintError } from "@errors";
-import { define, input } from "@src/program";
+import { define } from "@src/program";
 import {
   mysqlSend,
   run,
@@ -57,7 +57,7 @@ describe.skipIf(!TEST_CONNECTION_STRING)("mysql2", () => {
       });
       const said = define(
         db,
-        { code: input.string(), word: input.string() },
+        { code: "string", word: "string" },
         ({ code, word }, step) => {
           const { region, slug, whole, big } = step(
             db.fact.findUniqueOrThrow({ where: { code } })
@@ -129,7 +129,7 @@ describe.skipIf(!TEST_CONNECTION_STRING)("mysql2", () => {
 
       // A key that reads as the text of a failing guard, already taken.
       const taken = "__viborm_assert__0";
-      const open = define(db, { email: input.string() }, ({ email }, step) => {
+      const open = define(db, { email: "string" }, ({ email }, step) => {
         step(db.account.update({ where: { id: "a" }, data: { balance: 1 } }));
         return db.account.create({
           data: { id: "c", ownerId: "cy", email, balance: 0 },

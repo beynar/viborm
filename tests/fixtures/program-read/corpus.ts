@@ -14,7 +14,6 @@ import {
   type CompiledPlan,
   define,
   type InputShape,
-  input,
   isProgramError,
   type ProgramInput,
 } from "@src/program";
@@ -336,7 +335,7 @@ export function readsOf(db: Parameters<typeof define>[0]) {
     calls: readonly ProgramInput<TShape>[],
     direct: (args: ProgramInput<TShape>) => PromiseLike<TResult> = build
   ) => {
-    const program = define(db, shape, build);
+    const program = define(db, shape as InputShape, build as never);
     // What a call takes is not known of a shape that is not.
     const call = program as unknown as (
       inputs: ProgramInput<TShape>
@@ -368,7 +367,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
 
   read(
     "omit",
-    { role: input.enum(["admin", "editor", "viewer"]), title: input.string() },
+    { role: ["admin", "editor", "viewer"], title: "string" },
     ({ role, title }) =>
       db.author.findMany({
         omit: { avatar: true, meta: true, big: true },
@@ -389,7 +388,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "omit of one row",
-    { id: input.string() },
+    { id: "string" },
     ({ id }) =>
       db.author.findUnique({ where: { id }, omit: { name: true, tags: true } }),
     [{ id: ulid(1) }, { id: ulid(9) }]
@@ -399,7 +398,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   const sixty = Array.from({ length: 60 }, (_, index) => index);
   read(
     "a list that stands twice",
-    { ages: input.int().list() },
+    { ages: "int[]" },
     ({ ages }) =>
       db.author.findMany({
         select,
@@ -415,7 +414,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "a value that stands a hundred times",
-    { name: input.string() },
+    { name: "string" },
     ({ name }) =>
       db.author.findMany({
         select,
@@ -434,10 +433,10 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "string operators",
     {
-      equals: input.string().optional(),
-      not: input.string().optional(),
-      gt: input.string().optional(),
-      lte: input.string().optional(),
+      equals: "string?",
+      not: "string?",
+      gt: "string?",
+      lte: "string?",
     },
     ({ equals, not, gt, lte }) =>
       db.author.findMany({
@@ -463,7 +462,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "int",
-    { min: input.int(), max: input.int() },
+    { min: "int", max: "int" },
     ({ min, max }) =>
       db.author.findMany({
         where: { age: { gte: min, lt: max } },
@@ -476,7 +475,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "number",
-    { score: input.number() },
+    { score: "number" },
     ({ score }) =>
       db.author.findMany({
         select,
@@ -487,7 +486,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "an int read as a number",
-    { floor: input.int() },
+    { floor: "int" },
     ({ floor }) =>
       db.author.findMany({
         select,
@@ -498,14 +497,14 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "boolean",
-    { active: input.boolean() },
+    { active: "boolean" },
     ({ active }) =>
       db.author.findMany({ select, where: { active }, orderBy: byId }),
     [{ active: true }, { active: false }]
   );
   read(
     "bigint",
-    { big: input.bigint(), some: input.bigint().list() },
+    { big: "bigint", some: "bigint[]" },
     ({ big, some }) =>
       db.author.findMany({
         select: { ...select, big: true },
@@ -520,9 +519,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "decimal",
     {
-      price: input.decimal(),
-      prices: input.decimal().list().optional(),
-      rate: input.decimal().nullable(),
+      price: "decimal",
+      prices: "decimal[]?",
+      rate: "decimal | null",
     },
     ({ price, prices, rate }) =>
       db.author.findMany({
@@ -541,12 +540,12 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "temporals",
     {
-      since: input.dateTime(),
-      born: input.date(),
-      wakes: input.time(),
-      ats: input.dateTime().list(),
-      days: input.date().list(),
-      times: input.time().list(),
+      since: "dateTime",
+      born: "date",
+      wakes: "time",
+      ats: "dateTime[]",
+      days: "date[]",
+      times: "time[]",
     },
     ({ since, born, wakes, ats, days, times }) =>
       db.author.findMany({
@@ -580,7 +579,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "blob",
-    { avatar: input.blob().nullable(), some: input.blob().list() },
+    { avatar: "blob | null", some: "blob[]" },
     ({ avatar, some }) =>
       db.author.findMany({
         select: { id: true, avatar: true },
@@ -594,7 +593,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "json",
-    { meta: input.json() },
+    { meta: "json" },
     ({ meta }) =>
       db.author.findMany({
         select: { id: true, meta: true },
@@ -606,9 +605,13 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "enum",
     {
-      role: input.enum(["admin", "viewer"]),
-      roles: input.enum(["editor", "viewer"]).list(),
-      outside: input.enum(["admin", "editor", "viewer"]).list(),
+      role: ["admin", "viewer"],
+      roles: { type: "enum", values: ["editor", "viewer"], list: true },
+      outside: {
+        type: "enum",
+        values: ["admin", "editor", "viewer"],
+        list: true,
+      },
     },
     ({ role, roles, outside }) =>
       db.author.findMany({
@@ -627,10 +630,10 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "identifiers",
     {
-      id: input.string(),
-      ids: input.string().list(),
-      external: input.string(),
-      externals: input.string().list(),
+      id: "string",
+      ids: "string[]",
+      external: "string",
+      externals: "string[]",
     },
     ({ id, ids, external, externals }) =>
       db.author.findMany({
@@ -664,10 +667,10 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "list columns",
     {
-      tag: input.string(),
-      every: input.string().list(),
-      some: input.string().list().optional(),
-      whole: input.string().list(),
+      tag: "string",
+      every: "string[]",
+      some: "string[]?",
+      whole: "string[]",
     },
     ({ tag, every, some, whole }) =>
       db.author.findMany({
@@ -690,7 +693,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
 
   read(
     "equalities of one column under OR",
-    { one: input.string(), other: input.string(), age: input.int() },
+    { one: "string", other: "string", age: "int" },
     ({ one, other, age }) =>
       db.author.findMany({
         select,
@@ -722,7 +725,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
     );
   has(
     "ints",
-    { one: input.int(), some: input.int().list(), whole: input.int().list() },
+    { one: "int", some: "int[]", whole: "int[]" },
     ({ one, some, whole }) => ({
       OR: [
         { ints: { has: one } },
@@ -737,7 +740,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   has(
     "bigints",
-    { one: input.bigint(), every: input.bigint().list() },
+    { one: "bigint", every: "bigint[]" },
     ({ one, every }) => ({
       bigs: { has: one, hasEvery: every },
     }),
@@ -749,7 +752,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   has(
     "decimals",
-    { one: input.decimal(), some: input.decimal().list() },
+    { one: "decimal", some: "decimal[]" },
     ({ one, some }) => ({ prices: { has: one, hasSome: some } }),
     [
       { one: "7.25", some: ["1.5", "2.50"] },
@@ -759,8 +762,8 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   has(
     "enums",
     {
-      one: input.enum(["editor"]),
-      whole: input.enum(["admin", "editor"]).list(),
+      one: ["editor"],
+      whole: { type: "enum", values: ["admin", "editor"], list: true },
     },
     ({ one, whole }) => ({
       OR: [{ roles: { has: one } }, { roles: { equals: whole } }],
@@ -773,9 +776,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   has(
     "instants, identifiers and booleans",
     {
-      at: input.dateTime(),
-      refs: input.string().list(),
-      flag: input.boolean(),
+      at: "dateTime",
+      refs: "string[]",
+      flag: "boolean",
     },
     ({ at, refs, flag }) => ({
       OR: [
@@ -792,9 +795,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "one instant, stored several ways",
     {
-      at: input.dateTime(),
-      ats: input.dateTime().list(),
-      time: input.time(),
+      at: "dateTime",
+      ats: "dateTime[]",
+      time: "time",
     },
     ({ at, ats, time }) =>
       db.kit.findMany({
@@ -814,7 +817,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "a document",
-    { level: input.json(), whole: input.json() },
+    { level: "json", whole: "json" },
     ({ level, whole }) =>
       db.author.findMany({
         select: { id: true, meta: true },
@@ -834,9 +837,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "quantifiers over one relation",
     {
-      views: input.int().optional(),
-      title: input.string().optional(),
-      body: input.string().nullable(),
+      views: "int?",
+      title: "string?",
+      body: "string | null",
     },
     ({ views, title, body }) =>
       db.author.findMany({
@@ -857,7 +860,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
 
   read(
     "beside constants",
-    { age: input.int(), big: input.bigint() },
+    { age: "int", big: "bigint" },
     ({ age, big }) =>
       db.author.findMany({
         select,
@@ -883,7 +886,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   // Text, whose patterns are no pattern to the caller.
   read(
     "text operators",
-    { has: input.string(), start: input.string(), end: input.string() },
+    { has: "string", start: "string", end: "string" },
     ({ has, start, end }) =>
       db.author.findMany({
         select,
@@ -906,10 +909,10 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "insensitive text",
     {
-      has: input.string().optional(),
-      start: input.string().optional(),
-      end: input.string().optional(),
-      equals: input.string().optional(),
+      has: "string?",
+      start: "string?",
+      end: "string?",
+      equals: "string?",
     },
     ({ has, start, end, equals }) =>
       db.author.findMany({
@@ -952,9 +955,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "in and notIn",
     {
-      names: input.string().list().optional(),
-      ages: input.int().list(),
-      not: input.int().list(),
+      names: "string[]?",
+      ages: "int[]",
+      not: "int[]",
     },
     ({ names, ages, not }) =>
       db.author.findMany({
@@ -977,8 +980,8 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "nullable",
     {
-      nick: input.string().nullable(),
-      not: input.string().nullable().optional(),
+      nick: "string | null",
+      not: "string | null?",
     },
     ({ nick, not }) =>
       db.author.findMany({
@@ -1002,9 +1005,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
       })
   );
   const maybe = {
-    name: input.string().optional(),
-    age: input.int().optional(),
-  };
+    name: "string?",
+    age: "int?",
+  } as const;
   const some = [
     {},
     { name: "Ada" },
@@ -1069,9 +1072,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
       }),
     some
   );
-  const views = { views: input.int().optional() };
+  const views = { views: "int?" } as const;
   const viewed = [{}, { views: 1 }, { views: 99 }];
-  const named = { name: input.string().optional() };
+  const named = { name: "string?" } as const;
   const managed = [{}, { name: "Ada" }, { name: "none" }];
   read(
     "optional in some",
@@ -1131,7 +1134,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
 
   read(
     "relations joined by an optional",
-    { name: input.string().optional(), views: input.int().optional() },
+    { name: "string?", views: "int?" },
     ({ name, views }) =>
       db.author.findMany({
         select,
@@ -1150,7 +1153,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   // Order and window.
   read(
     "variable order",
-    { age: input.order(), name: input.order().optional() },
+    { age: "order", name: "order?" },
     ({ age, name }) =>
       db.author.findMany({ select, orderBy: [{ age }, { name }] }),
     [
@@ -1162,7 +1165,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "one direction for two fields",
-    { order: input.order() },
+    { order: "order" },
     ({ order }) =>
       db.author.findMany({
         select,
@@ -1173,9 +1176,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "order by nulls and by relations",
     {
-      nick: input.order(),
-      manager: input.order(),
-      posts: input.order(),
+      nick: "order",
+      manager: "order",
+      posts: "order",
     },
     ({ nick, manager, posts }) =>
       db.author.findMany({
@@ -1193,7 +1196,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "take and skip",
-    { take: input.int().optional(), skip: input.int().optional() },
+    { take: "int?", skip: "int?" },
     ({ take, skip }) =>
       db.author.findMany({
         select,
@@ -1215,7 +1218,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "take turning a variable order",
-    { take: input.int(), age: input.order().optional() },
+    { take: "int", age: "order?" },
     ({ take, age }) => db.author.findMany({ select, orderBy: { age }, take }),
     [
       { take: 3 },
@@ -1226,7 +1229,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "skip alone, beside a distinct",
-    { skip: input.int() },
+    { skip: "int" },
     ({ skip }) =>
       db.author.findMany({
         select: { age: true },
@@ -1238,7 +1241,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "cursor",
-    { after: input.string(), name: input.string().optional() },
+    { after: "string", name: "string?" },
     ({ after, name }) =>
       db.author.findMany({
         select,
@@ -1252,7 +1255,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "a cursor's own skip",
-    { external: input.string(), skip: input.int() },
+    { external: "string", skip: "int" },
     ({ external, skip }) =>
       db.author.findMany({ select, cursor: { external }, skip, take: -2 }),
     [
@@ -1265,11 +1268,11 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "relations",
     {
-      title: input.string().optional(),
-      posts: input.int().optional(),
-      from: input.int().optional(),
-      comments: input.int(),
-      order: input.order().optional(),
+      title: "string?",
+      posts: "int?",
+      from: "int?",
+      comments: "int",
+      order: "order?",
     },
     ({ title, posts, from, comments, order }) =>
       db.author.findMany({
@@ -1314,7 +1317,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "counted relations",
-    { views: input.int().optional() },
+    { views: "int?" },
     ({ views }) =>
       db.author.findMany({
         select: {
@@ -1327,7 +1330,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "polymorphic",
-    { title: input.string().optional(), notes: input.int() },
+    { title: "string?", notes: "int" },
     ({ title, notes }) =>
       db.note.findMany({
         where: { subject: { type: "post", is: { title } } },
@@ -1339,7 +1342,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "polymorphic, from its target",
-    { text: input.string(), take: input.int() },
+    { text: "string", take: "int" },
     ({ text, take }) =>
       db.post.findMany({
         select: { id: true, notes: { where: { text }, take } },
@@ -1353,7 +1356,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "polymorphic, several",
-    { posts: input.int(), videos: input.int().optional() },
+    { posts: "int", videos: "int?" },
     ({ posts, videos }) =>
       db.shelf.findMany({
         include: {
@@ -1369,7 +1372,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "recursive",
-    { name: input.string(), below: input.string().optional() },
+    { name: "string", below: "string?" },
     ({ name, below }) =>
       db.author.findMany({
         select: { id: true, reports: { select, recurse: true } },
@@ -1383,7 +1386,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
 
   // One row.
-  const id = { id: input.string() };
+  const id = { id: "string" } as const;
   const known = [{ id: ulid(2) }, { id: ulid(9) }];
   read(
     "findUnique",
@@ -1400,9 +1403,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "findUnique by a compound key",
     {
-      authorId: input.string(),
-      title: input.string(),
-      views: input.int().optional(),
+      authorId: "string",
+      title: "string",
+      views: "int?",
     },
     ({ authorId, title, views }) =>
       db.post.findUnique({
@@ -1416,7 +1419,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "findFirst",
-    { age: input.int(), order: input.order(), skip: input.int().optional() },
+    { age: "int", order: "order", skip: "int?" },
     ({ age, order, skip }) =>
       db.author.findFirst({
         select,
@@ -1433,7 +1436,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "findFirstOrThrow",
-    { age: input.int() },
+    { age: "int" },
     ({ age }) => db.author.findFirstOrThrow({ select, where: { age } }),
     [{ age: 30 }, { age: 99 }]
   );
@@ -1442,32 +1445,32 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "count",
     {
-      age: input.int().optional(),
-      take: input.int().optional(),
-      skip: input.int().optional(),
+      age: "int?",
+      take: "int?",
+      skip: "int?",
     },
     ({ age, take, skip }) => db.author.count({ where: { age }, take, skip }),
     [{}, { age: 20 }, { take: 2 }, { skip: 5 }, { age: 99 }]
   );
   read(
     "count of fields",
-    { age: input.int().optional() },
+    { age: "int?" },
     ({ age }) =>
       db.author.count({ where: { age }, select: { _all: true, nick: true } }),
     [{}, { age: 20 }, { age: 99 }]
   );
   read(
     "exist",
-    { name: input.string().optional() },
+    { name: "string?" },
     ({ name }) => db.author.exist({ where: { name } }),
     [{}, { name: "Ada" }, { name: "none" }]
   );
   read(
     "aggregate",
     {
-      age: input.int().optional(),
-      take: input.int().optional(),
-      order: input.order(),
+      age: "int?",
+      take: "int?",
+      order: "order",
     },
     ({ age, take, order }) =>
       db.author.aggregate({
@@ -1491,15 +1494,15 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "groupBy",
     {
-      name: input.string().optional(),
-      count: input.int().optional(),
-      total: input.decimal().optional(),
-      mean: input.number().optional(),
-      least: input.string(),
-      order: input.order().optional(),
-      most: input.order(),
-      take: input.int().optional(),
-      skip: input.int().optional(),
+      name: "string?",
+      count: "int?",
+      total: "decimal?",
+      mean: "number?",
+      least: "string",
+      order: "order?",
+      most: "order",
+      take: "int?",
+      skip: "int?",
     },
     ({ name, count, total, mean, least, order, most, take, skip }) =>
       db.author.groupBy({
@@ -1544,7 +1547,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   );
   read(
     "groupBy, in a fixed order",
-    { mean: input.decimal() },
+    { mean: "decimal" },
     ({ mean }) =>
       db.author.groupBy({
         by: ["role"],

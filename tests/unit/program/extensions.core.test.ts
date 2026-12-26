@@ -31,12 +31,7 @@ import { instrumentation } from "@instrumentation/extension";
 import { s } from "@schema";
 import { on } from "@src/on";
 import { permissions } from "@src/permissions";
-import {
-  type CompiledPlan,
-  define,
-  type InputShape,
-  input,
-} from "@src/program";
+import { type CompiledPlan, define, type InputShape } from "@src/program";
 import { run, sqliteSend } from "@src/program/run-entry";
 import {
   EXTENSIONS,
@@ -47,7 +42,6 @@ import { v } from "@validation/primitives/v";
 import Database from "better-sqlite3";
 import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
-const text = input.string();
 const crossed = <T>(plan: T): T => JSON.parse(JSON.stringify(plan));
 
 describe("the corpus, on SQLite", () => {
@@ -83,7 +77,7 @@ describe("the corpus, on SQLite", () => {
     const [seed] = EXTENSIONS.seeds(clients);
     for (const sql of EXTENSIONS.resets.sqlite) raw.exec(sql);
     await seed!();
-    const gone = define(clients.soft, { id: text }, (where) =>
+    const gone = define(clients.soft, { id: "string" }, (where) =>
       clients.soft.project.delete({
         where,
         select: { deletedAt: true, deletedBy: true },
@@ -104,7 +98,7 @@ describe("the corpus, on SQLite", () => {
     const { governed } = clients;
     const listed = define(
       governed,
-      { least: input.int(), org: text.bound() },
+      { least: "int", org: "bound:string" },
       ({ least, org }) =>
         governed.project.findMany({
           where: { orgId: org, tasks: { some: { rank: { gte: least } } } },
@@ -434,7 +428,7 @@ describe("what a chain takes from its client is refused where no plan says it", 
       refusal(
         reading(v.string()),
         (db, { who }) => db.note.findMany({ where: { owner: who } }),
-        { who: text }
+        { who: "string" }
       )
     ).toContain("Input 'who' has the name of what extension 'mine' binds");
   });
@@ -460,7 +454,7 @@ describe("what a chain takes from its client is refused where no plan says it", 
       refusal(
         soft,
         (db, { which }) => db.project.findMany({ deleted: which }),
-        { which: text }
+        { which: "string" }
       )
     ).toContain(
       "Input 'which' at 'deleted' cannot be the argument 'deleted' of extension 'viborm.softDelete', which decides the operation"
@@ -815,7 +809,7 @@ describe("what a written row shows its actor", () => {
     [{ omit: { text: true } }, 3],
   ] as const)("%j", async (shown, statements) => {
     const asked = { data: { rank: 1 }, ...shown } as Anything;
-    const ranked = define(governed, { id: text }, (where) =>
+    const ranked = define(governed, { id: "string" }, (where) =>
       governed.note.update({ ...asked, where })
     ) as Anything;
     const plan: CompiledPlan<Values, unknown, Values> = crossed(
@@ -922,7 +916,7 @@ describe("a static handler decides once, on what no call varies", () => {
     ) as Anything;
   const listed = (db: Anything, { id, take }: Anything) =>
     db.note.findMany({ where: { AND: [{ id }] }, take, skip: 1, mode: "open" });
-  const shape = { id: text, take: input.int() };
+  const shape = { id: "string", take: "int" } as const;
 
   test.each<[string, (c: Seen) => void, string]>([
     [
@@ -1070,7 +1064,7 @@ describe("a step cannot pass on a read-gated field", () => {
     [
       "from findUniqueOrThrow",
       (db) =>
-        define(db, { id: text }, ({ id }, step) => {
+        define(db, { id: "string" }, ({ id }, step) => {
           const row = step(db.note.findUniqueOrThrow({ where: { id } }));
           return step(
             db.note.create({
@@ -1082,7 +1076,7 @@ describe("a step cannot pass on a read-gated field", () => {
     [
       "from findUniqueOrThrow with explicit select",
       (db) =>
-        define(db, { id: text }, ({ id }, step) => {
+        define(db, { id: "string" }, ({ id }, step) => {
           const row = step(
             db.note.findUniqueOrThrow({
               where: { id },
@@ -1099,7 +1093,7 @@ describe("a step cannot pass on a read-gated field", () => {
     [
       "from update",
       (db) =>
-        define(db, { id: text }, ({ id }, step) => {
+        define(db, { id: "string" }, ({ id }, step) => {
           const row = step(
             db.note.update({ where: { id }, data: { rank: 2 } })
           );
@@ -1119,7 +1113,7 @@ describe("a step cannot pass on a read-gated field", () => {
     await base.note.create({
       data: { id: "1", text: "public", owner: "secret" },
     });
-    const copy = define(governed, { id: text }, ({ id }, step) => {
+    const copy = define(governed, { id: "string" }, ({ id }, step) => {
       const row = step(governed.note.findUniqueOrThrow({ where: { id } }));
       return step(
         governed.note.create({
