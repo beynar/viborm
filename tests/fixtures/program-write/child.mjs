@@ -15,12 +15,14 @@ const { send, close } = await open(runner, database, location);
 const { reset, seed, tables, cases } = JSON.parse(readFileSync(0, "utf8"));
 
 const outcomes = [];
-for (const { plan, inputs } of cases) {
+for (const { plan, inputs, server } of cases) {
   for (const sql of reset) await send([{ sql, params: [] }]);
   await run(send, seed);
   const outcome = {};
   try {
-    outcome.value = portable(await run(send, plan, restored(inputs)));
+    outcome.value = portable(
+      await run(send, plan, restored(inputs), server && restored(server))
+    );
   } catch (error) {
     outcome.error = isProgramError(error) ? refusalOf(error) : String(error);
   }

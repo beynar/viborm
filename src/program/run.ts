@@ -8,6 +8,7 @@
  */
 import { arrayLiteralText } from "@adapters/shared/array-literal";
 import { ASSERTION_SENTINEL } from "@adapters/shared/assertion-sentinel";
+import { holdsCondition } from "@adapters/shared/condition-holds";
 import {
   admitWireDecimal,
   encodeWireMembers,
@@ -26,6 +27,7 @@ import {
   type Shape,
   transportReader,
 } from "@query-engine/raptor3/shared/decoder";
+import { gatedDocument } from "@query-engine/raptor3/shared/gated-decoder";
 import { normalizeBinaryValue } from "@validation/primitives/binary-shapes";
 import {
   canonicalizeId,
@@ -55,6 +57,7 @@ import type { ValidationResult } from "@validation/types";
 import { isRecord, isUint8Array } from "@validation/value-guards";
 import { ProgramError } from "./error";
 import type {
+  BoundSlot,
   CompiledPlan,
   Fragment,
   GenKind,
@@ -65,15 +68,17 @@ import type {
   PlanConst,
   PlanGuard,
   PlanStatement,
+  ProgramArguments,
   Send,
   SendQuery,
   SendResult,
 } from "./types";
 
-type Plan = CompiledPlan<unknown, unknown>;
+type Plan = CompiledPlan<unknown, unknown, unknown>;
+type Given = Readonly<Record<string, unknown>>;
 /**
- * The admitted inputs, in the order `plan.inputs` declares them; after them the
- * call's instant and what its `gen` binds made, once one is read.
+ * The admitted inputs, in the order `plan.inputs` declares them, then what the
+ * server gives, in the order of `plan.bound`; after them the call's instant and what its `gen` binds made, once one is read.
  */
 type Values = unknown[];
 
@@ -88,6 +93,8 @@ interface Bind {
 /** What a plan answers alike for every call. */
 interface Prepared {
   readonly names: ReadonlySet<string>;
+  /** What the server may give, by its own names. */
+  readonly roots: ReadonlySet<string | undefined>;
   readonly binds: readonly Bind[];
   /** The reader of the rows, for what this call chose. No answer of rows, none. */
   readonly reader?: (chosen: readonly string[]) => Reader;
@@ -97,15 +104,15 @@ const preparedPlans = new WeakMap<Plan, Prepared>();
 
 /**
  * Runs `plan` with `inputs` over `send`, and answers what the operation it was
- * compiled from answers. An input is refused before anything is sent; an error
- * of `send` is not touched, but where a guard of the plan failed.
+ * compiled from answers. `server` is what the plan takes from the server that
+ * runs it: a name of it among `inputs`, which its caller chose, is refused. A
+ * value is refused before anything is sent; an error of `send` is not touched,
+ * but where a guard of the plan failed.
  */
-export async function run<TInput, TResult>(
+export async function run<TInput, TResult, TBound>(
   send: Send,
-  plan: CompiledPlan<TInput, TResult>,
-  ...rest: Record<string, never> extends TInput
-    ? [inputs?: NoInfer<TInput>]
-    : [inputs: NoInfer<TInput>]
+  plan: CompiledPlan<TInput, TResult, TBound>,
+  ...given: ProgramArguments<NoInfer<TInput>, NoInfer<TBound>>
 ): Promise<TResult> {
   if (plan.v !== 1)
     throw new ProgramError(
@@ -117,12 +124,9 @@ export async function run<TInput, TResult>(
     prepared = prepare(plan);
     preparedPlans.set(plan, prepared);
   }
-  const { names, binds, reader } = prepared;
-  const values = admitInputs(
-    plan,
-    (rest[0] ?? {}) as Record<string, unknown>,
-    names
-  );
+  const { binds, reader } = prepared;
+  const [inputs, server] = given as [inputs?: Given, server?: Given];
+  const values = admitted(plan, prepared, inputs ?? {}, server ?? {});
   const chosen = choose(plan.choices, values);
   const batch = plan.statements.map((statement) =>
     write(statement, plan, binds, values, chosen)
@@ -137,17 +141,31 @@ export async function run<TInput, TResult>(
 }
 
 function prepare(plan: Plan): Prepared {
-  const { profile, answer } = plan;
+  const { profile, answer, bound = [], scopes } = plan;
   return {
     names: new Set(plan.inputs.map((slot) => slot.name)),
+    roots: new Set([
+      ...bound.map(({ name, path = [name] }) => path[0]),
+      ...(scopes ? ["scopes"] : []),
+    ]),
     binds: plan.binds.map((bind, index) => prepareBind(bind, plan, index)),
     ...("shape" in answer && {
       reader: prepareReader(answer.shape, {
         profile,
         fieldReader: transportReader(profile),
+        gatedDocument: (...document) => gatedDocument(refuseGated, ...document),
       }),
     }),
   };
+}
+
+/** A field its caller selected, of a row that may not show it. */
+function refuseGated(path: string): never {
+  throw new ProgramError(
+    "FORBIDDEN",
+    `The selected field at '${path}' is not readable on a returned row.`,
+    { path, meta: { gatedField: true } }
+  );
 }
 
 /**
@@ -214,7 +232,7 @@ const GENERATE: Readonly<
 
 function prepareBind(
   bind: PlanBind,
-  { inputs, dialect }: Plan,
+  { inputs, bound = [], dialect }: Plan,
   index: number
 ): Bind {
   if (bind.k === "const") {
@@ -226,7 +244,7 @@ function prepareBind(
     const { g, prefix, length } = bind;
     // An identifier's own kind is no scalar's, and it is sent as its text.
     const spec = bind.spec ?? { type: g === "now" ? "datetime" : g };
-    const clock = inputs.length;
+    const clock = inputs.length + bound.length;
     const own = clock + 1 + index;
     const one = (values: Values) => {
       const instant = (values[clock] ??= new Date().toISOString()) as string;
@@ -239,7 +257,7 @@ function prepareBind(
     return { one, each: one };
   }
   const { i, abs, pgArray } = bind;
-  const slot = inputs[i]!;
+  const slot = inputs[i] ?? bound[i - inputs.length]!;
   const spec = bind.spec ?? { ...slot, type: slot.kind };
   const each = (values: Values): unknown[] =>
     encodeWireMembers(values[i] as unknown[], spec, dialect);
@@ -271,28 +289,73 @@ function revive(constant: PlanConst): unknown {
   }
 }
 
-function admitInputs(
-  { inputs: slots, dialect }: Plan,
-  inputs: Record<string, unknown>,
-  names: ReadonlySet<string>
+/** Everything a call is given, judged: its caller's inputs, and its server's apart. */
+function admitted(
+  { inputs: slots, bound = [], scopes, dialect }: Plan,
+  { names, roots }: Prepared,
+  inputs: Given,
+  server: Given
 ): Values {
   for (const name of Object.keys(inputs))
     if (!names.has(name)) refuseInput(name, "is not an input of this program");
-  return slots.map((slot) => {
-    const { name } = slot;
-    const value = own(inputs, name);
-    if (value === undefined)
-      return slot.optional ? value : refuseInput(name, "is required");
-    if (value === null)
-      return slot.nullable ? value : refuseInput(name, "cannot be null");
-    if (!slot.list) return admit(slot, value, dialect, name);
-    if (!Array.isArray(value)) refuseInput(name, "expects an array");
-    // `Array.from` visits a hole, as the `undefined` no kind admits.
-    return Array.from(value, (member: unknown, index) => {
-      const path = `${name}[${index}]`;
-      if (member === null) refuseInput(path, "cannot be null");
-      return admit(slot, member, dialect, path);
-    });
+  for (const name of Object.keys(server))
+    if (!roots.has(name))
+      refuseInput(name, "is nothing this program takes from its server");
+  const held = scopes
+    ? { ...server, scopes: scopesAllowed(scopes, own(server, "scopes")) }
+    : server;
+  return [
+    ...slots.map((slot) => admitSlot(slot, own(inputs, slot.name), dialect)),
+    ...bound.map((slot) => admitSlot(slot, valueAt(slot, held), dialect)),
+  ];
+}
+
+/** What `held` has at the slot's path, nothing where the way to it stops. */
+function valueAt({ name, path = [name] }: BoundSlot, held: Given): unknown {
+  let value: unknown = held;
+  for (const [depth, key] of path.entries()) {
+    if (value === undefined || value === null) return undefined;
+    if (!isRecord(value))
+      refuseInput(path.slice(0, depth).join("."), "expects an object");
+    value = own(value, key);
+  }
+  return value;
+}
+
+/** Every scope the ones given allow, or no restriction where none are given. */
+function scopesAllowed(
+  scopes: NonNullable<Plan["scopes"]>,
+  given: unknown
+): Given {
+  if (given === undefined) return { unrestricted: true, allowed: [] };
+  if (!Array.isArray(given)) return refuseInput("scopes", "expects an array");
+  const allowed = new Set<string>();
+  for (const [index, scope] of given.entries()) {
+    const implied = typeof scope === "string" ? own(scopes, scope) : undefined;
+    if (implied === undefined)
+      refuseInput(`scopes[${index}]`, "names no scope of this program");
+    for (const each of implied as readonly string[]) allowed.add(each);
+  }
+  return { unrestricted: false, allowed: [...allowed] };
+}
+
+function admitSlot(
+  slot: InputSlot,
+  value: unknown,
+  dialect: WireDialect
+): unknown {
+  const { name } = slot;
+  if (value === undefined)
+    return slot.optional ? value : refuseInput(name, "is required");
+  if (value === null)
+    return slot.nullable ? value : refuseInput(name, "cannot be null");
+  if (!slot.list) return admit(slot, value, dialect, name);
+  if (!Array.isArray(value)) refuseInput(name, "expects an array");
+  // `Array.from` visits a hole, as the `undefined` no kind admits.
+  return Array.from(value, (member: unknown, index) => {
+    const path = `${name}[${index}]`;
+    if (member === null) refuseInput(path, "cannot be null");
+    return admit(slot, member, dialect, path);
   });
 }
 
@@ -372,6 +435,8 @@ function admitKind(
       return isUint8Array(value) ? value : refuse("a Uint8Array");
     case "json":
       return settle(validateJsonDocument(value));
+    case "object":
+      return isRecord(value) ? value : refuse("an object");
     default: {
       const admitted = kind === "order" ? ["asc", "desc"] : slot.enumValues!;
       return admitted.includes(value as string)
@@ -399,6 +464,8 @@ function decide(
       ? "some"
       : "none";
   const value = values[choice.i];
+  if (choice.k === "cond")
+    return holdsCondition(value ?? undefined, choice.test) ? "t" : "f";
   if (value === undefined) return "absent";
   switch (choice.k) {
     case "presence":
@@ -406,7 +473,8 @@ function decide(
     case "null":
       return value === null ? "null" : "value";
     case "empty":
-      return (value as unknown[]).length === 0 ? "empty" : "nonEmpty";
+      // A null only stands under a test that it is given.
+      return (value as unknown[] | null)?.length ? "nonEmpty" : "empty";
     case "sign":
       return (value as number) < 0 ? "neg" : "pos";
     default:
@@ -497,17 +565,22 @@ function attributed(
 }
 
 function guardError(
-  { kind, message, model, operation, relation: path }: PlanGuard,
+  { kind, message, model, operation, relation: path, reason }: PlanGuard,
   cause: unknown
 ): ProgramError {
   const facts = { model, operation, cause };
-  return kind === "notFound"
-    ? missing(facts)
-    : new ProgramError("ASSERTION_FAILED", message, {
-        ...facts,
-        path,
-        meta: { kind },
-      });
+  if (kind === "notFound") return missing(facts);
+  if (kind === "forbidden")
+    return new ProgramError(
+      "FORBIDDEN",
+      reason ?? `${operation} on ${model} is forbidden.`,
+      { ...facts, meta: { kind, reason } }
+    );
+  return new ProgramError("ASSERTION_FAILED", message, {
+    ...facts,
+    path,
+    meta: { kind },
+  });
 }
 
 const missing = (facts: {

@@ -8,9 +8,12 @@
 import { deepStrictEqual, rejects, throws } from "node:assert/strict";
 import Database from "better-sqlite3";
 import { s } from "../../dist/index.mjs";
+import { permissions } from "../../dist/permissions.mjs";
 import { run, sqliteSend } from "../../dist/program/run.mjs";
 import { define, input } from "../../dist/program.mjs";
+import { softDelete } from "../../dist/soft-delete.mjs";
 import { createClient } from "../../dist/sqlite3.mjs";
+import { v } from "../../dist/validation.mjs";
 
 const author = s
   .model({
@@ -205,4 +208,103 @@ deepStrictEqual(
   [0, 100]
 );
 deepStrictEqual(await db.transfer.count(), 2);
+
+// Rules and hidden rows are in the plan; who calls is given with each call.
+const project = s
+  .model({
+    id: s.string().id(),
+    ownerId: s.string(),
+    name: s.string(),
+    budget: s.int(),
+    deletedAt: s.dateTime().nullable(),
+  })
+  .map("projects");
+raw.exec(
+  `CREATE TABLE projects (id TEXT PRIMARY KEY, ownerId TEXT, name TEXT, budget INTEGER, deletedAt TEXT);
+   INSERT INTO projects VALUES ('p1', 'ann', 'one', 1, NULL), ('p2', 'bob', 'two', 2, NULL);`
+);
+const governed = createClient({ schema: { project }, client: raw })
+  .$extends(softDelete({ models: { project: { deletedAt: "deletedAt" } } }))
+  .$extends(
+    permissions({
+      actor: v.object({ userId: v.string(), role: v.enum(["admin", "user"]) }),
+      models: {
+        project: {
+          actions: { read: [], edit: ["read"] },
+          operations: { update: "edit", delete: "edit" },
+          read: {},
+          edit: { ownerId: { actor: "userId" } },
+          fields: { budget: { read: "edit" } },
+        },
+      },
+    })
+  );
+const ann = { userId: "ann", role: "user" };
+const both = async (program, given, server) => {
+  const plan = JSON.parse(JSON.stringify(program.compile()));
+  return [
+    await program(given, server),
+    await run(sqliteSend(raw), plan, given, server),
+  ];
+};
+const seen = define(governed, { name: input.string().bound() }, ({ name }) =>
+  governed.project.findMany({
+    where: { name: { not: name } },
+    orderBy: { id: "asc" },
+    include: { $access: ["edit"] },
+  })
+);
+const visible = await governed.$as(ann).project.findMany({
+  where: { name: { not: "three" } },
+  orderBy: { id: "asc" },
+  include: { $access: ["edit"] },
+});
+deepStrictEqual(
+  visible.map(({ $access }) => $access.edit),
+  [true, false]
+);
+for (const rows of await both(seen, {}, { actor: ann, name: "three" }))
+  deepStrictEqual(rows, visible);
+
+const gated = define(governed, { id: input.string() }, (where) =>
+  governed.project.findUnique({ where, select: { budget: true } })
+);
+deepStrictEqual(await both(gated, { id: "p1" }, { actor: ann }), [
+  { budget: 1 },
+  { budget: 1 },
+]);
+const gatedPlan = JSON.parse(JSON.stringify(gated.compile()));
+const unread = await governed
+  .$as(ann)
+  .project.findUnique({ where: { id: "p2" }, select: { budget: true } })
+  .catch(({ name, message }) => ({ name, message }));
+await rejects(gated({ id: "p2" }, { actor: ann }), unread);
+await rejects(run(sqliteSend(raw), gatedPlan, { id: "p2" }, { actor: ann }), {
+  name: "ProgramError",
+  code: "FORBIDDEN",
+});
+await rejects(run(sqliteSend(raw), gatedPlan, { id: "p1", actor: ann }), {
+  name: "ProgramError",
+});
+
+const removed = define(governed, { id: input.string() }, (where) =>
+  governed.project.delete({ where, select: { id: true } })
+);
+const removal = JSON.parse(JSON.stringify(removed.compile()));
+await rejects(run(sqliteSend(raw), removal, { id: "p2" }, { actor: ann }), {
+  name: "ProgramError",
+  code: "NOT_FOUND",
+});
+deepStrictEqual(
+  await run(sqliteSend(raw), removal, { id: "p1" }, { actor: ann }),
+  { id: "p1" }
+);
+for (const rows of await both(seen, {}, { actor: ann, name: "three" }))
+  deepStrictEqual(
+    rows.map(({ id }) => id),
+    ["p2"]
+  );
+deepStrictEqual(raw.prepare("SELECT count(*) AS n FROM projects").get(), {
+  n: 2,
+});
 raw.close();

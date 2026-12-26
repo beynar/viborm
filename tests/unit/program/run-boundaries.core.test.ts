@@ -33,6 +33,7 @@ test("the runner carries codec leaves alone", () => {
   expect(modulesOf(join(SRC, "program/run-entry.ts"))).toEqual([
     "adapters/shared/array-literal.ts",
     "adapters/shared/assertion-sentinel.ts",
+    "adapters/shared/condition-holds.ts",
     "adapters/shared/wire-encode.ts",
     "adapters/shared/wire-text.ts",
     "program/error.ts",
@@ -41,6 +42,7 @@ test("the runner carries codec leaves alone", () => {
     "program/send.ts",
     "query-engine/raptor3/shared/decimal-result.ts",
     "query-engine/raptor3/shared/decoder.ts",
+    "query-engine/raptor3/shared/gated-decoder.ts",
     "query-engine/result-aliases.ts",
     "validation/primitives/binary-shapes.ts",
     "validation/primitives/datetime-physical-codec.ts",

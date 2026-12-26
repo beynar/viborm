@@ -5,10 +5,12 @@ import { Sql, sql } from "@sql";
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 import { isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";
-import { Hole, type InputDef } from "./input";
+import { Hole, type InputDef, type InputFacts } from "./input";
 import type { Column } from "./samples";
-import { type GenToken, Made, NO_VALUE, refuse, Token } from "./token";
+import { type GenToken, Given, Made, NO_VALUE, refuse, Token } from "./token";
 import type {
+  BoundSlot,
+  CompiledPlan,
   Fragment,
   InputSlot,
   PlanBind,
@@ -38,9 +40,20 @@ export class Branch {
 export const marked = (marker: Bound | Branch): Sql =>
   new Sql(["", ""], [marker]);
 
+/** The inputs a program declares, as they are numbered: its server's last. */
+export type Declared = readonly (readonly [
+  name: string,
+  definition: InputDef<unknown, boolean, boolean>,
+])[];
+
+const CLOCKS: ReadonlySet<string> = new Set(["now", "date", "time"]);
+
 /** The binds, choices and slots of one plan, each stated once. */
 export class PlanState {
-  readonly slots: InputSlot[];
+  /** Its inputs, what is declared bound among them last, then what its rules read. */
+  readonly slots: BoundSlot[];
+  /** Each scope the server may give, where a rule reads them. */
+  scopes: CompiledPlan["scopes"];
   readonly binds: PlanBind[] = [];
   readonly choices: PlanChoice[] = [];
   readonly target: ProgramTarget;
@@ -53,15 +66,15 @@ export class PlanState {
   readonly #placed = new Set<string>();
 
   constructor(
-    inputs: Readonly<Record<string, InputDef<unknown, boolean>>>,
+    inputs: Declared,
     dialect: WireDialect,
     target: ProgramTarget,
     noLimit = sql.raw("NULL")
   ) {
-    this.slots = Object.entries(inputs).map(([name, definition]) => ({
-      name,
-      ...definition["~"],
-    }));
+    this.slots = inputs.map(([name, definition]) => {
+      const { bound: _, ...facts } = definition["~"];
+      return { name, ...facts };
+    });
     this.#noLimit = noLimit;
     this.dialect = dialect;
     this.target = target;
@@ -76,6 +89,16 @@ export class PlanState {
     }
     return index;
   }
+  /** What the server gives at `path`, `facts` of it. */
+  given(path: readonly string[], facts: InputFacts): Given {
+    const name = path.join(".");
+    const index = this.slots.push({
+      name,
+      ...facts,
+      ...(path.length > 1 && { path }),
+    });
+    return new Given(index - 1, name, facts, `server.${name}`);
+  }
   bind(entry: PlanBind): number {
     return this.#index(this.binds, entry, "b");
   }
@@ -86,10 +109,13 @@ export class PlanState {
    */
   generated(token: GenToken, spec: WireScalarSpec | undefined): number {
     const { binds, gen } = token;
+    const entry: PlanBind = { k: "gen", ...gen, ...(spec && { spec }) };
+    // Every clock of a call reads its one instant.
+    if (CLOCKS.has(gen.g)) return this.bind(entry);
     const way = JSON.stringify(spec) ?? "";
     let index = binds.get(way);
     if (index === undefined) {
-      index = this.binds.push({ k: "gen", ...gen, ...(spec && { spec }) }) - 1;
+      index = this.binds.push(entry) - 1;
       binds.set(way, index);
     }
     return index;
@@ -174,6 +200,8 @@ export class PlanState {
 
   /** Whether the raw client is given the same thing for both. */
   same(left: unknown, right: unknown): boolean {
+    // What a rule put in a column's own expression, whatever is compared to it.
+    if (left instanceof Bound || left instanceof Branch) return true;
     const text = (value: unknown) => {
       if (value instanceof JsonParameter) return JSON.stringify(value.json);
       // PostgreSQL alone is sent an array, which its client writes as this text.

@@ -1,10 +1,24 @@
+import type { GuardFailureKind } from "./types";
+
 export type ProgramErrorCode =
   | "UNSUPPORTED_VERSION"
   | "INVALID_INPUT"
   | "INVALID_RESULT"
   | "NOT_FOUND"
   | "ASSERTION_FAILED"
+  | "FORBIDDEN"
   | "UNSUPPORTED_OPERATION";
+
+/** What a caller may tell refusals of one code apart by. */
+export interface ProgramErrorMeta {
+  /** The kind of the guard that failed. */
+  readonly kind?: GuardFailureKind;
+  /** Why a write is forbidden, where its rule says so. */
+  readonly reason?: string;
+  /** The refusal is of a selected field its caller may not read, at `path`. */
+  readonly gatedField?: true;
+  readonly [fact: string]: unknown;
+}
 
 /** What a refusal knows beside its words; each is absent where it says nothing. */
 export interface ProgramErrorFacts {
@@ -12,9 +26,9 @@ export interface ProgramErrorFacts {
   readonly operation?: string;
   /** The statement it came from. */
   readonly step?: number;
-  /** The input it is about, `name` or `name[index]`, or a guard's relation. */
+  /** The input it is about, `name` or `name[index]`, a guard's relation, or a selected field. */
   readonly path?: string;
-  readonly meta?: Record<string, unknown>;
+  readonly meta?: ProgramErrorMeta;
   /** The database's failure a guard's refusal is read from. */
   readonly cause?: unknown;
 }
@@ -31,7 +45,7 @@ export class ProgramError extends Error {
   readonly operation?: string;
   readonly step?: number;
   readonly path?: string;
-  readonly meta?: Record<string, unknown>;
+  readonly meta?: ProgramErrorMeta;
 
   constructor(
     code: ProgramErrorCode,

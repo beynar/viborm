@@ -10,14 +10,22 @@ import type { InputKind, InputSlot } from "./types";
 export type InputFacts = Pick<
   InputSlot,
   "kind" | "list" | "optional" | "nullable" | "enumValues"
->;
+> & {
+  /** The server gives it, apart from what a caller chooses. */
+  readonly bound?: true;
+};
 
 /** One declared input: the type of its value, and whether it may be left out. */
-export class InputDef<TValue, TOptional extends boolean = false> {
+export class InputDef<
+  TValue,
+  TOptional extends boolean = false,
+  TBound extends boolean = false,
+> {
   readonly "~": InputFacts;
   declare readonly "~types": {
     readonly value: TValue;
     readonly optional: TOptional;
+    readonly bound: TBound;
   };
 
   constructor(facts: InputFacts) {
@@ -26,18 +34,30 @@ export class InputDef<TValue, TOptional extends boolean = false> {
   }
 
   /** May be left out; where it stands then says nothing. */
-  optional(): InputDef<TValue, true> {
+  optional(): InputDef<TValue, true, TBound> {
     return new InputDef({ ...this["~"], optional: true });
   }
 
   /** May be `null`, wherever the operation itself takes a `null`. */
-  nullable(): InputDef<TValue | null, TOptional> {
+  nullable(): InputDef<TValue | null, TOptional, TBound> {
     return new InputDef({ ...this["~"], nullable: true });
   }
 
   /** A list of it. No member is `null`: `nullable` is the list's own. */
-  list(): InputDef<NonNullable<TValue>[] | Extract<TValue, null>, TOptional> {
+  list(): InputDef<
+    NonNullable<TValue>[] | Extract<TValue, null>,
+    TOptional,
+    TBound
+  > {
     return new InputDef({ ...this["~"], list: true });
+  }
+
+  /**
+   * Given by the server that runs the program, beside its inputs and never
+   * among them: what a caller must not choose, such as whose rows it reads.
+   */
+  bound(): InputDef<TValue, TOptional, true> {
+    return new InputDef({ ...this["~"], bound: true });
   }
 }
 
@@ -70,14 +90,20 @@ export const input = {
   order: scalar<"asc" | "desc">("order"),
 };
 
-export type InputShape = Readonly<Record<string, InputDef<unknown, boolean>>>;
+export type InputShape = Readonly<
+  Record<string, InputDef<unknown, boolean, boolean>>
+>;
+
+type BoundName<TShape extends InputShape> = {
+  [K in keyof TShape]: TShape[K]["~types"]["bound"] extends true ? K : never;
+}[keyof TShape];
 
 type OptionalName<TShape extends InputShape> = {
   [K in keyof TShape]: TShape[K]["~types"]["optional"] extends true ? K : never;
 }[keyof TShape];
 
-/** What a caller passes: one key an input, `?` where it may be left out. */
-export type ProgramInput<TShape extends InputShape> = {
+/** One key an input, `?` where it may be left out. */
+export type ProgramValues<TShape extends InputShape> = {
   [K in Exclude<
     keyof TShape,
     OptionalName<TShape>
@@ -87,6 +113,16 @@ export type ProgramInput<TShape extends InputShape> = {
 } extends infer TInput
   ? { [K in keyof TInput]: TInput[K] }
   : never;
+
+/** What a caller passes: every input but those its server gives. */
+export type ProgramInput<TShape extends InputShape> = ProgramValues<
+  Omit<TShape, BoundName<TShape>>
+>;
+
+/** What the server that runs the program passes: its `.bound()` inputs. */
+export type ProgramBound<TShape extends InputShape> = ProgramValues<
+  Pick<TShape, BoundName<TShape>>
+>;
 
 /**
  * An input's place while the operation is described: it stands for a value

@@ -5,6 +5,7 @@
  * built in one place and run in another. Its keys are therefore a wire format:
  * {@link CompiledPlan.v} is the only version an executor reads.
  */
+import type { ConditionTest } from "@adapters/shared/condition-holds";
 import type { WireDialect, WireScalarSpec } from "@adapters/shared/wire-encode";
 import type {
   DecodeProfile,
@@ -60,7 +61,9 @@ export type InputKind =
   | "blob"
   | "json"
   | "enum"
-  | "order";
+  | "order"
+  /** Of a server's value alone: that it is there, and its members read apart. */
+  | "object";
 
 /** One declared input: what the caller may pass, and the facts of the column it meets. */
 export interface InputSlot {
@@ -80,6 +83,15 @@ export interface InputSlot {
   readonly enumValues?: readonly string[];
 }
 
+/**
+ * One value the server gives a call, never its caller: a declared input that is
+ * `.bound()`, or what a rule reads of an argument the client binds.
+ */
+export interface BoundSlot extends InputSlot {
+  /** Where it is in what the server gives, where that is not its name. */
+  readonly path?: readonly string[];
+}
+
 /** What a call makes for itself: its own instant, or an identifier. */
 export type GenKind =
   | "now"
@@ -92,7 +104,8 @@ export type GenKind =
   | "nanoid";
 
 /**
- * One parameter: a constant, the input `i` as the database is sent it, or what
+ * One parameter: a constant, the value `i` (an input's, then those of
+ * {@link CompiledPlan.bound}) as the database is sent it, or what
  * the call generates, once however many statements bind it.
  */
 export type PlanBind =
@@ -119,8 +132,8 @@ export type PlanBind =
 
 /**
  * One decision an input takes about the SQL; its answer names the branch a
- * {@link Fragment} takes: `"absent"` where its input `i` is not given.
- * `any`'s `of` are inputs too, `tuple`'s `of` earlier choices.
+ * {@link Fragment} takes: `"absent"` where its value `i` is not given.
+ * `any`'s `of` are values too, `tuple`'s `of` earlier choices.
  */
 export type PlanChoice =
   | {
@@ -147,6 +160,12 @@ export type PlanChoice =
       /** `"asc"` or `"desc"`. */
       readonly k: "order";
       readonly i: number;
+    }
+  | {
+      /** `"t"` where the test holds, `"f"` elsewhere: a null is not given. */
+      readonly k: "cond";
+      readonly i: number;
+      readonly test: ConditionTest;
     }
   | {
       /** `"none"`, or `"some"` when an input of `of` is given. */
@@ -178,7 +197,12 @@ export interface PlanStatement {
   readonly parts: readonly Fragment[];
 }
 
-export type GuardFailureKind = "notFound" | "nestedWrite" | "query";
+export type GuardFailureKind =
+  | "notFound"
+  | "nestedWrite"
+  | "query"
+  | "forbidden"
+  | "foreignKey";
 
 /**
  * A statement that fails on purpose where what it asserts does not hold, and
@@ -192,6 +216,8 @@ export interface PlanGuard {
   readonly kind: GuardFailureKind;
   readonly message: string;
   readonly relation?: string;
+  /** Why a write is `"forbidden"`, where its rule says so. */
+  readonly reason?: string;
 }
 
 /** What answers the call: rows and how they are read, how many, or nothing. */
@@ -224,6 +250,7 @@ interface PlanRows {
 export interface CompiledPlan<
   TInput = Record<string, unknown>,
   TResult = unknown,
+  TBound = Record<never, never>,
 > {
   readonly v: 1;
   readonly dialect: WireDialect;
@@ -235,11 +262,30 @@ export interface CompiledPlan<
   readonly numbered?: true;
   readonly profile: DecodeProfile;
   readonly inputs: readonly InputSlot[];
+  /** What the server gives, numbered after `inputs`. */
+  readonly bound?: readonly BoundSlot[];
+  /** Each scope the server may give, with those it allows. */
+  readonly scopes?: Readonly<Record<string, readonly string[]>>;
   readonly binds: readonly PlanBind[];
   readonly choices: readonly PlanChoice[];
   readonly statements: readonly PlanStatement[];
   readonly guards?: readonly PlanGuard[];
   readonly answer: PlanAnswer;
   /** What `run` takes and answers. Never present: types alone carry it. */
-  readonly "~types"?: { readonly input: TInput; readonly result: TResult };
+  readonly "~types"?: {
+    readonly input: TInput;
+    readonly result: TResult;
+    readonly bound: TBound;
+  };
 }
+
+/** What a call passes: its inputs, then what its server gives, each left out where nothing of it is required. */
+export type ProgramArguments<TInput, TBound> = [keyof TBound] extends [never]
+  ? Record<string, never> extends TInput
+    ? [inputs?: TInput]
+    : [inputs: TInput]
+  : Record<string, never> extends TBound
+    ? Record<string, never> extends TInput
+      ? [inputs?: TInput, server?: TBound]
+      : [inputs: TInput, server?: TBound]
+    : [inputs: TInput, server: TBound];

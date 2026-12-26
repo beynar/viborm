@@ -31,7 +31,6 @@ import { asLibraryError } from "@src/program/define";
 import { driverSend } from "@src/program/driver-send";
 import type { ProgramErrorFacts } from "@src/program/error";
 import { d1Send, run, sqliteSend } from "@src/program/run-entry";
-import { softDelete } from "@src/soft-delete";
 import {
   type ProgramReadClient,
   programReadClient,
@@ -581,12 +580,6 @@ describe("refused when the program is defined", () => {
     expect(refusal({}, () => other.author.findMany())).toMatch(
       "described with the client it is defined on"
     );
-  });
-  test("an extended client", () => {
-    const extended = db.$extends(softDelete({ models: {} }));
-    expect(
-      refusal({}, () => extended.author.findMany(), extended as never)
-    ).toMatch("cannot run on an extended client");
   });
   test("a database no runner speaks to", () => {
     const t = s.model({ id: s.int().id() }).map("t");

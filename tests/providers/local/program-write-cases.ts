@@ -16,8 +16,12 @@ import {
   seedPrograms,
   settleWrites,
   tablesOf,
-  type WriteOutcome,
 } from "@tests/fixtures/program-write/corpus";
+import type {
+  Case,
+  Outcome,
+  settleCases,
+} from "@tests/fixtures/program-write/settle";
 import { REPOSITORY_ROOT } from "@tests/fixtures/repo-paths";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import { beforeAll, describe, expect, test } from "vitest";
@@ -35,27 +39,62 @@ interface ProgramWriteDatabase {
   drop?(): Promise<void>;
 }
 
-export function runProgramWrites(
+/** The writes proven, over tables of their own. */
+interface Corpus<TClient> {
+  readonly resets: typeof RESETS;
+  client(driver: AnyDriver): TClient;
+  /** The client its tables are made with. */
+  base(db: TClient): Parameters<typeof syncLiveSchema>[0];
+  settle(asked: {
+    db: TClient;
+    reset: readonly string[];
+  }): Promise<
+    { cases: readonly Omit<Case, "direct">[] } & Awaited<
+      ReturnType<typeof settleCases>
+    >
+  >;
+  seeds(db: TClient): readonly { compile(): unknown }[];
+  tables(db: TClient): readonly { compile(): unknown }[];
+  comparable(outcome: Outcome): unknown;
+}
+
+const WRITES: Corpus<ReturnType<typeof programWriteClient>> = {
+  resets: RESETS,
+  client: programWriteClient,
+  base: (db) => db,
+  settle: settleWrites,
+  seeds: seedPrograms,
+  tables: tablesOf,
+  comparable,
+};
+
+export const runProgramWrites = (
   name: string,
+  database: ProgramWriteDatabase
+): void => runCorpus(`program writes on ${name}`, WRITES, database);
+
+export function runCorpus<TClient extends { $disconnect(): Promise<unknown> }>(
+  name: string,
+  corpus: Corpus<TClient>,
   { dialect, child, location, createDriver, drop }: ProgramWriteDatabase
 ): void {
-  describe(`program writes on ${name}`, () => {
-    let answered: Awaited<ReturnType<typeof settleWrites>>;
+  describe(name, () => {
+    let answered: Awaited<ReturnType<typeof corpus.settle>>;
     let elsewhere: unknown[];
 
     beforeAll(async () => {
       if (!existsSync(RUNNER))
         throw new Error("Run `pnpm package:build` first: dist/ has no runner.");
       await drop?.();
-      const db = programWriteClient(createDriver());
-      await syncLiveSchema(db);
-      const reset = RESETS[dialect];
-      answered = await settleWrites({ db, reset });
-      const [seed] = seedPrograms(db);
-      const tables = tablesOf(db).map((table) => table.compile());
+      const db = corpus.client(createDriver());
+      await syncLiveSchema(corpus.base(db));
+      const reset = corpus.resets[dialect];
+      answered = await corpus.settle({ db, reset });
+      const [seed] = corpus.seeds(db);
+      const tables = corpus.tables(db).map((table) => table.compile());
       // An embedded database is opened by one process at a time.
       await db.$disconnect();
-      const outcomes: WriteOutcome[] = JSON.parse(
+      const outcomes: Outcome[] = JSON.parse(
         execFileSync(
           process.execPath,
           [CHILD, pathToFileURL(RUNNER).href, child, location],
@@ -67,9 +106,10 @@ export function runProgramWrites(
               reset,
               seed: seed!.compile(),
               tables,
-              cases: answered.cases.map(({ plan, inputs }) => ({
+              cases: answered.cases.map(({ plan, inputs, server }) => ({
                 plan,
                 inputs: portable(inputs),
+                server: server && portable(server),
               })),
             }),
             maxBuffer: 64 * 1024 * 1024,
@@ -78,7 +118,7 @@ export function runProgramWrites(
       );
       elsewhere = outcomes.map((outcome, index) => ({
         name: answered.cases[index]!.name,
-        ...(comparable(outcome) as object),
+        ...(corpus.comparable(outcome) as object),
       }));
       await drop?.();
     }, 120_000);

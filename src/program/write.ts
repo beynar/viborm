@@ -7,13 +7,19 @@ import {
   type PreparedProjection,
   readUpdate,
 } from "@query-engine/raptor3/shared/query";
+import { Parameter } from "@query-engine/raptor3/shared/row-scope";
 import type {
   Arguments,
   EngineSchema,
   Input,
 } from "@query-engine/raptor3/shared/schema";
 import { SqlOperationContext } from "@query-engine/raptor3/shared/sql-operation-context";
-import { isPlain, nameOf, scalarsOf } from "@query-engine/raptor3/shared/terms";
+import {
+  isPlain,
+  nameOf,
+  scalarsOf,
+  tableOf,
+} from "@query-engine/raptor3/shared/terms";
 import type { Statement } from "@query-engine/raptor3/write/send";
 import {
   after,
@@ -26,11 +32,14 @@ import { Store, UNHEARD } from "@query-engine/raptor3/write/store";
 import { Verbs } from "@query-engine/raptor3/write/verbs";
 import { type AnyModel, getModelKeyCatalog } from "@schema/model";
 import { viewFacts } from "@schema/view/facts";
-import { isSql, type Sql, sql } from "@sql";
+import { isSql, Sql, sql } from "@sql";
 import type { Asked } from "./compile";
-import { generated } from "./payload";
+import type { Extended } from "./extension";
+import { callInstant, generated, put, requireWritable } from "./payload";
+import { columnOf } from "./samples";
 import type { Kept, Script } from "./script";
-import { Ref, refuse, tokensIn } from "./token";
+import { Branch } from "./statement";
+import { Ref, refuse, Token, tokensIn } from "./token";
 import type { PlanAnswer } from "./types";
 
 /** The write of the row a step names, which every other of its writes goes with. */
@@ -43,13 +52,13 @@ interface RootWrite {
 }
 
 /** What a step written is asked for. */
-export interface Step {
+export interface Step
+  extends Pick<Extended, "said" | "reader" | "scope" | "stamps"> {
   readonly index: number;
   readonly asked: Asked;
   readonly model: AnyModel;
-  /** Its arguments admitted, and as they were given, tokens in both. */
+  /** What was {@link said} of it, admitted, tokens in both. */
   readonly args: Arguments;
-  readonly said: Input;
   /** The fields later steps read of its row. */
   readonly read: ReadonlySet<string>;
   readonly answers: boolean;
@@ -63,40 +72,71 @@ const UNSENT = sql.raw("");
 /** The engine's view of one step: it writes statements, and none is sent. */
 class StepContext extends SqlOperationContext {
   readonly script: Script;
-  readonly index: number;
   /** Whether a guard holds the rows it finds: those of a view cannot be. */
   readonly holds: boolean;
+  readonly step: Step;
   readonly roots: RootWrite[] = [];
   readonly unsent = new Set<Sql>([UNSENT]);
   override readonly backend = {
     writer: StepWriter,
   } as unknown as SqlOperationContext["backend"];
 
-  constructor(script: Script, { index, asked, model }: Step) {
+  constructor(script: Script, step: Step) {
+    const { asked, model, scope } = step;
     super(
       script.reader.schema,
       script.driver,
       nameOf(model),
       asked.verb,
       undefined,
-      true
+      true,
+      undefined,
+      scope
     );
     this.script = script;
-    this.index = index;
+    this.step = step;
     this.holds = viewFacts(model) === undefined;
   }
   override get queries() {
-    return this.script.reader;
+    return this.step.reader;
   }
   /** A write is left bare: what its row answers is asked of it once every step is known. */
   override answering(_model: AnyModel, statement: Sql): Sql {
     return statement;
+  }
+  /** What a statement answers with it reads as it was before it: no choice may read the table it writes. */
+  override answersInStatement(
+    ...asked: Parameters<SqlOperationContext["answersInStatement"]>
+  ): boolean {
+    const [model, projection] = asked;
+    if (!super.answersInStatement(...asked)) return false;
+    const { queries } = this;
+    const table = tableOf(model);
+    const name = Sql.leafText(queries.adapter.identifiers.escape(table))!;
+    return !queries
+      .lowerProjection(projection, table)
+      .some((column) => varies(column, name));
   }
   /** `statement`, answering with the row it writes. */
   folded(model: AnyModel, statement: Sql, projection: PreparedProjection): Sql {
     return super.answering(model, statement, projection);
   }
 }
+
+/** Whether a form `statement` may take reads the table `name`. */
+const varies = (statement: Sql, name: string, chosen = false): boolean => {
+  const { strings, values } = Sql.peek(statement);
+  return (
+    // A name before a dot is of the row written, which is there to read.
+    (chosen &&
+      strings.some((text) => text.replaceAll(`${name}.`, "").includes(name))) ||
+    values.some(
+      (value) =>
+        value instanceof Branch &&
+        Object.values(value.arms).some((arm) => varies(arm, name, true))
+    )
+  );
+};
 
 const isRoot = ({ member, through }: Question): boolean => !(member || through);
 
@@ -123,7 +163,9 @@ class StepWriter extends Writer {
   override insert(
     ...args: Parameters<Writer["insert"]>
   ): Statement | Promise<Statement> {
-    const [, [values], relation] = args;
+    const [, rows, relation] = args;
+    const [values] = rows;
+    this.#undecided(rows);
     return after(super.insert(...args), (statement) =>
       relation === undefined ? this.#rooted(statement, values!) : statement
     );
@@ -141,6 +183,7 @@ class StepWriter extends Writer {
       question.intent === "join"
         ? this.#generated(question.model, values)
         : values;
+    this.#undecided([set]);
     return after(super.update(question, set, ...rest), (statement) =>
       isRoot(question)
         ? this.#rooted(
@@ -166,16 +209,66 @@ class StepWriter extends Writer {
       return this.#rooted(statement, args[2]);
     });
   }
+  /** Tells what judges `rows` which of their fields an input may null. */
+  #undecided(rows: readonly Input[]): void {
+    this.#step.queries.nullable = new Set(
+      rows.flatMap((row) =>
+        Object.keys(row).filter((field) =>
+          tokensIn(row[field]).some(({ facts }) => facts.nullable)
+        )
+      )
+    );
+  }
+  /** The call's own instant, as `field` of `model` holds it. */
+  #instant(model: AnyModel, field: string): Token {
+    const { reader } = this.#step.script;
+    return callInstant(
+      columnOf(reader.physical(model, field).scalar),
+      `${nameOf(model)}.${field}`
+    );
+  }
+  /** What the extensions write of a row, which the engine was given samples of. */
+  override values(...given: Parameters<Writer["values"]>): Input {
+    const [model, kind, , raw = {}, takes = {}] = given;
+    const values = super.values(...given);
+    const { script, step } = this.#step;
+    const stamps = step.stamps?.get(nameOf(model))?.[kind] ?? {};
+    for (const [field, value] of Object.entries(stamps)) {
+      if (raw[field] !== undefined || takes[field] !== undefined) continue;
+      if (value instanceof Parameter)
+        put(values, field, this.#instant(model, field));
+      if (!(value instanceof Token)) continue;
+      requireWritable(script.plan, [value, model, field], kind === "update");
+      put(values, field, value);
+    }
+    return values;
+  }
+  /** What a row takes instead of going, in the call's own instant. */
+  override mks(model: AnyModel): Input | undefined {
+    const marks = super.mks(model);
+    if (!marks) return undefined;
+    const { scope, stamps } = this.#step.step;
+    const { at, assign } = scope!.rows.tombstones!.get(nameOf(model))!;
+    const taken = this.#generated(model, marks, {
+      ...stamps?.get(nameOf(model))?.update,
+      ...assign,
+      ...(at && { [at]: true }),
+    });
+    if (at) put(taken, at, this.#instant(model, at));
+    return taken;
+  }
   /** What the engine generated of a row it reaches through a relation, generated by each call. */
   #generated(model: AnyModel, values: Input, said: Input = {}): Input {
-    const { index, script } = this.#step;
+    const { step, script } = this.#step;
     return Object.fromEntries(
       Object.entries(values).map(([field, value]) => [
         field,
-        field in said || !scalarsOf(model)[field]!["~"].state.hasDefault
+        field in said ||
+        value instanceof Token ||
+        !scalarsOf(model)[field]!["~"].state.hasDefault
           ? value
           : generated(
-              index,
+              step.index,
               script.reader,
               model,
               field,
@@ -206,7 +299,7 @@ class StepWriter extends Writer {
     fields: readonly string[],
     insert: Statement
   ): ReturnType<Writer["kpt"]> {
-    const { script, index, roots } = this.#step;
+    const { script, step, roots } = this.#step;
     const { model } = insert;
     const [field] = fields;
     if (!field || fields.length > 1 || !isIncremented(model, field))
@@ -217,8 +310,11 @@ class StepWriter extends Writer {
     return {
       statements: script
         .inserting(model, insert.sql, kept)
-        .map((statement) => ({ ...insert, sql: statement })),
-      value: script.reference(index, model, kept).read,
+        // The first is the insert itself, and what stops it is its own.
+        .map((statement, at) =>
+          at === 0 ? { ...insert, sql: statement } : { model, sql: statement }
+        ),
+      value: script.reference(step.index, model, kept).read,
     };
   }
 }
@@ -319,6 +415,16 @@ function keysOf(
       );
 }
 
+/** What an update stating `data` writes of the rows it takes, where it writes any. */
+const writesOf = (
+  model: AnyModel,
+  data: Input,
+  set: Input
+): readonly string[] | undefined =>
+  Object.keys(set).length > 0
+    ? model["~"].scalarFieldNames.filter((field) => data[field] !== undefined)
+    : undefined;
+
 /** What each operation of one row does to it. */
 const EFFECTS = {
   create: "insert",
@@ -340,9 +446,8 @@ function writeMany(
   step: Step,
   context: StepContext
 ): PlanAnswer | undefined {
-  const { asked, model, args, said, answers } = step;
+  const { asked, model, args, said, answers, reader } = step;
   const { operation } = asked;
-  const { reader } = script;
   const select = args.select as Input | undefined;
   if (Array.isArray(args.data) && args.data.length === 0)
     refuse(
@@ -353,16 +458,17 @@ function writeMany(
   );
   const { roots } = context;
   const [root] = roots;
-  if (answers && (statements.length > 1 || !root))
+  const writes = statements.filter(({ premise }) => !premise);
+  if (answers && (writes.length > 1 || !root))
     refuse(
       `A program cannot answer with '${asked.model}.${operation}' here: it takes several statements. State the same fields of every row and no relation, or answer with another step.`
     );
   const projection =
     answers && select ? reader.prepareProjection(model, { select }) : undefined;
   let at = 0;
-  for (const statement of statements)
-    at = script.write(
-      projection
+  for (const statement of statements) {
+    const written = script.write(
+      projection && !statement.premise
         ? {
             ...statement,
             sql: context.folded(model, statement.sql, projection),
@@ -370,6 +476,8 @@ function writeMany(
         : statement,
       operation
     );
+    if (!statement.premise) at = written;
+  }
   if (!answers) return undefined;
   if (projection) return { step: at, as: "many", shape: projection.shape };
   return {
@@ -388,15 +496,19 @@ function writeOne(
   step: Step,
   context: StepContext
 ): PlanAnswer | undefined {
-  const { index, asked, model, args, said, answers, only } = step;
+  const { index, asked, model, args, said, answers, only, reader } = step;
   const { operation, verb } = asked;
-  const { reader, plan } = script;
+  const { plan } = script;
   const schema = reader.schema;
   const keys = keysOf(step, schema);
   const projection = answers
     ? reader.prepareProjection(model, args)
     : undefined;
-  const effect = EFFECTS[verb as keyof typeof EFFECTS];
+  /** The row stays, and takes what says it is gone. */
+  const keeps =
+    verb === "delete" &&
+    step.scope?.rows.tombstones?.has(nameOf(model)) === true;
+  const effect = keeps ? "update" : EFFECTS[verb as keyof typeof EFFECTS];
   const answerable = (written?: Input): boolean =>
     projection !== undefined &&
     context.answersInStatement(model, projection, effect, written);
@@ -411,10 +523,15 @@ function writeOne(
   const question: Question = { model, where: args.where, unique: true };
   // A row that is not there stops the program, unless the call hears it at once.
   let guarded = false;
-  const single = (store: Store, intent: "update" | "delete", set?: Input) => {
-    guarded = !(only && answerable(set) && (!set || Object.keys(set).length));
+  const single = (store: Store, asks: Partial<Question>, set?: Input) => {
+    const takes = set ?? store.w.mks(model);
+    guarded = !(
+      only &&
+      answerable(takes) &&
+      (!takes || Object.keys(takes).length)
+    );
     store.a(
-      { ...question, intent, ...(guarded && { must: true }) },
+      { ...question, ...asks, ...(guarded && { must: true }) },
       set,
       reader.adapter.capabilities.supportsReturning
         ? store.w.key(model)
@@ -424,31 +541,41 @@ function writeOne(
   const statements = handed(step, context, (store) => {
     const related = (data: Input) =>
       model["~"].relationNames.some((name) => data[name] !== undefined);
-    if (verb === "delete") return single(store, "delete");
+    if (verb === "delete") return single(store, { intent: "delete" });
+    const updating = (admitted: Input, stated: Input) => {
+      const set = store.vl(model, "update", admitted, stated);
+      const writes = writesOf(model, stated, set);
+      return [{ intent: "update" as const, writes }, set] as const;
+    };
     if (verb === "update" && !related(args.data))
-      return single(store, "update", store.vl(model, "update", args.data));
+      return single(store, ...updating(args.data, said.data as Input));
     guarded = verb === "update";
     // An INSERT whose row nobody reads need not say which it is.
     if (
       verb === "create" &&
       !(answers || step.read.size > 0 || related(args.data))
     )
-      return store.sk(model, [[args.data, {}]], undefined, false);
+      return store.sk(
+        model,
+        [[args.data, said.data as Input]],
+        undefined,
+        false
+      );
     if (verb !== "upsert")
       return new Verbs(store)[verb as "create"](model, own, said);
     // Another way than one statement reads the row first.
     const create = args.create!;
-    const update = args.update!;
+    const [asks, set] = updating(args.update!, said.update as Input);
     if (
       related(create) ||
-      related(update) ||
+      related(args.update!) ||
       args.targetWhere ||
       args.setWhere ||
       !store.e(
-        question,
+        { ...question, ...asks },
         create,
-        {},
-        store.vl(model, "update", update),
+        said.create as Input,
+        set,
         store.w.key(model)
       )
     )
@@ -488,7 +615,7 @@ function writeOne(
   const apart = projection !== undefined && !folds;
   if (apart || (kept.length > 0 && !cte)) {
     if (verb === "create") key = createdKey();
-    else if (verb === "delete") key = keyIn(model, args.where!);
+    else if (effect === "delete") key = keyIn(model, args.where!);
     else key = keyIn(model, args.where!, written) ?? movedKey();
   }
   function createdKey(): Input {
@@ -552,8 +679,11 @@ function writeOne(
       continue;
     }
     for (const one of before) script.add(one);
-    if (verb === "delete") read();
-    const at = script.add(rootSql(statement.sql));
+    if (effect === "delete") read();
+    const at = script.write(
+      { ...statement, sql: rootSql(statement.sql) },
+      operation
+    );
     if (folds) position = at;
     for (const one of behind) script.add(one);
   }
@@ -580,7 +710,7 @@ function writeOne(
         : undefined
     );
   }
-  if (verb !== "delete") read();
+  if (effect !== "delete") read();
   for (const one of kept)
     left.set(one.field, script.reference(index, model, one));
   script.leave(index, left);
@@ -606,8 +736,8 @@ const isKnown = (model: AnyModel, field: string, value: unknown): boolean =>
  * of the same row.
  */
 export function readRow(script: Script, step: Step): PlanAnswer | undefined {
-  const { index, asked, model, args, read, answers } = step;
-  const { reader, plan } = script;
+  const { index, asked, model, args, read, answers, reader } = step;
+  const { plan } = script;
   const { adapter } = reader;
   const context = new StepContext(script, step);
   const keys = keysOf(step, reader.schema);
@@ -630,12 +760,16 @@ export function readRow(script: Script, step: Step): PlanAnswer | undefined {
         model,
         {
           ...args,
+          orderBy: args.orderBy ?? reader.defaultOrder(model),
           include: undefined,
           select: Object.fromEntries(fields.map((field) => [field, true])),
           take: Math.sign(args.take ?? 1),
         },
         undefined,
-        { forUpdate: context.holds && adapter.capabilities.supportsRowLocks }
+        {
+          forUpdate: context.holds && adapter.capabilities.supportsRowLocks,
+          purpose: "root",
+        }
       ).sql;
     const kept = keys.map((field) => script.keep(field));
     if (plan.dialect === "postgresql")

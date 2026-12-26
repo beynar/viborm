@@ -10,7 +10,6 @@ import { PgDriver } from "@drivers/pg";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import { ValidationError } from "@errors";
 import { s } from "@schema";
-import { sql } from "@sql";
 import {
   type CompiledPlan,
   define,
@@ -18,7 +17,6 @@ import {
   input,
 } from "@src/program";
 import { sqliteSend } from "@src/program/run-entry";
-import { Script } from "@src/program/script";
 import {
   programWriteClient,
   programWrites,
@@ -339,23 +337,6 @@ test("thousands of related rows are written in one unit", async () => {
   await d1.$transaction([d1.owner.update(asked("batch"))]);
   expect(batch).toHaveBeenCalledTimes(1);
   expect(await left("batch")).toBe(COUNT);
-});
-
-test("a guard only an extension makes is held by no program", () => {
-  const script = new Script({} as never, {} as never, {} as never);
-  const guard = {
-    sql: sql`SELECT 1`,
-    probe: sql`SELECT 1`,
-    premise: "exists",
-    model: owner,
-  } as const;
-  for (const kind of ["forbidden", "foreignKey"] as const)
-    expect(() =>
-      script.write(
-        { ...guard, stops: { kind, message: "", raceable: false } },
-        "update"
-      )
-    ).toThrow(`A program cannot hold a guard of kind '${kind}'.`);
 });
 
 test("a client's upsert named by a Date writes one statement either way", async () => {

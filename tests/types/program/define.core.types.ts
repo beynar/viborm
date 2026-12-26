@@ -6,9 +6,12 @@ import { createClient } from "@client/client";
 import type { AnyDriver } from "@drivers/exports";
 import { s } from "@schema";
 import type { Decimal, InputJsonValue } from "@src/index";
+import { permissions } from "@src/permissions";
 import { type CompiledPlan, define, input } from "@src/program";
 import { pgSend, run } from "@src/program/run-entry";
 import type { StepTag } from "@src/program/step";
+import { softDelete } from "@src/soft-delete";
+import { v } from "@validation/primitives/v";
 import type { Pool } from "pg";
 
 type Equal<A, B> =
@@ -345,4 +348,164 @@ export function aProgramAnswersWithWhatItReturns() {
     { count: number }
   > = true;
   return [takes, answers, typed, first, last, silent, nullable, count];
+}
+
+const project = s.model({
+  id: s.string().id(),
+  ownerId: s.string(),
+  name: s.string(),
+  deletedAt: s.dateTime().nullable(),
+});
+const plain = createClient({ driver, schema: { project } });
+const governed = plain.$extends(
+  permissions({
+    actor: v.object({
+      userId: v.string(),
+      role: v.enum(["admin", "member"]),
+      orgId: v.optional(v.string()),
+    }),
+    models: {
+      project: {
+        actions: { read: [], edit: ["read"] },
+        operations: { update: "edit" },
+        read: {},
+        edit: { ownerId: { actor: "userId" } },
+      },
+    },
+  })
+);
+const soft = plain.$extends(
+  softDelete({ models: { project: { deletedAt: "deletedAt" } }, actorId: "a" })
+);
+
+/** What `$as` binds is what each call is given. */
+type Bound = Parameters<typeof governed.$as>;
+interface Governed {
+  readonly actor: Bound[0];
+  readonly scopes?: readonly ("project.read" | "project.edit")[];
+}
+
+export async function aGovernedProgramTakesItsActorFromTheServer() {
+  const renamed = define(
+    governed,
+    { id: input.string(), name: input.string() },
+    ({ id, name }) => governed.project.update({ where: { id }, data: { name } })
+  );
+  type Inputs = { id: string; name: string };
+  const takes: Equal<
+    Parameters<typeof renamed>,
+    [inputs: Inputs, server: Governed]
+  > = true;
+  const role: Equal<Bound[0]["role"], "admin" | "member"> = true;
+
+  const inputs = { id: "p", name: "n" };
+  const actor = { userId: "u", role: "admin" } as const;
+  const row = await renamed(inputs, { actor, scopes: ["project.edit"] });
+  const away = await run(pgSend(pool), renamed.compile(), inputs, { actor });
+  const same: Equal<typeof row, typeof away> = true;
+  const name: Equal<typeof row.name, string> = true;
+
+  // @ts-expect-error -- its actor is the server's to give
+  await renamed(inputs);
+  // @ts-expect-error -- and as much where there is no VibORM
+  await run(pgSend(pool), renamed.compile(), inputs);
+  // @ts-expect-error -- an actor is no input
+  await renamed({ ...inputs, actor }, { actor });
+  // @ts-expect-error -- an actor's role is one of its own
+  await renamed(inputs, { actor: { userId: "u", role: "root" } });
+  // @ts-expect-error -- a scope names an action of a model
+  await renamed(inputs, { actor, scopes: ["project.erase"] });
+  await run(pgSend(pool), renamed.compile(), inputs, {
+    actor,
+    // @ts-expect-error -- there too
+    scopes: ["project.erase"],
+  });
+  return [takes, role, same, name];
+}
+
+export async function aBoundInputIsTheServers() {
+  const owned = define(
+    plain,
+    {
+      name: input.string(),
+      ownerId: input.string().bound(),
+      ids: input.string().list().optional().bound(),
+      seen: input.dateTime().nullable().bound(),
+    },
+    ({ name, ownerId, ids, seen }) =>
+      plain.project.findMany({
+        where: { name, ownerId, id: { in: ids }, deletedAt: seen },
+        select: { id: true },
+      })
+  );
+  interface Server {
+    ownerId: string;
+    seen: Date | string | null;
+    ids?: string[] | undefined;
+  }
+  const takes: Equal<
+    Parameters<typeof owned>,
+    [inputs: { name: string }, server: Server]
+  > = true;
+  const plan = owned.compile();
+  const typed: Equal<
+    typeof plan,
+    CompiledPlan<{ name: string }, { id: string }[], Server>
+  > = true;
+  const server = { ownerId: "o", seen: null };
+  await owned({ name: "n" }, server);
+  await run(pgSend(pool), plan, { name: "n" }, server);
+  // @ts-expect-error -- what the server gives is no input
+  await owned({ name: "n", ownerId: "o" }, server);
+  // @ts-expect-error -- nor is it one where there is no VibORM
+  await run(pgSend(pool), plan, { name: "n", ownerId: "o" }, server);
+  // @ts-expect-error -- and its server gives it
+  await owned({ name: "n" });
+  // @ts-expect-error -- there too
+  await run(pgSend(pool), plan, { name: "n" });
+
+  // Both, where the client has an actor and the program a bound input.
+  const both = define(governed, { ownerId: input.string().bound() }, (where) =>
+    governed.project.findMany({ where })
+  );
+  type Both = NonNullable<Parameters<typeof both>[1]>;
+  const keys: Equal<keyof Both, "actor" | "scopes" | "ownerId"> = true;
+  const none: Equal<Parameters<typeof both>[0], Record<never, never>> = true;
+
+  // Where nothing of it is required, a call says nothing of it.
+  const lone = define(
+    plain,
+    { ownerId: input.string().optional().bound() },
+    (where) => plain.project.count({ where })
+  );
+  await lone();
+  await lone({}, { ownerId: "o" });
+  return [takes, typed, keys, none];
+}
+
+export async function aSoftDeletedModelKeepsItsOwnVerbs() {
+  const kept = define(soft, { id: input.string() }, ({ id }) =>
+    soft.project.findMany({ where: { id }, deleted: "with" })
+  );
+  const takes: Equal<Parameters<typeof kept>, [inputs: { id: string }]> = true;
+  const rows = await kept({ id: "p" });
+  const listed: Equal<(typeof rows)[number]["name"], string> = true;
+
+  const back = define(soft, { id: input.string() }, (where) =>
+    soft.project.restore({ where })
+  );
+  const row = await back({ id: "p" });
+  const restored: Equal<typeof row.id, string> = true;
+
+  const gone = define(soft, { id: input.string() }, (where) =>
+    soft.project.purgeMany({ where })
+  );
+  const purged = await gone({ id: "p" });
+  const counted: Equal<typeof purged, { count: number }> = true;
+
+  define(soft, {}, () =>
+    // @ts-expect-error -- a delete hides rows `with` the others, or `only`
+    soft.project.findMany({ deleted: "all" })
+  );
+  return [takes, listed, restored, counted];
 }

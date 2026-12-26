@@ -40,6 +40,8 @@ export interface ArgDeclaration {
   /** The value a call that passes none reads. */
   readonly default?: ArgLiteral;
   readonly bound?: boolean;
+  /** What checks a `bound` argument: what a compiled program reads its shape in. */
+  readonly schema?: StandardSchemaV1;
   readonly bind?: typeof bindArguments;
   readonly volatile?: boolean;
 }

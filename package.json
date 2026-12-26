@@ -655,7 +655,7 @@
       "path": "node_modules/.cache/viborm-size/program-run.mjs",
       "limit": "15 kB",
       "gzip": true,
-      "message": "The whole of viborm/program/run bundled for a Worker: run, its errors and the five send helpers. The plan is data and is not weighed. The ceiling is the runner's contract, not a measurement plus headroom: past it, something above the codecs came in."
+      "message": "viborm/program/run as a Worker on D1 bundles it: run, its errors and d1Send. The plan is data and is not weighed. The ceiling is the runner's contract, not a measurement plus headroom: past it, something above the codecs came in."
     },
     {
       "name": "identifier generators only",

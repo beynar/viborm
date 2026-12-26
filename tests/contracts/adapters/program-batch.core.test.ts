@@ -8,6 +8,7 @@ import type { DatabaseAdapter } from "@adapters/database-adapter";
 import { MySQLAdapter } from "@adapters/databases/mysql/mysql-adapter";
 import { PostgresAdapter } from "@adapters/databases/postgres/postgres-adapter";
 import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
+import { JUDGED } from "@adapters/judged";
 import {
   batchRefsCleanup,
   batchRefsRead,
@@ -17,6 +18,7 @@ import {
   batchRefValueExpr,
   castBatchRefRead,
   indexedAssertion,
+  indexedJudgement,
   mysqlRefRead,
   mysqlRefStore,
   mysqlRefStoreLastInsertId,
@@ -406,5 +408,16 @@ describe("on SQLite", () => {
     expect(guard("SELECT 1", "notExists")).toThrow("__viborm_assert__3");
     expect(guard(none, "notExists")()).toEqual({ __viborm_assert__: 1 });
     expect(guard("SELECT 1", "exists")()).toEqual({ __viborm_assert__: 1 });
+  });
+
+  test("a write refused by the rows it leaves says its number, and not why", () => {
+    db.exec("CREATE TABLE judged (id INTEGER)");
+    const write = (holds: boolean) => {
+      const judged = sql`INSERT INTO judged SELECT 1 WHERE CASE WHEN ${holds ? 1 : 0} THEN 1 ELSE ${sql.raw(JUDGED.sqlite!.refused)} END = 1`;
+      const indexed = indexedJudgement("sqlite", judged, 7);
+      return db.prepare(indexed.toStatement()).run(...indexed.values);
+    };
+    expect(() => write(false)).toThrow("__viborm_assert__7");
+    expect(write(true).changes).toBe(1);
   });
 });

@@ -36,7 +36,7 @@ const only = (predicate: PreparedPredicate): PreparedPredicate =>
     : predicate;
 
 /** The items a conjunction is made of, however it nests. */
-const itemsOf = (predicate: PreparedPredicate): PreparedPredicate[] =>
+export const itemsOf = (predicate: PreparedPredicate): PreparedPredicate[] =>
   predicate.kind === "and"
     ? predicate.predicates.flatMap(itemsOf)
     : [predicate];
@@ -121,7 +121,7 @@ export function fold(
   }
 }
 /** Every parameter and condition a layer's predicate reads. */
-function callReads(
+export function callReads(
   predicate: PreparedPredicate,
   parameters: Map<Parameter, boolean>,
   conditions: Set<Condition>

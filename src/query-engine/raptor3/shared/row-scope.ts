@@ -1,3 +1,7 @@
+import {
+  type ConditionTest,
+  holdsCondition,
+} from "@adapters/shared/condition-holds";
 import type { Judge } from "@extensions/judge";
 import type { Projection } from "@extensions/projection";
 import type { AnyModel } from "@schema/model";
@@ -319,14 +323,6 @@ export class Parameter {
   }
 }
 
-/** What a {@link Condition} asks of its value, in the filter vocabulary. */
-export type ConditionTest =
-  | { readonly exists: boolean }
-  | { readonly equals: unknown }
-  | { readonly in: readonly unknown[] }
-  | { readonly has: unknown }
-  | { readonly hasSome: readonly unknown[] };
-
 /** A test of a call value that reads no column: folded per call. */
 export class Condition {
   readonly parameter: Parameter;
@@ -340,15 +336,7 @@ export class Condition {
     values: Pick<CallValues, "args"> | undefined,
     instant?: () => Date
   ): boolean {
-    const value = this.parameter.read(values, instant);
-    const test = this.test;
-    if ("exists" in test) return (value !== undefined) === test.exists;
-    if (value === undefined) return false;
-    if ("equals" in test) return Object.is(value, test.equals);
-    if ("in" in test) return test.in.includes(value);
-    if (!Array.isArray(value)) return false;
-    if ("has" in test) return value.includes(test.has);
-    return test.hasSome.some((member) => value.includes(member));
+    return holdsCondition(this.parameter.read(values, instant), this.test);
   }
 }
 

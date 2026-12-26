@@ -1,5 +1,8 @@
 /** What a caller tells one refusal of a program's from another by. */
-export const refusalOf = ({ code, model, operation, message, path }) =>
-  code === "NOT_FOUND"
-    ? { code, model, operation }
-    : { code, message, relation: path };
+export function refusalOf({ code, model, operation, message, path, meta }) {
+  if (meta?.gatedField) return { gated: path };
+  if (code === "NOT_FOUND") return { code, model, operation };
+  if (code === "FORBIDDEN")
+    return { code, model, operation, reason: meta.reason };
+  return { code, message, relation: path };
+}

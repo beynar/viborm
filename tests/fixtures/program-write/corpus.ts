@@ -5,20 +5,18 @@
  */
 import { createClient } from "@client/client";
 import type { AnyDriver } from "@drivers/exports";
-import { NestedWriteError, NotFoundError } from "@errors";
 import { s } from "@schema";
 import {
   type CompiledPlan,
   define,
   type InputShape,
   input,
-  isProgramError,
   type ProgramInput,
   type ProgramStep,
 } from "@src/program";
-import { run, type Send } from "@src/program/run-entry";
+import type { Send } from "@src/program/run-entry";
 import { portable } from "@tests/fixtures/program-read/portable.mjs";
-import { refusalOf } from "./refusal.mjs";
+import { comparableTo, type Outcome, settleCases } from "./settle";
 
 const PRICE = { precision: 10, scale: 2 };
 
@@ -274,70 +272,15 @@ export interface WriteCase {
   program(): Promise<unknown>;
 }
 
-export interface WriteOutcome {
-  value?: unknown;
-  error?: unknown;
-  state?: unknown;
-}
-
-const ULID = /^(tkt-)?[0-9A-HJKMNP-TV-Z]{26}$/i;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[0-9a-f-]{17}$/;
-const KSUID = /^[0-9A-Za-z]{27}$/;
-const NANOID = /^[\w-]{12}$/;
-const RECENT = 60_000;
-
-/**
- * `outcome` with what a call generated put aside: each identifier is its kind
- * and its place among them, so the same one named twice still is.
- */
-export function comparable(outcome: WriteOutcome): unknown {
-  const seen = new Map<string, string>();
-  const kinds = Object.entries({ ULID, UUID, KSUID, NANOID });
-  const walk = (value: unknown): unknown => {
-    if (typeof value === "string" && value !== FACT.ref) {
-      const [kind] = kinds.find(([, form]) => form.test(value)) ?? [];
-      if (!kind) return value;
-      if (!seen.has(value)) seen.set(value, `<${kind} ${seen.size}>`);
-      return seen.get(value);
-    }
-    if (Array.isArray(value)) return value.map(walk);
-    if (value === null || typeof value !== "object") return value;
-    const { $, v } = value as { $?: string; v?: string };
-    if ($ === "date" && Date.now() - Date.parse(v!) < RECENT) return "<now>";
-    return Object.fromEntries(
-      Object.entries(value).map(([key, member]) => [key, walk(member)])
-    );
-  };
-  return walk(outcome);
-}
-
-export async function settleWrite(
-  work: () => Promise<unknown>
-): Promise<WriteOutcome> {
-  try {
-    return { value: portable(await work()) };
-  } catch (error) {
-    if (isProgramError(error)) return { error: refusalOf(error) };
-    if (error instanceof NotFoundError) {
-      const { model, operation } = error.meta;
-      return { error: { code: "NOT_FOUND", model, operation } };
-    }
-    if (error instanceof NestedWriteError) {
-      const { message, meta } = error;
-      const { relation } = meta;
-      return { error: { code: "ASSERTION_FAILED", message, relation } };
-    }
-    return { error: String(error) };
-  }
-}
+/** `outcome` with what its call generated put aside. */
+export const comparable = (outcome: Outcome): unknown =>
+  comparableTo(outcome, FACT.ref);
 
 export const stateOf = async (db: ProgramWriteClient): Promise<unknown[]> => {
   const state: unknown[] = [];
   for (const table of tablesOf(db)) state.push(portable(await table()));
   return state;
 };
-
-const crossed = <T>(plan: T): T => JSON.parse(JSON.stringify(plan));
 
 /** A database the cases are made on, and how it is emptied. */
 export interface WriteDatabase {
@@ -349,42 +292,25 @@ export interface WriteDatabase {
 
 /** What each case answers and leaves: by the client, its program and its plan. */
 export async function settleWrites({ db, reset, send }: WriteDatabase) {
-  const direct: unknown[] = [];
-  const program: unknown[] = [];
-  const plan: unknown[] = [];
-  const cases = programWrites(db);
-  const from = async (work: () => Promise<unknown>) => {
-    for (const sql of reset) await db.$executeRawUnsafe(sql);
-    await seedWrites(db);
-    const outcome = await settleWrite(work);
-    return comparable({ ...outcome, state: await stateOf(db) });
-  };
-  for (const each of cases) {
-    const { name, inputs, refused } = each;
-    // Where the client holds no transaction, only what it refuses is undone by
-    // none: the rows are then the ones it started from.
-    const { supportsTransactions } = db.$driver;
-    const made = await from(() =>
+  const { supportsTransactions } = db.$driver;
+  const cases = programWrites(db).map((each) => ({
+    ...each,
+    direct: () =>
       supportsTransactions
         ? db.$transaction((tx) => each.direct(tx as unknown as Client))
-        : each.direct(db)
-    );
-    const outcome = made as { state: unknown };
-    if (refused && !supportsTransactions)
-      outcome.state = (
-        (await from(async () => undefined)) as { state: unknown }
-      ).state;
-    direct.push({ name, ...outcome });
-    program.push({ name, ...((await from(each.program)) as object) });
-    if (send) {
-      const text = crossed(each.plan);
-      plan.push({
-        name,
-        ...((await from(() => run(send, text, inputs))) as object),
-      });
-    }
-  }
-  return { cases, direct, program, plan };
+        : each.direct(db),
+  }));
+  const outcomes = await settleCases(cases, {
+    start: async () => {
+      for (const sql of reset) await db.$executeRawUnsafe(sql);
+      await seedWrites(db);
+    },
+    state: () => stateOf(db),
+    comparable,
+    undone: supportsTransactions,
+    ...(send && { send }),
+  });
+  return { cases, ...outcomes };
 }
 
 export const transferProgram = (db: ProgramWriteClient) =>

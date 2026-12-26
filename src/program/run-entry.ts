@@ -22,6 +22,7 @@ export {
   sqliteSend,
 } from "./send";
 export type {
+  BoundSlot,
   CompiledPlan,
   Fragment,
   GenKind,

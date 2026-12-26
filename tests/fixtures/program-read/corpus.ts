@@ -337,7 +337,10 @@ export function readsOf(db: Parameters<typeof define>[0]) {
     direct: (args: ProgramInput<TShape>) => PromiseLike<TResult> = build
   ) => {
     const program = define(db, shape, build);
-    const call: (inputs: ProgramInput<TShape>) => Promise<TResult> = program;
+    // What a call takes is not known of a shape that is not.
+    const call = program as unknown as (
+      inputs: ProgramInput<TShape>
+    ) => Promise<TResult>;
     for (const [index, inputs] of calls.entries())
       cases.push({
         name: `${name} #${index}`,

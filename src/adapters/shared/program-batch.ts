@@ -11,10 +11,11 @@ import { UnsupportedOperationError } from "@errors";
 import type { Scalar } from "@schema/scalars/base";
 import { sqliteDateTimePhysicalForm } from "@schema/scalars/datetime/physical";
 import { nativeTypeFor } from "@schema/scalars/native-types-core";
-import { type Sql, sql } from "@sql";
+import { Sql, sql } from "@sql";
 import type { IdentifierColumn } from "@validation/primitives/id-codec";
 import { getAdapterInternals } from "../adapter-internals";
 import type { DatabaseAdapter } from "../database-adapter";
+import { JUDGED } from "../judged";
 import type { WireDialect } from "./wire-encode";
 
 // The references of a batch. The adapter spells them for the engine's batches
@@ -79,6 +80,21 @@ export function indexedAssertion(
   const failure = sql.raw(FAILURES[dialect](`'__viborm_assert__${guard}'`));
   const answer = adapter.identifiers.escape("__viborm_assert__");
   return sql`SELECT CASE WHEN ${not}EXISTS (${probe}) THEN 1 ELSE ${failure} END AS ${answer}`;
+}
+
+/** `write`, whose judgement fails naming `guard` instead of itself. */
+export function indexedJudgement(
+  dialect: WireDialect,
+  write: Sql,
+  guard: number
+): Sql {
+  const { refused } = JUDGED[dialect]!;
+  const failure = FAILURES[dialect](`'__viborm_assert__${guard}'`);
+  const { strings, values } = Sql.peek(write);
+  return new Sql(
+    strings.map((text) => text.replaceAll(refused, failure)),
+    values
+  );
 }
 
 /** What fails naming the text it is given, in the type of the `1` beside it. */

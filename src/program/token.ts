@@ -87,6 +87,16 @@ export class Token {
   }
 }
 
+/**
+ * What a rule reads of a value the client binds: the server gives it to each
+ * call. A list where a rule spreads one is one operand, as an input's is.
+ */
+export class Given extends Token {
+  map<T>(as: (member: Token) => T): T[] {
+    return [as(this)];
+  }
+}
+
 /** What a program makes of itself while it runs: a value of `source`, no input. */
 export abstract class Made extends Token {
   readonly #label: string;

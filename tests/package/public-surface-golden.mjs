@@ -1033,6 +1033,7 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
       "InputDef",
       "InputShape",
       "Program",
+      "ProgramBound",
       "ProgramErrorCode",
       "ProgramInput",
       "ProgramStep",
@@ -1052,6 +1053,7 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
       "sqliteSend",
     ],
     [
+      "BoundSlot",
       "CompiledPlan",
       "DecodeProfile",
       "Fragment",

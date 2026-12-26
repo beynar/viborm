@@ -440,6 +440,8 @@ interface ScopeValues {
   readonly allowed: readonly string[];
 }
 export interface ScopeSchema {
+  /** Each scope with the scopes it allows, itself included. */
+  readonly implications: Readonly<Record<string, readonly string[]>>;
   readonly "~standard": {
     readonly version: 1;
     readonly vendor: string;
@@ -460,6 +462,7 @@ function scopeSchema(
   implications: Readonly<Record<string, readonly string[]>>
 ): ScopeSchema {
   return {
+    implications,
     "~standard": {
       version: 1,
       vendor: NAME,
@@ -693,27 +696,31 @@ export function permissions<const Config extends PermissionsConfig>(
     }),
     // R9, D3: a call the policy cannot reach is refused before its
     // arguments are validated.
-    call((c) => {
-      // target(models) selects model calls only: each names its model.
-      const model = c.model!;
-      const at = applied.get(c.schema)?.declared[model];
-      const kind = actionOf(c.operation);
-      const mode: unknown = c.values[MODE];
-      if (
-        !(
-          at &&
-          Object.hasOwn(config.models, model) &&
-          (c.operation === "upsert" ||
-            (kind === "create"
-              ? at.modes.includes(kind)
-              : at[kind] !== undefined))
-        ) ||
-        (typeof mode === "string" &&
-          mode !== DEFAULT_MODE &&
-          !at.modes.includes(mode))
-      )
-        throw new ForbiddenError(model, c.operation);
-    }, target(everyOperation)),
+    call(
+      (c) => {
+        // target(models) selects model calls only: each names its model.
+        const model = c.model!;
+        const at = applied.get(c.schema)?.declared[model];
+        const kind = actionOf(c.operation);
+        const mode: unknown = c.values[MODE];
+        if (
+          !(
+            at &&
+            Object.hasOwn(config.models, model) &&
+            (c.operation === "upsert" ||
+              (kind === "create"
+                ? at.modes.includes(kind)
+                : at[kind] !== undefined))
+          ) ||
+          (typeof mode === "string" &&
+            mode !== DEFAULT_MODE &&
+            !at.modes.includes(mode))
+        )
+          throw new ForbiddenError(model, c.operation);
+      },
+      target(everyOperation),
+      { static: true }
+    ),
     methods(
       (scope: {
         $bind(values: Readonly<Record<string, unknown>>): unknown;

@@ -537,7 +537,8 @@ export type AroundFacts<M, O> = [M] extends [never]
  */
 type CallFunction<T extends AnyTarget> = <M = never, O = never>(
   handler: (c: MomentOne<T, M, O>) => void,
-  target?: Selection<T, M, O>
+  target?: Selection<T, M, O>,
+  options?: { readonly static?: true }
 ) => Part<T, EmptyFacts>;
 
 /** `around(fn, target?, options?)`: both moments of a call. */

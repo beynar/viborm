@@ -1,0 +1,897 @@
+/** Programs of a client with extensions: what they hold, and what they refuse. */
+import { MemoryCache } from "@cache/drivers/memory";
+import { cache } from "@cache/extension";
+import { createClient } from "@client/client";
+import { defaultOmit } from "@client/default-omit-extension";
+import { SQLite3Driver } from "@drivers/sqlite3";
+import { ForbiddenError, ValidationError } from "@errors";
+import {
+  accepts,
+  arg,
+  args,
+  around,
+  bound,
+  call,
+  defaults,
+  disclosure,
+  exists,
+  extension,
+  fields,
+  keep,
+  methods,
+  now,
+  provided,
+  rule,
+  unit,
+  unless,
+  when,
+} from "@extensions";
+import { instrumentation } from "@instrumentation/extension";
+import { s } from "@schema";
+import { on } from "@src/on";
+import { permissions } from "@src/permissions";
+import {
+  type CompiledPlan,
+  define,
+  type InputShape,
+  input,
+} from "@src/program";
+import { run, sqliteSend } from "@src/program/run-entry";
+import {
+  EXTENSIONS,
+  extendedClients,
+} from "@tests/fixtures/program-extensions/corpus";
+import { syncLiveSchema } from "@tests/fixtures/sync-schema";
+import { v } from "@validation/primitives/v";
+import Database from "better-sqlite3";
+import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+
+const text = input.string();
+const crossed = <T>(plan: T): T => JSON.parse(JSON.stringify(plan));
+
+describe("the corpus, on SQLite", () => {
+  const raw = new Database(":memory:");
+  const clients = extendedClients(new SQLite3Driver({ client: raw }));
+  let answered: Awaited<ReturnType<typeof EXTENSIONS.settle>>;
+  beforeAll(async () => {
+    await syncLiveSchema(clients.base);
+    answered = await EXTENSIONS.settle({
+      db: clients,
+      reset: EXTENSIONS.resets.sqlite,
+      send: sqliteSend(raw),
+    });
+  });
+  test("the client refuses the cases that are to be, and no other", () => {
+    expect(
+      answered.direct.flatMap((each) => {
+        const { name, error } = each as { name: string; error?: unknown };
+        return error ? [name] : [];
+      })
+    ).toEqual(
+      answered.cases.flatMap(({ name, refused }) => (refused ? [name] : []))
+    );
+  });
+  test("a program answers what the client does, and leaves the same rows", () => {
+    expect(answered.program).toEqual(answered.direct);
+  });
+  test("so does its plan", () => {
+    expect(answered.plan).toEqual(answered.direct);
+  });
+
+  test("each call that deletes says its own instant, and who", async () => {
+    const [seed] = EXTENSIONS.seeds(clients);
+    for (const sql of EXTENSIONS.resets.sqlite) raw.exec(sql);
+    await seed!();
+    const gone = define(clients.soft, { id: text }, (where) =>
+      clients.soft.project.delete({
+        where,
+        select: { deletedAt: true, deletedBy: true },
+      })
+    );
+    const before = Date.now();
+    const first = await gone({ id: "p4" });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = await gone({ id: "p6" });
+    expect(first.deletedAt!.getTime()).toBeGreaterThanOrEqual(before);
+    expect(second.deletedAt!.getTime()).toBeGreaterThan(
+      first.deletedAt!.getTime()
+    );
+    expect([first.deletedBy, second.deletedBy]).toEqual(["sys", "sys"]);
+  });
+
+  describe("what a call is told", () => {
+    const { governed } = clients;
+    const listed = define(
+      governed,
+      { least: input.int(), org: text.bound() },
+      ({ least, org }) =>
+        governed.project.findMany({
+          where: { orgId: org, tasks: { some: { rank: { gte: least } } } },
+        })
+    );
+    const actor = { userId: "ann", role: "member", teamIds: [] } as const;
+    const inputs = { least: 0 };
+    const sent = vi.fn();
+    const plan = crossed(listed.compile());
+    test.each<[string, object, object | undefined, string]>([
+      ["no server", inputs, undefined, "'org' is required"],
+      ["no actor", inputs, { org: "o1" }, "'actor' is required"],
+      [
+        "an actor of no role",
+        inputs,
+        { org: "o1", actor: { userId: "ann", teamIds: [] } },
+        "'actor.role' is required",
+      ],
+      [
+        "an actor that is no object",
+        inputs,
+        { org: "o1", actor: "ann" },
+        "'actor' expects an object",
+      ],
+      [
+        "an actor of a role there is not",
+        inputs,
+        { org: "o1", actor: { ...actor, role: "owner" } },
+        "'actor.role' expects one of",
+      ],
+      [
+        "an actor whose list is none",
+        inputs,
+        { org: "o1", actor: { ...actor, teamIds: "t1" } },
+        "'actor.teamIds' expects an array",
+      ],
+      [
+        "an actor among the inputs",
+        { ...inputs, actor },
+        { org: "o1", actor },
+        "'actor' is not an input of this program",
+      ],
+      [
+        "scopes among the inputs",
+        { ...inputs, scopes: ["project.full"] },
+        { org: "o1", actor },
+        "'scopes' is not an input of this program",
+      ],
+      [
+        "what the server gives among the inputs",
+        { ...inputs, org: "o2" },
+        { org: "o1", actor },
+        "'org' is not an input of this program",
+      ],
+      [
+        "an input among what the server gives",
+        inputs,
+        { org: "o1", actor, least: 1 },
+        "'least' is nothing this program takes from its server",
+      ],
+      [
+        "a scope there is not",
+        inputs,
+        { org: "o1", actor, scopes: ["project.read", "project.own"] },
+        "'scopes[1]' names no scope of this program",
+      ],
+      [
+        "a scope that is no name",
+        inputs,
+        { org: "o1", actor, scopes: [1] },
+        "'scopes[0]' names no scope of this program",
+      ],
+      [
+        "scopes that are no list",
+        inputs,
+        { org: "o1", actor, scopes: "project.read" },
+        "'scopes' expects an array",
+      ],
+    ])("%s is refused before anything is sent", async (_, given, server, why) => {
+      const each = [given, server] as unknown as Parameters<typeof listed>;
+      const byProgram = await listed(...each).catch((error) => error);
+      expect(byProgram).toBeInstanceOf(ValidationError);
+      const byPlan = await run(sent, plan, ...each).catch((error) => error);
+      expect(byPlan).toMatchObject({ code: "INVALID_INPUT" });
+      expect(byPlan.message).toContain(why);
+      expect(byProgram.issues).toEqual([
+        { path: byPlan.path, message: byPlan.message },
+      ]);
+      expect(sent).not.toHaveBeenCalled();
+    });
+    test("a list the server gives is held as the call found it", async () => {
+      const server = { org: "o1", actor: { ...actor, teamIds: [] } };
+      expect(await listed(inputs, server)).toEqual(
+        await run(sqliteSend(raw), plan, inputs, server)
+      );
+    });
+    test("nothing a program does not read is asked of its server", () => {
+      const names = define(governed, {}, () =>
+        governed.notice.findMany({ where: { open: true } })
+      )
+        .compile()
+        .bound!.map(({ name }) => name);
+      expect(names).toContain("actor.orgId");
+      expect(names).not.toContain("actor.userId");
+    });
+  });
+});
+
+const note = s
+  .model({
+    id: s.string().id(),
+    text: s.string(),
+    rank: s.int().default(0),
+    owner: s.string().nullable(),
+    price: s.decimal({ precision: 10, scale: 2 }).nullable(),
+    at: s.dateTime().nullable(),
+    tags: s.string().array().nullable(),
+    goneAt: s.dateTime().nullable(),
+  })
+  .map("notes");
+const raw = new Database(":memory:");
+const base = createClient({
+  schema: { note },
+  driver: new SQLite3Driver({ client: raw }),
+});
+beforeAll(async () => {
+  await syncLiveSchema(base);
+});
+
+type Anything = any;
+type Values = Record<string, unknown>;
+/** What defining over `extended` is refused with; `one` is what it defines. */
+const refusal = (
+  extended: unknown,
+  one: (db: Anything, inputs: Anything) => unknown = (db) => db.note.findMany(),
+  shape: InputShape = {}
+) => {
+  try {
+    define(
+      extended as never,
+      shape,
+      (inputs) => one(extended, inputs) as never
+    );
+  } catch (error) {
+    return `${(error as Error).name}: ${(error as Error).message}`;
+  }
+  return "accepted";
+};
+const RUNS = "runs code of its own at each call, which a program cannot";
+
+describe("what runs at each call is refused, with who brings it", () => {
+  const quiet = () => undefined;
+  test.each<[string, unknown, string]>([
+    [
+      "cache()",
+      base.$extends(cache({ driver: new MemoryCache(), version: "1" })),
+      `Extension 'viborm.cache' ${RUNS}`,
+    ],
+    ["on()", base.$extends(on({ note: { create: quiet } })), RUNS],
+    [
+      "instrumentation()",
+      base.$extends(instrumentation({ tracing: true })),
+      RUNS,
+    ],
+    ["call()", base.$extends(extension("mine", call(quiet))), `'mine' ${RUNS}`],
+    [
+      "around()",
+      base.$extends(
+        extension(
+          "mine",
+          around(() => (next) => next())
+        )
+      ),
+      `'mine' ${RUNS}`,
+    ],
+    [
+      "unit()",
+      base.$extends(
+        extension(
+          "mine",
+          unit((_unit, next) => next())
+        )
+      ),
+      `'mine' ${RUNS}`,
+    ],
+    [
+      "unit() that rewrites",
+      base.$extends(
+        extension(
+          "mine",
+          unit((_unit, next) => next(), ["statement"], { rewrites: true })
+        )
+      ),
+      `'mine' ${RUNS}`,
+    ],
+    [
+      "fields()",
+      base.$extends(
+        extension(
+          "mine",
+          fields({
+            note: { loud: { needs: { text: true }, compute: () => "!" } },
+          })
+        )
+      ),
+      "The computed field 'note.loud' runs code of its own",
+    ],
+    [
+      "disclosure()",
+      base.$extends(extension("mine", disclosure({ sql: true }))),
+      "A disclosure says what the errors of a client carry",
+    ],
+  ])("%s", (_, extended, message) => {
+    expect(refusal(extended)).toContain(message);
+  });
+
+  test("a client already bound", () => {
+    const { governed } = extendedClients(new SQLite3Driver({ client: raw }));
+    const mine = governed.$as({ userId: "ann", role: "member", teamIds: [] });
+    expect(refusal(mine, (db) => db.project.findMany())).toContain(
+      "Define a program on the unbound client and pass server-bound values at each call."
+    );
+  });
+
+  test("an extension whose handlers are for another operation still is", () => {
+    const watched = base.$extends(
+      extension(
+        "mine",
+        call(quiet, { model: "note", operation: "create" } as never)
+      )
+    );
+    expect(refusal(watched)).toContain(RUNS);
+  });
+});
+
+describe("what a chain takes from its client is refused where no plan says it", () => {
+  /** A client whose rule of `note` reads `who`, admitted by `schema`. */
+  const reading = (schema: unknown, path?: string, field = "owner") =>
+    base.$extends(
+      extension(
+        "mine",
+        args({ who: bound(schema as never).required() }),
+        rule({
+          note: { read: { where: { [field]: arg("who", path as never) } } },
+        } as never)
+      )
+    );
+  const CODE = "runs code of its own, which a program cannot";
+  const UNREAD = "its rules may read scalars, lists of them";
+  test.each<[string, unknown, string]>([
+    [
+      "a transform",
+      reading(v.object({ id: v.string({ transform: (id) => id }) }), "id"),
+      `The schema of 'who.id' ${CODE}`,
+    ],
+    [
+      "a transform of the whole",
+      reading(v.object({ id: v.string() }, { transform: (who) => who }), "id"),
+      `The schema of 'who' ${CODE}`,
+    ],
+    [
+      "a refusal",
+      reading(
+        v.object({ id: v.string() }, { refuse: () => undefined } as never),
+        "id"
+      ),
+      `The schema of 'who' ${CODE}`,
+    ],
+    [
+      "a default",
+      reading(v.object({ id: v.optional(v.string(), "me") }), "id"),
+      `The schema of 'who.id' ${CODE}`,
+    ],
+    [
+      "a pipe",
+      reading(
+        v.pipe(
+          v.string(),
+          v.transformAction((id) => id)
+        )
+      ),
+      `The schema of 'who' ${CODE}`,
+    ],
+    [
+      "a schema of its member, none of which a rule reads",
+      reading(
+        v.object({
+          id: v.string(),
+          roles: v.array(v.string({ transform: (r) => r })),
+        }),
+        "id"
+      ),
+      `The schema of 'who.roles' ${CODE}`,
+    ],
+    ["a record", reading(v.record(v.string(), v.string()), "id"), UNREAD],
+    [
+      "a list of lists",
+      reading(v.object({ all: v.array(v.array(v.string())) }), "all"),
+      UNREAD,
+    ],
+    [
+      "an object where a column is compared",
+      reading(v.object({ id: v.string() })),
+      "is an object where its rule compares a column",
+    ],
+    [
+      "a list where a column is compared",
+      reading(v.object({ all: v.array(v.string()) }), "all"),
+      "cannot be sent to this database there",
+    ],
+  ])("%s", (_, extended, message) => {
+    expect(refusal(extended)).toContain(message);
+  });
+
+  test("a default of the argument itself", () => {
+    const extended = base.$extends(
+      extension(
+        "mine",
+        args({ who: (bound(v.string()) as Anything).default("me") } as never),
+        rule({ note: { read: { where: { owner: arg("who") } } } } as never)
+      )
+    );
+    expect(refusal(extended)).toContain(`The schema of 'who' ${CODE}`);
+  });
+  test("an input of the name an extension binds", () => {
+    expect(
+      refusal(
+        reading(v.string()),
+        (db, { who }) => db.note.findMany({ where: { owner: who } }),
+        { who: text }
+      )
+    ).toContain("Input 'who' has the name of what extension 'mine' binds");
+  });
+  test("an actor's own code", () => {
+    const actor = (options: object) =>
+      base.$extends(
+        permissions({
+          actor: v.object({ id: v.string() }, options),
+          models: { note: { read: { owner: { actor: "id" } } } },
+        } as never)
+      );
+    expect(refusal(actor({}))).toBe("accepted");
+    expect(refusal(actor({ transform: (who: unknown) => who }))).toContain(
+      `The schema of 'actor' ${CODE}`
+    );
+    expect(refusal(actor({ refuse: () => undefined }))).toContain(
+      `The schema of 'actor' ${CODE}`
+    );
+  });
+  test("an input that is the argument of an extension", () => {
+    const { soft } = extendedClients(new SQLite3Driver({ client: raw }));
+    expect(
+      refusal(
+        soft,
+        (db, { which }) => db.project.findMany({ deleted: which }),
+        { which: text }
+      )
+    ).toContain(
+      "Input 'which' at 'deleted' cannot be the argument 'deleted' of extension 'viborm.softDelete', which decides the operation"
+    );
+  });
+  test("deletes kept by what the client binds", () => {
+    const extended = base.$extends(
+      extension(
+        "mine",
+        args({ hard: bound(v.boolean()) }),
+        rule({
+          note: {
+            delete: {
+              instead: keep(unless(arg("hard"), true, { goneAt: now })),
+            },
+          },
+        } as never)
+      )
+    );
+    expect(refusal(extended)).toContain(
+      "Extension 'mine' keeps deleted rows by what its client binds"
+    );
+  });
+});
+
+describe("a rule answers what the client does, whatever its call has and lacks", () => {
+  const AT = new Date("2024-02-29T12:00:00.000Z");
+  const LATER = new Date("2999-01-01T00:00:00.000Z");
+  beforeAll(async () => {
+    const row = { text: "t", at: AT, price: "2.50" };
+    await base.note.createMany({
+      data: [
+        {
+          ...row,
+          id: "1",
+          owner: "ann",
+          rank: 1,
+          tags: ["a", "x"],
+          goneAt: LATER,
+        },
+        { ...row, id: "2", owner: "bob", rank: 2, price: "9.00" },
+        { ...row, id: "3", owner: null, rank: 3, at: LATER },
+        { ...row, id: "4", owner: "cat", rank: 4, goneAt: AT },
+      ],
+    });
+  });
+  const Who = v.object({
+    id: v.string({ optional: true }),
+    kind: v.optional(v.literal("root")),
+    ranks: v.optional(v.nullable(v.array(v.integer()))),
+    roles: v.enum(["a", "b"], { array: true, optional: true }),
+    since: v.date({ optional: true }),
+    least: v.decimal({ optional: true }),
+    label: v.string({ optional: true, nullable: true }),
+    org: v.object({ id: v.string() }, { optional: true, nullable: true }),
+  });
+  /** `base` under `where`, what it reads of `who` optional or not. */
+  const under = (where: unknown, required = false) => {
+    const who = bound(Who);
+    return base.$extends(
+      extension(
+        "mine",
+        args({ who: required ? who.required() : who }),
+        rule({ note: { read: { where } } } as never),
+        methods((scope) => ({
+          $who: (value: unknown) => scope.$bind({ who: value } as never),
+        }))
+      )
+    ) as Anything;
+  };
+  const who = (path?: string) => arg("who", path as never);
+  const mine = { owner: who("id") };
+  const ranked = { rank: { in: who("ranks") } };
+  const VALUES = [
+    undefined,
+    {},
+    { id: "ann" },
+    { id: "ann", ranks: [2, 3] },
+    { ranks: [] },
+    { ranks: null, kind: "root" },
+    { id: "bob", kind: "root" },
+    { id: "bob", roles: ["a"], ranks: [4] },
+    { roles: ["b"], since: AT, least: "3.00" },
+    { id: "cat", roles: ["a", "b"], since: LATER, least: "1.00" },
+    { label: null, org: null },
+    { label: "x", org: { id: "ann" } },
+    { org: {} },
+  ];
+  test.each<[string, unknown]>([
+    ["a value", mine],
+    ["a list", ranked],
+    ["a list it is not in", { rank: { notIn: who("ranks") } }],
+    ["two values", { AND: [mine, ranked] }],
+    ["one value or another", { OR: [mine, ranked, { rank: 1 }] }],
+    ["the contrary of a value", { NOT: mine }],
+    ["a value that may be null", { tags: { has: who("label") } }],
+    ["a member of an object", { owner: who("org.id") }],
+    ["any of a list", { tags: { hasSome: who("roles") } }],
+    ["a date", { at: { gte: who("since") } }],
+    ["a decimal", { price: { gte: who("least") } }],
+    ["the call's instant", { OR: [{ goneAt: null }, { goneAt: { gt: now } }] }],
+    ["what a test lets through", when(who("kind"), "root", { rank: 2 })],
+    ["what a test keeps out", unless(who("kind"), { exists: true }, mine)],
+    [
+      "a test beside a value",
+      { OR: [provided(who("kind"), "root"), mine, { rank: 4 }] },
+    ],
+    [
+      "tests that let a value be read",
+      {
+        OR: [
+          provided(who("id"), { exists: true }, mine),
+          provided(who("roles"), { has: "a" }, ranked),
+        ],
+      },
+    ],
+    [
+      "a test and its contrary",
+      { NOT: provided(who("roles"), { hasSome: ["a"] }, mine) },
+    ],
+    ["another row", exists({ note: { owner: who("id"), rank: { gt: 1 } } })],
+    ["tests alone", provided(who("kind"), "root")],
+  ])("%s", async (_, where) => {
+    for (const required of [false, true]) {
+      const db = under(where, required);
+      const listed = define(db, {}, () =>
+        db.note.findMany({ select: { id: true }, orderBy: { id: "asc" } })
+      ) as Anything;
+      const plan: CompiledPlan<Values, unknown, Values> = crossed(
+        listed.compile()
+      );
+      for (const value of required ? VALUES.slice(1) : VALUES) {
+        const direct = await (value ? db.$who(value) : db).note.findMany({
+          select: { id: true },
+          orderBy: { id: "asc" },
+        });
+        const said = JSON.stringify(value);
+        expect([said, await listed({}, { who: value })]).toEqual([
+          said,
+          direct,
+        ]);
+        expect([
+          said,
+          await run(sqliteSend(raw), plan, {}, { who: value }),
+        ]).toEqual([said, direct]);
+      }
+    }
+  });
+
+  test("a member of an object that is none is refused", async () => {
+    const db = under({ owner: who("org.id") });
+    const listed = define(db, {}, () => db.note.findMany()) as Anything;
+    await expect(listed({}, { who: { org: "ann" } })).rejects.toThrow(
+      "Input 'who.org' expects an object"
+    );
+  });
+
+  test.each<[string, unknown, string]>([
+    [
+      "five tests beside a value that may be missing",
+      {
+        OR: [
+          mine,
+          ...["a", "b"].map((has) => provided(who("roles"), { has })),
+          provided(who("kind"), "root"),
+          provided(who("kind"), { exists: true }),
+          provided(who("ranks"), { exists: true }),
+        ],
+      },
+      "A rule of 'note' makes more than 4 tests beside a value its call may not have",
+    ],
+    [
+      "one value where a list is read",
+      { owner: { in: who("id") } },
+      "is one value where its rule takes a list",
+    ],
+    [
+      "a list compared insensitively",
+      { owner: { in: who("roles"), mode: "insensitive" } },
+      "cannot be a list compared insensitively",
+    ],
+    [
+      "a test of a date",
+      when(who("since"), AT as never, { rank: 1 }),
+      "is datetime, which a rule of a program tests for presence only",
+    ],
+    [
+      "a test of a decimal",
+      when(who("least"), "1.00", { rank: 1 }),
+      "is decimal, which a rule of a program tests for presence only",
+    ],
+  ])("%s is refused", (_, where, message) => {
+    expect(refusal(under(where))).toContain(message);
+  });
+});
+
+describe("an extension that binds nothing", () => {
+  const send = sqliteSend(raw);
+  /** What `one` answers by the client and by its plan. */
+  const both = async (
+    db: Anything,
+    one: (db: Anything) => PromiseLike<unknown>
+  ) => [
+    await one(db),
+    await run(
+      send,
+      crossed(define(db, {}, () => one(db) as never).compile()) as Anything
+    ),
+  ];
+  beforeEach(async () => {
+    await base.note.deleteMany();
+    await base.note.createMany({
+      data: [
+        { id: "1", text: "a", owner: "ann", tags: ["x"] },
+        { id: "2", text: "b", owner: null, tags: null },
+      ],
+    });
+  });
+  test("defaultOmit()", async () => {
+    const db = base.$extends(defaultOmit({ note: { text: true } }));
+    const [direct, planned] = await both(db, ({ note: notes }) =>
+      notes.findUnique({ where: { id: "1" } })
+    );
+    expect(planned).toEqual(direct);
+    expect(planned).not.toHaveProperty("text");
+  });
+  test("defaults()", async () => {
+    const db = base.$extends(
+      extension(
+        "mine",
+        defaults({
+          note: {
+            orderBy: [{ id: "desc" }],
+            create: { rank: 7, at: now },
+            update: { goneAt: now, rank: { increment: 1 } },
+          },
+        })
+      )
+    );
+    const [direct, planned] = await both(db, ({ note: notes }) =>
+      notes.findMany()
+    );
+    expect(planned).toEqual(direct);
+    const before = Date.now();
+    const made = await run(
+      send,
+      define(db, {}, () =>
+        db.note.create({ data: { id: "3", text: "c" } })
+      ).compile()
+    );
+    expect(made.rank).toBe(7);
+    expect(made.at!.getTime()).toBeGreaterThanOrEqual(before);
+    const kept = await run(
+      send,
+      define(db, {}, () =>
+        db.note.update({ where: { id: "3" }, data: { goneAt: null } })
+      ).compile()
+    );
+    expect(kept).toMatchObject({ rank: 8, goneAt: null });
+    const moved = await run(
+      send,
+      define(db, {}, () =>
+        db.note.update({ where: { id: "3" }, data: { text: "d" } })
+      ).compile()
+    );
+    expect(moved.rank).toBe(9);
+    expect(moved.goneAt!.getTime()).toBeGreaterThanOrEqual(before);
+  });
+  test("deletes that keep a row, whoever asks", async () => {
+    const db = base.$extends(
+      extension(
+        "mine",
+        args({ who: bound(v.string()) }),
+        rule({ note: { delete: { instead: keep({ goneAt: now }) } } })
+      )
+    );
+    const gone = await run(
+      send,
+      define(db, {}, () => db.note.delete({ where: { id: "1" } })).compile()
+    );
+    expect(gone.goneAt).toBeInstanceOf(Date);
+    expect(await base.note.count()).toBe(2);
+  });
+  test("what a model it names requires is required of its server", async () => {
+    const db = base.$extends(
+      extension(
+        "mine",
+        args({ who: bound(v.string()).required(["note"]) }),
+        rule({ note: { read: { where: { owner: arg("who") } } } } as never)
+      )
+    );
+    const listed = define(db, {}, () => db.note.count()) as Anything;
+    expect(await listed({}, { who: "ann" })).toBe(1);
+    await expect(listed({}, {})).rejects.toThrow("Input 'who' is required");
+  });
+  test("an argument each call states", async () => {
+    const db = base.$extends(
+      extension(
+        "mine",
+        args({ of: accepts(v.string()), among: accepts(v.string()) }),
+        rule({
+          note: {
+            read: {
+              where: {
+                AND: [
+                  { owner: arg("of") },
+                  when(arg("of"), "ann", { rank: 0 }),
+                ],
+              },
+            },
+            root: { text: { in: arg("among") } },
+          },
+        } as never)
+      )
+    );
+    for (const said of [
+      {},
+      { of: "ann" },
+      { of: "bob" },
+      { among: "a" },
+      { of: "ann", among: "a" },
+    ]) {
+      const [direct, planned] = await both(db, ({ note: notes }) =>
+        notes.findMany({ ...said, orderBy: { id: "asc" } })
+      );
+      expect([said, planned]).toEqual([said, direct]);
+    }
+  });
+});
+
+describe("what a written row shows its actor", () => {
+  const governed = base.$extends(
+    permissions({
+      actor: v.object({ id: v.optional(v.string()), admin: v.boolean() }),
+      models: {
+        note: {
+          actions: { read: [], update: ["read"], count: [], peek: [] },
+          read: true,
+          update: true,
+          count: { actor: { admin: true } },
+          // Asked of the rows as the write leaves them.
+          peek: { $exists: { note: { owner: { actor: "id" }, rank: 0 } } },
+          fields: { price: { read: "count" }, at: { read: "peek" } },
+        },
+      },
+    })
+  );
+  test.each([
+    // A right the call alone decides is said by the write itself.
+    [{ select: { id: true, $access: ["count"] } }, 1],
+    [{ select: { id: true, $access: ["count", "peek"] } }, 3],
+    [{ omit: { text: true } }, 3],
+  ] as const)("%j", async (shown, statements) => {
+    const asked = { data: { rank: 1 }, ...shown } as Anything;
+    const ranked = define(governed, { id: text }, (where) =>
+      governed.note.update({ ...asked, where })
+    ) as Anything;
+    const plan: CompiledPlan<Values, unknown, Values> = crossed(
+      ranked.compile()
+    );
+    expect(plan.statements).toHaveLength(statements);
+    const from = async (work: () => PromiseLike<unknown>) => {
+      await base.note.deleteMany();
+      await base.note.createMany({
+        data: [
+          { id: "1", text: "a", owner: "ann", price: "1.00" },
+          { id: "2", text: "b", owner: "bob" },
+        ],
+      });
+      return work();
+    };
+    const where = { id: "1" };
+    for (const actor of [
+      { admin: true },
+      { admin: false },
+      { admin: false, id: "ann" },
+      { admin: true, id: "ann" },
+      { admin: false, id: "bob" },
+    ]) {
+      const direct = await from(() =>
+        governed.$as(actor).note.update({ ...asked, where })
+      );
+      expect(await from(() => ranked(where, { actor }))).toEqual(direct);
+      expect(
+        await from(() => run(sqliteSend(raw), plan, where, { actor }))
+      ).toEqual(direct);
+    }
+  });
+});
+
+describe("a policy that lets no call through is refused when it is defined", () => {
+  const governed = base.$extends(
+    permissions({
+      actor: v.object({ id: v.string() }),
+      models: {
+        note: { read: { owner: { actor: "id" } }, create: false },
+      },
+    })
+  );
+  const forbidden = (one: (db: typeof governed) => unknown) => {
+    try {
+      define(governed, {}, () => one(governed) as never);
+    } catch (error) {
+      return error;
+    }
+    return undefined;
+  };
+  test("an unlisted verb", () => {
+    expect(
+      forbidden((db) => db.note.delete({ where: { id: "1" } }))
+    ).toBeInstanceOf(ForbiddenError);
+  });
+  test("a verb said to be false, as the client does: at each call", async () => {
+    const made = define(governed, {}, () =>
+      governed.note.create({ data: { id: "1", text: "" } })
+    );
+    const actor = { id: "ann" };
+    const data = { id: "1", text: "" };
+    await expect(governed.$as(actor).note.create({ data })).rejects.toThrow(
+      ForbiddenError
+    );
+    await expect(made({}, { actor })).rejects.toThrow(ForbiddenError);
+  });
+  test("a model it does not list", () => {
+    const closed = extendedClients(new SQLite3Driver({ client: raw })).governed;
+    expect(refusal(closed, (db) => db.member.findMany())).toContain(
+      "ForbiddenError"
+    );
+  });
+  test("a way of reading there is not", () => {
+    expect(
+      forbidden((db) => db.note.findMany({ as: "none" } as never))
+    ).toBeInstanceOf(ValidationError);
+  });
+});

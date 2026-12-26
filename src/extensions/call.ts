@@ -78,6 +78,7 @@ interface CallSpec {
   readonly watch?: WatchPart | undefined;
   /** `around` only: placed nearest the core. */
   readonly inner?: boolean;
+  readonly static?: CallHandler["static"];
 }
 
 /**
@@ -239,7 +240,7 @@ const secondMoment =
  * would otherwise get a part that never runs.
  */
 function placed<H extends CallableFunction>(
-  { on, inner }: CallSpec,
+  { on, inner, static: fixed }: CallSpec,
   handler: H,
   { schema, owner: { name, args } }: Application
 ): TargetedHandler<H> {
@@ -259,6 +260,7 @@ function placed<H extends CallableFunction>(
     handler,
     args,
     inner,
+    static: fixed,
     on: on && {
       models: known(on.models ?? Object.keys(schema), (model) =>
         Object.hasOwn(schema, model)
@@ -325,21 +327,30 @@ function aroundPart(spec: CallSpec): ExtensionPart {
 /**
  * A first moment alone: it reads, patches or refuses each call it selects,
  * before validation; without a target, every model call and raw statement.
+ * With `{ static: true }`, it reads only the call's model, operation and
+ * closed arguments, so compiled programs may run it once at definition.
  */
 export function call<T extends AnyTarget, M = never, O = never>(
   handler: (c: MomentOne<T, M, O>) => void,
-  selected?: Selection<T, M, O>
+  selected?: Selection<T, M, O>,
+  options?: { readonly static?: true }
 ): Part<T, EmptyFacts>;
 export function call(
   handler: (context: never) => unknown,
-  selected?: unknown
+  selected?: unknown,
+  options?: { readonly static?: true }
 ): unknown {
   // Each overload types the handler against its client's context, which is
   // a `FirstContext` at runtime.
   if (!isFunction<CallSpec["handler"]>(handler))
     throw new TypeError("call() takes a function of the call");
   const on = selectionOf(selected);
-  return callPart({ handler, on, watch: on?.watch });
+  return callPart({
+    handler,
+    on,
+    watch: options?.static ? undefined : on?.watch,
+    static: options?.static,
+  });
 }
 
 /**

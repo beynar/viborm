@@ -6,6 +6,7 @@ import {
   UnsupportedOperationError,
   ValidationError,
 } from "@errors";
+import { GatedFieldRefusal } from "@extensions/gates";
 import { createFailureError } from "@query-engine/batch-error-attribution";
 import { PendingOperation } from "@query-engine/pending-operation";
 import type { QueryEngine } from "@query-engine/query-engine";
@@ -15,8 +16,15 @@ import { readTransactionOperation } from "@query-engine/transaction-operation";
 import { type Asked, compileProgram } from "./compile";
 import { driverSend } from "./driver-send";
 import { isProgramError, type ProgramError } from "./error";
-import { Hole, type InputShape, type ProgramInput } from "./input";
+import {
+  Hole,
+  type InputShape,
+  type ProgramBound,
+  type ProgramInput,
+  type ProgramValues,
+} from "./input";
 import { run } from "./run";
+import type { Declared } from "./statement";
 import {
   type AnswerOf,
   type ProgramAnswer,
@@ -25,18 +33,30 @@ import {
   stepOf,
 } from "./step";
 import { refuse } from "./token";
-import type { CompiledPlan, GuardFailureKind } from "./types";
+import type { CompiledPlan, ProgramArguments } from "./types";
 
-/** An operation compiled once: called with its inputs, it answers what the operation answers. */
-export interface Program<TInput, TResult> {
-  (
-    ...inputs: Record<string, never> extends TInput
-      ? [inputs?: TInput]
-      : [inputs: TInput]
-  ): Promise<TResult>;
+/**
+ * An operation compiled once: called with its inputs, and with what the server
+ * gives where it takes any, it answers what the operation answers.
+ */
+export interface Program<TInput, TResult, TBound = Record<never, never>> {
+  (...given: ProgramArguments<TInput, TBound>): Promise<TResult>;
   /** The plan as JSON data, for `run` of `viborm/program/run`. */
-  compile(): CompiledPlan<TInput, TResult>;
+  compile(): CompiledPlan<TInput, TResult, TBound>;
 }
+
+/** What `db.$as(actor, scopes)` would bind, which each call of a program is given. */
+type BoundOfClient<TDb> = TDb extends {
+  $as(actor: infer TActor, scopes?: readonly (infer TScope)[]): unknown;
+}
+  ? { readonly actor: TActor; readonly scopes?: readonly TScope[] }
+  : Record<never, never>;
+
+/** Everything the server gives: what the client binds, and the `.bound()` inputs. */
+type ServerValues<TDb, TShape extends InputShape> = BoundOfClient<TDb> &
+  ProgramBound<TShape> extends infer TBound
+  ? { [K in keyof TBound]: TBound[K] }
+  : never;
 
 /**
  * Compiles what `build` describes over `inputs`: the operation it returns, or
@@ -44,16 +64,23 @@ export interface Program<TInput, TResult> {
  * program cannot hold is refused here, never at a call.
  */
 export function define<
+  TDb extends { readonly $driver: AnyDriver },
   TShape extends InputShape,
   TAnswer extends ProgramAnswer,
 >(
-  db: { readonly $driver: AnyDriver },
+  db: TDb,
   inputs: TShape,
-  build: (args: ProgramInput<TShape>, step: ProgramStep) => TAnswer
-): Program<ProgramInput<TShape>, AnswerOf<TAnswer>> {
+  build: (args: ProgramValues<TShape>, step: ProgramStep) => TAnswer
+): Program<ProgramInput<TShape>, AnswerOf<TAnswer>, ServerValues<TDb, TShape>> {
   type TResult = AnswerOf<TAnswer>;
+  type TBound = ServerValues<TDb, TShape>;
+  const isBound = ([, definition]: Declared[number]) =>
+    definition["~"].bound === true;
+  const declared: Declared = Object.entries(inputs).sort(
+    (one, other) => Number(isBound(one)) - Number(isBound(other))
+  );
   const holes = Object.fromEntries(
-    Object.keys(inputs).map((name, index) => [name, new Hole(index, name)])
+    declared.map(([name], index) => [name, new Hole(index, name)])
   );
   const steps: Asked[] = [];
   let engine: QueryEngine | undefined;
@@ -64,7 +91,7 @@ export function define<
   };
   // A hole stands where a value of its input will: `build` only places it.
   const answer: unknown = build(
-    holes as ProgramInput<TShape>,
+    holes as ProgramValues<TShape>,
     ((operation) => {
       const index = add(operation);
       return stepHandle(index, steps[index]!);
@@ -75,17 +102,17 @@ export function define<
     answer === undefined && steps.length > 0
       ? undefined
       : (stepOf(answer) ?? add(answer));
-  const plan = compileProgram<ProgramInput<TShape>, TResult>(
+  const plan = compileProgram<ProgramInput<TShape>, TResult, TBound>(
     engine!,
-    inputs,
+    declared,
     steps,
     answering
   );
   const asked = steps[answering ?? 0]!;
   const send = driverSend(engine!.driver, asked);
-  const call: (
-    ...given: Parameters<Program<ProgramInput<TShape>, TResult>>
-  ) => Promise<TResult> = async (...given) => {
+  const call = async (
+    ...given: ProgramArguments<ProgramInput<TShape>, TBound>
+  ): Promise<TResult> => {
     try {
       return await run(send, plan, ...given);
     } catch (error) {
@@ -119,9 +146,9 @@ function askedOf(
     return refuse(
       "A program is defined on the root client, not inside $transaction."
     );
-  if (engine.extensionChain)
+  if (engine.bound)
     return refuse(
-      "A program cannot run on an extended client: it would leave out what the extensions add."
+      "Define a program on the unbound client and pass server-bound values at each call."
     );
   const model = owner.model(operation);
   return {
@@ -145,13 +172,16 @@ export function asLibraryError(
   // A guard names the model and the operation it stands for.
   const { code, message, path, meta } = error;
   const { model = asked.model, operation = asked.operation } = error;
+  if (meta?.gatedField)
+    return new GatedFieldRefusal(path!).refusal(verb, model);
   switch (code) {
     case "NOT_FOUND":
       return new NotFoundError(model, operation);
+    case "FORBIDDEN":
     case "ASSERTION_FAILED": {
-      const { kind } = meta as { kind: GuardFailureKind };
+      const { kind, reason } = meta!;
       return createFailureError(
-        { kind, message, relation: path, raceable: false },
+        { kind: kind!, message, relation: path, reason, raceable: false },
         model,
         operation
       );

@@ -1,4 +1,9 @@
-// The `viborm/program/run` entry whole: the runner, its errors and every
-// `send` helper, as a Worker that runs compiled plans would bundle it.
+// `viborm/program/run` as a Worker that runs compiled plans takes it: the
+// runner, its errors and the one `send` helper of its database.
 
-export * from "../../dist/program/run.mjs";
+export {
+  d1Send,
+  isProgramError,
+  ProgramError,
+  run,
+} from "../../dist/program/run.mjs";

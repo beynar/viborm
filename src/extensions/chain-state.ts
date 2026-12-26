@@ -38,6 +38,11 @@ export interface CallHandler<
   Handler extends CallableFunction = CallableFunction,
 > extends OwnedHandler<Handler> {
   readonly args?: readonly string[];
+  /**
+   * It reads the call's model, operation and closed arguments alone, and
+   * changes nothing: what it says of one call it says of every call alike.
+   */
+  readonly static?: true;
 }
 
 export interface ResolvedExtension {

@@ -14,9 +14,9 @@ import { isArr, isPlain, scalarsOf } from "@query-engine/raptor3/shared/terms";
 import type { AnyModel } from "@schema/model";
 import { isGeneratorDefault } from "@schema/scalars/common";
 import type { ProgramQueries } from "./queries";
-import { columnOf, samplesOf } from "./samples";
+import { type Column, columnOf, samplesOf } from "./samples";
 import type { PlanState } from "./statement";
-import { admitOperation, GenToken, refuse, Token } from "./token";
+import { type Admit, admitOperation, GenToken, refuse, Token } from "./token";
 import type { GenKind } from "./types";
 
 /** One row's worth of a payload: what was said of it, and the copy written to. */
@@ -147,7 +147,12 @@ function* writtenRows(
 }
 
 /** `field` of `data`, or the member of its update that holds the value. */
-function put(data: Input, field: string, value: unknown, member?: string) {
+export function put(
+  data: Input,
+  field: string,
+  value: unknown,
+  member?: string
+) {
   const held = data[field];
   const at = member ?? "set";
   if (isPlain(held) && Object.hasOwn(held, at))
@@ -180,7 +185,7 @@ function* tokensOf({ model, said, updates }: RowData): Generator<Planted> {
 }
 
 /** Refuses what no sample would tell of `token` where a row is written with it. */
-function requireWritable(
+export function requireWritable(
   plan: PlanState,
   [token, model, field, member]: Planted,
   updates: boolean
@@ -227,17 +232,31 @@ export function generated(
     return refuse(
       `Field '${field}' uses auto-generated CUID2, which is not supported in compiled programs; pass the id as an input or use uuid/uuidv7/ulid/ksuid/nanoid.`
     );
-  const g = CLOCK_KINDS.has(kind) ? (CLOCKS[type] ?? "now") : (kind as GenKind);
   return new GenToken(
     `Step ${step}'s generated '${path}'`,
     columnOf(scalar, reader.identifier(model, field)),
     path,
     {
-      g,
+      g: CLOCK_KINDS.has(kind) ? clockOf(type) : (kind as GenKind),
       ...(prefix !== undefined && { prefix }),
       ...(length !== undefined && { length }),
     }
   );
+}
+
+/** A value `field` takes where `token` will stand. */
+export function sampleOf(
+  reader: Identifies,
+  model: AnyModel,
+  field: string,
+  { facts: { list } }: Token
+): unknown {
+  const { spec, enumValues } = columnOf(
+    reader.physical(model, field).scalar,
+    reader.identifier(model, field)
+  );
+  const samples = enumValues ?? samplesOf(spec);
+  return list ? samples : samples[0];
 }
 
 type Identifies = Pick<ProgramQueries, "physical" | "identifier">;
@@ -248,6 +267,15 @@ const CLOCKS: Readonly<Record<string, GenKind>> = {
   time: "time",
 };
 
+/** What a column of `type` holds of an instant. */
+const clockOf = (type: string): GenKind => CLOCKS[type] ?? "now";
+
+/** The call's own instant, as `column` holds it. */
+export const callInstant = (column: Column, path: string): GenToken =>
+  new GenToken("The call's instant", column, path, {
+    g: clockOf(column.spec.type),
+  });
+
 /** `said`, a write's arguments, admitted with its tokens in place. */
 export function admitWrite(
   step: number,
@@ -256,7 +284,8 @@ export function admitWrite(
   plan: PlanState,
   model: AnyModel,
   verb: Operation,
-  said: Input
+  said: Input,
+  admit: Admit
 ): Arguments {
   const shadow = copied(said) as Input;
   const sampled: Token[] = [];
@@ -264,19 +293,10 @@ export function admitWrite(
     for (const planted of tokensOf(row)) {
       const [token, owner, field, member] = planted;
       requireWritable(plan, planted, row.updates);
-      const { spec, enumValues } = columnOf(
-        reader.physical(owner, field).scalar,
-        reader.identifier(owner, field)
-      );
-      const samples = enumValues ?? samplesOf(spec);
-      put(row.data, field, token.facts.list ? samples : samples[0], member);
+      put(row.data, field, sampleOf(reader, owner, field, token), member);
       sampled.push(token);
     }
-  const args = admitOperation(
-    (raw) => schema.admit(model, verb, raw),
-    shadow,
-    sampled
-  );
+  const args = admitOperation(admit, shadow, sampled);
   for (const row of writtenRows(schema, model, verb, said, args)) {
     const { data, path } = row;
     for (const [token, , field, member] of tokensOf(row))

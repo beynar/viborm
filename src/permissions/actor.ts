@@ -163,6 +163,9 @@ function bindingSchema(
           : transform,
       }
     );
+    // The normalized object's options always hold a transform of ours.
+    if (!(transform || refusal))
+      Object.defineProperty(result, "plain", { value: true });
   } else if (type === "optional")
     result = v.optional(child(schema.wrapped), schema.default);
   else if (type === "nullable") result = v.nullable(child(schema.wrapped));

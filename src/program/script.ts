@@ -11,6 +11,7 @@ import {
   batchRefValueExpr,
   castBatchRefRead,
   indexedAssertion,
+  indexedJudgement,
   mysqlRefRead,
   mysqlRefStore,
   mysqlRefStoreLastInsertId,
@@ -22,7 +23,7 @@ import { relations } from "@query-engine/raptor3/shared/query";
 import { nameOf } from "@query-engine/raptor3/shared/terms";
 import type { Statement } from "@query-engine/raptor3/write/send";
 import type { AnyModel } from "@schema/model";
-import { Sql } from "@sql";
+import { Sql, sql } from "@sql";
 import type { ProgramQueries } from "./queries";
 import { columnOf } from "./samples";
 import { Branch, type PlanState, widest } from "./statement";
@@ -40,6 +41,37 @@ function relationsIn(statement: Sql): number {
     if (value instanceof Branch)
       count += Math.max(...Object.values(value.arms).map(relationsIn));
   return count;
+}
+
+/** The constants MySQL reads once it runs a statement, not while it prepares it. */
+const LATE: Readonly<Record<string, Sql>> = {
+  TRUE: sql.raw("(SELECT MAX(TRUE))"),
+  FALSE: sql.raw("(SELECT MAX(FALSE))"),
+};
+
+/**
+ * `statement`, no arm of it a constant MySQL folds as it prepares it. It drops
+ * the subquery beside one there, and then takes what that read for a read of
+ * the table the statement writes (`ER_UPDATE_TABLE_USED`).
+ */
+function unfolded(statement: Sql): Sql {
+  const { strings, values } = Sql.peek(statement);
+  return new Sql(
+    strings,
+    values.map((value) =>
+      value instanceof Branch
+        ? new Branch(
+            value.choice,
+            Object.fromEntries(
+              Object.entries(value.arms).map(([answer, arm]) => [
+                answer,
+                LATE[Sql.leafText(arm) ?? ""] ?? unfolded(arm),
+              ])
+            )
+          )
+        : value
+    )
+  );
 }
 
 /** Where a reference is kept until the program ends, and its number there. */
@@ -81,20 +113,22 @@ export class Script {
     return this.#statements.push(parts) - 1;
   }
 
-  /** `statement` of `operation`, a guard where it is one that stops its unit. */
-  write({ sql, probe, premise, stops, model }: Statement, operation: string) {
-    if (!(probe && premise && stops)) return this.add(sql);
-    const { kind, message, relation } = stops;
-    if (kind === "forbidden" || kind === "foreignKey")
-      return refuse(`A program cannot hold a guard of kind '${kind}'.`);
+  /**
+   * `statement` of `operation`, with the guard it is: one that asks, and stops
+   * the program itself, or a write that judges the rows it leaves.
+   */
+  write(asked: Statement, operation: string): number {
+    const { probe, premise, stops, model } = asked;
+    const { dialect } = this.plan;
+    const mutation =
+      dialect === "mysql" && !premise ? unfolded(asked.sql) : asked.sql;
+    if (!stops) return this.add(mutation);
+    const { kind, message, relation, reason } = stops;
+    const guard = this.guards.length;
     const statement = this.add(
-      indexedAssertion(
-        this.reader.adapter,
-        this.plan.dialect,
-        probe,
-        premise,
-        this.guards.length
-      )
+      probe && premise
+        ? indexedAssertion(this.reader.adapter, dialect, probe, premise, guard)
+        : indexedJudgement(dialect, mutation, guard)
     );
     this.guards.push({
       statement,
@@ -103,6 +137,7 @@ export class Script {
       kind,
       message,
       ...(relation !== undefined && { relation }),
+      ...(reason !== undefined && { reason }),
     });
     return statement;
   }

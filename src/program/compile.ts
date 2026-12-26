@@ -19,11 +19,12 @@ import {
 } from "@query-engine/raptor3/shared/schema";
 import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
 import type { Scalar } from "@schema/scalars/base";
-import { Hole, type InputDef } from "./input";
+import { type Extended, Extensions } from "./extension";
+import { Hole } from "./input";
 import { admitWrite } from "./payload";
 import { ProgramQueries, windowToken } from "./queries";
 import { Script } from "./script";
-import { PlanState } from "./statement";
+import { type Declared, PlanState } from "./statement";
 import { StepRef, stepOf } from "./step";
 import { admitOperation, refuse, rewrite, Token, tokensIn } from "./token";
 import type { CompiledPlan, PlanAnswer, ProgramTarget } from "./types";
@@ -118,13 +119,14 @@ function fieldsRead(steps: readonly Asked[]): Set<string>[] {
   return read;
 }
 
-export function compileProgram<TInput, TResult>(
-  { driver, route }: QueryEngine,
-  inputs: Readonly<Record<string, InputDef<unknown, boolean>>>,
+export function compileProgram<TInput, TResult, TBound>(
+  engine: QueryEngine,
+  inputs: Declared,
   steps: readonly Asked[],
   /** The step that answers, where one does. */
   answering: number | undefined
-): CompiledPlan<TInput, TResult> {
+): CompiledPlan<TInput, TResult, TBound> {
+  const { driver, route } = engine;
   const { dialect: driverDialect, driverName } = driver;
   const dialect = DIALECTS[driverDialect];
   const { queries } = route;
@@ -141,7 +143,8 @@ export function compileProgram<TInput, TResult>(
   const reader = new ProgramQueries(schema, adapter, plan);
   const script = new Script(plan, reader, driver);
 
-  const names = Object.keys(inputs);
+  const extensions = new Extensions(engine, plan, reader, steps);
+
   const used = new Set<number>();
   const read = fieldsRead(steps);
   let answer: PlanAnswer = { as: "void" };
@@ -150,7 +153,7 @@ export function compileProgram<TInput, TResult>(
       if (member instanceof Hole) {
         const { input, name } = member;
         used.add(input);
-        return new Token(input, names[input]!, inputs[name]!["~"], path);
+        return new Token(input, name, inputs[input]![1]["~"], path);
       }
       if (member instanceof StepRef) return script.read(member, path);
       const step = stepOf(member);
@@ -160,11 +163,12 @@ export function compileProgram<TInput, TResult>(
         );
       return member;
     }) as Input;
+    const model = schema.schema[asked.model]!;
     const answered = compileStep(script, {
+      ...extensions.extend(asked, model, said),
       index,
       asked,
-      model: schema.schema[asked.model]!,
-      said,
+      model,
       read: read[index]!,
       answers: index === answering,
       only: steps.length === 1,
@@ -172,12 +176,14 @@ export function compileProgram<TInput, TResult>(
     plan.requirePlaced(tokensIn(said));
     if (answered) answer = answered;
   }
-  for (const [index, name] of names.entries())
+  for (const [index, [name]] of inputs.entries())
     if (!used.has(index))
       refuse(`Input '${name}' is declared but never used in the operation.`);
 
   const { statements, before } = script.finish();
-  const compiled: CompiledPlan<TInput, TResult> = {
+  const taken = inputs.filter(([, definition]) => !definition["~"].bound);
+  const bound = plan.slots.slice(taken.length);
+  const compiled: CompiledPlan<TInput, TResult, TBound> = {
     v: 1,
     dialect,
     target,
@@ -194,7 +200,9 @@ export function compileProgram<TInput, TResult>(
       // MySQL answers `EXISTS` as a bigint, which its client leaves as text.
       ...(dialect === "mysql" && { stringBool: true }),
     },
-    inputs: plan.slots,
+    inputs: plan.slots.slice(0, taken.length),
+    ...(bound.length > 0 && { bound }),
+    ...(plan.scopes && { scopes: plan.scopes }),
     binds: plan.binds,
     choices: plan.choices,
     statements: statements.map((parts) => ({ parts })),
@@ -213,18 +221,26 @@ export function compileProgram<TInput, TResult>(
 /** Writes one step, and says what the call answers where it does. */
 function compileStep(
   script: Script,
-  step: Omit<Step, "args">
+  step: Omit<Step, "args"> & Pick<Extended, "admit">
 ): PlanAnswer | undefined {
-  const { reader, plan } = script;
-  const { schema } = reader;
-  const { index, asked, model, said, answers, only } = step;
+  const { schema } = script.reader;
+  const { index, asked, model, said, answers, only, reader, admit } = step;
   const { verb, operation } = asked;
   if (!isReadOperation(verb))
     return writeStep(script, {
       ...step,
-      args: admitWrite(index, schema, reader, plan, model, verb, said),
+      args: admitWrite(
+        index,
+        schema,
+        reader,
+        script.plan,
+        model,
+        verb,
+        said,
+        admit
+      ),
     });
-  const args = admitOperation((raw) => schema.admit(model, verb, raw), said);
+  const args = admitOperation(admit, said);
   if (!only && REQUIRED.has(operation))
     return readRow(script, { ...step, args });
   if (!answers)

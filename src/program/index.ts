@@ -14,6 +14,7 @@ export {
   type InputDef,
   type InputShape,
   input,
+  type ProgramBound,
   type ProgramInput,
 } from "./input";
 export type { ProgramStep, StepHandle } from "./step";

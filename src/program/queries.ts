@@ -10,6 +10,7 @@ import {
   encodeWireScalar,
   type WireScalarSpec,
 } from "@adapters/shared/wire-encode";
+import type { PreparedDomain } from "@extensions/row-domain";
 import type { Shape } from "@query-engine/raptor3/shared/decoder";
 import type {
   BoundOperand,
@@ -20,8 +21,13 @@ import type {
   PreparedTarget,
   Queries,
 } from "@query-engine/raptor3/shared/query";
-import { Condition, Parameter } from "@query-engine/raptor3/shared/row-scope";
 import {
+  type CallScope,
+  Condition,
+  Parameter,
+} from "@query-engine/raptor3/shared/row-scope";
+import {
+  type Arguments,
   type EngineSchema,
   entries,
 } from "@query-engine/raptor3/shared/schema";
@@ -29,14 +35,17 @@ import {
   type Page,
   SqlQueries,
 } from "@query-engine/raptor3/shared/sql-queries";
+import { nameOf } from "@query-engine/raptor3/shared/terms";
 import type { AnyModel } from "@schema/model";
 import type { Scalar } from "@schema/scalars/base";
 import { Sql, sql } from "@sql";
 import type { IdentifierColumn } from "@validation/primitives/id-codec";
+import { callInstant } from "./payload";
 import { COUNTED, type Column, columnOf, samplesOf, travels } from "./samples";
 import { Bound, Branch, marked, type PlanState } from "./statement";
 import {
   GenToken,
+  Given,
   LEFT_OUT,
   Made,
   Ref,
@@ -58,44 +67,111 @@ interface Decision {
   readonly said?: ReadonlySet<number>;
 }
 
+/** What a plan's readers know of what they prepared, whichever lowers it. */
+interface Undecided {
+  readonly predicates: WeakMap<Condition, Decision>;
+  readonly orders: WeakMap<
+    readonly OrderTerm[],
+    readonly [choice: number, terms: Record<string, readonly OrderTerm[]>]
+  >;
+}
+
 const SAYS_NOTHING: PreparedPredicate = { kind: "and", predicates: [] };
-const FALSE: PreparedPredicate = { kind: "always", value: false };
+export const TRUE: PreparedPredicate = { kind: "always", value: true };
+export const FALSE: PreparedPredicate = { kind: "always", value: false };
+/** What a rule reads as its call's instant, until a column says how it is sent. */
+export const CALL_INSTANT = new Date(0);
 const ORDERED = new Set(["lt", "lte", "gt", "gte"]);
 const TEXT_MATCHES = new Set(["contains", "startsWith", "endsWith"]);
 /** The list operators whose empty list is a form of its own. */
 const EMPTIED = new Set(["in", "notIn", "hasEvery", "hasSome"]);
 
+const ALIAS = /q\d+/g;
+
+/** SQL text, the aliases of its subqueries told apart by their order in it alone. */
+function textOf(strings: readonly string[]): string {
+  const seen: string[] = [];
+  return strings.join("?").replaceAll(ALIAS, (alias) => {
+    if (!seen.includes(alias)) seen.push(alias);
+    return `q${seen.indexOf(alias)}`;
+  });
+}
+
 export class ProgramQueries extends SqlQueries {
   readonly #plan: PlanState;
-  readonly #decisions = new WeakMap<Condition, Decision>();
-  readonly #orders = new WeakMap<
-    readonly OrderTerm[],
-    readonly [choice: number, terms: Record<string, readonly OrderTerm[]>]
-  >();
+  readonly #undecided: Undecided;
+  /** The fields of the rows being written that may hold a null. */
+  nullable: ReadonlySet<string> = new Set();
   /** A shared body would carry one form out of the branch that decides it. */
   protected override readonly shBodies = false;
 
   constructor(
     schema: EngineSchema,
     adapter: SqlQueries["adapter"],
-    plan: PlanState
+    plan: PlanState,
+    undecided: Undecided = { predicates: new WeakMap(), orders: new WeakMap() },
+    domain?: PreparedDomain,
+    call?: CallScope
   ) {
-    super(schema, adapter);
+    super(schema, adapter, undefined, domain, call);
     this.#plan = plan;
+    this.#undecided = undecided;
+  }
+  override under(domain: PreparedDomain, call?: CallScope): ProgramQueries {
+    const { schema, adapter } = this;
+    return new ProgramQueries(
+      schema,
+      adapter,
+      this.#plan,
+      this.#undecided,
+      domain,
+      call
+    );
+  }
+  /** The order a read of `model` takes where its caller states none. */
+  override defaultOrder(model: AnyModel): Arguments["orderBy"] {
+    return super.defaultOrder(model);
   }
 
   // --- predicates ------------------------------------------------------------
 
-  #decide(decision: Decision): PreparedPredicate {
-    const condition = new Condition(new Parameter(), { exists: true });
-    this.#decisions.set(condition, decision);
+  #decide(
+    decision: Decision,
+    condition = new Condition(new Parameter(), { exists: true })
+  ): PreparedPredicate {
+    this.#undecided.predicates.set(condition, decision);
     return { kind: "condition", condition };
+  }
+  /** `condition`, a rule's, holds where `choice` says so. */
+  decide(condition: Condition, choice: number): void {
+    this.#decide({ choice, arms: { t: TRUE, f: FALSE } }, condition);
+  }
+  /** `held` where `choice` says its test holds, else `failed`. */
+  tested(
+    choice: number,
+    held: PreparedPredicate,
+    failed: PreparedPredicate
+  ): PreparedPredicate {
+    return this.#decide({ choice, arms: { t: held, f: failed } });
+  }
+  /**
+   * A rule's `predicate`, over the row a write produces where it judges one:
+   * whether a field is null is known there, but of one an input may null.
+   */
+  overKnown(
+    predicate: PreparedPredicate,
+    alias: string | undefined
+  ): PreparedPredicate {
+    const { known, nullable } = this;
+    if (!known || alias !== known.alias) return predicate;
+    const told = [...known.nulls].filter(([field]) => !nullable.has(field));
+    return known.fold(predicate, new Map(told));
   }
 
   /** The inputs `predicate` says nothing without, or none where it always speaks. */
   #said(predicate: PreparedPredicate): ReadonlySet<number> | undefined {
     if (predicate.kind === "condition")
-      return this.#decisions.get(predicate.condition)?.said;
+      return this.#undecided.predicates.get(predicate.condition)?.said;
     if (predicate.kind !== "and") return undefined;
     const said = new Set<number>();
     for (const member of predicate.predicates) {
@@ -217,7 +293,7 @@ export class ProgramQueries extends SqlQueries {
   ): Sql {
     const decision =
       predicate.kind === "condition"
-        ? this.#decisions.get(predicate.condition)
+        ? this.#undecided.predicates.get(predicate.condition)
         : undefined;
     if (!decision) return super.lowerPredicate(predicate, alias);
     return marked(
@@ -236,9 +312,10 @@ export class ProgramQueries extends SqlQueries {
   // --- values ----------------------------------------------------------------
 
   protected override lowerOperation(
-    predicate: BoundOperation,
+    asked: BoundOperation,
     alias?: string
   ): Sql {
+    const predicate = this.#timed(asked);
     const { target, operand, operands, value } = predicate;
     const tokens = tokensIn([
       operand?.kind === "value" && operand.value,
@@ -246,6 +323,11 @@ export class ProgramQueries extends SqlQueries {
       value,
     ]);
     if (tokens.length === 0) return super.lowerOperation(predicate, alias);
+    const listed = tokens.find(
+      (token) => token instanceof Given && token.facts.list
+    );
+    if (listed && EMPTIED.has(predicate.operator))
+      return this.#emptied(listed, predicate, alias);
     // The equalities of one column that an `OR` made one list of its values,
     // which are not one input's.
     if (operands && operands.length > 1)
@@ -303,6 +385,45 @@ export class ProgramQueries extends SqlQueries {
         alias
       );
     });
+  }
+
+  /** A rule's operation over a list the server gives, which may hold nothing. */
+  #emptied(list: Token, predicate: BoundOperation, alias?: string): Sql {
+    if (predicate.insensitive)
+      list.refuse("cannot be a list compared insensitively");
+    const over = (value: unknown, operands: readonly BoundOperand[]) =>
+      this.lowerOperation(
+        { ...predicate, ...(predicate.operands ? { operands } : { value }) },
+        alias
+      );
+    const given = list.settled();
+    return marked(
+      new Branch(this.#plan.choice({ k: "empty", i: list.input }), {
+        empty: over([], []),
+        nonEmpty: over(given, [{ kind: "value", value: given }]),
+      })
+    );
+  }
+
+  /** `predicate`, the call's instant in it as its column is sent it. */
+  #timed(predicate: BoundOperation): BoundOperation {
+    const { target, operand, operands, value } = predicate;
+    const instant = () => {
+      // A rule compares a column.
+      const { model, field, physical } = target.scalar!;
+      const at = `${nameOf(model)}.${field}`;
+      return callInstant(columnOf(physical.scalar), at);
+    };
+    const timed = (member: BoundOperand): BoundOperand =>
+      member.kind === "value" && member.value === CALL_INSTANT
+        ? { kind: "value", value: instant() }
+        : member;
+    return {
+      ...predicate,
+      ...(operand && { operand: timed(operand) }),
+      ...(operands && { operands: operands.map(timed) }),
+      value: value === CALL_INSTANT ? instant() : value,
+    };
   }
 
   /** What `target` is compared with: its column's values, or its aggregate's. */
@@ -389,7 +510,7 @@ export class ProgramQueries extends SqlQueries {
       const other = Sql.peek(lower(samples(token)));
       // SQL that depends on the value holds no place for it.
       const bound =
-        other.strings.join("?") === written.strings.join("?") &&
+        textOf(other.strings) === textOf(written.strings) &&
         this.#bound(
           token,
           column.spec,
@@ -652,12 +773,12 @@ export class ProgramQueries extends SqlQueries {
       ])
     );
     const [first] = Object.values(terms);
-    this.#orders.set(first!, [choice!, terms]);
+    this.#undecided.orders.set(first!, [choice!, terms]);
     return first!;
   }
 
   protected override lowerOrder(terms: readonly OrderTerm[]): Sql | undefined {
-    const varied = this.#orders.get(terms);
+    const varied = this.#undecided.orders.get(terms);
     if (!varied) return super.lowerOrder(terms);
     const [choice, ways] = varied;
     return marked(
