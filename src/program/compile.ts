@@ -6,8 +6,9 @@
  * {@link ProgramQueries} is its read compiler.
  */
 import type { WireDialect } from "@adapters/shared/wire-encode";
+import { isStockSQLiteParser } from "@drivers/shared/sqlite-utils";
 import type { QueryEngine } from "@query-engine/query-engine";
-import type { Shape } from "@query-engine/raptor3/shared/decoder";
+import { type Shape, shapeAsData } from "@query-engine/raptor3/shared/decoder";
 import { relations } from "@query-engine/raptor3/shared/query";
 import {
   type Arguments,
@@ -18,8 +19,6 @@ import {
 } from "@query-engine/raptor3/shared/schema";
 import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
 import { Sql } from "@sql";
-import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
-import { isRecord } from "@validation/value-guards";
 import { Hole, type InputDef } from "./input";
 import { ProgramQueries, windowToken } from "./queries";
 import { Branch, PlanState, widest } from "./statement";
@@ -34,9 +33,6 @@ const DIALECTS: Readonly<Record<string, WireDialect>> = {
   sqlite: "sqlite",
   mysql: "mysql",
 };
-
-/** A domain that takes any decimal: the one of an input nothing compares. */
-const ANY_DECIMAL: DecimalDescriptor = { precision: 2000, scale: 1000 };
 
 const targetOf = (dialect: WireDialect, driverName: string): ProgramTarget => {
   if (dialect === "postgresql") return "pg";
@@ -54,16 +50,6 @@ function relationsIn(statement: Sql): number {
     if (value instanceof Branch)
       count += Math.max(...Object.values(value.arms).map(relationsIn));
   return count;
-}
-
-/**
- * A plan as JSON data: the scalar a leaf was declared by is what the leaf's
- * other members already state, and a set of enum values is a list.
- */
-function asData(this: unknown, key: string, value: unknown): unknown {
-  if (key === "scalar" && isRecord(this) && this.kind === "scalar")
-    return undefined;
-  return value instanceof Set ? [...value] : value;
 }
 
 function frozen<T>(value: T): T {
@@ -130,6 +116,11 @@ export function compileProgram<TInput, TResult>(
   const { queries } = route;
   if (dialect === undefined || !(queries instanceof SqlQueries))
     return refuse(`Programs do not run on ${driverDialect}.`);
+  // The plan's own decoder reads what the shipped parser would, and no other.
+  if (driver.result && !isStockSQLiteParser(driver.result))
+    return refuse(
+      "A program cannot run on a driver with a custom result parser."
+    );
   const { verb } = asked;
   if (!isReadOperation(verb))
     return refuse(
@@ -160,7 +151,10 @@ export function compileProgram<TInput, TResult>(
     window.refuse("cannot vary beside `orderBy._rank`");
   const parts = plan.fragments(query.sql);
   plan.requirePlaced(tokens);
-  if (target === "d1" && widest(parts) > D1_STATEMENT_BYTES)
+  for (const [index, name] of names.entries())
+    if (!tokens.some((token) => token.input === index))
+      refuse(`Input '${name}' is declared but never used in the operation.`);
+  if (driverName === "d1" && widest(parts) > D1_STATEMENT_BYTES)
     refuse(
       `The statement may exceed the ${D1_STATEMENT_BYTES} bytes D1 takes: declare fewer variable inputs.`
     );
@@ -172,6 +166,12 @@ export function compileProgram<TInput, TResult>(
     v: 1,
     dialect,
     target,
+    // Low-cap SQLite transports (100 binds) deduplicate with `?N`; higher-cap
+    // SQLite transports stay positional `?` so plans remain portable to `sqliteSend`.
+    ...(dialect === "sqlite" &&
+      Number(driver.maxBindParametersPerStatement) <= 100 && {
+        numbered: true,
+      }),
     profile: {
       ...reader.profile,
       // SQLite holds a document as text, which its driver's parser reads.
@@ -179,15 +179,11 @@ export function compileProgram<TInput, TResult>(
       // MySQL answers `EXISTS` as a bigint, which its client leaves as text.
       ...(dialect === "mysql" && { stringBool: true }),
     },
-    inputs: plan.slots.map((slot) =>
-      slot.kind === "decimal" && !slot.decimal
-        ? { ...slot, decimal: ANY_DECIMAL }
-        : slot
-    ),
+    inputs: plan.slots,
     binds: plan.binds,
     choices: plan.choices,
     statements: [{ parts }],
     answer: answerOf(asked, verb, args, query.shape, reader),
   };
-  return frozen(JSON.parse(JSON.stringify(compiled, asData)));
+  return frozen(JSON.parse(JSON.stringify(compiled, shapeAsData)));
 }

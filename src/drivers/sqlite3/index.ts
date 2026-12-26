@@ -42,9 +42,9 @@ import {
 } from "../shared";
 import { refuseUnknownDriverConfigKeys } from "../shared/driver-options";
 import {
+  isStockSQLiteParser,
   LOCAL_SQLITE_TRANSACTION_SUPPORT,
   normalizeSQLiteRawRows,
-  parseSQLiteField,
   runLocalSQLiteTransaction,
 } from "../shared/sqlite-utils";
 import type { QueryResult } from "../types";
@@ -160,10 +160,7 @@ function isSQLite3PositionalCandidate(driver: AnyDriver): boolean {
     driver._execute === sqlite3ExecuteEntry &&
     driver["execute"] === sqlite3Execute &&
     driver["executeTypedStatement"] === sqlite3TypedStatement &&
-    driver.result === sqliteResultParser &&
-    driver.result.parseField === parseSQLiteField &&
-    driver.result.parseRelation === undefined &&
-    driver.result.parseResult === undefined &&
+    isStockSQLiteParser(driver.result) &&
     s[0] === adapter &&
     s[1] === result &&
     s[2] === result.parseField &&

@@ -1,5 +1,5 @@
 /**
- * The program corpus on one database, answered three ways: by the client, by
+ * Program reads on one database, answered three ways: by the client, by
  * the compiled program, and by the plan as JSON text in a Node process that
  * loads the built runner and the raw client, and no VibORM.
  */
@@ -8,11 +8,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AnyDriver } from "@drivers/exports";
+import type { MigrationClient } from "@migrations/client-driver";
 import {
-  programReadClient,
-  programReadCorpus,
+  type ProgramReads,
   type SettledRead,
-  seedProgramReads,
   settleRead,
 } from "@tests/fixtures/program-read/corpus";
 import { portable } from "@tests/fixtures/program-read/portable.mjs";
@@ -27,14 +26,22 @@ interface ProgramReadDatabase {
   /** What the child opens at `location`. */
   readonly child: "sqlite" | "pglite" | "pg" | "mysql";
   readonly location: string;
+  /** What its columns need, which it is created with and the child loads. */
+  readonly extension?: "vector";
   createDriver(): AnyDriver;
   /** Empties a database that outlives its tests. */
   reset?(): Promise<void>;
 }
 
-export function runProgramReads(
+type LiveClient = MigrationClient & {
+  $executeRawUnsafe(sql: string): PromiseLike<unknown>;
+  $disconnect(): Promise<void>;
+};
+
+export function runProgramReads<TClient extends LiveClient>(
   name: string,
-  { child, location, createDriver, reset }: ProgramReadDatabase
+  { child, location, extension, createDriver, reset }: ProgramReadDatabase,
+  reads: ProgramReads<TClient>
 ): void {
   describe(`program reads on ${name}`, () => {
     let direct: SettledRead[];
@@ -45,10 +52,12 @@ export function runProgramReads(
       if (!existsSync(RUNNER))
         throw new Error("Run `pnpm package:build` first: dist/ has no runner.");
       await reset?.();
-      const db = programReadClient(createDriver());
+      const db = reads.client(createDriver());
+      if (extension)
+        await db.$executeRawUnsafe(`CREATE EXTENSION ${extension}`);
       await syncLiveSchema(db);
-      await seedProgramReads(db);
-      const corpus = programReadCorpus(db);
+      await reads.seed(db);
+      const corpus = reads.corpus(db);
       direct = [];
       program = [];
       for (const read of corpus) {
@@ -60,7 +69,13 @@ export function runProgramReads(
       const answers: Omit<SettledRead, "name">[] = JSON.parse(
         execFileSync(
           process.execPath,
-          [CHILD, pathToFileURL(RUNNER).href, child, location],
+          [
+            CHILD,
+            pathToFileURL(RUNNER).href,
+            child,
+            location,
+            ...(extension ? [extension] : []),
+          ],
           {
             encoding: "utf8",
             // Another zone than this process's: an instant is the one stored.
@@ -83,10 +98,13 @@ export function runProgramReads(
     }, 120_000);
 
     test("the client answers every read, but where it is asked for a row there is not", () => {
-      expect(direct.filter((read) => read.error !== undefined)).toEqual([
-        { name: "findUniqueOrThrow #1", error: "NOT_FOUND" },
-        { name: "findFirstOrThrow #1", error: "NOT_FOUND" },
-      ]);
+      const missing = ["findUniqueOrThrow #1", "findFirstOrThrow #1"];
+      const errors = direct.filter((read) => read.error !== undefined);
+      expect(errors).toEqual(
+        direct
+          .filter(({ name }) => missing.includes(name))
+          .map(({ name }) => ({ name, error: "NOT_FOUND" }))
+      );
     });
     test("a program answers what the client does", () => {
       expect(program).toEqual(direct);

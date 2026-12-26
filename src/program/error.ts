@@ -3,8 +3,6 @@ export type ProgramErrorCode =
   | "INVALID_INPUT"
   | "INVALID_RESULT"
   | "NOT_FOUND"
-  | "FORBIDDEN"
-  | "ASSERTION_FAILED"
   | "UNSUPPORTED_OPERATION";
 
 /** What a refusal knows beside its words; each is absent where it says nothing. */

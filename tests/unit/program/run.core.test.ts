@@ -11,6 +11,8 @@ import {
   type PlanChoice,
   type ProgramError,
   run,
+  type WireDialect,
+  type WireScalarSpec,
 } from "@src/program/run-entry";
 import { describe, expect, test } from "vitest";
 import { leaf, plan, recorder } from "./plans";
@@ -86,12 +88,6 @@ describe("an input", () => {
     ],
     ["date", { kind: "date" }, "0000-02-29", "0001-02-29 BC"],
     ["time", { kind: "time" }, "10:30:00", "10:30:00.000"],
-    [
-      "time with a zone",
-      { kind: "time", timeWithZone: true },
-      "10:30:00.5",
-      "10:30:00.500+00",
-    ],
     ["blob", { kind: "blob" }, Uint8Array.of(1, 2), Uint8Array.of(1, 2)],
     [
       "json",
@@ -116,19 +112,50 @@ describe("an input", () => {
     const sqlite = { dialect: "sqlite" as const };
     expect(await sent({ kind: "boolean" }, true, sqlite)).toBe(1);
     expect(await sent({ kind: "bigint" }, 5n, sqlite)).toBe(5n);
-    expect(await sent({ kind: "bigint", castBigInt: true }, 5n, sqlite)).toBe(
-      "5"
-    );
     expect(await sent({ kind: "decimal", decimal: money }, "1.5", sqlite)).toBe(
       "150"
     );
+  });
+
+  test.each<
+    [string, InputSlot["kind"], WireScalarSpec, unknown, WireDialect, unknown]
+  >([
+    [
+      "a time with a zone",
+      "time",
+      { type: "time", timeWithZone: true },
+      "10:30:00.5",
+      "postgresql",
+      "10:30:00.500+00",
+    ],
+    [
+      "a bigint its client does not bind",
+      "bigint",
+      { type: "bigint", castBigInt: true },
+      5n,
+      "sqlite",
+      "5",
+    ],
+    [
+      "a datetime stored as milliseconds",
+      "datetime",
+      { type: "datetime", dateTime: "epochMillis" },
+      "1970-01-01T00:00:01Z",
+      "sqlite",
+      1000,
+    ],
+    [
+      "a member of a stored list",
+      "boolean",
+      { type: "boolean", member: true },
+      true,
+      "sqlite",
+      true,
+    ],
+  ])("is sent as its bind says: %s", async (_, kind, spec, value, dialect, param) => {
     expect(
-      await sent(
-        { kind: "datetime", dateTime: "epochMillis" },
-        "1970-01-01T00:00:01Z",
-        sqlite
-      )
-    ).toBe(1000);
+      await sent({ kind }, value, { dialect, binds: [{ k: "in", i: 0, spec }] })
+    ).toBe(param);
   });
 
   const cycle: Record<string, unknown> = {};
@@ -269,6 +296,37 @@ describe("a statement", () => {
     expect(localSecond).toEqual({ sql: "?", params: [7] });
   });
 
+  test("numbers a SQLite statement whose plan says so, equal values once", async () => {
+    const at = "2024-01-02T03:04:05.000Z";
+    const doc = { $t: "bytes" as const, v: "01" };
+    const constants = [1, "1", null, { $t: "date" as const, v: at }, doc, doc];
+    const places = (from: number) =>
+      constants.flatMap((_, index) => [{ p: from + index }, " "]);
+    const [query] = await written(
+      {
+        dialect: "sqlite",
+        target: "sqlite",
+        numbered: true,
+        inputs: [{ name: "ids", kind: "int", list: true }],
+        binds: [
+          { k: "in", i: 0 },
+          ...constants.map((v) => ({ k: "const" as const, v })),
+          { k: "const", v: { $t: "date", v: at } },
+        ],
+        statements: [
+          { parts: [...places(1), { e: 0 }, " ", { p: 5 }, " ", { p: 7 }] },
+        ],
+      },
+      { ids: [2, 1, 2] }
+    );
+    const bytes = Uint8Array.of(1);
+    // Two byte arrays are two values, and one bind's own is one.
+    expect(query).toEqual({
+      sql: "?1 ?2 ?3 ?4 ?5 ?6 ?7, ?1, ?7 ?5 ?4",
+      params: [1, "1", null, new Date(at), bytes, bytes, 2],
+    });
+  });
+
   test("omits the third argument when a plan has no required inputs", async () => {
     const emptyPlan = plan({
       answer: {
@@ -349,19 +407,6 @@ describe("a statement", () => {
     });
   });
 
-  test("sends a value by the bind's own specification where it has one", async () => {
-    const [query] = await written(
-      {
-        dialect: "sqlite",
-        inputs: [{ name: "on", kind: "boolean" }],
-        binds: [{ k: "in", i: 0, spec: { type: "boolean", member: true } }],
-        statements: [{ parts: [{ p: 0 }] }],
-      },
-      { on: true }
-    );
-    expect(query!.params).toEqual([true]);
-  });
-
   test("restores the constants JSON has no value for", async () => {
     const constants: PlanBind[] = [
       { k: "const", v: { $t: "bigint", v: "9007199254740993" } },
@@ -421,14 +466,10 @@ describe("a choice", () => {
     [{ k: "presence", i: 0 }, null, "present"],
     [{ k: "null", i: 0 }, null, "null"],
     [{ k: "null", i: 0 }, 0, "value"],
-    [{ k: "presenceNull", i: 0 }, undefined, "absent"],
-    [{ k: "presenceNull", i: 0 }, null, "null"],
-    [{ k: "presenceNull", i: 0 }, 0, "value"],
+    [{ k: "null", i: 0 }, undefined, "absent"],
     [{ k: "empty", i: 0 }, [], "empty", list],
     [{ k: "empty", i: 0 }, [1], "nonEmpty", list],
-    [{ k: "presenceEmpty", i: 0 }, undefined, "absent", list],
-    [{ k: "presenceEmpty", i: 0 }, [], "empty", list],
-    [{ k: "presenceEmpty", i: 0 }, [1], "nonEmpty", list],
+    [{ k: "empty", i: 0 }, undefined, "absent", list],
     [{ k: "sign", i: 0 }, undefined, "absent"],
     [{ k: "sign", i: 0 }, -1, "neg"],
     [{ k: "sign", i: 0 }, 0, "pos"],

@@ -1,7 +1,9 @@
 /** `send` over a client's own driver: a program runs where its client does. */
 import type { AnyDriver } from "@drivers/exports";
 import { UnsupportedOperationError } from "@errors";
+import { createOperationExecutionContext } from "@query-engine/execution-context";
 import { Sql } from "@sql";
+import type { Asked } from "./compile";
 import type { Send, SendQuery, SendResult } from "./types";
 
 /**
@@ -28,20 +30,33 @@ class WrittenSql extends Sql {
   }
 }
 
-/** Several statements are one transaction, a batch where the driver has no other. */
-export function driverSend(driver: AnyDriver): Send {
+/**
+ * Several statements are one transaction, a batch where the driver has no
+ * other. What the database raises names the operation, as the client's does.
+ */
+export function driverSend(
+  driver: AnyDriver,
+  { model, verb }: Pick<Asked, "model" | "verb">
+): Send {
   return async (batch) => {
+    const context = createOperationExecutionContext(model, verb);
     if (batch.length === 1)
-      return [await driver._execute(new WrittenSql(batch[0]!))];
+      return [await driver._execute(new WrittenSql(batch[0]!), context)];
     if (!driver.supportsTransactions)
       return driver._executeBatch(
-        batch.map(({ sql, params }) => ({ sql, params: [...params] }))
+        batch.map(({ sql, params }) => ({ sql, params: [...params] })),
+        undefined,
+        context
       );
-    return driver.withTransaction(async (tx) => {
-      const results: SendResult[] = [];
-      for (const query of batch)
-        results.push(await tx._execute(new WrittenSql(query)));
-      return results;
-    });
+    return driver.withTransaction(
+      async (tx) => {
+        const results: SendResult[] = [];
+        for (const query of batch)
+          results.push(await tx._execute(new WrittenSql(query), context));
+        return results;
+      },
+      undefined,
+      context
+    );
   };
 }

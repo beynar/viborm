@@ -11,11 +11,11 @@ const probe: CompiledPlan<{ id: number; big: bigint }, unknown> = JSON.parse(
     profile: { arrayDocs: true },
     inputs: [
       { name: "id", kind: "int" },
-      { name: "big", kind: "bigint", castBigInt: true },
+      { name: "big", kind: "bigint" },
     ],
     binds: [
       { k: "in", i: 0 },
-      { k: "in", i: 1 },
+      { k: "in", i: 1, spec: { type: "bigint", castBigInt: true } },
     ],
     choices: [],
     statements: [

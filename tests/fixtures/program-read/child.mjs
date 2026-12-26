@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { portable, restored } from "./portable.mjs";
 
-const [, , runnerUrl, database, location] = process.argv;
+const [, , runnerUrl, database, location, extension] = process.argv;
 const { isProgramError, mysqlSend, pgSend, run, sqliteSend } = await import(
   runnerUrl
 );
@@ -18,7 +18,12 @@ async function open() {
   }
   if (database === "pglite") {
     const { PGlite } = await import("@electric-sql/pglite");
-    const db = new PGlite(location);
+    const extensions =
+      extension === "vector" && (await import("@electric-sql/pglite-pgvector"));
+    const db = new PGlite(
+      location,
+      extensions && { extensions: { vector: extensions.vector } }
+    );
     return { send: pgSend(db), close: () => db.close() };
   }
   if (database === "pg") {

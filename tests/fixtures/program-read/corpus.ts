@@ -18,6 +18,7 @@ import {
   isProgramError,
   type ProgramInput,
 } from "@src/program";
+import { run, type Send } from "@src/program/run-entry";
 import { portable } from "./portable.mjs";
 
 const PRICE = { precision: 10, scale: 2 };
@@ -291,7 +292,41 @@ export async function settleRead(
   }
 }
 
-export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
+/**
+ * Each of `reads` answered on `db`: by the client, by its program and, over
+ * the raw client's `send`, by its plan as JSON text.
+ */
+export async function settleReads<TClient>(
+  { seed, corpus }: ProgramReads<TClient>,
+  db: TClient,
+  send?: Send
+) {
+  await seed(db);
+  const direct: SettledRead[] = [];
+  const program: SettledRead[] = [];
+  const plan: SettledRead[] = [];
+  for (const read of corpus(db)) {
+    direct.push(await settleRead(read.name, read.direct));
+    program.push(await settleRead(read.name, read.program));
+    if (send) {
+      const crossed = JSON.parse(JSON.stringify(read.plan));
+      plan.push(
+        await settleRead(read.name, () => run(send, crossed, read.inputs))
+      );
+    }
+  }
+  return { direct, program, plan };
+}
+
+/** Schema, rows and reads of one kind, asked of any database that has it. */
+export interface ProgramReads<TClient> {
+  client(driver: AnyDriver): TClient;
+  seed(db: TClient): Promise<void>;
+  corpus(db: TClient): ReadCase[];
+}
+
+/** The cases of `db`, and `read`, which adds one read's. */
+export function readsOf(db: Parameters<typeof define>[0]) {
   const cases: ReadCase[] = [];
   /** `build` over `inputs`, once per call; `direct` where the client is asked otherwise. */
   const read = <const TShape extends InputShape, TResult>(
@@ -312,10 +347,84 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
         program: () => call(inputs),
       });
   };
+  return { cases, read };
+}
+
+export const programReads: ProgramReads<ProgramReadClient> = {
+  client: programReadClient,
+  seed: seedProgramReads,
+  corpus: programReadCorpus,
+};
+
+export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
+  const { cases, read } = readsOf(db);
   const select = { id: true, name: true } as const;
   const byId = { id: "asc" } as const;
 
   read("no input", {}, () => db.author.findMany({ orderBy: byId }), [{}]);
+
+  read(
+    "omit",
+    { role: input.enum(["admin", "editor", "viewer"]), title: input.string() },
+    ({ role, title }) =>
+      db.author.findMany({
+        omit: { avatar: true, meta: true, big: true },
+        include: {
+          posts: {
+            omit: { body: true, authorId: true },
+            where: { title: { contains: title } },
+            orderBy: byId,
+          },
+        },
+        where: { role },
+        orderBy: byId,
+      }),
+    [
+      { role: "admin", title: "Post" },
+      { role: "editor", title: "2" },
+    ]
+  );
+  read(
+    "omit of one row",
+    { id: input.string() },
+    ({ id }) =>
+      db.author.findUnique({ where: { id }, omit: { name: true, tags: true } }),
+    [{ id: ulid(1) }, { id: ulid(9) }]
+  );
+
+  // More places than D1 and a Durable Object bind, and fewer values.
+  const sixty = Array.from({ length: 60 }, (_, index) => index);
+  read(
+    "a list that stands twice",
+    { ages: input.int().list() },
+    ({ ages }) =>
+      db.author.findMany({
+        select,
+        where: {
+          OR: [
+            { age: { in: ages } },
+            { NOT: { age: { in: ages } }, name: "Zoé" },
+          ],
+        },
+        orderBy: byId,
+      }),
+    [{ ages: sixty }, { ages: sixty.slice(30) }]
+  );
+  read(
+    "a value that stands a hundred times",
+    { name: input.string() },
+    ({ name }) =>
+      db.author.findMany({
+        select,
+        where: {
+          AND: Array.from({ length: 4 }, () => ({
+            OR: Array.from({ length: 26 }, () => ({ name })),
+          })),
+        },
+        orderBy: byId,
+      }),
+    [{ name: "Ada" }, { name: "none" }]
+  );
 
   // Each scalar, compared as it is stored.
   const at = new Date(Date.UTC(2024, 0, 3, 3, 4, 5, 62));

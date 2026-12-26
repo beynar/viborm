@@ -1,7 +1,6 @@
+import { TransactionBoundDriver } from "@drivers/driver";
 import type { AnyDriver } from "@drivers/exports";
 import {
-  ForbiddenError,
-  NestedWriteError,
   NotFoundError,
   QueryError,
   UnsupportedOperationError,
@@ -50,7 +49,7 @@ export function define<TShape extends InputShape, TResult>(
     inputs,
     asked
   );
-  const send = driverSend(engine.driver);
+  const send = driverSend(engine.driver, asked);
   const call: (
     ...given: Parameters<Program<ProgramInput<TShape>, TResult>>
   ) => Promise<TResult> = async (...given) => {
@@ -83,6 +82,10 @@ function askedOf(
     return refuse(
       "A program is described with the client it is defined on: `define(db, inputs, (args) => db...)`."
     );
+  if (engine.driver instanceof TransactionBoundDriver)
+    return refuse(
+      "A program is defined on the root client, not inside $transaction."
+    );
   if (engine.extensionChain)
     return refuse(
       "A program cannot run on an extended client: it would leave out what the extensions add."
@@ -111,10 +114,6 @@ export function asLibraryError(
       return new ValidationError(verb, [{ path: path ?? "", message }], {
         meta: { model },
       });
-    case "FORBIDDEN":
-      return new ForbiddenError(model, operation, { reason: message });
-    case "ASSERTION_FAILED":
-      return new NestedWriteError(message, path ?? "", { meta });
     case "INVALID_RESULT":
       return new QueryError(message, { meta: { model, operation, ...meta } });
     default:

@@ -10,7 +10,6 @@ import type {
   DecodeProfile,
   Shape,
 } from "@query-engine/raptor3/shared/decoder";
-import type { DateTimePhysicalForm } from "@validation/primitives/datetime-physical-codec";
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 import type { IdentifierColumn } from "@validation/primitives/id-codec";
 
@@ -73,11 +72,8 @@ export interface InputSlot {
   readonly nonNegative?: true;
   /** Always present on a `decimal`. */
   readonly decimal?: DecimalDescriptor;
-  readonly dateTime?: DateTimePhysicalForm;
   /** The identifier domain of a `string`. */
   readonly id?: IdentifierColumn;
-  readonly timeWithZone?: true;
-  readonly castBigInt?: true;
   /** Always present on an `enum`. */
   readonly enumValues?: readonly string[];
 }
@@ -98,12 +94,12 @@ export type PlanBind =
 
 /**
  * One decision an input takes about the SQL; its answer names the branch a
- * {@link Fragment} takes. `i` and `any`'s `of` are inputs, `tuple`'s `of`
- * earlier choices.
+ * {@link Fragment} takes: `"absent"` where its input `i` is not given.
+ * `any`'s `of` are inputs too, `tuple`'s `of` earlier choices.
  */
 export type PlanChoice =
   | {
-      /** `"absent"` or `"present"`. */
+      /** `"present"`. */
       readonly k: "presence";
       readonly i: number;
     }
@@ -113,27 +109,17 @@ export type PlanChoice =
       readonly i: number;
     }
   | {
-      /** `"absent"`, `"null"` or `"value"`. */
-      readonly k: "presenceNull";
-      readonly i: number;
-    }
-  | {
       /** `"empty"` or `"nonEmpty"`. */
       readonly k: "empty";
       readonly i: number;
     }
   | {
-      /** `"absent"`, `"empty"` or `"nonEmpty"`. */
-      readonly k: "presenceEmpty";
-      readonly i: number;
-    }
-  | {
-      /** `"absent"`, `"neg"` or `"pos"`. */
+      /** `"neg"` or `"pos"`. */
       readonly k: "sign";
       readonly i: number;
     }
   | {
-      /** `"absent"`, `"asc"` or `"desc"`. */
+      /** `"asc"` or `"desc"`. */
       readonly k: "order";
       readonly i: number;
     }
@@ -191,6 +177,11 @@ export interface CompiledPlan<
   readonly v: 1;
   readonly dialect: WireDialect;
   readonly target: ProgramTarget;
+  /**
+   * SQLite's `?NNN` placeholders, equal values sharing one: its client binds
+   * them by position. Always so on `d1`.
+   */
+  readonly numbered?: true;
   readonly profile: DecodeProfile;
   readonly inputs: readonly InputSlot[];
   readonly binds: readonly PlanBind[];

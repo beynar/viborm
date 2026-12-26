@@ -85,7 +85,11 @@ export function isArrayBuffer(value: unknown): value is ArrayBuffer {
   }
 }
 
-/** An object of this realm whose prototype is `Object.prototype` or null. */
+/**
+ * An object of this realm whose prototype is `Object.prototype` or null. Any
+ * other prototype could smuggle inherited entries past own-key enumeration: a
+ * relation's map of variants, for one, is read as a declaration.
+ */
 export function isPlainRecord(
   value: unknown
 ): value is Record<string, unknown> {

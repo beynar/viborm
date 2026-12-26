@@ -35,7 +35,11 @@ import {
   DEFAULT_MAX_OCCURRENCES,
   type NormalizedRecurrence,
 } from "@validation/relations/recurrence-core";
-import { isPlainRecord, isUint8Array } from "@validation/value-guards";
+import {
+  isPlainRecord,
+  isRecord,
+  isUint8Array,
+} from "@validation/value-guards";
 import {
   type DecimalDescriptor,
   type DecimalPhysicalRepresentation,
@@ -147,6 +151,20 @@ export type ProjectionShape =
       identity: readonly Leaf[];
     };
 export type Shape = ProjectionShape;
+/**
+ * The `JSON.stringify` replacer that writes a {@link Shape} as data: a leaf's
+ * other members already state what its declaring scalar says, and a set of enum
+ * values is listed.
+ */
+export function shapeAsData(
+  this: unknown,
+  key: string,
+  value: unknown
+): unknown {
+  if (key === "scalar" && isRecord(this) && this.kind === "scalar")
+    return undefined;
+  return value instanceof Set ? [...value] : value;
+}
 /** One read-gated member of a document: its gate, and the path a caller named it at. */
 export interface GatedMember {
   readonly gate: string;

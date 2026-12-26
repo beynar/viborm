@@ -135,11 +135,11 @@ export function entries(value: unknown): Input[] {
 export function memo<K, V>(
   views: { get(key: K): V | undefined; set(key: K, value: V): unknown },
   key: K,
-  create: () => V
+  create: (key: K) => V
 ): V {
   let view = views.get(key);
   if (view === undefined) {
-    view = create();
+    view = create(key);
     views.set(key, view);
   }
   return view;
@@ -456,9 +456,7 @@ export class EngineSchema {
     });
   }
   clearability(resolved: ResolvedSlot): ClearableMembership {
-    return memo(this.#clearabilityViews, resolved, () =>
-      clearableMembership(resolved)
-    );
+    return memo(this.#clearabilityViews, resolved, clearableMembership);
   }
   physicalField(model: AnyModel, field: string): PhysicalField {
     return memo(
@@ -487,9 +485,7 @@ export class EngineSchema {
    */
   readonly #queryViewsByAdapter = new WeakMap<EngineFacts, QueryViews>();
   qViews(adapter: EngineFacts): QueryViews {
-    return memo(this.#queryViewsByAdapter, adapter, () =>
-      createQueryViews(adapter)
-    );
+    return memo(this.#queryViewsByAdapter, adapter, createQueryViews);
   }
   storedFields(model: AnyModel): readonly string[] {
     return memo(this.#storedFieldLists, model, () =>

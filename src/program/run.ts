@@ -106,7 +106,7 @@ export async function run<TInput, TResult>(
   const chosen = choose(plan.choices, values);
   const results = await send(
     plan.statements.map((statement) =>
-      write(statement, plan.dialect, plan.target, binds, values, chosen)
+      write(statement, plan, binds, values, chosen)
     )
   );
   return answer(plan.answer, results, reader(chosen), chosen) as TResult;
@@ -319,10 +319,8 @@ function decide(
     case "presence":
       return "present";
     case "null":
-    case "presenceNull":
       return value === null ? "null" : "value";
     case "empty":
-    case "presenceEmpty":
       return (value as unknown[]).length === 0 ? "empty" : "nonEmpty";
     case "sign":
       return (value as number) < 0 ? "neg" : "pos";
@@ -334,33 +332,35 @@ function decide(
 /** Writes one statement, its parameters numbered in the order they are met. */
 function write(
   { parts }: PlanStatement,
-  dialect: WireDialect,
-  target: Plan["target"],
+  { dialect, target, numbered }: Plan,
   binds: readonly Bind[],
   values: Values,
   chosen: readonly string[]
 ): SendQuery {
   const params: unknown[] = [];
   // PostgreSQL infers a parameter's type from each place it stands in, so none
-  // stands in two. D1 takes a hundred binds at most and shares numbered `?N`
-  // placeholders; local SQLite drivers bind `?` by position.
-  const numbered = target === "d1";
-  const placed = numbered ? new Map<number, string>() : undefined;
+  // stands in two. A numbered SQLite statement binds equal values once.
+  const placed =
+    target === "d1" || numbered ? new Map<unknown, string>() : undefined;
   const place = (param: unknown): string => {
-    params.push(param);
-    if (dialect === "postgresql") return `$${params.length}`;
-    return numbered ? `?${params.length}` : "?";
+    if (!placed) {
+      const position = params.push(param);
+      return dialect === "postgresql" ? `$${position}` : "?";
+    }
+    const key = bindKey(param);
+    let placeholder = placed.get(key);
+    if (placeholder === undefined) {
+      placeholder = `?${params.push(param)}`;
+      placed.set(key, placeholder);
+    }
+    return placeholder;
   };
   const text = (fragments: readonly Fragment[]): string => {
     let sql = "";
     for (const part of fragments) {
       if (typeof part === "string") sql += part;
-      else if ("p" in part) {
-        const placeholder =
-          placed?.get(part.p) ?? place(binds[part.p]!.one(values));
-        placed?.set(part.p, placeholder);
-        sql += placeholder;
-      } else if ("i" in part) sql += inlineInteger(binds[part.i]!.one(values));
+      else if ("p" in part) sql += place(binds[part.p]!.one(values));
+      else if ("i" in part) sql += inlineInteger(binds[part.i]!.one(values));
       else if ("e" in part) {
         const [before, after] = part.w ?? ["", ""];
         sql += binds[part.e]!.each(values)
@@ -371,6 +371,18 @@ function write(
     return sql;
   };
   return { sql: text(parts), params };
+}
+
+/**
+ * What two equal parameters share, as the library's own numbered statements
+ * (`sql/numbered.ts`) tell: a primitive's value, a `Date`'s instant, or else
+ * the very object.
+ */
+function bindKey(param: unknown): unknown {
+  if (param instanceof Date) return `date:${param.getTime()}`;
+  return param === null || typeof param !== "object"
+    ? `${typeof param}:${String(param)}`
+    : param;
 }
 
 /** The one value written into SQL, so digits are all it may be. */

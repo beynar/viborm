@@ -47,6 +47,7 @@ import {
   type KeptViewReasons,
   refuseUnkept,
 } from "@query-engine/raptor3/kept-view";
+import { shapeAsData } from "@query-engine/raptor3/shared/decoder";
 import type { Queries } from "@query-engine/raptor3/shared/query";
 import { engineBackend } from "@query-engine/raptor3/shared/query-backend";
 import {
@@ -286,17 +287,6 @@ function inlined(statement: Sql): string {
   return written;
 }
 
-/**
- * Leaves as JSON data, as `viewBody` writes a view's shape: a scalar object is
- * the leaf's declaring scalar, which the leaf's other members already state;
- * a set of enum values is listed.
- */
-function asData(this: unknown, key: string, value: unknown): unknown {
-  if (key === "scalar" && isRecord(this) && this.kind === "scalar")
-    return undefined;
-  return value instanceof Set ? [...value] : value;
-}
-
 /** Whether the bound driver's `Queries` are SurrealDB's: their reads have a lowering. */
 const lowers = (queries: Queries): queries is SurrealQueries =>
   "lowering" in queries;
@@ -401,7 +391,7 @@ export function surrealViewWriter(
           sql`SELECT ${sql.join(fields, ", ")} FROM ${sql.raw(identifier(tableOf(source)))}${filter}${grouping}`
         ),
         shape: JSON.parse(
-          JSON.stringify(queries.prepareProjection(view, {}).shape, asData)
+          JSON.stringify(queries.prepareProjection(view, {}).shape, shapeAsData)
         ),
         reads: [tableOf(source)],
       };

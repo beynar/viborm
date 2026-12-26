@@ -1,13 +1,17 @@
 import { createClient } from "@client/client";
+import { BunSQLDriver } from "@drivers/bun-sql";
 import { ClickHouseDriver } from "@drivers/clickhouse";
 import { D1Driver } from "@drivers/d1";
-import type { AnyDriver } from "@drivers/exports";
+import { createDurableObjectDriver } from "@drivers/durable-object";
+import {
+  type AnyDriver,
+  type DriverResultParser,
+  sqliteResultParser,
+} from "@drivers/exports";
 import { MySQL2Driver } from "@drivers/mysql2";
 import { PgDriver } from "@drivers/pg";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import {
-  ForbiddenError,
-  NestedWriteError,
   NotFoundError,
   QueryError,
   UnsupportedOperationError,
@@ -24,15 +28,14 @@ import {
 } from "@src/program";
 import { asLibraryError } from "@src/program/define";
 import { driverSend } from "@src/program/driver-send";
-import { run, sqliteSend } from "@src/program/run-entry";
+import { d1Send, run, sqliteSend } from "@src/program/run-entry";
 import { softDelete } from "@src/soft-delete";
 import {
   type ProgramReadClient,
   programReadClient,
   programReadCorpus,
-  type SettledRead,
-  seedProgramReads,
-  settleRead,
+  programReads,
+  settleReads,
 } from "@tests/fixtures/program-read/corpus";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import Database from "better-sqlite3";
@@ -42,25 +45,14 @@ const raw = new Database(":memory:");
 const db = programReadClient(new SQLite3Driver({ client: raw }));
 const crossed = <T>(plan: T): T => JSON.parse(JSON.stringify(plan));
 
+let answered: Awaited<ReturnType<typeof settleReads>>;
 beforeAll(async () => {
   await syncLiveSchema(db);
-  await seedProgramReads(db);
+  answered = await settleReads(programReads, db, sqliteSend(raw));
 });
 
-test("every read of the corpus answers alike by the client, the program and its plan", async () => {
-  const send = sqliteSend(raw);
-  const direct: SettledRead[] = [];
-  const program: SettledRead[] = [];
-  const plan: SettledRead[] = [];
-  for (const read of programReadCorpus(db)) {
-    direct.push(await settleRead(read.name, read.direct));
-    program.push(await settleRead(read.name, read.program));
-    plan.push(
-      await settleRead(read.name, () =>
-        run(send, crossed(read.plan), read.inputs)
-      )
-    );
-  }
+test("every read of the corpus answers alike by the client, the program and its plan", () => {
+  const { direct, program, plan } = answered;
   expect(direct.filter((read) => read.error)).toEqual([
     { name: "findUniqueOrThrow #1", error: "NOT_FOUND" },
     { name: "findFirstOrThrow #1", error: "NOT_FOUND" },
@@ -138,21 +130,14 @@ test("a plan is frozen JSON data, one object however often it is asked for", () 
   expect(Object.isFrozen(plan.statements[0]!.parts)).toBe(true);
 });
 
-test("an input no place names is still checked at each call", async () => {
-  const counted = define(db, { price: input.decimal() }, () =>
-    db.author.count()
-  );
-  expect(counted.compile().binds).toEqual([]);
-  expect(await counted({ price: "1.5" })).toBe(6);
-  await expect(counted({ price: "much" })).rejects.toThrow(ValidationError);
-});
-
 test("a definition never changes under who shares it", () => {
   const name = input.string();
   expect(name.optional()["~"]).toEqual({ kind: "string", optional: true });
   expect(name["~"]).toEqual({ kind: "string" });
   expect(Object.isFrozen(name)).toBe(true);
 });
+
+const same = (error: any) => error;
 
 describe("a call raises what the operation raises", () => {
   test("for a row that is not there", async () => {
@@ -192,14 +177,24 @@ describe("a call raises what the operation raises", () => {
       () => undefined,
       (raised: unknown) => raised
     );
-    await expect(all()).rejects.toThrow((error as Error).message);
+    const context = { model: "author", operation: "findMany" };
+    const correlationId = expect.any(String);
+    expect(error).toMatchObject({ meta: { ...context, correlationId } });
+    const raised = [await all().catch(same), await all().catch(same)];
+    for (const each of raised) {
+      expect(each).toMatchObject({
+        name: (error as Error).name,
+        message: (error as Error).message,
+        meta: { ...context, correlationId },
+      });
+    }
+    // Each call is an operation of its own.
+    expect(raised[0].meta.correlationId).not.toBe(raised[1].meta.correlationId);
   });
   test.each([
     ["NOT_FOUND", NotFoundError],
     ["INVALID_INPUT", ValidationError],
     ["INVALID_RESULT", QueryError],
-    ["FORBIDDEN", ForbiddenError],
-    ["ASSERTION_FAILED", NestedWriteError],
     ["UNSUPPORTED_OPERATION", UnsupportedOperationError],
   ] as const)("for %s", (code: ProgramErrorCode, raised) => {
     const asked = {
@@ -230,6 +225,15 @@ const refusal = (
 };
 const id = "01HV0000000000000000000100";
 const [text, int, order] = [input.string(), input.int(), input.order()];
+
+const CUSTOM_PARSER =
+  "UnsupportedOperationError: A program cannot run on a driver with a custom result parser.";
+const custom = (driver: AnyDriver) =>
+  refusal(
+    {},
+    (_, client) => client.author.findMany(),
+    programReadClient(driver)
+  );
 
 describe("refused when the program is defined", () => {
   test.each<[string, InputShape, (inputs: Anything) => unknown, string]>([
@@ -500,6 +504,52 @@ describe("refused when the program is defined", () => {
     expect(refusal(shape, build)).toMatch(message);
   });
 
+  test("an input no place names", () => {
+    expect(
+      refusal({ name: text, price: input.decimal() }, ({ name }, client) =>
+        client.author.count({ where: { name } })
+      )
+    ).toBe(
+      "UnsupportedOperationError: Input 'price' is declared but never used in the operation."
+    );
+  });
+  test("a client inside a transaction", async () => {
+    await db.$transaction(async (tx) => {
+      expect(refusal({}, () => tx.author.findMany(), tx as never)).toBe(
+        "UnsupportedOperationError: A program is defined on the root client, not inside $transaction."
+      );
+    });
+  });
+  test.each<[string, DriverResultParser]>([
+    [
+      "another parser",
+      { parseField: (value, type, next) => next(value, type) },
+    ],
+    ["a copy of its own", { ...sqliteResultParser }],
+  ])("a driver whose rows are read by %s", (_name, result) => {
+    class Parsed extends SQLite3Driver {
+      override readonly result = result;
+    }
+    expect(custom(new Parsed({ client: raw }))).toBe(CUSTOM_PARSER);
+  });
+  test.each<[string, Partial<DriverResultParser>]>([
+    ["parseField", { parseField: (value, type, next) => next(value, type) }],
+    ["parseRelation", { parseRelation: (value, next) => next(value) }],
+    [
+      "parseResult",
+      { parseResult: (value, operation, next) => next(value, operation) },
+    ],
+  ])("a driver whose own parser was given another %s", (_name, hooks) => {
+    const stock = { ...sqliteResultParser };
+    try {
+      Object.assign(sqliteResultParser, hooks);
+      expect(custom(new SQLite3Driver({ client: raw }))).toBe(CUSTOM_PARSER);
+    } finally {
+      for (const hook of Object.keys(hooks))
+        Reflect.deleteProperty(sqliteResultParser, hook);
+      Object.assign(sqliteResultParser, stock);
+    }
+  });
   test("another client's operation", () => {
     const other = programReadClient(new SQLite3Driver({ client: raw }));
     expect(refusal({}, () => other.author.findMany())).toMatch(
@@ -767,7 +817,95 @@ describe("Cloudflare D1", () => {
   });
 });
 
+describe("a statement of more places than its client binds", () => {
+  const sixty = Array.from({ length: 60 }, (_, index) => index);
+  const twice = <TClient extends ProgramReadClient>(client: TClient) =>
+    define(client, { list: int.list() }, ({ list }) =>
+      client.author.findMany({
+        where: { OR: [{ age: { in: list } }, { NOT: { age: { in: list } } }] },
+      })
+    );
+  test("binds each value of a repeated list once on D1", async () => {
+    const bound: unknown[][] = [];
+    const recorded = {
+      bind: (...params: unknown[]) => {
+        bound.push(params);
+        return recorded;
+      },
+      run: async () => NOTHING_WRITTEN,
+      all: async () => NOTHING_WRITTEN,
+    };
+    const database = { prepare: () => recorded } as never;
+    const program = twice(programReadClient(new D1Driver({ database })));
+    expect(program.compile().numbered).toBe(true);
+    expect(await program({ list: sixty })).toEqual([]);
+    expect(
+      await run(d1Send(database), crossed(program.compile()), { list: sixty })
+    ).toEqual([]);
+    expect(bound).toEqual([sixty, sixty]);
+  });
+  test("binds one value once in a Durable Object, as its client does", async () => {
+    const sent: [sql: string, params: unknown[]][] = [];
+    const storage = {
+      sql: {
+        exec: (sql: string, ...params: unknown[]) => {
+          sent.push([sql, params]);
+          return { toArray: () => [], columnNames: ["id"] };
+        },
+      },
+    } as never;
+    const client = programReadClient(createDurableObjectDriver(storage));
+    const everywhere = ({ name }: { name: string }) =>
+      client.author.findMany({
+        where: { OR: Array.from({ length: 101 }, () => ({ nick: name })) },
+      });
+    const program = define(client, { name: text }, everywhere);
+    await program({ name: "a" });
+    await everywhere({ name: "a" });
+    const [[sql, params], [, direct]] = sent as [
+      (typeof sent)[0],
+      (typeof sent)[0],
+    ];
+    expect(params).toEqual(["a"]);
+    // The client makes one list of the values it was given.
+    expect(direct).toHaveLength(1);
+    expect(sql.match(/\?1\b/g)).toHaveLength(101);
+  });
+  test("stays positional where its client reads a number as a name", async () => {
+    const program = twice(db);
+    expect(program.compile()).not.toHaveProperty("numbered");
+    expect(await program({ list: sixty })).toHaveLength(6);
+  });
+});
+
+test("a list Bun decodes as an Int32Array is one alike by the client and the program", async () => {
+  const rows = Object.assign(
+    [
+      { id: 1, ints: new Int32Array([1, 2]) },
+      { id: 2, ints: null },
+    ],
+    { count: 2 }
+  );
+  const kit = s.model({ id: s.int().id(), ints: s.int().array().nullable() });
+  const client = createClient({
+    schema: { kit },
+    driver: new BunSQLDriver({ client: { unsafe: async () => rows } as never }),
+  });
+  const lists = [
+    { id: 1, ints: [1, 2] },
+    { id: 2, ints: null },
+  ];
+  expect(await client.kit.findMany()).toEqual(lists);
+  const program = define(client, {}, () => client.kit.findMany());
+  expect(await program()).toEqual(lists);
+  const [verbatim] = await client.$queryRawUnsafe<{ ints: unknown }>("SELECT");
+  expect(verbatim!.ints).toBeInstanceOf(Int32Array);
+  // Its rows are the client's own, which nothing changed.
+  expect(rows[0]!.ints).toBeInstanceOf(Int32Array);
+});
+
 describe("driverSend", () => {
+  const asked = { model: "kept", verb: "findMany" } as const;
   const statements = [
     { sql: "INSERT INTO kept VALUES (?)", params: [1] },
     { sql: "INSERT INTO kept VALUES (?)", params: [1] },
@@ -779,7 +917,7 @@ describe("driverSend", () => {
   };
   test("several statements stand or fall together", async () => {
     const client = kept();
-    const send = driverSend(new SQLite3Driver({ client }));
+    const send = driverSend(new SQLite3Driver({ client }), asked);
     await expect(send(statements)).rejects.toThrow();
     expect(client.prepare("SELECT * FROM kept").all()).toEqual([]);
     const [written, read] = await send([
@@ -802,7 +940,8 @@ describe("driverSend", () => {
             return batch.map(() => NOTHING_WRITTEN);
           },
         } as never,
-      })
+      }),
+      asked
     );
     await send(statements);
     expect(batches).toEqual([statements]);

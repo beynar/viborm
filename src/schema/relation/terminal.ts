@@ -33,11 +33,6 @@ export function refuseRelationInput(
 // PLAIN-RECORD READS
 // =============================================================================
 
-/**
- * A caller-supplied map is a variant declaration only when it is a plain
- * record: a hostile prototype would otherwise smuggle inherited entries past
- * own-key enumeration into schema truth.
- */
 export { isPlainRecord } from "@validation/value-guards";
 
 /**

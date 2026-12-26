@@ -186,10 +186,8 @@ export class ProgramQueries extends SqlQueries {
     const given = prepare(token.settled());
     if (!(optional || nullable || emptied)) return given;
     const present = nullable || !optional ? "value" : "present";
-    let k: "presence" | "null" | "presenceNull" | "empty" | "presenceEmpty";
-    if (emptied) k = optional ? "presenceEmpty" : "empty";
-    else if (nullable) k = optional ? "presenceNull" : "null";
-    else k = "presence";
+    let k: "presence" | "null" | "empty" = nullable ? "null" : "presence";
+    if (emptied) k = "empty";
     return this.#decide({
       choice: this.#plan.choice({ k, i: token.input }),
       arms: {
