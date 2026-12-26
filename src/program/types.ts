@@ -155,8 +155,8 @@ export type Fragment =
   | { readonly p: number }
   /** A non-negative integer written in the SQL: MySQL's `LIMIT` takes no parameter. */
   | { readonly i: number }
-  /** A non-empty list, one parameter a member. */
-  | { readonly e: number }
+  /** A non-empty list, one parameter a member, each between the texts of `w`. */
+  | { readonly e: number; readonly w?: readonly [string, string] }
   /** The branch `choices[c]` answers; `b` states every answer. */
   | {
       readonly c: number;

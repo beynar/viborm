@@ -1026,6 +1026,18 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
     ],
     []
   ),
+  "./program": surface(
+    ["ProgramError", "define", "input", "isProgramError"],
+    [
+      "CompiledPlan",
+      "InputDef",
+      "InputShape",
+      "Program",
+      "ProgramErrorCode",
+      "ProgramInput",
+    ],
+    ["ProgramError"]
+  ),
   "./program/run": surface(
     [
       "ProgramError",

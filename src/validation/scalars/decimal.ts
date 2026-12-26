@@ -479,13 +479,14 @@ export function buildDecimalSchema(state: ScalarState<"decimal">) {
     },
     filter: () => {
       const base = filterBase();
+      const listOp = valueNodeOr(list());
       if (state.array) {
         return buildNegatableFilterSchema(
           object({
-            equals: base,
-            has: member(),
-            hasEvery: list(),
-            hasSome: list(),
+            equals: valueNodeOr(base),
+            has: valueNodeOr(member()),
+            hasEvery: listOp,
+            hasSome: listOp,
             isEmpty: boolean(),
             ...DECIMAL_LIST_REFUSED_FILTER,
           }),
@@ -494,7 +495,6 @@ export function buildDecimalSchema(state: ScalarState<"decimal">) {
       }
       const operand = decimalComparisonOperand(base);
       const memberOp = decimalComparisonOperand(member());
-      const listOp = valueNodeOr(list());
       return buildNegatableFilterSchema(
         object({
           equals: operand,

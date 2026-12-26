@@ -129,6 +129,8 @@ const runtime = {
     // Better Auth adapter (viborm/better-auth): optional better-auth peer.
     "better-auth": "./src/better-auth/index.ts",
 
+    // Programs (viborm/program): compiles an operation once, with its client.
+    program: "./src/program/index.ts",
     // Program runner (viborm/program/run): runs a compiled plan with no client,
     // schema, driver or adapter in the bundle.
     "program/run": "./src/program/run-entry.ts",

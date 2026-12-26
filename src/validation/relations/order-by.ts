@@ -16,12 +16,12 @@ import {
   decimalListOrderByRefusalSchema,
   isDecimalListScalarKey,
   type OrderableScalarKeys,
+  orderEnum,
   type SortOrderSchema,
   sortOrderSchema,
   type VectorSortOrderSchema,
   vectorSortOrderSchema,
 } from "@validation/model/core/orderby";
-import { enum_ } from "../primitives/enum";
 import { lazyRef } from "../primitives/lazy";
 import { object } from "../primitives/object";
 import { refused } from "../primitives/refused";
@@ -230,7 +230,7 @@ export const toManyOrderByFactory = <S extends RelationState>(
 ): ToManyOrderBySchema<S> =>
   object(
     {
-      _count: enum_(["asc", "desc"]),
+      _count: orderEnum,
       ...getAggregateOrderSchemas(
         relation["~"].settleTarget() as AnyModel,
         sortOrderSchema

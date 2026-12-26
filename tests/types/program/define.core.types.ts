@@ -1,0 +1,182 @@
+/**
+ * What a caller writes: `define(db, inputs, build)` with nothing annotated,
+ * and the exact inputs and answer the program then has.
+ */
+import { createClient } from "@client/client";
+import type { AnyDriver } from "@drivers/exports";
+import { s } from "@schema";
+import type { Decimal, InputJsonValue } from "@src/index";
+import { type CompiledPlan, define, input } from "@src/program";
+import { pgSend, run } from "@src/program/run-entry";
+import type { Pool } from "pg";
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+    ? true
+    : false;
+
+const user = s.model({
+  id: s.string().id().ulid(),
+  name: s.string(),
+  nick: s.string().nullable(),
+  age: s.int(),
+  price: s.decimal({ precision: 10, scale: 2 }),
+  at: s.dateTime(),
+  meta: s.json().nullable(),
+  role: s.enum(["admin", "editor"]),
+  posts: s.toMany(() => post),
+});
+const post = s.model({
+  id: s.int().id(),
+  title: s.string(),
+  authorId: s.string().ulid(),
+  author: s
+    .toOne(() => user)
+    .fields("authorId")
+    .references("id"),
+});
+
+declare const driver: AnyDriver;
+declare const pool: Pool;
+const db = createClient({ driver, schema: { user, post } });
+
+const feed = define(
+  db,
+  {
+    ownerId: input.string(),
+    roles: input.enum(["admin", "editor"]).list(),
+    nick: input.string().nullable().optional(),
+    since: input.dateTime().optional(),
+    by: input.order(),
+    take: input.int().optional(),
+  },
+  ({ ownerId, roles, nick, since, by, take }) =>
+    db.post.findMany({
+      where: {
+        authorId: ownerId,
+        author: { nick, role: { in: roles }, at: { gte: since } },
+      },
+      select: { id: true, author: { select: { name: true, price: true } } },
+      orderBy: { title: by },
+      take,
+    })
+);
+
+interface FeedInput {
+  ownerId: string;
+  roles: ("admin" | "editor")[];
+  by: "asc" | "desc";
+  nick?: string | null | undefined;
+  since?: Date | string | undefined;
+  take?: number | undefined;
+}
+type FeedRow = { id: number; author: { name: string; price: Decimal } };
+
+export async function answersWhatTheOperationAnswers() {
+  const takes: Equal<Parameters<typeof feed>, [inputs: FeedInput]> = true;
+  const rows = await feed({ ownerId: "a", roles: ["admin"], by: "asc" });
+  const exact: Equal<typeof rows, FeedRow[]> = true;
+
+  const plan = feed.compile();
+  const typed: Equal<typeof plan, CompiledPlan<FeedInput, FeedRow[]>> = true;
+  const away = await run(pgSend(pool), plan, {
+    ownerId: "a",
+    roles: [],
+    by: "desc",
+    take: -3,
+  });
+  const same: Equal<typeof away, FeedRow[]> = true;
+  return [takes, exact, typed, same];
+}
+
+export async function everyVerbKeepsItsAnswer() {
+  const one = define(db, { id: input.string() }, ({ id }) =>
+    db.user.findUnique({ where: { id }, select: { nick: true } })
+  );
+  const found = await one({ id: "a" });
+  const nullable: Equal<typeof found, { nick: string | null } | null> = true;
+
+  const sure = define(db, { id: input.string() }, ({ id }) =>
+    db.user.findUniqueOrThrow({ where: { id }, select: { nick: true } })
+  );
+  const there = await sure({ id: "a" });
+  const present: Equal<typeof there, { nick: string | null }> = true;
+
+  const counted = await define(db, {}, () => db.user.count())();
+  const number: Equal<typeof counted, number> = true;
+
+  const known = await define(db, { name: input.string() }, (where) =>
+    db.user.exist({ where })
+  )({ name: "a" });
+  const flag: Equal<typeof known, boolean> = true;
+  return [nullable, present, number, flag];
+}
+
+const every = define(
+  db,
+  {
+    string: input.string(),
+    int: input.int(),
+    number: input.number(),
+    boolean: input.boolean(),
+    bigint: input.bigint(),
+    decimal: input.decimal(),
+    dateTime: input.dateTime(),
+    date: input.date(),
+    time: input.time(),
+    blob: input.blob(),
+    json: input.json(),
+    enum: input.enum(["a", "b"]),
+    order: input.order(),
+    ints: input.int().list(),
+    maybe: input.int().list().nullable().optional(),
+  },
+  () => db.user.count()
+);
+type Every = Parameters<typeof every>[0];
+
+export const kinds: Equal<
+  Every,
+  {
+    string: string;
+    int: number;
+    number: number;
+    boolean: boolean;
+    bigint: bigint;
+    decimal: Decimal | string;
+    dateTime: Date | string;
+    date: Date | string;
+    time: Date | string;
+    blob: Uint8Array;
+    json: InputJsonValue;
+    enum: "a" | "b";
+    order: "asc" | "desc";
+    ints: number[];
+    maybe?: number[] | null | undefined;
+  }
+> = true;
+
+export const refused = () => [
+  // @ts-expect-error a required input is missing
+  feed({ roles: [], by: "asc" }),
+  // @ts-expect-error an input of another type
+  feed({ ownerId: 1, roles: [], by: "asc" }),
+  // @ts-expect-error an enum value the input does not declare
+  feed({ ownerId: "a", roles: ["owner"], by: "asc" }),
+  // @ts-expect-error a null where the input is not nullable
+  feed({ ownerId: "a", roles: [], by: "asc", take: null }),
+  // @ts-expect-error an input it does not declare
+  feed({ ownerId: "a", roles: [], by: "asc", skip: 1 }),
+  // @ts-expect-error no input at all
+  feed(),
+  define(db, { x: input.string() }, ({ x }) =>
+    // @ts-expect-error a text where the column holds a number
+    db.user.findMany({ where: { age: x } })
+  ),
+  define(db, { x: input.string() }, (inputs) =>
+    // @ts-expect-error an input it does not declare
+    db.user.findMany({ where: { name: inputs.y } })
+  ),
+  // @ts-expect-error an answer that is no operation
+  define(db, {}, () => Promise.resolve([])),
+];

@@ -278,8 +278,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # A program's plan is read back by the built runner, in a process with
+      # no source of the library.
+      - name: Build the package
+        run: pnpm package:build
+
       # All nine legs together run the 134 unique --ci-local stages exactly
-      # once with unchanged limits; no package build or typecheck runs here.
+      # once with unchanged limits; no typecheck runs here.
       - name: Run local-provider ${{ matrix.lane }}
         run: pnpm test:all --ci-local ${{ matrix.select }}
 
@@ -359,6 +364,10 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      # The runner a program's plan is read back by.
+      - name: Build the package
+        run: pnpm package:build
 
       - name: Run Docker provider contracts
         run: >-

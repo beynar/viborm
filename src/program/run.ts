@@ -16,11 +16,13 @@ import {
 } from "@adapters/shared/wire-encode";
 import {
   compileReader,
+  type DecodeRuntime,
   InvalidRelationResult,
   InvalidScalarResult,
   own,
   type Reader,
   RecursiveOutputOverBudget,
+  type Shape,
   transportReader,
 } from "@query-engine/raptor3/shared/decoder";
 import { normalizeBinaryValue } from "@validation/primitives/binary-shapes";
@@ -35,7 +37,7 @@ import {
 } from "@validation/primitives/iso-core";
 import { validateJsonDocument } from "@validation/primitives/json-core";
 import type { ValidationResult } from "@validation/types";
-import { isUint8Array } from "@validation/value-guards";
+import { isRecord, isUint8Array } from "@validation/value-guards";
 import { ProgramError } from "./error";
 import type {
   CompiledPlan,
@@ -67,7 +69,8 @@ interface Bind {
 interface Prepared {
   readonly names: ReadonlySet<string>;
   readonly binds: readonly Bind[];
-  readonly read: Reader;
+  /** The reader of the rows, for what this call chose. */
+  reader(chosen: readonly string[]): Reader;
 }
 
 const preparedPlans = new WeakMap<Plan, Prepared>();
@@ -94,7 +97,7 @@ export async function run<TInput, TResult>(
     prepared = prepare(plan);
     preparedPlans.set(plan, prepared);
   }
-  const { names, binds, read } = prepared;
+  const { names, binds, reader } = prepared;
   const values = admitInputs(
     plan,
     (rest[0] ?? {}) as Record<string, unknown>,
@@ -106,7 +109,7 @@ export async function run<TInput, TResult>(
       write(statement, plan.dialect, plan.target, binds, values, chosen)
     )
   );
-  return answer(plan.answer, results, read, chosen) as TResult;
+  return answer(plan.answer, results, reader(chosen), chosen) as TResult;
 }
 
 function prepare(plan: Plan): Prepared {
@@ -114,10 +117,48 @@ function prepare(plan: Plan): Prepared {
   return {
     names: new Set(plan.inputs.map((slot) => slot.name)),
     binds: plan.binds.map((bind) => prepareBind(bind, plan)),
-    read: compileReader(plan.answer.shape, {
+    reader: prepareReader(plan.answer.shape, {
       profile,
       fieldReader: transportReader(profile),
     }),
+  };
+}
+
+/**
+ * A reader per way the relations' windows may run: a `take` that is an input
+ * decides at each call whether its rows came backwards.
+ */
+function prepareReader(
+  shape: Shape,
+  runtime: DecodeRuntime
+): Prepared["reader"] {
+  const deciding: number[] = [];
+  const walk = (backwards: (choice: number) => boolean): string =>
+    JSON.stringify(shape, function (key, value: unknown) {
+      return key === "reversed" &&
+        typeof value === "number" &&
+        isRecord(this) &&
+        this.kind === "collection"
+        ? backwards(value)
+        : value;
+    });
+  walk((choice) => deciding.push(choice) > 0);
+  if (deciding.length === 0) {
+    const fixed = compileReader(shape, runtime);
+    return () => fixed;
+  }
+  const readers = new Map<string, Reader>();
+  return (chosen) => {
+    const key = deciding.map((choice) => chosen[choice]).join();
+    let reader = readers.get(key);
+    if (!reader) {
+      reader = compileReader(
+        JSON.parse(walk((choice) => chosen[choice] === "neg")),
+        runtime
+      );
+      readers.set(key, reader);
+    }
+    return reader;
   };
 }
 
@@ -320,9 +361,12 @@ function write(
         placed?.set(part.p, placeholder);
         sql += placeholder;
       } else if ("i" in part) sql += inlineInteger(binds[part.i]!.one(values));
-      else if ("e" in part)
-        sql += binds[part.e]!.each(values).map(place).join(", ");
-      else sql += text(part.b[chosen[part.c]!]!);
+      else if ("e" in part) {
+        const [before, after] = part.w ?? ["", ""];
+        sql += binds[part.e]!.each(values)
+          .map((member) => before + place(member) + after)
+          .join(", ");
+      } else sql += text(part.b[chosen[part.c]!]!);
     }
     return sql;
   };

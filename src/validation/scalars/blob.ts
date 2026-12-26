@@ -2,6 +2,7 @@ import type { ScalarState } from "@schema/scalars/common";
 import { lazyScalarSchemas } from "../lazy";
 import { blob } from "../primitives/blob";
 import { object } from "../primitives/object";
+import { valueNodeOr } from "../primitives/parameter";
 import type { V } from "../primitives/v";
 import { buildSetUpdate, type SetUpdateSchema } from "./family";
 import {
@@ -9,7 +10,7 @@ import {
   type NegatableFilterSchema,
 } from "./negatable-filter";
 
-const blobList = blob({ array: true });
+const blobList = valueNodeOr(blob({ array: true }), true);
 
 type BlobFilterBase<S extends V.Schema> = {
   equals: S;
@@ -25,12 +26,14 @@ type BlobFilterSchema<S extends V.Schema> = NegatableFilterSchema<
 const buildBlobFilterSchema = <S extends V.Schema>(
   schema: S
 ): BlobFilterSchema<S> => {
+  // A program's input stands for a blob; a rule's argument does not.
+  const operand = valueNodeOr(schema, true);
   const filter = object({
-    equals: schema,
+    equals: operand,
     in: blobList,
     notIn: blobList,
   });
-  return buildNegatableFilterSchema<S, BlobFilterBase<S>>(filter, schema);
+  return buildNegatableFilterSchema<S, BlobFilterBase<S>>(filter, operand);
 };
 
 export interface BlobSchemas<F extends ScalarState<"blob">> {

@@ -155,8 +155,12 @@ export interface GatedMember {
 /** A to-many relation's rows. */
 export type CollectionShape = {
   kind: "collection";
-  /** A negative `take` runs a reversed window; the decoder restores it. */
-  reversed?: boolean;
+  /**
+   * A negative `take` runs a reversed window; the decoder restores it. A
+   * compiled program's plan may state the choice that decides it instead, and
+   * its runner settles that before a reader is compiled.
+   */
+  reversed?: boolean | number;
   row: ProjectionShape;
 };
 /**

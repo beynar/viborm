@@ -1,0 +1,220 @@
+/** A statement being compiled: what it binds, what it decides, and its text as plan fragments. */
+import { arrayLiteralText, bytesToHex } from "@adapters/shared/array-literal";
+import type { WireDialect } from "@adapters/shared/wire-encode";
+import { Sql, sql } from "@sql";
+import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
+import { isUint8Array } from "@validation/value-guards";
+import { JsonParameter } from "../sql/json-parameter";
+import { Hole, type InputDef } from "./input";
+import { NO_VALUE, refuse, Token } from "./token";
+import type {
+  Fragment,
+  InputSlot,
+  PlanBind,
+  PlanChoice,
+  PlanConst,
+  ProgramTarget,
+} from "./types";
+
+/** Where a statement binds what the plan decides. */
+export class Bound {
+  readonly fragment: Fragment;
+  constructor(fragment: Fragment) {
+    this.fragment = fragment;
+  }
+}
+
+/** Where a statement takes the form a choice answers. */
+export class Branch {
+  readonly choice: number;
+  readonly arms: Readonly<Record<string, Sql>>;
+  constructor(choice: number, arms: Readonly<Record<string, Sql>>) {
+    this.choice = choice;
+    this.arms = arms;
+  }
+}
+
+export const marked = (marker: Bound | Branch): Sql =>
+  new Sql(["", ""], [marker]);
+
+/** The binds, choices and slots of one plan, each stated once. */
+export class PlanState {
+  readonly slots: InputSlot[];
+  readonly binds: PlanBind[] = [];
+  readonly choices: PlanChoice[] = [];
+  readonly target: ProgramTarget;
+  readonly dialect: WireDialect;
+  readonly #noLimit: Sql;
+  /** What each input's columns said of it, where two may not differ. */
+  readonly #facts = new Map<string, string>();
+  readonly #indexes = new Map<string, number>();
+  /** The places a value, a choice or a window was written for. */
+  readonly #placed = new Set<string>();
+
+  constructor(
+    inputs: Readonly<Record<string, InputDef<unknown, boolean>>>,
+    dialect: WireDialect,
+    target: ProgramTarget,
+    noLimit = sql.raw("NULL")
+  ) {
+    this.slots = Object.entries(inputs).map(([name, definition]) => ({
+      name,
+      ...definition["~"],
+    }));
+    this.#noLimit = noLimit;
+    this.dialect = dialect;
+    this.target = target;
+  }
+
+  #index<T>(list: T[], entry: T, tag: string): number {
+    const key = tag + JSON.stringify(entry);
+    let index = this.#indexes.get(key);
+    if (index === undefined) {
+      index = list.push(entry) - 1;
+      this.#indexes.set(key, index);
+    }
+    return index;
+  }
+  bind(entry: PlanBind): number {
+    return this.#index(this.binds, entry, "b");
+  }
+  choice(entry: PlanChoice): number {
+    return this.#index(this.choices, entry, "c");
+  }
+  place(token: Token): void {
+    this.#placed.add(token.path);
+  }
+  /** No place may be left unwritten: the plan would drop what it says. */
+  requirePlaced(tokens: readonly Token[]): void {
+    for (const token of tokens)
+      if (!this.#placed.has(token.path)) token.refuse(NO_VALUE);
+  }
+  /** `fact` of `token`'s input, one for the whole plan. */
+  state(
+    token: Token,
+    fact: "id" | "decimal" | "nonNegative",
+    value: InputSlot["id"] | DecimalDescriptor | true
+  ): void {
+    const key = `${token.input}.${fact}`;
+    const said = JSON.stringify(value) ?? "";
+    const before = this.#facts.get(key);
+    if (before !== undefined && before !== said)
+      token.refuse(
+        `is compared with columns of different domains (${fact}): declare one input for each`
+      );
+    this.#facts.set(key, said);
+    if (value !== undefined)
+      this.slots[token.input] = { ...this.slots[token.input]!, [fact]: value };
+  }
+
+  /** A parameter as JSON data, and as the raw client is given it. */
+  constant(value: unknown): PlanConst {
+    if (value === null) return null;
+    if (typeof value === "boolean") {
+      if (this.dialect !== "sqlite") return value;
+      return value ? 1 : 0;
+    }
+    if (typeof value === "string") return value;
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "bigint")
+      // D1 binds no bigint, and its driver sends the digits.
+      return this.target === "d1"
+        ? String(value)
+        : { $t: "bigint", v: String(value) };
+    if (value instanceof JsonParameter) return { $t: "json", v: value.json };
+    if (value instanceof Date) return { $t: "date", v: value.toISOString() };
+    if (isUint8Array(value))
+      return {
+        $t: "bytes",
+        v: bytesToHex(value),
+      };
+    if (Array.isArray(value))
+      return value.map((member) => this.constant(member));
+    if (value instanceof Hole)
+      refuse(
+        `Input '${value.name}' cannot stand inside an SQL fragment of a program.`
+      );
+    return refuse("A program cannot carry a parameter that JSON cannot hold.");
+  }
+
+  /** Whether the raw client is given the same thing for both. */
+  same(left: unknown, right: unknown): boolean {
+    const text = (value: unknown) => {
+      if (value instanceof JsonParameter) return JSON.stringify(value.json);
+      // PostgreSQL alone is sent an array, which its client writes as this text.
+      return JSON.stringify(
+        this.constant(Array.isArray(value) ? arrayLiteralText(value) : value)
+      );
+    };
+    return text(left) === text(right);
+  }
+
+  /** A `LIMIT` or an `OFFSET`, and what says there is none. */
+  window(token: Token, signed = false): Sql {
+    const { kind, list, nullable, optional } = token.facts;
+    if (kind !== "int" || list || nullable)
+      token.refuse("must be declared `input.int()`");
+    const skip = token.key === "skip";
+    if (skip) this.state(token, "nonNegative", true);
+    this.place(token);
+    const bind = this.bind({
+      k: "in",
+      i: token.input,
+      ...(signed && { abs: true }),
+    });
+    const given = marked(
+      new Bound(this.dialect === "mysql" ? { i: bind } : { p: bind })
+    );
+    if (!optional) return given;
+    return marked(
+      new Branch(this.choice({ k: "presence", i: token.input }), {
+        absent: skip ? sql.raw("0") : this.#noLimit,
+        present: given,
+      })
+    );
+  }
+
+  fragments(fragment: Sql): Fragment[] {
+    const { strings, values } = Sql.peek(fragment);
+    const parts: Fragment[] = [];
+    const write = (part: Fragment): void => {
+      if (part !== "") parts.push(part);
+    };
+    write(strings[0]!);
+    for (const [index, value] of values.entries()) {
+      if (value instanceof Bound) write(value.fragment);
+      else if (value instanceof Branch)
+        write({
+          c: value.choice,
+          b: Object.fromEntries(
+            Object.entries(value.arms).map(([answer, arm]) => [
+              answer,
+              this.fragments(arm),
+            ])
+          ),
+        });
+      else if (
+        value instanceof Token &&
+        (value.key === "take" || value.key === "skip")
+      )
+        // The engine writes a group's window as the values it was given.
+        for (const part of this.fragments(this.window(value))) write(part);
+      else write({ p: this.bind({ k: "const", v: this.constant(value) }) });
+      write(strings[index + 1]!);
+    }
+    return parts;
+  }
+}
+
+/** The most bytes `parts` may write; a parameter counts as its placeholder. */
+export function widest(parts: readonly Fragment[]): number {
+  let bytes = 0;
+  for (const part of parts) {
+    if (typeof part === "string")
+      bytes += new TextEncoder().encode(part).length;
+    else if ("c" in part)
+      bytes += Math.max(...Object.values(part.b).map(widest));
+    else bytes += 4;
+  }
+  return bytes;
+}

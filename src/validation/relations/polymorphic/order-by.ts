@@ -1,4 +1,4 @@
-import { enum_ } from "@validation/primitives/enum";
+import { orderEnum } from "@validation/model/core/orderby";
 import { object } from "@validation/primitives/object";
 import { refused } from "@validation/primitives/refused";
 import type { V } from "@validation/primitives/v";
@@ -9,7 +9,7 @@ export type PolymorphicCollectionOrderBySchema = V.Object<{
 }>;
 
 const POLY_COLLECTION_ORDER_BY: PolymorphicCollectionOrderBySchema = object({
-  _count: enum_(["asc", "desc"]),
+  _count: orderEnum,
 });
 const POLY_TO_ONE_ORDER_BY_REFUSAL = refused(
   "Cannot order by polymorphic to-one slot."

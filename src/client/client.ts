@@ -1280,6 +1280,8 @@ export class VibORM<C extends VibORMConfig> {
       eager,
       (prop) => {
         if (prop === "$driver") return engine.driver;
+        // `viborm/program` compiles against the engine an operation came from.
+        if (prop === engine.scopeId) return engine;
         if (prop === CLIENT_DIAGNOSTICS) return chain?.disclosure;
         if (prop === "$extends") {
           return (extension: unknown) => {

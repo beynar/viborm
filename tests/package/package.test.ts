@@ -55,6 +55,10 @@ const scripts = [
     "./program-run-smoke.mjs",
   ],
   [
+    "compiles a program the built runner reads, as its client answers it",
+    "./program-define-smoke.mjs",
+  ],
+  [
     "loads viborm/migrations in workerd without compatibility flags",
     "./workerd-migrations-smoke.mjs",
   ],

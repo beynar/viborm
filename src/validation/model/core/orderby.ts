@@ -6,20 +6,23 @@ import { array } from "../../primitives/array";
 import { boolean } from "../../primitives/boolean";
 import { enum_ } from "../../primitives/enum";
 import { lazyEntriesFromObject } from "../../primitives/from-object";
-import { patchValidate } from "../../primitives/helpers";
+import { fail, patchValidate } from "../../primitives/helpers";
 import { isCompactIdFormat } from "../../primitives/id-codec";
 import { number } from "../../primitives/number";
 import { object } from "../../primitives/object";
 import { noOperandExpression } from "../../primitives/operand";
+import { valueNodeOr } from "../../primitives/parameter";
 import { point } from "../../primitives/point";
 import { refused } from "../../primitives/refused";
 import { string } from "../../primitives/string";
 import { union } from "../../primitives/union";
 import type { V } from "../../primitives/v";
 import type { VibSchema } from "../../types";
+import { isRecord } from "../../value-guards";
 import type { ScalarSchemas } from "../index";
 
-const orderEnum = enum_(["asc", "desc"]);
+/** A direction, or the value node that stands for one. */
+export const orderEnum = valueNodeOr(enum_(["asc", "desc"]));
 const vectorDistanceMetricSchema = enum_(["l2", "cosine", "ip"]);
 const fulltextModeSchema = enum_(["plain", "websearch", "phrase"]);
 const relevanceStringSchema = string();
@@ -43,71 +46,53 @@ const refuseInvalidRelevance = (
 const refuseInvalidRankArm = (
   entry: Record<string, unknown>
 ): string | undefined => {
-  const keys = Object.keys(entry).filter((k) => entry[k] !== undefined);
-  if (keys.length !== 1) {
-    return "Each '_rank.by' arm must specify exactly one ordering criterion.";
-  }
-  return undefined;
+  const stated = Object.values(entry).filter((value) => value !== undefined);
+  return stated.length === 1
+    ? undefined
+    : "Each '_rank.by' arm must specify exactly one ordering criterion.";
 };
 
 /** Wraps an `orderBy` term-or-list schema to refuse `_rank` outside top-level findMany/findFirst. */
 export function refuseRankOrderBy<S extends VibSchema<any, any>>(schema: S): S {
   return patchValidate(schema, (inner) => (value: unknown) => {
     const res = inner(value);
-    if ("issues" in res && res.issues) return res;
-    const entries = Array.isArray(value) ? value : [value];
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      if (
-        entry !== null &&
-        typeof entry === "object" &&
-        "_rank" in entry &&
-        (entry as Record<string, unknown>)._rank !== undefined
-      ) {
-        return {
-          issues: [
-            {
-              message:
-                "'orderBy._rank' is only supported on top-level findMany and findFirst queries.",
-              path: Array.isArray(value) ? [i, "_rank"] : ["_rank"],
-            },
-          ],
-        };
-      }
-    }
+    if (res.issues) return res;
+    const listed = Array.isArray(value);
+    for (const [index, entry] of (listed ? value : [value]).entries())
+      if (isRecord(entry) && entry._rank !== undefined)
+        return fail(
+          "'orderBy._rank' is only supported on top-level findMany and findFirst queries.",
+          listed ? [index, "_rank"] : ["_rank"]
+        );
     return res;
   });
 }
 
-const refuseInvalidRank = (
-  entry: Record<string, unknown>
-): string | undefined => {
-  const by = entry.by;
+/** What its members' own schemas leave to say: each number is finite already. */
+const refuseInvalidRank = ({
+  by,
+  k,
+  candidates,
+  weights,
+}: Record<string, unknown>): string | undefined => {
   if (!Array.isArray(by) || by.length === 0) {
     return "'_rank.by' requires at least one ranking arm.";
   }
-  if (
-    entry.k !== undefined &&
-    (typeof entry.k !== "number" || !Number.isFinite(entry.k) || entry.k <= 0)
-  ) {
+  if (k !== undefined && !(typeof k === "number" && k > 0)) {
     return "'_rank.k' must be a positive finite number.";
   }
   if (
-    entry.candidates !== undefined &&
-    (typeof entry.candidates !== "number" ||
-      !Number.isSafeInteger(entry.candidates) ||
-      entry.candidates < 1)
+    candidates !== undefined &&
+    !(Number.isSafeInteger(candidates) && Number(candidates) > 0)
   ) {
     return "'_rank.candidates' must be a positive integer.";
   }
-  if (entry.weights !== undefined) {
-    if (!Array.isArray(entry.weights) || entry.weights.length !== by.length) {
+  if (weights !== undefined) {
+    if (!Array.isArray(weights) || weights.length !== by.length) {
       return "'_rank.weights' length must match '_rank.by' length.";
     }
-    for (const w of entry.weights) {
-      if (typeof w !== "number" || !Number.isFinite(w) || w <= 0) {
-        return "'_rank.weights' entries must be positive finite numbers.";
-      }
+    if (!weights.every((weight) => weight > 0)) {
+      return "'_rank.weights' entries must be positive finite numbers.";
     }
   }
   return undefined;

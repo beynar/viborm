@@ -1,0 +1,19 @@
+/**
+ * `viborm/program`: an operation compiled once, over inputs its calls name.
+ *
+ * It is described with the client it runs on, then runs as its own plan does:
+ * over that client's driver here, or anywhere `viborm/program/run` does.
+ */
+export { define, type Program } from "./define";
+export {
+  isProgramError,
+  ProgramError,
+  type ProgramErrorCode,
+} from "./error";
+export {
+  type InputDef,
+  type InputShape,
+  input,
+  type ProgramInput,
+} from "./input";
+export type { CompiledPlan } from "./types";

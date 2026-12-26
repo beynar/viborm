@@ -1,0 +1,697 @@
+/**
+ * The library's read compiler over tokens: it answers a marker where a read
+ * binds a value ({@link Bound}) or takes one of several forms
+ * ({@link Branch}). No rule about a value, an operator or a dialect is stated
+ * again here: where one is needed, the library is asked with sample values and
+ * its answer is read.
+ */
+import { arrayLiteralText } from "@adapters/shared/array-literal";
+import {
+  encodeWireScalar,
+  type WireScalarSpec,
+} from "@adapters/shared/wire-encode";
+import type { Shape } from "@query-engine/raptor3/shared/decoder";
+import type {
+  BoundOperand,
+  BoundOperation,
+  OrderTerm,
+  PreparedPredicate,
+  PreparedProjection,
+  PreparedTarget,
+  Queries,
+} from "@query-engine/raptor3/shared/query";
+import { Condition, Parameter } from "@query-engine/raptor3/shared/row-scope";
+import {
+  type EngineSchema,
+  entries,
+} from "@query-engine/raptor3/shared/schema";
+import {
+  type Page,
+  SqlQueries,
+} from "@query-engine/raptor3/shared/sql-queries";
+import type { AnyModel } from "@schema/model";
+import type { Scalar } from "@schema/scalars/base";
+import { Sql, sql } from "@sql";
+import type { IdentifierColumn } from "@validation/primitives/id-codec";
+import { COUNTED, type Column, columnOf, samplesOf, travels } from "./samples";
+import { Bound, Branch, marked, type PlanState } from "./statement";
+import { LEFT_OUT, rewrite, Token, tokensIn } from "./token";
+
+type Input = Record<string, unknown>;
+
+/** A tuple of choices beyond this many answers would write as many windows. */
+const MAX_WINDOWS = 64;
+
+/** What an undecided predicate says for each answer of its choice. */
+interface Decision {
+  readonly choice: number;
+  readonly arms: Readonly<Record<string, PreparedPredicate>>;
+  /** The inputs without which it says nothing; none where it always speaks. */
+  readonly said?: ReadonlySet<number>;
+}
+
+const SAYS_NOTHING: PreparedPredicate = { kind: "and", predicates: [] };
+const FALSE: PreparedPredicate = { kind: "always", value: false };
+const ORDERED = new Set(["lt", "lte", "gt", "gte"]);
+const TEXT_MATCHES = new Set(["contains", "startsWith", "endsWith"]);
+/** The list operators whose empty list is a form of its own. */
+const EMPTIED = new Set(["in", "notIn", "hasEvery", "hasSome"]);
+
+export class ProgramQueries extends SqlQueries {
+  readonly #plan: PlanState;
+  readonly #decisions = new WeakMap<Condition, Decision>();
+  readonly #orders = new WeakMap<
+    readonly OrderTerm[],
+    readonly [choice: number, terms: Record<string, readonly OrderTerm[]>]
+  >();
+  /** A shared body would carry one form out of the branch that decides it. */
+  protected override readonly shBodies = false;
+
+  constructor(
+    schema: EngineSchema,
+    adapter: SqlQueries["adapter"],
+    plan: PlanState
+  ) {
+    super(schema, adapter);
+    this.#plan = plan;
+  }
+
+  // --- predicates ------------------------------------------------------------
+
+  #decide(decision: Decision): PreparedPredicate {
+    const condition = new Condition(new Parameter(), { exists: true });
+    this.#decisions.set(condition, decision);
+    return { kind: "condition", condition };
+  }
+
+  /** The inputs `predicate` says nothing without, or none where it always speaks. */
+  #said(predicate: PreparedPredicate): ReadonlySet<number> | undefined {
+    if (predicate.kind === "condition")
+      return this.#decisions.get(predicate.condition)?.said;
+    if (predicate.kind !== "and") return undefined;
+    const said = new Set<number>();
+    for (const member of predicate.predicates) {
+      const inputs = this.#said(member);
+      if (!inputs) return undefined;
+      for (const index of inputs) said.add(index);
+    }
+    return said;
+  }
+
+  /** `spoken`, or `unspoken` where none of the inputs `said` is given. */
+  #where(
+    said: ReadonlySet<number>,
+    unspoken: PreparedPredicate,
+    spoken: PreparedPredicate
+  ): PreparedPredicate {
+    return this.#decide({
+      choice: this.#plan.choice({ k: "any", of: [...said] }),
+      arms: { none: unspoken, some: spoken },
+      ...(unspoken === SAYS_NOTHING && { said }),
+    });
+  }
+
+  /** An `OR` drops an arm that says nothing, a `NOT` has nothing to deny. */
+  override combine(
+    key: "AND" | "OR" | "NOT",
+    arms: readonly PreparedPredicate[]
+  ): PreparedPredicate {
+    if (key === "AND") return super.combine(key, arms);
+    return super.combine(
+      key === "NOT" ? "AND" : key,
+      arms.map((arm) => {
+        const said = this.#said(arm);
+        const spoken = key === "NOT" ? super.combine("NOT", [arm]) : arm;
+        return said?.size
+          ? this.#where(said, key === "NOT" ? SAYS_NOTHING : FALSE, spoken)
+          : spoken;
+      })
+    );
+  }
+
+  protected override prepOps(
+    target: PreparedTarget,
+    value: unknown,
+    insensitive = false,
+    positive = true
+  ): PreparedPredicate {
+    const prepare = (operand: unknown) =>
+      super.prepOps(target, operand, insensitive, positive);
+    if (value instanceof Token)
+      return this.#chosen(value, "equals", (operand) => prepare(operand));
+    if (tokensIn(value).length === 0) return prepare(value);
+    // One operator at a time: each is decided by itself.
+    const { mode, path, ...operators } = value as Input;
+    const scoped = {
+      ...(mode !== undefined && { mode }),
+      ...(path !== undefined && { path }),
+    };
+    return super.combine(
+      "AND",
+      Object.entries(operators).map(([operator, operand]) => {
+        const filter = (given: unknown) =>
+          prepare({ ...scoped, [operator]: given });
+        if (operand instanceof Token)
+          return this.#chosen(operand, operator, (given) => {
+            if (!(EMPTIED.has(operator) && given instanceof Token))
+              return filter(given);
+            if (mode === "insensitive" || insensitive)
+              operand.refuse("cannot be a list compared insensitively");
+            // The members are one operand, which the lowering spreads.
+            return filter(operator.startsWith("has") ? given : [given]);
+          });
+        if (operator !== "not") return filter(operand);
+        const denied = this.prepOps(
+          target,
+          operand,
+          insensitive || mode === "insensitive",
+          !positive
+        );
+        return this.combine("NOT", [denied]);
+      })
+    );
+  }
+
+  /** `prepare` for each answer about `token` that is not a plain value. */
+  #chosen(
+    token: Token,
+    operator: string,
+    prepare: (operand: unknown) => PreparedPredicate
+  ): PreparedPredicate {
+    const { optional, nullable, list } = token.facts;
+    const emptied = EMPTIED.has(operator);
+    if (emptied && !list) token.refuse("must be declared a `.list()`");
+    if (nullable && ORDERED.has(operator))
+      token.refuse("cannot be nullable: nothing is ordered against a null");
+    const given = prepare(token.settled());
+    if (!(optional || nullable || emptied)) return given;
+    const present = nullable || !optional ? "value" : "present";
+    let k: "presence" | "null" | "presenceNull" | "empty" | "presenceEmpty";
+    if (emptied) k = optional ? "presenceEmpty" : "empty";
+    else if (nullable) k = optional ? "presenceNull" : "null";
+    else k = "presence";
+    return this.#decide({
+      choice: this.#plan.choice({ k, i: token.input }),
+      arms: {
+        ...(optional && { absent: SAYS_NOTHING }),
+        ...(nullable && { null: prepare(null) }),
+        ...(emptied
+          ? { empty: prepare([]), nonEmpty: given }
+          : { [present]: given }),
+      },
+      ...(optional && { said: new Set([token.input]) }),
+    });
+  }
+
+  protected override lowerPredicate(
+    predicate: PreparedPredicate,
+    alias?: string
+  ): Sql {
+    const decision =
+      predicate.kind === "condition"
+        ? this.#decisions.get(predicate.condition)
+        : undefined;
+    if (!decision) return super.lowerPredicate(predicate, alias);
+    return marked(
+      new Branch(
+        decision.choice,
+        Object.fromEntries(
+          Object.entries(decision.arms).map(([answer, arm]) => [
+            answer,
+            this.apart(arm, alias),
+          ])
+        )
+      )
+    );
+  }
+
+  // --- values ----------------------------------------------------------------
+
+  protected override lowerOperation(
+    predicate: BoundOperation,
+    alias?: string
+  ): Sql {
+    const { target, operand, operands, value } = predicate;
+    const tokens = tokensIn([
+      operand?.kind === "value" && operand.value,
+      operands?.map((member) => member.kind === "value" && member.value),
+      value,
+    ]);
+    if (tokens.length === 0) return super.lowerOperation(predicate, alias);
+    // The equalities of one column that an `OR` made one list of its values,
+    // which are not one input's.
+    if (operands && operands.length > 1)
+      return super.lowerPredicate(
+        {
+          kind: "or",
+          predicates: operands.map((each) => ({
+            ...predicate,
+            operator: "equals",
+            operand: each,
+            operands: undefined,
+          })),
+        },
+        alias
+      );
+    const [members] = operands ?? [];
+    const column = this.#operandColumn(target);
+    return this.#sampled(new Set(tokens), column, (sample) => {
+      const put = (value: unknown): BoundOperand =>
+        // As an expression, a text is escaped where it runs: a pattern made
+        // here would hold the sample.
+        TEXT_MATCHES.has(predicate.operator)
+          ? {
+              kind: "sql",
+              strings: ["(", ")"],
+              operands: [{ kind: "value", value }],
+            }
+          : { kind: "value", value };
+      return super.lowerOperation(
+        {
+          ...predicate,
+          value: sample(value),
+          ...(operand?.kind === "value" && {
+            operand: put(sample(operand.value)),
+          }),
+          ...(members?.kind === "value" && {
+            operands: (sample(members.value) as unknown[]).map(put),
+          }),
+        },
+        alias
+      );
+    });
+  }
+
+  /** What `target` is compared with: its column's values, or its aggregate's. */
+  #operandColumn(target: PreparedTarget): Column {
+    // A filter names a column: only an answer counts rows.
+    const scalar = target.scalar!;
+    const { id } = this.leaf(scalar.model, scalar.field);
+    const column = columnOf(scalar.physical.scalar, id);
+    if (target.kind === "column") return column;
+    const { aggregate } = target;
+    if (aggregate === "_min" || aggregate === "_max") return column;
+    const { decimal } = column.spec;
+    if (aggregate === "_count" || !decimal) return COUNTED;
+    if (aggregate === "_avg") return column;
+    // A sum outgrows its column, so its operand takes the widest domain the
+    // dialect casts to.
+    return {
+      kinds: column.kinds,
+      spec: {
+        type: "decimal",
+        decimal: { precision: this.#widestPrecision(), scale: decimal.scale },
+      },
+    };
+  }
+  #widestPrecision(): number {
+    const { decimalSumOperandPrecision } = this.adapter.aggregates;
+    for (const precision of [1000, 65, 38, 19])
+      if (decimalSumOperandPrecision("9".repeat(precision)) !== undefined)
+        return precision;
+    return 18;
+  }
+
+  /** A cursor's value and a relation key's, which no operator compares. */
+  protected override scalarValue(
+    scalar: Scalar,
+    value: unknown,
+    field: string,
+    id?: IdentifierColumn
+  ): Sql {
+    if (!(value instanceof Token))
+      return super.scalarValue(scalar, value, field, id);
+    return this.#sampled(new Set([value]), columnOf(scalar, id), (sample) =>
+      super.scalarValue(scalar, sample(value), field, id)
+    );
+  }
+
+  /**
+   * What `lower` writes for the values of `tokens`: written with one sample
+   * and then with another, it differs where the value is bound, and there the
+   * parameter is the one a wire encoding of the sample answers.
+   */
+  #sampled(
+    tokens: ReadonlySet<Token>,
+    column: Column,
+    lower: (sample: (value: unknown) => unknown) => Sql
+  ): Sql {
+    const [first, second] = samplesOf(column.spec);
+    for (const token of tokens) this.#admitColumn(token, column);
+    const samples = (varied?: Token) => (value: unknown) => {
+      if (!(value instanceof Token)) return value;
+      const pair = value === varied ? [second, first] : [first, second];
+      return value.facts.list ? pair : pair[0];
+    };
+    const written = Sql.peek(lower(samples()));
+    let strings = [...written.strings];
+    let values = [...written.values];
+    for (const token of tokens) {
+      const other = Sql.peek(lower(samples(token)));
+      // SQL that depends on the value holds no place for it.
+      const bound =
+        other.strings.join("?") === written.strings.join("?") &&
+        this.#bound(
+          token,
+          column.spec,
+          [first, second],
+          strings,
+          values,
+          written.values.map(
+            (value, index) => !this.#plan.same(value, other.values[index])
+          )
+        );
+      if (!bound) return token.refuse("cannot be sent to this database there");
+      [strings, values] = bound;
+      this.#plan.place(token);
+    }
+    return new Sql(strings, values);
+  }
+
+  /** The input's kind and facts, held to the column it meets. */
+  #admitColumn(
+    token: Token,
+    { kinds, spec, enumValues: declared }: Column
+  ): void {
+    const { kind, enumValues } = token.facts;
+    if (!kinds.includes(kind))
+      token.refuse(`is ${kind}, and its column takes ${kinds.join(" or ")}`);
+    if (declared) {
+      const unknown = enumValues!.find((value) => !declared.includes(value));
+      if (unknown !== undefined)
+        token.refuse(`declares '${unknown}', which its enum does not have`);
+    }
+    if (kind === "string") this.#plan.state(token, "id", spec.id);
+    if (kind === "decimal") this.#plan.state(token, "decimal", spec.decimal!);
+  }
+
+  /** `values` with the ones that `differ` bound to `token`, where each can be sent. */
+  #bound(
+    token: Token,
+    spec: WireScalarSpec,
+    samples: readonly [unknown, unknown],
+    strings: readonly string[],
+    values: readonly unknown[],
+    differ: readonly boolean[]
+  ): [strings: string[], values: unknown[]] | undefined {
+    const texts = [strings[0]!];
+    const written: unknown[] = [];
+    for (let index = 0; index < values.length; index++) {
+      let after = strings[index + 1]!;
+      if (differ[index]) {
+        const sent = this.#sent(token, spec, samples, [
+          values[index],
+          values[index + 1],
+        ]);
+        if (!sent) return undefined;
+        if ("e" in sent) {
+          // The two members, and the text around each, are one fragment.
+          const before = texts.at(-1)!;
+          const end = strings[index + 2]!;
+          const wrapped = memberText(before, after, end)!;
+          const [open, close] = wrapped;
+          texts[texts.length - 1] = before.slice(
+            0,
+            before.length - open.length
+          );
+          written.push(
+            new Bound({ ...sent, ...((open || close) && { w: wrapped }) })
+          );
+          after = end.slice(close.length);
+          index++;
+        } else written.push(new Bound(sent));
+      } else written.push(values[index]);
+      texts.push(after);
+    }
+    return [texts, written];
+  }
+
+  /**
+   * How `token` travels where its samples were written `value`: found among
+   * the ways the wire encodes its column. A list is one parameter, or one a
+   * member, the second being `next`.
+   */
+  #sent(
+    token: Token,
+    spec: WireScalarSpec,
+    pair: readonly [unknown, unknown],
+    [value, next]: readonly [unknown, unknown]
+  ): { p: number } | { e: number } | undefined {
+    const { dialect, target } = this.#plan;
+    // D1 binds no bigint: its digits travel.
+    const ways =
+      target === "d1" && spec.type === "bigint"
+        ? [{ ...spec, castBigInt: true }]
+        : travels(spec);
+    const bind = (way: WireScalarSpec, pgArray?: true): number =>
+      this.#plan.bind({
+        k: "in",
+        i: token.input,
+        ...(way !== spec && { spec: way }),
+        ...(pgArray && { pgArray }),
+      });
+    const writes = (sample: unknown, given: unknown) => (way: WireScalarSpec) =>
+      this.#plan.same(given, encodeWireScalar(sample, way, dialect));
+    const [first, second] = pair;
+    if (!token.facts.list) {
+      const way = ways.find(writes(first, value));
+      return way && { p: bind(way) };
+    }
+    // PostgreSQL's array text, which the driver would write of an array.
+    const text =
+      typeof value === "string" &&
+      ways.find((way) => {
+        const members = pair.map((one) => encodeWireScalar(one, way, dialect));
+        return arrayLiteralText(members) === value;
+      });
+    if (text) return { p: bind(text, true) };
+    const whole = ways
+      .map((way) => ({ ...way, list: true }))
+      .find(writes(pair, value));
+    if (whole) return { p: bind(whole) };
+    const each = ways.filter(writes(first, value)).find(writes(second, next));
+    return each && { e: bind(each) };
+  }
+
+  // --- windows ---------------------------------------------------------------
+
+  /** One window for each answer about its order and its direction. */
+  protected override page(
+    model: AnyModel,
+    args: Parameters<SqlQueries["page"]>[1],
+    ...placed: [
+      alias: string,
+      purpose?: Parameters<SqlQueries["page"]>[3],
+      joined?: boolean,
+      approximate?: boolean,
+    ]
+  ): Page {
+    const [take, skip] = [windowToken(args.take), windowToken(args.skip)];
+    const orders = tokensIn(args.orderBy);
+    if (!(take || skip || orders.length))
+      return super.page(model, args, ...placed);
+    const [varied] = [take, ...orders].filter((token) => token !== undefined);
+    if (varied && (args.cursor || args.distinct?.length))
+      varied.refuse("cannot vary beside a cursor or a distinct");
+    if (placed[3] && varied)
+      varied.refuse("cannot vary an approximate vector search");
+    const terms = entries(args.orderBy ?? {}).flatMap(Object.values);
+    for (const token of orders)
+      if (token.facts.optional && !terms.includes(token))
+        token.refuse("cannot be optional inside a term of an order");
+    const [choice, windows] = this.#alternatives(orders, take);
+    const pages = Object.entries(windows).map(
+      ([answer, { direction, backward }]): [string, Page] => [
+        answer,
+        super.page(
+          model,
+          {
+            ...args,
+            orderBy: rewrite(args.orderBy, direction) as typeof args.orderBy,
+            ...(take && { take: backward ? -1 : undefined }),
+            ...(skip && { skip: undefined }),
+          },
+          ...placed
+        ),
+      ]
+    );
+    const [, page] = pages[0]!;
+    if (choice === undefined)
+      return { ...page, ...(skip && { f: this.#plan.window(skip) }) };
+    const branch = (read: (page: Page) => Sql | undefined, none: Sql) =>
+      pages.some(([, each]) => read(each))
+        ? marked(
+            new Branch(
+              choice,
+              Object.fromEntries(
+                pages.map(([answer, each]) => [answer, read(each) ?? none])
+              )
+            )
+          )
+        : undefined;
+    const joins = branch(({ j }) => j && sql.join(j, " "), sql.raw(""));
+    return {
+      ...page,
+      o: branch(({ o }) => o, sql.raw("(SELECT NULL)")),
+      j: joins && [joins],
+      ...(take && { l: this.#plan.window(take, true) }),
+      ...(skip && { f: this.#plan.window(skip) }),
+      s: pages.every(([, each]) => each.s),
+    };
+  }
+
+  /** Every way `orders` may run and `take` may turn them, under one choice. */
+  #alternatives(
+    orders: readonly Token[],
+    take: Token | undefined
+  ): [
+    choice: number | undefined,
+    Record<
+      string,
+      {
+        direction: (member: unknown) => unknown;
+        backward: boolean;
+      }
+    >,
+  ] {
+    const choices: number[] = [];
+    let ways: { answers: string[]; given: Map<number, string> }[] = [
+      { answers: [], given: new Map() },
+    ];
+    const vary = (token: Token, k: "order" | "sign", answers: string[]) => {
+      const choice = this.#plan.choice({ k, i: token.input });
+      this.#plan.place(token);
+      // An input that stands twice is decided once.
+      if (choices.includes(choice)) return;
+      choices.push(choice);
+      ways = ways.flatMap((way) =>
+        (token.facts.optional ? ["absent", ...answers] : answers).map(
+          (answer) => ({
+            answers: [...way.answers, answer],
+            given: new Map(way.given).set(token.input, answer),
+          })
+        )
+      );
+      if (ways.length > MAX_WINDOWS)
+        token.refuse(`makes more than ${MAX_WINDOWS} orders of one list`);
+    };
+    for (const token of orders) {
+      if (
+        token.facts.kind !== "order" ||
+        token.facts.list ||
+        token.facts.nullable
+      )
+        token.refuse("must be declared `input.order()`");
+      vary(token, "order", ["asc", "desc"]);
+    }
+    if (take) vary(take, "sign", ["neg", "pos"]);
+    return [
+      choices.length > 1
+        ? this.#plan.choice({ k: "tuple", of: choices })
+        : choices[0],
+      Object.fromEntries(
+        ways.map(({ answers, given }) => [
+          answers.join(),
+          {
+            direction: (member: unknown) => {
+              if (!(member instanceof Token)) return member;
+              const answer = given.get(member.input);
+              return answer === "absent" ? LEFT_OUT : answer;
+            },
+            backward: take !== undefined && given.get(take.input) === "neg",
+          },
+        ])
+      ),
+    ];
+  }
+
+  protected override grpOrd(
+    ...[model, input, ...rest]: Parameters<SqlQueries["grpOrd"]>
+  ): OrderTerm[] {
+    const orders = tokensIn(input);
+    if (orders.length === 0) return super.grpOrd(model, input, ...rest);
+    const [choice, ways] = this.#alternatives(orders, undefined);
+    const terms = Object.fromEntries(
+      Object.entries(ways).map(([answer, { direction }]) => [
+        answer,
+        super.grpOrd(model, rewrite(input, direction) as typeof input, ...rest),
+      ])
+    );
+    const [first] = Object.values(terms);
+    this.#orders.set(first!, [choice!, terms]);
+    return first!;
+  }
+
+  protected override lowerOrder(terms: readonly OrderTerm[]): Sql | undefined {
+    const varied = this.#orders.get(terms);
+    if (!varied) return super.lowerOrder(terms);
+    const [choice, ways] = varied;
+    return marked(
+      new Branch(
+        choice,
+        Object.fromEntries(
+          Object.entries(ways).map(([answer, way]) => [
+            answer,
+            // A group is always ordered by its own fields.
+            super.lowerOrder(way)!,
+          ])
+        )
+      )
+    );
+  }
+
+  // --- answers ---------------------------------------------------------------
+
+  /** A relation's window that may run backwards says which choice turns it. */
+  override prepareProjection(
+    ...args: Parameters<Queries["prepareProjection"]>
+  ): PreparedProjection {
+    const projection = super.prepareProjection(...args);
+    for (const field of projection.fields) {
+      const shape = projection.shape.fields[field.name];
+      if (field.kind === "relation" && shape?.kind === "collection")
+        this.#turned(shape, field.arguments.take);
+      if (field.kind === "variants" && shape?.kind === "variants" && shape.many)
+        for (const arm of field.arms)
+          this.#turned(shape.arms[arm.variant]!, arm.arguments.take);
+    }
+    return projection;
+  }
+  #turned(
+    shape: Extract<Shape, { kind: "collection" }>,
+    take: number | undefined
+  ): void {
+    const token = windowToken(take);
+    if (token) shape.reversed = this.turning(token);
+  }
+  /** The choice that says whether `take` reads backwards. */
+  turning(take: Token): number {
+    return this.#plan.choice({ k: "sign", i: take.input });
+  }
+}
+
+/** The token a window's number is, where it is one. */
+export const windowToken = (value: unknown): Token | undefined =>
+  value instanceof Token ? value : undefined;
+
+/**
+ * What surrounds each member of a list written `(<open>?<close>, <open>?<close>)`,
+ * read off the text before, between and after its two parameters.
+ */
+function memberText(
+  before: string,
+  between: string,
+  after: string
+): readonly [open: string, close: string] | undefined {
+  const parts = between.split(", ");
+  return parts
+    .map((_, index): [string, string] => [
+      parts.slice(index).join(", "),
+      parts.slice(0, index).join(", "),
+    ])
+    .slice(1)
+    .find(
+      ([open, close]) =>
+        before.endsWith(`(${open}`) && after.startsWith(`${close})`)
+    );
+}
