@@ -148,6 +148,12 @@ class StepWriter extends Writer {
     if (statement.sql !== UNSENT) this.#step.roots.push({ statement, values });
     return statement;
   }
+  /** `table` is written, and read where the statement names its rows. */
+  #writes(table: string, reads: boolean): void {
+    const { plan } = this.#step.script;
+    plan.writeTables.add(table);
+    if (reads) plan.readTables.add(table);
+  }
   /** The rows a guard finds are held until the program ends. */
   override asks(
     asked: Parameters<Writer["asks"]>[0],
@@ -156,15 +162,16 @@ class StepWriter extends Writer {
     return super.asks(asked, believed, false, this.#step.holds);
   }
   override one(...args: Parameters<Writer["one"]>) {
-    const query = super.one(...args);
+    const query = this.#step.script.plan.unsent(() => super.one(...args));
     this.#step.unsent.add(query.sql);
     return query;
   }
   override insert(
     ...args: Parameters<Writer["insert"]>
   ): Statement | Promise<Statement> {
-    const [, rows, relation] = args;
+    const [model, rows, relation] = args;
     const [values] = rows;
+    this.#writes(tableOf(model), false);
     this.#undecided(rows);
     return after(super.insert(...args), (statement) =>
       relation === undefined ? this.#rooted(statement, values!) : statement
@@ -184,30 +191,39 @@ class StepWriter extends Writer {
         ? this.#generated(question.model, values)
         : values;
     this.#undecided([set]);
+    // A step may say nothing to write of a row it needs there.
+    const writes = Object.keys(set).length > 0;
+    if (writes) this.#writes(tableOf(question.model), true);
     return after(super.update(question, set, ...rest), (statement) =>
       isRoot(question)
-        ? this.#rooted(
-            // A step may say nothing to write of a row it needs there.
-            Object.keys(set).length > 0
-              ? statement
-              : { ...statement, sql: UNSENT },
-            set
-          )
+        ? this.#rooted(writes ? statement : { ...statement, sql: UNSENT }, set)
         : statement
     );
   }
   override remove(...args: Parameters<Writer["remove"]>): Statement {
     const statement = super.remove(...args);
+    this.#writes(tableOf(args[0].model), true);
     return isRoot(args[0]) ? this.#rooted(statement, {}) : statement;
   }
   override either(
     ...args: Parameters<Writer["either"]>
   ): Statement | Promise<Statement> {
+    this.#writes(tableOf(args[0].model), true);
     return after(super.either(...args), (statement) => {
       // The INSERT it is made of is no statement of its own.
       this.#step.roots.length = 0;
       return this.#rooted(statement, args[2]);
     });
+  }
+  override link(
+    ...args: Parameters<Writer["link"]>
+  ): ReturnType<Writer["link"]> {
+    this.#writes(args[0].table, false);
+    return super.link(...args);
+  }
+  override unlink(...args: Parameters<Writer["unlink"]>): Statement {
+    this.#writes(args[0].table, true);
+    return super.unlink(...args);
   }
   /** Tells what judges `rows` which of their fields an input may null. */
   #undecided(rows: readonly Input[]): void {

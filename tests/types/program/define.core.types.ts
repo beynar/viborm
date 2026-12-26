@@ -7,7 +7,13 @@ import type { AnyDriver } from "@drivers/exports";
 import { s } from "@schema";
 import type { Decimal, InputJsonValue } from "@src/index";
 import { permissions } from "@src/permissions";
-import { type CompiledPlan, define, input } from "@src/program";
+import {
+  type CompiledPlan,
+  checkPrograms,
+  define,
+  input,
+  type PlanFingerprint,
+} from "@src/program";
 import { pgSend, run } from "@src/program/run-entry";
 import type { StepTag } from "@src/program/step";
 import { softDelete } from "@src/soft-delete";
@@ -508,4 +514,64 @@ export async function aSoftDeletedModelKeepsItsOwnVerbs() {
     soft.project.findMany({ deleted: "all" })
   );
   return [takes, listed, restored, counted];
+}
+
+/** Programs of one client, whatever each takes, answers and is given. */
+export function aCatalogIsCheckedAsItIsWritten(
+  stored: Record<string, PlanFingerprint>
+) {
+  const catalog = {
+    listed: (on: typeof governed) =>
+      define(on, { names: input.string().list().optional() }, ({ names }) =>
+        on.project.findMany({ where: { name: { in: names } } })
+      ),
+    owned: (on: typeof governed) =>
+      define(on, { ownerId: input.string().bound() }, (where) =>
+        on.project.count({ where })
+      ),
+    renamed: (on: typeof governed) =>
+      define(
+        on,
+        { id: input.string(), name: input.string() },
+        ({ id, name }, step) => {
+          step(on.project.update({ where: { id }, data: { name } }));
+        }
+      ),
+  };
+  const report = checkPrograms(governed, catalog, stored);
+  checkPrograms(governed, catalog);
+  // Each is over the client it is given, whose type none of these says.
+  checkPrograms(plain, {
+    named: (on) =>
+      define(on, { name: input.string() }, (where) =>
+        on.project.findMany({ where })
+      ),
+    all: (on) => define(on, {}, () => on.project.findMany()),
+  });
+  // A plan that is stored is one its next check is told of.
+  checkPrograms(governed, catalog, {
+    listed: catalog.listed(governed).compile(),
+  });
+
+  // @ts-expect-error -- a program of a client with an actor
+  checkPrograms(plain, catalog);
+  // @ts-expect-error -- a program that is compiled already
+  checkPrograms(governed, { listed: catalog.listed(governed).compile() });
+
+  const ok: Equal<typeof report.ok, boolean> = true;
+  return [
+    ok,
+    ...report.changed.flatMap(({ name, plan, reasons }) => {
+      const why: Equal<
+        typeof reasons,
+        readonly ("plan" | "schema" | "rules")[]
+      > = true;
+      return [name, plan.id, why];
+    }),
+    ...report.entries.map((entry) => {
+      if (entry.status === "broken") return entry.error;
+      // @ts-expect-error -- a program that compiles has no error
+      return entry.plan.tables.write.concat(entry.error);
+    }),
+  ];
 }

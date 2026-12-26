@@ -41,6 +41,7 @@ import {
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import Database from "better-sqlite3";
 import { beforeAll, describe, expect, test } from "vitest";
+import { plan as handWritten } from "./plans";
 
 const raw = new Database(":memory:");
 const db = programReadClient(new SQLite3Driver({ client: raw }));
@@ -965,14 +966,9 @@ describe("driverSend", () => {
       kind: "notFound",
       message: "",
     } as const;
-    const plan = {
-      v: 1,
+    const plan = handWritten({
       dialect: "sqlite",
       target: "sqlite",
-      profile: {},
-      inputs: [],
-      binds: [],
-      choices: [],
       statements: [
         { parts: ["INSERT INTO kept VALUES (1)"] },
         {
@@ -983,7 +979,7 @@ describe("driverSend", () => {
       ],
       guards: [guard],
       answer: { as: "void" },
-    } as const;
+    });
     for (const driver of [new SQLite3Driver({ client: kept() }), d1])
       await expect(run(driverSend(driver, asked), plan)).rejects.toMatchObject({
         name: "ProgramError",

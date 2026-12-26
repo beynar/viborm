@@ -18,8 +18,10 @@ import {
   type ReadOperation,
 } from "@query-engine/raptor3/shared/schema";
 import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
+import { tableOf } from "@query-engine/raptor3/shared/terms";
 import type { Scalar } from "@schema/scalars/base";
 import { type Extended, Extensions } from "./extension";
+import { hashOf, rulesHash, schemaHash } from "./fingerprint";
 import { Hole } from "./input";
 import { admitWrite } from "./payload";
 import { ProgramQueries, windowToken } from "./queries";
@@ -27,7 +29,12 @@ import { Script } from "./script";
 import { type Declared, PlanState } from "./statement";
 import { StepRef, stepOf } from "./step";
 import { admitOperation, refuse, rewrite, Token, tokensIn } from "./token";
-import type { CompiledPlan, PlanAnswer, ProgramTarget } from "./types";
+import type {
+  CompiledPlan,
+  PlanAnswer,
+  PlanFingerprint,
+  ProgramTarget,
+} from "./types";
 import { readRow, type Step, writeStep } from "./write";
 
 const DIALECTS: Readonly<Record<string, WireDialect>> = {
@@ -102,6 +109,24 @@ export interface Asked {
   readonly scalars: Readonly<Record<string, Scalar>>;
 }
 
+/**
+ * `adapter`, telling `plan` each table it names to be read: one read has an
+ * alias, and one written has none.
+ */
+function recording(
+  adapter: SqlQueries["adapter"],
+  plan: PlanState
+): SqlQueries["adapter"] {
+  const { identifiers } = adapter;
+  const table: typeof identifiers.table = (name, alias) => {
+    if (alias !== undefined) plan.readTables.add(name);
+    return identifiers.table(name, alias);
+  };
+  return Object.create(adapter, {
+    identifiers: { value: { ...identifiers, table } },
+  });
+}
+
 /** What a later step may go on from: a row that is there. */
 const REQUIRED: ReadonlySet<string> = new Set([
   "findUniqueOrThrow",
@@ -140,7 +165,7 @@ export function compileProgram<TInput, TResult, TBound>(
   const { schema, adapter } = queries;
   const target = targetOf(dialect, driverName);
   const plan = new PlanState(inputs, dialect, target, adapter.noLimitValue);
-  const reader = new ProgramQueries(schema, adapter, plan);
+  const reader = new ProgramQueries(schema, recording(adapter, plan), plan);
   const script = new Script(plan, reader, driver);
 
   const extensions = new Extensions(engine, plan, reader, steps);
@@ -183,7 +208,10 @@ export function compileProgram<TInput, TResult, TBound>(
   const { statements, before } = script.finish();
   const taken = inputs.filter(([, definition]) => !definition["~"].bound);
   const bound = plan.slots.slice(taken.length);
-  const compiled: CompiledPlan<TInput, TResult, TBound> = {
+  const compiled: Omit<
+    CompiledPlan<TInput, TResult, TBound>,
+    keyof PlanFingerprint | "tables"
+  > = {
     v: 1,
     dialect,
     target,
@@ -215,7 +243,24 @@ export function compileProgram<TInput, TResult, TBound>(
     answer:
       answer.as === "void" ? answer : { ...answer, step: answer.step + before },
   };
-  return frozen(JSON.parse(JSON.stringify(compiled, shapeAsData)));
+  const body = JSON.parse(JSON.stringify(compiled, shapeAsData));
+  const { readTables, writeTables } = plan;
+  const touched = Object.keys(schema.schema)
+    .filter((name) => {
+      const table = tableOf(schema.schema[name]!);
+      return readTables.has(table) || writeTables.has(table);
+    })
+    .sort();
+  return frozen({
+    ...body,
+    id: hashOf(body),
+    schemaHash: schemaHash(schema, touched),
+    rulesHash: rulesHash(engine.extensionChain, touched, plan.scopes),
+    tables: {
+      read: [...readTables].sort(),
+      write: [...writeTables].sort(),
+    },
+  });
 }
 
 /** Writes one step, and says what the call answers where it does. */

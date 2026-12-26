@@ -16,6 +16,10 @@ export const leaf = (type: string, more: Partial<Leaf> = {}): Leaf => ({
 
 const base: CompiledPlan = {
   v: 1,
+  id: "0".repeat(64),
+  schemaHash: "1".repeat(64),
+  rulesHash: "2".repeat(64),
+  tables: { read: [], write: [] },
   dialect: "postgresql",
   target: "pg",
   profile: {},

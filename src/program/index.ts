@@ -4,6 +4,11 @@
  * It is described with the client it runs on, then runs as its own plan does:
  * over that client's driver here, or anywhere `viborm/program/run` does.
  */
+export {
+  checkPrograms,
+  type ProgramCheckEntry,
+  type ProgramCheckReport,
+} from "./check";
 export { define, type Program } from "./define";
 export {
   isProgramError,
@@ -18,4 +23,4 @@ export {
   type ProgramInput,
 } from "./input";
 export type { ProgramStep, StepHandle } from "./step";
-export type { CompiledPlan } from "./types";
+export type { CompiledPlan, PlanFingerprint, PlanTables } from "./types";

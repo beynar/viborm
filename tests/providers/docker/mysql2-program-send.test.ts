@@ -22,6 +22,10 @@ const probe: CompiledPlan<
 > = JSON.parse(
   JSON.stringify({
     v: 1,
+    id: "0".repeat(64),
+    schemaHash: "1".repeat(64),
+    rulesHash: "2".repeat(64),
+    tables: { read: ["program_send_probe"], write: [] },
     dialect: "mysql",
     target: "mysql",
     profile: { dec: "text" },

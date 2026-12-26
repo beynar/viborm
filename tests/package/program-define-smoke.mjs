@@ -5,12 +5,12 @@
  * the plan between them is JSON: a key one of them shortened answers otherwise
  * than the client does.
  */
-import { deepStrictEqual, rejects, throws } from "node:assert/strict";
+import { deepStrictEqual, match, rejects, throws } from "node:assert/strict";
 import Database from "better-sqlite3";
 import { s } from "../../dist/index.mjs";
 import { permissions } from "../../dist/permissions.mjs";
 import { run, sqliteSend } from "../../dist/program/run.mjs";
-import { define, input } from "../../dist/program.mjs";
+import { checkPrograms, define, input } from "../../dist/program.mjs";
 import { softDelete } from "../../dist/soft-delete.mjs";
 import { createClient } from "../../dist/sqlite3.mjs";
 import { v } from "../../dist/validation.mjs";
@@ -308,3 +308,30 @@ deepStrictEqual(raw.prepare("SELECT count(*) AS n FROM projects").get(), {
   n: 2,
 });
 raw.close();
+
+// What a plan is made of, as a build compares it with the one it stored.
+const HASH = /^[0-9a-f]{64}$/;
+for (const hash of [wired.id, wired.schemaHash, wired.rulesHash])
+  match(hash, HASH);
+deepStrictEqual(wired.tables, {
+  read: ["accounts"],
+  write: ["accounts", "transfers"],
+});
+const checked = checkPrograms(
+  db,
+  {
+    transferred: () => transferred,
+    counted: (on) => define(on, {}, () => on.author.count()),
+    broken: () => define(db, { unused: input.int() }, () => db.post.count()),
+  },
+  { transferred: wired }
+);
+deepStrictEqual(
+  checked.entries.map(({ name, status }) => [name, status]),
+  [
+    ["transferred", "unchanged"],
+    ["counted", "new"],
+    ["broken", "broken"],
+  ]
+);
+deepStrictEqual(checked.ok, false);

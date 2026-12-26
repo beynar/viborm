@@ -247,11 +247,28 @@ interface PlanRows {
   readonly empty?: null | 0 | false | Record<string, never>;
 }
 
+/** Database tables by the names their models map to, each once and sorted. */
+export interface PlanTables {
+  /** Those a statement reads, a rule's and a junction's among them. */
+  readonly read: readonly string[];
+  readonly write: readonly string[];
+}
+
+/** What tells a plan from another: SHA-256 hashes, in lowercase hexadecimal. */
+export interface PlanFingerprint {
+  /** Of what runs: every member of the plan but its fingerprint and `tables`. */
+  readonly id: string;
+  /** Of the models it touches: another model may change without it. */
+  readonly schemaHash: string;
+  /** Of what the extensions of its client say of those models. */
+  readonly rulesHash: string;
+}
+
 export interface CompiledPlan<
   TInput = Record<string, unknown>,
   TResult = unknown,
   TBound = Record<never, never>,
-> {
+> extends PlanFingerprint {
   readonly v: 1;
   readonly dialect: WireDialect;
   readonly target: ProgramTarget;
@@ -271,6 +288,8 @@ export interface CompiledPlan<
   readonly statements: readonly PlanStatement[];
   readonly guards?: readonly PlanGuard[];
   readonly answer: PlanAnswer;
+  /** What it touches; `run` reads neither this nor the fingerprint. */
+  readonly tables: PlanTables;
   /** What `run` takes and answers. Never present: types alone carry it. */
   readonly "~types"?: {
     readonly input: TInput;

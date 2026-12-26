@@ -98,7 +98,7 @@ const notice = s
 const schema = { team, member, project, task, notice };
 
 /** The tables, the ones that reference another first. */
-const TABLES = [
+export const EXTENSION_TABLES = [
   "ext_tasks",
   "ext_projects",
   "ext_members",
@@ -108,16 +108,18 @@ const TABLES = [
 
 /** Empties the tables, and starts their generated keys over. */
 const RESETS = {
-  postgresql: [`TRUNCATE TABLE ${TABLES.join(", ")} RESTART IDENTITY CASCADE`],
+  postgresql: [
+    `TRUNCATE TABLE ${EXTENSION_TABLES.join(", ")} RESTART IDENTITY CASCADE`,
+  ],
   sqlite: [
     // A row of a tree goes before the one it hangs from.
     "UPDATE ext_projects SET parentId = NULL",
-    ...TABLES.map((table) => `DELETE FROM ${table}`),
+    ...EXTENSION_TABLES.map((table) => `DELETE FROM ${table}`),
     "DELETE FROM sqlite_sequence",
   ],
   mysql: [
     "UPDATE ext_projects SET parentId = NULL",
-    ...TABLES.map((table) => `DELETE FROM ${table}`),
+    ...EXTENSION_TABLES.map((table) => `DELETE FROM ${table}`),
     "ALTER TABLE ext_tasks AUTO_INCREMENT = 1",
   ],
 };

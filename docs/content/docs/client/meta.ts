@@ -20,6 +20,7 @@ export default defineMeta({
     "pagination",
     "opt-ins",
     "transactions",
+    "programs",
     "raw-sql",
     "errors",
     "compatibility",

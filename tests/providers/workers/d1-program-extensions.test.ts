@@ -5,20 +5,34 @@
 import { env } from "cloudflare:test";
 import { D1Driver } from "@src/drivers/d1";
 import { createMigrationClient } from "@src/migrations/client";
-import { d1Send } from "@src/program/run-entry";
+import { d1Send, run } from "@src/program/run-entry";
 import {
+  EXTENSION_TABLES,
   EXTENSIONS,
   extendedClients,
 } from "@tests/fixtures/program-extensions/corpus";
-import { beforeAll, expect, test } from "vitest";
+import {
+  POLICY_TABLES,
+  runPolicyVersion,
+} from "@tests/fixtures/program-extensions/policy-version";
+import { settle } from "@tests/fixtures/program-write/settle";
+import { beforeAll, expect, test, vi } from "vitest";
 
 const db = extendedClients(new D1Driver({ database: env.DB }));
 let answered: Awaited<ReturnType<typeof EXTENSIONS.settle>>;
 
-beforeAll(async () => {
-  const migrations = createMigrationClient(db.base);
+/** Makes the tables of `client`, beside those another made in this database. */
+const sync = async (
+  client: Parameters<typeof createMigrationClient>[0],
+  tables: readonly string[]
+) => {
+  const migrations = createMigrationClient(client, { tables });
   const { statements } = await migrations.push({ dryRun: true });
   for (const { sql } of statements) await env.DB.prepare(sql).run();
+};
+
+beforeAll(async () => {
+  await sync(db.base, EXTENSION_TABLES);
   answered = await EXTENSIONS.settle({
     db,
     reset: EXTENSIONS.resets.sqlite,
@@ -32,4 +46,27 @@ test("a program answers what the client does, and leaves the same rows", () => {
 
 test("so does its plan over the raw binding", () => {
   expect(answered.plan).toEqual(answered.direct);
+});
+
+/** How many batches each call of a stored plan was. */
+const batches: number[] = [];
+runPolicyVersion("D1", {
+  createDriver: () => new D1Driver({ database: env.DB }),
+  sync: (client) => sync(client, POLICY_TABLES),
+  away: async ({ seed, plan, inputs, server, tables }) => {
+    const batch = vi.fn((statements: Parameters<typeof env.DB.batch>[0]) =>
+      env.DB.batch(statements)
+    );
+    const send = d1Send({ prepare: (sql) => env.DB.prepare(sql), batch });
+    await run(send, seed);
+    batch.mockClear();
+    const outcome = await settle(() => run(send, plan, inputs, server));
+    batches.push(batch.mock.calls.length);
+    const state = tables.map((table) => run(send, table));
+    return { ...outcome, state: await Promise.all(state) };
+  },
+});
+
+test("every step of a stored plan, and what refuses it, is one batch", () => {
+  expect(batches).toEqual([1, 1]);
 });

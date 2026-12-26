@@ -68,6 +68,45 @@ const WRITES: Corpus<ReturnType<typeof programWriteClient>> = {
   comparable,
 };
 
+/** The outcome of each case in a process that holds no VibORM. */
+export function runElsewhere(
+  child: ProgramWriteDatabase["child"],
+  location: string,
+  asked: {
+    readonly reset: readonly string[];
+    readonly seed: unknown;
+    readonly tables: readonly unknown[];
+    readonly cases: readonly {
+      readonly plan: unknown;
+      readonly inputs: Record<string, unknown>;
+      readonly server?: Record<string, unknown>;
+    }[];
+  }
+): Outcome[] {
+  if (!existsSync(RUNNER))
+    throw new Error("Run `pnpm package:build` first: dist/ has no runner.");
+  return JSON.parse(
+    execFileSync(
+      process.execPath,
+      [CHILD, pathToFileURL(RUNNER).href, child, location],
+      {
+        encoding: "utf8",
+        // Another zone than this process's: an instant is the one stored.
+        env: { ...process.env, TZ: "America/Caracas" },
+        input: JSON.stringify({
+          ...asked,
+          cases: asked.cases.map(({ plan, inputs, server }) => ({
+            plan,
+            inputs: portable(inputs),
+            server: server && portable(server),
+          })),
+        }),
+        maxBuffer: 64 * 1024 * 1024,
+      }
+    )
+  );
+}
+
 export const runProgramWrites = (
   name: string,
   database: ProgramWriteDatabase
@@ -83,8 +122,6 @@ export function runCorpus<TClient extends { $disconnect(): Promise<unknown> }>(
     let elsewhere: unknown[];
 
     beforeAll(async () => {
-      if (!existsSync(RUNNER))
-        throw new Error("Run `pnpm package:build` first: dist/ has no runner.");
       await drop?.();
       const db = corpus.client(createDriver());
       await syncLiveSchema(corpus.base(db));
@@ -94,28 +131,12 @@ export function runCorpus<TClient extends { $disconnect(): Promise<unknown> }>(
       const tables = corpus.tables(db).map((table) => table.compile());
       // An embedded database is opened by one process at a time.
       await db.$disconnect();
-      const outcomes: Outcome[] = JSON.parse(
-        execFileSync(
-          process.execPath,
-          [CHILD, pathToFileURL(RUNNER).href, child, location],
-          {
-            encoding: "utf8",
-            // Another zone than this process's: an instant is the one stored.
-            env: { ...process.env, TZ: "America/Caracas" },
-            input: JSON.stringify({
-              reset,
-              seed: seed!.compile(),
-              tables,
-              cases: answered.cases.map(({ plan, inputs, server }) => ({
-                plan,
-                inputs: portable(inputs),
-                server: server && portable(server),
-              })),
-            }),
-            maxBuffer: 64 * 1024 * 1024,
-          }
-        )
-      );
+      const outcomes = runElsewhere(child, location, {
+        reset,
+        seed: seed!.compile(),
+        tables,
+        cases: answered.cases,
+      });
       elsewhere = outcomes.map((outcome, index) => ({
         name: answered.cases[index]!.name,
         ...(corpus.comparable(outcome) as object),

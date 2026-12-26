@@ -56,6 +56,10 @@ export class PlanState {
   scopes: CompiledPlan["scopes"];
   readonly binds: PlanBind[] = [];
   readonly choices: PlanChoice[] = [];
+  /** The tables its statements read, as the database names them. */
+  readTables = new Set<string>();
+  /** The tables its statements write. */
+  readonly writeTables = new Set<string>();
   readonly target: ProgramTarget;
   readonly dialect: WireDialect;
   readonly #noLimit: Sql;
@@ -98,6 +102,14 @@ export class PlanState {
       ...(path.length > 1 && { path }),
     });
     return new Given(index - 1, name, facts, `server.${name}`);
+  }
+  /** What `write` answers, a statement no one sends: it reads no table. */
+  unsent<T>(write: () => T): T {
+    const { readTables } = this;
+    this.readTables = new Set();
+    const written = write();
+    this.readTables = readTables;
+    return written;
   }
   bind(entry: PlanBind): number {
     return this.#index(this.binds, entry, "b");
