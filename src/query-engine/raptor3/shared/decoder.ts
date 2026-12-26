@@ -20,10 +20,11 @@ import {
   type DateTimePhysicalForm,
   decodePhysicalDateTime,
   decodeProviderTimestamp,
+  matchedOffset,
 } from "@validation/primitives/datetime-physical-codec";
 import {
-  isDateTimeClock,
   isDateTimeInstant,
+  matchedSeconds,
 } from "@validation/primitives/datetime-values";
 import { canonicalGeoPoint } from "@validation/primitives/geo-point-core";
 import {
@@ -35,11 +36,7 @@ import {
   DEFAULT_MAX_OCCURRENCES,
   type NormalizedRecurrence,
 } from "@validation/relations/recurrence-core";
-import {
-  isPlainRecord,
-  isRecord,
-  isUint8Array,
-} from "@validation/value-guards";
+import { isPlainRecord, isRecord } from "@validation/value-guards";
 import {
   type DecimalDescriptor,
   type DecimalPhysicalRepresentation,
@@ -267,8 +264,8 @@ export function providerMembers(
   return isArr(members) && members.length === size ? members : undefined;
 }
 
-export function own(source: Record<string, unknown>, key: string): unknown {
-  return hasOwn(source, key) ? source[key] : undefined;
+export function own(source: object, key: string | number): unknown {
+  return hasOwn(source, key) ? (source as Input)[key] : undefined;
 }
 
 /** The decoder identifies the invalid value; its operation owns public errors. */
@@ -350,7 +347,7 @@ export function compileReader(
   columns?: readonly string[]
 ): Reader {
   if (shape.kind === "scalar")
-    return compileLeaf(shape, runtime, internal, carried);
+    return compileScalar(shape, runtime, internal, carried);
   if (shape.kind === "recursive") {
     const readRow = compileReader(shape.row, runtime, internal, true);
     const readIdentity = shape.identity.map((leaf) =>
@@ -379,27 +376,19 @@ export function compileReader(
       }
       return variants;
     };
-    if (shape.many) {
-      const arms = Object.keys(shape.arms).map(
-        (type) =>
-          [
-            type,
-            compileCollection(shape.arms[type]!, runtime, internal),
-          ] as const
-      );
+    const arms = Object.entries(shape.arms).map(
+      ([type, arm]) =>
+        [type, arm, compileReader(arm, runtime, internal, true)] as const
+    );
+    if (shape.many)
       return (value) => {
         const variants = slot(value);
         const values: unknown[] = [];
-        for (const [type, read] of arms)
-          for (const data of read(own(variants, type)))
+        for (const [type, , read] of arms)
+          for (const data of read(own(variants, type)) as unknown[])
             values.push({ type, data });
         return values;
       };
-    }
-    const arms = Object.keys(shape.arms).map((type) => {
-      const arm = shape.arms[type]!;
-      return [type, arm, compileReader(arm, runtime, internal, true)] as const;
-    });
     return (value) => {
       const variants = slot(value);
       for (const [type, arm, read] of arms) {
@@ -419,7 +408,7 @@ export function compileReader(
     const nested = shape.fields[field]!;
     readers.push(
       nested.kind === "scalar"
-        ? compileLeaf(nested, runtime, internal, carried)
+        ? compileScalar(nested, runtime, internal, carried)
         : compileReader(nested, runtime, internal, true)
     );
   }
@@ -519,10 +508,14 @@ function compileScalar(
   leaf: Leaf,
   runtime: DecodeRuntime,
   internal: boolean,
-  provider?: FieldReader,
-  list?: Reader
+  carried: boolean
 ): Reader {
-  const readValue = list ?? compileScalarValue(leaf, runtime, internal);
+  const provider = carried ? undefined : runtime.fieldReader?.(leaf.type);
+  const readValue = (leaf.list ? compileList : compileScalarValue)(
+    leaf,
+    runtime,
+    internal
+  );
   const nullable = leaf.nullable;
   const allowsJsonNull = leaf.type === "json" && leaf.list !== true;
   const slow: Reader = (raw) => {
@@ -562,17 +555,6 @@ function compileScalar(
     : (parts) => read(joinIntegerSum(parts, leaf.type));
 }
 
-function compileLeaf(
-  leaf: Leaf,
-  runtime: DecodeRuntime,
-  internal: boolean,
-  carried: boolean
-): Reader {
-  const provider = carried ? undefined : runtime.fieldReader?.(leaf.type);
-  const list = leaf.list ? compileList(leaf, runtime, internal) : undefined;
-  return compileScalar(leaf, runtime, internal, provider, list);
-}
-
 function compileScalarValue(
   leaf: Leaf,
   runtime: DecodeRuntime,
@@ -607,10 +589,7 @@ function compileScalarValue(
       return (value) => {
         if (leaf.dateTime && leaf.dateTime !== "text")
           return decodePhysicalDateTime(value, leaf.dateTime) ?? bad();
-        if (value instanceof Date)
-          return isDateTimeInstant(value.getTime())
-            ? new Date(value.getTime())
-            : bad();
+        if (value instanceof Date) return instantOf(value) ?? bad();
         const parsed =
           (typeof value === "string"
             ? decodeProviderTimestamp(value)
@@ -620,17 +599,15 @@ function compileScalarValue(
     case "date":
       if (leaf.period) return decodePeriod;
       return (value) => {
-        if (value instanceof Date) {
-          const epoch = value.getTime();
-          return isDateTimeInstant(epoch) && epoch % 864e5 === 0
-            ? new Date(epoch)
+        if (value instanceof Date)
+          return value.getTime() % 864e5 === 0
+            ? (instantOf(value) ?? bad())
             : bad();
-        }
-        const match = typeof value === "string" ? DATE_TEXT.exec(value) : null;
+        const match = matchText(DATE_TEXT, value);
         return (
           (match &&
             decodeProviderTimestamp(
-              `${match[1]}-${match[2]}-${match[3]}T00:00:00.000Z${match[4] ? " BC" : ""}`
+              `${match[1]}T00:00:00Z${match[2] ?? ""}`
             )) ||
           bad()
         );
@@ -674,7 +651,8 @@ function compileList(
   const readMember = compileScalar(
     { ...leaf, list: undefined, nullable: false },
     runtime,
-    internal
+    internal,
+    true
   );
   const { arrayText } = runtime.profile;
   return (value) => {
@@ -797,120 +775,98 @@ function decodeRecursiveCarrier(
     nodes.set(key, own(node, C.w));
   }
 
-  type Edge = readonly [child: string, depth?: number];
-  const edges = new Map<string, Edge[]>();
-  const facts = new Set<string>();
-  const maxDepth = shape.recurrence.depth;
+  const { relation, recurrence } = shape;
+  const maxDepth = recurrence.depth;
+  const cutoff = (depth: number) => !carriesRepeatedKey(maxDepth, depth);
+  /** Each parent's children, with the depths an edge is at: none without a bound. */
+  const edges = new Map<string, Map<string, Set<number | undefined>>>();
   for (const rawEdge of rawEdges) {
     const edge = doc(rawEdge, "edge");
     const parent = identity(own(edge, C.p));
     const child = identity(own(edge, C.c));
-    if (!nodes.has(child)) bad("edge endpoint");
-    const rawDepth = own(edge, C.d);
-    let depth: number | undefined;
-    if (maxDepth === false) {
-      if (rawDepth !== undefined) bad("depth");
-    } else {
-      if (
-        !Number.isSafeInteger(rawDepth) ||
-        (rawDepth as number) < 1 ||
-        (rawDepth as number) > maxDepth
-      )
-        bad("depth");
-      depth = rawDepth as number;
-    }
-    const fact = `${parent}\0${child}\0${depth ?? ""}`;
-    if (facts.has(fact)) bad("edge", "duplicate edge");
-    facts.add(fact);
-    const next: Edge = depth === undefined ? [child] : [child, depth];
-    const outgoing = edges.get(parent);
-    if (outgoing) outgoing.push(next);
-    else edges.set(parent, [next]);
-  }
-
-  const successors = new Map<string, readonly string[]>();
-  for (const [parent, entries] of edges) {
-    if (parent !== rootKey && !nodes.has(parent)) bad("edge endpoint");
-    const unique = [...new Set(entries.map((entry) => entry[0]))];
-    if (!shape.many && unique.length > 1) bad("singular relation");
-    successors.set(parent, unique);
-  }
-
-  const cutoff = (depth: number) => !carriesRepeatedKey(maxDepth, depth);
-  const consumed = new Set<Edge>();
-  const reached = new Set<string>();
-  const levels = new Set<string>();
-  const pending: (readonly [string, number])[] = [[rootKey, 0]];
-  for (const [parent, level] of pending) {
-    const children = new Set<string>();
-    for (const entry of edges.get(parent) ?? []) {
-      const [child, depth] = entry;
-      if (depth !== undefined && depth !== level + 1) continue;
-      consumed.add(entry);
-      reached.add(child);
-      children.add(child);
-      const at = depth === undefined ? child : `${depth} ${child}`;
-      if (levels.has(at)) continue;
-      levels.add(at);
-      pending.push([child, level + 1]);
-    }
+    if (!(nodes.has(child) && (parent === rootKey || nodes.has(parent))))
+      bad("edge endpoint");
+    const depth = own(edge, C.d) as number | undefined;
     if (
-      maxDepth !== false &&
-      !cutoff(level) &&
-      children.size !== (successors.get(parent)?.length ?? 0)
+      maxDepth === false
+        ? depth !== undefined
+        : !Number.isSafeInteger(depth) || depth! < 1 || depth! > maxDepth
     )
       bad("depth");
+    let children = edges.get(parent);
+    if (!children) edges.set(parent, (children = new Map()));
+    let depths = children.get(child);
+    if (!depths) children.set(child, (depths = new Set()));
+    if (depths.has(depth)) bad("edge", "duplicate edge");
+    depths.add(depth);
+    if (!shape.many && children.size > 1) bad("singular relation");
   }
-  if (maxDepth !== false && consumed.size !== facts.size) bad("depth");
-  if (reached.size !== nodes.size) bad("unreachable node");
 
-  const collapse = (rows: Input[]): unknown =>
-    shape.many ? rows : (rows[0] ?? null);
-  type Frame = [string, number, Input, readonly string[], Input[], number];
-  const active = new Set<string>([rootKey]);
-  const stack: Frame[] = [];
-  let occurrences = 0;
-  const budget = shape.recurrence.maxOccurrences ?? DEFAULT_MAX_OCCURRENCES;
-  const follow = (from: number, key: string): void => {
-    if (active.has(key)) {
-      if (shape.recurrence.cycles === "reject")
-        throw new InvalidRelationResult(
-          `Recursive '${shape.relation}' has a cycle.`,
-          shape.relation
-        );
-      if (shape.recurrence.cycles === "prevent") return;
-    }
-    if (++occurrences > budget)
-      throw new RecursiveOutputOverBudget(shape.relation, budget);
-    active.add(key);
-    const decoded = readRow(nodes.get(key));
-    if (decoded === null) bad("row");
-    const d = from + 1;
-    stack.push([
-      key,
-      d,
-      decoded as Input,
-      cutoff(d) ? [] : (successors.get(key) ?? []),
-      [],
-      0,
-    ]);
-  };
-  const rootRows: Input[] = [];
-  for (const child of successors.get(rootKey) ?? []) {
-    follow(0, child);
-    while (stack.length) {
-      const cur = stack.at(-1)!;
-      if (cur[5] < cur[3].length) {
-        follow(cur[1], cur[3][cur[5]++]!);
-        continue;
-      }
-      active.delete(cur[0]);
-      stack.pop();
-      if (!cutoff(cur[1])) cur[2][shape.relation] = collapse(cur[4]);
-      (stack.at(-1)?.[4] ?? rootRows).push(cur[2]);
+  const unreached = new Set(nodes.keys());
+  const met = new Set<string>();
+  const pending: (readonly [string, number])[] = [[rootKey, 0]];
+  let walked = 0;
+  for (const [parent, level] of pending) {
+    if (cutoff(level)) continue;
+    const depth = maxDepth === false ? undefined : level + 1;
+    for (const [child, depths] of edges.get(parent) ?? []) {
+      if (!depths.has(depth)) bad("depth");
+      walked++;
+      unreached.delete(child);
+      const place = depth === undefined ? child : `${depth} ${child}`;
+      if (met.has(place)) continue;
+      met.add(place);
+      pending.push([child, level + 1]);
     }
   }
-  return collapse(rootRows);
+  // A bounded walk meets a row once a level, so it follows each edge once.
+  if (maxDepth !== false && walked !== rawEdges.length) bad("depth");
+  if (unreached.size > 0) bad("unreachable node");
+
+  const budget = recurrence.maxOccurrences ?? DEFAULT_MAX_OCCURRENCES;
+  const active = new Set<string>();
+  /** The occurrences open above the one being read, the outer row's first. */
+  type Frame = [
+    key: string,
+    depth: number,
+    row: Input,
+    children: Iterator<string> | undefined,
+    rows: Input[],
+  ];
+  const stack: Frame[] = [];
+  const open = (key: string, depth: number, row: Input): void => {
+    active.add(key);
+    const children = cutoff(depth) ? undefined : edges.get(key)?.keys();
+    stack.push([key, depth, row, children, []]);
+  };
+  const outer: Input = {};
+  let occurrences = 0;
+  open(rootKey, 0, outer);
+  while (stack.length > 0) {
+    const [key, depth, row, children, rows] = stack.at(-1)!;
+    const child = children?.next().value;
+    if (child !== undefined) {
+      if (active.has(child)) {
+        if (recurrence.cycles === "reject")
+          throw new InvalidRelationResult(
+            `Recursive '${relation}' has a cycle.`,
+            relation
+          );
+        if (recurrence.cycles === "prevent") continue;
+      }
+      if (++occurrences > budget)
+        throw new RecursiveOutputOverBudget(relation, budget);
+      const decoded = readRow(nodes.get(child)) as Input | null;
+      if (decoded === null) bad("row");
+      open(child, depth + 1, decoded);
+      continue;
+    }
+    active.delete(key);
+    stack.pop();
+    if (!cutoff(depth)) row[relation] = shape.many ? rows : (rows[0] ?? null);
+    stack.at(-1)?.[4].push(row);
+  }
+  return outer[relation];
 }
 
 /** Assigns `key`, as an own member even where `Object.prototype` names it. */
@@ -936,18 +892,27 @@ function refuseInvalidDocument(
   refuseResult("row", "not a row");
 }
 
+const matchText = (spelling: RegExp, value: unknown): RegExpExecArray | null =>
+  typeof value === "string" ? spelling.exec(value) : null;
+
+/** A driver's own `Date` as a fresh one, or `undefined` outside the domain. */
+function instantOf(value: Date): Date | undefined {
+  const epoch = value.getTime();
+  return isDateTimeInstant(epoch) ? new Date(epoch) : undefined;
+}
+
 const INTEGER_TEXT = /^(?:0|-?[1-9]\d*)$/;
-const DATE_TEXT = /^(\d{4})-(\d{2})-(\d{2})(?: (BC))?$/;
+const DATE_TEXT = /^(\d{4}-\d{2}-\d{2})( BC)?$/;
 const PERIOD_TEXT = /^(\d{4,})(-\d{2}-\d{2}) (AD|BC)$/;
 const decodePeriod: Reader = (value) => {
-  const match = typeof value === "string" ? PERIOD_TEXT.exec(value) : null;
+  const match = matchText(PERIOD_TEXT, value);
   if (!match) refuseResult("date");
   if (match[3] === "AD") return match[1]! + match[2]!;
   const year = 1 - Number(match[1]);
   return `${year < 0 ? "-" : ""}${String(Math.abs(year)).padStart(4, "0")}${match[2]}`;
 };
 const TIME_TEXT =
-  /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:(Z)|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)?$/;
+  /^((\d{2}):(\d{2}):(\d{2}))(?:\.(\d{1,6}))?(?:Z|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)?$/;
 const TRAILING_FRACTION_ZEROS = /0+$/;
 const SECONDS_PER_DAY = 86_400;
 
@@ -1015,45 +980,25 @@ function sumParts(value: unknown, type: string): [unknown, unknown] {
 }
 
 function decodeTime(value: unknown): string {
-  const match = typeof value === "string" ? TIME_TEXT.exec(value) : null;
-  let hour = Number(match?.[1]);
-  let minute = Number(match?.[2]);
-  let second = Number(match?.[3]);
-  if (!(match && isDateTimeClock(hour, minute, second)))
-    refuseResult("time", "invalid time");
-  const fraction = match[4]?.replace(TRAILING_FRACTION_ZEROS, "");
+  const match = matchText(TIME_TEXT, value);
+  const local = match ? matchedSeconds(match, 2) : undefined;
+  if (!match || local === undefined) refuseResult("time", "invalid time");
+  const fraction = match[5]?.replace(TRAILING_FRACTION_ZEROS, "");
   if (fraction && fraction.length > 3)
     refuseResult("time", "precision exceeds ms");
-  let clock = `${match[1]}:${match[2]}:${match[3]}`;
-  if (match[6]) {
-    const offsetHour = Number(match[7]);
-    const offsetMinute = Number(match[8] ?? 0);
-    const offsetSecond = Number(match[9] ?? 0);
-    if (offsetHour > 23 || offsetMinute > 59 || offsetSecond > 59)
-      refuseResult("time", "invalid timezone");
-    const offset = offsetHour * 3600 + offsetMinute * 60 + offsetSecond;
-    if (offset > 0) {
-      const local = hour * 3600 + minute * 60 + second;
-      const utc =
-        (local + (match[6] === "-" ? offset : -offset) + SECONDS_PER_DAY) %
-        SECONDS_PER_DAY;
-      hour = Math.floor(utc / 3600);
-      minute = Math.floor((utc % 3600) / 60);
-      second = utc % 60;
-      clock = [hour, minute, second]
-        .map((part) => String(part).padStart(2, "0"))
-        .join(":");
-    }
+  const offset =
+    matchedOffset(match, 6) ?? refuseResult("time", "invalid timezone");
+  let clock = match[1]!;
+  if (offset !== 0) {
+    const utc = (local - offset + SECONDS_PER_DAY) % SECONDS_PER_DAY;
+    clock = [utc / 3600, (utc / 60) % 60, utc % 60]
+      .map((part) => String(Math.floor(part)).padStart(2, "0"))
+      .join(":");
   }
   return fraction ? `${clock}.${fraction}` : clock;
 }
 
 function decodeBlob(value: unknown): Uint8Array {
-  if (isUint8Array(value)) {
-    const out = new Uint8Array(value.byteLength);
-    out.set(value);
-    return out;
-  }
   return normalizeBinaryValue(value).bytes ?? refuseResult("blob");
 }
 

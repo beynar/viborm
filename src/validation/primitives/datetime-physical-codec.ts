@@ -16,7 +16,11 @@
  */
 
 import { isBigInt, isNumber } from "../value-guards";
-import { civilDateTimeToDate, isDateTimeInstant } from "./datetime-values";
+import {
+  civilDateTimeToDate,
+  isDateTimeInstant,
+  matchedSeconds,
+} from "./datetime-values";
 
 /**
  * The three physical spellings a datetime column can hold.
@@ -45,28 +49,6 @@ const UNIX_EPOCH_JULIAN_DAY = 2_440_587.5;
 /** PostgreSQL uses historical years: the admitted ISO year 0000 is 1 BC. */
 export function encodePostgresTemporal(iso: string): string {
   return iso.startsWith("0000-") ? `0001${iso.slice(4)} BC` : iso;
-}
-
-/**
- * The number a provider returned for a numeric datetime column, or `undefined`
- * when it returned something else.
- *
- * `bigint` is admitted because the SQLite family reads INTEGER columns in a
- * BigInt mode so values past 2^53 survive — an epoch-millisecond column is read
- * through that same mode. Every public DateTime instant is a safe integer, so a
- * bigint that does not survive the round trip is already outside the domain and
- * is refused here rather than rounded into it.
- */
-function physicalNumber(value: unknown): number | undefined {
-  if (isNumber(value)) return Number.isFinite(value) ? value : undefined;
-  if (isBigInt(value)) {
-    // `Number(bigint)` is exact for every magnitude below 2^53, so the safe
-    // test alone decides survival — an unsafe result is already outside the
-    // public DateTime domain and there is no second case to check.
-    const asNumber = Number(value);
-    return Number.isSafeInteger(asNumber) ? asNumber : undefined;
-  }
-  return undefined;
 }
 
 /**
@@ -99,13 +81,18 @@ export function encodePhysicalDateTime(
  * millisecond — the same precision the logical value has — and then held to the
  * public four-digit instant range, so a day number outside the DateTime domain
  * is a malformed row rather than an extended-year `Date`.
+ *
+ * `bigint` is admitted because the SQLite family reads INTEGER columns in a
+ * BigInt mode so values past 2^53 survive, and an epoch-millisecond column is
+ * read through that same mode. One that a double would round is far outside
+ * the instant range, and refused there.
  */
 export function decodePhysicalDateTime(
   value: unknown,
   form: DateTimeNumericForm
 ): Date | undefined {
-  const physical = physicalNumber(value);
-  if (physical === undefined) return undefined;
+  const physical = isBigInt(value) ? Number(value) : value;
+  if (!isNumber(physical)) return undefined;
   const epochMilliseconds =
     form === "epochMillis"
       ? physical
@@ -125,9 +112,35 @@ const GERMAN_TIMESTAMP_TEXT = new RegExp(
   `^(\\d{2})\\.(\\d{2})\\.${YEAR_OPT} ${HMS_OPT}${TZ_OPT}`
 );
 const POSTGRES_STYLE_TIMESTAMP_TEXT = new RegExp(
-  `^(?:[A-Z][a-z]{2} )?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\\d{2}) ${HMS_OPT} ${YEAR_OPT}${TZ_OPT}`
+  `^(?:[A-Z][a-z]{2} )?([A-Z][a-z]{2}) (\\d{2}) ${HMS_OPT} ${YEAR_OPT}${TZ_OPT}`
 );
-const MONTHS_INDEX = "JanFebMarAprMayJunJulAugSepOctNovDec";
+const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+/**
+ * Every spelling a server writes, and where its match holds the year, month,
+ * day, clock and zone; the last two are each the first group of several.
+ */
+const TIMESTAMP_SPELLINGS: readonly (readonly [
+  RegExp,
+  ...groups: [number, number, number, number, number],
+])[] = [
+  [TIMESTAMP_TEXT, 1, 2, 3, 4, 8],
+  [GERMAN_TIMESTAMP_TEXT, 3, 2, 1, 4, 8],
+  [POSTGRES_STYLE_TIMESTAMP_TEXT, 7, 1, 2, 3, 8],
+];
+
+/**
+ * The seconds a zone is ahead of UTC, its sign the group `zone` of `match` and
+ * its hours, minutes and seconds the next ones: none where it states none, and
+ * `undefined` for a part no clock has.
+ */
+export function matchedOffset(
+  match: RegExpExecArray,
+  zone: number
+): number | undefined {
+  const ahead = matchedSeconds(match, zone + 1);
+  return ahead && match[zone] === "-" ? -ahead : ahead;
+}
 
 /** Two ASCII decimal digits at `[at, at + 2)`, or -1 when out of range or non-digit. */
 function twoDigitsAt(value: string, at: number): number {
@@ -146,7 +159,6 @@ function twoDigitsAt(value: string, at: number): number {
  */
 function decodeFastTimestamp(value: string): Date | undefined | false {
   const len = value.length;
-  if (len < 19) return false;
   const sep = value.charCodeAt(10);
   if (
     value.charCodeAt(4) !== 45 || // -
@@ -158,72 +170,44 @@ function decodeFastTimestamp(value: string): Date | undefined | false {
     return false;
   const yHi = twoDigitsAt(value, 0);
   const yLo = twoDigitsAt(value, 2);
-  const year = yHi < 0 || yLo < 0 ? -1 : yHi * 100 + yLo;
+  // What is no number is no year; every other part's -1 is outside its range,
+  // as is that of a text which ends before it.
+  const year = yHi < 0 || yLo < 0 ? Number.NaN : yHi * 100 + yLo;
   const month = twoDigitsAt(value, 5);
   const day = twoDigitsAt(value, 8);
   const hour = twoDigitsAt(value, 11);
   const minute = twoDigitsAt(value, 14);
   const second = twoDigitsAt(value, 17);
-  if (year < 0 || month < 0 || day < 0 || hour < 0 || minute < 0 || second < 0)
-    return false;
   let pos = 19;
   let millisecond = 0;
   if (pos < len && value.charCodeAt(pos) === 46 /* . */) {
     pos += 1;
-    let frac = 0;
+    const start = pos;
+    let unit = 100;
     while (pos < len) {
       const digit = value.charCodeAt(pos) - 48;
       if (digit < 0 || digit > 9) break;
-      if (frac === 0) millisecond += digit * 100;
-      else if (frac === 1) millisecond += digit * 10;
-      else if (frac === 2) millisecond += digit;
-      frac += 1;
+      millisecond += digit * unit;
+      unit = Math.floor(unit / 10);
       pos += 1;
     }
-    if (frac === 0 || frac > 6) return false;
+    if (pos === start || pos > start + 6) return false;
   }
   let offsetMs = 0;
   if (pos < len) {
     const tz = value.charCodeAt(pos);
-    if (tz === 90 /* Z */) {
-      if (pos + 1 !== len) return false;
-    } else if (
-      tz === 43 /* + */ &&
-      pos + 3 === len &&
-      value.charCodeAt(pos + 1) === 48 &&
-      value.charCodeAt(pos + 2) === 48
-    ) {
-      // Common PostgreSQL UTC timestamptz suffix "+00".
-    } else if (tz === 43 /* + */ || tz === 45 /* - */) {
-      pos += 1;
-      if (pos + 2 > len) return false;
-      const offsetHour = twoDigitsAt(value, pos);
-      if (offsetHour < 0 || offsetHour > 23) return false;
-      pos += 2;
-      let offsetMinute = 0;
-      let offsetSecond = 0;
-      if (pos < len && value.charCodeAt(pos) !== 32) {
-        if (value.charCodeAt(pos) === 58 /* : */) pos += 1;
-        if (pos + 2 > len) return false;
-        offsetMinute = twoDigitsAt(value, pos);
-        if (offsetMinute < 0 || offsetMinute > 59) return false;
+    if (tz === 43 /* + */ || tz === 45 /* - */) {
+      // Hours, then minutes, then seconds, each with or without its colon.
+      for (let unit = 3600; unit >= 1 && pos + 1 < len; unit /= 60) {
+        if (unit === 3600 || value.charCodeAt(pos) === 58 /* : */) pos += 1;
+        const part = twoDigitsAt(value, pos);
+        if (part < 0 || part > (unit === 3600 ? 23 : 59)) return false;
+        offsetMs += part * unit * 1000;
         pos += 2;
-        if (pos < len && value.charCodeAt(pos) !== 32) {
-          if (value.charCodeAt(pos) === 58 /* : */) pos += 1;
-          if (pos + 2 > len) return false;
-          offsetSecond = twoDigitsAt(value, pos);
-          if (offsetSecond < 0 || offsetSecond > 59) return false;
-          pos += 2;
-        }
       }
-      if (pos !== len) return false;
-      offsetMs =
-        (tz === 45 ? -1 : 1) *
-        (offsetHour * 3600 + offsetMinute * 60 + offsetSecond) *
-        1000;
-    } else {
-      return false;
-    }
+      if (tz === 45) offsetMs = -offsetMs;
+    } else if (tz === 90 /* Z */) pos += 1;
+    if (pos !== len) return false;
   }
   return civilDateTimeToDate(
     year,
@@ -237,70 +221,25 @@ function decodeFastTimestamp(value: string): Date | undefined | false {
   );
 }
 
-function buildMatchedTimestamp(
-  match: RegExpExecArray,
-  year: number,
-  month: number,
-  day: number,
-  hmsAt: number,
-  tzAt: number
-): Date | undefined {
-  const n = (i: number) => Number(match[i] ?? 0);
-  const offsetHour = n(tzAt + 1);
-  const offsetMinute = n(tzAt + 2);
-  const offsetSecond = n(tzAt + 3);
-  if (offsetHour > 23 || offsetMinute > 59 || offsetSecond > 59)
-    return undefined;
-  const millisecond = Number(
-    (match[hmsAt + 3] ?? "").padEnd(3, "0").slice(0, 3)
-  );
-  const offset = (offsetHour * 3600 + offsetMinute * 60 + offsetSecond) * 1000;
-  return civilDateTimeToDate(
-    match[tzAt + 4] ? 1 - year : year,
-    month,
-    day,
-    n(hmsAt),
-    n(hmsAt + 1),
-    n(hmsAt + 2),
-    millisecond,
-    match[tzAt] === "-" ? -offset : offset
-  );
-}
-
 /** The provider timestamp grammar; the domain rules are the codec's. */
 export function decodeProviderTimestamp(value: string): Date | undefined {
   const fast = decodeFastTimestamp(value);
   if (fast !== false) return fast;
-  const iso = TIMESTAMP_TEXT.exec(value);
-  if (iso)
-    return buildMatchedTimestamp(
-      iso,
-      Number(iso[1]),
-      Number(iso[2]),
-      Number(iso[3]),
-      4,
-      8
-    );
-  const german = GERMAN_TIMESTAMP_TEXT.exec(value);
-  if (german)
-    return buildMatchedTimestamp(
-      german,
-      Number(german[3]),
-      Number(german[2]),
-      Number(german[1]),
-      4,
-      8
-    );
-  const pg = POSTGRES_STYLE_TIMESTAMP_TEXT.exec(value);
-  if (pg) {
-    const pos = MONTHS_INDEX.indexOf(pg[1]!);
-    return buildMatchedTimestamp(
-      pg,
-      Number(pg[7]),
-      pos / 3 + 1,
-      Number(pg[2]),
-      3,
-      8
+  for (const [spelling, year, month, day, clock, zone] of TIMESTAMP_SPELLINGS) {
+    const match = spelling.exec(value);
+    if (!match) continue;
+    const part = (group: number) => Number(match[group] ?? 0);
+    const offset = matchedOffset(match, zone);
+    if (offset === undefined) return undefined;
+    return civilDateTimeToDate(
+      match[zone + 4] ? 1 - part(year) : part(year),
+      part(month) || MONTHS.indexOf(match[month]!) / 3 + 1,
+      part(day),
+      part(clock),
+      part(clock + 1),
+      part(clock + 2),
+      Number((match[clock + 3] ?? "").padEnd(3, "0").slice(0, 3)),
+      offset * 1000
     );
   }
   return undefined;

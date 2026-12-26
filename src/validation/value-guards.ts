@@ -57,11 +57,6 @@ export function isUint8Array(value: unknown): value is Uint8Array {
   );
 }
 
-const arrayBufferByteLength = /*#__PURE__*/ Object.getOwnPropertyDescriptor(
-  ArrayBuffer.prototype,
-  "byteLength"
-)!;
-
 /**
  * Identifies an ArrayBuffer — including one from another realm — by its
  * `[[ArrayBufferData]]` internal slot.
@@ -78,7 +73,7 @@ export function isArrayBuffer(value: unknown): value is ArrayBuffer {
     ) {
       return false;
     }
-    arrayBufferByteLength.get!.call(value);
+    Reflect.get(ArrayBuffer.prototype, "byteLength", value);
     return true;
   } catch {
     return false;
@@ -100,14 +95,9 @@ export function isPlainRecord(
 
 /** Whether `value`'s prototype is null or any realm's `Object.prototype`. */
 export function isPlainPrototype(value: object): boolean {
-  let prototype: object | null;
   try {
-    prototype = Object.getPrototypeOf(value);
-  } catch {
-    return false;
-  }
-  if (prototype === null || prototype === Object.prototype) return true;
-  try {
+    const prototype: object | null = Object.getPrototypeOf(value);
+    if (prototype === null || prototype === Object.prototype) return true;
     if (Object.getPrototypeOf(prototype) !== null) return false;
     // Distinguish a foreign realm's Object.prototype from Object.create(Object.create(null)).
     if (Object.keys(prototype).length > 0) return false;

@@ -257,3 +257,11 @@ await rejects(
     return true;
   }
 );
+await rejects(
+  run(async () => [{ rows: [{ sum: "bad" }] }], total, { ids: [1] }),
+  (error) => {
+    strictEqual(error.code, "INVALID_RESULT");
+    deepStrictEqual(error.meta, { scalarType: "bigint", reason: "invalid" });
+    return true;
+  }
+);

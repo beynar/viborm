@@ -660,7 +660,7 @@
     {
       "name": "program runner, all sends (viborm/program/run)",
       "path": "node_modules/.cache/viborm-size/program-run-all.mjs",
-      "limit": "16 kB",
+      "limit": "15 kB",
       "gzip": true,
       "message": "The whole entry viborm/program/run: the runner, its errors and the send helpers of its five clients, which an application that names one of them does not carry together."
     },

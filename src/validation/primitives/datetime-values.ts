@@ -20,15 +20,13 @@ export function isDateTimeInstant(epochMilliseconds: number): boolean {
   );
 }
 
-/** Whether three numeric components name one real proleptic-Gregorian date. */
-export function isGregorianCalendarDate(
+/** Whether three numbers read from digits name one real proleptic-Gregorian date. */
+function isGregorianCalendarDate(
   year: number,
   month: number,
   day: number
 ): boolean {
-  const hasIntegerComponents =
-    Number.isInteger(year) && Number.isInteger(month) && Number.isInteger(day);
-  if (!hasIntegerComponents || month < 1 || month > 12 || day < 1) {
+  if (month < 1 || month > 12 || day < 1) {
     return false;
   }
   if (day <= 28) {
@@ -43,16 +41,13 @@ export function isGregorianCalendarDate(
   return day <= daysInMonth;
 }
 
-/** Whether three numeric components name one clock time without leap seconds. */
-export function isDateTimeClock(
+/** Whether three numbers read from digits name one clock time without leap seconds. */
+function isDateTimeClock(
   hour: number,
   minute: number,
   second: number
 ): boolean {
   return (
-    Number.isInteger(hour) &&
-    Number.isInteger(minute) &&
-    Number.isInteger(second) &&
     hour >= 0 &&
     hour <= 23 &&
     minute >= 0 &&
@@ -60,6 +55,32 @@ export function isDateTimeClock(
     second >= 0 &&
     second <= 59
   );
+}
+
+/** Whether the first groups of `match`, a year, month and day, name one date. */
+export function matchesCalendarDate(match: RegExpExecArray): boolean {
+  return isGregorianCalendarDate(
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3])
+  );
+}
+
+/**
+ * The seconds into a day of the hour, minute and second at the group `at` of
+ * `match`, one that is not stated being zero, or `undefined` where they name no
+ * clock time. A zone's offset is stated as one.
+ */
+export function matchedSeconds(
+  match: RegExpExecArray,
+  at: number
+): number | undefined {
+  const hour = Number(match[at] ?? 0);
+  const minute = Number(match[at + 1] ?? 0);
+  const second = Number(match[at + 2] ?? 0);
+  return isDateTimeClock(hour, minute, second)
+    ? hour * 3600 + minute * 60 + second
+    : undefined;
 }
 
 /**

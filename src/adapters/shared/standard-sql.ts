@@ -38,7 +38,7 @@ type NumericSetOperations = Pick<
   "assign" | "increment" | "decrement"
 >;
 
-export { bytesToHex } from "./array-literal";
+export { bytesToHex } from "@validation/primitives/binary-shapes";
 export { stringifyJson } from "./wire-encode";
 
 type MutationCommands = Pick<

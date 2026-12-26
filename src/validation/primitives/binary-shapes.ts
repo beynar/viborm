@@ -32,13 +32,26 @@ export type BinaryShape =
   | { readonly bytes: Uint8Array; readonly unsupported?: undefined }
   | { readonly bytes?: undefined; readonly unsupported: string };
 
-function hexBytes(hex: string): BinaryShape {
-  if (!HEX_BYTES.test(hex)) return { unsupported: "hex string" };
-  const out = new Uint8Array(hex.length / 2);
-  for (let index = 0; index < out.length; index++) {
-    out[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+/** Two lowercase hex digits a byte. */
+export function bytesToHex(bytes: Uint8Array): string {
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
+
+/** The bytes of `hex`, which holds two hex digits for each and nothing else. */
+export function hexToBytes(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let index = 0; index < bytes.length; index++) {
+    bytes[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
   }
-  return { bytes: out };
+  return bytes;
+}
+
+function hexShape(hex: string): BinaryShape {
+  return HEX_BYTES.test(hex)
+    ? { bytes: hexToBytes(hex) }
+    : { unsupported: "hex string" };
 }
 
 function base64Bytes(base64: string): BinaryShape {
@@ -51,15 +64,14 @@ export function normalizeBinaryValue(value: unknown): BinaryShape {
   if (value instanceof ArrayBuffer) {
     return { bytes: new Uint8Array(value.slice(0)) };
   }
-  if (value instanceof Uint8Array) {
-    const out = new Uint8Array(value.byteLength);
-    out.set(value);
-    return { bytes: out };
-  }
   if (ArrayBuffer.isView(value)) {
-    const out = new Uint8Array(value.byteLength);
-    out.set(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-    return { bytes: out };
+    const bytes = new Uint8Array(value.byteLength);
+    bytes.set(
+      value instanceof Uint8Array
+        ? value
+        : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+    );
+    return { bytes };
   }
   if (Array.isArray(value)) {
     for (const byte of value) {
@@ -70,12 +82,12 @@ export function normalizeBinaryValue(value: unknown): BinaryShape {
     return { bytes: Uint8Array.from(value) };
   }
   if (typeof value === "string") {
-    if (value.startsWith("\\x")) return hexBytes(value.slice(2));
+    if (value.startsWith("\\x")) return hexShape(value.slice(2));
     if (value.startsWith("base64:type")) {
       const match = BASE64_PROVIDER.exec(value);
       return match ? base64Bytes(match[1]!) : { unsupported: "base64 string" };
     }
-    return hexBytes(value);
+    return hexShape(value);
   }
   return { unsupported: typeof value };
 }

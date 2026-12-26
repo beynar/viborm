@@ -6,9 +6,9 @@
 import type { ValidationResult } from "../types";
 import { isDate, isString } from "../value-guards";
 import {
-  isDateTimeClock,
   isDateTimeInstant,
-  isGregorianCalendarDate,
+  matchedSeconds,
+  matchesCalendarDate,
 } from "./datetime-values";
 import { frozenFail, ok } from "./result";
 
@@ -20,7 +20,7 @@ const ISO_TIMESTAMP_REGEX =
 const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 // ISO time regex: 10:30:00 or 10:30:00.000
-const ISO_TIME_REGEX = /^\d{2}:\d{2}:\d{2}(\.\d{1,3})?$/;
+const ISO_TIME_REGEX = /^(\d{2}):(\d{2}):(\d{2})(\.\d{1,3})?$/;
 
 const getDateTime = (value: Date) => Date.prototype.getTime.call(value);
 const toDateIso = (value: Date) => Date.prototype.toISOString.call(value);
@@ -53,17 +53,11 @@ export function validateIsoTimestamp(value: unknown): ValidationResult<string> {
   if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
   const match = ISO_TIMESTAMP_REGEX.exec(value);
   if (!match) return INVALID_TIMESTAMP_FORMAT;
-  const hasValidCalendarAndClock =
-    isGregorianCalendarDate(
-      Number(match[1]),
-      Number(match[2]),
-      Number(match[3])
-    ) && isDateTimeClock(Number(match[4]), Number(match[5]), Number(match[6]));
-  if (
-    !hasValidCalendarAndClock ||
-    Number(match[7] ?? 0) > 23 ||
-    Number(match[8] ?? 0) > 59
-  ) {
+  const isInstant =
+    matchesCalendarDate(match) &&
+    matchedSeconds(match, 4) !== undefined &&
+    matchedSeconds(match, 7) !== undefined;
+  if (!isInstant) {
     return INVALID_TIMESTAMP_DATE;
   }
   if (
@@ -101,16 +95,7 @@ export function validateIsoDate(value: unknown): ValidationResult<string> {
   if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
   const match = ISO_DATE_REGEX.exec(value);
   if (!match) return INVALID_DATE_FORMAT;
-  if (
-    !isGregorianCalendarDate(
-      Number(match[1]),
-      Number(match[2]),
-      Number(match[3])
-    )
-  ) {
-    return INVALID_DATE;
-  }
-  return ok(value);
+  return matchesCalendarDate(match) ? ok(value) : INVALID_DATE;
 }
 
 // Pre-computed errors
@@ -123,21 +108,12 @@ export function validateIsoTime(value: unknown): ValidationResult<string> {
   if (isDate(value)) {
     return Number.isNaN(getDateTime(value))
       ? INVALID_TIME
-      : ok(toDateIso(value).split("T")[1]!.slice(0, -1));
+      : ok(toDateIso(value).slice(-13, -1));
   }
 
   if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
-  if (!ISO_TIME_REGEX.test(value)) return INVALID_TIME_FORMAT;
-
-  const parts = value.split(":");
-  if (
-    !isDateTimeClock(
-      Number(parts[0]),
-      Number(parts[1]),
-      Math.trunc(Number(parts[2]))
-    )
-  ) {
-    return INVALID_TIME;
-  }
-  return ok(value.padEnd(12, value.includes(".") ? "0" : ".000"));
+  const match = ISO_TIME_REGEX.exec(value);
+  if (!match) return INVALID_TIME_FORMAT;
+  if (matchedSeconds(match, 1) === undefined) return INVALID_TIME;
+  return ok(value.padEnd(12, match[4] ? "0" : ".000"));
 }

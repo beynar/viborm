@@ -1,5 +1,4 @@
-export const bytesToHex = (value: Uint8Array): string =>
-  Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+import { bytesToHex } from "@validation/primitives/binary-shapes";
 
 const ARRAY_LITERAL_ESCAPES = /(["\\])/g;
 
@@ -29,35 +28,28 @@ export function readArrayLiteralText(
   const values: (string | null)[] = [];
   const end = text.length - 1;
   let cursor = 1;
-  while (cursor < end) {
-    let value = "";
+  for (;;) {
     const quoted = text[cursor] === '"';
     if (quoted) cursor++;
-    let closed = !quoted;
-    let escaped = false;
-    while (cursor < end) {
-      const character = text[cursor++];
+    const closing = quoted ? '"' : ",";
+    let spelled = quoted;
+    let value = "";
+    for (; cursor < end && text[cursor] !== closing; cursor++) {
+      let character = text[cursor]!;
       if (character === "\\") {
-        if (cursor >= end) return;
-        escaped = true;
-        value += text.charAt(cursor++);
-      } else if (quoted && character === '"') {
-        closed = true;
-        break;
-      } else if (!quoted && character === ",") {
-        cursor--;
-        break;
+        if (++cursor === end) return;
+        spelled = true;
+        character = text[cursor]!;
       } else if (
         !quoted &&
         (character === "{" || character === "}" || character === '"')
       )
         return;
-      else value += character;
+      value += character;
     }
-    if (!closed) return;
-    values.push(
-      !(quoted || escaped) && value.toUpperCase() === "NULL" ? null : value
-    );
+    // Past the closing quote, which the text's own end is not.
+    if (quoted && cursor++ === end) return;
+    values.push(!spelled && value.toUpperCase() === "NULL" ? null : value);
     if (cursor === end) return values;
     if (text[cursor++] !== "," || cursor === end) return;
   }

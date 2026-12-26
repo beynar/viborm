@@ -24,9 +24,15 @@ interface Session {
   query(query: SendQuery): Promise<SendResult>;
   /** `BEGIN`, `COMMIT` or `ROLLBACK`. */
   control(verb: string): Promise<unknown>;
-  /** Gives the connection back; `unusable` says a transaction may still be open on it. */
-  close(unusable: boolean): void;
 }
+
+/** Sends a batch of one by `one`: it needs no transaction around it. */
+const oneOrAll = async <T, R>(
+  batch: readonly T[],
+  one: (only: T) => R | Promise<R>,
+  all: () => readonly R[] | Promise<readonly R[]>
+): Promise<readonly R[]> =>
+  batch.length === 1 ? [await one(batch[0]!)] : all();
 
 /** Runs `batch` one after the other. */
 export async function inOrder(
@@ -38,28 +44,34 @@ export async function inOrder(
   return results;
 }
 
+/**
+ * `close` gives the connection back; `unusable` says a transaction may still be
+ * open on it.
+ */
 async function sendOver(
-  session: Session,
-  batch: readonly SendQuery[]
-): Promise<SendResult[]> {
+  { query, control }: Session,
+  batch: readonly SendQuery[],
+  close?: (unusable: boolean) => void
+): Promise<readonly SendResult[]> {
   let unusable = false;
   try {
-    if (batch.length === 1) return [await session.query(batch[0]!)];
-    try {
-      await session.control("BEGIN");
-      const results = await inOrder(batch, session.query);
-      await session.control("COMMIT");
-      return results;
-    } catch (error) {
-      // The first failure is the caller's; one of the rollback's only
-      // condemns the connection.
-      await session.control("ROLLBACK").catch(() => {
-        unusable = true;
-      });
-      throw error;
-    }
+    return await oneOrAll(batch, query, async () => {
+      try {
+        await control("BEGIN");
+        const results = await inOrder(batch, query);
+        await control("COMMIT");
+        return results;
+      } catch (error) {
+        // The first failure is the caller's; one of the rollback's only
+        // condemns the connection.
+        await control("ROLLBACK").catch(() => {
+          unusable = true;
+        });
+        throw error;
+      }
+    });
   } finally {
-    session.close(unusable);
+    close?.(unusable);
   }
 }
 
@@ -82,10 +94,11 @@ export function d1Send(db: D1Client): Send {
     const statements = batch.map(({ sql, params }) =>
       db.prepare(sql).bind(...params)
     );
-    const results =
-      statements.length === 1
-        ? [await statements[0]!.all()]
-        : await db.batch(statements);
+    const results = await oneOrAll(
+      statements,
+      (statement) => statement.all(),
+      () => db.batch(statements)
+    );
     return results.map(({ results: rows, meta }) => ({
       rows: (rows ?? []) as Rows,
       rowCount: meta?.changes,
@@ -97,6 +110,10 @@ interface PgResult {
   readonly rows: Rows;
   readonly rowCount: number | null;
 }
+const pgResult = ({ rows, rowCount }: PgResult): SendResult => ({
+  rows,
+  rowCount: rowCount ?? undefined,
+});
 /** A connected `pg.Client`. */
 export interface PgConnection extends PgTypes {
   query(
@@ -135,32 +152,21 @@ export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
     // The query it was running rejects by itself.
     const heard = () => undefined;
     connection.on("error", heard);
-    return sendOver(
-      pgSession(connection, (unusable) => {
-        connection.off("error", heard);
-        connection.release(unusable);
-      }),
-      batch
-    );
+    return sendOver(pgSession(connection), batch, (unusable) => {
+      connection.off("error", heard);
+      connection.release(unusable);
+    });
   };
 }
 
-function pgSession(
-  connection: PgConnection,
-  close: Session["close"] = () => undefined
-): Session {
+function pgSession(connection: PgConnection): Session {
   const types = pgTextTemporals(connection);
   return {
-    query: async ({ sql, params }) => {
-      const { rows, rowCount } = await connection.query({
-        text: sql,
-        values: [...params],
-        types,
-      });
-      return { rows, rowCount: rowCount ?? undefined };
-    },
+    query: async ({ sql, params }) =>
+      pgResult(
+        await connection.query({ text: sql, values: [...params], types })
+      ),
     control: (verb) => connection.query(verb),
-    close,
   };
 }
 
@@ -174,12 +180,13 @@ function pgliteSend(client: PGliteClient): Send {
     });
     return { rows: rows as Rows, rowCount: affectedRows };
   };
-  return async (batch) => {
-    if (batch.length === 1) return [await query(client, batch[0]!)];
-    return client.transaction((tx) =>
-      inOrder(batch, (each) => query(tx, each))
+  return (batch) =>
+    oneOrAll(
+      batch,
+      (only) => query(client, only),
+      () =>
+        client.transaction((tx) => inOrder(batch, (each) => query(tx, each)))
     );
-  };
 }
 
 interface NeonOptions {
@@ -208,14 +215,12 @@ export function neonHttpSend(sql: NeonClient, types: PgTypes): Send {
     const queries = batch.map((query) =>
       sql.query(query.sql, [...query.params], options)
     );
-    const results: PgResult[] =
-      queries.length === 1
-        ? [await queries[0]]
-        : await sql.transaction(queries);
-    return results.map(({ rows, rowCount }) => ({
-      rows,
-      rowCount: rowCount ?? undefined,
-    }));
+    const results = await oneOrAll<unknown, PgResult>(
+      queries,
+      (only) => only as Promise<PgResult>,
+      () => sql.transaction(queries)
+    );
+    return results.map(pgResult);
   };
 }
 
@@ -242,10 +247,10 @@ export function sqliteSend(db: SQLiteClient): Send {
   };
   // It takes the write lock at once: a transaction that read first is refused
   // it, without waiting, where another connection has written since.
-  return async (batch) =>
-    batch.length === 1
-      ? [query(batch[0]!)]
-      : db.transaction(() => batch.map(query)).immediate();
+  return (batch) =>
+    oneOrAll(batch, query, () =>
+      db.transaction(() => batch.map(query)).immediate()
+    );
 }
 
 /** A `mysql2/promise` connection. */
@@ -272,19 +277,13 @@ export function mysqlSend(client: MySQLPool | MySQLConnection): Send {
     return (batch) => sendOver(mysqlSession(client), batch);
   return async (batch) => {
     const connection = await client.getConnection();
-    return sendOver(
-      mysqlSession(connection, (unusable) =>
-        unusable ? connection.destroy() : connection.release()
-      ),
-      batch
+    return sendOver(mysqlSession(connection), batch, (unusable) =>
+      unusable ? connection.destroy() : connection.release()
     );
   };
 }
 
-function mysqlSession(
-  connection: MySQLConnection,
-  close: Session["close"] = () => undefined
-): Session {
+function mysqlSession(connection: MySQLConnection): Session {
   return {
     query: async ({ sql, params }) => {
       const [answered] = await connection.query({
@@ -301,6 +300,5 @@ function mysqlSession(
       return { rows: [], rowCount: affectedRows };
     },
     control: (verb) => connection.query(verb),
-    close,
   };
 }

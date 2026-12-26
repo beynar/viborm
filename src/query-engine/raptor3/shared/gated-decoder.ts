@@ -34,51 +34,43 @@ export function gatedDocument(
   ]: Parameters<GatedDocumentCompiler>
 ): Reader {
   const gates = shape.gates!;
-  const gated = fields.map((field) => shape.gated![field]);
-  const gateIndex = gated.map((member) =>
-    member === undefined ? -1 : gates.indexOf(member.gate)
-  );
-  const positions = columns && [
-    ...fields.map((field) => columns.lastIndexOf(field)),
-    ...gates.map((gate) => columns.lastIndexOf(gate)),
-  ];
-  const cell = (source: unknown, index: number, key: string): unknown => {
-    // A document carried as an array holds its members then its gates, each
-    // read as its OWN cell: a hole takes nothing from a prototype.
-    if (members)
-      return Object.hasOwn(source as unknown[], index)
-        ? (source as unknown[])[index]
-        : undefined;
-    // Without columns a source row is a record, with them an array of cells.
-    if (positions === undefined) return own(source as Input, key);
-    // A column the statement does not carry is at -1, where no row has a cell.
-    return (source as unknown[])[positions[index]!];
-  };
+  const gated = fields.map((field) => {
+    const member = shape.gated![field];
+    return member && { ...member, at: gates.indexOf(member.gate) };
+  });
+  // Where a row holds each member, then each gate: by name in a record, by
+  // position in an array, at -1 where the statement carries no such column.
+  const keys = [...fields, ...gates].map((name, index) => {
+    if (columns) return columns.lastIndexOf(name);
+    return members ? index : name;
+  });
+  // A driver's own array has no hole; a document's takes nothing from a prototype.
+  const cell = columns
+    ? (row: object, index: number) => (row as Input)[keys[index]!]
+    : (row: object, index: number) => own(row, keys[index]!);
   return (value) => {
-    let source: unknown = value;
     // A positional row is an array: its driver asserted it. Only the count
     // carrier is never null, and it carries no gate.
-    if (!positions) {
-      source = members
-        ? providerMembers(value, fields.length + gates.length)
+    const row = columns
+      ? (value as readonly unknown[])
+      : members
+        ? providerMembers(value, keys.length)
         : providerDocument(providerJson(value));
-      if (source === null) return null;
-      if (source === undefined)
-        refuseResult("row", "a requested document is not a provider row");
-    }
-    const held = gates.map((gate, index) =>
-      readGate(cell(source, fields.length + index, gate))
+    if (row === null) return null;
+    if (row === undefined)
+      refuseResult("row", "a requested document is not a provider row");
+    const held = gates.map((_, index) =>
+      readGate(cell(row, fields.length + index))
     );
     const document: Input = {};
     for (let index = 0; index < fields.length; index++) {
       const field = fields[index]!;
-      const gate = gateIndex[index]!;
-      if (gate >= 0 && held[gate] !== true) {
-        const refused = gated[index]!.refused;
-        if (refused !== undefined) refuse(refused);
+      const member = gated[index];
+      if (member && held[member.at] !== true) {
+        if (member.refused !== undefined) refuse(member.refused);
         continue;
       }
-      document[field] = readers[index]!(cell(source, index, field));
+      document[field] = readers[index]!(cell(row, index));
     }
     return document;
   };

@@ -128,8 +128,7 @@ export function encodeWireList(
   spec: WireScalarSpec,
   dialect: WireDialect
 ): unknown {
-  const item: WireScalarSpec = { ...spec, list: false, member: true };
-  const members = values.map((value) => encodeWireScalar(value, item, dialect));
+  const members = encodeWireMembers(values, { ...spec, member: true }, dialect);
   if (dialect !== "postgresql") return stringifyJson(members);
   // Types no driver knows how to write an array of travel as PostgreSQL's own
   // text; the driver writes every other array.

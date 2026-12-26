@@ -1,7 +1,8 @@
 /** A statement being compiled: what it binds, what it decides, and its text as plan fragments. */
-import { arrayLiteralText, bytesToHex } from "@adapters/shared/array-literal";
+import { arrayLiteralText } from "@adapters/shared/array-literal";
 import type { WireDialect, WireScalarSpec } from "@adapters/shared/wire-encode";
 import { Sql, sql } from "@sql";
+import { bytesToHex } from "@validation/primitives/binary-shapes";
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 import { isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";

@@ -10,7 +10,7 @@ import {
   type PlanningDialect,
   PlanningDriver,
 } from "@tests/fixtures/drivers/planning";
-import { DECIMAL_INPUT_REFUSAL } from "@validation/primitives/decimal-value";
+import { DECIMAL_INPUT_REFUSAL } from "@validation/primitives/decimal";
 import { describe, expect, test } from "vitest";
 
 const record = s.model({

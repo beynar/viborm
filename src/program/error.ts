@@ -17,6 +17,8 @@ export interface ProgramErrorMeta {
   readonly reason?: string;
   /** The refusal is of a selected field its caller may not read, at `path`. */
   readonly gatedField?: true;
+  /** The scalar type whose provider value was rejected on `INVALID_RESULT`. */
+  readonly scalarType?: string;
   readonly [fact: string]: unknown;
 }
 

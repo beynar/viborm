@@ -12,7 +12,6 @@ import {
   KSUID_EPOCH_SECONDS,
   ksuidBytes as ksuidLayout,
   bytesToKsuid as ksuidText,
-  MAX_KSUID_UNIX_SECONDS,
   MAX_MILLISECOND_TIMESTAMP,
   randomBytes as randomBytesOf,
   ULID_BYTE_LENGTH,
@@ -35,7 +34,6 @@ export {
   KSUID_PAYLOAD_LENGTH,
   KSUID_TEXT_LENGTH,
   ksuidToBytes,
-  MAX_KSUID_UNIX_SECONDS,
   MAX_MILLISECOND_TIMESTAMP,
   MAX_RANDOM_BYTES,
   NANOID_ALPHABET,
@@ -50,6 +48,9 @@ export {
   uuidToBytes,
   uuidV4Bytes,
 } from "./id-formats-core";
+
+/** The widest second a 32-bit KSUID timestamp names, as a Unix second. */
+export const MAX_KSUID_UNIX_SECONDS = KSUID_EPOCH_SECONDS + 4_294_967_295;
 
 /**
  * The one refusal an identifier declaration or generation raises.

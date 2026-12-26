@@ -2,7 +2,7 @@
  * What a plan was made of, as hashes a build compares: the plan itself, the
  * models it touches, and the rules its client's extensions put on them.
  */
-import { bytesToHex } from "@adapters/shared/array-literal";
+
 import type { ResolvedExtensionChain } from "@extensions/chain-state";
 import { stableStringify } from "@extensions/key";
 import type { EngineSchema } from "@query-engine/raptor3/shared/schema";
@@ -15,6 +15,7 @@ import { isGeneratorDefault } from "@schema/scalars/common";
 import { idDomainOf } from "@schema/validation/id-domains";
 import { viewFacts } from "@schema/view/facts";
 import { isSql } from "@sql";
+import { bytesToHex } from "@validation/primitives/binary-shapes";
 import { sha256 } from "@validation/primitives/sha256";
 import { isDate, isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";

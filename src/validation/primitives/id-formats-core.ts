@@ -11,8 +11,9 @@
  * format's generator assembles. Nothing above it re-derives a width, an
  * alphabet, a padding rule, or a version bit.
  *
- * It is a LEAF on purpose, with no import at all: no scalar class, no schema
- * state, no dialect and no error class, so the storage codec and an executor
+ * It is a LEAF on purpose, importing the hex conversion of `binary-shapes.ts`
+ * alone: no scalar class, no schema state, no dialect and no error class, so
+ * the storage codec and an executor
  * that carries neither schema nor engine consume the same conversions the
  * generators use. Two implementations of "what a ULID is" is exactly what this
  * file exists to prevent. It judges nothing it assembles: `id-formats.ts`
@@ -33,6 +34,8 @@
  * identifier, so a runtime without secure randomness fails instead of making a
  * weaker value.
  */
+
+import { bytesToHex, hexToBytes } from "./binary-shapes";
 
 // =============================================================================
 // WIDTHS AND DOMAINS
@@ -66,9 +69,6 @@ export const MAX_MILLISECOND_TIMESTAMP = 281_474_976_710_655;
 
 /** KSUID counts seconds from 2014-05-13T16:53:20Z, not from the Unix epoch. */
 export const KSUID_EPOCH_SECONDS = 1_400_000_000;
-
-/** The widest second a 32-bit KSUID timestamp names, as a Unix second. */
-export const MAX_KSUID_UNIX_SECONDS = KSUID_EPOCH_SECONDS + 4_294_967_295;
 
 /**
  * Crockford's base32 alphabet: no `I`, `L`, `O` or `U`. VibORM does NOT map the
@@ -125,7 +125,6 @@ const KSUID_EXCLUSIVE_MAX = 2n ** 160n;
 export const UUID_TEXT =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
-const HEX_RADIX = 16;
 const BASE62_RADIX = 62n;
 const BYTE_RADIX = 256n;
 const BYTE_MASK = 255n;
@@ -223,8 +222,7 @@ export function uuidV7Bytes(
 
 /** The canonical text of 16 UUID bytes: lowercase hex, hyphenated 8-4-4-4-12. */
 export function bytesToUuid(bytes: Uint8Array): string {
-  let hex = "";
-  for (const byte of bytes) hex += byte.toString(HEX_RADIX).padStart(2, "0");
+  const hex = bytesToHex(bytes);
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
@@ -236,16 +234,9 @@ export function bytesToUuid(bytes: Uint8Array): string {
  * Braces, URNs and unhyphenated forms are not spellings this format has.
  */
 export function uuidToBytes(text: string): Uint8Array | undefined {
-  if (!UUID_TEXT.test(text)) return;
-  const hex = text.replaceAll("-", "");
-  const bytes = new Uint8Array(UUID_BYTE_LENGTH);
-  for (let index = 0; index < UUID_BYTE_LENGTH; index++) {
-    bytes[index] = Number.parseInt(
-      hex.slice(index * 2, index * 2 + 2),
-      HEX_RADIX
-    );
-  }
-  return bytes;
+  return UUID_TEXT.test(text)
+    ? hexToBytes(text.replaceAll("-", ""))
+    : undefined;
 }
 
 // =============================================================================
@@ -326,15 +317,13 @@ export function createUlidGenerator(
  */
 export function ulidToBytes(text: string): Uint8Array | undefined {
   if (text.length !== ULID_TEXT_LENGTH) return;
-  const first = CROCKFORD_ALIASED.indexOf(text.charAt(0));
-  if (first < 0) return;
-  const leading = first % 32;
-  if (leading > 7) return;
+  if (CROCKFORD_ALIASED.indexOf(text.charAt(0)) % 32 > 7) return;
   const bytes = new Uint8Array(ULID_BYTE_LENGTH);
-  let accumulator = leading;
-  let bits = 3;
+  let accumulator = 0;
+  // Short of the two padding bits.
+  let bits = -2;
   let index = 0;
-  for (const char of text.slice(1)) {
+  for (const char of text) {
     const digit = CROCKFORD_ALIASED.indexOf(char);
     if (digit < 0) return;
     accumulator = (accumulator << 5) | (digit % 32);
@@ -387,18 +376,12 @@ export function ksuidBytes(
 export function bytesToKsuid(bytes: Uint8Array): string {
   let value = 0n;
   for (const byte of bytes) value = value * BYTE_RADIX + BigInt(byte);
-  return ksuidText(value);
-}
-
-/** A number below 2^160 as its fixed-width, zero-padded base62 text. */
-function ksuidText(value: bigint): string {
-  const digits: string[] = [];
-  let rest = value;
+  let text = "";
   for (let index = 0; index < KSUID_TEXT_LENGTH; index++) {
-    digits.push(BASE62.charAt(Number(rest % BASE62_RADIX)));
-    rest /= BASE62_RADIX;
+    text = BASE62.charAt(Number(value % BASE62_RADIX)) + text;
+    value /= BASE62_RADIX;
   }
-  return digits.reverse().join("");
+  return text;
 }
 
 /**

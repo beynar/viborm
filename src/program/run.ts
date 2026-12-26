@@ -55,7 +55,11 @@ import {
 import { validateJsonDocument } from "@validation/primitives/json-core";
 import type { ValidationResult } from "@validation/types";
 import { isRecord, isUint8Array } from "@validation/value-guards";
-import { ProgramError } from "./error";
+import {
+  ProgramError,
+  type ProgramErrorCode,
+  type ProgramErrorMeta,
+} from "./error";
 import type {
   BoundSlot,
   Fragment,
@@ -82,13 +86,11 @@ type Given = Readonly<Record<string, unknown>>;
  */
 type Values = unknown[];
 
-/** One entry of `plan.binds`, ready to be read for a call. */
-interface Bind {
-  /** The one parameter it is. */
-  one(values: Values): unknown;
-  /** The parameters of its list's members. */
-  each(values: Values): unknown;
-}
+/**
+ * One entry of `plan.binds`, ready to be read for a call: the one parameter it
+ * is, or, `each`, those of its list's members.
+ */
+type Bind = (values: Values, each?: boolean) => unknown;
 
 /** What a plan answers alike for every call. */
 interface Prepared {
@@ -125,8 +127,8 @@ export async function run<TInput, TResult, TBound>(
     preparedPlans.set(plan, prepared);
   }
   const { binds, reader } = prepared;
-  const [inputs, server] = given as [inputs?: Given, server?: Given];
-  const values = admitted(plan, prepared, inputs ?? {}, server ?? {});
+  const [inputs = {}, server = {}] = given as [inputs?: Given, server?: Given];
+  const values = admitted(plan, prepared, inputs, server);
   const chosen = choose(plan.choices, values);
   const batch = plan.statements.map((statement) =>
     write(statement, plan, binds, values, chosen)
@@ -145,8 +147,8 @@ function prepare(plan: Plan): Prepared {
   return {
     names: new Set(plan.inputs.map((slot) => slot.name)),
     roots: new Set([
+      scopes && "scopes",
       ...bound.map(({ name, path = [name] }) => path[0]),
-      ...(scopes ? ["scopes"] : []),
     ]),
     binds: plan.binds.map((bind, index) => prepareBind(bind, plan, index)),
     ...("shape" in answer && {
@@ -237,8 +239,7 @@ function prepareBind(
 ): Bind {
   if (bind.k === "const") {
     const constant = revive(bind.v);
-    const one = () => constant;
-    return { one, each: one };
+    return () => constant;
   }
   if (bind.k === "gen") {
     const { g, prefix, length } = bind;
@@ -246,7 +247,7 @@ function prepareBind(
     const spec = bind.spec ?? { type: g === "now" ? "datetime" : g };
     const clock = inputs.length + bound.length;
     const own = clock + 1 + index;
-    const one = (values: Values) => {
+    return (values) => {
       const instant = (values[clock] ??= new Date().toISOString()) as string;
       return (values[own] ??= encodeWireScalar(
         applyIdPrefix(prefix, GENERATE[g](instant, length)),
@@ -254,22 +255,20 @@ function prepareBind(
         dialect
       ));
     };
-    return { one, each: one };
   }
   const { i, abs, pgArray } = bind;
   const slot = inputs[i] ?? bound[i - inputs.length]!;
   const spec = bind.spec ?? { ...slot, type: slot.kind };
-  const each = (values: Values): unknown[] =>
-    encodeWireMembers(values[i] as unknown[], spec, dialect);
-  if (pgArray) return { one: (values) => arrayLiteralText(each(values)), each };
-  return {
-    one: (values) =>
-      encodeWireScalar(
-        abs ? Math.abs(values[i] as number) : values[i],
+  return (values, each) => {
+    const value = values[i];
+    if (!(each || pgArray))
+      return encodeWireScalar(
+        abs ? Math.abs(value as number) : value,
         spec,
         dialect
-      ),
-    each,
+      );
+    const members = encodeWireMembers(value as unknown[], spec, dialect);
+    return each ? members : arrayLiteralText(members);
   };
 }
 
@@ -386,7 +385,7 @@ function admitKind(
   dialect: WireDialect,
   path: string
 ): unknown {
-  const { kind } = slot;
+  const { kind, id, decimal } = slot;
   const refuse = (expected: string): never =>
     refuseInput(path, `expects ${expected}`);
   const settle = (result: ValidationResult<unknown>): unknown =>
@@ -395,29 +394,25 @@ function admitKind(
       : result.value;
   switch (kind) {
     case "string":
-      if (slot.id) {
-        const { domain } = slot.id;
+    case "boolean":
+    case "bigint":
+      if (id)
         return (
-          canonicalizeId(value, domain) ?? refuse(describeIdDomain(domain))
+          canonicalizeId(value, id.domain) ??
+          refuse(describeIdDomain(id.domain))
         );
-      }
-      return typeof value === "string" ? value : refuse("a string");
+      if (typeof value !== kind) refuse(`a ${kind}`);
+      if (typeof value === "bigint" && dialect === "sqlite" && !isInt64(value))
+        refuse("a signed 64-bit integer");
+      return value;
     case "int":
       if (!Number.isSafeInteger(value)) refuse("a safe integer");
-      return slot.nonNegative && (value as number) < 0
-        ? refuse("a non-negative integer")
-        : value;
+      if (slot.nonNegative && (value as number) < 0)
+        refuse("a non-negative integer");
+      return value;
     case "number":
       return Number.isFinite(value) ? value : refuse("a finite number");
-    case "boolean":
-      return typeof value === "boolean" ? value : refuse("a boolean");
-    case "bigint":
-      if (typeof value !== "bigint") return refuse("a bigint");
-      return dialect === "sqlite" && !isInt64(value)
-        ? refuse("a signed 64-bit integer")
-        : value;
     case "decimal": {
-      const { decimal } = slot;
       const domain = decimal
         ? `, of precision ${decimal.precision} and scale ${decimal.scale}`
         : "";
@@ -432,10 +427,10 @@ function admitKind(
       return settle(validateIsoDate(value));
     case "time":
       return settle(validateIsoTime(value));
-    case "blob":
-      return isUint8Array(value) ? value : refuse("a Uint8Array");
     case "json":
       return settle(validateJsonDocument(value));
+    case "blob":
+      return isUint8Array(value) ? value : refuse("a Uint8Array");
     case "object":
       return isRecord(value) ? value : refuse("an object");
     default: {
@@ -513,11 +508,11 @@ function write(
     let sql = "";
     for (const part of fragments) {
       if (typeof part === "string") sql += part;
-      else if ("p" in part) sql += place(binds[part.p]!.one(values));
-      else if ("i" in part) sql += inlineInteger(binds[part.i]!.one(values));
+      else if ("p" in part) sql += place(binds[part.p]!(values));
+      else if ("i" in part) sql += inlineInteger(binds[part.i]!(values));
       else if ("e" in part) {
         const [before, after] = part.w ?? ["", ""];
-        sql += (binds[part.e]!.each(values) as unknown[])
+        sql += (binds[part.e]!(values, true) as unknown[])
           .map((member) => before + place(member) + after)
           .join(", ");
       } else sql += text(part.b[chosen[part.c]!]!);
@@ -562,14 +557,9 @@ function attributed(
   };
   const named = ASSERTION_SENTINEL.exec(`${message} ${cause?.message}`);
   const guard = guards.find((_, index) => String(index) === named?.[1]);
-  return guard ? guardError(guard, error) : error;
-}
-
-function guardError(
-  { kind, message, model, operation, relation: path, reason }: PlanGuard,
-  cause: unknown
-): ProgramError {
-  const facts = { model, operation, cause };
+  if (!guard) return error;
+  const { kind, model, operation, relation: path, reason } = guard;
+  const facts = { model, operation, cause: error };
   if (kind === "notFound") return missing(facts);
   if (kind === "forbidden")
     return new ProgramError(
@@ -577,7 +567,7 @@ function guardError(
       reason ?? `${operation} on ${model} is forbidden.`,
       { ...facts, meta: { kind, reason } }
     );
-  return new ProgramError("ASSERTION_FAILED", message, {
+  return new ProgramError("ASSERTION_FAILED", guard.message, {
     ...facts,
     path,
     meta: { kind },
@@ -630,30 +620,32 @@ function answer(
 
 /** The refusal a caller sees for what the decoder could not read. */
 function unreadable(error: unknown, step: number): unknown {
+  const refusal = (
+    code: ProgramErrorCode,
+    message: string,
+    meta?: ProgramErrorMeta
+  ) => new ProgramError(code, message, { step, meta });
   if (error instanceof InvalidScalarResult) {
     const { scalarType, reason } = error;
-    return new ProgramError(
+    return refusal(
       "INVALID_RESULT",
       `Invalid ${scalarType} result: ${reason}.`,
-      { step, meta: { scalarType, reason } }
+      { scalarType, reason }
     );
   }
   if (error instanceof RecursiveOutputOverBudget) {
     const { relation, limit } = error;
-    return new ProgramError(
+    return refusal(
       "UNSUPPORTED_OPERATION",
       `The result exceeded maxOccurrences (${limit}) on '${relation}'.`,
-      { step, meta: { relation, limit } }
+      { relation, limit }
     );
   }
   if (error instanceof InvalidRelationResult) {
     const { message, cyclic: relation } = error;
     return relation === undefined
-      ? new ProgramError("INVALID_RESULT", message, { step })
-      : new ProgramError("UNSUPPORTED_OPERATION", message, {
-          step,
-          meta: { relation },
-        });
+      ? refusal("INVALID_RESULT", message)
+      : refusal("UNSUPPORTED_OPERATION", message, { relation });
   }
   return error;
 }

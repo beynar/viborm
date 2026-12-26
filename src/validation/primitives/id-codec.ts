@@ -129,10 +129,10 @@ function nanoidLengthOf(domain: IdDomain): number | undefined {
 
 /** One phrase naming a domain, for a refusal that has to say what was expected. */
 export function describeIdDomain(domain: IdDomain): string {
-  const prefix = idPrefixOf(domain);
+  const marker = applyIdPrefix(domain.prefix, "");
   const width =
     domain.format === "nanoid" ? ` of length ${nanoidLengthOf(domain)}` : "";
-  return `a ${domain.format} value${width}${prefix === undefined ? "" : ` prefixed '${prefix}-'`}`;
+  return `a ${domain.format} value${width}${marker && ` prefixed '${marker}'`}`;
 }
 
 /** The characters a pattern reads as syntax, escaped in a literal prefix. */
@@ -207,9 +207,7 @@ function base62Below(digit: string): string {
  * carries, which is a refusal and never a reason to try the bare payload.
  */
 function payloadOf(value: string, domain: IdDomain): string | undefined {
-  const prefix = idPrefixOf(domain);
-  if (prefix === undefined) return value;
-  const marker = `${prefix}-`;
+  const marker = applyIdPrefix(domain.prefix, "");
   return value.startsWith(marker) ? value.slice(marker.length) : undefined;
 }
 
@@ -272,7 +270,7 @@ export function canonicalizeId(
   const canonical = canonicalizePayload(payload, domain);
   return canonical === undefined
     ? undefined
-    : applyIdPrefix(idPrefixOf(domain), canonical);
+    : applyIdPrefix(domain.prefix, canonical);
 }
 
 // =============================================================================
@@ -323,7 +321,7 @@ export function decodePhysicalId(
   representation: IdRepresentation
 ): string | undefined {
   if (representation === "text") return canonicalizeId(physical, domain);
-  const prefix = idPrefixOf(domain);
+  const { prefix } = domain;
   if (representation === "uuid") {
     return typeof physical === "string" && UUID_TEXT.test(physical)
       ? applyIdPrefix(prefix, physical.toLowerCase())

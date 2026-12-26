@@ -4,18 +4,16 @@ import { decimal } from "@schema/scalars";
 import { Decimal } from "@src/index";
 import { REPOSITORY_ROOT } from "@tests/fixtures/repo-paths";
 import { parse as parseSchema } from "@validation";
+import { DECIMAL_INPUT_REFUSAL } from "@validation/primitives/decimal";
 import {
   canonicalizeDecimal,
   canonicalizeMaterializedDecimal,
   decimalColumnType,
   decimalDefaultText,
   decimalListDefaultText,
-  decodeDecimalListContainer,
-  decodeFieldScalar,
   decodePhysicalDecimal,
   decodePhysicalDecimalList,
   decodePhysicalWidenedSum,
-  decodeWidenedSum,
   describeDecimalDomain,
   describeProviderLimitRefusal,
   encodeDecimalListContainer,
@@ -31,7 +29,6 @@ import {
 import {
   canonicalDecimalText,
   DECIMAL_CONSTRUCTOR_REFUSAL,
-  DECIMAL_INPUT_REFUSAL,
   domainRefusal,
 } from "@validation/primitives/decimal-value";
 import v from "@validation/primitives/v";
@@ -53,6 +50,24 @@ const accepted = (value: unknown): string => {
 };
 
 const refused = (value: unknown): boolean => "issues" in parse(value);
+
+type Domain = Parameters<typeof decodePhysicalDecimal>[1];
+
+/** Native text, decoded in a field's domain. */
+const decodeFieldScalar = (text: unknown, domain: Domain) =>
+  decodePhysicalDecimal(text, domain, "text");
+
+/** Native text, decoded as a sum: the scale alone bounds it. */
+const decodeWidenedSum = (text: unknown, scale: number) =>
+  decodePhysicalWidenedSum(text, { precision: 1, scale }, "text");
+
+/** A coefficient container, under a precision no case below reaches. */
+const decodeDecimalListContainer = (container: unknown, scale: number) =>
+  decodePhysicalDecimalList(
+    container,
+    { precision: 1000, scale },
+    "coefficient"
+  );
 
 /** Construct, for a refusal the constructor is meant to throw. */
 const construct = (value: string): Decimal => new Decimal(value);
