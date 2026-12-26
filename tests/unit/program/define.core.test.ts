@@ -17,6 +17,7 @@ import {
   UnsupportedOperationError,
   ValidationError,
 } from "@errors";
+import { createFailureError } from "@query-engine/batch-error-attribution";
 import { s } from "@schema";
 import { sql } from "@sql";
 import {
@@ -28,6 +29,10 @@ import {
 } from "@src/program";
 import { asLibraryError } from "@src/program/define";
 import { driverSend } from "@src/program/driver-send";
+import {
+  failedStatementIndex,
+  type ProgramErrorFacts,
+} from "@src/program/error";
 import { d1Send, run, sqliteSend } from "@src/program/run-entry";
 import { softDelete } from "@src/soft-delete";
 import {
@@ -207,6 +212,49 @@ describe("a call raises what the operation raises", () => {
       raised
     );
   });
+});
+
+test("a guard's refusal is the library's, of the model it names", () => {
+  const asked = {
+    model: "author",
+    verb: "update",
+    operation: "update",
+    args: {},
+  } as const;
+  const of = (code: ProgramErrorCode, facts: ProgramErrorFacts) =>
+    asLibraryError(new ProgramError(code, "why", facts), asked);
+  const guard = { model: "post", operation: "connect" };
+
+  expect(of("NOT_FOUND", guard)).toEqual(new NotFoundError("post", "connect"));
+  const failures = [
+    ["FORBIDDEN", "forbidden", "forbidden", "not yours"],
+    ["ASSERTION_FAILED", "foreignKey", "foreignKey"],
+    ["ASSERTION_FAILED", "nestedWrite", "nestedWrite"],
+    ["ASSERTION_FAILED", "transaction", "query"],
+  ] as const;
+  for (const [code, kind, library, reason] of failures) {
+    const error = of(code, {
+      ...guard,
+      path: "posts",
+      meta: { kind, reason },
+    });
+    const expected = createFailureError(
+      {
+        kind: library,
+        message: "why",
+        reason,
+        relation: "posts",
+        raceable: false,
+      },
+      "post",
+      "connect"
+    );
+    expect(error).toBeInstanceOf(expected.constructor);
+    expect(error.message).toBe(expected.message);
+    expect(error).toMatchObject({
+      code: (expected as { code?: unknown }).code,
+    });
+  }
 });
 
 /** Any operation over any input: what a program refuses, whatever its types say. */
@@ -926,6 +974,55 @@ describe("driverSend", () => {
     ]);
     expect(written!.rowCount).toBe(1);
     expect(read!.rows).toEqual([{ id: 1n }]);
+  });
+  test("which statement failed is known of what the driver raises", async () => {
+    const send = driverSend(new SQLite3Driver({ client: kept() }), asked);
+    const raised = await send(statements).catch((error: unknown) => error);
+    expect(failedStatementIndex.get(raised as object)).toBe(1);
+  });
+  test("a guard's number is read through what the driver raises", async () => {
+    const d1 = new D1Driver({
+      database: {
+        prepare: () => ({ bind: () => ({}) }),
+        batch: () =>
+          Promise.reject(
+            new Error(
+              "D1_ERROR: bad JSON path: '__viborm_assert__0': SQLITE_ERROR"
+            )
+          ),
+      } as never,
+    });
+    const guard = {
+      statement: 1,
+      model: "kept",
+      operation: "update",
+      kind: "notFound",
+      message: "",
+    } as const;
+    const plan = {
+      v: 1,
+      dialect: "sqlite",
+      target: "sqlite",
+      profile: {},
+      inputs: [],
+      binds: [],
+      choices: [],
+      statements: [
+        { parts: ["INSERT INTO kept VALUES (1)"] },
+        {
+          parts: [
+            `SELECT json_extract('{}', '__viborm_assert__0') AS "__viborm_assert__"`,
+          ],
+        },
+      ],
+      guards: [guard],
+      answer: { as: "void" },
+    } as const;
+    for (const driver of [new SQLite3Driver({ client: kept() }), d1])
+      await expect(run(driverSend(driver, asked), plan)).rejects.toMatchObject({
+        name: "ProgramError",
+        message: "update found no kept.",
+      });
   });
   test("a driver with no transaction is sent one batch", async () => {
     const batches: unknown[] = [];

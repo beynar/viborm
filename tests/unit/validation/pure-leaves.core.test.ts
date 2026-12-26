@@ -4,7 +4,7 @@
  */
 import { VibORMError } from "@errors";
 import { canonicalGeoPoint } from "@validation/primitives/geo-point-core";
-import { randomBytes, ulidBytes } from "@validation/primitives/id-formats-core";
+import { randomBytes } from "@validation/primitives/id-formats-core";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 describe("canonicalGeoPoint", () => {
@@ -54,29 +54,16 @@ describe("identifier formats without the schema language", () => {
     vi.unstubAllGlobals();
   });
 
-  test("refuse with a plain error", () => {
-    const refusal = (act: () => unknown): unknown => {
+  test("raise a plain error where the runtime has no entropy", () => {
+    vi.stubGlobal("crypto", undefined);
+    const raised = (() => {
       try {
-        return act();
+        return randomBytes(4);
       } catch (error) {
         return error;
       }
-    };
-    const early = refusal(() => ulidBytes(-1, new Uint8Array(10)));
-    expect(early).toBeInstanceOf(Error);
-    expect(early).not.toBeInstanceOf(VibORMError);
-
-    vi.stubGlobal("crypto", undefined);
-    const dry = refusal(() => randomBytes(4, "ulid"));
-    expect(dry).toBeInstanceOf(Error);
-    expect(dry).not.toBeInstanceOf(VibORMError);
-  });
-
-  test("refuse in their caller's words when it gives them", () => {
-    const refuse = vi.fn((builder: string, path: string): never => {
-      throw new TypeError(`${builder} ${path}`);
-    });
-    expect(() => ulidBytes(-1, new Uint8Array(10), refuse)).toThrow(TypeError);
-    expect(refuse).toHaveBeenCalledOnce();
+    })();
+    expect(raised).toBeInstanceOf(Error);
+    expect(raised).not.toBeInstanceOf(VibORMError);
   });
 });

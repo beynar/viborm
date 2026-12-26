@@ -15,23 +15,23 @@
  * state, no dialect and no error class, so the storage codec and an executor
  * that carries neither schema nor engine consume the same conversions the
  * generators use. Two implementations of "what a ULID is" is exactly what this
- * file exists to prevent. What a refusal RAISES is the caller's ({@link
- * RefuseId}): `id-formats.ts` binds the schema builder's `ValidationError`.
+ * file exists to prevent. It judges nothing it assembles: `id-formats.ts`
+ * refuses a length, an instant and a runtime the formats have no value for.
  *
  * Two asymmetries are deliberate:
  *
  * 1. TEXT -> BYTES returns `undefined` for anything outside the format. Text is
  *    what a caller types, so a spelling the format does not have is a value to
  *    refuse, and the boundary that asked owns the message.
- * 2. BYTES -> TEXT REFUSES a wrong width. A byte array is never typed by a
- *    caller; it is produced by a generator or read out of a column, so a width
- *    that is not the format's names a broken physical value rather than a
- *    spelling question, and no caller above can say anything truer about it.
+ * 2. BYTES -> TEXT takes the format's width for granted; `id-formats.ts` refuses
+ *    another. A byte array is never typed by a caller; it is produced by a
+ *    generator or read out of a column, so a wrong width names a broken
+ *    physical value rather than a spelling question.
  *
  * Randomness is drawn HERE and only here, from `crypto.getRandomValues`. There
  * is no `Math.random()` path: an identifier that is not unpredictable is not an
- * identifier, so a runtime without secure randomness gets a refusal instead of
- * a weaker value.
+ * identifier, so a runtime without secure randomness fails instead of making a
+ * weaker value.
  */
 
 // =============================================================================
@@ -131,24 +131,6 @@ const BYTE_RADIX = 256n;
 const BYTE_MASK = 255n;
 
 // =============================================================================
-// THE ONE REFUSAL
-// =============================================================================
-
-/**
- * Raises a value this format has no spelling for: the generator that asked, as
- * the schema spells it, the part of it at fault, and why.
- */
-export type RefuseId = (
-  builder: string,
-  path: string,
-  message: string
-) => never;
-
-const refusePlainly: RefuseId = (_builder, _path, message) => {
-  throw new Error(message);
-};
-
-// =============================================================================
 // SECURE RANDOMNESS
 // =============================================================================
 
@@ -164,31 +146,12 @@ const refusePlainly: RefuseId = (_builder, _path, message) => {
 export const MAX_RANDOM_BYTES = 65_536;
 
 /**
- * `length` unpredictable bytes, or a refusal.
- *
- * The ONE entropy source in the identifier language. It is read at GENERATION
- * time, never at import or declaration time, so loading VibORM and describing a
- * schema draw nothing.
- *
- * `format` names the generator that asked, because the message a developer sees
- * has to say what stopped working. It cannot name the FIELD: a generator is a
- * closure held in scalar state, and field keys belong to the model that later
- * mounts that scalar, so no field name exists at this point in the program.
+ * `length` unpredictable bytes: the ONE entropy source in the identifier
+ * language. It is read at GENERATION time, never at import or declaration time,
+ * so loading VibORM and describing a schema draw nothing.
  */
-export function randomBytes(
-  length: number,
-  format: string,
-  refuse: RefuseId = refusePlainly
-): Uint8Array {
-  const source = globalThis.crypto;
-  if (typeof source?.getRandomValues !== "function")
-    refuse(
-      `s.string().${format}`,
-      "generate",
-      `Cannot generate ${format}: crypto.getRandomValues unavailable`
-    );
-  return source.getRandomValues(new Uint8Array(length));
-}
+export const randomBytes = (length: number): Uint8Array =>
+  crypto.getRandomValues(new Uint8Array(length));
 
 // =============================================================================
 // PREFIX
@@ -220,66 +183,25 @@ export function applyIdPrefix(
 // =============================================================================
 
 /**
- * Write `value` big-endian across exactly `byteLength` bytes.
+ * `value` big-endian across exactly `byteLength` bytes, then `tail`.
  *
- * Callers have already proved the value fits — each format refuses its own
- * out-of-range instant with a message naming that format — so this writes
- * rather than checks. Arithmetic, not shifts: a 48-bit timestamp is wider than
- * the 32 bits JavaScript's bitwise operators work in.
+ * `id-formats.ts` proves the value fits, with a message naming the format, so
+ * this writes rather than checks. Arithmetic, not shifts: a 48-bit timestamp is
+ * wider than the 32 bits JavaScript's bitwise operators work in.
  */
-function writeUintBE(
-  bytes: Uint8Array,
+function timestampedBytes(
+  value: number,
   byteLength: number,
-  value: number
-): void {
+  tail: Uint8Array
+): Uint8Array {
+  const bytes = new Uint8Array(byteLength + tail.length);
+  bytes.set(tail, byteLength);
   let remaining = value;
   for (let index = byteLength - 1; index >= 0; index--) {
     bytes[index] = remaining % 256;
     remaining = Math.floor(remaining / 256);
   }
-}
-
-function assembleTimestampedId(
-  format: string,
-  label: string,
-  time: number,
-  min: number,
-  max: number,
-  tsBytes: number,
-  totalBytes: number,
-  tail: Uint8Array,
-  refuse: RefuseId
-): Uint8Array {
-  if (!Number.isInteger(time) || time < min || time > max) {
-    refuse(
-      `s.string().${format}`,
-      "generate",
-      `${label} timestamp must be integer in ${min}..${max}; got ${time}`
-    );
-  }
-  const bytes = new Uint8Array(totalBytes);
-  bytes.set(tail, tsBytes);
-  writeUintBE(bytes, tsBytes, time - min);
   return bytes;
-}
-
-function timestampedBytes(
-  format: string,
-  timeMillis: number,
-  random: Uint8Array,
-  refuse: RefuseId
-): Uint8Array {
-  return assembleTimestampedId(
-    format,
-    format,
-    timeMillis,
-    0,
-    MAX_MILLISECOND_TIMESTAMP,
-    6,
-    UUID_BYTE_LENGTH,
-    random,
-    refuse
-  );
 }
 
 function tagUuid(bytes: Uint8Array, version: number): Uint8Array {
@@ -294,10 +216,9 @@ export function uuidV4Bytes(random: Uint8Array): Uint8Array {
 
 export function uuidV7Bytes(
   timeMillis: number,
-  random: Uint8Array,
-  refuse: RefuseId = refusePlainly
+  random: Uint8Array
 ): Uint8Array {
-  return tagUuid(timestampedBytes("uuidv7", timeMillis, random, refuse), 0x70);
+  return tagUuid(ulidBytes(timeMillis, random), 0x70);
 }
 
 /** The canonical text of 16 UUID bytes: lowercase hex, hyphenated 8-4-4-4-12. */
@@ -335,12 +256,8 @@ export function uuidToBytes(text: string): Uint8Array | undefined {
  * Assemble a ULID: a 48-bit big-endian millisecond timestamp followed by 80
  * bits of randomness.
  */
-export function ulidBytes(
-  timeMillis: number,
-  random: Uint8Array,
-  refuse: RefuseId = refusePlainly
-): Uint8Array {
-  return timestampedBytes("ulid", timeMillis, random, refuse);
+export function ulidBytes(timeMillis: number, random: Uint8Array): Uint8Array {
+  return timestampedBytes(timeMillis, 6, random);
 }
 
 /**
@@ -364,6 +281,39 @@ export function bytesToUlid(bytes: Uint8Array): string {
     accumulator &= (1 << bits) - 1;
   }
   return text;
+}
+
+/**
+ * One sequence of ULIDs, each after the one before it: within a millisecond, or
+ * where the clock went back, the random block is the last one plus one.
+ *
+ * `bytes` assembles one, `draw` makes its random block, and `exhausted` raises
+ * where a millisecond has no block left.
+ */
+export function createUlidGenerator(
+  bytes: (timeMillis: number, random: Uint8Array) => Uint8Array,
+  draw: (length: number) => Uint8Array,
+  exhausted: () => never,
+  now: () => number = Date.now
+): () => string {
+  let lastTime = Number.NEGATIVE_INFINITY;
+  let random: Uint8Array;
+  return () => {
+    const time = now();
+    if (time > lastTime) {
+      lastTime = time;
+      random = draw(ULID_RANDOM_LENGTH);
+    } else {
+      let index = random.length - 1;
+      // A byte past 255 wraps to zero, and carries.
+      while (++random[index]! > 255)
+        if (--index < 0) {
+          random.fill(255);
+          exhausted();
+        }
+    }
+    return bytesToUlid(bytes(lastTime, random));
+  };
 }
 
 /**
@@ -400,6 +350,17 @@ export function ulidToBytes(text: string): Uint8Array | undefined {
 }
 
 // =============================================================================
+// NANOID
+// =============================================================================
+
+/** The nanoid as long as `random`: each byte selects one character. */
+export function bytesToNanoid(random: Uint8Array): string {
+  let id = "";
+  for (const byte of random) id += NANOID_ALPHABET.charAt(byte & 63);
+  return id;
+}
+
+// =============================================================================
 // KSUID
 // =============================================================================
 
@@ -413,20 +374,9 @@ export function ulidToBytes(text: string): Uint8Array | undefined {
  */
 export function ksuidBytes(
   unixSeconds: number,
-  payload: Uint8Array,
-  refuse: RefuseId = refusePlainly
+  payload: Uint8Array
 ): Uint8Array {
-  return assembleTimestampedId(
-    "ksuid",
-    "KSUID",
-    unixSeconds,
-    KSUID_EPOCH_SECONDS,
-    MAX_KSUID_UNIX_SECONDS,
-    4,
-    KSUID_BYTE_LENGTH,
-    payload,
-    refuse
-  );
+  return timestampedBytes(unixSeconds - KSUID_EPOCH_SECONDS, 4, payload);
 }
 
 /**

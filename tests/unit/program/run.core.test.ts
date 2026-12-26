@@ -3,19 +3,25 @@
  * the answer it reads back. Every plan here has crossed JSON.
  */
 import { Decimal } from "@src/index";
+import { failedStatementIndex } from "@src/program/error";
 import {
   type CompiledPlan,
+  type GenKind,
   type InputSlot,
   isProgramError,
   type PlanBind,
   type PlanChoice,
+  type PlanGuard,
   type ProgramError,
   run,
+  type Send,
   type WireDialect,
   type WireScalarSpec,
 } from "@src/program/run-entry";
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { leaf, plan, recorder } from "./plans";
+
+type PlanRows = Extract<CompiledPlan["answer"], { readonly shape: unknown }>;
 
 const refusalOf = async (work: Promise<unknown>): Promise<ProgramError> => {
   const error = await work.then(
@@ -205,6 +211,23 @@ describe("an input", () => {
       path: path ?? "x",
     });
     expect(batches).toEqual([]);
+  });
+
+  test.each<[InputSlot["kind"], unknown, unknown]>([
+    ["int", 0, 2],
+    ["int", -0, -2],
+    ["number", 0, 0.5],
+    ["bigint", 0n, 1n],
+    ["decimal", "0.00", "0.01"],
+  ])("that divides cannot be zero: %s", async (kind, zero, divisor) => {
+    const slot = { kind, nonZero: true, decimal: money } as const;
+    expect(await refusalOf(sent(slot, zero))).toMatchObject({
+      code: "INVALID_INPUT",
+      message: "Input 'x' cannot be zero.",
+      path: "x",
+    });
+    expect(await sent(slot, divisor)).toBe(divisor);
+    expect(await sent({ kind, decimal: money }, zero)).toBeDefined();
   });
 
   test("past int64 is refused on SQLite, which would round it", async () => {
@@ -431,6 +454,179 @@ describe("a statement", () => {
   });
 });
 
+const IDENTIFIERS: [GenKind, RegExp][] = [
+  [
+    "uuid",
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  ],
+  [
+    "uuidv7",
+    /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  ],
+  ["ulid", /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/],
+  ["ksuid", /^[0-9A-Za-z]{27}$/],
+  ["nanoid", /^[\w-]{21}$/],
+];
+
+describe("a value made at the call", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+  const INSTANT = "2026-02-03T04:05:06.789Z";
+  const made = async (
+    binds: Omit<Extract<PlanBind, { k: "gen" }>, "k">[],
+    more: Partial<CompiledPlan> = {}
+  ) => {
+    const [statement] = await written({
+      binds: binds.map((bind) => ({ k: "gen", ...bind })),
+      statements: [{ parts: binds.map((_, p) => ({ p })) }],
+      ...more,
+    });
+    return statement!.params;
+  };
+
+  test("is one instant for all the call dates by it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(INSTANT);
+    const now = vi.spyOn(Date.prototype, "toISOString");
+    const clocks = [
+      { g: "now" },
+      { g: "date" },
+      { g: "time" },
+      { g: "now" },
+    ] as const;
+    expect(await made([...clocks])).toEqual([
+      INSTANT,
+      "2026-02-03",
+      "04:05:06",
+      INSTANT,
+    ]);
+    expect(now).toHaveBeenCalledOnce();
+    vi.setSystemTime("2027-01-01T00:00:00.000Z");
+    expect(await made([{ g: "date" }])).toEqual(["2027-01-01"]);
+  });
+
+  test("is written as its column stores it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(INSTANT);
+    const sqlite = { dialect: "sqlite", target: "sqlite" } as const;
+    expect(
+      await made(
+        [
+          { g: "now", spec: { type: "datetime", dateTime: "epochMillis" } },
+          { g: "time", spec: { type: "time" } },
+        ],
+        sqlite
+      )
+    ).toEqual([Date.parse(INSTANT), "04:05:06"]);
+    const [bytes] = await made([
+      {
+        g: "ulid",
+        prefix: "usr",
+        spec: {
+          type: "string",
+          id: {
+            domain: { format: "ulid", prefix: "usr" },
+            representation: "bytes",
+          },
+        },
+      },
+    ]);
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect(bytes).toHaveLength(16);
+  });
+
+  test.each(
+    IDENTIFIERS
+  )("is an identifier of its format: %s", async (g, format) => {
+    const [bare, prefixed] = await made([{ g }, { g, prefix: "usr" }]);
+    expect(bare).toMatch(format);
+    expect((prefixed as string).slice(0, 4)).toBe("usr-");
+    expect((prefixed as string).slice(4)).toMatch(format);
+    expect(await made([{ g }])).not.toEqual([bare]);
+  });
+
+  test("carries the instant it was made at, where its format has one", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(INSTANT);
+    const [uuid] = await made([{ g: "uuidv7" }]);
+    expect(
+      Number.parseInt((uuid as string).replace("-", "").slice(0, 12), 16)
+    ).toBe(Date.parse(INSTANT));
+  });
+
+  test("is as long a nanoid as is asked for", async () => {
+    expect((await made([{ g: "nanoid", length: 7 }]))[0]).toHaveLength(7);
+  });
+
+  /** A process's ULIDs hold its clock, so these are of a module loaded while it stands. */
+  const ulids = async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(INSTANT);
+    vi.resetModules();
+    const fresh = await import("@src/program/run");
+    const one = plan({
+      binds: [{ k: "gen", g: "ulid" }],
+      statements: [{ parts: [{ p: 0 }] }],
+    });
+    return async () => {
+      const { send, batches } = recorder();
+      await fresh.run(send, one, {});
+      return batches[0]![0]!.params[0] as string;
+    };
+  };
+
+  test("is a ULID after the one before it, whatever the clock does", async () => {
+    const next = await ulids();
+    const first = await next();
+    const second = await next();
+    expect(second.slice(0, 10)).toBe(first.slice(0, 10));
+    expect(second > first).toBe(true);
+    vi.setSystemTime(Date.parse(INSTANT) - 1000);
+    expect((await next()) > second).toBe(true);
+    vi.setSystemTime(Date.parse(INSTANT) + 1000);
+    expect((await next()).slice(0, 10) > first.slice(0, 10)).toBe(true);
+  });
+
+  test("is refused where a millisecond has no ULID left", async () => {
+    vi.spyOn(crypto, "getRandomValues").mockImplementation((bytes) => {
+      (bytes as Uint8Array).fill(0xff);
+      return bytes;
+    });
+    const next = await ulids();
+    expect((await next()).slice(10)).toBe("Z".repeat(16));
+    await expect(next()).rejects.toThrow("ULID exhausted");
+  });
+
+  test("is one value wherever its call reads it, and another at the next", async () => {
+    const more: Partial<CompiledPlan> = {
+      inputs: [{ name: "x", kind: "int" }],
+      binds: [
+        { k: "gen", g: "uuid" },
+        { k: "gen", g: "uuid" },
+        { k: "in", i: 0 },
+      ],
+      statements: [
+        { parts: [{ p: 0 }, { p: 2 }, { p: 1 }] },
+        { parts: [{ p: 0 }, { p: 0 }] },
+      ],
+    };
+    const { send, batches } = recorder();
+    const compiled = plan(more);
+    await run(send, compiled, { x: 5 });
+    await run(send, compiled, { x: 5 });
+    const [[a, b], [c]] = batches as [
+      (typeof batches)[number],
+      (typeof batches)[number],
+    ];
+    expect(b!.params).toEqual([a!.params[0], a!.params[0]]);
+    expect(a!.params[1]).toBe(5);
+    expect(a!.params[2]).not.toBe(a!.params[0]);
+    expect(c!.params[0]).not.toBe(a!.params[0]);
+  });
+});
+
 describe("a choice", () => {
   const optional = { name: "x", optional: true, nullable: true } as const;
   /** The branch `choice` takes; each branch writes its own name. */
@@ -526,7 +722,7 @@ describe("a choice", () => {
 describe("the answer", () => {
   const shape = { kind: "object" as const, fields: { n: leaf("int") } };
   const answered = (
-    answer: Partial<CompiledPlan["answer"]>,
+    answer: Partial<PlanRows>,
     rows: Record<string, unknown>[],
     more: Partial<CompiledPlan> = {},
     inputs: Record<string, unknown> = {}
@@ -651,10 +847,7 @@ describe("the answer", () => {
     ];
     const answerOf = (recurrence: object, rows: Record<string, unknown>[]) =>
       refusalOf(
-        answered(
-          tree(recurrence) as unknown as Partial<CompiledPlan["answer"]>,
-          rows
-        )
+        answered(tree(recurrence) as unknown as Partial<PlanRows>, rows)
       );
     expect(
       await answerOf(
@@ -719,5 +912,152 @@ describe("the answer", () => {
         "{" as unknown as Record<string, unknown>,
       ])
     ).rejects.toBeInstanceOf(SyntaxError);
+  });
+
+  test("is how many rows a statement answered, or changed", async () => {
+    const results = [{ rows: [{}, {}] }, { rows: [], rowCount: 4 }];
+    const counted = (step: number, count: "rows" | "rowCount") =>
+      run(
+        async () => results,
+        plan({ answer: { as: "count", step, count } }),
+        {}
+      );
+    expect(await counted(0, "rows")).toEqual({ count: 2 });
+    expect(await counted(1, "rowCount")).toEqual({ count: 4 });
+    expect(await counted(0, "rowCount")).toEqual({ count: 0 });
+  });
+
+  test("is nothing where the plan answers nothing", async () => {
+    const { send, batches } = recorder([{ n: 1 }]);
+    expect(
+      await run(send, plan({ answer: { as: "void" } }), {})
+    ).toBeUndefined();
+    expect(batches).toHaveLength(1);
+  });
+});
+
+describe("a guard", () => {
+  const guard = (
+    statement: number,
+    more: Partial<PlanGuard> = {}
+  ): PlanGuard => ({
+    statement,
+    model: "user",
+    operation: "update",
+    kind: "nestedWrite",
+    message: `guard of ${statement}`,
+    ...more,
+  });
+  const guards = [
+    guard(0),
+    guard(2, { kind: "foreignKey", relation: "posts" }),
+    guard(3),
+  ];
+  /** What a caller meets where `raised` is what the database answers. */
+  const met = (raised: unknown, held: readonly PlanGuard[] = guards) =>
+    run(() => Promise.reject(raised), plan({ guards: held }), {}).then(
+      () => "answered",
+      (error: unknown) => error
+    );
+  const POSTGRES =
+    'invalid input syntax for type integer: "__viborm_assert__1"';
+  const SQLITE = "bad JSON path: '__viborm_assert__1'";
+  const MYSQL =
+    'Invalid JSON text in argument 1 to function json_extract: "Invalid value." at position 0.';
+
+  test.each([
+    ["PostgreSQL", new Error(POSTGRES)],
+    ["SQLite", new Error(SQLITE)],
+    ["D1", new Error(`D1_ERROR: ${SQLITE}: SQLITE_ERROR`)],
+    ["a driver", new Error("query failed", { cause: new Error(SQLITE) })],
+  ])("is told by its number on %s", async (_, raised) => {
+    const error = await met(raised);
+    expect(isProgramError(error)).toBe(true);
+    expect(error).toMatchObject({
+      code: "ASSERTION_FAILED",
+      message: "guard of 2",
+      model: "user",
+      operation: "update",
+      path: "posts",
+      meta: { kind: "foreignKey" },
+    });
+    expect((error as Error).cause).toBe(raised);
+  });
+
+  test("is told by the statement that failed on MySQL", async () => {
+    const failing = (more: object, statement?: number) => {
+      const error = Object.assign(new Error("failed"), more);
+      if (statement !== undefined) failedStatementIndex.set(error, statement);
+      return error;
+    };
+    for (const more of [
+      { message: MYSQL },
+      { message: "Texte JSON invalide", errno: 3141 },
+      { cause: new Error(MYSQL) },
+      { cause: { errno: 3141 } },
+    ])
+      expect(await met(failing(more, 3))).toMatchObject({
+        code: "ASSERTION_FAILED",
+        message: "guard of 3",
+      });
+    // The same failure of a statement that is no guard's is the caller's.
+    const own = failing({ message: MYSQL }, 1);
+    expect(await met(own)).toBe(own);
+    // Which statement failed is not known, so all guards must say the same.
+    const unknown = failing({ message: MYSQL });
+    expect(await met(unknown)).toBe(unknown);
+    const alike = { message: "alike" };
+    expect(
+      await met(unknown, [guard(0, alike), guard(2, alike)])
+    ).toMatchObject({ code: "ASSERTION_FAILED", message: "alike" });
+  });
+
+  test.each<[Partial<PlanGuard>, Partial<ProgramError>]>([
+    [
+      { kind: "notFound" },
+      { code: "NOT_FOUND", message: "update found no user." },
+    ],
+    [
+      { kind: "forbidden", reason: "not yours" },
+      {
+        code: "FORBIDDEN",
+        message: "not yours",
+        meta: { kind: "forbidden", reason: "not yours" },
+      },
+    ],
+    [
+      { kind: "forbidden" },
+      {
+        code: "FORBIDDEN",
+        message: "update on user is forbidden.",
+        meta: { kind: "forbidden" },
+      },
+    ],
+    [
+      { kind: "transaction" },
+      {
+        code: "ASSERTION_FAILED",
+        message: "guard of 0",
+        meta: { kind: "transaction" },
+      },
+    ],
+  ])("raises what it stands for: %o", async (more, refusal) => {
+    expect(
+      await met(new Error("__viborm_assert__0"), [guard(0, more)])
+    ).toMatchObject({ model: "user", operation: "update", ...refusal });
+  });
+
+  test("leaves every other failure as it came", async () => {
+    for (const raised of [
+      new Error("connection lost"),
+      Object.assign(new Error("duplicate key"), { errno: 1062 }),
+      "a text",
+      undefined,
+    ])
+      expect(await met(raised)).toBe(raised);
+    const unguarded = new Error(POSTGRES);
+    expect(await met(unguarded, [])).toBe(unguarded);
+    const lost: Send = () => Promise.reject(unguarded);
+    await expect(run(lost, plan({}), {})).rejects.toBe(unguarded);
   });
 });

@@ -482,8 +482,9 @@ with. Choosing the representation belongs one layer up, to
 column type.
 
 `primitives/id-formats-core.ts` owns the formats themselves: bytes, texts,
-alphabets, lengths, entropy. It imports nothing and raises through the caller's
-`RefuseId`; `id-formats.ts` binds the schema builder's `ValidationError` to it.
+alphabets, lengths, entropy, the ULID sequence. It imports nothing and judges
+nothing it assembles; `id-formats.ts` refuses, with the schema builder's
+`ValidationError`, a length, an instant or a runtime a format has no value for.
 
 `primitives/iso-core.ts` and `primitives/json-core.ts` own which ISO texts and
 JSON documents are admitted, and their canonical form; `iso.ts` and `json.ts`

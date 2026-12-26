@@ -1,5 +1,5 @@
 import { type Sql, sql } from "@sql";
-import type { BatchReferenceSqlAdapter } from "../adapter-core-types";
+import type { BatchId, BatchReferenceSqlAdapter } from "../adapter-core-types";
 
 /**
  * The batch reference scratch table's name. The SQLite adapter spells it from
@@ -73,7 +73,7 @@ export function createMySqlBatchRefs(
 
 function createBatchRefs(
   config: BatchRefsConfig & {
-    store: (batchId: string, key: string, valueSql: Sql) => Sql;
+    store: (batchId: BatchId, key: string, valueSql: Sql) => Sql;
   }
 ): BatchReferenceSqlAdapter {
   const lastInsertId = config.lastInsertId;
@@ -101,7 +101,7 @@ function createBatchRefs(
       sql`(SELECT ${config.valueColumn} FROM ${config.table} WHERE ${config.batchIdColumn} = ${batchId} AND ${config.keyColumn} = ${key} ${sql.raw`LIMIT 1`})`,
     ...(lastInsertId
       ? {
-          storeLastInsertId: (batchId: string, key: string) =>
+          storeLastInsertId: (batchId: BatchId, key: string) =>
             config.store(batchId, key, lastInsertId()),
         }
       : {}),

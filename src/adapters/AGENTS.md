@@ -199,9 +199,10 @@ reason `decimalCast` was: a relation key whose value does not exist at build
 time cannot go through `literals.id`. The engine that replaced the one that
 needed it has no such value — a located key is a raw column sub-select, already
 physical — so `idCast` has NO engine caller since the Raptor 3 port
-(`query-engine/raptor3/shared/identifier.ts`). It remains a declared member,
-pinned by `tests/contracts/adapters/identifier-storage.core.test.ts`, until its
-owner retires or re-adopts it.
+(`query-engine/raptor3/shared/identifier.ts`). Its caller is
+`shared/program-batch.ts`, whose references keep an identifier as text between
+two statements of a program; `tests/contracts/adapters/identifier-storage.core.test.ts`
+pins it.
 
 The engine's half: `result.idRepresentation` is read once per column into the
 projection leaf; `literals.id` is the one binding (`Queries.scalarValue`); and

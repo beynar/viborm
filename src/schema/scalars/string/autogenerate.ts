@@ -1,6 +1,5 @@
-// biome-ignore-all lint/suspicious/noBitwiseOperators: NanoID selects a
-// character with `byte & 63`, the ULID counter carries a byte at a time, and
-// CUID2's digest is read as one big-endian integer. All three are bit layouts.
+// biome-ignore-all lint/suspicious/noBitwiseOperators: CUID2's digest is read
+// as one big-endian integer, which is a bit layout.
 
 /**
  * The six identifier generators a string scalar can declare.
@@ -23,11 +22,9 @@ import {
   KSUID_PAYLOAD_LENGTH,
   ksuidBytes,
   MAX_RANDOM_BYTES,
-  NANOID_ALPHABET,
   NANOID_DEFAULT_LENGTH,
   randomBytes,
   refuseId,
-  ULID_RANDOM_LENGTH,
   UUID_BYTE_LENGTH,
   UUIDV7_RANDOM_LENGTH,
   ulidBytes,
@@ -37,8 +34,9 @@ import {
 // Read from the core: every byte string below was built at its format's width.
 import {
   bytesToKsuid,
-  bytesToUlid,
+  bytesToNanoid,
   bytesToUuid,
+  createUlidGenerator,
 } from "@validation/primitives/id-formats-core";
 import { sha3_512 } from "@validation/primitives/sha3";
 
@@ -80,40 +78,16 @@ export const defaultUuidV7 = (prefix?: string) =>
 // ULID
 // =============================================================================
 
-function incrementUlidRandom(random: Uint8Array): Uint8Array {
-  const next = Uint8Array.from(random);
-  for (let i = next.length - 1; i >= 0; i--) {
-    const inc = next[i]! + 1;
-    next[i] = inc;
-    if (inc <= 255) return next;
-  }
-  return refuseId(
-    "s.string().ulid",
-    "generate",
-    "ULID millisecond sequence exhausted (2^80)"
-  );
-}
-
-export function createUlidGenerator(
-  options: { now?: () => number; random?: (length: number) => Uint8Array } = {}
-): () => string {
-  const now = options.now ?? Date.now;
-  const draw = options.random ?? ((length) => randomBytes(length, "ulid"));
-  let lastTime: number | undefined;
-  let lastRandom: Uint8Array;
-  return () => {
-    const time = now();
-    if (lastTime !== undefined && time <= lastTime) {
-      lastRandom = incrementUlidRandom(lastRandom);
-    } else {
-      lastTime = time;
-      lastRandom = draw(ULID_RANDOM_LENGTH);
-    }
-    return bytesToUlid(ulidBytes(lastTime, lastRandom));
-  };
-}
-
-const nextUlid = /*#__PURE__*/ createUlidGenerator();
+const nextUlid = /*#__PURE__*/ createUlidGenerator(
+  ulidBytes,
+  (length) => randomBytes(length, "ulid"),
+  () =>
+    refuseId(
+      "s.string().ulid",
+      "generate",
+      "ULID millisecond sequence exhausted (2^80)"
+    )
+);
 
 export const defaultUlid = (prefix?: string) => prefixed(prefix, nextUlid);
 
@@ -152,13 +126,7 @@ export const defaultNanoid = (length?: number, prefix?: string) => {
       `nanoid length must be an integer 1..${MAX_RANDOM_BYTES}; got ${size}`
     );
   }
-  return () => {
-    let id = "";
-    for (const byte of randomBytes(size, "nanoid")) {
-      id += NANOID_ALPHABET.charAt(byte & 63);
-    }
-    return applyIdPrefix(prefix, id);
-  };
+  return prefixed(prefix, () => bytesToNanoid(randomBytes(size, "nanoid")));
 };
 
 // =============================================================================

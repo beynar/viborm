@@ -31,6 +31,20 @@ import {
   describeIdDomain,
 } from "@validation/primitives/id-codec";
 import {
+  applyIdPrefix,
+  bytesToKsuid,
+  bytesToNanoid,
+  bytesToUuid,
+  createUlidGenerator,
+  KSUID_PAYLOAD_LENGTH,
+  ksuidBytes,
+  NANOID_DEFAULT_LENGTH,
+  randomBytes,
+  UUIDV7_RANDOM_LENGTH,
+  ulidBytes,
+  uuidV7Bytes,
+} from "@validation/primitives/id-formats-core";
+import {
   validateIsoDate,
   validateIsoTime,
   validateIsoTimestamp,
@@ -38,15 +52,17 @@ import {
 import { validateJsonDocument } from "@validation/primitives/json-core";
 import type { ValidationResult } from "@validation/types";
 import { isRecord, isUint8Array } from "@validation/value-guards";
-import { ProgramError } from "./error";
+import { failedStatementIndex, ProgramError } from "./error";
 import type {
   CompiledPlan,
   Fragment,
+  GenKind,
   InputSlot,
   PlanAnswer,
   PlanBind,
   PlanChoice,
   PlanConst,
+  PlanGuard,
   PlanStatement,
   Send,
   SendQuery,
@@ -54,23 +70,26 @@ import type {
 } from "./types";
 
 type Plan = CompiledPlan<unknown, unknown>;
-/** The admitted inputs, in the order `plan.inputs` declares them. */
-type Values = readonly unknown[];
+/**
+ * The admitted inputs, in the order `plan.inputs` declares them; after them the
+ * call's instant and what its `gen` binds made, once one is read.
+ */
+type Values = unknown[];
 
 /** One entry of `plan.binds`, ready to be read for a call. */
 interface Bind {
   /** The one parameter it is. */
   one(values: Values): unknown;
   /** The parameters of its list's members. */
-  each(values: Values): unknown[];
+  each(values: Values): unknown;
 }
 
 /** What a plan answers alike for every call. */
 interface Prepared {
   readonly names: ReadonlySet<string>;
   readonly binds: readonly Bind[];
-  /** The reader of the rows, for what this call chose. */
-  reader(chosen: readonly string[]): Reader;
+  /** The reader of the rows, for what this call chose. No answer of rows, none. */
+  readonly reader?: (chosen: readonly string[]) => Reader;
 }
 
 const preparedPlans = new WeakMap<Plan, Prepared>();
@@ -78,7 +97,7 @@ const preparedPlans = new WeakMap<Plan, Prepared>();
 /**
  * Runs `plan` with `inputs` over `send`, and answers what the operation it was
  * compiled from answers. An input is refused before anything is sent; an error
- * of `send` is not touched.
+ * of `send` is not touched, but where a guard of the plan failed.
  */
 export async function run<TInput, TResult>(
   send: Send,
@@ -104,22 +123,28 @@ export async function run<TInput, TResult>(
     names
   );
   const chosen = choose(plan.choices, values);
-  const results = await send(
-    plan.statements.map((statement) =>
-      write(statement, plan, binds, values, chosen)
-    )
+  const batch = plan.statements.map((statement) =>
+    write(statement, plan, binds, values, chosen)
   );
-  return answer(plan.answer, results, reader(chosen), chosen) as TResult;
+  let results: readonly SendResult[];
+  try {
+    results = await send(batch);
+  } catch (error) {
+    throw attributed(error, plan.guards);
+  }
+  return answer(plan.answer, results, reader, chosen) as TResult;
 }
 
 function prepare(plan: Plan): Prepared {
-  const { profile } = plan;
+  const { profile, answer } = plan;
   return {
     names: new Set(plan.inputs.map((slot) => slot.name)),
-    binds: plan.binds.map((bind) => prepareBind(bind, plan)),
-    reader: prepareReader(plan.answer.shape, {
-      profile,
-      fieldReader: transportReader(profile),
+    binds: plan.binds.map((bind, index) => prepareBind(bind, plan, index)),
+    ...("shape" in answer && {
+      reader: prepareReader(answer.shape, {
+        profile,
+        fieldReader: transportReader(profile),
+      }),
     }),
   };
 }
@@ -131,7 +156,7 @@ function prepare(plan: Plan): Prepared {
 function prepareReader(
   shape: Shape,
   runtime: DecodeRuntime
-): Prepared["reader"] {
+): NonNullable<Prepared["reader"]> {
   const deciding: number[] = [];
   const walk = (backwards: (choice: number) => boolean): string =>
     JSON.stringify(shape, function (key, value: unknown) {
@@ -162,10 +187,55 @@ function prepareReader(
   };
 }
 
-function prepareBind(bind: PlanBind, { inputs, dialect }: Plan): Bind {
+/** What each kind makes, of the call's instant or of its own. */
+const GENERATE: Readonly<
+  Record<GenKind, (instant: string, length?: number) => string>
+> = {
+  now: (instant) => instant,
+  date: (instant) => instant.slice(0, 10),
+  time: (instant) => instant.slice(11, 19),
+  uuid: () => crypto.randomUUID(),
+  uuidv7: () =>
+    bytesToUuid(uuidV7Bytes(Date.now(), randomBytes(UUIDV7_RANDOM_LENGTH))),
+  ulid: /*#__PURE__*/ createUlidGenerator(ulidBytes, randomBytes, () => {
+    throw new Error("ULID exhausted");
+  }),
+  ksuid: () =>
+    bytesToKsuid(
+      ksuidBytes(
+        Math.floor(Date.now() / 1000),
+        randomBytes(KSUID_PAYLOAD_LENGTH)
+      )
+    ),
+  nanoid: (_instant, length = NANOID_DEFAULT_LENGTH) =>
+    bytesToNanoid(randomBytes(length)),
+};
+
+function prepareBind(
+  bind: PlanBind,
+  { inputs, dialect }: Plan,
+  index: number
+): Bind {
   if (bind.k === "const") {
     const constant = revive(bind.v);
-    return { one: () => constant, each: () => constant as unknown[] };
+    const one = () => constant;
+    return { one, each: one };
+  }
+  if (bind.k === "gen") {
+    const { g, prefix, length } = bind;
+    // An identifier's own kind is no scalar's, and it is sent as its text.
+    const spec = bind.spec ?? { type: g === "now" ? "datetime" : g };
+    const clock = inputs.length;
+    const own = clock + 1 + index;
+    const one = (values: Values) => {
+      const instant = (values[clock] ??= new Date().toISOString()) as string;
+      return (values[own] ??= encodeWireScalar(
+        applyIdPrefix(prefix, GENERATE[g](instant, length)),
+        spec,
+        dialect
+      ));
+    };
+    return { one, each: one };
   }
   const { i, abs, pgArray } = bind;
   const slot = inputs[i]!;
@@ -231,8 +301,22 @@ function refuseInput(path: string, problem: string): never {
   });
 }
 
-/** The logical value one input names, in the spelling the encoders take. */
+const ZERO = /^-?0(?:\.0+)?$/;
+
 function admit(
+  slot: InputSlot,
+  value: unknown,
+  dialect: WireDialect,
+  path: string
+): unknown {
+  const admitted = admitKind(slot, value, dialect, path);
+  return slot.nonZero && ZERO.test(String(admitted))
+    ? refuseInput(path, "cannot be zero")
+    : admitted;
+}
+
+/** The logical value one input names, in the spelling the encoders take. */
+function admitKind(
   slot: InputSlot,
   value: unknown,
   dialect: WireDialect,
@@ -363,7 +447,7 @@ function write(
       else if ("i" in part) sql += inlineInteger(binds[part.i]!.one(values));
       else if ("e" in part) {
         const [before, after] = part.w ?? ["", ""];
-        sql += binds[part.e]!.each(values)
+        sql += (binds[part.e]!.each(values) as unknown[])
           .map((member) => before + place(member) + after)
           .join(", ");
       } else sql += text(part.b[chosen[part.c]!]!);
@@ -395,13 +479,83 @@ function inlineInteger(value: unknown): string {
   );
 }
 
+/**
+ * The refusal of the guard whose failure `error` is, or else `error` itself. A
+ * driver wraps what its client raised, so its cause is read with it.
+ */
+function attributed(
+  error: unknown,
+  guards: readonly PlanGuard[] = []
+): unknown {
+  const { message, errno, cause } = (error ?? {}) as Raised & {
+    readonly cause?: Raised;
+  };
+  const said = `${message} ${cause?.message} ${errno ?? cause?.errno}`;
+  const named = ASSERTED.exec(said);
+  const failed = failedStatementIndex.get(error as object);
+  const suspects = guards.filter((guard, index) =>
+    named
+      ? index === Number(named[1])
+      : INVALID_JSON.test(said) &&
+        (failed ?? guard.statement) === guard.statement
+  );
+  const refusals = new Set(
+    suspects.map((guard) => JSON.stringify({ ...guard, statement: 0 }))
+  );
+  // Suspects that would not refuse alike leave the failure as it came.
+  return refusals.size === 1 ? guardError(suspects[0]!, error) : error;
+}
+
+interface Raised {
+  readonly message?: unknown;
+  readonly errno?: unknown;
+}
+/** The number of the guard, in the failure PostgreSQL and SQLite word. */
+const ASSERTED = /__viborm_assert__(\d+)/;
+/** MySQL's own words, or its number (3141) where they are translated. */
+const INVALID_JSON = /Invalid JSON text| 3141$/;
+
+function guardError(
+  { kind, message, model, operation, reason, relation: path }: PlanGuard,
+  cause: unknown
+): ProgramError {
+  const facts = { model, operation, cause };
+  if (kind === "notFound") return missing(facts);
+  return kind === "forbidden"
+    ? new ProgramError(
+        "FORBIDDEN",
+        reason ?? `${operation} on ${model} is forbidden.`,
+        { ...facts, meta: { kind, reason } }
+      )
+    : new ProgramError("ASSERTION_FAILED", message, {
+        ...facts,
+        path,
+        meta: { kind },
+      });
+}
+
+const missing = (facts: {
+  readonly model: string;
+  readonly operation: string;
+  readonly cause?: unknown;
+}): ProgramError =>
+  new ProgramError(
+    "NOT_FOUND",
+    `${facts.operation} found no ${facts.model}.`,
+    facts
+  );
+
 function answer(
   plan: PlanAnswer,
   results: readonly SendResult[],
-  read: Reader,
+  reader: Prepared["reader"],
   chosen: readonly string[]
 ): unknown {
-  const { rows } = results[plan.step]!;
+  if (plan.as === "void") return;
+  const { rows, rowCount = 0 } = results[plan.step]!;
+  if (plan.as === "count")
+    return { count: plan.count === "rows" ? rows.length : rowCount };
+  const read = reader!(chosen);
   try {
     if (plan.as === "many") {
       const { reversed } = plan;
@@ -419,12 +573,7 @@ function answer(
     throw unreadable(error, plan.step);
   }
   const { required, empty } = plan;
-  if (required)
-    throw new ProgramError(
-      "NOT_FOUND",
-      `${required.operation} found no ${required.model}.`,
-      required
-    );
+  if (required) throw missing(required);
   // The caller owns its answer, so an empty record is a fresh one.
   return typeof empty === "object" && empty !== null ? {} : empty;
 }

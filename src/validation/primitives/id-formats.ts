@@ -3,21 +3,24 @@
  *
  * `id-formats-core.ts` owns what a UUID, a ULID and a KSUID are; this module
  * owns the one error a refusal is here, a `ValidationError` naming the builder,
- * for every length, instant and entropy the core cannot serve.
+ * for every length, instant and entropy a format has no value for.
  */
 
 import { ValidationError } from "@errors";
 import {
   KSUID_BYTE_LENGTH,
-  ksuidBytes as ksuidBytesOr,
+  KSUID_EPOCH_SECONDS,
+  ksuidBytes as ksuidLayout,
   bytesToKsuid as ksuidText,
-  randomBytes as randomBytesOr,
+  MAX_KSUID_UNIX_SECONDS,
+  MAX_MILLISECOND_TIMESTAMP,
+  randomBytes as randomBytesOf,
   ULID_BYTE_LENGTH,
   UUID_BYTE_LENGTH,
-  ulidBytes as ulidBytesOr,
+  ulidBytes as ulidLayout,
   bytesToUlid as ulidText,
   bytesToUuid as uuidText,
-  uuidV7Bytes as uuidV7BytesOr,
+  uuidV7Bytes as uuidV7Layout,
 } from "./id-formats-core";
 
 export {
@@ -67,21 +70,59 @@ export function refuseId(
   ]);
 }
 
-export const randomBytes = (length: number, format: string): Uint8Array =>
-  randomBytesOr(length, format, refuseId);
+/** {@link randomBytesOf}, or a refusal naming the generator that asked. */
+export function randomBytes(length: number, format: string): Uint8Array {
+  if (typeof globalThis.crypto?.getRandomValues !== "function")
+    refuseId(
+      `s.string().${format}`,
+      "generate",
+      `Cannot generate ${format}: crypto.getRandomValues unavailable`
+    );
+  return randomBytesOf(length);
+}
 
-export const uuidV7Bytes = (
+function assertInstant(
+  format: string,
+  label: string,
+  time: number,
+  min: number,
+  max: number
+): void {
+  if (!Number.isInteger(time) || time < min || time > max) {
+    refuseId(
+      `s.string().${format}`,
+      "generate",
+      `${label} timestamp must be integer in ${min}..${max}; got ${time}`
+    );
+  }
+}
+
+export function uuidV7Bytes(
   timeMillis: number,
   random: Uint8Array
-): Uint8Array => uuidV7BytesOr(timeMillis, random, refuseId);
+): Uint8Array {
+  assertInstant("uuidv7", "uuidv7", timeMillis, 0, MAX_MILLISECOND_TIMESTAMP);
+  return uuidV7Layout(timeMillis, random);
+}
 
-export const ulidBytes = (timeMillis: number, random: Uint8Array): Uint8Array =>
-  ulidBytesOr(timeMillis, random, refuseId);
+export function ulidBytes(timeMillis: number, random: Uint8Array): Uint8Array {
+  assertInstant("ulid", "ulid", timeMillis, 0, MAX_MILLISECOND_TIMESTAMP);
+  return ulidLayout(timeMillis, random);
+}
 
-export const ksuidBytes = (
+export function ksuidBytes(
   unixSeconds: number,
   payload: Uint8Array
-): Uint8Array => ksuidBytesOr(unixSeconds, payload, refuseId);
+): Uint8Array {
+  assertInstant(
+    "ksuid",
+    "KSUID",
+    unixSeconds,
+    KSUID_EPOCH_SECONDS,
+    MAX_KSUID_UNIX_SECONDS
+  );
+  return ksuidLayout(unixSeconds, payload);
+}
 
 function assertByteLength(
   bytes: Uint8Array,

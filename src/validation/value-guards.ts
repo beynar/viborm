@@ -57,10 +57,10 @@ export function isUint8Array(value: unknown): value is Uint8Array {
   );
 }
 
-const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
+const arrayBufferByteLength = /*#__PURE__*/ Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
   "byteLength"
-)!.get!;
+)!;
 
 /**
  * Identifies an ArrayBuffer — including one from another realm — by its
@@ -78,7 +78,7 @@ export function isArrayBuffer(value: unknown): value is ArrayBuffer {
     ) {
       return false;
     }
-    arrayBufferByteLength.call(value);
+    arrayBufferByteLength.get!.call(value);
     return true;
   } catch {
     return false;

@@ -40,6 +40,7 @@ import {
   ksuidToBytes,
   NANOID_ALPHABET,
   NANOID_DEFAULT_LENGTH,
+  ULID_BYTE_LENGTH,
   UUID_BYTE_LENGTH,
   UUID_TEXT,
   ulidToBytes,
@@ -53,13 +54,27 @@ import {
 /** The six string generators that name an identifier domain. */
 export type IdFormat = "uuid" | "uuidv7" | "ulid" | "ksuid" | "nanoid" | "cuid";
 
-const ID_FORMATS: ReadonlySet<string> = new Set<IdFormat>(
-  "uuid uuidv7 ulid ksuid nanoid cuid".split(" ") as IdFormat[]
-);
+/** A compact format's bytes: how many, and both ways between them and its text. */
+type CompactId = readonly [
+  width: number,
+  toBytes: (text: string) => Uint8Array | undefined,
+  toText: (bytes: Uint8Array) => string,
+];
+const UUID: CompactId = [UUID_BYTE_LENGTH, uuidToBytes, bytesToUuid];
+
+/** Every format, with its bytes where it has some. */
+const ID_FORMATS: Readonly<Record<IdFormat, CompactId | undefined>> = {
+  uuid: UUID,
+  uuidv7: UUID,
+  ulid: [ULID_BYTE_LENGTH, ulidToBytes, bytesToUlid],
+  ksuid: [KSUID_BYTE_LENGTH, ksuidToBytes, bytesToKsuid],
+  nanoid: undefined,
+  cuid: undefined,
+};
 
 /** Whether a generator kind names an identifier domain. */
 export function isIdFormat(kind: string | undefined): kind is IdFormat {
-  return kind !== undefined && ID_FORMATS.has(kind);
+  return kind !== undefined && Object.hasOwn(ID_FORMATS, kind);
 }
 
 /**
@@ -287,11 +302,7 @@ export interface IdentifierColumn {
 }
 
 export function idByteLength(format: IdFormat): number | undefined {
-  return format === "ksuid"
-    ? KSUID_BYTE_LENGTH
-    : format === "uuid" || format === "uuidv7" || format === "ulid"
-      ? UUID_BYTE_LENGTH
-      : undefined;
+  return ID_FORMATS[format]?.[0];
 }
 
 export function encodePhysicalId(
@@ -303,14 +314,7 @@ export function encodePhysicalId(
   if (canonical === undefined || representation === "text") return canonical;
   const payload = payloadOf(canonical, domain)!;
   if (representation === "uuid") return payload;
-  const { format } = domain;
-  return format === "ulid"
-    ? ulidToBytes(payload)
-    : format === "ksuid"
-      ? ksuidToBytes(payload)
-      : format === "uuid" || format === "uuidv7"
-        ? uuidToBytes(payload)
-        : undefined;
+  return ID_FORMATS[domain.format]?.[1](payload);
 }
 
 export function decodePhysicalId(
@@ -326,14 +330,8 @@ export function decodePhysicalId(
       : undefined;
   }
   const { bytes } = normalizeBinaryValue(physical);
-  if (bytes === undefined || bytes.length !== idByteLength(domain.format))
-    return undefined;
-  return applyIdPrefix(
-    prefix,
-    domain.format === "ulid"
-      ? bytesToUlid(bytes)
-      : domain.format === "ksuid"
-        ? bytesToKsuid(bytes)
-        : bytesToUuid(bytes)
-  );
+  const compact = ID_FORMATS[domain.format];
+  return bytes && compact && bytes.length === compact[0]
+    ? applyIdPrefix(prefix, compact[2](bytes))
+    : undefined;
 }

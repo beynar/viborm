@@ -6,6 +6,7 @@ import {
   UnsupportedOperationError,
   ValidationError,
 } from "@errors";
+import { createFailureError } from "@query-engine/batch-error-attribution";
 import { PendingOperation } from "@query-engine/pending-operation";
 import type { QueryEngine } from "@query-engine/query-engine";
 import type { Operation } from "@query-engine/raptor3/shared/schema";
@@ -16,7 +17,7 @@ import { isProgramError, type ProgramError } from "./error";
 import { Hole, type InputShape, type ProgramInput } from "./input";
 import { run } from "./run";
 import { refuse } from "./token";
-import type { CompiledPlan } from "./types";
+import type { CompiledPlan, GuardFailureKind } from "./types";
 
 /** An operation compiled once: called with its inputs, it answers what the operation answers. */
 export interface Program<TInput, TResult> {
@@ -104,12 +105,34 @@ function askedOf(
 
 /** What the library raises where the operation itself is asked. */
 export function asLibraryError(
-  { code, message, path, meta }: ProgramError,
-  { model, operation, verb }: Asked
+  error: ProgramError,
+  { verb, ...asked }: Asked
 ): Error {
+  // A guard names the model and the operation it stands for.
+  const { code, message, path, meta } = error;
+  const { model = asked.model, operation = asked.operation } = error;
   switch (code) {
     case "NOT_FOUND":
       return new NotFoundError(model, operation);
+    case "FORBIDDEN":
+    case "ASSERTION_FAILED": {
+      const { kind, reason } = meta as {
+        kind: GuardFailureKind;
+        reason?: string;
+      };
+      return createFailureError(
+        {
+          // The library's own name for what is no other failure.
+          kind: kind === "transaction" ? "query" : kind,
+          message,
+          reason,
+          relation: path,
+          raceable: false,
+        },
+        model,
+        operation
+      );
+    }
     case "INVALID_INPUT":
       return new ValidationError(verb, [{ path: path ?? "", message }], {
         meta: { model },

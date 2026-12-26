@@ -15,6 +15,7 @@ import {
   pgliteTextTemporals,
   pgTextTemporals,
 } from "@adapters/shared/wire-text";
+import { failedStatementIndex } from "./error";
 import type { Send, SendQuery, SendResult } from "./types";
 
 type Rows = readonly Record<string, unknown>[];
@@ -28,6 +29,22 @@ interface Session {
   close(unusable: boolean): void;
 }
 
+/** Runs `batch` one after the other, and remembers which statement failed. */
+export async function inOrder(
+  batch: readonly SendQuery[],
+  query: (query: SendQuery) => Promise<SendResult>
+): Promise<SendResult[]> {
+  const results: SendResult[] = [];
+  try {
+    for (const each of batch) results.push(await query(each));
+    return results;
+  } catch (error) {
+    if (error && typeof error === "object")
+      failedStatementIndex.set(error, results.length);
+    throw error;
+  }
+}
+
 async function sendOver(
   session: Session,
   batch: readonly SendQuery[]
@@ -37,8 +54,7 @@ async function sendOver(
     if (batch.length === 1) return [await session.query(batch[0]!)];
     try {
       await session.control("BEGIN");
-      const results: SendResult[] = [];
-      for (const query of batch) results.push(await session.query(query));
+      const results = await inOrder(batch, session.query);
       await session.control("COMMIT");
       return results;
     } catch (error) {
@@ -167,11 +183,9 @@ function pgliteSend(client: PGliteClient): Send {
   };
   return async (batch) => {
     if (batch.length === 1) return [await query(client, batch[0]!)];
-    return client.transaction(async (tx) => {
-      const results: SendResult[] = [];
-      for (const each of batch) results.push(await query(tx, each));
-      return results;
-    });
+    return client.transaction((tx) =>
+      inOrder(batch, (each) => query(tx, each))
+    );
   };
 }
 

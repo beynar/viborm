@@ -70,6 +70,8 @@ export interface InputSlot {
   readonly optional?: true;
   readonly nullable?: true;
   readonly nonNegative?: true;
+  /** What a column is divided by. */
+  readonly nonZero?: true;
   /** Always present on a `decimal`. */
   readonly decimal?: DecimalDescriptor;
   /** The identifier domain of a `string`. */
@@ -78,7 +80,21 @@ export interface InputSlot {
   readonly enumValues?: readonly string[];
 }
 
-/** One parameter: a constant, or the input `i` as the database is sent it. */
+/** What a call makes for itself: its own instant, or an identifier. */
+export type GenKind =
+  | "now"
+  | "date"
+  | "time"
+  | "uuid"
+  | "uuidv7"
+  | "ulid"
+  | "ksuid"
+  | "nanoid";
+
+/**
+ * One parameter: a constant, the input `i` as the database is sent it, or what
+ * the call generates, once however many statements bind it.
+ */
 export type PlanBind =
   | { readonly k: "const"; readonly v: PlanConst }
   | {
@@ -90,6 +106,15 @@ export type PlanBind =
       readonly abs?: true;
       /** A list as PostgreSQL's array text, for `= ANY($1::type[])`. */
       readonly pgArray?: true;
+    }
+  | {
+      readonly k: "gen";
+      readonly g: GenKind;
+      readonly prefix?: string;
+      /** Of a `nanoid`. */
+      readonly length?: number;
+      /** The column it meets, where its own kind does not say how it travels. */
+      readonly spec?: WireScalarSpec;
     };
 
 /**
@@ -153,8 +178,41 @@ export interface PlanStatement {
   readonly parts: readonly Fragment[];
 }
 
-/** Which rows answer the call, and how they are read. */
-export interface PlanAnswer {
+export type GuardFailureKind =
+  | "notFound"
+  | "forbidden"
+  | "foreignKey"
+  | "nestedWrite"
+  | "transaction";
+
+/**
+ * A statement that fails on purpose where what it asserts does not hold, and
+ * the refusal its failure is. Its position in `plan.guards` is the number its
+ * failure names (`indexedAssertion`).
+ */
+export interface PlanGuard {
+  readonly statement: number;
+  readonly model: string;
+  readonly operation: string;
+  readonly kind: GuardFailureKind;
+  readonly message: string;
+  readonly relation?: string;
+  /** Why a `forbidden` is, where the operation alone does not say it. */
+  readonly reason?: string;
+}
+
+/** What answers the call: rows and how they are read, how many, or nothing. */
+export type PlanAnswer =
+  | PlanRows
+  | {
+      readonly as: "count";
+      readonly step: number;
+      /** The rows the statement returned, or the count its client answers. */
+      readonly count: "rows" | "rowCount";
+    }
+  | { readonly as: "void" };
+
+interface PlanRows {
   /** The statement whose rows they are. */
   readonly step: number;
   /** Every row, the first, or one field of the first. */
@@ -187,6 +245,7 @@ export interface CompiledPlan<
   readonly binds: readonly PlanBind[];
   readonly choices: readonly PlanChoice[];
   readonly statements: readonly PlanStatement[];
+  readonly guards?: readonly PlanGuard[];
   readonly answer: PlanAnswer;
   /** What `run` takes and answers. Never present: types alone carry it. */
   readonly "~types"?: { readonly input: TInput; readonly result: TResult };

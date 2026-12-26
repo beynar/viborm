@@ -4,7 +4,8 @@ import { UnsupportedOperationError } from "@errors";
 import { createOperationExecutionContext } from "@query-engine/execution-context";
 import { Sql } from "@sql";
 import type { Asked } from "./compile";
-import type { Send, SendQuery, SendResult } from "./types";
+import { inOrder } from "./send";
+import type { Send, SendQuery } from "./types";
 
 /**
  * A statement already written, its placeholders numbered by the runner. It is
@@ -49,12 +50,8 @@ export function driverSend(
         context
       );
     return driver.withTransaction(
-      async (tx) => {
-        const results: SendResult[] = [];
-        for (const query of batch)
-          results.push(await tx._execute(new WrittenSql(query), context));
-        return results;
-      },
+      (tx) =>
+        inOrder(batch, (query) => tx._execute(new WrittenSql(query), context)),
       undefined,
       context
     );
