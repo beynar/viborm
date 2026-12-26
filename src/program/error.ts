@@ -52,9 +52,10 @@ export class ProgramError extends Error {
     message: string,
     facts: ProgramErrorFacts = {}
   ) {
-    super(message, facts);
+    const { cause, ...rest } = facts;
+    super(message, cause === undefined ? undefined : { cause });
     this.code = code;
-    Object.assign(this, facts);
+    Object.assign(this, rest);
   }
 }
 

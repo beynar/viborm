@@ -1049,3 +1049,98 @@ describe("a decimal the server gives that no column is compared with", () => {
     );
   });
 });
+
+describe("a step cannot pass on a read-gated field", () => {
+  const governed = base.$extends(
+    permissions({
+      actor: v.object({ admin: v.boolean() }),
+      models: {
+        note: {
+          actions: { read: [], create: [], update: ["read"], full: ["read"] },
+          read: true,
+          create: true,
+          update: true,
+          full: { actor: { admin: true } },
+          fields: { owner: { read: "full" } },
+        },
+      },
+    })
+  );
+  test.each<[string, (db: typeof governed) => unknown]>([
+    [
+      "from findUniqueOrThrow",
+      (db) =>
+        define(db, { id: text }, ({ id }, step) => {
+          const row = step(db.note.findUniqueOrThrow({ where: { id } }));
+          return step(
+            db.note.create({
+              data: { id: "copy", text: row.text, owner: row.owner },
+            })
+          );
+        }),
+    ],
+    [
+      "from findUniqueOrThrow with explicit select",
+      (db) =>
+        define(db, { id: text }, ({ id }, step) => {
+          const row = step(
+            db.note.findUniqueOrThrow({
+              where: { id },
+              select: { id: true, owner: true },
+            })
+          );
+          return step(
+            db.note.create({
+              data: { id: "copy", text: "x", owner: row.owner },
+            })
+          );
+        }),
+    ],
+    [
+      "from update",
+      (db) =>
+        define(db, { id: text }, ({ id }, step) => {
+          const row = step(
+            db.note.update({ where: { id }, data: { rank: 2 } })
+          );
+          return step(
+            db.note.update({ where: { id: "2" }, data: { owner: row.owner } })
+          );
+        }),
+    ],
+  ])("%s is refused when defined", (_, make) => {
+    expect(() => make(governed)).toThrow(
+      "cannot pass on 'owner': a rule gates reading it."
+    );
+  });
+
+  test("an ungated field of the same model still passes on", async () => {
+    await base.note.deleteMany();
+    await base.note.create({
+      data: { id: "1", text: "public", owner: "secret" },
+    });
+    const copy = define(governed, { id: text }, ({ id }, step) => {
+      const row = step(governed.note.findUniqueOrThrow({ where: { id } }));
+      return step(
+        governed.note.create({
+          data: { id: "2", text: row.text },
+          select: { id: true, text: true },
+        })
+      );
+    });
+    const actor = { admin: false };
+    expect(await copy({ id: "1" }, { actor })).toEqual({
+      id: "2",
+      text: "public",
+    });
+    await base.note.delete({ where: { id: "2" } });
+    expect(
+      await run(
+        sqliteSend(raw),
+        crossed(copy.compile()),
+        { id: "1" },
+        { actor }
+      )
+    ).toEqual({ id: "2", text: "public" });
+  });
+});

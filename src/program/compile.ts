@@ -206,8 +206,15 @@ export function compileProgram<TInput, TResult, TBound>(
         return member;
       }) as Input;
       const model = schema.schema[asked.model]!;
+      const extended = extensions.extend(asked, model, said);
+      const gates = extended.scope?.domain.project?.projected(model)?.gates;
+      for (const field of read[index]!)
+        if (gates?.has(field))
+          refuse(
+            `Step ${index} ('${asked.model}.${asked.operation}') cannot pass on '${field}': a rule gates reading it.`
+          );
       const answered = compileStep(script, {
-        ...extensions.extend(asked, model, said),
+        ...extended,
         index,
         asked,
         model,

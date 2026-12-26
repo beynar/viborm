@@ -205,8 +205,9 @@ export function requireWritable(
     );
   // Zero has no quotient, and it is what MySQL generates a key for.
   if (
-    member === "divide" ||
-    (!updates && state.autoGenerate?.kind === "increment")
+    token.input >= 0 &&
+    (member === "divide" ||
+      (!updates && state.autoGenerate?.kind === "increment"))
   )
     plan.state(token, "nonZero", true);
 }

@@ -1101,4 +1101,17 @@ describe("refused when the program is defined", () => {
       )
     ).toMatch("it must read the database before writing");
   });
+  test("dividing by a step reference does not pollute input slots", () => {
+    const plan = define(db, {}, (_, step) => {
+      const row = step(db.account.findUniqueOrThrow({ where: { id: "a" } }));
+      step(
+        db.account.update({
+          where: { id: "b" },
+          data: { balance: { divide: row.balance } },
+        })
+      );
+    }).compile();
+    expect(plan.inputs).toEqual([]);
+    expect(Object.keys(plan.inputs)).toEqual([]);
+  });
 });

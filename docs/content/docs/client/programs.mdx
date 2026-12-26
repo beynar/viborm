@@ -318,6 +318,7 @@ row is locked until the end.
 
 - **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. `if (take > 10)` cannot depend on a call; define two programs, or use an optional input.
 - **Pass every operation to `step`.** An operation you create and neither pass to `step` nor return is not part of the program, and does not run.
+- **Read-gated fields in steps.** A step cannot pass a field whose reading is gated by `permissions()` (`fields: { …: { read: … } }`) to a later step: `define` refuses it so a row's hidden value never leaks across steps.
 - **A plan is for one database.** Its SQL is written for the driver of the client that defined it. Compile again for another one.
 - **Generated values.** UUID, ULID, KSUID and nanoid keys, `now()` and `updatedAt()` are made at each call. CUID2 and a `.default(() => …)` of your own are refused where the program would need them: pass the value as an input.
 - **`upsert`** is refused where it must read the row before it writes: on MySQL, and on a model governed by `permissions()` or `softDelete()`.
