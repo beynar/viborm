@@ -84,6 +84,25 @@ const catalog = {
   readOnly: (db: Governed) => define(db, {}, () => db.ledger.findMany()),
 };
 
+/** The stored transfer over four accounts, for calls made at once. */
+export const versionedTransfers = (driver: AnyDriver) => {
+  const db = baseOf(driver);
+  return {
+    db,
+    transfer: catalog.transfer(governedBy(db, 0)),
+    seed: async () => {
+      await db.policyVersion.create({ data: { id: "current", version: 1 } });
+      await db.account.createMany({
+        data: ["a", "b", "c", "d"].map((id) => ({
+          id,
+          orgId: "o1",
+          balance: 100,
+        })),
+      });
+    },
+  };
+};
+
 /** What one call of a plan is, and what is read after it, each as JSON holds it. */
 export interface Asked {
   /** Run before the plan, for what it writes. */

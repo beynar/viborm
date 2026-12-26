@@ -58,12 +58,12 @@ import { isRecord, isUint8Array } from "@validation/value-guards";
 import { ProgramError } from "./error";
 import type {
   BoundSlot,
-  CompiledPlan,
   Fragment,
   GenKind,
   InputSlot,
   PlanAnswer,
   PlanBind,
+  PlanBody,
   PlanChoice,
   PlanConst,
   PlanGuard,
@@ -74,7 +74,7 @@ import type {
   SendResult,
 } from "./types";
 
-type Plan = CompiledPlan<unknown, unknown, unknown>;
+type Plan = PlanBody<unknown, unknown, unknown>;
 type Given = Readonly<Record<string, unknown>>;
 /**
  * The admitted inputs, in the order `plan.inputs` declares them, then what the
@@ -111,7 +111,7 @@ const preparedPlans = new WeakMap<Plan, Prepared>();
  */
 export async function run<TInput, TResult, TBound>(
   send: Send,
-  plan: CompiledPlan<TInput, TResult, TBound>,
+  plan: PlanBody<TInput, TResult, TBound>,
   ...given: ProgramArguments<NoInfer<TInput>, NoInfer<TBound>>
 ): Promise<TResult> {
   if (plan.v !== 1)
@@ -417,12 +417,13 @@ function admitKind(
         ? refuse("a signed 64-bit integer")
         : value;
     case "decimal": {
-      const { precision, scale } = slot.decimal!;
+      const { decimal } = slot;
+      const domain = decimal
+        ? `, of precision ${decimal.precision} and scale ${decimal.scale}`
+        : "";
       return (
-        admitWireDecimal(value, slot.decimal!) ??
-        refuse(
-          `a Decimal or its text, of precision ${precision} and scale ${scale}`
-        )
+        admitWireDecimal(value, decimal) ??
+        refuse(`a Decimal or its text${domain}`)
       );
     }
     case "datetime":

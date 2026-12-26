@@ -12,7 +12,10 @@ import {
   createClientOmitResolver,
 } from "@client/omit";
 import type { AdmittedArgs, ResolvedArg } from "@extensions/arguments";
-import type { ResolvedExtensionChain } from "@extensions/chain-state";
+import type {
+  ResolvedArgs,
+  ResolvedExtensionChain,
+} from "@extensions/chain-state";
 import { callReads, fold, itemsOf } from "@extensions/layers";
 import type { QueryEngine } from "@query-engine/query-engine";
 import type { PreparedPredicate } from "@query-engine/raptor3/shared/query";
@@ -28,6 +31,7 @@ import {
 } from "@query-engine/raptor3/shared/row-scope";
 import { type Input, memo } from "@query-engine/raptor3/shared/schema";
 import type { AnyModel } from "@schema/model";
+import { isPlainRecord } from "@schema/relation/terminal";
 import { schemaHasDefaultOmit } from "@validation/model/core/projection";
 import type { Asked } from "./compile";
 import type { InputFacts } from "./input";
@@ -105,21 +109,20 @@ export class Extensions {
       given,
       this.#server!.values
     ) ?? { args: given, values: undefined };
-    const handlers = chain.call?.handlers(name, operation);
-    const checked = handlers
-      ? chain.call!.apply(
-          operation,
-          args,
-          handlers,
-          {},
-          name,
-          chain.args,
-          values
-        )
-      : args;
+    // Each says once what it says of every call, and sets no argument.
+    for (const handler of chain.call?.handlers(name, operation) ?? [])
+      chain.call!.apply(
+        operation,
+        shownTo(handler.extension, args) as Input,
+        [handler],
+        {},
+        name,
+        chain.args && staticArgs(chain.args),
+        values
+      );
     const said = this.#omit
-      ? applyClientOmit(model, operation, checked, this.#omit)
-      : checked;
+      ? applyClientOmit(model, operation, args, this.#omit)
+      : args;
     const rows = chain.callRows?.call(name, values);
     if (!rows)
       return {
@@ -200,6 +203,69 @@ export class Extensions {
     );
   }
 }
+
+/**
+ * `value` as a static handler of `extension` sees it: one that reads an input
+ * would decide for every call by what stands for its value.
+ */
+function shownTo(extension: string, value: unknown): unknown {
+  if (!(Array.isArray(value) || isPlainRecord(value))) return value;
+  const shown = Array.isArray(value) ? [] : {};
+  for (const [key, member] of Object.entries(value)) {
+    const seen = shownTo(extension, member);
+    Object.defineProperty(shown, key, {
+      enumerable: true,
+      get: () =>
+        seen instanceof Token
+          ? seen.refuse(
+              `was read by a static handler of extension '${extension}': it varies per call, and cannot be decided when a program is defined`
+            )
+          : seen,
+    });
+  }
+  return Object.freeze(shown);
+}
+
+/**
+ * `declared`, whose handlers find no bound value among their own: neither what
+ * it is nor whether it is there, which each call says for itself.
+ */
+const staticArgs = (declared: ResolvedArgs): ResolvedArgs => ({
+  ...declared,
+  owned: (admitted, names) => {
+    const own = declared.all.filter(({ name }) => names.includes(name));
+    const varying = own.filter(({ bound }) => bound);
+    const read = (key: PropertyKey) => {
+      const argument = varying.find(({ name }) => name === key);
+      if (argument)
+        refuse(
+          `Static handler of extension '${argument.extension}' read bound argument '${argument.name}', which varies per call and cannot be decided when a program is defined.`
+        );
+    };
+    const closed = declared.owned(
+      admitted,
+      own.flatMap(({ name, bound }) => (bound ? [] : [name]))
+    );
+    return new Proxy(closed, {
+      get(target, key) {
+        read(key);
+        return Reflect.get(target, key);
+      },
+      has(target, key) {
+        read(key);
+        return Reflect.has(target, key);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        read(key);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      ownKeys(target) {
+        for (const { name } of varying) read(name);
+        return Reflect.ownKeys(target);
+      },
+    });
+  },
+});
 
 /** Refuses what would run at each call, and names who brings it. */
 function requireStatic(chain: ResolvedExtensionChain): void {

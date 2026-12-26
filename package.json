@@ -658,6 +658,13 @@
       "message": "viborm/program/run as a Worker on D1 bundles it: run, its errors and d1Send. The plan is data and is not weighed. The ceiling is the runner's contract, not a measurement plus headroom: past it, something above the codecs came in."
     },
     {
+      "name": "program runner, all sends (viborm/program/run)",
+      "path": "node_modules/.cache/viborm-size/program-run-all.mjs",
+      "limit": "16 kB",
+      "gzip": true,
+      "message": "The whole entry viborm/program/run: the runner, its errors and the send helpers of its five clients, which an application that names one of them does not carry together."
+    },
+    {
       "name": "identifier generators only",
       "path": "node_modules/.cache/viborm-size/ids-only.mjs",
       "gzip": true,

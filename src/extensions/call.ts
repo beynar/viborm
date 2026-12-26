@@ -107,7 +107,7 @@ const NO_VALUES: AdmittedArgs = /* @__PURE__ */ Object.freeze({});
  * call.
  */
 function firstOf(
-  { handler, keep, told, watch }: CallSpec,
+  { handler, keep, told, watch, static: fixed }: CallSpec,
   schema: Schema
 ): FirstMoment {
   const first: FirstMoment = (
@@ -137,6 +137,7 @@ function firstOf(
         // An extension that declares arguments brings the chain's arguments.
         values: (own && declared?.owned(admitted, own)) ?? NO_VALUES,
         set(patch: unknown) {
+          if (fixed) throw refusal("cannot set arguments in a static call");
           if (model === undefined || !isRecord(patch))
             throw refusal("set no model call's arguments");
           for (const key of Object.keys(patch)) {
@@ -191,8 +192,12 @@ export function runFirstMoments(
   admitted?: AdmittedArgs
 ): Record<string, unknown> {
   // An argument that is no object is validation's to refuse, as it is.
+  // One already frozen is read as it is: no member of it is read here.
   const state = {
-    args: isRecord(input) ? Object.freeze({ ...input }) : input,
+    args:
+      isRecord(input) && !Object.isFrozen(input)
+        ? Object.freeze({ ...input })
+        : input,
   };
   for (const handler of handlers)
     handler.handler(handler, model, operation, state, call, declared, admitted);
@@ -328,7 +333,8 @@ function aroundPart(spec: CallSpec): ExtensionPart {
  * A first moment alone: it reads, patches or refuses each call it selects,
  * before validation; without a target, every model call and raw statement.
  * With `{ static: true }`, it reads only the call's model, operation and
- * closed arguments, so compiled programs may run it once at definition.
+ * closed arguments, and sets none, so compiled programs may run it once at
+ * definition.
  */
 export function call<T extends AnyTarget, M = never, O = never>(
   handler: (c: MomentOne<T, M, O>) => void,

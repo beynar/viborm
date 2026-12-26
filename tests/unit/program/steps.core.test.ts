@@ -233,7 +233,7 @@ describe("the row a program goes on from", () => {
             take: -1,
           })
         );
-        step(client.ticket.create({ data: { label: slug } }));
+        step(client.fact.deleteMany({ where: { word: slug } }));
       }).compile()
     ).filter((each) => each.includes("OFFSET"));
 
@@ -251,6 +251,54 @@ describe("the row a program goes on from", () => {
     const found = first(writing.d1);
     expect(found).toHaveLength(2);
     expect(found.join()).not.toContain("FOR UPDATE");
+  });
+  const lockedIn = (plan: CompiledPlan) =>
+    written(plan).filter((each) => each.includes("FOR UPDATE")).length;
+  test.each([
+    "pg",
+    "mysql",
+  ] as const)("is locked only where a step writes its table, on %s", (name) => {
+    const client = oddly[name];
+    const from = (work: (step: Anything & any) => void) =>
+      lockedIn(define(client, {}, (_, step) => work(step)).compile());
+    const unique = (step: Anything & any) =>
+      step(client.owner.findUniqueOrThrow({ where: { email: "e" } }));
+    const chosen = (step: Anything & any) =>
+      step(client.owner.findFirstOrThrow({ where: { nick: "n" } }));
+    for (const [find, locks] of [
+      [unique, 1],
+      // Where it is chosen, and where it must be there.
+      [chosen, 2],
+    ] as const) {
+      // Another table is written.
+      expect(
+        from((step) => {
+          const { id: ownerId } = find(step);
+          step(client.thing.create({ data: { label: "l", ownerId } }));
+        })
+      ).toBe(0);
+      // Its own is, by a step of it, which holds the row it writes too.
+      expect(
+        from((step) => {
+          const { id } = find(step);
+          step(client.owner.update({ where: { id }, data: { nick: "m" } }));
+        })
+      ).toBe(locks + 1);
+      // Its own is, by a write another makes.
+      expect(
+        from((step) => {
+          find(step);
+          step(
+            client.thing.create({
+              data: {
+                label: "l",
+                owner: { create: { id: "o", email: "f" } },
+              },
+            })
+          );
+        })
+      ).toBe(locks);
+    }
   });
   test("is not locked where it is of a view", () => {
     const post = s.model({ id: s.int().id(), title: s.string() }).map("post");

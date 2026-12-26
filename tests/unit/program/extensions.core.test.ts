@@ -20,6 +20,7 @@ import {
   keep,
   methods,
   now,
+  oneOf,
   provided,
   rule,
   unit,
@@ -751,7 +752,7 @@ describe("an extension that binds nothing", () => {
         rule({ note: { read: { where: { owner: arg("who") } } } } as never)
       )
     );
-    const listed = define(db, {}, () => db.note.count()) as Anything;
+    const listed = define(db, {}, () => db.note.count());
     expect(await listed({}, { who: "ann" })).toBe(1);
     await expect(listed({}, {})).rejects.toThrow("Input 'who' is required");
   });
@@ -893,5 +894,158 @@ describe("a policy that lets no call through is refused when it is defined", () 
     expect(
       forbidden((db) => db.note.findMany({ as: "none" } as never))
     ).toBeInstanceOf(ValidationError);
+  });
+});
+
+describe("a static handler decides once, on what no call varies", () => {
+  /** What a handler reads of its call. */
+  interface Seen {
+    readonly model?: string;
+    readonly operation: string;
+    readonly args: Anything;
+    readonly values: Anything;
+    set(patch: unknown): void;
+  }
+  const deny = (denied: unknown): void => {
+    if (denied) throw new ForbiddenError("note", "findMany");
+  };
+  const under = (handler: (c: Seen) => void) =>
+    base.$extends(
+      extension(
+        "mine",
+        args({
+          who: bound(v.object({ role: v.string() })),
+          mode: oneOf("open", "shut"),
+        }),
+        call(handler as never, undefined, { static: true })
+      )
+    ) as Anything;
+  const listed = (db: Anything, { id, take }: Anything) =>
+    db.note.findMany({ where: { AND: [{ id }] }, take, skip: 1, mode: "open" });
+  const shape = { id: text, take: input.int() };
+
+  test.each<[string, (c: Seen) => void, string]>([
+    [
+      "the value",
+      (c) => deny(c.values.who.role === "guest"),
+      "read bound argument 'who'",
+    ],
+    ["whether it is there", (c) => deny("who" in c.values), "argument 'who'"],
+    [
+      "whether it is its own",
+      (c) => deny(Object.hasOwn(c.values, "who")),
+      "argument 'who'",
+    ],
+    ["all there is", (c) => deny({ ...c.values }.who), "argument 'who'"],
+  ])("of a bound argument, not %s", (_, handler, message) => {
+    const said = refusal(under(handler));
+    expect(said).toContain("Static handler of extension 'mine'");
+    expect(said).toContain(message);
+  });
+
+  test.each<[string, (c: Seen) => void, string]>([
+    ["an argument", (c) => deny(c.args.take > 2), "Input 'take' at 'take'"],
+    [
+      "a member of one",
+      (c) => deny(c.args.where.AND[0].id === "x"),
+      "Input 'id' at 'where.AND.0.id'",
+    ],
+    ["all of them", (c) => deny(JSON.stringify(c.args) === "{}"), "Input 'id'"],
+  ])("of the inputs, not %s", (_, handler, message) => {
+    const said = refusal(under(handler), listed, shape);
+    expect(said).toContain(message);
+    expect(said).toContain(
+      "was read by a static handler of extension 'mine': it varies per call"
+    );
+  });
+
+  test("it sets nothing, for a client or a program", async () => {
+    const db = under((c) => c.set({ take: 1 }));
+    const why = "cannot set arguments in a static call";
+    await expect(db.note.findMany()).rejects.toThrow(why);
+    expect(refusal(db)).toContain(why);
+  });
+
+  test("it lists its arguments where none of them is bound", () => {
+    const seen = vi.fn();
+    const db = base.$extends(
+      extension(
+        "mine",
+        args({ mode: oneOf("open", "shut") }),
+        call((c) => seen({ ...c.values }), undefined, { static: true })
+      )
+    );
+    const open = (on: Anything) => on.note.findMany({ mode: "open" });
+    expect(refusal(db, open)).toBe("accepted");
+    expect(seen).toHaveBeenCalledWith({ mode: "open" });
+  });
+
+  test("it reads what is closed", async () => {
+    const seen = vi.fn();
+    const db = under((c) => {
+      const { skip, where } = c.args;
+      seen(c.model, c.operation, c.values.mode, skip, where.AND.length);
+      deny(c.values.mode === "shut" || "none" in c.values);
+      deny(!Object.hasOwn(c.values, "mode"));
+    });
+    expect(refusal(db, listed, shape)).toBe("accepted");
+    expect(seen.mock.calls).toEqual([["note", "findMany", "open", 1, 1]]);
+    expect(
+      refusal(db, (on) =>
+        on.note.findMany({ where: { AND: [] }, mode: "shut" })
+      )
+    ).toContain("ForbiddenError");
+    // The client asks it as much, with what each call says.
+    await expect(
+      db.note.findMany({ where: { AND: [] }, mode: "shut" })
+    ).rejects.toThrow(ForbiddenError);
+  });
+});
+
+describe("a decimal the server gives that no column is compared with", () => {
+  const limited = base.$extends(
+    extension(
+      "mine",
+      args({
+        actor: bound(v.object({ limit: v.decimal({ optional: true }) })),
+      }),
+      rule({
+        note: {
+          read: {
+            where: provided(arg("actor", "limit"), { exists: true }),
+          },
+        },
+      }),
+      methods((scope) => ({
+        $for: (actor: unknown) => scope.$bind({ actor } as never),
+      }))
+    )
+  ) as Anything;
+  const counted = define(limited, {}, () => limited.note.count()) as Anything;
+  const plan: CompiledPlan<Values, unknown, Values> = crossed(
+    counted.compile()
+  );
+  const ways = (actor: unknown): (() => Promise<number>)[] => [
+    () => limited.$for(actor).note.count(),
+    () => counted({}, { actor }),
+    () => run(sqliteSend(raw), plan, {}, { actor }) as Promise<number>,
+  ];
+  beforeAll(async () => {
+    await base.note.deleteMany();
+    await base.note.create({ data: { id: "1", text: "a" } });
+  });
+  test.each<[unknown, number]>([
+    [{ limit: "123456789012345678901234567890.123456789" }, 1],
+    [{ limit: undefined }, 0],
+    [{}, 0],
+  ])("%j", async (actor, count) => {
+    for (const way of ways(actor)) expect(await way()).toBe(count);
+  });
+  test("one that is none is refused", async () => {
+    for (const way of ways({ limit: "much" }))
+      await expect((async () => way())()).rejects.toThrow();
+    await expect(counted({}, { actor: { limit: "much" } })).rejects.toThrow(
+      "Input 'actor.limit' expects a Decimal or its text"
+    );
   });
 });

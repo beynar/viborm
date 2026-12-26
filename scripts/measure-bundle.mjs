@@ -264,6 +264,7 @@ const PACKAGE_FIXTURES = [
   ["clickhouse-worker", "clickhouse-worker.mjs", WORKER_OPTIONS],
   ["d1-worker", "d1-worker.mjs", WORKER_OPTIONS],
   ["program-run", "program-run.mjs", WORKER_OPTIONS],
+  ["program-run-all", "program-run-all.mjs", WORKER_OPTIONS],
   ["pg-migrations-worker", "pg-migrations-worker.mjs", WORKER_OPTIONS],
   [
     "pg-migrations-runtime-worker",

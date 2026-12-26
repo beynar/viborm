@@ -7,11 +7,16 @@ import { MySQL2Driver } from "@drivers/mysql2";
 import { PgDriver } from "@drivers/pg";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import { UnsupportedOperationError } from "@errors";
-import { defaults, extension } from "@extensions";
+import { arg, args, bound, defaults, extension, rule } from "@extensions";
+import { computed, stored } from "@extensions/values";
 import { s } from "@schema";
+import { DbNull } from "@schema/json-null";
 import { PG } from "@schema/scalars/native-types";
+import { sql } from "@sql";
+import { ordering } from "@src/ordering";
 import { permissions } from "@src/permissions";
 import { checkPrograms, define, input } from "@src/program";
+import { asData, hashOf } from "@src/program/fingerprint";
 import { softDelete } from "@src/soft-delete";
 import { v } from "@validation/primitives/v";
 import Database from "better-sqlite3";
@@ -410,6 +415,22 @@ describe("the fingerprints of a plan", () => {
   const omits = (config: object) => (db: World) =>
     db.$extends(defaultOmit(config)) as unknown as World;
   const none = (db: World) => db;
+  const ones = () => ["1"];
+  const twos = () => ["2"];
+  const keeps = { code: stored() };
+  const orders = (post: object) => (db: World) =>
+    db.$extends(ordering({ post } as never) as never) as unknown as World;
+  /** A client whose users are read by the role its server gives. */
+  const reading = (who: unknown) => (db: World) =>
+    db.$extends(
+      extension(
+        "house",
+        args({ who: bound(who as never).required() }),
+        rule({
+          user: { read: { where: { nick: arg("who", "role" as never) } } },
+        } as never)
+      )
+    ) as unknown as World;
 
   test.each<[string, (db: World) => World, (db: World) => World, Name[]]>([
     ["no rule", none, none, []],
@@ -482,10 +503,174 @@ describe("the fingerprints of a plan", () => {
     ],
     // It is of the client, which every program is of.
     ["an extension more", none, omits({}), NAMES],
+    [
+      "the same instances",
+      says({ user: { create: { code: computed(ones) }, update: keeps } }),
+      says({ user: { create: { code: computed(ones) }, update: keeps } }),
+      [],
+    ],
+    [
+      "what computes a value",
+      says({ user: { create: { code: computed(ones) } } }),
+      says({ user: { create: { code: computed(twos) } } }),
+      ["people", "posts"],
+    ],
+    [
+      "a value kept as stored",
+      says({ user: { update: keeps } }),
+      says({ user: { update: { code: "x" } } }),
+      ["people", "posts"],
+    ],
+    [
+      "what a list is ordered in",
+      orders({ key: "title" }),
+      orders({ key: "title", within: ["userId"] }),
+      ["posts"],
+    ],
+    [
+      "the values the server's enum has",
+      reading(v.object({ role: v.enum(["a", "b"]) })),
+      reading(v.object({ role: v.enum(["a", "b", "c"]) })),
+      ["people", "posts"],
+    ],
+    [
+      "whether the server gives it each time",
+      reading(v.object({ role: v.string() }, { partial: false })),
+      reading(v.object({ role: v.string() })),
+      ["people", "posts"],
+    ],
+    [
+      "whether it may give a null",
+      reading(v.object({ role: v.string() })),
+      reading(v.object({ role: v.nullable(v.string()) })),
+      ["people", "posts"],
+    ],
   ])("of the rules, by %s", (_, before, after, expected) => {
     const [first, second] = [before(worldOf()), after(worldOf())];
     expect(differing(first, second, "rulesHash")).toEqual(expected);
     expect(differing(first, second, "schemaHash")).toEqual([]);
+  });
+});
+
+describe("what a fingerprint takes in", () => {
+  test("tells apart all it is given", () => {
+    class Kept {}
+    class Held {
+      readonly value: unknown;
+      constructor(value: unknown) {
+        this.value = value;
+      }
+    }
+    const at = new Date(0);
+    const all = [
+      {},
+      new Kept(),
+      new Held(1),
+      new Held(new Kept()),
+      { value: 1 },
+      new Map([["a", 1]]),
+      new Map([["a", 2]]),
+      new Set(["a"]),
+      new Set(["b"]),
+      ["a"],
+      () => 1,
+      () => 2,
+      at,
+      at.toISOString(),
+      new Uint8Array([1]),
+      null,
+      1n,
+      sql`SELECT 1`,
+      // A document may look like one.
+      { strings: ["SELECT 1"], values: [] },
+      DbNull,
+      { kind: "DbNull" },
+    ].map((each) => hashOf(asData([each])));
+    expect(new Set(all).size).toBe(all.length);
+  });
+
+  test("a view is taken with the relations its columns keep", () => {
+    const user = s
+      .model({
+        id: s.string().id(),
+        nick: s.string(),
+        role: s.string(),
+        posts: s.toMany(() => post),
+      })
+      .map("users");
+    const post = s
+      .model({
+        id: s.string().id(),
+        title: s.string(),
+        userId: s.string(),
+        user: s
+          .toOne(() => user)
+          .fields("userId")
+          .references("id"),
+      })
+      .map("posts");
+    const client = () => {
+      const schema = {
+        user,
+        post,
+        whole: s.view(() => post, {}).map("wholes"),
+        untied: s
+          .view(() => post, { select: { id: true, title: true } })
+          .map("untied"),
+        unkeyed: s.view(() => user, { select: { nick: true } }).map("unkeyed"),
+        perUser: s
+          .view(() => post, { by: ["userId"], _count: true })
+          .map("per_user"),
+        perRole: s
+          .view(() => user, { by: ["role"], _count: true })
+          .map("per_role"),
+      };
+      return createClient({ schema, driver: DRIVERS.sqlite() });
+    };
+    const plansOver = (db: ReturnType<typeof client>) =>
+      [
+        define(db, {}, () => db.whole.findMany({ include: { user: true } })),
+        define(db, {}, () => db.untied.findMany()),
+        define(db, {}, () => db.unkeyed.findMany()),
+        define(db, {}, () => db.perUser.findMany()),
+        define(db, {}, () => db.perRole.findMany()),
+      ].map((program) => program.compile());
+    const plans = plansOver(client());
+    expect(plans.map(({ tables }) => tables.read)).toEqual([
+      ["users", "wholes"],
+      ["untied"],
+      ["unkeyed"],
+      ["per_user"],
+      ["per_role"],
+    ]);
+    expect(new Set(plans.map(({ schemaHash }) => schemaHash)).size).toBe(5);
+    expect(plansOver(client())).toEqual(plans);
+  });
+
+  test("a program's own bound input is no rule of its client", () => {
+    const db = says({ user: { create: { code: "a" } } })(worldOf());
+    const one = define(db, { nick: text.bound() }, (where) =>
+      db.user.findMany({ where })
+    ).compile();
+    const other = define(db, { nick: input.enum(["a"]).bound() }, (where) =>
+      db.user.findMany({ where })
+    ).compile();
+    expect(other.id).not.toBe(one.id);
+    expect(other.rulesHash).toBe(one.rulesHash);
+  });
+
+  test("a plan is made once, and frozen", () => {
+    const program = people(worldOf());
+    const compiled = program.compile();
+    expect(program.compile()).toBe(compiled);
+    expect(Object.isFrozen(compiled.tables.read)).toBe(true);
+    const { id, schemaHash, rulesHash, tables, ...body } = compiled;
+    expect(id).toBe(hashOf(body));
+    expect([schemaHash, rulesHash]).toEqual([
+      expect.stringMatching(HASH),
+      expect.stringMatching(HASH),
+    ]);
+    expect(tables).toEqual({ read: ["users"], write: [] });
   });
 });
 

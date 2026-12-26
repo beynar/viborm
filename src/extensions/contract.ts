@@ -51,16 +51,19 @@ type NoFields = Record<never, never>;
 
 /**
  * One declared argument as the delegates read it: its value, the models and
- * the operations that accept it.
+ * the operations that accept it, and whether every call must have one.
  */
 export interface PlacedArgument<
   Value = unknown,
   Models = PropertyKey,
   Placed = Operations,
+  Required extends boolean = boolean,
 > {
   readonly value: Value;
   readonly models: Models;
   readonly operations: Placed;
+  /** Types alone carry it. */
+  readonly required?: Required;
 }
 
 export type NoArguments = Record<never, never>;
@@ -1336,13 +1339,14 @@ type DefaultsFunction<T extends AnyTarget> = <const D = DefaultsInput<T>>(
 
 declare const argDeclaration: unique symbol;
 
-/** One declared argument: its value, its operations, whether it is bound. */
+/** One declared argument: its value, its operations, whether it is bound, whether every call must have it. */
 export interface ArgDeclaration<
   out Value,
   out O extends Operations = Operations,
   out Bound extends boolean = false,
+  out Required extends boolean = false,
 > {
-  readonly [argDeclaration]: readonly [Value, O, Bound];
+  readonly [argDeclaration]: readonly [Value, O, Bound, Required];
 }
 
 /** An argument with its modifiers: `oneOf(...)`, `accepts(schema)`. */
@@ -1363,20 +1367,28 @@ export interface Accepted<out Value, out O extends Operations = Operations>
 }
 
 /** `bound(schema)` and its modifiers. */
-export interface BoundAccepted<out Value>
-  extends ArgDeclaration<Value, never, true> {
-  required(models?: readonly string[]): BoundAccepted<Value>;
-  volatile(): BoundAccepted<Value>;
+export interface BoundAccepted<out Value, out Required extends boolean = false>
+  extends ArgDeclaration<Value, never, true, Required> {
+  /** Every call must have it bound. */
+  required(): BoundAccepted<Value, true>;
+  /** A call on one of these models must: the types ask it of none. */
+  required(models: readonly string[]): BoundAccepted<Value, false>;
+  volatile(): BoundAccepted<Value, Required>;
 }
 
 /** `oneOf(...)`, `accepts(schema)` or `bound(schema)`: one spelling each (D1). */
-export type ArgSource = ArgDeclaration<unknown, Operations, boolean>;
+export type ArgSource = ArgDeclaration<unknown, Operations, boolean, boolean>;
 
 type ValueOf<D> =
-  D extends ArgDeclaration<infer Value, Operations, boolean> ? Value : never;
+  D extends ArgDeclaration<infer Value, Operations, boolean, boolean>
+    ? Value
+    : never;
 
 type OperationsOf<D> =
-  D extends ArgDeclaration<unknown, infer O, boolean> ? O : Operations;
+  D extends ArgDeclaration<unknown, infer O, boolean, boolean> ? O : Operations;
+
+type RequiredOf<D> =
+  D extends ArgDeclaration<unknown, Operations, boolean, infer R> ? R : boolean;
 
 /**
  * Each argument as the delegates read it. A bound argument is placed on no
@@ -1389,7 +1401,8 @@ export type ArgsFacts<D> = Facts<
     readonly [Name in keyof D]: PlacedArgument<
       ValueOf<D[Name]>,
       PropertyKey,
-      OperationsOf<D[Name]>
+      OperationsOf<D[Name]>,
+      RequiredOf<D[Name]>
     >;
   }
 >;

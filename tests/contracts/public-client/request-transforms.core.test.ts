@@ -352,6 +352,18 @@ describe("public request-transform integration", () => {
     expect(Object.getOwnPropertyDescriptors(args)).toEqual(descriptors);
   });
 
+  test("a static call sets no argument", async () => {
+    const client = integratedClient().$extends(
+      extension(
+        "still",
+        call((c) => c.set({}), target(models), { static: true })
+      )
+    );
+    await expect(client.entry.findMany()).rejects.toThrow(
+      'Extension "still" first moment for entry.findMany cannot set arguments in a static call.'
+    );
+  });
+
   test("shows every result-shape key and refuses a patch of one, through the public client", () => {
     const protectedKeys = new Map<string, readonly string[]>([
       ["findMany", ["select"]],

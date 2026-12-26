@@ -264,11 +264,12 @@ export interface PlanFingerprint {
   readonly rulesHash: string;
 }
 
-export interface CompiledPlan<
+/** What of a plan runs. */
+export interface PlanBody<
   TInput = Record<string, unknown>,
   TResult = unknown,
   TBound = Record<never, never>,
-> extends PlanFingerprint {
+> {
   readonly v: 1;
   readonly dialect: WireDialect;
   readonly target: ProgramTarget;
@@ -288,14 +289,22 @@ export interface CompiledPlan<
   readonly statements: readonly PlanStatement[];
   readonly guards?: readonly PlanGuard[];
   readonly answer: PlanAnswer;
-  /** What it touches; `run` reads neither this nor the fingerprint. */
-  readonly tables: PlanTables;
   /** What `run` takes and answers. Never present: types alone carry it. */
   readonly "~types"?: {
     readonly input: TInput;
     readonly result: TResult;
     readonly bound: TBound;
   };
+}
+
+export interface CompiledPlan<
+  TInput = Record<string, unknown>,
+  TResult = unknown,
+  TBound = Record<never, never>,
+> extends PlanBody<TInput, TResult, TBound>,
+    PlanFingerprint {
+  /** What it touches; `run` reads neither this nor the fingerprint. */
+  readonly tables: PlanTables;
 }
 
 /** What a call passes: its inputs, then what its server gives, each left out where nothing of it is required. */

@@ -218,7 +218,8 @@ the program on the client before you add them.
 
 An extension of your own is compiled when it is made of `rule()`, `defaults()`
 or a `call(…, { static: true })`, which reads only the model, the operation and
-the bound arguments. The planned `guards()` extension is built on the same
+closed arguments (not caller inputs or server-bound values), and does not mutate
+arguments. One that does is refused by `define`. The planned `guards()` extension is built on the same
 pieces, so it will compose with programs in the same way.
 
 ## Checking stored plans
@@ -268,7 +269,8 @@ for (const { name, plan, reasons } of report.changed) {
 
 `report.ok` is `false` when a program is `broken`. Run it in CI, or before you
 deploy a schema change. After you upgrade VibORM, expect programs to be
-`changed`: compile and store them again. A default or a rule written as a
+`changed`: compile and store them again. The report covers the programs of the
+catalog you pass: a name that is only in `previous` is not reported. A default or a rule written as a
 function is compared by its source text, so check against the same build of
 your code: a minified one reads as a change.
 
@@ -305,13 +307,22 @@ that says 1 then fails with `NOT_FOUND` on `policyVersion.findUniqueOrThrow`
 and writes nothing. The check travels with the writes, so on D1 it costs no
 round trip.
 
+A step that only reads, like this one, takes no exclusive row lock when no step
+of the program writes its table: concurrent calls do not wait for each other on
+that row. Another transaction may then change or delete the row before the
+program ends (on PostgreSQL's `READ COMMITTED`, fields read from it for a later
+step could see the newer row or `NULL`). When a step does write that table, the
+row is locked until the end.
+
 ## Limits
 
 - **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. `if (take > 10)` cannot depend on a call; define two programs, or use an optional input.
 - **Pass every operation to `step`.** An operation you create and neither pass to `step` nor return is not part of the program, and does not run.
 - **A plan is for one database.** Its SQL is written for the driver of the client that defined it. Compile again for another one.
 - **Generated values.** UUID, ULID, KSUID and nanoid keys, `now()` and `updatedAt()` are made at each call. CUID2 and a `.default(() => …)` of your own are refused where the program would need them: pass the value as an input.
-- **`upsert` on MySQL** must read the row before it writes, and is refused.
+- **`upsert`** is refused where it must read the row before it writes: on MySQL, and on a model governed by `permissions()` or `softDelete()`.
+- **Tests of a server value.** A rule can test a date, decimal or bigint value for presence only. Beside a server value that may be missing, one rule makes at most 4 tests.
+- **Actor schemas** with a transform, a default, a refinement, a record or an ID domain are refused.
 - **MariaDB** has no `UUID_TO_BIN`, which a program uses to stop on MySQL. A program with a step that needs a row does not run there.
 - **`findFirstOrThrow` as a step on MySQL**, on a model with a compound key: each part of the key is read by its own statement. Under `READ COMMITTED`, an insert between two of them can mix the keys of two rows. Keep `REPEATABLE READ`, the default.
 - **No `define(tx, …)`.** A program is its own transaction, so it is defined on the root client and cannot join a `$transaction`.

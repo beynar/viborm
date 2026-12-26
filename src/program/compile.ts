@@ -32,7 +32,7 @@ import { admitOperation, refuse, rewrite, Token, tokensIn } from "./token";
 import type {
   CompiledPlan,
   PlanAnswer,
-  PlanFingerprint,
+  PlanBody,
   ProgramTarget,
 } from "./types";
 import { readRow, type Step, writeStep } from "./write";
@@ -144,13 +144,28 @@ function fieldsRead(steps: readonly Asked[]): Set<string>[] {
   return read;
 }
 
+/** What a program is made of, before it is a plan. */
+interface Lowered {
+  readonly plan: PlanState;
+  readonly reader: ProgramQueries;
+  readonly script: Script;
+  readonly answer: PlanAnswer;
+}
+
+/** A program that runs, and the plan it is where one is asked for. */
+export interface Compiled<TInput, TResult, TBound> {
+  readonly body: PlanBody<TInput, TResult, TBound>;
+  /** The same plan each time, hashed the first. */
+  compile(): CompiledPlan<TInput, TResult, TBound>;
+}
+
 export function compileProgram<TInput, TResult, TBound>(
   engine: QueryEngine,
   inputs: Declared,
   steps: readonly Asked[],
   /** The step that answers, where one does. */
   answering: number | undefined
-): CompiledPlan<TInput, TResult, TBound> {
+): Compiled<TInput, TResult, TBound> {
   const { driver, route } = engine;
   const { dialect: driverDialect, driverName } = driver;
   const dialect = DIALECTS[driverDialect];
@@ -164,54 +179,68 @@ export function compileProgram<TInput, TResult, TBound>(
     );
   const { schema, adapter } = queries;
   const target = targetOf(dialect, driverName);
-  const plan = new PlanState(inputs, dialect, target, adapter.noLimitValue);
-  const reader = new ProgramQueries(schema, recording(adapter, plan), plan);
-  const script = new Script(plan, reader, driver);
-
-  const extensions = new Extensions(engine, plan, reader, steps);
-
-  const used = new Set<number>();
   const read = fieldsRead(steps);
-  let answer: PlanAnswer = { as: "void" };
-  for (const [index, asked] of steps.entries()) {
-    const said = rewrite(asked.args, (member, path) => {
-      if (member instanceof Hole) {
-        const { input, name } = member;
-        used.add(input);
-        return new Token(input, name, inputs[input]![1]["~"], path);
-      }
-      if (member instanceof StepRef) return script.read(member, path);
-      const step = stepOf(member);
-      if (step !== undefined)
-        refuse(
-          `Step ${step} is no value at '${path}': pass one of its fields.`
-        );
-      return member;
-    }) as Input;
-    const model = schema.schema[asked.model]!;
-    const answered = compileStep(script, {
-      ...extensions.extend(asked, model, said),
-      index,
-      asked,
-      model,
-      read: read[index]!,
-      answers: index === answering,
-      only: steps.length === 1,
-    });
-    plan.requirePlaced(tokensIn(said));
-    if (answered) answer = answered;
-  }
-  for (const [index, [name]] of inputs.entries())
-    if (!used.has(index))
-      refuse(`Input '${name}' is declared but never used in the operation.`);
+  const tableIn = (name: string) => tableOf(schema.schema[name]!);
 
+  /** Every step as statements: a row read of a table `written` is held. */
+  function lower(written: ReadonlySet<string>): Lowered {
+    const plan = new PlanState(inputs, dialect!, target, adapter.noLimitValue);
+    const reader = new ProgramQueries(schema, recording(adapter, plan), plan);
+    const script = new Script(plan, reader, driver);
+    const extensions = new Extensions(engine, plan, reader, steps);
+    const used = new Set<number>();
+    let answer: PlanAnswer = { as: "void" };
+    for (const [index, asked] of steps.entries()) {
+      const said = rewrite(asked.args, (member, path) => {
+        if (member instanceof Hole) {
+          const { input, name } = member;
+          used.add(input);
+          return new Token(input, name, inputs[input]![1]["~"], path);
+        }
+        if (member instanceof StepRef) return script.read(member, path);
+        const step = stepOf(member);
+        if (step !== undefined)
+          refuse(
+            `Step ${step} is no value at '${path}': pass one of its fields.`
+          );
+        return member;
+      }) as Input;
+      const model = schema.schema[asked.model]!;
+      const answered = compileStep(script, {
+        ...extensions.extend(asked, model, said),
+        index,
+        asked,
+        model,
+        read: read[index]!,
+        answers: index === answering,
+        only: steps.length === 1,
+        holds: written.has(tableOf(model)),
+      });
+      plan.requirePlaced(tokensIn(said));
+      if (answered) answer = answered;
+    }
+    for (const [index, [name]] of inputs.entries())
+      if (!used.has(index))
+        refuse(`Input '${name}' is declared but never used in the operation.`);
+    return { plan, reader, script, answer };
+  }
+
+  const roots = new Set<string>();
+  const reads: string[] = [];
+  for (const { verb, model } of steps)
+    if (isReadOperation(verb)) reads.push(tableIn(model));
+    else roots.add(tableIn(model));
+  let lowered = lower(roots);
+  // What a write reaches beyond its own rows is known once it is written.
+  const { writeTables: reached } = lowered.plan;
+  if (reads.some((table) => reached.has(table) && !roots.has(table)))
+    lowered = lower(new Set([...roots, ...reached]));
+
+  const { plan, reader, script, answer } = lowered;
   const { statements, before } = script.finish();
   const taken = inputs.filter(([, definition]) => !definition["~"].bound);
   const bound = plan.slots.slice(taken.length);
-  const compiled: Omit<
-    CompiledPlan<TInput, TResult, TBound>,
-    keyof PlanFingerprint | "tables"
-  > = {
+  const compiled: PlanBody<TInput, TResult, TBound> = {
     v: 1,
     dialect,
     target,
@@ -243,24 +272,41 @@ export function compileProgram<TInput, TResult, TBound>(
     answer:
       answer.as === "void" ? answer : { ...answer, step: answer.step + before },
   };
-  const body = JSON.parse(JSON.stringify(compiled, shapeAsData));
-  const { readTables, writeTables } = plan;
-  const touched = Object.keys(schema.schema)
-    .filter((name) => {
-      const table = tableOf(schema.schema[name]!);
-      return readTables.has(table) || writeTables.has(table);
-    })
-    .sort();
-  return frozen({
-    ...body,
-    id: hashOf(body),
-    schemaHash: schemaHash(schema, touched),
-    rulesHash: rulesHash(engine.extensionChain, touched, plan.scopes),
-    tables: {
-      read: [...readTables].sort(),
-      write: [...writeTables].sort(),
+  const body: PlanBody<TInput, TResult, TBound> = frozen(
+    JSON.parse(JSON.stringify(compiled, shapeAsData))
+  );
+  const { extensionChain } = engine;
+  const { readTables, writeTables, scopes, slots } = plan;
+  let whole: CompiledPlan<TInput, TResult, TBound> | undefined;
+  return {
+    body,
+    compile() {
+      if (whole) return whole;
+      const touched = Object.keys(schema.schema)
+        .filter((name) => {
+          const table = tableIn(name);
+          return readTables.has(table) || writeTables.has(table);
+        })
+        .sort();
+      whole = frozen({
+        ...body,
+        id: hashOf(body),
+        schemaHash: schemaHash(schema, touched),
+        // Its own `.bound()` inputs are the program's, and no rule's.
+        rulesHash: rulesHash(
+          extensionChain,
+          touched,
+          scopes,
+          slots.slice(inputs.length)
+        ),
+        tables: {
+          read: [...readTables].sort(),
+          write: [...writeTables].sort(),
+        },
+      });
+      return whole;
     },
-  });
+  };
 }
 
 /** Writes one step, and says what the call answers where it does. */

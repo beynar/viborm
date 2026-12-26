@@ -1,3 +1,4 @@
+import type { ClientTypeState } from "@client/client";
 import { TransactionBoundDriver } from "@drivers/driver";
 import type { AnyDriver } from "@drivers/exports";
 import {
@@ -6,7 +7,9 @@ import {
   UnsupportedOperationError,
   ValidationError,
 } from "@errors";
+import type { PlacedArgument } from "@extensions/contract";
 import { GatedFieldRefusal } from "@extensions/gates";
+import type { ExtensionStateConstraint } from "@extensions/methods";
 import { createFailureError } from "@query-engine/batch-error-attribution";
 import { PendingOperation } from "@query-engine/pending-operation";
 import type { QueryEngine } from "@query-engine/query-engine";
@@ -46,11 +49,49 @@ export interface Program<TInput, TResult, TBound = Record<never, never>> {
 }
 
 /** What `db.$as(actor, scopes)` would bind, which each call of a program is given. */
-type BoundOfClient<TDb> = TDb extends {
+type ActorOfClient<TDb> = TDb extends {
   $as(actor: infer TActor, scopes?: readonly (infer TScope)[]): unknown;
 }
   ? { readonly actor: TActor; readonly scopes?: readonly TScope[] }
   : Record<never, never>;
+
+/** The arguments `bound(schema)` declares: those no operation takes. */
+type BoundArguments<TArguments> = {
+  readonly [K in keyof TArguments as RequiredWhereBound<
+    TArguments[K]
+  > extends true
+    ? K
+    : never]: ValueOfArgument<TArguments[K]>;
+} & {
+  readonly [K in keyof TArguments as RequiredWhereBound<TArguments[K]> extends
+    | true
+    | undefined
+    ? never
+    : K]?: ValueOfArgument<TArguments[K]>;
+};
+type ValueOfArgument<TArgument> =
+  TArgument extends PlacedArgument<infer TValue> ? TValue : never;
+/** Whether a bound argument must be there; `undefined` for one a call passes. */
+type RequiredWhereBound<TArgument> =
+  TArgument extends PlacedArgument<
+    unknown,
+    unknown,
+    infer TPlaced,
+    infer TRequired
+  >
+    ? [TPlaced] extends [never]
+      ? TRequired
+      : undefined
+    : undefined;
+
+/** What a client's own extensions bind, and what its policy does. */
+type BoundOfClient<TDb> = ActorOfClient<TDb> &
+  (TDb extends ClientTypeState<
+    infer _,
+    infer X extends ExtensionStateConstraint
+  >
+    ? BoundArguments<X["args"]>
+    : Record<never, never>);
 
 /** Everything the server gives: what the client binds, and the `.bound()` inputs. */
 type ServerValues<TDb, TShape extends InputShape> = BoundOfClient<TDb> &
@@ -102,24 +143,23 @@ export function define<
     answer === undefined && steps.length > 0
       ? undefined
       : (stepOf(answer) ?? add(answer));
-  const plan = compileProgram<ProgramInput<TShape>, TResult, TBound>(
-    engine!,
-    declared,
-    steps,
-    answering
-  );
+  const { body, compile } = compileProgram<
+    ProgramInput<TShape>,
+    TResult,
+    TBound
+  >(engine!, declared, steps, answering);
   const asked = steps[answering ?? 0]!;
   const send = driverSend(engine!.driver, asked);
   const call = async (
     ...given: ProgramArguments<ProgramInput<TShape>, TBound>
   ): Promise<TResult> => {
     try {
-      return await run(send, plan, ...given);
+      return await run(send, body, ...given);
     } catch (error) {
       throw isProgramError(error) ? asLibraryError(error, asked) : error;
     }
   };
-  return Object.assign(call, { compile: () => plan });
+  return Object.assign(call, { compile });
 }
 
 /** The engine of `db`, and what `operation`, one of its own, asks of it. */

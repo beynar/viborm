@@ -4,6 +4,7 @@
  */
 import { createClient } from "@client/client";
 import type { AnyDriver } from "@drivers/exports";
+import { accepts, args, bound, extension } from "@extensions";
 import { s } from "@schema";
 import type { Decimal, InputJsonValue } from "@src/index";
 import { permissions } from "@src/permissions";
@@ -427,6 +428,59 @@ export async function aGovernedProgramTakesItsActorFromTheServer() {
     scopes: ["project.erase"],
   });
   return [takes, role, same, name];
+}
+
+export async function whatAnExtensionBindsIsTheServers() {
+  const mine = plain.$extends(
+    extension(
+      "mine",
+      args({
+        who: bound(v.object({ id: v.string() })).required(),
+        tag: bound(v.string()),
+        team: bound(v.string()).required(["project"]).volatile(),
+        note: accepts(v.string()).required(),
+      })
+    )
+  );
+  const listed = define(mine, {}, () => mine.project.count());
+  interface Server {
+    // `v.object` asks for no member unless it is told to.
+    readonly who: { id?: string | undefined };
+    readonly tag?: string | undefined;
+    readonly team?: string | undefined;
+  }
+  type Given = NonNullable<Parameters<typeof listed>[1]>;
+  const takes: Equal<Given, Server> = true;
+  const plan = listed.compile();
+  await listed({}, { who: { id: "a" } });
+  await listed({}, { who: { id: "a" }, tag: "x", team: "t" });
+  await run(pgSend(pool), plan, {}, { who: { id: "a" } });
+  // @ts-expect-error -- its server gives who asks
+  await listed({});
+  // @ts-expect-error -- there too
+  await run(pgSend(pool), plan, {});
+  // @ts-expect-error -- and leaves nothing required out
+  await listed({}, { tag: "x" });
+  // @ts-expect-error -- each as its schema takes it
+  await listed({}, { who: { id: 1 } });
+  // @ts-expect-error -- the optional ones as well
+  await listed({}, { who: { id: "a" }, tag: 1 });
+  // @ts-expect-error -- an argument each call states is none of them
+  await listed({}, { who: { id: "a" }, note: "n" });
+
+  // Beside a program's own, and optional where all is.
+  const lone = plain.$extends(
+    extension("lone", args({ tag: bound(v.string()) }))
+  );
+  const counted = define(lone, {}, () => lone.project.count());
+  await counted();
+  await counted({}, { tag: "x" });
+  const both = define(lone, { ownerId: input.string().bound() }, (where) =>
+    lone.project.count({ where })
+  );
+  await both({}, { ownerId: "o" });
+  await both({}, { ownerId: "o", tag: "x" });
+  return [takes];
 }
 
 export async function aBoundInputIsTheServers() {

@@ -31,7 +31,6 @@ import {
 import { Store, UNHEARD } from "@query-engine/raptor3/write/store";
 import { Verbs } from "@query-engine/raptor3/write/verbs";
 import { type AnyModel, getModelKeyCatalog } from "@schema/model";
-import { viewFacts } from "@schema/view/facts";
 import { isSql, Sql, sql } from "@sql";
 import type { Asked } from "./compile";
 import type { Extended } from "./extension";
@@ -64,6 +63,8 @@ export interface Step
   readonly answers: boolean;
   /** It is the whole program. */
   readonly only: boolean;
+  /** Whether a guard holds the rows it finds: where a step writes their table. */
+  readonly holds: boolean;
 }
 
 /** A statement the program has no use for: it answers with what only a dialogue hears. */
@@ -72,8 +73,6 @@ const UNSENT = sql.raw("");
 /** The engine's view of one step: it writes statements, and none is sent. */
 class StepContext extends SqlOperationContext {
   readonly script: Script;
-  /** Whether a guard holds the rows it finds: those of a view cannot be. */
-  readonly holds: boolean;
   readonly step: Step;
   readonly roots: RootWrite[] = [];
   readonly unsent = new Set<Sql>([UNSENT]);
@@ -95,7 +94,6 @@ class StepContext extends SqlOperationContext {
     );
     this.script = script;
     this.step = step;
-    this.holds = viewFacts(model) === undefined;
   }
   override get queries() {
     return this.step.reader;
@@ -154,12 +152,12 @@ class StepWriter extends Writer {
     plan.writeTables.add(table);
     if (reads) plan.readTables.add(table);
   }
-  /** The rows a guard finds are held until the program ends. */
+  /** The rows a guard finds are held until the program ends, where it writes them. */
   override asks(
     asked: Parameters<Writer["asks"]>[0],
     believed: Parameters<Writer["asks"]>[1]
   ): Statement {
-    return super.asks(asked, believed, false, this.#step.holds);
+    return super.asks(asked, believed, false, this.#step.step.holds);
   }
   override one(...args: Parameters<Writer["one"]>) {
     const query = this.#step.script.plan.unsent(() => super.one(...args));
@@ -477,7 +475,7 @@ function writeMany(
   const writes = statements.filter(({ premise }) => !premise);
   if (answers && (writes.length > 1 || !root))
     refuse(
-      `A program cannot answer with '${asked.model}.${operation}' here: it takes several statements. State the same fields of every row and no relation, or answer with another step.`
+      `A program cannot answer with '${asked.model}.${operation}' here: it takes several statements (for example, differing row fields, nested writes, or field read gates). Return another step or leave the step unanswered.`
     );
   const projection =
     answers && select ? reader.prepareProjection(model, { select }) : undefined;
@@ -748,7 +746,7 @@ const isKnown = (model: AnyModel, field: string, value: unknown): boolean =>
 
 /**
  * Writes a read of one row a program goes on from: the row must be there, and
- * it is held. A `findFirst` is named by its key, so what is read of it after is
+ * it is held where a step writes its table. A `findFirst` is named by its key, so what is read of it after is
  * of the same row.
  */
 export function readRow(script: Script, step: Step): PlanAnswer | undefined {
@@ -769,7 +767,7 @@ export function readRow(script: Script, step: Step): PlanAnswer | undefined {
     ...(unique && { unique }),
   };
   if (!key) {
-    // Locked where it is chosen: a row another call takes meanwhile is passed
+    // Held where it is chosen: a row another call takes meanwhile is passed
     // over for the next, and none is told apart by the keys of two.
     const first = (fields: readonly string[]): Sql =>
       reader.select(
@@ -783,7 +781,7 @@ export function readRow(script: Script, step: Step): PlanAnswer | undefined {
         },
         undefined,
         {
-          forUpdate: context.holds && adapter.capabilities.supportsRowLocks,
+          forUpdate: step.holds && adapter.capabilities.supportsRowLocks,
           purpose: "root",
         }
       ).sql;

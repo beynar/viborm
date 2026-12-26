@@ -148,14 +148,18 @@ export function encodeWireMembers(
   return values.map((value) => encodeWireScalar(value, item, dialect));
 }
 
-/** The canonical text of an exact decimal in `descriptor`'s domain, or `undefined`. */
+/**
+ * The canonical text of an exact decimal, or `undefined`: one in `descriptor`'s
+ * domain, or any where no column bounds it.
+ */
 export function admitWireDecimal(
   value: unknown,
-  { precision, scale }: DecimalDescriptor
+  descriptor?: DecimalDescriptor
 ): string | undefined {
   const canonical = canonicalizeDecimal(value);
   return canonical !== undefined &&
-    domainRefusal(canonical, precision, scale) === undefined
-    ? canonical
-    : undefined;
+    descriptor &&
+    domainRefusal(canonical, descriptor.precision, descriptor.scale)
+    ? undefined
+    : canonical;
 }
