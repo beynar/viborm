@@ -982,6 +982,7 @@ describe("normalizeDriverError fixtures", () => {
       `SELECT CASE WHEN EXISTS (SELECT 1) THEN 1 ELSE ${failure} END AS "__viborm_assert__"`;
     const postgres = guard("CAST((SELECT '__viborm_assert__7') AS integer)");
     const sqlite = guard("json_extract('{}', '__viborm_assert__7')");
+    const mysql = guard("LENGTH(UUID_TO_BIN('__viborm_assert__7'))");
     for (const [driverName, query, message] of [
       [
         "pg",
@@ -992,6 +993,11 @@ describe("normalizeDriverError fixtures", () => {
         "pg",
         postgres,
         "syntaxe en entrée invalide pour le type integer : « __viborm_assert__7 »",
+      ],
+      [
+        "mysql2",
+        mysql,
+        "Incorrect string value: '__viborm_assert__7' for function uuid_to_bin",
       ],
       ["sqlite3", sqlite, "bad JSON path: '__viborm_assert__7'"],
       [
@@ -1012,6 +1018,13 @@ describe("normalizeDriverError fixtures", () => {
           driverName,
           query,
         })
+      ).not.toBeInstanceOf(NestedWriteAssertionError);
+      // A value of the caller's own that says what a guard's failure does.
+      expect(
+        normalizeDriverError(
+          new Error("Duplicate entry '__viborm_assert__7' for key 'PRIMARY'"),
+          { driverName, query }
+        )
       ).not.toBeInstanceOf(NestedWriteAssertionError);
       // The same words, of a value in a statement that is no guard.
       expect(

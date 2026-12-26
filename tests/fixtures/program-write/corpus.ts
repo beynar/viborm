@@ -412,6 +412,24 @@ export const transferProgram = (db: ProgramWriteClient) =>
     }
   );
 
+/** A transfer of 30 a policy allows, which three guards refuse. */
+export const spendProgram = (db: ProgramWriteClient) =>
+  define(
+    db,
+    { policy: input.int(), from: input.string(), to: input.string() },
+    ({ policy: policyId, from, to }, step) => {
+      const debit = { balance: { decrement: 30 } };
+      step(db.account.update({ where: { id: from }, data: debit }));
+      const { name } = step(
+        db.policy.findUniqueOrThrow({ where: { id: policyId } })
+      );
+      return db.account.update({
+        where: { id: to },
+        data: { balance: { increment: 30 }, ownerId: name },
+      });
+    }
+  );
+
 /** The cases of `db`: what its database cannot say in one unit is left out. */
 export function programWrites(db: ProgramWriteClient): WriteCase[] {
   const cases: WriteCase[] = [];

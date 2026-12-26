@@ -148,21 +148,10 @@ export function asLibraryError(
   switch (code) {
     case "NOT_FOUND":
       return new NotFoundError(model, operation);
-    case "FORBIDDEN":
     case "ASSERTION_FAILED": {
-      const { kind, reason } = meta as {
-        kind: GuardFailureKind;
-        reason?: string;
-      };
+      const { kind } = meta as { kind: GuardFailureKind };
       return createFailureError(
-        {
-          // The library's own name for what is no other failure.
-          kind: kind === "transaction" ? "query" : kind,
-          message,
-          reason,
-          relation: path,
-          raceable: false,
-        },
+        { kind, message, relation: path, raceable: false },
         model,
         operation
       );

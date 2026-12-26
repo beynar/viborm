@@ -4,7 +4,6 @@
  * databases in `tests/providers`.
  */
 import { EventEmitter } from "node:events";
-import { failedStatementIndex } from "@src/program/error";
 import {
   d1Send,
   mysqlSend,
@@ -98,6 +97,21 @@ describe("better-sqlite3", () => {
     ]);
     await expect(send([insert(2), insert(1)])).rejects.toThrow("UNIQUE");
     expect(await send([count])).toEqual([{ rows: [{ n: 1n }] }]);
+  });
+
+  test("holds the write lock before the first of several statements", async () => {
+    const begun: string[] = [];
+    const spied = new Database(":memory:", {
+      verbose: (sql) => begun.push(String(sql)),
+    });
+    await sqliteSend(spied)([read, read]);
+    spied.close();
+    expect(begun).toEqual([
+      "BEGIN IMMEDIATE",
+      "SELECT 1",
+      "SELECT 1",
+      "COMMIT",
+    ]);
   });
 });
 
@@ -213,22 +227,6 @@ describe("a lent connection", () => {
     await expect(lost.send([read, write])).rejects.toThrow("UPDATE t failed");
     expect(lost.log.at(-1)).toBe("release true");
   });
-});
-
-test("a transaction remembers which of its statements failed", async () => {
-  const failing = (raised: unknown) =>
-    mysqlSend({
-      query: async (query: string | { sql: string }) => {
-        if (typeof query === "object" && query.sql === "UPDATE t") throw raised;
-        return [[]] as [unknown];
-      },
-    })([read, read, write]);
-  const raised = new Error("refused");
-  await expect(failing(raised)).rejects.toBe(raised);
-  expect(failedStatementIndex.get(raised)).toBe(2);
-  // What is no object is thrown on, and remembered nowhere.
-  await expect(failing("refused")).rejects.toBe("refused");
-  await expect(failing(null)).rejects.toBe(null);
 });
 
 describe("a client that is its own connection", () => {

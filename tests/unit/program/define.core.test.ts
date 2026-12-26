@@ -29,10 +29,7 @@ import {
 } from "@src/program";
 import { asLibraryError } from "@src/program/define";
 import { driverSend } from "@src/program/driver-send";
-import {
-  failedStatementIndex,
-  type ProgramErrorFacts,
-} from "@src/program/error";
+import type { ProgramErrorFacts } from "@src/program/error";
 import { d1Send, run, sqliteSend } from "@src/program/run-entry";
 import { softDelete } from "@src/soft-delete";
 import {
@@ -226,26 +223,14 @@ test("a guard's refusal is the library's, of the model it names", () => {
   const guard = { model: "post", operation: "connect" };
 
   expect(of("NOT_FOUND", guard)).toEqual(new NotFoundError("post", "connect"));
-  const failures = [
-    ["FORBIDDEN", "forbidden", "forbidden", "not yours"],
-    ["ASSERTION_FAILED", "foreignKey", "foreignKey"],
-    ["ASSERTION_FAILED", "nestedWrite", "nestedWrite"],
-    ["ASSERTION_FAILED", "transaction", "query"],
-  ] as const;
-  for (const [code, kind, library, reason] of failures) {
-    const error = of(code, {
+  for (const kind of ["nestedWrite", "query"] as const) {
+    const error = of("ASSERTION_FAILED", {
       ...guard,
       path: "posts",
-      meta: { kind, reason },
+      meta: { kind },
     });
     const expected = createFailureError(
-      {
-        kind: library,
-        message: "why",
-        reason,
-        relation: "posts",
-        raceable: false,
-      },
+      { kind, message: "why", relation: "posts", raceable: false },
       "post",
       "connect"
     );
@@ -967,11 +952,6 @@ describe("driverSend", () => {
     ]);
     expect(written!.rowCount).toBe(1);
     expect(read!.rows).toEqual([{ id: 1n }]);
-  });
-  test("which statement failed is known of what the driver raises", async () => {
-    const send = driverSend(new SQLite3Driver({ client: kept() }), asked);
-    const raised = await send(statements).catch((error: unknown) => error);
-    expect(failedStatementIndex.get(raised as object)).toBe(1);
   });
   test("a guard's number is read through what the driver raises", async () => {
     const d1 = new D1Driver({

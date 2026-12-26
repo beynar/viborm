@@ -25,6 +25,7 @@ import {
 import { Store, UNHEARD } from "@query-engine/raptor3/write/store";
 import { Verbs } from "@query-engine/raptor3/write/verbs";
 import { type AnyModel, getModelKeyCatalog } from "@schema/model";
+import { viewFacts } from "@schema/view/facts";
 import { isSql, type Sql, sql } from "@sql";
 import type { Asked } from "./compile";
 import { generated } from "./payload";
@@ -82,7 +83,7 @@ class StepContext extends SqlOperationContext {
     );
     this.script = script;
     this.index = index;
-    this.holds = model["~"].state.kind !== "view";
+    this.holds = viewFacts(model) === undefined;
   }
   override get queries() {
     return this.script.reader;
@@ -343,6 +344,10 @@ function writeMany(
   const { operation } = asked;
   const { reader } = script;
   const select = args.select as Input | undefined;
+  if (Array.isArray(args.data) && args.data.length === 0)
+    refuse(
+      `Step ${step.index} ('${asked.model}.${operation}') writes nothing: its \`data\` is empty.`
+    );
   const statements = handed(step, context, (store) =>
     new Verbs(store)[operation as "createMany"](model, args, said)
   );
@@ -423,6 +428,12 @@ function writeOne(
     if (verb === "update" && !related(args.data))
       return single(store, "update", store.vl(model, "update", args.data));
     guarded = verb === "update";
+    // An INSERT whose row nobody reads need not say which it is.
+    if (
+      verb === "create" &&
+      !(answers || step.read.size > 0 || related(args.data))
+    )
+      return store.sk(model, [[args.data, {}]], undefined, false);
     if (verb !== "upsert")
       return new Verbs(store)[verb as "create"](model, own, said);
     // Another way than one statement reads the row first.
@@ -596,7 +607,8 @@ const isKnown = (model: AnyModel, field: string, value: unknown): boolean =>
  */
 export function readRow(script: Script, step: Step): PlanAnswer | undefined {
   const { index, asked, model, args, read, answers } = step;
-  const { reader } = script;
+  const { reader, plan } = script;
+  const { adapter } = reader;
   const context = new StepContext(script, step);
   const keys = keysOf(step, reader.schema);
   if (args.distinct)
@@ -611,28 +623,40 @@ export function readRow(script: Script, step: Step): PlanAnswer | undefined {
     ...(unique && { unique }),
   };
   if (!key) {
-    key = Object.fromEntries(
-      keys.map((field) => {
-        const { sql: first } = reader.read(model, "findFirst", {
+    // Locked where it is chosen: a row another call takes meanwhile is passed
+    // over for the next, and none is told apart by the keys of two.
+    const first = (fields: readonly string[]): Sql =>
+      reader.select(
+        model,
+        {
           ...args,
           include: undefined,
-          select: { [field]: true },
-        }).query;
-        const id = reader.identifier(model, field);
-        const found = sql`(${first})`;
-        const kept = script.keep(field);
+          select: Object.fromEntries(fields.map((field) => [field, true])),
+          take: Math.sign(args.take ?? 1),
+        },
+        undefined,
+        { forUpdate: context.holds && adapter.capabilities.supportsRowLocks }
+      ).sql;
+    const kept = keys.map((field) => script.keep(field));
+    if (plan.dialect === "postgresql")
+      script.add(script.capturing(first(keys), kept));
+    else
+      for (const one of kept) {
+        const found = sql`(${first([one.field])})`;
+        const id = reader.identifier(model, one.field);
         script.add(
           script.store(
             model,
-            kept,
+            one,
             // A read answers with the bytes of an identifier as text.
             id?.representation === "bytes"
-              ? reader.adapter.expressions.idCast(found, "bytes")
+              ? adapter.expressions.idCast(found, "bytes")
               : found
           )
         );
-        return [field, script.reference(index, model, kept)];
-      })
+      }
+    key = Object.fromEntries(
+      kept.map((one) => [one.field, script.reference(index, model, one)])
     );
   }
   script.write(

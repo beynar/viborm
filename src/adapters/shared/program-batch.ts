@@ -65,9 +65,8 @@ export const mysqlRefRead = mysqlRef;
 /**
  * The statement that fails its batch unless `probe` finds a row, or finds none.
  *
- * PostgreSQL and SQLite put the guard's number in their failure, where the
- * runner reads it. MySQL's words are its own, so its assertion is the adapter's
- * and the runner goes by the statement that failed.
+ * Each database is given a text it cannot read, which puts the guard's number
+ * in its failure ({@link ASSERTION_SENTINEL}), where the runner reads it.
  */
 export function indexedAssertion(
   adapter: DatabaseAdapter,
@@ -76,15 +75,18 @@ export function indexedAssertion(
   premise: "exists" | "notExists",
   guard: number
 ): Sql {
-  if (dialect === "mysql") return adapter.assertions[premise](probe);
   const not = sql.raw(premise === "exists" ? "" : "NOT ");
-  const failure = sql.raw(
-    dialect === "sqlite"
-      ? `json_extract('{}', '__viborm_assert__${guard}')`
-      : `CAST((SELECT '__viborm_assert__${guard}') AS integer)`
-  );
-  return sql`SELECT CASE WHEN ${not}EXISTS (${probe}) THEN 1 ELSE ${failure} END AS "__viborm_assert__"`;
+  const failure = sql.raw(FAILURES[dialect](`'__viborm_assert__${guard}'`));
+  const answer = adapter.identifiers.escape("__viborm_assert__");
+  return sql`SELECT CASE WHEN ${not}EXISTS (${probe}) THEN 1 ELSE ${failure} END AS ${answer}`;
 }
+
+/** What fails naming the text it is given, in the type of the `1` beside it. */
+const FAILURES: Readonly<Record<WireDialect, (text: string) => string>> = {
+  postgresql: (text) => `CAST((SELECT ${text}) AS integer)`,
+  sqlite: (text) => `json_extract('{}', ${text})`,
+  mysql: (text) => `LENGTH(UUID_TO_BIN(${text}))`,
+};
 
 /** One reference a mutation leaves, from a column of the rows it returns. */
 export interface BatchRefCapture {
@@ -94,6 +96,22 @@ export interface BatchRefCapture {
   /** What is stored of it, where that is not its own text. */
   readonly toText?: (column: Sql) => Sql;
 }
+
+/** The references of the row the statement's `__viborm_m` holds. */
+function pgStoreRow(batchId: Sql, captures: readonly BatchRefCapture[]): Sql {
+  const rows = captures.map(
+    ({ key, column, toText }) =>
+      sql`SELECT ${batchId}, ${key}, CAST(${toText?.(column) ?? column} AS TEXT) FROM "__viborm_m"`
+  );
+  return sql`INSERT INTO "__viborm_batch_refs" ("batch_id", "ref_key", "ref_value") ${sql.join(rows, " UNION ALL ")} ON CONFLICT ("batch_id", "ref_key") DO UPDATE SET "ref_value" = EXCLUDED."ref_value"`;
+}
+
+/** PostgreSQL: the references read from the one row `read` answers, in its statement. */
+export const pgRowCapture = (
+  read: Sql,
+  batchId: Sql,
+  captures: readonly BatchRefCapture[]
+): Sql => sql`WITH "__viborm_m" AS (${read}) ${pgStoreRow(batchId, captures)}`;
 
 /**
  * PostgreSQL: `mutation` and the references read from the row it returns, in
@@ -116,12 +134,8 @@ export function pgCteCapture(
     ...(returnSelect?.columns ?? []),
   ])
     returned.set(column.toStatement(), column);
-  const rows = captures.map(
-    ({ key, column, toText }) =>
-      sql`SELECT ${batchId}, ${key}, CAST(${toText?.(column) ?? column} AS TEXT) FROM "__viborm_m"`
-  );
   const mutated = sql`WITH "__viborm_m" AS (${mutation} RETURNING ${sql.join([...returned.values()], ", ")})`;
-  const stored = sql`INSERT INTO "__viborm_batch_refs" ("batch_id", "ref_key", "ref_value") ${sql.join(rows, " UNION ALL ")} ON CONFLICT ("batch_id", "ref_key") DO UPDATE SET "ref_value" = EXCLUDED."ref_value"`;
+  const stored = pgStoreRow(batchId, captures);
   return returnSelect
     ? sql`${mutated}, "__viborm_s" AS (${stored}) ${returnSelect.select("__viborm_m")}`
     : sql`${mutated} ${stored}`;
@@ -138,15 +152,13 @@ export function batchRefValueExpr(
   scalar: Scalar,
   id?: IdentifierColumn
 ): Sql {
-  const { type } = scalar["~"].state;
-  const { expressions } = adapter;
   // SQLite's `hex` and `printf` answer a text for NULL.
   const present = (text: Sql): Sql =>
     dialect === "sqlite"
       ? sql`CASE WHEN ${column} IS NOT NULL THEN ${text} END`
       : text;
-  if (id?.representation === "bytes" || type === "blob")
-    return present(expressions.blobToHex(column));
+  if (id?.representation === "bytes")
+    return present(adapter.expressions.blobToHex(column));
   if (dialect === "sqlite" && isSqliteReal(scalar))
     // A cast to text keeps 15 digits, and a double needs 17.
     return present(sql`printf('%!.17g', ${column})`);
@@ -155,8 +167,8 @@ export function batchRefValueExpr(
 
 /**
  * A reference's text as the value `scalar`'s column holds, in that column's own
- * type: it is compared with one and assigned to one. `scalar` is a key's, so no
- * list, vector or point.
+ * type: it is compared with one and assigned to one. `scalar` is a key's or one
+ * a step passes on, so no list, document, bytes, vector or point.
  */
 export function castBatchRefRead(
   adapter: DatabaseAdapter,
@@ -169,7 +181,6 @@ export function castBatchRefRead(
   const { expressions } = adapter;
   if (id && id.representation !== "text")
     return expressions.idCast(read, id.representation);
-  if (type === "blob") return expressions.idCast(read, "bytes");
   if (type === "decimal") return expressions.decimalCast(read, decimal!);
   if (dialect === "sqlite") {
     if (isSqliteReal(scalar)) return expressions.cast(read, "float");
@@ -211,7 +222,6 @@ const POSTGRES_TYPES: Readonly<Partial<Record<ScalarType, string>>> = {
   datetime: "timestamp",
   date: "date",
   time: "time",
-  json: "jsonb",
 };
 
 function postgresType(adapter: DatabaseAdapter, scalar: Scalar): string | Sql {

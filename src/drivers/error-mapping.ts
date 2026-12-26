@@ -1,3 +1,4 @@
+import { ASSERTION_SENTINEL } from "@adapters/shared/assertion-sentinel";
 import {
   attachRecordSeriesProgress,
   CheckConstraintError,
@@ -131,14 +132,6 @@ export function batchMayContainAssertionCollision(
 }
 
 const ASSERTION_MESSAGE_PATTERN = /division by zero|Invalid JSON text/;
-/**
- * An assertion's sentinel in the failure that names it: SQLite's path, or the
- * text PostgreSQL could not cast for a program's guard, quoted as its language
- * does. A statement a driver repeats has it between single quotes. A guard's
- * ends in its number in the plan.
- */
-const ASSERTION_SENTINEL =
-  /(?:path: '|near '|[^'](?=\w+\d))__viborm_assert__(\d*)/;
 
 function isSQLiteContentionResultCode(
   value: string | number | undefined

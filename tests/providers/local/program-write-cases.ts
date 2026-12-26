@@ -22,7 +22,7 @@ import { REPOSITORY_ROOT } from "@tests/fixtures/repo-paths";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import { beforeAll, describe, expect, test } from "vitest";
 
-const RUNNER = join(REPOSITORY_ROOT, "dist/program/run.mjs");
+export const RUNNER = join(REPOSITORY_ROOT, "dist/program/run.mjs");
 const CHILD = join(REPOSITORY_ROOT, "tests/fixtures/program-write/child.mjs");
 
 interface ProgramWriteDatabase {

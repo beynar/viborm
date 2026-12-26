@@ -10,6 +10,7 @@ import { PgDriver } from "@drivers/pg";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import { ValidationError } from "@errors";
 import { s } from "@schema";
+import { sql } from "@sql";
 import {
   type CompiledPlan,
   define,
@@ -17,6 +18,7 @@ import {
   input,
 } from "@src/program";
 import { sqliteSend } from "@src/program/run-entry";
+import { Script } from "@src/program/script";
 import {
   programWriteClient,
   programWrites,
@@ -26,7 +28,7 @@ import {
 } from "@tests/fixtures/program-write/corpus";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import Database from "better-sqlite3";
-import { beforeAll, describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test, vi } from "vitest";
 
 const text = input.string();
 const int = input.int();
@@ -127,6 +129,13 @@ const written = (plan: CompiledPlan): string[] =>
     parts.map((part) => (typeof part === "string" ? part : "?")).join("")
   );
 
+const CHOSEN_BY_POSTGRES =
+  /^WITH "__viborm_m" AS \(SELECT "q\d+"\."region", "q\d+"\."slug" FROM .* ORDER BY "q\d+"\."whole" ASC.* LIMIT \? OFFSET \? FOR UPDATE\) INSERT INTO "__viborm_batch_refs"/;
+const CHOSEN_BY_MYSQL =
+  /^SET @__viborm_ref_\d := \(\(SELECT .* ORDER BY .* LIMIT \S+ OFFSET \S+ FOR UPDATE\)\)$/;
+const INSERTED = /^INSERT INTO /;
+const UPSERTED = /^INSERT INTO .* ON CONFLICT /;
+
 type Anything = Record<string, any>;
 type Build = (inputs: Anything, step: Anything & any, client: Anything) => any;
 const refusal = (
@@ -210,6 +219,173 @@ describe("a plan", () => {
         `__viborm_assert__${index}`
       );
   });
+});
+
+describe("the row a program goes on from", () => {
+  /** What finds a fact by none of its keys, on the client's database. */
+  const first = (client: typeof db) =>
+    written(
+      define(client, { word: text }, ({ word }, step) => {
+        const { slug } = step(
+          client.fact.findFirstOrThrow({
+            where: { word },
+            orderBy: { whole: "desc" },
+            cursor: { code: "c-1" },
+            skip: 2,
+            take: -1,
+          })
+        );
+        step(client.ticket.create({ data: { label: slug } }));
+      }).compile()
+    ).filter((each) => each.includes("OFFSET"));
+
+  test("is locked where PostgreSQL chooses it, all its key at once", () => {
+    const [found, ...others] = first(writing.pg);
+    expect(others).toEqual([]);
+    expect(found).toMatch(CHOSEN_BY_POSTGRES);
+  });
+  test("is locked where MySQL chooses it, for each field of its key", () => {
+    const found = first(writing.mysql);
+    expect(found).toHaveLength(2);
+    for (const each of found) expect(each).toMatch(CHOSEN_BY_MYSQL);
+  });
+  test("is chosen as it is where a database locks no row", () => {
+    const found = first(writing.d1);
+    expect(found).toHaveLength(2);
+    expect(found.join()).not.toContain("FOR UPDATE");
+  });
+  test("is not locked where it is of a view", () => {
+    const post = s.model({ id: s.int().id(), title: s.string() }).map("post");
+    const titles = s
+      .view(() => post, { select: { id: true, title: true } })
+      .map("titles");
+    const client = createClient({
+      schema: { post, titles },
+      driver: drivers().pg,
+    });
+    const statements = written(
+      define(client, {}, (_, step) => {
+        const { title } = step(client.titles.findFirstOrThrow());
+        step(client.post.create({ data: { id: 1, title } }));
+      }).compile()
+    );
+    expect(statements.join()).not.toContain("FOR UPDATE");
+  });
+});
+
+test("a row created that nobody reads is one statement", () => {
+  const three = (client: typeof db) =>
+    define(client, { x: text }, ({ x }, step) => {
+      step(client.note.create({ data: { text: x } }));
+      step(client.note.create({ data: { text: x } }));
+      step(client.note.create({ data: { text: "z" } }));
+    }).compile();
+  for (const client of [writing.pg, writing.mysql, writing.d1, db]) {
+    const statements = written(three(client));
+    expect(statements).toHaveLength(3);
+    for (const each of statements) expect(each).toMatch(INSERTED);
+  }
+});
+
+test("thousands of related rows are written in one unit", async () => {
+  const COUNT = 3000;
+  const client = new Database(":memory:");
+  const schema = { owner, thing };
+  const sqlite = createClient({
+    schema,
+    driver: new SQLite3Driver({ client }),
+  });
+  await syncLiveSchema(sqlite);
+  await sqlite.owner.create({ data: { id: "o", email: "e" } });
+  await sqlite.thing.createMany({
+    data: Array.from({ length: COUNT }, () => ({ label: "a", ownerId: "o" })),
+  });
+  const asked = (label: string) => ({
+    where: { id: "o" },
+    data: {
+      things: {
+        update: Array.from({ length: COUNT }, (_, index) => ({
+          where: { id: index + 1 },
+          data: { label },
+        })),
+      },
+    },
+  });
+  const left = (label: string) => sqlite.thing.count({ where: { label } });
+
+  await define(sqlite, {}, () => sqlite.owner.update(asked("program")))();
+  expect(await left("program")).toBe(COUNT);
+
+  // A D1 binding over the same database: a transaction there is one batch.
+  const batch = vi.fn(async (statements: (() => unknown)[]) =>
+    client.transaction(() => statements.map((run) => run()))()
+  );
+  const prepare = (sql: string) => ({
+    bind:
+      (...params: unknown[]) =>
+      () => {
+        const statement = client.prepare(sql);
+        const results = statement.reader ? statement.all(...params) : [];
+        const { changes } = statement.reader
+          ? { changes: 0 }
+          : statement.run(...params);
+        return { success: true, results, meta: { changes, last_row_id: 0 } };
+      },
+  });
+  const d1 = createClient({
+    schema,
+    driver: new D1Driver({ database: { prepare, batch } as never }),
+  });
+  await d1.$transaction([d1.owner.update(asked("batch"))]);
+  expect(batch).toHaveBeenCalledTimes(1);
+  expect(await left("batch")).toBe(COUNT);
+});
+
+test("a guard only an extension makes is held by no program", () => {
+  const script = new Script({} as never, {} as never, {} as never);
+  const guard = {
+    sql: sql`SELECT 1`,
+    probe: sql`SELECT 1`,
+    premise: "exists",
+    model: owner,
+  } as const;
+  for (const kind of ["forbidden", "foreignKey"] as const)
+    expect(() =>
+      script.write(
+        { ...guard, stops: { kind, message: "", raceable: false } },
+        "update"
+      )
+    ).toThrow(`A program cannot hold a guard of kind '${kind}'.`);
+});
+
+test("a client's upsert named by a Date writes one statement either way", async () => {
+  const visit = s
+    .model({ at: s.dateTime().id(), count: s.int() })
+    .map("visits");
+  const sent: string[] = [];
+  const client = createClient({
+    schema: { visit },
+    driver: new SQLite3Driver({
+      client: new Database(":memory:", {
+        verbose: (statement) => sent.push(String(statement)),
+      }),
+    }),
+  });
+  await syncLiveSchema(client);
+  const at = new Date("2024-02-29T23:59:59.123Z");
+  const seen = () =>
+    client.visit.upsert({
+      where: { at },
+      create: { at, count: 1 },
+      update: { count: { increment: 1 } },
+    });
+  for (const count of [1, 2]) {
+    sent.length = 0;
+    expect(await seen()).toEqual({ at, count });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatch(UPSERTED);
+  }
+  expect(await client.visit.findMany()).toEqual([{ at, count: 2 }]);
 });
 
 test("each call generates its own identifiers and instants", async () => {
@@ -768,6 +944,15 @@ describe("refused when the program is defined", () => {
         step(c.owner.deleteMany());
       },
       "cannot be held: `distinct` names no one row",
+    ],
+    [
+      "no row at all",
+      {},
+      (_, step, c) => {
+        step(c.owner.createMany({ data: [] }));
+        return c.owner.findMany();
+      },
+      "UnsupportedOperationError: Step 0 ('owner.createMany') writes nothing: its `data` is empty.",
     ],
     [
       "rows of different fields, counted",

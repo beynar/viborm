@@ -15,7 +15,6 @@ import {
   pgliteTextTemporals,
   pgTextTemporals,
 } from "@adapters/shared/wire-text";
-import { failedStatementIndex } from "./error";
 import type { Send, SendQuery, SendResult } from "./types";
 
 type Rows = readonly Record<string, unknown>[];
@@ -29,20 +28,14 @@ interface Session {
   close(unusable: boolean): void;
 }
 
-/** Runs `batch` one after the other, and remembers which statement failed. */
+/** Runs `batch` one after the other. */
 export async function inOrder(
   batch: readonly SendQuery[],
   query: (query: SendQuery) => Promise<SendResult>
 ): Promise<SendResult[]> {
   const results: SendResult[] = [];
-  try {
-    for (const each of batch) results.push(await query(each));
-    return results;
-  } catch (error) {
-    if (error && typeof error === "object")
-      failedStatementIndex.set(error, results.length);
-    throw error;
-  }
+  for (const each of batch) results.push(await query(each));
+  return results;
 }
 
 async function sendOver(
@@ -235,7 +228,7 @@ interface SQLiteStatement {
 /** A `better-sqlite3` database. */
 export interface SQLiteClient {
   prepare(sql: string): SQLiteStatement;
-  transaction<T>(body: () => T): () => T;
+  transaction<T>(body: () => T): (() => T) & { immediate(): T };
 }
 
 /** Over a `better-sqlite3` database. */
@@ -247,10 +240,12 @@ export function sqliteSend(db: SQLiteClient): Send {
     // An INTEGER past 2^53 arrives as a bigint instead of a rounded number.
     return { rows: statement.safeIntegers(true).all(...params) as Rows };
   };
+  // It takes the write lock at once: a transaction that read first is refused
+  // it, without waiting, where another connection has written since.
   return async (batch) =>
     batch.length === 1
       ? [query(batch[0]!)]
-      : db.transaction(() => batch.map(query))();
+      : db.transaction(() => batch.map(query)).immediate();
 }
 
 /** A `mysql2/promise` connection. */

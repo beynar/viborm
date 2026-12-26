@@ -15,6 +15,7 @@ import {
   mysqlRefStore,
   mysqlRefStoreLastInsertId,
   pgCteCapture,
+  pgRowCapture,
 } from "@adapters/shared/program-batch";
 import type { AnyDriver } from "@drivers/exports";
 import { relations } from "@query-engine/raptor3/shared/query";
@@ -27,7 +28,7 @@ import { columnOf } from "./samples";
 import { Branch, type PlanState, widest } from "./statement";
 import type { StepRef } from "./step";
 import { Ref, refuse, Token } from "./token";
-import type { Fragment, GuardFailureKind, PlanGuard } from "./types";
+import type { Fragment, PlanGuard } from "./types";
 
 /** What Cloudflare D1 takes of one statement. */
 const D1_STATEMENT_BYTES = 100_000;
@@ -84,6 +85,8 @@ export class Script {
   write({ sql, probe, premise, stops, model }: Statement, operation: string) {
     if (!(probe && premise && stops)) return this.add(sql);
     const { kind, message, relation } = stops;
+    if (kind === "forbidden" || kind === "foreignKey")
+      return refuse(`A program cannot hold a guard of kind '${kind}'.`);
     const statement = this.add(
       indexedAssertion(
         this.reader.adapter,
@@ -97,7 +100,7 @@ export class Script {
       statement,
       model: nameOf(model),
       operation,
-      kind: kind as GuardFailureKind,
+      kind,
       message,
       ...(relation !== undefined && { relation }),
     });
@@ -186,6 +189,17 @@ export class Script {
         };
       }),
       answer
+    );
+  }
+  /** PostgreSQL: keeps the fields `rows` reads of one row, all in one statement. */
+  capturing(rows: Sql, kept: readonly Kept[]): Sql {
+    return pgRowCapture(
+      rows,
+      this.#call,
+      kept.map(({ field, number }) => ({
+        key: String(number),
+        column: this.reader.adapter.identifiers.escape(field),
+      }))
     );
   }
   /** What `kept` stands for, as a value of the steps after. */

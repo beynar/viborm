@@ -178,12 +178,7 @@ export interface PlanStatement {
   readonly parts: readonly Fragment[];
 }
 
-export type GuardFailureKind =
-  | "notFound"
-  | "forbidden"
-  | "foreignKey"
-  | "nestedWrite"
-  | "transaction";
+export type GuardFailureKind = "notFound" | "nestedWrite" | "query";
 
 /**
  * A statement that fails on purpose where what it asserts does not hold, and
@@ -197,8 +192,6 @@ export interface PlanGuard {
   readonly kind: GuardFailureKind;
   readonly message: string;
   readonly relation?: string;
-  /** Why a `forbidden` is, where the operation alone does not say it. */
-  readonly reason?: string;
 }
 
 /** What answers the call: rows and how they are read, how many, or nothing. */

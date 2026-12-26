@@ -7,6 +7,7 @@
  * (`wire-encode.ts`) and how its rows are read (`decoder.ts`).
  */
 import { arrayLiteralText } from "@adapters/shared/array-literal";
+import { ASSERTION_SENTINEL } from "@adapters/shared/assertion-sentinel";
 import {
   admitWireDecimal,
   encodeWireMembers,
@@ -52,7 +53,7 @@ import {
 import { validateJsonDocument } from "@validation/primitives/json-core";
 import type { ValidationResult } from "@validation/types";
 import { isRecord, isUint8Array } from "@validation/value-guards";
-import { failedStatementIndex, ProgramError } from "./error";
+import { ProgramError } from "./error";
 import type {
   CompiledPlan,
   Fragment,
@@ -487,46 +488,21 @@ function attributed(
   error: unknown,
   guards: readonly PlanGuard[] = []
 ): unknown {
-  const { message, errno, cause } = (error ?? {}) as Raised & {
-    readonly cause?: Raised;
+  const { message, cause } = (error ?? {}) as Partial<Error> & {
+    readonly cause?: Partial<Error>;
   };
-  const said = `${message} ${cause?.message} ${errno ?? cause?.errno}`;
-  const named = ASSERTED.exec(said);
-  const failed = failedStatementIndex.get(error as object);
-  const suspects = guards.filter((guard, index) =>
-    named
-      ? index === Number(named[1])
-      : INVALID_JSON.test(said) &&
-        (failed ?? guard.statement) === guard.statement
-  );
-  const refusals = new Set(
-    suspects.map((guard) => JSON.stringify({ ...guard, statement: 0 }))
-  );
-  // Suspects that would not refuse alike leave the failure as it came.
-  return refusals.size === 1 ? guardError(suspects[0]!, error) : error;
+  const named = ASSERTION_SENTINEL.exec(`${message} ${cause?.message}`);
+  const guard = guards.find((_, index) => String(index) === named?.[1]);
+  return guard ? guardError(guard, error) : error;
 }
-
-interface Raised {
-  readonly message?: unknown;
-  readonly errno?: unknown;
-}
-/** The number of the guard, in the failure PostgreSQL and SQLite word. */
-const ASSERTED = /__viborm_assert__(\d+)/;
-/** MySQL's own words, or its number (3141) where they are translated. */
-const INVALID_JSON = /Invalid JSON text| 3141$/;
 
 function guardError(
-  { kind, message, model, operation, reason, relation: path }: PlanGuard,
+  { kind, message, model, operation, relation: path }: PlanGuard,
   cause: unknown
 ): ProgramError {
   const facts = { model, operation, cause };
-  if (kind === "notFound") return missing(facts);
-  return kind === "forbidden"
-    ? new ProgramError(
-        "FORBIDDEN",
-        reason ?? `${operation} on ${model} is forbidden.`,
-        { ...facts, meta: { kind, reason } }
-      )
+  return kind === "notFound"
+    ? missing(facts)
     : new ProgramError("ASSERTION_FAILED", message, {
         ...facts,
         path,

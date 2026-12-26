@@ -8,6 +8,7 @@ import { s } from "@schema";
 import type { Decimal, InputJsonValue } from "@src/index";
 import { type CompiledPlan, define, input } from "@src/program";
 import { pgSend, run } from "@src/program/run-entry";
+import type { StepTag } from "@src/program/step";
 import type { Pool } from "pg";
 
 type Equal<A, B> =
@@ -23,6 +24,8 @@ const user = s.model({
   price: s.decimal({ precision: 10, scale: 2 }),
   at: s.dateTime(),
   meta: s.json().nullable(),
+  tags: s.string().array(),
+  body: s.blob(),
   role: s.enum(["admin", "editor"]),
   posts: s.toMany(() => post),
 });
@@ -205,7 +208,52 @@ export const refused = () => [
     // @ts-expect-error rows, none of which it names
     step(db.post.deleteMany({ where: { authorId: several.id } }));
   }),
+  define(db, {}, (_, step) => {
+    const many = step(db.user.count());
+    // @ts-expect-error a number, which is no row
+    step(db.user.updateMany({ data: { age: many } }));
+    const known = step(db.user.exist());
+    const nothing: Equal<keyof typeof known, keyof StepTag<boolean>> = true;
+    // @ts-expect-error a boolean, which is no row
+    step(db.user.updateMany({ data: { name: nothing ? known : known } }));
+  }),
+  define(db, {}, (_, step) => {
+    const made = step(db.user.findFirstOrThrow({ include: { posts: true } }));
+    // @ts-expect-error a relation
+    made.posts;
+    // @ts-expect-error a list
+    made.tags;
+    // @ts-expect-error a json
+    made.meta;
+    // @ts-expect-error bytes
+    made.body;
+    const written = step(
+      db.post.findFirstOrThrow({ include: { author: true } })
+    );
+    // @ts-expect-error a related row
+    written.author;
+  }),
 ];
+
+/** Every scalar whose value a step can pass on, with its own type. */
+export const passedOn = define(db, {}, (_, step) => {
+  const row = step(db.user.findFirstOrThrow({ include: { posts: true } }));
+  const names: Equal<
+    keyof Omit<typeof row, keyof StepTag<unknown>>,
+    "id" | "name" | "nick" | "age" | "price" | "at" | "role"
+  > = true;
+  const nick: Equal<typeof row.nick, string | null> = true;
+  const price: Equal<typeof row.price, Decimal> = true;
+  const at: Equal<typeof row.at, Date> = true;
+  const role: Equal<typeof row.role, "admin" | "editor"> = true;
+  step(
+    db.user.updateMany({
+      where: { id: row.id, name: names && nick ? row.name : row.name },
+      data: { nick: row.nick, price: row.price, at: row.at, role: row.role },
+    })
+  );
+  return db.user.count({ where: { age: price && at && role ? row.age : 0 } });
+});
 
 const account = s.model({
   id: s.string().id().ulid(),

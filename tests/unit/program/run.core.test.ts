@@ -3,7 +3,6 @@
  * the answer it reads back. Every plan here has crossed JSON.
  */
 import { Decimal } from "@src/index";
-import { failedStatementIndex } from "@src/program/error";
 import {
   type CompiledPlan,
   type GenKind,
@@ -948,11 +947,7 @@ describe("a guard", () => {
     message: `guard of ${statement}`,
     ...more,
   });
-  const guards = [
-    guard(0),
-    guard(2, { kind: "foreignKey", relation: "posts" }),
-    guard(3),
-  ];
+  const guards = [guard(0), guard(2, { relation: "posts" }), guard(3)];
   /** What a caller meets where `raised` is what the database answers. */
   const met = (raised: unknown, held: readonly PlanGuard[] = guards) =>
     run(() => Promise.reject(raised), plan({ guards: held }), {}).then(
@@ -963,11 +958,19 @@ describe("a guard", () => {
     'invalid input syntax for type integer: "__viborm_assert__1"';
   const SQLITE = "bad JSON path: '__viborm_assert__1'";
   const MYSQL =
-    'Invalid JSON text in argument 1 to function json_extract: "Invalid value." at position 0.';
+    "Incorrect string value: '__viborm_assert__1' for function uuid_to_bin";
 
   test.each([
     ["PostgreSQL", new Error(POSTGRES)],
+    [
+      "PostgreSQL in French",
+      new Error(
+        "syntaxe en entrée invalide pour le type integer : « __viborm_assert__1 »"
+      ),
+    ],
+    ["MySQL", Object.assign(new Error(MYSQL), { errno: 1411 })],
     ["SQLite", new Error(SQLITE)],
+    ["an older SQLite", new Error("JSON path error near '__viborm_assert__1'")],
     ["D1", new Error(`D1_ERROR: ${SQLITE}: SQLITE_ERROR`)],
     ["a driver", new Error("query failed", { cause: new Error(SQLITE) })],
   ])("is told by its number on %s", async (_, raised) => {
@@ -979,37 +982,9 @@ describe("a guard", () => {
       model: "user",
       operation: "update",
       path: "posts",
-      meta: { kind: "foreignKey" },
+      meta: { kind: "nestedWrite" },
     });
     expect((error as Error).cause).toBe(raised);
-  });
-
-  test("is told by the statement that failed on MySQL", async () => {
-    const failing = (more: object, statement?: number) => {
-      const error = Object.assign(new Error("failed"), more);
-      if (statement !== undefined) failedStatementIndex.set(error, statement);
-      return error;
-    };
-    for (const more of [
-      { message: MYSQL },
-      { message: "Texte JSON invalide", errno: 3141 },
-      { cause: new Error(MYSQL) },
-      { cause: { errno: 3141 } },
-    ])
-      expect(await met(failing(more, 3))).toMatchObject({
-        code: "ASSERTION_FAILED",
-        message: "guard of 3",
-      });
-    // The same failure of a statement that is no guard's is the caller's.
-    const own = failing({ message: MYSQL }, 1);
-    expect(await met(own)).toBe(own);
-    // Which statement failed is not known, so all guards must say the same.
-    const unknown = failing({ message: MYSQL });
-    expect(await met(unknown)).toBe(unknown);
-    const alike = { message: "alike" };
-    expect(
-      await met(unknown, [guard(0, alike), guard(2, alike)])
-    ).toMatchObject({ code: "ASSERTION_FAILED", message: "alike" });
   });
 
   test.each<[Partial<PlanGuard>, Partial<ProgramError>]>([
@@ -1018,32 +993,18 @@ describe("a guard", () => {
       { code: "NOT_FOUND", message: "update found no user." },
     ],
     [
-      { kind: "forbidden", reason: "not yours" },
-      {
-        code: "FORBIDDEN",
-        message: "not yours",
-        meta: { kind: "forbidden", reason: "not yours" },
-      },
-    ],
-    [
-      { kind: "forbidden" },
-      {
-        code: "FORBIDDEN",
-        message: "update on user is forbidden.",
-        meta: { kind: "forbidden" },
-      },
-    ],
-    [
-      { kind: "transaction" },
+      { kind: "query" },
       {
         code: "ASSERTION_FAILED",
         message: "guard of 0",
-        meta: { kind: "transaction" },
+        meta: { kind: "query" },
       },
     ],
   ])("raises what it stands for: %o", async (more, refusal) => {
     expect(
-      await met(new Error("__viborm_assert__0"), [guard(0, more)])
+      await met(new Error("bad JSON path: '__viborm_assert__0'"), [
+        guard(0, more),
+      ])
     ).toMatchObject({ model: "user", operation: "update", ...refusal });
   });
 
@@ -1051,6 +1012,16 @@ describe("a guard", () => {
     for (const raised of [
       new Error("connection lost"),
       Object.assign(new Error("duplicate key"), { errno: 1062 }),
+      // A value of the caller's own that says what a guard's failure does.
+      new Error(
+        "Duplicate entry '__viborm_assert__0' for key 'account.PRIMARY'"
+      ),
+      new Error("bad JSON path: '__viborm_assert__9'"),
+      new Error("bad JSON path: '__viborm_assert__'"),
+      // The statement itself, by a client that repeats it.
+      new Error(
+        `timed out: SELECT CASE WHEN EXISTS (SELECT 1) THEN 1 ELSE json_extract('{}', '__viborm_assert__0') END AS "__viborm_assert__"`
+      ),
       "a text",
       undefined,
     ])

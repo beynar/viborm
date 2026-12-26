@@ -444,23 +444,29 @@ export class Store {
     return after(this.#settle(work) ?? this.#learnt(work), (answer) => {
       const steps = this.#steps(this.#log.length);
       const written: Statement[][] = [];
-      const write = (): Handed<T> | Promise<Handed<T>> =>
-        written.length < steps.length
-          ? after(steps[written.length]!.w(), (statements) => {
+      // A loop, for a call may take more steps than the stack holds.
+      const write = (): Handed<T> | Promise<Handed<T>> => {
+        while (written.length < steps.length) {
+          const own = steps[written.length]!.w();
+          if (own instanceof Promise)
+            return own.then((statements) => {
               written.push(statements);
               return write();
-            })
-          : {
-              statements: written.flat(),
-              answer: (sent) => {
-                let at = 0;
-                for (const [place, own] of written.entries()) {
-                  steps[place]!.t?.(sent.slice(at, at + own.length));
-                  at += own.length;
-                }
-                return answer();
-              },
-            };
+            });
+          written.push(own);
+        }
+        return {
+          statements: written.flat(),
+          answer: (sent) => {
+            let at = 0;
+            for (const [place, own] of written.entries()) {
+              steps[place]!.t?.(sent.slice(at, at + own.length));
+              at += own.length;
+            }
+            return answer();
+          },
+        };
+      };
       return write();
     });
   }

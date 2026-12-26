@@ -21,6 +21,7 @@ import {
   mysqlRefStore,
   mysqlRefStoreLastInsertId,
   pgCteCapture,
+  pgRowCapture,
 } from "@adapters/shared/program-batch";
 import type { WireDialect } from "@adapters/shared/wire-encode";
 import { UnsupportedOperationError } from "@errors";
@@ -115,7 +116,7 @@ describe("indexedAssertion", () => {
   const failure = {
     postgresql: "CAST((SELECT '__viborm_assert__12') AS integer)",
     sqlite: "json_extract('{}', '__viborm_assert__12')",
-    mysql: "JSON_EXTRACT('x', '$')",
+    mysql: "LENGTH(UUID_TO_BIN('__viborm_assert__12'))",
   };
 
   test.each(["postgresql", "sqlite", "mysql"] as const)("%s", (dialect) => {
@@ -151,6 +152,18 @@ describe("pgCteCapture", () => {
       `WITH "__viborm_m" AS (INSERT INTO "a" ("n") VALUES ($1) RETURNING "id", "token") ${stored}`
     );
     expect(captured.values).toEqual([1, "batch", "a.id", "batch", "a.token"]);
+  });
+
+  test("stores what a read found, in its statement", () => {
+    const captured = pgRowCapture(
+      sql`SELECT "id" FROM "a" WHERE "n" = ${1} FOR UPDATE`,
+      batchId,
+      captures.slice(0, 1)
+    );
+    expect(captured.toStatement("$n")).toBe(
+      `WITH "__viborm_m" AS (SELECT "id" FROM "a" WHERE "n" = $1 FOR UPDATE) INSERT INTO ${REF} ("batch_id", "ref_key", "ref_value") SELECT $2, $3, CAST("id" AS TEXT) FROM "__viborm_m" ON CONFLICT ("batch_id", "ref_key") DO UPDATE SET "ref_value" = EXCLUDED."ref_value"`
+    );
+    expect(captured.values).toEqual([1, "batch", "a.id"]);
   });
 
   test("answers over the rows, each column returned once", () => {
@@ -218,8 +231,6 @@ describe("what a reference keeps, and is read back as", () => {
     ["local datetime", s.dateTime().withoutTimezone(), "CAST(r AS timestamp)"],
     ["date", s.date(), "CAST(r AS date)"],
     ["time", s.time(), "CAST(r AS time)"],
-    ["json", s.json(), "CAST(r AS jsonb)"],
-    ["blob", s.blob(), "decode(r, 'hex')"],
     ["enum", s.enum(["a", "b"]).name("kind"), 'CAST(r AS "public"."kind")'],
     ["declared", s.string(PG.STRING.CITEXT), "CAST(r AS citext)"],
     ["declared elsewhere", s.string(MYSQL.STRING.CHAR(3)), "CAST(r AS text)"],
@@ -229,9 +240,7 @@ describe("what a reference keeps, and is read back as", () => {
     string,
   ][])("postgresql: %s, in its column's type", (_name, scalar, read) => {
     expect(readBack("postgresql", scalar)).toBe(read);
-    expect(written("postgresql", scalar)).toBe(
-      scalar["~"].state.type === "blob" ? "encode(c, 'hex')" : "c"
-    );
+    expect(written("postgresql", scalar)).toBe("c");
   });
 
   test("postgresql: a type no column has declared is the one migrations give it", () => {
@@ -241,6 +250,7 @@ describe("what a reference keeps, and is read back as", () => {
       enum: _enum,
       blob,
       timetz,
+      json,
       ...compared
     } = PG_TYPE_DEFAULTS;
     const scalars: Record<keyof typeof compared, Scalar> = {
@@ -253,7 +263,6 @@ describe("what a reference keeps, and is read back as", () => {
       date: s.date(),
       time: s.time(),
       bigint: s.bigInt(),
-      json: s.json(),
     };
     // Without its precision, which the stored value already has.
     for (const [name, type] of Object.entries(compared))
@@ -323,9 +332,13 @@ describe("on SQLite", () => {
     ],
     ["date", s.date(), "TEXT", ["2026-02-03"]],
     ["time", s.time(), "TEXT", ["04:05:06.789"]],
-    ["json", s.json(), "TEXT", ['{"a":[1,"é"]}']],
-    ["blob", s.blob(), "BLOB", [Buffer.from([0, 255, 16]), Buffer.alloc(0)]],
-    ["identifier", s.string(), "BLOB", [Buffer.from([0, 1, 254])], BYTES],
+    [
+      "identifier",
+      s.string(),
+      "BLOB",
+      [Buffer.from([0, 1, 254]), Buffer.alloc(0)],
+      BYTES,
+    ],
   ] as [
     string,
     Scalar,

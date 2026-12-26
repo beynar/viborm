@@ -3,7 +3,6 @@ export type ProgramErrorCode =
   | "INVALID_INPUT"
   | "INVALID_RESULT"
   | "NOT_FOUND"
-  | "FORBIDDEN"
   | "ASSERTION_FAILED"
   | "UNSUPPORTED_OPERATION";
 
@@ -19,12 +18,6 @@ export interface ProgramErrorFacts {
   /** The database's failure a guard's refusal is read from. */
   readonly cause?: unknown;
 }
-
-/**
- * Which statement of its batch an error came from: MySQL's failed assertion
- * names none. Kept beside the error, which is its client's and stays as it came.
- */
-export const failedStatementIndex = new WeakMap<object, number>();
 
 /**
  * What a program refuses. It is not a `VibORMError`: the runner carries none of

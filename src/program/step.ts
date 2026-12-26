@@ -1,5 +1,7 @@
 /** An operation of several, and what a later one names of the row it leaves. */
+
 import type { PendingOperation } from "@query-engine/pending-operation";
+import type { Decimal } from "@validation/primitives/decimal-value";
 import type { Asked } from "./compile";
 import { refuse } from "./token";
 
@@ -12,6 +14,9 @@ export interface StepTag<TResult> {
   readonly [STEP_RESULT]: TResult;
 }
 
+/** A value a later step may be passed, as {@link PASSED_ON} names their scalars. */
+type PassedOn = string | number | bigint | boolean | Date | Decimal;
+
 /**
  * A step of a program: returned, the program answers with it. Of a step that
  * leaves one row, the row's fields are there for the steps after it to name.
@@ -19,9 +24,15 @@ export interface StepTag<TResult> {
 export type StepHandle<TResult> = StepTag<TResult> &
   (null extends TResult
     ? unknown
-    : TResult extends readonly unknown[]
+    : TResult extends PassedOn | readonly unknown[]
       ? unknown
-      : Readonly<TResult>);
+      : {
+          readonly [TField in keyof TResult as NonNullable<
+            TResult[TField]
+          > extends PassedOn
+            ? TField
+            : never]: TResult[TField];
+        });
 
 /** Adds an operation to the program: they run in order, all of them or none. */
 export type ProgramStep = <TResult>(

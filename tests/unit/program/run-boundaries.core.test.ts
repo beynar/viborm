@@ -32,6 +32,7 @@ test("the runner carries codec leaves alone", () => {
   // an adapter or the engine would each be a line more, or a file not found.
   expect(modulesOf(join(SRC, "program/run-entry.ts"))).toEqual([
     "adapters/shared/array-literal.ts",
+    "adapters/shared/assertion-sentinel.ts",
     "adapters/shared/wire-encode.ts",
     "adapters/shared/wire-text.ts",
     "program/error.ts",
