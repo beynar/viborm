@@ -6,6 +6,7 @@
  * language collects issues (`geo-point-codec.ts`), the row decoder refuses a
  * provider's value.
  */
+import { isRecord } from "../value-guards";
 import {
   GEO_LATITUDE_MAX,
   GEO_LONGITUDE_MAX,
@@ -45,29 +46,29 @@ export function canonicalGeoPoint(
   value: unknown,
   refuse: (message: string, key?: string) => boolean
 ): GeoPoint | undefined {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isRecord(value)) {
     refuse("Expected object");
     return undefined;
   }
   const point: GeoPoint = { longitude: 0, latitude: 0 };
   let admitted = true;
   for (const key in value) {
-    if (key === "longitude" || key === "latitude") continue;
+    if (Object.hasOwn(point, key)) continue;
     admitted = false;
     if (!refuse(`Unknown key: ${key}`, key)) return undefined;
   }
   for (const key of GEO_POINT_KEYS) {
-    const coordinate = (value as Record<string, unknown>)[key];
+    const coordinate = value[key];
     const problem =
       coordinate === undefined
         ? `Missing required field: ${key}`
         : coordinateProblem(key, coordinate);
-    if (problem === undefined) {
+    if (problem === undefined)
       point[key] = canonicalCoordinate(coordinate as number);
-      continue;
+    else {
+      admitted = false;
+      if (!refuse(problem, key)) return undefined;
     }
-    admitted = false;
-    if (!refuse(problem, key)) return undefined;
   }
   // -180 and +180 are one meridian. The SQLite CHECK
   // (adapters/databases/sqlite/storage/geo-point.ts) refuses -180, and the

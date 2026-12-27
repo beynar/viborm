@@ -1,21 +1,10 @@
 /** `mysqlSend` over a real server: exact values, whatever zone the process is in. */
-import {
-  type CompiledPlan,
-  type Leaf,
-  mysqlSend,
-  run,
-} from "@src/program/run-entry";
+import { type CompiledPlan, mysqlSend, run } from "@src/program/run-entry";
 import { createConnection, createPool } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { TEST_CONNECTION_STRING } from "./mysql2-fixtures";
 
 const TABLE = "`program_send_probe`";
-const leaf = (type: string, more: Partial<Leaf> = {}): Leaf => ({
-  kind: "scalar",
-  type,
-  nullable: false,
-  ...more,
-});
 const probe: CompiledPlan<
   { at: Date; bodies: Uint8Array[]; take: number },
   Record<string, unknown>[]
@@ -26,45 +15,35 @@ const probe: CompiledPlan<
     schemaHash: "1".repeat(64),
     rulesHash: "2".repeat(64),
     tables: { read: ["program_send_probe"], write: [] },
-    dialect: "mysql",
     target: "mysql",
     profile: { dec: "text" },
     inputs: [
-      { name: "at", kind: "datetime" },
-      { name: "bodies", kind: "blob", list: true },
-      { name: "take", kind: "int", nonNegative: true },
+      { name: "at", type: "datetime" },
+      { name: "bodies", type: "blob", list: true },
+      { name: "take", type: "int", nonNegative: true },
     ],
-    binds: [
-      { k: "in", i: 0 },
-      { k: "in", i: 1 },
-      { k: "in", i: 2 },
-    ],
-    choices: [],
+    binds: [0, 1, 2],
     statements: [
-      {
-        parts: [
-          `SELECT * FROM ${TABLE} WHERE at = `,
-          { p: 0 },
-          " AND body IN (",
-          { e: 1 },
-          ") LIMIT ",
-          { i: 2 },
-        ],
-      },
+      [
+        `SELECT * FROM ${TABLE} WHERE at = `,
+        { p: 0 },
+        " AND body IN (",
+        { e: 1 },
+        ") LIMIT ",
+        { i: 2 },
+      ],
     ],
     answer: {
-      step: 0,
       as: "many",
       shape: {
-        kind: "object",
         fields: {
-          id: leaf("int"),
-          big: leaf("bigint"),
-          price: leaf("decimal", { decimal: { precision: 30, scale: 10 } }),
-          day: leaf("date"),
-          at: leaf("datetime"),
-          body: leaf("blob"),
-          doc: leaf("json"),
+          id: "int",
+          big: "bigint",
+          price: { type: "decimal", decimal: [30, 10] },
+          day: "date",
+          at: "datetime",
+          body: "blob",
+          doc: "json",
         },
       },
     },

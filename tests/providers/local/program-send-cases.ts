@@ -5,7 +5,6 @@
  */
 import {
   type CompiledPlan,
-  type Leaf,
   pgSend,
   run,
   type Send,
@@ -13,13 +12,6 @@ import {
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
 const TABLE = '"program_send_probe"';
-const leaf = (type: string, more: Partial<Leaf> = {}): Leaf => ({
-  kind: "scalar",
-  type,
-  nullable: false,
-  ...more,
-});
-
 /** The rows from `since` on, in every type a client's own parser would change. */
 const probe: CompiledPlan<
   { since: string | Date; ids: number[]; day: string },
@@ -31,54 +23,45 @@ const probe: CompiledPlan<
     schemaHash: "1".repeat(64),
     rulesHash: "2".repeat(64),
     tables: { read: ["program_send_probe"], write: [] },
-    dialect: "postgresql",
     target: "pg",
     profile: { dec: "text", arrayText: true },
     inputs: [
-      { name: "since", kind: "datetime" },
-      { name: "ids", kind: "int", list: true },
-      { name: "day", kind: "date" },
+      { name: "since", type: "datetime" },
+      { name: "ids", type: "int", list: true },
+      { name: "day", type: "date" },
     ],
-    binds: [
-      { k: "in", i: 0 },
-      { k: "in", i: 1, pgArray: true },
-      { k: "in", i: 2 },
-    ],
-    choices: [{ k: "empty", i: 1 }],
+    binds: [0, { i: 1, pgArray: true }, 2],
+    choices: [["e", 1]],
     statements: [
-      {
-        parts: [
-          `SELECT * FROM ${TABLE} WHERE "zoned" >= `,
-          { p: 0 },
-          "::timestamptz AND ",
-          {
-            c: 0,
-            b: {
-              empty: ["true"],
-              nonEmpty: ['"id" = ANY(', { p: 1 }, "::int[])"],
-            },
+      [
+        `SELECT * FROM ${TABLE} WHERE "zoned" >= `,
+        { p: 0 },
+        "::timestamptz AND ",
+        {
+          c: 0,
+          b: {
+            empty: ["true"],
+            nonEmpty: ['"id" = ANY(', { p: 1 }, "::int[])"],
           },
-          ' AND "day" = ',
-          { p: 2 },
-          "::date",
-        ],
-      },
+        },
+        ' AND "day" = ',
+        { p: 2 },
+        "::date",
+      ],
     ],
     answer: {
-      step: 0,
       as: "many",
       shape: {
-        kind: "object",
         fields: {
-          id: leaf("int"),
-          big: leaf("bigint"),
-          price: leaf("decimal", { decimal: { precision: 30, scale: 10 } }),
-          day: leaf("date"),
-          local: leaf("datetime"),
-          zoned: leaf("datetime"),
-          moments: leaf("datetime", { list: true }),
-          body: leaf("blob"),
-          doc: leaf("json"),
+          id: "int",
+          big: "bigint",
+          price: { type: "decimal", decimal: [30, 10] },
+          day: "date",
+          local: "datetime",
+          zoned: "datetime",
+          moments: "datetime[]",
+          body: "blob",
+          doc: "json",
         },
       },
     },

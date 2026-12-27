@@ -12,15 +12,17 @@ import {
   type PlanChoice,
   type PlanGuard,
   ProgramError,
+  type ProgramTarget,
   run,
   runMany,
   type Send,
-  type WireDialect,
-  type WireScalarSpec,
 } from "@src/program/run-entry";
+import type { PlanWireSpec } from "@src/program/types";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { leaf, plan, recorder } from "./plans";
+import { plan, recorder } from "./plans";
 
+/** What a slot says of its column. */
+type SlotFacts = Omit<Exclude<InputSlot, readonly unknown[]>, "name">;
 type PlanRows = Extract<CompiledPlan["answer"], { readonly shape: unknown }>;
 
 const refusalOf = async (work: Promise<unknown>): Promise<ProgramError> => {
@@ -43,95 +45,92 @@ const written = async (
 };
 
 describe("an input", () => {
-  const money = { precision: 6, scale: 2 };
-  const uuid = {
-    domain: { format: "uuid" as const },
-    representation: "uuid" as const,
-  };
-  const single = (slot: Omit<InputSlot, "name">, more = {}) => ({
+  const money = [6, 2] as const;
+  const uuid = ["uuid", "uuid"] as const;
+  const single = (slot: SlotFacts, more = {}) => ({
     inputs: [{ name: "x", ...slot }],
-    binds: [{ k: "in" as const, i: 0 }],
-    statements: [{ parts: ["SELECT ", { p: 0 }] }],
+    binds: [0],
+    statements: [["SELECT ", { p: 0 }]],
     ...more,
   });
   const sent = async (
-    slot: Omit<InputSlot, "name">,
+    slot: SlotFacts,
     value: unknown,
     more: Partial<CompiledPlan> = {}
   ) => (await written(single(slot, more), { x: value }))[0]!.params[0];
 
-  test.each<[string, Omit<InputSlot, "name">, unknown, unknown]>([
-    ["string", { kind: "string" }, "a", "a"],
-    ["int", { kind: "int" }, -3, -3],
-    ["int at zero", { kind: "int", nonNegative: true }, 0, 0],
-    ["number", { kind: "number" }, 1.5, 1.5],
-    ["boolean", { kind: "boolean" }, false, false],
-    ["bigint", { kind: "bigint" }, 2n ** 70n, 2n ** 70n],
-    ["decimal text", { kind: "decimal", decimal: money }, "1.50", "1.5"],
+  test.each<[string, SlotFacts, unknown, unknown]>([
+    ["string", { type: "string" }, "a", "a"],
+    ["int", { type: "int" }, -3, -3],
+    ["int at zero", { type: "int", nonNegative: true }, 0, 0],
+    ["number", { type: "number" }, 1.5, 1.5],
+    ["boolean", { type: "boolean" }, false, false],
+    ["bigint", { type: "bigint" }, 2n ** 70n, 2n ** 70n],
+    ["decimal text", { type: "decimal", decimal: money }, "1.50", "1.5"],
     [
       "Decimal",
-      { kind: "decimal", decimal: money },
+      { type: "decimal", decimal: money },
       new Decimal("1234.56"),
       "1234.56",
     ],
     [
       "Date as a datetime",
-      { kind: "datetime" },
+      { type: "datetime" },
       new Date("2024-01-02T03:04:05.678Z"),
       "2024-01-02T03:04:05.678Z",
     ],
     [
       "offset datetime",
-      { kind: "datetime" },
+      { type: "datetime" },
       "2024-01-02T03:04:05+02:00",
       "2024-01-02T01:04:05.000Z",
     ],
     [
       "Date as a date",
-      { kind: "date" },
+      { type: "date" },
       new Date("2024-02-29T23:00:00Z"),
       "2024-02-29",
     ],
-    ["date", { kind: "date" }, "0000-02-29", "0001-02-29 BC"],
-    ["time", { kind: "time" }, "10:30:00", "10:30:00.000"],
-    ["blob", { kind: "blob" }, Uint8Array.of(1, 2), Uint8Array.of(1, 2)],
+    ["date", { type: "date" }, "0000-02-29", "0001-02-29 BC"],
+    ["time", { type: "time" }, "10:30:00", "10:30:00.000"],
+    ["blob", { type: "blob" }, Uint8Array.of(1, 2), Uint8Array.of(1, 2)],
     [
       "json",
-      { kind: "json" },
+      { type: "json" },
       { a: [1, null], b: undefined },
       '{"a":[1,null]}',
     ],
-    ["enum", { kind: "enum", enumValues: ["A", "B"] }, "B", "B"],
+    ["enum", { type: "enum", enumValues: ["A", "B"] }, "B", "B"],
     [
       "identifier in another spelling",
-      { kind: "string", id: uuid },
+      { type: "string", id: uuid },
       "3F2504E0-4F89-41D3-9A0C-0305E82C3301",
       "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
     ],
-    ["null", { kind: "string", nullable: true }, null, null],
-    ["list", { kind: "int", list: true }, [1, 2], [1, 2]],
+    ["null", { type: "string", nullable: true }, null, null],
+    ["list", { type: "int", list: true }, [1, 2], [1, 2]],
   ])("is sent as the column takes it: %s", async (_, slot, value, param) => {
     expect(await sent(slot, value)).toEqual(param);
   });
 
   test("is sent as SQLite and D1 hold it", async () => {
-    const sqlite = { dialect: "sqlite" as const };
-    expect(await sent({ kind: "boolean" }, true, sqlite)).toBe(1);
-    expect(await sent({ kind: "bigint" }, 5n, sqlite)).toBe(5n);
-    expect(await sent({ kind: "decimal", decimal: money }, "1.5", sqlite)).toBe(
+    const sqlite = { target: "sqlite" as const };
+    expect(await sent({ type: "boolean" }, true, sqlite)).toBe(1);
+    expect(await sent({ type: "bigint" }, 5n, sqlite)).toBe(5n);
+    expect(await sent({ type: "decimal", decimal: money }, "1.5", sqlite)).toBe(
       "150"
     );
   });
 
   test.each<
-    [string, InputSlot["kind"], WireScalarSpec, unknown, WireDialect, unknown]
+    [string, SlotFacts["type"], PlanWireSpec, unknown, ProgramTarget, unknown]
   >([
     [
       "a time with a zone",
       "time",
       { type: "time", timeWithZone: true },
       "10:30:00.5",
-      "postgresql",
+      "pg",
       "10:30:00.500+00",
     ],
     [
@@ -158,9 +157,9 @@ describe("an input", () => {
       "sqlite",
       true,
     ],
-  ])("is sent as its bind says: %s", async (_, kind, spec, value, dialect, param) => {
+  ])("is sent as its bind says: %s", async (_, type, spec, value, target, param) => {
     expect(
-      await sent({ kind }, value, { dialect, binds: [{ k: "in", i: 0, spec }] })
+      await sent({ type }, value, { target, binds: [{ i: 0, spec }] })
     ).toBe(param);
   });
 
@@ -169,39 +168,39 @@ describe("an input", () => {
   const holed = new Array<number>(2);
   holed[1] = 1;
 
-  test.each<[string, Omit<InputSlot, "name">, unknown, string?]>([
-    ["string", { kind: "string" }, 1],
-    ["identifier", { kind: "string", id: uuid }, "nope"],
-    ["fractional int", { kind: "int" }, 1.5],
-    ["unsafe int", { kind: "int" }, 2 ** 53],
-    ["negative skip", { kind: "int", nonNegative: true }, -1],
-    ["number", { kind: "number" }, Number.NaN],
-    ["boolean", { kind: "boolean" }, 1],
-    ["bigint", { kind: "bigint" }, 1],
-    ["decimal as a double", { kind: "decimal", decimal: money }, 1.5],
-    ["decimal past its scale", { kind: "decimal", decimal: money }, "1.005"],
+  test.each<[string, SlotFacts, unknown, string?]>([
+    ["string", { type: "string" }, 1],
+    ["identifier", { type: "string", id: uuid }, "nope"],
+    ["fractional int", { type: "int" }, 1.5],
+    ["unsafe int", { type: "int" }, 2 ** 53],
+    ["negative skip", { type: "int", nonNegative: true }, -1],
+    ["number", { type: "number" }, Number.NaN],
+    ["boolean", { type: "boolean" }, 1],
+    ["bigint", { type: "bigint" }, 1],
+    ["decimal as a double", { type: "decimal", decimal: money }, 1.5],
+    ["decimal past its scale", { type: "decimal", decimal: money }, "1.005"],
     [
       "decimal past its precision",
-      { kind: "decimal", decimal: money },
+      { type: "decimal", decimal: money },
       "12345",
     ],
-    ["datetime without a zone", { kind: "datetime" }, "2024-01-02T03:04:05"],
-    ["invalid Date", { kind: "datetime" }, new Date(Number.NaN)],
-    ["day that is not", { kind: "date" }, "2023-02-29"],
-    ["hour that is not", { kind: "time" }, "24:00:00"],
-    ["blob", { kind: "blob" }, [1, 2]],
-    ["cyclic json", { kind: "json" }, cycle],
-    ["bigint in json", { kind: "json" }, { a: 1n }],
-    ["function in json", { kind: "json" }, [() => 1]],
-    ["non-finite json", { kind: "json" }, { a: Number.POSITIVE_INFINITY }],
-    ["enum", { kind: "enum", enumValues: ["A"] }, "C"],
-    ["order", { kind: "order" }, "ASC; DROP TABLE t"],
-    ["null", { kind: "string" }, null],
-    ["undefined", { kind: "string" }, undefined],
-    ["scalar for a list", { kind: "int", list: true }, 1],
-    ["list member", { kind: "int", list: true }, [1, "2"], "x[1]"],
-    ["hole in a list", { kind: "int", list: true }, holed, "x[0]"],
-    ["null in a list", { kind: "json", list: true }, [null], "x[0]"],
+    ["datetime without a zone", { type: "datetime" }, "2024-01-02T03:04:05"],
+    ["invalid Date", { type: "datetime" }, new Date(Number.NaN)],
+    ["day that is not", { type: "date" }, "2023-02-29"],
+    ["hour that is not", { type: "time" }, "24:00:00"],
+    ["blob", { type: "blob" }, [1, 2]],
+    ["cyclic json", { type: "json" }, cycle],
+    ["bigint in json", { type: "json" }, { a: 1n }],
+    ["function in json", { type: "json" }, [() => 1]],
+    ["non-finite json", { type: "json" }, { a: Number.POSITIVE_INFINITY }],
+    ["enum", { type: "enum", enumValues: ["A"] }, "C"],
+    ["order", { type: "order" }, "ASC; DROP TABLE t"],
+    ["null", { type: "string" }, null],
+    ["undefined", { type: "string" }, undefined],
+    ["scalar for a list", { type: "int", list: true }, 1],
+    ["list member", { type: "int", list: true }, [1, "2"], "x[1]"],
+    ["hole in a list", { type: "int", list: true }, holed, "x[0]"],
+    ["null in a list", { type: "json", list: true }, [null], "x[0]"],
   ])("is refused before anything is sent: %s", async (_, slot, value, path) => {
     const { send, batches } = recorder();
     const error = await refusalOf(run(send, plan(single(slot)), { x: value }));
@@ -213,33 +212,33 @@ describe("an input", () => {
     expect(batches).toEqual([]);
   });
 
-  test.each<[InputSlot["kind"], unknown, unknown]>([
+  test.each<[SlotFacts["type"], unknown, unknown]>([
     ["int", 0, 2],
     ["int", -0, -2],
     ["number", 0, 0.5],
     ["bigint", 0n, 1n],
     ["decimal", "0.00", "0.01"],
-  ])("that divides cannot be zero: %s", async (kind, zero, divisor) => {
-    const slot = { kind, nonZero: true, decimal: money } as const;
+  ])("that divides cannot be zero: %s", async (type, zero, divisor) => {
+    const slot = { type, nonZero: true, decimal: money } as const;
     expect(await refusalOf(sent(slot, zero))).toMatchObject({
       code: "INVALID_INPUT",
       message: "Input 'x' cannot be zero.",
       path: "x",
     });
     expect(await sent(slot, divisor)).toBe(divisor);
-    expect(await sent({ kind, decimal: money }, zero)).toBeDefined();
+    expect(await sent({ type, decimal: money }, zero)).toBeDefined();
   });
 
   test("past int64 is refused on SQLite, which would round it", async () => {
     const error = await refusalOf(
-      sent({ kind: "bigint" }, 2n ** 63n, { dialect: "sqlite" })
+      sent({ type: "bigint" }, 2n ** 63n, { target: "sqlite" })
     );
     expect(error).toMatchObject({ code: "INVALID_INPUT", path: "x" });
   });
 
   test("the program does not declare is refused by name", async () => {
     const { send, batches } = recorder();
-    const optional = plan(single({ kind: "string", optional: true }));
+    const optional = plan(single({ type: "string", optional: true }));
     expect(
       await refusalOf(run(send, optional, { x: "a", X: "b" }))
     ).toMatchObject({ code: "INVALID_INPUT", path: "X" });
@@ -250,7 +249,7 @@ describe("an input", () => {
     const error = await refusalOf(
       run(
         recorder().send,
-        plan({ inputs: [{ name: "constructor", kind: "string" }] }),
+        plan({ inputs: [{ name: "constructor", type: "string" }] }),
         {}
       )
     );
@@ -289,14 +288,9 @@ describe("a statement", () => {
   test("numbers each place of a parameter on PostgreSQL", async () => {
     const [query] = await written(
       {
-        inputs: [{ name: "a", kind: "int" }],
-        binds: [
-          { k: "in", i: 0 },
-          { k: "const", v: "k" },
-        ],
-        statements: [
-          { parts: ["a=", { p: 0 }, " b=", { p: 1 }, " c=", { p: 0 }] },
-        ],
+        inputs: [{ name: "a", type: "int" }],
+        binds: [0, { v: "k" }],
+        statements: [["a=", { p: 0 }, " b=", { p: 1 }, " c=", { p: 0 }]],
       },
       { a: 7 }
     );
@@ -305,19 +299,13 @@ describe("a statement", () => {
 
   test("binds a value once on D1, and positionally on local SQLite", async () => {
     const shared = {
-      dialect: "sqlite" as const,
+      target: "sqlite" as const,
       inputs: [
-        { name: "a", kind: "int" as const },
-        { name: "ids", kind: "string" as const, list: true as const },
+        { name: "a", type: "int" as const },
+        { name: "ids", type: "string" as const, list: true as const },
       ],
-      binds: [
-        { k: "in" as const, i: 0 },
-        { k: "in" as const, i: 1 },
-      ],
-      statements: [
-        { parts: [{ p: 0 }, " IN (", { e: 1 }, ") ", { p: 0 }] },
-        { parts: [{ p: 0 }] },
-      ],
+      binds: [0, 1],
+      statements: [[{ p: 0 }, " IN (", { e: 1 }, ") ", { p: 0 }], [{ p: 0 }]],
     };
     const [first, second] = await written(
       { ...shared, target: "d1" },
@@ -345,57 +333,46 @@ describe("a statement", () => {
       constants.flatMap((_, index) => [{ p: from + index }, " "]);
     const [query] = await written(
       {
-        dialect: "sqlite",
         target: "sqlite",
         numbered: true,
-        inputs: [{ name: "ids", kind: "int", list: true }],
+        inputs: [{ name: "ids", type: "int", list: true }],
         binds: [
-          { k: "in", i: 0 },
-          ...constants.map((v) => ({ k: "const" as const, v })),
-          { k: "const", v: { $t: "date", v: at } },
+          0,
+          ...constants.map((v) => ({ v })),
+          { v: { $t: "date", v: at } },
         ],
-        statements: [
-          { parts: [...places(1), { e: 0 }, " ", { p: 5 }, " ", { p: 7 }] },
-        ],
+        statements: [[...places(1), { e: 0 }, " ", { p: 5 }, " ", { p: 7 }]],
       },
       { ids: [2, 1, 2] }
     );
     const bytes = Uint8Array.of(1);
-    // Two byte arrays are two values, and one bind's own is one.
+    // Two objects are two values, however alike, and one bind's own is one.
     expect(query).toEqual({
-      sql: "?1 ?2 ?3 ?4 ?5 ?6 ?7, ?1, ?7 ?5 ?4",
-      params: [1, "1", null, new Date(at), bytes, bytes, 2],
+      sql: "?1 ?2 ?3 ?4 ?5 ?6 ?7, ?1, ?7 ?5 ?8",
+      params: [1, "1", null, new Date(at), bytes, bytes, 2, new Date(at)],
     });
   });
 
   test("omits the third argument when a plan has no required inputs", async () => {
     const emptyPlan = plan({
       answer: {
-        step: 0,
         as: "field",
         field: "n",
-        shape: { kind: "object", fields: { n: leaf("int") } },
+        shape: { fields: { n: "int" } },
       },
     });
     expect(await run(async () => [{ rows: [{ n: 3 }] }], emptyPlan)).toBe(3);
   });
 
   const limited: Partial<CompiledPlan> = {
-    dialect: "mysql",
     target: "mysql",
     inputs: [
-      { name: "take", kind: "int" },
-      { name: "at", kind: "datetime", list: true },
+      { name: "take", type: "int" },
+      { name: "at", type: "datetime", list: true },
     ],
-    binds: [
-      { k: "in", i: 0, abs: true },
-      { k: "in", i: 1 },
-      { k: "in", i: 0 },
-    ],
+    binds: [{ i: 0, abs: true }, 1, 0],
     statements: [
-      {
-        parts: ["d IN (", { e: 1 }, ") AND x=", { p: 0 }, " LIMIT ", { i: 0 }],
-      },
+      ["d IN (", { e: 1 }, ") AND x=", { p: 0 }, " LIMIT ", { i: 0 }],
     ],
   };
 
@@ -411,7 +388,7 @@ describe("a statement", () => {
   });
 
   test("writes nothing but a non-negative integer into its SQL", async () => {
-    const statements = [{ parts: ["LIMIT ", { i: 2 }] }];
+    const statements = [["LIMIT ", { i: 2 }]];
     expect(
       await refusalOf(written({ ...limited, statements }, { take: -5, at: [] }))
     ).toMatchObject({ code: "INVALID_INPUT" });
@@ -419,9 +396,9 @@ describe("a statement", () => {
 
   test("states a list the plan holds member by member too", async () => {
     const [query] = await written({
-      dialect: "mysql",
-      binds: [{ k: "const", v: ["a", { $t: "bigint", v: "2" }] }],
-      statements: [{ parts: ["x IN (", { e: 0 }, ")"] }],
+      target: "mysql",
+      binds: [{ v: ["a", { $t: "bigint", v: "2" }] }],
+      statements: [["x IN (", { e: 0 }, ")"]],
     });
     expect(query).toEqual({ sql: "x IN (?, ?)", params: ["a", 2n] });
   });
@@ -432,13 +409,13 @@ describe("a statement", () => {
         inputs: [
           {
             name: "at",
-            kind: "decimal",
+            type: "decimal",
             list: true,
-            decimal: { precision: 5, scale: 1 },
+            decimal: [5, 1],
           },
         ],
-        binds: [{ k: "in", i: 0, pgArray: true }],
-        statements: [{ parts: ["= ANY(", { p: 0 }, "::numeric[])"] }],
+        binds: [{ i: 0, pgArray: true }],
+        statements: [["= ANY(", { p: 0 }, "::numeric[])"]],
       },
       { at: ["1.0", "-2.5"] }
     );
@@ -450,16 +427,16 @@ describe("a statement", () => {
 
   test("restores the constants JSON has no value for", async () => {
     const constants: PlanBind[] = [
-      { k: "const", v: { $t: "bigint", v: "9007199254740993" } },
-      { k: "const", v: { $t: "bytes", v: "00ff" } },
-      { k: "const", v: { $t: "date", v: "2024-01-02T03:04:05.000Z" } },
-      { k: "const", v: { $t: "json", v: '{"a":1}' } },
-      { k: "const", v: ["a", null, { $t: "bigint", v: "1" }] },
-      { k: "const", v: null },
+      { v: { $t: "bigint", v: "9007199254740993" } },
+      { v: { $t: "bytes", v: "00ff" } },
+      { v: { $t: "date", v: "2024-01-02T03:04:05.000Z" } },
+      { v: { $t: "json", v: '{"a":1}' } },
+      { v: ["a", null, { $t: "bigint", v: "1" }] },
+      { v: null },
     ];
     const [query] = await written({
       binds: constants,
-      statements: [{ parts: constants.map((_, p) => ({ p })) }],
+      statements: [constants.map((_, p) => ({ p }))],
     });
     expect(query!.params).toEqual([
       9007199254740993n,
@@ -493,12 +470,12 @@ describe("a value made at the call", () => {
   });
   const INSTANT = "2026-02-03T04:05:06.789Z";
   const made = async (
-    binds: Omit<Extract<PlanBind, { k: "gen" }>, "k">[],
+    binds: Extract<PlanBind, { readonly g: GenKind }>[],
     more: Partial<CompiledPlan> = {}
   ) => {
     const [statement] = await written({
-      binds: binds.map((bind) => ({ k: "gen", ...bind })),
-      statements: [{ parts: binds.map((_, p) => ({ p })) }],
+      binds: binds.map((bind) => ({ ...bind })),
+      statements: [binds.map((_, p) => ({ p }))],
       ...more,
     });
     return statement!.params;
@@ -528,7 +505,7 @@ describe("a value made at the call", () => {
   test("is written as its column stores it", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(INSTANT);
-    const sqlite = { dialect: "sqlite", target: "sqlite" } as const;
+    const sqlite = { target: "sqlite" } as const;
     expect(
       await made(
         [
@@ -544,10 +521,7 @@ describe("a value made at the call", () => {
         prefix: "usr",
         spec: {
           type: "string",
-          id: {
-            domain: { format: "ulid", prefix: "usr" },
-            representation: "bytes",
-          },
+          id: ["ulid", "bytes", "usr"],
         },
       },
     ]);
@@ -585,8 +559,8 @@ describe("a value made at the call", () => {
     vi.resetModules();
     const fresh = await import("@src/program/run");
     const one = plan({
-      binds: [{ k: "gen", g: "ulid" }],
-      statements: [{ parts: [{ p: 0 }] }],
+      binds: [{ g: "ulid" }],
+      statements: [[{ p: 0 }]],
     });
     return async () => {
       const { send, batches } = recorder();
@@ -619,15 +593,11 @@ describe("a value made at the call", () => {
 
   test("is one value wherever its call reads it, and another at the next", async () => {
     const more: Partial<CompiledPlan> = {
-      inputs: [{ name: "x", kind: "int" }],
-      binds: [
-        { k: "gen", g: "uuid" },
-        { k: "gen", g: "uuid" },
-        { k: "in", i: 0 },
-      ],
+      inputs: [{ name: "x", type: "int" }],
+      binds: [{ g: "uuid" }, { g: "uuid" }, 0],
       statements: [
-        { parts: [{ p: 0 }, { p: 2 }, { p: 1 }] },
-        { parts: [{ p: 0 }, { p: 0 }] },
+        [{ p: 0 }, { p: 2 }, { p: 1 }],
+        [{ p: 0 }, { p: 0 }],
       ],
     };
     const { send, batches } = recorder();
@@ -652,45 +622,43 @@ describe("a choice", () => {
     choice: PlanChoice,
     answers: string[],
     inputs: Record<string, unknown>,
-    slot: InputSlot = { ...optional, kind: "int" }
+    slot: InputSlot = { ...optional, type: "int" }
   ) => {
     const [query] = await written(
       {
-        inputs: [slot, { name: "y", kind: "string", optional: true }],
+        inputs: [slot, { name: "y", type: "string", optional: true }],
         choices: [choice],
         statements: [
-          {
-            parts: [
-              "<",
-              { c: 0, b: Object.fromEntries(answers.map((a) => [a, [a]])) },
-              ">",
-            ],
-          },
+          [
+            "<",
+            { c: 0, b: Object.fromEntries(answers.map((a) => [a, [a]])) },
+            ">",
+          ],
         ],
       },
       inputs
     );
     return query!.sql;
   };
-  const list: InputSlot = { ...optional, kind: "int", list: true };
-  const order: InputSlot = { ...optional, kind: "order" };
+  const list: InputSlot = { ...optional, type: "int", list: true };
+  const order: InputSlot = { ...optional, type: "order" };
 
   test.each<[PlanChoice, unknown, string, InputSlot?]>([
-    [{ k: "presence", i: 0 }, undefined, "absent"],
-    [{ k: "presence", i: 0 }, null, "present"],
-    [{ k: "null", i: 0 }, null, "null"],
-    [{ k: "null", i: 0 }, 0, "value"],
-    [{ k: "null", i: 0 }, undefined, "absent"],
-    [{ k: "empty", i: 0 }, [], "empty", list],
-    [{ k: "empty", i: 0 }, [1], "nonEmpty", list],
-    [{ k: "empty", i: 0 }, undefined, "absent", list],
-    [{ k: "sign", i: 0 }, undefined, "absent"],
-    [{ k: "sign", i: 0 }, -1, "neg"],
-    [{ k: "sign", i: 0 }, 0, "pos"],
-    [{ k: "order", i: 0 }, undefined, "absent", order],
-    [{ k: "order", i: 0 }, "desc", "desc", order],
-    [{ k: "any", of: [0, 1] }, undefined, "none"],
-    [{ k: "any", of: [0, 1] }, 1, "some"],
+    [["p", 0], undefined, "absent"],
+    [["p", 0], null, "present"],
+    [["n", 0], null, "null"],
+    [["n", 0], 0, "value"],
+    [["n", 0], undefined, "absent"],
+    [["e", 0], [], "empty", list],
+    [["e", 0], [1], "nonEmpty", list],
+    [["e", 0], undefined, "absent", list],
+    [["s", 0], undefined, "absent"],
+    [["s", 0], -1, "neg"],
+    [["s", 0], 0, "pos"],
+    [["o", 0], undefined, "absent", order],
+    [["o", 0], "desc", "desc", order],
+    [["a", 0, 1], undefined, "none"],
+    [["a", 0, 1], 1, "some"],
   ])("%o of %o answers %s", async (choice, x, answer, slot) => {
     expect(await branch(choice, [answer], { x }, slot)).toBe(`<${answer}>`);
   });
@@ -698,34 +666,29 @@ describe("a choice", () => {
   test("of a tuple joins the earlier ones, and a branch binds what it holds", async () => {
     const compiled: Partial<CompiledPlan> = {
       inputs: [
-        { name: "x", kind: "int", optional: true },
-        { name: "o", kind: "order", optional: true },
+        { name: "x", type: "int", optional: true },
+        { name: "o", type: "order", optional: true },
       ],
-      binds: [
-        { k: "in", i: 0 },
-        { k: "const", v: "z" },
-      ],
+      binds: [0, { v: "z" }],
       choices: [
-        { k: "presence", i: 0 },
-        { k: "order", i: 1 },
-        { k: "tuple", of: [0, 1] },
+        ["p", 0],
+        ["o", 1],
+        ["t", 0, 1],
       ],
       statements: [
-        {
-          parts: [
-            "A",
-            { c: 0, b: { absent: [], present: [" x=", { p: 0 }] } },
-            {
-              c: 2,
-              b: {
-                "absent,absent": [" none"],
-                "present,desc": [" both ", { c: 1, b: { desc: ["DESC"] } }],
-              },
+        [
+          "A",
+          { c: 0, b: { absent: [], present: [" x=", { p: 0 }] } },
+          {
+            c: 2,
+            b: {
+              "absent,absent": [" none"],
+              "present,desc": [" both ", { c: 1, b: { desc: ["DESC"] } }],
             },
-            " z=",
-            { p: 1 },
-          ],
-        },
+          },
+          " z=",
+          { p: 1 },
+        ],
       ],
     };
     expect(await written(compiled)).toEqual([
@@ -738,7 +701,7 @@ describe("a choice", () => {
 });
 
 describe("the answer", () => {
-  const shape = { kind: "object" as const, fields: { n: leaf("int") } };
+  const shape = { fields: { n: "int" } };
   const answered = (
     answer: Partial<PlanRows>,
     rows: Record<string, unknown>[],
@@ -747,7 +710,7 @@ describe("the answer", () => {
   ) =>
     run(
       recorder(rows).send,
-      plan({ ...more, answer: { step: 0, as: "first", shape, ...answer } }),
+      plan({ ...more, answer: { as: "first", shape, ...answer } }),
       inputs
     );
 
@@ -759,8 +722,8 @@ describe("the answer", () => {
       backwards
     );
     const bySign: Partial<CompiledPlan> = {
-      inputs: [{ name: "take", kind: "int" }],
-      choices: [{ k: "sign", i: 0 }],
+      inputs: [{ name: "take", type: "int" }],
+      choices: [["s", 0]],
     };
     const signed = (take: number) =>
       answered({ as: "many", reversed: 0 }, rows, bySign, { take });
@@ -779,7 +742,7 @@ describe("the answer", () => {
 
   test("is a record of its own where no row answers an empty one", async () => {
     const compiled = plan({
-      answer: { step: 0, as: "first", shape, empty: {} },
+      answer: { as: "first", shape, empty: {} },
     });
     const { send } = recorder();
     const first = await run(send, compiled, {});
@@ -799,17 +762,16 @@ describe("the answer", () => {
 
   test("is read from the statement it names, as its profile spells it", async () => {
     const compiled = plan({
-      dialect: "sqlite",
+      target: "sqlite",
       profile: { jsonAsText: true, dec: "coefficient" },
-      statements: [{ parts: ["A"] }, { parts: ["B"] }],
+      statements: [["A"], ["B"]],
       answer: {
         step: 1,
         as: "first",
         shape: {
-          kind: "object",
           fields: {
-            doc: leaf("json"),
-            price: leaf("decimal", { decimal: { precision: 5, scale: 2 } }),
+            doc: "json",
+            price: { type: "decimal", decimal: [5, 2] },
           },
         },
       },
@@ -835,16 +797,14 @@ describe("the answer", () => {
   test("a relation cannot hold is refused as the relation it is", async () => {
     const tree = (recurrence: object) => ({
       shape: {
-        kind: "object" as const,
         fields: {
           children: {
-            kind: "recursive" as const,
             relation: "children",
             many: true,
             optional: false,
             recurrence: { depth: false, cycles: "reject", ...recurrence },
             row: shape,
-            identity: [leaf("int")],
+            identity: ["int"],
           },
         },
       },
@@ -865,7 +825,12 @@ describe("the answer", () => {
     ];
     const answerOf = (recurrence: object, rows: Record<string, unknown>[]) =>
       refusalOf(
-        answered(tree(recurrence) as unknown as Partial<PlanRows>, rows)
+        answered(
+          tree(recurrence) as unknown as Partial<PlanRows>,
+          rows,
+          // Documents of names, where the library's drivers read arrays.
+          { profile: {} }
+        )
       );
     expect(
       await answerOf(
@@ -900,10 +865,8 @@ describe("the answer", () => {
     });
     const slot: Partial<CompiledPlan["answer"]> = {
       shape: {
-        kind: "object",
         fields: {
           subject: {
-            kind: "variants",
             relation: "subject",
             many: false,
             arms: { post: shape },
@@ -912,7 +875,9 @@ describe("the answer", () => {
       },
     };
     expect(
-      await refusalOf(answered(slot, [{ subject: { post: {} } }]))
+      await refusalOf(
+        answered(slot, [{ subject: { post: {} } }], { profile: {} })
+      )
     ).toMatchObject({
       code: "INVALID_RESULT",
       message: "Polymorphic 'subject' missing 'post' record.",
@@ -926,7 +891,7 @@ describe("the answer", () => {
       lost
     );
     await expect(
-      answered({ shape: { kind: "collection", row: shape } }, [
+      answered({ shape: { row: shape } }, [
         "{" as unknown as Record<string, unknown>,
       ])
     ).rejects.toBeInstanceOf(SyntaxError);
@@ -942,11 +907,7 @@ describe("the answer", () => {
       run(
         async () => results,
         plan({
-          statements: [
-            { parts: ["SELECT 1"] },
-            { parts: ["SELECT 2"] },
-            { parts: ["SELECT 3"] },
-          ],
+          statements: [["SELECT 1"], ["SELECT 2"], ["SELECT 3"]],
           answer: { as: "count", step, count },
         }),
         {}
@@ -1128,14 +1089,14 @@ describe("a guard", () => {
 });
 
 describe("plans of one group", () => {
-  const shape = { kind: "object" as const, fields: { n: leaf("int") } };
+  const shape = { fields: { n: "int" } };
   const first = (more: Partial<PlanRows> = {}) => ({
-    answer: { step: 0, as: "first" as const, shape, empty: null, ...more },
+    answer: { as: "first" as const, shape, empty: null, ...more },
   });
   const byX: Partial<CompiledPlan> = {
-    inputs: [{ name: "x", kind: "int", default: 7 }],
-    binds: [{ k: "in", i: 0 }],
-    statements: [{ parts: ["X ", { p: 0 }] }],
+    inputs: [{ name: "x", type: "int", default: 7 }],
+    binds: [0],
+    statements: [["X ", { p: 0 }]],
   };
   /** Answers each statement with the rows given at its place, counting its calls. */
   const answering = (...rows: Record<string, unknown>[][]) =>
@@ -1155,9 +1116,9 @@ describe("plans of one group", () => {
       [
         plan({
           ...first({ as: "field", field: "n" }),
-          bound: [{ name: "own", kind: "string" }],
-          binds: [{ k: "in", i: 0 }],
-          statements: [{ parts: ["S ", { p: 0 }] }],
+          bound: [{ name: "own", type: "string" }],
+          binds: [0],
+          statements: [["S ", { p: 0 }]],
         }),
         {},
         { own: "me" },
@@ -1211,15 +1172,11 @@ describe("plans of one group", () => {
     ],
     [
       "two statements",
-      { statements: [{ parts: ["A"] }, { parts: ["B"] }] },
+      { statements: [["A"], ["B"]] },
       { code: "UNSUPPORTED_OPERATION" },
     ],
     ["no statement", { statements: [] }, { code: "UNSUPPORTED_OPERATION" }],
-    [
-      "another dialect",
-      { dialect: "mysql" },
-      { code: "UNSUPPORTED_OPERATION" },
-    ],
+    ["another dialect", { target: "mysql" }, { code: "UNSUPPORTED_OPERATION" }],
     [
       "another version, whose members may be others",
       { v: 2, statements: undefined } as never,
@@ -1238,8 +1195,8 @@ describe("plans of one group", () => {
   });
 
   test("of a local SQLite and of D1 are of one dialect", async () => {
-    const sqlite = plan({ dialect: "sqlite", target: "sqlite" });
-    const d1 = plan({ dialect: "sqlite", target: "d1" });
+    const sqlite = plan({ target: "sqlite" });
+    const d1 = plan({ target: "d1" });
     expect(await runMany(answering([], []), [[sqlite], [d1]])).toEqual([
       [],
       [],
@@ -1261,8 +1218,7 @@ describe("plans of one group", () => {
     const gated = plan(
       first({
         shape: {
-          kind: "object",
-          fields: { n: leaf("int") },
+          fields: { n: "int" },
           gates: ["g"],
           gated: { n: { gate: "g", refused: "user.n" } },
         },

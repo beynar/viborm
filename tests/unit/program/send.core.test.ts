@@ -15,7 +15,7 @@ import {
 } from "@src/program/run-entry";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { leaf, plan } from "./plans";
+import { plan } from "./plans";
 
 const read: SendQuery = { sql: "SELECT 1", params: [] };
 const write: SendQuery = { sql: "UPDATE t", params: [1] };
@@ -43,38 +43,30 @@ describe("better-sqlite3", () => {
       "2024-01-02T03:04:05.000Z"
     );
     const found = plan({
-      dialect: "sqlite",
       target: "sqlite",
       inputs: [
-        { name: "id", kind: "int" },
-        { name: "body", kind: "blob" },
+        { name: "id", type: "int" },
+        { name: "body", type: "blob" },
       ],
-      binds: [
-        { k: "in", i: 0 },
-        { k: "in", i: 1 },
-      ],
+      binds: [0, 1],
       statements: [
-        {
-          parts: [
-            "SELECT * FROM t WHERE id >= ",
-            { p: 0 },
-            " AND id <= ",
-            { p: 0 },
-            " AND body = ",
-            { p: 1 },
-          ],
-        },
+        [
+          "SELECT * FROM t WHERE id >= ",
+          { p: 0 },
+          " AND id <= ",
+          { p: 0 },
+          " AND body = ",
+          { p: 1 },
+        ],
       ],
       answer: {
-        step: 0,
         as: "first",
         shape: {
-          kind: "object",
           fields: {
-            id: leaf("int"),
-            big: leaf("bigint"),
-            body: leaf("blob"),
-            at: leaf("datetime"),
+            id: "int",
+            big: "bigint",
+            body: "blob",
+            at: "datetime",
           },
         },
       },
@@ -206,6 +198,10 @@ describe("a lent connection", () => {
     const alone = lend();
     await alone.send([read]);
     expect(alone.log).toEqual(["SELECT 1", "release false"]);
+
+    const failed = lend(["SELECT 1"]);
+    await expect(failed.send([read])).rejects.toThrow("SELECT 1 failed");
+    expect(failed.log).toEqual(["SELECT 1", "release false"]);
 
     const both = lend();
     await both.send([read, write]);

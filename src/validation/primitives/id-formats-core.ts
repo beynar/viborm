@@ -88,19 +88,6 @@ export const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
  */
 const CROCKFORD_ALIASED = CROCKFORD + CROCKFORD.toLowerCase();
 
-/**
- * NanoID's URL-safe alphabet: 64 characters, so one random byte selects one
- * character through `byte & 63` with no bias and no rejection sampling.
- *
- * It lives HERE, beside the fixed-width alphabets, because a declared nanoid
- * field has to ADMIT the values it generates: the storage codec spells the
- * grammar from the same 64 characters the generator draws from, and two copies
- * of an alphabet is exactly how a generated value comes to be refused by its
- * own field.
- */
-export const NANOID_ALPHABET =
-  "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
-
 /** The length `.nanoid()` takes when the declaration names none. */
 export const NANOID_DEFAULT_LENGTH = 21;
 
@@ -118,6 +105,22 @@ export const CUID_TEXT = /^[a-z][0-9a-z]{23}$/;
  */
 export const BASE62 =
   "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/**
+ * NanoID's URL-safe alphabet: 64 characters, so one random byte selects one
+ * character through `byte & 63` with no bias and no rejection sampling. Their
+ * order is of no account: a random byte picks each alike.
+ *
+ * It lives HERE, beside the fixed-width alphabets, because a declared nanoid
+ * field has to ADMIT the values it generates: the storage codec spells the
+ * grammar from the same 64 characters the generator draws from, and two copies
+ * of an alphabet is exactly how a generated value comes to be refused by its
+ * own field.
+ */
+export const NANOID_ALPHABET = `${BASE62}-_`;
+
+/** Text of {@link NANOID_ALPHABET} alone, whose 64 characters are these. */
+export const NANOID_TEXT = /^[\w-]*$/;
 
 /** The first value 20 bytes cannot hold; some 27-character base62 texts exceed it. */
 const KSUID_EXCLUSIVE_MAX = 2n ** 160n;

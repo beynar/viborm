@@ -17,9 +17,8 @@
  */
 
 const HEX_BYTES = /^(?:[0-9a-fA-F]{2})*$/;
-const BASE64 =
-  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-const BASE64_PROVIDER = /^base64:type\d+:(.*)$/;
+const BASE64_PROVIDER =
+  /^base64:type\d+:((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?)$/;
 
 /**
  * The bytes a driver value names, or the REPRESENTATION that could not be read.
@@ -48,17 +47,6 @@ export function hexToBytes(hex: string): Uint8Array {
   return bytes;
 }
 
-function hexShape(hex: string): BinaryShape {
-  return HEX_BYTES.test(hex)
-    ? { bytes: hexToBytes(hex) }
-    : { unsupported: "hex string" };
-}
-
-function base64Bytes(base64: string): BinaryShape {
-  if (!BASE64.test(base64)) return { unsupported: "base64 string" };
-  return { bytes: Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)) };
-}
-
 /** Normalize any driver binary representation to plain bytes, or say why not. */
 export function normalizeBinaryValue(value: unknown): BinaryShape {
   if (value instanceof ArrayBuffer) {
@@ -82,12 +70,16 @@ export function normalizeBinaryValue(value: unknown): BinaryShape {
     return { bytes: Uint8Array.from(value) };
   }
   if (typeof value === "string") {
-    if (value.startsWith("\\x")) return hexShape(value.slice(2));
     if (value.startsWith("base64:type")) {
-      const match = BASE64_PROVIDER.exec(value);
-      return match ? base64Bytes(match[1]!) : { unsupported: "base64 string" };
+      const base64 = BASE64_PROVIDER.exec(value)?.[1];
+      return base64 === undefined
+        ? { unsupported: "base64 string" }
+        : { bytes: Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)) };
     }
-    return hexShape(value);
+    const hex = value.startsWith("\\x") ? value.slice(2) : value;
+    return HEX_BYTES.test(hex)
+      ? { bytes: hexToBytes(hex) }
+      : { unsupported: "hex string" };
   }
   return { unsupported: typeof value };
 }

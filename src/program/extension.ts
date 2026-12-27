@@ -42,7 +42,7 @@ import {
   Token,
   tokensIn,
 } from "./token";
-import type { BoundSlot, InputKind } from "./types";
+import type { InputKind, Slot } from "./types";
 
 /** One operation as its client's extensions leave it. */
 export interface Extended {
@@ -323,7 +323,7 @@ const TESTED: ReadonlySet<InputKind> = new Set([
   "enum",
 ]);
 
-type SlotFacts = Omit<BoundSlot, "name" | "path">;
+type SlotFacts = Omit<Slot, "name" | "path">;
 const NULLABLE = { nullable: true } as const;
 
 /**
@@ -376,7 +376,7 @@ function serverValues(
       // Without the object there is no member, whatever is required of one.
       const sure = !(facts.optional || facts.nullable);
       const whole = plan.given(path, {
-        kind: "object",
+        type: "object",
         ...facts,
         ...(strict !== false && { keys }),
         ...(!sure && asked.length > 0 && { required: asked }),
@@ -410,7 +410,7 @@ function serverValues(
       );
     const enumValues = literal ? [item.value as string] : item.values;
     return plan.given(path, {
-      kind,
+      type: kind,
       ...facts,
       ...(listed || options.array ? { list: true } : {}),
       ...(enumValues && { enumValues }),
@@ -441,8 +441,8 @@ function serverValues(
       values[name] = Object.defineProperties(
         {},
         {
-          unrestricted: scope("unrestricted", { kind: "boolean" }),
-          allowed: scope("allowed", { kind: "string", list: true }),
+          unrestricted: scope("unrestricted", { type: "boolean" }),
+          allowed: scope("allowed", { type: "string", list: true }),
         }
       );
       continue;
@@ -508,10 +508,10 @@ function stated(
     for (const [parameter, spread] of parameters) {
       const value = read(parameter);
       if (value instanceof Token) {
-        const { list, kind, optional, nullable } = value.facts;
+        const { list, type, optional, nullable } = value.facts;
         if (spread && !list)
           value.refuse("is one value where its rule takes a list");
-        if (kind === "object")
+        if (type === "object")
           value.refuse("is an object where its rule compares a column");
         if (optional || nullable) gaps.push([parameter, value]);
       } else if (value === undefined || (spread && !Array.isArray(value)))
@@ -522,12 +522,12 @@ function stated(
 
   /** The choice that tests what the server gives as `token`. */
   function choose(token: Token, test: ConditionTest): number {
-    const { kind } = token.facts;
-    if (!("exists" in test || TESTED.has(kind)))
+    const { type } = token.facts;
+    if (!("exists" in test || TESTED.has(type)))
       token.refuse(
-        `is ${kind}, which a rule of a program tests for presence only`
+        `is ${type}, which a rule of a program tests for presence only`
       );
-    return plan.choice({ k: "cond", i: token.input, test });
+    return plan.choice(["c", token.input, test]);
   }
   const choiceOf = ({ parameter, test }: Condition): number =>
     choose(read(parameter) as Token, test);

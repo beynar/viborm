@@ -6,7 +6,9 @@ import { bytesToHex } from "@validation/primitives/binary-shapes";
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
 import { isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";
+import { planSpec } from "./compact";
 import { Hole, type InputFacts } from "./input";
+import { literalsOf } from "./run";
 import type { Column } from "./samples";
 import {
   type GenToken,
@@ -18,14 +20,12 @@ import {
   Token,
 } from "./token";
 import type {
-  BoundSlot,
-  CompiledPlan,
   Fragment,
-  InputSlot,
   PlanBind,
   PlanChoice,
   PlanConst,
   ProgramTarget,
+  Slot,
 } from "./types";
 
 /** Where a statement binds what the plan decides. */
@@ -68,11 +68,11 @@ const CLOCKS: ReadonlySet<string> = new Set(["now", "date", "time"]);
 /** The binds, choices and slots of one plan, each stated once. */
 export class PlanState {
   /** Its inputs, what its server gives among them last, then what its rules read. */
-  readonly slots: BoundSlot[];
+  readonly slots: Slot[];
   /** How many of them its caller gives: the first. */
   readonly inputCount: number;
-  /** Each scope the server may give, where a rule reads them. */
-  scopes: CompiledPlan["scopes"];
+  /** Each scope the server may give with those it allows, where a rule reads them. */
+  scopes?: Readonly<Record<string, readonly string[]>>;
   readonly binds: PlanBind[] = [];
   readonly choices: PlanChoice[] = [];
   /** The tables its statements read, as the database names them. */
@@ -117,10 +117,7 @@ export class PlanState {
     return index;
   }
   /** What the server gives at `path`, `facts` of it. */
-  given(
-    path: readonly string[],
-    facts: Omit<BoundSlot, "name" | "path">
-  ): Given {
+  given(path: readonly string[], facts: Omit<Slot, "name" | "path">): Given {
     const name = path.join(".");
     const index = this.slots.push({
       name,
@@ -147,7 +144,10 @@ export class PlanState {
    */
   generated(token: GenToken, spec: WireScalarSpec | undefined): number {
     const { binds, gen } = token;
-    const entry: PlanBind = { k: "gen", ...gen, ...(spec && { spec }) };
+    const entry: PlanBind = {
+      ...gen,
+      ...(spec && { spec: planSpec(spec) }),
+    };
     // Every clock of a call reads its one instant.
     if (CLOCKS.has(gen.g)) return this.bind(entry);
     const way = JSON.stringify(spec) ?? "";
@@ -160,7 +160,7 @@ export class PlanState {
   }
   /** An identifier of the call's own, the same wherever this is written. */
   fresh(): Sql {
-    return placed({ p: this.binds.push({ k: "gen", g: "uuid" }) - 1 });
+    return placed({ p: this.binds.push({ g: "uuid" }) - 1 });
   }
   choice(entry: PlanChoice): number {
     return this.#index(this.choices, entry, "c");
@@ -174,23 +174,23 @@ export class PlanState {
       if (!this.#placed.has(token.path)) token.refuse(NO_VALUE);
     this.#placed.clear();
   }
-  /** The kind and facts of what `token` stands for, held to the column it meets. */
+  /** The type and facts of what `token` stands for, held to the column it meets. */
   admit(token: Token, column: Column): void {
     if (token instanceof Made) {
       token.meets(column);
       return;
     }
-    const { kind, enumValues } = token.facts;
+    const { type, enumValues } = token.facts;
     const { spec } = column;
-    token.fits(column, kind, enumValues);
-    if (kind === "string") this.state(token, "id", spec.id);
-    if (kind === "decimal") this.state(token, "decimal", spec.decimal!);
+    token.fits(column, type, enumValues);
+    if (type === "string") this.state(token, "id", spec.id);
+    if (type === "decimal") this.state(token, "decimal", spec.decimal!);
   }
   /** `fact` of `token`'s input, one for the whole plan. */
   state(
     token: Token,
     fact: "id" | "decimal" | "nonNegative" | "nonZero",
-    value: InputSlot["id"] | DecimalDescriptor | true
+    value: Slot["id"] | DecimalDescriptor | true
   ): void {
     const key = `${token.input}.${fact}`;
     const said = JSON.stringify(value) ?? "";
@@ -243,21 +243,18 @@ export class PlanState {
 
   /** A `LIMIT` or an `OFFSET`, and what says there is none. */
   window(token: Token, signed = false): Sql {
-    const { kind, list, nullable, optional } = token.facts;
+    const { type, list, nullable, optional } = token.facts;
     if (token instanceof Made) token.refuse(NO_VALUE);
-    if (kind !== "int" || list || nullable)
+    if (type !== "int" || list || nullable)
       token.refuse('must be declared "int"');
     const skip = token.key === "skip";
     if (skip) this.state(token, "nonNegative", true);
     this.place(token);
-    const bind = this.bind({
-      k: "in",
-      i: token.input,
-      ...(signed && { abs: true }),
-    });
+    const { input } = token;
+    const bind = this.bind(signed ? { i: input, abs: true } : input);
     const given = placed(this.dialect === "mysql" ? { i: bind } : { p: bind });
     if (!optional) return given;
-    return branch(this.choice({ k: "presence", i: token.input }), {
+    return branch(this.choice(["p", input]), {
       absent: skip ? sql.raw("0") : this.#noLimit,
       present: given,
     });
@@ -272,32 +269,51 @@ export class PlanState {
     write(strings[0]!);
     for (const [index, value] of values.entries()) {
       if (value instanceof Bound) write(value.fragment);
-      else if (value instanceof Branch)
-        write({
-          c: value.choice,
-          b: mapValues(value.arms, (arm) => this.fragments(arm)),
-        });
+      else if (value instanceof Branch) write(this.#branch(value));
       else if (
         value instanceof Token &&
         (value.key === "take" || value.key === "skip")
       )
         // The engine writes a group's window as the values it was given.
         for (const part of this.fragments(this.window(value))) write(part);
-      else write({ p: this.bind({ k: "const", v: this.constant(value) }) });
+      else write({ p: this.bind({ v: this.constant(value) }) });
       write(strings[index + 1]!);
     }
     return parts;
   }
+
+  /** The two forms most branches take have fragments of their own. */
+  #branch({ choice, arms }: Branch): Fragment {
+    const b = mapValues(arms, (arm) => this.fragments(arm));
+    const { t, f, present, absent } = b;
+    const [yes, no] = literalsOf(this.dialect);
+    const writes = (arm: readonly Fragment[], text: string) =>
+      arm.length === 1 && arm[0] === text;
+    if (t && f && writes(t, yes) && writes(f, no)) return { t: choice };
+    const [none = "", ...more] = absent ?? [];
+    if (!(present && absent) || typeof none !== "string" || more.length > 0)
+      return { c: choice, b };
+    return { o: choice, y: present, ...(none !== yes && { n: none }) };
+  }
 }
+
+const bytesOf = (text: string): number => new TextEncoder().encode(text).length;
+/** The longest a dialect writes for true or for false. */
+const LITERAL_BYTES = 5;
 
 /** The most bytes `parts` may write; a parameter counts as its placeholder. */
 export function widest(parts: readonly Fragment[]): number {
   let bytes = 0;
   for (const part of parts) {
-    if (typeof part === "string")
-      bytes += new TextEncoder().encode(part).length;
-    else if ("c" in part)
+    if (typeof part === "string") bytes += bytesOf(part);
+    else if ("b" in part)
       bytes += Math.max(...Object.values(part.b).map(widest));
+    else if ("t" in part) bytes += LITERAL_BYTES;
+    else if ("y" in part)
+      bytes += Math.max(
+        widest(part.y),
+        part.n === undefined ? LITERAL_BYTES : bytesOf(part.n)
+      );
     else bytes += 4;
   }
   return bytes;

@@ -37,9 +37,7 @@ export class GatedFieldRefusal extends Error implements ResultRefusal {
   }
 }
 /** The engine's reader of a gated document, whose refusal is this module's. */
-export const gatedDocument: GatedDocumentCompiler = (...document) =>
-  compileGatedDocument(refuseNamed, ...document);
-
-function refuseNamed(path: string): never {
-  throw new GatedFieldRefusal(path);
-}
+export const gatedDocument: GatedDocumentCompiler =
+  /* @__PURE__ */ compileGatedDocument((path) => {
+    throw new GatedFieldRefusal(path);
+  });

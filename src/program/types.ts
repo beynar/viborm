@@ -6,13 +6,18 @@
  * {@link CompiledPlan.v} is the only version an executor reads.
  */
 import type { ConditionTest } from "@adapters/shared/condition-holds";
-import type { WireDialect, WireScalarSpec } from "@adapters/shared/wire-encode";
+import type { WireScalarSpec } from "@adapters/shared/wire-encode";
 import type {
   DecodeProfile,
+  Leaf,
   Shape,
 } from "@query-engine/raptor3/shared/decoder";
 import type { DecimalDescriptor } from "@validation/primitives/decimal-codec";
-import type { IdentifierColumn } from "@validation/primitives/id-codec";
+import type {
+  IdentifierColumn,
+  IdFormat,
+  IdRepresentation,
+} from "@validation/primitives/id-codec";
 
 /** The transport a plan was compiled for: D1 speaks SQLite and binds less. */
 export type ProgramTarget = "pg" | "sqlite" | "d1" | "mysql";
@@ -66,20 +71,39 @@ export type InputKind =
   /** Of a server's value alone: that it is there, and its members read apart. */
   | "object";
 
-/** One declared input: what the caller may pass, and the facts of the column it meets. */
-export interface InputSlot {
-  readonly name: string;
-  readonly kind: InputKind;
+export type PlanDecimal = readonly [precision: number, scale: number];
+
+/** An identifier's column; an empty `prefix` is none, `length` is a `nanoid`'s. */
+export type PlanId = readonly [
+  format: IdFormat,
+  representation: IdRepresentation,
+  prefix?: string,
+  length?: number,
+];
+
+/** The domain of a column, wherever a plan states one. */
+export interface PlanDomain {
+  /** Always present on a `decimal`. */
+  readonly decimal?: PlanDecimal;
+  /** Of a `string` that is an identifier. */
+  readonly id?: PlanId;
+}
+
+/** `T`, its domain as a plan states it. */
+type OnWire<T> = Omit<T, keyof PlanDomain> & PlanDomain;
+
+/** How a parameter travels. A `dateTime` left out is `"text"`. */
+export type PlanWireSpec = OnWire<WireScalarSpec>;
+
+/** What a slot says, beside its name. */
+interface SlotFacts extends PlanDomain {
+  readonly type: InputKind;
   readonly list?: true;
   readonly optional?: true;
   readonly nullable?: true;
   readonly nonNegative?: true;
   /** What a column is divided by. */
   readonly nonZero?: true;
-  /** Always present on a `decimal`. */
-  readonly decimal?: DecimalDescriptor;
-  /** The identifier domain of a `string`. */
-  readonly id?: IdentifierColumn;
   /** Always present on an `enum`. */
   readonly enumValues?: readonly string[];
   /** The only keys an `object` may have, where its schema admits no other. */
@@ -90,12 +114,42 @@ export interface InputSlot {
   readonly default?: PlanConst;
 }
 
+/** A slot its type says all of: `"int?"`, `"string[]|null?"`, the marks in that order. */
+type PlainSlot = readonly [name: string, type: string];
+
+/** One declared input: what the caller may pass, and the facts of the column it meets. */
+export type InputSlot =
+  | PlainSlot
+  | (SlotFacts & {
+      readonly name: string;
+    });
+
 /**
  * One value the server gives a call, never its caller: one declared under
- * `server`, or a member of an argument the client binds.
+ * `server`, or a member of an argument the client binds. Its name is where it
+ * is in what the server gives, a dot between two keys.
  */
-export interface BoundSlot extends InputSlot {
-  /** Where it is in what the server gives, where that is not its name. */
+export type BoundSlot =
+  | PlainSlot
+  | (SlotFacts & {
+      readonly name: string;
+      /** Where it is, where a key has a dot of its own. */
+      readonly path?: readonly string[];
+    });
+
+/**
+ * A slot written out, its domain as the codecs take it: what a program is
+ * compiled with, and what the runner reads a plan's slot as.
+ */
+export interface Slot
+  extends Omit<SlotFacts, keyof PlanDomain | "list" | "optional" | "nullable"> {
+  readonly name: string;
+  readonly list?: boolean;
+  readonly optional?: boolean;
+  readonly nullable?: boolean;
+  readonly decimal?: DecimalDescriptor;
+  readonly id?: IdentifierColumn;
+  /** The keys that lead to it in what the server gives, where they are not its name. */
   readonly path?: readonly string[];
 }
 
@@ -111,63 +165,49 @@ export type GenKind =
   | "nanoid";
 
 /**
- * One parameter: a constant, the value `i` (an input's, then those of
- * {@link CompiledPlan.bound}) as the database is sent it, or what
- * the call generates, once however many statements bind it.
+ * One parameter: the value `i` (an input's, then those of
+ * {@link CompiledPlan.bound}) as the database is sent it, by its number alone
+ * where it travels as its slot says; a constant; or what the call generates,
+ * once however many statements bind it.
  */
 export type PlanBind =
-  | { readonly k: "const"; readonly v: PlanConst }
+  | number
+  | { readonly v: PlanConst }
   | {
-      readonly k: "in";
       readonly i: number;
       /** How the value travels, where it is not the slot's own way. */
-      readonly spec?: WireScalarSpec;
+      readonly spec?: PlanWireSpec;
       /** The magnitude of a number: a negative `take` reads backwards. */
       readonly abs?: true;
       /** A list as PostgreSQL's array text, for `= ANY($1::type[])`. */
       readonly pgArray?: true;
     }
   | {
-      readonly k: "gen";
       readonly g: GenKind;
       readonly prefix?: string;
       /** Of a `nanoid`. */
       readonly length?: number;
       /** The column it meets, where its own kind does not say how it travels. */
-      readonly spec?: WireScalarSpec;
+      readonly spec?: PlanWireSpec;
     };
 
 /**
  * One decision an input takes about the SQL; its answer names the branch a
- * {@link Fragment} takes: `"absent"` where its value `i` is not given.
- * `any`'s `of` are values too, `tuple`'s `of` earlier choices.
+ * {@link Fragment} takes: `"absent"` where its value is not given.
  */
 export type PlanChoice =
-  | {
-      /**
-       * `presence` answers `"present"`, `null` `"null"` or `"value"`, `empty`
-       * `"empty"` or `"nonEmpty"`, `sign` `"neg"` or `"pos"`, and `order` its
-       * direction.
-       */
-      readonly k: "presence" | "null" | "empty" | "sign" | "order";
-      readonly i: number;
-    }
-  | {
-      /** `"t"` where the test holds, `"f"` elsewhere: a null is not given. */
-      readonly k: "cond";
-      readonly i: number;
-      readonly test: ConditionTest;
-    }
-  | {
-      /** `"none"`, or `"some"` when an input of `of` is given. */
-      readonly k: "any";
-      readonly of: readonly number[];
-    }
-  | {
-      /** The answers of `of`, joined by commas. */
-      readonly k: "tuple";
-      readonly of: readonly number[];
-    };
+  /**
+   * Of one value: `p` answers `"present"`, `n` `"null"` or `"value"`, `e`
+   * `"empty"` or `"nonEmpty"`, `s` (its sign) `"neg"` or `"pos"`, and `o` the
+   * direction of an order.
+   */
+  | readonly ["p" | "n" | "e" | "s" | "o", number]
+  /** `"t"` where the test of a value holds, `"f"` elsewhere: a null is not given. */
+  | readonly ["c", number, ConditionTest]
+  /** `"some"` when any of these values is given, or `"none"`. */
+  | readonly ["a", ...number[]]
+  /** The answers of these earlier choices, joined by commas. */
+  | readonly ["t", ...number[]];
 
 /** A piece of a statement. `p`, `i` and `e` are all positions in `plan.binds`. */
 export type Fragment =
@@ -182,11 +222,17 @@ export type Fragment =
   | {
       readonly c: number;
       readonly b: Readonly<Record<string, readonly Fragment[]>>;
+    }
+  /** The dialect's true where `choices[t]` answers `"t"`, or its false. */
+  | { readonly t: number }
+  /** `y` where `choices[o]` answers `"present"`, or `n`: left out, the dialect's true. */
+  | {
+      readonly o: number;
+      readonly y: readonly Fragment[];
+      readonly n?: string;
     };
 
-export interface PlanStatement {
-  readonly parts: readonly Fragment[];
-}
+export type PlanStatement = readonly Fragment[];
 
 export type GuardFailureKind =
   | "notFound"
@@ -211,23 +257,61 @@ export interface PlanGuard {
   readonly reason?: string;
 }
 
+/**
+ * A cell of a row: its type alone, marked as a slot's kind is, or all its
+ * column says. A `dateTime` left out is `"text"`.
+ */
+export type PlanLeaf =
+  | string
+  | (OnWire<Omit<Leaf, "kind" | "scalar" | "nullable" | "enumValues">> & {
+      readonly nullable?: boolean;
+      readonly enumValues?: readonly string[];
+    });
+
+type ShapeOf<K extends Shape["kind"]> = Extract<Shape, { readonly kind: K }>;
+
+/**
+ * A {@link Shape} without its `kind`, which its keys tell: `fields` an object,
+ * `recurrence` a recursive relation, `row` alone a collection, `arms` the
+ * variants of a relation, and anything else is a leaf. The fields of a model
+ * stand under `fields`, so none is taken for one of these.
+ */
+export type PlanShape =
+  | PlanLeaf
+  | (Omit<ShapeOf<"object">, "kind" | "fields"> & {
+      readonly fields: Readonly<Record<string, PlanShape>>;
+    })
+  | (Pick<ShapeOf<"recursive">, "relation" | "recurrence"> & {
+      readonly many?: boolean;
+      readonly optional?: boolean;
+      readonly row: PlanShape;
+      readonly identity: readonly PlanLeaf[];
+    })
+  | (Pick<ShapeOf<"collection">, "reversed"> & { readonly row: PlanShape })
+  | {
+      readonly relation: string;
+      readonly many?: boolean;
+      readonly arms: Readonly<Record<string, PlanShape>>;
+    };
+
 /** What answers the call: rows and how they are read, how many, or nothing. */
 export type PlanAnswer =
   | PlanRows
   | {
       readonly as: "count";
-      readonly step: number;
+      /** The statement counted, the first where it is left out. */
+      readonly step?: number;
       /** The rows the statement returned, or the count its client answers. */
       readonly count: "rows" | "rowCount";
     }
   | { readonly as: "void" };
 
 interface PlanRows {
-  /** The statement whose rows they are. */
-  readonly step: number;
+  /** The statement whose rows they are, the first where it is left out. */
+  readonly step?: number;
   /** Every row, the first, or one field of the first. */
   readonly as: "many" | "first" | "field";
-  readonly shape: Shape;
+  readonly shape: PlanShape;
   /** The field `as: "field"` answers. */
   readonly field?: string;
   /** No row is a `NOT_FOUND` of this operation. */
@@ -255,28 +339,37 @@ export interface PlanFingerprint {
   readonly rulesHash: string;
 }
 
-/** What of a plan runs. */
+/**
+ * Every scope the server may give, and those each allows beside itself, where
+ * the plan tests one of them.
+ */
+export type PlanScopes = readonly [
+  known: readonly string[],
+  implies?: Readonly<Record<string, readonly string[]>>,
+];
+
+/** What of a plan runs. A list left out is an empty one. */
 export interface PlanBody<
   TInput = Record<string, unknown>,
   TResult = unknown,
   TBound = Record<string, unknown>,
 > {
   readonly v: 1;
-  readonly dialect: WireDialect;
+  /** It says the dialect too. */
   readonly target: ProgramTarget;
   /**
    * SQLite's `?NNN` placeholders, equal values sharing one: its client binds
-   * them by position. Always so on `d1`.
+   * them by position. Always so on `d1`, whose plan does not say it.
    */
   readonly numbered?: true;
-  readonly profile: DecodeProfile;
-  readonly inputs: readonly InputSlot[];
+  /** How rows are spelled, where it is not as the library's drivers read them. */
+  readonly profile?: DecodeProfile;
+  readonly inputs?: readonly InputSlot[];
   /** What the server gives, numbered after `inputs`. */
   readonly bound?: readonly BoundSlot[];
-  /** Each scope the server may give, with those it allows. */
-  readonly scopes?: Readonly<Record<string, readonly string[]>>;
-  readonly binds: readonly PlanBind[];
-  readonly choices: readonly PlanChoice[];
+  readonly scopes?: PlanScopes;
+  readonly binds?: readonly PlanBind[];
+  readonly choices?: readonly PlanChoice[];
   readonly statements: readonly PlanStatement[];
   readonly guards?: readonly PlanGuard[];
   readonly answer: PlanAnswer;

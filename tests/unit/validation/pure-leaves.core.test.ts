@@ -4,8 +4,22 @@
  */
 import { VibORMError } from "@errors";
 import { canonicalGeoPoint } from "@validation/primitives/geo-point-core";
-import { randomBytes } from "@validation/primitives/id-formats-core";
+import {
+  NANOID_ALPHABET,
+  NANOID_TEXT,
+  randomBytes,
+} from "@validation/primitives/id-formats-core";
 import { afterEach, describe, expect, test, vi } from "vitest";
+
+test("a nanoid's text is of its alphabet, each of 64 characters once", () => {
+  const characters = Array.from({ length: 0x1_00_00 }, (_, code) =>
+    String.fromCharCode(code)
+  );
+  expect(characters.filter((each) => NANOID_TEXT.test(each)).sort()).toEqual(
+    [...NANOID_ALPHABET].sort()
+  );
+  expect(new Set(NANOID_ALPHABET).size).toBe(64);
+});
 
 describe("canonicalGeoPoint", () => {
   const judged = (value: unknown, all: boolean) => {

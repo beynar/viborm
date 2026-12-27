@@ -40,6 +40,7 @@ import {
   ksuidToBytes,
   NANOID_ALPHABET,
   NANOID_DEFAULT_LENGTH,
+  NANOID_TEXT,
   ULID_BYTE_LENGTH,
   UUID_BYTE_LENGTH,
   UUID_TEXT,
@@ -130,8 +131,8 @@ function nanoidLengthOf(domain: IdDomain): number | undefined {
 /** One phrase naming a domain, for a refusal that has to say what was expected. */
 export function describeIdDomain(domain: IdDomain): string {
   const marker = applyIdPrefix(domain.prefix, "");
-  const width =
-    domain.format === "nanoid" ? ` of length ${nanoidLengthOf(domain)}` : "";
+  const length = nanoidLengthOf(domain);
+  const width = length === undefined ? "" : ` of length ${length}`;
   return `a ${domain.format} value${width}${marker && ` prefixed '${marker}'`}`;
 }
 
@@ -211,15 +212,6 @@ function payloadOf(value: string, domain: IdDomain): string | undefined {
   return value.startsWith(marker) ? value.slice(marker.length) : undefined;
 }
 
-/** Whether every character of `text` is one this nanoid alphabet has. */
-function isNanoidPayload(text: string, length: number): boolean {
-  if (text.length !== length) return false;
-  for (const char of text) {
-    if (!NANOID_ALPHABET.includes(char)) return false;
-  }
-  return true;
-}
-
 /**
  * The canonical spelling of one payload, or `undefined`.
  *
@@ -242,7 +234,8 @@ function canonicalizePayload(
     case "ksuid":
       return ksuidToBytes(payload) ? payload : undefined;
     case "nanoid":
-      return isNanoidPayload(payload, nanoidLengthOf(domain)!)
+      return payload.length === nanoidLengthOf(domain) &&
+        NANOID_TEXT.test(payload)
         ? payload
         : undefined;
     default:

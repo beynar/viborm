@@ -48,22 +48,20 @@ async function sendOver(
   close?: (unusable: boolean) => void
 ): Promise<readonly SendResult[]> {
   let unusable = false;
+  const several = batch.length > 1;
   try {
-    return await oneOrAll(batch, query, async () => {
-      try {
-        await connection.query("BEGIN");
-        const results = await inOrder(batch, query);
-        await connection.query("COMMIT");
-        return results;
-      } catch (error) {
-        // The first failure is the caller's; one of the rollback's only
-        // condemns the connection.
-        await connection.query("ROLLBACK").catch(() => {
-          unusable = true;
-        });
-        throw error;
-      }
-    });
+    if (several) await connection.query("BEGIN");
+    const results = await inOrder(batch, query);
+    if (several) await connection.query("COMMIT");
+    return results;
+  } catch (error) {
+    // The first failure is the caller's; one of the rollback's only condemns
+    // the connection.
+    if (several)
+      await connection.query("ROLLBACK").catch(() => {
+        unusable = true;
+      });
+    throw error;
   } finally {
     close?.(unusable);
   }

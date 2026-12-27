@@ -135,13 +135,9 @@ describe("a serialized shape", () => {
     };
     const row = compileReader(shape, {
       profile: {},
-      gatedDocument: (...document) =>
-        gatedDocument(
-          (path) => {
-            throw new RangeError(path);
-          },
-          ...document
-        ),
+      gatedDocument: gatedDocument((path) => {
+        throw new RangeError(path);
+      }),
     });
     expect(row({ id: 1, salary: 9, g: true })).toEqual({ id: 1, salary: 9 });
     expect(() => row({ id: 1, salary: null, g: false })).toThrow(

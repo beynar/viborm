@@ -488,6 +488,17 @@ upgrade VibORM, expect programs to be `changed`: compile and store them again. A
 default or a rule written as a function is compared by its source text, so check
 against the same build of your code: a minified one reads as a change.
 
+### Storing only what runs
+
+`run` and `runMany` read none of these four members. Where storage is tight, in
+an edge KV for example, keep the whole plan for `checkPrograms` and give the
+runner the rest of it:
+
+```ts
+const { id, schemaHash, rulesHash, tables, ...body } = transfer.plan;
+await save("transfer", body);
+```
+
 ### Refusing an old plan
 
 A plan compiled under an old policy still runs, with the old rules. To stop it

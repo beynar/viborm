@@ -5,16 +5,20 @@
  */
 import type { ValidationResult } from "../types";
 import { isDate, isString } from "../value-guards";
+import { decodeProviderTimestamp } from "./datetime-physical-codec";
 import {
-  isDateTimeInstant,
+  instantAt,
+  isGregorianCalendarDate,
   matchedSeconds,
-  matchesCalendarDate,
 } from "./datetime-values";
 import { frozenFail, ok } from "./result";
 
 // ISO timestamp regex: 2023-12-15T10:30:00.000Z
 const ISO_TIMESTAMP_REGEX =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(?:Z|[+-](\d{2}):(\d{2}))$/;
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** The length of a canonical timestamp, and of no other the regex admits. */
+const CANONICAL_LENGTH = 24;
 
 // ISO date regex: 2023-12-15
 const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -23,7 +27,6 @@ const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_TIME_REGEX = /^(\d{2}):(\d{2}):(\d{2})(\.\d{1,3})?$/;
 
 const getDateTime = (value: Date) => Date.prototype.getTime.call(value);
-const toDateIso = (value: Date) => Date.prototype.toISOString.call(value);
 
 // Pre-computed errors
 const NOT_STRING_OR_DATE_ERROR = /* @__PURE__ */ frozenFail(
@@ -43,35 +46,17 @@ const INVALID_TIMESTAMP_DATE = /* @__PURE__ */ frozenFail(
  * Accepts Date objects and converts them to ISO strings.
  */
 export function validateIsoTimestamp(value: unknown): ValidationResult<string> {
-  // Handle Date objects - convert to ISO string
   if (isDate(value)) {
-    return isDateTimeInstant(getDateTime(value))
-      ? ok(toDateIso(value))
-      : INVALID_TIMESTAMP_DATE;
+    const instant = instantAt(getDateTime(value));
+    return instant ? ok(instant.toISOString()) : INVALID_TIMESTAMP_DATE;
   }
 
   if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
-  const match = ISO_TIMESTAMP_REGEX.exec(value);
-  if (!match) return INVALID_TIMESTAMP_FORMAT;
-  const isInstant =
-    matchesCalendarDate(match) &&
-    matchedSeconds(match, 4) !== undefined &&
-    matchedSeconds(match, 7) !== undefined;
-  if (!isInstant) {
-    return INVALID_TIMESTAMP_DATE;
-  }
-  if (
-    value.length === 24 &&
-    value.charCodeAt(23) === 90 &&
-    value.charCodeAt(19) === 46
-  ) {
-    return ok(value);
-  }
-  const epoch = Date.parse(value);
-  if (!isDateTimeInstant(epoch)) {
-    return INVALID_TIMESTAMP_DATE;
-  }
-  return ok(new Date(epoch).toISOString());
+  if (!ISO_TIMESTAMP_REGEX.test(value)) return INVALID_TIMESTAMP_FORMAT;
+  // The one reading of a timestamp's calendar, clock, offset and domain.
+  const instant = decodeProviderTimestamp(value);
+  if (!instant) return INVALID_TIMESTAMP_DATE;
+  return ok(value.length === CANONICAL_LENGTH ? value : instant.toISOString());
 }
 
 // Pre-computed errors
@@ -85,17 +70,18 @@ const INVALID_DATE = /* @__PURE__ */ frozenFail("Invalid date");
  * Accepts Date objects and converts them to ISO date strings (YYYY-MM-DD).
  */
 export function validateIsoDate(value: unknown): ValidationResult<string> {
-  // Handle Date objects - convert to ISO date string
   if (isDate(value)) {
-    return isDateTimeInstant(getDateTime(value))
-      ? ok(toDateIso(value).slice(0, 10))
-      : INVALID_DATE;
+    const instant = instantAt(getDateTime(value));
+    return instant ? ok(instant.toISOString().slice(0, 10)) : INVALID_DATE;
   }
 
   if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
   const match = ISO_DATE_REGEX.exec(value);
   if (!match) return INVALID_DATE_FORMAT;
-  return matchesCalendarDate(match) ? ok(value) : INVALID_DATE;
+  const [, year, month, day] = match;
+  return isGregorianCalendarDate(Number(year), Number(month), Number(day))
+    ? ok(value)
+    : INVALID_DATE;
 }
 
 // Pre-computed errors
@@ -106,9 +92,10 @@ const INVALID_TIME = /* @__PURE__ */ frozenFail("Invalid time");
 
 export function validateIsoTime(value: unknown): ValidationResult<string> {
   if (isDate(value)) {
-    return Number.isNaN(getDateTime(value))
+    const epoch = getDateTime(value);
+    return Number.isNaN(epoch)
       ? INVALID_TIME
-      : ok(toDateIso(value).slice(-13, -1));
+      : ok(new Date(epoch).toISOString().slice(-13, -1));
   }
 
   if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;

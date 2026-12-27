@@ -3,12 +3,12 @@ import type { Decimal } from "@validation/primitives/decimal-value";
 import type { InputJsonValue } from "@validation/primitives/json";
 import { isPlainRecord, isString } from "@validation/value-guards";
 import { refuse } from "./token";
-import type { InputKind, InputSlot } from "./types";
+import type { InputKind, Slot } from "./types";
 
 /** What a program says of an input, as the plan's slot states it. */
 export type InputFacts = Pick<
-  InputSlot,
-  "kind" | "list" | "optional" | "nullable" | "enumValues"
+  Slot,
+  "type" | "list" | "optional" | "nullable" | "enumValues"
 > & {
   /** The server gives it, apart from what a caller chooses. */
   readonly bound?: true;
@@ -267,7 +267,10 @@ export function parseInputSpec(
     refuse(
       `${label} cannot be 'order': declare sort directions under 'input'.`
     );
-  const facts: Record<string, unknown> = { kind, ...(bound && { bound }) };
+  const facts: Record<string, unknown> = {
+    type: kind,
+    ...(bound && { bound }),
+  };
   if (kind === "enum") {
     const values: unknown[] = Array.isArray(said.values)
       ? [...said.values]

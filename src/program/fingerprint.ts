@@ -18,8 +18,9 @@ import { bytesToHex } from "@validation/primitives/binary-shapes";
 import { sha256 } from "@validation/primitives/sha256";
 import { isDate, isPlainRecord, isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";
+import type { PlanState } from "./statement";
 import { mapValues } from "./token";
-import type { BoundSlot, PlanBody } from "./types";
+import type { Slot } from "./types";
 
 /** The SHA-256 of `facts` as canonical JSON, in lowercase hexadecimal. */
 export const hashOf = (facts: unknown): string =>
@@ -146,9 +147,10 @@ function ruleOf(
 export const rulesHash = (
   chain: ResolvedExtensionChain | undefined,
   touched: readonly string[],
-  scopes: PlanBody["scopes"],
+  /** Every scope with all it allows, though a plan keeps what it tests alone. */
+  scopes: PlanState["scopes"],
   /** What the rules read of the server. */
-  bound: readonly BoundSlot[]
+  bound: readonly Slot[]
 ): string =>
   hashOf(
     asData(

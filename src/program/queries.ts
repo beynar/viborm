@@ -40,6 +40,7 @@ import type { AnyModel } from "@schema/model";
 import type { Scalar } from "@schema/scalars/base";
 import { Sql, sql } from "@sql";
 import type { IdentifierColumn } from "@validation/primitives/id-codec";
+import { planSpec } from "./compact";
 import { callInstant } from "./payload";
 import { COUNTED, type Column, columnOf, samplesOf, travels } from "./samples";
 import { Bound, branch, type PlanState } from "./statement";
@@ -190,7 +191,7 @@ export class ProgramQueries extends SqlQueries {
     spoken: PreparedPredicate
   ): PreparedPredicate {
     return this.#decide({
-      choice: this.#plan.choice({ k: "any", of: [...said] }),
+      choice: this.#plan.choice(["a", ...said]),
       arms: { none: unspoken, some: spoken },
       ...(unspoken === SAYS_NOTHING && { said }),
     });
@@ -273,10 +274,10 @@ export class ProgramQueries extends SqlQueries {
     const given = prepare(token.settled());
     if (!(optional || nullable || emptied)) return given;
     const present = nullable || !optional ? "value" : "present";
-    let k: "presence" | "null" | "empty" = nullable ? "null" : "presence";
-    if (emptied) k = "empty";
+    let kind: "p" | "n" | "e" = nullable ? "n" : "p";
+    if (emptied) kind = "e";
     return this.#decide({
-      choice: this.#plan.choice({ k, i: token.input }),
+      choice: this.#plan.choice([kind, token.input]),
       arms: {
         ...(optional && { absent: SAYS_NOTHING }),
         ...(nullable && { null: prepare(null) }),
@@ -382,7 +383,7 @@ export class ProgramQueries extends SqlQueries {
         alias
       );
     const given = list.settled();
-    return branch(this.#plan.choice({ k: "empty", i: list.input }), {
+    return branch(this.#plan.choice(["e", list.input]), {
       empty: over([], []),
       nonEmpty: over(given, [{ kind: "value", value: given }]),
     });
@@ -567,13 +568,17 @@ export class ProgramQueries extends SqlQueries {
       target === "d1" && spec.type === "bigint"
         ? [{ ...spec, castBigInt: true }]
         : travels(spec);
+    const { input } = token;
     const bind = (way: WireScalarSpec, pgArray?: true): number =>
-      this.#plan.bind({
-        k: "in",
-        i: token.input,
-        ...(way !== spec && { spec: way }),
-        ...(pgArray && { pgArray }),
-      });
+      this.#plan.bind(
+        way === spec && !pgArray
+          ? input
+          : {
+              i: input,
+              ...(way !== spec && { spec: planSpec(way) }),
+              ...(pgArray && { pgArray }),
+            }
+      );
     const writes = (sample: unknown, given: unknown) => (way: WireScalarSpec) =>
       this.#plan.same(given, encodeWireScalar(sample, way, dialect));
     const [first, second] = pair;
@@ -669,8 +674,8 @@ export class ProgramQueries extends SqlQueries {
   ): [choice: number | undefined, ways: Record<string, Way>] {
     const choices: number[] = [];
     let ways: Way[] = [new Map()];
-    const vary = (token: Token, k: "order" | "sign", answers: string[]) => {
-      const choice = this.#plan.choice({ k, i: token.input });
+    const vary = (token: Token, kind: "o" | "s", answers: string[]) => {
+      const choice = this.#plan.choice([kind, token.input]);
       this.#plan.place(token);
       // An input that stands twice is decided once.
       if (choices.includes(choice)) return;
@@ -683,16 +688,14 @@ export class ProgramQueries extends SqlQueries {
         token.refuse(`makes more than ${MAX_WINDOWS} orders of one list`);
     };
     for (const token of orders) {
-      const { kind, list, nullable } = token.facts;
-      if (kind !== "order" || list || nullable)
+      const { type, list, nullable } = token.facts;
+      if (type !== "order" || list || nullable)
         token.refuse('must be declared "order"');
-      vary(token, "order", ["asc", "desc"]);
+      vary(token, "o", ["asc", "desc"]);
     }
-    if (take) vary(take, "sign", ["neg", "pos"]);
+    if (take) vary(take, "s", ["neg", "pos"]);
     return [
-      choices.length > 1
-        ? this.#plan.choice({ k: "tuple", of: choices })
-        : choices[0],
+      choices.length > 1 ? this.#plan.choice(["t", ...choices]) : choices[0],
       Object.fromEntries(ways.map((way) => [[...way.values()].join(), way])),
     ];
   }
@@ -748,7 +751,7 @@ export class ProgramQueries extends SqlQueries {
   }
   /** The choice that says whether `take` reads backwards. */
   turning(take: Token): number {
-    return this.#plan.choice({ k: "sign", i: take.input });
+    return this.#plan.choice(["s", take.input]);
   }
 }
 

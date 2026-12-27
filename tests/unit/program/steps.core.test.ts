@@ -115,8 +115,8 @@ beforeAll(async () => {
 
 /** A plan's statements, each input, constant and generated value a `?`. */
 const written = (plan: CompiledPlan): string[] =>
-  plan.statements.map(({ parts }) =>
-    parts.map((part) => (typeof part === "string" ? part : "?")).join("")
+  plan.statements.map((statement) =>
+    statement.map((part) => (typeof part === "string" ? part : "?")).join("")
   );
 
 const CHOSEN_BY_POSTGRES =
@@ -1174,7 +1174,6 @@ describe("refused when the program is defined", () => {
         })
       );
     }).plan;
-    expect(plan.inputs).toEqual([]);
-    expect(Object.keys(plan.inputs)).toEqual([]);
+    expect(plan.inputs).toBeUndefined();
   });
 });

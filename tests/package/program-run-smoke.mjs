@@ -3,8 +3,8 @@
  *
  * The build shortens internal property names, and a plan is JSON another
  * process wrote: every key it carries must keep its name. This plan crosses
- * JSON and uses each group of keys (inputs, binds, choices, fragments, profile,
- * shape, answer); one shortened name and an answer below differs.
+ * JSON, and with the two after it uses each key and each tuple of the format;
+ * one shortened name and an answer below differs.
  */
 import {
   deepStrictEqual,
@@ -14,18 +14,11 @@ import {
 } from "node:assert/strict";
 import { isProgramError, ProgramError, run } from "../../dist/program/run.mjs";
 
-const scalar = (type, more) => ({
-  kind: "scalar",
-  type,
-  nullable: false,
-  ...more,
-});
 const NOTHING_GIVEN = / none big null some backwards LIMIT 2$/;
 const crossed = (plan) => JSON.parse(JSON.stringify(plan));
 
 const plan = crossed({
   v: 1,
-  dialect: "sqlite",
   target: "d1",
   profile: {
     arrayDocs: true,
@@ -34,95 +27,80 @@ const plan = crossed({
     stringBool: true,
   },
   inputs: [
-    {
-      name: "owner",
-      kind: "string",
-      id: { domain: { format: "uuid" }, representation: "text" },
-    },
-    { name: "take", kind: "int" },
-    { name: "price", kind: "decimal", decimal: { precision: 6, scale: 2 } },
-    { name: "after", kind: "datetime" },
+    { name: "owner", type: "string", id: ["uuid", "text"] },
+    ["take", "int"],
+    { name: "price", type: "decimal", decimal: [6, 2] },
+    ["after", "datetime"],
     {
       name: "tags",
-      kind: "enum",
+      type: "enum",
       enumValues: ["A", "B"],
       list: true,
       optional: true,
     },
-    { name: "big", kind: "bigint", nullable: true },
-    { name: "skip", kind: "int", nonNegative: true, optional: true },
-    { name: "by", kind: "order", optional: true },
+    ["big", "bigint|null"],
+    { name: "skip", type: "int", nonNegative: true, optional: true },
+    ["by", "order?"],
   ],
   binds: [
-    { k: "in", i: 0 },
-    { k: "in", i: 1, abs: true },
-    { k: "in", i: 2 },
-    { k: "in", i: 3, spec: { type: "datetime", dateTime: "epochMillis" } },
-    { k: "in", i: 4 },
-    { k: "in", i: 5, spec: { type: "bigint", castBigInt: true } },
-    { k: "in", i: 6 },
-    { k: "const", v: { $t: "bigint", v: "9007199254740993" } },
-    { k: "in", i: 1, spec: { type: "int", member: true } },
+    0,
+    { i: 1, abs: true },
+    2,
+    { i: 3, spec: { type: "datetime", dateTime: "epochMillis" } },
+    4,
+    { i: 5, spec: { type: "bigint", castBigInt: true } },
+    6,
+    { v: { $t: "bigint", v: "9007199254740993" } },
+    { i: 1, spec: { type: "int", member: true } },
   ],
   choices: [
-    { k: "sign", i: 1 },
-    { k: "empty", i: 4 },
-    { k: "null", i: 5 },
-    { k: "any", of: [4, 6] },
-    { k: "order", i: 7 },
-    { k: "tuple", of: [0, 4] },
+    ["s", 1],
+    ["e", 4],
+    ["n", 5],
+    ["a", 4, 6],
+    ["o", 7],
+    ["t", 0, 4],
   ],
   statements: [
-    {
-      parts: [
-        "owner=",
-        { p: 0 },
-        " price=",
-        { p: 2 },
-        " after=",
-        { p: 3 },
-        " const=",
-        { p: 7 },
-        " member=",
-        { p: 8 },
-        {
-          c: 1,
-          b: {
-            absent: [],
-            empty: [" none"],
-            nonEmpty: [" in(", { e: 4 }, ")"],
-          },
+    [
+      "owner=",
+      { p: 0 },
+      " price=",
+      { p: 2 },
+      " after=",
+      { p: 3 },
+      " const=",
+      { p: 7 },
+      " member=",
+      { p: 8 },
+      {
+        c: 1,
+        b: {
+          absent: [],
+          empty: [" none"],
+          nonEmpty: [" in(", { e: 4 }, ")"],
         },
-        { c: 2, b: { null: [" big null"], value: [" big=", { p: 5 }] } },
-        { c: 3, b: { none: [], some: [" some"] } },
-        { c: 5, b: { "neg,desc": [" backwards"] } },
-        " LIMIT ",
-        { i: 1 },
-      ],
-    },
+      },
+      { c: 2, b: { null: [" big null"], value: [" big=", { p: 5 }] } },
+      { c: 3, b: { none: [], some: [" some"] } },
+      { c: 5, b: { "neg,desc": [" backwards"] } },
+      " LIMIT ",
+      { i: 1 },
+    ],
   ],
   answer: {
-    step: 0,
     as: "many",
     reversed: 0,
     shape: {
-      kind: "object",
       fields: {
-        id: scalar("int"),
-        price: scalar("decimal", { decimal: { precision: 6, scale: 2 } }),
-        doc: scalar("json"),
-        on: scalar("boolean"),
-        kind: scalar("enum", { enumValues: ["A", "B"] }),
+        id: "int",
+        price: { type: "decimal", decimal: [6, 2] },
+        doc: "json",
+        on: "boolean",
+        kind: { type: "enum", enumValues: ["A", "B"] },
         posts: {
-          kind: "collection",
           reversed: true,
-          row: {
-            kind: "object",
-            fields: {
-              id: scalar("int"),
-              title: scalar("string", { nullable: true }),
-            },
-          },
+          row: { fields: { id: "int", title: "string|null" } },
         },
       },
     },
@@ -210,21 +188,18 @@ await run(
 // A sum in two halves, a record in one JSON cell, and what no row answers.
 const total = crossed({
   v: 1,
-  dialect: "postgresql",
   target: "pg",
   profile: { dec: "text", decList: "text", arrayText: true },
-  inputs: [{ name: "ids", kind: "int", list: true }],
-  binds: [{ k: "in", i: 0, pgArray: true }],
-  choices: [{ k: "empty", i: 0 }],
-  statements: [{ parts: [{ c: 0, b: { nonEmpty: ["ids=", { p: 0 }] } }] }],
+  inputs: [["ids", "int[]"]],
+  binds: [{ i: 0, pgArray: true }],
+  choices: [["e", 0]],
+  statements: [[{ c: 0, b: { nonEmpty: ["ids=", { p: 0 }] } }]],
   answer: {
-    step: 0,
     as: "field",
     field: "sum",
     required: { model: "order", operation: "aggregate" },
     shape: {
-      kind: "object",
-      fields: { sum: scalar("bigint", { splitSum: "integer", widened: true }) },
+      fields: { sum: { type: "bigint", splitSum: "integer", widened: true } },
     },
   },
 });
@@ -264,4 +239,219 @@ await rejects(
     deepStrictEqual(error.meta, { scalarType: "bigint", reason: "invalid" });
     return true;
   }
+);
+
+// What a server gives, what a call makes, and the relations of a row.
+const row = { fields: { n: "int" } };
+const governed = crossed({
+  v: 1,
+  target: "sqlite",
+  numbered: true,
+  inputs: [
+    ["x", "int?"],
+    { name: "of", type: "int", nonZero: true, default: 4 },
+  ],
+  bound: [
+    { name: "actor", type: "object", keys: ["id", "a.b"], required: ["id"] },
+    ["actor.id", "string"],
+    {
+      name: "actor.a.b",
+      type: "string",
+      optional: true,
+      path: ["actor", "a.b"],
+    },
+    ["scopes.unrestricted", "boolean"],
+    ["scopes.allowed", "string[]"],
+  ],
+  scopes: [["t.read", "t.edit", "u.read"], { "t.edit": ["t.read"] }],
+  binds: [
+    0,
+    1,
+    3,
+    4,
+    { g: "nanoid", prefix: "n", length: 5 },
+    {
+      g: "ulid",
+      prefix: "u",
+      spec: { type: "string", id: ["ulid", "bytes", "u"] },
+    },
+    { v: ["a", "b"] },
+  ],
+  choices: [
+    ["p", 0],
+    ["c", 6, { has: "t.read" }],
+    ["c", 5, { equals: true }],
+  ],
+  statements: [
+    ["first"],
+    [
+      { t: 1 },
+      { t: 2 },
+      " ",
+      { o: 0, y: ["x=", { p: 0 }] },
+      " ",
+      { o: 0, y: ["and"], n: "or" },
+      " ",
+      { p: 1 },
+      { p: 2 },
+      { p: 2 },
+      { p: 3 },
+      { p: 4 },
+      { p: 5 },
+      " ",
+      { e: 6, w: ["<", ">"] },
+    ],
+  ],
+  guards: [
+    {
+      statement: 0,
+      model: "t",
+      operation: "update",
+      kind: "forbidden",
+      message: "no",
+      reason: "its rule",
+    },
+    {
+      statement: 0,
+      model: "t",
+      operation: "update",
+      kind: "query",
+      message: "one",
+      relation: "up",
+    },
+  ],
+  answer: {
+    step: 1,
+    as: "first",
+    empty: null,
+    shape: {
+      fields: {
+        n: "int",
+        up: {
+          relation: "up",
+          many: true,
+          recurrence: { depth: 2, cycles: "prevent", maxOccurrences: 2 },
+          row,
+          identity: ["int"],
+        },
+        about: { relation: "about", arms: { post: row } },
+        all: { relation: "all", many: true, arms: { post: { row } } },
+        _count: { fields: { posts: "int" }, nullable: false },
+        at: { type: "datetime", dateTime: "epochMillis" },
+        id: { type: "string", id: ["nanoid", "text", "n", 5] },
+      },
+      gates: ["g"],
+      gated: { n: { gate: "g", refused: "select.n" } },
+    },
+  },
+});
+const node = (n) => ({ __rq_key: [n], __rq_row: [n] });
+const carrier = {
+  __rq_root: [0],
+  __rq_nodes: [node(1), node(2)],
+  __rq_edges: [
+    { __rq_parent: [0], __rq_child: [1], __rq_depth: 1 },
+    { __rq_parent: [1], __rq_child: [2], __rq_depth: 2 },
+  ],
+};
+const related = {
+  n: 3,
+  up: JSON.stringify(carrier),
+  about: '{"post":[7]}',
+  all: '{"post":[[8],[9]]}',
+  _count: "[2]",
+  at: 1000,
+  id: "n-abcde",
+  g: 1,
+};
+const tree = JSON.stringify({
+  __rq_root: [0],
+  __rq_nodes: [1, 2, 3].map(node),
+  __rq_edges: [1, 2, 3].map((child) => ({
+    __rq_parent: [0],
+    __rq_child: [child],
+    __rq_depth: 1,
+  })),
+});
+const actor = { id: "ann", "a.b": "org" };
+const MADE = /^n-[\w-]{5}$/;
+let sentParams;
+const answering = (sql, found) => (batch) => {
+  strictEqual(batch.length, 2);
+  strictEqual(batch[1].sql, sql);
+  sentParams = batch[1].params;
+  return Promise.resolve([{ rows: [] }, { rows: found }]);
+};
+deepStrictEqual(
+  await run(
+    answering("10 x=?1 and ?2?3?3?4?5?6 <?7>, <?8>", [related]),
+    governed,
+    { x: 1 },
+    { actor, scopes: ["t.edit"] }
+  ),
+  {
+    n: 3,
+    up: [{ n: 1, up: [{ n: 2 }] }],
+    about: { type: "post", data: { n: 7 } },
+    all: [
+      { type: "post", data: { n: 8 } },
+      { type: "post", data: { n: 9 } },
+    ],
+    _count: { posts: 2 },
+    at: new Date(1000),
+    id: "n-abcde",
+  }
+);
+deepStrictEqual(sentParams.slice(0, 4), [1, 4, "ann", "org"]);
+match(sentParams[4], MADE);
+strictEqual(sentParams[5].length, 16);
+deepStrictEqual(sentParams.slice(6), ["a", "b"]);
+strictEqual(
+  await run(
+    answering("01 1 or ?1?2?2?3?4?5 <?6>, <?7>", []),
+    governed,
+    {},
+    {
+      actor,
+    }
+  ),
+  null
+);
+const failing = (index) => () =>
+  Promise.reject(new Error(`bad JSON path: '__viborm_assert__${index}'`));
+for (const [send, given, server, refusal] of [
+  [nothingSent, { of: 0 }, { actor }, { code: "INVALID_INPUT", path: "of" }],
+  [nothingSent, {}, { actor: {} }, { path: "actor.id" }],
+  [nothingSent, {}, { actor: { id: "a", b: 1 } }, { path: "actor.b" }],
+  [nothingSent, {}, { actor, scopes: ["no"] }, { path: "scopes[0]" }],
+  [failing(0), {}, { actor }, { code: "FORBIDDEN", message: "its rule" }],
+  [failing(1), {}, { actor }, { message: "one", path: "up", model: "t" }],
+  [
+    () => Promise.resolve([{ rows: [] }, { rows: [{ ...related, g: 0 }] }]),
+    {},
+    { actor },
+    { code: "FORBIDDEN", path: "select.n" },
+  ],
+  [
+    () => Promise.resolve([{ rows: [] }, { rows: [{ ...related, up: tree }] }]),
+    {},
+    { actor },
+    {
+      code: "UNSUPPORTED_OPERATION",
+      meta: { relation: "up", limit: 2 },
+    },
+  ],
+])
+  await rejects(run(send, governed, given, server), refusal);
+deepStrictEqual(
+  await run(
+    async () => [{ rows: [], rowCount: 3 }],
+    crossed({
+      v: 1,
+      target: "mysql",
+      statements: [["x"]],
+      answer: { as: "count", count: "rowCount" },
+    })
+  ),
+  { count: 3 }
 );

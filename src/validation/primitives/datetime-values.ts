@@ -20,8 +20,14 @@ export function isDateTimeInstant(epochMilliseconds: number): boolean {
   );
 }
 
+/** The instant `epochMilliseconds` names, or `undefined` outside the domain. */
+export const instantAt = (epochMilliseconds: number): Date | undefined =>
+  isDateTimeInstant(epochMilliseconds)
+    ? new Date(epochMilliseconds)
+    : undefined;
+
 /** Whether three numbers read from digits name one real proleptic-Gregorian date. */
-function isGregorianCalendarDate(
+export function isGregorianCalendarDate(
   year: number,
   month: number,
   day: number
@@ -35,7 +41,7 @@ function isGregorianCalendarDate(
   let daysInMonth = 31;
   if (month === 2) {
     daysInMonth = isLeapYear(year) ? 29 : 28;
-  } else if (month === 4 || month === 6 || month === 9 || month === 11) {
+  } else if ([4, 6, 9, 11].includes(month)) {
     daysInMonth = 30;
   }
   return day <= daysInMonth;
@@ -54,15 +60,6 @@ function isDateTimeClock(
     minute <= 59 &&
     second >= 0 &&
     second <= 59
-  );
-}
-
-/** Whether the first groups of `match`, a year, month and day, name one date. */
-export function matchesCalendarDate(match: RegExpExecArray): boolean {
-  return isGregorianCalendarDate(
-    Number(match[1]),
-    Number(match[2]),
-    Number(match[3])
   );
 }
 
@@ -113,12 +110,12 @@ export function civilDateTimeToDate(
   const doy =
     Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
   const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
-  const epoch =
+  return instantAt(
     (era * 146_097 + doe - 719_468) * MILLISECONDS_PER_DAY +
-    (hour * 3600 + minute * 60 + second) * 1000 +
-    millisecond -
-    offsetMilliseconds;
-  return isDateTimeInstant(epoch) ? new Date(epoch) : undefined;
+      (hour * 3600 + minute * 60 + second) * 1000 +
+      millisecond -
+      offsetMilliseconds
+  );
 }
 
 function isLeapYear(year: number): boolean {

@@ -23,7 +23,7 @@ import {
   matchedOffset,
 } from "@validation/primitives/datetime-physical-codec";
 import {
-  isDateTimeInstant,
+  instantAt,
   matchedSeconds,
 } from "@validation/primitives/datetime-values";
 import { canonicalGeoPoint } from "@validation/primitives/geo-point-core";
@@ -588,7 +588,7 @@ function compileScalarValue(
       return (value) => {
         if (leaf.dateTime && leaf.dateTime !== "text")
           return decodePhysicalDateTime(value, leaf.dateTime) ?? bad();
-        if (value instanceof Date) return instantOf(value) ?? bad();
+        if (value instanceof Date) return instantAt(value.getTime()) ?? bad();
         const parsed =
           (typeof value === "string"
             ? decodeProviderTimestamp(value)
@@ -599,7 +599,7 @@ function compileScalarValue(
       if (leaf.period) return decodePeriod;
       return (value) => {
         if (value instanceof Date) {
-          const day = instantOf(value);
+          const day = instantAt(value.getTime());
           return day && day.getTime() % 864e5 === 0 ? day : bad();
         }
         const match = matchText(DATE_TEXT, value);
@@ -743,11 +743,8 @@ function decodeRecursiveCarrier(
   function bad(what: string, detail?: string): never {
     refuseResult(`recursive ${what}`, detail);
   }
-  const doc = (v: unknown, t: string): Input => {
-    const d = providerDocument(v);
-    if (!d) bad(t, "not an object");
-    return d;
-  };
+  const doc = (v: unknown, t: string): Input =>
+    providerDocument(v) ?? bad(t, "not an object");
   const carrier = doc(providerJson(value), "carrier");
   const C = RECURSIVE_CARRIER;
   const root = own(carrier, C.r);
@@ -879,12 +876,6 @@ function refuseInvalidDocument(
 const matchText = (spelling: RegExp, value: unknown): RegExpExecArray | null =>
   typeof value === "string" ? spelling.exec(value) : null;
 
-/** A driver's own `Date` as a fresh one, or `undefined` outside the domain. */
-function instantOf(value: Date): Date | undefined {
-  const epoch = value.getTime();
-  return isDateTimeInstant(epoch) ? new Date(epoch) : undefined;
-}
-
 const INTEGER_TEXT = /^(?:0|-?[1-9]\d*)$/;
 const DATE_TEXT = /^(\d{4}-\d{2}-\d{2})( BC)?$/;
 const PERIOD_TEXT = /^(\d{4,})(-\d{2}-\d{2}) (AD|BC)$/;
@@ -898,7 +889,6 @@ const decodePeriod: Reader = (value) => {
 const TIME_TEXT =
   /^((\d{2}):(\d{2}):(\d{2}))(?:\.(\d{1,6}))?(?:Z|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)?$/;
 const TRAILING_FRACTION_ZEROS = /0+$/;
-const SECONDS_PER_DAY = 86_400;
 
 function decodeString(value: unknown): unknown {
   if (typeof value === "string") return value;
@@ -972,13 +962,10 @@ function decodeTime(value: unknown): string {
     refuseResult("time", "precision exceeds ms");
   const offset =
     matchedOffset(match, 6) ?? refuseResult("time", "invalid timezone");
-  let clock = match[1]!;
-  if (offset !== 0) {
-    const utc = (local - offset + SECONDS_PER_DAY) % SECONDS_PER_DAY;
-    clock = [utc / 3600, (utc / 60) % 60, utc % 60]
-      .map((part) => String(Math.floor(part)).padStart(2, "0"))
-      .join(":");
-  }
+  const clock =
+    offset === 0
+      ? match[1]!
+      : new Date((local - offset) * 1000).toISOString().slice(11, 19);
   return fraction ? `${clock}.${fraction}` : clock;
 }
 

@@ -189,6 +189,7 @@ const standing = define(
 );
 const standingPlan = JSON.parse(JSON.stringify(standing.plan));
 deepStrictEqual(
+  // A slot that has a default is an object: a pair has no place for it.
   [...standingPlan.inputs, ...standingPlan.bound].map((slot) => slot.default),
   [
     "desc",

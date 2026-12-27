@@ -15,14 +15,15 @@ import {
   encodeWireScalar,
   isInt64,
   type WireDialect,
+  type WireScalarSpec,
 } from "@adapters/shared/wire-encode";
 import {
   compileReader,
+  type DecodeProfile,
   type DecodeRuntime,
   InvalidRelationResult,
   InvalidScalarResult,
   own,
-  type Reader,
   RecursiveOutputOverBudget,
   type Shape,
   transportReader,
@@ -62,9 +63,11 @@ import {
 } from "./error";
 import type {
   AnyPlanEntry,
+  BoundSlot,
   EntryResult,
   Fragment,
   GenKind,
+  InputKind,
   InputSlot,
   PlanAnswer,
   PlanArguments,
@@ -72,14 +75,19 @@ import type {
   PlanBody,
   PlanChoice,
   PlanConst,
+  PlanDomain,
   PlanEntries,
   PlanGuard,
   PlanResult,
   PlanResults,
+  PlanScopes,
+  PlanShape,
   PlanStatement,
+  ProgramTarget,
   Send,
   SendQuery,
   SendResult,
+  Slot,
   ValidPlanEntry,
 } from "./types";
 
@@ -97,14 +105,20 @@ type Values = unknown[];
  */
 type Bind = (values: Values, each?: boolean) => unknown;
 
+/** The answers of `plan.choices`, in their order. */
+type Chosen = readonly string[];
+
 /** What a plan answers alike for every call. */
 interface Prepared {
+  readonly dialect: WireDialect;
+  /** What `values` starts with: the caller's, as many as `names`, then the server's. */
+  readonly slots: readonly Slot[];
   readonly names: readonly string[];
   /** What the server may give, by its own names. */
   readonly roots: readonly (string | undefined)[];
   readonly binds: readonly Bind[];
-  /** The reader of the rows, for what this call chose. No answer of rows, none. */
-  readonly reader?: (chosen: readonly string[]) => Reader;
+  /** Reads one row, for what this call chose. No answer of rows, none. */
+  readonly reader?: (row: unknown, chosen: Chosen) => unknown;
 }
 
 const preparedPlans = new WeakMap<Plan, Prepared>();
@@ -122,10 +136,7 @@ export async function run<TPlan extends Plan>(
   ...given: PlanArguments<TPlan>
 ): Promise<PlanResult<TPlan>> {
   const { batch, read } = encode(plan, given[0] as Given, given[1] as Given);
-  return read(
-    await sendBatch(send, batch, plan.guards),
-    0
-  ) as PlanResult<TPlan>;
+  return read(await sendBatch(send, batch, plan.guards)) as PlanResult<TPlan>;
 }
 
 /**
@@ -147,31 +158,32 @@ export async function runMany(
 ): Promise<unknown[]> {
   const count = entries.length;
   if (!count) return [];
-  let dialect: WireDialect | undefined;
   // Fixed length + `own` reads ignore custom iterators, holes, prototypes and shrinking getters.
-  const batch: SendQuery[] = [];
-  const reads: ((results: readonly SendResult[], offset: number) => unknown)[] =
-    [];
+  const calls: ReturnType<typeof encode>[] = [];
   for (let index = 0; index < count; index++)
     ofPlan(index, () => {
       const [plan, inputs, server] =
         (own(entries, index) as readonly [Plan, Given?, Given?] | undefined) ??
         [];
       const call = encode(plan!, inputs, server);
+      calls.push(call);
       if (
         plan!.guards?.length ||
         call.batch.length !== 1 ||
-        (dialect ??= plan!.dialect) !== plan!.dialect
+        call.dialect !== calls[0]!.dialect
       )
         throw new ProgramError(
           "UNSUPPORTED_OPERATION",
           "A group expects one statement of one dialect and no guard."
         );
-      batch.push(call.batch[0]!);
-      reads.push(call.read);
     });
-  const results = await sendBatch(send, batch);
-  return reads.map((read, index) => ofPlan(index, () => read(results, index)));
+  const results = await sendBatch(
+    send,
+    calls.map(({ batch }) => batch[0]!)
+  );
+  return calls.map(({ read }, index) =>
+    ofPlan(index, () => read([results[index]!]))
+  );
 }
 
 /** Sends `batch`, refusing a non-array, truncated, shifted or sparse answer. */
@@ -232,87 +244,176 @@ function encode(plan: Plan, inputs: Given = {}, server: Given = {}) {
     prepared = prepare(plan);
     preparedPlans.set(plan, prepared);
   }
-  const { binds, reader } = prepared;
-  const values = admitted(plan, prepared, inputs, server);
+  const { dialect, reader } = prepared;
+  const values = admitted(plan.scopes, prepared, inputs, server);
   const chosen: string[] = [];
-  for (const choice of plan.choices)
+  for (const choice of plan.choices ?? [])
     chosen.push(decide(choice, values, chosen));
   return {
+    dialect,
     batch: plan.statements.map((statement) =>
-      write(statement, plan, binds, values, chosen)
+      write(statement, plan, prepared, values, chosen)
     ),
-    /** The plan's own statements begin at `offset` among `results`. */
-    read: (results: readonly SendResult[], offset: number) =>
-      answer(plan.answer, results, reader, chosen, offset),
+    read: (results: readonly SendResult[]) =>
+      answer(plan.answer, results, reader, chosen),
   };
 }
 
+interface Target {
+  readonly dialect: WireDialect;
+  /** How the library's drivers have its rows spelled, which its adapter states too. */
+  readonly profile: DecodeProfile;
+}
+
+const SQLITE: Target = {
+  dialect: "sqlite",
+  profile: {
+    arrayDocs: true,
+    dec: "coefficient",
+    decList: "coefficient",
+    // A document is held as text, which the library's own drivers parse.
+    jsonAsText: true,
+  },
+};
+
+/** What the target of a plan says of it. */
+const TARGETS: Readonly<Record<ProgramTarget, Target>> = {
+  pg: {
+    dialect: "postgresql",
+    profile: { arrayDocs: true, arrayText: true },
+  },
+  mysql: {
+    dialect: "mysql",
+    // `EXISTS` comes as a bigint, which its client leaves as text.
+    profile: { arrayDocs: true, decList: "coefficient", stringBool: true },
+  },
+  sqlite: SQLITE,
+  d1: SQLITE,
+};
+
+/** What `dialect` writes for true, and for false. */
+export const literalsOf = (dialect: WireDialect): [string, string] =>
+  dialect === "sqlite" ? ["1", "0"] : ["TRUE", "FALSE"];
+
 function prepare(plan: Plan): Prepared {
-  const { profile, answer, bound = [], scopes } = plan;
+  const { target, answer, inputs = [], bound = [], binds = [] } = plan;
+  const { dialect, profile: usual } = TARGETS[target];
+  const { profile = usual } = plan;
+  const slots = [
+    ...inputs.map((slot) => expandSlot(slot)),
+    ...bound.map((slot) => expandSlot(slot, ".")),
+  ];
+  // The key of a caller's own is its name.
+  const keys = slots.map(({ path }) => path![0]!);
   return {
-    names: plan.inputs.map((slot) => slot.name),
-    roots: [
-      scopes && "scopes",
-      ...bound.map(({ name, path = [name] }) => path[0]),
-    ],
-    binds: plan.binds.map((bind, index) => prepareBind(bind, plan, index)),
+    dialect,
+    slots,
+    names: keys.slice(0, inputs.length),
+    roots: [plan.scopes && "scopes", ...keys.slice(inputs.length)],
+    binds: binds.map((bind, index) => prepareBind(bind, slots, dialect, index)),
     ...("shape" in answer && {
       reader: prepareReader(answer.shape, {
         profile,
         fieldReader: transportReader(profile),
         // A field its caller selected, of a row that may not show it.
-        gatedDocument: (...document) =>
-          gatedDocument(
-            (path) => {
-              throw new ProgramError(
-                "FORBIDDEN",
-                `The selected field at '${path}' is not readable on a returned row.`,
-                { path, meta: { gatedField: true } }
-              );
-            },
-            ...document
-          ),
+        gatedDocument: gatedDocument((path) => {
+          throw new ProgramError(
+            "FORBIDDEN",
+            `The selected field at '${path}' is not readable on a returned row.`,
+            { path, meta: { gatedField: true } }
+          );
+        }),
       }),
     }),
   };
 }
 
+const MARKS = /\W/;
+
+/** What `"string[]|null?"` says: a type, then its marks. */
+const expandTag = (tag: string) => ({
+  type: tag.split(MARKS, 1)[0] as InputKind,
+  list: tag.includes("[]"),
+  nullable: tag.includes("|"),
+  optional: tag.endsWith("?"),
+});
+
+/** `facts` of a column, its domain as the codecs take it. */
+const expandDomain = <T extends PlanDomain>({ decimal, id, ...facts }: T) => ({
+  ...facts,
+  decimal: decimal && { precision: decimal[0], scale: decimal[1] },
+  id: id && {
+    domain: { format: id[0], prefix: id[2], length: id[3] },
+    representation: id[1],
+  },
+});
+
+/** `slot`, its name parted by `dot` where it is a path of what the server gives. */
+function expandSlot(slot: InputSlot | BoundSlot, dot?: string): Slot {
+  if ("name" in slot)
+    return { path: slot.name.split(dot!), ...expandDomain(slot) };
+  const [name, tag] = slot;
+  return { name, path: name.split(dot!), ...expandTag(tag) };
+}
+
 /**
- * A reader per way the relations' windows may run: a `take` that is an input
- * decides at each call whether its rows came backwards.
+ * `shape` as the decoder takes it, a {@link Shape} or a leaf. The rows of a
+ * relation ask `backwards` each time they are read.
+ */
+function expandShape(
+  shape: PlanShape,
+  backwards: (reversed: boolean | number | undefined) => boolean
+): object {
+  const nested = (member: PlanShape) => expandShape(member, backwards);
+  const each = (members: Readonly<Record<string, PlanShape>>) =>
+    Object.fromEntries(
+      Object.entries(members).map(([name, member]) => [name, nested(member)])
+    );
+  if (typeof shape === "string") return { kind: "scalar", ...expandTag(shape) };
+  if ("type" in shape) return { kind: "scalar", ...expandDomain(shape) };
+  if ("fields" in shape)
+    return { ...shape, kind: "object", fields: each(shape.fields) };
+  if ("arms" in shape)
+    return { ...shape, kind: "variants", arms: each(shape.arms) };
+  const row = nested(shape.row);
+  return "recurrence" in shape
+    ? { ...shape, kind: "recursive", row, identity: shape.identity.map(nested) }
+    : {
+        kind: "collection",
+        row,
+        get reversed() {
+          return backwards(shape.reversed);
+        },
+      };
+}
+
+/**
+ * The reader of a plan's rows. A `take` that is an input decides at each call
+ * whether the rows of a relation came backwards, so its shape asks what the
+ * call being read chose. A row is read at once, so none reads another's.
  */
 function prepareReader(
-  shape: Shape,
+  shape: PlanShape,
   runtime: DecodeRuntime
 ): NonNullable<Prepared["reader"]> {
-  const deciding: number[] = [];
-  const walk = (backwards: (choice: number) => boolean): string =>
-    JSON.stringify(shape, function (key, value: unknown) {
-      return key === "reversed" &&
-        typeof value === "number" &&
-        (this as { kind?: unknown }).kind === "collection"
-        ? backwards(value)
-        : value;
-    });
-  walk((choice) => deciding.push(choice) > 0);
-  if (!deciding.length) {
-    const fixed = compileReader(shape, runtime);
-    return () => fixed;
-  }
-  const readers = new Map<string, Reader>();
-  return (chosen) => {
-    const key = deciding.map((choice) => chosen[choice]).join();
-    let reader = readers.get(key);
-    if (!reader) {
-      reader = compileReader(
-        JSON.parse(walk((choice) => chosen[choice] === "neg")),
-        runtime
-      );
-      readers.set(key, reader);
-    }
-    return reader;
+  let answers: Chosen;
+  const read = compileReader(
+    expandShape(shape, (reversed) => cameBackwards(reversed, answers)) as Shape,
+    runtime
+  );
+  return (row, chosen) => {
+    answers = chosen;
+    return read(row);
   };
 }
+
+/** Whether rows are `reversed`: always, or where that choice answered `"neg"`. */
+const cameBackwards = (
+  reversed: boolean | number | undefined,
+  chosen: Chosen
+): boolean =>
+  // What is no choice names no answer.
+  reversed === true || chosen[reversed as number] === "neg";
 
 /** What each kind makes, of the call's instant or of its own. */
 const GENERATE: Readonly<
@@ -339,19 +440,23 @@ const GENERATE: Readonly<
 };
 
 function prepareBind(
-  bind: PlanBind,
-  { inputs, bound = [], dialect }: Plan,
+  given: PlanBind,
+  slots: readonly Slot[],
+  dialect: WireDialect,
   index: number
 ): Bind {
-  if (bind.k === "const") {
+  const bind: Exclude<PlanBind, number> =
+    typeof given === "number" ? { i: given } : given;
+  if ("v" in bind) {
     const constant = revive(bind.v);
     return () => constant;
   }
-  if (bind.k === "gen") {
+  const said: WireScalarSpec | undefined = bind.spec && expandDomain(bind.spec);
+  if ("g" in bind) {
     const { g, prefix, length } = bind;
     // An identifier's own kind is no scalar's, and it is sent as its text.
-    const spec = bind.spec ?? { type: g === "now" ? "datetime" : g };
-    const clock = inputs.length + bound.length;
+    const spec = said ?? { type: g === "now" ? "datetime" : g };
+    const clock = slots.length;
     const own = clock + 1 + index;
     return (values) => {
       const instant = (values[clock] ??= new Date().toISOString()) as string;
@@ -363,8 +468,7 @@ function prepareBind(
     };
   }
   const { i, abs, pgArray } = bind;
-  const slot = inputs[i] ?? bound[i - inputs.length]!;
-  const spec = bind.spec ?? { ...slot, type: slot.kind };
+  const spec = said ?? slots[i]!;
   return (values, each) => {
     const value = values[i];
     if (!(each || pgArray))
@@ -393,8 +497,8 @@ function revive(constant: PlanConst): unknown {
 
 /** Everything a call is given, judged: its caller's inputs, and its server's apart. */
 function admitted(
-  { inputs: slots, bound = [], scopes, dialect }: Plan,
-  { names, roots }: Prepared,
+  scopes: PlanScopes | undefined,
+  { slots, names, roots, dialect }: Prepared,
   inputs: Given,
   server: Given
 ): Values {
@@ -408,16 +512,12 @@ function admitted(
   const held = scopes
     ? { ...server, scopes: scopesAllowed(scopes, own(server, "scopes")) }
     : server;
-  return [
-    ...slots.map((slot) => admitSlot(slot, own(inputs, slot.name), dialect)),
-    ...bound.map((slot) => {
-      let value: unknown = held;
-      // An object on the way is a slot before its members, and is one by now.
-      for (const key of slot.path ?? [slot.name])
-        value = value ? own(value, key) : undefined;
-      return admitSlot(slot, value, dialect);
-    }),
-  ];
+  return slots.map((slot, index) => {
+    let value: unknown = index < names.length ? inputs : held;
+    // An object on the way is a slot before its members, and is one by now.
+    for (const key of slot.path!) value = value ? own(value, key) : undefined;
+    return admitSlot(slot, value, dialect);
+  });
 }
 
 /** Refuses a `value` that is no object, or has a key that is none of `keys`. */
@@ -435,31 +535,32 @@ function requireRecord(
 
 /** Every scope the ones given allow, or no restriction where none are given. */
 function scopesAllowed(
-  scopes: NonNullable<Plan["scopes"]>,
+  [known, implies = {}]: PlanScopes,
   given: unknown
 ): Given {
   if (given === undefined) return { unrestricted: true, allowed: [] };
   if (!Array.isArray(given)) refuseInput("scopes", "expects an array");
-  const allowed = given.flatMap(
-    (scope: unknown, index) =>
-      (typeof scope === "string" ? own(scopes, scope) : undefined) ??
-      refuseInput(`scopes[${index}]`, "is not a scope of this program")
+  // `Array.from` visits a hole, as the `undefined` that is no scope.
+  const allowed = Array.from(given, (scope, index) =>
+    known.includes(scope)
+      ? [scope, ...((own(implies, scope) as string[] | undefined) ?? [])]
+      : refuseInput(`scopes[${index}]`, "is not a scope of this program")
   );
-  return { unrestricted: false, allowed: [...new Set(allowed)] };
+  return { unrestricted: false, allowed: [...new Set(allowed.flat())] };
 }
 
 /** What stands for `slot` where a call leaves it out. */
-function omitted({ name, kind, optional, default: held }: InputSlot): unknown {
+function omitted({ name, type, optional, default: held }: Slot): unknown {
   if (optional) return undefined;
   if (held === undefined) refuseInput(name, "is required");
   const value = revive(held);
   // A document is kept as its text, a null one included, and each call reads its own.
-  return kind === "json" ? JSON.parse(value as string) : value;
+  return type === "json" ? JSON.parse(value as string) : value;
 }
 
 /** What `slot` holds of what a call `gives`, or of its default. */
 export function admitSlot(
-  slot: InputSlot,
+  slot: Slot,
   gives: unknown,
   dialect: WireDialect
 ): unknown {
@@ -483,13 +584,13 @@ function refuseInput(path: string, problem: string): never {
 const ZERO = /^-?0(?:\.0+)?$/;
 
 function admit(
-  slot: InputSlot,
+  slot: Slot,
   value: unknown,
   dialect: WireDialect,
   path: string
 ): unknown {
   if (value === null) refuseInput(path, "cannot be null");
-  const admitted = admitKind(slot, value, dialect, path);
+  const admitted = admitType(slot, value, dialect, path);
   return slot.nonZero && ZERO.test(String(admitted))
     ? refuseInput(path, "cannot be zero")
     : admitted;
@@ -505,14 +606,14 @@ const VALIDATE: Readonly<
 };
 
 /** The logical value one input names, in the spelling the encoders take. */
-function admitKind(
-  slot: InputSlot,
+function admitType(
+  slot: Slot,
   value: unknown,
   dialect: WireDialect,
   path: string
 ): unknown {
-  const { kind, id, decimal } = slot;
-  const validate = VALIDATE[kind];
+  const { type, id, decimal } = slot;
+  const validate = VALIDATE[type];
   if (validate) {
     const result = validate(value);
     return result.issues
@@ -521,7 +622,7 @@ function admitKind(
   }
   const refuse = (expected: string): never =>
     refuseInput(path, `expects ${expected}`);
-  switch (kind) {
+  switch (type) {
     case "string":
     case "boolean":
     case "bigint":
@@ -530,9 +631,9 @@ function admitKind(
           canonicalizeId(value, id.domain) ??
           refuse(describeIdDomain(id.domain))
         );
-      if (typeof value !== kind) refuse(`a ${kind}`);
+      if (typeof value !== type) refuse(`a ${type}`);
       if (
-        kind === "bigint" &&
+        type === "bigint" &&
         dialect === "sqlite" &&
         !isInt64(value as bigint)
       )
@@ -563,7 +664,7 @@ function admitKind(
           refuseInput(`${path}.${key}`, "is required");
       return value;
     default: {
-      const admitted = kind === "order" ? ["asc", "desc"] : slot.enumValues!;
+      const admitted = type === "order" ? ["asc", "desc"] : slot.enumValues!;
       return admitted.includes(value as string)
         ? value
         : refuse(`one of ${admitted.join(", ")}`);
@@ -571,68 +672,47 @@ function admitKind(
   }
 }
 
-function decide(
-  choice: PlanChoice,
-  values: Values,
-  chosen: readonly string[]
-): string {
-  if (choice.k === "tuple")
-    return choice.of.map((index) => chosen[index]).join();
-  if (choice.k === "any")
-    return choice.of.some((index) => values[index] !== undefined)
+function decide(choice: PlanChoice, values: Values, chosen: Chosen): string {
+  const [kind, ...rest] = choice;
+  if (kind === "t")
+    return (rest as number[]).map((index) => chosen[index]).join();
+  if (kind === "a")
+    return (rest as number[]).some((index) => values[index] !== undefined)
       ? "some"
       : "none";
-  const value = values[choice.i];
-  if (choice.k === "cond")
-    return holdsCondition(value ?? undefined, choice.test) ? "t" : "f";
+  const value = values[choice[1]];
+  if (kind === "c")
+    return holdsCondition(value ?? undefined, choice[2]) ? "t" : "f";
   if (value === undefined) return "absent";
-  switch (choice.k) {
-    case "presence":
-      return "present";
-    case "null":
-      return value === null ? "null" : "value";
-    case "empty":
-      // A null only stands under a test that it is given.
-      return (value as unknown[] | null)?.length ? "nonEmpty" : "empty";
-    case "sign":
-      return (value as number) < 0 ? "neg" : "pos";
-    default:
-      return value as string;
-  }
+  if (kind === "p") return "present";
+  if (kind === "n") return value === null ? "null" : "value";
+  // A null only stands under a test that it is given.
+  if (kind === "e")
+    return (value as unknown[] | null)?.length ? "nonEmpty" : "empty";
+  if (kind === "s") return (value as number) < 0 ? "neg" : "pos";
+  return value as string;
 }
 
 /** Writes one statement, its parameters numbered in the order they are met. */
 function write(
-  { parts }: PlanStatement,
-  { dialect, target, numbered }: Plan,
-  binds: readonly Bind[],
+  statement: PlanStatement,
+  { target, numbered }: Plan,
+  { dialect, binds }: Prepared,
   values: Values,
-  chosen: readonly string[]
+  chosen: Chosen
 ): SendQuery {
   const params: unknown[] = [];
-  // PostgreSQL infers a parameter's type from each place it stands in, so none
-  // stands in two. A numbered SQLite statement binds equal values once.
-  const placed =
-    target === "d1" || numbered ? new Map<unknown, number>() : undefined;
+  const byNumber = target === "d1" || numbered;
   const place = (param: unknown): string => {
-    if (!placed) {
-      params.push(param);
-      return dialect === "postgresql" ? `$${params.length}` : "?";
-    }
-    // Equal parameters share one position, as `sql/numbered.ts` tells.
-    const key =
-      param instanceof Date
-        ? `date:${param.getTime()}`
-        : param === null || typeof param !== "object"
-          ? `${typeof param}:${String(param)}`
-          : param;
-    let position = placed.get(key);
-    if (!position) {
-      position = params.push(param);
-      placed.set(key, position);
-    }
-    return `?${position}`;
+    // PostgreSQL infers a parameter's type from each place it stands in, so
+    // none stands in two. A numbered SQLite statement, which holds a hundred
+    // at most, binds equal values once.
+    const position =
+      (byNumber && params.indexOf(param) + 1) || params.push(param);
+    if (dialect === "postgresql") return `$${position}`;
+    return byNumber ? `?${position}` : "?";
   };
+  const [yes, no] = literalsOf(dialect);
   const written = (part: Fragment): string => {
     if (typeof part === "string") return part;
     if ("p" in part) return place(binds[part.p]!(values));
@@ -647,6 +727,9 @@ function write(
       );
     }
     if ("b" in part) return text(part.b[chosen[part.c]!]!);
+    if ("t" in part) return chosen[part.t] === "t" ? yes : no;
+    if ("y" in part)
+      return chosen[part.o] === "present" ? text(part.y) : (part.n ?? yes);
     const [before, after] = part.w ?? ["", ""];
     return (binds[part.e]!(values, true) as unknown[])
       .map((member) => before + place(member) + after)
@@ -654,7 +737,7 @@ function write(
   };
   const text = (fragments: readonly Fragment[]): string =>
     fragments.map(written).join("");
-  return { sql: text(parts), params };
+  return { sql: text(statement), params };
 }
 
 /**
@@ -700,29 +783,24 @@ function answer(
   plan: PlanAnswer,
   results: readonly SendResult[],
   reader: Prepared["reader"],
-  chosen: readonly string[],
-  offset: number
+  chosen: Chosen
 ): unknown {
   if (plan.as === "void") return;
-  const { rows, rowCount } = results[offset + plan.step]!;
+  const { step = 0 } = plan;
+  const { rows, rowCount } = results[step]!;
   if (plan.as === "count")
     return { count: plan.count === "rows" ? rows.length : (rowCount ?? 0) };
-  const read = reader!(chosen);
   try {
     if (plan.as === "many") {
-      const { reversed } = plan;
-      const records = rows.map((row) => read(row));
-      // What is no choice names no answer.
-      return reversed === true || chosen[reversed as number] === "neg"
-        ? records.reverse()
-        : records;
+      const records = rows.map((row) => reader!(row, chosen));
+      return cameBackwards(plan.reversed, chosen) ? records.reverse() : records;
     }
     if (rows.length > 0) {
-      const record = read(rows[0]) as Record<string, unknown>;
+      const record = reader!(rows[0], chosen) as Record<string, unknown>;
       return plan.as === "field" ? record[plan.field!] : record;
     }
   } catch (error) {
-    throw unreadable(error, plan.step);
+    throw unreadable(error, step);
   }
   const { required, empty } = plan;
   if (required) throw missing(required);
@@ -737,27 +815,24 @@ function unreadable(error: unknown, step: number): unknown {
     message: string,
     meta?: ProgramErrorMeta
   ) => new ProgramError(code, message, { step, meta });
-  if (error instanceof InvalidScalarResult) {
-    const { scalarType, reason } = error;
+  // Each spreads as its facts: what an `Error` has of its own is not enumerable.
+  if (error instanceof InvalidScalarResult)
     return refusal(
       "INVALID_RESULT",
-      `Invalid ${scalarType} result: ${reason}.`,
-      { scalarType, reason }
+      `Invalid ${error.scalarType} result: ${error.reason}.`,
+      { ...error }
     );
-  }
-  if (error instanceof RecursiveOutputOverBudget) {
-    const { relation, limit } = error;
+  if (error instanceof RecursiveOutputOverBudget)
     return refusal(
       "UNSUPPORTED_OPERATION",
-      `The result exceeded maxOccurrences (${limit}) on '${relation}'.`,
-      { relation, limit }
+      `The result exceeded maxOccurrences (${error.limit}) on '${error.relation}'.`,
+      { ...error }
     );
-  }
   if (error instanceof InvalidRelationResult) {
     const { message, cyclic: relation } = error;
-    return relation === undefined
-      ? refusal("INVALID_RESULT", message)
-      : refusal("UNSUPPORTED_OPERATION", message, { relation });
+    return relation
+      ? refusal("UNSUPPORTED_OPERATION", message, { relation })
+      : refusal("INVALID_RESULT", message);
   }
   return error;
 }

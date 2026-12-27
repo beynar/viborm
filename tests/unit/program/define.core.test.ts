@@ -148,7 +148,7 @@ test("a plan is frozen JSON data, one object however often it is asked for", () 
   const plan = program.plan;
   expect(plan).toBe(program.plan);
   expect(crossed(plan)).toEqual(plan);
-  expect(Object.isFrozen(plan.statements[0]!.parts)).toBe(true);
+  expect(Object.isFrozen(plan.statements[0]!)).toBe(true);
   expect(Object.keys(program)).toContain("plan");
 });
 
@@ -158,16 +158,12 @@ describe("an input is declared", () => {
       db.author.findMany({ where: { name: { in: input.x as string[] } } })
     ).plan;
 
-  test.each<[InputString, InputObject, object]>([
-    ["string[]", { type: "string", list: true }, { list: true }],
-    [
-      "string[]?",
-      { type: "string", list: true, optional: true },
-      { list: true, optional: true },
-    ],
-  ])("as %s or as an object, alike", (text, object, facts) => {
+  test.each<[InputString, InputObject]>([
+    ["string[]", { type: "string", list: true }],
+    ["string[]?", { type: "string", list: true, optional: true }],
+  ])("as %s or as an object, alike", (text, object) => {
     const [one, other] = [compiled(text), compiled(object)];
-    expect(one.inputs).toEqual([{ name: "x", kind: "string", ...facts }]);
+    expect(one.inputs).toEqual([["x", text]]);
     expect(other.id).toBe(one.id);
     expect(other).toEqual(one);
   });
@@ -178,10 +174,8 @@ describe("an input is declared", () => {
       ).plan;
     const text: ServerString = "string[]";
     const object: ServerObject = { type: "string", list: true };
-    expect(given(text)).toMatchObject({
-      inputs: [],
-      bound: [{ name: "x", kind: "string", list: true }],
-    });
+    expect(given(text).inputs).toBeUndefined();
+    expect(given(text).bound).toEqual([["x", "string[]"]]);
     expect(given(object)).toEqual(given(text));
   });
 
@@ -210,20 +204,20 @@ describe("an input is declared", () => {
   ] as const)("%s, with each modifier", (type, kind) => {
     for (const [marks, facts] of MODIFIED)
       for (const bound of [false, true]) {
-        const said = { kind, ...facts, ...(bound && { bound }) };
+        const said = { type: kind, ...facts, ...(bound && { bound }) };
         for (const spec of [`${type}${marks}`, { type, ...facts }])
           expect(parseInputSpec("x", spec, bound)).toEqual(said);
       }
   });
   test("an order, and an enum of its values", () => {
-    expect(parseInputSpec("x", "order")).toEqual({ kind: "order" });
-    const maybe = { kind: "order", optional: true };
+    expect(parseInputSpec("x", "order")).toEqual({ type: "order" });
+    const maybe = { type: "order", optional: true };
     expect(parseInputSpec("x", "order?")).toEqual(maybe);
     const object = { type: "order", optional: true };
     expect(parseInputSpec("x", object)).toEqual(maybe);
 
     const values = ["draft", "live"];
-    const status = { kind: "enum", enumValues: ["draft", "live"] };
+    const status = { type: "enum", enumValues: ["draft", "live"] };
     const facts = parseInputSpec("x", { type: "enum", values });
     expect(facts).toEqual(status);
     // Its own copy, which who declared it cannot change.
@@ -232,7 +226,7 @@ describe("an input is declared", () => {
     const mine = { list: true, optional: true, nullable: true };
     expect(
       parseInputSpec("x", { type: "enum", values: ["a"], ...mine }, true)
-    ).toEqual({ kind: "enum", enumValues: ["a"], ...mine, bound: true });
+    ).toEqual({ type: "enum", enumValues: ["a"], ...mine, bound: true });
   });
   test("by `true` alone: `false` and `undefined` say nothing", () => {
     const facts = parseInputSpec("x", {
@@ -241,9 +235,9 @@ describe("an input is declared", () => {
       nullable: false,
       list: undefined,
     });
-    expect(facts).toStrictEqual({ kind: "int" });
+    expect(facts).toStrictEqual({ type: "int" });
     const bare = Object.assign(Object.create(null), { type: "int" });
-    expect(parseInputSpec("x", bare)).toEqual({ kind: "int" });
+    expect(parseInputSpec("x", bare)).toEqual({ type: "int" });
   });
 
   test.each([
@@ -438,10 +432,7 @@ describe("the parameters of a program", () => {
         })
     );
     const { inputs, bound } = program.plan;
-    expect([inputs, bound]).toEqual([
-      [{ name: "id", kind: "string" }],
-      [{ name: "id", kind: "string" }],
-    ]);
+    expect([inputs, bound]).toEqual([[["id", "string"]], [["id", "string"]]]);
     const plan = crossed(program.plan);
     for (const [mine, theirs, rows] of [
       ["Ada", "none", [{ name: "Ada" }]],
@@ -789,7 +780,7 @@ describe("a default stands for what a call leaves out", () => {
     });
     const asked = define(db, { input: { x: spec } }, where);
     const served = define(db, { server: { x: spec as ServerSpec } }, where);
-    const [slot] = asked.plan.inputs;
+    const [slot] = asked.plan.inputs!;
     expect(slot).toMatchObject({ name: "x", default: held });
     expect(served.plan.bound).toEqual([slot]);
     expect(crossed(asked.plan)).toEqual(asked.plan);
@@ -827,7 +818,9 @@ describe("a default stands for what a call leaves out", () => {
           },
         })
     );
-    expect(program.plan.inputs.map((slot) => slot.default)).toEqual([
+    expect(
+      program.plan.inputs!.map((slot) => "default" in slot && slot.default)
+    ).toEqual([
       [
         { $t: "bigint", v: "1" },
         { $t: "bigint", v: "2" },
@@ -861,9 +854,9 @@ describe("a default stands for what a call leaves out", () => {
       },
       ({ db, input }) => db.page.create({ data: input as never })
     );
-    expect(saved.plan.inputs[0]).toEqual({
+    expect(saved.plan.inputs![0]).toEqual({
       name: "doc",
-      kind: "json",
+      type: "json",
       default: { $t: "json", v: JSON.stringify(document) },
     });
     expect(await saved({ id: 1 })).toEqual({
@@ -879,7 +872,7 @@ describe("a default stands for what a call leaves out", () => {
       ({ db, input }) =>
         db.page.updateMany({ where: { id: 1 }, data: input as never })
     );
-    expect(cleared.plan.inputs[0]).toMatchObject({ default: null });
+    expect(cleared.plan.inputs![0]).toMatchObject({ default: null });
     await cleared();
     expect(await pages.page.findUnique({ where: { id: 1 } })).toEqual({
       id: 1,
@@ -921,7 +914,7 @@ describe("a default stands for what a call leaves out", () => {
           })
       );
     const program = feed({ type: "string", default: "ada" });
-    expect(program.plan.choices).toEqual([]);
+    expect(program.plan.choices).toBeUndefined();
     expect(program.plan.statements).toEqual(
       feed({ type: "string" }).plan.statements
     );
@@ -941,7 +934,7 @@ describe("a default stands for what a call leaves out", () => {
     const names = ["Ada"];
     const program = defined(names);
     names.push("Bob");
-    expect(program.plan.inputs[0]!.default).toEqual(["Ada"]);
+    expect(program.plan.inputs![0]).toMatchObject({ default: ["Ada"] });
     expect(program.plan.id).toBe(defined(["Ada"]).plan.id);
     expect(program.plan.id).not.toBe(defined(names).plan.id);
     expect(program.plan.rulesHash).toBe(defined(names).plan.rulesHash);
@@ -1080,7 +1073,7 @@ describe("the names of the inputs", () => {
       ])
         expect(define(db, params as ProgramParams, count).plan).toEqual(plan);
     const spec = hidden({ type: "int", [Symbol("s")]: 1 }, "optional", true);
-    expect(parseInputSpec("x", spec)).toStrictEqual({ kind: "int" });
+    expect(parseInputSpec("x", spec)).toStrictEqual({ type: "int" });
   });
   test("make one plan in whatever order they are written", () => {
     const named = (params: ProgramParams) =>
@@ -1784,13 +1777,12 @@ describe("each database is sent its own form", () => {
   test("PostgreSQL one array, and parameters for a window", () => {
     const written = windowed(pg);
     expect(written).toContain(`= ANY(",{"p":2},")"`);
-    expect(written).toContain(`" LIMIT ",{"c":1,"b":{"absent":["NULL"]`);
-    expect(written).toContain(`"present":[{"p":0}]`);
+    expect(written).toContain(`" LIMIT ",{"o":1,"y":[{"p":0}],"n":"NULL"}`);
   });
   test("MySQL a parameter a member, and a window written in the statement", () => {
     const written = windowed(mysql);
     expect(written).toContain(`IN (",{"e":2},")`);
-    expect(written).toContain(`"present":[{"i":0}]`);
+    expect(written).toContain(`" LIMIT ",{"o":1,"y":[{"i":0}],"n":"1844`);
   });
 });
 
@@ -1879,7 +1871,7 @@ describe("PostgreSQL alone", () => {
       })
     ).plan;
     expect(plan.inputs).toEqual([
-      { name: "x", kind: "int", nonNegative: true },
+      { name: "x", type: "int", nonNegative: true },
     ]);
   });
 });
@@ -1901,22 +1893,22 @@ describe("the parameters of an SQL fragment", () => {
         },
       })
     ).plan;
-    expect(binds.map((bind) => bind.k === "const" && bind.v)).toEqual([
-      null,
-      1,
-      "a",
-      1.5,
-      { $t: "bigint", v: "2" },
-      { $t: "date", v: "1970-01-01T00:00:00.000Z" },
-      { $t: "bytes", v: "01" },
-      [1, "b"],
+    expect(binds).toEqual([
+      { v: null },
+      { v: 1 },
+      { v: "a" },
+      { v: 1.5 },
+      { v: { $t: "bigint", v: "2" } },
+      { v: { $t: "date", v: "1970-01-01T00:00:00.000Z" } },
+      { v: { $t: "bytes", v: "01" } },
+      { v: [1, "b"] },
     ]);
   });
   test("are the digits of a bigint where a client binds none", () => {
     const { binds } = define(d1, () =>
       d1.author.findMany({ where: { big: { equals: sql`${2n}` } } })
     ).plan;
-    expect(binds).toEqual([{ k: "const", v: "2" }]);
+    expect(binds).toEqual([{ v: "2" }]);
   });
   test("are no input, and nothing JSON cannot hold", () => {
     expect(filtered(undefined, { x: "int" })).toMatch(
@@ -1992,7 +1984,8 @@ describe("a statement of more places than its client binds", () => {
     };
     const database = { prepare: () => recorded } as never;
     const program = twice(programReadClient(new D1Driver({ database })));
-    expect(program.plan.numbered).toBe(true);
+    // Its target says how it binds.
+    expect(program.plan.numbered).toBeUndefined();
     expect(await program({ list: sixty })).toEqual([]);
     expect(
       await run(d1Send(database), crossed(program.plan), { list: sixty })
@@ -2104,15 +2097,12 @@ describe("driverSend", () => {
       message: "",
     } as const;
     const plan = handWritten({
-      dialect: "sqlite",
       target: "sqlite",
       statements: [
-        { parts: ["INSERT INTO kept VALUES (1)"] },
-        {
-          parts: [
-            `SELECT json_extract('{}', '__viborm_assert__0') AS "__viborm_assert__"`,
-          ],
-        },
+        ["INSERT INTO kept VALUES (1)"],
+        [
+          `SELECT json_extract('{}', '__viborm_assert__0') AS "__viborm_assert__"`,
+        ],
       ],
       guards: [guard],
       answer: { as: "void" },

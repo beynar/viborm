@@ -28,6 +28,7 @@ import { Store, UNHEARD } from "@query-engine/raptor3/write/store";
 import { Verbs } from "@query-engine/raptor3/write/verbs";
 import { type AnyModel, getModelKeyCatalog } from "@schema/model";
 import { isSql, Sql, sql } from "@sql";
+import { planShape } from "./compact";
 import type { Asked } from "./compile";
 import type { Extended } from "./extension";
 import { callInstant, generated, put, requireWritable } from "./payload";
@@ -434,7 +435,8 @@ function writeMany(
     if (!statement.premise) at = written;
   }
   if (!answers) return undefined;
-  if (projection) return { step: at, as: "many", shape: projection.shape };
+  if (projection)
+    return { step: at, as: "many", shape: planShape(projection.shape) };
   const returned =
     operation !== "createMany" &&
     reader.adapter.capabilities.countsCascadedChanges;
@@ -672,7 +674,7 @@ function writeOne(
   return {
     step: position,
     as: "first",
-    shape: projection.shape,
+    shape: planShape(projection.shape),
     empty: null,
     ...((verb === "update" || verb === "delete") &&
       !guarded && { required: { model: asked.model, operation } }),
@@ -772,7 +774,7 @@ export function readRow(script: Script, step: Step): PlanAnswer | undefined {
   return {
     step: script.add(rowAt(reader, model, key, projection)),
     as: "first",
-    shape: projection.shape,
+    shape: planShape(projection.shape),
     empty: null,
   };
 }

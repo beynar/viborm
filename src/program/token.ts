@@ -50,11 +50,11 @@ export class Token {
   }
   /** The same place once its value is known to be given and not null. */
   settled(): Token {
-    const { kind, list, enumValues } = this.#facts;
+    const { type, list, enumValues } = this.#facts;
     return new Token(
       this.input,
       this.#name,
-      { kind, list, enumValues },
+      { type, list, enumValues },
       this.#path
     );
   }
@@ -108,7 +108,7 @@ export abstract class Made extends Token {
       -1,
       label,
       {
-        kind: source.spec.type as InputKind,
+        type: source.spec.type as InputKind,
         ...(nullable && { nullable }),
         ...(source.enumValues && { enumValues: source.enumValues }),
       },

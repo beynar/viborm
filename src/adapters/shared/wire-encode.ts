@@ -94,10 +94,7 @@ export function encodeWireScalar(
     case "boolean":
       return sqlite && !member ? (value ? 1 : 0) : value;
     case "bigint":
-      if (member) return String(value);
-      if (!sqlite) return value;
-      if (!isInt64(value as bigint)) throw new RangeError(INT64_REFUSAL);
-      return spec.castBigInt ? String(value) : value;
+      return member || spec.castBigInt ? String(value) : value;
     case "decimal":
       return encodePhysicalDecimal(
         canonicalizeDecimal(value)!,
@@ -129,7 +126,8 @@ export function encodeWireList(
   dialect: WireDialect
 ): unknown {
   const members = encodeWireMembers(values, { ...spec, member: true }, dialect);
-  if (dialect !== "postgresql") return stringifyJson(members);
+  // A member that is a bigint is its digits by now.
+  if (dialect !== "postgresql") return JSON.stringify(members);
   // Types no driver knows how to write an array of travel as PostgreSQL's own
   // text; the driver writes every other array.
   return spec.id || ["enum", "decimal", "blob"].includes(spec.type)

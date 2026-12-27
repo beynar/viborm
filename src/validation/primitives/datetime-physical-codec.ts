@@ -18,7 +18,7 @@
 import { isBigInt, isNumber } from "../value-guards";
 import {
   civilDateTimeToDate,
-  isDateTimeInstant,
+  instantAt,
   matchedSeconds,
 } from "./datetime-values";
 
@@ -93,12 +93,11 @@ export function decodePhysicalDateTime(
 ): Date | undefined {
   const physical = isBigInt(value) ? Number(value) : value;
   if (!isNumber(physical)) return undefined;
-  const epochMilliseconds =
+  return instantAt(
     form === "epochMillis"
       ? physical
-      : Math.round((physical - UNIX_EPOCH_JULIAN_DAY) * MILLISECONDS_PER_DAY);
-  if (!isDateTimeInstant(epochMilliseconds)) return undefined;
-  return new Date(epochMilliseconds);
+      : Math.round((physical - UNIX_EPOCH_JULIAN_DAY) * MILLISECONDS_PER_DAY)
+  );
 }
 
 const YEAR_OPT = "(\\d{4}|10000)";

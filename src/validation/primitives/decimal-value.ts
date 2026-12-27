@@ -174,11 +174,7 @@ function renderFixed(
  * second time.
  */
 function partsOfCanonical(canonical: string): [bigint, number] {
-  const scale = fractionDigits(canonical);
-  const digits = scale
-    ? canonical.slice(0, -scale - 1) + canonical.slice(-scale)
-    : canonical;
-  return [BigInt(digits), scale];
+  return [BigInt(canonical.replace(".", "")), fractionDigits(canonical)];
 }
 
 /**
@@ -387,19 +383,19 @@ class ExactDecimal implements Decimal {
   }
 
   lt(other: Decimal | DecimalPrimitive): boolean {
-    return this.cmp(other) === -1;
+    return this.cmp(other) < 0;
   }
 
   lte(other: Decimal | DecimalPrimitive): boolean {
-    return this.cmp(other) !== 1;
+    return this.cmp(other) <= 0;
   }
 
   gt(other: Decimal | DecimalPrimitive): boolean {
-    return this.cmp(other) === 1;
+    return this.cmp(other) > 0;
   }
 
   gte(other: Decimal | DecimalPrimitive): boolean {
-    return this.cmp(other) !== -1;
+    return this.cmp(other) >= 0;
   }
 
   abs(): Decimal {

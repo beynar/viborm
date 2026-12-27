@@ -1,18 +1,10 @@
 /** Hand-written plans: what a compiler would answer, stated by the test. */
 import type {
   CompiledPlan,
-  Leaf,
   Send,
   SendQuery,
   SendResult,
 } from "@src/program/run-entry";
-
-export const leaf = (type: string, more: Partial<Leaf> = {}): Leaf => ({
-  kind: "scalar",
-  type,
-  nullable: false,
-  ...more,
-});
 
 const base: CompiledPlan = {
   v: 1,
@@ -20,18 +12,9 @@ const base: CompiledPlan = {
   schemaHash: "1".repeat(64),
   rulesHash: "2".repeat(64),
   tables: { read: [], write: [] },
-  dialect: "postgresql",
   target: "pg",
-  profile: {},
-  inputs: [],
-  binds: [],
-  choices: [],
-  statements: [{ parts: ["SELECT 1"] }],
-  answer: {
-    step: 0,
-    as: "many",
-    shape: { kind: "object", fields: { n: leaf("int") } },
-  },
+  statements: [["SELECT 1"]],
+  answer: { as: "many", shape: { fields: { n: "int" } } },
 };
 
 /** A plan as an executor meets it: one that crossed JSON. */

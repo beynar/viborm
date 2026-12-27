@@ -127,8 +127,8 @@ describe("the corpus, on SQLite", () => {
           })
       );
       const { inputs, bound } = named.plan;
-      expect(inputs).toEqual([{ name: "actor", kind: "string" }]);
-      expect(bound!.map(({ name }) => name)).toContain("actor");
+      expect(inputs).toEqual([["actor", "string"]]);
+      expect(bound).toContainEqual(["actor.userId", "string"]);
       const asAnn = named.with({ actor });
       for (const id of ["p1", "p2"])
         expect(await asAnn({ actor: id })).toEqual(
@@ -241,28 +241,13 @@ describe("the corpus, on SQLite", () => {
       expect(asked!.slice(0, 5)).toEqual([
         {
           name: "actor",
-          kind: "object",
+          type: "object",
           keys: ["userId", "orgId", "role", "teamIds"],
         },
-        { name: "actor.userId", kind: "string", path: ["actor", "userId"] },
-        {
-          name: "actor.orgId",
-          kind: "string",
-          optional: true,
-          path: ["actor", "orgId"],
-        },
-        {
-          name: "actor.role",
-          kind: "enum",
-          enumValues: ["admin", "member"],
-          path: ["actor", "role"],
-        },
-        {
-          name: "actor.teamIds",
-          kind: "string",
-          list: true,
-          path: ["actor", "teamIds"],
-        },
+        ["actor.userId", "string"],
+        ["actor.orgId", "string?"],
+        { name: "actor.role", type: "enum", enumValues: ["admin", "member"] },
+        ["actor.teamIds", "string[]"],
       ]);
     });
   });

@@ -15,7 +15,6 @@ import {
   type WireDialect,
   type WireScalarSpec,
 } from "@adapters/shared/wire-encode";
-import { VibORMError } from "@errors";
 import { EngineSchema } from "@query-engine/raptor3/shared/schema";
 import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
 import { s } from "@schema";
@@ -59,21 +58,13 @@ describe("encodeWireScalar", () => {
     ]);
   });
 
-  test("holds a SQLite bigint to 64 bits, and spells it for D1", () => {
+  test("spells a bigint for D1, which binds none", () => {
     const max = 2n ** 63n - 1n;
     const bigint = { type: "bigint" };
     expect(across(max, bigint)).toEqual([max, max, max]);
     expect(
       encodeWireScalar(-max - 1n, { ...bigint, castBigInt: true }, "sqlite")
     ).toBe("-9223372036854775808");
-    expect(() => encodeWireScalar(max + 1n, bigint, "sqlite")).toThrow(
-      "SQLite bigint values must fit signed 64-bit integers."
-    );
-    try {
-      encodeWireScalar(max + 1n, bigint, "sqlite");
-    } catch (error) {
-      expect(error).not.toBeInstanceOf(VibORMError);
-    }
   });
 
   test("spells each temporal as its column reads it", () => {

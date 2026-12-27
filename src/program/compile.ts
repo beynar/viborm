@@ -8,7 +8,7 @@
 import type { WireDialect } from "@adapters/shared/wire-encode";
 import { isStockSQLiteParser } from "@drivers/shared/sqlite-utils";
 import type { QueryEngine } from "@query-engine/query-engine";
-import { type Shape, shapeAsData } from "@query-engine/raptor3/shared/decoder";
+import type { Shape } from "@query-engine/raptor3/shared/decoder";
 import {
   type Arguments,
   entries,
@@ -21,6 +21,7 @@ import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
 import { tableOf } from "@query-engine/raptor3/shared/terms";
 import type { Scalar } from "@schema/scalars/base";
 import { isUint8Array } from "@validation/value-guards";
+import { planScopes, planShape, planSlot } from "./compact";
 import { type Extended, extending } from "./extension";
 import { hashOf, rulesHash, schemaHash } from "./fingerprint";
 import { Hole } from "./input";
@@ -33,11 +34,11 @@ import { refuseStep, StepRef, stepOf } from "./step";
 import { admitOperation, refuse, rewrite, Token, tokensIn } from "./token";
 import type {
   CompiledPlan,
-  InputSlot,
   PlanAnswer,
   PlanBody,
   PlanConst,
   ProgramTarget,
+  Slot,
 } from "./types";
 import { readRow, type Step, writeStep } from "./write";
 
@@ -72,7 +73,7 @@ function answerOf(
   reader: ProgramQueries,
   step: number
 ): PlanAnswer {
-  const all = { step, shape };
+  const all = { step, shape: planShape(shape) };
   switch (verb) {
     case "findMany": {
       const varied = windowToken(take);
@@ -160,11 +161,7 @@ const asConstant = (value: unknown): PlanConst => {
  * `slot` with the default it was `declared` with, judged as a call's value is.
  * A document is held as its text: one of its keys may be the `$t` of a constant.
  */
-function defaulted(
-  slot: InputSlot,
-  declared: unknown,
-  dialect: WireDialect
-): InputSlot {
+function defaulted(slot: Slot, declared: unknown, dialect: WireDialect): Slot {
   if (declared === undefined) return slot;
   let value: unknown;
   try {
@@ -177,16 +174,19 @@ function defaulted(
   return {
     ...slot,
     default:
-      slot.kind === "json" && value !== null
+      slot.type === "json" && value !== null
         ? { $t: "json", v: JSON.stringify(value) }
         : asConstant(value),
   };
 }
 
+/** `list` where it holds something: a plan leaves an empty one out. */
+const filled = <T>(list: readonly T[]): readonly T[] | undefined =>
+  list.length > 0 ? list : undefined;
+
 /** What a program is made of, before it is a plan. */
 interface Lowered {
   readonly plan: PlanState;
-  readonly reader: ProgramQueries;
   readonly script: Script;
   readonly answer: PlanAnswer;
 }
@@ -273,7 +273,7 @@ export function compileProgram<TInput, TResult, TBound>(
         refuse(
           `${index < plan.inputCount ? "Input" : "Server input"} '${name}' is declared but never used in the operation.`
         );
-    return { plan, reader, script, answer };
+    return { plan, script, answer };
   }
 
   const roots = new Set<string>();
@@ -287,46 +287,46 @@ export function compileProgram<TInput, TResult, TBound>(
   if (reads.some((table) => reached.has(table) && !roots.has(table)))
     lowered = lower(new Set([...roots, ...reached]), true);
 
-  const { plan, reader, script, answer } = lowered;
+  const { plan, script, answer } = lowered;
   const { statements, before } = script.finish();
   const slots = plan.slots.map((slot, index) =>
     defaulted(slot, inputs[index]?.[1].default, dialect)
   );
-  const bound = slots.slice(plan.inputCount);
   const compiled: PlanBody<TInput, TResult, TBound> = {
     v: 1,
-    dialect,
     target,
-    // Low-cap SQLite transports (100 binds) deduplicate with `?N`; higher-cap
-    // SQLite transports stay positional `?` so plans remain portable to `sqliteSend`.
-    ...(dialect === "sqlite" &&
+    // Low-cap SQLite transports (100 binds) deduplicate with `?N`, which D1 says
+    // by itself; higher-cap ones stay positional `?` so plans remain portable to
+    // `sqliteSend`.
+    ...(target === "sqlite" &&
       Number(driver.maxBindParametersPerStatement) <= 100 && {
         numbered: true,
       }),
-    profile: {
-      ...reader.profile,
-      // SQLite holds a document as text, which its driver's parser reads.
-      ...(dialect === "sqlite" && { jsonAsText: true }),
-      // MySQL answers `EXISTS` as a bigint, which its client leaves as text.
-      ...(dialect === "mysql" && { stringBool: true }),
-    },
-    inputs: slots.slice(0, plan.inputCount),
-    ...(bound.length > 0 && { bound }),
-    ...(plan.scopes && { scopes: plan.scopes }),
-    binds: plan.binds,
-    choices: plan.choices,
-    statements: statements.map((parts) => ({ parts })),
-    ...(script.guards.length > 0 && {
-      guards: script.guards.map((guard) => ({
+    inputs: filled(
+      slots.slice(0, plan.inputCount).map((slot) => planSlot(slot))
+    ),
+    bound: filled(
+      slots
+        .slice(plan.inputCount)
+        .map((slot) => planSlot(slot, slot.path ?? [slot.name]))
+    ),
+    scopes: plan.scopes && planScopes(plan.scopes, plan),
+    binds: filled(plan.binds),
+    choices: filled(plan.choices),
+    statements,
+    guards: filled(
+      script.guards.map((guard) => ({
         ...guard,
         statement: guard.statement + before,
-      })),
-    }),
+      }))
+    ),
     answer:
-      answer.as === "void" ? answer : { ...answer, step: answer.step + before },
+      answer.as === "void"
+        ? answer
+        : { ...answer, step: answer.step! + before || undefined },
   };
   const body: PlanBody<TInput, TResult, TBound> = frozen(
-    JSON.parse(JSON.stringify(compiled, shapeAsData))
+    JSON.parse(JSON.stringify(compiled))
   );
   const { extensionChain } = engine;
   const { readTables, writeTables, scopes } = plan;

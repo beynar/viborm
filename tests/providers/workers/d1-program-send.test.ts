@@ -6,40 +6,31 @@ import { beforeAll, expect, test } from "vitest";
 const probe: CompiledPlan<{ id: number; big: bigint }, unknown> = JSON.parse(
   JSON.stringify({
     v: 1,
-    dialect: "sqlite",
     target: "d1",
     profile: { arrayDocs: true },
     inputs: [
-      { name: "id", kind: "int" },
-      { name: "big", kind: "bigint" },
+      { name: "id", type: "int" },
+      { name: "big", type: "bigint" },
     ],
-    binds: [
-      { k: "in", i: 0 },
-      { k: "in", i: 1, spec: { type: "bigint", castBigInt: true } },
-    ],
-    choices: [],
+    binds: [0, { i: 1, spec: { type: "bigint", castBigInt: true } }],
     statements: [
-      {
-        parts: [
-          "SELECT id, CAST(big AS TEXT) AS big FROM program_send_probe WHERE id = ",
-          { p: 0 },
-          " AND id + 0 = ",
-          { p: 0 },
-          " AND big = CAST(",
-          { p: 1 },
-          " AS INTEGER)",
-        ],
-      },
+      [
+        "SELECT id, CAST(big AS TEXT) AS big FROM program_send_probe WHERE id = ",
+        { p: 0 },
+        " AND id + 0 = ",
+        { p: 0 },
+        " AND big = CAST(",
+        { p: 1 },
+        " AS INTEGER)",
+      ],
     ],
     answer: {
-      step: 0,
       as: "first",
       empty: null,
       shape: {
-        kind: "object",
         fields: {
-          id: { kind: "scalar", type: "int", nullable: false },
-          big: { kind: "scalar", type: "bigint", nullable: false },
+          id: "int",
+          big: "bigint",
         },
       },
     },
