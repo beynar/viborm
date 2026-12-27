@@ -46,9 +46,9 @@ export interface SlowQueriesConfig {
 export function slowQueries(
   config: SlowQueriesConfig
 ): Extension<AnyTarget, EmptyFacts> {
-  admit(config);
-  // Its own copy: the caller's object may change after.
-  const own = { ...config };
+  // Its own validated snapshot: caller mutations after this call have no effect,
+  // and class-instance configs keep their prototype methods bound.
+  const own = admit(config);
   return extension(
     NAME,
     unit(
@@ -96,17 +96,24 @@ function initError(message: string): never {
 }
 
 /** Refuse a configuration that is not one, when the extension is made. */
-function admit(config: SlowQueriesConfig): void {
+function admit(config: SlowQueriesConfig): SlowQueriesConfig {
   const given: unknown = config;
   if (!isRecord(given)) initError("slowQueries: takes an object.");
   for (const member of Reflect.ownKeys(given))
     if (typeof member !== "string" || !MEMBERS.includes(member))
       initError(`slowQueries: unknown option "${String(member)}".`);
   const { over, report, onError } = given;
-  if (!(Number.isFinite(over) && Number(over) >= 0))
+  if (!(typeof over === "number" && Number.isFinite(over) && over >= 0))
     initError("slowQueries: over must be a number of milliseconds, 0 or more.");
   if (typeof report !== "function")
     initError("slowQueries: report must be a function.");
   if (onError !== undefined && typeof onError !== "function")
     initError("slowQueries: onError must be a function.");
+  return {
+    over,
+    report: (event) => Reflect.apply(report, given, [event]),
+    ...(onError !== undefined && {
+      onError: (error, event) => Reflect.apply(onError, given, [error, event]),
+    }),
+  };
 }

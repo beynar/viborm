@@ -193,6 +193,31 @@ describe("a reporter never fails or holds the query", () => {
     );
     expect(await db.user.count()).toBe(0);
   });
+
+  test("a class-instance config keeps its prototype report and onError methods bound", async () => {
+    const { base } = await open();
+    class Reporter {
+      over = 0;
+      readonly #seen: SlowQueryEvent[] = [];
+      readonly #errors: unknown[] = [];
+      report(event: SlowQueryEvent) {
+        this.#seen.push(event);
+        if (this.#seen.length === 2) throw thrown;
+      }
+      onError(error: unknown) {
+        this.#errors.push(error);
+      }
+      snapshot() {
+        return { seen: this.#seen, errors: this.#errors };
+      }
+    }
+    const config = new Reporter();
+    const db = base.$extends(slowQueries(config));
+    await db.user.count();
+    await db.user.count();
+    await vi.waitFor(() => expect(config.snapshot().seen).toHaveLength(2));
+    await vi.waitFor(() => expect(config.snapshot().errors).toEqual([thrown]));
+  });
 });
 
 test.each<[string, unknown, string]>([

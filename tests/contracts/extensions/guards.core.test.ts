@@ -28,6 +28,8 @@ const user = s.model({
 const post = s.model({
   id: s.string().id(),
   title: s.string(),
+  labels: s.string().array().default([]),
+  optLabels: s.string().array().nullable(),
   deletedAt: s.dateTime().nullable(),
   authorId: s.string().nullable(),
   author: s
@@ -289,6 +291,12 @@ describe("root calls", () => {
       db.post.deleteMany({
         where: { author: Object.assign(new Dto(), { name: undefined }) },
       })
+    );
+    await refusal(requireWhere, (db) =>
+      db.post.deleteMany({ where: { labels: { hasEvery: [] } } })
+    );
+    await passes(requireWhere, (db) =>
+      db.post.deleteMany({ where: { optLabels: { hasEvery: [] } } })
     );
     await passes(requireWhere, (db) =>
       db.board.deleteMany({ where: { cover: { type: "post", is: {} } } })

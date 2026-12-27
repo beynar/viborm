@@ -96,14 +96,10 @@ The database has no tables until `viborm push` (development) or `viborm migrate`
 Each line is a compile error, and the comment gives the replacement.
 
 ```ts
-// @ts-expect-error Relations are s.toOne and s.toMany.
-s.oneToMany(() => post);
 // @ts-expect-error A nullable foreign key makes the relation optional.
 s.toOne(() => user).optional();
 // @ts-expect-error The pair makes a to-one unique, not a modifier.
 s.toOne(() => user).unique();
-// @ts-expect-error Junction columns are .source(...) and .target(...).
-s.toMany(() => post).A("postId");
 // @ts-expect-error A decimal states its precision and scale.
 s.decimal();
 // @ts-expect-error Use createMany with a `select`.

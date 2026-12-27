@@ -68,9 +68,8 @@ interface Walk {
  * left them.
  */
 export function guards(config: GuardsConfig): Extension<AnyTarget, EmptyFacts> {
-  admit(config);
-  // Its own copy: the caller's object may change after.
-  const own = { ...config };
+  // Its own validated snapshot: caller mutations after this call have no effect.
+  const own = admit(config);
   const boundsLists = own.requireTake === true || own.maxTake !== undefined;
   return extension(
     NAME,
@@ -127,24 +126,31 @@ function initError(message: string): never {
 }
 
 /** Refuse a configuration that is not one, when the extension is made. */
-function admit(config: GuardsConfig): void {
+function admit(config: GuardsConfig): GuardsConfig {
   const given: unknown = config;
   if (!isRecord(given)) initError("guards: takes an object.");
-  for (const key of Reflect.ownKeys(given)) {
+  for (const key of Reflect.ownKeys(given))
     if (typeof key !== "string" || !GUARDS.includes(key))
       initError(
         `guards: unknown guard "${String(key)}"; the guards are ${GUARDS.join(", ")}.`
       );
-    const value = given[key];
-    if (value === undefined) continue;
-    if (key === "maxTake") {
-      if (!(Number.isSafeInteger(value) && Number(value) > 0))
-        initError("guards: maxTake must be a positive integer.");
-    } else if (typeof value !== "boolean")
-      initError(`guards: ${key} must be a boolean.`);
-  }
-  if (Object.values(given).every((value) => !value))
+  const { requireTake, maxTake, requireWhere } = given;
+  if (requireTake !== undefined && typeof requireTake !== "boolean")
+    initError("guards: requireTake must be a boolean.");
+  if (
+    maxTake !== undefined &&
+    !(
+      typeof maxTake === "number" &&
+      Number.isSafeInteger(maxTake) &&
+      maxTake > 0
+    )
+  )
+    initError("guards: maxTake must be a positive integer.");
+  if (requireWhere !== undefined && typeof requireWhere !== "boolean")
+    initError("guards: requireWhere must be a boolean.");
+  if (!(requireTake || maxTake !== undefined || requireWhere))
     initError(`guards: turn on one of ${GUARDS.join(", ")}.`);
+  return { requireTake, maxTake, requireWhere };
 }
 
 /** Refuse the bound of one read when required and missing, or over `maxTake`. */

@@ -105,6 +105,7 @@ function truthOf(
   let truth: Truth = VACANT;
   for (const [key, value] of Object.entries(where)) {
     if (value === undefined) continue;
+    const scalar = model?.["~"].state.scalars[key]?.["~"].state;
     const next = isCombinator(model, key)
       ? combinatorTruth(key, value, model, schema, inside)
       : relations && Object.hasOwn(relations, key)
@@ -113,7 +114,8 @@ function truthOf(
           ? truthOf(value, undefined, schema, inside)
           : scalarTruth(
               value,
-              model?.["~"].state.scalars[key]?.["~"].state.type === "json",
+              scalar?.type === "json",
+              scalar?.array === true && !scalar.nullable,
               inside
             );
     if (next > truth) truth = next;
@@ -301,13 +303,14 @@ function relationTruth(
 
 /**
  * A scalar filter is vacant when every operator is `undefined`, constant TRUE
- * on `notIn: []` / `not: { in: [] }`, and constant FALSE on `in: []` /
- * `not: { notIn: [] }`. JSON filters treat `{ equals: {} }` and `{ not: {} }`
- * as real value comparisons.
+ * on `notIn: []` / `not: { in: [] }` (and `hasEvery: []` on a required list),
+ * and constant FALSE on `in: []` / `hasSome: []` / `not: { notIn: [] }`.
+ * JSON filters treat `{ equals: {} }` and `{ not: {} }` as real value comparisons.
  */
 function scalarTruth(
   value: unknown,
   isJson: boolean,
+  requiredList: boolean,
   within: readonly unknown[]
 ): Truth {
   if (within.includes(value)) return VACANT;
@@ -325,13 +328,13 @@ function scalarTruth(
       arms.push(FALSE);
     else if (
       !isJson &&
-      operator === "notIn" &&
+      (operator === "notIn" || (requiredList && operator === "hasEvery")) &&
       Array.isArray(operand) &&
       operand.length === 0
     )
       arms.push(TRUE);
     else if (!isJson && operator === "not" && isFilterObject(operand))
-      arms.push(negation(scalarTruth(operand, false, inside)));
+      arms.push(negation(scalarTruth(operand, false, requiredList, inside)));
     else arms.push(CONDITION);
   }
   return conjunction(arms);

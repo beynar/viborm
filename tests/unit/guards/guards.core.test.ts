@@ -14,6 +14,8 @@ const user = s.model({
   id: s.string().id(),
   name: s.string(),
   meta: s.json().nullable(),
+  tags: s.string().array(),
+  optTags: s.string().array().nullable(),
   posts: s.toMany(() => post),
 });
 const post = s.model({
@@ -179,6 +181,7 @@ describe("isUnconditionedWhere", () => {
       { NOT: { id: { hasSome: [] } } },
       user,
     ],
+    ["required list hasEvery empty list", { tags: { hasEvery: [] } }, user],
     ["scalar not over in empty list", { id: { not: { in: [] } } }, user],
     ["cyclic scalar not filter", { id: cyclicNot }, user],
     ["DTO instance scalar notIn empty list", { id: dto({ notIn: [] }) }, user],
@@ -320,6 +323,17 @@ describe("isUnconditionedWhere", () => {
     ["JSON equals: {}", { meta: { equals: {} } }, user],
     ["JSON not: {}", { meta: { not: {} } }, user],
     ["an empty in", { id: { in: [] } }, user],
+    ["nullable list hasEvery empty list", { optTags: { hasEvery: [] } }, user],
+    [
+      "NOT over required list hasEvery empty list",
+      { NOT: { tags: { hasEvery: [] } } },
+      user,
+    ],
+    [
+      "required list not over hasEvery empty list",
+      { tags: { not: { hasEvery: [] } } },
+      user,
+    ],
     ["scalar not over notIn empty list", { id: { not: { notIn: [] } } }, user],
     [
       "scalar notIn empty list beside real condition",
