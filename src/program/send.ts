@@ -30,34 +30,35 @@ export async function inOrder(
 }
 
 /**
- * `close` gives the connection back; `unusable` says a transaction may still be
- * open on it.
+ * Runs `batch` over a connection `open` provides; `close` gives it back, and
+ * `unusable` says a transaction may still be open on it.
  */
-async function sendOver(
-  connection: { query(verb: string): Promise<unknown> },
-  query: (query: SendQuery) => Promise<SendResult>,
-  batch: readonly SendQuery[],
-  close?: (unusable: boolean) => void
-): Promise<readonly SendResult[]> {
-  let unusable = false;
-  const queries = batch.slice();
-  const several = queries.length > 1;
-  try {
-    if (several) await connection.query("BEGIN");
-    const results = await inOrder(queries, query);
-    if (several) await connection.query("COMMIT");
-    return results;
-  } catch (error) {
-    // The first failure is the caller's; one of the rollback's only condemns
-    // the connection.
-    if (several)
-      await connection.query("ROLLBACK").catch(() => {
-        unusable = true;
-      });
-    throw error;
-  } finally {
-    close?.(unusable);
-  }
+function over<C extends { query(verb: string): Promise<unknown> }>(
+  open: () => Promise<[C, ((unusable: boolean) => void)?]>,
+  query: (connection: C) => (query: SendQuery) => Promise<SendResult>
+): Send {
+  return async (batch) => {
+    const queries = batch.slice();
+    const [connection, close] = await open();
+    let unusable = false;
+    const several = queries.length > 1;
+    try {
+      if (several) await connection.query("BEGIN");
+      const results = await inOrder(queries, query(connection));
+      if (several) await connection.query("COMMIT");
+      return results;
+    } catch (error) {
+      // The first failure is the caller's; one of the rollback's only condemns
+      // the connection.
+      if (several)
+        await connection.query("ROLLBACK").catch(() => {
+          unusable = true;
+        });
+      throw error;
+    } finally {
+      close?.(unusable);
+    }
+  };
 }
 
 interface D1Result {
@@ -123,45 +124,48 @@ export interface PGliteClient extends PGliteConnection {
 
 /** Over a `pg` pool or connected client, or a PGlite database. */
 export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
-  if ("transaction" in client) return pgliteSend(client);
-  if ("getTypeParser" in client)
-    return (batch) => sendOver(client, pgQuery(client), batch);
-  return async (batch) => {
-    const connection = await client.connect();
-    // A lent connection that drops also emits; unheard, that ends the process.
-    // The query it was running rejects by itself.
-    const heard = () => {
-      /* handled by the query rejection */
+  if ("transaction" in client) {
+    const query =
+      (connection: PGliteConnection) =>
+      async ({ sql, params }: SendQuery): Promise<SendResult> => {
+        const { rows, affectedRows: rowCount } = await connection.query(
+          sql,
+          [...params],
+          { parsers: pgliteTextTemporals }
+        );
+        return { rows: rows as Rows, rowCount };
+      };
+    return async (batch) => {
+      const queries = batch.slice();
+      const run = (connection: PGliteConnection) =>
+        inOrder(queries, query(connection));
+      return queries.length === 1 ? run(client) : client.transaction(run);
     };
-    connection.on("error", heard);
-    return sendOver(connection, pgQuery(connection), batch, (unusable) => {
-      connection.off("error", heard);
-      connection.release(unusable);
-    });
-  };
-}
-
-function pgQuery(connection: PgConnection) {
-  const types = pgTextTemporals(connection);
-  return ({ sql, params }: SendQuery): Promise<SendResult> =>
-    connection.query({ text: sql, values: [...params], types });
-}
-
-function pgliteSend(client: PGliteClient): Send {
-  const query =
-    (connection: PGliteConnection) =>
-    async ({ sql, params }: SendQuery): Promise<SendResult> => {
-      const { rows, affectedRows: rowCount } = await connection.query(
-        sql,
-        [...params],
-        { parsers: pgliteTextTemporals }
-      );
-      return { rows: rows as Rows, rowCount };
-    };
-  return async (batch) =>
-    batch.length === 1
-      ? [await query(client)(batch[0]!)]
-      : client.transaction((tx) => inOrder(batch.slice(), query(tx)));
+  }
+  return over(
+    async () => {
+      if ("getTypeParser" in client) return [client];
+      const connection = await client.connect();
+      // A lent connection that drops also emits; unheard, that ends the process.
+      // The query it was running rejects by itself.
+      const heard = () => {
+        /* handled by the query rejection */
+      };
+      connection.on("error", heard);
+      return [
+        connection,
+        (unusable) => {
+          connection.off("error", heard);
+          connection.release(unusable);
+        },
+      ];
+    },
+    (connection) => {
+      const types = pgTextTemporals(connection);
+      return ({ sql, params }) =>
+        connection.query({ text: sql, values: [...params], types });
+    }
+  );
 }
 
 interface NeonOptions {
@@ -219,10 +223,11 @@ export function sqliteSend(db: SQLiteClient): Send {
   };
   // It takes the write lock at once: a transaction that read first is refused
   // it, without waiting, where another connection has written since.
-  return async (batch) =>
-    batch.length === 1
-      ? [query(batch[0]!)]
-      : db.transaction(() => batch.map(query)).immediate();
+  return async (batch) => {
+    const queries = batch.slice();
+    const run = () => queries.map(query);
+    return queries.length === 1 ? run() : db.transaction(run).immediate();
+  };
 }
 
 /** A `mysql2/promise` connection. */
@@ -245,32 +250,32 @@ export interface MySQLPool {
 
 /** Over a `mysql2/promise` pool or connection. */
 export function mysqlSend(client: MySQLPool | MySQLConnection): Send {
-  if (!("getConnection" in client))
-    return (batch) => sendOver(client, mysqlQuery(client), batch);
-  return async (batch) => {
-    const connection = await client.getConnection();
-    return sendOver(connection, mysqlQuery(connection), batch, (unusable) =>
-      unusable ? connection.destroy() : connection.release()
-    );
-  };
-}
-
-function mysqlQuery(connection: MySQLConnection) {
-  return async ({ sql, params }: SendQuery): Promise<SendResult> => {
-    const [answered] = await connection.query({
-      sql,
-      // mysql2 writes a plain `Uint8Array` as an object, and needs `Buffer`
-      // itself wherever it runs.
-      values: params.map((param) =>
-        param instanceof Uint8Array ? Buffer.from(param) : param
-      ),
-      typeCast: mysqlTextCast,
-    });
-    return Array.isArray(answered)
-      ? { rows: answered }
-      : {
-          rows: [],
-          rowCount: (answered as { affectedRows: number }).affectedRows,
-        };
-  };
+  return over(
+    async () => {
+      if (!("getConnection" in client)) return [client];
+      const connection = await client.getConnection();
+      return [
+        connection,
+        (unusable) => (unusable ? connection.destroy() : connection.release()),
+      ];
+    },
+    (connection) =>
+      async ({ sql, params }) => {
+        const [answered] = await connection.query({
+          sql,
+          // mysql2 writes a plain `Uint8Array` as an object, and needs `Buffer`
+          // itself wherever it runs.
+          values: params.map((param) =>
+            param instanceof Uint8Array ? Buffer.from(param) : param
+          ),
+          typeCast: mysqlTextCast,
+        });
+        return Array.isArray(answered)
+          ? { rows: answered }
+          : {
+              rows: [],
+              rowCount: (answered as { affectedRows: number }).affectedRows,
+            };
+      }
+  );
 }

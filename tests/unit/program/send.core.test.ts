@@ -298,26 +298,104 @@ describe("a client that is its own connection", () => {
 
   test("snapshots its batch before dispatch so mutating it cannot run statements outside a transaction", async () => {
     const seen: string[] = [];
-    const pg = pgSend({
+    let connects = 0;
+    let releases = 0;
+    const pgConn = {
       getTypeParser: () => (text: string) => text,
       query: async (q: string | { text: string }) => {
         seen.push(typeof q === "string" ? q : q.text);
         return { rows: [], rowCount: 0 };
       },
-    });
-    const mysql = mysqlSend({
+      on: () => undefined,
+      off: () => undefined,
+      release: () => {
+        releases++;
+      },
+    };
+    const mysqlConn = {
       query: async (q: string | { sql: string }) => {
         seen.push(typeof q === "string" ? q : q.sql);
         return [[]] as [unknown];
       },
+      release: () => {
+        releases++;
+      },
+      destroy: () => {
+        releases++;
+      },
+    };
+    const pgPool = pgSend({
+      connect: async () => {
+        connects++;
+        return pgConn;
+      },
     });
-    for (const send of [pg, mysql]) {
+    const mysqlPool = mysqlSend({
+      getConnection: async () => {
+        connects++;
+        return mysqlConn;
+      },
+    });
+    const pglite = pgSend({
+      query: async (sql: string) => {
+        seen.push(sql);
+        return { rows: [], affectedRows: 0 };
+      },
+      transaction: async (body) =>
+        body({
+          query: async (sql: string) => {
+            seen.push(sql);
+            return { rows: [], affectedRows: 0 };
+          },
+        }),
+    });
+    for (const send of [
+      pgSend(pgConn),
+      mysqlSend(mysqlConn),
+      pgPool,
+      mysqlPool,
+      pglite,
+    ]) {
       const batch: SendQuery[] = [read];
       const pending = send(batch);
       batch.push(write);
       await pending;
     }
-    expect(seen).toEqual(["SELECT 1", "SELECT 1"]);
+    expect(seen).toEqual([
+      "SELECT 1",
+      "SELECT 1",
+      "SELECT 1",
+      "SELECT 1",
+      "SELECT 1",
+    ]);
+    expect(releases).toBe(connects);
+
+    // Multi-statement sqlite snapshot happens before `BEGIN IMMEDIATE` runs.
+    const sqls: string[] = [];
+    const batch: SendQuery[] = [read, read];
+    const spied = new Database(":memory:", {
+      verbose: (sql) => {
+        const text = String(sql);
+        sqls.push(text);
+        if (text === "BEGIN IMMEDIATE") batch.push(read);
+      },
+    });
+    await sqliteSend(spied)(batch);
+    spied.close();
+    expect(sqls).toEqual(["BEGIN IMMEDIATE", "SELECT 1", "SELECT 1", "COMMIT"]);
+
+    // Throwing batch getter rejects before acquiring any pool connection.
+    const bad: SendQuery[] = [read];
+    Object.defineProperty(bad, 0, {
+      get() {
+        throw new Error("bad batch");
+      },
+    });
+    const before = connects;
+    await expect(pgPool(bad)).rejects.toThrow("bad batch");
+    await expect(mysqlPool(bad)).rejects.toThrow("bad batch");
+    expect(connects).toBe(before);
+    expect(releases).toBe(connects);
   });
 });
 

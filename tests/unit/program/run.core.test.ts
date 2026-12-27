@@ -1438,6 +1438,52 @@ describe("plans of one group", () => {
     });
     expect(Object.keys(subErr)).not.toContain("message");
     expect(send).not.toHaveBeenCalled();
+
+    // Inner tuple reads own indices, ignoring custom iterators and inherited entries.
+    const byXPlan = plan(byX);
+    const iterEntry = [byXPlan, { x: 1 }] as const;
+    Object.defineProperty(iterEntry, Symbol.iterator, {
+      *value() {
+        yield byXPlan;
+        yield { x: 2 };
+      },
+    });
+    const { send: record, batches } = recorder([{ n: 1 }]);
+    await runMany(record, [iterEntry]);
+    expect(batches[0]![0]!.params).toEqual([1]);
+
+    const inherited = Object.setPrototypeOf([], [byXPlan, { x: 3 }]);
+    const inheritedErr = await refusalOf(runMany(send, [inherited]));
+    expect(inheritedErr).toMatchObject({
+      code: "UNSUPPORTED_VERSION",
+      step: 0,
+      meta: { plan: 0 },
+    });
+    const nonArrayErr = await refusalOf(
+      runMany(send, [{ 0: byXPlan } as never])
+    );
+    expect(nonArrayErr).toMatchObject({
+      code: "UNSUPPORTED_VERSION",
+      step: 0,
+      meta: { plan: 0 },
+    });
+
+    // An outer entry getter throwing `ProgramError` keeps its plan attribution.
+    const entries: unknown[] = [[plan({})], undefined];
+    Object.defineProperty(entries, 1, {
+      enumerable: true,
+      get() {
+        throw new ProgramError("INVALID_INPUT", "outer");
+      },
+    });
+    const outerErr = await refusalOf(runMany(send, entries as never));
+    expect(outerErr).toMatchObject({
+      code: "INVALID_INPUT",
+      message: "Plan 1: outer",
+      step: 1,
+      meta: { plan: 1 },
+    });
+    expect(send).not.toHaveBeenCalled();
   });
 });
 

@@ -165,22 +165,24 @@ export async function runMany(
   send: Send,
   entries: readonly AnyPlanEntry[]
 ): Promise<unknown[]> {
-  const calls: ReturnType<typeof encode>[] = [];
-  mapOwn(entries, (entry, index) =>
+  let dialect: WireDialect | undefined;
+  const calls = Array.from({ length: entries.length }, (_, index) =>
     ofPlan(index, () => {
-      const [plan, inputs, server] =
-        (entry as readonly [Plan, Given?, Given?] | undefined) ?? [];
-      const call = encode(plan!, inputs, server);
-      calls.push(call);
+      const entry = own(entries, index);
+      const [plan, inputs, server] = Array.isArray(entry)
+        ? [own(entry, 0), own(entry, 1), own(entry, 2)]
+        : [];
+      const call = encode(plan as Plan, inputs as Given, server as Given);
       if (
-        plan!.guards?.length ||
+        (plan as Plan).guards?.length ||
         call.batch.length !== 1 ||
-        call.dialect !== calls[0]!.dialect
+        call.dialect !== (dialect ??= call.dialect)
       )
         throw new ProgramError(
           "UNSUPPORTED_OPERATION",
           "A group expects one statement of one dialect and no guard."
         );
+      return call;
     })
   );
   if (!calls.length) return [];
@@ -336,31 +338,30 @@ function prepare(plan: Plan): Prepared {
 
 const MARKS = /\W/;
 
-/** What `"string[]|null?"` says: a type, then its marks. */
-const expandTag = (tag: string) => ({
-  type: tag.split(MARKS, 1)[0] as InputKind,
-  list: tag.includes("[]"),
-  nullable: tag.includes("|"),
-  optional: tag.endsWith("?"),
-});
-
-/** `facts` of a column, its domain as the codecs take it. */
-const expandDomain = <T extends PlanDomain>({ decimal, id, ...facts }: T) => ({
-  ...facts,
-  decimal: decimal && { precision: decimal[0], scale: decimal[1] },
-  id: id && {
-    domain: { format: id[0], prefix: id[2], length: id[3] },
-    representation: id[1],
-  },
-});
+/** A compact tag `"string[]|null?"` or domain object, expanded for codecs. */
+function expandScalar(given: string | PlanDomain) {
+  if (typeof given === "string")
+    return {
+      type: given.split(MARKS, 1)[0] as InputKind,
+      list: given.includes("[]"),
+      nullable: given.includes("|"),
+      optional: given.endsWith("?"),
+    };
+  const { decimal, id, ...facts } = given;
+  return {
+    ...facts,
+    decimal: decimal && { precision: decimal[0], scale: decimal[1] },
+    id: id && {
+      domain: { format: id[0], prefix: id[2], length: id[3] },
+      representation: id[1],
+    },
+  };
+}
 
 /** `slot`, its name parted by `dot` where it is a path of what the server gives. */
 function expandSlot(slot: InputSlot | BoundSlot, dot?: string): Slot {
-  const expanded =
-    "name" in slot
-      ? expandDomain(slot)
-      : { name: slot[0], ...expandTag(slot[1]) };
-  return { path: expanded.name.split(dot!), ...expanded };
+  const [name, given] = "name" in slot ? [slot.name, slot] : slot;
+  return { path: name.split(dot!), name, ...expandScalar(given) } as Slot;
 }
 
 /**
@@ -378,9 +379,8 @@ function prepareReader(
       Object.entries(members).map(([name, member]) => [name, expand(member)])
     );
   const expand = (shape: PlanShape): object => {
-    if (typeof shape === "string")
-      return { kind: "scalar", ...expandTag(shape) };
-    if ("type" in shape) return { kind: "scalar", ...expandDomain(shape) };
+    if (typeof shape === "string" || "type" in shape)
+      return { kind: "scalar", ...expandScalar(shape) };
     if ("fields" in shape)
       return { ...shape, kind: "object", fields: each(shape.fields) };
     if ("arms" in shape)
@@ -452,7 +452,7 @@ function prepareBind(
     const constant = revive(bind.v);
     return () => constant;
   }
-  const said: WireScalarSpec | undefined = bind.spec && expandDomain(bind.spec);
+  const said = bind.spec && (expandScalar(bind.spec) as WireScalarSpec);
   if ("g" in bind) {
     const { g, prefix, length } = bind;
     // An identifier's own kind is no scalar's, and it is sent as its text.
@@ -552,24 +552,22 @@ function scopesAllowed(
   return { unrestricted: false, allowed: [...new Set(allowed.flat())] };
 }
 
-/** What stands for `slot` where a call leaves it out. */
-function omitted({ name, type, optional, default: held }: Slot): unknown {
-  if (optional) return undefined;
-  if (held === undefined) refuseInput(name, "is required");
-  const value = revive(held);
-  // A document is kept as its text, a null one included, and each call reads its own.
-  return type === "json" ? JSON.parse(value as string) : value;
-}
-
 /** What `slot` holds of what a call `gives`, or of its default. */
 export function admitSlot(
   slot: Slot,
   gives: unknown,
   dialect: WireDialect
 ): unknown {
-  const { name } = slot;
-  const value = gives === undefined ? omitted(slot) : gives;
-  if (value === undefined || (value === null && slot.nullable)) return value;
+  const { name, type, optional, default: held } = slot;
+  let value = gives;
+  if (value === undefined) {
+    if (optional) return undefined;
+    if (held === undefined) refuseInput(name, "is required");
+    // A document is kept as its text, a null one included, and each call reads its own.
+    value = revive(held);
+    if (type === "json") value = JSON.parse(value as string);
+  }
+  if (value === null && slot.nullable) return value;
   if (value === null || !slot.list) return admit(slot, value, dialect, name);
   if (!Array.isArray(value)) refuseInput(name, "expects an array");
   return mapOwn(value, (member, index) =>
@@ -816,7 +814,7 @@ function unreadable(error: unknown, step: number): unknown {
     code: ProgramErrorCode,
     message: string,
     meta?: ProgramErrorMeta
-  ) => new ProgramError(code, message, { step, meta });
+  ) => new ProgramError(code, message, { step, ...(meta && { meta }) });
   // Each spreads as its facts: what an `Error` has of its own is not enumerable.
   if (error instanceof InvalidScalarResult)
     return refusal(
@@ -832,9 +830,11 @@ function unreadable(error: unknown, step: number): unknown {
     );
   if (error instanceof InvalidRelationResult) {
     const { message, cyclic: relation } = error;
-    return relation
-      ? refusal("UNSUPPORTED_OPERATION", message, { relation })
-      : refusal("INVALID_RESULT", message);
+    return refusal(
+      relation ? "UNSUPPORTED_OPERATION" : "INVALID_RESULT",
+      message,
+      relation ? { relation } : undefined
+    );
   }
   return error;
 }
