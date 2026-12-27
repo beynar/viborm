@@ -414,14 +414,13 @@ client's extensions already use there, such as `actor`.
 
 An extension that runs your code around a call has nothing to put in a plan.
 `define` refuses a client that has one instead of leaving it out: `cache()`,
-`on()`, `instrumentation()`, and an extension with computed `fields()`. Define
-the program on the client before you add them.
+`on()`, `guards()`, `slowQueries()`, `instrumentation()`, and an extension with
+computed `fields()`. Define the program on the client before you add them.
 
 An extension of your own is compiled when it is made of `rule()`, `defaults()`
 or a `call(…, { static: true })`, which reads only the model, the operation and
 closed arguments (not caller inputs or server-bound values), and does not mutate
-arguments. One that does is refused by `define`. The planned `guards()` extension is built on the same
-pieces, so it will compose with programs in the same way.
+arguments. One that does is refused by `define`.
 
 ## Checking stored plans
 
