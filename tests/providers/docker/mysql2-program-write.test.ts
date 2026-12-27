@@ -57,18 +57,18 @@ describe.skipIf(!TEST_CONNECTION_STRING)("mysql2", () => {
       });
       const said = define(
         db,
-        { code: "string", word: "string" },
-        ({ code, word }, step) => {
+        { input: { code: "string", word: "string" } },
+        ({ db, input, step }) => {
           const { region, slug, whole, big } = step(
-            db.fact.findUniqueOrThrow({ where: { code } })
+            db.fact.findUniqueOrThrow({ where: { code: input.code } })
           );
           return db.fact.update({
             where: { region_slug: { region, slug } },
-            data: { word, whole: { increment: whole }, big },
+            data: { word: input.word, whole: { increment: whole }, big },
           });
         }
       );
-      const plan = JSON.parse(JSON.stringify(said.compile()));
+      const plan = JSON.parse(JSON.stringify(said.plan));
       const inputs = { code: "c-2", word: "said" };
       expect(await said(inputs)).toMatchObject({ region: "EU", whole: -14 });
       expect(await run(mysqlSend(pool), plan, inputs)).toMatchObject({
@@ -114,7 +114,7 @@ describe.skipIf(!TEST_CONNECTION_STRING)("mysql2", () => {
       await seedWrites(db);
       const before = await db.account.findMany({ orderBy: { id: "asc" } });
 
-      const spend = spendProgram(db).compile();
+      const spend = spendProgram(db).plan;
       const inputs = { policy: 1, from: "a", to: "b" };
       // The first statement has debited before the later guards fail.
       const refusals = [
@@ -129,18 +129,22 @@ describe.skipIf(!TEST_CONNECTION_STRING)("mysql2", () => {
 
       // A key that reads as the text of a failing guard, already taken.
       const taken = "__viborm_assert__0";
-      const open = define(db, { email: "string" }, ({ email }, step) => {
-        step(db.account.update({ where: { id: "a" }, data: { balance: 1 } }));
-        return db.account.create({
-          data: { id: "c", ownerId: "cy", email, balance: 0 },
-        });
-      });
+      const open = define(
+        db,
+        { input: { email: "string" } },
+        ({ db, input, step }) => {
+          step(db.account.update({ where: { id: "a" }, data: { balance: 1 } }));
+          return db.account.create({
+            data: { id: "c", ownerId: "cy", email: input.email, balance: 0 },
+          });
+        }
+      );
       await db.account.update({ where: { id: "b" }, data: { email: taken } });
       await expect(open({ email: taken })).rejects.toBeInstanceOf(
         UniqueConstraintError
       );
       await expect(
-        run(send, open.compile(), { email: taken })
+        run(send, open.plan, { email: taken })
       ).rejects.toMatchObject({ code: "ER_DUP_ENTRY" });
 
       const after = await db.account.findMany({ orderBy: { id: "asc" } });

@@ -9,8 +9,8 @@ import {
   NotFoundError,
   ValidationError,
 } from "@errors";
-import { type CompiledPlan, isProgramError } from "@src/program";
-import { run, type Send } from "@src/program/run-entry";
+import type { CompiledPlan } from "@src/program";
+import { isProgramError, run, type Send } from "@src/program/run-entry";
 import { portable } from "@tests/fixtures/program-read/portable.mjs";
 import { refusalOf } from "./refusal.mjs";
 

@@ -134,8 +134,8 @@ const refusal = (
   client: unknown = odds
 ): string => {
   try {
-    define(client as typeof odds, shape, (inputs, step) =>
-      build(inputs, step, client as Anything)
+    define(client as typeof odds, { input: shape }, ({ input, step }) =>
+      build(input, step, client as Anything)
     );
   } catch (error) {
     return `${(error as Error).name}: ${(error as Error).message}`;
@@ -166,10 +166,10 @@ describe("a plan", () => {
 
   test("a value known when it is defined is written where it is read", () => {
     const passed = (client: typeof db) =>
-      define(client, { text: "string" }, ({ text: id }, step) => {
+      define(client, { input: { text: "string" } }, ({ input, step }) => {
         const made = step(
           client.account.create({
-            data: { id, ownerId: "o", email: "e", balance: 1 },
+            data: { id: input.text, ownerId: "o", email: "e", balance: 1 },
           })
         );
         const sent = step(
@@ -178,7 +178,7 @@ describe("a plan", () => {
           })
         );
         step(client.ticket.create({ data: { label: "t", from: sent.id } }));
-      }).compile();
+      }).plan;
     for (const plan of Object.values(
       of((driver) => passed(programWriteClient(driver)))
     )) {
@@ -189,17 +189,17 @@ describe("a plan", () => {
   });
 
   test("places of references are opened and closed once, around every step", () => {
-    const of = written(transferProgram(writing.pg).compile());
+    const of = written(transferProgram(writing.pg).plan);
     expect(of.filter((each) => each.startsWith("CREATE TEMP"))).toHaveLength(1);
     expect(of[0]).toContain("CREATE TEMP TABLE IF NOT EXISTS");
     expect(of.at(-1)).toContain('DELETE FROM "__viborm_batch_refs"');
-    const named = written(transferProgram(writing.mysql).compile()).join("\n");
+    const named = written(transferProgram(writing.mysql).plan).join("\n");
     expect(named).toContain("SET @__viborm_ref_0 := ");
     expect(named).not.toContain("__viborm_batch_refs");
   });
 
   test("a guard is numbered where its statement is, and names its operation", () => {
-    const { guards, statements } = transferProgram(writing.pg).compile();
+    const { guards, statements } = transferProgram(writing.pg).plan;
     expect(guards).toMatchObject([
       { model: "account", operation: "update", kind: "notFound" },
       { model: "account", operation: "update", kind: "notFound" },
@@ -215,10 +215,10 @@ describe("the row a program goes on from", () => {
   /** What finds a fact by none of its keys, on the client's database. */
   const first = (client: typeof db) =>
     written(
-      define(client, { word: "string" }, ({ word }, step) => {
+      define(client, { input: { word: "string" } }, ({ input, step }) => {
         const { slug } = step(
           client.fact.findFirstOrThrow({
-            where: { word },
+            where: { word: input.word },
             orderBy: { whole: "desc" },
             cursor: { code: "c-1" },
             skip: 2,
@@ -226,7 +226,7 @@ describe("the row a program goes on from", () => {
           })
         );
         step(client.fact.deleteMany({ where: { word: slug } }));
-      }).compile()
+      }).plan
     ).filter((each) => each.includes("OFFSET"));
 
   test("is locked where PostgreSQL chooses it, all its key at once", () => {
@@ -252,7 +252,7 @@ describe("the row a program goes on from", () => {
   ] as const)("is locked only where a step writes its table, on %s", (name) => {
     const client = oddly[name];
     const from = (work: (step: Anything & any) => void) =>
-      lockedIn(define(client, {}, (_, step) => work(step)).compile());
+      lockedIn(define(client, ({ step }) => work(step)).plan);
     const unique = (step: Anything & any) =>
       step(client.owner.findUniqueOrThrow({ where: { email: "e" } }));
     const chosen = (step: Anything & any) =>
@@ -302,10 +302,10 @@ describe("the row a program goes on from", () => {
       driver: drivers().pg,
     });
     const statements = written(
-      define(client, {}, (_, step) => {
+      define(client, ({ step }) => {
         const { title } = step(client.titles.findFirstOrThrow());
         step(client.post.create({ data: { id: 1, title } }));
-      }).compile()
+      }).plan
     );
     expect(statements.join()).not.toContain("FOR UPDATE");
   });
@@ -313,11 +313,11 @@ describe("the row a program goes on from", () => {
 
 test("a row created that nobody reads is one statement", () => {
   const three = (client: typeof db) =>
-    define(client, { x: "string" }, ({ x }, step) => {
-      step(client.note.create({ data: { text: x } }));
-      step(client.note.create({ data: { text: x } }));
+    define(client, { input: { x: "string" } }, ({ input, step }) => {
+      step(client.note.create({ data: { text: input.x } }));
+      step(client.note.create({ data: { text: input.x } }));
       step(client.note.create({ data: { text: "z" } }));
-    }).compile();
+    }).plan;
   for (const client of [writing.pg, writing.mysql, writing.d1, db]) {
     const statements = written(three(client));
     expect(statements).toHaveLength(3);
@@ -351,7 +351,7 @@ test("thousands of related rows are written in one unit", async () => {
   });
   const left = (label: string) => sqlite.thing.count({ where: { label } });
 
-  await define(sqlite, {}, () => sqlite.owner.update(asked("program")))();
+  await define(sqlite, () => sqlite.owner.update(asked("program")))();
   expect(await left("program")).toBe(COUNT);
 
   // A D1 binding over the same database: a transaction there is one batch.
@@ -410,8 +410,8 @@ test("a client's upsert named by a Date writes one statement either way", async 
 });
 
 test("each call generates its own identifiers and instants", async () => {
-  const made = define(db, { label: "string" }, ({ label }) =>
-    db.ticket.create({ data: { label } })
+  const made = define(db, { input: { label: "string" } }, ({ db, input }) =>
+    db.ticket.create({ data: { label: input.label } })
   );
   const first = await made({ label: "a" });
   await new Promise((resolve) => setTimeout(resolve, 5));
@@ -421,8 +421,8 @@ test("each call generates its own identifiers and instants", async () => {
   expect(second.openedAt.getTime()).toBeGreaterThan(first.openedAt.getTime());
   expect(second.touchedAt.getTime()).toBeGreaterThan(first.touchedAt.getTime());
   const { id } = first;
-  const touched = define(db, { id: "string" }, (where) =>
-    db.ticket.update({ where, data: { label: "b" } })
+  const touched = define(db, { input: { id: "string" } }, ({ db, input }) =>
+    db.ticket.update({ where: input, data: { label: "b" } })
   );
   const after = await touched({ id });
   expect(after.openedAt).toEqual(first.openedAt);
@@ -431,8 +431,10 @@ test("each call generates its own identifiers and instants", async () => {
 
 test("rows written at once each generate their own", async () => {
   await db.ticket.deleteMany();
-  const made = define(db, { label: "string" }, ({ label }) =>
-    db.ticket.createMany({ data: [{ label }, { label }, { label: "z" }] })
+  const made = define(db, { input: { label: "string" } }, ({ db, input }) =>
+    db.ticket.createMany({
+      data: [{ label: input.label }, { label: input.label }, { label: "z" }],
+    })
   );
   expect(await made({ label: "a" })).toEqual({ count: 3 });
   const rows = await db.ticket.findMany();
@@ -446,8 +448,8 @@ test("a day and an hour are generated as their columns hold them", async () => {
     driver: new SQLite3Driver({ client: new Database(":memory:") }),
   });
   await syncLiveSchema(dated);
-  const made = define(dated, { id: "int" }, ({ id }) =>
-    dated.days.create({ data: { id } })
+  const made = define(dated, { input: { id: "int" } }, ({ input }) =>
+    dated.days.create({ data: { id: input.id } })
   );
   const direct = await dated.days.create({ data: { id: 1 } });
   const { day, hour, seen } = await made({ id: 2 });
@@ -460,14 +462,14 @@ test("a day and an hour are generated as their columns hold them", async () => {
 });
 
 test("a zero that divides, or that MySQL would generate a key for, is refused by the call", async () => {
-  const divided = define(db, { by: "int" }, ({ by }) =>
-    db.account.updateMany({ data: { balance: { divide: by } } })
+  const divided = define(db, { input: { by: "int" } }, ({ db, input }) =>
+    db.account.updateMany({ data: { balance: { divide: input.by } } })
   );
   const refused = divided({ by: 0 });
   await expect(refused).rejects.toThrow(ValidationError);
   await expect(refused).rejects.toMatchObject({ issues: [{ path: "by" }] });
-  const numbered = define(db, { id: "int" }, ({ id }) =>
-    db.note.create({ data: { id, text: "n" } })
+  const numbered = define(db, { input: { id: "int" } }, ({ db, input }) =>
+    db.note.create({ data: { id: input.id, text: "n" } })
   );
   await expect(numbered({ id: 0 })).rejects.toThrow(ValidationError);
 });
@@ -603,7 +605,7 @@ describe("a handle", () => {
     });
     await syncLiveSchema(client);
     await client.odd.create({ data: { id: 1, then: "next", toJSON: "data" } });
-    const copied = define(client, (step) => {
+    const copied = define(client, ({ step }) => {
       const row = step(client.odd.findUniqueOrThrow({ where: { id: 1 } }));
       return step(
         client.odd.create({
@@ -614,7 +616,7 @@ describe("a handle", () => {
     const copy = { id: 2, then: "data", toJSON: "next" };
     expect(await copied()).toEqual(copy);
     await client.odd.delete({ where: { id: 2 } });
-    const plan = JSON.parse(JSON.stringify(copied.compile()));
+    const plan = JSON.parse(JSON.stringify(copied.plan));
     expect(await run(sqliteSend(other), plan)).toEqual(copy);
   });
   test("passes on nothing its model inherits", () => {
@@ -657,12 +659,20 @@ describe("a handle", () => {
 });
 
 test("a required row alone, answered with nothing, is there or stops the program", async () => {
-  const there = define(db, { id: "string" }, (where, step) => {
-    step(db.account.findUniqueOrThrow({ where }));
-  });
-  const first = define(db, { id: "string" }, (where, step) => {
-    step(db.account.findFirstOrThrow({ where }));
-  });
+  const there = define(
+    db,
+    { input: { id: "string" } },
+    ({ db, input, step }) => {
+      step(db.account.findUniqueOrThrow({ where: input }));
+    }
+  );
+  const first = define(
+    db,
+    { input: { id: "string" } },
+    ({ db, input, step }) => {
+      step(db.account.findFirstOrThrow({ where: input }));
+    }
+  );
   await db.account.deleteMany();
   await db.account.create({
     data: { id: "a", ownerId: "o", email: "a@x", balance: 1 },
@@ -920,7 +930,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "an enum value its column does not have",
-      { x: ["low", "top"] },
+      { x: { type: "enum", values: ["low", "top"] } },
       ({ x }, _, c) => c.odd.create({ data: { id: "a", level: x } }),
       "declares 'top', which its enum does not have",
     ],
@@ -1155,7 +1165,7 @@ describe("refused when the program is defined", () => {
     ).toMatch("it must read the database before writing");
   });
   test("dividing by a step reference does not pollute input slots", () => {
-    const plan = define(db, {}, (_, step) => {
+    const plan = define(db, ({ db, step }) => {
       const row = step(db.account.findUniqueOrThrow({ where: { id: "a" } }));
       step(
         db.account.update({
@@ -1163,7 +1173,7 @@ describe("refused when the program is defined", () => {
           data: { balance: { divide: row.balance } },
         })
       );
-    }).compile();
+    }).plan;
     expect(plan.inputs).toEqual([]);
     expect(Object.keys(plan.inputs)).toEqual([]);
   });

@@ -134,44 +134,48 @@ describe.each([
   test.each([
     [
       "one table",
-      define(db, id, (where) => db.user.findUnique({ where })),
+      define(db, { input: id }, ({ db, input }) =>
+        db.user.findUnique({ where: input })
+      ),
       ["users"],
       [],
     ],
     [
       "a relation",
-      define(db, id, (where) =>
-        db.user.findUnique({ where, include: { posts: true } })
+      define(db, { input: id }, ({ db, input }) =>
+        db.user.findUnique({ where: input, include: { posts: true } })
       ),
       ["posts", "users"],
       [],
     ],
     [
       "a relation filtered by",
-      define(db, { nick: "string" }, (user) =>
-        db.post.findMany({ where: { user } })
+      define(db, { input: { nick: "string" } }, ({ db, input }) =>
+        db.post.findMany({ where: { user: input } })
       ),
       ["posts", "users"],
       [],
     ],
     [
       "a junction",
-      define(db, { name: "string" }, (some) =>
-        db.user.findMany({ where: { teams: { some } } })
+      define(db, { input: { name: "string" } }, ({ db, input }) =>
+        db.user.findMany({ where: { teams: { some: input } } })
       ),
       ["team_user", "teams", "users"],
       [],
     ],
     [
       "a view",
-      define(db, id, (where) => db.staff.findMany({ where })),
+      define(db, { input: id }, ({ db, input }) =>
+        db.staff.findMany({ where: input })
+      ),
       ["staff"],
       [],
     ],
     [
       "a table a rule asks",
-      define(governed, { title: "string" }, (where) =>
-        governed.post.findMany({ where })
+      define(governed, { input: { title: "string" } }, ({ input }) =>
+        governed.post.findMany({ where: input })
       ),
       ["posts", "teams"],
       [],
@@ -179,44 +183,50 @@ describe.each([
     // What reads the row a step need not answer is no statement of it.
     [
       "an unread create",
-      define(db, id, ({ id }, step) => {
-        step(db.team.create({ data: { id, name: "a" } }));
+      define(db, { input: id }, ({ db, input, step }) => {
+        step(db.team.create({ data: { id: input.id, name: "a" } }));
       }),
       [],
       ["teams"],
     ],
     [
       "an update",
-      define(db, id, (where) => db.user.update({ where, data: { nick: "a" } })),
+      define(db, { input: id }, ({ db, input }) =>
+        db.user.update({ where: input, data: { nick: "a" } })
+      ),
       ["users"],
       ["users"],
     ],
     [
       "an update of nothing",
-      define(db, id, ({ id }, step) => {
-        step(db.user.update({ where: { id }, data: {} }));
+      define(db, { input: id }, ({ db, input, step }) => {
+        step(db.user.update({ where: { id: input.id }, data: {} }));
       }),
       ["users"],
       [],
     ],
     [
       "a delete",
-      define(db, id, (where) => db.team.delete({ where })),
+      define(db, { input: id }, ({ db, input }) =>
+        db.team.delete({ where: input })
+      ),
       ["teams"],
       ["teams"],
     ],
     [
       "a delete that hides",
-      define(soft, id, (where) => soft.user.delete({ where })),
+      define(soft, { input: id }, ({ input }) =>
+        soft.user.delete({ where: input })
+      ),
       ["posts", "users"],
       ["users"],
     ],
     [
       "an upsert",
-      define(db, id, ({ id }) =>
+      define(db, { input: id }, ({ db, input }) =>
         db.team.upsert({
-          where: { id },
-          create: { id, name: "a" },
+          where: { id: input.id },
+          create: { id: input.id, name: "a" },
           update: { name: "b" },
         })
       ),
@@ -225,10 +235,14 @@ describe.each([
     ],
     [
       "a nested create",
-      define(db, id, ({ id }, step) => {
+      define(db, { input: id }, ({ db, input, step }) => {
         step(
           db.user.create({
-            data: { ...person, id, posts: { create: [{ title: "t" }] } },
+            data: {
+              ...person,
+              id: input.id,
+              posts: { create: [{ title: "t" }] },
+            },
           })
         );
       }),
@@ -237,10 +251,10 @@ describe.each([
     ],
     [
       "a connect",
-      define(db, id, ({ id }, step) => {
+      define(db, { input: id }, ({ db, input, step }) => {
         step(
           db.user.update({
-            where: { id },
+            where: { id: input.id },
             data: { teams: { connect: { id: "t" } } },
           })
         );
@@ -250,10 +264,10 @@ describe.each([
     ],
     [
       "a disconnect",
-      define(db, id, ({ id }, step) => {
+      define(db, { input: id }, ({ db, input, step }) => {
         step(
           db.user.update({
-            where: { id },
+            where: { id: input.id },
             data: { teams: { disconnect: { id: "t" } } },
           })
         );
@@ -263,9 +277,9 @@ describe.each([
     ],
     [
       "several steps",
-      define(db, id, ({ id }, step) => {
+      define(db, { input: id }, ({ db, input, step }) => {
         const { nick } = step(
-          db.user.update({ where: { id }, data: { nick: "a" } })
+          db.user.update({ where: { id: input.id }, data: { nick: "a" } })
         );
         step(db.post.deleteMany({ where: { title: nick } }));
         step(db.team.create({ data: { id: "t", name: nick } }));
@@ -274,7 +288,7 @@ describe.each([
       ["posts", "teams", "users"],
     ],
   ])("%s", (_, program, read, write) => {
-    expect(program.compile().tables).toEqual({ read, write });
+    expect(program.plan.tables).toEqual({ read, write });
   });
 });
 
@@ -283,25 +297,37 @@ test("what reads back a row that nobody asks for is no table read", () => {
   const driver = new MySQL2Driver({ databaseUrl: "mysql://127.0.0.1:1/none" });
   const db = worldOf({}, driver);
   const team = { create: { id: "t", name: "a" } };
-  const { tables } = define(db, { id: "string" }, ({ id }, step) => {
-    step(db.user.create({ data: { ...person, id, teams: team } }));
-  }).compile();
+  const { tables } = define(
+    db,
+    { input: { id: "string" } },
+    ({ db, input, step }) => {
+      step(db.user.create({ data: { ...person, id: input.id, teams: team } }));
+    }
+  ).plan;
   expect(tables).toEqual({ read: [], write: ["team_user", "teams", "users"] });
 });
 
 /** Programs of one table, of a relation, of a view, and of another model. */
 const people = (db: World) =>
-  define(db, { nick: "string" }, (where) => db.user.findMany({ where }));
+  define(db, { input: { nick: "string" } }, ({ db, input }) =>
+    db.user.findMany({ where: input })
+  );
 const posts = (db: World) =>
-  define(db, { title: "string" }, (where) =>
-    db.post.findMany({ where, include: { user: true } })
+  define(db, { input: { title: "string" } }, ({ db, input }) =>
+    db.post.findMany({ where: input, include: { user: true } })
   );
 const staff = (db: World) =>
-  define(db, { email: "string" }, (where) => db.staff.findMany({ where }));
+  define(db, { input: { email: "string" } }, ({ db, input }) =>
+    db.staff.findMany({ where: input })
+  );
 const notes = (db: World) =>
-  define(db, { body: "string" }, (where) => db.note.findMany({ where }));
+  define(db, { input: { body: "string" } }, ({ db, input }) =>
+    db.note.findMany({ where: input })
+  );
 const seats = (db: World) =>
-  define(db, { row: "int" }, (where) => db.seat.findMany({ where }));
+  define(db, { input: { row: "int" } }, ({ db, input }) =>
+    db.seat.findMany({ where: input })
+  );
 const catalog = { people, posts, staff, notes, seats };
 type Name = keyof typeof catalog;
 const NAMES = Object.keys(catalog) as Name[];
@@ -629,12 +655,12 @@ describe("what a fingerprint takes in", () => {
     };
     const plansOver = (db: ReturnType<typeof client>) =>
       [
-        define(db, {}, () => db.whole.findMany({ include: { user: true } })),
-        define(db, {}, () => db.untied.findMany()),
-        define(db, {}, () => db.unkeyed.findMany()),
-        define(db, {}, () => db.perUser.findMany()),
-        define(db, {}, () => db.perRole.findMany()),
-      ].map((program) => program.compile());
+        define(db, ({ db }) => db.whole.findMany({ include: { user: true } })),
+        define(db, ({ db }) => db.untied.findMany()),
+        define(db, ({ db }) => db.unkeyed.findMany()),
+        define(db, ({ db }) => db.perUser.findMany()),
+        define(db, ({ db }) => db.perRole.findMany()),
+      ].map((program) => program.plan);
     const plans = plansOver(client());
     expect(plans.map(({ tables }) => tables.read)).toEqual([
       ["users", "wholes"],
@@ -647,24 +673,24 @@ describe("what a fingerprint takes in", () => {
     expect(plansOver(client())).toEqual(plans);
   });
 
-  test("a program's own bound input is no rule of its client", () => {
+  test("a program's own server input is no rule of its client", () => {
     const db = says({ user: { create: { code: "a" } } })(worldOf());
-    const one = define(db, { nick: "bound:string" }, (where) =>
-      db.user.findMany({ where })
-    ).compile();
+    const one = define(db, { server: { nick: "string" } }, ({ db, server }) =>
+      db.user.findMany({ where: server })
+    ).plan;
     const other = define(
       db,
-      { nick: { type: "enum", values: ["a"], bound: true } },
-      (where) => db.user.findMany({ where })
-    ).compile();
+      { server: { nick: { type: "enum", values: ["a"] } } },
+      ({ db, server }) => db.user.findMany({ where: server })
+    ).plan;
     expect(other.id).not.toBe(one.id);
     expect(other.rulesHash).toBe(one.rulesHash);
   });
 
   test("a plan is made once, and frozen", () => {
     const program = people(worldOf());
-    const compiled = program.compile();
-    expect(program.compile()).toBe(compiled);
+    const compiled = program.plan;
+    expect(program.plan).toBe(compiled);
     expect(Object.isFrozen(compiled.tables.read)).toBe(true);
     const { id, schemaHash, rulesHash, tables, ...body } = compiled;
     expect(id).toBe(hashOf(body));
@@ -679,11 +705,13 @@ describe("what a fingerprint takes in", () => {
 describe("a check", () => {
   /** Of a field an edit gives another type. */
   const mailed = (db: World) =>
-    define(db, { email: "string" }, (where) => db.user.findMany({ where }));
+    define(db, { input: { email: "string" } }, ({ db, input }) =>
+      db.user.findMany({ where: input })
+    );
   const numbered: Edit = { email: () => s.int().unique() };
 
   test("with nothing before, says what compiles", () => {
-    expect(checkPrograms(worldOf(), { people }).ok).toBe(true);
+    expect(checkPrograms(worldOf(), { people }).compiles).toBe(true);
     const report = checkPrograms(worldOf(numbered), { people, mailed, notes });
     expect(report.entries.map(({ name, status }) => [name, status])).toEqual([
       ["people", "new"],
@@ -692,9 +720,11 @@ describe("a check", () => {
     ]);
     const error = expect.any(UnsupportedOperationError);
     expect(report).toMatchObject({
-      ok: false,
+      compiles: false,
       changed: [],
       broken: [{ name: "mailed", status: "broken", error }],
+      added: [{ name: "people" }, { name: "notes" }],
+      removed: [],
     });
   });
 
@@ -741,12 +771,13 @@ describe("a check", () => {
       },
     ],
   ])("says which are not what they were, by %s", (_, rules, edit, expected) => {
-    const { ok, entries, changed } = checkPrograms(
+    const { compiles, entries, changed, added, removed } = checkPrograms(
       says(rules)(worldOf(edit)),
       catalog,
       previous
     );
-    expect(ok).toBe(true);
+    expect(compiles).toBe(true);
+    expect([added, removed]).toEqual([[], []]);
     expect(
       Object.fromEntries(changed.map(({ name, reasons }) => [name, reasons]))
     ).toEqual(expected);
@@ -759,12 +790,14 @@ describe("a check", () => {
 
   test("tells a program that is new, and one that broke, from what was there", () => {
     const { people: before, notes: kept } = previous;
-    const { ok, entries } = checkPrograms(
+    const { compiles, entries, added, removed } = checkPrograms(
       says(house)(worldOf(numbered)),
       { people, mailed, notes, seats },
-      { people: before, mailed: before, notes: kept }
+      { people: before, mailed: before, notes: kept, gone: before }
     );
-    expect(ok).toBe(false);
+    expect(compiles).toBe(false);
+    expect(added.map(({ name }) => name)).toEqual(["seats"]);
+    expect(removed).toEqual(["gone"]);
     expect(
       entries.map((entry) => [
         entry.name,

@@ -42,7 +42,7 @@ test("a transfer is one batch, held or refused", async () => {
     env.DB.batch(statements)
   );
   const send = d1Send({ prepare: (sql) => env.DB.prepare(sql), batch });
-  const plan = JSON.parse(JSON.stringify(transferProgram(db).compile()));
+  const plan = JSON.parse(JSON.stringify(transferProgram(db).plan));
   await db.account.deleteMany();
   await db.account.createMany({
     data: [

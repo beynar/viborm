@@ -42,7 +42,7 @@ test("two connections write one file at once, and none is refused", async () => 
       { id: "b", ownerId: "bob", email: "b", balance: 5000 },
     ],
   });
-  const plan = JSON.stringify(transferProgram(db).compile());
+  const plan = JSON.stringify(transferProgram(db).plan);
 
   const racer = (inputs: object) => {
     const child = spawn(process.execPath, [

@@ -1027,7 +1027,7 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
     []
   ),
   "./program": surface(
-    ["ProgramError", "checkPrograms", "define", "isProgramError"],
+    ["checkPrograms", "define"],
     [
       "CompiledPlan",
       "InputObject",
@@ -1037,16 +1037,20 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
       "PlanFingerprint",
       "PlanTables",
       "Program",
-      "ProgramBound",
       "ProgramCheckEntry",
       "ProgramCheckReport",
-      "ProgramErrorCode",
-      "ProgramInput",
+      "ProgramContext",
+      "ProgramParams",
       "ProgramStep",
+      "ProgramValues",
       "ScalarInputType",
+      "ServerObject",
+      "ServerShape",
+      "ServerSpec",
+      "ServerString",
       "StepHandle",
     ],
-    ["ProgramError"]
+    []
   ),
   "./program/run": surface(
     [

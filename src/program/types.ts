@@ -88,8 +88,8 @@ export interface InputSlot {
 }
 
 /**
- * One value the server gives a call, never its caller: a declared input that is
- * `bound:`, or a member of an argument the client binds.
+ * One value the server gives a call, never its caller: one declared under
+ * `server`, or a member of an argument the client binds.
  */
 export interface BoundSlot extends InputSlot {
   /** Where it is in what the server gives, where that is not its name. */

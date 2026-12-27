@@ -29,10 +29,10 @@ import { isProgramError, type ProgramError } from "./error";
 import {
   Hole,
   type InputShape,
-  type ProgramBound,
-  type ProgramInput,
+  type ProgramParams,
   type ProgramValues,
   parseInputSpec,
+  type ServerShape,
 } from "./input";
 import { run } from "./run";
 import type { Declared } from "./statement";
@@ -47,15 +47,36 @@ import {
 import { refuse, rewrite } from "./token";
 import type { CompiledPlan, ProgramArguments } from "./types";
 
+type Nothing = Record<never, never>;
+
+/** What describes a program: its client, a place for each value, and `step`. */
+export interface ProgramContext<TDb, TInput = Nothing, TServer = Nothing> {
+  readonly db: TDb;
+  /** What its caller passes. */
+  readonly input: TInput;
+  /** What the server that runs it gives. */
+  readonly server: TServer;
+  readonly step: ProgramStep;
+}
+
 /**
  * An operation compiled once: called with its inputs, and with what the server
  * gives where it takes any, it answers what the operation answers.
  */
-export interface Program<TInput, TResult, TBound = Record<never, never>> {
+export type Program<TInput, TResult, TBound = Record<never, never>> = {
   (...given: ProgramArguments<TInput, TBound>): Promise<TResult>;
-  /** The plan as JSON data, for `run` of `viborm/program/run`. */
-  compile(): CompiledPlan<TInput, TResult, TBound>;
-}
+  /** The compiled plan as JSON data, for `run` of `viborm/program/run`. */
+  readonly plan: CompiledPlan<TInput, TResult, TBound>;
+} & ([keyof TBound] extends [never]
+  ? unknown
+  : {
+      /** Fixes the server values once; each call then passes only caller inputs. */
+      with(
+        server: TBound
+      ): (
+        ...given: ProgramArguments<TInput, Record<never, never>>
+      ) => Promise<TResult>;
+    });
 
 /** What `db.$as(actor, scopes)` would bind, which each call of a program is given. */
 type ActorOfClient<TDb> = TDb extends {
@@ -102,14 +123,37 @@ type BoundOfClient<TDb> = ActorOfClient<TDb> &
     ? BoundArguments<X["args"]>
     : Record<never, never>);
 
-/** Everything the server gives: what the client binds, and the `bound` inputs. */
-type ServerValues<TDb, TShape extends InputShape> = BoundOfClient<TDb> &
-  ProgramBound<TShape> extends infer TBound
+/** Everything the server gives: what the client binds, and what is declared. */
+type ServerValues<
+  TDb,
+  TShape extends InputShape | ServerShape,
+> = BoundOfClient<TDb> & ProgramValues<TShape> extends infer TBound
   ? { [K in keyof TBound]: TBound[K] }
   : never;
 
+type Section = "input" | "server";
+
+/** What `TParams` declares under `TKey`: nothing, where it is left out. */
+type SectionOf<
+  TParams extends ProgramParams,
+  TKey extends Section,
+> = TKey extends keyof TParams
+  ? [TParams[TKey]] extends [undefined]
+    ? Nothing
+    : NonNullable<TParams[TKey]>
+  : Nothing;
+
 /**
- * Compiles what `build` describes over `inputs`, where it takes any: the
+ * `TParams` with no key but a section's: a literal that has another is an
+ * excess property. The first branch is never taken: `TParams` is inferred from
+ * it, and a caller's own type parameter is assignable to both.
+ */
+type OnlySections<TParams> = [TParams] extends [never]
+  ? TParams
+  : Pick<TParams, keyof TParams & Section> & ProgramParams;
+
+/**
+ * Compiles what `build` describes over `params`, where it takes any: the
  * operation it returns, or the ones it hands to `step`, which run in order, all
  * of them or none. What a program cannot hold is refused here, never at a call.
  */
@@ -118,58 +162,57 @@ export function define<
   TAnswer extends ProgramAnswer,
 >(
   db: TDb,
-  build: (step: ProgramStep) => TAnswer
-): Program<
-  Record<never, never>,
-  AnswerOf<TAnswer>,
-  ServerValues<TDb, Record<never, never>>
->;
+  build: (context: ProgramContext<TDb>) => TAnswer
+): Program<Record<never, never>, AnswerOf<TAnswer>, ServerValues<TDb, Nothing>>;
 export function define<
   TDb extends { readonly $driver: AnyDriver },
-  const TShape extends InputShape,
+  const TParams extends ProgramParams,
   TAnswer extends ProgramAnswer,
 >(
   db: TDb,
-  inputs: TShape,
-  build: (args: ProgramValues<TShape>, step: ProgramStep) => TAnswer
-): Program<ProgramInput<TShape>, AnswerOf<TAnswer>, ServerValues<TDb, TShape>>;
+  params: OnlySections<TParams>,
+  build: (
+    context: ProgramContext<
+      TDb,
+      ProgramValues<SectionOf<TParams, "input">>,
+      ProgramValues<SectionOf<TParams, "server">>
+    >
+  ) => TAnswer
+): Program<
+  ProgramValues<SectionOf<TParams, "input">>,
+  AnswerOf<TAnswer>,
+  ServerValues<TDb, SectionOf<TParams, "server">>
+>;
 export function define(
   db: object,
-  ...described:
-    | [build: (step: ProgramStep) => unknown]
-    | [inputs: InputShape, build: (args: never, step: ProgramStep) => unknown]
+  ...described: [build: Build] | [params: ProgramParams, build: Build]
 ): unknown {
+  const [params, build] =
+    described.length === 1 ? [{}, described[0]] : described;
   // Its operations would run as it answered with them: it is not called.
-  if (Object.prototype.toString.call(described.at(-1)) === ASYNC)
+  if (Object.prototype.toString.call(build) === ASYNC)
     return refuse("A program builder must be synchronous, not async.");
-  const [inputs, build] =
-    described.length === 1
-      ? [{}, (_: never, step: ProgramStep) => described[0](step)]
-      : described;
-  if (!isPlainRecord(inputs))
+  if (!isPlainRecord(params))
     return refuse(
-      'A program names its inputs in a plain object: `define(db, { id: "string" }, (args) => ...)`.'
+      'A program declares its parameters in a plain object: `define(db, { input: { id: "string" } }, ({ db, input }) => ...)`.'
     );
-  for (const key of Reflect.ownKeys(inputs))
-    if (
-      typeof key === "symbol" ||
-      !Object.prototype.propertyIsEnumerable.call(inputs, key)
-    )
+  for (const key of Reflect.ownKeys(params))
+    if (!((key === "input" || key === "server") && isEnumerable(params, key)))
       refuse(
-        `Input '${String(key)}' is a symbol or not enumerable: name each input with an ordinary key.`
+        `A program declares parameters under \`input\` and \`server\`, not '${String(key)}'.`
       );
-  // In one order, whatever the one they are written in: a plan's hash holds it.
-  const declared: Declared = Object.entries(inputs)
-    .map(([name, spec]) => [name, parseInputSpec(name, spec)] as const)
-    .sort(
-      ([oneName, one], [otherName, other]) =>
-        Number(one.bound === true) - Number(other.bound === true) ||
-        (oneName < otherName ? -1 : 1)
-    );
   const owner = Symbol("program");
-  const holes = Object.fromEntries(
-    declared.map(([name], index) => [name, new Hole(index, name, owner)])
-  );
+  const taken = declaredIn("input", params.input);
+  const given = declaredIn("server", params.server);
+  const holesOf = (names: Declared, first: number) =>
+    Object.freeze(
+      Object.fromEntries(
+        names.map(([name], index) => [
+          name,
+          new Hole(first + index, name, owner),
+        ])
+      )
+    );
   const steps: Asked[] = [];
   const created: PendingOperation<unknown>[] = [];
   const added = new Set<unknown>();
@@ -198,11 +241,15 @@ export function define(
       (operation) => created.push(operation),
       () =>
         build(
-          holes as never,
-          ((operation) => {
-            const index = add(operation);
-            return stepHandle(index, steps[index]!, owner);
-          }) as ProgramStep
+          Object.freeze({
+            db,
+            input: holesOf(taken, 0),
+            server: holesOf(given, taken.length),
+            step: ((operation) => {
+              const index = add(operation);
+              return stepHandle(index, steps[index]!, owner);
+            }) as ProgramStep,
+          })
         )
     )
   );
@@ -218,27 +265,60 @@ export function define(
         `'${model(operation)}.${unit(operation).operation}' is created and left out of the program: pass it to \`step\`, or return it.`
       );
   }
-  const { body, compile } = compileProgram<unknown, unknown, unknown>(
+  const { body, compile } = compileProgram<Values, unknown, Values>(
     engine!,
-    declared,
+    [...taken, ...given],
     steps,
     answering
   );
   const asked = steps[answering ?? 0]!;
   const send = driverSend(engine!.driver, asked);
   const call = async (
-    ...given: ProgramArguments<unknown, unknown>
+    ...passed: ProgramArguments<Values, Values>
   ): Promise<unknown> => {
     try {
-      return await run(send, body, ...given);
+      return await run(send, body, ...passed);
     } catch (error) {
       throw isProgramError(error) ? asLibraryError(error, asked) : error;
     }
   };
-  return Object.assign(call, { compile });
+  // Hashed where it is first read: a program that only runs never is.
+  Object.defineProperty(call, "plan", { enumerable: true, get: compile });
+  if (!(body.bound || body.scopes || params.server)) return call;
+  return Object.assign(call, {
+    // Each is passed on as it came: `run` refuses what is no object.
+    with: (server: Values) => (input?: Values) => call(input, server),
+  });
 }
 
+type Values = Record<string, unknown>;
+type Build = (context: ProgramContext<object>) => unknown;
+
 const ASYNC = "[object AsyncFunction]";
+
+const isEnumerable = (value: object, key: PropertyKey): boolean =>
+  Object.prototype.propertyIsEnumerable.call(value, key);
+
+/**
+ * What `shape` declares under `section`, by name and in the order of the names,
+ * whatever the one they are written in: a plan's hash holds it.
+ */
+function declaredIn(section: Section, shape: unknown): Declared {
+  if (shape === undefined) return [];
+  if (!isPlainRecord(shape))
+    return refuse(
+      `A program names what it takes under '${section}' in a plain object: \`{ ${section}: { id: "string" } }\`.`
+    );
+  const bound = section === "server";
+  for (const key of Reflect.ownKeys(shape))
+    if (typeof key === "symbol" || !isEnumerable(shape, key))
+      refuse(
+        `${bound ? "Server input" : "Input"} '${String(key)}' is a symbol or not enumerable: name each with an ordinary key.`
+      );
+  return Object.entries(shape)
+    .map(([name, spec]) => [name, parseInputSpec(name, spec, bound)] as const)
+    .sort(([one], [other]) => (one < other ? -1 : 1));
+}
 
 /** The engine of `db`, and what `operation`, one of its own, asks of it. */
 function askedOf(
@@ -250,7 +330,7 @@ function askedOf(
     readTransactionOperation(operation);
   if (!owner)
     return refuse(
-      "A program describes operations of a model: `define(db, inputs, (args, step) => db.user.findMany(...))`."
+      "A program describes operations of a model: `define(db, { input }, ({ db, input }) => db.user.findMany(...))`."
     );
   const engine: QueryEngine | undefined = Reflect.get(
     db,
@@ -258,7 +338,7 @@ function askedOf(
   );
   if (!engine)
     return refuse(
-      "A program is described with the client it is defined on: `define(db, inputs, (args) => db...)`."
+      "A program is described with the client it is defined on: `define(db, ({ db }) => db...)`."
     );
   if (engine.driver instanceof TransactionBoundDriver)
     return refuse(

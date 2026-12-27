@@ -212,7 +212,7 @@ export type ExtendedClients = ReturnType<typeof extendedClients>;
 const GONE = new Date("2024-02-29T23:59:59.123Z");
 
 const SEEDS = (db: ExtendedClients["base"]) =>
-  define(db, {}, (_, step) => {
+  define(db, ({ db, step }) => {
     step(
       db.team.createMany({
         data: [
@@ -292,9 +292,9 @@ const SEEDS = (db: ExtendedClients["base"]) =>
 
 /** Every row of the tables a case may write, in one order. */
 const tablesOf = (db: ExtendedClients["base"]) => [
-  define(db, {}, () => db.project.findMany({ orderBy: { id: "asc" } })),
-  define(db, {}, () => db.task.findMany({ orderBy: { id: "asc" } })),
-  define(db, {}, () => db.notice.findMany({ orderBy: { id: "asc" } })),
+  define(db, ({ db }) => db.project.findMany({ orderBy: { id: "asc" } })),
+  define(db, ({ db }) => db.task.findMany({ orderBy: { id: "asc" } })),
+  define(db, ({ db }) => db.notice.findMany({ orderBy: { id: "asc" } })),
 ];
 
 type Actor = Parameters<ExtendedClients["governed"]["$as"]>[0];
@@ -321,7 +321,7 @@ function made<TInput, TResult, TBound>(
     name,
     inputs: inputs as Record<string, unknown>,
     server: server as Record<string, unknown>,
-    plan: program.compile() as Case["plan"],
+    plan: program.plan as Case["plan"],
     refused,
     direct,
     program: () =>
@@ -339,9 +339,9 @@ export function extensionCases(clients: ExtendedClients): Case[] {
   const cases: Case[] = [];
 
   // --- permissions: what an actor reads ---
-  const listed = define(governed, { text: "string" }, ({ text }) =>
+  const listed = define(governed, { input: { text: "string" } }, ({ input }) =>
     governed.project.findMany({
-      where: { name: { contains: text } },
+      where: { name: { contains: input.text } },
       orderBy: { id: "asc" },
       include: {
         $access: true,
@@ -385,7 +385,7 @@ export function extensionCases(clients: ExtendedClients): Case[] {
     ["a negation", "other"],
   ] as const;
   for (const [form, as] of forms) {
-    const program = define(governed, {}, () =>
+    const program = define(governed, () =>
       governed.notice.findMany({ ...(as && { as }), orderBy: { id: "asc" } })
     );
     for (const [who, actor] of Object.entries({
@@ -403,9 +403,9 @@ export function extensionCases(clients: ExtendedClients): Case[] {
       );
   }
   // --- a field its actor may not read ---
-  const selected = define(governed, { id: "string" }, (where) =>
+  const selected = define(governed, { input: { id: "string" } }, ({ input }) =>
     governed.project.findUnique({
-      where,
+      where: input,
       select: { id: true, budget: true, $access: ["full"] },
     })
   );
@@ -424,9 +424,9 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         actor === ann
       )
     );
-  const compared = define(governed, { least: "int" }, ({ least }) =>
+  const compared = define(governed, { input: { least: "int" } }, ({ input }) =>
     governed.project.aggregate({
-      where: { OR: [{ budget: { gte: least } }, { name: "alpha" }] },
+      where: { OR: [{ budget: { gte: input.least } }, { name: "alpha" }] },
       _count: true,
       _sum: { budget: true },
     })
@@ -447,9 +447,9 @@ export function extensionCases(clients: ExtendedClients): Case[] {
       )
     );
 
-  const ranked = define(governed, { least: "int" }, ({ least }) =>
+  const ranked = define(governed, { input: { least: "int" } }, ({ input }) =>
     governed.task.findMany({
-      where: { rank: { gte: least } },
+      where: { rank: { gte: input.least } },
       orderBy: [{ rank: "desc" }, { id: "asc" }],
     })
   );
@@ -466,9 +466,9 @@ export function extensionCases(clients: ExtendedClients): Case[] {
   // --- permissions: what an actor writes ---
   const opened = define(
     governed,
-    { id: "string", name: "string", ownerId: "string" },
-    (data) =>
-      governed.project.create({ data: { ...data, orgId: "o1", budget: 3 } })
+    { input: { id: "string", name: "string", ownerId: "string" } },
+    ({ input }) =>
+      governed.project.create({ data: { ...input, orgId: "o1", budget: 3 } })
   );
   for (const [name, actor, ownerId, refused] of [
     ["a project of one's own", ann, "ann", false],
@@ -492,9 +492,12 @@ export function extensionCases(clients: ExtendedClients): Case[] {
   }
   const renamed = define(
     governed,
-    { id: "string", name: "string" },
-    ({ id: of, name }) =>
-      governed.project.update({ where: { id: of }, data: { name } })
+    { input: { id: "string", name: "string" } },
+    ({ input }) =>
+      governed.project.update({
+        where: { id: input.id },
+        data: { name: input.name },
+      })
   );
   for (const [name, of, server, refused] of [
     ["renames its own", "p1", { actor: ann }, false],
@@ -527,11 +530,11 @@ export function extensionCases(clients: ExtendedClients): Case[] {
     );
   const given = define(
     governed,
-    { id: "string", ownerId: "string" },
-    ({ id: of, ownerId }) =>
+    { input: { id: "string", ownerId: "string" } },
+    ({ input }) =>
       governed.project.update({
-        where: { id: of },
-        data: { ownerId },
+        where: { id: input.id },
+        data: { ownerId: input.ownerId },
         select: { id: true, ownerId: true },
       })
   );
@@ -556,9 +559,12 @@ export function extensionCases(clients: ExtendedClients): Case[] {
     );
   const moved = define(
     governed,
-    { id: "string", parentId: "string" },
-    ({ id: of, parentId }) =>
-      governed.project.update({ where: { id: of }, data: { parentId } })
+    { input: { id: "string", parentId: "string" } },
+    ({ input }) =>
+      governed.project.update({
+        where: { id: input.id },
+        data: { parentId: input.parentId },
+      })
   );
   for (const [name, of, parentId, refused] of [
     ["under one it edits", "p6", "p1", false],
@@ -580,11 +586,14 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         refused
       )
     );
-  const tasked = define(governed, { projectId: "string" }, ({ projectId }) =>
-    governed.task.create({
-      data: { title: "new", projectId },
-      include: { project: true },
-    })
+  const tasked = define(
+    governed,
+    { input: { projectId: "string" } },
+    ({ input }) =>
+      governed.task.create({
+        data: { title: "new", projectId: input.projectId },
+        include: { project: true },
+      })
   );
   for (const [name, projectId, refused] of [
     ["its own project", "p1", false],
@@ -605,8 +614,8 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         refused
       )
     );
-  const all = define(governed, { name: "string" }, ({ name }) =>
-    governed.project.updateMany({ where: {}, data: { name } })
+  const all = define(governed, { input: { name: "string" } }, ({ input }) =>
+    governed.project.updateMany({ where: {}, data: { name: input.name } })
   );
   for (const [who, actor] of Object.entries({ ann, root, guest }))
     cases.push(
@@ -616,8 +625,8 @@ export function extensionCases(clients: ExtendedClients): Case[] {
           .project.updateMany({ where: {}, data: { name: "z" } })
       )
     );
-  const told = define(governed, { open: "boolean" }, ({ open }) =>
-    governed.notice.update({ where: { id: 1 }, data: { open } })
+  const told = define(governed, { input: { open: "boolean" } }, ({ input }) =>
+    governed.notice.update({ where: { id: 1 }, data: { open: input.open } })
   );
   for (const open of [true, false])
     cases.push(
@@ -630,9 +639,9 @@ export function extensionCases(clients: ExtendedClients): Case[] {
           governed.$as(ann).notice.update({ where: { id: 1 }, data: { open } })
       )
     );
-  const held = define(governed, { title: "string" }, ({ title }) =>
+  const held = define(governed, { input: { title: "string" } }, ({ input }) =>
     governed.project.updateMany({
-      where: { tasks: { some: { title } } },
+      where: { tasks: { some: { title: input.title } } },
       data: { name: "held" },
     })
   );
@@ -661,8 +670,10 @@ export function extensionCases(clients: ExtendedClients): Case[] {
             })
       )
     );
-  const removed = define(governed, { title: "string" }, ({ title }) =>
-    governed.task.deleteMany({ where: { title } })
+  const removed = define(
+    governed,
+    { input: { title: "string" } },
+    ({ input }) => governed.task.deleteMany({ where: { title: input.title } })
   );
   for (const title of ["a", "c"])
     cases.push(
@@ -673,16 +684,22 @@ export function extensionCases(clients: ExtendedClients): Case[] {
   // --- several steps, all of them or none ---
   const planned = define(
     governed,
-    { id: "string", title: "string", ownerId: "bound:string" },
-    ({ id: of, title, ownerId }, step) => {
+    { input: { id: "string", title: "string" }, server: { ownerId: "string" } },
+    ({ input, server, step }) => {
       const owned = step(
-        governed.project.findFirstOrThrow({ where: { id: of, ownerId } })
+        governed.project.findFirstOrThrow({
+          where: { id: input.id, ownerId: server.ownerId },
+        })
       );
-      step(governed.task.create({ data: { title, projectId: owned.id } }));
+      step(
+        governed.task.create({
+          data: { title: input.title, projectId: owned.id },
+        })
+      );
       return step(
         governed.project.update({
           where: { id: owned.id },
-          data: { name: title },
+          data: { name: input.title },
           include: { tasks: { orderBy: { id: "asc" } } },
         })
       );
@@ -731,8 +748,8 @@ export function extensionCases(clients: ExtendedClients): Case[] {
     cases.push(
       made(
         `projects, ${name}`,
-        define(soft, { org: "string" }, ({ org }) =>
-          soft.project.findMany({ ...query, where: { orgId: org } })
+        define(soft, { input: { org: "string" } }, ({ input }) =>
+          soft.project.findMany({ ...query, where: { orgId: input.org } })
         ),
         { org: "o1" },
         NOTHING,
@@ -740,17 +757,15 @@ export function extensionCases(clients: ExtendedClients): Case[] {
       ),
       made(
         `how many, ${name}`,
-        define(soft, {}, () =>
-          soft.task.count({ ...(deleted && { deleted }) })
-        ),
+        define(soft, () => soft.task.count({ ...(deleted && { deleted }) })),
         NOTHING,
         NOTHING,
         () => soft.task.count({ ...(deleted && { deleted }) })
       )
     );
   }
-  const dropped = define(soft, { id: "string" }, (where) =>
-    soft.project.delete({ where })
+  const dropped = define(soft, { input: { id: "string" } }, ({ input }) =>
+    soft.project.delete({ where: input })
   );
   for (const [name, of, refused] of [
     ["a project of no task", "p4", false],
@@ -770,11 +785,13 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         refused
       )
     );
-  const swept = define(soft, { title: "string" }, ({ title }) =>
-    soft.task.deleteMany({ where: { title: { gte: title } } })
+  const swept = define(soft, { input: { title: "string" } }, ({ input }) =>
+    soft.task.deleteMany({ where: { title: { gte: input.title } } })
   );
-  const sweptProjects = define(soft, { ids: "string[]" }, ({ ids }) =>
-    soft.project.deleteMany({ where: { id: { in: ids } } })
+  const sweptProjects = define(
+    soft,
+    { input: { ids: "string[]" } },
+    ({ input }) => soft.project.deleteMany({ where: { id: { in: input.ids } } })
   );
   cases.push(
     made("sweeps tasks", swept, { title: "b" }, NOTHING, () =>
@@ -797,14 +814,14 @@ export function extensionCases(clients: ExtendedClients): Case[] {
       REFUSED
     )
   );
-  const back = define(soft, { id: "string" }, (where) =>
-    soft.project.restore({ where })
+  const back = define(soft, { input: { id: "string" } }, ({ input }) =>
+    soft.project.restore({ where: input })
   );
-  const purged = define(soft, { id: "string" }, (where) =>
-    soft.project.purge({ where, select: { id: true, name: true } })
+  const purged = define(soft, { input: { id: "string" } }, ({ input }) =>
+    soft.project.purge({ where: input, select: { id: true, name: true } })
   );
-  const hard = define(soft, { id: "string" }, (where) =>
-    soft.project.delete({ where, mode: "hard" })
+  const hard = define(soft, { input: { id: "string" } }, ({ input }) =>
+    soft.project.delete({ where: input, mode: "hard" })
   );
   for (const [of, refused] of [
     ["p5", false],
@@ -832,11 +849,11 @@ export function extensionCases(clients: ExtendedClients): Case[] {
         refused
       )
     );
-  const backAll = define(soft, { since: "dateTime" }, ({ since }) =>
-    soft.task.restoreMany({ where: { deletedAt: { gte: since } } })
+  const backAll = define(soft, { input: { since: "dateTime" } }, ({ input }) =>
+    soft.task.restoreMany({ where: { deletedAt: { gte: input.since } } })
   );
-  const purgedAll = define(soft, { title: "string" }, ({ title }) =>
-    soft.task.purgeMany({ where: { title: { gte: title } } })
+  const purgedAll = define(soft, { input: { title: "string" } }, ({ input }) =>
+    soft.task.purgeMany({ where: { title: { gte: input.title } } })
   );
   cases.push(
     made("removes a project for good", hard, { id: "p4" }, NOTHING, () =>
@@ -851,23 +868,29 @@ export function extensionCases(clients: ExtendedClients): Case[] {
   );
 
   // --- all of them ---
-  const page = define(whole, { take: "int" }, ({ take }) =>
+  const page = define(whole, { input: { take: "int" } }, ({ input }) =>
     whole.project.findMany({
-      take,
+      take: input.take,
       include: { tasks: true, $access: ["update"] },
     })
   );
-  const removal = define(whole, { id: "string" }, (where) =>
-    whole.project.delete({ where })
+  const removal = define(whole, { input: { id: "string" } }, ({ input }) =>
+    whole.project.delete({ where: input })
   );
-  const entry = define(whole, { id: "string", name: "string" }, (data) =>
-    whole.project.create({ data: { ...data, orgId: "o1", ownerId: "ann" } })
+  const entry = define(
+    whole,
+    { input: { id: "string", name: "string" } },
+    ({ input }) =>
+      whole.project.create({ data: { ...input, orgId: "o1", ownerId: "ann" } })
   );
   const edit = define(
     whole,
-    { id: "string", name: "string" },
-    ({ id: of, name }) =>
-      whole.project.update({ where: { id: of }, data: { name } })
+    { input: { id: "string", name: "string" } },
+    ({ input }) =>
+      whole.project.update({
+        where: { id: input.id },
+        data: { name: input.name },
+      })
   );
   for (const [who, actor] of Object.entries({ ann, root }))
     cases.push(
@@ -906,8 +929,8 @@ export function extensionCases(clients: ExtendedClients): Case[] {
             .project.update({ where: { id: "p1" }, data: { name: "n" } })
       )
     );
-  const work = define(whole, { projectId: "string" }, ({ projectId }) =>
-    whole.task.create({ data: { title: "n", projectId } })
+  const work = define(whole, { input: { projectId: "string" } }, ({ input }) =>
+    whole.task.create({ data: { title: "n", projectId: input.projectId } })
   );
   cases.push(
     made(

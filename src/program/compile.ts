@@ -231,7 +231,9 @@ export function compileProgram<TInput, TResult, TBound>(
     }
     for (const [index, [name]] of inputs.entries())
       if (!used.has(index))
-        refuse(`Input '${name}' is declared but never used in the operation.`);
+        refuse(
+          `${index < plan.inputCount ? "Input" : "Server input"} '${name}' is declared but never used in the operation.`
+        );
     return { plan, reader, script, answer };
   }
 
@@ -248,8 +250,7 @@ export function compileProgram<TInput, TResult, TBound>(
 
   const { plan, reader, script, answer } = lowered;
   const { statements, before } = script.finish();
-  const taken = inputs.filter(([, facts]) => !facts.bound);
-  const bound = plan.slots.slice(taken.length);
+  const bound = plan.slots.slice(plan.inputCount);
   const compiled: PlanBody<TInput, TResult, TBound> = {
     v: 1,
     dialect,
@@ -267,7 +268,7 @@ export function compileProgram<TInput, TResult, TBound>(
       // MySQL answers `EXISTS` as a bigint, which its client leaves as text.
       ...(dialect === "mysql" && { stringBool: true }),
     },
-    inputs: plan.slots.slice(0, taken.length),
+    inputs: plan.slots.slice(0, plan.inputCount),
     ...(bound.length > 0 && { bound }),
     ...(plan.scopes && { scopes: plan.scopes }),
     binds: plan.binds,
@@ -302,7 +303,7 @@ export function compileProgram<TInput, TResult, TBound>(
         ...body,
         id: hashOf(body),
         schemaHash: schemaHash(schema, touched),
-        // Its own `bound` inputs are the program's, and no rule's.
+        // What is declared under `server` is the program's, and no rule's.
         rulesHash: rulesHash(
           extensionChain,
           touched,

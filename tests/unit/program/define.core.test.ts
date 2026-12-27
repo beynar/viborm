@@ -27,12 +27,19 @@ import {
   type InputShape,
   type InputSpec,
   type InputString,
-  ProgramError,
-  type ProgramErrorCode,
+  type ProgramParams,
+  type ServerObject,
+  type ServerShape,
+  type ServerSpec,
+  type ServerString,
 } from "@src/program";
 import { asLibraryError } from "@src/program/define";
 import { driverSend } from "@src/program/driver-send";
-import type { ProgramErrorFacts } from "@src/program/error";
+import {
+  ProgramError,
+  type ProgramErrorCode,
+  type ProgramErrorFacts,
+} from "@src/program/error";
 import { parseInputSpec } from "@src/program/input";
 import { d1Send, run, sqliteSend } from "@src/program/run-entry";
 import {
@@ -81,13 +88,16 @@ test("ten optional filters are ten choices, not 1024 statements", async () => {
     since: "dateTime?",
     role: { type: "enum", values: ["admin", "editor"], optional: true },
   } as const;
-  const filtered = define(db, shape, ({ since, ...equal }) =>
-    db.author.findMany({
-      where: { ...equal, createdAt: { gte: since } },
-      orderBy: { id: "asc" },
-    })
+  const filtered = define(
+    db,
+    { input: shape },
+    ({ db, input: { since, ...equal } }) =>
+      db.author.findMany({
+        where: { ...equal, createdAt: { gte: since } },
+        orderBy: { id: "asc" },
+      })
   );
-  const plan = filtered.compile();
+  const plan = filtered.plan;
   expect(plan.choices).toHaveLength(10);
   expect(JSON.stringify(plan).length).toBeLessThan(10_000);
   const since = new Date(Date.UTC(2024, 0, 2));
@@ -115,38 +125,36 @@ test("an identifier of any format is found as its column stores it", async () =>
   const found = define(
     db,
     {
-      id: "string",
-      ksuid: "string",
-      cuid: "string",
-      nano: "string",
-      short: "string",
-      prefixed: "string",
-      units: "decimal",
+      input: {
+        id: "string",
+        ksuid: "string",
+        cuid: "string",
+        nano: "string",
+        short: "string",
+        prefixed: "string",
+        units: "decimal",
+      },
     },
-    (where) => db.tag.findMany({ where })
+    ({ db, input }) => db.tag.findMany({ where: input })
   );
   expect(await found({ ...ids, units })).toEqual([row]);
   expect(await found({ ...ids, units: "1" })).toEqual([]);
 });
 
 test("a plan is frozen JSON data, one object however often it is asked for", () => {
-  const program = define(db, {}, () => db.author.findMany());
-  const plan = program.compile();
-  expect(plan).toBe(program.compile());
+  const program = define(db, ({ db }) => db.author.findMany());
+  const plan = program.plan;
+  expect(plan).toBe(program.plan);
   expect(crossed(plan)).toEqual(plan);
   expect(Object.isFrozen(plan.statements[0]!.parts)).toBe(true);
+  expect(Object.keys(program)).toContain("plan");
 });
 
 describe("an input is declared", () => {
-  /** What a program of `spec` takes, and gives its server to give. */
-  const slot = (spec: InputSpec) => {
-    const { inputs, bound = [] } = compiled(spec);
-    return { inputs, bound };
-  };
   const compiled = (spec: InputSpec) =>
-    define(db, { x: spec }, ({ x }) =>
-      db.author.findMany({ where: { name: { in: x as string[] } } })
-    ).compile();
+    define(db, { input: { x: spec } }, ({ db, input }) =>
+      db.author.findMany({ where: { name: { in: input.x as string[] } } })
+    ).plan;
 
   test.each<[InputString, InputObject, object]>([
     ["string[]", { type: "string", list: true }, { list: true }],
@@ -161,14 +169,18 @@ describe("an input is declared", () => {
     expect(other.id).toBe(one.id);
     expect(other).toEqual(one);
   });
-  test("bound, apart from what a caller gives", () => {
-    expect(slot("bound:string[]")).toEqual({
+  test("under `server`, apart from what a caller gives", () => {
+    const given = (spec: ServerSpec) =>
+      define(db, { server: { x: spec } }, ({ db, server }) =>
+        db.author.findMany({ where: { name: { in: server.x as string[] } } })
+      ).plan;
+    const text: ServerString = "string[]";
+    const object: ServerObject = { type: "string", list: true };
+    expect(given(text)).toMatchObject({
       inputs: [],
       bound: [{ name: "x", kind: "string", list: true }],
     });
-    expect(compiled({ type: "string", list: true, bound: true })).toEqual(
-      compiled("bound:string[]")
-    );
+    expect(given(object)).toEqual(given(text));
   });
 
   const MODIFIED = [
@@ -195,11 +207,10 @@ describe("an input is declared", () => {
     ["json", "json"],
   ] as const)("%s, with each modifier", (type, kind) => {
     for (const [marks, facts] of MODIFIED)
-      for (const bound of [{}, { bound: true }]) {
-        const text = `${"bound" in bound ? "bound:" : ""}${type}${marks}`;
-        const said = { kind, ...facts, ...bound };
-        expect(parseInputSpec("x", text)).toEqual(said);
-        expect(parseInputSpec("x", { type, ...facts, ...bound })).toEqual(said);
+      for (const bound of [false, true]) {
+        const said = { kind, ...facts, ...(bound && { bound }) };
+        for (const spec of [`${type}${marks}`, { type, ...facts }])
+          expect(parseInputSpec("x", spec, bound)).toEqual(said);
       }
   });
   test("an order, and an enum of its values", () => {
@@ -211,16 +222,15 @@ describe("an input is declared", () => {
 
     const values = ["draft", "live"];
     const status = { kind: "enum", enumValues: ["draft", "live"] };
-    const facts = parseInputSpec("x", values);
+    const facts = parseInputSpec("x", { type: "enum", values });
     expect(facts).toEqual(status);
-    expect(parseInputSpec("x", { type: "enum", values })).toEqual(status);
     // Its own copy, which who declared it cannot change.
     values.push("gone");
     expect(facts).toEqual(status);
-    const mine = { list: true, optional: true, nullable: true, bound: true };
+    const mine = { list: true, optional: true, nullable: true };
     expect(
-      parseInputSpec("x", { type: "enum", values: ["a"], ...mine })
-    ).toEqual({ kind: "enum", enumValues: ["a"], ...mine });
+      parseInputSpec("x", { type: "enum", values: ["a"], ...mine }, true)
+    ).toEqual({ kind: "enum", enumValues: ["a"], ...mine, bound: true });
   });
   test("by `true` alone: `false` and `undefined` say nothing", () => {
     const facts = parseInputSpec("x", {
@@ -228,7 +238,6 @@ describe("an input is declared", () => {
       optional: false,
       nullable: false,
       list: undefined,
-      bound: false,
     });
     expect(facts).toStrictEqual({ kind: "int" });
     expect(Object.isFrozen(facts)).toBe(true);
@@ -251,7 +260,8 @@ describe("an input is declared", () => {
     " string",
     "string\n",
     "bound:",
-    "bound:bound:string",
+    "bound:string",
+    "bound:order",
     "string:bound",
   ])("never as the text '%s'", (spec) => {
     expect(refused(spec)).toMatch(
@@ -261,13 +271,28 @@ describe("an input is declared", () => {
   test.each<[string, unknown, string]>([
     ["a list of orders", "order[]", "('order[]') takes no 'list'"],
     ["an order or null", "order | null", "takes no 'nullable'"],
-    ["a bound order", "bound:order", "('bound:order') takes no 'bound'"],
+    ["what is bound", { type: "string", bound: true }, "takes no 'bound'"],
+    ["what is not", { type: "string", bound: false }, "takes no 'bound'"],
+    [
+      "a bare list of values",
+      ["draft", "live"],
+      `Input 'x' is a list: write an enum as { type: "enum", values: ["a", "b"] }.`,
+    ],
+    ["a bare list of none", [], "Input 'x' is a list"],
     ["an order object's list", { type: "order", list: false }, "no 'list'"],
     ["an enum by its name", "enum", "('enum') must list the values"],
-    ["an enum of nothing", [], "must list the values of its enum"],
-    ["an enum of numbers", ["a", 1], "each a string"],
-    // biome-ignore lint/suspicious/noSparseArray: a hole is no value.
-    ["an enum with a hole", ["a", , "b"], "each a string"],
+    [
+      "an enum of nothing",
+      { type: "enum", values: [] },
+      "must list the values of its enum",
+    ],
+    ["an enum of numbers", { type: "enum", values: ["a", 1] }, "each a string"],
+    [
+      "an enum with a hole",
+      // biome-ignore lint/suspicious/noSparseArray: a hole is no value.
+      { type: "enum", values: ["a", , "b"] },
+      "each a string",
+    ],
     ["an enum object without values", { type: "enum" }, "must list the values"],
     [
       "an enum object of one text",
@@ -325,7 +350,6 @@ describe("an input is declared", () => {
   test.each<[string, unknown]>([
     ["a list", ["string"]],
     ["null", null],
-    ["undefined", undefined],
     ["a text", "string"],
     ["a function", () => db.author.count()],
     ["a map", new Map([["x", "string"]])],
@@ -333,8 +357,192 @@ describe("an input is declared", () => {
     expect(
       refusal(shape as InputShape, (_, client) => client.author.count())
     ).toMatch(
-      "UnsupportedOperationError: A program names its inputs in a plain object"
+      "UnsupportedOperationError: A program names what it takes under 'input' in a plain object"
     );
+  });
+
+  describe("by the server", () => {
+    const given = (spec: unknown) => () =>
+      define(db, { server: { x: spec as ServerSpec } }, ({ db }) =>
+        db.author.count()
+      );
+    test.each([
+      "order",
+      "order?",
+      { type: "order" },
+    ])("never as an order: %o", (spec) => {
+      expect(given(spec)).toThrow(
+        "Server input 'x' cannot be 'order': declare sort directions under 'input'."
+      );
+    });
+    test("in the words an input has, and named as the server's", () => {
+      expect(given("bound:string")).toThrow(
+        "Server input 'x' ('bound:string') has no known type"
+      );
+      // Nor is it told to write what is refused of it.
+      expect(given("strng")).toThrow("json, enum, as in");
+      expect(given(["a"])).toThrow("Server input 'x' is a list");
+      expect(given({ type: "int", bound: true })).toThrow(
+        "Server input 'x' takes no 'bound'"
+      );
+    });
+  });
+});
+
+describe("the parameters of a program", () => {
+  const count = () => db.author.count();
+  const defined = (params: unknown) => () =>
+    define(db, params as ProgramParams, count);
+  test.each<[string, unknown]>([
+    ["a list", []],
+    ["null", null],
+    ["undefined", undefined],
+    ["a text", "string"],
+    ["a function", count],
+    ["a map", new Map()],
+  ])("are a plain object, not %s", (_name, params) => {
+    expect(defined(params)).toThrow(
+      "A program declares its parameters in a plain object"
+    );
+  });
+  test.each<[string, unknown, string]>([
+    ["an input at the top", { id: "string" }, "id"],
+    ["a section misspelt", { inputs: { id: "string" } }, "inputs"],
+    ["a key more", { input: { id: "string" }, extra: {} }, "extra"],
+    ["a symbol", { [Symbol("s")]: {} }, "Symbol(s)"],
+    [
+      "a hidden section",
+      Object.defineProperty({}, "server", { value: { id: "string" } }),
+      "server",
+    ],
+  ])("have two sections, and refuse %s", (_name, params, key) => {
+    expect(defined(params)).toThrow(
+      `A program declares parameters under \`input\` and \`server\`, not '${key}'.`
+    );
+  });
+  test("may leave out either section, or both", async () => {
+    const { id } = define(db, ({ db }) => db.author.count()).plan;
+    for (const params of [
+      {},
+      { input: undefined, server: undefined },
+      { input: {}, server: {} },
+    ]) {
+      const program = define(db, params, count);
+      expect(program.plan.id).toBe(id);
+      expect(await program()).toBe(await db.author.count());
+    }
+  });
+  test("are two sets of names: one may be in both", async () => {
+    const program = define(
+      db,
+      { input: { id: "string" }, server: { id: "string" } },
+      ({ db, input, server }) =>
+        db.author.findMany({
+          where: { name: input.id, NOT: { name: server.id } },
+          select: { name: true },
+        })
+    );
+    const { inputs, bound } = program.plan;
+    expect([inputs, bound]).toEqual([
+      [{ name: "id", kind: "string" }],
+      [{ name: "id", kind: "string" }],
+    ]);
+    const plan = crossed(program.plan);
+    for (const [mine, theirs, rows] of [
+      ["Ada", "none", [{ name: "Ada" }]],
+      ["Ada", "Ada", []],
+    ] as const) {
+      const given = [{ id: mine }, { id: theirs }] as const;
+      expect(await program(...given)).toEqual(rows);
+      expect(await run(sqliteSend(raw), plan, ...given)).toEqual(rows);
+    }
+  });
+  test("are given frozen, and no context takes another key", () => {
+    define(
+      db,
+      { input: { id: "string" }, server: { org: "string" } },
+      (context) => {
+        const { db: mine, input, server } = context;
+        expect(mine).toBe(db);
+        expect(Object.keys(context)).toEqual(["db", "input", "server", "step"]);
+        for (const each of [context, input, server])
+          expect(Object.isFrozen(each)).toBe(true);
+        return db.author.count({ where: { id: input.id, nick: server.org } });
+      }
+    );
+  });
+  test("are each used, and said to be the server's where they are", () => {
+    expect(defined({ input: { x: "int" } })).toThrow(
+      "Input 'x' is declared but never used in the operation."
+    );
+    expect(defined({ server: { x: "int" } })).toThrow(
+      "Server input 'x' is declared but never used in the operation."
+    );
+  });
+});
+
+describe("the server's values, fixed once", () => {
+  const governed = db.$extends(
+    permissions({
+      actor: v.object({ name: v.string() }),
+      models: { author: { read: { name: { actor: "name" } } } },
+    })
+  );
+  const ada = { actor: { name: "Ada" } };
+  const none = null as never;
+
+  test("of a client with an actor, called with nothing", async () => {
+    const counted = define(governed, ({ db }) => db.author.count());
+    const asAda = counted.with(ada);
+    expect(await asAda()).toBe(await db.author.count({ where: ada.actor }));
+    expect(await asAda({})).toBe(await asAda());
+    for (const given of [null, 123, []])
+      await expect(asAda(given as never)).rejects.toThrow(ValidationError);
+    await expect(counted.with(none)()).rejects.toThrow(ValidationError);
+    await expect(counted.with(undefined as never)()).rejects.toThrow("actor");
+  });
+  test("beside what each call passes", async () => {
+    const searched = define(
+      db,
+      { input: { search: "string" }, server: { name: "string" } },
+      ({ db, input, server }) =>
+        db.author.count({
+          where: {
+            name: server.name,
+            AND: { name: { contains: input.search } },
+          },
+        })
+    );
+    const scoped = searched.with({ name: "Ada" });
+    for (const search of ["Ad", "zz"])
+      expect(await scoped({ search })).toBe(
+        await searched({ search }, { name: "Ada" })
+      );
+    expect(await scoped({ search: "Ad" })).toBeGreaterThan(0);
+    await expect(scoped(none)).rejects.toThrow(ValidationError);
+    await expect(searched.with(none)({ search: "Ad" })).rejects.toThrow(
+      ValidationError
+    );
+    // What the server fixed is no caller's to give.
+    await expect(
+      scoped({ search: "Ad", name: "Bob" } as never)
+    ).rejects.toThrow(ValidationError);
+  });
+  test("of a program that takes any, and no other", async () => {
+    const counted = define(db, ({ db }) => db.author.count());
+    expect("with" in counted).toBe(false);
+    // @ts-expect-error -- its server gives nothing
+    expect(counted.with).toBeUndefined();
+    const named = define(db, { input: { name: "string" } }, ({ db, input }) =>
+      db.author.count({ where: input })
+    );
+    expect("with" in named).toBe(false);
+    // A dynamic `server` section keeps `with` even when empty at runtime.
+    const dynamicServer: ServerShape = {};
+    const open = define(db, { server: dynamicServer }, ({ db }) =>
+      db.author.count()
+    );
+    expect(await open.with({})()).toBe(await db.author.count());
   });
 });
 
@@ -342,34 +550,38 @@ describe("the names of the inputs", () => {
   const count = () => db.author.count();
   test("are never symbols, which no call could give", () => {
     const shape = { [Symbol("x")]: "int" } as unknown as InputShape;
-    expect(() => define(db, shape, count)).toThrow(
+    expect(() => define(db, { input: shape }, count)).toThrow(
       "Input 'Symbol(x)' is a symbol or not enumerable"
     );
   });
   test("are never hidden", () => {
     const shape = Object.defineProperty({}, "x", { value: "int" });
-    expect(() => define(db, shape, count)).toThrow(
+    expect(() => define(db, { input: shape }, count)).toThrow(
       "Input 'x' is a symbol or not enumerable"
+    );
+    expect(() => define(db, { server: shape }, count)).toThrow(
+      "Server input 'x' is a symbol or not enumerable"
     );
   });
   test("make one plan in whatever order they are written", () => {
-    const named = (shape: InputShape) =>
-      define(db, shape, ({ id, title, org, at }: Anything) =>
+    const named = (params: ProgramParams) =>
+      define(db, params, ({ db, input, server }: Anything) =>
         db.author.findMany({
-          where: { name: title, age: id, nick: org, createdAt: at },
+          where: {
+            name: input.title,
+            age: input.id,
+            nick: server.org,
+            createdAt: server.at,
+          },
         })
-      ).compile();
+      ).plan;
     const one = named({
-      title: "string",
-      id: "int",
-      org: "bound:string",
-      at: "bound:dateTime",
+      input: { title: "string", id: "int" },
+      server: { org: "string", at: "dateTime" },
     });
     const other = named({
-      at: "bound:dateTime",
-      id: "int",
-      org: "bound:string",
-      title: "string",
+      server: { at: "dateTime", org: "string" },
+      input: { id: "int", title: "string" },
     });
     expect(other).toEqual(one);
     expect(other.id).toBe(one.id);
@@ -402,10 +614,19 @@ describe("what describes a program", () => {
   });
   test("leaves no operation out", async () => {
     const { before, ...after } = await attempted(() =>
-      define(db, { id: "string", age: "int" }, ({ id, age }, step) => {
-        step(db.author.updateMany({ where: { id }, data: { age } }));
-        db.post.deleteMany({});
-      })
+      define(
+        db,
+        { input: { id: "string", age: "int" } },
+        ({ db, input, step }) => {
+          step(
+            db.author.updateMany({
+              where: { id: input.id },
+              data: { age: input.age },
+            })
+          );
+          db.post.deleteMany({});
+        }
+      )
     );
     expect(after).toEqual({
       refused:
@@ -413,7 +634,7 @@ describe("what describes a program", () => {
       left: before,
     });
     expect(() =>
-      define(db, () => {
+      define(db, ({ db }) => {
         db.author.findFirstOrThrow();
         return db.author.count();
       })
@@ -422,9 +643,9 @@ describe("what describes a program", () => {
   test("may define another, and ask another client something else", async () => {
     const other = programReadClient(new SQLite3Driver({ client: raw }));
     let inner: (() => Promise<number>) | undefined;
-    const outer = define(db, (step) => {
+    const outer = define(db, ({ db, step }) => {
       step(db.author.findFirstOrThrow());
-      inner = define(db, () => db.post.count());
+      inner = define(db, ({ db }) => db.post.count());
       other.author.findMany();
       return db.author.count();
     });
@@ -432,8 +653,8 @@ describe("what describes a program", () => {
     expect(await inner!()).toBe(await db.post.count());
     // What an inner one forgets is said of it, and the outer still listens.
     expect(() =>
-      define(db, () => {
-        define(db, () => db.post.count());
+      define(db, ({ db }) => {
+        define(db, ({ db }) => db.post.count());
         db.post.findMany();
         return db.author.count();
       })
@@ -442,18 +663,24 @@ describe("what describes a program", () => {
   test("names what its own function is given alone", () => {
     const why =
       "An input or a step of another program has no value in this one";
-    let input: Anything;
+    let foreign: Anything;
     let handle: Anything;
-    define(db, { a: "int", id: "string" }, (args, step) => {
-      input = args;
-      handle = step(db.author.findUniqueOrThrow({ where: { id: args.id } }));
-      return db.author.count({ where: { age: args.a } });
+    define(db, { input: { a: "int", id: "string" } }, ({ db, input, step }) => {
+      foreign = input;
+      handle = step(db.author.findUniqueOrThrow({ where: { id: input.id } }));
+      return db.author.count({ where: { age: input.a } });
     });
     const other = (build: (step: any) => unknown) => () =>
-      define(db, { x: "string", y: "int" }, ({ x, y }, step) => {
-        step(db.author.findFirstOrThrow({ where: { id: x, age: y } }));
-        return build(step) as never;
-      });
+      define(
+        db,
+        { input: { x: "string", y: "int" } },
+        ({ db, input, step }) => {
+          step(
+            db.author.findFirstOrThrow({ where: { id: input.x, age: input.y } })
+          );
+          return build(step) as never;
+        }
+      );
     expect(other(() => handle)).toThrow(why);
     const where = { id: handle!.id };
     expect(other(() => db.author.findMany({ where }))).toThrow(why);
@@ -461,7 +688,7 @@ describe("what describes a program", () => {
       other((step) => step(db.author.updateMany({ where, data: { age: 1 } })))
     ).toThrow(why);
     expect(
-      other(() => db.author.findMany({ where: { AND: [{ id: input!.id }] } }))
+      other(() => db.author.findMany({ where: { AND: [{ id: foreign!.id }] } }))
     ).toThrow(why);
     expect(other(() => db.author.count())).not.toThrow();
   });
@@ -469,17 +696,17 @@ describe("what describes a program", () => {
 
 describe("a program without inputs is described alone", () => {
   test("as one operation", async () => {
-    const counted = define(db, () => db.author.count());
+    const counted = define(db, ({ db }) => db.author.count());
     expect(await counted()).toBe(await db.author.count());
     expect(await counted({})).toBe(await db.author.count());
     for (const given of [123, null, "a", []])
       await expect(counted(given as never)).rejects.toThrow(ValidationError);
-    expect(counted.compile()).toEqual(
-      define(db, {}, () => db.author.count()).compile()
+    expect(counted.plan).toEqual(
+      define(db, {}, ({ db }) => db.author.count()).plan
     );
   });
   test("as several steps", async () => {
-    const raised = define(db, (step) => {
+    const raised = define(db, ({ db, step }) => {
       const first = step(
         db.author.findFirstOrThrow({ orderBy: { id: "asc" } })
       );
@@ -509,14 +736,14 @@ const same = (error: any) => error;
 
 describe("a call raises what the operation raises", () => {
   test("for a row that is not there", async () => {
-    const one = define(db, { name: "string" }, ({ name }) =>
-      db.author.findFirstOrThrow({ where: { name } })
+    const one = define(db, { input: { name: "string" } }, ({ db, input }) =>
+      db.author.findFirstOrThrow({ where: { name: input.name } })
     );
     await expect(one({ name: "none" })).rejects.toThrow(NotFoundError);
   });
   test("for an input its column does not take", async () => {
-    const one = define(db, { id: "string" }, ({ id }) =>
-      db.author.findUnique({ where: { id } })
+    const one = define(db, { input: { id: "string" } }, ({ db, input }) =>
+      db.author.findUnique({ where: { id: input.id } })
     );
     const refused = one({ id: "no ulid" });
     await expect(refused).rejects.toThrow(ValidationError);
@@ -533,14 +760,14 @@ describe("a call raises what the operation raises", () => {
     });
     plain.exec("CREATE TABLE t (id INTEGER, at TEXT)");
     plain.exec("INSERT INTO t VALUES (1, 'yesterday')");
-    const all = define(client, {}, () => client.t.findMany());
+    const all = define(client, () => client.t.findMany());
     await expect(all()).rejects.toThrow(QueryError);
   });
   test("for what its database raises", async () => {
     const client = programReadClient(
       new SQLite3Driver({ client: new Database(":memory:") })
     );
-    const all = define(client, {}, () => client.author.findMany());
+    const all = define(client, () => client.author.findMany());
     const error = await client.author.findMany().then(
       () => undefined,
       (raised: unknown) => raised
@@ -623,7 +850,11 @@ const refusal = (
   client: ProgramReadClient = db
 ) => {
   try {
-    define(client, shape, (inputs) => build(inputs, client) as never);
+    define(
+      client,
+      { input: shape },
+      ({ input }) => build(input, client) as never
+    );
   } catch (error) {
     return `${(error as Error).name}: ${(error as Error).message}`;
   }
@@ -792,7 +1023,7 @@ describe("refused when the program is defined", () => {
     ],
     [
       "enum values the column does not have",
-      { x: ["admin", "god"] },
+      { x: { type: "enum", values: ["admin", "god"] } },
       ({ x }) => ({ where: { role: x } }),
       "declares 'god', which its enum does not have",
     ],
@@ -966,7 +1197,7 @@ describe("refused when the program is defined", () => {
       schema: { t },
       driver: new ClickHouseDriver({ url: "http://none" }),
     });
-    expect(() => define(client, {}, () => client.t.findMany())).toThrow(
+    expect(() => define(client, () => client.t.findMany())).toThrow(
       "Programs do not run on clickhouse."
     );
   });
@@ -1021,19 +1252,15 @@ describe("each database is sent its own form", () => {
     JSON.stringify(
       define(
         client,
-        {
-          names: "string[]",
-          take: "int?",
-          skip: "int?",
-        },
-        ({ names, take, skip }) =>
+        { input: { names: "string[]", take: "int?", skip: "int?" } },
+        ({ input }) =>
           client.author.findMany({
             select: { id: true },
-            where: { name: { in: names } },
-            take,
-            skip,
+            where: { name: { in: input.names } },
+            take: input.take,
+            skip: input.skip,
           })
-      ).compile().statements
+      ).plan.statements
     );
   test("PostgreSQL one array, and parameters for a window", () => {
     const written = windowed(pg);
@@ -1110,22 +1337,28 @@ describe("PostgreSQL alone", () => {
     ).toMatch(message);
   });
   test("a list nothing else orders is unordered without its order", () => {
-    const { statements } = define(client, { x: "order?" }, ({ x }) =>
-      client.loose.findMany({ select: { code: true }, orderBy: { title: x } })
-    ).compile();
+    const { statements } = define(
+      client,
+      { input: { x: "order?" } },
+      ({ input }) =>
+        client.loose.findMany({
+          select: { code: true },
+          orderBy: { title: input.x },
+        })
+    ).plan;
     expect(JSON.stringify(statements)).toContain(`"absent":["(SELECT NULL)"]`);
   });
   test("skip may vary on an approximate vector search when take and order are fixed", () => {
-    const plan = define(client, { x: "int" }, ({ x }) =>
+    const plan = define(client, { input: { x: "int" } }, ({ input }) =>
       client.doc.findMany({
         select: { code: true },
         take: 5,
-        skip: x,
+        skip: input.x,
         orderBy: {
           at: { _distance: { to: [0, 1], metric: "l2", approximate: true } },
         },
       })
-    ).compile();
+    ).plan;
     expect(plan.inputs).toEqual([
       { name: "x", kind: "int", nonNegative: true },
     ]);
@@ -1140,7 +1373,7 @@ describe("the parameters of an SQL fragment", () => {
       })
     );
   test("are written as JSON data, each as its client is given it", () => {
-    const { binds } = define(db, {}, () =>
+    const { binds } = define(db, ({ db }) =>
       db.author.findMany({
         where: {
           age: {
@@ -1148,7 +1381,7 @@ describe("the parameters of an SQL fragment", () => {
           },
         },
       })
-    ).compile();
+    ).plan;
     expect(binds.map((bind) => bind.k === "const" && bind.v)).toEqual([
       null,
       1,
@@ -1161,9 +1394,9 @@ describe("the parameters of an SQL fragment", () => {
     ]);
   });
   test("are the digits of a bigint where a client binds none", () => {
-    const { binds } = define(d1, {}, () =>
+    const { binds } = define(d1, () =>
       d1.author.findMany({ where: { big: { equals: sql`${2n}` } } })
-    ).compile();
+    ).plan;
     expect(binds).toEqual([{ k: "const", v: "2" }]);
   });
   test("are no input, and nothing JSON cannot hold", () => {
@@ -1205,8 +1438,8 @@ describe("Cloudflare D1", () => {
     ).toMatch("may exceed the 100000 bytes D1 takes");
   });
   test("more members than it binds are refused by name", async () => {
-    const some = define(d1, { ages: "int[]" }, ({ ages }) =>
-      d1.author.findMany({ where: { age: { in: ages } } })
+    const some = define(d1, { input: { ages: "int[]" } }, ({ input }) =>
+      d1.author.findMany({ where: { age: { in: input.ages } } })
     );
     await expect(some({ ages: [1, 2] })).resolves.toEqual([]);
     await expect(
@@ -1218,9 +1451,14 @@ describe("Cloudflare D1", () => {
 describe("a statement of more places than its client binds", () => {
   const sixty = Array.from({ length: 60 }, (_, index) => index);
   const twice = <TClient extends ProgramReadClient>(client: TClient) =>
-    define(client, { list: "int[]" }, ({ list }) =>
+    define(client, { input: { list: "int[]" } }, ({ input }) =>
       client.author.findMany({
-        where: { OR: [{ age: { in: list } }, { NOT: { age: { in: list } } }] },
+        where: {
+          OR: [
+            { age: { in: input.list } },
+            { NOT: { age: { in: input.list } } },
+          ],
+        },
       })
     );
   test("binds each value of a repeated list once on D1", async () => {
@@ -1235,10 +1473,10 @@ describe("a statement of more places than its client binds", () => {
     };
     const database = { prepare: () => recorded } as never;
     const program = twice(programReadClient(new D1Driver({ database })));
-    expect(program.compile().numbered).toBe(true);
+    expect(program.plan.numbered).toBe(true);
     expect(await program({ list: sixty })).toEqual([]);
     expect(
-      await run(d1Send(database), crossed(program.compile()), { list: sixty })
+      await run(d1Send(database), crossed(program.plan), { list: sixty })
     ).toEqual([]);
     expect(bound).toEqual([sixty, sixty]);
   });
@@ -1257,7 +1495,9 @@ describe("a statement of more places than its client binds", () => {
       client.author.findMany({
         where: { OR: Array.from({ length: 101 }, () => ({ nick: name })) },
       });
-    const program = define(client, { name: "string" }, everywhere);
+    const program = define(client, { input: { name: "string" } }, ({ input }) =>
+      everywhere(input)
+    );
     await program({ name: "a" });
     await everywhere({ name: "a" });
     const [[sql, params], [, direct]] = sent as [
@@ -1271,7 +1511,7 @@ describe("a statement of more places than its client binds", () => {
   });
   test("stays positional where its client reads a number as a name", async () => {
     const program = twice(db);
-    expect(program.compile()).not.toHaveProperty("numbered");
+    expect(program.plan).not.toHaveProperty("numbered");
     expect(await program({ list: sixty })).toHaveLength(6);
   });
 });
@@ -1294,7 +1534,7 @@ test("a list Bun decodes as an Int32Array is one alike by the client and the pro
     { id: 2, ints: null },
   ];
   expect(await client.kit.findMany()).toEqual(lists);
-  const program = define(client, {}, () => client.kit.findMany());
+  const program = define(client, () => client.kit.findMany());
   expect(await program()).toEqual(lists);
   const [verbatim] = await client.$queryRawUnsafe<{ ints: unknown }>("SELECT");
   expect(verbatim!.ints).toBeInstanceOf(Int32Array);

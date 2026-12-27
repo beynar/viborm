@@ -31,8 +31,8 @@ const db = createClient({ schema: { post, account, ledger, policyVersion } });
 
 const transfer = define(
   db,
-  { from: "string", to: "string", amount: "int" },
-  ({ from }) => db.account.findMany({ where: { id: from } })
+  { input: { from: "string", to: "string", amount: "int" } },
+  ({ db, input }) => db.account.findMany({ where: { id: input.from } })
 );
 declare const session: { userId: string };
 declare const previous: Record<string, PlanFingerprint>;

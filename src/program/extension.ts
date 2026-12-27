@@ -378,9 +378,10 @@ class ServerValues {
     const members: [string, () => unknown][] = [];
     for (const argument of bound) {
       const { name, extension, required } = argument;
-      if (plan.slots.some((slot) => slot.name === name))
+      // Its caller's names are apart, and may be the same.
+      if (plan.slots.slice(plan.inputCount).some((slot) => slot.name === name))
         refuse(
-          `Input '${name}' has the name of what extension '${extension}' binds: rename it.`
+          `Server input '${name}' has the name of what extension '${extension}' binds: rename it.`
         );
       if (argument.default !== undefined) custom(name);
       const schema = argument.schema as Walked & {

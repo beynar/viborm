@@ -53,8 +53,8 @@ interface Corpus<TClient> {
       ReturnType<typeof settleCases>
     >
   >;
-  seeds(db: TClient): readonly { compile(): unknown }[];
-  tables(db: TClient): readonly { compile(): unknown }[];
+  seeds(db: TClient): readonly { readonly plan: unknown }[];
+  tables(db: TClient): readonly { readonly plan: unknown }[];
   comparable(outcome: Outcome): unknown;
 }
 
@@ -128,12 +128,12 @@ export function runCorpus<TClient extends { $disconnect(): Promise<unknown> }>(
       const reset = corpus.resets[dialect];
       answered = await corpus.settle({ db, reset });
       const [seed] = corpus.seeds(db);
-      const tables = corpus.tables(db).map((table) => table.compile());
+      const tables = corpus.tables(db).map((table) => table.plan);
       // An embedded database is opened by one process at a time.
       await db.$disconnect();
       const outcomes = runElsewhere(child, location, {
         reset,
-        seed: seed!.compile(),
+        seed: seed!.plan,
         tables,
         cases: answered.cases,
       });

@@ -10,8 +10,8 @@ import {
   type CompiledPlan,
   define,
   type InputShape,
-  type ProgramInput,
   type ProgramStep,
+  type ProgramValues,
 } from "@src/program";
 import type { Send } from "@src/program/run-entry";
 import { portable } from "@tests/fixtures/program-read/portable.mjs";
@@ -222,7 +222,7 @@ export async function seedWrites(db: ProgramWriteClient): Promise<void> {
 }
 /** The rows every case starts from, as one program of its own. */
 export const seedPrograms = (db: ProgramWriteClient) => [
-  define(db, {}, (_, step) => {
+  define(db, ({ db, step }) => {
     step(db.account.createMany({ data: ACCOUNTS }));
     step(db.policy.createMany({ data: [{ id: 1, name: "p", open: true }] }));
     step(db.note.createMany({ data: [{ text: "first" }, { text: "second" }] }));
@@ -235,16 +235,16 @@ export const seedPrograms = (db: ProgramWriteClient) => [
 
 /** Every row of every table, in one order. */
 export const tablesOf = (db: ProgramWriteClient) => [
-  define(db, {}, () => db.account.findMany({ orderBy: { id: "asc" } })),
-  define(db, {}, () => db.transfer.findMany({ orderBy: { amount: "asc" } })),
-  define(db, {}, () => db.policy.findMany({ orderBy: { id: "asc" } })),
-  define(db, {}, () => db.note.findMany({ orderBy: { id: "asc" } })),
-  define(db, {}, () => db.comment.findMany({ orderBy: { id: "asc" } })),
-  define(db, {}, () =>
+  define(db, ({ db }) => db.account.findMany({ orderBy: { id: "asc" } })),
+  define(db, ({ db }) => db.transfer.findMany({ orderBy: { amount: "asc" } })),
+  define(db, ({ db }) => db.policy.findMany({ orderBy: { id: "asc" } })),
+  define(db, ({ db }) => db.note.findMany({ orderBy: { id: "asc" } })),
+  define(db, ({ db }) => db.comment.findMany({ orderBy: { id: "asc" } })),
+  define(db, ({ db }) =>
     db.noteTag.findMany({ orderBy: [{ noteId: "asc" }, { tagId: "asc" }] })
   ),
-  define(db, {}, () => db.ticket.findMany({ orderBy: { label: "asc" } })),
-  define(db, {}, () => db.fact.findMany({ orderBy: { slug: "asc" } })),
+  define(db, ({ db }) => db.ticket.findMany({ orderBy: { label: "asc" } })),
+  define(db, ({ db }) => db.fact.findMany({ orderBy: { slug: "asc" } })),
 ];
 
 /** The unit a case is made in by the client: several operations, or one. */
@@ -315,23 +315,27 @@ export async function settleWrites({ db, reset, send }: WriteDatabase) {
 export const transferProgram = (db: ProgramWriteClient) =>
   define(
     db,
-    { from: "string", to: "string", amount: "int" },
-    ({ from, to, amount }, step) => {
+    { input: { from: "string", to: "string", amount: "int" } },
+    ({ db, input, step }) => {
       const debit = step(
         db.account.update({
-          where: { id: from, balance: { gte: amount } },
-          data: { balance: { decrement: amount } },
+          where: { id: input.from, balance: { gte: input.amount } },
+          data: { balance: { decrement: input.amount } },
         })
       );
       step(
         db.account.update({
-          where: { id: to },
-          data: { balance: { increment: amount } },
+          where: { id: input.to },
+          data: { balance: { increment: input.amount } },
         })
       );
       return step(
         db.transfer.create({
-          data: { amount, actorId: debit.ownerId, left: debit.balance },
+          data: {
+            amount: input.amount,
+            actorId: debit.ownerId,
+            left: debit.balance,
+          },
         })
       );
     }
@@ -341,15 +345,15 @@ export const transferProgram = (db: ProgramWriteClient) =>
 export const spendProgram = (db: ProgramWriteClient) =>
   define(
     db,
-    { policy: "int", from: "string", to: "string" },
-    ({ policy: policyId, from, to }, step) => {
+    { input: { policy: "int", from: "string", to: "string" } },
+    ({ db, input, step }) => {
       const debit = { balance: { decrement: 30 } };
-      step(db.account.update({ where: { id: from }, data: debit }));
+      step(db.account.update({ where: { id: input.from }, data: debit }));
       const { name } = step(
-        db.policy.findUniqueOrThrow({ where: { id: policyId } })
+        db.policy.findUniqueOrThrow({ where: { id: input.policy } })
       );
       return db.account.update({
-        where: { id: to },
+        where: { id: input.to },
         data: { balance: { increment: 30 }, ownerId: name },
       });
     }
@@ -361,17 +365,21 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
   const write = <const TShape extends InputShape, TResult>(
     name: string,
     shape: TShape,
-    build: (args: ProgramInput<TShape>, step: ProgramStep) => TResult,
-    calls: readonly ProgramInput<TShape>[],
-    direct: (tx: Client, args: ProgramInput<TShape>) => Promise<unknown>,
+    build: (args: ProgramValues<TShape>, step: ProgramStep) => TResult,
+    calls: readonly ProgramValues<TShape>[],
+    direct: (tx: Client, args: ProgramValues<TShape>) => Promise<unknown>,
     refused = false
   ) => {
-    const program = define(db, shape, build as never);
+    const program = define(
+      db,
+      { input: shape },
+      ({ input, step }) => build(input as never, step) as never
+    );
     add(name, program as never, calls as never, direct as never, refused);
   };
   const add = (
     name: string,
-    program: { compile(): CompiledPlan } & ((
+    program: { readonly plan: CompiledPlan } & ((
       inputs: Record<string, unknown>
     ) => Promise<unknown>),
     calls: readonly Record<string, unknown>[],
@@ -382,7 +390,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
       cases.push({
         name: `${name} #${index}`,
         inputs: { ...inputs },
-        plan: program.compile(),
+        plan: program.plan,
         refused,
         direct: (tx) => direct(tx, inputs),
         program: () => program(inputs),
@@ -445,15 +453,17 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
     });
     return tx.note.delete({ where: { id: noteId } });
   };
-  const guards = define(db, guarded[0], ({ policyId, id, noteId }, step) => {
-    const rule = step(db.policy.findUniqueOrThrow({ where: { id: policyId } }));
+  const guards = define(db, { input: guarded[0] }, ({ db, input, step }) => {
+    const rule = step(
+      db.policy.findUniqueOrThrow({ where: { id: input.policyId } })
+    );
     step(
       db.account.update({
-        where: { email: id },
+        where: { email: input.id },
         data: { ownerId: rule.name },
       })
     );
-    return db.note.delete({ where: { id: noteId } });
+    return db.note.delete({ where: { id: input.noteId } });
   });
   add(
     "three guards, all held",

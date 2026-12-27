@@ -5,7 +5,13 @@
  * the plan between them is JSON: a key one of them shortened answers otherwise
  * than the client does.
  */
-import { deepStrictEqual, match, rejects, throws } from "node:assert/strict";
+import {
+  deepStrictEqual,
+  match,
+  rejects,
+  strictEqual,
+  throws,
+} from "node:assert/strict";
 import Database from "better-sqlite3";
 import { s } from "../../dist/index.mjs";
 import { permissions } from "../../dist/permissions.mjs";
@@ -87,7 +93,7 @@ for (const [id, name] of [
 
 const alike = async (program, inputs, direct) => {
   const expected = await direct;
-  const plan = JSON.parse(JSON.stringify(program.compile()));
+  const plan = JSON.parse(JSON.stringify(program.plan));
   deepStrictEqual(await program(inputs), expected);
   deepStrictEqual(await run(sqliteSend(raw), plan, inputs), expected);
 };
@@ -95,18 +101,23 @@ const alike = async (program, inputs, direct) => {
 const listed = define(
   db,
   {
-    names: "string[]",
-    role: { type: "enum", values: ["admin", "editor"], optional: true },
-    by: "order",
-    take: "int?",
-    last: "int",
+    input: {
+      names: "string[]",
+      role: { type: "enum", values: ["admin", "editor"], optional: true },
+      by: "order",
+      take: "int?",
+      last: "int",
+    },
   },
-  ({ names, role, by, take, last }) =>
+  ({ db, input }) =>
     db.author.findMany({
-      where: { name: { in: names }, OR: [{ role }, { price: "2.25" }] },
-      orderBy: { name: by },
-      take,
-      include: { posts: { orderBy: { id: "asc" }, take: last } },
+      where: {
+        name: { in: input.names },
+        OR: [{ role: input.role }, { price: "2.25" }],
+      },
+      orderBy: { name: input.by },
+      take: input.take,
+      include: { posts: { orderBy: { id: "asc" }, take: input.last } },
     })
 );
 await alike(
@@ -136,9 +147,9 @@ await alike(
 );
 
 await alike(
-  define(db, { since: "dateTime" }, ({ since }) =>
+  define(db, { input: { since: "dateTime" } }, ({ db, input }) =>
     db.author.aggregate({
-      where: { at: { gte: since } },
+      where: { at: { gte: input.since } },
       _sum: { price: true, big: true },
       _count: true,
     })
@@ -153,8 +164,8 @@ await alike(
 
 throws(
   () =>
-    define(db, { x: "string" }, ({ x }) =>
-      db.author.findMany({ where: { id: x } })
+    define(db, { input: { x: "string" } }, ({ db, input }) =>
+      db.author.findMany({ where: { id: input.x } })
     ),
   /Input 'x' at 'where\.id' is string, and its column takes int/
 );
@@ -168,26 +179,30 @@ await db.account.createMany({
 });
 const transferred = define(
   db,
-  { from: "string", to: "string", amount: "int" },
-  ({ from, to, amount }, step) => {
+  { input: { from: "string", to: "string", amount: "int" } },
+  ({ db, input, step }) => {
     const debit = step(
       db.account.update({
-        where: { id: from, balance: { gte: amount } },
-        data: { balance: { decrement: amount } },
+        where: { id: input.from, balance: { gte: input.amount } },
+        data: { balance: { decrement: input.amount } },
       })
     );
     step(
       db.account.update({
-        where: { id: to },
-        data: { balance: { increment: amount } },
+        where: { id: input.to },
+        data: { balance: { increment: input.amount } },
       })
     );
     return step(
-      db.transfer.create({ data: { amount, actorId: debit.ownerId } })
+      db.transfer.create({
+        data: { amount: input.amount, actorId: debit.ownerId },
+      })
     );
   }
 );
-const wired = JSON.parse(JSON.stringify(transferred.compile()));
+const { plan: made } = transferred;
+strictEqual(transferred.plan, made);
+const wired = JSON.parse(JSON.stringify(made));
 const inputs = { from: "a", to: "b", amount: 50 };
 const ways = [
   () => transferred(inputs),
@@ -241,19 +256,21 @@ const governed = createClient({ schema: { project }, client: raw })
   );
 const ann = { userId: "ann", role: "user" };
 const both = async (program, given, server) => {
-  const plan = JSON.parse(JSON.stringify(program.compile()));
+  const plan = JSON.parse(JSON.stringify(program.plan));
   return [
     await program(given, server),
     await run(sqliteSend(raw), plan, given, server),
   ];
 };
-const seen = define(governed, { name: "bound:string" }, ({ name }) =>
+const seen = define(governed, { server: { name: "string" } }, ({ server }) =>
   governed.project.findMany({
-    where: { name: { not: name } },
+    where: { name: { not: server.name } },
     orderBy: { id: "asc" },
     include: { $access: ["edit"] },
   })
 );
+deepStrictEqual("with" in listed, false);
+const asAnn = seen.with({ actor: ann, name: "three" });
 const visible = await governed.$as(ann).project.findMany({
   where: { name: { not: "three" } },
   orderBy: { id: "asc" },
@@ -265,15 +282,31 @@ deepStrictEqual(
 );
 for (const rows of await both(seen, {}, { actor: ann, name: "three" }))
   deepStrictEqual(rows, visible);
+deepStrictEqual(await asAnn(), visible);
+await rejects(seen.with(null)(), { name: "ValidationError" });
 
-const gated = define(governed, { id: "string" }, (where) =>
-  governed.project.findUnique({ where, select: { budget: true } })
+// Its caller and its server name their values apart.
+const apart = define(
+  db,
+  { input: { id: "int" }, server: { id: "int" } },
+  ({ db, input, server }) =>
+    db.author.findMany({
+      where: { id: { gte: input.id, lte: server.id } },
+      select: { id: true },
+      orderBy: { id: "asc" },
+    })
+);
+for (const rows of await both(apart, { id: 2 }, { id: 3 }))
+  deepStrictEqual(rows, [{ id: 2 }, { id: 3 }]);
+
+const gated = define(governed, { input: { id: "string" } }, ({ input }) =>
+  governed.project.findUnique({ where: input, select: { budget: true } })
 );
 deepStrictEqual(await both(gated, { id: "p1" }, { actor: ann }), [
   { budget: 1 },
   { budget: 1 },
 ]);
-const gatedPlan = JSON.parse(JSON.stringify(gated.compile()));
+const gatedPlan = JSON.parse(JSON.stringify(gated.plan));
 const unread = await governed
   .$as(ann)
   .project.findUnique({ where: { id: "p2" }, select: { budget: true } })
@@ -305,10 +338,10 @@ throws(
   /Define a program on the unbound client/
 );
 
-const removed = define(governed, { id: "string" }, (where) =>
-  governed.project.delete({ where, select: { id: true } })
+const removed = define(governed, { input: { id: "string" } }, ({ input }) =>
+  governed.project.delete({ where: input, select: { id: true } })
 );
-const removal = JSON.parse(JSON.stringify(removed.compile()));
+const removal = JSON.parse(JSON.stringify(removed.plan));
 await rejects(run(sqliteSend(raw), removal, { id: "p2" }, { actor: ann }), {
   name: "ProgramError",
   code: "NOT_FOUND",
@@ -340,9 +373,10 @@ const checked = checkPrograms(
   {
     transferred: () => transferred,
     counted: (on) => define(on, () => on.author.count()),
-    broken: () => define(db, { unused: "int" }, () => db.post.count()),
+    broken: () =>
+      define(db, { input: { unused: "int" } }, ({ db }) => db.post.count()),
   },
-  { transferred: wired }
+  { transferred: wired, gone: wired }
 );
 deepStrictEqual(
   checked.entries.map(({ name, status }) => [name, status]),
@@ -352,4 +386,13 @@ deepStrictEqual(
     ["broken", "broken"],
   ]
 );
-deepStrictEqual(checked.ok, false);
+deepStrictEqual(checked.compiles, false);
+deepStrictEqual(
+  checked.added.map(({ name }) => name),
+  ["counted"]
+);
+deepStrictEqual(checked.removed, ["gone"]);
+throws(
+  () => define(db, { from: "string" }, () => db.post.count()),
+  /under `input` and `server`, not 'from'/
+);

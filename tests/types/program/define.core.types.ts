@@ -1,5 +1,5 @@
 /**
- * What a caller writes: `define(db, inputs, build)` with nothing annotated,
+ * What a caller writes: `define(db, params, build)` with nothing annotated,
  * and the exact inputs and answer the program then has.
  */
 import { createClient } from "@client/client";
@@ -17,6 +17,14 @@ import {
   type InputSpec,
   type InputString,
   type PlanFingerprint,
+  type Program,
+  type ProgramContext,
+  type ProgramParams,
+  type ProgramStep,
+  type ProgramValues,
+  type ServerShape,
+  type ServerSpec,
+  type ServerString,
 } from "@src/program";
 import { pgSend, run } from "@src/program/run-entry";
 import type { StepTag } from "@src/program/step";
@@ -59,22 +67,28 @@ const db = createClient({ driver, schema: { user, post } });
 const feed = define(
   db,
   {
-    ownerId: "string",
-    roles: { type: "enum", values: ["admin", "editor"], list: true },
-    nick: "string | null?",
-    since: "dateTime?",
-    by: "order",
-    take: "int?",
+    input: {
+      ownerId: "string",
+      roles: { type: "enum", values: ["admin", "editor"], list: true },
+      nick: "string | null?",
+      since: "dateTime?",
+      by: "order",
+      take: "int?",
+    },
   },
-  ({ ownerId, roles, nick, since, by, take }) =>
+  ({ db, input }) =>
     db.post.findMany({
       where: {
-        authorId: ownerId,
-        author: { nick, role: { in: roles }, at: { gte: since } },
+        authorId: input.ownerId,
+        author: {
+          nick: input.nick,
+          role: { in: input.roles },
+          at: { gte: input.since },
+        },
       },
       select: { id: true, author: { select: { name: true, price: true } } },
-      orderBy: { title: by },
-      take,
+      orderBy: { title: input.by },
+      take: input.take,
     })
 );
 
@@ -94,7 +108,7 @@ export async function answersWhatTheOperationAnswers() {
   const rows = await feed({ ownerId: "a", roles: ["admin"], by: "asc" });
   const exact: Equal<typeof rows, FeedRow[]> = true;
 
-  const plan = feed.compile();
+  const plan = feed.plan;
   const typed: Equal<
     typeof plan,
     CompiledPlan<FeedInput, FeedRow[], Nothing>
@@ -110,23 +124,28 @@ export async function answersWhatTheOperationAnswers() {
 }
 
 export async function everyVerbKeepsItsAnswer() {
-  const one = define(db, { id: "string" }, ({ id }) =>
-    db.user.findUnique({ where: { id }, select: { nick: true } })
+  const one = define(db, { input: { id: "string" } }, ({ db, input }) =>
+    db.user.findUnique({ where: { id: input.id }, select: { nick: true } })
   );
   const found = await one({ id: "a" });
   const nullable: Equal<typeof found, { nick: string | null } | null> = true;
 
-  const sure = define(db, { id: "string" }, ({ id }) =>
-    db.user.findUniqueOrThrow({ where: { id }, select: { nick: true } })
+  const sure = define(db, { input: { id: "string" } }, ({ db, input }) =>
+    db.user.findUniqueOrThrow({
+      where: { id: input.id },
+      select: { nick: true },
+    })
   );
   const there = await sure({ id: "a" });
   const present: Equal<typeof there, { nick: string | null }> = true;
 
-  const counted = await define(db, {}, () => db.user.count())();
+  const counted = await define(db, ({ db }) => db.user.count())();
   const number: Equal<typeof counted, number> = true;
 
-  const known = await define(db, { name: "string" }, (where) =>
-    db.user.exist({ where })
+  const known = await define(
+    db,
+    { input: { name: "string" } },
+    ({ db, input }) => db.user.exist({ where: input })
   )({ name: "a" });
   const flag: Equal<typeof known, boolean> = true;
   return [nullable, present, number, flag];
@@ -135,23 +154,25 @@ export async function everyVerbKeepsItsAnswer() {
 const every = define(
   db,
   {
-    string: "string",
-    int: "int",
-    number: "number",
-    boolean: "boolean",
-    bigint: "bigint",
-    decimal: "decimal",
-    dateTime: "dateTime",
-    date: "date",
-    time: "time",
-    blob: "blob",
-    json: "json",
-    enum: ["a", "b"],
-    order: "order",
-    ints: "int[]",
-    maybe: "int[] | null?",
+    input: {
+      string: "string",
+      int: "int",
+      number: "number",
+      boolean: "boolean",
+      bigint: "bigint",
+      decimal: "decimal",
+      dateTime: "dateTime",
+      date: "date",
+      time: "time",
+      blob: "blob",
+      json: "json",
+      enum: { type: "enum", values: ["a", "b"] },
+      order: "order",
+      ints: "int[]",
+      maybe: "int[] | null?",
+    },
   },
-  () => db.user.count()
+  ({ db }) => db.user.count()
 );
 type Every = Parameters<typeof every>[0];
 
@@ -189,43 +210,43 @@ export const refused = () => [
   feed({ ownerId: "a", roles: [], by: "asc", skip: 1 }),
   // @ts-expect-error no input at all
   feed(),
-  define(db, { x: "string" }, ({ x }) =>
+  define(db, { input: { x: "string" } }, ({ db, input }) =>
     // @ts-expect-error a text where the column holds a number
-    db.user.findMany({ where: { age: x } })
+    db.user.findMany({ where: { age: input.x } })
   ),
-  define(db, { x: "string" }, (inputs) =>
+  define(db, { input: { x: "string" } }, ({ db, input }) =>
     // @ts-expect-error an input it does not declare
-    db.user.findMany({ where: { name: inputs.y } })
+    db.user.findMany({ where: { name: input.y } })
   ),
   // @ts-expect-error an answer that is no operation
-  define(db, {}, () => Promise.resolve([])),
+  define(db, () => Promise.resolve([])),
   // @ts-expect-error an answer that is no operation
-  define(db, {}, () => ({ a: 1 })),
-  define(db, {}, (_, step) => {
+  define(db, () => ({ a: 1 })),
+  define(db, ({ step }) => {
     // @ts-expect-error a step that is no operation
     step(Promise.resolve([]));
   }),
-  define(db, {}, (_, step) => {
+  define(db, ({ db, step }) => {
     const found = step(db.user.findUnique({ where: { id: "a" } }));
     // @ts-expect-error a row that may not be there
     step(db.post.deleteMany({ where: { authorId: found.id } }));
   }),
-  define(db, {}, (_, step) => {
+  define(db, ({ db, step }) => {
     const made = step(db.user.findFirstOrThrow({ select: { id: true } }));
     // @ts-expect-error a field that is not selected
     step(db.post.deleteMany({ where: { title: made.name } }));
   }),
-  define(db, {}, (_, step) => {
+  define(db, ({ db, step }) => {
     const made = step(db.user.findFirstOrThrow());
     // @ts-expect-error a text where the column holds a number
     step(db.user.updateMany({ data: { age: made.name } }));
   }),
-  define(db, {}, (_, step) => {
+  define(db, ({ db, step }) => {
     const several = step(db.user.findMany());
     // @ts-expect-error rows, none of which it names
     step(db.post.deleteMany({ where: { authorId: several.id } }));
   }),
-  define(db, {}, (_, step) => {
+  define(db, ({ db, step }) => {
     const many = step(db.user.count());
     // @ts-expect-error a number, which is no row
     step(db.user.updateMany({ data: { age: many } }));
@@ -234,7 +255,7 @@ export const refused = () => [
     // @ts-expect-error a boolean, which is no row
     step(db.user.updateMany({ data: { name: nothing ? known : known } }));
   }),
-  define(db, {}, (_, step) => {
+  define(db, ({ db, step }) => {
     const made = step(db.user.findFirstOrThrow({ include: { posts: true } }));
     // @ts-expect-error a relation
     made.posts;
@@ -253,7 +274,7 @@ export const refused = () => [
 ];
 
 /** Every scalar whose value a step can pass on, with its own type. */
-export const passedOn = define(db, {}, (_, step) => {
+export const passedOn = define(db, ({ db, step }) => {
   const row = step(db.user.findFirstOrThrow({ include: { posts: true } }));
   const names: Equal<
     keyof Omit<typeof row, keyof StepTag<unknown>>,
@@ -290,24 +311,26 @@ const bank = createClient({
 
 export const transfer = define(
   bank,
-  { from: "string", to: "string", amount: "int" },
-  ({ from, to, amount }, step) => {
+  { input: { from: "string", to: "string", amount: "int" } },
+  ({ input, step }) => {
     const debit = step(
       bank.account.update({
-        where: { id: from, balance: { gte: amount } },
-        data: { balance: { decrement: amount } },
+        where: { id: input.from, balance: { gte: input.amount } },
+        data: { balance: { decrement: input.amount } },
       })
     );
     const owner: Equal<typeof debit.ownerId, string> = true;
     const left: Equal<typeof debit.balance, number> = true;
     step(
       bank.account.update({
-        where: { id: owner && left ? to : to },
-        data: { balance: { increment: amount } },
+        where: { id: owner && left ? input.to : input.to },
+        data: { balance: { increment: input.amount } },
       })
     );
     return step(
-      bank.transfer.create({ data: { amount, actorId: debit.ownerId } })
+      bank.transfer.create({
+        data: { amount: input.amount, actorId: debit.ownerId },
+      })
     );
   }
 );
@@ -324,40 +347,52 @@ export function aProgramAnswersWithWhatItReturns() {
     [inputs: TransferInput]
   > = true;
   const answers: Equal<Awaited<ReturnType<typeof transfer>>, Transfer> = true;
-  const plan = transfer.compile();
+  const plan = transfer.plan;
   const typed: Equal<
     typeof plan,
     CompiledPlan<TransferInput, Transfer, Nothing>
   > = true;
 
   type Account = { id: string; ownerId: string; balance: number };
-  const earlier = define(bank, { id: "string" }, ({ id }, step) => {
-    const gone = step(bank.account.delete({ where: { id } }));
-    step(bank.transfer.deleteMany({ where: { actorId: gone.ownerId } }));
-    return gone;
-  });
+  const earlier = define(
+    bank,
+    { input: { id: "string" } },
+    ({ input, step }) => {
+      const gone = step(bank.account.delete({ where: { id: input.id } }));
+      step(bank.transfer.deleteMany({ where: { actorId: gone.ownerId } }));
+      return gone;
+    }
+  );
   const first: Equal<Awaited<ReturnType<typeof earlier>>, Account> = true;
 
-  const trailing = define(bank, { id: "string" }, ({ id }, step) => {
-    const gone = step(bank.account.delete({ where: { id } }));
-    return bank.transfer.findMany({ where: { actorId: gone.ownerId } });
-  });
+  const trailing = define(
+    bank,
+    { input: { id: "string" } },
+    ({ input, step }) => {
+      const gone = step(bank.account.delete({ where: { id: input.id } }));
+      return bank.transfer.findMany({ where: { actorId: gone.ownerId } });
+    }
+  );
   const last: Equal<Awaited<ReturnType<typeof trailing>>, Transfer[]> = true;
 
-  const nothing = define(bank, { id: "string" }, ({ id }, step) => {
-    step(bank.account.delete({ where: { id } }));
-  });
+  const nothing = define(
+    bank,
+    { input: { id: "string" } },
+    ({ input, step }) => {
+      step(bank.account.delete({ where: { id: input.id } }));
+    }
+  );
   const silent: Equal<Awaited<ReturnType<typeof nothing>>, void> = true;
 
-  const maybe = define(bank, { id: "string" }, ({ id }, step) =>
-    step(bank.account.findUnique({ where: { id } }))
+  const maybe = define(bank, { input: { id: "string" } }, ({ input, step }) =>
+    step(bank.account.findUnique({ where: { id: input.id } }))
   );
   const nullable: Equal<
     Awaited<ReturnType<typeof maybe>>,
     Account | null
   > = true;
 
-  const counted = define(bank, {}, (_, step) =>
+  const counted = define(bank, ({ step }) =>
     step(bank.account.updateMany({ data: { balance: 0 } }))
   );
   const count: Equal<
@@ -405,8 +440,12 @@ interface Governed {
 export async function aGovernedProgramTakesItsActorFromTheServer() {
   const renamed = define(
     governed,
-    { id: "string", name: "string" },
-    ({ id, name }) => governed.project.update({ where: { id }, data: { name } })
+    { input: { id: "string", name: "string" } },
+    ({ input }) =>
+      governed.project.update({
+        where: { id: input.id },
+        data: { name: input.name },
+      })
   );
   type Inputs = { id: string; name: string };
   const takes: Equal<
@@ -418,21 +457,21 @@ export async function aGovernedProgramTakesItsActorFromTheServer() {
   const inputs = { id: "p", name: "n" };
   const actor = { userId: "u", role: "admin" } as const;
   const row = await renamed(inputs, { actor, scopes: ["project.edit"] });
-  const away = await run(pgSend(pool), renamed.compile(), inputs, { actor });
+  const away = await run(pgSend(pool), renamed.plan, inputs, { actor });
   const same: Equal<typeof row, typeof away> = true;
   const name: Equal<typeof row.name, string> = true;
 
   // @ts-expect-error -- its actor is the server's to give
   await renamed(inputs);
   // @ts-expect-error -- and as much where there is no VibORM
-  await run(pgSend(pool), renamed.compile(), inputs);
+  await run(pgSend(pool), renamed.plan, inputs);
   // @ts-expect-error -- an actor is no input
   await renamed({ ...inputs, actor }, { actor });
   // @ts-expect-error -- an actor's role is one of its own
   await renamed(inputs, { actor: { userId: "u", role: "root" } });
   // @ts-expect-error -- a scope names an action of a model
   await renamed(inputs, { actor, scopes: ["project.erase"] });
-  await run(pgSend(pool), renamed.compile(), inputs, {
+  await run(pgSend(pool), renamed.plan, inputs, {
     actor,
     // @ts-expect-error -- there too
     scopes: ["project.erase"],
@@ -452,7 +491,7 @@ export async function whatAnExtensionBindsIsTheServers() {
       })
     )
   );
-  const listed = define(mine, {}, () => mine.project.count());
+  const listed = define(mine, () => mine.project.count());
   interface Server {
     // `v.object` asks for no member unless it is told to.
     readonly who: { id?: string | undefined };
@@ -461,7 +500,7 @@ export async function whatAnExtensionBindsIsTheServers() {
   }
   type Given = NonNullable<Parameters<typeof listed>[1]>;
   const takes: Equal<Given, Server> = true;
-  const plan = listed.compile();
+  const plan = listed.plan;
   await listed({}, { who: { id: "a" } });
   await listed({}, { who: { id: "a" }, tag: "x", team: "t" });
   await run(pgSend(pool), plan, {}, { who: { id: "a" } });
@@ -482,11 +521,11 @@ export async function whatAnExtensionBindsIsTheServers() {
   const lone = plain.$extends(
     extension("lone", args({ tag: bound(v.string()) }))
   );
-  const counted = define(lone, {}, () => lone.project.count());
+  const counted = define(lone, () => lone.project.count());
   await counted();
   await counted({}, { tag: "x" });
-  const both = define(lone, { ownerId: "bound:string" }, (where) =>
-    lone.project.count({ where })
+  const both = define(lone, { server: { ownerId: "string" } }, ({ server }) =>
+    lone.project.count({ where: server })
   );
   await both({}, { ownerId: "o" });
   await both({}, { ownerId: "o", tag: "x" });
@@ -497,14 +536,17 @@ export async function aBoundInputIsTheServers() {
   const owned = define(
     plain,
     {
-      name: "string",
-      ownerId: "bound:string",
-      ids: "bound:string[]?",
-      seen: "bound:dateTime | null",
+      input: { name: "string" },
+      server: { ownerId: "string", ids: "string[]?", seen: "dateTime | null" },
     },
-    ({ name, ownerId, ids, seen }) =>
+    ({ input, server }) =>
       plain.project.findMany({
-        where: { name, ownerId, id: { in: ids }, deletedAt: seen },
+        where: {
+          name: input.name,
+          ownerId: server.ownerId,
+          id: { in: server.ids },
+          deletedAt: server.seen,
+        },
         select: { id: true },
       })
   );
@@ -517,7 +559,7 @@ export async function aBoundInputIsTheServers() {
     Parameters<typeof owned>,
     [inputs: { name: string }, server: Server]
   > = true;
-  const plan = owned.compile();
+  const plan = owned.plan;
   const typed: Equal<
     typeof plan,
     CompiledPlan<{ name: string }, { id: string }[], Server>
@@ -535,16 +577,18 @@ export async function aBoundInputIsTheServers() {
   await run(pgSend(pool), plan, { name: "n" });
 
   // Both, where the client has an actor and the program a bound input.
-  const both = define(governed, { ownerId: "bound:string" }, (where) =>
-    governed.project.findMany({ where })
+  const both = define(
+    governed,
+    { server: { ownerId: "string" } },
+    ({ server }) => governed.project.findMany({ where: server })
   );
   type Both = NonNullable<Parameters<typeof both>[1]>;
   const keys: Equal<keyof Both, "actor" | "scopes" | "ownerId"> = true;
   const none: Equal<Parameters<typeof both>[0], Record<never, never>> = true;
 
   // Where nothing of it is required, a call says nothing of it.
-  const lone = define(plain, { ownerId: "bound:string?" }, (where) =>
-    plain.project.count({ where })
+  const lone = define(plain, { server: { ownerId: "string?" } }, ({ server }) =>
+    plain.project.count({ where: server })
   );
   await lone();
   await lone({}, { ownerId: "o" });
@@ -552,26 +596,26 @@ export async function aBoundInputIsTheServers() {
 }
 
 export async function aSoftDeletedModelKeepsItsOwnVerbs() {
-  const kept = define(soft, { id: "string" }, ({ id }) =>
-    soft.project.findMany({ where: { id }, deleted: "with" })
+  const kept = define(soft, { input: { id: "string" } }, ({ input }) =>
+    soft.project.findMany({ where: { id: input.id }, deleted: "with" })
   );
   const takes: Equal<Parameters<typeof kept>, [inputs: { id: string }]> = true;
   const rows = await kept({ id: "p" });
   const listed: Equal<(typeof rows)[number]["name"], string> = true;
 
-  const back = define(soft, { id: "string" }, (where) =>
-    soft.project.restore({ where })
+  const back = define(soft, { input: { id: "string" } }, ({ input }) =>
+    soft.project.restore({ where: input })
   );
   const row = await back({ id: "p" });
   const restored: Equal<typeof row.id, string> = true;
 
-  const gone = define(soft, { id: "string" }, (where) =>
-    soft.project.purgeMany({ where })
+  const gone = define(soft, { input: { id: "string" } }, ({ input }) =>
+    soft.project.purgeMany({ where: input })
   );
   const purged = await gone({ id: "p" });
   const counted: Equal<typeof purged, { count: number }> = true;
 
-  define(soft, {}, () =>
+  define(soft, () =>
     // @ts-expect-error -- a delete hides rows `with` the others, or `only`
     soft.project.findMany({ deleted: "all" })
   );
@@ -591,23 +635,27 @@ export function aTextSaysItsModifiers() {
   const texts = define(
     db,
     {
-      maybe: "string?",
-      list: "string[]",
-      lists: "string[]?",
-      nullable: "string | null",
-      either: "string | null?",
-      listed: "string[] | null",
-      all: "string[] | null?",
-      at: "dateTime?",
-      by: "order",
-      last: "order?",
-      status: ["draft", "live"],
-      org: "bound:string",
-      orgs: "bound:string[]",
-      team: "bound:string | null",
-      seat: "bound:string | null?",
-      rows: "bound:int[] | null?",
-      who: "bound:string?",
+      input: {
+        maybe: "string?",
+        list: "string[]",
+        lists: "string[]?",
+        nullable: "string | null",
+        either: "string | null?",
+        listed: "string[] | null",
+        all: "string[] | null?",
+        at: "dateTime?",
+        by: "order",
+        last: "order?",
+        status: { type: "enum", values: ["draft", "live"] },
+      },
+      server: {
+        org: "string",
+        orgs: "string[]",
+        team: "string | null",
+        seat: "string | null?",
+        rows: "int[] | null?",
+        who: "string?",
+      },
     },
     count
   );
@@ -646,24 +694,22 @@ export function anObjectSaysTheSame() {
   const objects = define(
     db,
     {
-      id: { type: "string" },
-      off: {
-        type: "string",
-        optional: false,
-        nullable: false,
-        list: false,
-        bound: false,
+      input: {
+        id: { type: "string" },
+        off: { type: "string", optional: false, nullable: false, list: false },
+        status: {
+          type: "enum",
+          values: ["draft", "live"],
+          optional: true,
+          list: true,
+        },
+        by: { type: "order", optional: true },
+        price: { type: "decimal", nullable: true },
       },
-      status: {
-        type: "enum",
-        values: ["draft", "live"],
-        optional: true,
-        list: true,
+      server: {
+        org: { type: "enum", values: ["a", "b"], nullable: true },
+        at: { type: "dateTime", optional: true },
       },
-      by: { type: "order", optional: true },
-      price: { type: "decimal", nullable: true },
-      org: { type: "enum", values: ["a", "b"], bound: true, nullable: true },
-      at: { type: "dateTime", bound: true, optional: true },
     },
     count
   );
@@ -684,10 +730,10 @@ export function anObjectSaysTheSame() {
 
   const declared = {
     ids: "int[]",
-    status: ["draft", "live"],
+    status: { type: "enum", values: ["draft", "live"] },
     name: { type: "string", optional: true },
   } as const;
-  const shared = define(db, declared, count);
+  const shared = define(db, { input: declared }, count);
   const kept: Equal<
     InputsOf<typeof shared>,
     { ids: number[]; status: "draft" | "live"; name?: string | undefined }
@@ -695,17 +741,27 @@ export function anObjectSaysTheSame() {
   return [inputs, server, kept];
 }
 
-/** A shape made from data: any name, of any input, on either side. */
+/** A shape made from data: any name, of any input, in either section. */
 export async function aShapeThatIsNotKnown(
   specs: Record<string, InputSpec>,
   objects: Record<string, InputObject>,
-  shape: InputShape
+  shape: InputShape,
+  server: Record<string, ServerSpec>,
+  params: ProgramParams
 ) {
-  const program = define(db, specs, count);
+  const program = define(db, { input: specs }, count);
   await program({ id: "a", ids: [1, 2], none: null });
+  // @ts-expect-error -- it takes nothing of its server
   await program({ id: "a" }, { orgId: "o" });
-  await define(db, objects, count)({ id: "a", at: new Date() });
-  const any = define(db, shape, count);
+  const given = define(db, { input: specs, server }, count);
+  await given({ id: "a" }, { orgId: "o", ids: [1], none: null });
+  await given.with({ orgId: "o" })({ id: "a" });
+  // @ts-expect-error -- no value of a server is a function
+  await given({}, { orgId: () => 1 });
+  // Whatever it takes, where not even its sections are known.
+  await define(db, params, count)({ id: "a" }, { orgId: "o" });
+  await define(db, { input: objects }, count)({ id: "a", at: new Date() });
+  const any = define(db, { input: shape }, count);
   const answer: Equal<Awaited<ReturnType<typeof any>>, number> = true;
   const open: Equal<
     string extends keyof InputsOf<typeof any> ? 1 : 0,
@@ -718,29 +774,42 @@ export async function aShapeThatIsNotKnown(
 
 /** A modifier that is a flag says either; the literal ones stay exact. */
 export async function aFlagThatIsNotKnown(flag: boolean) {
-  const sided = define(db, { x: { type: "int", bound: flag } }, count);
-  await sided({ x: 1 });
-  await sided({}, { x: 1 });
-  // @ts-expect-error -- on either side, it is a number
-  await sided({ x: "1" });
-  // @ts-expect-error -- there too
-  await sided({}, { x: "1" });
-
   const flagged = define(
     db,
     {
-      list: { type: "int", list: flag },
-      nullable: { type: "int", nullable: flag },
-      optional: { type: "int", optional: flag },
-      both: { type: "enum", values: ["a", "b"], list: flag, nullable: flag },
-      on: { type: "int", optional: true, nullable: true, list: true },
-      off: { type: "int", optional: false, nullable: false, list: false },
-      none: { type: "int" },
-      unsaid: { type: "int", optional: undefined },
-      text: "int",
+      input: {
+        list: { type: "int", list: flag },
+        nullable: { type: "int", nullable: flag },
+        optional: { type: "int", optional: flag },
+        both: { type: "enum", values: ["a", "b"], list: flag, nullable: flag },
+        on: { type: "int", optional: true, nullable: true, list: true },
+        off: { type: "int", optional: false, nullable: false, list: false },
+        none: { type: "int" },
+        unsaid: { type: "int", optional: undefined },
+        text: "int",
+      },
     },
     count
   );
+  const given = define(
+    db,
+    {
+      server: {
+        list: { type: "int", list: flag },
+        nullable: { type: "int", nullable: flag },
+        optional: { type: "int", optional: flag },
+      },
+    },
+    count
+  );
+  const server: Equal<
+    ServerOf<typeof given>,
+    {
+      list: number | number[];
+      nullable: number | null;
+      optional?: number | undefined;
+    }
+  > = true;
   const inputs: Equal<
     InputsOf<typeof flagged>,
     {
@@ -755,25 +824,27 @@ export async function aFlagThatIsNotKnown(flag: boolean) {
       on?: number[] | null | undefined;
     }
   > = true;
-  return inputs;
+  return [inputs, server];
 }
 
 /** Objects of any name, as dynamic as {@link aShapeThatIsNotKnown}'s specs. */
 export async function objectsThatAreNotKnown(
   objects: Record<string, InputObject>
 ) {
-  const program = define(db, objects, count);
+  const program = define(db, { input: objects }, count);
   await program({ x: 1 });
-  await program({}, { x: 1 });
-  await program({ x: [1, 2], y: null }, { z: new Date() });
+  await program({ x: [1, 2], y: null, z: new Date() });
 }
 
 /** A function over any shape needs no cast, and keeps what it is given. */
 export async function aShapeThatIsAParameter() {
-  function wrapped<const TShape extends InputShape>(shape: TShape) {
-    return define(db, shape, () => db.post.count());
+  function wrapped<const P extends ProgramParams>(params: P) {
+    return define(db, params, ({ db }) => db.post.count());
   }
-  const program = wrapped({ ids: "int[]", name: "string?", org: "bound:int" });
+  const program = wrapped({
+    input: { ids: "int[]", name: "string?" },
+    server: { org: "int" },
+  });
   const takes: Equal<
     Parameters<typeof program>,
     [
@@ -784,9 +855,30 @@ export async function aShapeThatIsAParameter() {
   const answer: Equal<Awaited<ReturnType<typeof program>>, number> = true;
   // @ts-expect-error -- each input is of its own type
   await program({ ids: ["a"] }, { org: 1 });
+  await program.with({ org: 1 })({ ids: [1] });
   // @ts-expect-error a type that is misspelt
-  wrapped({ x: "strng" });
-  return [takes, answer];
+  wrapped({ input: { x: "strng" } });
+  // @ts-expect-error a direction the server gives
+  wrapped({ server: { x: "order" } });
+
+  const alone = wrapped({ input: { id: "string" } });
+  const lone: Equal<
+    typeof alone,
+    Program<{ id: string }, number, Record<never, never>>
+  > = true;
+  // One section of a shape that is a parameter.
+  function of<const T extends InputShape, const U extends ServerShape>(
+    input: T,
+    server: U
+  ) {
+    return define(db, { input, server }, count);
+  }
+  const both = of({ id: "string" }, { id: "int?" });
+  const apart: Equal<
+    Parameters<typeof both>,
+    [inputs: { id: string }, server?: { id?: number | undefined }]
+  > = true;
+  return [takes, answer, lone, apart];
 }
 
 /** A scalar named as a protocol is one: a step is awaited by no one. */
@@ -797,7 +889,7 @@ export const passesOnProtocolNames = () => {
     toJSON: s.string(),
   });
   const odds = createClient({ driver, schema: { odd } });
-  return define(odds, (step) => {
+  return define(odds, ({ step }) => {
     const row = step(odds.odd.findUniqueOrThrow({ where: { id: 1 } }));
     const next: Equal<typeof row.then, string> = true;
     const data: Equal<typeof row.toJSON, string> = true;
@@ -809,49 +901,93 @@ export const passesOnProtocolNames = () => {
 
 export const everyText: InputString[] = [
   "string",
-  "bound:blob[] | null?",
+  "blob[] | null?",
   "order?",
+  // @ts-expect-error -- what the server gives is declared under `server`
+  "bound:string",
   // @ts-expect-error -- the marks have one order
   "string?[]",
   // @ts-expect-error -- as the scalar of `s` is named
   "datetime",
 ];
 
+export const everyServerText: ServerString[] = [
+  "string",
+  "blob[] | null?",
+  // @ts-expect-error -- a direction is its caller's to choose
+  "order",
+];
+
 declare const named: unique symbol;
+/** A program declares its parameters in two sections, and in no other way. */
+export const refusedParams = () => [
+  // @ts-expect-error the inputs alone, without their section
+  define(db, { id: "string" }, count),
+  // @ts-expect-error a section that is misspelt
+  define(db, { inputs: { id: "string" } }, count),
+  // @ts-expect-error a key that is no section
+  define(db, { input: { id: "string" }, extra: {} }, count),
+  // @ts-expect-error there too, beside both
+  define(db, { input: {}, server: {}, extra: 1 }, count),
+  // @ts-expect-error a key that is a symbol
+  define(db, { [named]: { id: "string" } }, count),
+  // @ts-expect-error a section that is no object of names
+  define(db, { input: "string" }, count),
+];
+
 export const refusedInputs = () => [
+  // @ts-expect-error a bare list of values
+  define(db, { input: { x: ["a", "b"] } }, count),
+  // @ts-expect-error there too
+  define(db, { server: { x: ["a", "b"] } }, count),
+  // @ts-expect-error what the server gives, in its caller's section
+  define(db, { input: { x: "bound:string" } }, count),
+  // @ts-expect-error nor is it said so in its own
+  define(db, { server: { x: "bound:string" } }, count),
+  // @ts-expect-error there too, as an object
+  define(db, { input: { x: { type: "string", bound: true } } }, count),
+  // @ts-expect-error nor in its own
+  define(db, { server: { x: { type: "string", bound: true } } }, count),
+  // @ts-expect-error a direction the server gives, as an object
+  define(db, { server: { x: { type: "order" } } }, count),
+  // @ts-expect-error a name of the server's that is a symbol
+  define(db, { server: { [named]: "int" } }, count),
   // @ts-expect-error a type that is misspelt
-  define(db, { x: "strng" }, count),
+  define(db, { input: { x: "strng" } }, count),
   // @ts-expect-error a list of directions
-  define(db, { x: "order[]" }, count),
+  define(db, { input: { x: "order[]" } }, count),
   // @ts-expect-error a direction the server gives
-  define(db, { x: "bound:order" }, count),
+  define(db, { server: { x: "order" } }, count),
   // @ts-expect-error an enum of nothing
-  define(db, { x: [] }, count),
+  define(db, { input: { x: { type: "enum", values: [] } } }, count),
   // @ts-expect-error an enum value that is no text
-  define(db, { x: ["a", 1] }, count),
+  define(db, { input: { x: { type: "enum", values: ["a", 1] } } }, count),
   // @ts-expect-error a type no object has
-  define(db, { x: { type: "strng" } }, count),
+  define(db, { input: { x: { type: "strng" } } }, count),
   // @ts-expect-error a name that is a symbol
-  define(db, { [named]: "int" }, count),
+  define(db, { input: { [named]: "int" } }, count),
   // @ts-expect-error a modifier a direction does not take
-  define(db, { x: { type: "order", list: true } }, count),
+  define(db, { input: { x: { type: "order", list: true } } }, count),
   // @ts-expect-error a modifier that is no boolean
-  define(db, { x: { type: "string", optional: "true" } }, count),
+  define(db, { input: { x: { type: "string", optional: "true" } } }, count),
   // @ts-expect-error an enum without its values
-  define(db, { x: { type: "enum" } }, count),
+  define(db, { input: { x: { type: "enum" } } }, count),
   // @ts-expect-error the values of what is no enum
-  define(db, { x: { type: "string", values: ["a"] } }, count),
+  define(db, { input: { x: { type: "string", values: ["a"] } } }, count),
 ];
 
 /** `define(db, build)`, where there is nothing to take. */
 export async function aProgramThatTakesNothing() {
-  const counted = define(db, () => db.post.count());
+  const counted = define(db, ({ db }) => db.post.count());
   const number: Equal<Awaited<ReturnType<typeof counted>>, number> = true;
-  const same = define(db, {}, () => db.post.count());
+  const same = define(db, {}, ({ db }) => db.post.count());
   const alike: Equal<
     Parameters<typeof counted>,
     Parameters<typeof same>
   > = true;
+  const whole: Equal<typeof counted, typeof same> = true;
+  const left = define(db, { input: undefined, server: {} }, count);
+  const none: Equal<typeof left, typeof same> = true;
   await counted();
   await counted({});
   // @ts-expect-error -- it takes nothing
@@ -861,7 +997,7 @@ export async function aProgramThatTakesNothing() {
   // @ts-expect-error -- it takes nothing
   await counted({ typo: 1 });
 
-  const several = define(db, (step) => {
+  const several = define(db, ({ db, step }) => {
     const row = step(db.user.findFirstOrThrow({ select: { id: true } }));
     return step(db.post.deleteMany({ where: { authorId: row.id } }));
   });
@@ -869,7 +1005,7 @@ export async function aProgramThatTakesNothing() {
     Awaited<ReturnType<typeof several>>,
     { count: number }
   > = true;
-  const silent = define(db, (step) => {
+  const silent = define(db, ({ db, step }) => {
     step(db.post.deleteMany({}));
   });
   const nothing: Equal<Awaited<ReturnType<typeof silent>>, void> = true;
@@ -886,7 +1022,88 @@ export async function aProgramThatTakesNothing() {
   await ruled({});
   // @ts-expect-error -- an answer that is no operation
   define(db, () => Promise.resolve([]));
-  return [number, alike, last, nothing, given];
+  return [number, alike, whole, none, last, nothing, given];
+}
+
+/** What a builder is given, as a function written apart names it. */
+export function aContextIsWrittenApart() {
+  const listed = ({
+    db,
+    input,
+    server,
+    step,
+  }: ProgramContext<
+    typeof plain,
+    ProgramValues<{ name: "string" }>,
+    ProgramValues<{ ownerId: "string" }>
+  >) => {
+    const adds: Equal<typeof step, ProgramStep> = true;
+    return db.project.findMany({
+      where: { name: input.name, ownerId: adds ? server.ownerId : "" },
+      select: { id: true },
+    });
+  };
+  const program = define(
+    plain,
+    { input: { name: "string" }, server: { ownerId: "string" } },
+    listed
+  );
+  const exact: Equal<
+    typeof program,
+    Program<{ name: string }, { id: string }[], { ownerId: string }>
+  > = true;
+  define(plain, ({ input, server }) => {
+    const empty: Equal<typeof input, typeof server> = true;
+    // @ts-expect-error -- a program that declares nothing is given nothing
+    input.name;
+    return plain.project.count({ where: { name: empty ? "a" : "b" } });
+  });
+  return exact;
+}
+
+/** `with` fixes what the server gives, where a program takes any of it. */
+export async function whatTheServerGivesIsFixedOnce() {
+  const counted = define(governed, ({ db }) => db.project.count());
+  const actor = { userId: "u", role: "admin" } as const;
+  const asUser = counted.with({ actor, scopes: ["project.read"] });
+  const none: Equal<
+    Parameters<typeof asUser>,
+    [inputs?: Record<string, never>]
+  > = true;
+  const total = await asUser();
+  const number: Equal<typeof total, number> = true;
+
+  const searched = define(
+    governed,
+    { input: { search: "string" }, server: { ownerId: "string" } },
+    ({ db, input, server }) =>
+      db.project.findMany({
+        where: { name: { contains: input.search }, ownerId: server.ownerId },
+        select: { id: true },
+      })
+  );
+  const scoped = searched.with({ actor, ownerId: "o" });
+  const takes: Equal<
+    Parameters<typeof scoped>,
+    [inputs: { search: string }]
+  > = true;
+  const rows = await scoped({ search: "a" });
+  const listed: Equal<typeof rows, { id: string }[]> = true;
+  // @ts-expect-error -- its caller's inputs are still each call's
+  await scoped();
+  // @ts-expect-error -- the server's are fixed
+  await scoped({ search: "a", ownerId: "o" });
+  // @ts-expect-error -- and given no other time
+  await scoped({ search: "a" }, { actor, ownerId: "o" });
+  // @ts-expect-error -- all of what is required
+  searched.with({ actor });
+  // @ts-expect-error -- no object
+  searched.with(null);
+  // @ts-expect-error -- a program that takes nothing of its server has none
+  feed.with({});
+  // @ts-expect-error -- nor has one that takes nothing at all
+  define(db, count).with({});
+  return [none, number, takes, listed];
 }
 
 /** Programs of one client, whatever each takes, answers and is given. */
@@ -895,39 +1112,56 @@ export function aCatalogIsCheckedAsItIsWritten(
 ) {
   const catalog = {
     listed: (on: typeof governed) =>
-      define(on, { names: "string[]?" }, ({ names }) =>
-        on.project.findMany({ where: { name: { in: names } } })
+      define(on, { input: { names: "string[]?" } }, ({ input }) =>
+        on.project.findMany({ where: { name: { in: input.names } } })
       ),
     owned: (on: typeof governed) =>
-      define(on, { ownerId: "bound:string" }, (where) =>
-        on.project.count({ where })
+      define(on, { server: { ownerId: "string" } }, ({ server }) =>
+        on.project.count({ where: server })
       ),
     renamed: (on: typeof governed) =>
-      define(on, { id: "string", name: "string" }, ({ id, name }, step) => {
-        step(on.project.update({ where: { id }, data: { name } }));
-      }),
+      define(
+        on,
+        { input: { id: "string", name: "string" } },
+        ({ input, step }) => {
+          step(
+            on.project.update({
+              where: { id: input.id },
+              data: { name: input.name },
+            })
+          );
+        }
+      ),
   };
   const report = checkPrograms(governed, catalog, stored);
   checkPrograms(governed, catalog);
   // Each is over the client it is given, whose type none of these says.
   checkPrograms(plain, {
     named: (on) =>
-      define(on, { name: "string" }, (where) => on.project.findMany({ where })),
-    all: (on) => define(on, {}, () => on.project.findMany()),
+      define(on, { input: { name: "string" } }, ({ input }) =>
+        on.project.findMany({ where: input })
+      ),
+    all: (on) => define(on, () => on.project.findMany()),
   });
   // A plan that is stored is one its next check is told of.
   checkPrograms(governed, catalog, {
-    listed: catalog.listed(governed).compile(),
+    listed: catalog.listed(governed).plan,
   });
 
   // @ts-expect-error -- a program of a client with an actor
   checkPrograms(plain, catalog);
-  // @ts-expect-error -- a program that is compiled already
-  checkPrograms(governed, { listed: catalog.listed(governed).compile() });
+  // @ts-expect-error -- a plan, which is no program of a client
+  checkPrograms(governed, { listed: catalog.listed(governed).plan });
 
-  const ok: Equal<typeof report.ok, boolean> = true;
+  const compiles: Equal<typeof report.compiles, boolean> = true;
+  const removed: Equal<typeof report.removed, readonly string[]> = true;
   return [
-    ok,
+    compiles,
+    removed,
+    ...report.added.map(({ status, plan }) => {
+      const added: Equal<typeof status, "new"> = true;
+      return [added, plan.id];
+    }),
     ...report.changed.flatMap(({ name, plan, reasons }) => {
       const why: Equal<
         typeof reasons,

@@ -48,7 +48,7 @@ export function runProgramRaces(
       Promise.all(Array.from({ length: AT_ONCE }, call));
 
     test("each claims an open row of its own", async () => {
-      const claim = define(db, {}, (_, step) => {
+      const claim = define(db, ({ db, step }) => {
         const { id } = step(
           db.policy.findFirstOrThrow({
             where: { open: true },
@@ -57,7 +57,7 @@ export function runProgramRaces(
         );
         return db.policy.update({ where: { id }, data: { open: false } });
       });
-      const plan = claim.compile();
+      const plan = claim.plan;
       const rows = Array.from({ length: AT_ONCE }, (_, index) => ({
         id: index + 1,
         name: "p",
@@ -76,7 +76,7 @@ export function runProgramRaces(
     });
 
     test("none loses its increment of one row", async () => {
-      const increment = define(db, {}, (_, step) => {
+      const increment = define(db, ({ db, step }) => {
         const { id } = step(
           db.account.findFirstOrThrow({ where: { ownerId: "ada" } })
         );
@@ -85,7 +85,7 @@ export function runProgramRaces(
           data: { balance: { increment: 1 } },
         });
       });
-      const plan = increment.compile();
+      const plan = increment.plan;
       const expected = Array.from({ length: AT_ONCE }, (_, index) => index + 1);
       for (const call of [() => increment(), () => run(pool.send, plan)])
         for (let round = 0; round < ROUNDS; round++) {
@@ -104,7 +104,7 @@ export function runProgramRaces(
 
     test("one of two transfers of one balance is refused", async () => {
       const transfer = transferProgram(db);
-      const plan = JSON.parse(JSON.stringify(transfer.compile()));
+      const plan = JSON.parse(JSON.stringify(transfer.plan));
       const inputs = { from: "a", to: "b", amount: 80 };
       const ways: [() => Promise<unknown>, object][] = [
         [() => transfer(inputs), { constructor: NotFoundError }],

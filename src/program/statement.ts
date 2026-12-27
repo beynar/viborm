@@ -48,8 +48,10 @@ const CLOCKS: ReadonlySet<string> = new Set(["now", "date", "time"]);
 
 /** The binds, choices and slots of one plan, each stated once. */
 export class PlanState {
-  /** Its inputs, what is declared bound among them last, then what its rules read. */
+  /** Its inputs, what its server gives among them last, then what its rules read. */
   readonly slots: BoundSlot[];
+  /** How many of them its caller gives: the first. */
+  readonly inputCount: number;
   /** Each scope the server may give, where a rule reads them. */
   scopes: CompiledPlan["scopes"];
   readonly binds: PlanBind[] = [];
@@ -77,6 +79,7 @@ export class PlanState {
       name,
       ...facts,
     }));
+    this.inputCount = inputs.filter(([, facts]) => !facts.bound).length;
     this.#noLimit = noLimit;
     this.dialect = dialect;
     this.target = target;

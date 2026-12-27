@@ -59,7 +59,7 @@ describe.skipIf(!TEST_CONNECTION_STRING)("pg", () => {
     });
 
     test("one ends while the other still has all it wrote to commit", async () => {
-      const plan = transfer.compile();
+      const plan = transfer.plan;
       const server = { actor: { orgId: "o1" } };
       const connection = await pool.connect();
       const written = Promise.withResolvers<void>();

@@ -56,8 +56,8 @@ const catalog = {
   transfer: (db: Governed) =>
     define(
       db,
-      { id: "string", from: "string", to: "string", amount: "int" },
-      ({ id, from, to, amount }, step) => {
+      { input: { id: "string", from: "string", to: "string", amount: "int" } },
+      ({ db, input, step }) => {
         step(
           db.policyVersion.findUniqueOrThrow({
             where: { id: "current", version: 1 },
@@ -65,22 +65,29 @@ const catalog = {
         );
         step(
           db.account.update({
-            where: { id: from },
-            data: { balance: { decrement: amount } },
+            where: { id: input.from },
+            data: { balance: { decrement: input.amount } },
           })
         );
         step(
           db.account.update({
-            where: { id: to },
-            data: { balance: { increment: amount } },
+            where: { id: input.to },
+            data: { balance: { increment: input.amount } },
           })
         );
         return step(
-          db.ledger.create({ data: { id, fromId: from, toId: to, amount } })
+          db.ledger.create({
+            data: {
+              id: input.id,
+              fromId: input.from,
+              toId: input.to,
+              amount: input.amount,
+            },
+          })
         );
       }
     ),
-  readOnly: (db: Governed) => define(db, {}, () => db.ledger.findMany()),
+  readOnly: (db: Governed) => define(db, ({ db }) => db.ledger.findMany()),
 };
 
 /** The stored transfer over four accounts, for calls made at once. */
@@ -140,33 +147,33 @@ export const runPolicyVersion = (
     const server = { actor: { orgId: "o1" } };
     const inputs = { id: "l1", from: "a", to: "b", amount: 40 };
     const tables = [
-      define(db, {}, () => db.account.findMany({ orderBy: { id: "asc" } })),
-      define(db, {}, () => db.ledger.findMany()),
-    ].map((table) => table.compile());
+      define(db, ({ db }) => db.account.findMany({ orderBy: { id: "asc" } })),
+      define(db, ({ db }) => db.ledger.findMany()),
+    ].map((table) => table.plan);
     const rows = (a: number, b: number) => [
       { id: "a", orgId: "o1", balance: a },
       { id: "b", orgId: "o1", balance: b },
     ];
     /** The rows a call starts from, under a policy of `version`. */
     const startingAt = (version: number) =>
-      define(db, {}, (_, step) => {
+      define(db, ({ db, step }) => {
         step(db.ledger.deleteMany());
         step(db.account.deleteMany());
         step(db.policyVersion.deleteMany());
         step(db.policyVersion.create({ data: { id: "current", version } }));
         step(db.account.createMany({ data: rows(100, 0) }));
-      }).compile();
+      }).plan;
     const asked = { plan: planV1, inputs, server, tables };
 
     beforeAll(() => sync(db), 60_000);
 
     test("a check names the plans the new policy leaves behind", () => {
-      expect(before.ok).toBe(true);
-      const { ok, entries, changed } = checkPrograms(stricter, catalog, {
+      expect(before.compiles).toBe(true);
+      const { compiles, entries, changed } = checkPrograms(stricter, catalog, {
         transfer: planV1,
         readOnly: readPlanV1,
       });
-      expect(ok).toBe(true);
+      expect(compiles).toBe(true);
       expect(entries.map(({ name: of, status }) => [of, status])).toEqual([
         ["transfer", "changed"],
         ["readOnly", "unchanged"],

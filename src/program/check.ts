@@ -7,13 +7,19 @@ import type { CompiledPlan, PlanFingerprint } from "./types";
 type AnyPlan = CompiledPlan<unknown, unknown, unknown>;
 
 /** A program, whatever it takes and answers. */
-type Compilable = { readonly compile: () => AnyPlan };
+type Planned = { readonly plan: AnyPlan };
 
 /** One program of a catalog, and what became of it. */
 export type ProgramCheckEntry =
   | {
       readonly name: string;
-      readonly status: "new" | "unchanged";
+      /** It is not in what the check was told of before. */
+      readonly status: "new";
+      readonly plan: AnyPlan;
+    }
+  | {
+      readonly name: string;
+      readonly status: "unchanged";
       readonly plan: AnyPlan;
     }
   | {
@@ -33,12 +39,16 @@ export type ProgramCheckEntry =
 type Entry<TStatus> = Extract<ProgramCheckEntry, { readonly status: TStatus }>;
 
 export interface ProgramCheckReport {
-  /** Every program compiles. */
-  readonly ok: boolean;
+  /** Every program in the catalog compiled. */
+  readonly compiles: boolean;
   /** Every program, in the order of the catalog. */
   readonly entries: readonly ProgramCheckEntry[];
   readonly broken: readonly Entry<"broken">[];
   readonly changed: readonly Entry<"changed">[];
+  /** Programs not present in `previous`. */
+  readonly added: readonly Entry<"new">[];
+  /** Names present in `previous` that are no longer in the catalog. */
+  readonly removed: readonly string[];
 }
 
 /**
@@ -47,14 +57,14 @@ export interface ProgramCheckReport {
  */
 export function checkPrograms<TDb>(
   db: TDb,
-  programs: Readonly<Record<string, (db: TDb) => Compilable>>,
+  programs: Readonly<Record<string, (db: TDb) => Planned>>,
   previous: Readonly<Record<string, PlanFingerprint>> = {}
 ): ProgramCheckReport {
   const entries = Object.entries(programs).map(
     ([name, program]): ProgramCheckEntry => {
       let plan: AnyPlan;
       try {
-        plan = program(db).compile();
+        plan = program(db).plan;
       } catch (error) {
         return { name, status: "broken", error };
       }
@@ -72,9 +82,13 @@ export function checkPrograms<TDb>(
   );
   const broken = entries.filter((entry) => entry.status === "broken");
   return {
-    ok: broken.length === 0,
+    compiles: broken.length === 0,
     entries,
     broken,
     changed: entries.filter((entry) => entry.status === "changed"),
+    added: entries.filter((entry) => entry.status === "new"),
+    removed: Object.keys(previous).filter(
+      (name) => !Object.hasOwn(programs, name)
+    ),
   };
 }

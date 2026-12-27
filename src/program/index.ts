@@ -9,20 +9,19 @@ export {
   type ProgramCheckEntry,
   type ProgramCheckReport,
 } from "./check";
-export { define, type Program } from "./define";
-export {
-  isProgramError,
-  ProgramError,
-  type ProgramErrorCode,
-} from "./error";
+export { define, type Program, type ProgramContext } from "./define";
 export type {
   InputObject,
   InputShape,
   InputSpec,
   InputString,
-  ProgramBound,
-  ProgramInput,
+  ProgramParams,
+  ProgramValues,
   ScalarInputType,
+  ServerObject,
+  ServerShape,
+  ServerSpec,
+  ServerString,
 } from "./input";
 export type { ProgramStep, StepHandle } from "./step";
 export type { CompiledPlan, PlanFingerprint, PlanTables } from "./types";

@@ -33,27 +33,20 @@ interface ScalarValues {
 
 export type ScalarInputType = keyof ScalarValues;
 
-/** An input as one text: `"string"`, `"int[]?"`, `"bound:string | null"`. */
-export type InputString =
-  | `${"" | "bound:"}${ScalarInputType}${"" | "[]"}${"" | " | null"}${"" | "?"}`
-  | `order${"" | "?"}`;
+/** A value the server gives, as one text: `"string"`, `"int[]?"`, `"string | null"`. */
+export type ServerString =
+  `${ScalarInputType}${"" | "[]"}${"" | " | null"}${"" | "?"}`;
 
-/** An input as an object, for what writes programs from data. */
-export type InputObject =
+/** An input as one text: a value, or the direction of an `orderBy`. */
+export type InputString = ServerString | `order${"" | "?"}`;
+
+/** A value the server gives, as an object. */
+export type ServerObject =
   | {
       readonly type: ScalarInputType;
       readonly optional?: boolean;
       readonly nullable?: boolean;
       readonly list?: boolean;
-      readonly bound?: boolean;
-      readonly values?: never;
-    }
-  | {
-      readonly type: "order";
-      readonly optional?: boolean;
-      readonly nullable?: never;
-      readonly list?: never;
-      readonly bound?: never;
       readonly values?: never;
     }
   | {
@@ -62,25 +55,43 @@ export type InputObject =
       readonly optional?: boolean;
       readonly nullable?: boolean;
       readonly list?: boolean;
-      readonly bound?: boolean;
     };
 
-/** One declared input; a list of texts is an enum of them. */
-export type InputSpec =
-  | InputString
-  | readonly [string, ...string[]]
-  | InputObject;
+/** An input as an object: an enum, or what writes programs from data. */
+export type InputObject =
+  | ServerObject
+  | {
+      readonly type: "order";
+      readonly optional?: boolean;
+      readonly nullable?: never;
+      readonly list?: never;
+      readonly values?: never;
+    };
+
+/** One declared input. */
+export type InputSpec = InputString | InputObject;
+/** One declared value of the server: any input but a direction. */
+export type ServerSpec = ServerString | ServerObject;
 
 export type InputShape = Readonly<Record<string, InputSpec>> & {
   readonly [name: symbol]: never;
 };
+export type ServerShape = Readonly<Record<string, ServerSpec>> & {
+  readonly [name: symbol]: never;
+};
+
+/** What a program takes: from its caller, and from the server that runs it. */
+export interface ProgramParams {
+  readonly input?: InputShape;
+  readonly server?: ServerShape;
+  readonly [name: symbol]: never;
+}
 
 /** How a text spells each modifier. */
 interface Marks {
   readonly optional: `${string}?`;
   readonly nullable: `${string} | null${string}`;
   readonly list: `${string}[]${string}`;
-  readonly bound: `bound:${string}`;
 }
 
 /** Whether `TSpec` says so; `boolean` of a spec, or a flag, that is not known. */
@@ -92,30 +103,24 @@ type Says<TSpec, TMark extends keyof Marks> = TSpec extends Marks[TMark]
         | ([TFlag] extends [true] ? never : false)
     : false;
 
-/** The inputs that do, or do not, say `TMark`: both, of a name not known. */
-type Saying<
-  TShape extends InputShape,
-  TMark extends keyof Marks,
-  TSaid extends boolean = true,
-> = {
-  [K in keyof TShape]: TSaid extends Says<TShape[K], TMark> ? K : never;
+/** The names that say `TMark`, or may. */
+type Saying<TShape, TMark extends keyof Marks> = {
+  [K in keyof TShape]: true extends Says<TShape[K], TMark> ? K : never;
 }[keyof TShape];
 
 /** The type a text names, its modifiers aside. */
-type NameIn<TText> = TText extends `bound:${infer TRest}`
-  ? NameIn<TRest>
-  : TText extends `${infer TName}[]${string}`
+type NameIn<TText> = TText extends `${infer TName}[]${string}`
+  ? TName
+  : TText extends `${infer TName} | null${string}`
     ? TName
-    : TText extends `${infer TName} | null${string}`
+    : TText extends `${infer TName}?`
       ? TName
-      : TText extends `${infer TName}?`
-        ? TName
-        : TText;
+      : TText;
 
 /** One value of `TSpec`, its modifiers aside. */
-type MemberOf<TSpec> = TSpec extends
-  | readonly (infer TValue)[]
-  | { readonly values: readonly (infer TValue)[] }
+type MemberOf<TSpec> = TSpec extends {
+  readonly values: readonly (infer TValue)[];
+}
   ? TValue
   : (
         TSpec extends { readonly type: infer TName }
@@ -134,31 +139,17 @@ type ValueOf<TSpec> = TSpec extends unknown
       | (true extends Says<TSpec, "nullable"> ? null : never)
   : never;
 
-/** The inputs a call may leave out: those of a side not known, for one. */
-type Omissible<TShape extends InputShape> =
-  | Saying<TShape, "optional">
-  | {
-      [K in keyof TShape]: boolean extends Says<TShape[K], "bound"> ? K : never;
-    }[keyof TShape];
+/** The names a call may leave out. */
+type Omissible<TShape> = Saying<TShape, "optional">;
 
-/** One key an input, `?` where it may be left out. */
-export type ProgramValues<TShape extends InputShape> = {
+/** What a call gives for `TShape`: a key for each name, `?` where it may be left out. */
+export type ProgramValues<TShape extends InputShape | ServerShape> = {
   [K in Exclude<keyof TShape, symbol | Omissible<TShape>>]: ValueOf<TShape[K]>;
 } & {
   [K in Omissible<TShape>]?: ValueOf<TShape[K]> | undefined;
-} extends infer TInput
-  ? { [K in keyof TInput]: TInput[K] }
+} extends infer TValues
+  ? { [K in keyof TValues]: TValues[K] }
   : never;
-
-/** What a caller passes: every input but those its server gives. */
-export type ProgramInput<TShape extends InputShape> = ProgramValues<
-  Pick<TShape, Saying<TShape, "bound", false>>
->;
-
-/** What the server that runs the program passes: its `bound` inputs. */
-export type ProgramBound<TShape extends InputShape> = ProgramValues<
-  Pick<TShape, Saying<TShape, "bound">>
->;
 
 const SCALAR_KINDS: Readonly<Record<ScalarInputType, InputKind>> = {
   string: "string",
@@ -179,36 +170,51 @@ const KINDS: ReadonlyMap<unknown, InputKind> = new Map([
   ["order", "order"],
 ]);
 
-const MODIFIERS = ["list", "optional", "nullable", "bound"] as const;
-const SPELLED = /^(bound:)?(\w+)(\[\])?( \| null)?(\?)?$/;
+const MODIFIERS = ["list", "optional", "nullable"] as const;
+const SPELLED = /^(\w+)(\[\])?( \| null)?(\?)?$/;
 
 /** `spec` as an object says it; what says nothing is of no type. */
 function asObject(spec: unknown): Readonly<Record<string, unknown>> {
-  if (Array.isArray(spec)) return { type: "enum", values: spec };
   if (isPlainRecord(spec)) return spec;
   const spelled = typeof spec === "string" && SPELLED.exec(spec);
   if (!spelled) return { type: spec };
-  const [, bound, type, list, nullable, optional] = spelled;
+  const [, type, list, nullable, optional] = spelled;
   return {
     type,
     ...(list && { list: true }),
     ...(optional && { optional: true }),
     ...(nullable && { nullable: true }),
-    ...(bound && { bound: true }),
   };
 }
 
-/** What `spec` says of input `name`; anything it cannot say is refused. */
-export function parseInputSpec(name: string, spec: unknown): InputFacts {
+/**
+ * What `spec` says of the input `name`, `bound` where the server gives it;
+ * anything it cannot say is refused.
+ */
+export function parseInputSpec(
+  name: string,
+  spec: unknown,
+  bound = false
+): InputFacts {
+  const label = `${bound ? "Server input" : "Input"} '${name}'`;
   const no = (reason: string): never =>
     refuse(
-      `Input '${name}'${typeof spec === "string" ? ` ('${spec}')` : ""} ${reason}.`
+      `${label}${typeof spec === "string" ? ` ('${spec}')` : ""} ${reason}.`
     );
+  if (Array.isArray(spec))
+    no('is a list: write an enum as { type: "enum", values: ["a", "b"] }');
   const said = asObject(spec);
+  const types = [...KINDS.keys()].filter(
+    (type) => !(bound && type === "order")
+  );
   const kind =
     KINDS.get(said.type) ??
     no(
-      `has no known type: write one of ${[...KINDS.keys()].join(", ")}, as in "string[]?" or { type: "string" }`
+      `has no known type: write one of ${types.join(", ")}, as in "string[]?" or { type: "string" }`
+    );
+  if (bound && kind === "order")
+    refuse(
+      `${label} cannot be 'order': declare sort directions under 'input'.`
     );
   const keys: readonly unknown[] = [
     "type",
@@ -217,7 +223,10 @@ export function parseInputSpec(name: string, spec: unknown): InputFacts {
   ];
   for (const key of Reflect.ownKeys(said))
     if (!keys.includes(key)) no(`takes no '${String(key)}'`);
-  const facts: { -readonly [K in keyof InputFacts]: InputFacts[K] } = { kind };
+  const facts: { -readonly [K in keyof InputFacts]: InputFacts[K] } = {
+    kind,
+    ...(bound && { bound }),
+  };
   if (kind === "enum") {
     const values: unknown[] = Array.isArray(said.values)
       ? [...said.values]

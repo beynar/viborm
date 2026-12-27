@@ -31,7 +31,12 @@ import { instrumentation } from "@instrumentation/extension";
 import { s } from "@schema";
 import { on } from "@src/on";
 import { permissions } from "@src/permissions";
-import { type CompiledPlan, define, type InputShape } from "@src/program";
+import {
+  type CompiledPlan,
+  define,
+  type InputShape,
+  type ServerShape,
+} from "@src/program";
 import { run, sqliteSend } from "@src/program/run-entry";
 import {
   EXTENSIONS,
@@ -77,11 +82,14 @@ describe("the corpus, on SQLite", () => {
     const [seed] = EXTENSIONS.seeds(clients);
     for (const sql of EXTENSIONS.resets.sqlite) raw.exec(sql);
     await seed!();
-    const gone = define(clients.soft, { id: "string" }, (where) =>
-      clients.soft.project.delete({
-        where,
-        select: { deletedAt: true, deletedBy: true },
-      })
+    const gone = define(
+      clients.soft,
+      { input: { id: "string" } },
+      ({ input }) =>
+        clients.soft.project.delete({
+          where: input,
+          select: { deletedAt: true, deletedBy: true },
+        })
     );
     const before = Date.now();
     const first = await gone({ id: "p4" });
@@ -98,16 +106,47 @@ describe("the corpus, on SQLite", () => {
     const { governed } = clients;
     const listed = define(
       governed,
-      { least: "int", org: "bound:string" },
-      ({ least, org }) =>
+      { input: { least: "int" }, server: { org: "string" } },
+      ({ input, server }) =>
         governed.project.findMany({
-          where: { orgId: org, tasks: { some: { rank: { gte: least } } } },
+          where: {
+            orgId: server.org,
+            tasks: { some: { rank: { gte: input.least } } },
+          },
         })
     );
     const actor = { userId: "ann", role: "member", teamIds: [] } as const;
+    test("of an actor, whatever a caller's own input is named", async () => {
+      const named = define(
+        governed,
+        { input: { actor: "string" } },
+        ({ db, input }) =>
+          db.project.findMany({
+            where: { id: input.actor },
+            select: { id: true },
+          })
+      );
+      const { inputs, bound } = named.plan;
+      expect(inputs).toEqual([{ name: "actor", kind: "string" }]);
+      expect(bound!.map(({ name }) => name)).toContain("actor");
+      const asAnn = named.with({ actor });
+      for (const id of ["p1", "p2"])
+        expect(await asAnn({ actor: id })).toEqual(
+          await governed
+            .$as(actor)
+            .project.findMany({ where: { id }, select: { id: true } })
+        );
+      expect(() =>
+        define(governed, { server: { actor: "string" } }, ({ db, server }) =>
+          db.project.count({ where: { id: server.actor } })
+        )
+      ).toThrow(
+        "Server input 'actor' has the name of what extension 'viborm.permissions' binds: rename it."
+      );
+    });
     const inputs = { least: 0 };
     const sent = vi.fn();
-    const plan = crossed(listed.compile());
+    const plan = crossed(listed.plan);
     test.each<[string, object, object | undefined, string]>([
       ["no server", inputs, undefined, "'org' is required"],
       ["no actor", inputs, { org: "o1" }, "'actor' is required"],
@@ -196,9 +235,9 @@ describe("the corpus, on SQLite", () => {
       );
     });
     test("the whole actor is asked of its server, whatever its rules read", () => {
-      const { bound: asked } = define(governed, {}, () =>
+      const { bound: asked } = define(governed, () =>
         governed.notice.findMany({ where: { open: true } })
-      ).compile();
+      ).plan;
       expect(asked!.slice(0, 5)).toEqual([
         {
           name: "actor",
@@ -255,14 +294,16 @@ type Values = Record<string, unknown>;
 /** What defining over `extended` is refused with; `one` is what it defines. */
 const refusal = (
   extended: unknown,
-  one: (db: Anything, inputs: Anything) => unknown = (db) => db.note.findMany(),
-  shape: InputShape = {}
+  one: (db: Anything, inputs: Anything, server: Anything) => unknown = (db) =>
+    db.note.findMany(),
+  input: InputShape = {},
+  server: ServerShape = {}
 ) => {
   try {
     define(
       extended as never,
-      shape,
-      (inputs) => one(extended, inputs) as never
+      { input, server },
+      ({ input, server }) => one(extended, input, server) as never
     );
   } catch (error) {
     return `${(error as Error).name}: ${(error as Error).message}`;
@@ -495,14 +536,26 @@ describe("what a chain takes from its client is refused where no plan says it", 
     );
     expect(refusal(extended)).toContain(`The schema of 'who' ${CODE}`);
   });
-  test("an input of the name an extension binds", () => {
+  test("a server input of the name an extension binds", async () => {
+    const extended = reading(v.string());
     expect(
       refusal(
-        reading(v.string()),
+        extended,
+        (db, _, { who }) => db.note.findMany({ where: { owner: who } }),
+        {},
+        { who: "string" }
+      )
+    ).toContain(
+      "Server input 'who' has the name of what extension 'mine' binds: rename it."
+    );
+    // What a caller passes is apart, and may have it.
+    expect(
+      refusal(
+        extended,
         (db, { who }) => db.note.findMany({ where: { owner: who } }),
         { who: "string" }
       )
-    ).toContain("Input 'who' has the name of what extension 'mine' binds");
+    ).toBe("accepted");
   });
   test("an actor's own code", () => {
     const actor = (options: object) =>
@@ -652,12 +705,10 @@ describe("a rule answers what the client does, whatever its call has and lacks",
   ])("%s", async (_, where) => {
     for (const required of [false, true]) {
       const db = under(where, required);
-      const listed = define(db, {}, () =>
+      const listed = define(db, ({ db }) =>
         db.note.findMany({ select: { id: true }, orderBy: { id: "asc" } })
       ) as Anything;
-      const plan: CompiledPlan<Values, unknown, Values> = crossed(
-        listed.compile()
-      );
+      const plan: CompiledPlan<Values, unknown, Values> = crossed(listed.plan);
       for (const value of required ? VALUES.slice(1) : VALUES) {
         const direct = await (value ? db.$who(value) : db).note.findMany({
           select: { id: true },
@@ -762,8 +813,8 @@ describe("a rule answers what the client does, whatever its call has and lacks",
     ];
     for (const required of [true, false]) {
       const db = governed(required);
-      const listed = define(db, () => db.note.count()) as Anything;
-      const plan: CompiledPlan = crossed(listed.compile());
+      const listed = define(db, ({ db }) => db.note.count()) as Anything;
+      const plan: CompiledPlan = crossed(listed.plan);
       for (const who of FINE) {
         const direct = await db.$who(who).note.count();
         expect([who, await listed({}, { who })]).toEqual([who, direct]);
@@ -797,7 +848,7 @@ describe("a rule answers what the client does, whatever its call has and lacks",
       })
     );
     const counted = define(governed, () => governed.note.count());
-    const plan: CompiledPlan = crossed(counted.compile());
+    const plan: CompiledPlan = crossed(counted.plan);
     const actor = { userId: "ann", role: "user", org: { id: "o" } } as const;
     expect(await counted({}, { actor })).toBe(1);
     expect(await run(sqliteSend(raw), plan, {}, { actor })).toBe(1);
@@ -821,7 +872,7 @@ describe("a rule answers what the client does, whatever its call has and lacks",
 
   test("a member of an object that is none is refused", async () => {
     const db = under({ owner: who("org.id") });
-    const listed = define(db, {}, () => db.note.findMany()) as Anything;
+    const listed = define(db, ({ db }) => db.note.findMany()) as Anything;
     await expect(listed({}, { who: { org: "ann" } })).rejects.toThrow(
       "Input 'who.org' expects an object"
     );
@@ -876,7 +927,7 @@ describe("an extension that binds nothing", () => {
     await one(db),
     await run(
       send,
-      crossed(define(db, {}, () => one(db) as never).compile()) as Anything
+      crossed(define(db, ({ db }) => one(db) as never).plan) as Anything
     ),
   ];
   beforeEach(async () => {
@@ -916,24 +967,23 @@ describe("an extension that binds nothing", () => {
     const before = Date.now();
     const made = await run(
       send,
-      define(db, {}, () =>
-        db.note.create({ data: { id: "3", text: "c" } })
-      ).compile()
+      define(db, ({ db }) => db.note.create({ data: { id: "3", text: "c" } }))
+        .plan
     );
     expect(made.rank).toBe(7);
     expect(made.at!.getTime()).toBeGreaterThanOrEqual(before);
     const kept = await run(
       send,
-      define(db, {}, () =>
+      define(db, ({ db }) =>
         db.note.update({ where: { id: "3" }, data: { goneAt: null } })
-      ).compile()
+      ).plan
     );
     expect(kept).toMatchObject({ rank: 8, goneAt: null });
     const moved = await run(
       send,
-      define(db, {}, () =>
+      define(db, ({ db }) =>
         db.note.update({ where: { id: "3" }, data: { text: "d" } })
-      ).compile()
+      ).plan
     );
     expect(moved.rank).toBe(9);
     expect(moved.goneAt!.getTime()).toBeGreaterThanOrEqual(before);
@@ -948,7 +998,7 @@ describe("an extension that binds nothing", () => {
     );
     const gone = await run(
       send,
-      define(db, {}, () => db.note.delete({ where: { id: "1" } })).compile()
+      define(db, ({ db }) => db.note.delete({ where: { id: "1" } })).plan
     );
     expect(gone.goneAt).toBeInstanceOf(Date);
     expect(await base.note.count()).toBe(2);
@@ -961,7 +1011,7 @@ describe("an extension that binds nothing", () => {
         rule({ note: { read: { where: { owner: arg("who") } } } } as never)
       )
     );
-    const listed = define(db, {}, () => db.note.count());
+    const listed = define(db, ({ db }) => db.note.count());
     expect(await listed({}, { who: "ann" })).toBe(1);
     await expect(listed({}, {})).rejects.toThrow("Input 'who' is required");
   });
@@ -1024,12 +1074,10 @@ describe("what a written row shows its actor", () => {
     [{ omit: { text: true } }, 3],
   ] as const)("%j", async (shown, statements) => {
     const asked = { data: { rank: 1 }, ...shown } as Anything;
-    const ranked = define(governed, { id: "string" }, (where) =>
-      governed.note.update({ ...asked, where })
+    const ranked = define(governed, { input: { id: "string" } }, ({ input }) =>
+      governed.note.update({ ...asked, where: input })
     ) as Anything;
-    const plan: CompiledPlan<Values, unknown, Values> = crossed(
-      ranked.compile()
-    );
+    const plan: CompiledPlan<Values, unknown, Values> = crossed(ranked.plan);
     expect(plan.statements).toHaveLength(statements);
     const from = async (work: () => PromiseLike<unknown>) => {
       await base.note.deleteMany();
@@ -1071,7 +1119,7 @@ describe("a policy that lets no call through is refused when it is defined", () 
   );
   const forbidden = (one: (db: typeof governed) => unknown) => {
     try {
-      define(governed, {}, () => one(governed) as never);
+      define(governed, () => one(governed) as never);
     } catch (error) {
       return error;
     }
@@ -1083,7 +1131,7 @@ describe("a policy that lets no call through is refused when it is defined", () 
     ).toBeInstanceOf(ForbiddenError);
   });
   test("a verb said to be false, as the client does: at each call", async () => {
-    const made = define(governed, {}, () =>
+    const made = define(governed, () =>
       governed.note.create({ data: { id: "1", text: "" } })
     );
     const actor = { id: "ann" };
@@ -1220,7 +1268,7 @@ describe("a static handler decides once, on what no call varies", () => {
         )
       )
     );
-    define(db, (step) => {
+    define(db, ({ db, step }) => {
       step(db.parent.findUniqueOrThrow({ where: { id: 1 } }));
       step(db.child.create({ data: { id: 1, parent: { create: { id: 2 } } } }));
     });
@@ -1268,10 +1316,8 @@ describe("a decimal the server gives that no column is compared with", () => {
       }))
     )
   ) as Anything;
-  const counted = define(limited, {}, () => limited.note.count()) as Anything;
-  const plan: CompiledPlan<Values, unknown, Values> = crossed(
-    counted.compile()
-  );
+  const counted = define(limited, () => limited.note.count()) as Anything;
+  const plan: CompiledPlan<Values, unknown, Values> = crossed(counted.plan);
   const ways = (actor: unknown): (() => Promise<number>)[] => [
     () => limited.$for(actor).note.count(),
     () => counted({}, { actor }),
@@ -1317,8 +1363,10 @@ describe("a step cannot pass on a read-gated field", () => {
     [
       "from findUniqueOrThrow",
       (db) =>
-        define(db, { id: "string" }, ({ id }, step) => {
-          const row = step(db.note.findUniqueOrThrow({ where: { id } }));
+        define(db, { input: { id: "string" } }, ({ db, input, step }) => {
+          const row = step(
+            db.note.findUniqueOrThrow({ where: { id: input.id } })
+          );
           return step(
             db.note.create({
               data: { id: "copy", text: row.text, owner: row.owner },
@@ -1329,10 +1377,10 @@ describe("a step cannot pass on a read-gated field", () => {
     [
       "from findUniqueOrThrow with explicit select",
       (db) =>
-        define(db, { id: "string" }, ({ id }, step) => {
+        define(db, { input: { id: "string" } }, ({ db, input, step }) => {
           const row = step(
             db.note.findUniqueOrThrow({
-              where: { id },
+              where: { id: input.id },
               select: { id: true, owner: true },
             })
           );
@@ -1346,9 +1394,9 @@ describe("a step cannot pass on a read-gated field", () => {
     [
       "from update",
       (db) =>
-        define(db, { id: "string" }, ({ id }, step) => {
+        define(db, { input: { id: "string" } }, ({ db, input, step }) => {
           const row = step(
-            db.note.update({ where: { id }, data: { rank: 2 } })
+            db.note.update({ where: { id: input.id }, data: { rank: 2 } })
           );
           return step(
             db.note.update({ where: { id: "2" }, data: { owner: row.owner } })
@@ -1366,15 +1414,21 @@ describe("a step cannot pass on a read-gated field", () => {
     await base.note.create({
       data: { id: "1", text: "public", owner: "secret" },
     });
-    const copy = define(governed, { id: "string" }, ({ id }, step) => {
-      const row = step(governed.note.findUniqueOrThrow({ where: { id } }));
-      return step(
-        governed.note.create({
-          data: { id: "2", text: row.text },
-          select: { id: true, text: true },
-        })
-      );
-    });
+    const copy = define(
+      governed,
+      { input: { id: "string" } },
+      ({ input, step }) => {
+        const row = step(
+          governed.note.findUniqueOrThrow({ where: { id: input.id } })
+        );
+        return step(
+          governed.note.create({
+            data: { id: "2", text: row.text },
+            select: { id: true, text: true },
+          })
+        );
+      }
+    );
     const actor = { admin: false };
     expect(await copy({ id: "1" }, { actor })).toEqual({
       id: "2",
@@ -1382,12 +1436,7 @@ describe("a step cannot pass on a read-gated field", () => {
     });
     await base.note.delete({ where: { id: "2" } });
     expect(
-      await run(
-        sqliteSend(raw),
-        crossed(copy.compile()),
-        { id: "1" },
-        { actor }
-      )
+      await run(sqliteSend(raw), crossed(copy.plan), { id: "1" }, { actor })
     ).toEqual({ id: "2", text: "public" });
   });
 });

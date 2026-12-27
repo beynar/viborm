@@ -14,10 +14,9 @@ import {
   type CompiledPlan,
   define,
   type InputShape,
-  isProgramError,
-  type ProgramInput,
+  type ProgramValues,
 } from "@src/program";
-import { run, type Send } from "@src/program/run-entry";
+import { isProgramError, run, type Send } from "@src/program/run-entry";
 import { portable } from "./portable.mjs";
 
 const PRICE = { precision: 10, scale: 2 };
@@ -325,26 +324,28 @@ export interface ProgramReads<TClient> {
 }
 
 /** The cases of `db`, and `read`, which adds one read's. */
-export function readsOf(db: Parameters<typeof define>[0]) {
+export function readsOf(db: { readonly $driver: AnyDriver }) {
   const cases: ReadCase[] = [];
   /** `build` over `inputs`, once per call; `direct` where the client is asked otherwise. */
   const read = <const TShape extends InputShape, TResult>(
     name: string,
     shape: TShape,
-    build: (args: ProgramInput<TShape>) => PendingOperation<TResult>,
-    calls: readonly ProgramInput<TShape>[],
-    direct: (args: ProgramInput<TShape>) => PromiseLike<TResult> = build
+    build: (args: ProgramValues<TShape>) => PendingOperation<TResult>,
+    calls: readonly ProgramValues<TShape>[],
+    direct: (args: ProgramValues<TShape>) => PromiseLike<TResult> = build
   ) => {
-    const program = define(db, shape, build as never);
+    const program = define(db, { input: shape }, ({ input }) =>
+      build(input as never)
+    );
     // What a call takes is not known of a shape that is not.
     const call = program as unknown as (
-      inputs: ProgramInput<TShape>
+      inputs: ProgramValues<TShape>
     ) => Promise<TResult>;
     for (const [index, inputs] of calls.entries())
       cases.push({
         name: `${name} #${index}`,
         inputs: { ...inputs },
-        plan: program.compile() as CompiledPlan,
+        plan: program.plan as CompiledPlan,
         direct: () => direct(inputs),
         program: () => call(inputs),
       });
@@ -367,7 +368,10 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
 
   read(
     "omit",
-    { role: ["admin", "editor", "viewer"], title: "string" },
+    {
+      role: { type: "enum", values: ["admin", "editor", "viewer"] },
+      title: "string",
+    },
     ({ role, title }) =>
       db.author.findMany({
         omit: { avatar: true, meta: true, big: true },
@@ -605,7 +609,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   read(
     "enum",
     {
-      role: ["admin", "viewer"],
+      role: { type: "enum", values: ["admin", "viewer"] },
       roles: { type: "enum", values: ["editor", "viewer"], list: true },
       outside: {
         type: "enum",
@@ -713,9 +717,9 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
     name: string,
     shape: TShape,
     where: (
-      args: ProgramInput<TShape>
+      args: ProgramValues<TShape>
     ) => NonNullable<NonNullable<Parameters<typeof db.kit.count>[0]>["where"]>,
-    calls: readonly ProgramInput<TShape>[]
+    calls: readonly ProgramValues<TShape>[]
   ) =>
     read(
       `lists of ${name}`,
@@ -762,7 +766,7 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
   has(
     "enums",
     {
-      one: ["editor"],
+      one: { type: "enum", values: ["editor"] },
       whole: { type: "enum", values: ["admin", "editor"], list: true },
     },
     ({ one, whole }) => ({

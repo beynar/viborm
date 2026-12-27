@@ -22,16 +22,18 @@ import { define } from "viborm/program";
 const feed = define(
   db,
   {
-    authorId: "string",
-    search: "string?",
-    by: "order",
-    take: "int",
+    input: {
+      authorId: "string",
+      search: "string?",
+      by: "order",
+      take: "int",
+    },
   },
-  ({ authorId, search, by, take }) =>
+  ({ db, input }) =>
     db.post.findMany({
-      where: { authorId, title: { contains: search } },
-      orderBy: { createdAt: by },
-      take,
+      where: { authorId: input.authorId, title: { contains: input.search } },
+      orderBy: { createdAt: input.by },
+      take: input.take,
     })
 );
 
@@ -40,6 +42,16 @@ const posts = await feed({ authorId: "u1", by: "desc", take: 20 });
 
 The inputs of a call and its answer are typed from the definition. What a
 program cannot hold is refused by `define`, never by a call.
+
+A program declares its parameters in two sections, and your function receives
+them by the same names:
+
+| Name | What it is |
+| --- | --- |
+| `input` | what the caller of the program passes |
+| `server` | what your server gives, apart from the caller. See [server-bound values](#extensions-and-server-bound-values) |
+| `db` | the client the program is defined on |
+| `step` | adds one operation to a program of several. See [dependent steps](#dependent-steps) |
 
 ### Inputs
 
@@ -51,46 +63,49 @@ An input is declared by the name of its type:
 | `"decimal"` | a `Decimal` or its text |
 | `"dateTime"`, `"date"`, `"time"` | a `Date` or its text |
 | `"blob"`, `"json"` | bytes, a JSON value |
-| `["draft", "live"]` | one of the values |
 | `"order"` | `"asc"` or `"desc"`, for an `orderBy` |
 
 An input is required unless you say otherwise. Marks around the name change
-that, always in the order `bound:type[] | null?`:
+that, always in the order `type[] | null?`:
 
 | Mark | Example | Meaning |
 | --- | --- | --- |
 | `?` | `"string?"` | may be left out. The condition it stands in then says nothing, as `undefined` does in a normal call |
 | `\| null` | `"string \| null"` | may be `null` |
 | `[]` | `"string[]"` | a list, for `in`, `hasSome` and the like |
-| `bound:` | `"bound:string"` | given by your server, apart from the caller's inputs. See [server-bound values](#extensions-and-server-bound-values) |
 
 `"order"` takes only `?`. A name or a mark that does not exist is a type error,
 and `define` refuses it as well.
 
-An input can also be an object, with one key for each mark. Use it for an enum
-that is optional or a list, and in code that generates programs:
+An input can also be an object, with one key for each mark. An enum is always
+one, since it lists its values. Use the object in code that generates programs
+too:
 
 ```ts
 const byStatus = define(
   db,
   {
-    authorId: { type: "string" },
-    statuses: { type: "enum", values: ["draft", "live"], list: true, optional: true },
+    input: {
+      authorId: { type: "string" },
+      statuses: { type: "enum", values: ["draft", "live"], list: true, optional: true },
+    },
   },
-  ({ authorId, statuses }) =>
-    db.post.findMany({ where: { authorId, status: { in: statuses } } })
+  ({ db, input }) =>
+    db.post.findMany({
+      where: { authorId: input.authorId, status: { in: input.statuses } },
+    })
 );
 ```
 
-The keys are `type`, `optional`, `nullable`, `list` and `bound`, and `values`
-for an enum. Any other key is refused. Every form is plain JSON, so the inputs
-of a program can come from a file or a database. Write `as const` after inputs
+The keys are `type`, `optional`, `nullable` and `list`, and `values` for an
+enum. Any other key is refused. Both forms are plain JSON, so the parameters of
+a program can come from a file or a database. Write `as const` after parameters
 you keep in a variable, to keep their types.
 
-A program that takes nothing leaves its inputs out:
+A program that takes nothing leaves its parameters out:
 
 ```ts
-const countPosts = define(db, () => db.post.count());
+const countPosts = define(db, ({ db }) => db.post.count());
 
 const total = await countPosts();
 ```
@@ -104,30 +119,34 @@ at most, and `define` refuses more.
 
 ## Dependent steps
 
-`define` hands your function `step` after the inputs, or alone when there are
-none. Each operation passed to it runs in order, and its row can be used by the
-ones after:
+Your function also receives `step`. Each operation passed to it runs in order,
+and its row can be used by the ones after:
 
 ```ts
 const transfer = define(
   db,
-  { from: "string", to: "string", amount: "int" },
-  ({ from, to, amount }, step) => {
+  { input: { from: "string", to: "string", amount: "int" } },
+  ({ db, input, step }) => {
     const debit = step(
       db.account.update({
-        where: { id: from, balance: { gte: amount } },
-        data: { balance: { decrement: amount } },
+        where: { id: input.from, balance: { gte: input.amount } },
+        data: { balance: { decrement: input.amount } },
       })
     );
     step(
       db.account.update({
-        where: { id: to },
-        data: { balance: { increment: amount } },
+        where: { id: input.to },
+        data: { balance: { increment: input.amount } },
       })
     );
     return step(
       db.ledger.create({
-        data: { fromId: from, toId: to, amount, ownerId: debit.ownerId },
+        data: {
+          fromId: input.from,
+          toId: input.to,
+          amount: input.amount,
+          ownerId: debit.ownerId,
+        },
       })
     );
   }
@@ -167,10 +186,10 @@ The last operation, the one you return, can be any read.
 
 ## Running a plan without VibORM
 
-`compile()` answers the plan, as data that crosses JSON unchanged:
+`plan` is the compiled plan, as data that crosses JSON unchanged:
 
 ```ts
-const stored = JSON.stringify(transfer.compile());
+const stored = JSON.stringify(transfer.plan);
 ```
 
 `viborm/program/run` runs it with the database client you already have. It
@@ -235,12 +254,21 @@ const governed = db.$extends(
 
 const rename = define(
   governed,
-  { id: "string", title: "string" },
-  ({ id, title }) => governed.post.update({ where: { id }, data: { title } })
+  { input: { id: "string", title: "string" } },
+  ({ db, input }) =>
+    db.post.update({ where: { id: input.id }, data: { title: input.title } })
 );
 
 await rename({ id: "p1", title: "New" }, { actor: { userId: "u1" } });
+
+// Or fix the actor once, and pass only the inputs after that.
+const renameAsUser = rename.with({ actor: { userId: session.userId } });
+await renameAsUser({ id: "p1", title: "New" });
 ```
+
+What `with` answers takes only the caller's inputs, so you can hand it to code
+that must not choose the actor. A program that takes nothing from its server has
+no `with`.
 
 `run` takes the same second object after the inputs:
 `run(send, plan, inputs, { actor })`.
@@ -249,21 +277,26 @@ The actor is checked against its whole schema at each call, as `$as(actor)`
 checks it: an unknown key, a missing one or a value of another type is refused,
 even in a field no rule reads.
 
-For a value of your own that a caller must not choose, mark the input
-`bound:`. It moves to that second argument, and is refused among the inputs:
+Declare a value of your own that a caller must not choose under `server`. It
+goes in that second argument, and is refused among the inputs:
 
 ```ts
 const mine = define(
   db,
-  { search: "string", ownerId: "bound:string" },
-  ({ search, ownerId }) =>
+  { input: { search: "string" }, server: { ownerId: "string" } },
+  ({ db, input, server }) =>
     db.post.findMany({
-      where: { authorId: ownerId, title: { contains: search } },
+      where: { authorId: server.ownerId, title: { contains: input.search } },
     })
 );
 
 await mine({ search: "orm" }, { ownerId: session.userId });
 ```
+
+A value of the server is declared as an input is, except `"order"`: a sort
+direction belongs under `input`. The two sections are separate, so `input.id`
+and `server.id` can both exist. A name under `server` cannot be one your
+client's extensions already use there, such as `actor`.
 
 An extension that runs your code around a call has nothing to put in a plan.
 `define` refuses a client that has one instead of leaving it out: `cache()`,
@@ -304,19 +337,17 @@ import { checkPrograms } from "viborm/program";
 
 const catalog = {
   published: (on: typeof db) =>
-    define(on, { authorId: "string" }, ({ authorId }) =>
-      on.post.findMany({ where: { authorId, published: true } })
+    define(on, { input: { authorId: "string" } }, ({ db, input }) =>
+      db.post.findMany({ where: { authorId: input.authorId, published: true } })
     ),
-  count: (on: typeof db) => define(on, () => on.post.count()),
+  count: (on: typeof db) => define(on, ({ db }) => db.post.count()),
 };
 
 const report = checkPrograms(db, catalog, previous);
 
-if (!report.ok) throw new Error("A program no longer compiles.");
-for (const entry of report.entries) {
-  if (entry.status === "new" || entry.status === "changed") {
-    await save(entry.name, entry.plan);
-  }
+if (!report.compiles) throw new Error("A program no longer compiles.");
+for (const { name, plan } of [...report.added, ...report.changed]) {
+  await save(name, plan);
 }
 ```
 
@@ -327,14 +358,21 @@ for (const entry of report.entries) {
 | `changed` | `reasons` lists the hashes that differ |
 | `broken` | it does not compile any more; `error` says why |
 
-`report.changed` lists the `changed` ones alone, so the first time you store a
-catalog it is empty: read `report.entries`, as above, to save the `new` ones
-too. `report.ok` is `false` when a program is `broken`. Run it in CI, or before you
-deploy a schema change. After you upgrade VibORM, expect programs to be
-`changed`: compile and store them again. The report covers the programs of the
-catalog you pass: a name that is only in `previous` is not reported. A default or a rule written as a
-function is compared by its source text, so check against the same build of
-your code: a minified one reads as a change.
+The report sorts them for you:
+
+| Member | What it lists |
+| --- | --- |
+| `entries` | every program, in the order of the catalog |
+| `added` | the `new` ones |
+| `changed` | the `changed` ones |
+| `broken` | the `broken` ones |
+| `removed` | the names that are in `previous` and no longer in the catalog |
+
+`report.compiles` is `false` when a program is `broken`. It says nothing of what
+changed. Run the check in CI, or before you deploy a schema change. After you
+upgrade VibORM, expect programs to be `changed`: compile and store them again. A
+default or a rule written as a function is compared by its source text, so check
+against the same build of your code: a minified one reads as a change.
 
 ### Refusing an old plan
 
@@ -347,8 +385,8 @@ const POLICY_VERSION = 1;
 
 const guarded = define(
   db,
-  { from: "string", amount: "int" },
-  ({ from, amount }, step) => {
+  { input: { from: "string", amount: "int" } },
+  ({ db, input, step }) => {
     step(
       db.policyVersion.findUniqueOrThrow({
         where: { id: "current", version: POLICY_VERSION },
@@ -356,8 +394,8 @@ const guarded = define(
     );
     return step(
       db.account.update({
-        where: { id: from },
-        data: { balance: { decrement: amount } },
+        where: { id: input.from },
+        data: { balance: { decrement: input.amount } },
       })
     );
   }
@@ -378,7 +416,7 @@ row is locked until the end.
 
 ## Limits
 
-- **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. `if (take > 10)` cannot depend on a call; define two programs, or use an optional input.
+- **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. `if (input.take > 10)` cannot depend on a call; define two programs, or use an optional input.
 - **Pass every operation to `step`.** An operation you create and neither pass to `step` nor return would not run, so `define` refuses it.
 - **One list input for a list.** `in: [a, b]` over several inputs is refused: declare one list, `"string[]"`, and pass `in: ids`.
 - **Read-gated fields in steps.** A step cannot pass a field whose reading is gated by `permissions()` (`fields: { …: { read: … } }`) to a later step: `define` refuses it so a row's hidden value never leaks across steps.
