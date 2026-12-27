@@ -252,3 +252,36 @@ export async function unionPlansAndDynamicHeterogeneousGroups(
 
   return [exactShared, exactSharedMany, exactOut];
 }
+
+export async function unionPlansWithDisjointKeysAreRefused(
+  disjointInput:
+    | CompiledPlan<{ a: string }, number, Record<never, never>>
+    | CompiledPlan<{ b: number }, number, Record<never, never>>,
+  disjointServer:
+    | CompiledPlan<Record<never, never>, number, { a: string }>
+    | CompiledPlan<Record<never, never>, number, { b: number }>,
+  overlapping:
+    | CompiledPlan<{ a: string; b?: number }, number, Record<never, never>>
+    | CompiledPlan<{ a: string }, number, Record<never, never>>
+) {
+  const send = pgSend(db.pool);
+  // Neither branch accepts the other's key at runtime.
+  // @ts-expect-error both members refuse the other's input key
+  await run(send, disjointInput, { a: "Ada", b: 1 });
+  // @ts-expect-error both members refuse the other's input key
+  await runMany(send, [[disjointInput, { a: "Ada", b: 1 }]]);
+  // @ts-expect-error both members refuse the other's server key
+  await run(send, disjointServer, {}, { a: "Ada", b: 1 });
+  // @ts-expect-error both members refuse the other's server key
+  await runMany(send, [[disjointServer, {}, { a: "Ada", b: 1 }]]);
+
+  // Overlapping closed key `a` is valid for both, while `b` is refused by the second branch.
+  const ok = await run(send, overlapping, { a: "Ada" });
+  const exactOk: Equal<typeof ok, number> = true;
+  await runMany(send, [[overlapping, { a: "Ada" }]]);
+  // @ts-expect-error second member refuses `b`
+  await run(send, overlapping, { a: "Ada", b: 1 });
+  // @ts-expect-error second member refuses `b`
+  await runMany(send, [[overlapping, { a: "Ada", b: 1 }]]);
+  return exactOk;
+}

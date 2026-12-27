@@ -354,10 +354,11 @@ export function compileReader(
       decodeRecursiveCarrier(shape, value, readRow, readIdentity);
   }
   if (shape.kind === "variants") {
+    const fail = (message: string): never => {
+      throw new InvalidRelationResult(message);
+    };
     const missingRecord = (type: string): never =>
-      refuseRelation(
-        `Polymorphic '${shape.relation}' missing '${type}' record.`
-      );
+      fail(`Polymorphic '${shape.relation}' missing '${type}' record.`);
     const slot = (value: unknown): Input => {
       const variants = providerDocument(providerJson(value));
       if (!variants) refuseResult("polymorphic slot", "not an object");
@@ -368,7 +369,7 @@ export function compileReader(
         for (const [type, count] of Object.entries(orphans))
           if (Number(count) > 0)
             if (type === "$storage")
-              refuseRelation(`Polymorphic '${shape.relation}' invalid row.`);
+              fail(`Polymorphic '${shape.relation}' invalid row.`);
             else missingRecord(type);
       }
       return variants;
@@ -697,10 +698,6 @@ function decodeBooleanText(value: unknown): unknown {
   return value === "0" || value === "1" ? value === "1" : value;
 }
 
-function refuseRelation(message: string): never {
-  throw new InvalidRelationResult(message);
-}
-
 /** A copy made of own members alone; `path` holds the containers open above. */
 function decodeJson(value: unknown, path?: object[]): unknown {
   if (value === null || typeof value === "string" || typeof value === "boolean")
@@ -985,16 +982,12 @@ function decodeTime(value: unknown): string {
   return fraction ? `${clock}.${fraction}` : clock;
 }
 
-function decodeBlob(value: unknown): Uint8Array {
-  return normalizeBinaryValue(value).bytes ?? refuseResult("blob");
-}
-
 const SCALAR_DECODERS: Record<string, Reader> = {
   string: decodeString,
   boolean: decodeBoolean,
   bigint: decodeBigint,
   time: decodeTime,
-  blob: decodeBlob,
+  blob: (value) => normalizeBinaryValue(value).bytes ?? refuseResult("blob"),
   json: decodeJson,
 };
 

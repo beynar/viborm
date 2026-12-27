@@ -965,21 +965,21 @@ describe("the answer", () => {
     expect(batches).toHaveLength(1);
   });
 
-  test("refuses a send that returns fewer or more results than statements sent", async () => {
+  test("refuses a send that returns fewer, more, sparse, or non-array results", async () => {
     const voidPlan = plan({ answer: { as: "void" } });
     expect(await refusalOf(run(async () => [], plan({})))).toMatchObject({
       code: "INVALID_RESULT",
-      message: "Expected 1 results, found 0.",
+      message: "Expected 1 results.",
     });
     expect(await refusalOf(run(async () => [], voidPlan))).toMatchObject({
       code: "INVALID_RESULT",
-      message: "Expected 1 results, found 0.",
+      message: "Expected 1 results.",
     });
     expect(
       await refusalOf(run(async () => [{ rows: [] }, { rows: [] }], plan({})))
     ).toMatchObject({
       code: "INVALID_RESULT",
-      message: "Expected 1 results, found 2.",
+      message: "Expected 1 results.",
     });
     expect(
       await refusalOf(
@@ -987,7 +987,32 @@ describe("the answer", () => {
       )
     ).toMatchObject({
       code: "INVALID_RESULT",
-      message: "Expected 2 results, found 1.",
+      message: "Expected 2 results.",
+    });
+    // Sparse array of holes, array-like object, or non-object member.
+    expect(
+      await refusalOf(run(async () => new Array(1), voidPlan))
+    ).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 1 results.",
+    });
+    expect(
+      await refusalOf(run(async () => new Array(1), plan({})))
+    ).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 1 results.",
+    });
+    expect(
+      await refusalOf(run(async () => ({ length: 1 }) as never, voidPlan))
+    ).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 1 results.",
+    });
+    expect(
+      await refusalOf(run(async () => [null] as never, plan({})))
+    ).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 1 results.",
     });
   });
 });
@@ -1259,6 +1284,14 @@ describe("plans of one group", () => {
     const send = vi.fn<Send>(() => Promise.reject(lost));
     await expect(runMany(send, [[plan({})], [plan({})]])).rejects.toBe(lost);
     expect(send).toHaveBeenCalledOnce();
+    // Unguarded failures do not touch `attributed()`, even with a Symbol `message`.
+    const weird = { message: Symbol("bad") };
+    await expect(
+      runMany(() => Promise.reject(weird), [[plan({})]])
+    ).rejects.toBe(weird);
+    await expect(run(() => Promise.reject(weird), plan({}))).rejects.toBe(
+      weird
+    );
   });
 
   test("leave alone what a caller's own value raises", async () => {
@@ -1311,10 +1344,46 @@ describe("plans of one group", () => {
       step: 0,
       meta: { plan: 0 },
     });
+    // Sparse batch with a custom iterator that skips holes is still rejected.
+    // biome-ignore lint/suspicious/noSparseArray: intentional sparse array with custom iterator.
+    const sneaky = [[plan({})], , [plan({})]];
+    Object.defineProperty(sneaky, Symbol.iterator, {
+      value() {
+        return [sneaky[0], sneaky[2]].values();
+      },
+    });
+    expect(
+      await refusalOf(
+        runMany(
+          send,
+          sneaky as unknown as readonly [readonly [ReturnType<typeof plan>]]
+        )
+      )
+    ).toMatchObject({
+      code: "UNSUPPORTED_VERSION",
+      step: 1,
+      meta: { plan: 1 },
+    });
+    // Sparse batch with an inherited numeric entry is still rejected.
+    const inherited = Object.create({ 1: [plan({})] }) as unknown[];
+    inherited.length = 2;
+    inherited[0] = [plan({})];
+    expect(
+      await refusalOf(
+        runMany(
+          send,
+          inherited as unknown as readonly [readonly [ReturnType<typeof plan>]]
+        )
+      )
+    ).toMatchObject({
+      code: "UNSUPPORTED_VERSION",
+      step: 1,
+      meta: { plan: 1 },
+    });
     expect(send).not.toHaveBeenCalled();
   });
 
-  test("do not mutate a caught ProgramError across plans or when frozen", async () => {
+  test("do not mutate a caught ProgramError across plans, when frozen, or with enumerable message", async () => {
     const rootCause = new Error("root");
     const shared = Object.freeze(
       new ProgramError("INVALID_INPUT", "custom", {
@@ -1352,6 +1421,27 @@ describe("plans of one group", () => {
     expect(shared.message).toBe("custom");
     expect(shared.step).toBeUndefined();
     expect(shared.meta).toBeUndefined();
+
+    // A subclass with an own enumerable `message` still gets attributed cleanly.
+    class EnumerableIssue extends ProgramError {
+      override message = "original";
+    }
+    const subclassThrowing = {
+      get x() {
+        throw new EnumerableIssue("INVALID_INPUT", "original", { path: "x" });
+      },
+    };
+    const subErr = await refusalOf(
+      runMany(send, [[plan({})], [plan(byX), subclassThrowing]])
+    );
+    expect(subErr).toMatchObject({
+      code: "INVALID_INPUT",
+      message: "Plan 1: original",
+      path: "x",
+      step: 1,
+      meta: { plan: 1 },
+    });
+    expect(Object.keys(subErr)).not.toContain("message");
     expect(send).not.toHaveBeenCalled();
   });
 });

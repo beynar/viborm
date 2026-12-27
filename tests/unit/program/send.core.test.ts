@@ -336,4 +336,17 @@ test("Neon answers one statement alone and several as one transaction", async ()
     { rows: [], rowCount: 2 },
   ]);
   expect(asked.at(-1)).toBe(2);
+
+  // Synchronous failure in `sql.query()` rejects asynchronously like every `Send`.
+  const failing = neonHttpSend(
+    {
+      query: () => {
+        throw new Error("sync neon failure");
+      },
+      transaction: async () => [],
+    },
+    types
+  );
+  const promise = failing([read]);
+  await expect(promise).rejects.toThrow("sync neon failure");
 });

@@ -342,6 +342,25 @@ type UnionToIntersection<T> = (
   ? TBoth
   : never;
 
+type KnownKeys<T> = T extends unknown
+  ? string extends keyof T
+    ? never
+    : keyof T
+  : never;
+
+type ForbiddenKeys<T, TAll extends PropertyKey> = T extends unknown
+  ? string extends keyof T
+    ? never
+    : Exclude<TAll, keyof T>
+  : never;
+
+/** Intersection of closed shapes: any key a union member forbids becomes `never`. */
+type IntersectStrict<T> = [ForbiddenKeys<T, KnownKeys<T>>] extends [never]
+  ? UnionToIntersection<T>
+  : UnionToIntersection<T> & {
+      readonly [K in ForbiddenKeys<T, KnownKeys<T>>]?: never;
+    };
+
 type MergeArguments<TArgs extends readonly unknown[]> = [
   TArgs extends unknown
     ? TArgs extends readonly [unknown?]
@@ -356,16 +375,16 @@ type MergeArguments<TArgs extends readonly unknown[]> = [
         TArgs extends unknown ? ([] extends TArgs ? never : true) : never,
       ] extends [never]
       ? [
-          inputs?: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>,
-          server?: NoInfer<UnionToIntersection<NonNullable<TArgs[1]>>>,
+          inputs?: NoInfer<IntersectStrict<NonNullable<TArgs[0]>>>,
+          server?: NoInfer<IntersectStrict<NonNullable<TArgs[1]>>>,
         ]
       : [
-          inputs: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>,
-          server?: NoInfer<UnionToIntersection<NonNullable<TArgs[1]>>>,
+          inputs: NoInfer<IntersectStrict<NonNullable<TArgs[0]>>>,
+          server?: NoInfer<IntersectStrict<NonNullable<TArgs[1]>>>,
         ]
     : [
-        inputs: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>,
-        server: NoInfer<UnionToIntersection<NonNullable<TArgs[1]>>>,
+        inputs: NoInfer<IntersectStrict<NonNullable<TArgs[0]>>>,
+        server: NoInfer<IntersectStrict<NonNullable<TArgs[1]>>>,
       ]
   : [
         TArgs extends unknown ? ([never] extends TArgs ? never : true) : never,
@@ -373,8 +392,8 @@ type MergeArguments<TArgs extends readonly unknown[]> = [
     ? [
         TArgs extends unknown ? ([] extends TArgs ? never : true) : never,
       ] extends [never]
-      ? [inputs?: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>]
-      : [inputs: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>]
+      ? [inputs?: NoInfer<IntersectStrict<NonNullable<TArgs[0]>>>]
+      : [inputs: NoInfer<IntersectStrict<NonNullable<TArgs[0]>>>]
     : [never];
 
 /** What `run` answers for `TPlan`; of `any`, `unknown`. */
@@ -419,22 +438,10 @@ export type ValidPlanEntry<TEntry> = TEntry extends readonly [
   infer TPlan extends PlanBody<unknown, unknown, unknown>,
   ...infer TGiven,
 ]
-  ? 0 extends 1 & TPlan
-    ? readonly [
-        plan: PlanBody,
-        ...given: ProgramArguments<
-          Record<string, unknown>,
-          Record<string, unknown>
-        >,
-      ]
-    : TPlan extends PlanBody<infer TInput, unknown, infer TBound>
-      ? ExactGiven<
-          TGiven,
-          ProgramArguments<TInput, TBound>
-        > extends infer TArgs extends readonly unknown[]
-        ? readonly [plan: TPlan, ...given: TArgs]
-        : never
-      : never
+  ? ExactGiven<TGiven, PlanArguments<TPlan>> extends infer TArgs extends
+      readonly unknown[]
+    ? readonly [plan: TPlan, ...given: TArgs]
+    : never
   : never;
 
 /** What each plan of a group answers, in its place. */

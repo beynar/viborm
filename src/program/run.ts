@@ -145,34 +145,35 @@ export async function runMany(
   send: Send,
   entries: readonly AnyPlanEntry[]
 ): Promise<unknown[]> {
-  if (entries.length === 0) return [];
-  const dialect = entries[0]?.[0]?.dialect;
-  // `Array.from` visits a hole, which `encode` refuses before anything is sent.
-  const calls = Array.from(
-    entries as readonly (readonly [Plan, Given?, Given?] | undefined)[],
-    ofPlan((entry) => {
-      const [plan, inputs, server] = entry ?? [];
+  if (!entries.length) return [];
+  let dialect: WireDialect | undefined;
+  // Index reads through `own` ignore custom iterators, holes and prototype entries.
+  const batch: SendQuery[] = [];
+  const reads: ((results: readonly SendResult[], offset: number) => unknown)[] =
+    [];
+  for (let index = 0; index < entries.length; index++)
+    ofPlan(index, () => {
+      const [plan, inputs, server] =
+        (own(entries, index) as readonly [Plan, Given?, Given?] | undefined) ??
+        [];
       const call = encode(plan!, inputs, server);
       if (
         plan!.guards?.length ||
         call.batch.length !== 1 ||
-        plan!.dialect !== dialect
+        (dialect ??= plan!.dialect) !== plan!.dialect
       )
         throw new ProgramError(
           "UNSUPPORTED_OPERATION",
           "A group expects one statement of one dialect and no guard."
         );
-      return call;
-    })
-  );
-  const results = await sendBatch(
-    send,
-    calls.map(({ batch }) => batch[0]!)
-  );
-  return calls.map(ofPlan(({ read }, index) => read(results, index)));
+      batch.push(call.batch[0]!);
+      reads.push(call.read);
+    });
+  const results = await sendBatch(send, batch);
+  return reads.map((read, index) => ofPlan(index, () => read(results, index)));
 }
 
-/** Sends `batch`, refusing a truncated or shifted answer from `send`. */
+/** Sends `batch`, refusing a non-array, truncated, shifted or sparse answer. */
 async function sendBatch(
   send: Send,
   batch: readonly SendQuery[],
@@ -182,33 +183,37 @@ async function sendBatch(
   try {
     results = await send(batch);
   } catch (error) {
-    throw attributed(error, guards);
+    throw guards?.length ? attributed(error, guards) : error;
   }
-  if (results.length !== batch.length)
+  if (
+    !Array.isArray(results) ||
+    results.length !== batch.length ||
+    batch.some((_, index) => !isRecord(own(results, index)))
+  )
     throw new ProgramError(
       "INVALID_RESULT",
-      `Expected ${batch.length} results, found ${results.length}.`
+      `Expected ${batch.length} results.`
     );
   return results;
 }
 
-/** `work` for each plan of a group; its refusal then names the plan it is of. */
-const ofPlan =
-  <T, R>(work: (item: T, index: number) => R) =>
-  (item: T, index: number): R => {
-    try {
-      return work(item, index);
-    } catch (error) {
-      if (error instanceof ProgramError)
-        throw new ProgramError(error.code, `Plan ${index}: ${error.message}`, {
-          ...error,
-          step: index,
-          meta: { ...error.meta, plan: index },
-          ...("cause" in error && { cause: error.cause }),
-        });
-      throw error;
+/** `work` for one plan of a group; its refusal then names the plan it is of. */
+function ofPlan<R>(index: number, work: () => R): R {
+  try {
+    return work();
+  } catch (error) {
+    if (error instanceof ProgramError) {
+      const { code, message, meta, ...rest } = error;
+      throw new ProgramError(code, `Plan ${index}: ${message}`, {
+        ...rest,
+        step: index,
+        meta: { ...meta, plan: index },
+        ...("cause" in error && { cause: error.cause }),
+      });
     }
-  };
+    throw error;
+  }
+}
 
 /** What one call of `plan` sends, and what reads the rows it is answered. */
 function encode(plan: Plan, inputs: Given = {}, server: Given = {}) {
@@ -430,7 +435,7 @@ function scopesAllowed(
   given: unknown
 ): Given {
   if (given === undefined) return { unrestricted: true, allowed: [] };
-  if (!Array.isArray(given)) return refuseInput("scopes", "expects an array");
+  if (!Array.isArray(given)) refuseInput("scopes", "expects an array");
   const allowed = given.flatMap(
     (scope: unknown, index) =>
       (typeof scope === "string" ? own(scopes, scope) : undefined) ??
@@ -652,10 +657,7 @@ function write(
  * The refusal of the guard whose failure `error` is, or else `error` itself. A
  * driver wraps what its client raised, so its cause is read with it.
  */
-function attributed(
-  error: unknown,
-  guards: readonly PlanGuard[] = []
-): unknown {
+function attributed(error: unknown, guards: readonly PlanGuard[]): unknown {
   const { message, cause } = (error ?? {}) as Partial<Error> & {
     readonly cause?: Partial<Error>;
   };

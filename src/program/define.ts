@@ -348,18 +348,20 @@ function snapshot(
   }
   // Plain and foreign-realm records become null-prototype copies; class
   // instances keep their prototype so JSON validation still refuses them,
-  // while own enumerable properties are frozen against later mutations.
+  // while all own string properties (enumerable or not) are snapshotted once.
   const copy: Values = Object.create(
     isPlainPrototype(value) ? null : Object.getPrototypeOf(value)
   );
   copies.set(value, copy);
-  for (const [key, member] of Object.entries(value))
+  for (const key of Object.getOwnPropertyNames(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
     Object.defineProperty(copy, key, {
       configurable: true,
-      enumerable: true,
-      value: snapshot(member, copies),
+      enumerable: descriptor.enumerable,
+      value: snapshot(value[key as keyof typeof value], copies),
       writable: true,
     });
+  }
   return copy;
 }
 

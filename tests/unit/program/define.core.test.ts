@@ -592,6 +592,30 @@ describe("the server's values, fixed once", () => {
     expect(await byInstance()).toBe(1);
     expect(await byForeign()).toBe(1);
 
+    // Non-enumerable own properties on a class instance are preserved by `.with()`.
+    class HiddenField {
+      constructor(value: string) {
+        Object.defineProperty(this, "name", {
+          value,
+          enumerable: false,
+          writable: true,
+        });
+      }
+    }
+    const byOptionalName = define(
+      db,
+      { server: { name: "string?" } },
+      ({ db, server }) => db.author.count({ where: { name: server.name } })
+    );
+    const hiddenInstance = new HiddenField("ada") as unknown as {
+      name: string;
+    };
+    const directCount = await byOptionalName({}, hiddenInstance);
+    const boundHidden = byOptionalName.with(hiddenInstance);
+    hiddenInstance.name = "Nobody";
+    expect(await boundHidden()).toBe(directCount);
+    expect(directCount).toBe(1);
+
     const byJson = define(
       db,
       { server: { doc: "json", price: "decimal?" } },

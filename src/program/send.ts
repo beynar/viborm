@@ -195,7 +195,7 @@ export function neonHttpSend(sql: NeonClient, types: PgTypes): Send {
     fullResults: true,
     types: pgTextTemporals(types),
   };
-  return (batch) => {
+  return async (batch) => {
     const queries = batch.map(({ sql: text, params }) =>
       sql.query(text, [...params], options)
     );
