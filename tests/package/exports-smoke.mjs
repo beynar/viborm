@@ -149,6 +149,7 @@ requireRuntimeFunction("./program", "define");
 requireRuntimeFunction("./program", "checkPrograms");
 requireRuntimeAbsence("./program", "isProgramError");
 requireRuntimeFunction("./program/run", "run");
+requireRuntimeFunction("./program/run", "runMany");
 requireRuntimeFunction("./program/run", "isProgramError");
 requireRuntimeAbsence(".", "defineExtension");
 for (const member of [

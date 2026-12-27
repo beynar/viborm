@@ -103,9 +103,8 @@ export function isPlainPrototype(value: object): boolean {
     if (Object.keys(prototype).length > 0) return false;
     const ctorDesc = Object.getOwnPropertyDescriptor(prototype, "constructor");
     return (
-      ctorDesc !== undefined &&
+      typeof ctorDesc?.value === "function" &&
       !ctorDesc.enumerable &&
-      typeof ctorDesc.value === "function" &&
       ctorDesc.value.prototype === prototype
     );
   } catch {
@@ -123,4 +122,20 @@ export function isFunction<FunctionType extends UnknownFunction>(
   value: unknown
 ): value is FunctionType {
   return typeof value === "function";
+}
+
+/** Assigns `key`, as an own member even where `Object.prototype` names it. */
+export function setOwn(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown
+): void {
+  if (key in Object.prototype)
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: true,
+      value,
+      writable: true,
+    });
+  else target[key] = value;
 }

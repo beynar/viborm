@@ -13,7 +13,7 @@ export {
   ProgramError,
   type ProgramErrorCode,
 } from "./error";
-export { run } from "./run";
+export { run, runMany } from "./run";
 export {
   d1Send,
   mysqlSend,

@@ -15,6 +15,10 @@ import {
   POLICY_TABLES,
   runPolicyVersion,
 } from "@tests/fixtures/program-extensions/policy-version";
+import {
+  RUN_MANY_TABLES,
+  runManyParity,
+} from "@tests/fixtures/program-extensions/run-many";
 import { settle } from "@tests/fixtures/program-write/settle";
 import { beforeAll, expect, test, vi } from "vitest";
 
@@ -48,16 +52,30 @@ test("so does its plan over the raw binding", () => {
   expect(answered.plan).toEqual(answered.direct);
 });
 
+/** `d1Send` over the binding, and each batch it was asked for. */
+const counting = () => {
+  const batch = vi.fn((statements: Parameters<typeof env.DB.batch>[0]) =>
+    env.DB.batch(statements)
+  );
+  return {
+    batch,
+    send: d1Send({ prepare: (sql) => env.DB.prepare(sql), batch }),
+  };
+};
+
+runManyParity("D1", {
+  createDriver: () => new D1Driver({ database: env.DB }),
+  sync: (client) => sync(client, RUN_MANY_TABLES),
+  open: counting,
+});
+
 /** How many batches each call of a stored plan was. */
 const batches: number[] = [];
 runPolicyVersion("D1", {
   createDriver: () => new D1Driver({ database: env.DB }),
   sync: (client) => sync(client, POLICY_TABLES),
   away: async ({ seed, plan, inputs, server, tables }) => {
-    const batch = vi.fn((statements: Parameters<typeof env.DB.batch>[0]) =>
-      env.DB.batch(statements)
-    );
-    const send = d1Send({ prepare: (sql) => env.DB.prepare(sql), batch });
+    const { send, batch } = counting();
     await run(send, seed);
     batch.mockClear();
     const outcome = await settle(() => run(send, plan, inputs, server));

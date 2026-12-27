@@ -36,7 +36,7 @@ import {
   DEFAULT_MAX_OCCURRENCES,
   type NormalizedRecurrence,
 } from "@validation/relations/recurrence-core";
-import { isPlainRecord, isRecord } from "@validation/value-guards";
+import { isPlainRecord, isRecord, setOwn } from "@validation/value-guards";
 import {
   type DecimalDescriptor,
   type DecimalPhysicalRepresentation,
@@ -270,8 +270,8 @@ export function own(source: object, key: string | number): unknown {
 
 /** The decoder identifies the invalid value; its operation owns public errors. */
 export class InvalidScalarResult extends TypeError {
-  readonly scalarType: string;
-  readonly reason: string;
+  declare readonly scalarType: string;
+  declare readonly reason: string;
   constructor(scalarType: string, reason: string) {
     super(`Invalid provider ${scalarType === "int" ? "integer" : scalarType}`);
     this.scalarType = scalarType;
@@ -290,8 +290,8 @@ export function refuseResult(scalarType: string, reason = "invalid"): never {
  * {@link InvalidScalarResult}, its operation owns the public error.
  */
 export class RecursiveOutputOverBudget extends RangeError {
-  readonly relation: string;
-  readonly limit: number;
+  declare readonly relation: string;
+  declare readonly limit: number;
   constructor(relation: string, limit: number) {
     super(`Recursive '${relation}' exceeds ${limit} occurrences`);
     this.relation = relation;
@@ -305,7 +305,7 @@ export class RecursiveOutputOverBudget extends RangeError {
  * a polymorphic slot names a record it does not carry.
  */
 export class InvalidRelationResult extends Error {
-  readonly cyclic?: string;
+  declare readonly cyclic?: string;
   constructor(message: string, cyclic?: string) {
     super(message);
     this.cyclic = cyclic;
@@ -869,18 +869,6 @@ function decodeRecursiveCarrier(
     stack.at(-1)?.[4].push(row);
   }
   return outer[relation];
-}
-
-/** Assigns `key`, as an own member even where `Object.prototype` names it. */
-function setOwn(target: Input, key: string, value: unknown): void {
-  if (key in Object.prototype)
-    Object.defineProperty(target, key, {
-      configurable: true,
-      enumerable: true,
-      value,
-      writable: true,
-    });
-  else target[key] = value;
 }
 
 function refuseInvalidDocument(

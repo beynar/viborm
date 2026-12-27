@@ -30,6 +30,7 @@ import {
   canonicalDecimalText,
   DECIMAL_CONSTRUCTOR_REFUSAL,
   domainRefusal,
+  fitsDomain,
 } from "@validation/primitives/decimal-value";
 import v from "@validation/primitives/v";
 import { getScalarSchemas } from "@validation/scalars";
@@ -528,6 +529,15 @@ describe("declared domain", () => {
       "'0.01' exceeds precision 1 (2 digits)"
     );
     expect(domainRefusal("0", 1, Number.MAX_SAFE_INTEGER)).toBeUndefined();
+  });
+
+  test("fits exactly where no bound is named", () => {
+    for (const text of ["0", "1", "-12", "0.05", "-0.001", "1.005", "123.4"])
+      for (const precision of [1, 2, 3, 4, 6])
+        for (const scale of [0, 1, 2, 3])
+          expect(fitsDomain(text, precision, scale)).toBe(
+            domainRefusal(text, precision, scale) === undefined
+          );
   });
 });
 

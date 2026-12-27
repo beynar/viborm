@@ -20,7 +20,7 @@ import {
   type DecimalDescriptor,
   encodePhysicalDecimal,
 } from "@validation/primitives/decimal-codec";
-import { domainRefusal } from "@validation/primitives/decimal-value";
+import { fitsDomain } from "@validation/primitives/decimal-value";
 import {
   encodePhysicalId,
   type IdentifierColumn,
@@ -158,7 +158,7 @@ export function admitWireDecimal(
   const canonical = canonicalizeDecimal(value);
   return canonical !== undefined &&
     descriptor &&
-    domainRefusal(canonical, descriptor.precision, descriptor.scale)
+    !fitsDomain(canonical, descriptor.precision, descriptor.scale)
     ? undefined
     : canonical;
 }

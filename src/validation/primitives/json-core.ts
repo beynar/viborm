@@ -10,6 +10,7 @@ import {
   isPlainPrototype,
   isRecord,
   isString,
+  setOwn,
 } from "../value-guards";
 import type { JsonValue } from "./json";
 import { frozenFail, ok } from "./result";
@@ -66,12 +67,7 @@ function normalizeJson(
     }
     const member = normalizeJson(original, refuses, seen);
     if (member === INVALID_JSON) return INVALID_JSON;
-    Object.defineProperty(result, key, {
-      value: member,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+    setOwn(result, key, member);
   }
   seen.set(value, result);
   return result;

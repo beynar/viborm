@@ -15,7 +15,7 @@ import {
 import Database from "better-sqlite3";
 import { s } from "../../dist/index.mjs";
 import { permissions } from "../../dist/permissions.mjs";
-import { run, sqliteSend } from "../../dist/program/run.mjs";
+import { run, runMany, sqliteSend } from "../../dist/program/run.mjs";
 import { checkPrograms, define } from "../../dist/program.mjs";
 import { softDelete } from "../../dist/soft-delete.mjs";
 import { createClient } from "../../dist/sqlite3.mjs";
@@ -398,6 +398,38 @@ throws(
   () => define(governed, () => governed.$as(ann, []).project.deleteMany()),
   /Define a program on the unbound client/
 );
+
+// Several plans in one send, each answering as it does alone, or named by its place.
+const countPlan = JSON.parse(
+  JSON.stringify(define(db, ({ db }) => db.author.count()).plan)
+);
+let sends = 0;
+const counted = (batch) => {
+  sends++;
+  return sqliteSend(raw)(batch);
+};
+deepStrictEqual(
+  await runMany(counted, [
+    [gatedPlan, { id: "p1" }, { actor: ann }],
+    [countPlan],
+  ]),
+  [
+    await run(sqliteSend(raw), gatedPlan, { id: "p1" }, { actor: ann }),
+    await run(sqliteSend(raw), countPlan),
+  ]
+);
+strictEqual(sends, 1);
+await rejects(
+  runMany(counted, [[countPlan], [gatedPlan, {}, { actor: ann }]]),
+  {
+    name: "ProgramError",
+    code: "INVALID_INPUT",
+    step: 1,
+    meta: { plan: 1 },
+    message: /^Plan 1: /,
+  }
+);
+strictEqual(sends, 1);
 
 const removed = define(governed, { input: { id: "string" } }, ({ input }) =>
   governed.project.delete({ where: input, select: { id: true } })

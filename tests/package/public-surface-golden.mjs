@@ -1061,6 +1061,7 @@ export const PACKAGE_SURFACE_GOLDEN = Object.freeze({
       "neonHttpSend",
       "pgSend",
       "run",
+      "runMany",
       "sqliteSend",
     ],
     [

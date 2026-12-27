@@ -332,7 +332,7 @@ test("Neon answers one statement alone and several as one transaction", async ()
   // The instant stays text; every other value is the client's to parse.
   expect(asked).toEqual([["SELECT 1", [], "x", "parsed x", "parsed x"]]);
   expect(await send([read, write])).toEqual([
-    { rows: [], rowCount: undefined },
+    { rows: [], rowCount: null },
     { rows: [], rowCount: 2 },
   ]);
   expect(asked.at(-1)).toBe(2);

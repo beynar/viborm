@@ -174,13 +174,11 @@ function renderFixed(
  * second time.
  */
 function partsOfCanonical(canonical: string): [bigint, number] {
-  const point = canonical.indexOf(".");
-  if (point === -1) return [BigInt(canonical), 0];
-  const scale = canonical.length - point - 1;
-  return [
-    BigInt(canonical.slice(0, point) + canonical.slice(point + 1)),
-    scale,
-  ];
+  const scale = fractionDigits(canonical);
+  const digits = scale
+    ? canonical.slice(0, -scale - 1) + canonical.slice(-scale)
+    : canonical;
+  return [BigInt(digits), scale];
 }
 
 /**
@@ -510,42 +508,64 @@ export function toCoefficient(canonical: string, scale: number): string {
   return (coefficient * shift(scale - own)).toString();
 }
 
+/** The digits canonical text has after its point. */
+function fractionDigits(canonical: string): number {
+  const point = canonical.indexOf(".");
+  return point === -1 ? 0 : canonical.length - point - 1;
+}
+
+/** The digits of canonical text's unscaled coefficient at `scale`; zero has none. */
+function coefficientDigits(canonical: string, scale: number): number {
+  const point = canonical.indexOf(".");
+  const start = canonical.startsWith("-") ? 1 : 0;
+  // Canonical text has no leading zero, so every integer digit counts.
+  if (canonical[start] !== "0")
+    return (point === -1 ? canonical.length : point) - start + scale;
+  if (point === -1) return 0;
+  // A zero integer part: the coefficient starts at the first non-zero
+  // fraction digit.
+  let first = point + 1;
+  while (canonical[first] === "0") first++;
+  return scale - (first - point - 1);
+}
+
 /**
- * Why canonical text is outside the domain `{ precision, scale }`, or
- * `undefined` when it fits: the one owner of both refusal sentences.
+ * Whether canonical text is inside the domain `{ precision, scale }`: the
+ * answer {@link domainRefusal} words, for a reader that has its own words.
  *
  * Fitting is a DOMAIN question, not a spelling one: `"1.2"` at scale 5 fits and
  * stays `"1.2"`. Only digits past `scale`, or an unscaled coefficient wider
  * than `precision`, are outside, and both are refused rather than rounded.
  *
- * Read from the TEXT, in one pass and with no allocation: a declared scale may
- * be as large as `Number.MAX_SAFE_INTEGER` before a provider bounds it, and a
- * field refuses an over-long literal before any `BigInt` is built.
+ * Read from the TEXT, with no allocation: a declared scale may be as large as
+ * `Number.MAX_SAFE_INTEGER` before a provider bounds it, and a field refuses an
+ * over-long literal before any `BigInt` is built.
+ */
+export function fitsDomain(
+  canonical: string,
+  precision: number,
+  scale: number
+): boolean {
+  return (
+    fractionDigits(canonical) <= scale &&
+    coefficientDigits(canonical, scale) <= precision
+  );
+}
+
+/**
+ * Why canonical text is outside the domain `{ precision, scale }`, or
+ * `undefined` when it fits: the one owner of both refusal sentences.
  */
 export function domainRefusal(
   canonical: string,
   precision: number,
   scale: number
 ): string | undefined {
-  const point = canonical.indexOf(".");
-  const fractionDigits = point === -1 ? 0 : canonical.length - point - 1;
-  if (fractionDigits > scale) {
-    return `'${canonical}' exceeds scale ${scale} (${fractionDigits} fractional digits)`;
-  }
-  const start = canonical.startsWith("-") ? 1 : 0;
-  let digits: number;
-  if (canonical[start] !== "0") {
-    // Canonical text has no leading zero, so every integer digit counts.
-    digits = (point === -1 ? canonical.length : point) - start + scale;
-  } else {
-    // A zero integer part: the coefficient starts at the first non-zero
-    // fraction digit, and zero itself has none.
-    let first = point + 1;
-    while (canonical[first] === "0") first++;
-    digits = point === -1 ? 0 : scale - (first - point - 1);
-  }
-  if (digits > precision) {
-    return `'${canonical}' exceeds precision ${precision} (${digits} digits)`;
-  }
-  return undefined;
+  const fraction = fractionDigits(canonical);
+  if (fraction > scale)
+    return `'${canonical}' exceeds scale ${scale} (${fraction} fractional digits)`;
+  const digits = coefficientDigits(canonical, scale);
+  return digits > precision
+    ? `'${canonical}' exceeds precision ${precision} (${digits} digits)`
+    : undefined;
 }

@@ -12,6 +12,7 @@ import {
   neonHttpSend,
   pgSend,
   run,
+  runMany,
   sqliteSend,
 } from "@src/program/run-entry";
 import type Database from "better-sqlite3";
@@ -86,4 +87,115 @@ export async function answers() {
   // @ts-expect-error `skip` is no input of this program
   await run(pgSend(db.pool), feed, { ownerId: "a", skip: 1 });
   return [exact, exactOpt, exactZero];
+}
+
+interface Post {
+  readonly id: string;
+  readonly status: "draft" | "live";
+}
+interface Actor {
+  readonly actor: { readonly userId: string };
+}
+declare const feedPlan: CompiledPlan<
+  { take: number; status?: "draft" | "live" },
+  Post[],
+  Actor
+>;
+declare const countPlan: CompiledPlan<Record<never, never>, number, Actor>;
+declare const uniquePlan: CompiledPlan<
+  { id: string },
+  Post | null,
+  Record<never, never>
+>;
+
+export async function groups(stored: string, plans: (typeof none)[]) {
+  const send = pgSend(db.pool);
+  const actor = { userId: "u" };
+  const three = await runMany(send, [
+    [feedPlan, { take: 20, status: "live" }, { actor }],
+    [countPlan, {}, { actor }],
+    [uniquePlan, { id: "missing" }],
+  ]);
+  const exact: Equal<typeof three, [Post[], number, Post | null]> = true;
+  const [feedRows, total, one] = three;
+  const each: Equal<
+    [typeof feedRows, typeof total, typeof one],
+    [Post[], number, Post | null]
+  > = true;
+  const empty = await runMany(send, []);
+  const exactEmpty: Equal<typeof empty, []> = true;
+  const single = await runMany(send, [[none]]);
+  const exactSingle: Equal<typeof single, [number]> = true;
+  const plan: CompiledPlan = JSON.parse(stored);
+  const untyped = await runMany(send, [
+    [plan],
+    [plan, { ownerId: "a" }],
+    [plan, {}, { actor }],
+    [all, { take: 1 }],
+  ]);
+  const exactUntyped: Equal<
+    typeof untyped,
+    [unknown, unknown, unknown, { id: string }[]]
+  > = true;
+  const parsed = await runMany(send, [
+    [JSON.parse(stored), { ownerId: "a" }],
+    [none],
+  ]);
+  const exactParsed: Equal<typeof parsed, [unknown, number]> = true;
+  // As many as there are: a list and no tuple.
+  const listed = await runMany(
+    send,
+    plans.map((counted) => [counted] as const)
+  );
+  const exactListed: Equal<typeof listed, number[]> = true;
+  return [
+    exact,
+    each,
+    exactEmpty,
+    exactSingle,
+    exactUntyped,
+    exactParsed,
+    exactListed,
+  ];
+}
+
+export async function groupsRefused() {
+  const send = pgSend(db.pool);
+  const server = { actor: { userId: "u" } };
+  await runMany(send, [
+    [none],
+    // @ts-expect-error `id` is a string
+    [uniquePlan, { id: 1 }],
+  ]);
+  await runMany(send, [
+    [none],
+    // @ts-expect-error `id` is required
+    [uniquePlan],
+  ]);
+  await runMany(send, [
+    [none],
+    // @ts-expect-error `skip` is no input of this program
+    [uniquePlan, { id: "a", skip: 1 }],
+  ]);
+  await runMany(send, [
+    [none],
+    // @ts-expect-error `server` is required
+    [feedPlan, { take: 1 }],
+  ]);
+  await runMany(send, [
+    [none],
+    // @ts-expect-error `actor` is required
+    [feedPlan, { take: 1 }, {}],
+  ]);
+  await runMany(send, [
+    // @ts-expect-error an actor is the server's to give, never its caller's
+    [countPlan, { actor: server.actor }, server],
+  ]);
+  await runMany(send, [
+    [none],
+    // @ts-expect-error `status` is one of its enum
+    [feedPlan, { take: 1, status: "gone" }, server],
+  ]);
+  // @ts-expect-error an entry is a tuple, its plan first
+  await runMany(send, [none]);
 }

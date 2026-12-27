@@ -24,7 +24,8 @@ export interface SendQuery {
 
 export interface SendResult {
   readonly rows: readonly Record<string, unknown>[];
-  readonly rowCount?: number;
+  /** As the client says it, which may be nothing or null. */
+  readonly rowCount?: number | null;
 }
 
 /** Sends a program's statements, several as one transaction, and answers each in order. */
@@ -323,3 +324,31 @@ export type ProgramCall<TInput, TResult, TBound> = [keyof TBound] extends [
 export type ProgramArguments<TInput, TBound> = Parameters<
   ProgramCall<TInput, unknown, TBound>
 >;
+
+/** The plans of a group, each with what its own call passes. */
+export type PlanEntries<
+  TPlans extends readonly PlanBody<unknown, unknown, unknown>[],
+> = {
+  readonly [K in keyof TPlans]: readonly [
+    plan: TPlans[K],
+    ...given: PlanArguments<NoInfer<TPlans[K]>>,
+  ];
+};
+
+/** What `run` takes after `TPlan`; of one that is `any`, whatever its caller says. */
+type PlanArguments<TPlan> = unknown extends TPlan
+  ? PlanArguments<PlanBody>
+  : [TPlan] extends [PlanBody<infer TInput, unknown, infer TBound>]
+    ? ProgramArguments<TInput, TBound>
+    : never;
+
+/** What each plan of a group answers, in its place. */
+export type PlanResults<TPlans extends readonly unknown[]> = {
+  -readonly [K in keyof TPlans]: TPlans[K] extends PlanBody<
+    unknown,
+    infer TResult,
+    unknown
+  >
+    ? TResult
+    : never;
+};

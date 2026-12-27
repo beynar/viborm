@@ -110,10 +110,6 @@ interface PgResult {
   readonly rows: Rows;
   readonly rowCount: number | null;
 }
-const pgResult = ({ rows, rowCount }: PgResult): SendResult => ({
-  rows,
-  rowCount: rowCount ?? undefined,
-});
 /** A connected `pg.Client`. */
 export interface PgConnection extends PgTypes {
   query(
@@ -162,10 +158,8 @@ export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
 function pgSession(connection: PgConnection): Session {
   const types = pgTextTemporals(connection);
   return {
-    query: async ({ sql, params }) =>
-      pgResult(
-        await connection.query({ text: sql, values: [...params], types })
-      ),
+    query: ({ sql, params }) =>
+      connection.query({ text: sql, values: [...params], types }),
     control: (verb) => connection.query(verb),
   };
 }
@@ -215,12 +209,11 @@ export function neonHttpSend(sql: NeonClient, types: PgTypes): Send {
     const queries = batch.map((query) =>
       sql.query(query.sql, [...query.params], options)
     );
-    const results = await oneOrAll<unknown, PgResult>(
+    return oneOrAll<unknown, PgResult>(
       queries,
       (only) => only as Promise<PgResult>,
       () => sql.transaction(queries)
     );
-    return results.map(pgResult);
   };
 }
 

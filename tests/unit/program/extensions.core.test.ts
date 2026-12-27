@@ -196,19 +196,19 @@ describe("the corpus, on SQLite", () => {
         "an input among what the server gives",
         inputs,
         { org: "o1", actor, least: 1 },
-        "'least' is nothing this program takes from its server",
+        "'least' is not a server input of this program",
       ],
       [
         "a scope there is not",
         inputs,
         { org: "o1", actor, scopes: ["project.read", "project.own"] },
-        "'scopes[1]' names no scope of this program",
+        "'scopes[1]' is not a scope of this program",
       ],
       [
         "a scope that is no name",
         inputs,
         { org: "o1", actor, scopes: [1] },
-        "'scopes[0]' names no scope of this program",
+        "'scopes[0]' is not a scope of this program",
       ],
       [
         "scopes that are no list",

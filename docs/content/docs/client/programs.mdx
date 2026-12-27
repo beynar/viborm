@@ -303,6 +303,38 @@ passed on as it came.
 transaction or batch has committed, so the program's writes are **not** rolled
 back: do not call it again as if nothing was written.
 
+### Several reads in one round trip
+
+`runMany` runs independent plans as one batch of the same client: one round
+trip on D1 and Neon HTTP. Each entry is a plan with what `run` takes after it,
+and the answers come back in the same order:
+
+```ts no-check
+import { d1Send, runMany } from "viborm/program/run";
+
+const [posts, total, account] = await runMany(d1Send(env.DB), [
+  [feedPlan, { take: 20 }, { actor }],
+  [countPlan, {}, { actor }],
+  [accountPlan, { id: "a1" }],
+]);
+```
+
+- Each plan must be **one statement** without guards, and all of one dialect. Most reads and a simple write are; `runMany` refuses a program of [several steps](#dependent-steps) with `UNSUPPORTED_OPERATION`. Call `run` for that one.
+- Every entry is checked before anything is sent. When one is refused, nothing runs.
+- A `ProgramError` says which plan it is about: `error.meta.plan` is its position, and its message starts with `Plan 1:`, for example. If one answer is refused, as a `NOT_FOUND`, the whole call rejects.
+- An error of the database fails the whole batch, and does not say which plan caused it. Call `run` for each plan if you need the answers of the others.
+
+`send` is a function you can wrap. This one adds a query of yours in front of
+the batch, to check it in the same round trip:
+
+```ts no-check
+const checked = async (batch) => {
+  const [proof, ...results] = await send([{ sql: PROOF, params: [revision] }, ...batch]);
+  if (proof.rows.length === 0) throw new Error("This revision is out of date.");
+  return results;
+};
+```
+
 **A plan contains SQL.** Whoever writes a plan decides what your database runs.
 Store plans on your server, and never accept one from a client. A client sends
 the name of a program and its inputs.

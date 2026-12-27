@@ -12,7 +12,7 @@ import {
   admitDecimal,
   canonicalDecimalText,
   type Decimal,
-  domainRefusal,
+  fitsDomain,
   fromCanonical,
   fromCoefficient,
   toCoefficient,
@@ -107,9 +107,7 @@ function decodePhysical(
   }
   if (!PROVIDER_TEXT_REGEX.test(value)) return undefined;
   const canonical = admitDecimal(value)!;
-  return domainRefusal(canonical, precision, scale) === undefined
-    ? canonical
-    : undefined;
+  return fitsDomain(canonical, precision, scale) ? canonical : undefined;
 }
 
 const textOf = (decoded: string | Decimal | undefined): string | undefined =>

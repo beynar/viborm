@@ -1,10 +1,11 @@
 import { PgDriver } from "@drivers/pg";
-import { pgSend, run } from "@src/program/run-entry";
+import { neonHttpSend, pgSend, run } from "@src/program/run-entry";
 import { EXTENSIONS } from "@tests/fixtures/program-extensions/corpus";
 import {
   runPolicyVersion,
   versionedTransfers,
 } from "@tests/fixtures/program-extensions/policy-version";
+import { runManyParity } from "@tests/fixtures/program-extensions/run-many";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import {
   runCorpus,
@@ -12,6 +13,7 @@ import {
 } from "@tests/providers/local/program-write-cases";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { neonOver } from "./neon-over-pg";
 import { dropEveryLiveTable, TEST_CONNECTION_STRING } from "./pg-fixtures";
 
 describe.skipIf(!TEST_CONNECTION_STRING)("pg", () => {
@@ -38,6 +40,33 @@ describe.skipIf(!TEST_CONNECTION_STRING)("pg", () => {
         tables,
         cases: [asked],
       })[0]!,
+  });
+
+  const governedReads = {
+    createDriver: () => new PgDriver({ databaseUrl }),
+    sync: async (db: Parameters<typeof syncLiveSchema>[0]) => {
+      await dropEveryLiveTable();
+      await syncLiveSchema(db);
+    },
+  };
+  runManyParity("PostgreSQL", {
+    ...governedReads,
+    open: () => {
+      const pool = new pg.Pool({ connectionString: databaseUrl });
+      return { send: pgSend(pool), close: () => pool.end() };
+    },
+  });
+  runManyParity("Neon's HTTP client", {
+    ...governedReads,
+    open: () => {
+      const pool = new pg.Pool({ connectionString: databaseUrl });
+      const neon = neonOver(pool);
+      return {
+        send: neonHttpSend(neon, pg.types),
+        batch: neon.transaction,
+        close: () => pool.end(),
+      };
+    },
   });
 
   describe("two transfers under one version of the policy", () => {

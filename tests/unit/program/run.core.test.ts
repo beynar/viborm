@@ -13,6 +13,7 @@ import {
   type PlanGuard,
   type ProgramError,
   run,
+  runMany,
   type Send,
   type WireDialect,
   type WireScalarSpec,
@@ -932,7 +933,11 @@ describe("the answer", () => {
   });
 
   test("is how many rows a statement answered, or changed", async () => {
-    const results = [{ rows: [{}, {}] }, { rows: [], rowCount: 4 }];
+    const results = [
+      { rows: [{}, {}] },
+      { rows: [], rowCount: 4 },
+      { rows: [], rowCount: null },
+    ];
     const counted = (step: number, count: "rows" | "rowCount") =>
       run(
         async () => results,
@@ -942,6 +947,7 @@ describe("the answer", () => {
     expect(await counted(0, "rows")).toEqual({ count: 2 });
     expect(await counted(1, "rowCount")).toEqual({ count: 4 });
     expect(await counted(0, "rowCount")).toEqual({ count: 0 });
+    expect(await counted(2, "rowCount")).toEqual({ count: 0 });
   });
 
   test("is nothing where the plan answers nothing", async () => {
@@ -1049,4 +1055,210 @@ describe("a guard", () => {
     const lost: Send = () => Promise.reject(unguarded);
     await expect(run(lost, plan({}), {})).rejects.toBe(unguarded);
   });
+});
+
+describe("plans of one group", () => {
+  const shape = { kind: "object" as const, fields: { n: leaf("int") } };
+  const first = (more: Partial<PlanRows> = {}) => ({
+    answer: { step: 0, as: "first" as const, shape, empty: null, ...more },
+  });
+  const byX: Partial<CompiledPlan> = {
+    inputs: [{ name: "x", kind: "int", default: 7 }],
+    binds: [{ k: "in", i: 0 }],
+    statements: [{ parts: ["X ", { p: 0 }] }],
+  };
+  /** Answers each statement with the rows given at its place, counting its calls. */
+  const answering = (...rows: Record<string, unknown>[][]) =>
+    vi.fn<Send>(async (batch) => batch.map((_, at) => ({ rows: rows[at]! })));
+
+  test("of none are answered by none, and nothing is sent", async () => {
+    const send = answering();
+    expect(await runMany(send, [])).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test("are one batch, each answered at its place", async () => {
+    const send = answering([{ n: 1 }, { n: 2 }], [], [{ n: 3 }], [{}, {}]);
+    const answers = await runMany(send, [
+      [plan(byX)],
+      [plan({ ...byX, ...first() }), { x: 1 }],
+      [
+        plan({
+          ...first({ as: "field", field: "n" }),
+          bound: [{ name: "own", kind: "string" }],
+          binds: [{ k: "in", i: 0 }],
+          statements: [{ parts: ["S ", { p: 0 }] }],
+        }),
+        {},
+        { own: "me" },
+      ],
+      [plan({ answer: { as: "count", step: 0, count: "rows" } })],
+    ]);
+    expect(answers).toEqual([[{ n: 1 }, { n: 2 }], null, 3, { count: 2 }]);
+    expect(send.mock.calls).toEqual([
+      [
+        [
+          { sql: "X $1", params: [7] },
+          { sql: "X $1", params: [1] },
+          { sql: "S $1", params: ["me"] },
+          { sql: "SELECT 1", params: [] },
+        ],
+      ],
+    ]);
+    expect(await runMany(answering([{ n: 4 }]), [[plan({})]])).toEqual([
+      [{ n: 4 }],
+    ]);
+  });
+
+  test.each<[string, Partial<CompiledPlan>, Partial<ProgramError>]>([
+    [
+      "an input of another kind",
+      byX,
+      {
+        code: "INVALID_INPUT",
+        path: "x",
+        message: "Plan 1: Input 'x' expects a safe integer.",
+      },
+    ],
+    [
+      "a guard",
+      {
+        guards: [
+          {
+            statement: 0,
+            model: "user",
+            operation: "update",
+            kind: "query",
+            message: "guard",
+          },
+        ],
+      },
+      {
+        code: "UNSUPPORTED_OPERATION",
+        message:
+          "Plan 1: A group expects one statement of one dialect and no guard.",
+      },
+    ],
+    [
+      "two statements",
+      { statements: [{ parts: ["A"] }, { parts: ["B"] }] },
+      { code: "UNSUPPORTED_OPERATION" },
+    ],
+    ["no statement", { statements: [] }, { code: "UNSUPPORTED_OPERATION" }],
+    [
+      "another dialect",
+      { dialect: "mysql" },
+      { code: "UNSUPPORTED_OPERATION" },
+    ],
+    [
+      "another version, whose members may be others",
+      { v: 2, statements: undefined } as never,
+      {
+        code: "UNSUPPORTED_VERSION",
+        message: "Plan 1: Plan version 2 is not 1.",
+      },
+    ],
+  ])("are refused by the place of one with %s, before anything is sent", async (_, more, refusal) => {
+    const send = answering();
+    const error = await refusalOf(
+      runMany(send, [[plan({})], [plan(more), more === byX ? { x: "1" } : {}]])
+    );
+    expect(error).toMatchObject({ ...refusal, step: 1, meta: { plan: 1 } });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test("of a local SQLite and of D1 are of one dialect", async () => {
+    const sqlite = plan({ dialect: "sqlite", target: "sqlite" });
+    const d1 = plan({ dialect: "sqlite", target: "d1" });
+    expect(await runMany(answering([], []), [[sqlite], [d1]])).toEqual([
+      [],
+      [],
+    ]);
+  });
+
+  test("name the one whose answer is refused, with what it says of itself", async () => {
+    const required = { model: "user", operation: "findUniqueOrThrow" };
+    const missing = await refusalOf(
+      runMany(answering([], []), [[plan({})], [plan(first({ required }))]])
+    );
+    expect(missing).toMatchObject({
+      ...required,
+      code: "NOT_FOUND",
+      message: "Plan 1: findUniqueOrThrow found no user.",
+      step: 1,
+      meta: { plan: 1 },
+    });
+    const gated = plan(
+      first({
+        shape: {
+          kind: "object",
+          fields: { n: leaf("int") },
+          gates: ["g"],
+          gated: { n: { gate: "g", refused: "user.n" } },
+        },
+      })
+    );
+    expect(
+      await refusalOf(
+        runMany(answering([], [], [{ n: 1, g: false }]), [
+          [plan({})],
+          [plan({})],
+          [gated],
+        ])
+      )
+    ).toMatchObject({
+      code: "FORBIDDEN",
+      path: "user.n",
+      step: 2,
+      meta: { gatedField: true, plan: 2 },
+    });
+    expect(
+      await refusalOf(runMany(answering([{ n: "x" }]), [[plan({})]]))
+    ).toMatchObject({
+      code: "INVALID_RESULT",
+      step: 0,
+      meta: { scalarType: "int", plan: 0 },
+    });
+  });
+
+  test("fail together with what the database raises, as it came", async () => {
+    const lost = new Error("connection lost");
+    const send = vi.fn<Send>(() => Promise.reject(lost));
+    await expect(runMany(send, [[plan({})], [plan({})]])).rejects.toBe(lost);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  test("leave alone what a caller's own value raises", async () => {
+    const own = new Error("not loaded");
+    const send = answering();
+    const inputs = {
+      get x() {
+        throw own;
+      },
+    };
+    await expect(runMany(send, [[plan(byX), inputs]])).rejects.toBe(own);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test("go through a `send` that asks something of its own first", async () => {
+    const proof = { sql: "SELECT revision", params: [3] };
+    const inner = answering([{ held: true }], [{ n: 1 }], [{ n: 2 }]);
+    const proven: Send = async (batch) => {
+      const [held, ...results] = await inner([proof, ...batch]);
+      if (!held!.rows[0]) throw new Error("another revision");
+      return results;
+    };
+    expect(await runMany(proven, [[plan({})], [plan(first())]])).toEqual([
+      [{ n: 1 }],
+      { n: 2 },
+    ]);
+    expect(inner).toHaveBeenCalledOnce();
+    expect(inner.mock.calls[0]![0][0]).toBe(proof);
+  });
+});
+
+test("a refusal says only what it knows, its cause unenumerated", async () => {
+  const error = await refusalOf(run(recorder().send, plan({}), null as never));
+  expect(Object.keys(error).sort()).toEqual(["code", "name", "path"]);
+  expect("cause" in error).toBe(false);
 });

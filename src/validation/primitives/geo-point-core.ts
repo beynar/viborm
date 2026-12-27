@@ -8,25 +8,17 @@
  */
 import {
   GEO_LATITUDE_MAX,
-  GEO_LATITUDE_MIN,
   GEO_LONGITUDE_MAX,
   GEO_LONGITUDE_MIN,
   GEO_POINT_KEYS,
   type GeoPoint,
 } from "./geo-values";
 
+/** Each coordinate's name and its limit, the same on both sides of zero. */
 const COORDINATES = {
-  longitude: {
-    label: "Longitude",
-    low: GEO_LONGITUDE_MIN,
-    high: GEO_LONGITUDE_MAX,
-  },
-  latitude: {
-    label: "Latitude",
-    low: GEO_LATITUDE_MIN,
-    high: GEO_LATITUDE_MAX,
-  },
-};
+  longitude: ["Longitude", GEO_LONGITUDE_MAX],
+  latitude: ["Latitude", GEO_LATITUDE_MAX],
+} as const;
 
 /** Why `value` is no such coordinate, or `undefined` when it is one. */
 export function coordinateProblem(
@@ -34,9 +26,9 @@ export function coordinateProblem(
   value: unknown
 ): string | undefined {
   if (!Number.isFinite(value)) return "Expected finite number";
-  const { label, low, high } = COORDINATES[key];
-  return (value as number) < low || (value as number) > high
-    ? `${label} must be between ${low} and ${high}`
+  const [label, limit] = COORDINATES[key];
+  return Math.abs(value as number) > limit
+    ? `${label} must be between ${-limit} and ${limit}`
     : undefined;
 }
 

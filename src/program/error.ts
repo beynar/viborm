@@ -42,22 +42,24 @@ export interface ProgramErrorFacts {
  */
 export class ProgramError extends Error {
   override readonly name = "ProgramError";
-  readonly code: ProgramErrorCode;
-  readonly model?: string;
-  readonly operation?: string;
-  readonly step?: number;
-  readonly path?: string;
-  readonly meta?: ProgramErrorMeta;
+  // Declared, not defined: a fact that says nothing is no member either.
+  declare readonly code: ProgramErrorCode;
+  declare readonly model?: string;
+  declare readonly operation?: string;
+  declare readonly step?: number;
+  declare readonly path?: string;
+  declare readonly meta?: ProgramErrorMeta;
 
   constructor(
     code: ProgramErrorCode,
     message: string,
     facts: ProgramErrorFacts = {}
   ) {
-    const { cause, ...rest } = facts;
-    super(message, cause === undefined ? undefined : { cause });
+    // An `Error` takes a cause itself, as a member no enumeration shows, which
+    // assigning the same one again leaves as it is.
+    super(message, facts);
     this.code = code;
-    Object.assign(this, rest);
+    Object.assign(this, facts);
   }
 }
 

@@ -126,8 +126,6 @@ export const UUID_TEXT =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 const BASE62_RADIX = 62n;
-const BYTE_RADIX = 256n;
-const BYTE_MASK = 255n;
 
 // =============================================================================
 // SECURE RANDOMNESS
@@ -174,7 +172,8 @@ export function applyIdPrefix(
   prefix: string | undefined,
   payload: string
 ): string {
-  return hasIdPrefix(prefix) ? `${prefix}-${payload}` : payload;
+  // An empty one is none, as `hasIdPrefix` says.
+  return prefix ? `${prefix}-${payload}` : payload;
 }
 
 // =============================================================================
@@ -374,8 +373,7 @@ export function ksuidBytes(
  * that shortened itself for a small timestamp would stop sorting.
  */
 export function bytesToKsuid(bytes: Uint8Array): string {
-  let value = 0n;
-  for (const byte of bytes) value = value * BYTE_RADIX + BigInt(byte);
+  let value = BigInt(`0x${bytesToHex(bytes)}`);
   let text = "";
   for (let index = 0; index < KSUID_TEXT_LENGTH; index++) {
     text = BASE62.charAt(Number(value % BASE62_RADIX)) + text;
@@ -413,7 +411,7 @@ export function ksuidToBytes(text: string): Uint8Array | undefined {
   if (value >= KSUID_EXCLUSIVE_MAX) return;
   const bytes = new Uint8Array(KSUID_BYTE_LENGTH);
   for (let index = KSUID_BYTE_LENGTH - 1; index >= 0; index--) {
-    bytes[index] = Number(value & BYTE_MASK);
+    bytes[index] = Number(value & 0xffn);
     value >>= 8n;
   }
   return bytes;

@@ -65,13 +65,13 @@ export function normalizeBinaryValue(value: unknown): BinaryShape {
     return { bytes: new Uint8Array(value.slice(0)) };
   }
   if (ArrayBuffer.isView(value)) {
-    const bytes = new Uint8Array(value.byteLength);
-    bytes.set(
-      value instanceof Uint8Array
-        ? value
-        : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-    );
-    return { bytes };
+    return {
+      bytes: new Uint8Array(
+        value instanceof Uint8Array
+          ? value
+          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      ),
+    };
   }
   if (Array.isArray(value)) {
     for (const byte of value) {
