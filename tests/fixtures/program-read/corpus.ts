@@ -631,6 +631,140 @@ export function programReadCorpus(db: ProgramReadClient): ReadCase[] {
       { role: "viewer", roles: [], outside: ["admin"] },
     ]
   );
+  // What a call leaves out is what its default says, of every kind.
+  const ada = {
+    name: "ada",
+    nick: "n1",
+    age: 30,
+    score: 1.5,
+    active: false,
+    big: 9_007_199_254_740_994n,
+    price: "10.25",
+    bornOn: "1991-02-02",
+    wakes: "07:30:00",
+    createdAt: new Date(Date.UTC(2024, 0, 2, 3, 4, 5, 61)),
+    avatar: new Uint8Array([1, 255]),
+    meta: { tags: ["x", 1], level: 1 },
+    role: "editor",
+    external: uuid(1),
+  } as const;
+  read(
+    "a default of each kind",
+    {
+      name: { type: "string", default: ada.name },
+      nick: { type: "string", default: ada.nick, nullable: true },
+      age: { type: "int", default: ada.age },
+      score: { type: "number", default: ada.score },
+      active: { type: "boolean", default: ada.active },
+      big: { type: "bigint", default: ada.big },
+      price: { type: "decimal", default: ada.price },
+      bornOn: { type: "date", default: ada.bornOn },
+      wakes: { type: "time", default: ada.wakes },
+      createdAt: { type: "dateTime", default: ada.createdAt },
+      avatar: { type: "blob", default: ada.avatar },
+      meta: { type: "json", default: ada.meta },
+      role: {
+        type: "enum",
+        values: ["admin", "editor", "viewer"],
+        default: ada.role,
+      },
+      external: { type: "string", default: ada.external.toUpperCase() },
+    },
+    ({ meta, ...equal }) =>
+      db.author.findMany({
+        where: { ...equal, meta: { equals: meta } },
+        orderBy: byId,
+      }),
+    [{}, { name: "Ada" }, { ...ada }],
+    (given) => {
+      const { meta, ...equal } = { ...ada, ...given };
+      return db.author.findMany({
+        where: { ...equal, meta: { equals: meta } },
+        orderBy: byId,
+      });
+    }
+  );
+  const lists = {
+    names: ["Ada", "Bob"],
+    ages: [20, 30, 40],
+    bigs: [1, 2, 3].map((index) => 9_007_199_254_740_993n + BigInt(index)),
+    prices: ["10.25", "20.25"],
+    days: ["1991-02-02", "1992-03-03"],
+    roles: ["editor", "viewer"],
+  } as const;
+  const listed = ({
+    names,
+    ages,
+    bigs,
+    prices,
+    days,
+    roles,
+    nick,
+    by,
+    take,
+    skip,
+  }: {
+    readonly [K in keyof typeof lists]?: (typeof lists)[K][number][];
+  } & {
+    nick?: string | null;
+    by?: "asc" | "desc";
+    take?: number;
+    skip?: number;
+  }) =>
+    db.author.findMany({
+      select,
+      where: {
+        OR: [
+          { name: { in: names }, nick },
+          {
+            age: { in: ages },
+            big: { in: bigs },
+            price: { in: prices },
+            bornOn: { in: days },
+            role: { in: roles },
+          },
+        ],
+      },
+      orderBy: { id: by },
+      take,
+      skip,
+    });
+  read(
+    "a default list, null, direction and window",
+    {
+      names: { type: "string", list: true, default: lists.names },
+      ages: { type: "int", list: true, default: lists.ages },
+      bigs: { type: "bigint", list: true, default: lists.bigs },
+      prices: { type: "decimal", list: true, default: lists.prices },
+      days: { type: "date", list: true, default: lists.days },
+      roles: {
+        type: "enum",
+        values: ["admin", "editor", "viewer"],
+        list: true,
+        default: lists.roles,
+      },
+      nick: { type: "string", nullable: true, default: null },
+      by: { type: "order", default: "desc" },
+      take: { type: "int", default: 3 },
+      skip: { type: "int", default: 0 },
+    },
+    listed as never,
+    [{}, { names: [] }, { nick: "n1", by: "asc", take: -1 }, { skip: 1 }],
+    (given) =>
+      listed({
+        names: [...lists.names],
+        ages: [...lists.ages],
+        bigs: [...lists.bigs],
+        prices: [...lists.prices],
+        days: [...lists.days],
+        roles: [...lists.roles],
+        nick: null,
+        by: "desc",
+        take: 3,
+        skip: 0,
+        ...(given as object),
+      }) as never
+  );
   read(
     "identifiers",
     {

@@ -20,28 +20,32 @@ import {
 import { SqlQueries } from "@query-engine/raptor3/shared/sql-queries";
 import { tableOf } from "@query-engine/raptor3/shared/terms";
 import type { Scalar } from "@schema/scalars/base";
-import { type Extended, Extensions } from "./extension";
+import { isUint8Array } from "@validation/value-guards";
+import { type Extended, extending } from "./extension";
 import { hashOf, rulesHash, schemaHash } from "./fingerprint";
 import { Hole } from "./input";
 import { admitWrite } from "./payload";
 import { ProgramQueries, windowToken } from "./queries";
+import { admitSlot } from "./run";
 import { Script } from "./script";
-import { type Declared, PlanState } from "./statement";
-import { StepRef, stepOf } from "./step";
+import { type Declared, PlanState, tagged } from "./statement";
+import { refuseStep, StepRef, stepOf } from "./step";
 import { admitOperation, refuse, rewrite, Token, tokensIn } from "./token";
 import type {
   CompiledPlan,
+  InputSlot,
   PlanAnswer,
   PlanBody,
+  PlanConst,
   ProgramTarget,
 } from "./types";
 import { readRow, type Step, writeStep } from "./write";
 
-const DIALECTS: Readonly<Record<string, WireDialect>> = {
-  postgresql: "postgresql",
-  sqlite: "sqlite",
-  mysql: "mysql",
-};
+const DIALECTS: ReadonlySet<string> = new Set<WireDialect>([
+  "postgresql",
+  "sqlite",
+  "mysql",
+]);
 
 const targetOf = (dialect: WireDialect, driverName: string): ProgramTarget => {
   if (dialect === "postgresql") return "pg";
@@ -144,6 +148,41 @@ function fieldsRead(steps: readonly Asked[]): Set<string>[] {
   return read;
 }
 
+/** What a call takes in place of a value left out, as JSON holds it. */
+const asConstant = (value: unknown): PlanConst => {
+  if (Array.isArray(value)) return value.map(asConstant);
+  return typeof value === "bigint" || isUint8Array(value)
+    ? tagged(value)
+    : (value as PlanConst);
+};
+
+/**
+ * `slot` with the default it was `declared` with, judged as a call's value is.
+ * A document is held as its text: one of its keys may be the `$t` of a constant.
+ */
+function defaulted(
+  slot: InputSlot,
+  declared: unknown,
+  dialect: WireDialect
+): InputSlot {
+  if (declared === undefined) return slot;
+  let value: unknown;
+  try {
+    value = admitSlot(slot, declared, dialect);
+  } catch (error) {
+    return refuse(
+      `The default of '${slot.name}' is none a call could pass: ${(error as Error).message}`
+    );
+  }
+  return {
+    ...slot,
+    default:
+      slot.kind === "json" && value !== null
+        ? { $t: "json", v: JSON.stringify(value) }
+        : asConstant(value),
+  };
+}
+
 /** What a program is made of, before it is a plan. */
 interface Lowered {
   readonly plan: PlanState;
@@ -167,18 +206,17 @@ export function compileProgram<TInput, TResult, TBound>(
   answering: number | undefined
 ): Compiled<TInput, TResult, TBound> {
   const { driver, route } = engine;
-  const { dialect: driverDialect, driverName } = driver;
-  const dialect = DIALECTS[driverDialect];
+  const dialect = driver.dialect as WireDialect;
   const { queries } = route;
-  if (dialect === undefined || !(queries instanceof SqlQueries))
-    return refuse(`Programs do not run on ${driverDialect}.`);
+  if (!(DIALECTS.has(dialect) && queries instanceof SqlQueries))
+    return refuse(`Programs do not run on ${dialect}.`);
   // The plan's own decoder reads what the shipped parser would, and no other.
   if (driver.result && !isStockSQLiteParser(driver.result))
     return refuse(
       "A program cannot run on a driver with a custom result parser."
     );
   const { schema, adapter } = queries;
-  const target = targetOf(dialect, driverName);
+  const target = targetOf(dialect, driver.driverName);
   const read = fieldsRead(steps);
   const tableIn = (name: string) => tableOf(schema.schema[name]!);
 
@@ -187,10 +225,10 @@ export function compileProgram<TInput, TResult, TBound>(
    * `again`, it says nothing more to the static handlers.
    */
   function lower(written: ReadonlySet<string>, again = false): Lowered {
-    const plan = new PlanState(inputs, dialect!, target, adapter.noLimitValue);
+    const plan = new PlanState(inputs, dialect, target, adapter.noLimitValue);
     const reader = new ProgramQueries(schema, recording(adapter, plan), plan);
     const script = new Script(plan, reader, driver);
-    const extensions = new Extensions(engine, plan, reader, steps, again);
+    const extend = extending(engine, plan, reader, steps, again);
     const used = new Set<number>();
     let answer: PlanAnswer = { as: "void" };
     for (const [index, asked] of steps.entries()) {
@@ -209,12 +247,13 @@ export function compileProgram<TInput, TResult, TBound>(
         return member;
       }) as Input;
       const model = schema.schema[asked.model]!;
-      const extended = extensions.extend(asked, model, said);
+      const extended = extend(asked, model, said);
       const gates = extended.scope?.domain.project?.projected(model)?.gates;
       for (const field of read[index]!)
         if (gates?.has(field))
-          refuse(
-            `Step ${index} ('${asked.model}.${asked.operation}') cannot pass on '${field}': a rule gates reading it.`
+          refuseStep(
+            { index, asked },
+            `cannot pass on '${field}': a rule gates reading it`
           );
       const answered = compileStep(script, {
         ...extended,
@@ -250,7 +289,10 @@ export function compileProgram<TInput, TResult, TBound>(
 
   const { plan, reader, script, answer } = lowered;
   const { statements, before } = script.finish();
-  const bound = plan.slots.slice(plan.inputCount);
+  const slots = plan.slots.map((slot, index) =>
+    defaulted(slot, inputs[index]?.[1].default, dialect)
+  );
+  const bound = slots.slice(plan.inputCount);
   const compiled: PlanBody<TInput, TResult, TBound> = {
     v: 1,
     dialect,
@@ -268,7 +310,7 @@ export function compileProgram<TInput, TResult, TBound>(
       // MySQL answers `EXISTS` as a bigint, which its client leaves as text.
       ...(dialect === "mysql" && { stringBool: true }),
     },
-    inputs: plan.slots.slice(0, plan.inputCount),
+    inputs: slots.slice(0, plan.inputCount),
     ...(bound.length > 0 && { bound }),
     ...(plan.scopes && { scopes: plan.scopes }),
     binds: plan.binds,
@@ -287,7 +329,7 @@ export function compileProgram<TInput, TResult, TBound>(
     JSON.parse(JSON.stringify(compiled, shapeAsData))
   );
   const { extensionChain } = engine;
-  const { readTables, writeTables, scopes, slots } = plan;
+  const { readTables, writeTables, scopes } = plan;
   let whole: CompiledPlan<TInput, TResult, TBound> | undefined;
   return {
     body,

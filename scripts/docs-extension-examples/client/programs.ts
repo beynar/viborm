@@ -12,6 +12,7 @@ const post = s.model({
   published: s.boolean().default(false),
   status: s.enum(["draft", "live"]).default("draft"),
   authorId: s.string(),
+  tenant: s.string(),
   createdAt: s.dateTime().now(),
 });
 const account = s.model({

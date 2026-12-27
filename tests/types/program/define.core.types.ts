@@ -741,6 +741,169 @@ export function anObjectSaysTheSame() {
   return [inputs, server, kept];
 }
 
+/** A default leaves nothing out of a program, and may be left out of a call. */
+export async function aDefaultIsLeftOutOfACall() {
+  const listed = define(
+    plain,
+    {
+      input: {
+        search: "string",
+        tenant: { type: "string", default: "public" },
+        ids: { type: "string", list: true, default: ["a"] },
+        seen: { type: "dateTime", nullable: true, default: null },
+        by: { type: "order", default: "desc" },
+        take: { type: "int", default: 20 },
+        skip: { type: "int", optional: true },
+        unsaid: { type: "string", default: undefined },
+        said: { type: "string" },
+      },
+      server: {
+        org: { type: "enum", values: ["a", "b"], default: "a" },
+        seat: "string?",
+      },
+    },
+    ({ db, input, server }) => {
+      const places: Equal<
+        typeof input,
+        Readonly<{
+          search: string;
+          tenant: string;
+          ids: string[];
+          seen: Date | string | null;
+          by: "asc" | "desc";
+          take: number;
+          unsaid: string;
+          said: string;
+          skip?: number | undefined;
+        }>
+      > = true;
+      const given: Equal<
+        typeof server,
+        Readonly<{ org: "a" | "b"; seat?: string | undefined }>
+      > = true;
+      return db.project.findMany({
+        where: {
+          name: places && given ? input.tenant : input.search,
+          id: { in: input.ids },
+          deletedAt: input.seen,
+        },
+        orderBy: { id: input.by },
+        take: input.take,
+        select: { id: true },
+      });
+    }
+  );
+  interface Call {
+    search: string;
+    unsaid: string;
+    said: string;
+    tenant?: string | undefined;
+    ids?: string[] | undefined;
+    seen?: Date | string | null | undefined;
+    by?: "asc" | "desc" | undefined;
+    take?: number | undefined;
+    skip?: number | undefined;
+  }
+  interface Server {
+    org?: "a" | "b" | undefined;
+    seat?: string | undefined;
+  }
+  const takes: Equal<
+    Parameters<typeof listed>,
+    [inputs: Call, server?: Server]
+  > = true;
+  const { plan } = listed;
+  const typed: Equal<
+    typeof plan,
+    CompiledPlan<Call, { id: string }[], Server>
+  > = true;
+  const least = { search: "s", said: "s", unsaid: "s" };
+  await listed(least);
+  await run(pgSend(pool), plan, { ...least, take: 1 }, { org: "b" });
+  // @ts-expect-error -- what has no default is still each call's to give
+  await listed({ search: "s", said: "s" });
+  // @ts-expect-error -- a default is of its input's type, and so is a value
+  await listed({ ...least, take: "20" });
+
+  const fixed = listed.with({});
+  const calls: Equal<Parameters<typeof fixed>, [inputs: Call]> = true;
+
+  // Where nothing else is taken, a call says nothing.
+  const lone = define(
+    db,
+    { input: { name: { type: "string", default: "public" } } },
+    ({ db, input }) => db.user.count({ where: { name: input.name } })
+  );
+  const alone: Equal<
+    Parameters<typeof lone>,
+    [inputs?: { name?: string | undefined }]
+  > = true;
+  await lone();
+  await lone({});
+  await lone({ name: "acme" });
+  await run(pgSend(pool), lone.plan);
+  await run(pgSend(pool), lone.plan, {});
+  // @ts-expect-error -- and nothing it does not declare
+  await lone({ nme: "acme" });
+
+  // The values a table of its own names, kept as they are typed.
+  const roles = ["admin", "editor"] as const;
+  define(
+    db,
+    {
+      input: {
+        roles: { type: "enum", values: roles, list: true, default: roles },
+        ids: { type: "string", list: true, default: ["a"] as const },
+        price: { type: "decimal", default: "1.5" },
+        big: { type: "bigint", default: 1n },
+        on: { type: "boolean", default: false },
+        body: { type: "blob", default: new Uint8Array(1) },
+        meta: { type: "json", default: { a: [1, null] } },
+        at: { type: "dateTime", default: new Date(0) },
+        born: { type: "date", default: "2020-01-01" },
+        wakes: { type: "time", default: "07:30:00" },
+        score: { type: "number", default: 1.5 },
+      },
+    },
+    count
+  );
+  return [takes, typed, calls, alone];
+}
+
+/** A default of another type than its input's. */
+export const refusedDefaults = () => [
+  // @ts-expect-error a text for an int
+  define(db, { input: { x: { type: "int", default: "nope" } } }, count),
+  // @ts-expect-error a number for a text
+  define(db, { input: { x: { type: "string", default: 123 } } }, count),
+  // @ts-expect-error there too, of the server
+  define(db, { server: { x: { type: "string", default: 123 } } }, count),
+  // @ts-expect-error a number for a bigint
+  define(db, { input: { x: { type: "bigint", default: 1 } } }, count),
+  // @ts-expect-error a text for a boolean
+  define(db, { input: { x: { type: "boolean", default: "true" } } }, count),
+  // @ts-expect-error a number for an instant
+  define(db, { input: { x: { type: "dateTime", default: 1 } } }, count),
+  // @ts-expect-error a text for bytes
+  define(db, { input: { x: { type: "blob", default: "a" } } }, count),
+  // @ts-expect-error a function for a document
+  define(db, { input: { x: { type: "json", default: () => 1 } } }, count),
+  // @ts-expect-error a member of another type
+  define(db, { input: { x: { type: "int", default: [1, "b"] } } }, count),
+  define(
+    db,
+    // @ts-expect-error a number for an enum's value
+    { input: { x: { type: "enum", values: ["a"], default: 1 } } },
+    count
+  ),
+  // @ts-expect-error no direction
+  define(db, { input: { x: { type: "order", default: "up" } } }, count),
+  // @ts-expect-error a direction that is null
+  define(db, { input: { x: { type: "order", default: null } } }, count),
+  // @ts-expect-error a direction the server gives
+  define(db, { server: { x: { type: "order", default: "asc" } } }, count),
+];
+
 /** A shape made from data: any name, of any input, in either section. */
 export async function aShapeThatIsNotKnown(
   specs: Record<string, InputSpec>,

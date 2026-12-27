@@ -513,6 +513,16 @@ describe("what a chain takes from its client is refused where no plan says it", 
       UNREAD,
     ],
     [
+      "a list of identifiers, whose spelling a plan does not settle",
+      reading(
+        v.object({
+          all: v.array(v.string({ idDomain: { format: "uuid" } } as never)),
+        }),
+        "all"
+      ),
+      UNREAD,
+    ],
+    [
       "an object where a column is compared",
       reading(v.object({ id: v.string() })),
       "is an object where its rule compares a column",
@@ -635,6 +645,7 @@ describe("a rule answers what the client does, whatever its call has and lacks",
     least: v.decimal({ optional: true }),
     label: v.string({ optional: true, nullable: true }),
     org: v.object({ id: v.string() }, { optional: true, nullable: true }),
+    marks: v.optional(v.array(v.literal("a"))),
   });
   /** `base` under `where`, what it reads of `who` optional or not. */
   const under = (where: unknown, required = false) => {
@@ -664,6 +675,7 @@ describe("a rule answers what the client does, whatever its call has and lacks",
     { id: "bob", roles: ["a"], ranks: [4] },
     { roles: ["b"], since: AT, least: "3.00" },
     { id: "cat", roles: ["a", "b"], since: LATER, least: "1.00" },
+    { marks: ["a"] },
     { label: null, org: null },
     { label: "x", org: { id: "ann" } },
     { org: {} },
@@ -678,6 +690,7 @@ describe("a rule answers what the client does, whatever its call has and lacks",
     ["a value that may be null", { tags: { has: who("label") } }],
     ["a member of an object", { owner: who("org.id") }],
     ["any of a list", { tags: { hasSome: who("roles") } }],
+    ["any of a list of one text", { tags: { hasSome: who("marks") } }],
     ["a date", { at: { gte: who("since") } }],
     ["a decimal", { price: { gte: who("least") } }],
     ["the call's instant", { OR: [{ goneAt: null }, { goneAt: { gt: now } }] }],

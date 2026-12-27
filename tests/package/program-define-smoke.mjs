@@ -162,6 +162,67 @@ await alike(
   })
 );
 
+// What a call leaves out is the plan's to say, in a key of its own.
+const standing = define(
+  db,
+  {
+    input: {
+      names: { type: "string", list: true, default: ["Ada", "Bob"] },
+      by: { type: "order", default: "desc" },
+      take: { type: "int", default: 2 },
+    },
+    server: {
+      big: { type: "bigint", default: 2n ** 60n + 1n },
+      meta: { type: "json", default: { list: [3] } },
+    },
+  },
+  ({ db, input, server }) =>
+    db.author.findMany({
+      where: {
+        name: { in: input.names },
+        big: { gte: server.big },
+        NOT: { meta: { equals: server.meta } },
+      },
+      orderBy: { name: input.by },
+      take: input.take,
+    })
+);
+const standingPlan = JSON.parse(JSON.stringify(standing.plan));
+deepStrictEqual(
+  [...standingPlan.inputs, ...standingPlan.bound].map((slot) => slot.default),
+  [
+    "desc",
+    ["Ada", "Bob"],
+    2,
+    { $t: "bigint", v: `${2n ** 60n + 1n}` },
+    { $t: "json", v: '{"list":[3]}' },
+  ]
+);
+for (const [given, server, names] of [
+  [undefined, undefined, ["Bob", "Ada"]],
+  [{ by: "asc", take: 1 }, {}, ["Ada"]],
+  [{ names: ["Cy", "Bob"] }, { meta: "none" }, ["Cy", "Bob"]],
+]) {
+  const here = await standing(given, server);
+  deepStrictEqual(
+    here.map(({ name }) => name),
+    names
+  );
+  deepStrictEqual(
+    await run(sqliteSend(raw), standingPlan, given, server),
+    here
+  );
+}
+throws(
+  () =>
+    define(
+      db,
+      { input: { x: { type: "int", default: "nope" } } },
+      ({ db, input }) => db.author.findMany({ where: { id: input.x } })
+    ),
+  /The default of 'x' is none a call could pass: Input 'x' expects a safe integer/
+);
+
 throws(
   () =>
     define(db, { input: { x: "string" } }, ({ db, input }) =>

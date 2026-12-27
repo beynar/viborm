@@ -20,6 +20,7 @@ import {
 } from "@adapters/shared/program-batch";
 import type { AnyDriver } from "@drivers/exports";
 import { relations } from "@query-engine/raptor3/shared/query";
+import type { Input } from "@query-engine/raptor3/shared/schema";
 import { nameOf } from "@query-engine/raptor3/shared/terms";
 import type { Statement } from "@query-engine/raptor3/write/send";
 import type { AnyModel } from "@schema/model";
@@ -28,7 +29,7 @@ import type { ProgramQueries } from "./queries";
 import { columnOf } from "./samples";
 import { Branch, type PlanState, widest } from "./statement";
 import type { StepRef } from "./step";
-import { Ref, refuse, Token } from "./token";
+import { mapValues, Ref, refuse, Token } from "./token";
 import type { Fragment, PlanGuard } from "./types";
 
 /** What Cloudflare D1 takes of one statement. */
@@ -62,11 +63,9 @@ function unfolded(statement: Sql): Sql {
       value instanceof Branch
         ? new Branch(
             value.choice,
-            Object.fromEntries(
-              Object.entries(value.arms).map(([answer, arm]) => [
-                answer,
-                LATE[Sql.leafText(arm) ?? ""] ?? unfolded(arm),
-              ])
+            mapValues(
+              value.arms,
+              (arm) => LATE[Sql.leafText(arm) ?? ""] ?? unfolded(arm)
             )
           )
         : value
@@ -183,6 +182,16 @@ export class Script {
       this.#call,
       String(number),
       batchRefValueExpr(adapter, dialect, value, scalar, id)
+    );
+  }
+  /** Keeps what the row `key` names holds of `kept`'s field. */
+  capture(model: AnyModel, key: Input, kept: Kept): Sql {
+    const { reader } = this;
+    const named = reader.includeIdentities(model, [key]);
+    return this.store(
+      model,
+      kept,
+      reader.locatedValue(model, kept.field, named)
     );
   }
   /** Keeps the key `insert` generates, in the statements that replace it. */

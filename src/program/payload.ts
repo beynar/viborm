@@ -16,7 +16,14 @@ import { isGeneratorDefault } from "@schema/scalars/common";
 import type { ProgramQueries } from "./queries";
 import { type Column, columnOf, samplesOf } from "./samples";
 import type { PlanState } from "./statement";
-import { type Admit, admitOperation, GenToken, refuse, Token } from "./token";
+import {
+  type Admit,
+  admitOperation,
+  GenToken,
+  mapValues,
+  refuse,
+  Token,
+} from "./token";
 import type { GenKind } from "./types";
 
 /** One row's worth of a payload: what was said of it, and the copy written to. */
@@ -66,6 +73,17 @@ const NESTED: Readonly<
   connectOrCreate: [["create", false]],
 };
 
+/** The members of one value or a list, each beside its own in `other` and its path. */
+function* paired(
+  value: unknown,
+  other: unknown,
+  path: string
+): Generator<[value: unknown, other: unknown, path: string]> {
+  const others = listOf(other);
+  for (const [index, member] of listOf(value).entries())
+    yield [member, others[index], isArr(value) ? `${path}.${index}` : path];
+}
+
 /** Every row `said` states, beside the same row of `data`, relations included. */
 function* rowsOf(
   schema: EngineSchema,
@@ -86,35 +104,26 @@ function* rowsOf(
         `A program cannot write through the polymorphic relation at '${path}.${name}': write its rows by steps of their own.`
       );
     const { target } = schema.membership(model, name);
-    for (const [verb, members] of Object.entries(NESTED)) {
-      const entries = listOf(theirs[verb]) as Input[];
-      const at = `${path}.${name}.${verb}`;
-      const single = !isArr(mine[verb]);
-      for (const [index, entry] of listOf(mine[verb]).entries())
+    for (const [verb, members] of Object.entries(NESTED))
+      for (const [entry, other, at] of paired(
+        mine[verb],
+        theirs[verb],
+        `${path}.${name}.${verb}`
+      ))
         for (const [held, changes] of members) {
           const read = (from: unknown): unknown => {
             if (!isPlain(from)) return undefined;
             if (held) return from[held];
             return changes ? updateIn(from) : from;
           };
-          const rows = read(entry);
-          const others = listOf(read(entries[index]));
-          const place = [
-            at,
-            ...(single ? [] : [index]),
-            ...(held ? [held] : []),
-          ];
-          for (const [row, each] of listOf(rows).entries())
-            yield* rowsOf(
-              schema,
-              target,
-              each,
-              others[row],
-              [...place, ...(isArr(rows) ? [row] : [])].join("."),
-              changes
-            );
+          const place = held ? `${at}.${held}` : at;
+          for (const [row, each, where] of paired(
+            read(entry),
+            read(other),
+            place
+          ))
+            yield* rowsOf(schema, target, row, each, where, changes);
         }
-    }
   }
 }
 
@@ -131,42 +140,27 @@ function* writtenRows(
     ["data", !creates],
     ["create", false],
     ["update", true],
-  ] as const) {
-    const [mine, theirs] = [listOf(said[name]), listOf(args[name])];
-    const many = isArr(said[name]);
-    for (const [index, row] of mine.entries())
-      yield* rowsOf(
-        schema,
-        model,
-        row,
-        theirs[index],
-        many ? `${name}.${index}` : name,
-        updates
-      );
-  }
+  ] as const)
+    for (const [row, each, path] of paired(said[name], args[name], name))
+      yield* rowsOf(schema, model, row, each, path, updates);
 }
 
-/** `field` of `data`, or the member of its update that holds the value. */
+/** `field` of `data`, or the `member` of its update that holds the value. */
 export function put(
   data: Input,
   field: string,
   value: unknown,
-  member?: string
-) {
+  member = "set"
+): void {
   const held = data[field];
-  const at = member ?? "set";
-  if (isPlain(held) && Object.hasOwn(held, at))
-    data[field] = { ...held, [at]: value };
-  else data[field] = value;
+  const updates = isPlain(held) && Object.hasOwn(held, member);
+  data[field] = updates ? { ...held, [member]: value } : value;
 }
 
 /** A copy of `value` a sample can be put in: what holds no other is shared. */
 const copied = (value: unknown): unknown => {
   if (isArr(value)) return value.map(copied);
-  if (!isPlain(value)) return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, member]) => [key, copied(member)])
-  );
+  return isPlain(value) ? mapValues(value, copied) : value;
 };
 
 /** A token, the place it was written at, and the member of an update it is. */
@@ -263,13 +257,10 @@ export function sampleOf(
 type Identifies = Pick<ProgramQueries, "physical" | "identifier">;
 
 const CLOCK_KINDS: ReadonlySet<string> = new Set(["now", "updatedAt"]);
-const CLOCKS: Readonly<Record<string, GenKind>> = {
-  date: "date",
-  time: "time",
-};
 
 /** What a column of `type` holds of an instant. */
-const clockOf = (type: string): GenKind => CLOCKS[type] ?? "now";
+const clockOf = (type: string): GenKind =>
+  type === "date" || type === "time" ? type : "now";
 
 /** The call's own instant, as `column` holds it. */
 export const callInstant = (column: Column, path: string): GenToken =>

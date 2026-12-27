@@ -10,15 +10,15 @@ import { tableOf } from "@query-engine/raptor3/shared/terms";
 import { isFieldRef } from "@schema/field-ref";
 import { isJsonNullSentinel } from "@schema/json-null";
 import { type AnyModel, Model, type ModelState } from "@schema/model";
-import { isPlainRecord } from "@schema/relation/terminal";
 import { isGeneratorDefault } from "@schema/scalars/common";
 import { idDomainOf } from "@schema/validation/id-domains";
 import { viewFacts } from "@schema/view/facts";
 import { isSql } from "@sql";
 import { bytesToHex } from "@validation/primitives/binary-shapes";
 import { sha256 } from "@validation/primitives/sha256";
-import { isDate, isUint8Array } from "@validation/value-guards";
+import { isDate, isPlainRecord, isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";
+import { mapValues } from "./token";
 import type { BoundSlot, PlanBody } from "./types";
 
 /** The SHA-256 of `facts` as canonical JSON, in lowercase hexadecimal. */
@@ -46,24 +46,15 @@ export function asData(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(asData);
   if (value instanceof Map) return { $map: asData([...value]) };
   if (value instanceof Set) return { $set: asData([...value]) };
-  const held = mapped(value as Record<string, unknown>, asData);
+  const held = mapValues(value as Record<string, unknown>, asData);
   return isPlainRecord(value)
     ? held
     : { $class: value.constructor.name, ...held };
 }
 
-/** `record`, each of its values as `of` answers it. */
-const mapped = <T>(
-  record: Readonly<Record<string, T>>,
-  of: (value: T, key: string) => unknown
-) =>
-  Object.fromEntries(
-    Object.entries(record).map(([key, value]) => [key, of(value, key)])
-  );
-
 /** The fields of each compound key, by its name. */
 const keysIn = (compound: ModelState["compoundId"]) =>
-  compound && mapped(compound, ({ entries }) => Object.keys(entries));
+  compound && mapValues(compound, ({ entries }) => Object.keys(entries));
 
 /** What the SQL of a program, and how it binds and reads, may take from `model`. */
 function factsOf(schema: EngineSchema, model: AnyModel) {
@@ -85,7 +76,7 @@ function factsOf(schema: EngineSchema, model: AnyModel) {
       materialized: view.materialized,
       refresh: view.refresh,
     },
-    scalars: mapped(scalars, (scalar, field) => {
+    scalars: mapValues(scalars, (scalar, field) => {
       const { base: _, schema: _schema, ...facts } = scalar["~"].state;
       return {
         ...facts,

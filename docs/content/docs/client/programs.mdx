@@ -40,8 +40,10 @@ const feed = define(
 const posts = await feed({ authorId: "u1", by: "desc", take: 20 });
 ```
 
-The inputs of a call and its answer are typed from the definition. What a
-program cannot hold is refused by `define`, never by a call.
+The inputs of a call and its answer are typed from the definition. `define`
+refuses an operation, an input or an extension a plan cannot hold, so no call
+fails on one. It sees the query you describe, not the JavaScript that builds it:
+[do not branch on an input](#do-not-branch-on-an-input).
 
 A program declares its parameters in two sections, and your function receives
 them by the same names:
@@ -97,10 +99,11 @@ const byStatus = define(
 );
 ```
 
-The keys are `type`, `optional`, `nullable` and `list`, and `values` for an
-enum. Any other key is refused. Both forms are plain JSON, so the parameters of
-a program can come from a file or a database. Write `as const` after parameters
-you keep in a variable, to keep their types.
+The keys are `type`, `optional`, `nullable`, `list` and `default`, and `values`
+for an enum. `"order"` takes `type`, `optional` and `default`. Any other key is
+refused. Both forms are plain data, so the parameters of a program can come from
+a file or a database. Write `as const` after parameters you keep in a variable,
+to keep their types.
 
 A program that takes nothing leaves its parameters out:
 
@@ -116,6 +119,83 @@ filter, side by side, so its size grows with the number of such inputs and not
 with their combinations. `"order"` inputs of one `orderBy` and a `take` that
 varies do depend on each other: the plan holds each combination of theirs, 64
 at most, and `define` refuses more.
+
+### Default values
+
+`default` is the value an input has when a call leaves it out:
+
+```ts
+const listPosts = define(
+  db,
+  {
+    input: {
+      tenant: { type: "string", default: "public" },
+      take: { type: "int", default: 20 },
+      by: { type: "order", default: "desc" },
+    },
+    server: {
+      statuses: {
+        type: "enum",
+        values: ["draft", "live"],
+        list: true,
+        default: ["live"],
+      },
+    },
+  },
+  ({ db, input, server }) =>
+    db.post.findMany({
+      where: { tenant: input.tenant, status: { in: server.statuses } },
+      orderBy: { createdAt: input.by },
+      take: input.take,
+    })
+);
+
+await listPosts(); // tenant "public", 20 posts, the latest first
+await listPosts({ tenant: "acme" });
+await listPosts({ tenant: "acme", by: "asc" }, { statuses: ["draft"] });
+```
+
+The value is of the input's type: a list for a `list`, and `null` only for a
+`nullable` one. `define` checks it as a call's value is checked, and refuses one
+no call could pass. It is kept in the plan, so it holds wherever the plan runs.
+
+A default is not an optional input. An optional input that is left out removes
+its condition; one with a default always has a value, so its condition is always
+there. Passing `undefined` is leaving it out, and `null` is a value. An input
+takes `optional` or `default`, never both.
+
+### Do not branch on an input
+
+:::warning
+Your function runs **once**, when the program is defined. `input.x` and
+`server.x` are placeholders there, not values: always objects, always truthy,
+never `null` nor `undefined`. JavaScript decides on the placeholder, before
+VibORM sees the query, so `define` cannot refuse it.
+:::
+
+With `tenant: "string?"`, this looks like a fallback and is none:
+
+```ts
+const leaking = define(
+  db,
+  { input: { tenant: "string?" } },
+  ({ db, input }) =>
+    // Wrong: `"public"` is never used.
+    db.post.findMany({ where: { tenant: input.tenant ?? "public" } })
+);
+
+await leaking(); // no filter on `tenant`: the posts of every tenant
+```
+
+The same holds for every decision made in JavaScript: `if (input.tenant)`
+always takes its first branch, and so does `? :`. `||` never reaches its right
+side.
+
+**Do not use `if`, `??`, `||`, `&&` or `? :` on `input` or `server`.** Instead:
+
+- for a fallback, declare it: `{ type: "string", default: "public" }`;
+- for a filter that may be absent, declare `"string?"` and pass the input directly to its operator: `title: { contains: input.search }`;
+- for two different queries, define two programs and choose between them where you call them.
 
 ## Dependent steps
 
@@ -293,8 +373,8 @@ const mine = define(
 await mine({ search: "orm" }, { ownerId: session.userId });
 ```
 
-A value of the server is declared as an input is, except `"order"`: a sort
-direction belongs under `input`. The two sections are separate, so `input.id`
+A value of the server is declared as an input is, `default` included, except
+`"order"`: a sort direction belongs under `input`. The two sections are separate, so `input.id`
 and `server.id` can both exist. A name under `server` cannot be one your
 client's extensions already use there, such as `actor`.
 
@@ -416,7 +496,7 @@ row is locked until the end.
 
 ## Limits
 
-- **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. `if (input.take > 10)` cannot depend on a call; define two programs, or use an optional input.
+- **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. Computing with one, as `input.take > 10` or `` `%${input.search}` `` does, throws. Branching on one with `if`, `??`, `||` or `? :` does **not** throw, and always goes the same way: use a `default`, an optional input or two programs. See [do not branch on an input](#do-not-branch-on-an-input).
 - **Pass every operation to `step`.** An operation you create and neither pass to `step` nor return would not run, so `define` refuses it.
 - **One list input for a list.** `in: [a, b]` over several inputs is refused: declare one list, `"string[]"`, and pass `in: ids`.
 - **Read-gated fields in steps.** A step cannot pass a field whose reading is gated by `permissions()` (`fields: { …: { read: … } }`) to a later step: `define` refuses it so a row's hidden value never leaks across steps.

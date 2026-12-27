@@ -353,14 +353,24 @@ function scopesAllowed(
   return { unrestricted: false, allowed: [...allowed] };
 }
 
-function admitSlot(
+/** What stands for `slot` where a call leaves it out. */
+function omitted({ name, kind, optional, default: held }: InputSlot): unknown {
+  if (optional) return undefined;
+  if (held === undefined) refuseInput(name, "is required");
+  const value = revive(held);
+  // A document is kept as its text, a null one included, and each call reads its own.
+  return kind === "json" ? JSON.parse(value as string) : value;
+}
+
+/** What `slot` holds of what a call `gives`, or of its default. */
+export function admitSlot(
   slot: InputSlot,
-  value: unknown,
+  gives: unknown,
   dialect: WireDialect
 ): unknown {
   const { name } = slot;
-  if (value === undefined)
-    return slot.optional ? value : refuseInput(name, "is required");
+  const value = gives === undefined ? omitted(slot) : gives;
+  if (value === undefined) return value;
   if (value === null)
     return slot.nullable ? value : refuseInput(name, "cannot be null");
   if (!slot.list) return admit(slot, value, dialect, name);
@@ -523,21 +533,18 @@ function write(
     }
     return placeholder;
   };
-  const text = (fragments: readonly Fragment[]): string => {
-    let sql = "";
-    for (const part of fragments) {
-      if (typeof part === "string") sql += part;
-      else if ("p" in part) sql += place(binds[part.p]!(values));
-      else if ("i" in part) sql += inlineInteger(binds[part.i]!(values));
-      else if ("e" in part) {
-        const [before, after] = part.w ?? ["", ""];
-        sql += (binds[part.e]!(values, true) as unknown[])
-          .map((member) => before + place(member) + after)
-          .join(", ");
-      } else sql += text(part.b[chosen[part.c]!]!);
-    }
-    return sql;
+  const written = (part: Fragment): string => {
+    if (typeof part === "string") return part;
+    if ("p" in part) return place(binds[part.p]!(values));
+    if ("i" in part) return inlineInteger(binds[part.i]!(values));
+    if ("b" in part) return text(part.b[chosen[part.c]!]!);
+    const [before, after] = part.w ?? ["", ""];
+    return (binds[part.e]!(values, true) as unknown[])
+      .map((member) => before + place(member) + after)
+      .join(", ");
   };
+  const text = (fragments: readonly Fragment[]): string =>
+    fragments.map(written).join("");
   return { sql: text(parts), params };
 }
 

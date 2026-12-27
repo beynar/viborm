@@ -85,6 +85,8 @@ export interface InputSlot {
   readonly keys?: readonly string[];
   /** The keys an `object` must have where it is given, and may be left out whole. */
   readonly required?: readonly string[];
+  /** What stands for a value left out, as a caller would have passed it. */
+  readonly default?: PlanConst;
 }
 
 /**
@@ -141,28 +143,12 @@ export type PlanBind =
  */
 export type PlanChoice =
   | {
-      /** `"present"`. */
-      readonly k: "presence";
-      readonly i: number;
-    }
-  | {
-      /** `"null"` or `"value"`. */
-      readonly k: "null";
-      readonly i: number;
-    }
-  | {
-      /** `"empty"` or `"nonEmpty"`. */
-      readonly k: "empty";
-      readonly i: number;
-    }
-  | {
-      /** `"neg"` or `"pos"`. */
-      readonly k: "sign";
-      readonly i: number;
-    }
-  | {
-      /** `"asc"` or `"desc"`. */
-      readonly k: "order";
+      /**
+       * `presence` answers `"present"`, `null` `"null"` or `"value"`, `empty`
+       * `"empty"` or `"nonEmpty"`, `sign` `"neg"` or `"pos"`, and `order` its
+       * direction.
+       */
+      readonly k: "presence" | "null" | "empty" | "sign" | "order";
       readonly i: number;
     }
   | {
@@ -311,17 +297,29 @@ export interface CompiledPlan<
   readonly tables: PlanTables;
 }
 
-/** What a call passes: its inputs, then what its server gives, each left out where nothing of it is required. */
+/** The inputs of a call; of a program that takes none, an object of nothing. */
 export type InputArg<TInput> = [keyof TInput] extends [never]
   ? Record<string, never>
   : TInput;
 
-export type ProgramArguments<TInput, TBound> = [keyof TBound] extends [never]
+/**
+ * A call: its inputs, then what its server gives, each left out where nothing
+ * of it is required. Each form is a signature of its own, so a union of
+ * programs is called with what every one of them takes.
+ */
+export type ProgramCall<TInput, TResult, TBound> = [keyof TBound] extends [
+  never,
+]
   ? Record<string, never> extends InputArg<TInput>
-    ? [inputs?: InputArg<TInput>]
-    : [inputs: InputArg<TInput>]
+    ? (inputs?: InputArg<TInput>) => Promise<TResult>
+    : (inputs: InputArg<TInput>) => Promise<TResult>
   : Record<string, never> extends TBound
     ? Record<string, never> extends InputArg<TInput>
-      ? [inputs?: InputArg<TInput>, server?: TBound]
-      : [inputs: InputArg<TInput>, server?: TBound]
-    : [inputs: InputArg<TInput>, server: TBound];
+      ? (inputs?: InputArg<TInput>, server?: TBound) => Promise<TResult>
+      : (inputs: InputArg<TInput>, server?: TBound) => Promise<TResult>
+    : (inputs: InputArg<TInput>, server: TBound) => Promise<TResult>;
+
+/** What a call passes. */
+export type ProgramArguments<TInput, TBound> = Parameters<
+  ProgramCall<TInput, unknown, TBound>
+>;

@@ -12,6 +12,8 @@ export type InputFacts = Pick<
 > & {
   /** The server gives it, apart from what a caller chooses. */
   readonly bound?: true;
+  /** What stands for it where it is left out, as it was declared. */
+  readonly default?: unknown;
 };
 
 /** What each scalar input takes, by the name its field's scalar has in `s`. */
@@ -40,22 +42,25 @@ export type ServerString =
 /** An input as one text: a value, or the direction of an `orderBy`. */
 export type InputString = ServerString | `order${"" | "?"}`;
 
+/** One value or a list of them, `default` where a call leaves it out. */
+interface ValueObject<TType, TValue> {
+  readonly type: TType;
+  readonly optional?: boolean;
+  readonly nullable?: boolean;
+  readonly list?: boolean;
+  readonly default?: TValue | readonly TValue[] | null;
+}
+
 /** A value the server gives, as an object. */
 export type ServerObject =
   | {
-      readonly type: ScalarInputType;
-      readonly optional?: boolean;
-      readonly nullable?: boolean;
-      readonly list?: boolean;
-      readonly values?: never;
-    }
-  | {
-      readonly type: "enum";
+      [K in ScalarInputType]: ValueObject<K, ScalarValues[K]> & {
+        readonly values?: never;
+      };
+    }[ScalarInputType]
+  | (ValueObject<"enum", string> & {
       readonly values: readonly [string, ...string[]];
-      readonly optional?: boolean;
-      readonly nullable?: boolean;
-      readonly list?: boolean;
-    };
+    });
 
 /** An input as an object: an enum, or what writes programs from data. */
 export type InputObject =
@@ -63,6 +68,7 @@ export type InputObject =
   | {
       readonly type: "order";
       readonly optional?: boolean;
+      readonly default?: "asc" | "desc";
       readonly nullable?: never;
       readonly list?: never;
       readonly values?: never;
@@ -138,22 +144,33 @@ type ValueOf<TSpec> = TSpec extends unknown
       | (true extends Says<TSpec, "nullable"> ? null : never)
   : never;
 
-/** The names a call may leave out. */
-type Omissible<TShape> = Saying<TShape, "optional">;
+/** The names declared with a default. */
+type Defaulted<TShape> = {
+  [K in keyof TShape]: "default" extends keyof TShape[K]
+    ? [Exclude<TShape[K]["default"], undefined>] extends [never]
+      ? never
+      : K
+    : never;
+}[keyof TShape];
 
-/** What a call gives for `TShape`: a key for each name, `?` where it may be left out. */
+/** A key for each name of `TShape`, `?` where it is one of `TOmissible`. */
+type Values<TShape, TOmissible extends keyof TShape> = {
+  [K in Exclude<keyof TShape, symbol | TOmissible>]: ValueOf<TShape[K]>;
+} & {
+  -readonly [K in TOmissible]?: ValueOf<TShape[K]> | undefined;
+} extends infer TValues
+  ? { [K in keyof TValues]: TValues[K] }
+  : never;
+
+/** What a call gives for `TShape`: what is optional or has a default may be left out. */
 export type ProgramValues<TShape extends InputShape | ServerShape> =
   TShape extends unknown
-    ? {
-        [K in Exclude<keyof TShape, symbol | Omissible<TShape>>]: ValueOf<
-          TShape[K]
-        >;
-      } & {
-        [K in Omissible<TShape>]?: ValueOf<TShape[K]> | undefined;
-      } extends infer TValues
-      ? { [K in keyof TValues]: TValues[K] }
-      : never
+    ? Values<TShape, Saying<TShape, "optional"> | Defaulted<TShape>>
     : never;
+
+/** What a builder is given for `TShape`: a default leaves nothing out. */
+export type ProgramPlaces<TShape extends InputShape | ServerShape> =
+  TShape extends unknown ? Values<TShape, Saying<TShape, "optional">> : never;
 
 const SCALAR_KINDS: Readonly<Record<ScalarInputType, InputKind>> = {
   string: "string",
@@ -174,12 +191,12 @@ const KINDS: ReadonlyMap<unknown, InputKind> = new Map([
   ["order", "order"],
 ]);
 
-const MODIFIERS = ["list", "optional", "nullable"] as const;
+const MODIFIERS = ["list", "optional", "nullable"];
 const SPELLED = /^(\w+)(\[\])?( \| null)?(\?)?$/;
 
 /** `spec` as an object says it; what says nothing is of no type. */
 function asObject(spec: unknown): Readonly<Record<string, unknown>> {
-  if (isPlainRecord(spec)) return spec;
+  if (isPlainRecord(spec)) return { ...spec };
   const spelled = typeof spec === "string" && SPELLED.exec(spec);
   if (!spelled) return { type: spec };
   const [, type, list, nullable, optional] = spelled;
@@ -220,64 +237,68 @@ export function parseInputSpec(
     refuse(
       `${label} cannot be 'order': declare sort directions under 'input'.`
     );
-  const keys: readonly unknown[] = [
-    "type",
-    ...(kind === "enum" ? ["values"] : []),
-    ...(kind === "order" ? ["optional"] : MODIFIERS),
-  ];
-  for (const key of Reflect.ownKeys(said)) {
-    if (!Object.prototype.propertyIsEnumerable.call(said, key))
-      no(`has non-enumerable key '${String(key)}'`);
-    if (!keys.includes(key)) no(`takes no '${String(key)}'`);
-  }
-  const facts: { -readonly [K in keyof InputFacts]: InputFacts[K] } = {
-    kind,
-    ...(bound && { bound }),
-  };
+  const facts: Record<string, unknown> = { kind, ...(bound && { bound }) };
   if (kind === "enum") {
     const values: unknown[] = Array.isArray(said.values)
       ? [...said.values]
       : [];
     if (values.length === 0 || !values.every(isString))
-      return no("must list the values of its enum, each a string");
+      no("must list the values of its enum, each a string");
     facts.enumValues = values;
   }
-  for (const modifier of MODIFIERS) {
-    const value = said[modifier];
-    if (value !== undefined && typeof value !== "boolean")
-      no(`must say '${modifier}' with a boolean`);
-    if (value) facts[modifier] = true;
+  const modifiers = kind === "order" ? ["optional"] : MODIFIERS;
+  for (const [key, value] of Object.entries(said)) {
+    if (modifiers.includes(key)) {
+      if (value !== undefined && typeof value !== "boolean")
+        no(`must say '${key}' with a boolean`);
+      if (value) facts[key] = value;
+    } else if (key === "default") {
+      if (value === undefined)
+        no("cannot declare default `undefined`; use `optional: true` instead");
+      facts.default = value;
+    } else if (key !== "type" && !(key === "values" && kind === "enum"))
+      no(`takes no '${key}'`);
   }
-  return Object.freeze(facts);
+  if (facts.optional && "default" in facts)
+    no("cannot declare both 'optional' and 'default'");
+  return facts as unknown as InputFacts;
 }
 
-/**
- * An input's place while the operation is described: it stands for a value
- * that is not known yet, so nothing may compute with it.
- */
-export class Hole {
-  readonly input: number;
-  readonly name: string;
+/** Refuses to compute with `label`, which `taker` takes as it is. */
+export const unknownYet = (label: string, taker = "a later step"): never => {
+  throw new TypeError(
+    `${label} has no value while a program is defined: pass it to ${taker} as it is.`
+  );
+};
+
+/** What stands for a value that is not known yet: nothing may compute with it. */
+export abstract class Placeholder {
   /** The program it is of. */
   readonly owner: symbol;
 
-  constructor(index: number, name: string, owner: symbol) {
-    this.input = index;
-    this.name = name;
+  constructor(owner: symbol) {
     this.owner = owner;
   }
-
+  protected abstract unknown(): never;
   [Symbol.toPrimitive](): never {
-    return this.#unknown();
+    return this.unknown();
   }
-
   toJSON(): never {
-    return this.#unknown();
+    return this.unknown();
   }
+}
 
-  #unknown(): never {
-    throw new TypeError(
-      `Input '${this.name}' has no value while a program is defined: pass it to the operation as it is.`
-    );
+/** An input's place while the operation is described. */
+export class Hole extends Placeholder {
+  readonly input: number;
+  readonly name: string;
+
+  constructor(input: number, name: string, owner: symbol) {
+    super(owner);
+    this.input = input;
+    this.name = name;
+  }
+  protected unknown(): never {
+    return unknownYet(`Input '${this.name}'`, "the operation");
   }
 }

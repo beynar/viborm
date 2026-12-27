@@ -8,7 +8,15 @@ import { isUint8Array } from "@validation/value-guards";
 import { JsonParameter } from "../sql/json-parameter";
 import { Hole, type InputFacts } from "./input";
 import type { Column } from "./samples";
-import { type GenToken, Given, Made, NO_VALUE, refuse, Token } from "./token";
+import {
+  type GenToken,
+  Given,
+  Made,
+  mapValues,
+  NO_VALUE,
+  refuse,
+  Token,
+} from "./token";
 import type {
   BoundSlot,
   CompiledPlan,
@@ -38,8 +46,19 @@ export class Branch {
   }
 }
 
-export const marked = (marker: Bound | Branch): Sql =>
-  new Sql(["", ""], [marker]);
+const marked = (marker: Bound | Branch): Sql => new Sql(["", ""], [marker]);
+const placed = (fragment: Fragment): Sql => marked(new Bound(fragment));
+/** The arm `choice` answers, as SQL. */
+export const branch = (
+  choice: number,
+  arms: Readonly<Record<string, Sql>>
+): Sql => marked(new Branch(choice, arms));
+
+/** What JSON has no value for, as a plan holds it. */
+export const tagged = (value: bigint | Uint8Array): PlanConst =>
+  typeof value === "bigint"
+    ? { $t: "bigint", v: String(value) }
+    : { $t: "bytes", v: bytesToHex(value) };
 
 /** The inputs a program declares, as they are numbered: its server's last. */
 export type Declared = readonly (readonly [name: string, facts: InputFacts])[];
@@ -75,10 +94,13 @@ export class PlanState {
     target: ProgramTarget,
     noLimit = sql.raw("NULL")
   ) {
-    this.slots = inputs.map(([name, { bound: _, ...facts }]) => ({
-      name,
-      ...facts,
-    }));
+    // A default is judged once its column has said what it takes.
+    this.slots = inputs.map(
+      ([name, { bound: _, default: _default, ...facts }]) => ({
+        name,
+        ...facts,
+      })
+    );
     this.inputCount = inputs.filter(([, facts]) => !facts.bound).length;
     this.#noLimit = noLimit;
     this.dialect = dialect;
@@ -138,9 +160,7 @@ export class PlanState {
   }
   /** An identifier of the call's own, the same wherever this is written. */
   fresh(): Sql {
-    return marked(
-      new Bound({ p: this.binds.push({ k: "gen", g: "uuid" }) - 1 })
-    );
+    return placed({ p: this.binds.push({ k: "gen", g: "uuid" }) - 1 });
   }
   choice(entry: PlanChoice): number {
     return this.#index(this.choices, entry, "c");
@@ -186,25 +206,18 @@ export class PlanState {
 
   /** A parameter as JSON data, and as the raw client is given it. */
   constant(value: unknown): PlanConst {
-    if (value === null) return null;
+    if (value === null || typeof value === "string") return value;
     if (typeof value === "boolean") {
       if (this.dialect !== "sqlite") return value;
       return value ? 1 : 0;
     }
-    if (typeof value === "string") return value;
     if (typeof value === "number" && Number.isFinite(value)) return value;
+    // D1 binds no bigint, and its driver sends the digits.
     if (typeof value === "bigint")
-      // D1 binds no bigint, and its driver sends the digits.
-      return this.target === "d1"
-        ? String(value)
-        : { $t: "bigint", v: String(value) };
+      return this.target === "d1" ? String(value) : tagged(value);
     if (value instanceof JsonParameter) return { $t: "json", v: value.json };
     if (value instanceof Date) return { $t: "date", v: value.toISOString() };
-    if (isUint8Array(value))
-      return {
-        $t: "bytes",
-        v: bytesToHex(value),
-      };
+    if (isUint8Array(value)) return tagged(value);
     if (Array.isArray(value))
       return value.map((member) => this.constant(member));
     if (value instanceof Hole)
@@ -242,16 +255,12 @@ export class PlanState {
       i: token.input,
       ...(signed && { abs: true }),
     });
-    const given = marked(
-      new Bound(this.dialect === "mysql" ? { i: bind } : { p: bind })
-    );
+    const given = placed(this.dialect === "mysql" ? { i: bind } : { p: bind });
     if (!optional) return given;
-    return marked(
-      new Branch(this.choice({ k: "presence", i: token.input }), {
-        absent: skip ? sql.raw("0") : this.#noLimit,
-        present: given,
-      })
-    );
+    return branch(this.choice({ k: "presence", i: token.input }), {
+      absent: skip ? sql.raw("0") : this.#noLimit,
+      present: given,
+    });
   }
 
   fragments(fragment: Sql): Fragment[] {
@@ -266,12 +275,7 @@ export class PlanState {
       else if (value instanceof Branch)
         write({
           c: value.choice,
-          b: Object.fromEntries(
-            Object.entries(value.arms).map(([answer, arm]) => [
-              answer,
-              this.fragments(arm),
-            ])
-          ),
+          b: mapValues(value.arms, (arm) => this.fragments(arm)),
         });
       else if (
         value instanceof Token &&

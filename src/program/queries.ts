@@ -42,12 +42,13 @@ import { Sql, sql } from "@sql";
 import type { IdentifierColumn } from "@validation/primitives/id-codec";
 import { callInstant } from "./payload";
 import { COUNTED, type Column, columnOf, samplesOf, travels } from "./samples";
-import { Bound, Branch, marked, type PlanState } from "./statement";
+import { Bound, branch, type PlanState } from "./statement";
 import {
   GenToken,
   Given,
   LEFT_OUT,
   Made,
+  mapValues,
   Ref,
   rewrite,
   Token,
@@ -295,18 +296,12 @@ export class ProgramQueries extends SqlQueries {
       predicate.kind === "condition"
         ? this.#undecided.predicates.get(predicate.condition)
         : undefined;
-    if (!decision) return super.lowerPredicate(predicate, alias);
-    return marked(
-      new Branch(
-        decision.choice,
-        Object.fromEntries(
-          Object.entries(decision.arms).map(([answer, arm]) => [
-            answer,
-            this.apart(arm, alias),
-          ])
+    return decision
+      ? branch(
+          decision.choice,
+          mapValues(decision.arms, (arm) => this.apart(arm, alias))
         )
-      )
-    );
+      : super.lowerPredicate(predicate, alias);
   }
 
   // --- values ----------------------------------------------------------------
@@ -328,19 +323,17 @@ export class ProgramQueries extends SqlQueries {
     );
     if (listed && EMPTIED.has(predicate.operator))
       return this.#emptied(listed, predicate, alias);
+    const equalTo = (each: BoundOperand): BoundOperation => ({
+      ...predicate,
+      operator: "equals",
+      operand: each,
+      operands: undefined,
+    });
     // The equalities of one column that an `OR` made one list of its values,
     // which are not one input's.
     if (operands && operands.length > 1)
       return super.lowerPredicate(
-        {
-          kind: "or",
-          predicates: operands.map((each) => ({
-            ...predicate,
-            operator: "equals",
-            operand: each,
-            operands: undefined,
-          })),
-        },
+        { kind: "or", predicates: operands.map(equalTo) },
         alias
       );
     const [members] = operands ?? [];
@@ -350,15 +343,7 @@ export class ProgramQueries extends SqlQueries {
       members.value instanceof Token &&
       !members.value.facts.list
     )
-      return this.lowerOperation(
-        {
-          ...predicate,
-          operator: "equals",
-          operand: members,
-          operands: undefined,
-        },
-        alias
-      );
+      return this.lowerOperation(equalTo(members), alias);
     const column = this.#operandColumn(target);
     return this.#sampled(new Set(tokens), column, (sample) => {
       const put = (value: unknown): BoundOperand =>
@@ -397,12 +382,10 @@ export class ProgramQueries extends SqlQueries {
         alias
       );
     const given = list.settled();
-    return marked(
-      new Branch(this.#plan.choice({ k: "empty", i: list.input }), {
-        empty: over([], []),
-        nonEmpty: over(given, [{ kind: "value", value: given }]),
-      })
-    );
+    return branch(this.#plan.choice({ k: "empty", i: list.input }), {
+      empty: over([], []),
+      nonEmpty: over(given, [{ kind: "value", value: given }]),
+    });
   }
 
   /** `predicate`, the call's instant in it as its column is sent it. */
@@ -462,11 +445,8 @@ export class ProgramQueries extends SqlQueries {
   }
 
   /** A plain column's value is written past `scalarValue`, which reads tokens. */
-  override fieldValueEncoder(
-    model: AnyModel,
-    field: string
-  ): (value: unknown) => Sql {
-    return (value) => this.fieldValue(model, field, value);
+  override fieldValueEncoder(model: AnyModel, field: string) {
+    return (value: unknown): Sql => this.fieldValue(model, field, value);
   }
 
   /** A value written, a cursor's and a relation key's, which no operator compares. */
@@ -632,110 +612,79 @@ export class ProgramQueries extends SqlQueries {
 
   /** One window for each answer about its order and its direction. */
   protected override page(
-    model: AnyModel,
-    args: Parameters<SqlQueries["page"]>[1],
-    ...placed: [
-      alias: string,
-      purpose?: Parameters<SqlQueries["page"]>[3],
-      joined?: boolean,
-      approximate?: boolean,
-    ]
+    ...[model, args, ...placed]: Parameters<SqlQueries["page"]>
   ): Page {
     const [take, skip] = [windowToken(args.take), windowToken(args.skip)];
     const orders = tokensIn(args.orderBy);
     if (!(take || skip || orders.length))
       return super.page(model, args, ...placed);
-    const [varied] = [take, ...orders].filter((token) => token !== undefined);
+    const varied = take ?? orders[0];
     if (varied && (args.cursor || args.distinct?.length))
       varied.refuse("cannot vary beside a cursor or a distinct");
-    if (placed[3] && varied)
+    const [, , , approximate] = placed;
+    if (varied && approximate)
       varied.refuse("cannot vary an approximate vector search");
     const terms = entries(args.orderBy ?? {}).flatMap(Object.values);
     for (const token of orders)
       if (token.facts.optional && !terms.includes(token))
         token.refuse("cannot be optional inside a term of an order");
-    const [choice, windows] = this.#alternatives(orders, take);
-    const pages = Object.entries(windows).map(
-      ([answer, { direction, backward }]): [string, Page] => [
-        answer,
-        super.page(
-          model,
-          {
-            ...args,
-            orderBy: rewrite(args.orderBy, direction) as typeof args.orderBy,
-            ...(take && { take: backward ? -1 : undefined }),
-            ...(skip && { skip: undefined }),
-          },
-          ...placed
-        ),
-      ]
+    const [choice, ways] = this.#alternatives(orders, take);
+    const windows = mapValues(ways, (way) =>
+      super.page(
+        model,
+        {
+          ...args,
+          orderBy: directed(args.orderBy, way),
+          ...(take && { take: way.get(take.input) === "neg" ? -1 : undefined }),
+          ...(skip && { skip: undefined }),
+        },
+        ...placed
+      )
     );
-    const [, page] = pages[0]!;
-    if (choice === undefined)
-      return { ...page, ...(skip && { f: this.#plan.window(skip) }) };
-    const branch = (read: (page: Page) => Sql | undefined, none: Sql) =>
-      pages.some(([, each]) => read(each))
-        ? marked(
-            new Branch(
-              choice,
-              Object.fromEntries(
-                pages.map(([answer, each]) => [answer, read(each) ?? none])
-              )
-            )
+    const pages = Object.values(windows);
+    const varying = (read: (page: Page) => Sql | undefined, none: Sql) =>
+      choice !== undefined && pages.some(read)
+        ? branch(
+            choice,
+            mapValues(windows, (page) => read(page) ?? none)
           )
         : undefined;
-    const joins = branch(({ j }) => j && sql.join(j, " "), sql.raw(""));
+    const joins = varying(({ j }) => j && sql.join(j, " "), sql.raw(""));
     return {
-      ...page,
-      o: branch(({ o }) => o, sql.raw("(SELECT NULL)")),
-      j: joins && [joins],
+      ...pages[0]!,
+      ...(choice !== undefined && {
+        o: varying(({ o }) => o, sql.raw("(SELECT NULL)")),
+        j: joins && [joins],
+        s: pages.every((page) => page.s),
+      }),
       ...(take && { l: this.#plan.window(take, true) }),
       ...(skip && { f: this.#plan.window(skip) }),
-      s: pages.every(([, each]) => each.s),
     };
   }
 
   /** Every way `orders` may run and `take` may turn them, under one choice. */
   #alternatives(
     orders: readonly Token[],
-    take: Token | undefined
-  ): [
-    choice: number | undefined,
-    Record<
-      string,
-      {
-        direction: (member: unknown) => unknown;
-        backward: boolean;
-      }
-    >,
-  ] {
+    take?: Token
+  ): [choice: number | undefined, ways: Record<string, Way>] {
     const choices: number[] = [];
-    let ways: { answers: string[]; given: Map<number, string> }[] = [
-      { answers: [], given: new Map() },
-    ];
+    let ways: Way[] = [new Map()];
     const vary = (token: Token, k: "order" | "sign", answers: string[]) => {
       const choice = this.#plan.choice({ k, i: token.input });
       this.#plan.place(token);
       // An input that stands twice is decided once.
       if (choices.includes(choice)) return;
       choices.push(choice);
+      const all = token.facts.optional ? ["absent", ...answers] : answers;
       ways = ways.flatMap((way) =>
-        (token.facts.optional ? ["absent", ...answers] : answers).map(
-          (answer) => ({
-            answers: [...way.answers, answer],
-            given: new Map(way.given).set(token.input, answer),
-          })
-        )
+        all.map((answer) => new Map(way).set(token.input, answer))
       );
       if (ways.length > MAX_WINDOWS)
         token.refuse(`makes more than ${MAX_WINDOWS} orders of one list`);
     };
     for (const token of orders) {
-      if (
-        token.facts.kind !== "order" ||
-        token.facts.list ||
-        token.facts.nullable
-      )
+      const { kind, list, nullable } = token.facts;
+      if (kind !== "order" || list || nullable)
         token.refuse('must be declared "order"');
       vary(token, "order", ["asc", "desc"]);
     }
@@ -744,19 +693,7 @@ export class ProgramQueries extends SqlQueries {
       choices.length > 1
         ? this.#plan.choice({ k: "tuple", of: choices })
         : choices[0],
-      Object.fromEntries(
-        ways.map(({ answers, given }) => [
-          answers.join(),
-          {
-            direction: (member: unknown) => {
-              if (!(member instanceof Token)) return member;
-              const answer = given.get(member.input);
-              return answer === "absent" ? LEFT_OUT : answer;
-            },
-            backward: take !== undefined && given.get(take.input) === "neg",
-          },
-        ])
-      ),
+      Object.fromEntries(ways.map((way) => [[...way.values()].join(), way])),
     ];
   }
 
@@ -765,12 +702,9 @@ export class ProgramQueries extends SqlQueries {
   ): OrderTerm[] {
     const orders = tokensIn(input);
     if (orders.length === 0) return super.grpOrd(model, input, ...rest);
-    const [choice, ways] = this.#alternatives(orders, undefined);
-    const terms = Object.fromEntries(
-      Object.entries(ways).map(([answer, { direction }]) => [
-        answer,
-        super.grpOrd(model, rewrite(input, direction) as typeof input, ...rest),
-      ])
+    const [choice, ways] = this.#alternatives(orders);
+    const terms = mapValues(ways, (way) =>
+      super.grpOrd(model, directed(input, way), ...rest)
     );
     const [first] = Object.values(terms);
     this.#undecided.orders.set(first!, [choice!, terms]);
@@ -781,17 +715,10 @@ export class ProgramQueries extends SqlQueries {
     const varied = this.#undecided.orders.get(terms);
     if (!varied) return super.lowerOrder(terms);
     const [choice, ways] = varied;
-    return marked(
-      new Branch(
-        choice,
-        Object.fromEntries(
-          Object.entries(ways).map(([answer, way]) => [
-            answer,
-            // A group is always ordered by its own fields.
-            super.lowerOrder(way)!,
-          ])
-        )
-      )
+    // A group is always ordered by its own fields.
+    return branch(
+      choice,
+      mapValues(ways, (way) => super.lowerOrder(way)!)
     );
   }
 
@@ -824,6 +751,17 @@ export class ProgramQueries extends SqlQueries {
     return this.#plan.choice({ k: "sign", i: take.input });
   }
 }
+
+/** What one choice of the orders and the direction of a list says of each input. */
+type Way = ReadonlyMap<number, string>;
+
+/** `orderBy` with each direction `way` gives, less the terms it leaves out. */
+const directed = <T>(orderBy: T, way: Way): T =>
+  rewrite(orderBy, (member) => {
+    if (!(member instanceof Token)) return member;
+    const answer = way.get(member.input);
+    return answer === "absent" ? LEFT_OUT : answer;
+  }) as T;
 
 /** The token a window's number is, where it is one. */
 export const windowToken = (value: unknown): Token | undefined =>

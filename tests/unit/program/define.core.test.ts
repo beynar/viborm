@@ -240,7 +240,6 @@ describe("an input is declared", () => {
       list: undefined,
     });
     expect(facts).toStrictEqual({ kind: "int" });
-    expect(Object.isFrozen(facts)).toBe(true);
     const bare = Object.assign(Object.create(null), { type: "int" });
     expect(parseInputSpec("x", bare)).toEqual({ kind: "int" });
   });
@@ -309,7 +308,6 @@ describe("an input is declared", () => {
       { type: "string", minLength: 1 },
       "Input 'x' takes no 'minLength'.",
     ],
-    ["a symbol", { type: "string", [Symbol("s")]: 1 }, "takes no 'Symbol(s)'"],
     [
       "a modifier in text",
       { type: "string", optional: "true" },
@@ -410,11 +408,6 @@ describe("the parameters of a program", () => {
     ["a section misspelt", { inputs: { id: "string" } }, "inputs"],
     ["a key more", { input: { id: "string" }, extra: {} }, "extra"],
     ["a symbol", { [Symbol("s")]: {} }, "Symbol(s)"],
-    [
-      "a hidden section",
-      Object.defineProperty({}, "server", { value: { id: "string" } }),
-      "server",
-    ],
   ])("have two sections, and refuse %s", (_name, params, key) => {
     expect(defined(params)).toThrow(
       `A program declares parameters under \`input\` and \`server\`, not '${key}'.`
@@ -567,6 +560,59 @@ describe("the server's values, fixed once", () => {
       ValidationError
     );
   });
+  test("each once, wherever it stands: one list or object given twice", async () => {
+    const actor = { name: "ada" };
+    const names = ["ada", "Bob"];
+    const doc = { level: 1, tags: ["x", 1] };
+    const counted = define(
+      governed,
+      {
+        server: {
+          names: "string[]",
+          others: "string[]",
+          doc: "json",
+          same: "json",
+        },
+      },
+      ({ db, server }) =>
+        db.author.count({
+          where: {
+            AND: [
+              { name: { in: server.names } },
+              { name: { in: server.others } },
+              { meta: { equals: server.doc } },
+              { meta: { equals: server.same } },
+            ],
+          },
+        })
+    );
+    const bound = counted.with({
+      actor,
+      names,
+      others: names,
+      doc,
+      same: doc,
+    });
+    expect(await bound()).toBe(1);
+    names.splice(0, 2, "Nobody");
+    actor.name = "Nobody";
+    doc.level = 9;
+    doc.tags.length = 0;
+    expect(await bound()).toBe(1);
+  });
+  test("a hole in a list and a value that is none are refused by each call", async () => {
+    const counted = define(
+      db,
+      { server: { names: "string[]" } },
+      ({ db, server }) =>
+        db.author.count({ where: { name: { in: server.names } } })
+    );
+    // biome-ignore lint/suspicious/noSparseArray: a hole is no value.
+    const holed = counted.with({ names: ["Ada", , "Bob"] as string[] });
+    await expect(holed()).rejects.toThrow("Input 'names[1]'");
+    const trailing = counted.with({ names: new Array(2) });
+    await expect(trailing()).rejects.toThrow("Input 'names[0]'");
+  });
   test("of a program that takes any, and no other", async () => {
     const counted = define(db, ({ db }) => db.author.count());
     expect("with" in counted).toBe(false);
@@ -585,28 +631,364 @@ describe("the server's values, fixed once", () => {
   });
 });
 
+describe("a default stands for what a call leaves out", () => {
+  const document = { $t: "bigint", v: "1", deep: [{ $t: "bytes" }, null] };
+  const bytes = new Uint8Array([1, 255]);
+  /** Each kind, by a field it is compared with, and how the plan holds it. */
+  const KINDS: [string, InputObject, string, unknown][] = [
+    ["a text", { type: "string", default: "Ada" }, "name", "Ada"],
+    ["an empty text", { type: "string", default: "" }, "name", ""],
+    ["an int", { type: "int", default: 20 }, "age", 20],
+    ["zero", { type: "int", default: 0 }, "age", 0],
+    ["a number", { type: "number", default: 1.5 }, "score", 1.5],
+    ["false", { type: "boolean", default: false }, "active", false],
+    [
+      "a bigint",
+      { type: "bigint", default: 9_007_199_254_740_994n },
+      "big",
+      { $t: "bigint", v: "9007199254740994" },
+    ],
+    ["a decimal", { type: "decimal", default: "10.250" }, "price", "10.25"],
+    [
+      "an instant",
+      { type: "dateTime", default: new Date(Date.UTC(2024, 0, 2)) },
+      "createdAt",
+      "2024-01-02T00:00:00.000Z",
+    ],
+    [
+      "a date",
+      { type: "date", default: new Date(Date.UTC(1991, 1, 2)) },
+      "bornOn",
+      "1991-02-02",
+    ],
+    ["a time", { type: "time", default: "07:30:00" }, "wakes", "07:30:00.000"],
+    [
+      "bytes",
+      { type: "blob", default: bytes },
+      "avatar",
+      { $t: "bytes", v: "01ff" },
+    ],
+    [
+      "an enum's value",
+      { type: "enum", values: ["admin", "editor"], default: "editor" },
+      "role",
+      "editor",
+    ],
+    [
+      "an identifier",
+      { type: "string", default: "0190B6A0-0000-7000-8000-000000000101" },
+      "external",
+      "0190b6a0-0000-7000-8000-000000000101",
+    ],
+    ["null", { type: "string", nullable: true, default: null }, "nick", null],
+  ];
+  test.each(
+    KINDS
+  )("%s, as a caller's and as the server's", async (_name, spec, field, held) => {
+    const where = ({ input, server }: Anything) =>
+      db.author.findMany({
+        where: { [field]: input.x ?? server.x },
+        orderBy: { id: "asc" },
+      });
+    const given = (spec as { default: unknown }).default;
+    const expected = await db.author.findMany({
+      where: { [field]: given },
+      orderBy: { id: "asc" },
+    });
+    const asked = define(db, { input: { x: spec } }, where);
+    const served = define(db, { server: { x: spec as ServerSpec } }, where);
+    const [slot] = asked.plan.inputs;
+    expect(slot).toMatchObject({ name: "x", default: held });
+    expect(served.plan.bound).toEqual([slot]);
+    expect(crossed(asked.plan)).toEqual(asked.plan);
+    const send = sqliteSend(raw);
+    for (const answer of [
+      asked(),
+      asked({}),
+      asked({ x: undefined }),
+      asked({ x: given } as never),
+      run(send, crossed(asked.plan)),
+      served({}, {}),
+      served.with({})(),
+      run(send, crossed(served.plan), {}, {}),
+    ])
+      expect(await answer).toEqual(expected);
+  });
+  test("a list, each member as its kind", async () => {
+    const program = define(
+      db,
+      {
+        input: {
+          bigs: { type: "bigint", list: true, default: [1n, 2n] },
+          files: { type: "blob", list: true, default: [bytes] },
+          names: { type: "string", list: true, default: [] },
+        },
+      },
+      ({ db, input }) =>
+        db.author.count({
+          where: {
+            OR: [
+              { big: { in: input.bigs } },
+              { avatar: { in: input.files } },
+              { name: { in: input.names } },
+            ],
+          },
+        })
+    );
+    expect(program.plan.inputs.map((slot) => slot.default)).toEqual([
+      [
+        { $t: "bigint", v: "1" },
+        { $t: "bigint", v: "2" },
+      ],
+      [{ $t: "bytes", v: "01ff" }],
+      [],
+    ]);
+    expect(await program()).toBe(1);
+    expect(await program({ files: [], names: ["Ada", "Bob"] })).toBe(2);
+  });
+  test("a document as its text, whatever its keys, and a new one each call", async () => {
+    const page = s.model({
+      id: s.int().id(),
+      doc: s.json(),
+      more: s.json().nullable(),
+    });
+    const pages = createClient({
+      driver: new SQLite3Driver({ client: new Database(":memory:") }),
+      schema: { page },
+    });
+    await syncLiveSchema(pages);
+    const list = [document, "text", 1];
+    const saved = define(
+      pages,
+      {
+        input: {
+          id: "int",
+          doc: { type: "json", default: document },
+          more: { type: "json", nullable: true, default: list },
+        },
+      },
+      ({ db, input }) => db.page.create({ data: input as never })
+    );
+    expect(saved.plan.inputs[0]).toEqual({
+      name: "doc",
+      kind: "json",
+      default: { $t: "json", v: JSON.stringify(document) },
+    });
+    expect(await saved({ id: 1 })).toEqual({
+      id: 1,
+      doc: document,
+      more: list,
+    });
+    const given = { id: 2, doc: "x", more: null };
+    expect(await saved(given)).toEqual(given);
+    const cleared = define(
+      pages,
+      { input: { more: { type: "json", nullable: true, default: null } } },
+      ({ db, input }) =>
+        db.page.updateMany({ where: { id: 1 }, data: input as never })
+    );
+    expect(cleared.plan.inputs[0]).toMatchObject({ default: null });
+    await cleared();
+    expect(await pages.page.findUnique({ where: { id: 1 } })).toEqual({
+      id: 1,
+      doc: document,
+      more: null,
+    });
+  });
+  test("a direction and a window", async () => {
+    const program = define(
+      db,
+      {
+        input: {
+          by: { type: "order", default: "desc" },
+          take: { type: "int", default: 2 },
+        },
+      },
+      ({ db, input }) =>
+        db.author.findMany({
+          select: { id: true },
+          orderBy: { id: input.by },
+          take: input.take,
+        })
+    );
+    const direct = (by: "asc" | "desc", take: number) =>
+      db.author.findMany({ select: { id: true }, orderBy: { id: by }, take });
+    expect(await program()).toEqual(await direct("desc", 2));
+    expect(await program({ by: "asc" })).toEqual(await direct("asc", 2));
+    expect(await program({ take: -1 })).toEqual(await direct("desc", -1));
+  });
+  test("with no choice of the SQL: it is there at every call", async () => {
+    const feed = (tenant: InputObject) =>
+      define(
+        db,
+        { input: { tenant, age: { type: "int", default: 30 } } },
+        ({ db, input }) =>
+          db.author.findMany({
+            select: { id: true },
+            where: { name: input.tenant as string, age: { gte: input.age } },
+          })
+      );
+    const program = feed({ type: "string", default: "ada" });
+    expect(program.plan.choices).toEqual([]);
+    expect(program.plan.statements).toEqual(
+      feed({ type: "string" }).plan.statements
+    );
+    expect(feed({ type: "string", optional: true }).plan.choices).toHaveLength(
+      1
+    );
+    expect(await program()).toHaveLength(1);
+    expect(await program({ tenant: "Ada" })).toHaveLength(0);
+  });
+  test("as it was when the program was defined, and in its hash", () => {
+    const defined = (value: string[]) =>
+      define(
+        db,
+        { input: { x: { type: "string", list: true, default: value } } },
+        ({ db, input }) => db.author.count({ where: { name: { in: input.x } } })
+      );
+    const names = ["Ada"];
+    const program = defined(names);
+    names.push("Bob");
+    expect(program.plan.inputs[0]!.default).toEqual(["Ada"]);
+    expect(program.plan.id).toBe(defined(["Ada"]).plan.id);
+    expect(program.plan.id).not.toBe(defined(names).plan.id);
+    expect(program.plan.rulesHash).toBe(defined(names).plan.rulesHash);
+  });
+  test("beside what an extension binds", async () => {
+    const governed = db.$extends(
+      permissions({
+        actor: v.object({ name: v.string() }),
+        models: { author: { read: { name: { actor: "name" } } } },
+      })
+    );
+    const counted = define(
+      governed,
+      {
+        input: { age: { type: "int", default: 20 } },
+        server: { role: { type: "string", default: "Ada" }, nick: "string?" },
+      },
+      ({ db, input, server }) =>
+        db.author.count({
+          where: { age: input.age, name: server.role, nick: server.nick },
+        })
+    );
+    const actor = { name: "Ada" };
+    expect(await counted({}, { actor })).toBe(1);
+    expect(await counted.with({ actor })({ age: 30 })).toBe(0);
+    expect(await counted({}, { actor, role: "Bob" })).toBe(0);
+  });
+
+  test.each<[string, unknown, string]>([
+    [
+      "undefined",
+      { type: "string", default: undefined },
+      "Input 'x' cannot declare default `undefined`; use `optional: true` instead.",
+    ],
+    [
+      "one of what may be left out",
+      { type: "string", optional: true, default: "a" },
+      "Input 'x' cannot declare both 'optional' and 'default'.",
+    ],
+    [
+      "one of a direction that may be left out",
+      { type: "order", default: "asc", optional: true },
+      "cannot declare both 'optional' and 'default'",
+    ],
+    ["another kind", { type: "string", default: 1 }, "expects a string"],
+    ["a null", { type: "string", default: null }, "cannot be null"],
+    [
+      "one value for a list",
+      { type: "string", list: true, default: "a" },
+      "expects an array",
+    ],
+    [
+      "a null in a list",
+      { type: "string", list: true, default: ["a", null] },
+      "Input 'x[1]' cannot be null",
+    ],
+    [
+      "a list for one value",
+      { type: "string", default: ["a"] },
+      "expects a string",
+    ],
+    [
+      "none of its enum",
+      { type: "enum", values: ["admin", "editor"], default: "viewer" },
+      "expects one of admin, editor",
+    ],
+    ["no direction", { type: "order", default: "up" }, "one of asc, desc"],
+    ["an instant of none", { type: "dateTime", default: "soon" }, "is refused"],
+    [
+      "no document",
+      { type: "json", default: { at: () => 1 } },
+      "Input 'x' is refused",
+    ],
+  ])("never %s", (_name, spec, message) => {
+    const { type, list } = spec as Record<string, unknown>;
+    const refused = refusal({ x: spec } as InputShape, ({ x }, client) => {
+      if (type === "order")
+        return client.author.findMany({ orderBy: { id: x } });
+      if (type === "json")
+        return client.author.count({ where: { meta: { equals: x } } });
+      const field = type === "dateTime" ? "createdAt" : "name";
+      return client.author.count({
+        where: { [type === "enum" ? "role" : field]: list ? { in: x } : x },
+      });
+    });
+    expect(refused).toMatch("UnsupportedOperationError: ");
+    expect(refused).toMatch(message);
+  });
+  test.each<[string, InputObject, (x: Anything) => object, string]>([
+    [
+      "an identifier of another format",
+      { type: "string", default: "a" },
+      (x) => ({ where: { external: x } }),
+      "expects",
+    ],
+    [
+      "a decimal past its column's",
+      { type: "decimal", default: "1.234" },
+      (x) => ({ where: { price: x } }),
+      "expects a Decimal or its text, of precision 10 and scale 2",
+    ],
+    [
+      "a negative skip",
+      { type: "int", default: -1 },
+      (x) => ({ skip: x }),
+      "expects a non-negative integer",
+    ],
+    [
+      "a bigint past 64 bits",
+      { type: "bigint", default: 2n ** 64n },
+      (x) => ({ where: { big: x } }),
+      "expects a signed 64-bit integer",
+    ],
+  ])("nor %s, as the place it stands in asks", (_name, spec, args, message) => {
+    const refused = refusal({ x: spec }, ({ x }, client) =>
+      client.author.findMany(args(x))
+    );
+    expect(refused).toMatch(
+      "UnsupportedOperationError: The default of 'x' is none a call could pass: Input 'x' "
+    );
+    expect(refused).toMatch(message);
+  });
+});
+
 describe("the names of the inputs", () => {
   const count = () => db.author.count();
-  test("are never symbols, which no call could give", () => {
-    const shape = { [Symbol("x")]: "int" } as unknown as InputShape;
-    expect(() => define(db, { input: shape }, count)).toThrow(
-      "Input 'Symbol(x)' is a symbol or not enumerable"
-    );
-  });
-  test("are never hidden", () => {
-    const shape = Object.defineProperty({}, "x", { value: "int" });
-    expect(() => define(db, { input: shape }, count)).toThrow(
-      "Input 'x' is a symbol or not enumerable"
-    );
-    expect(() => define(db, { server: shape }, count)).toThrow(
-      "Server input 'x' is a symbol or not enumerable"
-    );
-    const hiddenMod = Object.defineProperty({ type: "string" }, "optional", {
-      value: true,
-    });
-    expect(() =>
-      define(db, { input: { x: hiddenMod as unknown as InputSpec } }, count)
-    ).toThrow("has non-enumerable key 'optional'");
+  test("are those JSON would hold: what is hidden or a symbol declares nothing", () => {
+    const hidden = (value: object, key: string, said: unknown) =>
+      Object.defineProperty(value, key, { value: said });
+    const { plan } = define(db, count);
+    for (const shape of [hidden({}, "x", "int"), { [Symbol("x")]: "int" }])
+      for (const params of [
+        { input: shape },
+        { server: shape },
+        hidden({}, "server", { x: "int" }),
+      ])
+        expect(define(db, params as ProgramParams, count).plan).toEqual(plan);
+    const spec = hidden({ type: "int", [Symbol("s")]: 1 }, "optional", true);
+    expect(parseInputSpec("x", spec)).toStrictEqual({ kind: "int" });
   });
   test("make one plan in whatever order they are written", () => {
     const named = (params: ProgramParams) =>

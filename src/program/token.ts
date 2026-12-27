@@ -4,6 +4,7 @@ import type { Arguments } from "@query-engine/raptor3/shared/schema";
 import type { Sql } from "@sql";
 import { keepValueNode } from "@validation/primitives/parameter";
 import { FILTER_WITHOUT_OPERATION } from "@validation/scalars/negatable-filter";
+import { isPlainRecord } from "@validation/value-guards";
 import type { InputFacts } from "./input";
 import type { Column } from "./samples";
 import type { GenKind, InputKind } from "./types";
@@ -99,8 +100,8 @@ export class Given extends Token {
 
 /** What a program makes of itself while it runs: a value of `source`, no input. */
 export abstract class Made extends Token {
-  readonly #label: string;
-  readonly #source: Column;
+  readonly label: string;
+  readonly source: Column;
 
   constructor(label: string, source: Column, path: string, nullable = false) {
     super(
@@ -113,28 +114,21 @@ export abstract class Made extends Token {
       },
       path
     );
-    this.#label = label;
-    this.#source = source;
-  }
-
-  protected get label(): string {
-    return this.#label;
-  }
-  protected get source(): Column {
-    return this.#source;
+    this.label = label;
+    this.source = source;
   }
   protected override get text(): string {
-    return this.#label;
+    return this.label;
   }
   override settled(): Token {
     return this;
   }
   override refuse(reason: string): never {
-    return refuse(`${this.#label} at '${this.path}' ${reason}.`);
+    return refuse(`${this.label} at '${this.path}' ${reason}.`);
   }
   /** Refuses a column that would hold the value it is read as otherwise. */
   meets(column: Column): void {
-    const { spec, native, enumValues } = this.#source;
+    const { spec, native, enumValues } = this.source;
     const { type, id, decimal } = spec;
     this.fits(column, type as InputKind, enumValues);
     const [mine, theirs] = [id, column.spec.id].map((one) =>
@@ -166,9 +160,9 @@ export interface Generator {
 
 /** A value each call generates: one, however many places take it. */
 export class GenToken extends Made {
-  readonly #gen: Generator;
+  readonly gen: Generator;
   /** The binds that make it, by how its column stores it. */
-  readonly #binds: Map<string, number>;
+  readonly binds: Map<string, number>;
 
   constructor(
     label: string,
@@ -178,42 +172,42 @@ export class GenToken extends Made {
     binds = new Map<string, number>()
   ) {
     super(label, source, path);
-    this.#gen = gen;
-    this.#binds = binds;
-  }
-  get gen(): Generator {
-    return this.#gen;
-  }
-  get binds(): Map<string, number> {
-    return this.#binds;
+    this.gen = gen;
+    this.binds = binds;
   }
   override at(path: string): GenToken {
-    return new GenToken(this.label, this.source, path, this.#gen, this.#binds);
+    return new GenToken(this.label, this.source, path, this.gen, this.binds);
   }
 }
 
 /** A field of a row an earlier step left, read back in the database. */
 export class Ref extends Made {
-  readonly #read: Sql;
+  readonly read: Sql;
 
   constructor(
     label: string,
     source: Column,
     path: string,
     read: Sql,
-    nullable: boolean
+    nullable = false
   ) {
     super(label, source, path, nullable);
-    this.#read = read;
-  }
-  get read(): Sql {
-    return this.#read;
+    this.read = read;
   }
   override at(path: string): Ref {
-    const { label, source, facts } = this;
-    return new Ref(label, source, path, this.#read, facts.nullable === true);
+    const { label, source, read, facts } = this;
+    return new Ref(label, source, path, read, facts.nullable);
   }
 }
+
+/** `record`, each of its values as `of` answers it. */
+export const mapValues = <T, R>(
+  record: Readonly<Record<string, T>>,
+  of: (value: T, key: string) => R
+): Record<string, R> =>
+  Object.fromEntries(
+    Object.entries(record).map(([key, value]) => [key, of(value, key)])
+  );
 
 /** What {@link rewrite} leaves a member out for. */
 export const LEFT_OUT = Symbol("left out");
@@ -234,9 +228,7 @@ export function rewrite(
       ? members
       : value;
   }
-  if (value === null || typeof value !== "object") return value;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return value;
+  if (!isPlainRecord(value)) return value;
   let changed = false;
   const members: [string, unknown][] = [];
   for (const [key, member] of Object.entries(value)) {
@@ -260,10 +252,10 @@ export function tokensIn(value: unknown): Token[] {
 export type Admit = (raw: unknown) => Arguments;
 
 /** The issue a schema answered with, or the error itself where it is no such refusal. */
-function issueOf(error: unknown): { path: string; message: string } {
-  if (!(error instanceof ValidationError)) throw error;
-  return error.issues[0]!;
-}
+const issueOf = (error: unknown): { path: string; message: string } => {
+  if (error instanceof ValidationError) return error.issues[0]!;
+  throw error;
+};
 
 /**
  * The operation admitted with its tokens in place, and each token judged where

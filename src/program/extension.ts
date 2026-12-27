@@ -6,11 +6,7 @@
  * at each call has no place in a plan, and is refused.
  */
 import type { ConditionTest } from "@adapters/shared/condition-holds";
-import {
-  applyClientOmit,
-  type ClientOmitResolver,
-  createClientOmitResolver,
-} from "@client/omit";
+import { applyClientOmit, createClientOmitResolver } from "@client/omit";
 import type { AdmittedArgs, ResolvedArg } from "@extensions/arguments";
 import type {
   ResolvedArgs,
@@ -31,14 +27,21 @@ import {
 } from "@query-engine/raptor3/shared/row-scope";
 import { type Input, memo } from "@query-engine/raptor3/shared/schema";
 import type { AnyModel } from "@schema/model";
-import { isPlainRecord } from "@schema/relation/terminal";
 import { schemaHasDefaultOmit } from "@validation/model/core/projection";
+import { isPlainRecord } from "@validation/value-guards";
 import type { Asked } from "./compile";
 import type { InputFacts } from "./input";
 import { sampleOf } from "./payload";
 import { CALL_INSTANT, FALSE, type ProgramQueries, TRUE } from "./queries";
 import type { PlanState } from "./statement";
-import { type Admit, type Given, refuse, Token, tokensIn } from "./token";
+import {
+  type Admit,
+  type Given,
+  mapValues,
+  refuse,
+  Token,
+  tokensIn,
+} from "./token";
 import type { BoundSlot, InputKind } from "./types";
 
 /** One operation as its client's extensions leave it. */
@@ -56,50 +59,87 @@ export interface Extended {
 /** The most tests of what the server gives one rule may combine where it may be absent. */
 const MAX_TESTS = 4;
 
-export class Extensions {
-  readonly #chain: ResolvedExtensionChain | undefined;
-  readonly #plan: PlanState;
-  readonly #reader: ProgramQueries;
-  readonly #omit: ClientOmitResolver | undefined;
-  readonly #server: ServerValues | undefined;
-  /** The static handlers were asked already. */
-  readonly #again: boolean;
-  readonly #domains = new WeakMap<RowDomain, RowDomain>();
+/**
+ * What the extensions of `engine`'s client make of each of `steps`: of `asked`,
+ * its tokens planted in what it is given. Asked `again`, the static handlers
+ * said what they say already.
+ */
+export function extending(
+  { extensionChain: chain }: QueryEngine,
+  plan: PlanState,
+  reader: ProgramQueries,
+  steps: readonly Asked[],
+  again: boolean
+): (asked: Asked, model: AnyModel, given: Input) => Extended {
+  const { schema } = reader;
+  const bare = ({ verb }: Asked, model: AnyModel, said: Input): Extended => ({
+    said,
+    admit: (raw) => schema.admit(model, verb, raw),
+    reader,
+  });
+  if (!chain) return bare;
+  requireStatic(chain);
+  const omit =
+    chain.omit || schemaHasDefaultOmit(schema.schema)
+      ? createClientOmitResolver(
+          schema.schema,
+          chain.omit?.config,
+          schema.index
+        )
+      : undefined;
+  const server = serverValues(
+    plan,
+    chain.args?.all.filter(({ bound }) => bound) ?? [],
+    new Set(steps.map(({ model }) => model))
+  );
+  const domains = new WeakMap<RowDomain, RowDomain>();
 
-  constructor(
-    { extensionChain: chain }: QueryEngine,
-    plan: PlanState,
-    reader: ProgramQueries,
-    steps: readonly Asked[],
-    again: boolean
-  ) {
-    this.#again = again;
-    this.#chain = chain;
-    this.#plan = plan;
-    this.#reader = reader;
-    if (!chain) return;
-    requireStatic(chain);
-    const { schema, index } = reader.schema;
-    if (chain.omit || schemaHasDefaultOmit(schema))
-      this.#omit = createClientOmitResolver(schema, chain.omit?.config, index);
-    this.#server = new ServerValues(
-      plan,
-      chain.args?.all.filter(({ bound }) => bound) ?? [],
-      new Set(steps.map(({ model }) => model))
+  const layer =
+    (atDefaults: boolean): NonNullable<RowDomain["layered"]> =>
+    (layer, model, predicate) => ({
+      kind: "layer",
+      layer,
+      model,
+      predicate,
+      resolve: (queries, alias) =>
+        stated(
+          predicate,
+          plan,
+          server.settled,
+          queries as ProgramQueries,
+          (atDefaults && queries.values?.defaults) || queries.values!,
+          model,
+          alias
+        ),
+    });
+  /** `domain`, its rules decided by the plan where they read the call. */
+  const decided = (domain: RowDomain): RowDomain =>
+    domain.layered
+      ? memo(domains, domain, () => ({
+          ...domain,
+          layered: layer(false),
+          ...(domain.defaults && {
+            defaults: { ...domain.defaults, layered: layer(true) },
+          }),
+        }))
+      : domain;
+  /** `stamps`, a value the schemas admit where a token stands. */
+  const sampled = (stamps: ReadonlyMap<string, ModelStamps>) => {
+    const of = (model: AnyModel, stamp: Input | undefined) =>
+      stamp &&
+      mapValues(stamp, (value, field) =>
+        value instanceof Token ? sampleOf(reader, model, field, value) : value
+      );
+    return new Map(
+      [...stamps].map(([name, { create, update }]): [string, ModelStamps] => {
+        const model = schema.schema[name]!;
+        return [name, { create: of(model, create), update: of(model, update) }];
+      })
     );
-  }
+  };
 
-  /** `asked` of `model`, its tokens planted in `given`. */
-  extend(asked: Asked, model: AnyModel, given: Input): Extended {
-    const chain = this.#chain;
-    const { schema } = this.#reader;
+  return (asked, model, given) => {
     const { model: name, verb, operation } = asked;
-    if (!chain)
-      return {
-        said: given,
-        admit: (raw) => schema.admit(model, verb, raw),
-        reader: this.#reader,
-      };
     for (const argument of chain.args?.placed(name, operation) ?? [])
       if (!argument.bound)
         for (const token of tokensIn(given[argument.name]))
@@ -111,10 +151,10 @@ export class Extensions {
       operation,
       verb,
       given,
-      this.#server!.values
+      server.values
     ) ?? { args: given, values: undefined };
     // Each says once what it says of every call, and sets no argument.
-    const handlers = this.#again ? [] : chain.call?.handlers(name, operation);
+    const handlers = again ? [] : chain.call?.handlers(name, operation);
     for (const handler of handlers ?? [])
       chain.call!.apply(
         operation,
@@ -125,26 +165,19 @@ export class Extensions {
         chain.args && staticArgs(chain.args),
         values
       );
-    const said = this.#omit
-      ? applyClientOmit(model, operation, args, this.#omit)
-      : args;
+    const said = omit ? applyClientOmit(model, operation, args, omit) : args;
+    const plain = bare(asked, model, said);
     const rows = chain.callRows?.call(name, values);
-    if (!rows)
-      return {
-        said,
-        admit: (raw) => schema.admit(model, verb, raw),
-        reader: this.#reader,
-      };
+    if (!rows) return plain;
     const { stamps } = rows;
     const scope: CallScope = {
       ...rows,
-      domain: this.#decided(rows.domain),
-      ...(stamps && { stamps: this.#sampled(stamps) }),
-    }.prepare(this.#reader, () => CALL_INSTANT);
+      domain: decided(rows.domain),
+      ...(stamps && { stamps: sampled(stamps) }),
+    }.prepare(reader, () => CALL_INSTANT);
     const { domain } = scope;
     const admit: Admit = (raw) =>
-      domain.project?.admit(schema, model, verb, raw) ??
-      schema.admit(model, verb, raw);
+      domain.project?.admit(schema, model, verb, raw) ?? plain.admit(raw);
     return {
       said,
       admit: stamps ? (raw) => parseStamped(stamps, () => admit(raw)) : admit,
@@ -152,61 +185,7 @@ export class Extensions {
       scope,
       stamps,
     };
-  }
-
-  /** `domain`, its rules decided by the plan where they read the call. */
-  #decided(domain: RowDomain): RowDomain {
-    if (!domain.layered) return domain;
-    return memo(this.#domains, domain, () => ({
-      ...domain,
-      layered: this.#layer(false),
-      ...(domain.defaults && {
-        defaults: { ...domain.defaults, layered: this.#layer(true) },
-      }),
-    }));
-  }
-
-  #layer(atDefaults: boolean): NonNullable<RowDomain["layered"]> {
-    return (layer, model, predicate) => ({
-      kind: "layer",
-      layer,
-      model,
-      predicate,
-      resolve: (queries, alias) =>
-        new Rule(
-          this.#plan,
-          this.#server!,
-          queries as ProgramQueries,
-          (atDefaults && queries.values?.defaults) || queries.values!,
-          model,
-          alias
-        ).stated(predicate),
-    });
-  }
-
-  /** `stamps`, a value the schemas admit where a token stands. */
-  #sampled(stamps: ReadonlyMap<string, ModelStamps>) {
-    const { schema } = this.#reader.schema;
-    const sampled = (model: AnyModel, stamp: Input | undefined) =>
-      stamp &&
-      Object.fromEntries(
-        Object.entries(stamp).map(([field, value]) => [
-          field,
-          value instanceof Token
-            ? sampleOf(this.#reader, model, field, value)
-            : value,
-        ])
-      );
-    return new Map(
-      [...stamps].map(([name, { create, update }]): [string, ModelStamps] => {
-        const model = schema[name]!;
-        return [
-          name,
-          { create: sampled(model, create), update: sampled(model, update) },
-        ];
-      })
-    );
-  }
+  };
 }
 
 /**
@@ -251,19 +230,16 @@ const staticArgs = (declared: ResolvedArgs): ResolvedArgs => ({
       admitted,
       own.flatMap(({ name, bound }) => (bound ? [] : [name]))
     );
+    const trap =
+      (name: "get" | "has" | "getOwnPropertyDescriptor") =>
+      (target: Input, key: PropertyKey) => {
+        read(key);
+        return Reflect[name](target, key);
+      };
     return new Proxy(closed, {
-      get(target, key) {
-        read(key);
-        return Reflect.get(target, key);
-      },
-      has(target, key) {
-        read(key);
-        return Reflect.has(target, key);
-      },
-      getOwnPropertyDescriptor(target, key) {
-        read(key);
-        return Reflect.getOwnPropertyDescriptor(target, key);
-      },
+      get: trap("get"),
+      has: trap("has") as () => boolean,
+      getOwnPropertyDescriptor: trap("getOwnPropertyDescriptor"),
       ownKeys(target) {
         for (const { name } of varying) read(name);
         return Reflect.ownKeys(target);
@@ -309,21 +285,9 @@ interface Walked {
   readonly acceptsUndefined?: boolean;
   readonly entries?: Readonly<Record<string, Walked>>;
   readonly options?: {
-    readonly partial?: boolean;
-    readonly strict?: boolean;
     readonly omit?: readonly string[];
     readonly atLeast?: readonly string[];
-    readonly nonEmpty?: boolean;
-    readonly requiresOneOf?: unknown;
-    readonly requiresOneOfKeySets?: unknown;
-    readonly array?: boolean;
-    readonly optional?: boolean;
-    readonly nullable?: boolean;
-    readonly default?: unknown;
-    readonly idDomain?: unknown;
-    readonly schema?: unknown;
-    readonly transform?: unknown;
-    readonly refuse?: unknown;
+    readonly [option: string]: unknown;
   };
   /** The options are the library's own: no code of who wrote the schema. */
   readonly plain?: true;
@@ -359,122 +323,40 @@ const TESTED: ReadonlySet<InputKind> = new Set([
   "enum",
 ]);
 
+type SlotFacts = Omit<BoundSlot, "name" | "path">;
+const NULLABLE = { nullable: true } as const;
+
 /**
  * What the client would bind, as rules read it: each member is a slot of the
  * plan, read or not, so a call is refused what the client refuses to bind.
+ * `settled` is what a parameter read, the token of an object it read whole.
  */
-class ServerValues {
-  readonly values: AdmittedArgs;
-  readonly #plan: PlanState;
-  /** What stands for each object where a rule reads it whole. */
-  readonly #objects = new WeakMap<object, () => Given>();
+function serverValues(
+  plan: PlanState,
+  bound: readonly ResolvedArg[],
+  models: ReadonlySet<string>
+) {
+  const values: Input = {};
+  const wholes = new WeakMap<object, Given>();
 
-  constructor(
-    plan: PlanState,
-    bound: readonly ResolvedArg[],
-    models: ReadonlySet<string>
-  ) {
-    this.#plan = plan;
-    const members: [string, () => unknown][] = [];
-    for (const argument of bound) {
-      const { name, extension, required } = argument;
-      // Its caller's names are apart, and may be the same.
-      if (plan.slots.slice(plan.inputCount).some((slot) => slot.name === name))
-        refuse(
-          `Server input '${name}' has the name of what extension '${extension}' binds: rename it.`
-        );
-      if (argument.default !== undefined) custom(name);
-      const schema = argument.schema as Walked & {
-        readonly implications?: Readonly<Record<string, readonly string[]>>;
-      };
-      if (schema.implications) {
-        plan.scopes = schema.implications;
-        members.push([
-          name,
-          always(
-            this.#object([
-              ["unrestricted", this.#leaf([name, "unrestricted"], "boolean")],
-              ["allowed", this.#leaf([name, "allowed"], "string", LISTED)],
-            ])
-          ),
-        ]);
-        continue;
-      }
-      const demanded =
-        required === true || required?.some((model) => models.has(model));
-      const value = this.#member(schema, [name], demanded ? {} : OPTIONAL)();
-      this.#admitted(value);
-      members.push([name, always(value)]);
-    }
-    this.values = this.#object(members);
-  }
-
-  /** What a parameter read, the token of an object where it read one whole. */
-  settled(value: unknown): unknown {
-    const whole =
-      typeof value === "object" && value !== null
-        ? this.#objects.get(value)
-        : undefined;
-    return whole ? whole() : value;
-  }
-
-  /** Makes a slot of `value` and of every member of it. */
-  #admitted(value: unknown): void {
-    if (this.settled(value) !== value)
-      for (const member of Object.values(value as object))
-        this.#admitted(member);
-  }
-
-  #object(members: readonly (readonly [string, () => unknown])[]): Input {
-    const object = {};
-    for (const [name, get] of members)
-      Object.defineProperty(object, name, { enumerable: true, get });
-    return object;
-  }
-
-  #leaf(
-    path: readonly string[],
-    kind: InputKind,
-    facts: Omit<BoundSlot, "name" | "path" | "kind"> = {}
-  ): () => Given {
-    let token: Given | undefined;
-    return () => (token ??= this.#plan.given(path, { kind, ...facts }));
-  }
-
-  /**
-   * What reads `schema`'s value at `path`; its own code is refused, read or
-   * not. What holds it says whether it may be absent.
-   */
-  #member(
+  /** `schema`'s value at `path`. What holds it says whether it may be absent. */
+  function member(
     schema: Walked,
     path: readonly string[],
     absent: Pick<InputFacts, "optional" | "nullable">
-  ): () => unknown {
+  ): unknown {
     const at = path.join(".");
-    const { type = "", options = {} } = schema;
+    const { type, options = {} } = schema;
     if (type === "optional" || type === "nullable") {
       if (schema.default !== undefined) custom(at);
-      return this.#member(schema.wrapped!, path, {
+      return member(schema.wrapped!, path, {
         ...absent,
-        ...(type === "nullable" && { nullable: true }),
+        ...(type === "nullable" && NULLABLE),
       });
     }
-    const own =
-      options.transform ||
-      options.refuse ||
-      options.schema ||
-      options.default !== undefined;
-    if (type === "pipe" || (own && !schema.plain)) custom(at);
-    const facts = {
-      ...absent,
-      ...(options.nullable && { nullable: true as const }),
-    };
-    const unread = () =>
-      refuse(
-        `A program cannot take '${at}' from its server: its rules may read scalars, lists of them and the members of objects.`
-      );
+    requirePlain(schema, at);
+    const facts = { ...absent, ...(options.nullable ? NULLABLE : {}) };
     if (type === "object" && !options.array) {
-      const { partial, strict, omit, atLeast } = options;
       if (
         options.nonEmpty ||
         options.requiresOneOf ||
@@ -483,247 +365,239 @@ class ServerValues {
         refuse(
           `The schema of '${at}' judges its keys together, which a program cannot: say of each whether it is optional.`
         );
-      const keys = Object.keys(schema.entries!).filter(
-        (key) => !omit?.includes(key)
+      const { partial, strict, omit, atLeast } = options;
+      const entries = schema.entries!;
+      const keys = Object.keys(entries).filter((key) => !omit?.includes(key));
+      const asked = keys.filter(
+        (key) =>
+          !entries[key]!.acceptsUndefined &&
+          (partial === false || atLeast?.includes(key))
       );
-      const required: string[] = [];
       // Without the object there is no member, whatever is required of one.
-      const whole = !(facts.optional || facts.nullable);
-      const object = this.#object(
-        keys.map((key) => {
-          const entry = schema.entries![key]!;
-          const asked =
-            !entry.acceptsUndefined &&
-            (partial === false || atLeast?.includes(key));
-          if (asked && !whole) required.push(key);
-          return [
-            key,
-            this.#member(entry, [...path, key], asked && whole ? {} : OPTIONAL),
-          ];
-        })
+      const sure = !(facts.optional || facts.nullable);
+      const whole = plan.given(path, {
+        kind: "object",
+        ...facts,
+        ...(strict !== false && { keys }),
+        ...(!sure && asked.length > 0 && { required: asked }),
+      });
+      const object = Object.fromEntries(
+        keys.map((key) => [
+          key,
+          member(
+            entries[key]!,
+            [...path, key],
+            sure && asked.includes(key) ? {} : { optional: true }
+          ),
+        ])
       );
-      this.#objects.set(
-        object,
-        this.#leaf(path, "object", {
-          ...facts,
-          ...(strict !== false && { keys }),
-          ...(required.length > 0 && { required }),
-        })
+      wholes.set(object, whole);
+      return object;
+    }
+    const listed = type === "array";
+    const item = listed ? schema.item! : schema;
+    if (listed) requirePlain(item, at);
+    const { options: each = {} } = item;
+    const literal = item.type === "literal" && typeof item.value === "string";
+    const kind = literal ? "enum" : KINDS[item.type!];
+    if (
+      !kind ||
+      each.idDomain ||
+      (listed && (each.array || each.optional || each.nullable))
+    )
+      return refuse(
+        `A program cannot take '${at}' from its server: its rules may read scalars, lists of them and the members of objects.`
       );
-      return always(object);
-    }
-    if (type === "array") {
-      const { type: item = "", values, options: each = {} } = schema.item!;
-      // For its members' own code, which it refuses.
-      this.#member(schema.item!, path, {});
-      const kind = KINDS[item];
-      if (!kind || each.array || each.optional || each.nullable) return unread;
-      return this.#leaf(path, kind, listOf(facts, values));
-    }
-    const literal = type === "literal" && typeof schema.value === "string";
-    const kind = literal ? "enum" : KINDS[type];
-    if (!kind || options.idDomain) return unread;
-    const values = literal ? [schema.value as string] : schema.values;
-    return this.#leaf(
-      path,
+    const enumValues = literal ? [item.value as string] : item.values;
+    return plan.given(path, {
       kind,
-      options.array
-        ? listOf(facts, values)
-        : { ...facts, ...(values && { enumValues: values }) }
-    );
+      ...facts,
+      ...(listed || options.array ? { list: true } : {}),
+      ...(enumValues && { enumValues }),
+    });
   }
-}
 
-const OPTIONAL = { optional: true } as const;
-const LISTED = { list: true } as const;
-const always =
-  <T>(value: T) =>
-  (): T =>
-    value;
-const listOf = (
-  facts: Omit<InputFacts, "kind">,
-  enumValues: readonly string[] | undefined
-): Omit<InputFacts, "kind"> => ({
-  ...facts,
-  ...LISTED,
-  ...(enumValues && { enumValues }),
-});
+  for (const argument of bound) {
+    const { name, extension, required } = argument;
+    // Its caller's names are apart, and may be the same.
+    if (plan.slots.slice(plan.inputCount).some((slot) => slot.name === name))
+      refuse(
+        `Server input '${name}' has the name of what extension '${extension}' binds: rename it.`
+      );
+    if (argument.default !== undefined) custom(name);
+    const schema = argument.schema as Walked & {
+      readonly implications?: Readonly<Record<string, readonly string[]>>;
+    };
+    if (schema.implications) {
+      plan.scopes = schema.implications;
+      // No slot but where a rule reads one: the runner judges the scopes itself.
+      const scope = (key: string, facts: SlotFacts) => {
+        let token: Given | undefined;
+        return {
+          enumerable: true,
+          get: () => (token ??= plan.given([name, key], facts)),
+        };
+      };
+      values[name] = Object.defineProperties(
+        {},
+        {
+          unrestricted: scope("unrestricted", { kind: "boolean" }),
+          allowed: scope("allowed", { kind: "string", list: true }),
+        }
+      );
+      continue;
+    }
+    const demanded =
+      required === true || required?.some((model) => models.has(model));
+    values[name] = member(schema, [name], demanded ? {} : { optional: true });
+  }
+  return {
+    values: values as AdmittedArgs,
+    settled: (value: unknown): unknown => wholes.get(value as object) ?? value,
+  };
+}
 
 const custom = (at: string): never =>
   refuse(
     `The schema of '${at}' runs code of its own, which a program cannot: declare it without a transform, a default or a refusal.`
   );
 
-/** Whether a call may have no value for `token`. */
-const mayMiss = ({ facts }: Token): boolean =>
-  facts.optional === true || facts.nullable === true;
+/** Refuses a `schema` that runs code of who wrote it. */
+function requirePlain({ type, plain, options = {} }: Walked, at: string): void {
+  const own =
+    options.transform ||
+    options.refuse ||
+    options.schema ||
+    options.default !== undefined;
+  if (type === "pipe" || (own && !plain)) custom(at);
+}
 
-/** What one rule states of a call the server is yet to describe (R6). */
-class Rule {
-  readonly #plan: PlanState;
-  readonly #server: ServerValues;
-  readonly #reader: ProgramQueries;
-  readonly #values: CallValues;
-  readonly #model: string;
-  readonly #alias: string | undefined;
-
-  constructor(
-    plan: PlanState,
-    server: ServerValues,
-    reader: ProgramQueries,
-    values: CallValues,
-    model: string,
-    alias: string | undefined
-  ) {
-    this.#plan = plan;
-    this.#server = server;
-    this.#reader = reader;
-    this.#values = values;
-    this.#model = model;
-    this.#alias = alias;
-  }
-
-  #read(parameter: Parameter): unknown {
-    return this.#server.settled(
-      parameter.read(this.#values, this.#reader.instant)
-    );
-  }
-
-  /** What `predicate` states, `undefined` where it states nothing. */
-  stated(predicate: PreparedPredicate): PreparedPredicate | undefined {
-    const known = fold(
-      predicate,
+/**
+ * What the rule `predicate` states of a call the server is yet to describe
+ * (R6), `undefined` where it states nothing.
+ */
+function stated(
+  predicate: PreparedPredicate,
+  plan: PlanState,
+  settled: (value: unknown) => unknown,
+  reader: ProgramQueries,
+  values: CallValues,
+  model: string,
+  alias: string | undefined
+): PreparedPredicate | undefined {
+  const read = (parameter: Parameter): unknown =>
+    settled(parameter.read(values, reader.instant));
+  const required = ([{ arg }]: Gap): boolean => values.required(arg!, model);
+  const under = (
+    whole: PreparedPredicate,
+    outcome: (condition: Condition) => boolean | undefined
+  ) =>
+    fold(
+      whole,
       (leaf) =>
-        leaf.kind === "condition" &&
-        !(this.#read(leaf.condition.parameter) instanceof Token)
-          ? leaf.condition.holds(this.#values, this.#reader.instant)
-          : undefined,
+        leaf.kind === "condition" ? outcome(leaf.condition) : undefined,
       true
     );
-    const items = itemsOf(known);
-    const tests: PreparedPredicate[] = [];
-    const rows: PreparedPredicate[] = [];
-    for (const item of items) (onlyTests(item) ? tests : rows).push(item);
-    // A value that may be missing drops the whole rule, but where it is
-    // required: there it only ever makes its own conjunct false.
-    const { gaps } = this.#reads(known);
-    const apart = gaps.every(([parameter]) => this.#required(parameter));
-    const whole = apart ? rows : [{ kind: "and" as const, predicates: rows }];
-    const members = [
-      ...tests.map((test) => this.#decided(test)),
-      ...whole.map((row) => this.#expanded(row)),
-    ].filter((member) => !(member.kind === "always" && member.value));
-    if (members.length === 0) return undefined;
-    return members.length === 1
-      ? members[0]
-      : { kind: "and", predicates: members };
-  }
 
-  #required(parameter: Parameter): boolean {
-    return this.#values.required(parameter.arg!, this.#model);
-  }
-
-  /** The tests left in `predicate`, and the values it compares that a call may not have. */
-  #reads(predicate: PreparedPredicate) {
+  /** The tests left in `part`, and the values it compares that a call may not have. */
+  function readsOf(part: PreparedPredicate) {
     const parameters = new Map<Parameter, boolean>();
     const conditions = new Set<Condition>();
-    callReads(predicate, parameters, conditions);
-    const gaps: [Parameter, Token | undefined][] = [];
+    callReads(part, parameters, conditions);
+    const gaps: Gap[] = [];
     for (const [parameter, spread] of parameters) {
-      const value = this.#read(parameter);
+      const value = read(parameter);
       if (value instanceof Token) {
-        if (spread && !value.facts.list)
+        const { list, kind, optional, nullable } = value.facts;
+        if (spread && !list)
           value.refuse("is one value where its rule takes a list");
-        if (value.facts.kind === "object")
+        if (kind === "object")
           value.refuse("is an object where its rule compares a column");
-        if (mayMiss(value)) gaps.push([parameter, value]);
+        if (optional || nullable) gaps.push([parameter, value]);
       } else if (value === undefined || (spread && !Array.isArray(value)))
         gaps.push([parameter, undefined]);
     }
     return { conditions, gaps };
   }
 
-  /** The choice that tests what `parameter` reads. */
-  #choice(token: Token, test: ConditionTest): number {
+  /** The choice that tests what the server gives as `token`. */
+  function choose(token: Token, test: ConditionTest): number {
     const { kind } = token.facts;
     if (!("exists" in test || TESTED.has(kind)))
       token.refuse(
         `is ${kind}, which a rule of a program tests for presence only`
       );
-    return this.#plan.choice({ k: "cond", i: token.input, test });
+    return plan.choice({ k: "cond", i: token.input, test });
   }
-
-  /** `predicate`, each test in it a choice of the plan. */
-  #decided(predicate: PreparedPredicate): PreparedPredicate {
-    const conditions = new Set<Condition>();
-    callReads(predicate, new Map(), conditions);
-    for (const condition of conditions) {
-      const token = this.#read(condition.parameter) as Token;
-      this.#reader.decide(condition, this.#choice(token, condition.test));
-    }
-    return this.#reader.overKnown(predicate, this.#alias);
-  }
+  const choiceOf = ({ parameter, test }: Condition): number =>
+    choose(read(parameter) as Token, test);
 
   /**
-   * `predicate` where a value it compares may be missing: a value only a
-   * failed test would read is not, so each outcome of its tests is told apart.
+   * `part`, each test in it a choice of the plan. Where a value it compares may
+   * be missing, one only a failed test would read is not: each outcome of its
+   * tests is told apart.
    */
-  #expanded(predicate: PreparedPredicate): PreparedPredicate {
-    const { conditions, gaps } = this.#reads(predicate);
-    if (gaps.length === 0) return this.#decided(predicate);
-    const choices = new Set(
-      [...conditions].map((condition) => this.#choiceOf(condition))
-    );
+  function expanded(part: PreparedPredicate): PreparedPredicate {
+    const { conditions, gaps } = readsOf(part);
+    const choices = new Set([...conditions].map(choiceOf));
+    const [choice] = choices;
+    if (gaps.length === 0) {
+      for (const condition of conditions)
+        reader.decide(condition, choiceOf(condition));
+      return reader.overKnown(part, alias);
+    }
     if (choices.size > MAX_TESTS)
       refuse(
-        `A rule of '${this.#model}' makes more than ${MAX_TESTS} tests beside a value its call may not have: write it as several rules.`
+        `A rule of '${model}' makes more than ${MAX_TESTS} tests beside a value its call may not have: write it as several rules.`
       );
-    const [choice] = choices;
     if (choice !== undefined) {
-      const under = (outcome: boolean) =>
-        this.#expanded(
-          fold(
-            predicate,
-            (leaf) =>
-              leaf.kind === "condition" &&
-              this.#choiceOf(leaf.condition) === choice
-                ? outcome
-                : undefined,
-            true
+      const [held, failed] = [true, false].map((outcome) =>
+        expanded(
+          under(part, (condition) =>
+            choiceOf(condition) === choice ? outcome : undefined
           )
-        );
-      return this.#reader.tested(choice, under(true), under(false));
+        )
+      );
+      return reader.tested(choice, held!, failed!);
     }
-    const required = gaps.filter(([parameter]) => this.#required(parameter));
-    const dropping = gaps.filter((gap) => !required.includes(gap));
-    const within = (
-      missing: typeof gaps,
-      without: PreparedPredicate,
-      stated: PreparedPredicate
-    ) => {
-      const tokens = new Set(missing.map(([, token]) => token));
-      let inner = stated;
-      for (const token of tokens)
+    let inner = reader.overKnown(part, alias);
+    // A missing value drops its rule, but where it is required it fails it.
+    for (const [demanded, without] of [
+      [false, TRUE],
+      [true, FALSE],
+    ] as const)
+      for (const token of new Set(
+        gaps
+          .filter((gap) => required(gap) === demanded)
+          .map(([, missing]) => missing)
+      ))
         inner = token
-          ? this.#reader.tested(
-              this.#choice(token, { exists: true }),
-              inner,
-              without
-            )
+          ? reader.tested(choose(token, { exists: true }), inner, without)
           : without;
-      return inner;
-    };
-    return within(
-      required,
-      FALSE,
-      within(dropping, TRUE, this.#reader.overKnown(predicate, this.#alias))
-    );
+    return inner;
   }
 
-  #choiceOf({ parameter, test }: Condition): number {
-    return this.#choice(this.#read(parameter) as Token, test);
-  }
+  const known = under(predicate, (condition) =>
+    read(condition.parameter) instanceof Token
+      ? undefined
+      : condition.holds(values, reader.instant)
+  );
+  const items = itemsOf(known);
+  const rows = items.filter((item) => !onlyTests(item));
+  // A value that may be missing drops the whole rule, but where it is
+  // required: there it only ever makes its own conjunct false.
+  const apart = readsOf(known).gaps.every(required);
+  const members = [
+    ...items.filter(onlyTests),
+    ...(apart ? rows : [{ kind: "and" as const, predicates: rows }]),
+  ]
+    .map(expanded)
+    .filter((member) => !(member.kind === "always" && member.value));
+  return members.length > 1 ? { kind: "and", predicates: members } : members[0];
 }
+
+/** What a rule compares that a call may not have: a token, or nothing at all. */
+type Gap = readonly [parameter: Parameter, token: Token | undefined];
 
 /** Whether `predicate` reads no row: tests of the call alone. */
 function onlyTests(predicate: PreparedPredicate): boolean {

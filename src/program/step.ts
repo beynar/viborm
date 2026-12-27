@@ -3,7 +3,7 @@
 import type { PendingOperation } from "@query-engine/pending-operation";
 import type { Decimal } from "@validation/primitives/decimal-value";
 import type { Asked } from "./compile";
-import { Hole } from "./input";
+import { Placeholder, unknownYet } from "./input";
 import { refuse } from "./token";
 
 /**
@@ -74,43 +74,31 @@ const PASSED_ON: ReadonlySet<string> = new Set([
   "enum",
 ]);
 
-const unknownYet = (label: string): never => {
-  throw new TypeError(
-    `${label} has no value while a program is defined: pass it to a later step as it is.`
-  );
-};
-
 /** A field of the row an earlier step leaves. */
-export class StepRef {
+export class StepRef extends Placeholder {
   readonly step: number;
   readonly field: string;
-  readonly owner: symbol;
 
   constructor(step: number, field: string, owner: symbol) {
+    super(owner);
     this.step = step;
     this.field = field;
-    this.owner = owner;
   }
-  [Symbol.toPrimitive](): never {
-    return unknownYet(`Step ${this.step}'s '${this.field}'`);
-  }
-  toJSON(): never {
+  protected unknown(): never {
     return unknownYet(`Step ${this.step}'s '${this.field}'`);
   }
 }
 
 /** The step each handle stands for, and the program it is of. */
 const steps = new WeakMap<object, { index: number; owner: symbol }>();
-const handled = (value: unknown) =>
-  typeof value === "object" && value !== null ? steps.get(value) : undefined;
+// What is no object is no key, and none is found.
+const handled = (value: unknown) => steps.get(value as object);
 export const stepOf = (value: unknown): number | undefined =>
   handled(value)?.index;
 
 /** The program `value` stands for something of, where it does. */
 export const ownerOf = (value: unknown): symbol | undefined =>
-  value instanceof Hole || value instanceof StepRef
-    ? value.owner
-    : handled(value)?.owner;
+  value instanceof Placeholder ? value.owner : handled(value)?.owner;
 
 /**
  * What stands for step `index` of the program `owner`, `asked`: each field of
@@ -141,24 +129,28 @@ export function stepHandle(index: number, asked: Asked, owner: symbol): object {
   return handle;
 }
 
+/** Refuses step `index`, `asked`, in a sentence about it. */
+export const refuseStep = (
+  {
+    index,
+    asked: { model, operation },
+  }: { readonly index: number; readonly asked: Asked },
+  reason: string
+): never => refuse(`Step ${index} ('${model}.${operation}') ${reason}.`);
+
 /** No plain record: nothing takes a step apart. */
 class StepTarget {}
 
-function requireField(
-  index: number,
-  { model, operation, args, scalars }: Asked,
-  field: string
-): void {
-  const cannot: (reason: string) => never = (reason) =>
-    refuse(`Step ${index} ('${model}.${operation}') ${reason}.`);
+function requireField(index: number, asked: Asked, field: string): void {
+  const { operation, args, scalars } = asked;
+  const cannot = (reason: string) => refuseStep({ index, asked }, reason);
   if (!LEAVES_A_ROW.has(operation))
     cannot(
       `has no '${field}' to pass on: it may leave no row, or several. Use an operation that leaves one`
     );
-  const { select, omit } = args as {
-    select?: Record<string, unknown>;
-    omit?: Record<string, unknown>;
-  };
+  const { select, omit } = args as Partial<
+    Record<"select" | "omit", Record<string, unknown>>
+  >;
   if (!Object.hasOwn(scalars, field)) cannot(`has no scalar field '${field}'`);
   if ((select && select[field] !== true) || omit?.[field] === true)
     cannot(`does not select '${field}'`);
