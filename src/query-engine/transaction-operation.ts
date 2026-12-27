@@ -47,6 +47,10 @@ export interface TransactionOperationOwner<Owner extends object = object> {
   unit(owner: Owner): UnitSource;
   reserveWith(owner: Owner, driver: AnyDriver): void;
   executeWith(owner: Owner, driver: AnyDriver): Promise<unknown>;
+  /** The operation's own driver, where its class holds one. */
+  driver?(owner: Owner): AnyDriver;
+  /** The post-patch admitted arguments of a prepared model operation. */
+  admittedArgs?(owner: Owner): Record<string, unknown>;
   /** The member's value as its caller receives it (its computed fields). */
   finishResult?(owner: Owner, value: unknown): unknown;
   prepare(owner: Owner, driver?: AnyDriver): PreparedQuery | undefined;

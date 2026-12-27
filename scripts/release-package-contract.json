@@ -16,13 +16,27 @@
       "LICENSE",
       "README.md",
       "package.json",
-      "THIRD_PARTY_NOTICES.md"
+      "THIRD_PARTY_NOTICES.md",
+      "skills/viborm/SKILL.md",
+      "skills/viborm/references/extensions.md",
+      "skills/viborm/references/migrations.md",
+      "skills/viborm/references/queries.md",
+      "skills/viborm/references/schema.md",
+      "skills/viborm/references/setup-and-drivers.md",
+      "skills/viborm/references/writes-and-transactions.md"
     ],
     "allowedRootFiles": [
       "LICENSE",
       "README.md",
       "package.json",
-      "THIRD_PARTY_NOTICES.md"
+      "THIRD_PARTY_NOTICES.md",
+      "skills/viborm/SKILL.md",
+      "skills/viborm/references/extensions.md",
+      "skills/viborm/references/migrations.md",
+      "skills/viborm/references/queries.md",
+      "skills/viborm/references/schema.md",
+      "skills/viborm/references/setup-and-drivers.md",
+      "skills/viborm/references/writes-and-transactions.md"
     ],
     "allowedDistSuffixes": [".d.mts", ".mjs", ".mjs.map"],
     "forbiddenPrefixes": [
@@ -38,8 +52,8 @@
       "src/",
       "tests/"
     ],
-    "maximumCompressedBytes": 3200000,
+    "maximumCompressedBytes": 3300000,
     "maximumUnpackedBytes": 11800000,
-    "maximumFileCount": 460
+    "maximumFileCount": 480
   }
 }

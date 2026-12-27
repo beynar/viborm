@@ -134,7 +134,11 @@ export const projects: TestProjectConfiguration[] = [
   // dropped `extensions/array-admission.core.test.ts` when that directory was
   // added, and `extended-local` excludes every `.core.test.ts`, so the contract
   // executed in no runnable lane at all.
-  layerProject("client", ["tests/contracts/public-client/**/*.core.test.ts"]),
+  layerProject("client", [
+    "tests/contracts/public-client/**/*.core.test.ts",
+    "tests/contracts/extensions/**/*.core.test.ts",
+    "tests/unit/guards/**/*.core.test.ts",
+  ]),
   layerProject("cache", ["tests/unit/cache/**/*.core.test.ts"]),
   layerProject("instrumentation", [
     "tests/unit/instrumentation/**/*.core.test.ts",

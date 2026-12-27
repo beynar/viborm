@@ -30,6 +30,7 @@ const unitOwners: ReadonlyArray<{ prefix: string; layer: TestLayer }> = [
   },
   { prefix: "tests/unit/schema-json/", layer: "schema-json" },
   { prefix: "tests/unit/cache/", layer: "cache" },
+  { prefix: "tests/unit/guards/", layer: "client" },
   { prefix: "tests/unit/instrumentation/", layer: "instrumentation" },
   { prefix: "tests/unit/migrations/", layer: "migrations" },
   { prefix: "tests/unit/permissions/", layer: "permissions" },
@@ -42,6 +43,7 @@ const contractOwners: ReadonlyArray<{ prefix: string; layer: TestLayer }> = [
   { prefix: "tests/contracts/engine/", layer: "query-engine" },
   { prefix: "tests/contracts/adapters/", layer: "adapters" },
   { prefix: "tests/contracts/drivers/", layer: "drivers" },
+  { prefix: "tests/contracts/extensions/", layer: "client" },
   { prefix: "tests/contracts/public-client/", layer: "client" },
 ];
 

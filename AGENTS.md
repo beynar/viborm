@@ -276,7 +276,13 @@ from the modules that define them, never from an index. Measure with
 `node scripts/extension-bytes.mjs` (the `pg-one-*` fixtures of
 `scripts/bundle-fixtures/`, one part each, and one fixture per official
 extension); `docs/content/docs/extensions/create.mdx` carries the figures of
-the release.
+the release. `src/guards/` (`viborm/guards`: `guards` and `slowQueries`) is an
+official extension kept on the same public-only contract and covered at 100%
+under the extensions lane. `src/postgres/stream/` (`viborm/postgres/stream`:
+`stream` and `streamBatches`) stays out of `PendingOperation.prototype` so
+non-streaming apps pay zero bytes for cursors; it reads the operation's driver
+and post-patch admitted arguments through `TransactionOperationOwner`
+(`src/query-engine/transaction-operation.ts`).
 
 **What an application that applies no extension carries:** the client asks
 the chain, and a part's state on the chain carries the code that runs it

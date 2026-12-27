@@ -212,8 +212,9 @@ eligible for `loose()`.) The unnamed statement leaves nothing on the server, so
 transaction-mode poolers accept it. [`viborm/pg`](/docs/drivers/postgresql/pg)
 (node-postgres) sends the same unnamed statement in one round trip.
 
-Where the endpoint keeps prepared statements, opt in with `namedStatements`,
-also beside a supplied `client` that keeps postgres.js's default
+Where the endpoint keeps prepared statements (see
+[when to turn it on](/docs/client/opt-ins#when-to-turn-it-on)), opt in with
+`namedStatements`, also beside a supplied `client` that keeps postgres.js's default
 `prepare: true` (postgres.js prepares only when both agree):
 
 ```typescript

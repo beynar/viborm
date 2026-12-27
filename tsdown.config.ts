@@ -46,6 +46,7 @@ const runtime = {
       "./src/adapters/databases/postgres/fulltext/pg-textsearch.ts",
     "postgres/paradedb":
       "./src/adapters/databases/postgres/fulltext/paradedb.ts",
+    "postgres/stream": "./src/postgres/stream/index.ts",
     pglite: "./src/drivers/pglite/index.ts",
     "neon-http": "./src/drivers/neon-http/index.ts",
     "bun-sql": "./src/drivers/bun-sql/index.ts",
@@ -112,6 +113,10 @@ const runtime = {
     // library's own `ClientInitializationError` (a marker that is not a
     // nullable DateTime), so it shares the root's chunks: one class.
     "soft-delete": "./src/soft-delete/index.ts",
+
+    // Guards & slow-query reporting (viborm/guards): two separate builders,
+    // each importing only its own extension primitives.
+    guards: "./src/guards/index.ts",
 
     // Permissions (viborm/permissions): an extension built from public capabilities only.
     // It raises the library's own errors, so it shares the root's chunks

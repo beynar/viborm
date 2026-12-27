@@ -79,6 +79,11 @@
       "import": "./dist/postgres/paradedb.mjs",
       "default": "./dist/postgres/paradedb.mjs"
     },
+    "./postgres/stream": {
+      "types": "./dist/postgres/stream.d.mts",
+      "import": "./dist/postgres/stream.mjs",
+      "default": "./dist/postgres/stream.mjs"
+    },
     "./pglite": {
       "types": "./dist/pglite.d.mts",
       "import": "./dist/pglite.mjs",
@@ -264,6 +269,11 @@
       "import": "./dist/soft-delete.mjs",
       "default": "./dist/soft-delete.mjs"
     },
+    "./guards": {
+      "types": "./dist/guards.d.mts",
+      "import": "./dist/guards.mjs",
+      "default": "./dist/guards.mjs"
+    },
     "./permissions": {
       "types": "./dist/permissions.d.mts",
       "import": "./dist/permissions.mjs",
@@ -311,6 +321,7 @@
   },
   "files": [
     "THIRD_PARTY_NOTICES.md",
+    "skills/viborm/**/*.md",
     "dist/**/*.d.mts",
     "dist/**/*.mjs",
     "dist/**/*.mjs.map",
@@ -372,7 +383,8 @@
     "test:coverage:migrations": "node --max-old-space-size=768 scripts/run-coverage.mjs migrations",
     "test:coverage:better-auth": "node --max-old-space-size=768 scripts/run-coverage.mjs better-auth",
     "test:coverage:program": "node --max-old-space-size=768 scripts/run-coverage.mjs program",
-    "test:coverage:policy": "node scripts/run-node-safe.mjs 512 60000 scripts/coverage-policy.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/bounded-process.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/test-run-lock.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/raptor3-refusal-census.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/release-studio.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/oracle-confidence.test.mjs",
+    "test:coverage:policy": "node scripts/run-node-safe.mjs 512 60000 scripts/coverage-policy.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/bounded-process.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/test-run-lock.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/raptor3-refusal-census.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/release-studio.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/oracle-confidence.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/skill-check.test.mjs",
+    "skill:check": "node scripts/skill-check.mjs",
     "test:package": "pnpm package:build && VIBORM_PACKAGE_PART=runtime node scripts/run-vitest-safe.mjs run --config vitest.workspace.ts --project=package && VIBORM_PACKAGE_PART=types node scripts/run-vitest-safe.mjs run --config vitest.workspace.ts --project=package",
     "test:providers": "node scripts/run-vitest-safe.mjs run --config vitest.workspace.ts --project=provider-pg --project=provider-postgres --project=provider-mysql2 --project=provider-transaction-options --project=provider-pgbouncer --project=provider-neon-http --project=provider-planetscale --project=provider-neki",
     "test:layer:validation": "node scripts/run-layer-core.mjs validation",
@@ -649,6 +661,27 @@
       "gzip": true,
       "limit": "182.6 kB",
       "message": "The pg application with defaultOmit() hiding one user field: its difference from the pg application row is what omitting fields by default costs. Measured 186,186 B on 2026-11-14 (extension rewrite step 0, the line it starts from); limit is the measured size rounded up to 0.1 kB. The extension vocabulary rewrite (2026-11-14: one extension value of parts, each bringing only its own code): measures 173.37 kB; 186.2 kB → 173.4 kB. Re-measured on the built package at the end of the extension rewrite (2026-11-14, its package gates; the official extensions now import each value from the module that defines it): measures 172.63 kB; 173.4 kB → 172.7 kB. Named statements, positional pg reads and the PostgreSQL read SQL (2026-11-16): the opt-in `namedStatements` of viborm/pg and viborm/postgres (the name registry, its bound, a stale name sent again unnamed), pg collection reads as positional rows (`rowMode: \"array\"`), and to-one relations joined laterally measure 173.95 kB; 172.7 kB → 174.3 kB under the same OD-17 rule. Client CPU per call (2026-11-16): the read path made cheaper per call (one proxy target, a read decoded by the view that prepared it, one fragment per SELECT, columns noted as they are lowered, template strings read apart, a quoted identifier kept) measures 174.62 kB; 174.3 kB → 175 kB under the same OD-17 rule. Relation levels of a read (2026-11-16): a relation read at its default projection prepared once per model, a partial object that skips its absent optional members, and a document reader that walks a document's own keys measure 175.35 kB; 175 kB → 175.7 kB under the same OD-17 rule. Carried documents as arrays (2026-11-17): a document carried inside a row (a relation row, a count or aggregate carrier, a link row, evidence) lowered as the JSON array of its members and read by position on PostgreSQL, MySQL and SQLite, beside the keyed reader SurrealDB and Snowflake keep, measures 175.95 kB; 175.7 kB → 176.3 kB under the same OD-17 rule. Per-call named statements (2026-11-17): a call's `named` taken out of its arguments and carried to its statements, the explicit mode and its warning measure 176.31 kB; 176.3 kB → 176.7 kB under the same OD-17 rule. groupBy by a time step (2026-11-17, #179, approved by the owner): the admission of { column: step } and timeZone, the grouped read's period window and the PostgreSQL period vocabulary measure 177.66 kB (+1,350 B over main 176.31 kB); 176.7 kB → 178 kB under OD-17. Relation aggregates (2026-11-17, approved in principle by the owner): `_aggregate` in a select or an include and an orderBy by `_sum`/`_avg`/`_min`/`_max` of a to-many relation measure 178.78 kB (+870 B over main 177.91 kB); 178 kB → 179.1 kB under OD-17. Schema views (2026-11-18, cost accepted by the owner): `s.view` on the schema builder and a view read as a read-only model (its JSON columns decoded by the read's decoder, the refusal of a write and of a unique read without a key, a foreign key's identifier format inherited from its source) measure 180.12 kB (+1,340 B over main 178.78 kB); 179.1 kB → 180.5 kB under OD-17. Inherited view relations (2026-11-20, cost accepted by the owner): a view's relations inherited from its source (the resolver's inheritance, the refusal of a relation it does not inherit with the column it lacks, `_count: true` counted from its slots) measure 180.67 kB (+544 B from 180.13 kB); 180.5 kB → 181 kB under OD-17. Aggregated views (2026-11-20, cost accepted by the owner on 2026-11-19, re-measured on the inherited relations): a view over a `groupBy` (its derived columns and key in `s.view`, which every import of `s` carries, the flat body and its casts in the migration drivers, SurrealDB's grouped tables) measures 181.76 kB (+783 B from 180.97 kB); 181 kB → 182.1 kB under OD-17.Review fixes of #201 (the settled _count column, stored counts under include) (2026-11-21, cost accepted by the owner on 2026-11-21): 181.12 kB; 181 kB → 181.5 kB under OD-17. Raised 182.1 kB → 182.6 kB by views kept by triggers (refresh: \"auto\"), measured 182.22 kB (2026-11-25, with the owner's accord; OD-17)."
+    },
+    {
+      "name": "pg application + guards",
+      "path": "node_modules/.cache/viborm-size/pg-guards.mjs",
+      "gzip": true,
+      "limit": "182.2 kB",
+      "message": "The pg application with viborm/guards (`guards()` alone, no `slowQueries`): measured 178.14 kB gzipped (+4.07 kB over pg-representative 174.06 kB on Node 26; limit matches pg-representative headroom)."
+    },
+    {
+      "name": "pg application + slowQueries",
+      "path": "node_modules/.cache/viborm-size/pg-slow-queries.mjs",
+      "gzip": true,
+      "limit": "181 kB",
+      "message": "The pg application with viborm/guards (`slowQueries()` alone, no `guards`): measured 176.93 kB gzipped (+2.86 kB over pg-representative 174.06 kB on Node 26; limit matches pg-representative headroom)."
+    },
+    {
+      "name": "pg application + stream",
+      "path": "node_modules/.cache/viborm-size/pg-stream.mjs",
+      "gzip": true,
+      "limit": "179.5 kB",
+      "message": "The pg application with viborm/postgres/stream (`stream` + `streamBatches`): measured 175.41 kB gzipped (+1.34 kB over pg-representative 174.06 kB on Node 26; limit matches pg-representative headroom)."
     },
     {
       "name": "program runner (viborm/program/run)",
