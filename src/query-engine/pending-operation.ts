@@ -236,6 +236,8 @@ export class PendingOperation<T>
             : exec
         );
       },
+      driver: (operation) => operation.#engine.driver,
+      admittedArgs: (operation) => operation.#resolveRouted().args,
       // One preparation answers both arms: the package this operation prepares
       // to synchronously publishes the one query and the parser for its one
       // result. A verb that needs the asynchronous fold publishes no single

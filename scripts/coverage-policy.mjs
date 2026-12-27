@@ -103,6 +103,7 @@ const definitions = [
     // from its first line instead of failing the ownership audit unowned.
     roots: [
       "src/extensions/",
+      "src/guards/",
       "src/on/",
       "src/ordering/",
       "src/permissions/",
@@ -227,7 +228,7 @@ const definitions = [
       functions: 63.5,
       lines: 63.5,
     },
-    root: "src/drivers/",
+    roots: ["src/drivers/", "src/postgres/"],
     projects: ["coverage-drivers"],
     tests: driverCoverageTests,
     testGroups: DRIVER_COVERAGE_TEST_GROUPS,

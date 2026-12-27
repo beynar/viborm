@@ -52,7 +52,7 @@ s.string(PG.STRING.TSVECTOR)
 | `.id()`                           | Primary key                                         | —                  |
 | `.unique()`                       | Unique constraint                                   | —                  |
 | `.default(v)` / `.default(() => v)` | Default value                                     | Optional in create |
-| `.schema(s)`                      | Extra [Standard Schema](https://standardschema.dev/) validation | May narrow `T` |
+| `.schema(s)`                      | Extra [Standard Schema](https://standardschema.dev/) write validation | Narrowed on write; sets read type on `s.json()` |
 | `.omit("always" \| "default")`    | Exclude from row projections (`"default"` remains selectable explicitly) | Omitted from default output |
 | `.generated(expr, opts?)`         | Database-computed column (`STORED` or `VIRTUAL`); read-only in writes | Optional/excluded in create & update |
 | `.map(name)`                      | Custom column name                                  | —                  |

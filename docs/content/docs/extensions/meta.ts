@@ -12,6 +12,7 @@ export default defineMeta({
     "instrumentation",
     "omit",
     "soft-delete",
+    "guards",
     "permissions",
     "on",
     "ordering",

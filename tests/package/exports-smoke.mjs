@@ -114,6 +114,7 @@ function assertWorkerSafeBuiltGraph(exportNames) {
 assertWorkerSafeBuiltGraph([
   ".",
   "./schema",
+  "./guards",
   "./d1",
   "./bigquery",
   "./clickhouse",
@@ -436,6 +437,10 @@ if (
     `Export ./soft-delete must raise the root's ClientInitializationError for a string marker, got ${softDeleteRefusal?.constructor?.name ?? "no refusal"}: ${softDeleteRefusal?.message}`
   );
 }
+requireRuntimeFunction("./guards", "guards");
+requireRuntimeFunction("./guards", "slowQueries");
+requireRuntimeFunction("./postgres/stream", "stream");
+requireRuntimeFunction("./postgres/stream", "streamBatches");
 
 const adaptersRuntimeFile = resolve(
   repositoryRoot,

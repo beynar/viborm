@@ -31,10 +31,16 @@ const DOCS_ROOT = "docs/content/docs/schema";
 const FENCE = /^```(\w+)[^\n]*\n([\s\S]*?)^```/gm;
 
 /**
- * The three fences the format refuses, by address. Two carry the function
- * default; the third is prose — `s.model({ ... })` with a literal ellipsis.
+ * The four fences the format refuses, by address. Two carry the function
+ * default, one carries a `.schema()` validator (`native-types.mdx#5`), and the
+ * fourth is prose — `s.model({ ... })` with a literal ellipsis.
  */
-const REFUSED_FENCE_IDS = ["index.mdx#1", "model.mdx#0", "model.mdx#10"];
+const REFUSED_FENCE_IDS = [
+  "index.mdx#1",
+  "model.mdx#0",
+  "model.mdx#10",
+  "native-types.mdx#5",
+];
 
 /**
  * Every fence in the schema docs that SPELLS a model, addressed as
@@ -107,9 +113,9 @@ describe("docs acceptance corpus", () => {
       [...accepted, ...REFUSED_FENCE_IDS].sort()
     );
     // The counts, recorded rather than left to the reader.
-    expect(declared).toHaveLength(44);
+    expect(declared).toHaveLength(45);
     expect(accepted).toHaveLength(41);
-    expect(REFUSED_FENCE_IDS).toHaveLength(3);
+    expect(REFUSED_FENCE_IDS).toHaveLength(4);
   });
 
   it("records how the whole fence population divides", () => {
@@ -118,7 +124,7 @@ describe("docs acceptance corpus", () => {
       byLanguage[fence.language] = (byLanguage[fence.language] ?? 0) + 1;
     }
     expect(byLanguage).toEqual({
-      ts: 189,
+      ts: 193,
       sql: 7,
       json: 6,
       text: 3,
@@ -235,6 +241,17 @@ describe("refusal witnesses for the excluded fences", () => {
     // and therefore no witness beyond the partition above, which records it as
     // refused rather than silently missing.
     expect(REFUSED_FENCE_IDS).toContain("index.mdx#1");
+  });
+
+  it("native-types.mdx#5 — a custom native type and `.schema()` validator have no document spelling", () => {
+    const place = s.model({
+      id: s.string().id(),
+      path: s.string({ db: "pg", type: "ltree" }),
+      size: s
+        .json()
+        .schema(z.object({ width: z.number(), height: z.number() })),
+    });
+    expect(() => serializeSchema({ place })).toThrow(ValidationError);
   });
 
   // `scalars/json.mdx` #1, #3 and #4 attach a validator to a SCALAR. They

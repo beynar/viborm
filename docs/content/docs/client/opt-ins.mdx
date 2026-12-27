@@ -1,6 +1,6 @@
 ---
 title: Performance opt-ins
-description: Facts about your data that make some reads much faster, what each changes in the SQL, and when not to state them
+description: Facts about your data and your deployment that make some calls faster, what each changes, and when not to state them
 icon: gauge
 ---
 
@@ -16,10 +16,15 @@ exactly the one VibORM sends without it, byte for byte. Stated where it is
 false, the read is still correct (the rows are the same either way) but it can
 be slower, so each section below gives the cost of stating it wrongly.
 
+[`namedStatements`](#namedstatements-plan-a-statement-once-per-connection) is
+the one opt-in about your deployment instead: it depends on what sits between
+your client and PostgreSQL.
+
 | Option | Where it goes | What you state | What changes | Databases |
 | --- | --- | --- | --- | --- |
 | [`recurse: { fewRows: true }`](#fewrows-each-walk-reaches-few-rows) | a `recurse` in `select` / `include` | each listed row's walk reaches few rows of its table | the rows a walk reaches are read by their key instead of joining the table | PostgreSQL drivers; ignored elsewhere |
 | [`recurse: { selective: true }`](#selective-a-walk-to-few-rows-computed-once) | a `recurse` in `where`, a permission rule | few rows match the walk's `some`, and few rows reach them | where the walk is read inside rules a statement repeats, it is computed once | PostgreSQL drivers and D1 |
+| [`namedStatements`](#namedstatements-plan-a-statement-once-per-connection) | the client's options; `named` on a call | your connections keep prepared statements | a repeated statement is parsed once per connection; its SQL stays the same | `viborm/pg` and `viborm/postgres` |
 
 The SQL below is what VibORM sends to PostgreSQL (captured with the
 [`statement` hook](#check-your-own-reads), bound values as `$1`); `…` marks
@@ -280,9 +285,101 @@ drivers and D1. SQLite (in process) and MySQL accept it; their statements do
 not change. It goes in a `where` (and in permission rules); a
 `select`/`include` refuses it.
 
+## `namedStatements`: plan a statement once per connection
+
+### The problem
+
+By default PostgreSQL parses and plans every statement each time it is sent,
+even one it has just run. For a short query, that is a large part of its time.
+
+A **named** (prepared) statement is parsed once per connection, then only
+bound to its values. This opt-in states a fact about your deployment, not your
+data: the connections your client uses keep what was prepared on them.
+
+### What you write
+
+```ts
+import { createClient } from "viborm/pg"; // or viborm/postgres
+import { schema } from "./schema";
+
+const db = createClient({
+  databaseUrl: process.env.DATABASE_URL,
+  schema,
+  namedStatements: true, // or { max: 50 }, or "explicit"
+});
+```
+
+The SQL and its values are the same with and without the option. Only the
+way the driver sends them changes.
+
+### Which statements are named
+
+VibORM names a statement the **second time** the client sends the same text. A
+shape sent once, such as an unusual `createMany`, never takes a place. The name
+is a hash of the text, so two clients that share a pool share the names.
+Values are bound, never part of the text: `findUnique` for ten thousand users
+is one statement.
+
+The first `max` texts to repeat (100 by default) take the places for the
+client's life. Later ones are sent unnamed, exactly as without the option.
+
+A call's `named` option overrides that choice:
+
+| | `namedStatements: true` | `"explicit"` | left out or `false` |
+| --- | --- | --- | --- |
+| call without `named` | named at its second sending | never named | never named |
+| `named: true` | named at its first sending | named at its first sending | does nothing |
+| `named: false` | never named | never named | does nothing |
+
+```ts
+// A heavy read that repeats: named from its first sending, within `max`.
+await db.folder.findMany({ include: { children: true }, named: true });
+
+// A prefix search: PostgreSQL plans it better with its value in hand.
+await db.folder.findMany({ where: { name: { startsWith: "in" } }, named: false });
+```
+
+### When to turn it on
+
+| Connections | What to set |
+| --- | --- |
+| Direct to PostgreSQL, from a long-lived pool | `namedStatements: true` |
+| PgBouncer in session mode | `namedStatements: true` |
+| PgBouncer 1.21 or later in transaction mode | `namedStatements: true`, once PgBouncer's `max_prepared_statements` is at least `max` |
+| Hyperdrive, a new client per request | `namedStatements: "explicit"`, and `named: true` on the heavy reads that repeat: such a client rarely sends a text twice, so the automatic mode names almost nothing |
+| Another transaction-mode pooler, or one you do not know | leave it out |
+
+On a local PostgreSQL 18, a `findUnique` takes about 20 % less time on
+`viborm/pg` and about 40 % less on `viborm/postgres`, which also saves a round
+trip. A read of 1,000 rows gains less: planning is a smaller part of it.
+
+### Why it is off by default
+
+- **Poolers.** In transaction mode, a pooler can hand the next transaction to
+  a server connection that never saw the name. Unless the pooler keeps prepared
+  statements, the statement fails there. VibORM sends it again unnamed, but a
+  failure inside a transaction aborts that transaction.
+- **Server memory.** Each connection keeps its named statements until it
+  closes: 11 kB for a `findUnique`, 42 kB for a `findMany` with a relation, and
+  megabytes for a read of hundreds of relations. `max` bounds how many, so with
+  ordinary queries 100 is at most about 4 MB per connection. Multiply by your
+  pool's size and by your number of processes.
+- **Generic plans.** After five executions PostgreSQL may keep one plan for
+  every value. That is slower where the best plan depends on the value: a
+  `startsWith` measured 26 % slower. Pass `named: false` to those calls.
+
+### Databases
+
+`viborm/pg` and `viborm/postgres` have the option; the other drivers refuse it.
+Every client accepts a call's `named` and, elsewhere, ignores it. See
+[pg named statements](/docs/drivers/postgresql/pg#named-statements) for
+failures, migrations and Hyperdrive, and
+[postgres.js prepared statements](/docs/drivers/postgresql/postgres#prepared-statements)
+for its round trips.
+
 ## Check your own reads
 
-Both options promise the same rows, so the only question is speed on your
+These options promise the same rows, so the only question is speed on your
 data. Capture the statement a read sends with a `unit` part:
 
 ```ts
@@ -327,3 +424,25 @@ What to look for:
   column `some` reads.
 
 If neither appears, the option would not help that read: leave it out.
+
+For `namedStatements`, compare your own latency with and without the option,
+then look at what a connection holds, from that same connection (here a pool
+of one):
+
+```ts
+import { Pool } from "pg";
+import { createClient } from "viborm/pg";
+import { schema } from "./schema";
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
+const named = createClient({ pool, schema, namedStatements: true });
+// ... the calls your application repeats, on `named`, then:
+const { rows } = await pool.query(
+  "SELECT name, generic_plans, custom_plans, statement FROM pg_prepared_statements"
+);
+console.table(rows);
+```
+
+Each row is one named statement. A count close to `max` means later statements
+are sent unnamed: raise `max`, or choose the calls with `"explicit"`. A
+statement that got slower as `generic_plans` grew needs `named: false`.

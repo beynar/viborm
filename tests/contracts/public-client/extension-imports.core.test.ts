@@ -50,6 +50,7 @@ const PACKAGES = new Set([
 const ON_CONTRACT = [
   "cache",
   "client/default-omit-extension.ts",
+  "guards",
   "instrumentation",
   "on",
   "ordering",
@@ -129,11 +130,11 @@ describe("extension imports", () => {
  * or an extension's own vocabulary (`engine-rewrite-plan.md`, "terminé").
  */
 const EXTENSION_WORD =
-  /official|permission|\bcach|\bactor|tenant|ordering's|ordering extension|respac|rekey|soft.?delet|instrumentation|viborm[./]|\bhook/i;
+  /official|permission|\bcach|\bactor|tenant|ordering's|ordering extension|respac|rekey|soft.?delet|instrumentation|slowQueries|viborm[./]|\bhook/i;
 
 /** A module of one of the extensions, by its path. */
 const EXTENSION_MODULE =
-  /(^|\/)(on|ordering|permissions|soft-delete|cache|instrumentation)(\/|$)/;
+  /(^|\/)(on|ordering|permissions|soft-delete|guards|cache|instrumentation)(\/|$)/;
 
 function engineLinesNaming(folder: string): string[] {
   const found: string[] = [];

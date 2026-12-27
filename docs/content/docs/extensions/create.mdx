@@ -165,6 +165,9 @@ const db = client.$extends(
 );
 ```
 
+To refuse an unbounded read instead of clamping it, nested ones included, use
+the official [`guards()`](/docs/extensions/guards).
+
 | On `c` | Meaning |
 |---|---|
 | `c.kind` | `"model"` or `"raw"` |

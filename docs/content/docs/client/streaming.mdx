@@ -1,0 +1,143 @@
+---
+title: Streaming
+description: Read a large findMany through a PostgreSQL cursor, a batch of rows at a time
+icon: waves
+---
+
+`findMany` holds its whole result in memory. For an export or a backfill, read
+the same query through a PostgreSQL cursor instead:
+
+```ts
+import { stream } from "viborm/postgres/stream";
+
+for await (const user of stream(
+  client.user.findMany({
+    where: { active: true },
+    include: { posts: true },
+    orderBy: { id: "asc" },
+  })
+)) {
+  await writeLine(user); // typed as findMany's own row
+}
+```
+
+Pass the `findMany()` call itself, **not awaited**. Its rows are the ones
+`await` would give, in the same order, with your extensions applied: rules, soft
+delete, computed fields and observers.
+
+## Batches
+
+`streamBatches` gives the rows as they arrive, in arrays:
+
+```ts
+import { streamBatches } from "viborm/postgres/stream";
+
+for await (const users of streamBatches(client.user.findMany(), {
+  batch: 1000,
+})) {
+  await search.index(users);
+}
+```
+
+| Option | Default | |
+| --- | --- | --- |
+| `batch` | `500` | Rows per round trip. The next batch is read only once you ask for it. |
+| `signal` | none | An `AbortSignal`. Aborting ends the stream with the signal's reason. |
+
+## What a stream holds
+
+A stream is **one transaction on one connection**, from the first row you ask
+for until the loop ends.
+
+- **One snapshot.** Every row is as it was when the stream began. Writes
+  committed during the loop are not seen.
+- **One connection.** It is given back when the rows run out, and as soon as you
+  `break`, `return`, throw or abort. Aborting while waiting on an exhausted
+  pool rejects immediately without sending `DECLARE`; aborting mid-fetch waits
+  for the active batch to settle. If you call `next()` yourself, call `return()`
+  when you stop early.
+- **A long transaction.** While it is open, PostgreSQL cannot vacuum rows deleted
+  since it began, and `idle_in_transaction_session_timeout` counts the time your
+  loop spends between batches. Keep slow work out of the loop.
+
+Other queries on `client` inside the loop use other connections. With a pool of
+one, or on PGlite, they would wait for the stream, which waits for them: use the
+transaction below.
+
+### Inside a transaction
+
+Stream from `tx` to share the caller's transaction, and query beside it:
+
+```ts
+await client.$transaction(async (tx) => {
+  for await (const order of stream(tx.order.findMany())) {
+    await tx.invoice.create({ data: { orderId: order.id } });
+  }
+});
+```
+
+Several streams may be open at once. Finish them inside the callback: the
+transaction's end closes them. Avoid aborting or closing an outer-transaction
+stream while a nested `tx.$transaction` savepoint is active (the outer
+transaction still frees the cursor when it ends).
+
+### PgBouncer
+
+In transaction mode a stream works, but keeps one *server* connection for its
+whole life, so a few long streams can use up a small pool. Stream through a
+direct or session-mode connection when you can. Statement mode refuses
+transactions, and so streams.
+
+## Relations
+
+An `include` is part of the same statement, so there is no query per row. Each
+row carries its related rows whole: `batch` counts parents, not children. For
+parents with very many children, use a smaller `batch`, or stream the children.
+
+An `orderBy` no index serves is sorted in full before the first row.
+
+## What is refused
+
+A stream that cannot work is refused by the call, before anything is sent, with a
+`FeatureNotSupportedError`:
+
+- any operation other than `findMany`
+- a negative `take`: reverse the `orderBy` instead
+- an approximate vector search that needs its own index settings
+- a client whose extensions wrap the whole result with `around()`, which includes
+  [`cache()`](/docs/extensions/cache): stream from the client without it
+- a driver without PostgreSQL transactions
+
+Extension `call()` moments still run during admission before any connection is
+taken, so a client with [`guards({ requireTake: true })`](/docs/extensions/guards)
+refuses an unbounded `findMany()` with a `QueryError`: stream from the unguarded
+client instead.
+
+An operation runs once. Awaiting one you streamed, or streaming it twice, is a
+`PendingOperationError`.
+
+## Without a cursor
+
+Over HTTP (D1, Neon HTTP) and on other databases, page by key. Each page is one
+short query, which starts after the last key of the page before:
+
+```ts
+async function* everyUser(size = 500) {
+  let after: string | undefined;
+  for (;;) {
+    const users = await client.user.findMany({
+      where: after === undefined ? {} : { id: { gt: after } },
+      orderBy: { id: "asc" },
+      take: size,
+    });
+    yield* users;
+    const last = users.at(-1);
+    if (last === undefined || users.length < size) return;
+    after = last.id;
+  }
+}
+```
+
+Pages are separate snapshots: a row written during the loop may or may not
+appear. Nothing is held between pages, so this also suits work that must resume
+later: save the last key. See [Pagination](/docs/client/pagination).
