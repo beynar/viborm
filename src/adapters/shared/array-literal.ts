@@ -1,4 +1,5 @@
 import { bytesToHex } from "@validation/primitives/binary-shapes";
+import { isUint8Array } from "@validation/value-guards";
 
 const ARRAY_LITERAL_ESCAPES = /(["\\])/g;
 
@@ -12,8 +13,9 @@ const ARRAY_LITERAL_ESCAPES = /(["\\])/g;
  */
 export function arrayLiteralText(values: readonly unknown[]): string {
   const members = values.map((value) => {
-    const text =
-      value instanceof Uint8Array ? `\\x${bytesToHex(value)}` : String(value);
+    const text = isUint8Array(value)
+      ? `\\x${bytesToHex(value)}`
+      : String(value);
     return `"${text.replace(ARRAY_LITERAL_ESCAPES, "\\$1")}"`;
   });
   return `{${members.join()}}`;

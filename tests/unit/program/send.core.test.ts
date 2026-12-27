@@ -223,6 +223,52 @@ describe("a lent connection", () => {
     await expect(lost.send([read, write])).rejects.toThrow("UPDATE t failed");
     expect(lost.log.at(-1)).toBe("release true");
   });
+
+  test("destroys a lent connection and keeps the original error when ROLLBACK throws synchronously", async () => {
+    const seen: string[] = [];
+    const pgLent = {
+      getTypeParser: () => String,
+      on: () => undefined,
+      off: () => undefined,
+      release: (destroy?: boolean) => seen.push(`pg release ${destroy}`),
+      query(q: string | { text: string }) {
+        const text = typeof q === "string" ? q : q.text;
+        seen.push(`pg ${text}`);
+        if (text === "ROLLBACK") throw new Error("sync rollback");
+        if (text === "UPDATE t") return Promise.reject(new Error("write boom"));
+        return Promise.resolve({ rows: [], rowCount: 0 });
+      },
+    };
+    const mysqlLent = {
+      release: () => seen.push("mysql release false"),
+      destroy: () => seen.push("mysql release true"),
+      query(q: string | { sql: string }) {
+        const text = typeof q === "string" ? q : q.sql;
+        seen.push(`mysql ${text}`);
+        if (text === "ROLLBACK") throw new Error("sync rollback");
+        if (text === "UPDATE t") return Promise.reject(new Error("write boom"));
+        return Promise.resolve([[{ ok: 1 }]] as [unknown]);
+      },
+    };
+    await expect(
+      pgSend({ connect: async () => pgLent })([read, write])
+    ).rejects.toThrow("write boom");
+    await expect(
+      mysqlSend({ getConnection: async () => mysqlLent })([read, write])
+    ).rejects.toThrow("write boom");
+    expect(seen).toEqual([
+      "pg BEGIN",
+      "pg SELECT 1",
+      "pg UPDATE t",
+      "pg ROLLBACK",
+      "pg release true",
+      "mysql BEGIN",
+      "mysql SELECT 1",
+      "mysql UPDATE t",
+      "mysql ROLLBACK",
+      "mysql release true",
+    ]);
+  });
 });
 
 describe("a client that is its own connection", () => {
@@ -396,6 +442,76 @@ describe("a client that is its own connection", () => {
     await expect(mysqlPool(bad)).rejects.toThrow("bad batch");
     expect(connects).toBe(before);
     expect(releases).toBe(connects);
+
+    // Array subclasses with custom iterator/map/slice cannot duplicate writes or break pool cleanup.
+    class HostileBatch extends Array<SendQuery> {
+      override *[Symbol.iterator](): ArrayIterator<SendQuery> {
+        yield this[0]!;
+        yield this[0]!;
+        return undefined;
+      }
+      override map<U>(
+        fn: (value: SendQuery, index: number, array: SendQuery[]) => U
+      ): U[] {
+        return [fn(this[0]!, 0, this), fn(this[0]!, 0, this)];
+      }
+      override slice(): SendQuery[] {
+        return new Proxy([], {
+          get(_target, prop) {
+            if (prop === "length") throw new Error("proxy length");
+            return undefined;
+          },
+        });
+      }
+    }
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE once (id INTEGER PRIMARY KEY)");
+    const hostileSqlite = new HostileBatch({
+      sql: "INSERT INTO once (id) VALUES (?)",
+      params: [1],
+    });
+    await sqliteSend(db)(hostileSqlite);
+    expect(db.prepare("SELECT id FROM once").all()).toEqual([{ id: 1 }]);
+    db.close();
+
+    seen.length = 0;
+    const hostile = new HostileBatch(read);
+    await pgPool(hostile);
+    await mysqlPool(hostile);
+    await pglite(hostile);
+    expect(seen).toEqual(["SELECT 1", "SELECT 1", "SELECT 1"]);
+    expect(releases).toBe(connects);
+
+    // Direct PG and MySQL start single-statement dispatch synchronously, before post-call mutation.
+    const pgBound: unknown[] = [];
+    const pgDirect = pgSend({
+      getTypeParser: () => String,
+      query: async (q) => {
+        if (typeof q !== "string") pgBound.push([q.text, q.values]);
+        return { rows: [], rowCount: 0 };
+      },
+    });
+    const pgQueryObj = { sql: "SELECT $1", params: ["before"] };
+    const pgPending = pgDirect([pgQueryObj]);
+    pgQueryObj.sql = "SELECT $2";
+    pgQueryObj.params[0] = "after";
+    await pgPending;
+    expect(pgBound).toEqual([["SELECT $1", ["before"]]]);
+
+    const mysqlBound: unknown[] = [];
+    const mysqlDirect = mysqlSend({
+      query: async (q) => {
+        if (typeof q !== "string") mysqlBound.push([q.sql, q.values]);
+        return [[{ ok: 1 }]] as [unknown];
+      },
+    });
+    const bytes = Uint8Array.of(1);
+    const mysqlQueryObj = { sql: "UPDATE t SET b = ?", params: [bytes] };
+    const mysqlPending = mysqlDirect([mysqlQueryObj]);
+    mysqlQueryObj.sql = "DELETE FROM t";
+    bytes[0] = 99;
+    await mysqlPending;
+    expect(mysqlBound).toEqual([["UPDATE t SET b = ?", [Buffer.from([1])]]]);
   });
 });
 

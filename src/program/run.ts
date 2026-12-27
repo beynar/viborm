@@ -139,14 +139,20 @@ export async function run<TPlan extends Plan>(
   return read(await sendBatch(send, batch, plan.guards)) as PlanResult<TPlan>;
 }
 
-/** Maps own indices `0..list.length - 1`: ignores custom iterators, holes, prototypes and shrinking getters. */
-const mapOwn = <T>(
-  list: readonly unknown[],
-  read: (value: unknown, index: number) => T
-): T[] =>
-  Array.from({ length: list.length }, (_, index) =>
-    read(own(list, index), index)
+/** Maps own indices `0..list.length - 1`: ignores custom iterators, holes, subclasses, prototypes and shrinking getters. */
+export function mapOwn<U>(list: readonly U[]): U[];
+export function mapOwn<T, U = unknown>(
+  list: readonly U[],
+  read: (value: U, index: number) => T
+): T[];
+export function mapOwn<T, U = unknown>(
+  list: readonly U[],
+  read: (value: U, index: number) => T = (value) => value as unknown as T
+): T[] {
+  return Array.from({ length: list.length }, (_, index) =>
+    read(own(list, index) as U, index)
   );
+}
 
 /**
  * Runs independent plans of one statement each as one batch of `send`, and
@@ -541,15 +547,22 @@ function scopesAllowed(
 ): Given {
   if (given === undefined) return { unrestricted: true, allowed: [] };
   if (!Array.isArray(given)) refuseInput("scopes", "expects an array");
-  const allowed = mapOwn(given, (scope, index) =>
-    known.includes(scope as string)
-      ? [
-          scope as string,
-          ...((own(implies, scope as string) as string[] | undefined) ?? []),
-        ]
-      : refuseInput(`scopes[${index}]`, "is not a scope of this program")
-  );
-  return { unrestricted: false, allowed: [...new Set(allowed.flat())] };
+  return {
+    unrestricted: false,
+    allowed: [
+      ...new Set(
+        mapOwn(given, (scope, index) =>
+          known.includes(scope as string)
+            ? [
+                scope as string,
+                ...((own(implies, scope as string) as string[] | undefined) ??
+                  []),
+              ]
+            : refuseInput(`scopes[${index}]`, "is not a scope of this program")
+        ).flat()
+      ),
+    ],
+  };
 }
 
 /** What `slot` holds of what a call `gives`, or of its default. */
@@ -709,8 +722,11 @@ function write(
     // at most, binds equal values once.
     const position =
       (byNumber && params.indexOf(param) + 1) || params.push(param);
-    if (dialect === "postgresql") return `$${position}`;
-    return byNumber ? `?${position}` : "?";
+    return dialect === "postgresql"
+      ? `$${position}`
+      : byNumber
+        ? `?${position}`
+        : "?";
   };
   const [yes, no] = literalsOf(dialect);
   const written = (part: Fragment): string => {

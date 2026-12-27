@@ -15,6 +15,8 @@ import {
   pgliteTextTemporals,
   pgTextTemporals,
 } from "@adapters/shared/wire-text";
+import { isUint8Array } from "@validation/value-guards";
+import { mapOwn } from "./run";
 import type { Send, SendQuery, SendResult } from "./types";
 
 type Rows = readonly Record<string, unknown>[];
@@ -30,16 +32,16 @@ export async function inOrder(
 }
 
 /**
- * Runs `batch` over a connection `open` provides; `close` gives it back, and
- * `unusable` says a transaction may still be open on it.
+ * Runs `batch` over a direct connection or a lender; `close` gives a lent
+ * connection back, and `unusable` says a transaction may still be open on it.
  */
 function over<C extends { query(verb: string): Promise<unknown> }>(
-  open: () => Promise<[C, ((unusable: boolean) => void)?]>,
+  source: C | (() => Promise<[C, (unusable: boolean) => void]>),
   query: (connection: C) => (query: SendQuery) => Promise<SendResult>
 ): Send {
   return async (batch) => {
-    const queries = batch.slice();
-    const [connection, close] = await open();
+    const queries = mapOwn(batch);
+    const [connection, close] = "query" in source ? [source] : await source();
     let unusable = false;
     const several = queries.length > 1;
     try {
@@ -51,9 +53,11 @@ function over<C extends { query(verb: string): Promise<unknown> }>(
       // The first failure is the caller's; one of the rollback's only condemns
       // the connection.
       if (several)
-        await connection.query("ROLLBACK").catch(() => {
+        try {
+          await connection.query("ROLLBACK");
+        } catch {
           unusable = true;
-        });
+        }
       throw error;
     } finally {
       close?.(unusable);
@@ -77,7 +81,7 @@ export interface D1Client {
 /** Over a D1 binding, or a session of one; several statements are one `batch`. */
 export function d1Send(db: D1Client): Send {
   return async (batch) => {
-    const statements = batch.map(({ sql, params }) =>
+    const statements = mapOwn(batch, ({ sql, params }) =>
       db.prepare(sql).bind(...params)
     );
     return (
@@ -122,44 +126,44 @@ export interface PGliteClient extends PGliteConnection {
   transaction<T>(body: (tx: PGliteConnection) => Promise<T>): Promise<T>;
 }
 
+/** Listener for a lent `pg` connection that drops; the query itself rejects. */
+const heard = () => {
+  /* handled by the query rejection */
+};
+
 /** Over a `pg` pool or connected client, or a PGlite database. */
 export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
   if ("transaction" in client) {
     const query =
       (connection: PGliteConnection) =>
-      async ({ sql, params }: SendQuery): Promise<SendResult> => {
-        const { rows, affectedRows: rowCount } = await connection.query(
-          sql,
-          [...params],
-          { parsers: pgliteTextTemporals }
-        );
-        return { rows: rows as Rows, rowCount };
-      };
+      ({ sql, params }: SendQuery): Promise<SendResult> =>
+        connection
+          .query(sql, [...params], { parsers: pgliteTextTemporals })
+          .then(({ rows, affectedRows: rowCount }) => ({
+            rows: rows as Rows,
+            rowCount,
+          }));
     return async (batch) => {
-      const queries = batch.slice();
+      const queries = mapOwn(batch);
       const run = (connection: PGliteConnection) =>
         inOrder(queries, query(connection));
       return queries.length === 1 ? run(client) : client.transaction(run);
     };
   }
   return over(
-    async () => {
-      if ("getTypeParser" in client) return [client];
-      const connection = await client.connect();
-      // A lent connection that drops also emits; unheard, that ends the process.
-      // The query it was running rejects by itself.
-      const heard = () => {
-        /* handled by the query rejection */
-      };
-      connection.on("error", heard);
-      return [
-        connection,
-        (unusable) => {
-          connection.off("error", heard);
-          connection.release(unusable);
+    "getTypeParser" in client
+      ? client
+      : async () => {
+          const connection = await client.connect();
+          connection.on("error", heard);
+          return [
+            connection,
+            (unusable) => {
+              connection.off("error", heard);
+              connection.release(unusable);
+            },
+          ];
         },
-      ];
-    },
     (connection) => {
       const types = pgTextTemporals(connection);
       return ({ sql, params }) =>
@@ -191,7 +195,7 @@ export function neonHttpSend(sql: NeonClient, types: PgTypes): Send {
     types: pgTextTemporals(types),
   };
   return async (batch) => {
-    const queries = batch.map(({ sql: text, params }) =>
+    const queries = mapOwn(batch, ({ sql: text, params }) =>
       sql.query(text, [...params], options)
     );
     return queries.length === 1
@@ -224,7 +228,7 @@ export function sqliteSend(db: SQLiteClient): Send {
   // It takes the write lock at once: a transaction that read first is refused
   // it, without waiting, where another connection has written since.
   return async (batch) => {
-    const queries = batch.slice();
+    const queries = mapOwn(batch);
     const run = () => queries.map(query);
     return queries.length === 1 ? run() : db.transaction(run).immediate();
   };
@@ -251,31 +255,35 @@ export interface MySQLPool {
 /** Over a `mysql2/promise` pool or connection. */
 export function mysqlSend(client: MySQLPool | MySQLConnection): Send {
   return over(
-    async () => {
-      if (!("getConnection" in client)) return [client];
-      const connection = await client.getConnection();
-      return [
-        connection,
-        (unusable) => (unusable ? connection.destroy() : connection.release()),
-      ];
-    },
+    "getConnection" in client
+      ? async () => {
+          const connection = await client.getConnection();
+          return [
+            connection,
+            (unusable) =>
+              unusable ? connection.destroy() : connection.release(),
+          ];
+        }
+      : client,
     (connection) =>
-      async ({ sql, params }) => {
-        const [answered] = await connection.query({
-          sql,
-          // mysql2 writes a plain `Uint8Array` as an object, and needs `Buffer`
-          // itself wherever it runs.
-          values: params.map((param) =>
-            param instanceof Uint8Array ? Buffer.from(param) : param
-          ),
-          typeCast: mysqlTextCast,
-        });
-        return Array.isArray(answered)
-          ? { rows: answered }
-          : {
-              rows: [],
-              rowCount: (answered as { affectedRows: number }).affectedRows,
-            };
-      }
+      ({ sql, params }) =>
+        connection
+          .query({
+            sql,
+            // mysql2 writes a plain `Uint8Array` as an object, and needs `Buffer`
+            // itself wherever it runs.
+            values: params.map((param) =>
+              isUint8Array(param) ? Buffer.from(param) : param
+            ),
+            typeCast: mysqlTextCast,
+          })
+          .then(([answered]) =>
+            Array.isArray(answered)
+              ? { rows: answered }
+              : {
+                  rows: [],
+                  rowCount: (answered as { affectedRows: number }).affectedRows,
+                }
+          )
   );
 }
