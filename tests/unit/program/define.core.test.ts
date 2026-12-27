@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { createClient } from "@client/client";
 import { BunSQLDriver } from "@drivers/bun-sql";
 import { ClickHouseDriver } from "@drivers/clickhouse";
@@ -50,6 +51,7 @@ import {
   settleReads,
 } from "@tests/fixtures/program-read/corpus";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
+import { Decimal } from "@validation/primitives/decimal-value";
 import { v } from "@validation/primitives/v";
 import Database from "better-sqlite3";
 import { beforeAll, describe, expect, test } from "vitest";
@@ -559,6 +561,54 @@ describe("the server's values, fixed once", () => {
     await expect(counted.with(boxed as never)()).rejects.toThrow(
       ValidationError
     );
+
+    // Class-instance and foreign-realm actors are snapshotted once; mutating
+    // them afterwards does not change the fixed binding, and class instances
+    // are still refused as JSON documents.
+    class Actor {
+      name: string;
+      constructor(name: string) {
+        this.name = name;
+      }
+    }
+    const instanceActor = new Actor("ada");
+    const foreignActor = vm.runInNewContext('({ name: "ada" })') as {
+      name: string;
+    };
+    const byInstance = counted.with({
+      actor: instanceActor,
+      names: ["ada"],
+      at: new Date(row.createdAt.getTime()),
+      avatar: new Uint8Array(row.avatar!),
+    });
+    const byForeign = counted.with({
+      actor: foreignActor,
+      names: ["ada"],
+      at: new Date(row.createdAt.getTime()),
+      avatar: new Uint8Array(row.avatar!),
+    });
+    instanceActor.name = "Nobody";
+    foreignActor.name = "Nobody";
+    expect(await byInstance()).toBe(1);
+    expect(await byForeign()).toBe(1);
+
+    const byJson = define(
+      db,
+      { server: { doc: "json", price: "decimal?" } },
+      ({ db, server }) =>
+        db.author.count({
+          where: { meta: { equals: server.doc }, price: server.price },
+        })
+    );
+    expect(
+      await byJson.with({
+        doc: { level: 1, tags: ["x", 1] },
+        price: new Decimal(row.price),
+      })()
+    ).toBe(1);
+    await expect(
+      byJson.with({ doc: new Actor("ada") as never })()
+    ).rejects.toThrow(ValidationError);
   });
   test("each once, wherever it stands: one list or object given twice", async () => {
     const actor = { name: "ada" };
@@ -612,6 +662,24 @@ describe("the server's values, fixed once", () => {
     await expect(holed()).rejects.toThrow("Input 'names[1]'");
     const trailing = counted.with({ names: new Array(2) });
     await expect(trailing()).rejects.toThrow("Input 'names[0]'");
+    // Own enumerable `__proto__` cannot hijack a sparse array snapshot.
+    const hijacked: string[] = new Array(1);
+    Object.defineProperty(hijacked, "__proto__", {
+      value: ["ada"],
+      enumerable: true,
+    });
+    await expect(counted.with({ names: hijacked })()).rejects.toThrow(
+      "Input 'names[0]'"
+    );
+    // Non-enumerable numeric elements are still copied like the direct call sees them.
+    const hiddenElem: string[] = [];
+    Object.defineProperty(hiddenElem, "0", {
+      value: "ada",
+      enumerable: false,
+    });
+    expect(await counted.with({ names: hiddenElem })()).toBe(
+      await counted({}, { names: hiddenElem })
+    );
   });
   test("of a program that takes any, and no other", async () => {
     const counted = define(db, ({ db }) => db.author.count());

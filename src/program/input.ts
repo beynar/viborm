@@ -43,13 +43,42 @@ export type ServerString =
 export type InputString = ServerString | `order${"" | "?"}`;
 
 /** One value or a list of them, `default` where a call leaves it out. */
-interface ValueObject<TType, TValue> {
-  readonly type: TType;
-  readonly optional?: boolean;
-  readonly nullable?: boolean;
-  readonly list?: boolean;
-  readonly default?: TValue | readonly TValue[] | null;
-}
+type ValueObject<TType, TValue> =
+  | {
+      readonly type: TType;
+      readonly optional?: boolean;
+      readonly nullable?: boolean;
+      readonly list?: boolean;
+      readonly default?: never;
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable?: false;
+      readonly list?: false;
+      readonly default?: TValue;
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable: true;
+      readonly list?: false;
+      readonly default?: TValue | null;
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable?: false;
+      readonly list: true;
+      readonly default?: readonly TValue[];
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable: true;
+      readonly list: true;
+      readonly default?: readonly TValue[] | null;
+    };
 
 /** A value the server gives, as an object. */
 export type ServerObject =
@@ -65,14 +94,15 @@ export type ServerObject =
 /** An input as an object: an enum, or what writes programs from data. */
 export type InputObject =
   | ServerObject
-  | {
+  | ({
       readonly type: "order";
-      readonly optional?: boolean;
-      readonly default?: "asc" | "desc";
       readonly nullable?: never;
       readonly list?: never;
       readonly values?: never;
-    };
+    } & (
+      | { readonly optional?: boolean; readonly default?: never }
+      | { readonly optional?: false; readonly default?: "asc" | "desc" }
+    ));
 
 /** One declared input. */
 export type InputSpec = InputString | InputObject;
@@ -144,10 +174,10 @@ type ValueOf<TSpec> = TSpec extends unknown
       | (true extends Says<TSpec, "nullable"> ? null : never)
   : never;
 
-/** The names declared with a default. */
+/** The names definitely declared with a default. */
 type Defaulted<TShape> = {
   [K in keyof TShape]: "default" extends keyof TShape[K]
-    ? [Exclude<TShape[K]["default"], undefined>] extends [never]
+    ? undefined extends TShape[K]["default"]
       ? never
       : K
     : never;

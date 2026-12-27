@@ -61,28 +61,30 @@ import {
   type ProgramErrorMeta,
 } from "./error";
 import type {
-  BoundSlot,
+  AnyPlanEntry,
+  EntryResult,
   Fragment,
   GenKind,
   InputSlot,
   PlanAnswer,
+  PlanArguments,
   PlanBind,
   PlanBody,
   PlanChoice,
   PlanConst,
   PlanEntries,
   PlanGuard,
+  PlanResult,
   PlanResults,
   PlanStatement,
-  ProgramArguments,
   Send,
   SendQuery,
   SendResult,
+  ValidPlanEntry,
 } from "./types";
 
 type Plan = PlanBody<unknown, unknown, unknown>;
 type Given = Readonly<Record<string, unknown>>;
-type Arguments = readonly [inputs?: Given, server?: Given];
 /**
  * The admitted inputs, in the order `plan.inputs` declares them, then what the
  * server gives, in the order of `plan.bound`; after them the call's instant and what its `gen` binds made, once one is read.
@@ -114,23 +116,16 @@ const preparedPlans = new WeakMap<Plan, Prepared>();
  * value is refused before anything is sent; an error of `send` is not touched,
  * but where a guard of the plan failed.
  */
-export async function run<
-  TInput = Record<string, unknown>,
-  TResult = unknown,
-  TBound = Record<string, unknown>,
->(
+export async function run<TPlan extends Plan>(
   send: Send,
-  plan: PlanBody<TInput, TResult, TBound>,
-  ...given: ProgramArguments<NoInfer<TInput>, NoInfer<TBound>>
-): Promise<TResult> {
-  const { batch, read } = encode(plan, given as Arguments);
-  let results: readonly SendResult[];
-  try {
-    results = await send(batch);
-  } catch (error) {
-    throw attributed(error, plan.guards);
-  }
-  return read(results, 0) as TResult;
+  plan: TPlan,
+  ...given: PlanArguments<TPlan>
+): Promise<PlanResult<TPlan>> {
+  const { batch, read } = encode(plan, given[0] as Given, given[1] as Given);
+  return read(
+    await sendBatch(send, batch, plan.guards),
+    0
+  ) as PlanResult<TPlan>;
 }
 
 /**
@@ -138,19 +133,30 @@ export async function run<
  * answers each in its place. Every entry is judged before anything is sent, and
  * a refusal names the one it is of; an error of `send` is the whole batch's.
  */
-export async function runMany<const TPlans extends readonly Plan[]>(
+export function runMany<const TPlans extends readonly Plan[]>(
   send: Send,
   entries: PlanEntries<TPlans>
-): Promise<PlanResults<TPlans>> {
-  if (entries.length === 0) return [] as PlanResults<TPlans>;
-  const { dialect } = entries[0]![0];
-  const calls = (entries as readonly (readonly [Plan, ...Arguments])[]).map(
-    ofPlan(([plan, ...given]) => {
-      const call = encode(plan, given);
+): Promise<PlanResults<TPlans>>;
+export function runMany<TEntry extends AnyPlanEntry>(
+  send: Send,
+  entries: readonly (TEntry & ValidPlanEntry<TEntry>)[]
+): Promise<EntryResult<TEntry>[]>;
+export async function runMany(
+  send: Send,
+  entries: readonly AnyPlanEntry[]
+): Promise<unknown[]> {
+  if (entries.length === 0) return [];
+  const dialect = entries[0]?.[0]?.dialect;
+  // `Array.from` visits a hole, which `encode` refuses before anything is sent.
+  const calls = Array.from(
+    entries as readonly (readonly [Plan, Given?, Given?] | undefined)[],
+    ofPlan((entry) => {
+      const [plan, inputs, server] = entry ?? [];
+      const call = encode(plan!, inputs, server);
       if (
-        plan.guards?.length ||
+        plan!.guards?.length ||
         call.batch.length !== 1 ||
-        plan.dialect !== dialect
+        plan!.dialect !== dialect
       )
         throw new ProgramError(
           "UNSUPPORTED_OPERATION",
@@ -159,10 +165,31 @@ export async function runMany<const TPlans extends readonly Plan[]>(
       return call;
     })
   );
-  const results = await send(calls.flatMap(({ batch }) => batch));
-  return calls.map(
-    ofPlan(({ read }, index) => read(results, index))
-  ) as PlanResults<TPlans>;
+  const results = await sendBatch(
+    send,
+    calls.map(({ batch }) => batch[0]!)
+  );
+  return calls.map(ofPlan(({ read }, index) => read(results, index)));
+}
+
+/** Sends `batch`, refusing a truncated or shifted answer from `send`. */
+async function sendBatch(
+  send: Send,
+  batch: readonly SendQuery[],
+  guards?: readonly PlanGuard[]
+): Promise<readonly SendResult[]> {
+  let results: readonly SendResult[];
+  try {
+    results = await send(batch);
+  } catch (error) {
+    throw attributed(error, guards);
+  }
+  if (results.length !== batch.length)
+    throw new ProgramError(
+      "INVALID_RESULT",
+      `Expected ${batch.length} results, found ${results.length}.`
+    );
+  return results;
 }
 
 /** `work` for each plan of a group; its refusal then names the plan it is of. */
@@ -173,21 +200,23 @@ const ofPlan =
       return work(item, index);
     } catch (error) {
       if (error instanceof ProgramError)
-        Object.assign(error, {
-          message: `Plan ${index}: ${error.message}`,
+        throw new ProgramError(error.code, `Plan ${index}: ${error.message}`, {
+          ...error,
           step: index,
           meta: { ...error.meta, plan: index },
+          ...("cause" in error && { cause: error.cause }),
         });
       throw error;
     }
   };
 
 /** What one call of `plan` sends, and what reads the rows it is answered. */
-function encode(plan: Plan, [inputs = {}, server = {}]: Arguments) {
-  if (plan.v !== 1)
+function encode(plan: Plan, inputs: Given = {}, server: Given = {}) {
+  const version = (plan as { v?: unknown } | undefined)?.v;
+  if (version !== 1)
     throw new ProgramError(
       "UNSUPPORTED_VERSION",
-      `Plan version ${(plan as { v: unknown }).v} is not 1.`
+      `Plan version ${version} is not 1.`
     );
   let prepared = preparedPlans.get(plan);
   if (!prepared) {
@@ -196,7 +225,9 @@ function encode(plan: Plan, [inputs = {}, server = {}]: Arguments) {
   }
   const { binds, reader } = prepared;
   const values = admitted(plan, prepared, inputs, server);
-  const chosen = choose(plan.choices, values);
+  const chosen: string[] = [];
+  for (const choice of plan.choices)
+    chosen.push(decide(choice, values, chosen));
   return {
     batch: plan.statements.map((statement) =>
       write(statement, plan, binds, values, chosen)
@@ -220,19 +251,21 @@ function prepare(plan: Plan): Prepared {
       reader: prepareReader(answer.shape, {
         profile,
         fieldReader: transportReader(profile),
-        gatedDocument: (...document) => gatedDocument(refuseGated, ...document),
+        // A field its caller selected, of a row that may not show it.
+        gatedDocument: (...document) =>
+          gatedDocument(
+            (path) => {
+              throw new ProgramError(
+                "FORBIDDEN",
+                `The selected field at '${path}' is not readable on a returned row.`,
+                { path, meta: { gatedField: true } }
+              );
+            },
+            ...document
+          ),
       }),
     }),
   };
-}
-
-/** A field its caller selected, of a row that may not show it. */
-function refuseGated(path: string): never {
-  throw new ProgramError(
-    "FORBIDDEN",
-    `The selected field at '${path}' is not readable on a returned row.`,
-    { path, meta: { gatedField: true } }
-  );
 }
 
 /**
@@ -248,8 +281,7 @@ function prepareReader(
     JSON.stringify(shape, function (key, value: unknown) {
       return key === "reversed" &&
         typeof value === "number" &&
-        isRecord(this) &&
-        this.kind === "collection"
+        (this as { kind?: unknown }).kind === "collection"
         ? backwards(value)
         : value;
     });
@@ -341,16 +373,13 @@ function revive(constant: PlanConst): unknown {
   if (constant === null || typeof constant !== "object") return constant;
   if (!("$t" in constant)) return constant.map(revive);
   const { $t, v } = constant;
-  switch ($t) {
-    case "bigint":
-      return BigInt(v);
-    case "bytes":
-      return hexToBytes(v);
-    case "date":
-      return new Date(v);
-    default:
-      return v;
-  }
+  return $t === "bigint"
+    ? BigInt(v)
+    : $t === "bytes"
+      ? hexToBytes(v)
+      : $t === "date"
+        ? new Date(v)
+        : v;
 }
 
 /** Everything a call is given, judged: its caller's inputs, and its server's apart. */
@@ -372,7 +401,13 @@ function admitted(
     : server;
   return [
     ...slots.map((slot) => admitSlot(slot, own(inputs, slot.name), dialect)),
-    ...bound.map((slot) => admitSlot(slot, valueAt(slot, held), dialect)),
+    ...bound.map((slot) => {
+      let value: unknown = held;
+      // An object on the way is a slot before its members, and is one by now.
+      for (const key of slot.path ?? [slot.name])
+        value = value ? own(value, key) : undefined;
+      return admitSlot(slot, value, dialect);
+    }),
   ];
 }
 
@@ -387,14 +422,6 @@ function requireRecord(
   if (!isRecord(value)) refuseInput(path, "expects an object");
   for (const key of Object.keys(value))
     if (keys && !keys.includes(key)) refuseInput(within + key, problem);
-}
-
-/** What `held` has at the slot's path, nothing where the way to it stops. */
-function valueAt({ name, path = [name] }: BoundSlot, held: Given): unknown {
-  let value: unknown = held;
-  // An object on the way is a slot before its members, and is one by now.
-  for (const key of path) value = value ? own(value, key) : undefined;
-  return value;
 }
 
 /** Every scope the ones given allow, or no restriction where none are given. */
@@ -459,6 +486,15 @@ function admit(
     : admitted;
 }
 
+const VALIDATE: Readonly<
+  Record<string, ((value: unknown) => ValidationResult<unknown>) | undefined>
+> = {
+  datetime: validateIsoTimestamp,
+  date: validateIsoDate,
+  time: validateIsoTime,
+  json: validateJsonDocument,
+};
+
 /** The logical value one input names, in the spelling the encoders take. */
 function admitKind(
   slot: InputSlot,
@@ -467,12 +503,15 @@ function admitKind(
   path: string
 ): unknown {
   const { kind, id, decimal } = slot;
-  const refuse = (expected: string): never =>
-    refuseInput(path, `expects ${expected}`);
-  const settle = (result: ValidationResult<unknown>): unknown =>
-    result.issues
+  const validate = VALIDATE[kind];
+  if (validate) {
+    const result = validate(value);
+    return result.issues
       ? refuseInput(path, `is refused: ${result.issues[0]!.message}`)
       : result.value;
+  }
+  const refuse = (expected: string): never =>
+    refuseInput(path, `expects ${expected}`);
   switch (kind) {
     case "string":
     case "boolean":
@@ -483,7 +522,11 @@ function admitKind(
           refuse(describeIdDomain(id.domain))
         );
       if (typeof value !== kind) refuse(`a ${kind}`);
-      if (typeof value === "bigint" && dialect === "sqlite" && !isInt64(value))
+      if (
+        kind === "bigint" &&
+        dialect === "sqlite" &&
+        !isInt64(value as bigint)
+      )
         refuse("a signed 64-bit integer");
       return value;
     case "int":
@@ -502,14 +545,6 @@ function admitKind(
         refuse(`a Decimal or its text${domain}`)
       );
     }
-    case "datetime":
-      return settle(validateIsoTimestamp(value));
-    case "date":
-      return settle(validateIsoDate(value));
-    case "time":
-      return settle(validateIsoTime(value));
-    case "json":
-      return settle(validateJsonDocument(value));
     case "blob":
       return isUint8Array(value) ? value : refuse("a Uint8Array");
     case "object":
@@ -525,12 +560,6 @@ function admitKind(
         : refuse(`one of ${admitted.join(", ")}`);
     }
   }
-}
-
-function choose(choices: readonly PlanChoice[], values: Values): string[] {
-  const chosen: string[] = [];
-  for (const choice of choices) chosen.push(decide(choice, values, chosen));
-  return chosen;
 }
 
 function decide(
@@ -581,7 +610,13 @@ function write(
       params.push(param);
       return dialect === "postgresql" ? `$${params.length}` : "?";
     }
-    const key = bindKey(param);
+    // Equal parameters share one position, as `sql/numbered.ts` tells.
+    const key =
+      param instanceof Date
+        ? `date:${param.getTime()}`
+        : param === null || typeof param !== "object"
+          ? `${typeof param}:${String(param)}`
+          : param;
     let position = placed.get(key);
     if (!position) {
       position = params.push(param);
@@ -592,7 +627,16 @@ function write(
   const written = (part: Fragment): string => {
     if (typeof part === "string") return part;
     if ("p" in part) return place(binds[part.p]!(values));
-    if ("i" in part) return inlineInteger(binds[part.i]!(values));
+    if ("i" in part) {
+      // The one value written into SQL, so digits are all it may be.
+      const value = binds[part.i]!(values);
+      if (Number.isSafeInteger(value) && (value as number) >= 0)
+        return String(value);
+      throw new ProgramError(
+        "INVALID_INPUT",
+        "Inline SQL expects a non-negative integer."
+      );
+    }
     if ("b" in part) return text(part.b[chosen[part.c]!]!);
     const [before, after] = part.w ?? ["", ""];
     return (binds[part.e]!(values, true) as unknown[])
@@ -602,28 +646,6 @@ function write(
   const text = (fragments: readonly Fragment[]): string =>
     fragments.map(written).join("");
   return { sql: text(parts), params };
-}
-
-/**
- * What two equal parameters share, as the library's own numbered statements
- * (`sql/numbered.ts`) tell: a primitive's value, a `Date`'s instant, or else
- * the very object.
- */
-function bindKey(param: unknown): unknown {
-  if (param instanceof Date) return `date:${param.getTime()}`;
-  return param === null || typeof param !== "object"
-    ? `${typeof param}:${String(param)}`
-    : param;
-}
-
-/** The one value written into SQL, so digits are all it may be. */
-function inlineInteger(value: unknown): string {
-  if (Number.isSafeInteger(value) && (value as number) >= 0)
-    return String(value);
-  throw new ProgramError(
-    "INVALID_INPUT",
-    "Inline SQL expects a non-negative integer."
-  );
 }
 
 /**

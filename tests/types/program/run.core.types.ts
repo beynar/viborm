@@ -198,4 +198,57 @@ export async function groupsRefused() {
   ]);
   // @ts-expect-error an entry is a tuple, its plan first
   await runMany(send, [none]);
+  await runMany(send, [
+    // @ts-expect-error excess key on an optional input object
+    [all, { take: 1, skip: 1 }],
+  ]);
+}
+
+export async function unionPlansAndDynamicHeterogeneousGroups(
+  maybe: typeof none | typeof feedPlan,
+  bothZero: typeof none | typeof all,
+  mixed: readonly (
+    | readonly [
+        typeof feedPlan,
+        { take: number; status?: "draft" | "live" },
+        Actor,
+      ]
+    | readonly [typeof uniquePlan, { id: string }]
+    | readonly [typeof all, { take?: number }?]
+  )[],
+  badMixed: readonly (
+    | readonly [typeof feedPlan, { take: number }]
+    | readonly [typeof uniquePlan, { id: string }]
+  )[]
+) {
+  const send = pgSend(db.pool);
+  const server = { actor: { userId: "u" } };
+
+  // Union of plans with incompatible requirements is refused in both `run` and `runMany`.
+  // @ts-expect-error `feedPlan` requires inputs and server
+  await run(send, maybe);
+  // @ts-expect-error `feedPlan` requires inputs and server
+  await runMany(send, [[maybe]]);
+  // @ts-expect-error `none` takes neither `take` nor `server`
+  await runMany(send, [[maybe, { take: 1 }, server]]);
+
+  // Union of plans that share a valid zero-arg call still works.
+  const shared = await run(send, bothZero);
+  const exactShared: Equal<typeof shared, number | { id: string }[]> = true;
+  const sharedMany = await runMany(send, [[bothZero]]);
+  const exactSharedMany: Equal<typeof sharedMany, [number | { id: string }[]]> =
+    true;
+
+  // Dynamic array of heterogeneous paired entries is accepted and preserves the union result.
+  const out = await runMany(send, mixed);
+  const exactOut: Equal<
+    typeof out,
+    (Post[] | Post | null | { id: string }[])[]
+  > = true;
+
+  // Dynamic array with a mismatched entry is refused.
+  // @ts-expect-error `feedPlan` entry is missing its required server
+  await runMany(send, badMixed);
+
+  return [exactShared, exactSharedMany, exactOut];
 }

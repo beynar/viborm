@@ -325,30 +325,127 @@ export type ProgramArguments<TInput, TBound> = Parameters<
   ProgramCall<TInput, unknown, TBound>
 >;
 
+/** What `run` takes after `TPlan`; of a union, one tuple every member accepts. */
+export type PlanArguments<TPlan> = 0 extends 1 & TPlan
+  ? ProgramArguments<Record<string, unknown>, Record<string, unknown>>
+  : MergeArguments<
+      TPlan extends PlanBody<infer TInput, unknown, infer TBound>
+        ? ProgramArguments<TInput, TBound>
+        : never
+    >;
+
+type UnionToIntersection<T> = (
+  T extends unknown
+    ? (value: T) => void
+    : never
+) extends (value: infer TBoth) => void
+  ? TBoth
+  : never;
+
+type MergeArguments<TArgs extends readonly unknown[]> = [
+  TArgs extends unknown
+    ? TArgs extends readonly [unknown?]
+      ? true
+      : never
+    : never,
+] extends [never]
+  ? [
+      TArgs extends unknown ? ([never] extends TArgs ? never : true) : never,
+    ] extends [never]
+    ? [
+        TArgs extends unknown ? ([] extends TArgs ? never : true) : never,
+      ] extends [never]
+      ? [
+          inputs?: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>,
+          server?: NoInfer<UnionToIntersection<NonNullable<TArgs[1]>>>,
+        ]
+      : [
+          inputs: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>,
+          server?: NoInfer<UnionToIntersection<NonNullable<TArgs[1]>>>,
+        ]
+    : [
+        inputs: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>,
+        server: NoInfer<UnionToIntersection<NonNullable<TArgs[1]>>>,
+      ]
+  : [
+        TArgs extends unknown ? ([never] extends TArgs ? never : true) : never,
+      ] extends [never]
+    ? [
+        TArgs extends unknown ? ([] extends TArgs ? never : true) : never,
+      ] extends [never]
+      ? [inputs?: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>]
+      : [inputs: NoInfer<UnionToIntersection<NonNullable<TArgs[0]>>>]
+    : [never];
+
+/** What `run` answers for `TPlan`; of `any`, `unknown`. */
+export type PlanResult<TPlan> = 0 extends 1 & TPlan
+  ? unknown
+  : TPlan extends PlanBody<unknown, infer TResult, unknown>
+    ? TResult
+    : never;
+
 /** The plans of a group, each with what its own call passes. */
 export type PlanEntries<
   TPlans extends readonly PlanBody<unknown, unknown, unknown>[],
 > = {
   readonly [K in keyof TPlans]: readonly [
     plan: TPlans[K],
-    ...given: PlanArguments<NoInfer<TPlans[K]>>,
+    ...given: PlanArguments<TPlans[K]>,
   ];
 };
 
-/** What `run` takes after `TPlan`; of one that is `any`, whatever its caller says. */
-type PlanArguments<TPlan> = unknown extends TPlan
-  ? PlanArguments<PlanBody>
-  : [TPlan] extends [PlanBody<infer TInput, unknown, infer TBound>]
-    ? ProgramArguments<TInput, TBound>
-    : never;
+/** One entry of a dynamic group: each union member keeps its own plan and arguments paired. */
+export type AnyPlanEntry = readonly [
+  plan: PlanBody<unknown, unknown, unknown>,
+  ...given: unknown[],
+];
+
+type ExactArg<TGiven, TExpected> = string extends keyof NonNullable<TExpected>
+  ? TExpected
+  : TExpected & {
+      readonly [K in Exclude<
+        keyof NonNullable<TGiven>,
+        keyof NonNullable<TExpected>
+      >]?: never;
+    };
+
+type ExactGiven<TGiven extends readonly unknown[], TExpected> = {
+  readonly [K in keyof TExpected]: K extends keyof TGiven
+    ? ExactArg<TGiven[K], TExpected[K]>
+    : TExpected[K];
+};
+
+export type ValidPlanEntry<TEntry> = TEntry extends readonly [
+  infer TPlan extends PlanBody<unknown, unknown, unknown>,
+  ...infer TGiven,
+]
+  ? 0 extends 1 & TPlan
+    ? readonly [
+        plan: PlanBody,
+        ...given: ProgramArguments<
+          Record<string, unknown>,
+          Record<string, unknown>
+        >,
+      ]
+    : TPlan extends PlanBody<infer TInput, unknown, infer TBound>
+      ? ExactGiven<
+          TGiven,
+          ProgramArguments<TInput, TBound>
+        > extends infer TArgs extends readonly unknown[]
+        ? readonly [plan: TPlan, ...given: TArgs]
+        : never
+      : never
+  : never;
 
 /** What each plan of a group answers, in its place. */
 export type PlanResults<TPlans extends readonly unknown[]> = {
-  -readonly [K in keyof TPlans]: TPlans[K] extends PlanBody<
-    unknown,
-    infer TResult,
-    unknown
-  >
-    ? TResult
-    : never;
+  -readonly [K in keyof TPlans]: PlanResult<TPlans[K]>;
 };
+
+/** What one entry of a dynamic group answers. */
+export type EntryResult<TEntry> = TEntry extends readonly [
+  infer TPlan,
+  ...unknown[],
+]
+  ? PlanResult<TPlan>
+  : never;

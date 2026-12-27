@@ -22,7 +22,13 @@ import {
   readTransactionOperation,
   transactionOperationOwner,
 } from "@query-engine/transaction-operation";
-import { isDate, isPlainRecord, isUint8Array } from "@validation/value-guards";
+import { canonicalizeMaterializedDecimal } from "@validation/primitives/decimal-codec";
+import {
+  isDate,
+  isPlainPrototype,
+  isPlainRecord,
+  isUint8Array,
+} from "@validation/value-guards";
 import { type Asked, compileProgram } from "./compile";
 import { driverSend } from "./driver-send";
 import { isProgramError, type ProgramError } from "./error";
@@ -321,18 +327,39 @@ function snapshot(
   value: unknown,
   copies = new Map<unknown, object>()
 ): unknown {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    canonicalizeMaterializedDecimal(value) !== undefined
+  )
+    return value;
   if (isDate(value)) return new Date(Date.prototype.getTime.call(value));
   if (isUint8Array(value)) return new Uint8Array(value);
   const known = copies.get(value);
   if (known) return known;
-  let copy: Values;
-  // A hole stays one, which a call refuses; so does a key named `__proto__`.
-  if (Array.isArray(value)) copy = new Array(value.length) as never;
-  else if (isPlainRecord(value)) copy = Object.create(null);
-  else return value;
+  if (Array.isArray(value)) {
+    // Only numeric indices are copied: sparse holes stay holes and `__proto__` cannot hijack the array.
+    const copy: unknown[] = new Array(value.length);
+    copies.set(value, copy);
+    for (let index = 0; index < value.length; index++)
+      if (Object.hasOwn(value, index))
+        copy[index] = snapshot(value[index], copies);
+    return copy;
+  }
+  // Plain and foreign-realm records become null-prototype copies; class
+  // instances keep their prototype so JSON validation still refuses them,
+  // while own enumerable properties are frozen against later mutations.
+  const copy: Values = Object.create(
+    isPlainPrototype(value) ? null : Object.getPrototypeOf(value)
+  );
   copies.set(value, copy);
   for (const [key, member] of Object.entries(value))
-    copy[key] = snapshot(member, copies);
+    Object.defineProperty(copy, key, {
+      configurable: true,
+      enumerable: true,
+      value: snapshot(member, copies),
+      writable: true,
+    });
   return copy;
 }
 

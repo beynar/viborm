@@ -11,7 +11,7 @@ import {
   type PlanBind,
   type PlanChoice,
   type PlanGuard,
-  type ProgramError,
+  ProgramError,
   run,
   runMany,
   type Send,
@@ -941,7 +941,14 @@ describe("the answer", () => {
     const counted = (step: number, count: "rows" | "rowCount") =>
       run(
         async () => results,
-        plan({ answer: { as: "count", step, count } }),
+        plan({
+          statements: [
+            { parts: ["SELECT 1"] },
+            { parts: ["SELECT 2"] },
+            { parts: ["SELECT 3"] },
+          ],
+          answer: { as: "count", step, count },
+        }),
         {}
       );
     expect(await counted(0, "rows")).toEqual({ count: 2 });
@@ -956,6 +963,32 @@ describe("the answer", () => {
       await run(send, plan({ answer: { as: "void" } }), {})
     ).toBeUndefined();
     expect(batches).toHaveLength(1);
+  });
+
+  test("refuses a send that returns fewer or more results than statements sent", async () => {
+    const voidPlan = plan({ answer: { as: "void" } });
+    expect(await refusalOf(run(async () => [], plan({})))).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 1 results, found 0.",
+    });
+    expect(await refusalOf(run(async () => [], voidPlan))).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 1 results, found 0.",
+    });
+    expect(
+      await refusalOf(run(async () => [{ rows: [] }, { rows: [] }], plan({})))
+    ).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 1 results, found 2.",
+    });
+    expect(
+      await refusalOf(
+        runMany(async () => [{ rows: [] }], [[plan({})], [voidPlan]])
+      )
+    ).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 2 results, found 1.",
+    });
   });
 });
 
@@ -1254,6 +1287,72 @@ describe("plans of one group", () => {
     ]);
     expect(inner).toHaveBeenCalledOnce();
     expect(inner.mock.calls[0]![0][0]).toBe(proof);
+  });
+
+  test("refuse sparse batches before sending anything", async () => {
+    const send = answering([{ n: 1 }], [{ n: 2 }]);
+    // biome-ignore lint/suspicious/noSparseArray: intentional hole in batch.
+    const middleHole = [[plan({})], , [plan({})]] as unknown as readonly [
+      readonly [ReturnType<typeof plan>],
+    ];
+    expect(await refusalOf(runMany(send, middleHole))).toMatchObject({
+      code: "UNSUPPORTED_VERSION",
+      message: "Plan 1: Plan version undefined is not 1.",
+      step: 1,
+      meta: { plan: 1 },
+    });
+    // biome-ignore lint/suspicious/noSparseArray: intentional leading hole.
+    const leadingHole = [, [plan({})]] as unknown as readonly [
+      readonly [ReturnType<typeof plan>],
+    ];
+    expect(await refusalOf(runMany(send, leadingHole))).toMatchObject({
+      code: "UNSUPPORTED_VERSION",
+      message: "Plan 0: Plan version undefined is not 1.",
+      step: 0,
+      meta: { plan: 0 },
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test("do not mutate a caught ProgramError across plans or when frozen", async () => {
+    const rootCause = new Error("root");
+    const shared = Object.freeze(
+      new ProgramError("INVALID_INPUT", "custom", {
+        path: "x",
+        cause: rootCause,
+      })
+    );
+    const send = answering();
+    const throwing = {
+      get x() {
+        throw shared;
+      },
+    };
+    const firstErr = await refusalOf(runMany(send, [[plan(byX), throwing]]));
+    const secondErr = await refusalOf(
+      runMany(send, [[plan({})], [plan(byX), throwing]])
+    );
+    expect(firstErr).not.toBe(shared);
+    expect(firstErr).toMatchObject({
+      code: "INVALID_INPUT",
+      message: "Plan 0: custom",
+      path: "x",
+      step: 0,
+      meta: { plan: 0 },
+      cause: rootCause,
+    });
+    expect(secondErr).toMatchObject({
+      code: "INVALID_INPUT",
+      message: "Plan 1: custom",
+      path: "x",
+      step: 1,
+      meta: { plan: 1 },
+      cause: rootCause,
+    });
+    expect(shared.message).toBe("custom");
+    expect(shared.step).toBeUndefined();
+    expect(shared.meta).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
   });
 });
 

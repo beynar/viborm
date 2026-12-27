@@ -324,8 +324,10 @@ const [posts, total, account] = await runMany(d1Send(env.DB), [
 - A `ProgramError` says which plan it is about: `error.meta.plan` is its position, and its message starts with `Plan 1:`, for example. If one answer is refused, as a `NOT_FOUND`, the whole call rejects.
 - An error of the database fails the whole batch, and does not say which plan caused it. Call `run` for each plan if you need the answers of the others.
 
-`send` is a function you can wrap. This one adds a query of yours in front of
-the batch, to check it in the same round trip:
+`send` is a function you can wrap. For read batches, this one adds a query of
+yours in front of the batch and checks it in the same round trip (for writes,
+put the check as the first `step` of a program so a failed check rolls back the
+transaction before anything commits):
 
 ```ts no-check
 const checked = async (batch) => {

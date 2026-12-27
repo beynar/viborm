@@ -1329,6 +1329,46 @@ export async function parameterSoundnessAndImmutability(
       return db.user.count({ where: { id: input.id, name: server.name } });
     }
   );
+
+  // 6. Optional `default?: T` does not make a required input optional.
+  const maybeDefaultSpec: { readonly type: "int"; readonly default?: number } =
+    { type: "int" };
+  const needsTake = define(
+    db,
+    { input: { take: maybeDefaultSpec } },
+    ({ db, input }) => db.user.findMany({ take: input.take })
+  );
+  // @ts-expect-error -- `take` may have no default at runtime
+  await needsTake();
+  // @ts-expect-error -- `take` is required when `default` is optional
+  await needsTake({});
+  await needsTake({ take: 5 });
+
+  // 7. Invalid default combinations are refused at compile time.
+  define(
+    db,
+    // @ts-expect-error -- scalar default on a list input
+    { input: { ids: { type: "int", list: true, default: 1 } } },
+    () => db.user.count()
+  );
+  define(
+    db,
+    // @ts-expect-error -- list default on a scalar input
+    { input: { take: { type: "int", default: [1] } } },
+    () => db.user.count()
+  );
+  define(
+    db,
+    // @ts-expect-error -- null default without nullable: true
+    { input: { name: { type: "string", default: null } } },
+    () => db.user.count()
+  );
+  define(
+    db,
+    // @ts-expect-error -- optional: true alongside default
+    { input: { name: { type: "string", optional: true, default: "a" } } },
+    () => db.user.count()
+  );
 }
 
 /** Programs of one client, whatever each takes, answers and is given. */

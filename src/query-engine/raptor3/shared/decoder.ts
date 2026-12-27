@@ -249,10 +249,7 @@ export function providerJson(value: unknown): unknown {
 }
 
 export function providerDocument(value: unknown): Input | null | undefined {
-  if (value === null) return null;
-  return typeof value === "object" && !isArr(value)
-    ? (value as Input)
-    : undefined;
+  return value === null ? null : isRecord(value) ? value : undefined;
 }
 
 export function providerMembers(
@@ -403,15 +400,15 @@ export function compileReader(
   if (shape.kind === "collection")
     return compileCollection(shape, runtime, internal);
   const fields = Object.keys(shape.fields);
-  const readers: Reader[] = [];
-  for (const field of fields) {
+  const readers = fields.map((field) => {
     const nested = shape.fields[field]!;
-    readers.push(
-      nested.kind === "scalar"
-        ? compileScalar(nested, runtime, internal, carried)
-        : compileReader(nested, runtime, internal, true)
+    return compileReader(
+      nested,
+      runtime,
+      internal,
+      nested.kind === "scalar" ? carried : true
     );
-  }
+  });
   const members = carried && runtime.profile.arrayDocs === true;
   if (shape.gates && !internal)
     return runtime.gatedDocument!(
@@ -449,20 +446,21 @@ export function compileReader(
     const readPlain = direct
       ? compileTupleBuilder(fields, readers, ordered ? undefined : positions)
       : readCells;
+    const readTuple = (cells: readonly unknown[]): Input =>
+      Object.getPrototypeOf(cells) === Array.prototype
+        ? readPlain(cells)
+        : readCells(cells);
     if (!members)
       return (value) => {
         if (!isArr(value)) refuseResult("row");
-        return Object.getPrototypeOf(value) === Array.prototype
-          ? readPlain(value)
-          : readCells(value);
+        return readTuple(value);
       };
     const size = fields.length + (shape.gates?.length ?? 0);
     return (value) => {
       const cells = providerMembers(value, size);
-      if (!cells) return refuseInvalidDocument(cells, shape.nullable);
-      return Object.getPrototypeOf(cells) === Array.prototype
-        ? readPlain(cells)
-        : readCells(cells);
+      return cells
+        ? readTuple(cells)
+        : refuseInvalidDocument(cells, shape.nullable);
     };
   }
   return (value) => {
@@ -660,7 +658,8 @@ function compileList(
       typeof value !== "string"
         ? value
         : arrayText && value.startsWith("{")
-          ? providerArrayMembers(value)
+          ? (readArrayLiteralText(value) ??
+            refuseResult("enum", "not an array"))
           : JSON.parse(value);
     if (!isArr(items)) refuseResult(leaf.type, "not an array");
     const members = new Array<unknown>(items.length);
@@ -719,25 +718,23 @@ function decodeJson(value: unknown, path?: object[]): unknown {
   const open = path ?? [];
   if (open.includes(value)) refuseResult("json", "cyclic JSON");
   open.push(value);
-  const copy = list ? jsonMembers(value, open) : jsonRecord(value, open);
+  let copy: unknown;
+  if (list) {
+    const members = new Array<unknown>(value.length);
+    for (let index = 0; index < value.length; index += 1) {
+      if (!hasOwn(value, index)) refuseResult("json", "sparse array");
+      members[index] = decodeJson(value[index], open);
+    }
+    copy = members;
+  } else {
+    const members: Input = {};
+    for (const key in value)
+      if (hasOwn(value, key))
+        setOwn(members, key, decodeJson(value[key], open));
+    copy = members;
+  }
   open.pop();
   return copy;
-}
-
-function jsonMembers(value: unknown[], open: object[]): unknown[] {
-  const members = new Array<unknown>(value.length);
-  for (let index = 0; index < value.length; index += 1) {
-    if (!hasOwn(value, index)) refuseResult("json", "sparse array");
-    members[index] = decodeJson(value[index], open);
-  }
-  return members;
-}
-
-function jsonRecord(value: Input, open: object[]): Input {
-  const members: Input = {};
-  for (const key in value)
-    if (hasOwn(value, key)) setOwn(members, key, decodeJson(value[key], open));
-  return members;
 }
 
 function decodeRecursiveCarrier(
@@ -1000,10 +997,6 @@ const SCALAR_DECODERS: Record<string, Reader> = {
   blob: decodeBlob,
   json: decodeJson,
 };
-
-function providerArrayMembers(text: string): unknown[] {
-  return readArrayLiteralText(text) ?? refuseResult("enum", "not an array");
-}
 
 function compileTupleBuilder(
   fields: readonly string[],
