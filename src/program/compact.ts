@@ -57,10 +57,10 @@ const saysAll = (facts: object): boolean =>
   Object.values(facts).every((fact) => fact === undefined);
 
 /** `type` with its marks, in the one order they are written. */
-const planTag = (
-  type: string,
+const planTag = <T extends string>(
+  type: T,
   { list, nullable, optional }: Pick<Slot, "list" | "nullable" | "optional">
-): string =>
+): `${T}${"[]" | ""}${"|null" | ""}${"?" | ""}` =>
   `${type}${list ? "[]" : ""}${nullable ? "|null" : ""}${optional ? "?" : ""}`;
 
 /** One declared input, or, `path` its keys, one value the server gives. */

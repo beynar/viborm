@@ -295,6 +295,30 @@ describe("a client that is its own connection", () => {
     ]);
     expect(values).toEqual([[Buffer.from([1]), "a"], [1]]);
   });
+
+  test("snapshots its batch before dispatch so mutating it cannot run statements outside a transaction", async () => {
+    const seen: string[] = [];
+    const pg = pgSend({
+      getTypeParser: () => (text: string) => text,
+      query: async (q: string | { text: string }) => {
+        seen.push(typeof q === "string" ? q : q.text);
+        return { rows: [], rowCount: 0 };
+      },
+    });
+    const mysql = mysqlSend({
+      query: async (q: string | { sql: string }) => {
+        seen.push(typeof q === "string" ? q : q.sql);
+        return [[]] as [unknown];
+      },
+    });
+    for (const send of [pg, mysql]) {
+      const batch: SendQuery[] = [read];
+      const pending = send(batch);
+      batch.push(write);
+      await pending;
+    }
+    expect(seen).toEqual(["SELECT 1", "SELECT 1"]);
+  });
 });
 
 test("Neon answers one statement alone and several as one transaction", async () => {

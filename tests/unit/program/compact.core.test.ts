@@ -662,6 +662,14 @@ describe("a compiled plan", () => {
     await expect(given(["constructor"])).rejects.toMatchObject({
       path: "scopes[0]",
     });
+    // A custom iterator cannot smuggle scopes past a fixed-length own read.
+    const smuggled: string[] = [];
+    Object.defineProperty(smuggled, Symbol.iterator, {
+      *value() {
+        yield "node.edit";
+      },
+    });
+    expect(await given(smuggled)).toEqual([]);
   });
 
   test("is of other rules where a scope it does not test allows another", () => {

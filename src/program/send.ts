@@ -19,14 +19,6 @@ import type { Send, SendQuery, SendResult } from "./types";
 
 type Rows = readonly Record<string, unknown>[];
 
-/** Sends a batch of one by `one`: it needs no transaction around it. */
-const oneOrAll = async <T, R>(
-  batch: readonly T[],
-  one: (only: T) => R | Promise<R>,
-  all: () => readonly R[] | Promise<readonly R[]>
-): Promise<readonly R[]> =>
-  batch.length === 1 ? [await one(batch[0]!)] : all();
-
 /** Runs `batch` one after the other. */
 export async function inOrder(
   batch: readonly SendQuery[],
@@ -48,10 +40,11 @@ async function sendOver(
   close?: (unusable: boolean) => void
 ): Promise<readonly SendResult[]> {
   let unusable = false;
-  const several = batch.length > 1;
+  const queries = batch.slice();
+  const several = queries.length > 1;
   try {
     if (several) await connection.query("BEGIN");
-    const results = await inOrder(batch, query);
+    const results = await inOrder(queries, query);
     if (several) await connection.query("COMMIT");
     return results;
   } catch (error) {
@@ -87,11 +80,9 @@ export function d1Send(db: D1Client): Send {
       db.prepare(sql).bind(...params)
     );
     return (
-      await oneOrAll(
-        statements,
-        (statement) => statement.all(),
-        () => db.batch(statements)
-      )
+      statements.length === 1
+        ? [await statements[0]!.all()]
+        : await db.batch(statements)
     ).map(({ results: rows, meta }) => ({
       rows: (rows ?? []) as Rows,
       rowCount: meta?.changes,
@@ -139,7 +130,9 @@ export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
     const connection = await client.connect();
     // A lent connection that drops also emits; unheard, that ends the process.
     // The query it was running rejects by itself.
-    const heard = () => undefined;
+    const heard = () => {
+      /* handled by the query rejection */
+    };
     connection.on("error", heard);
     return sendOver(connection, pgQuery(connection), batch, (unusable) => {
       connection.off("error", heard);
@@ -165,10 +158,10 @@ function pgliteSend(client: PGliteClient): Send {
       );
       return { rows: rows as Rows, rowCount };
     };
-  return (batch) =>
-    oneOrAll(batch, query(client), () =>
-      client.transaction((tx) => inOrder(batch, query(tx)))
-    );
+  return async (batch) =>
+    batch.length === 1
+      ? [await query(client)(batch[0]!)]
+      : client.transaction((tx) => inOrder(batch.slice(), query(tx)));
 }
 
 interface NeonOptions {
@@ -197,11 +190,9 @@ export function neonHttpSend(sql: NeonClient, types: PgTypes): Send {
     const queries = batch.map(({ sql: text, params }) =>
       sql.query(text, [...params], options)
     );
-    return oneOrAll<unknown, PgResult>(
-      queries,
-      (only) => only as Promise<PgResult>,
-      () => sql.transaction(queries)
-    );
+    return queries.length === 1
+      ? [await (queries[0] as Promise<PgResult>)]
+      : sql.transaction(queries);
   };
 }
 
@@ -228,10 +219,10 @@ export function sqliteSend(db: SQLiteClient): Send {
   };
   // It takes the write lock at once: a transaction that read first is refused
   // it, without waiting, where another connection has written since.
-  return (batch) =>
-    oneOrAll(batch, query, () =>
-      db.transaction(() => batch.map(query)).immediate()
-    );
+  return async (batch) =>
+    batch.length === 1
+      ? [query(batch[0]!)]
+      : db.transaction(() => batch.map(query)).immediate();
 }
 
 /** A `mysql2/promise` connection. */

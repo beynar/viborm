@@ -115,7 +115,8 @@ interface SlotFacts extends PlanDomain {
 }
 
 /** A slot its type says all of: `"int?"`, `"string[]|null?"`, the marks in that order. */
-type PlainSlot = readonly [name: string, type: string];
+type SlotTag = `${InputKind}${"[]" | ""}${"|null" | ""}${"?" | ""}`;
+type PlainSlot = readonly [name: string, type: SlotTag];
 
 /** One declared input: what the caller may pass, and the facts of the column it meets. */
 export type InputSlot =

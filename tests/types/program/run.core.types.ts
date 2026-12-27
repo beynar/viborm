@@ -8,6 +8,7 @@ import { neon, types } from "@neondatabase/serverless";
 import {
   type CompiledPlan,
   d1Send,
+  type InputSlot,
   mysqlSend,
   neonHttpSend,
   pgSend,
@@ -284,4 +285,28 @@ export async function unionPlansWithDisjointKeysAreRefused(
   // @ts-expect-error second member refuses `b`
   await runMany(send, [[overlapping, { a: "Ada", b: 1 }]]);
   return exactOk;
+}
+
+export async function strippedPlanAndSlotTags() {
+  const send = pgSend(db.pool);
+  const { id, schemaHash, rulesHash, tables, ...body } = feedPlan;
+  const rows = await run(send, body, { take: 5 }, { actor: { userId: "u" } });
+  const exactRows: Equal<typeof rows, Post[]> = true;
+  const [groupRows] = await runMany(send, [
+    [body, { take: 5 }, { actor: { userId: "u" } }],
+  ]);
+  const exactGroup: Equal<typeof groupRows, Post[]> = true;
+  const validTag: InputSlot = ["after", "datetime|null?"];
+  // @ts-expect-error wire tags use lowercase `datetime`, not `dateTime`
+  const invalidTag: InputSlot = ["after", "dateTime"];
+  return [
+    id,
+    schemaHash,
+    rulesHash,
+    tables,
+    exactRows,
+    exactGroup,
+    validTag,
+    invalidTag,
+  ];
 }

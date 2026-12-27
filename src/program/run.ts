@@ -139,6 +139,15 @@ export async function run<TPlan extends Plan>(
   return read(await sendBatch(send, batch, plan.guards)) as PlanResult<TPlan>;
 }
 
+/** Maps own indices `0..list.length - 1`: ignores custom iterators, holes, prototypes and shrinking getters. */
+const mapOwn = <T>(
+  list: readonly unknown[],
+  read: (value: unknown, index: number) => T
+): T[] =>
+  Array.from({ length: list.length }, (_, index) =>
+    read(own(list, index), index)
+  );
+
 /**
  * Runs independent plans of one statement each as one batch of `send`, and
  * answers each in its place. Every entry is judged before anything is sent, and
@@ -156,15 +165,11 @@ export async function runMany(
   send: Send,
   entries: readonly AnyPlanEntry[]
 ): Promise<unknown[]> {
-  const count = entries.length;
-  if (!count) return [];
-  // Fixed length + `own` reads ignore custom iterators, holes, prototypes and shrinking getters.
   const calls: ReturnType<typeof encode>[] = [];
-  for (let index = 0; index < count; index++)
+  mapOwn(entries, (entry, index) =>
     ofPlan(index, () => {
       const [plan, inputs, server] =
-        (own(entries, index) as readonly [Plan, Given?, Given?] | undefined) ??
-        [];
+        (entry as readonly [Plan, Given?, Given?] | undefined) ?? [];
       const call = encode(plan!, inputs, server);
       calls.push(call);
       if (
@@ -176,7 +181,9 @@ export async function runMany(
           "UNSUPPORTED_OPERATION",
           "A group expects one statement of one dialect and no guard."
         );
-    });
+    })
+  );
+  if (!calls.length) return [];
   const results = await sendBatch(
     send,
     calls.map(({ batch }) => batch[0]!)
@@ -240,10 +247,7 @@ function encode(plan: Plan, inputs: Given = {}, server: Given = {}) {
       `Plan version ${version} is not 1.`
     );
   let prepared = preparedPlans.get(plan);
-  if (!prepared) {
-    prepared = prepare(plan);
-    preparedPlans.set(plan, prepared);
-  }
+  if (!prepared) preparedPlans.set(plan, (prepared = prepare(plan)));
   const { dialect, reader } = prepared;
   const values = admitted(plan.scopes, prepared, inputs, server);
   const chosen: string[] = [];
@@ -295,6 +299,15 @@ const TARGETS: Readonly<Record<ProgramTarget, Target>> = {
 export const literalsOf = (dialect: WireDialect): [string, string] =>
   dialect === "sqlite" ? ["1", "0"] : ["TRUE", "FALSE"];
 
+/** A field its caller selected, of a row that may not show it. */
+const REFUSE_GATED = /*#__PURE__*/ gatedDocument((path) => {
+  throw new ProgramError(
+    "FORBIDDEN",
+    `The selected field at '${path}' is not readable on a returned row.`,
+    { path, meta: { gatedField: true } }
+  );
+});
+
 function prepare(plan: Plan): Prepared {
   const { target, answer, inputs = [], bound = [], binds = [] } = plan;
   const { dialect, profile: usual } = TARGETS[target];
@@ -315,14 +328,7 @@ function prepare(plan: Plan): Prepared {
       reader: prepareReader(answer.shape, {
         profile,
         fieldReader: transportReader(profile),
-        // A field its caller selected, of a row that may not show it.
-        gatedDocument: gatedDocument((path) => {
-          throw new ProgramError(
-            "FORBIDDEN",
-            `The selected field at '${path}' is not readable on a returned row.`,
-            { path, meta: { gatedField: true } }
-          );
-        }),
+        gatedDocument: REFUSE_GATED,
       }),
     }),
   };
@@ -350,41 +356,11 @@ const expandDomain = <T extends PlanDomain>({ decimal, id, ...facts }: T) => ({
 
 /** `slot`, its name parted by `dot` where it is a path of what the server gives. */
 function expandSlot(slot: InputSlot | BoundSlot, dot?: string): Slot {
-  if ("name" in slot)
-    return { path: slot.name.split(dot!), ...expandDomain(slot) };
-  const [name, tag] = slot;
-  return { name, path: name.split(dot!), ...expandTag(tag) };
-}
-
-/**
- * `shape` as the decoder takes it, a {@link Shape} or a leaf. The rows of a
- * relation ask `backwards` each time they are read.
- */
-function expandShape(
-  shape: PlanShape,
-  backwards: (reversed: boolean | number | undefined) => boolean
-): object {
-  const nested = (member: PlanShape) => expandShape(member, backwards);
-  const each = (members: Readonly<Record<string, PlanShape>>) =>
-    Object.fromEntries(
-      Object.entries(members).map(([name, member]) => [name, nested(member)])
-    );
-  if (typeof shape === "string") return { kind: "scalar", ...expandTag(shape) };
-  if ("type" in shape) return { kind: "scalar", ...expandDomain(shape) };
-  if ("fields" in shape)
-    return { ...shape, kind: "object", fields: each(shape.fields) };
-  if ("arms" in shape)
-    return { ...shape, kind: "variants", arms: each(shape.arms) };
-  const row = nested(shape.row);
-  return "recurrence" in shape
-    ? { ...shape, kind: "recursive", row, identity: shape.identity.map(nested) }
-    : {
-        kind: "collection",
-        row,
-        get reversed() {
-          return backwards(shape.reversed);
-        },
-      };
+  const expanded =
+    "name" in slot
+      ? expandDomain(slot)
+      : { name: slot[0], ...expandTag(slot[1]) };
+  return { path: expanded.name.split(dot!), ...expanded };
 }
 
 /**
@@ -393,14 +369,39 @@ function expandShape(
  * call being read chose. A row is read at once, so none reads another's.
  */
 function prepareReader(
-  shape: PlanShape,
+  root: PlanShape,
   runtime: DecodeRuntime
 ): NonNullable<Prepared["reader"]> {
   let answers: Chosen;
-  const read = compileReader(
-    expandShape(shape, (reversed) => cameBackwards(reversed, answers)) as Shape,
-    runtime
-  );
+  const each = (members: Readonly<Record<string, PlanShape>>) =>
+    Object.fromEntries(
+      Object.entries(members).map(([name, member]) => [name, expand(member)])
+    );
+  const expand = (shape: PlanShape): object => {
+    if (typeof shape === "string")
+      return { kind: "scalar", ...expandTag(shape) };
+    if ("type" in shape) return { kind: "scalar", ...expandDomain(shape) };
+    if ("fields" in shape)
+      return { ...shape, kind: "object", fields: each(shape.fields) };
+    if ("arms" in shape)
+      return { ...shape, kind: "variants", arms: each(shape.arms) };
+    const row = expand(shape.row);
+    return "recurrence" in shape
+      ? {
+          ...shape,
+          kind: "recursive",
+          row,
+          identity: shape.identity.map(expand),
+        }
+      : {
+          kind: "collection",
+          row,
+          get reversed() {
+            return cameBackwards(shape.reversed, answers);
+          },
+        };
+  };
+  const read = compileReader(expand(root) as Shape, runtime);
   return (row, chosen) => {
     answers = chosen;
     return read(row);
@@ -540,10 +541,12 @@ function scopesAllowed(
 ): Given {
   if (given === undefined) return { unrestricted: true, allowed: [] };
   if (!Array.isArray(given)) refuseInput("scopes", "expects an array");
-  // `Array.from` visits a hole, as the `undefined` that is no scope.
-  const allowed = Array.from(given, (scope, index) =>
-    known.includes(scope)
-      ? [scope, ...((own(implies, scope) as string[] | undefined) ?? [])]
+  const allowed = mapOwn(given, (scope, index) =>
+    known.includes(scope as string)
+      ? [
+          scope as string,
+          ...((own(implies, scope as string) as string[] | undefined) ?? []),
+        ]
       : refuseInput(`scopes[${index}]`, "is not a scope of this program")
   );
   return { unrestricted: false, allowed: [...new Set(allowed.flat())] };
@@ -569,8 +572,7 @@ export function admitSlot(
   if (value === undefined || (value === null && slot.nullable)) return value;
   if (value === null || !slot.list) return admit(slot, value, dialect, name);
   if (!Array.isArray(value)) refuseInput(name, "expects an array");
-  // `Array.from` visits a hole, as the `undefined` no kind admits.
-  return Array.from(value, (member: unknown, index) =>
+  return mapOwn(value, (member, index) =>
     admit(slot, member, dialect, `${name}[${index}]`)
   );
 }
@@ -680,9 +682,9 @@ function decide(choice: PlanChoice, values: Values, chosen: Chosen): string {
     return (rest as number[]).some((index) => values[index] !== undefined)
       ? "some"
       : "none";
-  const value = values[choice[1]];
+  const value = values[rest[0] as number];
   if (kind === "c")
-    return holdsCondition(value ?? undefined, choice[2]) ? "t" : "f";
+    return holdsCondition(value ?? undefined, rest[1] as never) ? "t" : "f";
   if (value === undefined) return "absent";
   if (kind === "p") return "present";
   if (kind === "n") return value === null ? "null" : "value";
