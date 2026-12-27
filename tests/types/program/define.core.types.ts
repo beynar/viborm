@@ -86,6 +86,7 @@ interface FeedInput {
   since?: Date | string | undefined;
   take?: number | undefined;
 }
+type Nothing = Record<never, never>;
 type FeedRow = { id: number; author: { name: string; price: Decimal } };
 
 export async function answersWhatTheOperationAnswers() {
@@ -94,7 +95,10 @@ export async function answersWhatTheOperationAnswers() {
   const exact: Equal<typeof rows, FeedRow[]> = true;
 
   const plan = feed.compile();
-  const typed: Equal<typeof plan, CompiledPlan<FeedInput, FeedRow[]>> = true;
+  const typed: Equal<
+    typeof plan,
+    CompiledPlan<FeedInput, FeedRow[], Nothing>
+  > = true;
   const away = await run(pgSend(pool), plan, {
     ownerId: "a",
     roles: [],
@@ -321,7 +325,10 @@ export function aProgramAnswersWithWhatItReturns() {
   > = true;
   const answers: Equal<Awaited<ReturnType<typeof transfer>>, Transfer> = true;
   const plan = transfer.compile();
-  const typed: Equal<typeof plan, CompiledPlan<TransferInput, Transfer>> = true;
+  const typed: Equal<
+    typeof plan,
+    CompiledPlan<TransferInput, Transfer, Nothing>
+  > = true;
 
   type Account = { id: string; ownerId: string; balance: number };
   const earlier = define(bank, { id: "string" }, ({ id }, step) => {
@@ -709,6 +716,97 @@ export async function aShapeThatIsNotKnown(
   return [answer, open];
 }
 
+/** A modifier that is a flag says either; the literal ones stay exact. */
+export async function aFlagThatIsNotKnown(flag: boolean) {
+  const sided = define(db, { x: { type: "int", bound: flag } }, count);
+  await sided({ x: 1 });
+  await sided({}, { x: 1 });
+  // @ts-expect-error -- on either side, it is a number
+  await sided({ x: "1" });
+  // @ts-expect-error -- there too
+  await sided({}, { x: "1" });
+
+  const flagged = define(
+    db,
+    {
+      list: { type: "int", list: flag },
+      nullable: { type: "int", nullable: flag },
+      optional: { type: "int", optional: flag },
+      both: { type: "enum", values: ["a", "b"], list: flag, nullable: flag },
+      on: { type: "int", optional: true, nullable: true, list: true },
+      off: { type: "int", optional: false, nullable: false, list: false },
+      none: { type: "int" },
+      unsaid: { type: "int", optional: undefined },
+      text: "int",
+    },
+    count
+  );
+  const inputs: Equal<
+    InputsOf<typeof flagged>,
+    {
+      list: number | number[];
+      nullable: number | null;
+      both: "a" | "b" | ("a" | "b")[] | null;
+      off: number;
+      none: number;
+      unsaid: number;
+      text: number;
+      optional?: number | undefined;
+      on?: number[] | null | undefined;
+    }
+  > = true;
+  return inputs;
+}
+
+/** Objects of any name, as dynamic as {@link aShapeThatIsNotKnown}'s specs. */
+export async function objectsThatAreNotKnown(
+  objects: Record<string, InputObject>
+) {
+  const program = define(db, objects, count);
+  await program({ x: 1 });
+  await program({}, { x: 1 });
+  await program({ x: [1, 2], y: null }, { z: new Date() });
+}
+
+/** A function over any shape needs no cast, and keeps what it is given. */
+export async function aShapeThatIsAParameter() {
+  function wrapped<const TShape extends InputShape>(shape: TShape) {
+    return define(db, shape, () => db.post.count());
+  }
+  const program = wrapped({ ids: "int[]", name: "string?", org: "bound:int" });
+  const takes: Equal<
+    Parameters<typeof program>,
+    [
+      inputs: { ids: number[]; name?: string | undefined },
+      server: { org: number },
+    ]
+  > = true;
+  const answer: Equal<Awaited<ReturnType<typeof program>>, number> = true;
+  // @ts-expect-error -- each input is of its own type
+  await program({ ids: ["a"] }, { org: 1 });
+  // @ts-expect-error a type that is misspelt
+  wrapped({ x: "strng" });
+  return [takes, answer];
+}
+
+/** A scalar named as a protocol is one: a step is awaited by no one. */
+export const passesOnProtocolNames = () => {
+  const odd = s.model({
+    id: s.int().id(),
+    then: s.string(),
+    toJSON: s.string(),
+  });
+  const odds = createClient({ driver, schema: { odd } });
+  return define(odds, (step) => {
+    const row = step(odds.odd.findUniqueOrThrow({ where: { id: 1 } }));
+    const next: Equal<typeof row.then, string> = true;
+    const data: Equal<typeof row.toJSON, string> = true;
+    return odds.odd.count({
+      where: { then: next && data ? row.then : "", toJSON: row.toJSON },
+    });
+  });
+};
+
 export const everyText: InputString[] = [
   "string",
   "bound:blob[] | null?",
@@ -719,6 +817,7 @@ export const everyText: InputString[] = [
   "datetime",
 ];
 
+declare const named: unique symbol;
 export const refusedInputs = () => [
   // @ts-expect-error a type that is misspelt
   define(db, { x: "strng" }, count),
@@ -732,8 +831,8 @@ export const refusedInputs = () => [
   define(db, { x: ["a", 1] }, count),
   // @ts-expect-error a type no object has
   define(db, { x: { type: "strng" } }, count),
-  // @ts-expect-error a key no input has
-  define(db, { x: { type: "string", minLength: 1 } }, count),
+  // @ts-expect-error a name that is a symbol
+  define(db, { [named]: "int" }, count),
   // @ts-expect-error a modifier a direction does not take
   define(db, { x: { type: "order", list: true } }, count),
   // @ts-expect-error a modifier that is no boolean
@@ -754,6 +853,13 @@ export async function aProgramThatTakesNothing() {
     Parameters<typeof same>
   > = true;
   await counted();
+  await counted({});
+  // @ts-expect-error -- it takes nothing
+  await counted(123);
+  // @ts-expect-error -- it takes nothing
+  await counted(null);
+  // @ts-expect-error -- it takes nothing
+  await counted({ typo: 1 });
 
   const several = define(db, (step) => {
     const row = step(db.user.findFirstOrThrow({ select: { id: true } }));

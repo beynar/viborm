@@ -287,6 +287,24 @@ await rejects(run(sqliteSend(raw), gatedPlan, { id: "p1", actor: ann }), {
   name: "ProgramError",
 });
 
+// Who calls is judged whole: the keys its schema has, and what each holds.
+const refusedActors = [
+  { ...ann, isSuspended: true },
+  { ...ann, role: "root" },
+  { userId: "ann" },
+];
+for (const actor of refusedActors) {
+  await rejects(gated({ id: "p1" }, { actor }), { name: "ValidationError" });
+  await rejects(run(sqliteSend(raw), gatedPlan, { id: "p1" }, { actor }), {
+    name: "ProgramError",
+    code: "INVALID_INPUT",
+  });
+}
+throws(
+  () => define(governed, () => governed.$as(ann, []).project.deleteMany()),
+  /Define a program on the unbound client/
+);
+
 const removed = define(governed, { id: "string" }, (where) =>
   governed.project.delete({ where, select: { id: true } })
 );

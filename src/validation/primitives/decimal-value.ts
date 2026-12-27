@@ -413,6 +413,8 @@ class ExactDecimal implements Decimal {
   }
 
   toString(): string {
+    // biome-ignore lint/complexity/noVoid: reads the brand, so a receiver that only wears the prototype throws.
+    void this.#c;
     return this.value;
   }
 

@@ -257,6 +257,24 @@ describe("an input", () => {
   });
 });
 
+test.each([
+  { given: null },
+  { given: 123 },
+  { given: "a" },
+  { given: [] },
+])("inputs or a server of $given are refused", async ({ given }) => {
+  const { send, batches } = recorder();
+  const refused = { code: "INVALID_INPUT", message: expect.any(String) };
+  expect(await refusalOf(run(send, plan({}), given as never))).toMatchObject({
+    ...refused,
+    message: "Input 'inputs' expects an object.",
+  });
+  expect(
+    await refusalOf(run(send, plan({}), {}, given as never))
+  ).toMatchObject({ ...refused, message: "Input 'server' expects an object." });
+  expect(batches).toEqual([]);
+});
+
 test("a plan of another version is refused", async () => {
   const { send, batches } = recorder();
   const later = { ...plan({}), v: 2 } as unknown as CompiledPlan;

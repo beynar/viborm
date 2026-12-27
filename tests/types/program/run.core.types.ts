@@ -53,6 +53,23 @@ export const senders = () => [
   mysqlSend(db.mysql),
 ];
 
+/** A plan of whatever a store holds takes what its caller says it does. */
+export async function aPlanThatIsNotKnown(stored: string) {
+  const send = pgSend(db.pool);
+  const actor = { userId: "u" };
+  const inputs = { ownerId: "a" };
+  const plan: CompiledPlan = JSON.parse(stored);
+  await run(send, plan);
+  await run(send, plan, inputs);
+  await run(send, plan, {}, { actor });
+  await run(send, plan, inputs, { actor });
+  await run(send, JSON.parse(stored));
+  await run(send, JSON.parse(stored), inputs);
+  await run(send, JSON.parse(stored), {}, { actor });
+  // @ts-expect-error inputs that are none
+  await run(send, plan, null);
+}
+
 export async function answers() {
   const rows = await run(pgSend(db.pool), feed, { ownerId: "a" });
   const exact: Equal<typeof rows, { id: string; at: Date }[]> = true;

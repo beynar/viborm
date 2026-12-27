@@ -81,11 +81,15 @@ export interface InputSlot {
   readonly id?: IdentifierColumn;
   /** Always present on an `enum`. */
   readonly enumValues?: readonly string[];
+  /** The only keys an `object` may have, where its schema admits no other. */
+  readonly keys?: readonly string[];
+  /** The keys an `object` must have where it is given, and may be left out whole. */
+  readonly required?: readonly string[];
 }
 
 /**
  * One value the server gives a call, never its caller: a declared input that is
- * `.bound()`, or what a rule reads of an argument the client binds.
+ * `bound:`, or a member of an argument the client binds.
  */
 export interface BoundSlot extends InputSlot {
   /** Where it is in what the server gives, where that is not its name. */
@@ -268,7 +272,7 @@ export interface PlanFingerprint {
 export interface PlanBody<
   TInput = Record<string, unknown>,
   TResult = unknown,
-  TBound = Record<never, never>,
+  TBound = Record<string, unknown>,
 > {
   readonly v: 1;
   readonly dialect: WireDialect;
@@ -300,7 +304,7 @@ export interface PlanBody<
 export interface CompiledPlan<
   TInput = Record<string, unknown>,
   TResult = unknown,
-  TBound = Record<never, never>,
+  TBound = Record<string, unknown>,
 > extends PlanBody<TInput, TResult, TBound>,
     PlanFingerprint {
   /** What it touches; `run` reads neither this nor the fingerprint. */
@@ -309,9 +313,11 @@ export interface CompiledPlan<
 
 /** What a call passes: its inputs, then what its server gives, each left out where nothing of it is required. */
 export type ProgramArguments<TInput, TBound> = [keyof TBound] extends [never]
-  ? Record<string, never> extends TInput
-    ? [inputs?: TInput]
-    : [inputs: TInput]
+  ? [keyof TInput] extends [never]
+    ? [inputs?: Record<string, never>]
+    : Record<string, never> extends TInput
+      ? [inputs?: TInput]
+      : [inputs: TInput]
   : Record<string, never> extends TBound
     ? Record<string, never> extends TInput
       ? [inputs?: TInput, server?: TBound]

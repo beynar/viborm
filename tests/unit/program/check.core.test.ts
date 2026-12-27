@@ -526,23 +526,24 @@ describe("the fingerprints of a plan", () => {
       orders({ key: "title", within: ["userId"] }),
       ["posts"],
     ],
+    // What its server gives is judged whole by every program.
     [
       "the values the server's enum has",
       reading(v.object({ role: v.enum(["a", "b"]) })),
       reading(v.object({ role: v.enum(["a", "b", "c"]) })),
-      ["people", "posts"],
+      NAMES,
     ],
     [
       "whether the server gives it each time",
       reading(v.object({ role: v.string() }, { partial: false })),
       reading(v.object({ role: v.string() })),
-      ["people", "posts"],
+      NAMES,
     ],
     [
       "whether it may give a null",
       reading(v.object({ role: v.string() })),
       reading(v.object({ role: v.nullable(v.string()) })),
-      ["people", "posts"],
+      NAMES,
     ],
   ])("of the rules, by %s", (_, before, after, expected) => {
     const [first, second] = [before(worldOf()), after(worldOf())];

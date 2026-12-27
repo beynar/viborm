@@ -182,12 +182,15 @@ export function compileProgram<TInput, TResult, TBound>(
   const read = fieldsRead(steps);
   const tableIn = (name: string) => tableOf(schema.schema[name]!);
 
-  /** Every step as statements: a row read of a table `written` is held. */
-  function lower(written: ReadonlySet<string>): Lowered {
+  /**
+   * Every step as statements: a row read of a table `written` is held. Asked
+   * `again`, it says nothing more to the static handlers.
+   */
+  function lower(written: ReadonlySet<string>, again = false): Lowered {
     const plan = new PlanState(inputs, dialect!, target, adapter.noLimitValue);
     const reader = new ProgramQueries(schema, recording(adapter, plan), plan);
     const script = new Script(plan, reader, driver);
-    const extensions = new Extensions(engine, plan, reader, steps);
+    const extensions = new Extensions(engine, plan, reader, steps, again);
     const used = new Set<number>();
     let answer: PlanAnswer = { as: "void" };
     for (const [index, asked] of steps.entries()) {
@@ -241,7 +244,7 @@ export function compileProgram<TInput, TResult, TBound>(
   // What a write reaches beyond its own rows is known once it is written.
   const { writeTables: reached } = lowered.plan;
   if (reads.some((table) => reached.has(table) && !roots.has(table)))
-    lowered = lower(new Set([...roots, ...reached]));
+    lowered = lower(new Set([...roots, ...reached]), true);
 
   const { plan, reader, script, answer } = lowered;
   const { statements, before } = script.finish();
@@ -339,7 +342,7 @@ function compileStep(
       ),
     });
   const args = admitOperation(admit, said);
-  if (!only && REQUIRED.has(operation))
+  if (!(only && answers) && REQUIRED.has(operation))
     return readRow(script, { ...step, args });
   if (!answers)
     refuse(

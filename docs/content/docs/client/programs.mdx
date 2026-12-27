@@ -96,8 +96,11 @@ const total = await countPosts();
 ```
 
 An optional or nullable input, a list that may be empty and an `"order"` each
-change the SQL. The plan holds one fragment for each form, side by side, so
-its size grows with the number of such inputs and not with their combinations.
+change the SQL. The plan holds one fragment for each form of an independent
+filter, side by side, so its size grows with the number of such inputs and not
+with their combinations. `"order"` inputs of one `orderBy` and a `take` that
+varies do depend on each other: the plan holds each combination of theirs, 64
+at most, and `define` refuses more.
 
 ## Dependent steps
 
@@ -188,10 +191,18 @@ const entry = await run(d1Send(env.DB), plan, { from: "a", to: "b", amount: 50 }
 | `sqliteSend(database)` | a `better-sqlite3` database |
 | `mysqlSend(pool)` | a `mysql2/promise` pool or connection |
 
+`pgSend` and `mysqlSend` over a single connection cannot run two programs at
+the same time: their statements would share one transaction. Give them a pool
+when calls are concurrent. It lends each program a connection of its own.
+
 There, a refusal is a `ProgramError`. Its `code` is `NOT_FOUND`, `FORBIDDEN`,
 `ASSERTION_FAILED` or `INVALID_INPUT` among others, and its `model` and
 `operation` say which step refused. An error the database raises itself is
 passed on as it came.
+
+`INVALID_RESULT` says a returned row could not be read. Rows are read after the
+transaction or batch has committed, so the program's writes are **not** rolled
+back: do not call it again as if nothing was written.
 
 **A plan contains SQL.** Whoever writes a plan decides what your database runs.
 Store plans on your server, and never accept one from a client. A client sends
@@ -234,6 +245,10 @@ await rename({ id: "p1", title: "New" }, { actor: { userId: "u1" } });
 `run` takes the same second object after the inputs:
 `run(send, plan, inputs, { actor })`.
 
+The actor is checked against its whole schema at each call, as `$as(actor)`
+checks it: an unknown key, a missing one or a value of another type is refused,
+even in a field no rule reads.
+
 For a value of your own that a caller must not choose, mark the input
 `bound:`. It moves to that second argument, and is refused among the inputs:
 
@@ -274,6 +289,10 @@ say what those were:
 | `tables` | `{ read, write }`: the tables its statements name, sorted |
 
 A change to a model the program does not touch leaves all of them as they were.
+A change to the actor's schema changes every program of the client, since each
+checks the whole actor.
+`tables` and `schemaHash` know the models of your schema: a table that only the
+text of a raw `sql` fragment names, in a subquery for example, is in neither.
 Rows a foreign key's `onDelete` changes are the database's own work, and their
 tables are not in `tables.write`.
 
@@ -294,8 +313,10 @@ const catalog = {
 const report = checkPrograms(db, catalog, previous);
 
 if (!report.ok) throw new Error("A program no longer compiles.");
-for (const { name, plan, reasons } of report.changed) {
-  await save(name, plan); // reasons: "schema", "rules", "plan"
+for (const entry of report.entries) {
+  if (entry.status === "new" || entry.status === "changed") {
+    await save(entry.name, entry.plan);
+  }
 }
 ```
 
@@ -306,7 +327,9 @@ for (const { name, plan, reasons } of report.changed) {
 | `changed` | `reasons` lists the hashes that differ |
 | `broken` | it does not compile any more; `error` says why |
 
-`report.ok` is `false` when a program is `broken`. Run it in CI, or before you
+`report.changed` lists the `changed` ones alone, so the first time you store a
+catalog it is empty: read `report.entries`, as above, to save the `new` ones
+too. `report.ok` is `false` when a program is `broken`. Run it in CI, or before you
 deploy a schema change. After you upgrade VibORM, expect programs to be
 `changed`: compile and store them again. The report covers the programs of the
 catalog you pass: a name that is only in `previous` is not reported. A default or a rule written as a
@@ -356,13 +379,14 @@ row is locked until the end.
 ## Limits
 
 - **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. `if (take > 10)` cannot depend on a call; define two programs, or use an optional input.
-- **Pass every operation to `step`.** An operation you create and neither pass to `step` nor return is not part of the program, and does not run.
+- **Pass every operation to `step`.** An operation you create and neither pass to `step` nor return would not run, so `define` refuses it.
+- **One list input for a list.** `in: [a, b]` over several inputs is refused: declare one list, `"string[]"`, and pass `in: ids`.
 - **Read-gated fields in steps.** A step cannot pass a field whose reading is gated by `permissions()` (`fields: { …: { read: … } }`) to a later step: `define` refuses it so a row's hidden value never leaks across steps.
 - **A plan is for one database.** Its SQL is written for the driver of the client that defined it. Compile again for another one.
 - **Generated values.** UUID, ULID, KSUID and nanoid keys, `now()` and `updatedAt()` are made at each call. CUID2 and a `.default(() => …)` of your own are refused where the program would need them: pass the value as an input.
 - **`upsert`** is refused where it must read the row before it writes: on MySQL, and on a model governed by `permissions()` or `softDelete()`.
 - **Tests of a server value.** A rule can test a date, decimal or bigint value for presence only. Beside a server value that may be missing, one rule makes at most 4 tests.
-- **Actor schemas** with a transform, a default, a refinement, a record or an ID domain are refused.
+- **Actor schemas** with a transform, a default, a refinement, a record, an ID domain or a rule over several keys (`requiresOneOf`, `nonEmpty`) are refused, whether a policy reads that field or not.
 - **MariaDB** has no `UUID_TO_BIN`, which a program uses to stop on MySQL. A program with a step that needs a row does not run there.
 - **`findFirstOrThrow` as a step on MySQL**, on a model with a compound key: each part of the key is read by its own statement. Under `READ COMMITTED`, an insert between two of them can mix the keys of two rows. Keep `REPEATABLE READ`, the default.
 - **No `define(tx, …)`.** A program is its own transaction, so it is defined on the root client and cannot join a `$transaction`.

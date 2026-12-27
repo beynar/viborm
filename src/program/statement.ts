@@ -92,7 +92,10 @@ export class PlanState {
     return index;
   }
   /** What the server gives at `path`, `facts` of it. */
-  given(path: readonly string[], facts: InputFacts): Given {
+  given(
+    path: readonly string[],
+    facts: Omit<BoundSlot, "name" | "path">
+  ): Given {
     const name = path.join(".");
     const index = this.slots.push({
       name,

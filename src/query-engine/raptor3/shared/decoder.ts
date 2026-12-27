@@ -599,10 +599,10 @@ function compileScalarValue(
     case "date":
       if (leaf.period) return decodePeriod;
       return (value) => {
-        if (value instanceof Date)
-          return value.getTime() % 864e5 === 0
-            ? (instantOf(value) ?? bad())
-            : bad();
+        if (value instanceof Date) {
+          const day = instantOf(value);
+          return day && day.getTime() % 864e5 === 0 ? day : bad();
+        }
         const match = matchText(DATE_TEXT, value);
         return (
           (match &&
@@ -663,10 +663,12 @@ function compileList(
           ? providerArrayMembers(value)
           : JSON.parse(value);
     if (!isArr(items)) refuseResult(leaf.type, "not an array");
-    return items.map((item, index) => {
+    const members = new Array<unknown>(items.length);
+    for (let index = 0; index < items.length; index++) {
       if (!hasOwn(items, index)) refuseResult(leaf.type, "sparse array");
-      return readMember(item);
-    });
+      members[index] = readMember(items[index]);
+    }
+    return members;
   };
 }
 

@@ -8,10 +8,10 @@ import type { AnyDriver } from "@drivers/exports";
 import { MySQL2Driver } from "@drivers/mysql2";
 import { PgDriver } from "@drivers/pg";
 import { SQLite3Driver } from "@drivers/sqlite3";
-import { ValidationError } from "@errors";
+import { NotFoundError, ValidationError } from "@errors";
 import { s } from "@schema";
 import { type CompiledPlan, define, type InputShape } from "@src/program";
-import { sqliteSend } from "@src/program/run-entry";
+import { run, sqliteSend } from "@src/program/run-entry";
 import {
   programWriteClient,
   programWrites,
@@ -588,6 +588,40 @@ describe("a handle", () => {
       })
     ).toMatch(message);
   });
+  test("passes on a field that has the name of what a protocol asks for", async () => {
+    const other = new Database(":memory:");
+    const odd = s
+      .model({
+        id: s.int().id(),
+        then: s.string(),
+        toJSON: s.string(),
+      })
+      .map("protocols");
+    const client = createClient({
+      schema: { odd },
+      driver: new SQLite3Driver({ client: other }),
+    });
+    await syncLiveSchema(client);
+    await client.odd.create({ data: { id: 1, then: "next", toJSON: "data" } });
+    const copied = define(client, (step) => {
+      const row = step(client.odd.findUniqueOrThrow({ where: { id: 1 } }));
+      return step(
+        client.odd.create({
+          data: { id: 2, then: row.toJSON, toJSON: row.then },
+        })
+      );
+    });
+    const copy = { id: 2, then: "data", toJSON: "next" };
+    expect(await copied()).toEqual(copy);
+    await client.odd.delete({ where: { id: 2 } });
+    const plan = JSON.parse(JSON.stringify(copied.compile()));
+    expect(await run(sqliteSend(other), plan)).toEqual(copy);
+  });
+  test("passes on nothing its model inherits", () => {
+    expect(handled((row) => row.constructor)).toMatch(
+      "has no scalar field 'constructor'"
+    );
+  });
   test("names the first of all rows", () => {
     expect(
       refusal({}, (_, step, client) => {
@@ -622,6 +656,23 @@ describe("a handle", () => {
   });
 });
 
+test("a required row alone, answered with nothing, is there or stops the program", async () => {
+  const there = define(db, { id: "string" }, (where, step) => {
+    step(db.account.findUniqueOrThrow({ where }));
+  });
+  const first = define(db, { id: "string" }, (where, step) => {
+    step(db.account.findFirstOrThrow({ where }));
+  });
+  await db.account.deleteMany();
+  await db.account.create({
+    data: { id: "a", ownerId: "o", email: "a@x", balance: 1 },
+  });
+  for (const asserted of [there, first]) {
+    expect(await asserted({ id: "a" })).toBeUndefined();
+    await expect(asserted({ id: "none" })).rejects.toThrow(NotFoundError);
+  }
+});
+
 describe("refused when the program is defined", () => {
   const A = { id: "a", email: "a@x" };
   test.each<[string, InputShape, Build, string]>([
@@ -648,6 +699,16 @@ describe("refused when the program is defined", () => {
         step(Promise.resolve(1));
       },
       "A program describes operations of a model",
+    ],
+    [
+      "an operation added twice",
+      {},
+      (_, step, c) => {
+        const op = c.owner.create({ data: A });
+        step(op);
+        return op;
+      },
+      "An operation can only be added to a program once",
     ],
     [
       "another client's step",

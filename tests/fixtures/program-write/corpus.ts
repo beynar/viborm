@@ -366,7 +366,7 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
     direct: (tx: Client, args: ProgramInput<TShape>) => Promise<unknown>,
     refused = false
   ) => {
-    const program = define(db, shape as InputShape, build as never);
+    const program = define(db, shape, build as never);
     add(name, program as never, calls as never, direct as never, refused);
   };
   const add = (

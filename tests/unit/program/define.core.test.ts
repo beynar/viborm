@@ -338,10 +338,142 @@ describe("an input is declared", () => {
   });
 });
 
+describe("the names of the inputs", () => {
+  const count = () => db.author.count();
+  test("are never symbols, which no call could give", () => {
+    const shape = { [Symbol("x")]: "int" } as unknown as InputShape;
+    expect(() => define(db, shape, count)).toThrow(
+      "Input 'Symbol(x)' is a symbol or not enumerable"
+    );
+  });
+  test("are never hidden", () => {
+    const shape = Object.defineProperty({}, "x", { value: "int" });
+    expect(() => define(db, shape, count)).toThrow(
+      "Input 'x' is a symbol or not enumerable"
+    );
+  });
+  test("make one plan in whatever order they are written", () => {
+    const named = (shape: InputShape) =>
+      define(db, shape, ({ id, title, org, at }: Anything) =>
+        db.author.findMany({
+          where: { name: title, age: id, nick: org, createdAt: at },
+        })
+      ).compile();
+    const one = named({
+      title: "string",
+      id: "int",
+      org: "bound:string",
+      at: "bound:dateTime",
+    });
+    const other = named({
+      at: "bound:dateTime",
+      id: "int",
+      org: "bound:string",
+      title: "string",
+    });
+    expect(other).toEqual(one);
+    expect(other.id).toBe(one.id);
+  });
+});
+
+describe("what describes a program", () => {
+  /** What is refused of `define`, and the rows it leaves of how many. */
+  const attempted = async (define: () => unknown) => {
+    const before = await db.post.count();
+    let refused: unknown;
+    try {
+      define();
+    } catch (error) {
+      refused = (error as Error).message;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return { refused, left: await db.post.count(), before };
+  };
+  test("is synchronous, and never runs what it describes", async () => {
+    const refused = "A program builder must be synchronous, not async.";
+    const emptied = async () => db.post.deleteMany({});
+    for (const described of [[emptied], [{}, emptied]]) {
+      const { before, ...after } = await attempted(() =>
+        define(db, ...(described as [never]))
+      );
+      expect(before).toBeGreaterThan(0);
+      expect(after).toEqual({ refused, left: before });
+    }
+  });
+  test("leaves no operation out", async () => {
+    const { before, ...after } = await attempted(() =>
+      define(db, { id: "string", age: "int" }, ({ id, age }, step) => {
+        step(db.author.updateMany({ where: { id }, data: { age } }));
+        db.post.deleteMany({});
+      })
+    );
+    expect(after).toEqual({
+      refused:
+        "'post.deleteMany' is created and left out of the program: pass it to `step`, or return it.",
+      left: before,
+    });
+    expect(() =>
+      define(db, () => {
+        db.author.findFirstOrThrow();
+        return db.author.count();
+      })
+    ).toThrow("'author.findFirstOrThrow' is created and left out");
+  });
+  test("may define another, and ask another client something else", async () => {
+    const other = programReadClient(new SQLite3Driver({ client: raw }));
+    let inner: (() => Promise<number>) | undefined;
+    const outer = define(db, (step) => {
+      step(db.author.findFirstOrThrow());
+      inner = define(db, () => db.post.count());
+      other.author.findMany();
+      return db.author.count();
+    });
+    expect(await outer()).toBe(await db.author.count());
+    expect(await inner!()).toBe(await db.post.count());
+    // What an inner one forgets is said of it, and the outer still listens.
+    expect(() =>
+      define(db, () => {
+        define(db, () => db.post.count());
+        db.post.findMany();
+        return db.author.count();
+      })
+    ).toThrow("'post.findMany' is created and left out");
+  });
+  test("names what its own function is given alone", () => {
+    const why =
+      "An input or a step of another program has no value in this one";
+    let input: Anything;
+    let handle: Anything;
+    define(db, { a: "int", id: "string" }, (args, step) => {
+      input = args;
+      handle = step(db.author.findUniqueOrThrow({ where: { id: args.id } }));
+      return db.author.count({ where: { age: args.a } });
+    });
+    const other = (build: (step: any) => unknown) => () =>
+      define(db, { x: "string", y: "int" }, ({ x, y }, step) => {
+        step(db.author.findFirstOrThrow({ where: { id: x, age: y } }));
+        return build(step) as never;
+      });
+    expect(other(() => handle)).toThrow(why);
+    const where = { id: handle!.id };
+    expect(other(() => db.author.findMany({ where }))).toThrow(why);
+    expect(
+      other((step) => step(db.author.updateMany({ where, data: { age: 1 } })))
+    ).toThrow(why);
+    expect(
+      other(() => db.author.findMany({ where: { AND: [{ id: input!.id }] } }))
+    ).toThrow(why);
+    expect(other(() => db.author.count())).not.toThrow();
+  });
+});
+
 describe("a program without inputs is described alone", () => {
   test("as one operation", async () => {
     const counted = define(db, () => db.author.count());
     expect(await counted()).toBe(await db.author.count());
+    expect(await counted({})).toBe(await db.author.count());
+    for (const given of [123, null, "a", []])
+      await expect(counted(given as never)).rejects.toThrow(ValidationError);
     expect(counted.compile()).toEqual(
       define(db, {}, () => db.author.count()).compile()
     );
@@ -510,6 +642,12 @@ const custom = (driver: AnyDriver) =>
 
 describe("refused when the program is defined", () => {
   test.each<[string, InputShape, (inputs: Anything) => unknown, string]>([
+    [
+      "a member of a list",
+      { x: "string", y: "string" },
+      ({ x, y }) => ({ where: { name: { in: [x, y] } } }),
+      "'x' at 'where.name.in.0' cannot stand there",
+    ],
     [
       "a selected field",
       { x: "boolean" },

@@ -150,6 +150,34 @@ describe("a serialized shape", () => {
   });
 });
 
+describe("a value its driver made", () => {
+  const dateOf = compileReader(leaf("date"), { profile: {} });
+  test("a date is one reading of its instant", () => {
+    const midnight = Date.UTC(2024, 0, 2);
+    /** A `Date` that says another instant each time it is asked. */
+    class Moving extends Date {
+      asked = 0;
+      override getTime(): number {
+        return midnight + 1000 * this.asked++;
+      }
+    }
+    const moving = new Moving(midnight);
+    const day = dateOf(moving) as Date;
+    expect(moving.asked).toBe(1);
+    expect(day.getTime()).toBe(midnight);
+    expect(() => dateOf(new Date(midnight + 1))).toThrow("date");
+    expect(() => dateOf(new Date(Number.NaN))).toThrow("date");
+  });
+  test("a list has every member it counts", () => {
+    const list = compileReader(leaf("string", { list: true }), { profile: {} });
+    expect(list(["a", "b"])).toEqual(["a", "b"]);
+    const sparse = expect.objectContaining({ reason: "sparse array" });
+    expect(() => list(new Array(2))).toThrow(sparse);
+    // biome-ignore lint/suspicious/noSparseArray: what is refused.
+    expect(() => list(["a", , "b"])).toThrow(sparse);
+  });
+});
+
 describe("the engine's words for what the decoder refuses", () => {
   const failure = (error: unknown) =>
     SqlOperationContext.prototype.failure.call(

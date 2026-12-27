@@ -428,6 +428,17 @@ describe("decimal value: the properties the ORM rests on", () => {
     }
   });
 
+  test("its text is read of a member of the family alone", () => {
+    for (const impostor of [
+      { value: "oops" },
+      Object.create(Decimal.prototype),
+      new Proxy(new Decimal("1.25"), {}),
+    ])
+      expect(() => Decimal.prototype.toString.call(impostor)).toThrow(
+        TypeError
+      );
+  });
+
   test("the canonical seam reads the value, not its prototype", () => {
     const value = fromCanonical("-12.34");
     const descriptor = Object.getOwnPropertyDescriptor(

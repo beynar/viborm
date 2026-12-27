@@ -102,6 +102,7 @@ export class TestTransactionOperation<T> implements PromiseLike<T> {
     testTransactionOperationOwner = Object.freeze({
       clientId: (operation) => operation.#owner.clientId(operation.#capability),
       scopeId: (operation) => operation.#owner.scopeId(operation.#capability),
+      bound: (operation) => operation.#owner.bound(operation.#capability),
       model: (operation) => operation.#owner.model(operation.#capability),
       operation: (operation) =>
         operation.#owner.operation(operation.#capability),

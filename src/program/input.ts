@@ -46,8 +46,16 @@ export type InputObject =
       readonly nullable?: boolean;
       readonly list?: boolean;
       readonly bound?: boolean;
+      readonly values?: never;
     }
-  | { readonly type: "order"; readonly optional?: boolean }
+  | {
+      readonly type: "order";
+      readonly optional?: boolean;
+      readonly nullable?: never;
+      readonly list?: never;
+      readonly bound?: never;
+      readonly values?: never;
+    }
   | {
       readonly type: "enum";
       readonly values: readonly [string, ...string[]];
@@ -63,20 +71,26 @@ export type InputSpec =
   | readonly [string, ...string[]]
   | InputObject;
 
-export type InputShape = Readonly<Record<string, InputSpec>>;
+export type InputShape = Readonly<Record<string, InputSpec>> & {
+  readonly [name: symbol]: never;
+};
 
-/** What spells each modifier: a text's own mark, or an object's `true`. */
+/** How a text spells each modifier. */
 interface Marks {
-  readonly optional: `${string}?` | { readonly optional: true };
-  readonly nullable: `${string} | null${string}` | { readonly nullable: true };
-  readonly list: `${string}[]${string}` | { readonly list: true };
-  readonly bound: `bound:${string}` | { readonly bound: true };
+  readonly optional: `${string}?`;
+  readonly nullable: `${string} | null${string}`;
+  readonly list: `${string}[]${string}`;
+  readonly bound: `bound:${string}`;
 }
 
-/** Whether `TSpec` says so; `boolean` of a spec that is not known. */
+/** Whether `TSpec` says so; `boolean` of a spec, or a flag, that is not known. */
 type Says<TSpec, TMark extends keyof Marks> = TSpec extends Marks[TMark]
   ? true
-  : false;
+  : TSpec extends { readonly [K in TMark]?: infer TFlag }
+    ?
+        | (true extends TFlag ? true : never)
+        | ([TFlag] extends [true] ? never : false)
+    : false;
 
 /** The inputs that do, or do not, say `TMark`: both, of a name not known. */
 type Saying<
@@ -115,15 +129,23 @@ type MemberOf<TSpec> = TSpec extends
 
 type ValueOf<TSpec> = TSpec extends unknown
   ?
-      | (Says<TSpec, "list"> extends true ? MemberOf<TSpec>[] : MemberOf<TSpec>)
-      | (Says<TSpec, "nullable"> extends true ? null : never)
+      | (true extends Says<TSpec, "list"> ? MemberOf<TSpec>[] : never)
+      | (false extends Says<TSpec, "list"> ? MemberOf<TSpec> : never)
+      | (true extends Says<TSpec, "nullable"> ? null : never)
   : never;
+
+/** The inputs a call may leave out: those of a side not known, for one. */
+type Omissible<TShape extends InputShape> =
+  | Saying<TShape, "optional">
+  | {
+      [K in keyof TShape]: boolean extends Says<TShape[K], "bound"> ? K : never;
+    }[keyof TShape];
 
 /** One key an input, `?` where it may be left out. */
 export type ProgramValues<TShape extends InputShape> = {
-  [K in Exclude<keyof TShape, Saying<TShape, "optional">>]: ValueOf<TShape[K]>;
+  [K in Exclude<keyof TShape, symbol | Omissible<TShape>>]: ValueOf<TShape[K]>;
 } & {
-  [K in Saying<TShape, "optional">]?: ValueOf<TShape[K]> | undefined;
+  [K in Omissible<TShape>]?: ValueOf<TShape[K]> | undefined;
 } extends infer TInput
   ? { [K in keyof TInput]: TInput[K] }
   : never;
@@ -137,20 +159,6 @@ export type ProgramInput<TShape extends InputShape> = ProgramValues<
 export type ProgramBound<TShape extends InputShape> = ProgramValues<
   Pick<TShape, Saying<TShape, "bound">>
 >;
-
-/** Every key an object that says `TSpec` may have. */
-type KeyFor<TSpec, TForm = InputObject> = TForm extends unknown
-  ? TSpec extends TForm
-    ? keyof TForm
-    : never
-  : never;
-
-/** Refuses a key no input has, which an inferred shape would otherwise keep. */
-export type ExactShape<TShape extends InputShape> = {
-  readonly [K in keyof TShape]: TShape[K] extends InputObject
-    ? { readonly [TKey in Exclude<keyof TShape[K], KeyFor<TShape[K]>>]: never }
-    : unknown;
-};
 
 const SCALAR_KINDS: Readonly<Record<ScalarInputType, InputKind>> = {
   string: "string",
@@ -234,10 +242,13 @@ export function parseInputSpec(name: string, spec: unknown): InputFacts {
 export class Hole {
   readonly input: number;
   readonly name: string;
+  /** The program it is of. */
+  readonly owner: symbol;
 
-  constructor(index: number, name: string) {
+  constructor(index: number, name: string, owner: symbol) {
     this.input = index;
     this.name = name;
+    this.owner = owner;
   }
 
   [Symbol.toPrimitive](): never {

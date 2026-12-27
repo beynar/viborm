@@ -123,6 +123,26 @@ type CreatePendingOperation = <T>(
 
 let createPendingOperationFriend: CreatePendingOperation;
 
+type PendingOperationObserver = (operation: PendingOperation<unknown>) => void;
+let observeCreated: PendingOperationObserver | undefined;
+
+/**
+ * What the synchronous `run` answers, `onCreated` told of each operation
+ * created meanwhile. An inner call hears its own alone.
+ */
+export function observePendingOperations<T>(
+  onCreated: PendingOperationObserver,
+  run: () => T
+): T {
+  const outer = observeCreated;
+  observeCreated = onCreated;
+  try {
+    return run();
+  } finally {
+    observeCreated = outer;
+  }
+}
+
 let pendingOperationTransactionOwner: TransactionOperationOwner<
   PendingOperation<unknown>
 >;
@@ -176,8 +196,8 @@ export class PendingOperation<T>
       options?: PrepareOptions,
       prepareInput?: PrepareOperationInput,
       prepareWriteOutcomeRegistration?: PrepareWriteOutcomeRegistration
-    ) =>
-      new PendingOperation<T>(
+    ) => {
+      const created = new PendingOperation<T>(
         pendingOperationConstruction,
         engine,
         model,
@@ -189,9 +209,13 @@ export class PendingOperation<T>
           : { prepare: prepareInput, status: "pending" },
         prepareWriteOutcomeRegistration
       );
+      if (observeCreated !== undefined) observeCreated(created);
+      return created;
+    };
     pendingOperationTransactionOwner = Object.freeze({
       clientId: (operation) => operation.#clientId,
       scopeId: (operation) => operation.#scopeId,
+      bound: (operation) => operation.#engine.bound,
       model: (operation) => operation.#modelName,
       operation: (operation) => operation.#operation,
       context: (operation) => operation.#attribution,

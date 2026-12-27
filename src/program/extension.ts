@@ -39,7 +39,7 @@ import { sampleOf } from "./payload";
 import { CALL_INSTANT, FALSE, type ProgramQueries, TRUE } from "./queries";
 import type { PlanState } from "./statement";
 import { type Admit, type Given, refuse, Token, tokensIn } from "./token";
-import type { InputKind } from "./types";
+import type { BoundSlot, InputKind } from "./types";
 
 /** One operation as its client's extensions leave it. */
 export interface Extended {
@@ -62,14 +62,18 @@ export class Extensions {
   readonly #reader: ProgramQueries;
   readonly #omit: ClientOmitResolver | undefined;
   readonly #server: ServerValues | undefined;
+  /** The static handlers were asked already. */
+  readonly #again: boolean;
   readonly #domains = new WeakMap<RowDomain, RowDomain>();
 
   constructor(
     { extensionChain: chain }: QueryEngine,
     plan: PlanState,
     reader: ProgramQueries,
-    steps: readonly Asked[]
+    steps: readonly Asked[],
+    again: boolean
   ) {
+    this.#again = again;
     this.#chain = chain;
     this.#plan = plan;
     this.#reader = reader;
@@ -110,7 +114,8 @@ export class Extensions {
       this.#server!.values
     ) ?? { args: given, values: undefined };
     // Each says once what it says of every call, and sets no argument.
-    for (const handler of chain.call?.handlers(name, operation) ?? [])
+    const handlers = this.#again ? [] : chain.call?.handlers(name, operation);
+    for (const handler of handlers ?? [])
       chain.call!.apply(
         operation,
         shownTo(handler.extension, args) as Input,
@@ -300,9 +305,17 @@ function requireStatic(chain: ResolvedExtensionChain): void {
 /** The members of a validation schema a value is read by. */
 interface Walked {
   readonly type?: string;
+  /** It may be left out of the object that holds it. */
+  readonly acceptsUndefined?: boolean;
   readonly entries?: Readonly<Record<string, Walked>>;
   readonly options?: {
     readonly partial?: boolean;
+    readonly strict?: boolean;
+    readonly omit?: readonly string[];
+    readonly atLeast?: readonly string[];
+    readonly nonEmpty?: boolean;
+    readonly requiresOneOf?: unknown;
+    readonly requiresOneOfKeySets?: unknown;
     readonly array?: boolean;
     readonly optional?: boolean;
     readonly nullable?: boolean;
@@ -347,9 +360,8 @@ const TESTED: ReadonlySet<InputKind> = new Set([
 ]);
 
 /**
- * What the client would bind, as rules read it: each member a rule reads is a
- * slot of the plan, made where it is first read, so a program asks its server
- * for what its rules read and nothing more.
+ * What the client would bind, as rules read it: each member is a slot of the
+ * plan, read or not, so a call is refused what the client refuses to bind.
  */
 class ServerValues {
   readonly values: AdmittedArgs;
@@ -389,10 +401,8 @@ class ServerValues {
       }
       const demanded =
         required === true || required?.some((model) => models.has(model));
-      const read = this.#member(schema, [name], demanded ? {} : OPTIONAL);
-      // It is there or the call is refused, whatever the rules read of it.
-      const value = read();
-      this.settled(value);
+      const value = this.#member(schema, [name], demanded ? {} : OPTIONAL)();
+      this.#admitted(value);
       members.push([name, always(value)]);
     }
     this.values = this.#object(members);
@@ -407,6 +417,13 @@ class ServerValues {
     return whole ? whole() : value;
   }
 
+  /** Makes a slot of `value` and of every member of it. */
+  #admitted(value: unknown): void {
+    if (this.settled(value) !== value)
+      for (const member of Object.values(value as object))
+        this.#admitted(member);
+  }
+
   #object(members: readonly (readonly [string, () => unknown])[]): Input {
     const object = {};
     for (const [name, get] of members)
@@ -417,13 +434,16 @@ class ServerValues {
   #leaf(
     path: readonly string[],
     kind: InputKind,
-    facts: Omit<InputFacts, "kind"> = {}
+    facts: Omit<BoundSlot, "name" | "path" | "kind"> = {}
   ): () => Given {
     let token: Given | undefined;
     return () => (token ??= this.#plan.given(path, { kind, ...facts }));
   }
 
-  /** What reads `schema`'s value at `path`; its own code is refused, read or not. */
+  /**
+   * What reads `schema`'s value at `path`; its own code is refused, read or
+   * not. What holds it says whether it may be absent.
+   */
   #member(
     schema: Walked,
     path: readonly string[],
@@ -435,7 +455,7 @@ class ServerValues {
       if (schema.default !== undefined) custom(at);
       return this.#member(schema.wrapped!, path, {
         ...absent,
-        [type]: true,
+        ...(type === "nullable" && { nullable: true }),
       });
     }
     const own =
@@ -446,7 +466,6 @@ class ServerValues {
     if (type === "pipe" || (own && !schema.plain)) custom(at);
     const facts = {
       ...absent,
-      ...(options.optional && OPTIONAL),
       ...(options.nullable && { nullable: true as const }),
     };
     const unread = () =>
@@ -454,15 +473,42 @@ class ServerValues {
         `A program cannot take '${at}' from its server: its rules may read scalars, lists of them and the members of objects.`
       );
     if (type === "object" && !options.array) {
-      const inside =
-        options.partial === false ? facts : { ...facts, ...OPTIONAL };
-      const object = this.#object(
-        Object.entries(schema.entries!).map(([key, entry]) => [
-          key,
-          this.#member(entry, [...path, key], inside),
-        ])
+      const { partial, strict, omit, atLeast } = options;
+      if (
+        options.nonEmpty ||
+        options.requiresOneOf ||
+        options.requiresOneOfKeySets
+      )
+        refuse(
+          `The schema of '${at}' judges its keys together, which a program cannot: say of each whether it is optional.`
+        );
+      const keys = Object.keys(schema.entries!).filter(
+        (key) => !omit?.includes(key)
       );
-      this.#objects.set(object, this.#leaf(path, "object", facts));
+      const required: string[] = [];
+      // Without the object there is no member, whatever is required of one.
+      const whole = !(facts.optional || facts.nullable);
+      const object = this.#object(
+        keys.map((key) => {
+          const entry = schema.entries![key]!;
+          const asked =
+            !entry.acceptsUndefined &&
+            (partial === false || atLeast?.includes(key));
+          if (asked && !whole) required.push(key);
+          return [
+            key,
+            this.#member(entry, [...path, key], asked && whole ? {} : OPTIONAL),
+          ];
+        })
+      );
+      this.#objects.set(
+        object,
+        this.#leaf(path, "object", {
+          ...facts,
+          ...(strict !== false && { keys }),
+          ...(required.length > 0 && { required }),
+        })
+      );
       return always(object);
     }
     if (type === "array") {

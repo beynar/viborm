@@ -295,9 +295,12 @@ function mysqlSession(connection: MySQLConnection): Session {
         ),
         typeCast: mysqlTextCast,
       });
-      if (Array.isArray(answered)) return { rows: answered };
-      const { affectedRows } = answered as { affectedRows: number };
-      return { rows: [], rowCount: affectedRows };
+      return Array.isArray(answered)
+        ? { rows: answered }
+        : {
+            rows: [],
+            rowCount: (answered as { affectedRows: number }).affectedRows,
+          };
     },
     control: (verb) => connection.query(verb),
   };

@@ -335,7 +335,7 @@ export function readsOf(db: Parameters<typeof define>[0]) {
     calls: readonly ProgramInput<TShape>[],
     direct: (args: ProgramInput<TShape>) => PromiseLike<TResult> = build
   ) => {
-    const program = define(db, shape as InputShape, build as never);
+    const program = define(db, shape, build as never);
     // What a call takes is not known of a shape that is not.
     const call = program as unknown as (
       inputs: ProgramInput<TShape>

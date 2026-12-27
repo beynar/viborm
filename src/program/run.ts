@@ -94,9 +94,9 @@ type Bind = (values: Values, each?: boolean) => unknown;
 
 /** What a plan answers alike for every call. */
 interface Prepared {
-  readonly names: ReadonlySet<string>;
+  readonly names: readonly string[];
   /** What the server may give, by its own names. */
-  readonly roots: ReadonlySet<string | undefined>;
+  readonly roots: readonly (string | undefined)[];
   readonly binds: readonly Bind[];
   /** The reader of the rows, for what this call chose. No answer of rows, none. */
   readonly reader?: (chosen: readonly string[]) => Reader;
@@ -111,7 +111,11 @@ const preparedPlans = new WeakMap<Plan, Prepared>();
  * value is refused before anything is sent; an error of `send` is not touched,
  * but where a guard of the plan failed.
  */
-export async function run<TInput, TResult, TBound>(
+export async function run<
+  TInput = Record<string, unknown>,
+  TResult = unknown,
+  TBound = Record<string, unknown>,
+>(
   send: Send,
   plan: PlanBody<TInput, TResult, TBound>,
   ...given: ProgramArguments<NoInfer<TInput>, NoInfer<TBound>>
@@ -145,11 +149,11 @@ export async function run<TInput, TResult, TBound>(
 function prepare(plan: Plan): Prepared {
   const { profile, answer, bound = [], scopes } = plan;
   return {
-    names: new Set(plan.inputs.map((slot) => slot.name)),
-    roots: new Set([
+    names: plan.inputs.map((slot) => slot.name),
+    roots: [
       scopes && "scopes",
       ...bound.map(({ name, path = [name] }) => path[0]),
-    ]),
+    ],
     binds: plan.binds.map((bind, index) => prepareBind(bind, plan, index)),
     ...("shape" in answer && {
       reader: prepareReader(answer.shape, {
@@ -295,11 +299,13 @@ function admitted(
   inputs: Given,
   server: Given
 ): Values {
-  for (const name of Object.keys(inputs))
-    if (!names.has(name)) refuseInput(name, "is not an input of this program");
-  for (const name of Object.keys(server))
-    if (!roots.has(name))
-      refuseInput(name, "is nothing this program takes from its server");
+  requireRecord(inputs, "inputs", names, "is not an input of this program");
+  requireRecord(
+    server,
+    "server",
+    roots,
+    "is nothing this program takes from its server"
+  );
   const held = scopes
     ? { ...server, scopes: scopesAllowed(scopes, own(server, "scopes")) }
     : server;
@@ -309,15 +315,24 @@ function admitted(
   ];
 }
 
+/** Refuses a `value` that is no object, or has a key that is none of `keys`. */
+function requireRecord(
+  value: unknown,
+  path: string,
+  keys: readonly unknown[] | undefined,
+  problem: string,
+  within = ""
+): asserts value is Given {
+  if (!isRecord(value)) refuseInput(path, "expects an object");
+  for (const key of Object.keys(value))
+    if (keys && !keys.includes(key)) refuseInput(within + key, problem);
+}
+
 /** What `held` has at the slot's path, nothing where the way to it stops. */
 function valueAt({ name, path = [name] }: BoundSlot, held: Given): unknown {
   let value: unknown = held;
-  for (const [depth, key] of path.entries()) {
-    if (value === undefined || value === null) return undefined;
-    if (!isRecord(value))
-      refuseInput(path.slice(0, depth).join("."), "expects an object");
-    value = own(value, key);
-  }
+  // An object on the way is a slot before its members, and is one by now.
+  for (const key of path) value = value ? own(value, key) : undefined;
   return value;
 }
 
@@ -432,7 +447,11 @@ function admitKind(
     case "blob":
       return isUint8Array(value) ? value : refuse("a Uint8Array");
     case "object":
-      return isRecord(value) ? value : refuse("an object");
+      requireRecord(value, path, slot.keys, "is unknown", `${path}.`);
+      for (const key of slot.required ?? [])
+        if (own(value, key) === undefined)
+          refuseInput(`${path}.${key}`, "is required");
+      return value;
     default: {
       const admitted = kind === "order" ? ["asc", "desc"] : slot.enumValues!;
       return admitted.includes(value as string)
@@ -556,7 +575,8 @@ function attributed(
     readonly cause?: Partial<Error>;
   };
   const named = ASSERTION_SENTINEL.exec(`${message} ${cause?.message}`);
-  const guard = guards.find((_, index) => String(index) === named?.[1]);
+  // By its text: an assertion of no number names no guard, where `Number("")` is 0.
+  const guard = guards[named?.[1] as unknown as number];
   if (!guard) return error;
   const { kind, model, operation, relation: path, reason } = guard;
   const facts = { model, operation, cause: error };
@@ -600,8 +620,8 @@ function answer(
     if (plan.as === "many") {
       const { reversed } = plan;
       const records = rows.map((row) => read(row));
-      return reversed === true ||
-        (typeof reversed === "number" && chosen[reversed] === "neg")
+      // What is no choice names no answer.
+      return reversed === true || chosen[reversed as number] === "neg"
         ? records.reverse()
         : records;
     }
@@ -615,7 +635,7 @@ function answer(
   const { required, empty } = plan;
   if (required) throw missing(required);
   // The caller owns its answer, so an empty record is a fresh one.
-  return typeof empty === "object" && empty !== null ? {} : empty;
+  return empty && {};
 }
 
 /** The refusal a caller sees for what the decoder could not read. */

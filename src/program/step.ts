@@ -3,6 +3,7 @@
 import type { PendingOperation } from "@query-engine/pending-operation";
 import type { Decimal } from "@validation/primitives/decimal-value";
 import type { Asked } from "./compile";
+import { Hole } from "./input";
 import { refuse } from "./token";
 
 /**
@@ -83,10 +84,12 @@ const unknownYet = (label: string): never => {
 export class StepRef {
   readonly step: number;
   readonly field: string;
+  readonly owner: symbol;
 
-  constructor(step: number, field: string) {
+  constructor(step: number, field: string, owner: symbol) {
     this.step = step;
     this.field = field;
+    this.owner = owner;
   }
   [Symbol.toPrimitive](): never {
     return unknownYet(`Step ${this.step}'s '${this.field}'`);
@@ -96,31 +99,45 @@ export class StepRef {
   }
 }
 
-/** The step each handle stands for. */
-const steps = new WeakMap<object, number>();
-export const stepOf = (value: unknown): number | undefined =>
+/** The step each handle stands for, and the program it is of. */
+const steps = new WeakMap<object, { index: number; owner: symbol }>();
+const handled = (value: unknown) =>
   typeof value === "object" && value !== null ? steps.get(value) : undefined;
+export const stepOf = (value: unknown): number | undefined =>
+  handled(value)?.index;
 
-/** What stands for step `index`, `asked`: each field of its row, once. */
-export function stepHandle(index: number, asked: Asked): object {
+/** The program `value` stands for something of, where it does. */
+export const ownerOf = (value: unknown): symbol | undefined =>
+  value instanceof Hole || value instanceof StepRef
+    ? value.owner
+    : handled(value)?.owner;
+
+/**
+ * What stands for step `index` of the program `owner`, `asked`: each field of
+ * its row, once.
+ */
+export function stepHandle(index: number, asked: Asked, owner: symbol): object {
   const refs = new Map<string, StepRef>();
   const unknown = (): never => unknownYet(`Step ${index}`);
   const handle = new Proxy(new StepTarget(), {
     ownKeys: unknown,
     get(_, name) {
-      // Whoever awaits a value asks it for `then`, whoever prints it for its tag.
-      if (name === "then" || name === Symbol.toStringTag) return undefined;
-      if (typeof name === "symbol" || name === "toJSON") return unknown();
+      // A field first: one may have the name of what a protocol asks for.
+      if (typeof name === "symbol" || !Object.hasOwn(asked.scalars, name)) {
+        // Whoever awaits a value asks it for `then`, whoever prints it for its tag.
+        if (name === "then" || name === Symbol.toStringTag) return undefined;
+        if (typeof name === "symbol" || name === "toJSON") return unknown();
+      }
       let ref = refs.get(name);
       if (!ref) {
         requireField(index, asked, name);
-        ref = new StepRef(index, name);
+        ref = new StepRef(index, name, owner);
         refs.set(name, ref);
       }
       return ref;
     },
   });
-  steps.set(handle, index);
+  steps.set(handle, { index, owner });
   return handle;
 }
 
@@ -142,11 +159,10 @@ function requireField(
     select?: Record<string, unknown>;
     omit?: Record<string, unknown>;
   };
-  const scalar = scalars[field];
-  if (!scalar) cannot(`has no scalar field '${field}'`);
+  if (!Object.hasOwn(scalars, field)) cannot(`has no scalar field '${field}'`);
   if ((select && select[field] !== true) || omit?.[field] === true)
     cannot(`does not select '${field}'`);
-  const { type, array } = scalar["~"].state;
+  const { type, array } = scalars[field]!["~"].state;
   if (array || !PASSED_ON.has(type))
     cannot(
       `cannot pass on '${field}': no text names the value of ${array ? "a list" : `a ${type}`} exactly`
