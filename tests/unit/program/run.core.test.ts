@@ -1014,6 +1014,18 @@ describe("the answer", () => {
       code: "INVALID_RESULT",
       message: "Expected 1 results.",
     });
+    expect(
+      await refusalOf(run(async () => [{}] as never, voidPlan))
+    ).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 1 results.",
+    });
+    expect(
+      await refusalOf(run(async () => [{ rows: null }] as never, plan({})))
+    ).toMatchObject({
+      code: "INVALID_RESULT",
+      message: "Expected 1 results.",
+    });
   });
 });
 
@@ -1373,6 +1385,33 @@ describe("plans of one group", () => {
         runMany(
           send,
           inherited as unknown as readonly [readonly [ReturnType<typeof plan>]]
+        )
+      )
+    ).toMatchObject({
+      code: "UNSUPPORTED_VERSION",
+      step: 1,
+      meta: { plan: 1 },
+    });
+    // An input getter shrinking `entries.length` cannot hide a trailing hole.
+    // biome-ignore lint/suspicious/noSparseArray: intentional sparse array mutated by getter.
+    const shrinking: unknown[] = [
+      [
+        plan(byX),
+        {
+          get x() {
+            shrinking.length = 1;
+            return 1;
+          },
+        },
+      ],
+      ,
+      [plan({})],
+    ];
+    expect(
+      await refusalOf(
+        runMany(
+          send,
+          shrinking as unknown as readonly [readonly [ReturnType<typeof plan>]]
         )
       )
     ).toMatchObject({

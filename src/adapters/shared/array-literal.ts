@@ -16,17 +16,17 @@ export function arrayLiteralText(values: readonly unknown[]): string {
       value instanceof Uint8Array ? `\\x${bytesToHex(value)}` : String(value);
     return `"${text.replace(ARRAY_LITERAL_ESCAPES, "\\$1")}"`;
   });
-  return `{${members.join(",")}}`;
+  return `{${members.join()}}`;
 }
 
 /** Read the one-dimensional `{a,b,"c"}` text spelling emitted for scalar arrays. */
 export function readArrayLiteralText(
   text: string
 ): (string | null)[] | undefined {
-  if (!(text.startsWith("{") && text.endsWith("}"))) return;
-  if (text === "{}") return [];
-  const values: (string | null)[] = [];
   const end = text.length - 1;
+  if (text[0] !== "{" || text[end] !== "}") return;
+  if (end === 1) return [];
+  const values: (string | null)[] = [];
   let cursor = 1;
   for (;;) {
     const quoted = text[cursor] === '"';
@@ -40,11 +40,7 @@ export function readArrayLiteralText(
         if (++cursor === end) return;
         spelled = true;
         character = text[cursor]!;
-      } else if (
-        !quoted &&
-        (character === "{" || character === "}" || character === '"')
-      )
-        return;
+      } else if (!quoted && '{}"'.includes(character)) return;
       value += character;
     }
     // Past the closing quote, which the text's own end is not.

@@ -145,13 +145,14 @@ export async function runMany(
   send: Send,
   entries: readonly AnyPlanEntry[]
 ): Promise<unknown[]> {
-  if (!entries.length) return [];
+  const count = entries.length;
+  if (!count) return [];
   let dialect: WireDialect | undefined;
-  // Index reads through `own` ignore custom iterators, holes and prototype entries.
+  // Fixed length + `own` reads ignore custom iterators, holes, prototypes and shrinking getters.
   const batch: SendQuery[] = [];
   const reads: ((results: readonly SendResult[], offset: number) => unknown)[] =
     [];
-  for (let index = 0; index < entries.length; index++)
+  for (let index = 0; index < count; index++)
     ofPlan(index, () => {
       const [plan, inputs, server] =
         (own(entries, index) as readonly [Plan, Given?, Given?] | undefined) ??
@@ -188,7 +189,10 @@ async function sendBatch(
   if (
     !Array.isArray(results) ||
     results.length !== batch.length ||
-    batch.some((_, index) => !isRecord(own(results, index)))
+    batch.some(
+      (_, index) =>
+        !Array.isArray((own(results, index) as SendResult | undefined)?.rows)
+    )
   )
     throw new ProgramError(
       "INVALID_RESULT",
@@ -291,7 +295,7 @@ function prepareReader(
         : value;
     });
   walk((choice) => deciding.push(choice) > 0);
-  if (deciding.length === 0) {
+  if (!deciding.length) {
     const fixed = compileReader(shape, runtime);
     return () => fixed;
   }
@@ -573,7 +577,7 @@ function decide(
   chosen: readonly string[]
 ): string {
   if (choice.k === "tuple")
-    return choice.of.map((index) => chosen[index]).join(",");
+    return choice.of.map((index) => chosen[index]).join();
   if (choice.k === "any")
     return choice.of.some((index) => values[index] !== undefined)
       ? "some"
