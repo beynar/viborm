@@ -528,6 +528,45 @@ describe("the server's values, fixed once", () => {
       scoped({ search: "Ad", name: "Bob" } as never)
     ).rejects.toThrow(ValidationError);
   });
+  test("snapshots bound values so later mutation cannot change calls", async () => {
+    const row = await db.author.findFirstOrThrow({
+      where: { avatar: { not: null } },
+    });
+    const actor = { name: row.name };
+    const names = [row.name];
+    const counted = define(
+      governed,
+      { server: { names: "string[]", at: "dateTime", avatar: "blob" } },
+      ({ db, server }) =>
+        db.author.count({
+          where: {
+            name: { in: server.names },
+            createdAt: { lte: server.at },
+            avatar: server.avatar,
+          },
+        })
+    );
+    const at = new Date(row.createdAt.getTime());
+    const avatar = new Uint8Array(row.avatar!);
+    const bound = counted.with({ actor, names, at, avatar });
+    expect(await bound()).toBe(1);
+    // Mutating the original references after `.with(...)` does not affect calls.
+    actor.name = "Nobody";
+    names[0] = "Nobody";
+    at.setUTCFullYear(1990);
+    avatar[0] = (avatar[0]! + 1) % 256;
+    expect(await bound()).toBe(1);
+    // Non-plain and cyclic server inputs do not crash `.with(...)` and are refused at call time.
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    await expect(counted.with(cyclic as never)()).rejects.toThrow(
+      ValidationError
+    );
+    const boxed = { actor: new Map(), names, at, avatar };
+    await expect(counted.with(boxed as never)()).rejects.toThrow(
+      ValidationError
+    );
+  });
   test("of a program that takes any, and no other", async () => {
     const counted = define(db, ({ db }) => db.author.count());
     expect("with" in counted).toBe(false);
@@ -562,6 +601,12 @@ describe("the names of the inputs", () => {
     expect(() => define(db, { server: shape }, count)).toThrow(
       "Server input 'x' is a symbol or not enumerable"
     );
+    const hiddenMod = Object.defineProperty({ type: "string" }, "optional", {
+      value: true,
+    });
+    expect(() =>
+      define(db, { input: { x: hiddenMod as unknown as InputSpec } }, count)
+    ).toThrow("has non-enumerable key 'optional'");
   });
   test("make one plan in whatever order they are written", () => {
     const named = (params: ProgramParams) =>

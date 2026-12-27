@@ -811,4 +811,24 @@ describe("a check", () => {
       ["seats", "new", false],
     ]);
   });
+
+  test("marks catalog entries without a compiled plan as broken", () => {
+    const legacy = {
+      old: () => ({ compile: () => previous.people }),
+      missing: () => undefined,
+    } as unknown as Record<
+      string,
+      (db: World) => { plan: typeof previous.people }
+    >;
+    const first = checkPrograms(says(house)(worldOf()), legacy);
+    expect(first.compiles).toBe(false);
+    expect(first.added).toEqual([]);
+    expect(first.broken.map(({ name }) => name)).toEqual(["old", "missing"]);
+    const again = checkPrograms(says(house)(worldOf()), legacy, {
+      old: previous.people,
+      missing: previous.people,
+    });
+    expect(again.compiles).toBe(false);
+    expect(again.broken.map(({ name }) => name)).toEqual(["old", "missing"]);
+  });
 });

@@ -84,7 +84,6 @@ export type ServerShape = Readonly<Record<string, ServerSpec>> & {
 export interface ProgramParams {
   readonly input?: InputShape;
   readonly server?: ServerShape;
-  readonly [name: symbol]: never;
 }
 
 /** How a text spells each modifier. */
@@ -143,13 +142,18 @@ type ValueOf<TSpec> = TSpec extends unknown
 type Omissible<TShape> = Saying<TShape, "optional">;
 
 /** What a call gives for `TShape`: a key for each name, `?` where it may be left out. */
-export type ProgramValues<TShape extends InputShape | ServerShape> = {
-  [K in Exclude<keyof TShape, symbol | Omissible<TShape>>]: ValueOf<TShape[K]>;
-} & {
-  [K in Omissible<TShape>]?: ValueOf<TShape[K]> | undefined;
-} extends infer TValues
-  ? { [K in keyof TValues]: TValues[K] }
-  : never;
+export type ProgramValues<TShape extends InputShape | ServerShape> =
+  TShape extends unknown
+    ? {
+        [K in Exclude<keyof TShape, symbol | Omissible<TShape>>]: ValueOf<
+          TShape[K]
+        >;
+      } & {
+        [K in Omissible<TShape>]?: ValueOf<TShape[K]> | undefined;
+      } extends infer TValues
+      ? { [K in keyof TValues]: TValues[K] }
+      : never
+    : never;
 
 const SCALAR_KINDS: Readonly<Record<ScalarInputType, InputKind>> = {
   string: "string",
@@ -221,8 +225,11 @@ export function parseInputSpec(
     ...(kind === "enum" ? ["values"] : []),
     ...(kind === "order" ? ["optional"] : MODIFIERS),
   ];
-  for (const key of Reflect.ownKeys(said))
+  for (const key of Reflect.ownKeys(said)) {
+    if (!Object.prototype.propertyIsEnumerable.call(said, key))
+      no(`has non-enumerable key '${String(key)}'`);
     if (!keys.includes(key)) no(`takes no '${String(key)}'`);
+  }
   const facts: { -readonly [K in keyof InputFacts]: InputFacts[K] } = {
     kind,
     ...(bound && { bound }),

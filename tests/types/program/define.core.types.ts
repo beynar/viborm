@@ -584,7 +584,7 @@ export async function aBoundInputIsTheServers() {
   );
   type Both = NonNullable<Parameters<typeof both>[1]>;
   const keys: Equal<keyof Both, "actor" | "scopes" | "ownerId"> = true;
-  const none: Equal<Parameters<typeof both>[0], Record<never, never>> = true;
+  const none: Equal<Parameters<typeof both>[0], Record<string, never>> = true;
 
   // Where nothing of it is required, a call says nothing of it.
   const lone = define(plain, { server: { ownerId: "string?" } }, ({ server }) =>
@@ -1013,7 +1013,7 @@ export async function aProgramThatTakesNothing() {
   const ruled = define(governed, () => governed.project.count());
   const given: Equal<
     Parameters<typeof ruled>,
-    [inputs: Record<never, never>, server: Governed]
+    [inputs: Record<string, never>, server: Governed]
   > = true;
   await ruled({}, { actor: { userId: "u", role: "admin" } });
   // @ts-expect-error -- its actor is the server's to give
@@ -1104,6 +1104,68 @@ export async function whatTheServerGivesIsFixedOnce() {
   // @ts-expect-error -- nor has one that takes nothing at all
   define(db, count).with({});
   return [none, number, takes, listed];
+}
+
+/** Widened, union, interface, server-only and readonly builder invariants. */
+export async function parameterSoundnessAndImmutability(
+  wideParams: ProgramParams,
+  either: { input: { id: "string" } } | { server: { name: "string" } }
+) {
+  // 1. Widened `ProgramParams` on an unbound client does not promise `.with`.
+  const widened = define(db, wideParams, ({ db }) => db.user.count());
+  // @ts-expect-error -- `wideParams.server` may be absent at runtime
+  widened.with({});
+  await widened.with?.({})?.();
+
+  // 2. Union parameter shapes do not collapse to a zero-arg program.
+  const branched = define(db, either, ({ db }) => db.user.count());
+  // @ts-expect-error -- one branch requires input and the other requires server
+  await branched();
+  // @ts-expect-error -- `.with` is not present on both branches
+  branched.with({});
+
+  // 3. Server-only programs reject non-empty or non-object caller inputs.
+  const serverOnly = define(
+    db,
+    { server: { id: "string" } },
+    ({ db, server }) => db.user.findUnique({ where: { id: server.id } })
+  );
+  await serverOnly({}, { id: "a" });
+  // @ts-expect-error -- caller input cannot be a primitive
+  await serverOnly(123, { id: "a" });
+  // @ts-expect-error -- caller input takes no keys
+  await serverOnly({ id: "b" }, { id: "a" });
+
+  // 4. Named interfaces without an index signature are accepted.
+  interface Conf {
+    input: { id: "string" };
+  }
+  const conf: Conf = { input: { id: "string" } };
+  const fromInterface = define(db, conf, ({ db, input }) =>
+    db.user.findUnique({ where: { id: input.id } })
+  );
+  await fromInterface({ id: "a" });
+
+  // 4b. Constrained generic wrappers keep known section fields inside `build`.
+  function withId<const P extends { input: { id: "string" } }>(p: P) {
+    return define(db, p, ({ db, input }) =>
+      db.user.findUnique({ where: { id: input.id } })
+    );
+  }
+  await withId({ input: { id: "string" } })({ id: "a" });
+
+  // 5. Builder `input` and `server` objects are readonly at compile time.
+  define(
+    db,
+    { input: { id: "string" }, server: { name: "string" } },
+    ({ db, input, server }) => {
+      // @ts-expect-error -- builder `input` is frozen
+      input.id = "other";
+      // @ts-expect-error -- builder `server` is frozen
+      server.name = "other";
+      return db.user.count({ where: { id: input.id, name: server.name } });
+    }
+  );
 }
 
 /** Programs of one client, whatever each takes, answers and is given. */

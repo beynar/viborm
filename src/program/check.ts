@@ -64,7 +64,11 @@ export function checkPrograms<TDb>(
     ([name, program]): ProgramCheckEntry => {
       let plan: AnyPlan;
       try {
-        plan = program(db).plan;
+        plan = program(db)?.plan;
+        if (!plan || typeof plan.id !== "string")
+          throw new TypeError(
+            `Catalog entry '${name}' did not return a program with a compiled \`plan\`.`
+          );
       } catch (error) {
         return { name, status: "broken", error };
       }

@@ -312,14 +312,16 @@ export interface CompiledPlan<
 }
 
 /** What a call passes: its inputs, then what its server gives, each left out where nothing of it is required. */
+export type InputArg<TInput> = [keyof TInput] extends [never]
+  ? Record<string, never>
+  : TInput;
+
 export type ProgramArguments<TInput, TBound> = [keyof TBound] extends [never]
-  ? [keyof TInput] extends [never]
-    ? [inputs?: Record<string, never>]
-    : Record<string, never> extends TInput
-      ? [inputs?: TInput]
-      : [inputs: TInput]
+  ? Record<string, never> extends InputArg<TInput>
+    ? [inputs?: InputArg<TInput>]
+    : [inputs: InputArg<TInput>]
   : Record<string, never> extends TBound
-    ? Record<string, never> extends TInput
-      ? [inputs?: TInput, server?: TBound]
-      : [inputs: TInput, server?: TBound]
-    : [inputs: TInput, server: TBound];
+    ? Record<string, never> extends InputArg<TInput>
+      ? [inputs?: InputArg<TInput>, server?: TBound]
+      : [inputs: InputArg<TInput>, server?: TBound]
+    : [inputs: InputArg<TInput>, server: TBound];

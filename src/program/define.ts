@@ -22,7 +22,7 @@ import {
   readTransactionOperation,
   transactionOperationOwner,
 } from "@query-engine/transaction-operation";
-import { isPlainRecord } from "@validation/value-guards";
+import { isDate, isPlainRecord, isUint8Array } from "@validation/value-guards";
 import { type Asked, compileProgram } from "./compile";
 import { driverSend } from "./driver-send";
 import { isProgramError, type ProgramError } from "./error";
@@ -45,7 +45,7 @@ import {
   stepOf,
 } from "./step";
 import { refuse, rewrite } from "./token";
-import type { CompiledPlan, ProgramArguments } from "./types";
+import type { CompiledPlan, InputArg, ProgramArguments } from "./types";
 
 type Nothing = Record<never, never>;
 
@@ -53,30 +53,53 @@ type Nothing = Record<never, never>;
 export interface ProgramContext<TDb, TInput = Nothing, TServer = Nothing> {
   readonly db: TDb;
   /** What its caller passes. */
-  readonly input: TInput;
+  readonly input: Readonly<TInput>;
   /** What the server that runs it gives. */
-  readonly server: TServer;
+  readonly server: Readonly<TServer>;
   readonly step: ProgramStep;
 }
+
+/** Direct call signature without rest-tuple indirection, so union programs stay callable-safe. */
+type ProgramCall<TInput, TResult, TBound> = [keyof TBound] extends [never]
+  ? Record<string, never> extends InputArg<TInput>
+    ? (inputs?: InputArg<TInput>) => Promise<TResult>
+    : (inputs: InputArg<TInput>) => Promise<TResult>
+  : Record<string, never> extends TBound
+    ? Record<string, never> extends InputArg<TInput>
+      ? (inputs?: InputArg<TInput>, server?: TBound) => Promise<TResult>
+      : (inputs: InputArg<TInput>, server?: TBound) => Promise<TResult>
+    : (inputs: InputArg<TInput>, server: TBound) => Promise<TResult>;
 
 /**
  * An operation compiled once: called with its inputs, and with what the server
  * gives where it takes any, it answers what the operation answers.
  */
-export type Program<TInput, TResult, TBound = Record<never, never>> = {
-  (...given: ProgramArguments<TInput, TBound>): Promise<TResult>;
+export type Program<
+  TInput,
+  TResult,
+  TBound = Record<never, never>,
+> = ProgramCall<TInput, TResult, TBound> & {
   /** The compiled plan as JSON data, for `run` of `viborm/program/run`. */
   readonly plan: CompiledPlan<TInput, TResult, TBound>;
 } & ([keyof TBound] extends [never]
-  ? unknown
-  : {
-      /** Fixes the server values once; each call then passes only caller inputs. */
-      with(
-        server: TBound
-      ): (
-        ...given: ProgramArguments<TInput, Record<never, never>>
-      ) => Promise<TResult>;
-    });
+    ? unknown
+    : {
+        /** Fixes the server values once; each call then passes only caller inputs. */
+        with(
+          server: TBound
+        ): ProgramCall<TInput, TResult, Record<never, never>>;
+      });
+
+/** Same as `Program`, when `server` itself may be absent (as on widened `ProgramParams`). */
+type MaybeBoundProgram<TInput, TResult, TBound> = ProgramCall<
+  TInput,
+  TResult,
+  TBound
+> & {
+  readonly plan: CompiledPlan<TInput, TResult, TBound>;
+  /** Fixes the server values once, when this program declares any. */
+  with?(server: TBound): ProgramCall<TInput, TResult, Record<never, never>>;
+};
 
 /** What `db.$as(actor, scopes)` would bind, which each call of a program is given. */
 type ActorOfClient<TDb> = TDb extends {
@@ -133,24 +156,63 @@ type ServerValues<
 
 type Section = "input" | "server";
 
+/** Every key of `T`, distributed across union members. */
+type KeysOf<T> = T extends unknown ? keyof T : never;
+
 /** What `TParams` declares under `TKey`: nothing, where it is left out. */
 type SectionOf<
   TParams extends ProgramParams,
   TKey extends Section,
-> = TKey extends keyof TParams
-  ? [TParams[TKey]] extends [undefined]
-    ? Nothing
-    : NonNullable<TParams[TKey]>
-  : Nothing;
+> = TParams extends unknown
+  ? TKey extends keyof TParams
+    ? [TParams[TKey]] extends [undefined]
+      ? Nothing
+      : NonNullable<TParams[TKey]>
+    : Nothing
+  : never;
+
+/** Whether `server` is optional (may be absent at runtime) on an unbound client. */
+type OptionalServer<TDb, TParams extends ProgramParams> = [
+  keyof BoundOfClient<TDb>,
+] extends [never]
+  ? "server" extends keyof TParams
+    ? [TParams["server"]] extends [undefined]
+      ? false
+      : undefined extends TParams["server"]
+        ? true
+        : false
+    : false
+  : false;
+
+/** What `define` answers for `TParams`, distributed across unions of parameter shapes. */
+type ProgramOf<
+  TDb,
+  TParams extends ProgramParams,
+  TAnswer,
+> = TParams extends unknown
+  ? OptionalServer<TDb, TParams> extends true
+    ? MaybeBoundProgram<
+        ProgramValues<SectionOf<TParams, "input">>,
+        AnswerOf<TAnswer>,
+        ServerValues<TDb, SectionOf<TParams, "server">>
+      >
+    : Program<
+        ProgramValues<SectionOf<TParams, "input">>,
+        AnswerOf<TAnswer>,
+        ServerValues<TDb, SectionOf<TParams, "server">>
+      >
+  : never;
 
 /**
- * `TParams` with no key but a section's: a literal that has another is an
- * excess property. The first branch is never taken: `TParams` is inferred from
- * it, and a caller's own type parameter is assignable to both.
+ * `TParams` when it names no key outside `input` / `server`, otherwise
+ * `ProgramParams` so an excess key on a literal is rejected. Intersecting with
+ * `ProgramParams` keeps nested excess-property checks on spec objects.
  */
-type OnlySections<TParams> = [TParams] extends [never]
+type OnlySections<TParams extends ProgramParams> = [TParams] extends [never]
   ? TParams
-  : Pick<TParams, keyof TParams & Section> & ProgramParams;
+  : [Exclude<KeysOf<TParams>, Section>] extends [never]
+    ? TParams & ProgramParams
+    : ProgramParams;
 
 /**
  * Compiles what `build` describes over `params`, where it takes any: the
@@ -178,11 +240,7 @@ export function define<
       ProgramValues<SectionOf<TParams, "server">>
     >
   ) => TAnswer
-): Program<
-  ProgramValues<SectionOf<TParams, "input">>,
-  AnswerOf<TAnswer>,
-  ServerValues<TDb, SectionOf<TParams, "server">>
->;
+): ProgramOf<TDb, TParams, TAnswer>;
 export function define(
   db: object,
   ...described: [build: Build] | [params: ProgramParams, build: Build]
@@ -286,9 +344,29 @@ export function define(
   Object.defineProperty(call, "plan", { enumerable: true, get: compile });
   if (!(body.bound || body.scopes || params.server)) return call;
   return Object.assign(call, {
-    // Each is passed on as it came: `run` refuses what is no object.
-    with: (server: Values) => (input?: Values) => call(input, server),
+    // Snapshots the bound values once; `run` still refuses any non-object.
+    with: (server: Values) => {
+      const fixed = snapshot(server) as Values;
+      return (input?: Values) => call(input, fixed);
+    },
   });
+}
+
+/** Captures server values by value when `with` binds them, so later mutations cannot alter calls. */
+function snapshot(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (isDate(value)) return new Date(Date.prototype.getTime.call(value));
+  if (isUint8Array(value)) return new Uint8Array(value);
+  if (seen.has(value)) return value;
+  if (Array.isArray(value)) {
+    seen.add(value);
+    return value.map((member) => snapshot(member, seen));
+  }
+  if (!isPlainRecord(value)) return value;
+  seen.add(value);
+  return Object.fromEntries(
+    Object.entries(value).map(([key, member]) => [key, snapshot(member, seen)])
+  );
 }
 
 type Values = Record<string, unknown>;
