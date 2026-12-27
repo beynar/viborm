@@ -4,13 +4,7 @@
  * schema admits the same documents (`viborm/program/run`).
  */
 import type { ValidationResult } from "../types";
-import {
-  isBoolean,
-  isNumber,
-  isPlainPrototype,
-  isString,
-  setOwn,
-} from "../value-guards";
+import { isPlainPrototype, setOwn } from "../value-guards";
 import type { JsonValue } from "./json";
 import { frozenFail, ok } from "./result";
 
@@ -39,8 +33,10 @@ function normalizeJson(
   refuses: ((value: object) => boolean) | undefined,
   seen: WeakMap<object, JsonValue | typeof INVALID_JSON>
 ): JsonValue | typeof INVALID_JSON {
-  if (value === null || isString(value) || isBoolean(value)) return value;
-  if (isNumber(value)) return Number.isFinite(value) ? value : INVALID_JSON;
+  if (value === null || typeof value === "string" || typeof value === "boolean")
+    return value;
+  if (typeof value === "number")
+    return Number.isFinite(value) ? value : INVALID_JSON;
   if (typeof value !== "object" || refuses?.(value)) return INVALID_JSON;
   const previous = seen.get(value);
   if (previous !== undefined) return previous;

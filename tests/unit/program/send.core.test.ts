@@ -512,6 +512,77 @@ describe("a client that is its own connection", () => {
     bytes[0] = 99;
     await mysqlPending;
     expect(mysqlBound).toEqual([["UPDATE t SET b = ?", [Buffer.from([1])]]]);
+
+    // Pool sends and multi-statement direct sends also snapshot each statement's SQL, params, and bytes.
+    const poolPgBound: unknown[] = [];
+    const poolPg = pgSend({
+      connect: async () => ({
+        getTypeParser: () => String,
+        on: () => undefined,
+        off: () => undefined,
+        release: () => undefined,
+        query: async (q) => {
+          if (typeof q !== "string") poolPgBound.push([q.text, q.values]);
+          return { rows: [], rowCount: 0 };
+        },
+      }),
+    });
+    const poolMysqlBound: unknown[] = [];
+    const poolMysql = mysqlSend({
+      getConnection: async () => ({
+        release: () => undefined,
+        destroy: () => undefined,
+        query: async (q) => {
+          if (typeof q !== "string") poolMysqlBound.push([q.sql, q.values]);
+          return [[{ ok: 1 }]] as [unknown];
+        },
+      }),
+    });
+    const poolBytes1 = Uint8Array.of(7);
+    const poolQ1 = { sql: "SELECT $1, $2", params: ["a", poolBytes1] };
+    const p1 = poolPg([poolQ1]);
+    poolQ1.sql = "DROP TABLE x";
+    poolQ1.params[0] = "z";
+    poolBytes1[0] = 99;
+    await p1;
+    expect(poolPgBound).toEqual([["SELECT $1, $2", ["a", Uint8Array.of(7)]]]);
+
+    const poolBytes2 = Uint8Array.of(8);
+    const poolQ2 = { sql: "SELECT ?, ?", params: ["b", poolBytes2] };
+    const p2 = poolMysql([poolQ2]);
+    poolQ2.sql = "DROP TABLE x";
+    poolQ2.params[0] = "z";
+    poolBytes2[0] = 99;
+    await p2;
+    expect(poolMysqlBound).toEqual([["SELECT ?, ?", ["b", Buffer.from([8])]]]);
+
+    pgBound.length = 0;
+    const multiPg1 = { sql: "SELECT $1", params: ["first"] };
+    const multiPg2 = { sql: "SELECT $1", params: ["second"] };
+    const p3 = pgDirect([multiPg1, multiPg2]);
+    multiPg1.sql = "EVIL";
+    multiPg1.params[0] = "mutated";
+    multiPg2.sql = "EVIL";
+    multiPg2.params[0] = "mutated";
+    await p3;
+    expect(pgBound).toEqual([
+      ["SELECT $1", ["first"]],
+      ["SELECT $1", ["second"]],
+    ]);
+
+    mysqlBound.length = 0;
+    const multiMy1 = { sql: "SELECT ?", params: ["first"] };
+    const multiMy2 = { sql: "SELECT ?", params: ["second"] };
+    const p4 = mysqlDirect([multiMy1, multiMy2]);
+    multiMy1.sql = "EVIL";
+    multiMy1.params[0] = "mutated";
+    multiMy2.sql = "EVIL";
+    multiMy2.params[0] = "mutated";
+    await p4;
+    expect(mysqlBound).toEqual([
+      ["SELECT ?", ["first"]],
+      ["SELECT ?", ["second"]],
+    ]);
   });
 });
 

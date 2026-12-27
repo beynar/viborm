@@ -1492,3 +1492,32 @@ test("a refusal says only what it knows, its cause unenumerated", async () => {
   expect(Object.keys(error).sort()).toEqual(["code", "name", "path"]);
   expect("cause" in error).toBe(false);
 });
+
+test("blob inputs are snapshotted at admission and detached buffers are refused", async () => {
+  const blobPlan = plan({
+    inputs: [["b", "blob"]],
+    binds: [0],
+    statements: [["UPDATE t SET b = ", { p: 0 }]],
+    answer: { as: "void" },
+  });
+  let observed: Uint8Array | undefined;
+  const deferred = async (batch: readonly { params: readonly unknown[] }[]) => {
+    await Promise.resolve();
+    observed = batch[0]!.params[0] as Uint8Array;
+    return [{ rows: [] }];
+  };
+  const bytes = Uint8Array.of(1, 2);
+  const pending = run(deferred, blobPlan, { b: bytes });
+  bytes[0] = 99;
+  await pending;
+  expect(observed).toEqual(Uint8Array.of(1, 2));
+
+  const buffer = new ArrayBuffer(2);
+  const detached = new Uint8Array(buffer);
+  structuredClone(buffer, { transfer: [buffer] });
+  const error = await refusalOf(run(deferred, blobPlan, { b: detached }));
+  expect(error).toMatchObject({
+    code: "INVALID_INPUT",
+    path: "b",
+  });
+});

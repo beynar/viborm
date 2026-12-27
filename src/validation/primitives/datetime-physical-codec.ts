@@ -15,10 +15,10 @@
  * as milliseconds and a date no calendar reaches as a Julian day.
  */
 
-import { isBigInt, isNumber } from "../value-guards";
 import {
   civilDateTimeToDate,
   instantAt,
+  MILLISECONDS_PER_DAY,
   matchedSeconds,
 } from "./datetime-values";
 
@@ -40,8 +40,6 @@ export type DateTimePhysicalForm = "text" | "epochMillis" | "julianDay";
  * spelling two readers.
  */
 export type DateTimeNumericForm = Exclude<DateTimePhysicalForm, "text">;
-
-const MILLISECONDS_PER_DAY = 86_400_000;
 
 /** The Julian day of 1970-01-01T00:00:00Z, where the Unix epoch begins. */
 const UNIX_EPOCH_JULIAN_DAY = 2_440_587.5;
@@ -91,8 +89,8 @@ export function decodePhysicalDateTime(
   value: unknown,
   form: DateTimeNumericForm
 ): Date | undefined {
-  const physical = isBigInt(value) ? Number(value) : value;
-  if (!isNumber(physical)) return undefined;
+  const physical = typeof value === "bigint" ? Number(value) : value;
+  if (typeof physical !== "number") return undefined;
   return instantAt(
     form === "epochMillis"
       ? physical
@@ -104,17 +102,6 @@ const YEAR_OPT = "(\\d{4}|10000)";
 const TZ_OPT =
   "(?: ?(?:Z|UTC|GMT)| ?([+-])(\\d{2})(?::?(\\d{2}))?(?::?(\\d{2}))?)?(?: (BC))?$";
 const HMS_OPT = "(\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,6}))?";
-const TIMESTAMP_TEXT = new RegExp(
-  `^${YEAR_OPT}-(\\d{2})-(\\d{2})[T ]${HMS_OPT}${TZ_OPT}`
-);
-const GERMAN_TIMESTAMP_TEXT = new RegExp(
-  `^(\\d{2})\\.(\\d{2})\\.${YEAR_OPT} ${HMS_OPT}${TZ_OPT}`
-);
-const POSTGRES_STYLE_TIMESTAMP_TEXT = new RegExp(
-  `^(?:[A-Z][a-z]{2} )?([A-Z][a-z]{2}) (\\d{2}) ${HMS_OPT} ${YEAR_OPT}${TZ_OPT}`
-);
-const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
-
 /**
  * Every spelling a server writes, and where its match holds the year, month,
  * day, clock and zone; the last two are each the first group of several.
@@ -122,11 +109,24 @@ const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
 const TIMESTAMP_SPELLINGS: readonly (readonly [
   RegExp,
   ...groups: [number, number, number, number, number],
-])[] = [
-  [TIMESTAMP_TEXT, 1, 2, 3, 4, 8],
-  [GERMAN_TIMESTAMP_TEXT, 3, 2, 1, 4, 8],
-  [POSTGRES_STYLE_TIMESTAMP_TEXT, 7, 1, 2, 3, 8],
-];
+])[] = /* @__PURE__ */ (
+  [
+    [`${YEAR_OPT}-(\\d{2})-(\\d{2})[T ]${HMS_OPT}`, 1, 2, 3, 4, 8],
+    [`(\\d{2})\\.(\\d{2})\\.${YEAR_OPT} ${HMS_OPT}`, 3, 2, 1, 4, 8],
+    [
+      `(?:[A-Z][a-z]{2} )?([A-Z][a-z]{2}) (\\d{2}) ${HMS_OPT} ${YEAR_OPT}`,
+      7,
+      1,
+      2,
+      3,
+      8,
+    ],
+  ] as const
+).map(([pattern, ...groups]) => [
+  new RegExp(`^${pattern}${TZ_OPT}`),
+  ...groups,
+]);
+const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
 
 /**
  * The seconds a zone is ahead of UTC, its sign the group `zone` of `match` and

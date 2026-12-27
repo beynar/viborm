@@ -6,7 +6,7 @@
  * back through a numeric physical representation.
  */
 
-const MILLISECONDS_PER_DAY = 86_400_000;
+export const MILLISECONDS_PER_DAY = 86_400_000;
 
 export const MIN_DATETIME_EPOCH_MILLISECONDS = -62_167_219_200_000;
 export const MAX_DATETIME_EPOCH_MILLISECONDS = 253_402_300_799_999;
@@ -47,20 +47,20 @@ export function isGregorianCalendarDate(
   return day <= daysInMonth;
 }
 
-/** Whether three numbers read from digits name one clock time without leap seconds. */
-function isDateTimeClock(
+/** Seconds into a day of a valid clock time, or `undefined` outside 00:00:00..23:59:59. */
+function clockSeconds(
   hour: number,
   minute: number,
   second: number
-): boolean {
-  return (
-    hour >= 0 &&
+): number | undefined {
+  return hour >= 0 &&
     hour <= 23 &&
     minute >= 0 &&
     minute <= 59 &&
     second >= 0 &&
     second <= 59
-  );
+    ? hour * 3600 + minute * 60 + second
+    : undefined;
 }
 
 /**
@@ -72,12 +72,11 @@ export function matchedSeconds(
   match: RegExpExecArray,
   at: number
 ): number | undefined {
-  const hour = Number(match[at] ?? 0);
-  const minute = Number(match[at + 1] ?? 0);
-  const second = Number(match[at + 2] ?? 0);
-  return isDateTimeClock(hour, minute, second)
-    ? hour * 3600 + minute * 60 + second
-    : undefined;
+  return clockSeconds(
+    Number(match[at] ?? 0),
+    Number(match[at + 1] ?? 0),
+    Number(match[at + 2] ?? 0)
+  );
 }
 
 /**
@@ -95,12 +94,8 @@ export function civilDateTimeToDate(
   millisecond: number,
   offsetMilliseconds = 0
 ): Date | undefined {
-  if (
-    !(
-      isGregorianCalendarDate(year, month, day) &&
-      isDateTimeClock(hour, minute, second)
-    )
-  ) {
+  const seconds = clockSeconds(hour, minute, second);
+  if (seconds === undefined || !isGregorianCalendarDate(year, month, day)) {
     return undefined;
   }
   // Howard Hinnant's proleptic-Gregorian days-from-civil formula (exact for all integer years).
@@ -112,7 +107,7 @@ export function civilDateTimeToDate(
   const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
   return instantAt(
     (era * 146_097 + doe - 719_468) * MILLISECONDS_PER_DAY +
-      (hour * 3600 + minute * 60 + second) * 1000 +
+      seconds * 1000 +
       millisecond -
       offsetMilliseconds
   );

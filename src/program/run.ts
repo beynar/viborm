@@ -140,19 +140,13 @@ export async function run<TPlan extends Plan>(
 }
 
 /** Maps own indices `0..list.length - 1`: ignores custom iterators, holes, subclasses, prototypes and shrinking getters. */
-export function mapOwn<U>(list: readonly U[]): U[];
-export function mapOwn<T, U = unknown>(
+export const mapOwn = <T, U = unknown>(
   list: readonly U[],
   read: (value: U, index: number) => T
-): T[];
-export function mapOwn<T, U = unknown>(
-  list: readonly U[],
-  read: (value: U, index: number) => T = (value) => value as unknown as T
-): T[] {
-  return Array.from({ length: list.length }, (_, index) =>
+): T[] =>
+  Array.from({ length: list.length }, (_, index) =>
     read(own(list, index) as U, index)
   );
-}
 
 /**
  * Runs independent plans of one statement each as one batch of `send`, and
@@ -669,7 +663,13 @@ function admitType(
       );
     }
     case "blob":
-      return isUint8Array(value) ? value : refuse("a Uint8Array");
+      if (isUint8Array(value))
+        try {
+          return new Uint8Array(value);
+        } catch {
+          // A detached backing buffer is refused below.
+        }
+      return refuse("a Uint8Array");
     case "object":
       requireRecord(value, path, slot.keys, "is unknown", `${path}.`);
       for (const key of slot.required ?? [])

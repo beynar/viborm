@@ -21,6 +21,22 @@ import type { Send, SendQuery, SendResult } from "./types";
 
 type Rows = readonly Record<string, unknown>[];
 
+/** A plain snapshot of `batch`, each statement's SQL, parameters and bytes. */
+const snapshot = (
+  batch: readonly SendQuery[],
+  copyBytes?: (bytes: Uint8Array) => Uint8Array
+): SendQuery[] =>
+  mapOwn(batch, ({ sql, params }) => ({
+    sql,
+    params: mapOwn(params, (param) =>
+      isUint8Array(param)
+        ? copyBytes
+          ? copyBytes(param)
+          : new Uint8Array(param)
+        : param
+    ),
+  }));
+
 /** Runs `batch` one after the other. */
 export async function inOrder(
   batch: readonly SendQuery[],
@@ -37,10 +53,11 @@ export async function inOrder(
  */
 function over<C extends { query(verb: string): Promise<unknown> }>(
   source: C | (() => Promise<[C, (unusable: boolean) => void]>),
-  query: (connection: C) => (query: SendQuery) => Promise<SendResult>
+  query: (connection: C) => (query: SendQuery) => Promise<SendResult>,
+  copyBytes?: (bytes: Uint8Array) => Uint8Array
 ): Send {
   return async (batch) => {
-    const queries = mapOwn(batch);
+    const queries = snapshot(batch, copyBytes);
     const [connection, close] = "query" in source ? [source] : await source();
     let unusable = false;
     const several = queries.length > 1;
@@ -81,7 +98,7 @@ export interface D1Client {
 /** Over a D1 binding, or a session of one; several statements are one `batch`. */
 export function d1Send(db: D1Client): Send {
   return async (batch) => {
-    const statements = mapOwn(batch, ({ sql, params }) =>
+    const statements = snapshot(batch).map(({ sql, params }) =>
       db.prepare(sql).bind(...params)
     );
     return (
@@ -138,13 +155,13 @@ export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
       (connection: PGliteConnection) =>
       ({ sql, params }: SendQuery): Promise<SendResult> =>
         connection
-          .query(sql, [...params], { parsers: pgliteTextTemporals })
+          .query(sql, params as unknown[], { parsers: pgliteTextTemporals })
           .then(({ rows, affectedRows: rowCount }) => ({
             rows: rows as Rows,
             rowCount,
           }));
     return async (batch) => {
-      const queries = mapOwn(batch);
+      const queries = snapshot(batch);
       const run = (connection: PGliteConnection) =>
         inOrder(queries, query(connection));
       return queries.length === 1 ? run(client) : client.transaction(run);
@@ -167,7 +184,7 @@ export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
     (connection) => {
       const types = pgTextTemporals(connection);
       return ({ sql, params }) =>
-        connection.query({ text: sql, values: [...params], types });
+        connection.query({ text: sql, values: params as unknown[], types });
     }
   );
 }
@@ -195,8 +212,8 @@ export function neonHttpSend(sql: NeonClient, types: PgTypes): Send {
     types: pgTextTemporals(types),
   };
   return async (batch) => {
-    const queries = mapOwn(batch, ({ sql: text, params }) =>
-      sql.query(text, [...params], options)
+    const queries = snapshot(batch).map(({ sql: text, params }) =>
+      sql.query(text, params as unknown[], options)
     );
     return queries.length === 1
       ? [await (queries[0] as Promise<PgResult>)]
@@ -228,7 +245,7 @@ export function sqliteSend(db: SQLiteClient): Send {
   // It takes the write lock at once: a transaction that read first is refused
   // it, without waiting, where another connection has written since.
   return async (batch) => {
-    const queries = mapOwn(batch);
+    const queries = snapshot(batch);
     const run = () => queries.map(query);
     return queries.length === 1 ? run() : db.transaction(run).immediate();
   };
@@ -270,11 +287,7 @@ export function mysqlSend(client: MySQLPool | MySQLConnection): Send {
         connection
           .query({
             sql,
-            // mysql2 writes a plain `Uint8Array` as an object, and needs `Buffer`
-            // itself wherever it runs.
-            values: params.map((param) =>
-              isUint8Array(param) ? Buffer.from(param) : param
-            ),
+            values: params as unknown[],
             typeCast: mysqlTextCast,
           })
           .then(([answered]) =>
@@ -284,6 +297,9 @@ export function mysqlSend(client: MySQLPool | MySQLConnection): Send {
                   rows: [],
                   rowCount: (answered as { affectedRows: number }).affectedRows,
                 }
-          )
+          ),
+    // mysql2 writes a plain `Uint8Array` as an object, and needs `Buffer`
+    // itself wherever it runs.
+    Buffer.from
   );
 }

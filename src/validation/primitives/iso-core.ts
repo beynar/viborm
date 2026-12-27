@@ -4,7 +4,7 @@
  * an executor without a schema admits the same texts (`viborm/program/run`).
  */
 import type { ValidationResult } from "../types";
-import { isDate, isString } from "../value-guards";
+import { isDate } from "../value-guards";
 import { decodeProviderTimestamp } from "./datetime-physical-codec";
 import {
   instantAt,
@@ -27,6 +27,7 @@ const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_TIME_REGEX = /^(\d{2}):(\d{2}):(\d{2})(\.\d{1,3})?$/;
 
 const getDateTime = (value: Date) => Date.prototype.getTime.call(value);
+const dateIso = (value: Date) => instantAt(getDateTime(value))?.toISOString();
 
 // Pre-computed errors
 const NOT_STRING_OR_DATE_ERROR = /* @__PURE__ */ frozenFail(
@@ -47,11 +48,11 @@ const INVALID_TIMESTAMP_DATE = /* @__PURE__ */ frozenFail(
  */
 export function validateIsoTimestamp(value: unknown): ValidationResult<string> {
   if (isDate(value)) {
-    const instant = instantAt(getDateTime(value));
-    return instant ? ok(instant.toISOString()) : INVALID_TIMESTAMP_DATE;
+    const iso = dateIso(value);
+    return iso ? ok(iso) : INVALID_TIMESTAMP_DATE;
   }
 
-  if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
+  if (typeof value !== "string") return NOT_STRING_OR_DATE_ERROR;
   if (!ISO_TIMESTAMP_REGEX.test(value)) return INVALID_TIMESTAMP_FORMAT;
   // The one reading of a timestamp's calendar, clock, offset and domain.
   const instant = decodeProviderTimestamp(value);
@@ -71,11 +72,11 @@ const INVALID_DATE = /* @__PURE__ */ frozenFail("Invalid date");
  */
 export function validateIsoDate(value: unknown): ValidationResult<string> {
   if (isDate(value)) {
-    const instant = instantAt(getDateTime(value));
-    return instant ? ok(instant.toISOString().slice(0, 10)) : INVALID_DATE;
+    const iso = dateIso(value);
+    return iso ? ok(iso.slice(0, 10)) : INVALID_DATE;
   }
 
-  if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
+  if (typeof value !== "string") return NOT_STRING_OR_DATE_ERROR;
   const match = ISO_DATE_REGEX.exec(value);
   if (!match) return INVALID_DATE_FORMAT;
   const [, year, month, day] = match;
@@ -98,7 +99,7 @@ export function validateIsoTime(value: unknown): ValidationResult<string> {
       : ok(new Date(epoch).toISOString().slice(-13, -1));
   }
 
-  if (!isString(value)) return NOT_STRING_OR_DATE_ERROR;
+  if (typeof value !== "string") return NOT_STRING_OR_DATE_ERROR;
   const match = ISO_TIME_REGEX.exec(value);
   if (!match) return INVALID_TIME_FORMAT;
   if (matchedSeconds(match, 1) === undefined) return INVALID_TIME;

@@ -7,7 +7,6 @@
  * so there is nothing here to snapshot or defend against.
  */
 
-import { isString } from "../value-guards";
 import {
   admitDecimal,
   canonicalDecimalText,
@@ -98,7 +97,7 @@ function decodePhysical(
   scale: number,
   precision = Number.POSITIVE_INFINITY
 ): string | Decimal | undefined {
-  if (!isString(value)) return undefined;
+  if (typeof value !== "string") return undefined;
   if (representation === "coefficient") {
     const digits = value.startsWith("-") ? value.length - 1 : value.length;
     return digits <= precision && COEFFICIENT_REGEX.test(value)
@@ -111,12 +110,12 @@ function decodePhysical(
 }
 
 const textOf = (decoded: string | Decimal | undefined): string | undefined =>
-  isString(decoded) ? decoded : canonicalDecimalText(decoded);
+  typeof decoded === "string" ? decoded : canonicalDecimalText(decoded);
 
 const decimalOf = (
   decoded: string | Decimal | undefined
 ): Decimal | undefined =>
-  isString(decoded) ? fromCanonical(decoded) : decoded;
+  typeof decoded === "string" ? fromCanonical(decoded) : decoded;
 
 // =============================================================================
 // PROVIDER PHYSICAL REPRESENTATION
@@ -200,7 +199,7 @@ export function decodePhysicalDecimalList(
     const container: unknown =
       representation === "text"
         ? value
-        : isString(value)
+        : typeof value === "string"
           ? JSON.parse(value)
           : undefined;
     if (!Array.isArray(container)) return undefined;
@@ -409,7 +408,7 @@ function readStoredDecimalInteger(value: unknown): number | undefined {
   const parsed =
     typeof value === "number"
       ? value
-      : isString(value) && STORED_DECIMAL_INTEGER.test(value)
+      : typeof value === "string" && STORED_DECIMAL_INTEGER.test(value)
         ? Number(value)
         : Number.NaN;
   return Number.isSafeInteger(parsed) ? parsed : undefined;
