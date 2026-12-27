@@ -24,14 +24,14 @@ type Rows = readonly Record<string, unknown>[];
 /** A plain snapshot of `batch`, each statement's SQL, parameters and bytes. */
 const snapshot = (
   batch: readonly SendQuery[],
-  copyBytes?: (bytes: Uint8Array) => Uint8Array
+  wrapBytes?: (buffer: ArrayBuffer) => Uint8Array
 ): SendQuery[] =>
   mapOwn(batch, ({ sql, params }) => ({
     sql,
     params: mapOwn(params, (param) =>
       isUint8Array(param)
-        ? copyBytes
-          ? copyBytes(param)
+        ? wrapBytes
+          ? wrapBytes(new Uint8Array(param).buffer)
           : new Uint8Array(param)
         : param
     ),
@@ -54,10 +54,10 @@ export async function inOrder(
 function over<C extends { query(verb: string): Promise<unknown> }>(
   source: C | (() => Promise<[C, (unusable: boolean) => void]>),
   query: (connection: C) => (query: SendQuery) => Promise<SendResult>,
-  copyBytes?: (bytes: Uint8Array) => Uint8Array
+  wrapBytes?: (buffer: ArrayBuffer) => Uint8Array
 ): Send {
   return async (batch) => {
-    const queries = snapshot(batch, copyBytes);
+    const queries = snapshot(batch, wrapBytes);
     const [connection, close] = "query" in source ? [source] : await source();
     let unusable = false;
     const several = queries.length > 1;

@@ -548,6 +548,7 @@ describe("a client that is its own connection", () => {
     expect(poolPgBound).toEqual([["SELECT $1, $2", ["a", Uint8Array.of(7)]]]);
 
     const poolBytes2 = Uint8Array.of(8);
+    Object.assign(poolBytes2, { valueOf: () => poolBytes2.buffer });
     const poolQ2 = { sql: "SELECT ?, ?", params: ["b", poolBytes2] };
     const p2 = poolMysql([poolQ2]);
     poolQ2.sql = "DROP TABLE x";
@@ -555,6 +556,16 @@ describe("a client that is its own connection", () => {
     poolBytes2[0] = 99;
     await p2;
     expect(poolMysqlBound).toEqual([["SELECT ?, ?", ["b", Buffer.from([8])]]]);
+
+    // A detached ArrayBuffer rejects before acquiring a MySQL pool connection.
+    const ab = new ArrayBuffer(2);
+    const detached = new Uint8Array(ab);
+    structuredClone(ab, { transfer: [ab] });
+    const connectsBeforeDetached = connects;
+    await expect(
+      mysqlPool([{ sql: "UPDATE t SET b = ?", params: [detached] }])
+    ).rejects.toThrow(TypeError);
+    expect(connects).toBe(connectsBeforeDetached);
 
     pgBound.length = 0;
     const multiPg1 = { sql: "SELECT $1", params: ["first"] };
