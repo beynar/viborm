@@ -361,8 +361,11 @@ export function forbidPlaceholders(
   } else if (ArrayBuffer.isView(value)) {
     forbidPlaceholders(viewBuffer(value), seen);
   }
-  for (const key of Reflect.ownKeys(value))
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc && "value" in desc) forbidPlaceholders(desc.value, seen);
     forbidPlaceholders(Reflect.get(value, key), seen);
+  }
 }
 
 function copyOwnDataProperties(
@@ -426,6 +429,7 @@ export function materializeAdmitted(
     }
     copies.set(value, copy);
     copyOwnDataProperties(value, copy, admitted, copies, "length");
+    if (copy.length !== len) refuse(opaqueMessage(admitted));
     return copy;
   }
   if (value instanceof Map) {
@@ -463,7 +467,9 @@ export function materializeAdmitted(
   }
   if (isDate(value) && proto === Date.prototype) {
     if (Reflect.ownKeys(value).length > 0) refuse(opaqueMessage(admitted));
-    return new Date(Date.prototype.getTime.call(value));
+    const copy = new Date(Date.prototype.getTime.call(value));
+    copies.set(value, copy);
+    return copy;
   }
   if (isUint8Array(value) && proto === Uint8Array.prototype) {
     const backing: object = Reflect.get(typedArrayPrototype, "buffer", value);
@@ -477,6 +483,7 @@ export function materializeAdmitted(
     try {
       const copy = new Uint8Array(len);
       Uint8Array.prototype.set.call(copy, value);
+      copies.set(value, copy);
       return copy;
     } catch {
       refuse(opaqueMessage(admitted));
@@ -488,7 +495,9 @@ export function materializeAdmitted(
     Object.getPrototypeOf(proto) === Object.prototype
   ) {
     if (Reflect.ownKeys(value).length !== 1) refuse(opaqueMessage(admitted));
-    return toDecimal(decimalText);
+    const copy = toDecimal(decimalText);
+    copies.set(value, copy);
+    return copy;
   }
   refuse(opaqueMessage(admitted));
 }

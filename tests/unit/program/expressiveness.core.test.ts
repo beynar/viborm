@@ -3984,14 +3984,22 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
           if (value === "pack-inspectable") {
             const cyclic: Record<string, unknown> = { ok: true };
             cyclic.self = cyclic;
+            const at = new Date("2025-01-01T00:00:00.000Z");
+            const bytes = new Uint8Array([1, 2]);
+            const dec = new Decimal("1.5");
             return {
               value: {
                 arr: [1],
-                map: new Map([["a", 1]]),
+                map: new Map<unknown, unknown>([
+                  ["a", 1],
+                  [at, "date-key"],
+                  [bytes, "bytes-key"],
+                  [dec, "dec-key"],
+                ]),
                 set: new Set(["b"]),
-                at: new Date("2025-01-01T00:00:00.000Z"),
-                bytes: new Uint8Array([1, 2]),
-                dec: new Decimal("1.5"),
+                at,
+                bytes,
+                dec,
                 nullProto: Object.assign(Object.create(null), { k: "v" }),
                 cyclic,
               },
@@ -4063,6 +4071,22 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
                   k === "length"
                     ? {
                         value: -1,
+                        writable: true,
+                        enumerable: false,
+                        configurable: false,
+                      }
+                    : Object.getOwnPropertyDescriptor(t, k),
+              }),
+            };
+          }
+          if (value === "pack-proxy-short-array-len") {
+            return {
+              value: new Proxy([1], {
+                get: (t, k) => (k === "length" ? 0 : Reflect.get(t, k)),
+                getOwnPropertyDescriptor: (t, k) =>
+                  k === "length"
+                    ? {
+                        value: 0,
                         writable: true,
                         enumerable: false,
                         configurable: false,
@@ -4177,7 +4201,7 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
     ).toThrow("cannot hold an accessor, opaque class instance, or function");
     expect(identityHandler).not.toHaveBeenCalled();
 
-    // Proxied plain object inside an identity-validated Map exposing `input.x` via `get` trap
+    // Proxied plain object inside an identity-validated Map exposing `input.x` via `get` trap OR via own data descriptor (even when `get` returns `"safe"` and a transforming validator discards the Map)
     expect(() =>
       define(
         identityExtDb,
@@ -4188,6 +4212,39 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
             { get: (_t, k) => (k === "id" ? input.x : undefined) }
           );
           step(db.counter.count({ opaque: new Map([["k", sneaky]]) }));
+          return db.counter.findMany({ where: { label: input.x } });
+        }
+      )
+    ).toThrow("cannot be passed inside an extension argument");
+    expect(() =>
+      define(
+        identityExtDb,
+        { input: { x: "string" } },
+        ({ db, input, step }) => {
+          const descriptorOnly = new Proxy(
+            { id: input.x },
+            { get: (_t, k) => (k === "id" ? "safe" : undefined) }
+          );
+          step(db.counter.count({ fnArg: new Map([["k", descriptorOnly]]) }));
+          return db.counter.findMany({ where: { label: input.x } });
+        }
+      )
+    ).toThrow("cannot be passed inside an extension argument");
+    // Missing descriptor in pre-admit proxy still checks Reflect.get
+    expect(() =>
+      define(
+        identityExtDb,
+        { input: { x: "string" } },
+        ({ db, input, step }) => {
+          const ghost = new Proxy(
+            {},
+            {
+              ownKeys: () => ["g"],
+              getOwnPropertyDescriptor: () => undefined,
+              get: (_t, k) => (k === "g" ? input.x : undefined),
+            }
+          );
+          step(db.counter.count({ fnArg: new Map([["k", ghost]]) }));
           return db.counter.findMany({ where: { label: input.x } });
         }
       )
@@ -4241,6 +4298,7 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       "pack-proxy-bad-array-len",
       "pack-proxy-mismatch-array-len",
       "pack-proxy-neg-array-len",
+      "pack-proxy-short-array-len",
       "pack-sub-array",
       "pack-sub-date",
       "pack-date-extra",
@@ -4328,5 +4386,15 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
     expect(seenFlipped.id).toBe("safe");
     expect(seenFlipped.phantom).toBeUndefined();
     expect(flipProxyReads).toBe(1);
+    // Shared leaf identity (Date, Uint8Array, Decimal) is preserved across the materialized graph
+    const seenPacked = identityHandler.mock.calls[5]![0] as {
+      map: Map<unknown, unknown>;
+      at: Date;
+      bytes: Uint8Array;
+      dec: Decimal;
+    };
+    expect(seenPacked.map.get(seenPacked.at)).toBe("date-key");
+    expect(seenPacked.map.get(seenPacked.bytes)).toBe("bytes-key");
+    expect(seenPacked.map.get(seenPacked.dec)).toBe("dec-key");
   });
 });
