@@ -34,7 +34,7 @@ import type { InputFacts } from "./input";
 import { sampleOf } from "./payload";
 import { CALL_INSTANT, FALSE, type ProgramQueries, TRUE } from "./queries";
 import type { PlanState } from "./statement";
-import { forbidPlaceholders } from "./step";
+import { forbidPlaceholders, materializeAdmitted } from "./step";
 import {
   type Admit,
   CompiledRowSeries,
@@ -158,12 +158,17 @@ export function extending(
       given,
       server.values
     ) ?? { args: given, values: undefined };
-    for (const argument of placed)
-      if (!argument.bound && values)
-        forbidPlaceholders(values[argument.name], {
-          name: argument.name,
-          extension: argument.extension,
-        });
+    const admittedValues = values && { ...values };
+    if (admittedValues)
+      for (const argument of placed)
+        if (!argument.bound && Object.hasOwn(admittedValues, argument.name))
+          admittedValues[argument.name] = materializeAdmitted(
+            admittedValues[argument.name],
+            {
+              name: argument.name,
+              extension: argument.extension,
+            }
+          );
     // Each says once what it says of every call, and sets no argument.
     const handlers = again ? [] : chain.call?.handlers(name, operation);
     for (const handler of handlers ?? [])
@@ -174,11 +179,11 @@ export function extending(
         {},
         name,
         chain.args && staticArgs(chain.args),
-        values
+        admittedValues
       );
     const said = omit ? applyClientOmit(model, operation, args, omit) : args;
     const plain = bare(asked, model, said);
-    const rows = chain.callRows?.call(name, values);
+    const rows = chain.callRows?.call(name, admittedValues);
     if (!rows) return plain;
     const { stamps } = rows;
     const scope: CallScope = {

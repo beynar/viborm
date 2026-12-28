@@ -1,7 +1,10 @@
 /** An operation of several, and what a later one names of the row it leaves. */
 
 import type { PendingOperation } from "@query-engine/pending-operation";
-import { canonicalizeMaterializedDecimal } from "@validation/primitives/decimal-codec";
+import {
+  canonicalizeMaterializedDecimal,
+  toDecimal,
+} from "@validation/primitives/decimal-codec";
 import type { Decimal } from "@validation/primitives/decimal-value";
 import { isDate, isUint8Array } from "@validation/value-guards";
 import type { AnswerLayout, Asked } from "./compile";
@@ -308,74 +311,186 @@ export interface AdmittedArgument {
   readonly extension: string;
 }
 
-const opaqueMessage = (admitted?: AdmittedArgument): string =>
-  admitted
-    ? `Admitted argument '${admitted.name}' of extension '${admitted.extension}' cannot hold an accessor, opaque class instance, or function: return plain data from its schema.`
-    : "An extension argument cannot hold a proxied or invalid collection.";
+const typedArrayPrototype: object = Object.getPrototypeOf(Uint8Array.prototype);
 
-const inspectable = (value: object, proto: object | null): boolean =>
-  proto === Object.prototype ||
-  proto === null ||
-  (Array.isArray(value) && proto === Array.prototype) ||
-  (isDate(value) && proto === Date.prototype) ||
-  (isUint8Array(value) && proto === Uint8Array.prototype) ||
-  (canonicalizeMaterializedDecimal(value) !== undefined &&
-    Object.getPrototypeOf(proto) === Object.prototype);
+const viewBuffer = (value: ArrayBufferView): ArrayBufferLike => {
+  try {
+    return Reflect.get(typedArrayPrototype, "buffer", value);
+  } catch {
+    return Reflect.get(DataView.prototype, "buffer", value);
+  }
+};
 
-/**
- * Refuses any program placeholder or handle concealed inside an extension
- * argument, and (after admission) any opaque class instance, accessor, or
- * function that could hide one from static consumption.
- */
+const opaqueMessage = ({ name, extension }: AdmittedArgument): string =>
+  `Admitted argument '${name}' of extension '${extension}' cannot hold an accessor, opaque class instance, or function: return plain data from its schema.`;
+
+/** Refuses any program placeholder or handle concealed inside an extension argument before admission. */
 export function forbidPlaceholders(
   value: unknown,
-  admitted?: AdmittedArgument,
   seen = new Set<object>()
 ): void {
   if (ownerOf(value) !== undefined)
     refuse(
       "A program input, step, or branch cannot be passed inside an extension argument."
     );
-  if (typeof value === "function") {
-    if (admitted) refuse(opaqueMessage(admitted));
-    return;
-  }
   if (value === null || typeof value !== "object" || seen.has(value)) return;
   seen.add(value);
-  const proto: object | null = Object.getPrototypeOf(value);
   if (value instanceof Map) {
-    if (admitted && proto !== Map.prototype) refuse(opaqueMessage(admitted));
+    let entries: Iterable<[unknown, unknown]>;
+    try {
+      entries = Map.prototype.entries.call(value);
+    } catch {
+      refuse(
+        "An extension argument cannot hold a proxied or invalid collection."
+      );
+    }
+    for (const [k, v] of entries) {
+      forbidPlaceholders(k, seen);
+      forbidPlaceholders(v, seen);
+    }
+  } else if (value instanceof Set) {
+    let items: Iterable<unknown>;
+    try {
+      items = Set.prototype.values.call(value);
+    } catch {
+      refuse(
+        "An extension argument cannot hold a proxied or invalid collection."
+      );
+    }
+    for (const item of items) forbidPlaceholders(item, seen);
+  } else if (ArrayBuffer.isView(value)) {
+    forbidPlaceholders(viewBuffer(value), seen);
+  }
+  for (const key of Reflect.ownKeys(value))
+    forbidPlaceholders(Reflect.get(value, key), seen);
+}
+
+function copyOwnDataProperties(
+  source: object,
+  target: object,
+  admitted: AdmittedArgument,
+  copies: Map<object, unknown>,
+  skipKey?: string
+): void {
+  for (const key of Reflect.ownKeys(source)) {
+    if (key === skipKey) continue;
+    const desc = Object.getOwnPropertyDescriptor(source, key);
+    if (!(desc && "value" in desc)) refuse(opaqueMessage(admitted));
+    const member = Reflect.get(source, key);
+    if (!Object.is(member, desc.value)) refuse(opaqueMessage(admitted));
+    const materialized = materializeAdmitted(member, admitted, copies);
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: Boolean(desc.enumerable),
+      value: materialized,
+      writable: true,
+    });
+  }
+}
+
+/**
+ * Materializes a fresh, inspectable representation of an admitted unbound
+ * extension argument so static handlers and row-scope rules never touch a
+ * user-supplied Proxy, tainted backing buffer, opaque class instance,
+ * accessor, or closure.
+ */
+export function materializeAdmitted(
+  value: unknown,
+  admitted: AdmittedArgument,
+  copies = new Map<object, unknown>()
+): unknown {
+  if (ownerOf(value) !== undefined)
+    refuse(
+      "A program input, step, or branch cannot be passed inside an extension argument."
+    );
+  if (typeof value === "function") refuse(opaqueMessage(admitted));
+  if (value === null || typeof value !== "object") return value;
+  if (copies.has(value)) return copies.get(value);
+  const proto: object | null = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    const copy: object = proto === null ? Object.create(null) : {};
+    copies.set(value, copy);
+    copyOwnDataProperties(value, copy, admitted, copies);
+    return copy;
+  }
+  if (Array.isArray(value) && proto === Array.prototype) {
+    const lenDesc = Object.getOwnPropertyDescriptor(value, "length");
+    const len = Reflect.get(value, "length");
+    if (typeof len !== "number" || !Object.is(len, lenDesc?.value))
+      refuse(opaqueMessage(admitted));
+    let copy: unknown[];
+    try {
+      copy = new Array(len);
+    } catch {
+      refuse(opaqueMessage(admitted));
+    }
+    copies.set(value, copy);
+    copyOwnDataProperties(value, copy, admitted, copies, "length");
+    return copy;
+  }
+  if (value instanceof Map) {
+    if (proto !== Map.prototype || Reflect.ownKeys(value).length > 0)
+      refuse(opaqueMessage(admitted));
     let entries: Iterable<[unknown, unknown]>;
     try {
       entries = Map.prototype.entries.call(value);
     } catch {
       refuse(opaqueMessage(admitted));
     }
-    for (const [k, v] of entries) {
-      forbidPlaceholders(k, admitted, seen);
-      forbidPlaceholders(v, admitted, seen);
-    }
-  } else if (value instanceof Set) {
-    if (admitted && proto !== Set.prototype) refuse(opaqueMessage(admitted));
+    const copy = new Map<unknown, unknown>();
+    copies.set(value, copy);
+    for (const [k, v] of entries)
+      copy.set(
+        materializeAdmitted(k, admitted, copies),
+        materializeAdmitted(v, admitted, copies)
+      );
+    return copy;
+  }
+  if (value instanceof Set) {
+    if (proto !== Set.prototype || Reflect.ownKeys(value).length > 0)
+      refuse(opaqueMessage(admitted));
     let items: Iterable<unknown>;
     try {
       items = Set.prototype.values.call(value);
     } catch {
       refuse(opaqueMessage(admitted));
     }
-    for (const item of items) forbidPlaceholders(item, admitted, seen);
-  } else if (admitted && !inspectable(value, proto)) {
-    refuse(opaqueMessage(admitted));
+    const copy = new Set<unknown>();
+    copies.set(value, copy);
+    for (const item of items)
+      copy.add(materializeAdmitted(item, admitted, copies));
+    return copy;
   }
-  for (const key of Reflect.ownKeys(value)) {
-    const desc = Object.getOwnPropertyDescriptor(value, key);
-    if (desc && "value" in desc) {
-      forbidPlaceholders(desc.value, admitted, seen);
-    } else {
-      if (admitted) refuse(opaqueMessage(admitted));
-      forbidPlaceholders(Reflect.get(value, key), admitted, seen);
+  if (isDate(value) && proto === Date.prototype) {
+    if (Reflect.ownKeys(value).length > 0) refuse(opaqueMessage(admitted));
+    return new Date(Date.prototype.getTime.call(value));
+  }
+  if (isUint8Array(value) && proto === Uint8Array.prototype) {
+    const backing: object = Reflect.get(typedArrayPrototype, "buffer", value);
+    const len: number = Reflect.get(typedArrayPrototype, "byteLength", value);
+    if (
+      Object.getPrototypeOf(backing) !== ArrayBuffer.prototype ||
+      Reflect.ownKeys(backing).length > 0 ||
+      Reflect.ownKeys(value).length !== len
+    )
+      refuse(opaqueMessage(admitted));
+    try {
+      const copy = new Uint8Array(len);
+      Uint8Array.prototype.set.call(copy, value);
+      return copy;
+    } catch {
+      refuse(opaqueMessage(admitted));
     }
   }
+  const decimalText = canonicalizeMaterializedDecimal(value);
+  if (
+    decimalText !== undefined &&
+    Object.getPrototypeOf(proto) === Object.prototype
+  ) {
+    if (Reflect.ownKeys(value).length !== 1) refuse(opaqueMessage(admitted));
+    return toDecimal(decimalText);
+  }
+  refuse(opaqueMessage(admitted));
 }
 
 /**

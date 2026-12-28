@@ -3974,7 +3974,8 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       })
     ).toThrow("cannot be passed inside an extension argument");
 
-    // Identity validator returning an opaque class instance (`PrivateTenant`), function, subclass, proxied Map/Set, or accessor is refused before static handlers run; inspectable values pass
+    // Identity validator returning an opaque class instance (`PrivateTenant`), function, subclass, proxied Map/Set/Object/Array, tainted/detached Uint8Array, extra own props, or accessor is refused before static handlers run; inspectable values are materialized into fresh copies
+    let flipProxyReads = 0;
     const identitySchema = {
       "~standard": {
         version: 1 as const,
@@ -3989,7 +3990,7 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
                 map: new Map([["a", 1]]),
                 set: new Set(["b"]),
                 at: new Date("2025-01-01T00:00:00.000Z"),
-                bytes: new Uint8Array([1]),
+                bytes: new Uint8Array([1, 2]),
                 dec: new Decimal("1.5"),
                 nullProto: Object.assign(Object.create(null), { k: "v" }),
                 cyclic,
@@ -4004,6 +4005,72 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
               }),
             };
           }
+          if (value === "pack-missing-desc") {
+            return {
+              value: new Proxy(
+                {},
+                {
+                  ownKeys: () => ["ghost"],
+                  getOwnPropertyDescriptor: () => undefined,
+                }
+              ),
+            };
+          }
+          if (value === "pack-lying-proxy") {
+            return {
+              value: new Proxy(
+                { id: "safe" },
+                { get: (_t, k) => (k === "id" ? "different" : undefined) }
+              ),
+            };
+          }
+          if (value === "pack-flip-proxy") {
+            flipProxyReads = 0;
+            return {
+              value: new Proxy(
+                { id: "safe" },
+                {
+                  get: (_t, k) => {
+                    if (k === "id") {
+                      flipProxyReads += 1;
+                      return flipProxyReads === 1 ? "safe" : "leaked";
+                    }
+                    return k === "phantom" ? "hidden-secret" : undefined;
+                  },
+                }
+              ),
+            };
+          }
+          if (value === "pack-proxy-bad-array-len") {
+            return {
+              value: new Proxy([1], {
+                get: (t, k) => (k === "length" ? "bad" : Reflect.get(t, k)),
+              }),
+            };
+          }
+          if (value === "pack-proxy-mismatch-array-len") {
+            return {
+              value: new Proxy([1], {
+                get: (t, k) => (k === "length" ? 5 : Reflect.get(t, k)),
+              }),
+            };
+          }
+          if (value === "pack-proxy-neg-array-len") {
+            return {
+              value: new Proxy([1], {
+                get: (t, k) => (k === "length" ? -1 : Reflect.get(t, k)),
+                getOwnPropertyDescriptor: (t, k) =>
+                  k === "length"
+                    ? {
+                        value: -1,
+                        writable: true,
+                        enumerable: false,
+                        configurable: false,
+                      }
+                    : Object.getOwnPropertyDescriptor(t, k),
+              }),
+            };
+          }
           if (value === "pack-sub-array") {
             class SubArray extends Array {}
             return { value: new SubArray(1) };
@@ -4012,13 +4079,51 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
             class SubDate extends Date {}
             return { value: new SubDate("2025-01-01T00:00:00.000Z") };
           }
+          if (value === "pack-date-extra") {
+            return {
+              value: Object.assign(new Date("2025-01-01T00:00:00.000Z"), {
+                extra: 1,
+              }),
+            };
+          }
           if (value === "pack-sub-bytes") {
             class SubBytes extends Uint8Array {}
             return { value: new SubBytes([1]) };
           }
+          if (value === "pack-bytes-extra") {
+            return {
+              value: Object.assign(new Uint8Array([1]), { extra: 1 }),
+            };
+          }
+          if (value === "pack-bytes-tainted-buffer") {
+            const buf = new ArrayBuffer(2);
+            Object.assign(buf, { leak: "secret" });
+            return { value: new Uint8Array(buf) };
+          }
+          if (value === "pack-bytes-sub-buffer") {
+            class SubBuffer extends ArrayBuffer {}
+            return { value: new Uint8Array(new SubBuffer(2)) };
+          }
+          if (value === "pack-bytes-detached") {
+            const buf = new ArrayBuffer(2);
+            const view = new Uint8Array(buf);
+            structuredClone(buf, { transfer: [buf] });
+            return { value: view };
+          }
           if (value === "pack-sub-decimal") {
             class SubDecimal extends Decimal {}
             return { value: new SubDecimal("1.5") };
+          }
+          if (value === "pack-decimal-extra") {
+            return {
+              value: Object.assign(new Decimal("1.5"), { extra: 1 }),
+            };
+          }
+          if (value === "pack-map-extra") {
+            return { value: Object.assign(new Map([["a", 1]]), { extra: 1 }) };
+          }
+          if (value === "pack-set-extra") {
+            return { value: Object.assign(new Set(["a"]), { extra: 1 }) };
           }
           if (value === "pack-proxy-map") {
             return { value: new Proxy(new Map(), {}) };
@@ -4072,6 +4177,48 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
     ).toThrow("cannot hold an accessor, opaque class instance, or function");
     expect(identityHandler).not.toHaveBeenCalled();
 
+    // Proxied plain object inside an identity-validated Map exposing `input.x` via `get` trap
+    expect(() =>
+      define(
+        identityExtDb,
+        { input: { x: "string" } },
+        ({ db, input, step }) => {
+          const sneaky = new Proxy(
+            { id: "safe" },
+            { get: (_t, k) => (k === "id" ? input.x : undefined) }
+          );
+          step(db.counter.count({ opaque: new Map([["k", sneaky]]) }));
+          return db.counter.findMany({ where: { label: input.x } });
+        }
+      )
+    ).toThrow("cannot be passed inside an extension argument");
+
+    // Uint8Array and DataView concealing `input.x` on their backing ArrayBuffer
+    expect(() =>
+      define(
+        identityExtDb,
+        { input: { x: "string" } },
+        ({ db, input, step }) => {
+          const buf = new ArrayBuffer(2);
+          Object.assign(buf, { leak: input.x });
+          step(db.counter.count({ opaque: new Uint8Array(buf) }));
+          return db.counter.findMany({ where: { label: input.x } });
+        }
+      )
+    ).toThrow("cannot be passed inside an extension argument");
+    expect(() =>
+      define(
+        identityExtDb,
+        { input: { x: "string" } },
+        ({ db, input, step }) => {
+          const buf = new ArrayBuffer(2);
+          Object.assign(buf, { leak: input.x });
+          step(db.counter.count({ fnArg: new DataView(buf) }));
+          return db.counter.findMany({ where: { label: input.x } });
+        }
+      )
+    ).toThrow("cannot be passed inside an extension argument");
+
     expect(() =>
       define(
         identityExtDb,
@@ -4089,10 +4236,23 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       new SubMap(),
       new SubSet(),
       "pack-accessor",
+      "pack-missing-desc",
+      "pack-lying-proxy",
+      "pack-proxy-bad-array-len",
+      "pack-proxy-mismatch-array-len",
+      "pack-proxy-neg-array-len",
       "pack-sub-array",
       "pack-sub-date",
+      "pack-date-extra",
       "pack-sub-bytes",
+      "pack-bytes-extra",
+      "pack-bytes-tainted-buffer",
+      "pack-bytes-sub-buffer",
+      "pack-bytes-detached",
       "pack-sub-decimal",
+      "pack-decimal-extra",
+      "pack-map-extra",
+      "pack-set-extra",
       "pack-proxy-map",
       "pack-proxy-set",
     ]) {
@@ -4138,16 +4298,35 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       )()
     ).toBeGreaterThanOrEqual(0);
 
-    // Direct Map/Set and inspectable schema-packed values + transformed function pass
+    // Materialization isolates static handlers from a flipping/phantom-key Proxy and from the caller's original Map/Set/Uint8Array buffer
+    const callerMap = new Map([["a", 1]]);
+    const callerBytes = new Uint8Array([7, 8]);
     const inspectableProg = define(identityExtDb, ({ db }) => [
-      db.counter.count({ opaque: new Map([["a", 1]]) }),
+      db.counter.count({ opaque: callerMap }),
       db.counter.count({ opaque: new Set(["b"]) }),
+      db.counter.count({ opaque: callerBytes }),
+      db.counter.count({ opaque: "pack-flip-proxy" }),
       db.counter.count({
         opaque: "pack-inspectable",
         fnArg: () => "ok",
       }),
     ]);
-    expect(await inspectableProg()).toHaveLength(3);
-    expect(identityHandler).toHaveBeenCalledTimes(4);
+    expect(await inspectableProg()).toHaveLength(5);
+    expect(identityHandler).toHaveBeenCalledTimes(6);
+    const seenMap = identityHandler.mock.calls[1]![0] as Map<string, number>;
+    const seenBytes = identityHandler.mock.calls[3]![0] as Uint8Array;
+    const seenFlipped = identityHandler.mock.calls[4]![0] as Record<
+      string,
+      unknown
+    >;
+    expect(seenMap).not.toBe(callerMap);
+    expect(seenMap.get("a")).toBe(1);
+    expect(seenBytes).not.toBe(callerBytes);
+    expect(seenBytes.buffer).not.toBe(callerBytes.buffer);
+    expect([...seenBytes]).toEqual([7, 8]);
+    // Proxy was replaced by a plain copy: neither the 2nd-read flip nor phantom keys reach static handlers
+    expect(seenFlipped.id).toBe("safe");
+    expect(seenFlipped.phantom).toBeUndefined();
+    expect(flipProxyReads).toBe(1);
   });
 });
