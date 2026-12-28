@@ -5,6 +5,62 @@ Versioning.
 
 ## Unreleased
 
+## 1.21.0 — 2026-12-28
+
+Minor release introducing ahead-of-time compiled VibORM Programs (`viborm/program` and `viborm/program/run`), the official `viborm/guards` extension (`guards` and `slowQueries`), PostgreSQL cursor streaming (`viborm/postgres/stream`), a bundled agent skill shipped in the npm package, and updated native-type and `namedStatements` guidance (#283, #284).
+
+### Added
+
+- **VibORM Programs (`viborm/program` & `viborm/program/run`) (#284).**
+  Compile single queries and dependent multi-step transactions ahead of time
+  into compact, self-contained JSON plans with `{ id, schemaHash, rulesHash, tables }`
+  fingerprints, then execute them either through the defining client or
+  standalone with zero schema, query engine, adapter, or VibORM driver in the
+  bundle (`<= 15 kB` gzipped for `viborm/program/run`). Includes `define(db, { input?, server? }, ...)`
+  with `program.with(server)` and `program.plan`, `checkPrograms()` for CI/deploy
+  drift detection, `run()` and single-round-trip `runMany()`, five thin raw
+  client transports (`d1Send`, `pgSend`, `neonHttpSend`, `sqliteSend`,
+  `mysqlSend`), `ProgramError` / `isProgramError`, extension compilation
+  (`permissions`, `softDelete`, `defaultOmit`, `rule`, `defaults`, static
+  `call`), PostgreSQL HNSW vector-search tuning preservation, and shared pure-data
+  row decoding and wire encoding with Raptor 3.
+- **Official `viborm/guards` extension (`guards` & `slowQueries`) (#283).**
+  Added tree-shakeable, worker-safe, public-only safety and timing extensions:
+  `guards({ requireTake, maxTake, requireWhere })` enforces root and
+  schema-aware nested read bounds (to-many, polymorphic variants, and recursive
+  `maxOccurrences`) plus a four-valued `requireWhere` truth lattice matching
+  Raptor 3 across boolean combinators, relations, recursive `self: true`,
+  polymorphic `is`/`isNot`, `$through`, empty lists (`in`/`notIn`/`hasSome` and
+  required-list `hasEvery`), DTO instances, and O(1) typed-array bypass;
+  `slowQueries({ over, report, onError })` reports slow statements in
+  fire-and-forget mode without holding or failing queries.
+- **PostgreSQL cursor streaming (`viborm/postgres/stream`) (#283).**
+  Added standalone `stream(op, opts)` and `streamBatches(op, opts)` using native
+  PostgreSQL `DECLARE NO SCROLL CURSOR` / `FETCH FORWARD` / `CLOSE` over
+  `TransactionOperationOwner` (zero bytes on `PendingOperation.prototype` when
+  unimported), with `AbortSignal` support including immediate rejection while
+  waiting on an exhausted connection pool, standalone or inside `$transaction`,
+  verified live across `pg`, `postgres.js`, and `PGlite`.
+- **Bundled agent skill (`skills/viborm/`) & CI checker (#283).**
+  Shipped `skills/viborm/SKILL.md` and six reference guides inside the npm
+  tarball (zero runtime bytes), verified automatically in `pnpm test:coverage:policy`
+  by `scripts/skill-check.mjs` against `package.json` exports,
+  `public-surface-golden.mjs`, relative links, and TypeScript compilation.
+
+### Changed
+
+- **Native types, `namedStatements` docs & PostgreSQL prepared benchmark (#283).**
+  Clarified native types vs `.schema()` vs read-side objects, documented
+  `namedStatements` across PgBouncer and Cloudflare Hyperdrive, added
+  `benchmarks/pg-prepared-compare.mjs`, and removed obsolete
+  `features-docs/prepared-statements.md`.
+- **Release package budget (`scripts/release-package-contract.json`).**
+  Raised `maximumCompressedBytes` (`3,300,000` -> `3,500,000`),
+  `maximumUnpackedBytes` (`11,800,000` -> `12,500,000`), and
+  `maximumFileCount` (`480` -> `530`) to accommodate the new `viborm/program`,
+  `viborm/program/run`, `viborm/guards`, `viborm/postgres/stream`, and
+  bundled skill files.
+
 ## 1.20.1 — 2026-12-23
 
 Patch release fixing filesystem migration estate writes on Windows (#279).
