@@ -23,6 +23,7 @@ import { s } from "@schema";
 import { sql } from "@sql";
 import { permissions } from "@src/permissions";
 import {
+  type CompiledPlan,
   define,
   type InputObject,
   type InputShape,
@@ -42,7 +43,14 @@ import {
   type ProgramErrorFacts,
 } from "@src/program/error";
 import { parseInputSpec } from "@src/program/input";
-import { d1Send, run, sqliteSend } from "@src/program/run-entry";
+import {
+  d1Send,
+  neonHttpSend,
+  pgSend,
+  run,
+  runMany,
+  sqliteSend,
+} from "@src/program/run-entry";
 import {
   type ProgramReadClient,
   programReadClient,
@@ -55,7 +63,7 @@ import { Decimal } from "@validation/primitives/decimal-value";
 import { v } from "@validation/primitives/v";
 import Database from "better-sqlite3";
 import { beforeAll, describe, expect, test } from "vitest";
-import { plan as handWritten } from "./plans";
+import { plan as handWritten, recorder } from "./plans";
 
 const raw = new Database(":memory:");
 const db = programReadClient(new SQLite3Driver({ client: raw }));
@@ -1805,7 +1813,7 @@ describe("PostgreSQL alone", () => {
   });
   const titled = { _relevance: { fields: ["title"], search: "a" } };
   const near = (more: object) => ({
-    at: { _distance: { to: [0, 1], metric: "l2", ...more } },
+    at: { _distance: { to: [0, 1], metric: "l2" as const, ...more } },
   });
   test.each<[string, InputShape, (inputs: Anything) => unknown, string]>([
     [
@@ -1859,20 +1867,215 @@ describe("PostgreSQL alone", () => {
     ).plan;
     expect(JSON.stringify(statements)).toContain(`"absent":["(SELECT NULL)"]`);
   });
-  test("skip may vary on an approximate vector search when take and order are fixed", () => {
-    const plan = define(client, { input: { x: "int" } }, ({ input }) =>
-      client.doc.findMany({
-        select: { code: true },
-        take: 5,
-        skip: input.x,
-        orderBy: {
-          at: { _distance: { to: [0, 1], metric: "l2", approximate: true } },
+  const searched = (more: object = {}) =>
+    ({
+      select: { code: true },
+      orderBy: near({ approximate: true }),
+      ...more,
+    }) as const;
+  const textIn = ({ plan }: { readonly plan: CompiledPlan }) =>
+    plan.statements
+      .flat()
+      .map((part) => (typeof part === "string" ? part : "?"))
+      .join("");
+  const TUNES =
+    "SELECT set_config('hnsw.ef_search', $1, true), set_config('hnsw.iterative_scan', $2, true)";
+
+  test("a skip that varies makes the order exact, as the client's is", () => {
+    // No index serves a read that skips, so no window tunes one.
+    const varied = define(client, { input: { x: "int" } }, ({ input }) =>
+      client.doc.findMany(searched({ take: 100, skip: input.x }))
+    );
+    const fixed = define(client, () =>
+      client.doc.findMany(searched({ take: 100, skip: 1 }))
+    );
+    expect(varied.plan.statements).toHaveLength(1);
+    expect(textIn(varied)).toBe(textIn(fixed));
+    expect(textIn(varied)).toContain("::vector) + 0 ASC");
+  });
+
+  test.each<[string, object, string, string]>([
+    ["a deep window", { take: 100 }, "100", "strict_order"],
+    ["a filter", { take: 5, where: { title: "a" } }, "40", "strict_order"],
+    [
+      "a fused order",
+      { take: 3, orderBy: { _rank: { by: [near({ approximate: true })] } } },
+      "60",
+      "relaxed_order",
+    ],
+  ])("an approximate search with %s is tuned before it is read", async (_, more, depth, scan) => {
+    const { plan } = define(client, () => client.doc.findMany(searched(more)));
+    expect(plan.statements).toHaveLength(2);
+    expect(plan.answer).toMatchObject({ as: "many", step: 1 });
+    const { send, batches } = recorder([{ code: "a" }]);
+    expect(await run(send, crossed(plan))).toEqual([{ code: "a" }]);
+    expect(batches[0]![0]).toEqual({ sql: TUNES, params: [depth, scan] });
+    expect(batches[0]![1]!.sql).toContain('"at" <-> $');
+    await expect(runMany(send, [[plan]])).rejects.toMatchObject({
+      code: "UNSUPPORTED_OPERATION",
+    });
+  });
+
+  test("a shallow approximate search needs no tuning", () => {
+    const { plan } = define(client, () =>
+      client.doc.findMany(searched({ take: 5 }))
+    );
+    expect(plan.statements).toHaveLength(1);
+    expect(plan.answer).not.toHaveProperty("step");
+  });
+
+  test("a tuned search is one transaction, however it is sent", async () => {
+    const log: string[] = [];
+    const query = async (asked: string | { text: string }) => {
+      const text = typeof asked === "string" ? asked : asked.text;
+      log.push(text.split(" ", 2).join(" "));
+      return { rows: [{ code: "a" }], rowCount: 1, command: text };
+    };
+    const connection = {
+      query,
+      getTypeParser: () => String,
+      on: () => undefined,
+      off: () => undefined,
+      release: () => log.push("release"),
+    };
+    const { release: _, ...events } = connection;
+    const pool = { ...events, connect: async () => connection };
+    const pooled = createClient({
+      schema: { doc },
+      driver: new PgDriver({ pool: pool as never, pgvector: true }),
+    });
+    const search = define(pooled, ({ db }) =>
+      db.doc.findMany(searched({ take: 100 }))
+    );
+    const tuned = [
+      "BEGIN",
+      "SELECT set_config('hnsw.ef_search',",
+      'SELECT "q0"."code"',
+      "COMMIT",
+      "release",
+    ];
+    expect(await search()).toEqual([{ code: "a" }]);
+    expect(log.splice(0)).toEqual(tuned);
+    const lender = { connect: pool.connect };
+    expect(await run(pgSend(lender), search.plan)).toEqual([{ code: "a" }]);
+    expect(log.splice(0)).toEqual(tuned);
+
+    const transactions: string[][] = [];
+    const neon = neonHttpSend(
+      {
+        query: (text: string) => text,
+        transaction: async (texts: string[]) => {
+          transactions.push(texts);
+          return texts.map(() => ({ rows: [{ code: "a" }], rowCount: 1 }));
         },
+      },
+      connection
+    );
+    expect(await run(neon, search.plan)).toEqual([{ code: "a" }]);
+    expect(transactions).toEqual([[TUNES, expect.stringContaining("<->")]]);
+  });
+
+  test("a row chosen by an approximate search is tuned for it alone", async () => {
+    const { plan } = define(client, ({ db, step }) => {
+      const nearest = step(
+        db.doc.findFirstOrThrow({
+          where: { title: "a" },
+          orderBy: near({ approximate: true }),
+        })
+      );
+      return db.doc.findMany({
+        select: { code: true },
+        where: { title: nearest.title },
+      });
+    });
+    const { send, batches } = recorder();
+    await run(send, crossed(plan));
+    const sent = batches[0]!;
+    const captured = sent.findIndex(({ sql }) => sql.includes("<->"));
+    expect(sent[captured]!.sql).toContain('INSERT INTO "__viborm_batch_refs"');
+    // An index may serve this order: nothing is computed over the distance.
+    expect(sent[captured]!.sql).toContain('ORDER BY "q0"."at" <-> ');
+    expect(sent[captured - 1]).toEqual({
+      sql: TUNES,
+      params: ["40", "strict_order"],
+    });
+    expect(sent[captured + 1]).toEqual({ sql: TUNES, params: ["40", "off"] });
+    expect(sent.filter(({ sql }) => sql === TUNES)).toHaveLength(2);
+  });
+
+  test("a row chosen by a fused order is of a fixed window too", () => {
+    expect(() =>
+      define(client, { input: { x: "int" } }, ({ db, input, step }) => {
+        step(
+          db.doc.findFirstOrThrow({
+            skip: input.x,
+            orderBy: { _rank: { by: [near({ approximate: true })] } },
+          })
+        );
       })
-    ).plan;
-    expect(plan.inputs).toEqual([
-      { name: "x", type: "int", nonNegative: true },
-    ]);
+    ).toThrow("'x' at 'skip' cannot vary beside `orderBy._rank`.");
+  });
+
+  test("a driver that runs one statement at a time cannot tune a search", () => {
+    class Single extends PgDriver {
+      override readonly supportsTransactions = false;
+      override readonly supportsBatch = false;
+    }
+    const single = createClient({
+      schema: { doc },
+      driver: new Single({
+        databaseUrl: "postgres://none/none",
+        pgvector: true,
+      }),
+    });
+    const search = (take: number) =>
+      define(single, ({ db }) => db.doc.findMany(searched({ take })));
+    expect(() => search(100)).toThrow(
+      "Vector search tuning requires a driver with transactions or batches."
+    );
+    expect(search(5).plan.statements).toHaveLength(1);
+  });
+
+  test("a nullable list of an enum is cleared by the program that sets it", async () => {
+    const kept = s
+      .model({
+        id: s.int().id(),
+        levels: s.enum(["low", "high"]).name("kept_level").array().nullable(),
+      })
+      .map("kept");
+    const params: unknown[] = [];
+    const query = async (asked: string | { values: unknown[] }) => {
+      if (typeof asked !== "string") params.push(asked.values[0]);
+      return { rows: [], rowCount: 1, command: "UPDATE" };
+    };
+    const connection = { query, on: () => undefined, off: () => undefined };
+    const pool = { ...connection, connect: async () => connection };
+    const set = define(
+      createClient({
+        schema: { kept },
+        driver: new PgDriver({ pool: pool as never }),
+      }),
+      {
+        input: {
+          levels: {
+            type: "enum",
+            values: ["low", "high"],
+            list: true,
+            nullable: true,
+          },
+        },
+      },
+      ({ db, input }) => db.kept.updateMany({ data: { levels: input.levels } })
+    );
+    const { send, batches } = recorder();
+    const calls = [{ levels: ["high", "low"] as const }, { levels: null }];
+    for (const inputs of calls) {
+      await set(inputs as never);
+      await run(send, crossed(set.plan), inputs as never);
+    }
+    const written = ['{"high","low"}', null];
+    expect(params).toEqual(written);
+    expect(batches.map(([one]) => one!.params[0])).toEqual(written);
   });
 });
 

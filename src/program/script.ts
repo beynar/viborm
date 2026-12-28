@@ -19,7 +19,7 @@ import {
   pgRowCapture,
 } from "@adapters/shared/program-batch";
 import type { AnyDriver } from "@drivers/exports";
-import { relations } from "@query-engine/raptor3/shared/query";
+import { type Query, relations } from "@query-engine/raptor3/shared/query";
 import type { Input } from "@query-engine/raptor3/shared/schema";
 import { nameOf } from "@query-engine/raptor3/shared/terms";
 import type { Statement } from "@query-engine/raptor3/write/send";
@@ -110,6 +110,27 @@ export class Script {
     if (bound !== undefined && relationsIn(statement) > bound)
       refuse(`The statement references more than ${bound} relations.`);
     return this.#statements.push(parts) - 1;
+  }
+
+  /**
+   * The position of `query`, after what tunes the index of a vector search it
+   * may read. That holds until the program ends: `restore` puts it back where
+   * other steps follow.
+   */
+  addRead({ sql: read, vectorSearch }: Query, restore = false): number {
+    const tuning = vectorSearch && this.reader.adapter.vector.searchTuning;
+    if (!tuning) return this.add(read);
+    const { supportsTransactions, supportsBatch } = this.driver;
+    if (!(supportsTransactions || supportsBatch))
+      refuse(
+        "Vector search tuning requires a driver with transactions or batches."
+      );
+    for (const statement of tuning.applyStatements(vectorSearch))
+      this.add(statement);
+    const at = this.add(read);
+    if (restore)
+      for (const statement of tuning.restoreStatements({})) this.add(statement);
+    return at;
   }
 
   /**

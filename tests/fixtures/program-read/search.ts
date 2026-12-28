@@ -137,6 +137,18 @@ export const vectorReads: ProgramReads<ReturnType<typeof chunks>> = {
       [{ skip: 0 }, { skip: 3 }]
     );
     read(
+      "a filtered search, its index tuned for it",
+      { kind: "string" },
+      ({ kind }) =>
+        db.chunk.findMany({
+          select: { id: true },
+          where: { kind },
+          orderBy: { embedding: { _distance: { ...near, approximate: true } } },
+          take: 100,
+        }),
+      [{ kind: "memo" }, { kind: "note" }]
+    );
+    read(
       "text and vector fused, in a fixed window",
       { kind: "string" },
       ({ kind }) =>

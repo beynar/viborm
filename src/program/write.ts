@@ -4,7 +4,9 @@
  * after, is stated here, where each statement knows only its database.
  */
 import {
+  approximateOrder,
   type PreparedProjection,
+  type Query,
   readUpdate,
 } from "@query-engine/raptor3/shared/query";
 import { Parameter } from "@query-engine/raptor3/shared/row-scope";
@@ -711,7 +713,7 @@ export function readRow(script: Script, step: Step): PlanAnswer | undefined {
   if (!key) {
     // Held where it is chosen: a row another call takes meanwhile is passed
     // over for the next, and none is told apart by the keys of two.
-    const first = (fields: readonly string[]): Sql =>
+    const first = (fields: readonly string[]): Query =>
       reader.select(
         model,
         {
@@ -725,14 +727,19 @@ export function readRow(script: Script, step: Step): PlanAnswer | undefined {
         {
           forUpdate: step.holds && adapter.capabilities.supportsRowLocks,
           purpose: "root",
+          approximate: approximateOrder("findFirst", args) !== undefined,
         }
-      ).sql;
+      );
     const kept = keys.map((field) => script.keep(field));
-    if (script.plan.dialect === "postgresql")
-      script.add(script.capturing(first(keys), kept));
-    else
+    if (script.plan.dialect === "postgresql") {
+      const query = first(keys);
+      script.addRead(
+        { ...query, sql: script.capturing(query.sql, kept) },
+        true
+      );
+    } else
       for (const one of kept) {
-        const found = sql`(${first([one.field])})`;
+        const found = sql`(${first([one.field]).sql})`;
         const id = reader.identifier(model, one.field);
         // A read answers with the bytes of an identifier as text.
         const value =

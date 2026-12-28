@@ -6,10 +6,21 @@
  * imports nothing.
  */
 
-/** PostgreSQL `date`, `timestamp`, `timestamptz` and their arrays. */
-const PG_TEMPORAL_OIDS = [1082, 1114, 1184, 1115, 1182, 1185];
-
 const asText = (value: string): string => value;
+
+/**
+ * PostgreSQL `date`, `timestamp`, `timestamptz` and their arrays, each read as
+ * its text: the `parsers` of a PGlite query.
+ */
+export const pgliteTextTemporals: Readonly<Record<number, typeof asText>> =
+  /* @__PURE__ */ Object.freeze({
+    1082: asText,
+    1114: asText,
+    1184: asText,
+    1115: asText,
+    1182: asText,
+    1185: asText,
+  });
 
 /**
  * node-postgres's parser lookup, as its clients and `pg-types` answer it. The
@@ -19,19 +30,12 @@ export interface PgTypes {
   getTypeParser(oid: number, format?: any): any;
 }
 
-/** `types` for a node-postgres query: every temporal as its text, the rest as `types` reads it. */
+/** `types` for a node-postgres query, to the same end: the rest as `types` reads it. */
 export const pgTextTemporals = (types: PgTypes): PgTypes => ({
   getTypeParser: (oid, format) =>
-    format !== "binary" && PG_TEMPORAL_OIDS.includes(oid)
-      ? asText
-      : types.getTypeParser(oid, format),
+    (format !== "binary" && pgliteTextTemporals[oid]) ||
+    types.getTypeParser(oid, format),
 });
-
-/** `parsers` for a PGlite query, to the same end. */
-export const pgliteTextTemporals: Record<number, typeof asText> =
-  /* @__PURE__ */ Object.fromEntries(
-    /* @__PURE__ */ PG_TEMPORAL_OIDS.map((oid) => [oid, asText])
-  );
 
 const MYSQL_TEXT_TYPES = [
   "DATE",

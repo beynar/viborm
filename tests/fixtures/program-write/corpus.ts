@@ -47,6 +47,7 @@ const policy = s
     open: s.boolean(),
     words: s.string().array().nullable(),
     hours: s.int().array().nullable(),
+    levels: s.enum(["low", "high"]).name("write_levels").array().nullable(),
   })
   .map("write_policies");
 
@@ -879,6 +880,20 @@ export function programWrites(db: ProgramWriteClient): WriteCase[] {
         data: { hours: { push: more } },
       });
     }
+  );
+  write(
+    "update, of a list of an enum set and cleared",
+    {
+      levels: {
+        type: "enum",
+        values: ["low", "high"],
+        list: true,
+        nullable: true,
+      },
+    },
+    ({ levels }) => db.policy.update({ where: { id: 1 }, data: { levels } }),
+    [{ levels: ["high", "low"] }, { levels: [] }, { levels: null }],
+    (tx, { levels }) => tx.policy.update({ where: { id: 1 }, data: { levels } })
   );
   write(
     "updateMany",

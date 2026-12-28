@@ -385,6 +385,9 @@ function compileStep(
       ),
     });
   const args = admitOperation(admit, said);
+  const window = [args.take, args.skip].map(windowToken).find(Boolean);
+  if (window && isRanked(args))
+    window.refuse("cannot vary beside `orderBy._rank`");
   if (!(only && answers) && REQUIRED.has(operation))
     return readRow(script, { ...step, args });
   if (!answers)
@@ -392,9 +395,6 @@ function compileStep(
       "An intermediate read step must be `findUniqueOrThrow` or `findFirstOrThrow`."
     );
   const { query } = reader.read(model, verb, args);
-  const window = [args.take, args.skip].map(windowToken).find(Boolean);
-  if (window && isRanked(args))
-    window.refuse("cannot vary beside `orderBy._rank`");
-  const at = script.add(query.sql);
+  const at = script.addRead(query);
   return answerOf(asked, verb, args, query.shape, reader, at);
 }

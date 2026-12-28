@@ -319,7 +319,7 @@ const [posts, total, account] = await runMany(d1Send(env.DB), [
 ]);
 ```
 
-- Each plan must be **one statement** without guards, and all of one dialect. Most reads and a simple write are; `runMany` refuses a program of [several steps](#dependent-steps) with `UNSUPPORTED_OPERATION`. Call `run` for that one.
+- Each plan must be **one statement** without guards, and all of one dialect. Most reads and a simple write are; `runMany` refuses a program of [several steps](#dependent-steps) with `UNSUPPORTED_OPERATION`, and an [approximate vector search](/docs/schema/scalars/vector) whose index is tuned by a statement before it. Call `run` for those.
 - Every entry is checked before anything is sent. When one is refused, nothing runs.
 - A `ProgramError` says which plan it is about: `error.meta.plan` is its position, and its message starts with `Plan 1:`, for example. If one answer is refused, as a `NOT_FOUND`, the whole call rejects.
 - An error of the database fails the whole batch, and does not say which plan caused it. Call `run` for each plan if you need the answers of the others.

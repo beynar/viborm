@@ -472,7 +472,8 @@ function prepareBind(
   const spec = said ?? slots[i]!;
   return (values, each) => {
     const value = values[i];
-    if (!(each || pgArray))
+    // A list left null has no members: it is sent as any null is.
+    if (value === null || !(each || pgArray))
       return encodeWireScalar(
         abs ? Math.abs(value as number) : value,
         spec,
