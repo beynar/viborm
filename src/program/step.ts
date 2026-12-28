@@ -200,7 +200,6 @@ const PASSED_ON: ReadonlySet<string> = new Set([
 export class StepRef extends Placeholder {
   readonly step: number;
   readonly field: string;
-  readonly scope: readonly number[];
 
   constructor(
     step: number,
@@ -211,7 +210,6 @@ export class StepRef extends Placeholder {
     super(owner, scope);
     this.step = step;
     this.field = field;
-    this.scope = scope;
     Object.freeze(this);
   }
   protected unknown(): never {

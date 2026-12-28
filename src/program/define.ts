@@ -22,13 +22,9 @@ import {
   readTransactionOperation,
   transactionOperationOwner,
 } from "@query-engine/transaction-operation";
-import {
-  FIELD_REF_BRAND,
-  fieldRefPayload,
-  isFieldRef,
-} from "@schema/field-ref";
+import { FIELD_REF_BRAND } from "@schema/field-ref";
 import { AnyNull, DbNull, JsonNull } from "@schema/json-null";
-import { isSql, Sql } from "@sql";
+import { Sql } from "@sql";
 import {
   canonicalizeMaterializedDecimal,
   toDecimal,
@@ -37,6 +33,7 @@ import {
   isDate,
   isPlainPrototype,
   isPlainRecord,
+  isRecord,
   isUint8Array,
 } from "@validation/value-guards";
 import {
@@ -761,17 +758,17 @@ function cloneValue(
   if (isDate(value)) return new Date(Date.prototype.getTime.call(value));
   if (isUint8Array(value)) return new Uint8Array(value);
   if (JSON_NULL_SENTINELS.has(value)) return value;
-  if (
-    isFieldRef(value) &&
-    Object.isFrozen(value) &&
-    Object.keys(value).length === 0
-  ) {
-    const { model, field, type, list } = fieldRefPayload(value);
+  const refPayload =
+    Object.isFrozen(value) && Object.keys(value).length === 0
+      ? Object.getOwnPropertyDescriptor(value, FIELD_REF_BRAND)?.value
+      : undefined;
+  if (isRecord(refPayload)) {
+    const { model, field, type, list } = refPayload;
     return Object.freeze({
       [FIELD_REF_BRAND]: Object.freeze({ model, field, type, list }),
     });
   }
-  if (isSql(value)) {
+  if (value instanceof Sql) {
     const { strings, values } = Sql.peek(value);
     return new Sql(
       [...strings],

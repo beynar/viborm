@@ -491,12 +491,8 @@ export const placeholderMeta = (value: unknown) =>
 
 /** What stands for a value that is not known yet: nothing may compute with it. */
 export abstract class Placeholder {
-  /** The program it is of. */
-  readonly owner: symbol;
-
   constructor(owner: symbol, scope: readonly number[] = []) {
-    this.owner = owner;
-    placeholders.set(this, { owner, scope });
+    placeholders.set(this, { owner, scope: Object.freeze([...scope]) });
   }
   protected abstract unknown(): never;
   [Symbol.toPrimitive](): never {
@@ -511,7 +507,6 @@ export abstract class Placeholder {
 export class Hole extends Placeholder {
   readonly input: number;
   readonly name: string;
-  readonly scope: readonly number[];
   /** Narrowed to present and non-null inside a `when` branch. */
   readonly narrowed: boolean;
 
@@ -525,7 +520,6 @@ export class Hole extends Placeholder {
     super(owner, scope);
     this.input = input;
     this.name = name;
-    this.scope = scope;
     this.narrowed = narrowed;
     Object.freeze(this);
   }
@@ -539,7 +533,6 @@ export class RowFieldHole extends Placeholder {
   readonly input: number;
   readonly field: number;
   readonly name: string;
-  readonly scope: readonly number[];
 
   constructor(
     input: number,
@@ -552,7 +545,6 @@ export class RowFieldHole extends Placeholder {
     this.input = input;
     this.field = field;
     this.name = name;
-    this.scope = scope;
     Object.freeze(this);
   }
   protected unknown(): never {

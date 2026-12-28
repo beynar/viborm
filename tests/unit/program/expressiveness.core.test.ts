@@ -3648,5 +3648,58 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       )
     ).toThrow("must have a valid length");
     expect(coercibleCalls).toBe(0);
+
+    // 6. Narrowed Hole, RowFieldHole, and StepRef expose no mutable `.scope` or `.owner` and cannot escape their branch
+    expect(() =>
+      define(db, { input: { note: "string?" } }, ({ db, input, when }) => {
+        let escaped: string | undefined;
+        when(input.note, (note) => {
+          expect("scope" in (note as unknown as object)).toBe(false);
+          expect("owner" in (note as unknown as object)).toBe(false);
+          escaped = note;
+          return db.counter.count();
+        });
+        return db.counter.findMany({ where: { label: escaped! } });
+      })
+    ).toThrow("created inside a branch cannot be used outside");
+
+    // 7. Plain object getters named `strings` (and frozen getters on FIELD_REF_BRAND) run at most once / never during cloning
+    let stringsReads = 0;
+    const stringsModel = s.model({
+      id: s.int().id().increment(),
+      strings: s.string(),
+    });
+    const stringsDb = createClient({
+      schema: { stringsModel },
+      driver: new SQLite3Driver({ client: raw }),
+    });
+    const stringsProg = define(stringsDb, ({ db }) =>
+      db.stringsModel.create({
+        data: {
+          get strings() {
+            stringsReads++;
+            return "once";
+          },
+        },
+      })
+    );
+    expect(stringsReads).toBe(1);
+    expect(JSON.stringify(stringsProg.plan)).toContain("once");
+
+    let brandGetterCalls = 0;
+    const frozenBrandGetter = Object.freeze({
+      get [FIELD_REF_BRAND]() {
+        brandGetterCalls++;
+        return { model: "richModel", field: "b", type: "int", list: false };
+      },
+    });
+    expect(() =>
+      define(richDb, ({ db }) =>
+        db.richModel.findMany({
+          where: { a: { gt: frozenBrandGetter as never } },
+        })
+      )
+    ).toThrow(ValidationError);
+    expect(brandGetterCalls).toBe(0);
   });
 });
