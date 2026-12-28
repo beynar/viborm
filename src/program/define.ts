@@ -22,7 +22,17 @@ import {
   readTransactionOperation,
   transactionOperationOwner,
 } from "@query-engine/transaction-operation";
-import { canonicalizeMaterializedDecimal } from "@validation/primitives/decimal-codec";
+import {
+  FIELD_REF_BRAND,
+  fieldRefPayload,
+  isFieldRef,
+} from "@schema/field-ref";
+import { AnyNull, DbNull, JsonNull } from "@schema/json-null";
+import { isSql, Sql } from "@sql";
+import {
+  canonicalizeMaterializedDecimal,
+  toDecimal,
+} from "@validation/primitives/decimal-codec";
 import {
   isDate,
   isPlainPrototype,
@@ -345,6 +355,8 @@ export function define(
       if (Object.getPrototypeOf(value) !== Array.prototype)
         return refuse("A tuple answer must be a plain array.");
       const len = value.length;
+      if (!Number.isSafeInteger(len) || len < 0)
+        return refuse("A tuple answer must be a plain array.");
       if (len === 0)
         return refuse(
           "A tuple answer must contain at least one step or operation."
@@ -452,7 +464,7 @@ export function define(
     elseBranch?: unknown
   ): unknown {
     requireOwn(condition);
-    if (!(condition instanceof Hole))
+    if (!(condition instanceof Hole && ownerOf(condition) === owner))
       return refuse(
         "`when` requires a declared boolean, optional, or nullable input or server value."
       );
@@ -516,7 +528,7 @@ export function define(
   ): BranchResult<ReturnType<TCases[TKey]>>;
   function match(discriminant: unknown, cases: unknown): unknown {
     requireOwn(discriminant);
-    if (!(discriminant instanceof Hole))
+    if (!(discriminant instanceof Hole && ownerOf(discriminant) === owner))
       return refuse(
         "`match` requires a declared required enum or `order` input or server value."
       );
@@ -573,7 +585,7 @@ export function define(
   ): TOut[];
   function each(series: unknown, templateFn: unknown): unknown {
     requireOwn(series);
-    if (!(series instanceof Hole))
+    if (!(series instanceof Hole && ownerOf(series) === owner))
       return refuse(
         '`each` requires a declared `type: "rows"` input or server value.'
       );
@@ -729,32 +741,90 @@ export function define(
   });
 }
 
-/** Clones plain objects and arrays in `value` once, checking every visited node. */
-function cloneValue(value: unknown, check: (item: unknown) => void): unknown {
+const JSON_NULL_SENTINELS: ReadonlySet<unknown> = new Set([
+  DbNull,
+  JsonNull,
+  AnyNull,
+]);
+
+/** Clones plain objects, arrays, and known value objects once, checking every visited node. */
+function cloneValue(
+  value: unknown,
+  check: (item: unknown) => void,
+  visiting = new Set<object>()
+): unknown {
   check(value);
-  if (Array.isArray(value))
-    return Array.from({ length: value.length }, (_, index) =>
-      cloneValue(value[index], check)
+  if (value === null || typeof value !== "object") return value;
+  if (ownerOf(value) !== undefined) return value;
+  const decimalText = canonicalizeMaterializedDecimal(value);
+  if (decimalText !== undefined) return toDecimal(decimalText);
+  if (isDate(value)) return new Date(Date.prototype.getTime.call(value));
+  if (isUint8Array(value)) return new Uint8Array(value);
+  if (JSON_NULL_SENTINELS.has(value)) return value;
+  if (
+    isFieldRef(value) &&
+    Object.isFrozen(value) &&
+    Object.keys(value).length === 0
+  ) {
+    const { model, field, type, list } = fieldRefPayload(value);
+    return Object.freeze({
+      [FIELD_REF_BRAND]: Object.freeze({ model, field, type, list }),
+    });
+  }
+  if (isSql(value)) {
+    const { strings, values } = Sql.peek(value);
+    return new Sql(
+      [...strings],
+      values.map((member) => cloneValue(member, check, visiting))
     );
-  if (isPlainRecord(value)) return cloneRecord(value, check);
-  return value;
+  }
+  if (Array.isArray(value)) {
+    const len = value.length;
+    if (!Number.isSafeInteger(len) || len < 0)
+      return refuse(
+        "An array in a program operation must have a valid length."
+      );
+    if (visiting.has(value))
+      return refuse("A program operation cannot contain circular references.");
+    visiting.add(value);
+    try {
+      return Array.from({ length: len }, (_, index) =>
+        cloneValue(value[index], check, visiting)
+      );
+    } finally {
+      visiting.delete(value);
+    }
+  }
+  if (isPlainPrototype(value)) return cloneRecord(value, check, visiting);
+  return refuse(
+    "A program operation cannot hold a class instance or custom-prototype object: pass plain objects, arrays, and scalar values."
+  );
 }
 
 function cloneRecord(
-  record: Record<string, unknown>,
-  check: (item: unknown) => void
+  record: object,
+  check: (item: unknown) => void,
+  visiting = new Set<object>()
 ): Record<string, unknown> {
-  check(record);
-  const copy: Record<string, unknown> = {};
-  for (const [key, member] of Object.entries(record))
-    Object.defineProperty(copy, key, {
-      configurable: true,
-      enumerable: true,
-      value: cloneValue(member, check),
-      writable: true,
-    });
-  return copy;
+  if (visiting.has(record))
+    return refuse("A program operation cannot contain circular references.");
+  visiting.add(record);
+  try {
+    const copy: Record<string, unknown> = {};
+    for (const [key, member] of Object.entries(record))
+      Object.defineProperty(copy, key, {
+        configurable: true,
+        enumerable: true,
+        value: cloneValue(member, check, visiting),
+        writable: true,
+      });
+    return copy;
+  } finally {
+    visiting.delete(record);
+  }
 }
+
+const INVALID_VALUE = Symbol("invalid");
 
 /** A copy of what the server gives, which no later mutation reaches: one of each object, wherever it stands. */
 function snapshot(
@@ -774,6 +844,7 @@ function snapshot(
   if (Array.isArray(value)) {
     // Only numeric indices are copied, reading length once: sparse holes stay holes and `__proto__` cannot hijack the array.
     const len = value.length;
+    if (!Number.isSafeInteger(len) || len < 0) return INVALID_VALUE;
     const copy: unknown[] = new Array(len);
     copies.set(value, copy);
     for (let index = 0; index < len; index++)

@@ -20,6 +20,9 @@ import { NotFoundError, QueryError, ValidationError } from "@errors";
 import { call, defaults, extension } from "@extensions";
 import { computed } from "@extensions/values";
 import { s } from "@schema";
+import { createModelFieldRefs, FIELD_REF_BRAND } from "@schema/field-ref";
+import { DbNull } from "@schema/json-null";
+import { sql } from "@sql";
 import { permissions } from "@src/permissions";
 import {
   type CompiledPlan,
@@ -39,6 +42,7 @@ import {
 } from "@src/program/run-entry";
 import { softDelete } from "@src/soft-delete";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
+import { Decimal } from "@validation/primitives/decimal-value";
 import { v } from "@validation/primitives/v";
 import Database from "better-sqlite3";
 import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
@@ -3333,5 +3337,316 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
           })
       )
     ).toThrow("must return a plain object");
+  });
+
+  test("rejects mutable class instances, Proxy-wrapped tokens/sentinels, cycles, and coercible Proxy lengths across args, each(), tuples, and .with()", async () => {
+    let foreignInput: unknown;
+    let foreignBool: unknown;
+    let foreignEnum: unknown;
+    let foreignRows: unknown;
+    define(
+      db,
+      {
+        input: {
+          x: "string",
+          flag: "boolean",
+          dir: "order",
+          rows: { type: "rows", fields: { label: "string" } },
+        },
+      },
+      ({ db, input, step, when, match, each }) => {
+        foreignInput = input.x;
+        foreignBool = input.flag;
+        foreignEnum = input.dir;
+        foreignRows = input.rows;
+        const a = step(db.counter.findMany({ where: { label: input.x } }));
+        const b = when(input.flag, () => db.counter.count());
+        const c = match(input.dir, {
+          asc: () => db.counter.count(),
+          desc: () => db.counter.count(),
+        });
+        const d = db.counter.createMany({
+          data: each(input.rows, (r) => ({ label: r.label, rank: 1 })),
+        });
+        return [a, b, c, d];
+      }
+    );
+
+    // 1. Mutable class instances (even before `Object.setPrototypeOf`) and prototype getters are refused in args & each()
+    class MutableBox {
+      label: unknown;
+      rank = 1;
+      constructor(label: unknown) {
+        this.label = label;
+      }
+    }
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.create({ data: new MutableBox(foreignInput) as never })
+      )
+    ).toThrow("cannot hold a class instance");
+
+    expect(() =>
+      define(db, ({ db, step }) => {
+        const box = new MutableBox("safe");
+        const op = step(db.counter.create({ data: box as never }));
+        Object.setPrototypeOf(box, Object.prototype);
+        box.label = foreignInput;
+        return op;
+      })
+    ).toThrow("cannot hold a class instance");
+
+    class ProtoGetterBox {
+      rank = 1;
+      get label() {
+        return foreignInput;
+      }
+    }
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.create({ data: new ProtoGetterBox() as never })
+      )
+    ).toThrow("cannot hold a class instance");
+
+    expect(() =>
+      define(
+        db,
+        { input: { rows: { type: "rows", fields: { label: "string" } } } },
+        ({ db, input, each }) =>
+          db.counter.createMany({
+            data: each(input.rows, (r) => ({
+              label: r.label,
+              rank: new MutableBox(1) as unknown as number,
+            })),
+          })
+      )
+    ).toThrow("cannot hold a class instance");
+
+    // 2. Proxy-wrapped foreign Holes cannot spoof `owner === undefined` in args, when, match, or each
+    const spoofProxy = (target: unknown) =>
+      new Proxy(target as object, {
+        get(t, prop, receiver) {
+          if (prop === "owner") return undefined;
+          return Reflect.get(t, prop, receiver);
+        },
+      });
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.findMany({
+          where: { label: spoofProxy(foreignInput) as never },
+        })
+      )
+    ).toThrow("cannot hold a class instance");
+    expect(() =>
+      define(db, ({ db, when }) =>
+        when(spoofProxy(foreignBool) as never, () => db.counter.count())
+      )
+    ).toThrow("`when` requires");
+    expect(() =>
+      define(db, ({ db, match }) =>
+        match(spoofProxy(foreignEnum) as unknown as "asc" | "desc", {
+          asc: () => db.counter.count(),
+          desc: () => db.counter.count(),
+        })
+      )
+    ).toThrow("`match` requires");
+    expect(() =>
+      define(db, ({ db, each }) =>
+        db.counter.createMany({
+          data: each(spoofProxy(foreignRows) as never, () => ({
+            label: "x",
+            rank: 1,
+          })),
+        })
+      )
+    ).toThrow("`each` requires");
+
+    // 3. Proxy-wrapped DbNull refused; genuine DbNull, FieldRef, Decimal, Date, Uint8Array, and Sql work and isolate mutations
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.findMany({
+          where: { label: new Proxy(DbNull, {}) as never },
+        })
+      )
+    ).toThrow("cannot hold a class instance");
+
+    const richModel = s.model({
+      id: s.int().id().increment(),
+      price: s.decimal({ precision: 10, scale: 2 }),
+      at: s.dateTime(),
+      bytes: s.blob(),
+      meta: s.json().nullable(),
+      a: s.int(),
+      b: s.int(),
+    });
+    const richDb = createClient({
+      schema: { richModel },
+      driver: new SQLite3Driver({ client: raw }),
+    });
+    const price = new Decimal("12.50");
+    const at = new Date("2025-01-01T00:00:00.000Z");
+    const bytes = new Uint8Array([1, 2, 3]);
+    const realRef = createModelFieldRefs("richModel", richModel).b;
+    const richProg = define(richDb, ({ db, step }) => {
+      const created = step(
+        db.richModel.create({
+          data: { price, at, bytes, meta: DbNull, a: 5, b: 2 },
+          select: { id: true },
+        })
+      );
+      Object.setPrototypeOf(price, Object.prototype);
+      at.setUTCFullYear(2099);
+      bytes[0] = 99;
+      const found = step(
+        db.richModel.findMany({
+          where: { a: { gt: realRef } },
+          select: { id: true },
+        })
+      );
+      return { created, found };
+    });
+    const richPlanJson = JSON.stringify(richProg.plan);
+    expect(richPlanJson).toContain("2025-01-01");
+    expect(richPlanJson).not.toContain("2099");
+    expect(richPlanJson).toContain("010203");
+    expect(richPlanJson).not.toContain("630203");
+
+    // Spoofed unfrozen or extra-key FieldRef is NOT treated as a trusted FieldRef
+    const unfrozenFakeRef = {
+      [FIELD_REF_BRAND]: {
+        model: "richModel",
+        field: "b",
+        type: "int",
+        list: false,
+      },
+    };
+    const extraKeyFakeRef = Object.freeze({
+      [FIELD_REF_BRAND]: {
+        model: "richModel",
+        field: "b",
+        type: "int",
+        list: false,
+      },
+      extra: foreignInput,
+    });
+    expect(() =>
+      define(richDb, ({ db }) =>
+        db.richModel.findMany({
+          where: { a: { gt: unfrozenFakeRef as never } },
+        })
+      )
+    ).toThrow(ValidationError);
+    expect(() =>
+      define(richDb, ({ db }) =>
+        db.richModel.findMany({
+          where: { a: { gt: extraKeyFakeRef as never } },
+        })
+      )
+    ).toThrow("another program");
+
+    // Foreign input smuggled inside `sql` template is refused at `add()`
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.findMany({
+          where: { label: { equals: sql`lower(${foreignInput})` as never } },
+        })
+      )
+    ).toThrow("another program");
+
+    // 4. Circular references in plain objects and arrays are refused cleanly
+    const cyclicObj: Record<string, unknown> = { label: "x" };
+    cyclicObj.self = cyclicObj;
+    expect(() =>
+      define(db, ({ db }) => db.counter.findMany({ where: cyclicObj as never }))
+    ).toThrow("circular references");
+
+    const cyclicArr: unknown[] = [];
+    cyclicArr.push(cyclicArr);
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.findMany({ where: { label: { in: cyclicArr as never } } })
+      )
+    ).toThrow("circular references");
+
+    // 5. Coercible Proxy `.length` is refused everywhere (rows max, .with(), tuple answers, array args) without calling `valueOf()`
+    let coercibleCalls = 0;
+    const makeCoercibleArray = <T>(items: T[]) =>
+      new Proxy(items, {
+        get(target, prop, receiver) {
+          if (prop === "length")
+            return {
+              valueOf() {
+                return ++coercibleCalls === 1 ? 1 : 2;
+              },
+            };
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+
+    const bulkMax1 = define(
+      db,
+      {
+        input: {
+          rows: {
+            type: "rows",
+            max: 1,
+            fields: { label: "string", rank: "int" },
+          },
+        },
+      },
+      ({ db, input, each }) =>
+        db.counter.createMany({
+          data: each(input.rows, (r) => ({ label: r.label, rank: r.rank })),
+        })
+    );
+    await expect(
+      bulkMax1({
+        rows: makeCoercibleArray([
+          { label: "r1", rank: 1 },
+          { label: "r2", rank: 2 },
+        ]),
+      })
+    ).rejects.toThrow(ValidationError);
+    expect(coercibleCalls).toBe(0);
+    expect(await db.counter.count()).toBe(0);
+
+    const serverMax1 = define(
+      db,
+      {
+        server: {
+          rows: {
+            type: "rows",
+            max: 1,
+            fields: { label: "string", rank: "int" },
+          },
+        },
+      },
+      ({ db, server, each }) =>
+        db.counter.createMany({
+          data: each(server.rows, (r) => ({ label: r.label, rank: r.rank })),
+        })
+    );
+    const boundCoercible = serverMax1.with({
+      rows: makeCoercibleArray([
+        { label: "s1", rank: 1 },
+        { label: "s2", rank: 2 },
+      ]),
+    });
+    expect(coercibleCalls).toBe(0);
+    await expect(boundCoercible()).rejects.toThrow(ValidationError);
+    expect(await db.counter.count()).toBe(0);
+
+    expect(() =>
+      define(db, ({ db }) => makeCoercibleArray([db.counter.count()]) as never)
+    ).toThrow("must be a plain array");
+
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.findMany({
+          where: { label: { in: makeCoercibleArray(["a", "b"]) } },
+        })
+      )
+    ).toThrow("must have a valid length");
+    expect(coercibleCalls).toBe(0);
   });
 });

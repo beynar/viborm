@@ -672,11 +672,35 @@ function requireRecord(
   path: string,
   keys: readonly unknown[] | undefined,
   problem: string,
-  within = ""
+  within = "",
+  plain = false
 ): asserts value is Given {
-  if (!isRecord(value)) refuseInput(path, "expects an object");
+  if (
+    !isRecord(value) ||
+    (plain &&
+      (!isPlainPrototype(value) ||
+        Reflect.ownKeys(value).length !== Object.keys(value).length))
+  )
+    refuseInput(path, "expects an object");
   for (const key of Object.keys(value))
     if (keys && !keys.includes(key)) refuseInput(within + key, problem);
+}
+
+/** Maps an input array once, reading `.length` once and refusing non-arrays, non-integer lengths, or counts above `max`. */
+function mapArray<T>(
+  value: unknown,
+  path: string,
+  read: (member: unknown, index: number) => T,
+  max?: number
+): T[] {
+  if (Array.isArray(value)) {
+    const len = value.length;
+    if (Number.isSafeInteger(len) && len >= 0) {
+      if (max && len > max) refuseInput(path, `exceeds ${max} rows`);
+      return mapOwn(value, read, len);
+    }
+  }
+  refuseInput(path, "expects an array");
 }
 
 /** Every scope the ones given allow, or no restriction where none are given. */
@@ -685,12 +709,11 @@ function scopesAllowed(
   given: unknown
 ): Given {
   if (given === undefined) return { unrestricted: true, allowed: [] };
-  if (!Array.isArray(given)) refuseInput("scopes", "expects an array");
   return {
     unrestricted: false,
     allowed: [
       ...new Set(
-        mapOwn(given, (scope, index) =>
+        mapArray(given, "scopes", (scope, index) =>
           known.includes(scope as string)
             ? [
                 scope as string,
@@ -723,27 +746,22 @@ export function admitSlot(
     if (type === "json") value = JSON.parse(value as string);
   }
   if (value === null && slot.nullable) return value;
-  if (type === "rows" || (value !== null && slot.list)) {
-    if (!Array.isArray(value)) refuseInput(path, "expects an array");
-    if (type !== "rows")
-      return mapOwn(value, (member, index) =>
-        admit(slot, member, dialect, `${path}[${index}]`)
-      );
-    const len = value.length;
-    const limit = slot.max ?? DEFAULT_MAX_ROWS;
-    if (len > limit) refuseInput(path, `exceeds ${limit} rows`);
+  if (type === "rows") {
     const fields = slot.fields!;
     const allowed = fields.map((f) => f.name);
-    return mapOwn(
+    return mapArray(
       value,
+      path,
       (item, index) => {
         const rowPath = `${path}[${index}]`;
-        requireRecord(item, rowPath, allowed, "is unknown", `${rowPath}.`);
-        if (
-          !isPlainPrototype(item) ||
-          Reflect.ownKeys(item).length !== Object.keys(item).length
-        )
-          refuseInput(rowPath, "expects an object");
+        requireRecord(
+          item,
+          rowPath,
+          allowed,
+          "is unknown",
+          `${rowPath}.`,
+          true
+        );
         return fields.map((field) =>
           admitSlot(
             field,
@@ -753,9 +771,13 @@ export function admitSlot(
           )
         );
       },
-      len
+      slot.max ?? DEFAULT_MAX_ROWS
     );
   }
+  if (value !== null && slot.list)
+    return mapArray(value, path, (member, index) =>
+      admit(slot, member, dialect, `${path}[${index}]`)
+    );
   return admit(slot, value, dialect, path);
 }
 
@@ -900,13 +922,13 @@ function writeRepeated(
   batch: SendQuery[]
 ): void {
   if (!rows.length) return;
-  const encoder = mb !== undefined ? new TextEncoder() : undefined;
+  const encoder = mb && new TextEncoder();
   // Indexed by source row index so chunk-boundary retries reuse exact generated IDs.
   const rowGens: unknown[][] = [];
   let rowIndex = 0;
   let chunks = 0;
   while (rowIndex < rows.length) {
-    if (sc === 1 && chunks > 0)
+    if (sc && chunks)
       unsupported(
         "Self-reading authorization rule cannot split across chunks."
       );
@@ -929,9 +951,8 @@ function writeRepeated(
       const afterRowLen = params.length;
       const suffixSql = emit(x, params);
       if (
-        (mp === undefined || params.length <= mp) &&
-        (mb === undefined ||
-          encoder!.encode(candidateSql + suffixSql).length <= mb)
+        (!mp || params.length <= mp) &&
+        (!encoder || encoder.encode(candidateSql + suffixSql).length <= mb!)
       ) {
         lastSuffixSql = suffixSql;
         lastSuffixParams = params.slice(afterRowLen);

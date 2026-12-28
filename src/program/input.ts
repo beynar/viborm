@@ -480,13 +480,23 @@ export const unknownYet = (label: string, taker = "a later step"): never => {
   );
 };
 
+const placeholders = new WeakMap<
+  object,
+  { readonly owner: symbol; readonly scope: readonly number[] }
+>();
+
+/** Program ownership & lexical scope of an unproxied placeholder token. */
+export const placeholderMeta = (value: unknown) =>
+  placeholders.get(value as object);
+
 /** What stands for a value that is not known yet: nothing may compute with it. */
 export abstract class Placeholder {
   /** The program it is of. */
   readonly owner: symbol;
 
-  constructor(owner: symbol) {
+  constructor(owner: symbol, scope: readonly number[] = []) {
     this.owner = owner;
+    placeholders.set(this, { owner, scope });
   }
   protected abstract unknown(): never;
   [Symbol.toPrimitive](): never {
@@ -512,11 +522,12 @@ export class Hole extends Placeholder {
     scope: readonly number[] = [],
     narrowed = false
   ) {
-    super(owner);
+    super(owner, scope);
     this.input = input;
     this.name = name;
     this.scope = scope;
     this.narrowed = narrowed;
+    Object.freeze(this);
   }
   protected unknown(): never {
     return unknownYet(`Input '${this.name}'`, "the operation");
@@ -537,11 +548,12 @@ export class RowFieldHole extends Placeholder {
     owner: symbol,
     scope: readonly number[]
   ) {
-    super(owner);
+    super(owner, scope);
     this.input = input;
     this.field = field;
     this.name = name;
     this.scope = scope;
+    Object.freeze(this);
   }
   protected unknown(): never {
     return unknownYet(`Row field '${this.name}'`, "the `each()` template");

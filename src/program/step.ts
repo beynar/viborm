@@ -4,9 +4,8 @@ import type { PendingOperation } from "@query-engine/pending-operation";
 import type { Decimal } from "@validation/primitives/decimal-value";
 import type { AnswerLayout, Asked } from "./compile";
 import {
-  Hole,
   Placeholder,
-  RowFieldHole,
+  placeholderMeta,
   type RowInput,
   unknownYet,
 } from "./input";
@@ -209,10 +208,11 @@ export class StepRef extends Placeholder {
     owner: symbol,
     scope: readonly number[] = []
   ) {
-    super(owner);
+    super(owner, scope);
     this.step = step;
     this.field = field;
     this.scope = scope;
+    Object.freeze(this);
   }
   protected unknown(): never {
     return unknownYet(`Step ${this.step}'s '${this.field}'`);
@@ -283,21 +283,17 @@ class RowSeriesTarget {}
 
 /** The program `value` stands for something of, where it does. */
 export const ownerOf = (value: unknown): symbol | undefined =>
-  value instanceof Placeholder
-    ? value.owner
-    : (handled(value)?.owner ??
-      branchOf(value)?.owner ??
-      seriesOf(value)?.owner);
+  placeholderMeta(value)?.owner ??
+  handled(value)?.owner ??
+  branchOf(value)?.owner ??
+  seriesOf(value)?.owner;
 
 /** The lexical scope path where `value` was created, where it carries one. */
 export const scopeOf = (value: unknown): readonly number[] | undefined =>
-  value instanceof Hole ||
-  value instanceof RowFieldHole ||
-  value instanceof StepRef
-    ? value.scope
-    : (handled(value)?.scope ??
-      branchOf(value)?.scope ??
-      seriesOf(value)?.scope);
+  placeholderMeta(value)?.scope ??
+  handled(value)?.scope ??
+  branchOf(value)?.scope ??
+  seriesOf(value)?.scope;
 
 /** Whether `ancestor` is a prefix of `descendant`. */
 export const isAncestorScope = (
@@ -319,7 +315,7 @@ export function stepHandle(
 ): object {
   const refs = new Map<string, StepRef>();
   const unknown = (): never => unknownYet(`Step ${index}`);
-  const handle = new Proxy(new StepTarget(), {
+  const handle = new Proxy(Object.freeze(new StepTarget()), {
     ownKeys: unknown,
     get(_, name) {
       // A field first: one may have the name of what a protocol asks for.
