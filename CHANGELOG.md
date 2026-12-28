@@ -12,6 +12,10 @@ Versioning.
   - **Declarative branching (`when` & `match`):** Compile conditional steps and branches over required booleans, optional/nullable inputs (with narrowed present placeholders), required enums, and `"order"` inputs, skipping inactive statements and scratch setup at runtime while preserving `checkPrograms()` drift detection across every branch arm.
   - **Bulk row series (`type: "rows"` & `each()`):** Compile variable-length `createMany` steps with per-row defaults, per-row generators, dynamic bind/byte chunking across PostgreSQL, SQLite, D1, and MySQL, and full `permissions()` / `softDelete()` integration (including single-statement PostgreSQL `COALESCE` / `LEFT JOIN` GEQO-safe guards and atomic multi-chunk rollback).
 
+### Changed
+
+- **VibORM Programs (`viborm/program`) argument snapshotting.** `define()` now deep-clones operation arguments when each operation is added, refusing arbitrary class instances (outside declared unbound extension arguments), symbol or non-enumerable keys, and circular references (including circular `Sql` fragments).
+
 ## 1.21.0 — 2026-12-28
 
 Minor release introducing ahead-of-time compiled VibORM Programs (`viborm/program` and `viborm/program/run`), the official `viborm/guards` extension (`guards` and `slowQueries`), PostgreSQL cursor streaming (`viborm/postgres/stream`), a bundled agent skill shipped in the npm package, and updated native-type and `namedStatements` guidance (#283, #284).

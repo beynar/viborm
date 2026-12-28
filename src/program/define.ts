@@ -63,6 +63,7 @@ import {
   branchOf,
   createBranchAnswer,
   createRowSeries,
+  forbidPlaceholders,
   isAncestorScope,
   type NullishCondition,
   ownerOf,
@@ -308,14 +309,16 @@ export function define(
     // cannot bypass ownership/scope checks or introduce forward references.
     const stepsBefore = steps.length;
     const rawArgs = owned.asked.args;
+    const placedArgs = owned.engine.extensionChain?.args?.placed(
+      owned.asked.model,
+      owned.asked.operation
+    );
+    const rawKeys = placedArgs?.length
+      ? new Set(placedArgs.filter((a) => !a.bound).map((a) => a.name))
+      : undefined;
     const args =
       isRecord(rawArgs) && isPlainPrototype(rawArgs)
-        ? cloneRecord(
-            rawArgs,
-            requireOwn,
-            new Set(),
-            owned.engine.extensionChain?.args?.names
-          )
+        ? cloneRecord(rawArgs, requireOwn, new Set(), rawKeys)
         : cloneValue(rawArgs, requireOwn);
     const order = placed ? ++nextOrder : (opOrder.get(owned.operation) ?? 0);
     if (steps.length !== stepsBefore || order < lastAddedOrder)
@@ -808,7 +811,15 @@ function cloneValue(
   }
   if (value instanceof Sql)
     return guardCycle(value, visiting, () => {
-      const { strings, values } = Sql.peek(value);
+      let strings: string[];
+      let values: unknown[];
+      try {
+        ({ strings, values } = Sql.peek(value));
+      } catch {
+        return refuse(
+          "A program operation cannot contain circular references."
+        );
+      }
       return new Sql(
         [...strings],
         values.map((member) => cloneValue(member, check, visiting))
@@ -846,8 +857,13 @@ function cloneRecord(
     const copy: Record<string, unknown> = {};
     for (const [key, member] of Object.entries(record)) {
       let cloned: unknown;
-      if (rawKeys?.has(key) && isRecord(member) && !isPlainPrototype(member)) {
-        check(member);
+      if (
+        rawKeys?.has(key) &&
+        isRecord(member) &&
+        !isPlainPrototype(member) &&
+        ownerOf(member) === undefined
+      ) {
+        forbidPlaceholders(member);
         cloned = member;
       } else cloned = cloneValue(member, check, visiting);
       Object.defineProperty(copy, key, {

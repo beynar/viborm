@@ -93,25 +93,26 @@ export class Sql {
 
   /** Depth-first walk over a fragment's raw tree, appending flat strings and values. */
   private static projectWalk(
-    rawStrings: readonly string[],
-    rawValues: readonly RawValue[],
-    template: boolean,
+    fragment: Sql,
     strings: string[],
     values: Value[],
-    current: string
+    current: string,
+    seen?: Set<Sql>
   ): string {
+    const { rawStrings, rawValues, template } = fragment;
     let acc = current + stringAt(rawStrings, 0, template);
     for (let i = 0; i < rawValues.length; i++) {
       const child = rawValues[i]!;
       if (child instanceof Sql) {
-        acc = Sql.projectWalk(
-          child.rawStrings,
-          child.rawValues,
-          child.template,
-          strings,
-          values,
-          acc
-        );
+        const active = seen ?? new Set<Sql>([fragment]);
+        if (active.has(child))
+          throw new RangeError("Circular Sql fragment reference.");
+        active.add(child);
+        try {
+          acc = Sql.projectWalk(child, strings, values, acc, active);
+        } finally {
+          active.delete(child);
+        }
       } else {
         values.push(child);
         strings.push(acc);
@@ -129,16 +130,7 @@ export class Sql {
   private static project(fragment: Sql): SqlProjection {
     const strings: string[] = [];
     const values: Value[] = [];
-    strings.push(
-      Sql.projectWalk(
-        fragment.rawStrings,
-        fragment.rawValues,
-        fragment.template,
-        strings,
-        values,
-        ""
-      )
-    );
+    strings.push(Sql.projectWalk(fragment, strings, values, ""));
     return { strings, values };
   }
 

@@ -185,6 +185,20 @@ describe("SQL fragment contracts", () => {
     expect(visited[0]).toBe(nested);
     expect(visited).toContain(opaqueChild);
   });
+
+  test("refuses circular unflattened Sql fragments while allowing shared DAG reuse", () => {
+    const shared = sql`x = ${1}`;
+    const dag = sql`${shared} AND ${shared}`;
+    expect(Sql.peek(dag)).toEqual({
+      strings: ["x = ", " AND x = ", ""],
+      values: [1, 1],
+    });
+
+    const rawValues: unknown[] = [null];
+    const cyclic = new Sql(["", ""], rawValues);
+    rawValues[0] = cyclic;
+    expect(() => Sql.peek(cyclic)).toThrow(RangeError);
+  });
 });
 
 describe("coverage low value", () => {

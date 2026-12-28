@@ -34,6 +34,7 @@ import type { InputFacts } from "./input";
 import { sampleOf } from "./payload";
 import { CALL_INSTANT, FALSE, type ProgramQueries, TRUE } from "./queries";
 import type { PlanState } from "./statement";
+import { forbidPlaceholders } from "./step";
 import {
   type Admit,
   CompiledRowSeries,
@@ -141,12 +142,15 @@ export function extending(
 
   return (asked, model, given) => {
     const { model: name, verb, operation } = asked;
-    for (const argument of chain.args?.placed(name, operation) ?? [])
-      if (!argument.bound)
+    const placed = chain.args?.placed(name, operation) ?? [];
+    for (const argument of placed)
+      if (!argument.bound) {
         for (const token of tokensIn(given[argument.name]))
           token.refuse(
             `cannot be the argument '${argument.name}' of extension '${argument.extension}', which decides the operation`
           );
+        forbidPlaceholders(given[argument.name]);
+      }
     const { args, values } = chain.args?.admit(
       name,
       operation,
@@ -154,6 +158,8 @@ export function extending(
       given,
       server.values
     ) ?? { args: given, values: undefined };
+    for (const argument of placed)
+      if (!argument.bound && values) forbidPlaceholders(values[argument.name]);
     // Each says once what it says of every call, and sets no argument.
     const handlers = again ? [] : chain.call?.handlers(name, operation);
     for (const handler of handlers ?? [])

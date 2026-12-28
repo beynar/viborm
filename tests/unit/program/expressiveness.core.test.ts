@@ -22,7 +22,7 @@ import { computed } from "@extensions/values";
 import { s } from "@schema";
 import { createModelFieldRefs, FIELD_REF_BRAND } from "@schema/field-ref";
 import { DbNull } from "@schema/json-null";
-import { sql } from "@sql";
+import { Sql, sql } from "@sql";
 import { permissions } from "@src/permissions";
 import {
   type CompiledPlan,
@@ -3586,6 +3586,18 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       )
     ).toThrow("circular references");
 
+    // Unflattened cyclic Sql fragment (before `.values` / `Sql.peek()` is ever called)
+    const rawSqlValues: unknown[] = [null];
+    const unflattenedCyclicSql = new Sql(["", ""], rawSqlValues);
+    rawSqlValues[0] = unflattenedCyclicSql;
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.findMany({
+          where: { label: { equals: unflattenedCyclicSql as never } },
+        })
+      )
+    ).toThrow("circular references");
+
     // 5. Coercible Proxy `.length` is refused everywhere (rows max, .with(), tuple answers, array args) without calling `valueOf()`
     let coercibleCalls = 0;
     const makeCoercibleArray = <T>(items: T[]) =>
@@ -3861,11 +3873,23 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       ValidationError
     );
 
-    // 13. Extension `args({ tenant: accepts(schema) })` accepting a class instance works cleanly (1.21.0 parity)
+    // 13. Extension `args({ tenant: accepts(schema) })`:
+    //   - class instances work on the placed operation (1.21.0 parity)
+    //   - exemptions are restricted to unbound args on `placed(model, operation)` (never unrelated ops)
+    //   - class instances concealing placeholders (own property, Map, Set, post-add mutation, or private `#id` returned by schema) are refused
     class Tenant {
-      readonly id: string;
-      constructor(id: string) {
+      id: unknown;
+      constructor(id: unknown) {
         this.id = id;
+      }
+    }
+    class PrivateTenant {
+      readonly #id: unknown;
+      constructor(id: unknown) {
+        this.#id = id;
+      }
+      get id() {
+        return this.#id;
       }
     }
     const tenantSchema = {
@@ -3873,19 +3897,25 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
         version: 1 as const,
         vendor: "test",
         validate(value: unknown) {
-          return value instanceof Tenant
-            ? { value: value.id }
-            : { issues: [{ message: "Expected Tenant" }] };
+          if (value instanceof Tenant || value instanceof PrivateTenant)
+            return { value: value.id };
+          if (value instanceof Map || value instanceof Set)
+            return { value: "collection" };
+          return { issues: [{ message: "Expected Tenant" }] };
         },
       },
     };
     const extDb = makeClient(new SQLite3Driver({ client: raw })).$extends(
       extension(
         "tenant-class-arg",
-        args({ tenant: accepts(tenantSchema) }),
+        args({
+          tenant: accepts(tenantSchema).on("count"),
+          data: accepts(tenantSchema).on("count"),
+        }),
         call(
           (c) => {
-            expect(c.values.tenant).toBe("t1");
+            if (c.values.tenant !== undefined)
+              expect(c.values.tenant).toBe("t1");
           },
           undefined,
           { static: true }
@@ -3896,5 +3926,52 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       db.counter.count({ tenant: new Tenant("t1") })
     );
     expect(await extProg()).toBeGreaterThanOrEqual(0);
+
+    // `data` is placed only on `count`: `create.data` is NOT exempted and still refuses class instances!
+    expect(() =>
+      define(extDb, ({ db }) =>
+        db.counter.create({ data: new MutableBox("nope") as never })
+      )
+    ).toThrow("cannot hold a class instance");
+
+    // Concealing a placeholder inside a class-valued extension arg (own field, Map, Set, mutated after step, or private `#id`) is refused
+    expect(() =>
+      define(extDb, { input: { x: "string" } }, ({ db, input, step }) => {
+        step(db.counter.count({ tenant: new Tenant(input.x) }));
+        return db.counter.findMany({ where: { label: input.x } });
+      })
+    ).toThrow("cannot be passed inside an extension argument");
+
+    expect(() =>
+      define(extDb, { input: { x: "string" } }, ({ db, input, step }) => {
+        step(db.counter.count({ tenant: new Map([["k", input.x]]) }));
+        return db.counter.findMany({ where: { label: input.x } });
+      })
+    ).toThrow("cannot be passed inside an extension argument");
+
+    expect(() =>
+      define(extDb, { input: { x: "string" } }, ({ db, input, step }) => {
+        step(db.counter.count({ tenant: new Set([input.x]) }));
+        return db.counter.findMany({ where: { label: input.x } });
+      })
+    ).toThrow("cannot be passed inside an extension argument");
+
+    // Mutated after `step()` -> caught in `extension.ts` before `admit`
+    expect(() =>
+      define(extDb, { input: { x: "string" } }, ({ db, input, step }) => {
+        const t = new Tenant("t1");
+        step(db.counter.count({ tenant: t }));
+        t.id = input.x;
+        return db.counter.findMany({ where: { label: input.x } });
+      })
+    ).toThrow("cannot be passed inside an extension argument");
+
+    // Private `#id` concealed from ownKeys and extracted by schema validator -> caught after `admit`
+    expect(() =>
+      define(extDb, { input: { x: "string" } }, ({ db, input, step }) => {
+        step(db.counter.count({ tenant: new PrivateTenant(input.x) }));
+        return db.counter.findMany({ where: { label: input.x } });
+      })
+    ).toThrow("cannot be passed inside an extension argument");
   });
 });

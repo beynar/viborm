@@ -301,6 +301,29 @@ export const isAncestorScope = (
   ancestor.length <= descendant.length &&
   ancestor.every((id, index) => descendant[index] === id);
 
+/** Refuses any program placeholder or handle concealed inside an extension class argument. */
+export function forbidPlaceholders(
+  value: unknown,
+  seen = new Set<object>()
+): void {
+  if (ownerOf(value) !== undefined)
+    refuse(
+      "A program input, step, or branch cannot be passed inside an extension argument."
+    );
+  if (value === null || typeof value !== "object" || seen.has(value)) return;
+  seen.add(value);
+  if (value instanceof Map) {
+    for (const [k, v] of value) {
+      forbidPlaceholders(k, seen);
+      forbidPlaceholders(v, seen);
+    }
+  } else if (value instanceof Set) {
+    for (const item of value) forbidPlaceholders(item, seen);
+  }
+  for (const key of Reflect.ownKeys(value))
+    forbidPlaceholders(Reflect.get(value, key), seen);
+}
+
 /**
  * What stands for step `index` of the program `owner`, `asked`: each field of
  * its row, once.
