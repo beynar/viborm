@@ -16,6 +16,7 @@ import {
   Made,
   mapValues,
   NO_VALUE,
+  RowFieldToken,
   refuse,
   Token,
 } from "./token";
@@ -94,13 +95,20 @@ export class PlanState {
     target: ProgramTarget,
     noLimit = sql.raw("NULL")
   ) {
+    const slotOf = (
+      name: string,
+      { bound: _, default: _default, fields, ...facts }: InputFacts
+    ): Slot => ({
+      name,
+      ...facts,
+      ...(fields && {
+        fields: fields.map(([fieldName, fieldFacts]) =>
+          slotOf(fieldName, fieldFacts)
+        ),
+      }),
+    });
     // A default is judged once its column has said what it takes.
-    this.slots = inputs.map(
-      ([name, { bound: _, default: _default, ...facts }]) => ({
-        name,
-        ...facts,
-      })
-    );
+    this.slots = inputs.map(([name, facts]) => slotOf(name, facts));
     this.inputCount = inputs.filter(([, facts]) => !facts.bound).length;
     this.#noLimit = noLimit;
     this.dialect = dialect;
@@ -117,7 +125,10 @@ export class PlanState {
     return index;
   }
   /** What the server gives at `path`, `facts` of it. */
-  given(path: readonly string[], facts: Omit<Slot, "name" | "path">): Given {
+  given(
+    path: readonly string[],
+    facts: Omit<Slot, "name" | "path" | "fields">
+  ): Given {
     const name = path.join(".");
     const index = this.slots.push({
       name,
@@ -146,6 +157,7 @@ export class PlanState {
     const { binds, gen } = token;
     const entry: PlanBind = {
       ...gen,
+      ...(token.perRow && !CLOCKS.has(gen.g) && { row: 1 as const }),
       ...(spec && { spec: planSpec(spec) }),
     };
     // Every clock of a call reads its one instant.
@@ -158,9 +170,10 @@ export class PlanState {
     }
     return index;
   }
-  /** An identifier of the call's own, the same wherever this is written. */
-  fresh(): Sql {
-    return placed({ p: this.binds.push({ g: "uuid" }) - 1 });
+  /** An identifier of the call's own, together with its bind index. */
+  freshWithBind(): { readonly sql: Sql; readonly bind: number } {
+    const bind = this.binds.push({ g: "uuid" }) - 1;
+    return { sql: placed({ p: bind }), bind };
   }
   choice(entry: PlanChoice): number {
     return this.#index(this.choices, entry, "c");
@@ -192,7 +205,10 @@ export class PlanState {
     fact: "id" | "decimal" | "nonNegative" | "nonZero",
     value: Slot["id"] | DecimalDescriptor | true
   ): void {
-    const key = `${token.input}.${fact}`;
+    const key =
+      token instanceof RowFieldToken
+        ? `${token.input}.${token.field}.${fact}`
+        : `${token.input}.${fact}`;
     const said = JSON.stringify(value) ?? "";
     const before = this.#facts.get(key);
     if (before !== undefined && before !== said)
@@ -200,8 +216,15 @@ export class PlanState {
         `is compared with columns of different domains (${fact}): declare one input for each`
       );
     this.#facts.set(key, said);
-    if (value !== undefined)
+    if (value === undefined) return;
+    if (token instanceof RowFieldToken) {
+      const parent = this.slots[token.input]!;
+      const fields = [...parent.fields!];
+      fields[token.field] = { ...fields[token.field]!, [fact]: value };
+      this.slots[token.input] = { ...parent, fields };
+    } else {
       this.slots[token.input] = { ...this.slots[token.input]!, [fact]: value };
+    }
   }
 
   /** A parameter as JSON data, and as the raw client is given it. */

@@ -114,13 +114,19 @@ beforeAll(async () => {
 });
 
 /** A plan's statements, each input, constant and generated value a `?`. */
+const flatParts = (parts: readonly unknown[]): string =>
+  parts.map((part) => (typeof part === "string" ? part : "?")).join("");
 const written = (plan: CompiledPlan): string[] =>
   plan.statements.map((statement) =>
-    statement.map((part) => (typeof part === "string" ? part : "?")).join("")
+    "r" in statement
+      ? `${flatParts(statement.p)}${flatParts(statement.f ?? statement.t)}${flatParts(statement.x)}`
+      : "s" in statement
+        ? flatParts(statement.s)
+        : flatParts(statement)
   );
 
 const CHOSEN_BY_POSTGRES =
-  /^WITH "__viborm_m" AS \(SELECT "q\d+"\."region", "q\d+"\."slug" FROM .* ORDER BY "q\d+"\."whole" ASC.* LIMIT \? OFFSET \? FOR UPDATE\) INSERT INTO "__viborm_batch_refs"/;
+  /^WITH "__viborm_m" \("slug"\) AS \(SELECT "q\d+"\."slug" FROM .* ORDER BY "q\d+"\."whole" ASC.* LIMIT \? OFFSET \? FOR UPDATE\), "__viborm_s" AS \(INSERT INTO "__viborm_batch_refs".*\) SELECT CASE WHEN EXISTS \(SELECT 1 FROM "__viborm_m"\) THEN 1 ELSE CAST\(\(SELECT '__viborm_assert__0'\) AS integer\) END AS "__viborm_assert__"$/;
 const CHOSEN_BY_MYSQL =
   /^SET @__viborm_ref_\d := \(\(SELECT .* ORDER BY .* LIMIT \S+ OFFSET \S+ FOR UPDATE\)\)$/;
 const INSERTED = /^INSERT INTO /;
@@ -257,10 +263,13 @@ describe("the row a program goes on from", () => {
       step(client.owner.findUniqueOrThrow({ where: { email: "e" } }));
     const chosen = (step: Anything & any) =>
       step(client.owner.findFirstOrThrow({ where: { nick: "n" } }));
-    for (const [find, locks] of [
-      [unique, 1],
-      // Where it is chosen, and where it must be there.
-      [chosen, 2],
+    for (const [find, withCapture, withoutCapture] of [
+      // PG unifies observation + capture + guard into one statement (1 lock);
+      // MySQL locks asks + capture when held (2 locks with capture, 1 without).
+      [unique, name === "pg" ? 1 : 2, 1],
+      // On PG, findFirstOrThrow is one unified CTE statement (1 lock);
+      // on MySQL, key selection + asks both lock (2 locks).
+      [chosen, name === "pg" ? 1 : 2, name === "pg" ? 1 : 2],
     ] as const) {
       // Another table is written.
       expect(
@@ -275,7 +284,7 @@ describe("the row a program goes on from", () => {
           const { id } = find(step);
           step(client.owner.update({ where: { id }, data: { nick: "m" } }));
         })
-      ).toBe(locks + 1);
+      ).toBe(withCapture + 1);
       // Its own is, by a write another makes.
       expect(
         from((step) => {
@@ -289,7 +298,7 @@ describe("the row a program goes on from", () => {
             })
           );
         })
-      ).toBe(locks);
+      ).toBe(withoutCapture);
     }
   });
   test("is not locked where it is of a view", () => {

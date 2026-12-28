@@ -29,7 +29,12 @@ import {
   isPlainRecord,
   isUint8Array,
 } from "@validation/value-guards";
-import { type Asked, compileProgram } from "./compile";
+import {
+  type AnswerLayout,
+  type Asked,
+  compileProgram,
+  type SymbolicCond,
+} from "./compile";
 import { driverSend } from "./driver-send";
 import { isProgramError, type ProgramError } from "./error";
 import {
@@ -39,24 +44,35 @@ import {
   type ProgramPlaces,
   type ProgramValues,
   parseInputSpec,
+  RowFieldHole,
   type ServerShape,
 } from "./input";
 import { run } from "./run";
 import type { Declared } from "./statement";
 import {
   type AnswerOf,
+  branchOf,
+  createBranchAnswer,
+  createRowSeries,
+  isAncestorScope,
   ownerOf,
   type ProgramAnswer,
+  type ProgramEach,
+  type ProgramMatch,
   type ProgramStep,
+  type ProgramWhen,
+  scopeOf,
+  seriesOf,
   stepHandle,
   stepOf,
+  type ValidAnswer,
 } from "./step";
 import { refuse, rewrite } from "./token";
 import type { CompiledPlan, ProgramArguments, ProgramCall } from "./types";
 
 type Nothing = Record<never, never>;
 
-/** What describes a program: its client, a place for each value, and `step`. */
+/** What describes a program: its client, a place for each value, `step`, `when`, `match`, and `each`. */
 export interface ProgramContext<TDb, TInput = Nothing, TServer = Nothing> {
   readonly db: TDb;
   /** What its caller passes. */
@@ -64,6 +80,9 @@ export interface ProgramContext<TDb, TInput = Nothing, TServer = Nothing> {
   /** What the server that runs it gives. */
   readonly server: Readonly<TServer>;
   readonly step: ProgramStep;
+  readonly when: ProgramWhen;
+  readonly match: ProgramMatch;
+  readonly each: ProgramEach;
 }
 
 /** What every program is: a call, and the plan it makes. */
@@ -194,7 +213,7 @@ export function define<
   TAnswer extends ProgramAnswer,
 >(
   db: TDb,
-  build: (context: ProgramContext<TDb>) => TAnswer
+  build: (context: ProgramContext<TDb>) => TAnswer & ValidAnswer<TAnswer>
 ): Program<Nothing, AnswerOf<TAnswer>, ServerValues<TDb, Nothing>>;
 export function define<
   TDb extends { readonly $driver: AnyDriver },
@@ -209,7 +228,7 @@ export function define<
       ProgramPlaces<SectionOf<TParams, "input">>,
       ProgramPlaces<SectionOf<TParams, "server">>
     >
-  ) => TAnswer
+  ) => TAnswer & ValidAnswer<TAnswer>
 ): ProgramOf<TDb, TParams, TAnswer>;
 export function define(
   db: object,
@@ -232,6 +251,7 @@ export function define(
   const owner = Symbol("program");
   const taken = declaredIn("input", input);
   const given = declaredIn("server", server);
+  const allDeclared = [...taken, ...given];
   const holesOf = (names: Declared, first: number) =>
     Object.freeze(
       Object.fromEntries(
@@ -244,15 +264,26 @@ export function define(
   const steps: Asked[] = [];
   const created: PendingOperation<unknown>[] = [];
   const added = new Set<unknown>();
+  const opScopes = new WeakMap<object, readonly number[]>();
+  const scopeStack: number[] = [];
+  const condStack: SymbolicCond[] = [];
+  let nextScope = 1;
+  let branchArms = 0;
   let engine: QueryEngine | undefined;
   const requireOwn = (value: unknown): unknown => {
     if ((ownerOf(value) ?? owner) !== owner)
       refuse(
         "An input or a step of another program has no value in this one: use only what its own function is given."
       );
+    const createdScope = scopeOf(value) ?? opScopes.get(value as object);
+    if (createdScope && !isAncestorScope(createdScope, scopeStack))
+      refuse(
+        "A value or operation created inside a branch cannot be used outside that branch: return the result of `when` or `match` directly."
+      );
     return value;
   };
   const add = (operation: unknown): number => {
+    requireOwn(operation);
     const owned = askedOf(db, operation);
     if (added.has(operation))
       return refuse(
@@ -261,31 +292,319 @@ export function define(
     rewrite(owned.asked.args, requireOwn);
     engine = owned.engine;
     added.add(operation);
-    return steps.push(owned.asked) - 1;
+    const asked: Asked =
+      condStack.length > 0
+        ? { ...owned.asked, conds: [...condStack] }
+        : owned.asked;
+    return steps.push(asked) - 1;
   };
-  // A hole stands where a value of its input will: `build` only places it.
-  const answer: unknown = requireOwn(
-    observePendingOperations(
-      (operation) => created.push(operation),
-      () =>
-        build(
-          Object.freeze({
-            db,
-            input: holesOf(taken, 0),
-            server: holesOf(given, taken.length),
-            step: ((operation) => {
-              const index = add(operation);
-              return stepHandle(index, steps[index]!, owner);
-            }) as ProgramStep,
-          })
+  const resolveCompositeMember = (value: unknown): AnswerLayout => {
+    requireOwn(value);
+    const branched = branchOf(value);
+    if (branched) {
+      if (!branched.leafOnly)
+        refuse(
+          "A composite record or tuple member cannot contain a branch that returns another composite."
+        );
+      return branched.layout;
+    }
+    const existing = stepOf(value);
+    return { kind: "step", step: existing ?? add(value) };
+  };
+  const resolveAnswer = (
+    value: unknown,
+    allowEmptyVoid: boolean
+  ): { readonly layout: AnswerLayout; readonly leafOnly: boolean } => {
+    requireOwn(value);
+    if (value === undefined && (allowEmptyVoid || steps.length > 0))
+      return { layout: { kind: "void" }, leafOnly: true };
+    const branched = branchOf(value);
+    if (branched)
+      return { layout: branched.layout, leafOnly: branched.leafOnly };
+    if (stepOf(value) !== undefined || value instanceof PendingOperation)
+      return {
+        layout: { kind: "step", step: stepOf(value) ?? add(value) },
+        leafOnly: true,
+      };
+    if (Array.isArray(value)) {
+      if (value.length === 0)
+        return refuse(
+          "A tuple answer must contain at least one step or operation."
+        );
+      const items: AnswerLayout[] = [];
+      for (let index = 0; index < value.length; index++) {
+        if (!Object.hasOwn(value, index))
+          refuse("A tuple answer cannot contain sparse holes.");
+        items.push(resolveCompositeMember(value[index]));
+      }
+      return { layout: { kind: "tuple", items }, leafOnly: false };
+    }
+    if (isPlainRecord(value)) {
+      if (Object.getOwnPropertySymbols(value).length > 0)
+        return refuse("A record answer cannot have symbol keys.");
+      const keys = Object.keys(value);
+      if (keys.length === 0)
+        return refuse(
+          "A record answer must contain at least one step or operation."
+        );
+      if (Object.hasOwn(value, "__proto__"))
+        return refuse("A record answer cannot use '__proto__' as a key.");
+      const entries = keys.map(
+        (key) => [key, resolveCompositeMember(value[key])] as const
+      );
+      return { layout: { kind: "record", entries }, leafOnly: false };
+    }
+    return {
+      layout: { kind: "step", step: add(value) },
+      leafOnly: true,
+    };
+  };
+  const runArm = (
+    cond: SymbolicCond,
+    callback: unknown,
+    label: string,
+    passHole?: Hole
+  ): { readonly layout: AnswerLayout; readonly leafOnly: boolean } => {
+    if (typeof callback !== "function")
+      return refuse(`${label} expects a synchronous function.`);
+    if (Object.prototype.toString.call(callback) === ASYNC)
+      return refuse(`${label} must be synchronous, not async.`);
+    if (++branchArms > MAX_BRANCH_ARMS)
+      return refuse(
+        `A program cannot define more than ${MAX_BRANCH_ARMS} branch arms.`
+      );
+    const armScope = nextScope++;
+    const stepsBefore = steps.length;
+    scopeStack.push(armScope);
+    condStack.push(cond);
+    try {
+      const returned = passHole ? callback(passHole) : callback();
+      const resolved = resolveAnswer(returned, true);
+      if (steps.length === stepsBefore && resolved.layout.kind === "void")
+        return refuse(`${label} performs no operation and returns no answer.`);
+      return resolved;
+    } finally {
+      condStack.pop();
+      scopeStack.pop();
+    }
+  };
+  const effectiveFacts = (hole: Hole) => {
+    const base = allDeclared[hole.input]![1];
+    return hole.narrowed
+      ? { ...base, optional: undefined, nullable: undefined }
+      : base;
+  };
+  const when = ((
+    condition: unknown,
+    thenBranch: unknown,
+    elseBranch?: unknown
+  ) => {
+    requireOwn(condition);
+    if (!(condition instanceof Hole))
+      return refuse(
+        "`when` requires a declared boolean, optional, or nullable input or server value."
+      );
+    const facts = effectiveFacts(condition);
+    let thenCond: SymbolicCond;
+    let elseCond: SymbolicCond;
+    let narrow = false;
+    if (
+      facts.type === "boolean" &&
+      !facts.optional &&
+      !facts.nullable &&
+      !facts.list
+    ) {
+      thenCond = { kind: "bool", slot: condition.input, expect: "t" };
+      elseCond = { kind: "bool", slot: condition.input, expect: "f" };
+    } else if (facts.optional || facts.nullable) {
+      thenCond = { kind: "exists", slot: condition.input, expect: "t" };
+      elseCond = { kind: "exists", slot: condition.input, expect: "f" };
+      narrow = true;
+    } else {
+      return refuse(
+        `Input '${condition.name}' is required and non-boolean: \`when\` takes a boolean, optional, or nullable input.`
+      );
+    }
+    const thenHole = narrow
+      ? new Hole(
+          condition.input,
+          condition.name,
+          owner,
+          [...scopeStack, nextScope],
+          true
         )
+      : undefined;
+    const thenRes = runArm(thenCond, thenBranch, "`when` branch", thenHole);
+    const arms: [readonly SymbolicCond[], AnswerLayout][] = [
+      [[thenCond], thenRes.layout],
+    ];
+    let leafOnly = thenRes.leafOnly;
+    if (elseBranch !== undefined) {
+      const elseRes = runArm(elseCond, elseBranch, "`when` else branch");
+      arms.push([[elseCond], elseRes.layout]);
+      leafOnly &&= elseRes.leafOnly;
+    }
+    return createBranchAnswer(
+      owner,
+      [...scopeStack],
+      { kind: "cases", exhaustive: elseBranch !== undefined, arms },
+      leafOnly
+    );
+  }) as ProgramWhen;
+  const match = ((discriminant: unknown, cases: unknown) => {
+    requireOwn(discriminant);
+    if (!(discriminant instanceof Hole))
+      return refuse(
+        "`match` requires a declared required enum or `order` input or server value."
+      );
+    const facts = effectiveFacts(discriminant);
+    if (
+      (facts.type !== "enum" && facts.type !== "order") ||
+      facts.optional ||
+      facts.nullable ||
+      facts.list
     )
+      return refuse(
+        `Input '${discriminant.name}' cannot be matched directly: \`match\` requires a non-optional, non-nullable, non-list enum or 'order' input.`
+      );
+    if (!isPlainRecord(cases) || Object.getOwnPropertySymbols(cases).length > 0)
+      return refuse(
+        "`match` expects a plain object mapping every value to a synchronous function."
+      );
+    const expected =
+      facts.type === "order" ? ["asc", "desc"] : facts.enumValues!;
+    const givenKeys = Object.keys(cases);
+    for (const key of expected)
+      if (!Object.hasOwn(cases, key))
+        refuse(`\`match\` on '${discriminant.name}' is missing case '${key}'.`);
+    for (const key of givenKeys)
+      if (!expected.includes(key))
+        refuse(
+          `\`match\` on '${discriminant.name}' has unknown case '${key}'.`
+        );
+    const arms: [readonly SymbolicCond[], AnswerLayout][] = [];
+    let leafOnly = true;
+    for (const key of expected) {
+      const armCond: SymbolicCond = {
+        kind: "eq",
+        slot: discriminant.input,
+        expect: key,
+      };
+      const res = runArm(armCond, cases[key], `\`match\` case '${key}'`);
+      arms.push([[armCond], res.layout]);
+      leafOnly &&= res.leafOnly;
+    }
+    return createBranchAnswer(
+      owner,
+      [...scopeStack],
+      { kind: "cases", exhaustive: true, arms },
+      leafOnly
+    );
+  }) as ProgramMatch;
+  const each = ((series: unknown, templateFn: unknown) => {
+    requireOwn(series);
+    if (!(series instanceof Hole))
+      return refuse(
+        '`each` requires a declared `type: "rows"` input or server value.'
+      );
+    const facts = effectiveFacts(series);
+    if (facts.type !== "rows")
+      return refuse(
+        `Input '${series.name}' is not a 'rows' input: \`each\` takes a declared \`type: "rows"\` input.`
+      );
+    if (facts.optional)
+      return refuse(
+        `Input '${series.name}' is optional: narrow it with \`when\` before passing it to \`each\`.`
+      );
+    if (typeof templateFn !== "function")
+      return refuse("`each` expects a synchronous template function.");
+    if (Object.prototype.toString.call(templateFn) === ASYNC)
+      return refuse("`each` template must be synchronous, not async.");
+    const outerScope = [...scopeStack];
+    const eachScope = nextScope++;
+    const createdBefore = created.length;
+    const stepsBefore = steps.length;
+    const armsBefore = branchArms;
+    scopeStack.push(eachScope);
+    let captured: Record<string, unknown>;
+    try {
+      const rowPlace = Object.freeze(
+        Object.fromEntries(
+          facts.fields!.map(([fieldName], fieldIndex) => [
+            fieldName,
+            new RowFieldHole(
+              series.input,
+              fieldIndex,
+              `${series.name}.${fieldName}`,
+              owner,
+              [...scopeStack]
+            ),
+          ])
+        )
+      );
+      const raw: unknown = templateFn(rowPlace);
+      if (
+        created.length !== createdBefore ||
+        steps.length !== stepsBefore ||
+        branchArms !== armsBefore
+      )
+        return refuse(
+          "An `each` template cannot create operations, steps, or branches: return one plain row object."
+        );
+      if (!isPlainRecord(raw) || Object.getOwnPropertySymbols(raw).length > 0)
+        return refuse(
+          "`each` template must return a plain object describing one row."
+        );
+      if (Object.hasOwn(raw, "__proto__"))
+        return refuse("`each` template cannot use '__proto__' as a key.");
+      const copy: Record<string, unknown> = {};
+      for (const [key, member] of Object.entries(raw)) {
+        rewrite(member, (item) => {
+          requireOwn(item);
+          if (branchOf(item) || seriesOf(item))
+            refuse(
+              "An `each` template cannot contain a branch result or another `each()` series."
+            );
+          return item;
+        });
+        copy[key] = member;
+      }
+      captured = Object.freeze(copy);
+    } finally {
+      scopeStack.pop();
+    }
+    return createRowSeries(
+      owner,
+      outerScope,
+      series.input,
+      series.name,
+      captured
+    );
+  }) as ProgramEach;
+  // A hole stands where a value of its input will: `build` only places it.
+  const answer: unknown = observePendingOperations(
+    (operation) => {
+      created.push(operation);
+      opScopes.set(operation, [...scopeStack]);
+    },
+    () =>
+      build(
+        Object.freeze({
+          db,
+          input: holesOf(taken, 0),
+          server: holesOf(given, taken.length),
+          step: ((operation) => {
+            const index = add(operation);
+            return stepHandle(index, steps[index]!, owner, [...scopeStack]);
+          }) as ProgramStep,
+          when,
+          match,
+          each,
+        })
+      )
   );
   // Without a step, nothing returned is no operation at all.
-  const answering =
-    answer === undefined && steps.length > 0
-      ? undefined
-      : (stepOf(answer) ?? add(answer));
+  const { layout } = resolveAnswer(answer, false);
   for (const operation of created) {
     const { clientId, model, unit } = transactionOperationOwner(operation);
     if (clientId(operation) === engine!.clientId && !added.has(operation))
@@ -293,13 +612,25 @@ export function define(
         `'${model(operation)}.${unit(operation).operation}' is created and left out of the program: pass it to \`step\`, or return it.`
       );
   }
-  const { body, compile } = compileProgram<Values, unknown, Values>(
+  const { body, compile, stepAt } = compileProgram<Values, unknown, Values>(
     engine!,
-    [...taken, ...given],
+    allDeclared,
     steps,
-    answering
+    layout
   );
-  const asked = steps[answering ?? 0]!;
+  const firstAnswerStep = (node: AnswerLayout): number | undefined => {
+    if (node.kind === "step") return node.step;
+    if (node.kind === "record") return firstAnswerStep(node.entries[0]![1]);
+    if (node.kind === "tuple") return firstAnswerStep(node.items[0]!);
+    if (node.kind === "cases") {
+      for (const [, child] of node.arms) {
+        const found = firstAnswerStep(child);
+        if (found !== undefined) return found;
+      }
+    }
+    return undefined;
+  };
+  const asked = steps[firstAnswerStep(layout) ?? 0]!;
   const send = driverSend(engine!.driver, asked);
   const call = async (
     ...passed: ProgramArguments<Values, Values>
@@ -307,7 +638,12 @@ export function define(
     try {
       return await run(send, body, ...passed);
     } catch (error) {
-      throw isProgramError(error) ? asLibraryError(error, asked) : error;
+      throw isProgramError(error)
+        ? asLibraryError(
+            error,
+            (error.step !== undefined && stepAt.get(error.step)) || asked
+          )
+        : error;
     }
   };
   // Hashed where it is first read: a program that only runs never is.
@@ -353,7 +689,7 @@ function snapshot(
     isPlainPrototype(value) ? null : Object.getPrototypeOf(value)
   );
   copies.set(value, copy);
-  for (const key of Object.getOwnPropertyNames(value)) {
+  for (const key of Reflect.ownKeys(value)) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
     Object.defineProperty(copy, key, {
       configurable: true,
@@ -369,6 +705,7 @@ type Values = Record<string, unknown>;
 type Build = (context: ProgramContext<object>) => unknown;
 
 const ASYNC = "[object AsyncFunction]";
+const MAX_BRANCH_ARMS = 64;
 
 /**
  * What `shape` declares under `section`, by name and in the order of the names,

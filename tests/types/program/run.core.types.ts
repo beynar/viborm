@@ -11,6 +11,10 @@ import {
   type InputSlot,
   mysqlSend,
   neonHttpSend,
+  type PlanAnswer,
+  type PlanConditionalStatement,
+  type PlanLeafAnswer,
+  type PlanRepeatedStatement,
   pgSend,
   run,
   runMany,
@@ -309,4 +313,67 @@ export async function strippedPlanAndSlotTags() {
     validTag,
     invalidTag,
   ];
+}
+
+type CountResult = { count: number };
+
+export async function v2ExpressivenessPlansAndRowUnions(
+  rowsPlanA: CompiledPlan<
+    { rows: { sku: string; qty?: number }[] },
+    CountResult,
+    Record<never, never>
+  >,
+  rowsPlanB: CompiledPlan<
+    { rows: { sku: string }[] },
+    CountResult,
+    Record<never, never>
+  >,
+  rowsUnion:
+    | CompiledPlan<
+        { rows: { sku: string; qty?: number }[] },
+        CountResult,
+        Record<never, never>
+      >
+    | CompiledPlan<
+        { rows: { sku: string }[] },
+        CountResult,
+        Record<never, never>
+      >
+) {
+  const send = pgSend(db.pool);
+  const a = await run(send, rowsPlanA, { rows: [{ sku: "A", qty: 2 }] });
+  const b = await run(send, rowsPlanB, { rows: [{ sku: "B" }] });
+  // Union of plans with compatible `rows` shapes accepts shared row elements.
+  // Note: `IntersectStrict` applies at the top-level input keys only (not inside
+  // `rows` element shapes), so excess row keys on a union of row-bearing plans
+  // are still caught by runtime `admitSlot` validation before dispatch.
+  const u = await run(send, rowsUnion, { rows: [{ sku: "U" }] });
+  const uExact: Equal<typeof u, CountResult> = true;
+
+  // Smoke check v2 wire types exported from `viborm/program/run`
+  const condStmt: PlanConditionalStatement = {
+    w: [[0, "true"]],
+    u: 1,
+    s: ["SELECT 1"],
+  };
+  const repStmt: PlanRepeatedStatement = {
+    r: 0,
+    p: ["INSERT INTO t VALUES "],
+    t: ["(", { p: 0 }, ")"],
+    d: ", ",
+    x: [""],
+    mp: 100,
+    mb: 100_000,
+    sc: 1,
+  };
+  const leaf: PlanLeafAnswer = { as: "count", count: "rowCount" };
+  const composite: PlanAnswer = {
+    as: "record",
+    entries: [
+      ["a", leaf],
+      ["b", { as: "cases", arms: [[[[0, "true"]], { as: "void" }]] }],
+    ],
+  };
+
+  return [a, b, uExact, condStmt, repStmt, composite];
 }

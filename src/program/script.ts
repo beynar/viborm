@@ -15,14 +15,17 @@ import {
   mysqlRefRead,
   mysqlRefStore,
   mysqlRefStoreLastInsertId,
+  pgAuthorizedReadRow,
   pgCteCapture,
-  pgRowCapture,
 } from "@adapters/shared/program-batch";
+import type { RowSeriesSql } from "@adapters/shared/standard-sql";
 import type { AnyDriver } from "@drivers/exports";
+import { normalizedBindParameterLimit } from "@query-engine/bind-budget";
 import { type Query, relations } from "@query-engine/raptor3/shared/query";
 import type { Input } from "@query-engine/raptor3/shared/schema";
 import { nameOf } from "@query-engine/raptor3/shared/terms";
 import type { Statement } from "@query-engine/raptor3/write/send";
+import type { PreparedGuardFailure } from "@query-engine/types";
 import type { AnyModel } from "@schema/model";
 import { Sql, sql } from "@sql";
 import type { ProgramQueries } from "./queries";
@@ -30,7 +33,13 @@ import { columnOf } from "./samples";
 import { Branch, type PlanState, widest } from "./statement";
 import type { StepRef } from "./step";
 import { mapValues, Ref, refuse, Token } from "./token";
-import type { Fragment, PlanGuard } from "./types";
+import type {
+  Fragment,
+  PlanGuard,
+  PlanGuardCond,
+  PlanRepeatedStatement,
+  PlanStatement,
+} from "./types";
 
 /** What Cloudflare D1 takes of one statement. */
 const D1_STATEMENT_BYTES = 100_000;
@@ -79,21 +88,40 @@ export interface Kept {
   readonly number: number;
 }
 
+/** Whether `parts` binds parameter `bindIndex` (batch scratch refs are always top-level binds). */
+const usesBind = (parts: readonly Fragment[], bindIndex: number): boolean =>
+  parts.some(
+    (part) => typeof part === "object" && "p" in part && part.p === bindIndex
+  );
+
 export class Script {
   readonly plan: PlanState;
   readonly reader: ProgramQueries;
   readonly driver: AnyDriver;
   readonly guards: PlanGuard[] = [];
-  readonly #statements: (readonly Fragment[])[] = [];
+  readonly #statements: PlanStatement[] = [];
   /** What the steps written so far say of their rows, by field. */
   readonly #left: Map<string, unknown>[] = [];
+  #conds: readonly PlanGuardCond[] = [];
   #references = 0;
   #batch: Sql | undefined;
+  #batchBind: number | undefined;
 
   constructor(plan: PlanState, reader: ProgramQueries, driver: AnyDriver) {
     this.plan = plan;
     this.reader = reader;
     this.driver = driver;
+  }
+
+  /** Runs `work` attaching `conds` to every statement emitted within it. */
+  under<T>(conds: readonly PlanGuardCond[], work: () => T): T {
+    const previous = this.#conds;
+    this.#conds = conds;
+    try {
+      return work();
+    } finally {
+      this.#conds = previous;
+    }
   }
 
   // --- statements ------------------------------------------------------------
@@ -109,7 +137,9 @@ export class Script {
     const bound = adapter.capabilities.relationsPerStatement;
     if (bound !== undefined && relationsIn(statement) > bound)
       refuse(`The statement references more than ${bound} relations.`);
-    return this.#statements.push(parts) - 1;
+    const entry: PlanStatement =
+      this.#conds.length > 0 ? { w: this.#conds, s: parts } : parts;
+    return this.#statements.push(entry) - 1;
   }
 
   /**
@@ -131,6 +161,22 @@ export class Script {
     if (restore)
       for (const statement of tuning.restoreStatements({})) this.add(statement);
     return at;
+  }
+
+  /**
+   * Adds `query` transformed with its guard index, registering the guard on
+   * the exact statement that runs the query (after any vector tuning statements).
+   */
+  addGuardedRead(
+    query: Query,
+    guard: Omit<PlanGuard, "statement">,
+    build: (guardIndex: number) => Sql,
+    restore = false
+  ): number {
+    const index = this.guards.length;
+    const statement = this.addRead({ ...query, sql: build(index) }, restore);
+    this.guards.push({ ...guard, statement });
+    return statement;
   }
 
   /**
@@ -162,20 +208,94 @@ export class Script {
     return statement;
   }
 
+  /**
+   * Adds a chunked multi-row statement driven by `rows` slot `slot`, with
+   * optional create-judgement guard and genuine self-table read flag.
+   */
+  addRepeated(
+    slot: number,
+    series: RowSeriesSql,
+    judged?: {
+      readonly model: AnyModel;
+      readonly stops: PreparedGuardFailure;
+      readonly operation: string;
+    },
+    readsTarget = false
+  ): number {
+    const { adapter } = this.reader;
+    const { dialect, target } = this.plan;
+    const unfold = (part: Sql): Sql =>
+      dialect === "mysql" && judged ? unfolded(part) : part;
+    const prefix = unfold(series.prefix);
+    const first = series.first && unfold(series.first);
+    const row = unfold(series.row);
+    let suffix = unfold(series.suffix);
+    let guardIndex: number | undefined;
+    if (judged) {
+      guardIndex = this.guards.length;
+      suffix = indexedJudgement(dialect, suffix, guardIndex);
+    }
+    const bound = adapter.capabilities.relationsPerStatement;
+    if (
+      bound !== undefined &&
+      relationsIn(prefix) + relationsIn(first ?? row) + relationsIn(suffix) >
+        bound
+    )
+      refuse(`The statement references more than ${bound} relations.`);
+    const mp = normalizedBindParameterLimit(
+      this.driver.maxBindParametersPerStatement
+    );
+    const entry: PlanRepeatedStatement = {
+      ...(this.#conds.length > 0 && { w: this.#conds }),
+      r: slot,
+      p: this.plan.fragments(prefix),
+      ...(first && { f: this.plan.fragments(first) }),
+      t: this.plan.fragments(row),
+      d: series.separator,
+      x: this.plan.fragments(suffix),
+      ...(mp !== undefined && { mp }),
+      ...(target === "d1" && { mb: D1_STATEMENT_BYTES }),
+      ...(readsTarget && { sc: 1 }),
+    };
+    const statement = this.#statements.push(entry) - 1;
+    if (judged) {
+      const { kind, message } = judged.stops;
+      this.guards.push({
+        statement,
+        model: nameOf(judged.model),
+        operation: judged.operation,
+        kind,
+        message,
+      });
+    }
+    return statement;
+  }
+
   /** Every statement, and how many were put before the first one written. */
-  finish(): { statements: (readonly Fragment[])[]; before: number } {
+  finish(): { statements: PlanStatement[]; before: number } {
     if (!this.#batch) return { statements: this.#statements, before: 0 };
     const { adapter } = this.reader;
-    const written = this.#statements.length;
+    const batchBind = this.#batchBind!;
+    let unconditionalScratch = false;
+    const own = this.#statements.map((entry): PlanStatement => {
+      if ("r" in entry) return entry;
+      if ("s" in entry)
+        return usesBind(entry.s, batchBind) ? { ...entry, u: 1 } : entry;
+      if (usesBind(entry, batchBind)) unconditionalScratch = true;
+      return entry;
+    });
     const setup = batchRefsSetup(adapter);
-    for (const statement of [...setup, batchRefsCleanup(adapter, this.#batch)])
-      this.add(statement);
-    const own = this.#statements.splice(0, written);
+    const lifecycle = [...setup, batchRefsCleanup(adapter, this.#batch)].map(
+      (stmt): PlanStatement => {
+        const parts = this.plan.fragments(stmt);
+        return unconditionalScratch ? parts : { u: 2, s: parts };
+      }
+    );
     return {
       statements: [
-        ...this.#statements.splice(0, setup.length),
+        ...lifecycle.slice(0, setup.length),
         ...own,
-        ...this.#statements,
+        ...lifecycle.slice(setup.length),
       ],
       before: setup.length,
     };
@@ -185,7 +305,11 @@ export class Script {
 
   /** The parameter that names this call's references among those of others. */
   get #call(): Sql {
-    this.#batch ??= this.plan.fresh();
+    if (!this.#batch) {
+      const { sql: freshSql, bind } = this.plan.freshWithBind();
+      this.#batch = freshSql;
+      this.#batchBind = bind;
+    }
     return this.#batch;
   }
   /** A place for `field` of a row. */
@@ -205,14 +329,19 @@ export class Script {
       batchRefValueExpr(adapter, dialect, value, scalar, id)
     );
   }
-  /** Keeps what the row `key` names holds of `kept`'s field. */
-  capture(model: AnyModel, key: Input, kept: Kept): Sql {
-    const { reader } = this;
-    const named = reader.includeIdentities(model, [key]);
+  /** Keeps what the row `key` (or explicit `selector`) names holds of `kept`'s field. */
+  capture(
+    model: AnyModel,
+    key: Input,
+    kept: Kept,
+    reader: ProgramQueries = this.reader,
+    selector = reader.includeIdentities(model, [key]),
+    forUpdate = false
+  ): Sql {
     return this.store(
       model,
       kept,
-      reader.locatedValue(model, kept.field, named)
+      reader.locatedValue(model, kept.field, selector, forUpdate)
     );
   }
   /** Keeps the key `insert` generates, in the statements that replace it. */
@@ -256,15 +385,34 @@ export class Script {
       answer
     );
   }
-  /** PostgreSQL: keeps the fields `rows` reads of one row, all in one statement. */
-  capturing(rows: Sql, kept: readonly Kept[]): Sql {
-    return pgRowCapture(
-      rows,
-      this.#call,
-      kept.map(({ field, number }) => ({
+  /** PostgreSQL: one authorized observation asserting existence, capturing `kept`, and optionally projecting. */
+  authorizedRead(
+    model: AnyModel,
+    read: Sql,
+    columns: readonly Sql[],
+    guard: number,
+    kept: readonly Kept[],
+    returnSelect?: (source: string) => Sql
+  ): Sql {
+    const { adapter } = this.reader;
+    const captures = kept.map(({ field, number }) => {
+      const { scalar, id } = this.#column(model, field);
+      return {
         key: String(number),
-        column: this.reader.adapter.identifiers.escape(field),
-      }))
+        column: adapter.identifiers.escape(
+          this.reader.columnName(model, field)
+        ),
+        toText: (column: Sql) =>
+          batchRefValueExpr(adapter, "postgresql", column, scalar, id),
+      };
+    });
+    return pgAuthorizedReadRow(
+      read,
+      columns,
+      guard,
+      captures.length > 0 ? this.#call : undefined,
+      captures,
+      returnSelect
     );
   }
   /** What `kept` stands for, as a value of the steps after. */

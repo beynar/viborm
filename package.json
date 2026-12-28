@@ -693,9 +693,9 @@
     {
       "name": "program runner, all sends (viborm/program/run)",
       "path": "node_modules/.cache/viborm-size/program-run-all.mjs",
-      "limit": "15 kB",
+      "limit": "16 kB",
       "gzip": true,
-      "message": "The whole entry viborm/program/run: the runner, its errors and the send helpers of its five clients, which an application that names one of them does not carry together."
+      "message": "The whole entry viborm/program/run: the runner, its errors and the send helpers of its five clients, which an application that names one of them does not carry together (raised from 15 kB to 16 kB for v2 expressiveness: composite answers, when/match, and rows/each chunking; single-sender d1Send stays under 15 kB)."
     },
     {
       "name": "identifier generators only",

@@ -2,8 +2,14 @@
 
 import type { PendingOperation } from "@query-engine/pending-operation";
 import type { Decimal } from "@validation/primitives/decimal-value";
-import type { Asked } from "./compile";
-import { Placeholder, unknownYet } from "./input";
+import type { AnswerLayout, Asked } from "./compile";
+import {
+  Hole,
+  Placeholder,
+  RowFieldHole,
+  type RowInput,
+  unknownYet,
+} from "./input";
 import { refuse } from "./token";
 
 /**
@@ -40,16 +46,133 @@ export type ProgramStep = <TResult>(
   operation: PendingOperation<TResult>
 ) => StepHandle<TResult>;
 
-/** What `build` may return: the operation or the step that answers, or nothing. */
-export type ProgramAnswer = PendingOperation<unknown> | StepTag<unknown> | void;
+/** Opaque result of `when` or `match`: carries its arm union for `define` alone. */
+declare const BRANCH_RESULT: unique symbol;
+declare const BRANCH_LEAF: unique symbol;
+export interface BranchAnswer<TResult> {
+  readonly [BRANCH_RESULT]: TResult;
+}
+/** A `BranchAnswer` whose arms return only leaves or `void`, valid inside composites. */
+export interface BranchLeafAnswer<TResult> extends BranchAnswer<TResult> {
+  readonly [BRANCH_LEAF]: true;
+}
+
+/** One operation or step handle that can answer a program or composite entry. */
+export type AnswerLeaf = PendingOperation<unknown> | StepTag<unknown>;
+
+/** One member of a composite record or tuple answer (flat 1-level). */
+export type CompositeMember = AnswerLeaf | BranchLeafAnswer<unknown>;
+
+/** Non-empty plain object of answering operations or steps. */
+export type CompositeRecord = {
+  readonly [key: string]: CompositeMember;
+  readonly [key: symbol]: never;
+};
+
+/** Non-empty tuple of answering operations or steps. */
+export type CompositeTuple = readonly [CompositeMember, ...CompositeMember[]];
+
+/** What `build` may return: an operation, step, branch, composite, or nothing. */
+export type ProgramAnswer =
+  | AnswerLeaf
+  | BranchAnswer<unknown>
+  | CompositeRecord
+  | CompositeTuple
+  | void;
+
+/** Rejects `{}` and symbol-only records while passing valid `ProgramAnswer` forms. */
+export type ValidAnswer<TAnswer> = TAnswer extends
+  | void
+  | AnswerLeaf
+  | BranchAnswer<unknown>
+  | CompositeTuple
+  ? TAnswer
+  : TAnswer extends CompositeRecord
+    ? [Exclude<keyof TAnswer, symbol>] extends [never]
+      ? never
+      : TAnswer
+    : never;
 
 /** What a program whose `build` returns it answers. */
 export type AnswerOf<TAnswer> =
-  TAnswer extends StepTag<infer TResult>
+  TAnswer extends BranchAnswer<infer TResult>
     ? TResult
-    : TAnswer extends PendingOperation<infer TResult>
+    : TAnswer extends StepTag<infer TResult>
       ? TResult
-      : void;
+      : TAnswer extends PendingOperation<infer TResult>
+        ? TResult
+        : TAnswer extends readonly [unknown, ...unknown[]]
+          ? { -readonly [K in keyof TAnswer]: AnswerOf<TAnswer[K]> }
+          : TAnswer extends Record<string, unknown>
+            ? {
+                -readonly [K in Exclude<keyof TAnswer, symbol>]: AnswerOf<
+                  TAnswer[K]
+                >;
+              }
+            : void;
+
+type NormalizeBranch<T> = [T] extends [never]
+  ? never
+  : T extends void
+    ? undefined
+    : AnswerOf<T>;
+
+type IsLeafBranch<T> = [T] extends [
+  AnswerLeaf | BranchLeafAnswer<unknown> | void,
+]
+  ? true
+  : false;
+
+export type BranchResult<TAnswer> =
+  IsLeafBranch<TAnswer> extends true
+    ? BranchLeafAnswer<NormalizeBranch<TAnswer>>
+    : BranchAnswer<NormalizeBranch<TAnswer>>;
+
+/** Condition accepted by `when`: a required boolean or an optional/nullable input. */
+type NullishCondition<T> = [Extract<T, null | undefined>] extends [never]
+  ? never
+  : T;
+
+/** Conditional execution over a boolean, optional, or nullable input/server value. */
+export interface ProgramWhen {
+  <TThen extends ProgramAnswer>(
+    condition: boolean,
+    thenBranch: () => TThen & ValidAnswer<TThen>
+  ): BranchResult<TThen | void>;
+  <TThen extends ProgramAnswer, TElse extends ProgramAnswer>(
+    condition: boolean,
+    thenBranch: () => TThen & ValidAnswer<TThen>,
+    elseBranch: () => TElse & ValidAnswer<TElse>
+  ): BranchResult<TThen | TElse>;
+  <T, TThen extends ProgramAnswer>(
+    condition: NullishCondition<T>,
+    thenBranch: (value: NonNullable<T>) => TThen & ValidAnswer<TThen>
+  ): BranchResult<TThen | void>;
+  <T, TThen extends ProgramAnswer, TElse extends ProgramAnswer>(
+    condition: NullishCondition<T>,
+    thenBranch: (value: NonNullable<T>) => TThen & ValidAnswer<TThen>,
+    elseBranch: () => TElse & ValidAnswer<TElse>
+  ): BranchResult<TThen | TElse>;
+}
+
+/** Exhaustive branching over a required, non-nullable enum or `order` input/server value. */
+export type ProgramMatch = <
+  const TKey extends string,
+  TCases extends { readonly [K in TKey]: () => ProgramAnswer } & {
+    readonly [K in Exclude<keyof TCases, TKey>]: never;
+  },
+>(
+  discriminant: string extends TKey ? never : TKey,
+  cases: TCases & {
+    readonly [K in TKey]: () => ValidAnswer<ReturnType<TCases[K]>>;
+  }
+) => BranchResult<ReturnType<TCases[TKey]>>;
+
+/** Maps a declared `type: "rows"` input to a `createMany({ data })` payload. */
+export type ProgramEach = <TRow, TOut extends Record<string, unknown>>(
+  series: RowInput<TRow>,
+  template: (row: Readonly<TRow>) => TOut
+) => TOut[];
 
 /** The steps that leave exactly one row, or none and the program stops. */
 const LEAVES_A_ROW: ReadonlySet<string> = new Set([
@@ -78,33 +201,122 @@ const PASSED_ON: ReadonlySet<string> = new Set([
 export class StepRef extends Placeholder {
   readonly step: number;
   readonly field: string;
+  readonly scope: readonly number[];
 
-  constructor(step: number, field: string, owner: symbol) {
+  constructor(
+    step: number,
+    field: string,
+    owner: symbol,
+    scope: readonly number[] = []
+  ) {
     super(owner);
     this.step = step;
     this.field = field;
+    this.scope = scope;
   }
   protected unknown(): never {
     return unknownYet(`Step ${this.step}'s '${this.field}'`);
   }
 }
 
-/** The step each handle stands for, and the program it is of. */
-const steps = new WeakMap<object, { index: number; owner: symbol }>();
+/** The step each handle stands for, its program, and its lexical scope path. */
+const steps = new WeakMap<
+  object,
+  { index: number; owner: symbol; scope: readonly number[] }
+>();
+/** Metadata for opaque branch answers returned by `when` and `match`. */
+const branches = new WeakMap<
+  object,
+  {
+    owner: symbol;
+    scope: readonly number[];
+    layout: AnswerLayout;
+    leafOnly: boolean;
+  }
+>();
+/** Metadata for opaque row series returned by `each()`. */
+const rowSeries = new WeakMap<
+  object,
+  {
+    readonly owner: symbol;
+    readonly scope: readonly number[];
+    readonly slot: number;
+    readonly name: string;
+    readonly template: Readonly<Record<string, unknown>>;
+  }
+>();
 // What is no object is no key, and none is found.
 const handled = (value: unknown) => steps.get(value as object);
 export const stepOf = (value: unknown): number | undefined =>
   handled(value)?.index;
+export const branchOf = (value: unknown) => branches.get(value as object);
+export const seriesOf = (value: unknown) => rowSeries.get(value as object);
+
+/** Creates an opaque handle for the result of `when` or `match`. */
+export function createBranchAnswer(
+  owner: symbol,
+  scope: readonly number[],
+  layout: AnswerLayout,
+  leafOnly: boolean
+): object {
+  const token = Object.freeze(new BranchTarget());
+  branches.set(token, { owner, scope, layout, leafOnly });
+  return token;
+}
+
+class BranchTarget {}
+
+/** Creates an opaque handle for the result of `each()`. */
+export function createRowSeries(
+  owner: symbol,
+  scope: readonly number[],
+  slot: number,
+  name: string,
+  template: Readonly<Record<string, unknown>>
+): object {
+  const token = Object.freeze(new RowSeriesTarget());
+  rowSeries.set(token, { owner, scope, slot, name, template });
+  return token;
+}
+
+class RowSeriesTarget {}
 
 /** The program `value` stands for something of, where it does. */
 export const ownerOf = (value: unknown): symbol | undefined =>
-  value instanceof Placeholder ? value.owner : handled(value)?.owner;
+  value instanceof Placeholder
+    ? value.owner
+    : (handled(value)?.owner ??
+      branchOf(value)?.owner ??
+      seriesOf(value)?.owner);
+
+/** The lexical scope path where `value` was created, where it carries one. */
+export const scopeOf = (value: unknown): readonly number[] | undefined =>
+  value instanceof Hole ||
+  value instanceof RowFieldHole ||
+  value instanceof StepRef
+    ? value.scope
+    : (handled(value)?.scope ??
+      branchOf(value)?.scope ??
+      seriesOf(value)?.scope);
+
+/** Whether `ancestor` is a prefix of `descendant`. */
+export const isAncestorScope = (
+  ancestor: readonly number[],
+  descendant: readonly number[]
+): boolean =>
+  ancestor.length <= descendant.length &&
+  ancestor.every((id, index) => descendant[index] === id);
 
 /**
  * What stands for step `index` of the program `owner`, `asked`: each field of
  * its row, once.
  */
-export function stepHandle(index: number, asked: Asked, owner: symbol): object {
+export function stepHandle(
+  index: number,
+  asked: Asked,
+  owner: symbol,
+  scope: readonly number[] = []
+): object {
   const refs = new Map<string, StepRef>();
   const unknown = (): never => unknownYet(`Step ${index}`);
   const handle = new Proxy(new StepTarget(), {
@@ -119,13 +331,13 @@ export function stepHandle(index: number, asked: Asked, owner: symbol): object {
       let ref = refs.get(name);
       if (!ref) {
         requireField(index, asked, name);
-        ref = new StepRef(index, name, owner);
+        ref = new StepRef(index, name, owner, scope);
         refs.set(name, ref);
       }
       return ref;
     },
   });
-  steps.set(handle, { index, owner });
+  steps.set(handle, { index, owner, scope });
   return handle;
 }
 

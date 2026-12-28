@@ -21,4 +21,10 @@ export const MYSQL_JUDGED: JudgedSpelling = {
       ),
       alias
     ),
+  typedRowSeries: (a, typed, rowCells, alias) => ({
+    prefix: sql`(${typed.head} UNION ALL `,
+    row: sql`SELECT ${sql.join(rowCells, ", ")}`,
+    separator: " UNION ALL ",
+    suffix: sql`) AS ${a.identifiers.escape(alias)}`,
+  }),
 };

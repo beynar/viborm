@@ -19,6 +19,7 @@ import type { PlanState } from "./statement";
 import {
   type Admit,
   admitOperation,
+  CompiledRowSeries,
   GenToken,
   mapValues,
   refuse,
@@ -213,7 +214,8 @@ export function generated(
   model: AnyModel,
   field: string,
   path: string,
-  value: unknown
+  value: unknown,
+  perRow = false
 ): unknown {
   const scalar = scalarsOf(model)[field]!;
   const { autoGenerate, type, default: standing } = scalar["~"].state;
@@ -235,7 +237,9 @@ export function generated(
       g: CLOCK_KINDS.has(kind) ? clockOf(type) : (kind as GenKind),
       ...(prefix !== undefined && { prefix }),
       ...(length !== undefined && { length }),
-    }
+    },
+    undefined,
+    perRow
   );
 }
 
@@ -278,10 +282,22 @@ export function admitWrite(
   verb: Operation,
   said: Input,
   admit: Admit
-): Arguments {
-  const shadow = copied(said) as Input;
+): { readonly args: Arguments; readonly series?: CompiledRowSeries } {
+  const series =
+    verb === "createMany" && said.data instanceof CompiledRowSeries
+      ? said.data
+      : undefined;
+  if (series) {
+    for (const rel of model["~"].relationNames)
+      if (series.template[rel] !== undefined)
+        refuse(
+          `\`each()\` on '${model["~"].names.ts!}.createMany' cannot write nested relation '${rel}'.`
+        );
+  }
+  const source: Input = series ? { ...said, data: [series.template] } : said;
+  const shadow = copied(source) as Input;
   const sampled: Token[] = [];
-  for (const row of writtenRows(schema, model, verb, said, shadow))
+  for (const row of writtenRows(schema, model, verb, source, shadow))
     for (const planted of tokensOf(row)) {
       const [token, owner, field, member] = planted;
       requireWritable(plan, planted, row.updates);
@@ -289,7 +305,7 @@ export function admitWrite(
       sampled.push(token);
     }
   const args = admitOperation(admit, shadow, sampled);
-  for (const row of writtenRows(schema, model, verb, said, args)) {
+  for (const row of writtenRows(schema, model, verb, source, args)) {
     const { data, path } = row;
     for (const [token, , field, member] of tokensOf(row))
       put(data, field, token, member);
@@ -304,9 +320,17 @@ export function admitWrite(
             row.model,
             field,
             `${path}.${field}`,
-            data[field]
+            data[field],
+            series !== undefined
           )
         );
   }
-  return args;
+  if (series) {
+    const [admittedRow] = listOf(args.data) as Input[];
+    return {
+      args,
+      series: series.withRow(admittedRow!),
+    };
+  }
+  return { args };
 }

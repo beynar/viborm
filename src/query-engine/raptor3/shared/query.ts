@@ -1841,7 +1841,8 @@ export abstract class Queries {
   abstract locatedValue(
     model: AnyModel,
     field: string,
-    selector: PreparedSelector
+    selector: PreparedSelector,
+    forUpdate?: boolean
   ): Sql;
   /**
    * The first `limit` rows of `selector` in key order, as prepared meaning: a

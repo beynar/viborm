@@ -5,7 +5,12 @@
  * judgement rides the write, is stated here, beside what declares it.
  */
 import { assembleAdapterSelect } from "@adapters/adapter-internals";
-import { type JudgedSpelling, holds as judgedHolds } from "@adapters/judged";
+import {
+  type JudgedSpelling,
+  holds as judgedHolds,
+  type TypedHead,
+} from "@adapters/judged";
+import type { RowSeriesSql } from "@adapters/shared/standard-sql";
 import {
   NO_RELATIONS,
   type PreparedPredicate,
@@ -20,6 +25,34 @@ import type { AnyModel } from "@schema/model";
 import { Sql, sql } from "@sql";
 import { fold } from "./layers";
 import { readsAny } from "./reads";
+
+function typedHead(
+  q: SqlQueries,
+  model: AnyModel
+): { readonly fields: readonly string[]; readonly typed: TypedHead } {
+  const a = q.adapter;
+  const fields = q.schema.storedFields(model);
+  const typed = q.alias();
+  const from = q.table(model, typed);
+  const head = assembleAdapterSelect(a, {
+    columns: sql.join(
+      fields.map((field) => q.column(model, field, typed)),
+      ", "
+    ),
+    from,
+    where: a.literals.false(),
+  });
+  return {
+    fields,
+    typed: {
+      head,
+      from,
+      table: q.table(model),
+      alias: typed,
+      columns: fields.map((field) => q.columnName(model, field)),
+    },
+  };
+}
 
 /**
  * The rows of `model` a write produces, as ONE FROM item read under
@@ -38,26 +71,10 @@ function producedRows(
   alias: string
 ): Sql {
   const a = q.adapter;
-  const fields = q.schema.storedFields(model);
-  const typed = q.alias();
-  const from = q.table(model, typed);
-  const head = assembleAdapterSelect(a, {
-    columns: sql.join(
-      fields.map((field) => q.column(model, field, typed)),
-      ", "
-    ),
-    from,
-    where: a.literals.false(),
-  });
+  const { fields, typed } = typedHead(q, model);
   return spelling.typedRows(
     a,
-    {
-      head,
-      from,
-      table: q.table(model),
-      alias: typed,
-      columns: fields.map((field) => q.columnName(model, field)),
-    },
+    typed,
     rows.map((row) => fields.map((field) => row(field) ?? a.literals.null())),
     alias
   );
@@ -121,6 +138,41 @@ const foldKnownNulls = (
         : undefined,
     false
   );
+function guardSql(
+  q: SqlQueries,
+  spelling: JudgedSpelling,
+  model: AnyModel,
+  judged: Pick<PreparedSelector, "model" | "predicate"> | undefined,
+  alias: string,
+  nulls: ReadonlyMap<string, boolean>,
+  from?: Sql,
+  acyclic: readonly string[] = NO_RELATIONS,
+  observe?: <T>(lower: () => T) => T
+): Sql | undefined {
+  const a = q.adapter;
+  const outer = q.known;
+  q.known = { alias, nulls, fold: foldKnownNulls };
+  let lowered: Sql | undefined;
+  try {
+    lowered =
+      judged &&
+      (observe
+        ? observe(() => q.lowerSelector(judged, alias))
+        : q.lowerSelector(judged, alias));
+  } finally {
+    q.known = outer;
+  }
+  const conditions = [
+    ...(lowered === undefined ? [] : [lowered]),
+    ...acyclic.map((relation) => outsideOwnSubtree(q, model, relation, alias)),
+  ];
+  return conditions.length === 0
+    ? undefined
+    : a.subqueries.scalar(
+        judgedHolds(a, spelling, a.operators.and(...conditions), from)
+      );
+}
+
 /**
  * The SELECT `select` makes of the guard `judged` puts on the produced row
  * `from` reads (and, for each `acyclic` relation, the row outside its own
@@ -140,34 +192,45 @@ function holds(
   from?: Sql,
   acyclic: readonly string[] = NO_RELATIONS
 ): Sql | undefined {
-  const a = q.adapter;
   return q.sharing(() => {
-    const outer = q.known;
-    q.known = { alias, nulls, fold: foldKnownNulls };
-    let lowered: Sql | undefined;
-    try {
-      lowered = judged && q.lowerSelector(judged, alias);
-    } finally {
-      q.known = outer;
-    }
-    const conditions = [
-      ...(lowered === undefined ? [] : [lowered]),
-      ...acyclic.map((relation) =>
-        outsideOwnSubtree(q, model, relation, alias)
-      ),
-    ];
-    return conditions.length === 0
-      ? undefined
-      : assembleAdapterSelect(
-          a,
-          select(
-            a.subqueries.scalar(
-              judgedHolds(a, spelling, a.operators.and(...conditions), from)
-            )
-          )
-        );
+    const guard = guardSql(
+      q,
+      spelling,
+      model,
+      judged,
+      alias,
+      nulls,
+      from,
+      acyclic
+    );
+    return guard && assembleAdapterSelect(q.adapter, select(guard));
   });
 }
+
+function knownNulls(
+  q: SqlQueries,
+  model: AnyModel,
+  written: ReadonlySet<string>,
+  rows: readonly Input[]
+): Map<string, boolean> {
+  // A field's nullness folds where every row states the same one; a field
+  // no row writes is null in each.
+  const nulls = new Map<string, boolean>();
+  for (const field of q.schema.storedFields(model)) {
+    const states = new Set(
+      rows.map((row) => {
+        const value = written.has(field) ? row[field] : null;
+        return value instanceof Sql
+          ? undefined
+          : value === null || value === undefined;
+      })
+    );
+    const [state] = states;
+    if (states.size === 1 && state !== undefined) nulls.set(field, state);
+  }
+  return nulls;
+}
+
 /**
  * The SELECT an INSERT of `rows` reads its values from when the rows it
  * creates are judged (R4): each row a value of the derived table, kept
@@ -195,21 +258,7 @@ export function producedSource(
     ),
     alias
   );
-  // A field's nullness folds where every row states the same one; a field
-  // no row writes is null in each.
-  const nulls = new Map<string, boolean>();
-  for (const field of q.schema.storedFields(model)) {
-    const states = new Set(
-      rows.map((row) => {
-        const value = written.has(field) ? row[field] : null;
-        return value instanceof Sql
-          ? undefined
-          : value === null || value === undefined;
-      })
-    );
-    const [state] = states;
-    if (states.size === 1 && state !== undefined) nulls.set(field, state);
-  }
+  const nulls = knownNulls(q, model, written, rows);
   return holds(q, spelling, model, judged, alias, nulls, (guard) => ({
     columns: sql.join(
       columns.map((field) => q.column(model, field, alias)),
@@ -218,6 +267,56 @@ export function producedSource(
     from,
     where: sql`${guard} = 1`,
   }));
+}
+
+/**
+ * Structural SELECT for an INSERT of a dynamic row series judged by `judged`:
+ * splits the FROM item into `{ prefix, first?, row, separator, suffix }` so
+ * each chunk is assembled at execution time without pre-chunking in the store.
+ */
+export function producedRowSeries(
+  q: SqlQueries,
+  spelling: JudgedSpelling,
+  model: AnyModel,
+  columns: readonly string[],
+  row: Input,
+  judged: PreparedSelector,
+  observe?: <T>(lower: () => T) => T
+): RowSeriesSql | undefined {
+  const a = q.adapter;
+  const alias = q.alias();
+  const written = new Set(columns);
+  const { fields, typed } = typedHead(q, model);
+  const rowCells = fields.map((field) =>
+    written.has(field)
+      ? q.fieldValue(model, field, row[field])
+      : a.literals.null()
+  );
+  const from = spelling.typedRowSeries(a, typed, rowCells, alias);
+  const nulls = knownNulls(q, model, written, [row]);
+  const guard = q.sharing(() =>
+    guardSql(
+      q,
+      spelling,
+      model,
+      judged,
+      alias,
+      nulls,
+      undefined,
+      NO_RELATIONS,
+      observe
+    )
+  );
+  if (!guard) return undefined;
+  const selectCols = sql.join(
+    columns.map((field) => q.column(model, field, alias)),
+    ", "
+  );
+  return {
+    ...from,
+    prefix: sql`${a.clauses.select(selectCols)} ${a.clauses.from(from.prefix)}`,
+    suffix: sql`${from.suffix} ${a.clauses.where(sql`${guard} = 1`)}`,
+  };
 }
 /**
  * The WHERE of an UPDATE of `model` assigning `values` that judges the

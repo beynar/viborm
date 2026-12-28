@@ -455,3 +455,134 @@ deepStrictEqual(
   ),
   { count: 3 }
 );
+
+// v2 plan crossing JSON: composite record & tuple, cases/arms, conditional u: 1|2,
+// and repeated row series (r, p, f, t, d, x, mp, mb, sc, fields, max, { r, f }, { g, row: 1 }).
+const expressive = crossed({
+  v: 2,
+  target: "pg",
+  inputs: [
+    ["flag", "boolean"],
+    {
+      name: "rows",
+      type: "rows",
+      max: 10,
+      fields: [["sku", "string"], { name: "qty", type: "int", default: 1 }],
+    },
+  ],
+  binds: [
+    { r: 1, f: 0 },
+    { r: 1, f: 1 },
+    { g: "nanoid", prefix: "r", length: 4, row: 1 },
+  ],
+  choices: [["c", 0, { equals: true }]],
+  statements: [
+    { u: 2, s: ["SETUP"] },
+    { w: [[0, "t"]], u: 1, s: ["MARK"] },
+    {
+      w: [[0, "t"]],
+      r: 1,
+      p: ["INSERT VALUES "],
+      f: ["(COALESCE(", { p: 2 }, ",''),", { p: 0 }, ",", { p: 1 }, ")"],
+      t: ["(", { p: 2 }, ",", { p: 0 }, ",", { p: 1 }, ")"],
+      d: ", ",
+      x: [" RETURNING sku"],
+      mp: 6,
+      mb: 4096,
+    },
+    { u: 2, s: ["CLEANUP"] },
+  ],
+  answer: {
+    as: "record",
+    entries: [
+      [
+        "branch",
+        {
+          as: "cases",
+          arms: [
+            [
+              [[0, "t"]],
+              {
+                as: "tuple",
+                items: [
+                  {
+                    step: 1,
+                    as: "first",
+                    shape: { fields: { ok: "boolean" } },
+                  },
+                  { step: 2, as: "many", shape: { fields: { sku: "string" } } },
+                ],
+              },
+            ],
+          ],
+        },
+      ],
+    ],
+  },
+});
+
+// Inactive branch skips u: 2 setup/cleanup and sends 0 statements.
+deepStrictEqual(
+  await run(nothingSent, expressive, { flag: false, rows: [{ sku: "a" }] }),
+  { branch: undefined }
+);
+
+// Active branch chunks 3 rows across 2 chunks (mp: 6 -> 2 rows of 3 params in chunk 0, 1 row in chunk 1),
+// using `f` for row 0 of each chunk and unique per-row nanoid binds.
+const v2Batches = [];
+const v2Out = await run(
+  async (batch) => {
+    v2Batches.push(batch);
+    return [
+      { rows: [] },
+      { rows: [{ ok: true }] },
+      { rows: [{ sku: "a" }, { sku: "b" }] },
+      { rows: [{ sku: "c" }] },
+      { rows: [] },
+    ];
+  },
+  expressive,
+  { flag: true, rows: [{ sku: "a" }, { sku: "b", qty: 2 }, { sku: "c" }] }
+);
+strictEqual(v2Batches.length, 1);
+strictEqual(v2Batches[0].length, 5);
+strictEqual(v2Batches[0][0].sql, "SETUP");
+strictEqual(v2Batches[0][1].sql, "MARK");
+strictEqual(
+  v2Batches[0][2].sql,
+  "INSERT VALUES (COALESCE($1,''),$2,$3), ($4,$5,$6) RETURNING sku"
+);
+strictEqual(
+  v2Batches[0][3].sql,
+  "INSERT VALUES (COALESCE($1,''),$2,$3) RETURNING sku"
+);
+strictEqual(v2Batches[0][4].sql, "CLEANUP");
+strictEqual(v2Batches[0][2].params[1], "a");
+strictEqual(v2Batches[0][2].params[2], 1);
+strictEqual(v2Batches[0][2].params[4], "b");
+strictEqual(v2Batches[0][2].params[5], 2);
+strictEqual(v2Batches[0][3].params[1], "c");
+strictEqual(v2Batches[0][3].params[2], 1);
+deepStrictEqual(v2Out, {
+  branch: [{ ok: true }, [{ sku: "a" }, { sku: "b" }, { sku: "c" }]],
+});
+
+// `sc: 1` refuses splitting across chunks before sending anything.
+const singleChunkOnly = crossed({
+  ...expressive,
+  statements: [
+    {
+      ...expressive.statements[2],
+      w: undefined,
+      sc: 1,
+    },
+  ],
+  answer: { as: "count", count: "rowCount" },
+});
+await rejects(
+  run(nothingSent, singleChunkOnly, {
+    flag: true,
+    rows: [{ sku: "a" }, { sku: "b" }, { sku: "c" }],
+  }),
+  { code: "UNSUPPORTED_OPERATION" }
+);

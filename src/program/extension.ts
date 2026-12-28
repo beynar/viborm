@@ -36,6 +36,7 @@ import { CALL_INSTANT, FALSE, type ProgramQueries, TRUE } from "./queries";
 import type { PlanState } from "./statement";
 import {
   type Admit,
+  CompiledRowSeries,
   type Given,
   mapValues,
   refuse,
@@ -199,12 +200,17 @@ function shownTo(extension: string, value: unknown): unknown {
     const seen = shownTo(extension, member);
     Object.defineProperty(shown, key, {
       enumerable: true,
-      get: () =>
-        seen instanceof Token
-          ? seen.refuse(
-              `was read by a static handler of extension '${extension}': it varies per call, and cannot be decided when a program is defined`
-            )
-          : seen,
+      get: () => {
+        if (seen instanceof Token)
+          seen.refuse(
+            `was read by a static handler of extension '${extension}': it varies per call, and cannot be decided when a program is defined`
+          );
+        if (seen instanceof CompiledRowSeries)
+          refuse(
+            `Row series '${seen.name}' at '${key}' was read by a static handler of extension '${extension}': it varies per call, and cannot be decided when a program is defined.`
+          );
+        return seen;
+      },
     });
   }
   return Object.freeze(shown);

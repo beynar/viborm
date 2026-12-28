@@ -1679,7 +1679,8 @@ export class SqlQueries extends Queries {
   override locatedValue(
     model: AnyModel,
     field: string,
-    selector: PreparedSelector
+    selector: PreparedSelector,
+    forUpdate?: boolean
   ): Sql {
     const alias = this.#al();
     return this.#scalar({
@@ -1687,6 +1688,7 @@ export class SqlQueries extends Queries {
       from: this.#tbl(model, alias),
       where: this.#ls(selector, alias),
       limit: this.#val(1),
+      ...(forUpdate && { forUpdate }),
     });
   }
   mL(

@@ -5,6 +5,7 @@
  * a program whose rules judge no produced row does not hold it.
  */
 import { JUDGED } from "@adapters/judged";
+import type { RowSeriesSql } from "@adapters/shared/standard-sql";
 import { ForbiddenError } from "@errors";
 import {
   NO_RELATIONS,
@@ -20,7 +21,7 @@ import type { PreparedGuardFailure } from "@query-engine/types";
 import type { AnyModel } from "@schema/model";
 import type { Sql } from "@sql";
 import { ALL, given, judgedInputs } from "./entries";
-import { producedSource, producedWhere } from "./produced";
+import { producedRowSeries, producedSource, producedWhere } from "./produced";
 import { readsAny } from "./reads";
 import type { PreparedDomain } from "./row-domain";
 
@@ -82,6 +83,39 @@ export const judgeOf = (domain: PreparedDomain) => {
             "create",
             relation
           ),
+        }
+      );
+    },
+    /**
+     * Structural form of {@link inserted} for a dynamic row series compiled
+     * once and chunked at execution time. `observe` wraps only the judgement
+     * predicate lowering so callers can detect genuine self-table reads.
+     */
+    insertedSeries(
+      q: SqlQueries,
+      operation: SqlOperationContext,
+      model: AnyModel,
+      fields: readonly string[],
+      row: Input,
+      observe?: <T>(lower: () => T) => T
+    ):
+      | { readonly series: RowSeriesSql; readonly stops: PreparedGuardFailure }
+      | undefined {
+      const placed = judge.produced(model);
+      if (placed === undefined) return undefined;
+      const series = producedRowSeries(
+        q,
+        JUDGED[operation.driver.dialect]!,
+        model,
+        fields,
+        row,
+        placed,
+        observe
+      );
+      return (
+        series && {
+          series,
+          stops: judge.refusal(operation.operation, model),
         }
       );
     },

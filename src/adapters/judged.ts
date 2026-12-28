@@ -12,6 +12,7 @@ import type { DatabaseAdapter } from "./database-adapter";
 import { MYSQL_JUDGED } from "./databases/mysql/judged";
 import { POSTGRES_JUDGED } from "./databases/postgres/judged";
 import { SQLITE_JUDGED } from "./databases/sqlite/judged";
+import type { RowSeriesSql } from "./shared/standard-sql";
 
 /** The produced rows' table, read empty: what types their columns. */
 export interface TypedHead {
@@ -47,6 +48,16 @@ export interface JudgedSpelling {
     rows: readonly (readonly Sql[])[],
     alias: string
   ) => Sql;
+  /**
+   * Structural form of {@link typedRows} for a single template row repeated
+   * per chunk at execution time (PG emits `COALESCE` typing on `first`).
+   */
+  readonly typedRowSeries: (
+    a: DatabaseAdapter,
+    typed: TypedHead,
+    rowCells: readonly Sql[],
+    alias: string
+  ) => RowSeriesSql;
 }
 
 /**

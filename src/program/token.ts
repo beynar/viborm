@@ -88,6 +88,45 @@ export class Token {
   }
 }
 
+/** One field of the current row inside an `each()` row series. */
+export class RowFieldToken extends Token {
+  readonly field: number;
+
+  constructor(
+    input: number,
+    field: number,
+    name: string,
+    facts: InputFacts,
+    path: string
+  ) {
+    super(input, name, facts, path);
+    this.field = field;
+  }
+}
+
+/** Rewritten `each()` row series carried as `data` of a `createMany` step. */
+export class CompiledRowSeries {
+  readonly slot: number;
+  readonly name: string;
+  readonly template: Record<string, unknown>;
+  readonly row?: Record<string, unknown>;
+
+  constructor(
+    slot: number,
+    name: string,
+    template: Record<string, unknown>,
+    row?: Record<string, unknown>
+  ) {
+    this.slot = slot;
+    this.name = name;
+    this.template = template;
+    this.row = row;
+  }
+  withRow(row: Record<string, unknown>): CompiledRowSeries {
+    return new CompiledRowSeries(this.slot, this.name, this.template, row);
+  }
+}
+
 /**
  * What a rule reads of a value the client binds: the server gives it to each
  * call. A list where a rule spreads one is one operand, as an input's is.
@@ -158,9 +197,11 @@ export interface Generator {
   readonly length?: number;
 }
 
-/** A value each call generates: one, however many places take it. */
+/** A value each call (or each row in `each()`) generates: one, however many places take it. */
 export class GenToken extends Made {
   readonly gen: Generator;
+  /** True when generated fresh per row inside a `createMany({ data: each(...) })` series. */
+  readonly perRow: boolean;
   /** The binds that make it, by how its column stores it. */
   readonly binds: Map<string, number>;
 
@@ -169,14 +210,23 @@ export class GenToken extends Made {
     source: Column,
     path: string,
     gen: Generator,
-    binds = new Map<string, number>()
+    binds = new Map<string, number>(),
+    perRow = false
   ) {
     super(label, source, path);
     this.gen = gen;
     this.binds = binds;
+    this.perRow = perRow;
   }
   override at(path: string): GenToken {
-    return new GenToken(this.label, this.source, path, this.gen, this.binds);
+    return new GenToken(
+      this.label,
+      this.source,
+      path,
+      this.gen,
+      this.binds,
+      this.perRow
+    );
   }
 }
 
@@ -242,10 +292,13 @@ export function rewrite(
 /** The tokens in `value`, in the order they are written. */
 export function tokensIn(value: unknown): Token[] {
   const found: Token[] = [];
-  rewrite(value, (member) => {
+  const visit = (member: unknown): unknown => {
     if (member instanceof Token) found.push(member);
+    else if (member instanceof CompiledRowSeries)
+      rewrite(member.template, visit);
     return member;
-  });
+  };
+  rewrite(value, visit);
   return found;
 }
 

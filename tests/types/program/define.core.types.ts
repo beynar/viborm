@@ -1441,3 +1441,311 @@ export function aCatalogIsCheckedAsItIsWritten(
     }),
   ];
 }
+
+/** Phase 1–3 expressiveness: composite answers, `when`, `match`, and `type: "rows"` + `each()`. */
+export async function compositeBranchesAndBulkRows() {
+  // Phase 1: record & tuple composite answers
+  const compositeRecord = define(
+    db,
+    { input: { id: "string" } },
+    ({ db, input, step }) => {
+      const found = step(
+        db.user.findUniqueOrThrow({
+          where: { id: input.id },
+          select: { id: true, name: true },
+        })
+      );
+      const posts = step(
+        db.post.findMany({
+          where: { authorId: found.id },
+          select: { id: true, title: true },
+        })
+      );
+      return { user: found, posts, total: db.post.count() };
+    }
+  );
+  const recOut = await compositeRecord({ id: "u1" });
+  const recExact: Equal<
+    typeof recOut,
+    {
+      user: { id: string; name: string };
+      posts: { id: number; title: string }[];
+      total: number;
+    }
+  > = true;
+
+  const compositeTuple = define(
+    db,
+    { input: { id: "string" } },
+    ({ db, input, step }) => {
+      const found = step(
+        db.user.findUniqueOrThrow({
+          where: { id: input.id },
+          select: { id: true },
+        })
+      );
+      return [found, db.post.count()] as const;
+    }
+  );
+  const tupOut = await compositeTuple({ id: "u1" });
+  const tupExact: Equal<typeof tupOut, [{ id: string }, number]> = true;
+
+  // Phase 2: `when` (boolean, optional, nullable, 2-arg, 3-arg) and `match` (enum, order)
+  const branched = define(
+    db,
+    {
+      input: {
+        flag: "boolean",
+        opt: "string?",
+        nullable: "string | null",
+        optNull: "string | null?",
+        role: { type: "enum", values: ["admin", "editor"] },
+        by: "order",
+      },
+    },
+    ({ db, input, when, match }) => {
+      const a = when(input.flag, () => db.user.count());
+      const b = when(
+        input.flag,
+        () => db.user.count(),
+        () => db.user.exist()
+      );
+      const c = when(input.opt, (val) => {
+        const narrowed: Equal<typeof val, string> = true;
+        return db.user.count({ where: { name: narrowed ? val : val } });
+      });
+      const d = when(input.nullable, (val) => {
+        const narrowed: Equal<typeof val, string> = true;
+        return db.user.count({ where: { nick: narrowed ? val : val } });
+      });
+      const e = when(
+        input.optNull,
+        (val) => {
+          const narrowed: Equal<typeof val, string> = true;
+          return db.user.count({ where: { nick: narrowed ? val : val } });
+        },
+        () => db.user.exist()
+      );
+      const f = match(input.role, {
+        admin: () => db.user.count(),
+        editor: () => db.user.exist(),
+      });
+      const g = match(input.by, {
+        asc: () => db.user.count(),
+        desc: () => db.post.count(),
+      });
+      return { a, b, c, d, e, f, g };
+    }
+  );
+  const brOut = await branched({
+    flag: true,
+    nullable: null,
+    role: "admin",
+    by: "asc",
+  });
+  const brExact: Equal<
+    typeof brOut,
+    {
+      a: number | undefined;
+      b: number | boolean;
+      c: number | undefined;
+      d: number | undefined;
+      e: number | boolean;
+      f: number | boolean;
+      g: number;
+    }
+  > = true;
+
+  // Phase 3: `type: "rows"` + `each()` (required, optional via `when`, default field, server rows)
+  const bulk = define(
+    db,
+    {
+      input: {
+        authorId: "string",
+        items: {
+          type: "rows",
+          max: 500,
+          fields: {
+            id: "int",
+            title: "string",
+            tag: { type: "string", default: "general" },
+          },
+        },
+        extra: {
+          type: "rows",
+          optional: true,
+          fields: {
+            id: "int",
+            title: "string",
+          },
+        },
+      },
+      server: {
+        audit: {
+          type: "rows",
+          fields: { id: "int", title: "string" },
+        },
+      },
+    },
+    ({ db, input, server, when, each }) => {
+      const inserted = db.post.createMany({
+        data: each(input.items, (row) => {
+          const tagRequired: Equal<typeof row.tag, string> = true;
+          return {
+            id: row.id,
+            title: tagRequired ? row.title : row.tag,
+            authorId: input.authorId,
+          };
+        }),
+        select: { id: true, title: true },
+      });
+      const maybeExtra = when(input.extra, (rows) =>
+        db.post.createMany({
+          data: each(rows, (row) => ({
+            id: row.id,
+            title: row.title,
+            authorId: input.authorId,
+          })),
+        })
+      );
+      const audited = db.post.createMany({
+        data: each(server.audit, (row) => ({
+          id: row.id,
+          title: row.title,
+          authorId: input.authorId,
+        })),
+      });
+      return { inserted, maybeExtra, audited };
+    }
+  );
+  const bulkOut = await bulk(
+    {
+      authorId: "u1",
+      items: [
+        { id: 1, title: "a" },
+        { id: 2, title: "b", tag: "custom" },
+      ],
+    },
+    { audit: [{ id: 3, title: "c" }] }
+  );
+  const bulkExact: Equal<
+    typeof bulkOut,
+    {
+      inserted: { id: number; title: string }[];
+      maybeExtra: { count: number } | undefined;
+      audited: { count: number };
+    }
+  > = true;
+
+  return [recExact, tupExact, brExact, bulkExact];
+}
+
+export function expressivenessRefusals() {
+  // Composite refusals
+  // @ts-expect-error empty object answer
+  define(db, () => ({}));
+  // @ts-expect-error empty tuple answer
+  define(db, () => []);
+  // @ts-expect-error nested composite record
+  define(db, ({ db }) => ({ nested: { c: db.user.count() } }));
+  // @ts-expect-error non-operation leaf inside composite
+  define(db, ({ db }) => ({ c: db.user.count(), bad: 42 }));
+
+  // `when` & `match` refusals
+  define(
+    db,
+    {
+      input: {
+        req: "string",
+        role: { type: "enum", values: ["admin", "editor"] },
+        optRole: { type: "enum", values: ["admin", "editor"], optional: true },
+      },
+    },
+    ({ db, input, when, match }) => {
+      // @ts-expect-error required non-boolean input in `when`
+      when(input.req, () => db.user.count());
+      // @ts-expect-error missing enum arm in `match`
+      match(input.role, { admin: () => db.user.count() });
+      match(input.role, {
+        admin: () => db.user.count(),
+        editor: () => db.user.count(),
+        // @ts-expect-error unknown enum arm in `match`
+        ghost: () => db.user.count(),
+      });
+      // @ts-expect-error optional enum must be narrowed with `when` before `match`
+      match(input.optRole, {
+        admin: () => db.user.count(),
+        editor: () => db.user.count(),
+      });
+      // @ts-expect-error plain string is not a closed domain for `match`
+      match(input.req, { a: () => db.user.count() });
+      return db.user.count();
+    }
+  );
+
+  // `rows` & `each()` refusals
+  define(
+    db,
+    {
+      input: {
+        title: "string",
+        rows: { type: "rows", fields: { id: "int", title: "string" } },
+        optRows: {
+          type: "rows",
+          optional: true,
+          fields: { id: "int", title: "string" },
+        },
+      },
+    },
+    ({ db, input, each }) => {
+      // @ts-expect-error cannot pass raw `RowInput` directly to `createMany.data` without `each`
+      db.post.createMany({ data: input.rows });
+      // @ts-expect-error optional `rows` must be narrowed with `when` before `each`
+      each(input.optRows, (r) => ({ id: r.id, title: r.title, authorId: "u" }));
+      // @ts-expect-error non-rows input cannot be passed to `each`
+      each(input.title, () => ({ id: 1, title: "a", authorId: "u" }));
+      return db.user.count();
+    }
+  );
+  define(
+    db,
+    {
+      input: {
+        badOpt: {
+          type: "rows",
+          // @ts-expect-error optional row field is forbidden inside `rows.fields`
+          fields: { title: "string?" },
+        },
+      },
+    },
+    () => db.user.count()
+  );
+  define(
+    db,
+    {
+      input: {
+        badOrder: {
+          type: "rows",
+          // @ts-expect-error `"order"` is forbidden inside `rows.fields`
+          fields: { by: "order" },
+        },
+      },
+    },
+    () => db.user.count()
+  );
+  define(
+    db,
+    {
+      input: {
+        nestedRows: {
+          type: "rows",
+          fields: {
+            // @ts-expect-error nested `rows` is forbidden inside `rows.fields`
+            inner: { type: "rows", fields: { id: "int" } },
+          },
+        },
+      },
+    },
+    () => db.user.count()
+  );
+}
