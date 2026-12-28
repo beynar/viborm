@@ -16,6 +16,7 @@ export const TEST_LAYERS = [
   "migrations",
   "permissions",
   "better-auth",
+  "program",
 ] as const;
 
 export type TestLayer = (typeof TEST_LAYERS)[number];

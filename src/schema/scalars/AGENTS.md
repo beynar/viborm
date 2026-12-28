@@ -194,7 +194,8 @@ an explicit caller default wins. There is no second registry: a
 the type union, and the reader's token table and nothing else.
 
 `string/autogenerate.ts` owns what a GENERATOR adds — the clock it reads, the
-ULID sequence the process shares, the CUID2 port, and prefix application.
+one ULID sequence the process shares (built by the format's own
+`createUlidGenerator`), the CUID2 port, and prefix application.
 `@validation/primitives/id-formats` owns what a FORMAT is: widths, alphabets,
 byte layouts, the reversible text/bytes conversions, and the one
 `crypto.getRandomValues` acquisition. Do not re-derive a width or an alphabet

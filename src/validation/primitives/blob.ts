@@ -5,7 +5,8 @@ import type {
   VibSchema,
 } from "../types";
 import { isUint8Array } from "../value-guards";
-import { buildSchema, frozenFail, ok } from "./helpers";
+import { buildSchema } from "./helpers";
+import { frozenFail, ok } from "./result";
 
 // =============================================================================
 // Blob Schema (Uint8Array, including Node Buffer subclasses)

@@ -22,14 +22,10 @@ import type { GroupByMember } from "@validation/model/args/time-step";
 import type { NormalizedRecurrence } from "@validation/relations/recurrence";
 import type { VibSchema } from "@validation/types";
 import { isRecord } from "@validation/value-guards";
+import type { DecodeProfile, Leaf, Shape } from "./decoder";
 import { InsertValue, Stored } from "./insert-value";
 import { parseValidated } from "./parse-boundary";
-import type {
-  Leaf,
-  PreparedProjection,
-  PreparedProjectionField,
-  Shape,
-} from "./query";
+import type { PreparedProjection, PreparedProjectionField } from "./query";
 import {
   buildMembershipView,
   buildPhysicalFieldView,
@@ -139,11 +135,11 @@ export function entries(value: unknown): Input[] {
 export function memo<K, V>(
   views: { get(key: K): V | undefined; set(key: K, value: V): unknown },
   key: K,
-  create: () => V
+  create: (key: K) => V
 ): V {
   let view = views.get(key);
   if (view === undefined) {
-    view = create();
+    view = create(key);
     views.set(key, view);
   }
   return view;
@@ -167,6 +163,8 @@ export function memo<K, V>(
  * runtime import of this file and this file keeps none of it.
  */
 export type QueryViews = {
+  /** How the dialect spells what it returns, as the decoder reads it. */
+  readonly profile: DecodeProfile;
   readonly leaves: WeakMap<AnyModel, Map<string, Leaf>>;
   readonly defaultProjections: WeakMap<AnyModel, PreparedProjection>;
   /**
@@ -190,7 +188,16 @@ export type DefaultRelation = {
   readonly shape: Shape;
 };
 
-const createQueryViews = (): QueryViews => ({
+const createQueryViews = ({
+  capabilities,
+  result,
+}: EngineFacts): QueryViews => ({
+  profile: {
+    arrayDocs: capabilities.carriesDocumentsAsArrays,
+    dec: result.decimalRepresentation,
+    decList: result.decimalListRepresentation,
+    arrayText: result.enumListRepresentation === "arrayText",
+  },
   leaves: new WeakMap(),
   defaultProjections: new WeakMap(),
   defaultRelations: new WeakMap(),
@@ -449,9 +456,7 @@ export class EngineSchema {
     });
   }
   clearability(resolved: ResolvedSlot): ClearableMembership {
-    return memo(this.#clearabilityViews, resolved, () =>
-      clearableMembership(resolved)
-    );
+    return memo(this.#clearabilityViews, resolved, clearableMembership);
   }
   physicalField(model: AnyModel, field: string): PhysicalField {
     return memo(

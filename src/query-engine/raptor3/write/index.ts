@@ -28,7 +28,7 @@ import {
   unproven,
   unsaid,
 } from "./send";
-import { Lost, SEVERAL, Store } from "./store";
+import { Lost, Store, UNHEARD } from "./store";
 import { Verbs } from "./verbs";
 
 /** The verbs of one call, run on a store: made once, however many times the call runs them. */
@@ -263,7 +263,7 @@ export async function prepareCall(
       },
     };
   } catch (error) {
-    if (error !== SEVERAL) throw error;
+    if (error !== UNHEARD) throw error;
     return undefined;
   }
 }

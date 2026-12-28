@@ -17,6 +17,7 @@ import type {
   PgVectorOptions,
 } from "@adapters/database-adapter";
 import type { PostgresFulltextEngine } from "@adapters/databases/postgres/fulltext/types";
+import { pgTextTemporals } from "@adapters/shared/wire-text";
 import {
   createClientFromDriverConfig,
   type DriverConfig,
@@ -89,29 +90,10 @@ import { installPostgresAdapter } from "../shared/postgres-adapter";
 import { boundByServer, learnRelationLimit } from "../shared/relation-bound";
 import type { QueryResult } from "../types";
 
-// DATE (1082) and TIMESTAMP WITHOUT TIME ZONE (1114): pg's default parsers
-// build process-local Dates, shifting the stored value by the process
-// timezone. Return the raw strings instead — the shared result parser builds
-// UTC Dates from them, matching every other driver.
-const DATE_OID = 1082;
-const TIMESTAMP_OID = 1114;
-const identityParser = (value: string) => value;
-const utcSafeTypes: PoolConfig["types"] = {
-  getTypeParser: (oid: number, format?: string) => {
-    if (
-      format !== "binary" &&
-      (oid === DATE_OID ||
-        oid === TIMESTAMP_OID ||
-        oid === 1184 ||
-        oid === 1115 ||
-        oid === 1182 ||
-        oid === 1185)
-    ) {
-      return identityParser;
-    }
-    return pgTypes.getTypeParser(oid as never, format as never);
-  },
-};
+// pg's default parsers build process-local Dates, shifting the stored value by
+// the process timezone. The shared result parser builds UTC Dates from the raw
+// strings instead, matching every other driver.
+const utcSafeTypes = pgTextTemporals(pgTypes);
 
 interface BackgroundPoolFailure {
   readonly e: Error;

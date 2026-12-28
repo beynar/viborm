@@ -115,6 +115,13 @@ decoder and schema introspection.
 
 The other half holds too: the query engine states no SQL word. `tests/contracts/adapters/engine-sql-words.core.test.ts` reads every template, raw string and `sql.join` separator of `src/query-engine` from the AST and refuses a keyword. Punctuation and operands such as `*`, `1` or `1 = 1` are not words and stay out of its scope; see `docs/architecture/query-backend-frontier.md`.
 
+The parameter itself, apart from its SQL, is `src/adapters/shared/wire-encode.ts`:
+the rules an adapter spells in several places, and the encoder of an executor
+that carries no adapter. It imports codecs only. What a provider's client is
+asked to leave as text (PostgreSQL temporals, MySQL's exact numbers) is
+`src/adapters/shared/wire-text.ts`, read by the drivers and by the program
+runner's `send` helpers.
+
 ### Rule 4: Test Across All Databases
 A change that works in PostgreSQL might break MySQL or SQLite. Always run the full test suite.
 
@@ -192,9 +199,13 @@ reason `decimalCast` was: a relation key whose value does not exist at build
 time cannot go through `literals.id`. The engine that replaced the one that
 needed it has no such value — a located key is a raw column sub-select, already
 physical — so `idCast` has NO engine caller since the Raptor 3 port
-(`query-engine/raptor3/shared/identifier.ts`). It remains a declared member,
-pinned by `tests/contracts/adapters/identifier-storage.core.test.ts`, until its
-owner retires or re-adopts it.
+(`query-engine/raptor3/shared/identifier.ts`). Its callers are programs:
+`shared/program-batch.ts`, whose references keep an identifier as text between
+two statements, and `src/program/write.ts`, which keeps a key a read answered
+with; `tests/contracts/adapters/identifier-storage.core.test.ts` pins it. MySQL
+opens a temporary table once a statement, so its references are session
+variables (`mysqlRefStore`, `mysqlRefRead`), each in its value's own type and
+collation.
 
 The engine's half: `result.idRepresentation` is read once per column into the
 projection leaf; `literals.id` is the one binding (`Queries.scalarValue`); and

@@ -153,6 +153,13 @@ const definitions = [
     projects: ["layer-better-auth"],
   },
   {
+    id: "program",
+    label: "program",
+    target: 100,
+    root: "src/program/",
+    projects: ["layer-program"],
+  },
+  {
     id: "cli",
     label: "CLI",
     target: 100,

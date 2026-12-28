@@ -5,7 +5,8 @@ import type {
   VibSchema,
 } from "../types";
 import { isNumber } from "../value-guards";
-import { buildSchema, fail, frozenFail, ok } from "./helpers";
+import { buildSchema, fail } from "./helpers";
+import { frozenFail, ok } from "./result";
 
 // =============================================================================
 // Vector Schema (array of numbers for embeddings/ML)

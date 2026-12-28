@@ -1,5 +1,6 @@
 import type { InferInput, InferOutput, VibSchema } from "../types";
-import { createSchema, ok, transformFail, validateSchema } from "./helpers";
+import { createSchema, transformFail, validateSchema } from "./helpers";
+import { ok } from "./result";
 
 // =============================================================================
 // Pipe Schema

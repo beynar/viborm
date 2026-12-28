@@ -13,11 +13,11 @@ import { withoutFilterDepthBound } from "./filter-depth";
 import {
   createSchema,
   fail,
-  ok,
   patchValidate,
   validateSchema,
   withWrapped,
 } from "./helpers";
+import { ok } from "./result";
 
 /**
  * What a filter word stands for: `nodes`, kept as they are, and the filter
@@ -64,15 +64,26 @@ export function valueNodeOf(value: unknown): object | undefined {
   if (typeof value === "object" && value !== null && values.has(value))
     return value;
   const node = admitting?.value(value);
-  if (node !== undefined) values.add(node);
+  if (node) values.add(node);
   return node;
 }
 
-/** A value position that also keeps a value node. */
-export function valueNodeOr<S extends VibSchema<any, any>>(wrapped: S): S {
+/** Has every value position keep `node`: a compiled program's own marker, never a caller's. */
+export function keepValueNode(node: object): void {
+  values.add(node);
+}
+
+/**
+ * A value position that also keeps a value node; `planned` keeps the ones a
+ * compiled program places, and refuses what a domain predicate marks.
+ */
+export function valueNodeOr<S extends VibSchema<any, any>>(
+  wrapped: S,
+  planned?: boolean
+): S {
   const schema = createSchema<unknown, unknown>("value_node_or", (value) => {
-    const node = valueNodeOf(value);
-    return node === undefined ? validateSchema(wrapped, value) : ok(node);
+    const node = planned && admitting ? undefined : valueNodeOf(value);
+    return node ? ok(node) : validateSchema(wrapped, value);
   });
   return withWrapped(schema, wrapped) as unknown as S;
 }

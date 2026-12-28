@@ -452,5 +452,5 @@ export function createCommandEngine(config: EngineConfig) {
       alias
     );
   };
-  return { driver, prepare, rowsOf };
+  return { driver, prepare, rowsOf, queries };
 }

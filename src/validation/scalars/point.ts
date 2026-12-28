@@ -1,10 +1,11 @@
 import type { ScalarState } from "@schema/scalars/common";
 import { lazyScalarSchemas } from "../lazy";
 import { geoAreaSchema } from "../primitives/geo-area-codec";
-import { createSchema, fail, ok } from "../primitives/helpers";
+import { createSchema, fail } from "../primitives/helpers";
 import { validateNumber } from "../primitives/number";
 import { object } from "../primitives/object";
 import { point } from "../primitives/point";
+import { ok } from "../primitives/result";
 import type { V } from "../primitives/v";
 import { buildSetUpdate, type SetUpdateSchema } from "./family";
 import {

@@ -205,7 +205,8 @@ that can answer and it returns `undefined` for anything the constructor never
 built — the two grammar-skipping decode seams `fromCanonical` and
 `fromCoefficient`, and the text-level arithmetic the codec needs:
 `domainRefusal` (the one owner of both descriptor sentences, read from the text
-without allocating) and `toCoefficient`. `DECIMAL_INPUT_REFUSAL`,
+without allocating), `fitsDomain` (the same answer without its sentence, for the
+decoders) and `toCoefficient`. `DECIMAL_INPUT_REFUSAL`,
 the field boundary's sentence, goes to `primitives/decimal.ts` for the same
 reason; the constructor's sentence adds the `bigint` member and shares the
 rest. `src/index.ts` re-exports only the class.
@@ -274,10 +275,10 @@ The query engine trusts that decision and must not add a second precedence guard
 `GeoBounds`, `GeoPolygon`, and `GeoArea` value vocabulary and of the coordinate
 domain constants the codecs, the JSON Schema projection, and the SQLite CHECK
 read. The point and area codecs import and re-export those same types; do not
-redeclare their record shapes at a consumer boundary. `geo-point-codec.ts`
-alone owns point interpretation (an ordinary `object()` record over the one
-coordinate schema), canonical meridians/zero, provider decode, and cache
-materialization. `geo-area-codec.ts` alone
+redeclare their record shapes at a consumer boundary. `geo-point-core.ts`
+alone owns point interpretation, canonical meridians and zero, and states what
+is wrong without raising it; `geo-point-codec.ts` turns that into the schema
+language's issues, the row decoder into a refused result. `geo-area-codec.ts` alone
 owns bounds, polygon shape (ordinary records; rings of at least three
 vertices, holes included), conservative distance-cap bounds, and polygon
 ADMISSION geometry: edges are great-circle arcs on the sphere, and a polygon
@@ -443,8 +444,8 @@ Do not rebuild operation schemas inside scalar definitions, relation definitions
 
 ### Rule 6: One Owner for Shared Representation Guards
 `value-guards.ts` owns shared identity predicates: `isRecord`, `isString`,
-`isFunction`, `isNumber`, `isBoolean`, `isBigInt`, `isDate`, and
-`isUint8Array`. Both are realm-independent: `isDate` proves `[[DateValue]]` for
+`isFunction`, `isNumber`, `isBoolean`, `isBigInt`, `isPlainRecord`, `isDate`,
+and `isUint8Array`. The last two are realm-independent: `isDate` proves `[[DateValue]]` for
 every object through `Date.prototype.getTime`; `isUint8Array` uses its local
 `%TypedArray%` tag accessor as the sole slot proof. Foreign-realm natives
 therefore pass, while prototype impostors, proxies, and `Symbol.toStringTag`
@@ -480,6 +481,17 @@ what lets the validation schemas admit with the same code the write path encodes
 with. Choosing the representation belongs one layer up, to
 `@schema/scalars/string/id-domain`'s `idStorageOf`; do not teach this module a
 column type.
+
+`primitives/id-formats-core.ts` owns the formats themselves: bytes, texts,
+alphabets, lengths, entropy, the ULID sequence. It imports nothing and judges
+nothing it assembles; `id-formats.ts` refuses, with the schema builder's
+`ValidationError`, a length, an instant or a runtime a format has no value for.
+
+`primitives/iso-core.ts` and `primitives/json-core.ts` own which ISO texts and
+JSON documents are admitted, and their canonical form; `iso.ts` and `json.ts`
+build the schemas on them. Both leaves, and `result.ts` under them, import no
+error class and no schema, so `viborm/program/run` admits an input by the same
+rule.
 
 Admission is chained in ONE place, `buildValidator`, from the internal
 `ScalarOptions.idDomain` (a sibling of `disallowZero`), and the domain is both

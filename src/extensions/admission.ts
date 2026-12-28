@@ -24,7 +24,6 @@ import {
   createSchema,
   fail,
   issuesUnder,
-  ok,
   validateArray,
   validateSchema,
 } from "@validation/primitives/helpers";
@@ -36,6 +35,7 @@ import {
   type FilterWord,
   valueNodeOf,
 } from "@validation/primitives/parameter";
+import { ok } from "@validation/primitives/result";
 import { union } from "@validation/primitives/union";
 import { getScalarSchemas } from "@validation/scalars";
 import type {

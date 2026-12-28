@@ -717,6 +717,8 @@ Client uses types:     orm.user.findMany({ where: { name: ... }})  // Fully type
 | Add tracing span/attribute | [instrumentation/](src/instrumentation/AGENTS.md) | Update `spans.ts`, `presentation.ts`; core only publishes neutral facts |
 | Add logging level | [instrumentation/](src/instrumentation/AGENTS.md) | Update `types.ts`, `logger.ts` |
 | Change list ordering | `src/ordering/` (`keys.ts` decimal keys, `append.ts` per-dialect appends, `index.ts` config, `move`, `rekey`); the default order in `src/extensions/order.ts` (a `defaults` part's `orderBy`), applied by `Queries.#ordered`; `InsertValue` seam in `raptor3/shared/insert-value.ts` | Keys stay digits only (collation-proof); appends go through `InsertValue`, never a read in `Commands`; `tests/contracts/public-client/ordering*.ts`, `extension-order.core.test.ts`, provider `*-ordering.test.ts` |
+| Change how a compiled plan runs | `src/program/` (`types.ts` the JSON plan, `run.ts` the runner of one plan and, by the same `encode`, of a group (`runMany`), `send.ts` the client helpers; entry `viborm/program/run`) | Imports codec leaves only, never the engine, a schema, an adapter, a driver or `@errors`, and stays under 15 kB gzip, its five `send` helpers included (`pnpm size`; its modules, `tests/unit/program/run-boundaries.core.test.ts`); a plan's keys are a wire format, protected from the build's mangling (`tests/package/program-run-smoke.mjs`) |
+| Change what a program compiles | `src/program/` (`define.ts` the call, its `{ input, server }` parameters and its refusals, `input.ts` how one of them is declared, as text or as an object, its `default` included (judged by the runner's own `admitSlot`, and kept in the plan's slot), `token.ts` an input's place judged by the operation's own schemas, `queries.ts` the read compiler over tokens, `samples.ts` how a column's value travels, `statement.ts` binds, choices and fragments, `compile.ts` the plan, `compact.ts` the short forms its slots, domains, shapes and scopes take on the wire, which `run.ts` writes out once a plan; `step.ts` what a step passes on, `payload.ts` a write's rows admitted and what each call generates, `write.ts` the engine's writes as statements, `script.ts` their order, guards and references; `extension.ts` which extensions a plan holds and what their rules read of the server; `fingerprint.ts` the hashes a stored plan is compared by, `check.ts` that comparison; entry `viborm/program`) | No rule of a value, an operator or a dialect is stated again: the library's lowering runs on sample values and its answer is read. The engine knows no program: its seams are `protected` members of `SqlQueries` and `Writer`, `Store.pr`, which answers at once where nothing is read or computed, and schemas that keep a value node. What a plan cannot hold is refused when it is defined, never at a call. A read is proven by the shared corpus (`tests/fixtures/program-read/`), answered alike by the client, the program and its JSON plan in a process without VibORM (`tests/providers/*/*-program-read.test.ts`, after `pnpm package:build`); a write by `tests/fixtures/program-write/`, whose cases also leave the same rows (`*-program-write.test.ts`). A step names values of an earlier one by references kept in the database (`src/adapters/shared/program-batch.ts`), never by a second round trip. A client's extensions are held only where all they do is in the statement (`permissions`, `softDelete`, `defaultOmit`, `defaults`): a handler says so with `static`, and any other is refused by `define`; a static one that reads an input or a bound value, or sets an argument, is refused too. A step that reads a row holds it only where a step writes its table. What `$as` binds, and what is declared under `server`, come in the server's argument, never among the inputs: the two are separate sets of names (`tests/fixtures/program-extensions/`, `*-program-extensions.test.ts`) |
 | Change VibORM Studio | `packages/studio/` (`@viborm/studio`: `src/` server, API, config discovery and watching; `ui/` Svelte app) | Reads and writes only through the loaded client; bundles VibORM internals from `src/`, so its version follows `viborm`'s; no `viborm` source imports it (`packages/studio/test/studio-boundary.core.test.ts`) |
 
 Studio's project store keeps `views`, `queries`, and `layout` independently in
@@ -960,7 +962,7 @@ pnpm test:all --ci-local # CI partition: extended-local and local providers; sib
 pnpm test:coverage       # Sequential subsystem shards, merged global report, and working-tree metadata
 # CI splits the same work: run-coverage.mjs shard <id,...> per runner, then run-coverage.mjs merge
 
-# Nine subsystems hold 100% statements, branches, functions and lines.
+# Ten subsystems hold 100% statements, branches, functions and lines.
 pnpm test:coverage:public # Public root surface; 100% in all four metrics
 pnpm test:coverage:schema # Whole schema subsystem; 100% in all four metrics
 pnpm test:coverage:validation # Validation subsystem; 100% in all four metrics
@@ -970,6 +972,7 @@ pnpm test:coverage:extensions # Extension subsystem; 100% in all four metrics
 pnpm test:coverage:adapters # Adapter subsystem; 100% in all four metrics
 pnpm test:coverage:cli   # CLI subsystem; 100% in all four metrics
 pnpm test:coverage:better-auth # Better Auth adapter (`viborm/better-auth`); 100% in all four metrics
+pnpm test:coverage:program # Programs and their runner (`viborm/program`, `viborm/program/run`); 100% in all four metrics
 
 # The other six are APPROVED EXCEPTIONS below 100 and do NOT share one number.
 # The floors below are statements / branches / functions / lines exactly as
@@ -1018,6 +1021,7 @@ pnpm test:layer:instrumentation
 pnpm test:layer:migrations
 pnpm test:layer:permissions
 pnpm test:layer:better-auth
+pnpm test:layer:program
 
 # Operation-pipeline performance evidence
 pnpm bench:operation-pipeline

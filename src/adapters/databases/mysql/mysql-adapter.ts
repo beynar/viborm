@@ -5,7 +5,6 @@ import {
 } from "@schema/scalars/native-types-core";
 import { idStorageOf } from "@schema/scalars/string/id-domain";
 import { type Sql, sql } from "@sql";
-import { encodeMySqlDateTime } from "@validation/primitives/datetime-physical-codec";
 import {
   type DecimalDescriptor,
   decimalColumnType,
@@ -82,6 +81,7 @@ import {
   JSON_PATH_ARRAY_INDEX,
   stringifyJson,
 } from "../../shared/standard-sql";
+import { mysqlDateTime } from "../../shared/wire-encode";
 
 const quoteIdent = createIdentifierQuoter("`");
 const MYSQL_CONSTRAINTS = createNamedConstraintIdentities(() => "PRIMARY");
@@ -644,8 +644,7 @@ export class MySQLAdapter implements DatabaseAdapter {
       iso: string,
       _nativeType?: NativeTypeDeclaration,
       member?: boolean
-    ): Sql =>
-      sql`${member || iso.length === 10 ? iso : encodeMySqlDateTime(iso)}`,
+    ): Sql => sql`${mysqlDateTime(iso, member)}`,
 
     // The cast is load-bearing, not decoration. MySQL's comparison rules say
     // that when one side is a number and the other a string, BOTH are converted

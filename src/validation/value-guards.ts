@@ -57,11 +57,6 @@ export function isUint8Array(value: unknown): value is Uint8Array {
   );
 }
 
-const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
-  ArrayBuffer.prototype,
-  "byteLength"
-)!.get!;
-
 /**
  * Identifies an ArrayBuffer — including one from another realm — by its
  * `[[ArrayBufferData]]` internal slot.
@@ -78,31 +73,38 @@ export function isArrayBuffer(value: unknown): value is ArrayBuffer {
     ) {
       return false;
     }
-    arrayBufferByteLength.call(value);
+    Reflect.get(ArrayBuffer.prototype, "byteLength", value);
     return true;
   } catch {
     return false;
   }
 }
 
+/**
+ * An object of this realm whose prototype is `Object.prototype` or null. Any
+ * other prototype could smuggle inherited entries past own-key enumeration: a
+ * relation's map of variants, for one, is read as a declaration.
+ */
+export function isPlainRecord(
+  value: unknown
+): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
 /** Whether `value`'s prototype is null or any realm's `Object.prototype`. */
 export function isPlainPrototype(value: object): boolean {
-  let prototype: object | null;
   try {
-    prototype = Object.getPrototypeOf(value);
-  } catch {
-    return false;
-  }
-  if (prototype === null || prototype === Object.prototype) return true;
-  try {
+    const prototype: object | null = Object.getPrototypeOf(value);
+    if (prototype === null || prototype === Object.prototype) return true;
     if (Object.getPrototypeOf(prototype) !== null) return false;
     // Distinguish a foreign realm's Object.prototype from Object.create(Object.create(null)).
     if (Object.keys(prototype).length > 0) return false;
     const ctorDesc = Object.getOwnPropertyDescriptor(prototype, "constructor");
     return (
-      ctorDesc !== undefined &&
+      typeof ctorDesc?.value === "function" &&
       !ctorDesc.enumerable &&
-      typeof ctorDesc.value === "function" &&
       ctorDesc.value.prototype === prototype
     );
   } catch {
@@ -120,4 +122,20 @@ export function isFunction<FunctionType extends UnknownFunction>(
   value: unknown
 ): value is FunctionType {
   return typeof value === "function";
+}
+
+/** Assigns `key`, as an own member even where `Object.prototype` names it. */
+export function setOwn(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown
+): void {
+  if (key in Object.prototype)
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: true,
+      value,
+      writable: true,
+    });
+  else target[key] = value;
 }

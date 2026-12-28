@@ -5,6 +5,7 @@ import {
   nonNullable,
 } from "@validation/primitives/non-nullable";
 import { type ObjectSchema, object } from "@validation/primitives/object";
+import { valueNodeOr } from "@validation/primitives/parameter";
 import type { V } from "../../primitives/v";
 import type { VibSchema } from "../../types";
 import type { ScalarSchemas } from "../index";
@@ -32,7 +33,7 @@ type UniqueMember<S> = S extends {
   : never;
 
 const uniqueMember = (base: VibSchema<any, any>) =>
-  nonNullable(base, UNIQUE_NULL_REFUSAL);
+  valueNodeOr(nonNullable(base, UNIQUE_NULL_REFUSAL));
 
 export type UniqueFilterSchema<
   M extends AnyModel,

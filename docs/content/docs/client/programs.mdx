@@ -1,0 +1,554 @@
+---
+title: Programs
+description: Compile operations once into a JSON plan, run them as one atomic unit, and run them where there is no VibORM
+icon: file-code
+---
+
+A **program** is one or several operations compiled ahead of their calls. You
+describe them with your client, over inputs whose values come later. VibORM
+validates the operations and writes their SQL once, when the program is
+defined; a call only binds values and reads rows.
+
+That gives you two things:
+
+1. **Dependent writes in one unit**: a later operation can use what an earlier one wrote, even on D1 and Neon HTTP, which have no callback transaction.
+2. **A plan as JSON**: `viborm/program/run` runs it with a raw database client, without your schema or VibORM's client in the bundle.
+
+## Defining a program
+
+```ts
+import { define } from "viborm/program";
+
+const feed = define(
+  db,
+  {
+    input: {
+      authorId: "string",
+      search: "string?",
+      by: "order",
+      take: "int",
+    },
+  },
+  ({ db, input }) =>
+    db.post.findMany({
+      where: { authorId: input.authorId, title: { contains: input.search } },
+      orderBy: { createdAt: input.by },
+      take: input.take,
+    })
+);
+
+const posts = await feed({ authorId: "u1", by: "desc", take: 20 });
+```
+
+The inputs of a call and its answer are typed from the definition. `define`
+refuses an operation, an input or an extension a plan cannot hold, so no call
+fails on one. It sees the query you describe, not the JavaScript that builds it:
+[do not branch on an input](#do-not-branch-on-an-input).
+
+A program declares its parameters in two sections, and your function receives
+them by the same names:
+
+| Name | What it is |
+| --- | --- |
+| `input` | what the caller of the program passes |
+| `server` | what your server gives, apart from the caller. See [server-bound values](#extensions-and-server-bound-values) |
+| `db` | the client the program is defined on |
+| `step` | adds one operation to a program of several. See [dependent steps](#dependent-steps) |
+
+### Inputs
+
+An input is declared by the name of its type:
+
+| Type | Takes |
+| --- | --- |
+| `"string"`, `"int"`, `"number"`, `"boolean"`, `"bigint"` | the value |
+| `"decimal"` | a `Decimal` or its text |
+| `"dateTime"`, `"date"`, `"time"` | a `Date` or its text |
+| `"blob"`, `"json"` | bytes, a JSON value |
+| `"order"` | `"asc"` or `"desc"`, for an `orderBy` |
+
+An input is required unless you say otherwise. Marks around the name change
+that, always in the order `type[] | null?`:
+
+| Mark | Example | Meaning |
+| --- | --- | --- |
+| `?` | `"string?"` | may be left out. The condition it stands in then says nothing, as `undefined` does in a normal call |
+| `\| null` | `"string \| null"` | may be `null` |
+| `[]` | `"string[]"` | a list, for `in`, `hasSome` and the like |
+
+`"order"` takes only `?`. A name or a mark that does not exist is a type error,
+and `define` refuses it as well.
+
+An input can also be an object, with one key for each mark. An enum is always
+one, since it lists its values. Use the object in code that generates programs
+too:
+
+```ts
+const byStatus = define(
+  db,
+  {
+    input: {
+      authorId: { type: "string" },
+      statuses: { type: "enum", values: ["draft", "live"], list: true, optional: true },
+    },
+  },
+  ({ db, input }) =>
+    db.post.findMany({
+      where: { authorId: input.authorId, status: { in: input.statuses } },
+    })
+);
+```
+
+The keys are `type`, `optional`, `nullable`, `list` and `default`, and `values`
+for an enum. `"order"` takes `type`, `optional` and `default`. Any other key is
+refused. Both forms are plain data, so the parameters of a program can come from
+a file or a database. Write `as const` after parameters you keep in a variable,
+to keep their types.
+
+A program that takes nothing leaves its parameters out:
+
+```ts
+const countPosts = define(db, ({ db }) => db.post.count());
+
+const total = await countPosts();
+```
+
+An optional or nullable input, a list that may be empty and an `"order"` each
+change the SQL. The plan holds one fragment for each form of an independent
+filter, side by side, so its size grows with the number of such inputs and not
+with their combinations. `"order"` inputs of one `orderBy` and a `take` that
+varies do depend on each other: the plan holds each combination of theirs, 64
+at most, and `define` refuses more.
+
+### Default values
+
+`default` is the value an input has when a call leaves it out:
+
+```ts
+const listPosts = define(
+  db,
+  {
+    input: {
+      tenant: { type: "string", default: "public" },
+      take: { type: "int", default: 20 },
+      by: { type: "order", default: "desc" },
+    },
+    server: {
+      statuses: {
+        type: "enum",
+        values: ["draft", "live"],
+        list: true,
+        default: ["live"],
+      },
+    },
+  },
+  ({ db, input, server }) =>
+    db.post.findMany({
+      where: { tenant: input.tenant, status: { in: server.statuses } },
+      orderBy: { createdAt: input.by },
+      take: input.take,
+    })
+);
+
+await listPosts(); // tenant "public", 20 posts, the latest first
+await listPosts({ tenant: "acme" });
+await listPosts({ tenant: "acme", by: "asc" }, { statuses: ["draft"] });
+```
+
+The value is of the input's type: a list for a `list`, and `null` only for a
+`nullable` one. `define` checks it as a call's value is checked, and refuses one
+no call could pass. It is kept in the plan, so it holds wherever the plan runs.
+
+A default is not an optional input. An optional input that is left out removes
+its condition; one with a default always has a value, so its condition is always
+there. Passing `undefined` is leaving it out, and `null` is a value. An input
+takes `optional` or `default`, never both.
+
+### Do not branch on an input
+
+:::warning
+Your function runs **once**, when the program is defined. `input.x` and
+`server.x` are placeholders there, not values: always objects, always truthy,
+never `null` nor `undefined`. JavaScript decides on the placeholder, before
+VibORM sees the query, so `define` cannot refuse it.
+:::
+
+With `tenant: "string?"`, this looks like a fallback and is none:
+
+```ts
+const leaking = define(
+  db,
+  { input: { tenant: "string?" } },
+  ({ db, input }) =>
+    // Wrong: `"public"` is never used.
+    db.post.findMany({ where: { tenant: input.tenant ?? "public" } })
+);
+
+await leaking(); // no filter on `tenant`: the posts of every tenant
+```
+
+The same holds for every decision made in JavaScript: `if (input.tenant)`
+always takes its first branch, and so does `? :`. `||` never reaches its right
+side.
+
+**Do not use `if`, `??`, `||`, `&&` or `? :` on `input` or `server`.** Instead:
+
+- for a fallback, declare it: `{ type: "string", default: "public" }`;
+- for a filter that may be absent, declare `"string?"` and pass the input directly to its operator: `title: { contains: input.search }`;
+- for two different queries, define two programs and choose between them where you call them.
+
+## Dependent steps
+
+Your function also receives `step`. Each operation passed to it runs in order,
+and its row can be used by the ones after:
+
+```ts
+const transfer = define(
+  db,
+  { input: { from: "string", to: "string", amount: "int" } },
+  ({ db, input, step }) => {
+    const debit = step(
+      db.account.update({
+        where: { id: input.from, balance: { gte: input.amount } },
+        data: { balance: { decrement: input.amount } },
+      })
+    );
+    step(
+      db.account.update({
+        where: { id: input.to },
+        data: { balance: { increment: input.amount } },
+      })
+    );
+    return step(
+      db.ledger.create({
+        data: {
+          fromId: input.from,
+          toId: input.to,
+          amount: input.amount,
+          ownerId: debit.ownerId,
+        },
+      })
+    );
+  }
+);
+
+const entry = await transfer({ from: "a", to: "b", amount: 50 });
+```
+
+`debit.ownerId` is not a value yet: it names a field of a row the database
+will hold. You can pass it to a later step, and nothing in JavaScript can
+compute with it. The program answers with the step you return, or with nothing.
+
+All the steps apply, or none does:
+
+| Client | Sent as |
+| --- | --- |
+| D1, Neon HTTP | one atomic batch: one round trip, whatever the number of steps |
+| `pg`, `mysql2`, SQLite and the other drivers with transactions | one transaction |
+
+A step that needs a row stops the program when the row is not there. The error
+is the one the operation throws on its own, and names it:
+
+```ts
+import { NotFoundError } from "viborm";
+
+try {
+  await transfer({ from: "a", to: "b", amount: 1_000_000 });
+} catch (error) {
+  if (error instanceof NotFoundError) {
+    // `account`, `update`: the balance was too low, and nothing was written.
+  }
+}
+```
+
+A read between two writes must be `findUniqueOrThrow` or `findFirstOrThrow`.
+The last operation, the one you return, can be any read.
+
+## Running a plan without VibORM
+
+`plan` is the compiled plan, as data that crosses JSON unchanged:
+
+```ts
+const stored = JSON.stringify(transfer.plan);
+```
+
+`viborm/program/run` runs it with the database client you already have. It
+loads no schema, driver or query engine (about 15 kB gzipped):
+
+```ts no-check
+import { d1Send, run } from "viborm/program/run";
+
+const plan = JSON.parse(stored);
+const entry = await run(d1Send(env.DB), plan, { from: "a", to: "b", amount: 50 });
+```
+
+| Function | Client |
+| --- | --- |
+| `d1Send(env.DB)` | a D1 binding, or a session of one |
+| `pgSend(pool)` | a `pg` pool or connected client, or a PGlite database |
+| `neonHttpSend(sql, types)` | `neon(url)` and `types`, both of `@neondatabase/serverless` |
+| `sqliteSend(database)` | a `better-sqlite3` database |
+| `mysqlSend(pool)` | a `mysql2/promise` pool or connection |
+
+`pgSend` and `mysqlSend` over a single connection cannot run two programs at
+the same time: their statements would share one transaction. Give them a pool
+when calls are concurrent. It lends each program a connection of its own.
+
+There, a refusal is a `ProgramError`. Its `code` is `NOT_FOUND`, `FORBIDDEN`,
+`ASSERTION_FAILED` or `INVALID_INPUT` among others, and its `model` and
+`operation` say which step refused. An error the database raises itself is
+passed on as it came.
+
+`INVALID_RESULT` says a returned row could not be read. Rows are read after the
+transaction or batch has committed, so the program's writes are **not** rolled
+back: do not call it again as if nothing was written.
+
+### Several reads in one round trip
+
+`runMany` runs independent plans as one batch of the same client: one round
+trip on D1 and Neon HTTP. Each entry is a plan with what `run` takes after it,
+and the answers come back in the same order:
+
+```ts no-check
+import { d1Send, runMany } from "viborm/program/run";
+
+const [posts, total, account] = await runMany(d1Send(env.DB), [
+  [feedPlan, { take: 20 }, { actor }],
+  [countPlan, {}, { actor }],
+  [accountPlan, { id: "a1" }],
+]);
+```
+
+- Each plan must be **one statement** without guards, and all of one dialect. Most reads and a simple write are; `runMany` refuses a program of [several steps](#dependent-steps) with `UNSUPPORTED_OPERATION`, and an [approximate vector search](/docs/schema/scalars/vector) whose index is tuned by a statement before it. Call `run` for those.
+- Every entry is checked before anything is sent. When one is refused, nothing runs.
+- A `ProgramError` says which plan it is about: `error.meta.plan` is its position, and its message starts with `Plan 1:`, for example. If one answer is refused, as a `NOT_FOUND`, the whole call rejects.
+- An error of the database fails the whole batch, and does not say which plan caused it. Call `run` for each plan if you need the answers of the others.
+
+`send` is a function you can wrap. For read batches, this one adds a query of
+yours in front of the batch and checks it in the same round trip (for writes,
+put the check as the first `step` of a program so a failed check rolls back the
+transaction before anything commits):
+
+```ts no-check
+const checked = async (batch) => {
+  const [proof, ...results] = await send([{ sql: PROOF, params: [revision] }, ...batch]);
+  if (proof.rows.length === 0) throw new Error("This revision is out of date.");
+  return results;
+};
+```
+
+**A plan contains SQL.** Whoever writes a plan decides what your database runs.
+Store plans on your server, and never accept one from a client. A client sends
+the name of a program and its inputs.
+
+## Extensions and server-bound values
+
+A program defined on an extended client keeps what its extensions add to the
+SQL. This is so for [`permissions()`](/docs/extensions/permissions),
+[`softDelete()`](/docs/extensions/soft-delete),
+[`defaultOmit()`](/docs/client/omit) and the default values and orders an
+extension declares.
+
+With `permissions()`, a program is defined on the governed client itself, not
+on `$as(actor)`. Each call then takes the actor as a second argument, and
+`scopes` where you restrict them:
+
+```ts
+const governed = db.$extends(
+  permissions({
+    actor: v.object({ userId: v.string() }),
+    models: {
+      post: {
+        read: { published: true },
+        update: { authorId: { actor: "userId" } },
+      },
+    },
+  })
+);
+
+const rename = define(
+  governed,
+  { input: { id: "string", title: "string" } },
+  ({ db, input }) =>
+    db.post.update({ where: { id: input.id }, data: { title: input.title } })
+);
+
+await rename({ id: "p1", title: "New" }, { actor: { userId: "u1" } });
+
+// Or fix the actor once, and pass only the inputs after that.
+const renameAsUser = rename.with({ actor: { userId: session.userId } });
+await renameAsUser({ id: "p1", title: "New" });
+```
+
+What `with` answers takes only the caller's inputs, so you can hand it to code
+that must not choose the actor. A program that takes nothing from its server has
+no `with`.
+
+`run` takes the same second object after the inputs:
+`run(send, plan, inputs, { actor })`.
+
+The actor is checked against its whole schema at each call, as `$as(actor)`
+checks it: an unknown key, a missing one or a value of another type is refused,
+even in a field no rule reads.
+
+Declare a value of your own that a caller must not choose under `server`. It
+goes in that second argument, and is refused among the inputs:
+
+```ts
+const mine = define(
+  db,
+  { input: { search: "string" }, server: { ownerId: "string" } },
+  ({ db, input, server }) =>
+    db.post.findMany({
+      where: { authorId: server.ownerId, title: { contains: input.search } },
+    })
+);
+
+await mine({ search: "orm" }, { ownerId: session.userId });
+```
+
+A value of the server is declared as an input is, `default` included, except
+`"order"`: a sort direction belongs under `input`. The two sections are separate, so `input.id`
+and `server.id` can both exist. A name under `server` cannot be one your
+client's extensions already use there, such as `actor`.
+
+An extension that runs your code around a call has nothing to put in a plan.
+`define` refuses a client that has one instead of leaving it out: `cache()`,
+`on()`, `guards()`, `slowQueries()`, `instrumentation()`, and an extension with
+computed `fields()`. Define the program on the client before you add them.
+
+An extension of your own is compiled when it is made of `rule()`, `defaults()`
+or a `call(…, { static: true })`, which reads only the model, the operation and
+closed arguments (not caller inputs or server-bound values), and does not mutate
+arguments. One that does is refused by `define`.
+
+## Checking stored plans
+
+A stored plan keeps the schema and the rules it was compiled with. Four members
+say what those were:
+
+| Member | What it is |
+| --- | --- |
+| `id` | a hash of everything the plan runs |
+| `schemaHash` | a hash of the models it touches |
+| `rulesHash` | a hash of what the client's extensions say of those models |
+| `tables` | `{ read, write }`: the tables its statements name, sorted |
+
+A change to a model the program does not touch leaves all of them as they were.
+A change to the actor's schema changes every program of the client, since each
+checks the whole actor.
+`tables` and `schemaHash` know the models of your schema: a table that only the
+text of a raw `sql` fragment names, in a subquery for example, is in neither.
+Rows a foreign key's `onDelete` changes are the database's own work, and their
+tables are not in `tables.write`.
+
+`checkPrograms` compiles a catalog of programs again and compares each with the
+plan you stored:
+
+```ts
+import { checkPrograms } from "viborm/program";
+
+const catalog = {
+  published: (on: typeof db) =>
+    define(on, { input: { authorId: "string" } }, ({ db, input }) =>
+      db.post.findMany({ where: { authorId: input.authorId, published: true } })
+    ),
+  count: (on: typeof db) => define(on, ({ db }) => db.post.count()),
+};
+
+const report = checkPrograms(db, catalog, previous);
+
+if (!report.compiles) throw new Error("A program no longer compiles.");
+for (const { name, plan } of [...report.added, ...report.changed]) {
+  await save(name, plan);
+}
+```
+
+| Status | Meaning |
+| --- | --- |
+| `new` | it has no plan in `previous` |
+| `unchanged` | the three hashes are the same |
+| `changed` | `reasons` lists the hashes that differ |
+| `broken` | it does not compile any more; `error` says why |
+
+The report sorts them for you:
+
+| Member | What it lists |
+| --- | --- |
+| `entries` | every program, in the order of the catalog |
+| `added` | the `new` ones |
+| `changed` | the `changed` ones |
+| `broken` | the `broken` ones |
+| `removed` | the names that are in `previous` and no longer in the catalog |
+
+`report.compiles` is `false` when a program is `broken`. It says nothing of what
+changed. Run the check in CI, or before you deploy a schema change. After you
+upgrade VibORM, expect programs to be `changed`: compile and store them again. A
+default or a rule written as a function is compared by its source text, so check
+against the same build of your code: a minified one reads as a change.
+
+### Storing only what runs
+
+`run` and `runMany` read none of these four members. Where storage is tight, in
+an edge KV for example, keep the whole plan for `checkPrograms` and give the
+runner the rest of it:
+
+```ts
+const { id, schemaHash, rulesHash, tables, ...body } = transfer.plan;
+await save("transfer", body);
+```
+
+### Refusing an old plan
+
+A plan compiled under an old policy still runs, with the old rules. To stop it
+the moment the policy changes, keep a version in the database and name the
+current one in the first step:
+
+```ts
+const POLICY_VERSION = 1;
+
+const guarded = define(
+  db,
+  { input: { from: "string", amount: "int" } },
+  ({ db, input, step }) => {
+    step(
+      db.policyVersion.findUniqueOrThrow({
+        where: { id: "current", version: POLICY_VERSION },
+      })
+    );
+    return step(
+      db.account.update({
+        where: { id: input.from },
+        data: { balance: { decrement: input.amount } },
+      })
+    );
+  }
+);
+```
+
+When you change the policy, set the row to version 2 and compile with 2. A plan
+that says 1 then fails with `NOT_FOUND` on `policyVersion.findUniqueOrThrow`
+and writes nothing. The check travels with the writes, so on D1 it costs no
+round trip.
+
+A step that only reads, like this one, takes no exclusive row lock when no step
+of the program writes its table: concurrent calls do not wait for each other on
+that row. Another transaction may then change or delete the row before the
+program ends (on PostgreSQL's `READ COMMITTED`, fields read from it for a later
+step could see the newer row or `NULL`). When a step does write that table, the
+row is locked until the end.
+
+## Limits
+
+- **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. Computing with one, as `input.take > 10` or `` `%${input.search}` `` does, throws. Branching on one with `if`, `??`, `||` or `? :` does **not** throw, and always goes the same way: use a `default`, an optional input or two programs. See [do not branch on an input](#do-not-branch-on-an-input).
+- **Pass every operation to `step`.** An operation you create and neither pass to `step` nor return would not run, so `define` refuses it.
+- **One list input for a list.** `in: [a, b]` over several inputs is refused: declare one list, `"string[]"`, and pass `in: ids`.
+- **Read-gated fields in steps.** A step cannot pass a field whose reading is gated by `permissions()` (`fields: { …: { read: … } }`) to a later step: `define` refuses it so a row's hidden value never leaks across steps.
+- **A plan is for one database.** Its SQL is written for the driver of the client that defined it. Compile again for another one.
+- **Generated values.** UUID, ULID, KSUID and nanoid keys, `now()` and `updatedAt()` are made at each call. CUID2 and a `.default(() => …)` of your own are refused where the program would need them: pass the value as an input.
+- **`upsert`** is refused where it must read the row before it writes: on MySQL, and on a model governed by `permissions()` or `softDelete()`.
+- **Tests of a server value.** A rule can test a date, decimal or bigint value for presence only. Beside a server value that may be missing, one rule makes at most 4 tests.
+- **Actor schemas** with a transform, a default, a refinement, a record, an ID domain or a rule over several keys (`requiresOneOf`, `nonEmpty`) are refused, whether a policy reads that field or not.
+- **MariaDB** has no `UUID_TO_BIN`, which a program uses to stop on MySQL. A program with a step that needs a row does not run there.
+- **`findFirstOrThrow` as a step on MySQL**, on a model with a compound key: each part of the key is read by its own statement. Under `READ COMMITTED`, an insert between two of them can mix the keys of two rows. Keep `REPEATABLE READ`, the default.
+- **No `define(tx, …)`.** A program is its own transaction, so it is defined on the root client and cannot join a `$transaction`.

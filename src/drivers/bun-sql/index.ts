@@ -19,7 +19,6 @@ import {
 import type { Schema } from "@client/types";
 import {
   Driver,
-  type DriverResultParser,
   type MigrationSessionAttestation,
   type QueryExecutionContext,
 } from "../driver";
@@ -105,15 +104,28 @@ function normalizeBunSQLParams(
   return normalized ?? params;
 }
 
-/** Bun decodes PostgreSQL `integer[]` as `Int32Array`, not `Array`. */
-const bunSQLResultParser: DriverResultParser = {
-  parseField: (value, scalarType, next) => {
-    if (scalarType === "int" && value instanceof Int32Array) {
-      return next(Array.from(value), scalarType);
+/**
+ * Bun decodes PostgreSQL `integer[]` as `Int32Array`, not `Array`. Verbatim raw
+ * execution keeps it. Bun owns the rows it made, so one that holds such a list
+ * is copied.
+ */
+function normalizeBunSQLRows<T>(rows: T[]): T[] {
+  let normalized: T[] | undefined;
+  for (const [index, row] of rows.entries()) {
+    const record = row as Record<string, unknown>;
+    let copy: Record<string, unknown> | undefined;
+    for (const key in record) {
+      const value = record[key];
+      if (!(value instanceof Int32Array)) continue;
+      copy ??= { ...record };
+      copy[key] = Array.from(value);
     }
-    return next(value, scalarType);
-  },
-};
+    if (copy === undefined) continue;
+    normalized ??= [...rows];
+    normalized[index] = copy as T;
+  }
+  return normalized ?? rows;
+}
 
 /**
  * Bun's `ReservedSQL` is an `SQL` bound to one connection, plus `release()` —
@@ -187,7 +199,6 @@ const BUN_SQL_CONFIG_KEYS: Record<keyof BunSQLDriverOptions, true> = {
 
 export class BunSQLDriver extends Driver<BunSQL, BunSQLTransaction> {
   declare readonly adapter: DatabaseAdapter;
-  readonly result: DriverResultParser = bunSQLResultParser;
   readonly maxBindParametersPerStatement: number | undefined = 65_535;
 
   private readonly driverOptions: BunSQLDriverOptions;
@@ -284,7 +295,7 @@ export class BunSQLDriver extends Driver<BunSQL, BunSQLTransaction> {
         throw error;
       });
     return {
-      rows: result,
+      rows: normalizeBunSQLRows(result),
       rowCount: normalizeProviderRowCount(result.count, {
         provider: "bun-sql",
         operation,

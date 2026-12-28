@@ -1,41 +1,53 @@
+import { bytesToHex } from "@validation/primitives/binary-shapes";
+import { isUint8Array } from "@validation/value-guards";
+
+const ARRAY_LITERAL_ESCAPES = /(["\\])/g;
+
+/**
+ * The physical text of a PostgreSQL array; the destination supplies its type.
+ *
+ * Every member is quoted, so one that is empty, spells `NULL`, or holds a
+ * brace, comma, quote or backslash is still exactly one member: those are the
+ * only characters the server reads structurally. Bytes are spelled as `bytea`
+ * reads them.
+ */
+export function arrayLiteralText(values: readonly unknown[]): string {
+  const members = values.map((value) => {
+    const text = isUint8Array(value)
+      ? `\\x${bytesToHex(value)}`
+      : String(value);
+    return `"${text.replace(ARRAY_LITERAL_ESCAPES, "\\$1")}"`;
+  });
+  return `{${members.join()}}`;
+}
+
 /** Read the one-dimensional `{a,b,"c"}` text spelling emitted for scalar arrays. */
 export function readArrayLiteralText(
   text: string
 ): (string | null)[] | undefined {
-  if (!(text.startsWith("{") && text.endsWith("}"))) return;
-  if (text === "{}") return [];
-  const values: (string | null)[] = [];
   const end = text.length - 1;
+  if (text[0] !== "{" || text[end] !== "}") return;
+  if (end === 1) return [];
+  const values: (string | null)[] = [];
   let cursor = 1;
-  while (cursor < end) {
-    let value = "";
+  for (;;) {
     const quoted = text[cursor] === '"';
     if (quoted) cursor++;
-    let closed = !quoted;
-    let escaped = false;
-    while (cursor < end) {
-      const character = text[cursor++];
+    const closing = quoted ? '"' : ",";
+    let spelled = quoted;
+    let value = "";
+    for (; cursor < end && text[cursor] !== closing; cursor++) {
+      let character = text[cursor]!;
       if (character === "\\") {
-        if (cursor >= end) return;
-        escaped = true;
-        value += text.charAt(cursor++);
-      } else if (quoted && character === '"') {
-        closed = true;
-        break;
-      } else if (!quoted && character === ",") {
-        cursor--;
-        break;
-      } else if (
-        !quoted &&
-        (character === "{" || character === "}" || character === '"')
-      )
-        return;
-      else value += character;
+        if (++cursor === end) return;
+        spelled = true;
+        character = text[cursor]!;
+      } else if (!quoted && '{}"'.includes(character)) return;
+      value += character;
     }
-    if (!closed) return;
-    values.push(
-      !(quoted || escaped) && value.toUpperCase() === "NULL" ? null : value
-    );
+    // Past the closing quote, which the text's own end is not.
+    if (quoted && cursor++ === end) return;
+    values.push(!spelled && value.toUpperCase() === "NULL" ? null : value);
     if (cursor === end) return values;
     if (text[cursor++] !== "," || cursor === end) return;
   }

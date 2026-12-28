@@ -84,6 +84,12 @@ export interface Question {
   readonly joined?: JoinedValue;
 }
 
+/** What a declared link's row takes, and what is set of one already there. */
+export interface Linked {
+  readonly row: Input;
+  readonly sets?: Input;
+}
+
 /** `next` of a value: at once where it is there, no tick spent waiting for what did not wait. */
 export const after = <T, R>(
   value: T | Promise<T>,
@@ -970,11 +976,11 @@ export class Writer {
       ? sent.rows.length
       : sent.rowCount;
   }
-  protected async linked(
+  protected linked(
     edge: Junction,
     columns: readonly string[],
     through?: Input
-  ): Promise<{ row: Input; sets?: Input }> {
+  ): Linked | Promise<Linked> {
     const { schema, scope, attribution } = this.operation;
     const model = edge.declared!.model;
     const name = nameOf(model);
@@ -998,38 +1004,48 @@ export class Writer {
       unsupported(
         `Cannot write $through of '${edge.name}': extensions observe '${name}'; write via '${name}' delegate.`
       );
-    return {
-      row: {
-        ...schema.mkVals(
-          model,
-          fromEntries(
-            beside.defaults
-              .filter((field) => !(through && field in through))
-              .map((field) => [field, undefined])
-          )
-        ),
-        ...through,
-      },
-      sets:
-        through && objKeys(through).length > 0
-          ? (
-              await this.computed(model, [
-                schema.scalars(model, schema.update(model, through)),
-              ])
-            )[0]
-          : undefined,
+    const row = {
+      ...schema.mkVals(
+        model,
+        fromEntries(
+          beside.defaults
+            .filter((field) => !(through && field in through))
+            .map((field) => [field, undefined])
+        )
+      ),
+      ...through,
     };
+    return through && objKeys(through).length > 0
+      ? after(
+          this.computed(model, [
+            schema.scalars(model, schema.update(model, through)),
+          ]),
+          ([sets]) => ({ row, sets })
+        )
+      : { row };
   }
-  async link(
+  link(
     edge: Junction,
     pairs: readonly (readonly [Input, Input])[],
     through?: Input
-  ): Promise<Statement[]> {
+  ): Statement[] | Promise<Statement[]> {
+    const columns = linkMembers(edge).map(({ pair }) => pair.junctionField);
+    return edge.declared
+      ? after(this.linked(edge, columns, through), (own) =>
+          this.#links(edge, pairs, columns, own)
+        )
+      : this.#links(edge, pairs, columns);
+  }
+  #links(
+    edge: Junction,
+    pairs: readonly (readonly [Input, Input])[],
+    columns: string[],
+    own?: Linked
+  ): Statement[] {
     const { identifiers, mutations, operators, set } = this.adapter;
     const { uniqueSide, declared } = edge;
     const q = this.#q;
     const members = linkMembers(edge);
-    const columns = members.map(({ pair }) => pair.junctionField);
     const rows = pairs.map((pair) =>
       members.map(({ side, pair: member }) =>
         q.fieldValue(
@@ -1041,7 +1057,6 @@ export class Writer {
     );
     let takes: Sql | undefined;
     const model = declared?.model;
-    const own = model && (await this.linked(edge, columns, through));
     if (model && own) {
       for (const [field, value] of objEntries(own.row)) {
         columns.push(this.operation.schema.physicalField(model, field).name);

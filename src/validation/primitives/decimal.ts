@@ -10,11 +10,12 @@ import { type DecimalDescriptor, toDecimal } from "./decimal-codec";
 import {
   admitDecimal,
   canonicalDecimalText,
-  DECIMAL_INPUT_REFUSAL,
+  DECIMAL_SPELLING,
   type Decimal,
   domainRefusal,
 } from "./decimal-value";
-import { buildSchema, fail, frozenFail, ok, runValidate } from "./helpers";
+import { buildSchema, fail, runValidate } from "./helpers";
+import { frozenFail, ok } from "./result";
 
 // =============================================================================
 // Decimal Schema
@@ -81,7 +82,8 @@ export interface DecimalSchema<TInput = DecimalInput, TOutput = DecimalOutput>
     | undefined;
 }
 
-/** The FIELD boundary's refusal, in the value module's own words. */
+/** The FIELD boundary's refusal, wherever `admitDecimal` answers `undefined`. */
+export const DECIMAL_INPUT_REFUSAL = `Expected Decimal or ${DECIMAL_SPELLING}`;
 const DECIMAL_ERROR: ValidationFailure = /* @__PURE__ */ frozenFail(
   DECIMAL_INPUT_REFUSAL
 );

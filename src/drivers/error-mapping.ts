@@ -1,3 +1,4 @@
+import { ASSERTION_SENTINEL } from "@adapters/shared/assertion-sentinel";
 import {
   attachRecordSeriesProgress,
   CheckConstraintError,
@@ -131,8 +132,6 @@ export function batchMayContainAssertionCollision(
 }
 
 const ASSERTION_MESSAGE_PATTERN = /division by zero|Invalid JSON text/;
-const SQLITE_ASSERTION_PATH =
-  /(?:bad JSON path:|JSON path error near) '__viborm_assert__'/;
 
 function isSQLiteContentionResultCode(
   value: string | number | undefined
@@ -537,20 +536,24 @@ function recognizeProviderFailure(
   meta: VibORMErrorMeta,
   context: DriverErrorContext
 ): FailureConstruction | undefined {
+  const sentinel = ASSERTION_SENTINEL.exec(message);
   if (
     (context.query?.includes(JUDGEMENT_MARKER) &&
       (message.includes(REFUSAL_SENTINEL) ||
         errno === MYSQL_INVALID_JSON_PATH ||
         code === "ER_INVALID_JSON_PATH")) ||
     (context.query?.includes(ASSERTION_MARKER) &&
-      (context.dialect === "sqlite"
-        ? SQLITE_ASSERTION_PATH.test(message)
-        : code === POSTGRES_DIVISION_BY_ZERO ||
-          code === "ER_INVALID_JSON_TEXT_IN_PARAM" ||
-          errno === MYSQL_INVALID_JSON_TEXT ||
-          ASSERTION_MESSAGE_PATTERN.test(message)))
+      (sentinel ||
+        (context.dialect !== "sqlite" &&
+          (code === POSTGRES_DIVISION_BY_ZERO ||
+            code === "ER_INVALID_JSON_TEXT_IN_PARAM" ||
+            errno === MYSQL_INVALID_JSON_TEXT ||
+            ASSERTION_MESSAGE_PATTERN.test(message)))))
   ) {
-    return ASSERTION_FAILURE;
+    // The provider's own message is redacted, so a guard's number is kept here.
+    return sentinel?.[1]
+      ? [NestedWriteAssertionError, sentinel[0]]
+      : ASSERTION_FAILURE;
   }
   const recognized =
     PROVIDER_FAILURES.find((row) => row[3].includes(code)) ??

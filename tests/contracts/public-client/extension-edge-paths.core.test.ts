@@ -770,10 +770,7 @@ describe("unit words", () => {
 
   test("gatedDocument treats a hole in a members-encoded array as undefined rather than reading Array.prototype", () => {
     const reader = gatedDocument(
-      {
-        compileReader: () => (v: unknown) => v,
-      } as never,
-      false,
+      (v: unknown) => v,
       {
         kind: "object",
         fields: {},

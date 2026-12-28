@@ -1131,6 +1131,8 @@ export class VibORM<C extends VibORMConfig> {
           rawSurface ??= createRawSurface({ engine });
           return rawSurface[prop];
         }
+        // `viborm/program` compiles against the engine an operation came from.
+        if (prop === engine.scopeId) return engine;
         const member = extra?.(prop);
         if (member !== undefined || typeof prop !== "string") return member;
         const client = methods?.client();

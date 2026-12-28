@@ -6,11 +6,11 @@ import type {
 } from "../types";
 import {
   createSchema,
-  ok,
   transformFail,
   validateSchema,
   withWrapped,
 } from "./helpers";
+import { ok } from "./result";
 
 // =============================================================================
 // Transform Schema Wrapper

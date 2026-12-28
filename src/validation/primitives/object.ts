@@ -11,11 +11,11 @@ import {
   collectingAllIssues,
   createSchema,
   issuesUnder,
-  ok,
   withTransform,
   wrapped,
 } from "./helpers";
 import { answersAbsentWithUndefined } from "./optional";
+import { ok } from "./result";
 
 // =============================================================================
 // Object Schema Types

@@ -227,7 +227,7 @@ export const EXPECTED_SCALAR_SHAPE_CENSUS: ShapeCensus = {
     update:
       "union[transform, exact_one{set: decimal, push: union[transform, decimal], unshift: union[transform, decimal], increment: refused, decrement: refused, multiply: refused, divide: refused}]",
     filter:
-      "union[transform, object{equals: decimal, has: decimal, hasEvery: decimal, hasSome: decimal, isEmpty: boolean, in: refused, notIn: refused, lt: refused, lte: refused, gt: refused, gte: refused, not: union[transform, lazyRef]}]",
+      "union[transform, object{equals: value_node_or, has: value_node_or, hasEvery: value_node_or, hasSome: value_node_or, isEmpty: boolean, in: refused, notIn: refused, lt: refused, lte: refused, gt: refused, gte: refused, not: union[transform, lazyRef]}]",
   },
   enum: {
     create: "enum",
@@ -252,7 +252,7 @@ export const EXPECTED_SCALAR_SHAPE_CENSUS: ShapeCensus = {
     create: "blob",
     update: "union[transform, object{set: blob}]",
     filter:
-      "union[transform, object{equals: blob, in: blob, notIn: blob, not: union[transform, lazyRef]}]",
+      "union[transform, object{equals: value_node_or, in: value_node_or, notIn: value_node_or, not: union[transform, lazyRef]}]",
   },
   vector: {
     create: "vector",

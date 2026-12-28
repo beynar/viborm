@@ -332,7 +332,7 @@ describe("the list container at a physical root cell", () => {
     }
   });
 
-  it("keeps a sparse provider list's holes, physical and carried (baseline parity, not a refusal)", async () => {
+  it("refuses a sparse provider list, physical and carried", async () => {
     // A driver parser is the one way a sparse array reaches a physical cell:
     // SQLite hands text, and JSON text has no holes.
     const sparse = (): string[] => {
@@ -340,43 +340,24 @@ describe("the list container at a physical root cell", () => {
       holes[1] = "b";
       return holes;
     };
+    const refusal = { meta: { reason: "sparse array" } };
     const physical = scripted([boxRow({ tags: "[]" })], {
       parseField: (value, type, next) =>
         next(type === "string" ? sparse() : value, type),
     });
-    const [root] = await physical.box.findMany({
-      select: { id: true, tags: true },
-    });
-    expect(root?.tags).toHaveLength(3);
-    expect(Object.hasOwn(root?.tags ?? [], 0)).toBe(false);
-    expect(Object.hasOwn(root?.tags ?? [], 2)).toBe(false);
-    expect(root?.tags[1]).toBe("b");
+    await expect(
+      physical.box.findMany({ select: { id: true, tags: true } })
+    ).rejects.toMatchObject(refusal);
     await physical.$disconnect();
 
     // A carried row is an array of its members, in the projection's order.
     const nested = scripted([{ id: 1, boxes: [[2, sparse()]] }]);
-    const [parent] = await nested.crate.findMany({
-      select: { id: true, boxes: { select: { id: true, tags: true } } },
-    });
-    const tags = parent?.boxes[0]?.tags ?? [];
-    expect(tags).toHaveLength(3);
-    expect(Object.hasOwn(tags, 0)).toBe(false);
-    expect(tags[1]).toBe("b");
+    await expect(
+      nested.crate.findMany({
+        select: { id: true, boxes: { select: { id: true, tags: true } } },
+      })
+    ).rejects.toMatchObject(refusal);
     await nested.$disconnect();
-
-    // A PRESENT member is still read by its codec: the holes are skipped,
-    // not the members beside them.
-    const wrong = new Array<unknown>(2);
-    wrong[1] = 42;
-    const refused = scripted([boxRow()], {
-      parseField: (value, type, next) =>
-        next(type === "string" ? wrong : value, type),
-    });
-    const failure = await rejection(
-      refused.box.findMany({ select: { id: true, tags: true } })
-    );
-    expect(failure.message).toBe(malformed("string", "not a string"));
-    await refused.$disconnect();
   });
 });
 

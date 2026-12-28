@@ -63,8 +63,7 @@ export const sqliteResultParser: DriverResultParser = {
  * The shipped parser's own field hook. `sqliteResultParser` is one mutable
  * object every SQLite-family driver shares, so a driver that must recognise
  * the shipped parser compares against this definition, never against what the
- * shared object holds when its module loads. The shipped parser defines no
- * `parseRelation` or `parseResult`.
+ * shared object holds when its module loads ({@link isStockSQLiteParser}).
  */
 export function parseSQLiteField(
   value: unknown,
@@ -82,6 +81,15 @@ export function parseSQLiteField(
   }
   return next(value, scalarType);
 }
+
+/** Whether `parser` is the shipped one, its own hook and no other in it. */
+export const isStockSQLiteParser = (
+  parser: DriverResultParser | undefined
+): boolean =>
+  parser === sqliteResultParser &&
+  parser.parseField === parseSQLiteField &&
+  parser.parseRelation === undefined &&
+  parser.parseResult === undefined;
 
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);

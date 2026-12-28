@@ -78,6 +78,7 @@ interface CallSpec {
   readonly watch?: WatchPart | undefined;
   /** `around` only: placed nearest the core. */
   readonly inner?: boolean;
+  readonly static?: CallHandler["static"];
 }
 
 /**
@@ -106,7 +107,7 @@ const NO_VALUES: AdmittedArgs = /* @__PURE__ */ Object.freeze({});
  * call.
  */
 function firstOf(
-  { handler, keep, told, watch }: CallSpec,
+  { handler, keep, told, watch, static: fixed }: CallSpec,
   schema: Schema
 ): FirstMoment {
   const first: FirstMoment = (
@@ -136,6 +137,7 @@ function firstOf(
         // An extension that declares arguments brings the chain's arguments.
         values: (own && declared?.owned(admitted, own)) ?? NO_VALUES,
         set(patch: unknown) {
+          if (fixed) throw refusal("cannot set arguments in a static call");
           if (model === undefined || !isRecord(patch))
             throw refusal("set no model call's arguments");
           for (const key of Object.keys(patch)) {
@@ -190,8 +192,12 @@ export function runFirstMoments(
   admitted?: AdmittedArgs
 ): Record<string, unknown> {
   // An argument that is no object is validation's to refuse, as it is.
+  // One already frozen is read as it is: no member of it is read here.
   const state = {
-    args: isRecord(input) ? Object.freeze({ ...input }) : input,
+    args:
+      isRecord(input) && !Object.isFrozen(input)
+        ? Object.freeze({ ...input })
+        : input,
   };
   for (const handler of handlers)
     handler.handler(handler, model, operation, state, call, declared, admitted);
@@ -239,7 +245,7 @@ const secondMoment =
  * would otherwise get a part that never runs.
  */
 function placed<H extends CallableFunction>(
-  { on, inner }: CallSpec,
+  { on, inner, static: fixed }: CallSpec,
   handler: H,
   { schema, owner: { name, args } }: Application
 ): TargetedHandler<H> {
@@ -259,6 +265,7 @@ function placed<H extends CallableFunction>(
     handler,
     args,
     inner,
+    static: fixed,
     on: on && {
       models: known(on.models ?? Object.keys(schema), (model) =>
         Object.hasOwn(schema, model)
@@ -325,21 +332,31 @@ function aroundPart(spec: CallSpec): ExtensionPart {
 /**
  * A first moment alone: it reads, patches or refuses each call it selects,
  * before validation; without a target, every model call and raw statement.
+ * With `{ static: true }`, it reads only the call's model, operation and
+ * closed arguments, and sets none, so compiled programs may run it once at
+ * definition.
  */
 export function call<T extends AnyTarget, M = never, O = never>(
   handler: (c: MomentOne<T, M, O>) => void,
-  selected?: Selection<T, M, O>
+  selected?: Selection<T, M, O>,
+  options?: { readonly static?: true }
 ): Part<T, EmptyFacts>;
 export function call(
   handler: (context: never) => unknown,
-  selected?: unknown
+  selected?: unknown,
+  options?: { readonly static?: true }
 ): unknown {
   // Each overload types the handler against its client's context, which is
   // a `FirstContext` at runtime.
   if (!isFunction<CallSpec["handler"]>(handler))
     throw new TypeError("call() takes a function of the call");
   const on = selectionOf(selected);
-  return callPart({ handler, on, watch: on?.watch });
+  return callPart({
+    handler,
+    on,
+    watch: options?.static ? undefined : on?.watch,
+    static: options?.static,
+  });
 }
 
 /**

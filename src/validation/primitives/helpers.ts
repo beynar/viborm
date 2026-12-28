@@ -13,6 +13,7 @@ import type {
 import { isFunction } from "../value-guards";
 import { canonicalizeId, describeIdDomain, type IdDomain } from "./id-codec";
 import type { ObjectOptions, ObjectSchema } from "./object";
+import { frozenFail, ok } from "./result";
 
 // =============================================================================
 // Core Validation Primitives
@@ -41,13 +42,6 @@ export function fail(
   const issue: ValidationIssue =
     path && path.length > 0 ? { message, path } : { message };
   return { issues: [issue] };
-}
-
-/** Pre-computed frozen failure for hot-path primitive checks. */
-export function frozenFail(message: string): ValidationFailure {
-  return Object.freeze({
-    issues: Object.freeze([Object.freeze({ message })]),
-  });
 }
 
 /** Replace `~standard.validate` in place via `wrap(previous)`. */
@@ -118,13 +112,6 @@ export function issuesUnder(
     message: issue.message,
     path: issue.path ? [key, ...issue.path] : [key],
   }));
-}
-
-/**
- * Create a success result.
- */
-export function ok<T>(value: T): ValidationResult<T> {
-  return { value };
 }
 
 /** Copy Standard Schema issues into VibORM's property-key path representation. */

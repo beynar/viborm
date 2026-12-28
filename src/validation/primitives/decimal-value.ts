@@ -26,31 +26,13 @@
  * spelling, and admitting it would mean admitting `1e400` and the rounding
  * question that comes with it. Deliberately no whitespace, no `NaN`, no
  * `Infinity`: none of them name an exact decimal.
- */
-const DECIMAL_LITERAL_REGEX = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
-
-const LEADING_ZEROS_REGEX = /^0+/;
-const TRAILING_ZEROS_REGEX = /0+$/;
-const LEADING_SIGN_REGEX = /^[+-]/;
-
-/**
- * Reduce a valid decimal literal to its ONE canonical spelling: no leading `+`,
- * no insignificant leading or trailing zeros, no bare `-0`, no dangling dot.
  *
- * Canonicalization is not cosmetic. It is the private logical representation
- * every identity owner keys on — cursors, row keys, cache keys, race pins, link
- * folds — so two Decimal instances naming the same number are the same key, and
- * `"1.10"` and `"1.1"` are the same value on every dialect.
+ * It captures what the ONE canonical spelling keeps: a minus, the integer
+ * digits after its leading zeros, the fraction digits before its trailing ones.
+ * Each digit can stand in one place, so a refused text costs one pass.
  */
-function canonicalizeLiteral(literal: string): string {
-  const [rawInteger = "", rawFraction = ""] = literal
-    .replace(LEADING_SIGN_REGEX, "")
-    .split(".");
-  const whole = rawInteger.replace(LEADING_ZEROS_REGEX, "") || "0";
-  const fraction = rawFraction.replace(TRAILING_ZEROS_REGEX, "");
-  if (whole === "0" && fraction === "") return "0";
-  return `${literal.startsWith("-") ? "-" : ""}${whole}${fraction === "" ? "" : `.${fraction}`}`;
-}
+const DECIMAL_LITERAL_REGEX =
+  /^(?:\+|(-))?(?=\.?\d)0*([1-9]\d*)?(?:\.((?:0*[1-9])*)0*)?$/;
 
 /**
  * The canonical text of a `Decimal | string`, or `undefined` when the value
@@ -60,12 +42,21 @@ function canonicalizeLiteral(literal: string): string {
  * the engine binders and the cache encoder read every value through it, so
  * what `s.decimal()` accepts and what `new Decimal()` accepts cannot drift
  * apart. A `Decimal` answers through the brand, never through its shape.
+ *
+ * Canonical text has no leading `+`, no insignificant leading or trailing
+ * zeros, no bare `-0`, no dangling dot. That is not cosmetic. It is the private
+ * logical representation every identity owner keys on — cursors, row keys,
+ * cache keys, race pins, link folds — so two Decimal instances naming the same
+ * number are the same key, and `"1.10"` and `"1.1"` are the same value on every
+ * dialect.
  */
 export function admitDecimal(value: unknown): string | undefined {
   if (typeof value !== "string") return canonicalDecimalText(value);
-  return DECIMAL_LITERAL_REGEX.test(value)
-    ? canonicalizeLiteral(value)
-    : undefined;
+  const match = DECIMAL_LITERAL_REGEX.exec(value);
+  if (!match) return undefined;
+  const [, sign = "", whole = "0", fraction] = match;
+  const magnitude = fraction ? `${whole}.${fraction}` : whole;
+  return magnitude === "0" ? magnitude : sign + magnitude;
 }
 
 /**
@@ -113,14 +104,8 @@ function roundQuotient(
     : quotient;
 }
 
-/** The accepted spelling, named once for both refusal sentences below. */
-const DECIMAL_SPELLING = "decimal string (no exponent/number)";
-
-/**
- * The FIELD boundary's refusal: `v.decimal()` returns it as its issue message
- * wherever `admitDecimal` answers `undefined`.
- */
-export const DECIMAL_INPUT_REFUSAL = `Expected Decimal or ${DECIMAL_SPELLING}`;
+/** The accepted spelling, named once for the refusals of a value and of a field. */
+export const DECIMAL_SPELLING = "decimal string (no exponent/number)";
 
 /**
  * The constructor's refusal. It names one more member than the field's,
@@ -132,9 +117,9 @@ export const DECIMAL_CONSTRUCTOR_REFUSAL = `Expected Decimal, bigint, or ${DECIM
 /**
  * Write one normalized coefficient and scale as canonical text: the integer
  * digits, a point only when there are fraction digits, and a sign only on a
- * value below zero. The one canonical rendering — `toString` and the seam the
- * codec reads both come here, so no caller can be shown a second spelling;
- * `toFixed` shares its point placement.
+ * value below zero. The constructor writes `value` with it, which every reader
+ * answers, so no caller can be shown a second spelling; `toFixed` shares its
+ * point placement.
  */
 function renderParts(coefficient: bigint, scale: number): string {
   const negative = coefficient < 0n;
@@ -189,13 +174,7 @@ function renderFixed(
  * second time.
  */
 function partsOfCanonical(canonical: string): [bigint, number] {
-  const point = canonical.indexOf(".");
-  if (point === -1) return [BigInt(canonical), 0];
-  const scale = canonical.length - point - 1;
-  return [
-    BigInt(canonical.slice(0, point) + canonical.slice(point + 1)),
-    scale,
-  ];
+  return [BigInt(canonical.replace(".", "")), fractionDigits(canonical)];
 }
 
 /**
@@ -311,7 +290,6 @@ class ExactDecimal implements Decimal {
     // A `bigint` is a coefficient: a public one is a whole number (scale 0),
     // and the internal seam passes its scale. Normalized here so every result
     // in this file is normalized in one place.
-    let text: string;
     if (typeof value === "bigint") {
       let coefficient = value;
       let places = scale ?? 0;
@@ -321,14 +299,14 @@ class ExactDecimal implements Decimal {
       }
       this.#c = coefficient;
       this.#scale = coefficient === 0n ? 0 : places;
-      text = renderParts(this.#c, this.#scale);
+      this.value = renderParts(this.#c, this.#scale);
     } else if (owns(value)) {
       // The BRAND, not `instanceof`: a prototype is forgeable and a private field
       // is not, so a value that only wears the prototype falls through to the
       // refusal below instead of failing on a field it does not have.
       this.#c = value.#c;
       this.#scale = value.#scale;
-      text = value.value;
+      this.value = value.value;
     } else {
       const canonical = admitDecimal(value);
       if (canonical === undefined) {
@@ -337,9 +315,8 @@ class ExactDecimal implements Decimal {
       const [coefficient, places] = partsOfCanonical(canonical);
       this.#c = coefficient;
       this.#scale = places;
-      text = canonical;
+      this.value = canonical;
     }
-    this.value = text;
     Object.defineProperty(this, "value", {
       writable: false,
       configurable: false,
@@ -406,19 +383,19 @@ class ExactDecimal implements Decimal {
   }
 
   lt(other: Decimal | DecimalPrimitive): boolean {
-    return this.cmp(other) === -1;
+    return this.cmp(other) < 0;
   }
 
   lte(other: Decimal | DecimalPrimitive): boolean {
-    return this.cmp(other) !== 1;
+    return this.cmp(other) <= 0;
   }
 
   gt(other: Decimal | DecimalPrimitive): boolean {
-    return this.cmp(other) === 1;
+    return this.cmp(other) > 0;
   }
 
   gte(other: Decimal | DecimalPrimitive): boolean {
-    return this.cmp(other) !== -1;
+    return this.cmp(other) >= 0;
   }
 
   abs(): Decimal {
@@ -430,7 +407,9 @@ class ExactDecimal implements Decimal {
   }
 
   toString(): string {
-    return renderParts(this.#c, this.#scale);
+    // biome-ignore lint/complexity/noVoid: reads the brand, so a receiver that only wears the prototype throws.
+    void this.#c;
+    return this.value;
   }
 
   toFixed(fractionDigits?: number): string {
@@ -498,12 +477,10 @@ export function fromCanonical(canonical: string): Decimal {
  * `Object.create(Decimal.prototype)`, for a plain object carrying the same
  * keys, for a `Proxy` around a real one, and for every other value there is.
  *
- * The text is read from the fields, deliberately NOT through `value.toString()`:
- * the prototype is an object an application can write to, and a codec that
- * rendered through it would be rendering whatever the application put there.
- * The fields are reachable from inside the class body and from nowhere else, so
- * this is the only rendering no caller can move — and it shares `renderParts`
- * with the prototype method, so there is still one spelling.
+ * The text is the instance's own `value`, which nothing can rewrite, and
+ * deliberately NOT `value.toString()`: the prototype is an object an
+ * application can write to, and a codec that rendered through it would be
+ * rendering whatever the application put there.
  */
 export function canonicalDecimalText(value: unknown): string | undefined {
   return owns(value) ? textOf(value) : undefined;
@@ -527,42 +504,64 @@ export function toCoefficient(canonical: string, scale: number): string {
   return (coefficient * shift(scale - own)).toString();
 }
 
+/** The digits canonical text has after its point. */
+function fractionDigits(canonical: string): number {
+  const point = canonical.indexOf(".");
+  return point === -1 ? 0 : canonical.length - point - 1;
+}
+
+/** The digits of canonical text's unscaled coefficient at `scale`; zero has none. */
+function coefficientDigits(canonical: string, scale: number): number {
+  const point = canonical.indexOf(".");
+  const start = canonical.startsWith("-") ? 1 : 0;
+  // Canonical text has no leading zero, so every integer digit counts.
+  if (canonical[start] !== "0")
+    return (point === -1 ? canonical.length : point) - start + scale;
+  if (point === -1) return 0;
+  // A zero integer part: the coefficient starts at the first non-zero
+  // fraction digit.
+  let first = point + 1;
+  while (canonical[first] === "0") first++;
+  return scale - (first - point - 1);
+}
+
 /**
- * Why canonical text is outside the domain `{ precision, scale }`, or
- * `undefined` when it fits: the one owner of both refusal sentences.
+ * Whether canonical text is inside the domain `{ precision, scale }`: the
+ * answer {@link domainRefusal} words, for a reader that has its own words.
  *
  * Fitting is a DOMAIN question, not a spelling one: `"1.2"` at scale 5 fits and
  * stays `"1.2"`. Only digits past `scale`, or an unscaled coefficient wider
  * than `precision`, are outside, and both are refused rather than rounded.
  *
- * Read from the TEXT, in one pass and with no allocation: a declared scale may
- * be as large as `Number.MAX_SAFE_INTEGER` before a provider bounds it, and a
- * field refuses an over-long literal before any `BigInt` is built.
+ * Read from the TEXT, with no allocation: a declared scale may be as large as
+ * `Number.MAX_SAFE_INTEGER` before a provider bounds it, and a field refuses an
+ * over-long literal before any `BigInt` is built.
+ */
+export function fitsDomain(
+  canonical: string,
+  precision: number,
+  scale: number
+): boolean {
+  return (
+    fractionDigits(canonical) <= scale &&
+    coefficientDigits(canonical, scale) <= precision
+  );
+}
+
+/**
+ * Why canonical text is outside the domain `{ precision, scale }`, or
+ * `undefined` when it fits: the one owner of both refusal sentences.
  */
 export function domainRefusal(
   canonical: string,
   precision: number,
   scale: number
 ): string | undefined {
-  const point = canonical.indexOf(".");
-  const fractionDigits = point === -1 ? 0 : canonical.length - point - 1;
-  if (fractionDigits > scale) {
-    return `'${canonical}' exceeds scale ${scale} (${fractionDigits} fractional digits)`;
-  }
-  const start = canonical.startsWith("-") ? 1 : 0;
-  let digits: number;
-  if (canonical[start] !== "0") {
-    // Canonical text has no leading zero, so every integer digit counts.
-    digits = (point === -1 ? canonical.length : point) - start + scale;
-  } else {
-    // A zero integer part: the coefficient starts at the first non-zero
-    // fraction digit, and zero itself has none.
-    let first = point + 1;
-    while (canonical[first] === "0") first++;
-    digits = point === -1 ? 0 : scale - (first - point - 1);
-  }
-  if (digits > precision) {
-    return `'${canonical}' exceeds precision ${precision} (${digits} digits)`;
-  }
-  return undefined;
+  const fraction = fractionDigits(canonical);
+  if (fraction > scale)
+    return `'${canonical}' exceeds scale ${scale} (${fraction} fractional digits)`;
+  const digits = coefficientDigits(canonical, scale);
+  return digits > precision
+    ? `'${canonical}' exceeds precision ${precision} (${digits} digits)`
+    : undefined;
 }

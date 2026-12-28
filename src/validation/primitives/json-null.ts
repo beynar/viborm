@@ -10,7 +10,8 @@ import {
   type JsonNullSentinel,
 } from "@schema/json-null";
 import type { InferInput, InferOutput, VibSchema } from "../types";
-import { createSchema, fail, ok, validateSchema, withWrapped } from "./helpers";
+import { createSchema, fail, validateSchema, withWrapped } from "./helpers";
+import { ok } from "./result";
 
 /**
  * Why this is a brand-discriminated wrapper and not `v.union([...])`: a union

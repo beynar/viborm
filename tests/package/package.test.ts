@@ -51,6 +51,14 @@ const scripts = [
   ["preserves packaged error names", "./error-names-smoke.mjs"],
   ["works without the optional OpenTelemetry peer", "./otel-absent-smoke.mjs"],
   [
+    "runs a program's plan, its keys unshortened, from the built runner",
+    "./program-run-smoke.mjs",
+  ],
+  [
+    "compiles a program the built runner reads, as its client answers it",
+    "./program-define-smoke.mjs",
+  ],
+  [
     "loads viborm/migrations in workerd without compatibility flags",
     "./workerd-migrations-smoke.mjs",
   ],

@@ -1,0 +1,421 @@
+// biome-ignore-all lint/suspicious/noBitwiseOperators: a version nibble, a
+// variant pair and a base32 digit are DEFINED as bit fields; expressing them
+// arithmetically would restate the same masks less legibly.
+
+/**
+ * The ONE reversible representation of every fixed-width identifier format.
+ *
+ * UUID, ULID and KSUID each name the same value twice: as the TEXT a caller
+ * writes and reads, and as the BYTES that text stands for. This module owns
+ * both spellings and the conversion between them, plus the byte layout each
+ * format's generator assembles. Nothing above it re-derives a width, an
+ * alphabet, a padding rule, or a version bit.
+ *
+ * It is a LEAF on purpose, importing the hex conversion of `binary-shapes.ts`
+ * alone: no scalar class, no schema state, no dialect and no error class, so
+ * the storage codec and an executor
+ * that carries neither schema nor engine consume the same conversions the
+ * generators use. Two implementations of "what a ULID is" is exactly what this
+ * file exists to prevent. It judges nothing it assembles: `id-formats.ts`
+ * refuses a length, an instant and a runtime the formats have no value for.
+ *
+ * Two asymmetries are deliberate:
+ *
+ * 1. TEXT -> BYTES returns `undefined` for anything outside the format. Text is
+ *    what a caller types, so a spelling the format does not have is a value to
+ *    refuse, and the boundary that asked owns the message.
+ * 2. BYTES -> TEXT takes the format's width for granted; `id-formats.ts` refuses
+ *    another. A byte array is never typed by a caller; it is produced by a
+ *    generator or read out of a column, so a wrong width names a broken
+ *    physical value rather than a spelling question.
+ *
+ * Randomness is drawn HERE and only here, from `crypto.getRandomValues`. There
+ * is no `Math.random()` path: an identifier that is not unpredictable is not an
+ * identifier, so a runtime without secure randomness fails instead of making a
+ * weaker value.
+ */
+
+import { bytesToHex, hexToBytes } from "./binary-shapes";
+
+// =============================================================================
+// WIDTHS AND DOMAINS
+// =============================================================================
+
+/** Bytes in a UUID (RFC 9562 §4). */
+export const UUID_BYTE_LENGTH = 16;
+
+/** Bytes in a ULID and characters in its Crockford base32 text. */
+export const ULID_BYTE_LENGTH = 16;
+export const ULID_TEXT_LENGTH = 26;
+
+/** Bytes in a KSUID and characters in its base62 text. */
+export const KSUID_BYTE_LENGTH = 20;
+export const KSUID_TEXT_LENGTH = 27;
+
+/** Random bytes a ULID carries after its 48-bit timestamp. */
+export const ULID_RANDOM_LENGTH = 10;
+
+/** Random bytes a UUIDv7 carries after its 48-bit timestamp. */
+export const UUIDV7_RANDOM_LENGTH = 10;
+
+/** Payload bytes a KSUID carries after its 32-bit timestamp. */
+export const KSUID_PAYLOAD_LENGTH = 16;
+
+/**
+ * The widest instant a 48-bit millisecond timestamp names: 2^48-1 ms after the
+ * Unix epoch, which is in the year 10889. Shared by ULID and UUIDv7.
+ */
+export const MAX_MILLISECOND_TIMESTAMP = 281_474_976_710_655;
+
+/** KSUID counts seconds from 2014-05-13T16:53:20Z, not from the Unix epoch. */
+export const KSUID_EPOCH_SECONDS = 1_400_000_000;
+
+/**
+ * Crockford's base32 alphabet: no `I`, `L`, `O` or `U`. VibORM does NOT map the
+ * excluded letters onto digits — a ULID with an `I` in it was not produced by
+ * this format, and silently reading it as `1` would make two different texts
+ * the same identifier.
+ */
+export const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/**
+ * The accepted spellings of one Crockford digit: canonical uppercase first,
+ * its lowercase alias second, so `indexOf(char) % 32` is the digit's value and
+ * anything else is not a digit at all.
+ *
+ * The lookup is by exact character rather than by case folding: `"ſ"`
+ * upper-cases to `"S"`, and a ULID is an identity, not a piece of prose.
+ */
+const CROCKFORD_ALIASED = CROCKFORD + CROCKFORD.toLowerCase();
+
+/** The length `.nanoid()` takes when the declaration names none. */
+export const NANOID_DEFAULT_LENGTH = 21;
+
+/**
+ * The one spelling a CUID2 has: a lowercase letter then 23 lowercase
+ * alphanumerics, which is what this port's generator emits at its fixed length
+ * of 24 and what upstream's own validator accepts.
+ */
+export const CUID_TEXT = /^[a-z][0-9a-z]{23}$/;
+
+/**
+ * KSUID's base62 alphabet, in ASCII order. The order is load-bearing: it makes
+ * the text sort exactly as the bytes sort, which is what makes a KSUID
+ * time-sortable as a string.
+ */
+export const BASE62 =
+  "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/**
+ * NanoID's URL-safe alphabet: 64 characters, so one random byte selects one
+ * character through `byte & 63` with no bias and no rejection sampling. Their
+ * order is of no account: a random byte picks each alike.
+ *
+ * It lives HERE, beside the fixed-width alphabets, because a declared nanoid
+ * field has to ADMIT the values it generates: the storage codec spells the
+ * grammar from the same 64 characters the generator draws from, and two copies
+ * of an alphabet is exactly how a generated value comes to be refused by its
+ * own field.
+ */
+export const NANOID_ALPHABET = `${BASE62}-_`;
+
+/** Text of {@link NANOID_ALPHABET} alone, whose 64 characters are these. */
+export const NANOID_TEXT = /^[\w-]*$/;
+
+/** The first value 20 bytes cannot hold; some 27-character base62 texts exceed it. */
+const KSUID_EXCLUSIVE_MAX = 2n ** 160n;
+
+export const UUID_TEXT =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+const BASE62_RADIX = 62n;
+
+// =============================================================================
+// SECURE RANDOMNESS
+// =============================================================================
+
+/**
+ * The most bytes one call to the entropy source will serve.
+ *
+ * `crypto.getRandomValues` refuses a request larger than this with a
+ * `QuotaExceededError` (Web Cryptography API §10.1), so it is the ceiling on
+ * every length a caller can choose. It is published because a DECLARATION that
+ * asks for more has to be refused where it is spelled, not at row-create time
+ * inside a closure.
+ */
+export const MAX_RANDOM_BYTES = 65_536;
+
+/**
+ * `length` unpredictable bytes: the ONE entropy source in the identifier
+ * language. It is read at GENERATION time, never at import or declaration time,
+ * so loading VibORM and describing a schema draw nothing.
+ */
+export const randomBytes = (length: number): Uint8Array =>
+  crypto.getRandomValues(new Uint8Array(length));
+
+// =============================================================================
+// PREFIX
+// =============================================================================
+
+/**
+ * Whether a declaration carries a prefix. An empty string is NOT a prefix: it
+ * is how a caller spells "no prefix", and `${""}-${value}` would otherwise make
+ * a bare hyphen part of every value.
+ */
+export function hasIdPrefix(prefix: string | undefined): boolean {
+  return prefix !== undefined && prefix !== "";
+}
+
+/**
+ * The public value of a generated identifier: `prefix-payload`, or the bare
+ * payload when no prefix was declared. The hyphen is part of the contract, and
+ * a prefix is matched whole at admission — nothing splits generically on `-`.
+ */
+export function applyIdPrefix(
+  prefix: string | undefined,
+  payload: string
+): string {
+  // An empty one is none, as `hasIdPrefix` says.
+  return prefix ? `${prefix}-${payload}` : payload;
+}
+
+// =============================================================================
+// EXACT-WIDTH INTEGERS
+// =============================================================================
+
+/**
+ * `value` big-endian across exactly `byteLength` bytes, then `tail`.
+ *
+ * `id-formats.ts` proves the value fits, with a message naming the format, so
+ * this writes rather than checks. Arithmetic, not shifts: a 48-bit timestamp is
+ * wider than the 32 bits JavaScript's bitwise operators work in.
+ */
+function timestampedBytes(
+  value: number,
+  byteLength: number,
+  tail: Uint8Array
+): Uint8Array {
+  const bytes = new Uint8Array(byteLength + tail.length);
+  bytes.set(tail, byteLength);
+  let remaining = value;
+  for (let index = byteLength - 1; index >= 0; index--) {
+    bytes[index] = remaining % 256;
+    remaining = Math.floor(remaining / 256);
+  }
+  return bytes;
+}
+
+function tagUuid(bytes: Uint8Array, version: number): Uint8Array {
+  bytes[6] = (bytes[6]! & 0x0f) | version;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  return bytes;
+}
+
+export function uuidV4Bytes(random: Uint8Array): Uint8Array {
+  return tagUuid(random, 0x40);
+}
+
+export function uuidV7Bytes(
+  timeMillis: number,
+  random: Uint8Array
+): Uint8Array {
+  return tagUuid(ulidBytes(timeMillis, random), 0x70);
+}
+
+/** The canonical text of 16 UUID bytes: lowercase hex, hyphenated 8-4-4-4-12. */
+export function bytesToUuid(bytes: Uint8Array): string {
+  const hex = bytesToHex(bytes);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * The 16 bytes a canonical UUID text names, or `undefined`.
+ *
+ * Uppercase is an accepted ALIAS (RFC 9562 §4 requires readers to accept it),
+ * so `A1B2…` and `a1b2…` are the same identifier and produce the same bytes.
+ * Braces, URNs and unhyphenated forms are not spellings this format has.
+ */
+export function uuidToBytes(text: string): Uint8Array | undefined {
+  return UUID_TEXT.test(text)
+    ? hexToBytes(text.replaceAll("-", ""))
+    : undefined;
+}
+
+// =============================================================================
+// ULID
+// =============================================================================
+
+/**
+ * Assemble a ULID: a 48-bit big-endian millisecond timestamp followed by 80
+ * bits of randomness.
+ */
+export function ulidBytes(timeMillis: number, random: Uint8Array): Uint8Array {
+  return timestampedBytes(timeMillis, 6, random);
+}
+
+/**
+ * The canonical text of 16 ULID bytes: 26 uppercase Crockford characters.
+ *
+ * 26 characters hold 130 bits and a ULID is 128, so the text is the value
+ * left-padded with two zero bits. That padding is why a canonical ULID's first
+ * character is always `0` through `7`.
+ */
+export function bytesToUlid(bytes: Uint8Array): string {
+  let text = "";
+  let accumulator = 0;
+  let bits = 2;
+  for (const byte of bytes) {
+    accumulator = (accumulator << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      text += CROCKFORD.charAt((accumulator >>> bits) & 31);
+    }
+    accumulator &= (1 << bits) - 1;
+  }
+  return text;
+}
+
+/**
+ * One sequence of ULIDs, each after the one before it: within a millisecond, or
+ * where the clock went back, the random block is the last one plus one.
+ *
+ * `bytes` assembles one, `draw` makes its random block, and `exhausted` raises
+ * where a millisecond has no block left.
+ */
+export function createUlidGenerator(
+  bytes: (timeMillis: number, random: Uint8Array) => Uint8Array,
+  draw: (length: number) => Uint8Array,
+  exhausted: () => never,
+  now: () => number = Date.now
+): () => string {
+  let lastTime = Number.NEGATIVE_INFINITY;
+  let random: Uint8Array;
+  return () => {
+    const time = now();
+    if (time > lastTime) {
+      lastTime = time;
+      random = draw(ULID_RANDOM_LENGTH);
+    } else {
+      let index = random.length - 1;
+      // A byte past 255 wraps to zero, and carries.
+      while (++random[index]! > 255)
+        if (--index < 0) {
+          random.fill(255);
+          exhausted();
+        }
+    }
+    return bytesToUlid(bytes(lastTime, random));
+  };
+}
+
+/**
+ * The 16 bytes a canonical ULID text names, or `undefined`.
+ *
+ * Lowercase is an accepted alias and normalizes to the same bytes. A first
+ * character above `7` sets one of the two padding bits, which names a value
+ * wider than 128 bits: that text is not a ULID and is refused rather than
+ * truncated.
+ */
+export function ulidToBytes(text: string): Uint8Array | undefined {
+  if (text.length !== ULID_TEXT_LENGTH) return;
+  if (CROCKFORD_ALIASED.indexOf(text.charAt(0)) % 32 > 7) return;
+  const bytes = new Uint8Array(ULID_BYTE_LENGTH);
+  let accumulator = 0;
+  // Short of the two padding bits.
+  let bits = -2;
+  let index = 0;
+  for (const char of text) {
+    const digit = CROCKFORD_ALIASED.indexOf(char);
+    if (digit < 0) return;
+    accumulator = (accumulator << 5) | (digit % 32);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[index] = (accumulator >>> bits) & 255;
+      index++;
+      accumulator &= (1 << bits) - 1;
+    }
+  }
+  return bytes;
+}
+
+// =============================================================================
+// NANOID
+// =============================================================================
+
+/** The nanoid as long as `random`: each byte selects one character. */
+export function bytesToNanoid(random: Uint8Array): string {
+  let id = "";
+  for (const byte of random) id += NANOID_ALPHABET.charAt(byte & 63);
+  return id;
+}
+
+// =============================================================================
+// KSUID
+// =============================================================================
+
+/**
+ * Assemble a KSUID: a 32-bit big-endian count of seconds since
+ * 2014-05-13T16:53:20Z followed by a 128-bit payload.
+ *
+ * The timestamp is given as a UNIX second — the offset epoch is this format's
+ * private business, and a caller that had to subtract it would be a second
+ * owner of the same constant.
+ */
+export function ksuidBytes(
+  unixSeconds: number,
+  payload: Uint8Array
+): Uint8Array {
+  return timestampedBytes(unixSeconds - KSUID_EPOCH_SECONDS, 4, payload);
+}
+
+/**
+ * The canonical text of 20 KSUID bytes: exactly 27 base62 characters, padded
+ * with leading `0`s. The width is fixed rather than minimal, because a KSUID
+ * that shortened itself for a small timestamp would stop sorting.
+ */
+export function bytesToKsuid(bytes: Uint8Array): string {
+  let value = BigInt(`0x${bytesToHex(bytes)}`);
+  let text = "";
+  for (let index = 0; index < KSUID_TEXT_LENGTH; index++) {
+    text = BASE62.charAt(Number(value % BASE62_RADIX)) + text;
+    value /= BASE62_RADIX;
+  }
+  return text;
+}
+
+/**
+ * The canonical text of the largest value 20 bytes hold. Every KSUID text is
+ * at most this, and a 27-character base62 text above it names no KSUID.
+ *
+ * Because {@link BASE62} is in ASCII order and the width is fixed, "at most" is
+ * a plain BYTE-wise string comparison — which is how a caller that cannot run
+ * {@link ksuidToBytes}, such as SQL over a legacy text column, asks it. Under a
+ * collation that folds case it is not: `a` sorts before `V` there.
+ */
+export const KSUID_MAX_TEXT = "aWgEPTl1tmebfsQzFP4bxwgy80V";
+
+/**
+ * The 20 bytes a canonical KSUID text names, or `undefined`.
+ *
+ * Base62 is case-SENSITIVE — `A` and `a` are different digits — so there is no
+ * alias to normalize. 27 base62 characters can express more than 2^160 values;
+ * one that does names no 20-byte identifier and is refused.
+ */
+export function ksuidToBytes(text: string): Uint8Array | undefined {
+  if (text.length !== KSUID_TEXT_LENGTH) return;
+  let value = 0n;
+  for (const char of text) {
+    const digit = BASE62.indexOf(char);
+    if (digit < 0) return;
+    value = value * BASE62_RADIX + BigInt(digit);
+  }
+  if (value >= KSUID_EXCLUSIVE_MAX) return;
+  const bytes = new Uint8Array(KSUID_BYTE_LENGTH);
+  for (let index = KSUID_BYTE_LENGTH - 1; index >= 0; index--) {
+    bytes[index] = Number(value & 0xffn);
+    value >>= 8n;
+  }
+  return bytes;
+}

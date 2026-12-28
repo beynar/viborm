@@ -6,17 +6,16 @@ import { ValidationError } from "@errors";
 import { init as upstreamCuid2 } from "@paralleldrive/cuid2";
 import { string } from "@schema/scalars";
 import { isGeneratorDefault } from "@schema/scalars/common";
-import {
-  createCuid2,
-  createUlidGenerator,
-} from "@schema/scalars/string/autogenerate";
+import { createCuid2 } from "@schema/scalars/string/autogenerate";
 import {
   KSUID_EPOCH_SECONDS,
   ksuidToBytes,
   ULID_RANDOM_LENGTH,
+  ulidBytes,
   ulidToBytes,
   uuidToBytes,
 } from "@validation/primitives/id-formats";
+import { createUlidGenerator } from "@validation/primitives/id-formats-core";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 const NANOID_ALPHABET =
@@ -234,12 +233,18 @@ describe("id", () => {
 describe("ulid monotonicity", () => {
   const fixedRandom = (fill: number) => (length: number) =>
     new Uint8Array(length).fill(fill);
+  const sequence = (now: () => number, draw: (length: number) => Uint8Array) =>
+    createUlidGenerator(
+      ulidBytes,
+      draw,
+      () => {
+        throw new RangeError("exhausted");
+      },
+      now
+    );
 
   test("same-millisecond calls increment the random block", () => {
-    const next = createUlidGenerator({
-      now: () => 1_469_918_176_385,
-      random: fixedRandom(0),
-    });
+    const next = sequence(() => 1_469_918_176_385, fixedRandom(0));
     const first = next();
     const second = next();
     const third = next();
@@ -252,10 +257,10 @@ describe("ulid monotonicity", () => {
   });
 
   test("a carry crosses byte boundaries", () => {
-    const next = createUlidGenerator({
-      now: () => 1,
-      random: () => Uint8Array.from([0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]),
-    });
+    const next = sequence(
+      () => 1,
+      () => Uint8Array.from([0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff])
+    );
     next();
     expect(ulidToBytes(next())?.slice(6)).toEqual(
       Uint8Array.from([0, 0, 0, 0, 0, 0, 0, 1, 0, 0])
@@ -264,10 +269,7 @@ describe("ulid monotonicity", () => {
 
   test("a clock that moves backwards never emits a smaller identifier", () => {
     let clock = 1_600_000_000_000;
-    const next = createUlidGenerator({
-      now: () => clock,
-      random: fixedRandom(0),
-    });
+    const next = sequence(() => clock, fixedRandom(0));
     const first = next();
     clock = 1000;
     const second = next();
@@ -279,10 +281,7 @@ describe("ulid monotonicity", () => {
 
   test("a fresh millisecond draws a fresh block instead of incrementing", () => {
     let clock = 10;
-    const next = createUlidGenerator({
-      now: () => clock,
-      random: fixedRandom(7),
-    });
+    const next = sequence(() => clock, fixedRandom(7));
     next();
     clock = 11;
     expect(ulidToBytes(next())?.slice(6)).toEqual(
@@ -291,15 +290,29 @@ describe("ulid monotonicity", () => {
   });
 
   test("exhausting the random block refuses instead of going backwards", () => {
-    const next = createUlidGenerator({
-      now: () => 5,
-      random: fixedRandom(0xff),
-    });
+    const next = sequence(() => 5, fixedRandom(0xff));
     expect(ulidToBytes(next())?.slice(6)).toEqual(
       new Uint8Array(ULID_RANDOM_LENGTH).fill(0xff)
     );
-    expect(() => next()).toThrowError(ValidationError);
-    expect(() => next()).toThrowError(ULID_EXHAUSTED);
+    // Twice: a refusal leaves the sequence where it was.
+    expect(() => next()).toThrowError(RangeError);
+    expect(() => next()).toThrowError(RangeError);
+  });
+
+  test("a declared ulid names its builder where the block is exhausted", async () => {
+    // The sequence is the process's and holds its clock, so this one belongs
+    // to a module loaded while the clock stands still.
+    vi.useFakeTimers();
+    vi.resetModules();
+    const fresh = await import("@schema/scalars");
+    vi.spyOn(crypto, "getRandomValues").mockImplementation((bytes) => {
+      (bytes as Uint8Array).fill(0xff);
+      return bytes;
+    });
+    const next = () => String(fresh.string().ulid().id()["~"].state.default());
+    next();
+    expect(next).toThrowError(ULID_EXHAUSTED);
+    expect(next).toThrowError("s.string().ulid");
   });
 
   test("one sequence is shared by every ulid field in the process", () => {

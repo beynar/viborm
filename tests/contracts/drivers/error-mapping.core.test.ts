@@ -977,6 +977,65 @@ describe("normalizeDriverError fixtures", () => {
     expect(userError).not.toBeInstanceOf(NestedWriteAssertionError);
   });
 
+  test("a program's guard is told by the number its message keeps", () => {
+    const guard = (failure: string) =>
+      `SELECT CASE WHEN EXISTS (SELECT 1) THEN 1 ELSE ${failure} END AS "__viborm_assert__"`;
+    const postgres = guard("CAST((SELECT '__viborm_assert__7') AS integer)");
+    const sqlite = guard("json_extract('{}', '__viborm_assert__7')");
+    const mysql = guard("LENGTH(UUID_TO_BIN('__viborm_assert__7'))");
+    for (const [driverName, query, message] of [
+      [
+        "pg",
+        postgres,
+        'invalid input syntax for type integer: "__viborm_assert__7"',
+      ],
+      [
+        "pg",
+        postgres,
+        "syntaxe en entrée invalide pour le type integer : « __viborm_assert__7 »",
+      ],
+      [
+        "mysql2",
+        mysql,
+        "Incorrect string value: '__viborm_assert__7' for function uuid_to_bin",
+      ],
+      ["sqlite3", sqlite, "bad JSON path: '__viborm_assert__7'"],
+      [
+        "d1",
+        sqlite,
+        "D1_ERROR: JSON path error near '__viborm_assert__7': SQLITE_ERROR",
+      ],
+    ] as const) {
+      const failed = normalizeDriverError(new Error(message), {
+        driverName,
+        query,
+      });
+      expect(failed).toBeInstanceOf(NestedWriteAssertionError);
+      expect(failed.message).toContain("__viborm_assert__7");
+      // Another failure of the same statement, whose driver repeats it.
+      expect(
+        normalizeDriverError(new Error(`timed out: ${query}`), {
+          driverName,
+          query,
+        })
+      ).not.toBeInstanceOf(NestedWriteAssertionError);
+      // A value of the caller's own that says what a guard's failure does.
+      expect(
+        normalizeDriverError(
+          new Error("Duplicate entry '__viborm_assert__7' for key 'PRIMARY'"),
+          { driverName, query }
+        )
+      ).not.toBeInstanceOf(NestedWriteAssertionError);
+      // The same words, of a value in a statement that is no guard.
+      expect(
+        normalizeDriverError(new Error(message), {
+          driverName,
+          query: "SELECT CAST($1 AS integer)",
+        })
+      ).not.toBeInstanceOf(NestedWriteAssertionError);
+    }
+  });
+
   test("a judged write's refusal is its sentinel's failure alone, on every dialect (E5.6)", () => {
     const judged =
       'UPDATE "item" SET "folderId" = ? WHERE "id" IN (SELECT "q0"."id" FROM "item" AS "q0" HAVING MIN((SELECT CASE WHEN 1 THEN 1 ELSE 0 END AS "__viborm_judged__")) = 1)';

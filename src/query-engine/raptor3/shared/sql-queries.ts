@@ -51,7 +51,7 @@ import {
   validateIsoDate,
   validateIsoTime,
   validateIsoTimestamp,
-} from "@validation/primitives/iso";
+} from "@validation/primitives/iso-core";
 import type { NormalizedRecurrence } from "@validation/relations/recurrence";
 import { SqlSlot } from "../../../sql/slot";
 import {
@@ -168,7 +168,7 @@ const PLAIN_INSERT_SCALARS = new Set(
   "string int number boolean bigint blob enum".split(" ")
 );
 
-interface Page {
+export interface Page {
   readonly o?: Sql;
   readonly j?: Sql[];
   readonly l?: Sql;
@@ -529,7 +529,7 @@ export class SqlQueries extends Queries {
     return this.domainOf(model, purpose);
   }
   #sv(scalar: PreparedScalar, value: unknown, id?: IdentifierColumn): Sql {
-    return this.#scalarValue(scalar.physical.scalar, value, scalar.field, id);
+    return this.scalarValue(scalar.physical.scalar, value, scalar.field, id);
   }
   #sc(model: AnyModel, field: string): PreparedScalar {
     return this.scalar(model, field);
@@ -1288,7 +1288,7 @@ export class SqlQueries extends Queries {
     }
   }
   #fv(model: AnyModel, field: string, value: unknown): Sql {
-    return this.#scalarValue(
+    return this.scalarValue(
       this.#ph(model, field).scalar,
       value,
       field,
@@ -1317,9 +1317,9 @@ export class SqlQueries extends Queries {
             ? callerText(this.settle(value))
             : lit(value);
     }
-    return (value: unknown): Sql => this.#scalarValue(scalar, value, field, id);
+    return (value: unknown): Sql => this.scalarValue(scalar, value, field, id);
   }
-  #scalarValue(
+  protected scalarValue(
     scalar: Scalar,
     value: unknown,
     field: string,
@@ -1643,12 +1643,12 @@ export class SqlQueries extends Queries {
       const excluded = (this.excluded ??= []);
       excluded.push(predicate.layer);
       try {
-        return this.#lowerPredicate(resolved, alias);
+        return this.lowerPredicate(resolved, alias);
       } finally {
         excluded.pop();
       }
     }
-    if (predicate.kind !== "and") return this.#lowerPredicate(predicate, alias);
+    if (predicate.kind !== "and") return this.lowerPredicate(predicate, alias);
     const { predicates } = predicate;
     if (predicates.length === 1) {
       const only = this.#lowerStated(predicates[0]!, alias);
@@ -1744,18 +1744,18 @@ export class SqlQueries extends Queries {
       )
     );
   }
-  #apart(predicate: PreparedPredicate, alias?: string): Sql {
+  protected apart(predicate: PreparedPredicate, alias?: string): Sql {
     const frame = this.#frames.at(-1);
     const joins = frame?.j;
-    if (!joins) return this.#lowerPredicate(predicate, alias);
+    if (!joins) return this.lowerPredicate(predicate, alias);
     frame!.j = undefined;
     try {
-      return this.#lowerPredicate(predicate, alias);
+      return this.lowerPredicate(predicate, alias);
     } finally {
       frame!.j = joins;
     }
   }
-  #lowerPredicate(predicate: PreparedPredicate, alias?: string): Sql {
+  protected lowerPredicate(predicate: PreparedPredicate, alias?: string): Sql {
     // biome-ignore lint/style/useDefaultSwitchClause: the prepared predicate union is exhaustive; a default would be dead code.
     switch (predicate.kind) {
       case "and":
@@ -1763,12 +1763,12 @@ export class SqlQueries extends Queries {
         return this.#lowerStated(predicate, alias) ?? this.#true;
       case "or":
         return balancedOr(
-          predicate.predicates.map((member) => this.#apart(member, alias)),
+          predicate.predicates.map((member) => this.apart(member, alias)),
           (arms) => this.#or(...arms)
         );
       case "not":
         return this.#not(
-          this.#opposite(() => this.#apart(predicate.predicate, alias))
+          this.#opposite(() => this.apart(predicate.predicate, alias))
         );
       case "always":
         return predicate.value ? this.#true : this.#false;
@@ -1777,7 +1777,7 @@ export class SqlQueries extends Queries {
           ? this.#true
           : this.#false;
       case "operation":
-        return this.#lowerOperation(this.#bound(predicate), alias);
+        return this.lowerOperation(this.#bound(predicate), alias);
       case "relation":
         return this.#lowerRelationPredicate(predicate, alias);
       case "exists":
@@ -1865,7 +1865,7 @@ export class SqlQueries extends Queries {
       ? this.#preparedColumn(target.scalar, alias)
       : this.#aggregateExpression(target.aggregate, target.scalar, alias);
   }
-  #lowerOperation(predicate: BoundOperation, alias?: string): Sql {
+  protected lowerOperation(predicate: BoundOperation, alias?: string): Sql {
     const op = this.#op;
     const ex = this.#ex;
     const arr = this.#ar;
@@ -2471,8 +2471,8 @@ export class SqlQueries extends Queries {
         body &&
         this.#inside(enclosing, () =>
           quant === "none" || quant === "isNot"
-            ? this.#opposite(() => this.#lowerPredicate(body, childAlias))
-            : this.#lowerPredicate(body, childAlias)
+            ? this.#opposite(() => this.lowerPredicate(body, childAlias))
+            : this.lowerPredicate(body, childAlias)
         );
     } finally {
       this.#frames.pop();
@@ -2485,7 +2485,7 @@ export class SqlQueries extends Queries {
           predicate.linkFields!,
           "filter"
         );
-      const held = this.#lowerPredicate(predicate.link, linkAlias);
+      const held = this.lowerPredicate(predicate.link, linkAlias);
       nested = nested ? this.#and(nested, held) : held;
     }
     const deeper = Boolean(body && readsRelation(body));
@@ -2990,7 +2990,7 @@ export class SqlQueries extends Queries {
     let stated: Sql[];
     try {
       stated = predicate.predicate
-        ? [this.#lowerPredicate(predicate.predicate, child)]
+        ? [this.lowerPredicate(predicate.predicate, child)]
         : [];
     } finally {
       this.#frames.pop();
@@ -3113,7 +3113,7 @@ export class SqlQueries extends Queries {
       })
     );
   }
-  #lowerOrder(terms: readonly OrderTerm[]): Sql | undefined {
+  protected lowerOrder(terms: readonly OrderTerm[]): Sql | undefined {
     if (terms.length === 0) return undefined;
     const ob = this.#ob;
     return listed(
@@ -3259,7 +3259,7 @@ export class SqlQueries extends Queries {
       const distance = spec._distance as Input;
       const point = state.type === "point";
       // Under servable (approximate) vector ordering, keep the bare column so
-      // HNSW/IVFFlat remains eligible; `#page` ANDs any read gate into WHERE.
+      // HNSW/IVFFlat remains eligible; `page` ANDs any read gate into WHERE.
       const distanceColumn =
         servable && state.type === "vector"
           ? this.#col(model, field, alias)
@@ -3341,7 +3341,7 @@ export class SqlQueries extends Queries {
       true
     );
   }
-  #page(
+  protected page(
     model: AnyModel,
     args: Pick<
       Partial<Arguments>,
@@ -3374,9 +3374,9 @@ export class SqlQueries extends Queries {
     const presented = backward ? reverseOrder(terms) : terms;
     const distinct = (args.distinct?.length ?? 0) > 0;
     return {
-      o: this.#lowerOrder(presented),
+      o: this.lowerOrder(presented),
       j: joins?.[1].length ? joins[1] : undefined,
-      do: backward && distinct ? this.#lowerOrder(terms) : undefined,
+      do: backward && distinct ? this.lowerOrder(terms) : undefined,
       dr:
         distinct && terms.length > 0
           ? this.#distinctOrder(terms, presented, model)
@@ -3425,7 +3425,7 @@ export class SqlQueries extends Queries {
       keys: listed(
         terms.map((term, index) => this.#named(term.e, names[index]!))
       ),
-      orderBy: this.#lowerOrder(
+      orderBy: this.lowerOrder(
         presented.map((term, index) => ({
           ...term,
           e: this.#escaped(names[index]!),
@@ -3711,7 +3711,7 @@ export class SqlQueries extends Queries {
       const rawWhere = this.#all([baseFilter, armWhereExtra]);
       // Vector arms with approximate:true use bare distance ORDER BY without
       // trailing PK so HNSW/IVFFlat index scans remain eligible.
-      const rawOrder = this.#lowerOrder([
+      const rawOrder = this.lowerOrder([
         sortKey(
           rawOrderExpr ?? valExpr,
           rawOrderDesc ?? desc,
@@ -3736,7 +3736,7 @@ export class SqlQueries extends Queries {
       ctes.push({ name: rawName, query: rawQuery, materialized: true });
 
       const rawValCol = this.#qcol(rawName, valAlias);
-      const rnOrder = this.#lowerOrder([
+      const rnOrder = this.lowerOrder([
         sortKey(rawValCol, desc, "last", true),
         ...keyAliases.map((_, idx) =>
           sortKey(kCol(rawName, idx), false, "last", false)
@@ -3808,7 +3808,7 @@ export class SqlQueries extends Queries {
       );
       const terms = scoreDescOrder(fusedName);
       const distPage: Page = {
-        o: this.#lowerOrder(terms),
+        o: this.lowerOrder(terms),
         d: listed(
           distinctFields.map((f) => this.#operand(model, f, distAlias))
         ),
@@ -3837,7 +3837,7 @@ export class SqlQueries extends Queries {
           this.#qcol(fusedName, "_score"),
         ]),
         from: this.#escaped(fusedName),
-        orderBy: this.#lowerOrder(scoreDescOrder(fusedName)),
+        orderBy: this.lowerOrder(scoreDescOrder(fusedName)),
         limit: args.take === undefined ? undefined : this.#val(take),
         offset: args.skip === undefined ? undefined : this.#val(skip),
       });
@@ -3914,7 +3914,7 @@ export class SqlQueries extends Queries {
       columns: listed(projection),
       from: this.#escaped(winName),
       joins: outerJoins,
-      orderBy: this.#lowerOrder(scoreDescOrder(winName)),
+      orderBy: this.lowerOrder(scoreDescOrder(winName)),
     });
 
     const shared = this.#shared;
@@ -3978,7 +3978,7 @@ export class SqlQueries extends Queries {
     try {
       page = controls.unique
         ? UNIQUE_PAGE
-        : this.#page(
+        : this.page(
             model,
             args,
             alias,
@@ -4257,7 +4257,7 @@ export class SqlQueries extends Queries {
     shapeFields: Record<string, Shape | Leaf>
   ): Query {
     const inner = this.rootAlias();
-    const page = this.#page(model, this.#ordered(model, args), inner, "root");
+    const page = this.page(model, this.#ordered(model, args), inner, "root");
     const filter = this.lowerWhere(model, args.where, inner);
     const aggregate = (alias: string, from: Sql, where?: Sql): Query => ({
       sql: this.#selectSql({
@@ -4333,9 +4333,9 @@ export class SqlQueries extends Queries {
               field,
               split
                 ? this.#jArr(
-                    split
-                      .sql(this.#preparedColumn(scalar!, alias))
-                      .parts.map((part) => this.#carriedValue(leaf, part))
+                    split(this.#preparedColumn(scalar!, alias)).parts.map(
+                      (part) => this.#carriedValue(leaf, part)
+                    )
                   )
                 : this.#carriedValue(
                     leaf,
@@ -4348,9 +4348,9 @@ export class SqlQueries extends Queries {
     });
   }
   #splitSumSql(scalar: PreparedScalar, column: Sql): SplitSumSql | undefined {
-    return this.spSum(
-      this.aggregateLeaf(scalar.model, "_sum", scalar.field)
-    )?.sql(column);
+    return this.spSum(this.aggregateLeaf(scalar.model, "_sum", scalar.field))?.(
+      column
+    );
   }
   #aggregateExpression(
     aggregate: Aggregate,
@@ -4797,7 +4797,7 @@ export class SqlQueries extends Queries {
       }
       window = unordered
         ? UNIQUE_PAGE
-        : this.#page(edge.target, nested, childAlias, "related");
+        : this.page(edge.target, nested, childAlias, "related");
       bounded = window.l !== undefined || window.f !== undefined;
       distinct = Boolean(window.d);
       gated = bounded || distinct;
@@ -5263,7 +5263,7 @@ export class SqlQueries extends Queries {
         : keys.indexOf(term.f)
     );
     const joins = keyed.includes(-1);
-    const siblingOrder = this.#lowerOrder(
+    const siblingOrder = this.lowerOrder(
       joins
         ? order
         : order.map((term, index) => ({
@@ -5419,12 +5419,12 @@ export class SqlQueries extends Queries {
         where: rows.where,
         groupBy: listed(by.map(({ field }) => key(field))),
         having: args.having
-          ? this.#lowerPredicate(
+          ? this.lowerPredicate(
               this.#prepareHaving(model, args.having as Input),
               alias
             )
           : undefined,
-        orderBy: this.#lowerOrder(
+        orderBy: this.lowerOrder(
           this.grpOrd(model, args.orderBy, alias, grouped, periods)
         ),
         limit: args.take === undefined ? undefined : this.#val(args.take),

@@ -21,9 +21,11 @@ import type {
   QueryResult,
 } from "@drivers/types";
 import {
+  QueryEngineError,
   QueryError,
   retainWriteOutcomeFailure,
   TransactionError,
+  UnsupportedOperationError,
   VibORMErrorCode,
 } from "@errors";
 import { type AnyModel, getModelKeyCatalog } from "@schema/model";
@@ -34,9 +36,13 @@ import {
 } from "../../bind-budget";
 import type { PreparedBatchOperation } from "../../types";
 import type { Sent, Statement } from "../write/send";
+import {
+  InvalidRelationResult,
+  InvalidScalarResult,
+  RecursiveOutputOverBudget,
+} from "./decoder";
 import { InsertValue } from "./insert-value";
 import {
-  InvalidScalarResult,
   type PreparedProjection,
   type Queries,
   type Query,
@@ -182,10 +188,9 @@ export class SqlOperationContext {
 
   /** The failure a caller sees: a value the result could not hold says so in the call's words. */
   failure(error: unknown): unknown {
+    const { operation, modelName: model } = this;
     if (error instanceof InvalidScalarResult) {
       const driver = this.driver.driverName;
-      const model = this.modelName;
-      const operation = this.operation;
       const { scalarType, reason } = error;
       return new QueryError(
         `"${operation}" invalid ${scalarType} result: ${reason}.`,
@@ -195,8 +200,25 @@ export class SqlOperationContext {
         }
       );
     }
+    if (error instanceof RecursiveOutputOverBudget) {
+      const { relation, limit } = error;
+      const feature = "recursive output budget";
+      return new UnsupportedOperationError(
+        `'${operation}' exceeded maxOccurrences (${limit}) on '${relation}'.`,
+        { meta: { model, operation, relation, feature } }
+      );
+    }
+    if (error instanceof InvalidRelationResult) {
+      const { message, cyclic: relation } = error;
+      const feature = "cyclic recursive traversal";
+      return relation === undefined
+        ? new QueryEngineError(message)
+        : new UnsupportedOperationError(message, {
+            meta: { relation, feature },
+          });
+    }
     return error instanceof Error && "refusal" in error
-      ? (error as Error & ResultRefusal).refusal(this.operation, this.modelName)
+      ? (error as Error & ResultRefusal).refusal(operation, model)
       : error;
   }
 

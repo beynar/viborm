@@ -18,14 +18,16 @@ import { array } from "../../primitives/array";
 import { boolean } from "../../primitives/boolean";
 import { decimal } from "../../primitives/decimal";
 import { enum_ } from "../../primitives/enum";
-import { createSchema, fail, ok } from "../../primitives/helpers";
+import { createSchema, fail } from "../../primitives/helpers";
 import { lazyRef } from "../../primitives/lazy";
 import { literal } from "../../primitives/literal";
 import { number } from "../../primitives/number";
 import { object } from "../../primitives/object";
 import { optional } from "../../primitives/optional";
+import { valueNodeOr } from "../../primitives/parameter";
 import { entriesFromKeys, fromKeys } from "../../primitives/record";
 import { refused } from "../../primitives/refused";
+import { ok } from "../../primitives/result";
 import { shorthandArray } from "../../primitives/shorthand";
 import { termOrList } from "../../primitives/single-or-array";
 import { union } from "../../primitives/union";
@@ -43,6 +45,7 @@ import {
   decimalListOrderByRefusalSchema,
   isOrderableScalarState,
   type OrderableScalarKeys,
+  orderEnum,
   refuseRankOrderBy,
   type SortOrderSchema,
   sortOrderSchema,
@@ -565,8 +568,13 @@ export type HavingSchema<
   { optional: true }
 >;
 
-const buildAggregateFilterOps = (op: V.Schema, nul: V.Schema) => {
-  const list = array(op);
+/** The operators of one aggregate, `operand` stating its values and their null. */
+const buildAggregateFilterOps = (
+  operand: (options?: { nullable: true }) => V.Schema
+) => {
+  const nul = valueNodeOr(operand({ nullable: true }));
+  const op = valueNodeOr(operand());
+  const list = valueNodeOr(array(op));
   return object(
     {
       equals: nul,
@@ -582,10 +590,7 @@ const buildAggregateFilterOps = (op: V.Schema, nul: V.Schema) => {
   );
 };
 
-const numericFilterOps = buildAggregateFilterOps(
-  number(),
-  number({ nullable: true })
-);
+const numericFilterOps = buildAggregateFilterOps(number);
 
 const aggregateNullFilter = object(
   { equals: literal(null), not: literal(null) },
@@ -626,9 +631,8 @@ const listHavingSchema = (filter: V.Schema): V.Schema => {
 };
 
 const decimalFilterOps = (descriptor: DecimalDescriptor) =>
-  buildAggregateFilterOps(
-    decimal({ decimal: descriptor }),
-    decimal({ decimal: descriptor, nullable: true })
+  buildAggregateFilterOps((options) =>
+    decimal({ decimal: descriptor, ...options })
   );
 
 const havingAggObject = (_avg: V.Schema, _sum: V.Schema, extreme: V.Schema) =>
@@ -802,8 +806,6 @@ export type GroupByOrderBySchema<M extends AnyModel> = V.Object<
     } & AggregateOrderSchemas<M, OrderDirectionSchema>
 >;
 
-const orderDirection = enum_(["asc", "desc"]);
-
 export const getGroupByOrderBySchema = <M extends AnyModel>(
   model: M
 ): GroupByOrderBySchema<M> => {
@@ -822,8 +824,8 @@ export const getGroupByOrderBySchema = <M extends AnyModel>(
 
   return object({
     ...entries,
-    _count: fromKeys(["_all", ...allScalarKeys], orderDirection),
-    ...getAggregateOrderSchemas(model, orderDirection),
+    _count: fromKeys(["_all", ...allScalarKeys], orderEnum),
+    ...getAggregateOrderSchemas(model, orderEnum),
   }) as GroupByOrderBySchema<M>;
 };
 

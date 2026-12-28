@@ -10,13 +10,14 @@ import type {
 import type { RelationState } from "@schema/relation/types";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
 import { boolean } from "../primitives/boolean";
-import { createSchema, fail, ok, validateSchema } from "../primitives/helpers";
+import { createSchema, fail, validateSchema } from "../primitives/helpers";
 import { lazy } from "../primitives/lazy";
 import { maybeNullable } from "../primitives/nullable";
 import { object } from "../primitives/object";
 import { optional } from "../primitives/optional";
 import { writtenDepth } from "../primitives/parameter";
 import { refused } from "../primitives/refused";
+import { ok } from "../primitives/result";
 import { coerce } from "../primitives/transform";
 import type { V } from "../primitives/v";
 import type { VibSchema } from "../types";

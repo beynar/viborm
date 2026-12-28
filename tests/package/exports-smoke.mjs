@@ -125,6 +125,8 @@ assertWorkerSafeBuiltGraph([
   "./on",
   "./ordering",
   "./better-auth",
+  "./program",
+  "./program/run",
 ]);
 
 function requireRuntimeFunction(exportName, member) {
@@ -144,6 +146,12 @@ function requireRuntimeAbsence(exportName, member) {
 }
 
 requireRuntimeFunction(".", "extension");
+requireRuntimeFunction("./program", "define");
+requireRuntimeFunction("./program", "checkPrograms");
+requireRuntimeAbsence("./program", "isProgramError");
+requireRuntimeFunction("./program/run", "run");
+requireRuntimeFunction("./program/run", "runMany");
+requireRuntimeFunction("./program/run", "isProgramError");
 requireRuntimeAbsence(".", "defineExtension");
 for (const member of [
   "getOperationPayloadSchema",

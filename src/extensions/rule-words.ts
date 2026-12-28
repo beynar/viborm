@@ -5,10 +5,10 @@
  * every other word of a rule or a default is: a value that carries what
  * applies it ({@link CarriedValue}).
  */
+import type { ConditionTest } from "@adapters/shared/condition-holds";
 import type { Schema } from "@client/types";
 import {
   Condition,
-  type ConditionTest,
   Existence,
   OuterColumn,
   Parameter,

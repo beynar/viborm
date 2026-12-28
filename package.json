@@ -299,6 +299,16 @@
       "import": "./dist/better-auth.mjs",
       "default": "./dist/better-auth.mjs"
     },
+    "./program": {
+      "types": "./dist/program.d.mts",
+      "import": "./dist/program.mjs",
+      "default": "./dist/program.mjs"
+    },
+    "./program/run": {
+      "types": "./dist/program/run.d.mts",
+      "import": "./dist/program/run.mjs",
+      "default": "./dist/program/run.mjs"
+    },
     "./adapters": {
       "types": "./dist/adapters.d.mts",
       "import": "./dist/adapters.mjs",
@@ -372,6 +382,7 @@
     "test:coverage:cache": "node --max-old-space-size=768 scripts/run-coverage.mjs cache",
     "test:coverage:migrations": "node --max-old-space-size=768 scripts/run-coverage.mjs migrations",
     "test:coverage:better-auth": "node --max-old-space-size=768 scripts/run-coverage.mjs better-auth",
+    "test:coverage:program": "node --max-old-space-size=768 scripts/run-coverage.mjs program",
     "test:coverage:policy": "node scripts/run-node-safe.mjs 512 60000 scripts/coverage-policy.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/bounded-process.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/test-run-lock.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/raptor3-refusal-census.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/release-studio.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/oracle-confidence.test.mjs && node scripts/run-node-safe.mjs 512 60000 scripts/skill-check.test.mjs",
     "skill:check": "node scripts/skill-check.mjs",
     "test:package": "pnpm package:build && VIBORM_PACKAGE_PART=runtime node scripts/run-vitest-safe.mjs run --config vitest.workspace.ts --project=package && VIBORM_PACKAGE_PART=types node scripts/run-vitest-safe.mjs run --config vitest.workspace.ts --project=package",
@@ -392,6 +403,7 @@
     "test:layer:migrations": "node scripts/run-layer-core.mjs migrations",
     "test:layer:permissions": "node scripts/run-layer-core.mjs permissions",
     "test:layer:better-auth": "node scripts/run-layer-core.mjs better-auth",
+    "test:layer:program": "node scripts/run-layer-core.mjs program",
     "test:layer:studio": "node scripts/run-layer-core.mjs studio",
     "bench": "node scripts/run-vitest-safe.mjs --heap-limit-mb=768 --rss-limit-mb=1536 --wall-limit-ms=1200000 bench --run",
     "bench:baseline": "node scripts/run-vitest-safe.mjs --heap-limit-mb=768 --rss-limit-mb=1536 --wall-limit-ms=1200000 bench --run --outputJson benchmarks/baseline.json",
@@ -670,6 +682,20 @@
       "gzip": true,
       "limit": "179.5 kB",
       "message": "The pg application with viborm/postgres/stream (`stream` + `streamBatches`): measured 175.41 kB gzipped (+1.34 kB over pg-representative 174.06 kB on Node 26; limit matches pg-representative headroom)."
+    },
+    {
+      "name": "program runner (viborm/program/run)",
+      "path": "node_modules/.cache/viborm-size/program-run.mjs",
+      "limit": "15 kB",
+      "gzip": true,
+      "message": "viborm/program/run as a Worker on D1 bundles it: run, its errors and d1Send. The plan is data and is not weighed. The ceiling is the runner's contract, not a measurement plus headroom: past it, something above the codecs came in."
+    },
+    {
+      "name": "program runner, all sends (viborm/program/run)",
+      "path": "node_modules/.cache/viborm-size/program-run-all.mjs",
+      "limit": "15 kB",
+      "gzip": true,
+      "message": "The whole entry viborm/program/run: the runner, its errors and the send helpers of its five clients, which an application that names one of them does not carry together."
     },
     {
       "name": "identifier generators only",

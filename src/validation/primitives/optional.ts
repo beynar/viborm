@@ -7,7 +7,8 @@ import type {
   VibSchema,
 } from "../types";
 import { isFunction } from "../value-guards";
-import { createSchema, ok } from "./helpers";
+import { createSchema } from "./helpers";
+import { ok } from "./result";
 
 // =============================================================================
 // Optional Schema

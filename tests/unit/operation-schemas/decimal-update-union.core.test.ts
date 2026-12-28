@@ -12,7 +12,7 @@
 
 import { decimal, int } from "@schema/scalars";
 import { type InferInput, type InferOutput, parse } from "@validation";
-import { DECIMAL_INPUT_REFUSAL } from "@validation/primitives/decimal-value";
+import { DECIMAL_INPUT_REFUSAL } from "@validation/primitives/decimal";
 import { type GetScalarSchemas, getScalarSchemas } from "@validation/scalars";
 import { describe, expect, expectTypeOf, test } from "vitest";
 

@@ -21,6 +21,7 @@ export default defineMeta({
     "streaming",
     "opt-ins",
     "transactions",
+    "programs",
     "raw-sql",
     "errors",
     "compatibility",

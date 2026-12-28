@@ -7,55 +7,25 @@ import type {
 import type { RelationState } from "@schema/relation/types";
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
 import { boolean } from "../primitives/boolean";
-import { createSchema, fail, ok } from "../primitives/helpers";
+import { createSchema, fail } from "../primitives/helpers";
 import { literal } from "../primitives/literal";
 import { validateInteger } from "../primitives/number";
 import { object } from "../primitives/object";
 import { optional } from "../primitives/optional";
 import { refused } from "../primitives/refused";
+import { ok } from "../primitives/result";
 import { coerce } from "../primitives/transform";
 import { union } from "../primitives/union";
 import type { V } from "../primitives/v";
 import type { ValidationResult, VibSchema } from "../types";
 import { isRecord } from "../value-guards";
+import type { NormalizedRecurrence } from "./recurrence-core";
 
-export interface NormalizedRecurrence {
-  readonly depth: number | false;
-  readonly cycles: "reject" | "prevent" | "allow";
-  /** A projection's own output budget, when its caller set one. */
-  readonly maxOccurrences?: number;
-  /**
-   * A filter's: its author states that the rows its predicate holds of, and
-   * the rows that reach them, are few ({@link SELECTIVE}).
-   */
-  readonly selective?: true;
-  /**
-   * A projection's: its caller states that each outer row's walk reaches few
-   * rows of the table ({@link PROJECTION_OPTIONS}).
-   */
-  readonly fewRows?: true;
-}
-
-/**
- * How many occurrences one recursive projection decodes under one outer row
- * unless its `recurse.maxOccurrences` says otherwise. An occurrence is one
- * output row: a node reached by several paths is counted once per path, which
- * is why a graph can outgrow it with few stored rows.
- */
-export const DEFAULT_MAX_OCCURRENCES = 10_000;
-
-/**
- * Whether an occurrence at `level` carries the repeated key — the outer slot's
- * own occurrences are level 1. It does at every level of an exhaustive
- * traversal and at every level before a numeric cutoff; at the cutoff the key
- * is absent. The decoder and the cache walker both read this one rule.
- */
-export function carriesRepeatedKey(
-  depth: number | false,
-  level: number
-): boolean {
-  return depth === false || level < depth;
-}
+export {
+  carriesRepeatedKey,
+  DEFAULT_MAX_OCCURRENCES,
+  type NormalizedRecurrence,
+} from "./recurrence-core";
 
 /**
  * A foreign-key traversal has no cycle policy to choose: it rejects every

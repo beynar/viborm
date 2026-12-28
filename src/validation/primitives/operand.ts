@@ -33,13 +33,13 @@ import { limitFilterDepth } from "./filter-depth";
 import {
   createSchema,
   fail,
-  ok,
   patchValidate,
   runValidate,
   validateSchema,
   withWrapped,
 } from "./helpers";
 import { valueNodeOf } from "./parameter";
+import { ok } from "./result";
 
 // =============================================================================
 // THE CALLBACK CONTEXT

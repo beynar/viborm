@@ -465,6 +465,7 @@ class DeferredRawOperation<T>
     rawTransactionOwner = Object.freeze({
       clientId: (operation) => operation.#engine.clientId,
       scopeId: (operation) => operation.#engine.scopeId,
+      bound: (operation) => operation.#engine.bound,
       model: () => "$raw",
       operation: (operation) => operation.#method,
       context: (operation) => operation.#context,

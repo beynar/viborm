@@ -7,12 +7,11 @@
  * so there is nothing here to snapshot or defend against.
  */
 
-import { isString } from "../value-guards";
 import {
   admitDecimal,
   canonicalDecimalText,
   type Decimal,
-  domainRefusal,
+  fitsDomain,
   fromCanonical,
   fromCoefficient,
   toCoefficient,
@@ -76,32 +75,6 @@ export const logicalToCoefficient = toCoefficient;
  */
 const COEFFICIENT_REGEX = /^(?:0|-?[1-9]\d*)$/;
 
-/**
- * Decode one untrusted unscaled coefficient at `scale`, or `undefined` when it
- * is outside the vocabulary or wider than `precision` digits. The length is
- * bounded before the `BigInt` is built.
- */
-function decodeCoefficient(
-  value: unknown,
-  scale: number,
-  precision?: number
-): Decimal | undefined {
-  if (!(isString(value) && COEFFICIENT_REGEX.test(value))) return undefined;
-  const digits = value.startsWith("-") ? value.length - 1 : value.length;
-  if (precision !== undefined && digits > precision) return undefined;
-  return fromCoefficient(BigInt(value), scale);
-}
-
-/** The canonical text of a decoded coefficient, or `undefined`. */
-function decodeCoefficientText(
-  value: unknown,
-  scale: number,
-  precision?: number
-): string | undefined {
-  const decoded = decodeCoefficient(value, scale, precision);
-  return decoded === undefined ? undefined : canonicalDecimalText(decoded);
-}
-
 // =============================================================================
 // PROVIDER TEXT DECODE
 // =============================================================================
@@ -109,61 +82,44 @@ function decodeCoefficientText(
 /** Physical decimal text emitted by PostgreSQL/MySQL: optional minus, no leading zero, optional fraction. */
 const PROVIDER_TEXT_REGEX = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 
-function decodeProviderText(
+/**
+ * One untrusted provider value, or `undefined` when it is outside its
+ * vocabulary, `scale` or `precision`; a SUM, which widens, states no precision.
+ *
+ * It answers what its vocabulary reads first, native text its canonical text
+ * and a coefficient its Decimal, so that {@link textOf} and {@link decimalOf}
+ * each convert the other one alone. A coefficient's length is bounded before
+ * its `BigInt` is built.
+ */
+function decodePhysical(
   value: unknown,
+  representation: DecimalPhysicalRepresentation,
   scale: number,
   precision = Number.POSITIVE_INFINITY
-): string | undefined {
-  if (!(isString(value) && PROVIDER_TEXT_REGEX.test(value))) return undefined;
+): string | Decimal | undefined {
+  if (typeof value !== "string") return undefined;
+  if (representation === "coefficient") {
+    const digits = value.startsWith("-") ? value.length - 1 : value.length;
+    return digits <= precision && COEFFICIENT_REGEX.test(value)
+      ? fromCoefficient(BigInt(value), scale)
+      : undefined;
+  }
+  if (!PROVIDER_TEXT_REGEX.test(value)) return undefined;
   const canonical = admitDecimal(value)!;
-  return domainRefusal(canonical, precision, scale) === undefined
-    ? canonical
-    : undefined;
+  return fitsDomain(canonical, precision, scale) ? canonical : undefined;
 }
 
-/**
- * Decode one scalar field value read back as native decimal text, or
- * `undefined` when the provider returned something outside the field's declared
- * domain or outside the physical vocabulary the adapter promised.
- *
- * The PostgreSQL/MySQL scalar-read half of the codec: a column declared
- * `NUMERIC(p,s)` cannot answer with more than `s` fractional digits or more
- * than `p` coefficient digits, so a value that does is a column the schema no
- * longer describes rather than a number to widen the field for.
- */
-export function decodeFieldScalar(
-  text: unknown,
-  descriptor: DecimalDescriptor
-): string | undefined {
-  return decodeProviderText(text, descriptor.scale, descriptor.precision);
-}
+const textOf = (decoded: string | Decimal | undefined): string | undefined =>
+  typeof decoded === "string" ? decoded : canonicalDecimalText(decoded);
 
-/**
- * Decode an aggregate SUM, which keeps the field's SCALE but is deliberately
- * NOT held to its precision: adding a million `precision: 10` rows produces a
- * legitimate answer wider than any single column. `undefined` means the
- * provider returned something that is not an exact decimal at this scale.
- */
-export function decodeWidenedSum(
-  value: unknown,
-  scale: number
-): string | undefined {
-  return decodeProviderText(value, scale);
-}
+const decimalOf = (
+  decoded: string | Decimal | undefined
+): Decimal | undefined =>
+  typeof decoded === "string" ? fromCanonical(decoded) : decoded;
 
 // =============================================================================
 // PROVIDER PHYSICAL REPRESENTATION
 // =============================================================================
-
-function encodePhysicalDecimalAtScale(
-  canonical: string,
-  scale: number,
-  representation: DecimalPhysicalRepresentation
-): string {
-  return representation === "coefficient"
-    ? toCoefficient(canonical, scale)
-    : canonical;
-}
 
 /**
  * Encode one trusted canonical logical value in the vocabulary selected by the
@@ -174,51 +130,24 @@ export function encodePhysicalDecimal(
   descriptor: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): string {
-  return encodePhysicalDecimalAtScale(
-    canonical,
-    descriptor.scale,
-    representation
-  );
-}
-
-function decodePhysical(
-  value: unknown,
-  scale: number,
-  representation: DecimalPhysicalRepresentation,
-  precision?: number
-): string | undefined {
-  return representation === "text"
-    ? decodeProviderText(value, scale, precision)
-    : decodeCoefficientText(value, scale, precision);
-}
-
-function materializePhysical(
-  value: unknown,
-  scale: number,
-  representation: DecimalPhysicalRepresentation,
-  precision?: number
-): Decimal | undefined {
-  if (representation === "coefficient") {
-    return decodeCoefficient(value, scale, precision);
-  }
-  const canonical = decodeProviderText(value, scale, precision);
-  return canonical === undefined ? undefined : fromCanonical(canonical);
+  return representation === "coefficient"
+    ? toCoefficient(canonical, descriptor.scale)
+    : canonical;
 }
 
 /**
  * Decode one untrusted provider scalar into canonical private logical text.
+ *
+ * A column declared `NUMERIC(p,s)` cannot answer outside the field's domain, so
+ * a value that does is a column the schema no longer describes rather than a
+ * number to widen the field for.
  */
 export function decodePhysicalDecimal(
   value: unknown,
-  descriptor: DecimalDescriptor,
+  { scale, precision }: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): string | undefined {
-  return decodePhysical(
-    value,
-    descriptor.scale,
-    representation,
-    descriptor.precision
-  );
+  return textOf(decodePhysical(value, representation, scale, precision));
 }
 
 /**
@@ -226,15 +155,10 @@ export function decodePhysicalDecimal(
  */
 export function materializePhysicalDecimal(
   value: unknown,
-  descriptor: DecimalDescriptor,
+  { scale, precision }: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): Decimal | undefined {
-  return materializePhysical(
-    value,
-    descriptor.scale,
-    representation,
-    descriptor.precision
-  );
+  return decimalOf(decodePhysical(value, representation, scale, precision));
 }
 
 /**
@@ -251,9 +175,9 @@ export function encodePhysicalDecimalListMembers(
   for (const [index, value] of values.entries()) {
     const canonical = admitDecimal(value);
     if (canonical === undefined) return undefined;
-    members[index] = encodePhysicalDecimalAtScale(
+    members[index] = encodePhysicalDecimal(
       canonical,
-      descriptor.scale,
+      descriptor,
       representation
     );
   }
@@ -261,35 +185,38 @@ export function encodePhysicalDecimalListMembers(
 }
 
 /**
- * Decode one provider list into canonical private logical members. Text means
- * a native array of exact decimal strings; coefficient means one JSON text
- * container of coefficient strings.
+ * Decode one provider list into canonical private logical members, order and
+ * multiplicity kept, or `undefined` when a member is outside its vocabulary.
+ * Text means a native array of exact decimal strings; coefficient means one
+ * JSON text container of coefficient strings.
  */
 export function decodePhysicalDecimalList(
   value: unknown,
   descriptor: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): string[] | undefined {
-  if (representation === "coefficient") {
-    return decodeDecimalListContainer(
-      value,
-      descriptor.scale,
-      descriptor.precision
-    );
-  }
   try {
-    if (!Array.isArray(value)) return undefined;
-    const length = value.length;
-    if (!Number.isSafeInteger(length) || length < 0) return undefined;
-    const members = new Array<string>(length);
-    for (let index = 0; index < length; index++) {
-      if (!Object.hasOwn(value, index)) return undefined;
-      const canonical = decodeFieldScalar(value[index], descriptor);
+    const container: unknown =
+      representation === "text"
+        ? value
+        : typeof value === "string"
+          ? JSON.parse(value)
+          : undefined;
+    if (!Array.isArray(container)) return undefined;
+    const members = new Array<string>(container.length);
+    for (let index = 0; index < members.length; index++) {
+      if (!Object.hasOwn(container, index)) return undefined;
+      const canonical = decodePhysicalDecimal(
+        container[index],
+        descriptor,
+        representation
+      );
       if (canonical === undefined) return undefined;
       members[index] = canonical;
     }
     return members;
   } catch {
+    // Malformed JSON, or an array whose own reads throw.
     return undefined;
   }
 }
@@ -303,7 +230,7 @@ export function decodePhysicalWidenedSum(
   descriptor: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): string | undefined {
-  return decodePhysical(value, descriptor.scale, representation);
+  return textOf(decodePhysical(value, representation, descriptor.scale));
 }
 
 /** Decode one widened SUM directly into its one fresh public Decimal. */
@@ -312,7 +239,7 @@ export function materializePhysicalWidenedSum(
   descriptor: DecimalDescriptor,
   representation: DecimalPhysicalRepresentation
 ): Decimal | undefined {
-  return materializePhysical(value, descriptor.scale, representation);
+  return decimalOf(decodePhysical(value, representation, descriptor.scale));
 }
 
 // =============================================================================
@@ -450,34 +377,6 @@ export function encodeDecimalListContainer(
   return JSON.stringify(canonicals.map((c) => toCoefficient(c, scale)));
 }
 
-/**
- * The canonical logical members of a physical list container, or `undefined`
- * when the container is not one this codec wrote: malformed JSON, a non-array
- * top level, a numeric token, `null`, or a member outside the coefficient
- * grammar. Order and multiplicity are preserved exactly.
- */
-export function decodeDecimalListContainer(
-  container: unknown,
-  scale: number,
-  precision?: number
-): string[] | undefined {
-  if (!isString(container)) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(container);
-  } catch {
-    return undefined;
-  }
-  if (!Array.isArray(parsed)) return undefined;
-  const members = new Array<string>(parsed.length);
-  for (const [index, member] of parsed.entries()) {
-    const canonical = decodeCoefficientText(member, scale, precision);
-    if (canonical === undefined) return undefined;
-    members[index] = canonical;
-  }
-  return members;
-}
-
 /** Domain diagnostics and catalog admission share the value descriptor owner. */
 export function describeDecimalDomain(descriptor: DecimalDescriptor): string {
   return `precision ${descriptor.precision}, scale ${descriptor.scale}`;
@@ -509,7 +408,7 @@ function readStoredDecimalInteger(value: unknown): number | undefined {
   const parsed =
     typeof value === "number"
       ? value
-      : isString(value) && STORED_DECIMAL_INTEGER.test(value)
+      : typeof value === "string" && STORED_DECIMAL_INTEGER.test(value)
         ? Number(value)
         : Number.NaN;
   return Number.isSafeInteger(parsed) ? parsed : undefined;

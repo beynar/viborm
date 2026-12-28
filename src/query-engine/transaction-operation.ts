@@ -4,6 +4,7 @@ import type {
   QueryResult,
 } from "@drivers/exports";
 import { InvalidTransactionInputError } from "@errors";
+import type { AdmittedArgs } from "@extensions/arguments";
 import type {
   AroundHandlers,
   PreparedQueryContext,
@@ -25,6 +26,8 @@ export interface MemberAround {
 export interface TransactionOperationOwner<Owner extends object = object> {
   clientId(owner: Owner): symbol;
   scopeId(owner: Owner): symbol;
+  /** What the view it was created on binds, if anything: both share a scope. */
+  bound(owner: Owner): AdmittedArgs | undefined;
   model(owner: Owner): string;
   operation(owner: Owner): string;
   context(owner: Owner): QueryExecutionContext;

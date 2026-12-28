@@ -4,7 +4,8 @@ import type {
   ValidationResult,
   VibSchema,
 } from "../types";
-import { createSchema, ok } from "./helpers";
+import { createSchema } from "./helpers";
+import { ok } from "./result";
 
 // =============================================================================
 // Nullable Schema

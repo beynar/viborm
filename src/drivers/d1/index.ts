@@ -49,7 +49,7 @@ import {
   unsupportedCallbackTransactionError,
 } from "../shared";
 import { refuseUnknownDriverConfigKeys } from "../shared/driver-options";
-import { parseSQLiteField } from "../shared/sqlite-utils";
+import { isStockSQLiteParser } from "../shared/sqlite-utils";
 import type {
   BatchQuery,
   CommittedBatchNotification,
@@ -181,10 +181,7 @@ function isD1PositionalCandidate(driver: AnyDriver): boolean {
     driver._execute === d1ExecuteEntry &&
     driver["execute"] === d1Execute &&
     driver["executeTypedStatement"] === d1TypedStatement &&
-    driver.result === sqliteResultParser &&
-    driver.result.parseField === parseSQLiteField &&
-    driver.result.parseRelation === undefined &&
-    driver.result.parseResult === undefined &&
+    isStockSQLiteParser(driver.result) &&
     s[0] === adapter &&
     s[1] === result &&
     s[2] === result.parseField &&

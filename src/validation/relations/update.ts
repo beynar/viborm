@@ -16,9 +16,10 @@ import type {
 import type { ResolvedSlot } from "@schema/validation/relation-resolution";
 import { refusingUndefinedOnlyWhere } from "@validation/model/args/bulk-write-where";
 import { boolean } from "../primitives/boolean";
-import { createSchema, fail, ok, validateSchema } from "../primitives/helpers";
+import { createSchema, fail, validateSchema } from "../primitives/helpers";
 import { lazy } from "../primitives/lazy";
 import { object } from "../primitives/object";
+import { ok } from "../primitives/result";
 import { singleOrArray } from "../primitives/single-or-array";
 import type { V } from "../primitives/v";
 import type { NestedCreateManySchema } from "./create";

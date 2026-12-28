@@ -134,6 +134,12 @@ const runtime = {
     // Better Auth adapter (viborm/better-auth): optional better-auth peer.
     "better-auth": "./src/better-auth/index.ts",
 
+    // Programs (viborm/program): compiles an operation once, with its client.
+    program: "./src/program/index.ts",
+    // Program runner (viborm/program/run): runs a compiled plan with no client,
+    // schema, driver or adapter in the bundle.
+    "program/run": "./src/program/run-entry.ts",
+
     // Adapters (internal, but exposed for advanced usage)
     adapters: "./src/adapters/index.ts",
 
@@ -565,6 +571,7 @@ const PUBLIC_CLASS_NAME_FILES = [
   "/src/cache/",
   "/src/adapters/databases/",
   "/src/migrations/storage/",
+  "/src/program/error.ts",
 ];
 
 // Keep runtime `Cls.name` / `instance.constructor.name` intact on publicly

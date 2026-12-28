@@ -66,6 +66,7 @@ export function bound(schema: StandardSchemaV1): unknown {
   return declared({
     admit: checkedBy(schema),
     bound: true,
+    schema,
     bind: bindArguments,
   });
 }

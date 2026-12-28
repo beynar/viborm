@@ -18,11 +18,11 @@ import {
   createSchema,
   fail,
   issuesUnder,
-  ok,
   validateSchema,
 } from "../primitives/helpers";
 import { object } from "../primitives/object";
 import { refused } from "../primitives/refused";
+import { ok } from "../primitives/result";
 import { singleOrArray } from "../primitives/single-or-array";
 import type { V } from "../primitives/v";
 import type { VibSchema } from "../types";

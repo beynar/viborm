@@ -40,11 +40,13 @@ import {
   ksuidToBytes,
   NANOID_ALPHABET,
   NANOID_DEFAULT_LENGTH,
+  NANOID_TEXT,
+  ULID_BYTE_LENGTH,
   UUID_BYTE_LENGTH,
   UUID_TEXT,
   ulidToBytes,
   uuidToBytes,
-} from "./id-formats";
+} from "./id-formats-core";
 
 // =============================================================================
 // THE DOMAIN
@@ -53,13 +55,27 @@ import {
 /** The six string generators that name an identifier domain. */
 export type IdFormat = "uuid" | "uuidv7" | "ulid" | "ksuid" | "nanoid" | "cuid";
 
-const ID_FORMATS: ReadonlySet<string> = new Set<IdFormat>(
-  "uuid uuidv7 ulid ksuid nanoid cuid".split(" ") as IdFormat[]
-);
+/** A compact format's bytes: how many, and both ways between them and its text. */
+type CompactId = readonly [
+  width: number,
+  toBytes: (text: string) => Uint8Array | undefined,
+  toText: (bytes: Uint8Array) => string,
+];
+const UUID: CompactId = [UUID_BYTE_LENGTH, uuidToBytes, bytesToUuid];
+
+/** Every format, with its bytes where it has some. */
+const ID_FORMATS: Readonly<Record<IdFormat, CompactId | undefined>> = {
+  uuid: UUID,
+  uuidv7: UUID,
+  ulid: [ULID_BYTE_LENGTH, ulidToBytes, bytesToUlid],
+  ksuid: [KSUID_BYTE_LENGTH, ksuidToBytes, bytesToKsuid],
+  nanoid: undefined,
+  cuid: undefined,
+};
 
 /** Whether a generator kind names an identifier domain. */
 export function isIdFormat(kind: string | undefined): kind is IdFormat {
-  return kind !== undefined && ID_FORMATS.has(kind);
+  return kind !== undefined && Object.hasOwn(ID_FORMATS, kind);
 }
 
 /**
@@ -114,10 +130,10 @@ function nanoidLengthOf(domain: IdDomain): number | undefined {
 
 /** One phrase naming a domain, for a refusal that has to say what was expected. */
 export function describeIdDomain(domain: IdDomain): string {
-  const prefix = idPrefixOf(domain);
-  const width =
-    domain.format === "nanoid" ? ` of length ${nanoidLengthOf(domain)}` : "";
-  return `a ${domain.format} value${width}${prefix === undefined ? "" : ` prefixed '${prefix}-'`}`;
+  const marker = applyIdPrefix(domain.prefix, "");
+  const length = nanoidLengthOf(domain);
+  const width = length === undefined ? "" : ` of length ${length}`;
+  return `a ${domain.format} value${width}${marker && ` prefixed '${marker}'`}`;
 }
 
 /** The characters a pattern reads as syntax, escaped in a literal prefix. */
@@ -192,19 +208,8 @@ function base62Below(digit: string): string {
  * carries, which is a refusal and never a reason to try the bare payload.
  */
 function payloadOf(value: string, domain: IdDomain): string | undefined {
-  const prefix = idPrefixOf(domain);
-  if (prefix === undefined) return value;
-  const marker = `${prefix}-`;
+  const marker = applyIdPrefix(domain.prefix, "");
   return value.startsWith(marker) ? value.slice(marker.length) : undefined;
-}
-
-/** Whether every character of `text` is one this nanoid alphabet has. */
-function isNanoidPayload(text: string, length: number): boolean {
-  if (text.length !== length) return false;
-  for (const char of text) {
-    if (!NANOID_ALPHABET.includes(char)) return false;
-  }
-  return true;
 }
 
 /**
@@ -229,7 +234,8 @@ function canonicalizePayload(
     case "ksuid":
       return ksuidToBytes(payload) ? payload : undefined;
     case "nanoid":
-      return isNanoidPayload(payload, nanoidLengthOf(domain)!)
+      return payload.length === nanoidLengthOf(domain) &&
+        NANOID_TEXT.test(payload)
         ? payload
         : undefined;
     default:
@@ -257,7 +263,7 @@ export function canonicalizeId(
   const canonical = canonicalizePayload(payload, domain);
   return canonical === undefined
     ? undefined
-    : applyIdPrefix(idPrefixOf(domain), canonical);
+    : applyIdPrefix(domain.prefix, canonical);
 }
 
 // =============================================================================
@@ -280,12 +286,14 @@ export function canonicalizeId(
  */
 export type IdRepresentation = "text" | "uuid" | "bytes";
 
+/** One identifier column: what it admits, and what it physically holds. */
+export interface IdentifierColumn {
+  readonly domain: IdDomain;
+  readonly representation: IdRepresentation;
+}
+
 export function idByteLength(format: IdFormat): number | undefined {
-  return format === "ksuid"
-    ? KSUID_BYTE_LENGTH
-    : format === "uuid" || format === "uuidv7" || format === "ulid"
-      ? UUID_BYTE_LENGTH
-      : undefined;
+  return ID_FORMATS[format]?.[0];
 }
 
 export function encodePhysicalId(
@@ -297,14 +305,7 @@ export function encodePhysicalId(
   if (canonical === undefined || representation === "text") return canonical;
   const payload = payloadOf(canonical, domain)!;
   if (representation === "uuid") return payload;
-  const { format } = domain;
-  return format === "ulid"
-    ? ulidToBytes(payload)
-    : format === "ksuid"
-      ? ksuidToBytes(payload)
-      : format === "uuid" || format === "uuidv7"
-        ? uuidToBytes(payload)
-        : undefined;
+  return ID_FORMATS[domain.format]?.[1](payload);
 }
 
 export function decodePhysicalId(
@@ -313,21 +314,15 @@ export function decodePhysicalId(
   representation: IdRepresentation
 ): string | undefined {
   if (representation === "text") return canonicalizeId(physical, domain);
-  const prefix = idPrefixOf(domain);
+  const { prefix } = domain;
   if (representation === "uuid") {
     return typeof physical === "string" && UUID_TEXT.test(physical)
       ? applyIdPrefix(prefix, physical.toLowerCase())
       : undefined;
   }
   const { bytes } = normalizeBinaryValue(physical);
-  if (bytes === undefined || bytes.length !== idByteLength(domain.format))
-    return undefined;
-  return applyIdPrefix(
-    prefix,
-    domain.format === "ulid"
-      ? bytesToUlid(bytes)
-      : domain.format === "ksuid"
-        ? bytesToKsuid(bytes)
-        : bytesToUuid(bytes)
-  );
+  const compact = ID_FORMATS[domain.format];
+  return bytes && compact && bytes.length === compact[0]
+    ? applyIdPrefix(prefix, compact[2](bytes))
+    : undefined;
 }

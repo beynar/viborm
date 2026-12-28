@@ -37,6 +37,24 @@ test("Bun SQL delegates ORM list encoding without changing raw parameters", asyn
   expect(unsafe).toHaveBeenNthCalledWith(3, "SELECT $1", ['{"a,b","NULL"}']);
 });
 
+test("Bun SQL answers an integer list as an array, and as Bun decodes it verbatim", async () => {
+  const plain = { id: 1, ints: null };
+  const listed = { id: 2, ints: new Int32Array([1, 2]), tags: ["a"] };
+  const result = Object.assign([plain, listed], { count: 2 });
+  const driver = new BunSQLDriver({
+    client: { unsafe: async () => result } as never,
+  });
+
+  const { rows, rowCount } = await driver._execute(sql`SELECT 1`);
+  expect(rows).toEqual([plain, { id: 2, ints: [1, 2], tags: ["a"] }]);
+  expect(rows[0]).toBe(plain);
+  expect(rowCount).toBe(2);
+
+  const raw = await driver._executeRaw("SELECT 1");
+  expect(raw.rows[1]).toBe(listed);
+  expect(listed.ints).toBeInstanceOf(Int32Array);
+});
+
 test("Bun SQL uses the transaction transport's array encoder", async () => {
   const rootArray = vi.fn(() => ({ serializedValues: "root" }));
   const transactionArray = vi.fn(() => ({ serializedValues: "{1,2}" }));
