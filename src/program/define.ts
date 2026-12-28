@@ -289,31 +289,42 @@ export function define(
       refuse(
         "An input or a step of another program has no value in this one: use only what its own function is given."
       );
-    const createdScope = scopeOf(value) ?? opScopes.get(value as object);
+    const createdScope =
+      scopeOf(value) ??
+      (value instanceof PendingOperation ? opScopes.get(value) : undefined);
     if (createdScope && !isAncestorScope(createdScope, scopeStack))
       refuse(
         "A value or operation created inside a branch cannot be used outside that branch: return the result of `when` or `match` directly."
       );
   };
-  const add = (operation: unknown): number => {
+  const add = (operation: unknown, placed = false): number => {
     requireOwn(operation);
     const owned = askedOf(db, operation);
-    if (added.has(operation))
+    if (added.has(owned.operation))
       return refuse(
         "An operation can only be added to a program once: return the handle `step` gave you."
       );
     // Capture an immutable snapshot of the argument graph so later mutation
     // cannot bypass ownership/scope checks or introduce forward references.
     const stepsBefore = steps.length;
-    const args = cloneValue(owned.asked.args, requireOwn);
-    const order = opOrder.get(operation as object) ?? 0;
+    const rawArgs = owned.asked.args;
+    const args =
+      isRecord(rawArgs) && isPlainPrototype(rawArgs)
+        ? cloneRecord(
+            rawArgs,
+            requireOwn,
+            new Set(),
+            owned.engine.extensionChain?.args?.names
+          )
+        : cloneValue(rawArgs, requireOwn);
+    const order = placed ? ++nextOrder : (opOrder.get(owned.operation) ?? 0);
     if (steps.length !== stepsBefore || order < lastAddedOrder)
       return refuse(
-        `'${owned.asked.model}.${owned.asked.operation}' was created before an earlier \`step\`, \`when\`, or \`match\`: pass it to \`step()\` where it belongs so execution order matches.`
+        `'${owned.asked.model}.${owned.asked.operation}' was created before an earlier operation or branch: pass it to \`step()\` where it belongs so execution order matches.`
       );
     lastAddedOrder = order;
     engine = owned.engine;
-    added.add(operation);
+    added.add(owned.operation);
     const asked: Asked =
       condStack.length > 0
         ? { ...owned.asked, args, conds: [...condStack] }
@@ -345,14 +356,17 @@ export function define(
       return { layout: branched.layout, leafOnly: branched.leafOnly };
     if (stepOf(value) !== undefined || value instanceof PendingOperation)
       return {
-        layout: { kind: "step", step: stepOf(value) ?? add(value) },
+        layout: {
+          kind: "step",
+          step: stepOf(value) ?? add(value, !allowEmptyVoid),
+        },
         leafOnly: true,
       };
     if (Array.isArray(value)) {
       if (Object.getPrototypeOf(value) !== Array.prototype)
         return refuse("A tuple answer must be a plain array.");
       const len = value.length;
-      if (!Number.isSafeInteger(len) || len < 0)
+      if (!isArrayLength(len))
         return refuse("A tuple answer must be a plain array.");
       if (len === 0)
         return refuse(
@@ -434,7 +448,7 @@ export function define(
     operation: PendingOperation<TResult>
   ): StepHandle<TResult>;
   function step(operation: unknown): object {
-    const index = add(operation);
+    const index = add(operation, true);
     return stepHandle(index, steps[index]!, owner, [...scopeStack]);
   }
   function when<TThen extends ProgramAnswer>(
@@ -744,6 +758,30 @@ const JSON_NULL_SENTINELS: ReadonlySet<unknown> = new Set([
   AnyNull,
 ]);
 
+/** Valid JS array length: an integer in `[0, 2^32 - 1]`, never coercing objects. */
+const isArrayLength = (len: unknown): len is number =>
+  typeof len === "number" && Number.isInteger(len) && len >= 0 && len < 2 ** 32;
+
+/** Copies a live `Uint8Array`, leaving a detached view for validation to refuse cleanly. */
+function cloneBytes(value: Uint8Array): Uint8Array {
+  try {
+    return new Uint8Array(value);
+  } catch {
+    return value;
+  }
+}
+
+function guardCycle<T>(node: object, visiting: Set<object>, work: () => T): T {
+  if (visiting.has(node))
+    return refuse("A program operation cannot contain circular references.");
+  visiting.add(node);
+  try {
+    return work();
+  } finally {
+    visiting.delete(node);
+  }
+}
+
 /** Clones plain objects, arrays, and known value objects once, checking every visited node. */
 function cloneValue(
   value: unknown,
@@ -756,41 +794,37 @@ function cloneValue(
   const decimalText = canonicalizeMaterializedDecimal(value);
   if (decimalText !== undefined) return toDecimal(decimalText);
   if (isDate(value)) return new Date(Date.prototype.getTime.call(value));
-  if (isUint8Array(value)) return new Uint8Array(value);
+  if (isUint8Array(value)) return cloneBytes(value);
   if (JSON_NULL_SENTINELS.has(value)) return value;
-  const refPayload =
-    Object.isFrozen(value) && Object.keys(value).length === 0
-      ? Object.getOwnPropertyDescriptor(value, FIELD_REF_BRAND)?.value
+  const refDesc =
+    Object.keys(value).length === 0
+      ? Object.getOwnPropertyDescriptor(value, FIELD_REF_BRAND)
       : undefined;
-  if (isRecord(refPayload)) {
-    const { model, field, type, list } = refPayload;
+  if (refDesc && "value" in refDesc && isRecord(refDesc.value)) {
+    const { model, field, type, list } = refDesc.value;
     return Object.freeze({
       [FIELD_REF_BRAND]: Object.freeze({ model, field, type, list }),
     });
   }
-  if (value instanceof Sql) {
-    const { strings, values } = Sql.peek(value);
-    return new Sql(
-      [...strings],
-      values.map((member) => cloneValue(member, check, visiting))
-    );
-  }
+  if (value instanceof Sql)
+    return guardCycle(value, visiting, () => {
+      const { strings, values } = Sql.peek(value);
+      return new Sql(
+        [...strings],
+        values.map((member) => cloneValue(member, check, visiting))
+      );
+    });
   if (Array.isArray(value)) {
     const len = value.length;
-    if (!Number.isSafeInteger(len) || len < 0)
+    if (!isArrayLength(len))
       return refuse(
         "An array in a program operation must have a valid length."
       );
-    if (visiting.has(value))
-      return refuse("A program operation cannot contain circular references.");
-    visiting.add(value);
-    try {
-      return Array.from({ length: len }, (_, index) =>
+    return guardCycle(value, visiting, () =>
+      Array.from({ length: len }, (_, index) =>
         cloneValue(value[index], check, visiting)
-      );
-    } finally {
-      visiting.delete(value);
-    }
+      )
+    );
   }
   if (isPlainPrototype(value)) return cloneRecord(value, check, visiting);
   return refuse(
@@ -801,24 +835,30 @@ function cloneValue(
 function cloneRecord(
   record: object,
   check: (item: unknown) => void,
-  visiting = new Set<object>()
+  visiting = new Set<object>(),
+  rawKeys?: ReadonlySet<string>
 ): Record<string, unknown> {
-  if (visiting.has(record))
-    return refuse("A program operation cannot contain circular references.");
-  visiting.add(record);
-  try {
+  if (Reflect.ownKeys(record).length !== Object.keys(record).length)
+    return refuse(
+      "A program operation cannot have symbol or non-enumerable properties."
+    );
+  return guardCycle(record, visiting, () => {
     const copy: Record<string, unknown> = {};
-    for (const [key, member] of Object.entries(record))
+    for (const [key, member] of Object.entries(record)) {
+      let cloned: unknown;
+      if (rawKeys?.has(key) && isRecord(member) && !isPlainPrototype(member)) {
+        check(member);
+        cloned = member;
+      } else cloned = cloneValue(member, check, visiting);
       Object.defineProperty(copy, key, {
         configurable: true,
         enumerable: true,
-        value: cloneValue(member, check, visiting),
+        value: cloned,
         writable: true,
       });
+    }
     return copy;
-  } finally {
-    visiting.delete(record);
-  }
+  });
 }
 
 const INVALID_VALUE = Symbol("invalid");
@@ -835,13 +875,13 @@ function snapshot(
   )
     return value;
   if (isDate(value)) return new Date(Date.prototype.getTime.call(value));
-  if (isUint8Array(value)) return new Uint8Array(value);
+  if (isUint8Array(value)) return cloneBytes(value);
   const known = copies.get(value);
   if (known) return known;
   if (Array.isArray(value)) {
     // Only numeric indices are copied, reading length once: sparse holes stay holes and `__proto__` cannot hijack the array.
     const len = value.length;
-    if (!Number.isSafeInteger(len) || len < 0) return INVALID_VALUE;
+    if (!isArrayLength(len)) return INVALID_VALUE;
     const copy: unknown[] = new Array(len);
     copies.set(value, copy);
     for (let index = 0; index < len; index++)
@@ -862,10 +902,7 @@ function snapshot(
     Object.defineProperty(copy, key, {
       configurable: true,
       enumerable: descriptor.enumerable,
-      value: snapshot(
-        "value" in descriptor ? descriptor.value : descriptor.get?.call(value),
-        copies
-      ),
+      value: snapshot(Reflect.get(value, key), copies),
       writable: true,
     });
   }
@@ -900,7 +937,7 @@ function declaredIn(section: Section, shape: unknown): Declared {
 function askedOf(
   db: object,
   operation: unknown
-): { engine: QueryEngine; asked: Asked } {
+): { engine: QueryEngine; asked: Asked; operation: PendingOperation<unknown> } {
   const owner =
     operation instanceof PendingOperation &&
     readTransactionOperation(operation);
@@ -928,6 +965,7 @@ function askedOf(
   const model = owner.model(operation);
   return {
     engine,
+    operation,
     asked: {
       model,
       verb: owner.operation(operation) as Operation,

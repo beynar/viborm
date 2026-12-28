@@ -5,6 +5,13 @@ Versioning.
 
 ## Unreleased
 
+### Added
+
+- **VibORM Programs v2 expressiveness (`viborm/program` & `viborm/program/run`).**
+  - **Composite answers:** Programs can return a plain record (`{ a, b }`) or tuple (`[a, b]`) of steps, bare operations, and branch results, compiled into a single transaction and decoded in order with exact `ProgramError.step` attribution.
+  - **Declarative branching (`when` & `match`):** Compile conditional steps and branches over required booleans, optional/nullable inputs (with narrowed present placeholders), required enums, and `"order"` inputs, skipping inactive statements and scratch setup at runtime while preserving `checkPrograms()` drift detection across every branch arm.
+  - **Bulk row series (`type: "rows"` & `each()`):** Compile variable-length `createMany` steps with per-row defaults, per-row generators, dynamic bind/byte chunking across PostgreSQL, SQLite, D1, and MySQL, and full `permissions()` / `softDelete()` integration (including single-statement PostgreSQL `COALESCE` / `LEFT JOIN` GEQO-safe guards and atomic multi-chunk rollback).
+
 ## 1.21.0 — 2026-12-28
 
 Minor release introducing ahead-of-time compiled VibORM Programs (`viborm/program` and `viborm/program/run`), the official `viborm/guards` extension (`guards` and `slowQueries`), PostgreSQL cursor streaming (`viborm/postgres/stream`), a bundled agent skill shipped in the npm package, and updated native-type and `namedStatements` guidance (#283, #284).

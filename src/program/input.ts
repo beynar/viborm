@@ -487,7 +487,9 @@ const placeholders = new WeakMap<
 
 /** Program ownership & lexical scope of an unproxied placeholder token. */
 export const placeholderMeta = (value: unknown) =>
-  placeholders.get(value as object);
+  typeof value === "object" && value !== null
+    ? placeholders.get(value)
+    : undefined;
 
 /** What stands for a value that is not known yet: nothing may compute with it. */
 export abstract class Placeholder {

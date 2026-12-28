@@ -17,7 +17,7 @@ import { MySQL2Driver } from "@drivers/mysql2";
 import { PgDriver } from "@drivers/pg";
 import { SQLite3Driver } from "@drivers/sqlite3";
 import { NotFoundError, QueryError, ValidationError } from "@errors";
-import { call, defaults, extension } from "@extensions";
+import { accepts, args, call, defaults, extension } from "@extensions";
 import { computed } from "@extensions/values";
 import { s } from "@schema";
 import { createModelFieldRefs, FIELD_REF_BRAND } from "@schema/field-ref";
@@ -3081,10 +3081,12 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       rank: 11,
     });
 
-    // Single pre-created op outside `define()` still succeeds cleanly
+    // Single pre-created op outside `define()` still succeeds cleanly (single and tuple)
     const preCreated = db.counter.count();
     const preProg = define(db, () => preCreated);
     expect(await preProg()).toBe(1);
+    const preTuple = db.counter.count();
+    expect(await define(db, () => [preTuple])()).toEqual([1]);
   });
 
   test("reads array length once in rows admission and .with() snapshot, and handles deleting/write-only getters in .with()", async () => {
@@ -3385,6 +3387,9 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
         db.counter.create({ data: new MutableBox(foreignInput) as never })
       )
     ).toThrow("cannot hold a class instance");
+    expect(() =>
+      define(db, ({ db }) => db.counter.count(new MutableBox(1) as never))
+    ).toThrow("cannot hold a class instance");
 
     expect(() =>
       define(db, ({ db, step }) => {
@@ -3511,8 +3516,8 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
     expect(richPlanJson).toContain("010203");
     expect(richPlanJson).not.toContain("630203");
 
-    // Spoofed unfrozen or extra-key FieldRef is NOT treated as a trusted FieldRef
-    const unfrozenFakeRef = {
+    // Hand-built unfrozen FieldRef keeps its brand (1.21.0 parity); extra-key FieldRef is refused
+    const unfrozenRef = {
       [FIELD_REF_BRAND]: {
         model: "richModel",
         field: "b",
@@ -3520,6 +3525,16 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
         list: false,
       },
     };
+    const unfrozenRefProg = define(richDb, ({ db }) =>
+      db.richModel.findMany({
+        where: { a: { gt: unfrozenRef as never } },
+        select: { id: true },
+      })
+    );
+    expect(writtenSql(unfrozenRefProg.plan)[0]).toContain(
+      '"q0"."a" > "q0"."b"'
+    );
+
     const extraKeyFakeRef = Object.freeze({
       [FIELD_REF_BRAND]: {
         model: "richModel",
@@ -3532,17 +3547,10 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
     expect(() =>
       define(richDb, ({ db }) =>
         db.richModel.findMany({
-          where: { a: { gt: unfrozenFakeRef as never } },
-        })
-      )
-    ).toThrow(ValidationError);
-    expect(() =>
-      define(richDb, ({ db }) =>
-        db.richModel.findMany({
           where: { a: { gt: extraKeyFakeRef as never } },
         })
       )
-    ).toThrow("another program");
+    ).toThrow("symbol or non-enumerable");
 
     // Foreign input smuggled inside `sql` template is refused at `add()`
     expect(() =>
@@ -3553,7 +3561,7 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
       )
     ).toThrow("another program");
 
-    // 4. Circular references in plain objects and arrays are refused cleanly
+    // 4. Circular references in plain objects, arrays, and Sql fragments are refused cleanly
     const cyclicObj: Record<string, unknown> = { label: "x" };
     cyclicObj.self = cyclicObj;
     expect(() =>
@@ -3565,6 +3573,16 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
     expect(() =>
       define(db, ({ db }) =>
         db.counter.findMany({ where: { label: { in: cyclicArr as never } } })
+      )
+    ).toThrow("circular references");
+
+    const cyclicSql = sql`lower(${null})`;
+    cyclicSql.values[0] = cyclicSql;
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.findMany({
+          where: { label: { equals: cyclicSql as never } },
+        })
       )
     ).toThrow("circular references");
 
@@ -3699,7 +3717,184 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
           where: { a: { gt: frozenBrandGetter as never } },
         })
       )
-    ).toThrow(ValidationError);
+    ).toThrow("symbol or non-enumerable");
     expect(brandGetterCalls).toBe(0);
+
+    // 8. 1.21.0 explicit `step()` and single bare return ordering parity (a–d)
+    const explicitOrder = define(db, ({ db, step }) => {
+      const log = db.counter.create({
+        data: { label: "second", rank: 2 },
+        select: { id: true, label: true },
+      });
+      const first = db.counter.create({
+        data: { label: "first", rank: 1 },
+        select: { id: true, label: true },
+      });
+      const f = step(first);
+      step(log);
+      return f;
+    });
+    const firstOut = await explicitOrder();
+    expect(firstOut.label).toBe("first");
+    expect(
+      (await db.counter.findMany({ orderBy: { id: "asc" } })).map(
+        (r) => r.label
+      )
+    ).toEqual(["first", "second"]);
+
+    const bareReturnLast = define(db, ({ db, step }) => {
+      const all = db.counter.count();
+      step(db.counter.create({ data: { label: "third", rank: 3 } }));
+      return all;
+    });
+    expect(await bareReturnLast()).toBe(3);
+
+    const preOutside = db.counter.count();
+    const steppedPre = define(db, ({ db, step }) => {
+      step(db.counter.create({ data: { label: "fourth", rank: 4 } }));
+      return step(preOutside);
+    });
+    expect(await steppedPre()).toBe(4);
+
+    const reversedSteps = define(db, ({ db, step }) => {
+      const ops = [
+        db.counter.create({ data: { label: "rev-2", rank: 20 } }),
+        db.counter.create({ data: { label: "rev-1", rank: 10 } }),
+      ];
+      let last: ReturnType<typeof step> | undefined;
+      for (const op of ops.reverse()) last = step(op);
+      return last!;
+    });
+    await reversedSteps();
+    expect(
+      (
+        await db.counter.findMany({
+          where: { rank: { gte: 10 } },
+          orderBy: { id: "asc" },
+        })
+      ).map((r) => r.label)
+    ).toEqual(["rev-1", "rev-2"]);
+
+    // 9. Non-enumerable projection keys (e.g. non-enumerable `select`) are refused explicitly instead of dropped
+    const hiddenSelect: Record<string, unknown> = { where: { id: 1 } };
+    Object.defineProperty(hiddenSelect, "select", {
+      value: { label: true },
+      enumerable: false,
+    });
+    expect(() =>
+      define(db, ({ db }) => db.counter.findUnique(hiddenSelect as never))
+    ).toThrow("symbol or non-enumerable");
+
+    // 10. `.with()` snapshot uses `Reflect.get` so Proxy `get` traps match direct calls
+    const withLabel = define(
+      db,
+      { server: { tag: "string" } },
+      ({ db, server }) =>
+        db.counter.create({
+          data: { label: server.tag, rank: 1 },
+          select: { label: true },
+        })
+    );
+    const backing = { tag: "raw" };
+    const proxiedServer = new Proxy(backing, {
+      get(target, prop, receiver) {
+        if (prop === "tag") return "proxied";
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    expect(await withLabel({}, proxiedServer)).toEqual({ label: "proxied" });
+    expect(await withLabel.with(proxiedServer)()).toEqual({ label: "proxied" });
+
+    // 11. `2 ** 32` Proxy array length is refused cleanly (no native RangeError) across rows, .with(), tuple, and args
+    const makeOverflowArray = <T>(items: T[]) =>
+      new Proxy(items, {
+        get(target, prop, receiver) {
+          if (prop === "length") return 2 ** 32;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    await expect(
+      bulkMax1({ rows: makeOverflowArray([{ label: "a", rank: 1 }]) })
+    ).rejects.toThrow(ValidationError);
+    const boundOverflow = serverMax1.with({
+      rows: makeOverflowArray([{ label: "a", rank: 1 }]),
+    });
+    await expect(boundOverflow()).rejects.toThrow(ValidationError);
+    expect(() =>
+      define(db, ({ db }) => makeOverflowArray([db.counter.count()]) as never)
+    ).toThrow("must be a plain array");
+    expect(() =>
+      define(db, ({ db }) =>
+        db.counter.findMany({
+          where: { label: { in: makeOverflowArray(["a"]) } },
+        })
+      )
+    ).toThrow("must have a valid length");
+
+    // 12. Detached Uint8Array in operation args & `.with()` raises ValidationError (not raw TypeError)
+    const detachedBuf = new ArrayBuffer(2);
+    const detached = new Uint8Array(detachedBuf);
+    structuredClone(detachedBuf, { transfer: [detachedBuf] });
+    expect(() =>
+      define(richDb, ({ db }) =>
+        db.richModel.create({
+          data: {
+            price: "1.00",
+            at: new Date(),
+            bytes: detached,
+            a: 1,
+            b: 1,
+          },
+        })
+      )
+    ).toThrow(ValidationError);
+    const withBytes = define(
+      richDb,
+      { server: { bytes: "blob" } },
+      ({ db, server }) =>
+        db.richModel.findMany({
+          where: { bytes: server.bytes },
+          select: { id: true },
+        })
+    );
+    await expect(withBytes.with({ bytes: detached })()).rejects.toThrow(
+      ValidationError
+    );
+
+    // 13. Extension `args({ tenant: accepts(schema) })` accepting a class instance works cleanly (1.21.0 parity)
+    class Tenant {
+      readonly id: string;
+      constructor(id: string) {
+        this.id = id;
+      }
+    }
+    const tenantSchema = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate(value: unknown) {
+          return value instanceof Tenant
+            ? { value: value.id }
+            : { issues: [{ message: "Expected Tenant" }] };
+        },
+      },
+    };
+    const extDb = makeClient(new SQLite3Driver({ client: raw })).$extends(
+      extension(
+        "tenant-class-arg",
+        args({ tenant: accepts(tenantSchema) }),
+        call(
+          (c) => {
+            expect(c.values.tenant).toBe("t1");
+          },
+          undefined,
+          { static: true }
+        )
+      )
+    );
+    const extProg = define(extDb, ({ db }) =>
+      db.counter.count({ tenant: new Tenant("t1") })
+    );
+    expect(await extProg()).toBeGreaterThanOrEqual(0);
   });
 });

@@ -427,9 +427,9 @@ function prepare(plan: Plan): Prepared {
   };
   const collectReaders = (node: PlanAnswer): void => {
     if ("shape" in node) readers.set(node, prepareReader(node.shape, runtime));
-    else if (node.as === "tuple") node.items.forEach(collectReaders);
-    else if (node.as === "record" || node.as === "cases")
-      for (const [, child] of node.as === "record" ? node.entries : node.arms)
+    else if ("items" in node) node.items.forEach(collectReaders);
+    else if ("entries" in node || "arms" in node)
+      for (const [, child] of "entries" in node ? node.entries : node.arms)
         collectReaders(child);
   };
   collectReaders(rootAnswer);
@@ -675,15 +675,18 @@ function requireRecord(
   within = "",
   plain = false
 ): asserts value is Given {
-  if (
-    !isRecord(value) ||
-    (plain &&
-      (!isPlainPrototype(value) ||
-        Reflect.ownKeys(value).length !== Object.keys(value).length))
-  )
-    refuseInput(path, "expects an object");
-  for (const key of Object.keys(value))
-    if (keys && !keys.includes(key)) refuseInput(within + key, problem);
+  if (isRecord(value)) {
+    const seen = Object.keys(value);
+    if (
+      !plain ||
+      (isPlainPrototype(value) && Reflect.ownKeys(value).length === seen.length)
+    ) {
+      for (const key of seen)
+        if (keys && !keys.includes(key)) refuseInput(within + key, problem);
+      return;
+    }
+  }
+  refuseInput(path, "expects an object");
 }
 
 /** Maps an input array once, reading `.length` once and refusing non-arrays, non-integer lengths, or counts above `max`. */
@@ -695,7 +698,8 @@ function mapArray<T>(
 ): T[] {
   if (Array.isArray(value)) {
     const len = value.length;
-    if (Number.isSafeInteger(len) && len >= 0) {
+    // biome-ignore lint/suspicious/noBitwiseOperators: exact JS uint32 array length check without coercion
+    if (typeof len === "number" && len >>> 0 === len) {
       if (max && len > max) refuseInput(path, `exceeds ${max} rows`);
       return mapOwn(value, read, len);
     }
@@ -726,8 +730,6 @@ function scopesAllowed(
     ],
   };
 }
-
-const DEFAULT_MAX_ROWS = 10_000;
 
 /** What `slot` holds of what a call `gives`, or of its default. */
 export function admitSlot(
@@ -771,7 +773,7 @@ export function admitSlot(
           )
         );
       },
-      slot.max ?? DEFAULT_MAX_ROWS
+      slot.max ?? 10_000
     );
   }
   if (value !== null && slot.list)
@@ -911,7 +913,7 @@ function unsupported(message: string): never {
 
 /** Expands a repeated `each()` statement into bind- and byte-bounded chunks. */
 function writeRepeated(
-  { r: _, p, f, t, d, x, mp, mb, sc }: PlanRepeatedStatement,
+  { p, f, t, d, x, mp, mb, sc }: PlanRepeatedStatement,
   rows: readonly (readonly unknown[])[],
   emit: (
     parts: readonly Fragment[],
@@ -935,10 +937,10 @@ function writeRepeated(
     const params: unknown[] = [];
     let chunkSql = emit(p, params);
     let chunkRows = 0;
-    let lastSuffixSql = "";
-    let lastSuffixParams: unknown[] = [];
+    let fullSql = "";
+    let tailParams: unknown[] = [];
     while (rowIndex < rows.length) {
-      const savedParamsLen = params.length;
+      const savedLen = params.length;
       const candidateSql =
         chunkSql +
         (chunkRows ? d : "") +
@@ -949,26 +951,25 @@ function writeRepeated(
           (rowGens[rowIndex] ??= [])
         );
       const afterRowLen = params.length;
-      const suffixSql = emit(x, params);
+      const nextSql = candidateSql + emit(x, params);
       if (
         (!mp || params.length <= mp) &&
-        (!encoder || encoder.encode(candidateSql + suffixSql).length <= mb!)
+        (!encoder || encoder.encode(nextSql).length <= mb!)
       ) {
-        lastSuffixSql = suffixSql;
-        lastSuffixParams = params.slice(afterRowLen);
-        params.length = afterRowLen;
+        fullSql = nextSql;
+        tailParams = params.splice(afterRowLen);
         chunkSql = candidateSql;
         chunkRows++;
         rowIndex++;
       } else {
-        params.length = savedParamsLen;
+        params.length = savedLen;
         if (!chunkRows)
           unsupported("Row exceeds statement bind or size limit.");
         break;
       }
     }
-    params.push(...lastSuffixParams);
-    batch.push({ sql: chunkSql + lastSuffixSql, params });
+    params.push(...tailParams);
+    batch.push({ sql: fullSql, params });
     chunks++;
   }
 }
