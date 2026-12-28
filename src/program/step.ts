@@ -1,7 +1,9 @@
 /** An operation of several, and what a later one names of the row it leaves. */
 
 import type { PendingOperation } from "@query-engine/pending-operation";
+import { canonicalizeMaterializedDecimal } from "@validation/primitives/decimal-codec";
 import type { Decimal } from "@validation/primitives/decimal-value";
+import { isDate, isUint8Array } from "@validation/value-guards";
 import type { AnswerLayout, Asked } from "./compile";
 import {
   Placeholder,
@@ -301,27 +303,79 @@ export const isAncestorScope = (
   ancestor.length <= descendant.length &&
   ancestor.every((id, index) => descendant[index] === id);
 
-/** Refuses any program placeholder or handle concealed inside an extension class argument. */
+export interface AdmittedArgument {
+  readonly name: string;
+  readonly extension: string;
+}
+
+const opaqueMessage = (admitted?: AdmittedArgument): string =>
+  admitted
+    ? `Admitted argument '${admitted.name}' of extension '${admitted.extension}' cannot hold an accessor, opaque class instance, or function: return plain data from its schema.`
+    : "An extension argument cannot hold a proxied or invalid collection.";
+
+const inspectable = (value: object, proto: object | null): boolean =>
+  proto === Object.prototype ||
+  proto === null ||
+  (Array.isArray(value) && proto === Array.prototype) ||
+  (isDate(value) && proto === Date.prototype) ||
+  (isUint8Array(value) && proto === Uint8Array.prototype) ||
+  (canonicalizeMaterializedDecimal(value) !== undefined &&
+    Object.getPrototypeOf(proto) === Object.prototype);
+
+/**
+ * Refuses any program placeholder or handle concealed inside an extension
+ * argument, and (after admission) any opaque class instance, accessor, or
+ * function that could hide one from static consumption.
+ */
 export function forbidPlaceholders(
   value: unknown,
+  admitted?: AdmittedArgument,
   seen = new Set<object>()
 ): void {
   if (ownerOf(value) !== undefined)
     refuse(
       "A program input, step, or branch cannot be passed inside an extension argument."
     );
+  if (typeof value === "function") {
+    if (admitted) refuse(opaqueMessage(admitted));
+    return;
+  }
   if (value === null || typeof value !== "object" || seen.has(value)) return;
   seen.add(value);
+  const proto: object | null = Object.getPrototypeOf(value);
   if (value instanceof Map) {
-    for (const [k, v] of value) {
-      forbidPlaceholders(k, seen);
-      forbidPlaceholders(v, seen);
+    if (admitted && proto !== Map.prototype) refuse(opaqueMessage(admitted));
+    let entries: Iterable<[unknown, unknown]>;
+    try {
+      entries = Map.prototype.entries.call(value);
+    } catch {
+      refuse(opaqueMessage(admitted));
+    }
+    for (const [k, v] of entries) {
+      forbidPlaceholders(k, admitted, seen);
+      forbidPlaceholders(v, admitted, seen);
     }
   } else if (value instanceof Set) {
-    for (const item of value) forbidPlaceholders(item, seen);
+    if (admitted && proto !== Set.prototype) refuse(opaqueMessage(admitted));
+    let items: Iterable<unknown>;
+    try {
+      items = Set.prototype.values.call(value);
+    } catch {
+      refuse(opaqueMessage(admitted));
+    }
+    for (const item of items) forbidPlaceholders(item, admitted, seen);
+  } else if (admitted && !inspectable(value, proto)) {
+    refuse(opaqueMessage(admitted));
   }
-  for (const key of Reflect.ownKeys(value))
-    forbidPlaceholders(Reflect.get(value, key), seen);
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc && "value" in desc) {
+      forbidPlaceholders(desc.value, admitted, seen);
+    } else {
+      if (admitted) refuse(opaqueMessage(admitted));
+      forbidPlaceholders(Reflect.get(value, key), admitted, seen);
+    }
+  }
 }
 
 /**

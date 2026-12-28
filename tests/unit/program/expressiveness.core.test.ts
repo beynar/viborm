@@ -3973,5 +3973,181 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
         return db.counter.findMany({ where: { label: input.x } });
       })
     ).toThrow("cannot be passed inside an extension argument");
+
+    // Identity validator returning an opaque class instance (`PrivateTenant`), function, subclass, proxied Map/Set, or accessor is refused before static handlers run; inspectable values pass
+    const identitySchema = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate(value: unknown) {
+          if (value === "pack-inspectable") {
+            const cyclic: Record<string, unknown> = { ok: true };
+            cyclic.self = cyclic;
+            return {
+              value: {
+                arr: [1],
+                map: new Map([["a", 1]]),
+                set: new Set(["b"]),
+                at: new Date("2025-01-01T00:00:00.000Z"),
+                bytes: new Uint8Array([1]),
+                dec: new Decimal("1.5"),
+                nullProto: Object.assign(Object.create(null), { k: "v" }),
+                cyclic,
+              },
+            };
+          }
+          if (value === "pack-accessor") {
+            return {
+              value: Object.defineProperty({}, "id", {
+                enumerable: true,
+                get: () => "hidden",
+              }),
+            };
+          }
+          if (value === "pack-sub-array") {
+            class SubArray extends Array {}
+            return { value: new SubArray(1) };
+          }
+          if (value === "pack-sub-date") {
+            class SubDate extends Date {}
+            return { value: new SubDate("2025-01-01T00:00:00.000Z") };
+          }
+          if (value === "pack-sub-bytes") {
+            class SubBytes extends Uint8Array {}
+            return { value: new SubBytes([1]) };
+          }
+          if (value === "pack-sub-decimal") {
+            class SubDecimal extends Decimal {}
+            return { value: new SubDecimal("1.5") };
+          }
+          if (value === "pack-proxy-map") {
+            return { value: new Proxy(new Map(), {}) };
+          }
+          if (value === "pack-proxy-set") {
+            return { value: new Proxy(new Set(), {}) };
+          }
+          return { value };
+        },
+      },
+    };
+    const fnToStringSchema = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate(value: unknown) {
+          return typeof value === "function" || value instanceof Object
+            ? { value: "from-input" }
+            : { issues: [{ message: "Expected function or object" }] };
+        },
+      },
+    };
+    const identityHandler = vi.fn();
+    const identityExtDb = makeClient(
+      new SQLite3Driver({ client: raw })
+    ).$extends(
+      extension(
+        "identity-ext",
+        args({
+          opaque: accepts(identitySchema).on("count"),
+          fnArg: accepts(fnToStringSchema).on("count"),
+        }),
+        call(
+          (c) => {
+            identityHandler(c.values.opaque);
+          },
+          undefined,
+          { static: true }
+        )
+      )
+    );
+    expect(() =>
+      define(
+        identityExtDb,
+        { input: { x: "string" } },
+        ({ db, input, step }) => {
+          step(db.counter.count({ opaque: new PrivateTenant(input.x) }));
+          return db.counter.findMany({ where: { label: input.x } });
+        }
+      )
+    ).toThrow("cannot hold an accessor, opaque class instance, or function");
+    expect(identityHandler).not.toHaveBeenCalled();
+
+    expect(() =>
+      define(
+        identityExtDb,
+        { input: { x: "string" } },
+        ({ db, input, step }) => {
+          step(db.counter.count({ opaque: () => input.x }));
+          return db.counter.findMany({ where: { label: input.x } });
+        }
+      )
+    ).toThrow("cannot hold an accessor, opaque class instance, or function");
+
+    class SubMap extends Map {}
+    class SubSet extends Set {}
+    for (const bad of [
+      new SubMap(),
+      new SubSet(),
+      "pack-accessor",
+      "pack-sub-array",
+      "pack-sub-date",
+      "pack-sub-bytes",
+      "pack-sub-decimal",
+      "pack-proxy-map",
+      "pack-proxy-set",
+    ]) {
+      expect(() =>
+        define(identityExtDb, ({ db }) => db.counter.count({ opaque: bad }))
+      ).toThrow("cannot hold an accessor, opaque class instance, or function");
+    }
+
+    // Proxied Map / Set passed directly before admit are refused too
+    expect(() =>
+      define(identityExtDb, ({ db }) =>
+        db.counter.count({ fnArg: new Proxy(new Map(), {}) })
+      )
+    ).toThrow("cannot hold a proxied or invalid collection");
+    expect(() =>
+      define(identityExtDb, ({ db }) =>
+        db.counter.count({ fnArg: new Proxy(new Set(), {}) })
+      )
+    ).toThrow("cannot hold a proxied or invalid collection");
+
+    // Own accessor on an input class instance is inspected before admit
+    class GetterHolder {
+      constructor(x: unknown) {
+        Object.defineProperty(this, "v", {
+          enumerable: true,
+          get: () => x,
+        });
+      }
+    }
+    expect(() =>
+      define(
+        identityExtDb,
+        { input: { x: "string" } },
+        ({ db, input, step }) => {
+          step(db.counter.count({ fnArg: new GetterHolder(input.x) }));
+          return db.counter.findMany({ where: { label: input.x } });
+        }
+      )
+    ).toThrow("cannot be passed inside an extension argument");
+    expect(
+      await define(identityExtDb, ({ db }) =>
+        db.counter.count({ fnArg: new GetterHolder("safe") })
+      )()
+    ).toBeGreaterThanOrEqual(0);
+
+    // Direct Map/Set and inspectable schema-packed values + transformed function pass
+    const inspectableProg = define(identityExtDb, ({ db }) => [
+      db.counter.count({ opaque: new Map([["a", 1]]) }),
+      db.counter.count({ opaque: new Set(["b"]) }),
+      db.counter.count({
+        opaque: "pack-inspectable",
+        fnArg: () => "ok",
+      }),
+    ]);
+    expect(await inspectableProg()).toHaveLength(3);
+    expect(identityHandler).toHaveBeenCalledTimes(4);
   });
 });

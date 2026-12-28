@@ -159,7 +159,11 @@ export function extending(
       server.values
     ) ?? { args: given, values: undefined };
     for (const argument of placed)
-      if (!argument.bound && values) forbidPlaceholders(values[argument.name]);
+      if (!argument.bound && values)
+        forbidPlaceholders(values[argument.name], {
+          name: argument.name,
+          extension: argument.extension,
+        });
     // Each says once what it says of every call, and sets no argument.
     const handlers = again ? [] : chain.call?.handlers(name, operation);
     for (const handler of handlers ?? [])
