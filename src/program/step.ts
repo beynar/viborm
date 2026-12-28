@@ -129,7 +129,7 @@ export type BranchResult<TAnswer> =
     : BranchAnswer<NormalizeBranch<TAnswer>>;
 
 /** Condition accepted by `when`: a required boolean or an optional/nullable input. */
-type NullishCondition<T> = [Extract<T, null | undefined>] extends [never]
+export type NullishCondition<T> = [Extract<T, null | undefined>] extends [never]
   ? never
   : T;
 

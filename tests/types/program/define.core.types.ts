@@ -1587,18 +1587,20 @@ export async function compositeBranchesAndBulkRows() {
         },
       },
     },
-    ({ db, input, server, when, each }) => {
-      const inserted = db.post.createMany({
-        data: each(input.items, (row) => {
-          const tagRequired: Equal<typeof row.tag, string> = true;
-          return {
-            id: row.id,
-            title: tagRequired ? row.title : row.tag,
-            authorId: input.authorId,
-          };
-        }),
-        select: { id: true, title: true },
-      });
+    ({ db, input, server, step, when, each }) => {
+      const inserted = step(
+        db.post.createMany({
+          data: each(input.items, (row) => {
+            const tagRequired: Equal<typeof row.tag, string> = true;
+            return {
+              id: row.id,
+              title: tagRequired ? row.title : row.tag,
+              authorId: input.authorId,
+            };
+          }),
+          select: { id: true, title: true },
+        })
+      );
       const maybeExtra = when(input.extra, (rows) =>
         db.post.createMany({
           data: each(rows, (row) => ({

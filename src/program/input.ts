@@ -345,7 +345,7 @@ export function parseInputSpec(
   inRow = false
 ): InputFacts {
   const label = `${bound ? "Server input" : "Input"} '${name}'`;
-  const no = (reason: string): never =>
+  const no: (reason: string) => never = (reason) =>
     refuse(
       `${label}${typeof spec === "string" ? ` ('${spec}')` : ""} ${reason}.`
     );
@@ -370,26 +370,30 @@ export function parseInputSpec(
     refuse(
       `${label} cannot be 'order': declare sort directions under 'input'.`
     );
-  const facts: Record<string, unknown> = {
-    type: kind,
-    ...(bound && { bound }),
-  };
   if (kind === "rows") {
     if (typeof spec === "string")
       no('must be an object: { type: "rows", fields: { ... } }');
+    let optional: true | undefined;
+    let max: number | undefined;
+    let fields:
+      | readonly (readonly [name: string, facts: InputFacts])[]
+      | undefined;
     for (const [key, value] of Object.entries(said)) {
       if (key === "type") continue;
       if (key === "optional") {
         if (value !== undefined && typeof value !== "boolean")
           no("must say 'optional' with a boolean");
-        if (value) facts.optional = true;
+        if (value) optional = true;
       } else if (key === "max") {
-        if (
-          value !== undefined &&
-          !(Number.isSafeInteger(value) && (value as number) >= 1)
-        )
-          no("must say 'max' with a positive safe integer");
-        if (value !== undefined) facts.max = value;
+        if (value !== undefined) {
+          if (
+            typeof value !== "number" ||
+            !Number.isSafeInteger(value) ||
+            value < 1
+          )
+            no("must say 'max' with a positive safe integer");
+          max = value;
+        }
       } else if (key === "fields") {
         if (!isPlainRecord(value))
           return no("must declare 'fields' as a plain object");
@@ -402,7 +406,7 @@ export function parseInputSpec(
         );
         if (entries.length === 0)
           return no("must declare at least one field in 'fields'");
-        facts.fields = entries.map(
+        fields = entries.map(
           ([fieldName, fieldSpec]) =>
             [
               fieldName,
@@ -411,17 +415,31 @@ export function parseInputSpec(
         );
       } else no(`takes no '${key}'`);
     }
-    if (!facts.fields) no("must declare 'fields'");
-    return facts as unknown as InputFacts;
+    if (!fields) return no("must declare 'fields'");
+    return {
+      type: "rows",
+      ...(bound && { bound }),
+      ...(optional && { optional }),
+      ...(max !== undefined && { max }),
+      fields,
+    };
   }
+  let enumValues: readonly string[] | undefined;
   if (kind === "enum") {
     const values: unknown[] = Array.isArray(said.values)
       ? [...said.values]
       : [];
     if (values.length === 0 || !values.every(isString))
       no("must list the values of its enum, each a string");
-    facts.enumValues = values;
+    if (new Set(values).size !== values.length)
+      no("cannot repeat values in its enum");
+    enumValues = values;
   }
+  let optional: true | undefined;
+  let nullable: true | undefined;
+  let list: true | undefined;
+  let hasDefault = false;
+  let defaultValue: unknown;
   const modifiers = kind === "order" ? ["optional"] : MODIFIERS;
   for (const [key, value] of Object.entries(said)) {
     if (modifiers.includes(key)) {
@@ -430,18 +448,29 @@ export function parseInputSpec(
       if (value) {
         if (inRow && key === "optional")
           no("cannot be optional inside 'rows': use '| null' or 'default'");
-        facts[key] = value;
+        if (key === "optional") optional = true;
+        else if (key === "nullable") nullable = true;
+        else list = true;
       }
     } else if (key === "default") {
       if (value === undefined)
         no("cannot declare default `undefined`; use `optional: true` instead");
-      facts.default = value;
+      hasDefault = true;
+      defaultValue = value;
     } else if (key !== "type" && !(key === "values" && kind === "enum"))
       no(`takes no '${key}'`);
   }
-  if (facts.optional && "default" in facts)
+  if (optional && hasDefault)
     no("cannot declare both 'optional' and 'default'");
-  return facts as unknown as InputFacts;
+  return {
+    type: kind,
+    ...(bound && { bound }),
+    ...(enumValues && { enumValues }),
+    ...(optional && { optional }),
+    ...(nullable && { nullable }),
+    ...(list && { list }),
+    ...(hasDefault && { default: defaultValue }),
+  };
 }
 
 /** Refuses to compute with `label`, which `taker` takes as it is. */

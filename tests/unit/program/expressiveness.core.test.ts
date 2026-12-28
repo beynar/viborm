@@ -885,8 +885,8 @@ describe("Phase 2: declarative when and match", () => {
       define(
         client,
         { input: { checkOrders: "boolean" } },
-        ({ db, input, when }) => ({
-          orgs: db.org.count(),
+        ({ db, input, step, when }) => ({
+          orgs: step(db.org.count()),
           orders: when(input.checkOrders, () => db.order.count()),
         })
       );
@@ -2796,5 +2796,542 @@ describe("Phase 3: type: 'rows' and each() bulk createMany", () => {
     expect(res.itemCount).toEqual({ count: 1 });
     expect(res.liveOrders).toBe(1);
     expect(isProgramError(new ProgramError("INVALID_INPUT", "x"))).toBe(true);
+  });
+});
+
+describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, single-read, NOT_FOUND step, strict composites", () => {
+  test("rejects duplicate enum values and executes each distinct match arm exactly once", async () => {
+    expect(() =>
+      define(
+        db,
+        { input: { action: { type: "enum", values: ["inc", "inc"] } } },
+        ({ db, input, match }) =>
+          match(input.action, {
+            inc: () => db.counter.count(),
+          })
+      )
+    ).toThrow("cannot repeat values in its enum");
+
+    // Also rejected inside a `rows` field enum
+    expect(() =>
+      define(
+        db,
+        {
+          input: {
+            rows: {
+              type: "rows",
+              fields: { kind: { type: "enum", values: ["a", "b", "a"] } },
+            },
+          },
+        },
+        ({ db, input, each }) =>
+          db.counter.createMany({
+            data: each(input.rows, (r) => ({ label: r.kind, rank: 1 })),
+          })
+      )
+    ).toThrow("cannot repeat values in its enum");
+
+    // Distinct enum executes once: returned and persisted values match
+    await db.counter.create({ data: { id: 1, label: "c1", rank: 0 } });
+    const prog = define(
+      db,
+      { input: { action: { type: "enum", values: ["inc", "dec"] } } },
+      ({ db, input, match }) =>
+        match(input.action, {
+          inc: () =>
+            db.counter.update({
+              where: { id: 1 },
+              data: { rank: { increment: 1 } },
+              select: { rank: true },
+            }),
+          dec: () =>
+            db.counter.update({
+              where: { id: 1 },
+              data: { rank: { decrement: 1 } },
+              select: { rank: true },
+            }),
+        })
+    );
+    const out = await prog({ action: "inc" });
+    expect(out).toEqual({ rank: 1 });
+    expect(await db.counter.findUnique({ where: { id: 1 } })).toMatchObject({
+      rank: 1,
+    });
+    const planOut = await run(sendSqlite, crossed(prog.plan), {
+      action: "inc",
+    });
+    expect(planOut).toEqual({ rank: 2 });
+    expect(await db.counter.findUnique({ where: { id: 1 } })).toMatchObject({
+      rank: 2,
+    });
+  });
+
+  test("snapshots operation arguments on add so later mutation cannot leak refs or reorder steps", async () => {
+    // 1. Mutating an operation's `data` object after `step()` cannot inject a branch-scoped StepRef
+    const prog = define(
+      db,
+      { input: { active: "boolean" } },
+      ({ db, input, step, when }) => {
+        const data: { label: string; rank: number } = {
+          label: "outside",
+          rank: 1,
+        };
+        const outer = step(
+          db.counter.create({ data, select: { id: true, label: true } })
+        );
+        when(input.active, () => {
+          const inner = step(
+            db.counter.create({
+              data: { label: "child", rank: 2 },
+              select: { label: true },
+            })
+          );
+          data.label = inner.label;
+          return inner;
+        });
+        return outer;
+      }
+    );
+    const res = await prog({ active: false });
+    expect(res.label).toBe("outside");
+    expect(await db.counter.findMany({ orderBy: { id: "asc" } })).toEqual([
+      { id: res.id, label: "outside", rank: 1 },
+    ]);
+
+    // 2. Forward-producer mutation after `step()` does not crash compilation or affect step 0
+    const forward = define(db, ({ db, step }) => {
+      const data: { label: string; rank: number } = { label: "first", rank: 1 };
+      const first = step(
+        db.counter.create({ data, select: { id: true, label: true } })
+      );
+      const second = step(
+        db.counter.create({
+          data: { label: "second", rank: 2 },
+          select: { label: true },
+        })
+      );
+      data.label = second.label;
+      return [first, second];
+    });
+    const [f1, f2] = await forward();
+    expect(f1.label).toBe("first");
+    expect(f2.label).toBe("second");
+
+    // 3. Re-entrant getter inside operation args that calls `step()` is refused
+    expect(() =>
+      define(db, ({ db, step }) =>
+        db.counter.create({
+          data: {
+            get label() {
+              step(db.counter.create({ data: { label: "sneaky", rank: 9 } }));
+              return "outer";
+            },
+            rank: 1,
+          },
+        })
+      )
+    ).toThrow("was created before an earlier");
+
+    // 4. Array subclass with Symbol.species inside args is cloned without invoking species
+    class TrackedArray<T> extends Array<T> {
+      static speciesCalled = false;
+      static override get [Symbol.species]() {
+        TrackedArray.speciesCalled = true;
+        return Array;
+      }
+    }
+    const labels = new TrackedArray("first", "second");
+    const listProg = define(db, ({ db }) =>
+      db.counter.findMany({
+        where: { label: { in: labels } },
+        select: { label: true },
+      })
+    );
+    labels[0] = "mutated";
+    expect(TrackedArray.speciesCalled).toBe(false);
+    expect(await listProg()).toEqual([{ label: "first" }, { label: "second" }]);
+  });
+
+  test("each() rejects top-level and nested getters that create operations, steps, or branches", () => {
+    expect(() =>
+      define(
+        db,
+        { input: { rows: { type: "rows", fields: { label: "string" } } } },
+        ({ db, input, step, each }) =>
+          db.counter.createMany({
+            data: each(input.rows, (r) => ({
+              get label() {
+                step(
+                  db.counter.create({ data: { label: "smuggled", rank: 1 } })
+                );
+                return r.label;
+              },
+              rank: 1,
+            })),
+          })
+      )
+    ).toThrow("cannot create operations, steps, or branches");
+
+    const jsonModel = s.model({
+      id: s.int().id().increment(),
+      sku: s.string(),
+      meta: s.json(),
+    });
+    const jsonDb = createClient({
+      schema: { jsonModel, counter },
+      driver: new SQLite3Driver({ client: raw }),
+    });
+
+    expect(() =>
+      define(
+        jsonDb,
+        {
+          input: {
+            rows: { type: "rows", fields: { sku: "string" } },
+            active: "boolean",
+          },
+        },
+        ({ db, input, when, each }) =>
+          db.jsonModel.createMany({
+            data: each(input.rows, (r) => ({
+              sku: r.sku,
+              meta: {
+                get sneaky() {
+                  when(input.active, () =>
+                    db.counter.create({ data: { label: "x", rank: 1 } })
+                  );
+                  return 1;
+                },
+              },
+            })),
+          })
+      )
+    ).toThrow("cannot create operations, steps, or branches");
+
+    // Mutating nested object returned from each() after each() returns has no effect
+    const nested = { tag: "orig" };
+    const prog = define(
+      jsonDb,
+      { input: { rows: { type: "rows", fields: { sku: "string" } } } },
+      ({ db, input, each }) => {
+        const series = each(input.rows, (r) => ({
+          sku: r.sku,
+          meta: nested,
+        }));
+        nested.tag = "mutated";
+        return db.jsonModel.createMany({ data: series });
+      }
+    );
+    expect(JSON.stringify(prog.plan)).toContain("orig");
+    expect(JSON.stringify(prog.plan)).not.toContain("mutated");
+  });
+
+  test("enforces monotonic execution order for mixed bare ops, branches, reversed composites, and pre-created ops", async () => {
+    await db.counter.create({ data: { id: 1, label: "c1", rank: 0 } });
+
+    // Bare op evaluated before `when` in a tuple is refused (must use `step()`)
+    expect(() =>
+      define(db, { input: { active: "boolean" } }, ({ db, input, when }) => [
+        db.counter.update({ where: { id: 1 }, data: { rank: 10 } }),
+        when(input.active, () =>
+          db.counter.update({ where: { id: 1 }, data: { rank: 11 } })
+        ),
+      ])
+    ).toThrow("was created before an earlier");
+
+    // Reversed tuple `[b, a]` is refused
+    expect(() =>
+      define(db, ({ db }) => {
+        const a = db.counter.update({ where: { id: 1 }, data: { rank: 10 } });
+        const b = db.counter.update({ where: { id: 1 }, data: { rank: 11 } });
+        return [b, a];
+      })
+    ).toThrow("was created before an earlier");
+
+    // Explicit `step()` before `when` executes in exact source order
+    const ordered = define(
+      db,
+      { input: { active: "boolean" } },
+      ({ db, input, step, when }) => [
+        step(
+          db.counter.update({
+            where: { id: 1 },
+            data: { rank: 10 },
+            select: { rank: true },
+          })
+        ),
+        when(input.active, () =>
+          db.counter.update({
+            where: { id: 1 },
+            data: { rank: 11 },
+            select: { rank: true },
+          })
+        ),
+      ]
+    );
+    expect(await ordered({ active: true })).toEqual([
+      { rank: 10 },
+      { rank: 11 },
+    ]);
+    expect(await db.counter.findUnique({ where: { id: 1 } })).toMatchObject({
+      rank: 11,
+    });
+
+    // Single pre-created op outside `define()` still succeeds cleanly
+    const preCreated = db.counter.count();
+    const preProg = define(db, () => preCreated);
+    expect(await preProg()).toBe(1);
+  });
+
+  test("reads array length once in rows admission and .with() snapshot, and handles deleting/write-only getters in .with()", async () => {
+    const bulk = define(
+      db,
+      {
+        input: {
+          rows: {
+            type: "rows",
+            max: 1,
+            fields: { label: "string", rank: "int" },
+          },
+        },
+      },
+      ({ db, input, each }) =>
+        db.counter.createMany({
+          data: each(input.rows, (r) => ({ label: r.label, rank: r.rank })),
+        })
+    );
+
+    // Proxy whose `.length` reports 1 on first read and 2 on second read
+    let reads = 0;
+    const trickyRows = new Proxy(
+      [
+        { label: "one", rank: 1 },
+        { label: "two", rank: 2 },
+      ],
+      {
+        get(target, prop, receiver) {
+          if (prop === "length") return ++reads === 1 ? 1 : 2;
+          return Reflect.get(target, prop, receiver);
+        },
+      }
+    );
+    expect(await bulk({ rows: trickyRows })).toEqual({ count: 1 });
+    expect(reads).toBe(1);
+    expect(await db.counter.findMany()).toMatchObject([
+      { label: "one", rank: 1 },
+    ]);
+
+    // `.with()` array snapshot reads `.length` once
+    const withServer = define(
+      db,
+      {
+        server: {
+          rows: {
+            type: "rows",
+            max: 1,
+            fields: { label: "string", rank: "int" },
+          },
+        },
+      },
+      ({ db, server, each }) =>
+        db.counter.createMany({
+          data: each(server.rows, (r) => ({ label: r.label, rank: r.rank })),
+        })
+    );
+    let snapReads = 0;
+    const snapProxy = new Proxy(
+      [
+        { label: "s1", rank: 1 },
+        { label: "s2", rank: 2 },
+      ],
+      {
+        get(target, prop, receiver) {
+          if (prop === "length") return ++snapReads === 1 ? 1 : 2;
+          return Reflect.get(target, prop, receiver);
+        },
+      }
+    );
+    const boundSnap = withServer.with({ rows: snapProxy });
+    expect(snapReads).toBe(1);
+    expect(await boundSnap()).toEqual({ count: 1 });
+
+    // `.with()` getter deleting a later property on the same row, plus a write-only setter
+    const deletingRow: Record<string, unknown> = {};
+    Object.defineProperty(deletingRow, "label", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        Reflect.deleteProperty(deletingRow, "rank");
+        return "deleted-peer";
+      },
+    });
+    deletingRow.rank = 1;
+    const boundDeleting = withServer.with({
+      rows: [deletingRow as { label: string; rank: number }],
+    });
+    await expect(boundDeleting()).rejects.toThrow(ValidationError);
+
+    const writeOnlyRow: Record<string, unknown> = { label: "wo" };
+    Object.defineProperty(writeOnlyRow, "rank", {
+      enumerable: true,
+      configurable: true,
+      set(_v: number) {
+        // intentionally write-only
+      },
+    });
+    const boundWriteOnly = withServer.with({
+      rows: [writeOnlyRow as { label: string; rank: number }],
+    });
+    await expect(boundWriteOnly()).rejects.toThrow(ValidationError);
+  });
+
+  test("sets ProgramError.step on NOT_FOUND for composite answering and guard-backed steps, preserving runMany step/meta", async () => {
+    await db.counter.create({ data: { id: 1, label: "c1", rank: 1 } });
+
+    // 1. Decoder NOT_FOUND on step 1 of a composite answer
+    const comp = define(db, ({ db, step }) => ({
+      total: step(db.counter.count()),
+      missing: db.counter.findUniqueOrThrow({ where: { id: 999 } }),
+    }));
+    await expect(run(sendSqlite, comp.plan)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      step: 1,
+      model: "counter",
+      operation: "findUniqueOrThrow",
+    });
+    await expect(comp()).rejects.toThrow(NotFoundError);
+
+    // 2. Guard-backed NOT_FOUND on step 1 (intermediate step returning empty)
+    const guarded = define(db, ({ db, step }) => {
+      step(db.counter.update({ where: { id: 1 }, data: { rank: 10 } }));
+      const missing = step(
+        db.counter.findUniqueOrThrow({
+          where: { id: 999 },
+          select: { id: true },
+        })
+      );
+      return db.counter.update({
+        where: { id: missing.id },
+        data: { rank: 2 },
+      });
+    });
+    const guardStatement = guarded.plan.guards!.find(
+      (g) => g.operation === "findUniqueOrThrow"
+    )!.statement;
+    expect(guardStatement).toBeGreaterThan(0);
+    await expect(run(sendSqlite, guarded.plan)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      step: guardStatement,
+      model: "counter",
+      operation: "findUniqueOrThrow",
+    });
+
+    // 3. `runMany` preserves batch index as `step` and `meta.plan`
+    const okPlan = define(db, ({ db }) => db.counter.count()).plan;
+    const missPlan = define(db, ({ db }) =>
+      db.counter.findUniqueOrThrow({ where: { id: 999 } })
+    ).plan;
+    await expect(
+      runMany(sendSqlite, [
+        [okPlan, undefined],
+        [missPlan, undefined],
+      ])
+    ).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      step: 1,
+      meta: { plan: 1 },
+    });
+  });
+
+  test("enforces strict plain tuple, record, match cases, and each template shapes", () => {
+    class TupleSub<T> extends Array<T> {}
+
+    // Array subclass tuple rejected
+    expect(() =>
+      define(db, ({ db }) => new TupleSub(db.counter.count()) as never)
+    ).toThrow("must be a plain array");
+
+    // Tuple with extra string property rejected
+    expect(() =>
+      define(db, ({ db }) => {
+        const tuple = [db.counter.count()] as unknown as Record<
+          string,
+          unknown
+        >;
+        tuple.extra = 1;
+        return tuple as never;
+      })
+    ).toThrow("extra, symbol, or non-enumerable");
+
+    // Tuple with symbol property rejected
+    expect(() =>
+      define(db, ({ db }) => {
+        const tuple = [db.counter.count()];
+        Object.defineProperty(tuple, Symbol("x"), {
+          value: 1,
+          enumerable: true,
+        });
+        return tuple as never;
+      })
+    ).toThrow("extra, symbol, or non-enumerable");
+
+    // Tuple with non-enumerable index rejected
+    expect(() =>
+      define(db, ({ db }) => {
+        const tuple: unknown[] = [];
+        Object.defineProperty(tuple, 0, {
+          value: db.counter.count(),
+          enumerable: false,
+          configurable: true,
+        });
+        return tuple as never;
+      })
+    ).toThrow("extra, symbol, or non-enumerable");
+
+    // Record answer with non-enumerable property rejected
+    expect(() =>
+      define(db, ({ db }) => {
+        const rec: Record<string, unknown> = { a: db.counter.count() };
+        Object.defineProperty(rec, "hidden", {
+          value: db.org.count(),
+          enumerable: false,
+        });
+        return rec as never;
+      })
+    ).toThrow("non-enumerable properties");
+
+    // `match` cases with non-enumerable property rejected
+    expect(() =>
+      define(db, { input: { dir: "order" } }, ({ db, input, match }) => {
+        const cases: Record<string, () => unknown> = {
+          asc: () => db.counter.count(),
+          desc: () => db.counter.count(),
+        };
+        Object.defineProperty(cases, "hidden", {
+          value: () => db.org.count(),
+          enumerable: false,
+        });
+        return match(input.dir, cases as never);
+      })
+    ).toThrow("expects a plain object");
+
+    // `each` template with non-enumerable property rejected
+    expect(() =>
+      define(
+        db,
+        { input: { rows: { type: "rows", fields: { label: "string" } } } },
+        ({ db, input, each }) =>
+          db.counter.createMany({
+            data: each(input.rows, (r) => {
+              const row: Record<string, unknown> = { label: r.label, rank: 1 };
+              Object.defineProperty(row, "hidden", {
+                value: 2,
+                enumerable: false,
+              });
+              return row as { label: string; rank: number };
+            }),
+          })
+      )
+    ).toThrow("must return a plain object");
   });
 });

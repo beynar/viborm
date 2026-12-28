@@ -15,7 +15,6 @@ import {
   encodeWireScalar,
   isInt64,
   type WireDialect,
-  type WireScalarSpec,
 } from "@adapters/shared/wire-encode";
 import {
   compileReader,
@@ -59,7 +58,6 @@ import {
   isPlainPrototype,
   isRecord,
   isUint8Array,
-  setOwn,
 } from "@validation/value-guards";
 import {
   ProgramError,
@@ -84,6 +82,7 @@ import type {
   PlanEntries,
   PlanGuard,
   PlanGuardCond,
+  PlanId,
   PlanRepeatedStatement,
   PlanResult,
   PlanResults,
@@ -159,14 +158,13 @@ export async function run<TPlan extends Plan>(
   ) as PlanResult<TPlan>;
 }
 
-/** Maps own indices `0..list.length - 1`: ignores custom iterators, holes, subclasses, prototypes and shrinking getters. */
+/** Maps own indices `0..length - 1`: ignores custom iterators, holes, subclasses, prototypes and shrinking getters. */
 export const mapOwn = <T, U = unknown>(
   list: readonly U[],
-  read: (value: U, index: number) => T
+  read: (value: U, index: number) => T,
+  length = list.length
 ): T[] =>
-  Array.from({ length: list.length }, (_, index) =>
-    read(own(list, index) as U, index)
-  );
+  Array.from({ length }, (_, index) => read(own(list, index) as U, index));
 
 /**
  * Runs independent plans of one statement each as one batch of `send`, and
@@ -447,7 +445,31 @@ function prepare(plan: Plan): Prepared {
 
 const MARKS = /\W/;
 
-/** A compact tag `"string[]|null?"` or domain object, expanded for codecs. */
+type ExpandedTag = {
+  readonly type: InputKind;
+  readonly list: boolean;
+  readonly nullable: boolean;
+  readonly optional: boolean;
+};
+
+type ExpandedDomain<T extends PlanDomain> = Omit<T, keyof PlanDomain> & {
+  readonly decimal?: { readonly precision: number; readonly scale: number };
+  readonly id?: {
+    readonly domain: {
+      readonly format: PlanId[0];
+      readonly prefix: PlanId[2];
+      readonly length: PlanId[3];
+    };
+    readonly representation: PlanId[1];
+  };
+};
+
+/** A compact tag `"string[]|null?"` or wire domain object, expanded for codecs. */
+function expandScalar(given: string): ExpandedTag;
+function expandScalar<T extends PlanDomain>(given: T): ExpandedDomain<T>;
+function expandScalar<T extends PlanDomain>(
+  given: string | T
+): ExpandedTag | ExpandedDomain<T>;
 function expandScalar(given: string | PlanDomain) {
   if (typeof given === "string")
     return {
@@ -470,16 +492,14 @@ function expandScalar(given: string | PlanDomain) {
 /** `slot`, its name parted by `dot` where it is a path of what the server gives. */
 function expandSlot(slot: InputSlot | BoundSlot, dot?: string): Slot {
   const [name, given] = "name" in slot ? [slot.name, slot] : slot;
-  const expanded = expandScalar(given) as Slot;
+  const path = name.split(dot!);
+  if (typeof given === "string") return { path, ...expandScalar(given), name };
+  const { fields, ...rest } = expandScalar(given);
   return {
-    path: name.split(dot!),
-    ...expanded,
+    path,
+    ...rest,
     name,
-    ...(expanded.fields && {
-      fields: (expanded.fields as unknown as readonly InputSlot[]).map(
-        (field) => expandSlot(field)
-      ),
-    }),
+    ...(fields && { fields: fields.map((field) => expandSlot(field)) }),
   };
 }
 
@@ -568,7 +588,7 @@ function prepareBind(
     const constant = revive(bind.v);
     return () => constant;
   }
-  const said = bind.spec && (expandScalar(bind.spec) as WireScalarSpec);
+  const said = bind.spec && expandScalar(bind.spec);
   if ("g" in bind) {
     const { g, prefix, length, row: perRow } = bind;
     // An identifier's own kind is no scalar's, and it is sent as its text.
@@ -709,27 +729,32 @@ export function admitSlot(
       return mapOwn(value, (member, index) =>
         admit(slot, member, dialect, `${path}[${index}]`)
       );
+    const len = value.length;
     const limit = slot.max ?? DEFAULT_MAX_ROWS;
-    if (value.length > limit) refuseInput(path, `exceeds ${limit} rows`);
+    if (len > limit) refuseInput(path, `exceeds ${limit} rows`);
     const fields = slot.fields!;
     const allowed = fields.map((f) => f.name);
-    return mapOwn(value, (item, index) => {
-      const rowPath = `${path}[${index}]`;
-      requireRecord(item, rowPath, allowed, "is unknown", `${rowPath}.`);
-      if (
-        !isPlainPrototype(item) ||
-        Reflect.ownKeys(item).length !== Object.keys(item).length
-      )
-        refuseInput(rowPath, "expects an object");
-      return fields.map((field) =>
-        admitSlot(
-          field,
-          own(item, field.name),
-          dialect,
-          `${rowPath}.${field.name}`
+    return mapOwn(
+      value,
+      (item, index) => {
+        const rowPath = `${path}[${index}]`;
+        requireRecord(item, rowPath, allowed, "is unknown", `${rowPath}.`);
+        if (
+          !isPlainPrototype(item) ||
+          Reflect.ownKeys(item).length !== Object.keys(item).length
         )
-      );
-    });
+          refuseInput(rowPath, "expects an object");
+        return fields.map((field) =>
+          admitSlot(
+            field,
+            own(item, field.name),
+            dialect,
+            `${rowPath}.${field.name}`
+          )
+        );
+      },
+      len
+    );
   }
   return admit(slot, value, dialect, path);
 }
@@ -948,7 +973,7 @@ function attributed(
   )
     return error;
   const { kind, model, operation, relation: path, reason } = guard;
-  const facts = { model, operation, cause: error };
+  const facts = { step: guard.statement, model, operation, cause: error };
   if (kind === "notFound") return missing(facts);
   if (kind === "forbidden")
     return new ProgramError(
@@ -964,6 +989,7 @@ function attributed(
 }
 
 const missing = (facts: {
+  readonly step?: number;
   readonly model: string;
   readonly operation: string;
   readonly cause?: unknown;
@@ -984,11 +1010,10 @@ function answer(
   const read = (node: PlanAnswer): unknown =>
     answer(node, results, offsets, readers, chosen);
   if (plan.as === "void") return;
-  if (plan.as === "record") {
-    const out: Record<string, unknown> = {};
-    for (const [key, child] of plan.entries) setOwn(out, key, read(child));
-    return out;
-  }
+  if (plan.as === "record")
+    return Object.fromEntries(
+      plan.entries.map(([key, child]) => [key, read(child)])
+    );
   if (plan.as === "tuple") return plan.items.map(read);
   if (plan.as === "cases") {
     for (const [conds, child] of plan.arms)
@@ -1022,7 +1047,7 @@ function answer(
     throw unreadable(error, step);
   }
   const { required, empty } = plan;
-  if (required) throw missing(required);
+  if (required) throw missing({ ...required, step });
   // The caller owns its answer, so an empty record is a fresh one.
   return empty && {};
 }

@@ -45,29 +45,33 @@ import {
   type ProgramValues,
   parseInputSpec,
   RowFieldHole,
+  type RowInput,
   type ServerShape,
 } from "./input";
 import { run } from "./run";
 import type { Declared } from "./statement";
 import {
   type AnswerOf,
+  type BranchResult,
   branchOf,
   createBranchAnswer,
   createRowSeries,
   isAncestorScope,
+  type NullishCondition,
   ownerOf,
   type ProgramAnswer,
   type ProgramEach,
   type ProgramMatch,
   type ProgramStep,
   type ProgramWhen,
+  type StepHandle,
   scopeOf,
   seriesOf,
   stepHandle,
   stepOf,
   type ValidAnswer,
 } from "./step";
-import { refuse, rewrite } from "./token";
+import { refuse } from "./token";
 import type { CompiledPlan, ProgramArguments, ProgramCall } from "./types";
 
 type Nothing = Record<never, never>;
@@ -265,12 +269,15 @@ export function define(
   const created: PendingOperation<unknown>[] = [];
   const added = new Set<unknown>();
   const opScopes = new WeakMap<object, readonly number[]>();
+  const opOrder = new WeakMap<object, number>();
   const scopeStack: number[] = [];
   const condStack: SymbolicCond[] = [];
   let nextScope = 1;
+  let nextOrder = 0;
+  let lastAddedOrder = 0;
   let branchArms = 0;
   let engine: QueryEngine | undefined;
-  const requireOwn = (value: unknown): unknown => {
+  const requireOwn = (value: unknown): void => {
     if ((ownerOf(value) ?? owner) !== owner)
       refuse(
         "An input or a step of another program has no value in this one: use only what its own function is given."
@@ -280,7 +287,6 @@ export function define(
       refuse(
         "A value or operation created inside a branch cannot be used outside that branch: return the result of `when` or `match` directly."
       );
-    return value;
   };
   const add = (operation: unknown): number => {
     requireOwn(operation);
@@ -289,13 +295,22 @@ export function define(
       return refuse(
         "An operation can only be added to a program once: return the handle `step` gave you."
       );
-    rewrite(owned.asked.args, requireOwn);
+    // Capture an immutable snapshot of the argument graph so later mutation
+    // cannot bypass ownership/scope checks or introduce forward references.
+    const stepsBefore = steps.length;
+    const args = cloneValue(owned.asked.args, requireOwn);
+    const order = opOrder.get(operation as object) ?? 0;
+    if (steps.length !== stepsBefore || order < lastAddedOrder)
+      return refuse(
+        `'${owned.asked.model}.${owned.asked.operation}' was created before an earlier \`step\`, \`when\`, or \`match\`: pass it to \`step()\` where it belongs so execution order matches.`
+      );
+    lastAddedOrder = order;
     engine = owned.engine;
     added.add(operation);
     const asked: Asked =
       condStack.length > 0
-        ? { ...owned.asked, conds: [...condStack] }
-        : owned.asked;
+        ? { ...owned.asked, args, conds: [...condStack] }
+        : { ...owned.asked, args };
     return steps.push(asked) - 1;
   };
   const resolveCompositeMember = (value: unknown): AnswerLayout => {
@@ -327,22 +342,34 @@ export function define(
         leafOnly: true,
       };
     if (Array.isArray(value)) {
-      if (value.length === 0)
+      if (Object.getPrototypeOf(value) !== Array.prototype)
+        return refuse("A tuple answer must be a plain array.");
+      const len = value.length;
+      if (len === 0)
         return refuse(
           "A tuple answer must contain at least one step or operation."
         );
       const items: AnswerLayout[] = [];
-      for (let index = 0; index < value.length; index++) {
+      for (let index = 0; index < len; index++) {
         if (!Object.hasOwn(value, index))
           refuse("A tuple answer cannot contain sparse holes.");
         items.push(resolveCompositeMember(value[index]));
       }
+      if (
+        Reflect.ownKeys(value).length !== len + 1 ||
+        Object.keys(value).length !== len
+      )
+        return refuse(
+          "A tuple answer cannot have extra, symbol, or non-enumerable properties."
+        );
       return { layout: { kind: "tuple", items }, leafOnly: false };
     }
     if (isPlainRecord(value)) {
       if (Object.getOwnPropertySymbols(value).length > 0)
         return refuse("A record answer cannot have symbol keys.");
       const keys = Object.keys(value);
+      if (Reflect.ownKeys(value).length !== keys.length)
+        return refuse("A record answer cannot have non-enumerable properties.");
       if (keys.length === 0)
         return refuse(
           "A record answer must contain at least one step or operation."
@@ -394,11 +421,36 @@ export function define(
       ? { ...base, optional: undefined, nullable: undefined }
       : base;
   };
-  const when = ((
+  function step<TResult>(
+    operation: PendingOperation<TResult>
+  ): StepHandle<TResult>;
+  function step(operation: unknown): object {
+    const index = add(operation);
+    return stepHandle(index, steps[index]!, owner, [...scopeStack]);
+  }
+  function when<TThen extends ProgramAnswer>(
+    condition: boolean,
+    thenBranch: () => TThen & ValidAnswer<TThen>
+  ): BranchResult<TThen | void>;
+  function when<TThen extends ProgramAnswer, TElse extends ProgramAnswer>(
+    condition: boolean,
+    thenBranch: () => TThen & ValidAnswer<TThen>,
+    elseBranch: () => TElse & ValidAnswer<TElse>
+  ): BranchResult<TThen | TElse>;
+  function when<T, TThen extends ProgramAnswer>(
+    condition: NullishCondition<T>,
+    thenBranch: (value: NonNullable<T>) => TThen & ValidAnswer<TThen>
+  ): BranchResult<TThen | void>;
+  function when<T, TThen extends ProgramAnswer, TElse extends ProgramAnswer>(
+    condition: NullishCondition<T>,
+    thenBranch: (value: NonNullable<T>) => TThen & ValidAnswer<TThen>,
+    elseBranch: () => TElse & ValidAnswer<TElse>
+  ): BranchResult<TThen | TElse>;
+  function when(
     condition: unknown,
     thenBranch: unknown,
     elseBranch?: unknown
-  ) => {
+  ): unknown {
     requireOwn(condition);
     if (!(condition instanceof Hole))
       return refuse(
@@ -450,8 +502,19 @@ export function define(
       { kind: "cases", exhaustive: elseBranch !== undefined, arms },
       leafOnly
     );
-  }) as ProgramWhen;
-  const match = ((discriminant: unknown, cases: unknown) => {
+  }
+  function match<
+    const TKey extends string,
+    TCases extends { readonly [K in TKey]: () => ProgramAnswer } & {
+      readonly [K in Exclude<keyof TCases, TKey>]: never;
+    },
+  >(
+    discriminant: string extends TKey ? never : TKey,
+    cases: TCases & {
+      readonly [K in TKey]: () => ValidAnswer<ReturnType<TCases[K]>>;
+    }
+  ): BranchResult<ReturnType<TCases[TKey]>>;
+  function match(discriminant: unknown, cases: unknown): unknown {
     requireOwn(discriminant);
     if (!(discriminant instanceof Hole))
       return refuse(
@@ -467,7 +530,10 @@ export function define(
       return refuse(
         `Input '${discriminant.name}' cannot be matched directly: \`match\` requires a non-optional, non-nullable, non-list enum or 'order' input.`
       );
-    if (!isPlainRecord(cases) || Object.getOwnPropertySymbols(cases).length > 0)
+    if (
+      !isPlainRecord(cases) ||
+      Reflect.ownKeys(cases).length !== Object.keys(cases).length
+    )
       return refuse(
         "`match` expects a plain object mapping every value to a synchronous function."
       );
@@ -500,8 +566,12 @@ export function define(
       { kind: "cases", exhaustive: true, arms },
       leafOnly
     );
-  }) as ProgramMatch;
-  const each = ((series: unknown, templateFn: unknown) => {
+  }
+  function each<TRow, TOut extends Record<string, unknown>>(
+    series: RowInput<TRow>,
+    template: (row: Readonly<TRow>) => TOut
+  ): TOut[];
+  function each(series: unknown, templateFn: unknown): unknown {
     requireOwn(series);
     if (!(series instanceof Hole))
       return refuse(
@@ -544,6 +614,24 @@ export function define(
       );
       const raw: unknown = templateFn(rowPlace);
       if (
+        !isPlainRecord(raw) ||
+        Reflect.ownKeys(raw).length !== Object.keys(raw).length
+      )
+        return refuse(
+          "`each` template must return a plain object describing one row."
+        );
+      if (Object.hasOwn(raw, "__proto__"))
+        return refuse("`each` template cannot use '__proto__' as a key.");
+      // Deep-clone the template once before checking side-effect counters so
+      // getters at any depth cannot smuggle operations, steps, or branches.
+      const copy = cloneRecord(raw, (item) => {
+        requireOwn(item);
+        if (branchOf(item) || seriesOf(item))
+          refuse(
+            "An `each` template cannot contain a branch result or another `each()` series."
+          );
+      });
+      if (
         created.length !== createdBefore ||
         steps.length !== stepsBefore ||
         branchArms !== armsBefore
@@ -551,24 +639,6 @@ export function define(
         return refuse(
           "An `each` template cannot create operations, steps, or branches: return one plain row object."
         );
-      if (!isPlainRecord(raw) || Object.getOwnPropertySymbols(raw).length > 0)
-        return refuse(
-          "`each` template must return a plain object describing one row."
-        );
-      if (Object.hasOwn(raw, "__proto__"))
-        return refuse("`each` template cannot use '__proto__' as a key.");
-      const copy: Record<string, unknown> = {};
-      for (const [key, member] of Object.entries(raw)) {
-        rewrite(member, (item) => {
-          requireOwn(item);
-          if (branchOf(item) || seriesOf(item))
-            refuse(
-              "An `each` template cannot contain a branch result or another `each()` series."
-            );
-          return item;
-        });
-        copy[key] = member;
-      }
       captured = Object.freeze(copy);
     } finally {
       scopeStack.pop();
@@ -580,31 +650,32 @@ export function define(
       series.name,
       captured
     );
-  }) as ProgramEach;
+  }
   // A hole stands where a value of its input will: `build` only places it.
-  const answer: unknown = observePendingOperations(
+  // Keep observation active through `resolveAnswer` so getters evaluated on
+  // the returned operation or composite cannot smuggle unobserved operations.
+  const { layout } = observePendingOperations(
     (operation) => {
       created.push(operation);
       opScopes.set(operation, [...scopeStack]);
+      opOrder.set(operation, ++nextOrder);
     },
-    () =>
-      build(
+    () => {
+      const answer: unknown = build(
         Object.freeze({
           db,
           input: holesOf(taken, 0),
           server: holesOf(given, taken.length),
-          step: ((operation) => {
-            const index = add(operation);
-            return stepHandle(index, steps[index]!, owner, [...scopeStack]);
-          }) as ProgramStep,
+          step,
           when,
           match,
           each,
         })
-      )
+      );
+      // Without a step, nothing returned is no operation at all.
+      return resolveAnswer(answer, false);
+    }
   );
-  // Without a step, nothing returned is no operation at all.
-  const { layout } = resolveAnswer(answer, false);
   for (const operation of created) {
     const { clientId, model, unit } = transactionOperationOwner(operation);
     if (clientId(operation) === engine!.clientId && !added.has(operation))
@@ -658,6 +729,33 @@ export function define(
   });
 }
 
+/** Clones plain objects and arrays in `value` once, checking every visited node. */
+function cloneValue(value: unknown, check: (item: unknown) => void): unknown {
+  check(value);
+  if (Array.isArray(value))
+    return Array.from({ length: value.length }, (_, index) =>
+      cloneValue(value[index], check)
+    );
+  if (isPlainRecord(value)) return cloneRecord(value, check);
+  return value;
+}
+
+function cloneRecord(
+  record: Record<string, unknown>,
+  check: (item: unknown) => void
+): Record<string, unknown> {
+  check(record);
+  const copy: Record<string, unknown> = {};
+  for (const [key, member] of Object.entries(record))
+    Object.defineProperty(copy, key, {
+      configurable: true,
+      enumerable: true,
+      value: cloneValue(member, check),
+      writable: true,
+    });
+  return copy;
+}
+
 /** A copy of what the server gives, which no later mutation reaches: one of each object, wherever it stands. */
 function snapshot(
   value: unknown,
@@ -674,27 +772,32 @@ function snapshot(
   const known = copies.get(value);
   if (known) return known;
   if (Array.isArray(value)) {
-    // Only numeric indices are copied: sparse holes stay holes and `__proto__` cannot hijack the array.
-    const copy: unknown[] = new Array(value.length);
+    // Only numeric indices are copied, reading length once: sparse holes stay holes and `__proto__` cannot hijack the array.
+    const len = value.length;
+    const copy: unknown[] = new Array(len);
     copies.set(value, copy);
-    for (let index = 0; index < value.length; index++)
+    for (let index = 0; index < len; index++)
       if (Object.hasOwn(value, index))
         copy[index] = snapshot(value[index], copies);
     return copy;
   }
   // Plain and foreign-realm records become null-prototype copies; class
   // instances keep their prototype so JSON validation still refuses them,
-  // while all own string properties (enumerable or not) are snapshotted once.
+  // while all own properties (enumerable or not) are snapshotted once.
   const copy: Values = Object.create(
     isPlainPrototype(value) ? null : Object.getPrototypeOf(value)
   );
   copies.set(value, copy);
   for (const key of Reflect.ownKeys(value)) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor) continue;
     Object.defineProperty(copy, key, {
       configurable: true,
       enumerable: descriptor.enumerable,
-      value: snapshot(value[key as keyof typeof value], copies),
+      value: snapshot(
+        "value" in descriptor ? descriptor.value : descriptor.get?.call(value),
+        copies
+      ),
       writable: true,
     });
   }

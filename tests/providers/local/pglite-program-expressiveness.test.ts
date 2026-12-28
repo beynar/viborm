@@ -313,4 +313,51 @@ describe("PGlite Programs v2 live parity & regressions", () => {
     expect(withoutItems.order.title).toBe("No Items");
     expect(withoutItems.items).toBeUndefined();
   });
+
+  test("composite NOT_FOUND sets error.step and distinct match arms write once on PGlite", async () => {
+    const created = await baseDb.order.create({
+      data: { orgId: "o1", title: "Start", status: "draft" },
+      select: { id: true, title: true },
+    });
+
+    const compMiss = define(baseDb, ({ db, step }) => ({
+      total: step(db.order.count()),
+      missing: db.order.findUniqueOrThrow({
+        where: { id: "01ARZ3NDEKTSV4RRFFQ69G5FAV" },
+      }),
+    }));
+    await expect(run(send, crossed(compMiss.plan))).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      step: 1,
+      model: "order",
+      operation: "findUniqueOrThrow",
+    });
+
+    const inc = define(
+      baseDb,
+      { input: { action: { type: "enum", values: ["rename", "publish"] } } },
+      ({ db, input, match }) =>
+        match(input.action, {
+          rename: () =>
+            db.order.update({
+              where: { id: created.id! },
+              data: { title: "Renamed" },
+              select: { title: true, status: true },
+            }),
+          publish: () =>
+            db.order.update({
+              where: { id: created.id! },
+              data: { status: "live" },
+              select: { title: true, status: true },
+            }),
+        })
+    );
+    expect(await run(send, crossed(inc.plan), { action: "rename" })).toEqual({
+      title: "Renamed",
+      status: "draft",
+    });
+    expect(
+      await baseDb.order.findUnique({ where: { id: created.id! } })
+    ).toMatchObject({ title: "Renamed", status: "draft" });
+  });
 });

@@ -294,10 +294,13 @@ const { found, recent, total } = await accountSummary({
 });
 ```
 
-Composite answers are one level deep (plain object or tuple, non-empty, no
-nested objects or symbol keys). A program that writes cannot explicitly select
-a field whose reading is gated by `permissions()` (`fields: { …: { read: … } }`),
-because result rows are decoded after the transaction commits.
+Composite answers are one level deep (plain object or plain array, non-empty,
+no nested objects, symbol keys, or non-enumerable properties). Wrap an
+operation in `step()` before calling another `step()`, `when`, or `match` so
+execution order always matches source order. A program that writes cannot
+explicitly select a field whose reading is gated by `permissions()`
+(`fields: { …: { read: … } }`), because result rows are decoded after the
+transaction commits.
 
 ## Conditional steps (`when` and `match`)
 
