@@ -11,6 +11,7 @@
 import { createClient } from "@client/client";
 import { PgDriver } from "@drivers/pg";
 import { SQLite3Driver } from "@drivers/sqlite3";
+import { ValidationError } from "@errors";
 import { s } from "@schema";
 import { PG } from "@schema/scalars/native-types";
 import { define } from "@src/program";
@@ -1053,12 +1054,13 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
 
     // `.with({ q: withGetter })` on a server vector NEVER invokes the getter during binding or execution
     const serverVecProg = define(
-      pgDb,
+      sqliteDb,
       { server: { q: { type: "vector", dimension: 3 } } },
       ({ db, server }) =>
         db.place.findMany({
           where: { embedding: server.q },
           select: { id: true },
+          orderBy: { id: "asc" },
         })
     );
     let serverGetterInvoked = false;
@@ -1073,11 +1075,11 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
     });
     const boundServerVec = serverVecProg.with({ q: serverWithGetter });
     expect(serverGetterInvoked).toBe(false);
-    await expect(boundServerVec()).rejects.toThrow();
+    await expect(boundServerVec()).rejects.toThrow(ValidationError);
     expect(serverGetterInvoked).toBe(false);
     await expect(
       serverVecProg.with({ q: Object.assign(new Array(3), { 0: 1, 2: 3 }) })()
-    ).rejects.toThrow();
+    ).rejects.toThrow(ValidationError);
 
     // Non-vector server `rows` array with an index getter still works identically through `.with()`,
     // while a nested vector field inside that row STILL refuses indexed getters without invoking them!
@@ -1149,7 +1151,7 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
       ],
     });
     expect(nestedVecGetterInvoked).toBe(false);
-    await expect(boundBadNested()).rejects.toThrow();
+    await expect(boundBadNested()).rejects.toThrow(ValidationError);
     expect(nestedVecGetterInvoked).toBe(false);
 
     // 1) Shared row object between a JSON slot (`meta`) and a vector-bearing `rows` slot:
@@ -1192,7 +1194,13 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
         meta: sharedRow as unknown as { a: number },
         rows: [sharedRow],
       })()
-    ).rejects.toThrow();
+    ).rejects.toThrow(ValidationError);
+    await expect(
+      sharedMetaAndRows.with({
+        rows: [sharedRow],
+        meta: sharedRow as unknown as { a: number },
+      })()
+    ).rejects.toThrow(ValidationError);
 
     // 2) Dotted server vector name `"meta.embedding"` must NEVER collide with JSON slot `meta.embedding`!
     const dottedVsJson = define(
@@ -1232,10 +1240,12 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
 
     // Edge branches of declaration-aware server vector/rows snapshotting:
     // non-object server, non-array vector/rows, invalid Proxy length, sparse rows, primitive/class row, deleting getter
-    await expect(serverVecProg.with(null as never)()).rejects.toThrow();
+    await expect(serverVecProg.with(null as never)()).rejects.toThrow(
+      ValidationError
+    );
     await expect(
       serverVecProg.with({ q: "not-array" as never })()
-    ).rejects.toThrow();
+    ).rejects.toThrow(ValidationError);
     await expect(
       serverVecProg.with({
         q: new Proxy([1, 2, 3], {
@@ -1244,10 +1254,10 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
           },
         }),
       })()
-    ).rejects.toThrow();
+    ).rejects.toThrow(ValidationError);
     await expect(
       serverRowsProg.with({ rows: "not-array" as never })()
-    ).rejects.toThrow();
+    ).rejects.toThrow(ValidationError);
     await expect(
       serverRowsProg.with({
         rows: new Proxy([], {
@@ -1256,12 +1266,12 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
           },
         }),
       })()
-    ).rejects.toThrow();
+    ).rejects.toThrow(ValidationError);
     await expect(
       serverRowsProg.with({
         rows: Object.assign(new Array(2), { 1: null }) as never,
       })()
-    ).rejects.toThrow();
+    ).rejects.toThrow(ValidationError);
     class CustomRow {
       id = "c";
     }
@@ -1279,7 +1289,7 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
       serverRowsProg.with({
         rows: [new CustomRow() as never, delRow as never],
       })()
-    ).rejects.toThrow();
+    ).rejects.toThrow(ValidationError);
     const delServer: Record<string, unknown> = {};
     Object.defineProperty(delServer, "a", {
       enumerable: true,
@@ -1290,13 +1300,18 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
       },
     });
     delServer.b = 2;
-    await expect(serverVecProg.with(delServer as never)()).rejects.toThrow();
+    await expect(serverVecProg.with(delServer as never)()).rejects.toThrow(
+      ValidationError
+    );
     class CustomServer {
       q = [1, 0, 0];
     }
-    await expect(
-      serverVecProg.with(new CustomServer() as never)()
-    ).rejects.toThrow();
+    // Non-plain server instance with a valid vector passes admission and runs against SQLite
+    expect(await serverVecProg.with(new CustomServer())()).toEqual([
+      { id: "dotted-json-1" },
+      { id: "j1" },
+      { id: "row-getter-1" },
+    ]);
 
     // Sparse array hole refused
     // biome-ignore lint/suspicious/noSparseArray: intentional sparse array test
