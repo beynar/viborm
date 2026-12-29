@@ -4506,5 +4506,22 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
     expect(
       writtenSql(citextProg.plan).some((q) => q.includes("__viborm_batch_refs"))
     ).toBe(true);
+
+    // Optional integer primary key paired with a required unique key is captured from DB (not forwarded as an optional input)
+    const optKeyProg = define(
+      localPgDb,
+      { input: { id: "int?", username: "string" } },
+      ({ db, input, step }) => {
+        const found = step(
+          db.model.findUniqueOrThrow({
+            where: { id: input.id, username: input.username },
+          })
+        );
+        return db.audit.create({ data: { id: found.id, actor: "ok" } });
+      }
+    );
+    expect(
+      writtenSql(optKeyProg.plan).some((q) => q.includes("__viborm_batch_refs"))
+    ).toBe(true);
   });
 });

@@ -474,6 +474,84 @@ describe("PGlite Programs v2 live parity & regressions", () => {
     }
   });
 
+  test("omitted optional primary key in multi-key findUniqueOrThrow captures stored id and keeps dependent updateMany scoped", async () => {
+    const optPg = new PGlite();
+    const project = s
+      .model({
+        id: s.int().id(),
+        slug: s.string().unique(),
+      })
+      .map("opt_projects");
+    const task = s
+      .model({
+        id: s.int().id(),
+        projectId: s.int(),
+        archived: s.boolean(),
+      })
+      .map("opt_tasks");
+    const optDb = createClient({
+      schema: { project, task },
+      driver: new PGliteDriver({ client: optPg }),
+    });
+    const optSend = pgSend(optPg);
+    try {
+      await syncLiveSchema(optDb);
+      await optDb.project.createMany({
+        data: [
+          { id: 1, slug: "alpha" },
+          { id: 2, slug: "beta" },
+        ],
+      });
+      await optDb.task.createMany({
+        data: [
+          { id: 10, projectId: 1, archived: false },
+          { id: 20, projectId: 2, archived: false },
+        ],
+      });
+
+      const archiveProject = define(
+        optDb,
+        { input: { projectId: "int?", slug: "string" } },
+        ({ db, input, step }) => {
+          const found = step(
+            db.project.findUniqueOrThrow({
+              where: { id: input.projectId, slug: input.slug },
+            })
+          );
+          const archived = step(
+            db.task.updateMany({
+              where: { projectId: found.id },
+              data: { archived: true },
+            })
+          );
+          const created = step(
+            db.task.create({
+              data: { id: 99, projectId: found.id, archived: false },
+            })
+          );
+          return { archived, created };
+        }
+      );
+
+      const res = await run(optSend, crossed(archiveProject.plan), {
+        slug: "alpha",
+      });
+      expect(res).toEqual({
+        archived: { count: 1 },
+        created: { id: 99, projectId: 1, archived: false },
+      });
+      // Beta's task must remain unarchived
+      expect(await optDb.task.findMany({ orderBy: { id: "asc" } })).toEqual([
+        { id: 10, projectId: 1, archived: true },
+        { id: 20, projectId: 2, archived: false },
+        { id: 99, projectId: 1, archived: false },
+      ]);
+    } finally {
+      await optDb.$disconnect();
+      await optPg.close();
+    }
+  });
+
   test("guarded PostgreSQL findUniqueOrThrow treats operator-shaped named JSON keys literally", async () => {
     const jsonPg = new PGlite();
     const jsonDoc = s

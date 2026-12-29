@@ -375,7 +375,7 @@ function handed(
   return written.statements.filter(({ sql }) => !context.unsent.has(sql));
 }
 
-/** The values of a key `where` names one row by, none of them a field of `moved`. */
+/** The values of a key `where` names one row by unconditionally, none of them a field of `moved`. */
 function keyIn(
   model: AnyModel,
   where: Input,
@@ -386,7 +386,12 @@ function keyIn(
     if (!isPlain(held)) continue;
     const values = fields.map((field) => held[field]);
     if (
-      values.every((value) => value !== undefined && !isPlain(value)) &&
+      values.every(
+        (value) =>
+          value !== undefined &&
+          !isPlain(value) &&
+          !(value instanceof Token && value.facts.optional)
+      ) &&
       !fields.some((field) => field in moved)
     )
       return Object.fromEntries(
