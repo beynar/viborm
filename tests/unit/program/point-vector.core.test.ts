@@ -1075,6 +1075,82 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
     expect(serverGetterInvoked).toBe(false);
     await expect(boundServerVec()).rejects.toThrow();
     expect(serverGetterInvoked).toBe(false);
+    await expect(
+      serverVecProg.with({ q: Object.assign(new Array(3), { 0: 1, 2: 3 }) })()
+    ).rejects.toThrow();
+
+    // Non-vector server `rows` array with an index getter still works identically through `.with()`,
+    // while a nested vector field inside that row STILL refuses indexed getters without invoking them!
+    const serverRowsProg = define(
+      sqliteDb,
+      {
+        server: {
+          rows: {
+            type: "rows",
+            fields: {
+              id: "string",
+              name: "string",
+              loc: "point",
+              embedding: { type: "vector", dimension: 3 },
+            },
+          },
+        },
+      },
+      ({ db, server, each }) =>
+        db.place.createMany({
+          data: each(server.rows, (r) => ({
+            id: r.id,
+            name: r.name,
+            loc: r.loc,
+            embedding: r.embedding,
+          })),
+        })
+    );
+    const getterRows: {
+      id: string;
+      name: string;
+      loc: { longitude: number; latitude: number };
+      embedding: number[];
+    }[] = new Array(1);
+    Object.defineProperty(getterRows, 0, {
+      get() {
+        return {
+          id: "row-getter-1",
+          name: "FromGetter",
+          loc: { longitude: 1, latitude: 2 },
+          embedding: [1, 0, 0],
+        };
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    expect(await serverRowsProg.with({ rows: getterRows })()).toEqual({
+      count: 1,
+    });
+
+    let nestedVecGetterInvoked = false;
+    const badNestedVec = [1, 2, 3];
+    Object.defineProperty(badNestedVec, 1, {
+      get() {
+        nestedVecGetterInvoked = true;
+        return 2;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    const boundBadNested = serverRowsProg.with({
+      rows: [
+        {
+          id: "row-getter-2",
+          name: "BadVec",
+          loc: { longitude: 1, latitude: 2 },
+          embedding: badNestedVec,
+        },
+      ],
+    });
+    expect(nestedVecGetterInvoked).toBe(false);
+    await expect(boundBadNested()).rejects.toThrow();
+    expect(nestedVecGetterInvoked).toBe(false);
 
     // Sparse array hole refused
     // biome-ignore lint/suspicious/noSparseArray: intentional sparse array test

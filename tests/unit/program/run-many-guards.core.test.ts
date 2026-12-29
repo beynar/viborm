@@ -964,5 +964,26 @@ describe("conditional PG vector restore, rollback safety, and sender compatibili
       expect(inheritedErr.code).toBe("GUARD_FAILED");
       expect(inheritedErr.message).toBe("own-check-failed");
     }
+
+    // Even Object.prototype.sql pollution cannot hijack normalized null-prototype guards
+    Object.defineProperty(Object.prototype, "sql", {
+      value: "SELECT 1",
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const protoPollutedErr = await runMany(
+        sqliteSender,
+        [[define(sqliteDb, ({ db }) => db.account.count()).plan]],
+        { guard: { check: "0", message: "proto-safe-check" } }
+      ).catch((e) => e);
+      expect(isProgramError(protoPollutedErr)).toBe(true);
+      if (isProgramError(protoPollutedErr)) {
+        expect(protoPollutedErr.code).toBe("GUARD_FAILED");
+        expect(protoPollutedErr.message).toBe("proto-safe-check");
+      }
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "sql");
+    }
   });
 });

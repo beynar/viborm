@@ -255,22 +255,25 @@ export function normalizeBatchGuard(item: unknown, index: number): BatchGuard {
     refuseInput(`guard[${index}].isFailure`, "is only valid on 'sql' guards");
   if (hasSql && isFailure !== undefined && typeof isFailure !== "function")
     refuseInput(`guard[${index}].isFailure`, "expects a function");
-  return hasSql
-    ? {
-        sql: text,
-        ...(params !== undefined && { params }),
-        ...(message !== undefined && { message }),
-        ...(tag !== undefined && { tag }),
-        ...(isFailure !== undefined && {
-          isFailure: isFailure as (error: unknown) => boolean,
-        }),
-      }
-    : {
-        check: text,
-        ...(params !== undefined && { params }),
-        ...(message !== undefined && { message }),
-        ...(tag !== undefined && { tag }),
-      };
+  return Object.assign(
+    Object.create(null),
+    hasSql
+      ? {
+          sql: text,
+          ...(params !== undefined && { params }),
+          ...(message !== undefined && { message }),
+          ...(tag !== undefined && { tag }),
+          ...(isFailure !== undefined && {
+            isFailure: isFailure as (error: unknown) => boolean,
+          }),
+        }
+      : {
+          check: text,
+          ...(params !== undefined && { params }),
+          ...(message !== undefined && { message }),
+          ...(tag !== undefined && { tag }),
+        }
+  ) as BatchGuard;
 }
 
 function normalizeBatchGuards(

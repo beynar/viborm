@@ -1678,6 +1678,27 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
       expect(inhErr.message).toBe("stored-own-check");
     }
 
+    // Even Object.prototype.sql pollution cannot hijack stored declarative guards
+    Object.defineProperty(Object.prototype, "sql", {
+      value: "SELECT 1",
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const protoGuardErr = await runner
+        .many([["countAll"]], {
+          guard: { check: "0", message: "stored-proto-safe" },
+        })
+        .catch((e) => e);
+      expect(isProgramError(protoGuardErr)).toBe(true);
+      if (isProgramError(protoGuardErr)) {
+        expect(protoGuardErr.code).toBe("GUARD_FAILED");
+        expect(protoGuardErr.message).toBe("stored-proto-safe");
+      }
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "sql");
+    }
+
     // `save` and array `saveMany` with `{ plan: body }` wrapper preserve explicit `meta` and `revision`!
     const wrappedMeta: Meta = {
       nested: { defaultId: "kept-meta" },
