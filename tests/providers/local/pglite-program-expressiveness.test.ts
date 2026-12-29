@@ -418,6 +418,62 @@ describe("PGlite Programs v2 live parity & regressions", () => {
     }
   });
 
+  test("unnamed PostgreSQL enum lookup key forwards cleanly into a subsequent update", async () => {
+    const enumPg = new PGlite();
+    const doc = s
+      .model({
+        id: s.int().id(),
+        kind: s.enum(["draft", "live"]),
+        title: s.string(),
+      })
+      .unique(["kind"], { name: "byKind" })
+      .map("unnamed_enum_docs");
+    const enumDb = createClient({
+      schema: { doc },
+      driver: new PGliteDriver({ client: enumPg }),
+    });
+    const enumSend = pgSend(enumPg);
+    try {
+      await syncLiveSchema(enumDb);
+      await enumDb.doc.create({
+        data: { id: 1, kind: "draft", title: "Before" },
+      });
+
+      const rename = define(
+        enumDb,
+        { input: { kind: { type: "enum", values: ["draft", "live"] } } },
+        ({ db, input, step }) => {
+          const found = step(
+            db.doc.findUniqueOrThrow({
+              where: { byKind: { kind: input.kind } },
+            })
+          );
+          return db.doc.update({
+            where: { byKind: { kind: found.kind } },
+            data: { title: "After" },
+            select: { id: true, kind: true, title: true },
+          });
+        }
+      );
+
+      expect(
+        await run(enumSend, crossed(rename.plan), { kind: "draft" })
+      ).toEqual({
+        id: 1,
+        kind: "draft",
+        title: "After",
+      });
+      expect(await enumDb.doc.findUnique({ where: { id: 1 } })).toEqual({
+        id: 1,
+        kind: "draft",
+        title: "After",
+      });
+    } finally {
+      await enumDb.$disconnect();
+      await enumPg.close();
+    }
+  });
+
   test("guarded PostgreSQL findUniqueOrThrow treats operator-shaped named JSON keys literally", async () => {
     const jsonPg = new PGlite();
     const jsonDoc = s

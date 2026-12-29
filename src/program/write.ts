@@ -867,6 +867,19 @@ const isKnown = (model: AnyModel, field: string, value: unknown): boolean =>
   !(isSql(value) || value instanceof Ref) &&
   scalarsOf(model)[field]!["~"].nativeType === undefined;
 
+/** Scalar kinds where PostgreSQL `=` guarantees identical stored values. */
+const EXACT_EQ_TYPES: ReadonlySet<string> = new Set([
+  "int",
+  "bigint",
+  "boolean",
+  "enum",
+]);
+
+/** Whether a PostgreSQL unique lookup on `field` proves the stored value equals `value`. */
+const isExactKey = (model: AnyModel, field: string, value: unknown): boolean =>
+  isKnown(model, field, value) &&
+  EXACT_EQ_TYPES.has(scalarsOf(model)[field]!["~"].state.type);
+
 /**
  * Writes a read of one row a program goes on from: the row must be there, and
  * it is held where a step writes its table. A `findFirst` is named by its key,
@@ -903,8 +916,18 @@ export function readRow(
   };
 
   if (script.plan.dialect === "postgresql") {
+    const directKey = unique ? keyIn(model, args.where!) : undefined;
     const left = new Map<string, unknown>();
-    const kept = [...step.read].map((field) => script.keep(field));
+    const kept: Kept[] = [];
+    for (const field of step.read) {
+      if (
+        directKey &&
+        field in directKey &&
+        isExactKey(model, field, directKey[field])
+      )
+        left.set(field, directKey[field]);
+      else kept.push(script.keep(field));
+    }
     const controls = {
       forUpdate: lock,
       purpose: "root" as const,

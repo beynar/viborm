@@ -22,6 +22,7 @@ import { computed } from "@extensions/values";
 import { s } from "@schema";
 import { createModelFieldRefs, FIELD_REF_BRAND } from "@schema/field-ref";
 import { DbNull } from "@schema/json-null";
+import { PG } from "@schema/scalars/native-types";
 import { Sql, sql } from "@sql";
 import { permissions } from "@src/permissions";
 import {
@@ -4451,5 +4452,59 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
     } finally {
       await jsonDb.$disconnect();
     }
+  });
+
+  test("PostgreSQL readRow forwards exact-equality keys (unnamed enum / int) while capturing citext and string keys", () => {
+    const model = s
+      .model({
+        id: s.int().id(),
+        kind: s.enum(["draft", "live"]),
+        username: s.string(PG.STRING.CITEXT).unique(),
+        title: s.string(),
+      })
+      .unique(["kind"], { name: "byKind" });
+    const audit = s.model({
+      id: s.int().id(),
+      actor: s.string(),
+    });
+    const localPgDb = createClient({
+      schema: { model, audit },
+      driver: new PgDriver({ databaseUrl: "postgres://none/none" }),
+    });
+
+    // Unnamed enum lookup key is forwarded directly (no DB enum cast needed, no batch_refs scratch)
+    const enumProg = define(
+      localPgDb,
+      { input: { kind: { type: "enum", values: ["draft", "live"] } } },
+      ({ db, input, step }) => {
+        const found = step(
+          db.model.findUniqueOrThrow({
+            where: { byKind: { kind: input.kind } },
+          })
+        );
+        return db.model.update({
+          where: { byKind: { kind: found.kind } },
+          data: { title: "Updated" },
+        });
+      }
+    );
+    expect(
+      writtenSql(enumProg.plan).some((q) => q.includes("__viborm_batch_refs"))
+    ).toBe(false);
+
+    // citext unique key is NOT forwarded directly: captured from the matched row via __viborm_batch_refs
+    const citextProg = define(
+      localPgDb,
+      { input: { username: "string" } },
+      ({ db, input, step }) => {
+        const found = step(
+          db.model.findUniqueOrThrow({ where: { username: input.username } })
+        );
+        return db.audit.create({ data: { id: 1, actor: found.username } });
+      }
+    );
+    expect(
+      writtenSql(citextProg.plan).some((q) => q.includes("__viborm_batch_refs"))
+    ).toBe(true);
   });
 });
