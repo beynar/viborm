@@ -4,10 +4,13 @@
  */
 import type { WireScalarSpec } from "@adapters/shared/wire-encode";
 import type { Scalar } from "@schema/scalars/base";
+import { nativeTypeFor } from "@schema/scalars/native-types-core";
 import type {
   IdDomain,
   IdentifierColumn,
 } from "@validation/primitives/id-codec";
+import { MAX_VECTOR_DIMENSION } from "./input";
+import { refuse } from "./token";
 import type { InputKind } from "./types";
 
 /** An operand's column, as the wire encodes a value for it. */
@@ -25,12 +28,30 @@ const KINDS: Readonly<Record<string, readonly InputKind[]>> = {
   number: ["number", "int"],
 };
 
-export function columnOf(scalar: Scalar, id?: IdentifierColumn): Column {
-  const { type, decimal, withTimezone } = scalar["~"].state;
+export function columnOf(
+  scalar: Scalar,
+  id?: IdentifierColumn,
+  supportsVector = false
+): Column {
+  const { type, decimal, withTimezone, dimension } = scalar["~"].state;
   const { nativeType } = scalar["~"];
+  const vectorStorage =
+    type === "vector" && supportsVector
+      ? nativeTypeFor(nativeType, "pg")
+          ?.type.toLowerCase()
+          .startsWith("halfvec")
+        ? ("halfvec" as const)
+        : ("vector" as const)
+      : undefined;
   return {
     kinds: id ? ["string"] : (KINDS[type] ?? [type as InputKind]),
-    spec: { type, decimal, id },
+    spec: {
+      type,
+      decimal,
+      id,
+      ...(dimension !== undefined && { dimension }),
+      ...(vectorStorage !== undefined && { vectorStorage }),
+    },
     ...("enumValues" in scalar && {
       enumValues: scalar.enumValues as readonly string[],
     }),
@@ -42,6 +63,14 @@ export function columnOf(scalar: Scalar, id?: IdentifierColumn): Column {
 export const COUNTED: Column = {
   kinds: ["int", "number"],
   spec: { type: "number" },
+};
+export const STRING_COLUMN: Column = {
+  kinds: ["string"],
+  spec: { type: "string" },
+};
+export const JSON_VALUE_COLUMN: Column = {
+  kinds: ["json", "string", "int", "number", "boolean"],
+  spec: { type: "json" },
 };
 
 const ID_PAYLOADS: Readonly<Record<string, (digit: string) => string>> = {
@@ -72,6 +101,7 @@ export function samplesOf({
   type,
   id,
   decimal,
+  dimension,
 }: WireScalarSpec): [unknown, unknown] {
   if (id) return [sampleId(id.domain, "1"), sampleId(id.domain, "2")];
   switch (type) {
@@ -100,21 +130,45 @@ export function samplesOf({
       return [new Uint8Array([1]), new Uint8Array([2])];
     case "json":
       return [{ a: 1 }, ["b"]];
+    case "point":
+      return [
+        { longitude: 1, latitude: 2 },
+        { longitude: 3, latitude: 4 },
+      ];
+    case "vector": {
+      const dim = dimension ?? 3;
+      if (!Number.isSafeInteger(dim) || dim < 1 || dim > MAX_VECTOR_DIMENSION)
+        refuse(
+          `Vector dimension ${dim} must be an integer between 1 and ${MAX_VECTOR_DIMENSION}.`
+        );
+      return [
+        Array.from({ length: dim }, (_, i) => (i % 100) + 1),
+        Array.from({ length: dim }, (_, i) => (i % 100) + 101),
+      ];
+    }
     default:
       return ["a", "b"];
   }
 }
 
-/** The ways one column's values travel: a stored list's members, a numeric timestamp, a cast bigint. */
-export const travels = (spec: WireScalarSpec): WireScalarSpec[] => [
-  spec,
-  ...(
-    [
-      { member: true },
-      { castBigInt: true },
-      { timeWithZone: true },
-      { dateTime: "epochMillis" },
-      { dateTime: "julianDay" },
-    ] as const
-  ).map((way) => ({ ...spec, ...way })),
-];
+/** The ways one column's values travel: a stored list's members, a numeric timestamp, a cast bigint, or point coordinates. */
+export const travels = (spec: WireScalarSpec): WireScalarSpec[] => {
+  if (spec.type === "point")
+    return [
+      { ...spec, coord: "lon" },
+      { ...spec, coord: "lat" },
+    ];
+  if (spec.type === "json") return [spec, { ...spec, jsonArrayWrap: true }];
+  return [
+    spec,
+    ...(
+      [
+        { member: true },
+        { castBigInt: true },
+        { timeWithZone: true },
+        { dateTime: "epochMillis" },
+        { dateTime: "julianDay" },
+      ] as const
+    ).map((way) => ({ ...spec, ...way })),
+  ];
+};

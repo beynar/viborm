@@ -52,7 +52,9 @@ export type PlanConst =
   /** Its ISO instant. */
   | { readonly $t: "date"; readonly v: string }
   /** A document already serialized; it is sent as that text. */
-  | { readonly $t: "json"; readonly v: string };
+  | { readonly $t: "json"; readonly v: string }
+  /** A canonical GeoPoint `[longitude, latitude]`. */
+  | { readonly $t: "point"; readonly v: readonly [number, number] };
 
 export type InputKind =
   | "string"
@@ -66,6 +68,8 @@ export type InputKind =
   | "time"
   | "blob"
   | "json"
+  | "point"
+  | "vector"
   | "enum"
   | "order"
   /** A flat list of structured rows, for `each()` in `createMany`. */
@@ -89,6 +93,10 @@ export interface PlanDomain {
   readonly decimal?: PlanDecimal;
   /** Of a `string` that is an identifier. */
   readonly id?: PlanId;
+  /** Fixed dimension of a `vector`. */
+  readonly dimension?: number;
+  /** Native PostgreSQL storage of a `vector` (`"vector"` or `"halfvec"`). */
+  readonly vectorStorage?: "vector" | "halfvec";
 }
 
 /** `T`, its domain as a plan states it. */
@@ -151,7 +159,7 @@ export type BoundSlot =
 export interface Slot
   extends Omit<
     SlotFacts,
-    keyof PlanDomain | "list" | "optional" | "nullable" | "fields"
+    "decimal" | "id" | "list" | "optional" | "nullable" | "fields"
   > {
   readonly name: string;
   readonly list?: boolean;
@@ -219,10 +227,10 @@ export type PlanBind =
 export type PlanChoice =
   /**
    * Of one value: `p` answers `"present"`, `n` `"null"` or `"value"`, `e`
-   * `"empty"` or `"nonEmpty"`, `s` (its sign) `"neg"` or `"pos"`, and `o` the
-   * direction of an order.
+   * `"empty"` or `"nonEmpty"`, `s` (its sign) `"neg"` or `"pos"`, `o` the
+   * direction of an order, and `m` a `point`'s meridian (`"a"` at ±180°, `"n"` otherwise).
    */
-  | readonly ["p" | "n" | "e" | "s" | "o", number]
+  | readonly ["p" | "n" | "e" | "s" | "o" | "m", number]
   /** `"t"` where the test of a value holds, `"f"` elsewhere: a null is not given. */
   | readonly ["c", number, ConditionTest]
   /** `"some"` when any of these values is given, or `"none"`. */
@@ -239,6 +247,8 @@ export type Fragment =
   | { readonly i: number }
   /** A non-empty list, one parameter a member, each between the texts of `w`. */
   | { readonly e: number; readonly w?: readonly [string, string] }
+  /** A single-quoted guard sentinel `'__viborm_assert__<offset + g>'`, shifted across `runMany`. */
+  | { readonly g: number }
   /** The branch `choices[c]` answers; `b` states every answer. */
   | {
       readonly c: number;
@@ -426,7 +436,7 @@ export interface PlanBody<
   TResult = unknown,
   TBound = Record<string, unknown>,
 > {
-  readonly v: 1 | 2;
+  readonly v: 1 | 2 | 3;
   /** It says the dialect too. */
   readonly target: ProgramTarget;
   /**
@@ -444,6 +454,12 @@ export interface PlanBody<
   readonly choices?: readonly PlanChoice[];
   readonly statements: readonly PlanStatement[];
   readonly guards?: readonly PlanGuard[];
+  /** Conditional transaction-local restore statements emitted between plans in `runMany`. */
+  readonly restore?: readonly PlanConditionalStatement[];
+  /** Present when the plan performs database writes. */
+  readonly writes?: true;
+  /** Present when the plan can refuse only during post-commit decoding. */
+  readonly deferredRefusal?: true;
   readonly answer: PlanAnswer;
   /** What `run` takes and answers. Never present: types alone carry it. */
   readonly "~types"?: {
@@ -613,6 +629,33 @@ export type ValidPlanEntry<TEntry> = TEntry extends readonly [
 export type PlanResults<TPlans extends readonly unknown[]> = {
   -readonly [K in keyof TPlans]: PlanResult<TPlans[K]>;
 };
+
+/** A preamble check run before plan statements in the same `runMany` transaction. */
+export type BatchGuard =
+  | {
+      /** SQL boolean expression that must evaluate TRUE; fails atomically at statement 0 otherwise. */
+      readonly check: string;
+      readonly params?: readonly unknown[];
+      readonly message?: string;
+      /** Optional diagnostic label echoed into `ProgramError.meta.guardTag`. */
+      readonly tag?: string;
+      readonly sql?: never;
+      readonly isFailure?: never;
+    }
+  | {
+      /** Raw SQL statement prepended before plan statements; must raise a DB error on failure. */
+      readonly sql: string;
+      readonly params?: readonly unknown[];
+      /** Classifies a raised DB error as a guard failure (never triggers automatic retry in store). */
+      readonly isFailure?: (error: unknown) => boolean;
+      readonly message?: string;
+      readonly tag?: string;
+      readonly check?: never;
+    };
+
+export interface RunManyOptions {
+  readonly guard?: BatchGuard | readonly BatchGuard[];
+}
 
 /** What one entry of a dynamic group answers. */
 export type EntryResult<TEntry> = TEntry extends readonly [

@@ -9,6 +9,7 @@
  * must have none open and must not be shared by two programs at once; a pool
  * lends one per program.
  */
+import type { WireDialect } from "@adapters/shared/wire-encode";
 import {
   mysqlTextCast,
   type PgTypes,
@@ -17,7 +18,57 @@ import {
 } from "@adapters/shared/wire-text";
 import { isUint8Array } from "@validation/value-guards";
 import { mapOwn } from "./run";
-import type { Send, SendQuery, SendResult } from "./types";
+import type { ProgramTarget, Send, SendQuery, SendResult } from "./types";
+
+/** Store location defaults carried on `store(client).send`. */
+export interface SendStoreDefaults {
+  readonly table: string;
+  readonly schema?: string;
+  readonly scope: string;
+  readonly database?: string;
+  /** Probes catalog metadata when a client driver redacts missing-table errors. */
+  readonly probeMissingTable?: (
+    error: unknown,
+    table: string,
+    schema?: string
+  ) => Promise<boolean>;
+}
+
+/** Target metadata attached to each built-in `*Send` helper (never exposed publicly). */
+export interface SendTargetInfo {
+  readonly dialect: WireDialect;
+  readonly target: ProgramTarget;
+  /** Underlying client/pool/database handle used for default cache isolation. */
+  readonly backing?: object;
+  /** Effective store table/schema/scope/database attached by `store(client)`. */
+  readonly store?: SendStoreDefaults;
+}
+
+const sendTargets = new WeakMap<Send, SendTargetInfo>();
+/** Errors thrown during `COMMIT` (after all statements ran): never attributed to a guard. */
+const commitPhaseErrors = new WeakSet<object>();
+
+export const sendTargetOf = (send: Send): SendTargetInfo | undefined =>
+  sendTargets.get(send);
+
+export const isCommitPhaseError = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && commitPhaseErrors.has(error);
+
+const markCommitError = (error: unknown): never => {
+  if (typeof error === "object" && error !== null) commitPhaseErrors.add(error);
+  throw error;
+};
+
+export const taggedSend = (
+  send: Send,
+  dialect: WireDialect,
+  target: ProgramTarget,
+  backing?: object,
+  store?: SendStoreDefaults
+): Send => {
+  sendTargets.set(send, { dialect, target, backing, store });
+  return send;
+};
 
 type Rows = readonly Record<string, unknown>[];
 
@@ -61,11 +112,10 @@ function over<C extends { query(verb: string): Promise<unknown> }>(
     const [connection, close] = "query" in source ? [source] : await source();
     let unusable = false;
     const several = queries.length > 1;
+    let results: SendResult[];
     try {
       if (several) await connection.query("BEGIN");
-      const results = await inOrder(queries, query(connection));
-      if (several) await connection.query("COMMIT");
-      return results;
+      results = await inOrder(queries, query(connection));
     } catch (error) {
       // The first failure is the caller's; one of the rollback's only condemns
       // the connection.
@@ -75,7 +125,15 @@ function over<C extends { query(verb: string): Promise<unknown> }>(
         } catch {
           unusable = true;
         }
+      close?.(unusable);
       throw error;
+    }
+    try {
+      if (several) await connection.query("COMMIT");
+      return results;
+    } catch (error) {
+      unusable = true;
+      return markCommitError(error);
     } finally {
       close?.(unusable);
     }
@@ -97,19 +155,24 @@ export interface D1Client {
 
 /** Over a D1 binding, or a session of one; several statements are one `batch`. */
 export function d1Send(db: D1Client): Send {
-  return async (batch) => {
-    const statements = snapshot(batch).map(({ sql, params }) =>
-      db.prepare(sql).bind(...params)
-    );
-    return (
-      statements.length === 1
-        ? [await statements[0]!.all()]
-        : await db.batch(statements)
-    ).map(({ results: rows, meta }) => ({
-      rows: (rows ?? []) as Rows,
-      rowCount: meta?.changes,
-    }));
-  };
+  return taggedSend(
+    async (batch) => {
+      const statements = snapshot(batch).map(({ sql, params }) =>
+        db.prepare(sql).bind(...params)
+      );
+      return (
+        statements.length === 1
+          ? [await statements[0]!.all()]
+          : await db.batch(statements)
+      ).map(({ results: rows, meta }) => ({
+        rows: (rows ?? []) as Rows,
+        rowCount: meta?.changes,
+      }));
+    },
+    "sqlite",
+    "d1",
+    db
+  );
 }
 
 interface PgResult {
@@ -160,32 +223,52 @@ export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
             rows: rows as Rows,
             rowCount,
           }));
-    return async (batch) => {
-      const queries = snapshot(batch);
-      const run = (connection: PGliteConnection) =>
-        inOrder(queries, query(connection));
-      return queries.length === 1 ? run(client) : client.transaction(run);
-    };
+    return taggedSend(
+      async (batch) => {
+        const queries = snapshot(batch);
+        let statementsDone = false;
+        const run = async (connection: PGliteConnection) => {
+          const results = await inOrder(queries, query(connection));
+          statementsDone = true;
+          return results;
+        };
+        if (queries.length === 1) return run(client);
+        try {
+          return await client.transaction(run);
+        } catch (error) {
+          if (statementsDone) markCommitError(error);
+          throw error;
+        }
+      },
+      "postgresql",
+      "pg",
+      client
+    );
   }
-  return over(
-    "getTypeParser" in client
-      ? client
-      : async () => {
-          const connection = await client.connect();
-          connection.on("error", heard);
-          return [
-            connection,
-            (unusable) => {
-              connection.off("error", heard);
-              connection.release(unusable);
-            },
-          ];
-        },
-    (connection) => {
-      const types = pgTextTemporals(connection);
-      return ({ sql, params }) =>
-        connection.query({ text: sql, values: params as unknown[], types });
-    }
+  return taggedSend(
+    over(
+      "getTypeParser" in client
+        ? client
+        : async () => {
+            const connection = await client.connect();
+            connection.on("error", heard);
+            return [
+              connection,
+              (unusable) => {
+                connection.off("error", heard);
+                connection.release(unusable);
+              },
+            ];
+          },
+      (connection) => {
+        const types = pgTextTemporals(connection);
+        return ({ sql, params }) =>
+          connection.query({ text: sql, values: params as unknown[], types });
+      }
+    ),
+    "postgresql",
+    "pg",
+    client
   );
 }
 
@@ -211,14 +294,19 @@ export function neonHttpSend(sql: NeonClient, types: PgTypes): Send {
     fullResults: true,
     types: pgTextTemporals(types),
   };
-  return async (batch) => {
-    const queries = snapshot(batch).map(({ sql: text, params }) =>
-      sql.query(text, params as unknown[], options)
-    );
-    return queries.length === 1
-      ? [await (queries[0] as Promise<PgResult>)]
-      : sql.transaction(queries);
-  };
+  return taggedSend(
+    async (batch) => {
+      const queries = snapshot(batch).map(({ sql: text, params }) =>
+        sql.query(text, params as unknown[], options)
+      );
+      return queries.length === 1
+        ? [await (queries[0] as Promise<PgResult>)]
+        : sql.transaction(queries);
+    },
+    "postgresql",
+    "pg",
+    sql
+  );
 }
 
 interface SQLiteStatement {
@@ -244,11 +332,27 @@ export function sqliteSend(db: SQLiteClient): Send {
   };
   // It takes the write lock at once: a transaction that read first is refused
   // it, without waiting, where another connection has written since.
-  return async (batch) => {
-    const queries = snapshot(batch);
-    const run = () => queries.map(query);
-    return queries.length === 1 ? run() : db.transaction(run).immediate();
-  };
+  return taggedSend(
+    async (batch) => {
+      const queries = snapshot(batch);
+      let statementsDone = false;
+      const run = () => {
+        const results = queries.map(query);
+        statementsDone = true;
+        return results;
+      };
+      if (queries.length === 1) return run();
+      try {
+        return db.transaction(run).immediate();
+      } catch (error) {
+        if (statementsDone) markCommitError(error);
+        throw error;
+      }
+    },
+    "sqlite",
+    "sqlite",
+    db
+  );
 }
 
 /** A `mysql2/promise` connection. */
@@ -271,35 +375,41 @@ export interface MySQLPool {
 
 /** Over a `mysql2/promise` pool or connection. */
 export function mysqlSend(client: MySQLPool | MySQLConnection): Send {
-  return over(
-    "getConnection" in client
-      ? async () => {
-          const connection = await client.getConnection();
-          return [
-            connection,
-            (unusable) =>
-              unusable ? connection.destroy() : connection.release(),
-          ];
-        }
-      : client,
-    (connection) =>
-      ({ sql, params }) =>
-        connection
-          .query({
-            sql,
-            values: params as unknown[],
-            typeCast: mysqlTextCast,
-          })
-          .then(([answered]) =>
-            Array.isArray(answered)
-              ? { rows: answered }
-              : {
-                  rows: [],
-                  rowCount: (answered as { affectedRows: number }).affectedRows,
-                }
-          ),
-    // mysql2 writes a plain `Uint8Array` as an object, and needs `Buffer`
-    // itself wherever it runs.
-    Buffer.from
+  return taggedSend(
+    over(
+      "getConnection" in client
+        ? async () => {
+            const connection = await client.getConnection();
+            return [
+              connection,
+              (unusable) =>
+                unusable ? connection.destroy() : connection.release(),
+            ];
+          }
+        : client,
+      (connection) =>
+        ({ sql, params }) =>
+          connection
+            .query({
+              sql,
+              values: params as unknown[],
+              typeCast: mysqlTextCast,
+            })
+            .then(([answered]) =>
+              Array.isArray(answered)
+                ? { rows: answered }
+                : {
+                    rows: [],
+                    rowCount: (answered as { affectedRows: number })
+                      .affectedRows,
+                  }
+            ),
+      // mysql2 writes a plain `Uint8Array` as an object, and needs `Buffer`
+      // itself wherever it runs.
+      Buffer.from
+    ),
+    "mysql",
+    "mysql",
+    client
   );
 }

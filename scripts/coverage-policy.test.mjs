@@ -96,6 +96,10 @@ const MIGRATION_CORE_PROVIDER_EXCEPTIONS = new Map([
   ],
   ["tests/unit/migrations/sqlite-fts5.core.test.ts", "in-memory-sqlite"],
   [
+    "tests/unit/migrations/program-store-isolation.core.test.ts",
+    "in-memory-sqlite",
+  ],
+  [
     "tests/unit/migrations/push-polymorphic-stored-values.core.test.ts",
     "in-memory-sqlite",
   ],

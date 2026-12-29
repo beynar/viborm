@@ -3,7 +3,6 @@ import type { AnyDriver } from "@drivers/exports";
 import { UnsupportedOperationError } from "@errors";
 import { createOperationExecutionContext } from "@query-engine/execution-context";
 import { Sql } from "@sql";
-import type { Asked } from "./compile";
 import { inOrder } from "./send";
 import type { Send, SendQuery } from "./types";
 
@@ -37,7 +36,7 @@ class WrittenSql extends Sql {
  */
 export function driverSend(
   driver: AnyDriver,
-  { model, verb }: Pick<Asked, "model" | "verb">
+  { model, verb }: { readonly model: string; readonly verb: string }
 ): Send {
   return async (batch) => {
     const context = createOperationExecutionContext(model, verb);

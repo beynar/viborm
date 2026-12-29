@@ -13,7 +13,7 @@
 
 import type { AnyDriver } from "../../drivers/driver";
 import { isVibORMError } from "../../errors";
-import { CONTROL_TABLES } from "../control";
+import { CONTROL_TABLES, isProgramStoreTable } from "../control";
 import { type BoundMigrationDriver, getMigrationDriver } from "../drivers";
 import type { AdoptionHazard, MigrationDriver } from "../drivers/base";
 import { bigQueryViews } from "../drivers/bigquery";
@@ -110,7 +110,12 @@ export async function readCatalog(
 
   const skippedViews = new Set<string>();
   const selected = (name: string) =>
-    !(refused.has(name) || skippedViews.has(name) || CONTROL.has(name)) &&
+    !(
+      refused.has(name) ||
+      skippedViews.has(name) ||
+      CONTROL.has(name) ||
+      isProgramStoreTable(name, dialect)
+    ) &&
     (tables === undefined || tables.includes(name));
   const VIEW_SKIP_REASON = "document declares tables only";
   const checkSkipReason = (definition: string) =>
@@ -122,6 +127,12 @@ export async function readCatalog(
         kind: "table",
         name: table.name,
         reason: "VibORM migration control table",
+      });
+    else if (isProgramStoreTable(table.name, dialect))
+      skipped.push({
+        kind: "table",
+        name: table.name,
+        reason: "VibORM program store table",
       });
   // A table holding a view kept by triggers is that view, never a model.
   for (const view of snapshot.views ?? [])

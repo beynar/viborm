@@ -93,9 +93,13 @@ const APPROVAL_OPERATIONS: readonly MigrationApprovalV1["operation"][] = [
   "dropTable",
 ];
 
-function parseManagedTables(value: unknown, label: string): readonly string[] {
+function parseManagedTables(
+  value: unknown,
+  label: string,
+  dialect: string
+): readonly string[] {
   try {
-    const tables = normalizeManagedTables(value);
+    const tables = normalizeManagedTables(value, dialect);
     if (tables !== undefined) return tables;
   } catch {
     refuse(`${label}.tables invalid`);
@@ -121,7 +125,7 @@ export function parseMigrationTarget(
       namespace: reqStr(record, "namespace", label),
       ...(value.tables === undefined
         ? {}
-        : { tables: parseManagedTables(value.tables, label) }),
+        : { tables: parseManagedTables(value.tables, label, "postgresql") }),
     };
   }
   if (dialect === "mysql" || dialect === "sqlite" || dialect === "surrealql") {
@@ -130,7 +134,7 @@ export function parseMigrationTarget(
       dialect,
       ...(value.tables === undefined
         ? {}
-        : { tables: parseManagedTables(value.tables, label) }),
+        : { tables: parseManagedTables(value.tables, label, dialect) }),
     };
   }
   refuse(`${label}.dialect invalid`);

@@ -16,6 +16,7 @@ import { lazyRef } from "../../primitives/lazy";
 import { literal } from "../../primitives/literal";
 import { number } from "../../primitives/number";
 import { object } from "../../primitives/object";
+import { valueNodeOr } from "../../primitives/parameter";
 import { point } from "../../primitives/point";
 import { entriesFromKeys } from "../../primitives/record";
 import { coerce } from "../../primitives/transform";
@@ -244,7 +245,7 @@ export const vectorDistanceSelectSchema = object(
   {
     _distance: object(
       {
-        to: array(number()),
+        to: valueNodeOr(array(number()), true),
         metric: vectorDistanceMetricSchema,
       },
       { partial: false }
@@ -257,7 +258,7 @@ export const pointDistanceSelectSchema = object(
   {
     _distance: object(
       {
-        to: point(),
+        to: valueNodeOr(point(), true),
       },
       { partial: false }
     ),

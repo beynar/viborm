@@ -11,7 +11,11 @@
 
 import type { AnyDriver } from "../drivers/driver";
 import { MigrationError, VibORMErrorCode } from "../errors";
-import { CONTROL_TABLES } from "./control";
+import {
+  CONTROL_TABLES,
+  isProgramStoreTable,
+  PROGRAM_STORE_TABLE,
+} from "./control";
 import { snapshotExactArray } from "./input-boundary";
 import { normalizeDialect } from "./runtime-utils";
 import type { MigrationTarget, SchemaSnapshot } from "./types";
@@ -31,7 +35,8 @@ const targetMismatch = (message: string) =>
 
 /** Exact physical membership, authenticated as part of the estate target. */
 export function normalizeManagedTables(
-  value: unknown
+  value: unknown,
+  dialect?: string
 ): readonly string[] | undefined {
   if (value === undefined) return;
   const entries = snapshotExactArray(value, "managed tables", (message) => {
@@ -43,6 +48,10 @@ export function normalizeManagedTables(
       throw invalidState(
         "Managed tables must contain non-empty physical names"
       );
+    if (isProgramStoreTable(name, dialect))
+      throw invalidState(
+        `Table "${PROGRAM_STORE_TABLE}" is reserved for VibORM's program store`
+      );
     if (names.includes(name))
       throw invalidState(`Managed table "${name}" is repeated`);
     names.push(name);
@@ -50,11 +59,55 @@ export function normalizeManagedTables(
   return Object.freeze(names.sort());
 }
 
+/** Verifies the reserved program-store table carries no cross-boundary FKs or managed enums. */
+export function assertProgramStoreIsolation(
+  snapshot: SchemaSnapshot,
+  dialect?: string
+): void {
+  const storeTable = snapshot.tables.find((t) =>
+    isProgramStoreTable(t.name, dialect)
+  );
+  for (const table of snapshot.tables)
+    for (const fk of table.foreignKeys)
+      if (
+        isProgramStoreTable(table.name, dialect) !==
+        isProgramStoreTable(fk.referencedTable, dialect)
+      )
+        throw invalidState(
+          `FK "${table.name}.${fk.name}" crosses the reserved "${PROGRAM_STORE_TABLE}" table boundary`
+        );
+  if (storeTable && snapshot.enums?.length) {
+    const enumNames = new Set(snapshot.enums.map((item) => item.name));
+    if (
+      storeTable.columns.some((column) =>
+        enumNames.has(
+          column.type.endsWith("[]") ? column.type.slice(0, -2) : column.type
+        )
+      )
+    )
+      throw invalidState(
+        `Table "${PROGRAM_STORE_TABLE}" shares a managed enum across boundary`
+      );
+  }
+}
+
 export function selectManagedSnapshot(
   snapshot: SchemaSnapshot,
   target: MigrationTarget,
   desired = false
 ): SchemaSnapshot {
+  if (
+    desired &&
+    (snapshot.tables.some((table) =>
+      isProgramStoreTable(table.name, target.dialect)
+    ) ||
+      snapshot.views?.some((view) =>
+        isProgramStoreTable(view.name, target.dialect)
+      ))
+  )
+    throw invalidState(
+      `Table "${PROGRAM_STORE_TABLE}" is reserved for VibORM's program store`
+    );
   const names = target.tables;
   if (names === undefined) return snapshot;
   // Control authenticity reads the same inventory, independently of user scope.

@@ -208,3 +208,26 @@ test("a decimal is admitted in its canonical text where its column holds it", ()
   expect(admitWireDecimal("1.505", money)).toBeUndefined();
   expect(admitWireDecimal(1.5, money)).toBeUndefined();
 });
+
+test("encodes point coordinates, vector literals, and jsonArrayWrap operands", () => {
+  const pt = { longitude: 2.35, latitude: 48.85 };
+  expect(
+    encodeWireScalar(pt, { type: "point", coord: "lon" }, "postgresql")
+  ).toBe(2.35);
+  expect(encodeWireScalar(pt, { type: "point", coord: "lat" }, "sqlite")).toBe(
+    48.85
+  );
+  expect(encodeWireScalar([1, 2.5, 0], { type: "vector" }, "postgresql")).toBe(
+    "[1,2.5,0]"
+  );
+  expect(
+    encodeWireScalar("tag", { type: "json", jsonArrayWrap: true }, "postgresql")
+  ).toBe('["tag"]');
+  expect(
+    encodeWireScalar(
+      ["a", "b"],
+      { type: "json", jsonArrayWrap: true },
+      "postgresql"
+    )
+  ).toBe('["a","b"]');
+});

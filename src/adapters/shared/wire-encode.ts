@@ -41,6 +41,14 @@ export interface WireScalarSpec {
   readonly timeWithZone?: boolean;
   /** The driver binds no bigint (D1): its digits travel, under a SQL cast. */
   readonly castBigInt?: boolean;
+  /** A coordinate of a `point` value: longitude or latitude. */
+  readonly coord?: "lon" | "lat";
+  /** Fixed dimension of a `vector` column or input. */
+  readonly dimension?: number;
+  /** Native PostgreSQL storage for a `vector` column. */
+  readonly vectorStorage?: "vector" | "halfvec";
+  /** Wraps a non-array JSON operand in a 1-element array for `array_contains`. */
+  readonly jsonArrayWrap?: true;
   /** The value is a member of a stored list, not a column's own value. */
   readonly member?: boolean;
   /** The value is a whole list of this scalar. */
@@ -112,8 +120,20 @@ export function encodeWireScalar(
     }
     case "time":
       return postgresTime(value as string, postgres && spec.timeWithZone);
-    case "json":
-      return member ? value : JSON.stringify(value);
+    case "json": {
+      const jsonValue =
+        spec.jsonArrayWrap && !Array.isArray(value) ? [value] : value;
+      return member ? jsonValue : JSON.stringify(jsonValue);
+    }
+    case "point": {
+      const point = value as {
+        readonly longitude: number;
+        readonly latitude: number;
+      };
+      return spec.coord === "lon" ? point.longitude : point.latitude;
+    }
+    case "vector":
+      return `[${(value as readonly number[]).join(",")}]`;
     default:
       return value;
   }

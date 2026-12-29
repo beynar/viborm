@@ -2086,7 +2086,7 @@ export class SqlQueries extends Queries {
       }
       default: {
         const spec = predicate.value as Input;
-        const expr = this.#distanceExpression(
+        const expr = this.distanceExpression(
           column,
           scalar!.physical.scalar,
           scalar!.physical.state,
@@ -2162,7 +2162,7 @@ export class SqlQueries extends Queries {
     const target = j.extract(column, path);
     const eq = (left: Sql, right: unknown) => j.equals(left, j.value(right));
     const text = (kind: TextMatch): Sql => {
-      const operand = this.#literal(value);
+      const operand = value instanceof Sql ? value : this.#literal(value);
       return predicate.insensitive
         ? op.insensitiveText(
             kind,
@@ -2392,7 +2392,7 @@ export class SqlQueries extends Queries {
       ? undefined
       : this.#fieldGate(model, field, alias);
   }
-  #distanceExpression(
+  protected distanceExpression(
     column: Sql,
     scalar: Scalar,
     state: ScalarState,
@@ -3267,7 +3267,7 @@ export class SqlQueries extends Queries {
           ? this.#col(model, field, alias)
           : column;
       return sortKey(
-        this.#distanceExpression(
+        this.distanceExpression(
           distanceColumn,
           physical.scalar,
           state,
@@ -3681,7 +3681,7 @@ export class SqlQueries extends Queries {
             armWhereExtra === undefined
               ? notNull
               : this.#and(armWhereExtra, notNull);
-          valExpr = this.#distanceExpression(
+          valExpr = this.distanceExpression(
             colExpr,
             physical.scalar,
             physical.state,
@@ -4486,7 +4486,7 @@ export class SqlQueries extends Queries {
     }
     if (field.kind === "distance") {
       const physical = this.#ph(projection.model, field.field);
-      const exactExpr = this.#distanceExpression(
+      const exactExpr = this.distanceExpression(
         this.#operand(projection.model, field.field, alias),
         physical.scalar,
         physical.state,

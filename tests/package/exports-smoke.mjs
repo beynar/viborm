@@ -127,6 +127,7 @@ assertWorkerSafeBuiltGraph([
   "./better-auth",
   "./program",
   "./program/run",
+  "./program/store",
 ]);
 
 function requireRuntimeFunction(exportName, member) {
@@ -148,10 +149,58 @@ function requireRuntimeAbsence(exportName, member) {
 requireRuntimeFunction(".", "extension");
 requireRuntimeFunction("./program", "define");
 requireRuntimeFunction("./program", "checkPrograms");
+requireRuntimeFunction("./program", "store");
 requireRuntimeAbsence("./program", "isProgramError");
 requireRuntimeFunction("./program/run", "run");
 requireRuntimeFunction("./program/run", "runMany");
 requireRuntimeFunction("./program/run", "isProgramError");
+requireRuntimeFunction("./program/store", "stored");
+requireRuntimeFunction("./program/store", "programCache");
+if (
+  runtimeExports.get("./program/store")?.PROGRAM_STORE_TABLE !==
+  "_viborm_programs"
+) {
+  throw new Error(
+    "Export ./program/store must publish PROGRAM_STORE_TABLE === '_viborm_programs'"
+  );
+}
+// Built-dist cross-entry identity: *Send from ./program/run is auto-detected by
+// stored() from ./program/store, and ProgramError crosses both entries cleanly.
+{
+  const { pgSend, isProgramError } = runtimeExports.get("./program/run");
+  const { stored } = runtimeExports.get("./program/store");
+  const runner = stored(
+    pgSend({
+      async connect() {
+        return {
+          async query() {
+            return { rows: [] };
+          },
+          on() {
+            /* noop */
+          },
+          off() {
+            /* noop */
+          },
+          release() {
+            /* noop */
+          },
+        };
+      },
+    })
+  );
+  let caught;
+  try {
+    await runner.exec("missing");
+  } catch (error) {
+    caught = error;
+  }
+  if (!isProgramError(caught) || caught.code !== "PLAN_NOT_FOUND") {
+    throw new Error(
+      `Built cross-entry identity failed: expected PLAN_NOT_FOUND ProgramError across ./program/store and ./program/run, got ${String(caught)}`
+    );
+  }
+}
 requireRuntimeAbsence(".", "defineExtension");
 for (const member of [
   "getOperationPayloadSchema",

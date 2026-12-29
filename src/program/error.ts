@@ -7,7 +7,10 @@ export type ProgramErrorCode =
   | "NOT_FOUND"
   | "ASSERTION_FAILED"
   | "FORBIDDEN"
-  | "UNSUPPORTED_OPERATION";
+  | "UNSUPPORTED_OPERATION"
+  | "GUARD_FAILED"
+  | "PLAN_NOT_FOUND"
+  | "INVALID_PAYLOAD";
 
 /** What a caller may tell refusals of one code apart by. */
 export interface ProgramErrorMeta {
@@ -19,6 +22,16 @@ export interface ProgramErrorMeta {
   readonly gatedField?: true;
   /** The scalar type whose provider value was rejected on `INVALID_RESULT`. */
   readonly scalarType?: string;
+  /** The preamble guard index that failed in `runMany`. */
+  readonly batchGuard?: number;
+  /** Optional caller diagnostic label on a failing preamble guard. */
+  readonly guardTag?: string;
+  /** Set when a raw `{ sql, isFailure }` preamble guard failed (never auto-retried). */
+  readonly rawGuard?: true;
+  /** Plan index within a `runMany` batch. */
+  readonly plan?: number;
+  /** Statement step within that plan before `step` was set to `plan`. */
+  readonly planStep?: number;
   readonly [fact: string]: unknown;
 }
 

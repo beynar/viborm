@@ -139,6 +139,9 @@ const runtime = {
     // Program runner (viborm/program/run): runs a compiled plan with no client,
     // schema, driver or adapter in the bundle.
     "program/run": "./src/program/run-entry.ts",
+    // Program store (viborm/program/store): database-backed compiled plan store,
+    // Web Crypto envelope, LRU cache, and guarded execution with zero ORM deps.
+    "program/store": "./src/program/store-entry.ts",
 
     // Adapters (internal, but exposed for advanced usage)
     adapters: "./src/adapters/index.ts",
@@ -668,6 +671,11 @@ const SERIALIZED_BOUNDARY_FILES = new Set([
   "src/cli/utils.ts",
   "src/adapters/shared/geo-point.ts",
   "src/errors/diagnostics.ts",
+  "src/program/store-sql.ts",
+  "src/program/store-codec.ts",
+  "src/program/store-validate.ts",
+  "src/program/stored.ts",
+  "src/program/store.ts",
 ]);
 
 // Keys serialized into persisted view identity hashes via

@@ -48,6 +48,7 @@ import {
 } from "../schema/validation/relation-resolution";
 import { resolveSchemaOrThrow } from "../schema/validation/validator";
 import { heldField, viewFacts } from "../schema/view/facts";
+import { isProgramStoreTable, PROGRAM_STORE_TABLE } from "./control";
 import type { MigrationDriver } from "./drivers";
 import { serializeGeneratedColumn } from "./generated-column";
 import { RAW_INDEX_TEMPLATE_KEY, resolveRawIndexTemplate } from "./raw-index";
@@ -1090,6 +1091,18 @@ export function serializeResolvedModels(
       storage: kept,
     };
   }
+  if (
+    finalized.some((table) =>
+      isProgramStoreTable(table.name, migrationDriver.dialect)
+    ) ||
+    views.some((view) =>
+      isProgramStoreTable(view.name, migrationDriver.dialect)
+    )
+  )
+    throw new MigrationError(
+      `Table "${PROGRAM_STORE_TABLE}" is reserved for VibORM's program store`,
+      VibORMErrorCode.MIGRATION_INVALID_STATE
+    );
   const snapshot: SchemaSnapshot = {
     tables: finalized,
     enums: enums.length > 0 ? enums : undefined,

@@ -12,7 +12,14 @@ import {
   rejects,
   strictEqual,
 } from "node:assert/strict";
-import { isProgramError, ProgramError, run } from "../../dist/program/run.mjs";
+import {
+  isProgramError,
+  ProgramError,
+  pgSend,
+  run,
+  runMany,
+} from "../../dist/program/run.mjs";
+import { programCache, stored } from "../../dist/program/store.mjs";
 
 const NOTHING_GIVEN = / none big null some backwards LIMIT 2$/;
 const crossed = (plan) => JSON.parse(JSON.stringify(plan));
@@ -585,4 +592,126 @@ await rejects(
     rows: [{ sku: "a" }, { sku: "b" }, { sku: "c" }],
   }),
   { code: "UNSUPPORTED_OPERATION" }
+);
+
+// Wire v3: point + vector inputs, antimeridian choice, structural { g } guard,
+// multi-statement runMany + preamble BatchGuard, and built-dist `stored()`.
+const v3Plan = crossed({
+  v: 3,
+  target: "pg",
+  inputs: [
+    ["loc", "point"],
+    { name: "vec", type: "vector", dimension: 2, vectorStorage: "vector" },
+  ],
+  binds: [
+    { i: 0, spec: { type: "point", coord: "lon" } },
+    { i: 0, spec: { type: "point", coord: "lat" } },
+    1,
+  ],
+  choices: [["m", 0]],
+  statements: [
+    [
+      "SELECT ",
+      {
+        c: 0,
+        b: {
+          n: ["NORM(", { p: 0 }, ",", { p: 1 }, ")"],
+          a: ["ANTI(", { p: 0 }, ",", { p: 1 }, ")"],
+        },
+      },
+      ", ",
+      { p: 2 },
+      " AS v, ",
+      { g: 0 },
+    ],
+  ],
+  guards: [
+    {
+      statement: 0,
+      model: "spot",
+      operation: "update",
+      kind: "notFound",
+      message: "spot not found",
+    },
+  ],
+  answer: { as: "many", shape: { fields: { id: "int" } } },
+});
+
+const v3Batches = [];
+const [v3Rows] = await runMany(
+  async (batch) => {
+    v3Batches.push(batch);
+    return [{ rows: [{ __viborm_assert__: 1 }] }, { rows: [{ id: 7 }] }];
+  },
+  [[v3Plan, { loc: { longitude: -180, latitude: 10 }, vec: [1, -0] }]],
+  { guard: { check: "1 = 1", tag: "rev" } }
+);
+deepStrictEqual(v3Rows, [{ id: 7 }]);
+strictEqual(v3Batches[0].length, 2);
+match(v3Batches[0][0].sql, /__viborm_assert__0/);
+strictEqual(
+  v3Batches[0][1].sql,
+  "SELECT ANTI($1,$2), $3 AS v, '__viborm_assert__1'"
+);
+deepStrictEqual(v3Batches[0][1].params, [180, 10, "[1,0]"]);
+
+// Built-dist `stored()` round-trip with HKDF + AES-256-GCM encryption + shared cache.
+const memRows = new Map();
+const memQuery = async (arg) => {
+  const text = typeof arg === "string" ? arg : arg.text;
+  const values = typeof arg === "string" ? [] : (arg.values ?? []);
+  if (text === "BEGIN" || text === "COMMIT" || text === "ROLLBACK")
+    return { rows: [], rowCount: 0 };
+  if (text.startsWith("CREATE ")) return { rows: [], rowCount: 0 };
+  if (text.startsWith('INSERT INTO "_viborm_programs"')) {
+    memRows.set(`${values[0]}::${values[1]}`, {
+      scope: values[0],
+      hash: values[1],
+      revision: values[2],
+      content_hash: values[3],
+      schema_hash: values[4],
+      rules_hash: values[5],
+      payload: values[6],
+      updated_at: String(values[7]),
+    });
+    return { rows: [], rowCount: 1 };
+  }
+  if (text.startsWith('SELECT "hash", "payload"')) {
+    const scope = values[0];
+    const out = [];
+    for (const row of memRows.values()) {
+      if (row.scope === scope) out.push(row);
+    }
+    return { rows: out, rowCount: out.length };
+  }
+  return { rows: [{ id: 99 }], rowCount: 1 };
+};
+const memSend = pgSend({
+  async connect() {
+    return {
+      query: memQuery,
+      on() {
+        /* noop */
+      },
+      off() {
+        /* noop */
+      },
+      release() {
+        /* noop */
+      },
+    };
+  },
+});
+const distRunner = stored(memSend, {
+  scope: "smoke",
+  secret: "smoke-secret-key",
+  cache: programCache(),
+});
+await distRunner.save("spot", v3Plan, { revision: "r1" });
+deepStrictEqual(
+  await distRunner.exec("spot", {
+    loc: { longitude: 2, latitude: 48 },
+    vec: [0.5, 0.5],
+  }),
+  [{ id: 99 }]
 );

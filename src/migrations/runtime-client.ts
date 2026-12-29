@@ -74,7 +74,8 @@ function bindClient(
   record: Readonly<Record<string, unknown>> | undefined
 ): MigrationClient {
   const tables = normalizeManagedTables(
-    record?.tables as readonly string[] | undefined
+    record?.tables as readonly string[] | undefined,
+    client.$driver.dialect
   );
   const limits =
     record?.limits === undefined

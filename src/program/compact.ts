@@ -12,7 +12,6 @@ import type { PlanState } from "./statement";
 import { mapValues } from "./token";
 import type {
   BoundSlot,
-  PlanDomain,
   PlanId,
   PlanLeaf,
   PlanScopes,
@@ -28,7 +27,7 @@ function planId({ domain, representation }: NonNullable<Slot["id"]>): PlanId {
 }
 
 /** `facts` of a column, its domain as tuples. */
-const planDomain = <T extends Pick<Slot, keyof PlanDomain>>({
+const planDomain = <T extends Pick<Slot, "decimal" | "id">>({
   decimal,
   id,
   ...facts
@@ -40,7 +39,7 @@ const planDomain = <T extends Pick<Slot, keyof PlanDomain>>({
 
 /** `facts`, a physical timestamp left out where it is the ISO text of any other. */
 const planColumn = <
-  T extends Pick<Slot, keyof PlanDomain> & Pick<Leaf, "dateTime">,
+  T extends Pick<Slot, "decimal" | "id"> & Pick<Leaf, "dateTime">,
 >({
   dateTime,
   ...facts

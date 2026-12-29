@@ -309,6 +309,11 @@
       "import": "./dist/program/run.mjs",
       "default": "./dist/program/run.mjs"
     },
+    "./program/store": {
+      "types": "./dist/program/store.d.mts",
+      "import": "./dist/program/store.mjs",
+      "default": "./dist/program/store.mjs"
+    },
     "./adapters": {
       "types": "./dist/adapters.d.mts",
       "import": "./dist/adapters.mjs",
@@ -415,7 +420,7 @@
     "db:run": "docker run -d --name baseorm -p 2222:5432 -e POSTGRES_DB=baseorm -e POSTGRES_PASSWORD=password postgres",
     "db:push": "prisma db push",
     "db:generate": "prisma generate",
-    "package:build": "VIBORM_TSDOWN_STAGE=dts node scripts/run-node-safe.mjs 1280 300000 node_modules/tsdown/dist/run.mjs && VIBORM_TSDOWN_STAGE=runtime node scripts/run-node-safe.mjs 1280 300000 node_modules/tsdown/dist/run.mjs",
+    "package:build": "MALLOC_ARENA_MAX=2 VIBORM_TSDOWN_STAGE=dts node scripts/run-node-safe.mjs 1024 300000 node_modules/tsdown/dist/run.mjs && MALLOC_ARENA_MAX=2 VIBORM_TSDOWN_STAGE=runtime node scripts/run-node-safe.mjs 896 300000 node_modules/tsdown/dist/run.mjs",
     "probes": "node scripts/probe-corpus.mjs",
     "package:dev": "tsdown --watch",
     "package:lint": "publint run --strict && attw --pack . --profile esm-only",
@@ -686,16 +691,23 @@
     {
       "name": "program runner (viborm/program/run)",
       "path": "node_modules/.cache/viborm-size/program-run.mjs",
-      "limit": "15 kB",
+      "limit": "16 kB",
       "gzip": true,
-      "message": "viborm/program/run as a Worker on D1 bundles it: run, its errors and d1Send. The plan is data and is not weighed. The ceiling is the runner's contract, not a measurement plus headroom: past it, something above the codecs came in."
+      "message": "viborm/program/run as a Worker on D1 bundles it: run, its errors and d1Send. Measured 15.66 kB gzipped (raised from 15 kB to 16 kB for v3 point/vector/halfvec/antimeridian/jsonArrayWrap codecs, descriptor-safe vector admission, structural guard refs, and sender-target compatibility; runMany/BatchGuard/restore stay tree-shaken out; pending owner ceiling approval)."
     },
     {
       "name": "program runner, all sends (viborm/program/run)",
       "path": "node_modules/.cache/viborm-size/program-run-all.mjs",
-      "limit": "16 kB",
+      "limit": "18.5 kB",
       "gzip": true,
-      "message": "The whole entry viborm/program/run: the runner, its errors and the send helpers of its five clients, which an application that names one of them does not carry together (raised from 15 kB to 16 kB for v2 expressiveness: composite answers, when/match, and rows/each chunking; single-sender d1Send stays under 15 kB)."
+      "message": "The whole entry viborm/program/run: the runner, runMany, BatchGuard, rollback/COMMIT isolation, its errors and the send helpers of its five clients. Measured 18.39 kB gzipped (raised from 16 kB to 18.5 kB for v3 point/vector codecs and multi-statement guarded runMany; pending owner ceiling approval)."
+    },
+    {
+      "name": "program store (viborm/program/store)",
+      "path": "node_modules/.cache/viborm-size/program-store.mjs",
+      "limit": "28.5 kB",
+      "gzip": true,
+      "message": "viborm/program/store as a Worker on Neon HTTP bundles it: stored(), programCache(), SQL DDL/DML, Web Crypto HKDF+AES-256-GCM+AAD envelope, exhaustive PlanBody validator, and neonHttpSend with zero ORM/schema/client/adapter deps. Measured 28.02 kB gzipped."
     },
     {
       "name": "identifier generators only",

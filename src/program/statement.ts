@@ -1,5 +1,6 @@
 /** A statement being compiled: what it binds, what it decides, and its text as plan fragments. */
 import { arrayLiteralText } from "@adapters/shared/array-literal";
+import { GuardRef } from "@adapters/shared/program-batch";
 import type { WireDialect, WireScalarSpec } from "@adapters/shared/wire-encode";
 import { Sql, sql } from "@sql";
 import { bytesToHex } from "@validation/primitives/binary-shapes";
@@ -65,6 +66,7 @@ export const tagged = (value: bigint | Uint8Array): PlanConst =>
 export type Declared = readonly (readonly [name: string, facts: InputFacts])[];
 
 const CLOCKS: ReadonlySet<string> = new Set(["now", "date", "time"]);
+const GUARD_REF_PREFIX = "'__viborm_assert__";
 
 /** The binds, choices and slots of one plan, each stated once. */
 export class PlanState {
@@ -198,12 +200,42 @@ export class PlanState {
     token.fits(column, type, enumValues);
     if (type === "string") this.state(token, "id", spec.id);
     if (type === "decimal") this.state(token, "decimal", spec.decimal!);
+    if (type === "vector") {
+      const slot =
+        token instanceof RowFieldToken
+          ? this.slots[token.input]!.fields![token.field]!
+          : this.slots[token.input]!;
+      if (
+        slot.dimension !== undefined &&
+        spec.dimension !== undefined &&
+        slot.dimension !== spec.dimension
+      )
+        token.refuse(
+          `declares dimension ${slot.dimension}, which does not match column dimension ${spec.dimension}`
+        );
+      if (spec.dimension !== undefined)
+        this.state(token, "dimension", spec.dimension);
+      this.state(token, "vectorStorage", spec.vectorStorage);
+    }
   }
   /** `fact` of `token`'s input, one for the whole plan. */
   state(
     token: Token,
-    fact: "id" | "decimal" | "nonNegative" | "nonZero",
-    value: Slot["id"] | DecimalDescriptor | true
+    fact:
+      | "id"
+      | "decimal"
+      | "nonNegative"
+      | "nonZero"
+      | "dimension"
+      | "vectorStorage",
+    value:
+      | Slot["id"]
+      | DecimalDescriptor
+      | number
+      | "vector"
+      | "halfvec"
+      | true
+      | undefined
   ): void {
     const key =
       token instanceof RowFieldToken
@@ -284,23 +316,36 @@ export class PlanState {
   }
 
   fragments(fragment: Sql): Fragment[] {
-    const { strings, values } = Sql.peek(fragment);
+    const { runs, values } = Sql.peekRuns(
+      fragment,
+      (node) => node instanceof GuardRef
+    );
     const parts: Fragment[] = [];
     const write = (part: Fragment): void => {
       if (part !== "") parts.push(part);
     };
-    write(strings[0]!);
-    for (const [index, value] of values.entries()) {
-      if (value instanceof Bound) write(value.fragment);
-      else if (value instanceof Branch) write(this.#branch(value));
-      else if (
-        value instanceof Token &&
-        (value.key === "take" || value.key === "skip")
-      )
-        // The engine writes a group's window as the values it was given.
-        for (const part of this.fragments(this.window(value))) write(part);
-      else write({ p: this.bind({ v: this.constant(value) }) });
-      write(strings[index + 1]!);
+    let valueIndex = 0;
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i]!;
+      if (run.opaque) {
+        write({
+          g: Number.parseInt(run.text.slice(GUARD_REF_PREFIX.length, -1), 10),
+        });
+        continue;
+      }
+      write(run.text);
+      if (i + 1 < runs.length && !runs[i + 1]!.opaque) {
+        const value = values[valueIndex++];
+        if (value instanceof Bound) write(value.fragment);
+        else if (value instanceof Branch) write(this.#branch(value));
+        else if (
+          value instanceof Token &&
+          (value.key === "take" || value.key === "skip")
+        )
+          // The engine writes a group's window as the values it was given.
+          for (const part of this.fragments(this.window(value))) write(part);
+        else write({ p: this.bind({ v: this.constant(value) }) });
+      }
     }
     return parts;
   }
@@ -337,6 +382,7 @@ export function widest(parts: readonly Fragment[]): number {
         widest(part.y),
         part.n === undefined ? LITERAL_BYTES : bytesOf(part.n)
       );
+    else if ("g" in part) bytes += 23;
     else bytes += 4;
   }
   return bytes;

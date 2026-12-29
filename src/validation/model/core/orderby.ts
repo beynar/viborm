@@ -115,7 +115,7 @@ export const vectorDistanceOrderSchema = object(
   {
     _distance: object(
       {
-        to: array(number()),
+        to: valueNodeOr(array(number()), true),
         metric: vectorDistanceMetricSchema,
         sort: orderEnum,
         approximate: boolean(),
@@ -132,7 +132,7 @@ export const pointDistanceOrderSchema = object(
   {
     _distance: object(
       {
-        to: point(),
+        to: valueNodeOr(point(), true),
         sort: orderEnum,
       },
       { partial: false }

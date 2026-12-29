@@ -113,9 +113,17 @@ beforeAll(async () => {
   await syncLiveSchema(db);
 });
 
-/** A plan's statements, each input, constant and generated value a `?`. */
+/** A plan's statements, each input, constant and generated value a `?`, and each guard ref its sentinel. */
 const flatParts = (parts: readonly unknown[]): string =>
-  parts.map((part) => (typeof part === "string" ? part : "?")).join("");
+  parts
+    .map((part) =>
+      typeof part === "string"
+        ? part
+        : typeof part === "object" && part !== null && "g" in part
+          ? `'__viborm_assert__${(part as { g: number }).g}'`
+          : "?"
+    )
+    .join("");
 const written = (plan: CompiledPlan): string[] =>
   plan.statements.map((statement) =>
     "r" in statement
@@ -212,7 +220,7 @@ describe("a plan", () => {
     ]);
     for (const [index, guard] of guards!.entries())
       expect(JSON.stringify(statements[guard.statement])).toContain(
-        `__viborm_assert__${index}`
+        `{"g":${index}}`
       );
   });
 });

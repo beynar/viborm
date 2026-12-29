@@ -60,3 +60,40 @@ test("the runner carries codec leaves alone", () => {
     "validation/value-guards.ts",
   ]);
 });
+
+test("the program store carries codec leaves and store modules alone", () => {
+  expect(modulesOf(join(SRC, "program/store-entry.ts"))).toEqual([
+    "adapters/shared/array-literal.ts",
+    "adapters/shared/assertion-sentinel.ts",
+    "adapters/shared/condition-holds.ts",
+    "adapters/shared/wire-encode.ts",
+    "adapters/shared/wire-text.ts",
+    "program/error.ts",
+    "program/run.ts",
+    "program/send.ts",
+    "program/store-cache.ts",
+    "program/store-codec.ts",
+    "program/store-entry.ts",
+    "program/store-sql.ts",
+    "program/store-validate.ts",
+    "program/stored.ts",
+    "query-engine/raptor3/shared/decimal-result.ts",
+    "query-engine/raptor3/shared/decoder.ts",
+    "query-engine/raptor3/shared/gated-decoder.ts",
+    "query-engine/result-aliases.ts",
+    "validation/primitives/binary-shapes.ts",
+    "validation/primitives/datetime-physical-codec.ts",
+    "validation/primitives/datetime-values.ts",
+    "validation/primitives/decimal-codec.ts",
+    "validation/primitives/decimal-value.ts",
+    "validation/primitives/geo-point-core.ts",
+    "validation/primitives/geo-values.ts",
+    "validation/primitives/id-codec.ts",
+    "validation/primitives/id-formats-core.ts",
+    "validation/primitives/iso-core.ts",
+    "validation/primitives/json-core.ts",
+    "validation/primitives/result.ts",
+    "validation/relations/recurrence-core.ts",
+    "validation/value-guards.ts",
+  ]);
+});
