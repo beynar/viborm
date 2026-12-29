@@ -892,6 +892,9 @@ export function readRow(
   const take = unique ? 1 : Math.sign(args.take ?? 1);
   const approximate =
     !unique && approximateOrder("findFirst", args) !== undefined;
+  const selector = unique
+    ? reader.prepareSelector(model, args.where!, true)
+    : undefined;
   const missingGuard = {
     model: asked.model,
     operation: asked.operation,
@@ -900,21 +903,19 @@ export function readRow(
   };
 
   if (script.plan.dialect === "postgresql") {
-    const directKey = unique ? keyIn(model, args.where!) : undefined;
     const left = new Map<string, unknown>();
-    const kept: Kept[] = [];
-    for (const field of step.read) {
-      if (directKey && field in directKey) left.set(field, directKey[field]);
-      else kept.push(script.keep(field));
-    }
+    const kept = [...step.read].map((field) => script.keep(field));
+    const controls = {
+      forUpdate: lock,
+      purpose: "root" as const,
+      approximate,
+      ...(selector && { selector, unique: true }),
+    };
     let at: number;
     if (kept.length === 0 && projection) {
       const base = reader.select(model, { ...args, orderBy, take }, undefined, {
+        ...controls,
         projection,
-        forUpdate: lock,
-        purpose: "root",
-        approximate,
-        ...(unique && { unique: true }),
       });
       at = script.addGuardedRead(
         base,
@@ -950,12 +951,7 @@ export function readRow(
           take,
         },
         selectedFields,
-        {
-          forUpdate: lock,
-          purpose: "root",
-          approximate,
-          ...(unique && { unique: true }),
-        }
+        controls
       );
       const cols = selectedFields.map((field) =>
         adapter.identifiers.escape(reader.columnName(model, field))
@@ -990,12 +986,7 @@ export function readRow(
           take,
         },
         keys,
-        {
-          forUpdate: lock,
-          purpose: "root",
-          approximate,
-          ...(unique && { unique: true }),
-        }
+        controls
       );
       at = script.addGuardedRead(
         base,
@@ -1036,6 +1027,7 @@ export function readRow(
           forUpdate: lock,
           purpose: "root",
           approximate,
+          ...(selector && { selector, unique: true }),
         }
       );
     const kept = keys.map((field) => script.keep(field));
@@ -1068,7 +1060,7 @@ export function readRow(
   );
   const authorized = reader.candidates(
     reader.andSelectors(model, [
-      reader.prepareSelector(model, args.where ?? {}),
+      selector ?? reader.prepareSelector(model, args.where ?? {}),
       reader.includeIdentities(model, [key]),
     ]),
     "root"

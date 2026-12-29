@@ -12,8 +12,10 @@
 import { createClient } from "@client/client";
 import { PGliteDriver } from "@drivers/pglite";
 import { PGlite } from "@electric-sql/pglite";
+import { citext } from "@electric-sql/pglite/contrib/citext";
 import { ForbiddenError, NotFoundError } from "@errors";
 import { s } from "@schema";
+import { PG } from "@schema/scalars/native-types";
 import { permissions } from "@src/permissions";
 import { define } from "@src/program";
 import { pgSend, run } from "@src/program/run-entry";
@@ -359,5 +361,165 @@ describe("PGlite Programs v2 live parity & regressions", () => {
     expect(
       await baseDb.order.findUnique({ where: { id: created.id! } })
     ).toMatchObject({ title: "Renamed", status: "draft" });
+  });
+
+  test("citext lookup forwards stored casing (not lookup spelling) into dependent writes", async () => {
+    const ciPg = new PGlite({ extensions: { citext } });
+    const ciAccount = s
+      .model({
+        id: s.int().id(),
+        username: s.string(PG.STRING.CITEXT).unique(),
+      })
+      .map("ci_accounts");
+    const ciAudit = s
+      .model({
+        id: s.int().id(),
+        actor: s.string(),
+      })
+      .map("ci_audits");
+    const ciDb = createClient({
+      schema: { ciAccount, ciAudit },
+      driver: new PGliteDriver({ client: ciPg }),
+    });
+    const ciSend = pgSend(ciPg);
+    try {
+      await ciPg.exec("CREATE EXTENSION IF NOT EXISTS citext");
+      await syncLiveSchema(ciDb);
+      await ciDb.ciAccount.create({ data: { id: 1, username: "Ada" } });
+
+      const logLogin = define(
+        ciDb,
+        { input: { username: "string", auditId: "int" } },
+        ({ db, input, step }) => {
+          const found = step(
+            db.ciAccount.findUniqueOrThrow({
+              where: { username: input.username },
+            })
+          );
+          return db.ciAudit.create({
+            data: { id: input.auditId, actor: found.username },
+          });
+        }
+      );
+
+      expect(
+        await run(ciSend, crossed(logLogin.plan), {
+          username: "ada",
+          auditId: 10,
+        })
+      ).toEqual({ id: 10, actor: "Ada" });
+      expect(await ciDb.ciAudit.findUnique({ where: { id: 10 } })).toEqual({
+        id: 10,
+        actor: "Ada",
+      });
+    } finally {
+      await ciDb.$disconnect();
+      await ciPg.close();
+    }
+  });
+
+  test("guarded PostgreSQL findUniqueOrThrow treats operator-shaped named JSON keys literally", async () => {
+    const jsonPg = new PGlite();
+    const jsonDoc = s
+      .model({
+        key: s.json(),
+        label: s.string(),
+      })
+      .id(["key"], { name: "docKey" })
+      .map("json_docs");
+    const jsonLog = s
+      .model({
+        id: s.int().id(),
+        note: s.string(),
+      })
+      .map("json_logs");
+    const jsonDb = createClient({
+      schema: { jsonDoc, jsonLog },
+      driver: new PGliteDriver({ client: jsonPg }),
+    });
+    const jsonSend = pgSend(jsonPg);
+    try {
+      await syncLiveSchema(jsonDb);
+      const docKeyVal = { equals: 2 };
+      await jsonDb.jsonDoc.create({ data: { key: 2, label: "number" } });
+
+      // 1. Guard-only (void) path: rawSelect with keys only
+      const guardOnly = define(jsonDb, ({ db, step }) => {
+        step(
+          db.jsonDoc.findUniqueOrThrow({
+            where: { docKey: { key: docKeyVal } },
+          })
+        );
+        step(db.jsonLog.create({ data: { id: 1, note: "guard-only" } }));
+      });
+      await expect(
+        run(jsonSend, crossed(guardOnly.plan))
+      ).rejects.toMatchObject({
+        code: "NOT_FOUND",
+        model: "jsonDoc",
+        operation: "findUniqueOrThrow",
+      });
+      await expect(guardOnly()).rejects.toThrow(NotFoundError);
+      expect(await jsonDb.jsonLog.count()).toBe(0);
+
+      // 2. Answering-only path: reader.select with projection
+      const answeringGuard = define(jsonDb, ({ db, step }) => {
+        const found = step(
+          db.jsonDoc.findUniqueOrThrow({
+            where: { docKey: { key: docKeyVal } },
+            select: { label: true },
+          })
+        );
+        step(db.jsonLog.create({ data: { id: 2, note: "answering" } }));
+        return found;
+      });
+      await expect(
+        run(jsonSend, crossed(answeringGuard.plan))
+      ).rejects.toMatchObject({
+        code: "NOT_FOUND",
+        model: "jsonDoc",
+        operation: "findUniqueOrThrow",
+      });
+      expect(await jsonDb.jsonLog.count()).toBe(0);
+
+      // 3. Capture/forwarding path: rawSelect with kept fields
+      const forwardingGuard = define(jsonDb, ({ db, step }) => {
+        const found = step(
+          db.jsonDoc.findUniqueOrThrow({
+            where: { docKey: { key: docKeyVal } },
+          })
+        );
+        return db.jsonLog.create({ data: { id: 3, note: found.label } });
+      });
+      await expect(
+        run(jsonSend, crossed(forwardingGuard.plan))
+      ).rejects.toMatchObject({
+        code: "NOT_FOUND",
+        model: "jsonDoc",
+        operation: "findUniqueOrThrow",
+      });
+      expect(await jsonDb.jsonLog.count()).toBe(0);
+
+      // Once the literal `{ equals: 2 }` document exists alongside `2`, all three match only the document
+      await jsonDb.jsonDoc.create({ data: { key: docKeyVal, label: "doc" } });
+      expect(await run(jsonSend, crossed(guardOnly.plan))).toBeUndefined();
+      expect(await run(jsonSend, crossed(answeringGuard.plan))).toEqual({
+        label: "doc",
+      });
+      expect(await run(jsonSend, crossed(forwardingGuard.plan))).toEqual({
+        id: 3,
+        note: "doc",
+      });
+      expect(await jsonDb.jsonLog.findMany({ orderBy: { id: "asc" } })).toEqual(
+        [
+          { id: 1, note: "guard-only" },
+          { id: 2, note: "answering" },
+          { id: 3, note: "doc" },
+        ]
+      );
+    } finally {
+      await jsonDb.$disconnect();
+      await jsonPg.close();
+    }
   });
 });

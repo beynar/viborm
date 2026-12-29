@@ -1101,7 +1101,9 @@ describe("Phase 2: declarative when and match", () => {
         return found;
       }
     );
-    expect(writtenSql(prog.plan)[0]).toContain("FOR UPDATE");
+    expect(
+      writtenSql(prog.plan).some((text) => text.includes("FOR UPDATE"))
+    ).toBe(true);
   });
 });
 
@@ -4396,5 +4398,58 @@ describe("Adversarial regressions: enum uniqueness, arg isolation, ordering, sin
     expect(seenPacked.map.get(seenPacked.at)).toBe("date-key");
     expect(seenPacked.map.get(seenPacked.bytes)).toBe("bytes-key");
     expect(seenPacked.map.get(seenPacked.dec)).toBe("dec-key");
+  });
+
+  test("guarded SQLite findUniqueOrThrow treats operator-shaped named JSON keys literally", async () => {
+    const localRaw = new Database(":memory:");
+    const jsonDoc = s
+      .model({
+        id: s.int().id(),
+        key: s.json(),
+        label: s.string(),
+      })
+      .unique(["key"], { name: "docKey" });
+    const jsonLog = s.model({
+      id: s.int().id(),
+      note: s.string(),
+    });
+    const jsonDb = createClient({
+      schema: { jsonDoc, jsonLog },
+      driver: new SQLite3Driver({ client: localRaw }),
+    });
+    const send = sqliteSend(localRaw);
+    try {
+      await syncLiveSchema(jsonDb);
+      const docKeyVal = { equals: 2 };
+      await jsonDb.jsonDoc.create({
+        data: { id: 1, key: 2, label: "number" },
+      });
+
+      const guarded = define(jsonDb, ({ db, step }) => {
+        const found = step(
+          db.jsonDoc.findUniqueOrThrow({
+            where: { docKey: { key: docKeyVal } },
+          })
+        );
+        return db.jsonLog.create({ data: { id: 1, note: found.label } });
+      });
+      await expect(run(send, crossed(guarded.plan))).rejects.toMatchObject({
+        code: "NOT_FOUND",
+        model: "jsonDoc",
+        operation: "findUniqueOrThrow",
+      });
+      await expect(guarded()).rejects.toThrow(NotFoundError);
+      expect(await jsonDb.jsonLog.count()).toBe(0);
+
+      await jsonDb.jsonDoc.create({
+        data: { id: 2, key: docKeyVal, label: "doc" },
+      });
+      expect(await run(send, crossed(guarded.plan))).toEqual({
+        id: 1,
+        note: "doc",
+      });
+    } finally {
+      await jsonDb.$disconnect();
+    }
   });
 });
