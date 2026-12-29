@@ -22,9 +22,13 @@ import {
   mysqlRefRead,
   mysqlRefStore,
   mysqlRefStoreLastInsertId,
+  pgAuthorizedReadRow,
   pgCteCapture,
-  pgRowCapture,
 } from "@adapters/shared/program-batch";
+import {
+  insertRowSeries,
+  insertSelectRowSeries,
+} from "@adapters/shared/standard-sql";
 import type { WireDialect } from "@adapters/shared/wire-encode";
 import { UnsupportedOperationError } from "@errors";
 import { PG_TYPE_DEFAULTS } from "@migrations/drivers/postgres/type-mapping";
@@ -156,16 +160,37 @@ describe("pgCteCapture", () => {
     expect(captured.values).toEqual([1, "batch", "a.id", "batch", "a.token"]);
   });
 
-  test("stores what a read found, in its statement", () => {
-    const captured = pgRowCapture(
-      sql`SELECT "id" FROM "a" WHERE "n" = ${1} FOR UPDATE`,
+  test("asserts, stores, and optionally projects an authorized read in one statement", () => {
+    const read = sql`SELECT "id" FROM "a" WHERE "n" = ${1} FOR UPDATE`;
+    const guardOnly = pgAuthorizedReadRow(read, [], 4);
+    expect(guardOnly.toStatement("$n")).toBe(
+      `WITH "__viborm_m" AS (SELECT "id" FROM "a" WHERE "n" = $1 FOR UPDATE) SELECT CASE WHEN EXISTS (SELECT 1 FROM "__viborm_m") THEN 1 ELSE CAST((SELECT '__viborm_assert__4') AS integer) END AS "__viborm_assert__"`
+    );
+    expect(guardOnly.values).toEqual([1]);
+
+    const captureOnly = pgAuthorizedReadRow(
+      read,
+      [id],
+      5,
       batchId,
       captures.slice(0, 1)
     );
-    expect(captured.toStatement("$n")).toBe(
-      `WITH "__viborm_m" AS (SELECT "id" FROM "a" WHERE "n" = $1 FOR UPDATE) INSERT INTO ${REF} ("batch_id", "ref_key", "ref_value") SELECT $2, $3, CAST("id" AS TEXT) FROM "__viborm_m" ON CONFLICT ("batch_id", "ref_key") DO UPDATE SET "ref_value" = EXCLUDED."ref_value"`
+    expect(captureOnly.toStatement("$n")).toBe(
+      `WITH "__viborm_m" ("id") AS (SELECT "id" FROM "a" WHERE "n" = $1 FOR UPDATE), "__viborm_s" AS (INSERT INTO ${REF} ("batch_id", "ref_key", "ref_value") SELECT $2, $3, CAST("id" AS TEXT) FROM "__viborm_m" ON CONFLICT ("batch_id", "ref_key") DO UPDATE SET "ref_value" = EXCLUDED."ref_value") SELECT CASE WHEN EXISTS (SELECT 1 FROM "__viborm_m") THEN 1 ELSE CAST((SELECT '__viborm_assert__5') AS integer) END AS "__viborm_assert__"`
     );
-    expect(captured.values).toEqual([1, "batch", "a.id"]);
+    expect(captureOnly.values).toEqual([1, "batch", "a.id"]);
+
+    const answering = pgAuthorizedReadRow(
+      read,
+      [id],
+      6,
+      batchId,
+      captures.slice(0, 1),
+      (source) => sql.raw(`SELECT "id" FROM "${source}"`)
+    );
+    expect(answering.toStatement("$n")).toBe(
+      `WITH "__viborm_m" ("id") AS (SELECT "id" FROM "a" WHERE "n" = $1 FOR UPDATE), "__viborm_s" AS (INSERT INTO ${REF} ("batch_id", "ref_key", "ref_value") SELECT $2, $3, CAST("id" AS TEXT) FROM "__viborm_m" ON CONFLICT ("batch_id", "ref_key") DO UPDATE SET "ref_value" = EXCLUDED."ref_value"), "__viborm_g" AS MATERIALIZED (SELECT CASE WHEN EXISTS (SELECT 1 FROM "__viborm_m") THEN 1 ELSE CAST((SELECT '__viborm_assert__6') AS integer) END AS "_g") SELECT "__viborm_r".* FROM "__viborm_g" LEFT JOIN (SELECT "id" FROM "__viborm_m") AS "__viborm_r" ON TRUE WHERE "__viborm_g"."_g" = 1`
+    );
   });
 
   test("answers over the rows, each column returned once", () => {
@@ -419,5 +444,115 @@ describe("on SQLite", () => {
     };
     expect(() => write(false)).toThrow("__viborm_assert__7");
     expect(write(true).changes).toBe(1);
+  });
+});
+
+describe("structural row series", () => {
+  test("insertRowSeries and insertSelectRowSeries handle omitted, empty, and non-empty prefixes", () => {
+    const a = ADAPTERS.sqlite;
+    const esc = (n: string) => a.identifiers.escape(n);
+    const table = esc("items");
+    const plain = insertRowSeries(
+      esc,
+      table,
+      ["id", "name"],
+      [sql`${1}`, sql`${"a"}`]
+    );
+    expect(plain.prefix.toStatement()).toBe(
+      'INSERT INTO "items" ("id", "name") VALUES '
+    );
+    expect(plain.row.toStatement()).toBe("(?, ?)");
+    expect(plain.separator).toBe(", ");
+    expect(plain.suffix.toStatement()).toBe("");
+
+    const emptyPrefix = insertRowSeries(
+      esc,
+      table,
+      ["id"],
+      [sql`${1}`],
+      sql.raw("")
+    );
+    expect(emptyPrefix.prefix.toStatement()).toBe(
+      'INSERT INTO "items" ("id") VALUES '
+    );
+
+    const ignorePrefix = insertRowSeries(
+      esc,
+      table,
+      ["id"],
+      [sql`${1}`],
+      sql.raw("OR IGNORE")
+    );
+    expect(ignorePrefix.prefix.toStatement()).toBe(
+      'INSERT OR IGNORE INTO "items" ("id") VALUES '
+    );
+
+    const sqliteHead = {
+      head: sql.raw('SELECT "id" FROM "items" WHERE 0'),
+      from: sql.raw('"items" AS "t0"'),
+      table: sql.raw('"items"'),
+      alias: "t0",
+      columns: ["id"],
+    };
+    const src = JUDGED.sqlite!.typedRowSeries(a, sqliteHead, [sql`${1}`], "q0");
+    const wrapped = insertSelectRowSeries(
+      esc,
+      table,
+      ["id"],
+      src,
+      sql.raw("OR IGNORE")
+    );
+    expect(wrapped.prefix.toStatement()).toBe(
+      'INSERT OR IGNORE INTO "items" ("id") (SELECT "id" FROM "items" WHERE 0 UNION ALL VALUES '
+    );
+    expect(wrapped.row.toStatement()).toBe("(?)");
+    expect(wrapped.separator).toBe(", ");
+    expect(wrapped.suffix.toStatement()).toBe(') AS "q0"');
+  });
+
+  test("typedRowSeries emits dialect-native row series for PostgreSQL, SQLite, and MySQL", () => {
+    const pgHead = {
+      head: sql.raw('SELECT "id", "name" FROM "items" WHERE FALSE'),
+      from: sql.raw('"items" AS "t0"'),
+      table: sql.raw('"items"'),
+      alias: "t0",
+      columns: ["id", "name"],
+    };
+    const pgSeries = JUDGED.postgresql!.typedRowSeries(
+      ADAPTERS.postgresql,
+      pgHead,
+      [sql`${1}`, sql`${"a"}`],
+      "q0"
+    );
+    expect(pgSeries.prefix.toStatement("$n")).toBe(
+      '(SELECT NULL::"items" AS "row") AS "t0" CROSS JOIN LATERAL (VALUES '
+    );
+    expect(pgSeries.first!.toStatement("$n")).toBe(
+      '(COALESCE($1, ("t0"."row")."id"), COALESCE($2, ("t0"."row")."name"))'
+    );
+    expect(pgSeries.row.toStatement("$n")).toBe("($1, $2)");
+    expect(pgSeries.separator).toBe(", ");
+    expect(pgSeries.suffix.toStatement("$n")).toBe(') AS "q0"("id", "name")');
+
+    const mysqlHead = {
+      head: sql.raw("SELECT `id`, `name` FROM `items` WHERE FALSE"),
+      from: sql.raw("`items` AS `t0`"),
+      table: sql.raw("`items`"),
+      alias: "t0",
+      columns: ["id", "name"],
+    };
+    const mysqlSeries = JUDGED.mysql!.typedRowSeries(
+      ADAPTERS.mysql,
+      mysqlHead,
+      [sql`${1}`, sql`${"a"}`],
+      "q0"
+    );
+    expect(mysqlSeries.prefix.toStatement()).toBe(
+      "(SELECT `id`, `name` FROM `items` WHERE FALSE UNION ALL "
+    );
+    expect(mysqlSeries.first).toBeUndefined();
+    expect(mysqlSeries.row.toStatement()).toBe("SELECT ?, ?");
+    expect(mysqlSeries.separator).toBe(" UNION ALL ");
+    expect(mysqlSeries.suffix.toStatement()).toBe(") AS `q0`");
   });
 });

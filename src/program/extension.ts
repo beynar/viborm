@@ -34,8 +34,10 @@ import type { InputFacts } from "./input";
 import { sampleOf } from "./payload";
 import { CALL_INSTANT, FALSE, type ProgramQueries, TRUE } from "./queries";
 import type { PlanState } from "./statement";
+import { forbidPlaceholders, materializeAdmitted } from "./step";
 import {
   type Admit,
+  CompiledRowSeries,
   type Given,
   mapValues,
   refuse,
@@ -140,12 +142,15 @@ export function extending(
 
   return (asked, model, given) => {
     const { model: name, verb, operation } = asked;
-    for (const argument of chain.args?.placed(name, operation) ?? [])
-      if (!argument.bound)
+    const placed = chain.args?.placed(name, operation) ?? [];
+    for (const argument of placed)
+      if (!argument.bound) {
         for (const token of tokensIn(given[argument.name]))
           token.refuse(
             `cannot be the argument '${argument.name}' of extension '${argument.extension}', which decides the operation`
           );
+        forbidPlaceholders(given[argument.name]);
+      }
     const { args, values } = chain.args?.admit(
       name,
       operation,
@@ -153,6 +158,17 @@ export function extending(
       given,
       server.values
     ) ?? { args: given, values: undefined };
+    const admittedValues = values && { ...values };
+    if (admittedValues)
+      for (const argument of placed)
+        if (!argument.bound && Object.hasOwn(admittedValues, argument.name))
+          admittedValues[argument.name] = materializeAdmitted(
+            admittedValues[argument.name],
+            {
+              name: argument.name,
+              extension: argument.extension,
+            }
+          );
     // Each says once what it says of every call, and sets no argument.
     const handlers = again ? [] : chain.call?.handlers(name, operation);
     for (const handler of handlers ?? [])
@@ -163,11 +179,11 @@ export function extending(
         {},
         name,
         chain.args && staticArgs(chain.args),
-        values
+        admittedValues
       );
     const said = omit ? applyClientOmit(model, operation, args, omit) : args;
     const plain = bare(asked, model, said);
-    const rows = chain.callRows?.call(name, values);
+    const rows = chain.callRows?.call(name, admittedValues);
     if (!rows) return plain;
     const { stamps } = rows;
     const scope: CallScope = {
@@ -199,12 +215,17 @@ function shownTo(extension: string, value: unknown): unknown {
     const seen = shownTo(extension, member);
     Object.defineProperty(shown, key, {
       enumerable: true,
-      get: () =>
-        seen instanceof Token
-          ? seen.refuse(
-              `was read by a static handler of extension '${extension}': it varies per call, and cannot be decided when a program is defined`
-            )
-          : seen,
+      get: () => {
+        if (seen instanceof Token)
+          seen.refuse(
+            `was read by a static handler of extension '${extension}': it varies per call, and cannot be decided when a program is defined`
+          );
+        if (seen instanceof CompiledRowSeries)
+          refuse(
+            `Row series '${seen.name}' at '${key}' was read by a static handler of extension '${extension}': it varies per call, and cannot be decided when a program is defined.`
+          );
+        return seen;
+      },
     });
   }
   return Object.freeze(shown);

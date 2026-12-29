@@ -382,7 +382,7 @@ describe("an input is declared", () => {
         "Server input 'x' ('bound:string') has no known type"
       );
       // Nor is it told to write what is refused of it.
-      expect(given("strng")).toThrow("json, enum, as in");
+      expect(given("strng")).toThrow("json, enum, rows, as in");
       expect(given(["a"])).toThrow("Server input 'x' is a list");
       expect(given({ type: "int", bound: true })).toThrow(
         "Server input 'x' takes no 'bound'"
@@ -458,7 +458,15 @@ describe("the parameters of a program", () => {
       (context) => {
         const { db: mine, input, server } = context;
         expect(mine).toBe(db);
-        expect(Object.keys(context)).toEqual(["db", "input", "server", "step"]);
+        expect(Object.keys(context)).toEqual([
+          "db",
+          "input",
+          "server",
+          "step",
+          "when",
+          "match",
+          "each",
+        ]);
         for (const each of [context, input, server])
           expect(Object.isFrozen(each)).toBe(true);
         return db.author.count({ where: { id: input.id, nick: server.org } });

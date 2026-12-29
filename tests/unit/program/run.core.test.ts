@@ -277,7 +277,7 @@ test.each([
 
 test("a plan of another version is refused", async () => {
   const { send, batches } = recorder();
-  const later = { ...plan({}), v: 2 } as unknown as CompiledPlan;
+  const later = { ...plan({}), v: 3 } as unknown as CompiledPlan;
   expect(await refusalOf(run(send, later, {}))).toMatchObject({
     code: "UNSUPPORTED_VERSION",
   });
@@ -1179,10 +1179,10 @@ describe("plans of one group", () => {
     ["another dialect", { target: "mysql" }, { code: "UNSUPPORTED_OPERATION" }],
     [
       "another version, whose members may be others",
-      { v: 2, statements: undefined } as never,
+      { v: 3, statements: undefined } as never,
       {
         code: "UNSUPPORTED_VERSION",
-        message: "Plan 1: Plan version 2 is not 1.",
+        message: "Plan 1: Plan version 3 is not supported.",
       },
     ],
   ])("are refused by the place of one with %s, before anything is sent", async (_, more, refusal) => {
@@ -1298,7 +1298,7 @@ describe("plans of one group", () => {
     ];
     expect(await refusalOf(runMany(send, middleHole))).toMatchObject({
       code: "UNSUPPORTED_VERSION",
-      message: "Plan 1: Plan version undefined is not 1.",
+      message: "Plan 1: Plan version undefined is not supported.",
       step: 1,
       meta: { plan: 1 },
     });
@@ -1308,7 +1308,7 @@ describe("plans of one group", () => {
     ];
     expect(await refusalOf(runMany(send, leadingHole))).toMatchObject({
       code: "UNSUPPORTED_VERSION",
-      message: "Plan 0: Plan version undefined is not 1.",
+      message: "Plan 0: Plan version undefined is not supported.",
       step: 0,
       meta: { plan: 0 },
     });

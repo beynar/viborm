@@ -65,12 +65,13 @@ const planTag = <T extends string>(
 
 /** One declared input, or, `path` its keys, one value the server gives. */
 export function planSlot(
-  { name, path: _, ...slot }: Slot,
+  { name, path: _, fields, ...slot }: Slot,
   path: readonly string[] = []
 ): BoundSlot {
   const { type, list, nullable, optional, ...facts } = slot;
   const more = {
     ...planDomain(facts),
+    fields: fields?.map((field) => planSlot(field)),
     // A dot parts two keys of a name, so a key that has one says where it ends.
     path: path.some((key) => key.includes(".")) ? path : undefined,
   };

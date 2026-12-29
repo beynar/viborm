@@ -8,12 +8,14 @@ import type { InputKind, Slot } from "./types";
 /** What a program says of an input, as the plan's slot states it. */
 export type InputFacts = Pick<
   Slot,
-  "type" | "list" | "optional" | "nullable" | "enumValues"
+  "type" | "list" | "optional" | "nullable" | "enumValues" | "max"
 > & {
   /** The server gives it, apart from what a caller chooses. */
   readonly bound?: true;
   /** What stands for it where it is left out, as it was declared. */
   readonly default?: unknown;
+  /** Ordered field specs when `type === "rows"`. */
+  readonly fields?: readonly (readonly [name: string, facts: InputFacts])[];
 };
 
 /** What each scalar input takes, by the name its field's scalar has in `s`. */
@@ -80,6 +82,74 @@ type ValueObject<TType, TValue> =
       readonly default?: readonly TValue[] | null;
     };
 
+/** One field of a `rows` input as text: scalar, list, or nullable (no `?` or `order`). */
+export type RowFieldString = `${ScalarInputType}${"" | "[]"}${"" | " | null"}`;
+
+/** One field of a `rows` input as an object (no bare `optional: true`). */
+type RowValueObject<TType, TValue> =
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable?: false;
+      readonly list?: false;
+      readonly default?: TValue;
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable: true;
+      readonly list?: false;
+      readonly default?: TValue | null;
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable?: false;
+      readonly list: true;
+      readonly default?: readonly TValue[];
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable: true;
+      readonly list: true;
+      readonly default?: readonly TValue[] | null;
+    };
+
+export type RowFieldObject =
+  | {
+      [K in ScalarInputType]: RowValueObject<K, ScalarValues[K]> & {
+        readonly values?: never;
+      };
+    }[ScalarInputType]
+  | (RowValueObject<"enum", string> & {
+      readonly values: readonly [string, ...string[]];
+    });
+
+export type RowFieldSpec = RowFieldString | RowFieldObject;
+
+export type RowFieldsShape = Readonly<Record<string, RowFieldSpec>> & {
+  readonly [name: symbol]: never;
+};
+
+/** A flat list of structured rows, for `each()` in `createMany`. */
+export interface RowsInputObject {
+  readonly type: "rows";
+  readonly fields: RowFieldsShape;
+  readonly optional?: boolean;
+  readonly max?: number;
+  readonly nullable?: never;
+  readonly list?: never;
+  readonly values?: never;
+  readonly default?: never;
+}
+
+declare const ROW_INPUT: unique symbol;
+/** A declared `type: "rows"` input as `build` receives it: pass to `each()` or `when()`. */
+export interface RowInput<TRow> {
+  readonly [ROW_INPUT]: TRow;
+}
+
 /** A value the server gives, as an object. */
 export type ServerObject =
   | {
@@ -89,7 +159,8 @@ export type ServerObject =
     }[ScalarInputType]
   | (ValueObject<"enum", string> & {
       readonly values: readonly [string, ...string[]];
-    });
+    })
+  | RowsInputObject;
 
 /** An input as an object: an enum, or what writes programs from data. */
 export type InputObject =
@@ -168,10 +239,24 @@ type MemberOf<TSpec> = TSpec extends {
     : never;
 
 type ValueOf<TSpec> = TSpec extends unknown
-  ?
-      | (true extends Says<TSpec, "list"> ? MemberOf<TSpec>[] : never)
-      | (false extends Says<TSpec, "list"> ? MemberOf<TSpec> : never)
-      | (true extends Says<TSpec, "nullable"> ? null : never)
+  ? TSpec extends {
+      readonly type: "rows";
+      readonly fields: infer TFields extends RowFieldsShape;
+    }
+    ? Values<TFields, Defaulted<TFields>>[]
+    :
+        | (true extends Says<TSpec, "list"> ? MemberOf<TSpec>[] : never)
+        | (false extends Says<TSpec, "list"> ? MemberOf<TSpec> : never)
+        | (true extends Says<TSpec, "nullable"> ? null : never)
+  : never;
+
+type PlaceOf<TSpec> = TSpec extends unknown
+  ? TSpec extends {
+      readonly type: "rows";
+      readonly fields: infer TFields extends RowFieldsShape;
+    }
+    ? RowInput<Values<TFields, never>>
+    : ValueOf<TSpec>
   : never;
 
 /** The names definitely declared with a default. */
@@ -184,10 +269,18 @@ type Defaulted<TShape> = {
 }[keyof TShape];
 
 /** A key for each name of `TShape`, `?` where it is one of `TOmissible`. */
-type Values<TShape, TOmissible extends keyof TShape> = {
-  [K in Exclude<keyof TShape, symbol | TOmissible>]: ValueOf<TShape[K]>;
+type Values<
+  TShape,
+  TOmissible extends keyof TShape,
+  TPlace extends boolean = false,
+> = {
+  [K in Exclude<keyof TShape, symbol | TOmissible>]: TPlace extends true
+    ? PlaceOf<TShape[K]>
+    : ValueOf<TShape[K]>;
 } & {
-  -readonly [K in TOmissible]?: ValueOf<TShape[K]> | undefined;
+  -readonly [K in TOmissible]?:
+    | (TPlace extends true ? PlaceOf<TShape[K]> : ValueOf<TShape[K]>)
+    | undefined;
 } extends infer TValues
   ? { [K in keyof TValues]: TValues[K] }
   : never;
@@ -200,7 +293,9 @@ export type ProgramValues<TShape extends InputShape | ServerShape> =
 
 /** What a builder is given for `TShape`: a default leaves nothing out. */
 export type ProgramPlaces<TShape extends InputShape | ServerShape> =
-  TShape extends unknown ? Values<TShape, Saying<TShape, "optional">> : never;
+  TShape extends unknown
+    ? Values<TShape, Saying<TShape, "optional">, true>
+    : never;
 
 const SCALAR_KINDS: Readonly<Record<ScalarInputType, InputKind>> = {
   string: "string",
@@ -219,6 +314,7 @@ const KINDS: ReadonlyMap<unknown, InputKind> = new Map([
   ...Object.entries(SCALAR_KINDS),
   ["enum", "enum"],
   ["order", "order"],
+  ["rows", "rows"],
 ]);
 
 const MODIFIERS = ["list", "optional", "nullable"];
@@ -245,10 +341,11 @@ function asObject(spec: unknown): Readonly<Record<string, unknown>> {
 export function parseInputSpec(
   name: string,
   spec: unknown,
-  bound = false
+  bound = false,
+  inRow = false
 ): InputFacts {
   const label = `${bound ? "Server input" : "Input"} '${name}'`;
-  const no = (reason: string): never =>
+  const no: (reason: string) => never = (reason) =>
     refuse(
       `${label}${typeof spec === "string" ? ` ('${spec}')` : ""} ${reason}.`
     );
@@ -256,45 +353,124 @@ export function parseInputSpec(
     no('is a list: write an enum as { type: "enum", values: ["a", "b"] }');
   const said = asObject(spec);
   const types = [...KINDS.keys()].filter(
-    (type) => !(bound && type === "order")
+    (type) =>
+      !(
+        (bound && type === "order") ||
+        (inRow && (type === "order" || type === "rows"))
+      )
   );
   const kind =
     KINDS.get(said.type) ??
     no(
       `has no known type: write one of ${types.join(", ")}, as in "string[]?" or { type: "string" }`
     );
+  if (inRow && (kind === "order" || kind === "rows"))
+    refuse(`${label} cannot be '${kind}' inside a 'rows' input.`);
   if (bound && kind === "order")
     refuse(
       `${label} cannot be 'order': declare sort directions under 'input'.`
     );
-  const facts: Record<string, unknown> = {
-    type: kind,
-    ...(bound && { bound }),
-  };
+  if (kind === "rows") {
+    if (typeof spec === "string")
+      no('must be an object: { type: "rows", fields: { ... } }');
+    let optional: true | undefined;
+    let max: number | undefined;
+    let fields:
+      | readonly (readonly [name: string, facts: InputFacts])[]
+      | undefined;
+    for (const [key, value] of Object.entries(said)) {
+      if (key === "type") continue;
+      if (key === "optional") {
+        if (value !== undefined && typeof value !== "boolean")
+          no("must say 'optional' with a boolean");
+        if (value) optional = true;
+      } else if (key === "max") {
+        if (value !== undefined) {
+          if (
+            typeof value !== "number" ||
+            !Number.isSafeInteger(value) ||
+            value < 1
+          )
+            no("must say 'max' with a positive safe integer");
+          max = value;
+        }
+      } else if (key === "fields") {
+        if (!isPlainRecord(value))
+          return no("must declare 'fields' as a plain object");
+        if (Object.getOwnPropertySymbols(value).length > 0)
+          return no("must declare 'fields' as a plain object");
+        if (Object.hasOwn(value, "__proto__"))
+          return no("cannot declare a '__proto__' row field");
+        const entries = Object.entries(value).sort(([a], [b]) =>
+          a < b ? -1 : 1
+        );
+        if (entries.length === 0)
+          return no("must declare at least one field in 'fields'");
+        fields = entries.map(
+          ([fieldName, fieldSpec]) =>
+            [
+              fieldName,
+              parseInputSpec(`${name}.${fieldName}`, fieldSpec, bound, true),
+            ] as const
+        );
+      } else no(`takes no '${key}'`);
+    }
+    if (!fields) return no("must declare 'fields'");
+    return {
+      type: "rows",
+      ...(bound && { bound }),
+      ...(optional && { optional }),
+      ...(max !== undefined && { max }),
+      fields,
+    };
+  }
+  let enumValues: readonly string[] | undefined;
   if (kind === "enum") {
     const values: unknown[] = Array.isArray(said.values)
       ? [...said.values]
       : [];
     if (values.length === 0 || !values.every(isString))
       no("must list the values of its enum, each a string");
-    facts.enumValues = values;
+    if (new Set(values).size !== values.length)
+      no("cannot repeat values in its enum");
+    enumValues = values;
   }
+  let optional: true | undefined;
+  let nullable: true | undefined;
+  let list: true | undefined;
+  let hasDefault = false;
+  let defaultValue: unknown;
   const modifiers = kind === "order" ? ["optional"] : MODIFIERS;
   for (const [key, value] of Object.entries(said)) {
     if (modifiers.includes(key)) {
       if (value !== undefined && typeof value !== "boolean")
         no(`must say '${key}' with a boolean`);
-      if (value) facts[key] = value;
+      if (value) {
+        if (inRow && key === "optional")
+          no("cannot be optional inside 'rows': use '| null' or 'default'");
+        if (key === "optional") optional = true;
+        else if (key === "nullable") nullable = true;
+        else list = true;
+      }
     } else if (key === "default") {
       if (value === undefined)
         no("cannot declare default `undefined`; use `optional: true` instead");
-      facts.default = value;
+      hasDefault = true;
+      defaultValue = value;
     } else if (key !== "type" && !(key === "values" && kind === "enum"))
       no(`takes no '${key}'`);
   }
-  if (facts.optional && "default" in facts)
+  if (optional && hasDefault)
     no("cannot declare both 'optional' and 'default'");
-  return facts as unknown as InputFacts;
+  return {
+    type: kind,
+    ...(bound && { bound }),
+    ...(enumValues && { enumValues }),
+    ...(optional && { optional }),
+    ...(nullable && { nullable }),
+    ...(list && { list }),
+    ...(hasDefault && { default: defaultValue }),
+  };
 }
 
 /** Refuses to compute with `label`, which `taker` takes as it is. */
@@ -304,13 +480,21 @@ export const unknownYet = (label: string, taker = "a later step"): never => {
   );
 };
 
+const placeholders = new WeakMap<
+  object,
+  { readonly owner: symbol; readonly scope: readonly number[] }
+>();
+
+/** Program ownership & lexical scope of an unproxied placeholder token. */
+export const placeholderMeta = (value: unknown) =>
+  typeof value === "object" && value !== null
+    ? placeholders.get(value)
+    : undefined;
+
 /** What stands for a value that is not known yet: nothing may compute with it. */
 export abstract class Placeholder {
-  /** The program it is of. */
-  readonly owner: symbol;
-
-  constructor(owner: symbol) {
-    this.owner = owner;
+  constructor(owner: symbol, scope: readonly number[] = []) {
+    placeholders.set(this, { owner, scope: Object.freeze([...scope]) });
   }
   protected abstract unknown(): never;
   [Symbol.toPrimitive](): never {
@@ -325,13 +509,47 @@ export abstract class Placeholder {
 export class Hole extends Placeholder {
   readonly input: number;
   readonly name: string;
+  /** Narrowed to present and non-null inside a `when` branch. */
+  readonly narrowed: boolean;
 
-  constructor(input: number, name: string, owner: symbol) {
-    super(owner);
+  constructor(
+    input: number,
+    name: string,
+    owner: symbol,
+    scope: readonly number[] = [],
+    narrowed = false
+  ) {
+    super(owner, scope);
     this.input = input;
     this.name = name;
+    this.narrowed = narrowed;
+    Object.freeze(this);
   }
   protected unknown(): never {
     return unknownYet(`Input '${this.name}'`, "the operation");
+  }
+}
+
+/** One field of a row inside an `each()` template callback. */
+export class RowFieldHole extends Placeholder {
+  readonly input: number;
+  readonly field: number;
+  readonly name: string;
+
+  constructor(
+    input: number,
+    field: number,
+    name: string,
+    owner: symbol,
+    scope: readonly number[]
+  ) {
+    super(owner, scope);
+    this.input = input;
+    this.field = field;
+    this.name = name;
+    Object.freeze(this);
+  }
+  protected unknown(): never {
+    return unknownYet(`Row field '${this.name}'`, "the `each()` template");
   }
 }

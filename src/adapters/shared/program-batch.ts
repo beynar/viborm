@@ -122,12 +122,33 @@ function pgStoreRow(batchId: Sql, captures: readonly BatchRefCapture[]): Sql {
   return sql`INSERT INTO "__viborm_batch_refs" ("batch_id", "ref_key", "ref_value") ${sql.join(rows, " UNION ALL ")} ON CONFLICT ("batch_id", "ref_key") DO UPDATE SET "ref_value" = EXCLUDED."ref_value"`;
 }
 
-/** PostgreSQL: the references read from the one row `read` answers, in its statement. */
-export const pgRowCapture = (
+/**
+ * PostgreSQL: one authorized observation (`read`) that asserts a row exists
+ * (raising `__viborm_assert__<guard>` on 0 rows regardless of planner join
+ * ordering), optionally captures references from it, and optionally projects
+ * the answer from the exact same observed row.
+ */
+export function pgAuthorizedReadRow(
   read: Sql,
-  batchId: Sql,
-  captures: readonly BatchRefCapture[]
-): Sql => sql`WITH "__viborm_m" AS (${read}) ${pgStoreRow(batchId, captures)}`;
+  columns: readonly Sql[],
+  guard: number,
+  batchId?: Sql,
+  captures?: readonly BatchRefCapture[],
+  returnSelect?: (source: string) => Sql
+): Sql {
+  const failure = sql.raw(FAILURES.postgresql(`'__viborm_assert__${guard}'`));
+  const assertRow = sql`SELECT CASE WHEN EXISTS (SELECT 1 FROM "__viborm_m") THEN 1 ELSE ${failure} END`;
+  const observed =
+    columns.length > 0
+      ? sql`WITH "__viborm_m" (${sql.join(columns, ", ")}) AS (${read})`
+      : sql`WITH "__viborm_m" AS (${read})`;
+  const stored = captures?.length
+    ? sql`, "__viborm_s" AS (${pgStoreRow(batchId!, captures)})`
+    : sql.empty;
+  if (!returnSelect)
+    return sql`${observed}${stored} ${assertRow} AS "__viborm_assert__"`;
+  return sql`${observed}${stored}, "__viborm_g" AS MATERIALIZED (${assertRow} AS "_g") SELECT "__viborm_r".* FROM "__viborm_g" LEFT JOIN (${returnSelect("__viborm_m")}) AS "__viborm_r" ON TRUE WHERE "__viborm_g"."_g" = 1`;
+}
 
 /**
  * PostgreSQL: `mutation` and the references read from the row it returns, in

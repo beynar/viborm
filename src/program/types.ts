@@ -68,6 +68,8 @@ export type InputKind =
   | "json"
   | "enum"
   | "order"
+  /** A flat list of structured rows, for `each()` in `createMany`. */
+  | "rows"
   /** Of a server's value alone: that it is there, and its members read apart. */
   | "object";
 
@@ -110,6 +112,10 @@ interface SlotFacts extends PlanDomain {
   readonly keys?: readonly string[];
   /** The keys an `object` must have where it is given, and may be left out whole. */
   readonly required?: readonly string[];
+  /** Ordered field slots when `type === "rows"`. */
+  readonly fields?: readonly InputSlot[];
+  /** Optional positive row-count cap when `type === "rows"`. */
+  readonly max?: number;
   /** What stands for a value left out, as a caller would have passed it. */
   readonly default?: PlanConst;
 }
@@ -143,13 +149,18 @@ export type BoundSlot =
  * compiled with, and what the runner reads a plan's slot as.
  */
 export interface Slot
-  extends Omit<SlotFacts, keyof PlanDomain | "list" | "optional" | "nullable"> {
+  extends Omit<
+    SlotFacts,
+    keyof PlanDomain | "list" | "optional" | "nullable" | "fields"
+  > {
   readonly name: string;
   readonly list?: boolean;
   readonly optional?: boolean;
   readonly nullable?: boolean;
   readonly decimal?: DecimalDescriptor;
   readonly id?: IdentifierColumn;
+  /** Expanded field slots when `type === "rows"`. */
+  readonly fields?: readonly Slot[];
   /** The keys that lead to it in what the server gives, where they are not its name. */
   readonly path?: readonly string[];
 }
@@ -184,7 +195,16 @@ export type PlanBind =
       readonly pgArray?: true;
     }
   | {
+      /** Field `f` of the current row of `type: "rows"` slot `r`. */
+      readonly r: number;
+      readonly f: number;
+      readonly spec?: PlanWireSpec;
+      readonly pgArray?: true;
+    }
+  | {
       readonly g: GenKind;
+      /** Per-row generator inside an `each()` series (distinct from call-level `{ g }`). */
+      readonly row?: 1;
       readonly prefix?: string;
       /** Of a `nanoid`. */
       readonly length?: number;
@@ -233,7 +253,42 @@ export type Fragment =
       readonly n?: string;
     };
 
-export type PlanStatement = readonly Fragment[];
+/** One condition guarding a conditional statement or answer arm: `chosen[choice] === expected`. */
+export type PlanGuardCond = readonly [choice: number, expected: string];
+
+export interface PlanConditionalStatement {
+  readonly w?: readonly PlanGuardCond[];
+  /** `1` = statement uses scratch refs; `2` = scratch setup/cleanup lifecycle. */
+  readonly u?: 1 | 2;
+  readonly s: readonly Fragment[];
+}
+
+export interface PlanRepeatedStatement {
+  readonly w?: readonly PlanGuardCond[];
+  /** Slot index of the `rows` input driving this statement. */
+  readonly r: number;
+  /** Prefix SQL emitted once at the start of each chunk. */
+  readonly p: readonly Fragment[];
+  /** First-row SQL emitted for row 0 of each chunk (PG judged `COALESCE`), else `t`. */
+  readonly f?: readonly Fragment[];
+  /** Row template SQL emitted per row. */
+  readonly t: readonly Fragment[];
+  /** Row separator (e.g. `", "` or `" UNION ALL "`). */
+  readonly d: string;
+  /** Suffix SQL emitted once at the end of each chunk. */
+  readonly x: readonly Fragment[];
+  /** Maximum bind parameters per chunk, when bounded by the driver. */
+  readonly mp?: number;
+  /** Maximum UTF-8 SQL bytes per chunk (D1 = 100_000). */
+  readonly mb?: number;
+  /** Single-chunk only: genuine self-reading create judge forbids multi-chunk split. */
+  readonly sc?: 1;
+}
+
+export type PlanStatement =
+  | readonly Fragment[]
+  | PlanConditionalStatement
+  | PlanRepeatedStatement;
 
 export type GuardFailureKind =
   | "notFound"
@@ -295,8 +350,8 @@ export type PlanShape =
       readonly arms: Readonly<Record<string, PlanShape>>;
     };
 
-/** What answers the call: rows and how they are read, how many, or nothing. */
-export type PlanAnswer =
+/** What a single step answers: rows and how they are read, or how many. */
+export type PlanLeafAnswer =
   | PlanRows
   | {
       readonly as: "count";
@@ -304,8 +359,24 @@ export type PlanAnswer =
       readonly step?: number;
       /** The rows the statement returned, or the count its client answers. */
       readonly count: "rows" | "rowCount";
+    };
+
+/** What answers the call: one step, nothing, an ordered composite, or branched cases. */
+export type PlanAnswer =
+  | PlanLeafAnswer
+  | { readonly as: "void" }
+  | {
+      readonly as: "record";
+      readonly entries: readonly (readonly [key: string, answer: PlanAnswer])[];
     }
-  | { readonly as: "void" };
+  | { readonly as: "tuple"; readonly items: readonly PlanAnswer[] }
+  | {
+      readonly as: "cases";
+      readonly arms: readonly (readonly [
+        w: readonly PlanGuardCond[],
+        answer: PlanAnswer,
+      ])[];
+    };
 
 interface PlanRows {
   /** The statement whose rows they are, the first where it is left out. */
@@ -355,7 +426,7 @@ export interface PlanBody<
   TResult = unknown,
   TBound = Record<string, unknown>,
 > {
-  readonly v: 1;
+  readonly v: 1 | 2;
   /** It says the dialect too. */
   readonly target: ProgramTarget;
   /**

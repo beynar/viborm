@@ -8,8 +8,13 @@
  * MySQL and D1 run it in their provider projects.
  */
 
-import { ClientInitializationError } from "@errors";
-import { check, extension, rule } from "@src/index";
+import { createClient } from "@client/client";
+import { ClickHouseDriver } from "@drivers/clickhouse";
+import { ClientInitializationError, UnsupportedOperationError } from "@errors";
+import { s } from "@schema";
+import { arg, args, check, extension, oneOf, rule, when } from "@src/index";
+import { permissions } from "@src/permissions";
+import { define } from "@src/program";
 import {
   createProducedRowClient,
   policyArgs,
@@ -21,6 +26,7 @@ import {
   createBatchOnlySQLite3Driver,
   createNonReturningSQLite3Driver,
 } from "@tests/providers/local/sqlite3-fixtures";
+import { v } from "@validation/primitives/v";
 import { afterEach, describe, expect, test } from "vitest";
 
 runProducedRowBehavior({
@@ -85,5 +91,130 @@ describe("rule moves and acyclic relations: admitted when the extension is appli
       ).toBe(
         `Extension "policy" rule.item.acyclic.${relation}: names no to-one relation of the model to itself holding its key.`
       );
+  });
+});
+
+describe("structural judged row series and guarded array fields", () => {
+  test("insertedSeries and producedRowSeries cover unjudged, folded-away, and active judged each() inserts", async () => {
+    const entry = s.model({
+      id: s.int().id().increment(),
+      ownerId: s.string(),
+      note: s.string().nullable(),
+    });
+    const plain = s.model({
+      id: s.int().id(),
+      label: s.string(),
+    });
+    const folded = s.model({
+      id: s.int().id(),
+      ownerId: s.string(),
+      note: s.string().nullable(),
+    });
+    const driver = createInMemorySQLite3Driver();
+    try {
+      const foldedCheck = check(when(arg("mode"), "a", { ownerId: "o1" }));
+      const db = createClient({
+        schema: { entry, plain, folded },
+        driver,
+      }).$extends(
+        extension(
+          "series-rules",
+          args({ mode: oneOf("a", "b") }),
+          rule({
+            entry: { create: { check: check({ ownerId: "o1" }) } },
+            plain: { read: {} },
+            folded: {
+              create: {
+                check: foldedCheck,
+              },
+            },
+          })
+        )
+      );
+      // 1. Active create judge with written (`ownerId`) & omitted (`id`, DB-increment) columns
+      const active = define(
+        db,
+        {
+          input: {
+            rows: {
+              type: "rows",
+              fields: { ownerId: "string" },
+            },
+          },
+        },
+        ({ db, input, each }) =>
+          db.entry.createMany({
+            data: each(input.rows, (r) => ({ ownerId: r.ownerId })),
+          })
+      );
+      expect(active.plan.guards?.length).toBe(1);
+
+      // 2. Unjudged create (`judge.produced(model)` returns undefined)
+      const unjudged = define(
+        db,
+        {
+          input: {
+            rows: { type: "rows", fields: { id: "int", label: "string" } },
+          },
+        },
+        ({ db, input, each }) =>
+          db.plain.createMany({
+            data: each(input.rows, (r) => ({ id: r.id, label: r.label })),
+          })
+      );
+      expect(unjudged.plan.guards).toBeUndefined();
+
+      // 3. Create judge that folds away statically (`knownNulls` sees omitted `note` is always null)
+      const foldedOut = define(
+        db,
+        {
+          input: {
+            rows: {
+              type: "rows",
+              fields: { id: "int", ownerId: "string" },
+            },
+          },
+        },
+        ({ db, input, each }) =>
+          db.folded.createMany({
+            data: each(input.rows, (r) => ({ id: r.id, ownerId: r.ownerId })),
+          })
+      );
+      expect(foldedOut.plan.guards).toBeUndefined();
+    } finally {
+      await driver.disconnect();
+    }
+  });
+
+  test("refuses guarding an array field in a SQL expression when the adapter disallows nullable arrays", async () => {
+    const doc = s.model({
+      id: s.string().id(),
+      ownerId: s.string(),
+      tags: s.string().array(),
+    });
+    const driver = new ClickHouseDriver({
+      url: "http://127.0.0.1:8123",
+      fetch: async () => {
+        throw new Error("should not dispatch");
+      },
+    });
+    const db = createClient({ schema: { doc }, driver }).$extends(
+      permissions({
+        actor: v.object({ userId: v.string() }),
+        models: {
+          doc: {
+            actions: { read: [], secret: ["read"] },
+            read: {},
+            secret: { ownerId: { actor: "userId" } },
+            fields: { tags: { read: "secret" } },
+          },
+        },
+      })
+    );
+    await expect(
+      db
+        .$as({ userId: "u1" })
+        .doc.findMany({ where: { tags: { has: "x" } }, select: { id: true } })
+    ).rejects.toThrow(UnsupportedOperationError);
   });
 });

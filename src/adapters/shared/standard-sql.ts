@@ -288,6 +288,50 @@ export const createMutationCommands = (): MutationCommands => ({
 export const rowValues = (row: readonly Sql[]): Sql =>
   sql`(${sql.join(row, ", ")})`;
 
+/** Structural SQL for a multi-row statement whose repeated body is spliced per chunk. */
+export interface RowSeriesSql {
+  readonly prefix: Sql;
+  readonly first?: Sql;
+  readonly row: Sql;
+  readonly separator: string;
+  readonly suffix: Sql;
+}
+
+const insertPrefix = (prefix?: Sql): Sql =>
+  prefix && Sql.leafText(prefix) !== "" ? sql`${prefix} ` : sql``;
+
+/** Structural `INSERT [prefix ]INTO table (cols) VALUES ` row series for chunked execution. */
+export function insertRowSeries(
+  quote: (name: string) => Sql,
+  table: Sql,
+  columns: readonly string[],
+  rowCells: readonly Sql[],
+  prefix?: Sql
+): RowSeriesSql {
+  const colList = sql.join(columns.map(quote), ", ");
+  return {
+    prefix: sql`INSERT ${insertPrefix(prefix)}INTO ${table} (${colList}) VALUES `,
+    row: rowValues(rowCells),
+    separator: ", ",
+    suffix: sql``,
+  };
+}
+
+/** Structural `INSERT [prefix ]INTO table (cols) <select-series>` for judged chunked inserts. */
+export function insertSelectRowSeries(
+  quote: (name: string) => Sql,
+  table: Sql,
+  columns: readonly string[],
+  source: RowSeriesSql,
+  prefix?: Sql
+): RowSeriesSql {
+  const colList = sql.join(columns.map(quote), ", ");
+  return {
+    ...source,
+    prefix: sql`INSERT ${insertPrefix(prefix)}INTO ${table} (${colList}) ${source.prefix}`,
+  };
+}
+
 export const createSetOperations = (): DatabaseAdapter["setOperations"] => ({
   union: setOp(" UNION "),
   unionAll: setOp(" UNION ALL "),

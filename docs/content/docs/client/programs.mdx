@@ -54,6 +54,9 @@ them by the same names:
 | `server` | what your server gives, apart from the caller. See [server-bound values](#extensions-and-server-bound-values) |
 | `db` | the client the program is defined on |
 | `step` | adds one operation to a program of several. See [dependent steps](#dependent-steps) |
+| `when` | runs steps only when a boolean, optional or nullable input holds. See [conditional steps](#conditional-steps-when-and-match) |
+| `match` | picks one exhaustive branch on an enum or `"order"` input. See [conditional steps](#conditional-steps-when-and-match) |
+| `each` | maps a `type: "rows"` input into a bulk `createMany`. See [bulk writes](#bulk-writes-type-rows-and-each) |
 
 ### Inputs
 
@@ -195,7 +198,8 @@ side.
 
 - for a fallback, declare it: `{ type: "string", default: "public" }`;
 - for a filter that may be absent, declare `"string?"` and pass the input directly to its operator: `title: { contains: input.search }`;
-- for two different queries, define two programs and choose between them where you call them.
+- for conditional steps or alternative queries, use [`when` and `match`](#conditional-steps-when-and-match);
+- for a dynamic list of rows in `createMany`, use [`type: "rows"` and `each`](#bulk-writes-type-rows-and-each).
 
 ## Dependent steps
 
@@ -264,6 +268,156 @@ try {
 A read between two writes must be `findUniqueOrThrow` or `findFirstOrThrow`.
 The last operation, the one you return, can be any read.
 
+### Returning several steps
+
+A program can return one step, nothing, or a flat plain object or tuple of
+steps. Every answered step is returned from the same transaction or batch:
+
+```ts
+const accountSummary = define(
+  db,
+  { input: { id: "string", ownerId: "string" } },
+  ({ db, input, step }) => {
+    const found = step(
+      db.account.findUniqueOrThrow({ where: { id: input.id } })
+    );
+    const recent = step(
+      db.ledger.findMany({ where: { ownerId: input.ownerId }, take: 10 })
+    );
+    return { found, recent, total: db.ledger.count() };
+  }
+);
+
+const { found, recent, total } = await accountSummary({
+  id: "a",
+  ownerId: "ada",
+});
+```
+
+Composite answers are one level deep (plain object or plain array, non-empty,
+no nested objects, symbol keys, or non-enumerable properties). Wrap an
+operation in `step()` before calling another `step()`, `when`, or `match` so
+execution order always matches source order. A program that writes cannot
+explicitly select a field whose reading is gated by `permissions()`
+(`fields: { …: { read: … } }`), because result rows are decoded after the
+transaction commits.
+
+## Conditional steps (`when` and `match`)
+
+Use `when` and `match` to describe conditional operations and branched answers
+declaratively. `define` compiles every branch into the plan, and each call
+sends only the statements whose conditions hold (including skipping internal
+scratch setup when no active branch uses it):
+
+```ts
+const publishOrArchive = define(
+  db,
+  {
+    input: {
+      id: "string",
+      action: { type: "enum", values: ["publish", "draft"] },
+      note: "string?",
+    },
+  },
+  ({ db, input, step, when, match }) => {
+    const updated = match(input.action, {
+      publish: () =>
+        step(
+          db.post.update({
+            where: { id: input.id },
+            data: { published: true, status: "live" },
+          })
+        ),
+      draft: () =>
+        step(
+          db.post.update({
+            where: { id: input.id },
+            data: { published: false, status: "draft" },
+          })
+        ),
+    });
+    const renamed = when(input.note, (title) =>
+      step(db.post.update({ where: { id: input.id }, data: { title } }))
+    );
+    return { updated, renamed };
+  }
+);
+
+const res = await publishOrArchive({ id: "p1", action: "publish" });
+```
+
+- **`when(condition, onTrue, onFalse?)`** accepts a required `"boolean"`, or an
+  optional or nullable input (`"string?"`, `"int | null"`, `"rows"` with
+  `optional: true`). For optional/nullable inputs, `onTrue` receives a narrowed
+  present non-null placeholder; falsy values that are present (`0`, `false`,
+  `""`, `[]`) take `onTrue`, never `onFalse`.
+- **`match(domain, arms)`** accepts a required enum or `"order"` input and
+  requires one arm per declared value (exhaustive at both type and runtime).
+- **Lexical scope.** A step handle, narrowed placeholder or operation created
+  inside a branch belongs to that branch and cannot escape into an outer scope
+  or sibling branch. A program holds at most 64 branch arms.
+
+## Bulk writes (`type: "rows"` and `each`)
+
+Declare a structured list of rows with `{ type: "rows", fields: { … } }` and
+map it into `createMany` with `each`:
+
+```ts
+const importPosts = define(
+  db,
+  {
+    input: {
+      authorId: "string",
+      tenant: "string",
+      posts: {
+        type: "rows",
+        max: 500,
+        fields: {
+          title: "string",
+          published: { type: "boolean", default: false },
+        },
+      },
+    },
+  },
+  ({ db, input, each }) =>
+    db.post.createMany({
+      data: each(input.posts, (row) => ({
+        title: row.title,
+        published: row.published,
+        authorId: input.authorId,
+        tenant: input.tenant,
+      })),
+      select: { id: true, title: true },
+    })
+);
+
+const created = await importPosts({
+  authorId: "u1",
+  tenant: "acme",
+  posts: [{ title: "Hello" }, { title: "World", published: true }],
+});
+```
+
+- **Row fields** take scalar, enum and list specs, including `| null` and
+  `default` (a defaulted field is optional for the caller and always present
+  inside `each`). Row fields cannot declare `optional: true`, `"order"` or
+  nested `rows`.
+- **Optional row sets** (`optional: true`) must be narrowed with `when` before
+  passing them to `each`: `when(input.posts, (rows) => db.post.createMany({ data: each(rows, …) }))`.
+  Passing an empty array `[]` sends zero statements and answers `{ count: 0 }`
+  (or `[]` with `select`).
+- **Limits & chunking.** Each call admits at most `max` rows (default `10_000`)
+  and chunks the `INSERT` dynamically at execution time to stay within the
+  driver's parameter cap and D1's 100 kB statement limit, all inside the same
+  transaction or batch.
+- **Database support.** PostgreSQL, SQLite and D1 support `skipDuplicates` and
+  `select` (`RETURNING`) with `each()`. MySQL supports plain `each()` (including
+  `permissions()`) and refuses `skipDuplicates` and `select` at `define()` time.
+- **Self-reading create rules.** When a `permissions()` `create` rule reads the
+  table being inserted into, the batch must fit in one chunk; a call whose rows
+  would split across chunks is refused with `UNSUPPORTED_OPERATION` before
+  sending anything.
+
 ## Running a plan without VibORM
 
 `plan` is the compiled plan, as data that crosses JSON unchanged:
@@ -273,7 +427,8 @@ const stored = JSON.stringify(transfer.plan);
 ```
 
 `viborm/program/run` runs it with the database client you already have. It
-loads no schema, driver or query engine (about 15 kB gzipped):
+loads no schema, driver or query engine (about 15 kB gzipped for a single
+sender such as `d1Send`, under 16 kB with all five senders bundled together):
 
 ```ts no-check
 import { d1Send, run } from "viborm/program/run";
@@ -540,7 +695,7 @@ row is locked until the end.
 
 ## Limits
 
-- **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. Computing with one, as `input.take > 10` or `` `%${input.search}` `` does, throws. Branching on one with `if`, `??`, `||` or `? :` does **not** throw, and always goes the same way: use a `default`, an optional input or two programs. See [do not branch on an input](#do-not-branch-on-an-input).
+- **No JavaScript on an input.** Your function runs once, when the program is defined, and an input has no value there. Computing with one, as `input.take > 10` or `` `%${input.search}` `` does, throws. Branching on one with `if`, `??`, `||` or `? :` does **not** throw, and always goes the same way: use a `default`, an optional input, or [`when` / `match`](#conditional-steps-when-and-match). See [do not branch on an input](#do-not-branch-on-an-input).
 - **Pass every operation to `step`.** An operation you create and neither pass to `step` nor return would not run, so `define` refuses it.
 - **One list input for a list.** `in: [a, b]` over several inputs is refused: declare one list, `"string[]"`, and pass `in: ids`.
 - **Read-gated fields in steps.** A step cannot pass a field whose reading is gated by `permissions()` (`fields: { …: { read: … } }`) to a later step: `define` refuses it so a row's hidden value never leaks across steps.

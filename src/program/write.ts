@@ -4,6 +4,11 @@
  * after, is stated here, where each statement knows only its database.
  */
 import {
+  insertRowSeries,
+  insertSelectRowSeries,
+  type RowSeriesSql,
+} from "@adapters/shared/standard-sql";
+import {
   approximateOrder,
   type PreparedProjection,
   type Query,
@@ -39,8 +44,15 @@ import { columnOf } from "./samples";
 import type { Kept, Script } from "./script";
 import { Branch } from "./statement";
 import { refuseStep } from "./step";
-import { mapValues, Ref, refuse, Token, tokensIn } from "./token";
-import type { PlanAnswer } from "./types";
+import {
+  type CompiledRowSeries,
+  mapValues,
+  Ref,
+  refuse,
+  Token,
+  tokensIn,
+} from "./token";
+import type { PlanLeafAnswer } from "./types";
 
 /** The write of the row a step names, which every other of its writes goes with. */
 interface RootWrite {
@@ -59,6 +71,8 @@ export interface Step
   readonly model: AnyModel;
   /** What was {@link said} of it, admitted, tokens in both. */
   readonly args: Arguments;
+  /** Admitted row series when `verb === "createMany"` uses `each()`. */
+  readonly series?: CompiledRowSeries;
   /** The fields later steps read of its row. */
   readonly read: ReadonlySet<string>;
   readonly answers: boolean;
@@ -218,6 +232,14 @@ class StepWriter extends Writer {
       )
     );
   }
+  /** Exposes `#undecided` for structural `each()` createMany lowering. */
+  markUndecided(rows: readonly Input[]): void {
+    this.#undecided(rows);
+  }
+  /** Exposes protected `Writer.computed` for structural `each()` createMany lowering. */
+  resolveComputed(model: AnyModel, rows: Input[]): Input[] | Promise<Input[]> {
+    return this.computed(model, rows);
+  }
   /** The call's own instant, as `field` of `model` holds it. */
   #instant(model: AnyModel, field: string): Token {
     const { reader } = this.#step.script;
@@ -353,7 +375,7 @@ function handed(
   return written.statements.filter(({ sql }) => !context.unsent.has(sql));
 }
 
-/** The values of a key `where` names one row by, none of them a field of `moved`. */
+/** The values of a key `where` names one row by unconditionally, none of them a field of `moved`. */
 function keyIn(
   model: AnyModel,
   where: Input,
@@ -364,7 +386,12 @@ function keyIn(
     if (!isPlain(held)) continue;
     const values = fields.map((field) => held[field]);
     if (
-      values.every((value) => value !== undefined && !isPlain(value)) &&
+      values.every(
+        (value) =>
+          value !== undefined &&
+          !isPlain(value) &&
+          !(value instanceof Token && value.facts.optional)
+      ) &&
       !fields.some((field) => field in moved)
     )
       return Object.fromEntries(
@@ -395,20 +422,162 @@ const EFFECTS = {
 } as const;
 
 /** Writes `step` into `script`, and says what the call answers where it does. */
-export function writeStep(script: Script, step: Step): PlanAnswer | undefined {
+export function writeStep(
+  script: Script,
+  step: Step
+): PlanLeafAnswer | undefined {
   const context = new StepContext(script, step);
   return step.asked.verb.endsWith("Many")
     ? writeMany(script, step, context)
     : writeOne(script, step, context);
 }
 
+const SERIES_MARKER = Symbol("series");
+const MARKER_SQL = new Sql(["", ""], [SERIES_MARKER]);
+
+function foldSeries(
+  context: StepContext,
+  model: AnyModel,
+  series: RowSeriesSql,
+  projection: PreparedProjection
+): RowSeriesSql {
+  const wrapped = Sql.peek(context.folded(model, MARKER_SQL, projection));
+  const at = wrapped.values.indexOf(SERIES_MARKER);
+  const left = new Sql(
+    wrapped.strings.slice(0, at + 1),
+    wrapped.values.slice(0, at)
+  );
+  const right = new Sql(
+    wrapped.strings.slice(at + 1),
+    wrapped.values.slice(at + 1)
+  );
+  return {
+    ...series,
+    prefix: sql`${left}${series.prefix}`,
+    suffix: sql`${series.suffix}${right}`,
+  };
+}
+
+function writeRowSeries(
+  script: Script,
+  step: Step,
+  context: StepContext,
+  series: CompiledRowSeries
+): PlanLeafAnswer | undefined {
+  const { asked, model, args, answers, reader } = step;
+  const { operation } = asked;
+  const { adapter } = reader;
+  const { mutations } = adapter;
+  const skips = args.skipDuplicates === true;
+  if (skips && mutations.skipDuplicatesStrategy !== "sql")
+    refuseStep(
+      step,
+      "cannot compile `skipDuplicates` with `each()` on this database: it must retry row by row"
+    );
+  const select = args.select as Input | undefined;
+  const projection = select
+    ? reader.prepareProjection(model, { select })
+    : undefined;
+  if (projection && !context.answersInStatement(model, projection, "insert"))
+    refuseStep(
+      step,
+      "cannot answer with `select` on `each()` here: this database cannot return inserted rows in one statement"
+    );
+  const writer = new StepWriter(context);
+  const row = writer.values(model, "create", series.row!, series.template);
+  const computed = writer.resolveComputed(model, [row]);
+  if (computed instanceof Promise) {
+    computed.catch(() => undefined);
+    return refuseStep(
+      step,
+      "cannot compile into a program: it must read the database before writing"
+    );
+  }
+  const [resolved] = computed;
+  const fields = Object.keys(resolved!);
+  if (fields.length === 0)
+    refuseStep(
+      step,
+      "writes no fields: every `each()` row must write at least one column"
+    );
+  const table = tableOf(model);
+  script.plan.writeTables.add(table);
+  writer.markUndecided([resolved!]);
+
+  let readsTarget = false;
+  const observe = <T>(lower: () => T): T => {
+    const saved = script.plan.readTables;
+    const inner = new Set<string>();
+    script.plan.readTables = inner;
+    try {
+      return lower();
+    } finally {
+      script.plan.readTables = saved;
+      for (const readTable of inner) saved.add(readTable);
+      if (inner.has(table)) readsTarget = true;
+    }
+  };
+
+  const judged = reader.domain?.judge?.insertedSeries(
+    reader,
+    context,
+    model,
+    fields,
+    resolved!,
+    observe
+  );
+  const skip = skips
+    ? mutations.skipDuplicates(reader.columnName(model, fields[0]!))
+    : undefined;
+  const columns = fields.map((field) => reader.columnName(model, field));
+  let sqlSeries: RowSeriesSql;
+  if (judged) {
+    sqlSeries = insertSelectRowSeries(
+      adapter.identifiers.escape,
+      reader.table(model),
+      columns,
+      judged.series,
+      skip?.prefix
+    );
+  } else {
+    const cells = fields.map((field) =>
+      reader.fieldValue(model, field, resolved![field])
+    );
+    sqlSeries = insertRowSeries(
+      adapter.identifiers.escape,
+      reader.table(model),
+      columns,
+      cells,
+      skip?.prefix
+    );
+  }
+  if (skip?.suffix)
+    sqlSeries = {
+      ...sqlSeries,
+      suffix: sql`${sqlSeries.suffix} ${skip.suffix}`,
+    };
+  if (projection && answers)
+    sqlSeries = foldSeries(context, model, sqlSeries, projection);
+  const at = script.addRepeated(
+    series.slot,
+    sqlSeries,
+    judged && { model, stops: judged.stops, operation },
+    readsTarget
+  );
+  if (!answers) return undefined;
+  if (projection)
+    return { step: at, as: "many", shape: planShape(projection.shape) };
+  return { step: at, as: "count", count: "rowCount" };
+}
+
 function writeMany(
   script: Script,
   step: Step,
   context: StepContext
-): PlanAnswer | undefined {
-  const { asked, model, args, said, answers, reader } = step;
+): PlanLeafAnswer | undefined {
+  const { asked, model, args, said, answers, reader, series } = step;
   const { operation } = asked;
+  if (series) return writeRowSeries(script, step, context, series);
   const select = args.select as Input | undefined;
   if (Array.isArray(args.data) && args.data.length === 0)
     refuseStep(step, "writes nothing: its `data` is empty");
@@ -449,7 +618,7 @@ function writeOne(
   script: Script,
   step: Step,
   context: StepContext
-): PlanAnswer | undefined {
+): PlanLeafAnswer | undefined {
   const { index, asked, model, args, said, answers, only, reader } = step;
   const { operation, verb } = asked;
   const { plan } = script;
@@ -692,23 +861,181 @@ const rowAt = (
 ): Sql =>
   reader.select(model, {}, undefined, { identity: key, projection }).sql;
 
+/** Whether `projection` computes search/vector fields that cannot project off a raw CTE row. */
+const hasSearchProjection = (projection: PreparedProjection): boolean =>
+  projection.fields.some(
+    (field) => field.kind === "distance" || field.kind === "relevance"
+  );
+
 /** Whether the database keeps `value` of a created row as it is written here. */
 const isKnown = (model: AnyModel, field: string, value: unknown): boolean =>
   !(isSql(value) || value instanceof Ref) &&
   scalarsOf(model)[field]!["~"].nativeType === undefined;
+
+/** Scalar kinds where PostgreSQL `=` guarantees identical stored values. */
+const EXACT_EQ_TYPES: ReadonlySet<string> = new Set([
+  "int",
+  "bigint",
+  "boolean",
+  "enum",
+]);
+
+/** Whether a PostgreSQL unique lookup on `field` proves the stored value equals `value`. */
+const isExactKey = (model: AnyModel, field: string, value: unknown): boolean =>
+  isKnown(model, field, value) &&
+  EXACT_EQ_TYPES.has(scalarsOf(model)[field]!["~"].state.type);
 
 /**
  * Writes a read of one row a program goes on from: the row must be there, and
  * it is held where a step writes its table. A `findFirst` is named by its key,
  * so what is read of it after is of the same row.
  */
-export function readRow(script: Script, step: Step): PlanAnswer | undefined {
+export function readRow(
+  script: Script,
+  step: Step
+): PlanLeafAnswer | undefined {
   const { index, asked, model, args, answers, reader } = step;
   const { adapter } = reader;
   const keys = keysOf(step);
   if (args.distinct)
     refuseStep(step, "cannot be held: `distinct` names no one row");
   const unique = asked.verb === "findUnique";
+  const lock = step.holds && adapter.capabilities.supportsRowLocks;
+  const projection = answers
+    ? reader.prepareProjection(model, args)
+    : undefined;
+  const orderBy = unique
+    ? undefined
+    : (args.orderBy ?? reader.defaultOrder(model));
+  const take = unique ? 1 : Math.sign(args.take ?? 1);
+  const approximate =
+    !unique && approximateOrder("findFirst", args) !== undefined;
+  const selector = unique
+    ? reader.prepareSelector(model, args.where!, true)
+    : undefined;
+  const missingGuard = {
+    model: asked.model,
+    operation: asked.operation,
+    kind: "notFound" as const,
+    message: `${asked.operation} found no ${asked.model}.`,
+  };
+
+  if (script.plan.dialect === "postgresql") {
+    const directKey = unique ? keyIn(model, args.where!) : undefined;
+    const left = new Map<string, unknown>();
+    const kept: Kept[] = [];
+    for (const field of step.read) {
+      if (
+        directKey &&
+        field in directKey &&
+        isExactKey(model, field, directKey[field])
+      )
+        left.set(field, directKey[field]);
+      else kept.push(script.keep(field));
+    }
+    const controls = {
+      forUpdate: lock,
+      purpose: "root" as const,
+      approximate,
+      ...(selector && { selector, unique: true }),
+    };
+    let at: number;
+    if (kept.length === 0 && projection) {
+      const base = reader.select(model, { ...args, orderBy, take }, undefined, {
+        ...controls,
+        projection,
+      });
+      at = script.addGuardedRead(
+        base,
+        missingGuard,
+        (guard) =>
+          script.authorizedRead(
+            model,
+            base.sql,
+            [],
+            guard,
+            [],
+            (source) => sql`SELECT * FROM ${adapter.identifiers.escape(source)}`
+          ),
+        true
+      );
+    } else if (kept.length > 0) {
+      if (projection && hasSearchProjection(projection))
+        refuseStep(
+          step,
+          "cannot both pass fields to later steps and select search/vector score fields"
+        );
+      const selectedFields = projection
+        ? reader.schema.storedFields(model)
+        : kept.map(({ field }) => field);
+      const base = reader.rawSelect(
+        model,
+        {
+          ...args,
+          orderBy,
+          include: undefined,
+          omit: undefined,
+          select: undefined,
+          take,
+        },
+        selectedFields,
+        controls
+      );
+      const cols = selectedFields.map((field) =>
+        adapter.identifiers.escape(reader.columnName(model, field))
+      );
+      at = script.addGuardedRead(
+        base,
+        missingGuard,
+        (guard) =>
+          script.authorizedRead(
+            model,
+            base.sql,
+            cols,
+            guard,
+            kept,
+            projection
+              ? (source) =>
+                  reader.select(model, {}, undefined, { projection, source })
+                    .sql
+              : undefined
+          ),
+        true
+      );
+    } else {
+      const base = reader.rawSelect(
+        model,
+        {
+          ...args,
+          orderBy,
+          include: undefined,
+          omit: undefined,
+          select: undefined,
+          take,
+        },
+        keys,
+        controls
+      );
+      at = script.addGuardedRead(
+        base,
+        missingGuard,
+        (guard) => script.authorizedRead(model, base.sql, [], guard, []),
+        true
+      );
+    }
+    for (const one of kept)
+      left.set(one.field, script.reference(index, model, one));
+    script.leave(index, left);
+    if (!projection) return undefined;
+    return {
+      step: at,
+      as: "first",
+      shape: planShape(projection.shape),
+      empty: null,
+      required: { model: asked.model, operation: asked.operation },
+    };
+  }
+
   let key = unique ? keyIn(model, args.where!) : undefined;
   if (!key) {
     // Held where it is chosen: a row another call takes meanwhile is passed
@@ -718,36 +1045,30 @@ export function readRow(script: Script, step: Step): PlanAnswer | undefined {
         model,
         {
           ...args,
-          orderBy: args.orderBy ?? reader.defaultOrder(model),
+          orderBy,
           include: undefined,
           select: selecting(fields),
-          take: Math.sign(args.take ?? 1),
+          take,
         },
         undefined,
         {
-          forUpdate: step.holds && adapter.capabilities.supportsRowLocks,
+          forUpdate: lock,
           purpose: "root",
-          approximate: approximateOrder("findFirst", args) !== undefined,
+          approximate,
+          ...(selector && { selector, unique: true }),
         }
       );
     const kept = keys.map((field) => script.keep(field));
-    if (script.plan.dialect === "postgresql") {
-      const query = first(keys);
-      script.addRead(
-        { ...query, sql: script.capturing(query.sql, kept) },
-        true
-      );
-    } else
-      for (const one of kept) {
-        const found = sql`(${first([one.field]).sql})`;
-        const id = reader.identifier(model, one.field);
-        // A read answers with the bytes of an identifier as text.
-        const value =
-          id?.representation === "bytes"
-            ? adapter.expressions.idCast(found, "bytes")
-            : found;
-        script.add(script.store(model, one, value));
-      }
+    for (const one of kept) {
+      const found = sql`(${first([one.field]).sql})`;
+      const id = reader.identifier(model, one.field);
+      // A read answers with the bytes of an identifier as text.
+      const value =
+        id?.representation === "bytes"
+          ? adapter.expressions.idCast(found, "bytes")
+          : found;
+      script.add(script.store(model, one, value));
+    }
     key = Object.fromEntries(
       kept.map((one) => [one.field, script.reference(index, model, one)])
     );
@@ -765,23 +1086,36 @@ export function readRow(script: Script, step: Step): PlanAnswer | undefined {
     ),
     asked.operation
   );
+  const authorized = reader.candidates(
+    reader.andSelectors(model, [
+      selector ?? reader.prepareSelector(model, args.where ?? {}),
+      reader.includeIdentities(model, [key]),
+    ]),
+    "root"
+  );
   const left = new Map<string, unknown>();
   for (const field of step.read) {
     let value = key[field];
     if (!(value instanceof Ref)) {
       const kept = script.keep(field);
-      script.add(script.capture(model, key, kept));
+      script.add(script.capture(model, key, kept, reader, authorized, lock));
       value = script.reference(index, model, kept);
     }
     left.set(field, value);
   }
   script.leave(index, left);
-  if (!answers) return undefined;
-  const projection = reader.prepareProjection(model, args);
+  if (!projection) return undefined;
   return {
-    step: script.add(rowAt(reader, model, key, projection)),
+    step: script.add(
+      reader.select(model, {}, undefined, {
+        selector: authorized,
+        projection,
+        forUpdate: lock,
+      }).sql
+    ),
     as: "first",
     shape: planShape(projection.shape),
     empty: null,
+    required: { model: asked.model, operation: asked.operation },
   };
 }

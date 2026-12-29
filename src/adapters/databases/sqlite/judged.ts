@@ -20,4 +20,10 @@ export const SQLITE_JUDGED: JudgedSpelling = {
       sql`VALUES ${sql.join(rows.map(rowValues), ", ")}`,
       alias
     ),
+  typedRowSeries: (a, typed, rowCells, alias) => ({
+    prefix: sql`(${typed.head} UNION ALL VALUES `,
+    row: rowValues(rowCells),
+    separator: ", ",
+    suffix: sql`) AS ${a.identifiers.escape(alias)}`,
+  }),
 };

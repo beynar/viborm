@@ -452,6 +452,63 @@ for (const rows of await both(seen, {}, { actor: ann, name: "three" }))
 deepStrictEqual(raw.prepare("SELECT count(*) AS n FROM projects").get(), {
   n: 2,
 });
+
+// v2 expressiveness across built entries: composite answers, `when`, `match`, and `type: "rows"` + `each()`.
+const expressive = define(
+  db,
+  {
+    input: {
+      mode: { type: "enum", values: ["write", "read"] },
+      extra: {
+        type: "rows",
+        optional: true,
+        fields: {
+          id: "int",
+          title: "string",
+          authorId: { type: "int", default: 1 },
+        },
+      },
+    },
+  },
+  ({ db, input, step, when, match, each }) => {
+    const written = match(input.mode, {
+      write: () =>
+        when(input.extra, (rows) =>
+          db.post.createMany({
+            data: each(rows, (row) => ({
+              id: row.id,
+              title: row.title,
+              authorId: row.authorId,
+            })),
+          })
+        ),
+      read: () => step(db.post.count()),
+    });
+    const total = step(db.post.count());
+    return { written, total };
+  }
+);
+strictEqual(expressive.plan.v, 2);
+const expressivePlan = JSON.parse(JSON.stringify(expressive.plan));
+deepStrictEqual(await expressive({ mode: "read" }), { written: 3, total: 3 });
+deepStrictEqual(await run(sqliteSend(raw), expressivePlan, { mode: "read" }), {
+  written: 3,
+  total: 3,
+});
+deepStrictEqual(
+  await run(sqliteSend(raw), expressivePlan, {
+    mode: "write",
+    extra: [
+      { id: 10, title: "ten" },
+      { id: 11, title: "eleven", authorId: 2 },
+    ],
+  }),
+  { written: { count: 2 }, total: 5 }
+);
+deepStrictEqual(await expressive({ mode: "write" }), {
+  written: undefined,
+  total: 5,
+});
 raw.close();
 
 // What a plan is made of, as a build compares it with the one it stored.

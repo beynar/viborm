@@ -34,4 +34,19 @@ export const POSTGRES_JUDGED: JudgedSpelling = {
       ", "
     )}) AS ${quoted(alias)}(${sql.join(typed.columns.map(quoted), ", ")})`;
   },
+  typedRowSeries: (a, typed, rowCells, alias) => {
+    const { escape: quoted } = a.identifiers;
+    const name = quoted(typed.alias);
+    const typedFirst = rowCells.map(
+      (value, index) =>
+        sql`COALESCE(${value}, (${name}."row").${quoted(typed.columns[index]!)})`
+    );
+    return {
+      prefix: sql`(SELECT NULL::${typed.table} AS "row") AS ${name} CROSS JOIN LATERAL (VALUES `,
+      first: rowValues(typedFirst),
+      row: rowValues(rowCells),
+      separator: ", ",
+      suffix: sql`) AS ${quoted(alias)}(${sql.join(typed.columns.map(quoted), ", ")})`,
+    };
+  },
 };

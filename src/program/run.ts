@@ -15,7 +15,6 @@ import {
   encodeWireScalar,
   isInt64,
   type WireDialect,
-  type WireScalarSpec,
 } from "@adapters/shared/wire-encode";
 import {
   compileReader,
@@ -55,7 +54,11 @@ import {
 } from "@validation/primitives/iso-core";
 import { validateJsonDocument } from "@validation/primitives/json-core";
 import type { ValidationResult } from "@validation/types";
-import { isRecord, isUint8Array } from "@validation/value-guards";
+import {
+  isPlainPrototype,
+  isRecord,
+  isUint8Array,
+} from "@validation/value-guards";
 import {
   ProgramError,
   type ProgramErrorCode,
@@ -78,11 +81,13 @@ import type {
   PlanDomain,
   PlanEntries,
   PlanGuard,
+  PlanGuardCond,
+  PlanId,
+  PlanRepeatedStatement,
   PlanResult,
   PlanResults,
   PlanScopes,
   PlanShape,
-  PlanStatement,
   ProgramTarget,
   Send,
   SendQuery,
@@ -103,10 +108,18 @@ type Values = unknown[];
  * One entry of `plan.binds`, ready to be read for a call: the one parameter it
  * is, or, `each`, those of its list's members.
  */
-type Bind = (values: Values, each?: boolean) => unknown;
+type Bind = (
+  values: Values,
+  each?: boolean,
+  row?: readonly unknown[],
+  rowGen?: unknown[]
+) => unknown;
 
 /** The answers of `plan.choices`, in their order. */
 type Chosen = readonly string[];
+
+/** Reads one row, for what this call chose. */
+type RowReader = (row: unknown, chosen: Chosen) => unknown;
 
 /** What a plan answers alike for every call. */
 interface Prepared {
@@ -117,8 +130,8 @@ interface Prepared {
   /** What the server may give, by its own names. */
   readonly roots: readonly (string | undefined)[];
   readonly binds: readonly Bind[];
-  /** Reads one row, for what this call chose. No answer of rows, none. */
-  readonly reader?: (row: unknown, chosen: Chosen) => unknown;
+  /** Compiled row readers keyed by each row-bearing answer leaf. */
+  readonly readers: ReadonlyMap<PlanAnswer, RowReader>;
 }
 
 const preparedPlans = new WeakMap<Plan, Prepared>();
@@ -135,18 +148,23 @@ export async function run<TPlan extends Plan>(
   plan: TPlan,
   ...given: PlanArguments<TPlan>
 ): Promise<PlanResult<TPlan>> {
-  const { batch, read } = encode(plan, given[0] as Given, given[1] as Given);
-  return read(await sendBatch(send, batch, plan.guards)) as PlanResult<TPlan>;
+  const { batch, offsets, read } = encode(
+    plan,
+    given[0] as Given,
+    given[1] as Given
+  );
+  return read(
+    batch.length ? await sendBatch(send, batch, plan.guards, offsets) : []
+  ) as PlanResult<TPlan>;
 }
 
-/** Maps own indices `0..list.length - 1`: ignores custom iterators, holes, subclasses, prototypes and shrinking getters. */
+/** Maps own indices `0..length - 1`: ignores custom iterators, holes, subclasses, prototypes and shrinking getters. */
 export const mapOwn = <T, U = unknown>(
   list: readonly U[],
-  read: (value: U, index: number) => T
+  read: (value: U, index: number) => T,
+  length = list.length
 ): T[] =>
-  Array.from({ length: list.length }, (_, index) =>
-    read(own(list, index) as U, index)
-  );
+  Array.from({ length }, (_, index) => read(own(list, index) as U, index));
 
 /**
  * Runs independent plans of one statement each as one batch of `send`, and
@@ -178,8 +196,7 @@ export async function runMany(
         call.batch.length !== 1 ||
         call.dialect !== (dialect ??= call.dialect)
       )
-        throw new ProgramError(
-          "UNSUPPORTED_OPERATION",
+        unsupported(
           "A group expects one statement of one dialect and no guard."
         );
       return call;
@@ -199,13 +216,14 @@ export async function runMany(
 async function sendBatch(
   send: Send,
   batch: readonly SendQuery[],
-  guards?: readonly PlanGuard[]
+  guards?: readonly PlanGuard[],
+  offsets?: readonly number[]
 ): Promise<readonly SendResult[]> {
   let results: readonly SendResult[];
   try {
     results = await send(batch);
   } catch (error) {
-    throw guards?.length ? attributed(error, guards) : error;
+    throw guards?.length ? attributed(error, guards, offsets) : error;
   }
   if (
     !Array.isArray(results) ||
@@ -240,28 +258,103 @@ function ofPlan<R>(index: number, work: () => R): R {
   }
 }
 
+const matches = (
+  conds: readonly PlanGuardCond[] | undefined,
+  chosen: Chosen
+): boolean =>
+  !conds || conds.every(([choice, expected]) => chosen[choice] === expected);
+
 /** What one call of `plan` sends, and what reads the rows it is answered. */
 function encode(plan: Plan, inputs: Given = {}, server: Given = {}) {
   const version = (plan as { v?: unknown } | undefined)?.v;
-  if (version !== 1)
+  if (version !== 1 && version !== 2)
     throw new ProgramError(
       "UNSUPPORTED_VERSION",
-      `Plan version ${version} is not 1.`
+      `Plan version ${version} is not supported.`
     );
   let prepared = preparedPlans.get(plan);
   if (!prepared) preparedPlans.set(plan, (prepared = prepare(plan)));
-  const { dialect, reader } = prepared;
+  const { dialect, readers } = prepared;
   const values = admitted(plan.scopes, prepared, inputs, server);
   const chosen: string[] = [];
   for (const choice of plan.choices ?? [])
     chosen.push(decide(choice, values, chosen));
+  const byNumber = plan.target === "d1" || Boolean(plan.numbered);
+  const [yes, no] = literalsOf(dialect);
+  const { binds } = prepared;
+  const emit = (
+    fragments: readonly Fragment[],
+    params: unknown[],
+    row?: readonly unknown[],
+    rowGen?: unknown[]
+  ): string => {
+    const place = (param: unknown): string => {
+      // PostgreSQL infers a parameter's type from each place it stands in, so
+      // none stands in two. A numbered SQLite statement, which holds a hundred
+      // at most, binds equal values once.
+      const position =
+        (byNumber && params.indexOf(param) + 1) || params.push(param);
+      return dialect === "postgresql"
+        ? `$${position}`
+        : byNumber
+          ? `?${position}`
+          : "?";
+    };
+    const written = (part: Fragment): string => {
+      if (typeof part === "string") return part;
+      if ("p" in part) return place(binds[part.p]!(values, false, row, rowGen));
+      if ("i" in part) {
+        // The one value written into SQL, so digits are all it may be.
+        const value = binds[part.i]!(values, false, row, rowGen);
+        if (Number.isSafeInteger(value) && (value as number) >= 0)
+          return String(value);
+        throw new ProgramError(
+          "INVALID_INPUT",
+          "Inline SQL expects a non-negative integer."
+        );
+      }
+      if ("b" in part) return text(part.b[chosen[part.c]!]!);
+      if ("t" in part) return chosen[part.t] === "t" ? yes : no;
+      if ("y" in part)
+        return chosen[part.o] === "present" ? text(part.y) : (part.n ?? yes);
+      const [before, after] = part.w ?? ["", ""];
+      return (binds[part.e]!(values, true, row, rowGen) as unknown[])
+        .map((member) => before + place(member) + after)
+        .join(", ");
+    };
+    const text = (parts: readonly Fragment[]): string =>
+      parts.map(written).join("");
+    return text(fragments);
+  };
+  const hasScratch = plan.statements.some(
+    (st) => "s" in st && st.u === 1 && matches(st.w, chosen)
+  );
+  const batch: SendQuery[] = [];
+  const offsets: number[] = [0];
+  const push = (parts: readonly Fragment[]) => {
+    const params: unknown[] = [];
+    batch.push({ sql: emit(parts, params), params });
+  };
+  for (const st of plan.statements) {
+    if ("r" in st) {
+      if (matches(st.w, chosen))
+        writeRepeated(
+          st,
+          values[st.r] as readonly (readonly unknown[])[],
+          emit,
+          batch
+        );
+    } else if ("s" in st) {
+      if (st.u === 2 ? hasScratch : matches(st.w, chosen)) push(st.s);
+    } else push(st);
+    offsets.push(batch.length);
+  }
   return {
     dialect,
-    batch: plan.statements.map((statement) =>
-      write(statement, plan, prepared, values, chosen)
-    ),
+    batch,
+    offsets,
     read: (results: readonly SendResult[]) =>
-      answer(plan.answer, results, reader, chosen),
+      answer(plan.answer, results, offsets, readers, chosen),
   };
 }
 
@@ -311,7 +404,13 @@ const REFUSE_GATED = /*#__PURE__*/ gatedDocument((path) => {
 });
 
 function prepare(plan: Plan): Prepared {
-  const { target, answer, inputs = [], bound = [], binds = [] } = plan;
+  const {
+    target,
+    answer: rootAnswer,
+    inputs = [],
+    bound = [],
+    binds = [],
+  } = plan;
   const { dialect, profile: usual } = TARGETS[target];
   const { profile = usual } = plan;
   const slots = [
@@ -320,25 +419,57 @@ function prepare(plan: Plan): Prepared {
   ];
   // The key of a caller's own is its name.
   const keys = slots.map(({ path }) => path![0]!);
+  const readers = new Map<PlanAnswer, RowReader>();
+  const runtime: DecodeRuntime = {
+    profile,
+    fieldReader: transportReader(profile),
+    gatedDocument: REFUSE_GATED,
+  };
+  const collectReaders = (node: PlanAnswer): void => {
+    if ("shape" in node) readers.set(node, prepareReader(node.shape, runtime));
+    else if ("items" in node) node.items.forEach(collectReaders);
+    else if ("entries" in node || "arms" in node)
+      for (const [, child] of "entries" in node ? node.entries : node.arms)
+        collectReaders(child);
+  };
+  collectReaders(rootAnswer);
   return {
     dialect,
     slots,
     names: keys.slice(0, inputs.length),
     roots: [plan.scopes && "scopes", ...keys.slice(inputs.length)],
     binds: binds.map((bind, index) => prepareBind(bind, slots, dialect, index)),
-    ...("shape" in answer && {
-      reader: prepareReader(answer.shape, {
-        profile,
-        fieldReader: transportReader(profile),
-        gatedDocument: REFUSE_GATED,
-      }),
-    }),
+    readers,
   };
 }
 
 const MARKS = /\W/;
 
-/** A compact tag `"string[]|null?"` or domain object, expanded for codecs. */
+type ExpandedTag = {
+  readonly type: InputKind;
+  readonly list: boolean;
+  readonly nullable: boolean;
+  readonly optional: boolean;
+};
+
+type ExpandedDomain<T extends PlanDomain> = Omit<T, keyof PlanDomain> & {
+  readonly decimal?: { readonly precision: number; readonly scale: number };
+  readonly id?: {
+    readonly domain: {
+      readonly format: PlanId[0];
+      readonly prefix: PlanId[2];
+      readonly length: PlanId[3];
+    };
+    readonly representation: PlanId[1];
+  };
+};
+
+/** A compact tag `"string[]|null?"` or wire domain object, expanded for codecs. */
+function expandScalar(given: string): ExpandedTag;
+function expandScalar<T extends PlanDomain>(given: T): ExpandedDomain<T>;
+function expandScalar<T extends PlanDomain>(
+  given: string | T
+): ExpandedTag | ExpandedDomain<T>;
 function expandScalar(given: string | PlanDomain) {
   if (typeof given === "string")
     return {
@@ -361,7 +492,15 @@ function expandScalar(given: string | PlanDomain) {
 /** `slot`, its name parted by `dot` where it is a path of what the server gives. */
 function expandSlot(slot: InputSlot | BoundSlot, dot?: string): Slot {
   const [name, given] = "name" in slot ? [slot.name, slot] : slot;
-  return { path: name.split(dot!), name, ...expandScalar(given) } as Slot;
+  const path = name.split(dot!);
+  if (typeof given === "string") return { path, ...expandScalar(given), name };
+  const { fields, ...rest } = expandScalar(given);
+  return {
+    path,
+    ...rest,
+    name,
+    ...(fields && { fields: fields.map((field) => expandSlot(field)) }),
+  };
 }
 
 /**
@@ -369,10 +508,7 @@ function expandSlot(slot: InputSlot | BoundSlot, dot?: string): Slot {
  * whether the rows of a relation came backwards, so its shape asks what the
  * call being read chose. A row is read at once, so none reads another's.
  */
-function prepareReader(
-  root: PlanShape,
-  runtime: DecodeRuntime
-): NonNullable<Prepared["reader"]> {
+function prepareReader(root: PlanShape, runtime: DecodeRuntime): RowReader {
   let answers: Chosen;
   const each = (members: Readonly<Record<string, PlanShape>>) =>
     Object.fromEntries(
@@ -452,30 +588,38 @@ function prepareBind(
     const constant = revive(bind.v);
     return () => constant;
   }
-  const said = bind.spec && (expandScalar(bind.spec) as WireScalarSpec);
+  const said = bind.spec && expandScalar(bind.spec);
   if ("g" in bind) {
-    const { g, prefix, length } = bind;
+    const { g, prefix, length, row: perRow } = bind;
     // An identifier's own kind is no scalar's, and it is sent as its text.
     const spec = said ?? { type: g === "now" ? "datetime" : g };
     const clock = slots.length;
-    const own = clock + 1 + index;
-    return (values) => {
-      const instant = (values[clock] ??= new Date().toISOString()) as string;
-      return (values[own] ??= encodeWireScalar(
-        applyIdPrefix(prefix, GENERATE[g](instant, length)),
+    const ownSlot = clock + 1 + index;
+    return (values, _each, _row, rowGen) => {
+      const cache = perRow ? rowGen! : values;
+      const at = perRow ? index : ownSlot;
+      return (cache[at] ??= encodeWireScalar(
+        applyIdPrefix(
+          prefix,
+          GENERATE[g](
+            (values[clock] ??= new Date().toISOString()) as string,
+            length
+          )
+        ),
         spec,
         dialect
       ));
     };
   }
-  const { i, abs, pgArray } = bind;
-  const spec = said ?? slots[i]!;
-  return (values, each) => {
-    const value = values[i];
+  const { pgArray } = bind;
+  const spec =
+    said ?? ("r" in bind ? slots[bind.r]!.fields![bind.f]! : slots[bind.i]!);
+  return (values, each, row) => {
+    const value = "r" in bind ? row![bind.f] : values[bind.i];
     // A list left null has no members: it is sent as any null is.
     if (value === null || !(each || pgArray))
       return encodeWireScalar(
-        abs ? Math.abs(value as number) : value,
+        "abs" in bind && bind.abs ? Math.abs(value as number) : value,
         spec,
         dialect
       );
@@ -528,11 +672,39 @@ function requireRecord(
   path: string,
   keys: readonly unknown[] | undefined,
   problem: string,
-  within = ""
+  within = "",
+  plain = false
 ): asserts value is Given {
-  if (!isRecord(value)) refuseInput(path, "expects an object");
-  for (const key of Object.keys(value))
-    if (keys && !keys.includes(key)) refuseInput(within + key, problem);
+  if (isRecord(value)) {
+    const seen = Object.keys(value);
+    if (
+      !plain ||
+      (isPlainPrototype(value) && Reflect.ownKeys(value).length === seen.length)
+    ) {
+      for (const key of seen)
+        if (keys && !keys.includes(key)) refuseInput(within + key, problem);
+      return;
+    }
+  }
+  refuseInput(path, "expects an object");
+}
+
+/** Maps an input array once, reading `.length` once and refusing non-arrays, non-integer lengths, or counts above `max`. */
+function mapArray<T>(
+  value: unknown,
+  path: string,
+  read: (member: unknown, index: number) => T,
+  max?: number
+): T[] {
+  if (Array.isArray(value)) {
+    const len = value.length;
+    // biome-ignore lint/suspicious/noBitwiseOperators: exact JS uint32 array length check without coercion
+    if (typeof len === "number" && len >>> 0 === len) {
+      if (max && len > max) refuseInput(path, `exceeds ${max} rows`);
+      return mapOwn(value, read, len);
+    }
+  }
+  refuseInput(path, "expects an array");
 }
 
 /** Every scope the ones given allow, or no restriction where none are given. */
@@ -541,12 +713,11 @@ function scopesAllowed(
   given: unknown
 ): Given {
   if (given === undefined) return { unrestricted: true, allowed: [] };
-  if (!Array.isArray(given)) refuseInput("scopes", "expects an array");
   return {
     unrestricted: false,
     allowed: [
       ...new Set(
-        mapOwn(given, (scope, index) =>
+        mapArray(given, "scopes", (scope, index) =>
           known.includes(scope as string)
             ? [
                 scope as string,
@@ -564,23 +735,52 @@ function scopesAllowed(
 export function admitSlot(
   slot: Slot,
   gives: unknown,
-  dialect: WireDialect
+  dialect: WireDialect,
+  path = slot.name
 ): unknown {
-  const { name, type, optional, default: held } = slot;
+  const { type, optional, default: held } = slot;
   let value = gives;
   if (value === undefined) {
     if (optional) return undefined;
-    if (held === undefined) refuseInput(name, "is required");
+    if (held === undefined) refuseInput(path, "is required");
     // A document is kept as its text, a null one included, and each call reads its own.
     value = revive(held);
     if (type === "json") value = JSON.parse(value as string);
   }
   if (value === null && slot.nullable) return value;
-  if (value === null || !slot.list) return admit(slot, value, dialect, name);
-  if (!Array.isArray(value)) refuseInput(name, "expects an array");
-  return mapOwn(value, (member, index) =>
-    admit(slot, member, dialect, `${name}[${index}]`)
-  );
+  if (type === "rows") {
+    const fields = slot.fields!;
+    const allowed = fields.map((f) => f.name);
+    return mapArray(
+      value,
+      path,
+      (item, index) => {
+        const rowPath = `${path}[${index}]`;
+        requireRecord(
+          item,
+          rowPath,
+          allowed,
+          "is unknown",
+          `${rowPath}.`,
+          true
+        );
+        return fields.map((field) =>
+          admitSlot(
+            field,
+            own(item, field.name),
+            dialect,
+            `${rowPath}.${field.name}`
+          )
+        );
+      },
+      slot.max ?? 10_000
+    );
+  }
+  if (value !== null && slot.list)
+    return mapArray(value, path, (member, index) =>
+      admit(slot, member, dialect, `${path}[${index}]`)
+    );
+  return admit(slot, value, dialect, path);
 }
 
 function refuseInput(path: string, problem: string): never {
@@ -707,70 +907,95 @@ function decide(choice: PlanChoice, values: Values, chosen: Chosen): string {
   return value as string;
 }
 
-/** Writes one statement, its parameters numbered in the order they are met. */
-function write(
-  statement: PlanStatement,
-  { target, numbered }: Plan,
-  { dialect, binds }: Prepared,
-  values: Values,
-  chosen: Chosen
-): SendQuery {
-  const params: unknown[] = [];
-  const byNumber = target === "d1" || numbered;
-  const place = (param: unknown): string => {
-    // PostgreSQL infers a parameter's type from each place it stands in, so
-    // none stands in two. A numbered SQLite statement, which holds a hundred
-    // at most, binds equal values once.
-    const position =
-      (byNumber && params.indexOf(param) + 1) || params.push(param);
-    return dialect === "postgresql"
-      ? `$${position}`
-      : byNumber
-        ? `?${position}`
-        : "?";
-  };
-  const [yes, no] = literalsOf(dialect);
-  const written = (part: Fragment): string => {
-    if (typeof part === "string") return part;
-    if ("p" in part) return place(binds[part.p]!(values));
-    if ("i" in part) {
-      // The one value written into SQL, so digits are all it may be.
-      const value = binds[part.i]!(values);
-      if (Number.isSafeInteger(value) && (value as number) >= 0)
-        return String(value);
-      throw new ProgramError(
-        "INVALID_INPUT",
-        "Inline SQL expects a non-negative integer."
+function unsupported(message: string): never {
+  throw new ProgramError("UNSUPPORTED_OPERATION", message);
+}
+
+/** Expands a repeated `each()` statement into bind- and byte-bounded chunks. */
+function writeRepeated(
+  { p, f, t, d, x, mp, mb, sc }: PlanRepeatedStatement,
+  rows: readonly (readonly unknown[])[],
+  emit: (
+    parts: readonly Fragment[],
+    params: unknown[],
+    row?: readonly unknown[],
+    rowGen?: unknown[]
+  ) => string,
+  batch: SendQuery[]
+): void {
+  if (!rows.length) return;
+  const encoder = mb && new TextEncoder();
+  // Indexed by source row index so chunk-boundary retries reuse exact generated IDs.
+  const rowGens: unknown[][] = [];
+  let rowIndex = 0;
+  let chunks = 0;
+  while (rowIndex < rows.length) {
+    if (sc && chunks)
+      unsupported(
+        "Self-reading authorization rule cannot split across chunks."
       );
+    const params: unknown[] = [];
+    let chunkSql = emit(p, params);
+    let chunkRows = 0;
+    let fullSql = "";
+    let tailParams: unknown[] = [];
+    while (rowIndex < rows.length) {
+      const savedLen = params.length;
+      const candidateSql =
+        chunkSql +
+        (chunkRows ? d : "") +
+        emit(
+          !chunkRows && f ? f : t,
+          params,
+          rows[rowIndex],
+          (rowGens[rowIndex] ??= [])
+        );
+      const afterRowLen = params.length;
+      const nextSql = candidateSql + emit(x, params);
+      if (
+        (!mp || params.length <= mp) &&
+        (!encoder || encoder.encode(nextSql).length <= mb!)
+      ) {
+        fullSql = nextSql;
+        tailParams = params.splice(afterRowLen);
+        chunkSql = candidateSql;
+        chunkRows++;
+        rowIndex++;
+      } else {
+        params.length = savedLen;
+        if (!chunkRows)
+          unsupported("Row exceeds statement bind or size limit.");
+        break;
+      }
     }
-    if ("b" in part) return text(part.b[chosen[part.c]!]!);
-    if ("t" in part) return chosen[part.t] === "t" ? yes : no;
-    if ("y" in part)
-      return chosen[part.o] === "present" ? text(part.y) : (part.n ?? yes);
-    const [before, after] = part.w ?? ["", ""];
-    return (binds[part.e]!(values, true) as unknown[])
-      .map((member) => before + place(member) + after)
-      .join(", ");
-  };
-  const text = (fragments: readonly Fragment[]): string =>
-    fragments.map(written).join("");
-  return { sql: text(statement), params };
+    params.push(...tailParams);
+    batch.push({ sql: fullSql, params });
+    chunks++;
+  }
 }
 
 /**
  * The refusal of the guard whose failure `error` is, or else `error` itself. A
  * driver wraps what its client raised, so its cause is read with it.
  */
-function attributed(error: unknown, guards: readonly PlanGuard[]): unknown {
+function attributed(
+  error: unknown,
+  guards: readonly PlanGuard[],
+  offsets?: readonly number[]
+): unknown {
   const { message, cause } = (error ?? {}) as Partial<Error> & {
     readonly cause?: Partial<Error>;
   };
   const named = ASSERTION_SENTINEL.exec(`${message} ${cause?.message}`);
   // By its text: an assertion of no number names no guard, where `Number("")` is 0.
   const guard = guards[named?.[1] as unknown as number];
-  if (!guard) return error;
+  if (
+    !guard ||
+    (offsets && offsets[guard.statement + 1]! <= offsets[guard.statement]!)
+  )
+    return error;
   const { kind, model, operation, relation: path, reason } = guard;
-  const facts = { model, operation, cause: error };
+  const facts = { step: guard.statement, model, operation, cause: error };
   if (kind === "notFound") return missing(facts);
   if (kind === "forbidden")
     return new ProgramError(
@@ -786,6 +1011,7 @@ function attributed(error: unknown, guards: readonly PlanGuard[]): unknown {
 }
 
 const missing = (facts: {
+  readonly step?: number;
   readonly model: string;
   readonly operation: string;
   readonly cause?: unknown;
@@ -799,28 +1025,51 @@ const missing = (facts: {
 function answer(
   plan: PlanAnswer,
   results: readonly SendResult[],
-  reader: Prepared["reader"],
+  offsets: readonly number[],
+  readers: Prepared["readers"],
   chosen: Chosen
 ): unknown {
+  const read = (node: PlanAnswer): unknown =>
+    answer(node, results, offsets, readers, chosen);
   if (plan.as === "void") return;
+  if (plan.as === "record")
+    return Object.fromEntries(
+      plan.entries.map(([key, child]) => [key, read(child)])
+    );
+  if (plan.as === "tuple") return plan.items.map(read);
+  if (plan.as === "cases") {
+    for (const [conds, child] of plan.arms)
+      if (matches(conds, chosen)) return read(child);
+    return;
+  }
   const { step = 0 } = plan;
-  const { rows, rowCount } = results[step]!;
+  const slice = results.slice(offsets[step]!, offsets[step + 1]!);
   if (plan.as === "count")
-    return { count: plan.count === "rows" ? rows.length : (rowCount ?? 0) };
+    return {
+      count: slice.reduce(
+        (total, { rows, rowCount }) =>
+          total + (plan.count === "rows" ? rows.length : (rowCount ?? 0)),
+        0
+      ),
+    };
+  const reader = readers.get(plan)!;
   try {
     if (plan.as === "many") {
-      const records = rows.map((row) => reader!(row, chosen));
+      const records = slice.flatMap(({ rows }) =>
+        rows.map((row) => reader(row, chosen))
+      );
       return cameBackwards(plan.reversed, chosen) ? records.reverse() : records;
     }
+    const { rows } = slice[0]!;
     if (rows.length > 0) {
-      const record = reader!(rows[0], chosen) as Record<string, unknown>;
+      const record = reader(rows[0], chosen) as Record<string, unknown>;
       return plan.as === "field" ? record[plan.field!] : record;
     }
   } catch (error) {
     throw unreadable(error, step);
   }
   const { required, empty } = plan;
-  if (required) throw missing(required);
+  if (required) throw missing({ ...required, step });
   // The caller owns its answer, so an empty record is a fresh one.
   return empty && {};
 }
@@ -832,6 +1081,8 @@ function unreadable(error: unknown, step: number): unknown {
     message: string,
     meta?: ProgramErrorMeta
   ) => new ProgramError(code, message, { step, ...(meta && { meta }) });
+  if (error instanceof ProgramError)
+    return new ProgramError(error.code, error.message, { ...error, step });
   // Each spreads as its facts: what an `Error` has of its own is not enumerable.
   if (error instanceof InvalidScalarResult)
     return refusal(

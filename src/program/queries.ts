@@ -18,6 +18,7 @@ import type {
   OrderTerm,
   PreparedPredicate,
   PreparedProjection,
+  PreparedProjectionField,
   PreparedTarget,
   Queries,
 } from "@query-engine/raptor3/shared/query";
@@ -51,6 +52,7 @@ import {
   Made,
   mapValues,
   Ref,
+  RowFieldToken,
   rewrite,
   Token,
   tokensIn,
@@ -104,6 +106,8 @@ export class ProgramQueries extends SqlQueries {
   readonly #undecided: Undecided;
   /** The fields of the rows being written that may hold a null. */
   nullable: ReadonlySet<string> = new Set();
+  /** When true, scalar projection entries emit bare physical columns (for CTE capture). */
+  #rawProjection = false;
   /** A shared body would carry one form out of the branch that decides it. */
   protected override readonly shBodies = false;
 
@@ -129,6 +133,36 @@ export class ProgramQueries extends SqlQueries {
       domain,
       call
     );
+  }
+  /** Selects raw physical columns without wire-projection casts (for PG CTE capture). */
+  rawSelect(
+    model: AnyModel,
+    args: Partial<Arguments>,
+    fields: readonly string[],
+    controls: Parameters<SqlQueries["select"]>[3]
+  ): ReturnType<SqlQueries["select"]> {
+    const projection = this.prepareProjection(
+      model,
+      { select: Object.fromEntries(fields.map((field) => [field, true])) },
+      true
+    );
+    this.#rawProjection = true;
+    try {
+      return this.select(model, args, undefined, { ...controls, projection });
+    } finally {
+      this.#rawProjection = false;
+    }
+  }
+  protected override lowerProjectionEntry(
+    projection: PreparedProjection,
+    field: PreparedProjectionField,
+    alias?: string,
+    visible?: boolean,
+    own?: boolean
+  ): Sql {
+    if (this.#rawProjection && field.kind === "scalar")
+      return this.column(projection.model, field.name, alias);
+    return super.lowerProjectionEntry(projection, field, alias, visible, own);
   }
   /** The order a read of `model` takes where its caller states none. */
   override defaultOrder(model: AnyModel): Arguments["orderBy"] {
@@ -569,8 +603,15 @@ export class ProgramQueries extends SqlQueries {
         ? [{ ...spec, castBigInt: true }]
         : travels(spec);
     const { input } = token;
-    const bind = (way: WireScalarSpec, pgArray?: true): number =>
-      this.#plan.bind(
+    const bind = (way: WireScalarSpec, pgArray?: true): number => {
+      if (token instanceof RowFieldToken)
+        return this.#plan.bind({
+          r: token.input,
+          f: token.field,
+          ...(way !== spec && { spec: planSpec(way) }),
+          ...(pgArray && { pgArray }),
+        });
+      return this.#plan.bind(
         way === spec && !pgArray
           ? input
           : {
@@ -579,6 +620,7 @@ export class ProgramQueries extends SqlQueries {
               ...(pgArray && { pgArray }),
             }
       );
+    };
     const writes = (sample: unknown, given: unknown) => (way: WireScalarSpec) =>
       this.#plan.same(given, encodeWireScalar(sample, way, dialect));
     const [first, second] = pair;

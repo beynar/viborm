@@ -17,11 +17,33 @@ export type {
   InputString,
   ProgramParams,
   ProgramValues,
+  RowFieldObject,
+  RowFieldSpec,
+  RowFieldString,
+  RowFieldsShape,
+  RowInput,
+  RowsInputObject,
   ScalarInputType,
   ServerObject,
   ServerShape,
   ServerSpec,
   ServerString,
 } from "./input";
-export type { ProgramStep, StepHandle } from "./step";
-export type { CompiledPlan, PlanFingerprint, PlanTables } from "./types";
+export type {
+  BranchAnswer,
+  BranchLeafAnswer,
+  ProgramEach,
+  ProgramMatch,
+  ProgramStep,
+  ProgramWhen,
+  StepHandle,
+} from "./step";
+export type {
+  CompiledPlan,
+  PlanConditionalStatement,
+  PlanFingerprint,
+  PlanGuardCond,
+  PlanLeafAnswer,
+  PlanRepeatedStatement,
+  PlanTables,
+} from "./types";
