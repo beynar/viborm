@@ -5,16 +5,30 @@ Versioning.
 
 ## Unreleased
 
+## 1.22.0 — 2026-12-29
+
+Minor release expanding VibORM Programs with composite answers, declarative branching (`when` / `match`), bulk row series (`rows` / `each`), singular `point` / `vector` and parameterized JSON path filter inputs (wire `v: 3`), multi-statement and guarded `runMany`, `_viborm_programs` migration isolation, and the zero-ORM-dependency `viborm/program/store` database program store (#286, #287).
+
 ### Added
 
-- **VibORM Programs v2 expressiveness (`viborm/program` & `viborm/program/run`).**
+- **VibORM Programs v2 expressiveness (`viborm/program` & `viborm/program/run`) (#286).**
   - **Composite answers:** Programs can return a plain record (`{ a, b }`) or tuple (`[a, b]`) of steps, bare operations, and branch results, compiled into a single transaction and decoded in order with exact `ProgramError.step` attribution.
   - **Declarative branching (`when` & `match`):** Compile conditional steps and branches over required booleans, optional/nullable inputs (with narrowed present placeholders), required enums, and `"order"` inputs, skipping inactive statements and scratch setup at runtime while preserving `checkPrograms()` drift detection across every branch arm.
   - **Bulk row series (`type: "rows"` & `each()`):** Compile variable-length `createMany` steps with per-row defaults, per-row generators, dynamic bind/byte chunking across PostgreSQL, SQLite, D1, and MySQL, and full `permissions()` / `softDelete()` integration (including single-statement PostgreSQL `COALESCE` / `LEFT JOIN` GEQO-safe guards and atomic multi-chunk rollback).
+- **Singular `point` / `vector` inputs & parameterized JSON path filters (wire `v: 3`) (#287).**
+  - Added singular `point` and `vector` program inputs (`input`, `server`, `rows.fields`), antimeridian `±180°` selection, `where.distance`, `select._distance`, `orderBy._distance` (exact, approximate, `_rank`, variable `sort`/`take`), SQLite NULL-preserving binary64 `%!.17g` `geoPoint` construction, strict vector dimension / `halfvec` / `float32` validation, and declaration-aware `.with()` snapshotting.
+  - Added parameterized JSON path filter inputs: `string_contains`, `string_starts_with`, `string_ends_with` (including `mode: "insensitive"`), `lt`/`lte`/`gt`/`gte`, `array_contains`, `array_starts_with`, and `array_ends_with`.
+- **Multi-statement & guarded `runMany` (#287).**
+  - Enabled multi-statement and guarded plans inside `runMany`, structural `{ g }` guard refs, conditional PostgreSQL vector tuning restoration, lowering-site rollback safety, private per-dispatch guard attribution isolating `COMMIT`-phase failures, and preamble `guards` (`{ check }` declarative checks and `{ sql, isFailure }`).
+- **Database program store (`viborm/program/store`) & `_viborm_programs` migration isolation (#287).**
+  - Added zero-ORM-dependency leaf entry `viborm/program/store` (`stored`, `programCache`, `PROGRAM_STORE_TABLE`) with Web Crypto HKDF-SHA-256 + AES-256-GCM AAD envelope encryption, database-isolated LRU + generation-fenced singleflight cache, cross-revision invalidation, `verifyActive` freshness checks (with single automatic reload on stale guard or pre-dispatch input change), and `onMiss` lazy compilation.
+  - Added client-bound `store(client, options?)` (with bound `store.define` and `store.send`) exported from `viborm/program`.
+  - Reserved `_viborm_programs` across Migration V1 dialects (tables, views, PostgreSQL catalog digest, introspection skip, and drop + auto-rebootstrap on full `reset`).
 
 ### Changed
 
-- **VibORM Programs (`viborm/program`) argument snapshotting.** `define()` now deep-clones operation arguments when each operation is added, refusing arbitrary class instances (outside declared unbound extension arguments), symbol or non-enumerable keys, and circular references (including circular `Sql` fragments).
+- **VibORM Programs (`viborm/program`) argument snapshotting (#286).** `define()` now deep-clones operation arguments when each operation is added, refusing arbitrary class instances (outside declared unbound extension arguments), symbol or non-enumerable keys, and circular references (including circular `Sql` fragments).
+- **Program runner bundle budgets (#287).** Raised `viborm/program/run` gzip ceilings (`15 kB` -> `16 kB`, all-sends `16 kB` -> `18.5 kB`) and added `viborm/program/store` (`28.5 kB`) while keeping `viborm/pg` (`172.93 kB`) and `every public entry` (`484.07 kB`) unchanged.
 
 ## 1.21.0 — 2026-12-28
 
