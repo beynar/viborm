@@ -20,12 +20,28 @@ import { isUint8Array } from "@validation/value-guards";
 import { mapOwn } from "./run";
 import type { ProgramTarget, Send, SendQuery, SendResult } from "./types";
 
+/** Store location defaults carried on `store(client).send`. */
+export interface SendStoreDefaults {
+  readonly table: string;
+  readonly schema?: string;
+  readonly scope: string;
+  readonly database?: string;
+  /** Probes catalog metadata when a client driver redacts missing-table errors. */
+  readonly probeMissingTable?: (
+    error: unknown,
+    table: string,
+    schema?: string
+  ) => Promise<boolean>;
+}
+
 /** Target metadata attached to each built-in `*Send` helper (never exposed publicly). */
 export interface SendTargetInfo {
   readonly dialect: WireDialect;
   readonly target: ProgramTarget;
   /** Underlying client/pool/database handle used for default cache isolation. */
   readonly backing?: object;
+  /** Effective store table/schema/scope/database attached by `store(client)`. */
+  readonly store?: SendStoreDefaults;
 }
 
 const sendTargets = new WeakMap<Send, SendTargetInfo>();
@@ -47,9 +63,10 @@ export const taggedSend = (
   send: Send,
   dialect: WireDialect,
   target: ProgramTarget,
-  backing?: object
+  backing?: object,
+  store?: SendStoreDefaults
 ): Send => {
-  sendTargets.set(send, { dialect, target, backing });
+  sendTargets.set(send, { dialect, target, backing, store });
   return send;
 };
 

@@ -2115,6 +2115,88 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
           { schema: "main" }
         );
         expect(await qualRunner.exec("all")).toEqual([{ id: "q1" }]);
+
+        // 5) `stored(s.send, { cache })` inherits publisher's custom table, schema, scope, and database,
+        //    while explicit overrides are preserved and missing-table markers stay tied to exact (table, schema).
+        const inheritCache = programCache();
+        const customStore = store(qualDb, {
+          table: "custom_prog_store",
+          schema: "main",
+          scope: "custom-scope",
+          database: "qual-db-id",
+          cache: inheritCache,
+        });
+        await customStore.save("all", qualProg);
+        const inheritedRunner = stored<{ all: typeof qualProg }>(
+          customStore.send,
+          { cache: inheritCache }
+        );
+        expect(await inheritedRunner.exec("all")).toEqual([{ id: "q1" }]);
+        // Explicit override on s.send points elsewhere and probes the overridden (table, schema) accurately
+        const overrideRunner = stored<{ all: typeof qualProg }>(
+          customStore.send,
+          { table: "other_prog_store", cache: inheritCache }
+        );
+        expect(await overrideRunner.list()).toEqual([]);
+        // And after bootstrapping the overridden table, saving & running works independently
+        await overrideRunner.save("all", qualProg);
+        expect(await overrideRunner.exec("all")).toEqual([{ id: "q1" }]);
+
+        // 6) SQLite `schema: "main"` and omitted schema share eviction space (so warming unqualified
+        //    before publishing via `schema: "main"` invalidates the cache), while keeping cache reads
+        //    separate if a shadowing TEMP table exists, and leaving attached schema `aux` isolated!
+        const aliasCache = programCache();
+        const qualProgEmpty = define(qualDb, ({ db }) =>
+          db.item.findMany({ where: { qty: 999 }, select: { id: true } })
+        );
+        const unqualRunner = stored<{ all: typeof qualProg }>(
+          sqliteSend(qualRaw),
+          { cache: aliasCache }
+        );
+        // Warm unqualified runner BEFORE publishing through `schema: "main"`
+        expect(await unqualRunner.exec("all")).toEqual([{ id: "q1" }]);
+        expect(aliasCache.size).toBe(1);
+        await store(qualDb, { schema: "main", cache: aliasCache }).save(
+          "all",
+          qualProgEmpty
+        );
+        expect(aliasCache.size).toBe(0);
+        expect(await unqualRunner.exec("all")).toEqual([]);
+
+        // Attached schema `aux` has its own storeSpace and does NOT evict `main` / unqualified
+        qualRaw.exec("ATTACH DATABASE ':memory:' AS aux");
+        const auxStore = store(qualDb, { schema: "aux", cache: aliasCache });
+        await auxStore.save("all", qualProg);
+        const auxRunner = stored<{ all: typeof qualProg }>(
+          sqliteSend(qualRaw),
+          { schema: "aux", cache: aliasCache }
+        );
+        expect(await auxRunner.exec("all")).toEqual([{ id: "q1" }]);
+        // Both unqualified (`main`) and `aux` are cached; publishing to `aux` leaves `main` cached
+        expect(aliasCache.size).toBe(2);
+        await auxStore.save("all", qualProgEmpty);
+        expect(aliasCache.size).toBe(1);
+
+        // Shadowing TEMP table: unqualified and `schema: "main"` NEVER merge cache read hits!
+        const tempCache = programCache();
+        await store(qualDb, { schema: "main", cache: tempCache }).save(
+          "all",
+          qualProg
+        );
+        qualRaw.exec(
+          `CREATE TEMP TABLE "_viborm_programs" AS SELECT * FROM "main"."_viborm_programs" WHERE 0`
+        );
+        const mainOnlyRunner = stored<{ all: typeof qualProg }>(
+          sqliteSend(qualRaw),
+          { schema: "main", cache: tempCache }
+        );
+        const tempShadowRunner = stored<{ all: typeof qualProg }>(
+          sqliteSend(qualRaw),
+          { cache: tempCache }
+        );
+        // Warm `main` first; unqualified hits the empty TEMP table, NOT `main`'s cache entry!
+        expect(await mainOnlyRunner.exec("all")).toEqual([{ id: "q1" }]);
+        expect(await tempShadowRunner.resolve("all")).toBeUndefined();
       } finally {
         qualRaw.close();
       }

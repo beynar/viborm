@@ -13,10 +13,11 @@ import { type BoundDefine, define } from "./define";
 import { driverSend } from "./driver-send";
 import { taggedSend } from "./send";
 import {
-  markMissingStoreTable,
+  MAX_SCOPE_BYTES,
   PROGRAM_STORE_TABLE,
   quoteIdent,
   validateIdentifier,
+  validateStoreKey,
 } from "./store-sql";
 import { type StoredOptions, type StoreManagement, stored } from "./stored";
 import type { ProgramTarget, Send, SendQuery } from "./types";
@@ -146,38 +147,56 @@ export function store<
       : dialect !== "sqlite"
         ? driver.adapter.namespace
         : undefined;
+  const scope = validateStoreKey(
+    options.scope ?? "",
+    "options.scope",
+    MAX_SCOPE_BYTES,
+    true
+  );
+  const database =
+    options.database !== undefined
+      ? validateStoreKey(
+          options.database,
+          "options.database",
+          MAX_SCOPE_BYTES,
+          false
+        )
+      : undefined;
   const baseSend = driverSend(driver, {
     model: PROGRAM_STORE_TABLE,
     verb: "executeRaw",
   });
+  const probeMissingTable = async (
+    error: unknown,
+    probeTable: string,
+    probeSchema?: string
+  ): Promise<boolean> => {
+    if (
+      !(
+        error instanceof QueryError &&
+        error.code === VibORMErrorCode.QUERY_SCHEMA_MISMATCH
+      )
+    )
+      return false;
+    try {
+      const [probe] = await baseSend([
+        tableExistsQuery(dialect, probeTable, probeSchema),
+      ]);
+      return probe!.rows.length === 0;
+    } catch {
+      return false;
+    }
+  };
   const send: Send = taggedSend(
-    async (batch) => {
-      try {
-        return await baseSend(batch);
-      } catch (error) {
-        if (
-          error instanceof QueryError &&
-          error.code === VibORMErrorCode.QUERY_SCHEMA_MISMATCH
-        ) {
-          try {
-            const [probe] = await baseSend([
-              tableExistsQuery(dialect, table, schema),
-            ]);
-            if (probe!.rows.length === 0) markMissingStoreTable(error);
-          } catch {
-            // Preserve the original QueryError if the probe itself fails.
-          }
-        }
-        throw error;
-      }
-    },
+    (batch) => baseSend(batch),
     dialect,
     target,
-    backingIdentityFor(driver)
+    backingIdentityFor(driver),
+    { table, schema, scope, database, probeMissingTable }
   );
   const runner = stored<Record<string, never>, TMeta>(send, {
-    scope: options.scope,
-    database: options.database,
+    scope,
+    database,
     secret: options.secret,
     revision: options.revision,
     cache: options.cache ?? false,

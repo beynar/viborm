@@ -148,12 +148,6 @@ const escapeRegex = (text: string): string =>
   text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const SQLITE_ERROR_PREFIX = /^(?:D1_ERROR|SQLite?Error):\s*/i;
 const SQLITE_ERROR_SUFFIX = /:\s*SQLITE_[A-Z_]+(?:\s*\([^)]*\))?\s*$/i;
-const verifiedMissingStoreErrors = new WeakSet<object>();
-
-/** Marks an error whose store table was verified absent via catalog lookup. */
-export const markMissingStoreTable = (error: object): void => {
-  verifiedMissingStoreErrors.add(error);
-};
 
 /**
  * Strictly checks whether `error` (or its cause chain) is a missing-table error
@@ -166,12 +160,6 @@ export function isMissingStoreTable(
   tableName: string,
   schema?: string
 ): boolean {
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    verifiedMissingStoreErrors.has(error)
-  )
-    return true;
   const escTable = escapeRegex(tableName);
   const visited = new Set<object>();
   let current: unknown = error;

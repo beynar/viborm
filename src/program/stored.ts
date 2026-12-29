@@ -489,16 +489,17 @@ export function stored<
     );
 
   const expectedTarget: ProgramTarget | undefined = senderInfo?.target;
+  const boundStore = senderInfo?.store;
   const table = validateIdentifier(
-    options.table ?? PROGRAM_STORE_TABLE,
+    options.table ?? boundStore?.table ?? PROGRAM_STORE_TABLE,
     "options.table"
   );
   const schema =
     options.schema !== undefined
       ? validateIdentifier(options.schema, "options.schema")
-      : undefined;
+      : boundStore?.schema;
   const scope = validateStoreKey(
-    options.scope ?? "",
+    options.scope ?? boundStore?.scope ?? "",
     "options.scope",
     MAX_SCOPE_BYTES,
     true
@@ -511,7 +512,7 @@ export function stored<
           MAX_SCOPE_BYTES,
           false
         )
-      : undefined;
+      : boundStore?.database;
   const defaultRevision =
     options.revision !== undefined
       ? validateStoreKey(
@@ -537,11 +538,21 @@ export function stored<
   const loaderId = loaderIdFor(options.onMiss);
   const qtable = qualifyTable(dialect, table, schema);
   const ddl = ddlQueries(dialect, table, schema);
+  // SQLite resolves an unqualified table to `main` (unless shadowed by `temp`) and compares
+  // schema/table names case-insensitively: normalize for eviction space while keeping exact
+  // `table`/`schema` in `view` so read hits never merge across a shadowing `temp` table.
+  const spaceTable = dialect === "sqlite" ? table.toLowerCase() : table;
+  const spaceSchema =
+    dialect === "sqlite"
+      ? schema === undefined || schema.toLowerCase() === "main"
+        ? ""
+        : schema.toLowerCase()
+      : (schema ?? "");
   const storeSpace = JSON.stringify([
     isolation,
     dialect,
-    table,
-    schema ?? "",
+    spaceTable,
+    spaceSchema,
     scope,
   ]);
 
@@ -552,6 +563,8 @@ export function stored<
     const keyId = mat ? mat.keyId : "plain";
     cachedView = JSON.stringify([
       expectedTarget ?? dialect,
+      table,
+      schema ?? "",
       defaultRevision ?? "",
       keyId,
     ]);
@@ -579,6 +592,13 @@ export function stored<
     await bootstrapPromise;
   };
 
+  const isMissingTable = async (error: unknown): Promise<boolean> => {
+    if (isMissingStoreTable(error, dialect, table, schema)) return true;
+    return (
+      (await boundStore?.probeMissingTable?.(error, table, schema)) ?? false
+    );
+  };
+
   const executeWrite = async (
     queries: readonly SendQuery[]
   ): Promise<readonly SendResult[]> => {
@@ -597,7 +617,7 @@ export function stored<
     try {
       return await send(queries);
     } catch (error) {
-      if (isMissingStoreTable(error, dialect, table, schema)) {
+      if (await isMissingTable(error)) {
         bootstrapped = false;
         return runWithBootstrap();
       }
@@ -612,7 +632,7 @@ export function stored<
     try {
       return await action();
     } catch (error) {
-      if (isMissingStoreTable(error, dialect, table, schema)) {
+      if (await isMissingTable(error)) {
         bootstrapped = false;
         return fallback();
       }
