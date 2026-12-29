@@ -31,22 +31,66 @@ const user = s
   .map("users");
 
 describe("Migration V1 `_viborm_programs` isolation on SQLite", () => {
-  test("refuses desired model mapped to `_viborm_programs` and refuses listing it in managed tables", async () => {
+  test("refuses desired model, SQLite case-alias, and views colliding with `_viborm_programs`", async () => {
     expect(() => normalizeManagedTables([PROGRAM_STORE_TABLE])).toThrow(
       RX_RESERVED
     );
+    expect(() =>
+      normalizeManagedTables(["_VIBORM_PROGRAMS"], "sqlite")
+    ).toThrow(RX_RESERVED);
+    expect(() => normalizeManagedTables(["_VIBORM_PROGRAMS"], "mysql")).toThrow(
+      RX_RESERVED
+    );
+    // PostgreSQL quoted identifiers are case-sensitive
+    expect(normalizeManagedTables(["_VIBORM_PROGRAMS"], "postgresql")).toEqual([
+      "_VIBORM_PROGRAMS",
+    ]);
 
-    const colliding = s.model({ id: s.string().id() }).map(PROGRAM_STORE_TABLE);
-    const raw = new Database(":memory:");
+    for (const badName of [PROGRAM_STORE_TABLE, "_VIBORM_PROGRAMS"]) {
+      const colliding = s.model({ id: s.string().id() }).map(badName);
+      const raw = new Database(":memory:");
+      try {
+        const db = createClient({
+          schema: { colliding },
+          driver: new SQLite3Driver({ client: raw }),
+        });
+        const mig = createMigrationClient(db);
+        await expect(mig.push({ dryRun: true })).rejects.toThrow(RX_RESERVED);
+      } finally {
+        raw.close();
+      }
+    }
+
+    // Reserved view names (both lowercase and SQLite uppercase alias) are refused too!
+    for (const badViewName of [PROGRAM_STORE_TABLE, "_VIBORM_PROGRAMS"]) {
+      const raw = new Database(":memory:");
+      try {
+        const badView = s
+          .view(() => user, { select: { id: true } })
+          .map(badViewName);
+        const db = createClient({
+          schema: { user, badView },
+          driver: new SQLite3Driver({ client: raw }),
+        });
+        const mig = createMigrationClient(db);
+        await expect(mig.push({ dryRun: true })).rejects.toThrow(RX_RESERVED);
+      } finally {
+        raw.close();
+      }
+    }
+
+    // Managed tables list with uppercase alias on SQLite migration client is refused!
+    const rawAlias = new Database(":memory:");
     try {
       const db = createClient({
-        schema: { colliding },
-        driver: new SQLite3Driver({ client: raw }),
+        schema: { user },
+        driver: new SQLite3Driver({ client: rawAlias }),
       });
-      const mig = createMigrationClient(db);
-      await expect(mig.push({ dryRun: true })).rejects.toThrow(RX_RESERVED);
+      expect(() =>
+        createMigrationClient(db, { tables: ["_VIBORM_PROGRAMS"] })
+      ).toThrow(RX_RESERVED);
     } finally {
-      raw.close();
+      rawAlias.close();
     }
   });
 

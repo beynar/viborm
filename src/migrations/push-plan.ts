@@ -424,7 +424,8 @@ function managedPlanningDriver(
   Object.defineProperty(managed, "introspect", {
     value: async (
       executeRaw: <T>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>
-    ) => withoutControlTables(await driver.introspect(executeRaw)),
+    ) =>
+      withoutControlTables(await driver.introspect(executeRaw), driver.dialect),
   });
   Object.freeze(managed);
   return managed;

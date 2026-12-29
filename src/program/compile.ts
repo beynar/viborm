@@ -43,6 +43,7 @@ import {
 import type {
   CompiledPlan,
   PlanAnswer,
+  PlanBind,
   PlanBody,
   PlanConst,
   PlanGuardCond,
@@ -51,7 +52,7 @@ import type {
   ProgramTarget,
   Slot,
 } from "./types";
-import { readRow, type Step, writeStep } from "./write";
+import { readRow, type Step, type StepResult, writeStep } from "./write";
 
 const DIALECTS: ReadonlySet<string> = new Set<WireDialect>([
   "postgresql",
@@ -473,8 +474,7 @@ export function compileProgram<TInput, TResult, TBound>(
             { index, asked },
             `cannot pass on '${field}': a rule gates reading it`
           );
-      const guardsBefore = script.guards.length;
-      const answered = script.under(stepConds, () =>
+      const stepOut = script.under(stepConds, () =>
         compileStep(script, {
           ...extended,
           index,
@@ -490,7 +490,9 @@ export function compileProgram<TInput, TResult, TBound>(
         })
       );
       plan.requirePlaced(tokensIn(said));
-      if (answered) {
+      if (stepOut) {
+        const { answer: answered } = stepOut;
+        if (stepOut.deferredRefusal) deferredRefusal = true;
         if ("shape" in answered) {
           const refused = refusedGatePath(answered.shape);
           if (refused !== undefined) {
@@ -501,11 +503,6 @@ export function compileProgram<TInput, TResult, TBound>(
               );
             deferredRefusal = true;
           }
-          if (
-            answered.required !== undefined &&
-            script.guards.length === guardsBefore
-          )
-            deferredRefusal = true;
         }
         answers.set(index, answered);
       }
@@ -575,16 +572,24 @@ export function compileProgram<TInput, TResult, TBound>(
       };
     return defaulted(slot, declared?.default, dialect);
   });
-  const hasPointOrVector = (slot: Slot): boolean =>
+  const hasV3Slot = (slot: Slot): boolean =>
     slot.type === "point" ||
     slot.type === "vector" ||
-    (slot.fields?.some(hasPointOrVector) ?? false);
+    (slot.type === "number" && slot.nonNegative === true) ||
+    (slot.fields?.some(hasV3Slot) ?? false);
+  const hasV3Bind = (bind: PlanBind): boolean =>
+    typeof bind === "object" &&
+    "spec" in bind &&
+    (bind.spec?.jsonArrayWrap === true ||
+      bind.spec?.type === "point" ||
+      bind.spec?.type === "vector");
   const usesV3 =
     hasWrites ||
     deferredRefusal ||
     script.guards.length > 0 ||
     restore.length > 0 ||
-    slots.some(hasPointOrVector) ||
+    slots.some(hasV3Slot) ||
+    plan.binds.some(hasV3Bind) ||
     plan.choices.some((choice) => choice[0] === "m");
   const usesV2 =
     answer.as === "record" ||
@@ -672,7 +677,7 @@ function compileStep(
       readonly hasWrites: boolean;
       readonly lastStep: boolean;
     }
-): PlanLeafAnswer | undefined {
+): StepResult | undefined {
   const { schema } = script.reader;
   const {
     index,
@@ -718,5 +723,8 @@ function compileStep(
     );
   const { query } = reader.read(model, verb, args);
   const at = script.addRead(query, !lastStep);
-  return answerOf(asked, verb, args, query.shape, reader, at);
+  return {
+    answer: answerOf(asked, verb, args, query.shape, reader, at),
+    ...(operation !== verb && { deferredRefusal: true }),
+  };
 }

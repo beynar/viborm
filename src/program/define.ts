@@ -215,6 +215,23 @@ type OnlySections<TParams extends ProgramParams> = [TParams] extends [never]
     ? TParams & ProgramParams
     : ProgramParams;
 
+/** Client-bound `define` shortcut exposed by `store(client)`. */
+export interface BoundDefine<TDb extends { readonly $driver: AnyDriver }> {
+  <TAnswer extends ProgramAnswer>(
+    build: (context: ProgramContext<TDb>) => TAnswer & ValidAnswer<TAnswer>
+  ): Program<Nothing, AnswerOf<TAnswer>, ServerValues<TDb, Nothing>>;
+  <const TParams extends ProgramParams, TAnswer extends ProgramAnswer>(
+    params: OnlySections<TParams>,
+    build: (
+      context: ProgramContext<
+        TDb,
+        ProgramPlaces<SectionOf<TParams, "input">>,
+        ProgramPlaces<SectionOf<TParams, "server">>
+      >
+    ) => TAnswer & ValidAnswer<TAnswer>
+  ): ProgramOf<TDb, TParams, TAnswer>;
+}
+
 /**
  * Compiles what `build` describes over `params`, where it takes any: the
  * operation it returns, or the ones it hands to `step`, which run in order, all

@@ -61,6 +61,7 @@ interface CacheInternal {
   readonly partitionGens: Map<string, number>;
   readonly inFlight: Map<string, Promise<CachedPlanEntry | undefined>>;
   totalBytes: number;
+  floorGen: number;
   nextGen: number;
 }
 
@@ -109,6 +110,7 @@ export function programCache(options: ProgramCacheOptions = {}): ProgramCache {
     partitionGens: new Map(),
     inFlight: new Map(),
     totalBytes: 0,
+    floorGen: 0,
     nextGen: 1,
   };
   const handle: ProgramCache = {
@@ -127,8 +129,8 @@ export function programCache(options: ProgramCacheOptions = {}): ProgramCache {
     clear() {
       state.entries.clear();
       state.totalBytes = 0;
-      for (const partition of state.partitionGens.keys())
-        state.partitionGens.set(partition, state.nextGen++);
+      state.floorGen = state.nextGen++;
+      state.partitionGens.clear();
     },
   };
   internals.set(handle, state);
@@ -160,12 +162,7 @@ export function cachePartitionGen(
   partition: string
 ): number {
   const state = stateOf(cache);
-  let gen = state.partitionGens.get(partition);
-  if (gen === undefined) {
-    gen = 0;
-    state.partitionGens.set(partition, gen);
-  }
-  return gen;
+  return state.partitionGens.get(partition) ?? state.floorGen;
 }
 
 export function cacheGet<TMeta = unknown>(
@@ -219,7 +216,13 @@ export function cacheEvict(
 ): number {
   const state = stateOf(cache);
   const nextGen = state.nextGen++;
+  state.partitionGens.delete(partition);
   state.partitionGens.set(partition, nextGen);
+  while (state.partitionGens.size > state.maxEntries) {
+    const [oldPartition, oldGen] = state.partitionGens.entries().next().value!;
+    state.partitionGens.delete(oldPartition);
+    state.floorGen = Math.max(state.floorGen, oldGen);
+  }
   if (hashes !== undefined) {
     for (const hash of hashes) {
       const key = entryKey(partition, hash);

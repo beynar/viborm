@@ -13,6 +13,7 @@ import { D1Driver } from "@drivers/d1";
 import { MySQL2Driver } from "@drivers/mysql2";
 import { PgDriver } from "@drivers/pg";
 import { SQLite3Driver } from "@drivers/sqlite3";
+import { check, extension, rule } from "@extensions";
 import { s } from "@schema";
 import { permissions } from "@src/permissions";
 import { define } from "@src/program";
@@ -816,8 +817,26 @@ describe("conditional PG vector restore, rollback safety, and sender compatibili
     // d1Send admits target:"d1"
     expect(await run(fakeD1, d1Plan)).toBe(0);
 
-    // sqliteSend admits target:"d1"
+    // sqliteSend admits target:"d1" including parameterized & repeated-param queries (renders positional `?`!)
     expect(await run(sqliteSender, d1Plan)).toBe(0);
+    await sqliteDb.account.create({
+      data: { id: "d1-a", name: "d1-a", balance: 42 },
+    });
+    const d1Repeated = define(
+      d1Db,
+      { input: { q: "string" } },
+      ({ db, input }) =>
+        db.account.findMany({
+          where: { OR: [{ id: input.q }, { name: input.q }] },
+          select: { id: true, balance: true },
+        })
+    ).plan;
+    expect(await run(sqliteSender, d1Repeated, { q: "d1-a" })).toEqual([
+      { id: "d1-a", balance: 42 },
+    ]);
+    expect(await runMany(sqliteSender, [[d1Repeated, { q: "d1-a" }]])).toEqual([
+      [{ id: "d1-a", balance: 42 }],
+    ]);
 
     // Cross-dialect refusals
     for (const [sender, plan] of [
@@ -829,5 +848,105 @@ describe("conditional PG vector restore, rollback safety, and sender compatibili
       expect(isProgramError(err)).toBe(true);
       expect(err.code).toBe("UNSUPPORTED_OPERATION");
     }
+  });
+
+  test("single-row update/delete runs solo in runMany, but policy-checked update still sets deferredRefusal and blocks unsafe multi-write batches", async () => {
+    await sqliteDb.account.create({
+      data: { id: "u-solo", name: "Solo", balance: 100 },
+    });
+
+    // Plain single-row update & delete work solo in runMany
+    const plainUpdate = define(
+      sqliteDb,
+      { input: { id: "string", balance: "int" } },
+      ({ db, input }) =>
+        db.account.update({
+          where: { id: input.id },
+          data: { balance: input.balance },
+          select: { id: true, balance: true },
+        })
+    ).plan;
+    const plainDelete = define(
+      sqliteDb,
+      { input: { id: "string" } },
+      ({ db, input }) =>
+        db.account.delete({
+          where: { id: input.id },
+          select: { id: true },
+        })
+    ).plan;
+
+    expect(plainUpdate.writes).toBe(true);
+    expect(plainUpdate.deferredRefusal).toBe(true);
+    expect(
+      await runMany(sqliteSender, [
+        [plainUpdate, { id: "u-solo", balance: 250 }],
+      ])
+    ).toEqual([{ id: "u-solo", balance: 250 }]);
+
+    // Missing row on solo update throws NOT_FOUND cleanly without modifying anything
+    const missingSoloErr = await runMany(sqliteSender, [
+      [plainUpdate, { id: "nope", balance: 1 }],
+    ]).catch((e) => e);
+    expect(isProgramError(missingSoloErr)).toBe(true);
+    if (isProgramError(missingSoloErr))
+      expect(missingSoloErr.code).toBe("NOT_FOUND");
+
+    // Solo delete succeeds
+    expect(
+      await runMany(sqliteSender, [[plainDelete, { id: "u-solo" }]])
+    ).toEqual([{ id: "u-solo" }]);
+
+    // P0 regression: policy `check` adds a `forbidden` guard, NOT a `notFound` guard.
+    // The compiler must STILL mark `deferredRefusal: true` so batching [create, updateMissing]
+    // is refused BEFORE dispatch and the create NEVER persists!
+    const policyDb = sqliteDb.$extends(
+      extension(
+        "balance-policy",
+        rule({
+          account: {
+            update: {
+              check: check({ balance: { gte: 0 } }),
+            },
+          },
+        })
+      )
+    );
+    const createAcc = define(
+      policyDb,
+      { input: { id: "string", name: "string", balance: "int" } },
+      ({ db, input }) =>
+        db.account.create({
+          data: { id: input.id, name: input.name, balance: input.balance },
+          select: { id: true },
+        })
+    ).plan;
+    const checkedUpdate = define(
+      policyDb,
+      { input: { id: "string", balance: "int" } },
+      ({ db, input }) =>
+        db.account.update({
+          where: { id: input.id },
+          data: { balance: input.balance },
+          select: { id: true, balance: true },
+        })
+    ).plan;
+
+    // Must have policy guard (`forbidden`, NOT `notFound`) AND still carry deferredRefusal: true!
+    expect(checkedUpdate.guards?.map((g) => g.kind)).toEqual(["forbidden"]);
+    expect(checkedUpdate.deferredRefusal).toBe(true);
+
+    const batchErr = await runMany(sqliteSender, [
+      [createAcc, { id: "must-not-persist", name: "Ghost", balance: 50 }],
+      [checkedUpdate, { id: "nonexistent", balance: 10 }],
+    ]).catch((e) => e);
+    expect(isProgramError(batchErr)).toBe(true);
+    if (isProgramError(batchErr))
+      expect(batchErr.code).toBe("UNSUPPORTED_OPERATION");
+
+    // Verify the create NEVER persisted!
+    expect(
+      await sqliteDb.account.findUnique({ where: { id: "must-not-persist" } })
+    ).toBeNull();
   });
 });

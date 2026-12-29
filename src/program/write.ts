@@ -420,11 +420,14 @@ const EFFECTS = {
   delete: "delete",
 } as const;
 
+/** Lowering outcome of one step: its answer shape plus whether it relies on post-commit decoder refusal. */
+export interface StepResult {
+  readonly answer: PlanLeafAnswer;
+  readonly deferredRefusal?: true;
+}
+
 /** Writes `step` into `script`, and says what the call answers where it does. */
-export function writeStep(
-  script: Script,
-  step: Step
-): PlanLeafAnswer | undefined {
+export function writeStep(script: Script, step: Step): StepResult | undefined {
   const context = new StepContext(script, step);
   return step.asked.verb.endsWith("Many")
     ? writeMany(script, step, context)
@@ -462,7 +465,7 @@ function writeRowSeries(
   step: Step,
   context: StepContext,
   series: CompiledRowSeries
-): PlanLeafAnswer | undefined {
+): StepResult | undefined {
   const { asked, model, args, answers, reader } = step;
   const { operation } = asked;
   const { adapter } = reader;
@@ -565,15 +568,17 @@ function writeRowSeries(
   );
   if (!answers) return undefined;
   if (projection)
-    return { step: at, as: "many", shape: planShape(projection.shape) };
-  return { step: at, as: "count", count: "rowCount" };
+    return {
+      answer: { step: at, as: "many", shape: planShape(projection.shape) },
+    };
+  return { answer: { step: at, as: "count", count: "rowCount" } };
 }
 
 function writeMany(
   script: Script,
   step: Step,
   context: StepContext
-): PlanLeafAnswer | undefined {
+): StepResult | undefined {
   const { asked, model, args, said, answers, reader, series } = step;
   const { operation } = asked;
   if (series) return writeRowSeries(script, step, context, series);
@@ -606,18 +611,22 @@ function writeMany(
   }
   if (!answers) return undefined;
   if (projection)
-    return { step: at, as: "many", shape: planShape(projection.shape) };
+    return {
+      answer: { step: at, as: "many", shape: planShape(projection.shape) },
+    };
   const returned =
     operation !== "createMany" &&
     reader.adapter.capabilities.countsCascadedChanges;
-  return { step: at, as: "count", count: returned ? "rows" : "rowCount" };
+  return {
+    answer: { step: at, as: "count", count: returned ? "rows" : "rowCount" },
+  };
 }
 
 function writeOne(
   script: Script,
   step: Step,
   context: StepContext
-): PlanLeafAnswer | undefined {
+): StepResult | undefined {
   const { index, asked, model, args, said, answers, only, reader } = step;
   const { operation, verb } = asked;
   const { plan } = script;
@@ -841,13 +850,16 @@ function writeOne(
     left.set(one.field, script.reference(index, model, one));
   script.leave(index, left);
   if (!projection) return undefined;
+  const decoderRequired = (verb === "update" || verb === "delete") && !guarded;
   return {
-    step: position,
-    as: "first",
-    shape: planShape(projection.shape),
-    empty: null,
-    ...((verb === "update" || verb === "delete") &&
-      !guarded && { required: { model: asked.model, operation } }),
+    answer: {
+      step: position,
+      as: "first",
+      shape: planShape(projection.shape),
+      empty: null,
+      ...(decoderRequired && { required: { model: asked.model, operation } }),
+    },
+    ...(decoderRequired && { deferredRefusal: true }),
   };
 }
 
@@ -889,10 +901,7 @@ const isExactKey = (model: AnyModel, field: string, value: unknown): boolean =>
  * it is held where a step writes its table. A `findFirst` is named by its key,
  * so what is read of it after is of the same row.
  */
-export function readRow(
-  script: Script,
-  step: Step
-): PlanLeafAnswer | undefined {
+export function readRow(script: Script, step: Step): StepResult | undefined {
   const { index, asked, model, args, answers, reader } = step;
   const { adapter } = reader;
   const keys = keysOf(step);
@@ -1027,11 +1036,13 @@ export function readRow(
     script.leave(index, left);
     if (!projection) return undefined;
     return {
-      step: at,
-      as: "first",
-      shape: planShape(projection.shape),
-      empty: null,
-      required: { model: asked.model, operation: asked.operation },
+      answer: {
+        step: at,
+        as: "first",
+        shape: planShape(projection.shape),
+        empty: null,
+        required: { model: asked.model, operation: asked.operation },
+      },
     };
   }
 
@@ -1105,16 +1116,18 @@ export function readRow(
   script.leave(index, left);
   if (!projection) return undefined;
   return {
-    step: script.add(
-      reader.select(model, {}, undefined, {
-        selector: authorized,
-        projection,
-        forUpdate: lock,
-      }).sql
-    ),
-    as: "first",
-    shape: planShape(projection.shape),
-    empty: null,
-    required: { model: asked.model, operation: asked.operation },
+    answer: {
+      step: script.add(
+        reader.select(model, {}, undefined, {
+          selector: authorized,
+          projection,
+          forUpdate: lock,
+        }).sql
+      ),
+      as: "first",
+      shape: planShape(projection.shape),
+      empty: null,
+      required: { model: asked.model, operation: asked.operation },
+    },
   };
 }

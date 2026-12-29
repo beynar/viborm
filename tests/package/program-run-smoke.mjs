@@ -626,7 +626,13 @@ const v3Plan = crossed({
     ],
   ],
   guards: [
-    { statement: 0, model: "spot", operation: "update", kind: "notFound" },
+    {
+      statement: 0,
+      model: "spot",
+      operation: "update",
+      kind: "notFound",
+      message: "spot not found",
+    },
   ],
   answer: { as: "many", shape: { fields: { id: "int" } } },
 });

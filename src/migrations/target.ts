@@ -35,7 +35,8 @@ const targetMismatch = (message: string) =>
 
 /** Exact physical membership, authenticated as part of the estate target. */
 export function normalizeManagedTables(
-  value: unknown
+  value: unknown,
+  dialect?: string
 ): readonly string[] | undefined {
   if (value === undefined) return;
   const entries = snapshotExactArray(value, "managed tables", (message) => {
@@ -47,7 +48,7 @@ export function normalizeManagedTables(
       throw invalidState(
         "Managed tables must contain non-empty physical names"
       );
-    if (isProgramStoreTable(name))
+    if (isProgramStoreTable(name, dialect))
       throw invalidState(
         `Table "${PROGRAM_STORE_TABLE}" is reserved for VibORM's program store`
       );
@@ -59,13 +60,18 @@ export function normalizeManagedTables(
 }
 
 /** Verifies the reserved program-store table carries no cross-boundary FKs or managed enums. */
-export function assertProgramStoreIsolation(snapshot: SchemaSnapshot): void {
-  const storeTable = snapshot.tables.find((t) => isProgramStoreTable(t.name));
+export function assertProgramStoreIsolation(
+  snapshot: SchemaSnapshot,
+  dialect?: string
+): void {
+  const storeTable = snapshot.tables.find((t) =>
+    isProgramStoreTable(t.name, dialect)
+  );
   for (const table of snapshot.tables)
     for (const fk of table.foreignKeys)
       if (
-        isProgramStoreTable(table.name) !==
-        isProgramStoreTable(fk.referencedTable)
+        isProgramStoreTable(table.name, dialect) !==
+        isProgramStoreTable(fk.referencedTable, dialect)
       )
         throw invalidState(
           `FK "${table.name}.${fk.name}" crosses the reserved "${PROGRAM_STORE_TABLE}" table boundary`
@@ -92,7 +98,12 @@ export function selectManagedSnapshot(
 ): SchemaSnapshot {
   if (
     desired &&
-    snapshot.tables.some((table) => isProgramStoreTable(table.name))
+    (snapshot.tables.some((table) =>
+      isProgramStoreTable(table.name, target.dialect)
+    ) ||
+      snapshot.views?.some((view) =>
+        isProgramStoreTable(view.name, target.dialect)
+      ))
   )
     throw invalidState(
       `Table "${PROGRAM_STORE_TABLE}" is reserved for VibORM's program store`

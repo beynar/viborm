@@ -9,7 +9,7 @@ import {
   UnsupportedOperationError,
   VibORMErrorCode,
 } from "@errors";
-import { define } from "./define";
+import { type BoundDefine, define } from "./define";
 import { driverSend } from "./driver-send";
 import { taggedSend } from "./send";
 import {
@@ -98,7 +98,7 @@ export interface ProgramStore<
   TMeta = unknown,
 > extends StoreManagement<TMeta> {
   /** Bound `define` shortcut tied to this client. */
-  readonly define: typeof define;
+  readonly define: BoundDefine<TDb>;
   /** Client this store publishes from. */
   readonly client: TDb;
 }
@@ -161,9 +161,15 @@ export function store<
     dialect,
   });
 
+  const boundDefine = ((...args: [unknown] | [unknown, unknown]) =>
+    (define as (...callArgs: unknown[]) => unknown)(
+      client,
+      ...args
+    )) as BoundDefine<TDb>;
+
   return {
     client,
-    define,
+    define: boundDefine,
     ensureTable: runner.ensureTable,
     save: runner.save,
     saveMany: runner.saveMany,

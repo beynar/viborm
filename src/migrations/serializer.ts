@@ -1091,7 +1091,14 @@ export function serializeResolvedModels(
       storage: kept,
     };
   }
-  if (finalized.some((table) => isProgramStoreTable(table.name)))
+  if (
+    finalized.some((table) =>
+      isProgramStoreTable(table.name, migrationDriver.dialect)
+    ) ||
+    views.some((view) =>
+      isProgramStoreTable(view.name, migrationDriver.dialect)
+    )
+  )
     throw new MigrationError(
       `Table "${PROGRAM_STORE_TABLE}" is reserved for VibORM's program store`,
       VibORMErrorCode.MIGRATION_INVALID_STATE

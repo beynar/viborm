@@ -29,7 +29,11 @@ import {
   type Send,
   sqliteSend,
 } from "@src/program/run-entry";
-import { cachePartitionGen, cacheSet } from "@src/program/store-cache";
+import {
+  cacheEvict,
+  cachePartitionGen,
+  cacheSet,
+} from "@src/program/store-cache";
 import {
   canonicalJson,
   copySecretBytes,
@@ -64,6 +68,7 @@ import {
   verifyActiveGuards,
 } from "@src/program/store-sql";
 import { validatePlanBody } from "@src/program/store-validate";
+import { softDelete } from "@src/soft-delete";
 import { syncLiveSchema } from "@tests/fixtures/sync-schema";
 import Database from "better-sqlite3";
 import { beforeAll, beforeEach, describe, expect, test } from "vitest";
@@ -643,11 +648,13 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
     const cached = await runner.resolve("k1");
     expect(cached!.contentHash).toBe((await req3)!.contentHash);
 
-    // onMiss persists via INSERT ... DO NOTHING: never overwrites an existing authoritative row
+    // onMiss persists via INSERT ... DO NOTHING: never overwrites an existing authoritative row,
+    // AND the losing onMiss compilation executes and caches the WINNING DB row (p2), NOT p1!
     let onMissCalls = 0;
-    const runnerOnMiss = stored(sqliteSender, {
+    const raceCache = programCache();
+    const runnerOnMiss = stored<{ m1: typeof p1 }>(sqliteSender, {
       scope: "miss-scope",
-      cache: false,
+      cache: raceCache,
       onMiss: async (hashes) => {
         onMissCalls++;
         // Simulate a deployment landing while onMiss was compiling!
@@ -657,11 +664,33 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
         return { [hashes[0]!]: { plan: p1, revision: "lazy" } };
       },
     });
-    await runnerOnMiss.resolve("m1");
+    const resolvedOnRace = await runnerOnMiss.resolve("m1");
     expect(onMissCalls).toBe(1);
+    expect(resolvedOnRace!.revision).toBe("authoritative");
+    // Subsequent cached resolve & exec ALSO use the winning p2 (never stale p1)!
+    const cachedAfterRace = await runnerOnMiss.resolve("m1");
+    expect(cachedAfterRace!.revision).toBe("authoritative");
+    expect(await runnerOnMiss.exec("m1")).toEqual({ qty: 1 });
     const [storedRow] = await store(sqliteDb, { scope: "miss-scope" }).list();
     // Authoritative deployment won (ON CONFLICT DO NOTHING protected it!)
     expect(storedRow!.revision).toBe("authoritative");
+
+    // When a transport reports rowCount: undefined on onMiss insert, re-read still returns winning DB row!
+    const noRowCountSend: Send = async (batch) =>
+      (await sqliteSender(batch)).map((r) => ({ rows: r.rows }));
+    const noRcRunner = stored<{ nr: typeof p1 }>(noRowCountSend, {
+      scope: "miss-norc",
+      dialect: "sqlite",
+      cache: programCache(),
+      onMiss: async (hashes) => {
+        await store(sqliteDb, { scope: "miss-norc" }).save(hashes[0]!, p2, {
+          revision: "winner-norc",
+        });
+        return { [hashes[0]!]: { plan: p1, revision: "loser-norc" } };
+      },
+    });
+    const nrResolved = await noRcRunner.resolve("nr");
+    expect(nrResolved!.revision).toBe("winner-norc");
   });
 
   test("revoked plan throws PLAN_NOT_FOUND on verifyActive retry without calling onMiss, forged ProgramError never retries, and raw sql retryOnStale is rejected", async () => {
@@ -1035,6 +1064,11 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
         ["p", 0],
         ["a", 0, 1],
         ["t", 0, 1],
+        ["c", 0, { exists: true }],
+        ["c", 0, { equals: "x" }],
+        ["c", 0, { in: ["x"] }],
+        ["c", 0, { has: "x" }],
+        ["c", 0, { hasSome: ["x"] }],
       ],
       statements: [
         [
@@ -1059,7 +1093,22 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
         },
       ],
       guards: [
-        { statement: 0, model: "m", operation: "update", kind: "notFound" },
+        {
+          statement: 0,
+          model: "m",
+          operation: "update",
+          kind: "notFound",
+          message: "not found",
+        },
+        {
+          statement: 0,
+          model: "m",
+          operation: "delete",
+          kind: "foreignKey",
+          message: "fk blocked",
+          relation: "children",
+          reason: "restricted",
+        },
       ],
       restore: [{ w: [[0, "present"]], s: ["SELECT 1"] }],
       writes: true,
@@ -1128,6 +1177,62 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
       { ...richPlan, inputs: [123] },
       { ...richPlan, choices: [["a", 99]] },
       { ...richPlan, choices: [["p", 99]] },
+      { ...richPlan, choices: [["p", 0, 1]] },
+      { ...richPlan, choices: [["v", 0]] },
+      { ...richPlan, choices: [["c", 0]] },
+      { ...richPlan, choices: [["c", 0, "not-obj"]] },
+      { ...richPlan, choices: [["c", 0, {}]] },
+      { ...richPlan, choices: [["c", 0, { exists: "yes" }]] },
+      { ...richPlan, choices: [["c", 0, { in: "bad" }]] },
+      { ...richPlan, choices: [["c", 0, { hasSome: "bad" }]] },
+      { ...richPlan, choices: [["c", 0, { unknown: 1 }]] },
+      { ...richPlan, statements: [[{ g: 999 }]] },
+      {
+        ...richPlan,
+        statements: [["SELECT 1"], [{ g: 0 }]],
+        guards: [
+          {
+            statement: 0,
+            model: "m",
+            operation: "update",
+            kind: "notFound",
+            message: "x",
+          },
+        ],
+      },
+      { ...richPlan, restore: [{ s: [{ g: 0 }] }] },
+      {
+        ...richPlan,
+        guards: [
+          { statement: 0, model: "m", operation: "u", kind: "notFound" },
+        ],
+      },
+      {
+        ...richPlan,
+        guards: [
+          {
+            statement: 0,
+            model: "m",
+            operation: "u",
+            kind: "notFound",
+            message: "x",
+            relation: 123,
+          },
+        ],
+      },
+      {
+        ...richPlan,
+        guards: [
+          {
+            statement: 0,
+            model: "m",
+            operation: "u",
+            kind: "notFound",
+            message: "x",
+            reason: 123,
+          },
+        ],
+      },
       { ...richPlan, statements: [[{ bad: 1 }]] },
       { ...richPlan, statements: [123] },
       { ...richPlan, statements: [{ s: [123] }] },
@@ -1436,5 +1541,250 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
     ]);
     expect(await r2.delete("ok")).toBe(1);
     expect(await r2.clear()).toBe(0);
+  });
+
+  test("Astra review regressions: stored update/delete exec, malformed guards & verifyActive ordering, frozen meta, bounded partitionGens, wrapper normalization, lazy exec & bound store.define", async () => {
+    // 1. Bound `store(client).define(...)` & `{ plan: program }` wrapper without meta/revision
+    const pub = store(sqliteDb, { scope: "astra-reg" });
+    const countAll = pub.define(({ db }) => db.item.count());
+    const updateOne = pub.define(
+      { input: { id: "string", title: "string" } },
+      ({ db, input }) =>
+        db.item.update({
+          where: { id: input.id },
+          data: { title: input.title },
+          select: { id: true, title: true },
+        })
+    );
+    const deleteOne = pub.define({ input: { id: "string" } }, ({ db, input }) =>
+      db.item.delete({
+        where: { id: input.id },
+        select: { id: true },
+      })
+    );
+    const byId = pub.define({ input: { id: "string" } }, ({ db, input }) =>
+      db.item.findUnique({
+        where: { id: input.id },
+        select: { id: true, title: true },
+      })
+    );
+
+    // Save using `{ plan: program }` wrapper with NO meta and NO revision!
+    await pub.saveMany({
+      countAll: { plan: countAll },
+      updateOne: { plan: updateOne },
+      deleteOne: { plan: deleteOne },
+    });
+    await pub.sync("r-reg", {
+      countAll: { plan: countAll },
+      updateOne: { plan: updateOne },
+      deleteOne: { plan: deleteOne },
+      byId: {
+        plan: byId,
+        meta: { nested: { defaultId: "i-reg" }, tags: ["v1"] },
+      },
+    });
+
+    await sqliteDb.item.create({
+      data: { id: "i-reg", title: "Before", qty: 1 },
+    });
+
+    type Meta = { nested: { defaultId: string }; tags: string[] };
+    const runner = stored<
+      {
+        countAll: typeof countAll;
+        updateOne: typeof updateOne;
+        deleteOne: typeof deleteOne;
+        byId: typeof byId;
+      },
+      Meta
+    >(sqliteSender, {
+      scope: "astra-reg",
+      cache: programCache(),
+    });
+
+    // 2. Ordinary single-row stored update & delete execute via `exec`!
+    expect(
+      await runner.exec("updateOne", { id: "i-reg", title: "After" })
+    ).toEqual({ id: "i-reg", title: "After" });
+
+    // 3. Cached metadata is detached and recursively frozen; lazy `exec` callback types & runs!
+    const resolved = await runner.resolve("byId");
+    expect(Object.isFrozen(resolved!.meta)).toBe(true);
+    expect(Object.isFrozen(resolved!.meta!.nested)).toBe(true);
+    expect(Object.isFrozen(resolved!.meta!.tags)).toBe(true);
+    expect(() => {
+      (resolved!.meta as Meta).nested.defaultId = "tampered";
+    }).toThrow(TypeError);
+    expect(
+      await runner.exec("byId", (meta) => [{ id: meta!.nested.defaultId }])
+    ).toEqual({ id: "i-reg", title: "After" });
+
+    // 4. `onMiss` also detaches & freezes metadata even if caller mutates original object after returning
+    const mutableMeta = { nested: { defaultId: "i-reg" }, tags: ["orig"] };
+    const onMissRunner = stored<{ byId: typeof byId }, Meta>(sqliteSender, {
+      scope: "astra-meta-miss",
+      cache: programCache(),
+      onMiss: async () => ({
+        byId: { plan: byId, meta: mutableMeta },
+      }),
+    });
+    const missResolved = await onMissRunner.resolve("byId");
+    mutableMeta.nested.defaultId = "mutated-externally";
+    mutableMeta.tags.push("extra");
+    expect(missResolved!.meta).toEqual({
+      nested: { defaultId: "i-reg" },
+      tags: ["orig"],
+    });
+    expect(Object.isFrozen(missResolved!.meta!.nested)).toBe(true);
+    expect(
+      await onMissRunner.exec("byId", (meta) => [
+        { id: meta!.nested.defaultId },
+      ])
+    ).toEqual({ id: "i-reg", title: "After" });
+
+    // Delete works via `exec`
+    expect(await runner.exec("deleteOne", { id: "i-reg" })).toEqual({
+      id: "i-reg",
+    });
+
+    // 5. Malformed stored guards rejected BEFORE execution!
+    for (const badGuard of [
+      { check: "0", sql: "SELECT 1" },
+      { check: "0", isFailure: () => true },
+      { check: "1 = 1", retryOnStale: "yes" },
+      { sql: "SELECT 1", retryOnStale: true },
+    ]) {
+      await expect(
+        runner.many([["countAll"]], {
+          guard: badGuard as unknown as StoredGuard,
+        })
+      ).rejects.toThrow(ProgramError);
+    }
+
+    // 6. `verifyActive` runs BEFORE caller guards: stale cache is detected, evicted, and refreshed first!
+    const staleCache = programCache();
+    const staleRunner = stored<{ countAll: typeof countAll }>(sqliteSender, {
+      scope: "astra-order",
+      cache: staleCache,
+      verifyActive: true,
+    });
+    const stalePub = store(sqliteDb, { scope: "astra-order" });
+    const countItemsAlt = stalePub.define(({ db }) =>
+      db.item.count({ where: { title: "never" } })
+    );
+    await stalePub.save("countAll", countAll, { revision: "v1" });
+    // Warm cache with v1
+    expect(await staleRunner.exec("countAll")).toBe(0);
+    // Replace DB row with v2 so cached v1 is stale
+    await stalePub.save("countAll", countItemsAlt, { revision: "v2" });
+    // Pass a failing caller guard! If caller guard ran first, stale cache would NOT be evicted.
+    // Because `verifyActive` runs FIRST, attempt 0 fails verifyActive -> evicts & reloads v2 ->
+    // attempt 1 passes verifyActive and then fails the caller guard!
+    const orderErr = await staleRunner
+      .many([["countAll"]], {
+        guard: { check: "1 = 0", message: "caller-guard-hit" },
+      })
+      .catch((e) => e);
+    expect(isProgramError(orderErr)).toBe(true);
+    if (isProgramError(orderErr)) {
+      expect(orderErr.code).toBe("GUARD_FAILED");
+      expect(orderErr.message).toBe("caller-guard-hit");
+    }
+    // Cache now holds v2 (proving verifyActive ran first and refreshed before caller guard failed!)
+    expect((await staleRunner.resolve("countAll"))!.revision).toBe("v2");
+
+    // 7. Bounded `partitionGens` with `maxEntries: 1`: evicting A then B still rejects A's stale flight via `floorGen`!
+    const tiny = programCache({ maxEntries: 1 });
+    const genA0 = cachePartitionGen(tiny, "part-A");
+    expect(genA0).toBe(0);
+    cacheEvict(tiny, "part-A"); // partitionGens = { A => 1 }
+    cacheEvict(tiny, "part-B"); // evicts A from partitionGens, bumps floorGen = 1; partitionGens = { B => 2 }
+    // A stale flight on A from genA0 = 0 must STILL be rejected because floorGen === 1 !== 0!
+    cacheSet(
+      tiny,
+      "part-A",
+      {
+        hash: "h",
+        plan: countAll.plan,
+        meta: undefined,
+        revision: "stale",
+        contentHash: "0".repeat(64),
+        bytes: 100,
+      },
+      genA0
+    );
+    expect(tiny.size).toBe(0);
+    // And clear() bumps floorGen cleanly while clearing partitionGens
+    tiny.clear();
+    expect(cachePartitionGen(tiny, "brand-new")).toBeGreaterThan(1);
+
+    // 8. Real D1 parameterized plan stored & executed through `sqliteSend`!
+    const d1Client = createClient({
+      schema: { item },
+      driver: new D1Driver({ database: {} as never }),
+    });
+    const d1Repeated = define(
+      d1Client,
+      { input: { q: "string" } },
+      ({ db, input }) =>
+        db.item.findMany({
+          where: { OR: [{ id: input.q }, { title: input.q }] },
+          select: { id: true },
+        })
+    );
+    await sqliteDb.item.create({
+      data: { id: "d1-s", title: "d1-s", qty: 1 },
+    });
+    const d1Store = stored<{ d1q: typeof d1Repeated }>(sqliteSender, {
+      scope: "astra-d1-sqlite",
+    });
+    await d1Store.save("d1q", d1Repeated);
+    expect(await d1Store.exec("d1q", { q: "d1-s" })).toEqual([{ id: "d1-s" }]);
+
+    // 9. Real compiler-generated `foreignKey` guard (soft-delete with restricting relation) round-trips cleanly!
+    const parent = s
+      .model({
+        id: s.string().id(),
+        deletedAt: s.dateTime().nullable(),
+        children: s.toMany(() => child),
+      })
+      .map("sd_parent");
+    const child = s
+      .model({
+        id: s.string().id(),
+        parentId: s.string(),
+        parent: s
+          .toOne(() => parent)
+          .fields("parentId")
+          .references("id")
+          .onDelete("restrict"),
+      })
+      .map("sd_child");
+    const sdRaw = new Database(":memory:");
+    try {
+      const sdDb = createClient({
+        schema: { parent, child },
+        driver: new SQLite3Driver({ client: sdRaw }),
+      }).$extends(
+        softDelete({ models: { parent: { deletedAt: "deletedAt" } } })
+      );
+      const delParent = define(
+        sdDb,
+        { input: { id: "string" } },
+        ({ db, input }) => db.parent.delete({ where: { id: input.id } })
+      );
+      expect(delParent.plan.guards?.some((g) => g.kind === "foreignKey")).toBe(
+        true
+      );
+      const validatedFk = validatePlanBody(delParent.plan, {
+        expectedDialect: "sqlite",
+      });
+      expect(validatedFk.guards?.some((g) => g.kind === "foreignKey")).toBe(
+        true
+      );
+    } finally {
+      sdRaw.close();
+    }
   });
 });

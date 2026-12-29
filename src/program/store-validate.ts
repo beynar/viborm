@@ -1,5 +1,5 @@
 /**
- * Deep structural validation and deep-frozen detached cloning of `PlanBody`
+ * Structural validation and deep-frozen detached cloning of `PlanBody`
  * before caching or executing stored plans.
  *
  * Pure leaf module: imports zero ORM, schema, driver, or adapter code.
@@ -22,43 +22,44 @@ const TARGET_DIALECT: Readonly<Record<ProgramTarget, WireDialect>> = {
   d1: "sqlite",
 };
 
-const VALID_KINDS: ReadonlySet<string> = new Set<InputKind>([
-  "string",
-  "int",
-  "number",
-  "boolean",
-  "bigint",
-  "decimal",
-  "datetime",
-  "date",
-  "time",
-  "blob",
-  "json",
-  "point",
-  "vector",
-  "enum",
-  "order",
-  "object",
-  "rows",
-]);
+const VALID_KINDS: Readonly<Record<InputKind, true>> = {
+  string: true,
+  int: true,
+  number: true,
+  boolean: true,
+  bigint: true,
+  decimal: true,
+  datetime: true,
+  date: true,
+  time: true,
+  blob: true,
+  json: true,
+  point: true,
+  vector: true,
+  enum: true,
+  order: true,
+  object: true,
+  rows: true,
+};
 
-const VALID_GENS: ReadonlySet<string> = new Set<GenKind>([
-  "now",
-  "date",
-  "time",
-  "uuid",
-  "uuidv7",
-  "ulid",
-  "ksuid",
-  "nanoid",
-]);
+const VALID_GENS: Readonly<Record<GenKind, true>> = {
+  now: true,
+  date: true,
+  time: true,
+  uuid: true,
+  uuidv7: true,
+  ulid: true,
+  ksuid: true,
+  nanoid: true,
+};
 
-const VALID_GUARD_KINDS: ReadonlySet<string> = new Set<GuardFailureKind>([
-  "notFound",
-  "forbidden",
-  "nestedWrite",
-  "query",
-]);
+const VALID_GUARD_KINDS: Readonly<Record<GuardFailureKind, true>> = {
+  notFound: true,
+  forbidden: true,
+  nestedWrite: true,
+  query: true,
+  foreignKey: true,
+};
 
 const VALID_CONST_TAGS: ReadonlySet<string> = new Set([
   "bigint",
@@ -68,37 +69,18 @@ const VALID_CONST_TAGS: ReadonlySet<string> = new Set([
   "point",
 ]);
 
-const VALID_CHOICE_KINDS: ReadonlySet<string> = new Set([
+const UNARY_CHOICE_KINDS: ReadonlySet<string> = new Set([
   "p",
   "n",
   "e",
   "o",
   "s",
   "m",
-  "v",
-  "c",
-  "a",
-  "t",
 ]);
 
 const MAX_VECTOR_DIM = 16_000;
 const MAX_TREE_DEPTH = 64;
 const SLOT_MARKS = /\W/;
-
-const fail = (hash: string | undefined, reason: string): never => {
-  throw new ProgramError(
-    "INVALID_PAYLOAD",
-    `${hash ? `Stored program '${hash}'` : "Plan"} is structurally invalid: ${reason}`
-  );
-};
-
-const ensure = (
-  ok: boolean,
-  hash: string | undefined,
-  reason: string
-): void => {
-  if (!ok) fail(hash, reason);
-};
 
 const isNonNegInt = (v: unknown): v is number =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -106,364 +88,21 @@ const isNonNegInt = (v: unknown): v is number =>
 const inRange = (v: unknown, limit: number): v is number =>
   isNonNegInt(v) && v < limit;
 
-function checkConst(v: unknown, hash: string | undefined, depth = 0): void {
-  ensure(depth <= MAX_TREE_DEPTH, hash, "constant nesting too deep.");
-  if (
-    v === null ||
-    typeof v === "string" ||
-    typeof v === "boolean" ||
-    (typeof v === "number" && Number.isFinite(v))
-  )
-    return;
-  if (Array.isArray(v)) {
-    for (const item of v) checkConst(item, hash, depth + 1);
-    return;
-  }
-  ensure(
-    isRecord(v) && typeof v.$t === "string" && VALID_CONST_TAGS.has(v.$t),
-    hash,
-    "invalid constant value."
-  );
-  const rec = v as { readonly $t: string; readonly v: unknown };
-  if (rec.$t === "point") {
-    ensure(
-      Array.isArray(rec.v) &&
-        rec.v.length === 2 &&
-        typeof rec.v[0] === "number" &&
-        typeof rec.v[1] === "number" &&
-        Number.isFinite(rec.v[0]) &&
-        Number.isFinite(rec.v[1]),
-      hash,
-      "invalid point constant."
-    );
-    return;
-  }
-  ensure(typeof rec.v === "string", hash, `invalid ${rec.$t} constant.`);
+function isConditionTest(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 1) return false;
+  const key = keys[0]!;
+  if (key === "exists") return typeof value.exists === "boolean";
+  if (key === "in") return Array.isArray(value.in);
+  if (key === "hasSome") return Array.isArray(value.hasSome);
+  return key === "equals" || key === "has";
 }
 
-function checkDomain(
-  obj: Record<string, unknown>,
-  hash: string | undefined,
-  allowFields: boolean
-): void {
-  ensure(
-    typeof obj.type === "string" && VALID_KINDS.has(obj.type),
-    hash,
-    `unknown domain type '${String(obj.type)}'.`
-  );
-  ensure(
-    obj.decimal === undefined ||
-      (Array.isArray(obj.decimal) &&
-        obj.decimal.length === 2 &&
-        isNonNegInt(obj.decimal[0]) &&
-        isNonNegInt(obj.decimal[1])),
-    hash,
-    "invalid decimal descriptor."
-  );
-  ensure(
-    obj.id === undefined ||
-      (Array.isArray(obj.id) && obj.id.length >= 2 && obj.id.length <= 4),
-    hash,
-    "invalid id descriptor."
-  );
-  ensure(
-    obj.dimension === undefined ||
-      (typeof obj.dimension === "number" &&
-        Number.isSafeInteger(obj.dimension) &&
-        obj.dimension >= 1 &&
-        obj.dimension <= MAX_VECTOR_DIM),
-    hash,
-    "invalid vector dimension."
-  );
-  ensure(
-    obj.vectorStorage === undefined ||
-      obj.vectorStorage === "vector" ||
-      obj.vectorStorage === "halfvec",
-    hash,
-    "invalid vectorStorage."
-  );
-  ensure(
-    obj.enumValues === undefined ||
-      (Array.isArray(obj.enumValues) &&
-        obj.enumValues.every((e) => typeof e === "string")),
-    hash,
-    "invalid enumValues."
-  );
-  if (obj.default !== undefined) checkConst(obj.default, hash);
-  if (obj.fields !== undefined) {
-    ensure(
-      allowFields && Array.isArray(obj.fields),
-      hash,
-      "invalid row fields."
-    );
-    const seen = new Set<string>();
-    for (const f of obj.fields as unknown[]) checkSlot(f, seen, hash, false);
-  }
-}
-
-function checkSlot(
-  slot: unknown,
-  seen: Set<string>,
-  hash: string | undefined,
-  allowFields: boolean
-): void {
-  let name: unknown;
-  if (Array.isArray(slot)) {
-    ensure(
-      slot.length === 2 && typeof slot[1] === "string",
-      hash,
-      "invalid compact slot tuple."
-    );
-    name = slot[0];
-    const base = (slot[1] as string).split(SLOT_MARKS, 1)[0]!;
-    ensure(
-      VALID_KINDS.has(base),
-      hash,
-      `unknown compact slot type '${slot[1]}'.`
-    );
-  } else {
-    ensure(isRecord(slot), hash, "slot must be a tuple or object.");
-    const rec = slot as Record<string, unknown>;
-    name = rec.name;
-    checkDomain(rec, hash, allowFields);
-  }
-  ensure(
-    typeof name === "string" && name.length > 0 && !seen.has(name),
-    hash,
-    `invalid or duplicate slot name '${String(name)}'.`
-  );
-  seen.add(name as string);
-}
-
-function checkFragmentList(
-  parts: unknown,
-  bindCount: number,
-  choiceCount: number,
-  hash: string | undefined,
-  depth = 0
-): void {
-  ensure(Array.isArray(parts), hash, "expected fragment array.");
-  for (const frag of parts as unknown[])
-    checkFragment(frag, bindCount, choiceCount, hash, depth);
-}
-
-function checkFragment(
-  frag: unknown,
-  bindCount: number,
-  choiceCount: number,
-  hash: string | undefined,
-  depth = 0
-): void {
-  ensure(depth <= MAX_TREE_DEPTH, hash, "fragment nesting too deep.");
-  if (typeof frag === "string") return;
-  ensure(isRecord(frag), hash, "fragment must be a string or object.");
-  const rec = frag as Record<string, unknown>;
-  if ("p" in rec || "i" in rec || "e" in rec) {
-    const idx = "p" in rec ? rec.p : "i" in rec ? rec.i : rec.e;
-    ensure(inRange(idx, bindCount), hash, "fragment bind index out of range.");
-    ensure(
-      !("e" in rec) ||
-        rec.w === undefined ||
-        (Array.isArray(rec.w) &&
-          rec.w.length === 2 &&
-          typeof rec.w[0] === "string" &&
-          typeof rec.w[1] === "string"),
-      hash,
-      "invalid list wrapper 'w'."
-    );
-    return;
-  }
-  if ("g" in rec) {
-    ensure(
-      isNonNegInt(rec.g),
-      hash,
-      "guard ref 'g' must be a non-negative integer."
-    );
-    return;
-  }
-  if ("t" in rec) {
-    ensure(inRange(rec.t, choiceCount), hash, "choice ref 't' out of range.");
-    return;
-  }
-  if ("o" in rec) {
-    ensure(inRange(rec.o, choiceCount), hash, "choice ref 'o' out of range.");
-    checkFragmentList(rec.y, bindCount, choiceCount, hash, depth + 1);
-    ensure(
-      rec.n === undefined || typeof rec.n === "string",
-      hash,
-      "fragment 'n' must be a string."
-    );
-    return;
-  }
-  if ("c" in rec) {
-    ensure(
-      inRange(rec.c, choiceCount) && isRecord(rec.b),
-      hash,
-      "invalid choice branch fragment."
-    );
-    for (const arm of Object.values(rec.b as Record<string, unknown>))
-      checkFragmentList(arm, bindCount, choiceCount, hash, depth + 1);
-    return;
-  }
-  fail(hash, "unrecognized fragment shape.");
-}
-
-function checkGuardConds(
-  conds: unknown,
-  choiceCount: number,
-  hash: string | undefined
-): void {
-  ensure(
-    Array.isArray(conds) &&
-      conds.every(
-        (cond) =>
-          Array.isArray(cond) &&
-          cond.length === 2 &&
-          inRange(cond[0], choiceCount) &&
-          typeof cond[1] === "string"
-      ),
-    hash,
-    "invalid statement guard condition."
-  );
-}
-
-function checkShape(
-  shape: unknown,
-  choiceCount: number,
-  hash: string | undefined,
-  depth = 0
-): void {
-  ensure(depth <= MAX_TREE_DEPTH, hash, "shape nesting too deep.");
-  if (typeof shape === "string") return;
-  ensure(isRecord(shape), hash, "shape must be a string or object.");
-  const rec = shape as Record<string, unknown>;
-  if ("type" in rec) {
-    checkDomain(rec, hash, false);
-    return;
-  }
-  if ("fields" in rec || "arms" in rec) {
-    const map = "fields" in rec ? rec.fields : rec.arms;
-    ensure(isRecord(map), hash, "shape map must be an object.");
-    for (const child of Object.values(map as Record<string, unknown>))
-      checkShape(child, choiceCount, hash, depth + 1);
-    return;
-  }
-  if ("row" in rec) {
-    checkShape(rec.row, choiceCount, hash, depth + 1);
-    ensure(
-      typeof rec.reversed !== "number" || inRange(rec.reversed, choiceCount),
-      hash,
-      "collection shape 'reversed' choice out of range."
-    );
-    if ("identity" in rec) {
-      ensure(
-        Array.isArray(rec.identity),
-        hash,
-        "recursive shape missing 'identity'."
-      );
-      for (const idShape of rec.identity as unknown[])
-        checkShape(idShape, choiceCount, hash, depth + 1);
-    }
-    return;
-  }
-  fail(hash, "unrecognized answer shape.");
-}
-
-function checkAnswer(
-  node: unknown,
-  stmtCount: number,
-  choiceCount: number,
-  hash: string | undefined,
-  depth = 0
-): void {
-  ensure(depth <= MAX_TREE_DEPTH, hash, "answer tree too deep.");
-  ensure(
-    isRecord(node) && typeof node.as === "string",
-    hash,
-    "answer node must be an object with 'as'."
-  );
-  const rec = node as Record<string, unknown>;
-  switch (rec.as) {
-    case "void":
-      return;
-    case "count":
-      ensure(
-        (rec.step === undefined || inRange(rec.step, stmtCount)) &&
-          (rec.count === "rows" || rec.count === "rowCount"),
-        hash,
-        "invalid count answer."
-      );
-      return;
-    case "many":
-    case "first":
-    case "field":
-      ensure(
-        (rec.step === undefined || inRange(rec.step, stmtCount)) &&
-          (rec.as !== "field" || typeof rec.field === "string") &&
-          (typeof rec.reversed !== "number" ||
-            inRange(rec.reversed, choiceCount)),
-        hash,
-        "invalid row answer."
-      );
-      checkShape(rec.shape, choiceCount, hash, depth + 1);
-      return;
-    case "record":
-      ensure(
-        Array.isArray(rec.entries),
-        hash,
-        "record answer missing 'entries'."
-      );
-      for (const entry of rec.entries as unknown[]) {
-        ensure(
-          Array.isArray(entry) &&
-            entry.length === 2 &&
-            typeof entry[0] === "string",
-          hash,
-          "invalid record answer entry."
-        );
-        checkAnswer(
-          (entry as unknown[])[1],
-          stmtCount,
-          choiceCount,
-          hash,
-          depth + 1
-        );
-      }
-      return;
-    case "tuple":
-      ensure(Array.isArray(rec.items), hash, "tuple answer missing 'items'.");
-      for (const item of rec.items as unknown[])
-        checkAnswer(item, stmtCount, choiceCount, hash, depth + 1);
-      return;
-    case "cases":
-      ensure(Array.isArray(rec.arms), hash, "cases answer missing 'arms'.");
-      for (const arm of rec.arms as unknown[]) {
-        ensure(
-          Array.isArray(arm) && arm.length === 2,
-          hash,
-          "invalid cases arm."
-        );
-        checkGuardConds((arm as unknown[])[0], choiceCount, hash);
-        checkAnswer(
-          (arm as unknown[])[1],
-          stmtCount,
-          choiceCount,
-          hash,
-          depth + 1
-        );
-      }
-      return;
-    default:
-      fail(hash, `unknown answer kind '${rec.as}'.`);
-  }
-}
-
-function deepFreezeClone<T>(value: T): T {
+export function deepFreezeClone<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value))
-    return Object.freeze(
-      value.map((item) => deepFreezeClone(item))
-    ) as unknown as T;
+    return Object.freeze(value.map(deepFreezeClone)) as unknown as T;
   const copy: Record<string, unknown> = {};
   for (const key of Object.keys(value))
     copy[key] = deepFreezeClone((value as Record<string, unknown>)[key]);
@@ -485,47 +124,161 @@ export function validatePlanBody(
   options: ValidatePlanOptions = {}
 ): PlanBody {
   const { hash, expectedDialect, expectedTarget } = options;
-  ensure(isRecord(raw), hash, "plan body must be an object.");
-  const rec = raw as Record<string, unknown>;
+  const fail = (reason: string): never => {
+    throw new ProgramError(
+      "INVALID_PAYLOAD",
+      `${hash ? `Stored program '${hash}'` : "Plan"} is structurally invalid: ${reason}`
+    );
+  };
+  const ok = (cond: boolean, reason: string): void => {
+    if (!cond) fail(reason);
+  };
 
-  ensure(
+  ok(isRecord(raw), "plan body must be an object.");
+  const rec = raw as Record<string, unknown>;
+  ok(
     rec.v === 1 || rec.v === 2 || rec.v === 3,
-    hash,
     `unsupported plan version '${String(rec.v)}'.`
   );
-  ensure(
+  ok(
     typeof rec.target === "string" && Object.hasOwn(TARGET_DIALECT, rec.target),
-    hash,
     `unknown target '${String(rec.target)}'.`
   );
   const target = rec.target as ProgramTarget;
   const planDialect = TARGET_DIALECT[target];
-  ensure(
+  ok(
     expectedDialect === undefined || planDialect === expectedDialect,
-    hash,
     `target '${target}' (${planDialect}) does not match store dialect '${expectedDialect}'.`
   );
-  ensure(
+  ok(
     expectedTarget !== "d1" || target === "d1",
-    hash,
     "D1 store requires plans compiled for target 'd1'."
   );
-  ensure(
+  ok(
     rec.numbered === undefined || rec.numbered === true,
-    hash,
     "'numbered' must be true when present."
   );
-  ensure(
+  ok(
     rec.profile === undefined || isRecord(rec.profile),
-    hash,
     "'profile' must be an object when present."
   );
 
+  const checkConst = (v: unknown, depth = 0): void => {
+    ok(depth <= MAX_TREE_DEPTH, "constant nesting too deep.");
+    if (
+      v === null ||
+      typeof v === "string" ||
+      typeof v === "boolean" ||
+      (typeof v === "number" && Number.isFinite(v))
+    )
+      return;
+    if (Array.isArray(v)) {
+      for (const item of v) checkConst(item, depth + 1);
+      return;
+    }
+    ok(
+      isRecord(v) && typeof v.$t === "string" && VALID_CONST_TAGS.has(v.$t),
+      "invalid constant value."
+    );
+    const tagged = v as { readonly $t: string; readonly v: unknown };
+    if (tagged.$t === "point") {
+      ok(
+        Array.isArray(tagged.v) &&
+          tagged.v.length === 2 &&
+          typeof tagged.v[0] === "number" &&
+          typeof tagged.v[1] === "number" &&
+          Number.isFinite(tagged.v[0]) &&
+          Number.isFinite(tagged.v[1]),
+        "invalid point constant."
+      );
+      return;
+    }
+    ok(typeof tagged.v === "string", `invalid ${tagged.$t} constant.`);
+  };
+
+  const checkDomain = (
+    obj: Record<string, unknown>,
+    allowFields: boolean
+  ): void => {
+    ok(
+      typeof obj.type === "string" && Object.hasOwn(VALID_KINDS, obj.type),
+      `unknown domain type '${String(obj.type)}'.`
+    );
+    ok(
+      obj.decimal === undefined ||
+        (Array.isArray(obj.decimal) &&
+          obj.decimal.length === 2 &&
+          isNonNegInt(obj.decimal[0]) &&
+          isNonNegInt(obj.decimal[1])),
+      "invalid decimal descriptor."
+    );
+    ok(
+      obj.id === undefined ||
+        (Array.isArray(obj.id) && obj.id.length >= 2 && obj.id.length <= 4),
+      "invalid id descriptor."
+    );
+    ok(
+      obj.dimension === undefined ||
+        (typeof obj.dimension === "number" &&
+          Number.isSafeInteger(obj.dimension) &&
+          obj.dimension >= 1 &&
+          obj.dimension <= MAX_VECTOR_DIM),
+      "invalid vector dimension."
+    );
+    ok(
+      obj.vectorStorage === undefined ||
+        obj.vectorStorage === "vector" ||
+        obj.vectorStorage === "halfvec",
+      "invalid vectorStorage."
+    );
+    ok(
+      obj.enumValues === undefined ||
+        (Array.isArray(obj.enumValues) &&
+          obj.enumValues.every((e) => typeof e === "string")),
+      "invalid enumValues."
+    );
+    if (obj.default !== undefined) checkConst(obj.default);
+    if (obj.fields !== undefined) {
+      ok(allowFields && Array.isArray(obj.fields), "invalid row fields.");
+      const seen = new Set<string>();
+      for (const f of obj.fields as unknown[]) checkSlot(f, seen, false);
+    }
+  };
+
+  const checkSlot = (
+    slot: unknown,
+    seen: Set<string>,
+    allowFields: boolean
+  ): void => {
+    let name: unknown;
+    if (Array.isArray(slot)) {
+      ok(
+        slot.length === 2 && typeof slot[1] === "string",
+        "invalid compact slot tuple."
+      );
+      name = slot[0];
+      const base = (slot[1] as string).split(SLOT_MARKS, 1)[0]!;
+      ok(
+        Object.hasOwn(VALID_KINDS, base),
+        `unknown compact slot type '${slot[1]}'.`
+      );
+    } else {
+      ok(isRecord(slot), "slot must be a tuple or object.");
+      const s = slot as Record<string, unknown>;
+      name = s.name;
+      checkDomain(s, allowFields);
+    }
+    ok(
+      typeof name === "string" && name.length > 0 && !seen.has(name),
+      `invalid or duplicate slot name '${String(name)}'.`
+    );
+    seen.add(name as string);
+  };
+
   const inputs = rec.inputs ?? [];
   const bound = rec.bound ?? [];
-  ensure(
+  ok(
     Array.isArray(inputs) && Array.isArray(bound),
-    hash,
     "'inputs' and 'bound' must be arrays."
   );
 
@@ -534,7 +287,7 @@ export function validatePlanBody(
     const names = new Set<string>();
     for (let i = 0; i < list.length; i++) {
       const slot = list[i];
-      checkSlot(slot, names, hash, true);
+      checkSlot(slot, names, true);
       if (isRecord(slot) && slot.type === "rows" && Array.isArray(slot.fields))
         rowFieldCounts.set(offset + i, slot.fields.length);
     }
@@ -543,138 +296,295 @@ export function validatePlanBody(
   registerSlots(bound as unknown[], (inputs as unknown[]).length);
   const slotCount = (inputs as unknown[]).length + (bound as unknown[]).length;
 
-  ensure(
+  ok(
     rec.scopes === undefined ||
       (Array.isArray(rec.scopes) &&
         (rec.scopes.length === 1 || rec.scopes.length === 2) &&
         Array.isArray(rec.scopes[0]) &&
         rec.scopes[0].every((s) => typeof s === "string")),
-    hash,
     "invalid 'scopes' metadata."
   );
 
   const binds = rec.binds ?? [];
-  ensure(Array.isArray(binds), hash, "'binds' must be an array.");
+  ok(Array.isArray(binds), "'binds' must be an array.");
   for (const bind of binds as unknown[]) {
     if (typeof bind === "number") {
-      ensure(inRange(bind, slotCount), hash, "bind slot index out of range.");
+      ok(inRange(bind, slotCount), "bind slot index out of range.");
       continue;
     }
-    ensure(isRecord(bind), hash, "invalid bind entry.");
+    ok(isRecord(bind), "invalid bind entry.");
     const b = bind as Record<string, unknown>;
-    if ("v" in b) checkConst(b.v, hash);
+    if ("v" in b) checkConst(b.v);
     else if ("g" in b)
-      ensure(
-        typeof b.g === "string" && VALID_GENS.has(b.g),
-        hash,
+      ok(
+        typeof b.g === "string" && Object.hasOwn(VALID_GENS, b.g),
         `unknown generator '${String(b.g)}'.`
       );
     else if ("r" in b) {
       const fieldCount = isNonNegInt(b.r) ? rowFieldCounts.get(b.r) : undefined;
-      ensure(
+      ok(
         fieldCount !== undefined && inRange(b.f, fieldCount),
-        hash,
         "invalid row bind."
       );
-    } else if ("i" in b) {
-      ensure(inRange(b.i, slotCount), hash, "bind 'i' out of range.");
-    } else fail(hash, "unrecognized bind shape.");
+    } else if ("i" in b) ok(inRange(b.i, slotCount), "bind 'i' out of range.");
+    else fail("unrecognized bind shape.");
   }
 
   const choices = rec.choices ?? [];
-  ensure(Array.isArray(choices), hash, "'choices' must be an array.");
+  ok(Array.isArray(choices), "'choices' must be an array.");
   for (let idx = 0; idx < (choices as unknown[]).length; idx++) {
     const choice = (choices as unknown[])[idx];
-    ensure(
+    ok(
       Array.isArray(choice) &&
         choice.length >= 2 &&
-        typeof choice[0] === "string" &&
-        VALID_CHOICE_KINDS.has(choice[0]),
-      hash,
+        typeof choice[0] === "string",
       `invalid choice at index ${idx}.`
     );
     const [kind, ...rest] = choice as [string, ...unknown[]];
     if (kind === "t")
-      ensure(
+      ok(
         rest.every((ref) => inRange(ref, idx)),
-        hash,
         `choice 't' at index ${idx} references invalid or cyclic choice.`
       );
     else if (kind === "a")
-      ensure(
+      ok(
         rest.every((ref) => inRange(ref, slotCount)),
-        hash,
         "choice 'a' slot index out of range."
       );
-    else
-      ensure(
-        inRange(rest[0], slotCount),
-        hash,
+    else if (kind === "c")
+      ok(
+        rest.length === 2 &&
+          inRange(rest[0], slotCount) &&
+          isConditionTest(rest[1]),
+        `invalid condition choice 'c' at index ${idx}.`
+      );
+    else if (UNARY_CHOICE_KINDS.has(kind))
+      ok(
+        rest.length === 1 && inRange(rest[0], slotCount),
         `choice '${kind}' slot index out of range.`
       );
+    else fail(`invalid choice kind '${kind}' at index ${idx}.`);
   }
 
-  ensure(Array.isArray(rec.statements), hash, "'statements' must be an array.");
+  ok(Array.isArray(rec.statements), "'statements' must be an array.");
   const stmts = rec.statements as unknown[];
-  const bindCount = (binds as unknown[]).length;
-  const choiceCount = (choices as unknown[]).length;
-  for (const stmt of stmts) {
-    if (Array.isArray(stmt)) {
-      checkFragmentList(stmt, bindCount, choiceCount, hash);
-    } else if (isRecord(stmt) && "r" in stmt) {
-      ensure(
-        isNonNegInt(stmt.r) &&
-          rowFieldCounts.has(stmt.r) &&
-          typeof stmt.d === "string",
-        hash,
-        "malformed repeated statement."
-      );
-      if (stmt.w !== undefined) checkGuardConds(stmt.w, choiceCount, hash);
-      checkFragmentList(stmt.p, bindCount, choiceCount, hash);
-      if (stmt.f !== undefined)
-        checkFragmentList(stmt.f, bindCount, choiceCount, hash);
-      checkFragmentList(stmt.t, bindCount, choiceCount, hash);
-      checkFragmentList(stmt.x, bindCount, choiceCount, hash);
-    } else if (isRecord(stmt) && "s" in stmt) {
-      if (stmt.w !== undefined) checkGuardConds(stmt.w, choiceCount, hash);
-      checkFragmentList(stmt.s, bindCount, choiceCount, hash);
-    } else fail(hash, "unrecognized statement shape.");
-  }
-
+  const guardOwners: number[] = [];
   if (rec.guards !== undefined) {
-    ensure(
-      Array.isArray(rec.guards) &&
-        rec.guards.every(
-          (g) =>
-            isRecord(g) &&
-            inRange(g.statement, stmts.length) &&
-            typeof g.model === "string" &&
-            typeof g.operation === "string" &&
-            typeof g.kind === "string" &&
-            VALID_GUARD_KINDS.has(g.kind)
-        ),
-      hash,
-      "invalid plan guard metadata."
-    );
-  }
-
-  if (rec.restore !== undefined) {
-    ensure(Array.isArray(rec.restore), hash, "'restore' must be an array.");
-    for (const entry of rec.restore as unknown[]) {
-      ensure(isRecord(entry), hash, "invalid restore statement.");
-      const e = entry as Record<string, unknown>;
-      if (e.w !== undefined) checkGuardConds(e.w, choiceCount, hash);
-      checkFragmentList(e.s, bindCount, choiceCount, hash);
+    ok(Array.isArray(rec.guards), "invalid plan guard metadata.");
+    for (const g of rec.guards as unknown[]) {
+      ok(
+        isRecord(g) &&
+          inRange(g.statement, stmts.length) &&
+          typeof g.model === "string" &&
+          typeof g.operation === "string" &&
+          typeof g.kind === "string" &&
+          Object.hasOwn(VALID_GUARD_KINDS, g.kind) &&
+          typeof g.message === "string" &&
+          (g.relation === undefined || typeof g.relation === "string") &&
+          (g.reason === undefined || typeof g.reason === "string"),
+        "invalid plan guard metadata."
+      );
+      guardOwners.push((g as { readonly statement: number }).statement);
     }
   }
 
-  ensure(
+  const bindCount = (binds as unknown[]).length;
+  const choiceCount = (choices as unknown[]).length;
+
+  const checkConds = (conds: unknown): void => {
+    ok(
+      Array.isArray(conds) &&
+        conds.every(
+          (c) =>
+            Array.isArray(c) &&
+            c.length === 2 &&
+            inRange(c[0], choiceCount) &&
+            typeof c[1] === "string"
+        ),
+      "invalid statement guard condition."
+    );
+  };
+
+  const checkFragments = (
+    parts: unknown,
+    stmtIndex: number | undefined,
+    depth = 0
+  ): void => {
+    ok(Array.isArray(parts), "expected fragment array.");
+    for (const frag of parts as unknown[]) {
+      ok(depth <= MAX_TREE_DEPTH, "fragment nesting too deep.");
+      if (typeof frag === "string") continue;
+      ok(isRecord(frag), "fragment must be a string or object.");
+      const f = frag as Record<string, unknown>;
+      if ("p" in f || "i" in f || "e" in f) {
+        ok(
+          inRange("p" in f ? f.p : "i" in f ? f.i : f.e, bindCount),
+          "fragment bind index out of range."
+        );
+        ok(
+          !("e" in f) ||
+            f.w === undefined ||
+            (Array.isArray(f.w) &&
+              f.w.length === 2 &&
+              typeof f.w[0] === "string" &&
+              typeof f.w[1] === "string"),
+          "invalid list wrapper 'w'."
+        );
+      } else if ("g" in f) {
+        ok(
+          stmtIndex !== undefined &&
+            inRange(f.g, guardOwners.length) &&
+            guardOwners[f.g] === stmtIndex,
+          "guard ref 'g' out of range or mismatched statement."
+        );
+      } else if ("t" in f) {
+        ok(inRange(f.t, choiceCount), "choice ref 't' out of range.");
+      } else if ("o" in f) {
+        ok(inRange(f.o, choiceCount), "choice ref 'o' out of range.");
+        checkFragments(f.y, stmtIndex, depth + 1);
+        ok(
+          f.n === undefined || typeof f.n === "string",
+          "fragment 'n' must be a string."
+        );
+      } else if ("c" in f) {
+        ok(
+          inRange(f.c, choiceCount) && isRecord(f.b),
+          "invalid choice branch fragment."
+        );
+        for (const arm of Object.values(f.b as Record<string, unknown>))
+          checkFragments(arm, stmtIndex, depth + 1);
+      } else fail("unrecognized fragment shape.");
+    }
+  };
+
+  for (let stmtIndex = 0; stmtIndex < stmts.length; stmtIndex++) {
+    const stmt = stmts[stmtIndex];
+    if (Array.isArray(stmt)) {
+      checkFragments(stmt, stmtIndex);
+    } else if (isRecord(stmt) && "r" in stmt) {
+      ok(
+        isNonNegInt(stmt.r) &&
+          rowFieldCounts.has(stmt.r) &&
+          typeof stmt.d === "string",
+        "malformed repeated statement."
+      );
+      if (stmt.w !== undefined) checkConds(stmt.w);
+      checkFragments(stmt.p, stmtIndex);
+      if (stmt.f !== undefined) checkFragments(stmt.f, stmtIndex);
+      checkFragments(stmt.t, stmtIndex);
+      checkFragments(stmt.x, stmtIndex);
+    } else if (isRecord(stmt) && "s" in stmt) {
+      if (stmt.w !== undefined) checkConds(stmt.w);
+      checkFragments(stmt.s, stmtIndex);
+    } else fail("unrecognized statement shape.");
+  }
+
+  if (rec.restore !== undefined) {
+    ok(Array.isArray(rec.restore), "'restore' must be an array.");
+    for (const entry of rec.restore as unknown[]) {
+      ok(isRecord(entry), "invalid restore statement.");
+      const e = entry as Record<string, unknown>;
+      if (e.w !== undefined) checkConds(e.w);
+      checkFragments(e.s, undefined);
+    }
+  }
+
+  ok(
     (rec.writes === undefined || rec.writes === true) &&
       (rec.deferredRefusal === undefined || rec.deferredRefusal === true),
-    hash,
     "'writes' and 'deferredRefusal' must be true when present."
   );
 
-  checkAnswer(rec.answer, stmts.length, choiceCount, hash);
+  const checkShape = (shape: unknown, depth = 0): void => {
+    ok(depth <= MAX_TREE_DEPTH, "shape nesting too deep.");
+    if (typeof shape === "string") return;
+    ok(isRecord(shape), "shape must be a string or object.");
+    const s = shape as Record<string, unknown>;
+    if ("type" in s) {
+      checkDomain(s, false);
+      return;
+    }
+    if ("fields" in s || "arms" in s) {
+      const map = "fields" in s ? s.fields : s.arms;
+      ok(isRecord(map), "shape map must be an object.");
+      for (const child of Object.values(map as Record<string, unknown>))
+        checkShape(child, depth + 1);
+      return;
+    }
+    if ("row" in s) {
+      checkShape(s.row, depth + 1);
+      ok(
+        typeof s.reversed !== "number" || inRange(s.reversed, choiceCount),
+        "collection shape 'reversed' choice out of range."
+      );
+      if ("identity" in s) {
+        ok(Array.isArray(s.identity), "recursive shape missing 'identity'.");
+        for (const idShape of s.identity as unknown[])
+          checkShape(idShape, depth + 1);
+      }
+      return;
+    }
+    fail("unrecognized answer shape.");
+  };
+
+  const checkAnswer = (node: unknown, depth = 0): void => {
+    ok(depth <= MAX_TREE_DEPTH, "answer tree too deep.");
+    ok(
+      isRecord(node) && typeof node.as === "string",
+      "answer node must be an object with 'as'."
+    );
+    const a = node as Record<string, unknown>;
+    switch (a.as) {
+      case "void":
+        return;
+      case "count":
+        ok(
+          (a.step === undefined || inRange(a.step, stmts.length)) &&
+            (a.count === "rows" || a.count === "rowCount"),
+          "invalid count answer."
+        );
+        return;
+      case "many":
+      case "first":
+      case "field":
+        ok(
+          (a.step === undefined || inRange(a.step, stmts.length)) &&
+            (a.as !== "field" || typeof a.field === "string") &&
+            (typeof a.reversed !== "number" ||
+              inRange(a.reversed, choiceCount)),
+          "invalid row answer."
+        );
+        checkShape(a.shape, depth + 1);
+        return;
+      case "record":
+        ok(Array.isArray(a.entries), "record answer missing 'entries'.");
+        for (const entry of a.entries as unknown[]) {
+          ok(
+            Array.isArray(entry) &&
+              entry.length === 2 &&
+              typeof entry[0] === "string",
+            "invalid record answer entry."
+          );
+          checkAnswer((entry as unknown[])[1], depth + 1);
+        }
+        return;
+      case "tuple":
+        ok(Array.isArray(a.items), "tuple answer missing 'items'.");
+        for (const item of a.items as unknown[]) checkAnswer(item, depth + 1);
+        return;
+      case "cases":
+        ok(Array.isArray(a.arms), "cases answer missing 'arms'.");
+        for (const arm of a.arms as unknown[]) {
+          ok(Array.isArray(arm) && arm.length === 2, "invalid cases arm.");
+          checkConds((arm as unknown[])[0]);
+          checkAnswer((arm as unknown[])[1], depth + 1);
+        }
+        return;
+      default:
+        fail(`unknown answer kind '${a.as}'.`);
+    }
+  };
+
+  checkAnswer(rec.answer);
   return deepFreezeClone(rec as unknown as PlanBody);
 }

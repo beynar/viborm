@@ -177,7 +177,7 @@ export function createMigrationClient(
           "migration client options",
           refuseClientOptions
         );
-  const tables = normalizeManagedTables(record?.tables);
+  const tables = normalizeManagedTables(record?.tables, client.$driver.dialect);
   const limits =
     record?.limits === undefined
       ? undefined

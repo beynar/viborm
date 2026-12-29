@@ -429,8 +429,9 @@ const stored = JSON.stringify(transfer.plan);
 ```
 
 `viborm/program/run` runs it with the database client you already have. It
-loads no schema, driver or query engine (about 15 kB gzipped for a single
-sender such as `d1Send`, under 16 kB with all five senders bundled together):
+loads no schema, driver or query engine (about 15.7 kB gzipped for a single
+sender such as `d1Send`, about 18.3 kB with `runMany` and all five senders
+bundled together):
 
 ```ts no-check
 import { d1Send, run } from "viborm/program/run";

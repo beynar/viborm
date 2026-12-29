@@ -28,24 +28,18 @@ const SQLITE_UPSERT_CHUNK = 11;
 const SQLITE_VERIFY_CHUNK = 45;
 const PG_MYSQL_UPSERT_CHUNK = 200;
 
-export const utf8Bytes = (value: string): number => UTF8.encode(value).length;
+const STORE_COLUMNS = [
+  "scope",
+  "hash",
+  "revision",
+  "content_hash",
+  "schema_hash",
+  "rules_hash",
+  "payload",
+  "updated_at",
+] as const;
 
-export function validateIdentifier(value: unknown, label: string): string {
-  if (typeof value !== "string")
-    throw new ProgramError("INVALID_INPUT", `${label} must be a string.`);
-  if (value.includes("\0"))
-    throw new ProgramError(
-      "INVALID_INPUT",
-      `${label} cannot contain NUL bytes.`
-    );
-  const bytes = utf8Bytes(value);
-  if (bytes < 1 || bytes > MAX_IDENT_BYTES)
-    throw new ProgramError(
-      "INVALID_INPUT",
-      `${label} must be between 1 and ${MAX_IDENT_BYTES} UTF-8 bytes.`
-    );
-  return value;
-}
+export const utf8Bytes = (value: string): number => UTF8.encode(value).length;
 
 export function validateStoreKey(
   value: unknown,
@@ -69,6 +63,9 @@ export function validateStoreKey(
   return value;
 }
 
+export const validateIdentifier = (value: unknown, label: string): string =>
+  validateStoreKey(value, label, MAX_IDENT_BYTES, false);
+
 export function quoteIdent(dialect: WireDialect, ident: string): string {
   return dialect === "mysql"
     ? `\`${ident.replace(/`/g, "``")}\``
@@ -84,10 +81,12 @@ export function qualifyTable(
   return schema !== undefined ? `${quoteIdent(dialect, schema)}.${qt}` : qt;
 }
 
+const ph = (dialect: WireDialect, index: number): string =>
+  dialect === "postgresql" ? `$${index}` : "?";
+
 function fnv1a32Hex(input: string): string {
-  const bytes = UTF8.encode(input);
   let hash = 0x81_1c_9d_c5;
-  for (const b of bytes) {
+  for (const b of UTF8.encode(input)) {
     // biome-ignore lint/suspicious/noBitwiseOperators: FNV-1a 32-bit hash
     hash ^= b;
     hash = Math.imul(hash, 0x01_00_01_93);
@@ -109,8 +108,9 @@ function truncateUtf8(value: string, maxBytes: number): string {
 }
 
 export function storeIndexName(table: string): string {
-  if (utf8Bytes(table) <= 49) return `${table}_scope_rev_idx`;
-  return `${truncateUtf8(table, 40)}_${fnv1a32Hex(table)}_sr_idx`;
+  return utf8Bytes(table) <= 49
+    ? `${table}_scope_rev_idx`
+    : `${truncateUtf8(table, 40)}_${fnv1a32Hex(table)}_sr_idx`;
 }
 
 export function ddlQueries(
@@ -145,7 +145,6 @@ const escapeRegex = (text: string): string =>
   text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const SQLITE_ERROR_PREFIX = /^(?:D1_ERROR|SQLite?Error):\s*/i;
 const SQLITE_ERROR_SUFFIX = /:\s*SQLITE_[A-Z_]+(?:\s*\([^)]*\))?\s*$/i;
-
 const verifiedMissingStoreErrors = new WeakSet<object>();
 
 /** Marks an error whose store table was verified absent via catalog lookup. */
@@ -156,7 +155,7 @@ export const markMissingStoreTable = (error: object): void => {
 /**
  * Strictly checks whether `error` (or its cause chain) is a missing-table error
  * for the exact configured store table. Rejects missing columns, permissions,
- * and unrelated or similarly prefixed tables (e.g. `_viborm_programs-old`).
+ * and unrelated or similarly prefixed tables.
  */
 export function isMissingStoreTable(
   error: unknown,
@@ -194,11 +193,13 @@ export function isMissingStoreTable(
         if (rec.table === tableName) return true;
         const prefix =
           schema !== undefined ? `${escapeRegex(schema)}\\.` : '(?:[^"]+\\.)?';
-        const rx = new RegExp(
-          `relation "(?:${prefix})${escTable}" does not exist`,
-          "i"
-        );
-        if (rx.test(msg)) return true;
+        if (
+          new RegExp(
+            `relation "(?:${prefix})${escTable}" does not exist`,
+            "i"
+          ).test(msg)
+        )
+          return true;
       }
     } else if (dialect === "sqlite") {
       const normalized = msg
@@ -206,17 +207,20 @@ export function isMissingStoreTable(
         .replace(SQLITE_ERROR_PREFIX, "")
         .replace(SQLITE_ERROR_SUFFIX, "")
         .trim();
-      const rx = new RegExp(
-        `^no such table:\\s*(?:(?:["\`\\[]?(?:main|temp|[^"\`\\]\\s.]+)["\`\\]]?\\.)?)(?:["\`\\[]${escTable}["\`\\]]|${escTable})\\s*$`,
-        "i"
-      );
-      if (rx.test(normalized)) return true;
-    } else if (rec.code === "ER_NO_SUCH_TABLE" || rec.errno === 1146) {
-      const rx = new RegExp(
-        `Table '(?:[^']*\\.)?${escTable}' doesn't exist`,
-        "i"
-      );
-      if (rx.test(msg)) return true;
+      if (
+        new RegExp(
+          `^no such table:\\s*(?:(?:["\`\\[]?(?:main|temp|[^"\`\\]\\s.]+)["\`\\]]?\\.)?)(?:["\`\\[]${escTable}["\`\\]]|${escTable})\\s*$`,
+          "i"
+        ).test(normalized)
+      )
+        return true;
+    } else if (
+      (rec.code === "ER_NO_SUCH_TABLE" || rec.errno === 1146) &&
+      new RegExp(`Table '(?:[^']*\\.)?${escTable}' doesn't exist`, "i").test(
+        msg
+      )
+    ) {
+      return true;
     }
     current = rec.cause ?? rec.meta?.cause;
   }
@@ -230,8 +234,7 @@ export function decodeStoreText(value: unknown): string {
 }
 
 export function decodeNullableText(value: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  return decodeStoreText(value);
+  return value === null || value === undefined ? null : decodeStoreText(value);
 }
 
 export function decodeUpdatedAt(value: unknown): number {
@@ -251,9 +254,10 @@ export interface StoreRowInput {
   readonly updatedAt: number;
 }
 
-export function getManyQueries(
+function byHashesQueries(
   dialect: WireDialect,
   qtable: string,
+  clause: string,
   scope: string,
   hashes: readonly string[]
 ): SendQuery[] {
@@ -261,26 +265,43 @@ export function getManyQueries(
   if (dialect === "postgresql") {
     return [
       {
-        sql: `SELECT "hash", "payload", "revision", "content_hash" FROM ${qtable} WHERE "scope" = $1 AND "hash" = ANY($2::text[])`,
+        sql: `${clause} ${qtable} WHERE "scope" = $1 AND "hash" = ANY($2::text[])`,
         params: [scope, arrayLiteralText(hashes)],
       },
     ];
   }
   const qs = quoteIdent(dialect, "scope");
   const qh = quoteIdent(dialect, "hash");
-  const qp = quoteIdent(dialect, "payload");
-  const qr = quoteIdent(dialect, "revision");
-  const qc = quoteIdent(dialect, "content_hash");
   const queries: SendQuery[] = [];
   for (let i = 0; i < hashes.length; i += SQLITE_GET_CHUNK) {
     const chunk = hashes.slice(i, i + SQLITE_GET_CHUNK);
-    const placeholders = chunk.map(() => "?").join(", ");
     queries.push({
-      sql: `SELECT ${qh}, ${qp}, ${qr}, ${qc} FROM ${qtable} WHERE ${qs} = ? AND ${qh} IN (${placeholders})`,
+      sql: `${clause} ${qtable} WHERE ${qs} = ? AND ${qh} IN (${chunk.map(() => "?").join(", ")})`,
       params: [scope, ...chunk],
     });
   }
   return queries;
+}
+
+export function getManyQueries(
+  dialect: WireDialect,
+  qtable: string,
+  scope: string,
+  hashes: readonly string[]
+): SendQuery[] {
+  const cols = ["hash", "payload", "revision", "content_hash"]
+    .map((c) => quoteIdent(dialect, c))
+    .join(", ");
+  return byHashesQueries(dialect, qtable, `SELECT ${cols} FROM`, scope, hashes);
+}
+
+export function deleteHashesQueries(
+  dialect: WireDialect,
+  qtable: string,
+  scope: string,
+  hashes: readonly string[]
+): SendQuery[] {
+  return byHashesQueries(dialect, qtable, "DELETE FROM", scope, hashes);
 }
 
 export function upsertManyQueries(
@@ -292,17 +313,8 @@ export function upsertManyQueries(
   if (rows.length === 0) return [];
   const chunkSize =
     dialect === "sqlite" ? SQLITE_UPSERT_CHUNK : PG_MYSQL_UPSERT_CHUNK;
-  const cols = [
-    "scope",
-    "hash",
-    "revision",
-    "content_hash",
-    "schema_hash",
-    "rules_hash",
-    "payload",
-    "updated_at",
-  ].map((c) => quoteIdent(dialect, c));
-  const colList = cols.join(", ");
+  const colList = STORE_COLUMNS.map((c) => quoteIdent(dialect, c)).join(", ");
+  const updateCols = STORE_COLUMNS.slice(2);
   const queries: SendQuery[] = [];
 
   for (let start = 0; start < rows.length; start += chunkSize) {
@@ -323,7 +335,7 @@ export function upsertManyQueries(
       );
       tuples.push(
         dialect === "postgresql"
-          ? `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8})`
+          ? `(${STORE_COLUMNS.map((_, idx) => `$${base + idx + 1}`).join(", ")})`
           : "(?, ?, ?, ?, ?, ?, ?, ?)"
       );
     }
@@ -332,7 +344,7 @@ export function upsertManyQueries(
         mode === "insertOnly" ? "INSERT IGNORE INTO" : "INSERT INTO";
       const suffix =
         mode === "replace"
-          ? " ON DUPLICATE KEY UPDATE `revision` = VALUES(`revision`), `content_hash` = VALUES(`content_hash`), `schema_hash` = VALUES(`schema_hash`), `rules_hash` = VALUES(`rules_hash`), `payload` = VALUES(`payload`), `updated_at` = VALUES(`updated_at`)"
+          ? ` ON DUPLICATE KEY UPDATE ${updateCols.map((c) => `\`${c}\` = VALUES(\`${c}\`)`).join(", ")}`
           : "";
       queries.push({
         sql: `${prefix} ${qtable} (${colList}) VALUES ${tuples.join(", ")}${suffix}`,
@@ -341,7 +353,7 @@ export function upsertManyQueries(
     } else {
       const conflict =
         mode === "replace"
-          ? ' ON CONFLICT ("scope", "hash") DO UPDATE SET "revision" = EXCLUDED."revision", "content_hash" = EXCLUDED."content_hash", "schema_hash" = EXCLUDED."schema_hash", "rules_hash" = EXCLUDED."rules_hash", "payload" = EXCLUDED."payload", "updated_at" = EXCLUDED."updated_at"'
+          ? ` ON CONFLICT ("scope", "hash") DO UPDATE SET ${updateCols.map((c) => `"${c}" = EXCLUDED."${c}"`).join(", ")}`
           : ' ON CONFLICT ("scope", "hash") DO NOTHING';
       queries.push({
         sql: `INSERT INTO ${qtable} (${colList}) VALUES ${tuples.join(", ")}${conflict}`,
@@ -361,29 +373,25 @@ export function syncQueries(
   rows: readonly StoreRowInput[]
 ): SendQuery[] {
   if (dialect === "postgresql") {
-    const lockKey = JSON.stringify([schema ?? "", table, scope]);
     const lock: SendQuery = {
       sql: "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-      params: [lockKey],
+      params: [JSON.stringify([schema ?? "", table, scope])],
     };
-    if (rows.length === 0) {
-      return [
-        lock,
-        { sql: `DELETE FROM ${qtable} WHERE "scope" = $1`, params: [scope] },
-      ];
-    }
+    const cleanup: SendQuery =
+      rows.length === 0
+        ? { sql: `DELETE FROM ${qtable} WHERE "scope" = $1`, params: [scope] }
+        : {
+            sql: `DELETE FROM ${qtable} WHERE "scope" = $1 AND NOT ("hash" = ANY($2::text[]))`,
+            params: [scope, arrayLiteralText(rows.map((r) => r.hash))],
+          };
     return [
       lock,
-      {
-        sql: `DELETE FROM ${qtable} WHERE "scope" = $1 AND NOT ("hash" = ANY($2::text[]))`,
-        params: [scope, arrayLiteralText(rows.map((r) => r.hash))],
-      },
+      cleanup,
       ...upsertManyQueries("postgresql", qtable, rows, "replace"),
     ];
   }
-  const qs = quoteIdent(dialect, "scope");
   return [
-    { sql: `DELETE FROM ${qtable} WHERE ${qs} = ?`, params: [scope] },
+    clearScopeQuery(dialect, qtable, scope),
     ...upsertManyQueries(dialect, qtable, rows, "replace"),
   ];
 }
@@ -394,44 +402,10 @@ export function pruneExceptQuery(
   scope: string,
   revision: string
 ): SendQuery {
-  const qs = quoteIdent(dialect, "scope");
-  const qr = quoteIdent(dialect, "revision");
   return {
-    sql:
-      dialect === "postgresql"
-        ? `DELETE FROM ${qtable} WHERE ${qs} = $1 AND ${qr} <> $2`
-        : `DELETE FROM ${qtable} WHERE ${qs} = ? AND ${qr} <> ?`,
+    sql: `DELETE FROM ${qtable} WHERE ${quoteIdent(dialect, "scope")} = ${ph(dialect, 1)} AND ${quoteIdent(dialect, "revision")} <> ${ph(dialect, 2)}`,
     params: [scope, revision],
   };
-}
-
-export function deleteHashesQueries(
-  dialect: WireDialect,
-  qtable: string,
-  scope: string,
-  hashes: readonly string[]
-): SendQuery[] {
-  if (hashes.length === 0) return [];
-  if (dialect === "postgresql") {
-    return [
-      {
-        sql: `DELETE FROM ${qtable} WHERE "scope" = $1 AND "hash" = ANY($2::text[])`,
-        params: [scope, arrayLiteralText(hashes)],
-      },
-    ];
-  }
-  const qs = quoteIdent(dialect, "scope");
-  const qh = quoteIdent(dialect, "hash");
-  const queries: SendQuery[] = [];
-  for (let i = 0; i < hashes.length; i += SQLITE_GET_CHUNK) {
-    const chunk = hashes.slice(i, i + SQLITE_GET_CHUNK);
-    const placeholders = chunk.map(() => "?").join(", ");
-    queries.push({
-      sql: `DELETE FROM ${qtable} WHERE ${qs} = ? AND ${qh} IN (${placeholders})`,
-      params: [scope, ...chunk],
-    });
-  }
-  return queries;
 }
 
 export function clearScopeQuery(
@@ -439,12 +413,8 @@ export function clearScopeQuery(
   qtable: string,
   scope: string
 ): SendQuery {
-  const qs = quoteIdent(dialect, "scope");
   return {
-    sql:
-      dialect === "postgresql"
-        ? `DELETE FROM ${qtable} WHERE ${qs} = $1`
-        : `DELETE FROM ${qtable} WHERE ${qs} = ?`,
+    sql: `DELETE FROM ${qtable} WHERE ${quoteIdent(dialect, "scope")} = ${ph(dialect, 1)}`,
     params: [scope],
   };
 }
@@ -455,29 +425,24 @@ export function listQuery(
   scope: string,
   revision?: string
 ): SendQuery {
-  const qs = quoteIdent(dialect, "scope");
-  const qh = quoteIdent(dialect, "hash");
-  const qr = quoteIdent(dialect, "revision");
-  const qc = quoteIdent(dialect, "content_hash");
-  const qsh = quoteIdent(dialect, "schema_hash");
-  const qrh = quoteIdent(dialect, "rules_hash");
-  const qu = quoteIdent(dialect, "updated_at");
-  const select = `SELECT ${qh}, ${qr}, ${qc}, ${qsh}, ${qrh}, ${qu} FROM ${qtable}`;
-  if (revision === undefined) {
-    return {
-      sql:
-        dialect === "postgresql"
-          ? `${select} WHERE ${qs} = $1 ORDER BY ${qh} ASC`
-          : `${select} WHERE ${qs} = ? ORDER BY ${qh} ASC`,
-      params: [scope],
-    };
-  }
+  const q = (c: string) => quoteIdent(dialect, c);
+  const cols = [
+    "hash",
+    "revision",
+    "content_hash",
+    "schema_hash",
+    "rules_hash",
+    "updated_at",
+  ]
+    .map(q)
+    .join(", ");
+  const filter =
+    revision === undefined
+      ? `${q("scope")} = ${ph(dialect, 1)}`
+      : `${q("scope")} = ${ph(dialect, 1)} AND ${q("revision")} = ${ph(dialect, 2)}`;
   return {
-    sql:
-      dialect === "postgresql"
-        ? `${select} WHERE ${qs} = $1 AND ${qr} = $2 ORDER BY ${qh} ASC`
-        : `${select} WHERE ${qs} = ? AND ${qr} = ? ORDER BY ${qh} ASC`,
-    params: [scope, revision],
+    sql: `SELECT ${cols} FROM ${qtable} WHERE ${filter} ORDER BY ${q("hash")} ASC`,
+    params: revision === undefined ? [scope] : [scope, revision],
   };
 }
 
@@ -503,42 +468,37 @@ export function verifyActiveGuards(
   if (dialect === "postgresql") {
     const hashes = arrayLiteralText(entries.map((e) => e.hash));
     const contentHashes = arrayLiteralText(entries.map((e) => e.contentHash));
-    if (revision !== undefined) {
-      return [
-        {
-          check: `(SELECT COUNT(*) FROM ${qtable} WHERE "scope" = $1 AND "revision" = $2 AND ("hash", "content_hash") IN (SELECT * FROM unnest($3::text[], $4::text[]))) = $5`,
-          params: [scope, revision, hashes, contentHashes, entries.length],
-          message,
-          tag: "verifyActive",
-        },
-      ];
-    }
+    const params: unknown[] =
+      revision !== undefined
+        ? [scope, revision, hashes, contentHashes, entries.length]
+        : [scope, hashes, contentHashes, entries.length];
+    const [pRev, pH, pC, pLen] =
+      revision !== undefined
+        ? [' AND "revision" = $2', "$3", "$4", "$5"]
+        : ["", "$2", "$3", "$4"];
     return [
       {
-        check: `(SELECT COUNT(*) FROM ${qtable} WHERE "scope" = $1 AND ("hash", "content_hash") IN (SELECT * FROM unnest($2::text[], $3::text[]))) = $4`,
-        params: [scope, hashes, contentHashes, entries.length],
+        check: `(SELECT COUNT(*) FROM ${qtable} WHERE "scope" = $1${pRev} AND ("hash", "content_hash") IN (SELECT * FROM unnest(${pH}::text[], ${pC}::text[]))) = ${pLen}`,
+        params,
         message,
         tag: "verifyActive",
       },
     ];
   }
 
-  const qs = quoteIdent(dialect, "scope");
-  const qr = quoteIdent(dialect, "revision");
-  const qh = quoteIdent(dialect, "hash");
-  const qc = quoteIdent(dialect, "content_hash");
+  const q = (c: string) => quoteIdent(dialect, c);
   const guards: BatchGuard[] = [];
   for (let i = 0; i < entries.length; i += SQLITE_VERIFY_CHUNK) {
     const chunk = entries.slice(i, i + SQLITE_VERIFY_CHUNK);
     const params: unknown[] = [scope];
-    let where = `${qs} = ?`;
+    let where = `${q("scope")} = ?`;
     if (revision !== undefined) {
-      where += ` AND ${qr} = ?`;
+      where += ` AND ${q("revision")} = ?`;
       params.push(revision);
     }
     const pairs = chunk.map((entry) => {
       params.push(entry.hash, entry.contentHash);
-      return `(${qh} = ? AND ${qc} = ?)`;
+      return `(${q("hash")} = ? AND ${q("content_hash")} = ?)`;
     });
     params.push(chunk.length);
     guards.push({

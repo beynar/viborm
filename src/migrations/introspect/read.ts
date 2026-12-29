@@ -114,7 +114,7 @@ export async function readCatalog(
       refused.has(name) ||
       skippedViews.has(name) ||
       CONTROL.has(name) ||
-      isProgramStoreTable(name)
+      isProgramStoreTable(name, dialect)
     ) &&
     (tables === undefined || tables.includes(name));
   const VIEW_SKIP_REASON = "document declares tables only";
@@ -128,7 +128,7 @@ export async function readCatalog(
         name: table.name,
         reason: "VibORM migration control table",
       });
-    else if (isProgramStoreTable(table.name))
+    else if (isProgramStoreTable(table.name, dialect))
       skipped.push({
         kind: "table",
         name: table.name,

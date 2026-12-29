@@ -228,41 +228,42 @@ function hasLegacyDeferredRefusal(node: PlanAnswer): boolean {
   return Boolean(node.required) || shapeHasRefusedGate(node.shape);
 }
 
+export function normalizeBatchGuard(item: unknown, index: number): BatchGuard {
+  if (!isRecord(item)) refuseInput(`guard[${index}]`, "expects a guard object");
+  const hasCheck = own(item, "check") !== undefined;
+  const hasSql = own(item, "sql") !== undefined;
+  if (hasCheck === hasSql)
+    refuseInput(
+      `guard[${index}]`,
+      "must specify exactly one of 'check' or 'sql'"
+    );
+  const key = hasCheck ? "check" : "sql";
+  const text = own(item, key);
+  if (typeof text !== "string" || text.trim().length === 0)
+    refuseInput(`guard[${index}].${key}`, "expects a non-empty SQL string");
+  const params = own(item, "params");
+  if (params !== undefined && !Array.isArray(params))
+    refuseInput(`guard[${index}].params`, "expects an array");
+  const message = own(item, "message");
+  if (message !== undefined && typeof message !== "string")
+    refuseInput(`guard[${index}].message`, "expects a string");
+  const tag = own(item, "tag");
+  if (tag !== undefined && typeof tag !== "string")
+    refuseInput(`guard[${index}].tag`, "expects a string");
+  const isFailure = own(item, "isFailure");
+  if (hasCheck && isFailure !== undefined)
+    refuseInput(`guard[${index}].isFailure`, "is only valid on 'sql' guards");
+  if (hasSql && isFailure !== undefined && typeof isFailure !== "function")
+    refuseInput(`guard[${index}].isFailure`, "expects a function");
+  return item as BatchGuard;
+}
+
 function normalizeBatchGuards(
   given: RunManyOptions["guard"]
 ): readonly BatchGuard[] {
   if (given === undefined) return [];
   const list = Array.isArray(given) ? given : [given];
-  return mapOwn(list, (item, index) => {
-    if (!isRecord(item))
-      refuseInput(`guard[${index}]`, "expects a guard object");
-    const hasCheck = own(item, "check") !== undefined;
-    const hasSql = own(item, "sql") !== undefined;
-    if (hasCheck === hasSql)
-      refuseInput(
-        `guard[${index}]`,
-        "must specify exactly one of 'check' or 'sql'"
-      );
-    const key = hasCheck ? "check" : "sql";
-    const text = own(item, key);
-    if (typeof text !== "string" || text.trim().length === 0)
-      refuseInput(`guard[${index}].${key}`, "expects a non-empty SQL string");
-    const params = own(item, "params");
-    if (params !== undefined && !Array.isArray(params))
-      refuseInput(`guard[${index}].params`, "expects an array");
-    const message = own(item, "message");
-    if (message !== undefined && typeof message !== "string")
-      refuseInput(`guard[${index}].message`, "expects a string");
-    const tag = own(item, "tag");
-    if (tag !== undefined && typeof tag !== "string")
-      refuseInput(`guard[${index}].tag`, "expects a string");
-    const isFailure = own(item, "isFailure");
-    if (hasCheck && isFailure !== undefined)
-      refuseInput(`guard[${index}].isFailure`, "is only valid on 'sql' guards");
-    if (hasSql && isFailure !== undefined && typeof isFailure !== "function")
-      refuseInput(`guard[${index}].isFailure`, "expects a function");
-    return item as BatchGuard;
-  });
+  return mapOwn(list, normalizeBatchGuard);
 }
 
 function preambleQueryOf(
@@ -297,7 +298,9 @@ export async function run<TPlan extends Plan>(
   const { batch, offsets, target, read } = encode(
     plan,
     given[0] as Given,
-    given[1] as Given
+    given[1] as Given,
+    0,
+    sendTargetOf(send)?.target
   );
   assertSenderCompatible(send, target);
   const guards = plan.guards;
@@ -357,8 +360,11 @@ export async function runManyWithProof(
   if (!entries.length) return [];
   let dialect: WireDialect | undefined;
   let guardOffset = preambleGuards.length;
-  let batchHasWrites = false;
-  let batchHasDeferredRefusal = false;
+  let writePlan = -1;
+  let multipleWriters = false;
+  let deferredPlan = -1;
+  let multipleDeferred = false;
+  const sendTarget = sendTargetOf(send)?.target;
   const mergedGuards: MergedGuard[] = [];
   const rawGuards: RawGuardEntry[] = [];
   for (const [index, guard] of preambleGuards.entries()) {
@@ -400,7 +406,8 @@ export async function runManyWithProof(
         typedPlan,
         inputs as Given,
         server as Given,
-        guardOffset
+        guardOffset,
+        sendTarget
       );
       if (call.dialect !== (dialect ??= call.dialect))
         unsupported("A group expects plans of one dialect.");
@@ -420,8 +427,14 @@ export async function runManyWithProof(
         typedPlan.v >= 3
           ? typedPlan.deferredRefusal === true
           : hasLegacyDeferredRefusal(typedPlan.answer);
-      if (writes) batchHasWrites = true;
-      if (deferred) batchHasDeferredRefusal = true;
+      if (writes) {
+        if (writePlan === -1) writePlan = index;
+        else multipleWriters = true;
+      }
+      if (deferred) {
+        if (deferredPlan === -1) deferredPlan = index;
+        else multipleDeferred = true;
+      }
       const restoreBatch: SendQuery[] = [];
       if (!isLast && typedPlan.restore)
         for (const st of typedPlan.restore)
@@ -438,7 +451,11 @@ export async function runManyWithProof(
       return { ...call, restoreBatch };
     })
   );
-  if (batchHasWrites && batchHasDeferredRefusal)
+  if (
+    writePlan !== -1 &&
+    deferredPlan !== -1 &&
+    (multipleWriters || multipleDeferred || writePlan !== deferredPlan)
+  )
     unsupported(
       "Cannot combine write plans with decoder-only required or read-gated read plans in runMany; combine them in one multi-step define() program so failures roll back writes atomically."
     );
@@ -531,7 +548,8 @@ function encode(
   plan: Plan,
   inputs: Given = {},
   server: Given = {},
-  guardOffset = 0
+  guardOffset = 0,
+  sendTarget?: ProgramTarget
 ) {
   const version = (plan as { v?: unknown } | undefined)?.v;
   if (version !== 1 && version !== 2 && version !== 3)
@@ -546,7 +564,10 @@ function encode(
   const chosen: string[] = [];
   for (const choice of plan.choices ?? [])
     chosen.push(decide(choice, values, chosen));
-  const byNumber = plan.target === "d1" || Boolean(plan.numbered);
+  const byNumber =
+    sendTarget === "sqlite"
+      ? false
+      : plan.target === "d1" || Boolean(plan.numbered);
   const [yes, no] = literalsOf(dialect);
   const { binds } = prepared;
   const emit = (
@@ -1136,8 +1157,20 @@ function admitType(
         return false;
       });
     case "vector": {
+      if (!Array.isArray(value)) return refuse("an array");
+      const len = value.length;
+      // biome-ignore lint/suspicious/noBitwiseOperators: exact JS uint32 array length check without coercion
+      if (typeof len !== "number" || len >>> 0 !== len)
+        return refuse("an array");
+      if (slot.dimension !== undefined && len !== slot.dimension)
+        return refuse(`a vector of ${slot.dimension} dimensions`);
       const storage = slot.vectorStorage;
-      const vector = mapArray(value, path, (member, index) => {
+      const vector = new Array<number>(len);
+      for (let index = 0; index < len; index++) {
+        const desc = Object.getOwnPropertyDescriptor(value, index);
+        if (!(desc && "value" in desc))
+          refuseInput(`${path}[${index}]`, "expects an own data element");
+        const member = desc.value;
         if (typeof member !== "number" || !Number.isFinite(member))
           refuseInput(`${path}[${index}]`, "expects a finite number");
         if (storage === "halfvec" && Math.abs(member) > HALFVEC_MAX_FINITE)
@@ -1147,10 +1180,8 @@ function admitType(
           );
         if (storage === "vector" && !Number.isFinite(Math.fround(member)))
           refuseInput(`${path}[${index}]`, "expects a finite float32 value");
-        return member === 0 ? 0 : member;
-      });
-      if (slot.dimension !== undefined && vector.length !== slot.dimension)
-        refuse(`a vector of ${slot.dimension} dimensions`);
+        vector[index] = member === 0 ? 0 : member;
+      }
       return vector;
     }
     case "decimal": {

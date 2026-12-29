@@ -12,6 +12,7 @@ import {
   guardProofOf,
   isPlanWriteBearing,
   mapOwn,
+  normalizeBatchGuard,
   runManyWithProof,
 } from "./run";
 import { sendTargetOf } from "./send";
@@ -28,6 +29,7 @@ import {
 } from "./store-cache";
 import {
   canonicalEnvelopeString,
+  canonicalJson,
   copySecretBytes,
   decodeStoredPayload,
   deriveSecretMaterial,
@@ -58,7 +60,7 @@ import {
   validateStoreKey,
   verifyActiveGuards,
 } from "./store-sql";
-import { validatePlanBody } from "./store-validate";
+import { deepFreezeClone, validatePlanBody } from "./store-validate";
 import type {
   AnyPlanEntry,
   BatchGuard,
@@ -261,6 +263,10 @@ export interface StoredRunner<
     hash: K,
     ...args: PlanArguments<PlanOf<TPrograms[K]>>
   ): Promise<PlanResult<PlanOf<TPrograms[K]>>>;
+  exec<K extends keyof TPrograms & string>(
+    hash: K,
+    build: (meta: TMeta | undefined) => PlanArguments<PlanOf<TPrograms[K]>>
+  ): Promise<PlanResult<PlanOf<TPrograms[K]>>>;
   many<const TEntries extends readonly StoredManyEntry<TPrograms, TMeta>[]>(
     entries: TEntries,
     options?: StoredCallOptions
@@ -315,8 +321,7 @@ function unwrapPlanSource(input: ProgramOrPlan): {
 function isSaveInputObject<TMeta>(
   value: ProgramOrPlan | StoredSaveInput<TMeta>
 ): value is StoredSaveInput<TMeta> {
-  if (!(isRecord(value) && "plan" in value)) return false;
-  return "meta" in value || "revision" in value;
+  return isRecord(value) && "plan" in value;
 }
 
 function normalizeSaveEntries<TMeta>(
@@ -408,48 +413,66 @@ function sumRowCounts(results: readonly SendResult[]): number | undefined {
   return seen ? total : undefined;
 }
 
+interface NormalizedStoredGuard {
+  readonly guard: BatchGuard;
+  readonly retryOnStale: boolean;
+}
+
 function normalizeStoredGuards(
   given: StoredGuard | readonly StoredGuard[] | undefined
-): readonly StoredGuard[] {
+): readonly NormalizedStoredGuard[] {
   if (given === undefined) return [];
   const list = Array.isArray(given) ? given : [given];
   return mapOwn(list, (item, index) => {
-    if (!isRecord(item))
-      throw new ProgramError(
-        "INVALID_INPUT",
-        `guard[${index}] expects a guard object.`
-      );
-    if (
-      "sql" in item &&
-      item.sql !== undefined &&
-      "retryOnStale" in item &&
-      item.retryOnStale !== undefined
-    ) {
-      throw new ProgramError(
-        "INVALID_INPUT",
-        `guard[${index}]: raw { sql } guards do not support retryOnStale; use a declarative { check } guard instead.`
-      );
+    const validated = normalizeBatchGuard(item, index);
+    const hasSql = "sql" in validated && validated.sql !== undefined;
+    const retryOnStale = Object.hasOwn(item, "retryOnStale")
+      ? (item as Record<string, unknown>).retryOnStale
+      : undefined;
+    if (retryOnStale !== undefined) {
+      if (hasSql)
+        throw new ProgramError(
+          "INVALID_INPUT",
+          `guard[${index}]: raw { sql } guards do not support retryOnStale; use a declarative { check } guard instead.`
+        );
+      if (typeof retryOnStale !== "boolean")
+        throw new ProgramError(
+          "INVALID_INPUT",
+          `guard[${index}].retryOnStale expects a boolean.`
+        );
     }
-    return item as StoredGuard;
+    const guard: BatchGuard = hasSql
+      ? {
+          sql: validated.sql!,
+          ...(validated.params !== undefined && { params: validated.params }),
+          ...(validated.message !== undefined && {
+            message: validated.message,
+          }),
+          ...(validated.tag !== undefined && { tag: validated.tag }),
+          ...(validated.isFailure !== undefined && {
+            isFailure: validated.isFailure,
+          }),
+        }
+      : {
+          check: validated.check!,
+          ...(validated.params !== undefined && { params: validated.params }),
+          ...(validated.message !== undefined && {
+            message: validated.message,
+          }),
+          ...(validated.tag !== undefined && { tag: validated.tag }),
+        };
+    return { guard, retryOnStale: retryOnStale === true };
   });
 }
 
-function toBatchGuard(guard: StoredGuard): BatchGuard {
-  if ("sql" in guard && guard.sql !== undefined) {
-    return {
-      sql: guard.sql,
-      ...(guard.params !== undefined && { params: guard.params }),
-      ...(guard.message !== undefined && { message: guard.message }),
-      ...(guard.tag !== undefined && { tag: guard.tag }),
-      ...(guard.isFailure !== undefined && { isFailure: guard.isFailure }),
-    };
-  }
-  return {
-    check: guard.check!,
-    ...(guard.params !== undefined && { params: guard.params }),
-    ...(guard.message !== undefined && { message: guard.message }),
-    ...(guard.tag !== undefined && { tag: guard.tag }),
-  };
+function freezeMeta<TMeta>(
+  meta: TMeta | undefined,
+  fromJson: boolean
+): TMeta | undefined {
+  if (meta === undefined) return undefined;
+  return deepFreezeClone(
+    fromJson ? meta : (JSON.parse(canonicalJson(meta)) as TMeta)
+  );
 }
 
 /**
@@ -594,6 +617,66 @@ export function stored<
     }
   };
 
+  const withMissingTableFallback = async <T>(
+    action: () => Promise<T>,
+    fallback: () => T | Promise<T>
+  ): Promise<T> => {
+    try {
+      return await action();
+    } catch (error) {
+      if (isMissingStoreTable(error, dialect, table, schema)) {
+        bootstrapped = false;
+        return fallback();
+      }
+      throw error;
+    }
+  };
+
+  const encodeEntry = async (
+    hash: string,
+    programOrPlan: ProgramOrPlan,
+    revision: string,
+    meta: TMeta | undefined,
+    material: SecretMaterial | undefined,
+    now: number
+  ): Promise<{
+    readonly row: StoreRowInput;
+    readonly body: PlanBody;
+    readonly frozenMeta: TMeta | undefined;
+  }> => {
+    const { raw, schemaHash, rulesHash } = unwrapPlanSource(programOrPlan);
+    const body = validatePlanBody(stripPlan(raw), {
+      hash,
+      expectedDialect: dialect,
+      expectedTarget,
+    });
+    const frozenMeta = freezeMeta(meta, false);
+    const { payload, contentHash } = await encodeStoredPayload(
+      body,
+      frozenMeta,
+      {
+        scope,
+        hash,
+        revision,
+        material,
+      }
+    );
+    return {
+      row: {
+        scope,
+        hash,
+        revision,
+        contentHash,
+        schemaHash,
+        rulesHash,
+        payload,
+        updatedAt: now,
+      },
+      body,
+      frozenMeta,
+    };
+  };
+
   const prepareRows = async (
     entries: readonly {
       readonly hash: string;
@@ -614,59 +697,25 @@ export function stored<
     const summaries: { readonly hash: string; readonly contentHash: string }[] =
       [];
     for (const entry of entries) {
-      const { raw, schemaHash, rulesHash } = unwrapPlanSource(
-        entry.programOrPlan
-      );
-      const body = validatePlanBody(stripPlan(raw), {
-        hash: entry.hash,
-        expectedDialect: dialect,
-        expectedTarget,
-      });
-      const { payload, contentHash } = await encodeStoredPayload(
-        body,
+      const { row } = await encodeEntry(
+        entry.hash,
+        entry.programOrPlan,
+        entry.revision,
         entry.meta,
-        {
-          scope,
-          hash: entry.hash,
-          revision: entry.revision,
-          material,
-        }
+        material,
+        now
       );
-      rows.push({
-        scope,
-        hash: entry.hash,
-        revision: entry.revision,
-        contentHash,
-        schemaHash,
-        rulesHash,
-        payload,
-        updatedAt: now,
-      });
-      summaries.push({ hash: entry.hash, contentHash });
+      rows.push(row);
+      summaries.push({ hash: row.hash, contentHash: row.contentHash });
     }
     return { rows, summaries };
   };
 
-  const loadFromDb = async (
-    hashes: readonly string[],
-    allowOnMiss: boolean
-  ): Promise<Map<string, CachedPlanEntry<TMeta>>> => {
-    const unique = [...new Set(hashes)];
-    const material = await getMaterial();
-    const found = new Map<string, CachedPlanEntry<TMeta>>();
-    const queries = getManyQueries(dialect, qtable, scope, unique);
-    let results: readonly SendResult[] = [];
-    try {
-      results = await send(queries);
-    } catch (error) {
-      if (isMissingStoreTable(error, dialect, table, schema)) {
-        bootstrapped = false;
-        results = [];
-      } else {
-        throw error;
-      }
-    }
-
+  const decodeRowsInto = async (
+    results: readonly SendResult[],
+    target: Map<string, CachedPlanEntry<TMeta>>,
+    material: SecretMaterial | undefined
+  ): Promise<void> => {
     for (const res of results) {
       for (const row of res.rows) {
         const hash = decodeStoreText(row.hash);
@@ -685,79 +734,81 @@ export function stored<
           expectedDialect: dialect,
           expectedTarget,
         });
-        found.set(hash, {
+        target.set(hash, {
           hash,
           plan,
-          meta: meta as TMeta | undefined,
+          meta: freezeMeta(meta as TMeta | undefined, true),
           revision,
           contentHash,
           bytes: estimateEntryBytes(rawPayload, hash),
         });
       }
     }
+  };
+
+  const loadFromDb = async (
+    hashes: readonly string[],
+    allowOnMiss: boolean
+  ): Promise<Map<string, CachedPlanEntry<TMeta>>> => {
+    const unique = [...new Set(hashes)];
+    const material = await getMaterial();
+    const found = new Map<string, CachedPlanEntry<TMeta>>();
+    const results = await withMissingTableFallback(
+      () => send(getManyQueries(dialect, qtable, scope, unique)),
+      () => [] as readonly SendResult[]
+    );
+    await decodeRowsInto(results, found, material);
 
     const stillMissing = unique.filter((h) => !found.has(h));
     if (stillMissing.length > 0 && allowOnMiss && options.onMiss) {
       const produced = await options.onMiss(stillMissing);
       if (isRecord(produced)) {
         const toPersist: StoreRowInput[] = [];
+        const staged = new Map<string, CachedPlanEntry<TMeta>>();
         const now = Date.now();
         for (const hash of stillMissing) {
           const entry = produced[hash];
           if (entry === undefined) continue;
           const isObj = isSaveInputObject(entry);
-          const source = isObj ? entry.plan : entry;
-          const meta = isObj ? entry.meta : undefined;
           const rev = validateStoreKey(
             (isObj ? entry.revision : undefined) ?? defaultRevision ?? "",
             "revision",
             MAX_REVISION_BYTES,
             true
           );
-          const { raw, schemaHash, rulesHash } = unwrapPlanSource(source);
-          const plan = validatePlanBody(stripPlan(raw), {
+          const { row, body, frozenMeta } = await encodeEntry(
             hash,
-            expectedDialect: dialect,
-            expectedTarget,
-          });
-          const { payload, contentHash } = await encodeStoredPayload(
-            plan,
-            meta,
-            {
-              scope,
-              hash,
-              revision: rev,
-              material,
-            }
+            isObj ? entry.plan : entry,
+            rev,
+            isObj ? entry.meta : undefined,
+            material,
+            now
           );
-          toPersist.push({
-            scope,
+          toPersist.push(row);
+          staged.set(hash, {
             hash,
+            plan: body,
+            meta: frozenMeta,
             revision: rev,
-            contentHash,
-            schemaHash,
-            rulesHash,
-            payload,
-            updatedAt: now,
-          });
-          found.set(hash, {
-            hash,
-            plan,
-            meta,
-            revision: rev,
-            contentHash,
+            contentHash: row.contentHash,
             bytes: estimateEntryBytes(
-              canonicalEnvelopeString(plan, meta),
+              canonicalEnvelopeString(body, frozenMeta),
               hash
             ),
           });
         }
         if (toPersist.length > 0) {
-          // Non-authoritative lazy population: INSERT ... DO NOTHING / INSERT IGNORE
-          // guarantees a slow onMiss compilation NEVER overwrites a newer deployment.
-          await executeWrite(
+          const writeResults = await executeWrite(
             upsertManyQueries(dialect, qtable, toPersist, "insertOnly")
           );
+          if (sumRowCounts(writeResults) === toPersist.length) {
+            for (const [h, item] of staged) found.set(h, item);
+          } else {
+            const reRead = await send(
+              getManyQueries(dialect, qtable, scope, [...staged.keys()])
+            );
+            await decodeRowsInto(reRead, found, material);
+          }
         }
       }
     }
@@ -855,13 +906,7 @@ export function stored<
       const allBatchGuards: BatchGuard[] = [];
       const retryableGuards = new Set<BatchGuard>();
 
-      for (const g of [...runnerGuards, ...callGuards]) {
-        const bg = toBatchGuard(g);
-        allBatchGuards.push(bg);
-        if ("check" in g && g.check !== undefined && g.retryOnStale === true)
-          retryableGuards.add(bg);
-      }
-
+      // Prepend internal freshness checks before caller guards so staleness is detected first.
       if (effectiveVerifyActive) {
         const activeChecks = uniqueHashes.map((hash) => {
           const entry = resolvedMap.get(hash)!;
@@ -878,6 +923,11 @@ export function stored<
           allBatchGuards.push(ag);
           retryableGuards.add(ag);
         }
+      }
+
+      for (const { guard, retryOnStale } of [...runnerGuards, ...callGuards]) {
+        allBatchGuards.push(guard);
+        if (retryOnStale) retryableGuards.add(guard);
       }
 
       const dispatchToken = {};
@@ -917,21 +967,15 @@ export function stored<
     ensureTable,
 
     async save(hash, programOrPlan, saveOpts) {
-      const normalized = normalizeSaveEntries<TMeta>(
-        [
-          {
-            hash,
-            plan: programOrPlan,
-            revision: saveOpts?.revision,
-            meta: saveOpts?.meta,
-          },
-        ],
-        defaultRevision ?? ""
-      );
-      const { rows, summaries } = await prepareRows(normalized);
-      await executeWrite(upsertManyQueries(dialect, qtable, rows, "replace"));
-      await evictSyncOrAsync([summaries[0]!.hash]);
-      return summaries[0]!;
+      const [summary] = await runner.saveMany([
+        {
+          hash,
+          plan: programOrPlan,
+          revision: saveOpts?.revision,
+          meta: saveOpts?.meta,
+        },
+      ]);
+      return summary!;
     },
 
     async saveMany(entries, saveOpts) {
@@ -969,20 +1013,19 @@ export function stored<
         MAX_REVISION_BYTES,
         false
       );
-      try {
-        const res = await send([
-          pruneExceptQuery(dialect, qtable, scope, validRev),
-        ]);
-        await evictSyncOrAsync();
-        return sumRowCounts(res);
-      } catch (error) {
-        if (isMissingStoreTable(error, dialect, table, schema)) {
-          bootstrapped = false;
+      return withMissingTableFallback(
+        async () => {
+          const res = await send([
+            pruneExceptQuery(dialect, qtable, scope, validRev),
+          ]);
+          await evictSyncOrAsync();
+          return sumRowCounts(res);
+        },
+        async () => {
           await evictSyncOrAsync();
           return 0;
         }
-        throw error;
-      }
+      );
     },
 
     async delete(hashes) {
@@ -993,35 +1036,33 @@ export function stored<
         ),
       ];
       if (valid.length === 0) return 0;
-      try {
-        const res = await send(
-          deleteHashesQueries(dialect, qtable, scope, valid)
-        );
-        await evictSyncOrAsync(valid);
-        return sumRowCounts(res);
-      } catch (error) {
-        if (isMissingStoreTable(error, dialect, table, schema)) {
-          bootstrapped = false;
+      return withMissingTableFallback(
+        async () => {
+          const res = await send(
+            deleteHashesQueries(dialect, qtable, scope, valid)
+          );
+          await evictSyncOrAsync(valid);
+          return sumRowCounts(res);
+        },
+        async () => {
           await evictSyncOrAsync(valid);
           return 0;
         }
-        throw error;
-      }
+      );
     },
 
     async clear() {
-      try {
-        const res = await send([clearScopeQuery(dialect, qtable, scope)]);
-        await evictSyncOrAsync();
-        return sumRowCounts(res);
-      } catch (error) {
-        if (isMissingStoreTable(error, dialect, table, schema)) {
-          bootstrapped = false;
+      return withMissingTableFallback(
+        async () => {
+          const res = await send([clearScopeQuery(dialect, qtable, scope)]);
+          await evictSyncOrAsync();
+          return sumRowCounts(res);
+        },
+        async () => {
           await evictSyncOrAsync();
           return 0;
         }
-        throw error;
-      }
+      );
     },
 
     async list(revision) {
@@ -1029,23 +1070,22 @@ export function stored<
         revision !== undefined
           ? validateStoreKey(revision, "revision", MAX_REVISION_BYTES, true)
           : undefined;
-      try {
-        const [res] = await send([listQuery(dialect, qtable, scope, validRev)]);
-        return res!.rows.map((row) => ({
-          hash: decodeStoreText(row.hash),
-          revision: decodeStoreText(row.revision),
-          contentHash: decodeStoreText(row.content_hash),
-          schemaHash: decodeNullableText(row.schema_hash),
-          rulesHash: decodeNullableText(row.rules_hash),
-          updatedAt: decodeUpdatedAt(row.updated_at),
-        }));
-      } catch (error) {
-        if (isMissingStoreTable(error, dialect, table, schema)) {
-          bootstrapped = false;
-          return [];
-        }
-        throw error;
-      }
+      return withMissingTableFallback(
+        async () => {
+          const [res] = await send([
+            listQuery(dialect, qtable, scope, validRev),
+          ]);
+          return res!.rows.map((row) => ({
+            hash: decodeStoreText(row.hash),
+            revision: decodeStoreText(row.revision),
+            contentHash: decodeStoreText(row.content_hash),
+            schemaHash: decodeNullableText(row.schema_hash),
+            rulesHash: decodeNullableText(row.rules_hash),
+            updatedAt: decodeUpdatedAt(row.updated_at),
+          }));
+        },
+        () => []
+      );
     },
 
     async resolve(hash) {

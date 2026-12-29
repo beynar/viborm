@@ -12,15 +12,18 @@ import type { MigrationDriver } from "./drivers";
 import { assertProgramStoreIsolation } from "./target";
 import type { SchemaSnapshot } from "./types";
 
-export function withoutControlTables(snapshot: SchemaSnapshot): SchemaSnapshot {
-  assertProgramStoreIsolation(snapshot);
+export function withoutControlTables(
+  snapshot: SchemaSnapshot,
+  dialect?: string
+): SchemaSnapshot {
+  assertProgramStoreIsolation(snapshot, dialect);
   return {
     ...snapshot,
     tables: snapshot.tables.filter(
       (table) =>
         table.name !== CONTROL_TABLES.state &&
         table.name !== CONTROL_TABLES.log &&
-        !isProgramStoreTable(table.name)
+        !isProgramStoreTable(table.name, dialect)
     ),
   };
 }
@@ -30,6 +33,7 @@ export async function introspectManaged(
   driver: MigrationDriver
 ): Promise<SchemaSnapshot> {
   return withoutControlTables(
-    await driver.introspect((sql, params) => producer._executeRaw(sql, params))
+    await driver.introspect((sql, params) => producer._executeRaw(sql, params)),
+    driver.dialect
   );
 }

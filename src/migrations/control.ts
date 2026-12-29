@@ -350,7 +350,8 @@ export async function readPostgresDecision(
   if (rawSnap !== undefined) {
     try {
       liveSnapshot = withoutControlTables(
-        selectManagedSnapshot(rawSnap, driver.target)
+        selectManagedSnapshot(rawSnap, driver.target),
+        driver.dialect
       );
     } catch {
       liveSnapshot = undefined;

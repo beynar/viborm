@@ -981,4 +981,100 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
     // array_contains wraps string as a JSON array element for PG `@>`
     expect(stmt.params).toContain('["red"]');
   });
+
+  test("v3 wire gating covers standalone array_contains and literal-origin distance bounds; vector rejects indexed getters", async () => {
+    // Standalone JSON array_contains (requires jsonArrayWrap) -> wire v3
+    const standaloneArrayContains = define(
+      pgDb,
+      { input: { tag: "string" } },
+      ({ db, input }) =>
+        db.place.findMany({
+          where: { meta: { path: ["tags"], array_contains: input.tag } },
+          select: { id: true },
+        })
+    );
+    expect(standaloneArrayContains.plan.v).toBe(3);
+
+    // Standalone literal-origin where.distance with numeric bound (requires nonNegative on number) -> wire v3
+    const literalOriginDist = define(
+      pgDb,
+      { input: { maxM: "number" } },
+      ({ db, input }) =>
+        db.place.findMany({
+          where: {
+            loc: {
+              distance: {
+                to: { longitude: 0, latitude: 0 },
+                lte: input.maxM,
+              },
+            },
+          },
+          select: { id: true },
+        })
+    );
+    expect(literalOriginDist.plan.v).toBe(3);
+
+    // Unchanged plain scalar read stays v1
+    const plainRead = define(
+      pgDb,
+      { input: { id: "string" } },
+      ({ db, input }) =>
+        db.place.findMany({ where: { id: input.id }, select: { id: true } })
+    );
+    expect(plainRead.plan.v).toBe(1);
+
+    // Vector admission refuses indexed getters WITHOUT invoking them, plus sparse arrays & non-arrays
+    const vecPlan = define(
+      pgDb,
+      { input: { q: { type: "vector", dimension: 3 } } },
+      ({ db, input }) =>
+        db.place.findMany({
+          where: { embedding: input.q },
+          select: { id: true },
+        })
+    ).plan;
+
+    let getterInvoked = false;
+    const withGetter = [1, 2, 3];
+    Object.defineProperty(withGetter, 1, {
+      get() {
+        getterInvoked = true;
+        return 2;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    const getterErr = await run(captureSql().send, vecPlan, {
+      q: withGetter,
+    }).catch((e) => e);
+    expect(isProgramError(getterErr)).toBe(true);
+    if (isProgramError(getterErr)) expect(getterErr.code).toBe("INVALID_INPUT");
+    expect(getterInvoked).toBe(false);
+
+    // Sparse array hole refused
+    // biome-ignore lint/suspicious/noSparseArray: intentional sparse array test
+    const sparse = [1, , 3] as number[];
+    const sparseErr = await run(captureSql().send, vecPlan, {
+      q: sparse,
+    }).catch((e) => e);
+    expect(isProgramError(sparseErr)).toBe(true);
+    if (isProgramError(sparseErr)) expect(sparseErr.code).toBe("INVALID_INPUT");
+
+    // Non-array and invalid Proxy length refused
+    for (const bad of [
+      "not-array",
+      new Proxy([1, 2, 3], {
+        get(target, prop, receiver) {
+          if (prop === "length") return -1;
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    ]) {
+      const err = await run(captureSql().send, vecPlan, {
+        q: bad as unknown as number[],
+      }).catch((e) => e);
+      expect(isProgramError(err)).toBe(true);
+      if (isProgramError(err)) expect(err.code).toBe("INVALID_INPUT");
+    }
+  });
 });
