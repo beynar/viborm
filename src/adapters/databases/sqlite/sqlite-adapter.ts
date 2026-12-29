@@ -962,7 +962,7 @@ function createSqliteGeoPoint(adapter: SQLiteAdapter): GeoPointSql {
     adapter.json.numberAtPath(point, ["latitude"]);
   return {
     value: (pointLongitude, pointLatitude) =>
-      sql`json_object('longitude', ${adapter.json.document(adapter.json.number(pointLongitude))}, 'latitude', ${adapter.json.document(adapter.json.number(pointLatitude))})`,
+      sql`CASE WHEN ${pointLongitude} IS NULL OR ${pointLatitude} IS NULL THEN NULL ELSE json_object('longitude', ${adapter.json.document(sql`printf(${sql.raw(`'${SQLITE_BINARY64_FORMAT}'`)}, ${pointLongitude})`)}, 'latitude', ${adapter.json.document(sql`printf(${sql.raw(`'${SQLITE_BINARY64_FORMAT}'`)}, ${pointLatitude})`)}) END`,
     longitude,
     latitude,
     ...createGeoPointCoordinatePredicates(

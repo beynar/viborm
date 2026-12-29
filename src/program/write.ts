@@ -40,7 +40,6 @@ import type { Asked } from "./compile";
 import type { Extended } from "./extension";
 import { callInstant, generated, put, requireWritable } from "./payload";
 import type { ProgramQueries } from "./queries";
-import { columnOf } from "./samples";
 import type { Kept, Script } from "./script";
 import { Branch } from "./statement";
 import { refuseStep } from "./step";
@@ -244,7 +243,7 @@ class StepWriter extends Writer {
   #instant(model: AnyModel, field: string): Token {
     const { reader } = this.#step.script;
     return callInstant(
-      columnOf(reader.physical(model, field).scalar),
+      reader.columnOf(reader.physical(model, field).scalar),
       `${nameOf(model)}.${field}`
     );
   }

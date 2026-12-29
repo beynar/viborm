@@ -7,7 +7,10 @@
  * (`wire-encode.ts`) and how its rows are read (`decoder.ts`).
  */
 import { arrayLiteralText } from "@adapters/shared/array-literal";
-import { ASSERTION_SENTINEL } from "@adapters/shared/assertion-sentinel";
+import {
+  ASSERTION_SENTINEL,
+  guardFailureSql,
+} from "@adapters/shared/assertion-sentinel";
 import { holdsCondition } from "@adapters/shared/condition-holds";
 import {
   admitWireDecimal,
@@ -29,6 +32,7 @@ import {
 } from "@query-engine/raptor3/shared/decoder";
 import { gatedDocument } from "@query-engine/raptor3/shared/gated-decoder";
 import { hexToBytes } from "@validation/primitives/binary-shapes";
+import { canonicalGeoPoint } from "@validation/primitives/geo-point-core";
 import {
   canonicalizeId,
   describeIdDomain,
@@ -64,8 +68,10 @@ import {
   type ProgramErrorCode,
   type ProgramErrorMeta,
 } from "./error";
+import { isCommitPhaseError, sendTargetOf } from "./send";
 import type {
   AnyPlanEntry,
+  BatchGuard,
   BoundSlot,
   EntryResult,
   Fragment,
@@ -89,6 +95,7 @@ import type {
   PlanScopes,
   PlanShape,
   ProgramTarget,
+  RunManyOptions,
   Send,
   SendQuery,
   SendResult,
@@ -136,6 +143,145 @@ interface Prepared {
 
 const preparedPlans = new WeakMap<Plan, Prepared>();
 
+/** Private provenance proving a `GUARD_FAILED` error came from declarative guard attribution of a specific dispatch. */
+export interface DeclarativeGuardProof {
+  readonly dispatch: object;
+  readonly guard: BatchGuard;
+  readonly index: number;
+}
+
+const attributedGuards = new WeakMap<ProgramError, DeclarativeGuardProof>();
+
+export const guardProofOf = (
+  error: ProgramError
+): DeclarativeGuardProof | undefined => attributedGuards.get(error);
+
+type MergedGuard =
+  | {
+      readonly batchGuard: true;
+      readonly index: number;
+      readonly guard: BatchGuard;
+      readonly message: string;
+      readonly tag?: string;
+    }
+  | {
+      readonly batchGuard?: false;
+      readonly guard: PlanGuard;
+      readonly plan?: number;
+      readonly active: boolean;
+    }
+  | undefined;
+
+interface RawGuardEntry {
+  readonly index: number;
+  readonly guard: Extract<BatchGuard, { readonly sql: string }>;
+}
+
+const HALFVEC_MAX_FINITE = 65_504;
+const LEGACY_SELECT_START = /^\s*select\b/i;
+const LEGACY_VECTOR_TUNING = /set_config\('(?:hnsw|ivfflat)\./;
+
+function assertSenderCompatible(send: Send, target: ProgramTarget): void {
+  const sender = sendTargetOf(send);
+  if (!sender) return;
+  const planDialect = TARGETS[target].dialect;
+  if (sender.dialect !== planDialect)
+    unsupported(
+      `Plan target '${target}' (${planDialect}) is incompatible with ${sender.target} sender (${sender.dialect}).`
+    );
+  if (sender.target === "d1" && target !== "d1")
+    unsupported("D1 sender requires a plan compiled for target 'd1'.");
+}
+
+function isLegacyReadOnly(plan: Plan): boolean {
+  return plan.statements.every((st) => {
+    if (!Array.isArray(st) || st.length === 0) return false;
+    const first = st[0];
+    return typeof first === "string" && LEGACY_SELECT_START.test(first);
+  });
+}
+
+/** Whether `plan` performs (or, for legacy v1/v2 plans, may perform) database writes. */
+export const isPlanWriteBearing = (plan: Plan): boolean =>
+  plan.v >= 3 ? plan.writes === true : !isLegacyReadOnly(plan);
+
+function shapeHasRefusedGate(shape: PlanShape): boolean {
+  if (typeof shape === "string" || "type" in shape) return false;
+  if ("fields" in shape) {
+    if (shape.gated)
+      for (const entry of Object.values(shape.gated))
+        if (entry.refused !== undefined) return true;
+    return Object.values(shape.fields).some(shapeHasRefusedGate);
+  }
+  if ("arms" in shape)
+    return Object.values(shape.arms).some(shapeHasRefusedGate);
+  return shapeHasRefusedGate(shape.row);
+}
+
+function hasLegacyDeferredRefusal(node: PlanAnswer): boolean {
+  if (node.as === "void" || node.as === "count") return false;
+  if (node.as === "record")
+    return node.entries.some(([, child]) => hasLegacyDeferredRefusal(child));
+  if (node.as === "tuple") return node.items.some(hasLegacyDeferredRefusal);
+  if (node.as === "cases")
+    return node.arms.some(([, child]) => hasLegacyDeferredRefusal(child));
+  return Boolean(node.required) || shapeHasRefusedGate(node.shape);
+}
+
+function normalizeBatchGuards(
+  given: RunManyOptions["guard"]
+): readonly BatchGuard[] {
+  if (given === undefined) return [];
+  const list = Array.isArray(given) ? given : [given];
+  return mapOwn(list, (item, index) => {
+    if (!isRecord(item))
+      refuseInput(`guard[${index}]`, "expects a guard object");
+    const hasCheck = own(item, "check") !== undefined;
+    const hasSql = own(item, "sql") !== undefined;
+    if (hasCheck === hasSql)
+      refuseInput(
+        `guard[${index}]`,
+        "must specify exactly one of 'check' or 'sql'"
+      );
+    const key = hasCheck ? "check" : "sql";
+    const text = own(item, key);
+    if (typeof text !== "string" || text.trim().length === 0)
+      refuseInput(`guard[${index}].${key}`, "expects a non-empty SQL string");
+    const params = own(item, "params");
+    if (params !== undefined && !Array.isArray(params))
+      refuseInput(`guard[${index}].params`, "expects an array");
+    const message = own(item, "message");
+    if (message !== undefined && typeof message !== "string")
+      refuseInput(`guard[${index}].message`, "expects a string");
+    const tag = own(item, "tag");
+    if (tag !== undefined && typeof tag !== "string")
+      refuseInput(`guard[${index}].tag`, "expects a string");
+    const isFailure = own(item, "isFailure");
+    if (hasCheck && isFailure !== undefined)
+      refuseInput(`guard[${index}].isFailure`, "is only valid on 'sql' guards");
+    if (hasSql && isFailure !== undefined && typeof isFailure !== "function")
+      refuseInput(`guard[${index}].isFailure`, "expects a function");
+    return item as BatchGuard;
+  });
+}
+
+function preambleQueryOf(
+  guard: BatchGuard,
+  dialect: WireDialect,
+  index: number
+): SendQuery {
+  const params = guard.params ? mapOwn(guard.params, (value) => value) : [];
+  if ("sql" in guard && guard.sql !== undefined)
+    return { sql: guard.sql, params };
+  const failure = guardFailureSql(dialect, `'__viborm_assert__${index}'`);
+  const alias =
+    dialect === "mysql" ? "`__viborm_assert__`" : '"__viborm_assert__"';
+  return {
+    sql: `SELECT CASE WHEN (${guard.check}) THEN 1 ELSE ${failure} END AS ${alias}`,
+    params,
+  };
+}
+
 /**
  * Runs `plan` with `inputs` over `send`, and answers what the operation it was
  * compiled from answers. `server` is what the plan takes from the server that
@@ -148,13 +294,24 @@ export async function run<TPlan extends Plan>(
   plan: TPlan,
   ...given: PlanArguments<TPlan>
 ): Promise<PlanResult<TPlan>> {
-  const { batch, offsets, read } = encode(
+  const { batch, offsets, target, read } = encode(
     plan,
     given[0] as Given,
     given[1] as Given
   );
+  assertSenderCompatible(send, target);
+  const guards = plan.guards;
   return read(
-    batch.length ? await sendBatch(send, batch, plan.guards, offsets) : []
+    batch.length
+      ? await sendBatch(
+          send,
+          batch,
+          guards?.length
+            ? (error) =>
+                attributeSingle(error, guards, plan.statements.length, offsets)
+            : undefined
+        )
+      : []
   ) as PlanResult<TPlan>;
 }
 
@@ -167,63 +324,164 @@ export const mapOwn = <T, U = unknown>(
   Array.from({ length }, (_, index) => read(own(list, index) as U, index));
 
 /**
- * Runs independent plans of one statement each as one batch of `send`, and
- * answers each in its place. Every entry is judged before anything is sent, and
- * a refusal names the one it is of; an error of `send` is the whole batch's.
+ * Runs independent plans as one atomic batch of `send`, optionally preceded by
+ * one or more preamble `guard` checks, and answers each in its place. Every
+ * entry is judged before anything is sent, and a refusal names the plan it is of.
  */
 export function runMany<const TPlans extends readonly Plan[]>(
   send: Send,
-  entries: PlanEntries<TPlans>
+  entries: PlanEntries<TPlans>,
+  options?: RunManyOptions
 ): Promise<PlanResults<TPlans>>;
 export function runMany<TEntry extends AnyPlanEntry>(
   send: Send,
-  entries: readonly (TEntry & ValidPlanEntry<TEntry>)[]
+  entries: readonly (TEntry & ValidPlanEntry<TEntry>)[],
+  options?: RunManyOptions
 ): Promise<EntryResult<TEntry>[]>;
 export async function runMany(
   send: Send,
-  entries: readonly AnyPlanEntry[]
+  entries: readonly AnyPlanEntry[],
+  options?: RunManyOptions
 ): Promise<unknown[]> {
+  return runManyWithProof(send, entries, options);
+}
+
+/** Internal entry shared with `viborm/program/store` to attach private per-dispatch guard provenance. */
+export async function runManyWithProof(
+  send: Send,
+  entries: readonly AnyPlanEntry[],
+  options?: RunManyOptions,
+  dispatchProof?: object
+): Promise<unknown[]> {
+  const preambleGuards = normalizeBatchGuards(options?.guard);
+  if (!entries.length) return [];
   let dialect: WireDialect | undefined;
+  let guardOffset = preambleGuards.length;
+  let batchHasWrites = false;
+  let batchHasDeferredRefusal = false;
+  const mergedGuards: MergedGuard[] = [];
+  const rawGuards: RawGuardEntry[] = [];
+  for (const [index, guard] of preambleGuards.entries()) {
+    if ("check" in guard && guard.check !== undefined) {
+      mergedGuards.push({
+        batchGuard: true,
+        index,
+        guard,
+        message: guard.message ?? "Batch guard failed.",
+        tag: guard.tag,
+      });
+    } else {
+      mergedGuards.push(undefined);
+      rawGuards.push({
+        index,
+        guard: guard as Extract<BatchGuard, { readonly sql: string }>,
+      });
+    }
+  }
   const calls = Array.from({ length: entries.length }, (_, index) =>
     ofPlan(index, () => {
       const entry = own(entries, index);
       const [plan, inputs, server] = Array.isArray(entry)
         ? [own(entry, 0), own(entry, 1), own(entry, 2)]
         : [];
-      const call = encode(plan as Plan, inputs as Given, server as Given);
+      const typedPlan = plan as Plan;
+      const planGuards = typedPlan?.guards ?? [];
       if (
-        (plan as Plan).guards?.length ||
-        call.batch.length !== 1 ||
-        call.dialect !== (dialect ??= call.dialect)
+        typedPlan &&
+        typedPlan.v < 3 &&
+        planGuards.length > 0 &&
+        guardOffset > 0
       )
         unsupported(
-          "A group expects one statement of one dialect and no guard."
+          "Recompile guarded plan to wire v3 for multi-guard composition."
         );
-      return call;
+      const isLast = index === entries.length - 1;
+      const call = encode(
+        typedPlan,
+        inputs as Given,
+        server as Given,
+        guardOffset
+      );
+      if (call.dialect !== (dialect ??= call.dialect))
+        unsupported("A group expects plans of one dialect.");
+      assertSenderCompatible(send, call.target);
+      if (
+        typedPlan.v < 3 &&
+        !isLast &&
+        !typedPlan.restore &&
+        call.dialect === "postgresql" &&
+        call.batch.some((query) => LEGACY_VECTOR_TUNING.test(query.sql))
+      )
+        unsupported(
+          "Recompile tuned vector plan to wire v3 for multi-plan composition."
+        );
+      const writes = isPlanWriteBearing(typedPlan);
+      const deferred =
+        typedPlan.v >= 3
+          ? typedPlan.deferredRefusal === true
+          : hasLegacyDeferredRefusal(typedPlan.answer);
+      if (writes) batchHasWrites = true;
+      if (deferred) batchHasDeferredRefusal = true;
+      const restoreBatch: SendQuery[] = [];
+      if (!isLast && typedPlan.restore)
+        for (const st of typedPlan.restore)
+          if (matches(st.w, call.chosen)) call.push(st.s, restoreBatch);
+      for (const guard of planGuards)
+        mergedGuards.push({
+          guard,
+          plan: index,
+          active:
+            guard.statement >= typedPlan.statements.length ||
+            call.offsets[guard.statement + 1]! > call.offsets[guard.statement]!,
+        });
+      guardOffset += planGuards.length;
+      return { ...call, restoreBatch };
     })
   );
-  if (!calls.length) return [];
-  const results = await sendBatch(
-    send,
-    calls.map(({ batch }) => batch[0]!)
+  if (batchHasWrites && batchHasDeferredRefusal)
+    unsupported(
+      "Cannot combine write plans with decoder-only required or read-gated read plans in runMany; combine them in one multi-step define() program so failures roll back writes atomically."
+    );
+  const combinedBatch: SendQuery[] = preambleGuards.map((guard, index) =>
+    preambleQueryOf(guard, dialect!, index)
   );
-  return calls.map(({ read }, index) =>
-    ofPlan(index, () => read([results[index]!]))
-  );
+  const slices: (readonly [start: number, end: number])[] = [];
+  for (const [index, call] of calls.entries()) {
+    const start = combinedBatch.length;
+    combinedBatch.push(...call.batch);
+    const end = combinedBatch.length;
+    slices.push([start, end]);
+    if (index < calls.length - 1 && call.restoreBatch.length > 0)
+      combinedBatch.push(...call.restoreBatch);
+  }
+  const results =
+    combinedBatch.length > 0
+      ? await sendBatch(
+          send,
+          combinedBatch,
+          mergedGuards.length || rawGuards.length
+            ? (error) =>
+                attributedMany(error, mergedGuards, rawGuards, dispatchProof)
+            : undefined
+        )
+      : [];
+  return calls.map(({ read }, index) => {
+    const [start, end] = slices[index]!;
+    return ofPlan(index, () => read(results.slice(start, end)));
+  });
 }
 
 /** Sends `batch`, refusing a non-array, truncated, shifted or sparse answer. */
 async function sendBatch(
   send: Send,
   batch: readonly SendQuery[],
-  guards?: readonly PlanGuard[],
-  offsets?: readonly number[]
+  attribute?: (error: unknown) => unknown
 ): Promise<readonly SendResult[]> {
   let results: readonly SendResult[];
   try {
     results = await send(batch);
   } catch (error) {
-    throw guards?.length ? attributed(error, guards, offsets) : error;
+    throw attribute ? attribute(error) : error;
   }
   if (
     !Array.isArray(results) ||
@@ -246,11 +504,15 @@ function ofPlan<R>(index: number, work: () => R): R {
     return work();
   } catch (error) {
     if (error instanceof ProgramError) {
-      const { code, message, meta, ...rest } = error;
+      const { code, message, meta, step, ...rest } = error;
       throw new ProgramError(code, `Plan ${index}: ${message}`, {
         ...rest,
         step: index,
-        meta: { ...meta, plan: index },
+        meta: {
+          ...meta,
+          plan: index,
+          ...(step !== undefined && { planStep: step }),
+        },
         ...("cause" in error && { cause: error.cause }),
       });
     }
@@ -265,9 +527,14 @@ const matches = (
   !conds || conds.every(([choice, expected]) => chosen[choice] === expected);
 
 /** What one call of `plan` sends, and what reads the rows it is answered. */
-function encode(plan: Plan, inputs: Given = {}, server: Given = {}) {
+function encode(
+  plan: Plan,
+  inputs: Given = {},
+  server: Given = {},
+  guardOffset = 0
+) {
   const version = (plan as { v?: unknown } | undefined)?.v;
-  if (version !== 1 && version !== 2)
+  if (version !== 1 && version !== 2 && version !== 3)
     throw new ProgramError(
       "UNSUPPORTED_VERSION",
       `Plan version ${version} is not supported.`
@@ -303,6 +570,7 @@ function encode(plan: Plan, inputs: Given = {}, server: Given = {}) {
     const written = (part: Fragment): string => {
       if (typeof part === "string") return part;
       if ("p" in part) return place(binds[part.p]!(values, false, row, rowGen));
+      if ("g" in part) return `'__viborm_assert__${guardOffset + part.g}'`;
       if ("i" in part) {
         // The one value written into SQL, so digits are all it may be.
         const value = binds[part.i]!(values, false, row, rowGen);
@@ -331,9 +599,9 @@ function encode(plan: Plan, inputs: Given = {}, server: Given = {}) {
   );
   const batch: SendQuery[] = [];
   const offsets: number[] = [0];
-  const push = (parts: readonly Fragment[]) => {
+  const push = (parts: readonly Fragment[], out = batch) => {
     const params: unknown[] = [];
-    batch.push({ sql: emit(parts, params), params });
+    out.push({ sql: emit(parts, params), params });
   };
   for (const st of plan.statements) {
     if ("r" in st) {
@@ -351,8 +619,11 @@ function encode(plan: Plan, inputs: Given = {}, server: Given = {}) {
   }
   return {
     dialect,
+    target: plan.target,
     batch,
     offsets,
+    chosen,
+    push,
     read: (results: readonly SendResult[]) =>
       answer(plan.answer, results, offsets, readers, chosen),
   };
@@ -452,7 +723,7 @@ type ExpandedTag = {
   readonly optional: boolean;
 };
 
-type ExpandedDomain<T extends PlanDomain> = Omit<T, keyof PlanDomain> & {
+type ExpandedDomain<T extends PlanDomain> = Omit<T, "decimal" | "id"> & {
   readonly decimal?: { readonly precision: number; readonly scale: number };
   readonly id?: {
     readonly domain: {
@@ -638,7 +909,9 @@ function revive(constant: PlanConst): unknown {
       ? hexToBytes(v)
       : $t === "date"
         ? new Date(v)
-        : v;
+        : $t === "point"
+          ? { longitude: v[0], latitude: v[1] }
+          : v;
 }
 
 /** Everything a call is given, judged: its caller's inputs, and its server's apart. */
@@ -853,7 +1126,33 @@ function admitType(
         refuse("a non-negative integer");
       return value;
     case "number":
-      return Number.isFinite(value) ? value : refuse("a finite number");
+      if (!Number.isFinite(value)) refuse("a finite number");
+      if (slot.nonNegative && (value as number) < 0)
+        refuse("a non-negative finite number");
+      return value;
+    case "point":
+      return canonicalGeoPoint(value, (message, key) => {
+        refuseInput(key ? `${path}.${key}` : path, `is refused: ${message}`);
+        return false;
+      });
+    case "vector": {
+      const storage = slot.vectorStorage;
+      const vector = mapArray(value, path, (member, index) => {
+        if (typeof member !== "number" || !Number.isFinite(member))
+          refuseInput(`${path}[${index}]`, "expects a finite number");
+        if (storage === "halfvec" && Math.abs(member) > HALFVEC_MAX_FINITE)
+          refuseInput(
+            `${path}[${index}]`,
+            `expects a finite float16 value (|v| <= ${HALFVEC_MAX_FINITE})`
+          );
+        if (storage === "vector" && !Number.isFinite(Math.fround(member)))
+          refuseInput(`${path}[${index}]`, "expects a finite float32 value");
+        return member === 0 ? 0 : member;
+      });
+      if (slot.dimension !== undefined && vector.length !== slot.dimension)
+        refuse(`a vector of ${slot.dimension} dimensions`);
+      return vector;
+    }
     case "decimal": {
       const domain = decimal
         ? `, of precision ${decimal.precision} and scale ${decimal.scale}`
@@ -898,6 +1197,12 @@ function decide(choice: PlanChoice, values: Values, chosen: Chosen): string {
   if (kind === "c")
     return holdsCondition(value ?? undefined, rest[1] as never) ? "t" : "f";
   if (value === undefined) return "absent";
+  if (kind === "m")
+    return value === null
+      ? "null"
+      : (value as { readonly longitude: number }).longitude === 180
+        ? "a"
+        : "n";
   if (kind === "p") return "present";
   if (kind === "n") return value === null ? "null" : "value";
   // A null only stands under a test that it is given.
@@ -974,40 +1279,112 @@ function writeRepeated(
   }
 }
 
+function sentinelIndexOf(error: unknown): string | undefined {
+  if (isCommitPhaseError(error) || error instanceof ProgramError)
+    return undefined;
+  const { message, cause } = (error ?? {}) as Partial<Error> & {
+    readonly cause?: Partial<Error>;
+  };
+  return ASSERTION_SENTINEL.exec(`${message} ${cause?.message}`)?.[1];
+}
+
+function planGuardError(guard: PlanGuard, error: unknown): ProgramError {
+  const { kind, model, operation, relation: path, reason } = guard;
+  const facts = {
+    step: guard.statement,
+    model,
+    operation,
+    cause: error,
+  };
+  return kind === "notFound"
+    ? missing(facts)
+    : kind === "forbidden"
+      ? new ProgramError(
+          "FORBIDDEN",
+          reason ?? `${operation} on ${model} is forbidden.`,
+          { ...facts, meta: { kind, reason } }
+        )
+      : new ProgramError("ASSERTION_FAILED", guard.message, {
+          ...facts,
+          path,
+          meta: { kind },
+        });
+}
+
+function attributeSingle(
+  error: unknown,
+  guards: readonly PlanGuard[],
+  stmtCount: number,
+  offsets: readonly number[]
+): unknown {
+  const named = sentinelIndexOf(error);
+  const guard = guards[named as unknown as number];
+  if (!guard) return error;
+  if (
+    guard.statement < stmtCount &&
+    !(offsets[guard.statement + 1]! > offsets[guard.statement]!)
+  )
+    return error;
+  return planGuardError(guard, error);
+}
+
 /**
  * The refusal of the guard whose failure `error` is, or else `error` itself. A
  * driver wraps what its client raised, so its cause is read with it.
  */
-function attributed(
+function attributedMany(
   error: unknown,
-  guards: readonly PlanGuard[],
-  offsets?: readonly number[]
+  guards: readonly MergedGuard[],
+  rawGuards: readonly RawGuardEntry[],
+  dispatchProof?: object
 ): unknown {
-  const { message, cause } = (error ?? {}) as Partial<Error> & {
-    readonly cause?: Partial<Error>;
-  };
-  const named = ASSERTION_SENTINEL.exec(`${message} ${cause?.message}`);
-  // By its text: an assertion of no number names no guard, where `Number("")` is 0.
-  const guard = guards[named?.[1] as unknown as number];
-  if (
-    !guard ||
-    (offsets && offsets[guard.statement + 1]! <= offsets[guard.statement]!)
-  )
-    return error;
-  const { kind, model, operation, relation: path, reason } = guard;
-  const facts = { step: guard.statement, model, operation, cause: error };
-  if (kind === "notFound") return missing(facts);
-  if (kind === "forbidden")
-    return new ProgramError(
-      "FORBIDDEN",
-      reason ?? `${operation} on ${model} is forbidden.`,
-      { ...facts, meta: { kind, reason } }
-    );
-  return new ProgramError("ASSERTION_FAILED", guard.message, {
-    ...facts,
-    path,
-    meta: { kind },
-  });
+  if (isCommitPhaseError(error)) return error;
+  const named = sentinelIndexOf(error);
+  const entry = guards[named as unknown as number];
+  if (entry) {
+    if (entry.batchGuard) {
+      const refusal = new ProgramError("GUARD_FAILED", entry.message, {
+        cause: error,
+        meta: {
+          batchGuard: entry.index,
+          ...(entry.tag !== undefined && { guardTag: entry.tag }),
+        },
+      });
+      if (dispatchProof)
+        attributedGuards.set(refusal, {
+          dispatch: dispatchProof,
+          guard: entry.guard,
+          index: entry.index,
+        });
+      return refusal;
+    }
+    if (!entry.active) return error;
+    const { guard, plan } = entry;
+    const base = planGuardError(guard, error);
+    return new ProgramError(base.code, `Plan ${plan!}: ${base.message}`, {
+      model: base.model,
+      operation: base.operation,
+      path: base.path,
+      step: plan,
+      meta: { ...base.meta, plan, planStep: guard.statement },
+      cause: error,
+    });
+  }
+  for (const { index, guard } of rawGuards)
+    if (guard.isFailure?.(error))
+      return new ProgramError(
+        "GUARD_FAILED",
+        guard.message ?? "Batch guard failed.",
+        {
+          cause: error,
+          meta: {
+            batchGuard: index,
+            rawGuard: true,
+            ...(guard.tag !== undefined && { guardTag: guard.tag }),
+          },
+        }
+      );
+  return error;
 }
 
 const missing = (facts: {

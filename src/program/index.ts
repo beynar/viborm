@@ -38,6 +38,20 @@ export type {
   ProgramWhen,
   StepHandle,
 } from "./step";
+export {
+  type ProgramStore,
+  type ProgramStoreOptions,
+  store,
+} from "./store";
+export { PROGRAM_STORE_TABLE } from "./store-sql";
+export type {
+  ProgramOrPlan,
+  StoredListItem,
+  StoredSaveEntry,
+  StoredSaveInput,
+  StoredSaveOptions,
+  StoreManagement,
+} from "./stored";
 export type {
   CompiledPlan,
   PlanConditionalStatement,

@@ -258,9 +258,10 @@ const pathSentinelRefusal = (
 const buildJsonFilterSchema = <S extends V.Schema>(
   schema: S
 ): JsonFilterSchema<S> => {
-  const comparisonOperand = union([number(), string()]);
-  const str = string();
+  const comparisonOperand = valueNodeOr(union([number(), string()]), true);
+  const str = valueNodeOr(string(), true);
   const operand = noFieldRef(schema, JSON_FILTER_SITE);
+  const arrayOperand = valueNodeOr(operand, true);
   const nullOperand = jsonNullOr(FILTER_SENTINELS, operand, JSON_FILTER_SITE);
   const entries = {
     equals: valueNodeOr(nullOperand),
@@ -273,9 +274,9 @@ const buildJsonFilterSchema = <S extends V.Schema>(
     string_contains: str,
     string_starts_with: str,
     string_ends_with: str,
-    array_contains: operand,
-    array_starts_with: operand,
-    array_ends_with: operand,
+    array_contains: arrayOperand,
+    array_starts_with: arrayOperand,
+    array_ends_with: arrayOperand,
   };
   const refuse = (value: Record<string, unknown>): string | undefined =>
     requireFilterOperation(value) ??

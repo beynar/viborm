@@ -246,7 +246,7 @@ export const EXPECTED_SCALAR_SHAPE_CENSUS: ShapeCensus = {
     create: "json_write",
     update: "union[object{set: json_write}, transform]",
     filter:
-      "object{equals: value_node_or, path: union[array, string], mode: enum, lt: union[number, string], lte: union[number, string], gt: union[number, string], gte: union[number, string], string_contains: string, string_starts_with: string, string_ends_with: string, array_contains: no_field_ref, array_starts_with: no_field_ref, array_ends_with: no_field_ref, not: json_null_or}",
+      "object{equals: value_node_or, path: union[array, string], mode: enum, lt: value_node_or, lte: value_node_or, gt: value_node_or, gte: value_node_or, string_contains: value_node_or, string_starts_with: value_node_or, string_ends_with: value_node_or, array_contains: value_node_or, array_starts_with: value_node_or, array_ends_with: value_node_or, not: json_null_or}",
   },
   blob: {
     create: "blob",
@@ -258,12 +258,12 @@ export const EXPECTED_SCALAR_SHAPE_CENSUS: ShapeCensus = {
     create: "vector",
     update: "union[transform, object{set: vector}]",
     filter:
-      "union[transform, object{equals: vector, not: union[transform, lazyRef]}]",
+      "union[transform, object{equals: value_node_or, not: union[transform, lazyRef]}]",
   },
   point: {
     create: "point",
     update: "union[transform, object{set: point}]",
     filter:
-      "union[transform, object{equals: point, distance: object{to: point, lt: number, lte: number, gt: number, gte: number}, within: geo_area, not: union[transform, lazyRef]}]",
+      "union[transform, object{equals: value_node_or, distance: object{to: value_node_or, lt: value_node_or, lte: value_node_or, gt: value_node_or, gte: value_node_or}, within: geo_area, not: union[transform, lazyRef]}]",
   },
 };

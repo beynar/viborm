@@ -26,12 +26,20 @@ export class Token {
   readonly #name: string;
   readonly #facts: InputFacts;
   readonly #path: string;
+  readonly meridian?: "n" | "a";
 
-  constructor(input: number, name: string, facts: InputFacts, path: string) {
+  constructor(
+    input: number,
+    name: string,
+    facts: InputFacts,
+    path: string,
+    meridian?: "n" | "a"
+  ) {
     this.input = input;
     this.#name = name;
     this.#facts = facts;
     this.#path = path;
+    if (meridian !== undefined) this.meridian = meridian;
   }
 
   get facts(): InputFacts {
@@ -46,16 +54,17 @@ export class Token {
   }
   /** What it stands for, at another place. */
   at(path: string): Token {
-    return new Token(this.input, this.#name, this.#facts, path);
+    return new Token(this.input, this.#name, this.#facts, path, this.meridian);
   }
   /** The same place once its value is known to be given and not null. */
-  settled(): Token {
-    const { type, list, enumValues } = this.#facts;
+  settled(meridian?: "n" | "a"): Token {
+    const { type, list, enumValues, dimension } = this.#facts;
     return new Token(
       this.input,
       this.#name,
-      { type, list, enumValues },
-      this.#path
+      { type, list, enumValues, dimension },
+      this.#path,
+      meridian ?? this.meridian
     );
   }
   refuse(reason: string): never {
@@ -351,6 +360,42 @@ export function admitOperation(
         return;
       } catch (error) {
         const { path, message } = issueOf(error);
+        if (
+          value === undefined &&
+          message.includes(
+            "JSON mode 'insensitive' requires string_* operator."
+          )
+        ) {
+          asked = rewrite(asked, (member, at) =>
+            at === `${path}.mode` ? undefined : member
+          );
+          continue;
+        }
+        // A point filter `{ equals: undefined }` fails the point shorthand arm with
+        // "Unknown key: equals" before the filter object's FILTER_WITHOUT_OPERATION.
+        if (
+          value === undefined &&
+          !message.includes(FILTER_WITHOUT_OPERATION)
+        ) {
+          const dot = path.lastIndexOf(".");
+          const parent = dot > 0 ? path.slice(0, dot) : "";
+          if (parent.startsWith("where.") || parent.includes(".where.")) {
+            let parentObj: unknown;
+            rewrite(asked, (member, at) => {
+              if (at === parent) parentObj = member;
+              return member;
+            });
+            if (
+              isPlainRecord(parentObj) &&
+              Object.values(parentObj).every((entry) => entry === undefined)
+            ) {
+              asked = rewrite(asked, (member, at) =>
+                at === parent ? undefined : member
+              );
+              continue;
+            }
+          }
+        }
         // A filter left with no operation says nothing, and neither does it.
         if (value !== undefined || !message.includes(FILTER_WITHOUT_OPERATION))
           judged[0]!.refuse(`cannot be ${said}: ${message}`);

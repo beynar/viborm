@@ -29,12 +29,12 @@ import type { PreparedGuardFailure } from "@query-engine/types";
 import type { AnyModel } from "@schema/model";
 import { Sql, sql } from "@sql";
 import type { ProgramQueries } from "./queries";
-import { columnOf } from "./samples";
 import { Branch, type PlanState, widest } from "./statement";
 import type { StepRef } from "./step";
 import { mapValues, Ref, refuse, Token } from "./token";
 import type {
   Fragment,
+  PlanConditionalStatement,
   PlanGuard,
   PlanGuardCond,
   PlanRepeatedStatement,
@@ -100,6 +100,7 @@ export class Script {
   readonly driver: AnyDriver;
   readonly guards: PlanGuard[] = [];
   readonly #statements: PlanStatement[] = [];
+  readonly #restoreStatements: PlanConditionalStatement[] = [];
   /** What the steps written so far say of their rows, by field. */
   readonly #left: Map<string, unknown>[] = [];
   #conds: readonly PlanGuardCond[] = [];
@@ -160,6 +161,12 @@ export class Script {
     const at = this.add(read);
     if (restore)
       for (const statement of tuning.restoreStatements({})) this.add(statement);
+    else
+      for (const statement of tuning.restoreStatements({}))
+        this.#restoreStatements.push({
+          ...(this.#conds.length > 0 && { w: this.#conds }),
+          s: this.plan.fragments(statement),
+        });
     return at;
   }
 
@@ -271,9 +278,18 @@ export class Script {
     return statement;
   }
 
-  /** Every statement, and how many were put before the first one written. */
-  finish(): { statements: PlanStatement[]; before: number } {
-    if (!this.#batch) return { statements: this.#statements, before: 0 };
+  /** Every statement, how many were put before the first one written, and any trailing `runMany` restore statements. */
+  finish(): {
+    statements: PlanStatement[];
+    before: number;
+    restore: PlanConditionalStatement[];
+  } {
+    if (!this.#batch)
+      return {
+        statements: this.#statements,
+        before: 0,
+        restore: this.#restoreStatements,
+      };
     const { adapter } = this.reader;
     const batchBind = this.#batchBind!;
     let unconditionalScratch = false;
@@ -298,6 +314,7 @@ export class Script {
         ...lifecycle.slice(setup.length),
       ],
       before: setup.length,
+      restore: this.#restoreStatements,
     };
   }
 
@@ -421,7 +438,7 @@ export class Script {
     const { scalar, nullable, id } = this.#column(model, field);
     return new Ref(
       `Step ${step}'s '${field}'`,
-      columnOf(scalar, id),
+      this.reader.columnOf(scalar, id),
       field,
       this.plan.dialect === "mysql"
         ? mysqlRefRead(number)

@@ -43,7 +43,15 @@ import { Sql, sql } from "@sql";
 import type { IdentifierColumn } from "@validation/primitives/id-codec";
 import { planSpec } from "./compact";
 import { callInstant } from "./payload";
-import { COUNTED, type Column, columnOf, samplesOf, travels } from "./samples";
+import {
+  COUNTED,
+  type Column,
+  columnOf,
+  JSON_VALUE_COLUMN,
+  STRING_COLUMN,
+  samplesOf,
+  travels,
+} from "./samples";
 import { Bound, branch, type PlanState } from "./statement";
 import {
   GenToken,
@@ -87,6 +95,16 @@ export const FALSE: PreparedPredicate = { kind: "always", value: false };
 export const CALL_INSTANT = new Date(0);
 const ORDERED = new Set(["lt", "lte", "gt", "gte"]);
 const TEXT_MATCHES = new Set(["contains", "startsWith", "endsWith"]);
+const JSON_TEXT_MATCHES = new Set([
+  "string_contains",
+  "string_starts_with",
+  "string_ends_with",
+]);
+const DISTANCE_BOUNDS = ["lt", "lte", "gt", "gte"] as const;
+const ANTIMERIDIAN_SAMPLES: readonly [unknown, unknown] = [
+  { longitude: 180, latitude: 2 },
+  { longitude: 180, latitude: 4 },
+];
 /** The list operators whose empty list is a form of its own. */
 const EMPTIED = new Set(["in", "notIn", "hasEvery", "hasSome"]);
 
@@ -167,6 +185,10 @@ export class ProgramQueries extends SqlQueries {
   /** The order a read of `model` takes where its caller states none. */
   override defaultOrder(model: AnyModel): Arguments["orderBy"] {
     return super.defaultOrder(model);
+  }
+  /** Authoritative column domain for `scalar`, carrying vector storage when supported. */
+  columnOf(scalar: Scalar, id?: IdentifierColumn): Column {
+    return columnOf(scalar, id, this.adapter.capabilities.supportsVector);
   }
 
   // --- predicates ------------------------------------------------------------
@@ -280,6 +302,27 @@ export class ProgramQueries extends SqlQueries {
             // The members are one operand, which the lowering spreads.
             return filter(operator.startsWith("has") ? given : [given]);
           });
+        if (operator === "distance" && tokensIn(operand).length > 0) {
+          const spec = operand as Input;
+          const bounds = DISTANCE_BOUNDS.filter(
+            (key) => spec[key] !== undefined
+          );
+          return super.combine(
+            "AND",
+            bounds.map((key) => {
+              const bound = spec[key];
+              if (!(bound instanceof Token))
+                return filter({ to: spec.to, [key]: bound });
+              if (bound instanceof Made)
+                bound.refuse(
+                  "cannot be a step reference in distance: distance bounds must be non-negative"
+                );
+              return this.#chosen(bound, key, (settled) =>
+                filter({ to: spec.to, [key]: settled })
+              );
+            })
+          );
+        }
         if (operator !== "not") return filter(operand);
         const denied = this.prepOps(
           target,
@@ -305,6 +348,22 @@ export class ProgramQueries extends SqlQueries {
     if (emptied && !list) token.refuse("must be declared a list (`[]`)");
     if (nullable && ORDERED.has(operator))
       token.refuse("cannot be nullable: nothing is ordered against a null");
+    if (
+      operator === "equals" &&
+      token.facts.type === "point" &&
+      token.meridian === undefined
+    ) {
+      return this.#decide({
+        choice: this.#plan.choice(["m", token.input]),
+        arms: {
+          ...(optional && { absent: SAYS_NOTHING }),
+          ...(nullable && { null: prepare(null) }),
+          n: prepare(token.settled("n")),
+          a: prepare(token.settled("a")),
+        },
+        ...(optional && { said: new Set([token.input]) }),
+      });
+    }
     const given = prepare(token.settled());
     if (!(optional || nullable || emptied)) return given;
     const present = nullable || !optional ? "value" : "present";
@@ -353,6 +412,28 @@ export class ProgramQueries extends SqlQueries {
       value,
     ]);
     if (tokens.length === 0) return super.lowerOperation(predicate, alias);
+    if (predicate.operator === "distance") {
+      const { probe: _, ...unprobed } = predicate;
+      const spec = unprobed.value as Input;
+      const boundTokens = DISTANCE_BOUNDS.flatMap((key) =>
+        spec[key] instanceof Token ? [spec[key] as Token] : []
+      );
+      if (boundTokens.length === 0)
+        return super.lowerOperation(unprobed, alias);
+      for (const token of boundTokens)
+        this.#plan.state(token, "nonNegative", true);
+      return this.#sampled(new Set(boundTokens), COUNTED, (sample) =>
+        super.lowerOperation(
+          {
+            ...unprobed,
+            value: mapValues(spec, (member, key) =>
+              key === "to" ? member : sample(member)
+            ),
+          },
+          alias
+        )
+      );
+    }
     const listed = tokens.find(
       (token) => token instanceof Given && token.facts.list
     );
@@ -379,32 +460,62 @@ export class ProgramQueries extends SqlQueries {
       !members.value.facts.list
     )
       return this.lowerOperation(equalTo(members), alias);
-    const column = this.#operandColumn(target);
-    return this.#sampled(new Set(tokens), column, (sample) => {
-      const put = (value: unknown): BoundOperand =>
-        // As an expression, a text is escaped where it runs: a pattern made
-        // here would hold the sample.
-        TEXT_MATCHES.has(predicate.operator)
-          ? {
-              kind: "sql",
-              strings: ["(", ")"],
-              operands: [{ kind: "value", value }],
-            }
-          : { kind: "value", value };
-      return super.lowerOperation(
-        {
-          ...predicate,
-          value: sample(value),
-          ...(operand?.kind === "value" && {
-            operand: put(sample(operand.value)),
-          }),
-          ...(members?.kind === "value" && {
-            operands: (sample(members.value) as unknown[]).map(put),
-          }),
-        },
-        alias
-      );
-    });
+    const baseColumn = this.#operandColumn(target);
+    const jsonOp = target.scalar?.physical.state.type === "json";
+    const column =
+      jsonOp && JSON_TEXT_MATCHES.has(predicate.operator)
+        ? STRING_COLUMN
+        : jsonOp && ORDERED.has(predicate.operator)
+          ? tokens[0]!.facts.type === "string"
+            ? STRING_COLUMN
+            : COUNTED
+          : jsonOp &&
+              (predicate.operator === "array_contains" ||
+                predicate.operator === "array_starts_with" ||
+                predicate.operator === "array_ends_with" ||
+                (predicate.operator === "equals" &&
+                  target.kind === "column" &&
+                  Boolean(target.path?.length)))
+            ? JSON_VALUE_COLUMN
+            : baseColumn;
+    const antimeridian =
+      predicate.operator === "equals" &&
+      column.spec.type === "point" &&
+      tokens.some((token) => token.meridian === "a");
+    return this.#sampled(
+      new Set(tokens),
+      column,
+      (sample) => {
+        const put = (value: unknown): BoundOperand =>
+          // As an expression, a text is escaped where it runs: a pattern made
+          // here would hold the sample.
+          TEXT_MATCHES.has(predicate.operator)
+            ? {
+                kind: "sql",
+                strings: ["(", ")"],
+                operands: [{ kind: "value", value }],
+              }
+            : { kind: "value", value };
+        const sampledValue = sample(value);
+        return super.lowerOperation(
+          {
+            ...predicate,
+            value:
+              jsonOp && JSON_TEXT_MATCHES.has(predicate.operator)
+                ? sql`(${sampledValue})`
+                : sampledValue,
+            ...(operand?.kind === "value" && {
+              operand: put(sample(operand.value)),
+            }),
+            ...(members?.kind === "value" && {
+              operands: (sample(members.value) as unknown[]).map(put),
+            }),
+          },
+          alias
+        );
+      },
+      antimeridian ? ANTIMERIDIAN_SAMPLES : undefined
+    );
   }
 
   /** A rule's operation over a list the server gives, which may hold nothing. */
@@ -430,7 +541,7 @@ export class ProgramQueries extends SqlQueries {
       // A rule compares a column.
       const { model, field, physical } = target.scalar!;
       const at = `${nameOf(model)}.${field}`;
-      return callInstant(columnOf(physical.scalar), at);
+      return callInstant(this.columnOf(physical.scalar), at);
     };
     const timed = (member: BoundOperand): BoundOperand =>
       member.kind === "value" && member.value === CALL_INSTANT
@@ -449,7 +560,7 @@ export class ProgramQueries extends SqlQueries {
     // A filter names a column: only an answer counts rows.
     const scalar = target.scalar!;
     const { id } = this.leaf(scalar.model, scalar.field);
-    const column = columnOf(scalar.physical.scalar, id);
+    const column = this.columnOf(scalar.physical.scalar, id);
     if (target.kind === "column") return column;
     const { aggregate } = target;
     if (aggregate === "_min" || aggregate === "_max") return column;
@@ -484,6 +595,39 @@ export class ProgramQueries extends SqlQueries {
     return (value: unknown): Sql => this.fieldValue(model, field, value);
   }
 
+  protected override distanceExpression(
+    column: Sql,
+    scalar: Scalar,
+    state: Parameters<SqlQueries["distanceExpression"]>[2],
+    field: string,
+    specification: Input,
+    usage: "filter" | "orderBy" | "select",
+    servable = false
+  ): Sql {
+    const { to } = specification;
+    if (!(to instanceof Token))
+      return super.distanceExpression(
+        column,
+        scalar,
+        state,
+        field,
+        specification,
+        usage,
+        servable
+      );
+    return this.#sampled(new Set([to]), this.columnOf(scalar), (sample) =>
+      super.distanceExpression(
+        column,
+        scalar,
+        state,
+        field,
+        { ...specification, to: sample(to) },
+        usage,
+        servable
+      )
+    );
+  }
+
   /** A value written, a cursor's and a relation key's, which no operator compares. */
   protected override scalarValue(
     scalar: Scalar,
@@ -496,7 +640,21 @@ export class ProgramQueries extends SqlQueries {
       Array.isArray(given) && given[0] instanceof Token ? given[0] : given;
     if (!(value instanceof Token))
       return super.scalarValue(scalar, value, field, id);
-    return this.#sampled(new Set([value]), columnOf(scalar, id), (sample) =>
+    const column = this.columnOf(scalar, id);
+    if (
+      value.facts.type === "point" &&
+      value.facts.nullable &&
+      !(value instanceof RowFieldToken)
+    ) {
+      const settled = value.settled();
+      return branch(this.#plan.choice(["n", value.input]), {
+        null: super.scalarValue(scalar, null, field, id),
+        value: this.#sampled(new Set([settled]), column, (sample) =>
+          super.scalarValue(scalar, sample(settled), field, id)
+        ),
+      });
+    }
+    return this.#sampled(new Set([value]), column, (sample) =>
       super.scalarValue(scalar, sample(value), field, id)
     );
   }
@@ -509,9 +667,10 @@ export class ProgramQueries extends SqlQueries {
   #sampled(
     tokens: ReadonlySet<Token>,
     column: Column,
-    lower: (sample: (value: unknown) => unknown) => Sql
+    lower: (sample: (value: unknown) => unknown) => Sql,
+    customSamples?: readonly [unknown, unknown]
   ): Sql {
-    const [first, second] = samplesOf(column.spec);
+    const [first, second] = customSamples ?? samplesOf(column.spec);
     for (const token of tokens) this.#plan.admit(token, column);
     const samples = (varied?: Token) => (value: unknown) => {
       if (!(value instanceof Token)) return value;
@@ -604,21 +763,23 @@ export class ProgramQueries extends SqlQueries {
         : travels(spec);
     const { input } = token;
     const bind = (way: WireScalarSpec, pgArray?: true): number => {
+      const needSpec =
+        way !== spec || (way.type === "json" && token.facts.type !== "json");
       if (token instanceof RowFieldToken)
         return this.#plan.bind({
           r: token.input,
           f: token.field,
-          ...(way !== spec && { spec: planSpec(way) }),
+          ...(needSpec && { spec: planSpec(way) }),
           ...(pgArray && { pgArray }),
         });
       return this.#plan.bind(
-        way === spec && !pgArray
-          ? input
-          : {
+        needSpec || pgArray
+          ? {
               i: input,
-              ...(way !== spec && { spec: planSpec(way) }),
+              ...(needSpec && { spec: planSpec(way) }),
               ...(pgArray && { pgArray }),
             }
+          : input
       );
     };
     const writes = (sample: unknown, given: unknown) => (way: WireScalarSpec) =>
@@ -662,7 +823,7 @@ export class ProgramQueries extends SqlQueries {
     ...[model, args, ...placed]: Parameters<SqlQueries["page"]>
   ): Page {
     const [take, skip] = [windowToken(args.take), windowToken(args.skip)];
-    const orders = tokensIn(args.orderBy);
+    const orders = orderDirectionTokens(args.orderBy);
     if (!(take || skip || orders.length))
       return super.page(model, args, ...placed);
     const varied = take ?? orders[0];
@@ -800,10 +961,30 @@ export class ProgramQueries extends SqlQueries {
 /** What one choice of the orders and the direction of a list says of each input. */
 type Way = ReadonlyMap<number, string>;
 
+/** Tokens in `orderBy` that stand for sort directions (excluding `_distance.to` targets). */
+function orderDirectionTokens(orderBy: unknown): Token[] {
+  const found: Token[] = [];
+  const walk = (value: unknown, key?: string, parentKey?: string): void => {
+    if (value instanceof Token) {
+      if (!(key === "to" && parentKey === "_distance")) found.push(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, undefined, key);
+      return;
+    }
+    if (typeof value === "object" && value !== null)
+      for (const [childKey, child] of Object.entries(value))
+        walk(child, childKey, key);
+  };
+  walk(orderBy);
+  return found;
+}
+
 /** `orderBy` with each direction `way` gives, less the terms it leaves out. */
 const directed = <T>(orderBy: T, way: Way): T =>
   rewrite(orderBy, (member) => {
-    if (!(member instanceof Token)) return member;
+    if (!(member instanceof Token && way.has(member.input))) return member;
     const answer = way.get(member.input);
     return answer === "absent" ? LEFT_OUT : answer;
   }) as T;

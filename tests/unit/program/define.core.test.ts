@@ -382,7 +382,7 @@ describe("an input is declared", () => {
         "Server input 'x' ('bound:string') has no known type"
       );
       // Nor is it told to write what is refused of it.
-      expect(given("strng")).toThrow("json, enum, rows, as in");
+      expect(given("strng")).toThrow("json, point, vector, enum, rows, as in");
       expect(given(["a"])).toThrow("Server input 'x' is a list");
       expect(given({ type: "int", bound: true })).toThrow(
         "Server input 'x' takes no 'bound'"
@@ -1849,10 +1849,10 @@ describe("PostgreSQL alone", () => {
       "'x' at 'where.title.search.query' cannot stand there",
     ],
     [
-      "a searched vector",
+      "a searched vector given as number[]",
       { x: "number[]" },
       ({ x }) => ({ orderBy: near({ to: x }) }),
-      "'x' at 'orderBy.at._distance.to' cannot stand there",
+      "Input 'x' at 'orderBy.at._distance.to' is number, and its column takes vector.",
     ],
   ])("refuses %s", (_name, shape, args, message) => {
     expect(
@@ -1919,9 +1919,9 @@ describe("PostgreSQL alone", () => {
     expect(await run(send, crossed(plan))).toEqual([{ code: "a" }]);
     expect(batches[0]![0]).toEqual({ sql: TUNES, params: [depth, scan] });
     expect(batches[0]![1]!.sql).toContain('"at" <-> $');
-    await expect(runMany(send, [[plan]])).rejects.toMatchObject({
-      code: "UNSUPPORTED_OPERATION",
-    });
+    const manyRec = recorder([{ code: "a" }]);
+    expect(await runMany(manyRec.send, [[plan]])).toEqual([[{ code: "a" }]]);
+    expect(manyRec.batches[0]).toHaveLength(2);
   });
 
   test("a shallow approximate search needs no tuning", () => {

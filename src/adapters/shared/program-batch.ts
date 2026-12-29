@@ -16,6 +16,7 @@ import type { IdentifierColumn } from "@validation/primitives/id-codec";
 import { getAdapterInternals } from "../adapter-internals";
 import type { DatabaseAdapter } from "../database-adapter";
 import { JUDGED } from "../judged";
+import { GUARD_FAILURE_PARTS } from "./assertion-sentinel";
 import type { WireDialect } from "./wire-encode";
 
 // The references of a batch. The adapter spells them for the engine's batches
@@ -63,6 +64,20 @@ export const mysqlRefStoreLastInsertId = (index: number): Sql =>
 
 export const mysqlRefRead = mysqlRef;
 
+/** Structural marker for guard sentinel `index`; flattens to its SQL literal for direct execution and lowers to `{ g: index }` in plan compilation. */
+export class GuardRef extends Sql {
+  readonly index: number;
+  constructor(index: number) {
+    super([`'__viborm_assert__${index}'`], []);
+    this.index = index;
+  }
+}
+
+function guardFailureSqlMarker(dialect: WireDialect, guard: number): Sql {
+  const [before, after] = GUARD_FAILURE_PARTS[dialect];
+  return new Sql([before, after], [new GuardRef(guard)]);
+}
+
 /**
  * The statement that fails its batch unless `probe` finds a row, or finds none.
  *
@@ -77,7 +92,7 @@ export function indexedAssertion(
   guard: number
 ): Sql {
   const not = sql.raw(premise === "exists" ? "" : "NOT ");
-  const failure = sql.raw(FAILURES[dialect](`'__viborm_assert__${guard}'`));
+  const failure = guardFailureSqlMarker(dialect, guard);
   const answer = adapter.identifiers.escape("__viborm_assert__");
   return sql`SELECT CASE WHEN ${not}EXISTS (${probe}) THEN 1 ELSE ${failure} END AS ${answer}`;
 }
@@ -89,20 +104,22 @@ export function indexedJudgement(
   guard: number
 ): Sql {
   const { refused } = JUDGED[dialect]!;
-  const failure = FAILURES[dialect](`'__viborm_assert__${guard}'`);
+  const [before, after] = GUARD_FAILURE_PARTS[dialect];
   const { strings, values } = Sql.peek(write);
-  return new Sql(
-    strings.map((text) => text.replaceAll(refused, failure)),
-    values
-  );
+  const outStrings: string[] = [];
+  const outValues: unknown[] = [];
+  for (let i = 0; i < strings.length; i++) {
+    const parts = strings[i]!.split(refused);
+    outStrings.push(parts[0]!);
+    for (let j = 1; j < parts.length; j++) {
+      outStrings[outStrings.length - 1] += before;
+      outValues.push(new GuardRef(guard));
+      outStrings.push(after + parts[j]!);
+    }
+    if (i < values.length) outValues.push(values[i]);
+  }
+  return new Sql(outStrings, outValues);
 }
-
-/** What fails naming the text it is given, in the type of the `1` beside it. */
-const FAILURES: Readonly<Record<WireDialect, (text: string) => string>> = {
-  postgresql: (text) => `CAST((SELECT ${text}) AS integer)`,
-  sqlite: (text) => `json_extract('{}', ${text})`,
-  mysql: (text) => `LENGTH(UUID_TO_BIN(${text}))`,
-};
 
 /** One reference a mutation leaves, from a column of the rows it returns. */
 export interface BatchRefCapture {
@@ -136,7 +153,7 @@ export function pgAuthorizedReadRow(
   captures?: readonly BatchRefCapture[],
   returnSelect?: (source: string) => Sql
 ): Sql {
-  const failure = sql.raw(FAILURES.postgresql(`'__viborm_assert__${guard}'`));
+  const failure = guardFailureSqlMarker("postgresql", guard);
   const assertRow = sql`SELECT CASE WHEN EXISTS (SELECT 1 FROM "__viborm_m") THEN 1 ELSE ${failure} END`;
   const observed =
     columns.length > 0

@@ -8,7 +8,7 @@ import type { InputKind, Slot } from "./types";
 /** What a program says of an input, as the plan's slot states it. */
 export type InputFacts = Pick<
   Slot,
-  "type" | "list" | "optional" | "nullable" | "enumValues" | "max"
+  "type" | "list" | "optional" | "nullable" | "enumValues" | "max" | "dimension"
 > & {
   /** The server gives it, apart from what a caller chooses. */
   readonly bound?: true;
@@ -19,7 +19,7 @@ export type InputFacts = Pick<
 };
 
 /** What each scalar input takes, by the name its field's scalar has in `s`. */
-interface ScalarValues {
+interface ListableScalarValues {
   readonly string: string;
   readonly int: number;
   readonly number: number;
@@ -35,11 +35,21 @@ interface ScalarValues {
   readonly json: InputJsonValue;
 }
 
+interface SingularScalarValues {
+  readonly point: { readonly longitude: number; readonly latitude: number };
+  readonly vector: number[];
+}
+
+interface ScalarValues extends ListableScalarValues, SingularScalarValues {}
+
+export type ListableScalarInputType = keyof ListableScalarValues;
+export type SingularScalarInputType = keyof SingularScalarValues;
 export type ScalarInputType = keyof ScalarValues;
 
-/** A value the server gives, as one text: `"string"`, `"int[]?"`, `"string | null"`. */
+/** A value the server gives, as one text: `"string"`, `"int[]?"`, `"string | null"`, `"point?"`. */
 export type ServerString =
-  `${ScalarInputType}${"" | "[]"}${"" | " | null"}${"" | "?"}`;
+  | `${ListableScalarInputType}${"" | "[]"}${"" | " | null"}${"" | "?"}`
+  | `${SingularScalarInputType}${"" | " | null"}${"" | "?"}`;
 
 /** An input as one text: a value, or the direction of an `orderBy`. */
 export type InputString = ServerString | `order${"" | "?"}`;
@@ -82,8 +92,51 @@ type ValueObject<TType, TValue> =
       readonly default?: readonly TValue[] | null;
     };
 
+/** One singular value (never a list), `default` where a call leaves it out. */
+type SingularValueObject<TType, TValue> =
+  | {
+      readonly type: TType;
+      readonly optional?: boolean;
+      readonly nullable?: boolean;
+      readonly list?: false;
+      readonly default?: never;
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable?: false;
+      readonly list?: false;
+      readonly default?: TValue;
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable: true;
+      readonly list?: false;
+      readonly default?: TValue | null;
+    };
+
 /** One field of a `rows` input as text: scalar, list, or nullable (no `?` or `order`). */
-export type RowFieldString = `${ScalarInputType}${"" | "[]"}${"" | " | null"}`;
+export type RowFieldString =
+  | `${ListableScalarInputType}${"" | "[]"}${"" | " | null"}`
+  | `${SingularScalarInputType}${"" | " | null"}`;
+
+/** One singular field of a `rows` input as an object (no `?`, no `list`). */
+type SingularRowValueObject<TType, TValue> =
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable?: false;
+      readonly list?: false;
+      readonly default?: TValue;
+    }
+  | {
+      readonly type: TType;
+      readonly optional?: false;
+      readonly nullable: true;
+      readonly list?: false;
+      readonly default?: TValue | null;
+    };
 
 /** One field of a `rows` input as an object (no bare `optional: true`). */
 type RowValueObject<TType, TValue> =
@@ -118,12 +171,25 @@ type RowValueObject<TType, TValue> =
 
 export type RowFieldObject =
   | {
-      [K in ScalarInputType]: RowValueObject<K, ScalarValues[K]> & {
+      [K in ListableScalarInputType]: RowValueObject<
+        K,
+        ListableScalarValues[K]
+      > & {
         readonly values?: never;
+        readonly dimension?: never;
       };
-    }[ScalarInputType]
+    }[ListableScalarInputType]
+  | (SingularRowValueObject<"point", SingularScalarValues["point"]> & {
+      readonly values?: never;
+      readonly dimension?: never;
+    })
+  | (SingularRowValueObject<"vector", SingularScalarValues["vector"]> & {
+      readonly values?: never;
+      readonly dimension?: number;
+    })
   | (RowValueObject<"enum", string> & {
       readonly values: readonly [string, ...string[]];
+      readonly dimension?: never;
     });
 
 export type RowFieldSpec = RowFieldString | RowFieldObject;
@@ -153,12 +219,25 @@ export interface RowInput<TRow> {
 /** A value the server gives, as an object. */
 export type ServerObject =
   | {
-      [K in ScalarInputType]: ValueObject<K, ScalarValues[K]> & {
+      [K in ListableScalarInputType]: ValueObject<
+        K,
+        ListableScalarValues[K]
+      > & {
         readonly values?: never;
+        readonly dimension?: never;
       };
-    }[ScalarInputType]
+    }[ListableScalarInputType]
+  | (SingularValueObject<"point", SingularScalarValues["point"]> & {
+      readonly values?: never;
+      readonly dimension?: never;
+    })
+  | (SingularValueObject<"vector", SingularScalarValues["vector"]> & {
+      readonly values?: never;
+      readonly dimension?: number;
+    })
   | (ValueObject<"enum", string> & {
       readonly values: readonly [string, ...string[]];
+      readonly dimension?: never;
     })
   | RowsInputObject;
 
@@ -309,7 +388,10 @@ const SCALAR_KINDS: Readonly<Record<ScalarInputType, InputKind>> = {
   time: "time",
   blob: "blob",
   json: "json",
+  point: "point",
+  vector: "vector",
 };
+export const MAX_VECTOR_DIMENSION = 16_000;
 const KINDS: ReadonlyMap<unknown, InputKind> = new Map([
   ...Object.entries(SCALAR_KINDS),
   ["enum", "enum"],
@@ -435,12 +517,31 @@ export function parseInputSpec(
       no("cannot repeat values in its enum");
     enumValues = values;
   }
+  let dimension: number | undefined;
+  if (kind === "vector" && said.dimension !== undefined) {
+    if (
+      typeof said.dimension !== "number" ||
+      !Number.isSafeInteger(said.dimension) ||
+      said.dimension < 1 ||
+      said.dimension > MAX_VECTOR_DIMENSION
+    )
+      no(
+        `must say 'dimension' with an integer between 1 and ${MAX_VECTOR_DIMENSION}`
+      );
+    dimension = said.dimension;
+  }
   let optional: true | undefined;
   let nullable: true | undefined;
   let list: true | undefined;
   let hasDefault = false;
   let defaultValue: unknown;
-  const modifiers = kind === "order" ? ["optional"] : MODIFIERS;
+  const singular = kind === "point" || kind === "vector";
+  const modifiers =
+    kind === "order"
+      ? ["optional"]
+      : singular
+        ? ["optional", "nullable"]
+        : MODIFIERS;
   for (const [key, value] of Object.entries(said)) {
     if (modifiers.includes(key)) {
       if (value !== undefined && typeof value !== "boolean")
@@ -452,12 +553,20 @@ export function parseInputSpec(
         else if (key === "nullable") nullable = true;
         else list = true;
       }
+    } else if (singular && key === "list") {
+      if (value !== undefined && typeof value !== "boolean")
+        no("must say 'list' with a boolean");
+      if (value) no("cannot be a list");
     } else if (key === "default") {
       if (value === undefined)
         no("cannot declare default `undefined`; use `optional: true` instead");
       hasDefault = true;
       defaultValue = value;
-    } else if (key !== "type" && !(key === "values" && kind === "enum"))
+    } else if (
+      key !== "type" &&
+      !(key === "values" && kind === "enum") &&
+      !(key === "dimension" && kind === "vector")
+    )
       no(`takes no '${key}'`);
   }
   if (optional && hasDefault)
@@ -466,6 +575,7 @@ export function parseInputSpec(
     type: kind,
     ...(bound && { bound }),
     ...(enumValues && { enumValues }),
+    ...(dimension !== undefined && { dimension }),
     ...(optional && { optional }),
     ...(nullable && { nullable }),
     ...(list && { list }),

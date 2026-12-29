@@ -32,7 +32,12 @@ import type {
   MigrationMarkerV1,
 } from "./v1-types";
 
-export { CONTROL_TABLES, type MarkerIdentity } from "./control-types";
+export {
+  CONTROL_TABLES,
+  isProgramStoreTable,
+  type MarkerIdentity,
+  PROGRAM_STORE_TABLE,
+} from "./control-types";
 
 export type ControlPresence =
   | { readonly kind: "missing-table"; readonly table: "state" | "log" | "both" }

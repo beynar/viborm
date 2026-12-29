@@ -488,7 +488,7 @@ const expressive = define(
     return { written, total };
   }
 );
-strictEqual(expressive.plan.v, 2);
+strictEqual(expressive.plan.v, 3);
 const expressivePlan = JSON.parse(JSON.stringify(expressive.plan));
 deepStrictEqual(await expressive({ mode: "read" }), { written: 3, total: 3 });
 deepStrictEqual(await run(sqliteSend(raw), expressivePlan, { mode: "read" }), {

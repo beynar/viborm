@@ -1,6 +1,7 @@
 import type { ScalarState } from "@schema/scalars/common";
 import { lazyScalarSchemas } from "../lazy";
 import { object } from "../primitives/object";
+import { valueNodeOr } from "../primitives/parameter";
 import type { V } from "../primitives/v";
 import { vector } from "../primitives/vector";
 import { buildSetUpdate, type SetUpdateSchema } from "./family";
@@ -20,11 +21,13 @@ type VectorFilterSchema<S extends V.Schema> = NegatableFilterSchema<
 
 const buildVectorFilterSchema = <S extends V.Schema>(
   schema: S
-): VectorFilterSchema<S> =>
-  buildNegatableFilterSchema<S, VectorFilterBase<S>>(
-    object({ equals: schema }),
-    schema
+): VectorFilterSchema<S> => {
+  const operand = valueNodeOr(schema, true);
+  return buildNegatableFilterSchema<S, VectorFilterBase<S>>(
+    object({ equals: operand }),
+    operand
   );
+};
 
 export interface VectorSchemas<F extends ScalarState<"vector">> {
   base: F["base"];

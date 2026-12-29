@@ -203,7 +203,15 @@ function defaulted(slot: Slot, declared: unknown, dialect: WireDialect): Slot {
     default:
       slot.type === "json" && value !== null
         ? { $t: "json", v: JSON.stringify(value) }
-        : asConstant(value),
+        : slot.type === "point" && value !== null
+          ? {
+              $t: "point",
+              v: [
+                (value as { readonly longitude: number }).longitude,
+                (value as { readonly latitude: number }).latitude,
+              ],
+            }
+          : asConstant(value),
   };
 }
 
@@ -342,6 +350,7 @@ interface Lowered {
   readonly plan: PlanState;
   readonly script: Script;
   readonly answers: ReadonlyMap<number, PlanLeafAnswer>;
+  readonly deferredRefusal: boolean;
 }
 
 /** A program that runs, and the plan it is where one is asked for. */
@@ -394,6 +403,7 @@ export function compileProgram<TInput, TResult, TBound>(
     const used = new Set<number>();
     const usedRowFields = new Set<string>();
     const answers = new Map<number, PlanLeafAnswer>();
+    let deferredRefusal = false;
     for (const [index, asked] of steps.entries()) {
       const stepConds = internConds(plan, asked.conds, used);
       const replaceMember = (
@@ -463,6 +473,7 @@ export function compileProgram<TInput, TResult, TBound>(
             { index, asked },
             `cannot pass on '${field}': a rule gates reading it`
           );
+      const guardsBefore = script.guards.length;
       const answered = script.under(stepConds, () =>
         compileStep(script, {
           ...extended,
@@ -480,13 +491,21 @@ export function compileProgram<TInput, TResult, TBound>(
       );
       plan.requirePlaced(tokensIn(said));
       if (answered) {
-        if (hasWrites && "shape" in answered) {
+        if ("shape" in answered) {
           const refused = refusedGatePath(answered.shape);
-          if (refused !== undefined)
-            refuseStep(
-              { index, asked },
-              `cannot explicitly select read-gated field '${refused}' in a program that writes: a post-commit FORBIDDEN cannot roll back committed writes`
-            );
+          if (refused !== undefined) {
+            if (hasWrites)
+              refuseStep(
+                { index, asked },
+                `cannot explicitly select read-gated field '${refused}' in a program that writes: a post-commit FORBIDDEN cannot roll back committed writes`
+              );
+            deferredRefusal = true;
+          }
+          if (
+            answered.required !== undefined &&
+            script.guards.length === guardsBefore
+          )
+            deferredRefusal = true;
         }
         answers.set(index, answered);
       }
@@ -505,7 +524,7 @@ export function compileProgram<TInput, TResult, TBound>(
               `${prefix} '${name}.${fieldName}' is declared but never used in the operation.`
             );
     }
-    return { plan, script, answers };
+    return { plan, script, answers, deferredRefusal };
   }
 
   let lowered = lower(roots);
@@ -514,8 +533,8 @@ export function compileProgram<TInput, TResult, TBound>(
   if (reads.some((table) => reached.has(table) && !roots.has(table)))
     lowered = lower(new Set([...roots, ...reached]), true);
 
-  const { plan, script, answers } = lowered;
-  const { statements, before } = script.finish();
+  const { plan, script, answers, deferredRefusal } = lowered;
+  const { statements, before, restore } = script.finish();
   const stepAt = new Map<number, Asked>();
   const dummyUsed = new Set<number>();
   const materialize = (node: AnswerLayout): PlanAnswer => {
@@ -556,6 +575,17 @@ export function compileProgram<TInput, TResult, TBound>(
       };
     return defaulted(slot, declared?.default, dialect);
   });
+  const hasPointOrVector = (slot: Slot): boolean =>
+    slot.type === "point" ||
+    slot.type === "vector" ||
+    (slot.fields?.some(hasPointOrVector) ?? false);
+  const usesV3 =
+    hasWrites ||
+    deferredRefusal ||
+    script.guards.length > 0 ||
+    restore.length > 0 ||
+    slots.some(hasPointOrVector) ||
+    plan.choices.some((choice) => choice[0] === "m");
   const usesV2 =
     answer.as === "record" ||
     answer.as === "tuple" ||
@@ -563,7 +593,7 @@ export function compileProgram<TInput, TResult, TBound>(
     statements.some((st) => !Array.isArray(st)) ||
     slots.some((slot) => slot.type === "rows");
   const compiled: PlanBody<TInput, TResult, TBound> = {
-    v: usesV2 ? 2 : 1,
+    v: usesV3 ? 3 : usesV2 ? 2 : 1,
     target,
     // Low-cap SQLite transports (100 binds) deduplicate with `?N`, which D1 says
     // by itself; higher-cap ones stay positional `?` so plans remain portable to
@@ -590,6 +620,9 @@ export function compileProgram<TInput, TResult, TBound>(
         statement: guard.statement + before,
       }))
     ),
+    restore: filled(restore),
+    ...(hasWrites && { writes: true as const }),
+    ...(deferredRefusal && { deferredRefusal: true as const }),
     answer,
   };
   const body: PlanBody<TInput, TResult, TBound> = frozen(

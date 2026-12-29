@@ -4,6 +4,7 @@ import { geoAreaSchema } from "../primitives/geo-area-codec";
 import { createSchema, fail } from "../primitives/helpers";
 import { validateNumber } from "../primitives/number";
 import { object } from "../primitives/object";
+import { valueNodeOr } from "../primitives/parameter";
 import { point } from "../primitives/point";
 import { ok } from "../primitives/result";
 import type { V } from "../primitives/v";
@@ -32,23 +33,34 @@ const meters = createSchema<number, number>("number", (value) => {
     : ok(result.value);
 });
 
+const meterOperand = valueNodeOr(meters, true);
+const pointOperand = valueNodeOr(point(), true);
+
 const pointDistanceSchema = () =>
   object(
-    { to: point(), lt: meters, lte: meters, gt: meters, gte: meters },
+    {
+      to: pointOperand,
+      lt: meterOperand,
+      lte: meterOperand,
+      gt: meterOperand,
+      gte: meterOperand,
+    },
     { atLeast: ["to"], requiresOneOf: [["lt", "lte", "gt", "gte"]] }
   );
 
 const buildPointFilterSchema = <S extends V.Schema>(
   schema: S
-): PointFilterSchema<S> =>
-  buildNegatableFilterSchema<S, PointFilterBase<S>>(
+): PointFilterSchema<S> => {
+  const operand = valueNodeOr(schema, true);
+  return buildNegatableFilterSchema<S, PointFilterBase<S>>(
     object({
-      equals: schema,
+      equals: operand,
       distance: pointDistanceSchema(),
       within: geoAreaSchema(),
     }),
-    schema
+    operand
   );
+};
 
 export interface PointSchemas<F extends ScalarState<"point">> {
   base: F["base"];

@@ -9,6 +9,7 @@ import { MySQLAdapter } from "@adapters/databases/mysql/mysql-adapter";
 import { PostgresAdapter } from "@adapters/databases/postgres/postgres-adapter";
 import { SQLiteAdapter } from "@adapters/databases/sqlite/sqlite-adapter";
 import { JUDGED } from "@adapters/judged";
+import { guardFailureSql } from "@adapters/shared/assertion-sentinel";
 import {
   batchRefsCleanup,
   batchRefsRead,
@@ -554,5 +555,17 @@ describe("structural row series", () => {
     expect(mysqlSeries.row.toStatement()).toBe("SELECT ?, ?");
     expect(mysqlSeries.separator).toBe(" UNION ALL ");
     expect(mysqlSeries.suffix.toStatement()).toBe(") AS `q0`");
+  });
+
+  test("guardFailureSql formats dialect sentinel expressions", () => {
+    expect(guardFailureSql("postgresql", "'__viborm_assert__0'")).toBe(
+      "CAST((SELECT '__viborm_assert__0') AS integer)"
+    );
+    expect(guardFailureSql("sqlite", "'__viborm_assert__0'")).toBe(
+      "json_extract('{}', '__viborm_assert__0')"
+    );
+    expect(guardFailureSql("mysql", "'__viborm_assert__0'")).toBe(
+      "LENGTH(UUID_TO_BIN('__viborm_assert__0'))"
+    );
   });
 });

@@ -18,6 +18,12 @@ export const CONTROL_TABLES: { readonly state: string; readonly log: string } =
     log: "_viborm_migration_log",
   });
 
+/** The reserved table owned by VibORM's compiled program store (`viborm/program/store`). */
+export const PROGRAM_STORE_TABLE = "_viborm_programs" as const;
+
+export const isProgramStoreTable = (name: string): boolean =>
+  name === PROGRAM_STORE_TABLE;
+
 export type ControlTable = keyof typeof CONTROL_TABLES;
 export type MarkerIdentity = Pick<MigrationMarkerV1, "revision" | "pathHash">;
 

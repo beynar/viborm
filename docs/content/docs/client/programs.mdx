@@ -68,6 +68,8 @@ An input is declared by the name of its type:
 | `"decimal"` | a `Decimal` or its text |
 | `"dateTime"`, `"date"`, `"time"` | a `Date` or its text |
 | `"blob"`, `"json"` | bytes, a JSON value |
+| `"point"` | `{ longitude, latitude }` (singular only; nullable and optional supported) |
+| `"vector"` | finite `number[]`, with optional `{ type: "vector", dimension }` (singular only) |
 | `"order"` | `"asc"` or `"desc"`, for an `orderBy` |
 
 An input is required unless you say otherwise. Marks around the name change
@@ -458,43 +460,122 @@ passed on as it came.
 transaction or batch has committed, so the program's writes are **not** rolled
 back: do not call it again as if nothing was written.
 
-### Several reads in one round trip
+### Several programs in one round trip (`runMany`)
 
-`runMany` runs independent plans as one batch of the same client: one round
-trip on D1 and Neon HTTP. Each entry is a plan with what `run` takes after it,
-and the answers come back in the same order:
+`runMany` runs independent plans as one atomic batch of the same client — one
+round trip on D1 and Neon HTTP, one transaction on pooled drivers — including
+multi-step, conditional, bulk `each()`, and guarded v3 plans:
 
 ```ts no-check
 import { d1Send, runMany } from "viborm/program/run";
 
-const [posts, total, account] = await runMany(d1Send(env.DB), [
-  [feedPlan, { take: 20 }, { actor }],
-  [countPlan, {}, { actor }],
-  [accountPlan, { id: "a1" }],
+const [posts, total, account] = await runMany(
+  d1Send(env.DB),
+  [
+    [feedPlan, { take: 20 }, { actor }],
+    [countPlan, {}, { actor }],
+    [accountPlan, { id: "a1" }],
+  ],
+  {
+    guard: {
+      check: "EXISTS (SELECT 1 FROM app_meta WHERE rev = ?)",
+      params: [revision],
+      message: "Revision is out of date.",
+    },
+  }
+);
+```
+
+- **Preamble `guard`:** pass one or more `{ check, params?, message?, tag? }`
+  declarative guards (or raw `{ sql, params?, isFailure? }` guards) to verify
+  preconditions in the same round trip before any plan executes. A failed
+  guard rolls back the batch and throws `ProgramError("GUARD_FAILED", …)`.
+- **Atomic write safety:** `runMany` refuses combining a write-bearing plan
+  with a decoder-only required (`findUniqueOrThrow` / `findFirstOrThrow`) or
+  read-gated read plan, because decoding happens after commit; define those in
+  one multi-step `define()` program so failures roll back writes atomically.
+- **Vector search tuning:** PostgreSQL approximate vector plans emit their
+  transaction-local `set_config` restore between adjacent plans automatically.
+- **Target safety:** `d1Send` requires plans compiled for target `"d1"`;
+  `sqliteSend` admits both `"sqlite"` and `"d1"`.
+- Every entry is checked before anything is sent. A `ProgramError` names its
+  plan (`error.step`, `error.meta.plan`, and `Plan 1:` in its message).
+
+## Storing and running programs from your database (`viborm/program/store`)
+
+Instead of managing plans in KV or bundling JSON artifacts, store compiled
+plans directly in your application's database in the reserved
+`_viborm_programs` table (automatically ignored by VibORM migrations and
+`viborm pull`).
+
+### 1. Publish plans with `store(db)`
+
+```ts no-check
+import { define, store } from "viborm/program";
+
+const getUser = define(db, { input: { id: "string" } }, ({ db, input }) =>
+  db.user.findUnique({ where: { id: input.id } })
+);
+
+const plans = store(db, { scope: orgId, secret: env.PLAN_SECRET });
+await plans.sync("rev-42", { getUser });
+```
+
+`store(db)` uses the client's driver and PostgreSQL schema automatically,
+bootstraps `_viborm_programs` lazily on the first write, and encrypts payloads
+with native Web Crypto HKDF-SHA-256 + AES-256-GCM (AAD-bound to
+`(scope, hash, content_hash, revision)`) whenever `secret` is set.
+
+### 2. Run plans anywhere with `stored(send)`
+
+`viborm/program/store` has zero ORM, schema, client, driver, or adapter
+imports and runs in Workers, edge functions, and Node:
+
+```ts no-check
+import { neonHttpSend } from "viborm/program/run";
+import { programCache, stored } from "viborm/program/store";
+
+const cache = programCache({ maxBytes: 8 * 1024 * 1024 });
+
+const runner = stored<typeof catalog>(neonHttpSend(sql, types), {
+  scope: orgId,
+  secret: env.PLAN_SECRET,
+  cache,
+  verifyActive: true,
+});
+
+// Single execution (LRU hit -> 1 DB round trip; cold -> 1 fetch + 1 exec)
+const user = await runner.exec("getUser", { id: "u1" });
+
+// Batched execution in 1 atomic round trip with optional lazy meta callbacks
+const [u1, u2] = await runner.many([
+  ["getUser", { id: "u1" }],
+  ["getUser", (meta) => [{ id: "u2" }]],
 ]);
 ```
 
-- Each plan must be **one statement** without guards, and all of one dialect. Most reads and a simple write are; `runMany` refuses a program of [several steps](#dependent-steps) with `UNSUPPORTED_OPERATION`, and an [approximate vector search](/docs/schema/scalars/vector) whose index is tuned by a statement before it. Call `run` for those.
-- Every entry is checked before anything is sent. When one is refused, nothing runs.
-- A `ProgramError` says which plan it is about: `error.meta.plan` is its position, and its message starts with `Plan 1:`, for example. If one answer is refused, as a `NOT_FOUND`, the whole call rejects.
-- An error of the database fails the whole batch, and does not say which plan caused it. Call `run` for each plan if you need the answers of the others.
-
-`send` is a function you can wrap. For read batches, this one adds a query of
-yours in front of the batch and checks it in the same round trip (for writes,
-put the check as the first `step` of a program so a failed check rolls back the
-transaction before anything commits):
-
-```ts no-check
-const checked = async (batch) => {
-  const [proof, ...results] = await send([{ sql: PROOF, params: [revision] }, ...batch]);
-  if (proof.rows.length === 0) throw new Error("This revision is out of date.");
-  return results;
-};
-```
+- **Isolation by default:** `scope` isolates SQL rows, the shared
+  `programCache()` partition, and the HKDF encryption key in one option. When
+  `scope` is omitted, each `send` function gets its own cache partition so two
+  databases never collide.
+- **Stale detection & single auto-retry:** with `verifyActive: true` (or a
+  declarative `{ check, retryOnStale: true }` guard), VibORM checks the exact
+  `(hash, content_hash)` pair at step 0 of the batch. If a deployment
+  overwrote the plan in place, VibORM evicts the stale cache entry, calls
+  `onStale`, reloads from `_viborm_programs` (never resurrecting deleted plans
+  via `onMiss`), recomputes any lazy `(meta) => args` callbacks, and retries
+  once automatically.
+- **Lazy compilation:** provide `onMiss(hashes)` to compile missing plans on
+  demand; returned plans are persisted safely with `ON CONFLICT DO NOTHING` /
+  `INSERT IGNORE` so a slow compilation never overwrites a newer deployment.
+- **Migrations:** VibORM Migration V1 reserves `_viborm_programs`, excludes it
+  from `diff`, `push`, `verify`, `apply`, and `viborm pull`, refuses user
+  models or cross-boundary FKs/enums touching it, and drops it on full
+  `reset` (after which `store` re-bootstraps automatically).
 
 **A plan contains SQL.** Whoever writes a plan decides what your database runs.
-Store plans on your server, and never accept one from a client. A client sends
-the name of a program and its inputs.
+Store plans on your server, protect `_viborm_programs` with `secret`, and never
+accept a plan from a client. A client sends only the hash and its inputs.
 
 ## Extensions and server-bound values
 

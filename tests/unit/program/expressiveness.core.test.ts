@@ -475,7 +475,7 @@ describe("Phase 1: composite record and tuple answers", () => {
       const count = step(db.counter.count());
       return [created, count] as const;
     });
-    expect(tup.plan.v).toBe(2);
+    expect(tup.plan.v).toBe(3);
     expect(await tup()).toEqual([{ label: "c", rank: 3 }, 3]);
   });
 
@@ -498,7 +498,7 @@ describe("Phase 1: composite record and tuple answers", () => {
     expect(single.plan.v).toBe(1);
     expect(await run(sendSqlite, crossed(single.plan))).toBe(0);
     await expect(
-      run(sendSqlite, { ...crossed(single.plan), v: 3 } as never)
+      run(sendSqlite, { ...crossed(single.plan), v: 4 } as never)
     ).rejects.toMatchObject({ code: "UNSUPPORTED_VERSION" });
   });
 
@@ -829,7 +829,7 @@ describe("Phase 2: declarative when and match", () => {
     ).toBe(false);
   });
 
-  test("runMany admits conditional plans encoding to 1 statement and refuses 0 or >1 statements preflight", async () => {
+  test("runMany admits 0-statement, 1-statement, and multi-statement conditional plans", async () => {
     await db.counter.create({ data: { label: "x", rank: 1 } });
     const cond = define(
       db,
@@ -858,15 +858,19 @@ describe("Phase 2: declarative when and match", () => {
     ).toEqual([1, 1]);
 
     const sendSpy = vi.fn(sendSqlite);
-    // 2-statement arm refused preflight!
-    await expect(
-      runMany(sendSpy, [[planCond, { mode: "two" }]])
-    ).rejects.toMatchObject({ code: "UNSUPPORTED_OPERATION" });
-    // 0-statement arm refused preflight!
-    await expect(
-      runMany(sendSpy, [[planOpt, { go: false }]])
-    ).rejects.toMatchObject({ code: "UNSUPPORTED_OPERATION" });
+    // 0-statement arm does not invoke send at all!
+    expect(await runMany(sendSpy, [[planOpt, { go: false }]])).toEqual([
+      undefined,
+    ]);
     expect(sendSpy).not.toHaveBeenCalled();
+    // 2-statement arm + 0-statement arm compose in one batch!
+    expect(
+      await runMany(sendSpy, [
+        [planCond, { mode: "two" }],
+        [planOpt, { go: false }],
+      ])
+    ).toEqual([2, undefined]);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
   });
 
   test("checkPrograms detects policy changes on a skipped branch arm", () => {
@@ -1171,7 +1175,7 @@ describe("Phase 3: type: 'rows' and each() bulk createMany", () => {
         return { order: made, items: inserted };
       }
     );
-    expect(createOrderWithItems.plan.v).toBe(2);
+    expect(createOrderWithItems.plan.v).toBe(3);
     const uuidA = "3F2504E0-4F89-41D3-9A0C-0305E82C3301";
     const result = await createOrderWithItems({
       orgId: "o1",

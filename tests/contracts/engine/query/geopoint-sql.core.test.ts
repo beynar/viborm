@@ -203,9 +203,9 @@ describe("GeoPoint adapter SQL", () => {
       sql`${34}`
     );
     expect(sqlite.toStatement("$n")).toBe(
-      "json_object('longitude', json(CASE WHEN $1 IS NULL THEN NULL ELSE printf('%!.17g', $2) END), 'latitude', json(CASE WHEN $3 IS NULL THEN NULL ELSE printf('%!.17g', $4) END))"
+      "CASE WHEN $1 IS NULL OR $2 IS NULL THEN NULL ELSE json_object('longitude', json(printf('%!.17g', $3)), 'latitude', json(printf('%!.17g', $4))) END"
     );
-    expect(sqlite.values).toEqual([12, 12, 34, 34]);
+    expect(sqlite.values).toEqual([12, 34, 12, 34]);
   });
 
   test("binds canonical polygons and never concatenates caller geometry", () => {
@@ -392,9 +392,9 @@ describe("GeoPoint query lowering", () => {
       adapter: new SQLiteAdapter(),
       dialect: "sqlite",
       constructorSql:
-        "json_object('longitude', json(CASE WHEN ? IS NULL THEN NULL ELSE printf('%!.17g', ?) END), 'latitude', json(CASE WHEN ? IS NULL THEN NULL ELSE printf('%!.17g', ?) END))",
+        "CASE WHEN ? IS NULL OR ? IS NULL THEN NULL ELSE json_object('longitude', json(printf('%!.17g', ?)), 'latitude', json(printf('%!.17g', ?))) END",
       createManySql:
-        "INSERT INTO \"places\" (\"id\", \"location\", \"optionalLocation\") VALUES (?, json_object('longitude', json(CASE WHEN ? IS NULL THEN NULL ELSE printf('%!.17g', ?) END), 'latitude', json(CASE WHEN ? IS NULL THEN NULL ELSE printf('%!.17g', ?) END)), NULL), (?, json_object('longitude', json(CASE WHEN ? IS NULL THEN NULL ELSE printf('%!.17g', ?) END), 'latitude', json(CASE WHEN ? IS NULL THEN NULL ELSE printf('%!.17g', ?) END)), NULL)",
+        "INSERT INTO \"places\" (\"id\", \"location\", \"optionalLocation\") VALUES (?, CASE WHEN ? IS NULL OR ? IS NULL THEN NULL ELSE json_object('longitude', json(printf('%!.17g', ?)), 'latitude', json(printf('%!.17g', ?))) END, NULL), (?, CASE WHEN ? IS NULL OR ? IS NULL THEN NULL ELSE json_object('longitude', json(printf('%!.17g', ?)), 'latitude', json(printf('%!.17g', ?))) END, NULL)",
     },
   ] satisfies readonly (GeoPointProviderCase & {
     readonly constructorSql: string;
@@ -424,8 +424,8 @@ describe("GeoPoint query lowering", () => {
           ? [
               "place-1",
               paris.longitude,
-              paris.longitude,
               paris.latitude,
+              paris.longitude,
               paris.latitude,
             ]
           : ["place-1", paris.longitude, paris.latitude]
@@ -450,13 +450,13 @@ describe("GeoPoint query lowering", () => {
               ? [
                   "place-2",
                   paris.longitude,
-                  paris.longitude,
                   paris.latitude,
+                  paris.longitude,
                   paris.latitude,
                   "place-3",
                   -73.9857,
-                  -73.9857,
                   40.7484,
+                  -73.9857,
                   40.7484,
                 ]
               : [

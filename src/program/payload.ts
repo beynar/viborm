@@ -14,7 +14,7 @@ import { isArr, isPlain, scalarsOf } from "@query-engine/raptor3/shared/terms";
 import type { AnyModel } from "@schema/model";
 import { isGeneratorDefault } from "@schema/scalars/common";
 import type { ProgramQueries } from "./queries";
-import { type Column, columnOf, samplesOf } from "./samples";
+import { type Column, samplesOf } from "./samples";
 import type { PlanState } from "./statement";
 import {
   type Admit,
@@ -231,7 +231,7 @@ export function generated(
     );
   return new GenToken(
     `Step ${step}'s generated '${path}'`,
-    columnOf(scalar, reader.identifier(model, field)),
+    reader.columnOf(scalar, reader.identifier(model, field)),
     path,
     {
       g: CLOCK_KINDS.has(kind) ? clockOf(type) : (kind as GenKind),
@@ -250,7 +250,7 @@ export function sampleOf(
   field: string,
   { facts: { list } }: Token
 ): unknown {
-  const { spec, enumValues } = columnOf(
+  const { spec, enumValues } = reader.columnOf(
     reader.physical(model, field).scalar,
     reader.identifier(model, field)
   );
@@ -258,7 +258,7 @@ export function sampleOf(
   return list ? samples : samples[0];
 }
 
-type Identifies = Pick<ProgramQueries, "physical" | "identifier">;
+type Identifies = Pick<ProgramQueries, "physical" | "identifier" | "columnOf">;
 
 const CLOCK_KINDS: ReadonlySet<string> = new Set(["now", "updatedAt"]);
 

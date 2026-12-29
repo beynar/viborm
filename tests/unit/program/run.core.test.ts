@@ -277,7 +277,7 @@ test.each([
 
 test("a plan of another version is refused", async () => {
   const { send, batches } = recorder();
-  const later = { ...plan({}), v: 3 } as unknown as CompiledPlan;
+  const later = { ...plan({}), v: 4 } as unknown as CompiledPlan;
   expect(await refusalOf(run(send, later, {}))).toMatchObject({
     code: "UNSUPPORTED_VERSION",
   });
@@ -1152,7 +1152,7 @@ describe("plans of one group", () => {
       },
     ],
     [
-      "a guard",
+      "a legacy v1 guard at offset > 0",
       {
         guards: [
           {
@@ -1167,28 +1167,37 @@ describe("plans of one group", () => {
       {
         code: "UNSUPPORTED_OPERATION",
         message:
-          "Plan 1: A group expects one statement of one dialect and no guard.",
+          "Plan 1: Recompile guarded plan to wire v3 for multi-guard composition.",
       },
     ],
-    [
-      "two statements",
-      { statements: [["A"], ["B"]] },
-      { code: "UNSUPPORTED_OPERATION" },
-    ],
-    ["no statement", { statements: [] }, { code: "UNSUPPORTED_OPERATION" }],
     ["another dialect", { target: "mysql" }, { code: "UNSUPPORTED_OPERATION" }],
     [
       "another version, whose members may be others",
-      { v: 3, statements: undefined } as never,
+      { v: 4, statements: undefined } as never,
       {
         code: "UNSUPPORTED_VERSION",
-        message: "Plan 1: Plan version 3 is not supported.",
+        message: "Plan 1: Plan version 4 is not supported.",
       },
     ],
   ])("are refused by the place of one with %s, before anything is sent", async (_, more, refusal) => {
     const send = answering();
+    const firstPlan =
+      more.guards !== undefined
+        ? plan({
+            v: 3,
+            guards: [
+              {
+                statement: 0,
+                model: "user",
+                operation: "update",
+                kind: "query",
+                message: "g0",
+              },
+            ],
+          })
+        : plan({});
     const error = await refusalOf(
-      runMany(send, [[plan({})], [plan(more), more === byX ? { x: "1" } : {}]])
+      runMany(send, [[firstPlan], [plan(more), more === byX ? { x: "1" } : {}]])
     );
     expect(error).toMatchObject({ ...refusal, step: 1, meta: { plan: 1 } });
     expect(send).not.toHaveBeenCalled();
